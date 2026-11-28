@@ -1,0 +1,316 @@
+<Window
+    x:Class="Dart.App.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Dart Network Control">
+
+    <!-- Per windows-apps-develop.pdf pp. 2794 & 3761: Declarative MicaBackdrop on Window -->
+    <Window.SystemBackdrop>
+        <MicaBackdrop Kind="Base" />
+    </Window.SystemBackdrop>
+
+    <Grid x:Name="RootGrid"
+          KeyboardAcceleratorPlacementMode="Hidden"
+          PreviewKeyDown="OnRootGridPreviewKeyDown"
+          PointerPressed="OnRootGridPointerPressed"
+          SizeChanged="OnRootGridSizeChanged">
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="Left" Modifiers="Menu" Invoked="OnBackAcceleratorInvoked" />
+            <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
+            <KeyboardAccelerator Key="F5" Invoked="OnRefreshAcceleratorInvoked" />
+            <KeyboardAccelerator Key="R" Modifiers="Control" Invoked="OnRefreshAcceleratorInvoked" />
+            <KeyboardAccelerator Key="Number1" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
+            <KeyboardAccelerator Key="Number2" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
+            <KeyboardAccelerator Key="Number3" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
+            <KeyboardAccelerator Key="Number4" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
+            <KeyboardAccelerator Key="Number5" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
+            <KeyboardAccelerator Key="Number6" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
+            <KeyboardAccelerator Key="Number7" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
+        </Grid.KeyboardAccelerators>
+
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Official Windows App SDK TitleBar Control (PDF pp. 2795, 3639-3642 & 3744) -->
+        <TitleBar x:Name="AppTitleBar"
+                  Grid.Row="0"
+                  Title="Dart Network Control"
+                  Subtitle="v1.0.0"
+                  IsBackButtonVisible="True"
+                  IsBackButtonEnabled="False"
+                  BackRequested="OnTitleBarBackRequested"
+                  IsPaneToggleButtonVisible="True"
+                  PaneToggleRequested="OnTitleBarPaneToggleRequested">
+            <TitleBar.IconSource>
+                <ImageIconSource ImageSource="ms-appx:///Assets/app-icon.png" />
+            </TitleBar.IconSource>
+        </TitleBar>
+
+        <!-- Official Adaptive NavigationView (PDF pp. 11, 2796, 3388-3390: Compact adaptive threshold at 1008px) -->
+        <NavigationView x:Name="MainNav"
+                        Grid.Row="1"
+                        PaneDisplayMode="Auto"
+                        CompactModeThresholdWidth="0"
+                        ExpandedModeThresholdWidth="1008"
+                        IsBackButtonVisible="Collapsed"
+                        IsPaneToggleButtonVisible="False"
+                        IsSettingsVisible="False"
+                        IsTitleBarAutoPaddingEnabled="False"
+                        OpenPaneLength="204"
+                        CompactPaneLength="48"
+                        AutomationProperties.LandmarkType="Navigation"
+                        ItemInvoked="OnMainNavItemInvoked"
+                        SelectionChanged="OnMainNavSelectionChanged"
+                        DisplayModeChanged="OnMainNavDisplayModeChanged"
+                        PaneOpening="OnMainNavPaneOpening"
+                        PaneClosing="OnMainNavPaneClosing">
+
+            <NavigationView.MenuItems>
+                <NavigationViewItemHeader x:Name="NavHeaderCore" Content="核心控制" />
+                <NavigationViewItem x:Name="NavDashboard" Tag="dashboard" AccessKey="1" AutomationProperties.AcceleratorKey="Ctrl+1">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE80F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavNodes" Tag="nodes" AccessKey="2" AutomationProperties.AcceleratorKey="Ctrl+2">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE774;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavSubs" Tag="subs" AccessKey="3" AutomationProperties.AcceleratorKey="Ctrl+3">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8B7;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavRules" Tag="rules" AccessKey="4" AutomationProperties.AcceleratorKey="Ctrl+4">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8A5;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <NavigationViewItemSeparator />
+                <NavigationViewItemHeader x:Name="NavHeaderMonitor" Content="监控与工具" />
+
+                <NavigationViewItem x:Name="NavConns" Tag="conns" AccessKey="5" AutomationProperties.AcceleratorKey="Ctrl+5">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE71B;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                    </NavigationViewItem.Icon>
+                    <NavigationViewItem.InfoBadge>
+                        <InfoBadge x:Name="NavConnsBadge"
+                                   Style="{ThemeResource InformationalValueInfoBadgeStyle}"
+                                   Visibility="Collapsed" />
+                    </NavigationViewItem.InfoBadge>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavLogs" Tag="logs" AccessKey="6" AutomationProperties.AcceleratorKey="Ctrl+6">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE9D5;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavTools" Tag="tools" AccessKey="7" AutomationProperties.AcceleratorKey="Ctrl+7">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE90F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+            </NavigationView.MenuItems>
+
+            <NavigationView.PaneFooter>
+                <Border x:Name="SidebarPowerCapsule"
+                        Margin="6,2,6,4"
+                        CornerRadius="8"
+                        Padding="8,6"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        BorderThickness="1"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                    <StackPanel Spacing="0">
+                        <!-- Expanded Profile Selector -->
+                        <DropDownButton x:Name="HeaderProfileDropDown"
+                                        AccessKey="M"
+                                        HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Stretch"
+                                        Padding="8,5,8,5"
+                                        CornerRadius="6">
+                            <Grid ColumnSpacing="6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <FontIcon Grid.Column="0"
+                                          Glyph="&#xE8B7;"
+                                          FontSize="12"
+                                          Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                          FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                          VerticalAlignment="Center"
+                                          AutomationProperties.AccessibilityView="Raw" />
+                                <TextBlock x:Name="HeaderProfileText"
+                                           Grid.Column="1"
+                                           Text="选择配置"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           TextTrimming="CharacterEllipsis"
+                                           VerticalAlignment="Center" />
+                            </Grid>
+                        </DropDownButton>
+
+                        <!-- Collapsed Compact Profile Selector Icon -->
+                        <Button x:Name="CompactProfileBtn"
+                                AccessKey="M"
+                                Width="32"
+                                Height="32"
+                                Padding="0"
+                                CornerRadius="6"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                HorizontalAlignment="Center"
+                                Visibility="Collapsed">
+                            <FontIcon Glyph="&#xE8B7;"
+                                      FontSize="14"
+                                      FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                      AutomationProperties.AccessibilityView="Raw" />
+                        </Button>
+
+                        <Border x:Name="SidebarCapsuleDivider"
+                                Height="1"
+                                Margin="2,6,2,6"
+                                Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                        <!-- Core Status + Power Button Row -->
+                        <Grid x:Name="CapsuleGrid" ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition x:Name="CapsuleTextColDef" Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel x:Name="CapsuleTextColumn" Spacing="2" Margin="2,0,0,0" VerticalAlignment="Center">
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Ellipse x:Name="SidebarStatusDot" Width="8" Height="8" Fill="#94A3B8" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="SidebarStatusText" Text="已停止" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                                <TextBlock x:Name="SidebarMiniRateText"
+                                           Text="↓ 0 B/s · ↑ 0 B/s"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                           TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                            <Button x:Name="PowerBtn"
+                                    Grid.Column="1"
+                                    AccessKey="P"
+                                    Width="32"
+                                    Height="32"
+                                    Padding="0"
+                                    CornerRadius="6"
+                                    VerticalAlignment="Center"
+                                    Click="OnPowerBtnClick">
+                                <Grid>
+                                    <FontIcon x:Name="PowerBtnIcon" Glyph="&#xE768;" FontSize="12" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" AutomationProperties.AccessibilityView="Raw" />
+                                    <ProgressRing x:Name="SidebarPowerRing" Width="16" Height="16" IsActive="False" Visibility="Collapsed" />
+                                </Grid>
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </NavigationView.PaneFooter>
+
+            <NavigationView.FooterMenuItems>
+                <!-- Compact Rail Theme Switcher (visible only when sidebar is collapsed) -->
+                <NavigationViewItem x:Name="NavCompactTheme"
+                                    SelectsOnInvoked="False"
+                                    Visibility="Collapsed"
+                                    AccessKey="T">
+                    <NavigationViewItem.Icon>
+                        <FontIcon x:Name="CompactThemeIcon" Glyph="&#xE793;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <!-- Settings Item with Far-Right Theme Switcher Button (expanded pane) -->
+                <NavigationViewItem x:Name="NavSettings"
+                                    Tag="settings"
+                                    HorizontalContentAlignment="Stretch"
+                                    AccessKey="S"
+                                    AutomationProperties.AcceleratorKey="Ctrl+,">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE713;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                    </NavigationViewItem.Icon>
+                    <NavigationViewItem.Content>
+                        <Grid HorizontalAlignment="Stretch">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="NavSettingsLabel"
+                                       Grid.Column="0"
+                                       Text="设置"
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis" />
+                            <Button x:Name="ThemeDropDownBtn"
+                                    Grid.Column="1"
+                                    AccessKey="T"
+                                    Width="32"
+                                    Height="32"
+                                    Padding="0"
+                                    Margin="4,0,-12,0"
+                                    CornerRadius="6"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    VerticalAlignment="Center"
+                                    Click="OnThemeBtnClick"
+                                    Tapped="OnThemeBtnTapped">
+                                <FontIcon x:Name="ThemeCycleIcon"
+                                          Glyph="&#xE793;"
+                                          FontSize="14"
+                                          FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                          AutomationProperties.AccessibilityView="Raw" />
+                            </Button>
+                        </Grid>
+                    </NavigationViewItem.Content>
+                </NavigationViewItem>
+            </NavigationView.FooterMenuItems>
+
+            <!-- Primary Main Content Landmark (PDF pp. 10-12 & 2797-2799) -->
+            <Grid x:Name="WorkspaceMainRegion"
+                  AutomationProperties.LandmarkType="Main">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <!-- Official WinUI 3 / WinUI Gallery Page Header (PDF p. 2804 & p. 4550: 28px TitleTextBlockStyle, Bold for CJK YaHei parity, generous vertical breathing room) -->
+                <Border x:Name="PageHeaderPanel" Grid.Row="0" Padding="24,20,24,14">
+                    <TextBlock x:Name="PageHeaderTitle"
+                               Text="控制台"
+                               Style="{ThemeResource TitleTextBlockStyle}"
+                               FontSize="28"
+                               FontWeight="Bold"
+                               AutomationProperties.HeadingLevel="Level1" />
+                </Border>
+
+                <!-- Non-modal Inline InfoBar positioned at top of content area above Frame (PDF p. 2797 & p. 3560) -->
+                <InfoBar x:Name="GlobalToast"
+                         Grid.Row="1"
+                         Margin="24,0,24,8"
+                         IsOpen="False"
+                         IsClosable="True" />
+
+                <!-- Scrollable Frame Host for Lazy On-Demand Pages (PDF pp. 2418 & 3746-3754) -->
+                <ScrollViewer x:Name="WorkspaceScroll"
+                              Grid.Row="2"
+                              Padding="24,4,24,20"
+                              IsTabStop="False"
+                              UseSystemFocusVisuals="False"
+                              HorizontalScrollMode="Disabled"
+                              HorizontalScrollBarVisibility="Disabled"
+                              VerticalScrollBarVisibility="Auto"
+                              SizeChanged="OnWorkspaceScrollSizeChanged">
+                    <Frame x:Name="ContentFrame"
+                           CacheSize="2"
+                           HorizontalAlignment="Stretch"
+                           VerticalAlignment="Top"
+                           SizeChanged="OnContentFrameSizeChanged"
+                           Navigated="OnContentFrameNavigated"
+                           NavigationFailed="OnContentFrameNavigationFailed" />
+                </ScrollViewer>
+            </Grid>
+        </NavigationView>
+    </Grid>
+</Window>

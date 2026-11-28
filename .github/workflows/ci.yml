@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - CW
   pull_request:
 
 permissions: {}
@@ -12,28 +13,27 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
 jobs:
-  test-windows:
-    runs-on: windows-latest
+  build-and-test:
+    runs-on: windows-2025
     permissions:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
         with:
-          node-version: 24
-          cache: npm
+          dotnet-version: '10.0.x'
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Restore dependencies
+        run: dotnet restore Dart.sln
 
-      - name: Run non-visual tests
-        run: npm test
+      - name: Build solution (Release x64)
+        run: dotnet build Dart.sln -c Release
+
+      - name: Run unit tests
+        run: dotnet test tests/Dart.Tests/Dart.Tests.csproj -c Release --no-build --verbosity normal

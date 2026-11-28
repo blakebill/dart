@@ -1,22 +1,57 @@
-node_modules/
-.pnpm-store/
-release/
-dist/
+# .NET / Visual Studio / WinUI 3 build outputs
+[Bb]in/
+[Oo]bj/
+AppPackages/
+BundleArtifacts/
+/publish/
+/release/
+/dist/
+/artifacts/
+*.nupkg
+*.snupkg
+*.msix
+*.msixbundle
+*.appx
+*.appxbundle
+
+# Test & coverage outputs
+TestResults/
+*.trx
+*.coverage
+*.coveragexml
+coverage*/
+
+# IDE & local build caches
+.vs/
+.idea/
+.local-build/
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/extensions.json
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.userprefs
+*.rsuser
+*.DotSettings.user
+
+# Bundled Mihomo runtime & GeoData (fetched via scripts/fetch-core.ps1)
+!/bin/
+/bin/*
+!/bin/README.md
+
+# Local backups & reference documents (not part of repository source)
+/backups/
+*.pdf
+
+# Runtime user data, generated previews, logs & OS artifacts
+/runtime/
+/build/icon.png
 *.log
+*.tmp
+*.bak
 .DS_Store
-
-bin/mihomo/
-
-# user data generated at runtime
-runtime/
-
-# generated icon preview (only icon.ico is needed for builds)
-build/icon.png
-
-bin/*.dll
-bin/*.so
-bin/*.dylib
-bin/*.srs
-bin/*.dat
-bin/*.mmdb
-bin/geodata-meta.json
+Thumbs.db
+Desktop.ini

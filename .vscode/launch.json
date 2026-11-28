@@ -1,0 +1,14 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug Dart (WinUI 3)",
+      "type": "coreclr",
+      "request": "launch",
+      "preLaunchTask": "build-debug",
+      "program": "${workspaceFolder}/src/Dart.App/bin/Debug/net10.0-windows10.0.19041.0/win-x64/Dart.exe",
+      "cwd": "${workspaceFolder}/src/Dart.App/bin/Debug/net10.0-windows10.0.19041.0/win-x64",
+      "console": "internalConsole"
+    }
+  ]
+}

@@ -1,114 +1,102 @@
 # Dart Network Control
 
-Dart is a Windows desktop proxy client built with Electron and Mihomo. It provides a native-feeling Windows 11 interface for profile management, routing, traffic inspection, TUN, system proxy control, and adaptive node selection.
+Dart is a native Windows 11 desktop proxy client built with **C# (.NET 10, NativeAOT-ready)**, **WinUI 3 (Windows App SDK)**, and **Mihomo**. It provides a genuine Windows 11 Mica & Fluent interface for profile management, routing, live traffic inspection, TUN, system proxy control, and adaptive Smart node selection.
 
 This is an independent project and is not affiliated with or endorsed by Mihomo or Zashboard.
 
 ## Highlights
 
-- Run either the official Mihomo release or the Dart customized Mihomo build.
-- Import Clash YAML, Base64 subscriptions, supported share links, and native
-  Mihomo profiles backed entirely by `proxy-providers`.
-- Generate and validate Mihomo YAML before starting the core.
-- Use system proxy or administrator-assisted TUN mode.
-- Choose Manual, Auto, Fallback, or Smart node selection.
-- Search and filter a bounded live connection view, then close one or all
-  matching connections without retaining the full runtime payload in the UI.
-- Preview profile updates, restore the previous version, and update remote
-  Clash rule lists, GeoData, the core, and the app in place.
-- Export a redacted diagnostic bundle and create process-based routing rules
-  from currently running Windows applications.
-- Keep the local controller protected with a per-run secret bound to loopback.
+- **Native Windows 11 WinUI 3 + Mica shell** with Per-Monitor V2 cross-DPI reflow, close-to-tray residency, 20-second deep-sleep UI visual-tree release, and `PowerManager` throttling for minimal background RAM and CPU footprint.
+- **Direct Win32 & AOT-safe native COM integration** (`wininet.dll`, `FirewallAPI.dll`, `iphlpapi.dll`, `advapi32.dll`, `taskschd.dll`, `IFileOpenDialog`/`IFileSaveDialog`, and on-demand `LocalSystem` `DartTunService` staged in `%ProgramFiles%\DartTunService` for zero-restart, zero-repeat-UAC TUN) without fragile shell scripts.
+- **Seamless Velopack updates** with automatic delta patching, proxy-aware downloads (with direct fallback), and automatic legacy Electron/NSIS & Inno Setup migration preserving `%APPDATA%\Dart`.
+- Run either the official Mihomo release or the Dart customized Mihomo build (`blakebill/mihomo`).
+- Import Clash YAML, Base64 subscriptions, share links (`vmess`, `vless`, `trojan`, `ss`, `hysteria2`/`hy2`, `tuic`, `anytls`), and native `proxy-providers`.
+- Generate and validate Mihomo YAML (`-t`) before starting the core.
+- Choose **Manual**, **Auto**, **Fallback**, or **Smart** node selection (EWMA + Welford variance + dual-probe blending + Page-Hinkley route-change consensus + multi-signal dial health).
+- Built-in diagnostic toolbox: One-Click Network Diagnostics, Route Inspector, RFC 1035 / DoT / DoH DNS Poisoning Comparator, Port Conflict Inspector, UWP Loopback Exemption Manager, Atomic Backup/Restore, and Redacted Support Bundle export.
 
 ## Requirements
 
-- Windows 10 or Windows 11 (x64)
-- Node.js 22 or newer for development
-- Administrator approval when enabling TUN
+- Windows 10 (19041+) or Windows 11 (x64)
+- .NET 10 SDK (`10.0.100` or newer) for building from source
+- Visual Studio 2022/2026 C++ Desktop Build Tools *(optional, required only when publishing with `-p:EnableNativeAot=true`)*
 
-## Quick start
+## Quick Build & Test
 
-1. Install Dart or run it from source.
-2. Add a Clash-compatible profile URL or supported share links.
-3. Select a node and routing mode.
-4. Start Mihomo, then enable system proxy or TUN as needed.
+```powershell
+# Fetch latest verified Mihomo & GeoData into ./bin/mihomo (required for live validation tests and running locally)
+./scripts/fetch-core.ps1
 
-## Development
+# Restore & build
+dotnet restore Dart.sln
+dotnet build Dart.sln -c Release
 
-```bash
-npm ci
-npm test
-npm run dev
+# Run unit tests
+dotnet test tests/Dart.Tests/Dart.Tests.csproj -c Release
+
+# Run application
+dotnet run --project src/Dart.App/Dart.App.csproj -c Release
 ```
 
-Useful commands:
+## Build Installer & Portable Package
 
-```bash
-npm run fetch-core
-npm run test:visual
-npm run dist
+Default installer packaging uses **Velopack** (restored automatically via `dotnet-tools.json`, no Inno Setup required). [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) is only required if building the optional backup installer with `-UseInnoSetup`:
+
+```powershell
+# Build self-contained portable ZIP + Velopack installer & delta packages into ./release
+./scripts/build-installer.ps1
+
+# Local build without querying GitHub for prior delta releases
+./scripts/build-installer.ps1 -SkipDeltaDownload
+
+# Portable ZIP only
+./scripts/build-installer.ps1 -PortableOnly
+
+# Optional backup Inno Setup 6 installer (Dart.Setup.<version>.exe)
+./scripts/build-installer.ps1 -UseInnoSetup
+
+# Optional NativeAOT build (requires MSVC link.exe + Windows SDK)
+./scripts/build-installer.ps1 -NativeAot
 ```
 
-`npm run fetch-core` downloads the customized Mihomo Windows binary and required GeoData into `bin/mihomo/`. Set `MIHOMO_VERSION` to pin a release; an empty value resolves the latest stable release.
-
-## Architecture
+## Solution Structure
 
 ```text
-Renderer (Fluent-style UI)
-        │ IPC through contextBridge
-        ▼
-Electron main process
-  ├─ profile and settings store
-  ├─ Mihomo config generator
-  ├─ core lifecycle and updater
-  ├─ system proxy and TUN control
-  ├─ Smart/Auto selection services
-  └─ diagnostics and connection sampling
-        │
-        ▼
-Mihomo process + authenticated loopback Clash API
+Dart.sln
+├─ dotnet-tools.json               Local .NET tool manifest pinning Velopack CLI (vpk)
+├─ src/Dart.Core/                  AOT-compatible core library (zero UI dependencies)
+│  ├─ Models/                      Strongly-typed settings, profile, dynamic version & runtime models
+│  ├─ Serialization/               System.Text.Json source-generated AOT context
+│  ├─ Storage/                     Split payload config.json v4 store, GZip history & backups
+│  ├─ Parsers/                     Clash YAML DOM parser, share-link parser, region & rule engines
+│  ├─ Converter/                   Mihomo YAML configuration builder
+│  ├─ Smart/                       Adaptive Smart selection model & persistence
+│  ├─ SystemIntegration/           Win32 P/Invoke, AOT-safe native COM (TaskScheduler, Shell dialogs), proxy, TUN, UWP loopback & legacy install migration
+│  ├─ Runtime/                     CoreManager, on-demand DartTunService, Clash HTTP/1.1 client, Updater, Toolbox & Controller
+│  └─ Localization/                Live zh-CN / en-US localization catalog
+├─ src/Dart.App/                   WinUI 3 desktop application
+│  ├─ Controls/                    Native XAML vector traffic area & sparkline charts
+│  ├─ Views/                       8 Fluent workspace tabs (Dashboard, Nodes, Profiles, Groups & Rules, Conns, Logs, Tools, Settings)
+│  ├─ Dialogs/                     13 feature ContentDialogs for editors, system management & diagnostics (+ TUN confirmation)
+│  └─ Services/                    Win32 Shell_NotifyIconW tray, unpackaged AppNotifications, Velopack lifecycle & delta updater
+└─ tests/Dart.Tests/               xUnit test suite for parsers, YAML builder, store, version, legacy migration, TUN service & Smart engine
 ```
 
-Important source areas:
+## Documentation
 
-```text
-src/main/core-manager.js       Core process, downloads, paths, and GeoData
-src/main/core-adapters.js      Mihomo runtime capabilities and release assets
-src/main/converter.js          Mihomo YAML configuration generation
-src/main/core-control.js       Lifecycle, selection, routing, and controller API
-src/main/operation-coordinator.js  Cancellation and mutation ordering
-src/main/backup-controller.js  Atomic backup selection, restore, and rollback
-src/main/subscription.js       Clash/share-link profile ingestion
-src/main/subscription-parser-service.js  Off-main-thread parsing for large profiles
-src/main/proxy-providers.js    Native Mihomo provider validation and inventory
-src/main/connection-snapshot-service.js  Bounded shared connection projections
-src/main/profile-history.js    Private, bounded one-version profile rollback
-src/main/diagnostic-bundle.js  Redacted local support bundle generation
-src/main/smart-selection.js    Long-term Smart selection model
-src/main/smart-model-store.js  Bounded, versioned Smart history persistence
-src/renderer/                  Desktop UI
-scripts/download-core.js       Reproducible Mihomo bundle acquisition
-```
+- [Development Guide](docs/DEVELOPMENT.md) — Prerequisites, building, debugging, testing, packaging, and contribution conventions
+- [Architecture Overview](docs/ARCHITECTURE.md) — Solution layering, runtime lifecycle, storage v4, elevated TUN helper, and Win32 integration
+- [WinUI 3 Design Contract](docs/DESIGN.md) — Shell layout, theme/contrast palette, deep sleep, power management, and AOT UI rules
+- [Smart Selection Specification](docs/smart-kernel.md) — Adaptive outbound selection model, scoring, switching rules, and persistence
+- [Bundled Core Assets](bin/README.md) — Fetching and verifying Mihomo and GeoData binaries into `bin/`
 
-## Smart selection
-
-Smart makes a stable long-term choice from latency, jitter, failures, connection feedback, signal decay, and network changes. Its bounded local history survives app restarts. The customized Mihomo Smart group can provide per-connection failover, while the GUI remains responsible for the long-term preferred node. Auto remains available as the simpler lowest-latency strategy.
-
-## Security and privacy
-
-- The controller listens on `127.0.0.1` and uses a randomly generated secret for every app run.
-- Profile credentials remain local unless the user explicitly exports a generated configuration.
-- Core and GeoData downloads must match trusted release SHA-256 metadata; installation fails closed when a digest is unavailable.
-- Subscription requests use Mihomo/Clash-compatible User-Agent values only.
-- No telemetry is implemented by Dart.
-
-## Bundled components
+## Bundled Components
 
 | Component | Purpose | License |
 | --- | --- | --- |
-| [Dart Mihomo fork](https://github.com/blakebill/mihomo) | Proxy runtime bundled with the installer | GPL-3.0-only |
+| [Dart Mihomo fork](https://github.com/blakebill/mihomo) | Default proxy runtime | GPL-3.0-only |
 | [Mihomo](https://github.com/MetaCubeX/mihomo) | Optional official runtime source | GPL-3.0-only |
-| [MetaCubeX meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat) | GeoIP, Geosite, and Country MMDB data | GPL-3.0-only |
-| [Zashboard](https://github.com/Zephyruso/zashboard) | Local controller panel downloaded on demand | MIT |
+| [MetaCubeX meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat) | GeoIP, Geosite, and MMDB data | GPL-3.0-only |
+| [Zashboard](https://github.com/Zephyruso/zashboard) | Local controller Web UI | MIT |
 
-The Dart application source is licensed under the MIT License. Bundled third-party components retain their own licenses.
+The Dart application source is licensed under the MIT License.

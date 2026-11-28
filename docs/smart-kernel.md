@@ -83,9 +83,9 @@ The three user modes adjust weighting rather than changing the model:
 The Settings view can restrict Smart to selected regions. Region codes are
 inferred locally from subscription node flags, common location labels, and
 country-code server domains; node endpoints are not sent to another service.
-The resulting allowlist is applied to the generated Smart group for both
-Mihomo, so runtime membership, background probes, selection, and
-force overrides all use the same candidate set.
+The resulting allowlist is applied to the generated Smart group for Mihomo, so
+runtime membership, background probes, selection, and force overrides all use
+the same candidate set.
 
 An empty allowlist means all regions. If a later subscription refresh renames
 every matching node, Smart temporarily falls back to all nodes instead of
@@ -130,14 +130,18 @@ by themselves.
 
 ## State and Privacy
 
-Smart history is session-scoped and bounded. It is cleared when the application
-closes and separated when the active profile, runtime, or network context
-changes. Stored profile data does not gain Smart telemetry.
+Smart history is bounded and persisted locally in `smart-model-state.json`
+under the application data directory (schema version 1, capped at 8 contexts and
+4 MB, atomically flushed at most once every 60 seconds and on shutdown). History
+is isolated by active profile, test URL, and physical network fingerprint
+(excluding virtual TUN adapters), and incompatible legacy Electron state files
+are backed up (`*.legacy.bak`) and cleanly reset on startup. Stored profile
+payloads do not gain Smart telemetry.
 
-The renderer receives node names and limited presentation metadata, not server
-addresses. Smart observations remain in the main process and are not included
-in exported diagnostics or backups unless a future export explicitly documents
-them.
+Smart observations remain inside `Dart.Core` (`SmartSelectionEngine`) and are
+not included in exported diagnostics or backups unless a future export
+explicitly documents them. The UI layer only consumes node display names,
+primary probe latency, and selection status rather than raw server endpoints.
 
 ## Limits
 

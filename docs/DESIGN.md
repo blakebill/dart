@@ -1,104 +1,68 @@
-# Dart renderer design contract
+# Dart WinUI 3 Design Contract
 
-This document defines the reusable visual and interaction rules for the main
-renderer. New pages should compose these primitives instead of adding another
-page-specific panel system.
+This document defines the visual, interaction, accessibility, and lifecycle conventions for `Dart.App` (WinUI 3 / Windows App SDK 1.7).
 
-## Tokens
+## 1. Shell, Backdrop & Windowing
 
-Base spacing, radii, control sizes and typography live in `style.css`.
+- **Backdrop**: Declarative Windows 11 `<MicaBackdrop Kind="Base" />` on `MainWindow.SystemBackdrop`. Avoid nested backdrop blurs inside child cards or dialogs.
+- **Title Bar**: Uses the official Windows App SDK `<TitleBar>` control (`AppTitleBar`) with `ExtendsContentIntoTitleBar = true`, `SetTitleBar(AppTitleBar)`, back button, pane toggle button, app icon (`ms-appx:///Assets/app-icon.png`), title, and dynamic version subtitle (`v{AppConstants.AppVersion}`).
+- **Window Geometry, Bounds & Per-Monitor V2 DPI**:
+  - Default logical launch size: `1180×760`
+  - Minimum logical size: `640×480`
+  - Window bounds are restored per nearest monitor DPI and saved with debounced persistence to `AppSettings`.
+  - Win32 subclassing (`DpiSubclassId`) handles `WM_GETMINMAXINFO`, `WM_ENTERSIZEMOVE`/`WM_EXITSIZEMOVE`, `WM_DISPLAYCHANGE`, `SPI_SETWORKAREA`, and non-reentrant `WM_DPICHANGED` (reconciling logical size asynchronously via `AppWindow.MoveAndResize` rather than calling `SetWindowPos` re-entrantly).
+  - Cross-monitor DPI transitions run a coalesced 120 ms two-stage reflow (`ScheduleCrossMonitorReflow` + `ResyncXamlContentSiteAfterDpiChange`) to work around the Windows App SDK 1.7 `DesktopWindowXamlSource` cross-DPI ContentSite scale stall.
+- **Adaptive Navigation**:
+  - Uses `<NavigationView PaneDisplayMode="Auto">` with `ExpandedModeThresholdWidth="1008"`, `OpenPaneLength="204"`, and `CompactPaneLength="48"`.
+  - Sidebar footer hosts a compact **Profile & Power Capsule** (profile switcher dropdown/icon, live core status dot, compact down/up speed indicator, and core start/stop toggle) plus Settings and Theme switcher items.
 
-- Spacing uses `--space-1` through `--space-6`.
-- Inputs and selects use `--control-height` and `--field-width`.
-- Compact command actions use `--control-height-compact`.
-- Cards use `--radius-card`; page panels use `--radius-panel`.
-- Typography uses the shared 9/10/11/12/13/15/17/20px `--font-*` scale.
-  Page, section, body, UI, caption and metric text must use the matching
-  token rather than introducing page-local font sizes.
-- Theme colors must use semantic variables such as `--surface`, `--border`,
-  `--text-dim` and `--accent`; components must not introduce fixed light-only
-  colors.
+## 2. Workspace Pages & Dialogs
 
-One-off dimensions are acceptable for data visualizations and virtualized row
-geometry, but should include a comment explaining the constraint.
+- **Lazy Page Hosting**: `MainWindow` hosts **8** top-level `IShellPage` views inside a scrollable `<Frame CacheSize="2" MaxWidth="1280">`:
+  1. `dashboard` (`DashboardView`) — Core status, quick mode/proxy/TUN toggles, live throughput chart, active node & summary cards
+  2. `nodes` (`NodesView`) — Node list, search/filter, region/group switching, delay tests, Smart overrides
+  3. `subs` (`ProfilesView`) — Subscription & local profile management, import, refresh, raw editor, history rollback
+  4. `rules` (`RulesView` / `PolicyGroupsAndRulesView.cs`) — Policy groups overview, local rules & remote rule-sets
+  5. `conns` (`ConnectionsView`) — Live active connections inspector with search, sort, and close actions
+  6. `logs` (`LogsView`) — Coalesced (150 ms) real-time Mihomo & GUI log viewer with level filtering
+  7. `tools` (`ToolsView`) — Diagnostic & maintenance entry cards
+  8. `settings` (`SettingsView`) — Core, proxy, TUN, DNS, Smart mode/regions, startup, language, and theme settings
+- **Modal Dialogs (`AppDialogs`)**: 13 feature `ContentDialog`s (Local Rule, Remote Rule, Raw Profile Editor, Core Manager, Smart Regions, GeoData, UWP Loopback, Route Inspector, Network Diagnostics, Config Checker, Port Inspector, Backup & Restore, DNS Comparator) plus a TUN elevation confirmation dialog. `ContentDialogMaxWidth` is set to `720` in `App.xaml` so editors and inspectors breathe without clipping.
+- **Inline Feedback**: Non-modal `<InfoBar x:Name="GlobalToast">` sits above the page `Frame`. `ShowToast` closes and re-opens `IsOpen` so screen readers reliably announce consecutive messages.
+- **Keyboard Shortcuts**:
+  - `Ctrl+1` .. `Ctrl+7`: Switch main workspace tabs
+  - `Ctrl+,`: Open Settings
+  - `Ctrl+F`: Focus active page search box (`IShellPage.FocusSearchBox()`)
+  - `Ctrl+R` / `F5`: Refresh active page
+  - `Alt+Left`: Navigate back
 
-## Components
+## 3. Tray Residency, Deep Sleep & Power Management
 
-### Page header
+- **System Tray (`SystemTrayIcon`)**: Direct Win32 `Shell_NotifyIconW` message window with state-specific icons (`tray-stopped.png`, `tray-running.png`, `tray-tun.png`), context menu (toggle core, system proxy, mode switching, open window, quit), `TaskbarCreated` Explorer-restart recovery, and `WM_ENDSESSION` clean shutdown.
+- **Background Notifications (`AppNotificationService`)**: Unpackaged Windows App SDK `AppNotificationManager` registers only in the surviving unelevated primary instance (skipped when elevated or running with `--data-dir`). When the window is hidden in tray and `Settings.Notifications` is enabled, controller alerts surface as native Windows notifications that deep-link to the target tab on click.
+- **20-Second Deep Sleep**:
+  - Closing the main window hides it to the tray (`HideToTray()`), stops foreground timers/polling, dismisses active dialogs, and schedules a 20-second one-shot timer.
+  - After 20 seconds hidden, `EnterDeepSleep()` releases cached page visual trees (`ContentFrame.CacheSize = 0`, `BackStack.Clear()`, `Content = null`) **without closing the `Window`** (closing the last WinUI 3 `Window` terminates `Application.Start()` and risks `Microsoft.UI.Xaml.dll` teardown crashes).
+  - Simultaneously trims `AppStore`, `UwpLoopbackService`, and idle `ConnectionSnapshotService` caches, then runs LOH-compacting GC and `SetProcessWorkingSetSize(-1, -1)` while `DartController` keeps Mihomo, system proxy, and Smart selection active.
+- **Power Awareness (`PowerManager`)**:
+  - `App` subscribes to Windows App SDK `PowerManager` display, Energy Saver, and battery events.
+  - When `IsDisplayOff` is true, foreground chart, traffic, state, and log UI updates are skipped entirely.
+  - When `IsLowPowerState` is true (Energy Saver active or discharging below 25%), non-critical UI polling backs off automatically.
 
-Each tab has one `h1`. The top bar mirrors the active navigation label without
-decorative emoji. A page begins with either a command bar or a grouped canvas
-section.
+## 4. Visual System, Accessibility & AOT Rules
 
-### Panel and card
-
-- Use `.workspace-section` for grouped configuration content.
-- Use `.panel` for dashboard modules.
-- Use `.live-data-surface` for nodes, connections and logs.
-- Do not wrap one of these surfaces in another decorative panel.
-- Mica belongs to the window background. Content surfaces use the stable
-  `--surface` or `--field` fills and must not add another backdrop blur.
-
-### Menus
-
-Dropdown, context and overflow menus share `--menu-surface`, `--menu-border`
-and `--menu-shadow`. They must remain 92–96% opaque, support keyboard
-navigation and close on Escape or an outside pointer action.
-
-### Command bar
-
-Use `.workspace-commandbar` as the first child of a live data surface. Status
-copy grows; filters follow; counts use `.commandbar-count`; the primary action
-is last.
-
-### Form field
-
-Labels must remain visible unless the surrounding component provides an
-equivalent accessible name. Text inputs and selects in label-control rows use
-`--field-width`. Large editors and URL entry rows may use
-`--field-width-wide` or flexible width.
-
-### Empty state
-
-Use `App.ui.renderEmptyState()`. Empty states contain:
-
-1. One Fluent/MDL2 icon.
-2. A short explanation.
-3. One recovery action when the user can resolve the state elsewhere.
-
-### Actions
-
-A section should expose at most one primary action. Destructive actions use
-the danger styles and must not visually compete with the normal primary path.
-Profile cards keep Enable and Update visible; editing and destructive actions
-belong in the accessible overflow menu.
-
-## Responsive behavior
-
-- The primary desktop design baseline is 1280x800.
-- At that baseline, the workspace uses the 0.9.7 rhythm: a 24px content inset,
-  20px panel padding and an expanded 208px sidebar.
-- Compact windows remain usable down to the supported 880x600 minimum without
-  horizontal overflow.
-- Tool cards use three columns on desktop, two below 1100px and one below
-  720px.
-- Settings controls stay equal-width; the unified save bar remains reachable
-  and may stack on narrow layouts. The save bar is hidden until a draft changes.
-- Dashboard runtime events remain bounded to six compact entries and network
-  quality uses the shared typography scale.
-- Data lists own their scrolling. The window should not scroll while nodes,
-  connections or logs update.
-
-## Visual regression
-
-Run `npm run test:visual` to compare deterministic Electron captures with
-`test/visual-baselines`. Run `npm run test:visual:update` only after reviewing
-an intentional design change. Committed pixel baselines are canonical captures
-from the pinned Windows Server 2025 runner. Use the `Refresh Visual Baselines`
-workflow to regenerate them; do not commit captures produced by another OS or
-graphics stack.
-
-Visual fixtures disable motion, use fixed state and never access user
-subscriptions or runtime data. Retina captures are normalized to logical
-pixels. The visual suite also asserts overflow, dashboard height, settings
-control widths, dirty save-bar state, profile overflow actions and tool grids.
+- **Surface & Theme Palette (`UiKit` & `App.xaml`)**:
+  - `App.xaml` merges `XamlControlsResources` first, defines `ThemeDictionaries` (`Light`, `Default`, `HighContrast`) for `DartSelectedCard*` brushes, and provides `SelectedCardButtonStyle` (deepening accent blue on hover/press via `BrushTransition` instead of reverting to default button hover).
+  - `UiKit` maintains live theme-synced `SolidColorBrush` instances (`LiveLayerSurface`, `LiveCardSurface`, `LiveSubCardSurface`, borders, dividers, primary/subtle text, accent selection) synchronized via `UiKit.SyncThemePalette(isDark)`.
+  - Supports **Light**, **Dark**, **System**, and **Windows Contrast Themes** (Aquatic, Desert, Dusk, Night sky via `AccessibilitySettings.HighContrast` + `UISettings.GetColorValue`).
+  - Semantic status foregrounds (`AccessibleSuccessColor`, `AccessibleWarningColor`, `AccessibleDangerColor`, `AccessibleAccentColor`) target WCAG 2.0 G18 (`>= 4.5:1`) contrast.
+  - Standard geometry follows a compact 4-epx spacing grid (`8px` card corner radius via `MakePanel` / `MakeLayerContainer` / `MakeSettingsCard` / `MakeSettingsExpander`, `6px` sub-panels via `MakeSubPanel`).
+- **Motion & Accessibility**:
+  - `UiKit.AreAnimationsEnabled()` honors Windows animation preferences (`SuppressNavigationTransitionInfo` when disabled).
+  - Pages, landmarks, section headings (`HeadingLevel`), icons (`AccessibilityView.Raw`), and labeled controls (`AutomationProperties.LabeledBy` / `Name` / `HelpText`) are wired explicitly.
+- **Native Charts (`TrafficChartControl`)**:
+  - Uses native WinUI XAML vector primitives (`Canvas`, `Polygon` gradient area fills, `Polyline` strokes, live endpoint `Ellipse`s) with a 60-second ring buffer updated at 1 Hz—no external 2D/DirectX chart library required.
+- **AOT & Trimming Safety**:
+  - Both `Dart.Core` and `Dart.App` compile with `IsAotCompatible = true`. Keep UI and core code reflection-free: avoid reflection-based XAML `{Binding}` and always use `DartJsonContext` source-generated serialization.
+- **Live Localization**:
+  - All user-facing strings route through `I18n.T(...)` in `Dart.Core.Localization` and update in-place when switching between `zh` (`zh-CN`) and `en` (`en-US`).

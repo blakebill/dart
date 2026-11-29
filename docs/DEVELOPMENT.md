@@ -9,8 +9,7 @@ This guide covers environment setup, building, debugging, testing, packaging, an
 | Windows | Windows 10 (19041+) or Windows 11 (`x64`) | Required for WinUI 3 / Windows App SDK & Win32 P/Invoke |
 | .NET SDK | `.NET 10` (`10.0.100+`, pinned in `global.json` with `rollForward: latestFeature`) | Compiling `Dart.Core`, `Dart.App`, and `Dart.Tests` |
 | PowerShell | Windows PowerShell 5.1+ or PowerShell 7 (`pwsh`) | Running `scripts/*.ps1` |
-| Velopack CLI (`vpk`) | Pinned in `dotnet-tools.json` (`1.2.161`, restored via `dotnet tool restore`) | Default installer & delta patch packaging (`Dart-win-Setup.exe`, `.nupkg`, `releases.win.json`) |
-| Inno Setup 6 *(optional)* | `winget install JRSoftware.InnoSetup` | Required only for backup `-UseInnoSetup` installer builds (`Dart.Setup.<version>.exe`) |
+| Velopack CLI (`vpk`) | Pinned in `dotnet-tools.json` (`1.2.161`, restored via `dotnet tool restore`) | Installer & delta patch packaging (`Dart-win-Setup.exe`, `.nupkg`, `releases.win.json`) |
 | VS 2022/2026 C++ Build Tools *(optional)* | MSVC `link.exe` + Windows SDK | Required only for `-NativeAot` publishing (`-p:EnableNativeAot=true`) |
 
 Core NuGet dependencies (managed in project files and monitored by `.github/dependabot.yml`):
@@ -30,10 +29,9 @@ Dart.sln
 ├─ tests/Dart.Tests/               xUnit unit & Mihomo live-validation test suite
 ├─ scripts/
 │  ├─ fetch-core.ps1               Downloads & SHA-256-verifies Mihomo + MetaCubeX GeoData into bin/
-│  ├─ build-installer.ps1          Publishes win-x64 portable ZIP + Velopack installer/delta packages (or backup Inno Setup) into release/
+│  ├─ build-installer.ps1          Publishes win-x64 portable ZIP + Velopack installer/delta packages into release/
 │  └─ release-metadata.ps1         Emits release/sbom.cdx.json (CycloneDX 1.5) and SHA256SUMS.txt
 └─ build/
-   ├─ Dart.iss                     Backup Inno Setup 6 installer script (`-UseInnoSetup`)
    ├─ icon.ico                     Application & installer icon
    └─ icon-source.png              Source icon artwork
 ```
@@ -110,9 +108,6 @@ Test suites in `tests/Dart.Tests/`:
 # Portable ZIP only
 ./scripts/build-installer.ps1 -PortableOnly
 
-# Optional backup Inno Setup 6 installer (requires ISCC.exe)
-./scripts/build-installer.ps1 -UseInnoSetup
-
 # Optional NativeAOT build (requires MSVC C++ Desktop Build Tools)
 ./scripts/build-installer.ps1 -NativeAot
 
@@ -121,17 +116,16 @@ Test suites in `tests/Dart.Tests/`:
 ```
 
 Outputs generated in `release/` (ignored by Git):
-- `Dart-win-Setup.exe` *(Velopack wizard-free installer; default)*
+- `Dart-win-Setup.exe` *(Velopack wizard-free installer)*
 - `Dart-<version>-full.nupkg` and `Dart-<version>-delta.nupkg` *(when a prior Velopack release exists on GitHub)*
 - `releases.win.json` and `RELEASES` *(Velopack update feed metadata)*
 - `Dart.Portable.<version>.win-x64.zip` *(self-contained portable archive)*
-- `Dart.Setup.<version>.exe` *(only when `-UseInnoSetup` is passed)*
 - `sbom.cdx.json` *(CycloneDX 1.5 SBOM generated from `bin/manifest.json`)*
 - `SHA256SUMS.txt`
 
 Note that `build-installer.ps1` bundles only whitelisted files from `bin/` (`manifest.json` and `mihomo/{mihomo.exe, geoip.dat, geosite.dat, country.mmdb, ASN.mmdb, geodata-meta.json}`), excluding stray local binaries and `cache.db`.
 
-For Velopack installs, `VelopackLifecycle` + `LegacyInstallMigrationService` automatically uninstall legacy Electron/NSIS (`0.9.x`) and Inno Setup (`1.0.x`) installations on first install while preserving `%APPDATA%\Dart` (and restoring shortcuts if NSIS removed them), and clean up `DartTunService` and `Dart-AutoStart` on uninstall. The backup Inno Setup script (`build/Dart.iss`) performs equivalent process, service, auto-start, and legacy Electron cleanup.
+For Velopack installs, `VelopackLifecycle` + `LegacyInstallMigrationService` automatically uninstall legacy Electron/NSIS (`0.9.x`) and Inno Setup (`1.0.x`) installations on first install while preserving `%APPDATA%\Dart` (and restoring shortcuts if NSIS removed them), and clean up `DartTunService` and `Dart-AutoStart` on uninstall.
 
 ### CI / GitHub Actions
 

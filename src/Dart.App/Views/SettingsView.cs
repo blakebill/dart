@@ -542,14 +542,33 @@ public sealed partial class SettingsView : Page, IShellPage
                     }
                     else
                     {
+                        if (!string.IsNullOrWhiteSpace(result.VelopackFailureReason))
+                            _ctrl.Core.AppendGuiLog($"Velopack update feed unavailable: {result.VelopackFailureReason}");
+
                         var isLegacyInstalled = File.Exists(Path.Combine(AppContext.BaseDirectory, "unins000.exe"));
-                        _updateInfoBar.Message = isLegacyInstalled
-                            ? (isEn
+                        var hasVerifiedFallback = result.FallbackInfo is { DownloadUrl: not null, Sha256: not null };
+                        if (result.IsInstalledApp)
+                        {
+                            _updateInfoBar.Message = hasVerifiedFallback
+                                ? (isEn
+                                    ? $"Update available: v{result.LatestVersion} (delta feed unavailable — click to download and run the installer)"
+                                    : $"发现新版本：v{result.LatestVersion}（自动增量通道暂时不可用，可点击下载新版安装程序直接升级）")
+                                : (isEn
+                                    ? $"Update available: v{result.LatestVersion} (automatic update feed unavailable — open GitHub Releases to download)"
+                                    : $"发现新版本：v{result.LatestVersion}（自动更新通道暂时不可用，请点击前往 GitHub 手动下载）");
+                        }
+                        else if (isLegacyInstalled)
+                        {
+                            _updateInfoBar.Message = isEn
                                 ? $"Update available: v{result.LatestVersion} (click to migrate to automatic updates)"
-                                : $"发现新版本：v{result.LatestVersion}（点击下载新版并自动切换为免向导更新）")
-                            : (isEn
+                                : $"发现新版本：v{result.LatestVersion}（点击下载新版并自动切换为免向导更新）";
+                        }
+                        else
+                        {
+                            _updateInfoBar.Message = isEn
                                 ? $"Update available: v{result.LatestVersion} (portable build — open GitHub Releases to download)"
-                                : $"发现新版本：v{result.LatestVersion}（当前为便携版，点击前往 GitHub 下载新版）");
+                                : $"发现新版本：v{result.LatestVersion}（当前为便携版，点击前往 GitHub 下载新版）";
+                        }
                     }
                     UpdateInstallButtonLabel(isEn);
                     _installUpdateBtn.Visibility = Visibility.Visible;
@@ -641,9 +660,9 @@ public sealed partial class SettingsView : Page, IShellPage
                 }
             }
 
-            // Legacy Inno installed build: download & launch verified Velopack Setup.exe to migrate automatically
+            // Installed build whose Velopack feed was unavailable, or legacy Inno build: download & launch verified Setup.exe
             var isLegacyInstalled = File.Exists(Path.Combine(AppContext.BaseDirectory, "unins000.exe"));
-            if (isLegacyInstalled && result.FallbackInfo is { DownloadUrl: not null, Sha256: not null } fallback)
+            if ((result.IsInstalledApp || isLegacyInstalled) && result.FallbackInfo is { DownloadUrl: not null, Sha256: not null } fallback)
             {
                 _isUpdatingApp = true;
                 _installUpdateBtn.IsEnabled = false;
@@ -874,7 +893,8 @@ public sealed partial class SettingsView : Page, IShellPage
         {
             _installUpdateBtn.Content = isEn ? "Update & Restart" : "立即更新并重启";
         }
-        else if (File.Exists(Path.Combine(AppContext.BaseDirectory, "unins000.exe")))
+        else if ((_lastUpdateCheck is { IsInstalledApp: true } || File.Exists(Path.Combine(AppContext.BaseDirectory, "unins000.exe")))
+                 && _lastUpdateCheck?.FallbackInfo is { DownloadUrl: not null, Sha256: not null })
         {
             _installUpdateBtn.Content = isEn ? "Download & Upgrade" : "下载并升级";
         }

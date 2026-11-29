@@ -30,17 +30,25 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 
 Write-Host "=== Building Dart Network Control v$Version ===" -ForegroundColor Cyan
 
-if (-not $SkipTests) {
-    Write-Host "[1/6] Running unit tests..." -ForegroundColor Yellow
-    dotnet test (Join-Path $RepoRoot "tests\Dart.Tests\Dart.Tests.csproj") -c Release -p:Platform=x64
-    if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE." }
+$requiredCoreFiles = @(
+    $MihomoExe,
+    (Join-Path $BinDir "mihomo\geoip.dat"),
+    (Join-Path $BinDir "mihomo\geosite.dat"),
+    (Join-Path $BinDir "mihomo\country.mmdb")
+)
+$missingCoreFiles = @($requiredCoreFiles | Where-Object { -not (Test-Path $_) })
+
+if (-not $SkipFetchCore -and $missingCoreFiles.Count -gt 0) {
+    Write-Host "[1/6] Fetching Mihomo core and GeoData..." -ForegroundColor Yellow
+    & (Join-Path $PSScriptRoot "fetch-core.ps1")
+} elseif ($missingCoreFiles.Count -gt 0) {
+    Write-Warning "Bundled Mihomo/GeoData missing ($($missingCoreFiles.Count) file(s)); continuing without pre-bundled core."
 }
 
-if (-not $SkipFetchCore -and -not (Test-Path $MihomoExe)) {
-    Write-Host "[2/6] Fetching Mihomo core and GeoData..." -ForegroundColor Yellow
-    & (Join-Path $PSScriptRoot "fetch-core.ps1")
-} elseif (-not (Test-Path $MihomoExe)) {
-    Write-Warning "Bundled mihomo.exe not found at $MihomoExe (continuing without pre-bundled core)."
+if (-not $SkipTests) {
+    Write-Host "[2/6] Running unit tests..." -ForegroundColor Yellow
+    dotnet test (Join-Path $RepoRoot "tests\Dart.Tests\Dart.Tests.csproj") -c Release -p:Platform=x64
+    if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE." }
 }
 
 Write-Host "[3/6] Publishing self-contained WinUI 3 x64 app..." -ForegroundColor Yellow

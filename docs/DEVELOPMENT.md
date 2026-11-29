@@ -105,7 +105,7 @@ Test suites in `tests/Dart.Tests/`:
 ### Local Packaging (`scripts/build-installer.ps1`)
 
 ```powershell
-# Default build: tests + fetch core (if missing) + win-x64 publish + portable ZIP + Velopack installer & delta packages + SBOM/checksums
+# Default build: fetch core (if missing) + tests + win-x64 publish + portable ZIPs + Velopack installer & delta packages + SBOM/checksums
 ./scripts/build-installer.ps1
 
 # Local Velopack build without downloading prior GitHub releases for delta generation

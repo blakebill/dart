@@ -29,13 +29,6 @@ public sealed partial class TrafficChartControl : UserControl
     private readonly PointCollection _upFillPts = [];
     private readonly Line[] _gridLines = [new(), new(), new()];
     private readonly TextBlock[] _yLabels = [new(), new(), new()];
-    private int _appliedThemeKey = -1;
-    private double _lastLayoutW = -1;
-    private double _lastLayoutH = -1;
-    private double _lastMaxScale = -1;
-    private bool _renderedFlatZero;
-    private bool _lastShowDown = true;
-    private bool _lastShowUp = true;
 
     public bool ShowDownload { get; set; } = true;
     public bool ShowUpload { get; set; } = true;
@@ -130,15 +123,10 @@ public sealed partial class TrafficChartControl : UserControl
 
     public void PushSample(long upBytesPerSec, long downBytesPerSec)
     {
-        var down = Math.Max(0, downBytesPerSec);
-        var up = Math.Max(0, upBytesPerSec);
-        if (_renderedFlatZero && down == 0 && up == 0)
-            return;
-
         Array.Copy(_downSamples, 1, _downSamples, 0, _capacity - 1);
         Array.Copy(_upSamples, 1, _upSamples, 0, _capacity - 1);
-        _downSamples[^1] = down;
-        _upSamples[^1] = up;
+        _downSamples[^1] = Math.Max(0, downBytesPerSec);
+        _upSamples[^1] = Math.Max(0, upBytesPerSec);
         Redraw();
     }
 
@@ -147,7 +135,6 @@ public sealed partial class TrafficChartControl : UserControl
         Array.Clear(_downSamples);
         Array.Clear(_upSamples);
         PeakBytesPerSec = 0;
-        _renderedFlatZero = false;
         Redraw();
     }
 
@@ -157,55 +144,43 @@ public sealed partial class TrafficChartControl : UserControl
         var h = ActualHeight;
         if (w <= 4 || h <= 4 || Visibility == Visibility.Collapsed) return;
 
-        var themeKey = (UiKit.IsDarkTheme ? 1 : 0) | (UiKit.IsHighContrast ? 2 : 0);
-        var themeChanged = themeKey != _appliedThemeKey;
-        if (themeChanged)
+        // Adapt strokes & labels for Light, Dark, and High Contrast (PDF pp. 51-57) using cached brushes
+        var gridStroke = UiKit.IsHighContrast
+            ? UiKit.DividerBrush()
+            : UiKit.BrushOf(Color.FromArgb(UiKit.IsDarkTheme ? (byte)36 : (byte)28, 148, 163, 184));
+        var labelForeground = UiKit.IsHighContrast
+            ? UiKit.PrimaryTextBrush()
+            : UiKit.SubtleTextBrush();
+
+        var downColor = UiKit.IsHighContrast
+            ? UiKit.AccessibleSuccessColor()
+            : (UiKit.IsDarkTheme ? Color.FromArgb(255, 52, 211, 153) : Color.FromArgb(255, 16, 185, 129));
+        var upColor = UiKit.IsHighContrast
+            ? UiKit.AccessibleAccentColor()
+            : (UiKit.IsDarkTheme ? Color.FromArgb(255, 56, 189, 248) : Color.FromArgb(255, 14, 165, 233));
+
+        var downStroke = UiKit.BrushOf(downColor);
+        var upStroke = UiKit.BrushOf(upColor);
+        var dotRing = UiKit.IsHighContrast
+            ? UiKit.PrimaryTextBrush()
+            : UiKit.BrushOf(UiKit.IsDarkTheme ? Color.FromArgb(235, 32, 32, 32) : Color.FromArgb(235, 255, 255, 255));
+
+        _downLine.Stroke = downStroke;
+        _upLine.Stroke = upStroke;
+        _downLiveDot.Fill = downStroke;
+        _upLiveDot.Fill = upStroke;
+        _downLiveDot.Stroke = dotRing;
+        _upLiveDot.Stroke = dotRing;
+
+        if (_downFill.Fill is LinearGradientBrush df && df.GradientStops.Count >= 2)
         {
-            _appliedThemeKey = themeKey;
-            // Adapt strokes & labels for Light, Dark, and High Contrast (PDF pp. 51-57) using cached brushes
-            var gridStroke = UiKit.IsHighContrast
-                ? UiKit.DividerBrush()
-                : UiKit.BrushOf(Color.FromArgb(UiKit.IsDarkTheme ? (byte)36 : (byte)28, 148, 163, 184));
-            var labelForeground = UiKit.IsHighContrast
-                ? UiKit.PrimaryTextBrush()
-                : UiKit.SubtleTextBrush();
-
-            var downColor = UiKit.IsHighContrast
-                ? UiKit.AccessibleSuccessColor()
-                : (UiKit.IsDarkTheme ? Color.FromArgb(255, 52, 211, 153) : Color.FromArgb(255, 16, 185, 129));
-            var upColor = UiKit.IsHighContrast
-                ? UiKit.AccessibleAccentColor()
-                : (UiKit.IsDarkTheme ? Color.FromArgb(255, 56, 189, 248) : Color.FromArgb(255, 14, 165, 233));
-
-            var downStroke = UiKit.BrushOf(downColor);
-            var upStroke = UiKit.BrushOf(upColor);
-            var dotRing = UiKit.IsHighContrast
-                ? UiKit.PrimaryTextBrush()
-                : UiKit.BrushOf(UiKit.IsDarkTheme ? Color.FromArgb(235, 32, 32, 32) : Color.FromArgb(235, 255, 255, 255));
-
-            _downLine.Stroke = downStroke;
-            _upLine.Stroke = upStroke;
-            _downLiveDot.Fill = downStroke;
-            _upLiveDot.Fill = upStroke;
-            _downLiveDot.Stroke = dotRing;
-            _upLiveDot.Stroke = dotRing;
-
-            if (_downFill.Fill is LinearGradientBrush df && df.GradientStops.Count >= 2)
-            {
-                df.GradientStops[0].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)96 : (byte)72, downColor.R, downColor.G, downColor.B);
-                df.GradientStops[1].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)10 : (byte)4, downColor.R, downColor.G, downColor.B);
-            }
-            if (_upFill.Fill is LinearGradientBrush uf && uf.GradientStops.Count >= 2)
-            {
-                uf.GradientStops[0].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)86 : (byte)64, upColor.R, upColor.G, upColor.B);
-                uf.GradientStops[1].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)10 : (byte)4, upColor.R, upColor.G, upColor.B);
-            }
-
-            for (var i = 0; i < 3; i++)
-            {
-                _gridLines[i].Stroke = gridStroke;
-                _yLabels[i].Foreground = labelForeground;
-            }
+            df.GradientStops[0].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)96 : (byte)72, downColor.R, downColor.G, downColor.B);
+            df.GradientStops[1].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)10 : (byte)4, downColor.R, downColor.G, downColor.B);
+        }
+        if (_upFill.Fill is LinearGradientBrush uf && uf.GradientStops.Count >= 2)
+        {
+            uf.GradientStops[0].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)86 : (byte)64, upColor.R, upColor.G, upColor.B);
+            uf.GradientStops[1].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)10 : (byte)4, upColor.R, upColor.G, upColor.B);
         }
 
         double peak = 1024;
@@ -219,45 +194,25 @@ public sealed partial class TrafficChartControl : UserControl
         if (actualMax > peak) peak = actualMax;
         var maxScale = peak * 1.22;
 
-        var sizeChanged = Math.Abs(w - _lastLayoutW) > 0.5 || Math.Abs(h - _lastLayoutH) > 0.5;
-        var scaleChanged = Math.Abs(maxScale - _lastMaxScale) > 0.5;
-        var seriesToggleChanged = ShowDownload != _lastShowDown || ShowUpload != _lastShowUp;
-
-        if (sizeChanged || scaleChanged)
+        ReadOnlySpan<double> ratios = [0.10, 0.52, 0.94];
+        ReadOnlySpan<double> values = [maxScale, maxScale * 0.5, 0];
+        for (var i = 0; i < 3; i++)
         {
-            _lastLayoutW = w;
-            _lastLayoutH = h;
-            _lastMaxScale = maxScale;
+            var y = h * ratios[i];
+            _gridLines[i].Stroke = gridStroke;
+            _gridLines[i].X1 = 0;
+            _gridLines[i].X2 = w;
+            _gridLines[i].Y1 = y;
+            _gridLines[i].Y2 = y;
 
-            ReadOnlySpan<double> ratios = [0.10, 0.52, 0.94];
-            ReadOnlySpan<double> values = [maxScale, maxScale * 0.5, 0];
-            for (var i = 0; i < 3; i++)
-            {
-                var y = h * ratios[i];
-                if (sizeChanged)
-                {
-                    _gridLines[i].X1 = 0;
-                    _gridLines[i].X2 = w;
-                    _gridLines[i].Y1 = y;
-                    _gridLines[i].Y2 = y;
-                    Canvas.SetLeft(_yLabels[i], 4);
-                    Canvas.SetTop(_yLabels[i], Math.Max(0, y - 14));
-                }
-
-                var labelText = I18n.FormatCompactAxisRate(values[i]);
-                if (!string.Equals(_yLabels[i].Text, labelText, StringComparison.Ordinal))
-                    _yLabels[i].Text = labelText;
-            }
+            _yLabels[i].Foreground = labelForeground;
+            _yLabels[i].Text = I18n.FormatCompactAxisRate(values[i]);
+            Canvas.SetLeft(_yLabels[i], 4);
+            Canvas.SetTop(_yLabels[i], Math.Max(0, y - 14));
         }
 
-        if (_renderedFlatZero && actualMax == 0 && !sizeChanged && !themeChanged && !seriesToggleChanged)
-            return;
-
-        _lastShowDown = ShowDownload;
-        _lastShowUp = ShowUpload;
         UpdateSeriesGeometry(_downSamples, ShowDownload, w, h, maxScale, _downLine, _downFill, _downLiveDot, _downLinePts, _downFillPts);
         UpdateSeriesGeometry(_upSamples, ShowUpload, w, h, maxScale, _upLine, _upFill, _upLiveDot, _upLinePts, _upFillPts);
-        _renderedFlatZero = actualMax == 0;
     }
 
     private void UpdateSeriesGeometry(

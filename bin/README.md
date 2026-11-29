@@ -16,9 +16,9 @@
 ./scripts/fetch-core.ps1
 
 # Pin a specific Mihomo version (parameter or environment variable)
-./scripts/fetch-core.ps1 -MihomoVersion 1.19.34-dart.20
+./scripts/fetch-core.ps1 -MihomoVersion 1.19.29-dart.18
 # or
-$env:MIHOMO_VERSION = "1.19.34-dart.20"; ./scripts/fetch-core.ps1
+$env:MIHOMO_VERSION = "1.19.29-dart.18"; ./scripts/fetch-core.ps1
 
 # Optional: override target architecture (default: amd64) or pass GITHUB_TOKEN to avoid API rate limits
 $env:MIHOMO_ARCH = "amd64"
@@ -32,4 +32,4 @@ Leave `MIHOMO_VERSION` empty to resolve the latest stable `*-dart.*` release aut
 
 - **SHA-256 verification**: `fetch-core.ps1` requires trusted `sha256:` release asset digests from the GitHub Releases API and verifies every downloaded archive/file before placing it in `bin/mihomo/`.
 - **Git tracking**: All generated binaries, data files, staging folders (`.stage-*`), and `manifest.json` under `bin/` are ignored by `.gitignore`; only `bin/README.md` is tracked.
-- **Packaging**: `./scripts/build-installer.ps1` (and `.github/workflows/release.yml`) copies only whitelisted assets (`bin/manifest.json` and `bin/mihomo/{mihomo.exe, geoip.dat, geosite.dat, country.mmdb, ASN.mmdb, geodata-meta.json}`, excluding stray local executables and `cache.db`) into `publish/Dart/bin/`, which is bundled into the portable ZIP (`Dart.Portable.<version>.win-x64.zip`) and the Velopack installer (`Dart-win-Setup.exe` + `.nupkg` packages).
+- **Packaging**: `./scripts/build-installer.ps1` (and `.github/workflows/release.yml`) copies only whitelisted assets (`bin/manifest.json` and `bin/mihomo/{mihomo.exe, geoip.dat, geosite.dat, country.mmdb, ASN.mmdb, geodata-meta.json}`, excluding stray local executables and `cache.db`) into `publish/Dart/bin/`, which is bundled into the portable ZIP (`Dart.Portable.<version>.win-x64.zip`) and the Velopack installer (`Dart-win-Setup.exe` + `.nupkg` packages, or `Dart.Setup.<version>.exe` when passing `-UseInnoSetup`).

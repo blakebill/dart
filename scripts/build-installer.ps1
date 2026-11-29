@@ -5,8 +5,10 @@ param(
     [switch]$SkipFetchCore,
     [switch]$PortableOnly,
     [switch]$SkipDeltaDownload,
+    [switch]$UseInnoSetup,
     [string]$PreviousReleaseRepo = "https://github.com/blakebill/dart",
-    [string]$GitHubToken = ""
+    [string]$GitHubToken = "",
+    [string]$IsccPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,6 +18,7 @@ $ReleaseDir = Join-Path $RepoRoot "release"
 $BinDir = Join-Path $RepoRoot "bin"
 $MihomoExe = Join-Path $BinDir "mihomo\mihomo.exe"
 $IconPath = Join-Path $RepoRoot "build\icon.ico"
+$IssScript = Join-Path $RepoRoot "build\Dart.iss"
 
 # Resolve version from Directory.Build.props when not explicitly provided
 if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -62,15 +65,7 @@ if ($NativeAot) {
 & dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
 
-Write-Host "[4/6] Creating portable archives (no-core & bundled)..." -ForegroundColor Yellow
-if (Test-Path $ReleaseDir) { Remove-Item -Recurse -Force $ReleaseDir }
-New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
-
-# 4a. Clean portable archive without pre-bundled Mihomo core or GeoData
-$portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64-nocore.zip"
-Compress-Archive -Path (Join-Path $PublishDir "*") -DestinationPath $portableNoCoreZip -Force
-
-# 4b. Bundle bin/ (only whitelisted Mihomo binary, GeoData, and metadata; exclude stray local exes and cache.db)
+# Bundle bin/ (only whitelisted Mihomo binary, GeoData, and metadata; exclude stray local exes and cache.db)
 if (Test-Path $BinDir) {
     $destBin = Join-Path $PublishDir "bin"
     $destMihomo = Join-Path $destBin "mihomo"
@@ -92,99 +87,132 @@ if (Test-Path $BinDir) {
     }
 }
 
-# 4c. Full portable archive with bundled Mihomo core and GeoData
+Write-Host "[4/6] Creating portable archive..." -ForegroundColor Yellow
+if (Test-Path $ReleaseDir) { Remove-Item -Recurse -Force $ReleaseDir }
+New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 $portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64.zip"
 Compress-Archive -Path (Join-Path $PublishDir "*") -DestinationPath $portableZip -Force
 
 if (-not $PortableOnly) {
-    Write-Host "[5/6] Building Velopack installer and delta packages..." -ForegroundColor Yellow
-
-    $useLocalTool = $false
-    $globalVpk = Get-Command "vpk" -ErrorAction SilentlyContinue
-    if (Test-Path (Join-Path $RepoRoot "dotnet-tools.json")) {
-        Push-Location $RepoRoot
-        try {
-            & dotnet tool restore | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                $useLocalTool = $true
-            }
-        } finally {
-            Pop-Location
+    if ($UseInnoSetup) {
+        Write-Host "[5/6] Building backup Inno Setup installer (Dart.Setup.$Version.exe)..." -ForegroundColor Yellow
+        $resolvedIscc = $null
+        if (-not [string]::IsNullOrWhiteSpace($IsccPath) -and (Test-Path $IsccPath)) {
+            $resolvedIscc = $IsccPath
         }
-    }
-    if (-not $useLocalTool -and -not $globalVpk) {
-        throw "Velopack CLI (vpk) not found. Run 'dotnet tool restore' or 'dotnet tool install -g vpk'."
-    }
+        if (-not $resolvedIscc) {
+            $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+            if ($cmd) { $resolvedIscc = $cmd.Source }
+        }
+        if (-not $resolvedIscc) {
+            foreach ($candidate in @(
+                "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+                "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+                "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )) {
+                if ($candidate -and (Test-Path $candidate)) {
+                    $resolvedIscc = $candidate
+                    break
+                }
+            }
+        }
 
-    function Invoke-Vpk {
-        param([string[]]$VpkArgs)
-        if ($useLocalTool) {
+        if (-not $resolvedIscc) {
+            throw "Inno Setup 6 (ISCC.exe) not found. Install it with 'winget install JRSoftware.InnoSetup' or omit -UseInnoSetup."
+        }
+
+        & $resolvedIscc "/DAppVersion=$Version" "/DSourceDir=$PublishDir" "/DOutputDir=$ReleaseDir" $IssScript
+        if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE." }
+    } else {
+        Write-Host "[5/6] Building Velopack installer and delta packages..." -ForegroundColor Yellow
+
+        $useLocalTool = $false
+        $globalVpk = Get-Command "vpk" -ErrorAction SilentlyContinue
+        if (Test-Path (Join-Path $RepoRoot "dotnet-tools.json")) {
             Push-Location $RepoRoot
             try {
-                & dotnet tool run vpk -- @VpkArgs
+                & dotnet tool restore | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    $useLocalTool = $true
+                }
             } finally {
                 Pop-Location
             }
-        } else {
-            & $globalVpk.Source @VpkArgs
         }
-    }
-
-    # Download previous Velopack release (if one exists) so vpk pack can compute delta patches
-    $preExistingNupkgs = @()
-    if (-not $SkipDeltaDownload -and -not [string]::IsNullOrWhiteSpace($PreviousReleaseRepo)) {
-        Write-Host "  Checking previous Velopack release from $PreviousReleaseRepo for delta generation..." -ForegroundColor DarkGray
-        $dlArgs = @("download", "github", "--repoUrl", $PreviousReleaseRepo, "--channel", "win", "--outputDir", $ReleaseDir)
-        if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) {
-            $dlArgs += @("--token", $GitHubToken)
+        if (-not $useLocalTool -and -not $globalVpk) {
+            throw "Velopack CLI (vpk) not found. Run 'dotnet tool restore' or 'dotnet tool install -g vpk'."
         }
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        Invoke-Vpk -VpkArgs $dlArgs
-        $dlCode = $LASTEXITCODE
-        $ErrorActionPreference = $prevEap
 
-        if ($dlCode -eq 0) {
-            $preExistingNupkgs = @(Get-ChildItem -Path $ReleaseDir -Filter "*.nupkg" -File | Select-Object -ExpandProperty Name)
-            Write-Host ("  Fetched prior release packages ({0} file(s)); delta patch will be generated." -f $preExistingNupkgs.Count) -ForegroundColor DarkGray
-        } else {
-            Write-Host "  No prior Velopack release found (expected for first Velopack release); building full package only." -ForegroundColor DarkGray
-        }
-    }
-
-    $packArgs = @(
-        "pack",
-        "--packId", "Dart",
-        "--packVersion", $Version,
-        "--packDir", $PublishDir,
-        "--packTitle", "Dart Network Control",
-        "--packAuthors", "blakebill",
-        "--mainExe", "Dart.exe",
-        "--icon", $IconPath,
-        "--channel", "win",
-        "--runtime", "win-x64",
-        "--shortcuts", "Desktop,StartMenuRoot",
-        "--noPortable",
-        "--outputDir", $ReleaseDir
-    )
-    Invoke-Vpk -VpkArgs $packArgs
-    if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE." }
-
-    # Remove downloaded prior-version .nupkg files so release/ only contains artifacts for $Version
-    foreach ($oldPkg in $preExistingNupkgs) {
-        if ($oldPkg -notlike "Dart-$Version-*.nupkg") {
-            $oldPath = Join-Path $ReleaseDir $oldPkg
-            if (Test-Path $oldPath) {
-                Remove-Item -Force $oldPath
+        function Invoke-Vpk {
+            param([string[]]$VpkArgs)
+            if ($useLocalTool) {
+                Push-Location $RepoRoot
+                try {
+                    & dotnet tool run vpk -- @VpkArgs
+                } finally {
+                    Pop-Location
+                }
+            } else {
+                & $globalVpk.Source @VpkArgs
             }
         }
-    }
 
-    # Remove Velopack's duplicate portable zip and internal CLI upload state file
-    foreach ($extraFile in @("Dart-win-Portable.zip", "assets.win.json")) {
-        $extraPath = Join-Path $ReleaseDir $extraFile
-        if (Test-Path $extraPath) {
-            Remove-Item -Force $extraPath
+        # Download previous Velopack release (if one exists) so vpk pack can compute delta patches
+        $preExistingNupkgs = @()
+        if (-not $SkipDeltaDownload -and -not [string]::IsNullOrWhiteSpace($PreviousReleaseRepo)) {
+            Write-Host "  Checking previous Velopack release from $PreviousReleaseRepo for delta generation..." -ForegroundColor DarkGray
+            $dlArgs = @("download", "github", "--repoUrl", $PreviousReleaseRepo, "--channel", "win", "--outputDir", $ReleaseDir)
+            if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) {
+                $dlArgs += @("--token", $GitHubToken)
+            }
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            Invoke-Vpk -VpkArgs $dlArgs
+            $dlCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+
+            if ($dlCode -eq 0) {
+                $preExistingNupkgs = @(Get-ChildItem -Path $ReleaseDir -Filter "*.nupkg" -File | Select-Object -ExpandProperty Name)
+                Write-Host ("  Fetched prior release packages ({0} file(s)); delta patch will be generated." -f $preExistingNupkgs.Count) -ForegroundColor DarkGray
+            } else {
+                Write-Host "  No prior Velopack release found (expected for first Velopack release); building full package only." -ForegroundColor DarkGray
+            }
+        }
+
+        $packArgs = @(
+            "pack",
+            "--packId", "Dart",
+            "--packVersion", $Version,
+            "--packDir", $PublishDir,
+            "--packTitle", "Dart Network Control",
+            "--packAuthors", "blakebill",
+            "--mainExe", "Dart.exe",
+            "--icon", $IconPath,
+            "--channel", "win",
+            "--runtime", "win-x64",
+            "--shortcuts", "Desktop,StartMenuRoot",
+            "--noPortable",
+            "--outputDir", $ReleaseDir
+        )
+        Invoke-Vpk -VpkArgs $packArgs
+        if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE." }
+
+        # Remove downloaded prior-version .nupkg files so release/ only contains artifacts for $Version
+        foreach ($oldPkg in $preExistingNupkgs) {
+            if ($oldPkg -notlike "Dart-$Version-*.nupkg") {
+                $oldPath = Join-Path $ReleaseDir $oldPkg
+                if (Test-Path $oldPath) {
+                    Remove-Item -Force $oldPath
+                }
+            }
+        }
+
+        # Remove Velopack's duplicate portable zip and internal CLI upload state file
+        foreach ($extraFile in @("Dart-win-Portable.zip", "assets.win.json")) {
+            $extraPath = Join-Path $ReleaseDir $extraFile
+            if (Test-Path $extraPath) {
+                Remove-Item -Force $extraPath
+            }
         }
     }
 }

@@ -18,17 +18,7 @@ public static class VelopackLifecycle
         Log($"OnAfterInstallFastCallback completed (legacy migrated={result.UninstalledCount}).");
     }
 
-    public static void OnAfterUpdate(string version)
-    {
-        Log($"Updated to v{version}.");
-        try
-        {
-            var dir = FileUtils.ResolveAppDataDirectory();
-            var markerPath = Path.Combine(dir, Dart.Core.Models.ReleaseNotesCatalog.PendingUpdateMarkerFileName);
-            FileUtils.WriteTextAtomic(markerPath, version?.Trim() ?? "");
-        }
-        catch { }
-    }
+    public static void OnAfterUpdate(string version) => Log($"Updated to v{version}.");
 
     public static void OnBeforeUninstall(string version)
     {

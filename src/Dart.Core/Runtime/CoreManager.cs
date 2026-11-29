@@ -433,7 +433,6 @@ public sealed partial class CoreManager : IDisposable
         var bin = ResolveBinaryPath();
         if (bin == null || !File.Exists(bin))
             return (false, "Mihomo core binary is not installed.");
-        EnsureAndCheckGeoData();
         return await CheckTempConfigAsync(bin, yamlContent, ct).ConfigureAwait(false);
     }
 

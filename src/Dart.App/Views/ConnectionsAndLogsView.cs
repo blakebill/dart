@@ -686,3 +686,536 @@ public sealed partial class ConnectionsView : Page, IShellPage
         }
     }
 }
+
+public sealed partial class LogsView : Page, IShellPage
+{
+    private DartController _ctrl = null!;
+    private bool _initialized;
+    private string _levelFilter = "all";
+    private bool _suppressLevelEvent;
+    private bool _isCompactWidth;
+
+    // Official SelectorBar + Uniform 32px Compact Log Controls
+    private readonly SelectorBar _lvlSelectorBar = new();
+    private readonly SelectorBarItem[] _lvlItems = [new(), new(), new(), new(), new()];
+    private readonly string[] _lvlKeys = ["all", "debug", "info", "warning", "error"];
+    private readonly string[] _lvlI18n = ["logs.all", "logs.debug", "logs.info", "logs.warn", "logs.error"];
+
+    private AutoSuggestBox _logSearch = null!;
+    private readonly ToggleButton _wrapBtn = new()
+    {
+        Height = 32,
+        MinHeight = 32,
+        Padding = new Thickness(9, 0, 9, 0),
+        CornerRadius = new CornerRadius(6),
+        VerticalAlignment = VerticalAlignment.Center,
+        VerticalContentAlignment = VerticalAlignment.Center,
+        IsChecked = true,
+        AccessKey = "W"
+    };
+    private readonly TextBlock _wrapLbl = new() { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+    private readonly ToggleButton _autoScrollBtn = new()
+    {
+        Height = 32,
+        MinHeight = 32,
+        Padding = new Thickness(9, 0, 9, 0),
+        CornerRadius = new CornerRadius(6),
+        VerticalAlignment = VerticalAlignment.Center,
+        VerticalContentAlignment = VerticalAlignment.Center,
+        IsChecked = true,
+        AccessKey = "A"
+    };
+    private readonly TextBlock _autoScrollLbl = new() { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _copyBtn = new()
+    {
+        Height = 32,
+        MinHeight = 32,
+        Padding = new Thickness(9, 0, 9, 0),
+        CornerRadius = new CornerRadius(6),
+        VerticalAlignment = VerticalAlignment.Center,
+        VerticalContentAlignment = VerticalAlignment.Center,
+        AccessKey = "C"
+    };
+    private readonly TextBlock _copyLbl = new() { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _clearBtn = new()
+    {
+        Height = 32,
+        MinHeight = 32,
+        Padding = new Thickness(9, 0, 9, 0),
+        CornerRadius = new CornerRadius(6),
+        VerticalAlignment = VerticalAlignment.Center,
+        VerticalContentAlignment = VerticalAlignment.Center,
+        AccessKey = "L"
+    };
+    private readonly TextBlock _clearLbl = new() { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+
+    private Grid _toolbar = null!;
+    private StackPanel _actionsBar = null!;
+
+    private double _viewportHeight = 680;
+    private bool _wrapLines = true;
+
+    private readonly ScrollViewer _logScroll = new()
+    {
+        MinHeight = 180,
+        Height = 480,
+        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        HorizontalScrollMode = ScrollMode.Disabled,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+    };
+    // Plain StackPanel with pooled LogRowControl instances (CoreManager caps logs at 400 rows).
+    // Eliminates the WinUI 3 ItemsRepeater + StackLayout variable-height anchor-oscillation bug
+    // that causes continuous downward jitter when scrolled to the bottom with wrapped text.
+    private readonly StackPanel _logStack = new()
+    {
+        Spacing = 2,
+        HorizontalAlignment = HorizontalAlignment.Stretch
+    };
+    private readonly List<LogRowControl> _activeRows = [];
+    private readonly Stack<LogRowControl> _rowPool = new();
+    private readonly TextBlock _emptyHint = new() { FontSize = 12.5, Foreground = UiKit.SubtleTextBrush(), Margin = new Thickness(16) };
+
+    private List<LogEntry> _filteredEntries = [];
+    private bool _isActive;
+    private string _lastRenderKey = "";
+    private string _lastAutoScrolledKey = "";
+
+    public string TabKey => "logs";
+
+    public LogsView()
+    {
+        InitializeComponent();
+        SizeChanged += OnLogsSizeChanged;
+    }
+
+    protected override void OnNavigatedTo(NavigationEventArgs e)
+    {
+        base.OnNavigatedTo(e);
+        _isActive = true;
+        EnsureBuilt();
+        UiKit.ApplyArmedPageEntrance(Content as UIElement);
+    }
+
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        base.OnNavigatedFrom(e);
+        _isActive = false;
+        _lastRenderKey = "";
+        _lastAutoScrolledKey = "";
+        _filteredEntries = [];
+        if (_initialized)
+            ReleaseAllLogRows();
+    }
+
+    private void ReleaseAllLogRows()
+    {
+        _logStack.Children.Clear();
+        foreach (var row in _activeRows)
+        {
+            if (_rowPool.Count < 160)
+                _rowPool.Push(row);
+        }
+        _activeRows.Clear();
+    }
+
+    public void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false)
+    {
+        EnsureBuilt();
+        if (viewportWidth > 0)
+            ApplyResponsiveLayout(viewportWidth, force: forceRelayout);
+        if (viewportHeight > 0)
+            UpdateLogScrollHeight(viewportHeight);
+    }
+
+    private void UpdateLogScrollHeight(double viewportHeight)
+    {
+        _viewportHeight = viewportHeight;
+        _logScroll.Height = Math.Max(180, viewportHeight - 78.0);
+    }
+
+    public Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus = null)
+    {
+        EnsureBuilt();
+        Refresh();
+        return Task.CompletedTask;
+    }
+
+    public bool FocusSearchBox()
+    {
+        if (!_initialized) return false;
+        return _logSearch.Focus(FocusState.Keyboard);
+    }
+
+    private void EnsureBuilt()
+    {
+        if (_initialized) return;
+        _ctrl ??= App.CurrentApp.Controller;
+        _initialized = true;
+
+        for (var i = 0; i < 5; i++)
+        {
+            _lvlItems[i].Tag = _lvlKeys[i];
+            _lvlItems[i].Padding = new Thickness(9, 4, 9, 4);
+            _lvlSelectorBar.Items.Add(_lvlItems[i]);
+        }
+        _lvlSelectorBar.VerticalAlignment = VerticalAlignment.Center;
+        _lvlSelectorBar.SelectedItem = _lvlItems[0];
+        _lvlSelectorBar.SelectionChanged += (_, _) =>
+        {
+            if (_suppressLevelEvent) return;
+            if (_lvlSelectorBar.SelectedItem is SelectorBarItem { Tag: string key })
+            {
+                _levelFilter = key;
+                Refresh();
+            }
+        };
+
+        _logSearch = UiKit.CreateSearchBox("搜索关键词...");
+        _logSearch.MinWidth = 110;
+        _logSearch.MaxWidth = 360;
+        _logSearch.HorizontalAlignment = HorizontalAlignment.Stretch;
+        _logSearch.TextChanged += (_, _) => Refresh();
+        _logSearch.QuerySubmitted += (_, _) => Refresh();
+
+        var wrapIcon = UiKit.FluentIcon("\uE751", 13);
+        wrapIcon.VerticalAlignment = VerticalAlignment.Center;
+        _wrapBtn.Content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { wrapIcon, _wrapLbl }
+        };
+        _wrapBtn.Click += (_, _) =>
+        {
+            _wrapLines = _wrapBtn.IsChecked == true;
+            ApplyWrapMode();
+        };
+
+        var autoIcon = UiKit.FluentIcon("\uE74B", 13);
+        autoIcon.VerticalAlignment = VerticalAlignment.Center;
+        _autoScrollBtn.Content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { autoIcon, _autoScrollLbl }
+        };
+        _autoScrollBtn.Click += (_, _) =>
+        {
+            if (_autoScrollBtn.IsChecked == true)
+                _lastAutoScrolledKey = "";
+            Refresh();
+        };
+
+        var copyIcon = UiKit.FluentIcon("\uE8C8", 13);
+        copyIcon.VerticalAlignment = VerticalAlignment.Center;
+        _copyBtn.Content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { copyIcon, _copyLbl }
+        };
+        _copyBtn.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
+        _copyBtn.KeyboardAccelerators.Add(new KeyboardAccelerator
+        {
+            Key = VirtualKey.C,
+            Modifiers = VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift
+        });
+        _copyBtn.Click += (_, _) =>
+        {
+            if (_filteredEntries.Count == 0) return;
+            try
+            {
+                var dp = new DataPackage();
+                var text = string.Join(Environment.NewLine, _filteredEntries.Select(e => $"[{e.Timestamp:HH:mm:ss}] [{e.Level.ToUpperInvariant()}] {e.Line}"));
+                dp.SetText(text);
+                Clipboard.SetContent(dp);
+                var isEn = _ctrl.Store.GetSettings().Language == "en";
+                _ctrl.RaiseToast(isEn ? $"Copied {_filteredEntries.Count} log entries." : $"已复制 {_filteredEntries.Count} 条日志。", false);
+            }
+            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+        };
+
+        var clearIcon = UiKit.FluentIcon("\uE74D", 13);
+        clearIcon.VerticalAlignment = VerticalAlignment.Center;
+        _clearBtn.Content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { clearIcon, _clearLbl }
+        };
+        _clearBtn.Click += (_, _) => { _ctrl.Core.ClearLogs(); Refresh(); };
+
+        _actionsBar = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+            Children = { _wrapBtn, _autoScrollBtn, _copyBtn, _clearBtn }
+        };
+
+        // Always keep level filter, search box, and action buttons on a single horizontal row
+        _toolbar = new Grid { ColumnSpacing = 8 };
+        _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(_lvlSelectorBar, 0);
+        Grid.SetColumn(_logSearch, 1);
+        Grid.SetColumn(_actionsBar, 2);
+        _toolbar.Children.Add(_lvlSelectorBar);
+        _toolbar.Children.Add(_logSearch);
+        _toolbar.Children.Add(_actionsBar);
+
+        _logScroll.Content = _logStack;
+
+        var logHost = new Grid { Padding = new Thickness(2) };
+        logHost.Children.Add(_logScroll);
+        logHost.Children.Add(_emptyHint);
+
+        var root = new StackPanel { Spacing = 8 };
+        EntranceNavigationTransitionInfo.SetIsTargetElement(root, true);
+        root.Children.Add(UiKit.MakePanel(_toolbar, new Thickness(8, 4, 8, 4)));
+        root.Children.Add(UiKit.MakePanel(logHost, new Thickness(6)));
+        Content = root;
+
+        ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : 1024, force: true);
+        ApplyWrapMode(rebind: false);
+        Refresh();
+    }
+
+    private void ApplyWrapMode(bool rebind = true)
+    {
+        if (_wrapLines)
+        {
+            _logScroll.HorizontalScrollMode = ScrollMode.Disabled;
+            _logScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            _logStack.HorizontalAlignment = HorizontalAlignment.Stretch;
+            _logScroll.ChangeView(0, null, null, disableAnimation: true);
+        }
+        else
+        {
+            _logScroll.HorizontalScrollMode = ScrollMode.Auto;
+            _logScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
+            _logStack.HorizontalAlignment = HorizontalAlignment.Left;
+        }
+
+        if (rebind)
+        {
+            _lastRenderKey = "";
+            _lastAutoScrolledKey = "";
+            Refresh();
+        }
+    }
+
+    private void OnLogsSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!_initialized) return;
+        ApplyResponsiveLayout(e.NewSize.Width, force: false);
+    }
+
+    private void ApplyResponsiveLayout(double width, bool force)
+    {
+        // Stay on a single row at all normal window widths; only collapse button labels to icon-only on very narrow widths
+        var compact = width < 720;
+        if (!force && compact == _isCompactWidth) return;
+        _isCompactWidth = compact;
+
+        var lblVis = compact ? Visibility.Collapsed : Visibility.Visible;
+        _wrapLbl.Visibility = lblVis;
+        _autoScrollLbl.Visibility = lblVis;
+        _copyLbl.Visibility = lblVis;
+        _clearLbl.Visibility = lblVis;
+
+        var btnPad = compact ? new Thickness(8, 0, 8, 0) : new Thickness(9, 0, 9, 0);
+        _wrapBtn.Padding = btnPad;
+        _autoScrollBtn.Padding = btnPad;
+        _copyBtn.Padding = btnPad;
+        _clearBtn.Padding = btnPad;
+        _logSearch.MinWidth = compact ? 100 : 110;
+        _logSearch.MaxWidth = compact ? 220 : 360;
+
+        UpdateLogScrollHeight(_viewportHeight);
+    }
+
+    public void Refresh()
+    {
+        if (!_initialized) return;
+        var lang = _ctrl.Store.GetSettings().Language;
+        var isEn = lang == "en";
+
+        _suppressLevelEvent = true;
+        for (var i = 0; i < 5; i++)
+        {
+            _lvlItems[i].Text = I18n.T(_lvlI18n[i], lang);
+            if (_lvlKeys[i] == _levelFilter && !ReferenceEquals(_lvlSelectorBar.SelectedItem, _lvlItems[i]))
+                _lvlSelectorBar.SelectedItem = _lvlItems[i];
+        }
+        _suppressLevelEvent = false;
+
+        var searchPh = isEn ? "Search logs..." : "搜索日志...";
+        _logSearch.PlaceholderText = searchPh;
+        AutomationProperties.SetName(_logSearch, searchPh);
+        ToolTipService.SetToolTip(_logSearch, $"{searchPh} (Ctrl+F)");
+
+        _wrapLbl.Text = isEn ? "Wrap" : "换行";
+        AutomationProperties.SetName(_wrapBtn, isEn ? "Word wrap" : "自动换行");
+        ToolTipService.SetToolTip(_wrapBtn, isEn ? "Toggle word wrap / horizontal scroll (Alt+W)" : "切换自动换行 / 横向滚动 (Alt+W)");
+
+        _autoScrollLbl.Text = I18n.T("logs.autoScroll", lang);
+        AutomationProperties.SetName(_autoScrollBtn, _autoScrollLbl.Text);
+        ToolTipService.SetToolTip(_autoScrollBtn, $"{_autoScrollLbl.Text} (Alt+A)");
+        _copyLbl.Text = isEn ? "Copy" : "复制";
+        AutomationProperties.SetName(_copyBtn, _copyLbl.Text);
+        ToolTipService.SetToolTip(_copyBtn, isEn ? "Copy filtered logs (Ctrl+Shift+C)" : "复制筛选日志 (Ctrl+Shift+C)");
+        _clearLbl.Text = I18n.T("logs.clear", lang);
+        AutomationProperties.SetName(_clearBtn, _clearLbl.Text);
+        ToolTipService.SetToolTip(_clearBtn, $"{_clearLbl.Text} (Alt+L)");
+
+        var entries = _ctrl.Core.GetRecentLogs();
+        if (_levelFilter != "all")
+            entries = entries.Where(e => e.Level == _levelFilter).ToList();
+
+        var q = _logSearch.Text.Trim();
+        if (!string.IsNullOrEmpty(q))
+            entries = entries.Where(e => e.Line.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        var firstSeq = entries.Count > 0 ? entries[0].Sequence : 0L;
+        var lastSeq = entries.Count > 0 ? entries[^1].Sequence : 0L;
+        var themeKey = (UiKit.IsDarkTheme ? 1 : 0) | (UiKit.IsHighContrast ? 2 : 0);
+        var renderKey = $"{entries.Count}|{firstSeq}|{lastSeq}|{_levelFilter}|{q}|{_wrapLines}|{lang}|{themeKey}";
+        _emptyHint.Text = isEn ? "No logs yet." : "暂无日志。";
+        _emptyHint.Visibility = entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        var scrollKey = entries.Count > 0 ? $"{lastSeq}|{_levelFilter}|{q}|{_wrapLines}" : "";
+        if (renderKey == _lastRenderKey)
+        {
+            if (_autoScrollBtn.IsChecked == true && entries.Count > 0 && scrollKey != _lastAutoScrolledKey)
+            {
+                _lastAutoScrolledKey = scrollKey;
+                ScrollLogsToBottomOnce();
+            }
+            return;
+        }
+        _lastRenderKey = renderKey;
+        _filteredEntries = entries;
+
+        // Grow or shrink pooled StackPanel rows incrementally so existing rows keep exact layout and selection
+        while (_activeRows.Count > entries.Count)
+        {
+            var lastIdx = _activeRows.Count - 1;
+            var row = _activeRows[lastIdx];
+            _activeRows.RemoveAt(lastIdx);
+            _logStack.Children.RemoveAt(lastIdx);
+            if (_rowPool.Count < 400)
+                _rowPool.Push(row);
+        }
+
+        while (_activeRows.Count < entries.Count)
+        {
+            var row = _rowPool.Count > 0 ? _rowPool.Pop() : new LogRowControl();
+            _activeRows.Add(row);
+            _logStack.Children.Add(row);
+        }
+
+        for (var i = 0; i < entries.Count; i++)
+            _activeRows[i].BindIfChanged(entries[i], _wrapLines, themeKey);
+
+        if (_autoScrollBtn.IsChecked == true && entries.Count > 0 && scrollKey != _lastAutoScrolledKey)
+        {
+            _lastAutoScrolledKey = scrollKey;
+            ScrollLogsToBottomOnce();
+        }
+    }
+
+    private void ScrollLogsToBottomOnce()
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_isActive || !_initialized || _autoScrollBtn.IsChecked != true) return;
+            _logScroll.UpdateLayout();
+            var targetY = _logScroll.ScrollableHeight;
+            if (Math.Abs(_logScroll.VerticalOffset - targetY) > 1.0)
+                _logScroll.ChangeView(_wrapLines ? 0 : null, targetY, null, disableAnimation: true);
+        });
+    }
+
+    private sealed partial class LogRowControl : UserControl
+    {
+        private readonly ColumnDefinition _msgColDef = new() { Width = new GridLength(1, GridUnitType.Star) };
+        private readonly TextBlock _timeText = new()
+        {
+            Width = 64,
+            FontSize = 11.5,
+            FontFamily = UiKit.MonoFontFamily,
+            Foreground = UiKit.SubtleTextBrush(),
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 2, 0, 0)
+        };
+        private readonly Border _lvlBadgeHost = new()
+        {
+            MinWidth = 44,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 1, 0, 0)
+        };
+        private readonly TextBlock _msgText = new()
+        {
+            FontSize = 12,
+            FontFamily = UiKit.MonoFontFamily,
+            Foreground = UiKit.PrimaryTextBrush(),
+            TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.None,
+            VerticalAlignment = VerticalAlignment.Top,
+            IsTextSelectionEnabled = true
+        };
+        private bool _appliedWrap = true;
+        private long _boundSeq = -1;
+        private int _boundThemeKey = -1;
+
+        public LogRowControl()
+        {
+            var g = new Grid { ColumnSpacing = 8, Padding = new Thickness(6, 3, 6, 3) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(_msgColDef);
+            Grid.SetColumn(_timeText, 0);
+            Grid.SetColumn(_lvlBadgeHost, 1);
+            Grid.SetColumn(_msgText, 2);
+            g.Children.Add(_timeText);
+            g.Children.Add(_lvlBadgeHost);
+            g.Children.Add(_msgText);
+            Content = g;
+        }
+
+        public void BindIfChanged(LogEntry e, bool wrapLines, int themeKey)
+        {
+            if (_boundSeq == e.Sequence && _appliedWrap == wrapLines && _boundThemeKey == themeKey)
+                return;
+
+            _boundSeq = e.Sequence;
+            _boundThemeKey = themeKey;
+
+            if (_appliedWrap != wrapLines)
+            {
+                _appliedWrap = wrapLines;
+                _msgColDef.Width = wrapLines ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
+                _msgText.TextWrapping = wrapLines ? TextWrapping.Wrap : TextWrapping.NoWrap;
+            }
+
+            _timeText.Text = e.Timestamp.ToString("HH:mm:ss");
+            _timeText.Foreground = UiKit.SubtleTextBrush();
+            var (tag, status) = e.Level switch
+            {
+                "error" => ("ERR", "fail"),
+                "warning" => ("WRN", "warn"),
+                "debug" => ("DBG", "neutral"),
+                _ => ("INF", "accent")
+            };
+            _lvlBadgeHost.Child = UiKit.MakeBadge(tag, status);
+            _msgText.Text = e.Line;
+            _msgText.Foreground = e.Level == "error" ? UiKit.BrushOf(UiKit.AccessibleDangerColor()) : UiKit.PrimaryTextBrush();
+        }
+    }
+}

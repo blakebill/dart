@@ -19,14 +19,10 @@
     <IsAotCompatible>true</IsAotCompatible>
     <PublishAot Condition="'$(EnableNativeAot)' == 'true'">true</PublishAot>
     <WindowsSdkPackageVersion>10.0.22621.57</WindowsSdkPackageVersion>
-    <!-- Low-Footprint Workstation GC (works for both CoreCLR and PublishAot) -->
+    <!-- Low-Footprint Workstation GC (System.GC.ConserveMemory=5 configured via runtimeconfig.template.json) -->
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
   </PropertyGroup>
-
-  <ItemGroup>
-    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
-  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Dart.Core\Dart.Core.csproj" />

@@ -1,6 +1,6 @@
 # Dart Architecture Overview
 
-Dart Network Control (`v1.1.0`) is a native Windows 11 desktop client for Mihomo written in C# (`.NET 10`) and WinUI 3 (`Windows App SDK 1.7`). It is split into a UI-free, NativeAOT-compatible core library (`Dart.Core`) and an unpackaged self-contained WinUI 3 shell (`Dart.App`).
+Dart Network Control (`v1.0.0`) is a native Windows 11 desktop client for Mihomo written in C# (`.NET 10`) and WinUI 3 (`Windows App SDK 1.7`). It is split into a UI-free, NativeAOT-compatible core library (`Dart.Core`) and an unpackaged self-contained WinUI 3 shell (`Dart.App`).
 
 ## 1. High-Level Layering
 
@@ -65,7 +65,7 @@ Version metadata (`AppConstants.AppVersion`) is resolved dynamically from entry/
 
 ### Residency, Memory & Power (`src/Dart.App/App.xaml.cs`, `MainWindow.xaml.cs`)
 
-- **Low-Footprint GC**: `Dart.App.csproj` disables Server GC and VM retention and sets `<RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />` (compatible with both CoreCLR and `PublishAot`).
+- **Low-Footprint GC**: `Dart.App.csproj` disables Server GC and VM retention, and `runtimeconfig.template.json` sets `System.GC.ConserveMemory = 5`.
 - **Close-to-Tray & 20-Second Deep Sleep**:
   - Closing the window hides it (`SW_HIDE`) and pauses active view polling.
   - After 20 seconds hidden, `MainWindow.EnterDeepSleep()` clears `ContentFrame` cache and content **without destroying the `Window`** (preventing WinUI 3 `Application.Start()` exit and XAML teardown crashes), trims `AppStore`/`UwpLoopbackService`/`ConnectionSnapshotService` caches, and runs compacting GC + `SetProcessWorkingSetSize(-1, -1)`.
@@ -126,7 +126,7 @@ Key persistence guarantees:
 
 Toggling TUN mode requires elevated privileges to create and configure the `Dart TUN` Wintun/sing-tun adapter, while elevating the entire WinUI 3 GUI breaks unpackaged Windows notifications, disrupts drag-and-drop, forces restarts, and can fail Wintun PnP initialization (`0xC00002F0`) under user-token elevation on some Windows 10/11 builds.
 
-`src/Dart.Core/Runtime/ElevatedTunHelper*.cs` (`ElevatedTunHelperServer` + `ElevatedTunHelperClient`) solves this with an on-demand `NT AUTHORITY\SYSTEM` (`LocalSystem`) Windows Service embedded directly inside `Dart.exe`:
+`src/Dart.Core/Runtime/ElevatedTunHelper.cs` solves this with an on-demand `NT AUTHORITY\SYSTEM` (`LocalSystem`) Windows Service embedded directly inside `Dart.exe`:
 1. **Protected Staging & Least-Privilege Install**: On first TUN authorization, `Dart.exe --install-tun-service --owner-sid <sid>` stages and pins `Dart.exe` and `mihomo.exe` inside an admin-protected directory (`%ProgramFiles%\DartTunService\`, hardened directory ACL preventing non-admin tampering even when the user's app is installed under `%LOCALAPPDATA%` by Velopack) and registers `DartTunService` (`Dart TUN Helper Service`) as `SERVICE_DEMAND_START` with `"<ProtectedServiceExePath>" --tun-service --owner-sid "<sid>"`. Its Service DACL grants full control to `LocalSystem` and `Administrators`, and strictly `QUERY_CONFIG | QUERY_STATUS | START | STOP` (`CCLCRPWPRC`) to the installing user SID—eliminating repeated UAC prompts and app restarts on subsequent TUN toggles.
 2. **Authenticated Named Pipe IPC**: The service exposes `DartTunService_<sidHash>` with a Named Pipe ACL restricted to the owner SID, `LocalSystem`, and `Administrators`. Every connected client is additionally verified via `RunAsClient` and `GetNamedPipeClientProcessId`.
 3. **Strict Request & Process Containment**:

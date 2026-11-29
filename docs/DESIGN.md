@@ -18,11 +18,11 @@ This document defines the visual, interaction, accessibility, and lifecycle conv
 
 ## 2. Workspace Pages & Dialogs
 
-- **Lazy Page Hosting**: `MainWindow` hosts **8** top-level `IShellPage` views inside a scrollable `<Frame CacheSize="3" MaxWidth="1280">`:
+- **Lazy Page Hosting**: `MainWindow` hosts **8** top-level `IShellPage` views inside a scrollable `<Frame CacheSize="2" MaxWidth="1280">`:
   1. `dashboard` (`DashboardView`) — Core status, quick mode/proxy/TUN toggles, live throughput chart, active node & summary cards
   2. `nodes` (`NodesView`) — Node list, search/filter, region/group switching, delay tests, Smart overrides
   3. `subs` (`ProfilesView`) — Subscription & local profile management, import, refresh, raw editor, history rollback
-  4. `rules` (`RulesView`) — Policy groups overview, local rules & remote rule-sets
+  4. `rules` (`RulesView` / `PolicyGroupsAndRulesView.cs`) — Policy groups overview, local rules & remote rule-sets
   5. `conns` (`ConnectionsView`) — Live active connections inspector with search, sort, and close actions
   6. `logs` (`LogsView`) — Coalesced (150 ms) real-time Mihomo & GUI log viewer with level filtering
   7. `tools` (`ToolsView`) — Diagnostic & maintenance entry cards

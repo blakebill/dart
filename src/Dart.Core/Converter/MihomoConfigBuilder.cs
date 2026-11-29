@@ -128,7 +128,8 @@ public static partial class MihomoConfigBuilder
             availableRuleProviders,
             availableTargets);
 
-        var ipv6DisabledByStrategy = string.Equals(s.DnsStrategy, "ipv4_only", StringComparison.OrdinalIgnoreCase);
+        var ipv6DisabledByStrategy = s.EnableDnsOverride &&
+                                     string.Equals(s.DnsStrategy, "ipv4_only", StringComparison.OrdinalIgnoreCase);
         var effectiveIpv6 = s.EnableIpv6 && !ipv6DisabledByStrategy;
         var hasProcessRules = HasProcessMatchingRule(rules);
 
@@ -147,8 +148,6 @@ public static partial class MihomoConfigBuilder
         AddScalar(root, "find-process-mode", hasProcessRules ? "strict" : "off");
         AddScalar(root, "tcp-concurrent", true);
         AddScalar(root, "unified-delay", true);
-        AddScalar(root, "keep-alive-idle", 15);
-        AddScalar(root, "keep-alive-interval", 15);
         AddScalar(root, "geodata-mode", true);
         AddScalar(root, "geodata-loader", "memconservative");
         AddScalar(root, "geo-auto-update", false);
@@ -192,7 +191,7 @@ public static partial class MihomoConfigBuilder
             availableRuleProviders,
             availableTargets));
         if (s.EnableTun)
-            root.Add("tun", BuildTunMapping(tunInet4, effectiveIpv6, s.TunStrictRoute));
+            root.Add("tun", BuildTunMapping(tunInet4));
 
         var proxiesSeq = new YamlSequenceNode();
         foreach (var entry in nodeEntries)
@@ -385,30 +384,29 @@ public static partial class MihomoConfigBuilder
         var systemAndDomestic = BuildDistinctList(["system", "223.5.5.5", "119.29.29.29"]);
         var systemAndDomesticTagged = BuildDistinctList(["system", "223.5.5.5#DIRECT", "119.29.29.29#DIRECT"]);
         var remoteResolvers = BuildDistinctList(remoteIsDefault
-            ? [AppConstants.DefaultDnsRemote, "https://8.8.8.8/dns-query"]
+            ? [AppConstants.DefaultDnsRemote, "https://dns.google/dns-query"]
             : [remotePrimary]);
 
         var useProfileDns = s.UseProfileDns && profileDns is { HasAnyEffectiveEntries: true };
         var listenPort = useProfileDns ? ExtractListenPort(profileDns!.Listen) : null;
-        var hadStrippedProxyDetour = false;
 
         var profDefault = useProfileDns
-            ? SanitizeProfileDnsList(profileDns!.DefaultNameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
+            ? SanitizeProfileDnsList(profileDns!.DefaultNameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets)
             : [];
         var profNameserver = useProfileDns
-            ? SanitizeProfileDnsList(profileDns!.Nameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
+            ? SanitizeProfileDnsList(profileDns!.Nameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets)
             : [];
         var profProxyServer = useProfileDns
-            ? SanitizeProfileDnsList(profileDns!.ProxyServerNameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
+            ? SanitizeProfileDnsList(profileDns!.ProxyServerNameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets)
             : [];
         var profDirect = useProfileDns
-            ? SanitizeProfileDnsList(profileDns!.DirectNameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
+            ? SanitizeProfileDnsList(profileDns!.DirectNameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets)
             : [];
         var profFallback = useProfileDns
-            ? SanitizeProfileDnsList(profileDns!.Fallback, listenPort, s.EnableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
+            ? SanitizeProfileDnsList(profileDns!.Fallback, listenPort, s.EnableTun, effectiveOverrides, availableTargets)
             : [];
         var profPolicy = useProfileDns
-            ? SanitizeProfileNameserverPolicy(profileDns!.NameserverPolicy, listenPort, s.EnableTun, hasGeoData, availableRuleProviders, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
+            ? SanitizeProfileNameserverPolicy(profileDns!.NameserverPolicy, listenPort, s.EnableTun, hasGeoData, availableRuleProviders, effectiveOverrides, availableTargets)
             : new Dictionary<string, List<string>>(StringComparer.Ordinal);
         var profFakeIpFilter = useProfileDns
             ? SanitizeFakeIpFilterList(profileDns!.FakeIpFilter, hasGeoData, availableRuleProviders)
@@ -428,14 +426,7 @@ public static partial class MihomoConfigBuilder
         if (useProfilePrimaryNameserver)
         {
             if (profileDns!.RespectRules.HasValue)
-            {
                 AddScalar(dns, "respect-rules", profileDns.RespectRules.Value);
-            }
-            else if (hadStrippedProxyDetour)
-            {
-                // Only auto-enable respect-rules when sanitization stripped an explicit #Proxy DNS detour.
-                AddScalar(dns, "respect-rules", true);
-            }
             if (profileDns.PreferH3 == true)
                 AddScalar(dns, "prefer-h3", true);
             if (profileDns.DirectNameserverFollowPolicy.HasValue)
@@ -450,8 +441,6 @@ public static partial class MihomoConfigBuilder
         {
             AddScalar(dns, "enhanced-mode", "fake-ip");
             AddScalar(dns, "fake-ip-range", fakeIpRange);
-            if (effectiveIpv6)
-                AddScalar(dns, "fake-ip-range6", "fc00::/18");
 
             var isWhitelist = useProfilePrimaryNameserver &&
                               string.Equals(profileDns!.FakeIpFilterMode, "whitelist", StringComparison.OrdinalIgnoreCase) &&
@@ -623,8 +612,7 @@ public static partial class MihomoConfigBuilder
         int? profileListenPort,
         bool enableTun,
         Dictionary<string, string> effectiveOverrides,
-        HashSet<string> availableTargets,
-        ref bool hadStrippedProxyDetour)
+        HashSet<string> availableTargets)
     {
         if (rawList == null) return [];
         var result = new List<string>();
@@ -641,9 +629,7 @@ public static partial class MihomoConfigBuilder
             if (IsLoopbackSelfDnsTarget(entry, profileListenPort))
                 continue;
 
-            var normalized = NormalizeDnsDetourFragment(entry, effectiveOverrides, availableTargets, out var stripped);
-            if (stripped)
-                hadStrippedProxyDetour = true;
+            var normalized = NormalizeDnsDetourFragment(entry, effectiveOverrides, availableTargets);
             if (!string.IsNullOrEmpty(normalized) && seen.Add(normalized))
                 result.Add(normalized);
         }
@@ -704,10 +690,8 @@ public static partial class MihomoConfigBuilder
     private static string NormalizeDnsDetourFragment(
         string entry,
         Dictionary<string, string> effectiveOverrides,
-        HashSet<string> availableTargets,
-        out bool strippedProxyDetour)
+        HashSet<string> availableTargets)
     {
-        strippedProxyDetour = false;
         var hashIdx = entry.IndexOf('#');
         if (hashIdx < 0) return entry;
 
@@ -735,7 +719,6 @@ public static partial class MihomoConfigBuilder
             return $"{basePart}#{string.Join('&', all)}";
         }
 
-        strippedProxyDetour = true;
         return restOptions.Count > 0 ? $"{basePart}#{string.Join('&', restOptions)}" : basePart;
     }
 
@@ -774,8 +757,7 @@ public static partial class MihomoConfigBuilder
         bool hasGeoData,
         HashSet<string> availableRuleProviders,
         Dictionary<string, string> effectiveOverrides,
-        HashSet<string> availableTargets,
-        ref bool hadStrippedProxyDetour)
+        HashSet<string> availableTargets)
     {
         var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         if (rawPolicy == null) return result;
@@ -799,7 +781,7 @@ public static partial class MihomoConfigBuilder
             }
             if (keptParts.Count == 0) continue;
 
-            var servers = SanitizeProfileDnsList(rawServers, profileListenPort, enableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour);
+            var servers = SanitizeProfileDnsList(rawServers, profileListenPort, enableTun, effectiveOverrides, availableTargets);
             if (servers.Count > 0)
                 result[string.Join(',', keptParts)] = servers;
         }
@@ -838,7 +820,7 @@ public static partial class MihomoConfigBuilder
         return $"{server}#{detour}";
     }
 
-    private static YamlMappingNode BuildTunMapping(string tunInet4Cidr, bool effectiveIpv6, bool strictRoute)
+    private static YamlMappingNode BuildTunMapping(string tunInet4Cidr)
     {
         var tun = new YamlMappingNode();
         AddScalar(tun, "enable", true);
@@ -846,10 +828,8 @@ public static partial class MihomoConfigBuilder
         AddScalar(tun, "stack", "mixed");
         AddScalar(tun, "mtu", 1500);
         AddStringSeq(tun, "inet4-address", [tunInet4Cidr]);
-        if (effectiveIpv6)
-            AddStringSeq(tun, "inet6-address", ["fdfe:dcba:9876::1/126"]);
         AddScalar(tun, "auto-route", true);
-        AddScalar(tun, "strict-route", strictRoute);
+        AddScalar(tun, "strict-route", true);
         AddScalar(tun, "auto-detect-interface", true);
         AddStringSeq(tun, "dns-hijack", ["any:53", "tcp://any:53"]);
         return tun;
@@ -993,13 +973,6 @@ public static partial class MihomoConfigBuilder
                 rules.Add(converted);
         }
 
-        if (settings.BlockQuic && hasGeoData)
-        {
-            const string quicRule = "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn)))),REJECT";
-            if (!rules.Contains(quicRule, StringComparer.OrdinalIgnoreCase))
-                rules.Add(quicRule);
-        }
-
         var finalRule = $"MATCH,{AppConstants.ProxyGroup}";
         if (settings.UseBuiltinRules || clashRules.Count == 0)
         {
@@ -1023,6 +996,8 @@ public static partial class MihomoConfigBuilder
                 rules.Add(converted);
         }
 
+        if (hasGeoData && !rules.Any(static r => r.StartsWith("GEOIP,CN,", StringComparison.OrdinalIgnoreCase)))
+            rules.Add("GEOIP,CN,DIRECT");
         rules.Add(finalRule);
         return rules;
     }
@@ -1307,7 +1282,6 @@ public static partial class MihomoConfigBuilder
             SetScalar(cloned, "name", n.Name);
             SetScalar(cloned, "server", n.Server);
             SetScalar(cloned, "port", n.Port);
-            EnsureRealityClientFingerprint(cloned);
             return cloned;
         }
 
@@ -1337,7 +1311,6 @@ public static partial class MihomoConfigBuilder
                 AddScalar(map, "tls", n.Tls == true);
                 AddNonEmpty(map, "servername", n.Servername);
                 if (n.Alpn is { Count: > 0 }) AddStringSeq(map, "alpn", n.Alpn);
-                AddNonEmpty(map, "client-fingerprint", n.ClientFingerprint);
                 AddOptBool(map, "skip-cert-verify", n.SkipCertVerify);
                 AddTransportOpts(map, n);
                 AddOptBool(map, "udp", n.Udp);
@@ -1445,19 +1418,7 @@ public static partial class MihomoConfigBuilder
                 return null;
         }
 
-        EnsureRealityClientFingerprint(map);
         return map;
-    }
-
-    private static void EnsureRealityClientFingerprint(YamlMappingNode map)
-    {
-        // REALITY strictly requires a uTLS client-fingerprint; keep ordinary TLS nodes untouched unless specified by the subscription.
-        if (!map.Children.ContainsKey(new YamlScalarNode("reality-opts")))
-            return;
-
-        var fpKey = new YamlScalarNode("client-fingerprint");
-        if (!map.Children.ContainsKey(fpKey))
-            AddScalar(map, "client-fingerprint", "chrome");
     }
 
     private static void AddTransportOpts(YamlMappingNode map, ProxyNode n)

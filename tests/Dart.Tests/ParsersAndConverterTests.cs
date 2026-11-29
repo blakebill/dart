@@ -275,18 +275,16 @@ public sealed class ParsersAndConverterTests : IDisposable
             ]
         };
 
-        // Validate every TUN x StrictRoute x IPv6 x BlockQuic x DNS Override x Strategy x Mode permutation via real mihomo.exe -t
-        var scenarios = new (bool Tun, bool StrictRoute, bool Ipv6, bool BlockQuic, bool DnsOverride, string DnsStrategy, string Mode)[]
+        // Validate every TUN x DNS Override x Strategy x Mode permutation via real mihomo.exe -t
+        var scenarios = new (bool Tun, bool DnsOverride, string DnsStrategy, string Mode)[]
         {
-            (false, true, false, true, false, "prefer_ipv4", "rule"),
-            (true, true, false, true, false, "prefer_ipv4", "rule"),
-            (true, false, false, true, false, "prefer_ipv4", "rule"),
-            (true, true, true, true, false, "prefer_ipv4", "rule"),
-            (true, false, true, false, true, "prefer_ipv4", "rule"),
-            (true, true, false, true, true, "ipv4_only", "rule"),
-            (false, true, true, true, true, "ipv6_only", "global"),
-            (false, true, true, false, false, "prefer_ipv6", "direct"),
-            (false, true, false, true, false, "prefer_ipv4", "block")
+            (false, false, "prefer_ipv4", "rule"),
+            (true, false, "prefer_ipv4", "rule"),
+            (true, true, "prefer_ipv4", "rule"),
+            (true, true, "ipv4_only", "rule"),
+            (false, true, "ipv6_only", "global"),
+            (false, false, "prefer_ipv6", "direct"),
+            (false, false, "prefer_ipv4", "block")
         };
 
         foreach (var sc in scenarios)
@@ -298,9 +296,6 @@ public sealed class ParsersAndConverterTests : IDisposable
                     MixedPort = 17890,
                     ClashApiPort = 19090,
                     EnableTun = sc.Tun,
-                    TunStrictRoute = sc.StrictRoute,
-                    EnableIpv6 = sc.Ipv6,
-                    BlockQuic = sc.BlockQuic,
                     EnableDnsOverride = sc.DnsOverride,
                     DnsStrategy = sc.DnsStrategy,
                     ClashMode = sc.Mode
@@ -314,8 +309,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             });
 
             var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
-            Assert.True(ok, $"mihomo -t failed for Tun={sc.Tun}, Strict={sc.StrictRoute}, Ipv6={sc.Ipv6}, BlockQuic={sc.BlockQuic}, DnsOverride={sc.DnsOverride}, Strategy={sc.DnsStrategy}, Mode={sc.Mode}:\n{output}");
-            Assert.DoesNotContain("level=warning", output, StringComparison.OrdinalIgnoreCase);
+            Assert.True(ok, $"mihomo -t failed for Tun={sc.Tun}, DnsOverride={sc.DnsOverride}, Strategy={sc.DnsStrategy}, Mode={sc.Mode}:\n{output}");
         }
 
         // End-to-end live DartController start/query/stop without touching Windows system proxy
@@ -353,9 +347,6 @@ public sealed class ParsersAndConverterTests : IDisposable
             Assert.Equal("global", ctrl.Store.GetSettings().ClashMode);
             await ctrl.SetClashModeAsync("rule");
             Assert.Equal("rule", ctrl.Store.GetSettings().ClashMode);
-
-            await ctrl.Api.CloseAllConnectionsAsync();
-            Assert.True(await ctrl.Api.FlushDnsCacheAsync());
         }
         finally
         {

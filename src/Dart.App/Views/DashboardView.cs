@@ -704,18 +704,10 @@ public sealed partial class DashboardView : Page, IShellPage
         _chart.PushSample(sample.Up, sample.Down);
         var downStr = I18n.FormatRate(sample.Down);
         var upStr = I18n.FormatRate(sample.Up);
-        var downSpeedText = $"↓ {downStr}";
-        if (!string.Equals(_downSpeedVal.Text, downSpeedText, StringComparison.Ordinal))
-            _downSpeedVal.Text = downSpeedText;
-        var upSpeedText = $"↑ {upStr}";
-        if (!string.Equals(_upSpeedVal.Text, upSpeedText, StringComparison.Ordinal))
-            _upSpeedVal.Text = upSpeedText;
-        var downTotalText = $"{I18n.T("dash.sessionDown", lang)} {I18n.FormatBytes(sample.TotalDown)}";
-        if (!string.Equals(_downTotalText.Text, downTotalText, StringComparison.Ordinal))
-            _downTotalText.Text = downTotalText;
-        var upTotalText = $"{I18n.T("dash.sessionUp", lang)} {I18n.FormatBytes(sample.TotalUp)}";
-        if (!string.Equals(_upTotalText.Text, upTotalText, StringComparison.Ordinal))
-            _upTotalText.Text = upTotalText;
+        _downSpeedVal.Text = $"↓ {downStr}";
+        _upSpeedVal.Text = $"↑ {upStr}";
+        _downTotalText.Text = $"{I18n.T("dash.sessionDown", lang)} {I18n.FormatBytes(sample.TotalDown)}";
+        _upTotalText.Text = $"{I18n.T("dash.sessionUp", lang)} {I18n.FormatBytes(sample.TotalUp)}";
         var peakText = isEn ? $"Peak {I18n.FormatRate((long)_chart.PeakBytesPerSec)}" : $"峰值 {I18n.FormatRate((long)_chart.PeakBytesPerSec)}";
         var peakStatus = _chart.PeakBytesPerSec > 1024 ? "accent" : "neutral";
         var peakKey = $"{peakText}|{peakStatus}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
@@ -724,11 +716,9 @@ public sealed partial class DashboardView : Page, IShellPage
             _lastPeakBadgeKey = peakKey;
             _peakBadgeHost.Child = UiKit.MakeBadge(peakText, peakStatus);
         }
-        var summary = isEn
+        _chart.UpdateAccessibleSummary(isEn
             ? $"Real-time throughput: download {downStr}, upload {upStr}"
-            : $"实时吞吐图表：下载 {downStr}，上传 {upStr}";
-        if (!string.Equals(AutomationProperties.GetName(_chart), summary, StringComparison.Ordinal))
-            _chart.UpdateAccessibleSummary(summary);
+            : $"实时吞吐图表：下载 {downStr}，上传 {upStr}");
     }
 
     public async Task RefreshAsync(CoreRuntimeStatus? preloadedStatus = null)

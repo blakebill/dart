@@ -7,14 +7,12 @@ public sealed class AppSettings
     public int MixedPort { get; set; } = 7890;
     public int ClashApiPort { get; set; } = 9090;
     public bool EnableTun { get; set; }
-    public bool TunStrictRoute { get; set; } = true;
     public string LogLevel { get; set; } = "info";
     public bool AutoSetSystemProxy { get; set; } = true;
     public bool AutoLaunch { get; set; }
     public bool SilentStart { get; set; }
     public bool Notifications { get; set; } = true;
-    public bool EnableIpv6 { get; set; }
-    public bool BlockQuic { get; set; } = true;
+    public bool EnableIpv6 { get; set; } = true;
     public bool UseProfileDns { get; set; } = true;
     public bool EnableDnsOverride { get; set; }
     public string DnsRemote { get; set; } = AppConstants.DefaultDnsRemote;
@@ -37,14 +35,12 @@ public sealed class AppSettings
         MixedPort = MixedPort,
         ClashApiPort = ClashApiPort,
         EnableTun = EnableTun,
-        TunStrictRoute = TunStrictRoute,
         LogLevel = LogLevel,
         AutoSetSystemProxy = AutoSetSystemProxy,
         AutoLaunch = AutoLaunch,
         SilentStart = SilentStart,
         Notifications = Notifications,
         EnableIpv6 = EnableIpv6,
-        BlockQuic = BlockQuic,
         UseProfileDns = UseProfileDns,
         EnableDnsOverride = EnableDnsOverride,
         DnsRemote = DnsRemote,
@@ -131,6 +127,4 @@ public sealed class AppStoreIndex
 
     [JsonPropertyName("geoAttemptedAt_mihomo")]
     public long GeoAttemptedAtMihomo { get; set; }
-
-    public string? LastSeenAppVersion { get; set; }
 }

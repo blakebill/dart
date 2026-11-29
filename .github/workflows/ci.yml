@@ -32,6 +32,10 @@ jobs:
       - name: Restore dependencies
         run: dotnet restore Dart.sln
 
+      - name: Download bundled Mihomo and GeoData
+        shell: pwsh
+        run: ./scripts/fetch-core.ps1
+
       - name: Build solution (Release x64)
         run: dotnet build Dart.sln -c Release
 

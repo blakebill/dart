@@ -571,7 +571,7 @@ public static class UiKit
         return chip;
     }
 
-    public static Border MakeBadge(string text, string status = "neutral")
+    public static (Color Fg, Color Bg) GetBadgeColors(string status = "neutral")
     {
         var (fg, bg) = status switch
         {
@@ -599,6 +599,23 @@ public static class UiKit
             fg = LivePrimaryText.Color;
             bg = LiveCardSurface.Color;
         }
+
+        return (fg, bg);
+    }
+
+    public static void ApplyBadgeStyle(Border badge, TextBlock label, string text, string status = "neutral")
+    {
+        var (fg, bg) = GetBadgeColors(status);
+        badge.Background = BrushOf(bg);
+        badge.BorderBrush = IsHighContrast ? LiveCardBorder : null;
+        badge.BorderThickness = IsHighContrast ? new Thickness(1) : new Thickness(0);
+        label.Text = text;
+        label.Foreground = BrushOf(fg);
+    }
+
+    public static Border MakeBadge(string text, string status = "neutral")
+    {
+        var (fg, bg) = GetBadgeColors(status);
 
         return new Border
         {

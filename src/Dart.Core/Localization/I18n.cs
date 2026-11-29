@@ -108,6 +108,8 @@ public static class I18n
         ["tray.quit"] = ("退出", "Quit")
     };
 
+    internal static IReadOnlyCollection<string> AllKeys => Strings.Keys;
+
     public static string T(string key, string? lang = "zh")
     {
         if (!Strings.TryGetValue(key, out var pair)) return key;

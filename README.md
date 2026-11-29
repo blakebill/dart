@@ -40,20 +40,17 @@ dotnet run --project src/Dart.App/Dart.App.csproj -c Release
 
 ## Build Installer & Portable Package
 
-Default installer packaging uses **Velopack** (restored automatically via `dotnet-tools.json`, no Inno Setup required). [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`) is only required if building the optional backup installer with `-UseInnoSetup`:
+Installer packaging uses **Velopack** (restored automatically via `dotnet-tools.json`):
 
 ```powershell
-# Build self-contained portable ZIP + Velopack installer & delta packages into ./release
+# Build self-contained portable ZIPs (full + no-core) + Velopack installer & delta packages into ./release
 ./scripts/build-installer.ps1
 
 # Local build without querying GitHub for prior delta releases
 ./scripts/build-installer.ps1 -SkipDeltaDownload
 
-# Portable ZIP only
+# Portable ZIPs only (full + no-core)
 ./scripts/build-installer.ps1 -PortableOnly
-
-# Optional backup Inno Setup 6 installer (Dart.Setup.<version>.exe)
-./scripts/build-installer.ps1 -UseInnoSetup
 
 # Optional NativeAOT build (requires MSVC link.exe + Windows SDK)
 ./scripts/build-installer.ps1 -NativeAot

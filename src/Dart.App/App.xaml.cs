@@ -15,6 +15,10 @@ public partial class App : Application
     private readonly bool _cliHidden;
     private readonly EventWaitHandle? _showWindowEvent;
     private readonly string? _initialTab;
+    private readonly bool _uiSelfTestMode;
+    private readonly string? _uiSelfTestReportPath;
+    private readonly Lock _unhandledLock = new();
+    private readonly List<string> _recordedUnhandledExceptions = [];
     private DispatcherQueue? _dispatcher;
     private SystemTrayIcon? _tray;
     private MainWindow? _mainWindow;
@@ -27,6 +31,22 @@ public partial class App : Application
 
     public static App CurrentApp => (App)Current;
     public MainWindow? MainShell => _mainWindow;
+    internal bool IsUiSelfTestMode => _uiSelfTestMode;
+    internal int SelfTestExitCode { get; private set; } = 1;
+
+    internal List<string> SnapshotUnhandledExceptions()
+    {
+        lock (_unhandledLock) return [.. _recordedUnhandledExceptions];
+    }
+
+    private void RecordUnhandledException(string source, string detail)
+    {
+        lock (_unhandledLock)
+        {
+            if (_recordedUnhandledExceptions.Count < 32)
+                _recordedUnhandledExceptions.Add($"[{source}] {detail}");
+        }
+    }
 
     public void RegisterActiveMainWindow(MainWindow window) => _mainWindow = window;
 
@@ -46,11 +66,19 @@ public partial class App : Application
 
     public event Action? PowerStateChanged;
 
-    public App(bool cliHidden, EventWaitHandle? showWindowEvent, string? customDataDir = null, string? initialTab = null)
+    public App(
+        bool cliHidden,
+        EventWaitHandle? showWindowEvent,
+        string? customDataDir = null,
+        string? initialTab = null,
+        bool uiSelfTestMode = false,
+        string? uiSelfTestReportPath = null)
     {
         _cliHidden = cliHidden;
         _showWindowEvent = showWindowEvent;
         _initialTab = initialTab;
+        _uiSelfTestMode = uiSelfTestMode;
+        _uiSelfTestReportPath = uiSelfTestReportPath;
         _dispatcher = DispatcherQueue.GetForCurrentThread();
         Controller = new DartController(customDataDir);
         InitializeComponent();
@@ -58,6 +86,7 @@ public partial class App : Application
         UnhandledException += (_, e) =>
         {
             var detail = e.Exception?.ToString() ?? e.Message;
+            RecordUnhandledException("Xaml", detail);
             Debug.WriteLine($"[Dart UI Exception] {detail}");
             Console.Error.WriteLine($"[Dart UI Exception] {detail}");
             Controller.Core.AppendGuiLog($"Unhandled UI exception: {e.Message}");
@@ -71,12 +100,14 @@ public partial class App : Application
         };
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
+            if (e.ExceptionObject is Exception ex)
+                RecordUnhandledException("AppDomain", ex.ToString());
             try
             {
-                if (e.ExceptionObject is Exception ex)
+                if (e.ExceptionObject is Exception ex2)
                 {
                     File.AppendAllText(Path.Combine(Controller.Store.RootDirectory, "ui-crash.log"),
-                        $"[{DateTimeOffset.Now:O}] [AppDomain] {ex}\n");
+                        $"[{DateTimeOffset.Now:O}] [AppDomain] {ex2}\n");
                 }
             }
             catch { }
@@ -89,6 +120,7 @@ public partial class App : Application
         };
         TaskScheduler.UnobservedTaskException += (_, e) =>
         {
+            RecordUnhandledException("TaskScheduler", e.Exception.GetBaseException().ToString());
             Controller.Core.AppendGuiLog($"Unobserved background task error: {e.Exception.GetBaseException().Message}");
             e.SetObserved();
         };
@@ -102,6 +134,25 @@ public partial class App : Application
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
         _dispatcher = DispatcherQueue.GetForCurrentThread();
+
+        if (_uiSelfTestMode)
+        {
+            ShowMainWindowCore("dashboard");
+            try
+            {
+                SelfTestExitCode = await UiSelfTestRunner.RunAsync(this, _mainWindow!, _uiSelfTestReportPath);
+            }
+            catch (Exception ex)
+            {
+                RecordUnhandledException("SelfTestRunner", ex.ToString());
+                SelfTestExitCode = 1;
+            }
+            finally
+            {
+                await QuitApplicationAsync();
+            }
+            return;
+        }
 
         AppNotificationService.SetActivationHandler(tab =>
         {
@@ -388,7 +439,8 @@ public partial class App : Application
         void DoExit()
         {
             CancelDeepSleep();
-            AppNotificationService.Unregister();
+            if (!_uiSelfTestMode)
+                AppNotificationService.Unregister();
             _tray?.Dispose();
             _tray = null;
             _mainWindow?.DestroyForShutdown();

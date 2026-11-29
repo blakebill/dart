@@ -32,8 +32,38 @@ jobs:
       - name: Restore dependencies
         run: dotnet restore Dart.sln
 
+      - name: Download bundled Mihomo and GeoData
+        shell: pwsh
+        run: ./scripts/fetch-core.ps1
+
       - name: Build solution (Release x64)
         run: dotnet build Dart.sln -c Release
 
       - name: Run unit tests
         run: dotnet test tests/Dart.Tests/Dart.Tests.csproj -c Release --no-build --verbosity normal
+
+      - name: Run WinUI 3 UI self-test (lifecycle, theme, i18n, 400-log perf)
+        shell: pwsh
+        run: ./scripts/run-ui-selftest.ps1 -NoBuild
+
+  native-aot-verify:
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish NativeAOT (Release win-x64)
+        run: dotnet publish src/Dart.App/Dart.App.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -p:EnableNativeAot=true -o publish/aot
+
+      - name: Run WinUI 3 UI self-test (NativeAOT binary)
+        shell: pwsh
+        run: ./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe

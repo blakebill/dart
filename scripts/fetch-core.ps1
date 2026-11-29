@@ -56,9 +56,9 @@ try {
 
     Write-Host "Resolving MetaCubeX/meta-rules-dat release..."
     $geoRel = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/latest" -Headers $Headers
-    $geoMeta = @{}
+    $geoMeta = [ordered]@{}
     $components = @(
-        @{
+        [ordered]@{
             type = "application"
             name = "mihomo"
             version = $ver
@@ -77,8 +77,8 @@ try {
         Write-Host "Downloading $file..."
         Invoke-WebRequest -Uri $ga.browser_download_url -OutFile $dest -Headers @{ "User-Agent" = "dart-build" }
         Assert-Sha256 $dest $gSha
-        $geoMeta[$file] = @{ updatedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
-        $components += @{
+        $geoMeta[$file] = [ordered]@{ updatedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+        $components += [ordered]@{
             type = "data"
             name = "meta-rules-dat-$([IO.Path]::GetFileNameWithoutExtension($file))"
             version = $geoRel.tag_name.TrimStart('v')
@@ -90,22 +90,25 @@ try {
         }
     }
 
-    $geoMeta | ConvertTo-Json -Compress | Set-Content -Path (Join-Path $MihomoDir "geodata-meta.json") -Encoding UTF8
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $geoMetaJson = (($geoMeta | ConvertTo-Json -Compress) -replace "`r`n", "`n") + "`n"
+    [System.IO.File]::WriteAllText((Join-Path $MihomoDir "geodata-meta.json"), $geoMetaJson, $utf8NoBom)
 
     $fileEntries = @()
     Get-ChildItem -Path $MihomoDir -File | Sort-Object Name | ForEach-Object {
-        $fileEntries += @{
+        $fileEntries += [ordered]@{
             path = "mihomo/$($_.Name)"
             size = $_.Length
             sha256 = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         }
     }
 
-    @{
+    $manifestJson = (([ordered]@{
         schemaVersion = 1
         components = $components
         files = $fileEntries
-    } | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $BinDir "manifest.json") -Encoding UTF8
+    } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
+    [System.IO.File]::WriteAllText((Join-Path $BinDir "manifest.json"), $manifestJson, $utf8NoBom)
 
     Write-Host "Bundled Mihomo v$ver and GeoData in $MihomoDir"
 }

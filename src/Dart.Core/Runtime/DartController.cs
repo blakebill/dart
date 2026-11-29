@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.NetworkInformation;
 using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
@@ -14,6 +15,7 @@ public sealed class DartController : IDisposable
 {
     private readonly SemaphoreSlim _configMutationLock = new(1, 1);
     private readonly SemaphoreSlim _sweepLock = new(1, 1);
+    private readonly SemaphoreSlim _networkRecoveryLock = new(1, 1);
     private readonly Lock _crashWindowLock = new();
     private readonly Queue<long> _unexpectedExitTimestamps = new();
     private readonly string? _customDataDir;
@@ -22,9 +24,14 @@ public sealed class DartController : IDisposable
     private volatile bool _systemProxyOn;
     private volatile bool _shuttingDown;
     private long _coreGeneration;
+    private long _coreStartedAtMs;
+    private long _networkRecoverySeq;
+    private long _lastRecoveryCompletedAtMs;
+    private string _lastPhysicalNetworkKey = "";
+    private volatile bool _networkAddressSubscribed;
     private volatile bool _activeKernelSmart;
     private volatile bool _activeKernelSmartMode;
-    private int _autoBatchCursor;
+    private readonly AutoNodeSelector _autoSelector = new();
     private int _smartBatchCursor;
     private int _overrideFailStreak;
     private long _dialFeedbackSeq;
@@ -341,6 +348,8 @@ public sealed class DartController : IDisposable
 
         var settings = Store.GetSettings();
         var hasGeo = Core.EnsureAndCheckGeoData();
+        if (settings.BlockQuic && !hasGeo)
+            Core.AppendGuiLog("BlockQuic skipped because GeoData (geosite.dat) is missing.");
         var (kSmart, kSmartMode) = await Core.ProbeKernelSmartCapabilityAsync().ConfigureAwait(false);
         _activeKernelSmart = kSmart;
         _activeKernelSmartMode = kSmartMode;
@@ -1085,6 +1094,17 @@ public sealed class DartController : IDisposable
         _runtimeLoopsCts = cts;
         _dialFeedbackSeq = 0;
         _dialFeedbackSupported = true;
+        Volatile.Write(ref _coreStartedAtMs, Environment.TickCount64);
+        _lastPhysicalNetworkKey = SmartSelectionEngine.ComputeNetworkFingerprint();
+        if (!_networkAddressSubscribed)
+        {
+            try
+            {
+                NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+                _networkAddressSubscribed = true;
+            }
+            catch { }
+        }
 
         // 1. Traffic stream
         _ = Task.Run(() => Api.StreamTrafficAsync(sample => TrafficUpdated?.Invoke(sample), token), token);
@@ -1140,12 +1160,127 @@ public sealed class DartController : IDisposable
 
     private void StopRuntimeLoops()
     {
+        Interlocked.Increment(ref _networkRecoverySeq);
+        if (_networkAddressSubscribed)
+        {
+            _networkAddressSubscribed = false;
+            try { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; } catch { }
+        }
         var old = Interlocked.Exchange(ref _runtimeLoopsCts, null);
         if (old != null)
         {
             old.Cancel();
             old.Dispose();
         }
+        _autoSelector.Reset();
+    }
+
+    public void NotifySystemPowerResume()
+    {
+        if (_shuttingDown || !Core.IsRunning) return;
+        ScheduleNetworkRecovery("system resume", isPowerResume: true, delayMs: 1800);
+    }
+
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        if (_shuttingDown || !Core.IsRunning) return;
+        ScheduleNetworkRecovery("network change", isPowerResume: false, delayMs: 1500);
+    }
+
+    internal static bool ShouldExecuteNetworkRecovery(
+        bool isPowerResume,
+        string previousPhysicalKey,
+        string currentPhysicalKey,
+        long nowMs,
+        long coreStartedAtMs,
+        long lastRecoveryCompletedAtMs)
+    {
+        if (lastRecoveryCompletedAtMs > 0 && nowMs - lastRecoveryCompletedAtMs < 4_000)
+            return false;
+
+        if (isPowerResume)
+            return true;
+
+        // Ignore address churn immediately after core startup (e.g. Dart's own TUN adapter initialization).
+        if (coreStartedAtMs > 0 && nowMs - coreStartedAtMs < 5_000)
+            return false;
+
+        // Wait until a physical interface has an active IP instead of thrashing mid-handoff.
+        if (string.IsNullOrWhiteSpace(currentPhysicalKey))
+            return false;
+
+        return !string.Equals(previousPhysicalKey, currentPhysicalKey, StringComparison.Ordinal);
+    }
+
+    private void ScheduleNetworkRecovery(string reason, bool isPowerResume, int delayMs)
+    {
+        var loopCt = _runtimeLoopsCts?.Token ?? CancellationToken.None;
+        if (loopCt.IsCancellationRequested) return;
+        var seq = Interlocked.Increment(ref _networkRecoverySeq);
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs, loopCt).ConfigureAwait(false);
+                if (_shuttingDown || !Core.IsRunning || Volatile.Read(ref _networkRecoverySeq) != seq)
+                    return;
+
+                await _networkRecoveryLock.WaitAsync(loopCt).ConfigureAwait(false);
+                try
+                {
+                    if (_shuttingDown || !Core.IsRunning || Volatile.Read(ref _networkRecoverySeq) != seq)
+                        return;
+
+                    var nowMs = Environment.TickCount64;
+                    var currentKey = SmartSelectionEngine.ComputeNetworkFingerprint();
+                    if (!ShouldExecuteNetworkRecovery(
+                            isPowerResume,
+                            _lastPhysicalNetworkKey,
+                            currentKey,
+                            nowMs,
+                            Volatile.Read(ref _coreStartedAtMs),
+                            Volatile.Read(ref _lastRecoveryCompletedAtMs)))
+                    {
+                        return;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(currentKey))
+                        _lastPhysicalNetworkKey = currentKey;
+                    Volatile.Write(ref _lastRecoveryCompletedAtMs, nowMs);
+
+                    try { await Api.CloseAllConnectionsAsync(loopCt).ConfigureAwait(false); } catch { }
+                    var dnsFlushed = false;
+                    try { dnsFlushed = await Api.FlushDnsCacheAsync(loopCt).ConfigureAwait(false); } catch { }
+
+                    Api.ClearDelayCaches();
+                    _autoSelector.Reset();
+                    Connections.Invalidate();
+
+                    var activeSub = Store.GetSubscription(Store.ActiveSubId);
+                    if (activeSub != null)
+                        Smart.ActivateContext(activeSub.Id, Store.GetSettings().TestUrl, activeSub.Nodes);
+
+                    Core.AppendGuiLog(dnsFlushed
+                        ? $"Recovered after {reason}: closed stale connections and flushed DNS cache."
+                        : $"Recovered after {reason}: closed stale connections.");
+
+                    var selected = Store.SelectedNode;
+                    if (selected == AppConstants.AutoGroup)
+                        _ = Task.Run(() => RunAutoSweepAsync(force: false, loopCt), loopCt);
+                    else if (selected == AppConstants.SmartGroup)
+                        _ = Task.Run(() => RunSmartSweepAsync(force: false, loopCt), loopCt);
+
+                    RaiseStateChanged();
+                }
+                finally
+                {
+                    _networkRecoveryLock.Release();
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, loopCt);
     }
 
     private static List<ProxyNode> FilterRoutableNodes(List<ProxyNode> nodes)
@@ -1164,15 +1299,14 @@ public sealed class DartController : IDisposable
             var nodes = FilterRoutableNodes(await GetAllDisplayNodesAsync(ct).ConfigureAwait(false));
             if (nodes.Count == 0) return;
 
+            var routableNames = nodes.Select(n => n.Name).ToList();
+            var grp = await Api.GetProxyGroupAsync(AppConstants.AutoGroup, ct).ConfigureAwait(false);
+            var currentNode = grp?.Now;
+
             var pin = Store.GetNodeOverride();
+            var pinnedAuto = pin is { Group: AppConstants.AutoGroup } ? pin.Name : null;
             var testUrl = Store.GetSettings().TestUrl;
-            var batchSize = force || nodes.Count <= 16 ? nodes.Count : Math.Max(16, (int)Math.Ceiling(nodes.Count / 10.0));
-            var batch = new List<string>(batchSize);
-            for (var i = 0; i < batchSize; i++)
-                batch.Add(nodes[(_autoBatchCursor + i) % nodes.Count].Name);
-            _autoBatchCursor = (_autoBatchCursor + batchSize) % nodes.Count;
-            if (pin is { Group: AppConstants.AutoGroup } && !batch.Contains(pin.Name))
-                batch.Add(pin.Name);
+            var batch = _autoSelector.BuildProbeBatch(routableNames, currentNode, pinnedAuto, force);
 
             using var sem = new SemaphoreSlim(6, 6);
             var tasks = batch.Select(async name =>
@@ -1186,6 +1320,8 @@ public sealed class DartController : IDisposable
                 finally { sem.Release(); }
             });
             var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            _autoSelector.RecordSamples(results, nowMs);
 
             if (pin is { Group: AppConstants.AutoGroup })
             {
@@ -1206,10 +1342,10 @@ public sealed class DartController : IDisposable
                 }
             }
 
-            var best = results.Where(r => r.Delay is > 0).OrderBy(r => r.Delay!.Value).FirstOrDefault();
-            if (!string.IsNullOrEmpty(best.Name))
+            var chosen = _autoSelector.ChooseTargetNode(routableNames, currentNode, nowMs);
+            if (!string.IsNullOrEmpty(chosen) && !string.Equals(chosen, currentNode, StringComparison.Ordinal))
             {
-                await Api.SelectProxyAsync(AppConstants.AutoGroup, best.Name, ct).ConfigureAwait(false);
+                await Api.SelectProxyAsync(AppConstants.AutoGroup, chosen, ct).ConfigureAwait(false);
                 RaiseStateChanged();
             }
         }
@@ -1560,6 +1696,34 @@ public sealed class DartController : IDisposable
 
     public void RaiseStateChanged() => StateChanged?.Invoke();
     public void RaiseToast(string msg, bool isError) => ToastRequested?.Invoke(msg, isError);
+
+    public ReleaseNotesEntry? PeekPendingWhatsNew()
+    {
+        var current = AppConstants.AppVersion;
+        var markerPath = Path.Combine(Store.RootDirectory, ReleaseNotesCatalog.PendingUpdateMarkerFileName);
+        var hasMarker = File.Exists(markerPath);
+        var lastSeen = Store.GetLastSeenAppVersion();
+
+        if (ReleaseNotesCatalog.ShouldShowWhatsNew(current, lastSeen, Store.HadExistingConfigOnLoad, hasMarker) &&
+            ReleaseNotesCatalog.TryGetForVersion(current, out var entry))
+        {
+            return entry;
+        }
+
+        // Fresh install or version without dedicated release notes: record current version quietly so future upgrades are detected.
+        if (hasMarker)
+            FileUtils.TryDelete(markerPath);
+        if (!string.Equals(lastSeen, current, StringComparison.Ordinal))
+            Store.SetLastSeenAppVersion(current);
+        return null;
+    }
+
+    public void AcknowledgeWhatsNew(string? version = null)
+    {
+        var markerPath = Path.Combine(Store.RootDirectory, ReleaseNotesCatalog.PendingUpdateMarkerFileName);
+        FileUtils.TryDelete(markerPath);
+        Store.SetLastSeenAppVersion(string.IsNullOrWhiteSpace(version) ? AppConstants.AppVersion : version);
+    }
 
     public void Dispose()
     {

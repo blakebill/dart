@@ -19,7 +19,7 @@ public static class AppConstants
                 return entryVersion;
         }
 
-        return TryReadAssemblyVersion(typeof(AppConstants).Assembly) ?? "1.0.0";
+        return TryReadAssemblyVersion(typeof(AppConstants).Assembly) ?? "1.1.0";
     }
 
     internal static string? TryReadAssemblyVersion(Assembly assembly)

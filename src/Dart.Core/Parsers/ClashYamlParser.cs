@@ -47,6 +47,10 @@ public static class ClashYamlParser
         if (!isClash)
             return new ParsedClashDocument();
 
+        var legacyGlobalFp = NullIfEmpty(GetStr(root, "global-client-fingerprint").Trim());
+        if (legacyGlobalFp != null && (legacyGlobalFp.Length > 64 || legacyGlobalFp.IndexOfAny(['\r', '\n']) >= 0))
+            legacyGlobalFp = null;
+
         var nodes = new List<ProxyNode>();
         if (proxiesNode is YamlSequenceNode proxySeq)
         {
@@ -54,7 +58,7 @@ public static class ClashYamlParser
             {
                 if (item is YamlMappingNode map)
                 {
-                    var parsed = ParseProxyNode(map);
+                    var parsed = ParseProxyNode(map, legacyGlobalFp);
                     if (parsed != null)
                         nodes.Add(parsed);
                 }
@@ -214,7 +218,7 @@ public static class ClashYamlParser
         return list;
     }
 
-    private static ProxyNode? ParseProxyNode(YamlMappingNode map)
+    private static ProxyNode? ParseProxyNode(YamlMappingNode map, string? legacyGlobalClientFingerprint = null)
     {
         var rawType = GetStr(map, "type").Trim().ToLowerInvariant();
         var server = GetStr(map, "server").Trim();
@@ -252,6 +256,7 @@ public static class ClashYamlParser
                 node.Tls = GetBool(map, "tls") == true;
                 node.Servername = NonEmptyOr(GetStr(map, "servername"), GetStr(map, "sni"));
                 node.Alpn = GetStrList(map, "alpn");
+                node.ClientFingerprint = NullIfEmpty(GetStr(map, "client-fingerprint"));
                 node.SkipCertVerify = GetBool(map, "skip-cert-verify");
                 node.WsOpts = ParseWsOpts(map);
                 node.H2Opts = ParseH2Opts(map);
@@ -360,7 +365,32 @@ public static class ClashYamlParser
                 break;
         }
 
+        // Mihomo v1.19+ removed top-level global-client-fingerprint: migrate legacy profile-level value down to uTLS nodes that omitted one.
+        if (!string.IsNullOrEmpty(legacyGlobalClientFingerprint) &&
+            string.IsNullOrEmpty(node.ClientFingerprint) &&
+            SupportsUtlsFingerprint(node) &&
+            (!mihomoDict.TryGetValue("client-fingerprint", out var existingFp) ||
+             existingFp.ValueKind != JsonValueKind.String ||
+             string.IsNullOrWhiteSpace(existingFp.GetString())))
+        {
+            node.ClientFingerprint = legacyGlobalClientFingerprint;
+            mihomoDict["client-fingerprint"] = CreateStringJsonElement(legacyGlobalClientFingerprint);
+        }
+
         return node;
+    }
+
+    private static bool SupportsUtlsFingerprint(ProxyNode node) =>
+        node.Type is "trojan" or "anytls" ||
+        (node.Type is "vless" or "vmess" && (node.Tls == true || node.Reality != null));
+
+    private static JsonElement CreateStringJsonElement(string value)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+            writer.WriteStringValue(value);
+        using var doc = JsonDocument.Parse(buffer.WrittenMemory);
+        return doc.RootElement.Clone();
     }
 
     private static WsOptions? ParseWsOpts(YamlMappingNode parent)

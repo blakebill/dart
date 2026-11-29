@@ -267,6 +267,17 @@ public sealed class ClashApiClient : IDisposable
         resp.EnsureSuccessStatusCode();
     }
 
+    public async Task<bool> FlushDnsCacheAsync(CancellationToken ct = default)
+    {
+        using var cts = CreateTimeoutCts(6000, ct);
+        using var req = CreateRequest(HttpMethod.Post, "/cache/dns/flush");
+        using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+        if ((int)resp.StatusCode is 404 or 405 or 501)
+            return false;
+        resp.EnsureSuccessStatusCode();
+        return true;
+    }
+
     public async Task<List<ClashRuleItem>> GetLiveRulesAsync(CancellationToken ct = default)
     {
         using var cts = CreateTimeoutCts(8000, ct);

@@ -72,19 +72,39 @@ public static class Program
         if (LegacyInstallMigrationService.IsCleanupHelperInvocation(args))
             return LegacyInstallMigrationService.RunCleanupHelper(args);
 
-        try
+        string? uiSelfTestReportPath = null;
+        var uiSelfTestMode = false;
+        for (var i = 0; i < args.Length; i++)
         {
-            VelopackApp.Build()
-                .SetArgs(args)
-                .OnAfterInstallFastCallback(v => VelopackLifecycle.OnAfterInstall(v.ToString()))
-                .OnAfterUpdateFastCallback(v => VelopackLifecycle.OnAfterUpdate(v.ToString()))
-                .OnBeforeUninstallFastCallback(v => VelopackLifecycle.OnBeforeUninstall(v.ToString()))
-                .OnFirstRun(v => VelopackLifecycle.OnFirstRun(v.ToString()))
-                .Run();
+            if (string.Equals(args[i], "--ui-selftest", StringComparison.OrdinalIgnoreCase))
+            {
+                uiSelfTestMode = true;
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    uiSelfTestReportPath = args[i + 1];
+            }
+            else if (args[i].StartsWith("--ui-selftest=", StringComparison.OrdinalIgnoreCase))
+            {
+                uiSelfTestMode = true;
+                uiSelfTestReportPath = args[i]["--ui-selftest=".Length..].Trim('"');
+            }
         }
-        catch (Exception ex)
+
+        if (!uiSelfTestMode)
         {
-            VelopackLifecycle.LogWarning($"Velopack initialization warning: {ex.Message}");
+            try
+            {
+                VelopackApp.Build()
+                    .SetArgs(args)
+                    .OnAfterInstallFastCallback(v => VelopackLifecycle.OnAfterInstall(v.ToString()))
+                    .OnAfterUpdateFastCallback(v => VelopackLifecycle.OnAfterUpdate(v.ToString()))
+                    .OnBeforeUninstallFastCallback(v => VelopackLifecycle.OnBeforeUninstall(v.ToString()))
+                    .OnFirstRun(v => VelopackLifecycle.OnFirstRun(v.ToString()))
+                    .Run();
+            }
+            catch (Exception ex)
+            {
+                VelopackLifecycle.LogWarning($"Velopack initialization warning: {ex.Message}");
+            }
         }
 
         AdminService.WaitForPreviousInstanceIfRequested(args);
@@ -101,6 +121,14 @@ public static class Program
                 initialTab = args[i + 1];
         }
 
+        string? autoSelfTestDataDir = null;
+        if (uiSelfTestMode && string.IsNullOrWhiteSpace(customDataDir))
+        {
+            autoSelfTestDataDir = Path.Combine(Path.GetTempPath(), $"dart-ui-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(autoSelfTestDataDir);
+            customDataDir = autoSelfTestDataDir;
+        }
+
         var scopeSuffix = string.IsNullOrWhiteSpace(customDataDir)
             ? ""
             : "_" + FileUtils.Sha256Hex(Path.GetFullPath(customDataDir))[..12];
@@ -109,7 +137,7 @@ public static class Program
 
         _showWindowEvent = CreateOrOpenCrossElevationEvent(AppConstants.ShowWindowEventName + scopeSuffix);
 
-        if (DecideRedirection(scopeSuffix, startHidden))
+        if (!uiSelfTestMode && DecideRedirection(scopeSuffix, startHidden))
         {
             _showWindowEvent?.Dispose();
             return 0;
@@ -117,25 +145,42 @@ public static class Program
 
         // Register unpackaged AppNotificationManager ONLY in the surviving primary instance so short-lived
         // secondary processes never unregister or overwrite the primary instance's COM notification handler.
-        AppNotificationService.InitializeEarly(isCustomDataDir: !string.IsNullOrWhiteSpace(customDataDir));
+        if (!uiSelfTestMode)
+            AppNotificationService.InitializeEarly(isCustomDataDir: !string.IsNullOrWhiteSpace(customDataDir));
 
         var resolvedInitialTab = !string.IsNullOrWhiteSpace(_coldNotificationTab) ? _coldNotificationTab : initialTab;
+        var exitCode = 0;
 
-        Application.Start(_ =>
+        try
         {
-            var context = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
-            SynchronizationContext.SetSynchronizationContext(context);
-            var app = new App(startHidden, _showWindowEvent, customDataDir, resolvedInitialTab);
+            Application.Start(_ =>
+            {
+                var context = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
+                SynchronizationContext.SetSynchronizationContext(context);
+                var app = new App(startHidden, _showWindowEvent, customDataDir, resolvedInitialTab, uiSelfTestMode, uiSelfTestReportPath);
+                lock (ActivationGate)
+                {
+                    _runningApp = app;
+                }
+            });
+
             lock (ActivationGate)
             {
-                _runningApp = app;
+                if (uiSelfTestMode && _runningApp != null)
+                    exitCode = _runningApp.SelfTestExitCode;
             }
-        });
-
-        try { _fallbackMutex?.ReleaseMutex(); } catch { }
-        _fallbackMutex?.Dispose();
-        _showWindowEvent?.Dispose();
-        return 0;
+        }
+        finally
+        {
+            try { _fallbackMutex?.ReleaseMutex(); } catch { }
+            _fallbackMutex?.Dispose();
+            _showWindowEvent?.Dispose();
+            if (autoSelfTestDataDir != null)
+            {
+                try { Directory.Delete(autoSelfTestDataDir, recursive: true); } catch { }
+            }
+        }
+        return exitCode;
     }
 
     private static EventWaitHandle? CreateOrOpenCrossElevationEvent(string name)

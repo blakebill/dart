@@ -28,6 +28,7 @@ public sealed partial class AppStore
     public string ProfilesDirectory => Path.Combine(RootDirectory, "profiles");
     public string RemoteRulesDirectory => Path.Combine(RootDirectory, "remote-rules");
     public string RecoveryMarkerPath => Path.Combine(RootDirectory, ".payload-recovery-needed");
+    public bool HadExistingConfigOnLoad { get; private set; }
 
     public AppStore(string? customDirectory = null)
     {
@@ -67,6 +68,7 @@ public sealed partial class AppStore
     {
         lock (_gate)
         {
+            HadExistingConfigOnLoad = File.Exists(ConfigPath) || File.Exists(ConfigBackupPath);
             AppStoreIndex? loaded = null;
             var rawPrimary = TryReadAllText(ConfigPath);
             if (rawPrimary != null)
@@ -687,6 +689,23 @@ public sealed partial class AppStore
         {
             if (updatedAt.HasValue) _index.GeoUpdatedAtMihomo = updatedAt.Value;
             if (attemptedAt.HasValue) _index.GeoAttemptedAtMihomo = attemptedAt.Value;
+            CommitIndexLocked();
+        }
+    }
+
+    public string? GetLastSeenAppVersion()
+    {
+        lock (_gate) return _index.LastSeenAppVersion;
+    }
+
+    public void SetLastSeenAppVersion(string? version)
+    {
+        lock (_gate)
+        {
+            var normalized = AppConstants.NormalizeVersionString(version);
+            if (string.Equals(_index.LastSeenAppVersion, normalized, StringComparison.Ordinal))
+                return;
+            _index.LastSeenAppVersion = normalized;
             CommitIndexLocked();
         }
     }

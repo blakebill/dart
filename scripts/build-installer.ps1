@@ -62,7 +62,15 @@ if ($NativeAot) {
 & dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
 
-# Bundle bin/ (only whitelisted Mihomo binary, GeoData, and metadata; exclude stray local exes and cache.db)
+Write-Host "[4/6] Creating portable archives (no-core & bundled)..." -ForegroundColor Yellow
+if (Test-Path $ReleaseDir) { Remove-Item -Recurse -Force $ReleaseDir }
+New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
+
+# 4a. Clean portable archive without pre-bundled Mihomo core or GeoData
+$portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64-nocore.zip"
+Compress-Archive -Path (Join-Path $PublishDir "*") -DestinationPath $portableNoCoreZip -Force
+
+# 4b. Bundle bin/ (only whitelisted Mihomo binary, GeoData, and metadata; exclude stray local exes and cache.db)
 if (Test-Path $BinDir) {
     $destBin = Join-Path $PublishDir "bin"
     $destMihomo = Join-Path $destBin "mihomo"
@@ -84,9 +92,7 @@ if (Test-Path $BinDir) {
     }
 }
 
-Write-Host "[4/6] Creating portable archive..." -ForegroundColor Yellow
-if (Test-Path $ReleaseDir) { Remove-Item -Recurse -Force $ReleaseDir }
-New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
+# 4c. Full portable archive with bundled Mihomo core and GeoData
 $portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64.zip"
 Compress-Archive -Path (Join-Path $PublishDir "*") -DestinationPath $portableZip -Force
 

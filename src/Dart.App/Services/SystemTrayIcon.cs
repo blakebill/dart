@@ -28,6 +28,7 @@ public sealed class SystemTrayIcon : IDisposable
     private readonly Action _stateChangedHandler;
 
     private nint _hwnd;
+    private nint _suspendResumeHandle;
     private string? _windowClassName;
     private uint _wmTaskbarCreated;
     private nint _iconDefault;
@@ -88,6 +89,17 @@ public sealed class SystemTrayIcon : IDisposable
         }
 
         _hwnd = Win32Native.CreateWindowExW(0, className, "DartTrayHost", 0, 0, 0, 0, 0, 0, 0, hInst, 0);
+        if (_hwnd != 0)
+        {
+            try
+            {
+                _suspendResumeHandle = Win32Native.RegisterSuspendResumeNotification(_hwnd, Win32Native.DEVICE_NOTIFY_WINDOW_HANDLE);
+            }
+            catch
+            {
+                _suspendResumeHandle = 0;
+            }
+        }
 
         ReloadIconsForCurrentDpi(force: true);
 
@@ -296,6 +308,13 @@ public sealed class SystemTrayIcon : IDisposable
                 return 0;
             }
 
+            if (msg == Win32Native.WM_POWERBROADCAST &&
+                wParam is Win32Native.PBT_APMRESUMEAUTOMATIC or Win32Native.PBT_APMRESUMESUSPEND)
+            {
+                _controller.NotifySystemPowerResume();
+                return 1;
+            }
+
             if (msg == Win32Native.WM_TRAYICON)
             {
                 var mouseMsg = (uint)(lParam.ToInt64() & 0xFFFF);
@@ -445,6 +464,11 @@ public sealed class SystemTrayIcon : IDisposable
         if (_iconRunning != 0) { Win32Native.DestroyIcon(_iconRunning); _iconRunning = 0; }
         if (_iconTun != 0) { Win32Native.DestroyIcon(_iconTun); _iconTun = 0; }
         if (_iconStopped != 0) { Win32Native.DestroyIcon(_iconStopped); _iconStopped = 0; }
+        if (_suspendResumeHandle != 0)
+        {
+            try { Win32Native.UnregisterSuspendResumeNotification(_suspendResumeHandle); } catch { }
+            _suspendResumeHandle = 0;
+        }
         if (_hwnd != 0)
         {
             Win32Native.DestroyWindow(_hwnd);

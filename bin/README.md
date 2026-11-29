@@ -16,9 +16,9 @@
 ./scripts/fetch-core.ps1
 
 # Pin a specific Mihomo version (parameter or environment variable)
-./scripts/fetch-core.ps1 -MihomoVersion 1.19.29-dart.18
+./scripts/fetch-core.ps1 -MihomoVersion 1.19.34-dart.20
 # or
-$env:MIHOMO_VERSION = "1.19.29-dart.18"; ./scripts/fetch-core.ps1
+$env:MIHOMO_VERSION = "1.19.34-dart.20"; ./scripts/fetch-core.ps1
 
 # Optional: override target architecture (default: amd64) or pass GITHUB_TOKEN to avoid API rate limits
 $env:MIHOMO_ARCH = "amd64"

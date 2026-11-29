@@ -21,7 +21,7 @@ Core NuGet dependencies (managed in project files and monitored by `.github/depe
 
 ```text
 Dart.sln
-├─ Directory.Build.props           Shared version (1.0.0), LangVersion=latest, Nullable, Deterministic
+├─ Directory.Build.props           Shared version (1.1.0), LangVersion=latest, Nullable, Deterministic
 ├─ global.json                     Pins .NET 10 SDK
 ├─ dotnet-tools.json               Pins local Velopack CLI (`vpk` 1.2.161)
 ├─ src/Dart.Core/                  AOT-compatible core library (zero UI dependencies)
@@ -29,7 +29,8 @@ Dart.sln
 ├─ tests/Dart.Tests/               xUnit unit & Mihomo live-validation test suite
 ├─ scripts/
 │  ├─ fetch-core.ps1               Downloads & SHA-256-verifies Mihomo + MetaCubeX GeoData into bin/
-│  ├─ build-installer.ps1          Publishes win-x64 portable ZIP + Velopack installer/delta packages into release/
+│  ├─ run-ui-selftest.ps1          Runs isolated WinUI 3 lifecycle, theme, i18n & 400-log perf self-test
+│  ├─ build-installer.ps1          Publishes win-x64 portable ZIPs (full + no-core) & Velopack installer/delta packages into release/
 │  └─ release-metadata.ps1         Emits release/sbom.cdx.json (CycloneDX 1.5) and SHA256SUMS.txt
 └─ build/
    ├─ icon.ico                     Application & installer icon
@@ -70,6 +71,7 @@ dotnet run --project src/Dart.App/Dart.App.csproj -c Debug -- --data-dir ./.dev-
 | `--tun-service ...` | Internal `LocalSystem` Windows Service (`DartTunService`) entry point embedded in `Dart.exe` (managed by SCM; not for manual use) |
 | `--install-tun-service` / `--uninstall-tun-service` | Installs (with least-privilege user SID DACL) or removes the on-demand `DartTunService` Windows Service |
 | `--tun-helper ...` | Internal fallback headless elevated child-process entry point (one-time token auth; not for manual use) |
+| `--ui-selftest [report.json]` | Runs isolated automated WinUI 3 UI self-test (8-page lifecycle, BackStack, theme & language hot-switching, 400-log performance & windowing, Deep Sleep/restore) and writes a JSON report |
 
 ### IDE Debugging
 
@@ -82,13 +84,17 @@ dotnet run --project src/Dart.App/Dart.App.csproj -c Debug -- --data-dir ./.dev-
 # Ensure ./bin/mihomo/mihomo.exe and GeoData exist first
 ./scripts/fetch-core.ps1
 
-# Run full test suite
+# Run full unit test suite
 dotnet test tests/Dart.Tests/Dart.Tests.csproj -c Release -p:Platform=x64
+
+# Run isolated WinUI 3 UI self-test (lifecycle, theme, i18n, 400-log perf)
+./scripts/run-ui-selftest.ps1
 ```
 
 Test suites in `tests/Dart.Tests/`:
 - **`AppVersionTests.cs`**: Dynamic assembly version resolution (`AppConstants.AppVersion`) and `NormalizeVersionString` stripping of `+sha` metadata, `v` prefixes, and trailing `.0` revisions.
 - **`LegacyMigrationTests.cs`**: `LegacyInstallMigrationService` command-line parsing, Inno vs. NSIS detection, registry uninstall matching (excluding Velopack's own entry, Google Dart SDK, and `msiexec`), and silent uninstall argument formatting.
+- **`UiLogicAndRegressionTests.cs`**: `LogWindowPlanner` tail-windowing & O(shift) ring-buffer rotation plans, `CoreManager` 400-log cap/throughput bounds, `I18n` zh/en catalog completeness & formatters, and AOT JSON round-trip for `UiSelfTestReport`.
 - **`ParsersAndConverterTests.cs`**: Share-link parsing (`vmess`, `vless`, `trojan`, `ss`, `hysteria2`/`hy2`, `tuic`, `anytls`), region detection, policy group cycle-breaking/normalization, proxy-provider security validation, local rules engine, YAML scalar/schema edge cases, and **real `mihomo.exe -t` + live API validation** across TUN / DNS / routing-mode permutations.
 - **`StoreAndSmartEngineTests.cs`**: `AppStore` v4 split-payload persistence, backup/double-corrupt recovery & null sanitization, legacy Electron config & schema v0 migration, `ProfileHistoryStore` & `BackupService` round-trips, `SmartSelectionEngine` hysteresis / outage suppression / persistence, update tag comparison & secret redaction, `ElevatedTunHelper` / `DartTunService` (CLI switch detection, DACL SDDL, protected directory ACL & binary pinning, request path validation, deterministic Wintun GUIDs, Named Pipe identity verification), native `UwpLoopback` SID marshalling & `FirewallAPI` query, `TaskSchedulerCom` round-trips, `ShellFileDialogCom` probes, stalled-body timeout & empty Clash rule-set handling, and crash/TUN diagnostics.
 
@@ -112,14 +118,15 @@ Test suites in `tests/Dart.Tests/`:
 ./scripts/build-installer.ps1 -NativeAot
 
 # Override version, pass GitHub token for delta fetch, and skip redundant tests/core fetch
-./scripts/build-installer.ps1 -Version 1.0.0 -SkipTests -SkipFetchCore -GitHubToken $env:GITHUB_TOKEN
+./scripts/build-installer.ps1 -Version 1.1.0 -SkipTests -SkipFetchCore -GitHubToken $env:GITHUB_TOKEN
 ```
 
 Outputs generated in `release/` (ignored by Git):
-- `Dart-win-Setup.exe` *(Velopack wizard-free installer)*
+- `Dart-win-Setup.exe` *(Velopack wizard-free installer with bundled Mihomo & GeoData)*
 - `Dart-<version>-full.nupkg` and `Dart-<version>-delta.nupkg` *(when a prior Velopack release exists on GitHub)*
 - `releases.win.json` and `RELEASES` *(Velopack update feed metadata)*
-- `Dart.Portable.<version>.win-x64.zip` *(self-contained portable archive)*
+- `Dart.Portable.<version>.win-x64.zip` *(self-contained portable archive with bundled Mihomo & GeoData)*
+- `Dart.Portable.<version>.win-x64-nocore.zip` *(self-contained portable archive without pre-bundled core/GeoData)*
 - `sbom.cdx.json` *(CycloneDX 1.5 SBOM generated from `bin/manifest.json`)*
 - `SHA256SUMS.txt`
 
@@ -129,7 +136,7 @@ For Velopack installs, `VelopackLifecycle` + `LegacyInstallMigrationService` aut
 
 ### CI / GitHub Actions
 
-- **`.github/workflows/ci.yml`**: Runs on pushes to `main` and `CW` and on pull requests (`windows-2025`, `.NET 10` restore, build, test).
+- **`.github/workflows/ci.yml`**: Runs on pushes to `main` and `CW` and on pull requests (`windows-2025`): `build-and-test` runs `.NET 10` restore, Release x64 build, xUnit suite, and `./scripts/run-ui-selftest.ps1 -NoBuild`; `native-aot-verify` publishes with `-p:EnableNativeAot=true` and runs `./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe`.
 - **`.github/workflows/release.yml`**: Runs on `v*` tags or manual `workflow_dispatch` (optional `mihomo_version`, `tag`, `prerelease`, `publish`). Restores `vpk` via `dotnet tool restore`, runs `./scripts/build-installer.ps1 -Version $ver -SkipTests -SkipFetchCore -GitHubToken $env:GH_TOKEN` to build portable ZIP, Velopack installer/delta packages, SBOM, and `SHA256SUMS.txt`, and publishes all `release/*` assets to GitHub Releases.
 
 ## 6. Coding & Repository Conventions

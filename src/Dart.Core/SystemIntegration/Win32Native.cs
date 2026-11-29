@@ -42,6 +42,10 @@ public static partial class Win32Native
     public const uint WM_GETMINMAXINFO = 0x0024;
     public const uint WM_DISPLAYCHANGE = 0x007E;
     public const uint WM_NCDESTROY = 0x0082;
+    public const uint WM_POWERBROADCAST = 0x0218;
+    public const nuint PBT_APMRESUMESUSPEND = 0x0007;
+    public const nuint PBT_APMRESUMEAUTOMATIC = 0x0012;
+    public const uint DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
     public const uint WM_ENTERSIZEMOVE = 0x0231;
     public const uint WM_EXITSIZEMOVE = 0x0232;
     public const uint WM_DPICHANGED = 0x02E0;
@@ -474,4 +478,11 @@ public static partial class Win32Native
 
     [LibraryImport("shcore.dll")]
     public static partial int GetDpiForMonitor(nint hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    public static partial nint RegisterSuspendResumeNotification(nint hRecipient, uint Flags);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool UnregisterSuspendResumeNotification(nint Handle);
 }

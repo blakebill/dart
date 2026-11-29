@@ -16,183 +16,6 @@ using Windows.UI;
 
 namespace Dart.App.Views;
 
-public sealed partial class ToolsView : Page, IShellPage
-{
-    private DartController _ctrl = null!;
-    private MainWindow _shell = null!;
-    private bool _initialized;
-    private int _columnsPerRow = 3;
-    private string _builtLang = "";
-    private string _builtThemeKey = "";
-    private int _builtCols = -1;
-    private readonly StackPanel _groupsRoot = new() { Spacing = 16 };
-
-    public string TabKey => "tools";
-
-    public ToolsView()
-    {
-        InitializeComponent();
-        SizeChanged += OnToolsSizeChanged;
-    }
-
-    protected override void OnNavigatedTo(NavigationEventArgs e)
-    {
-        base.OnNavigatedTo(e);
-        EnsureBuilt();
-        UiKit.ApplyArmedPageEntrance(Content as UIElement);
-    }
-
-    public Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus = null)
-    {
-        EnsureBuilt();
-        Refresh();
-        return Task.CompletedTask;
-    }
-
-    public bool FocusSearchBox() => false;
-
-    public void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false)
-    {
-        EnsureBuilt();
-        var w = viewportWidth > 0 ? viewportWidth : ActualWidth;
-        if (w <= 0) return;
-        var cols = ComputeColumns(w);
-        if (forceRelayout || cols != _columnsPerRow)
-        {
-            _columnsPerRow = cols;
-            if (forceRelayout) _builtCols = -1;
-            Refresh();
-        }
-    }
-
-    private void EnsureBuilt()
-    {
-        if (_initialized) return;
-        _ctrl ??= App.CurrentApp.Controller;
-        _shell ??= App.CurrentApp.MainShell!;
-        _initialized = true;
-        EntranceNavigationTransitionInfo.SetIsTargetElement(_groupsRoot, true);
-        Content = _groupsRoot;
-        _columnsPerRow = ComputeColumns(ActualWidth > 0 ? ActualWidth : 1024);
-        Refresh();
-    }
-
-    private static int ComputeColumns(double width) =>
-        width < 560 ? 1 : (width < 820 ? 2 : 3);
-
-    private void OnToolsSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        if (!_initialized) return;
-        var cols = ComputeColumns(e.NewSize.Width);
-        if (cols != _columnsPerRow)
-        {
-            _columnsPerRow = cols;
-            Refresh();
-        }
-    }
-
-    public void Refresh()
-    {
-        if (!_initialized) return;
-        var lang = _ctrl.Store.GetSettings().Language;
-        var themeKey = $"{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
-        if (_builtLang == lang && _builtThemeKey == themeKey && _builtCols == _columnsPerRow && _groupsRoot.Children.Count > 0)
-            return;
-        _builtLang = lang;
-        _builtThemeKey = themeKey;
-        _builtCols = _columnsPerRow;
-        var isEn = lang == "en";
-        _groupsRoot.Children.Clear();
-
-        AddToolGroup(I18n.T("tools.groupDiag", lang), UiKit.AccentBlue,
-        [
-            ("\uE9D2", I18n.T("tools.diag", lang), isEn ? "Check proxy service, connectivity, and egress IP" : "检测代理服务、网络连通性与出口 IP",
-                () => AppDialogs.ShowNetworkDiagnosticsDialogAsync(XamlRoot, _shell, _ctrl)),
-            ("\uE816", I18n.T("tools.route", lang), isEn ? "Inspect matched rule and outbound for a host" : "查询域名或 IP 的命中规则与出站",
-                () => AppDialogs.ShowRouteInspectorDialogAsync(XamlRoot, _ctrl)),
-            ("\uE774", I18n.T("tools.dns", lang), isEn ? "Compare DNS resolvers to detect hijacking" : "对比多路 DNS 解析并检测污染风险",
-                () => AppDialogs.ShowDnsCompareDialogAsync(XamlRoot, _ctrl))
-        ]);
-
-        AddToolGroup(I18n.T("tools.groupConfig", lang), UiKit.AccentTeal,
-        [
-            ("\uE9D9", I18n.T("tools.config", lang), isEn ? "Preview generated config and validate syntax" : "预览运行配置并验证语法有效性",
-                () => AppDialogs.ShowConfigCheckerDialogAsync(XamlRoot, _ctrl)),
-            ("\uE74E", I18n.T("tools.backup", lang), isEn ? "Export all profiles and settings or restore" : "导出全部配置与规则，或从备份恢复",
-                () => AppDialogs.ShowBackupRestoreDialogAsync(XamlRoot, _shell, _ctrl)),
-            ("\uE8B7", I18n.T("tools.bundle", lang), isEn ? "Export a redacted diagnostic bundle" : "导出已脱敏的系统诊断包以便排查",
-                ExportSupportBundleAsync)
-        ]);
-
-        AddToolGroup(I18n.T("tools.groupSys", lang), UiKit.StatusGreen,
-        [
-            ("\uE968", I18n.T("tools.port", lang), isEn ? "Check whether proxy and API ports are in use" : "检查本地代理与控制端口占用情况",
-                () => AppDialogs.ShowPortInspectorDialogAsync(XamlRoot, _ctrl)),
-            ("\uE7F4", I18n.T("tools.panel", lang), isEn ? "Open Zashboard web interface in browser" : "在浏览器中打开 Zashboard 面板",
-                () => { _ctrl.OpenWebDashboard(); return Task.CompletedTask; }),
-            ("\uECAA", I18n.T("tools.uwp", lang), isEn ? "Manage loopback proxy exemptions for Store apps" : "管理 Microsoft Store 应用代理豁免",
-                () => AppDialogs.ShowUwpLoopbackDialogAsync(XamlRoot, _ctrl))
-        ]);
-    }
-
-    private void AddToolGroup(string groupTitle, Color accent, (string Glyph, string Title, string Desc, Func<Task> Action)[] cards)
-    {
-        var section = new StackPanel { Spacing = 8 };
-        section.Children.Add(UiKit.MakeSectionHeader(groupTitle));
-
-        var cols = Math.Max(1, _columnsPerRow);
-        var rows = (cards.Length + cols - 1) / cols;
-        var grid = new Grid { ColumnSpacing = 10, RowSpacing = 10 };
-        for (var cIdx = 0; cIdx < cols; cIdx++)
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        for (var rIdx = 0; rIdx < rows; rIdx++)
-            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        for (var i = 0; i < cards.Length; i++)
-        {
-            var c = cards[i];
-            var tBlock = new TextBlock { Text = c.Title, FontWeight = FontWeights.Bold, FontSize = 13.5, Foreground = UiKit.PrimaryTextBrush() };
-            var dBlock = new TextBlock { Text = c.Desc, FontSize = 11.5, Foreground = UiKit.SubtleTextBrush(), TextWrapping = TextWrapping.Wrap };
-
-            var btn = UiKit.MakeActionCardButton(c.Glyph, accent, tBlock, dBlock, showChevron: true);
-            btn.MinHeight = 72;
-            btn.Click += async (_, _) =>
-            {
-                try { await c.Action(); }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            };
-            Grid.SetColumn(btn, i % cols);
-            Grid.SetRow(btn, i / cols);
-            grid.Children.Add(btn);
-        }
-
-        section.Children.Add(grid);
-        _groupsRoot.Children.Add(section);
-    }
-
-    private bool _exportingBundle;
-
-    private async Task ExportSupportBundleAsync()
-    {
-        if (_exportingBundle) return;
-        _exportingBundle = true;
-        try
-        {
-            var isEn = _ctrl.Store.GetSettings().Language == "en";
-            var dest = await UiKit.PickSaveFileAsync(_shell, $"dart-diagnostic-bundle-{DateTime.Now:yyyyMMdd-HHmmss}.json", ".json", "Diagnostic Bundle");
-            if (string.IsNullOrEmpty(dest)) return;
-
-            var st = await _ctrl.GetRuntimeStatusAsync();
-            await _ctrl.Toolbox.ExportDiagnosticBundleAsync(dest, st.SystemProxyOn);
-            _ctrl.RaiseToast(isEn ? $"Diagnostic bundle exported: {dest}" : $"脱敏诊断包已导出：{dest}", false);
-        }
-        finally
-        {
-            _exportingBundle = false;
-        }
-    }
-}
-
 /// <summary>
 /// Official Windows 11 Settings Page Pattern (windows-apps-develop.pdf pp. 2932-2936 & 3495-3500):
 /// - SelectorBar category tabs
@@ -240,6 +63,8 @@ public sealed partial class SettingsView : Page, IShellPage
     private readonly NumberBox _clashPortBox = new() { Width = 160, Minimum = 1, Maximum = 65535, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
     private readonly Button _applyPortsBtn = new() { MinWidth = 100, CornerRadius = new CornerRadius(6) };
     private readonly ToggleSwitch _ipv6Switch = new();
+    private readonly ToggleSwitch _blockQuicSwitch = new();
+    private readonly ToggleSwitch _tunStrictRouteSwitch = new();
     private readonly ToggleSwitch _builtinRulesSwitch = new();
     private readonly ComboBox _logLevelCombo = new() { Width = 160 };
 
@@ -263,7 +88,7 @@ public sealed partial class SettingsView : Page, IShellPage
     private readonly TextBlock _aboutVerText = new() { VerticalAlignment = VerticalAlignment.Center, FontSize = 12.5, Foreground = UiKit.SubtleTextBrush() };
     private readonly Button _checkUpdateBtn = new() { CornerRadius = new CornerRadius(6) };
     private readonly ProgressRing _checkUpdateRing = new() { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed };
-    private readonly TextBlock _checkUpdateLbl = new() { FontSize = 12.5 };
+    private readonly TextBlock _checkUpdateLbl = new();
     private readonly Button _installUpdateBtn = new() { Visibility = Visibility.Collapsed, CornerRadius = new CornerRadius(6) };
     private readonly HyperlinkButton _homepageLink = new() { Content = "GitHub Repository" };
     private readonly InfoBar _updateInfoBar = new() { IsClosable = true, IsOpen = false, Visibility = Visibility.Collapsed };
@@ -361,14 +186,16 @@ public sealed partial class SettingsView : Page, IShellPage
         _appUpdater ??= new AppUpdaterService(_ctrl.Updates);
         _initialized = true;
 
-        _catGeneralItem.Icon = UiKit.FluentIcon("\uE713", 13);
-        _catNetworkItem.Icon = UiKit.FluentIcon("\uE968", 13);
-        _catRoutingItem.Icon = UiKit.FluentIcon("\uE945", 13);
-        _catAboutItem.Icon = UiKit.FluentIcon("\uE946", 13);
-        _catBar.Items.Add(_catGeneralItem);
-        _catBar.Items.Add(_catNetworkItem);
-        _catBar.Items.Add(_catRoutingItem);
-        _catBar.Items.Add(_catAboutItem);
+        _catGeneralItem.Icon = UiKit.FluentIcon("\uE713", 16);
+        _catNetworkItem.Icon = UiKit.FluentIcon("\uE968", 16);
+        _catRoutingItem.Icon = UiKit.FluentIcon("\uE945", 16);
+        _catAboutItem.Icon = UiKit.FluentIcon("\uE946", 16);
+        foreach (var tabItem in new[] { _catGeneralItem, _catNetworkItem, _catRoutingItem, _catAboutItem })
+        {
+            tabItem.FontSize = 14;
+            tabItem.FontWeight = FontWeights.Normal;
+            _catBar.Items.Add(tabItem);
+        }
         _catBar.SelectedItem = _catGeneralItem;
         _catBar.SelectionChanged += (_, _) =>
         {
@@ -509,6 +336,29 @@ public sealed partial class SettingsView : Page, IShellPage
             {
                 _ctrl.Store.UpdateSettings(s => s.EnableIpv6 = _ipv6Switch.IsOn);
                 await _ctrl.RestartCoreIfRunningAsync();
+            }
+            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+        };
+
+        _blockQuicSwitch.Toggled += async (_, _) =>
+        {
+            if (_loading) return;
+            try
+            {
+                _ctrl.Store.UpdateSettings(s => s.BlockQuic = _blockQuicSwitch.IsOn);
+                await _ctrl.RestartCoreIfRunningAsync();
+            }
+            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+        };
+
+        _tunStrictRouteSwitch.Toggled += async (_, _) =>
+        {
+            if (_loading) return;
+            try
+            {
+                _ctrl.Store.UpdateSettings(s => s.TunStrictRoute = _tunStrictRouteSwitch.IsOn);
+                if (_ctrl.Store.GetSettings().EnableTun)
+                    await _ctrl.RestartCoreIfRunningAsync();
             }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
         };
@@ -857,7 +707,9 @@ public sealed partial class SettingsView : Page, IShellPage
         _portsExpander = RegisterExpander("\uE968", "本地监听端口", "Listening Ports", "配置本地代理与控制接口监听端口", "Configure local proxy and controller API ports", _portsSummaryBadge, portsBody, isExpanded: true);
         _paneNetwork.Children.Add(_portsExpander);
 
-        _paneNetwork.Children.Add(RegisterCard("\uE839", "启用 IPv6 转发", "Enable IPv6", "允许通过代理转发 IPv6 网络连接", "Allow forwarding IPv6 connections", _ipv6Switch));
+        _paneNetwork.Children.Add(RegisterCard("\uE839", "启用 IPv6 转发", "Enable IPv6", "允许通过代理转发 IPv6 网络连接（TUN 下自动配置双栈 Fake-IPv6）", "Allow forwarding IPv6 connections (auto dual-stack Fake-IPv6 in TUN mode)", _ipv6Switch));
+        _paneNetwork.Children.Add(RegisterCard("\uE711", "屏蔽代理 QUIC (UDP 443)", "Block Proxied QUIC (UDP 443)", "立即拒绝非国内站点的 UDP 443 流量，让浏览器 0ms 回退到更稳的 TCP HTTP/2，减少网页元素卡顿（需 GeoData；不影响 Hysteria2/TUIC 节点）", "Reject non-CN UDP 443 so browsers immediately fall back to TCP HTTP/2, preventing stalled page elements (requires GeoData; does not affect Hysteria2/TUIC nodes)", _blockQuicSwitch));
+        _paneNetwork.Children.Add(RegisterCard("\uEA18", "TUN 严格路由 (strict-route)", "TUN Strict Route", "防止非局域网流量绕过 TUN 网卡；若与 WSL2、Docker、Hyper-V 或企业 VPN 共存时网络异常，可关闭此项", "Prevent non-LAN traffic from bypassing TUN. Disable if it conflicts with WSL2, Docker, Hyper-V, or corporate VPNs", _tunStrictRouteSwitch));
         _paneNetwork.Children.Add(RegisterCard("\uE8A5", "使用精简内置分流规则", "Built-in Rules", "启用内置精简分流规则（国内直连与广告拦截）", "Use built-in China-direct and ad-blocking rules", _builtinRulesSwitch));
         _paneNetwork.Children.Add(RegisterCard("\uE9D5", "内核日志级别", "Core Log Level", "控制内核输出日志的详细级别", "Control core log verbosity level", _logLevelCombo));
 
@@ -1065,6 +917,8 @@ public sealed partial class SettingsView : Page, IShellPage
         if (_clashPortBox.FocusState == FocusState.Unfocused)
             _clashPortBox.Value = s.ClashApiPort;
         _ipv6Switch.IsOn = s.EnableIpv6;
+        _blockQuicSwitch.IsOn = s.BlockQuic;
+        _tunStrictRouteSwitch.IsOn = s.TunStrictRoute;
         _builtinRulesSwitch.IsOn = s.UseBuiltinRules;
         _logLevelCombo.SelectedItem = _logLevelCombo.Items.Contains(s.LogLevel) ? s.LogLevel : "info";
 

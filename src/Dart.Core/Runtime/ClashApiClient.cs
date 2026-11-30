@@ -123,6 +123,17 @@ public sealed class ClashApiClient : IDisposable
         resp.EnsureSuccessStatusCode();
     }
 
+    public async Task PatchTunMtuAsync(int mtu, CancellationToken ct = default)
+    {
+        var normalized = AppConstants.NormalizeTunMtu(mtu);
+        using var cts = CreateTimeoutCts(6000, ct);
+        var payload = $$"""{"tun-mtu":{{normalized}}}""";
+        using var req = CreateRequest(HttpMethod.Patch, "/configs");
+        req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+        using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+    }
+
     public async Task<ClashProxyState?> GetProxyGroupAsync(string groupName, CancellationToken ct = default)
     {
         using var cts = CreateTimeoutCts(6000, ct);

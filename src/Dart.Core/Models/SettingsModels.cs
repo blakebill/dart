@@ -8,6 +8,8 @@ public sealed class AppSettings
     public int ClashApiPort { get; set; } = 9090;
     public bool EnableTun { get; set; }
     public bool TunStrictRoute { get; set; } = true;
+    public string TunStack { get; set; } = AppConstants.DefaultTunStack;
+    public int TunMtu { get; set; } = AppConstants.DefaultTunMtu;
     public string LogLevel { get; set; } = "info";
     public bool AutoSetSystemProxy { get; set; } = true;
     public bool AutoLaunch { get; set; }
@@ -38,6 +40,8 @@ public sealed class AppSettings
         ClashApiPort = ClashApiPort,
         EnableTun = EnableTun,
         TunStrictRoute = TunStrictRoute,
+        TunStack = AppConstants.NormalizeTunStack(TunStack),
+        TunMtu = AppConstants.NormalizeTunMtu(TunMtu),
         LogLevel = LogLevel,
         AutoSetSystemProxy = AutoSetSystemProxy,
         AutoLaunch = AutoLaunch,

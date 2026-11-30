@@ -32,8 +32,10 @@ jobs:
       - name: Restore dependencies
         run: dotnet restore Dart.sln
 
-      - name: Download bundled Mihomo and GeoData
+      - name: Download bundled Fletch, Mihomo, and GeoData
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-core.ps1
 
       - name: Build solution (Release x64)

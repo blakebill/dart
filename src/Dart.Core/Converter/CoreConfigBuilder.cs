@@ -387,7 +387,7 @@ public static partial class CoreConfigBuilder
             availableRuleProviders,
             availableTargets));
         if (s.EnableTun)
-            root.Add("tun", BuildTunMapping(tunInet4, effectiveIpv6, s.TunStrictRoute));
+            root.Add("tun", BuildTunMapping(tunInet4, effectiveIpv6, s.TunStrictRoute, s.TunStack, s.TunMtu));
 
         var proxiesSeq = new YamlSequenceNode();
         foreach (var entry in nodeEntries)
@@ -1035,13 +1035,16 @@ public static partial class CoreConfigBuilder
         return $"{server}#{detour}";
     }
 
-    private static YamlMappingNode BuildTunMapping(string tunInet4Cidr, bool effectiveIpv6, bool strictRoute)
+    private static YamlMappingNode BuildTunMapping(string tunInet4Cidr, bool effectiveIpv6, bool strictRoute, string? tunStack, int tunMtu)
     {
         var tun = new YamlMappingNode();
         AddScalar(tun, "enable", true);
         AddScalar(tun, "device", AppConstants.TunDeviceName);
-        AddScalar(tun, "stack", "mixed");
-        AddScalar(tun, "mtu", 1500);
+        // Default to pure userspace TCP/UDP stack (`smoltcp` on Fletch, `gvisor` on Mihomo) to avoid
+        // Windows 11 24H2 `tcpip.sys` + WFP Stream Layer (`NETIO!WfpAcquireFastWriteLock`) 0x133 BSODs
+        // triggered by double-kernel NAT loopback; allow opt-in `system` via Settings.
+        AddScalar(tun, "stack", AppConstants.NormalizeTunStack(tunStack));
+        AddScalar(tun, "mtu", AppConstants.NormalizeTunMtu(tunMtu));
         AddStringSeq(tun, "inet4-address", [tunInet4Cidr]);
         if (effectiveIpv6)
             AddStringSeq(tun, "inet6-address", ["fdfe:dcba:9876::1/126"]);

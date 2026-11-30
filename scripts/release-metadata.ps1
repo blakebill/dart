@@ -18,14 +18,17 @@ if (Test-Path $manifestPath) {
         if (-not $IncludeMihomo -and $comp.name -eq "mihomo") {
             continue
         }
-        $sbomComponents += @{
+        $entry = @{
             type = $comp.type
             name = $comp.name
             version = $comp.version
-            licenses = @(@{ license = @{ id = $comp.license } })
             hashes = @(@{ alg = "SHA-256"; content = $comp.assetSha256 })
             externalReferences = @(@{ type = "vcs"; url = $comp.repository })
         }
+        if ($comp.PSObject.Properties["license"] -and -not [string]::IsNullOrWhiteSpace($comp.license)) {
+            $entry.licenses = @(@{ license = @{ id = $comp.license } })
+        }
+        $sbomComponents += $entry
     }
 }
 

@@ -6,6 +6,10 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      fletch_version:
+        description: 'fletch core version to bundle (empty = latest)'
+        required: false
+        default: ''
       mihomo_version:
         description: 'mihomo core version to bundle (empty = latest)'
         required: false
@@ -42,9 +46,11 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Download bundled Mihomo and GeoData
+      - name: Download bundled Fletch, Mihomo, and GeoData
         shell: pwsh
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FLETCH_VERSION: ${{ github.event.inputs.fletch_version }}
           MIHOMO_VERSION: ${{ github.event.inputs.mihomo_version }}
         run: ./scripts/fetch-core.ps1
 

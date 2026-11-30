@@ -288,6 +288,10 @@ public sealed partial class AppStore
         if (!ValidClashModes.Contains(s.ClashMode)) { s.ClashMode = "rule"; changed = true; }
         var normalizedCore = AppConstants.NormalizeCoreType(s.CoreType);
         if (!string.Equals(s.CoreType, normalizedCore, StringComparison.Ordinal)) { s.CoreType = normalizedCore; changed = true; }
+        var normalizedTunStack = AppConstants.NormalizeTunStack(s.TunStack);
+        if (!string.Equals(s.TunStack, normalizedTunStack, StringComparison.Ordinal)) { s.TunStack = normalizedTunStack; changed = true; }
+        var normalizedTunMtu = AppConstants.NormalizeTunMtu(s.TunMtu);
+        if (s.TunMtu != normalizedTunMtu) { s.TunMtu = normalizedTunMtu; changed = true; }
         if (s.CoreSource is not ("custom" or "official")) { s.CoreSource = "custom"; changed = true; }
         if (!ValidSmartModes.Contains(s.SmartMode)) { s.SmartMode = "balanced"; changed = true; }
         if (string.IsNullOrWhiteSpace(s.DnsRemote) || !IsValidDnsAddress(s.DnsRemote)) { s.DnsRemote = AppConstants.DefaultDnsRemote; changed = true; }

@@ -6,12 +6,23 @@ on:
     - cron: '0 3 * * 1'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-fgd:
     runs-on: windows-latest
     steps:
       - name: Checkout Dart repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download Fletch binary
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/fetch-core.ps1 -FletchOnly
 
       - name: Download upstream MetaCubeX geoip.dat and geosite.dat
         shell: pwsh

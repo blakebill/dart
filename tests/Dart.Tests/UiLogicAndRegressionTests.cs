@@ -422,9 +422,28 @@ public sealed class UiLogicAndRegressionTests
         Assert.Contains("RULE-SET,cncidr,DIRECT", builtRuleSet.Yaml);
         Assert.DoesNotContain("GEOIP,CN,DIRECT", builtRuleSet.Yaml);
 
-        // 8. TunStrictRoute defaults to true and respects false; BlockQuic skips injection when GeoData is missing (never blocks domestic UDP 443)
-        Assert.True(new AppSettings().TunStrictRoute);
+        // 8. TunStrictRoute defaults to true and respects false; TUN stack defaults to userspace gvisor (smoltcp on Fletch)
+        // to avoid Windows 11 24H2 kernel TCP/WFP 0x133 BSODs, while supporting explicit opt-in system stack & 9000 jumbo MTU
+        var defOpts = new AppSettings();
+        Assert.True(defOpts.TunStrictRoute);
+        Assert.Equal("gvisor", defOpts.TunStack);
+        Assert.Equal(1500, defOpts.TunMtu);
         Assert.Contains("strict-route: true", builtDefault.Yaml);
+        Assert.Contains("stack: gvisor", builtDefault.Yaml);
+        Assert.DoesNotContain("stack: mixed", builtDefault.Yaml);
+
+        var repaired = new AppSettings { TunStack = "mixed", TunMtu = 0 };
+        Assert.True(AppStore.RepairSettings(repaired));
+        Assert.Equal("gvisor", repaired.TunStack);
+        Assert.Equal(1500, repaired.TunMtu);
+
+        var builtJumboSystem = CoreConfigBuilder.Build(baseProfile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { EnableTun = true, TunStack = "system", TunMtu = 9000 },
+            HasGeoData = true
+        });
+        Assert.Contains("stack: system", builtJumboSystem.Yaml);
+        Assert.Contains("mtu: 9000", builtJumboSystem.Yaml);
         var builtNonStrictNoGeo = CoreConfigBuilder.Build(baseProfile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings { EnableTun = true, TunStrictRoute = false, BlockQuic = true },
@@ -602,11 +621,21 @@ public sealed class UiLogicAndRegressionTests
                 using var client = await listener.AcceptTcpClientAsync();
                 using var stream = client.GetStream();
                 var reqBuf = new byte[4096];
-                _ = await stream.ReadAsync(reqBuf);
+                var totalRead = 0;
+                while (totalRead < reqBuf.Length)
+                {
+                    var n = await stream.ReadAsync(reqBuf.AsMemory(totalRead));
+                    if (n <= 0) break;
+                    totalRead += n;
+                    if (System.Text.Encoding.ASCII.GetString(reqBuf, 0, totalRead).Contains("\r\n\r\n", StringComparison.Ordinal))
+                        break;
+                }
                 var header = $"HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
                 await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(header));
                 await stream.WriteAsync(bodyBytes);
                 await stream.FlushAsync();
+                try { client.Client.Shutdown(System.Net.Sockets.SocketShutdown.Send); } catch { }
+                try { while (await stream.ReadAsync(reqBuf) > 0) { } } catch { }
             });
 
             var httpSub = await ctrl.AddSubscriptionAsync("   ", $"http://127.0.0.1:{port}/secret-sub-token");

@@ -601,6 +601,58 @@ public sealed class DartController : IDisposable
         RaiseStateChanged();
     }
 
+    public async Task<bool> SetTunMtuAsync(int rawMtu, CancellationToken ct = default)
+    {
+        var normalized = AppConstants.NormalizeTunMtu(rawMtu);
+        var prev = AppConstants.NormalizeTunMtu(Store.GetSettings().TunMtu);
+        var settings = Store.UpdateSettings(s => s.TunMtu = normalized);
+        var hotSwitched = false;
+        if (Core.IsRunning && settings.EnableTun)
+        {
+            if (Core.ActiveCoreType == AppConstants.CoreTypeFletch)
+            {
+                try
+                {
+                    await Api.PatchTunMtuAsync(normalized, ct).ConfigureAwait(false);
+                    Core.AppendGuiLog($"TUN MTU switched to {normalized} (live).");
+                    hotSwitched = true;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    if (prev != normalized)
+                    {
+                        await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
+                        return false;
+                    }
+                }
+            }
+            else if (prev != normalized)
+            {
+                await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
+                return false;
+            }
+        }
+        RaiseStateChanged();
+        return hotSwitched;
+    }
+
+    public async Task SetTunStackAsync(string rawStack, CancellationToken ct = default)
+    {
+        var normalized = AppConstants.NormalizeTunStack(rawStack);
+        var prev = AppConstants.NormalizeTunStack(Store.GetSettings().TunStack);
+        var settings = Store.UpdateSettings(s => s.TunStack = normalized);
+        if (Core.IsRunning && settings.EnableTun && !string.Equals(prev, normalized, StringComparison.OrdinalIgnoreCase))
+        {
+            await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
+            return;
+        }
+        RaiseStateChanged();
+    }
+
     public async Task<(FletchGeodataCompileResult Result, bool HotReloaded)> CompileFletchGeoDataAsync(CancellationToken ct = default)
     {
         using var laneGuard = await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, cancelInFlight: false, ct: ct).ConfigureAwait(false);

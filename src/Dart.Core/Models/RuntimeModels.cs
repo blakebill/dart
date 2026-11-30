@@ -139,6 +139,8 @@ public sealed class FletchInfoResponse
     public List<string>? SmartModes { get; set; }
     public bool Tun { get; set; }
     public bool TunActive { get; set; }
+    public int TunMtu { get; set; }
+    public string? TunStack { get; set; }
     public bool Mrs { get; set; }
     public bool Fgd { get; set; }
     public string? GeodataBackend { get; set; }

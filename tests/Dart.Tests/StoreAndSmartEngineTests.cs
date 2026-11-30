@@ -917,11 +917,22 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         {
             using var client = await htmlListener.AcceptTcpClientAsync();
             using var ns = client.GetStream();
-            var reqBuf = new byte[1024];
-            _ = await ns.ReadAsync(reqBuf);
+            var reqBuf = new byte[4096];
+            var totalRead = 0;
+            while (totalRead < reqBuf.Length)
+            {
+                var n = await ns.ReadAsync(reqBuf.AsMemory(totalRead));
+                if (n <= 0) break;
+                totalRead += n;
+                if (System.Text.Encoding.ASCII.GetString(reqBuf, 0, totalRead).Contains("\r\n\r\n", StringComparison.Ordinal))
+                    break;
+            }
             var body = "<html><body>502 Bad Gateway</body></html>";
             var resp = System.Text.Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}");
             await ns.WriteAsync(resp);
+            await ns.FlushAsync();
+            try { client.Client.Shutdown(System.Net.Sockets.SocketShutdown.Send); } catch { }
+            try { while (await ns.ReadAsync(reqBuf) > 0) { } } catch { }
         });
 
         await Assert.ThrowsAsync<InvalidDataException>(() =>

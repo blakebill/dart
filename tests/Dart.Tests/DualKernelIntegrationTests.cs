@@ -352,6 +352,14 @@ public sealed class DualKernelIntegrationTests : IDisposable
             var dnsAfterClear = await api.GetDnsRecordsAsync(cts.Token);
             Assert.True(dnsAfterClear.Supported);
             Assert.Empty(dnsAfterClear.Records);
+
+            // 9. Verify live TUN MTU hot-switching via PATCH /configs (1500 <-> 9000) without restart
+            await api.PatchTunMtuAsync(9000, cts.Token);
+            var info9000 = await api.GetFletchInfoAsync(cts.Token);
+            Assert.Equal(9000, info9000?.TunMtu);
+            await api.PatchTunMtuAsync(1500, cts.Token);
+            var info1500 = await api.GetFletchInfoAsync(cts.Token);
+            Assert.Equal(1500, info1500?.TunMtu);
         }
         finally
         {

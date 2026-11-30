@@ -241,6 +241,7 @@ public sealed class ParsersAndConverterTests : IDisposable
     public async Task RealMihomoBinary_ValidatesAllGeneratedConfigsAndRunsLiveApiCleanly()
     {
         var store = new AppStore(_tempDir);
+        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         var binPath = core.ResolveBinaryPath();
         Assert.NotNull(binPath);
@@ -295,6 +296,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             {
                 Settings = new AppSettings
                 {
+                    CoreType = AppConstants.CoreTypeMihomo,
                     MixedPort = 17890,
                     ClashApiPort = 19090,
                     EnableTun = sc.Tun,
@@ -325,6 +327,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         var apiPort = GetFreeLoopbackPort();
         ctrl.Store.UpdateSettings(s =>
         {
+            s.CoreType = AppConstants.CoreTypeMihomo;
             s.MixedPort = mixedPort;
             s.ClashApiPort = apiPort;
             s.AutoSetSystemProxy = false;
@@ -649,6 +652,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         {
             Settings = new AppSettings
             {
+                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27892,
                 ClashApiPort = 29092,
                 EnableTun = true,
@@ -667,6 +671,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Contains("parse-pure-ip: true", built.Yaml);
 
         var store = new AppStore(_tempDir);
+        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
         Assert.True(ok, $"mihomo -t failed for Dart TUN config:\n{output}");
@@ -750,6 +755,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         {
             Settings = new AppSettings
             {
+                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27894,
                 ClashApiPort = 29094,
                 EnableTun = true,
@@ -795,6 +801,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         }
 
         var store = new AppStore(_tempDir);
+        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
         Assert.True(ok, $"mihomo -t failed for WebRoutingFix config:\n{output}");
@@ -866,6 +873,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         };
 
         var store = new AppStore(_tempDir);
+        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
 
         // 1. TUN mode with UseProfileDns = true: preserves hosts, private DoH, nameserver-policy, fake-ip-filter,
@@ -874,6 +882,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         {
             Settings = new AppSettings
             {
+                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27895,
                 ClashApiPort = 29095,
                 EnableTun = true,
@@ -901,6 +910,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         {
             Settings = new AppSettings
             {
+                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27896,
                 ClashApiPort = 29096,
                 EnableTun = false,
@@ -921,6 +931,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         {
             Settings = new AppSettings
             {
+                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27897,
                 ClashApiPort = 29097,
                 EnableTun = true,
@@ -939,6 +950,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         {
             Settings = new AppSettings
             {
+                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27898,
                 ClashApiPort = 29098,
                 EnableTun = true,
@@ -986,7 +998,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             ClashDns = targetedParsed.ClashDns
         }, new CoreConfigBuildOptions
         {
-            Settings = new AppSettings { EnableTun = true, UseProfileDns = true, EnableDnsOverride = false },
+            Settings = new AppSettings { CoreType = AppConstants.CoreTypeMihomo, EnableTun = true, UseProfileDns = true, EnableDnsOverride = false },
             HasGeoData = true
         });
         Assert.Contains("intranet.corp.local: '10.20.30.40'", builtTargeted.Yaml);
@@ -1035,8 +1047,12 @@ public sealed class ParsersAndConverterTests : IDisposable
         using var ctrl = new DartController(liveDir);
         var mixedPort = GetFreeLoopbackPort();
         var apiPort = GetFreeLoopbackPort();
+        var deepSleepCoreType = ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeFletch) != null
+            ? AppConstants.CoreTypeFletch
+            : AppConstants.CoreTypeMihomo;
         ctrl.Store.UpdateSettings(s =>
         {
+            s.CoreType = deepSleepCoreType;
             s.MixedPort = mixedPort;
             s.ClashApiPort = apiPort;
             s.AutoSetSystemProxy = false;

@@ -90,7 +90,14 @@ public static class AppConstants
 
     public const string TunDeviceName = "Dart TUN";
     public const string TunDisplayName = "Dart TUN";
+    public const string DefaultTunStack = "gvisor";
+    public const int DefaultTunMtu = 1500;
     public static readonly string[] LegacyTunAdapterNames = ["Dart", "Dart Tunnel"];
+
+    public static string NormalizeTunStack(string? raw) =>
+        string.Equals(raw?.Trim(), "system", StringComparison.OrdinalIgnoreCase) ? "system" : DefaultTunStack;
+
+    public static int NormalizeTunMtu(int raw) => raw == 9000 ? 9000 : DefaultTunMtu;
     public const string AutoStartTaskName = "Dart-AutoStart";
     public const string SingleInstanceMutexName = @"Local\DartNetworkControl_SingleInstance_Mutex";
     public const string ShowWindowEventName = @"Local\DartNetworkControl_ShowWindow_Event";

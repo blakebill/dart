@@ -64,6 +64,10 @@ public sealed partial class SettingsView : Page, IShellPage
     private readonly Button _applyPortsBtn = new() { MinWidth = 100, FontSize = 12.5, CornerRadius = new CornerRadius(6) };
     private readonly ToggleSwitch _ipv6Switch = new();
     private readonly ToggleSwitch _blockQuicSwitch = new();
+    private Expander _tunExpander = null!;
+    private readonly Border _tunSummaryBadge = new() { VerticalAlignment = VerticalAlignment.Center };
+    private readonly ComboBox _tunStackCombo = new() { Width = 176 };
+    private readonly ComboBox _tunMtuCombo = new() { Width = 176 };
     private readonly ToggleSwitch _tunStrictRouteSwitch = new();
     private readonly ToggleSwitch _builtinRulesSwitch = new();
     private readonly ComboBox _logLevelCombo = new() { Width = 176 };
@@ -125,6 +129,18 @@ public sealed partial class SettingsView : Page, IShellPage
         ("info", "信息 (info)", "Info"),
         ("debug", "调试 (debug)", "Debug"),
         ("trace", "追踪 (trace)", "Trace")
+    ];
+
+    private static readonly (string Key, string Zh, string En)[] TunStackOptions =
+    [
+        ("gvisor", "用户态（推荐）", "Userspace (Safe)"),
+        ("system", "系统内核（实验性）", "System (Experimental)")
+    ];
+
+    private static readonly (string Key, string Zh, string En)[] TunMtuOptions =
+    [
+        ("1500", "1500（标准兼容）", "1500 (Standard)"),
+        ("9000", "9000（巨型帧高速）", "9000 (Jumbo Fast)")
     ];
 
     private static readonly (string Key, string Zh, string En)[] DnsStrategies =
@@ -367,6 +383,57 @@ public sealed partial class SettingsView : Page, IShellPage
             }
             catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+        };
+
+        _tunStackCombo.SelectionChanged += async (_, _) =>
+        {
+            if (_loading) return;
+            var prev = AppConstants.NormalizeTunStack(_ctrl.Store.GetSettings().TunStack);
+            var stack = (_tunStackCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? AppConstants.DefaultTunStack;
+            if (string.Equals(stack, prev, StringComparison.OrdinalIgnoreCase)) return;
+            try
+            {
+                await _ctrl.SetTunStackAsync(stack);
+                UpdateTunSummaryBadge(_ctrl.Store.GetSettings());
+            }
+            catch (OperationSupersededException) { }
+            catch (Exception ex)
+            {
+                _loading = true;
+                _tunStackCombo.SelectedIndex = Math.Max(0, Array.FindIndex(TunStackOptions, o => o.Key == prev));
+                _loading = false;
+                _ctrl.RaiseToast(ex.Message, true);
+            }
+        };
+
+        _tunMtuCombo.SelectionChanged += async (_, _) =>
+        {
+            if (_loading) return;
+            var prev = AppConstants.NormalizeTunMtu(_ctrl.Store.GetSettings().TunMtu);
+            var rawKey = (_tunMtuCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "1500";
+            var mtu = int.TryParse(rawKey, out var parsed) ? AppConstants.NormalizeTunMtu(parsed) : AppConstants.DefaultTunMtu;
+            if (mtu == prev) return;
+            try
+            {
+                var hotSwitched = await _ctrl.SetTunMtuAsync(mtu);
+                var updated = _ctrl.Store.GetSettings();
+                UpdateTunSummaryBadge(updated);
+                if (hotSwitched)
+                {
+                    var isEn = updated.Language == "en";
+                    _ctrl.RaiseToast(isEn
+                        ? $"Switched TUN MTU to {mtu} (live, no restart)."
+                        : $"已实时切换 TUN MTU 为 {mtu}（无需重启）。", false);
+                }
+            }
+            catch (OperationSupersededException) { }
+            catch (Exception ex)
+            {
+                _loading = true;
+                _tunMtuCombo.SelectedIndex = Math.Max(0, Array.FindIndex(TunMtuOptions, o => o.Key == prev.ToString()));
+                _loading = false;
+                _ctrl.RaiseToast(ex.Message, true);
+            }
         };
 
         _tunStrictRouteSwitch.Toggled += async (_, _) =>
@@ -818,7 +885,42 @@ public sealed partial class SettingsView : Page, IShellPage
 
         _paneNetwork.Children.Add(RegisterCard("\uE839", "启用 IPv6 转发", "Enable IPv6", "允许通过代理转发 IPv6 网络连接（TUN 下自动配置双栈 Fake-IPv6）", "Allow forwarding IPv6 connections (auto dual-stack Fake-IPv6 in TUN mode)", _ipv6Switch));
         _paneNetwork.Children.Add(RegisterCard("\uE711", "屏蔽代理 QUIC (UDP 443)", "Block Proxied QUIC (UDP 443)", "立即拒绝非国内站点的 UDP 443 流量，让浏览器 0ms 回退到更稳的 TCP HTTP/2，减少网页元素卡顿（需 GeoData；不影响 Hysteria2/TUIC 节点）", "Reject non-CN UDP 443 so browsers immediately fall back to TCP HTTP/2, preventing stalled page elements (requires GeoData; does not affect Hysteria2/TUIC nodes)", _blockQuicSwitch));
-        _paneNetwork.Children.Add(RegisterCard("\uEA18", "TUN 严格路由 (strict-route)", "TUN Strict Route", "防止非局域网流量绕过 TUN 网卡；若与 WSL2、Docker、Hyper-V 或企业 VPN 共存时网络异常，可关闭此项", "Prevent non-LAN traffic from bypassing TUN. Disable if it conflicts with WSL2, Docker, Hyper-V, or corporate VPNs", _tunStrictRouteSwitch));
+
+        var tunBody = new StackPanel { Spacing = 6 };
+        tunBody.Children.Add(RegisterRow(
+            "\uE950",
+            "TUN 协议栈",
+            "TUN Stack",
+            "默认纯用户态（Fletch 4 分片 smoltcp / Mihomo gVisor），规避 Win11 24H2 WFP 蓝屏；系统内核栈与部分安全软件并存时可能不稳定",
+            "Default pure userspace stack (Fletch 4-shard smoltcp / Mihomo gVisor) prevents Win11 24H2 WFP BSODs; system stack may conflict with WFP drivers",
+            _tunStackCombo));
+        tunBody.Children.Add(UiKit.MakeHorizontalDivider());
+        tunBody.Children.Add(RegisterRow(
+            "\uEC4A",
+            "TUN 网卡 MTU",
+            "TUN Interface MTU",
+            "1500 标准兼容（推荐日常与游戏）；9000 巨型帧可大幅减少拆包次数、提升千兆大流量吞吐（Fletch 支持免重启热切换）",
+            "1500 for best compatibility; 9000 jumbo frames reduce packet overhead ~6x for multi-Gbps throughput (hot-switches live on Fletch without restart)",
+            _tunMtuCombo));
+        tunBody.Children.Add(UiKit.MakeHorizontalDivider());
+        tunBody.Children.Add(RegisterRow(
+            "\uEA18",
+            "TUN 严格路由 (strict-route)",
+            "TUN Strict Route",
+            "防止非局域网流量绕过 TUN 网卡；若与 WSL2、Docker、Hyper-V 或企业 VPN 共存时网络异常，可关闭此项",
+            "Prevent non-LAN traffic from bypassing TUN. Disable if it conflicts with WSL2, Docker, Hyper-V, or corporate VPNs",
+            _tunStrictRouteSwitch));
+        _tunExpander = RegisterExpander(
+            "\uE968",
+            "TUN 虚拟网卡配置",
+            "TUN Virtual Adapter",
+            "调整 TUN 协议栈、网卡 MTU（1500 / 9000）与严格路由策略",
+            "Configure TUN stack mode, adapter MTU (1500 / 9000), and strict routing",
+            _tunSummaryBadge,
+            tunBody,
+            isExpanded: true);
+        _paneNetwork.Children.Add(_tunExpander);
+
         _paneNetwork.Children.Add(RegisterCard("\uE8A5", "使用精简内置分流规则", "Built-in Rules", "启用内置精简分流规则（国内直连与广告拦截）", "Use built-in China-direct and ad-blocking rules", _builtinRulesSwitch));
         _paneNetwork.Children.Add(RegisterCard("\uE9D5", "内核日志级别", "Core Log Level", "实时切换内核日志级别（无需重启；设为警告或静默几乎零开销）", "Switch core log verbosity live (no restart; near-zero overhead on warn/silent)", _logLevelCombo));
 
@@ -959,6 +1061,8 @@ public sealed partial class SettingsView : Page, IShellPage
             RebuildLocalizedComboBox(_dnsStrategyCombo, DnsStrategies, isEn, Math.Max(0, Array.FindIndex(DnsStrategies, d => d.Key == s.DnsStrategy)));
             RebuildLocalizedComboBox(_coreTypeCombo, CoreTypeOptions, isEn, Math.Max(0, Array.FindIndex(CoreTypeOptions, c => c.Key == AppConstants.NormalizeCoreType(s.CoreType))));
             RebuildLocalizedComboBox(_logLevelCombo, LogLevelOptions, isEn, Math.Max(0, Array.FindIndex(LogLevelOptions, l => l.Key == AppConstants.NormalizeLogLevel(s.LogLevel))));
+            RebuildLocalizedComboBox(_tunStackCombo, TunStackOptions, isEn, Math.Max(0, Array.FindIndex(TunStackOptions, o => o.Key == AppConstants.NormalizeTunStack(s.TunStack))));
+            RebuildLocalizedComboBox(_tunMtuCombo, TunMtuOptions, isEn, Math.Max(0, Array.FindIndex(TunMtuOptions, o => o.Key == AppConstants.NormalizeTunMtu(s.TunMtu).ToString())));
         }
         _langCombo.SelectedIndex = isEn ? 1 : 0;
         _loading = prevLoading;
@@ -975,9 +1079,21 @@ public sealed partial class SettingsView : Page, IShellPage
         if (_coreVerText.Text is "未安装" or "Not installed")
             _coreVerText.Text = isEn ? "Not installed" : "未安装";
         _portsSummaryBadge.Child = UiKit.MakeBadge($"Mixed {s.MixedPort} · API {s.ClashApiPort}", "accent");
+        UpdateTunSummaryBadge(s);
         _smartRegionsBtn.Content = s.SmartRegions.Count == 0
             ? I18n.T("nodes.allRegions", lang)
             : (isEn ? $"{s.SmartRegions.Count} regions" : $"已选 {s.SmartRegions.Count} 个地区");
+    }
+
+    private void UpdateTunSummaryBadge(AppSettings s)
+    {
+        var isEn = s.Language == "en";
+        var stack = AppConstants.NormalizeTunStack(s.TunStack);
+        var mtu = AppConstants.NormalizeTunMtu(s.TunMtu);
+        var stackLabel = stack == "system"
+            ? (isEn ? "System" : "系统内核")
+            : (isEn ? "Userspace" : "用户态");
+        _tunSummaryBadge.Child = UiKit.MakeBadge($"{stackLabel} · MTU {mtu}", stack == "system" ? "warn" : "accent");
     }
 
     private void UpdateInstallButtonLabel(bool isEn)
@@ -1031,7 +1147,10 @@ public sealed partial class SettingsView : Page, IShellPage
             _clashPortBox.Value = s.ClashApiPort;
         _ipv6Switch.IsOn = s.EnableIpv6;
         _blockQuicSwitch.IsOn = s.BlockQuic;
+        _tunStackCombo.SelectedIndex = Math.Max(0, Array.FindIndex(TunStackOptions, o => o.Key == AppConstants.NormalizeTunStack(s.TunStack)));
+        _tunMtuCombo.SelectedIndex = Math.Max(0, Array.FindIndex(TunMtuOptions, o => o.Key == AppConstants.NormalizeTunMtu(s.TunMtu).ToString()));
         _tunStrictRouteSwitch.IsOn = s.TunStrictRoute;
+        UpdateTunSummaryBadge(s);
         _builtinRulesSwitch.IsOn = s.UseBuiltinRules;
         _logLevelCombo.SelectedIndex = Math.Max(0, Array.FindIndex(LogLevelOptions, l => l.Key == AppConstants.NormalizeLogLevel(s.LogLevel)));
 

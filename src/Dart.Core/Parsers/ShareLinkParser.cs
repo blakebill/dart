@@ -58,13 +58,13 @@ public static partial class ShareLinkParser
         var source = TryProbablyBase64Decode(rawText, out var decoded) ? decoded : rawText;
 
         var nodes = new List<ProxyNode>();
-        foreach (var rawLine in source.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        foreach (var rawLine in source.AsSpan().EnumerateLines())
         {
             var line = rawLine.Trim();
-            if (string.IsNullOrEmpty(line) || line.StartsWith('#') || line.StartsWith("//", StringComparison.Ordinal))
+            if (line.IsEmpty || line[0] == '#' || line.StartsWith("//", StringComparison.Ordinal))
                 continue;
 
-            var node = ParseSingleLink(line);
+            var node = ParseSingleLink(line.ToString());
             if (node != null)
                 nodes.Add(node);
         }
@@ -249,7 +249,7 @@ public static partial class ShareLinkParser
         var qIdx = rest.IndexOf('?');
         if (qIdx >= 0)
         {
-            query = ParseQueryString(rest[(qIdx + 1)..]);
+            query = ParseQueryString(rest.AsSpan(qIdx + 1));
             rest = rest[..qIdx];
         }
 
@@ -460,20 +460,24 @@ public static partial class ShareLinkParser
 
         uri = parsed;
         if (!string.IsNullOrEmpty(parsed.Query))
-            query = ParseQueryString(parsed.Query.TrimStart('?'));
+            query = ParseQueryString(parsed.Query.AsSpan().TrimStart('?'));
         return true;
     }
 
-    private static Dictionary<string, string> ParseQueryString(string rawQuery)
+    private static Dictionary<string, string> ParseQueryString(ReadOnlySpan<char> rawQuery)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var part in rawQuery.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        if (rawQuery.IsEmpty) return map;
+
+        foreach (var range in rawQuery.Split('&'))
         {
+            var part = rawQuery[range];
+            if (part.IsEmpty) continue;
             var eq = part.IndexOf('=');
             if (eq >= 0)
-                map[SafeUnescape(part[..eq])] = SafeUnescape(part[(eq + 1)..]);
+                map[SafeUnescape(part[..eq].ToString())] = SafeUnescape(part[(eq + 1)..].ToString());
             else
-                map[SafeUnescape(part)] = "";
+                map[SafeUnescape(part.ToString())] = "";
         }
         return map;
     }
@@ -482,18 +486,19 @@ public static partial class ShareLinkParser
     {
         host = "";
         port = 0;
-        var s = input.Trim().TrimEnd('/');
-        if (s.StartsWith('['))
+        var s = input.AsSpan().Trim().TrimEnd('/');
+        if (s.IsEmpty) return false;
+        if (s[0] == '[')
         {
             var close = s.IndexOf(']');
             if (close <= 1 || close + 2 > s.Length || s[close + 1] != ':') return false;
-            host = s[1..close];
+            host = s[1..close].ToString();
             return int.TryParse(s[(close + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out port);
         }
 
         var colon = s.LastIndexOf(':');
         if (colon <= 0) return false;
-        host = s[..colon];
+        host = s[..colon].ToString();
         return int.TryParse(s[(colon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out port);
     }
 
@@ -504,10 +509,19 @@ public static partial class ShareLinkParser
         catch { return s; }
     }
 
-    private static List<string> SplitCsv(string? s) =>
-        string.IsNullOrWhiteSpace(s)
-            ? []
-            : s.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+    private static List<string> SplitCsv(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return [];
+        var span = s.AsSpan();
+        var list = new List<string>();
+        foreach (var range in span.Split(','))
+        {
+            var item = span[range].Trim();
+            if (!item.IsEmpty)
+                list.Add(item.ToString());
+        }
+        return list;
+    }
 
     private static string GetJsonStr(JsonElement obj, string prop)
     {

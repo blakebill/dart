@@ -19,7 +19,7 @@ This is an independent project and is not affiliated with or endorsed by Mihomo 
 
 - Windows 10 (19041+) or Windows 11 (x64)
 - .NET 10 SDK (`10.0.100` or newer) for building from source
-- Visual Studio 2022/2026 C++ Desktop Build Tools *(optional, required only when publishing with `-p:EnableNativeAot=true`)*
+- Visual Studio 2022/2026 C++ Desktop Build Tools *(required for default NativeAOT release publishing; omit only with `-CoreClr`)*
 
 ## Quick Build & Test
 
@@ -43,7 +43,7 @@ dotnet run --project src/Dart.App/Dart.App.csproj -c Release
 Installer packaging uses **Velopack** (restored automatically via `dotnet-tools.json`):
 
 ```powershell
-# Build self-contained portable ZIPs (full + no-core) + Velopack installer & delta packages into ./release
+# Build NativeAOT self-contained portable ZIPs (full + no-core) + Velopack installer & delta packages into ./release
 ./scripts/build-installer.ps1
 
 # Local build without querying GitHub for prior delta releases
@@ -52,8 +52,8 @@ Installer packaging uses **Velopack** (restored automatically via `dotnet-tools.
 # Portable ZIPs only (full + no-core)
 ./scripts/build-installer.ps1 -PortableOnly
 
-# Optional NativeAOT build (requires MSVC link.exe + Windows SDK)
-./scripts/build-installer.ps1 -NativeAot
+# Fallback CoreCLR build (if MSVC C++ Build Tools are not installed)
+./scripts/build-installer.ps1 -CoreClr
 ```
 
 ## Solution Structure

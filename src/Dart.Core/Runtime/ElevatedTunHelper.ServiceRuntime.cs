@@ -1,12 +1,14 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using Dart.Core.Models;
 using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
@@ -16,6 +18,9 @@ namespace Dart.Core.Runtime;
 
 public static partial class ElevatedTunHelperServer
 {
+    private static CancellationTokenSource? _serviceStopCts;
+    private static nint _serviceStatusHandle;
+
     // ==================== WINDOWS SERVICE HOST (NT AUTHORITY\SYSTEM) ====================
 
     private static int RunAsWindowsService(string ownerSid)
@@ -29,81 +34,88 @@ public static partial class ElevatedTunHelperServer
             return 2;
         }
 
-        _pinnedServiceMain = ServiceMain;
         var namePtr = Marshal.StringToHGlobalUni(ServiceName);
-        var tableSize = Marshal.SizeOf<SERVICE_TABLE_ENTRYW>() * 2;
-        var tablePtr = Marshal.AllocHGlobal(tableSize);
         try
         {
-            var entry0 = new SERVICE_TABLE_ENTRYW
+            unsafe
             {
-                lpServiceName = namePtr,
-                lpServiceProc = Marshal.GetFunctionPointerForDelegate(_pinnedServiceMain)
-            };
-            var entry1 = new SERVICE_TABLE_ENTRYW
-            {
-                lpServiceName = 0,
-                lpServiceProc = 0
-            };
-            Marshal.StructureToPtr(entry0, tablePtr, false);
-            Marshal.StructureToPtr(entry1, tablePtr + Marshal.SizeOf<SERVICE_TABLE_ENTRYW>(), false);
+                SERVICE_TABLE_ENTRYW* table = stackalloc SERVICE_TABLE_ENTRYW[2];
+                table[0] = new SERVICE_TABLE_ENTRYW
+                {
+                    lpServiceName = namePtr,
+                    lpServiceProc = (nint)(delegate* unmanaged[Stdcall]<uint, nint, void>)&ServiceMainNative
+                };
+                table[1] = default;
 
-            return StartServiceCtrlDispatcherW(tablePtr) ? 0 : Marshal.GetLastWin32Error();
+                return StartServiceCtrlDispatcherW((nint)table) ? 0 : Marshal.GetLastWin32Error();
+            }
         }
         finally
         {
-            Marshal.FreeHGlobal(tablePtr);
             Marshal.FreeHGlobal(namePtr);
+        }
+    }
+
+    private static void ReportServiceStatus(uint state, uint exitCode = 0, uint checkPoint = 0, uint waitHint = 0)
+    {
+        var statusHandle = Volatile.Read(ref _serviceStatusHandle);
+        if (statusHandle == 0) return;
+        var status = new SERVICE_STATUS
+        {
+            dwServiceType = SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState = state,
+            dwControlsAccepted = state == SERVICE_RUNNING ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0,
+            dwWin32ExitCode = exitCode,
+            dwServiceSpecificExitCode = 0,
+            dwCheckPoint = checkPoint,
+            dwWaitHint = waitHint
+        };
+        SetServiceStatus(statusHandle, ref status);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static void ServiceMainNative(uint dwArgc, nint lpszArgv) => ServiceMain(dwArgc, lpszArgv);
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static uint ServiceHandlerExNative(uint control, uint eventType, nint eventData, nint context)
+    {
+        switch (control)
+        {
+            case SERVICE_CONTROL_STOP:
+            case SERVICE_CONTROL_SHUTDOWN:
+                ReportServiceStatus(SERVICE_STOP_PENDING, 0, 1, 5000);
+                try { Volatile.Read(ref _serviceStopCts)?.Cancel(); } catch { }
+                return 0;
+            case SERVICE_CONTROL_INTERROGATE:
+                return 0;
+            default:
+                return 120; // ERROR_CALL_NOT_IMPLEMENTED
         }
     }
 
     private static void ServiceMain(uint dwArgc, nint lpszArgv)
     {
         using var stopCts = new CancellationTokenSource();
-        nint statusHandle = 0;
+        Volatile.Write(ref _serviceStopCts, stopCts);
 
-        void ReportStatus(uint state, uint exitCode = 0, uint checkPoint = 0, uint waitHint = 0)
+        nint statusHandle;
+        unsafe
         {
-            if (statusHandle == 0) return;
-            var status = new SERVICE_STATUS
-            {
-                dwServiceType = SERVICE_WIN32_OWN_PROCESS,
-                dwCurrentState = state,
-                dwControlsAccepted = state == SERVICE_RUNNING ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0,
-                dwWin32ExitCode = exitCode,
-                dwServiceSpecificExitCode = 0,
-                dwCheckPoint = checkPoint,
-                dwWaitHint = waitHint
-            };
-            SetServiceStatus(statusHandle, ref status);
+            statusHandle = RegisterServiceCtrlHandlerExW(ServiceName, &ServiceHandlerExNative, 0);
         }
-
-        _pinnedHandlerEx = (control, _, _, _) =>
-        {
-            switch (control)
-            {
-                case SERVICE_CONTROL_STOP:
-                case SERVICE_CONTROL_SHUTDOWN:
-                    ReportStatus(SERVICE_STOP_PENDING, 0, 1, 5000);
-                    try { stopCts.Cancel(); } catch { }
-                    return 0;
-                case SERVICE_CONTROL_INTERROGATE:
-                    return 0;
-                default:
-                    return 120; // ERROR_CALL_NOT_IMPLEMENTED
-            }
-        };
-
-        statusHandle = RegisterServiceCtrlHandlerExW(ServiceName, _pinnedHandlerEx, 0);
         if (statusHandle == 0)
+        {
+            Volatile.Write(ref _serviceStopCts, null);
             return;
+        }
+        Volatile.Write(ref _serviceStatusHandle, statusHandle);
 
-        ReportStatus(SERVICE_START_PENDING, 0, 1, 5000);
+        ReportServiceStatus(SERVICE_START_PENDING, 0, 1, 5000);
 
         uint finalExit = 0;
         try
         {
-            ReportStatus(SERVICE_RUNNING);
+            ReportServiceStatus(SERVICE_RUNNING);
             RunServicePipeLoopAsync(_serviceOwnerSid, stopCts.Token).GetAwaiter().GetResult();
         }
         catch
@@ -112,7 +124,9 @@ public static partial class ElevatedTunHelperServer
         }
         finally
         {
-            ReportStatus(SERVICE_STOPPED, finalExit);
+            ReportServiceStatus(SERVICE_STOPPED, finalExit);
+            Volatile.Write(ref _serviceStopCts, null);
+            Volatile.Write(ref _serviceStatusHandle, 0);
         }
     }
 
@@ -121,34 +135,18 @@ public static partial class ElevatedTunHelperServer
         var pipeName = BuildServicePipeName(ownerSid);
         var jobHandle = CreateKillOnCloseJobObject();
         var procGate = new Lock();
-        Process? activeMihomo = null;
+        Process? activeCore = null;
         var servedAnyClient = false;
 
-        async Task StopActiveMihomoAsync()
+        async Task StopActiveCoreAsync()
         {
             Process? proc;
             lock (procGate)
             {
-                proc = activeMihomo;
-                activeMihomo = null;
+                proc = activeCore;
+                activeCore = null;
             }
-            if (proc != null)
-            {
-                try
-                {
-                    if (!proc.HasExited)
-                    {
-                        proc.Kill();
-                        using var cts = new CancellationTokenSource(4000);
-                        try { await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false); } catch { }
-                    }
-                }
-                catch { }
-                finally
-                {
-                    try { proc.Dispose(); } catch { }
-                }
-            }
+            await TerminateCoreProcessGracefullyAsync(proc).ConfigureAwait(false);
         }
 
         try
@@ -199,18 +197,18 @@ public static partial class ElevatedTunHelperServer
                     verifyOwnerSid: ownerSid,
                     jobHandle,
                     procGate,
-                    () => { lock (procGate) return activeMihomo; },
-                    p => { lock (procGate) activeMihomo = p; },
-                    StopActiveMihomoAsync,
+                    () => { lock (procGate) return activeCore; },
+                    p => { lock (procGate) activeCore = p; },
+                    StopActiveCoreAsync,
                     sessionCts.Token,
-                    pinnedMihomoPath: ProtectedServiceMihomoPath).ConfigureAwait(false);
+                    pinnedCorePath: ProtectedServiceFletchPath).ConfigureAwait(false);
 
                 try { sessionCts.Cancel(); } catch { }
 
                 if (authorized)
                     servedAnyClient = true;
 
-                await StopActiveMihomoAsync().ConfigureAwait(false);
+                await StopActiveCoreAsync().ConfigureAwait(false);
                 try { if (server.IsConnected) server.Disconnect(); } catch { }
 
                 if (explicitQuit)
@@ -219,7 +217,7 @@ public static partial class ElevatedTunHelperServer
         }
         finally
         {
-            await StopActiveMihomoAsync().ConfigureAwait(false);
+            await StopActiveCoreAsync().ConfigureAwait(false);
             if (jobHandle != 0)
                 Win32Native.CloseHandle(jobHandle);
         }
@@ -285,7 +283,7 @@ public static partial class ElevatedTunHelperServer
     {
         var jobHandle = CreateKillOnCloseJobObject();
         var procGate = new Lock();
-        Process? activeMihomo = null;
+        Process? activeCore = null;
         using var shutdownCts = new CancellationTokenSource();
 
         _ = Task.Run(() =>
@@ -295,24 +293,11 @@ public static partial class ElevatedTunHelperServer
             finally { try { shutdownCts.Cancel(); } catch { } }
         });
 
-        async Task StopMihomoAsync()
+        async Task StopCoreAsync()
         {
             Process? proc;
-            lock (procGate) { proc = activeMihomo; activeMihomo = null; }
-            if (proc != null)
-            {
-                try
-                {
-                    if (!proc.HasExited)
-                    {
-                        proc.Kill();
-                        using var cts = new CancellationTokenSource(4000);
-                        try { await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false); } catch { }
-                    }
-                }
-                catch { }
-                finally { try { proc.Dispose(); } catch { } }
-            }
+            lock (procGate) { proc = activeCore; activeCore = null; }
+            await TerminateCoreProcessGracefullyAsync(proc).ConfigureAwait(false);
         }
 
         try
@@ -330,16 +315,16 @@ public static partial class ElevatedTunHelperServer
                 verifyOwnerSid: null,
                 jobHandle,
                 procGate,
-                () => { lock (procGate) return activeMihomo; },
-                p => { lock (procGate) activeMihomo = p; },
-                StopMihomoAsync,
+                () => { lock (procGate) return activeCore; },
+                p => { lock (procGate) activeCore = p; },
+                StopCoreAsync,
                 shutdownCts.Token).ConfigureAwait(false);
 
             return 0;
         }
         finally
         {
-            await StopMihomoAsync().ConfigureAwait(false);
+            await StopCoreAsync().ConfigureAwait(false);
             if (jobHandle != 0)
                 Win32Native.CloseHandle(jobHandle);
         }
@@ -395,11 +380,11 @@ public static partial class ElevatedTunHelperServer
         string? verifyOwnerSid,
         nint jobHandle,
         Lock procGate,
-        Func<Process?> getActiveMihomo,
-        Action<Process?> setActiveMihomo,
-        Func<Task> stopMihomoAsync,
+        Func<Process?> getActiveCore,
+        Action<Process?> setActiveCore,
+        Func<Task> stopCoreAsync,
         CancellationToken cancelToken,
-        string? pinnedMihomoPath = null)
+        string? pinnedCorePath = null)
     {
         using var writeGate = new SemaphoreSlim(1, 1);
         using var reader = new StreamReader(server, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
@@ -471,13 +456,13 @@ public static partial class ElevatedTunHelperServer
             }
             else if (cmdLine == "STOP")
             {
-                await stopMihomoAsync().ConfigureAwait(false);
+                await stopCoreAsync().ConfigureAwait(false);
                 await SendLineAsync("STOPPED").ConfigureAwait(false);
             }
             else if (cmdLine == "QUIT")
             {
                 explicitQuit = true;
-                await stopMihomoAsync().ConfigureAwait(false);
+                await stopCoreAsync().ConfigureAwait(false);
                 await SendLineAsync("BYE").ConfigureAwait(false);
                 break;
             }
@@ -487,22 +472,20 @@ public static partial class ElevatedTunHelperServer
                 {
                     var jsonBytes = Convert.FromBase64String(cmdLine[6..].Trim());
                     var req = JsonSerializer.Deserialize(jsonBytes, DartJsonContext.Default.TunHelperStartRequest);
-                    if (!ValidateStartRequest(req, pinnedMihomoPath, out var validationError))
+                    if (!ValidateStartRequest(req, pinnedCorePath, out var validationError))
                     {
                         await SendLineAsync("ERR " + validationError).ConfigureAwait(false);
                         continue;
                     }
 
-                    await stopMihomoAsync().ConfigureAwait(false);
+                    await stopCoreAsync().ConfigureAwait(false);
 
-                    var effectiveBinPath = string.IsNullOrWhiteSpace(pinnedMihomoPath)
-                        ? req!.BinPath
-                        : Path.GetFullPath(pinnedMihomoPath);
+                    var effectiveBinPath = ResolveEffectiveCoreBinaryPath(req!, pinnedCorePath);
 
                     var psi = new ProcessStartInfo
                     {
                         FileName = effectiveBinPath,
-                        WorkingDirectory = req!.MihomoDirectory,
+                        WorkingDirectory = req!.CoreDataDirectory,
                         CreateNoWindow = true,
                         UseShellExecute = false,
                         RedirectStandardOutput = true,
@@ -510,10 +493,25 @@ public static partial class ElevatedTunHelperServer
                         StandardOutputEncoding = Encoding.UTF8,
                         StandardErrorEncoding = Encoding.UTF8
                     };
-                    psi.ArgumentList.Add("-f");
-                    psi.ArgumentList.Add(req.ConfigYamlPath);
-                    psi.ArgumentList.Add("-d");
-                    psi.ArgumentList.Add(req.MihomoDirectory);
+                    var isFletch = string.Equals(Path.GetFileName(effectiveBinPath), AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase);
+                    if (isFletch)
+                    {
+                        psi.RedirectStandardInput = true;
+                        psi.ArgumentList.Add("--config");
+                        psi.ArgumentList.Add(req.ConfigYamlPath);
+                        psi.ArgumentList.Add("--workdir");
+                        psi.ArgumentList.Add(req.CoreDataDirectory);
+                        psi.ArgumentList.Add("--log-format");
+                        psi.ArgumentList.Add("json");
+                        psi.ArgumentList.Add("--graceful-stdin");
+                    }
+                    else
+                    {
+                        psi.ArgumentList.Add("-f");
+                        psi.ArgumentList.Add(req.ConfigYamlPath);
+                        psi.ArgumentList.Add("-d");
+                        psi.ArgumentList.Add(req.CoreDataDirectory);
+                    }
 
                     var uiRoot = Path.Combine(req.RuntimeDirectory, "ui");
                     var existingSafe = Environment.GetEnvironmentVariable("SAFE_PATHS");
@@ -539,9 +537,9 @@ public static partial class ElevatedTunHelperServer
                         var wasCurrent = false;
                         lock (procGate)
                         {
-                            if (ReferenceEquals(getActiveMihomo(), proc))
+                            if (ReferenceEquals(getActiveCore(), proc))
                             {
-                                setActiveMihomo(null);
+                                setActiveCore(null);
                                 wasCurrent = true;
                             }
                         }
@@ -559,7 +557,7 @@ public static partial class ElevatedTunHelperServer
                     if (!proc.Start())
                     {
                         proc.Dispose();
-                        await SendLineAsync("ERR Failed to spawn mihomo.exe.").ConfigureAwait(false);
+                        await SendLineAsync("ERR Failed to spawn core process.").ConfigureAwait(false);
                         continue;
                     }
 
@@ -584,7 +582,7 @@ public static partial class ElevatedTunHelperServer
                         else
                         {
                             pid = proc.Id;
-                            setActiveMihomo(proc);
+                            setActiveCore(proc);
                         }
                     }
 
@@ -608,6 +606,44 @@ public static partial class ElevatedTunHelperServer
         return (explicitQuit, peerVerified);
     }
 
+    internal static async Task TerminateCoreProcessGracefullyAsync(Process? proc)
+    {
+        if (proc == null) return;
+        try
+        {
+            if (!proc.HasExited)
+            {
+                // Request graceful shutdown via stdin pipe (Fletch --graceful-stdin) so WintunEndSession,
+                // route removal, and WintunCloseAdapter complete cleanly before process exit.
+                if (proc.StartInfo.RedirectStandardInput)
+                {
+                    try
+                    {
+                        await proc.StandardInput.WriteLineAsync("QUIT").ConfigureAwait(false);
+                        await proc.StandardInput.FlushAsync().ConfigureAwait(false);
+                    }
+                    catch { }
+                    try { proc.StandardInput.Close(); } catch { }
+
+                    using var graceCts = new CancellationTokenSource(2000);
+                    try { await proc.WaitForExitAsync(graceCts.Token).ConfigureAwait(false); } catch { }
+                }
+
+                if (!proc.HasExited)
+                {
+                    proc.Kill();
+                    using var killCts = new CancellationTokenSource(4000);
+                    try { await proc.WaitForExitAsync(killCts.Token).ConfigureAwait(false); } catch { }
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            try { proc.Dispose(); } catch { }
+        }
+    }
+
     private static nint CreateKillOnCloseJobObject()
     {
         try
@@ -625,7 +661,7 @@ public static partial class ElevatedTunHelperServer
                     job,
                     Win32Native.JobObjectExtendedLimitInformation,
                     ref info,
-                    (uint)Marshal.SizeOf<Win32Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()))
+                    (uint)Unsafe.SizeOf<Win32Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()))
             {
                 Win32Native.CloseHandle(job);
                 return 0;

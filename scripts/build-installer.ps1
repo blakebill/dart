@@ -1,8 +1,10 @@
 param(
     [string]$Version = "",
     [switch]$NativeAot,
+    [switch]$CoreClr,
     [switch]$SkipTests,
     [switch]$SkipFetchCore,
+    [switch]$IncludeMihomo,
     [switch]$PortableOnly,
     [switch]$SkipDeltaDownload,
     [string]$PreviousReleaseRepo = "https://github.com/blakebill/dart",
@@ -10,11 +12,15 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+$useNativeAot = -not $CoreClr
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PublishDir = Join-Path $RepoRoot "publish\Dart"
 $ReleaseDir = Join-Path $RepoRoot "release"
 $BinDir = Join-Path $RepoRoot "bin"
 $MihomoExe = Join-Path $BinDir "mihomo\mihomo.exe"
+$FletchExe = Join-Path $BinDir "fletch\fletch.exe"
+$FletchFgd = Join-Path $BinDir "fletch\fletch.fgd"
 $IconPath = Join-Path $RepoRoot "build\icon.ico"
 
 # Resolve version from Directory.Build.props when not explicitly provided
@@ -28,21 +34,53 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     throw "Unable to resolve application version."
 }
 
-Write-Host "=== Building Dart Network Control v$Version ===" -ForegroundColor Cyan
+$bundleModeLabel = if ($IncludeMihomo) { "Fletch + Mihomo" } else { "Fletch slim (Mihomo on-demand)" }
+Write-Host "=== Building Dart Network Control v$Version [$bundleModeLabel] ===" -ForegroundColor Cyan
 
-$requiredCoreFiles = @(
-    $MihomoExe,
-    (Join-Path $BinDir "mihomo\geoip.dat"),
-    (Join-Path $BinDir "mihomo\geosite.dat"),
-    (Join-Path $BinDir "mihomo\country.mmdb")
-)
-$missingCoreFiles = @($requiredCoreFiles | Where-Object { -not (Test-Path $_) })
+if ($IncludeMihomo) {
+    $requiredCoreFiles = @(
+        $MihomoExe,
+        (Join-Path $BinDir "mihomo\geoip.dat"),
+        (Join-Path $BinDir "mihomo\geosite.dat"),
+        (Join-Path $BinDir "mihomo\country.mmdb")
+    )
+    $missingCoreFiles = @($requiredCoreFiles | Where-Object { -not (Test-Path $_) })
 
-if (-not $SkipFetchCore -and $missingCoreFiles.Count -gt 0) {
-    Write-Host "[1/6] Fetching Mihomo core and GeoData..." -ForegroundColor Yellow
-    & (Join-Path $PSScriptRoot "fetch-core.ps1")
-} elseif ($missingCoreFiles.Count -gt 0) {
-    Write-Warning "Bundled Mihomo/GeoData missing ($($missingCoreFiles.Count) file(s)); continuing without pre-bundled core."
+    if (-not $SkipFetchCore -and $missingCoreFiles.Count -gt 0) {
+        Write-Host "[1/6] Fetching Mihomo core and GeoData..." -ForegroundColor Yellow
+        & (Join-Path $PSScriptRoot "fetch-core.ps1")
+    } elseif ($missingCoreFiles.Count -gt 0) {
+        Write-Warning "Bundled Mihomo/GeoData missing ($($missingCoreFiles.Count) file(s)); continuing without pre-bundled Mihomo."
+    }
+}
+
+# Ensure pre-compiled Fletch fast rule index (bin\fletch\fletch.fgd) is ready and up to date
+if (Test-Path $FletchExe) {
+    $srcGeoIp = Join-Path $BinDir "mihomo\geoip.dat"
+    $srcGeoSite = Join-Path $BinDir "mihomo\geosite.dat"
+    $hasLocalDats = (Test-Path $srcGeoIp) -and (Test-Path $srcGeoSite)
+    $needBuildFgd = -not (Test-Path $FletchFgd)
+    if (-not $needBuildFgd -and $hasLocalDats) {
+        $fgdTime = (Get-Item $FletchFgd).LastWriteTimeUtc
+        if (((Get-Item $srcGeoIp).LastWriteTimeUtc -gt $fgdTime.AddSeconds(2)) -or
+            ((Get-Item $srcGeoSite).LastWriteTimeUtc -gt $fgdTime.AddSeconds(2))) {
+            $needBuildFgd = $true
+        }
+    }
+
+    if ($needBuildFgd) {
+        if ($hasLocalDats) {
+            Write-Host "[1/6] Pre-compiling fletch.fgd from local GeoData..." -ForegroundColor Yellow
+            & (Join-Path $PSScriptRoot "build-fgd.ps1")
+        } elseif (-not $SkipFetchCore) {
+            Write-Host "[1/6] Downloading GeoData and pre-compiling fletch.fgd..." -ForegroundColor Yellow
+            & (Join-Path $PSScriptRoot "build-fgd.ps1") -Download
+        } else {
+            Write-Warning "Pre-compiled bin\fletch\fletch.fgd is missing and -SkipFetchCore was specified."
+        }
+    }
+} else {
+    Write-Warning "Bundled Fletch core (bin\fletch\fletch.exe) not found."
 }
 
 if (-not $SkipTests) {
@@ -51,7 +89,8 @@ if (-not $SkipTests) {
     if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE." }
 }
 
-Write-Host "[3/6] Publishing self-contained WinUI 3 x64 app..." -ForegroundColor Yellow
+$publishModeLabel = if ($useNativeAot) { "NativeAOT" } else { "CoreCLR" }
+Write-Host "[3/6] Publishing self-contained WinUI 3 x64 app ($publishModeLabel)..." -ForegroundColor Yellow
 if (Test-Path $PublishDir) { Remove-Item -Recurse -Force $PublishDir }
 New-Item -ItemType Directory -Force -Path $PublishDir | Out-Null
 
@@ -64,45 +103,77 @@ $publishArgs = @(
     "-p:Version=$Version",
     "-o", $PublishDir
 )
-if ($NativeAot) {
+if ($useNativeAot) {
     $publishArgs += "-p:EnableNativeAot=true"
 }
 & dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
 
+# Strip debug symbol files from release publish directory to prevent ~100 MB PDB bloat in installers/ZIPs
+Get-ChildItem -Path $PublishDir -Filter "*.pdb" -Recurse -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
 Write-Host "[4/6] Creating portable archives (no-core & bundled)..." -ForegroundColor Yellow
 if (Test-Path $ReleaseDir) { Remove-Item -Recurse -Force $ReleaseDir }
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
+# Use .NET ZipFile directly instead of Compress-Archive (avoids Microsoft.PowerShell.Archive's
+# module-scoped Write-Progress IndexOutOfRangeException crash and is faster)
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function New-ZipArchive {
+    param([string]$SourceDir, [string]$DestinationPath)
+    if (Test-Path $DestinationPath) { Remove-Item -Force $DestinationPath }
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $SourceDir,
+        $DestinationPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
+}
+
 # 4a. Clean portable archive without pre-bundled Mihomo core or GeoData
 $portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64-nocore.zip"
-Compress-Archive -Path (Join-Path $PublishDir "*") -DestinationPath $portableNoCoreZip -Force
+New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableNoCoreZip
 
-# 4b. Bundle bin/ (only whitelisted Mihomo binary, GeoData, and metadata; exclude stray local exes and cache.db)
+# 4b. Bundle bin/ (default: Fletch core + pre-compiled fletch.fgd only; pass -IncludeMihomo to also bundle Mihomo + .dat/.mmdb)
 if (Test-Path $BinDir) {
     $destBin = Join-Path $PublishDir "bin"
-    $destMihomo = Join-Path $destBin "mihomo"
-    New-Item -ItemType Directory -Force -Path $destMihomo | Out-Null
+    New-Item -ItemType Directory -Force -Path $destBin | Out-Null
 
-    $manifestSrc = Join-Path $BinDir "manifest.json"
-    if (Test-Path $manifestSrc) {
-        Copy-Item -Path $manifestSrc -Destination (Join-Path $destBin "manifest.json") -Force
+    if ((Test-Path $FletchExe) -or (Test-Path $FletchFgd)) {
+        $destFletch = Join-Path $destBin "fletch"
+        New-Item -ItemType Directory -Force -Path $destFletch | Out-Null
+        if (Test-Path $FletchExe) {
+            Copy-Item -Path $FletchExe -Destination (Join-Path $destFletch "fletch.exe") -Force
+        }
+        if (Test-Path $FletchFgd) {
+            Copy-Item -Path $FletchFgd -Destination (Join-Path $destFletch "fletch.fgd") -Force
+        }
     }
 
-    $srcMihomoDir = Join-Path $BinDir "mihomo"
-    if (Test-Path $srcMihomoDir) {
-        foreach ($allowedName in @("mihomo.exe", "geoip.dat", "geosite.dat", "country.mmdb", "ASN.mmdb", "geodata-meta.json")) {
-            $srcFile = Join-Path $srcMihomoDir $allowedName
-            if (Test-Path $srcFile) {
-                Copy-Item -Path $srcFile -Destination (Join-Path $destMihomo $allowedName) -Force
+    if ($IncludeMihomo) {
+        $destMihomo = Join-Path $destBin "mihomo"
+        New-Item -ItemType Directory -Force -Path $destMihomo | Out-Null
+
+        $manifestSrc = Join-Path $BinDir "manifest.json"
+        if (Test-Path $manifestSrc) {
+            Copy-Item -Path $manifestSrc -Destination (Join-Path $destBin "manifest.json") -Force
+        }
+
+        $srcMihomoDir = Join-Path $BinDir "mihomo"
+        if (Test-Path $srcMihomoDir) {
+            foreach ($allowedName in @("mihomo.exe", "geoip.dat", "geosite.dat", "country.mmdb", "ASN.mmdb", "geodata-meta.json")) {
+                $srcFile = Join-Path $srcMihomoDir $allowedName
+                if (Test-Path $srcFile) {
+                    Copy-Item -Path $srcFile -Destination (Join-Path $destMihomo $allowedName) -Force
+                }
             }
         }
     }
 }
 
-# 4c. Full portable archive with bundled Mihomo core and GeoData
+# 4c. Full portable archive with bundled core
 $portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64.zip"
-Compress-Archive -Path (Join-Path $PublishDir "*") -DestinationPath $portableZip -Force
+New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableZip
 
 if (-not $PortableOnly) {
     Write-Host "[5/6] Building Velopack installer and delta packages..." -ForegroundColor Yellow
@@ -198,7 +269,7 @@ if (-not $PortableOnly) {
 }
 
 Write-Host "[6/6] Generating SHA256SUMS.txt and SBOM..." -ForegroundColor Yellow
-& (Join-Path $PSScriptRoot "release-metadata.ps1") -ReleaseDir $ReleaseDir -Version $Version
+& (Join-Path $PSScriptRoot "release-metadata.ps1") -ReleaseDir $ReleaseDir -Version $Version -IncludeMihomo:$IncludeMihomo
 
 Write-Host "`nRelease artifacts ready in ${ReleaseDir}:" -ForegroundColor Green
 Get-ChildItem -Path $ReleaseDir -File | Sort-Object Name | ForEach-Object {

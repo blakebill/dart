@@ -36,7 +36,6 @@ public sealed partial class MainWindow : Window
     private readonly DartController _ctrl;
     private readonly Action _onCloseToTrayRequested;
     private readonly AccessibilitySettings _a11ySettings = new();
-    private readonly Win32Native.SubclassProcDelegate _wndSubclassDelegate;
     private readonly DispatcherQueue _dispatcher;
     private nint _hwnd;
     private uint _pendingDpi;
@@ -64,6 +63,7 @@ public sealed partial class MainWindow : Window
         ["subs"] = typeof(ProfilesView),
         ["rules"] = typeof(RulesView),
         ["conns"] = typeof(ConnectionsView),
+        ["dns"] = typeof(DnsView),
         ["logs"] = typeof(LogsView),
         ["tools"] = typeof(ToolsView),
         ["settings"] = typeof(SettingsView)
@@ -101,12 +101,17 @@ public sealed partial class MainWindow : Window
     private bool _isPowerTransitioning;
     private bool _whatsNewChecked;
     private int _refreshVersion;
+    private readonly List<string> _errorToastHistory = [];
 
     public bool IsHiddenInTray => _isHiddenInTray;
     private IShellPage? ActiveShellPage => ContentFrame.Content as IShellPage;
 
     internal string ActiveTabKey => _activeTab;
     internal IShellPage? CurrentShellPage => ActiveShellPage;
+    internal List<string> SnapshotErrorToasts()
+    {
+        lock (_errorToastHistory) return [.. _errorToastHistory];
+    }
     internal string CurrentPageHeaderTitle => PageHeaderTitle.Text;
     internal string CurrentNavDashboardLabel => NavDashboard.Content?.ToString() ?? "";
     internal string CurrentNavLogsLabel => NavLogs.Content?.ToString() ?? "";
@@ -122,7 +127,6 @@ public sealed partial class MainWindow : Window
     {
         _ctrl = ctrl;
         _onCloseToTrayRequested = onCloseToTrayRequested;
-        _wndSubclassDelegate = OnWindowSubclassProc;
         _dispatcher = DispatcherQueue;
         App.CurrentApp.RegisterActiveMainWindow(this);
         InitializeComponent();
@@ -183,6 +187,7 @@ public sealed partial class MainWindow : Window
             ["subs"] = NavSubs,
             ["rules"] = NavRules,
             ["conns"] = NavConns,
+            ["dns"] = NavDns,
             ["logs"] = NavLogs,
             ["tools"] = NavTools,
             ["settings"] = NavSettings

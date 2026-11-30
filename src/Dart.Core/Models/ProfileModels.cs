@@ -99,7 +99,19 @@ public sealed class ProxyNode
     public int? MinIdleSession { get; set; }
 
     public string? ProviderName { get; set; }
-    public Dictionary<string, JsonElement>? MihomoProxy { get; set; }
+    public Dictionary<string, JsonElement>? RawProxy { get; set; }
+
+    [JsonPropertyName("mihomoProxy")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, JsonElement>? LegacyMihomoProxy
+    {
+        get => null;
+        set
+        {
+            if (RawProxy == null && value is { Count: > 0 })
+                RawProxy = value;
+        }
+    }
 
     public ProxyNode Clone() => new()
     {
@@ -137,7 +149,7 @@ public sealed class ProxyNode
         IdleTimeout = IdleTimeout,
         MinIdleSession = MinIdleSession,
         ProviderName = ProviderName,
-        MihomoProxy = MihomoProxy != null ? new Dictionary<string, JsonElement>(MihomoProxy, StringComparer.Ordinal) : null
+        RawProxy = RawProxy != null ? new Dictionary<string, JsonElement>(RawProxy, StringComparer.Ordinal) : null
     };
 }
 
@@ -551,5 +563,5 @@ public sealed class BackupSummary
     public int Providers { get; set; }
     public int RemoteRules { get; set; }
     public int LocalRules { get; set; }
-    public string CoreType { get; set; } = "mihomo";
+    public string CoreType { get; set; } = AppConstants.CoreTypeFletch;
 }

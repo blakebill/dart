@@ -152,7 +152,7 @@ public sealed partial class MainWindow
     {
         var isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
         var idx = 1;
-        foreach (var key in new[] { "dashboard", "nodes", "subs", "rules", "conns", "logs", "tools" })
+        foreach (var key in new[] { "dashboard", "nodes", "subs", "rules", "conns", "dns", "logs", "tools" })
         {
             if (_navMap.TryGetValue(key, out var item) && item.Content is string label)
             {
@@ -234,6 +234,7 @@ public sealed partial class MainWindow
             NavSubs.Content = isEn ? "Profiles" : "配置订阅";
             NavRules.Content = isEn ? "Routing Rules" : "分流规则";
             NavConns.Content = isEn ? "Connections" : "实时连接";
+            NavDns.Content = isEn ? "DNS" : "DNS 记录";
             NavLogs.Content = isEn ? "Logs" : "运行日志";
             NavTools.Content = isEn ? "Toolbox" : "诊断工具";
 
@@ -256,6 +257,7 @@ public sealed partial class MainWindow
             "subs" => isEn ? "Profiles" : "配置订阅",
             "rules" => isEn ? "Routing Rules" : "分流规则",
             "conns" => isEn ? "Connections" : "实时连接",
+            "dns" => isEn ? "DNS Records" : "DNS 记录",
             "logs" => isEn ? "Logs" : "运行日志",
             "tools" => isEn ? "Toolbox" : "诊断工具",
             "settings" => isEn ? "Settings" : "设置",
@@ -331,6 +333,7 @@ public sealed partial class MainWindow
                 await _ctrl.StartCoreAsync();
             }
         }
+        catch (OperationSupersededException) { }
         catch (TunElevationCanceledException ex)
         {
             ShowToast(ex.Message, isError: false);
@@ -428,6 +431,7 @@ public sealed partial class MainWindow
                         await _ctrl.ActivateSubscriptionAsync(subId);
                         await RefreshShellAndActiveTabAsync();
                     }
+                    catch (OperationSupersededException) { }
                     catch (Exception ex)
                     {
                         ShowToast(ex.Message, isError: true);

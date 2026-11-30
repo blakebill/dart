@@ -161,7 +161,9 @@ public static class Fingerprints
                 foreach (var (name, val) in props)
                 {
                     WriteStringValue(sha, name);
-                    var childSkip = skipProperty != null && string.Equals(name, "mihomoProxy", StringComparison.Ordinal)
+                    var childSkip = skipProperty != null &&
+                                    (string.Equals(name, "rawProxy", StringComparison.Ordinal) ||
+                                     string.Equals(name, "mihomoProxy", StringComparison.Ordinal))
                         ? skipProperty
                         : null;
                     WriteJsonElementToken(sha, val, childSkip);

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Dart.App.Helpers;
+using Dart.Core.Converter;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
@@ -90,10 +91,23 @@ public static partial class AppDialogs
         Grid.SetColumn(valScroll, 1);
         valRow.Children.Add(valScroll);
 
+        var compatInfoBar = new InfoBar
+        {
+            Severity = InfoBarSeverity.Warning,
+            IsClosable = false,
+            Visibility = Visibility.Collapsed
+        };
+        var switchBackBtn = new Button
+        {
+            Content = isEn ? "Switch to Mihomo" : "切回 Mihomo 内核",
+            CornerRadius = new CornerRadius(6)
+        };
+        compatInfoBar.ActionButton = switchBackBtn;
+
         var summaryBox = UiKit.MakeSubPanel(new StackPanel
         {
             Spacing = 6,
-            Children = { metaPanel, valRow }
+            Children = { metaPanel, valRow, compatInfoBar }
         }, new Thickness(12, 8, 12, 8), 6);
 
         var previewHeader = new Grid { ColumnSpacing = 8 };
@@ -200,15 +214,41 @@ public static partial class AppDialogs
             try { cts.Cancel(); } catch { }
         };
 
+        switchBackBtn.Click += async (_, _) =>
+        {
+            switchBackBtn.IsEnabled = false;
+            try
+            {
+                if (ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null)
+                {
+                    ctrl.RaiseToast(isEn
+                        ? "Mihomo core is not installed yet. Install it in Settings -> Core Management."
+                        : "尚未安装 Mihomo 内核，请前往「设置 -> 管理内核」安装。", true);
+                    return;
+                }
+                await ctrl.SwitchCoreTypeAsync(AppConstants.CoreTypeMihomo, token);
+                ctrl.RaiseToast(isEn ? "Switched back to Mihomo core." : "已切回 Mihomo 内核。", false);
+                dlg.Hide();
+            }
+            catch (OperationSupersededException) { }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); }
+            finally { switchBackBtn.IsEnabled = true; }
+        };
+
         var dq = dlg.DispatcherQueue;
         // Phase 1 (~5ms off UI thread): compile YAML & render summary + virtualized preview immediately
-        // Phase 2 (off UI thread): run mihomo.exe -t without stalling dialog animation
+        // Phase 2 (off UI thread): run core config validation without stalling dialog animation
         var bgTask = Task.Run(async () =>
         {
             try
             {
                 var (profile, built) = await ctrl.BuildCurrentConfigInternalAsync().ConfigureAwait(false);
                 var settings = ctrl.Store.GetSettings();
+                var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
+                var coreDisplay = activeCore == AppConstants.CoreTypeFletch
+                    ? (isEn ? "Fletch (In-house)" : "Fletch（自研）")
+                    : "Mihomo";
                 var yaml = built.Yaml;
                 var bytes = System.Text.Encoding.UTF8.GetByteCount(yaml);
                 var allLines = yaml.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
@@ -224,14 +264,32 @@ public static partial class AppDialogs
                     copyYamlBtn.IsEnabled = true;
                     sourceTitle.Text = $"{profile.Name} ({profile.Format})";
                     metaPanel.Children.Clear();
+                    AddCompactKvRow(metaPanel, isEn ? "Core" : "运行内核", coreDisplay);
                     AddCompactKvRow(metaPanel, isEn ? "Nodes" : "节点数量", isEn
                         ? $"{built.GeneratedNodes} / {profile.Nodes.Count} (Dropped: {built.DroppedNodes})"
                         : $"可用 {built.GeneratedNodes} / 共 {profile.Nodes.Count}（忽略 {built.DroppedNodes}）");
                     AddCompactKvRow(metaPanel, isEn ? "Rules" : "规则条数", built.GeneratedRules.ToString());
                     AddCompactKvRow(metaPanel, "DNS / TUN", $"{dnsMode} · TUN {(settings.EnableTun ? (isEn ? "ON" : "开") : (isEn ? "OFF" : "关"))}");
                     AddCompactKvRow(metaPanel, isEn ? "Size" : "文件大小", $"{I18n.FormatBytes(bytes)} · {allLines.Length} {(isEn ? "lines" : "行")}");
+
+                    if (activeCore == AppConstants.CoreTypeFletch && built.IncompatibleNodes > 0)
+                    {
+                        var reasonSummary = CoreConfigBuilder.FormatCompatibilityReasonSummary(built.IncompatibleReasons, isEn);
+                        compatInfoBar.Title = isEn ? "Fletch Compatibility Filter" : "Fletch 协议兼容过滤";
+                        compatInfoBar.Message = isEn
+                            ? $"Skipped {built.IncompatibleNodes} node(s) unsupported by Fletch ({reasonSummary})."
+                            : $"已跳过 {built.IncompatibleNodes} 个 Fletch 暂不支持的节点（{reasonSummary}），不影响其余节点正常使用。";
+                        compatInfoBar.IsOpen = true;
+                        compatInfoBar.Visibility = Visibility.Visible;
+                    }
+                    else
+                    {
+                        compatInfoBar.IsOpen = false;
+                        compatInfoBar.Visibility = Visibility.Collapsed;
+                    }
+
                     previewLines = cappedLines;
-                    yamlRepeater.ItemsSource = previewLines;
+                    yamlRepeater.ItemsSource = AotItemsVector.FromCount(previewLines.Length);
                 });
 
                 var bin = ctrl.Core.ResolveBinaryPath();
@@ -242,7 +300,7 @@ public static partial class AppDialogs
                 {
                     valStatus = "missing";
                     valBadgeText = isEn ? "Missing Core" : "缺少内核";
-                    valMsg = isEn ? "Mihomo core is not installed." : "尚未安装 Mihomo 内核。";
+                    valMsg = isEn ? $"{coreDisplay} core is not installed." : $"尚未安装 {coreDisplay} 内核。";
                 }
                 else
                 {
@@ -277,6 +335,16 @@ public static partial class AppDialogs
                     statusBadgeHost.Child = UiKit.MakeBadge(isEn ? "Error" : "异常", "fail");
                     validationMsgText.Text = ex.Message;
                     validationMsgText.Foreground = UiKit.BrushOf(UiKit.AccessibleDangerColor());
+                    if (AppConstants.NormalizeCoreType(ctrl.Store.GetSettings().CoreType) == AppConstants.CoreTypeFletch &&
+                        ex.Message.Contains("Fletch", StringComparison.OrdinalIgnoreCase))
+                    {
+                        compatInfoBar.Title = isEn ? "Fletch Compatibility Notice" : "Fletch 兼容性提示";
+                        compatInfoBar.Message = isEn
+                            ? "You can switch back to Mihomo core with one click to use these nodes."
+                            : "如需使用这些节点，可点击右侧按钮一键切回 Mihomo 内核。";
+                        compatInfoBar.IsOpen = true;
+                        compatInfoBar.Visibility = Visibility.Visible;
+                    }
                 });
             }
         }, token);

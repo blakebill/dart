@@ -262,8 +262,8 @@ public sealed partial class UpdateService
             if (beforeCommitAsync != null)
                 await beforeCommitAsync().ConfigureAwait(false);
 
-            var targetExe = Path.Combine(_coreManager.MihomoDirectory, "mihomo.exe");
-            Directory.CreateDirectory(_coreManager.MihomoDirectory);
+            var targetExe = Path.Combine(_coreManager.CoreDataDirectory, "mihomo.exe");
+            Directory.CreateDirectory(_coreManager.CoreDataDirectory);
             FileUtils.ReplaceFile(extractedExe, targetExe);
             _coreManager.InvalidateBinaryCache();
             return ver;
@@ -328,7 +328,7 @@ public sealed partial class UpdateService
                             ? null
                             : new Progress<double>(p => progress.Report((fileIndex + p) / files.Length));
                         await DownloadFileAsync(url, stagedFile, proxyPort, subProgress, ct).ConfigureAwait(false);
-                        if (!FileUtils.IsValidMihomoGeoFile(stagedFile))
+                        if (!FileUtils.IsValidGeoDataFile(stagedFile))
                             throw new InvalidDataException($"{localName} failed binary structure check.");
                         await FileUtils.VerifyFileSha256Async(stagedFile, digest, localName, ct).ConfigureAwait(false);
                         succeeded = true;
@@ -355,12 +355,12 @@ public sealed partial class UpdateService
             {
                 FileUtils.ReplaceFile(
                     Path.Combine(stageDir, localName),
-                    Path.Combine(_coreManager.MihomoDirectory, localName));
+                    Path.Combine(_coreManager.CoreDataDirectory, localName));
                 meta[localName] = new Dictionary<string, long> { ["updatedAt"] = updatedTs };
             }
 
             FileUtils.WriteTextAtomic(
-                Path.Combine(_coreManager.MihomoDirectory, "geodata-meta.json"),
+                Path.Combine(_coreManager.CoreDataDirectory, "geodata-meta.json"),
                 JsonSerializer.Serialize(meta, DartJsonContext.Compact.DictionaryStringDictionaryStringInt64));
             _store.SetGeoTimestamps(updatedAt: updatedTs, attemptedAt: updatedTs);
             progress?.Report(1.0);

@@ -226,14 +226,14 @@ public static class ClashYamlParser
         if (string.IsNullOrEmpty(rawType) || string.IsNullOrEmpty(server) || port is < 1 or > 65535)
             return null;
 
-        var mihomoDict = YamlMappingToJsonDictionary(map, depth: 0);
+        var rawProxyDict = YamlMappingToJsonDictionary(map, depth: 0);
         var node = new ProxyNode
         {
             Name = GetStr(map, "name").Trim(),
             Server = server,
             Port = port,
             Udp = GetBool(map, "udp"),
-            MihomoProxy = mihomoDict
+            RawProxy = rawProxyDict
         };
 
         switch (rawType)
@@ -369,12 +369,12 @@ public static class ClashYamlParser
         if (!string.IsNullOrEmpty(legacyGlobalClientFingerprint) &&
             string.IsNullOrEmpty(node.ClientFingerprint) &&
             SupportsUtlsFingerprint(node) &&
-            (!mihomoDict.TryGetValue("client-fingerprint", out var existingFp) ||
+            (!rawProxyDict.TryGetValue("client-fingerprint", out var existingFp) ||
              existingFp.ValueKind != JsonValueKind.String ||
              string.IsNullOrWhiteSpace(existingFp.GetString())))
         {
             node.ClientFingerprint = legacyGlobalClientFingerprint;
-            mihomoDict["client-fingerprint"] = CreateStringJsonElement(legacyGlobalClientFingerprint);
+            rawProxyDict["client-fingerprint"] = CreateStringJsonElement(legacyGlobalClientFingerprint);
         }
 
         return node;

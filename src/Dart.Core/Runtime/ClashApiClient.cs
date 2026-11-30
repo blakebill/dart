@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net.Http.Headers;
 using System.Text;
@@ -106,6 +107,16 @@ public sealed class ClashApiClient : IDisposable
     {
         using var cts = CreateTimeoutCts(6000, ct);
         var payload = JsonSerializer.Serialize(new Dictionary<string, string> { ["mode"] = mode }, DartJsonContext.Compact.DictionaryStringString);
+        using var req = CreateRequest(HttpMethod.Patch, "/configs");
+        req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
+        using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+    }
+
+    public async Task PatchLogLevelAsync(string logLevel, CancellationToken ct = default)
+    {
+        using var cts = CreateTimeoutCts(6000, ct);
+        var payload = JsonSerializer.Serialize(new Dictionary<string, string> { ["log-level"] = logLevel }, DartJsonContext.Compact.DictionaryStringString);
         using var req = CreateRequest(HttpMethod.Patch, "/configs");
         req.Content = new StringContent(payload, Encoding.UTF8, "application/json");
         using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
@@ -278,6 +289,43 @@ public sealed class ClashApiClient : IDisposable
         return true;
     }
 
+    public async Task<bool> FlushFakeIpCacheAsync(CancellationToken ct = default)
+    {
+        using var cts = CreateTimeoutCts(6000, ct);
+        using var req = CreateRequest(HttpMethod.Post, "/cache/fakeip/flush");
+        using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+        if ((int)resp.StatusCode is 404 or 405 or 501)
+            return false;
+        resp.EnsureSuccessStatusCode();
+        return true;
+    }
+
+    public async Task<DnsRecordsSnapshot> GetDnsRecordsAsync(CancellationToken ct = default)
+    {
+        using var cts = CreateTimeoutCts(5000, ct);
+        using var req = CreateRequest(HttpMethod.Get, "/fletch/dns/records");
+        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+        if ((int)resp.StatusCode is 404 or 405 or 501)
+            return new DnsRecordsSnapshot { Supported = false };
+        resp.EnsureSuccessStatusCode();
+        await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
+        var snap = await JsonSerializer.DeserializeAsync(stream, DartJsonContext.Default.DnsRecordsSnapshot, cts.Token).ConfigureAwait(false)
+            ?? new DnsRecordsSnapshot();
+        snap.Supported = true;
+        return snap;
+    }
+
+    public async Task<bool> ClearDnsRecordsAsync(CancellationToken ct = default)
+    {
+        using var cts = CreateTimeoutCts(5000, ct);
+        using var req = CreateRequest(HttpMethod.Delete, "/fletch/dns/records");
+        using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+        if ((int)resp.StatusCode is 404 or 405 or 501)
+            return false;
+        resp.EnsureSuccessStatusCode();
+        return true;
+    }
+
     public async Task<List<ClashRuleItem>> GetLiveRulesAsync(CancellationToken ct = default)
     {
         using var cts = CreateTimeoutCts(8000, ct);
@@ -334,10 +382,62 @@ public sealed class ClashApiClient : IDisposable
         return list;
     }
 
-    public async Task<DialFeedbackResponse?> GetDialFeedbackAsync(long sinceSeq, CancellationToken ct = default)
+    public async Task<FletchInfoResponse?> GetFletchInfoAsync(CancellationToken ct = default)
+    {
+        using var cts = CreateTimeoutCts(4000, ct);
+        using var req = CreateRequest(HttpMethod.Get, "/fletch/info");
+        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+            return null;
+        await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
+        return await JsonSerializer.DeserializeAsync(stream, DartJsonContext.Default.FletchInfoResponse, cts.Token).ConfigureAwait(false);
+    }
+
+    public async Task<FletchGeodataCompileResult> CompileFletchGeoDataAsync(CancellationToken ct = default)
+    {
+        using var cts = CreateTimeoutCts(60_000, ct);
+        using var req = CreateRequest(HttpMethod.Post, "/fletch/geodata/compile");
+        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+        var body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            var errMsg = ExtractApiErrorMessage(body);
+            throw new HttpRequestException(
+                string.IsNullOrWhiteSpace(errMsg)
+                    ? $"Fletch GeoData compile API returned HTTP {(int)resp.StatusCode}."
+                    : errMsg,
+                null,
+                resp.StatusCode);
+        }
+
+        return JsonSerializer.Deserialize(body, DartJsonContext.Default.FletchGeodataCompileResult)
+            ?? throw new InvalidDataException("Fletch GeoData compile API returned an empty response.");
+    }
+
+    private static string? ExtractApiErrorMessage(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("message", out var msgProp) &&
+                msgProp.ValueKind == JsonValueKind.String)
+            {
+                return msgProp.GetString();
+            }
+        }
+        catch { }
+        return body.Trim();
+    }
+
+    public async Task<DialFeedbackResponse?> GetDialFeedbackAsync(long sinceSeq, CancellationToken ct = default, bool useFletchEndpoint = false)
     {
         using var cts = CreateTimeoutCts(6000, ct);
-        using var req = CreateRequest(HttpMethod.Get, $"/dart/dial-feedback?since={sinceSeq}&signals=1");
+        var path = useFletchEndpoint
+            ? $"/fletch/dial-feedback?since={sinceSeq}&signals=1"
+            : $"/dart/dial-feedback?since={sinceSeq}&signals=1";
+        using var req = CreateRequest(HttpMethod.Get, path);
         using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
         if ((int)resp.StatusCode is 404 or 405 or 501)
             return null;
@@ -346,46 +446,175 @@ public sealed class ClashApiClient : IDisposable
         return await JsonSerializer.DeserializeAsync(stream, DartJsonContext.Default.DialFeedbackResponse, cts.Token).ConfigureAwait(false);
     }
 
+    private const int InitialTrafficBufferBytes = 4096;
+    private const int MaxTrafficLineBytes = 65536;
+
+    /// <summary>
+    /// Zero-allocation UTF-8 JSON parser for Mihomo <c>/traffic</c> stream lines (<c>{"up":...,"down":...}</c>).
+    /// </summary>
+    internal static bool TryParseTrafficLine(ReadOnlySpan<byte> utf8Line, out long up, out long down)
+    {
+        up = 0;
+        down = 0;
+
+        var start = 0;
+        var end = utf8Line.Length;
+        while (start < end && utf8Line[start] <= (byte)' ') start++;
+        while (end > start && utf8Line[end - 1] <= (byte)' ') end--;
+        if (end - start < 2 || utf8Line[start] != (byte)'{')
+            return false;
+
+        var slice = utf8Line.Slice(start, end - start);
+        try
+        {
+            var reader = new Utf8JsonReader(slice, isFinalBlock: true, state: default);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                return false;
+
+            var sawField = false;
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.EndObject)
+                    return sawField;
+                if (reader.TokenType != JsonTokenType.PropertyName)
+                    continue;
+
+                if (reader.ValueTextEquals("up"u8) || reader.ValueTextEquals("Up"u8))
+                {
+                    if (!reader.Read()) return false;
+                    if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out var val))
+                    {
+                        up = val;
+                        sawField = true;
+                    }
+                    else
+                    {
+                        reader.Skip();
+                    }
+                }
+                else if (reader.ValueTextEquals("down"u8) || reader.ValueTextEquals("Down"u8))
+                {
+                    if (!reader.Read()) return false;
+                    if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out var val))
+                    {
+                        down = val;
+                        sawField = true;
+                    }
+                    else
+                    {
+                        reader.Skip();
+                    }
+                }
+                else
+                {
+                    if (!reader.Read()) return false;
+                    reader.Skip();
+                }
+            }
+            return sawField;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
     public async Task StreamTrafficAsync(Action<TrafficSample> onSample, CancellationToken ct)
     {
         long totalUp = 0, totalDown = 0;
-        while (!ct.IsCancellationRequested)
+        var buffer = ArrayPool<byte>.Shared.Rent(InitialTrafficBufferBytes);
+        try
         {
-            try
+            while (!ct.IsCancellationRequested)
             {
-                using var req = CreateRequest(HttpMethod.Get, "/traffic");
-                using var resp = await _streamHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                resp.EnsureSuccessStatusCode();
-                await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                using var reader = new StreamReader(stream, Encoding.UTF8);
-
-                while (!ct.IsCancellationRequested)
+                try
                 {
-                    var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-                    if (line == null) break;
-                    if (string.IsNullOrWhiteSpace(line) || line.Length > 65536) continue;
-                    var sample = JsonSerializer.Deserialize(line, DartJsonContext.Default.TrafficSample);
-                    if (sample != null)
+                    using var req = CreateRequest(HttpMethod.Get, "/traffic");
+                    using var resp = await _streamHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    resp.EnsureSuccessStatusCode();
+                    await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+
+                    var buffered = 0;
+                    var discardUntilNewline = false;
+
+                    while (!ct.IsCancellationRequested)
                     {
-                        totalUp += Math.Max(0, sample.Up);
-                        totalDown += Math.Max(0, sample.Down);
-                        sample.TotalUp = totalUp;
-                        sample.TotalDown = totalDown;
-                        onSample(sample);
+                        var read = await stream.ReadAsync(buffer.AsMemory(buffered), ct).ConfigureAwait(false);
+                        if (read == 0)
+                        {
+                            if (!discardUntilNewline && buffered > 0 &&
+                                TryParseTrafficLine(buffer.AsSpan(0, buffered), out var tailUp, out var tailDown))
+                            {
+                                totalUp += Math.Max(0, tailUp);
+                                totalDown += Math.Max(0, tailDown);
+                                onSample(new TrafficSample(tailUp, tailDown, totalUp, totalDown));
+                            }
+                            break;
+                        }
+
+                        buffered += read;
+                        var consumed = 0;
+
+                        while (consumed < buffered)
+                        {
+                            var remaining = buffer.AsSpan(consumed, buffered - consumed);
+                            var nlIdx = remaining.IndexOf((byte)'\n');
+                            if (nlIdx < 0)
+                                break;
+
+                            if (discardUntilNewline)
+                            {
+                                discardUntilNewline = false;
+                            }
+                            else if (nlIdx > 0 && TryParseTrafficLine(remaining[..nlIdx], out var up, out var down))
+                            {
+                                totalUp += Math.Max(0, up);
+                                totalDown += Math.Max(0, down);
+                                onSample(new TrafficSample(up, down, totalUp, totalDown));
+                            }
+
+                            consumed += nlIdx + 1;
+                        }
+
+                        var leftover = buffered - consumed;
+                        if (leftover > 0 && consumed > 0)
+                            buffer.AsSpan(consumed, leftover).CopyTo(buffer);
+                        buffered = leftover;
+
+                        if (buffered == buffer.Length)
+                        {
+                            if (!discardUntilNewline && buffer.Length < MaxTrafficLineBytes)
+                            {
+                                var nextSize = Math.Min(MaxTrafficLineBytes, buffer.Length * 2);
+                                var grown = ArrayPool<byte>.Shared.Rent(nextSize);
+                                buffer.AsSpan(0, buffered).CopyTo(grown);
+                                ArrayPool<byte>.Shared.Return(buffer);
+                                buffer = grown;
+                            }
+                            else
+                            {
+                                discardUntilNewline = true;
+                                buffered = 0;
+                            }
+                        }
                     }
                 }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
-            catch
-            {
-                // Reconnect after 1s
-            }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch
+                {
+                    // Reconnect after 1s
+                }
 
-            try { await Task.Delay(1000, ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) { break; }
+                try { await Task.Delay(1000, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 

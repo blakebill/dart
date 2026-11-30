@@ -161,15 +161,38 @@ public static partial class AppDialogs
                 if (diagClosed) return;
                 StopDiagSpinner();
                 listPanel.Children.Clear();
+                var diagIsFletch = lastResult.CoreType == AppConstants.CoreTypeFletch;
+                var summaryRow = new Grid { ColumnSpacing = 8 };
+                summaryRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                summaryRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                summaryRow.Children.Add(new TextBlock
+                {
+                    Text = isEn
+                        ? $"Engine: {(diagIsFletch ? "Fletch (In-house)" : "Mihomo")}"
+                        : $"当前内核：{(diagIsFletch ? "Fletch（自研）" : "Mihomo")}",
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = UiKit.PrimaryTextBrush(),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                var summaryBadge = UiKit.MakeBadge(
+                    isEn
+                        ? $"{lastResult.PassCount} pass · {lastResult.WarnCount} warn · {lastResult.FailCount} fail"
+                        : $"{lastResult.PassCount} 通过 · {lastResult.WarnCount} 警告 · {lastResult.FailCount} 失败",
+                    lastResult.FailCount > 0 ? "fail" : (lastResult.WarnCount > 0 ? "warn" : "pass"));
+                Grid.SetColumn(summaryBadge, 1);
+                summaryRow.Children.Add(summaryBadge);
+                listPanel.Children.Add(UiKit.MakeSubPanel(summaryRow, new Thickness(12, 8, 12, 8), 8));
+
                 foreach (var c in lastResult.Checks)
                 {
                     var row = new Grid { ColumnSpacing = 8 };
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(132) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(142) });
                     row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-                    var idBlock = new TextBlock { Text = c.Id, FontWeight = FontWeights.SemiBold, Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center };
+                    var idBlock = new TextBlock { Text = FormatDiagCheckLabel(c.Id, isEn), FontWeight = FontWeights.SemiBold, Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center };
                     var detailBlock = new TextBlock { Text = c.Detail, FontSize = 12, Foreground = UiKit.SubtleTextBrush(), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+                    ToolTipService.SetToolTip(detailBlock, c.Detail);
                     var badge = UiKit.MakeBadge(c.DurationMs > 0 ? $"{c.Status} · {c.DurationMs}ms" : c.Status, c.Status);
 
                     Grid.SetColumn(idBlock, 0);
@@ -244,6 +267,23 @@ public static partial class AppDialogs
         };
         await ShowDialogSerializedAsync(dlg);
     }
+
+    private static string FormatDiagCheckLabel(string id, bool isEn) => id switch
+    {
+        "coreInstalled" => isEn ? "Core Binary" : "内核文件",
+        "coreRunning" => isEn ? "Core Process" : "内核进程",
+        "mixedPort" => isEn ? "Mixed Port" : "代理端口",
+        "apiPort" => isEn ? "API Port" : "控制端口",
+        "clashApi" => isEn ? "Controller API" : "控制接口",
+        "geodataBackend" => isEn ? "GeoData Engine" : "GeoData 引擎",
+        "systemProxy" => isEn ? "System Proxy" : "系统代理",
+        "tun" => isEn ? "TUN Adapter" : "TUN 虚拟网卡",
+        "dns" => isEn ? "System DNS" : "系统 DNS",
+        "directIp" => isEn ? "Direct Egress" : "直连出口 IP",
+        "proxyIp" => isEn ? "Proxy Egress" : "代理出口 IP",
+        "egressCompare" => isEn ? "Egress Compare" : "出口对比",
+        _ => id
+    };
 
     // 11. Port Inspector Dialog
     public static async Task ShowPortInspectorDialogAsync(XamlRoot? xamlRoot, DartController ctrl)

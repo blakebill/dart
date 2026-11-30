@@ -133,6 +133,7 @@ internal static class UiSelfTestRunner
                 ("subs", "subs", "配置订阅"),
                 ("rules", "rules", "分流规则"),
                 ("conns", "conns", "实时连接"),
+                ("dns", "dns", "DNS 记录"),
                 ("logs", "logs", "运行日志"),
                 ("tools", "tools", "诊断工具"),
                 ("settings", "settings", "设置")
@@ -149,8 +150,24 @@ internal static class UiSelfTestRunner
                 Require(win.HasFrameContent, $"Frame content null after navigating to '{navArg}'");
                 Require(string.Equals(win.ActiveTabKey, expectedTab, StringComparison.Ordinal),
                     $"Expected active tab '{expectedTab}' for '{navArg}', got '{win.ActiveTabKey}'");
+                Require(string.Equals(win.CurrentShellPage?.TabKey, expectedTab, StringComparison.Ordinal),
+                    $"Expected mounted page '{expectedTab}' for '{navArg}', got '{win.CurrentShellPage?.TabKey ?? "null"}'");
                 Require(string.Equals(win.CurrentPageHeaderTitle, expectedTitle, StringComparison.Ordinal),
                     $"Expected header '{expectedTitle}' for '{navArg}', got '{win.CurrentPageHeaderTitle}'");
+
+                // Exercise NativeAOT WinRT vector ItemsSource paths on NodesView & RulesView before leaving them
+                if (navArg == "nodes" && win.CurrentShellPage is NodesView nv)
+                {
+                    nv.TriggerSearchSuggestionsForTest("Node-01");
+                    nv.TriggerSearchSuggestionsForTest("__no_such_node__");
+                    nv.TriggerSearchSuggestionsForTest("");
+                    await WaitUiSettleAsync(win.DispatcherQueue);
+                }
+                else if (navArg == "rules" && win.CurrentShellPage is RulesView rv)
+                {
+                    await rv.SelectSubTabForTestAsync("live");
+                    await WaitUiSettleAsync(win.DispatcherQueue);
+                }
             }
 
             return $"Visited {routeSequence.Length} routes cleanly";
@@ -387,6 +404,15 @@ internal static class UiSelfTestRunner
             Passed = unhandled.Count == 0,
             DurationMs = 0,
             Detail = unhandled.Count == 0 ? "0 unhandled exceptions" : string.Join(" | ", unhandled)
+        });
+
+        var uiErrors = win.SnapshotErrorToasts();
+        checks.Add(new UiSelfTestCheckResult
+        {
+            Name = "stability.zero_ui_error_toasts",
+            Passed = uiErrors.Count == 0,
+            DurationMs = 0,
+            Detail = uiErrors.Count == 0 ? "0 UI error toasts" : string.Join(" | ", uiErrors)
         });
 
         totalSw.Stop();

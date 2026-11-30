@@ -23,6 +23,8 @@ public partial class App : Application
     private SystemTrayIcon? _tray;
     private MainWindow? _mainWindow;
     private DispatcherQueueTimer? _deepSleepTimer;
+    private DispatcherQueueTimer? _secondaryTrimTimer;
+    private int _postSleepSecondaryTrimArmed;
     private RegisteredWaitHandle? _crossElevationWaitRegistration;
     private bool _powerSubscribed;
     private int _isQuitting;
@@ -161,6 +163,7 @@ public partial class App : Application
         });
 
         Controller.ToastRequested += OnControllerToastForBackgroundNotification;
+        Controller.BackgroundSweepCompleted += OnBackgroundSweepCompleted;
 
         RegisterPowerManagerCallbacks();
         RegisterZeroPollingActivationWait();
@@ -181,7 +184,8 @@ public partial class App : Application
         // Only start hidden when explicitly launched with --hidden (Windows login auto-start with SilentStart enabled).
         // Manual launches or early redirected secondary activations open the main window normally.
         var hasEarlyWakeup = Program.TryConsumePendingActivation(out var earlyTab);
-        if (!_cliHidden || hasEarlyWakeup)
+        var startedHiddenInTray = _cliHidden && !hasEarlyWakeup;
+        if (!startedHiddenInTray)
             ShowMainWindowCore(earlyTab ?? _initialTab);
 
         try
@@ -194,12 +198,23 @@ public partial class App : Application
         }
         _tray?.RefreshStatus();
 
+        if (startedHiddenInTray && _mainWindow == null && Volatile.Read(ref _isQuitting) == 0)
+        {
+            Controller.SetBackgroundDeepSleep(true);
+            _tray?.SetDeepSleepMode(true);
+            ArmSingleDelayedSecondaryTrim();
+        }
+
         // Gently compact startup JIT/loader allocations after initial UI settle
         _ = Task.Run(async () =>
         {
             await Task.Delay(2500).ConfigureAwait(false);
             if (Volatile.Read(ref _isQuitting) == 0)
+            {
+                if (Controller.IsBackgroundDeepSleep)
+                    Controller.Store.TrimMemoryCache();
                 CompactMemoryFootprint(emptyWorkingSet: true);
+            }
         });
     }
 
@@ -216,6 +231,8 @@ public partial class App : Application
     {
         if (Volatile.Read(ref _isQuitting) != 0) return;
         CancelDeepSleep();
+        Controller.SetBackgroundDeepSleep(false);
+        _tray?.SetDeepSleepMode(false);
         if (_mainWindow == null)
         {
             _mainWindow = new MainWindow(Controller, OnMainWindowCloseRequested, requestedTab ?? _initialTab);
@@ -340,14 +357,80 @@ public partial class App : Application
             if (_mainWindow is { IsHiddenInTray: true } win && Volatile.Read(ref _isQuitting) == 0)
             {
                 win.EnterDeepSleep();
+                Controller.SetBackgroundDeepSleep(true);
+                _tray?.SetDeepSleepMode(true);
                 Controller.Store.TrimMemoryCache();
                 Controller.Uwp.TrimCache();
                 if (!Controller.Core.IsRunning)
                     Controller.Connections.ClearLastSnapshot();
                 _ = Task.Run(() => CompactMemoryFootprint(emptyWorkingSet: true));
+                ArmSingleDelayedSecondaryTrim();
             }
         };
         _deepSleepTimer.Start();
+    }
+
+    /// <summary>
+    /// Arms a single one-shot delayed compaction for the current deep-sleep session:
+    /// fires once after the first background sweep settles (or after 75s), then disarms itself
+    /// so we never repeatedly thrash the working set.
+    /// </summary>
+    private void ArmSingleDelayedSecondaryTrim()
+    {
+        if (_dispatcher == null || Volatile.Read(ref _isQuitting) != 0) return;
+        StopSecondaryTrimTimer();
+        Volatile.Write(ref _postSleepSecondaryTrimArmed, 1);
+
+        _secondaryTrimTimer = _dispatcher.CreateTimer();
+        _secondaryTrimTimer.Interval = TimeSpan.FromSeconds(75);
+        _secondaryTrimTimer.IsRepeating = false;
+        _secondaryTrimTimer.Tick += (_, _) => TriggerOneShotSecondaryTrim(delayMs: 0);
+        _secondaryTrimTimer.Start();
+    }
+
+    private void OnBackgroundSweepCompleted()
+    {
+        if (Volatile.Read(ref _postSleepSecondaryTrimArmed) == 1 &&
+            Controller.IsBackgroundDeepSleep &&
+            Volatile.Read(ref _isQuitting) == 0)
+        {
+            TriggerOneShotSecondaryTrim(delayMs: 1500);
+        }
+    }
+
+    private void TriggerOneShotSecondaryTrim(int delayMs)
+    {
+        if (Interlocked.Exchange(ref _postSleepSecondaryTrimArmed, 0) != 1)
+            return;
+
+        if (_dispatcher != null)
+        {
+            if (_dispatcher.HasThreadAccess)
+                StopSecondaryTrimTimer();
+            else
+                _dispatcher.TryEnqueue(StopSecondaryTrimTimer);
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (delayMs > 0)
+                    await Task.Delay(delayMs).ConfigureAwait(false);
+                if (Volatile.Read(ref _isQuitting) == 0 && Controller.IsBackgroundDeepSleep)
+                    CompactMemoryFootprint(emptyWorkingSet: true);
+            }
+            catch { }
+        });
+    }
+
+    private void StopSecondaryTrimTimer()
+    {
+        if (_secondaryTrimTimer != null)
+        {
+            _secondaryTrimTimer.Stop();
+            _secondaryTrimTimer = null;
+        }
     }
 
     public static void CompactMemoryFootprint(bool emptyWorkingSet)
@@ -365,11 +448,13 @@ public partial class App : Application
 
     private void CancelDeepSleep()
     {
+        Volatile.Write(ref _postSleepSecondaryTrimArmed, 0);
         if (_deepSleepTimer != null)
         {
             _deepSleepTimer.Stop();
             _deepSleepTimer = null;
         }
+        StopSecondaryTrimTimer();
     }
 
     public async Task QuitApplicationAsync()
@@ -432,6 +517,7 @@ public partial class App : Application
 
         UnregisterPowerManagerCallbacks();
         Controller.ToastRequested -= OnControllerToastForBackgroundNotification;
+        Controller.BackgroundSweepCompleted -= OnBackgroundSweepCompleted;
     }
 
     private void CloseShellAndExit()

@@ -59,38 +59,39 @@ public sealed partial class SettingsView : Page, IShellPage
 
     private Expander _portsExpander = null!;
     private readonly Border _portsSummaryBadge = new() { VerticalAlignment = VerticalAlignment.Center };
-    private readonly NumberBox _mixedPortBox = new() { Width = 160, Minimum = 1, Maximum = 65535, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
-    private readonly NumberBox _clashPortBox = new() { Width = 160, Minimum = 1, Maximum = 65535, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
-    private readonly Button _applyPortsBtn = new() { MinWidth = 100, CornerRadius = new CornerRadius(6) };
+    private readonly NumberBox _mixedPortBox = new() { Width = 160, FontSize = 13, Minimum = 1, Maximum = 65535, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
+    private readonly NumberBox _clashPortBox = new() { Width = 160, FontSize = 13, Minimum = 1, Maximum = 65535, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
+    private readonly Button _applyPortsBtn = new() { MinWidth = 100, FontSize = 12.5, CornerRadius = new CornerRadius(6) };
     private readonly ToggleSwitch _ipv6Switch = new();
     private readonly ToggleSwitch _blockQuicSwitch = new();
     private readonly ToggleSwitch _tunStrictRouteSwitch = new();
     private readonly ToggleSwitch _builtinRulesSwitch = new();
-    private readonly ComboBox _logLevelCombo = new() { Width = 160 };
+    private readonly ComboBox _logLevelCombo = new() { Width = 176 };
 
     private Expander _smartExpander = null!;
     private readonly ComboBox _smartModeCombo = new() { Width = 180 };
-    private readonly Button _smartRegionsBtn = new() { CornerRadius = new CornerRadius(6) };
-    private readonly TextBox _testUrlBox = new() { MinWidth = 220, MaxWidth = 300 };
-    private readonly Button _applyTestUrlBtn = new() { CornerRadius = new CornerRadius(6) };
+    private readonly Button _smartRegionsBtn = new() { FontSize = 12.5, CornerRadius = new CornerRadius(6) };
+    private readonly TextBox _testUrlBox = new() { MinWidth = 220, MaxWidth = 300, FontSize = 13 };
+    private readonly Button _applyTestUrlBtn = new() { FontSize = 12.5, CornerRadius = new CornerRadius(6) };
 
     private readonly ToggleSwitch _useProfileDnsSwitch = new();
     private Expander _dnsExpander = null!;
     private readonly ToggleSwitch _dnsOverrideSwitch = new();
-    private readonly TextBox _dnsRemoteBox = new() { MinWidth = 220, MaxWidth = 300 };
-    private readonly TextBox _dnsLocalBox = new() { MinWidth = 220, MaxWidth = 300 };
+    private readonly TextBox _dnsRemoteBox = new() { MinWidth = 220, MaxWidth = 300, FontSize = 13 };
+    private readonly TextBox _dnsLocalBox = new() { MinWidth = 220, MaxWidth = 300, FontSize = 13 };
     private readonly ComboBox _dnsStrategyCombo = new() { Width = 180 };
-    private readonly Button _applyDnsBtn = new() { CornerRadius = new CornerRadius(6) };
+    private readonly Button _applyDnsBtn = new() { FontSize = 12.5, CornerRadius = new CornerRadius(6) };
 
+    private readonly ComboBox _coreTypeCombo = new() { Width = 196 };
     private readonly TextBlock _coreVerText = new() { VerticalAlignment = VerticalAlignment.Center, FontSize = 12.5, Foreground = UiKit.SubtleTextBrush() };
-    private readonly Button _coreManageBtn = new() { CornerRadius = new CornerRadius(6) };
-    private readonly Button _geoManageBtn = new() { CornerRadius = new CornerRadius(6) };
+    private readonly Button _coreManageBtn = new() { FontSize = 12.5, CornerRadius = new CornerRadius(6) };
+    private readonly Button _geoManageBtn = new() { FontSize = 12.5, CornerRadius = new CornerRadius(6) };
     private readonly TextBlock _aboutVerText = new() { VerticalAlignment = VerticalAlignment.Center, FontSize = 12.5, Foreground = UiKit.SubtleTextBrush() };
     private readonly Button _checkUpdateBtn = new() { CornerRadius = new CornerRadius(6) };
     private readonly ProgressRing _checkUpdateRing = new() { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed };
-    private readonly TextBlock _checkUpdateLbl = new();
-    private readonly Button _installUpdateBtn = new() { Visibility = Visibility.Collapsed, CornerRadius = new CornerRadius(6) };
-    private readonly HyperlinkButton _homepageLink = new() { Content = "GitHub Repository" };
+    private readonly TextBlock _checkUpdateLbl = new() { FontSize = 12.5 };
+    private readonly Button _installUpdateBtn = new() { Visibility = Visibility.Collapsed, FontSize = 12.5, CornerRadius = new CornerRadius(6) };
+    private readonly HyperlinkButton _homepageLink = new() { Content = "GitHub Repository", FontSize = 12.5 };
     private readonly InfoBar _updateInfoBar = new() { IsClosable = true, IsOpen = false, Visibility = Visibility.Collapsed };
     private readonly ProgressBar _updateProgressBar = new() { Minimum = 0, Maximum = 100, Value = 0, Visibility = Visibility.Collapsed, Margin = new Thickness(0, 2, 0, 8) };
 
@@ -108,6 +109,22 @@ public sealed partial class SettingsView : Page, IShellPage
         ("balanced", "均衡选路", "Balanced"),
         ("latency", "低延迟优先", "Low Latency"),
         ("stable", "稳定性优先", "Stability First")
+    ];
+
+    private static readonly (string Key, string Zh, string En)[] CoreTypeOptions =
+    [
+        (AppConstants.CoreTypeFletch, "Fletch 内核（自研）", "Fletch Core (In-house)"),
+        (AppConstants.CoreTypeMihomo, "Mihomo 内核", "Mihomo Core")
+    ];
+
+    private static readonly (string Key, string Zh, string En)[] LogLevelOptions =
+    [
+        ("silent", "静默 (silent)", "Silent"),
+        ("error", "错误 (error)", "Error"),
+        ("warn", "警告 (warn)", "Warning"),
+        ("info", "信息 (info)", "Info"),
+        ("debug", "调试 (debug)", "Debug"),
+        ("trace", "追踪 (trace)", "Trace")
     ];
 
     private static readonly (string Key, string Zh, string En)[] DnsStrategies =
@@ -167,6 +184,7 @@ public sealed partial class SettingsView : Page, IShellPage
         _themeCombo.Width = comboW;
         _smartModeCombo.Width = comboW;
         _dnsStrategyCombo.Width = comboW;
+        _coreTypeCombo.Width = narrow ? 156.0 : 196.0;
         _logLevelCombo.Width = numW;
         _mixedPortBox.Width = numW;
         _clashPortBox.Width = numW;
@@ -186,13 +204,13 @@ public sealed partial class SettingsView : Page, IShellPage
         _appUpdater ??= new AppUpdaterService(_ctrl.Updates);
         _initialized = true;
 
-        _catGeneralItem.Icon = UiKit.FluentIcon("\uE713", 16);
-        _catNetworkItem.Icon = UiKit.FluentIcon("\uE968", 16);
-        _catRoutingItem.Icon = UiKit.FluentIcon("\uE945", 16);
-        _catAboutItem.Icon = UiKit.FluentIcon("\uE946", 16);
+        _catGeneralItem.Icon = UiKit.FluentIcon("\uE713", 13);
+        _catNetworkItem.Icon = UiKit.FluentIcon("\uE968", 13);
+        _catRoutingItem.Icon = UiKit.FluentIcon("\uE945", 13);
+        _catAboutItem.Icon = UiKit.FluentIcon("\uE946", 13);
         foreach (var tabItem in new[] { _catGeneralItem, _catNetworkItem, _catRoutingItem, _catAboutItem })
         {
-            tabItem.FontSize = 14;
+            tabItem.FontSize = 13;
             tabItem.FontWeight = FontWeights.Normal;
             _catBar.Items.Add(tabItem);
         }
@@ -209,8 +227,6 @@ public sealed partial class SettingsView : Page, IShellPage
 
         _langCombo.Items.Add(new ComboBoxItem { Content = "简体中文", Tag = "zh" });
         _langCombo.Items.Add(new ComboBoxItem { Content = "English", Tag = "en" });
-        foreach (var lvl in new[] { "trace", "debug", "info", "warn", "error" })
-            _logLevelCombo.Items.Add(lvl);
 
         _langCombo.SelectionChanged += (_, _) =>
         {
@@ -337,6 +353,7 @@ public sealed partial class SettingsView : Page, IShellPage
                 _ctrl.Store.UpdateSettings(s => s.EnableIpv6 = _ipv6Switch.IsOn);
                 await _ctrl.RestartCoreIfRunningAsync();
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
         };
 
@@ -348,6 +365,7 @@ public sealed partial class SettingsView : Page, IShellPage
                 _ctrl.Store.UpdateSettings(s => s.BlockQuic = _blockQuicSwitch.IsOn);
                 await _ctrl.RestartCoreIfRunningAsync();
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
         };
 
@@ -360,6 +378,7 @@ public sealed partial class SettingsView : Page, IShellPage
                 if (_ctrl.Store.GetSettings().EnableTun)
                     await _ctrl.RestartCoreIfRunningAsync();
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
         };
 
@@ -371,19 +390,28 @@ public sealed partial class SettingsView : Page, IShellPage
                 _ctrl.Store.UpdateSettings(s => s.UseBuiltinRules = _builtinRulesSwitch.IsOn);
                 await _ctrl.RestartCoreIfRunningAsync();
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
         };
 
         _logLevelCombo.SelectionChanged += async (_, _) =>
         {
             if (_loading) return;
+            var prev = AppConstants.NormalizeLogLevel(_ctrl.Store.GetSettings().LogLevel);
+            var lvl = (_logLevelCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "info";
+            if (string.Equals(lvl, prev, StringComparison.OrdinalIgnoreCase)) return;
             try
             {
-                var lvl = _logLevelCombo.SelectedItem as string ?? "info";
-                _ctrl.Store.UpdateSettings(s => s.LogLevel = lvl);
-                await _ctrl.RestartCoreIfRunningAsync();
+                await _ctrl.SetLogLevelAsync(lvl);
             }
-            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+            catch (OperationSupersededException) { }
+            catch (Exception ex)
+            {
+                _loading = true;
+                _logLevelCombo.SelectedIndex = Math.Max(0, Array.FindIndex(LogLevelOptions, l => l.Key == prev));
+                _loading = false;
+                _ctrl.RaiseToast(ex.Message, true);
+            }
         };
 
         _smartModeCombo.SelectionChanged += async (_, _) =>
@@ -391,6 +419,7 @@ public sealed partial class SettingsView : Page, IShellPage
             if (_loading) return;
             var mode = (_smartModeCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "balanced";
             try { await _ctrl.SetSmartModeAsync(mode); }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
         };
 
@@ -402,6 +431,7 @@ public sealed partial class SettingsView : Page, IShellPage
                 _ctrl.Store.UpdateSettings(s => s.UseProfileDns = _useProfileDnsSwitch.IsOn);
                 await _ctrl.RestartCoreIfRunningAsync();
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
         };
 
@@ -419,6 +449,7 @@ public sealed partial class SettingsView : Page, IShellPage
                 _ctrl.Store.UpdateSettings(s => s.EnableDnsOverride = on);
                 await _ctrl.RestartCoreIfRunningAsync();
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
         };
 
@@ -431,6 +462,7 @@ public sealed partial class SettingsView : Page, IShellPage
                 _ctrl.Store.UpdateSettings(s => s.DnsStrategy = st);
                 await _ctrl.RestartCoreIfRunningAsync();
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
         };
 
@@ -448,6 +480,7 @@ public sealed partial class SettingsView : Page, IShellPage
                 await _ctrl.RestartCoreIfRunningAsync();
                 _ctrl.RaiseToast(prev.Language == "en" ? "Ports updated." : "监听端口已应用。", false);
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             finally { _applyPortsBtn.IsEnabled = true; }
         };
@@ -476,8 +509,65 @@ public sealed partial class SettingsView : Page, IShellPage
                 await _ctrl.RestartCoreIfRunningAsync();
                 _ctrl.RaiseToast(next.Language == "en" ? "DNS servers updated." : "DNS 服务器地址已应用。", false);
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             finally { _applyDnsBtn.IsEnabled = _ctrl.Store.GetSettings().EnableDnsOverride; }
+        };
+
+        _coreTypeCombo.SelectionChanged += async (_, _) =>
+        {
+            if (_loading) return;
+            var target = (_coreTypeCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? AppConstants.CoreTypeFletch;
+            var prev = AppConstants.NormalizeCoreType(_ctrl.Store.GetSettings().CoreType);
+            if (string.Equals(target, prev, StringComparison.Ordinal)) return;
+
+            if (target == AppConstants.CoreTypeMihomo &&
+                _ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null)
+            {
+                _loading = true;
+                try
+                {
+                    _coreTypeCombo.SelectedIndex = Math.Max(0, Array.FindIndex(CoreTypeOptions, o => o.Key == prev));
+                }
+                finally { _loading = false; }
+
+                try
+                {
+                    await AppDialogs.ShowCoreManageDialogAsync(XamlRoot, _ctrl, AppConstants.CoreTypeMihomo);
+                    await RefreshAsync();
+                }
+                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+                return;
+            }
+
+            _coreTypeCombo.IsEnabled = false;
+            try
+            {
+                await _ctrl.SwitchCoreTypeAsync(target);
+                await RefreshAsync();
+                var isEn = _ctrl.Store.GetSettings().Language == "en";
+                var label = target == AppConstants.CoreTypeFletch
+                    ? (isEn ? "Fletch (In-house)" : "Fletch（自研）")
+                    : "Mihomo";
+                _ctrl.RaiseToast(
+                    isEn ? $"Switched active core to {label}." : $"已切换运行内核为 {label}。",
+                    false);
+            }
+            catch (OperationSupersededException) { }
+            catch (Exception ex)
+            {
+                _loading = true;
+                try
+                {
+                    _coreTypeCombo.SelectedIndex = Math.Max(0, Array.FindIndex(CoreTypeOptions, o => o.Key == prev));
+                }
+                finally { _loading = false; }
+                _ctrl.RaiseToast(ex.Message, true);
+            }
+            finally
+            {
+                _coreTypeCombo.IsEnabled = true;
+            }
         };
 
         _coreManageBtn.Click += async (_, _) =>
@@ -730,7 +820,7 @@ public sealed partial class SettingsView : Page, IShellPage
         _paneNetwork.Children.Add(RegisterCard("\uE711", "屏蔽代理 QUIC (UDP 443)", "Block Proxied QUIC (UDP 443)", "立即拒绝非国内站点的 UDP 443 流量，让浏览器 0ms 回退到更稳的 TCP HTTP/2，减少网页元素卡顿（需 GeoData；不影响 Hysteria2/TUIC 节点）", "Reject non-CN UDP 443 so browsers immediately fall back to TCP HTTP/2, preventing stalled page elements (requires GeoData; does not affect Hysteria2/TUIC nodes)", _blockQuicSwitch));
         _paneNetwork.Children.Add(RegisterCard("\uEA18", "TUN 严格路由 (strict-route)", "TUN Strict Route", "防止非局域网流量绕过 TUN 网卡；若与 WSL2、Docker、Hyper-V 或企业 VPN 共存时网络异常，可关闭此项", "Prevent non-LAN traffic from bypassing TUN. Disable if it conflicts with WSL2, Docker, Hyper-V, or corporate VPNs", _tunStrictRouteSwitch));
         _paneNetwork.Children.Add(RegisterCard("\uE8A5", "使用精简内置分流规则", "Built-in Rules", "启用内置精简分流规则（国内直连与广告拦截）", "Use built-in China-direct and ad-blocking rules", _builtinRulesSwitch));
-        _paneNetwork.Children.Add(RegisterCard("\uE9D5", "内核日志级别", "Core Log Level", "控制内核输出日志的详细级别", "Control core log verbosity level", _logLevelCombo));
+        _paneNetwork.Children.Add(RegisterCard("\uE9D5", "内核日志级别", "Core Log Level", "实时切换内核日志级别（无需重启；设为警告或静默几乎零开销）", "Switch core log verbosity live (no restart; near-zero overhead on warn/silent)", _logLevelCombo));
 
         // Category 3: Smart Routing & DNS
         var smartBody = new StackPanel { Spacing = 6 };
@@ -758,8 +848,9 @@ public sealed partial class SettingsView : Page, IShellPage
         _paneRouting.Children.Add(_dnsExpander);
 
         // Category 4: Core, GeoData & About
-        _paneAbout.Children.Add(RegisterCard("\uE950", "Mihomo 运行内核", "Mihomo Core", "查看当前内核版本、执行更新或切换下载源", "Check core version, update, or switch release source", new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { _coreVerText, _coreManageBtn } }));
-        _paneAbout.Children.Add(RegisterCard("\uE774", "GeoIP / Geosite 规则数据", "GeoData Databases", "查看并更新 GeoIP 与 Geosite 分流数据库", "View and update GeoIP and Geosite rule databases", _geoManageBtn));
+        _paneAbout.Children.Add(RegisterCard("\uE943", "代理运行内核", "Proxy Core Engine", "默认使用 Fletch（自研）内核，也可随时切换至 Mihomo 内核（共享配置与规则数据）", "Uses the in-house Fletch core by default, or switch anytime to Mihomo (shared config & GeoData)", _coreTypeCombo));
+        _paneAbout.Children.Add(RegisterCard("\uE950", "内核版本与管理", "Core Version & Management", "查看当前内核版本、状态与安装目录，或更新 Mihomo 内核", "Check active core version, runtime status, and folder, or update Mihomo", new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { _coreVerText, _coreManageBtn } }));
+        _paneAbout.Children.Add(RegisterCard("\uE774", "GeoIP / Geosite 规则数据", "GeoData & Rule Index", "查看与更新分流规则库，并管理 Fletch 快速规则索引（fletch.fgd，启动更快、更省内存）", "View and update routing databases and manage Fletch's fast rule index (fletch.fgd, faster startup & lower memory)", _geoManageBtn));
         _paneAbout.Children.Add(RegisterCard("\uE946", "应用版本与在线更新", "App Version & Updates", "查看当前应用版本并检查在线更新", "Check current version and online updates", new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { _aboutVerText, _checkUpdateBtn, _installUpdateBtn } }));
         _paneAbout.Children.Add(_updateInfoBar);
         _paneAbout.Children.Add(_updateProgressBar);
@@ -803,7 +894,7 @@ public sealed partial class SettingsView : Page, IShellPage
     private Grid RegisterRow(string glyph, string tZh, string tEn, string dZh, string dEn, FrameworkElement rightControl)
     {
         var row = UiKit.BuildSettingsHeaderGrid(glyph, tZh, dZh, rightControl, out var tLbl, out var dLbl);
-        row.Padding = new Thickness(2, 2, 2, 2);
+        row.Padding = new Thickness(0, 2, 0, 2);
         _rowLabels.Add((tZh, tEn, dZh, dEn, tLbl, dLbl, rightControl));
         return row;
     }
@@ -866,6 +957,8 @@ public sealed partial class SettingsView : Page, IShellPage
             RebuildLocalizedComboBox(_themeCombo, ThemeOptions, isEn, Math.Max(0, Array.FindIndex(ThemeOptions, t => t.Key == s.Theme)));
             RebuildLocalizedComboBox(_smartModeCombo, SmartModes, isEn, s.SmartMode switch { "latency" => 1, "stable" => 2, _ => 0 });
             RebuildLocalizedComboBox(_dnsStrategyCombo, DnsStrategies, isEn, Math.Max(0, Array.FindIndex(DnsStrategies, d => d.Key == s.DnsStrategy)));
+            RebuildLocalizedComboBox(_coreTypeCombo, CoreTypeOptions, isEn, Math.Max(0, Array.FindIndex(CoreTypeOptions, c => c.Key == AppConstants.NormalizeCoreType(s.CoreType))));
+            RebuildLocalizedComboBox(_logLevelCombo, LogLevelOptions, isEn, Math.Max(0, Array.FindIndex(LogLevelOptions, l => l.Key == AppConstants.NormalizeLogLevel(s.LogLevel))));
         }
         _langCombo.SelectedIndex = isEn ? 1 : 0;
         _loading = prevLoading;
@@ -940,7 +1033,7 @@ public sealed partial class SettingsView : Page, IShellPage
         _blockQuicSwitch.IsOn = s.BlockQuic;
         _tunStrictRouteSwitch.IsOn = s.TunStrictRoute;
         _builtinRulesSwitch.IsOn = s.UseBuiltinRules;
-        _logLevelCombo.SelectedItem = _logLevelCombo.Items.Contains(s.LogLevel) ? s.LogLevel : "info";
+        _logLevelCombo.SelectedIndex = Math.Max(0, Array.FindIndex(LogLevelOptions, l => l.Key == AppConstants.NormalizeLogLevel(s.LogLevel)));
 
         _smartModeCombo.SelectedIndex = s.SmartMode switch { "latency" => 1, "stable" => 2, _ => 0 };
         if (_testUrlBox.FocusState == FocusState.Unfocused)
@@ -953,6 +1046,7 @@ public sealed partial class SettingsView : Page, IShellPage
         if (_dnsLocalBox.FocusState == FocusState.Unfocused)
             _dnsLocalBox.Text = s.DnsLocal;
         _dnsStrategyCombo.SelectedIndex = Math.Max(0, Array.FindIndex(DnsStrategies, d => d.Key == s.DnsStrategy));
+        _coreTypeCombo.SelectedIndex = Math.Max(0, Array.FindIndex(CoreTypeOptions, c => c.Key == AppConstants.NormalizeCoreType(s.CoreType)));
         _dnsRemoteBox.IsEnabled = s.EnableDnsOverride;
         _dnsLocalBox.IsEnabled = s.EnableDnsOverride;
         _dnsStrategyCombo.IsEnabled = s.EnableDnsOverride;
@@ -971,8 +1065,27 @@ public sealed partial class SettingsView : Page, IShellPage
         string? ver;
         try { ver = await _ctrl.Core.GetCoreVersionAsync(); }
         catch { ver = null; }
+        CoreRuntimeStatus? liveStatus = null;
+        if (_ctrl.Core.IsRunning)
+        {
+            try { liveStatus = await _ctrl.GetRuntimeStatusAsync(); }
+            catch { liveStatus = null; }
+        }
         if (seq != _refreshSeq || !_isActive) return;
-        var isEn = _ctrl.Store.GetSettings().Language == "en";
-        _coreVerText.Text = ver != null ? $"Mihomo v{ver}" : (isEn ? "Not installed" : "未安装");
+        var curSettings = _ctrl.Store.GetSettings();
+        var isEn = curSettings.Language == "en";
+        var isFletch = AppConstants.NormalizeCoreType(curSettings.CoreType) == AppConstants.CoreTypeFletch;
+        var prefix = isFletch ? "Fletch" : "Mihomo";
+        if (ver != null)
+        {
+            var accelSuffix = isFletch && string.Equals(liveStatus?.GeodataBackend, "fgd-mmap", StringComparison.OrdinalIgnoreCase)
+                ? (isEn ? " · Fast Index" : " · 规则加速")
+                : "";
+            _coreVerText.Text = $"{prefix} v{ver}{accelSuffix}";
+        }
+        else
+        {
+            _coreVerText.Text = isEn ? "Not installed" : "未安装";
+        }
     }
 }

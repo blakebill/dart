@@ -8,10 +8,14 @@ public sealed class CoreRuntimeStatus
     public bool SystemProxyOn { get; set; }
     public bool TunOn { get; set; }
     public bool CoreInstalled { get; set; }
+    public string CoreType { get; set; } = AppConstants.CoreTypeFletch;
     public string? CoreVersion { get; set; }
     public string? CoreBinaryPath { get; set; }
     public bool KernelSmart { get; set; }
     public bool KernelSmartMode { get; set; }
+    public string? GeodataBackend { get; set; }
+    public int FgdGeositeCategories { get; set; }
+    public int FgdGeoipCategories { get; set; }
     public string ClashMode { get; set; } = "rule";
     public string? Selected { get; set; }
     public string? ResolvedNode { get; set; }
@@ -24,13 +28,7 @@ public sealed class CoreRuntimeStatus
     public bool IsAdmin { get; set; }
 }
 
-public sealed class TrafficSample
-{
-    public long Up { get; set; }
-    public long Down { get; set; }
-    public long TotalUp { get; set; }
-    public long TotalDown { get; set; }
-}
+public readonly record struct TrafficSample(long Up, long Down, long TotalUp = 0, long TotalDown = 0);
 
 public sealed class LogEntry
 {
@@ -97,6 +95,8 @@ public sealed class ClashDelayResponse
 public sealed class ClashConfigsResponse
 {
     public string? Mode { get; set; }
+    [JsonPropertyName("log-level")]
+    public string? LogLevel { get; set; }
     public ClashTunState? Tun { get; set; }
 }
 
@@ -120,6 +120,102 @@ public sealed class ClashRulesResponse
 public sealed class ClashVersionResponse
 {
     public string? Version { get; set; }
+}
+
+public sealed class FletchLogEnvelope
+{
+    public long Ts { get; set; }
+    public string? Level { get; set; }
+    public string? Component { get; set; }
+    public string? Event { get; set; }
+    public string? Msg { get; set; }
+}
+
+public sealed class FletchInfoResponse
+{
+    public string? Engine { get; set; }
+    public string? Version { get; set; }
+    public bool Smart { get; set; }
+    public List<string>? SmartModes { get; set; }
+    public bool Tun { get; set; }
+    public bool TunActive { get; set; }
+    public bool Mrs { get; set; }
+    public bool Fgd { get; set; }
+    public string? GeodataBackend { get; set; }
+    public int FgdGeositeCategories { get; set; }
+    public int FgdGeoipCategories { get; set; }
+}
+
+public sealed class DnsRecordItem
+{
+    public long Id { get; set; }
+    public string Time { get; set; } = "";
+    public string Domain { get; set; } = "";
+    public string Qtype { get; set; } = "";
+    public string Source { get; set; } = "";
+    public List<string> Answers { get; set; } = [];
+    public string Upstream { get; set; } = "";
+    public long LatencyMs { get; set; }
+    public bool Cached { get; set; }
+}
+
+public sealed class DnsRecordsSnapshot
+{
+    [JsonIgnore]
+    public bool Supported { get; set; } = true;
+    public bool FakeIpEnabled { get; set; }
+    public int CacheCount { get; set; }
+    public int FakeIpCount { get; set; }
+    public long TotalQueries { get; set; }
+    public long CacheHits { get; set; }
+    public long FakeIpHits { get; set; }
+    public long ErrorCount { get; set; }
+    public List<DnsRecordItem> Records { get; set; } = [];
+}
+
+public sealed class FletchGeodataCompileResult
+{
+    [JsonPropertyName("output_path")]
+    public string OutputPath { get; set; } = "";
+
+    [JsonPropertyName("file_size")]
+    public long FileSize { get; set; }
+
+    [JsonPropertyName("geosite_categories")]
+    public int GeositeCategories { get; set; }
+
+    [JsonPropertyName("geoip_categories")]
+    public int GeoipCategories { get; set; }
+
+    [JsonPropertyName("total_domain_rules")]
+    public long TotalDomainRules { get; set; }
+
+    [JsonPropertyName("total_ip_ranges")]
+    public long TotalIpRanges { get; set; }
+
+    [JsonPropertyName("compile_ms")]
+    public long CompileMs { get; set; }
+}
+
+public sealed class FletchGeodataInspectResult
+{
+    [JsonPropertyName("file_size")]
+    public long FileSize { get; set; }
+
+    [JsonPropertyName("is_mmap")]
+    public bool IsMmap { get; set; }
+
+    [JsonPropertyName("crc32_ok")]
+    public bool Crc32Ok { get; set; }
+
+    [JsonPropertyName("build_unix_sec")]
+    public long BuildUnixSec { get; set; }
+
+    [JsonPropertyName("geosite_categories")]
+    public int GeositeCategories { get; set; }
+
+    [JsonPropertyName("geoip_categories")]
+    public int GeoipCategories { get; set; }
 }
 
 public sealed class DialFeedbackEvent
@@ -172,6 +268,8 @@ public sealed class GeoDataFileInfo
     public long Size { get; set; }
     public long? UpdatedAt { get; set; }
     public string Status { get; set; } = "missing";
+    public int GeositeCategories { get; set; }
+    public int GeoipCategories { get; set; }
 }
 
 public sealed class UwpAppItem
@@ -256,7 +354,7 @@ public sealed class NetworkDiagCheck
 public sealed class NetworkDiagResult
 {
     public string GeneratedAt { get; set; } = "";
-    public string CoreType { get; set; } = "mihomo";
+    public string CoreType { get; set; } = AppConstants.CoreTypeFletch;
     public List<NetworkDiagCheck> Checks { get; set; } = [];
     public int PassCount { get; set; }
     public int WarnCount { get; set; }
@@ -266,6 +364,7 @@ public sealed class NetworkDiagResult
 
 public sealed class ConfigCheckResult
 {
+    public string CoreType { get; set; } = AppConstants.CoreTypeFletch;
     public string SourceName { get; set; } = "";
     public string SourceFormat { get; set; } = "";
     public int SourceNodes { get; set; }
@@ -279,6 +378,8 @@ public sealed class ConfigCheckResult
     public int? ErrorColumn { get; set; }
     public int GeneratedNodes { get; set; }
     public int DroppedNodes { get; set; }
+    public int IncompatibleNodes { get; set; }
+    public List<string> IncompatibleReasons { get; set; } = [];
     public int GeneratedRules { get; set; }
     public bool TunEnabled { get; set; }
     public string DnsMode { get; set; } = "";

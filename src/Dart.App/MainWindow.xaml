@@ -26,6 +26,7 @@
             <KeyboardAccelerator Key="Number5" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
             <KeyboardAccelerator Key="Number6" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
             <KeyboardAccelerator Key="Number7" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
+            <KeyboardAccelerator Key="Number8" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
         </Grid.KeyboardAccelerators>
 
         <Grid.RowDefinitions>
@@ -37,7 +38,7 @@
         <TitleBar x:Name="AppTitleBar"
                   Grid.Row="0"
                   Title="Dart Network Control"
-                  Subtitle="v1.1.0"
+                  Subtitle="v1.2.0"
                   IsBackButtonVisible="True"
                   IsBackButtonEnabled="False"
                   BackRequested="OnTitleBarBackRequested"
@@ -103,12 +104,17 @@
                                    Visibility="Collapsed" />
                     </NavigationViewItem.InfoBadge>
                 </NavigationViewItem>
-                <NavigationViewItem x:Name="NavLogs" Tag="logs" AccessKey="6" AutomationProperties.AcceleratorKey="Ctrl+6">
+                <NavigationViewItem x:Name="NavDns" Tag="dns" AccessKey="6" AutomationProperties.AcceleratorKey="Ctrl+6">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE968;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavLogs" Tag="logs" AccessKey="7" AutomationProperties.AcceleratorKey="Ctrl+7">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE9D5;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem x:Name="NavTools" Tag="tools" AccessKey="7" AutomationProperties.AcceleratorKey="Ctrl+7">
+                <NavigationViewItem x:Name="NavTools" Tag="tools" AccessKey="8" AutomationProperties.AcceleratorKey="Ctrl+8">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE90F;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" />
                     </NavigationViewItem.Icon>

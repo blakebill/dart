@@ -518,6 +518,7 @@ public sealed partial class ProfilesView : Page, IShellPage
                 enableBtn.Click += async (_, _) =>
                 {
                     try { await _ctrl.ActivateSubscriptionAsync(subId); Refresh(); }
+                    catch (OperationSupersededException) { }
                     catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
                 };
                 actions.Children.Add(enableBtn);
@@ -576,6 +577,7 @@ public sealed partial class ProfilesView : Page, IShellPage
                     _ctrl.RaiseStateChanged();
                     Refresh();
                 }
+                catch (OperationSupersededException) { }
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             };
             menu.Items.Add(mDel);

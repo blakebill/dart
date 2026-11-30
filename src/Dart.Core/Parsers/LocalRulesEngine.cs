@@ -1,11 +1,10 @@
 using System.Globalization;
-using System.Text.RegularExpressions;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 
 namespace Dart.Core.Parsers;
 
-public static partial class LocalRulesEngine
+public static class LocalRulesEngine
 {
     public const int MaxRuleLines = 10_000;
     public const int MaxRuleTextBytes = 1024 * 1024;
@@ -36,12 +35,6 @@ public static partial class LocalRulesEngine
         "GEOIP", "IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "IP-ASN", "RULE-SET"
     };
 
-    [GeneratedRegex(@"^\d{1,10}$")]
-    private static partial Regex AsnDigitsRegex();
-
-    [GeneratedRegex(@"/\d{1,3}$")]
-    private static partial Regex CidrSuffixRegex();
-
     public static string NormalizeTarget(string? target)
     {
         var t = (target ?? "proxy").Trim().ToLowerInvariant();
@@ -53,7 +46,7 @@ public static partial class LocalRulesEngine
         };
     }
 
-    public static string ToMihomoRuleTarget(string? target) =>
+    public static string ToCoreRuleTarget(string? target) =>
         NormalizeTarget(target) switch
         {
             "direct" => "DIRECT",
@@ -95,16 +88,21 @@ public static partial class LocalRulesEngine
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var rawVal in input.Values ?? [])
         {
-            foreach (var token in (rawVal ?? "").Split(['\r', '\n', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            if (string.IsNullOrEmpty(rawVal)) continue;
+            var span = rawVal.AsSpan();
+            foreach (var range in span.SplitAny("\r\n,"))
             {
-                if (token.Length > 1024 || token.Contains('\0'))
+                var token = span[range].Trim();
+                if (token.IsEmpty) continue;
+                if (token.Length > 1024 || token.IndexOf('\0') >= 0)
                     throw new ArgumentException("Rule value is invalid or exceeds 1024 characters.");
                 if (matchKey == "ip_asn" && !IsValidAsn(token))
-                    throw new ArgumentException($"Invalid IP-ASN number: {token}");
+                    throw new ArgumentException($"Invalid IP-ASN number: {token.ToString()}");
                 if (matchKey == "ip_cidr" && !TryParseCidr(token, out _))
-                    throw new ArgumentException($"Invalid IP-CIDR (expected address/prefix): {token}");
-                if (seen.Add(token))
-                    values.Add(token);
+                    throw new ArgumentException($"Invalid IP-CIDR (expected address/prefix): {token.ToString()}");
+                var str = token.ToString();
+                if (seen.Add(str))
+                    values.Add(str);
             }
         }
 
@@ -134,18 +132,18 @@ public static partial class LocalRulesEngine
         var normalized = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
 
-        foreach (var rawLine in text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        foreach (var rawLine in text.AsSpan().EnumerateLines())
         {
             var line = rawLine.Trim();
-            if (string.IsNullOrEmpty(line) || line.StartsWith('#') || line.StartsWith(';') || line.StartsWith("//", StringComparison.Ordinal))
+            if (line.IsEmpty || line[0] == '#' || line[0] == ';' || line.StartsWith("//", StringComparison.Ordinal))
                 continue;
             if (line.StartsWith("- ", StringComparison.Ordinal) || line.StartsWith("+ ", StringComparison.Ordinal))
                 line = line[2..].Trim();
             if (line.Length > 1024)
                 throw new ArgumentException("Rule line exceeds 1024 characters.");
 
-            if (!MihomoConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var rawTarget, out var rawExtras))
-                throw new ArgumentException($"Malformed rule line: {line}");
+            if (!CoreConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var rawTarget, out var rawExtras))
+                throw new ArgumentException($"Malformed rule line: {line.ToString()}");
             if (!SupportedTextRuleTypes.Contains(type))
                 throw new ArgumentException($"Unsupported rule type: {type}");
 
@@ -168,23 +166,24 @@ public static partial class LocalRulesEngine
             }
 
             if (string.IsNullOrEmpty(payload))
-                throw new ArgumentException($"Malformed rule line: {line}");
+                throw new ArgumentException($"Malformed rule line: {line.ToString()}");
 
-            if (type is "IP-ASN" or "SRC-IP-ASN" && !IsValidAsn(payload))
+            if (type is "IP-ASN" or "SRC-IP-ASN" && !IsValidAsn(payload.AsSpan()))
                 throw new ArgumentException($"Invalid ASN number in rule: {payload}");
 
             var targetToken = NormalizeRuleTokenTarget(rawTarget);
-            var extras = new List<string>();
+            List<string>? extras = null;
             foreach (var rawOpt in rawExtras)
             {
                 if (string.IsNullOrEmpty(rawOpt)) continue;
                 var opt = rawOpt.ToLowerInvariant();
                 if (opt is not ("no-resolve" or "src") || !ParamAllowedTypes.Contains(type))
                     throw new ArgumentException($"Unsupported option '{rawOpt}' on {type} rule.");
+                extras ??= new List<string>(2);
                 extras.Add(opt);
             }
 
-            var assembled = extras.Count > 0
+            var assembled = extras is { Count: > 0 }
                 ? $"{type},{payload},{targetToken},{string.Join(',', extras)}"
                 : $"{type},{payload},{targetToken}";
             if (seen.Add(assembled))
@@ -197,7 +196,7 @@ public static partial class LocalRulesEngine
         return normalized;
     }
 
-    public static List<string> BuildMihomoLines(IEnumerable<LocalRuleRecord> localRules)
+    public static List<string> BuildRuleLines(IEnumerable<LocalRuleRecord> localRules)
     {
         var output = new List<string>();
         foreach (var rule in localRules)
@@ -207,7 +206,7 @@ public static partial class LocalRulesEngine
             {
                 foreach (var line in rule.Rules)
                 {
-                    if (!MihomoConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var rawTgt, out var extras))
+                    if (!CoreConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var rawTgt, out var extras))
                         continue;
                     var tgt = rawTgt.Equals("PROXY", StringComparison.OrdinalIgnoreCase) ? AppConstants.ProxyGroup : rawTgt;
                     if (type == "MATCH")
@@ -224,7 +223,7 @@ public static partial class LocalRulesEngine
             }
             else if (StructuredMatchTypes.TryGetValue(rule.MatchType, out var clashType))
             {
-                var target = ToMihomoRuleTarget(rule.Target);
+                var target = ToCoreRuleTarget(rule.Target);
                 foreach (var val in rule.Values)
                 {
                     if (rule.MatchType == "ip_cidr")
@@ -248,7 +247,7 @@ public static partial class LocalRulesEngine
 
     public static List<string> RuleListToClashRules(string rawText, string target)
     {
-        var mihomoTarget = ToMihomoRuleTarget(target);
+        var ruleTarget = ToCoreRuleTarget(target);
         var domain = new List<string>();
         var suffix = new List<string>();
         var wildcard = new List<string>();
@@ -256,12 +255,14 @@ public static partial class LocalRulesEngine
         var cidr = new List<(string Val, bool IsV6, bool NoResolve)>();
         var proc = new List<string>();
 
-        foreach (var rawLine in (rawText ?? "").Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        Span<char> kindBuf = stackalloc char[32];
+
+        foreach (var rawLine in (rawText ?? "").AsSpan().EnumerateLines())
         {
             var line = rawLine.Trim();
-            if (string.IsNullOrEmpty(line) ||
-                line.StartsWith('#') ||
-                line.StartsWith(';') ||
+            if (line.IsEmpty ||
+                line[0] == '#' ||
+                line[0] == ';' ||
                 line.StartsWith("//", StringComparison.Ordinal) ||
                 line.StartsWith("payload:", StringComparison.OrdinalIgnoreCase) ||
                 line.StartsWith("behavior:", StringComparison.OrdinalIgnoreCase) ||
@@ -270,59 +271,112 @@ public static partial class LocalRulesEngine
                 continue;
             }
 
-            if (line.StartsWith('-'))
+            if (line[0] == '-')
                 line = line[1..].TrimStart();
             var commentIdx = line.IndexOf(" #", StringComparison.Ordinal);
             if (commentIdx >= 0)
                 line = line[..commentIdx].Trim();
-            line = line.Trim('\'', '"').Trim();
-            if (string.IsNullOrEmpty(line)) continue;
+            line = line.Trim("'\"").Trim();
+            if (line.IsEmpty) continue;
 
-            if (line.Contains(','))
+            var firstComma = line.IndexOf(',');
+            if (firstComma >= 0)
             {
-                var parts = line.Split(',').Select(p => p.Trim()).ToArray();
-                if (parts.Length < 2 || string.IsNullOrEmpty(parts[1])) continue;
-                var kind = parts[0].Replace(" ", "", StringComparison.Ordinal).ToUpperInvariant();
-                var val = parts[1];
-                var noResolve = parts.Skip(2).Any(p => p.Equals("no-resolve", StringComparison.OrdinalIgnoreCase));
-                switch (kind)
+                var kindRaw = line[..firstComma].Trim();
+                var afterFirst = line[(firstComma + 1)..];
+                var secondComma = afterFirst.IndexOf(',');
+                var valSpan = (secondComma >= 0 ? afterFirst[..secondComma] : afterFirst).Trim();
+                if (valSpan.IsEmpty) continue;
+
+                var noResolve = false;
+                if (secondComma >= 0)
                 {
-                    case "DOMAIN" or "HOST": domain.Add(val); break;
-                    case "DOMAIN-SUFFIX" or "HOST-SUFFIX": suffix.Add(val); break;
-                    case "DOMAIN-WILDCARD": wildcard.Add(val); break;
-                    case "DOMAIN-KEYWORD" or "HOST-KEYWORD": keyword.Add(val); break;
-                    case "IP-CIDR" or "IP-CIDR6" or "IP6-CIDR":
-                        if (TryParseCidr(val, out var isV6))
-                            cidr.Add((val, isV6, noResolve));
-                        break;
-                    case "PROCESS-NAME": proc.Add(val); break;
+                    var extrasSpan = afterFirst[(secondComma + 1)..];
+                    foreach (var r in extrasSpan.Split(','))
+                    {
+                        if (extrasSpan[r].Trim().Equals("no-resolve", StringComparison.OrdinalIgnoreCase))
+                        {
+                            noResolve = true;
+                            break;
+                        }
+                    }
+                }
+
+                // Strip embedded spaces in kind without heap allocation for typical rule tokens
+                var kindSpan = StripSpaces(kindRaw, kindBuf);
+
+                if (kindSpan.Equals("DOMAIN", StringComparison.OrdinalIgnoreCase) ||
+                    kindSpan.Equals("HOST", StringComparison.OrdinalIgnoreCase))
+                {
+                    domain.Add(valSpan.ToString());
+                }
+                else if (kindSpan.Equals("DOMAIN-SUFFIX", StringComparison.OrdinalIgnoreCase) ||
+                         kindSpan.Equals("HOST-SUFFIX", StringComparison.OrdinalIgnoreCase))
+                {
+                    suffix.Add(valSpan.ToString());
+                }
+                else if (kindSpan.Equals("DOMAIN-WILDCARD", StringComparison.OrdinalIgnoreCase))
+                {
+                    wildcard.Add(valSpan.ToString());
+                }
+                else if (kindSpan.Equals("DOMAIN-KEYWORD", StringComparison.OrdinalIgnoreCase) ||
+                         kindSpan.Equals("HOST-KEYWORD", StringComparison.OrdinalIgnoreCase))
+                {
+                    keyword.Add(valSpan.ToString());
+                }
+                else if (kindSpan.Equals("IP-CIDR", StringComparison.OrdinalIgnoreCase) ||
+                         kindSpan.Equals("IP-CIDR6", StringComparison.OrdinalIgnoreCase) ||
+                         kindSpan.Equals("IP6-CIDR", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (TryParseCidr(valSpan, out var isV6))
+                        cidr.Add((valSpan.ToString(), isV6, noResolve));
+                }
+                else if (kindSpan.Equals("PROCESS-NAME", StringComparison.OrdinalIgnoreCase))
+                {
+                    proc.Add(valSpan.ToString());
                 }
             }
             else
             {
                 // Skip YAML key: value header lines (e.g. "format: yaml") that aren't IPv6 CIDRs
-                if (line.Contains(": ", StringComparison.Ordinal) && !TryParseCidr(line, out _))
+                if (line.IndexOf(": ", StringComparison.Ordinal) >= 0 && !TryParseCidr(line, out _))
                     continue;
-                if (line.StartsWith("+.", StringComparison.Ordinal)) suffix.Add(line[2..]);
-                else if (line.StartsWith('.')) suffix.Add(line[1..]);
-                else if (line.StartsWith("*.", StringComparison.Ordinal) || line.Contains('*')) wildcard.Add(line);
-                else if (TryParseCidr(line, out var isV6)) cidr.Add((line, isV6, false));
-                else if (!line.Contains(' ') && !line.Contains('/')) suffix.Add(line);
+                if (line.StartsWith("+.", StringComparison.Ordinal)) suffix.Add(line[2..].ToString());
+                else if (line[0] == '.') suffix.Add(line[1..].ToString());
+                else if (line.StartsWith("*.", StringComparison.Ordinal) || line.IndexOf('*') >= 0) wildcard.Add(line.ToString());
+                else if (TryParseCidr(line, out var isV6)) cidr.Add((line.ToString(), isV6, false));
+                else if (line.IndexOf(' ') < 0 && line.IndexOf('/') < 0) suffix.Add(line.ToString());
             }
         }
 
         var result = new List<string>(domain.Count + suffix.Count + wildcard.Count + keyword.Count + cidr.Count + proc.Count);
-        foreach (var v in domain) result.Add($"DOMAIN,{v},{mihomoTarget}");
-        foreach (var v in suffix) result.Add($"DOMAIN-SUFFIX,{v},{mihomoTarget}");
-        foreach (var v in wildcard) result.Add($"DOMAIN-WILDCARD,{v},{mihomoTarget}");
-        foreach (var v in keyword) result.Add($"DOMAIN-KEYWORD,{v},{mihomoTarget}");
+        foreach (var v in domain) result.Add($"DOMAIN,{v},{ruleTarget}");
+        foreach (var v in suffix) result.Add($"DOMAIN-SUFFIX,{v},{ruleTarget}");
+        foreach (var v in wildcard) result.Add($"DOMAIN-WILDCARD,{v},{ruleTarget}");
+        foreach (var v in keyword) result.Add($"DOMAIN-KEYWORD,{v},{ruleTarget}");
         foreach (var (v, isV6, noRes) in cidr)
-            result.Add(noRes ? $"{(isV6 ? "IP-CIDR6" : "IP-CIDR")},{v},{mihomoTarget},no-resolve" : $"{(isV6 ? "IP-CIDR6" : "IP-CIDR")},{v},{mihomoTarget}");
-        foreach (var v in proc) result.Add($"PROCESS-NAME,{v},{mihomoTarget}");
+            result.Add(noRes ? $"{(isV6 ? "IP-CIDR6" : "IP-CIDR")},{v},{ruleTarget},no-resolve" : $"{(isV6 ? "IP-CIDR6" : "IP-CIDR")},{v},{ruleTarget}");
+        foreach (var v in proc) result.Add($"PROCESS-NAME,{v},{ruleTarget}");
         return result;
     }
 
-    private static bool TryParseCidr(string raw, out bool isV6)
+    private static ReadOnlySpan<char> StripSpaces(ReadOnlySpan<char> source, Span<char> scratch)
+    {
+        if (source.IndexOf(' ') < 0)
+            return source;
+        if (source.Length <= scratch.Length)
+        {
+            var len = 0;
+            foreach (var ch in source)
+            {
+                if (ch != ' ') scratch[len++] = ch;
+            }
+            return scratch[..len];
+        }
+        return source.ToString().Replace(" ", "", StringComparison.Ordinal);
+    }
+
+    private static bool TryParseCidr(ReadOnlySpan<char> raw, out bool isV6)
     {
         isV6 = false;
         var slash = raw.IndexOf('/');
@@ -347,8 +401,13 @@ public static partial class LocalRulesEngine
         throw new ArgumentException($"Unsupported rule target '{rawTarget}'. Use PROXY, DIRECT, or REJECT.");
     }
 
-    private static bool IsValidAsn(string s) =>
-        AsnDigitsRegex().IsMatch(s) &&
-        uint.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out var n) &&
-        n >= 1;
+    private static bool IsValidAsn(ReadOnlySpan<char> s)
+    {
+        if (s.Length is < 1 or > 10) return false;
+        foreach (var ch in s)
+        {
+            if (!char.IsAsciiDigit(ch)) return false;
+        }
+        return uint.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n >= 1;
+    }
 }

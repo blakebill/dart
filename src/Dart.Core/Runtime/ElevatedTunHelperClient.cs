@@ -27,14 +27,14 @@ internal sealed class ElevatedTunHelperClient : IDisposable
     private StreamWriter? _writer;
     private CancellationTokenSource? _readerCts;
     private volatile TaskCompletionSource<string>? _pendingReply;
-    private volatile int _remoteMihomoPid;
+    private volatile int _remoteCorePid;
 
     public bool IsConnected => _pipe is { IsConnected: true };
-    public int? RemoteMihomoPid
+    public int? RemoteCorePid
     {
         get
         {
-            var pid = _remoteMihomoPid;
+            var pid = _remoteCorePid;
             return pid > 0 ? pid : null;
         }
     }
@@ -42,7 +42,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable
     public event Action<string>? LogLineReceived;
     public event Action<int>? RemoteProcessExited;
 
-    public async Task EnsureConnectedAsync(string runtimeDir, string? mihomoBinPath, string lang, CancellationToken ct)
+    public async Task EnsureConnectedAsync(string runtimeDir, string? coreBinPath, string lang, CancellationToken ct)
     {
         if (IsConnected) return;
 
@@ -61,8 +61,8 @@ internal sealed class ElevatedTunHelperClient : IDisposable
                 throw new InvalidOperationException("Cannot resolve current Windows user SID.");
 
             // 1. Fast path: DartTunService is already installed in the protected directory with matching
-            //    Dart.exe & mihomo.exe hashes for this user SID -> ZERO UAC!
-            var needsInstall = !ElevatedTunHelperServer.IsServiceInstalledAndMatching(exePath, mihomoBinPath, ownerSid, out _);
+            //    Dart.exe & core binary hashes for this user SID -> ZERO UAC!
+            var needsInstall = !ElevatedTunHelperServer.IsServiceInstalledAndMatching(exePath, coreBinPath, ownerSid, out _);
             if (!needsInstall)
             {
                 if (!ElevatedTunHelperServer.TryStartInstalledServiceWithoutElevation(out _))
@@ -75,11 +75,11 @@ internal sealed class ElevatedTunHelperClient : IDisposable
             {
                 if (AdminService.IsAdministrator())
                 {
-                    await Task.Run(() => ElevatedTunHelperServer.InstallAndStartService(ownerSid, mihomoBinPath), ct).ConfigureAwait(false);
+                    await Task.Run(() => ElevatedTunHelperServer.InstallAndStartService(ownerSid, coreBinPath), ct).ConfigureAwait(false);
                 }
                 else
                 {
-                    await InstallServiceViaUacAsync(exePath, mihomoBinPath, ownerSid, lang, ct).ConfigureAwait(false);
+                    await InstallServiceViaUacAsync(exePath, coreBinPath, ownerSid, lang, ct).ConfigureAwait(false);
                 }
             }
 
@@ -136,17 +136,17 @@ internal sealed class ElevatedTunHelperClient : IDisposable
         }
     }
 
-    private static async Task InstallServiceViaUacAsync(string exePath, string? mihomoBinPath, string ownerSid, string lang, CancellationToken ct)
+    private static async Task InstallServiceViaUacAsync(string exePath, string? coreBinPath, string ownerSid, string lang, CancellationToken ct)
     {
         var errFile = Path.Combine(Path.GetTempPath(), $"dart-tun-svc-{Guid.NewGuid():N}.err");
-        var mihomoArg = !string.IsNullOrWhiteSpace(mihomoBinPath) ? $" --mihomo-bin \"{mihomoBinPath}\"" : "";
+        var coreArg = !string.IsNullOrWhiteSpace(coreBinPath) ? $" --core-bin \"{coreBinPath}\"" : "";
         Process? proc;
         try
         {
             var psi = new ProcessStartInfo
             {
                 FileName = exePath,
-                Arguments = $"{ElevatedTunHelperServer.InstallServiceSwitchArg} --owner-sid \"{ownerSid}\"{mihomoArg} --error-file \"{errFile}\"",
+                Arguments = $"{ElevatedTunHelperServer.InstallServiceSwitchArg} --owner-sid \"{ownerSid}\"{coreArg} --error-file \"{errFile}\"",
                 Verb = "runas",
                 UseShellExecute = true,
                 WindowStyle = ProcessWindowStyle.Hidden
@@ -199,23 +199,23 @@ internal sealed class ElevatedTunHelperClient : IDisposable
         }
     }
 
-    public async Task<int> StartMihomoAsync(TunHelperStartRequest request, CancellationToken ct)
+    public async Task<int> StartCoreAsync(TunHelperStartRequest request, CancellationToken ct)
     {
         var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(request, DartJsonContext.Compact.TunHelperStartRequest);
         var reply = await SendCommandAsync("START " + Convert.ToBase64String(jsonBytes), 12_000, ct).ConfigureAwait(false);
         if (reply.StartsWith("STARTED ", StringComparison.Ordinal) &&
             int.TryParse(reply[8..].Trim(), out var pid) && pid > 0)
         {
-            _remoteMihomoPid = pid;
+            _remoteCorePid = pid;
             return pid;
         }
         var msg = reply.StartsWith("ERR ", StringComparison.Ordinal) ? reply[4..] : reply;
-        throw new InvalidOperationException(string.IsNullOrWhiteSpace(msg) ? "Dart TUN service failed to start mihomo." : msg);
+        throw new InvalidOperationException(string.IsNullOrWhiteSpace(msg) ? "Dart TUN service failed to start core." : msg);
     }
 
-    public async Task StopMihomoAsync()
+    public async Task StopCoreAsync()
     {
-        _remoteMihomoPid = 0;
+        _remoteCorePid = 0;
         if (!IsConnected) return;
         try
         {
@@ -229,7 +229,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable
 
     public async Task DisconnectGracefullyAsync()
     {
-        _remoteMihomoPid = 0;
+        _remoteCorePid = 0;
         if (IsConnected)
         {
             try
@@ -243,7 +243,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable
 
     public void ShutdownSync()
     {
-        _remoteMihomoPid = 0;
+        _remoteCorePid = 0;
         var w = _writer;
         if (w != null && IsConnected)
         {
@@ -300,7 +300,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable
                     {
                         var code = 0;
                         int.TryParse(line[7..].Trim(), out code);
-                        _remoteMihomoPid = 0;
+                        _remoteCorePid = 0;
                         RemoteProcessExited?.Invoke(code);
                     }
                     else
@@ -315,10 +315,10 @@ internal sealed class ElevatedTunHelperClient : IDisposable
             {
                 var pending = Interlocked.Exchange(ref _pendingReply, null);
                 pending?.TrySetException(new IOException("Dart TUN service disconnected."));
-                var hadRunningMihomo = Interlocked.Exchange(ref _remoteMihomoPid, 0) > 0;
+                var hadRunningCore = Interlocked.Exchange(ref _remoteCorePid, 0) > 0;
                 if (ReferenceEquals(_pipe, pipe))
                     DisconnectInternal();
-                if (hadRunningMihomo)
+                if (hadRunningCore)
                     RemoteProcessExited?.Invoke(-1);
             }
         }, token);
@@ -326,7 +326,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable
 
     private void DisconnectInternal()
     {
-        _remoteMihomoPid = 0;
+        _remoteCorePid = 0;
         try { _readerCts?.Cancel(); } catch { }
         try { _readerCts?.Dispose(); } catch { }
         _readerCts = null;

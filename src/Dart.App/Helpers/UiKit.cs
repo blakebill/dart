@@ -376,7 +376,7 @@ public static class UiKit
     }
 
     /// <summary>
-    /// Compact Windows 11 SettingsCard row (52px min-height on 4-epx grid, LabeledBy accessibility wiring per PDF p. 7).
+    /// Compact Windows 11 SettingsCard row aligned cleanly with Expander cards (16px horizontal inset, LabeledBy accessibility wiring per PDF p. 7).
     /// </summary>
     public static Border MakeSettingsCard(
         string glyph,
@@ -393,14 +393,14 @@ public static class UiKit
             BorderBrush = LiveCardBorder,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(8),
-            MinHeight = 52,
-            Padding = new Thickness(12, 8, 12, 8),
+            MinHeight = 56,
+            Padding = new Thickness(16, 10, 16, 10),
             Child = inner
         };
     }
 
     /// <summary>
-    /// Official Windows 11 Expander SettingsGroup (PDF pp. 3495-3500: Stretch alignment, no fixed Height).
+    /// Official Windows 11 Expander SettingsGroup (PDF pp. 3495-3500: Stretch alignment, unified padding with SettingsCards).
     /// </summary>
     public static Expander MakeSettingsExpander(
         string glyph,
@@ -413,7 +413,8 @@ public static class UiKit
         bool isExpanded = false)
     {
         var headerGrid = BuildSettingsHeaderGrid(glyph, title, description, headerRightControl, out titleBlock, out descBlock);
-        headerGrid.Padding = new Thickness(0, 4, 4, 4);
+        headerGrid.MinHeight = 54;
+        headerGrid.Padding = new Thickness(0, 10, 0, 10);
 
         var expander = new Expander
         {
@@ -421,6 +422,7 @@ public static class UiKit
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             ExpandDirection = ExpandDirection.Down,
             IsExpanded = isExpanded,
+            Padding = new Thickness(16, 10, 16, 10),
             CornerRadius = new CornerRadius(8),
             Header = headerGrid,
             Content = expandedContent
@@ -442,6 +444,17 @@ public static class UiKit
             ts.OnContent = null;
             ts.OffContent = null;
             ts.MinWidth = 0;
+            // Cancel ToggleSwitch's empty 12px On/OffContent spacer column and match 32px control height (6+20+6)
+            ts.Margin = new Thickness(0, 0, -12, 0);
+            ts.Resources["ToggleSwitchPreContentMargin"] = 6.0;
+            ts.Resources["ToggleSwitchPostContentMargin"] = 6.0;
+        }
+        else if (rightControl is ComboBox cb)
+        {
+            // Normalize WinUI 3's asymmetric default ComboBoxPadding (12,5,0,7) so CJK text sits vertically centered
+            cb.FontSize = 13;
+            cb.Padding = new Thickness(11, 5, 8, 5);
+            cb.VerticalContentAlignment = VerticalAlignment.Center;
         }
 
         var grid = new Grid { ColumnSpacing = 12 };
@@ -449,7 +462,7 @@ public static class UiKit
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 140 });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var icon = FluentIcon(glyph, 16);
+        var icon = FluentIcon(glyph, 15);
         icon.Foreground = LivePrimaryText;
         icon.VerticalAlignment = VerticalAlignment.Center;
         icon.Margin = new Thickness(2, 0, 0, 0);
@@ -460,7 +473,7 @@ public static class UiKit
         titleBlock = new TextBlock
         {
             Text = title,
-            FontSize = 13.5,
+            FontSize = 13,
             Foreground = LivePrimaryText,
             TextWrapping = TextWrapping.Wrap
         };

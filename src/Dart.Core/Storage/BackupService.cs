@@ -64,7 +64,7 @@ public sealed class BackupService
             Providers = doc.Data.Subscriptions.Sum(s => s.ClashProxyProviders.Count),
             RemoteRules = doc.Data.CustomRuleSets.Count,
             LocalRules = doc.Data.LocalRules.Count,
-            CoreType = "mihomo"
+            CoreType = AppConstants.NormalizeCoreType(doc.Data.Settings?.CoreType)
         };
     }
 
@@ -179,7 +179,7 @@ public sealed class BackupService
             LocalRulesEngine.ValidateAndNormalize(lr);
 
         data.Settings ??= new AppSettings();
-        data.Settings.CoreType = "mihomo";
+        data.Settings.CoreType = AppConstants.NormalizeCoreType(data.Settings.CoreType);
         AppStore.ValidateSettingsCandidate(data.Settings);
 
         return (doc, digest);

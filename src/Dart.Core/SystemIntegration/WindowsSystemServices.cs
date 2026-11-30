@@ -859,11 +859,12 @@ public sealed partial class UwpLoopbackService
                 out pContainers);
 
             if (res != 0 || pContainers == 0 || count == 0) return;
-            var stride = Marshal.SizeOf<Win32Native.INET_FIREWALL_APP_CONTAINER>();
+            var stride = System.Runtime.CompilerServices.Unsafe.SizeOf<Win32Native.INET_FIREWALL_APP_CONTAINER>();
 
             for (var i = 0; i < count; i++)
             {
-                var ac = Marshal.PtrToStructure<Win32Native.INET_FIREWALL_APP_CONTAINER>(pContainers + i * stride);
+                Win32Native.INET_FIREWALL_APP_CONTAINER ac;
+                unsafe { ac = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<Win32Native.INET_FIREWALL_APP_CONTAINER>((void*)(pContainers + i * stride)); }
                 if (ac.appContainerSid == 0) continue;
                 string sid;
                 try { sid = new SecurityIdentifier(ac.appContainerSid).Value; }

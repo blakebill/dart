@@ -1,5 +1,6 @@
 using Dart.App.Dialogs;
 using Dart.App.Helpers;
+using Dart.Core.Converter;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
@@ -52,6 +53,8 @@ public sealed partial class NodesView : Page, IShellPage
     private readonly StackPanel _nodesPane = new() { Spacing = 8 };
     private readonly Grid _strategyGrid = new() { ColumnSpacing = 8, RowSpacing = 8 };
     private readonly List<Button> _strategyButtons = [];
+    private readonly InfoBar _coreCompatBar = new() { Severity = InfoBarSeverity.Warning, IsClosable = false, Visibility = Visibility.Collapsed };
+    private readonly Button _switchToMihomoBtn = new() { CornerRadius = new CornerRadius(6) };
 
     private Border _regionBarCard = null!;
     private readonly ScrollViewer _regionScroll = new()
@@ -256,6 +259,7 @@ public sealed partial class NodesView : Page, IShellPage
                 if (_isActive)
                     await RefreshAsync();
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             finally
             {
@@ -310,7 +314,32 @@ public sealed partial class NodesView : Page, IShellPage
         _nodesRepeater.ElementPrepared += OnRepeaterElementPrepared;
         _nodesRepeater.ElementClearing += OnRepeaterElementClearing;
 
+        _switchToMihomoBtn.Click += async (_, _) =>
+        {
+            _switchToMihomoBtn.IsEnabled = false;
+            try
+            {
+                if (_ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null)
+                {
+                    await AppDialogs.ShowCoreManageDialogAsync(XamlRoot, _ctrl);
+                }
+                else
+                {
+                    await _ctrl.SwitchCoreTypeAsync(AppConstants.CoreTypeMihomo);
+                    var isEnNow = _ctrl.Store.GetSettings().Language == "en";
+                    _ctrl.RaiseToast(isEnNow ? "Switched back to Mihomo core." : "已切回 Mihomo 内核。", false);
+                }
+                if (_isActive)
+                    await RefreshAsync();
+            }
+            catch (OperationSupersededException) { }
+            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+            finally { _switchToMihomoBtn.IsEnabled = true; }
+        };
+        _coreCompatBar.ActionButton = _switchToMihomoBtn;
+
         _nodesPane.Children.Add(_strategyGrid);
+        _nodesPane.Children.Add(_coreCompatBar);
         _nodesPane.Children.Add(_regionBarCard);
         _nodesPane.Children.Add(_emptyStateHost);
         _nodesPane.Children.Add(_nodesRepeater);
@@ -348,6 +377,7 @@ public sealed partial class NodesView : Page, IShellPage
             var initialStatus = new CoreRuntimeStatus
             {
                 Running = _ctrl.Core.IsRunning,
+                CoreType = AppConstants.NormalizeCoreType(settings.CoreType),
                 ClashMode = settings.ClashMode,
                 Selected = _ctrl.Store.SelectedNode,
                 ActiveProfileId = activeSub?.Id,
@@ -418,12 +448,18 @@ public sealed partial class NodesView : Page, IShellPage
         {
             // Per PDF p. 3592: Show single-line "No results" item when no suggestions match
             var isEn = _ctrl.Store.GetSettings().Language == "en";
-            _searchBox.ItemsSource = new[] { isEn ? NoResultsEn : NoResultsZh };
+            _searchBox.ItemsSource = AotItemsVector.FromStrings([isEn ? NoResultsEn : NoResultsZh]);
         }
         else
         {
-            _searchBox.ItemsSource = matches;
+            _searchBox.ItemsSource = AotItemsVector.FromStrings(matches);
         }
+    }
+
+    internal void TriggerSearchSuggestionsForTest(string query)
+    {
+        EnsureBuilt();
+        UpdateSearchSuggestions(query);
     }
 
     private void OnNodesSizeChanged(object sender, SizeChangedEventArgs e)
@@ -497,6 +533,7 @@ public sealed partial class NodesView : Page, IShellPage
         var themeKey = $"{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
         var sb = new System.Text.StringBuilder(256);
         sb.Append(_lastLang).Append('|').Append(themeKey).Append('|').Append(_isCompactWidth).Append('|')
+          .Append(_lastStatus.CoreType).Append('|')
           .Append(_lastStatus.Selected).Append('|').Append(_lastStatus.AutoNow).Append('|')
           .Append(_lastStatus.SmartNow).Append('|').Append(_lastStatus.FallbackNow).Append('|')
           .Append(_lastStatus.NodeOverride?.Name).Append('|')
@@ -526,7 +563,7 @@ public sealed partial class NodesView : Page, IShellPage
                 pairs.Add(new NodePairRow(_lastFilteredNodes[i], i + 1 < _lastFilteredNodes.Count ? _lastFilteredNodes[i + 1] : null, SingleColumn: false));
         }
         _currentPairs = pairs;
-        _nodesRepeater.ItemsSource = pairs;
+        _nodesRepeater.ItemsSource = AotItemsVector.FromCount(pairs.Count);
     }
 
     public void SetSubTab(string subTab)
@@ -579,10 +616,31 @@ public sealed partial class NodesView : Page, IShellPage
 
         var sub = _ctrl.Store.GetSubscriptionMetadata(_ctrl.Store.ActiveSubId);
         var provCount = sub?.ProviderCount ?? 0;
+        var activeCoreType = AppConstants.NormalizeCoreType(settings.CoreType);
+        var (incompatCount, incompatReasons) = CoreConfigBuilder.InspectCoreCompatibility(allNodes, activeCoreType);
+        if (activeCoreType == AppConstants.CoreTypeFletch && incompatCount > 0)
+        {
+            var reasonSummary = CoreConfigBuilder.FormatCompatibilityReasonSummary(incompatReasons, isEn);
+            _coreCompatBar.Title = isEn ? "Fletch Compatibility Notice" : "Fletch 内核兼容性提示";
+            _coreCompatBar.Message = isEn
+                ? $"Skipped {incompatCount} unsupported node(s) ({reasonSummary}) on Fletch. Switch back to Mihomo if you need them."
+                : $"当前订阅中有 {incompatCount} 个节点暂不被 Fletch 支持（{reasonSummary}），下发配置与 Smart 选路时已自动跳过。";
+            _switchToMihomoBtn.Content = isEn ? "Switch to Mihomo" : "切回 Mihomo 内核";
+            _coreCompatBar.IsOpen = true;
+            _coreCompatBar.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _coreCompatBar.IsOpen = false;
+            _coreCompatBar.Visibility = Visibility.Collapsed;
+        }
+
         _countBadgeHost.Child = UiKit.MakeBadge(
             provCount > 0
                 ? (isEn ? $"{allNodes.Count} nodes · {provCount} providers" : $"{allNodes.Count} 节点 · {provCount} 代理集")
-                : (isEn ? $"{allNodes.Count} nodes" : $"{allNodes.Count} 节点"),
+                : (incompatCount > 0
+                    ? (isEn ? $"{allNodes.Count - incompatCount} / {allNodes.Count} nodes" : $"可用 {allNodes.Count - incompatCount} / {allNodes.Count} 节点")
+                    : (isEn ? $"{allNodes.Count} nodes" : $"{allNodes.Count} 节点")),
             "accent");
         _countBadgeHost.HorizontalAlignment = HorizontalAlignment.Left;
 
@@ -685,6 +743,7 @@ public sealed partial class NodesView : Page, IShellPage
                 stratBtn.Click += async (_, _) =>
                 {
                     try { await _ctrl.SelectNodeAsync(targetGroup); await RefreshAsync(); }
+                    catch (OperationSupersededException) { }
                     catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
                 };
                 _strategyButtons.Add(stratBtn);
@@ -700,7 +759,7 @@ public sealed partial class NodesView : Page, IShellPage
             _lastPairsRenderKey = "";
             _lastRegionBarKey = "";
             _regionBarCard.Visibility = Visibility.Collapsed;
-            _nodesRepeater.ItemsSource = Array.Empty<NodePairRow>();
+            _nodesRepeater.ItemsSource = null;
             _nodesRepeater.Visibility = Visibility.Collapsed;
             var emptyBtn = new Button
             {
@@ -931,6 +990,7 @@ public sealed partial class NodesView : Page, IShellPage
                     {
                         currentValue = picked;
                         try { await _ctrl.SetPolicyGroupOutboundAsync(groupName, picked); }
+                        catch (OperationSupersededException) { }
                         catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
                     }
                 };
@@ -1135,6 +1195,7 @@ public sealed partial class NodesView : Page, IShellPage
                 var nodeName = _boundNodeName;
                 if (string.IsNullOrEmpty(nodeName)) return;
                 try { await _ctrl.SelectNodeAsync(nodeName); await _refreshCallback(); }
+                catch (OperationSupersededException) { }
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             };
 
@@ -1166,6 +1227,7 @@ public sealed partial class NodesView : Page, IShellPage
                 var target = _ctxSnapshotNode;
                 if (string.IsNullOrEmpty(target)) return;
                 try { await _ctrl.SetNodeOverrideAsync(target); await _refreshCallback(); }
+                catch (OperationSupersededException) { }
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             };
 
@@ -1173,6 +1235,7 @@ public sealed partial class NodesView : Page, IShellPage
             _ctxClearItem.Click += async (_, _) =>
             {
                 try { await _ctrl.ClearNodeOverrideAsync(); await _refreshCallback(); }
+                catch (OperationSupersededException) { }
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             };
 
@@ -1259,7 +1322,8 @@ public sealed partial class NodesView : Page, IShellPage
             _boundNodeName = node.Name;
             _boundLang = lang;
             var isEn = lang == "en";
-            var isSelected = st.Selected == node.Name;
+            var isSupported = CoreConfigBuilder.IsNodeSupportedByCore(node, st.CoreType, out var compatReason);
+            var isSelected = isSupported && st.Selected == node.Name;
 
             if (isSelected != _isSelectedStyled)
             {
@@ -1276,20 +1340,39 @@ public sealed partial class NodesView : Page, IShellPage
             var cleanTitle = UiKit.StripLeadingFlagRunes(node.Name);
             _nameText.Text = cleanTitle;
             AutomationProperties.SetName(_selectBtn, cleanTitle);
-            ToolTipService.SetToolTip(_selectBtn, cleanTitle);
 
             var regCode = NodeRegionDetector.DetectRegion(node);
             _regionBadgeHost.Child = UiKit.MakeBadge(regCode == "ZZ" ? "NET" : regCode, isSelected ? "accent" : "neutral");
 
             _winnerBadgesRow.Children.Clear();
-            if (st.NodeOverride?.Name == node.Name)
-                _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Pin", "accent"));
-            if (st.AutoNow == node.Name)
-                _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Auto", "pass"));
-            if (st.SmartNow == node.Name)
-                _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Smart", "teal"));
-            if (st.Selected == AppConstants.SmartGroup && !smartMembers.Contains(node.Name))
-                _winnerBadgesRow.Children.Add(UiKit.MakeBadge(isEn ? "Excluded" : "范围外"));
+            if (!isSupported)
+            {
+                var reasonLabel = CoreConfigBuilder.FormatCompatibilityReason(compatReason, isEn);
+                _winnerBadgesRow.Children.Add(UiKit.MakeBadge(isEn ? "Mihomo Only" : "仅 Mihomo", "warn"));
+                var tip = isEn
+                    ? $"Skipped on Fletch ({reasonLabel}) — switch to Mihomo to use"
+                    : $"Fletch 暂不支持（{reasonLabel}），切回 Mihomo 后可用";
+                ToolTipService.SetToolTip(_selectBtn, tip);
+                ToolTipService.SetToolTip(_pingBtn, tip);
+            }
+            else
+            {
+                ToolTipService.SetToolTip(_selectBtn, cleanTitle);
+                if (st.NodeOverride?.Name == node.Name)
+                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Pin", "accent"));
+                if (st.AutoNow == node.Name)
+                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Auto", "pass"));
+                if (st.SmartNow == node.Name)
+                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Smart", "teal"));
+                if (st.Selected == AppConstants.SmartGroup && !smartMembers.Contains(node.Name))
+                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge(isEn ? "Excluded" : "范围外"));
+            }
+
+            Container.Opacity = isSupported ? 1.0 : 0.62;
+            _selectBtn.IsEnabled = isSupported;
+            _pingBtn.IsEnabled = isSupported;
+            _ctxTestItem.IsEnabled = isSupported;
+            _ctxPinItem.IsEnabled = isSupported;
 
             _protoBadgeHost.Child = UiKit.MakeBadge(node.Type.ToUpperInvariant(), "indigo");
             _metaText.Text = string.Join(" · ", new[]
@@ -1300,7 +1383,7 @@ public sealed partial class NodesView : Page, IShellPage
             }.Where(s => !string.IsNullOrEmpty(s)));
 
             qualities.TryGetValue(node.Name, out var qInfo);
-            if (qInfo != null && qInfo.Level != "unknown")
+            if (isSupported && qInfo != null && qInfo.Level != "unknown")
             {
                 _qualityBadgeHost.Child = UiKit.MakeBadge(I18n.T("quality." + qInfo.Level, lang), qInfo.Level);
                 _qualityBadgeHost.Visibility = Visibility.Visible;
@@ -1310,11 +1393,20 @@ public sealed partial class NodesView : Page, IShellPage
                 _qualityBadgeHost.Visibility = Visibility.Collapsed;
             }
 
-            var delay = _ctrl.Api.GetCachedDelay(node.Name) ?? qInfo?.DisplayDelay;
-            ApplyDelayVisuals(delay);
-            var pingActionLabel = $"{I18n.T("nodes.test", lang)} {cleanTitle}";
-            AutomationProperties.SetName(_pingBtn, pingActionLabel);
-            ToolTipService.SetToolTip(_pingBtn, pingActionLabel);
+            if (isSupported)
+            {
+                var delay = _ctrl.Api.GetCachedDelay(node.Name) ?? qInfo?.DisplayDelay;
+                ApplyDelayVisuals(delay);
+                var pingActionLabel = $"{I18n.T("nodes.test", lang)} {cleanTitle}";
+                AutomationProperties.SetName(_pingBtn, pingActionLabel);
+                ToolTipService.SetToolTip(_pingBtn, pingActionLabel);
+            }
+            else
+            {
+                _pingText.Text = isEn ? "Skipped" : "已跳过";
+                _pingText.Foreground = UiKit.SubtleTextBrush();
+                AutomationProperties.SetName(_pingBtn, cleanTitle);
+            }
 
             _ctxTestItem.Text = I18n.T("nodes.test", lang);
             _ctxPinItem.Text = I18n.T("nodes.forcePin", lang);
@@ -1329,8 +1421,11 @@ public sealed partial class NodesView : Page, IShellPage
             _ctxSnapshotNode = "";
             _pingRing.IsActive = false;
             _pingRing.Visibility = Visibility.Collapsed;
+            Container.Opacity = 1.0;
+            _selectBtn.IsEnabled = true;
             _pingBtn.IsEnabled = true;
             _ctxTestItem.IsEnabled = true;
+            _ctxPinItem.IsEnabled = true;
         }
     }
 }

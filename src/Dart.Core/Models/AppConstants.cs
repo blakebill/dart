@@ -1,48 +1,10 @@
-using System.Reflection;
-
 namespace Dart.Core.Models;
 
 public static class AppConstants
 {
     public const string AppName = "Dart Network Control";
     public const string ShortName = "Dart";
-    public static string AppVersion { get; } = ResolveAppVersion();
-
-    private static string ResolveAppVersion()
-    {
-        var entry = Assembly.GetEntryAssembly();
-        if (entry != null &&
-            string.Equals(entry.GetName().Name, ShortName, StringComparison.OrdinalIgnoreCase))
-        {
-            var entryVersion = TryReadAssemblyVersion(entry);
-            if (entryVersion != null)
-                return entryVersion;
-        }
-
-        return TryReadAssemblyVersion(typeof(AppConstants).Assembly) ?? "1.1.0";
-    }
-
-    internal static string? TryReadAssemblyVersion(Assembly assembly)
-    {
-        var infoVer = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-        var normalized = NormalizeVersionString(infoVer);
-        if (normalized != null)
-            return normalized;
-
-        var fileVer = assembly.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version;
-        normalized = NormalizeVersionString(fileVer);
-        if (normalized != null)
-            return normalized;
-
-        var asmVer = assembly.GetName().Version;
-        if (asmVer != null)
-        {
-            var build = asmVer.Build >= 0 ? asmVer.Build : 0;
-            return $"{asmVer.Major}.{asmVer.Minor}.{build}";
-        }
-
-        return null;
-    }
+    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "1.2.0";
 
     internal static string? NormalizeVersionString(string? raw)
     {
@@ -68,6 +30,49 @@ public static class AppConstants
     public const string GitHubRepo = "blakebill/dart";
     public const string CustomMihomoRepo = "blakebill/mihomo";
     public const string OfficialMihomoRepo = "MetaCubeX/mihomo";
+    public const string CoreTypeMihomo = "mihomo";
+    public const string CoreTypeFletch = "fletch";
+    public const string MihomoBinaryName = "mihomo.exe";
+    public const string FletchBinaryName = "fletch.exe";
+    public const string FletchGeoDataFileName = "fletch.fgd";
+
+    public static string NormalizeCoreType(string? raw)
+    {
+        var s = raw?.Trim();
+        if (string.Equals(s, CoreTypeMihomo, StringComparison.OrdinalIgnoreCase))
+        {
+            return CoreTypeMihomo;
+        }
+        return CoreTypeFletch;
+    }
+
+    public static string CoreDisplayName(string? coreType) =>
+        NormalizeCoreType(coreType) == CoreTypeFletch ? "Fletch" : "Mihomo";
+
+    public static string NormalizeLogLevel(string? raw)
+    {
+        return (raw?.Trim().ToLowerInvariant()) switch
+        {
+            "silent" or "off" => "silent",
+            "error" or "fatal" => "error",
+            "warn" or "warning" => "warn",
+            "info" => "info",
+            "debug" => "debug",
+            "trace" => "trace",
+            _ => "info"
+        };
+    }
+
+    public static string ToKernelLogLevel(string? raw, string? coreType)
+    {
+        var norm = NormalizeLogLevel(raw);
+        return norm switch
+        {
+            "warn" => "warning",
+            "trace" => NormalizeCoreType(coreType) == CoreTypeFletch ? "trace" : "debug",
+            _ => norm
+        };
+    }
     public const string GeoDataRepo = "MetaCubeX/meta-rules-dat";
     public const string ZashboardDownloadUrl = "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip";
     public const string HomepageUrl = "https://github.com/blakebill/dart";

@@ -382,9 +382,9 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             """{"geoUpdatedAt_mihomo": 1e30}""",
             Dart.Core.Serialization.DartJsonContext.Default.AppStoreIndex);
         Assert.NotNull(largeIdx);
-        Assert.Equal(long.MaxValue, largeIdx!.GeoUpdatedAtMihomo);
+        Assert.Equal(long.MaxValue, largeIdx!.GeoUpdatedAt);
 
-        // 3. NodeFingerprint ignores mihomoProxy["name"] across node renames
+        // 3. NodeFingerprint ignores rawProxy["name"] across node renames
         var parsedA = Dart.Core.Parsers.ClashYamlParser.Parse("""
             proxies:
               - name: Old Name
@@ -565,7 +565,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         {
             BinPath = validBin,
             ConfigYamlPath = validCfg,
-            MihomoDirectory = mihomoDir,
+            CoreDataDirectory = mihomoDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, out _));
@@ -574,7 +574,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         {
             BinPath = evilBin,
             ConfigYamlPath = validCfg,
-            MihomoDirectory = mihomoDir,
+            CoreDataDirectory = mihomoDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, out _));
@@ -583,7 +583,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         {
             BinPath = validBin,
             ConfigYamlPath = outsideCfg,
-            MihomoDirectory = mihomoDir,
+            CoreDataDirectory = mihomoDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, out _));
@@ -735,24 +735,26 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         File.WriteAllText(pinnedMihomo, "pinned-stub");
         File.WriteAllText(clientEvil, "evil-stub");
 
-        // In LocalSystem service mode (pinnedMihomoPath set), client BinPath is ignored and pinned binary is validated
+        // In LocalSystem service mode (pinnedCorePath set), client BinPath is ignored and pinned binary is validated
         Assert.True(ElevatedTunHelperServer.ValidateStartRequest(new TunHelperStartRequest
         {
+            CoreType = AppConstants.CoreTypeMihomo,
             BinPath = clientEvil,
             ConfigYamlPath = cfg,
-            MihomoDirectory = mihomoDir,
+            CoreDataDirectory = mihomoDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, pinnedMihomo, out _));
 
-        // Non-mihomo.exe pinned path must be rejected
+        // Non-permitted pinned path must be rejected
         var badPinned = Path.Combine(pinnedDir, "cmd.exe");
         File.WriteAllText(badPinned, "stub");
         Assert.False(ElevatedTunHelperServer.ValidateStartRequest(new TunHelperStartRequest
         {
+            CoreType = AppConstants.CoreTypeMihomo,
             BinPath = pinnedMihomo,
             ConfigYamlPath = cfg,
-            MihomoDirectory = mihomoDir,
+            CoreDataDirectory = mihomoDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, badPinned, out _));
@@ -874,7 +876,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
                 auth-str: 998877
             """);
         Assert.Single(parsedTop.Nodes);
-        var rawProxy = parsedTop.Nodes[0].MihomoProxy;
+        var rawProxy = parsedTop.Nodes[0].RawProxy;
         Assert.NotNull(rawProxy);
         Assert.Equal(System.Text.Json.JsonValueKind.String, rawProxy!["password"].ValueKind);
         Assert.Equal("123456", rawProxy["password"].GetString());
@@ -955,6 +957,107 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.True(UwpLoopbackService.IsSystemAppContainer("1527c705-839a-4832-9118-54d4Bd6a0c89", ""));
         Assert.True(UwpLoopbackService.IsSystemAppContainer("CapturePicker", ""));
         Assert.False(UwpLoopbackService.IsSystemAppContainer("ChatGPT", "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0"));
+    }
+
+    [Fact]
+    public void LegacyMihomoNamingCompat_DeserializesAndMigratesSeamlessly()
+    {
+        // 1. ProxyNode reads legacy "mihomoProxy" into RawProxy and re-serializes cleanly as "rawProxy" only
+        var legacyNodeJson = """{"name":"HK-Legacy","type":"ss","server":"1.2.3.4","port":8388,"mihomoProxy":{"name":"HK-Legacy","type":"ss","cipher":"aes-256-gcm"}}""";
+        var node = System.Text.Json.JsonSerializer.Deserialize(legacyNodeJson, Dart.Core.Serialization.DartJsonContext.Default.ProxyNode);
+        Assert.NotNull(node);
+        Assert.NotNull(node!.RawProxy);
+        Assert.Equal("aes-256-gcm", node.RawProxy!["cipher"].GetString());
+        var reserializedNode = System.Text.Json.JsonSerializer.Serialize(node, Dart.Core.Serialization.DartJsonContext.Default.ProxyNode);
+        Assert.Contains("\"rawProxy\"", reserializedNode);
+        Assert.DoesNotContain("\"mihomoProxy\"", reserializedNode);
+
+        // 2. AppStoreIndex reads legacy "geoUpdatedAt_mihomo"/"geoAttemptedAt_mihomo" and re-serializes cleanly
+        var legacyIndexJson = """{"geoUpdatedAt_mihomo":1700000100000,"geoAttemptedAt_mihomo":1700000200000}""";
+        var index = System.Text.Json.JsonSerializer.Deserialize(legacyIndexJson, Dart.Core.Serialization.DartJsonContext.Default.AppStoreIndex);
+        Assert.NotNull(index);
+        Assert.Equal(1700000100000L, index!.GeoUpdatedAt);
+        Assert.Equal(1700000200000L, index.GeoAttemptedAt);
+        var reserializedIndex = System.Text.Json.JsonSerializer.Serialize(index, Dart.Core.Serialization.DartJsonContext.Default.AppStoreIndex);
+        Assert.Contains("\"geoUpdatedAt\"", reserializedIndex);
+        Assert.Contains("\"geoAttemptedAt\"", reserializedIndex);
+        Assert.DoesNotContain("geoUpdatedAt_mihomo", reserializedIndex);
+        Assert.DoesNotContain("geoAttemptedAt_mihomo", reserializedIndex);
+
+        // 3. TunHelperStartRequest reads legacy "mihomoDirectory" into CoreDataDirectory and re-serializes cleanly
+        var legacyReqJson = """{"coreType":"fletch","binPath":"C:\\fletch.exe","configYamlPath":"C:\\config.yaml","mihomoDirectory":"C:\\runtime\\mihomo","runtimeDirectory":"C:\\runtime"}""";
+        var req = System.Text.Json.JsonSerializer.Deserialize(legacyReqJson, Dart.Core.Serialization.DartJsonContext.Default.TunHelperStartRequest);
+        Assert.NotNull(req);
+        Assert.Equal(@"C:\runtime\mihomo", req!.CoreDataDirectory);
+        var reserializedReq = System.Text.Json.JsonSerializer.Serialize(req, Dart.Core.Serialization.DartJsonContext.Default.TunHelperStartRequest);
+        Assert.Contains("\"coreDataDirectory\"", reserializedReq);
+        Assert.DoesNotContain("\"mihomoDirectory\"", reserializedReq);
+
+        // 4. SmartSelectionEngine migrates legacy "mihomo:{subId}:{testUrl}" context hash to "dart:{subId}:{testUrl}" in-place
+        var smartDir = Path.Combine(_tempDir, "smart-legacy-hash");
+        Directory.CreateDirectory(smartDir);
+        const string subId = "sub-compat-1";
+        const string testUrl = "https://www.gstatic.com/generate_204";
+        var legacyHash = FileUtils.Sha256Hex($"mihomo:{subId}:{testUrl}")[..32];
+        var newHash = FileUtils.Sha256Hex($"dart:{subId}:{testUrl}")[..32];
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var legacySmartDoc = new SmartStoreDocument
+        {
+            Version = 1,
+            Contexts = new Dictionary<string, SmartContextEntry>(StringComparer.Ordinal)
+            {
+                [legacyHash] = new SmartContextEntry
+                {
+                    SavedAt = nowMs,
+                    Selected = "HK-01",
+                    SelectedAt = nowMs,
+                    Nodes = new Dictionary<string, SmartNodeState>(StringComparer.Ordinal)
+                    {
+                        ["HK-01"] = new SmartNodeState
+                        {
+                            Attempts = 8,
+                            EffectiveAttempts = 8,
+                            Samples = 8,
+                            EffectiveSamples = 8,
+                            Ewma = 42.0,
+                            PrimaryEwma = 42.0,
+                            LastSeen = nowMs,
+                            LastDecay = nowMs
+                        }
+                    }
+                }
+            }
+        };
+        var stateFile = Path.Combine(smartDir, "smart-model-state.json");
+        File.WriteAllText(stateFile, System.Text.Json.JsonSerializer.Serialize(legacySmartDoc, Dart.Core.Serialization.DartJsonContext.Default.SmartStoreDocument));
+
+        var engine = new SmartSelectionEngine(smartDir);
+        engine.ActivateContext(subId, testUrl, [new ProxyNode { Name = "HK-01", Type = "ss", Server = "hk.example.com", Port = 8388 }]);
+        var qualities = engine.GetNodeQualities();
+        Assert.True(qualities.ContainsKey("HK-01"));
+        Assert.True(qualities["HK-01"].Ewma > 0);
+        engine.Flush();
+        var persistedState = File.ReadAllText(stateFile);
+        Assert.Contains(newHash, persistedState);
+        Assert.DoesNotContain(legacyHash, persistedState);
+
+        // 5. CoreManager migrates legacy runtime\mihomo files into runtime\core
+        var migrateRoot = Path.Combine(_tempDir, "core-migrate");
+        var legacyRuntimeMihomo = Path.Combine(migrateRoot, "runtime", "mihomo");
+        Directory.CreateDirectory(legacyRuntimeMihomo);
+        var dummyDat = new byte[2048];
+        for (var i = 0; i < dummyDat.Length; i++)
+            dummyDat[i] = (byte)((i * 31 + 17) & 0xFF);
+        File.WriteAllBytes(Path.Combine(legacyRuntimeMihomo, "geoip.dat"), dummyDat);
+        File.WriteAllBytes(Path.Combine(legacyRuntimeMihomo, "geosite.dat"), dummyDat);
+        File.WriteAllText(Path.Combine(legacyRuntimeMihomo, "geodata-meta.json"), """{"geoip":{"etag":"v1"}}""");
+
+        var migrateStore = new AppStore(migrateRoot);
+        using var migratedCore = new CoreManager(migrateStore, bundledBinDirectory: Path.Combine(_tempDir, "empty-bundled"));
+        Assert.Equal(Path.Combine(migrateRoot, "runtime", "core"), migratedCore.CoreDataDirectory);
+        Assert.True(File.Exists(Path.Combine(migratedCore.CoreDataDirectory, "geoip.dat")));
+        Assert.True(File.Exists(Path.Combine(migratedCore.CoreDataDirectory, "geosite.dat")));
+        Assert.True(File.Exists(Path.Combine(migratedCore.CoreDataDirectory, "geodata-meta.json")));
     }
 
     public void Dispose()

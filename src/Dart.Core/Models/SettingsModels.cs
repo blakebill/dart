@@ -23,7 +23,7 @@ public sealed class AppSettings
     public string Language { get; set; } = "zh";
     public string Theme { get; set; } = "system";
     public string ClashMode { get; set; } = "rule";
-    public string CoreType { get; set; } = "mihomo";
+    public string CoreType { get; set; } = AppConstants.CoreTypeFletch;
     public string CoreSource { get; set; } = "custom";
     public bool UseBuiltinRules { get; set; }
     public Dictionary<string, string> RuleOverrides { get; set; } = new(StringComparer.Ordinal);
@@ -53,7 +53,7 @@ public sealed class AppSettings
         Language = Language,
         Theme = Theme,
         ClashMode = ClashMode,
-        CoreType = "mihomo",
+        CoreType = AppConstants.NormalizeCoreType(CoreType),
         CoreSource = CoreSource,
         UseBuiltinRules = UseBuiltinRules,
         RuleOverrides = new Dictionary<string, string>(RuleOverrides, StringComparer.Ordinal),
@@ -91,7 +91,7 @@ public sealed class KernelSmartCapabilityCache
 {
     public int Schema { get; set; } = 1;
     public string Key { get; set; } = "";
-    public string CoreType { get; set; } = "mihomo";
+    public string CoreType { get; set; } = AppConstants.CoreTypeFletch;
     public string? Version { get; set; }
     public bool KernelSmart { get; set; }
     public bool KernelSmartMode { get; set; }
@@ -102,7 +102,7 @@ public sealed class ActiveSessionInfo
     public int Pid { get; set; }
     public long StartedAt { get; set; }
     public string Version { get; set; } = AppConstants.AppVersion;
-    public string CoreType { get; set; } = "mihomo";
+    public string CoreType { get; set; } = AppConstants.CoreTypeFletch;
 }
 
 public sealed class AppStoreIndex
@@ -126,11 +126,32 @@ public sealed class AppStoreIndex
     public ManagedNodeOverride? ManagedNodeOverride { get; set; }
     public KernelSmartCapabilityCache? KernelSmartCapabilityCache { get; set; }
 
+    public long GeoUpdatedAt { get; set; }
+    public long GeoAttemptedAt { get; set; }
+
     [JsonPropertyName("geoUpdatedAt_mihomo")]
-    public long GeoUpdatedAtMihomo { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? LegacyGeoUpdatedAtMihomo
+    {
+        get => null;
+        set
+        {
+            if (GeoUpdatedAt == 0 && value is > 0)
+                GeoUpdatedAt = value.Value;
+        }
+    }
 
     [JsonPropertyName("geoAttemptedAt_mihomo")]
-    public long GeoAttemptedAtMihomo { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? LegacyGeoAttemptedAtMihomo
+    {
+        get => null;
+        set
+        {
+            if (GeoAttemptedAt == 0 && value is > 0)
+                GeoAttemptedAt = value.Value;
+        }
+    }
 
     public string? LastSeenAppVersion { get; set; }
 }

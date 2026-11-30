@@ -26,6 +26,7 @@ public static class I18n
         ["mode.direct"] = ("直连", "Direct"),
         ["mode.block"] = ("黑洞", "Block"),
         ["dash.missingCore"] = ("未检测到 Mihomo 内核，请先前往「设置」下载安装后再启动。", "Mihomo core not found. Download and install it in Settings before starting."),
+        ["dash.missingFletch"] = ("未检测到 Fletch 内核（fletch.exe），请前往「设置 -> 管理内核」确认安装位置或切换至 Mihomo 内核。", "Fletch core (fletch.exe) not found. Verify its location in Settings or switch to Mihomo."),
         ["dash.quickActions"] = ("快速操作", "Quick Actions"),
         ["dash.testAll"] = ("全部测速", "Test All"),
         ["dash.updateProfile"] = ("更新当前配置", "Update Profile"),
@@ -37,7 +38,7 @@ public static class I18n
         ["dash.viewLogs"] = ("查看日志", "View Logs"),
 
         // Profiles
-        ["subs.namePlaceholder"] = ("名称（可选）", "Name (optional)"),
+        ["subs.namePlaceholder"] = ("名称（留空随机生成）", "Name (random if empty)"),
         ["subs.urlPlaceholder"] = ("配置链接或分享链接", "Profile URL or share links"),
         ["subs.addBtn"] = ("添加", "Add"),
         ["subs.fetching"] = ("拉取中...", "Fetching..."),
@@ -71,6 +72,15 @@ public static class I18n
         ["conns.closeMatches"] = ("关闭筛选结果", "Close Matches"),
         ["conns.closeAll"] = ("关闭全部", "Close All"),
         ["conns.reset"] = ("重置", "Reset"),
+
+        // DNS
+        ["dns.searchPlaceholder"] = ("搜索域名、IP 或上游...", "Search domain, IP, or upstream..."),
+        ["dns.allSources"] = ("全部来源", "All sources"),
+        ["dns.allTypes"] = ("全部类型", "All types"),
+        ["dns.flushDns"] = ("刷新 DNS", "Flush DNS"),
+        ["dns.flushFakeIp"] = ("清 Fake-IP", "Flush Fake-IP"),
+        ["dns.clearList"] = ("清空", "Clear"),
+        ["dns.reset"] = ("重置", "Reset"),
 
         // Rules
         ["rules.activeTitle"] = ("当前生效规则", "Active Rules"),

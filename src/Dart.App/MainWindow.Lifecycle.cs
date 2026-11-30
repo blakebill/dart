@@ -164,6 +164,14 @@ public sealed partial class MainWindow
     public void ShowToast(string message, bool isError)
     {
         if (_allowRealDestroy) return;
+        if (isError && !string.IsNullOrWhiteSpace(message))
+        {
+            lock (_errorToastHistory)
+            {
+                if (_errorToastHistory.Count < 32)
+                    _errorToastHistory.Add(message);
+            }
+        }
         // Per windows-apps-develop.pdf p. 3560: Close and re-open InfoBar so screen readers announce updated content
         GlobalToast.IsOpen = false;
         GlobalToast.Severity = isError ? InfoBarSeverity.Error : InfoBarSeverity.Success;
@@ -188,6 +196,7 @@ public sealed partial class MainWindow
         Win32Native.ShowWindow(hwnd, Win32Native.SW_SHOWNORMAL);
         Win32Native.SetForegroundWindow(hwnd);
         Activate();
+        ScheduleCaptionButtonHoverReset(hwnd);
     }
 
     public void HideToTray()
@@ -199,10 +208,57 @@ public sealed partial class MainWindow
         ShellFileDialogCom.DismissActiveDialog();
         if (ContentFrame.Content is ConnectionsView cv)
             cv.SetPollingActive(false, clearCache: true);
+        else if (ContentFrame.Content is DnsView dv)
+            dv.SetPollingActive(false);
         try { RootGrid.Focus(FocusState.Programmatic); } catch { }
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         _wasMaximizedBeforeHide = hwnd != 0 && Win32Native.IsZoomed(hwnd);
+        ResetCaptionButtonHoverState(hwnd, repaintFrame: false);
         Win32Native.ShowWindow(hwnd, Win32Native.SW_HIDE);
+    }
+
+    private static void ResetCaptionButtonHoverState(nint hwnd, bool repaintFrame)
+    {
+        if (hwnd == 0) return;
+        try
+        {
+            // Clear stuck DWM / WinUI AppWindowTitleBar caption-button hover state (WindowsAppSDK #12232)
+            // that occurs when hiding to tray while the pointer is still over HTCLOSE.
+            Win32Native.SendMessageW(hwnd, Win32Native.WM_CANCELMODE, 0, 0);
+            Win32Native.SendMessageW(hwnd, Win32Native.WM_NCMOUSEMOVE, Win32Native.HTNOWHERE, 0);
+            Win32Native.SendMessageW(hwnd, Win32Native.WM_NCMOUSELEAVE, 0, 0);
+            Win32Native.SendMessageW(hwnd, Win32Native.WM_MOUSELEAVE, 0, 0);
+
+            nint child = 0;
+            for (var i = 0; i < 32; i++)
+            {
+                child = Win32Native.FindWindowExW(hwnd, child, null, null);
+                if (child == 0) break;
+                Win32Native.PostMessageW(child, Win32Native.WM_NCMOUSELEAVE, 0, 0);
+                Win32Native.PostMessageW(child, Win32Native.WM_MOUSELEAVE, 0, 0);
+            }
+
+            if (repaintFrame)
+            {
+                Win32Native.SetWindowPos(
+                    hwnd, 0, 0, 0, 0, 0,
+                    Win32Native.SWP_NOMOVE | Win32Native.SWP_NOSIZE | Win32Native.SWP_NOZORDER |
+                    Win32Native.SWP_NOACTIVATE | Win32Native.SWP_FRAMECHANGED);
+                Win32Native.RedrawWindow(hwnd, 0, 0, Win32Native.RDW_FRAME | Win32Native.RDW_INVALIDATE);
+            }
+        }
+        catch { }
+    }
+
+    private void ScheduleCaptionButtonHoverReset(nint hwnd)
+    {
+        if (hwnd == 0) return;
+        ResetCaptionButtonHoverState(hwnd, repaintFrame: true);
+        _dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            if (!_allowRealDestroy && !_isHiddenInTray && hwnd != 0)
+                ResetCaptionButtonHoverState(hwnd, repaintFrame: true);
+        });
     }
 
     /// <summary>
@@ -227,6 +283,8 @@ public sealed partial class MainWindow
             _savedNodesSubTab = nv.ActiveSubTab;
         if (ContentFrame.Content is ConnectionsView cv)
             cv.SetPollingActive(false, clearCache: true);
+        else if (ContentFrame.Content is DnsView dv)
+            dv.SetPollingActive(false);
 
         var prevCacheSize = ContentFrame.CacheSize;
         ContentFrame.CacheSize = 0;
@@ -254,6 +312,7 @@ public sealed partial class MainWindow
         Win32Native.ShowWindow(hwnd, showCmd);
         Win32Native.SetForegroundWindow(hwnd);
         Activate();
+        ScheduleCaptionButtonHoverReset(hwnd);
         if (!string.IsNullOrWhiteSpace(requestedTab))
         {
             NavigateToTab(requestedTab, isInitial: wasDeepSleeping);
@@ -269,6 +328,8 @@ public sealed partial class MainWindow
         {
             if (ContentFrame.Content is ConnectionsView cv)
                 cv.SetPollingActive(true);
+            else if (ContentFrame.Content is DnsView dv)
+                dv.SetPollingActive(true);
             _ = RefreshShellAndActiveTabAsync();
         }
         ScheduleCrossMonitorReflow(clampToWorkArea: !wasMax && !Win32Native.IsZoomed(hwnd), clampPosition: needsDisplayReconcile, forcePageRelayout: true);
@@ -320,6 +381,8 @@ public sealed partial class MainWindow
         ShellFileDialogCom.DismissActiveDialog();
         if (ContentFrame.Content is ConnectionsView cv)
             cv.SetPollingActive(false, clearCache: true);
+        else if (ContentFrame.Content is DnsView dv)
+            dv.SetPollingActive(false);
         // Move focus away from any TextBox/AutoSuggestBox before closing to avoid WinUI 3 teardown AV (0xc0000005)
         try { RootGrid.Focus(FocusState.Programmatic); } catch { }
         if (_highContrastSubscribed)
@@ -329,7 +392,8 @@ public sealed partial class MainWindow
         }
         if (_subclassInstalled && _hwnd != 0)
         {
-            try { Win32Native.RemoveWindowSubclass(_hwnd, _wndSubclassDelegate, DpiSubclassId); } catch { }
+            SubclassedWindows.TryRemove(_hwnd, out _);
+            try { unsafe { Win32Native.RemoveWindowSubclass(_hwnd, &NativeWindowSubclassProc, DpiSubclassId); } } catch { }
             _subclassInstalled = false;
         }
         if (_xamlRootSubscribed && RootGrid.XamlRoot != null)

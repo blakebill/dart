@@ -39,21 +39,29 @@ public static partial class Win32Native
     public const uint WM_QUERYENDSESSION = 0x0011;
     public const uint WM_ENDSESSION = 0x0016;
     public const uint WM_SETTINGCHANGE = 0x001A;
+    public const uint WM_CANCELMODE = 0x001F;
     public const uint WM_GETMINMAXINFO = 0x0024;
     public const uint WM_DISPLAYCHANGE = 0x007E;
     public const uint WM_NCDESTROY = 0x0082;
+    public const uint WM_NCMOUSEMOVE = 0x00A0;
     public const uint WM_POWERBROADCAST = 0x0218;
     public const nuint PBT_APMRESUMESUSPEND = 0x0007;
     public const nuint PBT_APMRESUMEAUTOMATIC = 0x0012;
     public const uint DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
     public const uint WM_ENTERSIZEMOVE = 0x0231;
     public const uint WM_EXITSIZEMOVE = 0x0232;
+    public const uint WM_NCMOUSELEAVE = 0x02A2;
+    public const uint WM_MOUSELEAVE = 0x02A3;
     public const uint WM_DPICHANGED = 0x02E0;
+    public const nuint HTNOWHERE = 0;
+    public const uint RDW_INVALIDATE = 0x0001;
+    public const uint RDW_FRAME = 0x0400;
     public const uint SPI_SETWORKAREA = 0x002F;
     public const nuint SIZE_RESTORED = 0;
     public const nuint SIZE_MAXIMIZED = 2;
     public const uint WM_USER = 0x0400;
     public const uint WM_TRAYICON = WM_USER + 0x155;
+    public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONUP = 0x0202;
     public const uint WM_LBUTTONDBLCLK = 0x0203;
     public const uint WM_RBUTTONUP = 0x0205;
@@ -87,9 +95,6 @@ public static partial class Win32Native
     public const int SW_SHOWMAXIMIZED = 3;
     public const int SW_SHOW = 5;
     public const int SW_RESTORE = 9;
-
-    public delegate nint WndProcDelegate(nint hWnd, uint msg, nuint wParam, nint lParam);
-    public delegate nint SubclassProcDelegate(nint hWnd, uint uMsg, nuint wParam, nint lParam, nuint uIdSubclass, nuint dwRefData);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT
@@ -133,7 +138,7 @@ public static partial class Win32Native
         public uint Attributes;
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    [StructLayout(LayoutKind.Sequential)]
     public unsafe struct NOTIFYICONDATAW
     {
         public uint cbSize;
@@ -142,18 +147,18 @@ public static partial class Win32Native
         public uint uFlags;
         public uint uCallbackMessage;
         public nint hIcon;
-        public fixed char szTip[128];
+        public fixed ushort szTip[128];
         public uint dwState;
         public uint dwStateMask;
-        public fixed char szInfo[256];
+        public fixed ushort szInfo[256];
         public uint uVersion;
-        public fixed char szInfoTitle[64];
+        public fixed ushort szInfoTitle[64];
         public uint dwInfoFlags;
         public Guid guidItem;
         public nint hBalloonIcon;
     }
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    [StructLayout(LayoutKind.Sequential)]
     public struct WNDCLASSEXW
     {
         public uint cbSize;
@@ -311,9 +316,9 @@ public static partial class Win32Native
         int tableClass,
         uint reserved);
 
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [LibraryImport("shell32.dll", EntryPoint = "Shell_NotifyIconW")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool Shell_NotifyIconW(uint dwMessage, ref NOTIFYICONDATAW lpData);
+    public static partial bool Shell_NotifyIconW(uint dwMessage, ref NOTIFYICONDATAW lpData);
 
     [LibraryImport("user32.dll", EntryPoint = "RegisterClassExW", SetLastError = true)]
     public static partial ushort RegisterClassExW(ref WNDCLASSEXW lpwcx);
@@ -428,11 +433,18 @@ public static partial class Win32Native
 
     [LibraryImport("comctl32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool SetWindowSubclass(nint hWnd, SubclassProcDelegate pfnSubclass, nuint uIdSubclass, nuint dwRefData);
+    public static unsafe partial bool SetWindowSubclass(
+        nint hWnd,
+        delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> pfnSubclass,
+        nuint uIdSubclass,
+        nuint dwRefData);
 
     [LibraryImport("comctl32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static partial bool RemoveWindowSubclass(nint hWnd, SubclassProcDelegate pfnSubclass, nuint uIdSubclass);
+    public static unsafe partial bool RemoveWindowSubclass(
+        nint hWnd,
+        delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> pfnSubclass,
+        nuint uIdSubclass);
 
     [LibraryImport("comctl32.dll")]
     public static partial nint DefSubclassProc(nint hWnd, uint uMsg, nuint wParam, nint lParam);
@@ -485,4 +497,11 @@ public static partial class Win32Native
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool UnregisterSuspendResumeNotification(nint Handle);
+
+    [LibraryImport("user32.dll", EntryPoint = "FindWindowExW", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial nint FindWindowExW(nint hWndParent, nint hWndChildAfter, string? lpszClass, string? lpszWindow);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool RedrawWindow(nint hWnd, nint lprcUpdate, nint hrgnUpdate, uint flags);
 }

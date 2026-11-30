@@ -43,7 +43,17 @@ public sealed class SmartHealthSignal
     public long LastFailure { get; set; }
     public double? DurationEwma { get; set; }
 
-    public SmartHealthSignal Clone() => (SmartHealthSignal)MemberwiseClone();
+    public SmartHealthSignal Clone() => new()
+    {
+        FailureRate = FailureRate,
+        SoftFails = SoftFails,
+        Samples = Samples,
+        Successes = Successes,
+        Failures = Failures,
+        LastSuccess = LastSuccess,
+        LastFailure = LastFailure,
+        DurationEwma = DurationEwma
+    };
 }
 
 public sealed class RouteDetectorArm
@@ -59,7 +69,19 @@ public sealed class RouteDetectorArm
     public long LastChangeAt { get; set; }
     public string? LastDirection { get; set; }
 
-    public RouteDetectorArm Clone() => (RouteDetectorArm)MemberwiseClone();
+    public RouteDetectorArm Clone() => new()
+    {
+        Count = Count,
+        Mean = Mean,
+        Deviation = Deviation,
+        Positive = Positive,
+        Negative = Negative,
+        UpStreak = UpStreak,
+        DownStreak = DownStreak,
+        Changes = Changes,
+        LastChangeAt = LastChangeAt,
+        LastDirection = LastDirection
+    };
 }
 
 public sealed class RouteChangeState
@@ -237,8 +259,9 @@ public sealed partial class SmartSelectionEngine
 
     public void ActivateContext(string activeProfileId, string testUrl, IReadOnlyList<ProxyNode> nodes)
     {
-        var contextKey = $"mihomo:{activeProfileId}:{testUrl}";
+        var contextKey = $"dart:{activeProfileId}:{testUrl}";
         var hash = FileUtils.Sha256Hex(contextKey)[..32];
+        var legacyHash = FileUtils.Sha256Hex($"mihomo:{activeProfileId}:{testUrl}")[..32];
         var netKey = ComputeNetworkFingerprint();
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
@@ -247,11 +270,19 @@ public sealed partial class SmartSelectionEngine
             _currentContextHash = hash;
             if (!_storeDoc.Contexts.TryGetValue(hash, out var ctx))
             {
-                ctx = new SmartContextEntry
+                if (_storeDoc.Contexts.Remove(legacyHash, out var migrated))
                 {
-                    SavedAt = now,
-                    NetworkKey = netKey
-                };
+                    ctx = migrated;
+                    _dirty = true;
+                }
+                else
+                {
+                    ctx = new SmartContextEntry
+                    {
+                        SavedAt = now,
+                        NetworkKey = netKey
+                    };
+                }
                 _storeDoc.Contexts[hash] = ctx;
             }
             ctx.SavedAt = now;
@@ -691,7 +722,7 @@ public sealed partial class SmartSelectionEngine
     private SmartContextEntry GetCurrentContextLocked(long now)
     {
         if (string.IsNullOrEmpty(_currentContextHash))
-            _currentContextHash = FileUtils.Sha256Hex("mihomo:default:" + AppConstants.DefaultTestUrl)[..32];
+            _currentContextHash = FileUtils.Sha256Hex("dart:default:" + AppConstants.DefaultTestUrl)[..32];
 
         if (!_storeDoc.Contexts.TryGetValue(_currentContextHash, out var ctx))
         {

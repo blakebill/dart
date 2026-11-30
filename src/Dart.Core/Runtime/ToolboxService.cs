@@ -34,7 +34,7 @@ public sealed partial class ToolboxService
     private readonly AppStore _store;
     private readonly CoreManager _core;
     private readonly ClashApiClient _api;
-    private readonly Func<Task<(HydratedSubscription Profile, BuiltMihomoConfig Built)>> _buildCurrentConfig;
+    private readonly Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> _buildCurrentConfig;
 
     [GeneratedRegex(@"line\s+(\d+)(?:,\s*column\s+(\d+))?", RegexOptions.IgnoreCase)]
     private static partial Regex YamlLineRegex();
@@ -52,7 +52,7 @@ public sealed partial class ToolboxService
         AppStore store,
         CoreManager core,
         ClashApiClient api,
-        Func<Task<(HydratedSubscription Profile, BuiltMihomoConfig Built)>> buildCurrentConfig)
+        Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> buildCurrentConfig)
     {
         _store = store;
         _core = core;
@@ -188,7 +188,7 @@ public sealed partial class ToolboxService
         var tuples = new List<(string, string, string)>();
         foreach (var line in parsed.Rules)
         {
-            if (!MihomoConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var target, out _))
+            if (!CoreConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var target, out _))
                 continue;
             if (type == "MATCH")
                 tuples.Add(("MATCH", "", target));
@@ -392,10 +392,11 @@ public sealed partial class ToolboxService
                 var ptr = buf + 4;
                 if (af == Win32Native.AF_INET)
                 {
-                    var rowSize = Marshal.SizeOf<Win32Native.MIB_TCPROW_OWNER_PID>();
+                    var rowSize = System.Runtime.CompilerServices.Unsafe.SizeOf<Win32Native.MIB_TCPROW_OWNER_PID>();
                     for (var i = 0; i < numEntries; i++)
                     {
-                        var row = Marshal.PtrToStructure<Win32Native.MIB_TCPROW_OWNER_PID>(ptr + i * rowSize);
+                        Win32Native.MIB_TCPROW_OWNER_PID row;
+                        unsafe { row = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<Win32Native.MIB_TCPROW_OWNER_PID>((void*)(ptr + i * rowSize)); }
                         if (row.dwState != Win32Native.MIB_TCP_STATE_LISTEN) continue;
                         var port = ((int)(row.dwLocalPort & 0xFF) << 8) | (int)((row.dwLocalPort >> 8) & 0xFF);
                         var isLoopbackOrAny = row.dwLocalAddr == 0 || row.dwLocalAddr == 0x0100007F;
@@ -405,10 +406,11 @@ public sealed partial class ToolboxService
                 }
                 else
                 {
-                    var rowSize = Marshal.SizeOf<Win32Native.MIB_TCP6ROW_OWNER_PID>();
+                    var rowSize = System.Runtime.CompilerServices.Unsafe.SizeOf<Win32Native.MIB_TCP6ROW_OWNER_PID>();
                     for (var i = 0; i < numEntries; i++)
                     {
-                        var row = Marshal.PtrToStructure<Win32Native.MIB_TCP6ROW_OWNER_PID>(ptr + i * rowSize);
+                        Win32Native.MIB_TCP6ROW_OWNER_PID row;
+                        unsafe { row = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<Win32Native.MIB_TCP6ROW_OWNER_PID>((void*)(ptr + i * rowSize)); }
                         if (row.dwState != Win32Native.MIB_TCP_STATE_LISTEN) continue;
                         var port = ((int)(row.dwLocalPort & 0xFF) << 8) | (int)((row.dwLocalPort >> 8) & 0xFF);
                         map.TryAdd(port, (int)row.dwOwningPid);
@@ -860,6 +862,9 @@ public sealed partial class ToolboxService
     public async Task<NetworkDiagResult> RunNetworkDiagnosticsAsync(bool systemProxyEnabled, CancellationToken ct = default)
     {
         var settings = _store.GetSettings();
+        var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
+        var coreDisplay = AppConstants.CoreDisplayName(activeCore);
+        var isFletch = activeCore == AppConstants.CoreTypeFletch;
         var checks = new List<NetworkDiagCheck>();
 
         var bin = _core.ResolveBinaryPath();
@@ -867,7 +872,7 @@ public sealed partial class ToolboxService
         {
             Id = "coreInstalled",
             Status = bin != null ? "pass" : "fail",
-            Detail = bin ?? "Mihomo binary missing"
+            Detail = bin != null ? $"{coreDisplay} ({bin})" : $"{coreDisplay} binary missing"
         });
 
         var running = _core.IsRunning;
@@ -875,7 +880,7 @@ public sealed partial class ToolboxService
         {
             Id = "coreRunning",
             Status = running ? "pass" : "warn",
-            Detail = running ? $"PID {_core.ProcessId}" : "Core stopped"
+            Detail = running ? $"{coreDisplay} PID {_core.ProcessId}" : $"{coreDisplay} stopped"
         });
 
         var sw = Stopwatch.StartNew();
@@ -898,17 +903,25 @@ public sealed partial class ToolboxService
             DurationMs = sw.ElapsedMilliseconds
         });
 
+        FletchInfoResponse? fletchInfo = null;
         sw.Restart();
         if (running)
         {
             try
             {
                 var ver = await _api.GetVersionAsync(ct).ConfigureAwait(false);
+                if (isFletch)
+                {
+                    try { fletchInfo = await _api.GetFletchInfoAsync(ct).ConfigureAwait(false); } catch { }
+                }
+                var apiDetail = fletchInfo != null
+                    ? $"Fletch v{fletchInfo.Version ?? ver?.Version ?? "0.1.0"}"
+                    : (ver?.Version != null ? $"{coreDisplay} v{ver.Version}" : $"{coreDisplay} Authenticated");
                 checks.Add(new NetworkDiagCheck
                 {
                     Id = "clashApi",
                     Status = "pass",
-                    Detail = ver?.Version ?? "Authenticated",
+                    Detail = apiDetail,
                     DurationMs = sw.ElapsedMilliseconds
                 });
             }
@@ -925,7 +938,45 @@ public sealed partial class ToolboxService
         }
         else
         {
-            checks.Add(new NetworkDiagCheck { Id = "clashApi", Status = "skip", Detail = "Core stopped" });
+            checks.Add(new NetworkDiagCheck { Id = "clashApi", Status = "skip", Detail = $"{coreDisplay} stopped" });
+        }
+
+        if (isFletch)
+        {
+            if (running && fletchInfo != null)
+            {
+                var backend = fletchInfo.GeodataBackend ?? "none";
+                var isMmap = string.Equals(backend, "fgd-mmap", StringComparison.OrdinalIgnoreCase);
+                checks.Add(new NetworkDiagCheck
+                {
+                    Id = "geodataBackend",
+                    Status = isMmap ? "pass" : "warn",
+                    Detail = isMmap
+                        ? $"Fast Rule Index ({fletchInfo.FgdGeositeCategories} GeoSite / {fletchInfo.FgdGeoipCategories} GeoIP)"
+                        : $"{backend} (rebuild fletch.fgd for faster startup & lower memory)"
+                });
+            }
+            else if (FileUtils.TryReadFletchGeoHeader(_core.FletchGeoDataPath, out var gsCount, out var giCount, out _))
+            {
+                var stale = _core.IsFletchGeoDataStaleOrMissing();
+                checks.Add(new NetworkDiagCheck
+                {
+                    Id = "geodataBackend",
+                    Status = stale ? "warn" : "pass",
+                    Detail = stale
+                        ? $"fletch.fgd stale ({gsCount} GeoSite / {giCount} GeoIP)"
+                        : $"fletch.fgd ready ({gsCount} GeoSite / {giCount} GeoIP)"
+                });
+            }
+            else
+            {
+                checks.Add(new NetworkDiagCheck
+                {
+                    Id = "geodataBackend",
+                    Status = "warn",
+                    Detail = "fletch.fgd not compiled"
+                });
+            }
         }
 
         var regActive = SystemProxyService.IsProxyActiveFor(settings.MixedPort);
@@ -1006,7 +1057,7 @@ public sealed partial class ToolboxService
         return new NetworkDiagResult
         {
             GeneratedAt = DateTimeOffset.UtcNow.ToString("O"),
-            CoreType = "mihomo",
+            CoreType = AppConstants.NormalizeCoreType(_store.GetSettings().CoreType),
             Checks = checks,
             PassCount = checks.Count(c => c.Status == "pass"),
             WarnCount = checks.Count(c => c.Status == "warn"),
@@ -1065,6 +1116,9 @@ public sealed partial class ToolboxService
         var fullProfile = _store.GetSubscription(profile.Id, includeRaw: true) ?? profile;
         var rawSource = fullProfile.Raw ?? "";
 
+        var settings = _store.GetSettings();
+        var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
+        var coreDisplay = AppConstants.CoreDisplayName(activeCore);
         var bin = _core.ResolveBinaryPath();
         string valStatus;
         string valMessage;
@@ -1073,7 +1127,7 @@ public sealed partial class ToolboxService
         if (bin == null)
         {
             valStatus = "missing";
-            valMessage = "Mihomo binary is not installed.";
+            valMessage = $"{coreDisplay} binary is not installed.";
         }
         else
         {
@@ -1091,9 +1145,9 @@ public sealed partial class ToolboxService
             }
         }
 
-        var settings = _store.GetSettings();
         return new ConfigCheckResult
         {
+            CoreType = activeCore,
             SourceName = fullProfile.Name,
             SourceFormat = fullProfile.Format,
             SourceNodes = fullProfile.Nodes.Count,
@@ -1107,6 +1161,8 @@ public sealed partial class ToolboxService
             ErrorColumn = errCol,
             GeneratedNodes = built.GeneratedNodes,
             DroppedNodes = built.DroppedNodes,
+            IncompatibleNodes = built.IncompatibleNodes,
+            IncompatibleReasons = [.. built.IncompatibleReasons],
             GeneratedRules = built.GeneratedRules,
             TunEnabled = settings.EnableTun,
             DnsMode = settings.EnableDnsOverride ? (settings.EnableTun ? "fake-ip" : "redir-host (override)") : "redir-host",
@@ -1125,7 +1181,14 @@ public sealed partial class ToolboxService
         var diag = await RunNetworkDiagnosticsAsync(systemProxyOn, ct).ConfigureAwait(false);
         var ver = await _core.GetCoreVersionAsync(ct).ConfigureAwait(false);
         var settings = _store.GetSettings();
+        var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
+        var coreDisplay = AppConstants.CoreDisplayName(activeCore);
         var activeSub = _store.GetSubscriptionMetadata(_store.ActiveSubId);
+        FletchInfoResponse? fletchInfo = null;
+        if (activeCore == AppConstants.CoreTypeFletch && _core.IsRunning)
+        {
+            try { fletchInfo = await _api.GetFletchInfoAsync(ct).ConfigureAwait(false); } catch { }
+        }
 
         foreach (var check in diag.Checks)
             check.Detail = RedactText(check.Detail, secrets);
@@ -1158,10 +1221,17 @@ public sealed partial class ToolboxService
             writer.WriteEndObject();
 
             writer.WriteStartObject("runtime");
-            writer.WriteString("core", "Mihomo");
+            writer.WriteString("core", coreDisplay);
+            writer.WriteString("coreType", activeCore);
             writer.WriteString("coreVersion", ver ?? "missing");
             writer.WriteBoolean("running", _core.IsRunning);
             writer.WriteBoolean("systemProxy", systemProxyOn);
+            if (fletchInfo != null)
+            {
+                writer.WriteString("geodataBackend", fletchInfo.GeodataBackend ?? "none");
+                writer.WriteNumber("fgdGeositeCategories", fletchInfo.FgdGeositeCategories);
+                writer.WriteNumber("fgdGeoipCategories", fletchInfo.FgdGeoipCategories);
+            }
             writer.WriteNumber("profileCount", _store.ListSubscriptions().Count);
             if (activeSub != null)
             {
@@ -1174,6 +1244,7 @@ public sealed partial class ToolboxService
             writer.WriteEndObject();
 
             writer.WriteStartObject("settings");
+            writer.WriteString("coreType", activeCore);
             writer.WriteNumber("mixedPort", settings.MixedPort);
             writer.WriteNumber("clashApiPort", settings.ClashApiPort);
             writer.WriteString("logLevel", settings.LogLevel);

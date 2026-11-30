@@ -138,8 +138,9 @@ public sealed partial class MainWindow
             VirtualKey.Number3 => "subs",
             VirtualKey.Number4 => "rules",
             VirtualKey.Number5 => "conns",
-            VirtualKey.Number6 => "logs",
-            VirtualKey.Number7 => "tools",
+            VirtualKey.Number6 => "dns",
+            VirtualKey.Number7 => "logs",
+            VirtualKey.Number8 => "tools",
             _ => null
         };
         if (tab != null)

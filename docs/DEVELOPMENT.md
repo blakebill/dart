@@ -10,7 +10,7 @@ This guide covers environment setup, building, debugging, testing, packaging, an
 | .NET SDK | `.NET 10` (`10.0.100+`, pinned in `global.json` with `rollForward: latestFeature`) | Compiling `Dart.Core`, `Dart.App`, and `Dart.Tests` |
 | PowerShell | Windows PowerShell 5.1+ or PowerShell 7 (`pwsh`) | Running `scripts/*.ps1` |
 | Velopack CLI (`vpk`) | Pinned in `dotnet-tools.json` (`1.2.161`, restored via `dotnet tool restore`) | Installer & delta patch packaging (`Dart-win-Setup.exe`, `.nupkg`, `releases.win.json`) |
-| VS 2022/2026 C++ Build Tools *(optional)* | MSVC `link.exe` + Windows SDK | Required only for `-NativeAot` publishing (`-p:EnableNativeAot=true`) |
+| VS 2022/2026 C++ Build Tools | MSVC `link.exe` + Windows SDK | Required for default NativeAOT release publishing (`-p:EnableNativeAot=true`; optional when using `-CoreClr`) |
 
 Core NuGet dependencies (managed in project files and monitored by `.github/dependabot.yml`):
 - `Dart.Core`: `YamlDotNet` (`16.3.0`); exposes internal APIs to `Dart.Tests` via `<InternalsVisibleTo Include="Dart.Tests" />`
@@ -105,7 +105,7 @@ Test suites in `tests/Dart.Tests/`:
 ### Local Packaging (`scripts/build-installer.ps1`)
 
 ```powershell
-# Default build: fetch core (if missing) + tests + win-x64 publish + portable ZIPs + Velopack installer & delta packages + SBOM/checksums
+# Default NativeAOT build: fetch core (if missing) + tests + NativeAOT win-x64 publish + portable ZIPs + Velopack installer & delta packages + SBOM/checksums
 ./scripts/build-installer.ps1
 
 # Local Velopack build without downloading prior GitHub releases for delta generation
@@ -114,8 +114,8 @@ Test suites in `tests/Dart.Tests/`:
 # Portable ZIP only
 ./scripts/build-installer.ps1 -PortableOnly
 
-# Optional NativeAOT build (requires MSVC C++ Desktop Build Tools)
-./scripts/build-installer.ps1 -NativeAot
+# Fallback CoreCLR build (when MSVC C++ Desktop Build Tools are unavailable)
+./scripts/build-installer.ps1 -CoreClr
 
 # Override version, pass GitHub token for delta fetch, and skip redundant tests/core fetch
 ./scripts/build-installer.ps1 -Version 1.1.0 -SkipTests -SkipFetchCore -GitHubToken $env:GITHUB_TOKEN
@@ -137,7 +137,7 @@ For Velopack installs, `VelopackLifecycle` + `LegacyInstallMigrationService` aut
 ### CI / GitHub Actions
 
 - **`.github/workflows/ci.yml`**: Runs on pushes to `main` and `CW` and on pull requests (`windows-2025`): `build-and-test` runs `.NET 10` restore, Release x64 build, xUnit suite, and `./scripts/run-ui-selftest.ps1 -NoBuild`; `native-aot-verify` publishes with `-p:EnableNativeAot=true` and runs `./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe`.
-- **`.github/workflows/release.yml`**: Runs on `v*` tags or manual `workflow_dispatch` (optional `mihomo_version`, `tag`, `prerelease`, `publish`). Restores `vpk` via `dotnet tool restore`, runs `./scripts/build-installer.ps1 -Version $ver -SkipTests -SkipFetchCore -GitHubToken $env:GH_TOKEN` to build portable ZIP, Velopack installer/delta packages, SBOM, and `SHA256SUMS.txt`, and publishes all `release/*` assets to GitHub Releases.
+- **`.github/workflows/release.yml`**: Runs on `v*` tags or manual `workflow_dispatch` (optional `mihomo_version`, `tag`, `prerelease`, `publish`). Restores `vpk` via `dotnet tool restore`, runs `./scripts/build-installer.ps1 -Version $ver -NativeAot -SkipTests -SkipFetchCore -GitHubToken $env:GH_TOKEN` to build NativeAOT portable ZIPs, Velopack installer/delta packages, SBOM, and `SHA256SUMS.txt`, runs `./scripts/run-ui-selftest.ps1 -ExePath publish/Dart/Dart.exe` to gate the release binary, and publishes all `release/*` assets to GitHub Releases.
 
 ## 6. Coding & Repository Conventions
 

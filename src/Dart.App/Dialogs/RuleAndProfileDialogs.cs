@@ -209,6 +209,7 @@ public static partial class AppDialogs
                 await ctrl.RestartCoreIfRunningAsync();
                 ctrl.RaiseStateChanged();
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex)
             {
                 e.Cancel = true;
@@ -295,6 +296,7 @@ public static partial class AppDialogs
                 await ctrl.RestartCoreIfRunningAsync();
                 ctrl.RaiseStateChanged();
             }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); e.Cancel = true; }
             finally { d.Complete(); }
         };

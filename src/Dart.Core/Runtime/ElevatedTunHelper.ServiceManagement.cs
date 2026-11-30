@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using Dart.Core.Models;
 using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
@@ -18,7 +19,7 @@ public static partial class ElevatedTunHelperServer
 {
     // ==================== SERVICE INSTALL / UNINSTALL / QUERY HELPERS ====================
 
-    internal static bool CanStartInstalledServiceWithoutElevation(string? currentMihomoBin = null)
+    internal static bool CanStartInstalledServiceWithoutElevation(string? currentCoreBin = null)
     {
         try
         {
@@ -26,7 +27,7 @@ public static partial class ElevatedTunHelperServer
             var ownerSid = WindowsIdentity.GetCurrent().User?.Value;
             if (string.IsNullOrWhiteSpace(exePath) || string.IsNullOrWhiteSpace(ownerSid))
                 return false;
-            return IsServiceInstalledAndMatching(exePath, currentMihomoBin, ownerSid, out _);
+            return IsServiceInstalledAndMatching(exePath, currentCoreBin, ownerSid, out _);
         }
         catch
         {
@@ -35,20 +36,34 @@ public static partial class ElevatedTunHelperServer
     }
 
     internal static bool IsServiceInstalledAndMatching(string exePath, string ownerSid, out uint currentState) =>
-        IsServiceInstalledAndMatching(exePath, currentMihomoBin: null, ownerSid, out currentState);
+        IsServiceInstalledAndMatching(exePath, currentCoreBin: null, ownerSid, out currentState);
 
-    internal static bool IsServiceInstalledAndMatching(string exePath, string? currentMihomoBin, string ownerSid, out uint currentState)
+    internal static bool IsServiceInstalledAndMatching(string exePath, string? currentCoreBin, string ownerSid, out uint currentState)
     {
         currentState = 0;
-        if (!File.Exists(ProtectedServiceExePath) || !File.Exists(ProtectedServiceMihomoPath))
-            return false;
-        if (HasReparsePointInPath(ProtectedServiceExePath) || HasReparsePointInPath(ProtectedServiceMihomoPath))
+        if (!File.Exists(ProtectedServiceExePath) || HasReparsePointInPath(ProtectedServiceExePath))
             return false;
         if (!FilesHaveSameSha256(exePath, ProtectedServiceExePath))
             return false;
-        if (!string.IsNullOrWhiteSpace(currentMihomoBin) && File.Exists(currentMihomoBin) &&
-            !FilesHaveSameSha256(currentMihomoBin, ProtectedServiceMihomoPath))
-            return false;
+
+        if (!string.IsNullOrWhiteSpace(currentCoreBin) && File.Exists(currentCoreBin))
+        {
+            var binName = Path.GetFileName(currentCoreBin);
+            if (!IsPermittedCoreBinaryName(binName))
+                return false;
+            var protectedCore = Path.Combine(ProtectedServiceDirectory, binName);
+            if (!File.Exists(protectedCore) || HasReparsePointInPath(protectedCore))
+                return false;
+            if (!FilesHaveSameSha256(currentCoreBin, protectedCore))
+                return false;
+        }
+        else
+        {
+            var hasMihomo = File.Exists(ProtectedServiceMihomoPath) && !HasReparsePointInPath(ProtectedServiceMihomoPath);
+            var hasFletch = File.Exists(ProtectedServiceFletchPath) && !HasReparsePointInPath(ProtectedServiceFletchPath);
+            if (!hasMihomo && !hasFletch)
+                return false;
+        }
 
         var scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
         if (scm == 0) return false;
@@ -127,19 +142,17 @@ public static partial class ElevatedTunHelperServer
         }
     }
 
-    public static void InstallAndStartService(string ownerSid, string? mihomoBinPath = null)
+    public static void InstallAndStartService(string ownerSid, string? coreBinPath = null)
     {
         var validatedSid = new SecurityIdentifier(ownerSid.Trim()).Value;
         var exePath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
             throw new InvalidOperationException("Cannot locate Dart.exe to install Dart TUN service.");
 
-        var resolvedMihomo = ResolveMihomoForServiceInstall(exePath, mihomoBinPath)
-            ?? throw new FileNotFoundException("Cannot locate mihomo.exe to stage into protected Dart TUN service directory.");
-
-        // One-time cleanup of any previously wedged/disconnected Dart Wintun devnodes (e.g. Problem 0x1F)
-        // before LocalSystem creates a clean Dart TUN adapter. Never runs on normal start/stop.
-        TunAdapterService.CleanupBrokenDartTunAdaptersAsync().GetAwaiter().GetResult();
+        var resolvedMihomo = ResolveCoreForServiceInstall(exePath, coreBinPath, AppConstants.MihomoBinaryName);
+        var resolvedFletch = ResolveCoreForServiceInstall(exePath, coreBinPath, AppConstants.FletchBinaryName);
+        if (resolvedMihomo == null && resolvedFletch == null)
+            throw new FileNotFoundException("Cannot locate mihomo.exe or fletch.exe to stage into protected Dart TUN service directory.");
 
         // While elevated, also migrate any legacy HighestAvailable or old-path \Dart-AutoStart task
         // to the current user-facing Dart.exe with LeastPrivilege so future reboots always launch this install.
@@ -150,10 +163,16 @@ public static partial class ElevatedTunHelperServer
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to open Service Control Manager.");
         try
         {
-            // Stop and remove any running service BEFORE overwriting files in ProtectedServiceDirectory
+            // Stop and remove any running service FIRST so the old core cleanly releases its Wintun
+            // session/adapter BEFORE we inspect or remove any broken Wintun devnodes or overwrite binaries.
             RemoveExistingService(scm);
 
-            StageProtectedServiceBinaries(exePath, resolvedMihomo);
+            // Give Windows PnP a brief moment to finish closing the previous adapter cleanly,
+            // then clean up any remaining disconnected/wedged Dart-only Wintun devnodes.
+            Thread.Sleep(250);
+            TunAdapterService.CleanupBrokenDartTunAdaptersAsync().GetAwaiter().GetResult();
+
+            StageProtectedServiceBinaries(exePath, resolvedMihomo, resolvedFletch);
 
             var binCmd = BuildServiceBinaryCommand(ProtectedServiceExePath, validatedSid);
             var svc = CreateServiceW(
@@ -218,24 +237,27 @@ public static partial class ElevatedTunHelperServer
         }
     }
 
-    private static string? ResolveMihomoForServiceInstall(string dartExePath, string? preferredMihomoPath)
+    private static string? ResolveCoreForServiceInstall(string dartExePath, string? preferredCorePath, string targetFileName)
     {
-        if (!string.IsNullOrWhiteSpace(preferredMihomoPath))
+        if (!string.IsNullOrWhiteSpace(preferredCorePath))
         {
-            var full = Path.GetFullPath(preferredMihomoPath.Trim().Trim('"'));
-            if (string.Equals(Path.GetFileName(full), "mihomo.exe", StringComparison.OrdinalIgnoreCase) &&
+            var full = Path.GetFullPath(preferredCorePath.Trim().Trim('"'));
+            if (string.Equals(Path.GetFileName(full), targetFileName, StringComparison.OrdinalIgnoreCase) &&
                 File.Exists(full) && !HasReparsePointInPath(full))
             {
                 return full;
             }
         }
 
+        var subdir = string.Equals(targetFileName, AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase)
+            ? "fletch"
+            : "mihomo";
         var appDir = Path.GetDirectoryName(dartExePath) ?? "";
         string[] fallbacks =
         [
-            Path.Combine(appDir, "bin", "mihomo", "mihomo.exe"),
-            Path.Combine(appDir, "bin", "mihomo.exe"),
-            Path.Combine(appDir, "resources", "bin", "mihomo", "mihomo.exe")
+            Path.Combine(appDir, "bin", subdir, targetFileName),
+            Path.Combine(appDir, "bin", targetFileName),
+            Path.Combine(appDir, "resources", "bin", subdir, targetFileName)
         ];
         foreach (var cand in fallbacks)
         {
@@ -245,7 +267,7 @@ public static partial class ElevatedTunHelperServer
         return null;
     }
 
-    private static void StageProtectedServiceBinaries(string sourceDartExe, string sourceMihomoExe)
+    private static void StageProtectedServiceBinaries(string sourceDartExe, string? sourceMihomoExe, string? sourceFletchExe)
     {
         var srcDir = Path.GetDirectoryName(Path.GetFullPath(sourceDartExe))
             ?? throw new InvalidOperationException("Cannot resolve Dart executable directory.");
@@ -274,7 +296,7 @@ public static partial class ElevatedTunHelperServer
             }
 
             var name = Path.GetFileName(file);
-            if (name.Equals("mihomo.exe", StringComparison.OrdinalIgnoreCase))
+            if (IsPermittedCoreBinaryName(name))
                 continue;
 
             File.Copy(file, Path.Combine(dstDir, name), overwrite: true);
@@ -284,8 +306,11 @@ public static partial class ElevatedTunHelperServer
         if (!File.Exists(ProtectedServiceExePath))
             File.Copy(sourceDartExe, ProtectedServiceExePath, overwrite: true);
 
-        // Pin mihomo.exe strictly inside the admin-only protected service directory
-        File.Copy(sourceMihomoExe, ProtectedServiceMihomoPath, overwrite: true);
+        // Pin permitted core binaries strictly inside the admin-only protected service directory
+        if (!string.IsNullOrWhiteSpace(sourceMihomoExe) && File.Exists(sourceMihomoExe))
+            File.Copy(sourceMihomoExe, ProtectedServiceMihomoPath, overwrite: true);
+        if (!string.IsNullOrWhiteSpace(sourceFletchExe) && File.Exists(sourceFletchExe))
+            File.Copy(sourceFletchExe, ProtectedServiceFletchPath, overwrite: true);
         ApplyProtectedDirectoryAcl(dstDir);
     }
 
@@ -463,7 +488,8 @@ public static partial class ElevatedTunHelperServer
         {
             if (!QueryServiceConfigW(svc, buf, needed, out _))
                 return false;
-            var cfg = Marshal.PtrToStructure<QUERY_SERVICE_CONFIGW>(buf);
+            QUERY_SERVICE_CONFIGW cfg;
+            unsafe { cfg = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<QUERY_SERVICE_CONFIGW>((void*)buf); }
             binaryPathName = cfg.lpBinaryPathName != 0 ? (Marshal.PtrToStringUni(cfg.lpBinaryPathName) ?? "") : "";
             startAccount = cfg.lpServiceStartName != 0 ? (Marshal.PtrToStringUni(cfg.lpServiceStartName) ?? "") : "";
             return true;

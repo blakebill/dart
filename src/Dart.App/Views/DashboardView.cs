@@ -270,6 +270,7 @@ public sealed partial class DashboardView : Page, IShellPage
             {
                 _modeSelectorBar.IsEnabled = false;
                 try { await _ctrl.SetClashModeAsync(modeKey); }
+                catch (OperationSupersededException) { }
                 catch (Exception ex)
                 {
                     _ctrl.RaiseToast(ex.Message, true);
@@ -285,6 +286,7 @@ public sealed partial class DashboardView : Page, IShellPage
             var want = _sysProxySwitch.IsOn;
             _sysProxySwitch.IsEnabled = false;
             try { await _ctrl.SetSystemProxyAsync(want); }
+            catch (OperationSupersededException) { }
             catch (Exception ex)
             {
                 _ctrl.RaiseToast(ex.Message, true);
@@ -318,6 +320,7 @@ public sealed partial class DashboardView : Page, IShellPage
                     _suppressSwitchEvents = false;
                 }
             }
+            catch (OperationSupersededException) { }
             catch (TunElevationCanceledException ex)
             {
                 _suppressSwitchEvents = true;
@@ -441,6 +444,7 @@ public sealed partial class DashboardView : Page, IShellPage
             _qaTestRing.Visibility = Visibility.Visible;
             _qaTestRing.IsActive = true;
             try { await _ctrl.TestAllNodesDelayAsync(); }
+            catch (OperationSupersededException) { }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             finally
             {
@@ -792,23 +796,31 @@ public sealed partial class DashboardView : Page, IShellPage
         _masterPowerBtn.Style = st.Running ? null : UiKit.TryGetStyle("AccentButtonStyle");
         ToolTipService.SetToolTip(_masterPowerBtn, $"{_masterPowerLabel.Text} (Alt+K)");
 
+        var isFletch = st.CoreType == AppConstants.CoreTypeFletch;
+        var coreLabel = isFletch
+            ? (string.IsNullOrEmpty(st.CoreVersion) ? "Fletch" : $"Fletch v{st.CoreVersion}")
+            : (string.IsNullOrEmpty(st.CoreVersion) ? "Mihomo" : $"Mihomo v{st.CoreVersion}");
+        var fgdTag = isFletch && string.Equals(st.GeodataBackend, "fgd-mmap", StringComparison.OrdinalIgnoreCase)
+            ? (isEn ? " · Fast Rules" : " · 规则加速")
+            : "";
+
         if (st.Running)
         {
-            _heroHeadline.Text = isEn ? "Core Running" : "内核运行中";
+            _heroHeadline.Text = isEn ? $"{AppConstants.CoreDisplayName(st.CoreType)} Running" : $"{AppConstants.CoreDisplayName(st.CoreType)} 运行中";
             _heroStateBadgeHost.Child = UiKit.MakeBadge(
                 st.TunOn ? "Dart TUN" : (st.SystemProxyOn ? (isEn ? "System Proxy" : "系统代理") : (isEn ? "Listening" : "本地监听")),
                 st.TunOn ? "teal" : "pass");
             _heroSubtitle.Text = isEn
-                ? $"Proxy port {settings.MixedPort} · API port {settings.ClashApiPort}"
-                : $"代理端口 {settings.MixedPort} · 控制端口 {settings.ClashApiPort}";
+                ? $"{coreLabel}{fgdTag} · Proxy {settings.MixedPort} · API {settings.ClashApiPort}"
+                : $"{coreLabel}{fgdTag} · 代理端口 {settings.MixedPort} · 控制端口 {settings.ClashApiPort}";
         }
         else
         {
-            _heroHeadline.Text = isEn ? "Core Stopped" : "内核已停止";
+            _heroHeadline.Text = isEn ? $"{AppConstants.CoreDisplayName(st.CoreType)} Stopped" : $"{AppConstants.CoreDisplayName(st.CoreType)} 已停止";
             _heroStateBadgeHost.Child = UiKit.MakeBadge(I18n.T("status.stopped", lang));
             _heroSubtitle.Text = isEn
-                ? $"Proxy port {settings.MixedPort} · Click Start Core to enable service"
-                : $"代理端口 {settings.MixedPort} · 点击「启动内核」以启用服务";
+                ? $"{coreLabel} · Proxy port {settings.MixedPort} · Click Start Core to enable service"
+                : $"{coreLabel} · 代理端口 {settings.MixedPort} · 点击「启动内核」以启用服务";
         }
 
         var cachedDelay = st.ResolvedNode != null ? _ctrl.Api.GetCachedDelay(st.ResolvedNode) : null;
@@ -842,7 +854,9 @@ public sealed partial class DashboardView : Page, IShellPage
             : (isEn ? "Capture all system traffic via Dart TUN without restarting the app (UAC elevation required once)" : "通过 Dart TUN 虚拟网卡接管全局流量，无需重启软件（首次开启将请求一次管理员授权）"));
         _suppressSwitchEvents = false;
 
-        _missingCoreBar.Message = I18n.T("dash.missingCore", lang);
+        _missingCoreBar.Message = isFletch
+            ? I18n.T("dash.missingFletch", lang)
+            : I18n.T("dash.missingCore", lang);
         _missingCoreBar.IsOpen = !st.CoreInstalled;
         _missingCoreBar.Visibility = !st.CoreInstalled ? Visibility.Visible : Visibility.Collapsed;
 

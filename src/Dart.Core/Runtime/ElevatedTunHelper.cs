@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using Dart.Core.Models;
 using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
@@ -21,27 +22,41 @@ public sealed class TunElevationCanceledException : OperationCanceledException
 
 public sealed class TunHelperStartRequest
 {
+    public string CoreType { get; set; } = AppConstants.CoreTypeFletch;
     public string BinPath { get; set; } = "";
     public string ConfigYamlPath { get; set; } = "";
-    public string MihomoDirectory { get; set; } = "";
+    public string CoreDataDirectory { get; set; } = "";
     public string RuntimeDirectory { get; set; } = "";
     public bool EnableTun { get; set; } = true;
+
+    [System.Text.Json.Serialization.JsonPropertyName("mihomoDirectory")]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? LegacyMihomoDirectory
+    {
+        get => null;
+        set
+        {
+            if (string.IsNullOrEmpty(CoreDataDirectory) && !string.IsNullOrWhiteSpace(value))
+                CoreDataDirectory = value;
+        }
+    }
 }
 
 /// <summary>
 /// Manages the on-demand <c>NT AUTHORITY\SYSTEM</c> Windows Service (<c>DartTunService</c>) embedded
-/// inside <c>Dart.exe</c> so <c>mihomo.exe</c> can create and start the <c>Dart TUN</c> Wintun virtual
-/// adapter reliably on Windows 10/11 (including builds where user-token elevated processes fail
-/// Wintun PnP initialization with <c>0xC00002F0</c>) — with zero app restarts and zero repeated UAC prompts.
+/// inside <c>Dart.exe</c> so the active core (<c>fletch.exe</c> / <c>mihomo.exe</c>) can create and start
+/// the <c>Dart TUN</c> Wintun virtual adapter reliably on Windows 10/11 (including builds where user-token
+/// elevated processes fail Wintun PnP initialization with <c>0xC00002F0</c>) — with zero app restarts and
+/// zero repeated UAC prompts.
 ///
 /// Security &amp; lifecycle guarantees:
 /// - Installed once as <c>SERVICE_DEMAND_START</c> under <c>LocalSystem</c> with a least-privilege Service DACL
 ///   granting only <c>QUERY_CONFIG | QUERY_STATUS | START | STOP</c> to the installing user SID.
 /// - Named Pipe ACL restricts access strictly to the owner SID + LocalSystem + Administrators, and every
 ///   connected client is additionally verified via <c>RunAsClient</c> + <c>GetNamedPipeClientProcessId</c>.
-/// - <c>START</c> strictly validates that <c>BinPath</c> is an existing <c>mihomo.exe</c> and <c>ConfigYamlPath</c>
-///   is an existing <c>.yaml</c> file inside <c>MihomoDirectory</c>.
-/// - <c>mihomo.exe</c> is bound to a <c>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</c> Job Object and torn down
+/// - <c>START</c> strictly validates that <c>BinPath</c> is an existing permitted core binary (<c>fletch.exe</c>
+///   or <c>mihomo.exe</c>) and <c>ConfigYamlPath</c> is an existing <c>.yaml</c> file inside <c>CoreDataDirectory</c>.
+/// - The spawned core process is bound to a <c>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</c> Job Object and torn down
 ///   immediately if the GUI disconnects, exits, or crashes.
 /// - Auto-stops cleanly (<c>SERVICE_STOPPED</c>) a few seconds after the GUI disconnects so zero idle
 ///   background daemon lingers when Dart is closed.
@@ -63,7 +78,14 @@ public static partial class ElevatedTunHelperServer
         Path.Combine(ProtectedServiceDirectory, "Dart.exe");
 
     public static string ProtectedServiceMihomoPath =>
-        Path.Combine(ProtectedServiceDirectory, "mihomo.exe");
+        Path.Combine(ProtectedServiceDirectory, AppConstants.MihomoBinaryName);
+
+    public static string ProtectedServiceFletchPath =>
+        Path.Combine(ProtectedServiceDirectory, AppConstants.FletchBinaryName);
+
+    public static bool IsPermittedCoreBinaryName(string? fileName) =>
+        string.Equals(fileName, AppConstants.MihomoBinaryName, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(fileName, AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase);
 
     private const uint SC_MANAGER_CONNECT = 0x0001;
     private const uint SC_MANAGER_CREATE_SERVICE = 0x0002;
@@ -103,12 +125,6 @@ public static partial class ElevatedTunHelperServer
     private const int ERROR_SERVICE_MARKED_FOR_DELETE = 1072;
     private const int ERROR_INSUFFICIENT_BUFFER = 122;
 
-    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-    private delegate void ServiceMainCallback(uint dwArgc, nint lpszArgv);
-
-    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-    private delegate uint ServiceHandlerExCallback(uint dwControl, uint dwEventType, nint lpEventData, nint lpContext);
-
     [StructLayout(LayoutKind.Sequential)]
     private struct SERVICE_TABLE_ENTRYW
     {
@@ -142,11 +158,11 @@ public static partial class ElevatedTunHelperServer
         public nint lpDisplayName;
     }
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern nint OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
+    [LibraryImport("advapi32.dll", EntryPoint = "OpenSCManagerW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial nint OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern nint CreateServiceW(
+    [LibraryImport("advapi32.dll", EntryPoint = "CreateServiceW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial nint CreateServiceW(
         nint hSCManager,
         string lpServiceName,
         string lpDisplayName,
@@ -161,66 +177,66 @@ public static partial class ElevatedTunHelperServer
         string? lpServiceStartName,
         string? lpPassword);
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern nint OpenServiceW(nint hSCManager, string lpServiceName, uint dwDesiredAccess);
+    [LibraryImport("advapi32.dll", EntryPoint = "OpenServiceW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial nint OpenServiceW(nint hSCManager, string lpServiceName, uint dwDesiredAccess);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseServiceHandle(nint hSCObject);
+    private static partial bool CloseServiceHandle(nint hSCObject);
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [LibraryImport("advapi32.dll", EntryPoint = "StartServiceW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool StartServiceW(nint hService, uint dwNumServiceArgs, nint lpServiceArgVectors);
+    private static partial bool StartServiceW(nint hService, uint dwNumServiceArgs, nint lpServiceArgVectors);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ControlService(nint hService, uint dwControl, out SERVICE_STATUS lpServiceStatus);
+    private static partial bool ControlService(nint hService, uint dwControl, out SERVICE_STATUS lpServiceStatus);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DeleteService(nint hService);
+    private static partial bool DeleteService(nint hService);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool QueryServiceStatus(nint hService, out SERVICE_STATUS lpServiceStatus);
+    private static partial bool QueryServiceStatus(nint hService, out SERVICE_STATUS lpServiceStatus);
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [LibraryImport("advapi32.dll", EntryPoint = "QueryServiceConfigW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool QueryServiceConfigW(nint hService, nint lpServiceConfig, uint cbBufSize, out uint pcbBytesNeeded);
+    private static partial bool QueryServiceConfigW(nint hService, nint lpServiceConfig, uint cbBufSize, out uint pcbBytesNeeded);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetServiceObjectSecurity(nint hService, uint dwSecurityInformation, nint lpSecurityDescriptor);
+    private static partial bool SetServiceObjectSecurity(nint hService, uint dwSecurityInformation, nint lpSecurityDescriptor);
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [LibraryImport("advapi32.dll", EntryPoint = "ConvertStringSecurityDescriptorToSecurityDescriptorW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+    private static partial bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
         string stringSecurityDescriptor,
         uint stringSDRevision,
         out nint securityDescriptor,
         out uint securityDescriptorSize);
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [LibraryImport("advapi32.dll", EntryPoint = "StartServiceCtrlDispatcherW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool StartServiceCtrlDispatcherW(nint lpServiceStartTable);
+    private static partial bool StartServiceCtrlDispatcherW(nint lpServiceStartTable);
 
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern nint RegisterServiceCtrlHandlerExW(string lpServiceName, ServiceHandlerExCallback lpHandlerProc, nint lpContext);
+    [LibraryImport("advapi32.dll", EntryPoint = "RegisterServiceCtrlHandlerExW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static unsafe partial nint RegisterServiceCtrlHandlerExW(
+        string lpServiceName,
+        delegate* unmanaged[Stdcall]<uint, uint, nint, nint, uint> lpHandlerProc,
+        nint lpContext);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
+    [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetServiceStatus(nint hServiceStatus, ref SERVICE_STATUS lpServiceStatus);
+    private static partial bool SetServiceStatus(nint hServiceStatus, ref SERVICE_STATUS lpServiceStatus);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern nint LocalFree(nint hMem);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial nint LocalFree(nint hMem);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
+    private static partial bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
 
-    // Keep native service callbacks rooted for process lifetime
-    private static ServiceMainCallback? _pinnedServiceMain;
-    private static ServiceHandlerExCallback? _pinnedHandlerEx;
     private static string _serviceOwnerSid = "";
 
     public static bool IsHelperInvocation(string[] args) =>
@@ -255,13 +271,13 @@ public static partial class ElevatedTunHelperServer
         if (args.Any(a => string.Equals(a, InstallServiceSwitchArg, StringComparison.OrdinalIgnoreCase)))
         {
             var ownerSid = ReadArgValue(args, "--owner-sid");
-            var mihomoBin = ReadArgValue(args, "--mihomo-bin");
+            var coreBin = ReadArgValue(args, "--core-bin") ?? ReadArgValue(args, "--mihomo-bin");
             var errFile = ReadArgValue(args, "--error-file");
             if (string.IsNullOrWhiteSpace(ownerSid))
                 return 2;
             try
             {
-                InstallAndStartService(ownerSid, mihomoBin);
+                InstallAndStartService(ownerSid, coreBin);
                 return 0;
             }
             catch (Exception ex)

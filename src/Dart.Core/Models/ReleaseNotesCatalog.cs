@@ -26,6 +26,43 @@ public static class ReleaseNotesCatalog
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new(StringComparer.OrdinalIgnoreCase)
     {
+        ["1.2.0"] = new ReleaseNotesEntry(
+            Version: "1.2.0",
+            TitleZh: "Dart Network Control v1.2.0 更新说明",
+            TitleEn: "What's New in Dart Network Control v1.2.0",
+            SubtitleZh: "全面迈向 .NET 10 NativeAOT 原生架构，带来更轻快的响应体验与更稳健的并发切换控制。",
+            SubtitleEn: "Now built with .NET 10 NativeAOT native compilation for faster startup, lower memory footprint, and rock-solid concurrent state transitions.",
+            Sections:
+            [
+                new ReleaseNoteSection(
+                    Glyph: "\uE945",
+                    HeadingZh: "原生 NativeAOT 架构与性能",
+                    HeadingEn: "NativeAOT Architecture & Performance",
+                    ItemsZh:
+                    [
+                        "正式启用 .NET 10 NativeAOT 原生发布，全部源码实现编译期源生成（零运行时反射、零运行时封送），分发体积更小、冷启动更轻快。",
+                        "重构实时流量流与万行级分流规则、订阅链接解析路径，采用 UTF-8 流式零分配读取与 Span 切片，大幅降低后台常驻时的内存抖动与 GC 压力。"
+                    ],
+                    ItemsEn:
+                    [
+                        "Enabled .NET 10 NativeAOT native publishing by default with full compile-time source generation (zero runtime reflection and zero runtime marshalling) for a smaller footprint and faster startup.",
+                        "Rebuilt live traffic streaming and large rule/subscription parsing paths using zero-allocation UTF-8 reading and Span slicing to reduce background memory churn."
+                    ]),
+                new ReleaseNoteSection(
+                    Glyph: "\uE968",
+                    HeadingZh: "并发协调与界面稳定性",
+                    HeadingEn: "Concurrency & UI Stability",
+                    ItemsZh:
+                    [
+                        "引入多车道并发操作协调器（OperationCoordinator），连续快速切换节点、模式、订阅、开关 TUN 或批量测速时可毫秒级优雅取消旧操作，避免状态错乱与误报错。",
+                        "修复从托盘恢复窗口后标题栏右上角关闭按钮偶发保持红色悬停高亮的问题，以及 NativeAOT 下分流规则与连接列表切页异常。"
+                    ],
+                    ItemsEn:
+                    [
+                        "Introduced a lane-isolated OperationCoordinator so rapid clicks across node switching, mode toggles, profile switches, TUN changes, and batch latency tests cancel superseded work cleanly without race conditions.",
+                        "Fixed the title bar Close button occasionally staying highlighted red after restoring from the system tray, and hardened virtualized list binding for NativeAOT."
+                    ])
+            ]),
         ["1.1.0"] = new ReleaseNotesEntry(
             Version: "1.1.0",
             TitleZh: "Dart Network Control v1.1.0 更新说明",

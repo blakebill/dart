@@ -99,7 +99,20 @@ public sealed partial class RulesView : Page, IShellPage
         _cachedRules = [];
         _filteredRules = [];
         if (_initialized)
-            _liveRepeater.ItemsSource = Array.Empty<RuleDisplayItem>();
+            _liveRepeater.ItemsSource = null;
+    }
+
+    internal async Task SelectSubTabForTestAsync(string subTab)
+    {
+        EnsureBuilt();
+        _tabBar.SelectedItem = subTab switch
+        {
+            "remote" => _tabRemoteItem,
+            "live" => _tabLiveItem,
+            _ => _tabLocalItem
+        };
+        if (subTab == "live")
+            await RefreshAsync();
     }
 
     public void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false)
@@ -514,6 +527,7 @@ public sealed partial class RulesView : Page, IShellPage
                     await _ctrl.RestartCoreIfRunningAsync();
                     await RefreshAsync();
                 }
+                catch (OperationSupersededException) { }
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
                 finally { sw.IsEnabled = true; }
             };
@@ -528,6 +542,7 @@ public sealed partial class RulesView : Page, IShellPage
                     await _ctrl.RestartCoreIfRunningAsync();
                     await RefreshAsync();
                 }
+                catch (OperationSupersededException) { }
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             };
             menu.Items.Add(mDel);
@@ -608,6 +623,7 @@ public sealed partial class RulesView : Page, IShellPage
                     await _ctrl.RestartCoreIfRunningAsync();
                     await RefreshAsync();
                 }
+                catch (OperationSupersededException) { }
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             };
             menu.Items.Add(mEdit);
@@ -672,7 +688,7 @@ public sealed partial class RulesView : Page, IShellPage
             });
         }
         _liveRepeater.Visibility = _filteredRules.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        _liveRepeater.ItemsSource = _filteredRules;
+        _liveRepeater.ItemsSource = AotItemsVector.FromCount(_filteredRules.Count);
     }
 
     private sealed record RuleDisplayItem(int Index, string Type, string Payload, string Target)

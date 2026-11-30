@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Dart.App.Dialogs;
@@ -27,6 +29,25 @@ namespace Dart.App;
 
 public sealed partial class MainWindow
 {
+    private static readonly ConcurrentDictionary<nint, MainWindow> SubclassedWindows = new();
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static unsafe nint NativeWindowSubclassProc(nint hWnd, uint uMsg, nuint wParam, nint lParam, nuint uIdSubclass, nuint dwRefData)
+    {
+        if (uMsg == Win32Native.WM_NCDESTROY)
+        {
+            if (SubclassedWindows.TryRemove(hWnd, out var closing))
+                closing._subclassInstalled = false;
+            Win32Native.RemoveWindowSubclass(hWnd, &NativeWindowSubclassProc, uIdSubclass);
+            return Win32Native.DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        }
+
+        if (SubclassedWindows.TryGetValue(hWnd, out var win))
+            return win.OnWindowSubclassProc(hWnd, uMsg, wParam, lParam, uIdSubclass, dwRefData);
+
+        return Win32Native.DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+
     private void ConfigureAppWindow()
     {
         try
@@ -35,7 +56,15 @@ public sealed partial class MainWindow
 
             // Install PerMonitorV2 subclass BEFORE resizing so WM_GETMINMAXINFO & WM_DPICHANGED adapt seamlessly across 100% <-> 200% monitors
             if (_hwnd != 0 && !_subclassInstalled)
-                _subclassInstalled = Win32Native.SetWindowSubclass(_hwnd, _wndSubclassDelegate, DpiSubclassId, 0);
+            {
+                SubclassedWindows[_hwnd] = this;
+                unsafe
+                {
+                    _subclassInstalled = Win32Native.SetWindowSubclass(_hwnd, &NativeWindowSubclassProc, DpiSubclassId, 0);
+                }
+                if (!_subclassInstalled)
+                    SubclassedWindows.TryRemove(_hwnd, out _);
+            }
 
             AppWindow.Title = AppConstants.AppName;
             var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico");
@@ -129,7 +158,13 @@ public sealed partial class MainWindow
                 if (!_allowRealDestroy)
                 {
                     e.Cancel = true;
-                    _onCloseToTrayRequested();
+                    // Defer HideToTray by one dispatcher tick so Windows/WinUI finishes unwinding the
+                    // Close caption button's pointer-release state before SW_HIDE; avoids stuck red hover.
+                    _dispatcher.TryEnqueue(() =>
+                    {
+                        if (!_allowRealDestroy && !_isHiddenInTray)
+                            _onCloseToTrayRequested();
+                    });
                 }
             };
         }
@@ -140,13 +175,6 @@ public sealed partial class MainWindow
     {
         try
         {
-            if (uMsg == Win32Native.WM_NCDESTROY)
-            {
-                Win32Native.RemoveWindowSubclass(hWnd, _wndSubclassDelegate, uIdSubclass);
-                _subclassInstalled = false;
-                return Win32Native.DefSubclassProc(hWnd, uMsg, wParam, lParam);
-            }
-
             if (uMsg == Win32Native.WM_GETMINMAXINFO && lParam != 0)
             {
                 var res = Win32Native.DefSubclassProc(hWnd, uMsg, wParam, lParam);
@@ -170,7 +198,7 @@ public sealed partial class MainWindow
                         var hMon = Win32Native.MonitorFromWindow(hWnd, Win32Native.MONITOR_DEFAULTTONEAREST);
                         if (hMon != 0)
                         {
-                            var mi = new Win32Native.MONITORINFO { cbSize = (uint)Marshal.SizeOf<Win32Native.MONITORINFO>() };
+                            var mi = new Win32Native.MONITORINFO { cbSize = (uint)Unsafe.SizeOf<Win32Native.MONITORINFO>() };
                             if (Win32Native.GetMonitorInfoW(hMon, ref mi))
                             {
                                 var workW = Math.Max(320, mi.rcWork.Right - mi.rcWork.Left);
@@ -242,7 +270,7 @@ public sealed partial class MainWindow
                 var hMon = Win32Native.MonitorFromRect(ref suggested, Win32Native.MONITOR_DEFAULTTONEAREST);
                 if (hMon != 0)
                 {
-                    var mi = new Win32Native.MONITORINFO { cbSize = (uint)Marshal.SizeOf<Win32Native.MONITORINFO>() };
+                    var mi = new Win32Native.MONITORINFO { cbSize = (uint)Unsafe.SizeOf<Win32Native.MONITORINFO>() };
                     if (Win32Native.GetMonitorInfoW(hMon, ref mi))
                     {
                         targetWork = mi.rcWork;

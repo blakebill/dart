@@ -9,7 +9,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace Dart.Core.Converter;
 
-public sealed class MihomoBuildOptions
+public sealed class CoreConfigBuildOptions
 {
     public AppSettings Settings { get; init; } = new();
     public string? Selected { get; init; }
@@ -21,15 +21,17 @@ public sealed class MihomoBuildOptions
     public IReadOnlyList<string> ExtraRules { get; init; } = [];
 }
 
-public sealed class BuiltMihomoConfig
+public sealed class BuiltCoreConfig
 {
     public string Yaml { get; init; } = "";
     public int GeneratedNodes { get; init; }
     public int DroppedNodes { get; init; }
+    public int IncompatibleNodes { get; init; }
+    public IReadOnlyList<string> IncompatibleReasons { get; init; } = [];
     public int GeneratedRules { get; init; }
 }
 
-public static partial class MihomoConfigBuilder
+public static partial class CoreConfigBuilder
 {
     private static readonly HashSet<string> ValidRuleBehaviors = new(["domain", "ipcidr", "classical"], StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> ValidRuleFormats = new(["yaml", "text", "mrs"], StringComparer.OrdinalIgnoreCase);
@@ -43,14 +45,197 @@ public static partial class MihomoConfigBuilder
         "hysteria", "hysteria2", "tuic", "wireguard", "ssh", "mieru", "anytls", "sudoku", "masque", "direct", "dns", "reject"
     };
 
-    public static BuiltMihomoConfig Build(HydratedSubscription profile, MihomoBuildOptions options)
+    private static readonly HashSet<string> SupportedFletchProxyTypes = new(StringComparer.Ordinal)
+    {
+        "direct", "reject", "reject-drop", "socks5", "http",
+        "ss", "trojan", "vless", "vmess", "anytls", "hysteria2", "tuic"
+    };
+
+    private static readonly HashSet<string> SupportedFletchSsCiphers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "aes-128-gcm",
+        "aes-256-gcm",
+        "chacha20-ietf-poly1305",
+        "chacha20-poly1305",
+        "2022-blake3-aes-128-gcm",
+        "2022-blake3-aes-256-gcm",
+        "2022-blake3-chacha20-poly1305"
+    };
+
+    public static string NormalizeProxyType(ProxyNode node)
+    {
+        var rawType = node.Type;
+        if (node.RawProxy is { Count: > 0 } &&
+            node.RawProxy.TryGetValue("type", out var typeEl) &&
+            typeEl.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(typeEl.GetString()))
+        {
+            rawType = typeEl.GetString()!;
+        }
+
+        return (rawType ?? "").Trim().ToLowerInvariant() switch
+        {
+            "shadowsocks" => "ss",
+            "hy2" => "hysteria2",
+            "socks" => "socks5",
+            "https" => "http",
+            var t => t
+        };
+    }
+
+    public static bool IsNodeSupportedByCore(ProxyNode node, string? coreType, out string? reason)
+    {
+        reason = null;
+        if (AppConstants.NormalizeCoreType(coreType) != AppConstants.CoreTypeFletch)
+            return true;
+
+        var normType = NormalizeProxyType(node);
+        if (string.IsNullOrEmpty(normType) || !SupportedFletchProxyTypes.Contains(normType))
+        {
+            reason = string.IsNullOrEmpty(normType) ? "protocol:unknown" : $"protocol:{normType}";
+            return false;
+        }
+
+        if (normType == "vless")
+        {
+            if (HasRealityOptions(node))
+            {
+                reason = "vless-reality";
+                return false;
+            }
+
+            var flow = ExtractNodeFlow(node);
+            if (!string.IsNullOrEmpty(flow) &&
+                (flow.Contains("xtls-rprx-vision", StringComparison.OrdinalIgnoreCase) ||
+                 flow.StartsWith("xtls-", StringComparison.OrdinalIgnoreCase)))
+            {
+                reason = "vless-vision";
+                return false;
+            }
+        }
+        else if (normType == "ss")
+        {
+            var cipher = ExtractNodeStringProp(node, "cipher", node.Cipher);
+            if (!string.IsNullOrWhiteSpace(cipher) && !SupportedFletchSsCiphers.Contains(cipher.Trim()))
+            {
+                reason = $"ss-cipher:{cipher.Trim().ToLowerInvariant()}";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    public static (int IncompatibleCount, List<string> Reasons) InspectCoreCompatibility(
+        IEnumerable<ProxyNode> nodes,
+        string? coreType)
+    {
+        if (AppConstants.NormalizeCoreType(coreType) != AppConstants.CoreTypeFletch)
+            return (0, []);
+
+        var count = 0;
+        var reasons = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            if (!IsNodeSupportedByCore(node, coreType, out var reason))
+            {
+                count++;
+                if (!string.IsNullOrEmpty(reason))
+                    reasons.Add(reason);
+            }
+        }
+
+        return (count, reasons.OrderBy(r => r, StringComparer.Ordinal).ToList());
+    }
+
+    public static string FormatCompatibilityReason(string? reason, bool isEn)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+            return isEn ? "Unsupported" : "暂不支持";
+
+        if (reason == "vless-reality")
+            return "VLESS Reality";
+        if (reason == "vless-vision")
+            return "VLESS Vision";
+        if (reason.StartsWith("protocol:", StringComparison.Ordinal))
+            return reason["protocol:".Length..].ToUpperInvariant();
+        if (reason.StartsWith("ss-cipher:", StringComparison.Ordinal))
+            return $"SS ({reason["ss-cipher:".Length..]})";
+        return reason;
+    }
+
+    public static string FormatCompatibilityReasonSummary(IEnumerable<string> reasons, bool isEn)
+    {
+        var labels = reasons
+            .Where(static r => !string.IsNullOrWhiteSpace(r))
+            .Select(r => FormatCompatibilityReason(r, isEn))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return labels.Count == 0
+            ? (isEn ? "unsupported protocol" : "暂不支持的协议")
+            : string.Join(isEn ? ", " : "、", labels);
+    }
+
+    private static bool HasRealityOptions(ProxyNode node)
+    {
+        if (node.Reality != null &&
+            (!string.IsNullOrWhiteSpace(node.Reality.PublicKey) || !string.IsNullOrWhiteSpace(node.Reality.ShortId)))
+        {
+            return true;
+        }
+
+        if (node.RawProxy is { Count: > 0 } &&
+            node.RawProxy.TryGetValue("reality-opts", out var el) &&
+            el.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in el.EnumerateObject())
+            {
+                if (prop.Value.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(prop.Value.GetString()))
+                    return true;
+                if (prop.Value.ValueKind is JsonValueKind.Number or JsonValueKind.True)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? ExtractNodeFlow(ProxyNode node) =>
+        ExtractNodeStringProp(node, "flow", node.Flow);
+
+    private static string? ExtractNodeStringProp(ProxyNode node, string rawKey, string? typedFallback)
+    {
+        if (node.RawProxy is { Count: > 0 } &&
+            node.RawProxy.TryGetValue(rawKey, out var el) &&
+            el.ValueKind == JsonValueKind.String)
+        {
+            var raw = el.GetString();
+            if (!string.IsNullOrWhiteSpace(raw))
+                return raw.Trim();
+        }
+        return string.IsNullOrWhiteSpace(typedFallback) ? null : typedFallback.Trim();
+    }
+
+    public static BuiltCoreConfig Build(HydratedSubscription profile, CoreConfigBuildOptions options)
     {
         var s = options.Settings;
+        var effectiveCore = AppConstants.NormalizeCoreType(s.CoreType);
         var nodeEntries = new List<(ProxyNode Node, YamlMappingNode ProxyMap, string Name)>();
         var dropped = 0;
+        var incompatibleCount = 0;
+        var incompatibleReasons = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var n in profile.Nodes)
         {
+            if (!IsNodeSupportedByCore(n, effectiveCore, out var compatReason))
+            {
+                dropped++;
+                incompatibleCount++;
+                if (!string.IsNullOrEmpty(compatReason))
+                    incompatibleReasons.Add(compatReason);
+                continue;
+            }
+
             var map = NodeToClashProxyMap(n);
             if (map == null)
             {
@@ -66,7 +251,17 @@ public static partial class MihomoConfigBuilder
         var providerNames = proxyProviders.Keys.ToList();
 
         if (proxyNames.Count == 0 && providerNames.Count == 0)
+        {
+            if (effectiveCore == AppConstants.CoreTypeFletch && incompatibleCount > 0)
+            {
+                var isEn = string.Equals(s.Language, "en", StringComparison.OrdinalIgnoreCase);
+                var summary = FormatCompatibilityReasonSummary(incompatibleReasons, isEn);
+                throw new InvalidOperationException(isEn
+                    ? $"All {incompatibleCount} node(s) in this profile are not yet supported by Fletch ({summary}). Switch back to Mihomo core to use them."
+                    : $"当前配置中的全部 {incompatibleCount} 个节点暂不被 Fletch 内核支持（{summary}），可一键切回 Mihomo 内核使用。");
+            }
             throw new InvalidOperationException("No supported proxy nodes or proxy-providers are available in the active profile.");
+        }
 
         var smartProxyNames = NodeRegionDetector.FilterSmartRegionMembers(
             nodeEntries.Select(e => e.Node).ToList(),
@@ -92,7 +287,7 @@ public static partial class MihomoConfigBuilder
 
         var ruleProviders = s.UseBuiltinRules
             ? new Dictionary<string, RuleProviderDef>(StringComparer.Ordinal)
-            : NormalizeMihomoRuleProviders(profile.ClashRuleProviders);
+            : NormalizeRuleProviders(profile.ClashRuleProviders);
         var availableRuleProviders = ruleProviders.Keys.ToHashSet(StringComparer.Ordinal);
 
         var latencyUrl = string.IsNullOrWhiteSpace(s.TestUrl) ? AppConstants.DefaultTestUrl : s.TestUrl.Trim();
@@ -142,7 +337,7 @@ public static partial class MihomoConfigBuilder
             "direct" => "direct",
             _ => "rule"
         });
-        AddScalar(root, "log-level", s.LogLevel);
+        AddScalar(root, "log-level", AppConstants.ToKernelLogLevel(s.LogLevel, s.CoreType));
         AddScalar(root, "ipv6", effectiveIpv6);
         AddScalar(root, "find-process-mode", hasProcessRules ? "strict" : "off");
         AddScalar(root, "tcp-concurrent", true);
@@ -240,11 +435,13 @@ public static partial class MihomoConfigBuilder
         root.Add("rules", rulesSeq);
 
         var yaml = SerializeYamlDocument(root);
-        return new BuiltMihomoConfig
+        return new BuiltCoreConfig
         {
             Yaml = yaml,
             GeneratedNodes = nodeEntries.Count,
             DroppedNodes = dropped,
+            IncompatibleNodes = incompatibleCount,
+            IncompatibleReasons = incompatibleReasons.OrderBy(r => r, StringComparer.Ordinal).ToList(),
             GeneratedRules = rules.Count
         };
     }
@@ -1034,32 +1231,52 @@ public static partial class MihomoConfigBuilder
         out string target,
         out string[] extras)
     {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            type = "";
+            payload = "";
+            target = "";
+            extras = [];
+            return false;
+        }
+        return TrySplitClashRule(raw.AsSpan(), out type, out payload, out target, out extras);
+    }
+
+    internal static bool TrySplitClashRule(
+        ReadOnlySpan<char> raw,
+        out string type,
+        out string payload,
+        out string target,
+        out string[] extras)
+    {
         type = "";
         payload = "";
         target = "";
         extras = [];
 
-        if (string.IsNullOrWhiteSpace(raw)) return false;
         var text = raw.Trim();
+        if (text.IsEmpty) return false;
         var firstComma = text.IndexOf(',');
         if (firstComma <= 0) return false;
 
-        type = text[..firstComma].Trim().ToUpperInvariant();
-        if (string.IsNullOrEmpty(type)) return false;
+        var typeSpan = text[..firstComma].Trim();
+        if (typeSpan.IsEmpty) return false;
+        type = NormalizeKnownRuleType(typeSpan);
 
         var rest = text[(firstComma + 1)..].Trim();
         if (type is "MATCH" or "FINAL")
         {
-            var mParts = rest.Split(',').Select(p => p.Trim()).ToArray();
-            if (string.IsNullOrEmpty(mParts[0])) return false;
-            target = mParts[0];
-            extras = mParts.Skip(1).Where(x => !string.IsNullOrEmpty(x)).ToArray();
+            var nextComma = rest.IndexOf(',');
+            var targetSpan = (nextComma >= 0 ? rest[..nextComma] : rest).Trim();
+            if (targetSpan.IsEmpty) return false;
+            target = targetSpan.ToString();
+            extras = nextComma >= 0 ? ParseExtraTokens(rest[(nextComma + 1)..]) : [];
             return true;
         }
 
         if (type is "AND" or "OR" or "NOT")
         {
-            if (!rest.StartsWith('(')) return false;
+            if (rest.IsEmpty || rest[0] != '(') return false;
             var depth = 0;
             var closeIdx = -1;
             for (var i = 0; i < rest.Length; i++)
@@ -1076,29 +1293,85 @@ public static partial class MihomoConfigBuilder
                 }
             }
             if (closeIdx <= 0) return false;
-            payload = rest[..(closeIdx + 1)].Trim();
+            payload = rest[..(closeIdx + 1)].Trim().ToString();
             var tail = rest[(closeIdx + 1)..].TrimStart();
-            if (!tail.StartsWith(',')) return false;
-            var tailParts = tail[1..].Split(',').Select(p => p.Trim()).ToArray();
-            if (tailParts.Length == 0 || string.IsNullOrEmpty(tailParts[0])) return false;
-            target = tailParts[0];
-            extras = tailParts.Skip(1).Where(x => !string.IsNullOrEmpty(x)).ToArray();
+            if (tail.IsEmpty || tail[0] != ',') return false;
+            var afterComma = tail[1..];
+            var nextComma = afterComma.IndexOf(',');
+            var targetSpan = (nextComma >= 0 ? afterComma[..nextComma] : afterComma).Trim();
+            if (targetSpan.IsEmpty) return false;
+            target = targetSpan.ToString();
+            extras = nextComma >= 0 ? ParseExtraTokens(afterComma[(nextComma + 1)..]) : [];
             return true;
         }
 
-        var parts = rest.Split(',').Select(p => p.Trim()).ToArray();
-        if (parts.Length < 2 || string.IsNullOrEmpty(parts[0]) || string.IsNullOrEmpty(parts[1]))
-            return false;
+        var secondComma = rest.IndexOf(',');
+        if (secondComma <= 0) return false;
+        var payloadSpan = rest[..secondComma].Trim();
+        if (payloadSpan.IsEmpty) return false;
 
-        payload = parts[0];
-        target = parts[1];
-        extras = parts.Skip(2).Where(x => !string.IsNullOrEmpty(x)).ToArray();
+        var afterPayload = rest[(secondComma + 1)..];
+        var thirdComma = afterPayload.IndexOf(',');
+        var rawTargetSpan = (thirdComma >= 0 ? afterPayload[..thirdComma] : afterPayload).Trim();
+        if (rawTargetSpan.IsEmpty) return false;
+
+        payload = payloadSpan.ToString();
+        target = rawTargetSpan.ToString();
+        extras = thirdComma >= 0 ? ParseExtraTokens(afterPayload[(thirdComma + 1)..]) : [];
         return true;
+    }
+
+    private static string NormalizeKnownRuleType(ReadOnlySpan<char> span)
+    {
+        if (span.Equals("DOMAIN-SUFFIX", StringComparison.OrdinalIgnoreCase)) return "DOMAIN-SUFFIX";
+        if (span.Equals("DOMAIN", StringComparison.OrdinalIgnoreCase)) return "DOMAIN";
+        if (span.Equals("DOMAIN-KEYWORD", StringComparison.OrdinalIgnoreCase)) return "DOMAIN-KEYWORD";
+        if (span.Equals("DOMAIN-WILDCARD", StringComparison.OrdinalIgnoreCase)) return "DOMAIN-WILDCARD";
+        if (span.Equals("DOMAIN-REGEX", StringComparison.OrdinalIgnoreCase)) return "DOMAIN-REGEX";
+        if (span.Equals("IP-CIDR", StringComparison.OrdinalIgnoreCase)) return "IP-CIDR";
+        if (span.Equals("IP-CIDR6", StringComparison.OrdinalIgnoreCase)) return "IP-CIDR6";
+        if (span.Equals("IP-ASN", StringComparison.OrdinalIgnoreCase)) return "IP-ASN";
+        if (span.Equals("GEOIP", StringComparison.OrdinalIgnoreCase)) return "GEOIP";
+        if (span.Equals("GEOSITE", StringComparison.OrdinalIgnoreCase)) return "GEOSITE";
+        if (span.Equals("PROCESS-NAME", StringComparison.OrdinalIgnoreCase)) return "PROCESS-NAME";
+        if (span.Equals("RULE-SET", StringComparison.OrdinalIgnoreCase)) return "RULE-SET";
+        if (span.Equals("MATCH", StringComparison.OrdinalIgnoreCase)) return "MATCH";
+        if (span.Equals("FINAL", StringComparison.OrdinalIgnoreCase)) return "FINAL";
+        if (span.Equals("AND", StringComparison.OrdinalIgnoreCase)) return "AND";
+        if (span.Equals("OR", StringComparison.OrdinalIgnoreCase)) return "OR";
+        if (span.Equals("NOT", StringComparison.OrdinalIgnoreCase)) return "NOT";
+        if (span.Equals("DST-PORT", StringComparison.OrdinalIgnoreCase)) return "DST-PORT";
+        if (span.Equals("SRC-IP-CIDR", StringComparison.OrdinalIgnoreCase)) return "SRC-IP-CIDR";
+        if (span.Equals("SRC-PORT", StringComparison.OrdinalIgnoreCase)) return "SRC-PORT";
+        if (span.Equals("NETWORK", StringComparison.OrdinalIgnoreCase)) return "NETWORK";
+        return span.ToString().ToUpperInvariant();
+    }
+
+    private static string[] ParseExtraTokens(ReadOnlySpan<char> tail)
+    {
+        var trimmed = tail.Trim();
+        if (trimmed.IsEmpty) return [];
+
+        var comma = trimmed.IndexOf(',');
+        if (comma < 0)
+            return [trimmed.ToString()];
+
+        List<string>? list = null;
+        foreach (var range in trimmed.Split(','))
+        {
+            var token = trimmed[range].Trim();
+            if (!token.IsEmpty)
+            {
+                list ??= new List<string>(2);
+                list.Add(token.ToString());
+            }
+        }
+        return list == null ? [] : [.. list];
     }
 
     private static bool ValidateLogicalPayload(
         string logicalType,
-        string payload,
+        ReadOnlySpan<char> payload,
         HashSet<string>? availableRuleProviders,
         bool hasGeoData,
         int depth = 0)
@@ -1107,9 +1380,9 @@ public static partial class MihomoConfigBuilder
             return false;
 
         var inner = payload[1..^1].Trim();
-        if (string.IsNullOrEmpty(inner)) return false;
+        if (inner.IsEmpty) return false;
 
-        var children = new List<string>();
+        var childCount = 0;
         var i = 0;
         while (i < inner.Length)
         {
@@ -1130,38 +1403,43 @@ public static partial class MihomoConfigBuilder
             }
             if (d != 0) return false;
             var child = inner[(i + 1)..(j - 1)].Trim();
-            if (string.IsNullOrEmpty(child)) return false;
-            children.Add(child);
-            i = j;
-        }
+            if (child.IsEmpty) return false;
+            childCount++;
+            if (logicalType == "NOT" && childCount > 1) return false;
 
-        if (children.Count == 0) return false;
-        if (logicalType == "NOT" && children.Count != 1) return false;
-
-        foreach (var child in children)
-        {
             var comma = child.IndexOf(',');
             if (comma <= 0) return false;
-            var subType = child[..comma].Trim().ToUpperInvariant();
+            var subTypeSpan = child[..comma].Trim();
             var subRest = child[(comma + 1)..].Trim();
-            if (string.IsNullOrEmpty(subType) || string.IsNullOrEmpty(subRest))
+            if (subTypeSpan.IsEmpty || subRest.IsEmpty)
                 return false;
 
+            var subType = NormalizeKnownRuleType(subTypeSpan);
             if (subType is "AND" or "OR" or "NOT")
             {
                 if (!ValidateLogicalPayload(subType, subRest, availableRuleProviders, hasGeoData, depth + 1))
                     return false;
-                continue;
+            }
+            else
+            {
+                var subComma = subRest.IndexOf(',');
+                var subPayload = (subComma >= 0 ? subRest[..subComma] : subRest).Trim();
+                if (subPayload.IsEmpty) return false;
+                if (subType == "RULE-SET" && availableRuleProviders != null)
+                {
+                    var lookup = availableRuleProviders.GetAlternateLookup<ReadOnlySpan<char>>();
+                    if (!lookup.Contains(subPayload))
+                        return false;
+                }
+                if (!hasGeoData && subType is "GEOIP" or "GEOSITE" or "SRC-GEOIP")
+                    return false;
             }
 
-            var subPayload = subRest.Split(',')[0].Trim();
-            if (string.IsNullOrEmpty(subPayload)) return false;
-            if (subType == "RULE-SET" && availableRuleProviders != null && !availableRuleProviders.Contains(subPayload))
-                return false;
-            if (!hasGeoData && subType is "GEOIP" or "GEOSITE" or "SRC-GEOIP")
-                return false;
+            i = j;
         }
 
+        if (childCount == 0) return false;
+        if (logicalType == "NOT" && childCount != 1) return false;
         return true;
     }
 
@@ -1247,7 +1525,7 @@ public static partial class MihomoConfigBuilder
         return dict;
     }
 
-    private static Dictionary<string, RuleProviderDef> NormalizeMihomoRuleProviders(
+    private static Dictionary<string, RuleProviderDef> NormalizeRuleProviders(
         IReadOnlyDictionary<string, RuleProviderDef> input)
     {
         var outMap = new Dictionary<string, RuleProviderDef>(StringComparer.Ordinal);
@@ -1284,11 +1562,11 @@ public static partial class MihomoConfigBuilder
         if (string.IsNullOrWhiteSpace(n.Server) || n.Port is < 1 or > 65535)
             return null;
 
-        if (n.MihomoProxy is { Count: > 0 })
+        if (n.RawProxy is { Count: > 0 })
         {
-            var cloned = JsonDictionaryToYamlMapping(n.MihomoProxy, stripEmptyTopLevel: true);
+            var cloned = JsonDictionaryToYamlMapping(n.RawProxy, stripEmptyTopLevel: true);
             var rawType = n.Type;
-            if (n.MihomoProxy.TryGetValue("type", out var typeEl) && typeEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(typeEl.GetString()))
+            if (n.RawProxy.TryGetValue("type", out var typeEl) && typeEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(typeEl.GetString()))
                 rawType = typeEl.GetString()!;
             var normType = rawType.Trim().ToLowerInvariant() switch
             {

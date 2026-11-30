@@ -1,6 +1,7 @@
 param(
     [string]$ReleaseDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "release"),
-    [string]$Version = "1.1.0"
+    [string]$Version = "1.2.0",
+    [switch]$IncludeMihomo
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,6 +15,9 @@ $manifestPath = Join-Path $RepoRoot "bin\manifest.json"
 if (Test-Path $manifestPath) {
     $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
     foreach ($comp in $manifest.components) {
+        if (-not $IncludeMihomo -and $comp.name -eq "mihomo") {
+            continue
+        }
         $sbomComponents += @{
             type = $comp.type
             name = $comp.name

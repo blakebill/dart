@@ -18,25 +18,31 @@ namespace Dart.App;
 /// Single-instanced WinUI 3 entry point following windows-apps-develop.pdf
 /// ("Create a single-instanced WinUI 3 app with C#", pp. 166-171, and "App notifications", p. 2105).
 /// </summary>
-public static class Program
+public static partial class Program
 {
     private const uint CWMO_DEFAULT = 0;
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint CreateEvent(nint lpEventAttributes, bool bManualReset, bool bInitialState, string? lpName);
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateEventW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial nint CreateEvent(
+        nint lpEventAttributes,
+        [MarshalAs(UnmanagedType.Bool)] bool bManualReset,
+        [MarshalAs(UnmanagedType.Bool)] bool bInitialState,
+        string? lpName);
 
-    [DllImport("kernel32.dll")]
-    private static extern bool SetEvent(nint hEvent);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetEvent(nint hEvent);
 
-    [DllImport("kernel32.dll")]
-    private static extern bool CloseHandle(nint hObject);
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseHandle(nint hObject);
 
-    [DllImport("ole32.dll")]
-    private static extern uint CoWaitForMultipleObjects(
+    [LibraryImport("ole32.dll")]
+    private static partial uint CoWaitForMultipleObjects(
         uint dwFlags,
         uint dwMilliseconds,
         uint nHandles,
-        nint[] pHandles,
+        ref nint pHandles,
         out uint dwIndex);
 
     private static readonly Lock ActivationGate = new();
@@ -354,7 +360,8 @@ public static class Program
 
             if (redirectEventHandle != 0)
             {
-                _ = CoWaitForMultipleObjects(CWMO_DEFAULT, 4000, 1, [redirectEventHandle], out _);
+                var waitHandle = redirectEventHandle;
+                _ = CoWaitForMultipleObjects(CWMO_DEFAULT, 4000, 1, ref waitHandle, out _);
             }
 
             try

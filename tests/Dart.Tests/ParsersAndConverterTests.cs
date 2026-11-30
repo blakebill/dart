@@ -114,12 +114,12 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal("direct", PolicyGroupNormalizer.InferRuleGroupMode(normalized[1]));
         Assert.Equal("reject", PolicyGroupNormalizer.InferRuleGroupMode(normalized[2]));
 
-        var effDefault = MihomoConfigBuilder.BuildEffectiveOverrides(normalized, null);
+        var effDefault = CoreConfigBuilder.BuildEffectiveOverrides(normalized, null);
         Assert.Equal("direct", effDefault["🎯 全球直连"]);
         Assert.Equal("reject", effDefault["🛑 广告拦截"]);
 
         // Explicit user choice "source" overrides inferred "direct"
-        var effUser = MihomoConfigBuilder.BuildEffectiveOverrides(normalized, new Dictionary<string, string>
+        var effUser = CoreConfigBuilder.BuildEffectiveOverrides(normalized, new Dictionary<string, string>
         {
             ["🎯 全球直连"] = "source"
         });
@@ -156,7 +156,7 @@ public sealed class ParsersAndConverterTests : IDisposable
     }
 
     [Fact]
-    public void MihomoConfigBuilder_PreservesLogicalRulesInferredGroupsAndDnsStrategy()
+    public void CoreConfigBuilder_PreservesLogicalRulesInferredGroupsAndDnsStrategy()
     {
         const string sourceYaml = """
             proxies:
@@ -218,7 +218,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             SmartRegions = ["JP"]
         };
 
-        var built = MihomoConfigBuilder.Build(profile, new MihomoBuildOptions
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = settings,
             Selected = AppConstants.SmartGroup,
@@ -291,7 +291,7 @@ public sealed class ParsersAndConverterTests : IDisposable
 
         foreach (var sc in scenarios)
         {
-            var built = MihomoConfigBuilder.Build(profile, new MihomoBuildOptions
+            var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
             {
                 Settings = new AppSettings
                 {
@@ -376,7 +376,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             Target = "direct",
             Values = ["steam.exe, discord.exe"]
         });
-        var lines = LocalRulesEngine.BuildMihomoLines([structured]);
+        var lines = LocalRulesEngine.BuildRuleLines([structured]);
         Assert.Equal(["PROCESS-NAME,steam.exe,DIRECT", "PROCESS-NAME,discord.exe,DIRECT"], lines);
 
         var textRule = LocalRulesEngine.ValidateAndNormalize(new LocalRuleRecord
@@ -390,7 +390,7 @@ public sealed class ParsersAndConverterTests : IDisposable
                 "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
             ]
         });
-        var textLines = LocalRulesEngine.BuildMihomoLines([textRule]);
+        var textLines = LocalRulesEngine.BuildRuleLines([textRule]);
         Assert.Equal(
         [
             "DOMAIN-SUFFIX,openai.com,🚀 Proxy",
@@ -409,7 +409,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal("abc+def+123", parsedVless!.Reality?.PublicKey);
         Assert.True(parsedVless.SkipCertVerify);
 
-        // 2. MihomoConfigBuilder emits valid Mihomo schemas for http+tls, hysteria v1, tuic, anytls, aligns ipv6/dns.ipv6, and filters GeoData extra rules
+        // 2. CoreConfigBuilder emits valid Mihomo schemas for http+tls, hysteria v1, tuic, anytls, aligns ipv6/dns.ipv6, and filters GeoData extra rules
         var profile = new HydratedSubscription
         {
             Id = "audit-sub",
@@ -423,10 +423,11 @@ public sealed class ParsersAndConverterTests : IDisposable
             ]
         };
 
-        var built = MihomoConfigBuilder.Build(profile, new MihomoBuildOptions
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
+                CoreType = AppConstants.CoreTypeMihomo,
                 EnableIpv6 = false,
                 EnableDnsOverride = true,
                 DnsStrategy = "ipv6_only",
@@ -451,6 +452,7 @@ public sealed class ParsersAndConverterTests : IDisposable
 
         // Validate generated config against real mihomo.exe -t
         var store = new AppStore(_tempDir);
+        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
         Assert.True(ok, $"mihomo -t failed for audit schema config:\n{output}");
@@ -534,9 +536,9 @@ public sealed class ParsersAndConverterTests : IDisposable
             Nodes = [.. parsed.Nodes, httpNode]
         };
 
-        var built = MihomoConfigBuilder.Build(profile, new MihomoBuildOptions
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
-            Settings = new AppSettings { MixedPort = 27890, ClashApiPort = 29090, EnableTun = false },
+            Settings = new AppSettings { CoreType = AppConstants.CoreTypeMihomo, MixedPort = 27890, ClashApiPort = 29090, EnableTun = false },
             HasGeoData = false
         });
 
@@ -552,6 +554,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.DoesNotContain("\U0001F600", built.Yaml);
 
         var store = new AppStore(_tempDir);
+        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
         Assert.True(ok, $"mihomo -t failed for deep-audit config:\n{output}");
@@ -610,7 +613,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             Values = ["not-an-ip/24"]
         }));
 
-        var clashRules = LocalRulesEngine.BuildMihomoLines([validRule, cidrRule]);
+        var clashRules = LocalRulesEngine.BuildRuleLines([validRule, cidrRule]);
         Assert.Contains($"DOMAIN-WILDCARD,*.example.com,{AppConstants.ProxyGroup}", clashRules);
         Assert.Contains($"DOMAIN,exact.test,{AppConstants.ProxyGroup}", clashRules);
         Assert.Contains("IP-CIDR6,2001:db8::/32,DIRECT", clashRules);
@@ -642,7 +645,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             Nodes = [new ProxyNode { Name = "HK 01", Type = "ss", Server = "1.2.3.4", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }]
         };
 
-        var built = MihomoConfigBuilder.Build(profile, new MihomoBuildOptions
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
@@ -743,7 +746,7 @@ public sealed class ParsersAndConverterTests : IDisposable
 
         // 3. Built config routes Proxies rules to 🚀 Proxy, deduplicates GEOIP,CN,DIRECT, excludes info nodes from Auto/Smart/Fallback,
         //    sets TUN MTU 1500, sniffer, fast domestic DNS + remote fallback + geosite:cn fake-ip-filter, and validates with real mihomo -t!
-        var built = MihomoConfigBuilder.Build(profile, new MihomoBuildOptions
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
@@ -867,7 +870,7 @@ public sealed class ParsersAndConverterTests : IDisposable
 
         // 1. TUN mode with UseProfileDns = true: preserves hosts, private DoH, nameserver-policy, fake-ip-filter,
         //    strips self-loopback udp://127.0.0.1:7874, enforces Dart's ipv6 & safe fake-ip-range, and passes real mihomo -t!
-        var builtTun = MihomoConfigBuilder.Build(profile, new MihomoBuildOptions
+        var builtTun = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
@@ -894,7 +897,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.DoesNotContain("level=warning", outTun, StringComparison.OrdinalIgnoreCase);
 
         // 2. System Proxy mode with UseProfileDns = true: still preserves hosts & private DNS, uses redir-host!
-        var builtSysProxy = MihomoConfigBuilder.Build(profile, new MihomoBuildOptions
+        var builtSysProxy = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
@@ -914,7 +917,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.True(okSys, $"mihomo -t failed for SystemProxy profile DNS:\n{outSys}");
 
         // 3. UseProfileDns = false: ignores profile hosts & private DNS completely and falls back to Dart's built-in DNS
-        var builtDisabled = MihomoConfigBuilder.Build(profile, new MihomoBuildOptions
+        var builtDisabled = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
@@ -932,7 +935,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Contains("'geosite:gfw,geolocation-!cn':", builtDisabled.Yaml);
 
         // 4. EnableDnsOverride = true + UseProfileDns = true: overrides upstream servers with custom DNS, keeps hosts & fake-ip-filter!
-        var builtOverride = MihomoConfigBuilder.Build(profile, new MihomoBuildOptions
+        var builtOverride = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
@@ -974,14 +977,14 @@ public sealed class ParsersAndConverterTests : IDisposable
               - MATCH,🚀 Proxy
             """;
         var targetedParsed = SubscriptionService.ParseContent(targetedYaml);
-        var builtTargeted = MihomoConfigBuilder.Build(new HydratedSubscription
+        var builtTargeted = CoreConfigBuilder.Build(new HydratedSubscription
         {
             Id = "targeted-sub",
             Name = "Targeted",
             Nodes = targetedParsed.Nodes,
             ClashHosts = targetedParsed.ClashHosts,
             ClashDns = targetedParsed.ClashDns
-        }, new MihomoBuildOptions
+        }, new CoreConfigBuildOptions
         {
             Settings = new AppSettings { EnableTun = true, UseProfileDns = true, EnableDnsOverride = false },
             HasGeoData = true
@@ -1011,6 +1014,73 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.NotNull(reloaded!.ClashDns);
         Assert.Contains("https://private-doh.vendor.example:44443/dns-query/test-uuid-1234", reloaded.ClashDns!.Nameserver);
         Assert.True(reloaded.ClashHosts.ContainsKey("alias-node.vendor.example"));
+    }
+
+    [Fact]
+    public async Task BackgroundDeepSleep_PausesIdleSweepsAndUsesLightweightNodeSnapshotWithoutReloadingStore()
+    {
+        // 1. Sweep gating logic: foreground runs both; deep sleep only runs the actively selected dynamic group
+        Assert.True(DartController.ShouldRunBackgroundSweep(isDeepSleep: false, selectedNode: "🇺🇸 USA 12", targetGroup: AppConstants.AutoGroup));
+        Assert.True(DartController.ShouldRunBackgroundSweep(isDeepSleep: false, selectedNode: "🇺🇸 USA 12", targetGroup: AppConstants.SmartGroup));
+        Assert.False(DartController.ShouldRunBackgroundSweep(isDeepSleep: true, selectedNode: "🇺🇸 USA 12", targetGroup: AppConstants.AutoGroup));
+        Assert.False(DartController.ShouldRunBackgroundSweep(isDeepSleep: true, selectedNode: "🇺🇸 USA 12", targetGroup: AppConstants.SmartGroup));
+        Assert.True(DartController.ShouldRunBackgroundSweep(isDeepSleep: true, selectedNode: AppConstants.AutoGroup, targetGroup: AppConstants.AutoGroup));
+        Assert.False(DartController.ShouldRunBackgroundSweep(isDeepSleep: true, selectedNode: AppConstants.AutoGroup, targetGroup: AppConstants.SmartGroup));
+        Assert.False(DartController.ShouldRunBackgroundSweep(isDeepSleep: true, selectedNode: AppConstants.SmartGroup, targetGroup: AppConstants.AutoGroup));
+        Assert.True(DartController.ShouldRunBackgroundSweep(isDeepSleep: true, selectedNode: AppConstants.SmartGroup, targetGroup: AppConstants.SmartGroup));
+
+        // 2. Live DartController start + TrimMemoryCache: GetRoutableSweepNodesAsync reads lightweight snapshot
+        //    WITHOUT deserializing the full subscription back into AppStore's memory cache!
+        var liveDir = Path.Combine(_tempDir, "deepsleep-sweep");
+        using var ctrl = new DartController(liveDir);
+        var mixedPort = GetFreeLoopbackPort();
+        var apiPort = GetFreeLoopbackPort();
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiPort;
+            s.AutoSetSystemProxy = false;
+            s.EnableTun = false;
+        });
+
+        var sub = new HydratedSubscription
+        {
+            Id = "ds-sub",
+            Name = "Deep Sleep Test",
+            Format = "clash",
+            Nodes =
+            [
+                new ProxyNode { Name = "当前流量：20G / 500G", Type = "ss", Server = "127.0.0.1", Port = 1, Cipher = "aes-256-gcm", Password = "x" },
+                new ProxyNode { Name = "🇺🇸 USA 12", Type = "ss", Server = "us.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" },
+                new ProxyNode { Name = "🇭🇰 HK 01", Type = "ss", Server = "hk.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }
+            ],
+            ClashRules = ["DOMAIN-SUFFIX,example.com,DIRECT", "MATCH,🚀 Proxy"]
+        };
+        ctrl.Store.SaveSubscription(sub, makeActiveIfNone: true);
+        ctrl.Store.SelectedNode = "🇺🇸 USA 12";
+
+        await ctrl.StartCoreAsync();
+        try
+        {
+            ctrl.SetBackgroundDeepSleep(true);
+            Assert.True(ctrl.IsBackgroundDeepSleep);
+
+            ctrl.Store.TrimMemoryCache();
+            Assert.False(ctrl.Store.HasCachedProfile);
+
+            var sweepNodes = await ctrl.GetRoutableSweepNodesAsync();
+            Assert.Equal(2, sweepNodes.Count);
+            Assert.DoesNotContain(sweepNodes, n => n.Name.Contains("当前流量"));
+            Assert.All(sweepNodes, n => Assert.Null(n.RawProxy));
+            Assert.False(ctrl.Store.HasCachedProfile);
+
+            ctrl.SetBackgroundDeepSleep(false);
+            Assert.False(ctrl.IsBackgroundDeepSleep);
+        }
+        finally
+        {
+            await ctrl.ShutdownAsync();
+        }
     }
 
     private static int GetFreeLoopbackPort()

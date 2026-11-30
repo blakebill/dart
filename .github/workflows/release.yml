@@ -57,14 +57,18 @@ jobs:
         shell: pwsh
         run: dotnet tool restore
 
-      - name: Publish WinUI 3 x64 Portable & Velopack Installer
+      - name: Publish NativeAOT WinUI 3 x64 Portable & Velopack Installer
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag }}") { "${{ inputs.tag }}" } elseif ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}" } else { "v1.1.0" }
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.tag }}") { "${{ inputs.tag }}" } elseif ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}" } else { "v1.2.0" }
           $ver = $tag.TrimStart('v')
-          ./scripts/build-installer.ps1 -Version $ver -SkipTests -SkipFetchCore -GitHubToken $env:GH_TOKEN
+          ./scripts/build-installer.ps1 -Version $ver -NativeAot -SkipTests -SkipFetchCore -GitHubToken $env:GH_TOKEN
+
+      - name: Verify NativeAOT release binary (UI self-test)
+        shell: pwsh
+        run: ./scripts/run-ui-selftest.ps1 -ExePath publish/Dart/Dart.exe
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

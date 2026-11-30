@@ -107,7 +107,7 @@ public sealed partial class ConnectionsView : Page, IShellPage
         _lastRenderedSnap = null;
         _lastRenderedFilterKey = "";
         if (_initialized)
-            _rowsRepeater.ItemsSource = Array.Empty<ConnectionItem>();
+            _rowsRepeater.ItemsSource = null;
     }
 
     public void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false)
@@ -401,7 +401,7 @@ public sealed partial class ConnectionsView : Page, IShellPage
             _currentFiltered = [];
             _lastRenderedSnap = null;
             _lastRenderedFilterKey = "";
-            _rowsRepeater.ItemsSource = Array.Empty<ConnectionItem>();
+            _rowsRepeater.ItemsSource = null;
         }
     }
 
@@ -425,7 +425,7 @@ public sealed partial class ConnectionsView : Page, IShellPage
         _currentFiltered = [];
         _lastRenderedSnap = null;
         _lastRenderedFilterKey = "";
-        _rowsRepeater.ItemsSource = Array.Empty<ConnectionItem>();
+        _rowsRepeater.ItemsSource = null;
         _rowsRepeater.Visibility = Visibility.Collapsed;
         _emptyHost.Child = UiKit.MakePanel(new TextBlock
         {
@@ -460,7 +460,7 @@ public sealed partial class ConnectionsView : Page, IShellPage
 
         if (_currentFiltered.Count == 0)
         {
-            _rowsRepeater.ItemsSource = Array.Empty<ConnectionItem>();
+            _rowsRepeater.ItemsSource = null;
             _rowsRepeater.Visibility = Visibility.Collapsed;
             _emptyHost.Child = UiKit.MakePanel(new TextBlock
             {
@@ -474,7 +474,7 @@ public sealed partial class ConnectionsView : Page, IShellPage
 
         _emptyHost.Visibility = Visibility.Collapsed;
         _rowsRepeater.Visibility = Visibility.Visible;
-        _rowsRepeater.ItemsSource = _currentFiltered;
+        _rowsRepeater.ItemsSource = AotItemsVector.FromCount(_currentFiltered.Count);
     }
 
     public async Task RefreshAsync(bool forceLive = false)

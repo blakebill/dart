@@ -28,13 +28,34 @@ public sealed partial class LogsView : Page, IShellPage
     private bool _initialized;
     private string _levelFilter = "all";
     private bool _suppressLevelEvent;
+    private bool _suppressCoreLevelEvent;
     private bool _isCompactWidth;
+
+    private static readonly (string Key, string Zh, string En)[] CoreLogLevelOptions =
+    [
+        ("silent", "内核: 静默", "Core: Silent"),
+        ("error", "内核: 错误", "Core: Error"),
+        ("warn", "内核: 警告", "Core: Warn"),
+        ("info", "内核: 信息", "Core: Info"),
+        ("debug", "内核: 调试", "Core: Debug"),
+        ("trace", "内核: 追踪", "Core: Trace")
+    ];
 
     // Official SelectorBar + Uniform 32px Compact Log Controls
     private readonly SelectorBar _lvlSelectorBar = new();
     private readonly SelectorBarItem[] _lvlItems = [new(), new(), new(), new(), new()];
     private readonly string[] _lvlKeys = ["all", "debug", "info", "warning", "error"];
     private readonly string[] _lvlI18n = ["logs.all", "logs.debug", "logs.info", "logs.warn", "logs.error"];
+
+    private readonly ComboBox _coreLogLevelCombo = new()
+    {
+        Height = 32,
+        MinHeight = 32,
+        MinWidth = 104,
+        FontSize = 12,
+        CornerRadius = new CornerRadius(6),
+        VerticalAlignment = VerticalAlignment.Center
+    };
 
     private AutoSuggestBox _logSearch = null!;
     private readonly ToggleButton _wrapBtn = new()
@@ -350,12 +371,41 @@ public sealed partial class LogsView : Page, IShellPage
         };
         _clearBtn.Click += (_, _) => { _ctrl.Core.ClearLogs(); Refresh(); };
 
+        _coreLogLevelCombo.SelectionChanged += async (_, _) =>
+        {
+            if (_suppressCoreLevelEvent) return;
+            var prev = AppConstants.NormalizeLogLevel(_ctrl.Store.GetSettings().LogLevel);
+            var next = (_coreLogLevelCombo.SelectedItem as ComboBoxItem)?.Tag as string;
+            if (string.IsNullOrWhiteSpace(next) || string.Equals(next, prev, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            _coreLogLevelCombo.IsEnabled = false;
+            try
+            {
+                await _ctrl.SetLogLevelAsync(next);
+                Refresh();
+            }
+            catch (OperationSupersededException)
+            {
+                SyncCoreLogLevelSelection(_ctrl.Store.GetSettings().LogLevel, force: true);
+            }
+            catch (Exception ex)
+            {
+                SyncCoreLogLevelSelection(prev, force: true);
+                _ctrl.RaiseToast(ex.Message, true);
+            }
+            finally
+            {
+                _coreLogLevelCombo.IsEnabled = true;
+            }
+        };
+
         _actionsBar = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 6,
             VerticalAlignment = VerticalAlignment.Center,
-            Children = { _wrapBtn, _autoScrollBtn, _copyBtn, _clearBtn }
+            Children = { _coreLogLevelCombo, _wrapBtn, _autoScrollBtn, _copyBtn, _clearBtn }
         };
 
         // Always keep level filter, search box, and action buttons on a single horizontal row
@@ -438,8 +488,8 @@ public sealed partial class LogsView : Page, IShellPage
 
     private void ApplyResponsiveLayout(double width, bool force)
     {
-        // Stay on a single row at all normal window widths; only collapse button labels to icon-only on very narrow widths
-        var compact = width < 720;
+        // Stay on a single row at all normal window widths; only collapse button labels to icon-only on narrower widths
+        var compact = width < 820;
         if (!force && compact == _isCompactWidth) return;
         _isCompactWidth = compact;
 
@@ -454,10 +504,26 @@ public sealed partial class LogsView : Page, IShellPage
         _autoScrollBtn.Padding = btnPad;
         _copyBtn.Padding = btnPad;
         _clearBtn.Padding = btnPad;
+        _coreLogLevelCombo.MinWidth = compact ? 96 : 104;
         _logSearch.MinWidth = compact ? 100 : 110;
         _logSearch.MaxWidth = compact ? 220 : 360;
 
         UpdateLogScrollHeight(_viewportHeight);
+    }
+
+    private void SyncCoreLogLevelSelection(string rawLevel, bool force = false)
+    {
+        if ((!force && !_coreLogLevelCombo.IsEnabled) || _coreLogLevelCombo.Items.Count == 0)
+            return;
+        var normalized = AppConstants.NormalizeLogLevel(rawLevel);
+        var idx = Array.FindIndex(CoreLogLevelOptions, o => o.Key == normalized);
+        if (idx < 0) idx = Array.FindIndex(CoreLogLevelOptions, o => o.Key == "info");
+        if (idx >= 0 && _coreLogLevelCombo.SelectedIndex != idx)
+        {
+            _suppressCoreLevelEvent = true;
+            _coreLogLevelCombo.SelectedIndex = idx;
+            _suppressCoreLevelEvent = false;
+        }
     }
 
     private void ApplyStaticLabels(string lang)
@@ -476,6 +542,19 @@ public sealed partial class LogsView : Page, IShellPage
                 _lvlSelectorBar.SelectedItem = _lvlItems[i];
         }
         _suppressLevelEvent = false;
+
+        _suppressCoreLevelEvent = true;
+        _coreLogLevelCombo.Items.Clear();
+        foreach (var (key, zh, en) in CoreLogLevelOptions)
+            _coreLogLevelCombo.Items.Add(new ComboBoxItem { Content = isEn ? en : zh, Tag = key });
+        _suppressCoreLevelEvent = false;
+        SyncCoreLogLevelSelection(_ctrl.Store.GetSettings().LogLevel);
+        AutomationProperties.SetName(_coreLogLevelCombo, isEn ? "Core log level" : "内核日志级别");
+        ToolTipService.SetToolTip(
+            _coreLogLevelCombo,
+            isEn
+                ? "Switch live core log output level (no restart; near-zero overhead on warn/silent)"
+                : "实时切换内核输出日志级别（无需重启；设为警告/静默几乎零开销）");
 
         var searchPh = isEn ? "Search logs..." : "搜索日志...";
         _logSearch.PlaceholderText = searchPh;
@@ -549,9 +628,11 @@ public sealed partial class LogsView : Page, IShellPage
     public void Refresh()
     {
         if (!_initialized) return;
-        var lang = _ctrl.Store.GetSettings().Language;
+        var settings = _ctrl.Store.GetSettings();
+        var lang = settings.Language;
         var isEn = lang == "en";
         ApplyStaticLabels(lang);
+        SyncCoreLogLevelSelection(settings.LogLevel);
 
         var entries = _ctrl.Core.GetRecentLogs();
         if (_levelFilter != "all")

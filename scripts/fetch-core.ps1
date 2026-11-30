@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BinDir = Join-Path $RepoRoot "bin"
 $MihomoDir = Join-Path $BinDir "mihomo"
@@ -49,7 +50,8 @@ try {
     Write-Host "Downloading $zipName..."
     Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -Headers @{ "User-Agent" = "dart-build" }
     Assert-Sha256 $zipPath $zipSha
-    Expand-Archive -Path $zipPath -DestinationPath $stageDir -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $stageDir)
     $exe = Get-ChildItem -Path $stageDir -Filter "mihomo*.exe" -Recurse | Select-Object -First 1
     if (-not $exe) { throw "mihomo.exe not found after extracting $zipName" }
     Copy-Item $exe.FullName (Join-Path $MihomoDir "mihomo.exe") -Force
@@ -111,6 +113,11 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $BinDir "manifest.json"), $manifestJson, $utf8NoBom)
 
     Write-Host "Bundled Mihomo v$ver and GeoData in $MihomoDir"
+
+    $fletchExe = Join-Path $BinDir "fletch\fletch.exe"
+    if (Test-Path $fletchExe) {
+        & (Join-Path $PSScriptRoot "build-fgd.ps1") -SourceDir $MihomoDir
+    }
 }
 finally {
     if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }

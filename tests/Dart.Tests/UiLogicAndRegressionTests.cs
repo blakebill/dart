@@ -197,7 +197,7 @@ public sealed class UiLogicAndRegressionTests
     }
 
     [Fact]
-    public void MihomoConfigBuilder_NetworkChainHardening_PreservesPrivateDnsAndAlignsIpv6QuicAndKeepAlive()
+    public void CoreConfigBuilder_NetworkChainHardening_PreservesPrivateDnsAndAlignsIpv6QuicAndKeepAlive()
     {
         var baseProfile = new HydratedSubscription
         {
@@ -218,7 +218,7 @@ public sealed class UiLogicAndRegressionTests
         Assert.False(defaultSettings.EnableIpv6);
         Assert.True(defaultSettings.BlockQuic);
 
-        var builtDefault = MihomoConfigBuilder.Build(baseProfile, new MihomoBuildOptions
+        var builtDefault = CoreConfigBuilder.Build(baseProfile, new CoreConfigBuildOptions
         {
             Settings = defaultSettings,
             HasGeoData = true
@@ -236,7 +236,7 @@ public sealed class UiLogicAndRegressionTests
         Assert.Contains("AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn)))),REJECT", builtDefault.Yaml);
 
         // 2. TUN + EnableIpv6=true adds both inet6-address and fake-ip-range6 so AAAA does not bypass TUN
-        var builtDualStack = MihomoConfigBuilder.Build(baseProfile, new MihomoBuildOptions
+        var builtDualStack = CoreConfigBuilder.Build(baseProfile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings { EnableTun = true, EnableIpv6 = true, DnsStrategy = "prefer_ipv4", BlockQuic = false },
             HasGeoData = true
@@ -247,7 +247,7 @@ public sealed class UiLogicAndRegressionTests
         Assert.DoesNotContain("AND,((NETWORK,UDP),(DST-PORT,443)", builtDualStack.Yaml);
 
         // 3. DnsStrategy=ipv4_only forces IPv6 off even when EnableDnsOverride=false
-        var builtIpv4Only = MihomoConfigBuilder.Build(baseProfile, new MihomoBuildOptions
+        var builtIpv4Only = CoreConfigBuilder.Build(baseProfile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings { EnableTun = true, EnableIpv6 = true, EnableDnsOverride = false, DnsStrategy = "ipv4_only" },
             HasGeoData = true
@@ -277,7 +277,7 @@ public sealed class UiLogicAndRegressionTests
               - MATCH,🚀 Proxy
             """;
         var parsedPrivate = SubscriptionService.ParseContent(privateDnsYaml);
-        var builtPrivate = MihomoConfigBuilder.Build(new HydratedSubscription
+        var builtPrivate = CoreConfigBuilder.Build(new HydratedSubscription
         {
             Id = "priv-dns",
             Name = "Priv",
@@ -285,7 +285,7 @@ public sealed class UiLogicAndRegressionTests
             Nodes = parsedPrivate.Nodes,
             ClashRules = parsedPrivate.ClashRules,
             ClashDns = parsedPrivate.ClashDns
-        }, new MihomoBuildOptions { Settings = new AppSettings { UseProfileDns = true, EnableTun = true }, HasGeoData = true });
+        }, new CoreConfigBuildOptions { Settings = new AppSettings { UseProfileDns = true, EnableTun = true }, HasGeoData = true });
         Assert.Contains("https://private-doh.vendor.example:44443/dns-query/uuid-abc", builtPrivate.Yaml);
         Assert.DoesNotContain("respect-rules: true", builtPrivate.Yaml);
 
@@ -310,7 +310,7 @@ public sealed class UiLogicAndRegressionTests
               - MATCH,🚀 Proxy
             """;
         var parsedDetour = SubscriptionService.ParseContent(proxyDetourDnsYaml);
-        var builtDetour = MihomoConfigBuilder.Build(new HydratedSubscription
+        var builtDetour = CoreConfigBuilder.Build(new HydratedSubscription
         {
             Id = "detour-dns",
             Name = "Detour",
@@ -318,7 +318,7 @@ public sealed class UiLogicAndRegressionTests
             Nodes = parsedDetour.Nodes,
             ClashRules = parsedDetour.ClashRules,
             ClashDns = parsedDetour.ClashDns
-        }, new MihomoBuildOptions { Settings = new AppSettings { UseProfileDns = true, EnableTun = true }, HasGeoData = true });
+        }, new CoreConfigBuildOptions { Settings = new AppSettings { UseProfileDns = true, EnableTun = true }, HasGeoData = true });
         Assert.Contains("respect-rules: true", builtDetour.Yaml);
 
         // 6. REALITY node without client-fingerprint receives chrome fallback; legacy top-level global-client-fingerprint migrates per-node without altering explicit overrides or SS
@@ -354,7 +354,7 @@ public sealed class UiLogicAndRegressionTests
         Assert.Equal("firefox", trojanNode.ClientFingerprint);
         Assert.Equal("safari", vlessNode.ClientFingerprint);
 
-        var builtLegacyFp = MihomoConfigBuilder.Build(new HydratedSubscription
+        var builtLegacyFp = CoreConfigBuilder.Build(new HydratedSubscription
         {
             Id = "legacy-fp",
             Name = "LegacyFP",
@@ -374,7 +374,7 @@ public sealed class UiLogicAndRegressionTests
                 }
             ],
             ClashRules = parsedLegacyFp.ClashRules
-        }, new MihomoBuildOptions { Settings = new AppSettings(), HasGeoData = true });
+        }, new CoreConfigBuildOptions { Settings = new AppSettings { CoreType = AppConstants.CoreTypeMihomo }, HasGeoData = true });
         Assert.DoesNotContain("global-client-fingerprint:", builtLegacyFp.Yaml);
         Assert.Contains("client-fingerprint: firefox", builtLegacyFp.Yaml);
         Assert.Contains("client-fingerprint: safari", builtLegacyFp.Yaml);
@@ -408,7 +408,7 @@ public sealed class UiLogicAndRegressionTests
               - MATCH,🚀 Proxy
             """;
         var parsedRuleSet = SubscriptionService.ParseContent(ruleSetAndPlainFallbackYaml);
-        var builtRuleSet = MihomoConfigBuilder.Build(new HydratedSubscription
+        var builtRuleSet = CoreConfigBuilder.Build(new HydratedSubscription
         {
             Id = "ruleset-no-geoip",
             Name = "RuleSet",
@@ -417,7 +417,7 @@ public sealed class UiLogicAndRegressionTests
             ClashRules = parsedRuleSet.ClashRules,
             ClashRuleProviders = parsedRuleSet.ClashRuleProviders,
             ClashDns = parsedRuleSet.ClashDns
-        }, new MihomoBuildOptions { Settings = new AppSettings { UseProfileDns = true, EnableTun = true }, HasGeoData = true });
+        }, new CoreConfigBuildOptions { Settings = new AppSettings { UseProfileDns = true, EnableTun = true }, HasGeoData = true });
         Assert.DoesNotContain("respect-rules: true", builtRuleSet.Yaml);
         Assert.Contains("RULE-SET,cncidr,DIRECT", builtRuleSet.Yaml);
         Assert.DoesNotContain("GEOIP,CN,DIRECT", builtRuleSet.Yaml);
@@ -425,7 +425,7 @@ public sealed class UiLogicAndRegressionTests
         // 8. TunStrictRoute defaults to true and respects false; BlockQuic skips injection when GeoData is missing (never blocks domestic UDP 443)
         Assert.True(new AppSettings().TunStrictRoute);
         Assert.Contains("strict-route: true", builtDefault.Yaml);
-        var builtNonStrictNoGeo = MihomoConfigBuilder.Build(baseProfile, new MihomoBuildOptions
+        var builtNonStrictNoGeo = CoreConfigBuilder.Build(baseProfile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings { EnableTun = true, TunStrictRoute = false, BlockQuic = true },
             HasGeoData = false
@@ -495,8 +495,9 @@ public sealed class UiLogicAndRegressionTests
     [Fact]
     public void ReleaseNotesCatalog_BilingualWhatsNewAndFirstLaunchAfterUpdate()
     {
-        // 1. Current 1.1.0 release notes exist with complete bilingual zh & en content
-        Assert.True(ReleaseNotesCatalog.TryGetForVersion("1.1.0", out var entry));
+        // 1. Current app version release notes exist with complete bilingual zh & en content
+        var curVer = AppConstants.AppVersion;
+        Assert.True(ReleaseNotesCatalog.TryGetForVersion(curVer, out var entry));
         Assert.NotNull(entry);
         Assert.False(string.IsNullOrWhiteSpace(entry!.TitleZh));
         Assert.False(string.IsNullOrWhiteSpace(entry.TitleEn));
@@ -512,12 +513,12 @@ public sealed class UiLogicAndRegressionTests
         }
 
         // 2. Pure decision matrix
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("1.1.0", null, hadExistingConfig: false, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew("1.1.0", null, hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew("1.1.0", "1.0.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("1.1.0", "1.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew("1.1.0", null, hadExistingConfig: false, hasPendingUpdateMarker: true));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("1.1.0", "1.1.0", hadExistingConfig: true, hasPendingUpdateMarker: true));
+        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: false));
+        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: true, hasPendingUpdateMarker: false));
+        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "1.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
+        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: false));
+        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: true));
+        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: true));
 
         // 3. End-to-end AppStore + DartController lifecycle (fresh install vs upgrade from v1.0.0 vs acknowledged repeat)
         var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-whatsnew-{Guid.NewGuid():N}");
@@ -529,7 +530,7 @@ public sealed class UiLogicAndRegressionTests
             {
                 Assert.False(freshCtrl.Store.HadExistingConfigOnLoad);
                 Assert.Null(freshCtrl.PeekPendingWhatsNew());
-                Assert.Equal(AppConstants.AppVersion, freshCtrl.Store.GetLastSeenAppVersion());
+                Assert.Equal(curVer, freshCtrl.Store.GetLastSeenAppVersion());
             }
 
             var upgradeDir = Path.Combine(tempRoot, "upgrade-from-100");
@@ -540,11 +541,11 @@ public sealed class UiLogicAndRegressionTests
                 Assert.True(upgCtrl.Store.HadExistingConfigOnLoad);
                 var pending = upgCtrl.PeekPendingWhatsNew();
                 Assert.NotNull(pending);
-                Assert.Equal("1.1.0", pending!.Version);
+                Assert.Equal(curVer, pending!.Version);
 
                 upgCtrl.AcknowledgeWhatsNew(pending.Version);
                 Assert.Null(upgCtrl.PeekPendingWhatsNew());
-                Assert.Equal("1.1.0", upgCtrl.Store.GetLastSeenAppVersion());
+                Assert.Equal(curVer, upgCtrl.Store.GetLastSeenAppVersion());
             }
 
             using (var secondLaunch = new DartController(upgradeDir))
@@ -556,5 +557,111 @@ public sealed class UiLogicAndRegressionTests
         {
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task RandomProfileName_PrivacyDefault_And_DnsRecordsSnapshotJsonContract()
+    {
+        // 1. Random profile name generator: 4 uppercase ASCII letters, avoids collisions case-insensitively
+        var generated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < 40; i++)
+        {
+            var name = DartController.GenerateRandomProfileName(generated);
+            Assert.Matches("^[A-Z]{4}$", name);
+            Assert.True(generated.Add(name), $"Expected unique random name, got duplicate '{name}'");
+        }
+
+        // 2. AddSubscriptionAsync assigns random uppercase letters when customName is blank (both YAML paste & HTTP URL)
+        const string sampleYaml = """
+            proxies:
+              - name: Test-Socks
+                type: socks5
+                server: 127.0.0.1
+                port: 1080
+            """;
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-randname-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot);
+            var pastedSub = await ctrl.AddSubscriptionAsync("", sampleYaml);
+            Assert.Matches("^[A-Z]{4}$", pastedSub.Name);
+            Assert.NotEqual("Local Profile", pastedSub.Name);
+
+            var explicitSub = await ctrl.AddSubscriptionAsync("  MyWork  ", sampleYaml);
+            Assert.Equal("MyWork", explicitSub.Name);
+
+            // Serve subscription over local HTTP so we verify URL hostname ("127.0.0.1") is NOT leaked into Name
+            using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            var bodyBytes = System.Text.Encoding.UTF8.GetBytes(sampleYaml);
+            var serverTask = Task.Run(async () =>
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                using var stream = client.GetStream();
+                var reqBuf = new byte[4096];
+                _ = await stream.ReadAsync(reqBuf);
+                var header = $"HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(header));
+                await stream.WriteAsync(bodyBytes);
+                await stream.FlushAsync();
+            });
+
+            var httpSub = await ctrl.AddSubscriptionAsync("   ", $"http://127.0.0.1:{port}/secret-sub-token");
+            await serverTask;
+            Assert.Matches("^[A-Z]{4}$", httpSub.Name);
+            Assert.DoesNotContain("127.0.0.1", httpSub.Name, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("secret", httpSub.Name, StringComparison.OrdinalIgnoreCase);
+            Assert.NotEqual(pastedSub.Name, httpSub.Name);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+
+        // 3. NativeAOT JSON source-gen contract for DnsRecordsSnapshot matches Fletch /fletch/dns/records schema
+        const string sampleJson = """
+            {
+              "fakeIpEnabled": true,
+              "cacheCount": 8,
+              "fakeIpCount": 3,
+              "totalQueries": 12,
+              "cacheHits": 5,
+              "fakeIpHits": 4,
+              "errorCount": 1,
+              "records": [
+                {
+                  "id": 42,
+                  "time": "2026-11-30T16:00:00.000Z",
+                  "domain": "api.github.com",
+                  "qtype": "A",
+                  "source": "fakeip",
+                  "answers": ["198.18.0.7"],
+                  "upstream": "fake-ip",
+                  "latencyMs": 0,
+                  "cached": false
+                }
+              ]
+            }
+            """;
+        var parsed = JsonSerializer.Deserialize(sampleJson, DartJsonContext.Default.DnsRecordsSnapshot);
+        Assert.NotNull(parsed);
+        Assert.True(parsed!.Supported);
+        Assert.True(parsed.FakeIpEnabled);
+        Assert.Equal(12, parsed.TotalQueries);
+        Assert.Equal(5, parsed.CacheHits);
+        Assert.Equal(4, parsed.FakeIpHits);
+        Assert.Equal(1, parsed.ErrorCount);
+        Assert.Equal(8, parsed.CacheCount);
+        Assert.Equal(3, parsed.FakeIpCount);
+        Assert.Single(parsed.Records);
+        Assert.Equal(42, parsed.Records[0].Id);
+        Assert.Equal("api.github.com", parsed.Records[0].Domain);
+        Assert.Equal("A", parsed.Records[0].Qtype);
+        Assert.Equal("fakeip", parsed.Records[0].Source);
+        Assert.Equal("fake-ip", parsed.Records[0].Upstream);
+        Assert.Equal("198.18.0.7", Assert.Single(parsed.Records[0].Answers));
     }
 }

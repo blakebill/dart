@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Dart.Core.Localization;
 using Dart.Core.Models;
@@ -19,12 +21,15 @@ public sealed class SystemTrayIcon : IDisposable
     private const nuint CmdShowWindow = 2020;
     private const nuint CmdQuit = 2030;
 
+    private static readonly ConcurrentDictionary<nint, SystemTrayIcon> ActiveInstances = new();
+    [ThreadStatic]
+    private static SystemTrayIcon? _creatingInstance;
+
     private readonly DartController _controller;
     private readonly DispatcherQueue _dispatcher;
     private readonly Action _showWindow;
     private readonly Func<Task> _toggleCoreWithUiAsync;
     private readonly Func<Task> _quitAsync;
-    private readonly Win32Native.WndProcDelegate _wndProcDelegate;
     private readonly Action _stateChangedHandler;
 
     private nint _hwnd;
@@ -43,6 +48,10 @@ public sealed class SystemTrayIcon : IDisposable
     private long _lastShowClickAt;
     private long _prevUp;
     private long _prevDown;
+    private long _latestUp;
+    private long _latestDown;
+    private long _lastHoverTooltipAt;
+    private volatile bool _isDeepSleeping;
     private int _loadedIconSize;
 
     public SystemTrayIcon(
@@ -57,11 +66,25 @@ public sealed class SystemTrayIcon : IDisposable
         _showWindow = showWindow;
         _toggleCoreWithUiAsync = toggleCoreWithUiAsync;
         _quitAsync = quitAsync;
-        _wndProcDelegate = WndProc;
         _stateChangedHandler = () => _dispatcher.TryEnqueue(RefreshStatus);
 
         _controller.StateChanged += _stateChangedHandler;
         _controller.TrafficUpdated += OnTrafficSample;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static nint NativeWndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
+    {
+        if (msg == Win32Native.WM_NCDESTROY)
+        {
+            ActiveInstances.TryRemove(hWnd, out _);
+            return Win32Native.DefWindowProcW(hWnd, msg, wParam, lParam);
+        }
+
+        if (ActiveInstances.TryGetValue(hWnd, out var instance) || (instance = _creatingInstance) != null)
+            return instance.WndProc(hWnd, msg, wParam, lParam);
+
+        return Win32Native.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
     public void Initialize()
@@ -74,10 +97,15 @@ public sealed class SystemTrayIcon : IDisposable
 
         try
         {
+            nint wndProcPtr;
+            unsafe
+            {
+                wndProcPtr = (nint)(delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nint>)&NativeWndProc;
+            }
             var wc = new Win32Native.WNDCLASSEXW
             {
-                cbSize = (uint)Marshal.SizeOf<Win32Native.WNDCLASSEXW>(),
-                lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
+                cbSize = (uint)Unsafe.SizeOf<Win32Native.WNDCLASSEXW>(),
+                lpfnWndProc = wndProcPtr,
                 hInstance = hInst,
                 lpszClassName = classNamePtr
             };
@@ -88,7 +116,17 @@ public sealed class SystemTrayIcon : IDisposable
             Marshal.FreeHGlobal(classNamePtr);
         }
 
-        _hwnd = Win32Native.CreateWindowExW(0, className, "DartTrayHost", 0, 0, 0, 0, 0, 0, 0, hInst, 0);
+        _creatingInstance = this;
+        try
+        {
+            _hwnd = Win32Native.CreateWindowExW(0, className, "DartTrayHost", 0, 0, 0, 0, 0, 0, 0, hInst, 0);
+            if (_hwnd != 0)
+                ActiveInstances[_hwnd] = this;
+        }
+        finally
+        {
+            _creatingInstance = null;
+        }
         if (_hwnd != 0)
         {
             try
@@ -209,9 +247,30 @@ public sealed class SystemTrayIcon : IDisposable
         }
     }
 
+    public void SetDeepSleepMode(bool active)
+    {
+        _isDeepSleeping = active;
+        if (active)
+        {
+            Volatile.Write(ref _lastHoverTooltipAt, 0);
+        }
+        else if (_added && _controller.Core.IsRunning)
+        {
+            _dispatcher.TryEnqueue(RefreshLiveTooltipDirect);
+        }
+    }
+
     private void OnTrafficSample(TrafficSample sample)
     {
+        Volatile.Write(ref _latestUp, sample.Up);
+        Volatile.Write(ref _latestDown, sample.Down);
+
         if (!_added || !_controller.Core.IsRunning) return;
+
+        // While the window is in deep sleep, avoid waking the WinUI DispatcherQueue every 2.5–10s;
+        // WndProc refreshes the tooltip directly on hover (WM_MOUSEMOVE) or right-click.
+        if (_isDeepSleeping) return;
+
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         if (now - _lastTooltipUpdateAt < 2500) return;
 
@@ -233,12 +292,28 @@ public sealed class SystemTrayIcon : IDisposable
         var tip = $"{AppConstants.AppName}\n↑ {I18n.FormatRate(sample.Up)}   ↓ {I18n.FormatRate(sample.Down)}";
         _dispatcher.TryEnqueue(() =>
         {
-            if (_hwnd != 0 && _controller.Core.IsRunning)
+            if (_hwnd != 0 && _controller.Core.IsRunning && !_isDeepSleeping)
             {
                 _currentTip = tip;
                 UpdateNotifyIcon(tip);
             }
         });
+    }
+
+    private void RefreshLiveTooltipDirect()
+    {
+        if (_hwnd == 0 || !_added || !_controller.Core.IsRunning) return;
+        var up = Volatile.Read(ref _latestUp);
+        var down = Volatile.Read(ref _latestDown);
+        _prevUp = up;
+        _prevDown = down;
+        _lastTooltipUpdateAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var tip = $"{AppConstants.AppName}\n↑ {I18n.FormatRate(up)}   ↓ {I18n.FormatRate(down)}";
+        if (!string.Equals(_currentTip, tip, StringComparison.Ordinal))
+        {
+            _currentTip = tip;
+            UpdateNotifyIcon(tip);
+        }
     }
 
     private void UpdateNotifyIcon(string tip)
@@ -260,7 +335,7 @@ public sealed class SystemTrayIcon : IDisposable
     {
         var nid = new Win32Native.NOTIFYICONDATAW
         {
-            cbSize = (uint)Marshal.SizeOf<Win32Native.NOTIFYICONDATAW>(),
+            cbSize = (uint)Unsafe.SizeOf<Win32Native.NOTIFYICONDATAW>(),
             hWnd = _hwnd,
             uID = TrayUid,
             uFlags = Win32Native.NIF_MESSAGE | Win32Native.NIF_TIP | (hIcon != 0 ? Win32Native.NIF_ICON : 0),
@@ -271,7 +346,7 @@ public sealed class SystemTrayIcon : IDisposable
         var maxChars = Math.Min(tooltip.Length, 127);
         for (var i = 0; i < maxChars; i++)
             nid.szTip[i] = tooltip[i];
-        nid.szTip[maxChars] = '\0';
+        nid.szTip[maxChars] = 0;
         return nid;
     }
 
@@ -318,6 +393,20 @@ public sealed class SystemTrayIcon : IDisposable
             if (msg == Win32Native.WM_TRAYICON)
             {
                 var mouseMsg = (uint)(lParam.ToInt64() & 0xFFFF);
+                if (mouseMsg == Win32Native.WM_MOUSEMOVE)
+                {
+                    if (_isDeepSleeping && _added && _controller.Core.IsRunning)
+                    {
+                        var nowTick = Environment.TickCount64;
+                        var prevTick = Volatile.Read(ref _lastHoverTooltipAt);
+                        if (prevTick == 0 || nowTick - prevTick >= 1000)
+                        {
+                            Volatile.Write(ref _lastHoverTooltipAt, nowTick);
+                            RefreshLiveTooltipDirect();
+                        }
+                    }
+                    return 0;
+                }
                 if (mouseMsg is Win32Native.WM_LBUTTONUP or Win32Native.WM_LBUTTONDBLCLK)
                 {
                     var now = Environment.TickCount64;
@@ -330,6 +419,8 @@ public sealed class SystemTrayIcon : IDisposable
                 }
                 if (mouseMsg is Win32Native.WM_RBUTTONUP or Win32Native.WM_CONTEXTMENU)
                 {
+                    if (_isDeepSleeping && _added && _controller.Core.IsRunning)
+                        RefreshLiveTooltipDirect();
                     ShowContextMenu();
                     return 0;
                 }
@@ -437,6 +528,11 @@ public sealed class SystemTrayIcon : IDisposable
                 case CmdQuit: await _quitAsync(); break;
             }
         }
+        catch (OperationSupersededException) { }
+        catch (TunElevationCanceledException ex)
+        {
+            _controller.RaiseToast(ex.Message, false);
+        }
         catch (Exception ex)
         {
             _showWindow();
@@ -453,7 +549,7 @@ public sealed class SystemTrayIcon : IDisposable
         {
             var nid = new Win32Native.NOTIFYICONDATAW
             {
-                cbSize = (uint)Marshal.SizeOf<Win32Native.NOTIFYICONDATAW>(),
+                cbSize = (uint)Unsafe.SizeOf<Win32Native.NOTIFYICONDATAW>(),
                 hWnd = _hwnd,
                 uID = TrayUid
             };
@@ -471,6 +567,7 @@ public sealed class SystemTrayIcon : IDisposable
         }
         if (_hwnd != 0)
         {
+            ActiveInstances.TryRemove(_hwnd, out _);
             Win32Native.DestroyWindow(_hwnd);
             _hwnd = 0;
         }

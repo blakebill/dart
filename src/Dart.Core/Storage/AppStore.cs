@@ -10,7 +10,7 @@ namespace Dart.Core.Storage;
 public sealed partial class AppStore
 {
     public const int CurrentSchemaVersion = 4;
-    private static readonly HashSet<string> ValidLogLevels = new(["trace", "debug", "info", "warn", "error"], StringComparer.Ordinal);
+    private static readonly HashSet<string> ValidLogLevels = new(["silent", "error", "warn", "info", "debug", "trace"], StringComparer.Ordinal);
     private static readonly HashSet<string> ValidDnsStrategies = new(["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"], StringComparer.Ordinal);
     private static readonly HashSet<string> ValidClashModes = new(["rule", "global", "direct", "block"], StringComparer.Ordinal);
     private static readonly HashSet<string> ValidSmartModes = new(["balanced", "latency", "stable"], StringComparer.Ordinal);
@@ -276,12 +276,18 @@ public sealed partial class AppStore
         if (s.MixedPort is < 1 or > 65535) { s.MixedPort = 7890; changed = true; }
         if (s.ClashApiPort is < 1 or > 65535) { s.ClashApiPort = 9090; changed = true; }
         if (s.MixedPort == s.ClashApiPort) { s.MixedPort = 7890; s.ClashApiPort = 9090; changed = true; }
-        if (!ValidLogLevels.Contains(s.LogLevel)) { s.LogLevel = "info"; changed = true; }
+        var normalizedLogLevel = AppConstants.NormalizeLogLevel(s.LogLevel);
+        if (!ValidLogLevels.Contains(normalizedLogLevel) || !string.Equals(s.LogLevel, normalizedLogLevel, StringComparison.Ordinal))
+        {
+            s.LogLevel = normalizedLogLevel;
+            changed = true;
+        }
         if (!ValidDnsStrategies.Contains(s.DnsStrategy)) { s.DnsStrategy = "prefer_ipv4"; changed = true; }
         if (!ValidLanguages.Contains(s.Language)) { s.Language = "zh"; changed = true; }
         if (!ValidThemes.Contains(s.Theme)) { s.Theme = "system"; changed = true; }
         if (!ValidClashModes.Contains(s.ClashMode)) { s.ClashMode = "rule"; changed = true; }
-        if (s.CoreType != "mihomo") { s.CoreType = "mihomo"; changed = true; }
+        var normalizedCore = AppConstants.NormalizeCoreType(s.CoreType);
+        if (!string.Equals(s.CoreType, normalizedCore, StringComparison.Ordinal)) { s.CoreType = normalizedCore; changed = true; }
         if (s.CoreSource is not ("custom" or "official")) { s.CoreSource = "custom"; changed = true; }
         if (!ValidSmartModes.Contains(s.SmartMode)) { s.SmartMode = "balanced"; changed = true; }
         if (string.IsNullOrWhiteSpace(s.DnsRemote) || !IsValidDnsAddress(s.DnsRemote)) { s.DnsRemote = AppConstants.DefaultDnsRemote; changed = true; }
@@ -680,15 +686,15 @@ public sealed partial class AppStore
 
     public (long UpdatedAt, long AttemptedAt) GetGeoTimestamps()
     {
-        lock (_gate) return (_index.GeoUpdatedAtMihomo, _index.GeoAttemptedAtMihomo);
+        lock (_gate) return (_index.GeoUpdatedAt, _index.GeoAttemptedAt);
     }
 
     public void SetGeoTimestamps(long? updatedAt = null, long? attemptedAt = null)
     {
         lock (_gate)
         {
-            if (updatedAt.HasValue) _index.GeoUpdatedAtMihomo = updatedAt.Value;
-            if (attemptedAt.HasValue) _index.GeoAttemptedAtMihomo = attemptedAt.Value;
+            if (updatedAt.HasValue) _index.GeoUpdatedAt = updatedAt.Value;
+            if (attemptedAt.HasValue) _index.GeoAttemptedAt = attemptedAt.Value;
             CommitIndexLocked();
         }
     }
@@ -755,6 +761,14 @@ public sealed partial class AppStore
                 NodeCount = s.NodeCount,
                 ProviderCount = s.ProviderCount
             };
+        }
+    }
+
+    internal bool HasCachedProfile
+    {
+        get
+        {
+            lock (_gate) return _cachedProfile.HasValue;
         }
     }
 

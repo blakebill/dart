@@ -61,7 +61,22 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($effectiveToken)) { $headers["Authorization"] = "Bearer $effectiveToken" }
 
         Write-Host "Fetching latest $RulesRepo (fletch.fgd.zst)..." -ForegroundColor Yellow
-        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$RulesRepo/releases/latest" -Headers $headers
+        $relUri = "https://api.github.com/repos/$RulesRepo/releases/latest"
+        try {
+            $rel = Invoke-RestMethod -Uri $relUri -Headers $headers
+        } catch {
+            $statusCode = $null
+            if ($_.Exception.Response) {
+                try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { }
+            }
+            $isAuthScopeErr = ($statusCode -in @(401, 403, 404)) -or ($_.Exception.Message -match '\b(401|403|404)\b')
+            if ($headers.ContainsKey("Authorization") -and $isAuthScopeErr) {
+                Write-Warning "Authenticated GitHub API call to $relUri returned HTTP $statusCode; retrying unauthenticated for public repository..."
+                $rel = Invoke-RestMethod -Uri $relUri -Headers @{ "User-Agent" = "dart-build" }
+            } else {
+                throw
+            }
+        }
         $zstAsset = $rel.assets | Where-Object { $_.name -eq "fletch.fgd.zst" } | Select-Object -First 1
         if (-not $zstAsset) {
             throw "Release $($rel.tag_name) in $RulesRepo is missing fletch.fgd.zst."

@@ -34,8 +34,6 @@ jobs:
 
       - name: Download bundled Fletch, Mihomo, and GeoData
         shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-core.ps1
 
       - name: Build solution (Release x64)

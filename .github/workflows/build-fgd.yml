@@ -17,14 +17,10 @@ jobs:
 
       - name: Download Fletch binary and prebuilt fletch.fgd
         shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-core.ps1 -FletchOnly
 
       - name: Verify fletch.fgd integrity (fallback download from blakebill/fletch-rules)
         shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if (-not (Test-Path bin\fletch\fletch.fgd)) {
             ./scripts/build-fgd.ps1 -Download -OutputPath bin\fletch\fletch.fgd

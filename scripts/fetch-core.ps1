@@ -44,6 +44,23 @@ function Assert-Sha256($path, $expected) {
     }
 }
 
+function Invoke-GitHubJson([string]$Uri) {
+    try {
+        return Invoke-RestMethod -Uri $Uri -Headers $Headers
+    } catch {
+        $statusCode = $null
+        if ($_.Exception.Response) {
+            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { }
+        }
+        $isAuthScopeErr = ($statusCode -in @(401, 403, 404)) -or ($_.Exception.Message -match '\b(401|403|404)\b')
+        if ($Headers.ContainsKey("Authorization") -and $isAuthScopeErr) {
+            Write-Warning "Authenticated GitHub API call to $Uri returned HTTP $statusCode; retrying unauthenticated for public repository..."
+            return Invoke-RestMethod -Uri $Uri -Headers @{ "User-Agent" = "dart-build" }
+        }
+        throw
+    }
+}
+
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $stageDir = Join-Path $BinDir ".stage-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
@@ -54,7 +71,7 @@ try {
     if (-not $SkipFletch) {
         New-Item -ItemType Directory -Force -Path $FletchDir | Out-Null
         Write-Host "Resolving $FletchRepo release..."
-        $fletchReleases = Invoke-RestMethod -Uri "https://api.github.com/repos/$FletchRepo/releases?per_page=50" -Headers $Headers
+        $fletchReleases = Invoke-GitHubJson "https://api.github.com/repos/$FletchRepo/releases?per_page=50"
         $selectedFletch = $fletchReleases | Where-Object {
             -not $_.draft -and -not $_.prerelease -and
             ($_.tag_name -match '^v?\d+\.\d+\.\d+$') -and
@@ -103,7 +120,7 @@ try {
         # Prefer prebuilt fletch.fgd.zst (+ optional ASN.mmdb) from blakebill/fletch-rules
         try {
             Write-Host "Resolving $FletchRulesRepo release for Fletch GeoData..."
-            $rulesRel = Invoke-RestMethod -Uri "https://api.github.com/repos/$FletchRulesRepo/releases/latest" -Headers $Headers
+            $rulesRel = Invoke-GitHubJson "https://api.github.com/repos/$FletchRulesRepo/releases/latest"
             $zstAsset = $rulesRel.assets | Where-Object { $_.name -eq "fletch.fgd.zst" } | Select-Object -First 1
             if ($zstAsset) {
                 $zstSha = Get-AssetSha256 $zstAsset
@@ -150,7 +167,7 @@ try {
     if (-not $SkipMihomo) {
         New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
         Write-Host "Resolving blakebill/mihomo release..."
-        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/blakebill/mihomo/releases?per_page=50" -Headers $Headers
+        $releases = Invoke-GitHubJson "https://api.github.com/repos/blakebill/mihomo/releases?per_page=50"
         $selected = $releases | Where-Object {
             -not $_.draft -and -not $_.prerelease -and
             ($_.tag_name -match '^v?\d+\.\d+\.\d+-dart\.\d+$') -and
@@ -177,7 +194,7 @@ try {
         Copy-Item $exe.FullName (Join-Path $MihomoDir "mihomo.exe") -Force
 
         Write-Host "Resolving MetaCubeX/meta-rules-dat release..."
-        $geoRel = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/latest" -Headers $Headers
+        $geoRel = Invoke-GitHubJson "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/latest"
         $geoMeta = [ordered]@{}
         $components += [ordered]@{
             type = "application"

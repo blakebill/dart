@@ -49,15 +49,15 @@ jobs:
       - name: Download bundled Fletch, Mihomo, and GeoData
         shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FLETCH_VERSION: ${{ github.event.inputs.fletch_version }}
           MIHOMO_VERSION: ${{ github.event.inputs.mihomo_version }}
         run: ./scripts/fetch-core.ps1
 
-      - name: Restore & Test
+      - name: Restore, Build & Test
         run: |
           dotnet restore Dart.sln
-          dotnet test tests/Dart.Tests/Dart.Tests.csproj -c Release -p:Platform=x64
+          dotnet build Dart.sln -c Release
+          dotnet test tests/Dart.Tests/Dart.Tests.csproj -c Release --no-build --verbosity normal
 
       - name: Restore Velopack CLI (vpk)
         shell: pwsh

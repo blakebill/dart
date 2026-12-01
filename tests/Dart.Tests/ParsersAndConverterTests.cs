@@ -1099,6 +1099,120 @@ public sealed class ParsersAndConverterTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task CustomFallbackOrder_PersistsMatchesFingerprintFallsBackCleanlyAndRoundTripsBackup()
+    {
+        var hk = new ProxyNode { Name = "🇭🇰 HK 01", Type = "ss", Server = "hk.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" };
+        var jp = new ProxyNode { Name = "🇯🇵 JP 01", Type = "ss", Server = "jp.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" };
+        var sg = new ProxyNode { Name = "🇸🇬 SG 01", Type = "ss", Server = "sg.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" };
+        var reality = new ProxyNode
+        {
+            Name = "🇺🇸 US Reality",
+            Type = "vless",
+            Server = "us.example.com",
+            Port = 443,
+            Uuid = "11111111-2222-3333-4444-555555555555",
+            Tls = true,
+            Reality = new RealityOptions { PublicKey = "pub123", ShortId = "01ab" }
+        };
+
+        static List<string> ExtractFallbackMembers(string yaml)
+        {
+            var stream = new YamlDotNet.RepresentationModel.YamlStream();
+            stream.Load(new StringReader(yaml));
+            var root = (YamlDotNet.RepresentationModel.YamlMappingNode)stream.Documents[0].RootNode;
+            var groups = (YamlDotNet.RepresentationModel.YamlSequenceNode)root.Children[new YamlDotNet.RepresentationModel.YamlScalarNode("proxy-groups")];
+            var fb = groups.Children
+                .OfType<YamlDotNet.RepresentationModel.YamlMappingNode>()
+                .Single(m => ((YamlDotNet.RepresentationModel.YamlScalarNode)m.Children[new YamlDotNet.RepresentationModel.YamlScalarNode("name")]).Value == AppConstants.FallbackGroup);
+            var proxies = (YamlDotNet.RepresentationModel.YamlSequenceNode)fb.Children[new YamlDotNet.RepresentationModel.YamlScalarNode("proxies")];
+            return proxies.Children.OfType<YamlDotNet.RepresentationModel.YamlScalarNode>().Select(s => s.Value ?? "").ToList();
+        }
+
+        // 1. Custom order [JP 01, HK 01] emits exact priority order and excludes unconfigured nodes
+        var profile = new HydratedSubscription
+        {
+            Id = "fb-sub",
+            Name = "Fallback Test",
+            Format = "clash",
+            Nodes = [hk, jp, sg, reality],
+            FallbackNodes =
+            [
+                new FallbackNodeEntry { Name = jp.Name, Fingerprint = Fingerprints.NodeFingerprint(jp) },
+                new FallbackNodeEntry { Name = hk.Name, Fingerprint = Fingerprints.NodeFingerprint(hk) }
+            ]
+        };
+
+        var builtCustom = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, BlockQuic = false },
+            HasGeoData = false
+        });
+        Assert.Equal([jp.Name, hk.Name], ExtractFallbackMembers(builtCustom.Yaml));
+
+        // 2. Fingerprint fallback survives airport node rename (JP 01 -> JP 01 IPLC 2x)
+        var jpRenamed = jp.Clone();
+        jpRenamed.Name = "🇯🇵 JP 01 IPLC 2x";
+        var renamedProfile = profile.Clone(includeRaw: false);
+        renamedProfile.Nodes = [hk, jpRenamed, sg];
+        var builtRenamed = CoreConfigBuilder.Build(renamedProfile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, BlockQuic = false },
+            HasGeoData = false
+        });
+        Assert.Equal([jpRenamed.Name, hk.Name], ExtractFallbackMembers(builtRenamed.Yaml));
+
+        // 3. When all custom nodes are unsupported on Fletch (e.g. only VLESS Reality), gracefully falls back to all supported nodes
+        var onlyIncompatFallback = profile.Clone(includeRaw: false);
+        onlyIncompatFallback.FallbackNodes = [new FallbackNodeEntry { Name = reality.Name, Fingerprint = Fingerprints.NodeFingerprint(reality) }];
+        var builtFallbackDefault = CoreConfigBuilder.Build(onlyIncompatFallback, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, BlockQuic = false },
+            HasGeoData = false
+        });
+        Assert.Equal([hk.Name, jp.Name, sg.Name], ExtractFallbackMembers(builtFallbackDefault.Yaml));
+
+        // 4. AppStore persistence, preservation across subscription refresh, DartController quick actions, and Backup round-trip
+        var storeDir = Path.Combine(_tempDir, "fb-store");
+        using var ctrl = new DartController(storeDir);
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "fb-live",
+            Name = "Airport",
+            Nodes = [hk, jp, sg]
+        }, makeActiveIfNone: true);
+
+        await ctrl.SetFallbackPrimaryNodeAsync(sg);
+        await ctrl.AddFallbackBackupNodeAsync(hk);
+        await ctrl.SetFallbackPrimaryNodeAsync(jp); // Promotes JP to #1 -> [JP, SG, HK]
+        Assert.Equal([jp.Name, sg.Name, hk.Name], ctrl.Store.GetSubscriptionFallbackNodes("fb-live").Select(e => e.Name).ToList());
+
+        // Refreshing subscription (FallbackNodes = null) preserves custom Fallback order
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "fb-live",
+            Name = "Airport Refreshed",
+            Nodes = [hk, jp, sg],
+            FallbackNodes = null
+        }, makeActiveIfNone: false);
+        Assert.Equal([jp.Name, sg.Name, hk.Name], ctrl.Store.GetSubscriptionFallbackNodes("fb-live").Select(e => e.Name).ToList());
+
+        // Remove SG -> [JP, HK]
+        await ctrl.RemoveFallbackNodeAsync(sg);
+        Assert.Equal([jp.Name, hk.Name], ctrl.Store.GetSubscriptionFallbackNodes("fb-live").Select(e => e.Name).ToList());
+
+        // Backup export & restore preserves custom Fallback order
+        var backupFile = Path.Combine(_tempDir, "fb-backup.json");
+        ctrl.Backups.ExportBackup(backupFile);
+        await ctrl.SetActiveProfileFallbackNodesAsync(null);
+        Assert.Empty(ctrl.Store.GetSubscriptionFallbackNodes("fb-live"));
+
+        var summary = ctrl.Backups.SelectBackupFile(backupFile);
+        ctrl.Backups.RestoreSelectedBackup(summary.Token);
+        var reloadedStore = new AppStore(storeDir);
+        Assert.Equal([jp.Name, hk.Name], reloadedStore.GetSubscriptionFallbackNodes("fb-live").Select(e => e.Name).ToList());
+    }
+
     private static int GetFreeLoopbackPort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

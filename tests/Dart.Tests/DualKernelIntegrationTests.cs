@@ -936,6 +936,125 @@ public sealed class DualKernelIntegrationTests : IDisposable
         Assert.Contains("DST-PORT,443", built.Yaml);
     }
 
+    [Fact]
+    public async Task FletchRawGeoDataBuild_And_LiveStagedHotReload_EndToEnd()
+    {
+        var fletchSrc = ResolveBuiltFletchBinary();
+        Assert.True(fletchSrc != null && File.Exists(fletchSrc),
+            "Built fletch.exe not found; expected in bin/fletch/fletch.exe");
+
+        var store = new AppStore(_tempDir);
+        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
+        using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin"));
+        Directory.CreateDirectory(core.FletchDirectory);
+        var fletchBin = Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName);
+        File.Copy(fletchSrc!, fletchBin, overwrite: true);
+
+        // 1. Prepare raw v2fly-style domain-list-community + country CSV + override CIDR files
+        var rawDir = Path.Combine(_tempDir, "raw-sources");
+        var dlcDir = Path.Combine(rawDir, "dlc");
+        var geoipDir = Path.Combine(rawDir, "geoip");
+        Directory.CreateDirectory(dlcDir);
+        Directory.CreateDirectory(geoipDir);
+
+        File.WriteAllText(Path.Combine(dlcDir, "google"), "domain:google.com\ngoogle.cn @cn\n");
+        File.WriteAllText(Path.Combine(dlcDir, "cn"), "include:google @cn\ndomain:baidu.com\n");
+        File.WriteAllText(Path.Combine(dlcDir, "geolocation-!cn"), "include:google @-cn\ndomain:openai.com\n");
+        var v4Csv = Path.Combine(rawDir, "ipv4.csv");
+        File.WriteAllText(v4Csv, "8.8.8.0,8.8.8.255,US\n1.0.0.0,1.0.0.255,AU\n");
+        File.WriteAllText(Path.Combine(geoipDir, "cn.txt"), "223.5.5.0/24\n");
+
+        static async Task RunBuildRawAsync(string exe, string dlc, string csv, string gdir, string outFgd, CancellationToken ct)
+        {
+            using var p = new System.Diagnostics.Process
+            {
+                StartInfo = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = exe,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                }
+            };
+            foreach (var a in new[] { "geodata", "build-raw", "--dlc-dir", dlc, "--country-ipv4-csv", csv, "--geoip-dir", gdir, "-o", outFgd })
+                p.StartInfo.ArgumentList.Add(a);
+            p.Start();
+            var stdout = await p.StandardOutput.ReadToEndAsync(ct);
+            var stderr = await p.StandardError.ReadToEndAsync(ct);
+            await p.WaitForExitAsync(ct);
+            Assert.True(p.ExitCode == 0, $"fletch geodata build-raw failed ({p.ExitCode}): {stderr} {stdout}");
+        }
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await RunBuildRawAsync(fletchBin, dlcDir, v4Csv, geoipDir, core.FletchGeoDataPath, cts.Token);
+        Assert.True(FileUtils.IsValidFletchGeoFile(core.FletchGeoDataPath));
+
+        var inspect1 = await core.InspectFletchGeoDataAsync(ct: cts.Token);
+        Assert.True(inspect1.Crc32Ok);
+        Assert.Equal(3, inspect1.GeositeCategories);
+        Assert.Equal(3, inspect1.GeoipCategories);
+
+        // 2. Start live fletch.exe mounted on initial raw-built fletch.fgd, then stage an updated fletch.fgd.stage & hot-reload via POST /fletch/geodata/reload
+        var mixedPort = AllocateFreePort();
+        var apiPort = AllocateFreePort();
+        var settings = store.UpdateSettings(s =>
+        {
+            s.CoreType = AppConstants.CoreTypeFletch;
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiPort;
+            s.EnableTun = false;
+            s.BlockQuic = false;
+        });
+        var profile = new HydratedSubscription
+        {
+            Id = "raw-reload-sub",
+            Name = "Raw Reload",
+            Nodes = [new ProxyNode { Name = "Socks-Local", Type = "socks", Server = "127.0.0.1", Port = AllocateFreePort() }]
+        };
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = settings,
+            ClashApiSecret = core.ClashApiSecret,
+            ExternalUiDir = core.ExternalUiDirectory,
+            KernelSmart = true,
+            KernelSmartMode = true,
+            HasGeoData = true
+        });
+
+        using var api = new ClashApiClient();
+        api.Configure(apiPort, core.ClashApiSecret);
+        await core.StartAsync(built.Yaml, mixedPort, apiPort, enableTun: false, api, cts.Token);
+        try
+        {
+            var info1 = await api.GetFletchInfoAsync(cts.Token);
+            Assert.NotNull(info1);
+            Assert.Equal("fgd-mmap", info1!.GeodataBackend);
+            Assert.Equal(3, info1.FgdGeositeCategories);
+            Assert.Equal(3, info1.FgdGeoipCategories);
+
+            // Add a 4th GeoSite category and build into `fletch.fgd.stage`, then invoke live /fletch/geodata/reload
+            File.WriteAllText(Path.Combine(dlcDir, "github"), "domain:github.com\n");
+            var stagedFgd = Path.Combine(core.CoreDataDirectory, "fletch.fgd.stage");
+            await RunBuildRawAsync(fletchBin, dlcDir, v4Csv, geoipDir, stagedFgd, cts.Token);
+
+            var reloaded = await api.ReloadFletchGeoDataAsync(cts.Token);
+            Assert.True(reloaded.Crc32Ok);
+            Assert.Equal(4, reloaded.GeositeCategories);
+            Assert.Equal(3, reloaded.GeoipCategories);
+            Assert.False(File.Exists(stagedFgd));
+
+            var info2 = await api.GetFletchInfoAsync(cts.Token);
+            Assert.NotNull(info2);
+            Assert.Equal("fgd-mmap", info2!.GeodataBackend);
+            Assert.Equal(4, info2.FgdGeositeCategories);
+        }
+        finally
+        {
+            await core.StopAsync();
+        }
+    }
+
     private static void WriteSyntheticGeoIpDat(string path, IReadOnlyList<string> countryCodes)
     {
         using var ms = new MemoryStream();

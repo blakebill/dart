@@ -1,8 +1,10 @@
 param(
     [string]$FletchVersion = $env:FLETCH_VERSION,
     [string]$FletchRepo = $(if ($env:FLETCH_REPO) { $env:FLETCH_REPO } else { "blakebill/fletch" }),
+    [string]$FletchRulesRepo = $(if ($env:FLETCH_RULES_REPO) { $env:FLETCH_RULES_REPO } else { "blakebill/fletch-rules" }),
     [string]$MihomoVersion = $env:MIHOMO_VERSION,
     [string]$Arch = $(if ($env:CORE_ARCH) { $env:CORE_ARCH } elseif ($env:MIHOMO_ARCH) { $env:MIHOMO_ARCH } else { "amd64" }),
+    [string]$GitHubToken = "",
     [switch]$FletchOnly,
     [switch]$SkipFletch,
     [switch]$SkipMihomo
@@ -10,6 +12,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BinDir = Join-Path $RepoRoot "bin"
 $FletchDir = Join-Path $BinDir "fletch"
@@ -21,8 +26,9 @@ if ($FletchOnly) {
     $SkipMihomo = $true
 }
 
+$effectiveToken = if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $GitHubToken } else { $env:GITHUB_TOKEN }
 $Headers = @{ "User-Agent" = "dart-build" }
-if ($env:GITHUB_TOKEN) { $Headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
+if (-not [string]::IsNullOrWhiteSpace($effectiveToken)) { $Headers["Authorization"] = "Bearer $effectiveToken" }
 
 function Get-AssetSha256($asset) {
     if ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
@@ -81,8 +87,54 @@ try {
             throw "fletch.exe not found after extracting $fletchZipName"
         }
 
-        Copy-Item $fletchExeFile.FullName (Join-Path $FletchDir "fletch.exe") -Force
-        Write-Host "Bundled Fletch v$fletchVer in $FletchDir"
+        $fletchTarget = Join-Path $FletchDir "fletch.exe"
+        Copy-Item $fletchExeFile.FullName $fletchTarget -Force
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $fletchVerLine = (& $fletchTarget --version 2>&1 | Select-Object -First 1)
+        $fletchVerCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if ($fletchVerCode -ne 0) {
+            throw "Extracted fletch.exe failed self-check (--version exit code $fletchVerCode)."
+        }
+        $fletchExeSha = (Get-FileHash -Path $fletchTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-Host "Bundled Fletch v$fletchVer in $FletchDir ($fletchVerLine | sha256=$fletchExeSha)"
+
+        # Prefer prebuilt fletch.fgd.zst (+ optional ASN.mmdb) from blakebill/fletch-rules
+        try {
+            Write-Host "Resolving $FletchRulesRepo release for Fletch GeoData..."
+            $rulesRel = Invoke-RestMethod -Uri "https://api.github.com/repos/$FletchRulesRepo/releases/latest" -Headers $Headers
+            $zstAsset = $rulesRel.assets | Where-Object { $_.name -eq "fletch.fgd.zst" } | Select-Object -First 1
+            if ($zstAsset) {
+                $zstSha = Get-AssetSha256 $zstAsset
+                $zstPath = Join-Path $fletchStage "fletch.fgd.zst"
+                Write-Host "Downloading fletch.fgd.zst ($($rulesRel.tag_name))..."
+                Invoke-WebRequest -Uri $zstAsset.browser_download_url -OutFile $zstPath -Headers @{ "User-Agent" = "dart-build" }
+                Assert-Sha256 $zstPath $zstSha
+                $fgdOut = Join-Path $FletchDir "fletch.fgd"
+                & $fletchTarget geodata unpack $zstPath -o $fgdOut | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw "fletch geodata unpack failed." }
+                $components += [ordered]@{
+                    type = "data"
+                    name = "fletch-rules-fgd"
+                    version = $rulesRel.tag_name.TrimStart('v')
+                    repository = "https://github.com/$FletchRulesRepo"
+                    asset = "fletch.fgd.zst"
+                    assetSha256 = $zstSha
+                    binaryPath = "fletch/fletch.fgd"
+                }
+
+                $asnAsset = $rulesRel.assets | Where-Object { $_.name -eq "ASN.mmdb" } | Select-Object -First 1
+                if ($asnAsset) {
+                    $asnSha = Get-AssetSha256 $asnAsset
+                    $asnDest = Join-Path $FletchDir "ASN.mmdb"
+                    Invoke-WebRequest -Uri $asnAsset.browser_download_url -OutFile $asnDest -Headers @{ "User-Agent" = "dart-build" }
+                    Assert-Sha256 $asnDest $asnSha
+                }
+            }
+        } catch {
+            Write-Warning "Skipping prebuilt $FletchRulesRepo fetch ($($_.Exception.Message)); will fall back if local GeoData is compiled."
+        }
 
         $components += [ordered]@{
             type = "application"
@@ -165,8 +217,42 @@ try {
         Write-Host "Bundled Mihomo v$ver and GeoData in $MihomoDir"
 
         $fletchExe = Join-Path $FletchDir "fletch.exe"
-        if (Test-Path $fletchExe) {
+        $fletchFgd = Join-Path $FletchDir "fletch.fgd"
+        if ((Test-Path $fletchExe) -and -not (Test-Path $fletchFgd)) {
             & (Join-Path $PSScriptRoot "build-fgd.ps1") -SourceDir $MihomoDir
+        }
+    }
+
+    if ($components.Count -gt 0) {
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        $manifestPath = Join-Path $BinDir "manifest.json"
+        $updatedNames = @{}
+        foreach ($c in $components) {
+            $updatedNames[$c.name] = $true
+        }
+
+        $mergedComponents = @()
+        foreach ($c in $components) {
+            $mergedComponents += $c
+        }
+
+        if (Test-Path $manifestPath) {
+            try {
+                $existingManifest = Get-Content -Path $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($oldComp in @($existingManifest.components)) {
+                    if (-not $oldComp -or -not $oldComp.name -or $updatedNames.ContainsKey($oldComp.name)) {
+                        continue
+                    }
+                    $relBin = if ($oldComp.PSObject.Properties["binaryPath"]) { [string]$oldComp.binaryPath } else { "" }
+                    if (-not [string]::IsNullOrWhiteSpace($relBin)) {
+                        $absBin = Join-Path $BinDir ($relBin -replace '/', '\')
+                        if (-not (Test-Path $absBin)) { continue }
+                    }
+                    $mergedComponents += $oldComp
+                }
+            } catch {
+                Write-Warning "Failed to merge existing manifest.json; regenerating fresh manifest."
+            }
         }
 
         $fileEntries = @()
@@ -179,20 +265,22 @@ try {
                 }
             }
         }
-        Get-ChildItem -Path $MihomoDir -File | Sort-Object Name | ForEach-Object {
-            $fileEntries += [ordered]@{
-                path = "mihomo/$($_.Name)"
-                size = $_.Length
-                sha256 = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (Test-Path $MihomoDir) {
+            Get-ChildItem -Path $MihomoDir -File | Sort-Object Name | ForEach-Object {
+                $fileEntries += [ordered]@{
+                    path = "mihomo/$($_.Name)"
+                    size = $_.Length
+                    sha256 = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                }
             }
         }
 
         $manifestJson = (([ordered]@{
             schemaVersion = 1
-            components = $components
+            components = $mergedComponents
             files = $fileEntries
         } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
-        [System.IO.File]::WriteAllText((Join-Path $BinDir "manifest.json"), $manifestJson, $utf8NoBom)
+        [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
     }
 } finally {
     if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue }

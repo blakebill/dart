@@ -733,6 +733,41 @@ public sealed partial class CoreManager : IDisposable
                 : $"fletch geodata inspect failed: {errDetail}");
     }
 
+    public async Task<FletchGeodataInspectResult> UnpackFletchGeoDataOfflineAsync(
+        string zstPath,
+        string? outputPath = null,
+        CancellationToken ct = default)
+    {
+        var bin = ResolveBinaryPathForCore(AppConstants.CoreTypeFletch);
+        if (string.IsNullOrEmpty(bin) || !File.Exists(bin))
+            throw new FileNotFoundException("Fletch core binary (fletch.exe) is not installed.");
+
+        var src = Path.GetFullPath(zstPath);
+        if (!File.Exists(src))
+            throw new FileNotFoundException($"Compressed Fletch GeoData file not found: {src}", src);
+
+        var target = string.IsNullOrWhiteSpace(outputPath) ? FletchGeoDataPath : Path.GetFullPath(outputPath);
+        var (code, stdOut, stdErr) = await RunProcessSeparatedAsync(
+            bin,
+            ["geodata", "unpack", src, "-o", target],
+            60_000,
+            ct).ConfigureAwait(false);
+        if (code != 0)
+        {
+            var errDetail = string.IsNullOrWhiteSpace(stdErr) ? stdOut : stdErr;
+            throw new InvalidOperationException(
+                string.IsNullOrWhiteSpace(errDetail)
+                    ? $"fletch geodata unpack failed with exit code {code}."
+                    : $"fletch geodata unpack failed: {errDetail}");
+        }
+
+        var result = JsonSerializer.Deserialize(stdOut, DartJsonContext.Default.FletchGeodataInspectResult)
+            ?? throw new InvalidDataException("fletch geodata unpack returned empty JSON output.");
+        if (!result.Crc32Ok)
+            throw new InvalidDataException("Unpacked fletch.fgd failed CRC32 integrity verification.");
+        return result;
+    }
+
     public async Task<(bool Ok, string Output)> ValidateConfigYamlAsync(string yamlContent, CancellationToken ct = default)
     {
         var coreType = ActiveCoreType;

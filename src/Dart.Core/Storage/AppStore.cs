@@ -190,6 +190,13 @@ public sealed partial class AppStore
                 changed = true;
             }
 
+            var cleanedFb = SanitizeFallbackNodes(sub.FallbackNodes);
+            if (!FallbackListsEqual(sub.FallbackNodes, cleanedFb))
+            {
+                sub.FallbackNodes = cleanedFb;
+                changed = true;
+            }
+
             if (!IsValidPayloadFileName(sub.DataFile, "json") ||
                 sub.Nodes != null || sub.PolicyGroups != null || sub.ClashRules != null ||
                 sub.ClashRuleProviders != null || sub.ClashProxyProviders != null || sub.Raw != null)
@@ -738,6 +745,7 @@ public sealed partial class AppStore
                 ConfigHash = s.ConfigHash,
                 NodeCount = s.NodeCount,
                 ProviderCount = s.ProviderCount,
+                FallbackNodes = CloneFallbackNodes(s.FallbackNodes),
                 CanRollback = canRollbackPredicate?.Invoke(s.Id) ?? false
             }).ToList();
         }
@@ -763,9 +771,77 @@ public sealed partial class AppStore
                 UpdatedAt = s.UpdatedAt,
                 ConfigHash = s.ConfigHash,
                 NodeCount = s.NodeCount,
-                ProviderCount = s.ProviderCount
+                ProviderCount = s.ProviderCount,
+                FallbackNodes = CloneFallbackNodes(s.FallbackNodes)
             };
         }
+    }
+
+    public List<FallbackNodeEntry> GetSubscriptionFallbackNodes(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return [];
+        lock (_gate)
+        {
+            var s = _index.Subscriptions.FirstOrDefault(x => x.Id == id);
+            return CloneFallbackNodes(s?.FallbackNodes) ?? [];
+        }
+    }
+
+    public void SetSubscriptionFallbackNodes(string id, IReadOnlyList<FallbackNodeEntry>? entries)
+    {
+        lock (_gate)
+        {
+            var entry = _index.Subscriptions.FirstOrDefault(s => s.Id == id)
+                ?? throw new KeyNotFoundException($"Profile '{id}' not found.");
+            entry.FallbackNodes = SanitizeFallbackNodes(entries);
+            CommitIndexLocked();
+            if (_cachedProfile.HasValue && _cachedProfile.Value.Id == id)
+                _cachedProfile = null;
+        }
+    }
+
+    public static List<FallbackNodeEntry>? SanitizeFallbackNodes(IEnumerable<FallbackNodeEntry>? raw)
+    {
+        if (raw == null) return null;
+        var result = new List<FallbackNodeEntry>();
+        var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        var seenFps = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in raw)
+        {
+            if (item == null || string.IsNullOrWhiteSpace(item.Name))
+                continue;
+            var name = item.Name.Trim();
+            if (name.Length > 512) name = name[..512];
+            var fp = string.IsNullOrWhiteSpace(item.Fingerprint) ? null : item.Fingerprint.Trim();
+            if (fp != null && fp.Length > 128) fp = fp[..128];
+            if (!seenNames.Add(name))
+                continue;
+            if (fp != null && !seenFps.Add(fp))
+                continue;
+            result.Add(new FallbackNodeEntry { Name = name, Fingerprint = fp });
+            if (result.Count >= 64)
+                break;
+        }
+        return result.Count > 0 ? result : null;
+    }
+
+    private static List<FallbackNodeEntry>? CloneFallbackNodes(List<FallbackNodeEntry>? src) =>
+        src is { Count: > 0 } ? src.Select(f => f.Clone()).ToList() : null;
+
+    private static bool FallbackListsEqual(List<FallbackNodeEntry>? a, List<FallbackNodeEntry>? b)
+    {
+        var countA = a?.Count ?? 0;
+        var countB = b?.Count ?? 0;
+        if (countA != countB) return false;
+        if (countA == 0) return (a == null) == (b == null);
+        for (var i = 0; i < countA; i++)
+        {
+            if (a![i] == null || b![i] == null) return false;
+            if (!string.Equals(a[i].Name, b[i].Name, StringComparison.Ordinal) ||
+                !string.Equals(a[i].Fingerprint, b[i].Fingerprint, StringComparison.Ordinal))
+                return false;
+        }
+        return true;
     }
 
     internal bool HasCachedProfile
@@ -911,6 +987,7 @@ public sealed partial class AppStore
                 ConfigHash = entry.ConfigHash,
                 NodeCount = payload.Nodes.Count,
                 ProviderCount = payload.ClashProxyProviders.Count,
+                FallbackNodes = CloneFallbackNodes(entry.FallbackNodes),
                 Nodes = payload.Nodes,
                 PolicyGroups = payload.PolicyGroups,
                 ClashRules = payload.ClashRules,
@@ -987,6 +1064,11 @@ public sealed partial class AppStore
             existing.ConfigHash = sub.ConfigHash;
             existing.NodeCount = sub.NodeCount;
             existing.ProviderCount = sub.ProviderCount;
+            var incomingFallback = SanitizeFallbackNodes(sub.FallbackNodes);
+            if (incomingFallback != null)
+                existing.FallbackNodes = incomingFallback;
+            else
+                existing.FallbackNodes = SanitizeFallbackNodes(existing.FallbackNodes);
             existing.DataFile = newDataFile;
             existing.RawFile = newRawFile;
 
@@ -1012,6 +1094,7 @@ public sealed partial class AppStore
                 ConfigHash = existing.ConfigHash,
                 NodeCount = existing.NodeCount,
                 ProviderCount = existing.ProviderCount,
+                FallbackNodes = CloneFallbackNodes(existing.FallbackNodes),
                 Nodes = sub.Nodes,
                 PolicyGroups = sub.PolicyGroups,
                 ClashRules = sub.ClashRules,
@@ -1329,6 +1412,7 @@ public sealed partial class AppStore
                     ConfigHash = Fingerprints.ConfigFingerprint(sub),
                     NodeCount = sub.Nodes.Count,
                     ProviderCount = sub.ClashProxyProviders.Count,
+                    FallbackNodes = SanitizeFallbackNodes(sub.FallbackNodes),
                     DataFile = dataFile,
                     RawFile = rawFile
                 });

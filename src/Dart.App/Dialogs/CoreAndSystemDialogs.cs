@@ -684,7 +684,9 @@ public static partial class AppDialogs
             progress.Visibility = Visibility.Visible;
             progress.IsIndeterminate = false;
             progress.Value = 0;
-            statusText.Text = isEn ? "Downloading GeoIP / Geosite / MMDB..." : "正在下载并校验 GeoData...";
+            statusText.Text = ctrl.Core.ActiveCoreType == AppConstants.CoreTypeFletch
+                ? (isEn ? "Downloading fletch.fgd.zst & ASN.mmdb..." : "正在下载并校验 fletch.fgd.zst 与 ASN.mmdb...")
+                : (isEn ? "Downloading GeoIP / Geosite / MMDB..." : "正在下载并校验 GeoData...");
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             activeGeoOp = tcs.Task;
             try

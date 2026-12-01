@@ -318,6 +318,18 @@ public sealed class SubscriptionUserInfo
     };
 }
 
+public sealed class FallbackNodeEntry
+{
+    public string Name { get; set; } = "";
+    public string? Fingerprint { get; set; }
+
+    public FallbackNodeEntry Clone() => new()
+    {
+        Name = Name,
+        Fingerprint = Fingerprint
+    };
+}
+
 public class SubscriptionMetadata
 {
     public string Id { get; set; } = "";
@@ -332,6 +344,9 @@ public class SubscriptionMetadata
     public string ConfigHash { get; set; } = "";
     public int NodeCount { get; set; }
     public int ProviderCount { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<FallbackNodeEntry>? FallbackNodes { get; set; }
 
     [JsonIgnore]
     public bool CanRollback { get; set; }
@@ -436,6 +451,9 @@ public sealed class HydratedSubscription : SubscriptionMetadata
             ConfigHash = ConfigHash,
             NodeCount = NodeCount,
             ProviderCount = ProviderCount,
+            FallbackNodes = FallbackNodes is { Count: > 0 }
+                ? FallbackNodes.Where(static f => f != null && !string.IsNullOrWhiteSpace(f.Name)).Select(f => f.Clone()).ToList()
+                : null,
             CanRollback = CanRollback,
             Nodes = nodes,
             PolicyGroups = groups,

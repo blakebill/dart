@@ -278,8 +278,16 @@ public sealed partial class UpdateService
         int proxyPort,
         IProgress<double>? progress,
         Func<Task>? beforeCommitAsync,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? targetCoreType = null)
     {
+        var effectiveCore = AppConstants.NormalizeCoreType(targetCoreType ?? _coreManager.ActiveCoreType);
+        if (effectiveCore == AppConstants.CoreTypeFletch)
+        {
+            await UpdateFletchGeoDataAsync(proxyPort, progress, beforeCommitAsync, ct).ConfigureAwait(false);
+            return;
+        }
+
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         _store.SetGeoTimestamps(attemptedAt: now);
 
@@ -349,7 +357,7 @@ public sealed partial class UpdateService
             if (beforeCommitAsync != null)
                 await beforeCommitAsync().ConfigureAwait(false);
 
-            var meta = new Dictionary<string, Dictionary<string, long>>(StringComparer.Ordinal);
+            var meta = LoadExistingGeoMeta();
             var updatedTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             foreach (var (localName, _) in files)
             {
@@ -369,6 +377,179 @@ public sealed partial class UpdateService
         {
             try { Directory.Delete(stageDir, recursive: true); } catch { }
         }
+    }
+
+    private async Task UpdateFletchGeoDataAsync(
+        int proxyPort,
+        IProgress<double>? progress,
+        Func<Task>? beforeCommitAsync,
+        CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        _store.SetGeoTimestamps(attemptedAt: now);
+
+        var rel = await FetchGitHubLatestReleaseAsync(AppConstants.FletchGeoDataRepo, proxyPort, ct).ConfigureAwait(false);
+        if (rel?.TagName == null || rel.Assets == null)
+            throw new InvalidOperationException($"Failed to fetch {AppConstants.FletchGeoDataRepo} release metadata.");
+
+        string? sumsText = null;
+        var sumsAsset = rel.Assets.FirstOrDefault(a =>
+            string.Equals(a.Name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(a.Name, "SHA256SUMS", StringComparison.OrdinalIgnoreCase));
+        if (sumsAsset?.BrowserDownloadUrl != null)
+        {
+            try
+            {
+                sumsText = await DownloadStringAsync(sumsAsset.BrowserDownloadUrl, proxyPort, ct).ConfigureAwait(false);
+            }
+            catch { }
+        }
+
+        var zstAsset = rel.Assets.FirstOrDefault(a =>
+                string.Equals(a.Name, AppConstants.FletchGeoDataArchiveName, StringComparison.Ordinal))
+            ?? throw new InvalidOperationException($"{AppConstants.FletchGeoDataRepo} release {rel.TagName} is missing {AppConstants.FletchGeoDataArchiveName}.");
+        var zstDigest = FileUtils.NormalizeSha256(zstAsset.Digest)
+            ?? (sumsText != null ? ExtractChecksumFromSumsFile(sumsText, AppConstants.FletchGeoDataArchiveName) : null)
+            ?? throw new InvalidOperationException($"Release asset {AppConstants.FletchGeoDataArchiveName} has no trusted SHA-256 digest.");
+
+        var asnAsset = rel.Assets.FirstOrDefault(a =>
+            string.Equals(a.Name, "ASN.mmdb", StringComparison.OrdinalIgnoreCase));
+        var asnDigest = asnAsset != null
+            ? FileUtils.NormalizeSha256(asnAsset.Digest) ?? (sumsText != null ? ExtractChecksumFromSumsFile(sumsText, asnAsset.Name!) : null)
+            : null;
+
+        var totalSteps = asnAsset != null ? 2 : 1;
+        var stageDir = Path.Combine(_coreManager.RuntimeDirectory, $".fgeo-{Environment.ProcessId}-{Guid.NewGuid():N}"[..22]);
+        Directory.CreateDirectory(stageDir);
+
+        try
+        {
+            // 1. Download & verify fletch.fgd.zst, then unpack via `fletch.exe geodata unpack`
+            var stagedZst = Path.Combine(stageDir, AppConstants.FletchGeoDataArchiveName);
+            await DownloadVerifiedReleaseAssetAsync(
+                AppConstants.FletchGeoDataRepo,
+                rel.TagName,
+                zstAsset,
+                zstDigest,
+                stagedZst,
+                proxyPort,
+                progress == null ? null : new Progress<double>(p => progress.Report((p * 0.85) / totalSteps)),
+                ct).ConfigureAwait(false);
+
+            var stagedFgd = Path.Combine(stageDir, AppConstants.FletchGeoDataFileName);
+            await _coreManager.UnpackFletchGeoDataOfflineAsync(stagedZst, stagedFgd, ct).ConfigureAwait(false);
+            if (!FileUtils.IsValidFletchGeoFile(stagedFgd))
+                throw new InvalidDataException("Unpacked fletch.fgd failed binary header check.");
+            progress?.Report(1.0 / totalSteps);
+
+            // 2. Download & verify optional ASN.mmdb (for lazy IP-ASN mmap)
+            string? stagedAsn = null;
+            if (asnAsset != null && !string.IsNullOrEmpty(asnDigest))
+            {
+                var candidateAsn = Path.Combine(stageDir, "ASN.mmdb");
+                await DownloadVerifiedReleaseAssetAsync(
+                    AppConstants.FletchGeoDataRepo,
+                    rel.TagName,
+                    asnAsset,
+                    asnDigest,
+                    candidateAsn,
+                    proxyPort,
+                    progress == null ? null : new Progress<double>(p => progress.Report((1.0 + p) / totalSteps)),
+                    ct).ConfigureAwait(false);
+                if (!FileUtils.IsValidGeoDataFile(candidateAsn))
+                    throw new InvalidDataException("ASN.mmdb failed MaxMind binary structure check.");
+                stagedAsn = candidateAsn;
+            }
+
+            if (beforeCommitAsync != null)
+                await beforeCommitAsync().ConfigureAwait(false);
+
+            Directory.CreateDirectory(_coreManager.CoreDataDirectory);
+            var liveFletch = _coreManager.IsRunning && _coreManager.ActiveCoreType == AppConstants.CoreTypeFletch;
+            if (liveFletch)
+            {
+                // Stage alongside active mmap files so POST /fletch/geodata/reload can drop views & swap atomically.
+                FileUtils.ReplaceFile(stagedFgd, Path.Combine(_coreManager.CoreDataDirectory, "fletch.fgd.stage"));
+                if (stagedAsn != null)
+                    FileUtils.ReplaceFile(stagedAsn, Path.Combine(_coreManager.CoreDataDirectory, "ASN.mmdb.stage"));
+            }
+            else
+            {
+                FileUtils.ReplaceFile(stagedFgd, _coreManager.FletchGeoDataPath);
+                if (stagedAsn != null)
+                    FileUtils.ReplaceFile(stagedAsn, Path.Combine(_coreManager.CoreDataDirectory, "ASN.mmdb"));
+            }
+
+            var meta = LoadExistingGeoMeta();
+            var updatedTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            meta[AppConstants.FletchGeoDataFileName] = new Dictionary<string, long> { ["updatedAt"] = updatedTs };
+            if (stagedAsn != null)
+                meta["ASN.mmdb"] = new Dictionary<string, long> { ["updatedAt"] = updatedTs };
+
+            FileUtils.WriteTextAtomic(
+                Path.Combine(_coreManager.CoreDataDirectory, "geodata-meta.json"),
+                JsonSerializer.Serialize(meta, DartJsonContext.Compact.DictionaryStringDictionaryStringInt64));
+            _store.SetGeoTimestamps(updatedAt: updatedTs, attemptedAt: updatedTs);
+            progress?.Report(1.0);
+        }
+        finally
+        {
+            try { Directory.Delete(stageDir, recursive: true); } catch { }
+        }
+    }
+
+    private async Task DownloadVerifiedReleaseAssetAsync(
+        string repo,
+        string tagName,
+        GitHubAssetDto asset,
+        string expectedSha256,
+        string destinationPath,
+        int proxyPort,
+        IProgress<double>? progress,
+        CancellationToken ct)
+    {
+        var remoteName = asset.Name!;
+        string[] urls =
+        [
+            asset.BrowserDownloadUrl!,
+            $"https://cdn.jsdelivr.net/gh/{repo}@{tagName}/{remoteName}",
+            $"https://fastly.jsdelivr.net/gh/{repo}@{tagName}/{remoteName}"
+        ];
+
+        Exception? lastErr = null;
+        foreach (var url in urls)
+        {
+            try
+            {
+                await DownloadFileAsync(url, destinationPath, proxyPort, progress, ct).ConfigureAwait(false);
+                await FileUtils.VerifyFileSha256Async(destinationPath, expectedSha256, remoteName, ct).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                lastErr = ex;
+                FileUtils.TryDelete(destinationPath);
+            }
+        }
+        throw lastErr ?? new InvalidOperationException($"Failed to download {remoteName} from {repo}.");
+    }
+
+    private Dictionary<string, Dictionary<string, long>> LoadExistingGeoMeta()
+    {
+        try
+        {
+            var path = Path.Combine(_coreManager.CoreDataDirectory, "geodata-meta.json");
+            if (File.Exists(path))
+            {
+                var parsed = JsonSerializer.Deserialize(
+                    File.ReadAllText(path),
+                    DartJsonContext.Default.DictionaryStringDictionaryStringInt64);
+                if (parsed != null)
+                    return new Dictionary<string, Dictionary<string, long>>(parsed, StringComparer.Ordinal);
+            }
+        }
+        catch { }
+        return new Dictionary<string, Dictionary<string, long>>(StringComparer.Ordinal);
     }
 
     public static List<string> ExtractJsDelivrVersions(string json)

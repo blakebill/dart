@@ -157,6 +157,7 @@ public sealed class BackupService
             sub.ClashRuleProviders ??= new(StringComparer.Ordinal);
             sub.ClashProxyProviders ??= new(StringComparer.Ordinal);
             sub.ClashHosts ??= new(StringComparer.Ordinal);
+            sub.FallbackNodes = AppStore.SanitizeFallbackNodes(sub.FallbackNodes);
             if (sub.Nodes.Any(static n => n == null))
                 throw new InvalidDataException($"Backup subscription '{sub.Name}' contains null proxy nodes.");
 

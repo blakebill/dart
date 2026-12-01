@@ -35,6 +35,8 @@ public static class AppConstants
     public const string MihomoBinaryName = "mihomo.exe";
     public const string FletchBinaryName = "fletch.exe";
     public const string FletchGeoDataFileName = "fletch.fgd";
+    public const string FletchGeoDataArchiveName = "fletch.fgd.zst";
+    public const string FletchGeoDataRepo = "blakebill/fletch-rules";
 
     public static string NormalizeCoreType(string? raw)
     {

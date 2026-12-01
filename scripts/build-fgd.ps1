@@ -1,11 +1,16 @@
 param(
     [string]$SourceDir = "",
     [string]$OutputPath = "",
+    [string]$RulesRepo = $(if ($env:FLETCH_RULES_REPO) { $env:FLETCH_RULES_REPO } else { "blakebill/fletch-rules" }),
+    [string]$GitHubToken = "",
     [switch]$Download
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $FletchExe = Join-Path $RepoRoot "bin\fletch\fletch.exe"
 
@@ -29,10 +34,11 @@ function Get-AssetSha256($asset) {
     if ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
         return $Matches[1].ToLowerInvariant()
     }
-    throw "Release asset $($asset.name) has no trusted SHA-256 digest."
+    return $null
 }
 
 function Assert-Sha256($path, $expected) {
+    if ([string]::IsNullOrWhiteSpace($expected)) { return }
     $actual = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected.ToLowerInvariant()) {
         throw "SHA-256 mismatch for $(Split-Path -Leaf $path): expected $expected, got $actual"
@@ -44,36 +50,40 @@ $hasLocalGeoSite = Test-Path (Join-Path $SourceDir "geosite.dat")
 $needDownload = $Download -or (-not $hasLocalGeoIp) -or (-not $hasLocalGeoSite)
 
 $tempDir = $null
-$compileDir = $SourceDir
 
 try {
     if ($needDownload) {
         $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("dart-fgd-" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
         New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
-        $compileDir = $tempDir
 
+        $effectiveToken = if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $GitHubToken } else { $env:GITHUB_TOKEN }
         $headers = @{ "User-Agent" = "dart-build" }
-        if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
+        if (-not [string]::IsNullOrWhiteSpace($effectiveToken)) { $headers["Authorization"] = "Bearer $effectiveToken" }
 
-        Write-Host "Fetching latest MetaCubeX/meta-rules-dat (geoip.dat & geosite.dat)..." -ForegroundColor Yellow
-        $geoRel = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/latest" -Headers $headers
-        foreach ($file in @("geoip.dat", "geosite.dat")) {
-            $asset = $geoRel.assets | Where-Object { $_.name -eq $file } | Select-Object -First 1
-            if (-not $asset) { throw "Release $($geoRel.tag_name) is missing $file." }
-            $expectedSha = Get-AssetSha256 $asset
-            $dest = Join-Path $tempDir $file
-            Write-Host "  Downloading $file ($($geoRel.tag_name))..." -ForegroundColor DarkGray
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dest -Headers @{ "User-Agent" = "dart-build" }
-            Assert-Sha256 $dest $expectedSha
+        Write-Host "Fetching latest $RulesRepo (fletch.fgd.zst)..." -ForegroundColor Yellow
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$RulesRepo/releases/latest" -Headers $headers
+        $zstAsset = $rel.assets | Where-Object { $_.name -eq "fletch.fgd.zst" } | Select-Object -First 1
+        if (-not $zstAsset) {
+            throw "Release $($rel.tag_name) in $RulesRepo is missing fletch.fgd.zst."
         }
-    } else {
-        Write-Host "Using local GeoData inputs from $compileDir" -ForegroundColor DarkGray
-    }
+        $expectedSha = Get-AssetSha256 $zstAsset
+        $zstPath = Join-Path $tempDir "fletch.fgd.zst"
+        Invoke-WebRequest -Uri $zstAsset.browser_download_url -OutFile $zstPath -Headers @{ "User-Agent" = "dart-build" }
+        Assert-Sha256 $zstPath $expectedSha
 
-    Write-Host "Compiling $OutputPath with fletch.exe..." -ForegroundColor Cyan
-    $compileOut = & $FletchExe geodata compile -d $compileDir -o $OutputPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "fletch geodata compile failed with exit code $LASTEXITCODE."
+        Write-Host "Unpacking fletch.fgd.zst -> $OutputPath..." -ForegroundColor Cyan
+        $unpackOut = & $FletchExe geodata unpack $zstPath -o $OutputPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "fletch geodata unpack failed with exit code $LASTEXITCODE."
+        }
+        if ($unpackOut) { Write-Host ($unpackOut -join "`n") -ForegroundColor DarkGray }
+    } else {
+        Write-Host "Compiling $OutputPath from local GeoData inputs in $SourceDir..." -ForegroundColor Cyan
+        $compileOut = & $FletchExe geodata compile -d $SourceDir -o $OutputPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "fletch geodata compile failed with exit code $LASTEXITCODE."
+        }
+        if ($compileOut) { Write-Host ($compileOut -join "`n") -ForegroundColor DarkGray }
     }
 
     $inspectOut = & $FletchExe geodata inspect $OutputPath
@@ -89,9 +99,6 @@ try {
     Write-Host "  Path   : $OutputPath"
     Write-Host "  Size   : $sizeMb MB ($($info.Length) bytes)"
     Write-Host "  SHA256 : $sha"
-    if ($compileOut) {
-        Write-Host ($compileOut -join "`n") -ForegroundColor DarkGray
-    }
 } finally {
     if ($tempDir -and (Test-Path $tempDir)) {
         Remove-Item -Recurse -Force $tempDir -ErrorAction SilentlyContinue

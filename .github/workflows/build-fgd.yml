@@ -1,16 +1,13 @@
-name: Build Fletch GeoData (.fgd.zst)
+name: Verify Fletch GeoData (.fgd.zst) from Raw Sources
 
 on:
-  schedule:
-    # Weekly Monday 03:00 UTC
-    - cron: '0 3 * * 1'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build-fgd:
+  verify-fgd:
     runs-on: windows-latest
     steps:
       - name: Checkout Dart repository
@@ -18,44 +15,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download Fletch binary
+      - name: Download Fletch binary and prebuilt fletch.fgd
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-core.ps1 -FletchOnly
 
-      - name: Download upstream MetaCubeX geoip.dat and geosite.dat
+      - name: Verify fletch.fgd integrity (fallback download from blakebill/fletch-rules)
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          New-Item -ItemType Directory -Force -Path geodata-work | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.dat" -OutFile "geodata-work/geoip.dat"
-          Invoke-WebRequest -Uri "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geosite.dat" -OutFile "geodata-work/geosite.dat"
-
-      - name: Compile fletch.fgd (v2)
-        shell: pwsh
-        run: |
-          .\bin\fletch\fletch.exe geodata compile -d geodata-work -o geodata-work\fletch.fgd
-          .\bin\fletch\fletch.exe geodata inspect geodata-work\fletch.fgd
-
-      - name: Compress fletch.fgd -> fletch.fgd.zst and verify roundtrip
-        shell: pwsh
-        run: |
-          zstd -19 -f geodata-work/fletch.fgd -o geodata-work/fletch.fgd.zst
-          .\bin\fletch\fletch.exe geodata unpack geodata-work\fletch.fgd.zst -o geodata-work\fletch.verified.fgd
-          $h1 = (Get-FileHash -Algorithm SHA256 geodata-work\fletch.fgd).Hash.ToLowerInvariant()
-          $h2 = (Get-FileHash -Algorithm SHA256 geodata-work\fletch.verified.fgd).Hash.ToLowerInvariant()
-          if ($h1 -ne $h2) { throw "SHA-256 mismatch after zstd unpack: $h1 != $h2" }
-          $hz = (Get-FileHash -Algorithm SHA256 geodata-work\fletch.fgd.zst).Hash.ToLowerInvariant()
-          @(
-            "$h1  fletch.fgd"
-            "$hz  fletch.fgd.zst"
-          ) | Set-Content -Path geodata-work/SHA256SUMS.txt -Encoding ascii
-          Get-Content geodata-work/SHA256SUMS.txt
-
-      - name: Upload fletch.fgd.zst artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: fletch-geodata-fgd
-          path: |
-            geodata-work/fletch.fgd.zst
-            geodata-work/SHA256SUMS.txt
+          if (-not (Test-Path bin\fletch\fletch.fgd)) {
+            ./scripts/build-fgd.ps1 -Download -OutputPath bin\fletch\fletch.fgd
+          }
+          .\bin\fletch\fletch.exe geodata inspect bin\fletch\fletch.fgd

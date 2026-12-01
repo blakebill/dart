@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
+using Dart.Core.Storage;
 using YamlDotNet.Core;
 using YamlDotNet.RepresentationModel;
 
@@ -269,6 +270,12 @@ public static partial class CoreConfigBuilder
             s.SmartRegions);
         var routableProxyNames = FilterNonInfoProxyNames(proxyNames);
         var routableSmartProxyNames = FilterNonInfoProxyNames(smartProxyNames);
+        var customFallbackNames = ResolveCustomFallbackMembers(
+            profile.FallbackNodes,
+            nodeEntries.Select(e => (e.Node, e.Name)).ToList());
+        var hasCustomFallback = customFallbackNames.Count > 0;
+        var fallbackProxyNames = hasCustomFallback ? customFallbackNames : routableProxyNames;
+        var fallbackProviderNames = hasCustomFallback ? new List<string>() : providerNames;
 
         var sourceGroupsRaw = s.UseBuiltinRules ? [] : profile.PolicyGroups;
         var preparedGroups = PolicyGroupNormalizer.PrepareSourcePolicyGroups(sourceGroupsRaw, proxyNames, providerNames);
@@ -406,7 +413,9 @@ public static partial class CoreConfigBuilder
             manualProxies,
             routableProxyNames,
             routableSmartProxyNames,
+            fallbackProxyNames,
             providerNames,
+            fallbackProviderNames,
             sourceGroups,
             latencyUrl,
             s.SmartMode,
@@ -479,6 +488,75 @@ public static partial class CoreConfigBuilder
             return [];
         var filtered = proxyNames.Where(static n => !PolicyGroupNormalizer.IsInfoPseudoNodeName(n)).ToList();
         return filtered.Count > 0 ? filtered : [.. proxyNames];
+    }
+
+    public static List<string> ResolveCustomFallbackNames(HydratedSubscription? profile, string? coreType) =>
+        profile == null ? [] : ResolveCustomFallbackNames(profile.FallbackNodes, profile.Nodes, coreType);
+
+    public static List<string> ResolveCustomFallbackNames(
+        IReadOnlyList<FallbackNodeEntry>? configured,
+        IReadOnlyList<ProxyNode>? nodes,
+        string? coreType)
+    {
+        if (configured is not { Count: > 0 } || nodes is not { Count: > 0 })
+            return [];
+
+        var effectiveCore = AppConstants.NormalizeCoreType(coreType);
+        var available = new List<(ProxyNode Node, string EffectiveName)>(nodes.Count);
+        foreach (var n in nodes)
+        {
+            if (n == null || string.IsNullOrWhiteSpace(n.Name))
+                continue;
+            if (!IsNodeSupportedByCore(n, effectiveCore, out _))
+                continue;
+            available.Add((n, n.Name));
+        }
+        return ResolveCustomFallbackMembers(configured, available);
+    }
+
+    internal static List<string> ResolveCustomFallbackMembers(
+        IReadOnlyList<FallbackNodeEntry>? configured,
+        IReadOnlyList<(ProxyNode Node, string EffectiveName)> availableEntries)
+    {
+        if (configured is not { Count: > 0 } || availableEntries.Count == 0)
+            return [];
+
+        var byEffectiveName = new Dictionary<string, string>(StringComparer.Ordinal);
+        var byRawName = new Dictionary<string, string>(StringComparer.Ordinal);
+        var byFingerprint = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        foreach (var (node, effectiveName) in availableEntries)
+        {
+            if (!string.IsNullOrWhiteSpace(effectiveName))
+                byEffectiveName.TryAdd(effectiveName, effectiveName);
+            if (!string.IsNullOrWhiteSpace(node.Name))
+                byRawName.TryAdd(node.Name, effectiveName);
+            var fp = Fingerprints.NodeFingerprint(node);
+            if (!string.IsNullOrEmpty(fp))
+                byFingerprint.TryAdd(fp, effectiveName);
+        }
+
+        var resolved = new List<string>(configured.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in configured)
+        {
+            if (entry == null || string.IsNullOrWhiteSpace(entry.Name))
+                continue;
+
+            string? matched = null;
+            if (byEffectiveName.TryGetValue(entry.Name, out var exact))
+                matched = exact;
+            else if (byRawName.TryGetValue(entry.Name, out var rawMatched))
+                matched = rawMatched;
+            else if (!string.IsNullOrWhiteSpace(entry.Fingerprint) &&
+                     byFingerprint.TryGetValue(entry.Fingerprint, out var fpMatched))
+                matched = fpMatched;
+
+            if (!string.IsNullOrEmpty(matched) && seen.Add(matched))
+                resolved.Add(matched);
+        }
+
+        return resolved;
     }
 
     private static bool HasProcessMatchingRule(IReadOnlyList<string> rules)
@@ -1059,7 +1137,9 @@ public static partial class CoreConfigBuilder
         IReadOnlyList<string> manualProxies,
         IReadOnlyList<string> proxyNames,
         IReadOnlyList<string> smartProxyNames,
+        IReadOnlyList<string> fallbackProxyNames,
         IReadOnlyList<string> providerNames,
+        IReadOnlyList<string> fallbackProviderNames,
         IReadOnlyList<PolicyGroup> sourceGroups,
         string latencyUrl,
         string smartMode,
@@ -1117,8 +1197,8 @@ public static partial class CoreConfigBuilder
         var fbGroup = new YamlMappingNode();
         AddScalar(fbGroup, "name", AppConstants.FallbackGroup);
         AddScalar(fbGroup, "type", "fallback");
-        if (proxyNames.Count > 0) AddStringSeq(fbGroup, "proxies", proxyNames);
-        if (providerNames.Count > 0) AddStringSeq(fbGroup, "use", providerNames);
+        if (fallbackProxyNames.Count > 0) AddStringSeq(fbGroup, "proxies", fallbackProxyNames);
+        if (fallbackProviderNames.Count > 0) AddStringSeq(fbGroup, "use", fallbackProviderNames);
         AddScalar(fbGroup, "url", latencyUrl);
         AddScalar(fbGroup, "interval", 60);
         AddScalar(fbGroup, "timeout", 5000);

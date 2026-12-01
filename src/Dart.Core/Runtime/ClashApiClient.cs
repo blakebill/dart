@@ -425,6 +425,27 @@ public sealed class ClashApiClient : IDisposable
             ?? throw new InvalidDataException("Fletch GeoData compile API returned an empty response.");
     }
 
+    public async Task<FletchGeodataInspectResult> ReloadFletchGeoDataAsync(CancellationToken ct = default)
+    {
+        using var cts = CreateTimeoutCts(60_000, ct);
+        using var req = CreateRequest(HttpMethod.Post, "/fletch/geodata/reload");
+        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+        var body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            var errMsg = ExtractApiErrorMessage(body);
+            throw new HttpRequestException(
+                string.IsNullOrWhiteSpace(errMsg)
+                    ? $"Fletch GeoData reload API returned HTTP {(int)resp.StatusCode}."
+                    : errMsg,
+                null,
+                resp.StatusCode);
+        }
+
+        return JsonSerializer.Deserialize(body, DartJsonContext.Default.FletchGeodataInspectResult)
+            ?? throw new InvalidDataException("Fletch GeoData reload API returned an empty response.");
+    }
+
     private static string? ExtractApiErrorMessage(string? body)
     {
         if (string.IsNullOrWhiteSpace(body)) return null;

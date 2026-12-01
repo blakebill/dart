@@ -43,6 +43,7 @@ public sealed class DartController : IDisposable
     private volatile bool _networkAddressSubscribed;
     private volatile bool _activeKernelSmart;
     private volatile bool _activeKernelSmartMode;
+    private volatile bool _fallbackConfigDirty;
     private readonly AutoNodeSelector _autoSelector = new();
     private int _smartBatchCursor;
     private int _overrideFailStreak;
@@ -316,6 +317,7 @@ public sealed class DartController : IDisposable
         }
 
         await Core.StartAsync(built.Yaml, settings.MixedPort, settings.ClashApiPort, settings.EnableTun, Api, ct).ConfigureAwait(false);
+        _fallbackConfigDirty = false;
         if (_shuttingDown || ct.IsCancellationRequested)
         {
             await Core.StopAsync().ConfigureAwait(false);
@@ -670,8 +672,12 @@ public sealed class DartController : IDisposable
         return (offline, false);
     }
 
-    public async Task UpdateGeoDataSafelyAsync(IProgress<double>? progress = null, CancellationToken ct = default)
+    public async Task UpdateGeoDataSafelyAsync(
+        IProgress<double>? progress = null,
+        CancellationToken ct = default,
+        string? targetCoreType = null)
     {
+        var effectiveCore = AppConstants.NormalizeCoreType(targetCoreType ?? Core.ActiveCoreType);
         var proxyPort = Core.IsRunning ? Store.GetSettings().MixedPort : 0;
         IDisposable? laneGuard = null;
         var stoppedForCommit = false;
@@ -688,8 +694,8 @@ public sealed class DartController : IDisposable
                     laneGuard = await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, cancelInFlight: true, ct: ct).ConfigureAwait(false);
                     if (Core.IsRunning && Core.ActiveCoreType == AppConstants.CoreTypeFletch)
                     {
-                        // Fletch keeps .mmdb in memory and opens .dat lazily, so .dat/.mmdb can be replaced live
-                        // followed by an atomic POST /fletch/geodata/compile hot-swap of zero-copy fgd-mmap.
+                        // Fletch hot-swaps staged fletch.fgd.stage / ASN.mmdb.stage via POST /fletch/geodata/reload
+                        // (or recompiles .dat via POST /fletch/geodata/compile) without dropping live connections.
                         hotFletchCommit = true;
                         return;
                     }
@@ -700,9 +706,45 @@ public sealed class DartController : IDisposable
                         stoppedForCommit = true;
                     }
                 },
-                ct).ConfigureAwait(false);
+                ct,
+                targetCoreType: effectiveCore).ConfigureAwait(false);
 
-            if (Core.IsFletchInstalled && Core.HasValidDatGeoFiles())
+            var stagedFgd = Path.Combine(Core.CoreDataDirectory, "fletch.fgd.stage");
+            var stagedAsn = Path.Combine(Core.CoreDataDirectory, "ASN.mmdb.stage");
+            if (effectiveCore == AppConstants.CoreTypeFletch && File.Exists(stagedFgd))
+            {
+                if (hotFletchCommit && Core.IsRunning && Core.ActiveCoreType == AppConstants.CoreTypeFletch)
+                {
+                    try
+                    {
+                        var reloaded = await Api.ReloadFletchGeoDataAsync(ct).ConfigureAwait(false);
+                        Core.AppendGuiLog($"Hot-reloaded {AppConstants.FletchGeoDataFileName} from {AppConstants.FletchGeoDataRepo}: {reloaded.GeositeCategories} GeoSite / {reloaded.GeoipCategories} GeoIP ({reloaded.FileSize} B).");
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        Core.AppendGuiLog($"Hot .fgd reload via /fletch/geodata/reload failed ({ex.Message}); stopping core to commit staged files.");
+                        wasSystemProxy = _systemProxyOn;
+                        await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
+                        stoppedForCommit = true;
+                        if (File.Exists(stagedFgd))
+                            FileUtils.ReplaceFile(stagedFgd, Core.FletchGeoDataPath);
+                        if (File.Exists(stagedAsn))
+                            FileUtils.ReplaceFile(stagedAsn, Path.Combine(Core.CoreDataDirectory, "ASN.mmdb"));
+                    }
+                }
+                else
+                {
+                    if (File.Exists(stagedFgd))
+                        FileUtils.ReplaceFile(stagedFgd, Core.FletchGeoDataPath);
+                    if (File.Exists(stagedAsn))
+                        FileUtils.ReplaceFile(stagedAsn, Path.Combine(Core.CoreDataDirectory, "ASN.mmdb"));
+                }
+            }
+            else if (Core.IsFletchInstalled && Core.HasValidDatGeoFiles())
             {
                 if (hotFletchCommit && Core.IsRunning && Core.ActiveCoreType == AppConstants.CoreTypeFletch)
                 {
@@ -862,7 +904,8 @@ public sealed class DartController : IDisposable
                 progress == null
                     ? null
                     : new Progress<double>(p => progress.Report((mihomoWeight + p * (1.0 - mihomoWeight), isEn ? "Downloading GeoData for Mihomo..." : "正在下载 Mihomo 规则库..."))),
-                ct).ConfigureAwait(false);
+                ct,
+                targetCoreType: AppConstants.CoreTypeMihomo).ConfigureAwait(false);
         }
 
         progress?.Report((1.0, isEn ? "Switching active core to Mihomo..." : "正在切换运行内核至 Mihomo..."));
@@ -1060,6 +1103,13 @@ public sealed class DartController : IDisposable
 
                 if (Core.IsRunning)
                 {
+                    if (nodeOrGroupName == AppConstants.FallbackGroup && _fallbackConfigDirty)
+                    {
+                        await RestartCoreIfRunningAsync(opCt).ConfigureAwait(false);
+                        RaiseStateChanged();
+                        return;
+                    }
+
                     await Api.SelectProxyAsync(AppConstants.ProxyGroup, nodeOrGroupName, opCt).ConfigureAwait(false);
                     var loopCt = _runtimeLoopsCts?.Token ?? CancellationToken.None;
                     if (nodeOrGroupName == AppConstants.AutoGroup)
@@ -1070,6 +1120,84 @@ public sealed class DartController : IDisposable
                 RaiseStateChanged();
             },
             ct);
+
+    public async Task<bool> SetActiveProfileFallbackNodesAsync(
+        IReadOnlyList<FallbackNodeEntry>? entries,
+        CancellationToken ct = default)
+    {
+        var activeId = Store.ActiveSubId;
+        if (string.IsNullOrWhiteSpace(activeId))
+            return false;
+
+        Store.SetSubscriptionFallbackNodes(activeId, entries);
+        if (Core.IsRunning)
+        {
+            if (string.Equals(Store.SelectedNode, AppConstants.FallbackGroup, StringComparison.Ordinal))
+            {
+                await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
+                return true;
+            }
+            _fallbackConfigDirty = true;
+        }
+        RaiseStateChanged();
+        return false;
+    }
+
+    public Task<bool> SetFallbackPrimaryNodeAsync(ProxyNode node, CancellationToken ct = default)
+    {
+        var list = BuildNormalizedFallbackEntriesForActiveProfile();
+        var fp = Fingerprints.NodeFingerprint(node);
+        list.RemoveAll(e =>
+            string.Equals(e.Name, node.Name, StringComparison.Ordinal) ||
+            (!string.IsNullOrEmpty(fp) && string.Equals(e.Fingerprint, fp, StringComparison.Ordinal)));
+        list.Insert(0, new FallbackNodeEntry { Name = node.Name, Fingerprint = fp });
+        return SetActiveProfileFallbackNodesAsync(list, ct);
+    }
+
+    public Task<bool> AddFallbackBackupNodeAsync(ProxyNode node, CancellationToken ct = default)
+    {
+        var list = BuildNormalizedFallbackEntriesForActiveProfile();
+        var fp = Fingerprints.NodeFingerprint(node);
+        var exists = list.Any(e =>
+            string.Equals(e.Name, node.Name, StringComparison.Ordinal) ||
+            (!string.IsNullOrEmpty(fp) && string.Equals(e.Fingerprint, fp, StringComparison.Ordinal)));
+        if (!exists)
+            list.Add(new FallbackNodeEntry { Name = node.Name, Fingerprint = fp });
+        return SetActiveProfileFallbackNodesAsync(list, ct);
+    }
+
+    public Task<bool> RemoveFallbackNodeAsync(ProxyNode node, CancellationToken ct = default)
+    {
+        var list = BuildNormalizedFallbackEntriesForActiveProfile();
+        var fp = Fingerprints.NodeFingerprint(node);
+        list.RemoveAll(e =>
+            string.Equals(e.Name, node.Name, StringComparison.Ordinal) ||
+            (!string.IsNullOrEmpty(fp) && string.Equals(e.Fingerprint, fp, StringComparison.Ordinal)));
+        return SetActiveProfileFallbackNodesAsync(list, ct);
+    }
+
+    private List<FallbackNodeEntry> BuildNormalizedFallbackEntriesForActiveProfile()
+    {
+        var profile = Store.GetSubscription(Store.ActiveSubId);
+        if (profile == null) return [];
+        var resolvedNames = CoreConfigBuilder.ResolveCustomFallbackNames(profile, Store.GetSettings().CoreType);
+        if (resolvedNames.Count == 0) return [];
+        var nodeByName = new Dictionary<string, ProxyNode>(StringComparer.Ordinal);
+        foreach (var n in profile.Nodes)
+            nodeByName.TryAdd(n.Name, n);
+
+        var result = new List<FallbackNodeEntry>(resolvedNames.Count);
+        foreach (var name in resolvedNames)
+        {
+            nodeByName.TryGetValue(name, out var matched);
+            result.Add(new FallbackNodeEntry
+            {
+                Name = name,
+                Fingerprint = matched != null ? Fingerprints.NodeFingerprint(matched) : null
+            });
+        }
+        return result;
+    }
 
     public Task SetNodeOverrideAsync(string nodeName, CancellationToken ct = default) =>
         Operations.RunLatestAsync(

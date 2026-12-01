@@ -153,9 +153,10 @@ if ($BuildFletch) {
         if ($gitCmd) {
             $prevEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
-            $revOut = (& git rev-parse --short HEAD 2>$null | Select-Object -First 1)
+            $revLines = @(& git rev-parse --short HEAD 2>$null)
             $revCode = $LASTEXITCODE
             $ErrorActionPreference = $prevEap
+            $revOut = [string]($revLines | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
             if ($revCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($revOut)) {
                 $localGitRev = $revOut.Trim()
             }
@@ -221,10 +222,11 @@ if (-not (Test-Path $FletchExe)) {
 
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-$fletchVerRaw = (& $FletchExe --version 2>&1 | Select-Object -First 1)
+$fletchVerLines = @(& $FletchExe --version 2>&1)
 $fletchVerCode = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
-if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace([string]$fletchVerRaw)) {
+$fletchVerRaw = [string]($fletchVerLines | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
+if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($fletchVerRaw)) {
     throw "Bundled fletch.exe failed self-check (--version exit code $fletchVerCode)."
 }
 $fletchVersionLine = ([string]$fletchVerRaw).Trim()
@@ -253,10 +255,11 @@ Write-Host ("  SHA256  : {0}" -f $fletchSha256) -ForegroundColor DarkGray
 if ($IncludeMihomo -and (Test-Path $MihomoExe)) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $mihomoVerRaw = (& $MihomoExe -v 2>&1 | Select-Object -First 1)
+    $mihomoVerLines = @(& $MihomoExe -v 2>&1)
     $ErrorActionPreference = $prevEap
+    $mihomoVerRaw = [string]($mihomoVerLines | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
     $mihomoSha256 = (Get-FileHash -Path $MihomoExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    Write-Host ("[1/6] Bundled Mihomo core: {0} (sha256={1})" -f ([string]$mihomoVerRaw).Trim(), $mihomoSha256) -ForegroundColor DarkGray
+    Write-Host ("[1/6] Bundled Mihomo core: {0} (sha256={1})" -f $mihomoVerRaw.Trim(), $mihomoSha256) -ForegroundColor DarkGray
 }
 
 # Ensure pre-compiled Fletch fast rule index (bin\fletch\fletch.fgd) is present, compatible with this fletch.exe, and up to date

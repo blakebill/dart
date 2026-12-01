@@ -108,10 +108,11 @@ try {
         Copy-Item $fletchExeFile.FullName $fletchTarget -Force
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        $fletchVerLine = (& $fletchTarget --version 2>&1 | Select-Object -First 1)
+        $fletchVerOut = @(& $fletchTarget --version 2>&1)
         $fletchVerCode = $LASTEXITCODE
         $ErrorActionPreference = $prevEap
-        if ($fletchVerCode -ne 0) {
+        $fletchVerLine = [string]($fletchVerOut | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
+        if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($fletchVerLine)) {
             throw "Extracted fletch.exe failed self-check (--version exit code $fletchVerCode)."
         }
         $fletchExeSha = (Get-FileHash -Path $fletchTarget -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -168,8 +168,8 @@ public static partial class AppDialogs
                 summaryRow.Children.Add(new TextBlock
                 {
                     Text = isEn
-                        ? $"Engine: {(diagIsFletch ? "Fletch (In-house)" : "Mihomo")}"
-                        : $"当前内核：{(diagIsFletch ? "Fletch（自研）" : "Mihomo")}",
+                        ? $"Engine: {(diagIsFletch ? "Fletch Core" : "Mihomo")}"
+                        : $"当前内核：{(diagIsFletch ? "Fletch 专属内核" : "Mihomo")}",
                     FontWeight = FontWeights.SemiBold,
                     Foreground = UiKit.PrimaryTextBrush(),
                     VerticalAlignment = VerticalAlignment.Center

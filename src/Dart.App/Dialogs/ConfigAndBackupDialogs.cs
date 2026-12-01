@@ -247,7 +247,7 @@ public static partial class AppDialogs
                 var settings = ctrl.Store.GetSettings();
                 var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
                 var coreDisplay = activeCore == AppConstants.CoreTypeFletch
-                    ? (isEn ? "Fletch (In-house)" : "Fletch（自研）")
+                    ? (isEn ? "Fletch Core" : "Fletch 专属内核")
                     : "Mihomo";
                 var yaml = built.Yaml;
                 var bytes = System.Text.Encoding.UTF8.GetByteCount(yaml);

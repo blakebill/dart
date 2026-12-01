@@ -228,13 +228,8 @@ public static partial class PolicyGroupNormalizer
                 else
                     chosen = AppConstants.AutoGroup;
 
-                var ordered = new List<string>(expanded.Count) { chosen };
-                foreach (var item in expanded)
-                {
-                    if (!string.Equals(item, chosen, StringComparison.Ordinal))
-                        ordered.Add(item);
-                }
-                g.Members = ordered;
+                // Keep natural member order intact; Default records the selected outbound without hoisting it to index 0.
+                g.Members = expanded;
                 g.Default = chosen;
             }
             output.Add(g);

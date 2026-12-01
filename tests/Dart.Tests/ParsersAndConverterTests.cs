@@ -1213,6 +1213,80 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal([jp.Name, hk.Name], reloadedStore.GetSubscriptionFallbackNodes("fb-live").Select(e => e.Name).ToList());
     }
 
+    [Fact]
+    public void PolicyGroupSelection_PreservesOriginalMemberOrderAndIncludesLiveSwitchSentinels()
+    {
+        var nodes = new List<ProxyNode>
+        {
+            new() { Name = "🇭🇰 HK 01", Type = "ss", Server = "1.1.1.1", Port = 443, Cipher = "aes-128-gcm", Password = "p1" },
+            new() { Name = "🇯🇵 JP 01", Type = "ss", Server = "1.1.1.2", Port = 443, Cipher = "aes-128-gcm", Password = "p2" },
+            new() { Name = "🇸🇬 SG 01", Type = "ss", Server = "1.1.1.3", Port = 443, Cipher = "aes-128-gcm", Password = "p3" }
+        };
+        var sourceGroups = new List<PolicyGroup>
+        {
+            new()
+            {
+                Name = "Streaming",
+                Type = "select",
+                Members = ["🇭🇰 HK 01", "🇯🇵 JP 01", "🇸🇬 SG 01"]
+            }
+        };
+
+        var proxyNames = nodes.Select(n => n.Name).ToList();
+        var prepared = PolicyGroupNormalizer.PrepareSourcePolicyGroups(sourceGroups, proxyNames, []);
+        var applied = PolicyGroupNormalizer.ApplySourceGroupSelections(
+            prepared,
+            proxyNames,
+            new Dictionary<string, string> { ["Streaming"] = "🇸🇬 SG 01" });
+
+        var streaming = Assert.Single(applied);
+        // Selected node is persisted in Default without hoisting it to index 0.
+        Assert.Equal("🇸🇬 SG 01", streaming.Default);
+        Assert.Equal(
+            [AppConstants.AutoGroup, AppConstants.SmartGroup, AppConstants.FallbackGroup, "🇭🇰 HK 01", "🇯🇵 JP 01", "🇸🇬 SG 01"],
+            streaming.Members);
+
+        // Built YAML preserves natural order and appends 🚀 Proxy / DIRECT / REJECT for zero-restart live switching.
+        var profile = new HydratedSubscription
+        {
+            Id = "pg-order",
+            Name = "Order Test",
+            Format = "clash-yaml",
+            Nodes = nodes,
+            PolicyGroups = sourceGroups,
+            ClashRules = ["DOMAIN-SUFFIX,netflix.com,Streaming", "MATCH,Streaming"]
+        };
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings
+            {
+                CoreType = AppConstants.CoreTypeFletch,
+                MixedPort = 27895,
+                ClashApiPort = 29095,
+                RuleGroupSelections = new Dictionary<string, string> { ["Streaming"] = "🇸🇬 SG 01" }
+            },
+            Selected = "🇭🇰 HK 01",
+            HasGeoData = true
+        });
+
+        var yamlStream = new YamlDotNet.RepresentationModel.YamlStream();
+        yamlStream.Load(new StringReader(built.Yaml));
+        var rootMap = (YamlDotNet.RepresentationModel.YamlMappingNode)yamlStream.Documents[0].RootNode;
+        var groupsSeq = (YamlDotNet.RepresentationModel.YamlSequenceNode)rootMap.Children[new YamlDotNet.RepresentationModel.YamlScalarNode("proxy-groups")];
+        var grpMap = groupsSeq.Children
+            .OfType<YamlDotNet.RepresentationModel.YamlMappingNode>()
+            .Single(m => ((YamlDotNet.RepresentationModel.YamlScalarNode)m.Children[new YamlDotNet.RepresentationModel.YamlScalarNode("name")]).Value == "Streaming");
+        var yamlMembers = ((YamlDotNet.RepresentationModel.YamlSequenceNode)grpMap.Children[new YamlDotNet.RepresentationModel.YamlScalarNode("proxies")])
+            .Children
+            .OfType<YamlDotNet.RepresentationModel.YamlScalarNode>()
+            .Select(s => s.Value)
+            .ToList();
+
+        Assert.Equal(
+            [AppConstants.AutoGroup, AppConstants.SmartGroup, AppConstants.FallbackGroup, "🇭🇰 HK 01", "🇯🇵 JP 01", "🇸🇬 SG 01", AppConstants.ProxyGroup, "DIRECT", "REJECT"],
+            yamlMembers);
+    }
+
     private static int GetFreeLoopbackPort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

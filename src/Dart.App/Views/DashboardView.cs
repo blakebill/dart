@@ -806,7 +806,7 @@ public sealed partial class DashboardView : Page, IShellPage
 
         if (st.Running)
         {
-            _heroHeadline.Text = isEn ? $"{AppConstants.CoreDisplayName(st.CoreType)} Running" : $"{AppConstants.CoreDisplayName(st.CoreType)} 运行中";
+            _heroHeadline.Text = isEn ? $"{AppConstants.CoreDisplayName(st.CoreType)} Core Running" : $"{AppConstants.CoreDisplayName(st.CoreType)} 内核运行中";
             _heroStateBadgeHost.Child = UiKit.MakeBadge(
                 st.TunOn ? "Dart TUN" : (st.SystemProxyOn ? (isEn ? "System Proxy" : "系统代理") : (isEn ? "Listening" : "本地监听")),
                 st.TunOn ? "teal" : "pass");
@@ -816,7 +816,7 @@ public sealed partial class DashboardView : Page, IShellPage
         }
         else
         {
-            _heroHeadline.Text = isEn ? $"{AppConstants.CoreDisplayName(st.CoreType)} Stopped" : $"{AppConstants.CoreDisplayName(st.CoreType)} 已停止";
+            _heroHeadline.Text = isEn ? $"{AppConstants.CoreDisplayName(st.CoreType)} Core Stopped" : $"{AppConstants.CoreDisplayName(st.CoreType)} 内核已停止";
             _heroStateBadgeHost.Child = UiKit.MakeBadge(I18n.T("status.stopped", lang));
             _heroSubtitle.Text = isEn
                 ? $"{coreLabel} · Proxy port {settings.MixedPort} · Click Start Core to enable service"

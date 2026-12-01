@@ -117,7 +117,7 @@ public sealed partial class SettingsView : Page, IShellPage
 
     private static readonly (string Key, string Zh, string En)[] CoreTypeOptions =
     [
-        (AppConstants.CoreTypeFletch, "Fletch 内核（自研）", "Fletch Core (In-house)"),
+        (AppConstants.CoreTypeFletch, "Fletch 专属内核", "Fletch Core"),
         (AppConstants.CoreTypeMihomo, "Mihomo 内核", "Mihomo Core")
     ];
 
@@ -614,7 +614,7 @@ public sealed partial class SettingsView : Page, IShellPage
                 await RefreshAsync();
                 var isEn = _ctrl.Store.GetSettings().Language == "en";
                 var label = target == AppConstants.CoreTypeFletch
-                    ? (isEn ? "Fletch (In-house)" : "Fletch（自研）")
+                    ? (isEn ? "Fletch Core" : "Fletch 专属内核")
                     : "Mihomo";
                 _ctrl.RaiseToast(
                     isEn ? $"Switched active core to {label}." : $"已切换运行内核为 {label}。",
@@ -950,9 +950,9 @@ public sealed partial class SettingsView : Page, IShellPage
         _paneRouting.Children.Add(_dnsExpander);
 
         // Category 4: Core, GeoData & About
-        _paneAbout.Children.Add(RegisterCard("\uE943", "代理运行内核", "Proxy Core Engine", "默认使用 Fletch（自研）内核，也可随时切换至 Mihomo 内核（共享配置与规则数据）", "Uses the in-house Fletch core by default, or switch anytime to Mihomo (shared config & GeoData)", _coreTypeCombo));
+        _paneAbout.Children.Add(RegisterCard("\uE943", "代理运行内核", "Proxy Core Engine", "默认使用 Fletch 专属内核，也可随时切换至 Mihomo 内核，两者共享配置与规则数据", "Uses the dedicated Fletch Core by default, or switch anytime to Mihomo with shared config & rules", _coreTypeCombo));
         _paneAbout.Children.Add(RegisterCard("\uE950", "内核版本与管理", "Core Version & Management", "查看当前内核版本、状态与安装目录，或更新 Mihomo 内核", "Check active core version, runtime status, and folder, or update Mihomo", new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { _coreVerText, _coreManageBtn } }));
-        _paneAbout.Children.Add(RegisterCard("\uE774", "GeoIP / Geosite 规则数据", "GeoData & Rule Index", "查看与更新分流规则库，并管理 Fletch 快速规则索引（fletch.fgd，启动更快、更省内存）", "View and update routing databases and manage Fletch's fast rule index (fletch.fgd, faster startup & lower memory)", _geoManageBtn));
+        _paneAbout.Children.Add(RegisterCard("\uE774", "GeoIP / Geosite 规则数据", "GeoData & Rule Index", "查看与更新分流规则库与 Fletch 快速规则索引", "View and update routing databases and Fletch's fast rule index", _geoManageBtn));
         _paneAbout.Children.Add(RegisterCard("\uE946", "应用版本与在线更新", "App Version & Updates", "查看当前应用版本并检查在线更新", "Check current version and online updates", new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { _aboutVerText, _checkUpdateBtn, _installUpdateBtn } }));
         _paneAbout.Children.Add(_updateInfoBar);
         _paneAbout.Children.Add(_updateProgressBar);

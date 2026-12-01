@@ -1212,15 +1212,33 @@ public static partial class CoreConfigBuilder
             var gMap = new YamlMappingNode();
             AddScalar(gMap, "name", sg.Name);
             AddScalar(gMap, "type", sg.Type);
-            if (sg.Members.Count > 0)
+            if (sg.Members.Count > 0 || sg.Type == "select")
             {
-                var mappedMembers = sg.Members.Select(m => m switch
+                var mappedMembers = new List<string>(sg.Members.Count + 3);
+                var seenMembers = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var m in sg.Members)
                 {
-                    "direct" => "DIRECT",
-                    "reject" => "REJECT",
-                    _ => m
-                }).ToList();
-                AddStringSeq(gMap, "proxies", mappedMembers);
+                    var mapped = m switch
+                    {
+                        "direct" => "DIRECT",
+                        "reject" => "REJECT",
+                        _ => m
+                    };
+                    if (seenMembers.Add(mapped))
+                        mappedMembers.Add(mapped);
+                }
+                // For select policy groups, ensure 🚀 Proxy / DIRECT / REJECT are always present as live-switchable
+                // targets so switching between Outbound / Proxy / Direct / Reject takes effect via REST API without restarting the core.
+                if (sg.Type == "select")
+                {
+                    foreach (var sentinel in new[] { AppConstants.ProxyGroup, "DIRECT", "REJECT" })
+                    {
+                        if (seenMembers.Add(sentinel))
+                            mappedMembers.Add(sentinel);
+                    }
+                }
+                if (mappedMembers.Count > 0)
+                    AddStringSeq(gMap, "proxies", mappedMembers);
             }
             if (sg.Providers is { Count: > 0 }) AddStringSeq(gMap, "use", sg.Providers);
             if (sg.IncludeAll == true) AddScalar(gMap, "include-all", true);

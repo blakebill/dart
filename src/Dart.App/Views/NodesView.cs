@@ -1006,16 +1006,62 @@ public sealed partial class NodesView : Page, IShellPage
                         await _ctrl.SetPolicyGroupOverrideAsync(groupName, targetMode);
                         await RefreshAsync();
                     }
+                    catch (OperationSupersededException) { }
                     catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
                 }
             };
 
             var cleanGroupName = UiKit.StripLeadingFlagRunes(g.Name);
-            var curSummary = g.OverrideMode == "source"
-                ? UiKit.CleanStrategyName(g.CurrentOutbound, isEn ? "en" : "zh")
-                : g.OverrideMode.ToUpperInvariant();
+            var curSummary = g.OverrideMode switch
+            {
+                "proxy" => isEn ? "Proxy" : "强制代理",
+                "direct" => isEn ? "Direct" : "强制直连",
+                "reject" => isEn ? "Reject" : "阻断拒绝",
+                _ => UiKit.CleanStrategyName(g.CurrentOutbound, isEn ? "en" : "zh")
+            };
 
-            if (g.Selectable && g.OverrideMode == "source" && g.Choices.Count > 0)
+            var canExpand = g.Selectable && g.OverrideMode == "source" && g.Choices.Count > 0;
+            var isExpanded = canExpand && _expandedPolicyGroups.Contains(groupName);
+
+            var titleText = new TextBlock
+            {
+                Text = cleanGroupName,
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiKit.PrimaryTextBrush(),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            var subText = new TextBlock
+            {
+                Text = $"{g.Type.ToUpperInvariant()} · {curSummary}",
+                FontSize = 12,
+                Foreground = UiKit.SubtleTextBrush(),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            var icon = UiKit.FluentIcon("\uE8AB", 15);
+            icon.Foreground = UiKit.SubtleTextBrush();
+            icon.VerticalAlignment = VerticalAlignment.Center;
+            var leftInfo = new Grid { ColumnSpacing = 12 };
+            leftInfo.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            leftInfo.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var textStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Children = { titleText, subText } };
+            Grid.SetColumn(icon, 0);
+            Grid.SetColumn(textStack, 1);
+            leftInfo.Children.Add(icon);
+            leftInfo.Children.Add(textStack);
+
+            // IMPORTANT: Never place SelectorBar inside an Expander.Header ToggleButton — WinUI 3 Expander's
+            // header ToggleButton steals pointer clicks and prevents switching back from "Outbound" to other modes.
+            var headerGrid = new Grid { ColumnSpacing = 10, MinHeight = 36 };
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 140 });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
+
+            modeSelector.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(modeSelector, 1);
+            headerGrid.Children.Add(modeSelector);
+
+            if (canExpand)
             {
                 var radios = new RadioButtons
                 {
@@ -1043,6 +1089,7 @@ public sealed partial class NodesView : Page, IShellPage
                 suppressRadio = false;
 
                 var currentValue = g.CurrentOutbound;
+                var groupTypeUpper = g.Type.ToUpperInvariant();
                 radios.SelectionChanged += async (_, _) =>
                 {
                     if (suppressRadio) return;
@@ -1050,35 +1097,81 @@ public sealed partial class NodesView : Page, IShellPage
                         !string.Equals(picked, currentValue, StringComparison.OrdinalIgnoreCase))
                     {
                         currentValue = picked;
+                        var nextLabel = picked switch
+                        {
+                            "direct" => "DIRECT",
+                            "reject" => "REJECT",
+                            _ => UiKit.CleanStrategyName(picked, isEn ? "en" : "zh")
+                        };
+                        subText.Text = $"{groupTypeUpper} · {nextLabel}";
                         try { await _ctrl.SetPolicyGroupOutboundAsync(groupName, picked); }
                         catch (OperationSupersededException) { }
                         catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
                     }
                 };
 
-                var expander = UiKit.MakeSettingsExpander(
-                    "\uE8AB",
-                    cleanGroupName,
-                    $"{g.Type.ToUpperInvariant()} · {curSummary}",
-                    modeSelector,
-                    radios,
-                    out _,
-                    out _,
-                    isExpanded: _expandedPolicyGroups.Contains(groupName));
-                expander.Expanding += (_, _) => _expandedPolicyGroups.Add(groupName);
-                expander.Collapsed += (_, _) => _expandedPolicyGroups.Remove(groupName);
-                _groupsCardsStack.Children.Add(expander);
+                var bodyPanel = new StackPanel
+                {
+                    Spacing = 10,
+                    Margin = new Thickness(0, 10, 0, 2),
+                    Visibility = isExpanded ? Visibility.Visible : Visibility.Collapsed,
+                    Children =
+                    {
+                        new Border { Height = 1, Background = UiKit.DividerBrush() },
+                        radios
+                    }
+                };
+
+                var chevronIcon = UiKit.FluentIcon(isExpanded ? "\uE70E" : "\uE70D", 12);
+                chevronIcon.Foreground = UiKit.SubtleTextBrush();
+
+                void ToggleExpand()
+                {
+                    isExpanded = !isExpanded;
+                    if (isExpanded) _expandedPolicyGroups.Add(groupName);
+                    else _expandedPolicyGroups.Remove(groupName);
+                    bodyPanel.Visibility = isExpanded ? Visibility.Visible : Visibility.Collapsed;
+                    chevronIcon.Glyph = isExpanded ? "\uE70E" : "\uE70D";
+                }
+
+                var leftToggleBtn = new Button
+                {
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Padding = new Thickness(0, 2, 4, 2),
+                    BorderThickness = new Thickness(0),
+                    Background = UiKit.BrushOf(Microsoft.UI.Colors.Transparent),
+                    Content = leftInfo
+                };
+                leftToggleBtn.Click += (_, _) => ToggleExpand();
+                Grid.SetColumn(leftToggleBtn, 0);
+                headerGrid.Children.Add(leftToggleBtn);
+
+                var chevronBtn = new Button
+                {
+                    Content = chevronIcon,
+                    Width = 30,
+                    Height = 30,
+                    Padding = new Thickness(0),
+                    CornerRadius = new CornerRadius(6),
+                    BorderThickness = new Thickness(0),
+                    Background = UiKit.BrushOf(Microsoft.UI.Colors.Transparent),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                ToolTipService.SetToolTip(chevronBtn, isEn ? "Expand / collapse outbound list" : "展开或收起出站列表");
+                chevronBtn.Click += (_, _) => ToggleExpand();
+                Grid.SetColumn(chevronBtn, 2);
+                headerGrid.Children.Add(chevronBtn);
+
+                var cardStack = new StackPanel { Children = { headerGrid, bodyPanel } };
+                _groupsCardsStack.Children.Add(UiKit.MakePanel(cardStack, new Thickness(16, 10, 14, 10), 8));
             }
             else
             {
-                var card = UiKit.MakeSettingsCard(
-                    "\uE8AB",
-                    cleanGroupName,
-                    $"{g.Type.ToUpperInvariant()} · {curSummary}",
-                    modeSelector,
-                    out _,
-                    out _);
-                _groupsCardsStack.Children.Add(card);
+                Grid.SetColumn(leftInfo, 0);
+                headerGrid.Children.Add(leftInfo);
+                _groupsCardsStack.Children.Add(UiKit.MakePanel(headerGrid, new Thickness(16, 10, 14, 10), 8));
             }
         }
     }

@@ -141,14 +141,6 @@ try {
                     assetSha256 = $zstSha
                     binaryPath = "fletch/fletch.fgd"
                 }
-
-                $asnAsset = $rulesRel.assets | Where-Object { $_.name -eq "ASN.mmdb" } | Select-Object -First 1
-                if ($asnAsset) {
-                    $asnSha = Get-AssetSha256 $asnAsset
-                    $asnDest = Join-Path $FletchDir "ASN.mmdb"
-                    Invoke-WebRequest -Uri $asnAsset.browser_download_url -OutFile $asnDest -Headers @{ "User-Agent" = "dart-build" }
-                    Assert-Sha256 $asnDest $asnSha
-                }
             }
         } catch {
             Write-Warning "Skipping prebuilt $FletchRulesRepo fetch ($($_.Exception.Message)); will fall back if local GeoData is compiled."

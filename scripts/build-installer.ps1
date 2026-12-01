@@ -368,8 +368,7 @@ if (Test-Path $BinDir) {
     $destBin = Join-Path $PublishDir "bin"
     New-Item -ItemType Directory -Force -Path $destBin | Out-Null
 
-    $fletchAsnMmdb = Join-Path $FletchDir "ASN.mmdb"
-    if ((Test-Path $FletchExe) -or (Test-Path $FletchFgd) -or (Test-Path $fletchAsnMmdb)) {
+    if ((Test-Path $FletchExe) -or (Test-Path $FletchFgd)) {
         $destFletch = Join-Path $destBin "fletch"
         New-Item -ItemType Directory -Force -Path $destFletch | Out-Null
         if (Test-Path $FletchExe) {
@@ -377,9 +376,6 @@ if (Test-Path $BinDir) {
         }
         if (Test-Path $FletchFgd) {
             Copy-Item -Path $FletchFgd -Destination (Join-Path $destFletch "fletch.fgd") -Force
-        }
-        if (Test-Path $fletchAsnMmdb) {
-            Copy-Item -Path $fletchAsnMmdb -Destination (Join-Path $destFletch "ASN.mmdb") -Force
         }
     }
 

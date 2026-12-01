@@ -260,11 +260,20 @@ public static class FileUtils
         string filePath,
         out int geositeCount,
         out int geoipCount,
-        out long buildUnixSec)
+        out long buildUnixSec) =>
+        TryReadFletchGeoHeader(filePath, out geositeCount, out geoipCount, out buildUnixSec, out _);
+
+    public static bool TryReadFletchGeoHeader(
+        string filePath,
+        out int geositeCount,
+        out int geoipCount,
+        out long buildUnixSec,
+        out bool hasAsn)
     {
         geositeCount = 0;
         geoipCount = 0;
         buildUnixSec = 0;
+        hasAsn = false;
         try
         {
             var info = new FileInfo(filePath);
@@ -281,12 +290,15 @@ public static class FileUtils
                 (header[3] != 0x01 && header[3] != 0x02))
                 return false;
 
+            var flags = BinaryPrimitives.ReadUInt32LittleEndian(header[4..8]);
             var gsCount = BinaryPrimitives.ReadUInt32LittleEndian(header[8..12]);
             var giCount = BinaryPrimitives.ReadUInt32LittleEndian(header[12..16]);
             var gsDirOff = BinaryPrimitives.ReadUInt64LittleEndian(header[16..24]);
             var giDirOff = BinaryPrimitives.ReadUInt64LittleEndian(header[24..32]);
             var declaredSize = BinaryPrimitives.ReadUInt64LittleEndian(header[32..40]);
             var buildTs = BinaryPrimitives.ReadUInt64LittleEndian(header[40..48]);
+            var asnOff = BinaryPrimitives.ReadUInt64LittleEndian(header[52..60]);
+            var asnLen = BinaryPrimitives.ReadUInt32LittleEndian(header[60..64]);
 
             if (declaredSize != (ulong)info.Length)
                 return false;
@@ -296,6 +308,11 @@ public static class FileUtils
             geositeCount = (int)Math.Min(gsCount, int.MaxValue);
             geoipCount = (int)Math.Min(giCount, int.MaxValue);
             buildUnixSec = (long)Math.Min(buildTs, (ulong)long.MaxValue);
+            hasAsn = header[3] >= 0x02 &&
+                     (flags & 1U) != 0 &&
+                     asnOff >= 64UL &&
+                     asnLen >= 32U &&
+                     asnOff + asnLen <= declaredSize;
             return true;
         }
         catch

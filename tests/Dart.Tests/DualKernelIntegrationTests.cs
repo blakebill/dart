@@ -963,8 +963,10 @@ public sealed class DualKernelIntegrationTests : IDisposable
         var v4Csv = Path.Combine(rawDir, "ipv4.csv");
         File.WriteAllText(v4Csv, "8.8.8.0,8.8.8.255,US\n1.0.0.0,1.0.0.255,AU\n");
         File.WriteAllText(Path.Combine(geoipDir, "cn.txt"), "223.5.5.0/24\n");
+        var asnV4Csv = Path.Combine(rawDir, "asn-ipv4.csv");
+        File.WriteAllText(asnV4Csv, "1.1.1.0,1.1.1.255,13335,Cloudflare\n8.8.8.0,8.8.8.255,15169,Google\n");
 
-        static async Task RunBuildRawAsync(string exe, string dlc, string csv, string gdir, string outFgd, CancellationToken ct)
+        static async Task RunBuildRawAsync(string exe, string dlc, string csv, string gdir, string asnCsv, string outFgd, CancellationToken ct)
         {
             using var p = new System.Diagnostics.Process
             {
@@ -977,7 +979,7 @@ public sealed class DualKernelIntegrationTests : IDisposable
                     CreateNoWindow = true
                 }
             };
-            foreach (var a in new[] { "geodata", "build-raw", "--dlc-dir", dlc, "--country-ipv4-csv", csv, "--geoip-dir", gdir, "-o", outFgd })
+            foreach (var a in new[] { "geodata", "build-raw", "--dlc-dir", dlc, "--country-ipv4-csv", csv, "--geoip-dir", gdir, "--asn-ipv4-csv", asnCsv, "-o", outFgd })
                 p.StartInfo.ArgumentList.Add(a);
             p.Start();
             var stdout = await p.StandardOutput.ReadToEndAsync(ct);
@@ -987,15 +989,20 @@ public sealed class DualKernelIntegrationTests : IDisposable
         }
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        await RunBuildRawAsync(fletchBin, dlcDir, v4Csv, geoipDir, core.FletchGeoDataPath, cts.Token);
-        Assert.True(FileUtils.IsValidFletchGeoFile(core.FletchGeoDataPath));
+        await RunBuildRawAsync(fletchBin, dlcDir, v4Csv, geoipDir, asnV4Csv, core.FletchGeoDataPath, cts.Token);
+        Assert.True(FileUtils.TryReadFletchGeoHeader(core.FletchGeoDataPath, out var hdrGs, out var hdrGi, out _, out var hdrHasAsn));
+        Assert.Equal(3, hdrGs);
+        Assert.Equal(3, hdrGi);
+        Assert.True(hdrHasAsn);
 
         var inspect1 = await core.InspectFletchGeoDataAsync(ct: cts.Token);
         Assert.True(inspect1.Crc32Ok);
         Assert.Equal(3, inspect1.GeositeCategories);
         Assert.Equal(3, inspect1.GeoipCategories);
+        Assert.True(inspect1.HasAsn);
+        Assert.Equal(2, inspect1.AsnRanges);
 
-        // 2. Start live fletch.exe mounted on initial raw-built fletch.fgd, then stage an updated fletch.fgd.stage & hot-reload via POST /fletch/geodata/reload
+        // 2. Start live fletch.exe mounted on initial raw-built 4-in-1 fletch.fgd (zero ASN.mmdb on disk), then hot-reload staged fletch.fgd.stage
         var mixedPort = AllocateFreePort();
         var apiPort = AllocateFreePort();
         var settings = store.UpdateSettings(s =>
@@ -1032,22 +1039,29 @@ public sealed class DualKernelIntegrationTests : IDisposable
             Assert.Equal("fgd-mmap", info1!.GeodataBackend);
             Assert.Equal(3, info1.FgdGeositeCategories);
             Assert.Equal(3, info1.FgdGeoipCategories);
+            Assert.True(info1.FgdHasAsn);
+            Assert.Equal(2, info1.FgdAsnRanges);
 
-            // Add a 4th GeoSite category and build into `fletch.fgd.stage`, then invoke live /fletch/geodata/reload
+            // Add a 4th GeoSite category and 3rd ASN entry and build into `fletch.fgd.stage`, then invoke live /fletch/geodata/reload
             File.WriteAllText(Path.Combine(dlcDir, "github"), "domain:github.com\n");
+            File.AppendAllText(asnV4Csv, "17.0.0.0,17.255.255.255,714,Apple\n");
             var stagedFgd = Path.Combine(core.CoreDataDirectory, "fletch.fgd.stage");
-            await RunBuildRawAsync(fletchBin, dlcDir, v4Csv, geoipDir, stagedFgd, cts.Token);
+            await RunBuildRawAsync(fletchBin, dlcDir, v4Csv, geoipDir, asnV4Csv, stagedFgd, cts.Token);
 
             var reloaded = await api.ReloadFletchGeoDataAsync(cts.Token);
             Assert.True(reloaded.Crc32Ok);
             Assert.Equal(4, reloaded.GeositeCategories);
             Assert.Equal(3, reloaded.GeoipCategories);
+            Assert.True(reloaded.HasAsn);
+            Assert.Equal(3, reloaded.AsnRanges);
             Assert.False(File.Exists(stagedFgd));
 
             var info2 = await api.GetFletchInfoAsync(cts.Token);
             Assert.NotNull(info2);
             Assert.Equal("fgd-mmap", info2!.GeodataBackend);
             Assert.Equal(4, info2.FgdGeositeCategories);
+            Assert.True(info2.FgdHasAsn);
+            Assert.Equal(3, info2.FgdAsnRanges);
         }
         finally
         {

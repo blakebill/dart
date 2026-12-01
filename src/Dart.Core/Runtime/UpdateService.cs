@@ -412,19 +412,12 @@ public sealed partial class UpdateService
             ?? (sumsText != null ? ExtractChecksumFromSumsFile(sumsText, AppConstants.FletchGeoDataArchiveName) : null)
             ?? throw new InvalidOperationException($"Release asset {AppConstants.FletchGeoDataArchiveName} has no trusted SHA-256 digest.");
 
-        var asnAsset = rel.Assets.FirstOrDefault(a =>
-            string.Equals(a.Name, "ASN.mmdb", StringComparison.OrdinalIgnoreCase));
-        var asnDigest = asnAsset != null
-            ? FileUtils.NormalizeSha256(asnAsset.Digest) ?? (sumsText != null ? ExtractChecksumFromSumsFile(sumsText, asnAsset.Name!) : null)
-            : null;
-
-        var totalSteps = asnAsset != null ? 2 : 1;
         var stageDir = Path.Combine(_coreManager.RuntimeDirectory, $".fgeo-{Environment.ProcessId}-{Guid.NewGuid():N}"[..22]);
         Directory.CreateDirectory(stageDir);
 
         try
         {
-            // 1. Download & verify fletch.fgd.zst, then unpack via `fletch.exe geodata unpack`
+            // Download & verify fletch.fgd.zst (unified Fletch rule database), then unpack via `fletch.exe geodata unpack`
             var stagedZst = Path.Combine(stageDir, AppConstants.FletchGeoDataArchiveName);
             await DownloadVerifiedReleaseAssetAsync(
                 AppConstants.FletchGeoDataRepo,
@@ -433,33 +426,14 @@ public sealed partial class UpdateService
                 zstDigest,
                 stagedZst,
                 proxyPort,
-                progress == null ? null : new Progress<double>(p => progress.Report((p * 0.85) / totalSteps)),
+                progress == null ? null : new Progress<double>(p => progress.Report(p * 0.90)),
                 ct).ConfigureAwait(false);
 
             var stagedFgd = Path.Combine(stageDir, AppConstants.FletchGeoDataFileName);
             await _coreManager.UnpackFletchGeoDataOfflineAsync(stagedZst, stagedFgd, ct).ConfigureAwait(false);
             if (!FileUtils.IsValidFletchGeoFile(stagedFgd))
                 throw new InvalidDataException("Unpacked fletch.fgd failed binary header check.");
-            progress?.Report(1.0 / totalSteps);
-
-            // 2. Download & verify optional ASN.mmdb (for lazy IP-ASN mmap)
-            string? stagedAsn = null;
-            if (asnAsset != null && !string.IsNullOrEmpty(asnDigest))
-            {
-                var candidateAsn = Path.Combine(stageDir, "ASN.mmdb");
-                await DownloadVerifiedReleaseAssetAsync(
-                    AppConstants.FletchGeoDataRepo,
-                    rel.TagName,
-                    asnAsset,
-                    asnDigest,
-                    candidateAsn,
-                    proxyPort,
-                    progress == null ? null : new Progress<double>(p => progress.Report((1.0 + p) / totalSteps)),
-                    ct).ConfigureAwait(false);
-                if (!FileUtils.IsValidGeoDataFile(candidateAsn))
-                    throw new InvalidDataException("ASN.mmdb failed MaxMind binary structure check.");
-                stagedAsn = candidateAsn;
-            }
+            progress?.Report(0.95);
 
             if (beforeCommitAsync != null)
                 await beforeCommitAsync().ConfigureAwait(false);
@@ -468,23 +442,17 @@ public sealed partial class UpdateService
             var liveFletch = _coreManager.IsRunning && _coreManager.ActiveCoreType == AppConstants.CoreTypeFletch;
             if (liveFletch)
             {
-                // Stage alongside active mmap files so POST /fletch/geodata/reload can drop views & swap atomically.
+                // Stage alongside active mmap file so POST /fletch/geodata/reload can drop views & swap atomically.
                 FileUtils.ReplaceFile(stagedFgd, Path.Combine(_coreManager.CoreDataDirectory, "fletch.fgd.stage"));
-                if (stagedAsn != null)
-                    FileUtils.ReplaceFile(stagedAsn, Path.Combine(_coreManager.CoreDataDirectory, "ASN.mmdb.stage"));
             }
             else
             {
                 FileUtils.ReplaceFile(stagedFgd, _coreManager.FletchGeoDataPath);
-                if (stagedAsn != null)
-                    FileUtils.ReplaceFile(stagedAsn, Path.Combine(_coreManager.CoreDataDirectory, "ASN.mmdb"));
             }
 
             var meta = LoadExistingGeoMeta();
             var updatedTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             meta[AppConstants.FletchGeoDataFileName] = new Dictionary<string, long> { ["updatedAt"] = updatedTs };
-            if (stagedAsn != null)
-                meta["ASN.mmdb"] = new Dictionary<string, long> { ["updatedAt"] = updatedTs };
 
             FileUtils.WriteTextAtomic(
                 Path.Combine(_coreManager.CoreDataDirectory, "geodata-meta.json"),

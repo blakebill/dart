@@ -597,7 +597,7 @@ public sealed partial class CoreManager : IDisposable
             else
             {
                 var info = new FileInfo(fgdPath);
-                if (FileUtils.TryReadFletchGeoHeader(fgdPath, out var gsCount, out var giCount, out var buildUnixSec))
+                if (FileUtils.TryReadFletchGeoHeader(fgdPath, out var gsCount, out var giCount, out var buildUnixSec, out var hasAsn))
                 {
                     var isStale = latestDatWriteUtc.HasValue &&
                                   latestDatWriteUtc.Value > info.LastWriteTimeUtc.AddSeconds(2);
@@ -611,7 +611,8 @@ public sealed partial class CoreManager : IDisposable
                         UpdatedAt = updatedMs,
                         Status = isStale ? "stale" : "compiled",
                         GeositeCategories = gsCount,
-                        GeoipCategories = giCount
+                        GeoipCategories = giCount,
+                        HasAsn = hasAsn
                     };
                 }
                 else

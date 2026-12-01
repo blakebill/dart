@@ -44,6 +44,8 @@ public sealed class DartController : IDisposable
     private volatile bool _activeKernelSmart;
     private volatile bool _activeKernelSmartMode;
     private volatile bool _fallbackConfigDirty;
+    private HashSet<string> _liveRoutedSelectGroups = new(StringComparer.Ordinal);
+    private readonly Lock _liveGroupsGate = new();
     private readonly AutoNodeSelector _autoSelector = new();
     private int _smartBatchCursor;
     private int _overrideFailStreak;
@@ -318,6 +320,7 @@ public sealed class DartController : IDisposable
 
         await Core.StartAsync(built.Yaml, settings.MixedPort, settings.ClashApiPort, settings.EnableTun, Api, ct).ConfigureAwait(false);
         _fallbackConfigDirty = false;
+        await ApplyInitialPolicyGroupSelectionsAsync(profile, settings, ct).ConfigureAwait(false);
         if (_shuttingDown || ct.IsCancellationRequested)
         {
             await Core.StopAsync().ConfigureAwait(false);
@@ -710,7 +713,6 @@ public sealed class DartController : IDisposable
                 targetCoreType: effectiveCore).ConfigureAwait(false);
 
             var stagedFgd = Path.Combine(Core.CoreDataDirectory, "fletch.fgd.stage");
-            var stagedAsn = Path.Combine(Core.CoreDataDirectory, "ASN.mmdb.stage");
             if (effectiveCore == AppConstants.CoreTypeFletch && File.Exists(stagedFgd))
             {
                 if (hotFletchCommit && Core.IsRunning && Core.ActiveCoreType == AppConstants.CoreTypeFletch)
@@ -718,7 +720,8 @@ public sealed class DartController : IDisposable
                     try
                     {
                         var reloaded = await Api.ReloadFletchGeoDataAsync(ct).ConfigureAwait(false);
-                        Core.AppendGuiLog($"Hot-reloaded {AppConstants.FletchGeoDataFileName} from {AppConstants.FletchGeoDataRepo}: {reloaded.GeositeCategories} GeoSite / {reloaded.GeoipCategories} GeoIP ({reloaded.FileSize} B).");
+                        var asnSuffix = reloaded.HasAsn ? $" / {reloaded.AsnRanges} ASN" : "";
+                        Core.AppendGuiLog($"Hot-reloaded {AppConstants.FletchGeoDataFileName} from {AppConstants.FletchGeoDataRepo}: {reloaded.GeositeCategories} GeoSite / {reloaded.GeoipCategories} GeoIP{asnSuffix} ({reloaded.FileSize} B).");
                     }
                     catch (OperationCanceledException)
                     {
@@ -726,22 +729,18 @@ public sealed class DartController : IDisposable
                     }
                     catch (Exception ex)
                     {
-                        Core.AppendGuiLog($"Hot .fgd reload via /fletch/geodata/reload failed ({ex.Message}); stopping core to commit staged files.");
+                        Core.AppendGuiLog($"Hot .fgd reload via /fletch/geodata/reload failed ({ex.Message}); stopping core to commit staged file.");
                         wasSystemProxy = _systemProxyOn;
                         await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
                         stoppedForCommit = true;
                         if (File.Exists(stagedFgd))
                             FileUtils.ReplaceFile(stagedFgd, Core.FletchGeoDataPath);
-                        if (File.Exists(stagedAsn))
-                            FileUtils.ReplaceFile(stagedAsn, Path.Combine(Core.CoreDataDirectory, "ASN.mmdb"));
                     }
                 }
                 else
                 {
                     if (File.Exists(stagedFgd))
                         FileUtils.ReplaceFile(stagedFgd, Core.FletchGeoDataPath);
-                    if (File.Exists(stagedAsn))
-                        FileUtils.ReplaceFile(stagedAsn, Path.Combine(Core.CoreDataDirectory, "ASN.mmdb"));
                 }
             }
             else if (Core.IsFletchInstalled && Core.HasValidDatGeoFiles())
@@ -829,7 +828,7 @@ public sealed class DartController : IDisposable
             var isEn = string.Equals(settings.Language, "en", StringComparison.OrdinalIgnoreCase);
             throw new InvalidOperationException(isEn
                 ? "Fletch core is currently active and does not use Mihomo GitHub releases. Switch to Mihomo core first to download or update Mihomo."
-                : "当前运行的是 Fletch 自研内核，不会从 Mihomo 发布源覆盖更新。如需下载或更新 Mihomo，请先切换至 Mihomo 内核。");
+                : "当前运行的是 Fletch 专属内核，不会从 Mihomo 发布源覆盖更新。如需下载或更新 Mihomo，请先切换至 Mihomo 内核。");
         }
 
         var proxyPort = Core.IsRunning ? settings.MixedPort : 0;
@@ -1577,7 +1576,9 @@ public sealed class DartController : IDisposable
         foreach (var g in expanded)
         {
             var ov = effectiveOverrides.GetValueOrDefault(g.Name, "source");
-            var currentOut = g.Members.FirstOrDefault() ?? AppConstants.AutoGroup;
+            var currentOut = !string.IsNullOrEmpty(g.Default)
+                ? g.Default
+                : (g.Members.FirstOrDefault() ?? AppConstants.AutoGroup);
             if (Core.IsRunning && ov == "source")
             {
                 var live = await Api.GetProxyGroupAsync(g.Name, ct).ConfigureAwait(false);
@@ -1597,13 +1598,124 @@ public sealed class DartController : IDisposable
         return items;
     }
 
-    public async Task SetPolicyGroupOverrideAsync(string groupName, string mode, CancellationToken ct = default)
+    private async Task ApplyInitialPolicyGroupSelectionsAsync(HydratedSubscription profile, AppSettings settings, CancellationToken ct)
     {
-        Store.UpdateSettings(s => s.RuleOverrides[groupName] = mode);
-        if (Core.IsRunning)
-            await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
-        else
-            RaiseStateChanged();
+        var liveSelectGroups = new HashSet<string>(StringComparer.Ordinal);
+        if (!settings.UseBuiltinRules && profile.PolicyGroups.Count > 0)
+        {
+            var proxyNames = profile.Nodes
+                .Where(n => CoreConfigBuilder.IsNodeSupportedByCore(n, settings.CoreType, out _))
+                .Select(n => n.Name)
+                .ToList();
+            var providerNames = profile.ClashProxyProviders.Keys.ToList();
+            var prepared = PolicyGroupNormalizer.PrepareSourcePolicyGroups(profile.PolicyGroups, proxyNames, providerNames);
+            var effectiveOverrides = CoreConfigBuilder.BuildEffectiveOverrides(prepared, settings.RuleOverrides);
+            var expanded = PolicyGroupNormalizer.ApplySourceGroupSelections(prepared, proxyNames, settings.RuleGroupSelections);
+
+            foreach (var g in expanded)
+            {
+                if (g.Type != "select") continue;
+                var ov = effectiveOverrides.GetValueOrDefault(g.Name, "source");
+                if (ov == "source")
+                    liveSelectGroups.Add(g.Name);
+
+                var desired = !string.IsNullOrEmpty(g.Default) ? g.Default : g.Members.FirstOrDefault();
+                var first = g.Members.FirstOrDefault();
+                if (!string.IsNullOrEmpty(desired) &&
+                    !string.Equals(desired, first, StringComparison.Ordinal))
+                {
+                    var mapped = desired switch { "direct" => "DIRECT", "reject" => "REJECT", _ => desired };
+                    try { await Api.SelectProxyAsync(g.Name, mapped, ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { throw; }
+                    catch { }
+                }
+            }
+        }
+        lock (_liveGroupsGate)
+            _liveRoutedSelectGroups = liveSelectGroups;
+    }
+
+    private bool IsLiveRoutedSelectGroup(string groupName)
+    {
+        lock (_liveGroupsGate)
+            return _liveRoutedSelectGroups.Contains(groupName);
+    }
+
+    public Task SetPolicyGroupOverrideAsync(string groupName, string mode, CancellationToken ct = default) =>
+        Operations.RunLatestAsync(
+            RoutingSelectionLane,
+            async opCt =>
+            {
+                var settings = Store.UpdateSettings(s => s.RuleOverrides[groupName] = mode);
+                if (!Core.IsRunning)
+                {
+                    RaiseStateChanged();
+                    return;
+                }
+
+                // Hot-switch via REST API without restarting the core whenever the running config already routes
+                // rules to this select policy group (covers Outbound <-> Proxy <-> Direct <-> Reject seamlessly).
+                if (IsLiveRoutedSelectGroup(groupName))
+                {
+                    try
+                    {
+                        string target;
+                        if (mode == "proxy")
+                        {
+                            target = AppConstants.ProxyGroup;
+                        }
+                        else if (mode == "direct")
+                        {
+                            target = "DIRECT";
+                        }
+                        else if (mode == "reject")
+                        {
+                            target = "REJECT";
+                        }
+                        else
+                        {
+                            target = ResolveSavedOutboundForPolicyGroup(groupName, settings);
+                        }
+                        await Api.SelectProxyAsync(groupName, target, opCt).ConfigureAwait(false);
+                        RaiseStateChanged();
+                        return;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Fall through to safe config restart if the live API rejects the target.
+                    }
+                }
+
+                await RestartCoreIfRunningAsync(opCt).ConfigureAwait(false);
+            },
+            ct);
+
+    private string ResolveSavedOutboundForPolicyGroup(string groupName, AppSettings settings)
+    {
+        var sub = Store.GetSubscription(Store.ActiveSubId);
+        if (sub != null)
+        {
+            var proxyNames = sub.Nodes
+                .Where(n => CoreConfigBuilder.IsNodeSupportedByCore(n, settings.CoreType, out _))
+                .Select(n => n.Name)
+                .ToList();
+            var providerNames = sub.ClashProxyProviders.Keys.ToList();
+            var prepared = PolicyGroupNormalizer.PrepareSourcePolicyGroups(sub.PolicyGroups, proxyNames, providerNames);
+            var expanded = PolicyGroupNormalizer.ApplySourceGroupSelections(prepared, proxyNames, settings.RuleGroupSelections);
+            var match = expanded.FirstOrDefault(g => string.Equals(g.Name, groupName, StringComparison.Ordinal));
+            var chosen = match?.Default ?? match?.Members.FirstOrDefault();
+            if (!string.IsNullOrEmpty(chosen))
+                return chosen switch { "direct" => "DIRECT", "reject" => "REJECT", _ => chosen };
+        }
+
+        if (settings.RuleGroupSelections.TryGetValue(groupName, out var saved) && !string.IsNullOrWhiteSpace(saved))
+            return saved switch { "direct" => "DIRECT", "reject" => "REJECT", _ => saved };
+
+        return AppConstants.AutoGroup;
     }
 
     public Task SetPolicyGroupOutboundAsync(string groupName, string outbound, CancellationToken ct = default) =>

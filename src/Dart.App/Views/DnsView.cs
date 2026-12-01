@@ -504,8 +504,8 @@ public sealed partial class DnsView : Page, IShellPage
             _emptyHost.Child = UiKit.MakePanel(new TextBlock
             {
                 Text = isEn
-                    ? "The active core (Mihomo) does not expose live DNS query history, but you can still use the Flush DNS / Flush Fake-IP buttons above. Switch to Fletch (In-house) core for full real-time DNS records."
-                    : "当前运行的 Mihomo 内核不支持导出实时 DNS 查询记录，但仍可使用上方「刷新 DNS 缓存」与「清空 Fake-IP」按钮；切换至 Fletch（自研）内核可查看完整实时 DNS 记录。",
+                    ? "The active core (Mihomo) does not expose live DNS query history, but you can still use the Flush DNS / Flush Fake-IP buttons above. Switch to Fletch Core for full real-time DNS records."
+                    : "当前运行的 Mihomo 内核不支持导出实时 DNS 查询记录，但仍可使用上方「刷新 DNS 缓存」与「清空 Fake-IP」按钮；切换至 Fletch 专属内核可查看完整实时 DNS 记录。",
                 Foreground = UiKit.SubtleTextBrush(),
                 FontSize = 12.5,
                 TextWrapping = TextWrapping.Wrap

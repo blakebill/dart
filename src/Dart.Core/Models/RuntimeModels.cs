@@ -146,6 +146,8 @@ public sealed class FletchInfoResponse
     public string? GeodataBackend { get; set; }
     public int FgdGeositeCategories { get; set; }
     public int FgdGeoipCategories { get; set; }
+    public bool FgdHasAsn { get; set; }
+    public long FgdAsnRanges { get; set; }
 }
 
 public sealed class DnsRecordItem
@@ -195,6 +197,9 @@ public sealed class FletchGeodataCompileResult
     [JsonPropertyName("total_ip_ranges")]
     public long TotalIpRanges { get; set; }
 
+    [JsonPropertyName("asn_ranges")]
+    public long AsnRanges { get; set; }
+
     [JsonPropertyName("compile_ms")]
     public long CompileMs { get; set; }
 }
@@ -218,6 +223,12 @@ public sealed class FletchGeodataInspectResult
 
     [JsonPropertyName("geoip_categories")]
     public int GeoipCategories { get; set; }
+
+    [JsonPropertyName("has_asn")]
+    public bool HasAsn { get; set; }
+
+    [JsonPropertyName("asn_ranges")]
+    public long AsnRanges { get; set; }
 }
 
 public sealed class DialFeedbackEvent
@@ -272,6 +283,7 @@ public sealed class GeoDataFileInfo
     public string Status { get; set; } = "missing";
     public int GeositeCategories { get; set; }
     public int GeoipCategories { get; set; }
+    public bool HasAsn { get; set; }
 }
 
 public sealed class UwpAppItem

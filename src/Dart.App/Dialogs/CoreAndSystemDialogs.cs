@@ -43,7 +43,7 @@ public static partial class AppDialogs
             : AppConstants.NormalizeCoreType(preselectCore);
 
         var coreCombo = new ComboBox { Header = isEn ? "Active Core Engine" : "当前运行内核", HorizontalAlignment = HorizontalAlignment.Stretch };
-        coreCombo.Items.Add(new ComboBoxItem { Content = isEn ? "Fletch Core (In-house)" : "Fletch 内核（自研）", Tag = AppConstants.CoreTypeFletch });
+        coreCombo.Items.Add(new ComboBoxItem { Content = isEn ? "Fletch Core" : "Fletch 专属内核", Tag = AppConstants.CoreTypeFletch });
         coreCombo.Items.Add(new ComboBoxItem { Content = isEn ? "Mihomo Core" : "Mihomo 内核", Tag = AppConstants.CoreTypeMihomo });
         coreCombo.SelectedIndex = viewedCore == AppConstants.CoreTypeMihomo ? 1 : 0;
 
@@ -89,7 +89,7 @@ public static partial class AppDialogs
 
         var geoAccelBadgeHost = new Border();
         var geoAccelRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Visibility = Visibility.Collapsed };
-        geoAccelRow.Children.Add(new TextBlock { Text = isEn ? "GeoData Engine:" : "GeoData 加速：", Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center });
+        geoAccelRow.Children.Add(new TextBlock { Text = isEn ? "GeoData Engine:" : "GeoData 加速:", Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center });
         geoAccelRow.Children.Add(geoAccelBadgeHost);
 
         var progress = new ProgressBar { Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed };
@@ -175,8 +175,8 @@ public static partial class AppDialogs
             else if (isFletch && (string.IsNullOrEmpty(msg.Text) || msg.Text.Contains("Mihomo", StringComparison.Ordinal)))
             {
                 msg.Text = isEn
-                    ? "Fletch (In-house) is deeply integrated with Dart for faster startup and lower memory usage, sharing profiles and routing data with Mihomo."
-                    : "Fletch（自研）与 Dart 原生深度整合，采用快速规则索引（启动更快、内存占用更低），与 Mihomo 共享配置和数据目录。";
+                    ? "Fletch Core is bundled with Dart and includes a built-in mmap fast rule index."
+                    : "Fletch 专属内核由应用内置并随版本更新，已集成 mmap 快速规则索引。";
             }
             else if (!isFletch && msg.Text.Contains("Fletch", StringComparison.Ordinal))
             {
@@ -228,8 +228,8 @@ public static partial class AppDialogs
                     var nextStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
                     var nextVer = nextStatus.CoreVersion ?? await ctrl.Core.GetCoreVersionAsync(cts.Token);
                     msg.Text = isEn
-                        ? $"Switched to {(selected == AppConstants.CoreTypeFletch ? "Fletch (In-house)" : "Mihomo")}."
-                        : $"已切换至 {(selected == AppConstants.CoreTypeFletch ? "Fletch 内核（自研）" : "Mihomo 内核")}。";
+                        ? $"Switched to {(selected == AppConstants.CoreTypeFletch ? "Fletch Core" : "Mihomo Core")}."
+                        : $"已切换至 {(selected == AppConstants.CoreTypeFletch ? "Fletch 专属内核" : "Mihomo 内核")}。";
                     ApplyCoreModeUi(selected, nextVer, nextStatus.CoreBinaryPath, nextStatus.KernelSmart, nextStatus);
                 }
             }
@@ -505,11 +505,11 @@ public static partial class AppDialogs
 
                 var title = isMmap
                     ? (isEn
-                        ? $"Fletch fast rule index active ({liveStatus.FgdGeositeCategories} GeoSite · {liveStatus.FgdGeoipCategories} GeoIP — faster startup & lower memory)"
-                        : $"Fletch 快速规则索引已启用（{liveStatus.FgdGeositeCategories} GeoSite · {liveStatus.FgdGeoipCategories} GeoIP，启动更快、更省内存）")
+                        ? $"Fletch fast rule index active · {liveStatus.FgdGeositeCategories} GeoSite · {liveStatus.FgdGeoipCategories} GeoIP"
+                        : $"Fletch 快速规则索引已启用 · {liveStatus.FgdGeositeCategories} GeoSite · {liveStatus.FgdGeoipCategories} GeoIP")
                     : (isEn
-                        ? "Fletch is in standard rule mode (rebuild fletch.fgd for faster startup & lower memory)"
-                        : "Fletch 当前为常规规则读取模式（重新生成 fletch.fgd 可加快启动并降低内存占用）");
+                        ? "Fletch is in standard rule mode; update fletch.fgd to enable fast rule index"
+                        : "Fletch 当前为常规规则读取模式，更新 fletch.fgd 即可启用规则加速");
 
                 var lbl = new TextBlock
                 {
@@ -537,10 +537,10 @@ public static partial class AppDialogs
 
             listPanel.Children.Clear();
             var activeIsFletch = ctrl.Core.ActiveCoreType == AppConstants.CoreTypeFletch;
-            var fgdReady = items.Any(x =>
-                string.Equals(x.Name, AppConstants.FletchGeoDataFileName, StringComparison.OrdinalIgnoreCase) &&
-                x.Status is "compiled" or "bundled");
-            foreach (var item in items)
+            var visibleItems = activeIsFletch
+                ? items.Where(x => string.Equals(x.Name, AppConstants.FletchGeoDataFileName, StringComparison.OrdinalIgnoreCase)).ToList()
+                : items.Where(x => !string.Equals(x.Name, AppConstants.FletchGeoDataFileName, StringComparison.OrdinalIgnoreCase)).ToList();
+            foreach (var item in visibleItems)
             {
                 var row = new Grid { ColumnSpacing = 8 };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -550,7 +550,9 @@ public static partial class AppDialogs
                 var meta = item.Size > 0 ? I18n.FormatBytes(item.Size) : "-";
                 if (isFgd && (item.GeositeCategories > 0 || item.GeoipCategories > 0))
                 {
-                    meta = $"{meta} · {item.GeositeCategories} GeoSite / {item.GeoipCategories} GeoIP";
+                    meta = item.HasAsn
+                        ? $"{meta} · {item.GeositeCategories} GeoSite / {item.GeoipCategories} GeoIP / ASN"
+                        : $"{meta} · {item.GeositeCategories} GeoSite / {item.GeoipCategories} GeoIP";
                 }
                 var txt = new TextBlock
                 {
@@ -591,11 +593,6 @@ public static partial class AppDialogs
                     if (string.Equals(item.Name, "ASN.mmdb", StringComparison.OrdinalIgnoreCase))
                     {
                         badgeText = isEn ? "Optional" : "可选";
-                        badgeStyle = "neutral";
-                    }
-                    else if (activeIsFletch && fgdReady)
-                    {
-                        badgeText = isEn ? "Mihomo only" : "仅 Mihomo 需要";
                         badgeStyle = "neutral";
                     }
                     else
@@ -640,10 +637,13 @@ public static partial class AppDialogs
         root.Children.Add(progress);
         root.Children.Add(statusText);
 
+        var canRebuildFromDat = ctrl.Core.ActiveCoreType == AppConstants.CoreTypeFletch &&
+            fletchInstalled &&
+            ctrl.Core.HasValidDatGeoFiles();
         var dlg = UiKit.CreateDialog(xamlRoot, "GeoData");
         dlg.Content = root;
         dlg.PrimaryButtonText = isEn ? "Update GeoData" : "更新 GeoData";
-        if (fletchInstalled)
+        if (canRebuildFromDat)
             dlg.SecondaryButtonText = isEn ? "Rebuild Rule Index" : "重建规则索引";
         dlg.CloseButtonText = isEn ? "Close" : "关闭";
         dlg.DefaultButton = ContentDialogButton.Primary;
@@ -665,7 +665,7 @@ public static partial class AppDialogs
                 if (!geoClosed)
                 {
                     RenderInventory(itemsTask.Result, statusTask.Result);
-                    if (fletchInstalled && !busyGeo)
+                    if (canRebuildFromDat && !busyGeo)
                         dlg.IsSecondaryButtonEnabled = ctrl.Core.HasValidDatGeoFiles();
                 }
             }
@@ -684,8 +684,9 @@ public static partial class AppDialogs
             progress.Visibility = Visibility.Visible;
             progress.IsIndeterminate = false;
             progress.Value = 0;
-            statusText.Text = ctrl.Core.ActiveCoreType == AppConstants.CoreTypeFletch
-                ? (isEn ? "Downloading fletch.fgd.zst & ASN.mmdb..." : "正在下载并校验 fletch.fgd.zst 与 ASN.mmdb...")
+            var isFletchCore = ctrl.Core.ActiveCoreType == AppConstants.CoreTypeFletch;
+            statusText.Text = isFletchCore
+                ? (isEn ? "Downloading & verifying fletch.fgd.zst..." : "正在下载并校验 fletch.fgd.zst...")
                 : (isEn ? "Downloading GeoIP / Geosite / MMDB..." : "正在下载并校验 GeoData...");
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             activeGeoOp = tcs.Task;
@@ -695,8 +696,8 @@ public static partial class AppDialogs
                 await RefreshInventoryAsync();
                 if (!geoClosed)
                 {
-                    statusText.Text = fletchInstalled
-                        ? (isEn ? "GeoData updated and fletch.fgd refreshed." : "GeoData 更新完成，并已自动刷新 fletch.fgd。")
+                    statusText.Text = isFletchCore
+                        ? (isEn ? "fletch.fgd updated successfully." : "fletch.fgd 规则索引更新完成。")
                         : (isEn ? "GeoData updated successfully." : "GeoData 更新完成。");
                 }
             }
@@ -713,7 +714,7 @@ public static partial class AppDialogs
                 {
                     progress.Visibility = Visibility.Collapsed;
                     dlg.IsPrimaryButtonEnabled = true;
-                    dlg.IsSecondaryButtonEnabled = fletchInstalled && ctrl.Core.HasValidDatGeoFiles();
+                    dlg.IsSecondaryButtonEnabled = canRebuildFromDat && ctrl.Core.HasValidDatGeoFiles();
                 }
             }
         };
@@ -760,7 +761,7 @@ public static partial class AppDialogs
                     progress.IsIndeterminate = false;
                     progress.Visibility = Visibility.Collapsed;
                     dlg.IsPrimaryButtonEnabled = true;
-                    dlg.IsSecondaryButtonEnabled = fletchInstalled && ctrl.Core.HasValidDatGeoFiles();
+                    dlg.IsSecondaryButtonEnabled = canRebuildFromDat && ctrl.Core.HasValidDatGeoFiles();
                 }
             }
         };

@@ -46,6 +46,12 @@ public sealed class ConnectionMetadata
     public string DestinationIp { get; set; } = "";
 
     public string DestinationPort { get; set; } = "";
+
+    [JsonPropertyName("sourceIP")]
+    public string SourceIp { get; set; } = "";
+
+    public string SourcePort { get; set; } = "";
+    public string Type { get; set; } = "";
     public string Network { get; set; } = "tcp";
     public string Process { get; set; } = "";
     public string ProcessPath { get; set; } = "";
@@ -61,6 +67,15 @@ public sealed class ConnectionItem
     public string RulePayload { get; set; } = "";
     public List<string> Chains { get; set; } = [];
     public ConnectionMetadata Metadata { get; set; } = new();
+
+    [JsonIgnore]
+    public long UploadRate { get; set; }
+
+    [JsonIgnore]
+    public long DownloadRate { get; set; }
+
+    [JsonIgnore]
+    public long ClosedAtUnixMs { get; set; }
 }
 
 public sealed class ConnectionsResponse
@@ -72,10 +87,27 @@ public sealed class ConnectionsResponse
 
 public sealed class ConnectionSnapshotView
 {
+    public long Sequence { get; set; }
     public int TotalConnections { get; set; }
     public long Up { get; set; }
     public long Down { get; set; }
+    public long TotalUpRate { get; set; }
+    public long TotalDownRate { get; set; }
     public List<ConnectionItem> Rows { get; set; } = [];
+    public List<ConnectionItem> ClosedRows { get; set; } = [];
+}
+
+public sealed class ConnectionGroupStat
+{
+    public string Key { get; set; } = "";
+    public string DisplayName { get; set; } = "";
+    public int ConnectionCount { get; set; }
+    public int ActiveCount { get; set; }
+    public long Download { get; set; }
+    public long Upload { get; set; }
+    public long DownloadRate { get; set; }
+    public long UploadRate { get; set; }
+    public double TrafficShare { get; set; }
 }
 
 public sealed class ClashProxyState
@@ -161,6 +193,37 @@ public sealed class DnsRecordItem
     public string Upstream { get; set; } = "";
     public long LatencyMs { get; set; }
     public bool Cached { get; set; }
+
+    public static string ClassifySource(string? rawSource) =>
+        (rawSource ?? "").Trim().ToLowerInvariant() switch
+        {
+            "fake-ip" or "fakeip" or "suppressed" => "fake-ip",
+            "cache" => "cache",
+            "hosts" => "hosts",
+            "error" => "error",
+            _ => "upstream"
+        };
+
+    public static bool MatchesFilter(DnsRecordItem r, string query, string srcFilter, string qtypeFilter, bool hideFakeIp = false)
+    {
+        var src = ClassifySource(r.Source);
+        if (hideFakeIp && src == "fake-ip")
+            return false;
+
+        if (!string.IsNullOrEmpty(srcFilter) && src != srcFilter)
+            return false;
+
+        if (!string.IsNullOrEmpty(qtypeFilter) && !string.Equals(r.Qtype, qtypeFilter, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (!string.IsNullOrEmpty(query))
+        {
+            var hay = $"{r.Domain}\n{r.Qtype}\n{r.Source}\n{r.Upstream}\n{string.Join(' ', r.Answers)}";
+            if (!hay.Contains(query, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        return true;
+    }
 }
 
 public sealed class DnsRecordsSnapshot

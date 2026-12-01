@@ -43,7 +43,6 @@ public sealed partial class CoreManager : IDisposable
     public string FletchDirectory => Path.Combine(RuntimeDirectory, "fletch");
     public string FletchGeoDataPath => Path.Combine(CoreDataDirectory, AppConstants.FletchGeoDataFileName);
     public bool IsFletchInstalled => ResolveBinaryPathForCore(AppConstants.CoreTypeFletch) != null;
-    public string ExternalUiDirectory => Path.Combine(RuntimeDirectory, "ui", "zashboard");
     public string ConfigYamlPath => Path.Combine(CoreDataDirectory, "config.yaml");
     private string LegacyMihomoRuntimeDirectory => Path.Combine(RuntimeDirectory, "mihomo");
     public string BundledBinDirectory { get; }
@@ -85,7 +84,7 @@ public sealed partial class CoreManager : IDisposable
         RuntimeDirectory = Path.Combine(store.RootDirectory, "runtime");
         Directory.CreateDirectory(CoreDataDirectory);
         Directory.CreateDirectory(FletchDirectory);
-        Directory.CreateDirectory(Path.Combine(RuntimeDirectory, "ui"));
+        CleanupLegacyExternalUiDirectory();
 
         BundledBinDirectory = bundledBinDirectory ?? ResolveDefaultBundledBinDir();
         ClashApiSecret = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
@@ -95,6 +94,17 @@ public sealed partial class CoreManager : IDisposable
 
         CleanupRetiredCoresOnce();
         MigrateLegacyLayout();
+    }
+
+    private void CleanupLegacyExternalUiDirectory()
+    {
+        try
+        {
+            var legacyUi = Path.Combine(RuntimeDirectory, "ui");
+            if (Directory.Exists(legacyUi))
+                Directory.Delete(legacyUi, recursive: true);
+        }
+        catch { }
     }
 
     public bool IsRunning

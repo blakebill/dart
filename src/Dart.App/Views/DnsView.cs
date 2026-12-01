@@ -52,6 +52,15 @@ public sealed partial class DnsView : Page, IShellPage
     private readonly RadioMenuFlyoutItem _typeHttpsItem = new() { GroupName = "DnsTypeGroup", Tag = "HTTPS", Text = "HTTPS" };
     private readonly RadioMenuFlyoutItem _typeHostItem = new() { GroupName = "DnsTypeGroup", Tag = "HOST", Text = "HOST" };
 
+    private readonly TextBlock _hideFakeIpLbl = new() { FontSize = 12.5, Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center };
+    private readonly CheckBox _hideFakeIpCheck = new()
+    {
+        MinWidth = 0,
+        Margin = new Thickness(4, 0, 0, 0),
+        Padding = new Thickness(6, 0, 0, 0),
+        VerticalAlignment = VerticalAlignment.Center
+    };
+
     private readonly CommandBar _cmdBar = new()
     {
         DefaultLabelPosition = CommandBarDefaultLabelPosition.Right,
@@ -169,7 +178,16 @@ public sealed partial class DnsView : Page, IShellPage
         var srcMenu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
         void OnSrcClick(object s, RoutedEventArgs e)
         {
-            if (s is RadioMenuFlyoutItem { Tag: string v }) { _srcFilter = v; _ = RefreshAsync(); }
+            if (s is RadioMenuFlyoutItem { Tag: string v })
+            {
+                _srcFilter = v;
+                if (v == "fake-ip" && _hideFakeIpCheck.IsChecked == true)
+                {
+                    _hideFakeIpCheck.IsChecked = false;
+                    _ctrl.Store.UpdateSettings(st => st.DnsHideFakeIp = false);
+                }
+                _ = RefreshAsync();
+            }
         }
         _srcAllItem.Click += OnSrcClick;
         _srcFakeIpItem.Click += OnSrcClick;
@@ -284,12 +302,34 @@ public sealed partial class DnsView : Page, IShellPage
         _cmdBar.PrimaryCommands.Add(_flushDnsCmd);
         _cmdBar.PrimaryCommands.Add(_flushFakeIpCmd);
 
+        _hideFakeIpCheck.Content = _hideFakeIpLbl;
+        _hideFakeIpCheck.IsChecked = _ctrl.Store.GetSettings().DnsHideFakeIp;
+        _hideFakeIpCheck.Click += async (_, _) =>
+        {
+            var hide = _hideFakeIpCheck.IsChecked == true;
+            _ctrl.Store.UpdateSettings(s => s.DnsHideFakeIp = hide);
+            if (hide && _srcFilter == "fake-ip")
+            {
+                _srcFilter = "";
+                _srcAllItem.IsChecked = true;
+            }
+            var lang = _ctrl.Store.GetSettings().Language;
+            ApplyStaticLabels(lang);
+            if (_lastSnap != null)
+                ApplySnapshotToUi(_lastSnap, lang == "en");
+            else
+            {
+                try { await RefreshAsync(); }
+                catch { }
+            }
+        };
+
         _leftFilters = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 8,
             VerticalAlignment = VerticalAlignment.Center,
-            Children = { _searchBox, _srcDropDown, _typeDropDown }
+            Children = { _searchBox, _srcDropDown, _typeDropDown, _hideFakeIpCheck }
         };
 
         _toolbarGrid = new Grid { ColumnSpacing = 8, RowSpacing = 8 };
@@ -343,7 +383,7 @@ public sealed partial class DnsView : Page, IShellPage
     private void ApplyResponsiveLayout(double width, bool force)
     {
         var kpiCompact = width < 700;
-        var toolbarCompact = width < 840;
+        var toolbarCompact = width < 920;
         if (!force && kpiCompact == _isCompactKpi && toolbarCompact == _isCompactToolbar) return;
 
         if (force || kpiCompact != _isCompactKpi)
@@ -431,6 +471,13 @@ public sealed partial class DnsView : Page, IShellPage
         _typeDropLabel.Text = string.IsNullOrEmpty(_typeFilter) ? _typeAllItem.Text : _typeFilter;
         AutomationProperties.SetName(_typeDropDown, isEn ? "DNS record type filter" : "DNS 记录类型筛选");
 
+        _hideFakeIpLbl.Text = isEn ? "Hide Fake-IP" : "隐藏 Fake-IP";
+        _hideFakeIpLbl.Foreground = UiKit.PrimaryTextBrush();
+        AutomationProperties.SetName(_hideFakeIpCheck, _hideFakeIpLbl.Text);
+        ToolTipService.SetToolTip(_hideFakeIpCheck, isEn
+            ? "Hide Fake-IP entries and show only real DNS resolutions"
+            : "隐藏 Fake-IP 与拦截项，仅显示真实上游与缓存解析");
+
         _pauseCmd.Label = _pauseCmd.IsChecked == true ? (isEn ? "Paused" : "已暂停") : (isEn ? "Pause" : "暂停");
         _resetCmd.Label = I18n.T("dns.reset", lang);
         _clearListCmd.Label = I18n.T("dns.clearList", lang);
@@ -515,15 +562,16 @@ public sealed partial class DnsView : Page, IShellPage
         }
 
         var q = _searchBox.Text.Trim();
+        var hideFakeIp = _hideFakeIpCheck.IsChecked == true;
         var topId = snap.Records.Count > 0 ? snap.Records[0].Id : 0;
-        var sig = $"{isEn}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}|{q}|{_srcFilter}|{_typeFilter}|{snap.Records.Count}|{topId}|{snap.CacheCount}|{snap.FakeIpCount}|{snap.TotalQueries}|{snap.CacheHits}";
+        var sig = $"{isEn}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}|{q}|{_srcFilter}|{_typeFilter}|{hideFakeIp}|{snap.Records.Count}|{topId}|{snap.CacheCount}|{snap.FakeIpCount}|{snap.TotalQueries}|{snap.CacheHits}";
         if (sig == _lastRenderSig)
             return;
         _lastRenderSig = sig;
         _lastSnap = snap;
 
         var hasFilter = !string.IsNullOrEmpty(q) || !string.IsNullOrEmpty(_srcFilter) || !string.IsNullOrEmpty(_typeFilter);
-        _currentFiltered = snap.Records.Where(r => MatchesFilters(r, q, _srcFilter, _typeFilter)).ToList();
+        _currentFiltered = snap.Records.Where(r => DnsRecordItem.MatchesFilter(r, q, _srcFilter, _typeFilter, hideFakeIp)).ToList();
         _resetCmd.Visibility = hasFilter ? Visibility.Visible : Visibility.Collapsed;
 
         _kpiRecordsVal.Text = $"{_currentFiltered.Count} / {snap.Records.Count}";
@@ -546,7 +594,9 @@ public sealed partial class DnsView : Page, IShellPage
             {
                 Text = snap.Records.Count == 0
                     ? (isEn ? "No DNS queries recorded yet." : "暂无 DNS 解析记录，访问网页后将自动显示。")
-                    : (isEn ? "No DNS records match the current filter." : "未找到匹配当前筛选条件的 DNS 记录。"),
+                    : (hideFakeIp && !hasFilter
+                        ? (isEn ? "Fake-IP entries are hidden; no real upstream DNS queries recorded yet." : "已隐藏 Fake-IP 记录，当前暂无真实上游解析记录。")
+                        : (isEn ? "No DNS records match the current filter." : "未找到匹配当前筛选条件的 DNS 记录。")),
                 Foreground = UiKit.SubtleTextBrush(),
                 FontSize = 12.5
             });
@@ -609,31 +659,7 @@ public sealed partial class DnsView : Page, IShellPage
             row.Clear();
     }
 
-    internal static string ClassifySource(DnsRecordItem r) => r.Source.Trim().ToLowerInvariant() switch
-    {
-        "fake-ip" or "suppressed" => "fake-ip",
-        "cache" => "cache",
-        "hosts" => "hosts",
-        "error" => "error",
-        _ => "upstream"
-    };
-
-    private static bool MatchesFilters(DnsRecordItem r, string q, string src, string qtype)
-    {
-        if (!string.IsNullOrEmpty(src) && ClassifySource(r) != src)
-            return false;
-
-        if (!string.IsNullOrEmpty(qtype) && !string.Equals(r.Qtype, qtype, StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        if (!string.IsNullOrEmpty(q))
-        {
-            var hay = $"{r.Domain}\n{r.Qtype}\n{r.Source}\n{r.Upstream}\n{string.Join(' ', r.Answers)}";
-            if (!hay.Contains(q, StringComparison.OrdinalIgnoreCase))
-                return false;
-        }
-        return true;
-    }
+    internal static string ClassifySource(DnsRecordItem r) => DnsRecordItem.ClassifySource(r.Source);
 
     private sealed partial class DnsRowElementFactory(
         Action<string> onFilterDomain,
@@ -716,7 +742,7 @@ public sealed partial class DnsView : Page, IShellPage
             var srcKey = item.Source.Trim().ToLowerInvariant();
             var (srcLabel, srcTone) = srcKey switch
             {
-                "fake-ip" => ("FAKE-IP", "teal"),
+                "fake-ip" or "fakeip" => ("FAKE-IP", "teal"),
                 "suppressed" => (isEn ? "SKIP" : "已拦截", "neutral"),
                 "cache" => ("CACHE", "pass"),
                 "hosts" => ("HOSTS", "indigo"),

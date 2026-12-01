@@ -15,7 +15,6 @@ public sealed class CoreConfigBuildOptions
     public AppSettings Settings { get; init; } = new();
     public string? Selected { get; init; }
     public string ClashApiSecret { get; init; } = "";
-    public string ExternalUiDir { get; init; } = "";
     public bool KernelSmart { get; init; }
     public bool KernelSmartMode { get; init; }
     public bool HasGeoData { get; init; } = true;
@@ -357,11 +356,6 @@ public static partial class CoreConfigBuilder
         AddScalar(root, "external-controller", $"127.0.0.1:{s.ClashApiPort}");
         if (!string.IsNullOrEmpty(options.ClashApiSecret))
             AddScalar(root, "secret", options.ClashApiSecret);
-        if (!string.IsNullOrWhiteSpace(options.ExternalUiDir))
-        {
-            AddScalar(root, "external-ui", options.ExternalUiDir.Replace('\\', '/'));
-            AddScalar(root, "external-ui-url", AppConstants.ZashboardDownloadUrl);
-        }
 
         var profileMap = new YamlMappingNode();
         AddScalar(profileMap, "store-selected", false);

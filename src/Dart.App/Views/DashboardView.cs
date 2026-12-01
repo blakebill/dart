@@ -88,7 +88,7 @@ public sealed partial class DashboardView : Page, IShellPage
 
     // Section 3: Genuine Action Card Buttons + Structured Event Feed
     private readonly TextBlock _quickTitle = UiKit.MakeSectionHeader("");
-    private Button _qaTestBtn = null!, _qaUpdateBtn = null!, _qaDiagBtn = null!, _qaPanelBtn = null!;
+    private Button _qaTestBtn = null!, _qaUpdateBtn = null!, _qaDiagBtn = null!, _qaRouteBtn = null!;
     private readonly ProgressRing _qaTestRing = new(), _qaUpdateRing = new();
     private readonly TextBlock _qaTestLbl = new() { FontSize = 13, FontWeight = FontWeights.Bold, Foreground = UiKit.PrimaryTextBrush() };
     private readonly TextBlock _qaTestDesc = new() { FontSize = 11.5, Foreground = UiKit.SubtleTextBrush(), TextTrimming = TextTrimming.CharacterEllipsis };
@@ -96,8 +96,8 @@ public sealed partial class DashboardView : Page, IShellPage
     private readonly TextBlock _qaUpdateDesc = new() { FontSize = 11.5, Foreground = UiKit.SubtleTextBrush(), TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock _qaDiagLbl = new() { FontSize = 13, FontWeight = FontWeights.Bold, Foreground = UiKit.PrimaryTextBrush() };
     private readonly TextBlock _qaDiagDesc = new() { FontSize = 11.5, Foreground = UiKit.SubtleTextBrush(), TextTrimming = TextTrimming.CharacterEllipsis };
-    private readonly TextBlock _qaPanelLbl = new() { FontSize = 13, FontWeight = FontWeights.Bold, Foreground = UiKit.PrimaryTextBrush() };
-    private readonly TextBlock _qaPanelDesc = new() { FontSize = 11.5, Foreground = UiKit.SubtleTextBrush(), TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBlock _qaRouteLbl = new() { FontSize = 13, FontWeight = FontWeights.Bold, Foreground = UiKit.PrimaryTextBrush() };
+    private readonly TextBlock _qaRouteDesc = new() { FontSize = 11.5, Foreground = UiKit.SubtleTextBrush(), TextTrimming = TextTrimming.CharacterEllipsis };
 
     private readonly TextBlock _eventsTitle = UiKit.MakeSectionHeader("");
     private readonly HyperlinkButton _viewLogsBtn = new() { Padding = new Thickness(6, 1, 6, 1), FontSize = 11.5 };
@@ -479,8 +479,12 @@ public sealed partial class DashboardView : Page, IShellPage
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
         };
 
-        _qaPanelBtn = UiKit.MakeActionCardButton("\uE7F4", UiKit.AccentIndigo, _qaPanelLbl, _qaPanelDesc, showChevron: true);
-        _qaPanelBtn.Click += (_, _) => _ctrl.OpenWebDashboard();
+        _qaRouteBtn = UiKit.MakeActionCardButton("\uE816", UiKit.AccentIndigo, _qaRouteLbl, _qaRouteDesc, showChevron: true);
+        _qaRouteBtn.Click += async (_, _) =>
+        {
+            try { await AppDialogs.ShowRouteInspectorDialogAsync(XamlRoot, _ctrl); }
+            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+        };
 
         var qaGrid = new Grid { ColumnSpacing = 8, RowSpacing = 8 };
         qaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -490,11 +494,11 @@ public sealed partial class DashboardView : Page, IShellPage
         Grid.SetColumn(_qaTestBtn, 0); Grid.SetRow(_qaTestBtn, 0);
         Grid.SetColumn(_qaUpdateBtn, 1); Grid.SetRow(_qaUpdateBtn, 0);
         Grid.SetColumn(_qaDiagBtn, 0); Grid.SetRow(_qaDiagBtn, 1);
-        Grid.SetColumn(_qaPanelBtn, 1); Grid.SetRow(_qaPanelBtn, 1);
+        Grid.SetColumn(_qaRouteBtn, 1); Grid.SetRow(_qaRouteBtn, 1);
         qaGrid.Children.Add(_qaTestBtn);
         qaGrid.Children.Add(_qaUpdateBtn);
         qaGrid.Children.Add(_qaDiagBtn);
-        qaGrid.Children.Add(_qaPanelBtn);
+        qaGrid.Children.Add(_qaRouteBtn);
 
         var qaStack = new StackPanel { Spacing = 8, Children = { _quickTitle, qaGrid } };
 
@@ -694,8 +698,8 @@ public sealed partial class DashboardView : Page, IShellPage
         _qaUpdateDesc.Text = isEn ? "Sync nodes and quota" : "同步节点与流量信息";
         _qaDiagLbl.Text = I18n.T("dash.diagnostics", lang);
         _qaDiagDesc.Text = isEn ? "Check proxy connectivity" : "检测代理与网络状态";
-        _qaPanelLbl.Text = I18n.T("dash.openPanel", lang);
-        _qaPanelDesc.Text = isEn ? "Open web dashboard" : "在浏览器中打开面板";
+        _qaRouteLbl.Text = I18n.T("dash.routeCheck", lang);
+        _qaRouteDesc.Text = isEn ? "Inspect matched rule & outbound" : "查询域名命中规则与出站";
 
         _eventsTitle.Text = I18n.T("dash.events", lang);
         _viewLogsBtn.Content = I18n.T("dash.viewLogs", lang);

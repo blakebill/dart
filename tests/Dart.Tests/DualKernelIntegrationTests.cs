@@ -205,7 +205,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
             Settings = settings,
             Selected = AppConstants.SmartGroup,
             ClashApiSecret = core.ClashApiSecret,
-            ExternalUiDir = core.ExternalUiDirectory,
             KernelSmart = kSmart,
             KernelSmartMode = kSmartMode,
             HasGeoData = false
@@ -330,7 +329,7 @@ public sealed class DualKernelIntegrationTests : IDisposable
                 e.Success &&
                 !string.IsNullOrWhiteSpace(e.Phase));
 
-            // 7. Verify Clash/Zashboard compatible delay test & mode switching
+            // 7. Verify Clash API delay test & mode switching
             var delay = await api.TestNodeDelayAsync("Live-Socks", testUrl, force: true, ct: cts.Token);
             Assert.True(delay is > 0 and < 5000, $"Expected valid latency from /proxies/Live-Socks/delay, got {delay}");
 
@@ -657,7 +656,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
         {
             Settings = settings,
             ClashApiSecret = core.ClashApiSecret,
-            ExternalUiDir = core.ExternalUiDirectory,
             KernelSmart = true,
             KernelSmartMode = true,
             HasGeoData = true
@@ -1023,7 +1021,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
         {
             Settings = settings,
             ClashApiSecret = core.ClashApiSecret,
-            ExternalUiDir = core.ExternalUiDirectory,
             KernelSmart = true,
             KernelSmartMode = true,
             HasGeoData = true

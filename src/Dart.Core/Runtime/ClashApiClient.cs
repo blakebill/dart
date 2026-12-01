@@ -665,13 +665,22 @@ public sealed class ClashApiClient : IDisposable
 
 public sealed class ConnectionSnapshotService
 {
-    public const int MaxUiConnections = 300;
+    public const int MaxUiConnections = 500;
+    public const int MaxClosedHistory = 500;
+    private const int MaxTrackedActive = 2500;
+
+    private readonly record struct TrackedConn(ConnectionItem Item, long Up, long Down, long SampleAtMs);
+
     private readonly ClashApiClient _api;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Lock _stateLock = new();
+    private Dictionary<string, TrackedConn> _prevActive = new(StringComparer.Ordinal);
+    private readonly LinkedList<ConnectionItem> _closedHistory = new();
     private volatile ConnectionSnapshotView? _cached;
     private volatile ConnectionSnapshotView? _lastSnapshot;
     private long _expiresAt;
     private long _invalidateVersion;
+    private long _sequence;
 
     public ConnectionSnapshotService(ClashApiClient api)
     {
@@ -699,6 +708,45 @@ public sealed class ConnectionSnapshotService
         Volatile.Write(ref _expiresAt, 0);
     }
 
+    public void ClearClosedHistory()
+    {
+        Interlocked.Increment(ref _invalidateVersion);
+        lock (_stateLock)
+        {
+            _closedHistory.Clear();
+            if (_lastSnapshot is { } last)
+            {
+                _lastSnapshot = new ConnectionSnapshotView
+                {
+                    Sequence = ++_sequence,
+                    TotalConnections = last.TotalConnections,
+                    Up = last.Up,
+                    Down = last.Down,
+                    TotalUpRate = last.TotalUpRate,
+                    TotalDownRate = last.TotalDownRate,
+                    Rows = last.Rows,
+                    ClosedRows = []
+                };
+            }
+        }
+        _cached = null;
+        Volatile.Write(ref _expiresAt, 0);
+    }
+
+    public void ResetSession()
+    {
+        Interlocked.Increment(ref _invalidateVersion);
+        lock (_stateLock)
+        {
+            _prevActive.Clear();
+            _closedHistory.Clear();
+            _sequence++;
+        }
+        _cached = null;
+        _lastSnapshot = null;
+        Volatile.Write(ref _expiresAt, 0);
+    }
+
     public async Task<ConnectionSnapshotView> GetSnapshotAsync(CancellationToken ct = default)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -719,26 +767,13 @@ public sealed class ConnectionSnapshotService
             if (raw == null)
                 return new ConnectionSnapshotView();
 
-            var list = raw.Connections ?? [];
-            var projected = list
-                .OrderByDescending(c => Bound(c.Start, 128), StringComparer.Ordinal)
-                .ThenByDescending(c => c.Id.Length <= 1024 ? c.Id : "", StringComparer.Ordinal)
-                .Take(MaxUiConnections)
-                .Select(ProjectRow)
-                .ToList();
-
-            var view = new ConnectionSnapshotView
-            {
-                TotalConnections = list.Count,
-                Up = Math.Max(0, raw.UploadTotal),
-                Down = Math.Max(0, raw.DownloadTotal),
-                Rows = projected
-            };
+            var sampleNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var view = ProcessRawResponse(raw, sampleNow);
             if (Volatile.Read(ref _invalidateVersion) == fetchVersion)
             {
                 _cached = view;
                 _lastSnapshot = view;
-                Volatile.Write(ref _expiresAt, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 750);
+                Volatile.Write(ref _expiresAt, sampleNow + 450);
             }
             return view;
         }
@@ -747,6 +782,118 @@ public sealed class ConnectionSnapshotService
             _gate.Release();
         }
     }
+
+    internal ConnectionSnapshotView ProcessRawResponse(ConnectionsResponse raw, long nowUnixMs)
+    {
+        var list = raw.Connections ?? [];
+        var currentIds = new HashSet<string>(list.Count, StringComparer.Ordinal);
+        foreach (var c in list)
+        {
+            if (c != null && !string.IsNullOrEmpty(c.Id) && c.Id.Length <= 1024)
+                currentIds.Add(c.Id);
+        }
+
+        List<ConnectionItem> allProjected = new(list.Count);
+        long totalDownRate = 0;
+        long totalUpRate = 0;
+        List<ConnectionItem> closedSnapshot;
+        long seq;
+
+        lock (_stateLock)
+        {
+            if (_prevActive.Count > 0)
+            {
+                foreach (var (prevId, prev) in _prevActive)
+                {
+                    if (!currentIds.Contains(prevId))
+                    {
+                        var closedItem = CloneForClosedHistory(prev.Item, nowUnixMs);
+                        _closedHistory.AddFirst(closedItem);
+                        while (_closedHistory.Count > MaxClosedHistory)
+                            _closedHistory.RemoveLast();
+                    }
+                }
+            }
+
+            var nextActive = new Dictionary<string, TrackedConn>(Math.Min(list.Count, MaxTrackedActive), StringComparer.Ordinal);
+            foreach (var c in list)
+            {
+                if (c == null) continue;
+                var item = ProjectRow(c);
+                if (!string.IsNullOrEmpty(item.Id) && _prevActive.TryGetValue(item.Id, out var prev))
+                {
+                    var elapsedMs = nowUnixMs - prev.SampleAtMs;
+                    if (elapsedMs >= 150)
+                    {
+                        var downDelta = Math.Max(0, item.Download - prev.Down);
+                        var upDelta = Math.Max(0, item.Upload - prev.Up);
+                        item.DownloadRate = (long)(downDelta * 1000.0 / elapsedMs);
+                        item.UploadRate = (long)(upDelta * 1000.0 / elapsedMs);
+                    }
+                    else
+                    {
+                        item.DownloadRate = prev.Item.DownloadRate;
+                        item.UploadRate = prev.Item.UploadRate;
+                    }
+                }
+
+                totalDownRate += item.DownloadRate;
+                totalUpRate += item.UploadRate;
+                allProjected.Add(item);
+
+                if (!string.IsNullOrEmpty(item.Id) && nextActive.Count < MaxTrackedActive)
+                    nextActive[item.Id] = new TrackedConn(item, item.Upload, item.Download, nowUnixMs);
+            }
+
+            _prevActive = nextActive;
+            closedSnapshot = [.. _closedHistory];
+            seq = ++_sequence;
+        }
+
+        var uiRows = allProjected
+            .OrderByDescending(c => c.Start, StringComparer.Ordinal)
+            .ThenByDescending(c => c.Id, StringComparer.Ordinal)
+            .Take(MaxUiConnections)
+            .ToList();
+
+        return new ConnectionSnapshotView
+        {
+            Sequence = seq,
+            TotalConnections = list.Count,
+            Up = Math.Max(0, raw.UploadTotal),
+            Down = Math.Max(0, raw.DownloadTotal),
+            TotalUpRate = totalUpRate,
+            TotalDownRate = totalDownRate,
+            Rows = uiRows,
+            ClosedRows = closedSnapshot
+        };
+    }
+
+    private static ConnectionItem CloneForClosedHistory(ConnectionItem src, long closedAtUnixMs) => new()
+    {
+        Id = src.Id,
+        Start = src.Start,
+        Upload = src.Upload,
+        Download = src.Download,
+        Rule = src.Rule,
+        RulePayload = src.RulePayload,
+        Chains = [.. src.Chains],
+        Metadata = new ConnectionMetadata
+        {
+            Host = src.Metadata.Host,
+            DestinationIp = src.Metadata.DestinationIp,
+            DestinationPort = src.Metadata.DestinationPort,
+            SourceIp = src.Metadata.SourceIp,
+            SourcePort = src.Metadata.SourcePort,
+            Type = src.Metadata.Type,
+            Network = src.Metadata.Network,
+            Process = src.Metadata.Process,
+            ProcessPath = src.Metadata.ProcessPath
+        },
+        UploadRate = 0,
+        DownloadRate = 0,
+        ClosedAtUnixMs = closedAtUnixMs
+    };
 
     private static ConnectionItem ProjectRow(ConnectionItem c) => new()
     {
@@ -764,6 +911,9 @@ public sealed class ConnectionSnapshotService
             Host = Bound(c.Metadata?.Host, 1024),
             DestinationIp = Bound(c.Metadata?.DestinationIp, 128),
             DestinationPort = Bound(c.Metadata?.DestinationPort, 32),
+            SourceIp = Bound(c.Metadata?.SourceIp, 128),
+            SourcePort = Bound(c.Metadata?.SourcePort, 32),
+            Type = Bound(c.Metadata?.Type, 64),
             Network = Bound(c.Metadata?.Network, 32),
             Process = Bound(c.Metadata?.Process, 256),
             ProcessPath = Bound(c.Metadata?.ProcessPath, 512)

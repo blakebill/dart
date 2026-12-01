@@ -76,7 +76,6 @@ public static class AppConstants
         };
     }
     public const string GeoDataRepo = "MetaCubeX/meta-rules-dat";
-    public const string ZashboardDownloadUrl = "https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip";
     public const string HomepageUrl = "https://github.com/blakebill/dart";
 
     public const string ProxyGroup = "🚀 Proxy";

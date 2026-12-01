@@ -477,4 +477,111 @@ public static partial class AppDialogs
         };
         await ShowDialogSerializedAsync(dlg);
     }
+
+    // 10. Connection Details Dialog
+    public static async Task ShowConnectionDetailsDialogAsync(XamlRoot? xamlRoot, ConnectionItem conn, bool isEn)
+    {
+        var resolvedRoot = ResolveXamlRoot(xamlRoot);
+        if (resolvedRoot == null || _dialogActive) return;
+        _dialogActive = true;
+        try
+        {
+            var lang = isEn ? "en" : "zh";
+            var nowUtc = DateTimeOffset.UtcNow;
+            var isClosed = conn.ClosedAtUnixMs > 0;
+            var host = conn.Metadata.Host;
+            var destEp = string.IsNullOrEmpty(conn.Metadata.DestinationPort)
+                ? conn.Metadata.DestinationIp
+                : $"{conn.Metadata.DestinationIp}:{conn.Metadata.DestinationPort}";
+            var srcEp = string.IsNullOrEmpty(conn.Metadata.SourceIp)
+                ? "-"
+                : (string.IsNullOrEmpty(conn.Metadata.SourcePort)
+                    ? conn.Metadata.SourceIp
+                    : $"{conn.Metadata.SourceIp}:{conn.Metadata.SourcePort}");
+            var procName = ConnectionAnalytics.GetProcessName(conn);
+            var chainText = conn.Chains.Count > 0
+                ? string.Join(" → ", Enumerable.Reverse(conn.Chains).Select(c => UiKit.CleanStrategyName(c, lang)))
+                : "-";
+            var durationStr = ConnectionAnalytics.FormatDuration(ConnectionAnalytics.GetDurationSeconds(conn, nowUtc));
+            var netText = string.IsNullOrEmpty(conn.Metadata.Type)
+                ? conn.Metadata.Network.ToUpperInvariant()
+                : $"{conn.Metadata.Network.ToUpperInvariant()} · {conn.Metadata.Type}";
+
+            var startDisplay = "-";
+            if (DateTimeOffset.TryParse(conn.Start, out var startDto))
+                startDisplay = startDto.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+
+            var statusDisplay = isClosed
+                ? (isEn
+                    ? $"Closed ({DateTimeOffset.FromUnixTimeMilliseconds(conn.ClosedAtUnixMs).ToLocalTime():HH:mm:ss})"
+                    : $"已关闭 ({DateTimeOffset.FromUnixTimeMilliseconds(conn.ClosedAtUnixMs).ToLocalTime():HH:mm:ss})")
+                : (isEn ? "Active" : "活动中");
+
+            var panel = new StackPanel { Spacing = 8, Padding = new Thickness(0, 0, 12, 0) };
+            AddKvRow(panel, isEn ? "Status" : "状态", statusDisplay);
+            AddKvRow(panel, isEn ? "Network" : "网络协议", netText);
+            if (!string.IsNullOrEmpty(host))
+                AddKvRow(panel, isEn ? "Host / SNI" : "目标域名", host);
+            AddKvRow(panel, isEn ? "Destination" : "目标地址", string.IsNullOrEmpty(destEp) ? "-" : destEp);
+            AddKvRow(panel, isEn ? "Source" : "来源地址", srcEp);
+            if (!string.IsNullOrEmpty(procName))
+                AddKvRow(panel, isEn ? "Process" : "来源进程", procName);
+            if (!string.IsNullOrEmpty(conn.Metadata.ProcessPath))
+                AddKvRow(panel, isEn ? "Process Path" : "进程路径", conn.Metadata.ProcessPath);
+            AddKvRow(panel, isEn ? "Matched Rule" : "命中规则", string.IsNullOrEmpty(conn.Rule) ? "-" : conn.Rule);
+            AddKvRow(panel, isEn ? "Outbound Chain" : "出站链路", chainText);
+            AddKvRow(panel, isEn ? "Started / Duration" : "建立时间 / 时长", $"{startDisplay} ({durationStr})");
+            if (!isClosed)
+                AddKvRow(panel, isEn ? "Live Speed" : "实时速率", $"↓ {I18n.FormatRate(conn.DownloadRate)}  ·  ↑ {I18n.FormatRate(conn.UploadRate)}");
+            AddKvRow(panel, isEn ? "Total Traffic" : "累计流量", $"↓ {I18n.FormatBytes(conn.Download)}  ·  ↑ {I18n.FormatBytes(conn.Upload)}");
+            AddKvRow(panel, isEn ? "Connection ID" : "连接 ID", string.IsNullOrEmpty(conn.Id) ? "-" : conn.Id);
+
+            var scroll = new ScrollViewer
+            {
+                Content = panel,
+                MaxHeight = 420,
+                Width = Math.Clamp(resolvedRoot.Size.Width - 120, 440, 560),
+                HorizontalScrollMode = ScrollMode.Disabled,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            };
+
+            var dlg = UiKit.CreateDialog(resolvedRoot, isEn ? "Connection Details" : "连接详情");
+            dlg.Resources["ContentDialogMaxWidth"] = 640.0;
+            dlg.Content = scroll;
+            dlg.PrimaryButtonText = isEn ? "Copy Summary" : "复制摘要";
+            dlg.CloseButtonText = isEn ? "Close" : "关闭";
+            dlg.PrimaryButtonClick += (_, e) =>
+            {
+                e.Cancel = true;
+                try
+                {
+                    var summary = string.Join(Environment.NewLine, new[]
+                    {
+                        $"Status: {statusDisplay}",
+                        $"Network: {netText}",
+                        $"Host: {host}",
+                        $"Destination: {destEp}",
+                        $"Source: {srcEp}",
+                        $"Process: {procName} ({conn.Metadata.ProcessPath})",
+                        $"Rule: {conn.Rule}",
+                        $"Chain: {chainText}",
+                        $"Started: {startDisplay} ({durationStr})",
+                        $"Traffic: Down {I18n.FormatBytes(conn.Download)} / Up {I18n.FormatBytes(conn.Upload)}",
+                        $"ID: {conn.Id}"
+                    });
+                    var dp = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                    dp.SetText(summary);
+                    Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dp);
+                }
+                catch { }
+            };
+
+            await ShowDialogSerializedAsync(dlg);
+        }
+        finally
+        {
+            _dialogActive = false;
+        }
+    }
 }

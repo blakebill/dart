@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
@@ -389,7 +391,7 @@ public sealed class DartController : IDisposable
             _systemProxyOn = false;
         }
         await Core.StopAsync().ConfigureAwait(false);
-        Connections.Invalidate();
+        Connections.ResetSession();
         Smart.Flush();
         if (rememberStopped)
             Store.LastRunning = false;
@@ -513,7 +515,6 @@ public sealed class DartController : IDisposable
             Settings = settings,
             Selected = Store.SelectedNode,
             ClashApiSecret = Core.ClashApiSecret,
-            ExternalUiDir = Core.ExternalUiDirectory,
             KernelSmart = kSmart,
             KernelSmartMode = kSmartMode,
             HasGeoData = hasGeo,
@@ -1791,11 +1792,110 @@ public sealed class DartController : IDisposable
             RaiseStateChanged();
     }
 
-    public void OpenWebDashboard()
+    public async Task<string> AddQuickLocalRuleAsync(string matchType, string rawValue, string target, CancellationToken ct = default)
     {
-        var s = Store.GetSettings();
-        var url = $"http://127.0.0.1:{s.ClashApiPort}/ui/#/setup?hostname=127.0.0.1&port={s.ClashApiPort}&secret={Uri.EscapeDataString(Core.ClashApiSecret)}&protocol=http";
-        Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        var normMatch = (matchType ?? "").Trim().ToLowerInvariant();
+        var normTarget = LocalRulesEngine.NormalizeTarget(target);
+        string normalizedValue;
+
+        switch (normMatch)
+        {
+            case "domain_suffix":
+                if (!ConnectionAnalytics.IsDomainHost(rawValue, out var domain))
+                    throw new ArgumentException("Invalid domain name for quick rule.");
+                normalizedValue = domain.ToLowerInvariant();
+                break;
+
+            case "ip_cidr":
+                var trimmedIp = (rawValue ?? "").Trim();
+                if (trimmedIp.Contains('/'))
+                {
+                    normalizedValue = trimmedIp;
+                }
+                else
+                {
+                    if (!ConnectionAnalytics.TryNormalizeIp(trimmedIp, out var ip) || ip == null)
+                        throw new ArgumentException("Invalid IP address for quick rule.");
+                    var prefix = ip.AddressFamily == AddressFamily.InterNetworkV6 ? 128 : 32;
+                    normalizedValue = $"{ip}/{prefix}";
+                }
+                break;
+
+            case "process_name":
+                normalizedValue = Path.GetFileName((rawValue ?? "").Trim());
+                if (string.IsNullOrWhiteSpace(normalizedValue))
+                    throw new ArgumentException("Invalid process name for quick rule.");
+                break;
+
+            default:
+                throw new ArgumentException($"Unsupported quick rule matchType: {matchType}");
+        }
+
+        var isEn = Store.GetSettings().Language == "en";
+        var existingAll = Store.ListLocalRules();
+        var targetId = $"quick-{normMatch}-{normTarget}";
+
+        // Deduplicate across sibling quick rule targets so re-categorizing a host/IP/process moves it cleanly.
+        foreach (var otherTarget in new[] { "proxy", "direct", "reject" })
+        {
+            if (otherTarget == normTarget) continue;
+            var siblingId = $"quick-{normMatch}-{otherTarget}";
+            var sibling = existingAll.FirstOrDefault(r => string.Equals(r.Id, siblingId, StringComparison.Ordinal));
+            if (sibling == null) continue;
+            var removed = sibling.Values.RemoveAll(v => string.Equals(v, normalizedValue, StringComparison.OrdinalIgnoreCase));
+            if (removed > 0)
+            {
+                if (sibling.Values.Count == 0)
+                    Store.RemoveLocalRule(sibling.Id);
+                else
+                    Store.SaveLocalRule(sibling);
+            }
+        }
+
+        var targetRec = existingAll.FirstOrDefault(r => string.Equals(r.Id, targetId, StringComparison.Ordinal));
+        var values = targetRec != null ? [.. targetRec.Values] : new List<string>();
+        values.RemoveAll(v => string.Equals(v, normalizedValue, StringComparison.OrdinalIgnoreCase));
+        values.Insert(0, normalizedValue);
+
+        var friendlyName = (normMatch, normTarget) switch
+        {
+            ("domain_suffix", "proxy") => isEn ? "Quick Rules · Domain Proxy" : "快捷规则 · 域名代理",
+            ("domain_suffix", "direct") => isEn ? "Quick Rules · Domain Direct" : "快捷规则 · 域名直连",
+            ("domain_suffix", "reject") => isEn ? "Quick Rules · Domain Reject" : "快捷规则 · 域名拒绝",
+            ("ip_cidr", "proxy") => isEn ? "Quick Rules · IP Proxy" : "快捷规则 · IP 代理",
+            ("ip_cidr", "direct") => isEn ? "Quick Rules · IP Direct" : "快捷规则 · IP 直连",
+            ("ip_cidr", "reject") => isEn ? "Quick Rules · IP Reject" : "快捷规则 · IP 拒绝",
+            ("process_name", "proxy") => isEn ? "Quick Rules · Process Proxy" : "快捷规则 · 进程代理",
+            ("process_name", "direct") => isEn ? "Quick Rules · Process Direct" : "快捷规则 · 进程直连",
+            _ => isEn ? "Quick Rules · Process Reject" : "快捷规则 · 进程拒绝"
+        };
+
+        var saved = new LocalRuleRecord
+        {
+            Id = targetId,
+            Name = targetRec != null && !string.IsNullOrWhiteSpace(targetRec.Name) ? targetRec.Name : friendlyName,
+            Mode = "structured",
+            MatchType = normMatch,
+            Target = normTarget,
+            Values = values,
+            Rules = [],
+            Enabled = true
+        };
+        Store.SaveLocalRule(saved);
+
+        if (Core.IsRunning)
+            await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
+        else
+            RaiseStateChanged();
+
+        var clashType = LocalRulesEngine.StructuredMatchTypes[normMatch];
+        var targetLabel = normTarget switch
+        {
+            "direct" => isEn ? "Direct" : "直连",
+            "reject" => isEn ? "Reject" : "拒绝",
+            _ => isEn ? "Proxy" : "代理"
+        };
+        return $"{clashType}, {normalizedValue} → {targetLabel}";
     }
 
     // --- Runtime Background Loops (Traffic, Auto/Smart Schedulers, Dial Feedback) ---

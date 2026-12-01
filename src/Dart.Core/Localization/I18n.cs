@@ -31,7 +31,7 @@ public static class I18n
         ["dash.testAll"] = ("全部测速", "Test All"),
         ["dash.updateProfile"] = ("更新当前配置", "Update Profile"),
         ["dash.diagnostics"] = ("网络诊断", "Diagnostics"),
-        ["dash.openPanel"] = ("打开控制面板", "Web Panel"),
+        ["dash.routeCheck"] = ("路由检查", "Route Check"),
         ["dash.netQuality"] = ("网络质量", "Network Quality"),
         ["dash.events"] = ("运行事件", "Runtime Events"),
         ["dash.noEvents"] = ("暂无重要事件", "No important events yet"),
@@ -98,7 +98,7 @@ public static class I18n
         ["tools.backup"] = ("备份与恢复", "Backup & Restore"),
         ["tools.bundle"] = ("导出诊断包", "Diagnostic Bundle"),
         ["tools.port"] = ("端口检查", "Port Inspector"),
-        ["tools.panel"] = ("打开控制面板", "Open Control Panel"),
+        ["tools.geodata"] = ("GeoData 规则库", "GeoData & Index"),
         ["tools.uwp"] = ("UWP 回环豁免", "UWP Loopback"),
 
         // Logs

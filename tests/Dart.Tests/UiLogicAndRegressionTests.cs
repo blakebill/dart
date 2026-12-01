@@ -693,4 +693,314 @@ public sealed class UiLogicAndRegressionTests
         Assert.Equal("fake-ip", parsed.Records[0].Upstream);
         Assert.Equal("198.18.0.7", Assert.Single(parsed.Records[0].Answers));
     }
+
+    [Fact]
+    public void ZashboardRemoved_ConfigBuilderOmitsExternalUiAndLegacyDirIsCleaned()
+    {
+        var profile = new HydratedSubscription
+        {
+            Id = "no-zash",
+            Name = "NoZash",
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "ss", Server = "1.1.1.1", Port = 443, Cipher = "aes-128-gcm", Password = "p" }]
+        };
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, MixedPort = 27896, ClashApiPort = 29096 },
+            Selected = "HK-01",
+            ClashApiSecret = "sec-123",
+            HasGeoData = false
+        });
+
+        Assert.DoesNotContain("external-ui", built.Yaml, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("zashboard", built.Yaml, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("external-controller", built.Yaml, StringComparison.Ordinal);
+
+        // Verify legacy runtime/ui/zashboard folder is cleaned up automatically on CoreManager startup
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-legacy-ui-{Guid.NewGuid():N}");
+        var legacyUiDir = Path.Combine(tempDir, "runtime", "ui", "zashboard");
+        Directory.CreateDirectory(legacyUiDir);
+        File.WriteAllText(Path.Combine(legacyUiDir, "index.html"), "<html>old</html>");
+        try
+        {
+            var store = new AppStore(tempDir);
+            using var core = new CoreManager(store, bundledBinDirectory: tempDir);
+            Assert.False(Directory.Exists(Path.Combine(tempDir, "runtime", "ui")));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ConnectionSnapshotService_ComputesLiveRates_ArchivesClosedHistory_AndEnforcesRingCap()
+    {
+        using var api = new ClashApiClient();
+        var svc = new ConnectionSnapshotService(api);
+
+        var t0 = 1_700_000_000_000L;
+        var snap1 = svc.ProcessRawResponse(new ConnectionsResponse
+        {
+            DownloadTotal = 10_000,
+            UploadTotal = 2_000,
+            Connections =
+            [
+                new ConnectionItem
+                {
+                    Id = "c1",
+                    Start = "2026-12-01T10:00:00Z",
+                    Download = 1_000,
+                    Upload = 500,
+                    Rule = "GEOSITE",
+                    RulePayload = "youtube",
+                    Chains = ["HK-01", AppConstants.AutoGroup],
+                    Metadata = new ConnectionMetadata { Host = "www.youtube.com", DestinationIp = "142.250.1.1", DestinationPort = "443", SourceIp = "127.0.0.1", SourcePort = "55000", Type = "HTTPS", Network = "tcp", Process = "chrome.exe" }
+                },
+                new ConnectionItem
+                {
+                    Id = "c2",
+                    Start = "2026-12-01T10:00:01Z",
+                    Download = 4_000,
+                    Upload = 1_000,
+                    Rule = "DIRECT",
+                    Chains = ["DIRECT"],
+                    Metadata = new ConnectionMetadata { Host = "cn.bing.com", DestinationIp = "202.89.233.100", DestinationPort = "443", Network = "tcp", Process = "msedge.exe" }
+                }
+            ]
+        }, t0);
+
+        Assert.Equal(2, snap1.TotalConnections);
+        Assert.Empty(snap1.ClosedRows);
+        Assert.Equal(0, snap1.TotalDownRate);
+
+        // Second sample 1000ms later: c1 grew by 2000B down / 1000B up; c2 closed
+        var snap2 = svc.ProcessRawResponse(new ConnectionsResponse
+        {
+            DownloadTotal = 12_000,
+            UploadTotal = 3_000,
+            Connections =
+            [
+                new ConnectionItem
+                {
+                    Id = "c1",
+                    Start = "2026-12-01T10:00:00Z",
+                    Download = 3_000,
+                    Upload = 1_500,
+                    Rule = "GEOSITE",
+                    RulePayload = "youtube",
+                    Chains = ["HK-01", AppConstants.AutoGroup],
+                    Metadata = new ConnectionMetadata { Host = "www.youtube.com", DestinationIp = "142.250.1.1", DestinationPort = "443", SourceIp = "127.0.0.1", SourcePort = "55000", Type = "HTTPS", Network = "tcp", Process = "chrome.exe" }
+                }
+            ]
+        }, t0 + 1000);
+
+        var c1 = Assert.Single(snap2.Rows);
+        Assert.Equal(2_000, c1.DownloadRate);
+        Assert.Equal(1_000, c1.UploadRate);
+        Assert.Equal(2_000, snap2.TotalDownRate);
+        Assert.Equal(1_000, snap2.TotalUpRate);
+        Assert.Equal("127.0.0.1", c1.Metadata.SourceIp);
+        Assert.Equal("HTTPS", c1.Metadata.Type);
+
+        var closed = Assert.Single(snap2.ClosedRows);
+        Assert.Equal("c2", closed.Id);
+        Assert.Equal(t0 + 1000, closed.ClosedAtUnixMs);
+        Assert.Equal(0, closed.DownloadRate);
+
+        // Rapid poll within 50ms preserves previous rate (no flicker to 0)
+        var snap3 = svc.ProcessRawResponse(new ConnectionsResponse
+        {
+            DownloadTotal = 12_000,
+            UploadTotal = 3_000,
+            Connections =
+            [
+                new ConnectionItem
+                {
+                    Id = "c1",
+                    Start = "2026-12-01T10:00:00Z",
+                    Download = 3_000,
+                    Upload = 1_500,
+                    Rule = "GEOSITE",
+                    RulePayload = "youtube",
+                    Chains = ["HK-01", AppConstants.AutoGroup],
+                    Metadata = new ConnectionMetadata { Host = "www.youtube.com", DestinationIp = "142.250.1.1", DestinationPort = "443", Network = "tcp" }
+                }
+            ]
+        }, t0 + 1050);
+        Assert.Equal(2_000, snap3.Rows[0].DownloadRate);
+
+        // Verify MaxUiConnections overflow does NOT falsely archive open connections > 500
+        var manyOpen = Enumerable.Range(1, 550).Select(i => new ConnectionItem
+        {
+            Id = $"open-{i}",
+            Start = "2026-12-01T10:00:05Z",
+            Download = i * 10,
+            Metadata = new ConnectionMetadata { Host = $"h{i}.example", Network = "tcp" }
+        }).ToList();
+        var snapMany = svc.ProcessRawResponse(new ConnectionsResponse { Connections = manyOpen }, t0 + 2000);
+        Assert.Equal(550, snapMany.TotalConnections);
+        Assert.Equal(ConnectionSnapshotService.MaxUiConnections, snapMany.Rows.Count);
+        // Only c1 & c2 should be in ClosedRows (NOT any open-501..open-550)
+        Assert.Equal(2, snapMany.ClosedRows.Count);
+
+        // Closing all 550 enforces MaxClosedHistory = 500 ring cap
+        var snapEmpty = svc.ProcessRawResponse(new ConnectionsResponse { Connections = [] }, t0 + 3000);
+        Assert.Equal(ConnectionSnapshotService.MaxClosedHistory, snapEmpty.ClosedRows.Count);
+
+        svc.ClearClosedHistory();
+        var snapAfterClear = svc.ProcessRawResponse(new ConnectionsResponse { Connections = [] }, t0 + 4000);
+        Assert.Empty(snapAfterClear.ClosedRows);
+    }
+
+    [Fact]
+    public void ConnectionAnalytics_FiltersSortsAndAggregatesAcrossAllFourDimensions()
+    {
+        var nowUtc = new DateTimeOffset(2026, 12, 1, 10, 5, 0, TimeSpan.Zero);
+        var active = new List<ConnectionItem>
+        {
+            new()
+            {
+                Id = "a1",
+                Start = "2026-12-01T10:04:00Z", // 60s
+                Download = 5_000,
+                Upload = 1_000,
+                DownloadRate = 800,
+                UploadRate = 200,
+                Rule = "GEOSITE · youtube",
+                Chains = ["HK-01", AppConstants.AutoGroup],
+                Metadata = new ConnectionMetadata { Host = "www.youtube.com", DestinationIp = "1.1.1.1", Network = "tcp", Process = "chrome.exe" }
+            },
+            new()
+            {
+                Id = "a2",
+                Start = "2026-12-01T10:00:00Z", // 300s
+                Download = 1_000,
+                Upload = 3_000,
+                DownloadRate = 100,
+                UploadRate = 900,
+                Rule = "GEOSITE · cn",
+                Chains = ["DIRECT"],
+                Metadata = new ConnectionMetadata { Host = "www.baidu.com", DestinationIp = "2.2.2.2", Network = "udp", Process = "wechat.exe" }
+            }
+        };
+        var closed = new List<ConnectionItem>
+        {
+            new()
+            {
+                Id = "c3",
+                Start = "2026-12-01T10:01:00Z",
+                ClosedAtUnixMs = new DateTimeOffset(2026, 12, 1, 10, 2, 0, TimeSpan.Zero).ToUnixTimeMilliseconds(),
+                Download = 4_000,
+                Upload = 0,
+                Rule = "GEOSITE · youtube",
+                Chains = ["HK-01", AppConstants.AutoGroup],
+                Metadata = new ConnectionMetadata { Host = "www.youtube.com", DestinationIp = "1.1.1.1", Network = "tcp", Process = "chrome.exe" }
+            }
+        };
+
+        // Outbound filter matches leaf or group
+        Assert.True(ConnectionAnalytics.MatchesFilters(active[0], "", "", "", "HK-01"));
+        Assert.True(ConnectionAnalytics.MatchesFilters(active[0], "", "", "", AppConstants.AutoGroup));
+        Assert.False(ConnectionAnalytics.MatchesFilters(active[1], "", "", "", "HK-01"));
+
+        // Sorting modes
+        Assert.Equal("a1", ConnectionAnalytics.SortConnections(active, "downRate", true, nowUtc)[0].Id);
+        Assert.Equal("a2", ConnectionAnalytics.SortConnections(active, "upRate", true, nowUtc)[0].Id);
+        Assert.Equal("a2", ConnectionAnalytics.SortConnections(active, "duration", true, nowUtc)[0].Id);
+        Assert.Equal("a1", ConnectionAnalytics.SortConnections(active, "duration", false, nowUtc)[0].Id);
+
+        // 4-dimension aggregation across active + closed (total bytes = 6000 + 4000 + 4000 = 14000)
+        var byOutbound = ConnectionAnalytics.Aggregate(active, closed, includeClosed: true, "outbound", "", "", "", "");
+        Assert.Equal(2, byOutbound.Count);
+        Assert.Equal("HK-01", byOutbound[0].Key);
+        Assert.Equal(2, byOutbound[0].ConnectionCount);
+        Assert.Equal(1, byOutbound[0].ActiveCount);
+        Assert.Equal(9_000, byOutbound[0].Download);
+        Assert.Equal(1_000, byOutbound[0].Upload);
+        Assert.Equal(800, byOutbound[0].DownloadRate);
+        Assert.InRange(byOutbound[0].TrafficShare, 10_000.0 / 14_000.0 - 0.001, 10_000.0 / 14_000.0 + 0.001);
+
+        var byHost = ConnectionAnalytics.Aggregate(active, closed, includeClosed: true, "host", "", "", "", "");
+        Assert.Equal("www.youtube.com", byHost[0].Key);
+
+        var byRule = ConnectionAnalytics.Aggregate(active, closed, includeClosed: true, "rule", "", "", "", "");
+        Assert.Equal("GEOSITE · youtube", byRule[0].Key);
+
+        var byProc = ConnectionAnalytics.Aggregate(active, closed, includeClosed: true, "process", "", "", "", "");
+        Assert.Equal("chrome.exe", byProc[0].Key);
+
+        // Active-only scope excludes c3
+        var activeOnly = ConnectionAnalytics.Aggregate(active, closed, includeClosed: false, "outbound", "", "", "", "");
+        Assert.Equal(1, activeOnly[0].ConnectionCount);
+    }
+
+    [Fact]
+    public async Task AddQuickLocalRuleAsync_SupportsDomainIpProcessAndDeduplicatesAcrossTargets()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-quick-rule-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot);
+
+            // 1. Add domain suffix -> direct, then re-categorize to proxy (deduplicates across targets!)
+            var s1 = await ctrl.AddQuickLocalRuleAsync("domain_suffix", "API.GitHub.COM.", "direct");
+            Assert.Contains("DOMAIN-SUFFIX", s1);
+            Assert.Contains("api.github.com", s1);
+            Assert.Single(ctrl.Store.ListLocalRules(), r => r.Id == "quick-domain_suffix-direct");
+
+            await ctrl.AddQuickLocalRuleAsync("domain_suffix", "api.github.com", "proxy");
+            Assert.DoesNotContain(ctrl.Store.ListLocalRules(), r => r.Id == "quick-domain_suffix-direct");
+            var domProxy = Assert.Single(ctrl.Store.ListLocalRules(), r => r.Id == "quick-domain_suffix-proxy");
+            Assert.Equal(["api.github.com"], domProxy.Values);
+
+            // 2. IPv4 & IPv6 auto-append /32 and /128
+            await ctrl.AddQuickLocalRuleAsync("ip_cidr", "8.8.8.8", "direct");
+            await ctrl.AddQuickLocalRuleAsync("ip_cidr", "2001:4860:4860::8888", "direct");
+            var ipDirect = Assert.Single(ctrl.Store.ListLocalRules(), r => r.Id == "quick-ip_cidr-direct");
+            Assert.Contains("8.8.8.8/32", ipDirect.Values);
+            Assert.Contains("2001:4860:4860::8888/128", ipDirect.Values);
+
+            // 3. Process name extracts filename cleanly
+            await ctrl.AddQuickLocalRuleAsync("process_name", @"C:\Program Files\Steam\steam.exe", "direct");
+            var procDirect = Assert.Single(ctrl.Store.ListLocalRules(), r => r.Id == "quick-process_name-direct");
+            Assert.Equal(["steam.exe"], procDirect.Values);
+
+            // Verify LocalRulesEngine compiles all quick rules into valid Clash rule lines
+            var lines = LocalRulesEngine.BuildRuleLines(ctrl.Store.ListLocalRules());
+            Assert.Contains($"DOMAIN-SUFFIX,api.github.com,{AppConstants.ProxyGroup}", lines);
+            Assert.Contains("IP-CIDR,8.8.8.8/32,DIRECT", lines);
+            Assert.Contains("IP-CIDR6,2001:4860:4860::8888/128,DIRECT", lines);
+            Assert.Contains("PROCESS-NAME,steam.exe,DIRECT", lines);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void DnsRecordFilter_HideFakeIp_ExcludesFakeIpAndPreservesRealResolutionsAndSettingClone()
+    {
+        var records = new List<DnsRecordItem>
+        {
+            new() { Id = 1, Domain = "www.youtube.com", Qtype = "A", Source = "fake-ip", Upstream = "fake-ip", Answers = ["198.18.1.196"] },
+            new() { Id = 2, Domain = "api.github.com", Qtype = "A", Source = "fakeip", Upstream = "fake-ip", Answers = ["198.18.1.197"] },
+            new() { Id = 3, Domain = "ad.doubleclick.net", Qtype = "HTTPS", Source = "suppressed", Upstream = "fake-ip" },
+            new() { Id = 4, Domain = "www.baidu.com", Qtype = "A", Source = "direct", Upstream = "223.5.5.5", Answers = ["180.101.50.242"] },
+            new() { Id = 5, Domain = "www.taobao.com", Qtype = "A", Source = "cache", Upstream = "223.5.5.5", Answers = ["140.205.94.189"] },
+            new() { Id = 6, Domain = "my.local", Qtype = "A", Source = "hosts", Answers = ["192.168.1.10"] },
+            new() { Id = 7, Domain = "bad.invalid", Qtype = "A", Source = "error", Upstream = "223.5.5.5" }
+        };
+
+        var all = records.Where(r => DnsRecordItem.MatchesFilter(r, "", "", "", hideFakeIp: false)).ToList();
+        Assert.Equal(7, all.Count);
+
+        var realOnly = records.Where(r => DnsRecordItem.MatchesFilter(r, "", "", "", hideFakeIp: true)).ToList();
+        Assert.Equal([4L, 5L, 6L, 7L], realOnly.Select(r => r.Id).ToList());
+
+        // Setting clone & store round-trip
+        var settings = new AppSettings { DnsHideFakeIp = true };
+        Assert.True(settings.Clone().DnsHideFakeIp);
+    }
 }

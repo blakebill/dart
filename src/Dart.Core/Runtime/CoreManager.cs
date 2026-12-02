@@ -41,6 +41,7 @@ public sealed partial class CoreManager : IDisposable
     public string ActiveCoreType => AppConstants.NormalizeCoreType(_store.GetSettings().CoreType);
     public string CoreDataDirectory => Path.Combine(RuntimeDirectory, "core");
     public string FletchDirectory => Path.Combine(RuntimeDirectory, "fletch");
+    public string FletchVersionMarkerPath => Path.Combine(FletchDirectory, "fletch-version.txt");
     public string FletchGeoDataPath => Path.Combine(CoreDataDirectory, AppConstants.FletchGeoDataFileName);
     public bool IsFletchInstalled => ResolveBinaryPathForCore(AppConstants.CoreTypeFletch) != null;
     public string ConfigYamlPath => Path.Combine(CoreDataDirectory, "config.yaml");
@@ -94,6 +95,55 @@ public sealed partial class CoreManager : IDisposable
 
         CleanupRetiredCoresOnce();
         MigrateLegacyLayout();
+        CleanupStaleRuntimeFletchIfBundledNewer();
+    }
+
+    private void CleanupStaleRuntimeFletchIfBundledNewer()
+    {
+        try
+        {
+            var runtimeExe = Path.Combine(FletchDirectory, AppConstants.FletchBinaryName);
+            var bundledExe = Path.Combine(BundledBinDirectory, "fletch", AppConstants.FletchBinaryName);
+            var manifestPath = Path.Combine(BundledBinDirectory, "manifest.json");
+            if (!File.Exists(runtimeExe) || !File.Exists(FletchVersionMarkerPath) ||
+                !File.Exists(bundledExe) || !File.Exists(manifestPath))
+            {
+                return;
+            }
+
+            var runtimeVer = File.ReadAllText(FletchVersionMarkerPath).Trim();
+            if (string.IsNullOrWhiteSpace(runtimeVer))
+                return;
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("components", out var comps) ||
+                comps.ValueKind != JsonValueKind.Array)
+            {
+                return;
+            }
+
+            string? bundledVer = null;
+            foreach (var comp in comps.EnumerateArray())
+            {
+                if (comp.ValueKind != JsonValueKind.Object) continue;
+                if (comp.TryGetProperty("name", out var nameEl) &&
+                    string.Equals(nameEl.GetString(), "fletch", StringComparison.OrdinalIgnoreCase) &&
+                    comp.TryGetProperty("version", out var verEl))
+                {
+                    bundledVer = AppConstants.NormalizeVersionString(verEl.GetString());
+                    break;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(bundledVer) &&
+                UpdateService.CompareVersionTags(bundledVer, runtimeVer) > 0)
+            {
+                FileUtils.TryDelete(runtimeExe);
+                FileUtils.TryDelete(FletchVersionMarkerPath);
+            }
+        }
+        catch { }
     }
 
     private void CleanupLegacyExternalUiDirectory()
@@ -142,6 +192,9 @@ public sealed partial class CoreManager : IDisposable
 
     public Task EnsureElevatedTunHelperAsync(string lang, CancellationToken ct = default) =>
         _tunHelper.EnsureConnectedAsync(RuntimeDirectory, ResolveBinaryPath(bypassCache: true), lang, ct);
+
+    public Task SyncElevatedGeoDataAsync(CancellationToken ct = default) =>
+        _runningViaHelper ? _tunHelper.SyncGeoDataAsync(CoreDataDirectory, ct) : Task.CompletedTask;
 
     public Task ShutdownHelperAsync() => _tunHelper.DisconnectGracefullyAsync();
 
@@ -1291,6 +1344,10 @@ public sealed partial class CoreManager : IDisposable
             : $"{existingSafe};{RuntimeDirectory};{uiRoot}";
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start core process.");
+        if (_jobHandle != 0)
+        {
+            try { Win32Native.AssignProcessToJobObject(_jobHandle, proc.Handle); } catch { }
+        }
         try
         {
             var stdOutTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
@@ -1301,7 +1358,7 @@ public sealed partial class CoreManager : IDisposable
         }
         catch (OperationCanceledException)
         {
-            try { if (!proc.HasExited) proc.Kill(); } catch { }
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
             throw;
         }
     }

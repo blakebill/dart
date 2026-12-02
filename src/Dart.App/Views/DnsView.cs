@@ -52,15 +52,6 @@ public sealed partial class DnsView : Page, IShellPage
     private readonly RadioMenuFlyoutItem _typeHttpsItem = new() { GroupName = "DnsTypeGroup", Tag = "HTTPS", Text = "HTTPS" };
     private readonly RadioMenuFlyoutItem _typeHostItem = new() { GroupName = "DnsTypeGroup", Tag = "HOST", Text = "HOST" };
 
-    private readonly TextBlock _hideFakeIpLbl = new() { FontSize = 12.5, Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center };
-    private readonly CheckBox _hideFakeIpCheck = new()
-    {
-        MinWidth = 0,
-        Margin = new Thickness(4, 0, 0, 0),
-        Padding = new Thickness(6, 0, 0, 0),
-        VerticalAlignment = VerticalAlignment.Center
-    };
-
     private readonly CommandBar _cmdBar = new()
     {
         DefaultLabelPosition = CommandBarDefaultLabelPosition.Right,
@@ -70,8 +61,9 @@ public sealed partial class DnsView : Page, IShellPage
     private readonly AppBarToggleButton _pauseCmd = new() { Icon = new SymbolIcon(Symbol.Pause), AccessKey = "U" };
     private readonly AppBarButton _resetCmd = new() { Icon = new SymbolIcon(Symbol.ClearSelection), Visibility = Visibility.Collapsed, AccessKey = "C" };
     private readonly AppBarButton _clearListCmd = new() { Icon = new SymbolIcon(Symbol.Clear), AccessKey = "L" };
-    private readonly AppBarButton _flushDnsCmd = new() { Icon = new SymbolIcon(Symbol.Refresh), AccessKey = "D" };
-    private readonly AppBarButton _flushFakeIpCmd = new() { Icon = new SymbolIcon(Symbol.Delete), AccessKey = "K" };
+    private readonly AppBarButton _clearCacheCmd = new() { Icon = new SymbolIcon(Symbol.Refresh), AccessKey = "D" };
+    private readonly MenuFlyoutItem _flushDnsItem = new() { Icon = new FontIcon { Glyph = "\uE72C", FontSize = 14 } };
+    private readonly MenuFlyoutItem _flushFakeIpItem = new() { Icon = new FontIcon { Glyph = "\uE74D", FontSize = 14 } };
 
     private Grid _toolbarGrid = null!;
     private StackPanel _leftFilters = null!;
@@ -119,7 +111,10 @@ public sealed partial class DnsView : Page, IShellPage
         _lastSnap = null;
         _lastRenderSig = "";
         if (_initialized)
+        {
             _rowsRepeater.ItemsSource = null;
+            _rowFactory?.TrimPool();
+        }
     }
 
     public void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false)
@@ -170,7 +165,7 @@ public sealed partial class DnsView : Page, IShellPage
         _kpiGrid.Children.Add(_k3);
         _kpiGrid.Children.Add(_k4);
 
-        _searchBox = UiKit.CreateSearchBox(I18n.T("dns.searchPlaceholder", _ctrl.Store.GetSettings().Language), 190);
+        _searchBox = UiKit.CreateSearchBox(I18n.T("dns.searchPlaceholder", _ctrl.Store.GetSettings().Language), 245);
         _searchBox.TextChanged += async (_, _) => { if (!_suppressFilterEvents) try { await RefreshAsync(); } catch { } };
         _searchBox.QuerySubmitted += async (_, _) => { if (!_suppressFilterEvents) try { await RefreshAsync(); } catch { } };
 
@@ -178,16 +173,7 @@ public sealed partial class DnsView : Page, IShellPage
         var srcMenu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
         void OnSrcClick(object s, RoutedEventArgs e)
         {
-            if (s is RadioMenuFlyoutItem { Tag: string v })
-            {
-                _srcFilter = v;
-                if (v == "fake-ip" && _hideFakeIpCheck.IsChecked == true)
-                {
-                    _hideFakeIpCheck.IsChecked = false;
-                    _ctrl.Store.UpdateSettings(st => st.DnsHideFakeIp = false);
-                }
-                _ = RefreshAsync();
-            }
+            if (s is RadioMenuFlyoutItem { Tag: string v }) { _srcFilter = v; _ = RefreshAsync(); }
         }
         _srcAllItem.Click += OnSrcClick;
         _srcFakeIpItem.Click += OnSrcClick;
@@ -260,9 +246,9 @@ public sealed partial class DnsView : Page, IShellPage
             }
         };
 
-        _flushDnsCmd.Click += async (_, _) =>
+        _flushDnsItem.Click += async (_, _) =>
         {
-            _flushDnsCmd.IsEnabled = false;
+            _clearCacheCmd.IsEnabled = false;
             var isEn = _ctrl.Store.GetSettings().Language == "en";
             try
             {
@@ -275,12 +261,12 @@ public sealed partial class DnsView : Page, IShellPage
                 await RefreshAsync(forceLive: true);
             }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            finally { _flushDnsCmd.IsEnabled = _ctrl.Core.IsRunning; }
+            finally { _clearCacheCmd.IsEnabled = _ctrl.Core.IsRunning; }
         };
 
-        _flushFakeIpCmd.Click += async (_, _) =>
+        _flushFakeIpItem.Click += async (_, _) =>
         {
-            _flushFakeIpCmd.IsEnabled = false;
+            _clearCacheCmd.IsEnabled = false;
             var isEn = _ctrl.Store.GetSettings().Language == "en";
             try
             {
@@ -293,43 +279,25 @@ public sealed partial class DnsView : Page, IShellPage
                 await RefreshAsync(forceLive: true);
             }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            finally { _flushFakeIpCmd.IsEnabled = _ctrl.Core.IsRunning; }
+            finally { _clearCacheCmd.IsEnabled = _ctrl.Core.IsRunning; }
         };
+
+        var cacheFlyout = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+        cacheFlyout.Items.Add(_flushDnsItem);
+        cacheFlyout.Items.Add(_flushFakeIpItem);
+        _clearCacheCmd.Flyout = cacheFlyout;
 
         _cmdBar.PrimaryCommands.Add(_pauseCmd);
         _cmdBar.PrimaryCommands.Add(_resetCmd);
         _cmdBar.PrimaryCommands.Add(_clearListCmd);
-        _cmdBar.PrimaryCommands.Add(_flushDnsCmd);
-        _cmdBar.PrimaryCommands.Add(_flushFakeIpCmd);
-
-        _hideFakeIpCheck.Content = _hideFakeIpLbl;
-        _hideFakeIpCheck.IsChecked = _ctrl.Store.GetSettings().DnsHideFakeIp;
-        _hideFakeIpCheck.Click += async (_, _) =>
-        {
-            var hide = _hideFakeIpCheck.IsChecked == true;
-            _ctrl.Store.UpdateSettings(s => s.DnsHideFakeIp = hide);
-            if (hide && _srcFilter == "fake-ip")
-            {
-                _srcFilter = "";
-                _srcAllItem.IsChecked = true;
-            }
-            var lang = _ctrl.Store.GetSettings().Language;
-            ApplyStaticLabels(lang);
-            if (_lastSnap != null)
-                ApplySnapshotToUi(_lastSnap, lang == "en");
-            else
-            {
-                try { await RefreshAsync(); }
-                catch { }
-            }
-        };
+        _cmdBar.PrimaryCommands.Add(_clearCacheCmd);
 
         _leftFilters = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 8,
             VerticalAlignment = VerticalAlignment.Center,
-            Children = { _searchBox, _srcDropDown, _typeDropDown, _hideFakeIpCheck }
+            Children = { _searchBox, _srcDropDown, _typeDropDown }
         };
 
         _toolbarGrid = new Grid { ColumnSpacing = 8, RowSpacing = 8 };
@@ -382,8 +350,9 @@ public sealed partial class DnsView : Page, IShellPage
 
     private void ApplyResponsiveLayout(double width, bool force)
     {
-        var kpiCompact = width < 700;
-        var toolbarCompact = width < 920;
+        var kpiCompact = width < 620;
+        var toolbarCompact = width < 680;
+        _searchBox.Width = width < 680 ? 220 : (width < 920 ? 245 : 290);
         if (!force && kpiCompact == _isCompactKpi && toolbarCompact == _isCompactToolbar) return;
 
         if (force || kpiCompact != _isCompactKpi)
@@ -471,22 +440,15 @@ public sealed partial class DnsView : Page, IShellPage
         _typeDropLabel.Text = string.IsNullOrEmpty(_typeFilter) ? _typeAllItem.Text : _typeFilter;
         AutomationProperties.SetName(_typeDropDown, isEn ? "DNS record type filter" : "DNS 记录类型筛选");
 
-        _hideFakeIpLbl.Text = isEn ? "Hide Fake-IP" : "隐藏 Fake-IP";
-        _hideFakeIpLbl.Foreground = UiKit.PrimaryTextBrush();
-        AutomationProperties.SetName(_hideFakeIpCheck, _hideFakeIpLbl.Text);
-        ToolTipService.SetToolTip(_hideFakeIpCheck, isEn
-            ? "Hide Fake-IP entries and show only real DNS resolutions"
-            : "隐藏 Fake-IP 与拦截项，仅显示真实上游与缓存解析");
-
         _pauseCmd.Label = _pauseCmd.IsChecked == true ? (isEn ? "Paused" : "已暂停") : (isEn ? "Pause" : "暂停");
         _resetCmd.Label = I18n.T("dns.reset", lang);
         _clearListCmd.Label = I18n.T("dns.clearList", lang);
-        _flushDnsCmd.Label = I18n.T("dns.flushDns", lang);
-        _flushFakeIpCmd.Label = I18n.T("dns.flushFakeIp", lang);
+        _clearCacheCmd.Label = I18n.T("dns.clearCache", lang);
+        _flushDnsItem.Text = I18n.T("dns.flushDns", lang);
+        _flushFakeIpItem.Text = I18n.T("dns.flushFakeIp", lang);
         ToolTipService.SetToolTip(_pauseCmd, isEn ? "Pause / resume live refresh" : "暂停 / 恢复实时刷新");
         ToolTipService.SetToolTip(_clearListCmd, isEn ? "Clear displayed DNS query history" : "清空当前显示的 DNS 查询记录");
-        ToolTipService.SetToolTip(_flushDnsCmd, isEn ? "Clear cached real DNS answers in core memory" : "清除内核内存中的真实 DNS 解析缓存");
-        ToolTipService.SetToolTip(_flushFakeIpCmd, isEn ? "Clear 198.18.x.x Fake-IP domain mapping pool" : "清空 198.18.x.x Fake-IP 域名映射池");
+        ToolTipService.SetToolTip(_clearCacheCmd, isEn ? "Flush DNS cache or Fake-IP mapping pool" : "刷新 DNS 缓存或清空 Fake-IP 映射池");
     }
 
     public void SetPollingActive(bool active)
@@ -505,6 +467,7 @@ public sealed partial class DnsView : Page, IShellPage
             _lastSnap = null;
             _lastRenderSig = "";
             _rowsRepeater.ItemsSource = null;
+            _rowFactory?.TrimPool();
         }
     }
 
@@ -514,8 +477,7 @@ public sealed partial class DnsView : Page, IShellPage
         _kpiCacheVal.Text = "0";
         _kpiFakeIpVal.Text = "0";
         _kpiTotalVal.Text = "0";
-        _flushDnsCmd.IsEnabled = false;
-        _flushFakeIpCmd.IsEnabled = false;
+        _clearCacheCmd.IsEnabled = false;
         _clearListCmd.IsEnabled = false;
         _currentFiltered = [];
         _lastSnap = null;
@@ -535,8 +497,7 @@ public sealed partial class DnsView : Page, IShellPage
 
     private void ApplySnapshotToUi(DnsRecordsSnapshot snap, bool isEn)
     {
-        _flushDnsCmd.IsEnabled = true;
-        _flushFakeIpCmd.IsEnabled = true;
+        _clearCacheCmd.IsEnabled = true;
         _clearListCmd.IsEnabled = snap.Supported;
 
         if (!snap.Supported)
@@ -551,8 +512,8 @@ public sealed partial class DnsView : Page, IShellPage
             _emptyHost.Child = UiKit.MakePanel(new TextBlock
             {
                 Text = isEn
-                    ? "The active core (Mihomo) does not expose live DNS query history, but you can still use the Flush DNS / Flush Fake-IP buttons above. Switch to Fletch Core for full real-time DNS records."
-                    : "当前运行的 Mihomo 内核不支持导出实时 DNS 查询记录，但仍可使用上方「刷新 DNS 缓存」与「清空 Fake-IP」按钮；切换至 Fletch 专属内核可查看完整实时 DNS 记录。",
+                    ? "The active core (Mihomo) does not expose live DNS query history, but you can still use the Clear Cache menu above. Switch to Fletch Core for full real-time DNS records."
+                    : "当前运行的 Mihomo 内核不支持导出实时 DNS 查询记录，但仍可使用上方「清理缓存」菜单；切换至 Fletch 专属内核可查看完整实时 DNS 记录。",
                 Foreground = UiKit.SubtleTextBrush(),
                 FontSize = 12.5,
                 TextWrapping = TextWrapping.Wrap
@@ -562,16 +523,15 @@ public sealed partial class DnsView : Page, IShellPage
         }
 
         var q = _searchBox.Text.Trim();
-        var hideFakeIp = _hideFakeIpCheck.IsChecked == true;
         var topId = snap.Records.Count > 0 ? snap.Records[0].Id : 0;
-        var sig = $"{isEn}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}|{q}|{_srcFilter}|{_typeFilter}|{hideFakeIp}|{snap.Records.Count}|{topId}|{snap.CacheCount}|{snap.FakeIpCount}|{snap.TotalQueries}|{snap.CacheHits}";
+        var sig = $"{isEn}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}|{q}|{_srcFilter}|{_typeFilter}|{snap.Records.Count}|{topId}|{snap.CacheCount}|{snap.FakeIpCount}|{snap.TotalQueries}|{snap.CacheHits}";
         if (sig == _lastRenderSig)
             return;
         _lastRenderSig = sig;
         _lastSnap = snap;
 
         var hasFilter = !string.IsNullOrEmpty(q) || !string.IsNullOrEmpty(_srcFilter) || !string.IsNullOrEmpty(_typeFilter);
-        _currentFiltered = snap.Records.Where(r => DnsRecordItem.MatchesFilter(r, q, _srcFilter, _typeFilter, hideFakeIp)).ToList();
+        _currentFiltered = snap.Records.Where(r => DnsRecordItem.MatchesFilter(r, q, _srcFilter, _typeFilter)).ToList();
         _resetCmd.Visibility = hasFilter ? Visibility.Visible : Visibility.Collapsed;
 
         _kpiRecordsVal.Text = $"{_currentFiltered.Count} / {snap.Records.Count}";
@@ -594,9 +554,7 @@ public sealed partial class DnsView : Page, IShellPage
             {
                 Text = snap.Records.Count == 0
                     ? (isEn ? "No DNS queries recorded yet." : "暂无 DNS 解析记录，访问网页后将自动显示。")
-                    : (hideFakeIp && !hasFilter
-                        ? (isEn ? "Fake-IP entries are hidden; no real upstream DNS queries recorded yet." : "已隐藏 Fake-IP 记录，当前暂无真实上游解析记录。")
-                        : (isEn ? "No DNS records match the current filter." : "未找到匹配当前筛选条件的 DNS 记录。")),
+                    : (isEn ? "No DNS records match the current filter." : "未找到匹配当前筛选条件的 DNS 记录。"),
                 Foreground = UiKit.SubtleTextBrush(),
                 FontSize = 12.5
             });
@@ -675,10 +633,12 @@ public sealed partial class DnsView : Page, IShellPage
             if (args.Element is DnsRowControl row)
             {
                 row.Clear();
-                if (_pool.Count < 40)
+                if (_pool.Count < 16)
                     _pool.Push(row);
             }
         }
+
+        public void TrimPool() => _pool.Clear();
     }
 
     private sealed partial class DnsRowControl : UserControl
@@ -693,6 +653,8 @@ public sealed partial class DnsView : Page, IShellPage
 
         private string _boundDomain = "";
         private string _boundCopyText = "";
+        private string _lastSrcBadgeKey = "";
+        private string _lastTypeBadgeKey = "";
 
         public DnsRowControl(Action<string> onFilterDomain, Action<string> onCopyRecord)
         {
@@ -754,7 +716,12 @@ public sealed partial class DnsView : Page, IShellPage
                 "error" => ("ERROR", "fail"),
                 _ => ("DNS", "accent")
             };
-            _srcBadgeHost.Child = UiKit.MakeBadge(srcLabel, srcTone);
+            var nextSrcKey = $"{srcLabel}|{srcTone}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
+            if (!string.Equals(_lastSrcBadgeKey, nextSrcKey, StringComparison.Ordinal))
+            {
+                _lastSrcBadgeKey = nextSrcKey;
+                _srcBadgeHost.Child = UiKit.MakeBadge(srcLabel, srcTone);
+            }
 
             var qt = string.IsNullOrWhiteSpace(item.Qtype) ? "A" : item.Qtype.ToUpperInvariant();
             var qtTone = qt switch
@@ -764,7 +731,12 @@ public sealed partial class DnsView : Page, IShellPage
                 "HOST" => "neutral",
                 _ => "indigo"
             };
-            _typeBadgeHost.Child = UiKit.MakeBadge(qt, qtTone);
+            var nextTypeKey = $"{qt}|{qtTone}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
+            if (!string.Equals(_lastTypeBadgeKey, nextTypeKey, StringComparison.Ordinal))
+            {
+                _lastTypeBadgeKey = nextTypeKey;
+                _typeBadgeHost.Child = UiKit.MakeBadge(qt, qtTone);
+            }
 
             _domainBtn.Content = item.Domain;
 
@@ -788,6 +760,8 @@ public sealed partial class DnsView : Page, IShellPage
         {
             _boundDomain = "";
             _boundCopyText = "";
+            _lastSrcBadgeKey = "";
+            _lastTypeBadgeKey = "";
         }
 
         private static string FormatLocalTime(string iso)

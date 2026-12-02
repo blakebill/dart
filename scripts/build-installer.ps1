@@ -9,6 +9,7 @@ param(
     [string]$FletchVersion = "",
     [string]$ExpectedFletchVersion = "",
     [switch]$IncludeMihomo,
+    [switch]$NoBundleCore,
     [switch]$PortableOnly,
     [switch]$SkipDeltaDownload,
     [string]$PreviousReleaseRepo = "https://github.com/blakebill/dart",
@@ -128,12 +129,15 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     throw "Unable to resolve application version."
 }
 
-$bundleModeLabel = if ($IncludeMihomo) { "Fletch + Mihomo" } else { "Fletch slim (Mihomo on-demand)" }
+$bundleModeLabel = if ($NoBundleCore) { "No bundled cores (online on-demand)" } elseif ($IncludeMihomo) { "Fletch + Mihomo" } else { "Fletch slim (Mihomo on-demand)" }
 Write-Host "=== Building Dart Network Control v$Version [$bundleModeLabel] ===" -ForegroundColor Cyan
 
-# [1/6] Synchronize bundled core binaries (GitHub Release first; -BuildFletch overrides with local Cargo build; -SkipFetchCore reuses local bin/)
+# [1/6] Synchronize bundled core binaries (GitHub Release first; -BuildFletch overrides with local Cargo build; -SkipFetchCore reuses local bin/; -NoBundleCore skips bundling cores)
 $fletchSourceLabel = ""
 
+if ($NoBundleCore) {
+    Write-Host "[1/6] Skipping bundled core synchronization (-NoBundleCore); cores will be downloaded on-demand in Dart..." -ForegroundColor DarkGray
+} else {
 if ($BuildFletch) {
     $resolvedFletchSrc = Resolve-LocalFletchSourceDir -ExplicitDir $FletchSourceDir
     $cargoCmd = Get-Command "cargo" -ErrorAction SilentlyContinue
@@ -311,6 +315,7 @@ if ($BuildFletch) {
     $manifestVer = if ($localGitRev) { "$parsedFletchVer-local+$localGitRev" } else { "$parsedFletchVer-local" }
     Update-BinManifestFletchEntry -FletchVersionStr $manifestVer -FletchSha256 $fletchSha256 -SourceLabel "local-cargo-build"
 }
+}
 
 if (-not $SkipTests) {
     Write-Host "[2/6] Running unit tests..." -ForegroundColor Yellow
@@ -363,10 +368,15 @@ function New-ZipArchive {
 $portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64-nocore.zip"
 New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableNoCoreZip
 
-# 4b. Bundle bin/ (default: Fletch core + pre-compiled fletch.fgd only; pass -IncludeMihomo to also bundle Mihomo + .dat/.mmdb)
-if (Test-Path $BinDir) {
+# 4b. Bundle bin/ (default: Fletch core + pre-compiled fletch.fgd only; pass -IncludeMihomo to also bundle Mihomo + .dat/.mmdb; pass -NoBundleCore to omit all bundled cores)
+if ((-not $NoBundleCore) -and (Test-Path $BinDir)) {
     $destBin = Join-Path $PublishDir "bin"
     New-Item -ItemType Directory -Force -Path $destBin | Out-Null
+
+    $manifestSrc = Join-Path $BinDir "manifest.json"
+    if (Test-Path $manifestSrc) {
+        Copy-Item -Path $manifestSrc -Destination (Join-Path $destBin "manifest.json") -Force
+    }
 
     if ((Test-Path $FletchExe) -or (Test-Path $FletchFgd)) {
         $destFletch = Join-Path $destBin "fletch"
@@ -383,11 +393,6 @@ if (Test-Path $BinDir) {
         $destMihomo = Join-Path $destBin "mihomo"
         New-Item -ItemType Directory -Force -Path $destMihomo | Out-Null
 
-        $manifestSrc = Join-Path $BinDir "manifest.json"
-        if (Test-Path $manifestSrc) {
-            Copy-Item -Path $manifestSrc -Destination (Join-Path $destBin "manifest.json") -Force
-        }
-
         $srcMihomoDir = Join-Path $BinDir "mihomo"
         if (Test-Path $srcMihomoDir) {
             foreach ($allowedName in @("mihomo.exe", "geoip.dat", "geosite.dat", "country.mmdb", "ASN.mmdb", "geodata-meta.json")) {
@@ -400,9 +405,11 @@ if (Test-Path $BinDir) {
     }
 }
 
-# 4c. Full portable archive with bundled core
-$portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64.zip"
-New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableZip
+# 4c. Full portable archive (with bundled core unless -NoBundleCore was specified)
+if (-not $NoBundleCore) {
+    $portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64.zip"
+    New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableZip
+}
 
 if (-not $PortableOnly) {
     Write-Host "[5/6] Building Velopack installer and delta packages..." -ForegroundColor Yellow

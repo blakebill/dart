@@ -4,7 +4,7 @@ public static class AppConstants
 {
     public const string AppName = "Dart Network Control";
     public const string ShortName = "Dart";
-    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "1.2.0";
+    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "2.3.0";
 
     internal static string? NormalizeVersionString(string? raw)
     {
@@ -28,6 +28,7 @@ public static class AppConstants
         return s;
     }
     public const string GitHubRepo = "blakebill/dart";
+    public const string FletchCoreRepo = "blakebill/fletch";
     public const string CustomMihomoRepo = "blakebill/mihomo";
     public const string OfficialMihomoRepo = "MetaCubeX/mihomo";
     public const string CoreTypeMihomo = "mihomo";

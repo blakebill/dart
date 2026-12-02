@@ -125,24 +125,60 @@ public static partial class AppDialogs
 
         var downloadingCore = false;
         var switchingCore = false;
+        var fletchCheckSeq = 0;
 
-        void ApplyCoreModeUi(string coreType, string? version, string? binPath, bool kSmart, CoreRuntimeStatus? liveStatus = null, bool pendingMihomoInstall = false)
+        async Task CheckFletchUpdateBannerAsync(string? currentVer)
+        {
+            var seq = ++fletchCheckSeq;
+            try
+            {
+                var proxyPort = ctrl.Core.IsRunning ? ctrl.Store.GetSettings().MixedPort : 0;
+                var info = await ctrl.Updates.CheckFletchCoreUpdateAsync(currentVer, proxyPort, cts.Token);
+                if (closed || downloadingCore || switchingCore ||
+                    viewedCore != AppConstants.CoreTypeFletch || seq != fletchCheckSeq)
+                {
+                    return;
+                }
+                if (info.HasUpdate && !string.IsNullOrWhiteSpace(info.LatestVersion))
+                {
+                    var curLabel = string.IsNullOrWhiteSpace(currentVer)
+                        ? (isEn ? "unknown" : "未知")
+                        : $"v{currentVer}";
+                    msg.Text = isEn
+                        ? $"New Fletch Core v{info.LatestVersion} is available (current {curLabel}). Click below to update the core independently without upgrading Dart."
+                        : $"发现 Fletch 新版本 v{info.LatestVersion}（当前 {curLabel}），点击下方按钮即可独立更新内核（无需升级主程序）。";
+                }
+                else if (!string.IsNullOrWhiteSpace(currentVer))
+                {
+                    msg.Text = isEn
+                        ? $"Fletch Core v{currentVer} is up to date. Core updates are independent from Dart app releases."
+                        : $"当前 Fletch 内核（v{currentVer}）已是最新版本；内核支持独立在线更新，无需升级主程序。";
+                }
+            }
+            catch { }
+        }
+
+        void ApplyCoreModeUi(string coreType, string? version, string? binPath, bool kSmart, CoreRuntimeStatus? liveStatus = null, bool pendingCoreInstall = false, bool triggerFletchUpdateCheck = false)
         {
             var isFletch = coreType == AppConstants.CoreTypeFletch;
             srcCombo.Visibility = isFletch ? Visibility.Collapsed : Visibility.Visible;
             geoAccelRow.Visibility = isFletch ? Visibility.Visible : Visibility.Collapsed;
-            dlg.PrimaryButtonText = pendingMihomoInstall
-                ? (isEn ? "Download & Switch to Mihomo" : "下载并切换至 Mihomo")
-                : (isEn ? "Download / Update Mihomo" : "下载 / 更新 Mihomo");
-            dlg.IsPrimaryButtonEnabled = !isFletch && !downloadingCore && !switchingCore;
+            dlg.PrimaryButtonText = isFletch
+                ? (pendingCoreInstall
+                    ? (isEn ? "Download & Switch to Fletch" : "下载并切换至 Fletch")
+                    : (isEn ? "Download / Update Fletch" : "下载 / 更新 Fletch"))
+                : (pendingCoreInstall
+                    ? (isEn ? "Download & Switch to Mihomo" : "下载并切换至 Mihomo")
+                    : (isEn ? "Download / Update Mihomo" : "下载 / 更新 Mihomo"));
+            dlg.IsPrimaryButtonEnabled = !downloadingCore && !switchingCore;
             var labelPrefix = isFletch ? "Fletch " : "Mihomo ";
             var fallbackDir = isFletch ? ctrl.Core.FletchDirectory : ctrl.Core.CoreDataDirectory;
             pathText.Text = $"{(version != null ? labelPrefix + "v" + version : (isEn ? "Not installed" : "未安装"))}\n{binPath ?? fallbackDir}";
             smartBadgeHost.Child = UiKit.MakeBadge(
-                pendingMihomoInstall
+                pendingCoreInstall
                     ? (isEn ? "Not installed" : "尚未安装")
                     : (kSmart ? (isEn ? "Supported" : "支持") : (isEn ? "App-managed" : "客户端接管")),
-                pendingMihomoInstall ? "neutral" : (kSmart ? "pass" : "neutral"));
+                pendingCoreInstall ? "neutral" : (kSmart ? "pass" : "neutral"));
             if (isFletch)
             {
                 if (liveStatus is { Running: true, GeodataBackend: "fgd-mmap" })
@@ -166,30 +202,36 @@ public static partial class AppDialogs
                     geoAccelBadgeHost.Child = UiKit.MakeBadge(isEn ? "fletch.fgd not generated" : "尚未生成 fletch.fgd", "neutral");
                 }
             }
-            if (pendingMihomoInstall)
+            if (pendingCoreInstall)
             {
-                msg.Text = isEn
-                    ? "Mihomo is not bundled by default to keep the installer slim. Choose a download source and click the button below to download Mihomo (and required GeoData if missing) and switch automatically."
-                    : "为精简安装包体积，默认未预装 Mihomo 内核。选择下载来源后点击下方按钮，将自动下载 Mihomo（如缺少规则库将同步拉取）并切换生效。";
+                msg.Text = isFletch
+                    ? (isEn
+                        ? "Fletch Core is not installed yet. Click below to download the latest Fletch Core (and fast rule index if missing) and switch automatically."
+                        : "尚未安装 Fletch 内核。点击下方按钮将自动从发布源下载最新 Fletch 内核（如缺少规则索引将同步拉取）并切换生效。")
+                    : (isEn
+                        ? "Mihomo is not bundled by default to keep the installer slim. Choose a download source and click the button below to download Mihomo (and required GeoData if missing) and switch automatically."
+                        : "为精简安装包体积，默认未预装 Mihomo 内核。选择下载来源后点击下方按钮，将自动下载 Mihomo（如缺少规则库将同步拉取）并切换生效。");
             }
             else if (isFletch && (string.IsNullOrEmpty(msg.Text) || msg.Text.Contains("Mihomo", StringComparison.Ordinal)))
             {
                 msg.Text = isEn
-                    ? "Fletch Core is bundled with Dart and includes a built-in mmap fast rule index."
-                    : "Fletch 专属内核由应用内置并随版本更新，已集成 mmap 快速规则索引。";
+                    ? "Fletch Core supports independent online updates without upgrading Dart, with built-in mmap fast rule indexing."
+                    : "Fletch 内核支持独立在线更新（无需升级主程序），已集成 mmap 快速规则索引。";
             }
             else if (!isFletch && msg.Text.Contains("Fletch", StringComparison.Ordinal))
             {
                 msg.Text = "";
             }
+
+            if (isFletch && !pendingCoreInstall && triggerFletchUpdateCheck)
+                _ = CheckFletchUpdateBannerAsync(version);
         }
 
-        var initialPendingMihomo = viewedCore == AppConstants.CoreTypeMihomo &&
-            ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null;
-        if (initialPendingMihomo)
-            ApplyCoreModeUi(AppConstants.CoreTypeMihomo, null, null, false, null, pendingMihomoInstall: true);
+        var initialPendingCore = ctrl.Core.ResolveBinaryPathForCore(viewedCore) == null;
+        if (initialPendingCore)
+            ApplyCoreModeUi(viewedCore, null, null, false, null, pendingCoreInstall: true);
         else
-            ApplyCoreModeUi(activeCore, verStr, status.CoreBinaryPath, status.KernelSmart, status);
+            ApplyCoreModeUi(activeCore, verStr, status.CoreBinaryPath, status.KernelSmart, status, triggerFletchUpdateCheck: activeCore == AppConstants.CoreTypeFletch);
 
         coreCombo.SelectionChanged += async (_, _) =>
         {
@@ -198,9 +240,9 @@ public static partial class AppDialogs
             viewedCore = selected;
             var prev = AppConstants.NormalizeCoreType(ctrl.Store.GetSettings().CoreType);
 
-            if (selected == AppConstants.CoreTypeMihomo && ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null)
+            if (ctrl.Core.ResolveBinaryPathForCore(selected) == null)
             {
-                ApplyCoreModeUi(AppConstants.CoreTypeMihomo, null, null, false, null, pendingMihomoInstall: true);
+                ApplyCoreModeUi(selected, null, null, false, null, pendingCoreInstall: true);
                 return;
             }
 
@@ -209,7 +251,7 @@ public static partial class AppDialogs
                 var curStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
                 var curVer = curStatus.CoreVersion ?? await ctrl.Core.GetCoreVersionAsync(cts.Token);
                 if (!closed)
-                    ApplyCoreModeUi(selected, curVer, curStatus.CoreBinaryPath, curStatus.KernelSmart, curStatus);
+                    ApplyCoreModeUi(selected, curVer, curStatus.CoreBinaryPath, curStatus.KernelSmart, curStatus, triggerFletchUpdateCheck: selected == AppConstants.CoreTypeFletch);
                 return;
             }
 
@@ -230,7 +272,7 @@ public static partial class AppDialogs
                     msg.Text = isEn
                         ? $"Switched to {(selected == AppConstants.CoreTypeFletch ? "Fletch Core" : "Mihomo Core")}."
                         : $"已切换至 {(selected == AppConstants.CoreTypeFletch ? "Fletch 专属内核" : "Mihomo 内核")}。";
-                    ApplyCoreModeUi(selected, nextVer, nextStatus.CoreBinaryPath, nextStatus.KernelSmart, nextStatus);
+                    ApplyCoreModeUi(selected, nextVer, nextStatus.CoreBinaryPath, nextStatus.KernelSmart, nextStatus, triggerFletchUpdateCheck: selected == AppConstants.CoreTypeFletch);
                 }
             }
             catch (OperationCanceledException) { }
@@ -251,7 +293,7 @@ public static partial class AppDialogs
                 {
                     coreCombo.IsEnabled = true;
                     dlg.IsSecondaryButtonEnabled = true;
-                    dlg.IsPrimaryButtonEnabled = viewedCore != AppConstants.CoreTypeFletch && !downloadingCore;
+                    dlg.IsPrimaryButtonEnabled = !downloadingCore;
                 }
             }
         };
@@ -260,55 +302,93 @@ public static partial class AppDialogs
         {
             e.Cancel = true;
             if (downloadingCore || switchingCore || closed) return;
-            if (viewedCore == AppConstants.CoreTypeFletch)
-                return;
             downloadingCore = true;
+            fletchCheckSeq++;
             coreCombo.IsEnabled = false;
             dlg.IsPrimaryButtonEnabled = false;
             dlg.IsSecondaryButtonEnabled = false;
-            var src = (srcCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "custom";
-            ctrl.Store.UpdateSettings(s => s.CoreSource = src);
             progress.Visibility = Visibility.Visible;
             progress.Value = 0;
-            var needInstallAndSwitch =
-                AppConstants.NormalizeCoreType(ctrl.Store.GetSettings().CoreType) != AppConstants.CoreTypeMihomo ||
-                ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null;
             msg.Text = isEn ? "Downloading and verifying SHA-256..." : "正在下载并校验 SHA-256...";
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             activeOp = tcs.Task;
             try
             {
-                string ver;
-                if (needInstallAndSwitch)
+                if (viewedCore == AppConstants.CoreTypeFletch)
                 {
-                    ver = await ctrl.InstallAndSwitchToMihomoAsync(
-                        src,
-                        new Progress<(double Progress, string Stage)>(u =>
-                        {
-                            if (!closed)
+                    var needInstallAndSwitch =
+                        AppConstants.NormalizeCoreType(ctrl.Store.GetSettings().CoreType) != AppConstants.CoreTypeFletch ||
+                        ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeFletch) == null;
+                    string ver;
+                    if (needInstallAndSwitch)
+                    {
+                        ver = await ctrl.InstallAndSwitchToFletchAsync(
+                            new Progress<(double Progress, string Stage)>(u =>
                             {
-                                progress.Value = Math.Clamp(u.Progress * 100, 0, 100);
-                                msg.Text = u.Stage;
-                            }
-                        }),
-                        cts.Token);
+                                if (!closed)
+                                {
+                                    progress.Value = Math.Clamp(u.Progress * 100, 0, 100);
+                                    msg.Text = u.Stage;
+                                }
+                            }),
+                            cts.Token);
+                    }
+                    else
+                    {
+                        ver = await ctrl.UpdateFletchCoreSafelyAsync(
+                            new Progress<double>(p => { if (!closed) progress.Value = Math.Clamp(p * 100, 0, 100); }),
+                            cts.Token);
+                    }
+
+                    if (!closed)
+                    {
+                        var nextStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
+                        var (kSmart, _) = ctrl.Core.GetCachedKernelSmart();
+                        msg.Text = needInstallAndSwitch
+                            ? (isEn ? $"Downloaded and switched to Fletch v{ver}." : $"已下载并切换至 Fletch v{ver}。")
+                            : (isEn ? $"Updated Fletch Core to v{ver}." : $"已更新至 Fletch v{ver}。");
+                        ApplyCoreModeUi(AppConstants.CoreTypeFletch, ver, ctrl.Core.ResolveBinaryPath(bypassCache: true), nextStatus.KernelSmart || kSmart, nextStatus);
+                    }
                 }
                 else
                 {
-                    ver = await ctrl.UpdateCoreSafelyAsync(
-                        src,
-                        new Progress<double>(p => { if (!closed) progress.Value = p * 100; }),
-                        cts.Token);
-                }
+                    var src = (srcCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "custom";
+                    ctrl.Store.UpdateSettings(s => s.CoreSource = src);
+                    var needInstallAndSwitch =
+                        AppConstants.NormalizeCoreType(ctrl.Store.GetSettings().CoreType) != AppConstants.CoreTypeMihomo ||
+                        ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null;
+                    string ver;
+                    if (needInstallAndSwitch)
+                    {
+                        ver = await ctrl.InstallAndSwitchToMihomoAsync(
+                            src,
+                            new Progress<(double Progress, string Stage)>(u =>
+                            {
+                                if (!closed)
+                                {
+                                    progress.Value = Math.Clamp(u.Progress * 100, 0, 100);
+                                    msg.Text = u.Stage;
+                                }
+                            }),
+                            cts.Token);
+                    }
+                    else
+                    {
+                        ver = await ctrl.UpdateCoreSafelyAsync(
+                            src,
+                            new Progress<double>(p => { if (!closed) progress.Value = Math.Clamp(p * 100, 0, 100); }),
+                            cts.Token);
+                    }
 
-                if (!closed)
-                {
-                    var nextStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
-                    var (kSmart, _) = ctrl.Core.GetCachedKernelSmart();
-                    msg.Text = needInstallAndSwitch
-                        ? (isEn ? $"Downloaded and switched to Mihomo v{ver}." : $"已下载并切换至 Mihomo v{ver}。")
-                        : (isEn ? $"Updated Mihomo to v{ver}." : $"已更新至 Mihomo v{ver}。");
-                    ApplyCoreModeUi(AppConstants.CoreTypeMihomo, ver, ctrl.Core.ResolveBinaryPath(bypassCache: true), nextStatus.KernelSmart || kSmart, nextStatus);
+                    if (!closed)
+                    {
+                        var nextStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
+                        var (kSmart, _) = ctrl.Core.GetCachedKernelSmart();
+                        msg.Text = needInstallAndSwitch
+                            ? (isEn ? $"Downloaded and switched to Mihomo v{ver}." : $"已下载并切换至 Mihomo v{ver}。")
+                            : (isEn ? $"Updated Mihomo to v{ver}." : $"已更新至 Mihomo v{ver}。");
+                        ApplyCoreModeUi(AppConstants.CoreTypeMihomo, ver, ctrl.Core.ResolveBinaryPath(bypassCache: true), nextStatus.KernelSmart || kSmart, nextStatus);
+                    }
                 }
                 ctrl.RaiseStateChanged();
             }
@@ -325,7 +405,7 @@ public static partial class AppDialogs
                 {
                     progress.Visibility = Visibility.Collapsed;
                     coreCombo.IsEnabled = true;
-                    dlg.IsPrimaryButtonEnabled = viewedCore != AppConstants.CoreTypeFletch;
+                    dlg.IsPrimaryButtonEnabled = !switchingCore;
                     dlg.IsSecondaryButtonEnabled = true;
                 }
             }

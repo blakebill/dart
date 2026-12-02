@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -263,12 +264,13 @@ public static partial class CoreConfigBuilder
             throw new InvalidOperationException("No supported proxy nodes or proxy-providers are available in the active profile.");
         }
 
-        var smartProxyNames = NodeRegionDetector.FilterSmartRegionMembers(
-            nodeEntries.Select(e => e.Node).ToList(),
-            proxyNames,
-            s.SmartRegions);
         var routableProxyNames = FilterNonInfoProxyNames(proxyNames);
-        var routableSmartProxyNames = FilterNonInfoProxyNames(smartProxyNames);
+        var routableNameSet = routableProxyNames.ToHashSet(StringComparer.Ordinal);
+        var routableNodes = nodeEntries.Where(e => routableNameSet.Contains(e.Name)).Select(e => e.Node).ToList();
+        var routableSmartProxyNames = NodeRegionDetector.FilterSmartRegionMembers(
+            routableNodes,
+            routableProxyNames,
+            s.SmartRegions);
         var customFallbackNames = ResolveCustomFallbackMembers(
             profile.FallbackNodes,
             nodeEntries.Select(e => (e.Node, e.Name)).ToList());
@@ -293,7 +295,7 @@ public static partial class CoreConfigBuilder
 
         var ruleProviders = s.UseBuiltinRules
             ? new Dictionary<string, RuleProviderDef>(StringComparer.Ordinal)
-            : NormalizeRuleProviders(profile.ClashRuleProviders);
+            : NormalizeRuleProviders(profile.ClashRuleProviders, effectiveOverrides, availableTargets);
         var availableRuleProviders = ruleProviders.Keys.ToHashSet(StringComparer.Ordinal);
 
         var latencyUrl = string.IsNullOrWhiteSpace(s.TestUrl) ? AppConstants.DefaultTestUrl : s.TestUrl.Trim();
@@ -384,15 +386,36 @@ public static partial class CoreConfigBuilder
             options.HasGeoData,
             profileDns,
             profileHosts,
+            nodeEntries.Select(e => e.Node).ToList(),
             effectiveOverrides,
             availableRuleProviders,
             availableTargets));
         if (s.EnableTun)
             root.Add("tun", BuildTunMapping(tunInet4, effectiveIpv6, s.TunStrictRoute, s.TunStack, s.TunMtu));
 
+        string? outboundIpVersion = null;
+        if (string.Equals(s.DnsStrategy, "ipv4_only", StringComparison.OrdinalIgnoreCase))
+        {
+            outboundIpVersion = "ipv4";
+        }
+        else if (effectiveIpv6)
+        {
+            outboundIpVersion = s.DnsStrategy.ToLowerInvariant() switch
+            {
+                "prefer_ipv6" => "ipv6-prefer",
+                "ipv6_only" => "ipv6",
+                "prefer_ipv4" => "ipv4-prefer",
+                _ => null
+            };
+        }
+
         var proxiesSeq = new YamlSequenceNode();
         foreach (var entry in nodeEntries)
+        {
+            if (!string.IsNullOrEmpty(outboundIpVersion) && !HasMappingKey(entry.ProxyMap, "ip-version"))
+                AddScalar(entry.ProxyMap, "ip-version", outboundIpVersion);
             proxiesSeq.Add(entry.ProxyMap);
+        }
         root.Add("proxies", proxiesSeq);
 
         if (proxyProviders.Count > 0)
@@ -414,7 +437,8 @@ public static partial class CoreConfigBuilder
             latencyUrl,
             s.SmartMode,
             options.KernelSmart,
-            options.KernelSmartMode);
+            options.KernelSmartMode,
+            isFletch: effectiveCore == AppConstants.CoreTypeFletch);
         root.Add("proxy-groups", groupsSeq);
 
         if (ruleProviders.Count > 0)
@@ -427,6 +451,9 @@ public static partial class CoreConfigBuilder
                 AddScalar(item, "behavior", rp.Behavior);
                 AddScalar(item, "url", rp.Url);
                 AddScalar(item, "format", rp.Format);
+                if (!string.IsNullOrEmpty(rp.Path)) AddScalar(item, "path", rp.Path);
+                if (rp.Interval is > 0) AddScalar(item, "interval", rp.Interval.Value);
+                if (!string.IsNullOrEmpty(rp.Proxy)) AddScalar(item, "proxy", rp.Proxy);
                 rpMap.Add(QuoteIfNeeded(name), item);
             }
             root.Add("rule-providers", rpMap);
@@ -627,6 +654,34 @@ public static partial class CoreConfigBuilder
         return map;
     }
 
+    private static readonly HashSet<string> WellKnownDomesticDnsHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "223.5.5.5", "223.6.6.6",
+        "119.29.29.29", "119.28.28.28",
+        "114.114.114.114", "114.114.115.115",
+        "180.76.76.76", "1.2.4.8",
+        "2400:3200::1", "2400:3200:baba::1", "2402:4e00::",
+        "dns.alidns.com", "doh.pub", "sm2.doh.pub", "dot.pub"
+    };
+
+    private static readonly HashSet<string> WellKnownPublicDnsHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "223.5.5.5", "223.6.6.6",
+        "119.29.29.29", "119.28.28.28",
+        "114.114.114.114", "114.114.115.115",
+        "180.76.76.76", "1.2.4.8",
+        "1.1.1.1", "1.0.0.1",
+        "8.8.8.8", "8.8.4.4",
+        "9.9.9.9", "149.112.112.112",
+        "208.67.222.222", "208.67.220.220",
+        "2606:4700:4700::1111", "2606:4700:4700::1001",
+        "2001:4860:4860::8888", "2001:4860:4860::8844",
+        "2400:3200::1", "2400:3200:baba::1", "2402:4e00::",
+        "dns.alidns.com", "doh.pub", "sm2.doh.pub", "dot.pub",
+        "cloudflare-dns.com", "one.one.one.one",
+        "dns.google", "dns.quad9.net", "doh.opendns.com"
+    };
+
     private static YamlMappingNode BuildDnsMapping(
         AppSettings s,
         bool effectiveIpv6,
@@ -634,6 +689,7 @@ public static partial class CoreConfigBuilder
         bool hasGeoData,
         ProfileDnsConfig? profileDns,
         IReadOnlyDictionary<string, List<string>>? profileHosts,
+        IReadOnlyList<ProxyNode> activeNodes,
         Dictionary<string, string> effectiveOverrides,
         HashSet<string> availableRuleProviders,
         HashSet<string> availableTargets)
@@ -653,31 +709,34 @@ public static partial class CoreConfigBuilder
         var domesticDirectTagged = fastDomestic.Select(static r => WithDetourIfUnset(r, "DIRECT")).ToList();
         var systemAndDomestic = BuildDistinctList(["system", "223.5.5.5", "119.29.29.29"]);
         var systemAndDomesticTagged = BuildDistinctList(["system", "223.5.5.5#DIRECT", "119.29.29.29#DIRECT"]);
-        var remoteResolvers = BuildDistinctList(remoteIsDefault
+        var proxyDnsDetour = !string.Equals(s.ClashMode, "direct", StringComparison.OrdinalIgnoreCase);
+        var rawRemoteResolvers = BuildDistinctList(remoteIsDefault
             ? [AppConstants.DefaultDnsRemote, "https://8.8.8.8/dns-query"]
             : [remotePrimary]);
+        var remoteResolvers = proxyDnsDetour
+            ? rawRemoteResolvers
+                .Select(static r => IsWellKnownDomesticDnsServer(r)
+                    ? WithDetourIfUnset(r, "DIRECT")
+                    : WithDetourIfUnset(r, AppConstants.GlobalGroup))
+                .ToList()
+            : rawRemoteResolvers;
+        var localPolicyList = s.EnableTun ? domesticDirectTagged : systemAndDomesticTagged;
 
         var useProfileDns = s.UseProfileDns && profileDns is { HasAnyEffectiveEntries: true };
         var listenPort = useProfileDns ? ExtractListenPort(profileDns!.Listen) : null;
         var hadStrippedProxyDetour = false;
 
         var profDefault = useProfileDns
-            ? SanitizeProfileDnsList(profileDns!.DefaultNameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
+            ? SanitizeProfileDnsList(profileDns!.DefaultNameserver, listenPort, s.EnableTun, proxyDnsDetour, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
             : [];
         var profNameserver = useProfileDns
-            ? SanitizeProfileDnsList(profileDns!.Nameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
+            ? SanitizeProfileDnsList(profileDns!.Nameserver, listenPort, s.EnableTun, proxyDnsDetour, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
             : [];
         var profProxyServer = useProfileDns
-            ? SanitizeProfileDnsList(profileDns!.ProxyServerNameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
-            : [];
-        var profDirect = useProfileDns
-            ? SanitizeProfileDnsList(profileDns!.DirectNameserver, listenPort, s.EnableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
-            : [];
-        var profFallback = useProfileDns
-            ? SanitizeProfileDnsList(profileDns!.Fallback, listenPort, s.EnableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
+            ? SanitizeProfileDnsList(profileDns!.ProxyServerNameserver, listenPort, s.EnableTun, proxyDnsDetour, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
             : [];
         var profPolicy = useProfileDns
-            ? SanitizeProfileNameserverPolicy(profileDns!.NameserverPolicy, listenPort, s.EnableTun, hasGeoData, availableRuleProviders, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
+            ? SanitizeProfileNameserverPolicy(profileDns!.NameserverPolicy, listenPort, s.EnableTun, proxyDnsDetour, hasGeoData, availableRuleProviders, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour)
             : new Dictionary<string, List<string>>(StringComparer.Ordinal);
         var profFakeIpFilter = useProfileDns
             ? SanitizeFakeIpFilterList(profileDns!.FakeIpFilter, hasGeoData, availableRuleProviders)
@@ -687,33 +746,64 @@ public static partial class CoreConfigBuilder
             ? profileHosts.Keys.Where(static k => !string.IsNullOrWhiteSpace(k) && k.IndexOfAny(['\r', '\n']) < 0).Select(static k => k.Trim()).ToList()
             : [];
 
-        var useProfilePrimaryNameserver = !s.EnableDnsOverride && useProfileDns && profNameserver.Count > 0;
+        // Collect node domains + follow hosts: domain-to-domain alias chains so profile private DNS
+        // is strictly scoped to node domains (and targeted private suffixes) rather than global traffic.
+        var (nodeDomains, staticIpHostDomains, hostIpKeys) = CollectNodeDomainsAndHostMappings(
+            activeNodes,
+            s.UseProfileDns ? profileHosts : null);
+
+        var targetedProfPolicy = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        if (useProfileDns && !s.EnableDnsOverride)
+        {
+            foreach (var (rawKey, servers) in profPolicy)
+            {
+                var explicitParts = rawKey
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(IsExplicitTargetedPolicyPart)
+                    .ToList();
+                if (explicitParts.Count > 0 && servers.Count > 0)
+                    targetedProfPolicy[string.Join(',', explicitParts)] = servers;
+            }
+        }
+
+        var privateNodeResolvers = new List<string>();
+        if (useProfileDns && !s.EnableDnsOverride)
+        {
+            var candidateNodeDns = profProxyServer.Count > 0 ? profProxyServer : profNameserver;
+            privateNodeResolvers = BuildDistinctList(
+                candidateNodeDns
+                    .Where(static srv => !IsWellKnownPublicDnsServer(srv))
+                    .Select(ForceDirectDetour));
+        }
+
+        // Gather non-IP hostnames of private DNS servers so they never map to themselves (bootstrap deadlock guard).
+        var privateResolverHostSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var privateResolverHosts = new List<string>();
+        void TrackPrivateResolverHost(string server)
+        {
+            var h = NormalizeDomainToken(ExtractDnsServerHost(server));
+            if (!string.IsNullOrEmpty(h) && privateResolverHostSet.Add(h))
+                privateResolverHosts.Add(h);
+        }
+        foreach (var srv in privateNodeResolvers)
+            TrackPrivateResolverHost(srv);
+        foreach (var (policyKey, servers) in targetedProfPolicy)
+        {
+            if (nodeDomains.Any(d => PolicyKeyMatchesDomain(policyKey, d)))
+            {
+                foreach (var srv in servers)
+                    TrackPrivateResolverHost(srv);
+            }
+        }
+
+        if (privateResolverHostSet.Count > 0)
+            nodeDomains.RemoveAll(d => privateResolverHostSet.Contains(d));
 
         AddScalar(dns, "enable", true);
         AddScalar(dns, "ipv6", dnsIpv6);
         AddScalar(dns, "use-hosts", true);
         AddScalar(dns, "use-system-hosts", true);
-
-        if (useProfilePrimaryNameserver)
-        {
-            if (profileDns!.RespectRules.HasValue)
-            {
-                AddScalar(dns, "respect-rules", profileDns.RespectRules.Value);
-            }
-            else if (hadStrippedProxyDetour)
-            {
-                // Only auto-enable respect-rules when sanitization stripped an explicit #Proxy DNS detour.
-                AddScalar(dns, "respect-rules", true);
-            }
-            if (profileDns.PreferH3 == true)
-                AddScalar(dns, "prefer-h3", true);
-            if (profileDns.DirectNameserverFollowPolicy.HasValue)
-                AddScalar(dns, "direct-nameserver-follow-policy", profileDns.DirectNameserverFollowPolicy.Value);
-        }
-        else
-        {
-            AddScalar(dns, "respect-rules", true);
-        }
+        AddScalar(dns, "respect-rules", true);
 
         if (s.EnableTun)
         {
@@ -722,37 +812,25 @@ public static partial class CoreConfigBuilder
             if (effectiveIpv6)
                 AddScalar(dns, "fake-ip-range6", "fc00::/18");
 
-            var isWhitelist = useProfilePrimaryNameserver &&
-                              string.Equals(profileDns!.FakeIpFilterMode, "whitelist", StringComparison.OrdinalIgnoreCase) &&
-                              profFakeIpFilter.Count > 0;
-            if (isWhitelist)
+            var baselineFilter = new List<string>
             {
-                AddScalar(dns, "fake-ip-filter-mode", "whitelist");
-                AddStringSeq(dns, "fake-ip-filter", profFakeIpFilter);
+                "*.lan", "*.local", "localhost", "localhost.*",
+                "time.*.com", "ntp.*.com",
+                "+.msftconnecttest.com", "+.msftncsi.com",
+                "+.stun.*.*", "+.stun.*.*.*", "+.stun.*.*.*.*",
+                "+.market.xiaomi.com"
+            };
+            if (hasGeoData)
+            {
+                baselineFilter.Add("geosite:private");
+                baselineFilter.Add("geosite:cn");
             }
-            else
-            {
-                var baselineFilter = new List<string>
-                {
-                    "*.lan", "*.local", "localhost", "localhost.*",
-                    "time.*.com", "ntp.*.com",
-                    "+.msftconnecttest.com", "+.msftncsi.com",
-                    "+.stun.*.*", "+.stun.*.*.*", "+.stun.*.*.*.*",
-                    "+.market.xiaomi.com"
-                };
-                if (!useProfilePrimaryNameserver && hasGeoData)
-                {
-                    baselineFilter.Add("geosite:private");
-                    baselineFilter.Add("geosite:cn");
-                }
-                else if (hasGeoData)
-                {
-                    baselineFilter.Add("geosite:private");
-                }
 
-                var mergedFilter = BuildDistinctList(profFakeIpFilter.Concat(hostDomains).Concat(baselineFilter));
-                AddStringSeq(dns, "fake-ip-filter", mergedFilter);
-            }
+            var extraFilter = s.EnableDnsOverride
+                ? profFakeIpFilter.Concat(hostDomains)
+                : profFakeIpFilter.Concat(hostDomains).Concat(nodeDomains).Concat(privateResolverHosts);
+            var mergedFilter = BuildDistinctList(extraFilter.Concat(baselineFilter));
+            AddStringSeq(dns, "fake-ip-filter", mergedFilter);
         }
         else
         {
@@ -774,80 +852,68 @@ public static partial class CoreConfigBuilder
             return dns;
         }
 
-        if (useProfilePrimaryNameserver)
+        // Clean global split DNS: domestic traffic uses fast domestic DNS, overseas traffic uses remote DoH,
+        // while profile private DNS is scoped exclusively to proxy node domains & targeted private suffixes.
+        var defaultNs = BuildDistinctList(
+            profDefault.Where(IsPureIpDnsServer).Concat(["223.5.5.5", "119.29.29.29"]));
+        AddStringSeq(dns, "default-nameserver", defaultNs);
+        AddStringSeq(dns, "proxy-server-nameserver", fastDomestic);
+
+        var proxyServerPolicy = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var mergedPolicy = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+
+        foreach (var (policyKey, servers) in targetedProfPolicy)
         {
-            var effDefault = profDefault.Count > 0 ? profDefault : ["223.5.5.5", "119.29.29.29"];
-            var effProxyServer = profProxyServer.Count > 0
-                ? profProxyServer
-                : BuildDistinctList(effDefault.Concat(fastDomestic));
-            var effDirect = profDirect.Count > 0
-                ? profDirect
-                : (s.EnableTun ? fastDomestic : systemAndDomestic);
-
-            AddStringSeq(dns, "default-nameserver", effDefault);
-            AddStringSeq(dns, "proxy-server-nameserver", effProxyServer);
-            AddStringSeq(dns, "direct-nameserver", effDirect);
-
-            // Promote deprecated fallback-filter.geosite entries into nameserver-policy so mihomo emits 0 warnings
-            if (hasGeoData && profFallback.Count > 0 && profileDns!.FallbackFilter is { Geosite.Count: > 0 })
+            var matchesNode = nodeDomains.Any(d => PolicyKeyMatchesDomain(policyKey, d));
+            if (matchesNode)
             {
-                var geoKey = string.Join(',', profileDns.FallbackFilter.Geosite
-                    .Where(static g => !string.IsNullOrWhiteSpace(g))
-                    .Select(static g => g.Trim().StartsWith("geosite:", StringComparison.OrdinalIgnoreCase) ? g.Trim() : $"geosite:{g.Trim()}")
-                    .Distinct(StringComparer.OrdinalIgnoreCase));
-                if (!string.IsNullOrEmpty(geoKey) && !profPolicy.ContainsKey(geoKey))
-                    profPolicy[geoKey] = profFallback;
+                var directServers = BuildDistinctList(servers.Select(ForceDirectDetour));
+                proxyServerPolicy[policyKey] = directServers;
+                mergedPolicy[policyKey] = directServers;
             }
-
-            if (profPolicy.Count > 0)
+            else
             {
-                var policy = new YamlMappingNode();
-                foreach (var (k, v) in profPolicy)
-                    AddStringSeq(policy, k, v);
-                dns.Add("nameserver-policy", policy);
+                mergedPolicy[policyKey] = servers;
             }
-
-            AddStringSeq(dns, "nameserver", profNameserver);
-
-            if (profFallback.Count > 0)
-            {
-                AddStringSeq(dns, "fallback", profFallback);
-                if (profileDns!.FallbackFilter != null)
-                {
-                    var ff = new YamlMappingNode();
-                    var useGeoip = (profileDns.FallbackFilter.Geoip ?? true) && hasGeoData;
-                    AddScalar(ff, "geoip", useGeoip);
-                    if (useGeoip && !string.IsNullOrWhiteSpace(profileDns.FallbackFilter.GeoipCode))
-                        AddScalar(ff, "geoip-code", profileDns.FallbackFilter.GeoipCode.Trim());
-                    var cidrs = BuildDistinctList(profileDns.FallbackFilter.IpCidr);
-                    if (cidrs.Count > 0)
-                        AddStringSeq(ff, "ipcidr", cidrs);
-                    var domains = BuildDistinctList(profileDns.FallbackFilter.Domain);
-                    if (domains.Count > 0)
-                        AddStringSeq(ff, "domain", domains);
-                    dns.Add("fallback-filter", ff);
-                }
-            }
-
-            return dns;
         }
 
-        // Default optimized split DNS (optionally overlaid with profile's targeted nameserver-policy / default-nameserver)
-        var defaultNs = profDefault.Count > 0
-            ? BuildDistinctList(profDefault.Concat(["223.5.5.5", "119.29.29.29"]))
-            : ["223.5.5.5", "119.29.29.29"];
-        var localDirectList = profDirect.Count > 0
-            ? BuildDistinctList(profDirect.Concat(s.EnableTun ? fastDomestic : systemAndDomestic))
-            : (s.EnableTun ? fastDomestic : systemAndDomestic);
-        var localPolicyList = s.EnableTun ? domesticDirectTagged : systemAndDomesticTagged;
+        if (privateNodeResolvers.Count > 0)
+        {
+            var unmappedNodeDomains = nodeDomains
+                .Where(d => !staticIpHostDomains.Contains(d) &&
+                            !targetedProfPolicy.Keys.Any(k => PolicyKeyMatchesDomain(k, d)))
+                .ToList();
+            const int chunkSize = 16;
+            for (var i = 0; i < unmappedNodeDomains.Count; i += chunkSize)
+            {
+                var chunkKey = string.Join(',', unmappedNodeDomains.Skip(i).Take(chunkSize));
+                proxyServerPolicy[chunkKey] = privateNodeResolvers;
+                mergedPolicy[chunkKey] = privateNodeResolvers;
+            }
+        }
 
-        AddStringSeq(dns, "default-nameserver", defaultNs);
-        AddStringSeq(dns, "proxy-server-nameserver", profProxyServer.Count > 0 ? profProxyServer : fastDomestic);
-        AddStringSeq(dns, "direct-nameserver", localDirectList);
+        // Pin private DNS server hostnames to domestic direct DNS so they always bootstrap cleanly
+        // even if a wildcard suffix policy (e.g. +.vendor.example) would otherwise match them.
+        foreach (var privHost in privateResolverHosts)
+        {
+            if (!staticIpHostDomains.Contains(privHost) &&
+                !MatchesStaticHostIpKey(hostIpKeys, privHost) &&
+                !mergedPolicy.ContainsKey(privHost))
+            {
+                mergedPolicy[privHost] = localPolicyList;
+            }
+        }
 
-        var mergedPolicy = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        foreach (var (k, v) in profPolicy)
-            mergedPolicy[k] = v;
+        if (proxyServerPolicy.Count > 0)
+        {
+            var psPolicyNode = new YamlMappingNode();
+            foreach (var (k, v) in proxyServerPolicy)
+                AddStringSeq(psPolicyNode, k, v);
+            dns.Add("proxy-server-nameserver-policy", psPolicyNode);
+        }
+
+        AddStringSeq(dns, "direct-nameserver", s.EnableTun ? fastDomestic : systemAndDomestic);
+
         if (hasGeoData)
         {
             if (!mergedPolicy.ContainsKey("geosite:cn,private"))
@@ -864,7 +930,7 @@ public static partial class CoreConfigBuilder
         }
 
         AddStringSeq(dns, "nameserver", localPolicyList);
-        AddStringSeq(dns, "fallback", profFallback.Count > 0 ? profFallback : remoteResolvers);
+        AddStringSeq(dns, "fallback", remoteResolvers);
 
         var fallbackFilter = new YamlMappingNode();
         AddScalar(fallbackFilter, "geoip", hasGeoData);
@@ -874,6 +940,259 @@ public static partial class CoreConfigBuilder
         dns.Add("fallback-filter", fallbackFilter);
 
         return dns;
+    }
+
+    private static (List<string> NodeDomains, HashSet<string> StaticIpHostDomains, List<string> HostIpKeys)
+        CollectNodeDomainsAndHostMappings(
+            IReadOnlyList<ProxyNode> activeNodes,
+            IReadOnlyDictionary<string, List<string>>? profileHosts)
+    {
+        var seedDomains = new List<string>();
+        var seedSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var node in activeNodes)
+        {
+            var domain = NormalizeDomainToken(node.Server);
+            if (!string.IsNullOrEmpty(domain) && seedSeen.Add(domain))
+                seedDomains.Add(domain);
+        }
+
+        var hostIpKeys = new List<string>();
+        var hostAliases = new List<(string Pattern, string Target)>();
+        var exactAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        if (profileHosts is { Count: > 0 })
+        {
+            foreach (var (rawKey, rawVals) in profileHosts)
+            {
+                if (string.IsNullOrWhiteSpace(rawKey) || rawVals is not { Count: > 0 })
+                    continue;
+                var keyNorm = rawKey.Trim().TrimEnd('.').ToLowerInvariant();
+                if (string.IsNullOrEmpty(keyNorm) || keyNorm.IndexOfAny(['\r', '\n']) >= 0)
+                    continue;
+
+                var hasIp = rawVals.Any(static v =>
+                    !string.IsNullOrWhiteSpace(v) &&
+                    IPAddress.TryParse(v.Trim().Trim('[', ']'), out _));
+                if (hasIp)
+                {
+                    hostIpKeys.Add(keyNorm);
+                }
+                else
+                {
+                    var target = rawVals
+                        .Select(NormalizeDomainToken)
+                        .FirstOrDefault(static t => !string.IsNullOrEmpty(t));
+                    if (!string.IsNullOrEmpty(target) && !string.Equals(target, keyNorm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (keyNorm.Contains('*') || keyNorm.StartsWith("+.", StringComparison.Ordinal) || keyNorm.StartsWith('.'))
+                            hostAliases.Add((keyNorm, target));
+                        else
+                            exactAliases.TryAdd(keyNorm, target);
+                    }
+                }
+            }
+        }
+
+        var nodeDomains = new List<string>();
+        var nodeDomainSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var staticIpHostDomains = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var seed in seedDomains)
+        {
+            var cur = seed;
+            var chain = new List<string>();
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var resolvedToStaticIp = false;
+
+            for (var hop = 0; hop < 6; hop++)
+            {
+                if (!visited.Add(cur))
+                    break;
+                chain.Add(cur);
+                if (nodeDomainSet.Add(cur))
+                    nodeDomains.Add(cur);
+
+                if (MatchesStaticHostIpKey(hostIpKeys, cur))
+                {
+                    resolvedToStaticIp = true;
+                    break;
+                }
+
+                string? next = null;
+                if (exactAliases.TryGetValue(cur, out var exactNext))
+                {
+                    next = exactNext;
+                }
+                else
+                {
+                    foreach (var (pat, target) in hostAliases)
+                    {
+                        if (WildcardDomainMatch(pat, cur))
+                        {
+                            next = target;
+                            break;
+                        }
+                    }
+                }
+
+                if (string.IsNullOrEmpty(next) || string.Equals(next, cur, StringComparison.OrdinalIgnoreCase))
+                    break;
+                cur = next;
+            }
+
+            if (resolvedToStaticIp)
+            {
+                foreach (var d in chain)
+                    staticIpHostDomains.Add(d);
+            }
+        }
+
+        return (nodeDomains, staticIpHostDomains, hostIpKeys);
+    }
+
+    private static bool MatchesStaticHostIpKey(List<string> hostIpKeys, string domain)
+    {
+        foreach (var pat in hostIpKeys)
+        {
+            if (WildcardDomainMatch(pat, domain))
+                return true;
+        }
+        return false;
+    }
+
+    private static string? NormalizeDomainToken(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var s = raw.Trim().TrimEnd('.').ToLowerInvariant();
+        if (string.IsNullOrEmpty(s) || s.Length > 253) return null;
+        if (s.IndexOfAny([' ', '\t', '\r', '\n', '/', ':']) >= 0) return null;
+        var bare = s.Trim('[', ']');
+        if (IPAddress.TryParse(bare, out _)) return null;
+        return s;
+    }
+
+    private static string ExtractDnsServerHost(string server)
+    {
+        if (string.IsNullOrWhiteSpace(server)) return "";
+        var basePart = server.Trim();
+        var hashIdx = basePart.IndexOf('#');
+        if (hashIdx >= 0) basePart = basePart[..hashIdx].Trim();
+        if (basePart.Equals("system", StringComparison.OrdinalIgnoreCase) ||
+            basePart.StartsWith("dhcp://", StringComparison.OrdinalIgnoreCase))
+            return basePart.ToLowerInvariant();
+
+        string host = basePart;
+        if (basePart.Contains("://", StringComparison.Ordinal))
+        {
+            if (Uri.TryCreate(basePart, UriKind.Absolute, out var uri))
+                host = uri.Host;
+        }
+        else if (basePart.StartsWith('['))
+        {
+            var close = basePart.IndexOf(']');
+            if (close > 1)
+                host = basePart[1..close];
+        }
+        else if (basePart.Count(static c => c == ':') == 1)
+        {
+            host = basePart[..basePart.IndexOf(':')];
+        }
+        return host.Trim().Trim('[', ']').TrimEnd('.').ToLowerInvariant();
+    }
+
+    private static bool IsPureIpDnsServer(string server)
+    {
+        var host = ExtractDnsServerHost(server);
+        return !string.IsNullOrEmpty(host) && IPAddress.TryParse(host, out _);
+    }
+
+    private static bool IsWellKnownDomesticDnsServer(string server)
+    {
+        var host = ExtractDnsServerHost(server);
+        return !string.IsNullOrEmpty(host) && WellKnownDomesticDnsHosts.Contains(host);
+    }
+
+    private static bool IsWellKnownPublicDnsServer(string server)
+    {
+        var host = ExtractDnsServerHost(server);
+        if (string.IsNullOrEmpty(host) || host == "system" || host.StartsWith("dhcp://", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return WellKnownPublicDnsHosts.Contains(host);
+    }
+
+    private static string ForceDirectDetour(string server)
+    {
+        if (string.IsNullOrWhiteSpace(server)) return server;
+        var trimmed = server.Trim();
+        if (trimmed.Equals("system", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("dhcp://", StringComparison.OrdinalIgnoreCase))
+            return trimmed;
+
+        var hashIdx = trimmed.IndexOf('#');
+        if (hashIdx < 0)
+            return WithDetourIfUnset(trimmed, "DIRECT");
+
+        var basePart = trimmed[..hashIdx].Trim();
+        var frag = trimmed[(hashIdx + 1)..].Trim();
+        var optionParts = frag
+            .Split('&', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(static p => p.Contains('='))
+            .ToList();
+
+        var directBase = WithDetourIfUnset(basePart, "DIRECT");
+        return optionParts.Count > 0
+            ? $"{directBase}&{string.Join('&', optionParts)}"
+            : directBase;
+    }
+
+    private static bool IsExplicitTargetedPolicyPart(string part)
+    {
+        if (string.IsNullOrWhiteSpace(part)) return false;
+        var p = part.Trim().ToLowerInvariant();
+        if (p.StartsWith("geosite:", StringComparison.Ordinal) ||
+            p.StartsWith("rule-set:", StringComparison.Ordinal))
+            return false;
+        return p is not ("*" or "+*" or ".*" or "+.*");
+    }
+
+    private static bool PolicyKeyMatchesDomain(string policyKey, string domain)
+    {
+        foreach (var rawPart in policyKey.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (IsExplicitTargetedPolicyPart(rawPart) && WildcardDomainMatch(rawPart, domain))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool WildcardDomainMatch(string pattern, string domain)
+    {
+        var p = pattern.Trim().TrimEnd('.').ToLowerInvariant();
+        var d = domain.Trim().TrimEnd('.').ToLowerInvariant();
+        if (string.IsNullOrEmpty(p) || string.IsNullOrEmpty(d)) return false;
+        if (p == d) return true;
+
+        if (p.StartsWith("+.", StringComparison.Ordinal))
+        {
+            var suffix = p[2..];
+            return d == suffix || (d.Length > suffix.Length && d.EndsWith(suffix, StringComparison.Ordinal) && d[d.Length - suffix.Length - 1] == '.');
+        }
+        if (p.StartsWith('.'))
+        {
+            var suffix = p[1..];
+            return d.Length > suffix.Length && d.EndsWith(suffix, StringComparison.Ordinal) && d[d.Length - suffix.Length - 1] == '.';
+        }
+        if (p.StartsWith("*.", StringComparison.Ordinal))
+        {
+            var suffix = p[2..];
+            return d.Length > suffix.Length && d.EndsWith(suffix, StringComparison.Ordinal) && d[d.Length - suffix.Length - 1] == '.';
+        }
+        if (p.Contains('*'))
+        {
+            var regex = "^" + Regex.Escape(p).Replace("\\*", "[^.]*") + "$";
+            return Regex.IsMatch(d, regex, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        }
+        return false;
     }
 
     private static int? ExtractListenPort(string? listen)
@@ -891,6 +1210,7 @@ public static partial class CoreConfigBuilder
         IEnumerable<string>? rawList,
         int? profileListenPort,
         bool enableTun,
+        bool proxyDnsDetour,
         Dictionary<string, string> effectiveOverrides,
         HashSet<string> availableTargets,
         ref bool hadStrippedProxyDetour)
@@ -910,7 +1230,7 @@ public static partial class CoreConfigBuilder
             if (IsLoopbackSelfDnsTarget(entry, profileListenPort))
                 continue;
 
-            var normalized = NormalizeDnsDetourFragment(entry, effectiveOverrides, availableTargets, out var stripped);
+            var normalized = NormalizeDnsDetourFragment(entry, proxyDnsDetour, effectiveOverrides, availableTargets, out var stripped);
             if (stripped)
                 hadStrippedProxyDetour = true;
             if (!string.IsNullOrEmpty(normalized) && seen.Add(normalized))
@@ -972,6 +1292,7 @@ public static partial class CoreConfigBuilder
 
     private static string NormalizeDnsDetourFragment(
         string entry,
+        bool proxyDnsDetour,
         Dictionary<string, string> effectiveOverrides,
         HashSet<string> availableTargets,
         out bool strippedProxyDetour)
@@ -988,15 +1309,17 @@ public static partial class CoreConfigBuilder
         var parts = frag.Split('&', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (parts.Length == 0) return basePart;
 
-        // If first fragment token has '=', all tokens are Mihomo DNS options (e.g. #h3=true&ecs=...)
+        // If first fragment token has '=', all tokens are DNS options (e.g. #h3=true&ecs=...)
         if (parts[0].Contains('='))
             return $"{basePart}#{string.Join('&', parts)}";
 
         var mapped = MapRuleTarget(parts[0], effectiveOverrides, availableTargets);
+        if (string.Equals(mapped, AppConstants.ProxyGroup, StringComparison.Ordinal))
+            mapped = proxyDnsDetour ? AppConstants.GlobalGroup : "DIRECT";
         var restOptions = parts.Skip(1).ToList();
 
-        // Keep explicit DIRECT / REJECT or safe ASCII group names; drop mapped 🚀 Proxy (emoji/space) to avoid URI parsing issues
-        if (mapped is "DIRECT" or "REJECT" ||
+        // Keep explicit DIRECT / REJECT / GLOBAL or safe ASCII group names; avoid emoji/space fragments in DNS URIs
+        if (mapped is "DIRECT" or "REJECT" or AppConstants.GlobalGroup ||
             (availableTargets.Contains(mapped) && mapped.All(static c => c > 0x20 && c < 0x7F)))
         {
             var all = new List<string> { mapped };
@@ -1040,6 +1363,7 @@ public static partial class CoreConfigBuilder
         IReadOnlyDictionary<string, List<string>>? rawPolicy,
         int? profileListenPort,
         bool enableTun,
+        bool proxyDnsDetour,
         bool hasGeoData,
         HashSet<string> availableRuleProviders,
         Dictionary<string, string> effectiveOverrides,
@@ -1068,7 +1392,7 @@ public static partial class CoreConfigBuilder
             }
             if (keptParts.Count == 0) continue;
 
-            var servers = SanitizeProfileDnsList(rawServers, profileListenPort, enableTun, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour);
+            var servers = SanitizeProfileDnsList(rawServers, profileListenPort, enableTun, proxyDnsDetour, effectiveOverrides, availableTargets, ref hadStrippedProxyDetour);
             if (servers.Count > 0)
                 result[string.Join(',', keptParts)] = servers;
         }
@@ -1127,6 +1451,61 @@ public static partial class CoreConfigBuilder
         return tun;
     }
 
+    private static bool HasMappingKey(YamlMappingNode map, string key)
+    {
+        foreach (var kv in map.Children)
+        {
+            if (kv.Key is YamlScalarNode s && string.Equals(s.Value, key, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool IsRustRegexCompatible(string? pattern)
+    {
+        if (string.IsNullOrEmpty(pattern)) return true;
+        // Rust's regex crate rejects PCRE look-arounds and backreferences
+        if (pattern.Contains("(?=", StringComparison.Ordinal) ||
+            pattern.Contains("(?!", StringComparison.Ordinal) ||
+            pattern.Contains("(?<=", StringComparison.Ordinal) ||
+            pattern.Contains("(?<!", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        for (var i = 0; i < pattern.Length - 1; i++)
+        {
+            if (pattern[i] == '\\')
+            {
+                if (pattern[i + 1] == '\\') { i++; continue; }
+                if (pattern[i + 1] is >= '1' and <= '9') return false;
+            }
+        }
+        try
+        {
+            _ = new Regex(pattern, RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryCompileFilterRegex(string? pattern, out Regex? regex)
+    {
+        regex = null;
+        if (string.IsNullOrEmpty(pattern)) return true;
+        try
+        {
+            regex = new Regex(pattern, RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static YamlSequenceNode BuildProxyGroupsSequence(
         IReadOnlyList<string> manualProxies,
         IReadOnlyList<string> proxyNames,
@@ -1138,7 +1517,8 @@ public static partial class CoreConfigBuilder
         string latencyUrl,
         string smartMode,
         bool kernelSmart,
-        bool kernelSmartMode)
+        bool kernelSmartMode,
+        bool isFletch = false)
     {
         var seq = new YamlSequenceNode();
 
@@ -1206,40 +1586,90 @@ public static partial class CoreConfigBuilder
             var gMap = new YamlMappingNode();
             AddScalar(gMap, "name", sg.Name);
             AddScalar(gMap, "type", sg.Type);
-            if (sg.Members.Count > 0 || sg.Type == "select")
+
+            var filterValid = TryCompileFilterRegex(sg.Filter, out var filterRegex);
+            var excludeValid = TryCompileFilterRegex(sg.ExcludeFilter, out var excludeRegex);
+            var emitFilter = !string.IsNullOrEmpty(sg.Filter) && filterValid;
+            var emitExclude = !string.IsNullOrEmpty(sg.ExcludeFilter) && excludeValid;
+            var needCSharpFilterExpansion = isFletch &&
+                ((!string.IsNullOrEmpty(sg.Filter) && !IsRustRegexCompatible(sg.Filter)) ||
+                 (!string.IsNullOrEmpty(sg.ExcludeFilter) && !IsRustRegexCompatible(sg.ExcludeFilter)));
+
+            var mappedMembers = new List<string>(sg.Members.Count + 3);
+            var seenMembers = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var m in sg.Members)
             {
-                var mappedMembers = new List<string>(sg.Members.Count + 3);
-                var seenMembers = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var m in sg.Members)
+                var mapped = m switch
                 {
-                    var mapped = m switch
+                    "direct" => "DIRECT",
+                    "reject" => "REJECT",
+                    _ => m
+                };
+                if (seenMembers.Add(mapped))
+                    mappedMembers.Add(mapped);
+            }
+
+            var includeAllExpanded = false;
+            if (needCSharpFilterExpansion)
+            {
+                var candidates = new List<string>(mappedMembers);
+                if (sg.IncludeAll == true || sg.IncludeAllProxies == true)
+                {
+                    var candSet = candidates.ToHashSet(StringComparer.Ordinal);
+                    foreach (var p in proxyNames)
                     {
-                        "direct" => "DIRECT",
-                        "reject" => "REJECT",
-                        _ => m
-                    };
-                    if (seenMembers.Add(mapped))
-                        mappedMembers.Add(mapped);
+                        if (candSet.Add(p)) candidates.Add(p);
+                    }
+                    includeAllExpanded = true;
                 }
-                // For select policy groups, ensure 🚀 Proxy / DIRECT / REJECT are always present as live-switchable
-                // targets so switching between Outbound / Proxy / Direct / Reject takes effect via REST API without restarting the core.
-                if (sg.Type == "select")
+
+                var evaluated = new List<string>(candidates.Count);
+                foreach (var c in candidates)
                 {
-                    foreach (var sentinel in new[] { AppConstants.ProxyGroup, "DIRECT", "REJECT" })
+                    try
                     {
-                        if (seenMembers.Add(sentinel))
-                            mappedMembers.Add(sentinel);
+                        if (filterRegex != null && !filterRegex.IsMatch(c))
+                            continue;
+                        if (excludeRegex != null && excludeRegex.IsMatch(c))
+                            continue;
+                        evaluated.Add(c);
+                    }
+                    catch (RegexMatchTimeoutException)
+                    {
+                        evaluated.Add(c);
                     }
                 }
-                if (mappedMembers.Count > 0)
-                    AddStringSeq(gMap, "proxies", mappedMembers);
+                mappedMembers = evaluated;
+                seenMembers = mappedMembers.ToHashSet(StringComparer.Ordinal);
+                if (mappedMembers.Count == 0 && sg.Providers is not { Count: > 0 } && sg.IncludeAllProviders != true)
+                {
+                    mappedMembers.Add(AppConstants.AutoGroup);
+                    seenMembers.Add(AppConstants.AutoGroup);
+                }
+                emitFilter = false;
+                emitExclude = false;
             }
+
+            // For select policy groups, ensure 🚀 Proxy / DIRECT / REJECT are always present as live-switchable
+            // targets so switching between Outbound / Proxy / Direct / Reject takes effect via REST API without restarting the core.
+            if (sg.Type == "select")
+            {
+                foreach (var sentinel in new[] { AppConstants.ProxyGroup, "DIRECT", "REJECT" })
+                {
+                    if (seenMembers.Add(sentinel))
+                        mappedMembers.Add(sentinel);
+                }
+            }
+            if (mappedMembers.Count > 0)
+                AddStringSeq(gMap, "proxies", mappedMembers);
+
             if (sg.Providers is { Count: > 0 }) AddStringSeq(gMap, "use", sg.Providers);
-            if (sg.IncludeAll == true) AddScalar(gMap, "include-all", true);
-            if (sg.IncludeAllProxies == true) AddScalar(gMap, "include-all-proxies", true);
-            if (sg.IncludeAllProviders == true) AddScalar(gMap, "include-all-providers", true);
-            if (!string.IsNullOrEmpty(sg.Filter)) AddScalar(gMap, "filter", sg.Filter);
-            if (!string.IsNullOrEmpty(sg.ExcludeFilter)) AddScalar(gMap, "exclude-filter", sg.ExcludeFilter);
+            if (!includeAllExpanded && sg.IncludeAll == true) AddScalar(gMap, "include-all", true);
+            if (!includeAllExpanded && sg.IncludeAllProxies == true) AddScalar(gMap, "include-all-proxies", true);
+            if ((includeAllExpanded && sg.IncludeAll == true && providerNames.Count > 0) || sg.IncludeAllProviders == true)
+                AddScalar(gMap, "include-all-providers", true);
+            if (emitFilter) AddScalar(gMap, "filter", sg.Filter!);
+            if (emitExclude) AddScalar(gMap, "exclude-filter", sg.ExcludeFilter!);
             if (!string.IsNullOrEmpty(sg.ExcludeType)) AddScalar(gMap, "exclude-type", sg.ExcludeType);
             if (!string.IsNullOrEmpty(sg.ExpectedStatus)) AddScalar(gMap, "expected-status", sg.ExpectedStatus);
             if (!string.IsNullOrEmpty(sg.EmptyFallback)) AddScalar(gMap, "empty-fallback", sg.EmptyFallback);
@@ -1400,6 +1830,40 @@ public static partial class CoreConfigBuilder
             return true;
         }
 
+        if (type.EndsWith("-REGEX", StringComparison.Ordinal))
+        {
+            // Regex payloads can legitimately contain commas (e.g. quantifiers `{1,3}`), so parse target & options from the right.
+            var working = rest;
+            List<string>? trailingExtras = null;
+            while (true)
+            {
+                var lastComma = working.LastIndexOf(',');
+                if (lastComma <= 0)
+                    return false;
+                var tailTok = working[(lastComma + 1)..].Trim();
+                if (IsKnownRuleOption(tailTok))
+                {
+                    trailingExtras ??= new List<string>(2);
+                    trailingExtras.Add(tailTok.ToString());
+                    working = working[..lastComma].TrimEnd();
+                    continue;
+                }
+                if (tailTok.IsEmpty)
+                    return false;
+                var regexPayload = working[..lastComma].Trim();
+                if (regexPayload.IsEmpty)
+                    return false;
+                payload = regexPayload.ToString();
+                target = tailTok.ToString();
+                if (trailingExtras != null)
+                {
+                    trailingExtras.Reverse();
+                    extras = [.. trailingExtras];
+                }
+                return true;
+            }
+        }
+
         var secondComma = rest.IndexOf(',');
         if (secondComma <= 0) return false;
         var payloadSpan = rest[..secondComma].Trim();
@@ -1416,6 +1880,11 @@ public static partial class CoreConfigBuilder
         return true;
     }
 
+    private static bool IsKnownRuleOption(ReadOnlySpan<char> token) =>
+        token.Equals("no-resolve", StringComparison.OrdinalIgnoreCase) ||
+        token.Equals("src", StringComparison.OrdinalIgnoreCase) ||
+        token.Equals("pre-matching", StringComparison.OrdinalIgnoreCase);
+
     private static string NormalizeKnownRuleType(ReadOnlySpan<char> span)
     {
         if (span.Equals("DOMAIN-SUFFIX", StringComparison.OrdinalIgnoreCase)) return "DOMAIN-SUFFIX";
@@ -1426,6 +1895,7 @@ public static partial class CoreConfigBuilder
         if (span.Equals("IP-CIDR", StringComparison.OrdinalIgnoreCase)) return "IP-CIDR";
         if (span.Equals("IP-CIDR6", StringComparison.OrdinalIgnoreCase)) return "IP-CIDR6";
         if (span.Equals("IP-ASN", StringComparison.OrdinalIgnoreCase)) return "IP-ASN";
+        if (span.Equals("SRC-IP-ASN", StringComparison.OrdinalIgnoreCase)) return "SRC-IP-ASN";
         if (span.Equals("GEOIP", StringComparison.OrdinalIgnoreCase)) return "GEOIP";
         if (span.Equals("GEOSITE", StringComparison.OrdinalIgnoreCase)) return "GEOSITE";
         if (span.Equals("PROCESS-NAME", StringComparison.OrdinalIgnoreCase)) return "PROCESS-NAME";
@@ -1526,7 +1996,7 @@ public static partial class CoreConfigBuilder
                     if (!lookup.Contains(subPayload))
                         return false;
                 }
-                if (!hasGeoData && subType is "GEOIP" or "GEOSITE" or "SRC-GEOIP")
+                if (!hasGeoData && subType is "GEOIP" or "GEOSITE" or "SRC-GEOIP" or "IP-ASN" or "SRC-IP-ASN")
                     return false;
             }
 
@@ -1548,7 +2018,7 @@ public static partial class CoreConfigBuilder
         if (!TrySplitClashRule(raw, out var type, out var payload, out var rawTarget, out var extras))
             return null;
 
-        if (!hasGeoData && type is "GEOIP" or "GEOSITE" or "SRC-GEOIP")
+        if (!hasGeoData && type is "GEOIP" or "GEOSITE" or "SRC-GEOIP" or "IP-ASN" or "SRC-IP-ASN")
             return null;
 
         if (type is "MATCH" or "FINAL")
@@ -1621,7 +2091,9 @@ public static partial class CoreConfigBuilder
     }
 
     private static Dictionary<string, RuleProviderDef> NormalizeRuleProviders(
-        IReadOnlyDictionary<string, RuleProviderDef> input)
+        IReadOnlyDictionary<string, RuleProviderDef> input,
+        Dictionary<string, string> overrides,
+        HashSet<string> availableTargets)
     {
         var outMap = new Dictionary<string, RuleProviderDef>(StringComparer.Ordinal);
         foreach (var (name, p) in input)
@@ -1641,12 +2113,18 @@ public static partial class CoreConfigBuilder
             {
                 continue;
             }
+            string? mappedProxy = null;
+            if (!string.IsNullOrWhiteSpace(p.Proxy))
+                mappedProxy = MapRuleTarget(p.Proxy, overrides, availableTargets);
             outMap[name] = new RuleProviderDef
             {
                 Type = "http",
                 Behavior = behavior,
                 Url = p.Url.Trim(),
-                Format = format
+                Format = format,
+                Interval = p.Interval is > 0 ? p.Interval : null,
+                Path = ProxyProviderValidator.SafeProviderPath(p.Path),
+                Proxy = mappedProxy
             };
         }
         return outMap;

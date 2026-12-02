@@ -1,5 +1,6 @@
 using Dart.App.Dialogs;
 using Dart.App.Helpers;
+using Dart.Core.Converter;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
@@ -59,10 +60,10 @@ public sealed partial class RulesView : Page, IShellPage
     private readonly StackPanel _livePane = new() { Spacing = 8, Visibility = Visibility.Collapsed };
     private AutoSuggestBox _ruleSearch = null!;
     private readonly SelectorBar _liveTargetBar = new();
-    private readonly SelectorBarItem _fltAll = new() { Tag = "" };
-    private readonly SelectorBarItem _fltProxy = new() { Tag = "proxy" };
-    private readonly SelectorBarItem _fltDirect = new() { Tag = "direct" };
-    private readonly SelectorBarItem _fltReject = new() { Tag = "reject" };
+    private readonly SelectorBarItem _fltAll = new() { Tag = "", FontSize = 14 };
+    private readonly SelectorBarItem _fltProxy = new() { Tag = "proxy", FontSize = 14 };
+    private readonly SelectorBarItem _fltDirect = new() { Tag = "direct", FontSize = 14 };
+    private readonly SelectorBarItem _fltReject = new() { Tag = "reject", FontSize = 14 };
     private ItemsRepeater _liveRepeater = null!;
     private readonly LiveRuleRowFactory _liveFactory = new();
     private readonly Border _liveEmptyHost = new() { Visibility = Visibility.Collapsed };
@@ -152,9 +153,12 @@ public sealed partial class RulesView : Page, IShellPage
         _ctrl ??= App.CurrentApp.Controller;
         _initialized = true;
 
-        _tabLocalItem.Icon = UiKit.FluentIcon("\uE8A5", 13);
-        _tabRemoteItem.Icon = UiKit.FluentIcon("\uE753", 13);
-        _tabLiveItem.Icon = UiKit.FluentIcon("\uE721", 13);
+        _tabLocalItem.FontSize = 14;
+        _tabRemoteItem.FontSize = 14;
+        _tabLiveItem.FontSize = 14;
+        _tabLocalItem.Icon = UiKit.FluentIcon("\uE8A5", 16);
+        _tabRemoteItem.Icon = UiKit.FluentIcon("\uE753", 16);
+        _tabLiveItem.Icon = UiKit.FluentIcon("\uE721", 16);
         _tabBar.Items.Add(_tabLocalItem);
         _tabBar.Items.Add(_tabRemoteItem);
         _tabBar.Items.Add(_tabLiveItem);
@@ -653,6 +657,8 @@ public sealed partial class RulesView : Page, IShellPage
 
     private static RuleDisplayItem ParseRawRuleLine(int idx, string raw)
     {
+        if (CoreConfigBuilder.TrySplitClashRule(raw, out var type, out var payload, out var target, out _))
+            return new RuleDisplayItem(idx, type, string.IsNullOrEmpty(payload) ? "-" : payload, target);
         var parts = raw.Split(',', StringSplitOptions.TrimEntries);
         if (parts.Length >= 3)
             return new RuleDisplayItem(idx, parts[0], parts[1], parts[2]);

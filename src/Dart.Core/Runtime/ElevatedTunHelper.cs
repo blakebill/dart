@@ -74,6 +74,9 @@ public static partial class ElevatedTunHelperServer
     public static string ProtectedServiceDirectory =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "DartTunService");
 
+    public static string ProtectedServiceWorkDirectory =>
+        Path.Combine(ProtectedServiceDirectory, "workdir");
+
     public static string ProtectedServiceExePath =>
         Path.Combine(ProtectedServiceDirectory, "Dart.exe");
 
@@ -271,20 +274,29 @@ public static partial class ElevatedTunHelperServer
         if (args.Any(a => string.Equals(a, InstallServiceSwitchArg, StringComparison.OrdinalIgnoreCase)))
         {
             var ownerSid = ReadArgValue(args, "--owner-sid");
-            var coreBin = ReadArgValue(args, "--core-bin") ?? ReadArgValue(args, "--mihomo-bin");
+            var coreBin = ReadArgValue(args, "--core-bin");
+            if (string.IsNullOrWhiteSpace(coreBin))
+                coreBin = ReadArgValue(args, "--mihomo-bin");
+            var runtimeDir = ReadArgValue(args, "--runtime-dir");
             var errFile = ReadArgValue(args, "--error-file");
             if (string.IsNullOrWhiteSpace(ownerSid))
                 return 2;
             try
             {
-                InstallAndStartService(ownerSid, coreBin);
+                InstallAndStartService(ownerSid, coreBin, runtimeDir);
                 return 0;
             }
             catch (Exception ex)
             {
-                if (!string.IsNullOrWhiteSpace(errFile))
+                if (!string.IsNullOrWhiteSpace(errFile) && !HasReparsePointInPath(errFile))
                 {
-                    try { File.WriteAllText(errFile, ex.Message, new UTF8Encoding(false)); } catch { }
+                    try
+                    {
+                        using var fs = new FileStream(errFile, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                        using var sw = new StreamWriter(fs, new UTF8Encoding(false));
+                        sw.Write(ex.Message);
+                    }
+                    catch { }
                 }
                 return 1;
             }

@@ -41,6 +41,7 @@ public sealed partial class DashboardView : Page, IShellPage
     private readonly TextBlock _masterPowerLabel = new() { FontSize = 13, FontWeight = FontWeights.SemiBold };
 
     private readonly InfoBar _missingCoreBar = new() { Severity = InfoBarSeverity.Warning, IsClosable = false, Visibility = Visibility.Collapsed };
+    private readonly Button _missingCoreActionBtn = new() { FontSize = 12, CornerRadius = new CornerRadius(6) };
 
     // Routing Mode SelectorBar + Genuine ToggleSwitch SettingsCards
     private readonly SelectorBar _modeSelectorBar = new()
@@ -117,6 +118,7 @@ public sealed partial class DashboardView : Page, IShellPage
     private int _refreshSeq;
     private string _lastPeakBadgeKey = "";
     private string _lastSessionKey = "";
+    private string _lastActiveSubKey = "";
     private string? _lastResolvedNode;
 
     public string TabKey => "dashboard";
@@ -260,7 +262,8 @@ public sealed partial class DashboardView : Page, IShellPage
         for (var i = 0; i < 4; i++)
         {
             _modeItems[i].Tag = _modeKeys[i];
-            _modeItems[i].Icon = UiKit.FluentIcon(_modeGlyphs[i], 13);
+            _modeItems[i].FontSize = 14;
+            _modeItems[i].Icon = UiKit.FluentIcon(_modeGlyphs[i], 16);
             _modeSelectorBar.Items.Add(_modeItems[i]);
         }
         _modeSelectorBar.SelectionChanged += async (_, _) =>
@@ -364,6 +367,17 @@ public sealed partial class DashboardView : Page, IShellPage
         _controlsRow.Children.Add(_modePanel);
         _controlsRow.Children.Add(_sysProxyCard);
         _controlsRow.Children.Add(_tunCard);
+
+        _missingCoreActionBtn.Click += async (_, _) =>
+        {
+            try
+            {
+                await AppDialogs.ShowCoreManageDialogAsync(XamlRoot, _ctrl);
+                await RefreshAsync();
+            }
+            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+        };
+        _missingCoreBar.ActionButton = _missingCoreActionBtn;
 
         var heroStack = new StackPanel
         {
@@ -861,6 +875,7 @@ public sealed partial class DashboardView : Page, IShellPage
         _missingCoreBar.Message = isFletch
             ? I18n.T("dash.missingFletch", lang)
             : I18n.T("dash.missingCore", lang);
+        _missingCoreActionBtn.Content = isEn ? "Manage Core" : "管理内核";
         _missingCoreBar.IsOpen = !st.CoreInstalled;
         _missingCoreBar.Visibility = !st.CoreInstalled ? Visibility.Visible : Visibility.Collapsed;
 
@@ -887,84 +902,108 @@ public sealed partial class DashboardView : Page, IShellPage
             }
         }
 
-        // Active Subscription Summary
-        _activeSubBox.Children.Clear();
+        // Active Subscription Summary (skip rebuild when unchanged to avoid bar/layout flicker)
         var subs = _ctrl.Store.ListSubscriptions();
         var activeSub = subs.FirstOrDefault(s => s.Id == st.ActiveProfileId) ?? subs.FirstOrDefault();
-        if (activeSub == null)
+        var subUsed = (activeSub?.UserInfo?.Upload ?? 0) + (activeSub?.UserInfo?.Download ?? 0);
+        var subTotal = activeSub?.UserInfo?.Total ?? 0;
+        var activeSubKey = $"{isEn}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}|{activeSub?.Id}|{activeSub?.Name}|{activeSub?.NodeCount}|{subUsed}|{subTotal}|{activeSub?.UserInfo?.Expire}|{activeSub?.UpdatedAt}";
+        if (!string.Equals(_lastActiveSubKey, activeSubKey, StringComparison.Ordinal))
         {
-            var addBtn = new Button
+            _lastActiveSubKey = activeSubKey;
+            _activeSubBox.Children.Clear();
+            if (activeSub == null)
             {
-                Content = isEn ? "Add Subscription Profile" : "添加配置订阅",
-                Style = UiKit.TryGetStyle("AccentButtonStyle"),
-                MinWidth = 120,
-                CornerRadius = new CornerRadius(6)
-            };
-            addBtn.Click += (_, _) => _shell.NavigateToTab("subs");
-            _activeSubBox.Children.Add(new TextBlock
-            {
-                Text = isEn ? "No profile configured. Add a subscription or local file below." : "尚未添加配置，请点击下方按钮导入订阅或本地文件。",
-                FontSize = 12,
-                Foreground = UiKit.SubtleTextBrush(),
-                TextWrapping = TextWrapping.Wrap
-            });
-            _activeSubBox.Children.Add(addBtn);
-        }
-        else
-        {
-            var topLine = new Grid();
-            topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var nameTxt = new TextBlock
-            {
-                Text = activeSub.Name,
-                FontSize = 14,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = UiKit.PrimaryTextBrush(),
-                TextTrimming = TextTrimming.CharacterEllipsis
-            };
-            var nodesTag = UiKit.MakeBadge(isEn ? $"{activeSub.NodeCount} nodes" : $"{activeSub.NodeCount} 节点", "accent");
-            Grid.SetColumn(nameTxt, 0);
-            Grid.SetColumn(nodesTag, 1);
-            topLine.Children.Add(nameTxt);
-            topLine.Children.Add(nodesTag);
-            _activeSubBox.Children.Add(topLine);
-
-            var used = (activeSub.UserInfo?.Upload ?? 0) + (activeSub.UserInfo?.Download ?? 0);
-            var total = activeSub.UserInfo?.Total ?? 0;
-            var expText = "";
-            if (activeSub.UserInfo?.Expire is > 0 && UiKit.TryParseUnixTimestamp(activeSub.UserInfo.Expire.Value, out var expUtc))
-            {
-                var expDate = expUtc.ToLocalTime();
-                var daysLeft = (int)Math.Ceiling((expDate - DateTimeOffset.Now).TotalDays);
-                expText = daysLeft < 0
-                    ? (isEn ? " · Expired" : " · 已过期")
-                    : (isEn ? $" · {daysLeft}d left" : $" · 剩余 {daysLeft} 天");
-            }
-            if (total > 0)
-            {
-                var pct = Math.Clamp((double)used / total * 100.0, 0, 100);
-                var quotaBar = new ProgressBar { Minimum = 0, Maximum = 100, Value = pct };
-                AutomationProperties.SetName(quotaBar, isEn ? "Subscription data usage" : "订阅流量已用比例");
-                _activeSubBox.Children.Add(quotaBar);
+                var addBtn = new Button
+                {
+                    Content = isEn ? "Add Subscription Profile" : "添加配置订阅",
+                    Style = UiKit.TryGetStyle("AccentButtonStyle"),
+                    MinWidth = 120,
+                    CornerRadius = new CornerRadius(6)
+                };
+                addBtn.Click += (_, _) => _shell.NavigateToTab("subs");
                 _activeSubBox.Children.Add(new TextBlock
                 {
-                    Text = $"{I18n.FormatBytes(used)} / {I18n.FormatBytes(total)} ({pct:0}%){expText}",
+                    Text = isEn ? "No profile configured. Add a subscription or local file below." : "尚未添加配置，请点击下方按钮导入订阅或本地文件。",
                     FontSize = 12,
-                    Foreground = UiKit.SubtleTextBrush()
+                    Foreground = UiKit.SubtleTextBrush(),
+                    TextWrapping = TextWrapping.Wrap
                 });
+                _activeSubBox.Children.Add(addBtn);
             }
             else
             {
-                var updatedStr = activeSub.UpdatedAt > 0 && UiKit.TryParseUnixTimestamp(activeSub.UpdatedAt, out var updatedUtc)
-                    ? updatedUtc.ToLocalTime().ToString("MM-dd HH:mm")
-                    : "-";
-                _activeSubBox.Children.Add(new TextBlock
+                var topLine = new Grid();
+                topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var nameTxt = new TextBlock
                 {
-                    Text = (isEn ? $"Last synced: {updatedStr}" : $"上次更新：{updatedStr}") + expText,
-                    FontSize = 12,
-                    Foreground = UiKit.SubtleTextBrush()
-                });
+                    Text = activeSub.Name,
+                    FontSize = 14,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = UiKit.PrimaryTextBrush(),
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                };
+                var nodesTag = UiKit.MakeBadge(isEn ? $"{activeSub.NodeCount} nodes" : $"{activeSub.NodeCount} 节点", "accent");
+                Grid.SetColumn(nameTxt, 0);
+                Grid.SetColumn(nodesTag, 1);
+                topLine.Children.Add(nameTxt);
+                topLine.Children.Add(nodesTag);
+                _activeSubBox.Children.Add(topLine);
+
+                var expText = "";
+                if (activeSub.UserInfo?.Expire is > 0 && UiKit.TryParseUnixTimestamp(activeSub.UserInfo.Expire.Value, out var expUtc))
+                {
+                    var expDate = expUtc.ToLocalTime();
+                    var daysLeft = (int)Math.Ceiling((expDate - DateTimeOffset.Now).TotalDays);
+                    expText = daysLeft < 0
+                        ? (isEn ? " · Expired" : " · 已过期")
+                        : (isEn ? $" · {daysLeft}d left" : $" · 剩余 {daysLeft} 天");
+                }
+                if (subTotal > 0)
+                {
+                    var pct = Math.Clamp((double)subUsed / subTotal * 100.0, 0, 100);
+                    var barGrid = new Grid();
+                    barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(pct, GridUnitType.Star) });
+                    barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0, 100.0 - pct), GridUnitType.Star) });
+                    if (pct > 0.05)
+                    {
+                        var fill = new Border
+                        {
+                            CornerRadius = new CornerRadius(2.5),
+                            Background = UiKit.BrushOf(UiKit.AccessibleAccentColor())
+                        };
+                        Grid.SetColumn(fill, 0);
+                        barGrid.Children.Add(fill);
+                    }
+                    var quotaTrack = new Border
+                    {
+                        Height = 5,
+                        CornerRadius = new CornerRadius(2.5),
+                        Background = UiKit.DividerBrush(),
+                        Child = barGrid
+                    };
+                    AutomationProperties.SetName(quotaTrack, isEn ? $"Subscription data usage {pct:0}%" : $"订阅流量已用 {pct:0}%");
+                    _activeSubBox.Children.Add(quotaTrack);
+                    _activeSubBox.Children.Add(new TextBlock
+                    {
+                        Text = $"{I18n.FormatBytes(subUsed)} / {I18n.FormatBytes(subTotal)} ({pct:0}%){expText}",
+                        FontSize = 12,
+                        Foreground = UiKit.SubtleTextBrush()
+                    });
+                }
+                else
+                {
+                    var updatedStr = activeSub.UpdatedAt > 0 && UiKit.TryParseUnixTimestamp(activeSub.UpdatedAt, out var updatedUtc)
+                        ? updatedUtc.ToLocalTime().ToString("MM-dd HH:mm")
+                        : "-";
+                    _activeSubBox.Children.Add(new TextBlock
+                    {
+                        Text = (isEn ? $"Last synced: {updatedStr}" : $"上次更新：{updatedStr}") + expText,
+                        FontSize = 12,
+                        Foreground = UiKit.SubtleTextBrush()
+                    });
+                }
             }
         }
 

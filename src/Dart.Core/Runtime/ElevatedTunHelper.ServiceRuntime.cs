@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Text;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
@@ -115,8 +117,15 @@ public static partial class ElevatedTunHelperServer
         uint finalExit = 0;
         try
         {
-            ReportServiceStatus(SERVICE_RUNNING);
-            RunServicePipeLoopAsync(_serviceOwnerSid, stopCts.Token).GetAwaiter().GetResult();
+            var reportedRunning = false;
+            RunServicePipeLoopAsync(_serviceOwnerSid, stopCts.Token, () =>
+            {
+                if (!reportedRunning)
+                {
+                    reportedRunning = true;
+                    ReportServiceStatus(SERVICE_RUNNING);
+                }
+            }).GetAwaiter().GetResult();
         }
         catch
         {
@@ -130,7 +139,7 @@ public static partial class ElevatedTunHelperServer
         }
     }
 
-    private static async Task RunServicePipeLoopAsync(string ownerSid, CancellationToken serviceStopToken)
+    private static async Task RunServicePipeLoopAsync(string ownerSid, CancellationToken serviceStopToken, Action? onInitialPipeBound = null)
     {
         var pipeName = BuildServicePipeName(ownerSid);
         var jobHandle = CreateKillOnCloseJobObject();
@@ -154,6 +163,8 @@ public static partial class ElevatedTunHelperServer
             while (!serviceStopToken.IsCancellationRequested)
             {
                 using var server = CreateRestrictedPipeServer(pipeName, ownerSid);
+                onInitialPipeBound?.Invoke();
+                onInitialPipeBound = null;
                 try
                 {
                     using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(serviceStopToken);
@@ -332,22 +343,36 @@ public static partial class ElevatedTunHelperServer
 
     // ==================== SHARED PIPE SERVER ENGINE ====================
 
-    private static NamedPipeServerStream CreateRestrictedPipeServer(string pipeName, string? ownerSidStr)
+    private static readonly string[] AllowedGeoDataSyncFiles =
+    [
+        AppConstants.FletchGeoDataFileName,
+        "fletch.fgd.stage",
+        "geoip.dat",
+        "geosite.dat",
+        "country.mmdb",
+        "ASN.mmdb",
+        "ASN.mmdb.stage"
+    ];
+
+    internal static PipeSecurity BuildRestrictedPipeSecurity(string? ownerSidStr)
     {
         var security = new PipeSecurity();
+        SecurityIdentifier? ownerSid = null;
         if (!string.IsNullOrWhiteSpace(ownerSidStr))
         {
             try
             {
+                ownerSid = new SecurityIdentifier(ownerSidStr.Trim());
+                // Grant least-privilege client pipe access (never WRITE_DAC, WRITE_OWNER, or CREATE_PIPE_INSTANCE).
                 security.AddAccessRule(new PipeAccessRule(
-                    new SecurityIdentifier(ownerSidStr),
-                    PipeAccessRights.FullControl,
+                    ownerSid,
+                    PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize,
                     AccessControlType.Allow));
             }
             catch { }
         }
         var curSid = WindowsIdentity.GetCurrent().User;
-        if (curSid != null)
+        if (curSid != null && (ownerSid == null || !curSid.Equals(ownerSid)))
         {
             security.AddAccessRule(new PipeAccessRule(
                 curSid,
@@ -362,16 +387,118 @@ public static partial class ElevatedTunHelperServer
             new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
             PipeAccessRights.FullControl,
             AccessControlType.Allow));
+        return security;
+    }
 
+    private static NamedPipeServerStream CreateRestrictedPipeServer(string pipeName, string? ownerSidStr)
+    {
+        var security = BuildRestrictedPipeSecurity(ownerSidStr);
         return NamedPipeServerStreamAcl.Create(
             pipeName,
             PipeDirection.InOut,
             maxNumberOfServerInstances: 1,
             PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous,
+            PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance,
             inBufferSize: 8192,
             outBufferSize: 65536,
             security);
+    }
+
+    internal static void SyncGeoDataFiles(string sourceCoreDataDir, string targetWorkDir)
+    {
+        if (string.IsNullOrWhiteSpace(sourceCoreDataDir) || !Directory.Exists(sourceCoreDataDir) || HasReparsePointInPath(sourceCoreDataDir))
+            return;
+
+        Directory.CreateDirectory(targetWorkDir);
+        foreach (var fileName in AllowedGeoDataSyncFiles)
+        {
+            var src = Path.Combine(sourceCoreDataDir, fileName);
+            if (!File.Exists(src) || HasReparsePointInPath(src))
+                continue;
+
+            var dst = Path.Combine(targetWorkDir, fileName);
+            if (HasReparsePointInPath(dst))
+                continue;
+
+            try
+            {
+                var srcInfo = new FileInfo(src);
+                var needCopy = true;
+                if (File.Exists(dst))
+                {
+                    var dstInfo = new FileInfo(dst);
+                    if (dstInfo.Length == srcInfo.Length &&
+                        Math.Abs((dstInfo.LastWriteTimeUtc - srcInfo.LastWriteTimeUtc).TotalSeconds) < 1.0)
+                    {
+                        needCopy = false;
+                    }
+                }
+                if (needCopy)
+                {
+                    var tmp = FileUtils.UniqueSibling(dst, "sync");
+                    try
+                    {
+                        File.Copy(src, tmp, overwrite: true);
+                        File.SetLastWriteTimeUtc(tmp, srcInfo.LastWriteTimeUtc);
+                        FileUtils.ReplaceFile(tmp, dst);
+                    }
+                    finally
+                    {
+                        FileUtils.TryDelete(tmp);
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
+    internal static void SyncProtectedWorkDirectory(
+        string pinnedCorePath,
+        TunHelperStartRequest req,
+        string yamlContent,
+        IReadOnlyList<string> localProviderFiles,
+        out string execWorkDir,
+        out string execConfigPath)
+    {
+        var pinnedDir = Path.GetDirectoryName(Path.GetFullPath(pinnedCorePath))
+            ?? throw new InvalidOperationException("Cannot resolve protected service directory.");
+        execWorkDir = Path.Combine(pinnedDir, "workdir");
+        if (Directory.Exists(execWorkDir) && HasReparsePointInPath(execWorkDir))
+            throw new InvalidOperationException("Protected service workdir cannot be a symlink or junction.");
+
+        Directory.CreateDirectory(execWorkDir);
+        if (string.Equals(
+                Path.GetFullPath(pinnedDir).TrimEnd('\\'),
+                Path.GetFullPath(ProtectedServiceDirectory).TrimEnd('\\'),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            ApplyProtectedDirectoryAcl(execWorkDir);
+        }
+
+        execConfigPath = Path.Combine(execWorkDir, "config.yaml");
+        FileUtils.WriteTextAtomic(execConfigPath, yamlContent);
+
+        SyncGeoDataFiles(req.CoreDataDirectory, execWorkDir);
+
+        var srcRootFull = Path.GetFullPath(req.CoreDataDirectory).TrimEnd('\\') + "\\";
+        var dstRootFull = Path.GetFullPath(execWorkDir).TrimEnd('\\') + "\\";
+        foreach (var relPath in localProviderFiles)
+        {
+            var safeRel = relPath.Replace('/', Path.DirectorySeparatorChar);
+            var srcPath = Path.GetFullPath(Path.Combine(req.CoreDataDirectory, safeRel));
+            var dstPath = Path.GetFullPath(Path.Combine(execWorkDir, safeRel));
+            if (!srcPath.StartsWith(srcRootFull, StringComparison.OrdinalIgnoreCase) ||
+                !dstPath.StartsWith(dstRootFull, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (!File.Exists(srcPath) || HasReparsePointInPath(srcPath) || HasReparsePointInPath(dstPath))
+                continue;
+            var dstParent = Path.GetDirectoryName(dstPath);
+            if (!string.IsNullOrEmpty(dstParent))
+                Directory.CreateDirectory(dstParent);
+            File.Copy(srcPath, dstPath, overwrite: true);
+        }
     }
 
     internal static async Task<(bool ExplicitQuit, bool Authorized)> ServeConnectedClientAsync(
@@ -386,224 +513,349 @@ public static partial class ElevatedTunHelperServer
         CancellationToken cancelToken,
         string? pinnedCorePath = null)
     {
-        using var writeGate = new SemaphoreSlim(1, 1);
+        var writeGate = new SemaphoreSlim(1, 1);
+        var sessionClosed = false;
         using var reader = new StreamReader(server, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
         using var writer = new StreamWriter(server, new UTF8Encoding(false), bufferSize: 4096, leaveOpen: true) { AutoFlush = true };
 
         async Task SendLineAsync(string line)
         {
-            await writeGate.WaitAsync().ConfigureAwait(false);
+            if (Volatile.Read(ref sessionClosed)) return;
             try
             {
-                if (server.IsConnected)
+                await writeGate.WaitAsync().ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            try
+            {
+                if (!Volatile.Read(ref sessionClosed) && server.IsConnected)
                     await writer.WriteLineAsync(line).ConfigureAwait(false);
             }
             catch { }
             finally
             {
-                writeGate.Release();
+                try { writeGate.Release(); } catch (ObjectDisposedException) { }
             }
         }
 
-        if (!string.IsNullOrEmpty(expectedAuthToken))
+        try
         {
-            var authLine = await reader.ReadLineAsync(cancelToken).ConfigureAwait(false);
-            if (authLine == null || !authLine.StartsWith("AUTH ", StringComparison.Ordinal) ||
-                !CryptographicOperations.FixedTimeEquals(
-                    Encoding.UTF8.GetBytes(authLine[5..].Trim()),
-                    Encoding.UTF8.GetBytes(expectedAuthToken)))
+            if (!string.IsNullOrEmpty(expectedAuthToken))
             {
-                await SendLineAsync("ERR Unauthorized").ConfigureAwait(false);
-                return (false, false);
-            }
-            await SendLineAsync("OK").ConfigureAwait(false);
-        }
-
-        var peerVerified = string.IsNullOrEmpty(verifyOwnerSid);
-        var explicitQuit = false;
-        while (!cancelToken.IsCancellationRequested && server.IsConnected)
-        {
-            string? cmdLine;
-            try
-            {
-                cmdLine = await reader.ReadLineAsync(cancelToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch
-            {
-                break;
-            }
-            if (cmdLine == null) break;
-
-            // Win32 ImpersonateNamedPipeClient (used by server.RunAsClient) requires at least 1 byte
-            // to have been read from the pipe first; verify strictly BEFORE executing any command.
-            if (!peerVerified)
-            {
-                if (!VerifyConnectedClientIdentity(server, verifyOwnerSid!))
+                var authLine = await reader.ReadLineAsync(cancelToken).ConfigureAwait(false);
+                if (authLine == null || !authLine.StartsWith("AUTH ", StringComparison.Ordinal) ||
+                    !CryptographicOperations.FixedTimeEquals(
+                        Encoding.UTF8.GetBytes(authLine[5..].Trim()),
+                        Encoding.UTF8.GetBytes(expectedAuthToken)))
                 {
                     await SendLineAsync("ERR Unauthorized").ConfigureAwait(false);
                     return (false, false);
                 }
-                peerVerified = true;
+                await SendLineAsync("OK").ConfigureAwait(false);
             }
 
-            if (cmdLine == "PING")
+            var peerVerified = string.IsNullOrEmpty(verifyOwnerSid);
+            var explicitQuit = false;
+            while (!cancelToken.IsCancellationRequested && server.IsConnected)
             {
-                await SendLineAsync("PONG").ConfigureAwait(false);
-            }
-            else if (cmdLine == "STOP")
-            {
-                await stopCoreAsync().ConfigureAwait(false);
-                await SendLineAsync("STOPPED").ConfigureAwait(false);
-            }
-            else if (cmdLine == "QUIT")
-            {
-                explicitQuit = true;
-                await stopCoreAsync().ConfigureAwait(false);
-                await SendLineAsync("BYE").ConfigureAwait(false);
-                break;
-            }
-            else if (cmdLine.StartsWith("START ", StringComparison.Ordinal))
-            {
+                string? cmdLine;
                 try
                 {
-                    var jsonBytes = Convert.FromBase64String(cmdLine[6..].Trim());
-                    var req = JsonSerializer.Deserialize(jsonBytes, DartJsonContext.Default.TunHelperStartRequest);
-                    if (!ValidateStartRequest(req, pinnedCorePath, out var validationError))
-                    {
-                        await SendLineAsync("ERR " + validationError).ConfigureAwait(false);
-                        continue;
-                    }
+                    cmdLine = await reader.ReadLineAsync(cancelToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch
+                {
+                    break;
+                }
+                if (cmdLine == null) break;
 
+                // Win32 ImpersonateNamedPipeClient (used by server.RunAsClient) requires at least 1 byte
+                // to have been read from the pipe first; verify strictly BEFORE executing any command.
+                if (!peerVerified)
+                {
+                    if (!VerifyConnectedClientIdentity(server, verifyOwnerSid!))
+                    {
+                        await SendLineAsync("ERR Unauthorized").ConfigureAwait(false);
+                        return (false, false);
+                    }
+                    peerVerified = true;
+                }
+
+                if (cmdLine == "PING")
+                {
+                    await SendLineAsync("PONG").ConfigureAwait(false);
+                }
+                else if (cmdLine == "STOP")
+                {
                     await stopCoreAsync().ConfigureAwait(false);
-
-                    var effectiveBinPath = ResolveEffectiveCoreBinaryPath(req!, pinnedCorePath);
-
-                    var psi = new ProcessStartInfo
+                    await SendLineAsync("STOPPED").ConfigureAwait(false);
+                    TrimServiceWorkingSet();
+                }
+                else if (cmdLine == "QUIT")
+                {
+                    explicitQuit = true;
+                    await stopCoreAsync().ConfigureAwait(false);
+                    await SendLineAsync("BYE").ConfigureAwait(false);
+                    break;
+                }
+                else if (cmdLine.StartsWith("SYNC_GEODATA ", StringComparison.Ordinal))
+                {
+                    try
                     {
-                        FileName = effectiveBinPath,
-                        WorkingDirectory = req!.CoreDataDirectory,
-                        CreateNoWindow = true,
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        StandardOutputEncoding = Encoding.UTF8,
-                        StandardErrorEncoding = Encoding.UTF8
-                    };
-                    var isFletch = string.Equals(Path.GetFileName(effectiveBinPath), AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase);
-                    if (isFletch)
-                    {
-                        psi.RedirectStandardInput = true;
-                        psi.ArgumentList.Add("--config");
-                        psi.ArgumentList.Add(req.ConfigYamlPath);
-                        psi.ArgumentList.Add("--workdir");
-                        psi.ArgumentList.Add(req.CoreDataDirectory);
-                        psi.ArgumentList.Add("--log-format");
-                        psi.ArgumentList.Add("json");
-                        psi.ArgumentList.Add("--graceful-stdin");
-                    }
-                    else
-                    {
-                        psi.ArgumentList.Add("-f");
-                        psi.ArgumentList.Add(req.ConfigYamlPath);
-                        psi.ArgumentList.Add("-d");
-                        psi.ArgumentList.Add(req.CoreDataDirectory);
-                    }
-
-                    var uiRoot = Path.Combine(req.RuntimeDirectory, "ui");
-                    var existingSafe = Environment.GetEnvironmentVariable("SAFE_PATHS");
-                    psi.Environment["SAFE_PATHS"] = string.IsNullOrWhiteSpace(existingSafe)
-                        ? $"{req.RuntimeDirectory};{uiRoot}"
-                        : $"{existingSafe};{req.RuntimeDirectory};{uiRoot}";
-
-                    var startedSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-                    void ForwardLog(string? raw)
-                    {
-                        if (string.IsNullOrEmpty(raw)) return;
-                        var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(raw));
-                        _ = SendLineAsync("LOG " + b64);
-                    }
-
-                    proc.OutputDataReceived += (_, e) => ForwardLog(e.Data);
-                    proc.ErrorDataReceived += (_, e) => ForwardLog(e.Data);
-                    proc.Exited += (_, _) =>
-                    {
-                        var code = 0;
-                        try { code = proc.ExitCode; } catch { }
-                        var wasCurrent = false;
-                        lock (procGate)
+                        var coreDataDir = Encoding.UTF8.GetString(Convert.FromBase64String(cmdLine[13..].Trim())).Trim();
+                        if (!Path.IsPathFullyQualified(coreDataDir) || !Directory.Exists(coreDataDir) || HasReparsePointInPath(coreDataDir))
                         {
-                            if (ReferenceEquals(getActiveCore(), proc))
-                            {
-                                setActiveCore(null);
-                                wasCurrent = true;
-                            }
+                            await SendLineAsync("ERR Invalid GeoData source directory.").ConfigureAwait(false);
+                            continue;
                         }
-                        if (wasCurrent)
+                        if (!string.IsNullOrWhiteSpace(pinnedCorePath))
                         {
-                            try { proc.Dispose(); } catch { }
-                            _ = Task.Run(async () =>
-                            {
-                                try { await startedSent.Task.ConfigureAwait(false); } catch { }
-                                await SendLineAsync($"EXITED {code}").ConfigureAwait(false);
-                            });
+                            var pinnedDir = Path.GetDirectoryName(Path.GetFullPath(pinnedCorePath))!;
+                            var workDir = Path.Combine(pinnedDir, "workdir");
+                            if (!HasReparsePointInPath(workDir))
+                                SyncGeoDataFiles(coreDataDir, workDir);
                         }
-                    };
-
-                    if (!proc.Start())
-                    {
-                        proc.Dispose();
-                        await SendLineAsync("ERR Failed to spawn core process.").ConfigureAwait(false);
-                        continue;
+                        await SendLineAsync("OK").ConfigureAwait(false);
                     }
-
-                    if (jobHandle != 0)
+                    catch (Exception ex)
                     {
-                        try { Win32Native.AssignProcessToJobObject(jobHandle, proc.Handle); } catch { }
+                        await SendLineAsync("ERR " + ex.Message.Replace('\r', ' ').Replace('\n', ' ')).ConfigureAwait(false);
                     }
-
-                    proc.BeginOutputReadLine();
-                    proc.BeginErrorReadLine();
-
-                    var immediateExit = false;
-                    var immediateExitCode = 0;
-                    var pid = 0;
-                    lock (procGate)
+                }
+                else if (cmdLine.StartsWith("START ", StringComparison.Ordinal))
+                {
+                    try
                     {
-                        if (proc.HasExited)
+                        var jsonBytes = Convert.FromBase64String(cmdLine[6..].Trim());
+                        var req = JsonSerializer.Deserialize(jsonBytes, DartJsonContext.Default.TunHelperStartRequest);
+                        if (!ValidateStartRequest(req, pinnedCorePath, out var validationError))
                         {
-                            immediateExit = true;
-                            try { immediateExitCode = proc.ExitCode; } catch { }
+                            await SendLineAsync("ERR " + validationError).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        await stopCoreAsync().ConfigureAwait(false);
+
+                        // Re-validate immediately after stopping the previous core to eliminate TOCTOU window
+                        if (!ValidateStartRequest(req, pinnedCorePath, out validationError))
+                        {
+                            await SendLineAsync("ERR " + validationError).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        var cfgInfo = new FileInfo(req!.ConfigYamlPath);
+                        if (!cfgInfo.Exists || cfgInfo.Length > 64 * 1024 * 1024 || HasReparsePointInPath(req.ConfigYamlPath))
+                        {
+                            await SendLineAsync("ERR Core config.yaml not found or invalid.").ConfigureAwait(false);
+                            continue;
+                        }
+
+                        var yamlText = await File.ReadAllTextAsync(req.ConfigYamlPath, Encoding.UTF8, cancelToken).ConfigureAwait(false);
+                        if (!ValidateSafeServiceConfigYaml(yamlText, out var localProviderFiles, out var cfgError))
+                        {
+                            await SendLineAsync("ERR " + cfgError).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        var effectiveBinPath = ResolveEffectiveCoreBinaryPath(req, pinnedCorePath);
+                        string execWorkDir;
+                        string execConfigPath;
+                        if (!string.IsNullOrWhiteSpace(pinnedCorePath))
+                        {
+                            SyncProtectedWorkDirectory(pinnedCorePath, req, yamlText, localProviderFiles, out execWorkDir, out execConfigPath);
                         }
                         else
                         {
-                            pid = proc.Id;
-                            setActiveCore(proc);
+                            execWorkDir = Path.GetFullPath(req.CoreDataDirectory);
+                            execConfigPath = Path.GetFullPath(req.ConfigYamlPath);
                         }
-                    }
 
-                    if (immediateExit)
+                        // Release transient config/request buffers immediately so the long-lived async
+                        // pipe loop state machine never roots them in Gen2 across idle waits.
+                        yamlText = "";
+                        localProviderFiles = [];
+                        jsonBytes = [];
+                        req = null;
+
+                        var psi = new ProcessStartInfo
+                        {
+                            FileName = effectiveBinPath,
+                            WorkingDirectory = execWorkDir,
+                            CreateNoWindow = true,
+                            UseShellExecute = false,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true,
+                            StandardOutputEncoding = Encoding.UTF8,
+                            StandardErrorEncoding = Encoding.UTF8
+                        };
+                        var isFletch = string.Equals(Path.GetFileName(effectiveBinPath), AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase);
+                        if (isFletch)
+                        {
+                            psi.RedirectStandardInput = true;
+                            psi.ArgumentList.Add("--config");
+                            psi.ArgumentList.Add(execConfigPath);
+                            psi.ArgumentList.Add("--workdir");
+                            psi.ArgumentList.Add(execWorkDir);
+                            psi.ArgumentList.Add("--log-format");
+                            psi.ArgumentList.Add("json");
+                            psi.ArgumentList.Add("--graceful-stdin");
+                        }
+                        else
+                        {
+                            psi.ArgumentList.Add("-f");
+                            psi.ArgumentList.Add(execConfigPath);
+                            psi.ArgumentList.Add("-d");
+                            psi.ArgumentList.Add(execWorkDir);
+                        }
+
+                        // Strictly scope SAFE_PATHS to the core's isolated workdir (never client-controlled RuntimeDirectory)
+                        psi.Environment["SAFE_PATHS"] = execWorkDir;
+
+                        var startedSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                        void ForwardLog(string? raw)
+                        {
+                            if (string.IsNullOrEmpty(raw) || Volatile.Read(ref sessionClosed)) return;
+                            var maxUtf8 = Encoding.UTF8.GetMaxByteCount(raw.Length);
+                            var maxB64 = Base64.GetMaxEncodedToUtf8Length(maxUtf8);
+                            var rented = ArrayPool<byte>.Shared.Rent(4 + maxB64 + 2);
+                            try
+                            {
+                                "LOG "u8.CopyTo(rented);
+                                var utf8Len = Encoding.UTF8.GetBytes(raw.AsSpan(), rented.AsSpan(4));
+                                if (Base64.EncodeToUtf8InPlace(rented.AsSpan(4), utf8Len, out var b64Len) != OperationStatus.Done)
+                                    return;
+                                rented[4 + b64Len] = (byte)'\r';
+                                rented[4 + b64Len + 1] = (byte)'\n';
+                                var totalLen = 4 + b64Len + 2;
+
+                                var locked = false;
+                                try
+                                {
+                                    writeGate.Wait();
+                                    locked = true;
+                                    if (!Volatile.Read(ref sessionClosed) && server.IsConnected)
+                                        server.Write(rented, 0, totalLen);
+                                }
+                                catch { }
+                                finally
+                                {
+                                    if (locked)
+                                    {
+                                        try { writeGate.Release(); } catch (ObjectDisposedException) { }
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                ArrayPool<byte>.Shared.Return(rented);
+                            }
+                        }
+
+                        proc.OutputDataReceived += (_, e) => ForwardLog(e.Data);
+                        proc.ErrorDataReceived += (_, e) => ForwardLog(e.Data);
+                        proc.Exited += (_, _) =>
+                        {
+                            var code = 0;
+                            try { code = proc.ExitCode; } catch { }
+                            var wasCurrent = false;
+                            lock (procGate)
+                            {
+                                if (ReferenceEquals(getActiveCore(), proc))
+                                {
+                                    setActiveCore(null);
+                                    wasCurrent = true;
+                                }
+                            }
+                            if (wasCurrent)
+                            {
+                                try { proc.Dispose(); } catch { }
+                                _ = Task.Run(async () =>
+                                {
+                                    try { await startedSent.Task.ConfigureAwait(false); } catch { }
+                                    await SendLineAsync($"EXITED {code}").ConfigureAwait(false);
+                                });
+                            }
+                        };
+
+                        if (!proc.Start())
+                        {
+                            proc.Dispose();
+                            await SendLineAsync("ERR Failed to spawn core process.").ConfigureAwait(false);
+                            continue;
+                        }
+
+                        if (jobHandle != 0)
+                        {
+                            try { Win32Native.AssignProcessToJobObject(jobHandle, proc.Handle); } catch { }
+                        }
+
+                        proc.BeginOutputReadLine();
+                        proc.BeginErrorReadLine();
+
+                        var immediateExit = false;
+                        var immediateExitCode = 0;
+                        var pid = 0;
+                        lock (procGate)
+                        {
+                            if (proc.HasExited)
+                            {
+                                immediateExit = true;
+                                try { immediateExitCode = proc.ExitCode; } catch { }
+                            }
+                            else
+                            {
+                                pid = proc.Id;
+                                setActiveCore(proc);
+                            }
+                        }
+
+                        if (immediateExit)
+                        {
+                            try { proc.Dispose(); } catch { }
+                            await SendLineAsync($"ERR Core exited immediately (code {immediateExitCode}).").ConfigureAwait(false);
+                            continue;
+                        }
+
+                        await SendLineAsync($"STARTED {pid}").ConfigureAwait(false);
+                        startedSent.TrySetResult();
+                        TrimServiceWorkingSet();
+                    }
+                    catch (Exception ex)
                     {
-                        try { proc.Dispose(); } catch { }
-                        await SendLineAsync($"ERR Core exited immediately (code {immediateExitCode}).").ConfigureAwait(false);
-                        continue;
+                        await SendLineAsync("ERR " + ex.Message.Replace('\r', ' ').Replace('\n', ' ')).ConfigureAwait(false);
                     }
-
-                    await SendLineAsync($"STARTED {pid}").ConfigureAwait(false);
-                    startedSent.TrySetResult();
-                }
-                catch (Exception ex)
-                {
-                    await SendLineAsync("ERR " + ex.Message.Replace('\r', ' ').Replace('\n', ' ')).ConfigureAwait(false);
                 }
             }
-        }
 
-        return (explicitQuit, peerVerified);
+            return (explicitQuit, peerVerified);
+        }
+        finally
+        {
+            Volatile.Write(ref sessionClosed, true);
+        }
+    }
+
+    private static void TrimServiceWorkingSet()
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                Win32Native.SetProcessWorkingSetSize(Win32Native.GetCurrentProcess(), -1, -1);
+            }
+            catch { }
+        });
     }
 
     internal static async Task TerminateCoreProcessGracefullyAsync(Process? proc)

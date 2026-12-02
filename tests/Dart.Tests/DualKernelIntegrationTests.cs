@@ -1,5 +1,10 @@
+using System.IO.Compression;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using Dart.Core.Converter;
@@ -1168,14 +1173,25 @@ public sealed class DualKernelIntegrationTests : IDisposable
                     await using (var s = client.GetStream())
                     {
                         var buf = new byte[4096];
-                        var n = await s.ReadAsync(buf, ct).ConfigureAwait(false);
-                        if (n <= 0) return;
-                        var req = Encoding.ASCII.GetString(buf, 0, n);
+                        var totalRead = 0;
+                        using var rcts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        rcts.CancelAfter(2000);
+                        while (totalRead < buf.Length)
+                        {
+                            var n = await s.ReadAsync(buf.AsMemory(totalRead), rcts.Token).ConfigureAwait(false);
+                            if (n <= 0) break;
+                            totalRead += n;
+                            if (buf.AsSpan(0, totalRead).IndexOf("\r\n\r\n"u8) >= 0)
+                                break;
+                        }
+                        if (totalRead <= 0) return;
+                        var req = Encoding.ASCII.GetString(buf, 0, totalRead);
                         byte[] resp = req.Contains("/generate_204", StringComparison.Ordinal)
                             ? "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"u8.ToArray()
                             : "HTTP/1.1 200 OK\r\nContent-Length: 21\r\nConnection: close\r\n\r\nfletch-rust-kernel-ok"u8.ToArray();
                         await s.WriteAsync(resp, ct).ConfigureAwait(false);
                         await s.FlushAsync(ct).ConfigureAwait(false);
+                        try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
                         using var dcts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                         dcts.CancelAfter(150);
                         try
@@ -1241,6 +1257,236 @@ public sealed class DualKernelIntegrationTests : IDisposable
             }
         }
         catch { }
+    }
+
+    [Fact]
+    public async Task IndependentFletchUpdater_DownloadsVerifiesSha256_And_HotRestartsRunningFletch()
+    {
+        var fletchSrc = ResolveBuiltFletchBinary();
+        Assert.True(fletchSrc != null && File.Exists(fletchSrc),
+            "Built fletch.exe not found; expected in bin/fletch/fletch.exe");
+
+        // 1. Pack real fletch.exe into a release zip + SHA256SUMS.txt served via local HTTPS mock
+        //    (Using loopback TLS prevents Defender Network Inspection Service / WdNisDrv from resetting
+        //     cleartext HTTP transfers of unsigned executables to disk.)
+        var arch = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "amd64";
+        var zipName = $"fletch-windows-{arch}-v99.0.0.zip";
+        var stageSrcDir = Path.Combine(_tempDir, "fletch-release-stage");
+        Directory.CreateDirectory(stageSrcDir);
+        File.Copy(fletchSrc!, Path.Combine(stageSrcDir, AppConstants.FletchBinaryName), overwrite: true);
+        var zipPath = Path.Combine(_tempDir, zipName);
+        ZipFile.CreateFromDirectory(stageSrcDir, zipPath, CompressionLevel.Fastest, includeBaseDirectory: false);
+        var zipBytes = await File.ReadAllBytesAsync(zipPath);
+        var zipSha256 = Convert.ToHexStringLower(SHA256.HashData(zipBytes));
+
+        using var rsa = RSA.Create(2048);
+        var certReq = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(IPAddress.Loopback);
+        certReq.CertificateExtensions.Add(san.Build());
+        using var ephemeralCert = certReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        using var serverCert = X509CertificateLoader.LoadPkcs12(ephemeralCert.Export(X509ContentType.Pfx), password: null);
+
+        using var httpListener = new TcpListener(IPAddress.Loopback, 0);
+        httpListener.Start();
+        var port = ((IPEndPoint)httpListener.LocalEndpoint).Port;
+        var baseUrl = $"https://127.0.0.1:{port}";
+
+        var releaseJson = $$"""
+            {
+              "tag_name": "v99.0.0",
+              "draft": false,
+              "prerelease": false,
+              "html_url": "{{baseUrl}}/releases/tag/v99.0.0",
+              "assets": [
+                {
+                  "name": "{{zipName}}",
+                  "browser_download_url": "{{baseUrl}}/{{zipName}}",
+                  "size": {{zipBytes.Length}}
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "browser_download_url": "{{baseUrl}}/SHA256SUMS.txt",
+                  "size": 120
+                }
+              ]
+            }
+            """;
+        var sumsBytes = Encoding.ASCII.GetBytes($"{zipSha256}  {zipName}\n");
+        var releaseBytes = Encoding.UTF8.GetBytes(releaseJson);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var serverTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    var client = await httpListener.AcceptTcpClientAsync(cts.Token).ConfigureAwait(false);
+                    _ = Task.Run(async () =>
+                    {
+                        using (client)
+                        {
+                            try { client.NoDelay = true; } catch { }
+                            await using var rawStream = client.GetStream();
+                            var chunk = new byte[1024];
+                            try
+                            {
+                                await using (var ssl = new SslStream(rawStream, leaveInnerStreamOpen: true))
+                                {
+                                    await ssl.AuthenticateAsServerAsync(
+                                        serverCert,
+                                        clientCertificateRequired: false,
+                                        checkCertificateRevocation: false).ConfigureAwait(false);
+
+                                    var headerBuf = new MemoryStream();
+                                    var reqText = "";
+                                    while (headerBuf.Length < 16384)
+                                    {
+                                        var n = await ssl.ReadAsync(chunk, cts.Token).ConfigureAwait(false);
+                                        if (n <= 0) return;
+                                        headerBuf.Write(chunk, 0, n);
+                                        reqText = Encoding.ASCII.GetString(headerBuf.GetBuffer(), 0, (int)headerBuf.Length);
+                                        if (reqText.Contains("\r\n\r\n", StringComparison.Ordinal))
+                                            break;
+                                    }
+
+                                    var firstLine = reqText.Split("\r\n", StringSplitOptions.None)[0];
+                                    byte[] body;
+                                    string contentType;
+                                    var statusLine = "HTTP/1.1 200 OK";
+                                    if (firstLine.Contains("/releases/latest", StringComparison.Ordinal))
+                                    {
+                                        body = releaseBytes;
+                                        contentType = "application/json";
+                                    }
+                                    else if (firstLine.Contains("/SHA256SUMS.txt", StringComparison.Ordinal))
+                                    {
+                                        body = sumsBytes;
+                                        contentType = "text/plain";
+                                    }
+                                    else if (firstLine.Contains($"/{zipName}", StringComparison.Ordinal))
+                                    {
+                                        body = zipBytes;
+                                        contentType = "application/zip";
+                                    }
+                                    else
+                                    {
+                                        statusLine = "HTTP/1.1 404 Not Found";
+                                        body = "not found"u8.ToArray();
+                                        contentType = "text/plain";
+                                    }
+
+                                    var hdr = Encoding.ASCII.GetBytes(
+                                        $"{statusLine}\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                                    await ssl.WriteAsync(hdr, cts.Token).ConfigureAwait(false);
+                                    for (var offset = 0; offset < body.Length; offset += 65536)
+                                    {
+                                        var len = Math.Min(65536, body.Length - offset);
+                                        await ssl.WriteAsync(body.AsMemory(offset, len), cts.Token).ConfigureAwait(false);
+                                    }
+                                    await ssl.FlushAsync(cts.Token).ConfigureAwait(false);
+                                    try { await ssl.ShutdownAsync().ConfigureAwait(false); } catch { }
+                                }
+                            }
+                            catch
+                            {
+                                return;
+                            }
+
+                            try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                            using var dcts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                            dcts.CancelAfter(TimeSpan.FromSeconds(30));
+                            try
+                            {
+                                while (await rawStream.ReadAsync(chunk, dcts.Token).ConfigureAwait(false) > 0) { }
+                            }
+                            catch { }
+                        }
+                    }, cts.Token);
+                }
+            }
+            catch { }
+        }, cts.Token);
+
+        var ctrlDir = Path.Combine(_tempDir, "ctrl-fletch-update");
+        using var ctrl = new DartController(ctrlDir);
+        var mixedPort = AllocateFreePort();
+        var apiPort = AllocateFreePort();
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.CoreType = AppConstants.CoreTypeFletch;
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiPort;
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.BlockQuic = false;
+        });
+
+        Directory.CreateDirectory(ctrl.Core.FletchDirectory);
+        File.Copy(fletchSrc!, Path.Combine(ctrl.Core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
+        ctrl.Core.InvalidateBinaryCache();
+
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "fletch-upd-sub",
+            Name = "Fletch Update Test",
+            Nodes = [new ProxyNode { Name = "Socks-1", Type = "socks", Server = "127.0.0.1", Port = AllocateFreePort() }]
+        }, makeActiveIfNone: true);
+
+        UpdateService.LoopbackTestPinnedCertSha256 = serverCert.GetCertHashString(HashAlgorithmName.SHA256);
+        try
+        {
+            // 2. CheckFletchCoreUpdateAsync detects newer v99.0.0 with SHA-256 from SHA256SUMS.txt
+            var checkInfo = await ctrl.Updates.CheckFletchCoreUpdateAsync("0.11.0", 0, cts.Token, overrideReleaseApiUrl: $"{baseUrl}/releases/latest");
+            Assert.True(checkInfo.HasUpdate);
+            Assert.Equal("99.0.0", checkInfo.LatestVersion);
+            Assert.Equal(zipSha256, checkInfo.Sha256);
+
+            // 3. Start live Fletch core, run independent update -> cleanly stops, replaces runtime\fletch\fletch.exe, writes version marker, restarts!
+            await ctrl.StartCoreAsync(cts.Token);
+            Assert.True(ctrl.Core.IsRunning);
+            var prevPid = ctrl.Core.ProcessId;
+            var updatedVer = await ctrl.UpdateFletchCoreSafelyAsync(
+                progress: null,
+                ct: cts.Token,
+                overrideReleaseApiUrl: $"{baseUrl}/releases/latest");
+            Assert.Equal("99.0.0", updatedVer);
+            Assert.True(File.Exists(Path.Combine(ctrl.Core.FletchDirectory, AppConstants.FletchBinaryName)));
+            Assert.Equal("99.0.0", (await File.ReadAllTextAsync(ctrl.Core.FletchVersionMarkerPath, cts.Token)).Trim());
+            Assert.True(ctrl.Core.IsRunning, "Fletch core should automatically restart after independent binary update");
+            Assert.NotEqual(prevPid, ctrl.Core.ProcessId);
+        }
+        finally
+        {
+            UpdateService.LoopbackTestPinnedCertSha256 = null;
+            await ctrl.StopCoreAsync();
+            httpListener.Stop();
+            cts.Cancel();
+            try { await serverTask; } catch { }
+        }
+
+        // 4. Verify CleanupStaleRuntimeFletchIfBundledNewer removes stale downloaded runtime binary if bundled manifest declares a newer version
+        var staleRoot = Path.Combine(_tempDir, "stale-runtime-check");
+        var fakeBundled = Path.Combine(_tempDir, "fake-bundled-bin");
+        Directory.CreateDirectory(Path.Combine(fakeBundled, "fletch"));
+        File.Copy(fletchSrc!, Path.Combine(fakeBundled, "fletch", AppConstants.FletchBinaryName), overwrite: true);
+        await File.WriteAllTextAsync(
+            Path.Combine(fakeBundled, "manifest.json"),
+            """{"schemaVersion":1,"components":[{"type":"application","name":"fletch","version":"0.11.0","binaryPath":"fletch/fletch.exe"}]}""");
+
+        var staleStore = new AppStore(staleRoot);
+        var staleRuntimeFletchDir = Path.Combine(staleRoot, "runtime", "fletch");
+        Directory.CreateDirectory(staleRuntimeFletchDir);
+        var staleExe = Path.Combine(staleRuntimeFletchDir, AppConstants.FletchBinaryName);
+        var staleMarker = Path.Combine(staleRuntimeFletchDir, "fletch-version.txt");
+        File.Copy(fletchSrc!, staleExe, overwrite: true);
+        await File.WriteAllTextAsync(staleMarker, "0.5.0");
+
+        using var cleanMgr = new CoreManager(staleStore, bundledBinDirectory: fakeBundled);
+        Assert.False(File.Exists(staleExe), "Stale runtime fletch.exe should be cleaned when bundled manifest is newer");
+        Assert.False(File.Exists(staleMarker));
+        Assert.Equal(Path.Combine(fakeBundled, "fletch", AppConstants.FletchBinaryName), cleanMgr.ResolveBinaryPathForCore(AppConstants.CoreTypeFletch));
     }
 
     public void Dispose()

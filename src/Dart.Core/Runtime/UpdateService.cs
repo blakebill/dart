@@ -2,7 +2,9 @@ using System.Buffers;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
+using System.Net.Security;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dart.Core.Models;
@@ -13,18 +15,35 @@ namespace Dart.Core.Runtime;
 
 public sealed partial class UpdateService
 {
+    internal static string? LoopbackTestPinnedCertSha256 { get; set; }
+
     private static readonly HttpClient DirectMetaClient = CreateDirectClient(TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(12), DecompressionMethods.All);
     private static readonly HttpClient DirectDownloadClient = CreateDirectClient(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(15), DecompressionMethods.None);
 
     private static HttpClient CreateDirectClient(TimeSpan timeout, TimeSpan connectTimeout, DecompressionMethods decompression)
     {
-        var client = new HttpClient(new SocketsHttpHandler
+        var handler = new SocketsHttpHandler
         {
             AutomaticDecompression = decompression,
             UseProxy = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
             ConnectTimeout = connectTimeout
-        })
+        };
+        handler.SslOptions.RemoteCertificateValidationCallback = static (sender, cert, _, errors) =>
+        {
+            if (errors == SslPolicyErrors.None)
+                return true;
+            var pinned = LoopbackTestPinnedCertSha256;
+            if (pinned != null && cert != null &&
+                (sender is SslStream { TargetHostName: "127.0.0.1" or "localhost" or "::1" } ||
+                 sender is HttpRequestMessage { RequestUri.IsLoopback: true }) &&
+                string.Equals(cert.GetCertHashString(HashAlgorithmName.SHA256), pinned, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        };
+        var client = new HttpClient(handler)
         {
             Timeout = timeout
         };
@@ -138,6 +157,9 @@ public sealed partial class UpdateService
                 }
             }
             catch { }
+
+            if (sha256 == null)
+                downloadUrl = null;
         }
 
         return new UpdateCheckInfo
@@ -182,6 +204,205 @@ public sealed partial class UpdateService
             throw;
         }
     }
+
+    public async Task<UpdateCheckInfo> CheckFletchCoreUpdateAsync(
+        string? currentVersion,
+        int proxyPort,
+        CancellationToken ct = default,
+        string? overrideReleaseApiUrl = null)
+    {
+        string tag;
+        GitHubReleaseDto? release;
+        if (!string.IsNullOrWhiteSpace(overrideReleaseApiUrl))
+        {
+            var json = await DownloadStringAsync(overrideReleaseApiUrl, proxyPort, ct).ConfigureAwait(false);
+            release = JsonSerializer.Deserialize(json, DartJsonContext.Default.GitHubReleaseDto)
+                ?? throw new InvalidOperationException("Could not parse Fletch release metadata.");
+            tag = release.TagName ?? throw new InvalidOperationException("Fletch release metadata has no tag_name.");
+        }
+        else
+        {
+            (tag, release) = await ResolveLatestReleaseAsync(AppConstants.FletchCoreRepo, proxyPort, ct).ConfigureAwait(false);
+        }
+
+        var cleanLatest = AppConstants.NormalizeVersionString(tag) ?? tag.TrimStart('v', 'V');
+        var cleanCurrent = AppConstants.NormalizeVersionString(currentVersion) ?? "";
+        var hasUpdate = string.IsNullOrWhiteSpace(cleanCurrent) || CompareVersionTags(cleanLatest, cleanCurrent) > 0;
+
+        var arch = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "amd64";
+        var canonical = $"fletch-windows-{arch}-v{cleanLatest}.zip";
+        string? downloadUrl = null;
+        string? sha256 = null;
+        long? size = null;
+
+        if (release?.Assets != null)
+        {
+            var asset = FindFletchReleaseAsset(release.Assets, arch, canonical);
+            if (asset != null)
+            {
+                downloadUrl = asset.BrowserDownloadUrl;
+                size = asset.Size;
+                sha256 = FileUtils.NormalizeSha256(asset.Digest);
+                if (sha256 == null)
+                {
+                    var sumsAsset = release.Assets.FirstOrDefault(a =>
+                        string.Equals(a.Name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(a.Name, "SHA256SUMS", StringComparison.OrdinalIgnoreCase));
+                    if (sumsAsset?.BrowserDownloadUrl != null)
+                    {
+                        try
+                        {
+                            var sumsText = await DownloadStringAsync(sumsAsset.BrowserDownloadUrl, proxyPort, ct).ConfigureAwait(false);
+                            sha256 = ExtractChecksumFromSumsFile(sumsText, asset.Name ?? canonical);
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+
+        return new UpdateCheckInfo
+        {
+            HasUpdate = hasUpdate,
+            CurrentVersion = cleanCurrent,
+            LatestVersion = cleanLatest,
+            DownloadUrl = downloadUrl,
+            Sha256 = sha256,
+            AssetSize = size,
+            ReleasePageUrl = release?.HtmlUrl ?? $"https://github.com/{AppConstants.FletchCoreRepo}/releases/latest"
+        };
+    }
+
+    public async Task<string> DownloadFletchCoreAsync(
+        int proxyPort,
+        IProgress<double>? progress = null,
+        CancellationToken ct = default,
+        Func<Task>? beforeCommitAsync = null,
+        string? overrideReleaseApiUrl = null)
+    {
+        GitHubReleaseDto? rel;
+        if (!string.IsNullOrWhiteSpace(overrideReleaseApiUrl))
+        {
+            var json = await DownloadStringAsync(overrideReleaseApiUrl, proxyPort, ct).ConfigureAwait(false);
+            rel = JsonSerializer.Deserialize(json, DartJsonContext.Default.GitHubReleaseDto);
+        }
+        else
+        {
+            rel = await FetchGitHubLatestReleaseAsync(AppConstants.FletchCoreRepo, proxyPort, ct).ConfigureAwait(false);
+        }
+
+        if (rel?.TagName == null || rel.Assets == null)
+            throw new InvalidOperationException($"Could not fetch release metadata from {AppConstants.FletchCoreRepo}.");
+
+        var arch = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "amd64";
+        var ver = AppConstants.NormalizeVersionString(rel.TagName) ?? rel.TagName.TrimStart('v', 'V');
+        var canonical = $"fletch-windows-{arch}-v{ver}.zip";
+
+        var asset = FindFletchReleaseAsset(rel.Assets, arch, canonical)
+            ?? throw new InvalidOperationException($"No matching Windows {arch} Fletch asset found in {rel.TagName}.");
+
+        var expectedHash = FileUtils.NormalizeSha256(asset.Digest);
+        if (expectedHash == null)
+        {
+            var sumsAsset = rel.Assets.FirstOrDefault(a =>
+                string.Equals(a.Name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(a.Name, "SHA256SUMS", StringComparison.OrdinalIgnoreCase));
+            if (sumsAsset?.BrowserDownloadUrl != null)
+            {
+                var sumsText = await DownloadStringAsync(sumsAsset.BrowserDownloadUrl, proxyPort, ct).ConfigureAwait(false);
+                expectedHash = ExtractChecksumFromSumsFile(sumsText, asset.Name ?? canonical);
+            }
+        }
+        if (expectedHash == null)
+            throw new InvalidOperationException($"Fletch asset {asset.Name} does not include a trusted SHA-256 digest.");
+
+        var stageDir = Path.Combine(_coreManager.RuntimeDirectory, $".fletch-{Environment.ProcessId}-{Guid.NewGuid():N}"[..24]);
+        Directory.CreateDirectory(stageDir);
+        var zipPath = Path.Combine(stageDir, asset.Name!);
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(overrideReleaseApiUrl))
+            {
+                await DownloadFileAsync(asset.BrowserDownloadUrl!, zipPath, proxyPort, progress, ct).ConfigureAwait(false);
+                await FileUtils.VerifyFileSha256Async(zipPath, expectedHash, asset.Name!, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await DownloadVerifiedReleaseAssetAsync(
+                    AppConstants.FletchCoreRepo,
+                    rel.TagName,
+                    asset,
+                    expectedHash,
+                    zipPath,
+                    proxyPort,
+                    progress,
+                    ct).ConfigureAwait(false);
+            }
+
+            ZipFile.ExtractToDirectory(zipPath, stageDir, overwriteFiles: true);
+            var extractedExe = Directory.EnumerateFiles(stageDir, "*.exe", SearchOption.AllDirectories)
+                .OrderBy(p => string.Equals(Path.GetFileName(p), AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                .FirstOrDefault(p => Path.GetFileName(p).StartsWith("fletch", StringComparison.OrdinalIgnoreCase))
+                ?? throw new FileNotFoundException("fletch.exe was not found inside the downloaded archive.");
+
+            if (!FileUtils.IsValidPeExecutable(extractedExe, minBytes: 512 * 1024))
+                throw new InvalidDataException("Extracted fletch.exe is not a valid Windows executable.");
+
+            // Probe `--version` with bounded timeout before replacing live core
+            using (var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                probeCts.CancelAfter(5000);
+                var psi = new ProcessStartInfo(extractedExe, "--version")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using var probe = Process.Start(psi) ?? throw new InvalidOperationException("Failed to verify fletch.exe --version.");
+                try
+                {
+                    var vOut = await probe.StandardOutput.ReadToEndAsync(probeCts.Token).ConfigureAwait(false);
+                    await probe.WaitForExitAsync(probeCts.Token).ConfigureAwait(false);
+                    if (probe.ExitCode != 0 || string.IsNullOrWhiteSpace(vOut) ||
+                        !vOut.Contains("Fletch", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("Downloaded fletch.exe failed version self-check.");
+                    }
+                }
+                catch
+                {
+                    try { if (!probe.HasExited) probe.Kill(entireProcessTree: true); } catch { }
+                    throw;
+                }
+            }
+
+            if (beforeCommitAsync != null)
+                await beforeCommitAsync().ConfigureAwait(false);
+
+            var targetExe = Path.Combine(_coreManager.FletchDirectory, AppConstants.FletchBinaryName);
+            Directory.CreateDirectory(_coreManager.FletchDirectory);
+            FileUtils.ReplaceFile(extractedExe, targetExe);
+            FileUtils.WriteTextAtomic(_coreManager.FletchVersionMarkerPath, ver);
+            _coreManager.InvalidateBinaryCache();
+            return ver;
+        }
+        finally
+        {
+            try { Directory.Delete(stageDir, recursive: true); } catch { }
+        }
+    }
+
+    private static GitHubAssetDto? FindFletchReleaseAsset(List<GitHubAssetDto> assets, string arch, string canonical) =>
+        assets
+            .Where(a => a.Name != null && a.BrowserDownloadUrl != null &&
+                        a.Name.Contains("fletch", StringComparison.OrdinalIgnoreCase) &&
+                        a.Name.Contains("windows", StringComparison.OrdinalIgnoreCase) &&
+                        a.Name.Contains(arch, StringComparison.OrdinalIgnoreCase) &&
+                        a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(a => string.Equals(a.Name, canonical, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .FirstOrDefault();
 
     public async Task<string> DownloadMihomoCoreAsync(
         string source,
@@ -444,26 +665,34 @@ public sealed partial class UpdateService
             {
                 // Stage alongside active mmap file so POST /fletch/geodata/reload can drop views & swap atomically.
                 FileUtils.ReplaceFile(stagedFgd, Path.Combine(_coreManager.CoreDataDirectory, "fletch.fgd.stage"));
+                // Defer timestamp/meta commit to DartController when running under a coordinated commit callback,
+                // so a canceled reload does not mark stale files as updated.
+                if (beforeCommitAsync == null)
+                    CommitFletchGeoDataTimestamp();
             }
             else
             {
                 FileUtils.ReplaceFile(stagedFgd, _coreManager.FletchGeoDataPath);
+                CommitFletchGeoDataTimestamp();
             }
-
-            var meta = LoadExistingGeoMeta();
-            var updatedTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            meta[AppConstants.FletchGeoDataFileName] = new Dictionary<string, long> { ["updatedAt"] = updatedTs };
-
-            FileUtils.WriteTextAtomic(
-                Path.Combine(_coreManager.CoreDataDirectory, "geodata-meta.json"),
-                JsonSerializer.Serialize(meta, DartJsonContext.Compact.DictionaryStringDictionaryStringInt64));
-            _store.SetGeoTimestamps(updatedAt: updatedTs, attemptedAt: updatedTs);
             progress?.Report(1.0);
         }
         finally
         {
             try { Directory.Delete(stageDir, recursive: true); } catch { }
         }
+    }
+
+    public void CommitFletchGeoDataTimestamp()
+    {
+        var meta = LoadExistingGeoMeta();
+        var updatedTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        meta[AppConstants.FletchGeoDataFileName] = new Dictionary<string, long> { ["updatedAt"] = updatedTs };
+
+        FileUtils.WriteTextAtomic(
+            Path.Combine(_coreManager.CoreDataDirectory, "geodata-meta.json"),
+            JsonSerializer.Serialize(meta, DartJsonContext.Compact.DictionaryStringDictionaryStringInt64));
+        _store.SetGeoTimestamps(updatedAt: updatedTs, attemptedAt: updatedTs);
     }
 
     private async Task DownloadVerifiedReleaseAssetAsync(
@@ -595,9 +824,17 @@ public sealed partial class UpdateService
         return null;
     }
 
+    private static bool ShouldUseLocalProxy(string url, int proxyPort)
+    {
+        if (proxyPort <= 0) return false;
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsLoopback)
+            return false;
+        return true;
+    }
+
     public static async Task<string> DownloadStringAsync(string url, int proxyPort, CancellationToken ct)
     {
-        if (proxyPort > 0)
+        if (ShouldUseLocalProxy(url, proxyPort))
         {
             try { return await DownloadStringCoreAsync(url, proxyPort, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -658,7 +895,7 @@ public sealed partial class UpdateService
         IProgress<double>? progress,
         CancellationToken ct)
     {
-        if (proxyPort > 0)
+        if (ShouldUseLocalProxy(url, proxyPort))
         {
             try
             {

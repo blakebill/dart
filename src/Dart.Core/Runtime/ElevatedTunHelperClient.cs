@@ -28,6 +28,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable
     private CancellationTokenSource? _readerCts;
     private volatile TaskCompletionSource<string>? _pendingReply;
     private volatile int _remoteCorePid;
+    private int _disposed;
 
     public bool IsConnected => _pipe is { IsConnected: true };
     public int? RemoteCorePid
@@ -44,14 +45,9 @@ internal sealed class ElevatedTunHelperClient : IDisposable
 
     public async Task EnsureConnectedAsync(string runtimeDir, string? coreBinPath, string lang, CancellationToken ct)
     {
-        if (IsConnected) return;
-
         await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (IsConnected) return;
-            DisconnectInternal();
-
             var exePath = Environment.ProcessPath;
             if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
                 throw new InvalidOperationException("Cannot locate Dart.exe to start Dart TUN service.");
@@ -60,9 +56,19 @@ internal sealed class ElevatedTunHelperClient : IDisposable
             if (string.IsNullOrWhiteSpace(ownerSid))
                 throw new InvalidOperationException("Cannot resolve current Windows user SID.");
 
-            // 1. Fast path: DartTunService is already installed in the protected directory with matching
-            //    Dart.exe & core binary hashes for this user SID -> ZERO UAC!
-            var needsInstall = !ElevatedTunHelperServer.IsServiceInstalledAndMatching(exePath, coreBinPath, ownerSid, out _);
+            // 1. Always verify Dart.exe & active core binary hashes against %ProgramFiles%\DartTunService
+            //    even when the pipe is already connected, so core upgrades or dual-core switches re-stage immediately.
+            var matching = ElevatedTunHelperServer.IsServiceInstalledAndMatching(exePath, coreBinPath, ownerSid, out _);
+            if (IsConnected && matching)
+                return;
+
+            if (IsConnected)
+            {
+                try { await SendCommandAsync("QUIT", 2000, CancellationToken.None).ConfigureAwait(false); } catch { }
+            }
+            DisconnectInternal();
+
+            var needsInstall = !matching;
             if (!needsInstall)
             {
                 if (!ElevatedTunHelperServer.TryStartInstalledServiceWithoutElevation(out _))
@@ -75,17 +81,17 @@ internal sealed class ElevatedTunHelperClient : IDisposable
             {
                 if (AdminService.IsAdministrator())
                 {
-                    await Task.Run(() => ElevatedTunHelperServer.InstallAndStartService(ownerSid, coreBinPath), ct).ConfigureAwait(false);
+                    await Task.Run(() => ElevatedTunHelperServer.InstallAndStartService(ownerSid, coreBinPath, runtimeDir), ct).ConfigureAwait(false);
                 }
                 else
                 {
-                    await InstallServiceViaUacAsync(exePath, coreBinPath, ownerSid, lang, ct).ConfigureAwait(false);
+                    await InstallServiceViaUacAsync(exePath, coreBinPath, runtimeDir, ownerSid, lang, ct).ConfigureAwait(false);
                 }
             }
 
-            // 3. Connect to DartTunService's restricted Named Pipe
+            // 3. Connect to DartTunService's restricted Named Pipe with Identification impersonation level only
             var pipeName = ElevatedTunHelperServer.BuildServicePipeName(ownerSid);
-            var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
             var sw = Stopwatch.StartNew();
             Exception? lastErr = null;
             while (sw.ElapsedMilliseconds < 12_000)
@@ -136,17 +142,18 @@ internal sealed class ElevatedTunHelperClient : IDisposable
         }
     }
 
-    private static async Task InstallServiceViaUacAsync(string exePath, string? coreBinPath, string ownerSid, string lang, CancellationToken ct)
+    private static async Task InstallServiceViaUacAsync(string exePath, string? coreBinPath, string? runtimeDir, string ownerSid, string lang, CancellationToken ct)
     {
         var errFile = Path.Combine(Path.GetTempPath(), $"dart-tun-svc-{Guid.NewGuid():N}.err");
         var coreArg = !string.IsNullOrWhiteSpace(coreBinPath) ? $" --core-bin \"{coreBinPath}\"" : "";
+        var runtimeArg = !string.IsNullOrWhiteSpace(runtimeDir) ? $" --runtime-dir \"{runtimeDir}\"" : "";
         Process? proc;
         try
         {
             var psi = new ProcessStartInfo
             {
                 FileName = exePath,
-                Arguments = $"{ElevatedTunHelperServer.InstallServiceSwitchArg} --owner-sid \"{ownerSid}\"{coreArg} --error-file \"{errFile}\"",
+                Arguments = $"{ElevatedTunHelperServer.InstallServiceSwitchArg} --owner-sid \"{ownerSid}\"{coreArg}{runtimeArg} --error-file \"{errFile}\"",
                 Verb = "runas",
                 UseShellExecute = true,
                 WindowStyle = ProcessWindowStyle.Hidden
@@ -241,15 +248,44 @@ internal sealed class ElevatedTunHelperClient : IDisposable
         DisconnectInternal();
     }
 
+    public async Task SyncGeoDataAsync(string coreDataDir, CancellationToken ct)
+    {
+        if (!IsConnected || string.IsNullOrWhiteSpace(coreDataDir)) return;
+        var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(coreDataDir));
+        var reply = await SendCommandAsync("SYNC_GEODATA " + b64, 15_000, ct).ConfigureAwait(false);
+        if (!string.Equals(reply, "OK", StringComparison.Ordinal))
+        {
+            var msg = reply.StartsWith("ERR ", StringComparison.Ordinal) ? reply[4..] : reply;
+            throw new IOException(string.IsNullOrWhiteSpace(msg) ? "Dart TUN service failed to sync GeoData." : msg);
+        }
+    }
+
     public void ShutdownSync()
     {
         _remoteCorePid = 0;
-        var w = _writer;
-        if (w != null && IsConnected)
+        var locked = false;
+        try
         {
-            try { w.WriteLine("QUIT"); } catch { }
+            if (Volatile.Read(ref _disposed) == 0)
+                locked = _writeLock.Wait(200);
         }
-        DisconnectInternal();
+        catch (ObjectDisposedException) { }
+        try
+        {
+            var w = _writer;
+            if (locked && w != null && IsConnected)
+            {
+                try { w.WriteLine("QUIT"); } catch { }
+            }
+            DisconnectInternal();
+        }
+        finally
+        {
+            if (locked)
+            {
+                try { _writeLock.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
     }
 
     private async Task<string> SendCommandAsync(string command, int timeoutMs, CancellationToken ct)
@@ -267,11 +303,17 @@ internal sealed class ElevatedTunHelperClient : IDisposable
             timeoutCts.CancelAfter(timeoutMs);
             return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
         }
+        catch
+        {
+            // Force-disconnect on timeout/cancel/IO error so a late server reply can never desync subsequent commands.
+            DisconnectInternal();
+            throw;
+        }
         finally
         {
             if (ReferenceEquals(_pendingReply, tcs))
                 _pendingReply = null;
-            _writeLock.Release();
+            try { _writeLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -338,8 +380,9 @@ internal sealed class ElevatedTunHelperClient : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         ShutdownSync();
-        _lifecycleLock.Dispose();
-        _writeLock.Dispose();
+        try { _lifecycleLock.Dispose(); } catch { }
+        try { _writeLock.Dispose(); } catch { }
     }
 }

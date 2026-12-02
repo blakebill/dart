@@ -40,17 +40,30 @@ public sealed class LogEntry
 
 public sealed class ConnectionMetadata
 {
+    private string _destinationPort = "";
+    private string _sourcePort = "";
+
     public string Host { get; set; } = "";
 
     [JsonPropertyName("destinationIP")]
     public string DestinationIp { get; set; } = "";
 
-    public string DestinationPort { get; set; } = "";
+    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
+    public string DestinationPort
+    {
+        get => _destinationPort;
+        set => _destinationPort = value ?? "";
+    }
 
     [JsonPropertyName("sourceIP")]
     public string SourceIp { get; set; } = "";
 
-    public string SourcePort { get; set; } = "";
+    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
+    public string SourcePort
+    {
+        get => _sourcePort;
+        set => _sourcePort = value ?? "";
+    }
     public string Type { get; set; } = "";
     public string Network { get; set; } = "tcp";
     public string Process { get; set; } = "";
@@ -204,12 +217,9 @@ public sealed class DnsRecordItem
             _ => "upstream"
         };
 
-    public static bool MatchesFilter(DnsRecordItem r, string query, string srcFilter, string qtypeFilter, bool hideFakeIp = false)
+    public static bool MatchesFilter(DnsRecordItem r, string query, string srcFilter, string qtypeFilter)
     {
         var src = ClassifySource(r.Source);
-        if (hideFakeIp && src == "fake-ip")
-            return false;
-
         if (!string.IsNullOrEmpty(srcFilter) && src != srcFilter)
             return false;
 

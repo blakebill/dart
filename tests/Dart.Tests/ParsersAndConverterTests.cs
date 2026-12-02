@@ -894,16 +894,40 @@ public sealed class ParsersAndConverterTests : IDisposable
         });
         Assert.Contains("hosts:", builtTun.Yaml);
         Assert.Contains("alias-node.vendor.example: real-node.vendor.example", builtTun.Yaml);
-        Assert.Contains("https://private-doh.vendor.example:44443/dns-query/test-uuid-1234", builtTun.Yaml);
+        Assert.Contains("proxy-server-nameserver-policy:", builtTun.Yaml);
+        Assert.Contains("alias-node.vendor.example,real-node.vendor.example", builtTun.Yaml);
+        Assert.Contains("https://private-doh.vendor.example:44443/dns-query/test-uuid-1234#DIRECT", builtTun.Yaml);
+        Assert.Contains("private-doh.vendor.example:", builtTun.Yaml);
         Assert.Contains("'+.corp.internal':", builtTun.Yaml);
         Assert.Contains("'10.0.0.53'", builtTun.Yaml);
+        Assert.Contains("'geosite:cn'", builtTun.Yaml);
+        Assert.Contains("'geosite:gfw,geolocation-!cn':", builtTun.Yaml);
         Assert.DoesNotContain("127.0.0.1:7874", builtTun.Yaml);
         Assert.DoesNotContain("198.18.0.1/15", builtTun.Yaml);
         Assert.Contains("enhanced-mode: fake-ip", builtTun.Yaml);
         Assert.Contains("ipv6: false", builtTun.Yaml);
+        // Verify global dns.nameserver stays on domestic direct DNS and is NOT hijacked by private-doh
+        var normalizedTunYaml = builtTun.Yaml.Replace("\r\n", "\n");
+        var nsSectionStart = normalizedTunYaml.IndexOf("\n  nameserver:\n", StringComparison.Ordinal);
+        var fbSectionStart = normalizedTunYaml.IndexOf("\n  fallback:\n", StringComparison.Ordinal);
+        Assert.True(nsSectionStart > 0 && fbSectionStart > nsSectionStart);
+        var globalNsSlice = normalizedTunYaml[nsSectionStart..fbSectionStart];
+        Assert.Contains("223.5.5.5#DIRECT", globalNsSlice);
+        Assert.DoesNotContain("private-doh.vendor.example", globalNsSlice);
         var (okTun, outTun) = await core.ValidateConfigYamlAsync(builtTun.Yaml);
         Assert.True(okTun, $"mihomo -t failed for TUN profile DNS:\n{outTun}");
         Assert.DoesNotContain("level=warning", outTun, StringComparison.OrdinalIgnoreCase);
+
+        // Also validate the same scoped DNS YAML with real fletch.exe --check
+        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
+        core.InvalidateBinaryCache();
+        if (core.ResolveBinaryPath() != null)
+        {
+            var (okFletchTun, outFletchTun) = await core.ValidateConfigYamlAsync(builtTun.Yaml);
+            Assert.True(okFletchTun, $"fletch --check failed for TUN profile DNS:\n{outFletchTun}");
+        }
+        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
+        core.InvalidateBinaryCache();
 
         // 2. System Proxy mode with UseProfileDns = true: still preserves hosts & private DNS, uses redir-host!
         var builtSysProxy = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions

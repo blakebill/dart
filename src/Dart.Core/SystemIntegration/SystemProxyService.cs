@@ -147,7 +147,7 @@ public sealed partial class SystemProxyService : IDisposable
             {
                 _liveOwnership = null;
                 if (!string.IsNullOrWhiteSpace(ownedServer))
-                    DisableIfOursCore(ownedServer, restore, restoreInterrupted: true);
+                    DisableIfOursCore(ownedServer, restore, restoreInterrupted: false);
             }
             if (!string.IsNullOrWhiteSpace(ownedServer))
                 _store.SetSystemProxyOwnership(null, null);

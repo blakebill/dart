@@ -128,7 +128,7 @@ public sealed partial class ToolsView : Page, IShellPage
         [
             ("\uE968", I18n.T("tools.port", lang), isEn ? "Check whether proxy and API ports are in use" : "检查本地代理与控制端口占用情况",
                 () => AppDialogs.ShowPortInspectorDialogAsync(XamlRoot, _ctrl)),
-            ("\uE8F1", I18n.T("tools.geodata", lang), isEn ? "View and update routing databases and Fletch rule index" : "查看与更新分流规则库及 Fletch 规则索引",
+            ("\uE8F1", I18n.T("tools.geodata", lang), isEn ? "View and update routing databases and compiled rule index" : "查看与更新分流规则库及预编译规则索引",
                 () => AppDialogs.ShowGeoDataDialogAsync(XamlRoot, _ctrl)),
             ("\uECAA", I18n.T("tools.uwp", lang), isEn ? "Manage loopback proxy exemptions for Store apps" : "管理 Microsoft Store 应用代理豁免",
                 () => AppDialogs.ShowUwpLoopbackDialogAsync(XamlRoot, _ctrl))

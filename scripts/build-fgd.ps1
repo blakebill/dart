@@ -37,12 +37,42 @@ function Get-AssetSha256($asset) {
     return $null
 }
 
+function Get-Sha256FromSumsAsset($release, $assetName) {
+    $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" -or $_.name -eq "SHA256SUMS" } | Select-Object -First 1
+    if (-not $sumsAsset) { return $null }
+    try {
+        $resp = Invoke-WebRequest -Uri $sumsAsset.browser_download_url -UseBasicParsing -Headers @{ "User-Agent" = "dart-build" }
+        foreach ($line in ([string]$resp.Content -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                $name = $Matches[2].Trim()
+                if ($name -eq $assetName -or (Split-Path -Leaf $name) -eq $assetName) {
+                    return $Matches[1].ToLowerInvariant()
+                }
+            }
+        }
+    } catch { }
+    return $null
+}
+
 function Assert-Sha256($path, $expected) {
-    if ([string]::IsNullOrWhiteSpace($expected)) { return }
+    if ([string]::IsNullOrWhiteSpace($expected)) {
+        throw "Missing trusted SHA-256 digest for $(Split-Path -Leaf $path)."
+    }
     $actual = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected.ToLowerInvariant()) {
         throw "SHA-256 mismatch for $(Split-Path -Leaf $path): expected $expected, got $actual"
     }
+}
+
+function Invoke-FletchNative {
+    param([string[]]$FletchArgs)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $lines = @(& $FletchExe @FletchArgs 2>&1)
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    return [pscustomobject]@{ ExitCode = $code; Output = $lines }
 }
 
 $hasLocalGeoIp = Test-Path (Join-Path $SourceDir "geoip.dat")
@@ -82,28 +112,31 @@ try {
             throw "Release $($rel.tag_name) in $RulesRepo is missing fletch.fgd.zst."
         }
         $expectedSha = Get-AssetSha256 $zstAsset
+        if ([string]::IsNullOrWhiteSpace($expectedSha)) {
+            $expectedSha = Get-Sha256FromSumsAsset $rel "fletch.fgd.zst"
+        }
         $zstPath = Join-Path $tempDir "fletch.fgd.zst"
         Invoke-WebRequest -Uri $zstAsset.browser_download_url -OutFile $zstPath -Headers @{ "User-Agent" = "dart-build" }
         Assert-Sha256 $zstPath $expectedSha
 
         Write-Host "Unpacking fletch.fgd.zst -> $OutputPath..." -ForegroundColor Cyan
-        $unpackOut = & $FletchExe geodata unpack $zstPath -o $OutputPath
-        if ($LASTEXITCODE -ne 0) {
-            throw "fletch geodata unpack failed with exit code $LASTEXITCODE."
+        $unpackRes = Invoke-FletchNative -FletchArgs @("geodata", "unpack", $zstPath, "-o", $OutputPath)
+        if ($unpackRes.ExitCode -ne 0) {
+            throw "fletch geodata unpack failed with exit code $($unpackRes.ExitCode)."
         }
-        if ($unpackOut) { Write-Host ($unpackOut -join "`n") -ForegroundColor DarkGray }
+        if ($unpackRes.Output) { Write-Host ($unpackRes.Output -join "`n") -ForegroundColor DarkGray }
     } else {
         Write-Host "Compiling $OutputPath from local GeoData inputs in $SourceDir..." -ForegroundColor Cyan
-        $compileOut = & $FletchExe geodata compile -d $SourceDir -o $OutputPath
-        if ($LASTEXITCODE -ne 0) {
-            throw "fletch geodata compile failed with exit code $LASTEXITCODE."
+        $compileRes = Invoke-FletchNative -FletchArgs @("geodata", "compile", "-d", $SourceDir, "-o", $OutputPath)
+        if ($compileRes.ExitCode -ne 0) {
+            throw "fletch geodata compile failed with exit code $($compileRes.ExitCode)."
         }
-        if ($compileOut) { Write-Host ($compileOut -join "`n") -ForegroundColor DarkGray }
+        if ($compileRes.Output) { Write-Host ($compileRes.Output -join "`n") -ForegroundColor DarkGray }
     }
 
-    $inspectOut = & $FletchExe geodata inspect $OutputPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "fletch geodata inspect verification failed with exit code $LASTEXITCODE."
+    $inspectRes = Invoke-FletchNative -FletchArgs @("geodata", "inspect", $OutputPath)
+    if ($inspectRes.ExitCode -ne 0) {
+        throw "fletch geodata inspect verification failed with exit code $($inspectRes.ExitCode)."
     }
 
     $info = Get-Item $OutputPath

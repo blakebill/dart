@@ -26,41 +26,75 @@ public static class ReleaseNotesCatalog
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["1.2.0"] = new ReleaseNotesEntry(
-            Version: "1.2.0",
-            TitleZh: "Dart Network Control v1.2.0 更新说明",
-            TitleEn: "What's New in Dart Network Control v1.2.0",
-            SubtitleZh: "全面迈向 .NET 10 NativeAOT 原生架构，带来更轻快的响应体验与更稳健的并发切换控制。",
-            SubtitleEn: "Now built with .NET 10 NativeAOT native compilation for faster startup, lower memory footprint, and rock-solid concurrent state transitions.",
+        ["2.3.0"] = new ReleaseNotesEntry(
+            Version: "2.3.0",
+            TitleZh: "Dart Network Control v2.3.0 更新说明",
+            TitleEn: "What's New in Dart Network Control v2.3.0",
+            SubtitleZh: "内存占用大幅降低（后台待机最低仅约 2 MB），全面升级传输性能，并正式带来全新的 Fletch 专属内核。",
+            SubtitleEn: "Dramatically lower memory usage (as low as ~2 MB idle in the background), faster throughput, and the debut of Fletch Core.",
             Sections:
             [
                 new ReleaseNoteSection(
                     Glyph: "\uE945",
-                    HeadingZh: "原生 NativeAOT 架构与性能",
-                    HeadingEn: "NativeAOT Architecture & Performance",
+                    HeadingZh: "超低内存占用与性能飞跃",
+                    HeadingEn: "Ultra-Low Memory & Faster Performance",
                     ItemsZh:
                     [
-                        "正式启用 .NET 10 NativeAOT 原生发布，全部源码实现编译期源生成（零运行时反射、零运行时封送），分发体积更小、冷启动更轻快。",
-                        "重构实时流量流与万行级分流规则、订阅链接解析路径，采用 UTF-8 流式零分配读取与 Span 切片，大幅降低后台常驻时的内存抖动与 GC 压力。"
+                        "后台待机内存最低仅约 2 MB：最小化到系统托盘后会自动释放界面缓存并深度休眠，全天挂在后台几乎不占电脑资源。",
+                        "启动更迅速、连续切换更跟手：全面采用原生编译技术并优化操作响应，快速连续切换节点、代理模式或开关虚拟网卡（TUN）时顺滑不卡顿。",
+                        "高速下载与大流量传输大幅提速：升级虚拟网卡（TUN）底层收发引擎，跑满高带宽网络更轻松，在 Windows 11 新版系统下长时间运行更稳健，后台 TUN 服务内存也进一步精简。"
                     ],
                     ItemsEn:
                     [
-                        "Enabled .NET 10 NativeAOT native publishing by default with full compile-time source generation (zero runtime reflection and zero runtime marshalling) for a smaller footprint and faster startup.",
-                        "Rebuilt live traffic streaming and large rule/subscription parsing paths using zero-allocation UTF-8 reading and Span slicing to reduce background memory churn."
+                        "Idle background memory as low as ~2 MB: minimizing to the system tray automatically releases UI caches into deep sleep so Dart stays practically invisible to system resources.",
+                        "Snappier startup and instant switching: natively compiled from the ground up so rapid node switches, mode changes, and TUN toggles feel effortless without lag.",
+                        "Major TUN speed boost: a redesigned packet engine delivers much higher upload and download speeds on fast connections, rock-solid Windows 11 stability, and a leaner TUN background service."
+                    ]),
+                new ReleaseNoteSection(
+                    Glyph: "\uE950",
+                    HeadingZh: "认识全新的 Fletch 专属内核",
+                    HeadingEn: "Meet the New Fletch Core",
+                    ItemsZh:
+                    [
+                        "专为轻量与高速打造：本版默认搭载全新的 Fletch 专属内核，兼顾更低的内存占用、毫秒级启动与海量分流规则极速匹配；同时仍支持按需一键下载切换 Mihomo 内核，原有订阅直接通用。",
+                        "内核可单独在线升级：无需等待软件大版本更新，在「设置 → 内核与关于」中即可单独检查并一键热更新 Fletch 内核，几秒内自动重启恢复连接。",
+                        "分流数据无感热更新：将网站、IP、国家地区与运营商数据整合为单一高速规则库，在线更新规则数据时直接生效，不会打断正在观看的视频或下载任务。"
+                    ],
+                    ItemsEn:
+                    [
+                        "Built for speed and efficiency: Fletch Core is now the default engine, combining low memory usage, near-instant startup, and fast rule matching — while Mihomo Core remains one click away using the same profiles.",
+                        "Independent one-click core updates: update Fletch Core anytime in Settings -> Core & About without waiting for a full app release, restarting seamlessly in seconds.",
+                        "Zero-interruption rule updates: domain, IP, country, and carrier routing data now live in a single fast index that updates live without dropping active streams or downloads."
                     ]),
                 new ReleaseNoteSection(
                     Glyph: "\uE968",
-                    HeadingZh: "并发协调与界面稳定性",
-                    HeadingEn: "Concurrency & UI Stability",
+                    HeadingZh: "更聪明的联网体验与直观监控",
+                    HeadingEn: "Smarter Networking & Clearer Insights",
                     ItemsZh:
                     [
-                        "引入多车道并发操作协调器（OperationCoordinator），连续快速切换节点、模式、订阅、开关 TUN 或批量测速时可毫秒级优雅取消旧操作，避免状态错乱与误报错。",
-                        "修复从托盘恢复窗口后标题栏右上角关闭按钮偶发保持红色悬停高亮的问题，以及 NativeAOT 下分流规则与连接列表切页异常。"
+                        "订阅专属 DNS 精准隔离：自动识别订阅提供的私有 DNS 并仅用于解析节点服务器地址，日常浏览网页依然使用干净快速的分流解析，节点连通率与日常网速两不误。",
+                        "新增「DNS 记录」与多维「实时连接」统计：一眼看清域名解析结果与缓存命中情况，并支持按节点、网站、分流规则或应用程序查看流量排行。",
+                        "网卡加速与日志详略随心调：「设置 → 网络与端口」新增大包加速（MTU 9000）实时切换；「运行日志」支持 6 档详细程度一键切换，平时安静省资源，排障时细节一目了然。"
                     ],
                     ItemsEn:
                     [
-                        "Introduced a lane-isolated OperationCoordinator so rapid clicks across node switching, mode toggles, profile switches, TUN changes, and batch latency tests cancel superseded work cleanly without race conditions.",
-                        "Fixed the title bar Close button occasionally staying highlighted red after restoring from the system tray, and hardened virtualized list binding for NativeAOT."
+                        "Smarter profile DNS isolation: profile-supplied private DNS is now used strictly to resolve proxy node addresses, keeping your everyday web browsing fast and clean.",
+                        "New DNS Records & richer Connection stats: inspect live domain lookups at a glance and break down traffic usage by node, website, rule, or app.",
+                        "Live network & log controls: toggle Jumbo MTU (9000) on the fly in Settings -> Network & Ports, and switch between 6 log detail levels live without restarting."
+                    ]),
+                new ReleaseNoteSection(
+                    Glyph: "\uE7F4",
+                    HeadingZh: "更精致的桌面细节",
+                    HeadingEn: "Refined Desktop Experience",
+                    ItemsZh:
+                    [
+                        "完美适配 Windows 分屏与多屏缩放：修复使用系统分屏贴靠后窗口边缘留缝或出现空白区域的问题，跨不同缩放比例屏幕移动更自然，全局选项卡字号也更协调统一。",
+                        "软件在线升级更省心：当免安装增量通道受网络影响时自动切换为完整安装包升级；你也可以随时在「设置 → 内核与关于」点击「更新日志」重看本页内容。"
+                    ],
+                    ItemsEn:
+                    [
+                        "Seamless Windows split-screen & multi-monitor scaling: fixed edge gaps and blank areas when using Windows Snap, with cleaner tab typography across every page.",
+                        "More reliable app updates: automatically falls back to the full installer when delta feeds are unreachable, and you can revisit What's New anytime in Settings -> Core & About."
                     ])
             ]),
         ["1.1.0"] = new ReleaseNotesEntry(

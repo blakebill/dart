@@ -20,6 +20,11 @@ public static partial class ProxyProviderValidator
         return trimmed;
     }
 
+    private static readonly HashSet<string> BlockedProviderExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".dll", ".sys", ".bat", ".cmd", ".ps1", ".com", ".scr", ".msi"
+    };
+
     public static string? SafeProviderPath(string? rawPath)
     {
         if (string.IsNullOrWhiteSpace(rawPath)) return null;
@@ -38,7 +43,22 @@ public static partial class ProxyProviderValidator
             cleanSegments.Add(seg);
         }
 
-        return cleanSegments.Count == 0 ? null : string.Join('/', cleanSegments);
+        if (cleanSegments.Count == 0) return null;
+        var normalized = string.Join('/', cleanSegments);
+        var leaf = cleanSegments[^1];
+        if (string.Equals(leaf, "config.yaml", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(leaf, "wintun.dll", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(normalized, "config.yaml", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(normalized, "wintun.dll", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var ext = Path.GetExtension(leaf);
+        if (!string.IsNullOrEmpty(ext) && BlockedProviderExtensions.Contains(ext))
+            return null;
+
+        return normalized;
     }
 
     public static Dictionary<string, Dictionary<string, JsonElement>> NormalizeProxyProviders(

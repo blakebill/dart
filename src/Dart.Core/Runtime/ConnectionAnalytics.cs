@@ -186,7 +186,7 @@ public static class ConnectionAnalytics
             if (totalCmp != 0)
                 return descending ? -totalCmp : totalCmp;
 
-            var startCmp = string.CompareOrdinal(a.Start, b.Start);
+            var startCmp = CompareStartTimestamp(a.Start, b.Start);
             if (startCmp != 0)
                 return -startCmp;
 
@@ -195,15 +195,42 @@ public static class ConnectionAnalytics
         return list;
     }
 
+    internal static long ParseStartSortTicks(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return long.MinValue;
+        return DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dto)
+            ? dto.UtcTicks
+            : long.MinValue;
+    }
+
+    private static int CompareStartTimestamp(string? aStart, string? bStart)
+    {
+        var aTicks = ParseStartSortTicks(aStart);
+        var bTicks = ParseStartSortTicks(bStart);
+        if (aTicks != long.MinValue && bTicks != long.MinValue)
+        {
+            var tickCmp = aTicks.CompareTo(bTicks);
+            if (tickCmp != 0)
+                return tickCmp;
+        }
+        return string.CompareOrdinal(aStart ?? "", bStart ?? "");
+    }
+
     private static int CompareTime(ConnectionItem a, ConnectionItem b)
     {
-        if (a.ClosedAtUnixMs > 0 || b.ClosedAtUnixMs > 0)
-        {
-            var closedCmp = a.ClosedAtUnixMs.CompareTo(b.ClosedAtUnixMs);
-            if (closedCmp != 0)
-                return closedCmp;
-        }
-        return string.CompareOrdinal(a.Start, b.Start);
+        var startCmp = CompareStartTimestamp(a.Start, b.Start);
+        if (startCmp != 0)
+            return startCmp;
+
+        if (a.ClosedAtUnixMs > 0 && b.ClosedAtUnixMs > 0)
+            return a.ClosedAtUnixMs.CompareTo(b.ClosedAtUnixMs);
+
+        // When timestamps tie, treat active connections (ClosedAtUnixMs == 0) as newer than closed ones
+        if (a.ClosedAtUnixMs != b.ClosedAtUnixMs)
+            return a.ClosedAtUnixMs == 0 ? 1 : -1;
+
+        return 0;
     }
 
     public static List<(string Name, int Count)> CollectDistinctOutbounds(IEnumerable<ConnectionItem> items)

@@ -162,7 +162,7 @@ public static partial class AppDialogs
             body.Children.Add(new ScrollViewer
             {
                 Content = sectionsHost,
-                MaxHeight = 380,
+                MaxHeight = 440,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
             });

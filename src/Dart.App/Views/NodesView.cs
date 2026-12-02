@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
 
@@ -92,6 +93,8 @@ public sealed partial class NodesView : Page, IShellPage
     private string _lastStrategyKey = "";
     private string _lastRegionBarKey = "";
     private string _lastPairsRenderKey = "";
+    private string _lastCountBadgeKey = "";
+    private int _boundPairsCount = -1;
     private int _refreshSeq;
     private long _lastTestSweepUiAt;
 
@@ -151,8 +154,10 @@ public sealed partial class NodesView : Page, IShellPage
 
         var initLang = _ctrl.Store.GetSettings().Language;
 
-        _tabNodesItem.Icon = UiKit.FluentIcon("\uE774", 13);
-        _tabGroupsItem.Icon = UiKit.FluentIcon("\uE8AB", 13);
+        _tabNodesItem.FontSize = 14;
+        _tabGroupsItem.FontSize = 14;
+        _tabNodesItem.Icon = UiKit.FluentIcon("\uE774", 16);
+        _tabGroupsItem.Icon = UiKit.FluentIcon("\uE8AB", 16);
         _viewModeBar.Items.Add(_tabNodesItem);
         _viewModeBar.Items.Add(_tabGroupsItem);
         _viewModeBar.SelectedItem = _tabNodesItem;
@@ -566,7 +571,24 @@ public sealed partial class NodesView : Page, IShellPage
                 pairs.Add(new NodePairRow(_lastFilteredNodes[i], i + 1 < _lastFilteredNodes.Count ? _lastFilteredNodes[i + 1] : null, SingleColumn: false));
         }
         _currentPairs = pairs;
-        _nodesRepeater.ItemsSource = AotItemsVector.FromCount(pairs.Count);
+        if (pairs.Count == 0)
+        {
+            _boundPairsCount = -1;
+            _nodesRepeater.ItemsSource = null;
+        }
+        else if (_boundPairsCount == pairs.Count && _nodesRepeater.ItemsSource != null)
+        {
+            for (var i = 0; i < pairs.Count; i++)
+            {
+                if (_nodesRepeater.TryGetElement(i) is NodePairRowControl row)
+                    row.Bind(pairs[i], _lastStatus, _lastQualities, _lastSmartMembers, _lastFallbackRanks, _lastLang);
+            }
+        }
+        else
+        {
+            _boundPairsCount = pairs.Count;
+            _nodesRepeater.ItemsSource = AotItemsVector.FromCount(pairs.Count);
+        }
     }
 
     public void SetSubTab(string subTab)
@@ -638,13 +660,17 @@ public sealed partial class NodesView : Page, IShellPage
             _coreCompatBar.Visibility = Visibility.Collapsed;
         }
 
-        _countBadgeHost.Child = UiKit.MakeBadge(
-            provCount > 0
-                ? (isEn ? $"{allNodes.Count} nodes · {provCount} providers" : $"{allNodes.Count} 节点 · {provCount} 代理集")
-                : (incompatCount > 0
-                    ? (isEn ? $"{allNodes.Count - incompatCount} / {allNodes.Count} nodes" : $"可用 {allNodes.Count - incompatCount} / {allNodes.Count} 节点")
-                    : (isEn ? $"{allNodes.Count} nodes" : $"{allNodes.Count} 节点")),
-            "accent");
+        var countBadgeText = provCount > 0
+            ? (isEn ? $"{allNodes.Count} nodes · {provCount} providers" : $"{allNodes.Count} 节点 · {provCount} 代理集")
+            : (incompatCount > 0
+                ? (isEn ? $"{allNodes.Count - incompatCount} / {allNodes.Count} nodes" : $"可用 {allNodes.Count - incompatCount} / {allNodes.Count} 节点")
+                : (isEn ? $"{allNodes.Count} nodes" : $"{allNodes.Count} 节点"));
+        var countKey = $"{countBadgeText}|accent|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
+        if (!string.Equals(_lastCountBadgeKey, countKey, StringComparison.Ordinal))
+        {
+            _lastCountBadgeKey = countKey;
+            _countBadgeHost.Child = UiKit.MakeBadge(countBadgeText, "accent");
+        }
         _countBadgeHost.HorizontalAlignment = HorizontalAlignment.Left;
 
         // 3 Genuine Button Strategy Cards (skip rebuilding when unchanged so post-navigation refresh never flickers mid-animation)
@@ -819,6 +845,7 @@ public sealed partial class NodesView : Page, IShellPage
             _lastFilteredNodes = [];
             _lastPairsRenderKey = "";
             _lastRegionBarKey = "";
+            _boundPairsCount = -1;
             _regionBarCard.Visibility = Visibility.Collapsed;
             _nodesRepeater.ItemsSource = null;
             _nodesRepeater.Visibility = Visibility.Collapsed;
@@ -863,7 +890,8 @@ public sealed partial class NodesView : Page, IShellPage
             var allItem = new SelectorBarItem
             {
                 Text = isEn ? $"All ({allNodes.Count})" : $"全部 ({allNodes.Count})",
-                Tag = "ALL"
+                Tag = "ALL",
+                FontSize = 14
             };
             _regionSelectorBar.Items.Add(allItem);
             SelectorBarItem selectedRegionItem = allItem;
@@ -873,7 +901,8 @@ public sealed partial class NodesView : Page, IShellPage
                 var rItem = new SelectorBarItem
                 {
                     Text = $"{reg.Label} ({reg.Count})",
-                    Tag = reg.Code
+                    Tag = reg.Code,
+                    FontSize = 14
                 };
                 if (_activeRegionFilter == reg.Code)
                     selectedRegionItem = rItem;
@@ -957,9 +986,14 @@ public sealed partial class NodesView : Page, IShellPage
         var groups = await _ctrl.GetPolicyGroupsViewAsync();
         if (seq != _refreshSeq || !_isActive) return;
 
-        _countBadgeHost.Child = UiKit.MakeBadge(
-            isEn ? $"{groups.Count} groups" : $"{groups.Count} 个策略组",
-            groups.Count > 0 ? "teal" : "neutral");
+        var groupsBadgeText = isEn ? $"{groups.Count} groups" : $"{groups.Count} 个策略组";
+        var groupsBadgeTone = groups.Count > 0 ? "teal" : "neutral";
+        var groupsCountKey = $"{groupsBadgeText}|{groupsBadgeTone}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
+        if (!string.Equals(_lastCountBadgeKey, groupsCountKey, StringComparison.Ordinal))
+        {
+            _lastCountBadgeKey = groupsCountKey;
+            _countBadgeHost.Child = UiKit.MakeBadge(groupsBadgeText, groupsBadgeTone);
+        }
         _countBadgeHost.HorizontalAlignment = HorizontalAlignment.Left;
 
         _groupsCardsStack.Children.Clear();
@@ -988,7 +1022,7 @@ public sealed partial class NodesView : Page, IShellPage
             SelectorBarItem? initialSelected = null;
             foreach (var (mKey, mLbl) in modes)
             {
-                var sItem = new SelectorBarItem { Text = mLbl, Tag = mKey };
+                var sItem = new SelectorBarItem { Text = mLbl, Tag = mKey, FontSize = 14 };
                 if (g.OverrideMode == mKey) initialSelected = sItem;
                 modeSelector.Items.Add(sItem);
             }
@@ -1190,21 +1224,169 @@ public sealed partial class NodesView : Page, IShellPage
 
     private sealed record NodePairRow(ProxyNode Left, ProxyNode? Right, bool SingleColumn);
 
-    private sealed partial class NodePairElementFactory(DartController ctrl, Func<Task> refreshCallback) : IElementFactory
+    private sealed partial class NodePairElementFactory : IElementFactory
     {
+        private readonly DartController _ctrl;
+        private readonly Func<Task> _refreshCallback;
         private readonly Stack<NodePairRowControl> _pool = new();
 
+        // Single shared MenuFlyout across all node cards instead of 48 per-card flyout instances
+        private readonly MenuFlyout _ctxMenu = new();
+        private readonly MenuFlyoutItem _ctxTestItem = new() { Icon = UiKit.FluentIcon("\uEC4A", 14) };
+        private readonly MenuFlyoutItem _ctxPinItem = new() { Icon = UiKit.FluentIcon("\uE718", 14) };
+        private readonly MenuFlyoutItem _ctxClearItem = new() { Icon = UiKit.FluentIcon("\uE77A", 14) };
+        private readonly MenuFlyoutItem _ctxFbPrimaryItem = new() { Icon = UiKit.FluentIcon("\uEA18", 14) };
+        private readonly FontIcon _ctxFbToggleIcon = UiKit.FluentIcon("\uE710", 14);
+        private readonly MenuFlyoutItem _ctxFbToggleItem;
+
+        private NodeCardSlot? _ctxSnapSlot;
+        private ProxyNode? _ctxSnapNode;
+        private string _ctxSnapNodeName = "";
+        private string _ctxSnapLang = "zh";
+        private bool _ctxSnapInFallback;
+
+        public NodePairElementFactory(DartController ctrl, Func<Task> refreshCallback)
+        {
+            _ctrl = ctrl;
+            _refreshCallback = refreshCallback;
+
+            _ctxFbToggleItem = new MenuFlyoutItem { Icon = _ctxFbToggleIcon };
+
+            _ctxTestItem.Click += async (_, _) =>
+            {
+                var slot = _ctxSnapSlot;
+                var targetName = _ctxSnapNodeName;
+                if (slot == null || string.IsNullOrEmpty(targetName)) return;
+                try { await slot.TriggerTestAsync(targetName); }
+                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+            };
+
+            _ctxPinItem.Click += async (_, _) =>
+            {
+                var target = _ctxSnapNodeName;
+                if (string.IsNullOrEmpty(target)) return;
+                try { await _ctrl.SetNodeOverrideAsync(target); await _refreshCallback(); }
+                catch (OperationSupersededException) { }
+                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+            };
+
+            _ctxClearItem.Click += async (_, _) =>
+            {
+                try { await _ctrl.ClearNodeOverrideAsync(); await _refreshCallback(); }
+                catch (OperationSupersededException) { }
+                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+            };
+
+            _ctxFbPrimaryItem.Click += async (_, _) =>
+            {
+                var target = _ctxSnapNode;
+                if (target == null) return;
+                try
+                {
+                    var isEn = _ctxSnapLang == "en";
+                    var appliedLive = await _ctrl.SetFallbackPrimaryNodeAsync(target);
+                    var clean = UiKit.StripLeadingFlagRunes(target.Name);
+                    _ctrl.RaiseToast(
+                        appliedLive
+                            ? (isEn ? $"Set {clean} as Fallback Primary (#1) and applied." : $"已将 {clean} 设为 Fallback 主力 (#1) 并立即生效。")
+                            : (isEn ? $"Set {clean} as Fallback Primary (#1)." : $"已将 {clean} 设为 Fallback 主力 (#1)。"),
+                        false);
+                    await _refreshCallback();
+                }
+                catch (OperationSupersededException) { }
+                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+            };
+
+            _ctxFbToggleItem.Click += async (_, _) =>
+            {
+                var target = _ctxSnapNode;
+                if (target == null) return;
+                try
+                {
+                    var isEn = _ctxSnapLang == "en";
+                    var clean = UiKit.StripLeadingFlagRunes(target.Name);
+                    if (_ctxSnapInFallback)
+                    {
+                        var appliedLive = await _ctrl.RemoveFallbackNodeAsync(target);
+                        _ctrl.RaiseToast(
+                            appliedLive
+                                ? (isEn ? $"Removed {clean} from Fallback and applied." : $"已将 {clean} 移出 Fallback 列表并立即生效。")
+                                : (isEn ? $"Removed {clean} from Fallback." : $"已将 {clean} 移出 Fallback 列表。"),
+                            false);
+                    }
+                    else
+                    {
+                        var appliedLive = await _ctrl.AddFallbackBackupNodeAsync(target);
+                        _ctrl.RaiseToast(
+                            appliedLive
+                                ? (isEn ? $"Added {clean} to Fallback backups and applied." : $"已将 {clean} 加入 Fallback 备用并立即生效。")
+                                : (isEn ? $"Added {clean} to Fallback backups." : $"已将 {clean} 加入 Fallback 备用。"),
+                            false);
+                    }
+                    await _refreshCallback();
+                }
+                catch (OperationSupersededException) { }
+                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+            };
+
+            _ctxMenu.Items.Add(_ctxTestItem);
+            _ctxMenu.Items.Add(new MenuFlyoutSeparator());
+            _ctxMenu.Items.Add(_ctxPinItem);
+            _ctxMenu.Items.Add(_ctxClearItem);
+            _ctxMenu.Items.Add(new MenuFlyoutSeparator());
+            _ctxMenu.Items.Add(_ctxFbPrimaryItem);
+            _ctxMenu.Items.Add(_ctxFbToggleItem);
+        }
+
         public UIElement GetElement(ElementFactoryGetArgs args) =>
-            _pool.Count > 0 ? _pool.Pop() : new NodePairRowControl(ctrl, refreshCallback);
+            _pool.Count > 0 ? _pool.Pop() : new NodePairRowControl(_ctrl, _refreshCallback, ShowContextMenu);
 
         public void RecycleElement(ElementFactoryRecycleArgs args)
         {
             if (args.Element is NodePairRowControl row)
             {
                 row.ClearBinding();
-                if (_pool.Count < 24)
+                if (_pool.Count < 14)
                     _pool.Push(row);
             }
+        }
+
+        private void ShowContextMenu(NodeCardSlot slot, FrameworkElement target, ContextRequestedEventArgs args)
+        {
+            if (slot.BoundNode == null || string.IsNullOrEmpty(slot.BoundNodeName)) return;
+
+            var lang = slot.BoundLang;
+            var isEn = lang == "en";
+            var isSupported = slot.BoundIsSupported;
+            var hasFbRank = slot.BoundInFallback;
+            var fbRank = slot.BoundFbRank;
+            var canConfigureFallback = isSupported && !slot.BoundIsInfoNode;
+
+            _ctxSnapSlot = slot;
+            _ctxSnapNode = slot.BoundNode;
+            _ctxSnapNodeName = slot.BoundNodeName;
+            _ctxSnapLang = lang;
+            _ctxSnapInFallback = hasFbRank;
+
+            _ctxTestItem.Text = I18n.T("nodes.test", lang);
+            _ctxTestItem.IsEnabled = isSupported && !slot.IsPinging;
+            _ctxPinItem.Text = I18n.T("nodes.forcePin", lang);
+            _ctxPinItem.IsEnabled = isSupported;
+            _ctxClearItem.Text = I18n.T("nodes.clearPin", lang);
+            _ctxClearItem.Visibility = slot.BoundHasNodeOverride ? Visibility.Visible : Visibility.Collapsed;
+            _ctxFbPrimaryItem.Text = isEn ? "Set as Fallback Primary (#1)" : "设为 Fallback 主力 (#1)";
+            _ctxFbPrimaryItem.IsEnabled = canConfigureFallback && (!hasFbRank || fbRank != 1);
+            _ctxFbToggleItem.Text = hasFbRank
+                ? (isEn ? "Remove from Fallback" : "移出 Fallback 列表")
+                : (isEn ? "Add to Fallback Backups" : "加入 Fallback 备用");
+            _ctxFbToggleIcon.Glyph = hasFbRank ? "\uE74D" : "\uE710";
+            _ctxFbToggleItem.IsEnabled = canConfigureFallback;
+
+            if (args.TryGetPosition(target, out var pt))
+                _ctxMenu.ShowAt(target, pt);
+            else
+                _ctxMenu.ShowAt(target);
+            args.Handled = true;
         }
     }
 
@@ -1214,14 +1396,17 @@ public sealed partial class NodesView : Page, IShellPage
         private readonly NodeCardSlot _rightSlot;
         private readonly ColumnDefinition _rightColDef = new() { Width = new GridLength(1, GridUnitType.Star) };
 
-        public NodePairRowControl(DartController ctrl, Func<Task> refreshCallback)
+        public NodePairRowControl(
+            DartController ctrl,
+            Func<Task> refreshCallback,
+            Action<NodeCardSlot, FrameworkElement, ContextRequestedEventArgs> onContextRequested)
         {
             ColumnSpacing = 8;
             ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             ColumnDefinitions.Add(_rightColDef);
 
-            _leftSlot = new NodeCardSlot(ctrl, refreshCallback);
-            _rightSlot = new NodeCardSlot(ctrl, refreshCallback);
+            _leftSlot = new NodeCardSlot(ctrl, refreshCallback, onContextRequested);
+            _rightSlot = new NodeCardSlot(ctrl, refreshCallback, onContextRequested);
             SetColumn(_leftSlot.Container, 0);
             SetColumn(_rightSlot.Container, 1);
             Children.Add(_leftSlot.Container);
@@ -1304,25 +1489,37 @@ public sealed partial class NodesView : Page, IShellPage
         };
         private readonly Border _qualityBadgeHost = new() { Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
 
-        private readonly MenuFlyoutItem _ctxPinItem;
-        private readonly MenuFlyoutItem _ctxClearItem;
-        private readonly MenuFlyoutItem _ctxTestItem;
-        private readonly MenuFlyoutItem _ctxFbPrimaryItem;
-        private readonly MenuFlyoutItem _ctxFbToggleItem;
-
         private ProxyNode? _boundNode;
         private string _boundNodeName = "";
         private string _boundLang = "zh";
         private bool _boundInFallback;
-        private string _ctxSnapshotNode = "";
-        private ProxyNode? _ctxSnapshotNodeObj;
-        private bool _ctxSnapshotInFallback;
+        private bool _boundIsSupported = true;
+        private bool _boundIsInfoNode;
+        private int _boundFbRank;
+        private bool _boundHasNodeOverride;
         private int _pingSeq;
         private bool _isSelectedStyled;
+        private string _lastRegionBadgeKey = "";
+        private string _lastWinnerBadgesKey = "";
+        private string _lastProtoBadgeKey = "";
+        private string _lastQualityBadgeKey = "";
+
+        internal ProxyNode? BoundNode => _boundNode;
+        internal string BoundNodeName => _boundNodeName;
+        internal string BoundLang => _boundLang;
+        internal bool BoundInFallback => _boundInFallback;
+        internal bool BoundIsSupported => _boundIsSupported;
+        internal bool BoundIsInfoNode => _boundIsInfoNode;
+        internal int BoundFbRank => _boundFbRank;
+        internal bool BoundHasNodeOverride => _boundHasNodeOverride;
+        internal bool IsPinging => _pingRing.IsActive;
 
         public Grid Container { get; }
 
-        public NodeCardSlot(DartController ctrl, Func<Task> refreshCallback)
+        public NodeCardSlot(
+            DartController ctrl,
+            Func<Task> refreshCallback,
+            Action<NodeCardSlot, FrameworkElement, ContextRequestedEventArgs> onContextRequested)
         {
             _ctrl = ctrl;
             _refreshCallback = refreshCallback;
@@ -1373,101 +1570,8 @@ public sealed partial class NodesView : Page, IShellPage
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             };
 
-            var ctxMenu = new MenuFlyout();
-            ctxMenu.Opening += (_, _) =>
-            {
-                _ctxSnapshotNode = _boundNodeName;
-                _ctxSnapshotNodeObj = _boundNode;
-                _ctxSnapshotInFallback = _boundInFallback;
-            };
-            _ctxTestItem = new MenuFlyoutItem { Icon = UiKit.FluentIcon("\uEC4A", 14) };
-            _ctxTestItem.Click += async (_, _) =>
-            {
-                try { await TestSingleNodeAsync(_ctxSnapshotNode); }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            };
-
-            _ctxPinItem = new MenuFlyoutItem { Icon = UiKit.FluentIcon("\uE718", 14) };
-            _ctxPinItem.Click += async (_, _) =>
-            {
-                var target = _ctxSnapshotNode;
-                if (string.IsNullOrEmpty(target)) return;
-                try { await _ctrl.SetNodeOverrideAsync(target); await _refreshCallback(); }
-                catch (OperationSupersededException) { }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            };
-
-            _ctxClearItem = new MenuFlyoutItem { Icon = UiKit.FluentIcon("\uE77A", 14) };
-            _ctxClearItem.Click += async (_, _) =>
-            {
-                try { await _ctrl.ClearNodeOverrideAsync(); await _refreshCallback(); }
-                catch (OperationSupersededException) { }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            };
-
-            _ctxFbPrimaryItem = new MenuFlyoutItem { Icon = UiKit.FluentIcon("\uEA18", 14) };
-            _ctxFbPrimaryItem.Click += async (_, _) =>
-            {
-                var target = _ctxSnapshotNodeObj;
-                if (target == null) return;
-                try
-                {
-                    var isEn = _boundLang == "en";
-                    var appliedLive = await _ctrl.SetFallbackPrimaryNodeAsync(target);
-                    var clean = UiKit.StripLeadingFlagRunes(target.Name);
-                    _ctrl.RaiseToast(
-                        appliedLive
-                            ? (isEn ? $"Set {clean} as Fallback Primary (#1) and applied." : $"已将 {clean} 设为 Fallback 主力 (#1) 并立即生效。")
-                            : (isEn ? $"Set {clean} as Fallback Primary (#1)." : $"已将 {clean} 设为 Fallback 主力 (#1)。"),
-                        false);
-                    await _refreshCallback();
-                }
-                catch (OperationSupersededException) { }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            };
-
-            _ctxFbToggleItem = new MenuFlyoutItem { Icon = UiKit.FluentIcon("\uE710", 14) };
-            _ctxFbToggleItem.Click += async (_, _) =>
-            {
-                var target = _ctxSnapshotNodeObj;
-                if (target == null) return;
-                try
-                {
-                    var isEn = _boundLang == "en";
-                    var clean = UiKit.StripLeadingFlagRunes(target.Name);
-                    if (_ctxSnapshotInFallback)
-                    {
-                        var appliedLive = await _ctrl.RemoveFallbackNodeAsync(target);
-                        _ctrl.RaiseToast(
-                            appliedLive
-                                ? (isEn ? $"Removed {clean} from Fallback and applied." : $"已将 {clean} 移出 Fallback 列表并立即生效。")
-                                : (isEn ? $"Removed {clean} from Fallback." : $"已将 {clean} 移出 Fallback 列表。"),
-                            false);
-                    }
-                    else
-                    {
-                        var appliedLive = await _ctrl.AddFallbackBackupNodeAsync(target);
-                        _ctrl.RaiseToast(
-                            appliedLive
-                                ? (isEn ? $"Added {clean} to Fallback backups and applied." : $"已将 {clean} 加入 Fallback 备用并立即生效。")
-                                : (isEn ? $"Added {clean} to Fallback backups." : $"已将 {clean} 加入 Fallback 备用。"),
-                            false);
-                    }
-                    await _refreshCallback();
-                }
-                catch (OperationSupersededException) { }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            };
-
-            ctxMenu.Items.Add(_ctxTestItem);
-            ctxMenu.Items.Add(new MenuFlyoutSeparator());
-            ctxMenu.Items.Add(_ctxPinItem);
-            ctxMenu.Items.Add(_ctxClearItem);
-            ctxMenu.Items.Add(new MenuFlyoutSeparator());
-            ctxMenu.Items.Add(_ctxFbPrimaryItem);
-            ctxMenu.Items.Add(_ctxFbToggleItem);
-
-            Container = new Grid { ContextFlyout = ctxMenu };
+            Container = new Grid();
+            Container.ContextRequested += (_, e) => onContextRequested(this, Container, e);
             Container.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             Container.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             Grid.SetColumn(_selectBtn, 0);
@@ -1475,6 +1579,8 @@ public sealed partial class NodesView : Page, IShellPage
             Container.Children.Add(_selectBtn);
             Container.Children.Add(_pingBtn);
         }
+
+        internal Task TriggerTestAsync(string nodeName) => TestSingleNodeAsync(nodeName);
 
         private async Task TestSingleNodeAsync(string nodeName)
         {
@@ -1490,7 +1596,6 @@ public sealed partial class NodesView : Page, IShellPage
             if (matchesSlot)
             {
                 _pingBtn.IsEnabled = false;
-                _ctxTestItem.IsEnabled = false;
                 _pingRing.Visibility = Visibility.Visible;
                 _pingRing.IsActive = true;
             }
@@ -1507,8 +1612,7 @@ public sealed partial class NodesView : Page, IShellPage
                 {
                     _pingRing.IsActive = false;
                     _pingRing.Visibility = Visibility.Collapsed;
-                    _pingBtn.IsEnabled = true;
-                    _ctxTestItem.IsEnabled = true;
+                    _pingBtn.IsEnabled = _boundIsSupported;
                 }
             }
         }
@@ -1541,7 +1645,6 @@ public sealed partial class NodesView : Page, IShellPage
                 _pingRing.IsActive = false;
                 _pingRing.Visibility = Visibility.Collapsed;
                 _pingBtn.IsEnabled = true;
-                _ctxTestItem.IsEnabled = true;
             }
             _boundNode = node;
             _boundNodeName = node.Name;
@@ -1552,7 +1655,12 @@ public sealed partial class NodesView : Page, IShellPage
             var fbRank = 0;
             var hasFbRank = isSupported && fallbackRanks.TryGetValue(node.Name, out fbRank);
             _boundInFallback = hasFbRank;
+            _boundIsSupported = isSupported;
+            _boundIsInfoNode = isInfoNode;
+            _boundFbRank = fbRank;
+            _boundHasNodeOverride = st.NodeOverride != null;
             var isSelected = isSupported && st.Selected == node.Name;
+            var themeKey = $"{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
 
             if (isSelected != _isSelectedStyled)
             {
@@ -1567,17 +1675,56 @@ public sealed partial class NodesView : Page, IShellPage
                 }
             }
             var cleanTitle = UiKit.StripLeadingFlagRunes(node.Name);
-            _nameText.Text = cleanTitle;
+            if (!string.Equals(_nameText.Text, cleanTitle, StringComparison.Ordinal))
+                _nameText.Text = cleanTitle;
             AutomationProperties.SetName(_selectBtn, cleanTitle);
 
             var regCode = NodeRegionDetector.DetectRegion(node);
-            _regionBadgeHost.Child = UiKit.MakeBadge(regCode == "ZZ" ? "NET" : regCode, isSelected ? "accent" : "neutral");
+            var regLabel = regCode == "ZZ" ? "NET" : regCode;
+            var regTone = isSelected ? "accent" : "neutral";
+            var regBadgeKey = $"{regLabel}|{regTone}|{themeKey}";
+            if (!string.Equals(_lastRegionBadgeKey, regBadgeKey, StringComparison.Ordinal))
+            {
+                _lastRegionBadgeKey = regBadgeKey;
+                _regionBadgeHost.Child = UiKit.MakeBadge(regLabel, regTone);
+            }
 
-            _winnerBadgesRow.Children.Clear();
+            var isPinned = st.NodeOverride?.Name == node.Name;
+            var isAutoWinner = st.AutoNow == node.Name;
+            var isSmartWinner = st.SmartNow == node.Name;
+            var isFbWinner = !hasFbRank && st.Selected == AppConstants.FallbackGroup && st.FallbackNow == node.Name;
+            var isSmartExcluded = st.Selected == AppConstants.SmartGroup && !smartMembers.Contains(node.Name);
+            var winnerKey = $"{isSupported}|{compatReason}|{isEn}|{isPinned}|{isAutoWinner}|{isSmartWinner}|{hasFbRank}:{fbRank}|{isFbWinner}|{isSmartExcluded}|{themeKey}";
+            if (!string.Equals(_lastWinnerBadgesKey, winnerKey, StringComparison.Ordinal))
+            {
+                _lastWinnerBadgesKey = winnerKey;
+                _winnerBadgesRow.Children.Clear();
+                if (!isSupported)
+                {
+                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge(isEn ? "Mihomo Only" : "仅 Mihomo", "warn"));
+                }
+                else
+                {
+                    if (isPinned)
+                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Pin", "accent"));
+                    if (isAutoWinner)
+                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Auto", "pass"));
+                    if (isSmartWinner)
+                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Smart", "teal"));
+                    if (hasFbRank)
+                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge(
+                            fbRank == 1 ? (isEn ? "FB #1" : "主力 #1") : (isEn ? $"FB #{fbRank}" : $"备用 #{fbRank}"),
+                            fbRank == 1 ? "warn" : "neutral"));
+                    else if (isFbWinner)
+                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Fallback", "warn"));
+                    if (isSmartExcluded)
+                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge(isEn ? "Excluded" : "范围外"));
+                }
+            }
+
             if (!isSupported)
             {
                 var reasonLabel = CoreConfigBuilder.FormatCompatibilityReason(compatReason, isEn);
-                _winnerBadgesRow.Children.Add(UiKit.MakeBadge(isEn ? "Mihomo Only" : "仅 Mihomo", "warn"));
                 var tip = isEn
                     ? $"Skipped on Fletch ({reasonLabel}) — switch to Mihomo to use"
                     : $"Fletch 暂不支持（{reasonLabel}），切回 Mihomo 后可用";
@@ -1587,43 +1734,39 @@ public sealed partial class NodesView : Page, IShellPage
             else
             {
                 ToolTipService.SetToolTip(_selectBtn, cleanTitle);
-                if (st.NodeOverride?.Name == node.Name)
-                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Pin", "accent"));
-                if (st.AutoNow == node.Name)
-                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Auto", "pass"));
-                if (st.SmartNow == node.Name)
-                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Smart", "teal"));
-                if (hasFbRank)
-                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge(
-                        fbRank == 1 ? (isEn ? "FB #1" : "主力 #1") : (isEn ? $"FB #{fbRank}" : $"备用 #{fbRank}"),
-                        fbRank == 1 ? "warn" : "neutral"));
-                else if (st.Selected == AppConstants.FallbackGroup && st.FallbackNow == node.Name)
-                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Fallback", "warn"));
-                if (st.Selected == AppConstants.SmartGroup && !smartMembers.Contains(node.Name))
-                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge(isEn ? "Excluded" : "范围外"));
             }
 
             Container.Opacity = isSupported ? 1.0 : 0.62;
             _selectBtn.IsEnabled = isSupported;
-            _pingBtn.IsEnabled = isSupported;
-            _ctxTestItem.IsEnabled = isSupported;
-            _ctxPinItem.IsEnabled = isSupported;
-            var canConfigureFallback = isSupported && !isInfoNode;
-            _ctxFbPrimaryItem.IsEnabled = canConfigureFallback && (!hasFbRank || fbRank != 1);
-            _ctxFbToggleItem.IsEnabled = canConfigureFallback;
+            if (!_pingRing.IsActive)
+                _pingBtn.IsEnabled = isSupported;
 
-            _protoBadgeHost.Child = UiKit.MakeBadge(node.Type.ToUpperInvariant(), "indigo");
-            _metaText.Text = string.Join(" · ", new[]
+            var protoUpper = node.Type.ToUpperInvariant();
+            var protoKey = $"{protoUpper}|{themeKey}";
+            if (!string.Equals(_lastProtoBadgeKey, protoKey, StringComparison.Ordinal))
+            {
+                _lastProtoBadgeKey = protoKey;
+                _protoBadgeHost.Child = UiKit.MakeBadge(protoUpper, "indigo");
+            }
+
+            var metaStr = string.Join(" · ", new[]
             {
                 node.Network?.ToUpperInvariant(),
                 node.Tls == true ? (node.Reality != null ? "Reality" : "TLS") : null,
                 !string.IsNullOrEmpty(node.ProviderName) ? node.ProviderName : null
             }.Where(s => !string.IsNullOrEmpty(s)));
+            if (!string.Equals(_metaText.Text, metaStr, StringComparison.Ordinal))
+                _metaText.Text = metaStr;
 
             qualities.TryGetValue(node.Name, out var qInfo);
             if (isSupported && qInfo != null && qInfo.Level != "unknown")
             {
-                _qualityBadgeHost.Child = UiKit.MakeBadge(I18n.T("quality." + qInfo.Level, lang), qInfo.Level);
+                var qualKey = $"{qInfo.Level}|{lang}|{themeKey}";
+                if (!string.Equals(_lastQualityBadgeKey, qualKey, StringComparison.Ordinal))
+                {
+                    _lastQualityBadgeKey = qualKey;
+                    _qualityBadgeHost.Child = UiKit.MakeBadge(I18n.T("quality." + qInfo.Level, lang), qInfo.Level);
+                }
                 _qualityBadgeHost.Visibility = Visibility.Visible;
             }
             else
@@ -1645,16 +1788,6 @@ public sealed partial class NodesView : Page, IShellPage
                 _pingText.Foreground = UiKit.SubtleTextBrush();
                 AutomationProperties.SetName(_pingBtn, cleanTitle);
             }
-
-            _ctxTestItem.Text = I18n.T("nodes.test", lang);
-            _ctxPinItem.Text = I18n.T("nodes.forcePin", lang);
-            _ctxClearItem.Text = I18n.T("nodes.clearPin", lang);
-            _ctxClearItem.Visibility = st.NodeOverride != null ? Visibility.Visible : Visibility.Collapsed;
-            _ctxFbPrimaryItem.Text = isEn ? "Set as Fallback Primary (#1)" : "设为 Fallback 主力 (#1)";
-            _ctxFbToggleItem.Text = hasFbRank
-                ? (isEn ? "Remove from Fallback" : "移出 Fallback 列表")
-                : (isEn ? "Add to Fallback Backups" : "加入 Fallback 备用");
-            _ctxFbToggleItem.Icon = UiKit.FluentIcon(hasFbRank ? "\uE74D" : "\uE710", 14);
         }
 
         public void Clear()
@@ -1663,18 +1796,19 @@ public sealed partial class NodesView : Page, IShellPage
             _boundNode = null;
             _boundNodeName = "";
             _boundInFallback = false;
-            _ctxSnapshotNode = "";
-            _ctxSnapshotNodeObj = null;
-            _ctxSnapshotInFallback = false;
+            _boundIsSupported = true;
+            _boundIsInfoNode = false;
+            _boundFbRank = 0;
+            _boundHasNodeOverride = false;
+            _lastRegionBadgeKey = "";
+            _lastWinnerBadgesKey = "";
+            _lastProtoBadgeKey = "";
+            _lastQualityBadgeKey = "";
             _pingRing.IsActive = false;
             _pingRing.Visibility = Visibility.Collapsed;
             Container.Opacity = 1.0;
             _selectBtn.IsEnabled = true;
             _pingBtn.IsEnabled = true;
-            _ctxTestItem.IsEnabled = true;
-            _ctxPinItem.IsEnabled = true;
-            _ctxFbPrimaryItem.IsEnabled = true;
-            _ctxFbToggleItem.IsEnabled = true;
         }
     }
 }

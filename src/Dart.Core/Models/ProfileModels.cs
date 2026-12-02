@@ -218,13 +218,19 @@ public sealed class RuleProviderDef
     public string Behavior { get; set; } = "classical";
     public string Url { get; set; } = "";
     public string Format { get; set; } = "yaml";
+    public int? Interval { get; set; }
+    public string? Path { get; set; }
+    public string? Proxy { get; set; }
 
     public RuleProviderDef Clone() => new()
     {
         Type = Type,
         Behavior = Behavior,
         Url = Url,
-        Format = Format
+        Format = Format,
+        Interval = Interval,
+        Path = Path,
+        Proxy = Proxy
     };
 }
 
@@ -373,6 +379,12 @@ public sealed class SubscriptionIndexEntry : SubscriptionMetadata
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, Dictionary<string, JsonElement>>? ClashProxyProviders { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, List<string>>? ClashHosts { get; set; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ProfileDnsConfig? ClashDns { get; set; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Raw { get; set; }

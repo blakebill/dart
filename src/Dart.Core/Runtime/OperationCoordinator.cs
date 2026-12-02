@@ -34,7 +34,7 @@ public sealed class OperationSupersededException : OperationCanceledException
 /// </summary>
 public sealed class OperationCoordinator : IDisposable
 {
-    private sealed class CtsSlot : IDisposable
+    internal sealed class CtsSlot : IDisposable
     {
         private readonly Lock _gate = new();
         private readonly CancellationTokenSource _cts = new();
@@ -81,23 +81,59 @@ public sealed class OperationCoordinator : IDisposable
         }
     }
 
-    private sealed class LaneState : IDisposable
+    internal sealed class LaneState : IDisposable
     {
         public readonly Lock Gate = new();
         public readonly SemaphoreSlim Semaphore = new(1, 1);
-        public CtsSlot? ActiveSlot;
+        public readonly List<CtsSlot> ActiveSlots = [];
         public int PendingCount;
+
+        public List<CtsSlot> DetachAllSlots()
+        {
+            lock (Gate)
+            {
+                if (ActiveSlots.Count == 0)
+                    return [];
+                var copy = ActiveSlots.ToList();
+                ActiveSlots.Clear();
+                return copy;
+            }
+        }
 
         public void Dispose()
         {
-            CtsSlot? slot;
-            lock (Gate)
-            {
-                slot = ActiveSlot;
-                ActiveSlot = null;
-            }
-            slot?.TryCancelSync();
+            var slots = DetachAllSlots();
+            foreach (var slot in slots)
+                slot.TryCancelSync();
             Semaphore.Dispose();
+        }
+    }
+
+    public sealed class ExclusiveLaneGuard : IDisposable
+    {
+        private readonly LaneState _state;
+        private readonly CtsSlot _slot;
+        private readonly CancellationTokenSource _linkedCts;
+        private int _released;
+
+        internal ExclusiveLaneGuard(LaneState state, CtsSlot slot, CancellationTokenSource linkedCts)
+        {
+            _state = state;
+            _slot = slot;
+            _linkedCts = linkedCts;
+        }
+
+        public CancellationToken Token => _linkedCts.Token;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) != 0) return;
+            try { _state.Semaphore.Release(); } catch (ObjectDisposedException) { }
+            lock (_state.Gate)
+                _state.ActiveSlots.Remove(_slot);
+            _linkedCts.Dispose();
+            _slot.Dispose();
+            Interlocked.Decrement(ref _state.PendingCount);
         }
     }
 
@@ -118,13 +154,8 @@ public sealed class OperationCoordinator : IDisposable
         if (!_lanes.TryGetValue(lane, out var state))
             return;
 
-        CtsSlot? prev;
-        lock (state.Gate)
-        {
-            prev = state.ActiveSlot;
-            state.ActiveSlot = null;
-        }
-        if (prev != null)
+        var slots = state.DetachAllSlots();
+        foreach (var prev in slots)
             await prev.TryCancelAsync().ConfigureAwait(false);
     }
 
@@ -137,13 +168,8 @@ public sealed class OperationCoordinator : IDisposable
         try { await _shutdownCts.CancelAsync().ConfigureAwait(false); } catch (ObjectDisposedException) { }
         foreach (var state in _lanes.Values)
         {
-            CtsSlot? prev;
-            lock (state.Gate)
-            {
-                prev = state.ActiveSlot;
-                state.ActiveSlot = null;
-            }
-            if (prev != null)
+            var slots = state.DetachAllSlots();
+            foreach (var prev in slots)
                 await prev.TryCancelAsync().ConfigureAwait(false);
         }
     }
@@ -194,40 +220,70 @@ public sealed class OperationCoordinator : IDisposable
         string lane,
         bool cancelInFlight = false,
         int timeoutMs = Timeout.Infinite,
+        CancellationToken ct = default) =>
+        await AcquireCancellableGuardAsync(lane, cancelInFlight, timeoutMs, ct).ConfigureAwait(false);
+
+    /// <summary>
+    /// Acquires exclusive ownership of <paramref name="lane"/> with a lane-registered cancellation token
+    /// so <see cref="CancelLaneAsync"/>, <see cref="BeginShutdownAsync"/>, or superseding work cancels the guard holder.
+    /// </summary>
+    public async Task<ExclusiveLaneGuard?> AcquireCancellableGuardAsync(
+        string lane,
+        bool cancelInFlight = false,
+        int timeoutMs = Timeout.Infinite,
         CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         var state = _lanes.GetOrAdd(lane, static _ => new LaneState());
         Interlocked.Increment(ref state.PendingCount);
+        var mySlot = new CtsSlot();
+        CancellationTokenSource? linkedCts = null;
         var acquired = false;
         try
         {
-            if (cancelInFlight)
+            List<CtsSlot>? prevSlots = null;
+            lock (state.Gate)
             {
-                CtsSlot? prev;
-                lock (state.Gate)
+                if (cancelInFlight && state.ActiveSlots.Count > 0)
                 {
-                    prev = state.ActiveSlot;
-                    state.ActiveSlot = null;
+                    prevSlots = state.ActiveSlots.ToList();
+                    state.ActiveSlots.Clear();
                 }
-                if (prev != null)
+                state.ActiveSlots.Add(mySlot);
+            }
+            if (prevSlots != null)
+            {
+                foreach (var prev in prevSlots)
                     await prev.TryCancelAsync().ConfigureAwait(false);
             }
 
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(mySlot.Token, ct, _shutdownCts.Token);
             acquired = timeoutMs == Timeout.Infinite
-                ? await WaitInfiniteAsync(state.Semaphore, ct).ConfigureAwait(false)
-                : await state.Semaphore.WaitAsync(timeoutMs, ct).ConfigureAwait(false);
+                ? await WaitInfiniteAsync(state.Semaphore, linkedCts.Token).ConfigureAwait(false)
+                : await state.Semaphore.WaitAsync(timeoutMs, linkedCts.Token).ConfigureAwait(false);
 
             if (!acquired)
             {
+                lock (state.Gate)
+                    state.ActiveSlots.Remove(mySlot);
+                linkedCts.Dispose();
+                mySlot.Dispose();
                 Interlocked.Decrement(ref state.PendingCount);
                 return null;
             }
-            return new LaneGuard(state);
+            return new ExclusiveLaneGuard(state, mySlot, linkedCts);
         }
         catch
         {
             if (!acquired)
+            {
+                lock (state.Gate)
+                    state.ActiveSlots.Remove(mySlot);
+                linkedCts?.Dispose();
+                mySlot.Dispose();
                 Interlocked.Decrement(ref state.PendingCount);
+            }
             throw;
         }
     }
@@ -236,17 +292,6 @@ public sealed class OperationCoordinator : IDisposable
     {
         await sem.WaitAsync(ct).ConfigureAwait(false);
         return true;
-    }
-
-    private sealed class LaneGuard(LaneState state) : IDisposable
-    {
-        private int _released;
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _released, 1) != 0) return;
-            try { state.Semaphore.Release(); } catch (ObjectDisposedException) { }
-            Interlocked.Decrement(ref state.PendingCount);
-        }
     }
 
     private async Task<T> RunCoreAsync<T>(
@@ -262,20 +307,26 @@ public sealed class OperationCoordinator : IDisposable
         Interlocked.Increment(ref state.PendingCount);
 
         var mySlot = new CtsSlot();
-        CtsSlot? prevSlot = null;
+        List<CtsSlot>? prevSlots = null;
         var semaphoreAcquired = false;
 
         try
         {
             lock (state.Gate)
             {
-                if (cancelInFlight)
-                    prevSlot = state.ActiveSlot;
-                state.ActiveSlot = mySlot;
+                if (cancelInFlight && state.ActiveSlots.Count > 0)
+                {
+                    prevSlots = state.ActiveSlots.ToList();
+                    state.ActiveSlots.Clear();
+                }
+                state.ActiveSlots.Add(mySlot);
             }
 
-            if (prevSlot != null)
-                await prevSlot.TryCancelAsync().ConfigureAwait(false);
+            if (prevSlots != null)
+            {
+                foreach (var prev in prevSlots)
+                    await prev.TryCancelAsync().ConfigureAwait(false);
+            }
 
             using var linkedCts = linkShutdown
                 ? CancellationTokenSource.CreateLinkedTokenSource(mySlot.Token, externalCt, _shutdownCts.Token)
@@ -306,13 +357,12 @@ public sealed class OperationCoordinator : IDisposable
         finally
         {
             if (semaphoreAcquired)
-                state.Semaphore.Release();
+            {
+                try { state.Semaphore.Release(); } catch (ObjectDisposedException) { }
+            }
 
             lock (state.Gate)
-            {
-                if (ReferenceEquals(state.ActiveSlot, mySlot))
-                    state.ActiveSlot = null;
-            }
+                state.ActiveSlots.Remove(mySlot);
 
             mySlot.Dispose();
             Interlocked.Decrement(ref state.PendingCount);

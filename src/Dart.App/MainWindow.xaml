@@ -38,7 +38,7 @@
         <TitleBar x:Name="AppTitleBar"
                   Grid.Row="0"
                   Title="Dart Network Control"
-                  Subtitle="v1.2.0"
+                  Subtitle="v2.3.0"
                   IsBackButtonVisible="True"
                   IsBackButtonEnabled="False"
                   BackRequested="OnTitleBarBackRequested"

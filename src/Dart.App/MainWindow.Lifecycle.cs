@@ -206,6 +206,7 @@ public sealed partial class MainWindow
         GlobalToast.IsOpen = false;
         AppDialogs.DismissActiveDialog();
         ShellFileDialogCom.DismissActiveDialog();
+        _ctrl.Connections.ClearLastSnapshot();
         if (ContentFrame.Content is ConnectionsView cv)
             cv.SetPollingActive(false, clearCache: true);
         else if (ContentFrame.Content is DnsView dv)
@@ -213,6 +214,8 @@ public sealed partial class MainWindow
         try { RootGrid.Focus(FocusState.Programmatic); } catch { }
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         _wasMaximizedBeforeHide = hwnd != 0 && Win32Native.IsZoomed(hwnd);
+        _wasArrangedBeforeHide = hwnd != 0 && Win32Native.TryIsWindowArranged(hwnd);
+        _snapBridgeSyncTimer?.Stop();
         ResetCaptionButtonHoverState(hwnd, repaintFrame: false);
         Win32Native.ShowWindow(hwnd, Win32Native.SW_HIDE);
     }
@@ -273,6 +276,7 @@ public sealed partial class MainWindow
         SaveWindowBoundsNow();
         _boundsSaveTimer?.Stop();
         _reflowTimer?.Stop();
+        _snapBridgeSyncTimer?.Stop();
         _logCoalesceTimer?.Stop();
         Volatile.Write(ref _logCoalescePending, 0);
         _toastTimer?.Stop();
@@ -303,7 +307,10 @@ public sealed partial class MainWindow
         _isHiddenInTray = false;
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         var wasMax = _wasMaximizedBeforeHide;
-        if (!wasMax && !Win32Native.IsZoomed(hwnd))
+        var wasArranged = _wasArrangedBeforeHide;
+        _wasArrangedBeforeHide = false;
+        var skipClamp = wasMax || wasArranged || Win32Native.IsZoomed(hwnd) || Win32Native.TryIsWindowArranged(hwnd);
+        if (!skipClamp)
             ClampWindowToCurrentMonitorWorkArea(clampPosition: needsDisplayReconcile);
         var showCmd = Win32Native.IsIconic(hwnd)
             ? Win32Native.SW_RESTORE
@@ -332,7 +339,8 @@ public sealed partial class MainWindow
                 dv.SetPollingActive(true);
             _ = RefreshShellAndActiveTabAsync();
         }
-        ScheduleCrossMonitorReflow(clampToWorkArea: !wasMax && !Win32Native.IsZoomed(hwnd), clampPosition: needsDisplayReconcile, forcePageRelayout: true);
+        ScheduleCrossMonitorReflow(clampToWorkArea: !skipClamp, clampPosition: needsDisplayReconcile, forcePageRelayout: true);
+        _dispatcher.TryEnqueue(() => EnsureXamlBridgeMatchesClientRect(forceWmSize: false));
         _ = TryShowWhatsNewIfPendingAsync();
     }
 
@@ -374,11 +382,13 @@ public sealed partial class MainWindow
         SaveWindowBoundsNow();
         _boundsSaveTimer?.Stop();
         _reflowTimer?.Stop();
+        _snapBridgeSyncTimer?.Stop();
         _logCoalesceTimer?.Stop();
         Volatile.Write(ref _logCoalescePending, 0);
         _toastTimer?.Stop();
         AppDialogs.DismissActiveDialog();
         ShellFileDialogCom.DismissActiveDialog();
+        _ctrl.Connections.ClearLastSnapshot();
         if (ContentFrame.Content is ConnectionsView cv)
             cv.SetPollingActive(false, clearCache: true);
         else if (ContentFrame.Content is DnsView dv)

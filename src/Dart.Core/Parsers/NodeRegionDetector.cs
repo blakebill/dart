@@ -23,6 +23,8 @@ public static partial class NodeRegionDetector
         ("CA", ["加拿大", "canada", "toronto", "vancouver", "montreal", "多伦多", "多倫多", "温哥华", "溫哥華", "蒙特利尔"], "加拿大", "Canada"),
         ("AU", ["澳大利亚", "澳大利亞", "澳洲", "australia", "sydney", "melbourne", "悉尼", "墨尔本", "墨爾本"], "澳大利亚", "Australia"),
         ("RU", ["俄罗斯", "俄羅斯", "russia", "moscow", "莫斯科", "圣彼得堡", "聖彼得堡"], "俄罗斯", "Russia"),
+        // Keep ID ("印度尼西亚") before IN ("印度") so Indonesian nodes never match the shorter "印度" prefix.
+        ("ID", ["印度尼西亚", "印度尼西亞", "印尼", "indonesia", "jakarta", "雅加达", "雅加達"], "印度尼西亚", "Indonesia"),
         ("IN", ["印度", "india", "mumbai", "孟买", "孟買"], "印度", "India"),
         ("NL", ["荷兰", "荷蘭", "netherlands", "amsterdam", "阿姆斯特丹"], "荷兰", "Netherlands"),
         ("CH", ["瑞士", "switzerland", "zurich", "苏黎世", "蘇黎世"], "瑞士", "Switzerland"),
@@ -34,7 +36,6 @@ public static partial class NodeRegionDetector
         ("TH", ["泰国", "泰國", "thailand", "bangkok", "曼谷"], "泰国", "Thailand"),
         ("VN", ["越南", "vietnam", "ho chi minh", "hanoi", "胡志明", "河内"], "越南", "Vietnam"),
         ("PH", ["菲律宾", "菲律賓", "philippines", "manila", "马尼拉", "馬尼拉"], "菲律宾", "Philippines"),
-        ("ID", ["印度尼西亚", "印度尼西亞", "印尼", "indonesia", "jakarta", "雅加达", "雅加達"], "印度尼西亚", "Indonesia"),
         ("AE", ["阿联酋", "阿聯酋", "迪拜", "dubai", "united arab emirates"], "阿联酋", "United Arab Emirates"),
         ("AR", ["阿根廷", "argentina", "buenos aires"], "阿根廷", "Argentina"),
         ("IT", ["意大利", "義大利", "italy", "milan", "rome", "米兰", "米蘭"], "意大利", "Italy"),
@@ -207,6 +208,34 @@ public static partial class NodeRegionDetector
         return OtherRegion;
     }
 
+    private static bool ContainsRegionAlias(string lowerText, string alias)
+    {
+        var isAscii = true;
+        foreach (var ch in alias)
+        {
+            if (ch >= 128) { isAscii = false; break; }
+        }
+        if (!isAscii)
+            return lowerText.Contains(alias, StringComparison.Ordinal);
+
+        var start = 0;
+        while (start <= lowerText.Length - alias.Length)
+        {
+            var idx = lowerText.IndexOf(alias, start, StringComparison.Ordinal);
+            if (idx < 0)
+                return false;
+            var leftOk = idx == 0 || !IsAsciiLetter(lowerText[idx - 1]);
+            var endIdx = idx + alias.Length;
+            var rightOk = endIdx >= lowerText.Length || !IsAsciiLetter(lowerText[endIdx]);
+            if (leftOk && rightOk)
+                return true;
+            start = idx + 1;
+        }
+        return false;
+    }
+
+    private static bool IsAsciiLetter(char c) => (uint)(c - 'a') <= ('z' - 'a');
+
     private static string? TryMatchRegionFromName(string name, bool includeMainlandChina)
     {
         var lower = name.ToLowerInvariant();
@@ -216,7 +245,7 @@ public static partial class NodeRegionDetector
                 continue;
             foreach (var alias in aliases)
             {
-                if (lower.Contains(alias, StringComparison.Ordinal))
+                if (ContainsRegionAlias(lower, alias))
                     return code;
             }
         }

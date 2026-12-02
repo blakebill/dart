@@ -142,15 +142,15 @@ public static partial class ElevatedTunHelperServer
         }
     }
 
-    public static void InstallAndStartService(string ownerSid, string? coreBinPath = null)
+    public static void InstallAndStartService(string ownerSid, string? coreBinPath = null, string? runtimeDir = null)
     {
         var validatedSid = new SecurityIdentifier(ownerSid.Trim()).Value;
         var exePath = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
             throw new InvalidOperationException("Cannot locate Dart.exe to install Dart TUN service.");
 
-        var resolvedMihomo = ResolveCoreForServiceInstall(exePath, coreBinPath, AppConstants.MihomoBinaryName);
-        var resolvedFletch = ResolveCoreForServiceInstall(exePath, coreBinPath, AppConstants.FletchBinaryName);
+        var resolvedMihomo = ResolveCoreForServiceInstall(exePath, coreBinPath, AppConstants.MihomoBinaryName, runtimeDir);
+        var resolvedFletch = ResolveCoreForServiceInstall(exePath, coreBinPath, AppConstants.FletchBinaryName, runtimeDir);
         if (resolvedMihomo == null && resolvedFletch == null)
             throw new FileNotFoundException("Cannot locate mihomo.exe or fletch.exe to stage into protected Dart TUN service directory.");
 
@@ -237,7 +237,7 @@ public static partial class ElevatedTunHelperServer
         }
     }
 
-    private static string? ResolveCoreForServiceInstall(string dartExePath, string? preferredCorePath, string targetFileName)
+    internal static string? ResolveCoreForServiceInstall(string dartExePath, string? preferredCorePath, string targetFileName, string? runtimeDir = null)
     {
         if (!string.IsNullOrWhiteSpace(preferredCorePath))
         {
@@ -249,17 +249,39 @@ public static partial class ElevatedTunHelperServer
             }
         }
 
-        var subdir = string.Equals(targetFileName, AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase)
-            ? "fletch"
-            : "mihomo";
+        var isFletch = string.Equals(targetFileName, AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase);
+        var subdir = isFletch ? "fletch" : "mihomo";
+        var candidates = new List<string>(10);
+
+        // Respect CoreManager precedence: user runtime directories before bundled bin\ directories
+        if (!string.IsNullOrWhiteSpace(runtimeDir))
+        {
+            var rtFull = Path.GetFullPath(runtimeDir.Trim().Trim('"'));
+            if (isFletch)
+            {
+                candidates.Add(Path.Combine(rtFull, "fletch", targetFileName));
+                candidates.Add(Path.Combine(rtFull, "fletch", "bin", targetFileName));
+                candidates.Add(Path.Combine(rtFull, "core", targetFileName));
+                candidates.Add(Path.Combine(rtFull, targetFileName));
+            }
+            else
+            {
+                candidates.Add(Path.Combine(rtFull, "core", targetFileName));
+                candidates.Add(Path.Combine(rtFull, "core", "bin", targetFileName));
+                candidates.Add(Path.Combine(rtFull, "mihomo", targetFileName));
+                candidates.Add(Path.Combine(rtFull, targetFileName));
+            }
+        }
+
         var appDir = Path.GetDirectoryName(dartExePath) ?? "";
-        string[] fallbacks =
-        [
-            Path.Combine(appDir, "bin", subdir, targetFileName),
-            Path.Combine(appDir, "bin", targetFileName),
-            Path.Combine(appDir, "resources", "bin", subdir, targetFileName)
-        ];
-        foreach (var cand in fallbacks)
+        candidates.Add(Path.Combine(appDir, "bin", subdir, targetFileName));
+        candidates.Add(Path.Combine(appDir, "bin", targetFileName));
+        candidates.Add(Path.Combine(appDir, "resources", "bin", subdir, targetFileName));
+
+        // Preserve any already-staged non-reparse binary in the protected service directory so switching cores never deletes the other core
+        candidates.Add(Path.Combine(ProtectedServiceDirectory, targetFileName));
+
+        foreach (var cand in candidates)
         {
             if (File.Exists(cand) && !HasReparsePointInPath(cand))
                 return cand;
@@ -279,9 +301,21 @@ public static partial class ElevatedTunHelperServer
         Directory.CreateDirectory(dstDir);
         ApplyProtectedDirectoryAcl(dstDir);
 
+        // Preserve existing staged core binaries if they are the chosen source for the opposite core
+        var fullDstDir = Path.GetFullPath(dstDir);
+        var preserveMihomo = !string.IsNullOrWhiteSpace(sourceMihomoExe) &&
+                             string.Equals(Path.GetFullPath(sourceMihomoExe), Path.GetFullPath(ProtectedServiceMihomoPath), StringComparison.OrdinalIgnoreCase);
+        var preserveFletch = !string.IsNullOrWhiteSpace(sourceFletchExe) &&
+                             string.Equals(Path.GetFullPath(sourceFletchExe), Path.GetFullPath(ProtectedServiceFletchPath), StringComparison.OrdinalIgnoreCase);
+
         // Remove stale files before copying current signed/verified runtime host files
         foreach (var existing in Directory.EnumerateFiles(dstDir))
         {
+            var fullExisting = Path.GetFullPath(existing);
+            if (preserveMihomo && string.Equals(fullExisting, Path.GetFullPath(ProtectedServiceMihomoPath), StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (preserveFletch && string.Equals(fullExisting, Path.GetFullPath(ProtectedServiceFletchPath), StringComparison.OrdinalIgnoreCase))
+                continue;
             try { File.Delete(existing); } catch { }
         }
 
@@ -307,11 +341,17 @@ public static partial class ElevatedTunHelperServer
             File.Copy(sourceDartExe, ProtectedServiceExePath, overwrite: true);
 
         // Pin permitted core binaries strictly inside the admin-only protected service directory
-        if (!string.IsNullOrWhiteSpace(sourceMihomoExe) && File.Exists(sourceMihomoExe))
+        if (!preserveMihomo && !string.IsNullOrWhiteSpace(sourceMihomoExe) && File.Exists(sourceMihomoExe))
             File.Copy(sourceMihomoExe, ProtectedServiceMihomoPath, overwrite: true);
-        if (!string.IsNullOrWhiteSpace(sourceFletchExe) && File.Exists(sourceFletchExe))
+        if (!preserveFletch && !string.IsNullOrWhiteSpace(sourceFletchExe) && File.Exists(sourceFletchExe))
             File.Copy(sourceFletchExe, ProtectedServiceFletchPath, overwrite: true);
-        ApplyProtectedDirectoryAcl(dstDir);
+
+        var workDir = ProtectedServiceWorkDirectory;
+        if (Directory.Exists(workDir) && HasReparsePointInPath(workDir))
+            throw new InvalidOperationException("Protected service workdir cannot be a symlink or junction.");
+        Directory.CreateDirectory(workDir);
+        ApplyProtectedDirectoryAcl(workDir);
+        ApplyProtectedDirectoryAcl(fullDstDir);
     }
 
     internal static DirectorySecurity BuildProtectedDirectorySecurity()

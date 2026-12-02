@@ -85,9 +85,11 @@ public sealed partial class MainWindow
 
     private void OnMainNavDisplayModeChanged(NavigationView sender, NavigationViewDisplayModeChangedEventArgs args)
     {
-        _sidebarCollapsed = !sender.IsPaneOpen;
+        if (args.DisplayMode == NavigationViewDisplayMode.Expanded && !_userManuallyCollapsedPane && !sender.IsPaneOpen)
+            sender.IsPaneOpen = true;
+        _sidebarCollapsed = !sender.IsPaneOpen || args.DisplayMode == NavigationViewDisplayMode.Minimal;
         SyncPaneCompactVisuals();
-        ScheduleCrossMonitorReflow(clampToWorkArea: false, clampPosition: false, forcePageRelayout: false);
+        ScheduleCrossMonitorReflow(clampToWorkArea: false, clampPosition: false, forcePageRelayout: true);
     }
 
     private void OnTitleBarPaneToggleRequested(TitleBar sender, object args)
@@ -268,6 +270,7 @@ public sealed partial class MainWindow
         SidebarPowerCapsule.Padding = _sidebarCollapsed ? new Thickness(3) : new Thickness(8, 6, 8, 6);
         SidebarPowerCapsule.HorizontalAlignment = _sidebarCollapsed ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
 
+        ThemeDropDownBtn.Visibility = expandedVis;
         NavCompactTheme.Visibility = compactVis;
         ApplyNavTooltips(_ctrl.Store.GetSettings().Language);
     }

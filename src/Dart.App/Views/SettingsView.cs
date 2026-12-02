@@ -91,6 +91,7 @@ public sealed partial class SettingsView : Page, IShellPage
     private readonly Button _coreManageBtn = new() { FontSize = 12.5, CornerRadius = new CornerRadius(6) };
     private readonly Button _geoManageBtn = new() { FontSize = 12.5, CornerRadius = new CornerRadius(6) };
     private readonly TextBlock _aboutVerText = new() { VerticalAlignment = VerticalAlignment.Center, FontSize = 12.5, Foreground = UiKit.SubtleTextBrush() };
+    private readonly Button _whatsNewBtn = new() { FontSize = 12.5, CornerRadius = new CornerRadius(6) };
     private readonly Button _checkUpdateBtn = new() { CornerRadius = new CornerRadius(6) };
     private readonly ProgressRing _checkUpdateRing = new() { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed };
     private readonly TextBlock _checkUpdateLbl = new() { FontSize = 12.5 };
@@ -220,14 +221,13 @@ public sealed partial class SettingsView : Page, IShellPage
         _appUpdater ??= new AppUpdaterService(_ctrl.Updates);
         _initialized = true;
 
-        _catGeneralItem.Icon = UiKit.FluentIcon("\uE713", 13);
-        _catNetworkItem.Icon = UiKit.FluentIcon("\uE968", 13);
-        _catRoutingItem.Icon = UiKit.FluentIcon("\uE945", 13);
-        _catAboutItem.Icon = UiKit.FluentIcon("\uE946", 13);
+        _catGeneralItem.Icon = UiKit.FluentIcon("\uE713", 16);
+        _catNetworkItem.Icon = UiKit.FluentIcon("\uE968", 16);
+        _catRoutingItem.Icon = UiKit.FluentIcon("\uE945", 16);
+        _catAboutItem.Icon = UiKit.FluentIcon("\uE946", 16);
         foreach (var tabItem in new[] { _catGeneralItem, _catNetworkItem, _catRoutingItem, _catAboutItem })
         {
-            tabItem.FontSize = 13;
-            tabItem.FontWeight = FontWeights.Normal;
+            tabItem.FontSize = 14;
             _catBar.Items.Add(tabItem);
         }
         _catBar.SelectedItem = _catGeneralItem;
@@ -508,7 +508,6 @@ public sealed partial class SettingsView : Page, IShellPage
             var on = _dnsOverrideSwitch.IsOn;
             _dnsRemoteBox.IsEnabled = on;
             _dnsLocalBox.IsEnabled = on;
-            _dnsStrategyCombo.IsEnabled = on;
             _applyDnsBtn.IsEnabled = on;
             if (on) _dnsExpander.IsExpanded = true;
             try
@@ -588,8 +587,7 @@ public sealed partial class SettingsView : Page, IShellPage
             var prev = AppConstants.NormalizeCoreType(_ctrl.Store.GetSettings().CoreType);
             if (string.Equals(target, prev, StringComparison.Ordinal)) return;
 
-            if (target == AppConstants.CoreTypeMihomo &&
-                _ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null)
+            if (_ctrl.Core.ResolveBinaryPathForCore(target) == null)
             {
                 _loading = true;
                 try
@@ -600,7 +598,7 @@ public sealed partial class SettingsView : Page, IShellPage
 
                 try
                 {
-                    await AppDialogs.ShowCoreManageDialogAsync(XamlRoot, _ctrl, AppConstants.CoreTypeMihomo);
+                    await AppDialogs.ShowCoreManageDialogAsync(XamlRoot, _ctrl, target);
                     await RefreshAsync();
                 }
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
@@ -659,6 +657,14 @@ public sealed partial class SettingsView : Page, IShellPage
                 await RefreshAsync();
             }
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+        };
+
+        _whatsNewBtn.Click += async (_, _) =>
+        {
+            if (ReleaseNotesCatalog.TryGetForVersion(AppConstants.AppVersion, out var entry) && entry != null)
+            {
+                await AppDialogs.ShowWhatsNewAsync(XamlRoot, entry, _ctrl.Store.GetSettings().Language);
+            }
         };
 
         _checkUpdateBtn.Content = new StackPanel
@@ -936,8 +942,8 @@ public sealed partial class SettingsView : Page, IShellPage
             "\uE72E",
             "使用配置文件 DNS 与 Hosts 映射",
             "Use Profile DNS & Hosts",
-            "透传并合并订阅自带的私有 DNS、nameserver-policy、hosts 与 Fake-IP 过滤项（TUN 与系统代理均生效）",
-            "Merge private DNS, nameserver-policy, hosts, and Fake-IP filters from the active profile (TUN & System Proxy)",
+            "保留订阅 hosts 映射，仅让节点关联域名与特定内网后缀走订阅私有 DNS，日常网站保持分流解析",
+            "Keep profile hosts mappings and route only node domains & targeted private suffixes via profile DNS",
             _useProfileDnsSwitch));
 
         var dnsBody = new StackPanel { Spacing = 6 };
@@ -951,9 +957,9 @@ public sealed partial class SettingsView : Page, IShellPage
 
         // Category 4: Core, GeoData & About
         _paneAbout.Children.Add(RegisterCard("\uE943", "代理运行内核", "Proxy Core Engine", "默认使用 Fletch 专属内核，也可随时切换至 Mihomo 内核，两者共享配置与规则数据", "Uses the dedicated Fletch Core by default, or switch anytime to Mihomo with shared config & rules", _coreTypeCombo));
-        _paneAbout.Children.Add(RegisterCard("\uE950", "内核版本与管理", "Core Version & Management", "查看当前内核版本、状态与安装目录，或更新 Mihomo 内核", "Check active core version, runtime status, and folder, or update Mihomo", new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { _coreVerText, _coreManageBtn } }));
-        _paneAbout.Children.Add(RegisterCard("\uE774", "GeoIP / Geosite 规则数据", "GeoData & Rule Index", "查看与更新分流规则库与 Fletch 快速规则索引", "View and update routing databases and Fletch's fast rule index", _geoManageBtn));
-        _paneAbout.Children.Add(RegisterCard("\uE946", "应用版本与在线更新", "App Version & Updates", "查看当前应用版本并检查在线更新", "Check current version and online updates", new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { _aboutVerText, _checkUpdateBtn, _installUpdateBtn } }));
+        _paneAbout.Children.Add(RegisterCard("\uE950", "内核版本与管理", "Core Version & Management", "查看当前内核版本、状态与目录，或独立在线更新 Fletch / Mihomo 内核", "Check active core version, status, and folder, or independently update Fletch / Mihomo", new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { _coreVerText, _coreManageBtn } }));
+        _paneAbout.Children.Add(RegisterCard("\uE774", "GeoIP / Geosite 规则数据", "GeoData & Rule Index", "查看与更新 GeoIP / GeoSite 分流规则库与快速规则索引", "View and update GeoIP / GeoSite routing databases and fast rule index", _geoManageBtn));
+        _paneAbout.Children.Add(RegisterCard("\uE946", "应用版本与在线更新", "App Version & Updates", "查看当前应用版本、本版更新日志并检查在线更新", "Check current version, release highlights, and online updates", new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _aboutVerText, _whatsNewBtn, _checkUpdateBtn, _installUpdateBtn } }));
         _paneAbout.Children.Add(_updateInfoBar);
         _paneAbout.Children.Add(_updateProgressBar);
         _paneAbout.Children.Add(RegisterCard("\uE71B", "开源项目仓库", "Source Repository", "访问 GitHub 仓库查看源代码与发行说明", "Visit GitHub for source code and release notes", _homepageLink));
@@ -1072,6 +1078,7 @@ public sealed partial class SettingsView : Page, IShellPage
         _applyDnsBtn.Content = isEn ? "Apply" : "应用";
         _coreManageBtn.Content = isEn ? "Manage Core" : "管理内核";
         _geoManageBtn.Content = isEn ? "Manage Data" : "管理数据";
+        _whatsNewBtn.Content = isEn ? "What's New" : "更新日志";
         _checkUpdateLbl.Text = isEn ? "Check Updates" : "检查更新";
         UpdateInstallButtonLabel(isEn);
         _homepageLink.Content = isEn ? "Open GitHub" : "访问 GitHub";
@@ -1168,7 +1175,6 @@ public sealed partial class SettingsView : Page, IShellPage
         _coreTypeCombo.SelectedIndex = Math.Max(0, Array.FindIndex(CoreTypeOptions, c => c.Key == AppConstants.NormalizeCoreType(s.CoreType)));
         _dnsRemoteBox.IsEnabled = s.EnableDnsOverride;
         _dnsLocalBox.IsEnabled = s.EnableDnsOverride;
-        _dnsStrategyCombo.IsEnabled = s.EnableDnsOverride;
         _applyDnsBtn.IsEnabled = s.EnableDnsOverride;
         _loading = false;
     }

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Dart.Core.SystemIntegration;
@@ -16,6 +17,7 @@ public static partial class Win32Native
     public const int JobObjectExtendedLimitInformation = 9;
     public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
     public const int MDT_EFFECTIVE_DPI = 0;
+    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
 
     public const uint CLSCTX_INPROC_SERVER = 0x1;
     public const uint COINIT_MULTITHREADED = 0x0;
@@ -504,4 +506,45 @@ public static partial class Win32Native
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool RedrawWindow(nint hWnd, nint lprcUpdate, nint hrgnUpdate, uint flags);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool IsWindowArranged(nint hwnd);
+
+    [LibraryImport("dwmapi.dll")]
+    public static partial int DwmGetWindowAttribute(nint hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+    public static bool TryIsWindowArranged(nint hwnd)
+    {
+        if (hwnd == 0) return false;
+        try
+        {
+            return IsWindowArranged(hwnd);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static void GetInvisibleFrameMargins(nint hwnd, out int left, out int top, out int right, out int bottom)
+    {
+        left = top = right = bottom = 0;
+        if (hwnd == 0) return;
+        try
+        {
+            if (GetWindowRect(hwnd, out var win) &&
+                DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out var ext, Unsafe.SizeOf<RECT>()) == 0)
+            {
+                left = Math.Max(0, ext.Left - win.Left);
+                top = Math.Max(0, ext.Top - win.Top);
+                right = Math.Max(0, win.Right - ext.Right);
+                bottom = Math.Max(0, win.Bottom - ext.Bottom);
+            }
+        }
+        catch
+        {
+            left = top = right = bottom = 0;
+        }
+    }
 }

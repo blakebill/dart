@@ -8,10 +8,13 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Microsoft.Win32.SafeHandles;
+using YamlDotNet.Core;
+using YamlDotNet.RepresentationModel;
 
 namespace Dart.Core.Runtime;
 
@@ -137,6 +140,98 @@ public static partial class ElevatedTunHelperServer
         catch (Exception ex)
         {
             error = ex.Message;
+            return false;
+        }
+    }
+
+    private static readonly HashSet<string> ProhibitedServiceConfigKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "external-ui",
+        "external-ui-url",
+        "external-ui-name",
+        "external-doh-server"
+    };
+
+    public static bool ValidateSafeServiceConfigYaml(
+        string? yamlContent,
+        out List<string> localProviderFiles,
+        out string error)
+    {
+        localProviderFiles = [];
+        error = "";
+        if (string.IsNullOrWhiteSpace(yamlContent) || yamlContent.Length > 64 * 1024 * 1024)
+        {
+            error = "Core config.yaml is empty or exceeds size limit.";
+            return false;
+        }
+
+        try
+        {
+            using var reader = new StringReader(yamlContent);
+            var parser = new MergingParser(new Parser(reader));
+            var stream = new YamlStream();
+            stream.Load(parser);
+            if (stream.Documents.Count == 0 || stream.Documents[0].RootNode is not YamlMappingNode root)
+            {
+                error = "Core config.yaml must be a valid YAML mapping.";
+                return false;
+            }
+
+            foreach (var kv in root.Children)
+            {
+                if (kv.Key is not YamlScalarNode keyScalar || string.IsNullOrWhiteSpace(keyScalar.Value))
+                    continue;
+                var key = keyScalar.Value.Trim();
+                if (ProhibitedServiceConfigKeys.Contains(key))
+                {
+                    error = $"Prohibited config key '{key}' is not allowed in TUN service mode.";
+                    return false;
+                }
+
+                if ((string.Equals(key, "rule-providers", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(key, "proxy-providers", StringComparison.OrdinalIgnoreCase)) &&
+                    kv.Value is YamlMappingNode providersMap)
+                {
+                    foreach (var pKv in providersMap.Children)
+                    {
+                        if (pKv.Value is not YamlMappingNode defMap)
+                            continue;
+
+                        string? rawPath = null;
+                        string? rawType = null;
+                        foreach (var field in defMap.Children)
+                        {
+                            if (field.Key is not YamlScalarNode fk || field.Value is not YamlScalarNode fv)
+                                continue;
+                            if (string.Equals(fk.Value, "path", StringComparison.OrdinalIgnoreCase))
+                                rawPath = fv.Value;
+                            else if (string.Equals(fk.Value, "type", StringComparison.OrdinalIgnoreCase))
+                                rawType = fv.Value;
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(rawPath))
+                        {
+                            var safePath = ProxyProviderValidator.SafeProviderPath(rawPath);
+                            if (safePath == null)
+                            {
+                                error = "Unsafe provider path in config.yaml.";
+                                return false;
+                            }
+                            if (string.Equals(rawType?.Trim(), "file", StringComparison.OrdinalIgnoreCase) &&
+                                !localProviderFiles.Contains(safePath, StringComparer.OrdinalIgnoreCase))
+                            {
+                                localProviderFiles.Add(safePath);
+                            }
+                        }
+                    }
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"Invalid config.yaml: {ex.Message}";
             return false;
         }
     }

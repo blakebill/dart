@@ -199,7 +199,8 @@ public sealed partial class AppStore
 
             if (!IsValidPayloadFileName(sub.DataFile, "json") ||
                 sub.Nodes != null || sub.PolicyGroups != null || sub.ClashRules != null ||
-                sub.ClashRuleProviders != null || sub.ClashProxyProviders != null || sub.Raw != null)
+                sub.ClashRuleProviders != null || sub.ClashProxyProviders != null ||
+                sub.ClashHosts != null || sub.ClashDns != null || sub.Raw != null)
             {
                 var payload = new SubscriptionPayload
                 {
@@ -207,7 +208,9 @@ public sealed partial class AppStore
                     PolicyGroups = (sub.PolicyGroups ?? []).Where(static g => g != null).ToList(),
                     ClashRules = (sub.ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r)).ToList(),
                     ClashRuleProviders = SanitizeRuleProviders(sub.ClashRuleProviders),
-                    ClashProxyProviders = SanitizeProxyProviders(sub.ClashProxyProviders)
+                    ClashProxyProviders = SanitizeProxyProviders(sub.ClashProxyProviders),
+                    ClashHosts = SanitizeHosts(sub.ClashHosts),
+                    ClashDns = sub.ClashDns?.Clone()
                 };
                 var dataFile = StagePayloadBytes(ProfilesDirectory, sub.Id, null,
                     JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.SubscriptionPayload), "json");
@@ -221,6 +224,8 @@ public sealed partial class AppStore
                 sub.ClashRules = null;
                 sub.ClashRuleProviders = null;
                 sub.ClashProxyProviders = null;
+                sub.ClashHosts = null;
+                sub.ClashDns = null;
                 sub.Raw = null;
                 changed = true;
             }
@@ -1390,7 +1395,9 @@ public sealed partial class AppStore
                     PolicyGroups = sub.PolicyGroups,
                     ClashRules = sub.ClashRules,
                     ClashRuleProviders = sub.ClashRuleProviders,
-                    ClashProxyProviders = sub.ClashProxyProviders
+                    ClashProxyProviders = sub.ClashProxyProviders,
+                    ClashHosts = SanitizeHosts(sub.ClashHosts),
+                    ClashDns = sub.ClashDns?.Clone()
                 };
                 var dataFile = StagePayloadBytes(ProfilesDirectory, sub.Id, null,
                     JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.SubscriptionPayload), "json", forceUniqueHashName: true);

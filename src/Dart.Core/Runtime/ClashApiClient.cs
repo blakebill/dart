@@ -12,9 +12,10 @@ public sealed class ClashApiClient : IDisposable
 {
     private readonly HttpClient _http;
     private readonly HttpClient _streamHttp;
-    private readonly ConcurrentDictionary<string, (int? Delay, long ExpiresAt)> _primaryDelayCache = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, (int? Delay, long ExpiresAt)> _secondaryDelayCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (int? Delay, long ExpiresAt, string TestUrl)> _primaryDelayCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (int? Delay, long ExpiresAt, string TestUrl)> _secondaryDelayCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Task<int?>> _inflightDelays = new(StringComparer.Ordinal);
+    private long _delayCacheEpoch;
 
     private sealed record EndpointConfig(int Port, string Secret);
 
@@ -54,6 +55,7 @@ public sealed class ClashApiClient : IDisposable
 
     public void ClearDelayCaches()
     {
+        Interlocked.Increment(ref _delayCacheEpoch);
         _primaryDelayCache.Clear();
         _secondaryDelayCache.Clear();
         _inflightDelays.Clear();
@@ -70,7 +72,12 @@ public sealed class ClashApiClient : IDisposable
     private HttpRequestMessage CreateRequest(HttpMethod method, string relativePath)
     {
         var ep = _endpoint;
-        var req = new HttpRequestMessage(method, $"http://127.0.0.1:{ep.Port}{relativePath}");
+        // Disable path/query canonicalization so escaped backslashes (%5C) and trailing dots in node names survive verbatim.
+        var uri = new Uri($"http://127.0.0.1:{ep.Port}{relativePath}", new UriCreationOptions
+        {
+            DangerousDisablePathAndQueryCanonicalization = true
+        });
+        var req = new HttpRequestMessage(method, uri);
         if (!string.IsNullOrEmpty(ep.Secret))
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.Secret);
         return req;
@@ -164,16 +171,21 @@ public sealed class ClashApiClient : IDisposable
     {
         var cache = isSecondary ? _secondaryDelayCache : _primaryDelayCache;
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (!force && cache.TryGetValue(nodeName, out var cached) && cached.ExpiresAt > now)
+        if (!force && cache.TryGetValue(nodeName, out var cached) && cached.ExpiresAt > now &&
+            string.Equals(cached.TestUrl, testUrl, StringComparison.Ordinal))
+        {
             return cached.Delay;
+        }
 
-        var inflightKey = $"{(isSecondary ? "2" : "1")}:{nodeName}:{testUrl}";
-        var task = _inflightDelays.GetOrAdd(inflightKey, key => ExecuteDelayProbeAsync(key, nodeName, testUrl, timeoutMs, isSecondary, CancellationToken.None));
+        var epoch = Volatile.Read(ref _delayCacheEpoch);
+        var inflightKey = $"{epoch}:{(isSecondary ? "2" : "1")}:{nodeName}:{testUrl}";
+        var task = _inflightDelays.GetOrAdd(inflightKey, key => ExecuteDelayProbeAsync(key, epoch, nodeName, testUrl, timeoutMs, isSecondary, CancellationToken.None));
         return await task.WaitAsync(ct).ConfigureAwait(false);
     }
 
     private async Task<int?> ExecuteDelayProbeAsync(
         string inflightKey,
+        long cacheEpoch,
         string nodeName,
         string testUrl,
         int timeoutMs,
@@ -206,6 +218,9 @@ public sealed class ClashApiClient : IDisposable
             _inflightDelays.TryRemove(inflightKey, out _);
         }
 
+        if (Volatile.Read(ref _delayCacheEpoch) != cacheEpoch)
+            return result;
+
         var cache = isSecondary ? _secondaryDelayCache : _primaryDelayCache;
         if (cache.Count >= 2048)
         {
@@ -215,7 +230,7 @@ public sealed class ClashApiClient : IDisposable
         var ttl = result.HasValue
             ? (isSecondary ? 90_000L : 45_000L)
             : (isSecondary ? 12_000L : 8_000L);
-        cache[nodeName] = (result, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + ttl);
+        cache[nodeName] = (result, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + ttl, testUrl);
         return result;
     }
 
@@ -571,7 +586,9 @@ public sealed class ClashApiClient : IDisposable
 
                     while (!ct.IsCancellationRequested)
                     {
-                        var read = await stream.ReadAsync(buffer.AsMemory(buffered), ct).ConfigureAwait(false);
+                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        readCts.CancelAfter(TimeSpan.FromSeconds(15));
+                        var read = await stream.ReadAsync(buffer.AsMemory(buffered), readCts.Token).ConfigureAwait(false);
                         if (read == 0)
                         {
                             if (!discardUntilNewline && buffered > 0 &&
@@ -665,9 +682,9 @@ public sealed class ClashApiClient : IDisposable
 
 public sealed class ConnectionSnapshotService
 {
-    public const int MaxUiConnections = 500;
-    public const int MaxClosedHistory = 500;
-    private const int MaxTrackedActive = 2500;
+    public const int MaxUiConnections = 300;
+    public const int MaxClosedHistory = 200;
+    private const int MaxTrackedActive = 2048;
 
     private readonly record struct TrackedConn(ConnectionItem Item, long Up, long Down, long SampleAtMs);
 
@@ -746,6 +763,8 @@ public sealed class ConnectionSnapshotService
         _lastSnapshot = null;
         Volatile.Write(ref _expiresAt, 0);
     }
+
+    public void TrimForBackground() => ResetSession();
 
     public async Task<ConnectionSnapshotView> GetSnapshotAsync(CancellationToken ct = default)
     {
@@ -840,8 +859,17 @@ public sealed class ConnectionSnapshotService
                 totalDownRate += item.DownloadRate;
                 totalUpRate += item.UploadRate;
                 allProjected.Add(item);
+            }
 
-                if (!string.IsNullOrEmpty(item.Id) && nextActive.Count < MaxTrackedActive)
+            IEnumerable<ConnectionItem> trackSource = allProjected.Count <= MaxTrackedActive
+                ? allProjected
+                : allProjected
+                    .OrderByDescending(static x => ConnectionAnalytics.ParseStartSortTicks(x.Start))
+                    .ThenByDescending(static x => x.Id, StringComparer.Ordinal)
+                    .Take(MaxTrackedActive);
+            foreach (var item in trackSource)
+            {
+                if (!string.IsNullOrEmpty(item.Id))
                     nextActive[item.Id] = new TrackedConn(item, item.Upload, item.Download, nowUnixMs);
             }
 
@@ -851,7 +879,8 @@ public sealed class ConnectionSnapshotService
         }
 
         var uiRows = allProjected
-            .OrderByDescending(c => c.Start, StringComparer.Ordinal)
+            .OrderByDescending(static c => ConnectionAnalytics.ParseStartSortTicks(c.Start))
+            .ThenByDescending(c => c.Start, StringComparer.Ordinal)
             .ThenByDescending(c => c.Id, StringComparer.Ordinal)
             .Take(MaxUiConnections)
             .ToList();

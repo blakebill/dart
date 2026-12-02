@@ -35,6 +35,7 @@ public sealed class DartController : IDisposable
     private volatile ActiveSweepNodesSnapshot? _activeSweepNodes;
     private volatile bool _isBackgroundDeepSleep;
     private volatile bool _systemProxyOn;
+    private volatile bool _intendedSystemProxyOn;
     private volatile bool _coreIntendedRunning;
     private volatile bool _shuttingDown;
     private long _coreGeneration;
@@ -339,6 +340,7 @@ public sealed class DartController : IDisposable
         _activeSweepNodes = CreateSweepNodesSnapshot(profile, Core.ActiveCoreType, activeCoreNodes);
 
         var wantSystemProxy = !settings.EnableTun && (preserveSystemProxy ?? settings.AutoSetSystemProxy);
+        _intendedSystemProxyOn = wantSystemProxy;
         if (wantSystemProxy)
         {
             if (await SystemProxy.EnableOwnedProxyAsync(settings.MixedPort, ct).ConfigureAwait(false))
@@ -381,7 +383,10 @@ public sealed class DartController : IDisposable
     private async Task StopCoreUnlockedAsync(bool rememberStopped)
     {
         if (rememberStopped)
+        {
             _coreIntendedRunning = false;
+            _intendedSystemProxyOn = false;
+        }
         StopRuntimeLoops();
         _activeSweepNodes = null;
         SystemProxy.StopGuard();
@@ -407,7 +412,7 @@ public sealed class DartController : IDisposable
             {
                 if (_shuttingDown || (!Core.IsRunning && !_coreIntendedRunning)) return;
                 await Operations.CancelLaneAsync(ProbeAndTestLane).ConfigureAwait(false);
-                var wasSystemProxyOn = preserveSystemProxy ?? _systemProxyOn;
+                var wasSystemProxyOn = preserveSystemProxy ?? (_systemProxyOn || _intendedSystemProxyOn);
                 await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
                 opCt.ThrowIfCancellationRequested();
                 await StartCoreUnlockedAsync(opCt, preserveSystemProxy: wasSystemProxyOn).ConfigureAwait(false);
@@ -441,7 +446,7 @@ public sealed class DartController : IDisposable
                 await Operations.CancelLaneAsync(RoutingSelectionLane).ConfigureAwait(false);
 
                 var wasRunning = Core.IsRunning || _coreIntendedRunning;
-                var wasSysProxy = _systemProxyOn;
+                var wasSysProxy = _systemProxyOn || _intendedSystemProxyOn;
 
                 Store.UpdateSettings(s => s.CoreType = normalized);
                 Core.InvalidateBinaryCache();
@@ -549,6 +554,7 @@ public sealed class DartController : IDisposable
                     if (await SystemProxy.EnableOwnedProxyAsync(settings.MixedPort, opCt).ConfigureAwait(false))
                     {
                         _systemProxyOn = true;
+                        _intendedSystemProxyOn = true;
                         SystemProxy.StartGuard(() => (_systemProxyOn && Core.IsRunning, Store.GetSettings().MixedPort));
                     }
                 }
@@ -557,6 +563,7 @@ public sealed class DartController : IDisposable
                     SystemProxy.StopGuard();
                     await SystemProxy.DisableOwnedProxyAsync().ConfigureAwait(false);
                     _systemProxyOn = false;
+                    _intendedSystemProxyOn = false;
                 }
                 RaiseStateChanged();
             },
@@ -661,17 +668,19 @@ public sealed class DartController : IDisposable
 
     public async Task<(FletchGeodataCompileResult Result, bool HotReloaded)> CompileFletchGeoDataAsync(CancellationToken ct = default)
     {
-        using var laneGuard = await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, cancelInFlight: false, ct: ct).ConfigureAwait(false);
+        using var laneGuard = await Operations.AcquireCancellableGuardAsync(CoreLifecycleLane, cancelInFlight: false, ct: ct).ConfigureAwait(false);
+        var opCt = laneGuard?.Token ?? ct;
         Core.EnsureAndCheckGeoData();
         if (Core.IsRunning && Core.ActiveCoreType == AppConstants.CoreTypeFletch)
         {
-            var res = await Api.CompileFletchGeoDataAsync(ct).ConfigureAwait(false);
+            await Core.SyncElevatedGeoDataAsync(opCt).ConfigureAwait(false);
+            var res = await Api.CompileFletchGeoDataAsync(opCt).ConfigureAwait(false);
             Core.AppendGuiLog($"Hot-reloaded {AppConstants.FletchGeoDataFileName} (fgd-mmap): {res.GeositeCategories} GeoSite / {res.GeoipCategories} GeoIP ({res.FileSize} B, {res.CompileMs} ms).");
             RaiseStateChanged();
             return (res, true);
         }
 
-        var offline = await Core.CompileFletchGeoDataOfflineAsync(ct: ct).ConfigureAwait(false);
+        var offline = await Core.CompileFletchGeoDataOfflineAsync(ct: opCt).ConfigureAwait(false);
         RaiseStateChanged();
         return (offline, false);
     }
@@ -686,7 +695,7 @@ public sealed class DartController : IDisposable
         IDisposable? laneGuard = null;
         var stoppedForCommit = false;
         var hotFletchCommit = false;
-        var wasSystemProxy = _systemProxyOn;
+        var wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
 
         try
         {
@@ -705,7 +714,7 @@ public sealed class DartController : IDisposable
                     }
                     if (Core.IsRunning || _coreIntendedRunning)
                     {
-                        wasSystemProxy = _systemProxyOn;
+                        wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
                         await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
                         stoppedForCommit = true;
                     }
@@ -720,7 +729,14 @@ public sealed class DartController : IDisposable
                 {
                     try
                     {
+                        await Core.SyncElevatedGeoDataAsync(ct).ConfigureAwait(false);
                         var reloaded = await Api.ReloadFletchGeoDataAsync(ct).ConfigureAwait(false);
+                        if (File.Exists(stagedFgd))
+                        {
+                            try { FileUtils.ReplaceFile(stagedFgd, Core.FletchGeoDataPath); }
+                            catch { FileUtils.TryDelete(stagedFgd); }
+                        }
+                        Updates.CommitFletchGeoDataTimestamp();
                         var asnSuffix = reloaded.HasAsn ? $" / {reloaded.AsnRanges} ASN" : "";
                         Core.AppendGuiLog($"Hot-reloaded {AppConstants.FletchGeoDataFileName} from {AppConstants.FletchGeoDataRepo}: {reloaded.GeositeCategories} GeoSite / {reloaded.GeoipCategories} GeoIP{asnSuffix} ({reloaded.FileSize} B).");
                     }
@@ -731,25 +747,32 @@ public sealed class DartController : IDisposable
                     catch (Exception ex)
                     {
                         Core.AppendGuiLog($"Hot .fgd reload via /fletch/geodata/reload failed ({ex.Message}); stopping core to commit staged file.");
-                        wasSystemProxy = _systemProxyOn;
+                        wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
                         await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
                         stoppedForCommit = true;
                         if (File.Exists(stagedFgd))
+                        {
                             FileUtils.ReplaceFile(stagedFgd, Core.FletchGeoDataPath);
+                            Updates.CommitFletchGeoDataTimestamp();
+                        }
                     }
                 }
                 else
                 {
                     if (File.Exists(stagedFgd))
+                    {
                         FileUtils.ReplaceFile(stagedFgd, Core.FletchGeoDataPath);
+                        Updates.CommitFletchGeoDataTimestamp();
+                    }
                 }
             }
-            else if (Core.IsFletchInstalled && Core.HasValidDatGeoFiles())
+            else if (effectiveCore == AppConstants.CoreTypeFletch && Core.IsFletchInstalled && Core.HasValidDatGeoFiles())
             {
                 if (hotFletchCommit && Core.IsRunning && Core.ActiveCoreType == AppConstants.CoreTypeFletch)
                 {
                     try
                     {
+                        await Core.SyncElevatedGeoDataAsync(ct).ConfigureAwait(false);
                         var compiled = await Api.CompileFletchGeoDataAsync(ct).ConfigureAwait(false);
                         Core.AppendGuiLog($"Hot-reloaded {AppConstants.FletchGeoDataFileName} (fgd-mmap): {compiled.GeositeCategories} GeoSite / {compiled.GeoipCategories} GeoIP ({compiled.FileSize} B, {compiled.CompileMs} ms).");
                     }
@@ -760,7 +783,7 @@ public sealed class DartController : IDisposable
                     catch (Exception ex)
                     {
                         Core.AppendGuiLog($"Hot .fgd compile via /fletch/geodata/compile failed ({ex.Message}); falling back to offline compile and restart.");
-                        wasSystemProxy = _systemProxyOn;
+                        wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
                         await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
                         stoppedForCommit = true;
                         try
@@ -817,6 +840,117 @@ public sealed class DartController : IDisposable
         }
     }
 
+    public async Task<string> UpdateFletchCoreSafelyAsync(
+        IProgress<double>? progress = null,
+        CancellationToken ct = default,
+        string? overrideReleaseApiUrl = null)
+    {
+        var settings = Store.GetSettings();
+        var proxyPort = Core.IsRunning ? settings.MixedPort : 0;
+        IDisposable? laneGuard = null;
+        var stoppedForCommit = false;
+        var wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
+
+        try
+        {
+            var ver = await Updates.DownloadFletchCoreAsync(
+                proxyPort,
+                progress,
+                ct,
+                beforeCommitAsync: async () =>
+                {
+                    laneGuard = await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, cancelInFlight: true, ct: ct).ConfigureAwait(false);
+                    if (Core.ActiveCoreType == AppConstants.CoreTypeFletch && (Core.IsRunning || _coreIntendedRunning))
+                    {
+                        wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
+                        await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
+                        stoppedForCommit = true;
+                    }
+                },
+                overrideReleaseApiUrl: overrideReleaseApiUrl).ConfigureAwait(false);
+
+            if (Core.ActiveCoreType == AppConstants.CoreTypeFletch)
+            {
+                await Core.GetCoreVersionAsync(CancellationToken.None).ConfigureAwait(false);
+                var (kSmart, kSmartMode) = await Core.ProbeKernelSmartCapabilityAsync(CancellationToken.None).ConfigureAwait(false);
+                _activeKernelSmart = kSmart;
+                _activeKernelSmartMode = kSmartMode;
+            }
+
+            Core.AppendGuiLog($"[gui] Updated Fletch core to v{ver}.");
+            return ver;
+        }
+        finally
+        {
+            if (laneGuard != null)
+            {
+                try
+                {
+                    if (stoppedForCommit && !_shuttingDown)
+                    {
+                        await StartCoreUnlockedAsync(CancellationToken.None, preserveSystemProxy: wasSystemProxy).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Core.AppendGuiLog($"Failed to restart core after Fletch update: {ex.Message}");
+                }
+                finally
+                {
+                    laneGuard.Dispose();
+                }
+            }
+            RaiseStateChanged();
+        }
+    }
+
+    public async Task<string> InstallAndSwitchToFletchAsync(
+        IProgress<(double Progress, string Stage)>? progress = null,
+        CancellationToken ct = default)
+    {
+        var isEn = string.Equals(Store.GetSettings().Language, "en", StringComparison.OrdinalIgnoreCase);
+        var needsGeo = !FileUtils.IsValidFletchGeoFile(Core.FletchGeoDataPath) && !Core.HasValidDatGeoFiles();
+        var fletchWeight = needsGeo ? 0.65 : 1.0;
+
+        progress?.Report((0, isEn ? "Downloading Fletch Core and verifying SHA-256..." : "正在下载 Fletch 内核并校验 SHA-256..."));
+        var ver = await UpdateFletchCoreSafelyAsync(
+            progress == null
+                ? null
+                : new Progress<double>(p => progress.Report((p * fletchWeight, isEn ? "Downloading Fletch Core..." : "正在下载 Fletch 内核..."))),
+            ct).ConfigureAwait(false);
+
+        if (needsGeo)
+        {
+            progress?.Report((fletchWeight, isEn ? "Downloading Fletch fast rule index (fletch.fgd)..." : "正在下载 Fletch 快速规则索引 (fletch.fgd)..."));
+            try
+            {
+                await UpdateGeoDataSafelyAsync(
+                    progress == null
+                        ? null
+                        : new Progress<double>(p => progress.Report((fletchWeight + p * (1.0 - fletchWeight), isEn ? "Downloading Fletch rule index..." : "正在下载 Fletch 规则索引..."))),
+                    ct,
+                    targetCoreType: AppConstants.CoreTypeFletch).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                Core.AppendGuiLog($"[gui] Optional Fletch rule index fetch skipped during core install: {ex.Message}");
+            }
+        }
+
+        if (AppConstants.NormalizeCoreType(Store.GetSettings().CoreType) != AppConstants.CoreTypeFletch)
+        {
+            progress?.Report((1.0, isEn ? "Switching active core to Fletch..." : "正在切换运行内核至 Fletch..."));
+            await SwitchCoreTypeAsync(AppConstants.CoreTypeFletch, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            progress?.Report((1.0, isEn ? "Fletch Core ready." : "Fletch 内核已就绪。"));
+            RaiseStateChanged();
+        }
+        return ver;
+    }
+
     public async Task<string> UpdateCoreSafelyAsync(
         string source,
         IProgress<double>? progress = null,
@@ -835,7 +969,7 @@ public sealed class DartController : IDisposable
         var proxyPort = Core.IsRunning ? settings.MixedPort : 0;
         IDisposable? laneGuard = null;
         var stoppedForCommit = false;
-        var wasSystemProxy = _systemProxyOn;
+        var wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
 
         try
         {
@@ -850,7 +984,7 @@ public sealed class DartController : IDisposable
                     // Only stop the running core if Mihomo itself is the active executable being replaced.
                     if (Core.ActiveCoreType == AppConstants.CoreTypeMihomo && (Core.IsRunning || _coreIntendedRunning))
                     {
-                        wasSystemProxy = _systemProxyOn;
+                        wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
                         await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
                         stoppedForCommit = true;
                     }
@@ -921,7 +1055,7 @@ public sealed class DartController : IDisposable
                 var prevSettings = Store.GetSettings();
                 var prevTun = prevSettings.EnableTun;
                 var wasRunning = Core.IsRunning || _coreIntendedRunning;
-                var wasSysProxy = _systemProxyOn;
+                var wasSysProxy = _systemProxyOn || _intendedSystemProxyOn;
 
                 // Pre-connect (and if needed, install once) the LocalSystem Dart TUN service BEFORE stopping
                 // the active core so canceling UAC causes zero downtime and the GUI never has to restart.
@@ -994,38 +1128,39 @@ public sealed class DartController : IDisposable
         return true;
     }
 
-    public Task SetClashModeAsync(string nextMode, CancellationToken ct = default)
+    public async Task SetClashModeAsync(string nextMode, CancellationToken ct = default)
     {
         var initialPrev = Store.GetSettings().ClashMode;
         var needsLifecycleLane = string.Equals(initialPrev, "block", StringComparison.OrdinalIgnoreCase) ||
                                  string.Equals(nextMode, "block", StringComparison.OrdinalIgnoreCase);
 
-        if (needsLifecycleLane)
+        if (!needsLifecycleLane)
         {
-            return Operations.RunLatestAsync(
-                CoreLifecycleLane,
+            var escalateToLifecycle = await Operations.RunLatestAsync(
+                RoutingSelectionLane,
                 async opCt =>
                 {
-                    await Operations.CancelLaneAsync(RoutingSelectionLane).ConfigureAwait(false);
                     var prev = Store.GetSettings().ClashMode;
-                    if (string.Equals(prev, nextMode, StringComparison.OrdinalIgnoreCase)) return;
+                    if (string.Equals(prev, nextMode, StringComparison.OrdinalIgnoreCase)) return false;
+                    if (string.Equals(prev, "block", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Release RoutingSelectionLane first, then escalate to CoreLifecycleLane with outer ct
+                        // so CancelLaneAsync(RoutingSelectionLane) never self-cancels the transition.
+                        return true;
+                    }
 
-                    var wasRunning = Core.IsRunning || _coreIntendedRunning;
-                    var wasSysProxy = _systemProxyOn;
+                    var wasRunning = Core.IsRunning;
                     Store.UpdateSettings(s => s.ClashMode = nextMode);
-
                     try
                     {
                         if (wasRunning)
                         {
-                            await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
-                            opCt.ThrowIfCancellationRequested();
-                            await StartCoreUnlockedAsync(opCt, preserveSystemProxy: wasSysProxy).ConfigureAwait(false);
+                            if (nextMode == "global")
+                                await Api.SelectProxyAsync(AppConstants.GlobalGroup, AppConstants.ProxyGroup, opCt).ConfigureAwait(false);
+                            await Api.PatchModeAsync(nextMode, opCt).ConfigureAwait(false);
                         }
-                        else
-                        {
-                            RaiseStateChanged();
-                        }
+                        RaiseStateChanged();
+                        return false;
                     }
                     catch (OperationCanceledException)
                     {
@@ -1034,40 +1169,40 @@ public sealed class DartController : IDisposable
                     catch
                     {
                         Store.UpdateSettings(s => s.ClashMode = prev);
-                        if (wasRunning && !Core.IsRunning && !_shuttingDown)
-                        {
-                            try { await StartCoreUnlockedAsync(CancellationToken.None, preserveSystemProxy: wasSysProxy).ConfigureAwait(false); } catch { }
-                        }
                         RaiseStateChanged();
                         throw;
                     }
                 },
-                ct);
+                ct).ConfigureAwait(false);
+
+            if (!escalateToLifecycle)
+                return;
         }
 
-        return Operations.RunLatestAsync(
-            RoutingSelectionLane,
+        await Operations.RunLatestAsync(
+            CoreLifecycleLane,
             async opCt =>
             {
+                await Operations.CancelLaneAsync(RoutingSelectionLane).ConfigureAwait(false);
                 var prev = Store.GetSettings().ClashMode;
                 if (string.Equals(prev, nextMode, StringComparison.OrdinalIgnoreCase)) return;
-                if (string.Equals(prev, "block", StringComparison.OrdinalIgnoreCase))
-                {
-                    await SetClashModeAsync(nextMode, opCt).ConfigureAwait(false);
-                    return;
-                }
 
-                var wasRunning = Core.IsRunning;
+                var wasRunning = Core.IsRunning || _coreIntendedRunning;
+                var wasSysProxy = _systemProxyOn || _intendedSystemProxyOn;
                 Store.UpdateSettings(s => s.ClashMode = nextMode);
+
                 try
                 {
                     if (wasRunning)
                     {
-                        if (nextMode == "global")
-                            await Api.SelectProxyAsync(AppConstants.GlobalGroup, AppConstants.ProxyGroup, opCt).ConfigureAwait(false);
-                        await Api.PatchModeAsync(nextMode, opCt).ConfigureAwait(false);
+                        await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
+                        opCt.ThrowIfCancellationRequested();
+                        await StartCoreUnlockedAsync(opCt, preserveSystemProxy: wasSysProxy).ConfigureAwait(false);
                     }
-                    RaiseStateChanged();
+                    else
+                    {
+                        RaiseStateChanged();
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -1076,15 +1211,20 @@ public sealed class DartController : IDisposable
                 catch
                 {
                     Store.UpdateSettings(s => s.ClashMode = prev);
+                    if (wasRunning && !Core.IsRunning && !_shuttingDown)
+                    {
+                        try { await StartCoreUnlockedAsync(CancellationToken.None, preserveSystemProxy: wasSysProxy).ConfigureAwait(false); } catch { }
+                    }
                     RaiseStateChanged();
                     throw;
                 }
             },
-            ct);
+            ct).ConfigureAwait(false);
     }
 
-    public Task SelectNodeAsync(string nodeOrGroupName, CancellationToken ct = default) =>
-        Operations.RunLatestAsync(
+    public async Task SelectNodeAsync(string nodeOrGroupName, CancellationToken ct = default)
+    {
+        var needsFallbackRestart = await Operations.RunLatestAsync(
             RoutingSelectionLane,
             async opCt =>
             {
@@ -1101,25 +1241,32 @@ public sealed class DartController : IDisposable
                     }
                 }
 
-                if (Core.IsRunning)
+                if (Core.IsRunning || _coreIntendedRunning)
                 {
                     if (nodeOrGroupName == AppConstants.FallbackGroup && _fallbackConfigDirty)
-                    {
-                        await RestartCoreIfRunningAsync(opCt).ConfigureAwait(false);
-                        RaiseStateChanged();
-                        return;
-                    }
+                        return true;
 
-                    await Api.SelectProxyAsync(AppConstants.ProxyGroup, nodeOrGroupName, opCt).ConfigureAwait(false);
-                    var loopCt = _runtimeLoopsCts?.Token ?? CancellationToken.None;
-                    if (nodeOrGroupName == AppConstants.AutoGroup)
-                        _ = Task.Run(() => RunAutoSweepAsync(force: false, loopCt), loopCt);
-                    else if (nodeOrGroupName == AppConstants.SmartGroup)
-                        _ = Task.Run(() => RunSmartSweepAsync(force: false, loopCt), loopCt);
+                    if (Core.IsRunning)
+                    {
+                        await Api.SelectProxyAsync(AppConstants.ProxyGroup, nodeOrGroupName, opCt).ConfigureAwait(false);
+                        var loopCt = _runtimeLoopsCts?.Token ?? CancellationToken.None;
+                        if (nodeOrGroupName == AppConstants.AutoGroup)
+                            _ = Task.Run(() => RunAutoSweepAsync(force: false, loopCt), loopCt);
+                        else if (nodeOrGroupName == AppConstants.SmartGroup)
+                            _ = Task.Run(() => RunSmartSweepAsync(force: false, loopCt), loopCt);
+                    }
                 }
                 RaiseStateChanged();
+                return false;
             },
-            ct);
+            ct).ConfigureAwait(false);
+
+        if (needsFallbackRestart)
+        {
+            await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
+            RaiseStateChanged();
+        }
+    }
 
     public async Task<bool> SetActiveProfileFallbackNodesAsync(
         IReadOnlyList<FallbackNodeEntry>? entries,
@@ -1463,7 +1610,7 @@ public sealed class DartController : IDisposable
 
         var summary = Fingerprints.ComputeUpdateSummary(current, next);
         History.Save(current);
-        var wasRunning = Store.ActiveSubId == id && Core.IsRunning;
+        var wasRunning = Store.ActiveSubId == id && (Core.IsRunning || _coreIntendedRunning);
         Store.SaveSubscription(next, makeActiveIfNone: false);
 
         if (wasRunning)
@@ -1472,11 +1619,15 @@ public sealed class DartController : IDisposable
             {
                 await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || _shuttingDown)
+            {
+                throw;
+            }
             catch
             {
                 // Restore previous working profile and core if updated subscription failed to start
                 Store.SaveSubscription(current, makeActiveIfNone: false);
-                if (!Core.IsRunning && !_shuttingDown)
+                if (_coreIntendedRunning && !Core.IsRunning && !_shuttingDown)
                 {
                     try { await StartCoreAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
                 }
@@ -1543,7 +1694,7 @@ public sealed class DartController : IDisposable
                 await Operations.CancelLaneAsync(RoutingSelectionLane).ConfigureAwait(false);
                 if (Core.IsRunning || _coreIntendedRunning)
                 {
-                    var wasSysProxy = _systemProxyOn;
+                    var wasSysProxy = _systemProxyOn || _intendedSystemProxyOn;
                     await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
                     opCt.ThrowIfCancellationRequested();
                     await StartCoreUnlockedAsync(opCt, preserveSystemProxy: wasSysProxy).ConfigureAwait(false);
@@ -1577,9 +1728,16 @@ public sealed class DartController : IDisposable
         foreach (var g in expanded)
         {
             var ov = effectiveOverrides.GetValueOrDefault(g.Name, "source");
-            var currentOut = !string.IsNullOrEmpty(g.Default)
-                ? g.Default
-                : (g.Members.FirstOrDefault() ?? AppConstants.AutoGroup);
+            var rawOut = ov switch
+            {
+                "direct" => "DIRECT",
+                "reject" => "REJECT",
+                "proxy" => AppConstants.ProxyGroup,
+                _ => !string.IsNullOrEmpty(g.Default)
+                    ? g.Default
+                    : (g.Members.FirstOrDefault() ?? AppConstants.AutoGroup)
+            };
+            var currentOut = rawOut switch { "direct" => "DIRECT", "reject" => "REJECT", _ => rawOut };
             if (Core.IsRunning && ov == "source")
             {
                 var live = await Api.GetProxyGroupAsync(g.Name, ct).ConfigureAwait(false);
@@ -1613,6 +1771,7 @@ public sealed class DartController : IDisposable
             var effectiveOverrides = CoreConfigBuilder.BuildEffectiveOverrides(prepared, settings.RuleOverrides);
             var expanded = PolicyGroupNormalizer.ApplySourceGroupSelections(prepared, proxyNames, settings.RuleGroupSelections);
 
+            var pendingSelections = new List<(string Group, string Target)>();
             foreach (var g in expanded)
             {
                 if (g.Type != "select") continue;
@@ -1620,16 +1779,43 @@ public sealed class DartController : IDisposable
                 if (ov == "source")
                     liveSelectGroups.Add(g.Name);
 
-                var desired = !string.IsNullOrEmpty(g.Default) ? g.Default : g.Members.FirstOrDefault();
-                var first = g.Members.FirstOrDefault();
-                if (!string.IsNullOrEmpty(desired) &&
-                    !string.Equals(desired, first, StringComparison.Ordinal))
+                var desired = ov switch
                 {
-                    var mapped = desired switch { "direct" => "DIRECT", "reject" => "REJECT", _ => desired };
-                    try { await Api.SelectProxyAsync(g.Name, mapped, ct).ConfigureAwait(false); }
-                    catch (OperationCanceledException) { throw; }
-                    catch { }
+                    "direct" => "DIRECT",
+                    "reject" => "REJECT",
+                    "proxy" => AppConstants.ProxyGroup,
+                    _ => !string.IsNullOrEmpty(g.Default) ? g.Default : g.Members.FirstOrDefault()
+                };
+                var mapped = desired switch { "direct" => "DIRECT", "reject" => "REJECT", _ => desired };
+                var first = g.Members.FirstOrDefault();
+                if (!string.IsNullOrEmpty(mapped) &&
+                    !string.Equals(mapped, first, StringComparison.Ordinal))
+                {
+                    pendingSelections.Add((g.Name, mapped));
                 }
+            }
+
+            if (pendingSelections.Count > 0)
+            {
+                using var gate = new SemaphoreSlim(8, 8);
+                var tasks = pendingSelections.Select(async item =>
+                {
+                    await gate.WaitAsync(ct).ConfigureAwait(false);
+                    try
+                    {
+                        await Api.SelectProxyAsync(item.Group, item.Target, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch { }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                });
+                await Task.WhenAll(tasks).ConfigureAwait(false);
             }
         }
         lock (_liveGroupsGate)
@@ -1642,21 +1828,22 @@ public sealed class DartController : IDisposable
             return _liveRoutedSelectGroups.Contains(groupName);
     }
 
-    public Task SetPolicyGroupOverrideAsync(string groupName, string mode, CancellationToken ct = default) =>
-        Operations.RunLatestAsync(
+    public async Task SetPolicyGroupOverrideAsync(string groupName, string mode, CancellationToken ct = default)
+    {
+        var needsRestart = await Operations.RunLatestAsync(
             RoutingSelectionLane,
             async opCt =>
             {
                 var settings = Store.UpdateSettings(s => s.RuleOverrides[groupName] = mode);
-                if (!Core.IsRunning)
+                if (!Core.IsRunning && !_coreIntendedRunning)
                 {
                     RaiseStateChanged();
-                    return;
+                    return false;
                 }
 
                 // Hot-switch via REST API without restarting the core whenever the running config already routes
                 // rules to this select policy group (covers Outbound <-> Proxy <-> Direct <-> Reject seamlessly).
-                if (IsLiveRoutedSelectGroup(groupName))
+                if (Core.IsRunning && IsLiveRoutedSelectGroup(groupName))
                 {
                     try
                     {
@@ -1679,7 +1866,7 @@ public sealed class DartController : IDisposable
                         }
                         await Api.SelectProxyAsync(groupName, target, opCt).ConfigureAwait(false);
                         RaiseStateChanged();
-                        return;
+                        return false;
                     }
                     catch (OperationCanceledException)
                     {
@@ -1691,9 +1878,13 @@ public sealed class DartController : IDisposable
                     }
                 }
 
-                await RestartCoreIfRunningAsync(opCt).ConfigureAwait(false);
+                return true;
             },
-            ct);
+            ct).ConfigureAwait(false);
+
+        if (needsRestart)
+            await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
+    }
 
     private string ResolveSavedOutboundForPolicyGroup(string groupName, AppSettings settings)
     {
@@ -1719,8 +1910,9 @@ public sealed class DartController : IDisposable
         return AppConstants.AutoGroup;
     }
 
-    public Task SetPolicyGroupOutboundAsync(string groupName, string outbound, CancellationToken ct = default) =>
-        Operations.RunLatestAsync(
+    public async Task SetPolicyGroupOutboundAsync(string groupName, string outbound, CancellationToken ct = default)
+    {
+        var needsRestart = await Operations.RunLatestAsync(
             RoutingSelectionLane,
             async opCt =>
             {
@@ -1738,12 +1930,24 @@ public sealed class DartController : IDisposable
                     }
                     catch
                     {
-                        await RestartCoreIfRunningAsync(opCt).ConfigureAwait(false);
+                        return true;
                     }
                 }
+                else if (_coreIntendedRunning)
+                {
+                    return true;
+                }
                 RaiseStateChanged();
+                return false;
             },
-            ct);
+            ct).ConfigureAwait(false);
+
+        if (needsRestart)
+        {
+            await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
+            RaiseStateChanged();
+        }
+    }
 
     public async Task<HydratedCustomRuleSet> AddRemoteRuleSetAsync(string? name, string url, string target, CancellationToken ct = default)
     {
@@ -2184,6 +2388,24 @@ public sealed class DartController : IDisposable
         return real.Count > 0 ? real : compatible;
     }
 
+    internal ManagedNodeOverride? ValidateActiveNodeOverride(string expectedGroup, IReadOnlyCollection<string> candidateNames)
+    {
+        var pin = Store.GetNodeOverride();
+        if (pin == null || !string.Equals(pin.Group, expectedGroup, StringComparison.Ordinal))
+            return null;
+
+        var profileMismatch = !string.IsNullOrEmpty(pin.ProfileId) &&
+                              !string.Equals(pin.ProfileId, Store.ActiveSubId, StringComparison.Ordinal);
+        if (profileMismatch || !candidateNames.Contains(pin.Name))
+        {
+            Store.SetNodeOverride(null);
+            _overrideFailStreak = 0;
+            RaiseStateChanged();
+            return null;
+        }
+        return pin;
+    }
+
     private async Task RunAutoSweepAsync(bool force, CancellationToken ct)
     {
         if (!Core.IsRunning || _shuttingDown) return;
@@ -2195,11 +2417,12 @@ public sealed class DartController : IDisposable
             if (nodes.Count == 0) return;
 
             var routableNames = nodes.Select(n => n.Name).ToList();
+            var routableSet = routableNames.ToHashSet(StringComparer.Ordinal);
             var grp = await Api.GetProxyGroupAsync(AppConstants.AutoGroup, ct).ConfigureAwait(false);
             var currentNode = grp?.Now;
 
-            var pin = Store.GetNodeOverride();
-            var pinnedAuto = pin is { Group: AppConstants.AutoGroup } ? pin.Name : null;
+            var pin = ValidateActiveNodeOverride(AppConstants.AutoGroup, routableSet);
+            var pinnedAuto = pin?.Name;
             var testUrl = Store.GetSettings().TestUrl;
             var batch = _autoSelector.BuildProbeBatch(routableNames, currentNode, pinnedAuto, force);
 
@@ -2218,7 +2441,7 @@ public sealed class DartController : IDisposable
             var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             _autoSelector.RecordSamples(results, nowMs);
 
-            if (pin is { Group: AppConstants.AutoGroup })
+            if (pin != null)
             {
                 var pinRes = results.FirstOrDefault(r => r.Name == pin.Name);
                 if (pinRes.Name != null && pinRes.Delay == null)
@@ -2270,8 +2493,8 @@ public sealed class DartController : IDisposable
             var grp = await Api.GetProxyGroupAsync(AppConstants.SmartGroup, ct).ConfigureAwait(false);
             var batch = Smart.SelectProbeBatch(smartNodes, grp?.Now, force, ref _smartBatchCursor);
 
-            var pin = Store.GetNodeOverride();
-            if (pin is { Group: AppConstants.SmartGroup } && !batch.Contains(pin.Name))
+            var pin = ValidateActiveNodeOverride(AppConstants.SmartGroup, smartSet);
+            if (pin != null && !batch.Contains(pin.Name))
                 batch.Add(pin.Name);
 
             using var sem = new SemaphoreSlim(6, 6);
@@ -2288,7 +2511,7 @@ public sealed class DartController : IDisposable
             var samples = await Task.WhenAll(tasks).ConfigureAwait(false);
             Smart.RecordSweep(samples);
 
-            if (pin is { Group: AppConstants.SmartGroup })
+            if (pin != null)
             {
                 var pinSample = samples.FirstOrDefault(x => x.Name == pin.Name);
                 if (!string.IsNullOrEmpty(pinSample.Name) && pinSample.PrimaryDelayMs == null && pinSample.SecondaryDelayMs == null)
@@ -2439,7 +2662,7 @@ public sealed class DartController : IDisposable
                 {
                     if (_shuttingDown || Volatile.Read(ref _coreGeneration) != exitGen || Core.IsRunning)
                         return;
-                    wasSystemProxyOn = _systemProxyOn;
+                    wasSystemProxyOn = _systemProxyOn || _intendedSystemProxyOn;
                     StopRuntimeLoops();
                     SystemProxy.StopGuard();
                     if (_systemProxyOn)
@@ -2497,10 +2720,10 @@ public sealed class DartController : IDisposable
 
             try
             {
-                using var guard = await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, ct: Operations.ShutdownToken).ConfigureAwait(false);
+                using var guard = await Operations.AcquireCancellableGuardAsync(CoreLifecycleLane, ct: Operations.ShutdownToken).ConfigureAwait(false);
                 if (_shuttingDown || Volatile.Read(ref _coreGeneration) != exitGen || Core.IsRunning)
                     return;
-                await StartCoreUnlockedAsync(Operations.ShutdownToken, preserveSystemProxy: wasSystemProxyOn).ConfigureAwait(false);
+                await StartCoreUnlockedAsync(guard?.Token ?? Operations.ShutdownToken, preserveSystemProxy: wasSystemProxyOn).ConfigureAwait(false);
                 Core.AppendGuiLog($"Auto-recovery attempt {attempt}/3 succeeded.");
                 RaiseToast(lang == "en" ? "Core recovered automatically." : "内核已自动恢复运行。", false);
             }

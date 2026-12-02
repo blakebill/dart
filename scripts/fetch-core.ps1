@@ -130,8 +130,13 @@ try {
                 Invoke-WebRequest -Uri $zstAsset.browser_download_url -OutFile $zstPath -Headers @{ "User-Agent" = "dart-build" }
                 Assert-Sha256 $zstPath $zstSha
                 $fgdOut = Join-Path $FletchDir "fletch.fgd"
-                & $fletchTarget geodata unpack $zstPath -o $fgdOut | Out-Host
-                if ($LASTEXITCODE -ne 0) { throw "fletch geodata unpack failed." }
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                $unpackLines = @(& $fletchTarget geodata unpack $zstPath -o $fgdOut 2>&1)
+                $unpackCode = $LASTEXITCODE
+                $ErrorActionPreference = $prevEap
+                if ($unpackLines) { Write-Host ($unpackLines -join "`n") }
+                if ($unpackCode -ne 0) { throw "fletch geodata unpack failed (exit code $unpackCode)." }
                 $components += [ordered]@{
                     type = "data"
                     name = "fletch-rules-fgd"

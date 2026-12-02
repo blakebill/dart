@@ -27,8 +27,8 @@ namespace Dart.App;
 
 public sealed partial class MainWindow : Window
 {
-    private const int MinLogicalWidth = 640;
-    private const int MinLogicalHeight = 480;
+    private const int MinLogicalWidth = 500;
+    private const int MinLogicalHeight = 420;
     private const int DefaultLogicalWidth = 1180;
     private const int DefaultLogicalHeight = 760;
     private const nuint DpiSubclassId = 0xDA27_0001;
@@ -73,6 +73,7 @@ public sealed partial class MainWindow : Window
     private DispatcherQueueTimer? _logCoalesceTimer;
     private DispatcherQueueTimer? _boundsSaveTimer;
     private DispatcherQueueTimer? _reflowTimer;
+    private DispatcherQueueTimer? _snapBridgeSyncTimer;
     private bool _pendingForceReflow;
     private bool _pendingClampReflow;
     private bool _needsBridgeSizeResync;
@@ -97,6 +98,7 @@ public sealed partial class MainWindow : Window
     private volatile bool _allowRealDestroy;
     private volatile bool _isHiddenInTray;
     private bool _wasMaximizedBeforeHide;
+    private bool _wasArrangedBeforeHide;
     private bool _isDeepSleeping;
     private bool _isPowerTransitioning;
     private bool _whatsNewChecked;

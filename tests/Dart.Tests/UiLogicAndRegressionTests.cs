@@ -256,7 +256,7 @@ public sealed class UiLogicAndRegressionTests
         Assert.DoesNotContain("inet6-address:", builtIpv4Only.Yaml);
         Assert.DoesNotContain("fake-ip-range6:", builtIpv4Only.Yaml);
 
-        // 4. Profile with direct private DoH (no #Proxy detour, no overseas public fallback) does NOT get forced respect-rules: true
+        // 4. Profile with private DoH scopes it strictly to node domains (#DIRECT) while keeping global split DNS & respect-rules: true
         const string privateDnsYaml = """
             dns:
               enable: true
@@ -286,8 +286,11 @@ public sealed class UiLogicAndRegressionTests
             ClashRules = parsedPrivate.ClashRules,
             ClashDns = parsedPrivate.ClashDns
         }, new CoreConfigBuildOptions { Settings = new AppSettings { UseProfileDns = true, EnableTun = true }, HasGeoData = true });
-        Assert.Contains("https://private-doh.vendor.example:44443/dns-query/uuid-abc", builtPrivate.Yaml);
-        Assert.DoesNotContain("respect-rules: true", builtPrivate.Yaml);
+        Assert.Contains("proxy-server-nameserver-policy:", builtPrivate.Yaml);
+        Assert.Contains("hk.example.com:", builtPrivate.Yaml);
+        Assert.Contains("https://private-doh.vendor.example:44443/dns-query/uuid-abc#DIRECT", builtPrivate.Yaml);
+        Assert.Contains("respect-rules: true", builtPrivate.Yaml);
+        Assert.Contains("'geosite:gfw,geolocation-!cn':", builtPrivate.Yaml);
 
         // 5. Profile with explicit #Proxy detour on fallback DoH enables respect-rules: true so DoH stays proxied
         const string proxyDetourDnsYaml = """
@@ -418,7 +421,7 @@ public sealed class UiLogicAndRegressionTests
             ClashRuleProviders = parsedRuleSet.ClashRuleProviders,
             ClashDns = parsedRuleSet.ClashDns
         }, new CoreConfigBuildOptions { Settings = new AppSettings { UseProfileDns = true, EnableTun = true }, HasGeoData = true });
-        Assert.DoesNotContain("respect-rules: true", builtRuleSet.Yaml);
+        Assert.Contains("respect-rules: true", builtRuleSet.Yaml);
         Assert.Contains("RULE-SET,cncidr,DIRECT", builtRuleSet.Yaml);
         Assert.DoesNotContain("GEOIP,CN,DIRECT", builtRuleSet.Yaml);
 
@@ -516,6 +519,7 @@ public sealed class UiLogicAndRegressionTests
     {
         // 1. Current app version release notes exist with complete bilingual zh & en content
         var curVer = AppConstants.AppVersion;
+        Assert.Equal("2.3.0", curVer);
         Assert.True(ReleaseNotesCatalog.TryGetForVersion(curVer, out var entry));
         Assert.NotNull(entry);
         Assert.False(string.IsNullOrWhiteSpace(entry!.TitleZh));
@@ -850,6 +854,9 @@ public sealed class UiLogicAndRegressionTests
         svc.ClearClosedHistory();
         var snapAfterClear = svc.ProcessRawResponse(new ConnectionsResponse { Connections = [] }, t0 + 4000);
         Assert.Empty(snapAfterClear.ClosedRows);
+
+        svc.TrimForBackground();
+        Assert.Null(svc.LastSnapshot);
     }
 
     [Fact]
@@ -980,7 +987,7 @@ public sealed class UiLogicAndRegressionTests
     }
 
     [Fact]
-    public void DnsRecordFilter_HideFakeIp_ExcludesFakeIpAndPreservesRealResolutionsAndSettingClone()
+    public void DnsRecordFilter_ClassifiesSourcesAndFiltersBySourceTypeAndQuery()
     {
         var records = new List<DnsRecordItem>
         {
@@ -993,14 +1000,10 @@ public sealed class UiLogicAndRegressionTests
             new() { Id = 7, Domain = "bad.invalid", Qtype = "A", Source = "error", Upstream = "223.5.5.5" }
         };
 
-        var all = records.Where(r => DnsRecordItem.MatchesFilter(r, "", "", "", hideFakeIp: false)).ToList();
-        Assert.Equal(7, all.Count);
-
-        var realOnly = records.Where(r => DnsRecordItem.MatchesFilter(r, "", "", "", hideFakeIp: true)).ToList();
-        Assert.Equal([4L, 5L, 6L, 7L], realOnly.Select(r => r.Id).ToList());
-
-        // Setting clone & store round-trip
-        var settings = new AppSettings { DnsHideFakeIp = true };
-        Assert.True(settings.Clone().DnsHideFakeIp);
+        Assert.Equal([1L, 2L, 3L], records.Where(r => DnsRecordItem.MatchesFilter(r, "", "fake-ip", "")).Select(r => r.Id).ToList());
+        Assert.Equal([4L], records.Where(r => DnsRecordItem.MatchesFilter(r, "", "upstream", "A")).Select(r => r.Id).ToList());
+        Assert.Equal([5L], records.Where(r => DnsRecordItem.MatchesFilter(r, "taobao", "cache", "")).Select(r => r.Id).ToList());
+        Assert.Equal([6L], records.Where(r => DnsRecordItem.MatchesFilter(r, "", "hosts", "")).Select(r => r.Id).ToList());
+        Assert.Equal([7L], records.Where(r => DnsRecordItem.MatchesFilter(r, "", "error", "")).Select(r => r.Id).ToList());
     }
 }

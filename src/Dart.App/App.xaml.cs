@@ -139,9 +139,9 @@ public partial class App : Application
 
         if (_uiSelfTestMode)
         {
-            ShowMainWindowCore("dashboard");
             try
             {
+                ShowMainWindowCore("dashboard");
                 SelfTestExitCode = await UiSelfTestRunner.RunAsync(this, _mainWindow!, _uiSelfTestReportPath);
             }
             catch (Exception ex)
@@ -361,8 +361,7 @@ public partial class App : Application
                 _tray?.SetDeepSleepMode(true);
                 Controller.Store.TrimMemoryCache();
                 Controller.Uwp.TrimCache();
-                if (!Controller.Core.IsRunning)
-                    Controller.Connections.ClearLastSnapshot();
+                Controller.Connections.TrimForBackground();
                 _ = Task.Run(() => CompactMemoryFootprint(emptyWorkingSet: true));
                 ArmSingleDelayedSecondaryTrim();
             }
@@ -440,6 +439,11 @@ public partial class App : Application
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
             // .NET 8+ requires blocking: true when using GCCollectionMode.Aggressive
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            if (Current is not App app || app._dispatcher == null || !app._dispatcher.HasThreadAccess)
+            {
+                GC.WaitForPendingFinalizers();
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            }
             if (emptyWorkingSet)
                 Win32Native.SetProcessWorkingSetSize(Win32Native.GetCurrentProcess(), -1, -1);
         }

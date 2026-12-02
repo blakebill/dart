@@ -121,8 +121,22 @@ public static class LegacyInstallMigrationService
             try { log?.Invoke(msg); } catch { }
         }
 
-        // Stop any running mihomo child processes first
+        // Stop any running core child processes first (both default Fletch and optional Mihomo)
+        KillProcessesByName("fletch", excludeRootDir: null, Log);
         KillProcessesByName("mihomo", excludeRootDir: null, Log);
+
+        // Reset Windows system proxy if Dart still owns it so uninstalling never leaves the user offline
+        try
+        {
+            var store = new AppStore();
+            using var sysProxy = new SystemProxyService(store);
+            sysProxy.HealStaleProxyOnBootAsync().GetAwaiter().GetResult();
+            Log("Verified and restored Windows system proxy state on uninstall.");
+        }
+        catch (Exception ex)
+        {
+            Log($"System proxy cleanup skipped: {ex.Message}");
+        }
 
         // Remove optional Windows login auto-start scheduled task and Run key
         try
@@ -644,6 +658,7 @@ public static class LegacyInstallMigrationService
     private static void StopExternalDartProcesses(string? normalizedCurrentRoot, Action<string> log)
     {
         KillProcessesByName("Dart", normalizedCurrentRoot, log);
+        KillProcessesByName("fletch", normalizedCurrentRoot, log);
         KillProcessesByName("mihomo", normalizedCurrentRoot, log);
         Thread.Sleep(250);
     }

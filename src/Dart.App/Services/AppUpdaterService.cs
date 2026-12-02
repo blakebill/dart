@@ -19,8 +19,8 @@ public sealed class AppUpdateCheckResult
     public string CurrentVersion { get; init; } = AppConstants.AppVersion;
     public string? LatestVersion { get; init; }
     public string ReleasePageUrl { get; init; } = $"https://github.com/{AppConstants.GitHubRepo}/releases/latest";
-    public UpdateInfo? VelopackUpdate { get; init; }
-    public UpdateManager? VelopackManager { get; init; }
+    public UpdateInfo? VelopackUpdate { get; internal set; }
+    public UpdateManager? VelopackManager { get; internal set; }
     public UpdateCheckInfo? FallbackInfo { get; init; }
 }
 
@@ -205,10 +205,15 @@ public sealed class AppUpdaterService
                 ? (IUpdateSource)CreateGithubSource(downloader)
                 : CreateDirectWebSource(downloader);
             var alternateMgr = new UpdateManager(alternateSource);
+            // Re-query UpdateInfo from the alternate source so asset subtype matches (avoids InvalidCastException in GitBase<T>).
+            var refreshedUpdate = await alternateMgr.CheckForUpdatesAsync().ConfigureAwait(false)
+                ?? throw new InvalidOperationException("No update package found on fallback update feed.");
             await alternateMgr.DownloadUpdatesAsync(
-                checkResult.VelopackUpdate,
+                refreshedUpdate,
                 progress: pct => progress?.Report(Math.Clamp(pct, 0, 100)),
                 cancelToken: ct).ConfigureAwait(false);
+            checkResult.VelopackUpdate = refreshedUpdate;
+            checkResult.VelopackManager = alternateMgr;
         }
     }
 
@@ -318,20 +323,24 @@ internal sealed class ProxyAwareVelopackDownloader : IFileDownloader
 
     private static async Task<string> DownloadStringCoreAsync(string url, IDictionary<string, string>? headers, double timeout, int proxyPort)
     {
+        var idleTimeout = TimeSpan.FromSeconds(proxyPort > 0 ? 15 : 30);
         using var client = CreateClient(proxyPort, Math.Min(timeout, 2), DecompressionMethods.All);
         using var req = CreateRequest(url, headers);
-        using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+        using var cts = new CancellationTokenSource(idleTimeout);
+        using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
-        return await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+        return await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
     }
 
     private static async Task<byte[]> DownloadBytesCoreAsync(string url, IDictionary<string, string>? headers, double timeout, int proxyPort)
     {
+        var idleTimeout = TimeSpan.FromSeconds(proxyPort > 0 ? 15 : 30);
         using var client = CreateClient(proxyPort, Math.Min(timeout, 5), DecompressionMethods.All);
         using var req = CreateRequest(url, headers);
-        using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+        using var cts = new CancellationTokenSource(idleTimeout);
+        using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
-        return await resp.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+        return await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
     }
 
     private static async Task DownloadFileCoreAsync(
@@ -348,11 +357,14 @@ internal sealed class ProxyAwareVelopackDownloader : IFileDownloader
             Directory.CreateDirectory(dir);
 
         var partPath = FileUtils.UniqueSibling(targetFile, "vpkpart");
+        var idleTimeout = TimeSpan.FromSeconds(proxyPort > 0 ? 15 : 30);
         try
         {
             using var client = CreateClient(proxyPort, timeout, DecompressionMethods.None);
             using var req = CreateRequest(url, headers);
-            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            headerCts.CancelAfter(idleTimeout);
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, headerCts.Token).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
 
             var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
@@ -365,9 +377,12 @@ internal sealed class ProxyAwareVelopackDownloader : IFileDownloader
                 try
                 {
                     long received = 0;
-                    int read;
-                    while ((read = await netStream.ReadAsync(buffer.AsMemory(0, 65536), ct).ConfigureAwait(false)) > 0)
+                    while (true)
                     {
+                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        readCts.CancelAfter(idleTimeout);
+                        var read = await netStream.ReadAsync(buffer.AsMemory(0, 65536), readCts.Token).ConfigureAwait(false);
+                        if (read <= 0) break;
                         received += read;
                         if (received > 512L * 1024 * 1024)
                             throw new InvalidDataException("Update package exceeds 512 MB safety limit.");

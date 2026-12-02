@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.Text.Json;
 using Dart.Core.Models;
+using YamlDotNet.Core;
 using YamlDotNet.RepresentationModel;
 
 namespace Dart.Core.Parsers;
@@ -28,9 +29,7 @@ public static class ClashYamlParser
         YamlMappingNode? root;
         try
         {
-            var stream = new YamlStream();
-            using var reader = new StringReader(yamlText);
-            stream.Load(reader);
+            var stream = LoadYamlStreamWithMerge(yamlText);
             if (stream.Documents.Count == 0 || stream.Documents[0].RootNode is not YamlMappingNode mapping)
                 return new ParsedClashDocument();
             root = mapping;
@@ -98,9 +97,7 @@ public static class ClashYamlParser
 
         try
         {
-            var stream = new YamlStream();
-            using var reader = new StringReader(yamlText);
-            stream.Load(reader);
+            var stream = LoadYamlStreamWithMerge(yamlText);
             if (stream.Documents.Count == 0 || stream.Documents[0].RootNode is not YamlMappingNode root)
                 return (new Dictionary<string, List<string>>(StringComparer.Ordinal), null);
             return (ParseHosts(root), ParseDns(root));
@@ -109,6 +106,15 @@ public static class ClashYamlParser
         {
             return (new Dictionary<string, List<string>>(StringComparer.Ordinal), null);
         }
+    }
+
+    private static YamlStream LoadYamlStreamWithMerge(string yamlText)
+    {
+        using var reader = new StringReader(yamlText);
+        var mergingParser = new MergingParser(new Parser(reader));
+        var stream = new YamlStream();
+        stream.Load(mergingParser);
+        return stream;
     }
 
     private static Dictionary<string, List<string>> ParseHosts(YamlMappingNode root)
@@ -497,12 +503,19 @@ public static class ClashYamlParser
         {
             if (kv.Key is not YamlScalarNode k || string.IsNullOrWhiteSpace(k.Value) || kv.Value is not YamlMappingNode m)
                 continue;
+            var rawInterval = GetInt(m, "interval");
+            var rawProxy = GetStr(m, "proxy").Trim();
+            if (rawProxy.Length > 256 || rawProxy.IndexOfAny(['\r', '\n', ',']) >= 0)
+                rawProxy = "";
             dict[k.Value.Trim()] = new RuleProviderDef
             {
                 Type = NonEmptyOr(GetStr(m, "type"), "http"),
                 Behavior = NonEmptyOr(GetStr(m, "behavior"), "classical"),
                 Url = GetStr(m, "url"),
-                Format = NonEmptyOr(GetStr(m, "format"), "yaml")
+                Format = NonEmptyOr(GetStr(m, "format"), "yaml"),
+                Interval = rawInterval is > 0 ? rawInterval : null,
+                Path = ProxyProviderValidator.SafeProviderPath(GetStr(m, "path")),
+                Proxy = NullIfEmpty(rawProxy)
             };
         }
         return dict;

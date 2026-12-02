@@ -30,6 +30,7 @@ public sealed partial class LogsView : Page, IShellPage
     private bool _suppressLevelEvent;
     private bool _suppressCoreLevelEvent;
     private bool _isCompactWidth;
+    private bool _isStackedToolbar;
 
     private static readonly (string Key, string Zh, string En)[] CoreLogLevelOptions =
     [
@@ -249,7 +250,7 @@ public sealed partial class LogsView : Page, IShellPage
     private void UpdateLogScrollHeight(double viewportHeight)
     {
         _viewportHeight = viewportHeight;
-        var nextHeight = Math.Max(180, viewportHeight - 78.0);
+        var nextHeight = Math.Max(180, viewportHeight - (_isStackedToolbar ? 116.0 : 78.0));
         if (Math.Abs(_logScroll.Height - nextHeight) > 0.5)
             _logScroll.Height = nextHeight;
     }
@@ -277,6 +278,7 @@ public sealed partial class LogsView : Page, IShellPage
         for (var i = 0; i < 5; i++)
         {
             _lvlItems[i].Tag = _lvlKeys[i];
+            _lvlItems[i].FontSize = 14;
             _lvlItems[i].Padding = new Thickness(9, 4, 9, 4);
             _lvlSelectorBar.Items.Add(_lvlItems[i]);
         }
@@ -488,10 +490,61 @@ public sealed partial class LogsView : Page, IShellPage
 
     private void ApplyResponsiveLayout(double width, bool force)
     {
-        // Stay on a single row at all normal window widths; only collapse button labels to icon-only on narrower widths
+        // Stay on a single row at all desktop widths (>= 640px); stack toolbar cleanly to 2 rows in narrow Snap zones
         var compact = width < 820;
-        if (!force && compact == _isCompactWidth) return;
+        var stacked = width > 0 && width < 640;
+        if (!force && compact == _isCompactWidth && stacked == _isStackedToolbar) return;
+
+        var layoutChanged = force || stacked != _isStackedToolbar;
         _isCompactWidth = compact;
+        _isStackedToolbar = stacked;
+
+        if (layoutChanged)
+        {
+            _toolbar.ColumnDefinitions.Clear();
+            _toolbar.RowDefinitions.Clear();
+            if (stacked)
+            {
+                _toolbar.RowSpacing = 6;
+                _toolbar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                _toolbar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                Grid.SetRow(_lvlSelectorBar, 0);
+                Grid.SetColumn(_lvlSelectorBar, 0);
+                Grid.SetColumnSpan(_lvlSelectorBar, 1);
+
+                Grid.SetRow(_logSearch, 0);
+                Grid.SetColumn(_logSearch, 1);
+                Grid.SetColumnSpan(_logSearch, 1);
+
+                Grid.SetRow(_actionsBar, 1);
+                Grid.SetColumn(_actionsBar, 0);
+                Grid.SetColumnSpan(_actionsBar, 2);
+                _actionsBar.HorizontalAlignment = HorizontalAlignment.Left;
+            }
+            else
+            {
+                _toolbar.RowSpacing = 0;
+                _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                Grid.SetRow(_lvlSelectorBar, 0);
+                Grid.SetColumn(_lvlSelectorBar, 0);
+                Grid.SetColumnSpan(_lvlSelectorBar, 1);
+
+                Grid.SetRow(_logSearch, 0);
+                Grid.SetColumn(_logSearch, 1);
+                Grid.SetColumnSpan(_logSearch, 1);
+
+                Grid.SetRow(_actionsBar, 0);
+                Grid.SetColumn(_actionsBar, 2);
+                Grid.SetColumnSpan(_actionsBar, 1);
+                _actionsBar.HorizontalAlignment = HorizontalAlignment.Right;
+            }
+        }
 
         var lblVis = compact ? Visibility.Collapsed : Visibility.Visible;
         _wrapLbl.Visibility = lblVis;
@@ -505,8 +558,8 @@ public sealed partial class LogsView : Page, IShellPage
         _copyBtn.Padding = btnPad;
         _clearBtn.Padding = btnPad;
         _coreLogLevelCombo.MinWidth = compact ? 96 : 104;
-        _logSearch.MinWidth = compact ? 100 : 110;
-        _logSearch.MaxWidth = compact ? 220 : 360;
+        _logSearch.MinWidth = stacked ? 90 : (compact ? 100 : 110);
+        _logSearch.MaxWidth = stacked ? double.PositiveInfinity : (compact ? 220 : 360);
 
         UpdateLogScrollHeight(_viewportHeight);
     }

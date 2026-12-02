@@ -255,7 +255,7 @@ public static partial class AppDialogs
                 var cappedLines = allLines.Length <= 1500
                     ? allLines
                     : [.. allLines.Take(1500), isEn ? $"# ... ({allLines.Length - 1500} additional lines omitted; click Copy Full YAML for full content)" : $"# ... 其余 {allLines.Length - 1500} 行已省略，请点击「复制完整 YAML」获取完整内容"];
-                var dnsMode = settings.EnableDnsOverride ? (settings.EnableTun ? "fake-ip" : "redir-host") : "system";
+                var dnsMode = settings.EnableTun ? "fake-ip" : "redir-host";
 
                 dq.TryEnqueue(() =>
                 {

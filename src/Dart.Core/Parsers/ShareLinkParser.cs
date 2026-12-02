@@ -96,9 +96,7 @@ public static partial class ShareLinkParser
             };
 
             if (node == null) return null;
-            node.Server = node.Server.Trim();
-            if (node.Server.StartsWith('[') && node.Server.EndsWith(']') && node.Server.Length > 2)
-                node.Server = node.Server[1..^1];
+            node.Server = StripIpv6Brackets(node.Server.Trim());
             if (string.IsNullOrEmpty(node.Server) || node.Port is < 1 or > 65535)
                 return null;
             return node;
@@ -108,6 +106,9 @@ public static partial class ShareLinkParser
             return null;
         }
     }
+
+    private static string StripIpv6Brackets(string host) =>
+        host.StartsWith('[') && host.EndsWith(']') && host.Length > 2 ? host[1..^1] : host;
 
     private static ProxyNode? ParseVmess(string body)
     {
@@ -181,7 +182,8 @@ public static partial class ShareLinkParser
         if (security is "tls" or "xtls" or "reality")
         {
             node.Tls = true;
-            node.Servername = NonEmptyOr(query.GetValueOrDefault("sni"), NonEmptyOr(query.GetValueOrDefault("peer"), host));
+            var rawSni = NonEmptyOr(query.GetValueOrDefault("sni"), NonEmptyOr(query.GetValueOrDefault("peer"), host));
+            node.Servername = NullIfEmpty(StripIpv6Brackets(rawSni.Trim()));
             var alpn = SplitCsv(query.GetValueOrDefault("alpn"));
             if (alpn.Count > 0) node.Alpn = alpn;
             node.ClientFingerprint = NullIfEmpty(query.GetValueOrDefault("fp"));
@@ -204,13 +206,17 @@ public static partial class ShareLinkParser
     private static ProxyNode? ParseTrojan(string link)
     {
         if (!TryParseStandardUri(link, out var uri, out var query, out var fragment)) return null;
-        var server = uri.Host;
+        var server = StripIpv6Brackets(uri.Host.Trim());
         var port = uri.Port;
         var name = NonEmptyOr(fragment, $"{server}:{port}");
         var password = SafeUnescape(uri.UserInfo);
         var network = NonEmptyOr(query.GetValueOrDefault("type"), "tcp");
         var host = query.GetValueOrDefault("host") ?? "";
         var path = query.GetValueOrDefault("path") ?? "";
+        var explicitSni = NonEmptyOr(query.GetValueOrDefault("sni"), query.GetValueOrDefault("peer") ?? "");
+        string? resolvedSni = !string.IsNullOrWhiteSpace(explicitSni)
+            ? StripIpv6Brackets(explicitSni.Trim())
+            : (System.Net.IPAddress.TryParse(server, out _) ? null : server);
 
         var node = new ProxyNode
         {
@@ -220,7 +226,7 @@ public static partial class ShareLinkParser
             Port = port,
             Password = password,
             Tls = true,
-            Servername = NonEmptyOr(query.GetValueOrDefault("sni"), NonEmptyOr(query.GetValueOrDefault("peer"), server)),
+            Servername = resolvedSni,
             Network = network,
             ClientFingerprint = NullIfEmpty(query.GetValueOrDefault("fp"))
         };
@@ -351,7 +357,7 @@ public static partial class ShareLinkParser
             Password = password,
             Obfs = NullIfEmpty(query.GetValueOrDefault("obfs")),
             ObfsPassword = NullIfEmpty(query.GetValueOrDefault("obfs-password")),
-            Servername = NullIfEmpty(query.GetValueOrDefault("sni"))
+            Servername = NullIfEmpty(StripIpv6Brackets((query.GetValueOrDefault("sni") ?? "").Trim()))
         };
         if (IsTruthy(query.GetValueOrDefault("insecure")) || IsTruthy(query.GetValueOrDefault("allowInsecure")))
             node.SkipCertVerify = true;
@@ -363,7 +369,7 @@ public static partial class ShareLinkParser
     private static ProxyNode? ParseTuic(string link)
     {
         if (!TryParseStandardUri(link, out var uri, out var query, out var fragment)) return null;
-        var server = uri.Host;
+        var server = StripIpv6Brackets(uri.Host.Trim());
         var port = uri.Port;
         var userInfo = uri.UserInfo;
         var colon = userInfo.IndexOf(':');
@@ -380,7 +386,7 @@ public static partial class ShareLinkParser
             Password = password,
             CongestionControl = NonEmptyOr(query.GetValueOrDefault("congestion_control"), "bbr"),
             UdpRelayMode = NonEmptyOr(query.GetValueOrDefault("udp_relay_mode"), "native"),
-            Servername = NullIfEmpty(query.GetValueOrDefault("sni"))
+            Servername = NullIfEmpty(StripIpv6Brackets((query.GetValueOrDefault("sni") ?? "").Trim()))
         };
         if (IsTruthy(query.GetValueOrDefault("allow_insecure")) || IsTruthy(query.GetValueOrDefault("insecure")))
             node.SkipCertVerify = true;
@@ -392,7 +398,7 @@ public static partial class ShareLinkParser
     private static ProxyNode? ParseAnyTls(string link)
     {
         if (!TryParseStandardUri(link, out var uri, out var query, out var fragment)) return null;
-        var server = uri.Host;
+        var server = StripIpv6Brackets(uri.Host.Trim());
         var port = uri.Port;
         var password = NonEmptyOr(SafeUnescape(uri.UserInfo), query.GetValueOrDefault("password") ?? "");
 
@@ -403,7 +409,7 @@ public static partial class ShareLinkParser
             Server = server,
             Port = port,
             Password = password,
-            Servername = NullIfEmpty(NonEmptyOr(query.GetValueOrDefault("sni"), query.GetValueOrDefault("peer") ?? "")),
+            Servername = NullIfEmpty(StripIpv6Brackets(NonEmptyOr(query.GetValueOrDefault("sni"), query.GetValueOrDefault("peer") ?? "").Trim())),
             ClientFingerprint = NullIfEmpty(query.GetValueOrDefault("fp"))
         };
         if (IsTruthy(query.GetValueOrDefault("insecure")) || IsTruthy(query.GetValueOrDefault("allowInsecure")))

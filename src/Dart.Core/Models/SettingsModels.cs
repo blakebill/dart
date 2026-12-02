@@ -22,7 +22,6 @@ public sealed class AppSettings
     public string DnsRemote { get; set; } = AppConstants.DefaultDnsRemote;
     public string DnsLocal { get; set; } = AppConstants.DefaultDnsLocal;
     public string DnsStrategy { get; set; } = "prefer_ipv4";
-    public bool DnsHideFakeIp { get; set; }
     public string Language { get; set; } = "zh";
     public string Theme { get; set; } = "system";
     public string ClashMode { get; set; } = "rule";
@@ -55,7 +54,6 @@ public sealed class AppSettings
         DnsRemote = DnsRemote,
         DnsLocal = DnsLocal,
         DnsStrategy = DnsStrategy,
-        DnsHideFakeIp = DnsHideFakeIp,
         Language = Language,
         Theme = Theme,
         ClashMode = ClashMode,

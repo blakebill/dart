@@ -1,6 +1,6 @@
 param(
     [string]$ReleaseDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "release"),
-    [string]$Version = "1.2.0",
+    [string]$Version = "2.3.0",
     [switch]$IncludeMihomo
 )
 
@@ -15,8 +15,13 @@ $manifestPath = Join-Path $RepoRoot "bin\manifest.json"
 if (Test-Path $manifestPath) {
     $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
     foreach ($comp in $manifest.components) {
-        if (-not $IncludeMihomo -and $comp.name -eq "mihomo") {
-            continue
+        if (-not $IncludeMihomo) {
+            $isMihomoComp = ($comp.name -eq "mihomo") -or
+                            ($comp.name -like "meta-rules-dat*") -or
+                            ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
+            if ($isMihomoComp) {
+                continue
+            }
         }
         $entry = @{
             type = $comp.type
@@ -32,6 +37,7 @@ if (Test-Path $manifestPath) {
     }
 }
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $sbom = @{
     bomFormat = "CycloneDX"
     specVersion = "1.5"
@@ -47,12 +53,14 @@ $sbom = @{
     }
     components = $sbomComponents
 }
-$sbom | ConvertTo-Json -Depth 8 | Set-Content -Path (Join-Path $ReleaseDir "sbom.cdx.json") -Encoding UTF8
+$sbomJson = ($sbom | ConvertTo-Json -Depth 8) -replace "`r`n", "`n"
+[System.IO.File]::WriteAllText((Join-Path $ReleaseDir "sbom.cdx.json"), $sbomJson + "`n", $utf8NoBom)
 
 $checksumLines = @()
 Get-ChildItem -Path $ReleaseDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
     $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $checksumLines += "$hash  $($_.Name)"
 }
-$checksumLines -join "`n" | Set-Content -Path (Join-Path $ReleaseDir "SHA256SUMS.txt") -Encoding UTF8
+$checksumText = ($checksumLines -join "`n") + "`n"
+[System.IO.File]::WriteAllText((Join-Path $ReleaseDir "SHA256SUMS.txt"), $checksumText, $utf8NoBom)
 Write-Host "Generated SBOM and SHA256SUMS.txt in $ReleaseDir"

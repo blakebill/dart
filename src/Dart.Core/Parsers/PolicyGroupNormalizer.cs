@@ -186,8 +186,37 @@ public static partial class PolicyGroupNormalizer
         IReadOnlyDictionary<string, string>? selections)
     {
         var filteredNodes = proxyNames
-            .Where(n => !IsExcludedSourcePick(n))
+            .Where(n => !IsExcludedSourcePick(n) && !IsInfoPseudoNodeName(n))
             .ToList();
+        var inferredModes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pg in preparedGroups)
+            inferredModes[pg.Name] = InferRuleGroupMode(pg);
+
+        string? ResolveSpecialSavedPick(string? pick)
+        {
+            if (string.IsNullOrWhiteSpace(pick))
+                return null;
+            if (pick.Equals("direct", StringComparison.OrdinalIgnoreCase))
+                return "direct";
+            if (pick.Equals("reject", StringComparison.OrdinalIgnoreCase))
+                return "reject";
+            if (string.Equals(pick, AppConstants.ProxyGroup, StringComparison.Ordinal) ||
+                pick.Equals(AppConstants.GlobalGroup, StringComparison.OrdinalIgnoreCase))
+            {
+                return AppConstants.ProxyGroup;
+            }
+            if (inferredModes.TryGetValue(pick, out var mode))
+            {
+                return mode switch
+                {
+                    "direct" => "direct",
+                    "reject" => "reject",
+                    "proxy" => AppConstants.ProxyGroup,
+                    _ => null
+                };
+            }
+            return null;
+        }
 
         var output = new List<PolicyGroup>(preparedGroups.Count);
         foreach (var src in preparedGroups)
@@ -204,7 +233,7 @@ public static partial class PolicyGroupNormalizer
                 var seen = expanded.ToHashSet(StringComparer.Ordinal);
                 foreach (var m in g.Members)
                 {
-                    if (!IsExcludedSourcePick(m) && seen.Add(m))
+                    if (!IsExcludedSourcePick(m) && !IsInfoPseudoNodeName(m) && seen.Add(m))
                         expanded.Add(m);
                 }
                 foreach (var n in filteredNodes)
@@ -221,6 +250,8 @@ public static partial class PolicyGroupNormalizer
 
                 if (savedPick != null && seen.Contains(savedPick))
                     chosen = savedPick;
+                else if (ResolveSpecialSavedPick(savedPick) is { } specialPick)
+                    chosen = specialPick;
                 else if (normDefault != null && seen.Contains(normDefault) && !IsInfoPseudoNodeName(normDefault))
                     chosen = normDefault;
                 else if (normFirst != null && seen.Contains(normFirst) && !IsInfoPseudoNodeName(normFirst))

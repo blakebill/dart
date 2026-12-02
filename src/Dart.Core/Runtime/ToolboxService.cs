@@ -155,7 +155,7 @@ public sealed partial class ToolboxService
         var finalOutbound = chain[^1];
         var dnsSkipped = ipVer.HasValue;
         var dnsResolver = dnsSkipped ? "" : (finalOutbound == "DIRECT"
-            ? (settings.EnableTun || settings.EnableDnsOverride ? settings.DnsLocal : "system")
+            ? (settings.EnableTun || settings.EnableDnsOverride ? settings.DnsLocal : $"system, {settings.DnsLocal}")
             : settings.DnsRemote);
         var dnsDetour = dnsSkipped ? "" : (finalOutbound != "DIRECT" ? AppConstants.ProxyGroup : "DIRECT");
 
@@ -214,7 +214,7 @@ public sealed partial class ToolboxService
             case "DOMAINKEYWORD":
                 return host.Contains(payload, StringComparison.OrdinalIgnoreCase);
             case "DSTPORT":
-                return port.HasValue && int.TryParse(payload, out var p) && port.Value == p;
+                return port.HasValue && MatchesPortSpec(payload, port.Value);
             case "IPCIDR" or "IPCIDR6":
                 if (addresses.Count == 0) return null;
                 var cleanCidr = payload.Split(',')[0].Trim();
@@ -230,6 +230,30 @@ public sealed partial class ToolboxService
             default:
                 return false;
         }
+    }
+
+    internal static bool MatchesPortSpec(string payload, int port)
+    {
+        if (string.IsNullOrWhiteSpace(payload) || port is < 1 or > 65535)
+            return false;
+        foreach (var part in payload.Split(['/', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var dash = part.IndexOf('-');
+            if (dash > 0 && dash < part.Length - 1)
+            {
+                if (int.TryParse(part[..dash], NumberStyles.None, CultureInfo.InvariantCulture, out var start) &&
+                    int.TryParse(part[(dash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var end) &&
+                    start <= end && port >= start && port <= end)
+                {
+                    return true;
+                }
+            }
+            else if (int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out var exact) && exact == port)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool TryParseMaskedNetwork(string raw, out IPNetwork network)
@@ -558,9 +582,15 @@ public sealed partial class ToolboxService
         }
     }
 
-    private static async Task<byte[]> SendDnsWireAsync(string serverSpec, byte[] wireQuery, int proxyPort, CancellationToken ct)
+    internal static async Task<byte[]> SendDnsWireAsync(string serverSpec, byte[] wireQuery, int proxyPort, CancellationToken ct)
     {
         var spec = serverSpec.Trim();
+        var hashIdx = spec.IndexOf('#');
+        if (hashIdx >= 0)
+            spec = spec[..hashIdx].Trim();
+        if (string.IsNullOrWhiteSpace(spec))
+            throw new ArgumentException("DNS server specification is empty.");
+
         if (spec.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
             spec.StartsWith("h3://", StringComparison.OrdinalIgnoreCase) ||
             spec.StartsWith("http3://", StringComparison.OrdinalIgnoreCase))
@@ -617,8 +647,7 @@ public sealed partial class ToolboxService
         }
         else
         {
-            host = spec.Trim('[', ']');
-            port = 53;
+            ParseBareDnsHostPort(spec, out host, out port);
             useUdp = proxyPort <= 0;
         }
 
@@ -628,7 +657,9 @@ public sealed partial class ToolboxService
             using var udp = new UdpClient(family);
             await udp.SendAsync(wireQuery, host, port, ct).ConfigureAwait(false);
             var res = await udp.ReceiveAsync(ct).ConfigureAwait(false);
-            return res.Buffer;
+            // If DNS response is truncated (TC=1), transparently retry over TCP per RFC 1035
+            if (res.Buffer.Length < 12 || (res.Buffer[2] & 0x02) == 0)
+                return res.Buffer;
         }
 
         using var tcp = new TcpClient();
@@ -1289,37 +1320,107 @@ public sealed partial class ToolboxService
 
     public string RedactForExport(string? text) => RedactText(text, HarvestSecrets());
 
+    internal static void ParseBareDnsHostPort(string spec, out string host, out int port)
+    {
+        port = 53;
+        if (spec.StartsWith('['))
+        {
+            var close = spec.IndexOf(']');
+            if (close > 1)
+            {
+                host = spec[1..close];
+                if (close + 2 < spec.Length && spec[close + 1] == ':' &&
+                    int.TryParse(spec[(close + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out var p) &&
+                    p is >= 1 and <= 65535)
+                {
+                    port = p;
+                }
+                return;
+            }
+        }
+
+        var firstColon = spec.IndexOf(':');
+        if (firstColon > 0 && spec.LastIndexOf(':') == firstColon)
+        {
+            if (int.TryParse(spec[(firstColon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var p) &&
+                p is >= 1 and <= 65535)
+            {
+                host = spec[..firstColon];
+                port = p;
+                return;
+            }
+        }
+
+        host = spec.Trim('[', ']');
+    }
+
     internal List<string> HarvestSecrets()
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
-        void AddSecret(string? val)
+        void AddSecret(string? val, bool priority = false)
         {
-            if (!string.IsNullOrWhiteSpace(val) && val.Trim().Length >= 4 && set.Count < 4000)
-                set.Add(val.Trim());
+            if (string.IsNullOrWhiteSpace(val)) return;
+            var trimmed = val.Trim();
+            if (trimmed.Length < 4) return;
+            if (!priority && set.Count >= 4000) return;
+            set.Add(trimmed);
         }
 
-        AddSecret(_core.ClashApiSecret);
-        AddSecret(_store.RootDirectory);
-        AddSecret(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-        AddSecret(Environment.UserName);
+        void AddUrlWithTokens(string? rawUrl)
+        {
+            if (string.IsNullOrWhiteSpace(rawUrl)) return;
+            AddSecret(rawUrl, priority: true);
+            if (Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var u))
+            {
+                if (!string.IsNullOrEmpty(u.UserInfo))
+                    AddSecret(u.UserInfo, priority: true);
+                if (!string.IsNullOrEmpty(u.Query))
+                    AddSecret(u.Query.TrimStart('?'), priority: true);
+                // Redact path-embedded subscription tokens (e.g. /api/v1/<token>)
+                foreach (var seg in u.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (seg.Length >= 8 && !seg.Equals("download", StringComparison.OrdinalIgnoreCase) &&
+                        !seg.Equals("subscribe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddSecret(seg, priority: true);
+                    }
+                }
+            }
+        }
+
+        AddSecret(_core.ClashApiSecret, priority: true);
+        AddSecret(_store.RootDirectory, priority: true);
+        AddSecret(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), priority: true);
+        AddSecret(Environment.UserName, priority: true);
 
         foreach (var crs in _store.ListCustomRuleSets())
-            AddSecret(crs.Url);
+            AddUrlWithTokens(crs.Url);
 
-        foreach (var meta in _store.ListSubscriptions())
+        // Pass 1: Always collect ALL subscription and provider URLs/tokens before per-node credentials
+        // so large node lists in an earlier profile can never crowd out later profiles' URL tokens.
+        var metas = _store.ListSubscriptions();
+        var loadedSubs = new List<HydratedSubscription>(metas.Count);
+        foreach (var meta in metas)
         {
-            AddSecret(meta.Url);
+            AddUrlWithTokens(meta.Url);
             var full = _store.GetSubscription(meta.Id);
             if (full == null) continue;
+            loadedSubs.Add(full);
             foreach (var rp in full.ClashRuleProviders.Values)
-                AddSecret(rp.Url);
+                AddUrlWithTokens(rp.Url);
             foreach (var pp in full.ClashProxyProviders.Values)
             {
                 if (pp.TryGetValue("url", out var urlEl) && urlEl.ValueKind == JsonValueKind.String)
-                    AddSecret(urlEl.GetString());
+                    AddUrlWithTokens(urlEl.GetString());
             }
+        }
+
+        // Pass 2: Collect per-node credentials up to the safety cap
+        foreach (var full in loadedSubs)
+        {
             foreach (var n in full.Nodes)
             {
+                if (set.Count >= 4000) break;
                 AddSecret(n.Password);
                 AddSecret(n.Uuid);
                 AddSecret(n.AuthStr);

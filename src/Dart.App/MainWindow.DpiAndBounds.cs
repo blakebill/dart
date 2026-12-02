@@ -100,10 +100,17 @@ public sealed partial class MainWindow
                     var physW = (int)Math.Round(savedLogicalW * targetScale);
                     var physH = (int)Math.Round(savedLogicalH * targetScale);
 
-                    var clampedW = Math.Clamp(physW, Math.Min(physMinW, work.Width), work.Width);
-                    var clampedH = Math.Clamp(physH, Math.Min(physMinH, work.Height), work.Height);
-                    var clampedX = Math.Clamp(savedX, work.X, Math.Max(work.X, work.X + work.Width - clampedW));
-                    var clampedY = Math.Clamp(savedY, work.Y, Math.Max(work.Y, work.Y + work.Height - clampedH));
+                    Win32Native.GetInvisibleFrameMargins(_hwnd, out var bL, out var bT, out var bR, out var bB);
+                    var maxOuterW = work.Width + bL + bR;
+                    var maxOuterH = work.Height + bT + bB;
+                    var clampedW = Math.Clamp(physW, Math.Min(physMinW, maxOuterW), maxOuterW);
+                    var clampedH = Math.Clamp(physH, Math.Min(physMinH, maxOuterH), maxOuterH);
+                    var minOuterX = work.X - bL;
+                    var maxOuterX = Math.Max(minOuterX, work.X + work.Width + bR - clampedW);
+                    var minOuterY = work.Y - bT;
+                    var maxOuterY = Math.Max(minOuterY, work.Y + work.Height + bB - clampedH);
+                    var clampedX = Math.Clamp(savedX, minOuterX, maxOuterX);
+                    var clampedY = Math.Clamp(savedY, minOuterY, maxOuterY);
                     AppWindow.MoveAndResize(new RectInt32(clampedX, clampedY, clampedW, clampedH));
                     restoredFromSaved = true;
                 }
@@ -239,7 +246,10 @@ public sealed partial class MainWindow
                 _pendingMonitorClampAfterDrag = false;
                 var res = Win32Native.DefSubclassProc(hWnd, uMsg, wParam, lParam);
                 _dispatcher.TryEnqueue(() =>
-                    ScheduleCrossMonitorReflow(clampToWorkArea: needsClamp, clampPosition: false, forcePageRelayout: needsClamp));
+                {
+                    ScheduleCrossMonitorReflow(clampToWorkArea: needsClamp, clampPosition: false, forcePageRelayout: needsClamp);
+                    EnsureXamlBridgeMatchesClientRect(forceWmSize: false);
+                });
                 return res;
             }
 
@@ -319,6 +329,7 @@ public sealed partial class MainWindow
             _lastWindowDpi = effectiveDpi;
 
             if (!IsHiddenInTray && !Win32Native.IsZoomed(_hwnd) && !Win32Native.IsIconic(_hwnd) &&
+                !Win32Native.TryIsWindowArranged(_hwnd) &&
                 AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored })
             {
                 var newScale = effectiveDpi / 96.0;
@@ -339,12 +350,17 @@ public sealed partial class MainWindow
 
                 if (work.Width > 0 && work.Height > 0)
                 {
-                    targetW = Math.Min(targetW, work.Width);
-                    targetH = Math.Min(targetH, work.Height);
+                    Win32Native.GetInvisibleFrameMargins(_hwnd, out var bL, out var bT, out var bR, out var bB);
+                    targetW = Math.Min(targetW, work.Width + bL + bR);
+                    targetH = Math.Min(targetH, work.Height + bT + bB);
                     if (!_inSizeMove)
                     {
-                        targetX = Math.Clamp(targetX, work.X, Math.Max(work.X, work.X + work.Width - targetW));
-                        targetY = Math.Clamp(targetY, work.Y, Math.Max(work.Y, work.Y + work.Height - targetH));
+                        var minOuterX = work.X - bL;
+                        var maxOuterX = Math.Max(minOuterX, work.X + work.Width + bR - targetW);
+                        var minOuterY = work.Y - bT;
+                        var maxOuterY = Math.Max(minOuterY, work.Y + work.Height + bB - targetH);
+                        targetX = Math.Clamp(targetX, minOuterX, maxOuterX);
+                        targetY = Math.Clamp(targetY, minOuterY, maxOuterY);
                     }
                     else
                     {
@@ -369,7 +385,7 @@ public sealed partial class MainWindow
         }
         catch { }
 
-        ScheduleCrossMonitorReflow(clampToWorkArea: !_inSizeMove, clampPosition: !_inSizeMove, forcePageRelayout: true);
+        ScheduleCrossMonitorReflow(clampToWorkArea: !_inSizeMove, clampPosition: !_inSizeMove, forcePageRelayout: true, resyncBridge: true);
     }
 
     private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args)
@@ -379,7 +395,7 @@ public sealed partial class MainWindow
             _lastRasterizationScale = sender.RasterizationScale;
             // Re-sync WinUI TitleBar drag regions & force two-stage reflow once new DPI settles
             try { SetTitleBar(AppTitleBar); } catch { }
-            ScheduleCrossMonitorReflow(clampToWorkArea: !_inSizeMove, clampPosition: !_inSizeMove, forcePageRelayout: true);
+            ScheduleCrossMonitorReflow(clampToWorkArea: !_inSizeMove, clampPosition: !_inSizeMove, forcePageRelayout: true, resyncBridge: true);
         }
         else
         {
@@ -392,7 +408,7 @@ public sealed partial class MainWindow
     {
         if (_allowRealDestroy || IsHiddenInTray) return;
 
-        if (resyncBridge || forcePageRelayout)
+        if (resyncBridge)
             _needsBridgeSizeResync = true;
 
         if (clampToWorkArea && !_inSizeMove)
@@ -436,76 +452,79 @@ public sealed partial class MainWindow
 
     /// <summary>
     /// Works around a Windows App SDK 1.7 WinUI 3 DesktopWindowXamlSource bug where moving a Window
-    /// across monitors with different DPI scales (e.g. 96 DPI &lt;-&gt; 192 DPI) can leave the internal
-    /// XAML ContentSite stuck at half/double scale until a fresh post-DPI WM_SIZE is processed.
+    /// across monitors with different DPI scales or snapping via Windows Snap Layouts / Win+Arrow can
+    /// leave the internal DesktopChildSiteBridge / XAML ContentSite smaller than the client rect.
+    /// Synchronizes child HWNDs and replays WM_SIZE without modifying outer HWND bounds (preserving Snap Groups).
     /// </summary>
     private void ResyncXamlContentSiteAfterDpiChange()
     {
         if (_allowRealDestroy || IsHiddenInTray || _hwnd == 0) return;
         try
         {
-            try { SetTitleBar(AppTitleBar); } catch { }
-
             if (Win32Native.IsZoomed(_hwnd))
             {
                 Win32Native.SetWindowPos(
                     _hwnd, 0, 0, 0, 0, 0,
                     Win32Native.SWP_NOMOVE | Win32Native.SWP_NOSIZE | Win32Native.SWP_NOZORDER |
                     Win32Native.SWP_NOACTIVATE | Win32Native.SWP_FRAMECHANGED);
-                if (Win32Native.GetClientRect(_hwnd, out var cr) && cr.Right > 0 && cr.Bottom > 0)
-                {
-                    var lp = (nint)(((cr.Bottom & 0xFFFF) << 16) | (cr.Right & 0xFFFF));
-                    Win32Native.SendMessageW(_hwnd, Win32Native.WM_SIZE, Win32Native.SIZE_MAXIMIZED, lp);
-                }
-                _dispatcher.TryEnqueue(() => ApplyFullLayoutReflow(forcePageRelayout: true));
-                return;
-            }
-
-            if (!Win32Native.IsIconic(_hwnd) &&
-                AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored })
-            {
-                var orig = AppWindow.Size;
-                if (orig.Width > 200 && orig.Height > 200)
-                {
-                    var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
-                    var nudgeW = (area != null && orig.Width + 1 <= area.WorkArea.Width)
-                        ? orig.Width + 1
-                        : orig.Width - 1;
-                    _isApplyingDpiResize = true;
-                    try
-                    {
-                        AppWindow.Resize(new SizeInt32(nudgeW, orig.Height));
-                    }
-                    finally
-                    {
-                        _isApplyingDpiResize = false;
-                    }
-
-                    _dispatcher.TryEnqueue(() =>
-                    {
-                        if (_allowRealDestroy || IsHiddenInTray || _inSizeMove) return;
-                        if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored } &&
-                            AppWindow.Size.Width == nudgeW && AppWindow.Size.Height == orig.Height)
-                        {
-                            _isApplyingDpiResize = true;
-                            try
-                            {
-                                AppWindow.Resize(orig);
-                            }
-                            finally
-                            {
-                                _isApplyingDpiResize = false;
-                            }
-                        }
-                        ApplyFullLayoutReflow(forcePageRelayout: true);
-                    });
-                    return;
-                }
             }
         }
         catch { }
 
-        ApplyFullLayoutReflow(forcePageRelayout: true);
+        EnsureXamlBridgeMatchesClientRect(forceWmSize: true);
+    }
+
+    private void EnsureXamlBridgeMatchesClientRect(bool forceWmSize)
+    {
+        if (_allowRealDestroy || IsHiddenInTray || _hwnd == 0 || Win32Native.IsIconic(_hwnd)) return;
+        try
+        {
+            if (!Win32Native.GetClientRect(_hwnd, out var cr) || cr.Right <= 0 || cr.Bottom <= 0)
+                return;
+
+            var scale = RootGrid.XamlRoot?.RasterizationScale is > 0
+                ? RootGrid.XamlRoot.RasterizationScale
+                : (Math.Max(96u, Win32Native.GetDpiForWindow(_hwnd)) / 96.0);
+
+            var bridge = Win32Native.FindWindowExW(_hwnd, 0, "Microsoft.UI.Content.DesktopChildSiteBridge", null);
+            var bridgeMismatch = false;
+            if (bridge != 0 && Win32Native.GetClientRect(bridge, out var br))
+            {
+                bridgeMismatch = Math.Abs(br.Right - cr.Right) > 2 || Math.Abs(br.Bottom - cr.Bottom) > 2;
+            }
+
+            var xamlW = RootGrid.ActualWidth * scale;
+            var xamlH = RootGrid.ActualHeight * scale;
+            var sizeMismatch = bridgeMismatch ||
+                Math.Abs(xamlW - cr.Right) > 2.5 ||
+                Math.Abs(xamlH - cr.Bottom) > 2.5;
+
+            if (!forceWmSize && !sizeMismatch)
+                return;
+
+            if (bridge != 0)
+            {
+                Win32Native.SetWindowPos(
+                    bridge, 0, 0, 0, cr.Right, cr.Bottom,
+                    Win32Native.SWP_NOZORDER | Win32Native.SWP_NOACTIVATE);
+            }
+
+            var ncInput = Win32Native.FindWindowExW(_hwnd, 0, "InputNonClientPointerSource", null);
+            if (ncInput != 0)
+            {
+                Win32Native.SetWindowPos(
+                    ncInput, 0, 0, 0, cr.Right, cr.Bottom,
+                    Win32Native.SWP_NOZORDER | Win32Native.SWP_NOACTIVATE);
+            }
+
+            var lp = (nint)(((cr.Bottom & 0xFFFF) << 16) | (cr.Right & 0xFFFF));
+            var sizeType = Win32Native.IsZoomed(_hwnd) ? Win32Native.SIZE_MAXIMIZED : Win32Native.SIZE_RESTORED;
+            Win32Native.SendMessageW(_hwnd, Win32Native.WM_SIZE, sizeType, lp);
+
+            try { SetTitleBar(AppTitleBar); } catch { }
+            ApplyFullLayoutReflow(forcePageRelayout: true);
+        }
+        catch { }
     }
 
     private void ApplyFullLayoutReflow(bool forcePageRelayout)
@@ -544,8 +563,8 @@ public sealed partial class MainWindow
             ApplyResponsiveShellMetrics(logicalW, logicalH, force: forcePageRelayout);
 
             // Prevent WinUI 3 NavigationView SplitView pane from remaining stuck at compact 48px width
-            // after an intermediate 96<->192 DPI transition frame when logicalW is wide enough for Expanded.
-            if (forcePageRelayout && logicalW >= MainNav.ExpandedModeThresholdWidth && !_userManuallyCollapsedPane)
+            // after an intermediate DPI transition or Snap/Unsnap frame when logicalW is wide enough for Expanded.
+            if (logicalW >= MainNav.ExpandedModeThresholdWidth && !_userManuallyCollapsedPane)
             {
                 if (!MainNav.IsPaneOpen)
                     MainNav.IsPaneOpen = true;
@@ -566,7 +585,7 @@ public sealed partial class MainWindow
         if (_hwnd == 0 || _allowRealDestroy) return;
         try
         {
-            if (Win32Native.IsZoomed(_hwnd) || Win32Native.IsIconic(_hwnd))
+            if (Win32Native.IsZoomed(_hwnd) || Win32Native.IsIconic(_hwnd) || Win32Native.TryIsWindowArranged(_hwnd))
                 return;
             if (AppWindow.Presenter is OverlappedPresenter { State: not OverlappedPresenterState.Restored })
                 return;
@@ -593,17 +612,27 @@ public sealed partial class MainWindow
                 _lastWindowDpi = curDpi;
             }
 
-            newW = Math.Min(Math.Max(1, newW), work.Width);
-            newH = Math.Min(Math.Max(1, newH), work.Height);
+            Win32Native.GetInvisibleFrameMargins(_hwnd, out var bL, out var bT, out var bR, out var bB);
+            var maxOuterW = work.Width + bL + bR;
+            var maxOuterH = work.Height + bT + bB;
+            newW = Math.Min(Math.Max(1, newW), maxOuterW);
+            newH = Math.Min(Math.Max(1, newH), maxOuterH);
+
+            var visLeft = pos.X + bL;
+            var visTop = pos.Y + bT;
+            var visW = Math.Max(1, newW - bL - bR);
+            var visH = Math.Max(1, newH - bT - bB);
 
             var newX = pos.X;
             var newY = pos.Y;
-            var offScreen = pos.X + newW <= work.X + 80 || pos.X >= work.X + work.Width - 80 ||
-                            pos.Y < work.Y || pos.Y >= work.Y + work.Height - 60;
+            var offScreen = visLeft + visW <= work.X + 80 || visLeft >= work.X + work.Width - 80 ||
+                            visTop < work.Y || visTop >= work.Y + work.Height - 60;
             if (clampPosition || offScreen || newW != sz.Width || newH != sz.Height)
             {
-                newX = Math.Clamp(pos.X, work.X, Math.Max(work.X, work.X + work.Width - newW));
-                newY = Math.Clamp(pos.Y, work.Y, Math.Max(work.Y, work.Y + work.Height - newH));
+                var clampedVisX = Math.Clamp(visLeft, work.X, Math.Max(work.X, work.X + work.Width - visW));
+                var clampedVisY = Math.Clamp(visTop, work.Y, Math.Max(work.Y, work.Y + work.Height - visH));
+                newX = clampedVisX - bL;
+                newY = clampedVisY - bT;
             }
 
             if (Math.Abs(newW - sz.Width) > 2 || Math.Abs(newH - sz.Height) > 2 ||
@@ -650,14 +679,33 @@ public sealed partial class MainWindow
                     ScheduleCrossMonitorReflow(
                         clampToWorkArea: !_inSizeMove,
                         clampPosition: !_inSizeMove && (displayChanged || displayOrDpiChanged),
-                        forcePageRelayout: true);
+                        forcePageRelayout: true,
+                        resyncBridge: displayOrDpiChanged);
                 }
             }
         }
         catch { }
 
-        // Track user-chosen logical dimensions ONLY during genuine same-DPI Restored resizes
+        if (args.DidSizeChange)
+        {
+            if (_snapBridgeSyncTimer == null)
+            {
+                _snapBridgeSyncTimer = DispatcherQueue.CreateTimer();
+                _snapBridgeSyncTimer.Interval = TimeSpan.FromMilliseconds(60);
+                _snapBridgeSyncTimer.IsRepeating = false;
+                _snapBridgeSyncTimer.Tick += (_, _) =>
+                {
+                    if (_allowRealDestroy || IsHiddenInTray || _inSizeMove) return;
+                    EnsureXamlBridgeMatchesClientRect(forceWmSize: false);
+                    NotifyActivePageViewport(forceRelayout: false);
+                };
+            }
+            _snapBridgeSyncTimer.Start();
+        }
+
+        // Track user-chosen logical dimensions ONLY during genuine same-DPI unarranged Restored resizes
         if (!_isApplyingDpiResize && !displayOrDpiChanged && args.DidSizeChange &&
+            !Win32Native.TryIsWindowArranged(_hwnd) &&
             sender.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored })
         {
             var scale = curDpi / 96.0;

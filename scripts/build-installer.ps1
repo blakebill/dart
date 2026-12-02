@@ -375,7 +375,40 @@ if ((-not $NoBundleCore) -and (Test-Path $BinDir)) {
 
     $manifestSrc = Join-Path $BinDir "manifest.json"
     if (Test-Path $manifestSrc) {
-        Copy-Item -Path $manifestSrc -Destination (Join-Path $destBin "manifest.json") -Force
+        $manifestDest = Join-Path $destBin "manifest.json"
+        if ($IncludeMihomo) {
+            Copy-Item -Path $manifestSrc -Destination $manifestDest -Force
+        } else {
+            try {
+                $parsedManifest = Get-Content -Path $manifestSrc -Raw -Encoding UTF8 | ConvertFrom-Json
+                $filteredComponents = @()
+                foreach ($comp in @($parsedManifest.components)) {
+                    if (-not $comp) { continue }
+                    $isMihomoComp = ($comp.name -eq "mihomo") -or
+                                    ($comp.name -like "meta-rules-dat*") -or
+                                    ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
+                    if (-not $isMihomoComp) {
+                        $filteredComponents += $comp
+                    }
+                }
+                $filteredFiles = @()
+                foreach ($fe in @($parsedManifest.files)) {
+                    if (-not $fe) { continue }
+                    if (-not ([string]$fe.path).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase)) {
+                        $filteredFiles += $fe
+                    }
+                }
+                $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+                $filteredJson = (([ordered]@{
+                    schemaVersion = 1
+                    components = $filteredComponents
+                    files = $filteredFiles
+                } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
+                [System.IO.File]::WriteAllText($manifestDest, $filteredJson, $utf8NoBom)
+            } catch {
+                Copy-Item -Path $manifestSrc -Destination $manifestDest -Force
+            }
+        }
     }
 
     if ((Test-Path $FletchExe) -or (Test-Path $FletchFgd)) {

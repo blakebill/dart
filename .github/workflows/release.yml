@@ -53,23 +53,19 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Download bundled Fletch, Mihomo, and GeoData
+      - name: Download cores and GeoData for test & packaging
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FLETCH_VERSION: ${{ inputs.fletch_version }}
-          INCLUDE_MIHOMO: ${{ inputs.include_mihomo }}
           MIHOMO_VERSION: ${{ inputs.mihomo_version }}
         run: |
-          $includeMihomo = ($env:INCLUDE_MIHOMO -eq 'true') -or (-not [string]::IsNullOrWhiteSpace($env:MIHOMO_VERSION))
-          if ($includeMihomo) {
-            if ($env:MIHOMO_VERSION -and $env:MIHOMO_VERSION.Trim().Equals('latest', [System.StringComparison]::OrdinalIgnoreCase)) {
-              $env:MIHOMO_VERSION = ''
-            }
-            ./scripts/fetch-core.ps1
-          } else {
-            ./scripts/fetch-core.ps1 -FletchOnly
+          if ($env:MIHOMO_VERSION -and $env:MIHOMO_VERSION.Trim().Equals('latest', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $env:MIHOMO_VERSION = ''
           }
+          # Always fetch both cores into bin/ so dual-core integration tests (mihomo -t) run cleanly;
+          # whether Mihomo is bundled into the release artifact is controlled below by -IncludeMihomo.
+          ./scripts/fetch-core.ps1
 
       - name: Restore, Build & Test
         run: |

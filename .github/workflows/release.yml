@@ -7,8 +7,12 @@ on:
         description: 'fletch core version to bundle (empty = latest)'
         required: false
         default: ''
+      include_mihomo:
+        description: 'Also bundle Mihomo core + GeoData (default: Fletch only)'
+        type: boolean
+        default: false
       mihomo_version:
-        description: 'mihomo core version to bundle (empty = latest)'
+        description: 'Optional Mihomo version to pin when bundling (empty or latest = latest release)'
         required: false
         default: ''
       tag:
@@ -54,9 +58,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FLETCH_VERSION: ${{ inputs.fletch_version }}
+          INCLUDE_MIHOMO: ${{ inputs.include_mihomo }}
           MIHOMO_VERSION: ${{ inputs.mihomo_version }}
         run: |
-          if (-not [string]::IsNullOrWhiteSpace($env:MIHOMO_VERSION)) {
+          $includeMihomo = ($env:INCLUDE_MIHOMO -eq 'true') -or (-not [string]::IsNullOrWhiteSpace($env:MIHOMO_VERSION))
+          if ($includeMihomo) {
+            if ($env:MIHOMO_VERSION -and $env:MIHOMO_VERSION.Trim().Equals('latest', [System.StringComparison]::OrdinalIgnoreCase)) {
+              $env:MIHOMO_VERSION = ''
+            }
             ./scripts/fetch-core.ps1
           } else {
             ./scripts/fetch-core.ps1 -FletchOnly
@@ -80,7 +89,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
-          MIHOMO_VERSION: ${{ github.event.inputs.mihomo_version }}
+          INCLUDE_MIHOMO: ${{ inputs.include_mihomo }}
+          MIHOMO_VERSION: ${{ inputs.mihomo_version }}
         run: |
           $propsXml = [xml](Get-Content Directory.Build.props)
           $defaultVer = ([string]$propsXml.Project.PropertyGroup.Version).Trim()
@@ -94,7 +104,7 @@ jobs:
           }
           $ver = $tag.TrimStart('v')
           "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          $includeMihomo = -not [string]::IsNullOrWhiteSpace($env:MIHOMO_VERSION)
+          $includeMihomo = ($env:INCLUDE_MIHOMO -eq 'true') -or (-not [string]::IsNullOrWhiteSpace($env:MIHOMO_VERSION))
           ./scripts/build-installer.ps1 -Version $ver -NativeAot -SkipTests -SkipFetchCore -IncludeMihomo:$includeMihomo -GitHubToken $env:GH_TOKEN
 
       - name: Verify NativeAOT release binary (UI self-test)

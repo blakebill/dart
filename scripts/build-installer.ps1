@@ -266,29 +266,40 @@ if ($IncludeMihomo -and (Test-Path $MihomoExe)) {
     Write-Host ("[1/6] Bundled Mihomo core: {0} (sha256={1})" -f $mihomoVerRaw.Trim(), $mihomoSha256) -ForegroundColor DarkGray
 }
 
-# Ensure pre-compiled Fletch fast rule index (bin\fletch\fletch.fgd) is present, compatible with this fletch.exe, and up to date
+# Ensure pre-compiled Fletch fast rule index (bin\fletch\fletch.fgd) is present, compatible with this fletch.exe, and preserves unified 4-in-1 ASN coverage
 $srcGeoIp = Join-Path $MihomoDir "geoip.dat"
 $srcGeoSite = Join-Path $MihomoDir "geosite.dat"
+$srcAsnMmdb = Join-Path $MihomoDir "ASN.mmdb"
 $hasLocalDats = (Test-Path $srcGeoIp) -and (Test-Path $srcGeoSite)
+$hasFullLocalFgdInputs = $hasLocalDats -and (Test-Path $srcAsnMmdb)
 $needBuildFgd = -not (Test-Path $FletchFgd)
 $fgdReason = if ($needBuildFgd) { "missing" } else { "" }
+$fgdHasAsn = $false
 
 if (-not $needBuildFgd) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & $FletchExe geodata inspect $FletchFgd *> $null
+    $inspectLines = @(& $FletchExe geodata inspect $FletchFgd 2>&1)
     $inspectCode = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
+    $inspectText = ($inspectLines | ForEach-Object { [string]$_ }) -join "`n"
     if ($inspectCode -ne 0) {
         $needBuildFgd = $true
         $fgdReason = "incompatible with current fletch.exe"
+    } else {
+        $fgdHasAsn = $inspectText -match '"has_asn"\s*:\s*true'
+        if ((-not $fgdHasAsn) -and (-not $SkipFetchCore)) {
+            $needBuildFgd = $true
+            $fgdReason = "missing ASN table in fletch.fgd"
+        }
     }
 }
 
-if (-not $needBuildFgd -and $hasLocalDats) {
+if (-not $needBuildFgd -and $hasFullLocalFgdInputs) {
     $fgdTime = (Get-Item $FletchFgd).LastWriteTimeUtc
     if (((Get-Item $srcGeoIp).LastWriteTimeUtc -gt $fgdTime.AddSeconds(2)) -or
-        ((Get-Item $srcGeoSite).LastWriteTimeUtc -gt $fgdTime.AddSeconds(2))) {
+        ((Get-Item $srcGeoSite).LastWriteTimeUtc -gt $fgdTime.AddSeconds(2)) -or
+        ((Get-Item $srcAsnMmdb).LastWriteTimeUtc -gt $fgdTime.AddSeconds(2))) {
         $needBuildFgd = $true
         $fgdReason = "local GeoData updated"
     } elseif ($fletchInfo.LastWriteTimeUtc -gt $fgdTime.AddSeconds(2)) {
@@ -298,14 +309,17 @@ if (-not $needBuildFgd -and $hasLocalDats) {
 }
 
 if ($needBuildFgd) {
-    if ($hasLocalDats) {
-        Write-Host "[1/6] Pre-compiling fletch.fgd from local GeoData ($fgdReason)..." -ForegroundColor Yellow
+    if ($hasFullLocalFgdInputs) {
+        Write-Host "[1/6] Pre-compiling 4-in-1 fletch.fgd from local GeoData ($fgdReason)..." -ForegroundColor Yellow
         & (Join-Path $PSScriptRoot "build-fgd.ps1")
     } elseif (-not $SkipFetchCore) {
-        Write-Host "[1/6] Downloading GeoData and pre-compiling fletch.fgd ($fgdReason)..." -ForegroundColor Yellow
+        Write-Host "[1/6] Downloading unified 4-in-1 fletch.fgd ($fgdReason)..." -ForegroundColor Yellow
         $fgdArgs = @{ Download = $true }
         if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $fgdArgs["GitHubToken"] = $GitHubToken }
         & (Join-Path $PSScriptRoot "build-fgd.ps1") @fgdArgs
+    } elseif ($hasLocalDats) {
+        Write-Warning "Downloading unified 4-in-1 fletch.fgd skipped (-SkipFetchCore); compiling local GeoData without ASN.mmdb ($fgdReason)..."
+        & (Join-Path $PSScriptRoot "build-fgd.ps1")
     } else {
         Write-Warning "Pre-compiled bin\fletch\fletch.fgd needs rebuild ($fgdReason), but -SkipFetchCore was specified and local GeoData is absent."
     }

@@ -50,50 +50,32 @@ public sealed partial class TrafficChartControl : UserControl
         // Per windows-apps-develop.pdf p. 6 ("Accessible names for images / charts")
         AutomationProperties.SetName(this, "Real-time network throughput chart");
 
-        var downColor = Color.FromArgb(255, 16, 185, 129);
-        var upColor = Color.FromArgb(255, 14, 165, 233);
-
-        _downFill.Fill = new LinearGradientBrush
+        static LinearGradientBrush MakeAreaBrush(byte topAlpha, byte r, byte g, byte b) => new()
         {
             StartPoint = new Point(0, 0),
             EndPoint = new Point(0, 1),
             GradientStops =
             {
-                new GradientStop { Color = Color.FromArgb(72, 16, 185, 129), Offset = 0.0 },
-                new GradientStop { Color = Color.FromArgb(4, 16, 185, 129), Offset = 1.0 }
+                new GradientStop { Color = Color.FromArgb(topAlpha, r, g, b), Offset = 0.0 },
+                new GradientStop { Color = Color.FromArgb(4, r, g, b), Offset = 1.0 }
             }
         };
-        _upFill.Fill = new LinearGradientBrush
+
+        static void ConfigureLine(Polyline line, PointCollection pts)
         {
-            StartPoint = new Point(0, 0),
-            EndPoint = new Point(0, 1),
-            GradientStops =
-            {
-                new GradientStop { Color = Color.FromArgb(64, 14, 165, 233), Offset = 0.0 },
-                new GradientStop { Color = Color.FromArgb(4, 14, 165, 233), Offset = 1.0 }
-            }
-        };
+            line.StrokeThickness = 2.2;
+            line.StrokeLineJoin = PenLineJoin.Round;
+            line.StrokeStartLineCap = PenLineCap.Round;
+            line.StrokeEndLineCap = PenLineCap.Round;
+            line.Points = pts;
+        }
 
-        _downLine.Stroke = new SolidColorBrush(downColor);
-        _downLine.StrokeThickness = 2.2;
-        _downLine.StrokeLineJoin = PenLineJoin.Round;
-        _downLine.StrokeStartLineCap = PenLineCap.Round;
-        _downLine.StrokeEndLineCap = PenLineCap.Round;
-        _downLine.Points = _downLinePts;
+        _downFill.Fill = MakeAreaBrush(72, 16, 185, 129);
+        _upFill.Fill = MakeAreaBrush(64, 14, 165, 233);
+        ConfigureLine(_downLine, _downLinePts);
+        ConfigureLine(_upLine, _upLinePts);
 
-        _upLine.Stroke = new SolidColorBrush(upColor);
-        _upLine.StrokeThickness = 2.2;
-        _upLine.StrokeLineJoin = PenLineJoin.Round;
-        _upLine.StrokeStartLineCap = PenLineCap.Round;
-        _upLine.StrokeEndLineCap = PenLineCap.Round;
-        _upLine.Points = _upLinePts;
-
-        _downLiveDot.Fill = new SolidColorBrush(downColor);
-        _downLiveDot.Stroke = new SolidColorBrush(Color.FromArgb(220, 255, 255, 255));
         _downLiveDot.StrokeThickness = 1.5;
-
-        _upLiveDot.Fill = new SolidColorBrush(upColor);
-        _upLiveDot.Stroke = new SolidColorBrush(Color.FromArgb(220, 255, 255, 255));
         _upLiveDot.StrokeThickness = 1.5;
 
         _downFill.Points = _downFillPts;

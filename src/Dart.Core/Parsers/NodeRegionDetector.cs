@@ -1,12 +1,15 @@
-using System.Text.RegularExpressions;
+using System.Collections.Frozen;
 using Dart.Core.Models;
 using Dart.Core.Storage;
 
 namespace Dart.Core.Parsers;
 
-public static partial class NodeRegionDetector
+public static class NodeRegionDetector
 {
     public const string OtherRegion = "ZZ";
+
+    private readonly record struct CompiledAlias(string Text, bool IsAscii);
+    private readonly record struct CompiledRegion(string Code, CompiledAlias[] Aliases, string ZhName, string EnName);
 
     private static readonly (string Code, string[] Aliases, string ZhName, string EnName)[] RegionDefinitions =
     [
@@ -64,13 +67,21 @@ public static partial class NodeRegionDetector
         ("CN", ["中国大陆", "中國大陸", "大陆", "大陸", "回国", "回國", "mainland china", "china", "中国", "中國", "beijing", "shanghai", "guangzhou", "shenzhen", "hangzhou", "北京", "上海", "广州", "廣州", "深圳", "杭州"], "中国大陆", "Mainland China")
     ];
 
-    private static readonly HashSet<string> KnownCodes = RegionDefinitions.Select(r => r.Code).ToHashSet(StringComparer.Ordinal);
+    private static readonly CompiledRegion[] CompiledRegions = RegionDefinitions
+        .Select(static r => new CompiledRegion(
+            r.Code,
+            r.Aliases.Select(static a => new CompiledAlias(a, a.All(static c => c < 128))).ToArray(),
+            r.ZhName,
+            r.EnName))
+        .ToArray();
+
+    private static readonly FrozenSet<string> KnownCodes = RegionDefinitions.Select(r => r.Code).ToFrozenSet(StringComparer.Ordinal);
 
     // Exclude 2-letter codes that commonly collide with ordinary English words in node labels (still matched via flags/aliases/alpha-3).
-    private static readonly HashSet<string> ExcludedAlpha2Tokens = new(StringComparer.Ordinal) { "NO", "AT" };
+    private static readonly FrozenSet<string> ExcludedAlpha2Tokens = FrozenSet.ToFrozenSet(["NO", "AT"], StringComparer.Ordinal);
 
     // ISO 3166-1 alpha-3 codes and unambiguous proxy/IATA codes (case-sensitive uppercase matching).
-    private static readonly Dictionary<string, string> Alpha3TokenMap = new(StringComparer.Ordinal)
+    private static readonly FrozenDictionary<string, string> Alpha3TokenMap = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         ["HKG"] = "HK",
         ["TWN"] = "TW", ["TPE"] = "TW", ["KHH"] = "TW",
@@ -122,10 +133,10 @@ public static partial class NodeRegionDetector
         ["HUN"] = "HU", ["BUD"] = "HU",
         ["SAU"] = "SA",
         ["CHN"] = "CN"
-    };
+    }.ToFrozenDictionary(StringComparer.Ordinal);
 
     // Unambiguous alpha-3 codes safe to match case-insensitively (e.g. "Twn-01", "twn02", "hkg01", "usa12").
-    private static readonly Dictionary<string, string> CaseInsensitiveAlpha3Map = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly FrozenDictionary<string, string> CaseInsensitiveAlpha3Map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
         ["TWN"] = "TW", ["TPE"] = "TW",
         ["HKG"] = "HK",
@@ -144,10 +155,10 @@ public static partial class NodeRegionDetector
         ["UKR"] = "UA",
         ["NZL"] = "NZ",
         ["CHN"] = "CN"
-    };
+    }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
     // Unambiguous alpha-2 codes safe to match case-insensitively (never ordinary English words, e.g. "tw-01", "Tw02", "hk01").
-    private static readonly Dictionary<string, string> CaseInsensitiveAlpha2Map = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly FrozenDictionary<string, string> CaseInsensitiveAlpha2Map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
         ["HK"] = "HK",
         ["TW"] = "TW",
@@ -156,25 +167,10 @@ public static partial class NodeRegionDetector
         ["KR"] = "KR",
         ["UK"] = "GB",
         ["GB"] = "GB"
-    };
+    }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
-    [GeneratedRegex(@"(?:^|[^\p{L}\p{N}])([A-Z]{2})(?=\d|$|[^\p{L}\p{N}])")]
-    private static partial Regex TokenRegionRegex();
-
-    [GeneratedRegex(@"(?:^|[^\p{L}\p{N}])([A-Za-z]{2})(?=\d|$|[^\p{L}\p{N}])")]
-    private static partial Regex MixedCaseToken2RegionRegex();
-
-    [GeneratedRegex(@"(?:^|[^\p{L}\p{N}])([A-Z]{3})(?=\d|$|[^\p{L}\p{N}])")]
-    private static partial Regex Token3RegionRegex();
-
-    [GeneratedRegex(@"(?:^|[^\p{L}\p{N}])([A-Za-z]{3})(?=\d|$|[^\p{L}\p{N}])")]
-    private static partial Regex MixedCaseToken3RegionRegex();
-
-    [GeneratedRegex(@"^[\d.:]+$")]
-    private static partial Regex IpCharsOnlyRegex();
-
-    [GeneratedRegex(@"\.([a-z]{2})$")]
-    private static partial Regex CcTldRegex();
+    private static readonly FrozenDictionary<string, CompiledRegion> RegionByCode =
+        CompiledRegions.ToFrozenDictionary(static r => r.Code, StringComparer.Ordinal);
 
     public static string DetectRegion(ProxyNode node)
     {
@@ -187,7 +183,12 @@ public static partial class NodeRegionDetector
         if (flag != null && flag != "CN")
             return flag;
 
-        var nonCnMatch = TryMatchRegionFromName(name, includeMainlandChina: false);
+        Span<char> lowerStack = name.Length <= 256 ? stackalloc char[name.Length] : [];
+        if (name.Length <= 256)
+            name.AsSpan().ToLowerInvariant(lowerStack);
+        ReadOnlySpan<char> lowerSpan = name.Length <= 256 ? lowerStack : name.ToLowerInvariant().AsSpan();
+
+        var nonCnMatch = TryMatchRegionFromName(name.AsSpan(), lowerSpan, includeMainlandChina: false);
         if (nonCnMatch != null)
             return nonCnMatch;
 
@@ -198,7 +199,7 @@ public static partial class NodeRegionDetector
         if (flag == "CN")
             return "CN";
 
-        var cnMatch = TryMatchRegionFromName(name, includeMainlandChina: true);
+        var cnMatch = TryMatchRegionFromName(name.AsSpan(), lowerSpan, includeMainlandChina: true);
         if (cnMatch != null)
             return cnMatch;
 
@@ -208,24 +209,21 @@ public static partial class NodeRegionDetector
         return OtherRegion;
     }
 
-    private static bool ContainsRegionAlias(string lowerText, string alias)
+    private static bool ContainsRegionAlias(ReadOnlySpan<char> lowerText, in CompiledAlias alias)
     {
-        var isAscii = true;
-        foreach (var ch in alias)
-        {
-            if (ch >= 128) { isAscii = false; break; }
-        }
-        if (!isAscii)
-            return lowerText.Contains(alias, StringComparison.Ordinal);
+        var pattern = alias.Text.AsSpan();
+        if (!alias.IsAscii)
+            return lowerText.IndexOf(pattern, StringComparison.Ordinal) >= 0;
 
         var start = 0;
-        while (start <= lowerText.Length - alias.Length)
+        while (start <= lowerText.Length - pattern.Length)
         {
-            var idx = lowerText.IndexOf(alias, start, StringComparison.Ordinal);
-            if (idx < 0)
+            var rel = lowerText[start..].IndexOf(pattern, StringComparison.Ordinal);
+            if (rel < 0)
                 return false;
+            var idx = start + rel;
             var leftOk = idx == 0 || !IsAsciiLetter(lowerText[idx - 1]);
-            var endIdx = idx + alias.Length;
+            var endIdx = idx + pattern.Length;
             var rightOk = endIdx >= lowerText.Length || !IsAsciiLetter(lowerText[endIdx]);
             if (leftOk && rightOk)
                 return true;
@@ -236,71 +234,101 @@ public static partial class NodeRegionDetector
 
     private static bool IsAsciiLetter(char c) => (uint)(c - 'a') <= ('z' - 'a');
 
-    private static string? TryMatchRegionFromName(string name, bool includeMainlandChina)
+    private static string? TryMatchRegionFromName(ReadOnlySpan<char> name, ReadOnlySpan<char> lower, bool includeMainlandChina)
     {
-        var lower = name.ToLowerInvariant();
-        foreach (var (code, aliases, _, _) in RegionDefinitions)
+        foreach (ref readonly var region in CompiledRegions.AsSpan())
         {
-            if (includeMainlandChina ? code != "CN" : code == "CN")
+            if (includeMainlandChina ? region.Code != "CN" : region.Code == "CN")
                 continue;
-            foreach (var alias in aliases)
+            foreach (ref readonly var alias in region.Aliases.AsSpan())
             {
-                if (ContainsRegionAlias(lower, alias))
-                    return code;
+                if (ContainsRegionAlias(lower, in alias))
+                    return region.Code;
             }
         }
 
-        // Check uppercase 3-letter ISO alpha-3 / IATA codes (e.g., TWN, HKG, USA, JPN, SGP, TPE)
-        foreach (Match m in Token3RegionRegex().Matches(name))
-        {
-            var tok = m.Groups[1].Value;
-            if (Alpha3TokenMap.TryGetValue(tok, out var mapped) &&
-                (includeMainlandChina ? mapped == "CN" : mapped != "CN"))
-            {
-                return mapped;
-            }
-        }
+        var alpha3Lookup = Alpha3TokenMap.GetAlternateLookup<ReadOnlySpan<char>>();
+        var alpha3CiLookup = CaseInsensitiveAlpha3Map.GetAlternateLookup<ReadOnlySpan<char>>();
+        var alpha2CiLookup = CaseInsensitiveAlpha2Map.GetAlternateLookup<ReadOnlySpan<char>>();
+        var knownLookup = KnownCodes.GetAlternateLookup<ReadOnlySpan<char>>();
+        var excludedLookup = ExcludedAlpha2Tokens.GetAlternateLookup<ReadOnlySpan<char>>();
 
-        // Check mixed/lowercase unambiguous 3-letter codes (e.g., Twn-01, twn02, hkg01, usa12)
-        foreach (Match m in MixedCaseToken3RegionRegex().Matches(name))
-        {
-            var tok = m.Groups[1].Value;
-            if (CaseInsensitiveAlpha3Map.TryGetValue(tok, out var mapped) &&
-                (includeMainlandChina ? mapped == "CN" : mapped != "CN"))
-            {
-                return mapped;
-            }
-        }
+        string? hit3Upper = null;
+        string? hit3Mixed = null;
+        string? hit2Upper = null;
+        string? hit2Mixed = null;
 
-        // Check uppercase 2-letter ISO alpha-2 codes (e.g., TW, HK, JP, SG, US, UK->GB)
-        foreach (Match m in TokenRegionRegex().Matches(name))
+        var i = 0;
+        var len = name.Length;
+        while (i < len)
         {
-            var tok = m.Groups[1].Value;
-            var mapped = tok == "UK" ? "GB" : tok;
-            if (ExcludedAlpha2Tokens.Contains(mapped) || !KnownCodes.Contains(mapped))
+            if (!char.IsAsciiLetter(name[i]))
+            {
+                i++;
                 continue;
-            if (mapped == "CN" && IsCn2RouteTag(name, m.Groups[1]))
-                continue;
-            if (includeMainlandChina ? mapped == "CN" : mapped != "CN")
-                return mapped;
-        }
-
-        // Check mixed/lowercase unambiguous 2-letter codes (e.g., tw-01, Tw02, hk01, jp03)
-        if (!includeMainlandChina)
-        {
-            foreach (Match m in MixedCaseToken2RegionRegex().Matches(name))
+            }
+            var start = i;
+            var allUpper = true;
+            while (i < len && char.IsAsciiLetter(name[i]))
             {
-                if (CaseInsensitiveAlpha2Map.TryGetValue(m.Groups[1].Value, out var mapped))
-                    return mapped;
+                if (!char.IsAsciiLetterUpper(name[i])) allUpper = false;
+                i++;
+            }
+            var tokLen = i - start;
+            if (tokLen is not (2 or 3))
+                continue;
+            if (start > 0 && char.IsLetterOrDigit(name[start - 1]))
+                continue;
+            if (i < len && char.IsLetter(name[i]))
+                continue;
+
+            var tok = name.Slice(start, tokLen);
+            if (tokLen == 3)
+            {
+                if (allUpper && hit3Upper == null &&
+                    alpha3Lookup.TryGetValue(tok, out var m3u) &&
+                    (includeMainlandChina ? m3u == "CN" : m3u != "CN"))
+                {
+                    hit3Upper = m3u;
+                    return hit3Upper;
+                }
+                if (hit3Mixed == null &&
+                    alpha3CiLookup.TryGetValue(tok, out var m3m) &&
+                    (includeMainlandChina ? m3m == "CN" : m3m != "CN"))
+                {
+                    hit3Mixed = m3m;
+                }
+            }
+            else
+            {
+                if (allUpper && hit2Upper == null)
+                {
+                    if (tok.SequenceEqual("UK"))
+                    {
+                        if (!includeMainlandChina) hit2Upper = "GB";
+                    }
+                    else if (!excludedLookup.Contains(tok) && knownLookup.TryGetValue(tok, out var canonical))
+                    {
+                        if (!(canonical == "CN" && IsCn2RouteTag(name, i)) &&
+                            (includeMainlandChina ? canonical == "CN" : canonical != "CN"))
+                        {
+                            hit2Upper = canonical;
+                        }
+                    }
+                }
+                if (!includeMainlandChina && hit2Mixed == null &&
+                    alpha2CiLookup.TryGetValue(tok, out var m2m))
+                {
+                    hit2Mixed = m2m;
+                }
             }
         }
 
-        return null;
+        return hit3Upper ?? hit3Mixed ?? hit2Upper ?? hit2Mixed;
     }
 
-    private static bool IsCn2RouteTag(string text, Group tokenGroup)
+    private static bool IsCn2RouteTag(ReadOnlySpan<char> text, int afterIdx)
     {
-        var afterIdx = tokenGroup.Index + tokenGroup.Length;
         if (afterIdx >= text.Length || text[afterIdx] != '2')
             return false;
         // "CN2" followed by end or non-digit (e.g. "CN2", "CN2-GIA", "CN2 GT") is China Telecom's overseas route tag.
@@ -309,17 +337,17 @@ public static partial class NodeRegionDetector
 
     private static string? TryExtractServerCcTld(string? rawServer)
     {
-        var server = (rawServer ?? "").Trim().TrimEnd('.').ToLowerInvariant();
-        if (string.IsNullOrEmpty(server) || IpCharsOnlyRegex().IsMatch(server))
-            return null;
-
-        var tldMatch = CcTldRegex().Match(server);
-        if (!tldMatch.Success)
-            return null;
-
-        var upper = tldMatch.Groups[1].Value.ToUpperInvariant();
-        if (upper == "UK") return "GB";
-        return KnownCodes.Contains(upper) ? upper : null;
+        if (string.IsNullOrWhiteSpace(rawServer)) return null;
+        var span = rawServer.AsSpan().Trim().TrimEnd('.');
+        if (span.Length < 4) return null;
+        var lastDot = span.LastIndexOf('.');
+        if (lastDot < 1 || span.Length - lastDot - 1 != 2) return null;
+        var c0 = span[lastDot + 1];
+        var c1 = span[lastDot + 2];
+        if (!char.IsAsciiLetter(c0) || !char.IsAsciiLetter(c1)) return null;
+        Span<char> upper = [char.ToUpperInvariant(c0), char.ToUpperInvariant(c1)];
+        if (upper.SequenceEqual("UK")) return "GB";
+        return KnownCodes.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(upper, out var canonical) ? canonical : null;
     }
 
     private static string? TryExtractFlagRegion(string text)
@@ -381,11 +409,8 @@ public static partial class NodeRegionDetector
         if (upper == OtherRegion)
             return isEn ? "Other / Unrecognized" : "其他 / 未识别";
 
-        foreach (var def in RegionDefinitions)
-        {
-            if (def.Code == upper)
-                return isEn ? $"{def.Code} · {def.EnName}" : $"{def.Code} · {def.ZhName}";
-        }
+        if (RegionByCode.TryGetValue(upper, out var def))
+            return isEn ? $"{def.Code} · {def.EnName}" : $"{def.Code} · {def.ZhName}";
         return upper;
     }
 

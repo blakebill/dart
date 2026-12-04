@@ -9,9 +9,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
-using Windows.ApplicationModel.DataTransfer;
 using VirtualKey = Windows.System.VirtualKey;
 using VirtualKeyModifiers = Windows.System.VirtualKeyModifiers;
 
@@ -188,7 +186,6 @@ public sealed partial class LogsView : Page, IShellPage
         _lastRenderKey = "";
         _lastAutoScrolledKey = "";
         EnsureBuilt();
-        UiKit.ApplyArmedPageEntrance(Content as UIElement);
 
         // Defer log population to the UI tick right after MainWindow.OnContentFrameNavigated's
         // NotifyActivePageViewport() so page navigation & slide-up entrance commit immediately
@@ -301,30 +298,21 @@ public sealed partial class LogsView : Page, IShellPage
         _logSearch.TextChanged += (_, _) => Refresh();
         _logSearch.QuerySubmitted += (_, _) => Refresh();
 
-        var wrapIcon = UiKit.FluentIcon("\uE751", 13);
-        wrapIcon.VerticalAlignment = VerticalAlignment.Center;
-        _wrapBtn.Content = new StackPanel
+        static void SetBtnContent(ContentControl btn, string glyph, TextBlock lbl)
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 5,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { wrapIcon, _wrapLbl }
-        };
+            var icon = UiKit.FluentIcon(glyph, 13);
+            icon.VerticalAlignment = VerticalAlignment.Center;
+            btn.Content = UiKit.HStack(5, icon, lbl);
+        }
+
+        SetBtnContent(_wrapBtn, "\uE751", _wrapLbl);
         _wrapBtn.Click += (_, _) =>
         {
             _wrapLines = _wrapBtn.IsChecked == true;
             ApplyWrapMode();
         };
 
-        var autoIcon = UiKit.FluentIcon("\uE74B", 13);
-        autoIcon.VerticalAlignment = VerticalAlignment.Center;
-        _autoScrollBtn.Content = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 5,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { autoIcon, _autoScrollLbl }
-        };
+        SetBtnContent(_autoScrollBtn, "\uE74B", _autoScrollLbl);
         _autoScrollBtn.Click += (_, _) =>
         {
             if (_autoScrollBtn.IsChecked == true)
@@ -332,15 +320,7 @@ public sealed partial class LogsView : Page, IShellPage
             Refresh();
         };
 
-        var copyIcon = UiKit.FluentIcon("\uE8C8", 13);
-        copyIcon.VerticalAlignment = VerticalAlignment.Center;
-        _copyBtn.Content = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 5,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { copyIcon, _copyLbl }
-        };
+        SetBtnContent(_copyBtn, "\uE8C8", _copyLbl);
         _copyBtn.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
         _copyBtn.KeyboardAccelerators.Add(new KeyboardAccelerator
         {
@@ -350,27 +330,11 @@ public sealed partial class LogsView : Page, IShellPage
         _copyBtn.Click += (_, _) =>
         {
             if (_filteredEntries.Count == 0) return;
-            try
-            {
-                var dp = new DataPackage();
-                var text = string.Join(Environment.NewLine, _filteredEntries.Select(e => $"[{e.Timestamp:HH:mm:ss}] [{e.Level.ToUpperInvariant()}] {e.Line}"));
-                dp.SetText(text);
-                Clipboard.SetContent(dp);
-                var isEn = _ctrl.Store.GetSettings().Language == "en";
-                _ctrl.RaiseToast(isEn ? $"Copied {_filteredEntries.Count} log entries." : $"已复制 {_filteredEntries.Count} 条日志。", false);
-            }
-            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+            var text = string.Join(Environment.NewLine, _filteredEntries.Select(static e => $"[{e.Timestamp:HH:mm:ss}] [{e.Level.ToUpperInvariant()}] {e.Line}"));
+            UiKit.CopyTextWithToast(text, _ctrl, $"Copied {_filteredEntries.Count} log entries.", $"已复制 {_filteredEntries.Count} 条日志。");
         };
 
-        var clearIcon = UiKit.FluentIcon("\uE74D", 13);
-        clearIcon.VerticalAlignment = VerticalAlignment.Center;
-        _clearBtn.Content = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 5,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { clearIcon, _clearLbl }
-        };
+        SetBtnContent(_clearBtn, "\uE74D", _clearLbl);
         _clearBtn.Click += (_, _) => { _ctrl.Core.ClearLogs(); Refresh(); };
 
         _coreLogLevelCombo.SelectionChanged += async (_, _) =>
@@ -446,7 +410,6 @@ public sealed partial class LogsView : Page, IShellPage
         logHost.Children.Add(_emptyHint);
 
         var root = new StackPanel { Spacing = 8 };
-        EntranceNavigationTransitionInfo.SetIsTargetElement(root, true);
         root.Children.Add(UiKit.MakePanel(_toolbar, new Thickness(8, 4, 8, 4)));
         root.Children.Add(UiKit.MakePanel(logHost, new Thickness(6)));
         Content = root;
@@ -609,10 +572,7 @@ public sealed partial class LogsView : Page, IShellPage
                 ? "Switch live core log output level (no restart; near-zero overhead on warn/silent)"
                 : "实时切换内核输出日志级别（无需重启；设为警告/静默几乎零开销）");
 
-        var searchPh = isEn ? "Search logs..." : "搜索日志...";
-        _logSearch.PlaceholderText = searchPh;
-        AutomationProperties.SetName(_logSearch, searchPh);
-        ToolTipService.SetToolTip(_logSearch, $"{searchPh} (Ctrl+F)");
+        UiKit.SetSearchPlaceholder(_logSearch, isEn ? "Search logs..." : "搜索日志...");
 
         _wrapLbl.Text = isEn ? "Wrap" : "换行";
         AutomationProperties.SetName(_wrapBtn, isEn ? "Word wrap" : "自动换行");
@@ -687,13 +647,26 @@ public sealed partial class LogsView : Page, IShellPage
         ApplyStaticLabels(lang);
         SyncCoreLogLevelSelection(settings.LogLevel);
 
-        var entries = _ctrl.Core.GetRecentLogs();
-        if (_levelFilter != "all")
-            entries = entries.Where(e => e.Level == _levelFilter).ToList();
-
+        var rawEntries = _ctrl.Core.GetRecentLogs();
         var q = _logSearch.Text.Trim();
-        if (!string.IsNullOrEmpty(q))
-            entries = entries.Where(e => e.Line.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+        var hasLevel = _levelFilter != "all";
+        var hasQuery = !string.IsNullOrEmpty(q);
+        List<LogEntry> entries;
+        if (!hasLevel && !hasQuery)
+        {
+            entries = rawEntries;
+        }
+        else
+        {
+            entries = new List<LogEntry>(rawEntries.Count);
+            for (var i = 0; i < rawEntries.Count; i++)
+            {
+                var e = rawEntries[i];
+                if (hasLevel && e.Level != _levelFilter) continue;
+                if (hasQuery && !e.Line.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
+                entries.Add(e);
+            }
+        }
 
         var filterKey = $"{_levelFilter}|{q}";
         if (filterKey != _lastFilterKey)

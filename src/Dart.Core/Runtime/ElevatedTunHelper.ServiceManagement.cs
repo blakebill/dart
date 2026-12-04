@@ -35,9 +35,6 @@ public static partial class ElevatedTunHelperServer
         }
     }
 
-    internal static bool IsServiceInstalledAndMatching(string exePath, string ownerSid, out uint currentState) =>
-        IsServiceInstalledAndMatching(exePath, currentCoreBin: null, ownerSid, out currentState);
-
     internal static bool IsServiceInstalledAndMatching(string exePath, string? currentCoreBin, string ownerSid, out uint currentState)
     {
         currentState = 0;

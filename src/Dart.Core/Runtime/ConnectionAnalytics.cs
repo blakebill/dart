@@ -8,32 +8,59 @@ public static class ConnectionAnalytics
 {
     public static string ClassifyRoute(ConnectionItem c)
     {
-        foreach (var tok in c.Chains.Append(c.Rule))
+        if (c.CachedRouteClass != null)
+            return c.CachedRouteClass;
+
+        var result = "proxy";
+        var chains = c.Chains;
+        for (var i = 0; i <= chains.Count; i++)
         {
-            var t = tok.Trim().ToLowerInvariant();
-            if (t is "reject" or "reject-drop" or "block") return "reject";
-            if (t == "direct") return "direct";
+            var tok = i < chains.Count ? chains[i] : c.Rule;
+            if (string.IsNullOrWhiteSpace(tok)) continue;
+            var t = tok.AsSpan().Trim();
+            if (t.Equals("reject", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("reject-drop", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("block", StringComparison.OrdinalIgnoreCase))
+            {
+                result = "reject";
+                break;
+            }
+            if (t.Equals("direct", StringComparison.OrdinalIgnoreCase))
+            {
+                result = "direct";
+                break;
+            }
         }
-        return "proxy";
+        c.CachedRouteClass = result;
+        return result;
     }
 
     public static string GetPrimaryOutbound(ConnectionItem c)
     {
+        if (c.CachedPrimaryOutbound != null)
+            return c.CachedPrimaryOutbound;
+
+        string? resolved = null;
         if (c.Chains is { Count: > 0 })
         {
             foreach (var ch in c.Chains)
             {
                 var trimmed = ch?.Trim();
                 if (!string.IsNullOrEmpty(trimmed))
-                    return trimmed;
+                {
+                    resolved = trimmed;
+                    break;
+                }
             }
         }
-        return ClassifyRoute(c) switch
+        resolved ??= ClassifyRoute(c) switch
         {
             "direct" => "DIRECT",
             "reject" => "REJECT",
             _ => "-"
         };
+        c.CachedPrimaryOutbound = resolved;
+        return resolved;
     }
 
     public static string GetProcessName(ConnectionItem c)
@@ -79,16 +106,24 @@ public static class ConnectionAnalytics
         return IPAddress.TryParse(clean, out parsed);
     }
 
+    internal static long EnsureStartTicks(ConnectionItem c)
+    {
+        if (c.StartTicks != long.MinValue)
+            return c.StartTicks;
+        var parsed = ParseStartSortTicks(c.Start);
+        c.StartTicks = parsed == long.MinValue ? 0L : parsed;
+        return c.StartTicks;
+    }
+
     public static long GetDurationSeconds(ConnectionItem c, DateTimeOffset nowUtc)
     {
-        if (string.IsNullOrWhiteSpace(c.Start))
+        var startTicks = EnsureStartTicks(c);
+        if (startTicks <= 0)
             return 0;
-        if (!DateTimeOffset.TryParse(c.Start, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var start))
-            return 0;
-        var end = c.ClosedAtUnixMs > 0
-            ? DateTimeOffset.FromUnixTimeMilliseconds(c.ClosedAtUnixMs)
-            : nowUtc;
-        var secs = (long)(end - start).TotalSeconds;
+        var endTicks = c.ClosedAtUnixMs > 0
+            ? DateTimeOffset.FromUnixTimeMilliseconds(c.ClosedAtUnixMs).UtcTicks
+            : nowUtc.UtcTicks;
+        var secs = (endTicks - startTicks) / TimeSpan.TicksPerSecond;
         return secs < 0 ? 0 : secs;
     }
 
@@ -165,7 +200,10 @@ public static class ConnectionAnalytics
         bool descending,
         DateTimeOffset nowUtc)
     {
-        var list = items.ToList();
+        var list = items is List<ConnectionItem> existing ? [.. existing] : items.ToList();
+        for (var i = 0; i < list.Count; i++)
+            EnsureStartTicks(list[i]);
+
         list.Sort((a, b) =>
         {
             var cmp = sortBy switch
@@ -186,7 +224,7 @@ public static class ConnectionAnalytics
             if (totalCmp != 0)
                 return descending ? -totalCmp : totalCmp;
 
-            var startCmp = CompareStartTimestamp(a.Start, b.Start);
+            var startCmp = CompareStartTimestamp(a, b);
             if (startCmp != 0)
                 return -startCmp;
 
@@ -204,22 +242,22 @@ public static class ConnectionAnalytics
             : long.MinValue;
     }
 
-    private static int CompareStartTimestamp(string? aStart, string? bStart)
+    private static int CompareStartTimestamp(ConnectionItem a, ConnectionItem b)
     {
-        var aTicks = ParseStartSortTicks(aStart);
-        var bTicks = ParseStartSortTicks(bStart);
-        if (aTicks != long.MinValue && bTicks != long.MinValue)
+        var aTicks = EnsureStartTicks(a);
+        var bTicks = EnsureStartTicks(b);
+        if (aTicks > 0 && bTicks > 0)
         {
             var tickCmp = aTicks.CompareTo(bTicks);
             if (tickCmp != 0)
                 return tickCmp;
         }
-        return string.CompareOrdinal(aStart ?? "", bStart ?? "");
+        return string.CompareOrdinal(a.Start ?? "", b.Start ?? "");
     }
 
     private static int CompareTime(ConnectionItem a, ConnectionItem b)
     {
-        var startCmp = CompareStartTimestamp(a.Start, b.Start);
+        var startCmp = CompareStartTimestamp(a, b);
         if (startCmp != 0)
             return startCmp;
 
@@ -261,50 +299,48 @@ public static class ConnectionAnalytics
         string query,
         string netFilter,
         string routeFilter,
+        string outboundFilter) =>
+        AggregateWithCounts(activeRows, closedRows, includeClosed, groupBy, query, netFilter, routeFilter, outboundFilter).Groups;
+
+    public static (List<ConnectionGroupStat> Groups, int MatchedCount, int TcpCount, int UdpCount) AggregateWithCounts(
+        IEnumerable<ConnectionItem> activeRows,
+        IEnumerable<ConnectionItem> closedRows,
+        bool includeClosed,
+        string groupBy,
+        string query,
+        string netFilter,
+        string routeFilter,
         string outboundFilter)
     {
-        var combined = new List<ConnectionItem>();
         var seenIds = new HashSet<string>(StringComparer.Ordinal);
-
-        foreach (var c in activeRows)
-        {
-            if (string.IsNullOrEmpty(c.Id) || seenIds.Add(c.Id))
-                combined.Add(c);
-        }
-
-        if (includeClosed)
-        {
-            foreach (var c in closedRows)
-            {
-                if (string.IsNullOrEmpty(c.Id) || seenIds.Add(c.Id))
-                    combined.Add(c);
-            }
-        }
-
         var buckets = new Dictionary<string, ConnectionGroupStat>(StringComparer.OrdinalIgnoreCase);
         long grandTotalBytes = 0;
+        var matchedCount = 0;
+        var tcpCount = 0;
+        var udpCount = 0;
 
-        foreach (var c in combined)
+        void ProcessRow(ConnectionItem c)
         {
+            if (!string.IsNullOrEmpty(c.Id) && !seenIds.Add(c.Id))
+                return;
             if (!MatchesFilters(c, query, netFilter, routeFilter, outboundFilter))
-                continue;
+                return;
 
-            var key = groupBy switch
+            matchedCount++;
+            if (string.Equals(c.Metadata.Network, "tcp", StringComparison.OrdinalIgnoreCase)) tcpCount++;
+            else if (string.Equals(c.Metadata.Network, "udp", StringComparison.OrdinalIgnoreCase)) udpCount++;
+
+            var bucketKey = (groupBy switch
             {
                 "host" => GetHostOrIp(c),
                 "rule" => c.Rule.Trim(),
                 "process" => GetProcessName(c),
                 _ => GetPrimaryOutbound(c)
-            };
+            }) ?? "";
 
-            var bucketKey = key ?? "";
             if (!buckets.TryGetValue(bucketKey, out var stat))
             {
-                stat = new ConnectionGroupStat
-                {
-                    Key = bucketKey,
-                    DisplayName = bucketKey
-                };
+                stat = new ConnectionGroupStat { Key = bucketKey, DisplayName = bucketKey };
                 buckets[bucketKey] = stat;
             }
 
@@ -320,21 +356,24 @@ public static class ConnectionAnalytics
             grandTotalBytes += c.Download + c.Upload;
         }
 
-        var totalConns = buckets.Values.Sum(s => s.ConnectionCount);
+        foreach (var c in activeRows) ProcessRow(c);
+        if (includeClosed)
+            foreach (var c in closedRows) ProcessRow(c);
+
         var result = buckets.Values
-            .OrderByDescending(s => s.Download + s.Upload)
-            .ThenByDescending(s => s.DownloadRate + s.UploadRate)
-            .ThenByDescending(s => s.ConnectionCount)
-            .ThenBy(s => s.Key, StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(static s => s.Download + s.Upload)
+            .ThenByDescending(static s => s.DownloadRate + s.UploadRate)
+            .ThenByDescending(static s => s.ConnectionCount)
+            .ThenBy(static s => s.Key, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         foreach (var stat in result)
         {
             stat.TrafficShare = grandTotalBytes > 0
                 ? (double)(stat.Download + stat.Upload) / grandTotalBytes
-                : (totalConns > 0 ? (double)stat.ConnectionCount / totalConns : 0.0);
+                : (matchedCount > 0 ? (double)stat.ConnectionCount / matchedCount : 0.0);
         }
 
-        return result;
+        return (result, matchedCount, tcpCount, udpCount);
     }
 }

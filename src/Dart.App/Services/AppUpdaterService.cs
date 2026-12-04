@@ -1,8 +1,5 @@
-using System.Buffers;
-using System.Net;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
-using Dart.Core.Storage;
 using Velopack;
 using Velopack.Sources;
 
@@ -47,22 +44,6 @@ public sealed class AppUpdaterService
 
     private static GithubSource CreateGithubSource(IFileDownloader? downloader) =>
         new(AppConstants.HomepageUrl, accessToken: null, prerelease: false, downloader: downloader);
-
-    public static bool IsVelopackInstalled
-    {
-        get
-        {
-            try
-            {
-                var mgr = new UpdateManager(CreateDirectWebSource(null));
-                return mgr.IsInstalled;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-    }
 
     public async Task<AppUpdateCheckResult> CheckForUpdatesAsync(int proxyPort, CancellationToken ct = default)
     {
@@ -243,24 +224,19 @@ internal sealed class ProxyAwareVelopackDownloader : IFileDownloader
         _proxyPort = proxyPort > 0 ? proxyPort : 0;
     }
 
+    private static TimeSpan ResolveTimeout(double timeoutMinutes) =>
+        TimeSpan.FromMinutes(double.IsFinite(timeoutMinutes) && timeoutMinutes > 0 ? Math.Clamp(timeoutMinutes, 0.5, 60) : 30);
+
     public async Task<string> DownloadString(string url, IDictionary<string, string>? headers = null, double timeout = 30)
     {
-        if (_proxyPort > 0)
-        {
-            try { return await DownloadStringCoreAsync(url, headers, timeout, _proxyPort).ConfigureAwait(false); }
-            catch { }
-        }
-        return await DownloadStringCoreAsync(url, headers, timeout, 0).ConfigureAwait(false);
+        using var cts = new CancellationTokenSource(ResolveTimeout(timeout));
+        return await UpdateService.DownloadStringAsync(url, _proxyPort, cts.Token, headers).ConfigureAwait(false);
     }
 
     public async Task<byte[]> DownloadBytes(string url, IDictionary<string, string>? headers = null, double timeout = 30)
     {
-        if (_proxyPort > 0)
-        {
-            try { return await DownloadBytesCoreAsync(url, headers, timeout, _proxyPort).ConfigureAwait(false); }
-            catch { }
-        }
-        return await DownloadBytesCoreAsync(url, headers, timeout, 0).ConfigureAwait(false);
+        using var cts = new CancellationTokenSource(ResolveTimeout(timeout));
+        return await UpdateService.DownloadBytesAsync(url, _proxyPort, cts.Token, headers).ConfigureAwait(false);
     }
 
     public async Task DownloadFile(
@@ -271,146 +247,34 @@ internal sealed class ProxyAwareVelopackDownloader : IFileDownloader
         double timeout = 30,
         CancellationToken cancelToken = default)
     {
-        if (_proxyPort > 0)
-        {
-            try
-            {
-                await DownloadFileCoreAsync(url, targetFile, progress, headers, timeout, _proxyPort, cancelToken).ConfigureAwait(false);
-                return;
-            }
-            catch (OperationCanceledException) when (cancelToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch { }
-        }
-
-        await DownloadFileCoreAsync(url, targetFile, progress, headers, timeout, 0, cancelToken).ConfigureAwait(false);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancelToken);
+        cts.CancelAfter(ResolveTimeout(timeout));
+        var reporter = new InlinePercentProgress(progress);
+        await UpdateService.DownloadFileAsync(url, targetFile, _proxyPort, reporter, cts.Token, headers).ConfigureAwait(false);
+        reporter.Complete();
     }
 
-    private static HttpClient CreateClient(int proxyPort, double timeoutMinutes, DecompressionMethods decompression)
+    private sealed class InlinePercentProgress(Action<int>? onPercent) : IProgress<double>
     {
-        var handler = new SocketsHttpHandler
-        {
-            AutomaticDecompression = decompression,
-            UseProxy = proxyPort > 0,
-            Proxy = proxyPort > 0 ? new WebProxy($"http://127.0.0.1:{proxyPort}") : null,
-            ConnectTimeout = TimeSpan.FromSeconds(15),
-            AllowAutoRedirect = true
-        };
-        var minutes = double.IsFinite(timeoutMinutes) && timeoutMinutes > 0 ? Math.Min(timeoutMinutes, 60) : 30;
-        var client = new HttpClient(handler, disposeHandler: true)
-        {
-            Timeout = TimeSpan.FromMinutes(minutes)
-        };
-        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "dart");
-        return client;
-    }
+        private int _lastReported = -1;
 
-    private static HttpRequestMessage CreateRequest(string url, IDictionary<string, string>? headers)
-    {
-        var req = new HttpRequestMessage(HttpMethod.Get, url);
-        if (headers != null)
+        public void Report(double value)
         {
-            foreach (var (k, v) in headers)
+            var pct = (int)Math.Clamp(Math.Round(value * 100), 0, 100);
+            if (pct != _lastReported)
             {
-                if (!string.IsNullOrWhiteSpace(k) && v != null)
-                    req.Headers.TryAddWithoutValidation(k, v);
+                _lastReported = pct;
+                onPercent?.Invoke(pct);
             }
         }
-        return req;
-    }
 
-    private static async Task<string> DownloadStringCoreAsync(string url, IDictionary<string, string>? headers, double timeout, int proxyPort)
-    {
-        var idleTimeout = TimeSpan.FromSeconds(proxyPort > 0 ? 15 : 30);
-        using var client = CreateClient(proxyPort, Math.Min(timeout, 2), DecompressionMethods.All);
-        using var req = CreateRequest(url, headers);
-        using var cts = new CancellationTokenSource(idleTimeout);
-        using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
-        resp.EnsureSuccessStatusCode();
-        return await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
-    }
-
-    private static async Task<byte[]> DownloadBytesCoreAsync(string url, IDictionary<string, string>? headers, double timeout, int proxyPort)
-    {
-        var idleTimeout = TimeSpan.FromSeconds(proxyPort > 0 ? 15 : 30);
-        using var client = CreateClient(proxyPort, Math.Min(timeout, 5), DecompressionMethods.All);
-        using var req = CreateRequest(url, headers);
-        using var cts = new CancellationTokenSource(idleTimeout);
-        using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
-        resp.EnsureSuccessStatusCode();
-        return await resp.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
-    }
-
-    private static async Task DownloadFileCoreAsync(
-        string url,
-        string targetFile,
-        Action<int>? progress,
-        IDictionary<string, string>? headers,
-        double timeout,
-        int proxyPort,
-        CancellationToken ct)
-    {
-        var dir = Path.GetDirectoryName(targetFile);
-        if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
-
-        var partPath = FileUtils.UniqueSibling(targetFile, "vpkpart");
-        var idleTimeout = TimeSpan.FromSeconds(proxyPort > 0 ? 15 : 30);
-        try
+        public void Complete()
         {
-            using var client = CreateClient(proxyPort, timeout, DecompressionMethods.None);
-            using var req = CreateRequest(url, headers);
-            using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            headerCts.CancelAfter(idleTimeout);
-            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, headerCts.Token).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-
-            var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
-            var lastReported = -1;
-
-            await using (var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-            await using (var fileStream = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true))
+            if (_lastReported < 100)
             {
-                var buffer = ArrayPool<byte>.Shared.Rent(65536);
-                try
-                {
-                    long received = 0;
-                    while (true)
-                    {
-                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                        readCts.CancelAfter(idleTimeout);
-                        var read = await netStream.ReadAsync(buffer.AsMemory(0, 65536), readCts.Token).ConfigureAwait(false);
-                        if (read <= 0) break;
-                        received += read;
-                        if (received > 512L * 1024 * 1024)
-                            throw new InvalidDataException("Update package exceeds 512 MB safety limit.");
-                        await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                        if (totalBytes > 0)
-                        {
-                            var pct = (int)Math.Clamp(received * 100L / totalBytes, 0, 100);
-                            if (pct != lastReported)
-                            {
-                                lastReported = pct;
-                                progress?.Invoke(pct);
-                            }
-                        }
-                    }
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(buffer);
-                }
+                _lastReported = 100;
+                onPercent?.Invoke(100);
             }
-
-            FileUtils.ReplaceFile(partPath, targetFile);
-            if (lastReported < 100)
-                progress?.Invoke(100);
-        }
-        finally
-        {
-            FileUtils.TryDelete(partPath);
         }
     }
 }

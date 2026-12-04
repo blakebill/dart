@@ -168,6 +168,13 @@ public partial class App : Application
         RegisterPowerManagerCallbacks();
         RegisterZeroPollingActivationWait();
 
+        // Show the main window BEFORE initializing the Win32 tray host & icon decoding
+        // so interactive cold launch achieves first paint as early as possible.
+        var hasEarlyWakeup = Program.TryConsumePendingActivation(out var earlyTab);
+        var startedHiddenInTray = _cliHidden && !hasEarlyWakeup;
+        if (!startedHiddenInTray)
+            ShowMainWindowCore(earlyTab ?? _initialTab);
+
         _tray = new SystemTrayIcon(
             Controller,
             _dispatcher,
@@ -180,13 +187,6 @@ public partial class App : Application
             },
             QuitApplicationAsync);
         _tray.Initialize();
-
-        // Only start hidden when explicitly launched with --hidden (Windows login auto-start with SilentStart enabled).
-        // Manual launches or early redirected secondary activations open the main window normally.
-        var hasEarlyWakeup = Program.TryConsumePendingActivation(out var earlyTab);
-        var startedHiddenInTray = _cliHidden && !hasEarlyWakeup;
-        if (!startedHiddenInTray)
-            ShowMainWindowCore(earlyTab ?? _initialTab);
 
         try
         {
@@ -202,20 +202,22 @@ public partial class App : Application
         {
             Controller.SetBackgroundDeepSleep(true);
             _tray?.SetDeepSleepMode(true);
+            Controller.Store.TrimMemoryCache();
+            Controller.Connections.TrimForBackground();
             ArmSingleDelayedSecondaryTrim();
-        }
 
-        // Gently compact startup JIT/loader allocations after initial UI settle
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(2500).ConfigureAwait(false);
-            if (Volatile.Read(ref _isQuitting) == 0)
+            // Gently compact silent-boot allocations only when starting in background deep sleep
+            // (avoids blocking Gen2/LOH GC pause right after an interactive foreground launch).
+            _ = Task.Run(async () =>
             {
-                if (Controller.IsBackgroundDeepSleep)
+                await Task.Delay(2500).ConfigureAwait(false);
+                if (Volatile.Read(ref _isQuitting) == 0 && Controller.IsBackgroundDeepSleep)
+                {
                     Controller.Store.TrimMemoryCache();
-                CompactMemoryFootprint(emptyWorkingSet: true);
-            }
-        });
+                    CompactMemoryFootprint(emptyWorkingSet: true);
+                }
+            });
+        }
     }
 
     public void ShowMainWindow(string? requestedTab = null)

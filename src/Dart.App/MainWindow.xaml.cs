@@ -1,24 +1,13 @@
-using System.Runtime.InteropServices;
-using System.Text.Json;
-using Dart.App.Dialogs;
 using Dart.App.Helpers;
 using Dart.App.Views;
-using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
-using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Microsoft.UI.Dispatching;
-using Microsoft.UI.Input;
-using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Navigation;
 using Windows.Graphics;
-using Windows.UI.Core;
 using Windows.UI.ViewManagement;
 using VirtualKey = Windows.System.VirtualKey;
 using VirtualKeyModifiers = Windows.System.VirtualKeyModifiers;
@@ -32,6 +21,32 @@ public sealed partial class MainWindow : Window
     private const int DefaultLogicalWidth = 1180;
     private const int DefaultLogicalHeight = 760;
     private const nuint DpiSubclassId = 0xDA27_0001;
+
+    private readonly record struct TabSpec(string Key, Type PageType, string NavZh, string NavEn, string HeaderZh, string HeaderEn);
+
+    private static readonly TabSpec[] Tabs =
+    [
+        new("dashboard", typeof(DashboardView), "控制台", "Home", "控制台", "Home"),
+        new("nodes", typeof(NodesView), "代理与策略", "Proxies & Groups", "代理与策略", "Proxies & Groups"),
+        new("subs", typeof(ProfilesView), "节点管理", "Node Management", "节点管理", "Node Management"),
+        new("rules", typeof(RulesView), "分流规则", "Routing Rules", "分流规则", "Routing Rules"),
+        new("conns", typeof(ConnectionsView), "实时连接", "Connections", "实时连接", "Connections"),
+        new("dns", typeof(DnsView), "DNS 记录", "DNS", "DNS 记录", "DNS Records"),
+        new("logs", typeof(LogsView), "运行日志", "Logs", "运行日志", "Logs"),
+        new("tools", typeof(ToolsView), "诊断工具", "Toolbox", "诊断工具", "Toolbox"),
+        new("settings", typeof(SettingsView), "设置", "Settings", "设置", "Settings")
+    ];
+
+    private static int FindTabIndex(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return -1;
+        for (var i = 0; i < Tabs.Length; i++)
+        {
+            if (string.Equals(Tabs[i].Key, key, StringComparison.OrdinalIgnoreCase))
+                return i;
+        }
+        return -1;
+    }
 
     private readonly DartController _ctrl;
     private readonly Action _onCloseToTrayRequested;
@@ -55,19 +70,7 @@ public sealed partial class MainWindow : Window
     private bool _xamlRootSubscribed;
     private bool _subclassInstalled;
 
-    private readonly Dictionary<string, NavigationViewItem> _navMap;
-    private static readonly Dictionary<string, Type> TabToPageType = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["dashboard"] = typeof(DashboardView),
-        ["nodes"] = typeof(NodesView),
-        ["subs"] = typeof(ProfilesView),
-        ["rules"] = typeof(RulesView),
-        ["conns"] = typeof(ConnectionsView),
-        ["dns"] = typeof(DnsView),
-        ["logs"] = typeof(LogsView),
-        ["tools"] = typeof(ToolsView),
-        ["settings"] = typeof(SettingsView)
-    };
+    private readonly NavigationViewItem[] _navItems;
 
     private DispatcherQueueTimer? _toastTimer;
     private DispatcherQueueTimer? _logCoalesceTimer;
@@ -86,7 +89,6 @@ public sealed partial class MainWindow : Window
     private string _activeProfileLabel = "";
     private int _logCoalescePending;
     private bool _suppressNavEvent;
-    private bool _suppressNextPageAnimation;
     private string _activeTab = "dashboard";
     private string? _savedNodesSubTab;
     private bool _highContrastSubscribed;
@@ -103,7 +105,10 @@ public sealed partial class MainWindow : Window
     private bool _isPowerTransitioning;
     private bool _whatsNewChecked;
     private int _refreshVersion;
+    private long _lastNavTick;
+    private double _lastWorkspaceScrollWidth;
     private readonly List<string> _errorToastHistory = [];
+    internal WeakReference<NodesView>? CachedNodesViewRef;
 
     public bool IsHiddenInTray => _isHiddenInTray;
     private IShellPage? ActiveShellPage => ContentFrame.Content as IShellPage;
@@ -124,6 +129,7 @@ public sealed partial class MainWindow : Window
     internal int BackStackCount => ContentFrame.BackStack.Count;
     internal bool HasFrameContent => ContentFrame.Content != null;
     internal bool IsDeepSleeping => _isDeepSleeping;
+    internal bool HasAnimatedSettingsIconForTest => NavSettings.Icon is AnimatedIcon;
 
     public MainWindow(DartController ctrl, Action onCloseToTrayRequested, string? initialTab = null)
     {
@@ -167,6 +173,15 @@ public sealed partial class MainWindow : Window
             UpdateEffectiveThemePalette();
             ApplyResponsiveShellMetrics(RootGrid.ActualWidth, RootGrid.ActualHeight);
             NotifyActivePageViewport();
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    var nodes = _ctrl.GetCachedDisplayNodes();
+                    _ = Dart.Core.Parsers.NodeRegionDetector.SummarizeRegions(nodes, _ctrl.Store.CurrentLanguage);
+                }
+                catch { }
+            });
             _ = TryShowWhatsNewIfPendingAsync();
         };
 
@@ -182,20 +197,14 @@ public sealed partial class MainWindow : Window
         EnsureThemeFlyout();
         ApplyConfiguredTheme();
 
-        _navMap = new Dictionary<string, NavigationViewItem>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["dashboard"] = NavDashboard,
-            ["nodes"] = NavNodes,
-            ["subs"] = NavSubs,
-            ["rules"] = NavRules,
-            ["conns"] = NavConns,
-            ["dns"] = NavDns,
-            ["logs"] = NavLogs,
-            ["tools"] = NavTools,
-            ["settings"] = NavSettings
-        };
+        _navItems =
+        [
+            NavDashboard, NavNodes, NavSubs, NavRules,
+            NavConns, NavDns, NavLogs, NavTools, NavSettings
+        ];
 
-        ApplyStaticLabels(_ctrl.Store.GetSettings().Language);
+        ApplyStaticLabels(_ctrl.Store.CurrentLanguage);
+        UiKit.AttachHoverSpringScale(PowerBtn, 1.06f);
 
         _ctrl.StateChanged += OnControllerStateChanged;
         _ctrl.TrafficUpdated += OnControllerTrafficUpdated;

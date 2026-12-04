@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Text.Json;
 using Dart.Core.Models;
@@ -92,7 +93,7 @@ public static class ClashYamlParser
 
     public static (Dictionary<string, List<string>> Hosts, ProfileDnsConfig? Dns) ParseHostsAndDns(string? yamlText)
     {
-        if (string.IsNullOrWhiteSpace(yamlText))
+        if (string.IsNullOrWhiteSpace(yamlText) || !HasTopLevelHostsOrDns(yamlText))
             return (new Dictionary<string, List<string>>(StringComparer.Ordinal), null);
 
         try
@@ -108,12 +109,34 @@ public static class ClashYamlParser
         }
     }
 
+    private static bool HasTopLevelHostsOrDns(string yamlText)
+    {
+        foreach (var rawLine in yamlText.AsSpan().EnumerateLines())
+        {
+            if (rawLine.IsEmpty || rawLine[0] is ' ' or '\t' or '#')
+                continue;
+            var line = rawLine[0] == '\uFEFF' ? rawLine[1..] : rawLine;
+            if (line.StartsWith("hosts:", StringComparison.Ordinal) ||
+                line.StartsWith("dns:", StringComparison.Ordinal) ||
+                line.StartsWith("'hosts':", StringComparison.Ordinal) ||
+                line.StartsWith("\"hosts\":", StringComparison.Ordinal) ||
+                line.StartsWith("'dns':", StringComparison.Ordinal) ||
+                line.StartsWith("\"dns\":", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static YamlStream LoadYamlStreamWithMerge(string yamlText)
     {
         using var reader = new StringReader(yamlText);
-        var mergingParser = new MergingParser(new Parser(reader));
+        IParser parser = new Parser(reader);
+        if (yamlText.Contains("<<", StringComparison.Ordinal))
+            parser = new MergingParser(parser);
         var stream = new YamlStream();
-        stream.Load(mergingParser);
+        stream.Load(parser);
         return stream;
     }
 
@@ -392,7 +415,7 @@ public static class ClashYamlParser
 
     private static JsonElement CreateStringJsonElement(string value)
     {
-        var buffer = new ArrayBufferWriter<byte>();
+        var buffer = RentThreadBuffer();
         using (var writer = new Utf8JsonWriter(buffer))
             writer.WriteStringValue(value);
         using var doc = JsonDocument.Parse(buffer.WrittenMemory);
@@ -536,41 +559,50 @@ public static class ClashYamlParser
         return dict;
     }
 
+    [ThreadStatic]
+    private static ArrayBufferWriter<byte>? t_jsonBuffer;
+
+    private static ArrayBufferWriter<byte> RentThreadBuffer()
+    {
+        var buf = t_jsonBuffer ??= new ArrayBufferWriter<byte>(1024);
+        buf.ResetWrittenCount();
+        return buf;
+    }
+
     public static Dictionary<string, JsonElement> YamlMappingToJsonDictionary(YamlMappingNode map, int depth)
     {
-        var dict = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        if (depth > 24) return dict;
+        var dict = new Dictionary<string, JsonElement>(map.Children.Count, StringComparer.Ordinal);
+        if (depth > 24 || map.Children.Count == 0) return dict;
 
-        foreach (var kv in map.Children)
+        var buffer = RentThreadBuffer();
+        using (var writer = new Utf8JsonWriter(buffer))
         {
-            if (kv.Key is not YamlScalarNode keyNode || string.IsNullOrEmpty(keyNode.Value))
-                continue;
-            var key = keyNode.Value;
-            if (key is "__proto__" or "prototype" or "constructor")
-                continue;
-            dict[key] = YamlNodeToJsonElement(kv.Value, depth + 1, key);
+            writer.WriteStartObject();
+            foreach (var kv in map.Children)
+            {
+                if (kv.Key is not YamlScalarNode keyNode || string.IsNullOrEmpty(keyNode.Value))
+                    continue;
+                var key = keyNode.Value;
+                if (key is "__proto__" or "prototype" or "constructor")
+                    continue;
+                writer.WritePropertyName(key);
+                WriteYamlToJson(writer, kv.Value, depth + 1, key);
+            }
+            writer.WriteEndObject();
         }
+        using var doc = JsonDocument.Parse(buffer.WrittenMemory);
+        foreach (var prop in doc.RootElement.EnumerateObject())
+            dict[prop.Name] = prop.Value.Clone();
         return dict;
     }
 
-    public static JsonElement YamlNodeToJsonElement(YamlNode node, int depth, string? propertyName = null)
-    {
-        var buffer = new ArrayBufferWriter<byte>(256);
-        using (var writer = new Utf8JsonWriter(buffer))
-        {
-            WriteYamlToJson(writer, node, depth, propertyName);
-        }
-        using var doc = JsonDocument.Parse(buffer.WrittenMemory);
-        return doc.RootElement.Clone();
-    }
-
-    private static readonly HashSet<string> AlwaysStringYamlKeys = new(StringComparer.OrdinalIgnoreCase)
-    {
+    private static readonly FrozenSet<string> AlwaysStringYamlKeys = FrozenSet.ToFrozenSet(
+    [
         "name", "server", "password", "uuid", "short-id", "public-key",
         "username", "auth", "auth-str", "obfs-password", "sni", "servername",
         "cipher", "path", "host", "grpc-service-name", "flow", "token",
-        "private-key", "public-key", "pre-shared-key", "fingerprint", "client-fingerprint"
-    };
+        "private-key", "pre-shared-key", "fingerprint", "client-fingerprint"
+    ], StringComparer.OrdinalIgnoreCase);
 
     private static void WriteYamlToJson(Utf8JsonWriter writer, YamlNode node, int depth, string? propertyName = null)
     {

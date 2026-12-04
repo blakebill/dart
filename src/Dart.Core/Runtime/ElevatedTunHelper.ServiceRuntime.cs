@@ -142,7 +142,7 @@ public static partial class ElevatedTunHelperServer
     private static async Task RunServicePipeLoopAsync(string ownerSid, CancellationToken serviceStopToken, Action? onInitialPipeBound = null)
     {
         var pipeName = BuildServicePipeName(ownerSid);
-        var jobHandle = CreateKillOnCloseJobObject();
+        var jobHandle = Win32Native.CreateKillOnCloseJobObject();
         var procGate = new Lock();
         Process? activeCore = null;
         var servedAnyClient = false;
@@ -292,7 +292,7 @@ public static partial class ElevatedTunHelperServer
 
     private static async Task<int> RunStandaloneAsync(int parentPid, string pipeName, string expectedToken, string userSidStr)
     {
-        var jobHandle = CreateKillOnCloseJobObject();
+        var jobHandle = Win32Native.CreateKillOnCloseJobObject();
         var procGate = new Lock();
         Process? activeCore = null;
         using var shutdownCts = new CancellationTokenSource();
@@ -684,39 +684,9 @@ public static partial class ElevatedTunHelperServer
                         jsonBytes = [];
                         req = null;
 
-                        var psi = new ProcessStartInfo
-                        {
-                            FileName = effectiveBinPath,
-                            WorkingDirectory = execWorkDir,
-                            CreateNoWindow = true,
-                            UseShellExecute = false,
-                            RedirectStandardOutput = true,
-                            RedirectStandardError = true,
-                            StandardOutputEncoding = Encoding.UTF8,
-                            StandardErrorEncoding = Encoding.UTF8
-                        };
                         var isFletch = string.Equals(Path.GetFileName(effectiveBinPath), AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase);
-                        if (isFletch)
-                        {
-                            psi.RedirectStandardInput = true;
-                            psi.ArgumentList.Add("--config");
-                            psi.ArgumentList.Add(execConfigPath);
-                            psi.ArgumentList.Add("--workdir");
-                            psi.ArgumentList.Add(execWorkDir);
-                            psi.ArgumentList.Add("--log-format");
-                            psi.ArgumentList.Add("json");
-                            psi.ArgumentList.Add("--graceful-stdin");
-                        }
-                        else
-                        {
-                            psi.ArgumentList.Add("-f");
-                            psi.ArgumentList.Add(execConfigPath);
-                            psi.ArgumentList.Add("-d");
-                            psi.ArgumentList.Add(execWorkDir);
-                        }
-
                         // Strictly scope SAFE_PATHS to the core's isolated workdir (never client-controlled RuntimeDirectory)
-                        psi.Environment["SAFE_PATHS"] = execWorkDir;
+                        var psi = CoreManager.CreateCoreProcessStartInfo(effectiveBinPath, execConfigPath, execWorkDir, execWorkDir, isFletch);
 
                         var startedSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                         var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
@@ -893,36 +863,6 @@ public static partial class ElevatedTunHelperServer
         finally
         {
             try { proc.Dispose(); } catch { }
-        }
-    }
-
-    private static nint CreateKillOnCloseJobObject()
-    {
-        try
-        {
-            var job = Win32Native.CreateJobObjectW(0, null);
-            if (job == 0) return 0;
-            var info = new Win32Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-            {
-                BasicLimitInformation = new Win32Native.JOBOBJECT_BASIC_LIMIT_INFORMATION
-                {
-                    LimitFlags = Win32Native.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                }
-            };
-            if (!Win32Native.SetInformationJobObject(
-                    job,
-                    Win32Native.JobObjectExtendedLimitInformation,
-                    ref info,
-                    (uint)Unsafe.SizeOf<Win32Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()))
-            {
-                Win32Native.CloseHandle(job);
-                return 0;
-            }
-            return job;
-        }
-        catch
-        {
-            return 0;
         }
     }
 }

@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Localization;
@@ -519,7 +522,7 @@ public sealed class UiLogicAndRegressionTests
     {
         // 1. Current app version release notes exist with complete bilingual zh & en content
         var curVer = AppConstants.AppVersion;
-        Assert.Equal("2.3.0", curVer);
+        Assert.Equal("2.3.3", curVer);
         Assert.True(ReleaseNotesCatalog.TryGetForVersion(curVer, out var entry));
         Assert.NotNull(entry);
         Assert.False(string.IsNullOrWhiteSpace(entry!.TitleZh));
@@ -535,10 +538,32 @@ public sealed class UiLogicAndRegressionTests
             Assert.Equal(sec.ItemsZh.Count, sec.ItemsEn.Count);
         }
 
+        // 1b. Recent releases list exposes v2.3.2 -> v2.3.1 -> v2.3.0 (same major series) without legacy 1.x entries
+        var recent = ReleaseNotesCatalog.GetRecentEntries(curVer);
+        Assert.Equal(["2.3.2", "2.3.1", "2.3.0"], recent.Select(r => r.Version).ToList());
+        foreach (var recentEntry in recent)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(recentEntry.TitleZh));
+            Assert.False(string.IsNullOrWhiteSpace(recentEntry.TitleEn));
+            Assert.False(string.IsNullOrWhiteSpace(recentEntry.SubtitleZh));
+            Assert.False(string.IsNullOrWhiteSpace(recentEntry.SubtitleEn));
+            Assert.NotEmpty(recentEntry.Sections);
+            foreach (var sec in recentEntry.Sections)
+            {
+                Assert.False(string.IsNullOrWhiteSpace(sec.HeadingZh));
+                Assert.False(string.IsNullOrWhiteSpace(sec.HeadingEn));
+                Assert.NotEmpty(sec.ItemsZh);
+                Assert.Equal(sec.ItemsZh.Count, sec.ItemsEn.Count);
+            }
+        }
+        Assert.Empty(ReleaseNotesCatalog.GetRecentEntries("1.1.0"));
+
         // 2. Pure decision matrix
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "1.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
+        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
+        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.2", hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: true));
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: true));
@@ -1005,5 +1030,224 @@ public sealed class UiLogicAndRegressionTests
         Assert.Equal([5L], records.Where(r => DnsRecordItem.MatchesFilter(r, "taobao", "cache", "")).Select(r => r.Id).ToList());
         Assert.Equal([6L], records.Where(r => DnsRecordItem.MatchesFilter(r, "", "hosts", "")).Select(r => r.Id).ToList());
         Assert.Equal([7L], records.Where(r => DnsRecordItem.MatchesFilter(r, "", "error", "")).Select(r => r.Id).ToList());
+    }
+
+    [Fact]
+    public async Task SilentCoreUpdateCheck_DetectsNewerVersionAndClearsOnceUpdated()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-core-upd-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        var serverTask = Task.Run(async () =>
+        {
+            const string payload = """{"tag_name":"v0.14.0","html_url":"https://github.com/blakebill/fletch/releases/tag/v0.14.0"}""";
+            var bodyBytes = Encoding.UTF8.GetBytes(payload);
+            var headerBytes = Encoding.ASCII.GetBytes(
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/json\r\n" +
+                $"Content-Length: {bodyBytes.Length}\r\n" +
+                "Connection: close\r\n\r\n");
+
+            for (var handled = 0; handled < 2; handled++)
+            {
+                using var client = await listener.AcceptTcpClientAsync(cts.Token);
+                using var stream = client.GetStream();
+                var reqBuf = new byte[4096];
+                var totalRead = 0;
+                while (totalRead < reqBuf.Length)
+                {
+                    var n = await stream.ReadAsync(reqBuf.AsMemory(totalRead), cts.Token);
+                    if (n == 0) break;
+                    totalRead += n;
+                    if (Encoding.ASCII.GetString(reqBuf, 0, totalRead).Contains("\r\n\r\n", StringComparison.Ordinal))
+                        break;
+                }
+                await stream.WriteAsync(headerBytes, cts.Token);
+                await stream.WriteAsync(bodyBytes, cts.Token);
+                await stream.FlushAsync(cts.Token);
+                client.Client.Shutdown(SocketShutdown.Send);
+                while (await stream.ReadAsync(reqBuf, cts.Token) > 0) { }
+            }
+        }, cts.Token);
+
+        try
+        {
+            using var ctrl = new DartController(tempRoot);
+            var url = $"http://127.0.0.1:{port}/releases/latest";
+
+            var newer = await ctrl.Updates.CheckCoreVersionUpdateAsync(
+                AppConstants.CoreTypeFletch, "custom", "0.13.0", 0, cts.Token, overrideReleaseApiUrl: url);
+            Assert.True(newer.HasUpdate);
+            Assert.Equal("0.14.0", newer.LatestVersion);
+
+            var upToDate = await ctrl.Updates.CheckCoreVersionUpdateAsync(
+                AppConstants.CoreTypeFletch, "custom", "0.14.0", 0, cts.Token, overrideReleaseApiUrl: url);
+            Assert.False(upToDate.HasUpdate);
+
+            // Empty current version should never report an update
+            var noVer = await ctrl.Updates.CheckCoreVersionUpdateAsync(
+                AppConstants.CoreTypeFletch, "custom", null, 0, cts.Token, overrideReleaseApiUrl: url);
+            Assert.False(noVer.HasUpdate);
+
+            // Controller badge state reflects newer version, auto-clears once current version catches up or core switches
+            var stateEvents = 0;
+            ctrl.StateChanged += () => stateEvents++;
+            ctrl.RecordDetectedCoreUpdate(AppConstants.CoreTypeFletch, newer.LatestVersion, "0.13.0");
+            Assert.Equal(1, stateEvents);
+            Assert.Equal("0.14.0", ctrl.GetAvailableCoreUpdateVersion(AppConstants.CoreTypeFletch, "0.13.0"));
+            Assert.Null(ctrl.GetAvailableCoreUpdateVersion(AppConstants.CoreTypeFletch, "0.14.0"));
+            Assert.Null(ctrl.GetAvailableCoreUpdateVersion(AppConstants.CoreTypeMihomo, "0.13.0"));
+
+            await serverTask;
+        }
+        finally
+        {
+            try { listener.Stop(); } catch { }
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task CustomNodes_CrudBatchImportMergeBackupAndConfigBuild()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-custom-nodes-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            // 1. Batch parser handles socks5://, http(s)://, host:port:user:pass shorthand, and ss://
+            const string batch = """
+                socks5://user1:pass1@1.2.3.4:1080#US-Home-Socks
+                https://user2:pass2@5.6.7.8:8443#JP-Res-Https
+                9.9.9.9:10800:alice:sec:ret
+                ss://YWVzLTI1Ni1nY206bXlwYXNz@10.20.30.40:8388#My-SS
+                """;
+            var parsed = ShareLinkParser.ParseCustomNodeBatchInput(batch, "socks5");
+            Assert.Equal(4, parsed.Count);
+            Assert.Equal("socks5", parsed[0].Type);
+            Assert.Equal("US-Home-Socks", parsed[0].Name);
+            Assert.Equal("user1", parsed[0].Username);
+            Assert.Equal("pass1", parsed[0].Password);
+
+            Assert.Equal("http", parsed[1].Type);
+            Assert.True(parsed[1].Tls);
+            Assert.Equal("JP-Res-Https", parsed[1].Name);
+
+            Assert.Equal("socks5", parsed[2].Type);
+            Assert.Equal("9.9.9.9", parsed[2].Server);
+            Assert.Equal(10800, parsed[2].Port);
+            Assert.Equal("alice", parsed[2].Username);
+            Assert.Equal("sec:ret", parsed[2].Password);
+
+            Assert.Equal("ss", parsed[3].Type);
+            Assert.Equal("My-SS", parsed[3].Name);
+
+            using var ctrl = new DartController(tempRoot);
+            var imported = await ctrl.ImportCustomNodesAsync(batch, "socks5");
+            Assert.Equal(4, imported.Count);
+
+            // 2. Standalone custom-node-only mode builds valid config with zero subscriptions
+            var (standaloneProfile, standaloneBuilt) = await ctrl.BuildCurrentConfigInternalAsync();
+            Assert.Equal(DartController.CustomOnlyProfileId, standaloneProfile.Id);
+            Assert.Equal(4, standaloneBuilt.GeneratedNodes);
+            Assert.Contains("type: socks5", standaloneBuilt.Yaml);
+            Assert.Contains("type: http", standaloneBuilt.Yaml);
+            Assert.Contains("US-Home-Socks", standaloneBuilt.Yaml);
+            Assert.Contains("JP-Res-Https", standaloneBuilt.Yaml);
+
+            // 3. Adding a subscription merges custom nodes at the top without losing them on subscription save/update
+            var subYaml = """
+                proxies:
+                  - name: US-Home-Socks
+                    type: trojan
+                    server: sub1.example.com
+                    port: 443
+                    password: subpw
+                  - name: Sub-HK-01
+                    type: trojan
+                    server: sub2.example.com
+                    port: 443
+                    password: subpw
+                proxy-groups:
+                  - name: AI
+                    type: select
+                    proxies:
+                      - Sub-HK-01
+                rules:
+                  - DOMAIN-SUFFIX,openai.com,AI
+                  - MATCH,DIRECT
+                """;
+            var savedSub = await ctrl.AddSubscriptionAsync("Airport", subYaml);
+            Assert.Equal(2, savedSub.NodeCount);
+
+            var displayNodes = await ctrl.GetAllDisplayNodesAsync();
+            Assert.Equal(6, displayNodes.Count);
+            // Custom node keeps its exact name and CustomNodeId; colliding subscription node is cleanly suffixed
+            Assert.Equal("US-Home-Socks", displayNodes[0].Name);
+            Assert.False(string.IsNullOrEmpty(displayNodes[0].CustomNodeId));
+            Assert.Contains(displayNodes, n => n.Name == "US-Home-Socks 2" && string.IsNullOrEmpty(n.CustomNodeId));
+
+            // Select policy groups expose custom nodes automatically
+            var groups = await ctrl.GetPolicyGroupsViewAsync();
+            var aiGroup = Assert.Single(groups, g => g.Name == "AI");
+            Assert.Contains("US-Home-Socks", aiGroup.Choices);
+            Assert.Contains("JP-Res-Https", aiGroup.Choices);
+
+            // Empty custom node name must be rejected (no auto-generation)
+            Assert.Throws<ArgumentException>(() => AppStore.ValidateAndNormalizeCustomNode(new CustomNodeRecord
+            {
+                Node = new ProxyNode { Name = "   ", Type = "socks5", Server = "1.2.3.4", Port = 1080 }
+            }));
+
+            // Dashboard available-nodes summary reflects actual session reachability (not Smart region data)
+            var stoppedSummary = ctrl.GetAvailableNodesSummary(displayNodes, running: false);
+            Assert.False(stoppedSummary.Ready);
+            Assert.Equal(6, stoppedSummary.Total);
+
+            // Partial probe (only 2 of 6 probed) stays not-ready so Smart-subset counts never flash
+            ctrl.Api.RecordSessionDelayForTest(displayNodes[0].Name, 45);
+            ctrl.Api.RecordSessionDelayForTest(displayNodes[1].Name, null);
+            var partialSummary = ctrl.GetAvailableNodesSummary(displayNodes, running: true);
+            Assert.False(partialSummary.Ready);
+
+            // Once all routable nodes have been probed, reachable count matches every reachable node regardless of Smart
+            ctrl.Api.RecordSessionDelayForTest(displayNodes[2].Name, 80);
+            ctrl.Api.RecordSessionDelayForTest(displayNodes[3].Name, 120);
+            ctrl.Api.RecordSessionDelayForTest(displayNodes[4].Name, null);
+            ctrl.Api.RecordSessionDelayForTest(displayNodes[5].Name, 60);
+            var fullSummary = ctrl.GetAvailableNodesSummary(displayNodes, running: true);
+            Assert.True(fullSummary.Ready);
+            Assert.Equal(4, fullSummary.Reachable);
+            Assert.Equal(6, fullSummary.Total);
+
+            // Edit a custom node and verify rename + persistence
+            var toEdit = ctrl.Store.GetCustomNode(imported[0].Id)!;
+            toEdit.Node.Name = "US-Home-Edited";
+            toEdit.Node.Port = 2080;
+            var edited = await ctrl.SaveCustomNodeAsync(toEdit);
+            Assert.Equal("US-Home-Edited", edited.Node.Name);
+            Assert.Equal(2080, edited.Node.Port);
+
+            // 4. Backup & restore round-trips CustomNodes cleanly
+            var backupPath = Path.Combine(tempRoot, "backup.json");
+            ctrl.Backups.ExportBackup(backupPath);
+            var summary = ctrl.Backups.SelectBackupFile(backupPath);
+            Assert.Equal(4, summary.CustomNodes);
+
+            await ctrl.RemoveCustomNodeAsync(imported[0].Id);
+            Assert.Equal(3, ctrl.Store.ListCustomNodes().Count);
+
+            ctrl.Backups.RestoreSelectedBackup(summary.Token);
+            var restoredCustom = ctrl.Store.ListCustomNodes();
+            Assert.Equal(4, restoredCustom.Count);
+            Assert.Contains(restoredCustom, c => c.Node.Name == "US-Home-Edited" && c.Node.Port == 2080);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
     }
 }

@@ -195,14 +195,6 @@ public sealed class OperationCoordinator : IDisposable
     /// superseding work (e.g. when stopping/shutting down or committing a core/geodata update) and can
     /// opt out of shutdown cancellation for teardown operations.
     /// </summary>
-    public Task<T> RunExclusiveAsync<T>(
-        string lane,
-        Func<CancellationToken, Task<T>> work,
-        bool cancelInFlight = false,
-        bool linkShutdown = true,
-        CancellationToken ct = default) =>
-        RunCoreAsync(lane, work, cancelInFlight, linkShutdown, ct);
-
     public Task RunExclusiveAsync(
         string lane,
         Func<CancellationToken, Task> work,

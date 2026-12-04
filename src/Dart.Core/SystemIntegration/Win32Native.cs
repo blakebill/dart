@@ -90,7 +90,8 @@ public static partial class Win32Native
     public const int SM_CXSMICON = 49;
     public const int SM_CYSMICON = 50;
     public const uint LR_LOADFROMFILE = 0x00000010;
-    public const uint LR_DEFAULTSIZE = 0x00000040;
+    public const uint TH32CS_SNAPPROCESS = 0x00000002;
+    public static readonly nint INVALID_HANDLE_VALUE = new(-1);
 
     public const int SW_HIDE = 0;
     public const int SW_SHOWNORMAL = 1;
@@ -524,6 +525,177 @@ public static partial class Win32Native
         catch
         {
             return false;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct PROCESSENTRY32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public nuint th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        public fixed char szExeFile[260];
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial nint CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "Process32FirstW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool Process32FirstW(nint hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "Process32NextW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool Process32NextW(nint hSnapshot, ref PROCESSENTRY32W lppe);
+
+    public static nint CreateKillOnCloseJobObject()
+    {
+        try
+        {
+            var job = CreateJobObjectW(0, null);
+            if (job == 0) return 0;
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            {
+                BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
+                {
+                    LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                }
+            };
+            var size = (uint)Unsafe.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+            if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref info, size))
+            {
+                CloseHandle(job);
+                return 0;
+            }
+            return job;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    public static Dictionary<int, int> QueryTcpListenersByPort()
+    {
+        var map = new Dictionary<int, int>();
+        QueryTcpListenersFamily(AF_INET, map);
+        QueryTcpListenersFamily(AF_INET6, map);
+        return map;
+    }
+
+    public static unsafe bool AreLoopbackTcpPortsListening(int port1, int port2)
+    {
+        var found1 = port1 <= 0;
+        var found2 = port2 <= 0;
+        if (found1 && found2) return true;
+
+        foreach (var af in (ReadOnlySpan<int>)[AF_INET, AF_INET6])
+        {
+            var size = 0;
+            var res = GetExtendedTcpTable(0, ref size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0);
+            if ((res != ERROR_INSUFFICIENT_BUFFER && res != 0) || size <= 0) continue;
+
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var buf = Marshal.AllocHGlobal(size);
+                try
+                {
+                    res = GetExtendedTcpTable(buf, ref size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0);
+                    if (res == ERROR_INSUFFICIENT_BUFFER) continue;
+                    if (res != 0) break;
+
+                    var numEntries = Marshal.ReadInt32(buf);
+                    var ptr = buf + 4;
+                    if (af == AF_INET)
+                    {
+                        var rowSize = Unsafe.SizeOf<MIB_TCPROW_OWNER_PID>();
+                        for (var i = 0; i < numEntries; i++)
+                        {
+                            var row = Unsafe.ReadUnaligned<MIB_TCPROW_OWNER_PID>((void*)(ptr + i * rowSize));
+                            if (row.dwState != MIB_TCP_STATE_LISTEN) continue;
+                            var port = ((int)(row.dwLocalPort & 0xFF) << 8) | (int)((row.dwLocalPort >> 8) & 0xFF);
+                            if (port == port1) found1 = true;
+                            if (port == port2) found2 = true;
+                            if (found1 && found2) return true;
+                        }
+                    }
+                    else
+                    {
+                        var rowSize = Unsafe.SizeOf<MIB_TCP6ROW_OWNER_PID>();
+                        for (var i = 0; i < numEntries; i++)
+                        {
+                            var row = Unsafe.ReadUnaligned<MIB_TCP6ROW_OWNER_PID>((void*)(ptr + i * rowSize));
+                            if (row.dwState != MIB_TCP_STATE_LISTEN) continue;
+                            var port = ((int)(row.dwLocalPort & 0xFF) << 8) | (int)((row.dwLocalPort >> 8) & 0xFF);
+                            if (port == port1) found1 = true;
+                            if (port == port2) found2 = true;
+                            if (found1 && found2) return true;
+                        }
+                    }
+                    break;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+        }
+        return found1 && found2;
+    }
+
+    private static unsafe void QueryTcpListenersFamily(int af, Dictionary<int, int> map)
+    {
+        var size = 0;
+        var res = GetExtendedTcpTable(0, ref size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if ((res != ERROR_INSUFFICIENT_BUFFER && res != 0) || size <= 0) return;
+
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var buf = Marshal.AllocHGlobal(size);
+            try
+            {
+                res = GetExtendedTcpTable(buf, ref size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0);
+                if (res == ERROR_INSUFFICIENT_BUFFER) continue;
+                if (res != 0) return;
+
+                var numEntries = Marshal.ReadInt32(buf);
+                var ptr = buf + 4;
+                if (af == AF_INET)
+                {
+                    var rowSize = Unsafe.SizeOf<MIB_TCPROW_OWNER_PID>();
+                    for (var i = 0; i < numEntries; i++)
+                    {
+                        var row = Unsafe.ReadUnaligned<MIB_TCPROW_OWNER_PID>((void*)(ptr + i * rowSize));
+                        if (row.dwState != MIB_TCP_STATE_LISTEN) continue;
+                        var port = ((int)(row.dwLocalPort & 0xFF) << 8) | (int)((row.dwLocalPort >> 8) & 0xFF);
+                        var isLoopbackOrAny = row.dwLocalAddr == 0 || row.dwLocalAddr == 0x0100007F;
+                        if (isLoopbackOrAny) map[port] = (int)row.dwOwningPid;
+                        else map.TryAdd(port, (int)row.dwOwningPid);
+                    }
+                }
+                else
+                {
+                    var rowSize = Unsafe.SizeOf<MIB_TCP6ROW_OWNER_PID>();
+                    for (var i = 0; i < numEntries; i++)
+                    {
+                        var row = Unsafe.ReadUnaligned<MIB_TCP6ROW_OWNER_PID>((void*)(ptr + i * rowSize));
+                        if (row.dwState != MIB_TCP_STATE_LISTEN) continue;
+                        var port = ((int)(row.dwLocalPort & 0xFF) << 8) | (int)((row.dwLocalPort >> 8) & 0xFF);
+                        map.TryAdd(port, (int)row.dwOwningPid);
+                    }
+                }
+                return;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
         }
     }
 

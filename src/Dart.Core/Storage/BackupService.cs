@@ -60,7 +60,8 @@ public sealed class BackupService
             AppVersion = doc.AppVersion,
             CreatedAt = doc.CreatedAt,
             Configs = doc.Data.Subscriptions.Count,
-            Nodes = doc.Data.Subscriptions.Sum(s => s.Nodes.Count),
+            Nodes = doc.Data.Subscriptions.Sum(s => s.Nodes.Count) + (doc.Data.CustomNodes?.Count ?? 0),
+            CustomNodes = doc.Data.CustomNodes?.Count ?? 0,
             Providers = doc.Data.Subscriptions.Sum(s => s.ClashProxyProviders.Count),
             RemoteRules = doc.Data.CustomRuleSets.Count,
             LocalRules = doc.Data.LocalRules.Count,
@@ -178,6 +179,15 @@ public sealed class BackupService
 
         foreach (var lr in data.LocalRules)
             LocalRulesEngine.ValidateAndNormalize(lr);
+
+        data.CustomNodes ??= [];
+        if (data.CustomNodes.Any(static c => c == null))
+            throw new InvalidDataException("Backup contains null custom node entries.");
+        if (data.CustomNodes.Count > 2000)
+            throw new InvalidDataException("Backup exceeds maximum custom node count (2000).");
+        EnsureUniqueIds(data.CustomNodes.Select(c => c.Id), "custom node");
+        foreach (var cn in data.CustomNodes)
+            AppStore.ValidateAndNormalizeCustomNode(cn);
 
         data.Settings ??= new AppSettings();
         data.Settings.CoreType = AppConstants.NormalizeCoreType(data.Settings.CoreType);

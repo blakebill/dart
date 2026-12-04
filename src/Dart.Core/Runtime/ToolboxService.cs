@@ -36,9 +36,6 @@ public sealed partial class ToolboxService
     private readonly ClashApiClient _api;
     private readonly Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> _buildCurrentConfig;
 
-    [GeneratedRegex(@"line\s+(\d+)(?:,\s*column\s+(\d+))?", RegexOptions.IgnoreCase)]
-    private static partial Regex YamlLineRegex();
-
     [GeneratedRegex(@"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", RegexOptions.IgnoreCase)]
     private static partial Regex UuidRegex();
 
@@ -141,11 +138,14 @@ public sealed partial class ToolboxService
         var chain = new List<string> { matched.Target };
         if (_core.IsRunning)
         {
+            var allProxies = await _api.GetAllProxyStatesAsync(ct).ConfigureAwait(false);
             var cur = matched.Target;
             for (var hop = 0; hop < 8; hop++)
             {
                 if (cur is "DIRECT" or "REJECT") break;
-                var grp = await _api.GetProxyGroupAsync(cur, ct).ConfigureAwait(false);
+                ClashProxyState? grp = null;
+                if (allProxies != null) allProxies.TryGetValue(cur, out grp);
+                else grp = await _api.GetProxyGroupAsync(cur, ct).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(grp?.Now) || grp.Now == cur) break;
                 chain.Add(grp.Now);
                 cur = grp.Now;
@@ -164,36 +164,29 @@ public sealed partial class ToolboxService
             Input = rawTarget.Trim(),
             Host = host,
             Port = port,
-            IpVersion = ipVer,
             Addresses = addresses,
             DnsError = dnsError,
             Source = live ? "live" : "generated",
             MatchedType = matched.Type,
             MatchedPayload = matched.Payload,
-            Policy = matched.Target,
             Chain = chain,
             FinalOutbound = finalOutbound,
             DnsResolver = dnsResolver,
             DnsDetour = dnsDetour,
             DnsSkipped = dnsSkipped,
-            Confidence = unresolved.Count == 0 && dnsError == null ? "exact" : "estimated",
-            UnresolvedRules = unresolved
+            Confidence = unresolved.Count == 0 && dnsError == null ? "exact" : "estimated"
         };
     }
 
     private async Task<List<(string Type, string Payload, string Target)>> BuildGeneratedRuleTuplesAsync()
     {
         var (_, built) = await _buildCurrentConfig().ConfigureAwait(false);
-        var parsed = ClashYamlParser.Parse(built.Yaml);
-        var tuples = new List<(string, string, string)>();
-        foreach (var line in parsed.Rules)
+        var tuples = new List<(string, string, string)>(built.Rules.Count);
+        foreach (var line in built.Rules)
         {
             if (!CoreConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var target, out _))
                 continue;
-            if (type == "MATCH")
-                tuples.Add(("MATCH", "", target));
-            else
-                tuples.Add((type, payload, target));
+            tuples.Add(type == "MATCH" ? ("MATCH", "", target) : (type, payload, target));
         }
         return tuples;
     }
@@ -321,12 +314,13 @@ public sealed partial class ToolboxService
         var settings = _store.GetSettings();
         var running = _core.IsRunning;
         var corePid = _core.ProcessId;
-        var listeners = QueryTcpListenersByPort();
+        var listeners = Win32Native.QueryTcpListenersByPort();
 
         var tasks = ports.Select(async port =>
         {
             var sw = Stopwatch.StartNew();
-            var listening = await CoreManager.IsPortOpenAsync(port, 1500).ConfigureAwait(false);
+            var hasListener = listeners.TryGetValue(port, out var pid);
+            var listening = hasListener && await CoreManager.IsPortOpenAsync(port, 500).ConfigureAwait(false);
             sw.Stop();
 
             var role = port == settings.MixedPort ? "mixed"
@@ -336,7 +330,7 @@ public sealed partial class ToolboxService
 
             int? ownerPid = null;
             string? ownerName = null;
-            if (listeners.TryGetValue(port, out var pid))
+            if (hasListener)
             {
                 ownerPid = pid;
                 try
@@ -358,9 +352,6 @@ public sealed partial class ToolboxService
                 Port = port,
                 Role = role,
                 Listening = listening,
-                Expected = expected,
-                Ours = ours,
-                Conflict = conflict,
                 OwnerPid = ownerPid,
                 OwnerName = ownerName,
                 DurationMs = sw.ElapsedMilliseconds,
@@ -386,69 +377,6 @@ public sealed partial class ToolboxService
         return list;
     }
 
-    private static Dictionary<int, int> QueryTcpListenersByPort()
-    {
-        var map = new Dictionary<int, int>();
-        QueryTcpListenersFamily(Win32Native.AF_INET, map);
-        QueryTcpListenersFamily(Win32Native.AF_INET6, map);
-        return map;
-    }
-
-    private static unsafe void QueryTcpListenersFamily(int af, Dictionary<int, int> map)
-    {
-        var size = 0;
-        var res = Win32Native.GetExtendedTcpTable(0, ref size, false, af, Win32Native.TCP_TABLE_OWNER_PID_LISTENER, 0);
-        if (res != Win32Native.ERROR_INSUFFICIENT_BUFFER && res != 0) return;
-        if (size <= 0) return;
-
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            var buf = Marshal.AllocHGlobal(size);
-            try
-            {
-                res = Win32Native.GetExtendedTcpTable(buf, ref size, false, af, Win32Native.TCP_TABLE_OWNER_PID_LISTENER, 0);
-                if (res == Win32Native.ERROR_INSUFFICIENT_BUFFER)
-                    continue;
-                if (res != 0)
-                    return;
-
-                var numEntries = Marshal.ReadInt32(buf);
-                var ptr = buf + 4;
-                if (af == Win32Native.AF_INET)
-                {
-                    var rowSize = System.Runtime.CompilerServices.Unsafe.SizeOf<Win32Native.MIB_TCPROW_OWNER_PID>();
-                    for (var i = 0; i < numEntries; i++)
-                    {
-                        Win32Native.MIB_TCPROW_OWNER_PID row;
-                        unsafe { row = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<Win32Native.MIB_TCPROW_OWNER_PID>((void*)(ptr + i * rowSize)); }
-                        if (row.dwState != Win32Native.MIB_TCP_STATE_LISTEN) continue;
-                        var port = ((int)(row.dwLocalPort & 0xFF) << 8) | (int)((row.dwLocalPort >> 8) & 0xFF);
-                        var isLoopbackOrAny = row.dwLocalAddr == 0 || row.dwLocalAddr == 0x0100007F;
-                        if (isLoopbackOrAny) map[port] = (int)row.dwOwningPid;
-                        else map.TryAdd(port, (int)row.dwOwningPid);
-                    }
-                }
-                else
-                {
-                    var rowSize = System.Runtime.CompilerServices.Unsafe.SizeOf<Win32Native.MIB_TCP6ROW_OWNER_PID>();
-                    for (var i = 0; i < numEntries; i++)
-                    {
-                        Win32Native.MIB_TCP6ROW_OWNER_PID row;
-                        unsafe { row = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<Win32Native.MIB_TCP6ROW_OWNER_PID>((void*)(ptr + i * rowSize)); }
-                        if (row.dwState != Win32Native.MIB_TCP_STATE_LISTEN) continue;
-                        var port = ((int)(row.dwLocalPort & 0xFF) << 8) | (int)((row.dwLocalPort >> 8) & 0xFF);
-                        map.TryAdd(port, (int)row.dwOwningPid);
-                    }
-                }
-                return;
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(buf);
-            }
-        }
-    }
-
     // --- Tool 3: DNS Comparison & Poisoning Detector ---
 
     public async Task<DnsCompareResult> CompareDnsAsync(string rawHost, CancellationToken ct = default)
@@ -467,14 +395,13 @@ public sealed partial class ToolboxService
         await Task.WhenAll(sysTask, localTask, remoteTask).ConfigureAwait(false);
         var results = new List<DnsProbeItem> { sysTask.Result, localTask.Result, remoteTask.Result };
 
-        var (status, code, values) = AssessDnsAnomalies(results);
+        var (status, code, _) = AssessDnsAnomalies(results);
         return new DnsCompareResult
         {
             Host = host,
             Results = results,
             AssessmentStatus = status,
-            AssessmentResult = code,
-            AssessmentValues = values
+            AssessmentResult = code
         };
     }
 
@@ -896,81 +823,64 @@ public sealed partial class ToolboxService
         var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
         var coreDisplay = AppConstants.CoreDisplayName(activeCore);
         var isFletch = activeCore == AppConstants.CoreTypeFletch;
-        var checks = new List<NetworkDiagCheck>();
-
         var bin = _core.ResolveBinaryPath();
-        checks.Add(new NetworkDiagCheck
-        {
-            Id = "coreInstalled",
-            Status = bin != null ? "pass" : "fail",
-            Detail = bin != null ? $"{coreDisplay} ({bin})" : $"{coreDisplay} binary missing"
-        });
-
         var running = _core.IsRunning;
-        checks.Add(new NetworkDiagCheck
-        {
-            Id = "coreRunning",
-            Status = running ? "pass" : "warn",
-            Detail = running ? $"{coreDisplay} PID {_core.ProcessId}" : $"{coreDisplay} stopped"
-        });
 
-        var sw = Stopwatch.StartNew();
-        var mixedOpen = await CoreManager.IsPortOpenAsync(settings.MixedPort, 800).ConfigureAwait(false);
-        checks.Add(new NetworkDiagCheck
+        // Run all independent network/port/API probes concurrently while keeping deterministic result order.
+        static async Task<(bool Open, long Ms)> ProbePortAsync(int port)
         {
-            Id = "mixedPort",
-            Status = running ? (mixedOpen ? "pass" : "fail") : (mixedOpen ? "warn" : "skip"),
-            Detail = $"127.0.0.1:{settings.MixedPort} ({(mixedOpen ? "open" : "closed")})",
-            DurationMs = sw.ElapsedMilliseconds
-        });
+            var sw = Stopwatch.StartNew();
+            var open = await CoreManager.IsPortOpenAsync(port, 800).ConfigureAwait(false);
+            return (open, sw.ElapsedMilliseconds);
+        }
 
-        sw.Restart();
-        var apiOpen = await CoreManager.IsPortOpenAsync(settings.ClashApiPort, 800).ConfigureAwait(false);
-        checks.Add(new NetworkDiagCheck
-        {
-            Id = "apiPort",
-            Status = running ? (apiOpen ? "pass" : "fail") : (apiOpen ? "warn" : "skip"),
-            Detail = $"127.0.0.1:{settings.ClashApiPort} ({(apiOpen ? "open" : "closed")})",
-            DurationMs = sw.ElapsedMilliseconds
-        });
+        var mixedTask = ProbePortAsync(settings.MixedPort);
+        var apiPortTask = ProbePortAsync(settings.ClashApiPort);
+        var dnsTask = ProbeSystemDnsAsync("www.gstatic.com", ct);
+        var directIpTask = ProbeEgressIpAsync(proxyPort: 0, ct);
+        var proxyIpTask = running ? ProbeEgressIpAsync(settings.MixedPort, ct) : Task.FromResult<(string?, long, string?)>((null, 0L, null));
 
-        FletchInfoResponse? fletchInfo = null;
-        sw.Restart();
-        if (running)
-        {
-            try
+        Task<(NetworkDiagCheck Check, FletchInfoResponse? Info)> apiCheckTask = running
+            ? Task.Run(async () =>
             {
-                var ver = await _api.GetVersionAsync(ct).ConfigureAwait(false);
-                if (isFletch)
+                var sw = Stopwatch.StartNew();
+                FletchInfoResponse? fInfo = null;
+                try
                 {
-                    try { fletchInfo = await _api.GetFletchInfoAsync(ct).ConfigureAwait(false); } catch { }
+                    var ver = await _api.GetVersionAsync(ct).ConfigureAwait(false);
+                    if (isFletch)
+                    {
+                        try { fInfo = await _api.GetFletchInfoAsync(ct).ConfigureAwait(false); } catch { }
+                    }
+                    var apiDetail = fInfo != null
+                        ? $"Fletch v{fInfo.Version ?? ver?.Version ?? "0.1.0"}"
+                        : (ver?.Version != null ? $"{coreDisplay} v{ver.Version}" : $"{coreDisplay} Authenticated");
+                    return (new NetworkDiagCheck { Id = "clashApi", Status = "pass", Detail = apiDetail, DurationMs = sw.ElapsedMilliseconds }, fInfo);
                 }
-                var apiDetail = fletchInfo != null
-                    ? $"Fletch v{fletchInfo.Version ?? ver?.Version ?? "0.1.0"}"
-                    : (ver?.Version != null ? $"{coreDisplay} v{ver.Version}" : $"{coreDisplay} Authenticated");
-                checks.Add(new NetworkDiagCheck
+                catch (Exception ex)
                 {
-                    Id = "clashApi",
-                    Status = "pass",
-                    Detail = apiDetail,
-                    DurationMs = sw.ElapsedMilliseconds
-                });
-            }
-            catch (Exception ex)
-            {
-                checks.Add(new NetworkDiagCheck
-                {
-                    Id = "clashApi",
-                    Status = "fail",
-                    Detail = ex.Message,
-                    DurationMs = sw.ElapsedMilliseconds
-                });
-            }
-        }
-        else
+                    return (new NetworkDiagCheck { Id = "clashApi", Status = "fail", Detail = ex.Message, DurationMs = sw.ElapsedMilliseconds }, fInfo);
+                }
+            }, ct)
+            : Task.FromResult<(NetworkDiagCheck, FletchInfoResponse?)>((new NetworkDiagCheck { Id = "clashApi", Status = "skip", Detail = $"{coreDisplay} stopped" }, null));
+
+        await Task.WhenAll(mixedTask, apiPortTask, apiCheckTask, dnsTask, directIpTask, proxyIpTask).ConfigureAwait(false);
+
+        var (mixedOpen, mixedMs) = mixedTask.Result;
+        var (apiOpen, apiMs) = apiPortTask.Result;
+        var (apiCheck, fletchInfo) = apiCheckTask.Result;
+        var dnsProbe = dnsTask.Result;
+        var (directIp, directMs, directErr) = directIpTask.Result;
+        var (proxyIp, proxyMs, proxyErr) = proxyIpTask.Result;
+
+        var checks = new List<NetworkDiagCheck>(12)
         {
-            checks.Add(new NetworkDiagCheck { Id = "clashApi", Status = "skip", Detail = $"{coreDisplay} stopped" });
-        }
+            new() { Id = "coreInstalled", Status = bin != null ? "pass" : "fail", Detail = bin != null ? $"{coreDisplay} ({bin})" : $"{coreDisplay} binary missing" },
+            new() { Id = "coreRunning", Status = running ? "pass" : "warn", Detail = running ? $"{coreDisplay} PID {_core.ProcessId}" : $"{coreDisplay} stopped" },
+            new() { Id = "mixedPort", Status = running ? (mixedOpen ? "pass" : "fail") : (mixedOpen ? "warn" : "skip"), Detail = $"127.0.0.1:{settings.MixedPort} ({(mixedOpen ? "open" : "closed")})", DurationMs = mixedMs },
+            new() { Id = "apiPort", Status = running ? (apiOpen ? "pass" : "fail") : (apiOpen ? "warn" : "skip"), Detail = $"127.0.0.1:{settings.ClashApiPort} ({(apiOpen ? "open" : "closed")})", DurationMs = apiMs },
+            apiCheck
+        };
 
         if (isFletch)
         {
@@ -994,47 +904,23 @@ public sealed partial class ToolboxService
                 {
                     Id = "geodataBackend",
                     Status = stale ? "warn" : "pass",
-                    Detail = stale
-                        ? $"fletch.fgd stale ({gsCount} GeoSite / {giCount} GeoIP)"
-                        : $"fletch.fgd ready ({gsCount} GeoSite / {giCount} GeoIP)"
+                    Detail = stale ? $"fletch.fgd stale ({gsCount} GeoSite / {giCount} GeoIP)" : $"fletch.fgd ready ({gsCount} GeoSite / {giCount} GeoIP)"
                 });
             }
             else
             {
-                checks.Add(new NetworkDiagCheck
-                {
-                    Id = "geodataBackend",
-                    Status = "warn",
-                    Detail = "fletch.fgd not compiled"
-                });
+                checks.Add(new NetworkDiagCheck { Id = "geodataBackend", Status = "warn", Detail = "fletch.fgd not compiled" });
             }
         }
 
         var regActive = SystemProxyService.IsProxyActiveFor(settings.MixedPort);
-        checks.Add(new NetworkDiagCheck
-        {
-            Id = "systemProxy",
-            Status = systemProxyEnabled == regActive ? "pass" : "warn",
-            Detail = regActive ? $"127.0.0.1:{settings.MixedPort}" : "Disabled"
-        });
+        checks.Add(new NetworkDiagCheck { Id = "systemProxy", Status = systemProxyEnabled == regActive ? "pass" : "warn", Detail = regActive ? $"127.0.0.1:{settings.MixedPort}" : "Disabled" });
 
-        var hasTun = false;
-        if (!settings.EnableTun)
-        {
-            checks.Add(new NetworkDiagCheck { Id = "tun", Status = "skip", Detail = "TUN disabled" });
-        }
-        else
-        {
-            hasTun = TunAdapterService.HasActiveTunInterface();
-            checks.Add(new NetworkDiagCheck
-            {
-                Id = "tun",
-                Status = hasTun ? "pass" : "fail",
-                Detail = hasTun ? "Adapter active" : "Adapter not detected"
-            });
-        }
+        var hasTun = settings.EnableTun && TunAdapterService.HasActiveTunInterface();
+        checks.Add(!settings.EnableTun
+            ? new NetworkDiagCheck { Id = "tun", Status = "skip", Detail = "TUN disabled" }
+            : new NetworkDiagCheck { Id = "tun", Status = hasTun ? "pass" : "fail", Detail = hasTun ? "Adapter active" : "Adapter not detected" });
 
-        var dnsProbe = await ProbeSystemDnsAsync("www.gstatic.com", ct).ConfigureAwait(false);
         checks.Add(new NetworkDiagCheck
         {
             Id = "dns",
@@ -1042,27 +928,11 @@ public sealed partial class ToolboxService
             Detail = dnsProbe.Status == "pass" ? string.Join(", ", dnsProbe.Answers.Take(3)) : (dnsProbe.Error ?? "Failed"),
             DurationMs = dnsProbe.DurationMs
         });
-
-        var (directIp, directMs, directErr) = await ProbeEgressIpAsync(proxyPort: 0, ct).ConfigureAwait(false);
-        checks.Add(new NetworkDiagCheck
-        {
-            Id = "directIp",
-            Status = directIp != null ? "pass" : "warn",
-            Detail = directIp ?? directErr ?? "Unavailable",
-            DurationMs = directMs
-        });
+        checks.Add(new NetworkDiagCheck { Id = "directIp", Status = directIp != null ? "pass" : "warn", Detail = directIp ?? directErr ?? "Unavailable", DurationMs = directMs });
 
         if (running)
         {
-            var (proxyIp, proxyMs, proxyErr) = await ProbeEgressIpAsync(settings.MixedPort, ct).ConfigureAwait(false);
-            checks.Add(new NetworkDiagCheck
-            {
-                Id = "proxyIp",
-                Status = proxyIp != null ? "pass" : "fail",
-                Detail = proxyIp ?? proxyErr ?? "Unavailable",
-                DurationMs = proxyMs
-            });
-
+            checks.Add(new NetworkDiagCheck { Id = "proxyIp", Status = proxyIp != null ? "pass" : "fail", Detail = proxyIp ?? proxyErr ?? "Unavailable", DurationMs = proxyMs });
             if (directIp != null && proxyIp != null)
             {
                 var same = string.Equals(directIp, proxyIp, StringComparison.OrdinalIgnoreCase);
@@ -1088,12 +958,12 @@ public sealed partial class ToolboxService
         return new NetworkDiagResult
         {
             GeneratedAt = DateTimeOffset.UtcNow.ToString("O"),
-            CoreType = AppConstants.NormalizeCoreType(_store.GetSettings().CoreType),
+            CoreType = activeCore,
             Checks = checks,
-            PassCount = checks.Count(c => c.Status == "pass"),
-            WarnCount = checks.Count(c => c.Status == "warn"),
-            FailCount = checks.Count(c => c.Status == "fail"),
-            SkipCount = checks.Count(c => c.Status == "skip")
+            PassCount = checks.Count(static c => c.Status == "pass"),
+            WarnCount = checks.Count(static c => c.Status == "warn"),
+            FailCount = checks.Count(static c => c.Status == "fail"),
+            SkipCount = checks.Count(static c => c.Status == "skip")
         };
     }
 
@@ -1142,18 +1012,13 @@ public sealed partial class ToolboxService
 
     public async Task<ConfigCheckResult> CheckConfigAsync(CancellationToken ct = default)
     {
-        const int maxPreviewChars = 180 * 1024;
-        var (profile, built) = await _buildCurrentConfig().ConfigureAwait(false);
-        var fullProfile = _store.GetSubscription(profile.Id, includeRaw: true) ?? profile;
-        var rawSource = fullProfile.Raw ?? "";
-
+        var (_, built) = await _buildCurrentConfig().ConfigureAwait(false);
         var settings = _store.GetSettings();
         var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
         var coreDisplay = AppConstants.CoreDisplayName(activeCore);
         var bin = _core.ResolveBinaryPath();
         string valStatus;
         string valMessage;
-        int? errLine = null, errCol = null;
 
         if (bin == null)
         {
@@ -1165,42 +1030,18 @@ public sealed partial class ToolboxService
             var (ok, output) = await _core.ValidateConfigYamlAsync(built.Yaml, ct).ConfigureAwait(false);
             valStatus = ok ? "pass" : "fail";
             valMessage = string.IsNullOrWhiteSpace(output) ? (ok ? "Configuration test passed." : "Configuration test failed.") : output;
-            if (!ok)
-            {
-                var m = YamlLineRegex().Match(valMessage);
-                if (m.Success)
-                {
-                    if (int.TryParse(m.Groups[1].Value, out var ln)) errLine = ln;
-                    if (int.TryParse(m.Groups[2].Value, out var col)) errCol = col;
-                }
-            }
         }
 
         return new ConfigCheckResult
         {
             CoreType = activeCore,
-            SourceName = fullProfile.Name,
-            SourceFormat = fullProfile.Format,
-            SourceNodes = fullProfile.Nodes.Count,
-            SourceRules = fullProfile.ClashRules.Count,
-            SourcePreview = rawSource.Length <= maxPreviewChars ? rawSource : rawSource[..maxPreviewChars],
-            SourceTruncated = rawSource.Length > maxPreviewChars,
-            Installed = bin != null,
             ValidationStatus = valStatus,
             ValidationMessage = valMessage,
-            ErrorLine = errLine,
-            ErrorColumn = errCol,
             GeneratedNodes = built.GeneratedNodes,
             DroppedNodes = built.DroppedNodes,
             IncompatibleNodes = built.IncompatibleNodes,
             IncompatibleReasons = [.. built.IncompatibleReasons],
-            GeneratedRules = built.GeneratedRules,
-            TunEnabled = settings.EnableTun,
-            DnsMode = settings.EnableDnsOverride ? (settings.EnableTun ? "fake-ip" : "redir-host (override)") : "redir-host",
-            Bytes = Encoding.UTF8.GetByteCount(built.Yaml),
-            Lines = built.Yaml.Count(c => c == '\n') + 1,
-            GeneratedPreview = built.Yaml.Length <= maxPreviewChars ? built.Yaml : built.Yaml[..maxPreviewChars],
-            GeneratedTruncated = built.Yaml.Length > maxPreviewChars
+            GeneratedRules = built.GeneratedRules
         };
     }
 
@@ -1224,15 +1065,22 @@ public sealed partial class ToolboxService
         foreach (var check in diag.Checks)
             check.Detail = RedactText(check.Detail, secrets);
 
-        var redactedLogs = _core.GetRecentLogs()
-            .Select(l => new LogEntry
+        var recentLogs = _core.GetRecentLogs();
+        var redactedLines = recentLogs.Count > 0
+            ? RedactText(string.Join('\u001E', recentLogs.Select(static l => l.Line)), secrets).Split('\u001E')
+            : [];
+        var redactedLogs = new List<LogEntry>(recentLogs.Count);
+        for (var i = 0; i < recentLogs.Count; i++)
+        {
+            var l = recentLogs[i];
+            redactedLogs.Add(new LogEntry
             {
                 Sequence = l.Sequence,
                 Timestamp = l.Timestamp,
                 Level = l.Level,
-                Line = RedactText(l.Line, secrets)
-            })
-            .ToList();
+                Line = i < redactedLines.Length ? redactedLines[i] : ""
+            });
+        }
 
         using var utf8Ms = new MemoryStream();
         await using (var writer = new Utf8JsonWriter(utf8Ms, new JsonWriterOptions { Indented = true }))

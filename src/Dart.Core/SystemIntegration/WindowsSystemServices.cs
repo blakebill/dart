@@ -225,104 +225,6 @@ public static partial class TunAdapterService
         }
     }
 
-    public static async Task CleanupStaleAdaptersAsync()
-    {
-        if (!AdminService.IsAdministrator()) return;
-        try
-        {
-            // Scope cleanup strictly to Dart's own Wintun adapter(s) by exact NetCfgInstanceId -> PnP DeviceInstanceId.
-            // Never match generic "Wintun Userspace Tunnel" descriptions (which would delete WireGuard/Tailscale adapters).
-            var nics = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(IsDartTunAdapter)
-                .ToList();
-
-            if (nics.Count == 0) return;
-
-            var targetGuids = nics
-                .Select(n => n.Id?.Trim() ?? "")
-                .Where(id => id.Length > 0)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            var instanceIds = ResolveAdapterDeviceInstanceIds(targetGuids);
-            foreach (var instanceId in instanceIds)
-            {
-                await RunToolWithCodeAsync("pnputil.exe", $"/remove-device \"{instanceId}\"", 5000).ConfigureAwait(false);
-            }
-        }
-        catch
-        {
-            // Non-fatal
-        }
-    }
-
-    private static List<string> ResolveAdapterDeviceInstanceIds(HashSet<string> targetNetCfgGuids)
-    {
-        var result = new List<string>();
-        if (targetNetCfgGuids.Count == 0) return result;
-        const string NetClassKey = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
-        try
-        {
-            using var classKey = Registry.LocalMachine.OpenSubKey(NetClassKey, writable: false);
-            if (classKey == null) return result;
-            foreach (var subName in classKey.GetSubKeyNames())
-            {
-                using var sub = classKey.OpenSubKey(subName, writable: false);
-                if (sub == null) continue;
-                var netCfgId = sub.GetValue("NetCfgInstanceId") as string;
-                if (string.IsNullOrWhiteSpace(netCfgId) || !targetNetCfgGuids.Contains(netCfgId.Trim()))
-                    continue;
-                var devId = sub.GetValue("DeviceInstanceID") as string;
-                if (!string.IsNullOrWhiteSpace(devId) &&
-                    (devId.StartsWith(@"SWD\", StringComparison.OrdinalIgnoreCase) ||
-                     devId.StartsWith(@"ROOT\", StringComparison.OrdinalIgnoreCase)))
-                {
-                    result.Add(devId.Trim());
-                }
-            }
-        }
-        catch { }
-        return result;
-    }
-
-    public static async Task RenameAdapterDisplayAsync(CancellationToken ct = default)
-    {
-        if (!AdminService.IsAdministrator()) return;
-        if (string.Equals(AppConstants.TunDeviceName, AppConstants.TunDisplayName, StringComparison.OrdinalIgnoreCase))
-            return;
-        for (var attempt = 0; attempt < 12 && !ct.IsCancellationRequested; attempt++)
-        {
-            try
-            {
-                var nics = NetworkInterface.GetAllNetworkInterfaces();
-                if (nics.Any(n => string.Equals(n.Name, AppConstants.TunDisplayName, StringComparison.OrdinalIgnoreCase)))
-                    return;
-
-                var dartNic = nics.FirstOrDefault(n =>
-                    string.Equals(n.Name, AppConstants.TunDeviceName, StringComparison.OrdinalIgnoreCase) &&
-                    VirtualAdapterRegex().IsMatch(n.Description));
-
-                if (dartNic != null)
-                {
-                    await RunToolWithCodeAsync("netsh.exe",
-                        $"interface set interface name=\"{AppConstants.TunDeviceName}\" newname=\"{AppConstants.TunDisplayName}\"",
-                        4000).ConfigureAwait(false);
-                    return;
-                }
-            }
-            catch
-            {
-                // Retry
-            }
-            await Task.Delay(250, ct).ConfigureAwait(false);
-        }
-    }
-
-    internal static async Task<string> RunToolAsync(string fileName, string arguments, int timeoutMs)
-    {
-        var (_, output) = await RunToolWithCodeAsync(fileName, arguments, timeoutMs).ConfigureAwait(false);
-        return output;
-    }
-
     internal static async Task<(int ExitCode, string Output)> RunToolWithCodeAsync(string fileName, string arguments, int timeoutMs)
     {
         using var cts = new CancellationTokenSource(timeoutMs);
@@ -1024,44 +926,63 @@ public sealed class ProcessDiscoveryService
                 return [.. _cached];
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var rows = new List<RunningAppItem>();
+            var rows = new List<RunningAppItem>(128);
 
-            foreach (var proc in Process.GetProcesses())
-            {
-                try
-                {
-                    var rawName = proc.ProcessName?.Trim() ?? "";
-                    if (string.IsNullOrEmpty(rawName) || rawName.Length > 250) continue;
-                    if (rawName.Any(c => char.IsControl(c))) continue;
+            EnumerateToolhelpProcessNames(seen, rows);
 
-                    var exe = rawName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-                        ? rawName
-                        : rawName + ".exe";
-                    if (!seen.Add(exe)) continue;
-
-                    rows.Add(new RunningAppItem
-                    {
-                        Name = Path.GetFileNameWithoutExtension(exe),
-                        Executable = exe
-                    });
-                }
-                catch
-                {
-                    // Protected system process
-                }
-                finally
-                {
-                    proc.Dispose();
-                }
-            }
-
-            rows.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+            rows.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
             if (rows.Count > 400)
-                rows = rows.Take(400).ToList();
+                rows.RemoveRange(400, rows.Count - 400);
 
             _cached = rows;
             _cachedAt = now;
             return [.. rows];
+        }
+    }
+
+    private static unsafe void EnumerateToolhelpProcessNames(HashSet<string> seen, List<RunningAppItem> rows)
+    {
+        var snap = Win32Native.CreateToolhelp32Snapshot(Win32Native.TH32CS_SNAPPROCESS, 0);
+        if (snap == 0 || snap == Win32Native.INVALID_HANDLE_VALUE)
+            return;
+
+        try
+        {
+            var entry = new Win32Native.PROCESSENTRY32W
+            {
+                dwSize = (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Win32Native.PROCESSENTRY32W>()
+            };
+            if (!Win32Native.Process32FirstW(snap, ref entry))
+                return;
+
+            do
+            {
+                var nameSpan = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(entry.szExeFile).Trim();
+                if (nameSpan.IsEmpty || nameSpan.Length > 250) continue;
+                var hasControl = false;
+                foreach (var ch in nameSpan)
+                {
+                    if (char.IsControl(ch)) { hasControl = true; break; }
+                }
+                if (hasControl) continue;
+
+                var rawName = nameSpan.ToString();
+                var exe = rawName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    ? rawName
+                    : rawName + ".exe";
+                if (!seen.Add(exe)) continue;
+
+                rows.Add(new RunningAppItem
+                {
+                    Name = Path.GetFileNameWithoutExtension(exe),
+                    Executable = exe
+                });
+            }
+            while (Win32Native.Process32NextW(snap, ref entry));
+        }
+        finally
+        {
+            Win32Native.CloseHandle(snap);
         }
     }
 }

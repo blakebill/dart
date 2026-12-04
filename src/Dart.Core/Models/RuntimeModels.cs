@@ -23,9 +23,7 @@ public sealed class CoreRuntimeStatus
     public string? SmartNow { get; set; }
     public string? FallbackNow { get; set; }
     public string? ActiveProfileId { get; set; }
-    public string? ActiveProfileName { get; set; }
     public ManagedNodeOverride? NodeOverride { get; set; }
-    public bool IsAdmin { get; set; }
 }
 
 public readonly record struct TrafficSample(long Up, long Down, long TotalUp = 0, long TotalDown = 0);
@@ -89,6 +87,15 @@ public sealed class ConnectionItem
 
     [JsonIgnore]
     public long ClosedAtUnixMs { get; set; }
+
+    [JsonIgnore]
+    public long StartTicks { get; set; } = long.MinValue;
+
+    [JsonIgnore]
+    public string? CachedRouteClass { get; set; }
+
+    [JsonIgnore]
+    public string? CachedPrimaryOutbound { get; set; }
 }
 
 public sealed class ConnectionsResponse
@@ -129,6 +136,11 @@ public sealed class ClashProxyState
     public string Type { get; set; } = "";
     public string? Now { get; set; }
     public List<string>? All { get; set; }
+}
+
+public sealed class ClashProxiesResponse
+{
+    public Dictionary<string, ClashProxyState>? Proxies { get; set; }
 }
 
 public sealed class ClashDelayResponse
@@ -181,9 +193,7 @@ public sealed class FletchInfoResponse
     public string? Engine { get; set; }
     public string? Version { get; set; }
     public bool Smart { get; set; }
-    public List<string>? SmartModes { get; set; }
     public bool Tun { get; set; }
-    public bool TunActive { get; set; }
     public int TunMtu { get; set; }
     public string? TunStack { get; set; }
     public bool Mrs { get; set; }
@@ -207,32 +217,44 @@ public sealed class DnsRecordItem
     public long LatencyMs { get; set; }
     public bool Cached { get; set; }
 
-    public static string ClassifySource(string? rawSource) =>
-        (rawSource ?? "").Trim().ToLowerInvariant() switch
-        {
-            "fake-ip" or "fakeip" or "suppressed" => "fake-ip",
-            "cache" => "cache",
-            "hosts" => "hosts",
-            "error" => "error",
-            _ => "upstream"
-        };
+    public static string ClassifySource(string? rawSource)
+    {
+        if (string.IsNullOrWhiteSpace(rawSource)) return "upstream";
+        var s = rawSource.AsSpan().Trim();
+        if (s.Equals("fake-ip", StringComparison.OrdinalIgnoreCase) ||
+            s.Equals("fakeip", StringComparison.OrdinalIgnoreCase) ||
+            s.Equals("suppressed", StringComparison.OrdinalIgnoreCase))
+            return "fake-ip";
+        if (s.Equals("cache", StringComparison.OrdinalIgnoreCase)) return "cache";
+        if (s.Equals("hosts", StringComparison.OrdinalIgnoreCase)) return "hosts";
+        if (s.Equals("error", StringComparison.OrdinalIgnoreCase)) return "error";
+        return "upstream";
+    }
 
     public static bool MatchesFilter(DnsRecordItem r, string query, string srcFilter, string qtypeFilter)
     {
-        var src = ClassifySource(r.Source);
-        if (!string.IsNullOrEmpty(srcFilter) && src != srcFilter)
+        if (!string.IsNullOrEmpty(srcFilter) && ClassifySource(r.Source) != srcFilter)
             return false;
 
         if (!string.IsNullOrEmpty(qtypeFilter) && !string.Equals(r.Qtype, qtypeFilter, StringComparison.OrdinalIgnoreCase))
             return false;
 
-        if (!string.IsNullOrEmpty(query))
+        if (string.IsNullOrEmpty(query))
+            return true;
+
+        if (r.Domain.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            r.Qtype.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            r.Source.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            r.Upstream.Contains(query, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var answers = r.Answers;
+        for (var i = 0; i < answers.Count; i++)
         {
-            var hay = $"{r.Domain}\n{r.Qtype}\n{r.Source}\n{r.Upstream}\n{string.Join(' ', r.Answers)}";
-            if (!hay.Contains(query, StringComparison.OrdinalIgnoreCase))
-                return false;
+            if (answers[i].Contains(query, StringComparison.OrdinalIgnoreCase))
+                return true;
         }
-        return true;
+        return false;
     }
 }
 
@@ -252,9 +274,6 @@ public sealed class DnsRecordsSnapshot
 
 public sealed class FletchGeodataCompileResult
 {
-    [JsonPropertyName("output_path")]
-    public string OutputPath { get; set; } = "";
-
     [JsonPropertyName("file_size")]
     public long FileSize { get; set; }
 
@@ -263,12 +282,6 @@ public sealed class FletchGeodataCompileResult
 
     [JsonPropertyName("geoip_categories")]
     public int GeoipCategories { get; set; }
-
-    [JsonPropertyName("total_domain_rules")]
-    public long TotalDomainRules { get; set; }
-
-    [JsonPropertyName("total_ip_ranges")]
-    public long TotalIpRanges { get; set; }
 
     [JsonPropertyName("asn_ranges")]
     public long AsnRanges { get; set; }
@@ -287,9 +300,6 @@ public sealed class FletchGeodataInspectResult
 
     [JsonPropertyName("crc32_ok")]
     public bool Crc32Ok { get; set; }
-
-    [JsonPropertyName("build_unix_sec")]
-    public long BuildUnixSec { get; set; }
 
     [JsonPropertyName("geosite_categories")]
     public int GeositeCategories { get; set; }
@@ -319,7 +329,6 @@ public sealed class DialFeedbackEvent
 public sealed class DialFeedbackResponse
 {
     public long Sequence { get; set; }
-    public string? Instance { get; set; }
     public List<DialFeedbackEvent>? Events { get; set; }
 }
 
@@ -380,20 +389,17 @@ public sealed class RouteInspectResult
     public string Input { get; set; } = "";
     public string Host { get; set; } = "";
     public int? Port { get; set; }
-    public int? IpVersion { get; set; }
     public List<string> Addresses { get; set; } = [];
     public string? DnsError { get; set; }
     public string Source { get; set; } = "generated";
     public string MatchedType { get; set; } = "MATCH";
     public string MatchedPayload { get; set; } = "";
-    public string Policy { get; set; } = "";
     public List<string> Chain { get; set; } = [];
     public string FinalOutbound { get; set; } = "";
     public string DnsResolver { get; set; } = "";
     public string DnsDetour { get; set; } = "";
     public bool DnsSkipped { get; set; }
     public string Confidence { get; set; } = "exact";
-    public List<string> UnresolvedRules { get; set; } = [];
 }
 
 public sealed class PortInspectItem
@@ -401,9 +407,6 @@ public sealed class PortInspectItem
     public int Port { get; set; }
     public string Role { get; set; } = "custom";
     public bool Listening { get; set; }
-    public bool Expected { get; set; }
-    public bool Ours { get; set; }
-    public bool Conflict { get; set; }
     public int? OwnerPid { get; set; }
     public string? OwnerName { get; set; }
     public long DurationMs { get; set; }
@@ -427,7 +430,6 @@ public sealed class DnsCompareResult
     public List<DnsProbeItem> Results { get; set; } = [];
     public string AssessmentStatus { get; set; } = "pass";
     public string AssessmentResult { get; set; } = "no-anomaly";
-    public List<string> AssessmentValues { get; set; } = [];
 }
 
 public sealed class NetworkDiagCheck
@@ -452,28 +454,13 @@ public sealed class NetworkDiagResult
 public sealed class ConfigCheckResult
 {
     public string CoreType { get; set; } = AppConstants.CoreTypeFletch;
-    public string SourceName { get; set; } = "";
-    public string SourceFormat { get; set; } = "";
-    public int SourceNodes { get; set; }
-    public int SourceRules { get; set; }
-    public string SourcePreview { get; set; } = "";
-    public bool SourceTruncated { get; set; }
-    public bool Installed { get; set; }
     public string ValidationStatus { get; set; } = "pass";
     public string ValidationMessage { get; set; } = "";
-    public int? ErrorLine { get; set; }
-    public int? ErrorColumn { get; set; }
     public int GeneratedNodes { get; set; }
     public int DroppedNodes { get; set; }
     public int IncompatibleNodes { get; set; }
     public List<string> IncompatibleReasons { get; set; } = [];
     public int GeneratedRules { get; set; }
-    public bool TunEnabled { get; set; }
-    public string DnsMode { get; set; } = "";
-    public int Bytes { get; set; }
-    public int Lines { get; set; }
-    public string GeneratedPreview { get; set; } = "";
-    public bool GeneratedTruncated { get; set; }
 }
 
 public sealed class UpdateCheckInfo
@@ -491,12 +478,6 @@ public sealed class GitHubReleaseDto
 {
     [JsonPropertyName("tag_name")]
     public string? TagName { get; set; }
-
-    [JsonPropertyName("draft")]
-    public bool Draft { get; set; }
-
-    [JsonPropertyName("prerelease")]
-    public bool Prerelease { get; set; }
 
     [JsonPropertyName("html_url")]
     public string? HtmlUrl { get; set; }

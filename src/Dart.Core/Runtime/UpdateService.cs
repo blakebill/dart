@@ -242,22 +242,7 @@ public sealed partial class UpdateService
             {
                 downloadUrl = asset.BrowserDownloadUrl;
                 size = asset.Size;
-                sha256 = FileUtils.NormalizeSha256(asset.Digest);
-                if (sha256 == null)
-                {
-                    var sumsAsset = release.Assets.FirstOrDefault(a =>
-                        string.Equals(a.Name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(a.Name, "SHA256SUMS", StringComparison.OrdinalIgnoreCase));
-                    if (sumsAsset?.BrowserDownloadUrl != null)
-                    {
-                        try
-                        {
-                            var sumsText = await DownloadStringAsync(sumsAsset.BrowserDownloadUrl, proxyPort, ct).ConfigureAwait(false);
-                            sha256 = ExtractChecksumFromSumsFile(sumsText, asset.Name ?? canonical);
-                        }
-                        catch { }
-                    }
-                }
+                sha256 = await ResolveAssetSha256Async(release.Assets, asset, canonical, proxyPort, ct).ConfigureAwait(false);
             }
         }
 
@@ -273,6 +258,81 @@ public sealed partial class UpdateService
         };
     }
 
+    /// <summary>
+    /// Lightweight version-only check for the active core (Fletch or Mihomo) used by the silent
+    /// Dashboard indicator. Returns <c>HasUpdate = false</c> when no installed version is known.
+    /// </summary>
+    public async Task<UpdateCheckInfo> CheckCoreVersionUpdateAsync(
+        string coreType,
+        string? coreSource,
+        string? currentVersion,
+        int proxyPort,
+        CancellationToken ct = default,
+        string? overrideReleaseApiUrl = null)
+    {
+        var cleanCurrent = AppConstants.NormalizeVersionString(currentVersion)
+            ?? currentVersion?.Trim().TrimStart('v', 'V')
+            ?? "";
+        if (string.IsNullOrWhiteSpace(cleanCurrent))
+            return new UpdateCheckInfo { HasUpdate = false, CurrentVersion = "" };
+
+        var normCore = AppConstants.NormalizeCoreType(coreType);
+        var repo = normCore == AppConstants.CoreTypeFletch
+            ? AppConstants.FletchCoreRepo
+            : (string.Equals(coreSource, "official", StringComparison.OrdinalIgnoreCase)
+                ? AppConstants.OfficialMihomoRepo
+                : AppConstants.CustomMihomoRepo);
+
+        string tag;
+        GitHubReleaseDto? release;
+        if (!string.IsNullOrWhiteSpace(overrideReleaseApiUrl))
+        {
+            var json = await DownloadStringAsync(overrideReleaseApiUrl, proxyPort, ct).ConfigureAwait(false);
+            release = JsonSerializer.Deserialize(json, DartJsonContext.Default.GitHubReleaseDto)
+                ?? throw new InvalidOperationException("Could not parse core release metadata.");
+            tag = release.TagName ?? throw new InvalidOperationException("Core release metadata has no tag_name.");
+        }
+        else
+        {
+            (tag, release) = await ResolveLatestReleaseAsync(repo, proxyPort, ct).ConfigureAwait(false);
+        }
+
+        var cleanLatest = AppConstants.NormalizeVersionString(tag) ?? tag.TrimStart('v', 'V');
+        var hasUpdate = !string.IsNullOrWhiteSpace(cleanLatest) && CompareVersionTags(cleanLatest, cleanCurrent) > 0;
+
+        return new UpdateCheckInfo
+        {
+            HasUpdate = hasUpdate,
+            CurrentVersion = cleanCurrent,
+            LatestVersion = cleanLatest,
+            ReleasePageUrl = release?.HtmlUrl ?? $"https://github.com/{repo}/releases/latest"
+        };
+    }
+
+    private static async Task<string?> ResolveAssetSha256Async(
+        List<GitHubAssetDto> assets,
+        GitHubAssetDto asset,
+        string fallbackFileName,
+        int proxyPort,
+        CancellationToken ct)
+    {
+        var sha = FileUtils.NormalizeSha256(asset.Digest);
+        if (sha != null) return sha;
+        var sumsAsset = assets.FirstOrDefault(static a =>
+            string.Equals(a.Name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(a.Name, "SHA256SUMS", StringComparison.OrdinalIgnoreCase));
+        if (sumsAsset?.BrowserDownloadUrl == null) return null;
+        try
+        {
+            var sumsText = await DownloadStringAsync(sumsAsset.BrowserDownloadUrl, proxyPort, ct).ConfigureAwait(false);
+            return ExtractChecksumFromSumsFile(sumsText, asset.Name ?? fallbackFileName);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<string> DownloadFletchCoreAsync(
         int proxyPort,
         IProgress<double>? progress = null,
@@ -280,16 +340,9 @@ public sealed partial class UpdateService
         Func<Task>? beforeCommitAsync = null,
         string? overrideReleaseApiUrl = null)
     {
-        GitHubReleaseDto? rel;
-        if (!string.IsNullOrWhiteSpace(overrideReleaseApiUrl))
-        {
-            var json = await DownloadStringAsync(overrideReleaseApiUrl, proxyPort, ct).ConfigureAwait(false);
-            rel = JsonSerializer.Deserialize(json, DartJsonContext.Default.GitHubReleaseDto);
-        }
-        else
-        {
-            rel = await FetchGitHubLatestReleaseAsync(AppConstants.FletchCoreRepo, proxyPort, ct).ConfigureAwait(false);
-        }
+        GitHubReleaseDto? rel = !string.IsNullOrWhiteSpace(overrideReleaseApiUrl)
+            ? JsonSerializer.Deserialize(await DownloadStringAsync(overrideReleaseApiUrl, proxyPort, ct).ConfigureAwait(false), DartJsonContext.Default.GitHubReleaseDto)
+            : await FetchGitHubLatestReleaseAsync(AppConstants.FletchCoreRepo, proxyPort, ct).ConfigureAwait(false);
 
         if (rel?.TagName == null || rel.Assets == null)
             throw new InvalidOperationException($"Could not fetch release metadata from {AppConstants.FletchCoreRepo}.");
@@ -297,101 +350,29 @@ public sealed partial class UpdateService
         var arch = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "amd64";
         var ver = AppConstants.NormalizeVersionString(rel.TagName) ?? rel.TagName.TrimStart('v', 'V');
         var canonical = $"fletch-windows-{arch}-v{ver}.zip";
-
         var asset = FindFletchReleaseAsset(rel.Assets, arch, canonical)
             ?? throw new InvalidOperationException($"No matching Windows {arch} Fletch asset found in {rel.TagName}.");
+        var expectedHash = await ResolveAssetSha256Async(rel.Assets, asset, canonical, proxyPort, ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"Fletch asset {asset.Name} does not include a trusted SHA-256 digest.");
 
-        var expectedHash = FileUtils.NormalizeSha256(asset.Digest);
-        if (expectedHash == null)
-        {
-            var sumsAsset = rel.Assets.FirstOrDefault(a =>
-                string.Equals(a.Name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(a.Name, "SHA256SUMS", StringComparison.OrdinalIgnoreCase));
-            if (sumsAsset?.BrowserDownloadUrl != null)
-            {
-                var sumsText = await DownloadStringAsync(sumsAsset.BrowserDownloadUrl, proxyPort, ct).ConfigureAwait(false);
-                expectedHash = ExtractChecksumFromSumsFile(sumsText, asset.Name ?? canonical);
-            }
-        }
-        if (expectedHash == null)
-            throw new InvalidOperationException($"Fletch asset {asset.Name} does not include a trusted SHA-256 digest.");
-
-        var stageDir = Path.Combine(_coreManager.RuntimeDirectory, $".fletch-{Environment.ProcessId}-{Guid.NewGuid():N}"[..24]);
-        Directory.CreateDirectory(stageDir);
-        var zipPath = Path.Combine(stageDir, asset.Name!);
-
-        try
-        {
-            if (!string.IsNullOrWhiteSpace(overrideReleaseApiUrl))
-            {
-                await DownloadFileAsync(asset.BrowserDownloadUrl!, zipPath, proxyPort, progress, ct).ConfigureAwait(false);
-                await FileUtils.VerifyFileSha256Async(zipPath, expectedHash, asset.Name!, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                await DownloadVerifiedReleaseAssetAsync(
-                    AppConstants.FletchCoreRepo,
-                    rel.TagName,
-                    asset,
-                    expectedHash,
-                    zipPath,
-                    proxyPort,
-                    progress,
-                    ct).ConfigureAwait(false);
-            }
-
-            ZipFile.ExtractToDirectory(zipPath, stageDir, overwriteFiles: true);
-            var extractedExe = Directory.EnumerateFiles(stageDir, "*.exe", SearchOption.AllDirectories)
-                .OrderBy(p => string.Equals(Path.GetFileName(p), AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-                .FirstOrDefault(p => Path.GetFileName(p).StartsWith("fletch", StringComparison.OrdinalIgnoreCase))
-                ?? throw new FileNotFoundException("fletch.exe was not found inside the downloaded archive.");
-
-            if (!FileUtils.IsValidPeExecutable(extractedExe, minBytes: 512 * 1024))
-                throw new InvalidDataException("Extracted fletch.exe is not a valid Windows executable.");
-
-            // Probe `--version` with bounded timeout before replacing live core
-            using (var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
-            {
-                probeCts.CancelAfter(5000);
-                var psi = new ProcessStartInfo(extractedExe, "--version")
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                using var probe = Process.Start(psi) ?? throw new InvalidOperationException("Failed to verify fletch.exe --version.");
-                try
-                {
-                    var vOut = await probe.StandardOutput.ReadToEndAsync(probeCts.Token).ConfigureAwait(false);
-                    await probe.WaitForExitAsync(probeCts.Token).ConfigureAwait(false);
-                    if (probe.ExitCode != 0 || string.IsNullOrWhiteSpace(vOut) ||
-                        !vOut.Contains("Fletch", StringComparison.OrdinalIgnoreCase))
-                    {
-                        throw new InvalidOperationException("Downloaded fletch.exe failed version self-check.");
-                    }
-                }
-                catch
-                {
-                    try { if (!probe.HasExited) probe.Kill(entireProcessTree: true); } catch { }
-                    throw;
-                }
-            }
-
-            if (beforeCommitAsync != null)
-                await beforeCommitAsync().ConfigureAwait(false);
-
-            var targetExe = Path.Combine(_coreManager.FletchDirectory, AppConstants.FletchBinaryName);
-            Directory.CreateDirectory(_coreManager.FletchDirectory);
-            FileUtils.ReplaceFile(extractedExe, targetExe);
-            FileUtils.WriteTextAtomic(_coreManager.FletchVersionMarkerPath, ver);
-            _coreManager.InvalidateBinaryCache();
-            return ver;
-        }
-        finally
-        {
-            try { Directory.Delete(stageDir, recursive: true); } catch { }
-        }
+        await DownloadAndCommitCoreArchiveAsync(
+            repo: AppConstants.FletchCoreRepo,
+            tagName: rel.TagName,
+            asset: asset,
+            expectedHash: expectedHash,
+            useMirrorFallback: string.IsNullOrWhiteSpace(overrideReleaseApiUrl),
+            exeFileName: AppConstants.FletchBinaryName,
+            exePrefix: "fletch",
+            probeArg: "--version",
+            expectedVersionToken: "Fletch",
+            targetDir: _coreManager.FletchDirectory,
+            versionMarkerPath: _coreManager.FletchVersionMarkerPath,
+            versionString: ver,
+            proxyPort: proxyPort,
+            progress: progress,
+            beforeCommitAsync: beforeCommitAsync,
+            ct: ct).ConfigureAwait(false);
+        return ver;
     }
 
     private static GitHubAssetDto? FindFletchReleaseAsset(List<GitHubAssetDto> assets, string arch, string canonical) =>
@@ -437,41 +418,89 @@ public sealed partial class UpdateService
         var expectedHash = FileUtils.NormalizeSha256(asset.Digest)
             ?? throw new InvalidOperationException($"Mihomo asset {asset.Name} does not include a SHA-256 digest.");
 
-        var stageDir = Path.Combine(_coreManager.RuntimeDirectory, $".extract-{Environment.ProcessId}-{Guid.NewGuid():N}"[..24]);
+        await DownloadAndCommitCoreArchiveAsync(
+            repo: repo,
+            tagName: rel.TagName,
+            asset: asset,
+            expectedHash: expectedHash,
+            useMirrorFallback: false,
+            exeFileName: AppConstants.MihomoBinaryName,
+            exePrefix: "mihomo",
+            probeArg: "-v",
+            expectedVersionToken: null,
+            targetDir: _coreManager.CoreDataDirectory,
+            versionMarkerPath: null,
+            versionString: ver,
+            proxyPort: proxyPort,
+            progress: progress,
+            beforeCommitAsync: beforeCommitAsync,
+            ct: ct).ConfigureAwait(false);
+        return ver;
+    }
+
+    private async Task DownloadAndCommitCoreArchiveAsync(
+        string repo,
+        string tagName,
+        GitHubAssetDto asset,
+        string expectedHash,
+        bool useMirrorFallback,
+        string exeFileName,
+        string exePrefix,
+        string probeArg,
+        string? expectedVersionToken,
+        string targetDir,
+        string? versionMarkerPath,
+        string versionString,
+        int proxyPort,
+        IProgress<double>? progress,
+        Func<Task>? beforeCommitAsync,
+        CancellationToken ct)
+    {
+        var stageDir = Path.Combine(_coreManager.RuntimeDirectory, $".{exePrefix}-{Environment.ProcessId}-{Guid.NewGuid():N}"[..24]);
         Directory.CreateDirectory(stageDir);
         var zipPath = Path.Combine(stageDir, asset.Name!);
 
         try
         {
-            await DownloadFileAsync(asset.BrowserDownloadUrl!, zipPath, proxyPort, progress, ct).ConfigureAwait(false);
-            await FileUtils.VerifyFileSha256Async(zipPath, expectedHash, asset.Name!, ct).ConfigureAwait(false);
+            if (useMirrorFallback)
+            {
+                await DownloadVerifiedReleaseAssetAsync(repo, tagName, asset, expectedHash, zipPath, proxyPort, progress, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await DownloadFileAsync(asset.BrowserDownloadUrl!, zipPath, proxyPort, progress, ct).ConfigureAwait(false);
+                await FileUtils.VerifyFileSha256Async(zipPath, expectedHash, asset.Name!, ct).ConfigureAwait(false);
+            }
 
             ZipFile.ExtractToDirectory(zipPath, stageDir, overwriteFiles: true);
             var extractedExe = Directory.EnumerateFiles(stageDir, "*.exe", SearchOption.AllDirectories)
-                .OrderBy(p => string.Equals(Path.GetFileName(p), "mihomo.exe", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-                .FirstOrDefault(p => Path.GetFileName(p).StartsWith("mihomo", StringComparison.OrdinalIgnoreCase))
-                ?? throw new FileNotFoundException("mihomo.exe was not found inside the downloaded archive.");
+                .OrderBy(p => string.Equals(Path.GetFileName(p), exeFileName, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+                .FirstOrDefault(p => Path.GetFileName(p).StartsWith(exePrefix, StringComparison.OrdinalIgnoreCase))
+                ?? throw new FileNotFoundException($"{exeFileName} was not found inside the downloaded archive.");
 
             if (!FileUtils.IsValidPeExecutable(extractedExe, minBytes: 512 * 1024))
-                throw new InvalidDataException("Extracted mihomo.exe is not a valid Windows executable.");
+                throw new InvalidDataException($"Extracted {exeFileName} is not a valid Windows executable.");
 
-            // Probe `-v` with bounded timeout before replacing live core
             using (var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 probeCts.CancelAfter(5000);
-                var psi = new ProcessStartInfo(extractedExe, "-v")
+                var psi = new ProcessStartInfo(extractedExe, probeArg)
                 {
                     CreateNoWindow = true,
                     UseShellExecute = false,
-                    RedirectStandardOutput = true
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
                 };
-                using var probe = Process.Start(psi) ?? throw new InvalidOperationException("Failed to verify mihomo.exe -v.");
+                using var probe = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to verify {exeFileName} {probeArg}.");
                 try
                 {
                     var vOut = await probe.StandardOutput.ReadToEndAsync(probeCts.Token).ConfigureAwait(false);
                     await probe.WaitForExitAsync(probeCts.Token).ConfigureAwait(false);
-                    if (probe.ExitCode != 0 || string.IsNullOrWhiteSpace(vOut))
-                        throw new InvalidOperationException("Downloaded mihomo.exe failed version self-check.");
+                    if (probe.ExitCode != 0 || string.IsNullOrWhiteSpace(vOut) ||
+                        (expectedVersionToken != null && !vOut.Contains(expectedVersionToken, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        throw new InvalidOperationException($"Downloaded {exeFileName} failed version self-check.");
+                    }
                 }
                 catch
                 {
@@ -483,11 +512,11 @@ public sealed partial class UpdateService
             if (beforeCommitAsync != null)
                 await beforeCommitAsync().ConfigureAwait(false);
 
-            var targetExe = Path.Combine(_coreManager.CoreDataDirectory, "mihomo.exe");
-            Directory.CreateDirectory(_coreManager.CoreDataDirectory);
-            FileUtils.ReplaceFile(extractedExe, targetExe);
+            Directory.CreateDirectory(targetDir);
+            FileUtils.ReplaceFile(extractedExe, Path.Combine(targetDir, exeFileName));
+            if (versionMarkerPath != null)
+                FileUtils.WriteTextAtomic(versionMarkerPath, versionString);
             _coreManager.InvalidateBinaryCache();
-            return ver;
         }
         finally
         {
@@ -832,43 +861,61 @@ public sealed partial class UpdateService
         return true;
     }
 
-    public static async Task<string> DownloadStringAsync(string url, int proxyPort, CancellationToken ct)
+    private static HttpClient RentOrCreateClient(int proxyPort, bool isDownload, out HttpClient? owned)
+    {
+        if (proxyPort <= 0)
+        {
+            owned = null;
+            return isDownload ? DirectDownloadClient : DirectMetaClient;
+        }
+        var handler = new SocketsHttpHandler
+        {
+            AutomaticDecompression = isDownload ? DecompressionMethods.None : DecompressionMethods.All,
+            UseProxy = true,
+            Proxy = new WebProxy($"http://127.0.0.1:{proxyPort}"),
+            ConnectTimeout = TimeSpan.FromSeconds(isDownload ? 15 : 12)
+        };
+        owned = new HttpClient(handler, disposeHandler: true) { Timeout = isDownload ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(20) };
+        owned.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "dart");
+        return owned;
+    }
+
+    private static HttpRequestMessage BuildDownloadRequest(string url, IDictionary<string, string>? headers, string? defaultAccept = null)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Get, url);
+        if (headers != null)
+        {
+            foreach (var (k, v) in headers)
+                req.Headers.TryAddWithoutValidation(k, v);
+        }
+        if (defaultAccept != null && (headers == null || !headers.ContainsKey("Accept")))
+            req.Headers.TryAddWithoutValidation("Accept", defaultAccept);
+        return req;
+    }
+
+    public static async Task<T> ExecuteWithProxyFallbackAsync<T>(string url, int proxyPort, Func<int, Task<T>> action, CancellationToken ct)
     {
         if (ShouldUseLocalProxy(url, proxyPort))
         {
-            try { return await DownloadStringCoreAsync(url, proxyPort, ct).ConfigureAwait(false); }
+            try { return await action(proxyPort).ConfigureAwait(false); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { }
         }
-        return await DownloadStringCoreAsync(url, 0, ct).ConfigureAwait(false);
+        return await action(0).ConfigureAwait(false);
     }
 
-    private static async Task<string> DownloadStringCoreAsync(string url, int proxyPort, CancellationToken ct)
-    {
-        HttpClient client;
-        HttpClient? owned = null;
-        if (proxyPort > 0)
-        {
-            var handler = new SocketsHttpHandler
-            {
-                AutomaticDecompression = DecompressionMethods.All,
-                UseProxy = true,
-                Proxy = new WebProxy($"http://127.0.0.1:{proxyPort}"),
-                ConnectTimeout = TimeSpan.FromSeconds(12)
-            };
-            owned = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(20) };
-            owned.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "dart");
-            client = owned;
-        }
-        else
-        {
-            client = DirectMetaClient;
-        }
+    public static Task<string> DownloadStringAsync(string url, int proxyPort, CancellationToken ct, IDictionary<string, string>? headers = null) =>
+        ExecuteWithProxyFallbackAsync(url, proxyPort, p => DownloadStringCoreAsync(url, p, headers, ct), ct);
 
+    public static Task<byte[]> DownloadBytesAsync(string url, int proxyPort, CancellationToken ct, IDictionary<string, string>? headers = null) =>
+        ExecuteWithProxyFallbackAsync(url, proxyPort, p => DownloadBytesCoreAsync(url, p, headers, ct), ct);
+
+    private static async Task<string> DownloadStringCoreAsync(string url, int proxyPort, IDictionary<string, string>? headers, CancellationToken ct)
+    {
+        var client = RentOrCreateClient(proxyPort, isDownload: false, out var owned);
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.TryAddWithoutValidation("Accept", "application/vnd.github+json, */*");
+            using var req = BuildDownloadRequest(url, headers, "application/vnd.github+json, */*");
             using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             totalCts.CancelAfter(TimeSpan.FromSeconds(25));
             try
@@ -888,24 +935,37 @@ public sealed partial class UpdateService
         }
     }
 
+    private static async Task<byte[]> DownloadBytesCoreAsync(string url, int proxyPort, IDictionary<string, string>? headers, CancellationToken ct)
+    {
+        var client = RentOrCreateClient(proxyPort, isDownload: true, out var owned);
+        try
+        {
+            using var req = BuildDownloadRequest(url, headers);
+            using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            totalCts.CancelAfter(TimeSpan.FromMinutes(2));
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, totalCts.Token).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            return await resp.Content.ReadAsByteArrayAsync(totalCts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            owned?.Dispose();
+        }
+    }
+
     public static async Task DownloadFileAsync(
         string url,
         string destinationPath,
         int proxyPort,
         IProgress<double>? progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        IDictionary<string, string>? headers = null)
     {
-        if (ShouldUseLocalProxy(url, proxyPort))
+        await ExecuteWithProxyFallbackAsync(url, proxyPort, async p =>
         {
-            try
-            {
-                await DownloadFileCoreAsync(url, destinationPath, proxyPort, progress, ct).ConfigureAwait(false);
-                return;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { }
-        }
-        await DownloadFileCoreAsync(url, destinationPath, 0, progress, ct).ConfigureAwait(false);
+            await DownloadFileCoreAsync(url, destinationPath, p, progress, headers, ct).ConfigureAwait(false);
+            return 0;
+        }, ct).ConfigureAwait(false);
     }
 
     private static async Task DownloadFileCoreAsync(
@@ -913,6 +973,7 @@ public sealed partial class UpdateService
         string destinationPath,
         int proxyPort,
         IProgress<double>? progress,
+        IDictionary<string, string>? headers,
         CancellationToken ct)
     {
         var dir = Path.GetDirectoryName(destinationPath);
@@ -921,33 +982,16 @@ public sealed partial class UpdateService
 
         try
         {
-            HttpClient client;
-            HttpClient? owned = null;
-            if (proxyPort > 0)
-            {
-                var handler = new SocketsHttpHandler
-                {
-                    UseProxy = true,
-                    Proxy = new WebProxy($"http://127.0.0.1:{proxyPort}"),
-                    ConnectTimeout = TimeSpan.FromSeconds(15)
-                };
-                owned = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromMinutes(5) };
-                owned.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "dart");
-                client = owned;
-            }
-            else
-            {
-                client = DirectDownloadClient;
-            }
-
+            var client = RentOrCreateClient(proxyPort, isDownload: true, out var owned);
             try
             {
+                using var req = BuildDownloadRequest(url, headers);
                 using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 totalCts.CancelAfter(TimeSpan.FromMinutes(5));
 
                 try
                 {
-                    using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, totalCts.Token).ConfigureAwait(false);
+                    using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, totalCts.Token).ConfigureAwait(false);
                     resp.EnsureSuccessStatusCode();
                     var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
 

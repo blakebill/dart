@@ -61,40 +61,23 @@ public static partial class SubscriptionService
 
     public static void DeduplicateNodeNames(IList<ProxyNode> nodes)
     {
-        var reservedIgnoreCase = AppConstants.ReservedNodeNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var used = new HashSet<string>(StringComparer.Ordinal);
-        var nextSuffix = new Dictionary<string, int>(StringComparer.Ordinal);
-
+        var used = new HashSet<string>(nodes.Count, StringComparer.Ordinal);
+        var nextSuffix = new Dictionary<string, int>(nodes.Count, StringComparer.Ordinal);
         for (var i = 0; i < nodes.Count; i++)
         {
             var baseName = string.IsNullOrWhiteSpace(nodes[i].Name)
                 ? $"{(string.IsNullOrWhiteSpace(nodes[i].Type) ? "node" : nodes[i].Type)} {i + 1}"
                 : nodes[i].Name.Trim();
-
-            var candidate = baseName;
-            if (reservedIgnoreCase.Contains(candidate) || used.Contains(candidate))
-            {
-                var suffix = nextSuffix.GetValueOrDefault(baseName, 2);
-                while (reservedIgnoreCase.Contains($"{baseName} {suffix}") || used.Contains($"{baseName} {suffix}"))
-                    suffix++;
-                candidate = $"{baseName} {suffix}";
-                nextSuffix[baseName] = suffix + 1;
-            }
-            else
-            {
-                nextSuffix[baseName] = 2;
-            }
-
-            used.Add(candidate);
-            nodes[i].Name = candidate;
+            nodes[i].Name = Dart.Core.Converter.CoreConfigBuilder.AllocateUniqueNodeName(baseName, used, nextSuffix);
         }
     }
 
     public static async Task<ParsedSubscriptionResult> ParseContentAsync(string rawText, CancellationToken ct = default)
     {
-        if (Encoding.UTF8.GetByteCount(rawText ?? "") >= 128 * 1024)
-            return await Task.Run(() => ParseContent(rawText ?? ""), ct).ConfigureAwait(false);
-        return ParseContent(rawText ?? "");
+        var text = rawText ?? "";
+        if (text.Length >= 65_536 || Encoding.UTF8.GetByteCount(text) >= 128 * 1024)
+            return await Task.Run(() => ParseContent(text), ct).ConfigureAwait(false);
+        return ParseContent(text);
     }
 
     public static ParsedSubscriptionResult ParseContent(string rawText)
@@ -102,31 +85,23 @@ public static partial class SubscriptionService
         if (string.IsNullOrWhiteSpace(rawText))
             return new ParsedSubscriptionResult { Format = "empty" };
 
-        var candidates = new List<string> { rawText };
-        if (TryMaybeBase64Decode(rawText, out var decoded))
-            candidates.Add(decoded);
+        var hasDecoded = TryMaybeBase64Decode(rawText, out var decoded);
+        var candidates = hasDecoded ? new[] { rawText, decoded } : new[] { rawText };
+        var parsedFast = new bool[candidates.Length];
 
-        foreach (var candidate in candidates)
+        for (var i = 0; i < candidates.Length; i++)
         {
+            var candidate = candidates[i];
             if (!FastClashRegex().IsMatch(candidate)) continue;
+            parsedFast[i] = true;
             var clash = ClashYamlParser.Parse(candidate);
             if (clash.IsClash && (clash.Nodes.Count > 0 || clash.ProxyProviders.Count > 0))
-            {
-                return new ParsedSubscriptionResult
-                {
-                    Format = "clash",
-                    Nodes = clash.Nodes,
-                    PolicyGroups = clash.PolicyGroups,
-                    ClashRules = clash.Rules,
-                    ClashRuleProviders = clash.RuleProviders,
-                    ClashProxyProviders = clash.ProxyProviders,
-                    ClashHosts = clash.Hosts,
-                    ClashDns = clash.Dns
-                };
-            }
+                return ToClashResult(clash);
         }
 
-        var linkNodes = ShareLinkParser.ParseSubscriptionLinks(rawText);
+        // Reuse already-decoded base64 payload directly to avoid decoding multi-MB base64 twice.
+        var linkSource = hasDecoded ? decoded : rawText;
+        var linkNodes = ShareLinkParser.ParseSubscriptionLinks(linkSource, alreadyDecoded: hasDecoded);
         if (linkNodes.Count > 0)
         {
             DeduplicateNodeNames(linkNodes);
@@ -137,27 +112,28 @@ public static partial class SubscriptionService
             };
         }
 
-        foreach (var candidate in candidates)
+        for (var i = 0; i < candidates.Length; i++)
         {
-            var clash = ClashYamlParser.Parse(candidate);
+            if (parsedFast[i]) continue;
+            var clash = ClashYamlParser.Parse(candidates[i]);
             if (clash.Nodes.Count > 0 || clash.ProxyProviders.Count > 0)
-            {
-                return new ParsedSubscriptionResult
-                {
-                    Format = "clash",
-                    Nodes = clash.Nodes,
-                    PolicyGroups = clash.PolicyGroups,
-                    ClashRules = clash.Rules,
-                    ClashRuleProviders = clash.RuleProviders,
-                    ClashProxyProviders = clash.ProxyProviders,
-                    ClashHosts = clash.Hosts,
-                    ClashDns = clash.Dns
-                };
-            }
+                return ToClashResult(clash);
         }
 
         return new ParsedSubscriptionResult { Format = "unknown" };
     }
+
+    private static ParsedSubscriptionResult ToClashResult(ParsedClashDocument clash) => new()
+    {
+        Format = "clash",
+        Nodes = clash.Nodes,
+        PolicyGroups = clash.PolicyGroups,
+        ClashRules = clash.Rules,
+        ClashRuleProviders = clash.RuleProviders,
+        ClashProxyProviders = clash.ProxyProviders,
+        ClashHosts = clash.Hosts,
+        ClashDns = clash.Dns
+    };
 
     public static async Task<FetchedSubscriptionResult> FetchSubscriptionAsync(
         string url,

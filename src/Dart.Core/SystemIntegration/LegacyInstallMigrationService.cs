@@ -319,7 +319,7 @@ public static class LegacyInstallMigrationService
         }
 
         // Never touch symlinks or junctions
-        if (HasReparsePoint(full))
+        if (FileUtils.HasReparsePointInPath(full))
             return false;
 
         // Never touch current Velopack root (or parent/child of it)
@@ -397,29 +397,6 @@ public static class LegacyInstallMigrationService
         }
         catch { }
 
-        return false;
-    }
-
-    private static bool HasReparsePoint(string path)
-    {
-        try
-        {
-            var cur = path;
-            while (!string.IsNullOrEmpty(cur))
-            {
-                if (Directory.Exists(cur))
-                {
-                    var attrs = File.GetAttributes(cur);
-                    if ((attrs & FileAttributes.ReparsePoint) != 0)
-                        return true;
-                }
-                var parent = Path.GetDirectoryName(cur);
-                if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase))
-                    break;
-                cur = parent;
-            }
-        }
-        catch { }
         return false;
     }
 

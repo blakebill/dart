@@ -1,17 +1,19 @@
+using System.Globalization;
 using System.Numerics;
-using System.Runtime.InteropServices;
 using System.Text;
 using Dart.Core.Models;
+using Dart.Core.Runtime;
 using Dart.Core.SystemIntegration;
-using Microsoft.UI.Composition;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.UI;
 using Windows.UI.ViewManagement;
 
@@ -59,12 +61,26 @@ public static class UiKit
 
     public static bool IsDarkTheme { get; private set; }
     public static bool IsHighContrast { get; private set; }
-    public static ElementTheme CurrentElementTheme => IsDarkTheme ? ElementTheme.Dark : ElementTheme.Light;
 
     public static bool AreAnimationsEnabled()
     {
         try { return SharedUiSettings.Value?.AnimationsEnabled ?? true; }
         catch { return true; }
+    }
+
+    private static void SetPalette(Color layer, Color card, Color sub, Color cardBorder, Color subBorder,
+        Color divider, Color primary, Color subtle, Color selBorder, Color selSurf)
+    {
+        LiveLayerSurface.Color = layer;
+        LiveCardSurface.Color = card;
+        LiveSubCardSurface.Color = sub;
+        LiveCardBorder.Color = cardBorder;
+        LiveSubCardBorder.Color = subBorder;
+        LiveDividerBrush.Color = divider;
+        LivePrimaryText.Color = primary;
+        LiveSubtleText.Color = subtle;
+        SelectedAccentBorder.Color = selBorder;
+        SelectedAccentSurface.Color = selSurf;
     }
 
     public static void SyncThemePalette(bool isDark)
@@ -84,49 +100,28 @@ public static class UiKit
 
         if (highContrast && uiSettings != null)
         {
-            // Contrast Themes (Aquatic, Desert, Dusk, Night sky) per PDF pp. 55-57
             var winBg = uiSettings.GetColorValue(UIColorType.Background);
             var winFg = uiSettings.GetColorValue(UIColorType.Foreground);
             var accent = uiSettings.GetColorValue(UIColorType.Accent);
-
-            LiveLayerSurface.Color = winBg;
-            LiveCardSurface.Color = winBg;
-            LiveSubCardSurface.Color = winBg;
-            LiveCardBorder.Color = winFg;
-            LiveSubCardBorder.Color = winFg;
-            LiveDividerBrush.Color = winFg;
-            LivePrimaryText.Color = winFg;
-            LiveSubtleText.Color = winFg;
-            SelectedAccentBorder.Color = accent;
-            SelectedAccentSurface.Color = Color.FromArgb(64, accent.R, accent.G, accent.B);
+            SetPalette(winBg, winBg, winBg, winFg, winFg, winFg, winFg, winFg, accent, Color.FromArgb(64, accent.R, accent.G, accent.B));
             return;
         }
 
         if (isDark)
         {
-            LiveLayerSurface.Color = Color.FromArgb(90, 58, 58, 58);
-            LiveCardSurface.Color = Color.FromArgb(150, 44, 46, 52);
-            LiveSubCardSurface.Color = Color.FromArgb(120, 32, 34, 40);
-            LiveCardBorder.Color = Color.FromArgb(30, 255, 255, 255);
-            LiveSubCardBorder.Color = Color.FromArgb(22, 255, 255, 255);
-            LiveDividerBrush.Color = Color.FromArgb(24, 255, 255, 255);
-            LivePrimaryText.Color = Color.FromArgb(255, 255, 255, 255);
-            LiveSubtleText.Color = Color.FromArgb(200, 205, 214, 226);
-            SelectedAccentBorder.Color = Color.FromArgb(230, 96, 205, 255);
-            SelectedAccentSurface.Color = Color.FromArgb(34, 96, 205, 255);
+            SetPalette(
+                Color.FromArgb(90, 58, 58, 58), Color.FromArgb(150, 44, 46, 52), Color.FromArgb(120, 32, 34, 40),
+                Color.FromArgb(30, 255, 255, 255), Color.FromArgb(22, 255, 255, 255), Color.FromArgb(24, 255, 255, 255),
+                Color.FromArgb(255, 255, 255, 255), Color.FromArgb(200, 205, 214, 226),
+                Color.FromArgb(230, 96, 205, 255), Color.FromArgb(34, 96, 205, 255));
         }
         else
         {
-            LiveLayerSurface.Color = Color.FromArgb(140, 255, 255, 255);
-            LiveCardSurface.Color = Color.FromArgb(200, 255, 255, 255);
-            LiveSubCardSurface.Color = Color.FromArgb(150, 243, 245, 249);
-            LiveCardBorder.Color = Color.FromArgb(22, 0, 0, 0);
-            LiveSubCardBorder.Color = Color.FromArgb(16, 0, 0, 0);
-            LiveDividerBrush.Color = Color.FromArgb(20, 0, 0, 0);
-            LivePrimaryText.Color = Color.FromArgb(232, 0, 0, 0);
-            LiveSubtleText.Color = Color.FromArgb(158, 0, 0, 0);
-            SelectedAccentBorder.Color = Color.FromArgb(216, 0, 103, 192);
-            SelectedAccentSurface.Color = Color.FromArgb(22, 0, 103, 192);
+            SetPalette(
+                Color.FromArgb(140, 255, 255, 255), Color.FromArgb(200, 255, 255, 255), Color.FromArgb(150, 243, 245, 249),
+                Color.FromArgb(22, 0, 0, 0), Color.FromArgb(16, 0, 0, 0), Color.FromArgb(20, 0, 0, 0),
+                Color.FromArgb(232, 0, 0, 0), Color.FromArgb(158, 0, 0, 0),
+                Color.FromArgb(216, 0, 103, 192), Color.FromArgb(22, 0, 103, 192));
         }
     }
 
@@ -165,82 +160,152 @@ public static class UiKit
         IsHighContrast ? SelectedAccentBorder.Color :
         IsDarkTheme ? Color.FromArgb(255, 96, 205, 255) : Color.FromArgb(255, 15, 108, 189);
 
-    private static bool _nextPageEntranceArmed;
-
-    public static void ArmNextPageEntrance(bool shouldAnimate)
-    {
-        _nextPageEntranceArmed = shouldAnimate;
-    }
-
     /// <summary>
-    /// Deterministic, GPU-accelerated Fluent bottom-to-top entrance animation driven directly by
-    /// <see cref="Microsoft.UI.Composition"/> (<c>Visual.Translation</c> + <c>Visual.Opacity</c>).
-    /// Runs after <c>Page.OnNavigatedTo</c> builds the page content so the animation clock starts on
-    /// the compositor commit frame — eliminating intermittent missed animations caused by WinUI 3's
-    /// <c>NavigationThemeTransition</c> on cached pages, rapid clicks, Back navigation, or slow layouts.
+    /// Creates an in-page <see cref="Frame"/> backed by WinUI 3's native <see cref="NavigationThemeTransition"/>
+    /// and <see cref="SlideNavigationTransitionInfo"/> (<see cref="SlideNavigationTransitionEffect.FromRight"/> /
+    /// <see cref="SlideNavigationTransitionEffect.FromLeft"/>) so <see cref="SelectorBar"/> sub-tab switches play
+    /// the authentic outgoing-accelerate + incoming-decelerate transition.
     /// </summary>
-    public static void ApplyArmedPageEntrance(UIElement? target)
+    public static (Frame HostFrame, Action<UIElement, int, bool> NavigateToPane) CreateSubTabFrame(
+        UIElement initialPane,
+        int initialIndex = 0)
     {
-        var shouldAnimate = _nextPageEntranceArmed;
-        _nextPageEntranceArmed = false;
-        if (target == null) return;
-
-        try
+        var hostByPane = new Dictionary<UIElement, Page>();
+        var clip = new RectangleGeometry { Rect = new Windows.Foundation.Rect(0, -16, 4096, 16384) };
+        var frame = new Frame
         {
-            ElementCompositionPreview.SetIsTranslationEnabled(target, true);
-            var visual = ElementCompositionPreview.GetElementVisual(target);
-            visual.StopAnimation("Translation");
-            visual.StopAnimation("Opacity");
+            IsNavigationStackEnabled = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Top,
+            Clip = clip,
+            ContentTransitions = [new NavigationThemeTransition()]
+        };
+        frame.SizeChanged += (_, e) =>
+        {
+            if (e.NewSize.Width > 0)
+                clip.Rect = new Windows.Foundation.Rect(0, -16, e.NewSize.Width, Math.Max(e.NewSize.Height + 64, 8192));
+        };
+        frame.Navigated += (_, e) =>
+        {
+            if (e.Content is not Page hostPage || e.Parameter is not UIElement pane)
+                return;
+            hostPage.HorizontalAlignment = HorizontalAlignment.Stretch;
+            hostPage.VerticalAlignment = VerticalAlignment.Top;
+            if (hostByPane.TryGetValue(pane, out var prevHost) && !ReferenceEquals(prevHost, hostPage))
+                prevHost.Content = null;
+            hostByPane[pane] = hostPage;
+            hostPage.Content = pane;
+        };
 
-            if (!shouldAnimate || !AreAnimationsEnabled())
+        var previousSelectedIndex = initialIndex;
+        frame.Navigate(typeof(Page), initialPane, new SuppressNavigationTransitionInfo());
+
+        void NavigateToPane(UIElement targetPane, int currentSelectedIndex, bool suppressAnimation)
+        {
+            if (currentSelectedIndex == previousSelectedIndex &&
+                frame.Content is Page curPage &&
+                ReferenceEquals(curPage.Content, targetPane))
             {
-                visual.Properties.InsertVector3("Translation", Vector3.Zero);
-                visual.Opacity = 1f;
                 return;
             }
 
-            var compositor = visual.Compositor;
-            // Windows 11 Fluent fast-out-slow-in deceleration curve
-            var ease = compositor.CreateCubicBezierEasingFunction(
-                new Vector2(0.10f, 0.90f),
-                new Vector2(0.20f, 1.00f));
+            NavigationTransitionInfo transitionInfo;
+            if (suppressAnimation || currentSelectedIndex == previousSelectedIndex || !AreAnimationsEnabled())
+            {
+                transitionInfo = new SuppressNavigationTransitionInfo();
+            }
+            else
+            {
+                var slideNavigationTransitionEffect = currentSelectedIndex - previousSelectedIndex > 0
+                    ? SlideNavigationTransitionEffect.FromRight
+                    : SlideNavigationTransitionEffect.FromLeft;
+                transitionInfo = new SlideNavigationTransitionInfo { Effect = slideNavigationTransitionEffect };
+            }
 
-            var slideAnim = compositor.CreateVector3KeyFrameAnimation();
-            slideAnim.InsertKeyFrame(0f, new Vector3(0f, 52f, 0f));
-            slideAnim.InsertKeyFrame(1f, Vector3.Zero, ease);
-            slideAnim.Duration = TimeSpan.FromMilliseconds(280);
-
-            var fadeAnim = compositor.CreateScalarKeyFrameAnimation();
-            fadeAnim.InsertKeyFrame(0f, 0f);
-            fadeAnim.InsertKeyFrame(1f, 1f, ease);
-            fadeAnim.Duration = TimeSpan.FromMilliseconds(180);
-
-            visual.Properties.InsertVector3("Translation", new Vector3(0f, 52f, 0f));
-            visual.Opacity = 0f;
-            visual.StartAnimation("Translation", slideAnim);
-            visual.StartAnimation("Opacity", fadeAnim);
+            previousSelectedIndex = currentSelectedIndex;
+            frame.Navigate(typeof(Page), targetPane, transitionInfo);
         }
-        catch
+
+        return (frame, NavigateToPane);
+    }
+
+    /// <summary>
+    /// Attaches a subtle WinUI 3 Animation Interop <see cref="Microsoft.UI.Composition.SpringVector3NaturalMotionAnimation"/>
+    /// (<c>Target = "Scale"</c>, <see cref="UIElement.StartAnimation"/>) centered on the control.
+    /// </summary>
+    public static void AttachHoverSpringScale(Control target, float hoverScale = 1.045f)
+    {
+        Microsoft.UI.Composition.SpringVector3NaturalMotionAnimation? springAnim = null;
+        var isHovered = false;
+
+        void SyncCenter()
         {
-            // Never allow composition helper issues to block page navigation
+            if (target.ActualWidth > 0 && target.ActualHeight > 0)
+                target.CenterPoint = new Vector3((float)(target.ActualWidth * 0.5), (float)(target.ActualHeight * 0.5), 0f);
         }
+
+        void AnimateScale(float scale)
+        {
+            try
+            {
+                SyncCenter();
+                if (!AreAnimationsEnabled())
+                {
+                    target.Scale = Vector3.One;
+                    return;
+                }
+                if (springAnim == null)
+                {
+                    var compositor = Microsoft.UI.Xaml.Media.CompositionTarget.GetCompositorForCurrentThread();
+                    springAnim = compositor.CreateSpringVector3Animation();
+                    springAnim.Target = "Scale";
+                    springAnim.DampingRatio = 0.65f;
+                    springAnim.Period = TimeSpan.FromMilliseconds(50);
+                }
+                springAnim.FinalValue = new Vector3(scale, scale, 1f);
+                target.StartAnimation(springAnim);
+            }
+            catch
+            {
+                // Never allow composition interop issues to disrupt button interaction
+            }
+        }
+
+        target.SizeChanged += (_, _) => SyncCenter();
+        target.PointerEntered += (_, _) =>
+        {
+            isHovered = true;
+            if (target.IsEnabled)
+                AnimateScale(hoverScale);
+        };
+        target.PointerExited += (_, _) =>
+        {
+            isHovered = false;
+            AnimateScale(1f);
+        };
+        target.PointerCanceled += (_, _) =>
+        {
+            isHovered = false;
+            AnimateScale(1f);
+        };
+        target.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) =>
+        {
+            if (target.IsEnabled)
+                AnimateScale(0.975f);
+        }), handledEventsToo: true);
+        target.AddHandler(UIElement.PointerReleasedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) =>
+        {
+            AnimateScale(isHovered && target.IsEnabled ? hoverScale : 1f);
+        }), handledEventsToo: true);
+        target.IsEnabledChanged += (_, _) =>
+        {
+            if (!target.IsEnabled)
+                AnimateScale(1f);
+        };
     }
 
-    public static NavigationTransitionInfo CreateNavigationTransition(bool drillIn = false)
-    {
-        if (!AreAnimationsEnabled())
-            return new SuppressNavigationTransitionInfo();
-        return drillIn
-            ? new DrillInNavigationTransitionInfo()
-            : new EntranceNavigationTransitionInfo();
-    }
-
-    public static TransitionCollection CreateRepositionTransitions()
-    {
-        if (!AreAnimationsEnabled())
-            return [];
-        return [new RepositionThemeTransition()];
-    }
+    public static TransitionCollection CreateRepositionTransitions() =>
+        AreAnimationsEnabled() ? [new RepositionThemeTransition()] : [];
 
     public static SolidColorBrush CardSurfaceBrush() => LiveCardSurface;
     public static SolidColorBrush CardBorderBrush() => LiveCardBorder;
@@ -248,7 +313,7 @@ public static class UiKit
     public static ContentDialog CreateDialog(XamlRoot xamlRoot, string title) => new()
     {
         XamlRoot = xamlRoot,
-        RequestedTheme = IsHighContrast ? ElementTheme.Default : CurrentElementTheme,
+        RequestedTheme = IsHighContrast ? ElementTheme.Default : (IsDarkTheme ? ElementTheme.Dark : ElementTheme.Light),
         Title = title
     };
 
@@ -542,6 +607,40 @@ public static class UiKit
         return baseColor;
     }
 
+    private static void ApplyIconChipColors(Border chip)
+    {
+        if (chip.Tag is not Color color || chip.Child is not FontIcon icon) return;
+        var dark = chip.ActualTheme == ElementTheme.Default
+            ? IsDarkTheme
+            : chip.ActualTheme == ElementTheme.Dark;
+        var fg = AdaptIconAccentColor(color, dark);
+        var bg = IsHighContrast
+            ? LiveCardSurface.Color
+            : Color.FromArgb(dark ? (byte)42 : (byte)26, fg.R, fg.G, fg.B);
+        icon.Foreground = BrushOf(fg);
+        chip.Background = BrushOf(bg);
+        chip.BorderBrush = IsHighContrast ? LiveCardBorder : null;
+        chip.BorderThickness = IsHighContrast ? new Thickness(1) : new Thickness(0);
+    }
+
+    private static void OnIconChipThemeChanged(FrameworkElement sender, object args)
+    {
+        if (sender is Border chip) ApplyIconChipColors(chip);
+    }
+
+    private static void OnIconChipLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is Border chip) ApplyIconChipColors(chip);
+    }
+
+    public static void UpdateIconChip(Border chip, string glyph, Color color)
+    {
+        if (chip.Child is FontIcon icon)
+            icon.Glyph = glyph;
+        chip.Tag = color;
+        ApplyIconChipColors(chip);
+    }
+
     public static Border MakeIconChip(string glyph, Color color, double boxSize = 36, double iconSize = 16, double radius = 8)
     {
         var icon = new FontIcon
@@ -552,7 +651,7 @@ public static class UiKit
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
-        AutomationProperties.SetAccessibilityView(icon, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
 
         var chip = new Border
         {
@@ -560,27 +659,13 @@ public static class UiKit
             Height = boxSize,
             CornerRadius = new CornerRadius(radius),
             VerticalAlignment = VerticalAlignment.Center,
+            Tag = color,
             Child = icon
         };
 
-        void ApplyChipColors()
-        {
-            var dark = chip.ActualTheme == ElementTheme.Default
-                ? IsDarkTheme
-                : chip.ActualTheme == ElementTheme.Dark;
-            var fg = AdaptIconAccentColor(color, dark);
-            var bg = IsHighContrast
-                ? LiveCardSurface.Color
-                : Color.FromArgb(dark ? (byte)42 : (byte)26, fg.R, fg.G, fg.B);
-            icon.Foreground = BrushOf(fg);
-            chip.Background = BrushOf(bg);
-            chip.BorderBrush = IsHighContrast ? LiveCardBorder : null;
-            chip.BorderThickness = IsHighContrast ? new Thickness(1) : new Thickness(0);
-        }
-
-        ApplyChipColors();
-        chip.ActualThemeChanged += (_, _) => ApplyChipColors();
-        chip.Loaded += (_, _) => ApplyChipColors();
+        ApplyIconChipColors(chip);
+        chip.ActualThemeChanged += OnIconChipThemeChanged;
+        chip.Loaded += OnIconChipLoaded;
         return chip;
     }
 
@@ -628,24 +713,16 @@ public static class UiKit
 
     public static Border MakeBadge(string text, string status = "neutral")
     {
-        var (fg, bg) = GetBadgeColors(status);
-
-        return new Border
+        var label = new TextBlock { FontSize = 11, FontWeight = FontWeights.SemiBold };
+        var badge = new Border
         {
-            Background = BrushOf(bg),
-            BorderBrush = IsHighContrast ? LiveCardBorder : null,
-            BorderThickness = IsHighContrast ? new Thickness(1) : new Thickness(0),
             CornerRadius = new CornerRadius(4),
             Padding = new Thickness(6, 1.5, 6, 1.5),
             VerticalAlignment = VerticalAlignment.Center,
-            Child = new TextBlock
-            {
-                Text = text,
-                FontSize = 11,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = BrushOf(fg)
-            }
+            Child = label
         };
+        ApplyBadgeStyle(badge, label, text, status);
+        return badge;
     }
 
     public static FontIcon FluentIcon(string glyph, double size = 16) => new()
@@ -658,20 +735,18 @@ public static class UiKit
     public static string StripLeadingFlagRunes(string? rawName)
     {
         if (string.IsNullOrWhiteSpace(rawName)) return "";
-        var sb = new StringBuilder(rawName.Length);
-        var skippingLeading = true;
+        var offset = 0;
         foreach (var rune in rawName.EnumerateRunes())
         {
-            if (skippingLeading)
+            if (rune.Value is (>= 0x1F1E6 and <= 0x1F1FF) or 0xFE0F or 0x200D || Rune.IsWhiteSpace(rune))
             {
-                if (rune.Value is (>= 0x1F1E6 and <= 0x1F1FF) or 0xFE0F or 0x200D || Rune.IsWhiteSpace(rune))
-                    continue;
-                skippingLeading = false;
+                offset += rune.Utf16SequenceLength;
+                continue;
             }
-            sb.Append(rune.ToString());
+            break;
         }
-        var cleaned = sb.ToString().Trim();
-        return string.IsNullOrEmpty(cleaned) ? rawName.Trim() : cleaned;
+        var trimmed = rawName.AsSpan(offset).Trim();
+        return trimmed.IsEmpty ? rawName.Trim() : (offset == 0 && trimmed.Length == rawName.Length ? rawName : trimmed.ToString());
     }
 
     public static string CleanStrategyName(string? groupOrNodeName, string lang = "zh")
@@ -715,7 +790,7 @@ public static class UiKit
         {
             if (templatePatched || s is not AutoSuggestBox asb) return;
             asb.ApplyTemplate();
-            if (FindDescendant<TextBox>(asb) is { } tb)
+            if (FindDescendant(asb, static c => c is TextBox) is TextBox tb)
             {
                 templatePatched = true;
                 tb.Height = 32;
@@ -758,28 +833,17 @@ public static class UiKit
         return box;
     }
 
-    private static T? FindDescendant<T>(DependencyObject root) where T : DependencyObject
-    {
-        var count = VisualTreeHelper.GetChildrenCount(root);
-        for (var i = 0; i < count; i++)
-        {
-            var child = VisualTreeHelper.GetChild(root, i);
-            if (child is T match) return match;
-            if (FindDescendant<T>(child) is { } nested) return nested;
-        }
-        return null;
-    }
+    private static DependencyObject? FindDescendantByName(DependencyObject root, string name) =>
+        FindDescendant(root, c => c is FrameworkElement fe && string.Equals(fe.Name, name, StringComparison.Ordinal));
 
-    private static DependencyObject? FindDescendantByName(DependencyObject root, string name)
+    private static DependencyObject? FindDescendant(DependencyObject root, Func<DependencyObject, bool> predicate)
     {
         var count = VisualTreeHelper.GetChildrenCount(root);
         for (var i = 0; i < count; i++)
         {
             var child = VisualTreeHelper.GetChild(root, i);
-            if (child is FrameworkElement fe && string.Equals(fe.Name, name, StringComparison.Ordinal))
-                return fe;
-            if (FindDescendantByName(child, name) is { } nested)
-                return nested;
+            if (predicate(child)) return child;
+            if (FindDescendant(child, predicate) is { } nested) return nested;
         }
         return null;
     }
@@ -844,4 +908,507 @@ public static class UiKit
             defaultExtension: extensions.FirstOrDefault()?.TrimStart('.'),
             filters);
     }
+
+    public static void SetSearchPlaceholder(AutoSuggestBox box, string placeholder)
+    {
+        box.PlaceholderText = placeholder;
+        AutomationProperties.SetName(box, placeholder);
+        ToolTipService.SetToolTip(box, $"{placeholder} (Ctrl+F)");
+    }
+
+    public static void CopyText(string text)
+    {
+        try
+        {
+            var dp = new DataPackage();
+            dp.SetText(text);
+            Clipboard.SetContent(dp);
+        }
+        catch { }
+    }
+
+    public static void CopyTextWithToast(string text, DartController ctrl, string message)
+    {
+        CopyText(text);
+        ctrl.RaiseToast(message, false);
+    }
+
+    public static void CopyTextWithToast(string text, DartController ctrl, string toastEn, string toastZh) =>
+        CopyTextWithToast(text, ctrl, ctrl.Store.CurrentLanguage == "en" ? toastEn : toastZh);
+
+    public static Grid Cols(string spec, double spacing, params FrameworkElement?[] cells)
+    {
+        var g = new Grid { ColumnSpacing = spacing };
+        var parts = spec.Split(',');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var p = parts[i].AsSpan().Trim();
+            GridLength gl;
+            if (p.Equals("Auto", StringComparison.OrdinalIgnoreCase))
+                gl = GridLength.Auto;
+            else if (p.EndsWith('*'))
+                gl = new GridLength(p.Length == 1 ? 1.0 : double.Parse(p[..^1], CultureInfo.InvariantCulture), GridUnitType.Star);
+            else
+                gl = new GridLength(double.Parse(p, CultureInfo.InvariantCulture));
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = gl });
+        }
+        for (var i = 0; i < cells.Length; i++)
+        {
+            if (cells[i] is { } c)
+            {
+                Grid.SetColumn(c, i);
+                g.Children.Add(c);
+            }
+        }
+        return g;
+    }
+
+    public static StackPanel HStack(double spacing, params UIElement[] items)
+    {
+        var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = spacing, VerticalAlignment = VerticalAlignment.Center };
+        foreach (var item in items) sp.Children.Add(item);
+        return sp;
+    }
+
+    public static StackPanel VStack(double spacing, params UIElement[] items)
+    {
+        var sp = new StackPanel { Spacing = spacing };
+        foreach (var item in items) sp.Children.Add(item);
+        return sp;
+    }
+
+    public static TextBlock Txt(string text = "", double size = 12, bool subtle = false, bool bold = false,
+        bool semi = false, bool mono = false, bool wrap = false, bool ellipsis = false)
+    {
+        var tb = new TextBlock
+        {
+            Text = text,
+            FontSize = size,
+            Foreground = subtle ? LiveSubtleText : LivePrimaryText,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        if (bold) tb.FontWeight = FontWeights.Bold;
+        else if (semi) tb.FontWeight = FontWeights.SemiBold;
+        if (mono) tb.FontFamily = MonoFontFamily;
+        if (wrap) tb.TextWrapping = TextWrapping.Wrap;
+        if (ellipsis) tb.TextTrimming = TextTrimming.CharacterEllipsis;
+        return tb;
+    }
+
+    public static void SetA11y(DependencyObject el, string name, string? tip = null)
+    {
+        AutomationProperties.SetName(el, name);
+        ToolTipService.SetToolTip(el, tip ?? name);
+    }
+
+    public static async Task RunSafeAsync(DartController ctrl, Func<Task> action, Control? busyCtrl = null,
+        ProgressRing? ring = null, UIElement? hideIcon = null)
+    {
+        if (busyCtrl != null) busyCtrl.IsEnabled = false;
+        if (hideIcon != null) hideIcon.Visibility = Visibility.Collapsed;
+        if (ring != null) { ring.Visibility = Visibility.Visible; ring.IsActive = true; }
+        try
+        {
+            await action();
+        }
+        catch (OperationSupersededException) { }
+        catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); }
+        finally
+        {
+            if (ring != null) { ring.IsActive = false; ring.Visibility = Visibility.Collapsed; }
+            if (hideIcon != null) hideIcon.Visibility = Visibility.Visible;
+            if (busyCtrl != null) busyCtrl.IsEnabled = true;
+        }
+    }
+
+    public static MenuFlyoutItem MakeMenuItem(string text, string? glyph, Action onClick, bool danger = false)
+    {
+        var item = new MenuFlyoutItem { Text = text };
+        if (!string.IsNullOrEmpty(glyph)) item.Icon = FluentIcon(glyph, 14);
+        if (danger) item.Foreground = BrushOf(AccessibleDangerColor());
+        item.Click += (_, _) => onClick();
+        return item;
+    }
+
+    public static Border MakeEmptyPanel(string text, bool center = false)
+    {
+        var tb = Txt(text, size: 12.5, subtle: true, wrap: true);
+        if (center)
+        {
+            tb.TextAlignment = TextAlignment.Center;
+            tb.HorizontalAlignment = HorizontalAlignment.Center;
+        }
+        return MakePanel(tb, new Thickness(center ? 16 : 12, center ? 22 : 12, center ? 16 : 12, center ? 22 : 12));
+    }
+
+    public static (Grid Header, Action<double> ApplyWidth) CreateReflowCommandHeader(
+        FrameworkElement leftTabs,
+        FrameworkElement badge,
+        FrameworkElement rightActions,
+        double wrapBelowWidth = 680)
+    {
+        leftTabs.VerticalAlignment = VerticalAlignment.Center;
+        badge.VerticalAlignment = VerticalAlignment.Center;
+        rightActions.VerticalAlignment = VerticalAlignment.Center;
+
+        var g = new Grid { ColumnSpacing = 8, RowSpacing = 0 };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(leftTabs, 0); Grid.SetColumn(leftTabs, 0);
+        Grid.SetRow(badge, 0); Grid.SetColumn(badge, 1);
+        Grid.SetRow(rightActions, 0); Grid.SetColumn(rightActions, 2);
+        g.Children.Add(leftTabs); g.Children.Add(badge); g.Children.Add(rightActions);
+
+        var wrapped = false;
+        void ApplyWidth(double w)
+        {
+            if (w <= 0) return;
+            var shouldWrap = w < wrapBelowWidth;
+            if (shouldWrap == wrapped) return;
+            wrapped = shouldWrap;
+            if (shouldWrap && g.RowDefinitions.Count < 2)
+                g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.RowSpacing = shouldWrap ? 6 : 0;
+            Grid.SetRow(rightActions, shouldWrap ? 1 : 0);
+            Grid.SetColumn(rightActions, shouldWrap ? 0 : 2);
+            Grid.SetColumnSpan(rightActions, shouldWrap ? 3 : 1);
+            rightActions.HorizontalAlignment = shouldWrap ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+            if (!shouldWrap)
+            {
+                while (g.RowDefinitions.Count > 1)
+                    g.RowDefinitions.RemoveAt(g.RowDefinitions.Count - 1);
+            }
+        }
+        return (g, ApplyWidth);
+    }
+
+    public static (DropDownButton Button, Action<bool, string> Sync) CreateLocalizedRadioDropDown(
+        string groupName,
+        (string Key, string Zh, string En)[] options,
+        string initialKey,
+        Action<string> onSelect,
+        string? glyph = null,
+        string? accessKey = null)
+    {
+        var label = new TextBlock { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+        var flyout = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+        var items = new RadioMenuFlyoutItem[options.Length];
+        for (var i = 0; i < options.Length; i++)
+        {
+            var opt = options[i];
+            var item = new RadioMenuFlyoutItem { GroupName = groupName, Tag = opt.Key, IsChecked = opt.Key == initialKey };
+            item.Click += (_, _) => onSelect(opt.Key);
+            flyout.Items.Add(item);
+            items[i] = item;
+        }
+        var btn = new DropDownButton
+        {
+            Height = 32,
+            MinHeight = 32,
+            Padding = new Thickness(10, 0, 10, 0),
+            CornerRadius = new CornerRadius(6),
+            VerticalAlignment = VerticalAlignment.Center,
+            Flyout = flyout,
+            Content = string.IsNullOrEmpty(glyph) ? (object)label : HStack(6, FluentIcon(glyph, 13), label)
+        };
+        if (!string.IsNullOrEmpty(accessKey)) btn.AccessKey = accessKey;
+
+        void Sync(bool isEn, string currentKey)
+        {
+            for (var i = 0; i < options.Length; i++)
+            {
+                var text = isEn ? options[i].En : options[i].Zh;
+                items[i].Text = text;
+                var match = options[i].Key == currentKey;
+                items[i].IsChecked = match;
+                if (match) label.Text = text;
+            }
+        }
+        return (btn, Sync);
+    }
+
+    public static void SyncRepeater(
+        ItemsRepeater repeater,
+        int newCount,
+        ref int lastCount,
+        Action<UIElement, int> bindRealized)
+    {
+        if (newCount == lastCount && newCount > 0)
+        {
+            for (var i = 0; i < newCount; i++)
+            {
+                if (repeater.TryGetElement(i) is { } el)
+                    bindRealized(el, i);
+            }
+            return;
+        }
+        lastCount = newCount;
+        repeater.ItemsSource = AotItemsVector.FromCount(newCount);
+    }
+
+    public static T StyleCardPanel<T>(T panel, Thickness? padding = null, double cornerRadius = 6) where T : Panel
+    {
+        var pad = padding ?? new Thickness(10, 6, 10, 6);
+        var cr = new CornerRadius(cornerRadius);
+        var bt = new Thickness(1);
+        panel.Background = LiveCardSurface;
+        if (panel is Grid g)
+        {
+            g.BorderBrush = LiveCardBorder;
+            g.BorderThickness = bt;
+            g.CornerRadius = cr;
+            g.Padding = pad;
+        }
+        else if (panel is StackPanel sp)
+        {
+            sp.BorderBrush = LiveCardBorder;
+            sp.BorderThickness = bt;
+            sp.CornerRadius = cr;
+            sp.Padding = pad;
+        }
+        return panel;
+    }
+
+    public static (Grid Container, TextBlock[] Labels, TextBlock[] Values, Action<double> ApplyWidth) CreateKpiStrip(
+        int count,
+        double wrapBelowWidth = 660,
+        UIElement[]? customValueElements = null)
+    {
+        var grid = new Grid { ColumnSpacing = 8, RowSpacing = 0 };
+        for (var i = 0; i < count; i++)
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var labels = new TextBlock[count];
+        var values = new TextBlock[count];
+        var cards = new Border[count];
+        for (var i = 0; i < count; i++)
+        {
+            labels[i] = new TextBlock { FontSize = 11.5, Foreground = LiveSubtleText, TextTrimming = TextTrimming.CharacterEllipsis };
+            values[i] = new TextBlock { FontSize = 18, FontWeight = FontWeights.Bold, Foreground = LivePrimaryText, TextTrimming = TextTrimming.CharacterEllipsis };
+            var valHost = customValueElements != null && i < customValueElements.Length && customValueElements[i] != null
+                ? customValueElements[i]
+                : values[i];
+            cards[i] = MakePanel(new StackPanel { Spacing = 3, Children = { labels[i], valHost } }, new Thickness(12, 8, 12, 8));
+            Grid.SetColumn(cards[i], i);
+            Grid.SetRow(cards[i], 0);
+            grid.Children.Add(cards[i]);
+        }
+
+        var wrapped = false;
+        void ApplyWidth(double width)
+        {
+            if (width <= 0) return;
+            var shouldWrap = count >= 4 && width < wrapBelowWidth;
+            if (shouldWrap == wrapped) return;
+            wrapped = shouldWrap;
+            var targetCols = shouldWrap ? 2 : count;
+            var targetRows = shouldWrap ? (count + 1) / 2 : 1;
+            while (grid.ColumnDefinitions.Count < targetCols)
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            while (grid.RowDefinitions.Count < targetRows)
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            for (var i = 0; i < count; i++)
+            {
+                Grid.SetRow(cards[i], shouldWrap ? i / 2 : 0);
+                Grid.SetColumn(cards[i], shouldWrap ? i % 2 : i);
+            }
+            while (grid.ColumnDefinitions.Count > targetCols)
+                grid.ColumnDefinitions.RemoveAt(grid.ColumnDefinitions.Count - 1);
+            while (grid.RowDefinitions.Count > targetRows)
+                grid.RowDefinitions.RemoveAt(grid.RowDefinitions.Count - 1);
+            grid.RowSpacing = shouldWrap ? 8 : 0;
+        }
+
+        return (grid, labels, values, ApplyWidth);
+    }
+
+    public static (Grid Header, Action<double> ApplyWidth) CreateReflowHeaderBar(
+        FrameworkElement left,
+        FrameworkElement right,
+        double wrapBelowWidth = 680,
+        double columnSpacing = 10,
+        double rowSpacing = 8)
+    {
+        left.VerticalAlignment = VerticalAlignment.Center;
+        right.VerticalAlignment = VerticalAlignment.Center;
+
+        var grid = new Grid { ColumnSpacing = columnSpacing, RowSpacing = 0 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        Grid.SetRow(left, 0);
+        Grid.SetColumn(left, 0);
+        Grid.SetRow(right, 0);
+        Grid.SetColumn(right, 1);
+        grid.Children.Add(left);
+        grid.Children.Add(right);
+
+        var wrapped = false;
+        void ApplyWidth(double width)
+        {
+            if (width <= 0) return;
+            var shouldWrap = width < wrapBelowWidth;
+            if (shouldWrap == wrapped) return;
+            wrapped = shouldWrap;
+            if (shouldWrap && grid.RowDefinitions.Count < 2)
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowSpacing = shouldWrap ? rowSpacing : 0;
+            Grid.SetColumnSpan(left, shouldWrap ? 2 : 1);
+            Grid.SetRow(right, shouldWrap ? 1 : 0);
+            Grid.SetColumn(right, shouldWrap ? 0 : 1);
+            Grid.SetColumnSpan(right, shouldWrap ? 2 : 1);
+            right.HorizontalAlignment = shouldWrap ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+            if (!shouldWrap)
+            {
+                while (grid.RowDefinitions.Count > 1)
+                    grid.RowDefinitions.RemoveAt(grid.RowDefinitions.Count - 1);
+            }
+        }
+
+        return (grid, ApplyWidth);
+    }
+
+    public static Button CreateToolbarButton(string glyph, string label, bool accent = false) =>
+        CreateToolbarButton(glyph, label, out _, accent);
+
+    public static Button CreateToolbarButton(string glyph, string label, out TextBlock labelBlock, bool accent = false)
+    {
+        labelBlock = new TextBlock { Text = label, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+        var content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            Children = { FluentIcon(glyph, 13), labelBlock }
+        };
+        var btn = new Button
+        {
+            Height = 32,
+            Padding = new Thickness(10, 0, 10, 0),
+            Content = content
+        };
+        if (accent && TryGetStyle("AccentButtonStyle") is { } style)
+            btn.Style = style;
+        return btn;
+    }
+
+    public static (Grid Track, ColumnDefinition FillCol, ColumnDefinition RestCol, Border FillBar) CreateProportionalTrack(
+        Brush fillBrush,
+        double height = 4,
+        double cornerRadius = 2)
+    {
+        var fillCol = new ColumnDefinition { Width = new GridLength(0, GridUnitType.Star) };
+        var restCol = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
+        var track = new Grid
+        {
+            Height = height,
+            CornerRadius = new CornerRadius(cornerRadius),
+            Background = LiveSubCardBorder,
+            ColumnDefinitions = { fillCol, restCol }
+        };
+        var bar = new Border
+        {
+            Background = fillBrush,
+            CornerRadius = new CornerRadius(cornerRadius)
+        };
+        Grid.SetColumn(bar, 0);
+        track.Children.Add(bar);
+        return (track, fillCol, restCol, bar);
+    }
+
+    public static void SetProportionalTrack(ColumnDefinition fillCol, ColumnDefinition restCol, double ratio)
+    {
+        var clamped = Math.Clamp(ratio, 0.0, 1.0);
+        fillCol.Width = new GridLength(clamped, GridUnitType.Star);
+        restCol.Width = new GridLength(Math.Max(0.0001, 1.0 - clamped), GridUnitType.Star);
+    }
+}
+
+/// <summary>
+/// Cached zero-churn badge control for high-frequency polling rows and cards.
+/// Derives from Grid (Border is sealed in WinUI 3) to avoid wrapper overhead.
+/// </summary>
+internal sealed partial class BadgeSlot : Grid
+{
+    private readonly TextBlock _label;
+    private string? _text;
+    private string? _status;
+    private int _themeKey = -1;
+
+    public BadgeSlot(string text = "", string status = "neutral", double fontSize = 11)
+    {
+        CornerRadius = new CornerRadius(4);
+        Padding = new Thickness(6, 1.5, 6, 1.5);
+        VerticalAlignment = VerticalAlignment.Center;
+        _label = new TextBlock { FontSize = fontSize, FontWeight = FontWeights.SemiBold };
+        Children.Add(_label);
+        if (!string.IsNullOrEmpty(text))
+            Set(text, status);
+    }
+
+    public void Set(string text, string status = "neutral")
+    {
+        var themeKey = (UiKit.IsDarkTheme ? 1 : 0) | (UiKit.IsHighContrast ? 2 : 0);
+        if (themeKey == _themeKey &&
+            string.Equals(_status, status, StringComparison.Ordinal) &&
+            string.Equals(_text, text, StringComparison.Ordinal))
+        {
+            return;
+        }
+        _themeKey = themeKey;
+        _status = status;
+        _text = text;
+        var (fg, bg) = UiKit.GetBadgeColors(status);
+        Background = UiKit.BrushOf(bg);
+        BorderBrush = UiKit.IsHighContrast ? UiKit.CardBorderBrush() : null;
+        BorderThickness = UiKit.IsHighContrast ? new Thickness(1) : new Thickness(0);
+        _label.Text = text;
+        _label.Foreground = UiKit.BrushOf(fg);
+    }
+
+    public void SetVisible(bool visible)
+    {
+        var target = visible ? Visibility.Visible : Visibility.Collapsed;
+        if (Visibility != target) Visibility = target;
+    }
+}
+
+/// <summary>
+/// Non-generic NativeAOT/CsWinRT-safe pooling IElementFactory for WinUI 3 ItemsRepeater.
+/// </summary>
+internal sealed partial class PooledElementFactory : IElementFactory
+{
+    private readonly Func<UIElement> _create;
+    private readonly Action<UIElement>? _onRecycle;
+    private readonly int _maxPool;
+    private readonly Stack<UIElement> _pool = new();
+
+    public PooledElementFactory(Func<UIElement> create, Action<UIElement>? onRecycle = null, int maxPool = 16)
+    {
+        _create = create;
+        _onRecycle = onRecycle;
+        _maxPool = Math.Max(0, maxPool);
+    }
+
+    public int CreatedCount { get; private set; }
+
+    public UIElement GetElement(ElementFactoryGetArgs args)
+    {
+        if (_pool.Count > 0) return _pool.Pop();
+        CreatedCount++;
+        return _create();
+    }
+
+    public void RecycleElement(ElementFactoryRecycleArgs args)
+    {
+        if (args.Element is not { } el) return;
+        _onRecycle?.Invoke(el);
+        if (_pool.Count < _maxPool)
+            _pool.Push(el);
+    }
+
+    public void TrimPool() => _pool.Clear();
 }

@@ -21,7 +21,6 @@ public sealed class ProfileHistoryStore
     {
         DirectoryPath = Path.Combine(rootDirectory, "profile-history");
         Directory.CreateDirectory(DirectoryPath);
-        Prune();
     }
 
     private string EntryPath(string profileId)

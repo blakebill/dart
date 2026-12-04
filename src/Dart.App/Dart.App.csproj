@@ -23,6 +23,7 @@
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
     <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL2046;IL2050;IL3050;IL3051;SYSLIB1054</WarningsAsErrors>
     <PublishAot Condition="'$(EnableNativeAot)' == 'true'">true</PublishAot>
+    <IlcFoldIdenticalMethodBodies Condition="'$(PublishAot)' == 'true'">true</IlcFoldIdenticalMethodBodies>
     <DebugType Condition="'$(PublishAot)' == 'true'">none</DebugType>
     <CopyOutputSymbolsToPublishDirectory Condition="'$(Configuration)' == 'Release'">false</CopyOutputSymbolsToPublishDirectory>
     <WindowsSdkPackageVersion>10.0.22621.57</WindowsSdkPackageVersion>

@@ -101,6 +101,9 @@ public sealed class ProxyNode
     public string? ProviderName { get; set; }
     public Dictionary<string, JsonElement>? RawProxy { get; set; }
 
+    [JsonIgnore]
+    public string? CustomNodeId { get; set; }
+
     [JsonPropertyName("mihomoProxy")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, JsonElement>? LegacyMihomoProxy
@@ -149,8 +152,30 @@ public sealed class ProxyNode
         IdleTimeout = IdleTimeout,
         MinIdleSession = MinIdleSession,
         ProviderName = ProviderName,
-        RawProxy = RawProxy != null ? new Dictionary<string, JsonElement>(RawProxy, StringComparer.Ordinal) : null
+        RawProxy = RawProxy != null ? new Dictionary<string, JsonElement>(RawProxy, StringComparer.Ordinal) : null,
+        CustomNodeId = CustomNodeId
     };
+}
+
+public sealed class CustomNodeRecord
+{
+    public string Id { get; set; } = "";
+    public bool Enabled { get; set; } = true;
+    public long UpdatedAt { get; set; }
+    public ProxyNode Node { get; set; } = new();
+
+    public CustomNodeRecord Clone()
+    {
+        var clonedNode = Node.Clone();
+        clonedNode.CustomNodeId = Id;
+        return new CustomNodeRecord
+        {
+            Id = Id,
+            Enabled = Enabled,
+            UpdatedAt = UpdatedAt,
+            Node = clonedNode
+        };
+    }
 }
 
 public sealed class PolicyGroup
@@ -356,6 +381,26 @@ public class SubscriptionMetadata
 
     [JsonIgnore]
     public bool CanRollback { get; set; }
+
+    public void CopyMetadataTo(SubscriptionMetadata dst)
+    {
+        dst.Id = Id;
+        dst.Name = Name;
+        dst.Url = Url;
+        dst.Format = Format;
+        dst.AutoUpdateMinutes = AutoUpdateMinutes;
+        dst.UpdateViaProxy = UpdateViaProxy;
+        dst.AutoUpdateLastAttemptAt = AutoUpdateLastAttemptAt;
+        dst.UserInfo = UserInfo?.Clone();
+        dst.UpdatedAt = UpdatedAt;
+        dst.ConfigHash = ConfigHash;
+        dst.NodeCount = NodeCount;
+        dst.ProviderCount = ProviderCount;
+        dst.FallbackNodes = FallbackNodes is { Count: > 0 }
+            ? FallbackNodes.Where(static f => f != null && !string.IsNullOrWhiteSpace(f.Name)).Select(static f => f.Clone()).ToList()
+            : null;
+        dst.CanRollback = CanRollback;
+    }
 }
 
 public sealed class SubscriptionIndexEntry : SubscriptionMetadata
@@ -402,6 +447,9 @@ public sealed class SubscriptionPayload
     public Dictionary<string, List<string>> ClashHosts { get; set; } = new(StringComparer.Ordinal);
     public ProfileDnsConfig? ClashDns { get; set; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool DnsChecked { get; set; }
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Raw { get; set; }
 }
@@ -419,63 +467,58 @@ public sealed class HydratedSubscription : SubscriptionMetadata
     public ProfileDnsConfig? ClashDns { get; set; }
     public string? Raw { get; set; }
 
+    public SubscriptionPayload ToPayload(string? raw = null, bool dnsChecked = true) => new()
+    {
+        Nodes = Nodes ?? [],
+        PolicyGroups = PolicyGroups ?? [],
+        ClashRules = ClashRules ?? [],
+        ClashRuleProviders = ClashRuleProviders ?? new(StringComparer.Ordinal),
+        ClashProxyProviders = ClashProxyProviders ?? new(StringComparer.Ordinal),
+        ClashHosts = ClashHosts ?? new(StringComparer.Ordinal),
+        ClashDns = ClashDns,
+        DnsChecked = dnsChecked,
+        Raw = raw
+    };
+
     public HydratedSubscription Clone(bool includeRaw)
     {
-        var srcProviders = ClashProxyProviders ?? new(StringComparer.Ordinal);
-        var copyProviders = new Dictionary<string, Dictionary<string, JsonElement>>(srcProviders.Count, StringComparer.Ordinal);
-        foreach (var (k, v) in srcProviders)
+        var copyProviders = new Dictionary<string, Dictionary<string, JsonElement>>(ClashProxyProviders?.Count ?? 0, StringComparer.Ordinal);
+        if (ClashProxyProviders != null)
         {
-            if (!string.IsNullOrWhiteSpace(k) && v != null)
-                copyProviders[k] = new Dictionary<string, JsonElement>(v, StringComparer.Ordinal);
+            foreach (var (k, v) in ClashProxyProviders)
+                if (!string.IsNullOrWhiteSpace(k) && v != null)
+                    copyProviders[k] = new Dictionary<string, JsonElement>(v, StringComparer.Ordinal);
         }
 
-        var srcRuleProviders = ClashRuleProviders ?? new(StringComparer.Ordinal);
-        var copyRuleProviders = new Dictionary<string, RuleProviderDef>(srcRuleProviders.Count, StringComparer.Ordinal);
-        foreach (var (k, v) in srcRuleProviders)
+        var copyRuleProviders = new Dictionary<string, RuleProviderDef>(ClashRuleProviders?.Count ?? 0, StringComparer.Ordinal);
+        if (ClashRuleProviders != null)
         {
-            if (!string.IsNullOrWhiteSpace(k) && v != null)
-                copyRuleProviders[k] = v.Clone();
+            foreach (var (k, v) in ClashRuleProviders)
+                if (!string.IsNullOrWhiteSpace(k) && v != null)
+                    copyRuleProviders[k] = v.Clone();
         }
 
-        var srcHosts = ClashHosts ?? new(StringComparer.Ordinal);
-        var copyHosts = new Dictionary<string, List<string>>(srcHosts.Count, StringComparer.Ordinal);
-        foreach (var (k, v) in srcHosts)
+        var copyHosts = new Dictionary<string, List<string>>(ClashHosts?.Count ?? 0, StringComparer.Ordinal);
+        if (ClashHosts != null)
         {
-            if (!string.IsNullOrWhiteSpace(k) && v is { Count: > 0 })
-                copyHosts[k] = [.. v];
+            foreach (var (k, v) in ClashHosts)
+                if (!string.IsNullOrWhiteSpace(k) && v is { Count: > 0 })
+                    copyHosts[k] = [.. v];
         }
 
-        var nodes = (Nodes ?? []).Where(static n => n != null).Select(n => n.Clone()).ToList();
-        var groups = (PolicyGroups ?? []).Where(static g => g != null).Select(g => g.Clone()).ToList();
-        var rules = (ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r)).ToList();
-
-        return new HydratedSubscription
+        var copy = new HydratedSubscription
         {
-            Id = Id,
-            Name = Name,
-            Url = Url,
-            Format = Format,
-            AutoUpdateMinutes = AutoUpdateMinutes,
-            UpdateViaProxy = UpdateViaProxy,
-            AutoUpdateLastAttemptAt = AutoUpdateLastAttemptAt,
-            UserInfo = UserInfo?.Clone(),
-            UpdatedAt = UpdatedAt,
-            ConfigHash = ConfigHash,
-            NodeCount = NodeCount,
-            ProviderCount = ProviderCount,
-            FallbackNodes = FallbackNodes is { Count: > 0 }
-                ? FallbackNodes.Where(static f => f != null && !string.IsNullOrWhiteSpace(f.Name)).Select(f => f.Clone()).ToList()
-                : null,
-            CanRollback = CanRollback,
-            Nodes = nodes,
-            PolicyGroups = groups,
-            ClashRules = rules,
+            Nodes = (Nodes ?? []).Where(static n => n != null).Select(static n => n.Clone()).ToList(),
+            PolicyGroups = (PolicyGroups ?? []).Where(static g => g != null).Select(static g => g.Clone()).ToList(),
+            ClashRules = (ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r)).ToList(),
             ClashRuleProviders = copyRuleProviders,
             ClashProxyProviders = copyProviders,
             ClashHosts = copyHosts,
             ClashDns = ClashDns?.Clone(),
             Raw = includeRaw ? Raw : null
         };
+        CopyMetadataTo(copy);
+        return copy;
     }
 }
 
@@ -546,17 +589,9 @@ public sealed class ProfileHistoryEnvelope
 public sealed class ProfileUpdateSummary
 {
     public bool Changed { get; set; }
-    public int NodesBefore { get; set; }
     public int NodesAfter { get; set; }
     public int NodesAdded { get; set; }
     public int NodesRemoved { get; set; }
-    public int NodesChanged { get; set; }
-    public int GroupsBefore { get; set; }
-    public int GroupsAfter { get; set; }
-    public int RulesBefore { get; set; }
-    public int RulesAfter { get; set; }
-    public int ProvidersBefore { get; set; }
-    public int ProvidersAfter { get; set; }
 }
 
 public sealed class BackupDocument
@@ -579,6 +614,7 @@ public sealed class BackupData
 
     public List<HydratedCustomRuleSet> CustomRuleSets { get; set; } = [];
     public List<LocalRuleRecord> LocalRules { get; set; } = [];
+    public List<CustomNodeRecord> CustomNodes { get; set; } = [];
 }
 
 public sealed class BackupSummary
@@ -590,6 +626,7 @@ public sealed class BackupSummary
     public string CreatedAt { get; set; } = "";
     public int Configs { get; set; }
     public int Nodes { get; set; }
+    public int CustomNodes { get; set; }
     public int Providers { get; set; }
     public int RemoteRules { get; set; }
     public int LocalRules { get; set; }

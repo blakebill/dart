@@ -1,10 +1,11 @@
+using System.Collections.Frozen;
 using System.Globalization;
 
 namespace Dart.Core.Localization;
 
 public static class I18n
 {
-    private static readonly Dictionary<string, (string Zh, string En)> Strings = new(StringComparer.Ordinal)
+    private static readonly FrozenDictionary<string, (string Zh, string En)> Strings = new Dictionary<string, (string Zh, string En)>(StringComparer.Ordinal)
     {
         // Nav & Sidebar
         ["nav.settings"] = ("设置", "Settings"),
@@ -117,7 +118,7 @@ public static class I18n
         ["tray.proxyMode"] = ("代理模式", "Proxy mode"),
         ["tray.showWindow"] = ("显示窗口", "Show window"),
         ["tray.quit"] = ("退出", "Quit")
-    };
+    }.ToFrozenDictionary(StringComparer.Ordinal);
 
     internal static IReadOnlyCollection<string> AllKeys => Strings.Keys;
 

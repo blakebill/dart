@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -231,6 +232,7 @@ public sealed partial class SmartSelectionEngine
 
     private readonly string _stateFilePath;
     private readonly Lock _gate = new();
+    private readonly Lock _flushIoLock = new();
     private SmartStoreDocument _storeDoc = new();
     private string _currentContextHash = "";
     private SmartModeParameters _params = SmartModeParameters.ForMode("balanced");
@@ -300,6 +302,7 @@ public sealed partial class SmartSelectionEngine
         if (samples.Count == 0) return;
         var now = nowOverride ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
+        byte[]? bytesToFlush;
         lock (_gate)
         {
             var ctx = GetCurrentContextLocked(now);
@@ -386,8 +389,9 @@ public sealed partial class SmartSelectionEngine
             }
 
             _dirty = true;
-            MaybeFlushLocked(now, force: false);
+            bytesToFlush = PrepareFlushBytesLocked(now, force: false);
         }
+        WritePreparedFlushBytes(bytesToFlush);
     }
 
     public string? ChooseBestNode(
@@ -710,11 +714,13 @@ public sealed partial class SmartSelectionEngine
 
     public void Flush()
     {
+        byte[]? bytesToFlush;
         lock (_gate)
         {
             if (!_dirty) return;
-            MaybeFlushLocked(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), force: true);
+            bytesToFlush = PrepareFlushBytesLocked(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), force: true);
         }
+        WritePreparedFlushBytes(bytesToFlush);
     }
 
     // --- Internal Math & Persistence Helpers ---
@@ -1158,8 +1164,33 @@ public sealed partial class SmartSelectionEngine
         }
     }
 
+    private static readonly Lock NetFpCacheLock = new();
+    private static string? _cachedNetFp;
+    private static long _cachedNetFpUntilMs;
+    private static bool _netChangeSubscribed;
+
     public static string ComputeNetworkFingerprint()
     {
+        var nowMs = Environment.TickCount64;
+        lock (NetFpCacheLock)
+        {
+            if (!_netChangeSubscribed)
+            {
+                _netChangeSubscribed = true;
+                try
+                {
+                    NetworkChange.NetworkAddressChanged += static (_, _) =>
+                    {
+                        lock (NetFpCacheLock) _cachedNetFpUntilMs = 0;
+                    };
+                }
+                catch { }
+            }
+            if (_cachedNetFp != null && nowMs < _cachedNetFpUntilMs)
+                return _cachedNetFp;
+        }
+
+        string computed;
         try
         {
             var parts = new List<string>();
@@ -1195,20 +1226,49 @@ public sealed partial class SmartSelectionEngine
                 }
             }
             parts.Sort(StringComparer.Ordinal);
-            return string.Join(';', parts);
+            computed = string.Join(';', parts);
         }
         catch
         {
-            return "default-network";
+            computed = "default-network";
         }
+
+        lock (NetFpCacheLock)
+        {
+            _cachedNetFp = computed;
+            _cachedNetFpUntilMs = nowMs + 3_000;
+        }
+        return computed;
     }
 
     private static double Median(List<double> values)
     {
-        if (values.Count == 0) return 0;
-        var sorted = values.OrderBy(x => x).ToArray();
-        var mid = sorted.Length / 2;
-        return sorted.Length % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
+        var count = values.Count;
+        if (count == 0) return 0;
+        if (count == 1) return values[0];
+
+        if (count <= 64)
+        {
+            Span<double> buf = stackalloc double[count];
+            for (var i = 0; i < count; i++) buf[i] = values[i];
+            buf.Sort();
+            var mid = count / 2;
+            return (count & 1) == 1 ? buf[mid] : (buf[mid - 1] + buf[mid]) * 0.5;
+        }
+
+        var rented = ArrayPool<double>.Shared.Rent(count);
+        try
+        {
+            var span = rented.AsSpan(0, count);
+            values.CopyTo(rented, 0);
+            span.Sort();
+            var mid = count / 2;
+            return (count & 1) == 1 ? span[mid] : (span[mid - 1] + span[mid]) * 0.5;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(rented);
+        }
     }
 
     private void PruneContextsLocked()
@@ -1233,17 +1293,8 @@ public sealed partial class SmartSelectionEngine
             if (info.Length == 0 || info.Length > MaxFileBytes * 2) return;
 
             var rawBytes = File.ReadAllBytes(_stateFilePath);
-            using var jsonDoc = JsonDocument.Parse(rawBytes);
-            var root = jsonDoc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("version", out var verEl) ||
-                verEl.ValueKind != JsonValueKind.Number ||
-                !verEl.TryGetInt32(out var ver) || ver != 1 ||
-                !root.TryGetProperty("contexts", out var ctxEl) ||
-                ctxEl.ValueKind != JsonValueKind.Object)
+            if (rawBytes.AsSpan().IndexOf("\"version\""u8) < 0 || rawBytes.AsSpan().IndexOf("\"contexts\""u8) < 0)
             {
-                // Legacy or incompatible smart-model-state.json shape (e.g. array-based contexts from older Electron Dart):
-                // reset cleanly on disk so subsequent startups never fail deserialization.
                 ResetIncompatibleStateFileOnDisk();
                 return;
             }
@@ -1255,7 +1306,9 @@ public sealed partial class SmartSelectionEngine
                 _storeDoc = doc;
             }
             else
+            {
                 ResetIncompatibleStateFileOnDisk();
+            }
         }
         catch
         {
@@ -1325,9 +1378,9 @@ public sealed partial class SmartSelectionEngine
         }
     }
 
-    private void MaybeFlushLocked(long now, bool force)
+    private byte[]? PrepareFlushBytesLocked(long now, bool force)
     {
-        if (!force && now - _lastSavedAt < 60_000) return;
+        if (!force && now - _lastSavedAt < 60_000) return null;
         try
         {
             PruneContextsLocked();
@@ -1342,14 +1395,23 @@ public sealed partial class SmartSelectionEngine
                 _storeDoc.Contexts.Remove(victim);
                 bytes = JsonSerializer.SerializeToUtf8Bytes(_storeDoc, DartJsonContext.Compact.SmartStoreDocument);
             }
-            if (bytes.Length <= MaxFileBytes)
-                FileUtils.WriteBytesAtomic(_stateFilePath, bytes);
             _lastSavedAt = now;
             _dirty = false;
+            return bytes.Length <= MaxFileBytes ? bytes : null;
         }
         catch
         {
-            // Ignore transient persistence errors
+            return null;
+        }
+    }
+
+    private void WritePreparedFlushBytes(byte[]? bytes)
+    {
+        if (bytes == null) return;
+        lock (_flushIoLock)
+        {
+            try { FileUtils.WriteBytesAtomic(_stateFilePath, bytes); }
+            catch { }
         }
     }
 }

@@ -4,7 +4,7 @@ public static class AppConstants
 {
     public const string AppName = "Dart Network Control";
     public const string ShortName = "Dart";
-    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "2.3.0";
+    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "2.3.3";
 
     internal static string? NormalizeVersionString(string? raw)
     {

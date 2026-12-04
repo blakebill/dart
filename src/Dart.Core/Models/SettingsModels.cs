@@ -121,6 +121,7 @@ public sealed class AppStoreIndex
     public string? ActiveSub { get; set; }
     public List<CustomRuleSetIndexEntry> CustomRuleSets { get; set; } = [];
     public List<LocalRuleRecord> LocalRules { get; set; } = [];
+    public List<CustomNodeRecord> CustomNodes { get; set; } = [];
     public bool LastRunning { get; set; }
     public string? OwnedSystemProxyServer { get; set; }
     public ProxyRegistrySnapshot? OwnedSystemProxyRestore { get; set; }

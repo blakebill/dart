@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Text;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -28,13 +30,13 @@ public static class Fingerprints
     {
         var payload = new SubscriptionPayload
         {
-            Nodes = [.. nodes],
-            PolicyGroups = [.. policyGroups],
-            ClashRules = [.. clashRules],
-            ClashRuleProviders = new Dictionary<string, RuleProviderDef>(ruleProviders, StringComparer.Ordinal),
-            ClashProxyProviders = new Dictionary<string, Dictionary<string, JsonElement>>(proxyProviders, StringComparer.Ordinal),
-            ClashHosts = clashHosts != null ? new Dictionary<string, List<string>>(clashHosts, StringComparer.Ordinal) : new(StringComparer.Ordinal),
-            ClashDns = clashDns?.Clone()
+            Nodes = nodes is List<ProxyNode> nl ? nl : [.. nodes],
+            PolicyGroups = policyGroups is List<PolicyGroup> gl ? gl : [.. policyGroups],
+            ClashRules = clashRules is List<string> rl ? rl : [.. clashRules],
+            ClashRuleProviders = ruleProviders is Dictionary<string, RuleProviderDef> rp ? rp : new Dictionary<string, RuleProviderDef>(ruleProviders, StringComparer.Ordinal),
+            ClashProxyProviders = proxyProviders is Dictionary<string, Dictionary<string, JsonElement>> pp ? pp : new Dictionary<string, Dictionary<string, JsonElement>>(proxyProviders, StringComparer.Ordinal),
+            ClashHosts = clashHosts is Dictionary<string, List<string>> ch ? ch : (clashHosts != null ? new Dictionary<string, List<string>>(clashHosts, StringComparer.Ordinal) : new(StringComparer.Ordinal)),
+            ClashDns = clashDns
         };
         var elem = JsonSerializer.SerializeToElement(payload, DartJsonContext.Compact.SubscriptionPayload);
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -45,61 +47,55 @@ public static class Fingerprints
     public static string ConfigFingerprint(HydratedSubscription sub) =>
         ConfigFingerprint(sub.Nodes, sub.PolicyGroups, sub.ClashRules, sub.ClashRuleProviders, sub.ClashProxyProviders, sub.ClashHosts, sub.ClashDns);
 
-    public static ProfileUpdateSummary ComputeUpdateSummary(HydratedSubscription current, HydratedSubscription next)
+    public static ProfileUpdateSummary ComputeUpdateSummary(
+        HydratedSubscription current,
+        HydratedSubscription next,
+        string? currentHash = null,
+        string? nextHash = null)
     {
-        var changed = !string.Equals(ConfigFingerprint(current), ConfigFingerprint(next), StringComparison.Ordinal);
-        var beforeByName = new Dictionary<string, string>(StringComparer.Ordinal);
+        var prevHash = !string.IsNullOrEmpty(currentHash) ? currentHash
+            : !string.IsNullOrEmpty(current.ConfigHash) ? current.ConfigHash
+            : ConfigFingerprint(current);
+        var curHash = !string.IsNullOrEmpty(nextHash) ? nextHash
+            : !string.IsNullOrEmpty(next.ConfigHash) ? next.ConfigHash
+            : ConfigFingerprint(next);
+        var changed = !string.Equals(prevHash, curHash, StringComparison.Ordinal);
+
+        var beforeNames = new HashSet<string>(current.Nodes.Count, StringComparer.Ordinal);
         foreach (var n in current.Nodes)
-            beforeByName[n.Name] = NodeFingerprint(n);
+            beforeNames.Add(n.Name);
 
-        var afterByName = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var n in next.Nodes)
-            afterByName[n.Name] = NodeFingerprint(n);
-
+        var afterNames = new HashSet<string>(next.Nodes.Count, StringComparer.Ordinal);
         var added = 0;
-        var modified = 0;
-        foreach (var kv in afterByName)
+        foreach (var n in next.Nodes)
         {
-            if (!beforeByName.TryGetValue(kv.Key, out var prevHash))
+            if (afterNames.Add(n.Name) && !beforeNames.Contains(n.Name))
                 added++;
-            else if (!string.Equals(prevHash, kv.Value, StringComparison.Ordinal))
-                modified++;
         }
 
         var removed = 0;
-        foreach (var key in beforeByName.Keys)
+        foreach (var name in beforeNames)
         {
-            if (!afterByName.ContainsKey(key))
+            if (!afterNames.Contains(name))
                 removed++;
         }
 
         return new ProfileUpdateSummary
         {
             Changed = changed,
-            NodesBefore = current.Nodes.Count,
             NodesAfter = next.Nodes.Count,
             NodesAdded = added,
-            NodesRemoved = removed,
-            NodesChanged = modified,
-            GroupsBefore = current.PolicyGroups.Count,
-            GroupsAfter = next.PolicyGroups.Count,
-            RulesBefore = current.ClashRules.Count,
-            RulesAfter = next.ClashRules.Count,
-            ProvidersBefore = current.ClashProxyProviders.Count,
-            ProvidersAfter = next.ClashProxyProviders.Count
+            NodesRemoved = removed
         };
     }
 
-    private static void WriteToken(IncrementalHash sha, string s)
+    private static void WritePrefixedInt(IncrementalHash sha, byte prefix, int value, byte suffix)
     {
-        if (s.Length <= 80)
-        {
-            Span<byte> buf = stackalloc byte[256];
-            var len = Encoding.UTF8.GetBytes(s, buf);
-            sha.AppendData(buf[..len]);
-            return;
-        }
-        sha.AppendData(Encoding.UTF8.GetBytes(s));
+        Span<byte> buf = stackalloc byte[16];
+        buf[0] = prefix;
+        Utf8Formatter.TryFormat(value, buf[1..], out var written);
+        buf[1 + written] = suffix;
+        sha.AppendData(buf[..(written + 2)]);
     }
 
     private static void WriteStringValue(IncrementalHash sha, string s)
@@ -108,13 +104,38 @@ public static class Fingerprints
         {
             Span<byte> buf = stackalloc byte[256];
             var len = Encoding.UTF8.GetBytes(s, buf);
-            WriteToken(sha, $"s{len}:");
+            WritePrefixedInt(sha, (byte)'s', len, (byte)':');
             sha.AppendData(buf[..len]);
             return;
         }
-        var bytes = Encoding.UTF8.GetBytes(s);
-        WriteToken(sha, $"s{bytes.Length}:");
-        sha.AppendData(bytes);
+        var maxBytes = Encoding.UTF8.GetMaxByteCount(s.Length);
+        var rented = ArrayPool<byte>.Shared.Rent(maxBytes);
+        try
+        {
+            var len = Encoding.UTF8.GetBytes(s, rented);
+            WritePrefixedInt(sha, (byte)'s', len, (byte)':');
+            sha.AppendData(rented.AsSpan(0, len));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static void WriteDoubleToken(IncrementalHash sha, double d)
+    {
+        Span<char> chars = stackalloc char[48];
+        if (!d.TryFormat(chars, out var nChars, "G17", CultureInfo.InvariantCulture))
+        {
+            sha.AppendData("nnull;"u8);
+            return;
+        }
+        Span<byte> buf = stackalloc byte[52];
+        buf[0] = (byte)'n';
+        for (var i = 0; i < nChars; i++)
+            buf[1 + i] = (byte)chars[i];
+        buf[1 + nChars] = (byte)';';
+        sha.AppendData(buf[..(nChars + 2)]);
     }
 
     private static void WriteJsonElementToken(IncrementalHash sha, JsonElement elem, string? skipProperty)
@@ -123,28 +144,28 @@ public static class Fingerprints
         {
             case JsonValueKind.Null:
             case JsonValueKind.Undefined:
-                WriteToken(sha, "null;");
+                sha.AppendData("null;"u8);
                 break;
             case JsonValueKind.True:
-                WriteToken(sha, "b1;");
+                sha.AppendData("b1;"u8);
                 break;
             case JsonValueKind.False:
-                WriteToken(sha, "b0;");
+                sha.AppendData("b0;"u8);
                 break;
             case JsonValueKind.Number:
                 if (elem.TryGetDouble(out var d) && double.IsFinite(d))
-                    WriteToken(sha, $"n{d.ToString("G17", CultureInfo.InvariantCulture)};");
+                    WriteDoubleToken(sha, d);
                 else
-                    WriteToken(sha, "nnull;");
+                    sha.AppendData("nnull;"u8);
                 break;
             case JsonValueKind.String:
                 WriteStringValue(sha, elem.GetString() ?? "");
                 break;
             case JsonValueKind.Array:
-                WriteToken(sha, $"a{elem.GetArrayLength()}[");
+                WritePrefixedInt(sha, (byte)'a', elem.GetArrayLength(), (byte)'[');
                 foreach (var item in elem.EnumerateArray())
                     WriteJsonElementToken(sha, item, null);
-                WriteToken(sha, "]");
+                sha.AppendData("]"u8);
                 break;
             case JsonValueKind.Object:
                 var props = new List<(string Name, JsonElement Value)>();
@@ -156,8 +177,8 @@ public static class Fingerprints
                         continue;
                     props.Add((prop.Name, prop.Value));
                 }
-                props.Sort((a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
-                WriteToken(sha, $"o{props.Count}{{");
+                props.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
+                WritePrefixedInt(sha, (byte)'o', props.Count, (byte)'{');
                 foreach (var (name, val) in props)
                 {
                     WriteStringValue(sha, name);
@@ -168,7 +189,7 @@ public static class Fingerprints
                         : null;
                     WriteJsonElementToken(sha, val, childSkip);
                 }
-                WriteToken(sha, "}");
+                sha.AppendData("}"u8);
                 break;
         }
     }

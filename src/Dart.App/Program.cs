@@ -189,18 +189,16 @@ public static partial class Program
         return exitCode;
     }
 
+    private static readonly SecurityIdentifier BuiltinAdminsSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
+
     private static EventWaitHandle? CreateOrOpenCrossElevationEvent(string name)
     {
         try
         {
             var security = new EventWaitHandleSecurity();
-            var curUser = WindowsIdentity.GetCurrent().User;
-            if (curUser != null)
+            if (WindowsIdentity.GetCurrent().User is { } curUser)
                 security.AddAccessRule(new EventWaitHandleAccessRule(curUser, EventWaitHandleRights.FullControl, AccessControlType.Allow));
-            security.AddAccessRule(new EventWaitHandleAccessRule(
-                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-                EventWaitHandleRights.FullControl,
-                AccessControlType.Allow));
+            security.AddAccessRule(new EventWaitHandleAccessRule(BuiltinAdminsSid, EventWaitHandleRights.FullControl, AccessControlType.Allow));
             // Allow interactive desktop users in the same session to signal wakeup across Over-the-Shoulder UAC
             security.AddAccessRule(new EventWaitHandleAccessRule(
                 new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
@@ -230,13 +228,9 @@ public static partial class Program
         try
         {
             var security = new MutexSecurity();
-            var curUser = WindowsIdentity.GetCurrent().User;
-            if (curUser != null)
+            if (WindowsIdentity.GetCurrent().User is { } curUser)
                 security.AddAccessRule(new MutexAccessRule(curUser, MutexRights.FullControl, AccessControlType.Allow));
-            security.AddAccessRule(new MutexAccessRule(
-                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-                MutexRights.FullControl,
-                AccessControlType.Allow));
+            security.AddAccessRule(new MutexAccessRule(BuiltinAdminsSid, MutexRights.FullControl, AccessControlType.Allow));
             mutex = MutexAcl.Create(initiallyOwned: true, name, out var createdNew, security);
             if (!createdNew)
             {

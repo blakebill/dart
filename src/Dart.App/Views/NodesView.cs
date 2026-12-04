@@ -11,7 +11,6 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
 
 namespace Dart.App.Views;
@@ -20,6 +19,16 @@ public sealed partial class NodesView : Page, IShellPage
 {
     private const string NoResultsEn = "No results";
     private const string NoResultsZh = "无匹配节点";
+
+    private sealed record PrecomputedNodeEntry(
+        ProxyNode Node,
+        string CleanName,
+        string RegionCode,
+        bool IsSupported,
+        string? CompatReason,
+        bool IsInfoNode,
+        string ProtoUpper,
+        string MetaStr);
 
     private DartController _ctrl = null!;
     private MainWindow _shell = null!;
@@ -30,32 +39,42 @@ public sealed partial class NodesView : Page, IShellPage
     private readonly SelectorBarItem _tabNodesItem = new() { Tag = "nodes" };
     private readonly SelectorBarItem _tabGroupsItem = new() { Tag = "groups" };
     private bool _suppressViewMode;
+    private Action<UIElement, int, bool> _navigateSubTab = null!;
 
-    private readonly Border _countBadgeHost = new() { VerticalAlignment = VerticalAlignment.Center };
+    private readonly BadgeSlot _countBadge = new() { HorizontalAlignment = HorizontalAlignment.Left };
     private readonly StackPanel _nodeToolsCluster = new() { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
     private AutoSuggestBox _searchBox = null!;
-    private readonly DropDownButton _sortDropDown = new() { Height = 32, MinHeight = 32, CornerRadius = new CornerRadius(6), Padding = new Thickness(12, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center, AccessKey = "O" };
-    private readonly TextBlock _sortLabel = new() { FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
-    private readonly RadioMenuFlyoutItem _sortDefaultItem = new() { GroupName = "NodeSortGroup", Tag = "default", IsChecked = true };
-    private readonly RadioMenuFlyoutItem _sortLatencyItem = new() { GroupName = "NodeSortGroup", Tag = "latency" };
-    private readonly RadioMenuFlyoutItem _sortNameItem = new() { GroupName = "NodeSortGroup", Tag = "name" };
+    private DropDownButton _sortDropDown = null!;
+    private Action<bool, string> _syncSortDropDown = null!;
 
-    private readonly Button _smartRegionsTopBtn = new() { Height = 32, MinHeight = 32, Padding = new Thickness(12, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6), AccessKey = "G" };
+    private readonly Button _smartRegionsTopBtn = new() { Height = 32, MinHeight = 32, Padding = new Thickness(10, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6), AccessKey = "G" };
     private readonly Button _testAllBtn = new() { Height = 32, MinHeight = 32, Padding = new Thickness(12, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6), AccessKey = "E" };
-    private readonly ProgressRing _testAllRing = new() { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+    private ProgressRing? _testAllRing;
+    private StackPanel _testAllContent = null!;
     private readonly FontIcon _testAllIcon = UiKit.FluentIcon("\uEC4A", 13);
     private readonly TextBlock _testAllText = new() { FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
     private readonly Button _refreshGroupsBtn = new() { Height = 32, MinHeight = 32, Padding = new Thickness(12, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed, CornerRadius = new CornerRadius(6), AccessKey = "R" };
 
-    private Grid _topCmdBar = null!;
+    private Action<double> _applyCmdBarWidth = null!;
     private StackPanel _rightActionsHost = null!;
+
+    private sealed record StrategyCardSlot(
+        Button CardBtn,
+        TextBlock TitleTxt,
+        BadgeSlot ActiveBadge,
+        TextBlock DescTxt,
+        TextBlock NowTxt,
+        BadgeSlot DelayBadge,
+        Button? EditBtn,
+        FontIcon? EditIcon);
 
     // Nodes Sub-Pane
     private readonly StackPanel _nodesPane = new() { Spacing = 8 };
     private readonly Grid _strategyGrid = new() { ColumnSpacing = 8, RowSpacing = 8 };
     private readonly List<FrameworkElement> _strategyButtons = [];
-    private readonly InfoBar _coreCompatBar = new() { Severity = InfoBarSeverity.Warning, IsClosable = false, Visibility = Visibility.Collapsed };
-    private readonly Button _switchToMihomoBtn = new() { CornerRadius = new CornerRadius(6) };
+    private StrategyCardSlot[]? _strategySlots;
+    private InfoBar? _coreCompatBar;
+    private Button? _switchToMihomoBtn;
 
     private Border _regionBarCard = null!;
     private readonly ScrollViewer _regionScroll = new()
@@ -70,19 +89,34 @@ public sealed partial class NodesView : Page, IShellPage
 
     private readonly Border _emptyStateHost = new() { Visibility = Visibility.Collapsed };
     private ItemsRepeater _nodesRepeater = null!;
-    private NodePairElementFactory _pairFactory = null!;
+    private PooledElementFactory _pairFactory = null!;
+    private static readonly (string Key, string Zh, string En)[] SortOptions =
+    [
+        ("default", "默认顺序", "Default Order"),
+        ("latency", "延迟从低到高", "Lowest Latency"),
+        ("name", "按名称排序", "Name A-Z")
+    ];
 
     // Policy Groups Sub-Pane
-    private readonly StackPanel _groupsPane = new() { Spacing = 8, Visibility = Visibility.Collapsed };
-    private readonly InfoBar _groupsInfoBar = new() { Severity = InfoBarSeverity.Informational, IsClosable = false, IsOpen = true };
+    private readonly StackPanel _groupsPane = new() { Spacing = 8 };
+    private InfoBar? _groupsInfoBar;
+    private bool _groupsPaneBuilt;
     private readonly StackPanel _groupsCardsStack = new() { Spacing = 6 };
+    private NodePairContextMenu? _ctxMenu;
+
+    private const int InitialViewportPairCap = 9;
+    private long _initialEntranceUntilTick;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _expandPairsTimer;
+    private bool _scrollHooked;
 
     private string _activeRegionFilter = "ALL";
     private string _sortMode = "default";
     private bool _isCompactWidth;
     private bool _isActive;
-    private List<ProxyNode> _cachedAllNodes = [];
-    private List<ProxyNode> _lastFilteredNodes = [];
+    private List<PrecomputedNodeEntry> _cachedNodeEntries = [];
+    private string _cachedEntriesKey = "";
+    private string _cachedSmartMembersKey = "";
+    private List<PrecomputedNodeEntry> _lastFilteredEntries = [];
     private List<NodePairRow> _currentPairs = [];
     private CoreRuntimeStatus _lastStatus = new();
     private Dictionary<string, SmartNodeQuality> _lastQualities = new(StringComparer.Ordinal);
@@ -90,16 +124,20 @@ public sealed partial class NodesView : Page, IShellPage
     private Dictionary<string, int> _lastFallbackRanks = new(StringComparer.Ordinal);
     private readonly HashSet<string> _expandedPolicyGroups = new(StringComparer.Ordinal);
     private string _lastLang = "zh";
+    private string _lastStaticLabelsKey = "";
     private string _lastStrategyKey = "";
     private string _lastRegionBarKey = "";
+    private List<NodeRegionSummary> _cachedRegionSummaries = [];
+    private string _cachedRegionSummariesKey = "";
     private string _lastPairsRenderKey = "";
-    private string _lastCountBadgeKey = "";
-    private int _boundPairsCount = -1;
+    private int _boundPairsCount;
     private int _refreshSeq;
     private long _lastTestSweepUiAt;
 
     public string TabKey => "nodes";
     public string ActiveSubTab { get; private set; } = "nodes";
+    internal bool HasRealizedItemsSourceForTest => _initialized && _nodesRepeater.ItemsSource != null;
+    internal int CreatedPairRowCountForTest => _pairFactory?.CreatedCount ?? 0;
 
     public NodesView()
     {
@@ -111,10 +149,12 @@ public sealed partial class NodesView : Page, IShellPage
     {
         base.OnNavigatedTo(e);
         _isActive = true;
+        var wasInitialized = _initialized;
         EnsureBuilt();
         if (e.Parameter is string subTab && !string.IsNullOrWhiteSpace(subTab))
             SetSubTab(subTab);
-        UiKit.ApplyArmedPageEntrance(Content as UIElement);
+        if (wasInitialized && ActiveSubTab == "nodes")
+            RenderNodesInitialSync();
     }
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
@@ -122,6 +162,27 @@ public sealed partial class NodesView : Page, IShellPage
         base.OnNavigatedFrom(e);
         _isActive = false;
         _refreshSeq++;
+        _initialEntranceUntilTick = 0;
+        _expandPairsTimer?.Stop();
+        if (_initialized)
+            _pairFactory?.TrimPool();
+    }
+
+    public void TrimForBackground()
+    {
+        _refreshSeq++;
+        _initialEntranceUntilTick = 0;
+        _expandPairsTimer?.Stop();
+        _lastPairsRenderKey = "";
+        _boundPairsCount = 0;
+        _lastFilteredEntries = [];
+        _currentPairs = [];
+        if (_initialized)
+        {
+            _nodesRepeater.MinHeight = 0;
+            _nodesRepeater.ItemsSource = null;
+            _pairFactory?.TrimPool();
+        }
     }
 
     public Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus = null)
@@ -150,6 +211,7 @@ public sealed partial class NodesView : Page, IShellPage
         if (_initialized) return;
         _ctrl ??= App.CurrentApp.Controller;
         _shell ??= App.CurrentApp.MainShell!;
+        _shell.CachedNodesViewRef = new WeakReference<NodesView>(this);
         _initialized = true;
 
         var initLang = _ctrl.Store.GetSettings().Language;
@@ -166,8 +228,13 @@ public sealed partial class NodesView : Page, IShellPage
             if (_suppressViewMode) return;
             if (_viewModeBar.SelectedItem is SelectorBarItem { Tag: string sub })
             {
+                var idx = _viewModeBar.Items.IndexOf(_viewModeBar.SelectedItem);
+                _initialEntranceUntilTick = 0;
+                _expandPairsTimer?.Stop();
                 ActiveSubTab = sub;
-                SyncSubTabVisibility();
+                if (sub == "groups") EnsureGroupsPaneBuilt();
+                SyncSubTabToolbar();
+                _navigateSubTab(sub == "groups" ? _groupsPane : _nodesPane, idx, false);
                 try { await RefreshAsync(); }
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             }
@@ -175,9 +242,11 @@ public sealed partial class NodesView : Page, IShellPage
 
         // Official AutoSuggestBox 3-event handling per windows-apps-develop.pdf pp. 3592-3595
         // Pure in-memory filter/sort avoids firing 4 HTTP API requests per keystroke
-        _searchBox = UiKit.CreateSearchBox(I18n.T("nodes.searchPlaceholder", initLang), 208);
+        _searchBox = UiKit.CreateSearchBox(I18n.T("nodes.searchPlaceholder", initLang), 168);
         _searchBox.TextChanged += (sender, args) =>
         {
+            _initialEntranceUntilTick = 0;
+            _expandPairsTimer?.Stop();
             if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
                 UpdateSearchSuggestions(sender.Text);
             ApplyFilterAndSort();
@@ -189,61 +258,46 @@ public sealed partial class NodesView : Page, IShellPage
         };
         _searchBox.QuerySubmitted += (sender, args) =>
         {
+            _initialEntranceUntilTick = 0;
+            _expandPairsTimer?.Stop();
             if (args.ChosenSuggestion is string chosen && chosen != NoResultsEn && chosen != NoResultsZh)
                 sender.Text = chosen;
             sender.IsSuggestionListOpen = false;
             ApplyFilterAndSort();
         };
 
-        _sortDropDown.Content = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            Children = { UiKit.FluentIcon("\uE8CB", 13), _sortLabel }
-        };
-        var sortFlyout = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
-        void OnSortPicked(object s, RoutedEventArgs e)
-        {
-            if (s is RadioMenuFlyoutItem { Tag: string m })
+        (_sortDropDown, _syncSortDropDown) = UiKit.CreateLocalizedRadioDropDown(
+            "NodeSortGroup",
+            SortOptions,
+            _sortMode,
+            m =>
             {
+                _initialEntranceUntilTick = 0;
+                _expandPairsTimer?.Stop();
                 _sortMode = m;
-                UpdateSortLabel(_lastLang == "en");
+                _syncSortDropDown(_lastLang == "en", m);
                 ApplyFilterAndSort();
-            }
-        }
-        _sortDefaultItem.Click += OnSortPicked;
-        _sortLatencyItem.Click += OnSortPicked;
-        _sortNameItem.Click += OnSortPicked;
-        sortFlyout.Items.Add(_sortDefaultItem);
-        sortFlyout.Items.Add(_sortLatencyItem);
-        sortFlyout.Items.Add(_sortNameItem);
-        _sortDropDown.Flyout = sortFlyout;
+            },
+            "\uE8CB",
+            "O");
 
-        _smartRegionsTopBtn.Content = new StackPanel
+        _smartRegionsTopBtn.Content = UiKit.HStack(6, UiKit.FluentIcon("\uE816", 13), UiKit.Txt("", 12.5));
+        _smartRegionsTopBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, async () =>
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            Children = { UiKit.FluentIcon("\uE816", 13), new TextBlock { FontSize = 12.5 } }
-        };
-        _smartRegionsTopBtn.Click += async (_, _) =>
-        {
-            try
-            {
-                await AppDialogs.ShowSmartRegionsDialogAsync(XamlRoot, _ctrl);
-                await RefreshAsync();
-            }
-            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-        };
+            await AppDialogs.ShowSmartRegionsDialogAsync(XamlRoot, _ctrl);
+            await RefreshAsync();
+        });
 
         _testAllBtn.Style = UiKit.TryGetStyle("AccentButtonStyle");
-        _testAllBtn.Content = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            Children = { _testAllRing, _testAllIcon, _testAllText }
-        };
+        _testAllContent = UiKit.HStack(6, _testAllIcon, _testAllText);
+        _testAllBtn.Content = _testAllContent;
         _testAllBtn.Click += async (_, _) =>
         {
+            if (_testAllRing == null)
+            {
+                _testAllRing = new ProgressRing { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+                _testAllContent.Children.Insert(0, _testAllRing);
+            }
             _testAllBtn.IsEnabled = false;
             _testAllIcon.Visibility = Visibility.Collapsed;
             _testAllRing.Visibility = Visibility.Visible;
@@ -269,8 +323,11 @@ public sealed partial class NodesView : Page, IShellPage
             catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             finally
             {
-                _testAllRing.IsActive = false;
-                _testAllRing.Visibility = Visibility.Collapsed;
+                if (_testAllRing != null)
+                {
+                    _testAllRing.IsActive = false;
+                    _testAllRing.Visibility = Visibility.Collapsed;
+                }
                 _testAllIcon.Visibility = Visibility.Visible;
                 _testAllBtn.IsEnabled = true;
             }
@@ -281,29 +338,19 @@ public sealed partial class NodesView : Page, IShellPage
         _nodeToolsCluster.Children.Add(_smartRegionsTopBtn);
         _nodeToolsCluster.Children.Add(_testAllBtn);
 
-        _refreshGroupsBtn.Click += async (_, _) =>
-        {
-            try { await RefreshAsync(); }
-            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-        };
+        _refreshGroupsBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, () => RefreshAsync());
 
-        _rightActionsHost = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 8,
-            Children = { _nodeToolsCluster, _refreshGroupsBtn }
-        };
-
-        _topCmdBar = new Grid { ColumnSpacing = 12, RowSpacing = 8 };
-        _topCmdBar.Children.Add(_viewModeBar);
-        _topCmdBar.Children.Add(_countBadgeHost);
-        _topCmdBar.Children.Add(_rightActionsHost);
+        _rightActionsHost = UiKit.HStack(6, _nodeToolsCluster, _refreshGroupsBtn);
+        var (topCmdBar, applyCmdBarWidth) = UiKit.CreateReflowCommandHeader(_viewModeBar, _countBadge, _rightActionsHost, 700);
+        _applyCmdBarWidth = applyCmdBarWidth;
 
         _regionSelectorBar.SelectionChanged += (_, _) =>
         {
             if (_suppressRegionEvent) return;
             if (_regionSelectorBar.SelectedItem is SelectorBarItem { Tag: string regCode })
             {
+                _initialEntranceUntilTick = 0;
+                _expandPairsTimer?.Stop();
                 _activeRegionFilter = regCode;
                 ApplyFilterAndSort();
             }
@@ -311,58 +358,112 @@ public sealed partial class NodesView : Page, IShellPage
         _regionScroll.Content = _regionSelectorBar;
         _regionBarCard = UiKit.MakePanel(_regionScroll, new Thickness(6, 0, 6, 0), 8);
 
-        _pairFactory = new NodePairElementFactory(_ctrl, async () => await RefreshAsync());
+        _pairFactory = new PooledElementFactory(
+            () => new NodePairRowControl(
+                _ctrl,
+                () => RefreshAsync(),
+                (slot, target, args) => (_ctxMenu ??= new NodePairContextMenu(_ctrl, () => RefreshAsync())).Show(slot, target, args)),
+            el => ((NodePairRowControl)el).ClearBinding(),
+            maxPool: 16);
         _nodesRepeater = new ItemsRepeater
         {
             Layout = new StackLayout { Spacing = 6 },
-            ItemTemplate = _pairFactory
+            ItemTemplate = _pairFactory,
+            HorizontalCacheLength = 0,
+            VerticalCacheLength = 0.5
         };
         _nodesRepeater.ElementPrepared += OnRepeaterElementPrepared;
         _nodesRepeater.ElementClearing += OnRepeaterElementClearing;
 
-        _switchToMihomoBtn.Click += async (_, _) =>
-        {
-            _switchToMihomoBtn.IsEnabled = false;
-            try
-            {
-                if (_ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null)
-                {
-                    await AppDialogs.ShowCoreManageDialogAsync(XamlRoot, _ctrl);
-                }
-                else
-                {
-                    await _ctrl.SwitchCoreTypeAsync(AppConstants.CoreTypeMihomo);
-                    var isEnNow = _ctrl.Store.GetSettings().Language == "en";
-                    _ctrl.RaiseToast(isEnNow ? "Switched back to Mihomo core." : "已切回 Mihomo 内核。", false);
-                }
-                if (_isActive)
-                    await RefreshAsync();
-            }
-            catch (OperationSupersededException) { }
-            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            finally { _switchToMihomoBtn.IsEnabled = true; }
-        };
-        _coreCompatBar.ActionButton = _switchToMihomoBtn;
-
         _nodesPane.Children.Add(_strategyGrid);
-        _nodesPane.Children.Add(_coreCompatBar);
         _nodesPane.Children.Add(_regionBarCard);
         _nodesPane.Children.Add(_emptyStateHost);
         _nodesPane.Children.Add(_nodesRepeater);
 
-        _groupsPane.Children.Add(_groupsInfoBar);
-        _groupsPane.Children.Add(_groupsCardsStack);
+        var (subTabFrame, navSubTab) = UiKit.CreateSubTabFrame(_nodesPane, 0);
+        _navigateSubTab = navSubTab;
 
         var root = new StackPanel { Spacing = 8 };
-        EntranceNavigationTransitionInfo.SetIsTargetElement(root, true);
-        root.Children.Add(UiKit.MakePanel(_topCmdBar, new Thickness(10, 4, 10, 4)));
-        root.Children.Add(_nodesPane);
-        root.Children.Add(_groupsPane);
+        root.Children.Add(UiKit.MakePanel(topCmdBar, new Thickness(10, 4, 10, 4)));
+        root.Children.Add(subTabFrame);
         Content = root;
 
-        ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : 1024, force: true);
+        if (!_scrollHooked)
+        {
+            _scrollHooked = true;
+            _shell.HostScrollViewer.ViewChanged += OnHostScrollViewChanged;
+        }
+        if (UiKit.AreAnimationsEnabled())
+            _initialEntranceUntilTick = Environment.TickCount64 + 280;
+
+        ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : _shell.CurrentContentViewportWidth, force: true);
         ApplyStaticLabels(_ctrl.Store.GetSettings());
         RenderNodesInitialSync();
+    }
+
+    private void OnHostScrollViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+    {
+        if (_initialEntranceUntilTick > 0 && _isActive && ActiveSubTab == "nodes" && _shell.HostScrollViewer.VerticalOffset > 8)
+            FlushInitialPairCap();
+    }
+
+    private void ScheduleInitialPairCapRelease()
+    {
+        if (_expandPairsTimer == null)
+        {
+            _expandPairsTimer = DispatcherQueue.CreateTimer();
+            _expandPairsTimer.IsRepeating = false;
+            _expandPairsTimer.Interval = TimeSpan.FromMilliseconds(280);
+            _expandPairsTimer.Tick += (_, _) => FlushInitialPairCap();
+        }
+        if (!_expandPairsTimer.IsRunning)
+            _expandPairsTimer.Start();
+    }
+
+    private void FlushInitialPairCap()
+    {
+        _expandPairsTimer?.Stop();
+        if (_initialEntranceUntilTick == 0) return;
+        _initialEntranceUntilTick = 0;
+        if (_initialized && _isActive && ActiveSubTab == "nodes" && _lastFilteredEntries.Count > 0)
+            RebuildNodePairs();
+    }
+
+    private InfoBar EnsureCoreCompatBar()
+    {
+        if (_coreCompatBar != null) return _coreCompatBar;
+        _switchToMihomoBtn = new Button { CornerRadius = new CornerRadius(6) };
+        _switchToMihomoBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, async () =>
+        {
+            if (_ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null)
+                await AppDialogs.ShowCoreManageDialogAsync(XamlRoot, _ctrl);
+            else
+            {
+                await _ctrl.SwitchCoreTypeAsync(AppConstants.CoreTypeMihomo);
+                var isEnNow = _ctrl.Store.CurrentLanguage == "en";
+                _ctrl.RaiseToast(isEnNow ? "Switched back to Mihomo core." : "已切回 Mihomo 内核。", false);
+            }
+            if (_isActive)
+                await RefreshAsync();
+        }, _switchToMihomoBtn);
+        _coreCompatBar = new InfoBar
+        {
+            Severity = InfoBarSeverity.Warning,
+            IsClosable = false,
+            Visibility = Visibility.Collapsed,
+            ActionButton = _switchToMihomoBtn
+        };
+        _nodesPane.Children.Insert(1, _coreCompatBar);
+        return _coreCompatBar;
+    }
+
+    private void EnsureGroupsPaneBuilt()
+    {
+        if (_groupsPaneBuilt) return;
+        _groupsPaneBuilt = true;
+        _groupsInfoBar = new InfoBar { Severity = InfoBarSeverity.Informational, IsClosable = false, IsOpen = true };
+        _groupsPane.Children.Add(_groupsInfoBar);
+        _groupsPane.Children.Add(_groupsCardsStack);
     }
 
     /// <summary>
@@ -378,17 +479,18 @@ public sealed partial class NodesView : Page, IShellPage
             var lang = settings.Language;
             _lastLang = lang;
 
-            var activeSub = _ctrl.Store.GetSubscription(_ctrl.Store.ActiveSubId);
-            var initialNodes = activeSub?.Nodes.ToList() ?? [];
-            var initialStatus = new CoreRuntimeStatus
-            {
-                Running = _ctrl.Core.IsRunning,
-                CoreType = AppConstants.NormalizeCoreType(settings.CoreType),
-                ClashMode = settings.ClashMode,
-                Selected = _ctrl.Store.SelectedNode,
-                ActiveProfileId = activeSub?.Id,
-                ActiveProfileName = activeSub?.Name
-            };
+            var initialNodes = _ctrl.GetCachedDisplayNodes();
+            var cachedSt = _ctrl.LastRuntimeStatus;
+            var initialStatus = cachedSt != null && cachedSt.Running == _ctrl.Core.IsRunning
+                ? cachedSt
+                : new CoreRuntimeStatus
+                {
+                    Running = _ctrl.Core.IsRunning,
+                    CoreType = AppConstants.NormalizeCoreType(settings.CoreType),
+                    ClashMode = settings.ClashMode,
+                    Selected = _ctrl.Store.SelectedNode,
+                    ActiveProfileId = _ctrl.GetEffectiveActiveProfileId()
+                };
             RenderNodesBody(initialStatus, initialNodes, settings);
         }
         catch
@@ -399,6 +501,11 @@ public sealed partial class NodesView : Page, IShellPage
 
     private void ApplyStaticLabels(AppSettings settings)
     {
+        var labelsKey = $"{settings.Language}|{ActiveSubTab}|{_sortMode}|{settings.SmartRegions.Count}";
+        if (string.Equals(labelsKey, _lastStaticLabelsKey, StringComparison.Ordinal))
+            return;
+        _lastStaticLabelsKey = labelsKey;
+
         var lang = settings.Language;
         var isEn = lang == "en";
         _suppressViewMode = true;
@@ -406,28 +513,25 @@ public sealed partial class NodesView : Page, IShellPage
         _tabGroupsItem.Text = isEn ? "Policy Groups" : "策略组分流";
         _viewModeBar.SelectedItem = ActiveSubTab == "groups" ? _tabGroupsItem : _tabNodesItem;
         _suppressViewMode = false;
-        SyncSubTabVisibility();
+        SyncSubTabToolbar();
 
-        _sortDefaultItem.Text = isEn ? "Default Order" : "默认顺序";
-        _sortLatencyItem.Text = isEn ? "Lowest Latency" : "延迟从低到高";
-        _sortNameItem.Text = isEn ? "Name A-Z" : "按名称排序";
-        UpdateSortLabel(isEn);
-        AutomationProperties.SetName(_sortDropDown, isEn ? "Sort nodes" : "节点排序");
-        ToolTipService.SetToolTip(_sortDropDown, isEn ? "Sort nodes (Alt+O)" : "节点排序 (Alt+O)");
+        _syncSortDropDown(isEn, _sortMode);
+        UiKit.SetA11y(_sortDropDown, isEn ? "Sort nodes" : "节点排序", isEn ? "Sort nodes (Alt+O)" : "节点排序 (Alt+O)");
 
         if (_smartRegionsTopBtn.Content is StackPanel sp && sp.Children[1] is TextBlock regLbl)
         {
             regLbl.Text = settings.SmartRegions.Count == 0
-                ? (isEn ? "Smart Scope" : "Smart 范围")
-                : (isEn ? $"Smart ({settings.SmartRegions.Count})" : $"Smart ({settings.SmartRegions.Count} 地区)");
-            AutomationProperties.SetName(_smartRegionsTopBtn, regLbl.Text);
-            ToolTipService.SetToolTip(_smartRegionsTopBtn, $"{regLbl.Text} (Alt+G)");
+                ? "Smart"
+                : $"Smart ({settings.SmartRegions.Count})";
+            var smartTip = settings.SmartRegions.Count == 0
+                ? (isEn ? "Configure Smart region scope (Alt+G)" : "配置 Smart 地区范围 (Alt+G)")
+                : (isEn ? $"Smart region scope ({settings.SmartRegions.Count} selected) (Alt+G)" : $"Smart 地区范围（已选 {settings.SmartRegions.Count} 个地区） (Alt+G)");
+            UiKit.SetA11y(_smartRegionsTopBtn, regLbl.Text, smartTip);
         }
 
         var searchPh = I18n.T("nodes.searchPlaceholder", lang);
         _searchBox.PlaceholderText = searchPh;
-        AutomationProperties.SetName(_searchBox, searchPh);
-        ToolTipService.SetToolTip(_searchBox, $"{searchPh} (Ctrl+F)");
+        UiKit.SetA11y(_searchBox, searchPh, $"{searchPh} (Ctrl+F)");
 
         _testAllText.Text = I18n.T("dash.testAll", lang);
         ToolTipService.SetToolTip(_testAllBtn, $"{_testAllText.Text} (Alt+E)");
@@ -437,29 +541,25 @@ public sealed partial class NodesView : Page, IShellPage
     private void UpdateSearchSuggestions(string rawQuery)
     {
         var q = rawQuery.Trim();
-        if (string.IsNullOrEmpty(q) || _cachedAllNodes.Count == 0)
+        if (string.IsNullOrEmpty(q) || _cachedNodeEntries.Count == 0)
         {
             _searchBox.ItemsSource = null;
             return;
         }
 
-        var matches = _cachedAllNodes
-            .Select(n => UiKit.StripLeadingFlagRunes(n.Name))
-            .Where(name => name.Contains(q, StringComparison.OrdinalIgnoreCase))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(8)
-            .ToList();
+        var matches = new List<string>(8);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < _cachedNodeEntries.Count && matches.Count < 8; i++)
+        {
+            var clean = _cachedNodeEntries[i].CleanName;
+            if (clean.Contains(q, StringComparison.OrdinalIgnoreCase) && seen.Add(clean))
+                matches.Add(clean);
+        }
 
         if (matches.Count == 0)
-        {
-            // Per PDF p. 3592: Show single-line "No results" item when no suggestions match
-            var isEn = _ctrl.Store.GetSettings().Language == "en";
-            _searchBox.ItemsSource = AotItemsVector.FromStrings([isEn ? NoResultsEn : NoResultsZh]);
-        }
+            _searchBox.ItemsSource = AotItemsVector.FromStrings([_ctrl.Store.CurrentLanguage == "en" ? NoResultsEn : NoResultsZh]);
         else
-        {
             _searchBox.ItemsSource = AotItemsVector.FromStrings(matches);
-        }
     }
 
     internal void TriggerSearchSuggestionsForTest(string query)
@@ -476,36 +576,13 @@ public sealed partial class NodesView : Page, IShellPage
 
     private void ApplyResponsiveLayout(double width, bool force)
     {
-        var compact = width < 840;
+        _applyCmdBarWidth(width);
+        var compact = width < 680;
         if (!force && compact == _isCompactWidth) return;
         _isCompactWidth = compact;
 
-        _topCmdBar.ColumnDefinitions.Clear();
-        _topCmdBar.RowDefinitions.Clear();
-        if (compact)
-        {
-            _topCmdBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            _topCmdBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            _topCmdBar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            _topCmdBar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            Grid.SetColumn(_viewModeBar, 0); Grid.SetRow(_viewModeBar, 0);
-            Grid.SetColumn(_countBadgeHost, 1); Grid.SetRow(_countBadgeHost, 0);
-            Grid.SetColumn(_rightActionsHost, 0); Grid.SetRow(_rightActionsHost, 1);
-            Grid.SetColumnSpan(_rightActionsHost, 2);
-        }
-        else
-        {
-            _topCmdBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            _topCmdBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            _topCmdBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            Grid.SetColumn(_viewModeBar, 0); Grid.SetRow(_viewModeBar, 0);
-            Grid.SetColumn(_countBadgeHost, 1); Grid.SetRow(_countBadgeHost, 0);
-            Grid.SetColumn(_rightActionsHost, 2); Grid.SetRow(_rightActionsHost, 0);
-            Grid.SetColumnSpan(_rightActionsHost, 1);
-        }
-
         ReflowStrategyGrid();
-        if (_lastFilteredNodes.Count > 0)
+        if (_lastFilteredEntries.Count > 0)
             RebuildNodePairs();
     }
 
@@ -536,77 +613,86 @@ public sealed partial class NodesView : Page, IShellPage
 
     private void RebuildNodePairs()
     {
+        var totalPairCount = _isCompactWidth ? _lastFilteredEntries.Count : (_lastFilteredEntries.Count + 1) / 2;
+        var isCapped = _initialEntranceUntilTick > 0 &&
+                       Environment.TickCount64 < _initialEntranceUntilTick &&
+                       totalPairCount > InitialViewportPairCap;
         var themeKey = $"{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
         var sb = new System.Text.StringBuilder(256);
         sb.Append(_lastLang).Append('|').Append(themeKey).Append('|').Append(_isCompactWidth).Append('|')
+          .Append(isCapped).Append('|')
           .Append(_lastStatus.CoreType).Append('|')
           .Append(_lastStatus.Selected).Append('|').Append(_lastStatus.AutoNow).Append('|')
           .Append(_lastStatus.SmartNow).Append('|').Append(_lastStatus.FallbackNow).Append('|')
           .Append(_lastStatus.NodeOverride?.Name).Append('|')
           .Append(_lastSmartMembers.Count).Append('|')
           .Append(_lastFallbackRanks.Count).Append('|');
-        foreach (var n in _lastFilteredNodes)
+        for (var i = 0; i < _lastFilteredEntries.Count; i++)
         {
-            var delay = _ctrl.Api.GetCachedDelay(n.Name);
-            _lastQualities.TryGetValue(n.Name, out var q);
-            _lastFallbackRanks.TryGetValue(n.Name, out var fbRank);
-            sb.Append(n.Name).Append(':').Append(n.Type).Append(':').Append(delay).Append(':')
+            var e = _lastFilteredEntries[i];
+            var name = e.Node.Name;
+            var delay = _ctrl.Api.GetCachedDelay(name);
+            _lastQualities.TryGetValue(name, out var q);
+            _lastFallbackRanks.TryGetValue(name, out var fbRank);
+            sb.Append(name).Append(':').Append(e.ProtoUpper).Append(':').Append(delay).Append(':')
               .Append(q?.DisplayDelay).Append(':').Append(q?.Level).Append(':')
-              .Append(_lastSmartMembers.Contains(n.Name)).Append(':').Append(fbRank).Append(';');
+              .Append(_lastSmartMembers.Contains(name)).Append(':').Append(fbRank).Append(';');
         }
         var pairsKey = sb.ToString();
         if (pairsKey == _lastPairsRenderKey && _currentPairs.Count > 0 && _nodesRepeater.ItemsSource != null)
             return;
         _lastPairsRenderKey = pairsKey;
 
-        var pairs = new List<NodePairRow>(_isCompactWidth ? _lastFilteredNodes.Count : (_lastFilteredNodes.Count + 1) / 2);
+        var pairs = new List<NodePairRow>(totalPairCount);
         if (_isCompactWidth)
         {
-            foreach (var n in _lastFilteredNodes)
-                pairs.Add(new NodePairRow(n, null, SingleColumn: true));
+            for (var i = 0; i < _lastFilteredEntries.Count; i++)
+                pairs.Add(new NodePairRow(_lastFilteredEntries[i], null, SingleColumn: true));
         }
         else
         {
-            for (var i = 0; i < _lastFilteredNodes.Count; i += 2)
-                pairs.Add(new NodePairRow(_lastFilteredNodes[i], i + 1 < _lastFilteredNodes.Count ? _lastFilteredNodes[i + 1] : null, SingleColumn: false));
+            for (var i = 0; i < _lastFilteredEntries.Count; i += 2)
+                pairs.Add(new NodePairRow(_lastFilteredEntries[i], i + 1 < _lastFilteredEntries.Count ? _lastFilteredEntries[i + 1] : null, SingleColumn: false));
         }
         _currentPairs = pairs;
         if (pairs.Count == 0)
         {
-            _boundPairsCount = -1;
+            _nodesRepeater.MinHeight = 0;
+            _boundPairsCount = 0;
             _nodesRepeater.ItemsSource = null;
-        }
-        else if (_boundPairsCount == pairs.Count && _nodesRepeater.ItemsSource != null)
-        {
-            for (var i = 0; i < pairs.Count; i++)
-            {
-                if (_nodesRepeater.TryGetElement(i) is NodePairRowControl row)
-                    row.Bind(pairs[i], _lastStatus, _lastQualities, _lastSmartMembers, _lastFallbackRanks, _lastLang);
-            }
         }
         else
         {
-            _boundPairsCount = pairs.Count;
-            _nodesRepeater.ItemsSource = AotItemsVector.FromCount(pairs.Count);
+            var targetCount = isCapped ? InitialViewportPairCap : pairs.Count;
+            _nodesRepeater.MinHeight = isCapped ? pairs.Count * 58.0 : 0;
+            UiKit.SyncRepeater(_nodesRepeater, targetCount, ref _boundPairsCount, (el, idx) =>
+            {
+                if (el is NodePairRowControl row && idx < _currentPairs.Count)
+                    row.Bind(_currentPairs[idx], _lastStatus, _lastQualities, _lastSmartMembers, _lastFallbackRanks, _lastLang);
+            });
+            if (isCapped)
+                ScheduleInitialPairCapRelease();
         }
     }
 
     public void SetSubTab(string subTab)
     {
+        _initialEntranceUntilTick = 0;
+        _expandPairsTimer?.Stop();
         ActiveSubTab = string.Equals(subTab, "groups", StringComparison.OrdinalIgnoreCase) ? "groups" : "nodes";
         if (!_initialized) return;
+        if (ActiveSubTab == "groups") EnsureGroupsPaneBuilt();
         _suppressViewMode = true;
         _viewModeBar.SelectedItem = ActiveSubTab == "groups" ? _tabGroupsItem : _tabNodesItem;
         _suppressViewMode = false;
-        SyncSubTabVisibility();
+        SyncSubTabToolbar();
+        _navigateSubTab(ActiveSubTab == "groups" ? _groupsPane : _nodesPane, ActiveSubTab == "groups" ? 1 : 0, true);
     }
 
-    private void SyncSubTabVisibility()
+    private void SyncSubTabToolbar()
     {
         var isGroups = ActiveSubTab == "groups";
-        _nodesPane.Visibility = isGroups ? Visibility.Collapsed : Visibility.Visible;
         _nodeToolsCluster.Visibility = isGroups ? Visibility.Collapsed : Visibility.Visible;
-        _groupsPane.Visibility = isGroups ? Visibility.Visible : Visibility.Collapsed;
         _refreshGroupsBtn.Visibility = isGroups ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -630,31 +716,76 @@ public sealed partial class NodesView : Page, IShellPage
         var st = preloadedStatus ?? await _ctrl.GetRuntimeStatusAsync(queryAllGroups: true);
         var allNodes = await _ctrl.GetAllDisplayNodesAsync();
         if (seq != _refreshSeq || !_isActive) return;
-        RenderNodesBody(st, allNodes.ToList(), settings);
+        RenderNodesBody(st, allNodes, settings);
     }
 
-    private void RenderNodesBody(CoreRuntimeStatus st, List<ProxyNode> allNodes, AppSettings settings)
+    private void EnsurePrecomputedEntries(IReadOnlyList<ProxyNode> allNodes, SubscriptionMetadata? sub, string activeCoreType)
+    {
+        var first = allNodes.Count > 0 ? allNodes[0].Name : "";
+        var last = allNodes.Count > 0 ? allNodes[^1].Name : "";
+        var key = $"{sub?.Id}|{sub?.UpdatedAt}|{_ctrl.Store.CustomNodesVersion}|{allNodes.Count}|{activeCoreType}|{first}|{last}";
+        if (key == _cachedEntriesKey && _cachedNodeEntries.Count == allNodes.Count)
+            return;
+
+        _cachedEntriesKey = key;
+        var entries = new List<PrecomputedNodeEntry>(allNodes.Count);
+        for (var i = 0; i < allNodes.Count; i++)
+        {
+            var n = allNodes[i];
+            var isSupported = CoreConfigBuilder.IsNodeSupportedByCore(n, activeCoreType, out var compatReason);
+            var parts = new List<string>(4);
+            if (!string.IsNullOrEmpty(n.Network)) parts.Add(n.Network.ToUpperInvariant());
+            if (n.Tls == true) parts.Add(n.Reality != null ? "Reality" : "TLS");
+            if (!string.IsNullOrEmpty(n.CustomNodeId)) parts.Add($"{n.Server}:{n.Port}");
+            else if (!string.IsNullOrEmpty(n.ProviderName)) parts.Add(n.ProviderName);
+            entries.Add(new PrecomputedNodeEntry(
+                n,
+                UiKit.StripLeadingFlagRunes(n.Name),
+                NodeRegionDetector.DetectRegion(n),
+                isSupported,
+                compatReason,
+                PolicyGroupNormalizer.IsInfoPseudoNodeName(n.Name),
+                n.Type.ToUpperInvariant(),
+                parts.Count > 0 ? string.Join(" · ", parts) : ""));
+        }
+        _cachedNodeEntries = entries;
+    }
+
+    private void RenderNodesBody(CoreRuntimeStatus st, IReadOnlyList<ProxyNode> allNodes, AppSettings settings)
     {
         var lang = settings.Language;
         var isEn = lang == "en";
-        _cachedAllNodes = allNodes;
 
         var sub = _ctrl.Store.GetSubscriptionMetadata(_ctrl.Store.ActiveSubId);
         var provCount = sub?.ProviderCount ?? 0;
         var activeCoreType = AppConstants.NormalizeCoreType(settings.CoreType);
-        var (incompatCount, incompatReasons) = CoreConfigBuilder.InspectCoreCompatibility(allNodes, activeCoreType);
+        EnsurePrecomputedEntries(allNodes, sub, activeCoreType);
+
+        var incompatCount = 0;
+        HashSet<string>? incompatReasons = null;
+        for (var i = 0; i < _cachedNodeEntries.Count; i++)
+        {
+            var e = _cachedNodeEntries[i];
+            if (!e.IsSupported)
+            {
+                incompatCount++;
+                if (!string.IsNullOrEmpty(e.CompatReason))
+                    (incompatReasons ??= new HashSet<string>(StringComparer.Ordinal)).Add(e.CompatReason);
+            }
+        }
         if (activeCoreType == AppConstants.CoreTypeFletch && incompatCount > 0)
         {
-            var reasonSummary = CoreConfigBuilder.FormatCompatibilityReasonSummary(incompatReasons, isEn);
-            _coreCompatBar.Title = isEn ? "Fletch Compatibility Notice" : "Fletch 内核兼容性提示";
-            _coreCompatBar.Message = isEn
+            var bar = EnsureCoreCompatBar();
+            var reasonSummary = CoreConfigBuilder.FormatCompatibilityReasonSummary(incompatReasons ?? [], isEn);
+            bar.Title = isEn ? "Fletch Compatibility Notice" : "Fletch 内核兼容性提示";
+            bar.Message = isEn
                 ? $"Skipped {incompatCount} unsupported node(s) ({reasonSummary}) on Fletch. Switch back to Mihomo if you need them."
                 : $"当前订阅中有 {incompatCount} 个节点暂不被 Fletch 支持（{reasonSummary}），下发配置与 Smart 选路时已自动跳过。";
-            _switchToMihomoBtn.Content = isEn ? "Switch to Mihomo" : "切回 Mihomo 内核";
-            _coreCompatBar.IsOpen = true;
-            _coreCompatBar.Visibility = Visibility.Visible;
+            _switchToMihomoBtn!.Content = isEn ? "Switch to Mihomo" : "切回 Mihomo 内核";
+            bar.IsOpen = true;
+            bar.Visibility = Visibility.Visible;
         }
-        else
+        else if (_coreCompatBar != null)
         {
             _coreCompatBar.IsOpen = false;
             _coreCompatBar.Visibility = Visibility.Collapsed;
@@ -665,13 +796,7 @@ public sealed partial class NodesView : Page, IShellPage
             : (incompatCount > 0
                 ? (isEn ? $"{allNodes.Count - incompatCount} / {allNodes.Count} nodes" : $"可用 {allNodes.Count - incompatCount} / {allNodes.Count} 节点")
                 : (isEn ? $"{allNodes.Count} nodes" : $"{allNodes.Count} 节点"));
-        var countKey = $"{countBadgeText}|accent|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
-        if (!string.Equals(_lastCountBadgeKey, countKey, StringComparison.Ordinal))
-        {
-            _lastCountBadgeKey = countKey;
-            _countBadgeHost.Child = UiKit.MakeBadge(countBadgeText, "accent");
-        }
-        _countBadgeHost.HorizontalAlignment = HorizontalAlignment.Left;
+        _countBadge.Set(countBadgeText, "accent");
 
         // 3 Genuine Button Strategy Cards (skip rebuilding when unchanged so post-navigation refresh never flickers mid-animation)
         var customFallbackNames = CoreConfigBuilder.ResolveCustomFallbackNames(sub?.FallbackNodes, allNodes, activeCoreType);
@@ -684,174 +809,212 @@ public sealed partial class NodesView : Page, IShellPage
         var smartDelay = st.SmartNow != null ? _ctrl.Api.GetCachedDelay(st.SmartNow) : null;
         var fallbackDelay = st.FallbackNow != null ? _ctrl.Api.GetCachedDelay(st.FallbackNow) : null;
         var fbCustomKey = string.Join(',', customFallbackNames);
-        var strategyKey = $"{lang}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}|{st.Selected}|{st.AutoNow}:{autoDelay}|{st.SmartNow}:{smartDelay}|{st.FallbackNow}:{fallbackDelay}|{fbCustomKey}";
-        if (strategyKey != _lastStrategyKey || _strategyGrid.Children.Count != 3)
+        var hasNodes = allNodes.Count > 0;
+        var strategyKey = $"{lang}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}|{hasNodes}|{st.Selected}|{st.AutoNow}:{autoDelay}|{st.SmartNow}:{smartDelay}|{st.FallbackNow}:{fallbackDelay}|{fbCustomKey}";
+        if (_strategySlots == null || strategyKey != _lastStrategyKey)
         {
             _lastStrategyKey = strategyKey;
-            _strategyGrid.Children.Clear();
-            _strategyButtons.Clear();
             var fbDescZh = customFallbackNames.Count > 0
-                ? $"已定制 {customFallbackNames.Count} 个主备 · 主力：{UiKit.StripLeadingFlagRunes(customFallbackNames[0])}"
-                : "主节点不可用时自动切换至备用节点";
+                ? $"已编排 {customFallbackNames.Count} 级主备 · 首选：{UiKit.StripLeadingFlagRunes(customFallbackNames[0])}"
+                : "主备优先级守卫，故障秒级无缝接管";
             var fbDescEn = customFallbackNames.Count > 0
-                ? $"{customFallbackNames.Count} custom · Primary: {UiKit.StripLeadingFlagRunes(customFallbackNames[0])}"
-                : "Automatically fail over when current node is unavailable";
-            var strategies = new (string RawKey, string Title, string Glyph, Windows.UI.Color Accent, string DescZh, string DescEn, string? Now)[]
+                ? $"{customFallbackNames.Count}-tier failover · Primary: {UiKit.StripLeadingFlagRunes(customFallbackNames[0])}"
+                : "Priority primary-backup guard with instant failover";
+            var strategies = new (string RawKey, string Title, string Glyph, Windows.UI.Color Accent, string DescZh, string DescEn, string? Now, int? Delay)[]
             {
-                (AppConstants.AutoGroup, "Auto", "\uEC4A", UiKit.StatusGreen, "自动测速并选择延迟最低的节点", "Automatically select the lowest-latency node", st.AutoNow),
-                (AppConstants.SmartGroup, "Smart", "\uE945", UiKit.AccentBlue, "综合延迟与稳定性智能选择节点", "Intelligently select nodes by latency and stability", st.SmartNow),
-                (AppConstants.FallbackGroup, "Fallback", "\uEA18", UiKit.StatusYellow, fbDescZh, fbDescEn, st.FallbackNow)
+                (AppConstants.AutoGroup, "Auto", "\uEC4A", UiKit.StatusGreen, "周期性并发探测，动态优选最低时延", "Periodic concurrent probing for lowest-latency routing", st.AutoNow, autoDelay),
+                (AppConstants.SmartGroup, "Smart", "\uE945", UiKit.AccentBlue, "启发式流量学习引擎，毫秒级无感调度", "Heuristic traffic-learning engine with seamless dispatch", st.SmartNow, smartDelay),
+                (AppConstants.FallbackGroup, "Fallback", "\uEA18", UiKit.StatusYellow, fbDescZh, fbDescEn, st.FallbackNow, fallbackDelay)
             };
 
-            for (var i = 0; i < strategies.Length; i++)
+            if (_strategySlots == null)
             {
-                var item = strategies[i];
-                var selected = st.Selected == item.RawKey;
-                var isFallbackCard = item.RawKey == AppConstants.FallbackGroup;
+                _strategyGrid.Children.Clear();
+                _strategyButtons.Clear();
+                _strategySlots = new StrategyCardSlot[strategies.Length];
+                for (var i = 0; i < strategies.Length; i++)
+                {
+                    var item = strategies[i];
+                    var isFallbackCard = item.RawKey == AppConstants.FallbackGroup;
 
-                var headerRow = new Grid
-                {
-                    ColumnSpacing = 8,
-                    Margin = isFallbackCard ? new Thickness(0, 0, 30, 0) : new Thickness(0)
-                };
-                headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var chip = UiKit.MakeIconChip(item.Glyph, item.Accent, 28, 13, 6);
-                var titleTxt = new TextBlock
-                {
-                    Text = item.Title,
-                    FontWeight = FontWeights.Bold,
-                    FontSize = 14,
-                    Foreground = UiKit.PrimaryTextBrush(),
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                Grid.SetColumn(chip, 0);
-                Grid.SetColumn(titleTxt, 1);
-                headerRow.Children.Add(chip);
-                headerRow.Children.Add(titleTxt);
-
-                if (selected)
-                {
-                    var act = UiKit.MakeBadge(isEn ? "Active" : "使用中", "active");
-                    Grid.SetColumn(act, 2);
-                    headerRow.Children.Add(act);
-                }
-
-                var descTxt = new TextBlock
-                {
-                    Text = isEn ? item.DescEn : item.DescZh,
-                    FontSize = 12,
-                    Foreground = UiKit.SubtleTextBrush(),
-                    TextTrimming = TextTrimming.CharacterEllipsis
-                };
-
-                var cleanNow = item.Now != null ? UiKit.StripLeadingFlagRunes(item.Now) : "-";
-                var nowDelay = item.Now != null ? _ctrl.Api.GetCachedDelay(item.Now) : null;
-                var nowRow = new Grid { ColumnSpacing = 6 };
-                nowRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                nowRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                var nowTxt = new TextBlock
-                {
-                    Text = $"{(isEn ? "Current: " : "当前：")}{cleanNow}",
-                    FontSize = 12,
-                    Foreground = UiKit.PrimaryTextBrush(),
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                Grid.SetColumn(nowTxt, 0);
-                nowRow.Children.Add(nowTxt);
-                if (nowDelay.HasValue)
-                {
-                    var dBadge = UiKit.MakeBadge($"{nowDelay.Value} ms", nowDelay.Value < 200 ? "pass" : nowDelay.Value < 500 ? "warn" : "fail");
-                    Grid.SetColumn(dBadge, 1);
-                    nowRow.Children.Add(dBadge);
-                }
-
-                var stack = new StackPanel { Spacing = 4, Children = { headerRow, descTxt, nowRow } };
-                var stratBtn = new Button
-                {
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                    VerticalContentAlignment = VerticalAlignment.Stretch,
-                    Padding = new Thickness(12, 8, 12, 8),
-                    CornerRadius = new CornerRadius(8),
-                    BorderThickness = new Thickness(selected ? 1.5 : 1),
-                    Content = stack
-                };
-                if (selected)
-                {
-                    stratBtn.Style = UiKit.TryGetStyle("SelectedCardButtonStyle");
-                }
-                AutomationProperties.SetName(stratBtn, item.Title);
-                AutomationProperties.SetHelpText(stratBtn, isEn ? item.DescEn : item.DescZh);
-                var targetGroup = item.RawKey;
-                stratBtn.Click += async (_, _) =>
-                {
-                    try { await _ctrl.SelectNodeAsync(targetGroup); await RefreshAsync(); }
-                    catch (OperationSupersededException) { }
-                    catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-                };
-
-                FrameworkElement slotElement = stratBtn;
-                if (isFallbackCard)
-                {
-                    var editIcon = UiKit.FluentIcon("\uE70F", 12);
-                    editIcon.Foreground = UiKit.SubtleTextBrush();
-                    var editBtn = new Button
+                    var headerRow = new Grid
                     {
-                        Content = editIcon,
-                        Width = 28,
-                        Height = 28,
-                        Padding = new Thickness(0),
-                        CornerRadius = new CornerRadius(6),
-                        BorderThickness = new Thickness(0),
-                        Background = UiKit.BrushOf(Microsoft.UI.Colors.Transparent),
-                        HorizontalAlignment = HorizontalAlignment.Right,
-                        VerticalAlignment = VerticalAlignment.Top,
-                        Margin = new Thickness(0, 8, 8, 0),
-                        IsEnabled = allNodes.Count > 0
+                        ColumnSpacing = 8,
+                        Margin = isFallbackCard ? new Thickness(0, 0, 30, 0) : new Thickness(0)
                     };
-                    var editTip = isEn ? "Configure primary & backup order" : "配置主备节点顺序";
-                    ToolTipService.SetToolTip(editBtn, editTip);
-                    AutomationProperties.SetName(editBtn, editTip);
-                    editBtn.Click += async (_, _) =>
+                    headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    var chip = UiKit.MakeIconChip(item.Glyph, item.Accent, 28, 13, 6);
+                    var titleTxt = new TextBlock
                     {
-                        try
-                        {
-                            var changed = await AppDialogs.ShowFallbackConfigDialogAsync(XamlRoot, _ctrl, lang);
-                            if (changed) await RefreshAsync();
-                        }
+                        Text = item.Title,
+                        FontWeight = FontWeights.Bold,
+                        FontSize = 14,
+                        Foreground = UiKit.PrimaryTextBrush(),
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    var activeBadge = new BadgeSlot { Visibility = Visibility.Collapsed };
+                    Grid.SetColumn(chip, 0);
+                    Grid.SetColumn(titleTxt, 1);
+                    Grid.SetColumn(activeBadge, 2);
+                    headerRow.Children.Add(chip);
+                    headerRow.Children.Add(titleTxt);
+                    headerRow.Children.Add(activeBadge);
+
+                    var descTxt = new TextBlock
+                    {
+                        FontSize = 12,
+                        Foreground = UiKit.SubtleTextBrush(),
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    };
+
+                    var nowRow = new Grid { ColumnSpacing = 6 };
+                    nowRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    nowRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    var nowTxt = new TextBlock
+                    {
+                        FontSize = 12,
+                        Foreground = UiKit.PrimaryTextBrush(),
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    var delayBadge = new BadgeSlot { Visibility = Visibility.Collapsed };
+                    Grid.SetColumn(nowTxt, 0);
+                    Grid.SetColumn(delayBadge, 1);
+                    nowRow.Children.Add(nowTxt);
+                    nowRow.Children.Add(delayBadge);
+
+                    var stack = new StackPanel { Spacing = 4, Children = { headerRow, descTxt, nowRow } };
+                    var stratBtn = new Button
+                    {
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                        VerticalContentAlignment = VerticalAlignment.Stretch,
+                        Padding = new Thickness(12, 8, 12, 8),
+                        CornerRadius = new CornerRadius(8),
+                        BorderThickness = new Thickness(1),
+                        Content = stack
+                    };
+                    AutomationProperties.SetName(stratBtn, item.Title);
+                    var targetGroup = item.RawKey;
+                    stratBtn.Click += async (_, _) =>
+                    {
+                        try { await _ctrl.SelectNodeAsync(targetGroup); await RefreshAsync(); }
                         catch (OperationSupersededException) { }
                         catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
                     };
 
-                    var hostGrid = new Grid();
-                    hostGrid.Children.Add(stratBtn);
-                    hostGrid.Children.Add(editBtn);
-                    slotElement = hostGrid;
+                    Button? editBtn = null;
+                    FontIcon? editIcon = null;
+                    FrameworkElement slotElement = stratBtn;
+                    if (isFallbackCard)
+                    {
+                        editIcon = UiKit.FluentIcon("\uE70F", 12);
+                        editIcon.Foreground = UiKit.SubtleTextBrush();
+                        editBtn = new Button
+                        {
+                            Content = editIcon,
+                            Width = 28,
+                            Height = 28,
+                            Padding = new Thickness(0),
+                            CornerRadius = new CornerRadius(6),
+                            BorderThickness = new Thickness(0),
+                            Background = UiKit.BrushOf(Microsoft.UI.Colors.Transparent),
+                            HorizontalAlignment = HorizontalAlignment.Right,
+                            VerticalAlignment = VerticalAlignment.Top,
+                            Margin = new Thickness(0, 8, 8, 0)
+                        };
+                        editBtn.Click += async (_, _) =>
+                        {
+                            try
+                            {
+                                var changed = await AppDialogs.ShowFallbackConfigDialogAsync(XamlRoot, _ctrl, _ctrl.Store.CurrentLanguage);
+                                if (changed) await RefreshAsync();
+                            }
+                            catch (OperationSupersededException) { }
+                            catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+                        };
+
+                        var hostGrid = new Grid();
+                        hostGrid.Children.Add(stratBtn);
+                        hostGrid.Children.Add(editBtn);
+                        slotElement = hostGrid;
+                    }
+
+                    _strategySlots[i] = new StrategyCardSlot(stratBtn, titleTxt, activeBadge, descTxt, nowTxt, delayBadge, editBtn, editIcon);
+                    _strategyButtons.Add(slotElement);
+                    _strategyGrid.Children.Add(slotElement);
+                }
+                ReflowStrategyGrid();
+            }
+
+            var selectedCardStyle = UiKit.TryGetStyle("SelectedCardButtonStyle");
+            for (var i = 0; i < strategies.Length; i++)
+            {
+                var item = strategies[i];
+                var slot = _strategySlots[i];
+                var selected = st.Selected == item.RawKey;
+                var desc = isEn ? item.DescEn : item.DescZh;
+                var cleanNow = item.Now != null ? UiKit.StripLeadingFlagRunes(item.Now) : "-";
+
+                slot.TitleTxt.Foreground = UiKit.PrimaryTextBrush();
+                slot.DescTxt.Text = desc;
+                slot.DescTxt.Foreground = UiKit.SubtleTextBrush();
+                slot.NowTxt.Text = $"{(isEn ? "Current: " : "当前：")}{cleanNow}";
+                slot.NowTxt.Foreground = UiKit.PrimaryTextBrush();
+
+                if (selected)
+                {
+                    slot.ActiveBadge.Set(isEn ? "Active" : "使用中", "active");
+                    slot.ActiveBadge.SetVisible(true);
+                }
+                else
+                {
+                    slot.ActiveBadge.SetVisible(false);
                 }
 
-                _strategyButtons.Add(slotElement);
-                _strategyGrid.Children.Add(slotElement);
+                if (item.Delay.HasValue)
+                {
+                    slot.DelayBadge.Set($"{item.Delay.Value} ms", item.Delay.Value < 200 ? "pass" : item.Delay.Value < 500 ? "warn" : "fail");
+                    slot.DelayBadge.SetVisible(true);
+                }
+                else
+                {
+                    slot.DelayBadge.SetVisible(false);
+                }
+
+                var targetStyle = selected ? selectedCardStyle : null;
+                if (!ReferenceEquals(slot.CardBtn.Style, targetStyle))
+                    slot.CardBtn.Style = targetStyle;
+                slot.CardBtn.BorderThickness = new Thickness(selected ? 1.5 : 1);
+                AutomationProperties.SetHelpText(slot.CardBtn, desc);
+
+                if (slot.EditBtn != null)
+                {
+                    slot.EditBtn.IsEnabled = hasNodes;
+                    if (slot.EditIcon != null) slot.EditIcon.Foreground = UiKit.SubtleTextBrush();
+                    var editTip = isEn ? "Configure primary & backup order" : "配置主备节点顺序";
+                    ToolTipService.SetToolTip(slot.EditBtn, editTip);
+                    AutomationProperties.SetName(slot.EditBtn, editTip);
+                }
             }
-            ReflowStrategyGrid();
         }
 
         // Empty State
         if (allNodes.Count == 0)
         {
-            _lastFilteredNodes = [];
+            _lastFilteredEntries = [];
             _lastPairsRenderKey = "";
             _lastRegionBarKey = "";
-            _boundPairsCount = -1;
+            _boundPairsCount = 0;
             _regionBarCard.Visibility = Visibility.Collapsed;
             _nodesRepeater.ItemsSource = null;
             _nodesRepeater.Visibility = Visibility.Collapsed;
             var emptyBtn = new Button
             {
-                Content = isEn ? "Add Subscription Profile" : "前往配置订阅",
+                Content = isEn ? "Open Node Management" : "前往节点管理",
                 Style = UiKit.TryGetStyle("AccentButtonStyle"),
                 MinWidth = 120,
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -866,7 +1029,7 @@ public sealed partial class NodesView : Page, IShellPage
                 Children =
                 {
                     new TextBlock { Text = isEn ? "No nodes available" : "暂无可用节点", FontSize = 14, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, Foreground = UiKit.PrimaryTextBrush() },
-                    new TextBlock { Text = isEn ? "Import a subscription URL or local file in Profiles first." : "请先前往「配置订阅」导入订阅链接或配置文件。", FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, Foreground = UiKit.SubtleTextBrush() },
+                    new TextBlock { Text = isEn ? "Add local nodes or import a remote subscription in Node Management." : "可前往「节点管理」添加本地节点或导入远程订阅。", FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, Foreground = UiKit.SubtleTextBrush() },
                     emptyBtn
                 }
             };
@@ -876,7 +1039,13 @@ public sealed partial class NodesView : Page, IShellPage
         }
 
         // Official SelectorBar for Region Filtering
-        var regionSummaries = NodeRegionDetector.SummarizeRegions(allNodes, lang);
+        var regSumKey = $"{_cachedEntriesKey}|{lang}";
+        if (!string.Equals(regSumKey, _cachedRegionSummariesKey, StringComparison.Ordinal))
+        {
+            _cachedRegionSummariesKey = regSumKey;
+            _cachedRegionSummaries = NodeRegionDetector.SummarizeRegions(allNodes, lang);
+        }
+        var regionSummaries = _cachedRegionSummaries;
         if (_activeRegionFilter != "ALL" && regionSummaries.All(r => r.Code != _activeRegionFilter))
             _activeRegionFilter = "ALL";
 
@@ -915,63 +1084,76 @@ public sealed partial class NodesView : Page, IShellPage
 
         _lastStatus = st;
         _lastLang = lang;
-        _lastSmartMembers = NodeRegionDetector.FilterSmartRegionMembers(
-            allNodes,
-            allNodes.Select(n => n.Name).ToList(),
-            settings.SmartRegions).ToHashSet(StringComparer.Ordinal);
+        var smartRegions = Dart.Core.Storage.AppStore.NormalizeSmartRegions(settings.SmartRegions);
+        var smartKey = smartRegions.Count == 0
+            ? _cachedEntriesKey
+            : $"{_cachedEntriesKey}|{string.Join(',', smartRegions)}";
+        if (smartKey != _cachedSmartMembersKey)
+        {
+            _cachedSmartMembersKey = smartKey;
+            var nextSmart = new HashSet<string>(StringComparer.Ordinal);
+            if (smartRegions.Count > 0)
+            {
+                var allowed = new HashSet<string>(smartRegions, StringComparer.Ordinal);
+                for (var i = 0; i < _cachedNodeEntries.Count; i++)
+                    if (allowed.Contains(_cachedNodeEntries[i].RegionCode))
+                        nextSmart.Add(_cachedNodeEntries[i].Node.Name);
+            }
+            if (nextSmart.Count == 0)
+            {
+                for (var i = 0; i < _cachedNodeEntries.Count; i++)
+                    nextSmart.Add(_cachedNodeEntries[i].Node.Name);
+            }
+            _lastSmartMembers = nextSmart;
+        }
 
         ApplyFilterAndSort();
     }
 
-    private void UpdateSortLabel(bool isEn)
-    {
-        _sortLabel.Text = _sortMode switch
-        {
-            "latency" => _sortLatencyItem.Text,
-            "name" => _sortNameItem.Text,
-            _ => isEn ? "Sort" : "排序"
-        };
-    }
-
     private void ApplyFilterAndSort()
     {
-        if (!_initialized || _cachedAllNodes.Count == 0) return;
+        if (!_initialized || _cachedNodeEntries.Count == 0) return;
         var isEn = _lastLang == "en";
 
         var query = _searchBox.Text.Trim();
         if (query == NoResultsEn || query == NoResultsZh)
             query = "";
 
-        IEnumerable<ProxyNode> filteredEnum = _cachedAllNodes;
-        if (_activeRegionFilter != "ALL")
-            filteredEnum = filteredEnum.Where(n => NodeRegionDetector.DetectRegion(n) == _activeRegionFilter);
-        if (!string.IsNullOrEmpty(query))
-            filteredEnum = filteredEnum.Where(n => n.Name.Contains(query, StringComparison.OrdinalIgnoreCase) || n.Type.Contains(query, StringComparison.OrdinalIgnoreCase));
-
-        _lastQualities = _ctrl.Smart.GetNodeQualities();
-        filteredEnum = _sortMode switch
+        var filtered = new List<PrecomputedNodeEntry>(_cachedNodeEntries.Count);
+        var filterRegion = _activeRegionFilter != "ALL";
+        var hasQuery = !string.IsNullOrEmpty(query);
+        for (var i = 0; i < _cachedNodeEntries.Count; i++)
         {
-            "latency" => filteredEnum.OrderBy(n =>
+            var e = _cachedNodeEntries[i];
+            if (filterRegion && e.RegionCode != _activeRegionFilter) continue;
+            if (hasQuery &&
+                !e.Node.Name.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !e.ProtoUpper.Contains(query, StringComparison.OrdinalIgnoreCase))
             {
-                var d = _ctrl.Api.GetCachedDelay(n.Name) ?? (_lastQualities.TryGetValue(n.Name, out var q) ? q.DisplayDelay : null);
-                return d is > 0 ? d.Value : int.MaxValue;
-            }),
-            "name" => filteredEnum.OrderBy(n => UiKit.StripLeadingFlagRunes(n.Name), StringComparer.OrdinalIgnoreCase),
-            _ => filteredEnum
-        };
+                continue;
+            }
+            filtered.Add(e);
+        }
 
-        var filtered = filteredEnum.ToList();
-        _lastFilteredNodes = filtered;
-        _emptyStateHost.Visibility = filtered.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (filtered.Count == 0)
+        _lastQualities = _ctrl.PeekNodeQualities() ?? new Dictionary<string, SmartNodeQuality>(StringComparer.Ordinal);
+        if (_sortMode == "latency")
         {
-            _emptyStateHost.Child = UiKit.MakePanel(new TextBlock
+            filtered.Sort((a, b) =>
             {
-                Text = isEn ? "No nodes match the current filter." : "没有匹配当前筛选条件的节点。",
-                Foreground = UiKit.SubtleTextBrush(),
-                HorizontalAlignment = HorizontalAlignment.Center
+                var da = _ctrl.Api.GetCachedDelay(a.Node.Name) ?? (_lastQualities.TryGetValue(a.Node.Name, out var qa) ? qa.DisplayDelay : null);
+                var db = _ctrl.Api.GetCachedDelay(b.Node.Name) ?? (_lastQualities.TryGetValue(b.Node.Name, out var qb) ? qb.DisplayDelay : null);
+                return (da is > 0 ? da.Value : int.MaxValue).CompareTo(db is > 0 ? db.Value : int.MaxValue);
             });
         }
+        else if (_sortMode == "name")
+        {
+            filtered.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.CleanName, b.CleanName));
+        }
+
+        _lastFilteredEntries = filtered;
+        _emptyStateHost.Visibility = filtered.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (filtered.Count == 0)
+            _emptyStateHost.Child = UiKit.MakeEmptyPanel(isEn ? "No nodes match the current filter." : "没有匹配当前筛选条件的节点。", center: true);
 
         _nodesRepeater.Visibility = filtered.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         RebuildNodePairs();
@@ -979,32 +1161,20 @@ public sealed partial class NodesView : Page, IShellPage
 
     private async Task RefreshPolicyGroupsPaneAsync(int seq, bool isEn)
     {
-        _groupsInfoBar.Message = isEn
+        EnsureGroupsPaneBuilt();
+        _groupsInfoBar!.Message = isEn
             ? "Policy groups apply in Rule mode only. Expand a group to switch its outbound."
             : "以下策略组仅在「规则」模式下生效，展开即可切换出站节点。";
 
         var groups = await _ctrl.GetPolicyGroupsViewAsync();
         if (seq != _refreshSeq || !_isActive) return;
 
-        var groupsBadgeText = isEn ? $"{groups.Count} groups" : $"{groups.Count} 个策略组";
-        var groupsBadgeTone = groups.Count > 0 ? "teal" : "neutral";
-        var groupsCountKey = $"{groupsBadgeText}|{groupsBadgeTone}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
-        if (!string.Equals(_lastCountBadgeKey, groupsCountKey, StringComparison.Ordinal))
-        {
-            _lastCountBadgeKey = groupsCountKey;
-            _countBadgeHost.Child = UiKit.MakeBadge(groupsBadgeText, groupsBadgeTone);
-        }
-        _countBadgeHost.HorizontalAlignment = HorizontalAlignment.Left;
+        _countBadge.Set(isEn ? $"{groups.Count} groups" : $"{groups.Count} 个策略组", groups.Count > 0 ? "teal" : "neutral");
 
         _groupsCardsStack.Children.Clear();
         if (groups.Count == 0)
         {
-            _groupsCardsStack.Children.Add(UiKit.MakePanel(new TextBlock
-            {
-                Text = isEn ? "No policy groups in this profile, or built-in rules are enabled." : "当前配置未包含自定义策略组，或已启用内置分流规则。",
-                Foreground = UiKit.SubtleTextBrush(),
-                FontSize = 12.5
-            }));
+            _groupsCardsStack.Children.Add(UiKit.MakeEmptyPanel(isEn ? "No policy groups in this profile, or built-in rules are enabled." : "当前配置未包含自定义策略组，或已启用内置分流规则。"));
             return;
         }
 
@@ -1222,15 +1392,14 @@ public sealed partial class NodesView : Page, IShellPage
             row.ClearBinding();
     }
 
-    private sealed record NodePairRow(ProxyNode Left, ProxyNode? Right, bool SingleColumn);
+    private sealed record NodePairRow(PrecomputedNodeEntry Left, PrecomputedNodeEntry? Right, bool SingleColumn);
 
-    private sealed partial class NodePairElementFactory : IElementFactory
+    private sealed class NodePairContextMenu
     {
         private readonly DartController _ctrl;
         private readonly Func<Task> _refreshCallback;
-        private readonly Stack<NodePairRowControl> _pool = new();
 
-        // Single shared MenuFlyout across all node cards instead of 48 per-card flyout instances
+        // Single shared MenuFlyout across all node cards instead of per-card flyout instances
         private readonly MenuFlyout _ctxMenu = new();
         private readonly MenuFlyoutItem _ctxTestItem = new() { Icon = UiKit.FluentIcon("\uEC4A", 14) };
         private readonly MenuFlyoutItem _ctxPinItem = new() { Icon = UiKit.FluentIcon("\uE718", 14) };
@@ -1245,43 +1414,32 @@ public sealed partial class NodesView : Page, IShellPage
         private string _ctxSnapLang = "zh";
         private bool _ctxSnapInFallback;
 
-        public NodePairElementFactory(DartController ctrl, Func<Task> refreshCallback)
+        public NodePairContextMenu(DartController ctrl, Func<Task> refreshCallback)
         {
             _ctrl = ctrl;
             _refreshCallback = refreshCallback;
-
             _ctxFbToggleItem = new MenuFlyoutItem { Icon = _ctxFbToggleIcon };
 
-            _ctxTestItem.Click += async (_, _) =>
+            _ctxTestItem.Click += (_, _) =>
             {
                 var slot = _ctxSnapSlot;
                 var targetName = _ctxSnapNodeName;
-                if (slot == null || string.IsNullOrEmpty(targetName)) return;
-                try { await slot.TriggerTestAsync(targetName); }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+                if (slot != null && !string.IsNullOrEmpty(targetName))
+                    _ = UiKit.RunSafeAsync(_ctrl, () => slot.TriggerTestAsync(targetName));
             };
-
-            _ctxPinItem.Click += async (_, _) =>
+            _ctxPinItem.Click += (_, _) =>
             {
                 var target = _ctxSnapNodeName;
-                if (string.IsNullOrEmpty(target)) return;
-                try { await _ctrl.SetNodeOverrideAsync(target); await _refreshCallback(); }
-                catch (OperationSupersededException) { }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+                if (!string.IsNullOrEmpty(target))
+                    _ = UiKit.RunSafeAsync(_ctrl, async () => { await _ctrl.SetNodeOverrideAsync(target); await _refreshCallback(); });
             };
-
-            _ctxClearItem.Click += async (_, _) =>
-            {
-                try { await _ctrl.ClearNodeOverrideAsync(); await _refreshCallback(); }
-                catch (OperationSupersededException) { }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            };
-
-            _ctxFbPrimaryItem.Click += async (_, _) =>
+            _ctxClearItem.Click += (_, _) =>
+                _ = UiKit.RunSafeAsync(_ctrl, async () => { await _ctrl.ClearNodeOverrideAsync(); await _refreshCallback(); });
+            _ctxFbPrimaryItem.Click += (_, _) =>
             {
                 var target = _ctxSnapNode;
                 if (target == null) return;
-                try
+                _ = UiKit.RunSafeAsync(_ctrl, async () =>
                 {
                     var isEn = _ctxSnapLang == "en";
                     var appliedLive = await _ctrl.SetFallbackPrimaryNodeAsync(target);
@@ -1292,16 +1450,13 @@ public sealed partial class NodesView : Page, IShellPage
                             : (isEn ? $"Set {clean} as Fallback Primary (#1)." : $"已将 {clean} 设为 Fallback 主力 (#1)。"),
                         false);
                     await _refreshCallback();
-                }
-                catch (OperationSupersededException) { }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+                });
             };
-
-            _ctxFbToggleItem.Click += async (_, _) =>
+            _ctxFbToggleItem.Click += (_, _) =>
             {
                 var target = _ctxSnapNode;
                 if (target == null) return;
-                try
+                _ = UiKit.RunSafeAsync(_ctrl, async () =>
                 {
                     var isEn = _ctxSnapLang == "en";
                     var clean = UiKit.StripLeadingFlagRunes(target.Name);
@@ -1324,9 +1479,7 @@ public sealed partial class NodesView : Page, IShellPage
                             false);
                     }
                     await _refreshCallback();
-                }
-                catch (OperationSupersededException) { }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+                });
             };
 
             _ctxMenu.Items.Add(_ctxTestItem);
@@ -1338,20 +1491,7 @@ public sealed partial class NodesView : Page, IShellPage
             _ctxMenu.Items.Add(_ctxFbToggleItem);
         }
 
-        public UIElement GetElement(ElementFactoryGetArgs args) =>
-            _pool.Count > 0 ? _pool.Pop() : new NodePairRowControl(_ctrl, _refreshCallback, ShowContextMenu);
-
-        public void RecycleElement(ElementFactoryRecycleArgs args)
-        {
-            if (args.Element is NodePairRowControl row)
-            {
-                row.ClearBinding();
-                if (_pool.Count < 14)
-                    _pool.Push(row);
-            }
-        }
-
-        private void ShowContextMenu(NodeCardSlot slot, FrameworkElement target, ContextRequestedEventArgs args)
+        public void Show(NodeCardSlot slot, FrameworkElement target, ContextRequestedEventArgs args)
         {
             if (slot.BoundNode == null || string.IsNullOrEmpty(slot.BoundNodeName)) return;
 
@@ -1467,10 +1607,17 @@ public sealed partial class NodesView : Page, IShellPage
             Padding = new Thickness(8, 0, 8, 0),
             CornerRadius = new CornerRadius(0, 6, 6, 0)
         };
-        private readonly ProgressRing _pingRing = new() { Width = 12, Height = 12, IsActive = false, Visibility = Visibility.Collapsed };
-        private readonly TextBlock _pingText = new() { FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+        private ProgressRing? _pingRing;
+        private StackPanel? _pingStack;
+        private readonly TextBlock _pingText = new()
+        {
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
 
-        private readonly Border _regionBadgeHost = new() { VerticalAlignment = VerticalAlignment.Center };
+        private readonly BadgeSlot _regionBadge = new();
         private readonly TextBlock _nameText = new()
         {
             FontWeight = FontWeights.SemiBold,
@@ -1479,7 +1626,8 @@ public sealed partial class NodesView : Page, IShellPage
             VerticalAlignment = VerticalAlignment.Center
         };
         private readonly StackPanel _winnerBadgesRow = new() { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
-        private readonly Border _protoBadgeHost = new() { VerticalAlignment = VerticalAlignment.Center };
+        private readonly List<BadgeSlot> _winnerSlots = [];
+        private readonly BadgeSlot _protoBadge = new();
         private readonly TextBlock _metaText = new()
         {
             FontSize = 11.5,
@@ -1487,7 +1635,7 @@ public sealed partial class NodesView : Page, IShellPage
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
-        private readonly Border _qualityBadgeHost = new() { Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+        private readonly BadgeSlot _qualityBadge = new() { Visibility = Visibility.Collapsed };
 
         private ProxyNode? _boundNode;
         private string _boundNodeName = "";
@@ -1499,10 +1647,13 @@ public sealed partial class NodesView : Page, IShellPage
         private bool _boundHasNodeOverride;
         private int _pingSeq;
         private bool _isSelectedStyled;
-        private string _lastRegionBadgeKey = "";
         private string _lastWinnerBadgesKey = "";
-        private string _lastProtoBadgeKey = "";
-        private string _lastQualityBadgeKey = "";
+        private string _selectTip = "";
+        private string _appliedSelectTip = "";
+        private string _pingTip = "";
+        private string _appliedPingTip = "";
+        private string _appliedSelectA11y = "";
+        private string _appliedPingA11y = "";
 
         internal ProxyNode? BoundNode => _boundNode;
         internal string BoundNodeName => _boundNodeName;
@@ -1512,7 +1663,7 @@ public sealed partial class NodesView : Page, IShellPage
         internal bool BoundIsInfoNode => _boundIsInfoNode;
         internal int BoundFbRank => _boundFbRank;
         internal bool BoundHasNodeOverride => _boundHasNodeOverride;
-        internal bool IsPinging => _pingRing.IsActive;
+        internal bool IsPinging => _pingRing?.IsActive == true;
 
         public Grid Container { get; }
 
@@ -1525,29 +1676,32 @@ public sealed partial class NodesView : Page, IShellPage
             _refreshCallback = refreshCallback;
 
             var topRow = new Grid { ColumnSpacing = 6 };
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var namePanel = new Grid { ColumnSpacing = 6 };
-            namePanel.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            namePanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            Grid.SetColumn(_regionBadgeHost, 0);
+            Grid.SetColumn(_regionBadge, 0);
             Grid.SetColumn(_nameText, 1);
-            namePanel.Children.Add(_regionBadgeHost);
-            namePanel.Children.Add(_nameText);
-            Grid.SetColumn(namePanel, 0);
-            Grid.SetColumn(_winnerBadgesRow, 1);
-            topRow.Children.Add(namePanel);
+            Grid.SetColumn(_winnerBadgesRow, 2);
+            topRow.Children.Add(_regionBadge);
+            topRow.Children.Add(_nameText);
             topRow.Children.Add(_winnerBadgesRow);
 
             var botRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 6,
-                Children = { _protoBadgeHost, _metaText, _qualityBadgeHost }
+                Children = { _protoBadge, _metaText, _qualityBadge }
             };
 
             _selectBtn.Content = new StackPanel { Spacing = 3, Children = { topRow, botRow } };
+            _selectBtn.PointerEntered += (_, _) =>
+            {
+                if (!string.Equals(_appliedSelectTip, _selectTip, StringComparison.Ordinal))
+                {
+                    _appliedSelectTip = _selectTip;
+                    ToolTipService.SetToolTip(_selectBtn, string.IsNullOrEmpty(_selectTip) ? null : _selectTip);
+                }
+            };
             _selectBtn.Click += async (_, _) =>
             {
                 var nodeName = _boundNodeName;
@@ -1557,12 +1711,14 @@ public sealed partial class NodesView : Page, IShellPage
                 catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
             };
 
-            _pingBtn.Content = new StackPanel
+            _pingBtn.Content = _pingText;
+            _pingBtn.PointerEntered += (_, _) =>
             {
-                Orientation = Orientation.Horizontal,
-                Spacing = 4,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Children = { _pingRing, _pingText }
+                if (!string.Equals(_appliedPingTip, _pingTip, StringComparison.Ordinal))
+                {
+                    _appliedPingTip = _pingTip;
+                    ToolTipService.SetToolTip(_pingBtn, string.IsNullOrEmpty(_pingTip) ? null : _pingTip);
+                }
             };
             _pingBtn.Click += async (_, _) =>
             {
@@ -1580,6 +1736,40 @@ public sealed partial class NodesView : Page, IShellPage
             Container.Children.Add(_pingBtn);
         }
 
+        private ProgressRing EnsurePingRing()
+        {
+            if (_pingRing != null) return _pingRing;
+            _pingRing = new ProgressRing { Width = 12, Height = 12, IsActive = false, Visibility = Visibility.Collapsed };
+            _pingBtn.Content = null;
+            _pingStack = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Children = { _pingRing, _pingText }
+            };
+            _pingBtn.Content = _pingStack;
+            return _pingRing;
+        }
+
+        private void SetWinnerSlot(ref int count, string text, string status = "neutral")
+        {
+            BadgeSlot slot;
+            if (count < _winnerSlots.Count)
+            {
+                slot = _winnerSlots[count];
+            }
+            else
+            {
+                slot = new BadgeSlot();
+                _winnerSlots.Add(slot);
+                _winnerBadgesRow.Children.Add(slot);
+            }
+            slot.Set(text, status);
+            slot.SetVisible(true);
+            count++;
+        }
+
         internal Task TriggerTestAsync(string nodeName) => TestSingleNodeAsync(nodeName);
 
         private async Task TestSingleNodeAsync(string nodeName)
@@ -1595,9 +1785,10 @@ public sealed partial class NodesView : Page, IShellPage
             var matchesSlot = _boundNodeName == nodeName;
             if (matchesSlot)
             {
+                var ring = EnsurePingRing();
                 _pingBtn.IsEnabled = false;
-                _pingRing.Visibility = Visibility.Visible;
-                _pingRing.IsActive = true;
+                ring.Visibility = Visibility.Visible;
+                ring.IsActive = true;
             }
             try
             {
@@ -1610,8 +1801,11 @@ public sealed partial class NodesView : Page, IShellPage
             {
                 if (seq == _pingSeq)
                 {
-                    _pingRing.IsActive = false;
-                    _pingRing.Visibility = Visibility.Collapsed;
+                    if (_pingRing != null)
+                    {
+                        _pingRing.IsActive = false;
+                        _pingRing.Visibility = Visibility.Collapsed;
+                    }
                     _pingBtn.IsEnabled = _boundIsSupported;
                 }
             }
@@ -1632,26 +1826,31 @@ public sealed partial class NodesView : Page, IShellPage
         }
 
         public void Bind(
-            ProxyNode node,
+            PrecomputedNodeEntry entry,
             CoreRuntimeStatus st,
             Dictionary<string, SmartNodeQuality> qualities,
             HashSet<string> smartMembers,
             Dictionary<string, int> fallbackRanks,
             string lang)
         {
+            var node = entry.Node;
             if (!string.Equals(_boundNodeName, node.Name, StringComparison.Ordinal))
             {
                 _pingSeq++;
-                _pingRing.IsActive = false;
-                _pingRing.Visibility = Visibility.Collapsed;
+                if (_pingRing != null)
+                {
+                    _pingRing.IsActive = false;
+                    _pingRing.Visibility = Visibility.Collapsed;
+                }
                 _pingBtn.IsEnabled = true;
             }
             _boundNode = node;
             _boundNodeName = node.Name;
             _boundLang = lang;
             var isEn = lang == "en";
-            var isSupported = CoreConfigBuilder.IsNodeSupportedByCore(node, st.CoreType, out var compatReason);
-            var isInfoNode = PolicyGroupNormalizer.IsInfoPseudoNodeName(node.Name);
+            var isSupported = entry.IsSupported;
+            var compatReason = entry.CompatReason;
+            var isInfoNode = entry.IsInfoNode;
             var fbRank = 0;
             var hasFbRank = isSupported && fallbackRanks.TryGetValue(node.Name, out fbRank);
             _boundInFallback = hasFbRank;
@@ -1665,61 +1864,54 @@ public sealed partial class NodesView : Page, IShellPage
             if (isSelected != _isSelectedStyled)
             {
                 _isSelectedStyled = isSelected;
-                if (isSelected)
-                {
-                    _selectBtn.Style = UiKit.TryGetStyle("SelectedCardButtonStyle");
-                }
-                else
-                {
-                    _selectBtn.ClearValue(FrameworkElement.StyleProperty);
-                }
+                if (isSelected) _selectBtn.Style = UiKit.TryGetStyle("SelectedCardButtonStyle");
+                else _selectBtn.ClearValue(FrameworkElement.StyleProperty);
             }
-            var cleanTitle = UiKit.StripLeadingFlagRunes(node.Name);
+            var cleanTitle = entry.CleanName;
             if (!string.Equals(_nameText.Text, cleanTitle, StringComparison.Ordinal))
                 _nameText.Text = cleanTitle;
-            AutomationProperties.SetName(_selectBtn, cleanTitle);
-
-            var regCode = NodeRegionDetector.DetectRegion(node);
-            var regLabel = regCode == "ZZ" ? "NET" : regCode;
-            var regTone = isSelected ? "accent" : "neutral";
-            var regBadgeKey = $"{regLabel}|{regTone}|{themeKey}";
-            if (!string.Equals(_lastRegionBadgeKey, regBadgeKey, StringComparison.Ordinal))
+            if (!string.Equals(_appliedSelectA11y, cleanTitle, StringComparison.Ordinal))
             {
-                _lastRegionBadgeKey = regBadgeKey;
-                _regionBadgeHost.Child = UiKit.MakeBadge(regLabel, regTone);
+                _appliedSelectA11y = cleanTitle;
+                AutomationProperties.SetName(_selectBtn, cleanTitle);
             }
 
+            _regionBadge.Set(entry.RegionCode == "ZZ" ? "NET" : entry.RegionCode, isSelected ? "accent" : "neutral");
+
+            var isCustom = !string.IsNullOrEmpty(node.CustomNodeId);
             var isPinned = st.NodeOverride?.Name == node.Name;
             var isAutoWinner = st.AutoNow == node.Name;
             var isSmartWinner = st.SmartNow == node.Name;
             var isFbWinner = !hasFbRank && st.Selected == AppConstants.FallbackGroup && st.FallbackNow == node.Name;
             var isSmartExcluded = st.Selected == AppConstants.SmartGroup && !smartMembers.Contains(node.Name);
-            var winnerKey = $"{isSupported}|{compatReason}|{isEn}|{isPinned}|{isAutoWinner}|{isSmartWinner}|{hasFbRank}:{fbRank}|{isFbWinner}|{isSmartExcluded}|{themeKey}";
+            var winnerKey = $"{isCustom}|{isSupported}|{compatReason}|{isEn}|{isPinned}|{isAutoWinner}|{isSmartWinner}|{hasFbRank}:{fbRank}|{isFbWinner}|{isSmartExcluded}|{themeKey}";
             if (!string.Equals(_lastWinnerBadgesKey, winnerKey, StringComparison.Ordinal))
             {
                 _lastWinnerBadgesKey = winnerKey;
-                _winnerBadgesRow.Children.Clear();
+                var badgeCount = 0;
+                if (isCustom)
+                    SetWinnerSlot(ref badgeCount, isEn ? "Local" : "本地", "indigo");
                 if (!isSupported)
                 {
-                    _winnerBadgesRow.Children.Add(UiKit.MakeBadge(isEn ? "Mihomo Only" : "仅 Mihomo", "warn"));
+                    SetWinnerSlot(ref badgeCount, isEn ? "Mihomo Only" : "仅 Mihomo", "warn");
                 }
                 else
                 {
-                    if (isPinned)
-                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Pin", "accent"));
-                    if (isAutoWinner)
-                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Auto", "pass"));
-                    if (isSmartWinner)
-                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Smart", "teal"));
+                    if (isPinned) SetWinnerSlot(ref badgeCount, "Pin", "accent");
+                    if (isAutoWinner) SetWinnerSlot(ref badgeCount, "Auto", "pass");
+                    if (isSmartWinner) SetWinnerSlot(ref badgeCount, "Smart", "teal");
                     if (hasFbRank)
-                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge(
+                        SetWinnerSlot(
+                            ref badgeCount,
                             fbRank == 1 ? (isEn ? "FB #1" : "主力 #1") : (isEn ? $"FB #{fbRank}" : $"备用 #{fbRank}"),
-                            fbRank == 1 ? "warn" : "neutral"));
+                            fbRank == 1 ? "warn" : "neutral");
                     else if (isFbWinner)
-                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge("Fallback", "warn"));
+                        SetWinnerSlot(ref badgeCount, "Fallback", "warn");
                     if (isSmartExcluded)
-                        _winnerBadgesRow.Children.Add(UiKit.MakeBadge(isEn ? "Excluded" : "范围外"));
+                        SetWinnerSlot(ref badgeCount, isEn ? "Excluded" : "范围外");
                 }
+                for (var i = badgeCount; i < _winnerSlots.Count; i++)
+                    _winnerSlots[i].SetVisible(false);
             }
 
             if (!isSupported)
@@ -1728,50 +1920,32 @@ public sealed partial class NodesView : Page, IShellPage
                 var tip = isEn
                     ? $"Skipped on Fletch ({reasonLabel}) — switch to Mihomo to use"
                     : $"Fletch 暂不支持（{reasonLabel}），切回 Mihomo 后可用";
-                ToolTipService.SetToolTip(_selectBtn, tip);
-                ToolTipService.SetToolTip(_pingBtn, tip);
+                _selectTip = tip;
+                _pingTip = tip;
             }
             else
             {
-                ToolTipService.SetToolTip(_selectBtn, cleanTitle);
+                _selectTip = cleanTitle;
             }
 
             Container.Opacity = isSupported ? 1.0 : 0.62;
             _selectBtn.IsEnabled = isSupported;
-            if (!_pingRing.IsActive)
+            if (_pingRing?.IsActive != true)
                 _pingBtn.IsEnabled = isSupported;
 
-            var protoUpper = node.Type.ToUpperInvariant();
-            var protoKey = $"{protoUpper}|{themeKey}";
-            if (!string.Equals(_lastProtoBadgeKey, protoKey, StringComparison.Ordinal))
-            {
-                _lastProtoBadgeKey = protoKey;
-                _protoBadgeHost.Child = UiKit.MakeBadge(protoUpper, "indigo");
-            }
-
-            var metaStr = string.Join(" · ", new[]
-            {
-                node.Network?.ToUpperInvariant(),
-                node.Tls == true ? (node.Reality != null ? "Reality" : "TLS") : null,
-                !string.IsNullOrEmpty(node.ProviderName) ? node.ProviderName : null
-            }.Where(s => !string.IsNullOrEmpty(s)));
-            if (!string.Equals(_metaText.Text, metaStr, StringComparison.Ordinal))
-                _metaText.Text = metaStr;
+            _protoBadge.Set(entry.ProtoUpper, "indigo");
+            if (!string.Equals(_metaText.Text, entry.MetaStr, StringComparison.Ordinal))
+                _metaText.Text = entry.MetaStr;
 
             qualities.TryGetValue(node.Name, out var qInfo);
             if (isSupported && qInfo != null && qInfo.Level != "unknown")
             {
-                var qualKey = $"{qInfo.Level}|{lang}|{themeKey}";
-                if (!string.Equals(_lastQualityBadgeKey, qualKey, StringComparison.Ordinal))
-                {
-                    _lastQualityBadgeKey = qualKey;
-                    _qualityBadgeHost.Child = UiKit.MakeBadge(I18n.T("quality." + qInfo.Level, lang), qInfo.Level);
-                }
-                _qualityBadgeHost.Visibility = Visibility.Visible;
+                _qualityBadge.Set(I18n.T("quality." + qInfo.Level, lang), qInfo.Level);
+                _qualityBadge.SetVisible(true);
             }
             else
             {
-                _qualityBadgeHost.Visibility = Visibility.Collapsed;
+                _qualityBadge.SetVisible(false);
             }
 
             if (isSupported)
@@ -1779,14 +1953,22 @@ public sealed partial class NodesView : Page, IShellPage
                 var delay = _ctrl.Api.GetCachedDelay(node.Name) ?? qInfo?.DisplayDelay;
                 ApplyDelayVisuals(delay);
                 var pingActionLabel = $"{I18n.T("nodes.test", lang)} {cleanTitle}";
-                AutomationProperties.SetName(_pingBtn, pingActionLabel);
-                ToolTipService.SetToolTip(_pingBtn, pingActionLabel);
+                if (!string.Equals(_appliedPingA11y, pingActionLabel, StringComparison.Ordinal))
+                {
+                    _appliedPingA11y = pingActionLabel;
+                    AutomationProperties.SetName(_pingBtn, pingActionLabel);
+                }
+                _pingTip = pingActionLabel;
             }
             else
             {
                 _pingText.Text = isEn ? "Skipped" : "已跳过";
                 _pingText.Foreground = UiKit.SubtleTextBrush();
-                AutomationProperties.SetName(_pingBtn, cleanTitle);
+                if (!string.Equals(_appliedPingA11y, cleanTitle, StringComparison.Ordinal))
+                {
+                    _appliedPingA11y = cleanTitle;
+                    AutomationProperties.SetName(_pingBtn, cleanTitle);
+                }
             }
         }
 
@@ -1800,12 +1982,11 @@ public sealed partial class NodesView : Page, IShellPage
             _boundIsInfoNode = false;
             _boundFbRank = 0;
             _boundHasNodeOverride = false;
-            _lastRegionBadgeKey = "";
-            _lastWinnerBadgesKey = "";
-            _lastProtoBadgeKey = "";
-            _lastQualityBadgeKey = "";
-            _pingRing.IsActive = false;
-            _pingRing.Visibility = Visibility.Collapsed;
+            if (_pingRing != null)
+            {
+                _pingRing.IsActive = false;
+                _pingRing.Visibility = Visibility.Collapsed;
+            }
             Container.Opacity = 1.0;
             _selectBtn.IsEnabled = true;
             _pingBtn.IsEnabled = true;

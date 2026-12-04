@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -20,10 +21,9 @@ public static partial class ProxyProviderValidator
         return trimmed;
     }
 
-    private static readonly HashSet<string> BlockedProviderExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".exe", ".dll", ".sys", ".bat", ".cmd", ".ps1", ".com", ".scr", ".msi"
-    };
+    private static readonly FrozenSet<string> BlockedProviderExtensions = FrozenSet.ToFrozenSet(
+        [".exe", ".dll", ".sys", ".bat", ".cmd", ".ps1", ".com", ".scr", ".msi"],
+        StringComparer.OrdinalIgnoreCase);
 
     public static string? SafeProviderPath(string? rawPath)
     {

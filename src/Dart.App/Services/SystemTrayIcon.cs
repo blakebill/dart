@@ -36,10 +36,7 @@ public sealed class SystemTrayIcon : IDisposable
     private nint _suspendResumeHandle;
     private string? _windowClassName;
     private uint _wmTaskbarCreated;
-    private nint _iconDefault;
-    private nint _iconRunning;
-    private nint _iconTun;
-    private nint _iconStopped;
+    private readonly nint[] _icons = new nint[4]; // 0=default, 1=stopped, 2=running, 3=tun
     private bool _added;
     private bool _menuOpen;
     private int _lastVisualMode = -1;
@@ -53,6 +50,8 @@ public sealed class SystemTrayIcon : IDisposable
     private long _lastHoverTooltipAt;
     private volatile bool _isDeepSleeping;
     private int _loadedIconSize;
+    private int _loadedIconHeight;
+    private int _iconLoadMask;
 
     public SystemTrayIcon(
         DartController controller,
@@ -175,26 +174,53 @@ public sealed class SystemTrayIcon : IDisposable
             cy = Math.Clamp(Win32Native.GetSystemMetrics(Win32Native.SM_CYSMICON), 16, 64);
         }
 
-        if (!force && cx == _loadedIconSize && _iconRunning != 0)
+        if (!force && cx == _loadedIconSize && cy == _loadedIconHeight)
             return;
+
         _loadedIconSize = cx;
+        _loadedIconHeight = cy;
+        _iconLoadMask = 0;
+        DestroyIcons();
+    }
 
-        if (_iconDefault != 0) { Win32Native.DestroyIcon(_iconDefault); _iconDefault = 0; }
-        if (_iconRunning != 0) { Win32Native.DestroyIcon(_iconRunning); _iconRunning = 0; }
-        if (_iconTun != 0) { Win32Native.DestroyIcon(_iconTun); _iconTun = 0; }
-        if (_iconStopped != 0) { Win32Native.DestroyIcon(_iconStopped); _iconStopped = 0; }
+    private static readonly (nuint Cmd, string Mode, string I18nKey)[] ClashModes =
+    [
+        (CmdModeRule, "rule", "mode.rule"),
+        (CmdModeGlobal, "global", "mode.global"),
+        (CmdModeDirect, "direct", "mode.direct"),
+        (CmdModeBlock, "block", "mode.block")
+    ];
 
-        var assetsDir = Path.Combine(AppContext.BaseDirectory, "Assets");
-        var icoPath = Path.Combine(assetsDir, "icon.ico");
-        if (File.Exists(icoPath))
+    private void DestroyIcons()
+    {
+        for (var i = 0; i < _icons.Length; i++)
         {
-            _iconDefault = Win32Native.LoadImageW(0, icoPath, Win32Native.IMAGE_ICON, cx, cy,
-                Win32Native.LR_LOADFROMFILE);
+            if (_icons[i] != 0)
+            {
+                Win32Native.DestroyIcon(_icons[i]);
+                _icons[i] = 0;
+            }
         }
+    }
 
-        _iconRunning = TryLoadPngIcon(Path.Combine(assetsDir, "tray-running.png"), cx, cy);
-        _iconTun = TryLoadPngIcon(Path.Combine(assetsDir, "tray-tun.png"), cx, cy);
-        _iconStopped = TryLoadPngIcon(Path.Combine(assetsDir, "tray-stopped.png"), cx, cy);
+    private nint EnsureIcon(int slotIdx, string fileName, bool isIco = false)
+    {
+        var bit = 1 << slotIdx;
+        if ((_iconLoadMask & bit) != 0) return _icons[slotIdx];
+        _iconLoadMask |= bit;
+        var cx = _loadedIconSize > 0 ? _loadedIconSize : 16;
+        var cy = _loadedIconHeight > 0 ? _loadedIconHeight : cx;
+        var path = Path.Combine(AppContext.BaseDirectory, "Assets", fileName);
+        if (isIco)
+        {
+            if (File.Exists(path))
+                _icons[slotIdx] = Win32Native.LoadImageW(0, path, Win32Native.IMAGE_ICON, cx, cy, Win32Native.LR_LOADFROMFILE);
+        }
+        else
+        {
+            _icons[slotIdx] = TryLoadPngIcon(path, cx, cy);
+        }
+        return _icons[slotIdx];
     }
 
     private static nint TryLoadPngIcon(string pngPath, int cx, int cy)
@@ -215,16 +241,28 @@ public sealed class SystemTrayIcon : IDisposable
     private int CurrentVisualMode()
     {
         if (!_controller.Core.IsRunning) return 0;
-        return _controller.Store.GetSettings().EnableTun ? 2 : 1;
+        return _controller.Store.CurrentEnableTun ? 2 : 1;
     }
 
     private nint ActiveIconHandle()
     {
         var mode = CurrentVisualMode();
-        if (mode == 2 && _iconTun != 0) return _iconTun;
-        if (mode >= 1 && _iconRunning != 0) return _iconRunning;
-        if (mode == 0 && _iconStopped != 0) return _iconStopped;
-        return _iconDefault;
+        if (mode == 2)
+        {
+            var tun = EnsureIcon(3, "tray-tun.png");
+            if (tun != 0) return tun;
+        }
+        if (mode >= 1)
+        {
+            var running = EnsureIcon(2, "tray-running.png");
+            if (running != 0) return running;
+        }
+        else
+        {
+            var stopped = EnsureIcon(1, "tray-stopped.png");
+            if (stopped != 0) return stopped;
+        }
+        return EnsureIcon(0, "icon.ico", isIco: true);
     }
 
     public void RefreshStatus()
@@ -435,11 +473,11 @@ public sealed class SystemTrayIcon : IDisposable
     {
         if (_menuOpen) return;
         _menuOpen = true;
-        var settings = _controller.Store.GetSettings();
-        var lang = settings.Language;
+        var lang = _controller.Store.CurrentLanguage;
         var running = _controller.Core.IsRunning;
-        var sysProxyOn = running && SystemProxyService.IsProxyActiveFor(settings.MixedPort);
-        var mode = settings.ClashMode;
+        var sysProxyOn = running && SystemProxyService.IsProxyActiveFor(_controller.Store.CurrentMixedPort);
+        var mode = _controller.Store.CurrentClashMode;
+        var enableTun = _controller.Store.CurrentEnableTun;
 
         var hMenu = Win32Native.CreatePopupMenu();
         if (hMenu == 0) { _menuOpen = false; return; }
@@ -454,7 +492,7 @@ public sealed class SystemTrayIcon : IDisposable
                 I18n.T(running ? "tray.running" : "tray.stopped", lang));
             Win32Native.AppendMenuW(hMenu, Win32Native.MF_STRING, CmdToggleCore,
                 I18n.T(running ? "power.stop" : "power.start", lang));
-            var sysProxyDisabled = (!running || settings.EnableTun) && !sysProxyOn;
+            var sysProxyDisabled = (!running || enableTun) && !sysProxyOn;
             Win32Native.AppendMenuW(hMenu,
                 Win32Native.MF_STRING | (sysProxyOn ? Win32Native.MF_CHECKED : 0) | (sysProxyDisabled ? Win32Native.MF_GRAYED : 0),
                 CmdToggleSysProxy,
@@ -463,10 +501,8 @@ public sealed class SystemTrayIcon : IDisposable
 
             if (hModeSub != 0)
             {
-                Win32Native.AppendMenuW(hModeSub, Win32Native.MF_STRING | (mode == "rule" ? Win32Native.MF_CHECKED : 0), CmdModeRule, I18n.T("mode.rule", lang));
-                Win32Native.AppendMenuW(hModeSub, Win32Native.MF_STRING | (mode == "global" ? Win32Native.MF_CHECKED : 0), CmdModeGlobal, I18n.T("mode.global", lang));
-                Win32Native.AppendMenuW(hModeSub, Win32Native.MF_STRING | (mode == "direct" ? Win32Native.MF_CHECKED : 0), CmdModeDirect, I18n.T("mode.direct", lang));
-                Win32Native.AppendMenuW(hModeSub, Win32Native.MF_STRING | (mode == "block" ? Win32Native.MF_CHECKED : 0), CmdModeBlock, I18n.T("mode.block", lang));
+                foreach (var m in ClashModes)
+                    Win32Native.AppendMenuW(hModeSub, Win32Native.MF_STRING | (mode == m.Mode ? Win32Native.MF_CHECKED : 0), m.Cmd, I18n.T(m.I18nKey, lang));
                 subAttached = Win32Native.AppendMenuW(hMenu, Win32Native.MF_POPUP, (nuint)hModeSub, I18n.T("tray.proxyMode", lang));
             }
 
@@ -502,8 +538,7 @@ public sealed class SystemTrayIcon : IDisposable
             switch (cmd)
             {
                 case CmdToggleCore:
-                    var s = _controller.Store.GetSettings();
-                    if (!_controller.Core.IsRunning && s.EnableTun &&
+                    if (!_controller.Core.IsRunning && _controller.Store.CurrentEnableTun &&
                         !AdminService.IsAdministrator() && !_controller.Core.CanStartTunWithoutElevation())
                     {
                         await _toggleCoreWithUiAsync();
@@ -520,12 +555,18 @@ public sealed class SystemTrayIcon : IDisposable
                 case CmdToggleSysProxy:
                     await _controller.SetSystemProxyAsync(!menuSysProxyOn);
                     break;
-                case CmdModeRule: await _controller.SetClashModeAsync("rule"); break;
-                case CmdModeGlobal: await _controller.SetClashModeAsync("global"); break;
-                case CmdModeDirect: await _controller.SetClashModeAsync("direct"); break;
-                case CmdModeBlock: await _controller.SetClashModeAsync("block"); break;
                 case CmdShowWindow: _showWindow(); break;
                 case CmdQuit: await _quitAsync(); break;
+                default:
+                    foreach (var m in ClashModes)
+                    {
+                        if (m.Cmd == cmd)
+                        {
+                            await _controller.SetClashModeAsync(m.Mode);
+                            break;
+                        }
+                    }
+                    break;
             }
         }
         catch (OperationSupersededException) { }
@@ -556,10 +597,7 @@ public sealed class SystemTrayIcon : IDisposable
             Win32Native.Shell_NotifyIconW(Win32Native.NIM_DELETE, ref nid);
             _added = false;
         }
-        if (_iconDefault != 0) { Win32Native.DestroyIcon(_iconDefault); _iconDefault = 0; }
-        if (_iconRunning != 0) { Win32Native.DestroyIcon(_iconRunning); _iconRunning = 0; }
-        if (_iconTun != 0) { Win32Native.DestroyIcon(_iconTun); _iconTun = 0; }
-        if (_iconStopped != 0) { Win32Native.DestroyIcon(_iconStopped); _iconStopped = 0; }
+        DestroyIcons();
         if (_suspendResumeHandle != 0)
         {
             try { Win32Native.UnregisterSuspendResumeNotification(_suspendResumeHandle); } catch { }

@@ -37,29 +37,13 @@ public static class FileUtils
         }
     }
 
-    public static void WriteTextAtomic(string targetPath, string content)
-    {
-        var dir = Path.GetDirectoryName(targetPath);
-        if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
-
-        var temp = UniqueSibling(targetPath);
-        try
+    public static void WriteTextAtomic(string targetPath, string content) =>
+        WriteStreamAtomic(targetPath, fs =>
         {
-            using (var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
-            using (var sw = new StreamWriter(fs, Utf8NoBom))
-            {
-                sw.Write(content);
-                sw.Flush();
-                fs.Flush(flushToDisk: true);
-            }
-            ReplaceFile(temp, targetPath);
-        }
-        finally
-        {
-            TryDelete(temp);
-        }
-    }
+            using var sw = new StreamWriter(fs, Utf8NoBom, bufferSize: 16384, leaveOpen: true);
+            sw.Write(content);
+            sw.Flush();
+        });
 
     public static void WriteStreamAtomic(string targetPath, Action<Stream> writeAction)
     {
@@ -103,6 +87,35 @@ public static class FileUtils
         {
             TryDelete(temp);
         }
+    }
+
+    public static bool HasReparsePointInPath(string path, string? stopAtRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try
+        {
+            var current = Path.GetFullPath(path).TrimEnd('\\');
+            var stop = string.IsNullOrWhiteSpace(stopAtRoot) ? null : Path.GetFullPath(stopAtRoot).TrimEnd('\\');
+            while (!string.IsNullOrEmpty(current))
+            {
+                if (File.Exists(current) || Directory.Exists(current))
+                {
+                    if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                        return true;
+                }
+                if (stop != null && string.Equals(current, stop, StringComparison.OrdinalIgnoreCase))
+                    break;
+                var parent = Path.GetDirectoryName(current)?.TrimEnd('\\');
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+                    break;
+                current = parent;
+            }
+        }
+        catch
+        {
+            return true;
+        }
+        return false;
     }
 
     public static void TryDelete(string? path)

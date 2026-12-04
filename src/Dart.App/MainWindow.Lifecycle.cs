@@ -1,27 +1,13 @@
-using System.Runtime.InteropServices;
-using System.Text.Json;
 using Dart.App.Dialogs;
 using Dart.App.Helpers;
 using Dart.App.Views;
 using Dart.Core.Localization;
 using Dart.Core.Models;
-using Dart.Core.Runtime;
-using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Microsoft.UI.Dispatching;
-using Microsoft.UI.Input;
-using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
-using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Navigation;
-using Windows.Graphics;
-using Windows.UI.Core;
-using Windows.UI.ViewManagement;
-using VirtualKey = Windows.System.VirtualKey;
-using VirtualKeyModifiers = Windows.System.VirtualKeyModifiers;
 
 namespace Dart.App;
 
@@ -34,12 +20,14 @@ public sealed partial class MainWindow
 
         try
         {
-            var settings = _ctrl.Store.GetSettings();
-            var lang = settings.Language;
+            var lang = _ctrl.Store.CurrentLanguage;
             var isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
             ApplyStaticLabels(lang);
 
-            var queryAllGroups = _activeTab == "nodes";
+            var queryAllGroups = _activeTab == "nodes" ||
+                                 _ctrl.LastRuntimeStatus is not { Running: true } ||
+                                 (_ctrl.Core.IsRunning && (_ctrl.LastRuntimeStatus.AutoNow == null || _ctrl.LastRuntimeStatus.SmartNow == null || _ctrl.LastRuntimeStatus.FallbackNow == null));
+            var connSnapTask = _ctrl.Core.IsRunning ? _ctrl.Connections.GetSnapshotAsync() : null;
             var st = await _ctrl.GetRuntimeStatusAsync(queryAllGroups);
             if (myVersion != _refreshVersion || IsHiddenInTray || _allowRealDestroy) return;
 
@@ -76,7 +64,9 @@ public sealed partial class MainWindow
             }
             else
             {
-                var snap = await _ctrl.Connections.GetSnapshotAsync();
+                if (_ctrl.LastDnsSnapshot == null)
+                    _ = _ctrl.PrewarmLiveViewCachesAsync();
+                var snap = connSnapTask != null ? await connSnapTask : await _ctrl.Connections.GetSnapshotAsync();
                 if (myVersion != _refreshVersion || IsHiddenInTray || _allowRealDestroy) return;
                 if (snap.TotalConnections > 0)
                 {
@@ -115,7 +105,7 @@ public sealed partial class MainWindow
         _dispatcher.TryEnqueue(() =>
         {
             if (_isHiddenInTray || _allowRealDestroy || App.CurrentApp.IsDisplayOff) return;
-            var lang = _ctrl.Store.GetSettings().Language;
+            var lang = _ctrl.Store.CurrentLanguage;
             if (!_sidebarCollapsed)
             {
                 var nextRate = $"↓ {I18n.FormatRate(sample.Down)} · ↑ {I18n.FormatRate(sample.Up)}";
@@ -206,7 +196,9 @@ public sealed partial class MainWindow
         GlobalToast.IsOpen = false;
         AppDialogs.DismissActiveDialog();
         ShellFileDialogCom.DismissActiveDialog();
-        _ctrl.Connections.ClearLastSnapshot();
+        _ctrl.Connections.TrimForBackground();
+        if (CachedNodesViewRef != null && CachedNodesViewRef.TryGetTarget(out var cachedNv))
+            cachedNv.TrimForBackground();
         if (ContentFrame.Content is ConnectionsView cv)
             cv.SetPollingActive(false, clearCache: true);
         else if (ContentFrame.Content is DnsView dv)
@@ -285,6 +277,8 @@ public sealed partial class MainWindow
         ShellFileDialogCom.DismissActiveDialog();
         if (ContentFrame.Content is NodesView nv)
             _savedNodesSubTab = nv.ActiveSubTab;
+        if (CachedNodesViewRef != null && CachedNodesViewRef.TryGetTarget(out var cachedNv))
+            cachedNv.TrimForBackground();
         if (ContentFrame.Content is ConnectionsView cv)
             cv.SetPollingActive(false, clearCache: true);
         else if (ContentFrame.Content is DnsView dv)
@@ -294,7 +288,7 @@ public sealed partial class MainWindow
         ContentFrame.CacheSize = 0;
         ContentFrame.BackStack.Clear();
         ContentFrame.Content = null;
-        ContentFrame.CacheSize = prevCacheSize > 0 ? prevCacheSize : 3;
+        ContentFrame.CacheSize = prevCacheSize > 0 ? prevCacheSize : 4;
         AppTitleBar.IsBackButtonEnabled = false;
     }
 
@@ -366,7 +360,7 @@ public sealed partial class MainWindow
             return;
         }
 
-        var lang = _ctrl.Store.GetSettings().Language;
+        var lang = _ctrl.Store.CurrentLanguage;
         var shown = await AppDialogs.ShowWhatsNewAsync(RootGrid.XamlRoot, entry, lang);
         if (shown)
             _ctrl.AcknowledgeWhatsNew(entry.Version);
@@ -388,7 +382,9 @@ public sealed partial class MainWindow
         _toastTimer?.Stop();
         AppDialogs.DismissActiveDialog();
         ShellFileDialogCom.DismissActiveDialog();
-        _ctrl.Connections.ClearLastSnapshot();
+        _ctrl.Connections.TrimForBackground();
+        if (CachedNodesViewRef != null && CachedNodesViewRef.TryGetTarget(out var cachedNv))
+            cachedNv.TrimForBackground();
         if (ContentFrame.Content is ConnectionsView cv)
             cv.SetPollingActive(false, clearCache: true);
         else if (ContentFrame.Content is DnsView dv)

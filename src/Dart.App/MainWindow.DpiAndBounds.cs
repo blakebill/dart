@@ -2,28 +2,12 @@ using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using Dart.App.Dialogs;
-using Dart.App.Helpers;
-using Dart.App.Views;
-using Dart.Core.Localization;
 using Dart.Core.Models;
-using Dart.Core.Runtime;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
-using Microsoft.UI.Dispatching;
-using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
-using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
-using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Navigation;
 using Windows.Graphics;
-using Windows.UI.Core;
-using Windows.UI.ViewManagement;
-using VirtualKey = Windows.System.VirtualKey;
-using VirtualKeyModifiers = Windows.System.VirtualKeyModifiers;
 
 namespace Dart.App;
 
@@ -101,17 +85,8 @@ public sealed partial class MainWindow
                     var physH = (int)Math.Round(savedLogicalH * targetScale);
 
                     Win32Native.GetInvisibleFrameMargins(_hwnd, out var bL, out var bT, out var bR, out var bB);
-                    var maxOuterW = work.Width + bL + bR;
-                    var maxOuterH = work.Height + bT + bB;
-                    var clampedW = Math.Clamp(physW, Math.Min(physMinW, maxOuterW), maxOuterW);
-                    var clampedH = Math.Clamp(physH, Math.Min(physMinH, maxOuterH), maxOuterH);
-                    var minOuterX = work.X - bL;
-                    var maxOuterX = Math.Max(minOuterX, work.X + work.Width + bR - clampedW);
-                    var minOuterY = work.Y - bT;
-                    var maxOuterY = Math.Max(minOuterY, work.Y + work.Height + bB - clampedH);
-                    var clampedX = Math.Clamp(savedX, minOuterX, maxOuterX);
-                    var clampedY = Math.Clamp(savedY, minOuterY, maxOuterY);
-                    AppWindow.MoveAndResize(new RectInt32(clampedX, clampedY, clampedW, clampedH));
+                    var clamped = ComputeClampedOuterRect(work, bL, bT, bR, bB, savedX, savedY, physW, physH, physMinW, physMinH, clampPosition: true);
+                    AppWindow.MoveAndResize(clamped);
                     restoredFromSaved = true;
                 }
             }
@@ -351,36 +326,16 @@ public sealed partial class MainWindow
                 if (work.Width > 0 && work.Height > 0)
                 {
                     Win32Native.GetInvisibleFrameMargins(_hwnd, out var bL, out var bT, out var bR, out var bB);
-                    targetW = Math.Min(targetW, work.Width + bL + bR);
-                    targetH = Math.Min(targetH, work.Height + bT + bB);
-                    if (!_inSizeMove)
-                    {
-                        var minOuterX = work.X - bL;
-                        var maxOuterX = Math.Max(minOuterX, work.X + work.Width + bR - targetW);
-                        var minOuterY = work.Y - bT;
-                        var maxOuterY = Math.Max(minOuterY, work.Y + work.Height + bB - targetH);
-                        targetX = Math.Clamp(targetX, minOuterX, maxOuterX);
-                        targetY = Math.Clamp(targetY, minOuterY, maxOuterY);
-                    }
-                    else
-                    {
+                    var clamped = ComputeClampedOuterRect(work, bL, bT, bR, bB, targetX, targetY, targetW, targetH, 1, 1, clampPosition: !_inSizeMove);
+                    targetX = clamped.X;
+                    targetY = clamped.Y;
+                    targetW = clamped.Width;
+                    targetH = clamped.Height;
+                    if (_inSizeMove)
                         _pendingMonitorClampAfterDrag = true;
-                    }
                 }
 
-                if (Math.Abs(targetW - sz.Width) > 2 || Math.Abs(targetH - sz.Height) > 2 ||
-                    (!_inSizeMove && (Math.Abs(targetX - pos.X) > 2 || Math.Abs(targetY - pos.Y) > 2)))
-                {
-                    _isApplyingDpiResize = true;
-                    try
-                    {
-                        AppWindow.MoveAndResize(new RectInt32(targetX, targetY, targetW, targetH));
-                    }
-                    finally
-                    {
-                        _isApplyingDpiResize = false;
-                    }
-                }
+                ApplyDpiMoveAndResize(targetX, targetY, targetW, targetH, pos, sz, checkPos: !_inSizeMove);
             }
         }
         catch { }
@@ -613,43 +568,53 @@ public sealed partial class MainWindow
             }
 
             Win32Native.GetInvisibleFrameMargins(_hwnd, out var bL, out var bT, out var bR, out var bB);
-            var maxOuterW = work.Width + bL + bR;
-            var maxOuterH = work.Height + bT + bB;
-            newW = Math.Min(Math.Max(1, newW), maxOuterW);
-            newH = Math.Min(Math.Max(1, newH), maxOuterH);
+            var clampedSize = ComputeClampedOuterRect(work, bL, bT, bR, bB, pos.X, pos.Y, newW, newH, 1, 1, clampPosition: false);
+            newW = clampedSize.Width;
+            newH = clampedSize.Height;
 
             var visLeft = pos.X + bL;
             var visTop = pos.Y + bT;
             var visW = Math.Max(1, newW - bL - bR);
             var visH = Math.Max(1, newH - bT - bB);
-
-            var newX = pos.X;
-            var newY = pos.Y;
             var offScreen = visLeft + visW <= work.X + 80 || visLeft >= work.X + work.Width - 80 ||
                             visTop < work.Y || visTop >= work.Y + work.Height - 60;
-            if (clampPosition || offScreen || newW != sz.Width || newH != sz.Height)
-            {
-                var clampedVisX = Math.Clamp(visLeft, work.X, Math.Max(work.X, work.X + work.Width - visW));
-                var clampedVisY = Math.Clamp(visTop, work.Y, Math.Max(work.Y, work.Y + work.Height - visH));
-                newX = clampedVisX - bL;
-                newY = clampedVisY - bT;
-            }
+            var clamped = clampPosition || offScreen || newW != sz.Width || newH != sz.Height
+                ? ComputeClampedOuterRect(work, bL, bT, bR, bB, pos.X, pos.Y, newW, newH, 1, 1, clampPosition: true)
+                : clampedSize;
 
-            if (Math.Abs(newW - sz.Width) > 2 || Math.Abs(newH - sz.Height) > 2 ||
-                Math.Abs(newX - pos.X) > 2 || Math.Abs(newY - pos.Y) > 2)
-            {
-                _isApplyingDpiResize = true;
-                try
-                {
-                    AppWindow.MoveAndResize(new RectInt32(newX, newY, newW, newH));
-                }
-                finally
-                {
-                    _isApplyingDpiResize = false;
-                }
-            }
+            ApplyDpiMoveAndResize(clamped.X, clamped.Y, clamped.Width, clamped.Height, pos, sz, checkPos: true);
         }
         catch { }
+    }
+
+    private static RectInt32 ComputeClampedOuterRect(
+        RectInt32 work, int bL, int bT, int bR, int bB,
+        int x, int y, int width, int height, int minW, int minH, bool clampPosition)
+    {
+        var maxOuterW = work.Width + bL + bR;
+        var maxOuterH = work.Height + bT + bB;
+        var clampedW = Math.Clamp(width, Math.Min(minW, maxOuterW), maxOuterW);
+        var clampedH = Math.Clamp(height, Math.Min(minH, maxOuterH), maxOuterH);
+        if (!clampPosition)
+            return new RectInt32(x, y, clampedW, clampedH);
+
+        var minOuterX = work.X - bL;
+        var maxOuterX = Math.Max(minOuterX, work.X + work.Width + bR - clampedW);
+        var minOuterY = work.Y - bT;
+        var maxOuterY = Math.Max(minOuterY, work.Y + work.Height + bB - clampedH);
+        return new RectInt32(Math.Clamp(x, minOuterX, maxOuterX), Math.Clamp(y, minOuterY, maxOuterY), clampedW, clampedH);
+    }
+
+    private void ApplyDpiMoveAndResize(int x, int y, int w, int h, PointInt32 curPos, SizeInt32 curSz, bool checkPos)
+    {
+        if (Math.Abs(w - curSz.Width) <= 2 && Math.Abs(h - curSz.Height) <= 2 &&
+            (!checkPos || (Math.Abs(x - curPos.X) <= 2 && Math.Abs(y - curPos.Y) <= 2)))
+        {
+            return;
+        }
+        _isApplyingDpiResize = true;
+        try { AppWindow.MoveAndResize(new RectInt32(x, y, w, h)); }
+        finally { _isApplyingDpiResize = false; }
     }
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)

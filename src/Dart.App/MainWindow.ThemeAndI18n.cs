@@ -1,27 +1,14 @@
-using System.Runtime.InteropServices;
-using System.Text.Json;
-using Dart.App.Dialogs;
 using Dart.App.Helpers;
 using Dart.App.Views;
 using Dart.Core.Localization;
-using Dart.Core.Models;
 using Dart.Core.Runtime;
-using Dart.Core.Storage;
-using Dart.Core.SystemIntegration;
-using Microsoft.UI.Dispatching;
-using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Navigation;
-using Windows.Graphics;
-using Windows.UI.Core;
 using Windows.UI.ViewManagement;
-using VirtualKey = Windows.System.VirtualKey;
-using VirtualKeyModifiers = Windows.System.VirtualKeyModifiers;
 
 namespace Dart.App;
 
@@ -46,7 +33,7 @@ public sealed partial class MainWindow
 
     public void ApplyConfiguredTheme()
     {
-        var pref = _ctrl.Store.GetSettings().Theme;
+        var pref = _ctrl.Store.CurrentTheme;
         if (_a11ySettings.HighContrast)
         {
             RootGrid.RequestedTheme = ElementTheme.Default;
@@ -65,7 +52,7 @@ public sealed partial class MainWindow
 
     private void UpdateEffectiveThemePalette()
     {
-        var pref = _ctrl.Store.GetSettings().Theme;
+        var pref = _ctrl.Store.CurrentTheme;
         bool isDark;
         if (_a11ySettings.HighContrast)
         {
@@ -151,19 +138,14 @@ public sealed partial class MainWindow
     private void ApplyNavTooltips(string lang)
     {
         var isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
-        var idx = 1;
-        foreach (var key in new[] { "dashboard", "nodes", "subs", "rules", "conns", "dns", "logs", "tools" })
+        for (var i = 0; i < 8; i++)
         {
-            if (_navMap.TryGetValue(key, out var item) && item.Content is string label)
+            var item = _navItems[i];
+            if (item.Content is string label)
             {
-                // Only attach ToolTipService in collapsed icon-only rail mode.
-                // In expanded mode, attaching tooltips to sibling NavigationViewItems causes WinUI 3's
-                // zero-delay tooltip handoff to synchronously destroy/recreate windowed Popup HWNDs on
-                // every PointerEntered once any tooltip opens, making sidebar hover highlight lag behind
-                // the cursor. Full labels are already visible and AcceleratorKey stays exposed to UIA.
-                SetToolTipIfChanged(item, _sidebarCollapsed ? $"{label} (Ctrl+{idx})" : null);
+                // Only attach ToolTipService in collapsed icon-only rail mode so expanded sidebar hover stays lag-free.
+                SetToolTipIfChanged(item, _sidebarCollapsed ? $"{label} (Ctrl+{i + 1})" : null);
             }
-            idx++;
         }
 
         var settingsLabel = I18n.T("nav.settings", lang);
@@ -181,12 +163,12 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(ThemeDropDownBtn, themeName);
 
         var profileTip = string.IsNullOrEmpty(_activeProfileLabel)
-            ? (isEn ? "Switch Active Profile (Alt+M)" : "切换当前配置订阅 (Alt+M)")
-            : (isEn ? $"Profile: {_activeProfileLabel} (Alt+M)" : $"当前配置：{_activeProfileLabel} (Alt+M)");
+            ? (isEn ? "Switch Active Subscription (Alt+M)" : "切换当前订阅 (Alt+M)")
+            : (isEn ? $"Subscription: {_activeProfileLabel} (Alt+M)" : $"当前订阅：{_activeProfileLabel} (Alt+M)");
         SetToolTipIfChanged(HeaderProfileDropDown, profileTip);
         SetToolTipIfChanged(CompactProfileBtn, profileTip);
-        AutomationProperties.SetName(HeaderProfileDropDown, isEn ? "Active Profile" : "当前配置订阅");
-        AutomationProperties.SetName(CompactProfileBtn, isEn ? "Switch Active Profile" : "切换当前配置订阅");
+        AutomationProperties.SetName(HeaderProfileDropDown, isEn ? "Active Subscription" : "当前订阅");
+        AutomationProperties.SetName(CompactProfileBtn, isEn ? "Switch Active Subscription" : "切换当前订阅");
     }
 
     public void ApplyLanguageImmediately(string lang)
@@ -195,7 +177,7 @@ public sealed partial class MainWindow
         ApplyStaticLabels(lang);
 
         var running = _ctrl.Core.IsRunning;
-        var tunOn = running && _ctrl.Store.GetSettings().EnableTun;
+        var tunOn = running && _ctrl.Store.CurrentEnableTun;
         var nextStatus = !running
             ? I18n.T("status.stopped", lang)
             : (tunOn ? (isEn ? "Running · Dart TUN" : "运行中 · Dart TUN") : I18n.T("status.running", lang));
@@ -229,14 +211,8 @@ public sealed partial class MainWindow
             NavHeaderCore.Content = isEn ? "Core" : "核心控制";
             NavHeaderMonitor.Content = isEn ? "Monitor & Tools" : "监控与工具";
 
-            NavDashboard.Content = isEn ? "Home" : "控制台";
-            NavNodes.Content = isEn ? "Proxies & Groups" : "代理与策略";
-            NavSubs.Content = isEn ? "Profiles" : "配置订阅";
-            NavRules.Content = isEn ? "Routing Rules" : "分流规则";
-            NavConns.Content = isEn ? "Connections" : "实时连接";
-            NavDns.Content = isEn ? "DNS" : "DNS 记录";
-            NavLogs.Content = isEn ? "Logs" : "运行日志";
-            NavTools.Content = isEn ? "Toolbox" : "诊断工具";
+            for (var i = 0; i < 8; i++)
+                _navItems[i].Content = isEn ? Tabs[i].NavEn : Tabs[i].NavZh;
 
             ApplyNavTooltips(lang);
 
@@ -251,18 +227,9 @@ public sealed partial class MainWindow
             return;
         _lastLabelsTab = _activeTab;
 
-        PageHeaderTitle.Text = _activeTab switch
-        {
-            "nodes" => isEn ? "Proxies & Groups" : "代理与策略",
-            "subs" => isEn ? "Profiles" : "配置订阅",
-            "rules" => isEn ? "Routing Rules" : "分流规则",
-            "conns" => isEn ? "Connections" : "实时连接",
-            "dns" => isEn ? "DNS Records" : "DNS 记录",
-            "logs" => isEn ? "Logs" : "运行日志",
-            "tools" => isEn ? "Toolbox" : "诊断工具",
-            "settings" => isEn ? "Settings" : "设置",
-            _ => isEn ? "Home" : "控制台"
-        };
+        var tabIdx = FindTabIndex(_activeTab);
+        var spec = tabIdx >= 0 ? Tabs[tabIdx] : Tabs[0];
+        PageHeaderTitle.Text = isEn ? spec.HeaderEn : spec.HeaderZh;
     }
 
     private void EnsureThemeFlyout()
@@ -407,7 +374,7 @@ public sealed partial class MainWindow
     {
         flyout.Items.Clear();
 
-        var lang = _ctrl.Store.GetSettings().Language;
+        var lang = _ctrl.Store.CurrentLanguage;
         var isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
         var activeId = _ctrl.Store.ActiveSubId;
         var subs = _ctrl.Store.ListSubscriptions();
@@ -444,7 +411,7 @@ public sealed partial class MainWindow
 
         var manageItem = new MenuFlyoutItem
         {
-            Text = isEn ? "Manage Profiles..." : "管理配置订阅...",
+            Text = isEn ? "Node Management..." : "节点管理...",
             Icon = UiKit.FluentIcon("\uE8B7", 14)
         };
         manageItem.Click += (_, _) => NavigateToTab("subs");

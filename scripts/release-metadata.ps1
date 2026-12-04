@@ -1,6 +1,6 @@
 param(
     [string]$ReleaseDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "release"),
-    [string]$Version = "2.3.0",
+    [string]$Version = "2.3.3",
     [switch]$IncludeMihomo
 )
 

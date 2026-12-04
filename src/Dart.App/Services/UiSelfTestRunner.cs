@@ -130,7 +130,7 @@ internal static class UiSelfTestRunner
                 ("dashboard", "dashboard", "控制台"),
                 ("nodes", "nodes", "代理与策略"),
                 ("groups", "nodes", "代理与策略"),
-                ("subs", "subs", "配置订阅"),
+                ("subs", "subs", "节点管理"),
                 ("rules", "rules", "分流规则"),
                 ("conns", "conns", "实时连接"),
                 ("dns", "dns", "DNS 记录"),
@@ -142,11 +142,15 @@ internal static class UiSelfTestRunner
             foreach (var (navArg, expectedTab, expectedTitle) in routeSequence)
             {
                 var navSw = Stopwatch.StartNew();
+                var syncSw = Stopwatch.StartNew();
                 win.NavigateToTab(navArg);
+                syncSw.Stop();
                 await WaitUiSettleAsync(win.DispatcherQueue);
                 navSw.Stop();
 
                 metrics[$"nav.{navArg}Ms"] = Math.Round(navSw.Elapsed.TotalMilliseconds, 2);
+                if (navArg == "nodes")
+                    metrics["nodes.coldSyncNavMs"] = Math.Round(syncSw.Elapsed.TotalMilliseconds, 2);
                 Require(win.HasFrameContent, $"Frame content null after navigating to '{navArg}'");
                 Require(string.Equals(win.ActiveTabKey, expectedTab, StringComparison.Ordinal),
                     $"Expected active tab '{expectedTab}' for '{navArg}', got '{win.ActiveTabKey}'");
@@ -158,18 +162,60 @@ internal static class UiSelfTestRunner
                 // Exercise NativeAOT WinRT vector ItemsSource paths on NodesView & RulesView before leaving them
                 if (navArg == "nodes" && win.CurrentShellPage is NodesView nv)
                 {
+                    metrics["nodes.createdRows"] = nv.CreatedPairRowCountForTest;
+                    VerifyTopHeaderCentered(nv, "nodes", metrics);
                     nv.TriggerSearchSuggestionsForTest("Node-01");
                     nv.TriggerSearchSuggestionsForTest("__no_such_node__");
                     nv.TriggerSearchSuggestionsForTest("");
                     await WaitUiSettleAsync(win.DispatcherQueue);
                 }
+                else if (navArg == "subs" && win.Content?.XamlRoot is { } dlgRoot)
+                {
+                    if (win.CurrentShellPage is ProfilesView pv)
+                        VerifyTopHeaderCentered(pv, "subs", metrics);
+                    var selectedIdx = -1;
+                    double barW = 0;
+                    double item0W = 0;
+                    var (bar, navItems, getSelected, select) = Dart.App.Dialogs.AppDialogs.CreateDialogSelectorBar(
+                        [("手动填写", "\uE70F"), ("链接 / 批量导入", "\uE71B")],
+                        idx => selectedIdx = idx);
+                    var probeDlg = UiKit.CreateDialog(dlgRoot, "DialogTopNavProbe");
+                    probeDlg.Content = UiKit.VStack(8, bar, new Microsoft.UI.Xaml.Controls.TextBox { Header = "Probe" });
+                    probeDlg.CloseButtonText = "OK";
+                    bar.Loaded += (_, _) =>
+                    {
+                        barW = bar.ActualWidth;
+                        item0W = navItems[0].ActualWidth;
+                        select(1);
+                        probeDlg.Hide();
+                    };
+                    await probeDlg.ShowAsync();
+                    metrics["dialog.topNavItem0Frame0W"] = Math.Round(item0W, 2);
+                    Require(barW > 40, $"Dialog top NavigationView failed to mount (w={barW})");
+                    Require(selectedIdx == 1 && getSelected() == 1 && ReferenceEquals(bar.SelectedItem, navItems[1]),
+                        $"Dialog top NavigationView switch failed (idx={selectedIdx}, active={getSelected()})");
+                }
                 else if (navArg == "rules" && win.CurrentShellPage is RulesView rv)
                 {
+                    VerifyTopHeaderCentered(rv, "rules", metrics);
+                    await rv.SelectSubTabForTestAsync("remote");
+                    await WaitUiSettleAsync(win.DispatcherQueue);
                     await rv.SelectSubTabForTestAsync("live");
                     await WaitUiSettleAsync(win.DispatcherQueue);
+                    await rv.SelectSubTabForTestAsync("local");
+                    await WaitUiSettleAsync(win.DispatcherQueue);
+                }
+                else if (navArg == "dns")
+                {
+                    foreach (var rapidTab in new[] { "conns", "dns", "conns", "dns" })
+                    {
+                        win.NavigateToTab(rapidTab);
+                        await WaitUiSettleAsync(win.DispatcherQueue);
+                    }
                 }
             }
 
+            Require(win.HasAnimatedSettingsIconForTest, "Expected NavSettings to use dynamic AnimatedIcon");
             return $"Visited {routeSequence.Length} routes cleanly";
         });
 
@@ -262,6 +308,8 @@ internal static class UiSelfTestRunner
             Require(offPage.PooledRowCount is > 0 and <= 80, $"Expected pooled rows in (0, 80], got {offPage.PooledRowCount}");
 
             win.NavigateToTab("nodes");
+            Require((win.CurrentShellPage as NodesView)?.HasRealizedItemsSourceForTest == true,
+                "Expected cached NodesView to populate ItemsSource synchronously on Frame 0 re-entry");
             await WaitUiSettleAsync(win.DispatcherQueue);
 
             var warmSw = Stopwatch.StartNew();
@@ -440,6 +488,57 @@ internal static class UiSelfTestRunner
         }
 
         return allPassed ? 0 : 1;
+    }
+
+    private static void VerifyTopHeaderCentered(
+        Microsoft.UI.Xaml.Controls.Page page,
+        string pageKey,
+        Dictionary<string, double> metrics)
+    {
+        Require(
+            page.Content is Microsoft.UI.Xaml.Controls.StackPanel root &&
+            root.Children.Count > 0 &&
+            root.Children[0] is Microsoft.UI.Xaml.Controls.Border headerCard &&
+            headerCard.Child is Microsoft.UI.Xaml.Controls.Grid topGrid &&
+            topGrid.Children.Count >= 3,
+            $"Expected top command header card on '{pageKey}'");
+
+        var card = (Microsoft.UI.Xaml.Controls.Border)((Microsoft.UI.Xaml.Controls.StackPanel)page.Content!).Children[0];
+        var grid = (Microsoft.UI.Xaml.Controls.Grid)card.Child!;
+        Require(card.ActualHeight > 0, $"Top header card height was 0 on '{pageKey}'");
+        Require(grid.RowDefinitions.Count == 1 && grid.RowSpacing == 0,
+            $"Expected unwrapped 1-row top header on '{pageKey}', got rows={grid.RowDefinitions.Count}, rowSpacing={grid.RowSpacing}");
+
+        double MeasureGapDiff(FrameworkElement elem, string label)
+        {
+            Require(elem.ActualHeight > 0, $"Header child '{label}' height was 0 on '{pageKey}'");
+            var pt = elem.TransformToVisual(card).TransformPoint(new Windows.Foundation.Point(0, 0));
+            var topGap = pt.Y - card.BorderThickness.Top;
+            var bottomGap = card.ActualHeight - card.BorderThickness.Bottom - (pt.Y + elem.ActualHeight);
+            var diff = Math.Round(Math.Abs(topGap - bottomGap), 2);
+            Require(diff <= 2.0,
+                $"Top header '{pageKey}.{label}' not vertically centered: topGap={topGap:F2}, bottomGap={bottomGap:F2}, cardH={card.ActualHeight:F2}, elemH={elem.ActualHeight:F2}");
+            return diff;
+        }
+
+        var maxDiff = 0.0;
+        if (grid.Children[1] is FrameworkElement badge && badge.Visibility == Visibility.Visible && badge.ActualHeight > 0)
+            maxDiff = Math.Max(maxDiff, MeasureGapDiff(badge, "badge"));
+
+        Require(grid.Children[2] is FrameworkElement rightActions, $"Expected rightActions element on '{pageKey}'");
+        var rightEl = (FrameworkElement)grid.Children[2];
+        maxDiff = Math.Max(maxDiff, MeasureGapDiff(rightEl, "rightActions"));
+
+        if (rightEl is Microsoft.UI.Xaml.Controls.CommandBar cmdBar &&
+            cmdBar.PrimaryCommands.Count > 0 &&
+            cmdBar.PrimaryCommands[0] is FrameworkElement firstCmd &&
+            firstCmd.Visibility == Visibility.Visible &&
+            firstCmd.ActualHeight > 0)
+        {
+            maxDiff = Math.Max(maxDiff, MeasureGapDiff(firstCmd, "firstCmd"));
+        }
+
+        metrics[$"header.{pageKey}GapDiff"] = maxDiff;
     }
 
     private static void Require(bool condition, string message)

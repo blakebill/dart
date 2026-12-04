@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -16,12 +17,14 @@ public sealed partial class CoreManager : IDisposable
 {
     private static readonly string[] RequiredGeoFiles = ["geoip.dat", "geosite.dat", "country.mmdb"];
     private static readonly string[] AllGeoFiles = ["geoip.dat", "geosite.dat", "country.mmdb", "ASN.mmdb"];
+    private static readonly ConcurrentDictionary<string, (long Length, long LastWriteTicks, bool Valid)> GeoValidCache = new(StringComparer.OrdinalIgnoreCase);
 
     private sealed record CachedVersionEntry(string Fingerprint, string Version);
 
     private readonly AppStore _store;
     private readonly Lock _logLock = new();
     private readonly Lock _procLock = new();
+    private readonly Lock _probeLock = new();
     private readonly LinkedList<LogEntry> _logs = new();
     private readonly ElevatedTunHelperClient _tunHelper = new();
     private long _logSeq;
@@ -31,14 +34,15 @@ public sealed partial class CoreManager : IDisposable
     private volatile bool _runningViaHelper;
     private Action<string>? _helperLineHandler;
     private Action<int>? _helperExitHandler;
-    private bool _tunWasActive;
     private string? _cachedBinaryPath;
     private string? _cachedBinaryCoreType;
     private long _cachedBinaryAt;
     private volatile CachedVersionEntry? _cachedVersion;
+    private (string Key, Task<(bool KernelSmart, bool KernelSmartMode)> Task)? _inflightSmartProbe;
 
     public string RuntimeDirectory { get; }
-    public string ActiveCoreType => AppConstants.NormalizeCoreType(_store.GetSettings().CoreType);
+    public string ActiveCoreType => AppConstants.NormalizeCoreType(_store.CurrentCoreType);
+    public bool IsRunningViaHelper => _runningViaHelper;
     public string CoreDataDirectory => Path.Combine(RuntimeDirectory, "core");
     public string FletchDirectory => Path.Combine(RuntimeDirectory, "fletch");
     public string FletchVersionMarkerPath => Path.Combine(FletchDirectory, "fletch-version.txt");
@@ -85,16 +89,15 @@ public sealed partial class CoreManager : IDisposable
         RuntimeDirectory = Path.Combine(store.RootDirectory, "runtime");
         Directory.CreateDirectory(CoreDataDirectory);
         Directory.CreateDirectory(FletchDirectory);
-        CleanupLegacyExternalUiDirectory();
 
         BundledBinDirectory = bundledBinDirectory ?? ResolveDefaultBundledBinDir();
         ClashApiSecret = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
-        _jobHandle = CreateKillOnCloseJobObject();
+        _jobHandle = Win32Native.CreateKillOnCloseJobObject();
         _tunHelper.LogLineReceived += raw => Volatile.Read(ref _helperLineHandler)?.Invoke(raw);
         _tunHelper.RemoteProcessExited += code => Volatile.Read(ref _helperExitHandler)?.Invoke(code);
 
         CleanupRetiredCoresOnce();
-        MigrateLegacyLayout();
+        MigrateLegacyLayoutOnce();
         CleanupStaleRuntimeFletchIfBundledNewer();
     }
 
@@ -198,34 +201,44 @@ public sealed partial class CoreManager : IDisposable
 
     public Task ShutdownHelperAsync() => _tunHelper.DisconnectGracefullyAsync();
 
-    private static nint CreateKillOnCloseJobObject()
+    internal static ProcessStartInfo CreateCoreProcessStartInfo(
+        string binPath,
+        string configPath,
+        string workDir,
+        string safePaths,
+        bool isFletch)
     {
-        try
+        var psi = new ProcessStartInfo
         {
-            var job = Win32Native.CreateJobObjectW(0, null);
-            if (job == 0) return 0;
-            var info = new Win32Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-            {
-                BasicLimitInformation = new Win32Native.JOBOBJECT_BASIC_LIMIT_INFORMATION
-                {
-                    LimitFlags = Win32Native.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                }
-            };
-            if (!Win32Native.SetInformationJobObject(
-                    job,
-                    Win32Native.JobObjectExtendedLimitInformation,
-                    ref info,
-                    (uint)System.Runtime.CompilerServices.Unsafe.SizeOf<Win32Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()))
-            {
-                Win32Native.CloseHandle(job);
-                return 0;
-            }
-            return job;
-        }
-        catch
+            FileName = binPath,
+            WorkingDirectory = workDir,
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        if (isFletch)
         {
-            return 0;
+            psi.RedirectStandardInput = true;
+            psi.ArgumentList.Add("--config");
+            psi.ArgumentList.Add(configPath);
+            psi.ArgumentList.Add("--workdir");
+            psi.ArgumentList.Add(workDir);
+            psi.ArgumentList.Add("--log-format");
+            psi.ArgumentList.Add("json");
+            psi.ArgumentList.Add("--graceful-stdin");
         }
+        else
+        {
+            psi.ArgumentList.Add("-f");
+            psi.ArgumentList.Add(configPath);
+            psi.ArgumentList.Add("-d");
+            psi.ArgumentList.Add(workDir);
+        }
+        psi.Environment["SAFE_PATHS"] = safePaths;
+        return psi;
     }
 
     /// <summary>
@@ -424,29 +437,51 @@ public sealed partial class CoreManager : IDisposable
         if (cached != null && cached.Schema == 1 && cached.Key == cacheKey)
             return (cached.KernelSmart, cached.KernelSmartMode);
 
-        var ver = await GetCoreVersionAsync(ct).ConfigureAwait(false);
-        var (okWithMode, _) = await CheckTempConfigAsync(bin, BuildSmartProbeYaml(includeMode: true), ct, coreType).ConfigureAwait(false);
+        // Fletch natively implements `type: smart` and `mode: balanced|latency|stable` — no child --check probes required.
+        if (coreType == AppConstants.CoreTypeFletch)
+        {
+            SaveSmartCache(cacheKey, coreType, _cachedVersion?.Version, true, true);
+            return (true, true);
+        }
+
+        Task<(bool KernelSmart, bool KernelSmartMode)> probeTask;
+        lock (_probeLock)
+        {
+            if (_inflightSmartProbe is { } inflight && inflight.Key == cacheKey && !inflight.Task.IsCompleted)
+            {
+                probeTask = inflight.Task;
+            }
+            else
+            {
+                probeTask = ExecuteMihomoSmartProbeAsync(bin, coreType, cacheKey);
+                _inflightSmartProbe = (cacheKey, probeTask);
+            }
+        }
+        return await probeTask.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<(bool KernelSmart, bool KernelSmartMode)> ExecuteMihomoSmartProbeAsync(string bin, string coreType, string cacheKey)
+    {
+        var ver = await GetCoreVersionAsync(CancellationToken.None).ConfigureAwait(false);
+        var (okWithMode, _) = await CheckTempConfigAsync(bin, BuildSmartProbeYaml(includeMode: true), CancellationToken.None, coreType).ConfigureAwait(false);
         if (okWithMode)
         {
             SaveSmartCache(cacheKey, coreType, ver, true, true);
             return (true, true);
         }
 
-        var (okWithoutMode, _) = await CheckTempConfigAsync(bin, BuildSmartProbeYaml(includeMode: false), ct, coreType).ConfigureAwait(false);
+        var (okWithoutMode, _) = await CheckTempConfigAsync(bin, BuildSmartProbeYaml(includeMode: false), CancellationToken.None, coreType).ConfigureAwait(false);
         if (okWithoutMode)
         {
             SaveSmartCache(cacheKey, coreType, ver, true, false);
             return (true, false);
         }
 
-        if (coreType == AppConstants.CoreTypeMihomo)
+        var fallbackRev = ver != null ? DartForkRevRegex().Match(ver) : Match.Empty;
+        if (fallbackRev.Success && int.TryParse(fallbackRev.Groups[1].Value, out var rev) && rev >= 4)
         {
-            var fallbackRev = ver != null ? DartForkRevRegex().Match(ver) : Match.Empty;
-            if (fallbackRev.Success && int.TryParse(fallbackRev.Groups[1].Value, out var rev) && rev >= 4)
-            {
-                SaveSmartCache(cacheKey, coreType, ver, true, true);
-                return (true, true);
-            }
+            SaveSmartCache(cacheKey, coreType, ver, true, true);
+            return (true, true);
         }
 
         SaveSmartCache(cacheKey, coreType, ver, false, false);
@@ -484,6 +519,29 @@ public sealed partial class CoreManager : IDisposable
           - MATCH,Dart Smart Capability Probe
         """;
 
+    private static bool IsValidGeoDataFileCached(string filePath)
+    {
+        try
+        {
+            var info = new FileInfo(filePath);
+            if (!info.Exists || info.Length < 1024) return false;
+            var ticks = info.LastWriteTimeUtc.Ticks;
+            if (GeoValidCache.TryGetValue(filePath, out var entry) &&
+                entry.Length == info.Length && entry.LastWriteTicks == ticks)
+            {
+                return entry.Valid;
+            }
+            var valid = FileUtils.IsValidGeoDataFile(filePath);
+            if (GeoValidCache.Count > 64) GeoValidCache.Clear();
+            GeoValidCache[filePath] = (info.Length, ticks, valid);
+            return valid;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private Dictionary<string, bool> EnsureAndValidateGeoDataMap()
     {
         Directory.CreateDirectory(CoreDataDirectory);
@@ -493,7 +551,7 @@ public sealed partial class CoreManager : IDisposable
         foreach (var file in AllGeoFiles)
         {
             var dest = Path.Combine(CoreDataDirectory, file);
-            var isValid = File.Exists(dest) && FileUtils.IsValidGeoDataFile(dest);
+            var isValid = File.Exists(dest) && IsValidGeoDataFileCached(dest);
             if (File.Exists(dest) && !isValid)
                 FileUtils.TryDelete(dest);
 
@@ -506,12 +564,13 @@ public sealed partial class CoreManager : IDisposable
                     Path.Combine(BundledBinDirectory, file),
                     Path.Combine(RuntimeDirectory, file)
                 ];
-                var validSrc = sources.FirstOrDefault(FileUtils.IsValidGeoDataFile);
+                var validSrc = sources.FirstOrDefault(IsValidGeoDataFileCached);
                 if (validSrc != null)
                 {
                     try
                     {
                         File.Copy(validSrc, dest, overwrite: true);
+                        GeoValidCache.TryRemove(dest, out _);
                         isValid = true;
                     }
                     catch { }
@@ -595,9 +654,11 @@ public sealed partial class CoreManager : IDisposable
 
     public bool EnsureAndCheckGeoData(string? coreType = null)
     {
+        var effectiveCore = AppConstants.NormalizeCoreType(coreType ?? ActiveCoreType);
+        if (effectiveCore == AppConstants.CoreTypeFletch && EnsureBundledFletchGeoData())
+            return true;
         var validity = EnsureAndValidateGeoDataMap();
         var hasFgd = EnsureBundledFletchGeoData();
-        var effectiveCore = AppConstants.NormalizeCoreType(coreType ?? ActiveCoreType);
         if (effectiveCore == AppConstants.CoreTypeFletch)
             return hasFgd || RequiredGeoFiles.All(f => validity.GetValueOrDefault(f));
         return RequiredGeoFiles.All(f => validity.GetValueOrDefault(f));
@@ -1040,45 +1101,14 @@ public sealed partial class CoreManager : IDisposable
             }, ct).ConfigureAwait(false);
 
             _runningViaHelper = true;
-            _tunWasActive = enableTun;
         }
         else
         {
-            var psi = new ProcessStartInfo
-            {
-                FileName = bin,
-                WorkingDirectory = CoreDataDirectory,
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-            if (isFletch)
-            {
-                psi.RedirectStandardInput = true;
-                psi.ArgumentList.Add("--config");
-                psi.ArgumentList.Add(ConfigYamlPath);
-                psi.ArgumentList.Add("--workdir");
-                psi.ArgumentList.Add(CoreDataDirectory);
-                psi.ArgumentList.Add("--log-format");
-                psi.ArgumentList.Add("json");
-                psi.ArgumentList.Add("--graceful-stdin");
-            }
-            else
-            {
-                psi.ArgumentList.Add("-f");
-                psi.ArgumentList.Add(ConfigYamlPath);
-                psi.ArgumentList.Add("-d");
-                psi.ArgumentList.Add(CoreDataDirectory);
-            }
-
-            var uiRoot = Path.Combine(RuntimeDirectory, "ui");
             var existingSafe = Environment.GetEnvironmentVariable("SAFE_PATHS");
-            psi.Environment["SAFE_PATHS"] = string.IsNullOrWhiteSpace(existingSafe)
-                ? $"{RuntimeDirectory};{uiRoot}"
-                : $"{existingSafe};{RuntimeDirectory};{uiRoot}";
+            var safePaths = string.IsNullOrWhiteSpace(existingSafe)
+                ? RuntimeDirectory
+                : $"{existingSafe};{RuntimeDirectory}";
+            var psi = CreateCoreProcessStartInfo(bin, ConfigYamlPath, CoreDataDirectory, safePaths, isFletch);
 
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
             proc.OutputDataReceived += (_, e) => HandleLine(e.Data);
@@ -1129,7 +1159,6 @@ public sealed partial class CoreManager : IDisposable
                 _process = proc;
             }
             _runningViaHelper = false;
-            _tunWasActive = enableTun;
         }
 
         var sw = Stopwatch.StartNew();
@@ -1137,6 +1166,8 @@ public sealed partial class CoreManager : IDisposable
         var lastMixedReady = false;
         var lastApiReady = false;
         var lastTunReady = !enableTun;
+        var apiVerified = false;
+        var pollDelayMs = 15;
 
         try
         {
@@ -1153,11 +1184,20 @@ public sealed partial class CoreManager : IDisposable
                     throw new InvalidOperationException(Volatile.Read(ref fatalStartupError) ?? $"Core exited early (code {Volatile.Read(ref earlyExitCode)}).");
                 }
 
-                lastMixedReady = await IsPortOpenAsync(mixedPort).ConfigureAwait(false);
-                lastApiReady = await IsPortOpenAsync(clashApiPort).ConfigureAwait(false);
-                var portsReady = lastMixedReady && lastApiReady;
-                var tunReady = !enableTun || Volatile.Read(ref tunLogReady) != 0;
+                var portsReady = Win32Native.AreLoopbackTcpPortsListening(mixedPort, clashApiPort);
+                if (portsReady)
+                {
+                    lastMixedReady = true;
+                    lastApiReady = true;
+                }
+                else
+                {
+                    lastMixedReady = await IsPortOpenAsync(mixedPort, 80).ConfigureAwait(false);
+                    lastApiReady = lastMixedReady && await IsPortOpenAsync(clashApiPort, 80).ConfigureAwait(false);
+                    portsReady = lastMixedReady && lastApiReady;
+                }
 
+                var tunReady = !enableTun || Volatile.Read(ref tunLogReady) != 0;
                 if (!tunReady && portsReady)
                 {
                     if (TunAdapterService.HasActiveTunInterface())
@@ -1169,6 +1209,7 @@ public sealed partial class CoreManager : IDisposable
                         try
                         {
                             var cfg = await apiClient.GetConfigsAsync(1500, ct).ConfigureAwait(false);
+                            apiVerified = cfg != null;
                             if (cfg?.Tun?.Enable == true)
                                 tunReady = true;
                         }
@@ -1177,15 +1218,32 @@ public sealed partial class CoreManager : IDisposable
                 }
                 lastTunReady = tunReady;
 
-                if (sw.ElapsedMilliseconds >= 500 && portsReady && tunReady)
+                if (portsReady && tunReady)
                 {
-                    if (Interlocked.CompareExchange(ref startState, 1, 0) != 0)
-                        throw new InvalidOperationException(Volatile.Read(ref fatalStartupError) ?? $"Core exited early (code {Volatile.Read(ref earlyExitCode)}).");
-                    AppendLog(enableTun ? "[gui] Dart TUN is ready." : "[gui] Core is ready.");
-                    return;
+                    if (!apiVerified)
+                    {
+                        try
+                        {
+                            var cfg = await apiClient.GetConfigsAsync(1500, ct).ConfigureAwait(false);
+                            apiVerified = cfg != null;
+                        }
+                        catch
+                        {
+                            apiVerified = false;
+                        }
+                    }
+
+                    if (apiVerified)
+                    {
+                        if (Interlocked.CompareExchange(ref startState, 1, 0) != 0)
+                            throw new InvalidOperationException(Volatile.Read(ref fatalStartupError) ?? $"Core exited early (code {Volatile.Read(ref earlyExitCode)}).");
+                        AppendLog(enableTun ? "[gui] Dart TUN is ready." : "[gui] Core is ready.");
+                        return;
+                    }
                 }
 
-                await Task.Delay(120, ct).ConfigureAwait(false);
+                await Task.Delay(pollDelayMs, ct).ConfigureAwait(false);
+                pollDelayMs = pollDelayMs < 120 ? Math.Min(120, pollDelayMs * 2) : 120;
             }
 
             var diag = Volatile.Read(ref lastDiagnosticLine);
@@ -1229,11 +1287,6 @@ public sealed partial class CoreManager : IDisposable
         if (proc != null)
         {
             await ElevatedTunHelperServer.TerminateCoreProcessGracefullyAsync(proc).ConfigureAwait(false);
-        }
-
-        if (_tunWasActive)
-        {
-            _tunWasActive = false;
         }
     }
 
@@ -1337,11 +1390,10 @@ public sealed partial class CoreManager : IDisposable
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
 
-        var uiRoot = Path.Combine(RuntimeDirectory, "ui");
         var existingSafe = Environment.GetEnvironmentVariable("SAFE_PATHS");
         psi.Environment["SAFE_PATHS"] = string.IsNullOrWhiteSpace(existingSafe)
-            ? $"{RuntimeDirectory};{uiRoot}"
-            : $"{existingSafe};{RuntimeDirectory};{uiRoot}";
+            ? RuntimeDirectory
+            : $"{existingSafe};{RuntimeDirectory}";
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start core process.");
         if (_jobHandle != 0)
@@ -1390,8 +1442,12 @@ public sealed partial class CoreManager : IDisposable
         catch { }
     }
 
-    private void MigrateLegacyLayout()
+    private void MigrateLegacyLayoutOnce()
     {
+        var marker = Path.Combine(RuntimeDirectory, ".layout-migrated-v2");
+        if (File.Exists(marker)) return;
+
+        CleanupLegacyExternalUiDirectory();
         try
         {
             // Migrate legacy runtime\mihomo\* and runtime\* files into shared runtime\core\* seamlessly
@@ -1425,6 +1481,7 @@ public sealed partial class CoreManager : IDisposable
                         File.Copy(legacyExtra, targetExtra);
                 }
             }
+            File.WriteAllText(marker, "1\n");
         }
         catch { }
     }

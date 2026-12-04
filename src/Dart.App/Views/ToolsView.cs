@@ -1,16 +1,11 @@
-using System.Diagnostics;
 using Dart.App.Dialogs;
 using Dart.App.Helpers;
-using Dart.App.Services;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
-using Dart.Core.SystemIntegration;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.UI;
 
@@ -39,7 +34,6 @@ public sealed partial class ToolsView : Page, IShellPage
     {
         base.OnNavigatedTo(e);
         EnsureBuilt();
-        UiKit.ApplyArmedPageEntrance(Content as UIElement);
     }
 
     public Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus = null)
@@ -71,14 +65,13 @@ public sealed partial class ToolsView : Page, IShellPage
         _ctrl ??= App.CurrentApp.Controller;
         _shell ??= App.CurrentApp.MainShell!;
         _initialized = true;
-        EntranceNavigationTransitionInfo.SetIsTargetElement(_groupsRoot, true);
         Content = _groupsRoot;
         _columnsPerRow = ComputeColumns(ActualWidth > 0 ? ActualWidth : 1024);
         Refresh();
     }
 
     private static int ComputeColumns(double width) =>
-        width < 560 ? 1 : (width < 820 ? 2 : 3);
+        width < 560 ? 1 : (width < 760 ? 2 : 3);
 
     private void OnToolsSizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -94,7 +87,7 @@ public sealed partial class ToolsView : Page, IShellPage
     public void Refresh()
     {
         if (!_initialized) return;
-        var lang = _ctrl.Store.GetSettings().Language;
+        var lang = _ctrl.Store.CurrentLanguage;
         var themeKey = $"{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
         if (_builtLang == lang && _builtThemeKey == themeKey && _builtCols == _columnsPerRow && _groupsRoot.Children.Count > 0)
             return;
@@ -151,16 +144,12 @@ public sealed partial class ToolsView : Page, IShellPage
         for (var i = 0; i < cards.Length; i++)
         {
             var c = cards[i];
-            var tBlock = new TextBlock { Text = c.Title, FontWeight = FontWeights.Bold, FontSize = 13.5, Foreground = UiKit.PrimaryTextBrush() };
-            var dBlock = new TextBlock { Text = c.Desc, FontSize = 11.5, Foreground = UiKit.SubtleTextBrush(), TextWrapping = TextWrapping.Wrap };
+            var tBlock = UiKit.Txt(c.Title, 13.5, bold: true);
+            var dBlock = UiKit.Txt(c.Desc, 11.5, subtle: true, wrap: true);
 
             var btn = UiKit.MakeActionCardButton(c.Glyph, accent, tBlock, dBlock, showChevron: true);
             btn.MinHeight = 72;
-            btn.Click += async (_, _) =>
-            {
-                try { await c.Action(); }
-                catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
-            };
+            btn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, c.Action);
             Grid.SetColumn(btn, i % cols);
             Grid.SetRow(btn, i / cols);
             grid.Children.Add(btn);

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using Dart.Core.Models;
@@ -6,23 +7,17 @@ namespace Dart.Core.Parsers;
 
 public static partial class PolicyGroupNormalizer
 {
-    private static readonly HashSet<string> ReservedNames =
-        AppConstants.ReservedGroupNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
+    private static readonly FrozenSet<string> ReservedNames =
+        AppConstants.ReservedGroupNames.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly HashSet<string> AllowedStrategies =
-        new(["consistent-hashing", "round-robin", "sticky-sessions"], StringComparer.OrdinalIgnoreCase);
+    private static readonly FrozenSet<string> AllowedStrategies =
+        FrozenSet.ToFrozenSet(["consistent-hashing", "round-robin", "sticky-sessions"], StringComparer.OrdinalIgnoreCase);
 
-    private static readonly HashSet<string> GenericRoleWords =
-        new(["proxy", "proxies", "direct", "global", "reject", "reject-drop"], StringComparer.OrdinalIgnoreCase);
+    private static readonly FrozenSet<string> GenericRoleWords =
+        FrozenSet.ToFrozenSet(["proxy", "proxies", "direct", "global", "reject", "reject-drop"], StringComparer.OrdinalIgnoreCase);
 
     [GeneratedRegex(@"^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$", RegexOptions.IgnoreCase)]
     private static partial Regex DurationRegex();
-
-    [GeneratedRegex(@"^[^\p{L}\p{N}]+")]
-    private static partial Regex LeadingNonWordRegex();
-
-    [GeneratedRegex(@"[^\p{L}\p{N}]+$")]
-    private static partial Regex TrailingNonWordRegex();
 
     [GeneratedRegex(
         @"(?:当前流量|剩余流量|已用流量|流量剩余|套餐到期|到期时间|过期时间|距离下次重置|下次重置|最新(?:官网|网址|域名)|备用(?:官网|网址|域名)|更新订阅|官方群组|联系客服|防失联|(?<![a-zA-Z])(?:traffic|expire|expired|remaining)\s*[:：])",
@@ -136,7 +131,7 @@ public static partial class PolicyGroupNormalizer
         IReadOnlyList<string> proxyNames,
         IReadOnlyList<string> providerNames)
     {
-        var clones = groups.Select(CloneGroup).ToList();
+        var clones = groups.Select(static g => g.Clone()).ToList();
         return NormalizePolicyGroups(clones, proxyNames, providerNames);
     }
 
@@ -185,10 +180,24 @@ public static partial class PolicyGroupNormalizer
         IReadOnlyList<string> proxyNames,
         IReadOnlyDictionary<string, string>? selections)
     {
-        var filteredNodes = proxyNames
-            .Where(n => !IsExcludedSourcePick(n) && !IsInfoPseudoNodeName(n))
-            .ToList();
-        var inferredModes = new Dictionary<string, string>(StringComparer.Ordinal);
+        var excludedOrInfoCache = new Dictionary<string, bool>(proxyNames.Count + preparedGroups.Count, StringComparer.Ordinal);
+        bool IsMemberExcludedOrInfo(string name)
+        {
+            if (excludedOrInfoCache.TryGetValue(name, out var cached))
+                return cached;
+            var res = IsExcludedSourcePick(name) || IsInfoPseudoNodeName(name);
+            excludedOrInfoCache[name] = res;
+            return res;
+        }
+
+        var filteredNodes = new List<string>(proxyNames.Count);
+        foreach (var n in proxyNames)
+        {
+            if (!IsMemberExcludedOrInfo(n))
+                filteredNodes.Add(n);
+        }
+
+        var inferredModes = new Dictionary<string, string>(preparedGroups.Count, StringComparer.Ordinal);
         foreach (var pg in preparedGroups)
             inferredModes[pg.Name] = InferRuleGroupMode(pg);
 
@@ -221,19 +230,24 @@ public static partial class PolicyGroupNormalizer
         var output = new List<PolicyGroup>(preparedGroups.Count);
         foreach (var src in preparedGroups)
         {
-            var g = CloneGroup(src);
+            var g = src.Clone();
             if (g.Type == "select")
             {
-                var expanded = new List<string>
+                var expanded = new List<string>(3 + g.Members.Count + filteredNodes.Count)
                 {
                     AppConstants.AutoGroup,
                     AppConstants.SmartGroup,
                     AppConstants.FallbackGroup
                 };
-                var seen = expanded.ToHashSet(StringComparer.Ordinal);
+                var seen = new HashSet<string>(expanded.Count + filteredNodes.Count, StringComparer.Ordinal)
+                {
+                    AppConstants.AutoGroup,
+                    AppConstants.SmartGroup,
+                    AppConstants.FallbackGroup
+                };
                 foreach (var m in g.Members)
                 {
-                    if (!IsExcludedSourcePick(m) && !IsInfoPseudoNodeName(m) && seen.Add(m))
+                    if (!IsMemberExcludedOrInfo(m) && seen.Add(m))
                         expanded.Add(m);
                 }
                 foreach (var n in filteredNodes)
@@ -252,9 +266,9 @@ public static partial class PolicyGroupNormalizer
                     chosen = savedPick;
                 else if (ResolveSpecialSavedPick(savedPick) is { } specialPick)
                     chosen = specialPick;
-                else if (normDefault != null && seen.Contains(normDefault) && !IsInfoPseudoNodeName(normDefault))
+                else if (normDefault != null && seen.Contains(normDefault) && !IsMemberExcludedOrInfo(normDefault))
                     chosen = normDefault;
-                else if (normFirst != null && seen.Contains(normFirst) && !IsInfoPseudoNodeName(normFirst))
+                else if (normFirst != null && seen.Contains(normFirst) && !IsMemberExcludedOrInfo(normFirst))
                     chosen = normFirst;
                 else
                     chosen = AppConstants.AutoGroup;
@@ -274,17 +288,27 @@ public static partial class PolicyGroupNormalizer
         var name = CleanName(rawName);
         if (name == null) return true;
         if (IsBareDirectOutbound(name) || IsBareRejectOutbound(name)) return true;
-        if (GenericRoleWords.Contains(SourcePickRole(name))) return true;
+        var roleSpan = SourcePickRoleSpan(name.AsSpan());
+        if (!roleSpan.IsEmpty && GenericRoleWords.GetAlternateLookup<ReadOnlySpan<char>>().Contains(roleSpan)) return true;
         if (name.Contains("直连", StringComparison.Ordinal)) return true;
         return false;
     }
 
+    private static ReadOnlySpan<char> SourcePickRoleSpan(ReadOnlySpan<char> span)
+    {
+        var start = 0;
+        var end = span.Length - 1;
+        while (start <= end && !char.IsLetterOrDigit(span[start])) start++;
+        while (end >= start && !char.IsLetterOrDigit(span[end])) end--;
+        return start <= end ? span[start..(end + 1)] : [];
+    }
+
     private static string SourcePickRole(string name)
     {
-        var cleaned = CleanName(name) ?? "";
-        cleaned = LeadingNonWordRegex().Replace(cleaned, "");
-        cleaned = TrailingNonWordRegex().Replace(cleaned, "");
-        return cleaned.ToLowerInvariant();
+        var cleaned = CleanName(name);
+        if (cleaned == null) return "";
+        var span = SourcePickRoleSpan(cleaned.AsSpan());
+        return span.IsEmpty ? "" : span.ToString().ToLowerInvariant();
     }
 
     private static bool IsBareDirectOutbound(string name) =>
@@ -413,35 +437,6 @@ public static partial class PolicyGroupNormalizer
             return "reject";
         return m;
     }
-
-    private static PolicyGroup CloneGroup(PolicyGroup g) => new()
-    {
-        Name = g.Name,
-        Type = g.Type,
-        Members = [.. g.Members],
-        Providers = g.Providers != null ? [.. g.Providers] : null,
-        Default = g.Default,
-        Url = g.Url,
-        Interval = g.Interval,
-        IdleTimeout = g.IdleTimeout,
-        Timeout = g.Timeout,
-        Tolerance = g.Tolerance,
-        Lazy = g.Lazy,
-        Interrupt = g.Interrupt,
-        DisableUdp = g.DisableUdp,
-        IncludeAll = g.IncludeAll,
-        IncludeAllProxies = g.IncludeAllProxies,
-        IncludeAllProviders = g.IncludeAllProviders,
-        Hidden = g.Hidden,
-        Filter = g.Filter,
-        ExcludeFilter = g.ExcludeFilter,
-        ExcludeType = g.ExcludeType,
-        ExpectedStatus = g.ExpectedStatus,
-        EmptyFallback = g.EmptyFallback,
-        Icon = g.Icon,
-        MaxFailedTimes = g.MaxFailedTimes,
-        Strategy = g.Strategy
-    };
 
     private static string? CleanName(string? raw)
     {

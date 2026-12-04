@@ -1,6 +1,9 @@
+using System.Collections.Frozen;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Serialization;
@@ -10,17 +13,46 @@ namespace Dart.Core.Storage;
 public sealed partial class AppStore
 {
     public const int CurrentSchemaVersion = 4;
-    private static readonly HashSet<string> ValidLogLevels = new(["silent", "error", "warn", "info", "debug", "trace"], StringComparer.Ordinal);
-    private static readonly HashSet<string> ValidDnsStrategies = new(["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"], StringComparer.Ordinal);
-    private static readonly HashSet<string> ValidClashModes = new(["rule", "global", "direct", "block"], StringComparer.Ordinal);
-    private static readonly HashSet<string> ValidSmartModes = new(["balanced", "latency", "stable"], StringComparer.Ordinal);
-    private static readonly HashSet<string> ValidThemes = new(["dark", "light", "system"], StringComparer.Ordinal);
-    private static readonly HashSet<string> ValidLanguages = new(["zh", "en"], StringComparer.Ordinal);
-    private static readonly HashSet<string> ValidRuleOverrides = new(["source", "proxy", "direct", "reject"], StringComparer.Ordinal);
+    private static readonly FrozenSet<string> ValidLogLevels = FrozenSet.ToFrozenSet(["silent", "error", "warn", "info", "debug", "trace"], StringComparer.Ordinal);
+    private static readonly FrozenSet<string> ValidDnsStrategies = FrozenSet.ToFrozenSet(["prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only"], StringComparer.Ordinal);
+    private static readonly FrozenSet<string> ValidClashModes = FrozenSet.ToFrozenSet(["rule", "global", "direct", "block"], StringComparer.Ordinal);
+    private static readonly FrozenSet<string> ValidSmartModes = FrozenSet.ToFrozenSet(["balanced", "latency", "stable"], StringComparer.Ordinal);
+    private static readonly FrozenSet<string> ValidThemes = FrozenSet.ToFrozenSet(["dark", "light", "system"], StringComparer.Ordinal);
+    private static readonly FrozenSet<string> ValidLanguages = FrozenSet.ToFrozenSet(["zh", "en"], StringComparer.Ordinal);
+    private static readonly FrozenSet<string> ValidRuleOverrides = FrozenSet.ToFrozenSet(["source", "proxy", "direct", "reject"], StringComparer.Ordinal);
 
     private readonly Lock _gate = new();
     private AppStoreIndex _index = new() { SchemaVersion = CurrentSchemaVersion };
     private (string Id, HydratedSubscription Sub)? _cachedProfile;
+    private long _customNodesVersion = 1;
+    private long _storeMutationVersion = 1;
+
+    private volatile string _curLanguage = "zh";
+    private volatile string _curTheme = "system";
+    private volatile string _curCoreType = AppConstants.CoreTypeFletch;
+    private volatile int _curMixedPort = 7890;
+    private volatile bool _curEnableTun;
+    private volatile string _curClashMode = "rule";
+
+    public string CurrentLanguage => _curLanguage;
+    public string CurrentTheme => _curTheme;
+    public string CurrentCoreType => _curCoreType;
+    public int CurrentMixedPort => _curMixedPort;
+    public bool CurrentEnableTun => _curEnableTun;
+    public string CurrentClashMode => _curClashMode;
+    public long CustomNodesVersion => Volatile.Read(ref _customNodesVersion);
+    public long StoreMutationVersion => Volatile.Read(ref _storeMutationVersion);
+
+    private void SyncScalarSettingsLocked()
+    {
+        var s = _index.Settings;
+        _curLanguage = s.Language;
+        _curTheme = s.Theme;
+        _curCoreType = s.CoreType;
+        _curMixedPort = s.MixedPort;
+        _curEnableTun = s.EnableTun;
+        _curClashMode = s.ClashMode;
+    }
 
     public string RootDirectory { get; }
     public string ConfigPath => Path.Combine(RootDirectory, "config.json");
@@ -126,11 +158,15 @@ public sealed partial class AppStore
             var preserveRecoveryState = loaded == null && (hadCorruptPrimary || File.Exists(RecoveryMarkerPath));
             _index = loaded ?? new AppStoreIndex { SchemaVersion = CurrentSchemaVersion };
             var dirty = MigrateAndRepairIndex(_index, rawPrimary);
+            SyncScalarSettingsLocked();
             if (dirty || !File.Exists(ConfigPath))
                 CommitIndexLocked(preserveRecoveryState);
-            else
-                PruneOrphanPayloadsLocked();
         }
+    }
+
+    public void PruneOrphanPayloads()
+    {
+        lock (_gate) PruneOrphanPayloadsLocked();
     }
 
     private static string? TryReadAllText(string path)
@@ -207,8 +243,8 @@ public sealed partial class AppStore
                     Nodes = (sub.Nodes ?? []).Where(static n => n != null).ToList(),
                     PolicyGroups = (sub.PolicyGroups ?? []).Where(static g => g != null).ToList(),
                     ClashRules = (sub.ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r)).ToList(),
-                    ClashRuleProviders = SanitizeRuleProviders(sub.ClashRuleProviders),
-                    ClashProxyProviders = SanitizeProxyProviders(sub.ClashProxyProviders),
+                    ClashRuleProviders = SanitizeNonNullDict(sub.ClashRuleProviders),
+                    ClashProxyProviders = SanitizeNonNullDict(sub.ClashProxyProviders),
                     ClashHosts = SanitizeHosts(sub.ClashHosts),
                     ClashDns = sub.ClashDns?.Clone()
                 };
@@ -258,6 +294,35 @@ public sealed partial class AppStore
         if (idx.LocalRules.RemoveAll(static r => r == null) > 0)
             changed = true;
 
+        idx.CustomNodes ??= [];
+        if (idx.CustomNodes.Count > 0)
+        {
+            var sanitizedNodes = new List<CustomNodeRecord>(idx.CustomNodes.Count);
+            var seenCustomIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var rawCn in idx.CustomNodes)
+            {
+                try
+                {
+                    var norm = ValidateAndNormalizeCustomNode(rawCn);
+                    if (!seenCustomIds.Add(norm.Id))
+                    {
+                        norm.Id = Guid.NewGuid().ToString();
+                        norm.Node.CustomNodeId = norm.Id;
+                        seenCustomIds.Add(norm.Id);
+                        changed = true;
+                    }
+                    sanitizedNodes.Add(norm);
+                }
+                catch
+                {
+                    changed = true;
+                }
+            }
+            if (sanitizedNodes.Count != idx.CustomNodes.Count)
+                changed = true;
+            idx.CustomNodes = sanitizedNodes;
+        }
+
         if (idx.OwnedSystemProxyRestore != null)
         {
             if (idx.OwnedSystemProxyRestore.Enable == null) { idx.OwnedSystemProxyRestore.Enable = new ProxyRegistryValue(); changed = true; }
@@ -282,6 +347,13 @@ public sealed partial class AppStore
         return changed;
     }
 
+    private static bool RepairOption(FrozenSet<string> valid, ref string field, string fallback)
+    {
+        if (valid.Contains(field)) return false;
+        field = fallback;
+        return true;
+    }
+
     public static bool RepairSettings(AppSettings s)
     {
         var changed = false;
@@ -294,10 +366,11 @@ public sealed partial class AppStore
             s.LogLevel = normalizedLogLevel;
             changed = true;
         }
-        if (!ValidDnsStrategies.Contains(s.DnsStrategy)) { s.DnsStrategy = "prefer_ipv4"; changed = true; }
-        if (!ValidLanguages.Contains(s.Language)) { s.Language = "zh"; changed = true; }
-        if (!ValidThemes.Contains(s.Theme)) { s.Theme = "system"; changed = true; }
-        if (!ValidClashModes.Contains(s.ClashMode)) { s.ClashMode = "rule"; changed = true; }
+        var dnsStrategy = s.DnsStrategy; if (RepairOption(ValidDnsStrategies, ref dnsStrategy, "prefer_ipv4")) { s.DnsStrategy = dnsStrategy; changed = true; }
+        var lang = s.Language; if (RepairOption(ValidLanguages, ref lang, "zh")) { s.Language = lang; changed = true; }
+        var theme = s.Theme; if (RepairOption(ValidThemes, ref theme, "system")) { s.Theme = theme; changed = true; }
+        var clashMode = s.ClashMode; if (RepairOption(ValidClashModes, ref clashMode, "rule")) { s.ClashMode = clashMode; changed = true; }
+        var smartMode = s.SmartMode; if (RepairOption(ValidSmartModes, ref smartMode, "balanced")) { s.SmartMode = smartMode; changed = true; }
         var normalizedCore = AppConstants.NormalizeCoreType(s.CoreType);
         if (!string.Equals(s.CoreType, normalizedCore, StringComparison.Ordinal)) { s.CoreType = normalizedCore; changed = true; }
         var normalizedTunStack = AppConstants.NormalizeTunStack(s.TunStack);
@@ -305,7 +378,6 @@ public sealed partial class AppStore
         var normalizedTunMtu = AppConstants.NormalizeTunMtu(s.TunMtu);
         if (s.TunMtu != normalizedTunMtu) { s.TunMtu = normalizedTunMtu; changed = true; }
         if (s.CoreSource is not ("custom" or "official")) { s.CoreSource = "custom"; changed = true; }
-        if (!ValidSmartModes.Contains(s.SmartMode)) { s.SmartMode = "balanced"; changed = true; }
         if (string.IsNullOrWhiteSpace(s.DnsRemote) || !IsValidDnsAddress(s.DnsRemote)) { s.DnsRemote = AppConstants.DefaultDnsRemote; changed = true; }
         if (string.IsNullOrWhiteSpace(s.DnsLocal) || !IsValidDnsAddress(s.DnsLocal)) { s.DnsLocal = AppConstants.DefaultDnsLocal; changed = true; }
 
@@ -393,6 +465,7 @@ public sealed partial class AppStore
 
     private void CommitIndexLocked(bool preserveRecoveryState = false)
     {
+        Interlocked.Increment(ref _storeMutationVersion);
         var json = JsonSerializer.Serialize(_index, DartJsonContext.Default.AppStoreIndex);
         FileUtils.WriteTextAtomic(ConfigPath, json);
         // Never overwrite an existing .bak or wipe .payload-recovery-needed when booting into an empty
@@ -405,21 +478,9 @@ public sealed partial class AppStore
         }
     }
 
-    private static Dictionary<string, RuleProviderDef> SanitizeRuleProviders(Dictionary<string, RuleProviderDef>? src)
+    private static Dictionary<string, T> SanitizeNonNullDict<T>(Dictionary<string, T>? src) where T : class
     {
-        var dst = new Dictionary<string, RuleProviderDef>(StringComparer.Ordinal);
-        if (src == null) return dst;
-        foreach (var (k, v) in src)
-        {
-            if (!string.IsNullOrWhiteSpace(k) && v != null)
-                dst[k] = v;
-        }
-        return dst;
-    }
-
-    private static Dictionary<string, Dictionary<string, JsonElement>> SanitizeProxyProviders(Dictionary<string, Dictionary<string, JsonElement>>? src)
-    {
-        var dst = new Dictionary<string, Dictionary<string, JsonElement>>(StringComparer.Ordinal);
+        var dst = new Dictionary<string, T>(src?.Count ?? 0, StringComparer.Ordinal);
         if (src == null) return dst;
         foreach (var (k, v) in src)
         {
@@ -506,25 +567,8 @@ public sealed partial class AppStore
         return targetName;
     }
 
-    private static string StagePayloadText(string dir, string id, string? currentFile, string content, string ext, bool forceUniqueHashName = false)
-    {
-        Directory.CreateDirectory(dir);
-        var digest = FileUtils.Sha256Hex(content);
-        if (!forceUniqueHashName && !string.IsNullOrEmpty(currentFile))
-        {
-            var currentPath = Path.Combine(dir, currentFile);
-            if (File.Exists(currentPath) && string.Equals(FileUtils.Sha256File(currentPath), digest, StringComparison.OrdinalIgnoreCase))
-                return currentFile;
-        }
-
-        var safeId = SafeId(id);
-        var targetName = (!forceUniqueHashName && string.IsNullOrEmpty(currentFile))
-            ? $"{safeId}.{ext}"
-            : $"{safeId}-{digest[..24]}.{ext}";
-        var targetPath = Path.Combine(dir, targetName);
-        FileUtils.WriteTextAtomic(targetPath, content);
-        return targetName;
-    }
+    private static string StagePayloadText(string dir, string id, string? currentFile, string content, string ext, bool forceUniqueHashName = false) =>
+        StagePayloadBytes(dir, id, currentFile, Encoding.UTF8.GetBytes(content), ext, forceUniqueHashName);
 
     private static void RetirePayloadFile(string dir, string? oldFile, string? newFile)
     {
@@ -582,6 +626,7 @@ public sealed partial class AppStore
             mutate(candidate);
             ValidateSettingsCandidate(candidate);
             _index.Settings = candidate;
+            SyncScalarSettingsLocked();
             CommitIndexLocked();
             return _index.Settings.Clone();
         }
@@ -732,28 +777,37 @@ public sealed partial class AppStore
         }
     }
 
+    private static SubscriptionMetadata ToMetadataCopy(SubscriptionIndexEntry s, bool canRollback = false)
+    {
+        var meta = new SubscriptionMetadata();
+        s.CopyMetadataTo(meta);
+        meta.CanRollback = canRollback;
+        return meta;
+    }
+
+    private static HydratedSubscription HydrateEntry(SubscriptionIndexEntry entry, SubscriptionPayload payload, string? rawText)
+    {
+        var h = new HydratedSubscription
+        {
+            Nodes = payload.Nodes,
+            PolicyGroups = payload.PolicyGroups,
+            ClashRules = payload.ClashRules,
+            ClashRuleProviders = payload.ClashRuleProviders,
+            ClashProxyProviders = payload.ClashProxyProviders,
+            ClashHosts = payload.ClashHosts,
+            ClashDns = payload.ClashDns,
+            Raw = rawText
+        };
+        entry.CopyMetadataTo(h);
+        h.NodeCount = payload.Nodes.Count;
+        h.ProviderCount = payload.ClashProxyProviders.Count;
+        return h;
+    }
+
     public List<SubscriptionMetadata> ListSubscriptions(Func<string, bool>? canRollbackPredicate = null)
     {
         lock (_gate)
-        {
-            return _index.Subscriptions.Select(s => new SubscriptionMetadata
-            {
-                Id = s.Id,
-                Name = s.Name,
-                Url = s.Url,
-                Format = s.Format,
-                AutoUpdateMinutes = s.AutoUpdateMinutes,
-                UpdateViaProxy = s.UpdateViaProxy,
-                AutoUpdateLastAttemptAt = s.AutoUpdateLastAttemptAt,
-                UserInfo = s.UserInfo,
-                UpdatedAt = s.UpdatedAt,
-                ConfigHash = s.ConfigHash,
-                NodeCount = s.NodeCount,
-                ProviderCount = s.ProviderCount,
-                FallbackNodes = CloneFallbackNodes(s.FallbackNodes),
-                CanRollback = canRollbackPredicate?.Invoke(s.Id) ?? false
-            }).ToList();
-        }
+            return _index.Subscriptions.Select(s => ToMetadataCopy(s, canRollbackPredicate?.Invoke(s.Id) ?? false)).ToList();
     }
 
     public SubscriptionMetadata? GetSubscriptionMetadata(string? id)
@@ -762,23 +816,7 @@ public sealed partial class AppStore
         lock (_gate)
         {
             var s = _index.Subscriptions.FirstOrDefault(x => x.Id == id);
-            if (s == null) return null;
-            return new SubscriptionMetadata
-            {
-                Id = s.Id,
-                Name = s.Name,
-                Url = s.Url,
-                Format = s.Format,
-                AutoUpdateMinutes = s.AutoUpdateMinutes,
-                UpdateViaProxy = s.UpdateViaProxy,
-                AutoUpdateLastAttemptAt = s.AutoUpdateLastAttemptAt,
-                UserInfo = s.UserInfo,
-                UpdatedAt = s.UpdatedAt,
-                ConfigHash = s.ConfigHash,
-                NodeCount = s.NodeCount,
-                ProviderCount = s.ProviderCount,
-                FallbackNodes = CloneFallbackNodes(s.FallbackNodes)
-            };
+            return s == null ? null : ToMetadataCopy(s);
         }
     }
 
@@ -907,10 +945,7 @@ public sealed partial class AppStore
 
             HydratedSubscription hydrated;
             if (!includeRaw && _cachedProfile.HasValue && _cachedProfile.Value.Id == id)
-            {
-                hydrated = CloneHydrated(_cachedProfile.Value.Sub, includeRaw: false);
-                return hydrated;
-            }
+                return _cachedProfile.Value.Sub.Clone(includeRaw: false);
 
             var payload = ReadSubscriptionPayloadFromDisk(ProfilesDirectory, entry.DataFile);
             if (payload == null)
@@ -939,30 +974,26 @@ public sealed partial class AppStore
             payload.Nodes = (payload.Nodes ?? []).Where(static n => n != null).ToList();
             payload.PolicyGroups = (payload.PolicyGroups ?? []).Where(static g => g != null).ToList();
             payload.ClashRules = (payload.ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r)).ToList();
-            payload.ClashRuleProviders = SanitizeRuleProviders(payload.ClashRuleProviders);
-            payload.ClashProxyProviders = SanitizeProxyProviders(payload.ClashProxyProviders);
+            payload.ClashRuleProviders = SanitizeNonNullDict(payload.ClashRuleProviders);
+            payload.ClashProxyProviders = SanitizeNonNullDict(payload.ClashProxyProviders);
             payload.ClashHosts = SanitizeHosts(payload.ClashHosts);
 
+            var payloadNeedsSave = false;
             // Lazy legacy raw migration
             if (!string.IsNullOrEmpty(payload.Raw) && string.IsNullOrEmpty(entry.RawFile))
             {
                 entry.RawFile = StagePayloadText(ProfilesDirectory, entry.Id, null, payload.Raw, "raw");
                 var legacyRaw = payload.Raw;
                 payload.Raw = null;
-                entry.DataFile = StagePayloadBytes(ProfilesDirectory, entry.Id, entry.DataFile,
-                    JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.SubscriptionPayload), "json");
-                CommitIndexLocked();
-                payload.Raw = includeRaw ? legacyRaw : null;
+                payloadNeedsSave = true;
+                if (includeRaw) payload.Raw = legacyRaw;
             }
 
-            string? rawText = null;
-            if (includeRaw)
-            {
-                rawText = ReadPayloadTextWithBackup(ProfilesDirectory, entry.RawFile) ?? payload.Raw ?? "";
-            }
+            string? rawText = includeRaw ? (ReadPayloadTextWithBackup(ProfilesDirectory, entry.RawFile) ?? payload.Raw ?? "") : null;
 
-            // Lazily hydrate ClashHosts / ClashDns from persisted .raw YAML for profiles saved prior to DNS passthrough support
-            if (string.Equals(entry.Format, "clash", StringComparison.OrdinalIgnoreCase) &&
+            // Lazily hydrate ClashHosts / ClashDns once from persisted .raw YAML for legacy profiles; persist DnsChecked so future cold loads skip .raw
+            if (!payload.DnsChecked &&
+                string.Equals(entry.Format, "clash", StringComparison.OrdinalIgnoreCase) &&
                 payload.ClashDns == null &&
                 payload.ClashHosts.Count == 0 &&
                 (!string.IsNullOrEmpty(entry.RawFile) || !string.IsNullOrEmpty(rawText)))
@@ -971,47 +1002,33 @@ public sealed partial class AppStore
                 if (!string.IsNullOrEmpty(rawForDns))
                 {
                     var (parsedHosts, parsedDns) = ClashYamlParser.ParseHostsAndDns(rawForDns);
-                    if (parsedHosts.Count > 0)
-                        payload.ClashHosts = parsedHosts;
-                    if (parsedDns != null)
-                        payload.ClashDns = parsedDns;
+                    if (parsedHosts.Count > 0) payload.ClashHosts = parsedHosts;
+                    if (parsedDns != null) payload.ClashDns = parsedDns;
                 }
+                payload.DnsChecked = true;
+                payloadNeedsSave = true;
             }
 
-            hydrated = new HydratedSubscription
+            if (payloadNeedsSave)
             {
-                Id = entry.Id,
-                Name = entry.Name,
-                Url = entry.Url,
-                Format = entry.Format,
-                AutoUpdateMinutes = entry.AutoUpdateMinutes,
-                UpdateViaProxy = entry.UpdateViaProxy,
-                AutoUpdateLastAttemptAt = entry.AutoUpdateLastAttemptAt,
-                UserInfo = entry.UserInfo,
-                UpdatedAt = entry.UpdatedAt,
-                ConfigHash = entry.ConfigHash,
-                NodeCount = payload.Nodes.Count,
-                ProviderCount = payload.ClashProxyProviders.Count,
-                FallbackNodes = CloneFallbackNodes(entry.FallbackNodes),
-                Nodes = payload.Nodes,
-                PolicyGroups = payload.PolicyGroups,
-                ClashRules = payload.ClashRules,
-                ClashRuleProviders = payload.ClashRuleProviders,
-                ClashProxyProviders = payload.ClashProxyProviders,
-                ClashHosts = payload.ClashHosts,
-                ClashDns = payload.ClashDns,
-                Raw = rawText
-            };
+                var savedRaw = payload.Raw;
+                payload.Raw = null;
+                var oldDataFile = entry.DataFile;
+                entry.DataFile = StagePayloadBytes(ProfilesDirectory, entry.Id, oldDataFile,
+                    JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.SubscriptionPayload), "json");
+                CommitIndexLocked();
+                RetirePayloadFile(ProfilesDirectory, oldDataFile, entry.DataFile);
+                payload.Raw = savedRaw;
+            }
+
+            hydrated = HydrateEntry(entry, payload, rawText);
 
             if (!includeRaw)
-                _cachedProfile = (id, CloneHydrated(hydrated, includeRaw: false));
+                _cachedProfile = (id, hydrated.Clone(includeRaw: false));
 
             return hydrated;
         }
     }
-
-    private static HydratedSubscription CloneHydrated(HydratedSubscription src, bool includeRaw) =>
-        src.Clone(includeRaw);
 
     public HydratedSubscription SaveSubscription(HydratedSubscription sub, bool makeActiveIfNone = true)
     {
@@ -1031,16 +1048,11 @@ public sealed partial class AppStore
             var oldDataFile = existing?.DataFile;
             var oldRawFile = existing?.RawFile;
 
-            var payload = new SubscriptionPayload
-            {
-                Nodes = sub.Nodes,
-                PolicyGroups = sub.PolicyGroups,
-                ClashRules = sub.ClashRules,
-                ClashRuleProviders = sub.ClashRuleProviders,
-                ClashProxyProviders = sub.ClashProxyProviders,
-                ClashHosts = SanitizeHosts(sub.ClashHosts),
-                ClashDns = sub.ClashDns?.Clone()
-            };
+            var hasDnsChecked = sub.ClashDns != null || sub.ClashHosts.Count > 0 ||
+                !string.Equals(sub.Format, "clash", StringComparison.OrdinalIgnoreCase);
+            var payload = sub.ToPayload(raw: null, dnsChecked: hasDnsChecked);
+            payload.ClashHosts = SanitizeHosts(sub.ClashHosts);
+            payload.ClashDns = sub.ClashDns?.Clone();
             var newDataFile = StagePayloadBytes(ProfilesDirectory, sub.Id, oldDataFile,
                 JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.SubscriptionPayload), "json");
 
@@ -1058,22 +1070,12 @@ public sealed partial class AppStore
                 _index.Subscriptions.Add(existing);
             }
 
+            var incomingFallback = SanitizeFallbackNodes(sub.FallbackNodes);
+            var preservedFallback = incomingFallback ?? SanitizeFallbackNodes(existing.FallbackNodes);
+            sub.CopyMetadataTo(existing);
             existing.Name = string.IsNullOrWhiteSpace(sub.Name) ? "Profile" : sub.Name.Trim();
             existing.Url = sub.Url?.Trim() ?? "";
-            existing.Format = sub.Format;
-            existing.AutoUpdateMinutes = sub.AutoUpdateMinutes;
-            existing.UpdateViaProxy = sub.UpdateViaProxy;
-            existing.AutoUpdateLastAttemptAt = sub.AutoUpdateLastAttemptAt;
-            existing.UserInfo = sub.UserInfo;
-            existing.UpdatedAt = sub.UpdatedAt;
-            existing.ConfigHash = sub.ConfigHash;
-            existing.NodeCount = sub.NodeCount;
-            existing.ProviderCount = sub.ProviderCount;
-            var incomingFallback = SanitizeFallbackNodes(sub.FallbackNodes);
-            if (incomingFallback != null)
-                existing.FallbackNodes = incomingFallback;
-            else
-                existing.FallbackNodes = SanitizeFallbackNodes(existing.FallbackNodes);
+            existing.FallbackNodes = preservedFallback;
             existing.DataFile = newDataFile;
             existing.RawFile = newRawFile;
 
@@ -1085,32 +1087,9 @@ public sealed partial class AppStore
             if (sub.Raw != null)
                 RetirePayloadFile(ProfilesDirectory, oldRawFile, newRawFile);
 
-            var savedHydrated = new HydratedSubscription
-            {
-                Id = existing.Id,
-                Name = existing.Name,
-                Url = existing.Url,
-                Format = existing.Format,
-                AutoUpdateMinutes = existing.AutoUpdateMinutes,
-                UpdateViaProxy = existing.UpdateViaProxy,
-                AutoUpdateLastAttemptAt = existing.AutoUpdateLastAttemptAt,
-                UserInfo = existing.UserInfo,
-                UpdatedAt = existing.UpdatedAt,
-                ConfigHash = existing.ConfigHash,
-                NodeCount = existing.NodeCount,
-                ProviderCount = existing.ProviderCount,
-                FallbackNodes = CloneFallbackNodes(existing.FallbackNodes),
-                Nodes = sub.Nodes,
-                PolicyGroups = sub.PolicyGroups,
-                ClashRules = sub.ClashRules,
-                ClashRuleProviders = sub.ClashRuleProviders,
-                ClashProxyProviders = sub.ClashProxyProviders,
-                ClashHosts = payload.ClashHosts,
-                ClashDns = payload.ClashDns,
-                Raw = sub.Raw
-            };
-            _cachedProfile = (existing.Id, CloneHydrated(savedHydrated, includeRaw: false));
-            return CloneHydrated(savedHydrated, includeRaw: sub.Raw != null);
+            var savedHydrated = HydrateEntry(existing, payload, sub.Raw);
+            _cachedProfile = (existing.Id, savedHydrated.Clone(includeRaw: false));
+            return savedHydrated.Clone(includeRaw: sub.Raw != null);
         }
     }
 
@@ -1160,24 +1139,31 @@ public sealed partial class AppStore
 
     // --- Custom Rule Sets ---
 
+    private static void CopyCrsMetadata(CustomRuleSetMetadata src, CustomRuleSetMetadata dst)
+    {
+        dst.Id = src.Id;
+        dst.Name = src.Name;
+        dst.Url = src.Url;
+        dst.Format = src.Format;
+        dst.Target = src.Target;
+        dst.Enabled = src.Enabled;
+        dst.Kind = src.Kind;
+        dst.Count = src.Count;
+        dst.Error = src.Error;
+        dst.AutoUpdateMinutes = src.AutoUpdateMinutes;
+        dst.AutoUpdateLastAttemptAt = src.AutoUpdateLastAttemptAt;
+        dst.UpdatedAt = src.UpdatedAt;
+    }
+
     public List<CustomRuleSetMetadata> ListCustomRuleSets()
     {
         lock (_gate)
         {
-            return _index.CustomRuleSets.Select(c => new CustomRuleSetMetadata
+            return _index.CustomRuleSets.Select(c =>
             {
-                Id = c.Id,
-                Name = c.Name,
-                Url = c.Url,
-                Format = c.Format,
-                Target = c.Target,
-                Enabled = c.Enabled,
-                Kind = c.Kind,
-                Count = c.Count,
-                Error = c.Error,
-                AutoUpdateMinutes = c.AutoUpdateMinutes,
-                AutoUpdateLastAttemptAt = c.AutoUpdateLastAttemptAt,
-                UpdatedAt = c.UpdatedAt
+                var m = new CustomRuleSetMetadata();
+                CopyCrsMetadata(c, m);
+                return m;
             }).ToList();
         }
     }
@@ -1196,29 +1182,17 @@ public sealed partial class AppStore
                 catch { payload = new CustomRuleSetPayload(); }
             }
             var rules = payload?.Rules is { Count: > 0 } ? payload.Rules : (payload?.Rule ?? []);
-            return new HydratedCustomRuleSet
-            {
-                Id = entry.Id,
-                Name = entry.Name,
-                Url = entry.Url,
-                Format = entry.Format,
-                Target = entry.Target,
-                Enabled = entry.Enabled,
-                Kind = entry.Kind,
-                Count = rules.Count,
-                Error = entry.Error,
-                AutoUpdateMinutes = entry.AutoUpdateMinutes,
-                AutoUpdateLastAttemptAt = entry.AutoUpdateLastAttemptAt,
-                UpdatedAt = entry.UpdatedAt,
-                Rules = rules
-            };
+            var h = new HydratedCustomRuleSet { Rules = rules };
+            CopyCrsMetadata(entry, h);
+            h.Count = rules.Count;
+            return h;
         }
     }
 
-    public List<HydratedCustomRuleSet> GetAllHydratedCustomRuleSets()
+    public List<HydratedCustomRuleSet> GetAllHydratedCustomRuleSets(bool enabledOnly = false)
     {
         List<string> ids;
-        lock (_gate) ids = _index.CustomRuleSets.Select(c => c.Id).ToList();
+        lock (_gate) ids = _index.CustomRuleSets.Where(c => !enabledOnly || c.Enabled).Select(c => c.Id).ToList();
         var list = new List<HydratedCustomRuleSet>(ids.Count);
         foreach (var id in ids)
         {
@@ -1251,37 +1225,20 @@ public sealed partial class AppStore
                 _index.CustomRuleSets.Add(existing);
             }
 
+            CopyCrsMetadata(crs, existing);
             existing.Name = string.IsNullOrWhiteSpace(crs.Name) ? "Rule Set" : crs.Name.Trim();
             existing.Url = crs.Url.Trim();
             existing.Format = "clash";
-            existing.Target = crs.Target;
-            existing.Enabled = crs.Enabled;
             existing.Kind = "inline";
-            existing.Count = crs.Count;
-            existing.Error = crs.Error;
             existing.AutoUpdateMinutes = Math.Clamp(crs.AutoUpdateMinutes, 0, 365 * 24 * 60);
-            existing.AutoUpdateLastAttemptAt = crs.AutoUpdateLastAttemptAt;
-            existing.UpdatedAt = crs.UpdatedAt;
             existing.PayloadFile = newPayloadFile;
 
             CommitIndexLocked();
             RetirePayloadFile(RemoteRulesDirectory, oldPayloadFile, newPayloadFile);
-            return new HydratedCustomRuleSet
-            {
-                Id = existing.Id,
-                Name = existing.Name,
-                Url = existing.Url,
-                Format = existing.Format,
-                Target = existing.Target,
-                Enabled = existing.Enabled,
-                Kind = existing.Kind,
-                Count = crs.Rules.Count,
-                Error = existing.Error,
-                AutoUpdateMinutes = existing.AutoUpdateMinutes,
-                AutoUpdateLastAttemptAt = existing.AutoUpdateLastAttemptAt,
-                UpdatedAt = existing.UpdatedAt,
-                Rules = [.. crs.Rules]
-            };
+            var result = new HydratedCustomRuleSet { Rules = [.. crs.Rules] };
+            CopyCrsMetadata(existing, result);
+            result.Count = crs.Rules.Count;
+            return result;
         }
     }
 
@@ -1347,6 +1304,127 @@ public sealed partial class AppStore
         }
     }
 
+    // --- Standalone Custom Nodes ---
+
+    public static CustomNodeRecord ValidateAndNormalizeCustomNode(CustomNodeRecord? input)
+    {
+        if (input?.Node == null) throw new ArgumentException("Custom node payload is missing.");
+
+        var node = input.Node.Clone();
+        var server = (node.Server ?? "").Trim();
+        if (string.IsNullOrEmpty(server) || server.Length > 255 || server.Any(static c => char.IsWhiteSpace(c) || char.IsControl(c)))
+            throw new ArgumentException("Server address must be a valid hostname or IP.");
+        if (node.Port is < 1 or > 65535)
+            throw new ArgumentException("Port must be between 1 and 65535.");
+
+        var normType = CoreConfigBuilder.NormalizeProxyType(node);
+        if (string.IsNullOrEmpty(normType) || !CoreConfigBuilder.SupportedMihomoProxyTypes.Contains(normType) ||
+            normType is "direct" or "reject" or "reject-drop" or "dns")
+            throw new ArgumentException($"Unsupported proxy protocol: '{node.Type}'.");
+
+        var rawName = (node.Name ?? "").Replace('\r', ' ').Replace('\n', ' ').Replace(',', ' ').Trim();
+        if (string.IsNullOrEmpty(rawName)) throw new ArgumentException("Node name is required.");
+        if (rawName.Length > 128) rawName = rawName[..128].Trim();
+        if (CoreConfigBuilder.ReservedNodeNamesIgnoreCase.Contains(rawName)) rawName += " Node";
+
+        var id = string.IsNullOrWhiteSpace(input.Id) ? Guid.NewGuid().ToString() : input.Id.Trim();
+        if (id.Length > 256) throw new ArgumentException("Custom node ID is invalid.");
+
+        node.Type = normType;
+        node.Server = server;
+        node.Name = rawName;
+        node.CustomNodeId = id;
+
+        return new CustomNodeRecord
+        {
+            Id = id,
+            Enabled = input.Enabled,
+            UpdatedAt = input.UpdatedAt > 0 ? input.UpdatedAt : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            Node = node
+        };
+    }
+
+    public bool HasEnabledCustomNodes() { lock (_gate) { return _index.CustomNodes.Any(static c => c.Enabled); } }
+    public List<CustomNodeRecord> ListCustomNodes() { lock (_gate) { return _index.CustomNodes.Select(static c => c.Clone()).ToList(); } }
+
+    public CustomNodeRecord? GetCustomNode(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        lock (_gate) { return _index.CustomNodes.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.Ordinal))?.Clone(); }
+    }
+
+    private (HashSet<string> Used, Dictionary<string, int> NextSuffix) BeginCustomNodeNamesLocked(string? excludeId = null, int extraCap = 0)
+    {
+        var used = new HashSet<string>(_index.CustomNodes.Count + extraCap, StringComparer.Ordinal);
+        foreach (var c in _index.CustomNodes)
+            if (excludeId == null || !string.Equals(c.Id, excludeId, StringComparison.Ordinal))
+                used.Add(c.Node.Name);
+        return (used, new Dictionary<string, int>(StringComparer.Ordinal));
+    }
+
+    private void CommitCustomNodesLocked()
+    {
+        Interlocked.Increment(ref _customNodesVersion);
+        CommitIndexLocked();
+    }
+
+    public CustomNodeRecord SaveCustomNode(CustomNodeRecord input)
+    {
+        var normalized = ValidateAndNormalizeCustomNode(input);
+        normalized.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        lock (_gate)
+        {
+            var idx = _index.CustomNodes.FindIndex(c => string.Equals(c.Id, normalized.Id, StringComparison.Ordinal));
+            if (idx < 0 && _index.CustomNodes.Count >= 2000)
+                throw new InvalidOperationException("Custom node limit reached (2,000).");
+
+            var (usedNames, nextSuffix) = BeginCustomNodeNamesLocked(normalized.Id);
+            if (usedNames.Contains(normalized.Node.Name))
+                normalized.Node.Name = CoreConfigBuilder.AllocateUniqueNodeName(normalized.Node.Name, usedNames, nextSuffix);
+
+            if (idx >= 0) _index.CustomNodes[idx] = normalized;
+            else _index.CustomNodes.Add(normalized);
+
+            CommitCustomNodesLocked();
+            return normalized.Clone();
+        }
+    }
+
+    public List<CustomNodeRecord> SaveCustomNodesBatch(IEnumerable<ProxyNode> nodes)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var validated = nodes
+            .Where(static n => n != null)
+            .Select(n => ValidateAndNormalizeCustomNode(new CustomNodeRecord { Id = Guid.NewGuid().ToString(), Enabled = true, UpdatedAt = now, Node = n }))
+            .ToList();
+        if (validated.Count == 0) return [];
+
+        lock (_gate)
+        {
+            if (_index.CustomNodes.Count + validated.Count > 2000)
+                throw new InvalidOperationException("Custom node limit reached (2,000).");
+
+            var (usedNames, nextSuffix) = BeginCustomNodeNamesLocked(extraCap: validated.Count);
+            foreach (var rec in validated)
+                rec.Node.Name = CoreConfigBuilder.AllocateUniqueNodeName(rec.Node.Name, usedNames, nextSuffix);
+
+            _index.CustomNodes.AddRange(validated);
+            CommitCustomNodesLocked();
+            return validated.Select(static r => r.Clone()).ToList();
+        }
+    }
+
+    public bool RemoveCustomNode(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        lock (_gate)
+        {
+            var removed = _index.CustomNodes.RemoveAll(c => string.Equals(c.Id, id, StringComparison.Ordinal)) > 0;
+            if (removed) CommitCustomNodesLocked();
+            return removed;
+        }
+    }
+
     // --- Full Snapshot Export / Atomic Replace (for Backup & Restore) ---
 
     public BackupData ExportSnapshot()
@@ -1374,7 +1452,8 @@ public sealed partial class AppStore
                 ActiveSub = _index.ActiveSub,
                 Selected = _index.Selected,
                 CustomRuleSets = crsList,
-                LocalRules = ListLocalRules()
+                LocalRules = ListLocalRules(),
+                CustomNodes = ListCustomNodes()
             };
         }
     }
@@ -1389,40 +1468,25 @@ public sealed partial class AppStore
             var nextSubs = new List<SubscriptionIndexEntry>(snapshot.Subscriptions.Count);
             foreach (var sub in snapshot.Subscriptions)
             {
-                var payload = new SubscriptionPayload
-                {
-                    Nodes = sub.Nodes,
-                    PolicyGroups = sub.PolicyGroups,
-                    ClashRules = sub.ClashRules,
-                    ClashRuleProviders = sub.ClashRuleProviders,
-                    ClashProxyProviders = sub.ClashProxyProviders,
-                    ClashHosts = SanitizeHosts(sub.ClashHosts),
-                    ClashDns = sub.ClashDns?.Clone()
-                };
+                var hasDnsChecked = sub.ClashDns != null || sub.ClashHosts.Count > 0 ||
+                !string.Equals(sub.Format, "clash", StringComparison.OrdinalIgnoreCase);
+            var payload = sub.ToPayload(raw: null, dnsChecked: hasDnsChecked);
+                payload.ClashHosts = SanitizeHosts(sub.ClashHosts);
+                payload.ClashDns = sub.ClashDns?.Clone();
                 var dataFile = StagePayloadBytes(ProfilesDirectory, sub.Id, null,
                     JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.SubscriptionPayload), "json", forceUniqueHashName: true);
                 var rawFile = string.IsNullOrEmpty(sub.Raw)
                     ? null
                     : StagePayloadText(ProfilesDirectory, sub.Id, null, sub.Raw, "raw", forceUniqueHashName: true);
 
-                nextSubs.Add(new SubscriptionIndexEntry
-                {
-                    Id = sub.Id,
-                    Name = sub.Name,
-                    Url = sub.Url,
-                    Format = sub.Format,
-                    AutoUpdateMinutes = sub.AutoUpdateMinutes,
-                    UpdateViaProxy = sub.UpdateViaProxy,
-                    AutoUpdateLastAttemptAt = sub.AutoUpdateLastAttemptAt,
-                    UserInfo = sub.UserInfo,
-                    UpdatedAt = sub.UpdatedAt > 0 ? sub.UpdatedAt : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    ConfigHash = Fingerprints.ConfigFingerprint(sub),
-                    NodeCount = sub.Nodes.Count,
-                    ProviderCount = sub.ClashProxyProviders.Count,
-                    FallbackNodes = SanitizeFallbackNodes(sub.FallbackNodes),
-                    DataFile = dataFile,
-                    RawFile = rawFile
-                });
+                var entry = new SubscriptionIndexEntry { DataFile = dataFile, RawFile = rawFile };
+                sub.CopyMetadataTo(entry);
+                entry.UpdatedAt = sub.UpdatedAt > 0 ? sub.UpdatedAt : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                entry.ConfigHash = Fingerprints.ConfigFingerprint(sub);
+                entry.NodeCount = sub.Nodes.Count;
+                entry.ProviderCount = sub.ClashProxyProviders.Count;
+                entry.FallbackNodes = SanitizeFallbackNodes(sub.FallbackNodes);
+                nextSubs.Add(entry);
             }
 
             var nextCrs = new List<CustomRuleSetIndexEntry>(snapshot.CustomRuleSets.Count);
@@ -1430,25 +1494,18 @@ public sealed partial class AppStore
             {
                 var payloadFile = StagePayloadBytes(RemoteRulesDirectory, crs.Id, null,
                     JsonSerializer.SerializeToUtf8Bytes(new CustomRuleSetPayload { Rules = crs.Rules }, DartJsonContext.Compact.CustomRuleSetPayload), "json", forceUniqueHashName: true);
-                nextCrs.Add(new CustomRuleSetIndexEntry
-                {
-                    Id = crs.Id,
-                    Name = crs.Name,
-                    Url = crs.Url,
-                    Format = "clash",
-                    Target = LocalRulesEngine.NormalizeTarget(crs.Target),
-                    Enabled = crs.Enabled,
-                    Kind = "inline",
-                    Count = crs.Rules.Count,
-                    Error = crs.Error,
-                    AutoUpdateMinutes = crs.AutoUpdateMinutes,
-                    AutoUpdateLastAttemptAt = crs.AutoUpdateLastAttemptAt,
-                    UpdatedAt = crs.UpdatedAt > 0 ? crs.UpdatedAt : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    PayloadFile = payloadFile
-                });
+                var entry = new CustomRuleSetIndexEntry { PayloadFile = payloadFile };
+                CopyCrsMetadata(crs, entry);
+                entry.Format = "clash";
+                entry.Target = LocalRulesEngine.NormalizeTarget(crs.Target);
+                entry.Kind = "inline";
+                entry.Count = crs.Rules.Count;
+                entry.UpdatedAt = crs.UpdatedAt > 0 ? crs.UpdatedAt : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                nextCrs.Add(entry);
             }
 
             _index.Settings = nextSettings;
+            SyncScalarSettingsLocked();
             _index.Subscriptions = nextSubs;
             _index.ActiveSub = snapshot.ActiveSub != null && nextSubs.Any(s => s.Id == snapshot.ActiveSub)
                 ? snapshot.ActiveSub
@@ -1456,6 +1513,8 @@ public sealed partial class AppStore
             _index.Selected = snapshot.Selected;
             _index.CustomRuleSets = nextCrs;
             _index.LocalRules = snapshot.LocalRules.Select(LocalRulesEngine.ValidateAndNormalize).ToList();
+            _index.CustomNodes = (snapshot.CustomNodes ?? []).Select(ValidateAndNormalizeCustomNode).ToList();
+            Interlocked.Increment(ref _customNodesVersion);
             _index.ManagedNodeOverride = null;
             _cachedProfile = null;
 

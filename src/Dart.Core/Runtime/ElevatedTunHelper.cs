@@ -91,16 +91,13 @@ public static partial class ElevatedTunHelperServer
         string.Equals(fileName, AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase);
 
     private const uint SC_MANAGER_CONNECT = 0x0001;
-    private const uint SC_MANAGER_CREATE_SERVICE = 0x0002;
     private const uint SC_MANAGER_ALL_ACCESS = 0xF003F;
 
     private const uint SERVICE_QUERY_CONFIG = 0x0001;
-    private const uint SERVICE_CHANGE_CONFIG = 0x0002;
     private const uint SERVICE_QUERY_STATUS = 0x0004;
     private const uint SERVICE_START = 0x0010;
     private const uint SERVICE_STOP = 0x0020;
     private const uint DELETE = 0x00010000;
-    private const uint WRITE_DAC = 0x00040000;
     private const uint SERVICE_ALL_ACCESS = 0xF01FF;
 
     private const uint SERVICE_WIN32_OWN_PROCESS = 0x00000010;

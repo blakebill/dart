@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using Dart.Core.Converter;
 using Dart.Core.Models;
@@ -18,22 +19,21 @@ public static class LocalRulesEngine
             ["ip_cidr"] = "IP-CIDR",
             ["ip_asn"] = "IP-ASN",
             ["process_name"] = "PROCESS-NAME"
-        };
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly HashSet<string> SupportedTextRuleTypes = new(StringComparer.OrdinalIgnoreCase)
-    {
+    private static readonly FrozenSet<string> SupportedTextRuleTypes = FrozenSet.ToFrozenSet(
+    [
         "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-ASN", "PROCESS-NAME",
         "DOMAIN-REGEX", "DOMAIN-WILDCARD", "GEOSITE", "GEOIP", "SRC-GEOIP", "IP-CIDR6",
         "SRC-IP-CIDR", "IP-SUFFIX", "SRC-IP-SUFFIX", "SRC-IP-ASN", "SRC-PORT", "DST-PORT",
         "IN-PORT", "DSCP", "PROCESS-PATH", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX",
         "PROCESS-NAME-WILDCARD", "PROCESS-PATH-WILDCARD", "NETWORK", "UID", "IN-TYPE",
         "IN-USER", "IN-NAME", "REMATCH-NAME", "RULE-SET", "AND", "OR", "NOT", "MATCH"
-    };
+    ], StringComparer.OrdinalIgnoreCase);
 
-    private static readonly HashSet<string> ParamAllowedTypes = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "GEOIP", "IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "IP-ASN", "RULE-SET"
-    };
+    private static readonly FrozenSet<string> ParamAllowedTypes = FrozenSet.ToFrozenSet(
+        ["GEOIP", "IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "IP-ASN", "RULE-SET"],
+        StringComparer.OrdinalIgnoreCase);
 
     public static string NormalizeTarget(string? target)
     {

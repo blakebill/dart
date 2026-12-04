@@ -236,32 +236,11 @@ public static partial class ElevatedTunHelperServer
         }
     }
 
-    internal static bool HasReparsePointInPath(string fullPath)
-    {
-        try
-        {
-            var cur = Path.GetFullPath(fullPath).TrimEnd('\\');
-            var root = Path.GetPathRoot(cur)?.TrimEnd('\\') ?? "";
-            while (!string.IsNullOrEmpty(cur) && !string.Equals(cur, root, StringComparison.OrdinalIgnoreCase))
-            {
-                if (File.Exists(cur) || Directory.Exists(cur))
-                {
-                    var attrs = File.GetAttributes(cur);
-                    if ((attrs & FileAttributes.ReparsePoint) != 0)
-                        return true;
-                }
-                var parent = Path.GetDirectoryName(cur);
-                if (string.IsNullOrEmpty(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase))
-                    break;
-                cur = parent.TrimEnd('\\');
-            }
-            return false;
-        }
-        catch
-        {
-            return true;
-        }
-    }
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, long LastWriteTicks, byte[] Hash)> FileSha256Cache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal static bool HasReparsePointInPath(string fullPath) =>
+        FileUtils.HasReparsePointInPath(fullPath, Path.GetPathRoot(Path.GetFullPath(fullPath)));
 
     private static bool IsUnderDirectory(string filePath, string dirPath)
     {
@@ -269,21 +248,32 @@ public static partial class ElevatedTunHelperServer
         return filePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static byte[] GetCachedFileSha256(string fullPath, FileInfo info)
+    {
+        var ticks = info.LastWriteTimeUtc.Ticks;
+        if (FileSha256Cache.TryGetValue(fullPath, out var cached) &&
+            cached.Length == info.Length && cached.LastWriteTicks == ticks)
+        {
+            return cached.Hash;
+        }
+        using var fs = File.OpenRead(fullPath);
+        var hash = SHA256.HashData(fs);
+        if (FileSha256Cache.Count > 32) FileSha256Cache.Clear();
+        FileSha256Cache[fullPath] = (info.Length, ticks, hash);
+        return hash;
+    }
+
     private static bool FilesHaveSameSha256(string pathA, string pathB)
     {
         try
         {
-            var infoA = new FileInfo(pathA);
-            var infoB = new FileInfo(pathB);
+            var fullA = Path.GetFullPath(pathA);
+            var fullB = Path.GetFullPath(pathB);
+            var infoA = new FileInfo(fullA);
+            var infoB = new FileInfo(fullB);
             if (!infoA.Exists || !infoB.Exists || infoA.Length != infoB.Length)
                 return false;
-            using var fsA = File.OpenRead(pathA);
-            using var fsB = File.OpenRead(pathB);
-            Span<byte> hashA = stackalloc byte[32];
-            Span<byte> hashB = stackalloc byte[32];
-            SHA256.HashData(fsA, hashA);
-            SHA256.HashData(fsB, hashB);
-            return hashA.SequenceEqual(hashB);
+            return GetCachedFileSha256(fullA, infoA).AsSpan().SequenceEqual(GetCachedFileSha256(fullB, infoB));
         }
         catch
         {

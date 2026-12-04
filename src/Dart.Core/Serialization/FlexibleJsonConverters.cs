@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Text;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -81,43 +83,26 @@ public sealed class FlexibleSelectedNodeConverter : JsonConverter<string?>
     }
 }
 
-public sealed class FlexibleInt32Converter : JsonConverter<int>
+internal static class FlexibleReadCore
 {
-    public override int Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    private static ReadOnlySpan<byte> TrimAsciiWhitespace(ReadOnlySpan<byte> span)
     {
-        switch (reader.TokenType)
-        {
-            case JsonTokenType.Number:
-                if (reader.TryGetInt32(out var i)) return i;
-                if (reader.TryGetDouble(out var d) && double.IsFinite(d))
-                    return (int)Math.Clamp(Math.Round(d), int.MinValue, int.MaxValue);
-                return 0;
-            case JsonTokenType.String:
-                var s = reader.GetString();
-                if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var si))
-                    return si;
-                if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var sd) && double.IsFinite(sd))
-                    return (int)Math.Clamp(Math.Round(sd), int.MinValue, int.MaxValue);
-                if (PolicyGroupNormalizer.ParseDurationSeconds(s) is { } dur)
-                    return dur;
-                return 0;
-            case JsonTokenType.True:
-                return 1;
-            case JsonTokenType.False or JsonTokenType.Null:
-                return 0;
-            default:
-                reader.Skip();
-                return 0;
-        }
+        var start = 0;
+        var end = span.Length - 1;
+        while (start <= end && span[start] <= 0x20) start++;
+        while (end >= start && span[end] <= 0x20) end--;
+        return start <= end ? span[start..(end + 1)] : [];
     }
 
-    public override void Write(Utf8JsonWriter writer, int value, JsonSerializerOptions options) =>
-        writer.WriteNumberValue(value);
-}
+    public static long ClampDoubleToInt64(double d)
+    {
+        var rounded = Math.Round(d);
+        if (rounded >= 9223372036854775808.0) return long.MaxValue;
+        if (rounded <= -9223372036854775808.0) return long.MinValue;
+        return (long)rounded;
+    }
 
-public sealed class FlexibleNullableInt32Converter : JsonConverter<int?>
-{
-    public override int? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    public static int? ReadInt32(ref Utf8JsonReader reader)
     {
         switch (reader.TokenType)
         {
@@ -129,6 +114,13 @@ public sealed class FlexibleNullableInt32Converter : JsonConverter<int?>
                     return (int)Math.Clamp(Math.Round(d), int.MinValue, int.MaxValue);
                 return null;
             case JsonTokenType.String:
+                if (!reader.HasValueSequence)
+                {
+                    var utf8 = TrimAsciiWhitespace(reader.ValueSpan);
+                    if (utf8.IsEmpty) return null;
+                    if (Utf8Parser.TryParse(utf8, out int fastI, out var consumed) && consumed == utf8.Length)
+                        return fastI;
+                }
                 var s = reader.GetString()?.Trim();
                 if (string.IsNullOrEmpty(s)) return null;
                 if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var si))
@@ -146,56 +138,7 @@ public sealed class FlexibleNullableInt32Converter : JsonConverter<int?>
         }
     }
 
-    public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options)
-    {
-        if (value.HasValue) writer.WriteNumberValue(value.Value);
-        else writer.WriteNullValue();
-    }
-}
-
-public sealed class FlexibleInt64Converter : JsonConverter<long>
-{
-    internal static long ClampDoubleToInt64(double d)
-    {
-        var rounded = Math.Round(d);
-        if (rounded >= 9223372036854775808.0) return long.MaxValue;
-        if (rounded <= -9223372036854775808.0) return long.MinValue;
-        return (long)rounded;
-    }
-
-    public override long Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
-    {
-        switch (reader.TokenType)
-        {
-            case JsonTokenType.Number:
-                if (reader.TryGetInt64(out var l)) return l;
-                if (reader.TryGetDouble(out var d) && double.IsFinite(d))
-                    return ClampDoubleToInt64(d);
-                return 0L;
-            case JsonTokenType.String:
-                var s = reader.GetString();
-                if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sl))
-                    return sl;
-                if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var sd) && double.IsFinite(sd))
-                    return ClampDoubleToInt64(sd);
-                return 0L;
-            case JsonTokenType.True:
-                return 1L;
-            case JsonTokenType.False or JsonTokenType.Null:
-                return 0L;
-            default:
-                reader.Skip();
-                return 0L;
-        }
-    }
-
-    public override void Write(Utf8JsonWriter writer, long value, JsonSerializerOptions options) =>
-        writer.WriteNumberValue(value);
-}
-
-public sealed class FlexibleNullableInt64Converter : JsonConverter<long?>
-{
-    public override long? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    public static long? ReadInt64(ref Utf8JsonReader reader)
     {
         switch (reader.TokenType)
         {
@@ -204,15 +147,22 @@ public sealed class FlexibleNullableInt64Converter : JsonConverter<long?>
             case JsonTokenType.Number:
                 if (reader.TryGetInt64(out var l)) return l;
                 if (reader.TryGetDouble(out var d) && double.IsFinite(d))
-                    return FlexibleInt64Converter.ClampDoubleToInt64(d);
+                    return ClampDoubleToInt64(d);
                 return null;
             case JsonTokenType.String:
+                if (!reader.HasValueSequence)
+                {
+                    var utf8 = TrimAsciiWhitespace(reader.ValueSpan);
+                    if (utf8.IsEmpty) return null;
+                    if (Utf8Parser.TryParse(utf8, out long fastL, out var consumed) && consumed == utf8.Length)
+                        return fastL;
+                }
                 var s = reader.GetString()?.Trim();
                 if (string.IsNullOrEmpty(s)) return null;
                 if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sl))
                     return sl;
                 if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var sd) && double.IsFinite(sd))
-                    return FlexibleInt64Converter.ClampDoubleToInt64(sd);
+                    return ClampDoubleToInt64(sd);
                 return null;
             case JsonTokenType.True:
                 return 1L;
@@ -224,46 +174,7 @@ public sealed class FlexibleNullableInt64Converter : JsonConverter<long?>
         }
     }
 
-    public override void Write(Utf8JsonWriter writer, long? value, JsonSerializerOptions options)
-    {
-        if (value.HasValue) writer.WriteNumberValue(value.Value);
-        else writer.WriteNullValue();
-    }
-}
-
-public sealed class FlexibleBoolConverter : JsonConverter<bool>
-{
-    public override bool Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
-    {
-        switch (reader.TokenType)
-        {
-            case JsonTokenType.True:
-                return true;
-            case JsonTokenType.False or JsonTokenType.Null:
-                return false;
-            case JsonTokenType.Number:
-                if (reader.TryGetInt64(out var l)) return l != 0;
-                if (reader.TryGetDouble(out var d)) return d != 0 && !double.IsNaN(d);
-                return false;
-            case JsonTokenType.String:
-                var s = reader.GetString()?.Trim();
-                if (string.IsNullOrEmpty(s)) return false;
-                if (bool.TryParse(s, out var b)) return b;
-                if (s == "1") return true;
-                return false;
-            default:
-                reader.Skip();
-                return false;
-        }
-    }
-
-    public override void Write(Utf8JsonWriter writer, bool value, JsonSerializerOptions options) =>
-        writer.WriteBooleanValue(value);
-}
-
-public sealed class FlexibleNullableBoolConverter : JsonConverter<bool?>
-{
-    public override bool? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    public static bool? ReadBool(ref Utf8JsonReader reader)
     {
         switch (reader.TokenType)
         {
@@ -278,6 +189,15 @@ public sealed class FlexibleNullableBoolConverter : JsonConverter<bool?>
                 if (reader.TryGetDouble(out var d)) return d != 0 && !double.IsNaN(d);
                 return null;
             case JsonTokenType.String:
+                if (!reader.HasValueSequence)
+                {
+                    var utf8 = TrimAsciiWhitespace(reader.ValueSpan);
+                    if (utf8.IsEmpty) return null;
+                    if (utf8.SequenceEqual("1"u8)) return true;
+                    if (utf8.SequenceEqual("0"u8)) return false;
+                    if (Utf8Parser.TryParse(utf8, out bool fastB, out var consumed) && consumed == utf8.Length)
+                        return fastB;
+                }
                 var s = reader.GetString()?.Trim();
                 if (string.IsNullOrEmpty(s)) return null;
                 if (bool.TryParse(s, out var b)) return b;
@@ -289,6 +209,63 @@ public sealed class FlexibleNullableBoolConverter : JsonConverter<bool?>
                 return null;
         }
     }
+}
+
+public sealed class FlexibleInt32Converter : JsonConverter<int>
+{
+    public override int Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        FlexibleReadCore.ReadInt32(ref reader) ?? 0;
+
+    public override void Write(Utf8JsonWriter writer, int value, JsonSerializerOptions options) =>
+        writer.WriteNumberValue(value);
+}
+
+public sealed class FlexibleNullableInt32Converter : JsonConverter<int?>
+{
+    public override int? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        FlexibleReadCore.ReadInt32(ref reader);
+
+    public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options)
+    {
+        if (value.HasValue) writer.WriteNumberValue(value.Value);
+        else writer.WriteNullValue();
+    }
+}
+
+public sealed class FlexibleInt64Converter : JsonConverter<long>
+{
+    public override long Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        FlexibleReadCore.ReadInt64(ref reader) ?? 0L;
+
+    public override void Write(Utf8JsonWriter writer, long value, JsonSerializerOptions options) =>
+        writer.WriteNumberValue(value);
+}
+
+public sealed class FlexibleNullableInt64Converter : JsonConverter<long?>
+{
+    public override long? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        FlexibleReadCore.ReadInt64(ref reader);
+
+    public override void Write(Utf8JsonWriter writer, long? value, JsonSerializerOptions options)
+    {
+        if (value.HasValue) writer.WriteNumberValue(value.Value);
+        else writer.WriteNullValue();
+    }
+}
+
+public sealed class FlexibleBoolConverter : JsonConverter<bool>
+{
+    public override bool Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        FlexibleReadCore.ReadBool(ref reader) ?? false;
+
+    public override void Write(Utf8JsonWriter writer, bool value, JsonSerializerOptions options) =>
+        writer.WriteBooleanValue(value);
+}
+
+public sealed class FlexibleNullableBoolConverter : JsonConverter<bool?>
+{
+    public override bool? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        FlexibleReadCore.ReadBool(ref reader);
 
     public override void Write(Utf8JsonWriter writer, bool? value, JsonSerializerOptions options)
     {

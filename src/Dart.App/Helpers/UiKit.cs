@@ -150,11 +150,15 @@ public static class UiKit
 
     public static Color AccessibleWarningColor() =>
         IsHighContrast ? LivePrimaryText.Color :
-        IsDarkTheme ? Color.FromArgb(255, 250, 204, 21) : Color.FromArgb(255, 154, 93, 0);
+        IsDarkTheme ? Color.FromArgb(255, 250, 204, 21) : Color.FromArgb(255, 146, 94, 0);
+
+    public static Color AccessibleDegradedColor() =>
+        IsHighContrast ? LivePrimaryText.Color :
+        IsDarkTheme ? Color.FromArgb(255, 251, 146, 60) : Color.FromArgb(255, 194, 65, 12);
 
     public static Color AccessibleDangerColor() =>
         IsHighContrast ? SelectedAccentBorder.Color :
-        IsDarkTheme ? Color.FromArgb(255, 255, 153, 164) : Color.FromArgb(255, 196, 43, 28);
+        IsDarkTheme ? Color.FromArgb(255, 255, 138, 152) : Color.FromArgb(255, 185, 28, 48);
 
     public static Color AccessibleAccentColor() =>
         IsHighContrast ? SelectedAccentBorder.Color :
@@ -676,9 +680,11 @@ public static class UiKit
             "pass" or "good" or "active" or "updated" or "bundled" =>
                 (AccessibleSuccessColor(), IsDarkTheme ? Color.FromArgb(36, 108, 203, 95) : Color.FromArgb(24, 14, 112, 14)),
             "warn" or "mid" =>
-                (AccessibleWarningColor(), IsDarkTheme ? Color.FromArgb(36, 250, 204, 21) : Color.FromArgb(26, 154, 93, 0)),
-            "fail" or "bad" or "unavailable" or "missing" =>
-                (AccessibleDangerColor(), IsDarkTheme ? Color.FromArgb(36, 255, 153, 164) : Color.FromArgb(24, 196, 43, 28)),
+                (AccessibleWarningColor(), IsDarkTheme ? Color.FromArgb(36, 250, 204, 21) : Color.FromArgb(32, 234, 179, 8)),
+            "bad" =>
+                (AccessibleDegradedColor(), IsDarkTheme ? Color.FromArgb(38, 251, 146, 60) : Color.FromArgb(30, 249, 115, 22)),
+            "fail" or "unavailable" or "missing" =>
+                (AccessibleDangerColor(), IsDarkTheme ? Color.FromArgb(38, 244, 63, 94) : Color.FromArgb(26, 225, 29, 72)),
             "accent" =>
                 (AccessibleAccentColor(), IsDarkTheme ? Color.FromArgb(36, 96, 205, 255) : Color.FromArgb(24, 15, 108, 189)),
             "teal" =>

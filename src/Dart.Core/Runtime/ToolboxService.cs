@@ -12,14 +12,17 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dart.Core.Converter;
 using Dart.Core.Models;
-using Dart.Core.Parsers;
 using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 
 namespace Dart.Core.Runtime;
 
-public sealed partial class ToolboxService
+public sealed partial class ToolboxService(
+    AppStore store,
+    CoreManager core,
+    ClashApiClient api,
+    Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> buildCurrentConfig)
 {
     private static readonly HttpClient DirectProbeClient = new(new SocketsHttpHandler
     {
@@ -31,11 +34,6 @@ public sealed partial class ToolboxService
         Timeout = TimeSpan.FromSeconds(8)
     };
 
-    private readonly AppStore _store;
-    private readonly CoreManager _core;
-    private readonly ClashApiClient _api;
-    private readonly Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> _buildCurrentConfig;
-
     [GeneratedRegex(@"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", RegexOptions.IgnoreCase)]
     private static partial Regex UuidRegex();
 
@@ -45,17 +43,20 @@ public sealed partial class ToolboxService
     [GeneratedRegex(@"(?:https?|socks5?|ss|trojan|vmess|vless|hysteria2?|hy2|tuic|anytls)://[^\s""'<>]+", RegexOptions.IgnoreCase)]
     private static partial Regex UrlRedactRegex();
 
-    public ToolboxService(
-        AppStore store,
-        CoreManager core,
-        ClashApiClient api,
-        Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> buildCurrentConfig)
+    private static HttpClient RentProbeClient(int proxyPort, int timeoutSeconds, out HttpClient? owned)
     {
-        _store = store;
-        _core = core;
-        _api = api;
-        _buildCurrentConfig = buildCurrentConfig;
+        if (proxyPort <= 0) { owned = null; return DirectProbeClient; }
+        var handler = new SocketsHttpHandler
+        {
+            UseProxy = true,
+            Proxy = new WebProxy($"http://127.0.0.1:{proxyPort}"),
+            ConnectTimeout = TimeSpan.FromSeconds(5)
+        };
+        return owned = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(timeoutSeconds) };
     }
+
+    private static NetworkDiagCheck Check(string id, string status, string detail, long durationMs = 0) =>
+        new() { Id = id, Status = status, Detail = detail, DurationMs = durationMs };
 
     // --- Tool 1: Route Inspector ---
 
@@ -76,16 +77,13 @@ public sealed partial class ToolboxService
                 using var dnsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 dnsCts.CancelAfter(5000);
                 var resolved = await Dns.GetHostAddressesAsync(host, dnsCts.Token).ConfigureAwait(false);
-                addresses = resolved.Select(a => a.ToString()).Distinct(StringComparer.Ordinal).ToList();
+                addresses = resolved.Select(static a => a.ToString()).Distinct(StringComparer.Ordinal).ToList();
             }
-            catch (Exception ex)
-            {
-                dnsError = ex.Message;
-            }
+            catch (Exception ex) { dnsError = ex.Message; }
         }
 
-        var settings = _store.GetSettings();
-        var live = _core.IsRunning;
+        var settings = store.GetSettings();
+        var live = core.IsRunning;
         var mode = settings.ClashMode;
         List<(string Type, string Payload, string Target)> rules;
 
@@ -93,15 +91,15 @@ public sealed partial class ToolboxService
         {
             try
             {
-                var cfg = await _api.GetConfigsAsync(4000, ct).ConfigureAwait(false);
+                var cfg = await api.GetConfigsAsync(4000, ct).ConfigureAwait(false);
                 if (!string.IsNullOrEmpty(cfg?.Mode)) mode = cfg.Mode.ToLowerInvariant();
             }
             catch { }
 
-            var liveRules = await _api.GetLiveRulesAsync(ct).ConfigureAwait(false);
+            var liveRules = await api.GetLiveRulesAsync(ct).ConfigureAwait(false);
             if (liveRules.Count > 0)
             {
-                rules = liveRules.Select(r => (r.Type.ToUpperInvariant(), r.Payload, r.Proxy)).ToList();
+                rules = liveRules.Select(static r => (r.Type.ToUpperInvariant(), r.Payload, r.Proxy)).ToList();
             }
             else
             {
@@ -115,49 +113,44 @@ public sealed partial class ToolboxService
         }
 
         var unresolved = new List<string>();
-        (string Type, string Payload, string Target) matched = ("MATCH", "", AppConstants.ProxyGroup);
+        (string Type, string Payload, string Target) matched = mode switch
+        {
+            "direct" => ("MODE", "direct", "DIRECT"),
+            "global" => ("MODE", "global", AppConstants.ProxyGroup),
+            "block" => ("MODE", "block", "REJECT"),
+            _ => ("MATCH", "", AppConstants.ProxyGroup)
+        };
 
-        if (mode == "direct") matched = ("MODE", "direct", "DIRECT");
-        else if (mode == "global") matched = ("MODE", "global", AppConstants.ProxyGroup);
-        else if (mode == "block") matched = ("MODE", "block", "REJECT");
-        else
+        if (mode is not ("direct" or "global" or "block"))
         {
             foreach (var r in rules)
             {
                 var eval = EvaluateSingleRule(r.Type, r.Payload, host, port, addresses);
-                if (eval == true)
-                {
-                    matched = r;
-                    break;
-                }
-                if (eval == null && unresolved.Count < 8)
-                    unresolved.Add($"{r.Type},{r.Payload}");
+                if (eval == true) { matched = r; break; }
+                if (eval == null && unresolved.Count < 8) unresolved.Add($"{r.Type},{r.Payload}");
             }
         }
 
         var chain = new List<string> { matched.Target };
-        if (_core.IsRunning)
+        if (core.IsRunning)
         {
-            var allProxies = await _api.GetAllProxyStatesAsync(ct).ConfigureAwait(false);
+            var allProxies = await api.GetAllProxyStatesAsync(ct).ConfigureAwait(false);
             var cur = matched.Target;
-            for (var hop = 0; hop < 8; hop++)
+            for (var hop = 0; hop < 8 && cur is not ("DIRECT" or "REJECT"); hop++)
             {
-                if (cur is "DIRECT" or "REJECT") break;
                 ClashProxyState? grp = null;
                 if (allProxies != null) allProxies.TryGetValue(cur, out grp);
-                else grp = await _api.GetProxyGroupAsync(cur, ct).ConfigureAwait(false);
+                else grp = await api.GetProxyGroupAsync(cur, ct).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(grp?.Now) || grp.Now == cur) break;
-                chain.Add(grp.Now);
-                cur = grp.Now;
+                chain.Add(cur = grp.Now);
             }
         }
 
         var finalOutbound = chain[^1];
         var dnsSkipped = ipVer.HasValue;
-        var dnsResolver = dnsSkipped ? "" : (finalOutbound == "DIRECT"
+        var dnsResolver = dnsSkipped ? "" : finalOutbound == "DIRECT"
             ? (settings.EnableTun || settings.EnableDnsOverride ? settings.DnsLocal : $"system, {settings.DnsLocal}")
-            : settings.DnsRemote);
-        var dnsDetour = dnsSkipped ? "" : (finalOutbound != "DIRECT" ? AppConstants.ProxyGroup : "DIRECT");
+            : settings.DnsRemote;
 
         return new RouteInspectResult
         {
@@ -172,7 +165,7 @@ public sealed partial class ToolboxService
             Chain = chain,
             FinalOutbound = finalOutbound,
             DnsResolver = dnsResolver,
-            DnsDetour = dnsDetour,
+            DnsDetour = dnsSkipped ? "" : finalOutbound != "DIRECT" ? AppConstants.ProxyGroup : "DIRECT",
             DnsSkipped = dnsSkipped,
             Confidence = unresolved.Count == 0 && dnsError == null ? "exact" : "estimated"
         };
@@ -180,44 +173,29 @@ public sealed partial class ToolboxService
 
     private async Task<List<(string Type, string Payload, string Target)>> BuildGeneratedRuleTuplesAsync()
     {
-        var (_, built) = await _buildCurrentConfig().ConfigureAwait(false);
+        var (_, built) = await buildCurrentConfig().ConfigureAwait(false);
         var tuples = new List<(string, string, string)>(built.Rules.Count);
         foreach (var line in built.Rules)
-        {
-            if (!CoreConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var target, out _))
-                continue;
-            tuples.Add(type == "MATCH" ? ("MATCH", "", target) : (type, payload, target));
-        }
+            if (CoreConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var target, out _))
+                tuples.Add(type == "MATCH" ? ("MATCH", "", target) : (type, payload, target));
         return tuples;
     }
 
     private static bool? EvaluateSingleRule(string rawType, string payload, string host, int? port, List<string> addresses)
     {
-        var type = rawType.Replace("-", "", StringComparison.Ordinal).ToUpperInvariant();
-        switch (type)
+        switch (rawType.Replace("-", "", StringComparison.Ordinal).ToUpperInvariant())
         {
-            case "MATCH" or "FINAL":
-                return true;
-            case "DOMAIN":
-                return string.Equals(host, payload, StringComparison.OrdinalIgnoreCase);
+            case "MATCH" or "FINAL": return true;
+            case "DOMAIN": return string.Equals(host, payload, StringComparison.OrdinalIgnoreCase);
             case "DOMAINSUFFIX":
                 var sfx = payload.TrimStart('.', '+');
-                return string.Equals(host, sfx, StringComparison.OrdinalIgnoreCase) ||
-                       host.EndsWith("." + sfx, StringComparison.OrdinalIgnoreCase);
-            case "DOMAINKEYWORD":
-                return host.Contains(payload, StringComparison.OrdinalIgnoreCase);
-            case "DSTPORT":
-                return port.HasValue && MatchesPortSpec(payload, port.Value);
+                return string.Equals(host, sfx, StringComparison.OrdinalIgnoreCase) || host.EndsWith("." + sfx, StringComparison.OrdinalIgnoreCase);
+            case "DOMAINKEYWORD": return host.Contains(payload, StringComparison.OrdinalIgnoreCase);
+            case "DSTPORT": return port.HasValue && MatchesPortSpec(payload, port.Value);
             case "IPCIDR" or "IPCIDR6":
                 if (addresses.Count == 0) return null;
-                var cleanCidr = payload.Split(',')[0].Trim();
-                if (!TryParseMaskedNetwork(cleanCidr, out var net)) return false;
-                foreach (var addrStr in addresses)
-                {
-                    if (IPAddress.TryParse(addrStr, out var ip) && net.Contains(ip))
-                        return true;
-                }
-                return false;
+                if (!TryParseMaskedNetwork(payload.Split(',')[0].Trim(), out var net)) return false;
+                return addresses.Any(a => IPAddress.TryParse(a, out var ip) && net.Contains(ip));
             case "GEOIP" or "GEOSITE" or "RULESET" or "DOMAINREGEX" or "DOMAINWILDCARD" or "LOGICAL" or "AND" or "OR" or "NOT":
                 return null;
             default:
@@ -227,8 +205,7 @@ public sealed partial class ToolboxService
 
     internal static bool MatchesPortSpec(string payload, int port)
     {
-        if (string.IsNullOrWhiteSpace(payload) || port is < 1 or > 65535)
-            return false;
+        if (string.IsNullOrWhiteSpace(payload) || port is < 1 or > 65535) return false;
         foreach (var part in payload.Split(['/', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var dash = part.IndexOf('-');
@@ -237,9 +214,7 @@ public sealed partial class ToolboxService
                 if (int.TryParse(part[..dash], NumberStyles.None, CultureInfo.InvariantCulture, out var start) &&
                     int.TryParse(part[(dash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var end) &&
                     start <= end && port >= start && port <= end)
-                {
                     return true;
-                }
             }
             else if (int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out var exact) && exact == port)
             {
@@ -251,27 +226,22 @@ public sealed partial class ToolboxService
 
     private static bool TryParseMaskedNetwork(string raw, out IPNetwork network)
     {
-        if (IPNetwork.TryParse(raw, out network))
-            return true;
+        if (IPNetwork.TryParse(raw, out network)) return true;
         network = default;
         var slash = raw.IndexOf('/');
-        if (slash <= 0 || slash >= raw.Length - 1) return false;
-        if (!IPAddress.TryParse(raw[..slash], out var ip)) return false;
-        if (!int.TryParse(raw[(slash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var prefix)) return false;
+        if (slash <= 0 || slash >= raw.Length - 1 ||
+            !IPAddress.TryParse(raw[..slash], out var ip) ||
+            !int.TryParse(raw[(slash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var prefix))
+            return false;
+
         var bytes = ip.GetAddressBytes();
-        var maxBits = bytes.Length * 8;
-        if (prefix < 0 || prefix > maxBits) return false;
+        if (prefix < 0 || prefix > bytes.Length * 8) return false;
         var fullBytes = prefix / 8;
         var remBits = prefix % 8;
         if (fullBytes < bytes.Length)
         {
-            if (remBits > 0)
-            {
-                bytes[fullBytes] &= (byte)(0xFF << (8 - remBits));
-                fullBytes++;
-            }
-            for (var i = fullBytes; i < bytes.Length; i++)
-                bytes[i] = 0;
+            if (remBits > 0) bytes[fullBytes++] &= (byte)(0xFF << (8 - remBits));
+            Array.Clear(bytes, fullBytes, bytes.Length - fullBytes);
         }
         network = new IPNetwork(new IPAddress(bytes), prefix);
         return true;
@@ -279,17 +249,15 @@ public sealed partial class ToolboxService
 
     private static (string Host, int? Port, int? IpVersion) NormalizeTarget(string raw)
     {
-        if (string.IsNullOrWhiteSpace(raw))
-            throw new ArgumentException("Please enter a domain, IP address, or URL.");
+        if (string.IsNullOrWhiteSpace(raw)) throw new ArgumentException("Please enter a domain, IP address, or URL.");
         var s = raw.Trim();
+        static int? ParseIpVer(string h) => IPAddress.TryParse(h, out var ip) ? (ip.AddressFamily == AddressFamily.InterNetworkV6 ? 6 : 4) : null;
 
         if (s.Contains("://", StringComparison.Ordinal))
         {
-            if (!Uri.TryCreate(s, UriKind.Absolute, out var uri))
-                throw new ArgumentException("Invalid URL.");
+            if (!Uri.TryCreate(s, UriKind.Absolute, out var uri)) throw new ArgumentException("Invalid URL.");
             var cleanHost = uri.Host.Trim('[', ']');
-            var ipV = IPAddress.TryParse(cleanHost, out var uIp) ? (uIp.AddressFamily == AddressFamily.InterNetworkV6 ? 6 : 4) : (int?)null;
-            return (cleanHost, uri.Port > 0 ? uri.Port : null, ipV);
+            return (cleanHost, uri.Port > 0 ? uri.Port : null, ParseIpVer(cleanHost));
         }
 
         if (IPAddress.TryParse(s, out var directIp))
@@ -299,10 +267,8 @@ public sealed partial class ToolboxService
         if (colon > 0 && int.TryParse(s[(colon + 1)..], out var parsedPort) && parsedPort is >= 1 and <= 65535)
         {
             var h = s[..colon].Trim('[', ']');
-            var ipV = IPAddress.TryParse(h, out var pIp) ? (pIp.AddressFamily == AddressFamily.InterNetworkV6 ? 6 : 4) : (int?)null;
-            return (h, parsedPort, ipV);
+            return (h, parsedPort, ParseIpVer(h));
         }
-
         return (s, null, null);
     }
 
@@ -311,9 +277,9 @@ public sealed partial class ToolboxService
     public async Task<List<PortInspectItem>> InspectPortsAsync(string rawPorts, CancellationToken ct = default)
     {
         var ports = ParsePortList(rawPorts);
-        var settings = _store.GetSettings();
-        var running = _core.IsRunning;
-        var corePid = _core.ProcessId;
+        var settings = store.GetSettings();
+        var running = core.IsRunning;
+        var corePid = core.ProcessId;
         var listeners = Win32Native.QueryTcpListenersByPort();
 
         var tasks = ports.Select(async port =>
@@ -323,29 +289,19 @@ public sealed partial class ToolboxService
             var listening = hasListener && await CoreManager.IsPortOpenAsync(port, 500).ConfigureAwait(false);
             sw.Stop();
 
-            var role = port == settings.MixedPort ? "mixed"
-                : port == settings.ClashApiPort ? "clash-api"
-                : "custom";
+            var role = port == settings.MixedPort ? "mixed" : port == settings.ClashApiPort ? "clash-api" : "custom";
             var expected = running && role != "custom";
-
-            int? ownerPid = null;
+            int? ownerPid = hasListener ? pid : null;
             string? ownerName = null;
             if (hasListener)
             {
-                ownerPid = pid;
-                try
-                {
-                    using var p = Process.GetProcessById(pid);
-                    ownerName = p.ProcessName;
-                }
+                try { using var p = Process.GetProcessById(pid); ownerName = p.ProcessName; }
                 catch { ownerName = $"PID {pid}"; }
             }
 
             var ours = ownerPid.HasValue && corePid.HasValue && ownerPid.Value == corePid.Value;
             var conflict = listening && !ours && (expected || role != "custom");
-            var status = conflict || (expected && !listening) ? "fail"
-                : (listening && !expected) ? "warn"
-                : "pass";
+            var status = conflict || (expected && !listening) ? "fail" : listening && !expected ? "warn" : "pass";
 
             return new PortInspectItem
             {
@@ -359,7 +315,7 @@ public sealed partial class ToolboxService
             };
         });
 
-        return (await Task.WhenAll(tasks).ConfigureAwait(false)).ToList();
+        return [.. await Task.WhenAll(tasks).ConfigureAwait(false)];
     }
 
     private static List<int> ParsePortList(string raw)
@@ -369,11 +325,9 @@ public sealed partial class ToolboxService
         {
             if (!int.TryParse(tok, NumberStyles.None, CultureInfo.InvariantCulture, out var port) || port is < 1 or > 65535)
                 throw new ArgumentException($"Invalid port number: {tok}");
-            if (!list.Contains(port))
-                list.Add(port);
+            if (!list.Contains(port)) list.Add(port);
         }
-        if (list.Count is < 1 or > 20)
-            throw new ArgumentException("Specify between 1 and 20 ports.");
+        if (list.Count is < 1 or > 20) throw new ArgumentException("Specify between 1 and 20 ports.");
         return list;
     }
 
@@ -382,27 +336,19 @@ public sealed partial class ToolboxService
     public async Task<DnsCompareResult> CompareDnsAsync(string rawHost, CancellationToken ct = default)
     {
         var (host, _, ipVer) = NormalizeTarget(rawHost);
-        if (ipVer.HasValue)
-            throw new ArgumentException("Enter a domain name rather than an IP literal.");
+        if (ipVer.HasValue) throw new ArgumentException("Enter a domain name rather than an IP literal.");
 
-        var settings = _store.GetSettings();
-        var proxyPort = _core.IsRunning ? settings.MixedPort : 0;
+        var settings = store.GetSettings();
+        var proxyPort = core.IsRunning ? settings.MixedPort : 0;
 
         var sysTask = ProbeSystemDnsAsync(host, ct);
         var localTask = ProbeWireDnsAsync("local", settings.DnsLocal, host, proxyPort: 0, ct);
         var remoteTask = ProbeWireDnsAsync("remote", settings.DnsRemote, host, proxyPort, ct);
-
         await Task.WhenAll(sysTask, localTask, remoteTask).ConfigureAwait(false);
-        var results = new List<DnsProbeItem> { sysTask.Result, localTask.Result, remoteTask.Result };
 
+        List<DnsProbeItem> results = [sysTask.Result, localTask.Result, remoteTask.Result];
         var (status, code, _) = AssessDnsAnomalies(results);
-        return new DnsCompareResult
-        {
-            Host = host,
-            Results = results,
-            AssessmentStatus = status,
-            AssessmentResult = code
-        };
+        return new DnsCompareResult { Host = host, Results = results, AssessmentStatus = status, AssessmentResult = code };
     }
 
     private static async Task<DnsProbeItem> ProbeSystemDnsAsync(string host, CancellationToken ct)
@@ -413,38 +359,23 @@ public sealed partial class ToolboxService
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(6000);
             var addrs = await Dns.GetHostAddressesAsync(host, cts.Token).ConfigureAwait(false);
-            sw.Stop();
             return new DnsProbeItem
             {
                 Id = "system",
                 Address = "System DNS",
                 Via = "system",
                 Status = "pass",
-                Answers = addrs.Select(a => a.ToString()).Distinct(StringComparer.Ordinal).ToList(),
+                Answers = addrs.Select(static a => a.ToString()).Distinct(StringComparer.Ordinal).ToList(),
                 DurationMs = sw.ElapsedMilliseconds
             };
         }
         catch (Exception ex)
         {
-            sw.Stop();
-            return new DnsProbeItem
-            {
-                Id = "system",
-                Address = "System DNS",
-                Via = "system",
-                Status = "fail",
-                DurationMs = sw.ElapsedMilliseconds,
-                Error = ex.Message
-            };
+            return new DnsProbeItem { Id = "system", Address = "System DNS", Via = "system", Status = "fail", DurationMs = sw.ElapsedMilliseconds, Error = ex.Message };
         }
     }
 
-    private static async Task<DnsProbeItem> ProbeWireDnsAsync(
-        string id,
-        string serverSpec,
-        string domain,
-        int proxyPort,
-        CancellationToken ct)
+    private static async Task<DnsProbeItem> ProbeWireDnsAsync(string id, string serverSpec, string domain, int proxyPort, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
         var via = proxyPort > 0 ? "proxy" : "direct";
@@ -453,23 +384,18 @@ public sealed partial class ToolboxService
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(7000);
 
-            var qA = BuildDnsWireQuery(domain, qtype: 1);
-            var qAAAA = BuildDnsWireQuery(domain, qtype: 28);
-
-            var t1 = SendDnsWireSafeAsync(serverSpec, qA, proxyPort, cts.Token);
-            var t2 = SendDnsWireSafeAsync(serverSpec, qAAAA, proxyPort, cts.Token);
+            var t1 = SendDnsWireSafeAsync(serverSpec, BuildDnsWireQuery(domain, 1), proxyPort, cts.Token);
+            var t2 = SendDnsWireSafeAsync(serverSpec, BuildDnsWireQuery(domain, 28), proxyPort, cts.Token);
             await Task.WhenAll(t1, t2).ConfigureAwait(false);
 
             var (resA, errA) = t1.Result;
             var (resAAAA, errAAAA) = t2.Result;
-            if (resA == null && resAAAA == null)
-                throw errA ?? errAAAA ?? new IOException("DNS query failed.");
+            if (resA == null && resAAAA == null) throw errA ?? errAAAA ?? new IOException("DNS query failed.");
 
             var answers = (resA != null ? ParseDnsWireAnswers(resA) : Enumerable.Empty<string>())
                 .Concat(resAAAA != null ? ParseDnsWireAnswers(resAAAA) : Enumerable.Empty<string>())
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
-            sw.Stop();
 
             return new DnsProbeItem
             {
@@ -484,39 +410,22 @@ public sealed partial class ToolboxService
         }
         catch (Exception ex)
         {
-            sw.Stop();
-            return new DnsProbeItem
-            {
-                Id = id,
-                Address = serverSpec,
-                Via = via,
-                Status = "fail",
-                DurationMs = sw.ElapsedMilliseconds,
-                Error = ex.Message
-            };
+            return new DnsProbeItem { Id = id, Address = serverSpec, Via = via, Status = "fail", DurationMs = sw.ElapsedMilliseconds, Error = ex.Message };
         }
     }
 
     private static async Task<(byte[]? Data, Exception? Error)> SendDnsWireSafeAsync(string serverSpec, byte[] wireQuery, int proxyPort, CancellationToken ct)
     {
-        try
-        {
-            return (await SendDnsWireAsync(serverSpec, wireQuery, proxyPort, ct).ConfigureAwait(false), null);
-        }
-        catch (Exception ex)
-        {
-            return (null, ex);
-        }
+        try { return (await SendDnsWireAsync(serverSpec, wireQuery, proxyPort, ct).ConfigureAwait(false), null); }
+        catch (Exception ex) { return (null, ex); }
     }
 
     internal static async Task<byte[]> SendDnsWireAsync(string serverSpec, byte[] wireQuery, int proxyPort, CancellationToken ct)
     {
         var spec = serverSpec.Trim();
         var hashIdx = spec.IndexOf('#');
-        if (hashIdx >= 0)
-            spec = spec[..hashIdx].Trim();
-        if (string.IsNullOrWhiteSpace(spec))
-            throw new ArgumentException("DNS server specification is empty.");
+        if (hashIdx >= 0) spec = spec[..hashIdx].Trim();
+        if (string.IsNullOrWhiteSpace(spec)) throw new ArgumentException("DNS server specification is empty.");
 
         if (spec.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
             spec.StartsWith("h3://", StringComparison.OrdinalIgnoreCase) ||
@@ -526,23 +435,7 @@ public sealed partial class ToolboxService
             var b64Url = Convert.ToBase64String(wireQuery).TrimEnd('=').Replace('+', '-').Replace('/', '_');
             var sep = httpsUrl.Contains('?') ? '&' : '?';
 
-            HttpClient client;
-            HttpClient? owned = null;
-            if (proxyPort > 0)
-            {
-                var handler = new SocketsHttpHandler
-                {
-                    UseProxy = true,
-                    Proxy = new WebProxy($"http://127.0.0.1:{proxyPort}"),
-                    ConnectTimeout = TimeSpan.FromSeconds(5)
-                };
-                owned = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(7) };
-                client = owned;
-            }
-            else
-            {
-                client = DirectProbeClient;
-            }
+            var client = RentProbeClient(proxyPort, 7, out var owned);
             try
             {
                 using var req = new HttpRequestMessage(HttpMethod.Get, $"{httpsUrl}{sep}dns={b64Url}");
@@ -551,16 +444,13 @@ public sealed partial class ToolboxService
                 resp.EnsureSuccessStatusCode();
                 return await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
             }
-            finally
-            {
-                owned?.Dispose();
-            }
+            finally { owned?.Dispose(); }
         }
 
         string host;
         int port;
         var useTls = false;
-        var useUdp = true;
+        bool useUdp;
 
         if (spec.Contains("://", StringComparison.Ordinal))
         {
@@ -570,7 +460,7 @@ public sealed partial class ToolboxService
             host = u.Host.Trim('[', ']');
             useTls = u.Scheme.Equals("tls", StringComparison.OrdinalIgnoreCase);
             useUdp = u.Scheme.Equals("udp", StringComparison.OrdinalIgnoreCase) && proxyPort <= 0;
-            port = u.Port > 0 ? u.Port : (useTls ? 853 : 53);
+            port = u.Port > 0 ? u.Port : useTls ? 853 : 53;
         }
         else
         {
@@ -584,9 +474,8 @@ public sealed partial class ToolboxService
             using var udp = new UdpClient(family);
             await udp.SendAsync(wireQuery, host, port, ct).ConfigureAwait(false);
             var res = await udp.ReceiveAsync(ct).ConfigureAwait(false);
-            // If DNS response is truncated (TC=1), transparently retry over TCP per RFC 1035
-            if (res.Buffer.Length < 12 || (res.Buffer[2] & 0x02) == 0)
-                return res.Buffer;
+            // Retry over TCP if DNS response is truncated (TC=1) per RFC 1035.
+            if (res.Buffer.Length < 12 || (res.Buffer[2] & 0x02) == 0) return res.Buffer;
         }
 
         using var tcp = new TcpClient();
@@ -598,8 +487,7 @@ public sealed partial class ToolboxService
             var connectReq = Encoding.ASCII.GetBytes($"CONNECT {connectHost}:{port} HTTP/1.1\r\nHost: {connectHost}:{port}\r\n\r\n");
             await ns.WriteAsync(connectReq, ct).ConfigureAwait(false);
             var statusLine = await ReadHttpConnectResponseHeadersAsync(ns, ct).ConfigureAwait(false);
-            if (!IsHttp200StatusLine(statusLine))
-                throw new IOException($"Proxy CONNECT failed: {statusLine}");
+            if (!IsHttp200StatusLine(statusLine)) throw new IOException($"Proxy CONNECT failed: {statusLine}");
         }
         else
         {
@@ -610,15 +498,8 @@ public sealed partial class ToolboxService
         if (useTls)
         {
             var ssl = new SslStream(transport, leaveInnerStreamOpen: false);
-            try
-            {
-                await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, ct).ConfigureAwait(false);
-            }
-            catch
-            {
-                await ssl.DisposeAsync().ConfigureAwait(false);
-                throw;
-            }
+            try { await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, ct).ConfigureAwait(false); }
+            catch { await ssl.DisposeAsync().ConfigureAwait(false); throw; }
             transport = ssl;
         }
 
@@ -631,8 +512,7 @@ public sealed partial class ToolboxService
 
             var lenBuf = new byte[2];
             await transport.ReadExactlyAsync(lenBuf, ct).ConfigureAwait(false);
-            var respLen = BinaryPrimitives.ReadUInt16BigEndian(lenBuf);
-            var respBuf = new byte[respLen];
+            var respBuf = new byte[BinaryPrimitives.ReadUInt16BigEndian(lenBuf)];
             await transport.ReadExactlyAsync(respBuf, ct).ConfigureAwait(false);
             return respBuf;
         }
@@ -651,8 +531,7 @@ public sealed partial class ToolboxService
         foreach (var label in asciiDomain.Split('.'))
         {
             var bytes = Encoding.ASCII.GetBytes(label);
-            if (bytes.Length is 0 or > 63)
-                throw new ArgumentException($"Invalid DNS label in domain: {domain}");
+            if (bytes.Length is 0 or > 63) throw new ArgumentException($"Invalid DNS label in domain: {domain}");
             ms.WriteByte((byte)bytes.Length);
             ms.Write(bytes);
         }
@@ -687,11 +566,8 @@ public sealed partial class ToolboxService
             offset += 10;
             if (offset + rdLen > msg.Length) break;
 
-            if (rtype == 1 && rdLen == 4)
-                list.Add(new IPAddress(msg.Slice(offset, 4)).ToString());
-            else if (rtype == 28 && rdLen == 16)
-                list.Add(new IPAddress(msg.Slice(offset, 16)).ToString());
-
+            if ((rtype == 1 && rdLen == 4) || (rtype == 28 && rdLen == 16))
+                list.Add(new IPAddress(msg.Slice(offset, rdLen)).ToString());
             offset += rdLen;
         }
         return list;
@@ -721,14 +597,11 @@ public sealed partial class ToolboxService
         var one = new byte[1];
         while (headerBytes.Count < 16_384)
         {
-            var read = await stream.ReadAsync(one, ct).ConfigureAwait(false);
-            if (read == 0)
+            if (await stream.ReadAsync(one, ct).ConfigureAwait(false) == 0)
                 throw new IOException("Proxy closed connection before completing CONNECT response.");
             headerBytes.Add(one[0]);
             var n = headerBytes.Count;
-            if (n >= 4 &&
-                headerBytes[n - 4] == '\r' && headerBytes[n - 3] == '\n' &&
-                headerBytes[n - 2] == '\r' && headerBytes[n - 1] == '\n')
+            if (n >= 4 && headerBytes[n - 4] == '\r' && headerBytes[n - 3] == '\n' && headerBytes[n - 2] == '\r' && headerBytes[n - 1] == '\n')
             {
                 var text = Encoding.ASCII.GetString(CollectionsMarshal.AsSpan(headerBytes));
                 var crlf = text.IndexOf("\r\n", StringComparison.Ordinal);
@@ -740,56 +613,39 @@ public sealed partial class ToolboxService
 
     internal static bool IsHttp200StatusLine(string statusLine)
     {
-        if (string.IsNullOrWhiteSpace(statusLine) || !statusLine.StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase))
-            return false;
+        if (string.IsNullOrWhiteSpace(statusLine) || !statusLine.StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase)) return false;
         var sp = statusLine.IndexOf(' ');
         if (sp < 0) return false;
         var rest = statusLine[(sp + 1)..].TrimStart();
-        if (rest.Length < 3 || !rest.StartsWith("200", StringComparison.Ordinal))
-            return false;
-        return rest.Length == 3 || rest[3] == ' ' || rest[3] == '\t';
+        return rest.Length >= 3 && rest.StartsWith("200", StringComparison.Ordinal) &&
+            (rest.Length == 3 || rest[3] == ' ' || rest[3] == '\t');
     }
 
     internal static (string Status, string Code, List<string> Values) AssessDnsAnomalies(List<DnsProbeItem> items)
     {
         var suspicious = new List<string>();
-        foreach (var item in items.Where(x => x.Status == "pass"))
+        foreach (var item in items.Where(static x => x.Status == "pass"))
         {
-            if (IsExpectedTunFakeIpItem(item))
-                continue;
+            if (IsExpectedTunFakeIpItem(item)) continue;
             foreach (var ans in item.Answers)
-            {
                 if (IPAddress.TryParse(ans, out var ip) && IsPrivateOrReservedIp(ip))
                     suspicious.Add($"{item.Id}:{ans}");
-            }
         }
-        if (suspicious.Count > 0)
-            return ("warn", "suspicious-private", suspicious);
+        if (suspicious.Count > 0) return ("warn", "suspicious-private", suspicious);
 
-        var passed = items
-            .Where(x => x.Status == "pass" && x.Answers.Count > 0 && !IsExpectedTunFakeIpItem(x))
-            .ToList();
-        if (passed.Count < 2)
-            return ("skip", "inconclusive", []);
+        var passed = items.Where(static x => x.Status == "pass" && x.Answers.Count > 0 && !IsExpectedTunFakeIpItem(x)).ToList();
+        if (passed.Count < 2) return ("skip", "inconclusive", []);
 
-        var remote = passed.FirstOrDefault(x => x.Id == "remote") ?? passed[^1];
+        var remote = passed.FirstOrDefault(static x => x.Id == "remote") ?? passed[^1];
         var remoteSet = remote.Answers.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var divergent = new List<string>();
-        foreach (var other in passed.Where(x => x.Id != remote.Id))
-        {
-            if (!other.Answers.Any(remoteSet.Contains))
-                divergent.Add(other.Id);
-        }
-
-        return divergent.Count > 0
-            ? ("warn", "divergent", divergent)
-            : ("pass", "no-anomaly", []);
+        var divergent = passed.Where(x => x.Id != remote.Id && !x.Answers.Any(remoteSet.Contains)).Select(static x => x.Id).ToList();
+        return divergent.Count > 0 ? ("warn", "divergent", divergent) : ("pass", "no-anomaly", []);
     }
 
     private static bool IsExpectedTunFakeIpItem(DnsProbeItem item) =>
         string.Equals(item.Id, "system", StringComparison.OrdinalIgnoreCase) &&
         item.Answers.Count > 0 &&
-        item.Answers.All(ans => IPAddress.TryParse(ans, out var ip) && IsTunFakeIp(ip));
+        item.Answers.All(static ans => IPAddress.TryParse(ans, out var ip) && IsTunFakeIp(ip));
 
     internal static bool IsTunFakeIp(IPAddress ip)
     {
@@ -800,69 +656,53 @@ public sealed partial class ToolboxService
 
     private static bool IsPrivateOrReservedIp(IPAddress ip)
     {
-        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.IsIPv6LinkLocal)
-            return true;
+        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.IsIPv6LinkLocal) return true;
+        var b = ip.GetAddressBytes();
         if (ip.AddressFamily == AddressFamily.InterNetwork)
-        {
-            var b = ip.GetAddressBytes();
-            return b[0] is 0 or 10 or 127 ||
-                   (b[0] == 172 && b[1] is >= 16 and <= 31) ||
-                   (b[0] == 192 && b[1] == 168) ||
-                   (b[0] == 169 && b[1] == 254) ||
-                   b[0] >= 224;
-        }
-        var b6 = ip.GetAddressBytes();
-        return (b6[0] & 0xFE) == 0xFC;
+            return b[0] is 0 or 10 or 127 || (b[0] == 172 && b[1] is >= 16 and <= 31) ||
+                (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || b[0] >= 224;
+        return (b[0] & 0xFE) == 0xFC;
     }
 
     // --- Tool 4: One-Click Network Diagnostics ---
 
     public async Task<NetworkDiagResult> RunNetworkDiagnosticsAsync(bool systemProxyEnabled, CancellationToken ct = default)
     {
-        var settings = _store.GetSettings();
+        var settings = store.GetSettings();
         var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
         var coreDisplay = AppConstants.CoreDisplayName(activeCore);
         var isFletch = activeCore == AppConstants.CoreTypeFletch;
-        var bin = _core.ResolveBinaryPath();
-        var running = _core.IsRunning;
+        var bin = core.ResolveBinaryPath();
+        var running = core.IsRunning;
 
-        // Run all independent network/port/API probes concurrently while keeping deterministic result order.
         static async Task<(bool Open, long Ms)> ProbePortAsync(int port)
         {
             var sw = Stopwatch.StartNew();
-            var open = await CoreManager.IsPortOpenAsync(port, 800).ConfigureAwait(false);
-            return (open, sw.ElapsedMilliseconds);
+            return (await CoreManager.IsPortOpenAsync(port, 800).ConfigureAwait(false), sw.ElapsedMilliseconds);
+        }
+
+        async Task<(NetworkDiagCheck Check, FletchInfoResponse? Info)> ProbeApiAsync()
+        {
+            if (!running) return (Check("clashApi", "skip", $"{coreDisplay} stopped"), null);
+            var sw = Stopwatch.StartNew();
+            FletchInfoResponse? fInfo = null;
+            try
+            {
+                var ver = await api.GetVersionAsync(ct).ConfigureAwait(false);
+                if (isFletch) try { fInfo = await api.GetFletchInfoAsync(ct).ConfigureAwait(false); } catch { }
+                var detail = fInfo != null ? $"Fletch v{fInfo.Version ?? ver?.Version ?? "0.1.0"}"
+                    : ver?.Version != null ? $"{coreDisplay} v{ver.Version}" : $"{coreDisplay} Authenticated";
+                return (Check("clashApi", "pass", detail, sw.ElapsedMilliseconds), fInfo);
+            }
+            catch (Exception ex) { return (Check("clashApi", "fail", ex.Message, sw.ElapsedMilliseconds), fInfo); }
         }
 
         var mixedTask = ProbePortAsync(settings.MixedPort);
         var apiPortTask = ProbePortAsync(settings.ClashApiPort);
+        var apiCheckTask = ProbeApiAsync();
         var dnsTask = ProbeSystemDnsAsync("www.gstatic.com", ct);
         var directIpTask = ProbeEgressIpAsync(proxyPort: 0, ct);
         var proxyIpTask = running ? ProbeEgressIpAsync(settings.MixedPort, ct) : Task.FromResult<(string?, long, string?)>((null, 0L, null));
-
-        Task<(NetworkDiagCheck Check, FletchInfoResponse? Info)> apiCheckTask = running
-            ? Task.Run(async () =>
-            {
-                var sw = Stopwatch.StartNew();
-                FletchInfoResponse? fInfo = null;
-                try
-                {
-                    var ver = await _api.GetVersionAsync(ct).ConfigureAwait(false);
-                    if (isFletch)
-                    {
-                        try { fInfo = await _api.GetFletchInfoAsync(ct).ConfigureAwait(false); } catch { }
-                    }
-                    var apiDetail = fInfo != null
-                        ? $"Fletch v{fInfo.Version ?? ver?.Version ?? "0.1.0"}"
-                        : (ver?.Version != null ? $"{coreDisplay} v{ver.Version}" : $"{coreDisplay} Authenticated");
-                    return (new NetworkDiagCheck { Id = "clashApi", Status = "pass", Detail = apiDetail, DurationMs = sw.ElapsedMilliseconds }, fInfo);
-                }
-                catch (Exception ex)
-                {
-                    return (new NetworkDiagCheck { Id = "clashApi", Status = "fail", Detail = ex.Message, DurationMs = sw.ElapsedMilliseconds }, fInfo);
-                }
-            }, ct)
-            : Task.FromResult<(NetworkDiagCheck, FletchInfoResponse?)>((new NetworkDiagCheck { Id = "clashApi", Status = "skip", Detail = $"{coreDisplay} stopped" }, null));
 
         await Task.WhenAll(mixedTask, apiPortTask, apiCheckTask, dnsTask, directIpTask, proxyIpTask).ConfigureAwait(false);
 
@@ -873,12 +713,14 @@ public sealed partial class ToolboxService
         var (directIp, directMs, directErr) = directIpTask.Result;
         var (proxyIp, proxyMs, proxyErr) = proxyIpTask.Result;
 
+        string PortStatus(bool open) => running ? (open ? "pass" : "fail") : (open ? "warn" : "skip");
+
         var checks = new List<NetworkDiagCheck>(12)
         {
-            new() { Id = "coreInstalled", Status = bin != null ? "pass" : "fail", Detail = bin != null ? $"{coreDisplay} ({bin})" : $"{coreDisplay} binary missing" },
-            new() { Id = "coreRunning", Status = running ? "pass" : "warn", Detail = running ? $"{coreDisplay} PID {_core.ProcessId}" : $"{coreDisplay} stopped" },
-            new() { Id = "mixedPort", Status = running ? (mixedOpen ? "pass" : "fail") : (mixedOpen ? "warn" : "skip"), Detail = $"127.0.0.1:{settings.MixedPort} ({(mixedOpen ? "open" : "closed")})", DurationMs = mixedMs },
-            new() { Id = "apiPort", Status = running ? (apiOpen ? "pass" : "fail") : (apiOpen ? "warn" : "skip"), Detail = $"127.0.0.1:{settings.ClashApiPort} ({(apiOpen ? "open" : "closed")})", DurationMs = apiMs },
+            Check("coreInstalled", bin != null ? "pass" : "fail", bin != null ? $"{coreDisplay} ({bin})" : $"{coreDisplay} binary missing"),
+            Check("coreRunning", running ? "pass" : "warn", running ? $"{coreDisplay} PID {core.ProcessId}" : $"{coreDisplay} stopped"),
+            Check("mixedPort", PortStatus(mixedOpen), $"127.0.0.1:{settings.MixedPort} ({(mixedOpen ? "open" : "closed")})", mixedMs),
+            Check("apiPort", PortStatus(apiOpen), $"127.0.0.1:{settings.ClashApiPort} ({(apiOpen ? "open" : "closed")})", apiMs),
             apiCheck
         };
 
@@ -888,71 +730,51 @@ public sealed partial class ToolboxService
             {
                 var backend = fletchInfo.GeodataBackend ?? "none";
                 var isMmap = string.Equals(backend, "fgd-mmap", StringComparison.OrdinalIgnoreCase);
-                checks.Add(new NetworkDiagCheck
-                {
-                    Id = "geodataBackend",
-                    Status = isMmap ? "pass" : "warn",
-                    Detail = isMmap
-                        ? $"Fast Rule Index ({fletchInfo.FgdGeositeCategories} GeoSite / {fletchInfo.FgdGeoipCategories} GeoIP)"
-                        : $"{backend} (rebuild fletch.fgd for faster startup & lower memory)"
-                });
+                checks.Add(Check("geodataBackend", isMmap ? "pass" : "warn", isMmap
+                    ? $"Fast Rule Index ({fletchInfo.FgdGeositeCategories} GeoSite / {fletchInfo.FgdGeoipCategories} GeoIP)"
+                    : $"{backend} (rebuild fletch.fgd for faster startup & lower memory)"));
             }
-            else if (FileUtils.TryReadFletchGeoHeader(_core.FletchGeoDataPath, out var gsCount, out var giCount, out _))
+            else if (FileUtils.TryReadFletchGeoHeader(core.FletchGeoDataPath, out var gsCount, out var giCount, out _))
             {
-                var stale = _core.IsFletchGeoDataStaleOrMissing();
-                checks.Add(new NetworkDiagCheck
-                {
-                    Id = "geodataBackend",
-                    Status = stale ? "warn" : "pass",
-                    Detail = stale ? $"fletch.fgd stale ({gsCount} GeoSite / {giCount} GeoIP)" : $"fletch.fgd ready ({gsCount} GeoSite / {giCount} GeoIP)"
-                });
+                var stale = core.IsFletchGeoDataStaleOrMissing();
+                checks.Add(Check("geodataBackend", stale ? "warn" : "pass",
+                    $"fletch.fgd {(stale ? "stale" : "ready")} ({gsCount} GeoSite / {giCount} GeoIP)"));
             }
             else
             {
-                checks.Add(new NetworkDiagCheck { Id = "geodataBackend", Status = "warn", Detail = "fletch.fgd not compiled" });
+                checks.Add(Check("geodataBackend", "warn", "fletch.fgd not compiled"));
             }
         }
 
         var regActive = SystemProxyService.IsProxyActiveFor(settings.MixedPort);
-        checks.Add(new NetworkDiagCheck { Id = "systemProxy", Status = systemProxyEnabled == regActive ? "pass" : "warn", Detail = regActive ? $"127.0.0.1:{settings.MixedPort}" : "Disabled" });
+        checks.Add(Check("systemProxy", systemProxyEnabled == regActive ? "pass" : "warn", regActive ? $"127.0.0.1:{settings.MixedPort}" : "Disabled"));
 
         var hasTun = settings.EnableTun && TunAdapterService.HasActiveTunInterface();
         checks.Add(!settings.EnableTun
-            ? new NetworkDiagCheck { Id = "tun", Status = "skip", Detail = "TUN disabled" }
-            : new NetworkDiagCheck { Id = "tun", Status = hasTun ? "pass" : "fail", Detail = hasTun ? "Adapter active" : "Adapter not detected" });
+            ? Check("tun", "skip", "TUN disabled")
+            : Check("tun", hasTun ? "pass" : "fail", hasTun ? "Adapter active" : "Adapter not detected"));
 
-        checks.Add(new NetworkDiagCheck
-        {
-            Id = "dns",
-            Status = dnsProbe.Status,
-            Detail = dnsProbe.Status == "pass" ? string.Join(", ", dnsProbe.Answers.Take(3)) : (dnsProbe.Error ?? "Failed"),
-            DurationMs = dnsProbe.DurationMs
-        });
-        checks.Add(new NetworkDiagCheck { Id = "directIp", Status = directIp != null ? "pass" : "warn", Detail = directIp ?? directErr ?? "Unavailable", DurationMs = directMs });
+        checks.Add(Check("dns", dnsProbe.Status, dnsProbe.Status == "pass" ? string.Join(", ", dnsProbe.Answers.Take(3)) : dnsProbe.Error ?? "Failed", dnsProbe.DurationMs));
+        checks.Add(Check("directIp", directIp != null ? "pass" : "warn", directIp ?? directErr ?? "Unavailable", directMs));
 
         if (running)
         {
-            checks.Add(new NetworkDiagCheck { Id = "proxyIp", Status = proxyIp != null ? "pass" : "fail", Detail = proxyIp ?? proxyErr ?? "Unavailable", DurationMs = proxyMs });
+            checks.Add(Check("proxyIp", proxyIp != null ? "pass" : "fail", proxyIp ?? proxyErr ?? "Unavailable", proxyMs));
             if (directIp != null && proxyIp != null)
             {
                 var same = string.Equals(directIp, proxyIp, StringComparison.OrdinalIgnoreCase);
                 var tunActive = settings.EnableTun && hasTun;
-                checks.Add(new NetworkDiagCheck
-                {
-                    Id = "egressCompare",
-                    Status = same && !tunActive ? "warn" : "pass",
-                    Detail = same && tunActive ? $"{directIp} → {proxyIp} (TUN)" : $"{directIp} → {proxyIp}"
-                });
+                checks.Add(Check("egressCompare", same && !tunActive ? "warn" : "pass", same && tunActive ? $"{directIp} → {proxyIp} (TUN)" : $"{directIp} → {proxyIp}"));
             }
             else
             {
-                checks.Add(new NetworkDiagCheck { Id = "egressCompare", Status = "skip", Detail = "Incomplete egress IP data" });
+                checks.Add(Check("egressCompare", "skip", "Incomplete egress IP data"));
             }
         }
         else
         {
-            checks.Add(new NetworkDiagCheck { Id = "proxyIp", Status = "skip", Detail = "Core stopped" });
-            checks.Add(new NetworkDiagCheck { Id = "egressCompare", Status = "skip", Detail = "Core stopped" });
+            checks.Add(Check("proxyIp", "skip", "Core stopped"));
+            checks.Add(Check("egressCompare", "skip", "Core stopped"));
         }
 
         return new NetworkDiagResult
@@ -972,62 +794,34 @@ public sealed partial class ToolboxService
         var sw = Stopwatch.StartNew();
         try
         {
-            HttpClient client;
-            HttpClient? owned = null;
-            if (proxyPort > 0)
-            {
-                var handler = new SocketsHttpHandler
-                {
-                    UseProxy = true,
-                    Proxy = new WebProxy($"http://127.0.0.1:{proxyPort}"),
-                    ConnectTimeout = TimeSpan.FromSeconds(5)
-                };
-                owned = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(8) };
-                client = owned;
-            }
-            else
-            {
-                client = DirectProbeClient;
-            }
+            var client = RentProbeClient(proxyPort, 8, out var owned);
             try
             {
                 var json = await client.GetStringAsync("https://api.ipify.org?format=json", ct).ConfigureAwait(false);
                 var dto = JsonSerializer.Deserialize(json, DartJsonContext.Default.IpifyResponseDto);
-                sw.Stop();
                 return (dto?.Ip, sw.ElapsedMilliseconds, null);
             }
-            finally
-            {
-                owned?.Dispose();
-            }
+            finally { owned?.Dispose(); }
         }
-        catch (Exception ex)
-        {
-            sw.Stop();
-            return (null, sw.ElapsedMilliseconds, ex.Message);
-        }
+        catch (Exception ex) { return (null, sw.ElapsedMilliseconds, ex.Message); }
     }
 
-    // --- Tool 5: Mihomo Config Validator ---
+    // --- Tool 5: Config Validator ---
 
     public async Task<ConfigCheckResult> CheckConfigAsync(CancellationToken ct = default)
     {
-        var (_, built) = await _buildCurrentConfig().ConfigureAwait(false);
-        var settings = _store.GetSettings();
-        var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
+        var (_, built) = await buildCurrentConfig().ConfigureAwait(false);
+        var activeCore = AppConstants.NormalizeCoreType(store.GetSettings().CoreType);
         var coreDisplay = AppConstants.CoreDisplayName(activeCore);
-        var bin = _core.ResolveBinaryPath();
-        string valStatus;
-        string valMessage;
+        string valStatus, valMessage;
 
-        if (bin == null)
+        if (core.ResolveBinaryPath() == null)
         {
-            valStatus = "missing";
-            valMessage = $"{coreDisplay} binary is not installed.";
+            (valStatus, valMessage) = ("missing", $"{coreDisplay} binary is not installed.");
         }
         else
         {
-            var (ok, output) = await _core.ValidateConfigYamlAsync(built.Yaml, ct).ConfigureAwait(false);
+            var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml, ct).ConfigureAwait(false);
             valStatus = ok ? "pass" : "fail";
             valMessage = string.IsNullOrWhiteSpace(output) ? (ok ? "Configuration test passed." : "Configuration test failed.") : output;
         }
@@ -1051,36 +845,20 @@ public sealed partial class ToolboxService
     {
         var secrets = HarvestSecrets();
         var diag = await RunNetworkDiagnosticsAsync(systemProxyOn, ct).ConfigureAwait(false);
-        var ver = await _core.GetCoreVersionAsync(ct).ConfigureAwait(false);
-        var settings = _store.GetSettings();
+        var ver = await core.GetCoreVersionAsync(ct).ConfigureAwait(false);
+        var settings = store.GetSettings();
         var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
-        var coreDisplay = AppConstants.CoreDisplayName(activeCore);
-        var activeSub = _store.GetSubscriptionMetadata(_store.ActiveSubId);
+        var activeSub = store.GetSubscriptionMetadata(store.ActiveSubId);
         FletchInfoResponse? fletchInfo = null;
-        if (activeCore == AppConstants.CoreTypeFletch && _core.IsRunning)
-        {
-            try { fletchInfo = await _api.GetFletchInfoAsync(ct).ConfigureAwait(false); } catch { }
-        }
+        if (activeCore == AppConstants.CoreTypeFletch && core.IsRunning)
+            try { fletchInfo = await api.GetFletchInfoAsync(ct).ConfigureAwait(false); } catch { }
 
-        foreach (var check in diag.Checks)
-            check.Detail = RedactText(check.Detail, secrets);
+        foreach (var check in diag.Checks) check.Detail = RedactText(check.Detail, secrets);
 
-        var recentLogs = _core.GetRecentLogs();
+        var recentLogs = core.GetRecentLogs();
         var redactedLines = recentLogs.Count > 0
             ? RedactText(string.Join('\u001E', recentLogs.Select(static l => l.Line)), secrets).Split('\u001E')
             : [];
-        var redactedLogs = new List<LogEntry>(recentLogs.Count);
-        for (var i = 0; i < recentLogs.Count; i++)
-        {
-            var l = recentLogs[i];
-            redactedLogs.Add(new LogEntry
-            {
-                Sequence = l.Sequence,
-                Timestamp = l.Timestamp,
-                Level = l.Level,
-                Line = i < redactedLines.Length ? redactedLines[i] : ""
-            });
-        }
 
         using var utf8Ms = new MemoryStream();
         await using (var writer = new Utf8JsonWriter(utf8Ms, new JsonWriterOptions { Indented = true }))
@@ -1100,10 +878,10 @@ public sealed partial class ToolboxService
             writer.WriteEndObject();
 
             writer.WriteStartObject("runtime");
-            writer.WriteString("core", coreDisplay);
+            writer.WriteString("core", AppConstants.CoreDisplayName(activeCore));
             writer.WriteString("coreType", activeCore);
             writer.WriteString("coreVersion", ver ?? "missing");
-            writer.WriteBoolean("running", _core.IsRunning);
+            writer.WriteBoolean("running", core.IsRunning);
             writer.WriteBoolean("systemProxy", systemProxyOn);
             if (fletchInfo != null)
             {
@@ -1111,7 +889,7 @@ public sealed partial class ToolboxService
                 writer.WriteNumber("fgdGeositeCategories", fletchInfo.FgdGeositeCategories);
                 writer.WriteNumber("fgdGeoipCategories", fletchInfo.FgdGeoipCategories);
             }
-            writer.WriteNumber("profileCount", _store.ListSubscriptions().Count);
+            writer.WriteNumber("profileCount", store.ListSubscriptions().Count);
             if (activeSub != null)
             {
                 writer.WriteStartObject("activeProfile");
@@ -1144,11 +922,11 @@ public sealed partial class ToolboxService
             JsonSerializer.Serialize(writer, diag, DartJsonContext.Default.NetworkDiagResult);
 
             writer.WriteStartArray("logs");
-            foreach (var l in redactedLogs)
+            for (var i = 0; i < recentLogs.Count; i++)
             {
                 writer.WriteStartObject();
-                writer.WriteNumber("sequence", l.Sequence);
-                writer.WriteString("line", l.Line);
+                writer.WriteNumber("sequence", recentLogs[i].Sequence);
+                writer.WriteString("line", i < redactedLines.Length ? redactedLines[i] : "");
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
@@ -1178,27 +956,20 @@ public sealed partial class ToolboxService
             {
                 host = spec[1..close];
                 if (close + 2 < spec.Length && spec[close + 1] == ':' &&
-                    int.TryParse(spec[(close + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out var p) &&
-                    p is >= 1 and <= 65535)
-                {
+                    int.TryParse(spec[(close + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out var p) && p is >= 1 and <= 65535)
                     port = p;
-                }
                 return;
             }
         }
 
         var firstColon = spec.IndexOf(':');
-        if (firstColon > 0 && spec.LastIndexOf(':') == firstColon)
+        if (firstColon > 0 && spec.LastIndexOf(':') == firstColon &&
+            int.TryParse(spec[(firstColon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var barePort) && barePort is >= 1 and <= 65535)
         {
-            if (int.TryParse(spec[(firstColon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var p) &&
-                p is >= 1 and <= 65535)
-            {
-                host = spec[..firstColon];
-                port = p;
-                return;
-            }
+            host = spec[..firstColon];
+            port = barePort;
+            return;
         }
-
         host = spec.Trim('[', ']');
     }
 
@@ -1209,61 +980,44 @@ public sealed partial class ToolboxService
         {
             if (string.IsNullOrWhiteSpace(val)) return;
             var trimmed = val.Trim();
-            if (trimmed.Length < 4) return;
-            if (!priority && set.Count >= 4000) return;
-            set.Add(trimmed);
+            if (trimmed.Length >= 4 && (priority || set.Count < 4000)) set.Add(trimmed);
         }
 
         void AddUrlWithTokens(string? rawUrl)
         {
             if (string.IsNullOrWhiteSpace(rawUrl)) return;
             AddSecret(rawUrl, priority: true);
-            if (Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var u))
-            {
-                if (!string.IsNullOrEmpty(u.UserInfo))
-                    AddSecret(u.UserInfo, priority: true);
-                if (!string.IsNullOrEmpty(u.Query))
-                    AddSecret(u.Query.TrimStart('?'), priority: true);
-                // Redact path-embedded subscription tokens (e.g. /api/v1/<token>)
-                foreach (var seg in u.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    if (seg.Length >= 8 && !seg.Equals("download", StringComparison.OrdinalIgnoreCase) &&
-                        !seg.Equals("subscribe", StringComparison.OrdinalIgnoreCase))
-                    {
-                        AddSecret(seg, priority: true);
-                    }
-                }
-            }
+            if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var u)) return;
+            if (!string.IsNullOrEmpty(u.UserInfo)) AddSecret(u.UserInfo, priority: true);
+            if (!string.IsNullOrEmpty(u.Query)) AddSecret(u.Query.TrimStart('?'), priority: true);
+            foreach (var seg in u.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
+                if (seg.Length >= 8 && !seg.Equals("download", StringComparison.OrdinalIgnoreCase) && !seg.Equals("subscribe", StringComparison.OrdinalIgnoreCase))
+                    AddSecret(seg, priority: true);
         }
 
-        AddSecret(_core.ClashApiSecret, priority: true);
-        AddSecret(_store.RootDirectory, priority: true);
+        AddSecret(core.ClashApiSecret, priority: true);
+        AddSecret(store.RootDirectory, priority: true);
         AddSecret(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), priority: true);
         AddSecret(Environment.UserName, priority: true);
 
-        foreach (var crs in _store.ListCustomRuleSets())
-            AddUrlWithTokens(crs.Url);
+        foreach (var crs in store.ListCustomRuleSets()) AddUrlWithTokens(crs.Url);
 
-        // Pass 1: Always collect ALL subscription and provider URLs/tokens before per-node credentials
-        // so large node lists in an earlier profile can never crowd out later profiles' URL tokens.
-        var metas = _store.ListSubscriptions();
+        // Pass 1: collect all subscription/provider URLs before per-node credentials.
+        var metas = store.ListSubscriptions();
         var loadedSubs = new List<HydratedSubscription>(metas.Count);
         foreach (var meta in metas)
         {
             AddUrlWithTokens(meta.Url);
-            var full = _store.GetSubscription(meta.Id);
+            var full = store.GetSubscription(meta.Id);
             if (full == null) continue;
             loadedSubs.Add(full);
-            foreach (var rp in full.ClashRuleProviders.Values)
-                AddUrlWithTokens(rp.Url);
+            foreach (var rp in full.ClashRuleProviders.Values) AddUrlWithTokens(rp.Url);
             foreach (var pp in full.ClashProxyProviders.Values)
-            {
                 if (pp.TryGetValue("url", out var urlEl) && urlEl.ValueKind == JsonValueKind.String)
                     AddUrlWithTokens(urlEl.GetString());
-            }
         }
 
-        // Pass 2: Collect per-node credentials up to the safety cap
+        // Pass 2: collect per-node credentials up to the safety cap.
         foreach (var full in loadedSubs)
         {
             foreach (var n in full.Nodes)
@@ -1278,32 +1032,26 @@ public sealed partial class ToolboxService
             }
         }
 
-        return set.OrderByDescending(s => s.Length).ToList();
+        return [.. set.OrderByDescending(static s => s.Length)];
     }
 
     public static string RedactText(string? text, IReadOnlyList<string> secrets)
     {
         if (string.IsNullOrEmpty(text)) return "";
         var s = text;
-        foreach (var sec in secrets)
-            s = s.Replace(sec, "<redacted>", StringComparison.OrdinalIgnoreCase);
+        foreach (var sec in secrets) s = s.Replace(sec, "<redacted>", StringComparison.OrdinalIgnoreCase);
 
         s = UuidRegex().Replace(s, "<uuid>");
         s = InlineSecretKeyRegex().Replace(s, "$1$2<redacted>");
-        s = UrlRedactRegex().Replace(s, m =>
+        return UrlRedactRegex().Replace(s, static m =>
         {
             var raw = m.Value;
-            var schemeEnd = raw.IndexOf("://", StringComparison.Ordinal);
-            var scheme = raw[..schemeEnd].ToLowerInvariant();
+            var scheme = raw[..raw.IndexOf("://", StringComparison.Ordinal)].ToLowerInvariant();
             if (scheme is "ss" or "trojan" or "vmess" or "vless" or "hysteria" or "hysteria2" or "hy2" or "tuic" or "anytls")
                 return $"{scheme}://<redacted>";
-            if (Uri.TryCreate(raw, UriKind.Absolute, out var u))
-            {
-                var q = string.IsNullOrEmpty(u.Query) ? "" : "?<redacted>";
-                return $"{u.Scheme}://{u.Host}{u.AbsolutePath}{q}";
-            }
-            return "<redacted-url>";
+            return Uri.TryCreate(raw, UriKind.Absolute, out var u)
+                ? $"{u.Scheme}://{u.Host}{u.AbsolutePath}{(string.IsNullOrEmpty(u.Query) ? "" : "?<redacted>")}"
+                : "<redacted-url>";
         });
-        return s;
     }
 }

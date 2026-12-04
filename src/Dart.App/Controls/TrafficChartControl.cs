@@ -2,6 +2,7 @@ using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
@@ -12,21 +13,9 @@ namespace Dart.App.Controls;
 
 public sealed partial class TrafficChartControl : UserControl
 {
-    private readonly int _capacity;
-    private readonly double[] _downSamples;
-    private readonly double[] _upSamples;
-
     private readonly Canvas _canvas = new();
-    private readonly Polygon _downFill = new();
-    private readonly Polygon _upFill = new();
-    private readonly Polyline _downLine = new();
-    private readonly Polyline _upLine = new();
-    private readonly Ellipse _downLiveDot = new() { Width = 8, Height = 8, Visibility = Visibility.Collapsed };
-    private readonly Ellipse _upLiveDot = new() { Width = 8, Height = 8, Visibility = Visibility.Collapsed };
-    private readonly PointCollection _downLinePts = [];
-    private readonly PointCollection _upLinePts = [];
-    private readonly PointCollection _downFillPts = [];
-    private readonly PointCollection _upFillPts = [];
+    private readonly SeriesVisual _down;
+    private readonly SeriesVisual _up;
     private readonly Line[] _gridLines = [new(), new(), new()];
     private readonly TextBlock[] _yLabels = [new(), new(), new()];
     private int _appliedThemeKey = -1;
@@ -40,94 +29,72 @@ public sealed partial class TrafficChartControl : UserControl
     public bool ShowDownload { get; set; } = true;
     public bool ShowUpload { get; set; } = true;
     public double PeakBytesPerSec { get; private set; }
+    internal long SuppressScrollbarJitterUntilTick { get; set; }
 
     public TrafficChartControl(int capacitySeconds = 60)
     {
-        _capacity = capacitySeconds;
-        _downSamples = new double[capacitySeconds];
-        _upSamples = new double[capacitySeconds];
+        _down = new SeriesVisual(capacitySeconds, 72, 96, Color.FromArgb(255, 16, 185, 129));
+        _up = new SeriesVisual(capacitySeconds, 64, 86, Color.FromArgb(255, 14, 165, 233));
 
         // Per windows-apps-develop.pdf p. 6 ("Accessible names for images / charts")
         AutomationProperties.SetName(this, "Real-time network throughput chart");
 
-        static LinearGradientBrush MakeAreaBrush(byte topAlpha, byte r, byte g, byte b) => new()
-        {
-            StartPoint = new Point(0, 0),
-            EndPoint = new Point(0, 1),
-            GradientStops =
-            {
-                new GradientStop { Color = Color.FromArgb(topAlpha, r, g, b), Offset = 0.0 },
-                new GradientStop { Color = Color.FromArgb(4, r, g, b), Offset = 1.0 }
-            }
-        };
-
-        static void ConfigureLine(Polyline line, PointCollection pts)
-        {
-            line.StrokeThickness = 2.2;
-            line.StrokeLineJoin = PenLineJoin.Round;
-            line.StrokeStartLineCap = PenLineCap.Round;
-            line.StrokeEndLineCap = PenLineCap.Round;
-            line.Points = pts;
-        }
-
-        _downFill.Fill = MakeAreaBrush(72, 16, 185, 129);
-        _upFill.Fill = MakeAreaBrush(64, 14, 165, 233);
-        ConfigureLine(_downLine, _downLinePts);
-        ConfigureLine(_upLine, _upLinePts);
-
-        _downLiveDot.StrokeThickness = 1.5;
-        _upLiveDot.StrokeThickness = 1.5;
-
-        _downFill.Points = _downFillPts;
-        _upFill.Points = _upFillPts;
-
         for (var i = 0; i < 3; i++)
         {
             _gridLines[i].StrokeThickness = 1;
-            if (i < 2)
-                _gridLines[i].StrokeDashArray = [3, 3];
+            if (i < 2) _gridLines[i].StrokeDashArray = [3, 3];
             _canvas.Children.Add(_gridLines[i]);
 
             _yLabels[i].FontSize = 10;
             _yLabels[i].FontFamily = UiKit.MonoFontFamily;
-            AutomationProperties.SetAccessibilityView(_yLabels[i], Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+            AutomationProperties.SetAccessibilityView(_yLabels[i], AccessibilityView.Raw);
             _canvas.Children.Add(_yLabels[i]);
         }
 
-        _canvas.Children.Add(_downFill);
-        _canvas.Children.Add(_upFill);
-        _canvas.Children.Add(_downLine);
-        _canvas.Children.Add(_upLine);
-        _canvas.Children.Add(_downLiveDot);
-        _canvas.Children.Add(_upLiveDot);
+        _canvas.Children.Add(_down.Fill);
+        _canvas.Children.Add(_up.Fill);
+        _canvas.Children.Add(_down.Line);
+        _canvas.Children.Add(_up.Line);
+        _canvas.Children.Add(_down.LiveDot);
+        _canvas.Children.Add(_up.LiveDot);
         Content = _canvas;
 
-        SizeChanged += (_, _) => Redraw();
+        SizeChanged += (_, e) =>
+        {
+            if (_lastLayoutW > 0 &&
+                Environment.TickCount64 < SuppressScrollbarJitterUntilTick &&
+                Math.Abs(e.NewSize.Width - _lastLayoutW) <= 20 &&
+                Math.Abs(e.NewSize.Height - _lastLayoutH) <= 1.5)
+            {
+                return;
+            }
+            Redraw();
+        };
     }
 
-    public void UpdateAccessibleSummary(string summary)
-    {
-        AutomationProperties.SetName(this, summary);
-    }
+    public void UpdateAccessibleSummary(string summary) => AutomationProperties.SetName(this, summary);
 
-    public void PushSample(long upBytesPerSec, long downBytesPerSec)
+    public void PushSample(long upBytesPerSec, long downBytesPerSec, bool redraw = true)
     {
         var down = Math.Max(0, downBytesPerSec);
         var up = Math.Max(0, upBytesPerSec);
-        if (_renderedFlatZero && down == 0 && up == 0)
-            return;
+        if (_renderedFlatZero && down == 0 && up == 0) return;
 
-        Array.Copy(_downSamples, 1, _downSamples, 0, _capacity - 1);
-        Array.Copy(_upSamples, 1, _upSamples, 0, _capacity - 1);
-        _downSamples[^1] = down;
-        _upSamples[^1] = up;
+        _down.Push(down);
+        _up.Push(up);
+        PeakBytesPerSec = Math.Max(ShowDownload ? _down.MaxSample() : 0, ShowUpload ? _up.MaxSample() : 0);
+        if (!redraw)
+        {
+            _renderedFlatZero = false;
+            return;
+        }
         Redraw();
     }
 
     public void Reset()
     {
-        Array.Clear(_downSamples);
-        Array.Clear(_upSamples);
+        _down.Reset();
+        _up.Reset();
         PeakBytesPerSec = 0;
         _renderedFlatZero = false;
         Redraw();
@@ -144,13 +111,13 @@ public sealed partial class TrafficChartControl : UserControl
         if (themeChanged)
         {
             _appliedThemeKey = themeKey;
-            // Adapt strokes & labels for Light, Dark, and High Contrast (PDF pp. 51-57) using cached brushes
             var gridStroke = UiKit.IsHighContrast
                 ? UiKit.DividerBrush()
                 : UiKit.BrushOf(Color.FromArgb(UiKit.IsDarkTheme ? (byte)36 : (byte)28, 148, 163, 184));
-            var labelForeground = UiKit.IsHighContrast
+            var labelForeground = UiKit.IsHighContrast ? UiKit.PrimaryTextBrush() : UiKit.SubtleTextBrush();
+            var dotRing = UiKit.IsHighContrast
                 ? UiKit.PrimaryTextBrush()
-                : UiKit.SubtleTextBrush();
+                : UiKit.BrushOf(UiKit.IsDarkTheme ? Color.FromArgb(235, 32, 32, 32) : Color.FromArgb(235, 255, 255, 255));
 
             var downColor = UiKit.IsHighContrast
                 ? UiKit.AccessibleSuccessColor()
@@ -159,29 +126,8 @@ public sealed partial class TrafficChartControl : UserControl
                 ? UiKit.AccessibleAccentColor()
                 : (UiKit.IsDarkTheme ? Color.FromArgb(255, 56, 189, 248) : Color.FromArgb(255, 14, 165, 233));
 
-            var downStroke = UiKit.BrushOf(downColor);
-            var upStroke = UiKit.BrushOf(upColor);
-            var dotRing = UiKit.IsHighContrast
-                ? UiKit.PrimaryTextBrush()
-                : UiKit.BrushOf(UiKit.IsDarkTheme ? Color.FromArgb(235, 32, 32, 32) : Color.FromArgb(235, 255, 255, 255));
-
-            _downLine.Stroke = downStroke;
-            _upLine.Stroke = upStroke;
-            _downLiveDot.Fill = downStroke;
-            _upLiveDot.Fill = upStroke;
-            _downLiveDot.Stroke = dotRing;
-            _upLiveDot.Stroke = dotRing;
-
-            if (_downFill.Fill is LinearGradientBrush df && df.GradientStops.Count >= 2)
-            {
-                df.GradientStops[0].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)96 : (byte)72, downColor.R, downColor.G, downColor.B);
-                df.GradientStops[1].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)10 : (byte)4, downColor.R, downColor.G, downColor.B);
-            }
-            if (_upFill.Fill is LinearGradientBrush uf && uf.GradientStops.Count >= 2)
-            {
-                uf.GradientStops[0].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)86 : (byte)64, upColor.R, upColor.G, upColor.B);
-                uf.GradientStops[1].Color = Color.FromArgb(UiKit.IsDarkTheme ? (byte)10 : (byte)4, upColor.R, upColor.G, upColor.B);
-            }
+            _down.ApplyTheme(downColor, dotRing, UiKit.IsDarkTheme);
+            _up.ApplyTheme(upColor, dotRing, UiKit.IsDarkTheme);
 
             for (var i = 0; i < 3; i++)
             {
@@ -190,16 +136,9 @@ public sealed partial class TrafficChartControl : UserControl
             }
         }
 
-        double peak = 1024;
-        double actualMax = 0;
-        for (var i = 0; i < _capacity; i++)
-        {
-            if (ShowDownload && _downSamples[i] > actualMax) actualMax = _downSamples[i];
-            if (ShowUpload && _upSamples[i] > actualMax) actualMax = _upSamples[i];
-        }
+        var actualMax = Math.Max(ShowDownload ? _down.MaxSample() : 0, ShowUpload ? _up.MaxSample() : 0);
         PeakBytesPerSec = actualMax;
-        if (actualMax > peak) peak = actualMax;
-        var maxScale = peak * 1.22;
+        var maxScale = Math.Max(1024, actualMax) * 1.22;
 
         var sizeChanged = Math.Abs(w - _lastLayoutW) > 0.5 || Math.Abs(h - _lastLayoutH) > 0.5;
         var scaleChanged = Math.Abs(maxScale - _lastMaxScale) > 0.5;
@@ -220,8 +159,7 @@ public sealed partial class TrafficChartControl : UserControl
                 {
                     _gridLines[i].X1 = 0;
                     _gridLines[i].X2 = w;
-                    _gridLines[i].Y1 = y;
-                    _gridLines[i].Y2 = y;
+                    _gridLines[i].Y1 = _gridLines[i].Y2 = y;
                     Canvas.SetLeft(_yLabels[i], 4);
                     Canvas.SetTop(_yLabels[i], Math.Max(0, y - 14));
                 }
@@ -237,73 +175,116 @@ public sealed partial class TrafficChartControl : UserControl
 
         _lastShowDown = ShowDownload;
         _lastShowUp = ShowUpload;
-        UpdateSeriesGeometry(_downSamples, ShowDownload, w, h, maxScale, _downLine, _downFill, _downLiveDot, _downLinePts, _downFillPts);
-        UpdateSeriesGeometry(_upSamples, ShowUpload, w, h, maxScale, _upLine, _upFill, _upLiveDot, _upLinePts, _upFillPts);
+        _down.UpdateGeometry(ShowDownload, w, h, maxScale);
+        _up.UpdateGeometry(ShowUpload, w, h, maxScale);
         _renderedFlatZero = actualMax == 0;
     }
 
-    private void UpdateSeriesGeometry(
-        double[] samples,
-        bool visible,
-        double width,
-        double height,
-        double maxScale,
-        Polyline line,
-        Polygon fill,
-        Ellipse liveDot,
-        PointCollection linePts,
-        PointCollection fillPts)
+    private sealed class SeriesVisual
     {
-        line.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-        fill.Visibility = visible && !UiKit.IsHighContrast ? Visibility.Visible : Visibility.Collapsed;
-        if (!visible)
+        private readonly double[] _samples;
+        private readonly PointCollection _linePts = [];
+        private readonly PointCollection _fillPts = [];
+        private readonly LinearGradientBrush _areaBrush;
+        private readonly byte _lightTopAlpha;
+        private readonly byte _darkTopAlpha;
+
+        public Polygon Fill { get; }
+        public Polyline Line { get; }
+        public Ellipse LiveDot { get; }
+
+        public SeriesVisual(int capacity, byte lightTopAlpha, byte darkTopAlpha, Color initialColor)
         {
-            liveDot.Visibility = Visibility.Collapsed;
-            return;
+            _samples = new double[capacity];
+            _lightTopAlpha = lightTopAlpha;
+            _darkTopAlpha = darkTopAlpha;
+
+            for (var i = 0; i < capacity; i++) _linePts.Add(default);
+            for (var i = 0; i < capacity + 2; i++) _fillPts.Add(default);
+
+            _areaBrush = new LinearGradientBrush
+            {
+                StartPoint = new Point(0, 0),
+                EndPoint = new Point(0, 1),
+                GradientStops =
+                {
+                    new GradientStop { Color = Color.FromArgb(lightTopAlpha, initialColor.R, initialColor.G, initialColor.B), Offset = 0.0 },
+                    new GradientStop { Color = Color.FromArgb(4, initialColor.R, initialColor.G, initialColor.B), Offset = 1.0 }
+                }
+            };
+
+            Fill = new Polygon { Fill = _areaBrush, Points = _fillPts };
+            Line = new Polyline
+            {
+                StrokeThickness = 2.2,
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                Points = _linePts
+            };
+            LiveDot = new Ellipse { Width = 8, Height = 8, StrokeThickness = 1.5, Visibility = Visibility.Collapsed };
         }
 
-        var plotWidth = Math.Max(4, width - 4);
-        var stepX = plotWidth / Math.Max(1, _capacity - 1);
-        var bottomY = height - 4;
-
-        if (linePts.Count != _capacity)
+        public void Push(double value)
         {
-            linePts.Clear();
-            for (var i = 0; i < _capacity; i++)
-                linePts.Add(default);
+            Array.Copy(_samples, 1, _samples, 0, _samples.Length - 1);
+            _samples[^1] = value;
         }
 
-        if (fillPts.Count != _capacity + 2)
+        public void Reset() => Array.Clear(_samples);
+
+        public double MaxSample()
         {
-            fillPts.Clear();
-            for (var i = 0; i < _capacity + 2; i++)
-                fillPts.Add(default);
+            double max = 0;
+            for (var i = 0; i < _samples.Length; i++)
+                if (_samples[i] > max) max = _samples[i];
+            return max;
         }
 
-        fillPts[0] = new Point(0, bottomY);
-
-        Point lastPt = default;
-        for (var i = 0; i < _capacity; i++)
+        public void ApplyTheme(Color color, Brush dotRing, bool isDark)
         {
-            var x = i * stepX;
-            var norm = Math.Clamp(samples[i] / maxScale, 0, 1);
-            var y = bottomY - norm * (height - 12);
-            var pt = new Point(x, y);
-            linePts[i] = pt;
-            lastPt = pt;
-            fillPts[i + 1] = pt;
+            var stroke = UiKit.BrushOf(color);
+            Line.Stroke = LiveDot.Fill = stroke;
+            LiveDot.Stroke = dotRing;
+            _areaBrush.GradientStops[0].Color = Color.FromArgb(isDark ? _darkTopAlpha : _lightTopAlpha, color.R, color.G, color.B);
+            _areaBrush.GradientStops[1].Color = Color.FromArgb(isDark ? (byte)10 : (byte)4, color.R, color.G, color.B);
         }
 
-        fillPts[_capacity + 1] = new Point(plotWidth, bottomY);
-        if (samples[^1] > 0)
+        public void UpdateGeometry(bool visible, double width, double height, double maxScale)
         {
-            liveDot.Visibility = Visibility.Visible;
-            Canvas.SetLeft(liveDot, lastPt.X - 4);
-            Canvas.SetTop(liveDot, lastPt.Y - 4);
-        }
-        else
-        {
-            liveDot.Visibility = Visibility.Collapsed;
+            Line.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
+            Fill.Visibility = visible && !UiKit.IsHighContrast ? Visibility.Visible : Visibility.Collapsed;
+            if (!visible)
+            {
+                LiveDot.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            var cap = _samples.Length;
+            var plotWidth = Math.Max(4, width - 4);
+            var stepX = plotWidth / Math.Max(1, cap - 1);
+            var bottomY = height - 4;
+
+            _fillPts[0] = new Point(0, bottomY);
+            Point lastPt = default;
+            for (var i = 0; i < cap; i++)
+            {
+                var pt = new Point(i * stepX, bottomY - Math.Clamp(_samples[i] / maxScale, 0, 1) * (height - 12));
+                _linePts[i] = lastPt = pt;
+                _fillPts[i + 1] = pt;
+            }
+            _fillPts[cap + 1] = new Point(plotWidth, bottomY);
+
+            if (_samples[^1] > 0)
+            {
+                LiveDot.Visibility = Visibility.Visible;
+                Canvas.SetLeft(LiveDot, lastPt.X - 4);
+                Canvas.SetTop(LiveDot, lastPt.Y - 4);
+            }
+            else
+            {
+                LiveDot.Visibility = Visibility.Collapsed;
+            }
         }
     }
 }

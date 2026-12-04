@@ -1,11 +1,9 @@
-using System.Diagnostics;
 using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
-using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -21,29 +19,23 @@ public static partial class AppDialogs
             var isEn = settings.Language == "en";
             var status = await ctrl.GetRuntimeStatusAsync();
             var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
-            var viewedCore = string.IsNullOrWhiteSpace(preselectCore)
-                ? activeCore
-                : AppConstants.NormalizeCoreType(preselectCore);
+            var viewedCore = string.IsNullOrWhiteSpace(preselectCore) ? activeCore : AppConstants.NormalizeCoreType(preselectCore);
 
-            var coreCombo = new ComboBox { Header = isEn ? "Active Core Engine" : "当前运行内核", HorizontalAlignment = HorizontalAlignment.Stretch };
-            coreCombo.Items.Add(new ComboBoxItem { Content = isEn ? "Fletch Core" : "Fletch 专属内核", Tag = AppConstants.CoreTypeFletch });
-            coreCombo.Items.Add(new ComboBoxItem { Content = isEn ? "Mihomo Core" : "Mihomo 内核", Tag = AppConstants.CoreTypeMihomo });
-            coreCombo.SelectedIndex = viewedCore == AppConstants.CoreTypeMihomo ? 1 : 0;
+            var coreCombo = MakeTagCombo(isEn ? "Active Core Engine" : "当前运行内核",
+                [(AppConstants.CoreTypeFletch, isEn ? "Fletch Core" : "Fletch 专属内核"),
+                 (AppConstants.CoreTypeMihomo, isEn ? "Mihomo Core" : "Mihomo 内核")],
+                viewedCore);
 
-            var srcCombo = new ComboBox { Header = isEn ? "Mihomo Download Source" : "Mihomo 下载来源", HorizontalAlignment = HorizontalAlignment.Stretch };
-            srcCombo.Items.Add(new ComboBoxItem { Content = isEn ? "Dart Custom Core (blakebill/mihomo)" : "定制内核 (blakebill/mihomo)", Tag = "custom" });
-            srcCombo.Items.Add(new ComboBoxItem { Content = isEn ? "Official Mihomo (MetaCubeX/mihomo)" : "官方内核 (MetaCubeX/mihomo)", Tag = "official" });
-            srcCombo.SelectedIndex = settings.CoreSource == "official" ? 1 : 0;
+            var srcCombo = MakeTagCombo(isEn ? "Mihomo Download Source" : "Mihomo 下载来源",
+                [("custom", isEn ? "Dart Custom Core (blakebill/mihomo)" : "定制内核 (blakebill/mihomo)"),
+                 ("official", isEn ? "Official Mihomo (MetaCubeX/mihomo)" : "官方内核 (MetaCubeX/mihomo)")],
+                settings.CoreSource == "official" ? "official" : "custom");
 
             var verStr = status.CoreVersion ?? await ctrl.Core.GetCoreVersionAsync();
-            var pathText = new TextBlock
-            {
-                Text = $"{(verStr != null ? "v" + verStr : (isEn ? "Not installed" : "未安装"))}\n{status.CoreBinaryPath ?? (activeCore == AppConstants.CoreTypeFletch ? ctrl.Core.FletchDirectory : ctrl.Core.CoreDataDirectory)}",
-                FontSize = 12,
-                Foreground = UiKit.SubtleTextBrush(),
-                IsTextSelectionEnabled = true,
-                TextWrapping = TextWrapping.Wrap
-            };
+            var pathText = UiKit.Txt(
+                $"{(verStr != null ? "v" + verStr : (isEn ? "Not installed" : "未安装"))}\n{status.CoreBinaryPath ?? (activeCore == AppConstants.CoreTypeFletch ? ctrl.Core.FletchDirectory : ctrl.Core.CoreDataDirectory)}",
+                size: 12, subtle: true, wrap: true);
+            pathText.IsTextSelectionEnabled = true;
 
             var openDirBtn = new Button { Content = isEn ? "Open Core Folder" : "打开内核目录", CornerRadius = new CornerRadius(6) };
             openDirBtn.Click += (_, _) =>
@@ -55,59 +47,36 @@ public static partial class AppDialogs
                         ? (Path.GetDirectoryName(bin) ?? ctrl.Core.CoreDataDirectory)
                         : (ctrl.Core.ActiveCoreType == AppConstants.CoreTypeFletch ? ctrl.Core.FletchDirectory : ctrl.Core.CoreDataDirectory);
                     Directory.CreateDirectory(targetDir);
-                    Process.Start(new ProcessStartInfo(targetDir) { UseShellExecute = true });
+                    UiKit.TryOpenShellTarget(targetDir);
                 }
                 catch { }
             };
 
             var smartBadge = new BadgeSlot();
             smartBadge.Set(status.KernelSmart ? (isEn ? "Supported" : "支持") : (isEn ? "App-managed" : "客户端接管"), status.KernelSmart ? "pass" : "neutral");
-            var smartRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 8,
-                Children = { new TextBlock { Text = "Kernel Smart:", Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center }, smartBadge }
-            };
+            var smartRow = UiKit.HStack(8, UiKit.Txt("Kernel Smart:", 14), smartBadge);
 
             var geoAccelBadge = new BadgeSlot();
-            var geoAccelRow = new StackPanel
-            {
-                Orientation = Orientation.Horizontal,
-                Spacing = 8,
-                Visibility = Visibility.Collapsed,
-                Children = { new TextBlock { Text = isEn ? "GeoData Engine:" : "GeoData 加速:", Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center }, geoAccelBadge }
-            };
+            var geoAccelRow = UiKit.HStack(8, UiKit.Txt(isEn ? "GeoData Engine:" : "GeoData 加速:", 14), geoAccelBadge);
+            geoAccelRow.Visibility = Visibility.Collapsed;
 
             var progress = new ProgressBar { Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed };
-            var msg = new TextBlock { FontSize = 12, Foreground = UiKit.SubtleTextBrush(), TextWrapping = TextWrapping.Wrap };
+            var msg = UiKit.Txt(size: 12, subtle: true, wrap: true);
 
-            var stack = new StackPanel
-            {
-                Spacing = 12,
-                MinWidth = 440,
-                Children = { coreCombo, srcCombo, pathText, openDirBtn, smartRow, geoAccelRow, progress, msg }
-            };
+            var stack = UiKit.VStack(12, coreCombo, srcCombo, pathText, openDirBtn, smartRow, geoAccelRow, progress, msg);
+            stack.MinWidth = 440;
 
-            var finalRoot = ResolveXamlRoot(root);
-            if (finalRoot == null) return;
-            var dlg = UiKit.CreateDialog(finalRoot, isEn ? "Manage Proxy Core" : "管理运行内核");
+            var dlg = UiKit.CreateDialog(root, isEn ? "Manage Proxy Core" : "管理运行内核");
             dlg.Content = stack;
             dlg.PrimaryButtonText = isEn ? "Download / Update Mihomo" : "下载 / 更新 Mihomo";
             dlg.SecondaryButtonText = isEn ? "Restart Core" : "重启内核";
             dlg.CloseButtonText = isEn ? "Close" : "关闭";
             dlg.DefaultButton = ContentDialogButton.Primary;
 
-            var cts = new CancellationTokenSource();
+            using var cts = new CancellationTokenSource();
             var closed = false;
             Task? activeOp = null;
-            dlg.Closed += (_, _) =>
-            {
-                closed = true;
-                try { cts.Cancel(); } catch { }
-            };
-
-            var downloadingCore = false;
-            var switchingCore = false;
+            var busyCoreOp = false;
             var fletchCheckSeq = 0;
 
             async Task CheckFletchUpdateBannerAsync(string? currentVer)
@@ -118,7 +87,7 @@ public static partial class AppDialogs
                     var proxyPort = ctrl.Core.IsRunning ? ctrl.Store.CurrentMixedPort : 0;
                     var info = await ctrl.Updates.CheckFletchCoreUpdateAsync(currentVer, proxyPort, cts.Token);
                     ctrl.RecordDetectedCoreUpdate(AppConstants.CoreTypeFletch, info.HasUpdate ? info.LatestVersion : null, currentVer);
-                    if (closed || downloadingCore || switchingCore || viewedCore != AppConstants.CoreTypeFletch || seq != fletchCheckSeq)
+                    if (closed || busyCoreOp || viewedCore != AppConstants.CoreTypeFletch || seq != fletchCheckSeq)
                         return;
                     if (info.HasUpdate && !string.IsNullOrWhiteSpace(info.LatestVersion))
                     {
@@ -146,7 +115,7 @@ public static partial class AppDialogs
                 dlg.PrimaryButtonText = pendingCoreInstall
                     ? (isEn ? $"Download & Switch to {coreName}" : $"下载并切换至 {coreName}")
                     : (isEn ? $"Download / Update {coreName}" : $"下载 / 更新 {coreName}");
-                dlg.IsPrimaryButtonEnabled = !downloadingCore && !switchingCore;
+                dlg.IsPrimaryButtonEnabled = !busyCoreOp;
                 var fallbackDir = isFletch ? ctrl.Core.FletchDirectory : ctrl.Core.CoreDataDirectory;
                 pathText.Text = $"{(version != null ? $"{coreName} v{version}" : (isEn ? "Not installed" : "未安装"))}\n{binPath ?? fallbackDir}";
                 smartBadge.Set(
@@ -157,9 +126,8 @@ public static partial class AppDialogs
                     if (liveStatus is { Running: true, GeodataBackend: "fgd-mmap" })
                     {
                         geoAccelBadge.Set(
-                            isEn
-                                ? $"Fast Index · {liveStatus.FgdGeositeCategories} GeoSite / {liveStatus.FgdGeoipCategories} GeoIP"
-                                : $"规则加速已启用 · {liveStatus.FgdGeositeCategories} GeoSite / {liveStatus.FgdGeoipCategories} GeoIP",
+                            isEn ? $"Fast Index · {liveStatus.FgdGeositeCategories} GeoSite / {liveStatus.FgdGeoipCategories} GeoIP"
+                                 : $"规则加速已启用 · {liveStatus.FgdGeositeCategories} GeoSite / {liveStatus.FgdGeoipCategories} GeoIP",
                             "teal");
                     }
                     else if (liveStatus is { Running: true } && !string.IsNullOrEmpty(liveStatus.GeodataBackend))
@@ -194,6 +162,41 @@ public static partial class AppDialogs
                     _ = CheckFletchUpdateBannerAsync(version);
             }
 
+            async Task RunCoreOpAsync(bool showProgress, string startMsg, Func<Task> action, Action? onError = null)
+            {
+                if (busyCoreOp || closed) return;
+                busyCoreOp = true;
+                coreCombo.IsEnabled = false;
+                dlg.IsPrimaryButtonEnabled = false;
+                dlg.IsSecondaryButtonEnabled = false;
+                if (showProgress) { progress.Visibility = Visibility.Visible; progress.Value = 0; }
+                msg.Text = startMsg;
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                activeOp = tcs.Task;
+                try { await action(); }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    if (!closed)
+                    {
+                        msg.Text = ex.Message;
+                        onError?.Invoke();
+                    }
+                }
+                finally
+                {
+                    busyCoreOp = false;
+                    tcs.TrySetResult();
+                    if (!closed)
+                    {
+                        if (showProgress) progress.Visibility = Visibility.Collapsed;
+                        coreCombo.IsEnabled = true;
+                        dlg.IsPrimaryButtonEnabled = true;
+                        dlg.IsSecondaryButtonEnabled = true;
+                    }
+                }
+            }
+
             if (ctrl.Core.ResolveBinaryPathForCore(viewedCore) == null)
                 ApplyCoreModeUi(viewedCore, null, null, false, null, pendingCoreInstall: true);
             else
@@ -201,8 +204,8 @@ public static partial class AppDialogs
 
             coreCombo.SelectionChanged += async (_, _) =>
             {
-                if (closed || switchingCore || downloadingCore) return;
-                var selected = (coreCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? AppConstants.CoreTypeFletch;
+                if (closed || busyCoreOp) return;
+                var selected = SelectedComboTag(coreCombo, AppConstants.CoreTypeFletch);
                 viewedCore = selected;
                 var prev = ctrl.Store.CurrentCoreType;
 
@@ -221,151 +224,82 @@ public static partial class AppDialogs
                     return;
                 }
 
-                switchingCore = true;
-                coreCombo.IsEnabled = false;
-                dlg.IsPrimaryButtonEnabled = false;
-                dlg.IsSecondaryButtonEnabled = false;
-                msg.Text = isEn ? "Switching proxy core..." : "正在切换运行内核...";
-                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                activeOp = tcs.Task;
-                try
-                {
-                    await ctrl.SwitchCoreTypeAsync(selected, cts.Token);
-                    if (!closed)
+                await RunCoreOpAsync(
+                    showProgress: false,
+                    isEn ? "Switching proxy core..." : "正在切换运行内核...",
+                    async () =>
                     {
-                        var nextStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
-                        var nextVer = nextStatus.CoreVersion ?? await ctrl.Core.GetCoreVersionAsync(cts.Token);
-                        msg.Text = isEn
-                            ? $"Switched to {(selected == AppConstants.CoreTypeFletch ? "Fletch Core" : "Mihomo Core")}."
-                            : $"已切换至 {(selected == AppConstants.CoreTypeFletch ? "Fletch 专属内核" : "Mihomo 内核")}。";
-                        ApplyCoreModeUi(selected, nextVer, nextStatus.CoreBinaryPath, nextStatus.KernelSmart, nextStatus, triggerFletchUpdateCheck: selected == AppConstants.CoreTypeFletch);
-                    }
-                }
-                catch (OperationCanceledException) { }
-                catch (Exception ex)
-                {
-                    if (!closed)
-                    {
-                        msg.Text = ex.Message;
-                        viewedCore = prev;
-                        coreCombo.SelectedIndex = prev == AppConstants.CoreTypeMihomo ? 1 : 0;
-                    }
-                }
-                finally
-                {
-                    switchingCore = false;
-                    tcs.TrySetResult();
-                    if (!closed)
-                    {
-                        coreCombo.IsEnabled = true;
-                        dlg.IsSecondaryButtonEnabled = true;
-                        dlg.IsPrimaryButtonEnabled = !downloadingCore;
-                    }
-                }
+                        await ctrl.SwitchCoreTypeAsync(selected, cts.Token);
+                        if (!closed)
+                        {
+                            var nextStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
+                            var nextVer = nextStatus.CoreVersion ?? await ctrl.Core.GetCoreVersionAsync(cts.Token);
+                            msg.Text = isEn
+                                ? $"Switched to {(selected == AppConstants.CoreTypeFletch ? "Fletch Core" : "Mihomo Core")}."
+                                : $"已切换至 {(selected == AppConstants.CoreTypeFletch ? "Fletch 专属内核" : "Mihomo 内核")}。";
+                            ApplyCoreModeUi(selected, nextVer, nextStatus.CoreBinaryPath, nextStatus.KernelSmart, nextStatus, triggerFletchUpdateCheck: selected == AppConstants.CoreTypeFletch);
+                        }
+                    },
+                    onError: () => { viewedCore = prev; SelectComboTag(coreCombo, prev); });
             };
 
             dlg.PrimaryButtonClick += async (_, e) =>
             {
                 e.Cancel = true;
-                if (downloadingCore || switchingCore || closed) return;
-                downloadingCore = true;
                 fletchCheckSeq++;
-                coreCombo.IsEnabled = false;
-                dlg.IsPrimaryButtonEnabled = false;
-                dlg.IsSecondaryButtonEnabled = false;
-                progress.Visibility = Visibility.Visible;
-                progress.Value = 0;
-                msg.Text = isEn ? "Downloading and verifying SHA-256..." : "正在下载并校验 SHA-256...";
-                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                activeOp = tcs.Task;
-                try
-                {
-                    var targetCore = viewedCore;
-                    var isFletch = targetCore == AppConstants.CoreTypeFletch;
-                    var src = isFletch ? "" : ((srcCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "custom");
-                    if (!isFletch)
-                        ctrl.Store.UpdateSettings(s => s.CoreSource = src);
-
-                    var needInstallAndSwitch =
-                        ctrl.Store.CurrentCoreType != targetCore ||
-                        ctrl.Core.ResolveBinaryPathForCore(targetCore) == null;
-
-                    var stageProgress = new Progress<(double Progress, string Stage)>(u =>
+                await RunCoreOpAsync(
+                    showProgress: true,
+                    isEn ? "Downloading and verifying SHA-256..." : "正在下载并校验 SHA-256...",
+                    async () =>
                     {
+                        var targetCore = viewedCore;
+                        var isFletch = targetCore == AppConstants.CoreTypeFletch;
+                        var src = isFletch ? "" : SelectedComboTag(srcCombo, "custom");
+                        if (!isFletch) ctrl.Store.UpdateSettings(s => s.CoreSource = src);
+
+                        var needInstallAndSwitch =
+                            ctrl.Store.CurrentCoreType != targetCore ||
+                            ctrl.Core.ResolveBinaryPathForCore(targetCore) == null;
+
+                        var stageProgress = new Progress<(double Progress, string Stage)>(u =>
+                        {
+                            if (!closed) { progress.Value = Math.Clamp(u.Progress * 100, 0, 100); msg.Text = u.Stage; }
+                        });
+                        var pctProgress = new Progress<double>(p => { if (!closed) progress.Value = Math.Clamp(p * 100, 0, 100); });
+
+                        var ver = (isFletch, needInstallAndSwitch) switch
+                        {
+                            (true, true) => await ctrl.InstallAndSwitchToFletchAsync(stageProgress, cts.Token),
+                            (true, false) => await ctrl.UpdateFletchCoreSafelyAsync(pctProgress, cts.Token),
+                            (false, true) => await ctrl.InstallAndSwitchToMihomoAsync(src, stageProgress, cts.Token),
+                            (false, false) => await ctrl.UpdateCoreSafelyAsync(src, pctProgress, cts.Token)
+                        };
+
                         if (!closed)
                         {
-                            progress.Value = Math.Clamp(u.Progress * 100, 0, 100);
-                            msg.Text = u.Stage;
+                            var nextStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
+                            var (kSmart, _) = ctrl.Core.GetCachedKernelSmart();
+                            var name = isFletch ? "Fletch" : "Mihomo";
+                            msg.Text = needInstallAndSwitch
+                                ? (isEn ? $"Downloaded and switched to {name} v{ver}." : $"已下载并切换至 {name} v{ver}。")
+                                : (isEn ? $"Updated {(isFletch ? "Fletch Core" : "Mihomo")} to v{ver}." : $"已更新至 {name} v{ver}。");
+                            ApplyCoreModeUi(targetCore, ver, ctrl.Core.ResolveBinaryPath(bypassCache: true), nextStatus.KernelSmart || kSmart, nextStatus);
                         }
+                        ctrl.RaiseStateChanged();
                     });
-                    var pctProgress = new Progress<double>(p => { if (!closed) progress.Value = Math.Clamp(p * 100, 0, 100); });
-
-                    var ver = (isFletch, needInstallAndSwitch) switch
-                    {
-                        (true, true) => await ctrl.InstallAndSwitchToFletchAsync(stageProgress, cts.Token),
-                        (true, false) => await ctrl.UpdateFletchCoreSafelyAsync(pctProgress, cts.Token),
-                        (false, true) => await ctrl.InstallAndSwitchToMihomoAsync(src, stageProgress, cts.Token),
-                        (false, false) => await ctrl.UpdateCoreSafelyAsync(src, pctProgress, cts.Token)
-                    };
-
-                    if (!closed)
-                    {
-                        var nextStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
-                        var (kSmart, _) = ctrl.Core.GetCachedKernelSmart();
-                        var name = isFletch ? "Fletch" : "Mihomo";
-                        msg.Text = needInstallAndSwitch
-                            ? (isEn ? $"Downloaded and switched to {name} v{ver}." : $"已下载并切换至 {name} v{ver}。")
-                            : (isEn ? $"Updated {(isFletch ? "Fletch Core" : "Mihomo")} to v{ver}." : $"已更新至 {name} v{ver}。");
-                        ApplyCoreModeUi(targetCore, ver, ctrl.Core.ResolveBinaryPath(bypassCache: true), nextStatus.KernelSmart || kSmart, nextStatus);
-                    }
-                    ctrl.RaiseStateChanged();
-                }
-                catch (OperationCanceledException) { }
-                catch (Exception ex)
-                {
-                    if (!closed) msg.Text = ex.Message;
-                }
-                finally
-                {
-                    downloadingCore = false;
-                    tcs.TrySetResult();
-                    if (!closed)
-                    {
-                        progress.Visibility = Visibility.Collapsed;
-                        coreCombo.IsEnabled = true;
-                        dlg.IsPrimaryButtonEnabled = !switchingCore;
-                        dlg.IsSecondaryButtonEnabled = true;
-                    }
-                }
             };
 
-            dlg.SecondaryButtonClick += async (_, e) =>
+            BindDeferredClick(dlg, false, async _ =>
             {
-                var d = e.GetDeferral();
                 try
                 {
                     if (ctrl.Core.IsRunning) await ctrl.RestartCoreIfRunningAsync(cts.Token);
                     else await ctrl.StartCoreAsync(cts.Token);
                 }
-                catch (OperationSupersededException) { }
                 catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
-                catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); }
-                finally { d.Complete(); }
-            };
+            }, toastCtrl: ctrl, cancelOnError: false);
 
-            try
-            {
-                await ShowDialogSerializedAsync(dlg);
-            }
-            finally
-            {
-                try { cts.Cancel(); } catch { }
-                if (activeOp != null)
-                {
-                    try { await activeOp; } catch { }
-                }
-                cts.Dispose();
-            }
+            await ShowDialogCancellableAsync(dlg, cts, () => activeOp, () => closed = true);
         });
 
     // 5. Smart Regions Dialog
@@ -382,14 +316,7 @@ public static partial class AppDialogs
             var checks = new List<CheckBox>();
             var listPanel = new StackPanel { Spacing = 8 };
             if (regions.Count == 0)
-            {
-                listPanel.Children.Add(new TextBlock
-                {
-                    Text = isEn ? "No nodes available to classify by region." : "当前配置暂无可识别地区的节点。",
-                    Foreground = UiKit.SubtleTextBrush(),
-                    FontSize = 12
-                });
-            }
+                listPanel.Children.Add(UiKit.Txt(isEn ? "No nodes available to classify by region." : "当前配置暂无可识别地区的节点。", 12, subtle: true));
             foreach (var r in regions)
             {
                 var cb = new CheckBox
@@ -407,43 +334,30 @@ public static partial class AppDialogs
             btnAll.Click += (_, _) => { foreach (var c in checks) c.IsChecked = true; };
             btnClear.Click += (_, _) => { foreach (var c in checks) c.IsChecked = false; };
 
-            var bar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { btnAll, btnClear } };
-            var body = new StackPanel { Spacing = 12, MinWidth = 400, Children = { bar, MakeDialogScroll(listPanel, maxHeight: 360) } };
+            var body = UiKit.VStack(12, UiKit.HStack(8, btnAll, btnClear), MakeDialogScroll(listPanel, maxHeight: 360));
+            body.MinWidth = 400;
 
-            var finalRoot = ResolveXamlRoot(root);
-            if (finalRoot == null) return;
-            var dlg = UiKit.CreateDialog(finalRoot, isEn ? "Smart Candidate Regions" : "Smart 候选地区范围");
+            var dlg = UiKit.CreateDialog(root, isEn ? "Smart Candidate Regions" : "Smart 候选地区范围");
             dlg.Content = body;
             dlg.PrimaryButtonText = isEn ? "Apply" : "应用";
             dlg.CloseButtonText = isEn ? "Cancel" : "取消";
             dlg.DefaultButton = ContentDialogButton.Primary;
 
-            dlg.PrimaryButtonClick += async (_, e) =>
+            BindDeferredClick(dlg, true, async e =>
             {
                 if (checks.Count == 0) return;
-                var d = e.GetDeferral();
-                try
-                {
-                    var picked = checks.Where(c => c.IsChecked == true).Select(c => (string)c.Tag).ToList();
-                    if (picked.Count == 0)
-                    {
-                        e.Cancel = true;
-                        ctrl.RaiseToast(isEn ? "Select at least one region." : "请至少选择一个地区。", true);
-                        return;
-                    }
-                    var saveList = picked.Count == checks.Count ? [] : picked;
-                    ctrl.Store.UpdateSettings(s => s.SmartRegions = saveList);
-                    await ctrl.RestartCoreIfRunningAsync();
-                    ctrl.RaiseStateChanged();
-                }
-                catch (OperationSupersededException) { }
-                catch (Exception ex)
+                var picked = checks.Where(c => c.IsChecked == true).Select(c => (string)c.Tag).ToList();
+                if (picked.Count == 0)
                 {
                     e.Cancel = true;
-                    ctrl.RaiseToast(ex.Message, true);
+                    ctrl.RaiseToast(isEn ? "Select at least one region." : "请至少选择一个地区。", true);
+                    return;
                 }
-                finally { d.Complete(); }
-            };
+                var saveList = picked.Count == checks.Count ? [] : picked;
+                ctrl.Store.UpdateSettings(s => s.SmartRegions = saveList);
+                await ctrl.RestartCoreIfRunningAsync();
+                ctrl.RaiseStateChanged();
+            }, toastCtrl: ctrl);
 
             await ShowDialogSerializedAsync(dlg);
         });
@@ -457,17 +371,13 @@ public static partial class AppDialogs
             var fgdBannerHost = new Border { Visibility = Visibility.Collapsed };
             var listPanel = new StackPanel { Spacing = 8 };
             var progress = new ProgressBar { Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed };
-            var statusText = new TextBlock { FontSize = 12, Foreground = UiKit.SubtleTextBrush(), TextWrapping = TextWrapping.Wrap };
+            var statusText = UiKit.Txt(size: 12, subtle: true, wrap: true);
 
             void RenderInventory(List<GeoDataFileInfo> items, CoreRuntimeStatus? liveStatus)
             {
                 if (liveStatus is { Running: true, CoreType: AppConstants.CoreTypeFletch })
                 {
                     var isMmap = string.Equals(liveStatus.GeodataBackend, "fgd-mmap", StringComparison.OrdinalIgnoreCase);
-                    var bannerRow = new Grid { ColumnSpacing = 8 };
-                    bannerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                    bannerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
                     var title = isMmap
                         ? (isEn
                             ? $"Fletch fast rule index active · {liveStatus.FgdGeositeCategories} GeoSite · {liveStatus.FgdGeoipCategories} GeoIP"
@@ -476,20 +386,9 @@ public static partial class AppDialogs
                             ? "Fletch is in standard rule mode; update fletch.fgd to enable fast rule index"
                             : "Fletch 当前为常规规则读取模式，更新 fletch.fgd 即可启用规则加速");
 
-                    var lbl = new TextBlock
-                    {
-                        Text = title,
-                        FontSize = 12,
-                        FontWeight = FontWeights.SemiBold,
-                        Foreground = UiKit.PrimaryTextBrush(),
-                        TextWrapping = TextWrapping.Wrap,
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    var accelBadge = UiKit.MakeBadge(isMmap ? (isEn ? "Fast Index" : "规则加速") : (isEn ? "Standard" : "常规模式"), isMmap ? "teal" : "warn");
-                    Grid.SetColumn(lbl, 0);
-                    Grid.SetColumn(accelBadge, 1);
-                    bannerRow.Children.Add(lbl);
-                    bannerRow.Children.Add(accelBadge);
+                    var bannerRow = UiKit.Cols("1*,Auto", 8,
+                        UiKit.Txt(title, 12, semi: true, wrap: true),
+                        UiKit.MakeBadge(isMmap ? (isEn ? "Fast Index" : "规则加速") : (isEn ? "Standard" : "常规模式"), isMmap ? "teal" : "warn"));
                     fgdBannerHost.Child = UiKit.MakeSubPanel(bannerRow, new Thickness(12, 8, 12, 8), 8);
                     fgdBannerHost.Visibility = Visibility.Visible;
                 }
@@ -505,10 +404,6 @@ public static partial class AppDialogs
                     var isFgd = string.Equals(item.Name, AppConstants.FletchGeoDataFileName, StringComparison.OrdinalIgnoreCase);
                     if (activeIsFletch != isFgd) continue;
 
-                    var row = new Grid { ColumnSpacing = 8 };
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
                     var meta = item.Size > 0 ? I18n.FormatBytes(item.Size) : "-";
                     if (isFgd && (item.GeositeCategories > 0 || item.GeoipCategories > 0))
                     {
@@ -516,43 +411,29 @@ public static partial class AppDialogs
                             ? $"{meta} · {item.GeositeCategories} GeoSite / {item.GeoipCategories} GeoIP / ASN"
                             : $"{meta} · {item.GeositeCategories} GeoSite / {item.GeoipCategories} GeoIP";
                     }
-                    var txt = new TextBlock
-                    {
-                        Text = $"{item.Name}  ({meta})",
-                        Foreground = UiKit.PrimaryTextBrush(),
-                        VerticalAlignment = VerticalAlignment.Center,
-                        TextTrimming = TextTrimming.CharacterEllipsis
-                    };
-
                     var (badgeText, badgeStyle) = ResolveGeoBadge(item, isFgd, liveStatus, isEn);
-                    var badge = UiKit.MakeBadge(badgeText, badgeStyle);
-                    Grid.SetColumn(badge, 1);
-                    row.Children.Add(txt);
-                    row.Children.Add(badge);
+                    var row = UiKit.Cols("1*,Auto", 8,
+                        UiKit.Txt($"{item.Name}  ({meta})", 14, ellipsis: true),
+                        UiKit.MakeBadge(badgeText, badgeStyle));
                     listPanel.Children.Add(UiKit.MakePanel(row, new Thickness(12, 8, 12, 8), 8));
                 }
             }
 
-            var geoCts = new CancellationTokenSource();
+            using var geoCts = new CancellationTokenSource();
             var geoClosed = false;
             Task? activeGeoOp = null;
 
-            var body = new StackPanel { Spacing = 12, MinWidth = 460, Children = { fgdBannerHost, listPanel, progress, statusText } };
+            var body = UiKit.VStack(12, fgdBannerHost, listPanel, progress, statusText);
+            body.MinWidth = 460;
             var canRebuildFromDat = ctrl.Core.ActiveCoreType == AppConstants.CoreTypeFletch &&
                 fletchInstalled &&
                 ctrl.Core.HasValidDatGeoFiles();
             var dlg = UiKit.CreateDialog(root, "GeoData");
             dlg.Content = body;
             dlg.PrimaryButtonText = isEn ? "Update GeoData" : "更新 GeoData";
-            if (canRebuildFromDat)
-                dlg.SecondaryButtonText = isEn ? "Rebuild Rule Index" : "重建规则索引";
+            if (canRebuildFromDat) dlg.SecondaryButtonText = isEn ? "Rebuild Rule Index" : "重建规则索引";
             dlg.CloseButtonText = isEn ? "Close" : "关闭";
             dlg.DefaultButton = ContentDialogButton.Primary;
-            dlg.Closed += (_, _) =>
-            {
-                geoClosed = true;
-                try { geoCts.Cancel(); } catch { }
-            };
 
             var busyGeo = false;
 
@@ -648,19 +529,7 @@ public static partial class AppDialogs
                     });
             };
 
-            try
-            {
-                await ShowDialogSerializedAsync(dlg);
-            }
-            finally
-            {
-                try { geoCts.Cancel(); } catch { }
-                if (activeGeoOp != null)
-                {
-                    try { await activeGeoOp; } catch { }
-                }
-                geoCts.Dispose();
-            }
+            await ShowDialogCancellableAsync(dlg, geoCts, () => activeGeoOp, () => geoClosed = true);
         });
 
     private static (string Text, string Style) ResolveGeoBadge(GeoDataFileInfo item, bool isFgd, CoreRuntimeStatus? liveStatus, bool isEn)
@@ -708,40 +577,19 @@ public static partial class AppDialogs
             var showSysCheck = new CheckBox { Content = isEn ? "Include system packages" : "显示系统组件", IsChecked = false };
 
             var loadingRing = new ProgressRing { Width = 24, Height = 24, IsActive = true, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            var emptyText = new TextBlock
-            {
-                Text = isEn ? "No matching UWP packages." : "未找到匹配的 UWP 应用。",
-                FontSize = 12.5,
-                Foreground = UiKit.SubtleTextBrush(),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Visibility = Visibility.Collapsed
-            };
+            var emptyText = UiKit.Txt(isEn ? "No matching UWP packages." : "未找到匹配的 UWP 应用。", 12.5, subtle: true);
+            emptyText.HorizontalAlignment = HorizontalAlignment.Center;
+            emptyText.Visibility = Visibility.Collapsed;
 
             var allApps = new List<UwpAppItem>();
             var filteredApps = new List<UwpAppItem>();
             var initialExemptSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var selectedSids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            var rowFactory = new PooledElementFactory(() => new UwpCheckRowControl((sid, isChecked) =>
-            {
-                if (isChecked) selectedSids.Add(sid);
-                else selectedSids.Remove(sid);
-            }), maxPool: 24);
-
-            var repeater = new ItemsRepeater
-            {
-                Layout = new StackLayout { Spacing = 4 },
-                ItemTemplate = rowFactory
-            };
-            repeater.ElementPrepared += (_, e) =>
-            {
-                if (e.Element is UwpCheckRowControl row && e.Index >= 0 && e.Index < filteredApps.Count)
-                {
-                    var item = filteredApps[e.Index];
-                    row.Bind(item, selectedSids.Contains(item.Sid));
-                }
-            };
+            var (repeater, rowFactory) = UiKit.CreatePooledRepeater(
+                () => new UwpCheckRowControl((sid, isChecked) => { if (isChecked) selectedSids.Add(sid); else selectedSids.Remove(sid); }),
+                (row, idx) => { if (idx >= 0 && idx < filteredApps.Count) row.Bind(filteredApps[idx], selectedSids.Contains(filteredApps[idx].Sid)); },
+                spacing: 4, maxPool: 24);
 
             var renderedCount = -1;
             void RenderFiltered()
@@ -756,10 +604,7 @@ public static partial class AppDialogs
                 UiKit.SyncRepeater(repeater, filteredApps.Count, ref renderedCount, (el, idx) =>
                 {
                     if (el is UwpCheckRowControl row)
-                    {
-                        var item = filteredApps[idx];
-                        row.Bind(item, selectedSids.Contains(item.Sid));
-                    }
+                        row.Bind(filteredApps[idx], selectedSids.Contains(filteredApps[idx].Sid));
                 });
                 emptyText.Visibility = loadingRing.Visibility == Visibility.Collapsed && filteredApps.Count == 0
                     ? Visibility.Visible
@@ -772,19 +617,14 @@ public static partial class AppDialogs
             showSysCheck.Unchecked += (_, _) => RenderFiltered();
 
             var listHost = new Grid { Height = 340, Children = { MakeDialogScroll(repeater), loadingRing, emptyText } };
-
-            var body = new StackPanel { Spacing = 10, MinWidth = 460, Children = { searchBox, showSysCheck } };
+            var body = UiKit.VStack(10, searchBox, showSysCheck);
+            body.MinWidth = 460;
             if (!AdminService.IsAdministrator())
             {
-                body.Children.Add(new TextBlock
-                {
-                    Text = isEn
-                        ? "Modifying exemptions requires Administrator UAC approval and a brief restart."
-                        : "修改回环豁免需要管理员授权（UAC）并短暂重启应用。",
-                    FontSize = 11.5,
-                    Foreground = UiKit.SubtleTextBrush(),
-                    TextWrapping = TextWrapping.Wrap
-                });
+                body.Children.Add(UiKit.Txt(
+                    isEn ? "Modifying exemptions requires Administrator UAC approval and a brief restart."
+                         : "修改回环豁免需要管理员授权（UAC）并短暂重启应用。",
+                    11.5, subtle: true, wrap: true));
             }
             body.Children.Add(listHost);
 
@@ -815,11 +655,7 @@ public static partial class AppDialogs
                         allApps = t.Result;
                         foreach (var a in allApps)
                         {
-                            if (a.Exempt)
-                            {
-                                initialExemptSids.Add(a.Sid);
-                                selectedSids.Add(a.Sid);
-                            }
+                            if (a.Exempt) { initialExemptSids.Add(a.Sid); selectedSids.Add(a.Sid); }
                         }
                         dlg.IsPrimaryButtonEnabled = true;
                         RenderFiltered();
@@ -832,50 +668,38 @@ public static partial class AppDialogs
                 });
             }, TaskScheduler.Default);
 
-            dlg.PrimaryButtonClick += async (_, e) =>
+            var shouldExitForElevation = false;
+            BindDeferredClick(dlg, true, async e =>
             {
-                var d = e.GetDeferral();
                 var picked = selectedSids.ToList();
-                var shouldExitForElevation = false;
-                try
+                if (initialExemptSids.SetEquals(picked))
                 {
-                    if (initialExemptSids.SetEquals(picked))
-                    {
-                        ctrl.RaiseToast(isEn ? "No UWP loopback changes to apply." : "UWP 回环豁免无变动。", false);
-                        return;
-                    }
+                    ctrl.RaiseToast(isEn ? "No UWP loopback changes to apply." : "UWP 回环豁免无变动。", false);
+                    return;
+                }
 
-                    if (!AdminService.IsAdministrator())
-                    {
-                        ctrl.Store.SetPendingUwpSids(picked);
-                        if (await ctrl.RelaunchElevatedAndShutdownAsync(forTun: false))
-                        {
-                            shouldExitForElevation = true;
-                        }
-                        else
-                        {
-                            ctrl.Store.SetPendingUwpSids(null);
-                            ctrl.RaiseToast(isEn ? "Administrator authorization was canceled." : "已取消管理员授权，未应用更改。", true);
-                            e.Cancel = true;
-                        }
-                    }
+                if (!AdminService.IsAdministrator())
+                {
+                    ctrl.Store.SetPendingUwpSids(picked);
+                    if (await ctrl.RelaunchElevatedAndShutdownAsync(forTun: false))
+                        shouldExitForElevation = true;
                     else
                     {
-                        await ctrl.Uwp.ApplyExemptionsAsync(picked);
-                        ctrl.RaiseToast(isEn ? "UWP loopback updated." : "UWP 回环豁免已更新。", false);
+                        ctrl.Store.SetPendingUwpSids(null);
+                        ctrl.RaiseToast(isEn ? "Administrator authorization was canceled." : "已取消管理员授权，未应用更改。", true);
+                        e.Cancel = true;
                     }
                 }
-                catch (Exception ex)
+                else
                 {
-                    ctrl.RaiseToast(ex.Message, true);
-                    e.Cancel = true;
+                    await ctrl.Uwp.ApplyExemptionsAsync(picked);
+                    ctrl.RaiseToast(isEn ? "UWP loopback updated." : "UWP 回环豁免已更新。", false);
                 }
-                finally { d.Complete(); }
-                if (shouldExitForElevation)
-                    App.CurrentApp.ExitAfterControllerShutdown();
-            };
+            }, toastCtrl: ctrl);
 
             await ShowDialogSerializedAsync(dlg);
+            if (shouldExitForElevation)
+                App.CurrentApp.ExitAfterControllerShutdown();
         });
 
     private sealed partial class UwpCheckRowControl : CheckBox

@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Buffers.Text;
-using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.CompilerServices;
@@ -14,7 +13,6 @@ using Dart.Core.Models;
 using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
-using Microsoft.Win32.SafeHandles;
 
 namespace Dart.Core.Runtime;
 
@@ -23,18 +21,33 @@ public static partial class ElevatedTunHelperServer
     private static CancellationTokenSource? _serviceStopCts;
     private static nint _serviceStatusHandle;
 
-    // ==================== WINDOWS SERVICE HOST (NT AUTHORITY\SYSTEM) ====================
+    private sealed class ManagedCoreSlot : IAsyncDisposable
+    {
+        public readonly nint JobHandle = Win32Native.CreateKillOnCloseJobObject();
+        public readonly Lock Gate = new();
+        private Process? _activeCore;
+
+        public Process? Get() { lock (Gate) return _activeCore; }
+        public void Set(Process? proc) { lock (Gate) _activeCore = proc; }
+
+        public Task StopAsync()
+        {
+            Process? proc;
+            lock (Gate) { proc = _activeCore; _activeCore = null; }
+            return TerminateCoreProcessGracefullyAsync(proc);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await StopAsync().ConfigureAwait(false);
+            if (JobHandle != 0) Win32Native.CloseHandle(JobHandle);
+        }
+    }
 
     private static int RunAsWindowsService(string ownerSid)
     {
-        try
-        {
-            _serviceOwnerSid = new SecurityIdentifier(ownerSid.Trim()).Value;
-        }
-        catch
-        {
-            return 2;
-        }
+        try { _serviceOwnerSid = new SecurityIdentifier(ownerSid.Trim()).Value; }
+        catch { return 2; }
 
         var namePtr = Marshal.StringToHGlobalUni(ServiceName);
         try
@@ -48,14 +61,10 @@ public static partial class ElevatedTunHelperServer
                     lpServiceProc = (nint)(delegate* unmanaged[Stdcall]<uint, nint, void>)&ServiceMainNative
                 };
                 table[1] = default;
-
                 return StartServiceCtrlDispatcherW((nint)table) ? 0 : Marshal.GetLastWin32Error();
             }
         }
-        finally
-        {
-            Marshal.FreeHGlobal(namePtr);
-        }
+        finally { Marshal.FreeHGlobal(namePtr); }
     }
 
     private static void ReportServiceStatus(uint state, uint exitCode = 0, uint checkPoint = 0, uint waitHint = 0)
@@ -66,9 +75,8 @@ public static partial class ElevatedTunHelperServer
         {
             dwServiceType = SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState = state,
-            dwControlsAccepted = state == SERVICE_RUNNING ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0,
+            dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0,
             dwWin32ExitCode = exitCode,
-            dwServiceSpecificExitCode = 0,
             dwCheckPoint = checkPoint,
             dwWaitHint = waitHint
         };
@@ -101,17 +109,9 @@ public static partial class ElevatedTunHelperServer
         Volatile.Write(ref _serviceStopCts, stopCts);
 
         nint statusHandle;
-        unsafe
-        {
-            statusHandle = RegisterServiceCtrlHandlerExW(ServiceName, &ServiceHandlerExNative, 0);
-        }
-        if (statusHandle == 0)
-        {
-            Volatile.Write(ref _serviceStopCts, null);
-            return;
-        }
+        unsafe { statusHandle = RegisterServiceCtrlHandlerExW(ServiceName, &ServiceHandlerExNative, 0); }
+        if (statusHandle == 0) { Volatile.Write(ref _serviceStopCts, null); return; }
         Volatile.Write(ref _serviceStatusHandle, statusHandle);
-
         ReportServiceStatus(SERVICE_START_PENDING, 0, 1, 5000);
 
         uint finalExit = 0;
@@ -120,17 +120,12 @@ public static partial class ElevatedTunHelperServer
             var reportedRunning = false;
             RunServicePipeLoopAsync(_serviceOwnerSid, stopCts.Token, () =>
             {
-                if (!reportedRunning)
-                {
-                    reportedRunning = true;
-                    ReportServiceStatus(SERVICE_RUNNING);
-                }
+                if (reportedRunning) return;
+                reportedRunning = true;
+                ReportServiceStatus(SERVICE_RUNNING);
             }).GetAwaiter().GetResult();
         }
-        catch
-        {
-            finalExit = 1;
-        }
+        catch { finalExit = 1; }
         finally
         {
             ReportServiceStatus(SERVICE_STOPPED, finalExit);
@@ -142,95 +137,47 @@ public static partial class ElevatedTunHelperServer
     private static async Task RunServicePipeLoopAsync(string ownerSid, CancellationToken serviceStopToken, Action? onInitialPipeBound = null)
     {
         var pipeName = BuildServicePipeName(ownerSid);
-        var jobHandle = Win32Native.CreateKillOnCloseJobObject();
-        var procGate = new Lock();
-        Process? activeCore = null;
+        await using var slot = new ManagedCoreSlot();
         var servedAnyClient = false;
 
-        async Task StopActiveCoreAsync()
+        while (!serviceStopToken.IsCancellationRequested)
         {
-            Process? proc;
-            lock (procGate)
+            using var server = CreateRestrictedPipeServer(pipeName, ownerSid);
+            onInitialPipeBound?.Invoke();
+            onInitialPipeBound = null;
+            try
             {
-                proc = activeCore;
-                activeCore = null;
+                using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(serviceStopToken);
+                acceptCts.CancelAfter(servedAnyClient ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(20));
+                await server.WaitForConnectionAsync(acceptCts.Token).ConfigureAwait(false);
             }
-            await TerminateCoreProcessGracefullyAsync(proc).ConfigureAwait(false);
-        }
+            catch (OperationCanceledException) { break; }
 
-        try
-        {
-            while (!serviceStopToken.IsCancellationRequested)
+            var clientPid = 0u;
+            try { GetNamedPipeClientProcessId(server.SafePipeHandle, out clientPid); } catch { }
+
+            using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(serviceStopToken);
+            if (clientPid > 0)
             {
-                using var server = CreateRestrictedPipeServer(pipeName, ownerSid);
-                onInitialPipeBound?.Invoke();
-                onInitialPipeBound = null;
-                try
+                var pidCopy = (int)clientPid;
+                _ = Task.Run(async () =>
                 {
-                    using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(serviceStopToken);
-                    // On cold start wait up to 20s for the launching GUI; once a GUI session ends,
-                    // wait 4s for any fast reconnect before auto-stopping the on-demand service cleanly.
-                    acceptCts.CancelAfter(servedAnyClient ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(20));
-                    await server.WaitForConnectionAsync(acceptCts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-
-                var clientPid = 0u;
-                try { GetNamedPipeClientProcessId(server.SafePipeHandle, out clientPid); } catch { }
-
-                using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(serviceStopToken);
-                if (clientPid > 0)
-                {
-                    var pidCopy = (int)clientPid;
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            using var p = Process.GetProcessById(pidCopy);
-                            await p.WaitForExitAsync(sessionCts.Token).ConfigureAwait(false);
-                        }
-                        catch { }
-                        finally
-                        {
-                            try { sessionCts.Cancel(); } catch { }
-                        }
-                    });
-                }
-
-                // Identity verification runs inside ServeConnectedClientAsync immediately after reading
-                // the first request line (Win32 ImpersonateNamedPipeClient requires >= 1 byte read first).
-                var (explicitQuit, authorized) = await ServeConnectedClientAsync(
-                    server,
-                    expectedAuthToken: null,
-                    verifyOwnerSid: ownerSid,
-                    jobHandle,
-                    procGate,
-                    () => { lock (procGate) return activeCore; },
-                    p => { lock (procGate) activeCore = p; },
-                    StopActiveCoreAsync,
-                    sessionCts.Token,
-                    pinnedCorePath: ProtectedServiceFletchPath).ConfigureAwait(false);
-
-                try { sessionCts.Cancel(); } catch { }
-
-                if (authorized)
-                    servedAnyClient = true;
-
-                await StopActiveCoreAsync().ConfigureAwait(false);
-                try { if (server.IsConnected) server.Disconnect(); } catch { }
-
-                if (explicitQuit)
-                    break;
+                    try { using var p = Process.GetProcessById(pidCopy); await p.WaitForExitAsync(sessionCts.Token).ConfigureAwait(false); }
+                    catch { }
+                    finally { try { sessionCts.Cancel(); } catch { } }
+                });
             }
-        }
-        finally
-        {
-            await StopActiveCoreAsync().ConfigureAwait(false);
-            if (jobHandle != 0)
-                Win32Native.CloseHandle(jobHandle);
+
+            var (explicitQuit, authorized) = await ServeConnectedClientAsync(
+                server, null, ownerSid, slot.JobHandle, slot.Gate, slot.Get, slot.Set, slot.StopAsync,
+                sessionCts.Token, pinnedCorePath: ProtectedServiceFletchPath).ConfigureAwait(false);
+
+            try { sessionCts.Cancel(); } catch { }
+            if (authorized) servedAnyClient = true;
+
+            await slot.StopAsync().ConfigureAwait(false);
+            try { if (server.IsConnected) server.Disconnect(); } catch { }
+            if (explicitQuit) break;
         }
     }
 
@@ -242,59 +189,36 @@ public static partial class ElevatedTunHelperServer
             server.RunAsClient(() =>
             {
                 using var id = WindowsIdentity.GetCurrent();
-                var userSid = id.User?.Value;
-                if (string.Equals(userSid, ownerSid, StringComparison.OrdinalIgnoreCase))
-                {
-                    authorized = true;
-                    return;
-                }
-                var principal = new WindowsPrincipal(id);
-                if (principal.IsInRole(WindowsBuiltInRole.Administrator))
-                    authorized = true;
+                authorized = string.Equals(id.User?.Value, ownerSid, StringComparison.OrdinalIgnoreCase) ||
+                    new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
             });
         }
-        catch
-        {
-            authorized = false;
-        }
+        catch { authorized = false; }
         return authorized;
     }
 
-    // ==================== STANDALONE HELPER MODE (FOR ISOLATED TESTS) ====================
-
+    // Standalone one-shot pipe helper mode (`--tun-helper`, for isolated tests)
     private static int RunStandaloneHelper(string[] args)
     {
         int.TryParse(ReadArgValue(args, "--parent-pid"), out var parentPid);
         var pipeName = ReadArgValue(args, "--pipe");
         var authFile = ReadArgValue(args, "--auth-file");
         var userSidStr = ReadArgValue(args, "--user-sid");
-
-        if (parentPid <= 0 || string.IsNullOrWhiteSpace(pipeName) || string.IsNullOrWhiteSpace(authFile))
-            return 2;
+        if (parentPid <= 0 || string.IsNullOrWhiteSpace(pipeName) || string.IsNullOrWhiteSpace(authFile)) return 2;
 
         string expectedToken;
         try { expectedToken = File.ReadAllText(authFile, Encoding.UTF8).Trim(); }
         catch { return 3; }
         finally { try { File.Delete(authFile); } catch { } }
 
-        if (expectedToken.Length < 32)
-            return 4;
-
-        try
-        {
-            return RunStandaloneAsync(parentPid, pipeName, expectedToken, userSidStr).GetAwaiter().GetResult();
-        }
-        catch
-        {
-            return 1;
-        }
+        if (expectedToken.Length < 32) return 4;
+        try { return RunStandaloneAsync(parentPid, pipeName, expectedToken, userSidStr).GetAwaiter().GetResult(); }
+        catch { return 1; }
     }
 
     private static async Task<int> RunStandaloneAsync(int parentPid, string pipeName, string expectedToken, string userSidStr)
     {
-        var jobHandle = Win32Native.CreateKillOnCloseJobObject();
-        var procGate = new Lock();
-        Process? activeCore = null;
+        await using var slot = new ManagedCoreSlot();
         using var shutdownCts = new CancellationTokenSource();
 
         _ = Task.Run(() =>
@@ -304,44 +228,18 @@ public static partial class ElevatedTunHelperServer
             finally { try { shutdownCts.Cancel(); } catch { } }
         });
 
-        async Task StopCoreAsync()
+        using var server = CreateRestrictedPipeServer(pipeName, userSidStr);
+        using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCts.Token))
         {
-            Process? proc;
-            lock (procGate) { proc = activeCore; activeCore = null; }
-            await TerminateCoreProcessGracefullyAsync(proc).ConfigureAwait(false);
+            connectCts.CancelAfter(TimeSpan.FromSeconds(20));
+            await server.WaitForConnectionAsync(connectCts.Token).ConfigureAwait(false);
         }
 
-        try
-        {
-            using var server = CreateRestrictedPipeServer(pipeName, userSidStr);
-            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCts.Token))
-            {
-                connectCts.CancelAfter(TimeSpan.FromSeconds(20));
-                await server.WaitForConnectionAsync(connectCts.Token).ConfigureAwait(false);
-            }
-
-            await ServeConnectedClientAsync(
-                server,
-                expectedToken,
-                verifyOwnerSid: null,
-                jobHandle,
-                procGate,
-                () => { lock (procGate) return activeCore; },
-                p => { lock (procGate) activeCore = p; },
-                StopCoreAsync,
-                shutdownCts.Token).ConfigureAwait(false);
-
-            return 0;
-        }
-        finally
-        {
-            await StopCoreAsync().ConfigureAwait(false);
-            if (jobHandle != 0)
-                Win32Native.CloseHandle(jobHandle);
-        }
+        await ServeConnectedClientAsync(
+            server, expectedToken, null, slot.JobHandle, slot.Gate, slot.Get, slot.Set, slot.StopAsync,
+            shutdownCts.Token).ConfigureAwait(false);
+        return 0;
     }
-
-    // ==================== SHARED PIPE SERVER ENGINE ====================
 
     private static readonly string[] AllowedGeoDataSyncFiles =
     [
@@ -357,6 +255,9 @@ public static partial class ElevatedTunHelperServer
     internal static PipeSecurity BuildRestrictedPipeSecurity(string? ownerSidStr)
     {
         var security = new PipeSecurity();
+        void AddRule(IdentityReference sid, PipeAccessRights rights) =>
+            security.AddAccessRule(new PipeAccessRule(sid, rights, AccessControlType.Allow));
+
         SecurityIdentifier? ownerSid = null;
         if (!string.IsNullOrWhiteSpace(ownerSidStr))
         {
@@ -364,45 +265,23 @@ public static partial class ElevatedTunHelperServer
             {
                 ownerSid = new SecurityIdentifier(ownerSidStr.Trim());
                 // Grant least-privilege client pipe access (never WRITE_DAC, WRITE_OWNER, or CREATE_PIPE_INSTANCE).
-                security.AddAccessRule(new PipeAccessRule(
-                    ownerSid,
-                    PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize,
-                    AccessControlType.Allow));
+                AddRule(ownerSid, PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize);
             }
             catch { }
         }
         var curSid = WindowsIdentity.GetCurrent().User;
         if (curSid != null && (ownerSid == null || !curSid.Equals(ownerSid)))
-        {
-            security.AddAccessRule(new PipeAccessRule(
-                curSid,
-                PipeAccessRights.FullControl,
-                AccessControlType.Allow));
-        }
-        security.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-            PipeAccessRights.FullControl,
-            AccessControlType.Allow));
-        security.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-            PipeAccessRights.FullControl,
-            AccessControlType.Allow));
+            AddRule(curSid, PipeAccessRights.FullControl);
+        AddRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), PipeAccessRights.FullControl);
+        AddRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), PipeAccessRights.FullControl);
         return security;
     }
 
-    private static NamedPipeServerStream CreateRestrictedPipeServer(string pipeName, string? ownerSidStr)
-    {
-        var security = BuildRestrictedPipeSecurity(ownerSidStr);
-        return NamedPipeServerStreamAcl.Create(
-            pipeName,
-            PipeDirection.InOut,
-            maxNumberOfServerInstances: 1,
-            PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance,
-            inBufferSize: 8192,
-            outBufferSize: 65536,
-            security);
-    }
+    private static NamedPipeServerStream CreateRestrictedPipeServer(string pipeName, string? ownerSidStr) =>
+        NamedPipeServerStreamAcl.Create(
+            pipeName, PipeDirection.InOut, maxNumberOfServerInstances: 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, inBufferSize: 8192, outBufferSize: 65536,
+            BuildRestrictedPipeSecurity(ownerSidStr));
 
     internal static void SyncGeoDataFiles(string sourceCoreDataDir, string targetWorkDir)
     {
@@ -413,40 +292,26 @@ public static partial class ElevatedTunHelperServer
         foreach (var fileName in AllowedGeoDataSyncFiles)
         {
             var src = Path.Combine(sourceCoreDataDir, fileName);
-            if (!File.Exists(src) || HasReparsePointInPath(src))
-                continue;
-
             var dst = Path.Combine(targetWorkDir, fileName);
-            if (HasReparsePointInPath(dst))
-                continue;
+            if (!File.Exists(src) || HasReparsePointInPath(src) || HasReparsePointInPath(dst)) continue;
 
             try
             {
                 var srcInfo = new FileInfo(src);
-                var needCopy = true;
                 if (File.Exists(dst))
                 {
                     var dstInfo = new FileInfo(dst);
-                    if (dstInfo.Length == srcInfo.Length &&
-                        Math.Abs((dstInfo.LastWriteTimeUtc - srcInfo.LastWriteTimeUtc).TotalSeconds) < 1.0)
-                    {
-                        needCopy = false;
-                    }
+                    if (dstInfo.Length == srcInfo.Length && Math.Abs((dstInfo.LastWriteTimeUtc - srcInfo.LastWriteTimeUtc).TotalSeconds) < 1.0)
+                        continue;
                 }
-                if (needCopy)
+                var tmp = FileUtils.UniqueSibling(dst, "sync");
+                try
                 {
-                    var tmp = FileUtils.UniqueSibling(dst, "sync");
-                    try
-                    {
-                        File.Copy(src, tmp, overwrite: true);
-                        File.SetLastWriteTimeUtc(tmp, srcInfo.LastWriteTimeUtc);
-                        FileUtils.ReplaceFile(tmp, dst);
-                    }
-                    finally
-                    {
-                        FileUtils.TryDelete(tmp);
-                    }
+                    File.Copy(src, tmp, overwrite: true);
+                    File.SetLastWriteTimeUtc(tmp, srcInfo.LastWriteTimeUtc);
+                    FileUtils.ReplaceFile(tmp, dst);
                 }
+                finally { FileUtils.TryDelete(tmp); }
             }
             catch { }
         }
@@ -467,17 +332,11 @@ public static partial class ElevatedTunHelperServer
             throw new InvalidOperationException("Protected service workdir cannot be a symlink or junction.");
 
         Directory.CreateDirectory(execWorkDir);
-        if (string.Equals(
-                Path.GetFullPath(pinnedDir).TrimEnd('\\'),
-                Path.GetFullPath(ProtectedServiceDirectory).TrimEnd('\\'),
-                StringComparison.OrdinalIgnoreCase))
-        {
+        if (string.Equals(Path.GetFullPath(pinnedDir).TrimEnd('\\'), Path.GetFullPath(ProtectedServiceDirectory).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
             ApplyProtectedDirectoryAcl(execWorkDir);
-        }
 
         execConfigPath = Path.Combine(execWorkDir, "config.yaml");
         FileUtils.WriteTextAtomic(execConfigPath, yamlContent);
-
         SyncGeoDataFiles(req.CoreDataDirectory, execWorkDir);
 
         var srcRootFull = Path.GetFullPath(req.CoreDataDirectory).TrimEnd('\\') + "\\";
@@ -488,15 +347,11 @@ public static partial class ElevatedTunHelperServer
             var srcPath = Path.GetFullPath(Path.Combine(req.CoreDataDirectory, safeRel));
             var dstPath = Path.GetFullPath(Path.Combine(execWorkDir, safeRel));
             if (!srcPath.StartsWith(srcRootFull, StringComparison.OrdinalIgnoreCase) ||
-                !dstPath.StartsWith(dstRootFull, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-            if (!File.Exists(srcPath) || HasReparsePointInPath(srcPath) || HasReparsePointInPath(dstPath))
+                !dstPath.StartsWith(dstRootFull, StringComparison.OrdinalIgnoreCase) ||
+                !File.Exists(srcPath) || HasReparsePointInPath(srcPath) || HasReparsePointInPath(dstPath))
                 continue;
             var dstParent = Path.GetDirectoryName(dstPath);
-            if (!string.IsNullOrEmpty(dstParent))
-                Directory.CreateDirectory(dstParent);
+            if (!string.IsNullOrEmpty(dstParent)) Directory.CreateDirectory(dstParent);
             File.Copy(srcPath, dstPath, overwrite: true);
         }
     }
@@ -521,25 +376,18 @@ public static partial class ElevatedTunHelperServer
         async Task SendLineAsync(string line)
         {
             if (Volatile.Read(ref sessionClosed)) return;
-            try
-            {
-                await writeGate.WaitAsync().ConfigureAwait(false);
-            }
-            catch (ObjectDisposedException)
-            {
-                return;
-            }
+            try { await writeGate.WaitAsync().ConfigureAwait(false); }
+            catch (ObjectDisposedException) { return; }
             try
             {
                 if (!Volatile.Read(ref sessionClosed) && server.IsConnected)
                     await writer.WriteLineAsync(line).ConfigureAwait(false);
             }
             catch { }
-            finally
-            {
-                try { writeGate.Release(); } catch (ObjectDisposedException) { }
-            }
+            finally { try { writeGate.Release(); } catch (ObjectDisposedException) { } }
         }
+
+        static string SingleLineErr(Exception ex) => "ERR " + ex.Message.Replace('\r', ' ').Replace('\n', ' ');
 
         try
         {
@@ -547,9 +395,7 @@ public static partial class ElevatedTunHelperServer
             {
                 var authLine = await reader.ReadLineAsync(cancelToken).ConfigureAwait(false);
                 if (authLine == null || !authLine.StartsWith("AUTH ", StringComparison.Ordinal) ||
-                    !CryptographicOperations.FixedTimeEquals(
-                        Encoding.UTF8.GetBytes(authLine[5..].Trim()),
-                        Encoding.UTF8.GetBytes(expectedAuthToken)))
+                    !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(authLine[5..].Trim()), Encoding.UTF8.GetBytes(expectedAuthToken)))
                 {
                     await SendLineAsync("ERR Unauthorized").ConfigureAwait(false);
                     return (false, false);
@@ -562,22 +408,11 @@ public static partial class ElevatedTunHelperServer
             while (!cancelToken.IsCancellationRequested && server.IsConnected)
             {
                 string? cmdLine;
-                try
-                {
-                    cmdLine = await reader.ReadLineAsync(cancelToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch
-                {
-                    break;
-                }
+                try { cmdLine = await reader.ReadLineAsync(cancelToken).ConfigureAwait(false); }
+                catch { break; }
                 if (cmdLine == null) break;
 
-                // Win32 ImpersonateNamedPipeClient (used by server.RunAsClient) requires at least 1 byte
-                // to have been read from the pipe first; verify strictly BEFORE executing any command.
+                // Win32 ImpersonateNamedPipeClient requires >= 1 byte read first; verify before any command.
                 if (!peerVerified)
                 {
                     if (!VerifyConnectedClientIdentity(server, verifyOwnerSid!))
@@ -617,17 +452,12 @@ public static partial class ElevatedTunHelperServer
                         }
                         if (!string.IsNullOrWhiteSpace(pinnedCorePath))
                         {
-                            var pinnedDir = Path.GetDirectoryName(Path.GetFullPath(pinnedCorePath))!;
-                            var workDir = Path.Combine(pinnedDir, "workdir");
-                            if (!HasReparsePointInPath(workDir))
-                                SyncGeoDataFiles(coreDataDir, workDir);
+                            var workDir = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(pinnedCorePath))!, "workdir");
+                            if (!HasReparsePointInPath(workDir)) SyncGeoDataFiles(coreDataDir, workDir);
                         }
                         await SendLineAsync("OK").ConfigureAwait(false);
                     }
-                    catch (Exception ex)
-                    {
-                        await SendLineAsync("ERR " + ex.Message.Replace('\r', ' ').Replace('\n', ' ')).ConfigureAwait(false);
-                    }
+                    catch (Exception ex) { await SendLineAsync(SingleLineErr(ex)).ConfigureAwait(false); }
                 }
                 else if (cmdLine.StartsWith("START ", StringComparison.Ordinal))
                 {
@@ -642,8 +472,7 @@ public static partial class ElevatedTunHelperServer
                         }
 
                         await stopCoreAsync().ConfigureAwait(false);
-
-                        // Re-validate immediately after stopping the previous core to eliminate TOCTOU window
+                        // Re-validate immediately after stopping the previous core to eliminate TOCTOU window.
                         if (!ValidateStartRequest(req, pinnedCorePath, out validationError))
                         {
                             await SendLineAsync("ERR " + validationError).ConfigureAwait(false);
@@ -665,27 +494,19 @@ public static partial class ElevatedTunHelperServer
                         }
 
                         var effectiveBinPath = ResolveEffectiveCoreBinaryPath(req, pinnedCorePath);
-                        string execWorkDir;
-                        string execConfigPath;
+                        string execWorkDir, execConfigPath;
                         if (!string.IsNullOrWhiteSpace(pinnedCorePath))
-                        {
                             SyncProtectedWorkDirectory(pinnedCorePath, req, yamlText, localProviderFiles, out execWorkDir, out execConfigPath);
-                        }
                         else
-                        {
-                            execWorkDir = Path.GetFullPath(req.CoreDataDirectory);
-                            execConfigPath = Path.GetFullPath(req.ConfigYamlPath);
-                        }
+                            (execWorkDir, execConfigPath) = (Path.GetFullPath(req.CoreDataDirectory), Path.GetFullPath(req.ConfigYamlPath));
 
-                        // Release transient config/request buffers immediately so the long-lived async
-                        // pipe loop state machine never roots them in Gen2 across idle waits.
+                        // Release transient buffers so the long-lived async state machine never roots them in Gen2.
                         yamlText = "";
                         localProviderFiles = [];
                         jsonBytes = [];
                         req = null;
 
                         var isFletch = string.Equals(Path.GetFileName(effectiveBinPath), AppConstants.FletchBinaryName, StringComparison.OrdinalIgnoreCase);
-                        // Strictly scope SAFE_PATHS to the core's isolated workdir (never client-controlled RuntimeDirectory)
                         var psi = CoreManager.CreateCoreProcessStartInfo(effectiveBinPath, execConfigPath, execWorkDir, execWorkDir, isFletch);
 
                         var startedSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -693,18 +514,15 @@ public static partial class ElevatedTunHelperServer
                         void ForwardLog(string? raw)
                         {
                             if (string.IsNullOrEmpty(raw) || Volatile.Read(ref sessionClosed)) return;
-                            var maxUtf8 = Encoding.UTF8.GetMaxByteCount(raw.Length);
-                            var maxB64 = Base64.GetMaxEncodedToUtf8Length(maxUtf8);
+                            var maxB64 = Base64.GetMaxEncodedToUtf8Length(Encoding.UTF8.GetMaxByteCount(raw.Length));
                             var rented = ArrayPool<byte>.Shared.Rent(4 + maxB64 + 2);
                             try
                             {
                                 "LOG "u8.CopyTo(rented);
                                 var utf8Len = Encoding.UTF8.GetBytes(raw.AsSpan(), rented.AsSpan(4));
-                                if (Base64.EncodeToUtf8InPlace(rented.AsSpan(4), utf8Len, out var b64Len) != OperationStatus.Done)
-                                    return;
+                                if (Base64.EncodeToUtf8InPlace(rented.AsSpan(4), utf8Len, out var b64Len) != OperationStatus.Done) return;
                                 rented[4 + b64Len] = (byte)'\r';
                                 rented[4 + b64Len + 1] = (byte)'\n';
-                                var totalLen = 4 + b64Len + 2;
 
                                 var locked = false;
                                 try
@@ -712,21 +530,12 @@ public static partial class ElevatedTunHelperServer
                                     writeGate.Wait();
                                     locked = true;
                                     if (!Volatile.Read(ref sessionClosed) && server.IsConnected)
-                                        server.Write(rented, 0, totalLen);
+                                        server.Write(rented, 0, 4 + b64Len + 2);
                                 }
                                 catch { }
-                                finally
-                                {
-                                    if (locked)
-                                    {
-                                        try { writeGate.Release(); } catch (ObjectDisposedException) { }
-                                    }
-                                }
+                                finally { if (locked) try { writeGate.Release(); } catch (ObjectDisposedException) { } }
                             }
-                            finally
-                            {
-                                ArrayPool<byte>.Shared.Return(rented);
-                            }
+                            finally { ArrayPool<byte>.Shared.Return(rented); }
                         }
 
                         proc.OutputDataReceived += (_, e) => ForwardLog(e.Data);
@@ -738,21 +547,15 @@ public static partial class ElevatedTunHelperServer
                             var wasCurrent = false;
                             lock (procGate)
                             {
-                                if (ReferenceEquals(getActiveCore(), proc))
-                                {
-                                    setActiveCore(null);
-                                    wasCurrent = true;
-                                }
+                                if (ReferenceEquals(getActiveCore(), proc)) { setActiveCore(null); wasCurrent = true; }
                             }
-                            if (wasCurrent)
+                            if (!wasCurrent) return;
+                            try { proc.Dispose(); } catch { }
+                            _ = Task.Run(async () =>
                             {
-                                try { proc.Dispose(); } catch { }
-                                _ = Task.Run(async () =>
-                                {
-                                    try { await startedSent.Task.ConfigureAwait(false); } catch { }
-                                    await SendLineAsync($"EXITED {code}").ConfigureAwait(false);
-                                });
-                            }
+                                try { await startedSent.Task.ConfigureAwait(false); } catch { }
+                                await SendLineAsync($"EXITED {code}").ConfigureAwait(false);
+                            });
                         };
 
                         if (!proc.Start())
@@ -761,18 +564,13 @@ public static partial class ElevatedTunHelperServer
                             await SendLineAsync("ERR Failed to spawn core process.").ConfigureAwait(false);
                             continue;
                         }
-
-                        if (jobHandle != 0)
-                        {
-                            try { Win32Native.AssignProcessToJobObject(jobHandle, proc.Handle); } catch { }
-                        }
+                        if (jobHandle != 0) try { Win32Native.AssignProcessToJobObject(jobHandle, proc.Handle); } catch { }
 
                         proc.BeginOutputReadLine();
                         proc.BeginErrorReadLine();
 
                         var immediateExit = false;
-                        var immediateExitCode = 0;
-                        var pid = 0;
+                        int immediateExitCode = 0, pid = 0;
                         lock (procGate)
                         {
                             if (proc.HasExited)
@@ -798,19 +596,13 @@ public static partial class ElevatedTunHelperServer
                         startedSent.TrySetResult();
                         TrimServiceWorkingSet();
                     }
-                    catch (Exception ex)
-                    {
-                        await SendLineAsync("ERR " + ex.Message.Replace('\r', ' ').Replace('\n', ' ')).ConfigureAwait(false);
-                    }
+                    catch (Exception ex) { await SendLineAsync(SingleLineErr(ex)).ConfigureAwait(false); }
                 }
             }
 
             return (explicitQuit, peerVerified);
         }
-        finally
-        {
-            Volatile.Write(ref sessionClosed, true);
-        }
+        finally { Volatile.Write(ref sessionClosed, true); }
     }
 
     private static void TrimServiceWorkingSet()
@@ -835,22 +627,13 @@ public static partial class ElevatedTunHelperServer
         {
             if (!proc.HasExited)
             {
-                // Request graceful shutdown via stdin pipe (Fletch --graceful-stdin) so WintunEndSession,
-                // route removal, and WintunCloseAdapter complete cleanly before process exit.
                 if (proc.StartInfo.RedirectStandardInput)
                 {
-                    try
-                    {
-                        await proc.StandardInput.WriteLineAsync("QUIT").ConfigureAwait(false);
-                        await proc.StandardInput.FlushAsync().ConfigureAwait(false);
-                    }
-                    catch { }
+                    try { await proc.StandardInput.WriteLineAsync("QUIT").ConfigureAwait(false); await proc.StandardInput.FlushAsync().ConfigureAwait(false); } catch { }
                     try { proc.StandardInput.Close(); } catch { }
-
                     using var graceCts = new CancellationTokenSource(2000);
                     try { await proc.WaitForExitAsync(graceCts.Token).ConfigureAwait(false); } catch { }
                 }
-
                 if (!proc.HasExited)
                 {
                     proc.Kill();
@@ -860,9 +643,6 @@ public static partial class ElevatedTunHelperServer
             }
         }
         catch { }
-        finally
-        {
-            try { proc.Dispose(); } catch { }
-        }
+        finally { try { proc.Dispose(); } catch { } }
     }
 }

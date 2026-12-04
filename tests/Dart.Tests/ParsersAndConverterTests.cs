@@ -6,6 +6,7 @@ using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
+using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Xunit;
 
@@ -1116,6 +1117,117 @@ public sealed class ParsersAndConverterTests : IDisposable
 
             ctrl.SetBackgroundDeepSleep(false);
             Assert.False(ctrl.IsBackgroundDeepSleep);
+        }
+        finally
+        {
+            await ctrl.ShutdownAsync();
+        }
+    }
+
+    [Fact]
+    public async Task BackgroundDeepSleep_TrafficPausePowerGatingBatchCapsAndDueAutoUpdatesWorkCorrectly()
+    {
+        var dir = Path.Combine(_tempDir, "deepsleep-convergence");
+        using var ctrl = new DartController(dir);
+
+        // 1. Traffic stream gating: foreground active, deep sleep paused, tray hover pulse temporarily wakes,
+        //    display-off always pauses even in foreground or during a tray hover pulse.
+        var nowTick = Environment.TickCount64;
+        Assert.True(ctrl.ShouldStreamTrafficNow(nowTick));
+
+        ctrl.SetBackgroundDeepSleep(true);
+        Assert.False(ctrl.ShouldStreamTrafficNow(Environment.TickCount64));
+
+        ctrl.PulseTrafficStreamForTrayHover(5_000);
+        Assert.True(ctrl.ShouldStreamTrafficNow(Environment.TickCount64));
+        Assert.False(ctrl.ShouldStreamTrafficNow(Environment.TickCount64 + 10_000));
+
+        ctrl.SetPowerSavingState(displayOff: true, lowPower: false);
+        Assert.True(ctrl.IsDisplayOff);
+        Assert.False(ctrl.ShouldStreamTrafficNow(Environment.TickCount64));
+
+        ctrl.SetBackgroundDeepSleep(false);
+        Assert.False(ctrl.ShouldStreamTrafficNow(Environment.TickCount64));
+
+        ctrl.SetPowerSavingState(displayOff: false, lowPower: true);
+        Assert.False(ctrl.IsDisplayOff);
+        Assert.True(ctrl.IsLowPowerState);
+        Assert.True(ctrl.ShouldStreamTrafficNow(Environment.TickCount64));
+
+        // 2. Smart & Auto background batch caps across 108 nodes always include the active node
+        var manyNodes = Enumerable.Range(1, 108)
+            .Select(i => new ProxyNode { Name = $"Node-{i:D3}", Type = "anytls", Server = $"s{i}.example.com", Port = 443 })
+            .ToList();
+        var manyNames = manyNodes.Select(n => n.Name).ToList();
+        var smart = new SmartSelectionEngine(Path.Combine(_tempDir, "smart-batch-cap"));
+        var cursor = 0;
+
+        var fullSmartBatch = smart.SelectProbeBatch(manyNodes, "Node-042", force: false, ref cursor);
+        Assert.True(fullSmartBatch.Count >= 16);
+        Assert.Contains("Node-042", fullSmartBatch);
+
+        var deepSleepSmartBatch = smart.SelectProbeBatch(manyNodes, "Node-042", force: false, ref cursor, maxBatchOverride: 5);
+        Assert.Equal(5, deepSleepSmartBatch.Count);
+        Assert.Contains("Node-042", deepSleepSmartBatch);
+
+        var displayOffSmartBatch = smart.SelectProbeBatch(manyNodes, "Node-042", force: false, ref cursor, maxBatchOverride: 3);
+        Assert.Equal(3, displayOffSmartBatch.Count);
+        Assert.Contains("Node-042", displayOffSmartBatch);
+
+        var auto = new AutoNodeSelector();
+        var deepSleepAutoBatch = auto.BuildProbeBatch(manyNames, currentNode: "Node-077", pinnedNode: null, forceAll: false, maxBatchOverride: 5);
+        Assert.Equal(5, deepSleepAutoBatch.Count);
+        Assert.Contains("Node-077", deepSleepAutoBatch);
+
+        var displayOffAutoBatch = auto.BuildProbeBatch(manyNames, currentNode: "Node-077", pinnedNode: null, forceAll: false, maxBatchOverride: 3);
+        Assert.Equal(3, displayOffAutoBatch.Count);
+        Assert.Contains("Node-077", displayOffAutoBatch);
+
+        // 3. Zero-clone due auto-update checks do not hydrate AppStore's profile cache
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var sub = new HydratedSubscription
+        {
+            Id = "auto-sub",
+            Name = "Auto Sub",
+            Url = "https://sub.example.com/list",
+            Format = "clash",
+            AutoUpdateMinutes = 60,
+            UpdatedAt = nowMs - 10 * 60_000L,
+            Nodes = [new ProxyNode { Name = "🇭🇰 HK 01", Type = "ss", Server = "hk.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }]
+        };
+        ctrl.Store.SaveSubscription(sub, makeActiveIfNone: true);
+        ctrl.Store.TrimMemoryCache();
+        Assert.False(ctrl.Store.HasCachedProfile);
+
+        var notDue = ctrl.Store.GetDueAutoUpdateTargets(nowMs);
+        Assert.Empty(notDue.Subscriptions);
+        Assert.Empty(notDue.CustomRuleSets);
+        Assert.False(ctrl.Store.HasCachedProfile);
+
+        var due = ctrl.Store.GetDueAutoUpdateTargets(nowMs + 55 * 60_000L);
+        Assert.Single(due.Subscriptions);
+        Assert.Equal("auto-sub", due.Subscriptions[0].Id);
+        Assert.False(ctrl.Store.HasCachedProfile);
+
+        // 4. Starting core while already in deep sleep trims AppStore's hydrated profile cache
+        var mixedPort = GetFreeLoopbackPort();
+        var apiPort = GetFreeLoopbackPort();
+        var coreType = ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeFletch) != null
+            ? AppConstants.CoreTypeFletch
+            : AppConstants.CoreTypeMihomo;
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.CoreType = coreType;
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiPort;
+            s.AutoSetSystemProxy = false;
+            s.EnableTun = false;
+        });
+        ctrl.SetBackgroundDeepSleep(true);
+        await ctrl.StartCoreAsync();
+        try
+        {
+            Assert.False(ctrl.Store.HasCachedProfile);
         }
         finally
         {

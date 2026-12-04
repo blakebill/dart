@@ -2,16 +2,14 @@ using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
-using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Navigation;
-using VirtualKey = Windows.System.VirtualKey;
-using VirtualKeyModifiers = Windows.System.VirtualKeyModifiers;
+using Windows.System;
+using DispatcherQueuePriority = Microsoft.UI.Dispatching.DispatcherQueuePriority;
 
 namespace Dart.App.Views;
 
@@ -21,14 +19,6 @@ public sealed partial class LogsView : Page, IShellPage
     private const int WindowExpandStep = 80;
     private const int MaxActivePoolSize = 120;
     private const int MaxInactivePoolSize = 80;
-
-    private DartController _ctrl = null!;
-    private bool _initialized;
-    private string _levelFilter = "all";
-    private bool _suppressLevelEvent;
-    private bool _suppressCoreLevelEvent;
-    private bool _isCompactWidth;
-    private bool _isStackedToolbar;
 
     private static readonly (string Key, string Zh, string En)[] CoreLogLevelOptions =
     [
@@ -40,70 +30,30 @@ public sealed partial class LogsView : Page, IShellPage
         ("trace", "内核: 追踪", "Core: Trace")
     ];
 
-    // Official SelectorBar + Uniform 32px Compact Log Controls
-    private readonly SelectorBar _lvlSelectorBar = new();
-    private readonly SelectorBarItem[] _lvlItems = [new(), new(), new(), new(), new()];
-    private readonly string[] _lvlKeys = ["all", "debug", "info", "warning", "error"];
-    private readonly string[] _lvlI18n = ["logs.all", "logs.debug", "logs.info", "logs.warn", "logs.error"];
+    private static readonly (string Key, string? Glyph)[] LevelFilterSpecs =
+        [("all", null), ("debug", null), ("info", null), ("warning", null), ("error", null)];
+    private static readonly string[] LevelI18nKeys =
+        ["logs.all", "logs.debug", "logs.info", "logs.warn", "logs.error"];
 
-    private readonly ComboBox _coreLogLevelCombo = new()
-    {
-        Height = 32,
-        MinHeight = 32,
-        MinWidth = 104,
-        FontSize = 12,
-        CornerRadius = new CornerRadius(6),
-        VerticalAlignment = VerticalAlignment.Center
-    };
+    private DartController _ctrl = null!;
+    private bool _initialized;
+    private string _levelFilter = "all";
+    private bool _isCompactWidth;
+    private bool _isStackedToolbar;
 
+    private SelectorBar _lvlSelectorBar = null!;
+    private Action<IReadOnlyList<string>?, string?> _syncLvlBar = null!;
+    private ComboBox _coreLogLevelCombo = null!;
+    private Action<bool, string?> _syncCoreLogLevel = null!;
     private AutoSuggestBox _logSearch = null!;
-    private readonly ToggleButton _wrapBtn = new()
-    {
-        Height = 32,
-        MinHeight = 32,
-        Padding = new Thickness(9, 0, 9, 0),
-        CornerRadius = new CornerRadius(6),
-        VerticalAlignment = VerticalAlignment.Center,
-        VerticalContentAlignment = VerticalAlignment.Center,
-        IsChecked = true,
-        AccessKey = "W"
-    };
-    private readonly TextBlock _wrapLbl = new() { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
-    private readonly ToggleButton _autoScrollBtn = new()
-    {
-        Height = 32,
-        MinHeight = 32,
-        Padding = new Thickness(9, 0, 9, 0),
-        CornerRadius = new CornerRadius(6),
-        VerticalAlignment = VerticalAlignment.Center,
-        VerticalContentAlignment = VerticalAlignment.Center,
-        IsChecked = true,
-        AccessKey = "A"
-    };
-    private readonly TextBlock _autoScrollLbl = new() { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
-    private readonly Button _copyBtn = new()
-    {
-        Height = 32,
-        MinHeight = 32,
-        Padding = new Thickness(9, 0, 9, 0),
-        CornerRadius = new CornerRadius(6),
-        VerticalAlignment = VerticalAlignment.Center,
-        VerticalContentAlignment = VerticalAlignment.Center,
-        AccessKey = "C"
-    };
-    private readonly TextBlock _copyLbl = new() { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
-    private readonly Button _clearBtn = new()
-    {
-        Height = 32,
-        MinHeight = 32,
-        Padding = new Thickness(9, 0, 9, 0),
-        CornerRadius = new CornerRadius(6),
-        VerticalAlignment = VerticalAlignment.Center,
-        VerticalContentAlignment = VerticalAlignment.Center,
-        AccessKey = "L"
-    };
-    private readonly TextBlock _clearLbl = new() { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
-
+    private ToggleButton _wrapBtn = null!;
+    private TextBlock _wrapLbl = null!;
+    private ToggleButton _autoScrollBtn = null!;
+    private TextBlock _autoScrollLbl = null!;
+    private Button _copyBtn = null!;
+    private TextBlock _copyLbl = null!;
+    private Button _clearBtn = null!;
+    private TextBlock _clearLbl = null!;
     private Grid _toolbar = null!;
     private StackPanel _actionsBar = null!;
 
@@ -121,11 +71,7 @@ public sealed partial class LogsView : Page, IShellPage
     // Tail-windowed StackPanel of lightweight pooled LogRowElement (Grid) instances.
     // Avoids both the WinUI 3 ItemsRepeater + StackLayout variable-height bottom-scroll oscillation bug
     // and the multi-hundred-millisecond UI-thread stall of instantiating 400 UserControls synchronously on open.
-    private readonly StackPanel _logContentPanel = new()
-    {
-        Spacing = 4,
-        HorizontalAlignment = HorizontalAlignment.Stretch
-    };
+    private readonly StackPanel _logContentPanel = new() { Spacing = 4, HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly Button _earlierBtn = new()
     {
         Height = 28,
@@ -136,17 +82,8 @@ public sealed partial class LogsView : Page, IShellPage
         HorizontalAlignment = HorizontalAlignment.Left,
         Visibility = Visibility.Collapsed
     };
-    private readonly TextBlock _earlierBtnLbl = new()
-    {
-        FontSize = 11.5,
-        Foreground = UiKit.SubtleTextBrush(),
-        VerticalAlignment = VerticalAlignment.Center
-    };
-    private readonly StackPanel _logStack = new()
-    {
-        Spacing = 2,
-        HorizontalAlignment = HorizontalAlignment.Stretch
-    };
+    private readonly TextBlock _earlierBtnLbl = UiKit.Txt(size: 11.5, subtle: true);
+    private readonly StackPanel _logStack = new() { Spacing = 2, HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly List<LogRowElement> _activeRows = [];
     private readonly Stack<LogRowElement> _rowPool = new();
     private readonly TextBlock _emptyHint = new() { FontSize = 12.5, Foreground = UiKit.SubtleTextBrush(), Margin = new Thickness(16), Visibility = Visibility.Collapsed };
@@ -170,7 +107,7 @@ public sealed partial class LogsView : Page, IShellPage
     public LogsView()
     {
         InitializeComponent();
-        SizeChanged += OnLogsSizeChanged;
+        SizeChanged += (_, e) => { if (_initialized) ApplyResponsiveLayout(e.NewSize.Width, force: false); };
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -178,13 +115,7 @@ public sealed partial class LogsView : Page, IShellPage
         base.OnNavigatedTo(e);
         _isActive = true;
         var gen = ++_navGeneration;
-        _visibleLimit = InitialWindowSize;
-        _hiddenEarlierCount = 0;
-        _pendingAutoScroll = false;
-        _hasCompletedInitialScroll = false;
-        _isExpandingEarlier = false;
-        _lastRenderKey = "";
-        _lastAutoScrolledKey = "";
+        ResetTransientRenderState();
         EnsureBuilt();
 
         // Defer log population to the UI tick right after MainWindow.OnContentFrameNavigated's
@@ -202,15 +133,8 @@ public sealed partial class LogsView : Page, IShellPage
         base.OnNavigatedFrom(e);
         _isActive = false;
         _navGeneration++;
-        _pendingAutoScroll = false;
-        _hasCompletedInitialScroll = false;
-        _isExpandingEarlier = false;
-        _visibleLimit = InitialWindowSize;
-        _hiddenEarlierCount = 0;
-        _lastFilterKey = "";
-        _lastFilterStyleKey = "";
-        _lastRenderKey = "";
-        _lastAutoScrolledKey = "";
+        ResetTransientRenderState();
+        _lastFilterKey = _lastFilterStyleKey = "";
         _filteredEntries = [];
         if (_initialized)
         {
@@ -218,6 +142,17 @@ public sealed partial class LogsView : Page, IShellPage
             _earlierBtn.Visibility = Visibility.Collapsed;
             ReleaseAllLogRows(MaxInactivePoolSize);
         }
+    }
+
+    private void ResetTransientRenderState()
+    {
+        _visibleLimit = InitialWindowSize;
+        _hiddenEarlierCount = 0;
+        _pendingAutoScroll = false;
+        _hasCompletedInitialScroll = false;
+        _isExpandingEarlier = false;
+        _lastRenderKey = "";
+        _lastAutoScrolledKey = "";
     }
 
     private void ReleaseAllLogRows(int maxPoolSize = MaxActivePoolSize)
@@ -238,10 +173,8 @@ public sealed partial class LogsView : Page, IShellPage
     public void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false)
     {
         EnsureBuilt();
-        if (viewportWidth > 0)
-            ApplyResponsiveLayout(viewportWidth, force: forceRelayout);
-        if (viewportHeight > 0)
-            UpdateLogScrollHeight(viewportHeight);
+        if (viewportWidth > 0) ApplyResponsiveLayout(viewportWidth, force: forceRelayout);
+        if (viewportHeight > 0) UpdateLogScrollHeight(viewportHeight);
     }
 
     private void UpdateLogScrollHeight(double viewportHeight)
@@ -255,16 +188,11 @@ public sealed partial class LogsView : Page, IShellPage
     public Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus = null)
     {
         EnsureBuilt();
-        if (_isActive)
-            Refresh();
+        if (_isActive) Refresh();
         return Task.CompletedTask;
     }
 
-    public bool FocusSearchBox()
-    {
-        if (!_initialized) return false;
-        return _logSearch.Focus(FocusState.Keyboard);
-    }
+    public bool FocusSearchBox() => _initialized && _logSearch.Focus(FocusState.Keyboard);
 
     private void EnsureBuilt()
     {
@@ -272,24 +200,9 @@ public sealed partial class LogsView : Page, IShellPage
         _ctrl ??= App.CurrentApp.Controller;
         _initialized = true;
 
-        for (var i = 0; i < 5; i++)
-        {
-            _lvlItems[i].Tag = _lvlKeys[i];
-            _lvlItems[i].FontSize = 14;
-            _lvlItems[i].Padding = new Thickness(9, 4, 9, 4);
-            _lvlSelectorBar.Items.Add(_lvlItems[i]);
-        }
-        _lvlSelectorBar.VerticalAlignment = VerticalAlignment.Center;
-        _lvlSelectorBar.SelectedItem = _lvlItems[0];
-        _lvlSelectorBar.SelectionChanged += (_, _) =>
-        {
-            if (_suppressLevelEvent) return;
-            if (_lvlSelectorBar.SelectedItem is SelectorBarItem { Tag: string key })
-            {
-                _levelFilter = key;
-                Refresh();
-            }
-        };
+        (_lvlSelectorBar, _, _syncLvlBar) = UiKit.CreateSelectorBar(
+            LevelFilterSpecs, _levelFilter, (key, _) => { _levelFilter = key; Refresh(); },
+            itemPadding: new Thickness(9, 4, 9, 4));
 
         _logSearch = UiKit.CreateSearchBox("搜索关键词...");
         _logSearch.MinWidth = 110;
@@ -298,29 +211,19 @@ public sealed partial class LogsView : Page, IShellPage
         _logSearch.TextChanged += (_, _) => Refresh();
         _logSearch.QuerySubmitted += (_, _) => Refresh();
 
-        static void SetBtnContent(ContentControl btn, string glyph, TextBlock lbl)
-        {
-            var icon = UiKit.FluentIcon(glyph, 13);
-            icon.VerticalAlignment = VerticalAlignment.Center;
-            btn.Content = UiKit.HStack(5, icon, lbl);
-        }
+        _wrapBtn = UiKit.MakeCompactIconLabelButton<ToggleButton>("\uE751", "W", out _wrapLbl);
+        _wrapBtn.IsChecked = true;
+        _wrapBtn.Click += (_, _) => { _wrapLines = _wrapBtn.IsChecked == true; ApplyWrapMode(); };
 
-        SetBtnContent(_wrapBtn, "\uE751", _wrapLbl);
-        _wrapBtn.Click += (_, _) =>
-        {
-            _wrapLines = _wrapBtn.IsChecked == true;
-            ApplyWrapMode();
-        };
-
-        SetBtnContent(_autoScrollBtn, "\uE74B", _autoScrollLbl);
+        _autoScrollBtn = UiKit.MakeCompactIconLabelButton<ToggleButton>("\uE74B", "A", out _autoScrollLbl);
+        _autoScrollBtn.IsChecked = true;
         _autoScrollBtn.Click += (_, _) =>
         {
-            if (_autoScrollBtn.IsChecked == true)
-                _lastAutoScrolledKey = "";
+            if (_autoScrollBtn.IsChecked == true) _lastAutoScrolledKey = "";
             Refresh();
         };
 
-        SetBtnContent(_copyBtn, "\uE8C8", _copyLbl);
+        _copyBtn = UiKit.MakeCompactIconLabelButton<Button>("\uE8C8", "C", out _copyLbl);
         _copyBtn.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
         _copyBtn.KeyboardAccelerators.Add(new KeyboardAccelerator
         {
@@ -334,68 +237,20 @@ public sealed partial class LogsView : Page, IShellPage
             UiKit.CopyTextWithToast(text, _ctrl, $"Copied {_filteredEntries.Count} log entries.", $"已复制 {_filteredEntries.Count} 条日志。");
         };
 
-        SetBtnContent(_clearBtn, "\uE74D", _clearLbl);
+        _clearBtn = UiKit.MakeCompactIconLabelButton<Button>("\uE74D", "L", out _clearLbl);
         _clearBtn.Click += (_, _) => { _ctrl.Core.ClearLogs(); Refresh(); };
 
-        _coreLogLevelCombo.SelectionChanged += async (_, _) =>
-        {
-            if (_suppressCoreLevelEvent) return;
-            var prev = AppConstants.NormalizeLogLevel(_ctrl.Store.GetSettings().LogLevel);
-            var next = (_coreLogLevelCombo.SelectedItem as ComboBoxItem)?.Tag as string;
-            if (string.IsNullOrWhiteSpace(next) || string.Equals(next, prev, StringComparison.OrdinalIgnoreCase))
-                return;
+        (_coreLogLevelCombo, _syncCoreLogLevel) = UiKit.CreateLocalizedComboBox(
+            CoreLogLevelOptions, "info", next => _ = OnCoreLogLevelChangedAsync(next), width: -104);
+        _coreLogLevelCombo.FontSize = 12;
 
-            _coreLogLevelCombo.IsEnabled = false;
-            try
-            {
-                await _ctrl.SetLogLevelAsync(next);
-                Refresh();
-            }
-            catch (OperationSupersededException)
-            {
-                SyncCoreLogLevelSelection(_ctrl.Store.GetSettings().LogLevel, force: true);
-            }
-            catch (Exception ex)
-            {
-                SyncCoreLogLevelSelection(prev, force: true);
-                _ctrl.RaiseToast(ex.Message, true);
-            }
-            finally
-            {
-                _coreLogLevelCombo.IsEnabled = true;
-            }
-        };
-
-        _actionsBar = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { _coreLogLevelCombo, _wrapBtn, _autoScrollBtn, _copyBtn, _clearBtn }
-        };
-
-        // Always keep level filter, search box, and action buttons on a single horizontal row
-        _toolbar = new Grid { ColumnSpacing = 8 };
-        _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(_lvlSelectorBar, 0);
-        Grid.SetColumn(_logSearch, 1);
-        Grid.SetColumn(_actionsBar, 2);
-        _toolbar.Children.Add(_lvlSelectorBar);
-        _toolbar.Children.Add(_logSearch);
-        _toolbar.Children.Add(_actionsBar);
+        _actionsBar = UiKit.HStack(6, _coreLogLevelCombo, _wrapBtn, _autoScrollBtn, _copyBtn, _clearBtn);
+        _toolbar = new Grid { ColumnSpacing = 8, Children = { _lvlSelectorBar, _logSearch, _actionsBar } };
 
         var earlierIcon = UiKit.FluentIcon("\uE74A", 11);
         earlierIcon.Foreground = UiKit.SubtleTextBrush();
         earlierIcon.VerticalAlignment = VerticalAlignment.Center;
-        _earlierBtn.Content = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { earlierIcon, _earlierBtnLbl }
-        };
+        _earlierBtn.Content = UiKit.HStack(6, earlierIcon, _earlierBtnLbl);
         _earlierBtn.Click += (_, _) => ExpandEarlierLogs();
 
         _logContentPanel.Children.Add(_earlierBtn);
@@ -405,37 +260,50 @@ public sealed partial class LogsView : Page, IShellPage
         _logScroll.Content = _logContentPanel;
         _logScroll.ViewChanged += OnLogScrollViewChanged;
 
-        var logHost = new Grid { Padding = new Thickness(2) };
-        logHost.Children.Add(_logScroll);
-        logHost.Children.Add(_emptyHint);
-
-        var root = new StackPanel { Spacing = 8 };
-        root.Children.Add(UiKit.MakePanel(_toolbar, new Thickness(8, 4, 8, 4)));
-        root.Children.Add(UiKit.MakePanel(logHost, new Thickness(6)));
-        Content = root;
+        var logHost = new Grid { Padding = new Thickness(2), Children = { _logScroll, _emptyHint } };
+        Content = UiKit.VStack(8,
+            UiKit.MakePanel(_toolbar, new Thickness(8, 4, 8, 4)),
+            UiKit.MakePanel(logHost, new Thickness(6)));
 
         ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : 1024, force: true);
         ApplyStaticLabels(_ctrl.Store.GetSettings().Language);
         ApplyWrapMode(rebind: false);
     }
 
+    private async Task OnCoreLogLevelChangedAsync(string next)
+    {
+        var prev = AppConstants.NormalizeLogLevel(_ctrl.Store.GetSettings().LogLevel);
+        if (string.IsNullOrWhiteSpace(next) || string.Equals(next, prev, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        _coreLogLevelCombo.IsEnabled = false;
+        try
+        {
+            await _ctrl.SetLogLevelAsync(next);
+            Refresh();
+        }
+        catch (OperationSupersededException)
+        {
+            SyncCoreLogLevelSelection(_ctrl.Store.GetSettings().LogLevel, force: true);
+        }
+        catch (Exception ex)
+        {
+            SyncCoreLogLevelSelection(prev, force: true);
+            _ctrl.RaiseToast(ex.Message, true);
+        }
+        finally
+        {
+            _coreLogLevelCombo.IsEnabled = true;
+        }
+    }
+
     private void ApplyWrapMode(bool rebind = true)
     {
+        _logScroll.HorizontalScrollMode = _wrapLines ? ScrollMode.Disabled : ScrollMode.Auto;
+        _logScroll.HorizontalScrollBarVisibility = _wrapLines ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto;
+        _logContentPanel.HorizontalAlignment = _logStack.HorizontalAlignment = _wrapLines ? HorizontalAlignment.Stretch : HorizontalAlignment.Left;
         if (_wrapLines)
-        {
-            _logScroll.HorizontalScrollMode = ScrollMode.Disabled;
-            _logScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
-            _logContentPanel.HorizontalAlignment = HorizontalAlignment.Stretch;
-            _logStack.HorizontalAlignment = HorizontalAlignment.Stretch;
             _logScroll.ChangeView(0, null, null, disableAnimation: true);
-        }
-        else
-        {
-            _logScroll.HorizontalScrollMode = ScrollMode.Auto;
-            _logScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
-            _logContentPanel.HorizontalAlignment = HorizontalAlignment.Left;
-            _logStack.HorizontalAlignment = HorizontalAlignment.Left;
-        }
 
         if (rebind)
         {
@@ -443,12 +311,6 @@ public sealed partial class LogsView : Page, IShellPage
             _lastAutoScrolledKey = "";
             Refresh();
         }
-    }
-
-    private void OnLogsSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        if (!_initialized) return;
-        ApplyResponsiveLayout(e.NewSize.Width, force: false);
     }
 
     private void ApplyResponsiveLayout(double width, bool force)
@@ -466,60 +328,32 @@ public sealed partial class LogsView : Page, IShellPage
         {
             _toolbar.ColumnDefinitions.Clear();
             _toolbar.RowDefinitions.Clear();
+            _toolbar.RowSpacing = stacked ? 6 : 0;
+            _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             if (stacked)
             {
-                _toolbar.RowSpacing = 6;
                 _toolbar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
                 _toolbar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-                Grid.SetRow(_lvlSelectorBar, 0);
-                Grid.SetColumn(_lvlSelectorBar, 0);
-                Grid.SetColumnSpan(_lvlSelectorBar, 1);
-
-                Grid.SetRow(_logSearch, 0);
-                Grid.SetColumn(_logSearch, 1);
-                Grid.SetColumnSpan(_logSearch, 1);
-
-                Grid.SetRow(_actionsBar, 1);
-                Grid.SetColumn(_actionsBar, 0);
-                Grid.SetColumnSpan(_actionsBar, 2);
-                _actionsBar.HorizontalAlignment = HorizontalAlignment.Left;
             }
             else
             {
-                _toolbar.RowSpacing = 0;
                 _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                Grid.SetRow(_lvlSelectorBar, 0);
-                Grid.SetColumn(_lvlSelectorBar, 0);
-                Grid.SetColumnSpan(_lvlSelectorBar, 1);
-
-                Grid.SetRow(_logSearch, 0);
-                Grid.SetColumn(_logSearch, 1);
-                Grid.SetColumnSpan(_logSearch, 1);
-
-                Grid.SetRow(_actionsBar, 0);
-                Grid.SetColumn(_actionsBar, 2);
-                Grid.SetColumnSpan(_actionsBar, 1);
-                _actionsBar.HorizontalAlignment = HorizontalAlignment.Right;
             }
+
+            Grid.SetRow(_lvlSelectorBar, 0); Grid.SetColumn(_lvlSelectorBar, 0); Grid.SetColumnSpan(_lvlSelectorBar, 1);
+            Grid.SetRow(_logSearch, 0); Grid.SetColumn(_logSearch, 1); Grid.SetColumnSpan(_logSearch, 1);
+            Grid.SetRow(_actionsBar, stacked ? 1 : 0);
+            Grid.SetColumn(_actionsBar, stacked ? 0 : 2);
+            Grid.SetColumnSpan(_actionsBar, stacked ? 2 : 1);
+            _actionsBar.HorizontalAlignment = stacked ? HorizontalAlignment.Left : HorizontalAlignment.Right;
         }
 
         var lblVis = compact ? Visibility.Collapsed : Visibility.Visible;
-        _wrapLbl.Visibility = lblVis;
-        _autoScrollLbl.Visibility = lblVis;
-        _copyLbl.Visibility = lblVis;
-        _clearLbl.Visibility = lblVis;
+        _wrapLbl.Visibility = _autoScrollLbl.Visibility = _copyLbl.Visibility = _clearLbl.Visibility = lblVis;
 
         var btnPad = compact ? new Thickness(8, 0, 8, 0) : new Thickness(9, 0, 9, 0);
-        _wrapBtn.Padding = btnPad;
-        _autoScrollBtn.Padding = btnPad;
-        _copyBtn.Padding = btnPad;
-        _clearBtn.Padding = btnPad;
+        _wrapBtn.Padding = _autoScrollBtn.Padding = _copyBtn.Padding = _clearBtn.Padding = btnPad;
         _coreLogLevelCombo.MinWidth = compact ? 96 : 104;
         _logSearch.MinWidth = stacked ? 90 : (compact ? 100 : 110);
         _logSearch.MaxWidth = stacked ? double.PositiveInfinity : (compact ? 220 : 360);
@@ -529,17 +363,10 @@ public sealed partial class LogsView : Page, IShellPage
 
     private void SyncCoreLogLevelSelection(string rawLevel, bool force = false)
     {
-        if ((!force && !_coreLogLevelCombo.IsEnabled) || _coreLogLevelCombo.Items.Count == 0)
-            return;
+        if (!force && !_coreLogLevelCombo.IsEnabled) return;
         var normalized = AppConstants.NormalizeLogLevel(rawLevel);
-        var idx = Array.FindIndex(CoreLogLevelOptions, o => o.Key == normalized);
-        if (idx < 0) idx = Array.FindIndex(CoreLogLevelOptions, o => o.Key == "info");
-        if (idx >= 0 && _coreLogLevelCombo.SelectedIndex != idx)
-        {
-            _suppressCoreLevelEvent = true;
-            _coreLogLevelCombo.SelectedIndex = idx;
-            _suppressCoreLevelEvent = false;
-        }
+        var key = Array.Exists(CoreLogLevelOptions, o => o.Key == normalized) ? normalized : "info";
+        _syncCoreLogLevel(_ctrl.Store.GetSettings().Language == "en", key);
     }
 
     private void ApplyStaticLabels(string lang)
@@ -549,25 +376,16 @@ public sealed partial class LogsView : Page, IShellPage
         _appliedLabelsLang = lang;
 
         var isEn = lang == "en";
+        var lvlLabels = new string[LevelI18nKeys.Length];
+        for (var i = 0; i < LevelI18nKeys.Length; i++)
+            lvlLabels[i] = I18n.T(LevelI18nKeys[i], lang);
+        _syncLvlBar(lvlLabels, _levelFilter);
 
-        _suppressLevelEvent = true;
-        for (var i = 0; i < 5; i++)
-        {
-            _lvlItems[i].Text = I18n.T(_lvlI18n[i], lang);
-            if (_lvlKeys[i] == _levelFilter && !ReferenceEquals(_lvlSelectorBar.SelectedItem, _lvlItems[i]))
-                _lvlSelectorBar.SelectedItem = _lvlItems[i];
-        }
-        _suppressLevelEvent = false;
-
-        _suppressCoreLevelEvent = true;
-        _coreLogLevelCombo.Items.Clear();
-        foreach (var (key, zh, en) in CoreLogLevelOptions)
-            _coreLogLevelCombo.Items.Add(new ComboBoxItem { Content = isEn ? en : zh, Tag = key });
-        _suppressCoreLevelEvent = false;
+        _syncCoreLogLevel(isEn, null);
         SyncCoreLogLevelSelection(_ctrl.Store.GetSettings().LogLevel);
-        AutomationProperties.SetName(_coreLogLevelCombo, isEn ? "Core log level" : "内核日志级别");
-        ToolTipService.SetToolTip(
+        UiKit.SetA11y(
             _coreLogLevelCombo,
+            isEn ? "Core log level" : "内核日志级别",
             isEn
                 ? "Switch live core log output level (no restart; near-zero overhead on warn/silent)"
                 : "实时切换内核输出日志级别（无需重启；设为警告/静默几乎零开销）");
@@ -575,18 +393,14 @@ public sealed partial class LogsView : Page, IShellPage
         UiKit.SetSearchPlaceholder(_logSearch, isEn ? "Search logs..." : "搜索日志...");
 
         _wrapLbl.Text = isEn ? "Wrap" : "换行";
-        AutomationProperties.SetName(_wrapBtn, isEn ? "Word wrap" : "自动换行");
-        ToolTipService.SetToolTip(_wrapBtn, isEn ? "Toggle word wrap / horizontal scroll (Alt+W)" : "切换自动换行 / 横向滚动 (Alt+W)");
+        UiKit.SetA11y(_wrapBtn, isEn ? "Word wrap" : "自动换行", isEn ? "Toggle word wrap / horizontal scroll (Alt+W)" : "切换自动换行 / 横向滚动 (Alt+W)");
 
         _autoScrollLbl.Text = I18n.T("logs.autoScroll", lang);
-        AutomationProperties.SetName(_autoScrollBtn, _autoScrollLbl.Text);
-        ToolTipService.SetToolTip(_autoScrollBtn, $"{_autoScrollLbl.Text} (Alt+A)");
+        UiKit.SetA11y(_autoScrollBtn, _autoScrollLbl.Text, $"{_autoScrollLbl.Text} (Alt+A)");
         _copyLbl.Text = isEn ? "Copy" : "复制";
-        AutomationProperties.SetName(_copyBtn, _copyLbl.Text);
-        ToolTipService.SetToolTip(_copyBtn, isEn ? "Copy filtered logs (Ctrl+Shift+C)" : "复制筛选日志 (Ctrl+Shift+C)");
+        UiKit.SetA11y(_copyBtn, _copyLbl.Text, isEn ? "Copy filtered logs (Ctrl+Shift+C)" : "复制筛选日志 (Ctrl+Shift+C)");
         _clearLbl.Text = I18n.T("logs.clear", lang);
-        AutomationProperties.SetName(_clearBtn, _clearLbl.Text);
-        ToolTipService.SetToolTip(_clearBtn, $"{_clearLbl.Text} (Alt+L)");
+        UiKit.SetA11y(_clearBtn, _clearLbl.Text, $"{_clearLbl.Text} (Alt+L)");
         _emptyHint.Text = isEn ? "No logs yet." : "暂无日志。";
     }
 
@@ -852,7 +666,6 @@ public sealed partial class LogsView : Page, IShellPage
 
     private sealed partial class LogRowElement : Grid
     {
-        private readonly ColumnDefinition _msgColDef = new() { Width = new GridLength(1, GridUnitType.Star) };
         private readonly TextBlock _timeText = new()
         {
             Width = 64,
@@ -896,20 +709,10 @@ public sealed partial class LogsView : Page, IShellPage
 
         public LogRowElement()
         {
-            ColumnSpacing = 8;
             Padding = new Thickness(6, 3, 6, 3);
             Background = UiKit.BrushOf(Microsoft.UI.Colors.Transparent);
-            ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            ColumnDefinitions.Add(_msgColDef);
-
             _lvlBadge.Child = _lvlBadgeText;
-            Grid.SetColumn(_timeText, 0);
-            Grid.SetColumn(_lvlBadge, 1);
-            Grid.SetColumn(_msgText, 2);
-            Children.Add(_timeText);
-            Children.Add(_lvlBadge);
-            Children.Add(_msgText);
+            UiKit.InitCols(this, "Auto,Auto,1*", 8, _timeText, _lvlBadge, _msgText);
 
             // Defer DirectWrite text-selection & UIA TextPattern setup until the user actually interacts with a row.
             PointerEntered += OnEnableSelection;
@@ -942,7 +745,7 @@ public sealed partial class LogsView : Page, IShellPage
             if (_appliedWrap != wrapLines)
             {
                 _appliedWrap = wrapLines;
-                _msgColDef.Width = wrapLines ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
+                ColumnDefinitions[2].Width = wrapLines ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
                 _msgText.TextWrapping = wrapLines ? TextWrapping.Wrap : TextWrapping.NoWrap;
             }
 

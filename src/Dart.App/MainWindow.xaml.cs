@@ -109,12 +109,11 @@ public sealed partial class MainWindow : Window
     private double _lastWorkspaceScrollWidth;
     private readonly List<string> _errorToastHistory = [];
     internal WeakReference<NodesView>? CachedNodesViewRef;
+    internal TrafficSample? LastTrafficSample { get; set; }
 
     public bool IsHiddenInTray => _isHiddenInTray;
-    private IShellPage? ActiveShellPage => ContentFrame.Content as IShellPage;
-
     internal string ActiveTabKey => _activeTab;
-    internal IShellPage? CurrentShellPage => ActiveShellPage;
+    internal IShellPage? CurrentShellPage => ContentFrame.Content as IShellPage;
     internal List<string> SnapshotErrorToasts()
     {
         lock (_errorToastHistory) return [.. _errorToastHistory];
@@ -144,23 +143,21 @@ public sealed partial class MainWindow : Window
         SetTitleBar(AppTitleBar);
         AppTitleBar.Subtitle = $"v{AppConstants.AppVersion}";
 
-        // Ctrl+, (Comma) shortcut to open Settings
-        var settingsAccel = new KeyboardAccelerator
+        // Ctrl+1..Ctrl+8 primary tab shortcuts & Ctrl+, for Settings
+        for (var i = 0; i < 8; i++)
         {
-            Key = (VirtualKey)188, // OEM_COMMA
-            Modifiers = VirtualKeyModifiers.Control
-        };
-        settingsAccel.Invoked += (_, e) =>
-        {
-            e.Handled = true;
-            NavigateToTab("settings");
-        };
+            var navAcc = new KeyboardAccelerator { Key = VirtualKey.Number1 + i, Modifiers = VirtualKeyModifiers.Control };
+            navAcc.Invoked += OnNavDigitAcceleratorInvoked;
+            RootGrid.KeyboardAccelerators.Add(navAcc);
+        }
+        var settingsAccel = new KeyboardAccelerator { Key = (VirtualKey)188, Modifiers = VirtualKeyModifiers.Control }; // OEM_COMMA
+        settingsAccel.Invoked += (_, e) => { e.Handled = true; NavigateToTab("settings"); };
         RootGrid.KeyboardAccelerators.Add(settingsAccel);
 
         RootGrid.ActualThemeChanged += (_, _) =>
         {
             UpdateEffectiveThemePalette();
-            _ = RefreshShellAndActiveTabAsync();
+            _ = RefreshShellAndActiveTabAsync(forceImmediate: true);
         };
         RootGrid.Loaded += (_, _) =>
         {

@@ -7,7 +7,7 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage;
@@ -23,38 +23,35 @@ public sealed partial class ProfilesView : Page, IShellPage
     private bool _isAdding;
     private bool _isDropping;
     private string _activeSubTab = "local";
-    private bool _suppressTabEvents;
     private Action<UIElement, int, bool> _navigateSubTab = null!;
     private string _lastLocalRenderKey = "";
     private string _lastCardsRenderKey = "";
     private readonly HashSet<string> _updatingSubIds = new(StringComparer.Ordinal);
 
-    private readonly SelectorBar _tabBar = new();
-    private readonly SelectorBarItem _tabLocalItem = new() { Tag = "local", FontSize = 14 };
-    private readonly SelectorBarItem _tabRemoteItem = new() { Tag = "remote", FontSize = 14 };
+    private SelectorBar _tabBar = null!;
+    private Action<IReadOnlyList<string>?, string?> _syncTabBar = null!;
     private readonly BadgeSlot _listCountBadge = new() { HorizontalAlignment = HorizontalAlignment.Left };
-    private readonly Button _addLocalBtn = new() { Height = 32, MinHeight = 32, Padding = new Thickness(12, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6), AccessKey = "N" };
-    private readonly TextBlock _addLocalLabel = new() { FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+    private Button _addLocalBtn = null!;
+    private TextBlock _addLocalLabel = null!;
     private Action<double> _applyHeaderWidth = null!;
 
     // Pane 1: Local Nodes
-    private readonly StackPanel _localPane = new() { Spacing = 8 };
     private readonly StackPanel _localCardsStack = new() { Spacing = 6 };
 
     // Pane 2: Remote Subscriptions
     private readonly StackPanel _remotePane = new() { Spacing = 8, AllowDrop = true, Background = UiKit.BrushOf(Microsoft.UI.Colors.Transparent) };
     private readonly TextBlock _addTitle = UiKit.MakeSectionHeader("");
-    private readonly TextBlock _addDesc = new() { FontSize = 12, Foreground = UiKit.SubtleTextBrush(), TextWrapping = TextWrapping.Wrap };
-    private readonly TextBox _nameInput = new() { Height = 32, MinHeight = 32, FontSize = 13, Padding = new Thickness(10, 5, 10, 5), VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6) };
-    private readonly TextBox _urlInput = new() { Height = 32, MinHeight = 32, FontSize = 13, Padding = new Thickness(10, 5, 10, 5), VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6) };
-    private readonly Button _pasteBtn = new() { Height = 32, MinHeight = 32, Padding = new Thickness(12, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6), AccessKey = "V" };
-    private readonly TextBlock _pasteLabel = new() { FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
-    private readonly Button _openFileBtn = new() { Height = 32, MinHeight = 32, Padding = new Thickness(12, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6), AccessKey = "O" };
-    private readonly TextBlock _openFileLabel = new() { FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
-    private readonly Button _addBtn = new() { Height = 32, MinHeight = 32, MinWidth = 88, Padding = new Thickness(14, 0, 14, 0), VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6), AccessKey = "A" };
-    private readonly ProgressRing _addRing = new() { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
-    private readonly FontIcon _addIcon = UiKit.FluentIcon("\uE710", 13);
-    private readonly TextBlock _addLabel = new() { FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock _addDesc = UiKit.Txt(size: 12, subtle: true, wrap: true);
+    private TextBox _nameInput = null!;
+    private TextBox _urlInput = null!;
+    private Button _pasteBtn = null!;
+    private TextBlock _pasteLabel = null!;
+    private Button _openFileBtn = null!;
+    private TextBlock _openFileLabel = null!;
+    private Button _addBtn = null!;
+    private ProgressRing _addRing = null!;
+    private FontIcon _addIcon = null!;
+    private TextBlock _addLabel = null!;
 
     private Grid _addForm = null!;
     private StackPanel _formButtonsRow = null!;
@@ -65,7 +62,7 @@ public sealed partial class ProfilesView : Page, IShellPage
     public ProfilesView()
     {
         InitializeComponent();
-        SizeChanged += OnProfilesSizeChanged;
+        SizeChanged += (_, e) => { if (_initialized) ApplyResponsiveLayout(e.NewSize.Width, force: false); };
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -89,19 +86,16 @@ public sealed partial class ProfilesView : Page, IShellPage
     public void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false)
     {
         EnsureBuilt();
-        if (viewportWidth > 0)
-            ApplyResponsiveLayout(viewportWidth, force: forceRelayout);
+        if (viewportWidth > 0) ApplyResponsiveLayout(viewportWidth, force: forceRelayout);
     }
 
     private void SetSubTab(string sub)
     {
         _activeSubTab = sub == "remote" ? "remote" : "local";
-        _suppressTabEvents = true;
-        _tabBar.SelectedItem = _activeSubTab == "remote" ? _tabRemoteItem : _tabLocalItem;
-        _suppressTabEvents = false;
+        _syncTabBar(null, _activeSubTab);
         _addLocalBtn.Visibility = _activeSubTab == "local" ? Visibility.Visible : Visibility.Collapsed;
         Refresh();
-        _navigateSubTab(_activeSubTab == "local" ? _localPane : _remotePane, _activeSubTab == "remote" ? 1 : 0, true);
+        _navigateSubTab(_activeSubTab == "local" ? _localCardsStack : _remotePane, _activeSubTab == "remote" ? 1 : 0, true);
     }
 
     private void EnsureBuilt()
@@ -114,60 +108,60 @@ public sealed partial class ProfilesView : Page, IShellPage
         _localCardsStack.ChildrenTransitions = UiKit.CreateRepositionTransitions();
         _cardsStack.ChildrenTransitions = UiKit.CreateRepositionTransitions();
 
-        _tabLocalItem.Icon = UiKit.FluentIcon("\uE774", 16);
-        _tabRemoteItem.Icon = UiKit.FluentIcon("\uE753", 16);
-        _tabBar.Items.Add(_tabLocalItem);
-        _tabBar.Items.Add(_tabRemoteItem);
-        _tabBar.SelectedItem = _tabLocalItem;
-        _tabBar.SelectionChanged += (_, _) =>
-        {
-            if (_suppressTabEvents || _tabBar.SelectedItem is not SelectorBarItem { Tag: string key }) return;
-            var idx = _tabBar.Items.IndexOf(_tabBar.SelectedItem);
-            _activeSubTab = key;
-            _addLocalBtn.Visibility = key == "local" ? Visibility.Visible : Visibility.Collapsed;
-            Refresh();
-            _navigateSubTab(key == "local" ? _localPane : _remotePane, idx, false);
-        };
+        (_tabBar, _, _syncTabBar) = UiKit.CreateSelectorBar(
+            [("local", "\uE774"), ("remote", "\uE753")], "local",
+            (key, idx) =>
+            {
+                _activeSubTab = key;
+                _addLocalBtn.Visibility = key == "local" ? Visibility.Visible : Visibility.Collapsed;
+                Refresh();
+                _navigateSubTab(key == "local" ? _localCardsStack : _remotePane, idx, false);
+            });
 
-        _addLocalBtn.Style = UiKit.TryGetStyle("AccentButtonStyle");
-        _addLocalBtn.Content = UiKit.HStack(6, UiKit.FluentIcon("\uE710", 13), _addLocalLabel);
+        _addLocalBtn = UiKit.CreateActionButton("\uE710", "", out _addLocalLabel, out _, out _, accent: true, accessKey: "N");
+        _addLocalBtn.Padding = new Thickness(12, 0, 12, 0);
+        _addLocalLabel.FontSize = 13;
+        _addLocalLabel.FontWeight = FontWeights.SemiBold;
         _addLocalBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, async () =>
         {
-            if (await AppDialogs.ShowCustomNodeDialogAsync(XamlRoot, _ctrl))
-                Refresh();
+            if (await AppDialogs.ShowCustomNodeDialogAsync(XamlRoot, _ctrl)) Refresh();
         });
 
         var (topHeaderGrid, applyHeaderWidth) = UiKit.CreateReflowCommandHeader(_tabBar, _listCountBadge, _addLocalBtn, wrapBelowWidth: 680);
         _applyHeaderWidth = applyHeaderWidth;
 
-        _localPane.Children.Add(_localCardsStack);
-
         var heroTop = UiKit.Cols("Auto,*", 10,
             UiKit.MakeIconChip("\uE8B7", UiKit.AccentBlue, 32, 15, 6),
             UiKit.VStack(2, _addTitle, _addDesc));
 
-        _pasteBtn.Content = UiKit.HStack(6, UiKit.FluentIcon("\uE77F", 13), _pasteLabel);
+        _nameInput = UiKit.CreateCompactTextBox();
+        _urlInput = UiKit.CreateCompactTextBox();
+
+        _pasteBtn = UiKit.CreateActionButton("\uE77F", "", out _pasteLabel, out _, out _, accessKey: "V");
+        _pasteBtn.Padding = new Thickness(12, 0, 12, 0);
+        _pasteLabel.FontSize = 13;
         _pasteBtn.Click += async (_, _) =>
         {
-            try
-            {
-                var pkg = Clipboard.GetContent();
-                if (pkg.Contains(StandardDataFormats.Text) && (await pkg.GetTextAsync())?.Trim() is { Length: > 0 } text)
-                    _urlInput.Text = text;
-            }
-            catch { }
+            if ((await UiKit.ReadClipboardTextAsync())?.Trim() is { Length: > 0 } text)
+                _urlInput.Text = text;
         };
 
-        _openFileBtn.Content = UiKit.HStack(6, UiKit.FluentIcon("\uE8E5", 13), _openFileLabel);
+        _openFileBtn = UiKit.CreateActionButton("\uE8E5", "", out _openFileLabel, out _, out _, accessKey: "O");
+        _openFileBtn.Padding = new Thickness(12, 0, 12, 0);
+        _openFileLabel.FontSize = 13;
         _openFileBtn.Click += async (_, _) => await UiKit.RunSafeAsync(_ctrl, async () =>
         {
             var path = await UiKit.PickOpenFileAsync(_shell, ".yaml", ".yml", ".txt", ".conf");
             if (!string.IsNullOrEmpty(path)) await ImportLocalFileAsync(path);
         }, _openFileBtn);
 
-        _addIcon.VerticalAlignment = VerticalAlignment.Center;
-        _addBtn.Style = UiKit.TryGetStyle("AccentButtonStyle");
-        _addBtn.Content = UiKit.HStack(6, _addRing, _addIcon, _addLabel);
+        _addBtn = UiKit.CreateActionButton("\uE710", "", out _addLabel, out var addRing, out var addIcon, withRing: true, accent: true, accessKey: "A");
+        _addRing = addRing!;
+        _addIcon = addIcon!;
+        _addBtn.MinWidth = 88;
+        _addBtn.Padding = new Thickness(14, 0, 14, 0);
+        _addLabel.FontSize = 13;
+        _addLabel.FontWeight = FontWeights.SemiBold;
         _addBtn.Click += async (_, _) =>
         {
             if (_isAdding) return;
@@ -191,18 +185,12 @@ public sealed partial class ProfilesView : Page, IShellPage
         _remotePane.DragOver += OnRootDragOver;
         _remotePane.Drop += OnRootDrop;
 
-        var (subTabFrame, navSubTab) = UiKit.CreateSubTabFrame(_localPane, 0);
+        var (subTabFrame, navSubTab) = UiKit.CreateSubTabFrame(_localCardsStack, 0);
         _navigateSubTab = navSubTab;
         _addLocalBtn.Visibility = Visibility.Visible;
         Content = UiKit.VStack(8, UiKit.MakePanel(topHeaderGrid, new Thickness(10, 4, 10, 4)), subTabFrame);
         ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : 1024, force: true);
         Refresh();
-    }
-
-    private void OnProfilesSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        if (!_initialized) return;
-        ApplyResponsiveLayout(e.NewSize.Width, force: false);
     }
 
     private void ApplyResponsiveLayout(double width, bool force)
@@ -214,29 +202,24 @@ public sealed partial class ProfilesView : Page, IShellPage
 
         _addForm.ColumnDefinitions.Clear();
         _addForm.RowDefinitions.Clear();
+        _addForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(compact ? 160 : 176) });
+        _addForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         if (compact)
         {
-            _addForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(160) });
-            _addForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             _addForm.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             _addForm.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            Grid.SetColumn(_nameInput, 0); Grid.SetRow(_nameInput, 0);
-            Grid.SetColumn(_urlInput, 1); Grid.SetRow(_urlInput, 0);
-            Grid.SetColumn(_formButtonsRow, 0); Grid.SetRow(_formButtonsRow, 1);
-            Grid.SetColumnSpan(_formButtonsRow, 2);
-            _formButtonsRow.HorizontalAlignment = HorizontalAlignment.Right;
         }
         else
         {
-            _addForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(176) });
-            _addForm.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             _addForm.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            Grid.SetColumn(_nameInput, 0); Grid.SetRow(_nameInput, 0);
-            Grid.SetColumn(_urlInput, 1); Grid.SetRow(_urlInput, 0);
-            Grid.SetColumn(_formButtonsRow, 2); Grid.SetRow(_formButtonsRow, 0);
-            Grid.SetColumnSpan(_formButtonsRow, 1);
-            _formButtonsRow.HorizontalAlignment = HorizontalAlignment.Right;
         }
+
+        Grid.SetColumn(_nameInput, 0); Grid.SetRow(_nameInput, 0);
+        Grid.SetColumn(_urlInput, 1); Grid.SetRow(_urlInput, 0);
+        Grid.SetColumn(_formButtonsRow, compact ? 0 : 2);
+        Grid.SetRow(_formButtonsRow, compact ? 1 : 0);
+        Grid.SetColumnSpan(_formButtonsRow, compact ? 2 : 1);
+        _formButtonsRow.HorizontalAlignment = HorizontalAlignment.Right;
     }
 
     // ==================== DRAG & DROP HANDLERS (PDF pp. 813-814) ====================
@@ -283,22 +266,15 @@ public sealed partial class ProfilesView : Page, IShellPage
             }
             else if (e.DataView.Contains(StandardDataFormats.WebLink))
             {
-                var uri = await e.DataView.GetWebLinkAsync();
-                droppedUriOrText = uri?.ToString();
+                droppedUriOrText = (await e.DataView.GetWebLinkAsync())?.ToString();
             }
             else if (e.DataView.Contains(StandardDataFormats.Text))
             {
                 droppedUriOrText = (await e.DataView.GetTextAsync())?.Trim();
             }
         }
-        catch (Exception ex)
-        {
-            _ctrl.RaiseToast(ex.Message, true);
-        }
-        finally
-        {
-            deferral.Complete();
-        }
+        catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+        finally { deferral.Complete(); }
 
         try
         {
@@ -321,14 +297,8 @@ public sealed partial class ProfilesView : Page, IShellPage
                 Refresh();
             }
         }
-        catch (Exception ex)
-        {
-            _ctrl.RaiseToast(ex.Message, true);
-        }
-        finally
-        {
-            _isDropping = false;
-        }
+        catch (Exception ex) { _ctrl.RaiseToast(ex.Message, true); }
+        finally { _isDropping = false; }
     }
 
     private async Task ImportLocalFileAsync(string filePath)
@@ -359,20 +329,15 @@ public sealed partial class ProfilesView : Page, IShellPage
         }
     }
 
-    public void Refresh()
+    private void Refresh()
     {
         if (!_initialized) return;
         var lang = _ctrl.Store.GetSettings().Language;
         var isEn = lang == "en";
         var activeId = _ctrl.Store.ActiveSubId;
 
-        _suppressTabEvents = true;
-        _tabLocalItem.Text = isEn ? "Local Nodes" : "本地节点";
-        _tabRemoteItem.Text = isEn ? "Remote Subscriptions" : "远程订阅";
-        _tabBar.SelectedItem = _activeSubTab == "remote" ? _tabRemoteItem : _tabLocalItem;
-        _suppressTabEvents = false;
+        _syncTabBar([isEn ? "Local Nodes" : "本地节点", isEn ? "Remote Subscriptions" : "远程订阅"], _activeSubTab);
         _addLocalBtn.Visibility = _activeSubTab == "local" ? Visibility.Visible : Visibility.Collapsed;
-
         _addLocalLabel.Text = isEn ? "Add Node" : "添加节点";
         UiKit.SetA11y(_addLocalBtn, _addLocalLabel.Text, isEn ? "Add local node (Alt+N)" : "添加本地节点 (Alt+N)");
 
@@ -465,17 +430,10 @@ public sealed partial class ProfilesView : Page, IShellPage
 
             if (!isActive)
             {
-                var enableBtn = new Button
-                {
-                    Content = I18n.T("subs.enable", lang),
-                    Style = UiKit.TryGetStyle("AccentButtonStyle"),
-                    Height = 32, MinHeight = 32, MinWidth = 76,
-                    Padding = new Thickness(14, 0, 14, 0),
-                    FontSize = 13,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    VerticalContentAlignment = VerticalAlignment.Center,
-                    CornerRadius = new CornerRadius(6)
-                };
+                var enableBtn = UiKit.CreateActionButton(null, I18n.T("subs.enable", lang), out var enLbl, out _, out _, accent: true);
+                enableBtn.MinWidth = 76;
+                enableBtn.Padding = new Thickness(14, 0, 14, 0);
+                enLbl.FontSize = 13;
                 enableBtn.Click += async (_, _) => await UiKit.RunSafeAsync(_ctrl, async () =>
                 {
                     await _ctrl.ActivateSubscriptionAsync(subId);
@@ -484,42 +442,38 @@ public sealed partial class ProfilesView : Page, IShellPage
                 actions.Children.Add(enableBtn);
             }
 
-            var menu = new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight };
-            menu.Items.Add(UiKit.MakeMenuItem(I18n.T("subs.edit", lang), "\uE70F", async () =>
-                await UiKit.RunSafeAsync(_ctrl, async () =>
-                {
-                    if (await AppDialogs.ShowProfileMetadataDialogAsync(XamlRoot, _ctrl, subSnap)) Refresh();
-                })));
-            menu.Items.Add(UiKit.MakeMenuItem(I18n.T("subs.editRaw", lang), "\uE943", async () =>
-                await UiKit.RunSafeAsync(_ctrl, async () =>
-                {
-                    await AppDialogs.ShowRawProfileEditorDialogAsync(XamlRoot, _ctrl, subId);
-                    Refresh();
-                })));
+            var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+            menu.Items.Add(UiKit.MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", _ctrl, async () =>
+            {
+                if (await AppDialogs.ShowProfileMetadataDialogAsync(XamlRoot, _ctrl, subSnap)) Refresh();
+            }));
+            menu.Items.Add(UiKit.MakeAsyncMenuItem(I18n.T("subs.editRaw", lang), "\uE943", _ctrl, async () =>
+            {
+                await AppDialogs.ShowRawProfileEditorDialogAsync(XamlRoot, _ctrl, subId);
+                Refresh();
+            }));
             if (sub.CanRollback)
             {
-                menu.Items.Add(UiKit.MakeMenuItem(I18n.T("subs.rollback", lang), "\uE7A7", async () =>
-                    await UiKit.RunSafeAsync(_ctrl, async () =>
-                    {
-                        await _ctrl.RollbackSubscriptionAsync(subId);
-                        Refresh();
-                    })));
+                menu.Items.Add(UiKit.MakeAsyncMenuItem(I18n.T("subs.rollback", lang), "\uE7A7", _ctrl, async () =>
+                {
+                    await _ctrl.RollbackSubscriptionAsync(subId);
+                    Refresh();
+                }));
             }
             menu.Items.Add(new MenuFlyoutSeparator());
-            menu.Items.Add(UiKit.MakeMenuItem(I18n.T("subs.delete", lang), "\uE74D", async () =>
-                await UiKit.RunSafeAsync(_ctrl, async () =>
+            menu.Items.Add(UiKit.MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", _ctrl, async () =>
+            {
+                var deletingActive = _ctrl.Store.ActiveSubId == subId;
+                _ctrl.Store.RemoveSubscription(subId);
+                _ctrl.History.Remove(subId);
+                if (deletingActive && _ctrl.Core.IsRunning)
                 {
-                    var deletingActive = _ctrl.Store.ActiveSubId == subId;
-                    _ctrl.Store.RemoveSubscription(subId);
-                    _ctrl.History.Remove(subId);
-                    if (deletingActive && _ctrl.Core.IsRunning)
-                    {
-                        if (_ctrl.Store.ActiveSubId != null) await _ctrl.RestartCoreIfRunningAsync();
-                        else await _ctrl.StopCoreAsync(rememberStopped: true);
-                    }
-                    _ctrl.RaiseStateChanged();
-                    Refresh();
-                }), danger: true));
+                    if (_ctrl.Store.ActiveSubId != null) await _ctrl.RestartCoreIfRunningAsync();
+                    else await _ctrl.StopCoreAsync(rememberStopped: true);
+                }
+                _ctrl.RaiseStateChanged();
+                Refresh();
+            }, danger: true));
 
             var hasUrl = !string.IsNullOrWhiteSpace(sub.Url);
             var isUpdating = _updatingSubIds.Contains(subId);
@@ -602,42 +556,25 @@ public sealed partial class ProfilesView : Page, IShellPage
 
             var toggle = new ToggleSwitch
             {
-                IsOn = rec.Enabled,
-                OnContent = null,
-                OffContent = null,
-                MinWidth = 0,
-                Margin = new Thickness(0, 0, -12, 0),
-                VerticalAlignment = VerticalAlignment.Center
+                IsOn = rec.Enabled, OnContent = null, OffContent = null, MinWidth = 0,
+                Margin = new Thickness(0, 0, -12, 0), VerticalAlignment = VerticalAlignment.Center
             };
             UiKit.SetA11y(toggle, isEn ? $"Enable {n.Name}" : $"启用 {n.Name}");
             toggle.Toggled += async (_, _) =>
             {
                 recSnap.Enabled = toggle.IsOn;
-                await UiKit.RunSafeAsync(_ctrl, async () =>
-                {
-                    await _ctrl.SaveCustomNodeAsync(recSnap);
-                    Refresh();
-                }, toggle);
+                await UiKit.RunSafeAsync(_ctrl, async () => { await _ctrl.SaveCustomNodeAsync(recSnap); Refresh(); }, toggle);
             };
 
-            var editBtn = new Button
-            {
-                Width = 32, Height = 32, Padding = new Thickness(0), CornerRadius = new CornerRadius(6),
-                Content = UiKit.FluentIcon("\uE70F", 13), VerticalAlignment = VerticalAlignment.Center
-            };
+            var editBtn = UiKit.MakeIconButton("\uE70F", out _, iconSize: 13);
             UiKit.SetA11y(editBtn, isEn ? "Edit" : "编辑");
             editBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, async () =>
             {
                 if (await AppDialogs.ShowCustomNodeDialogAsync(XamlRoot, _ctrl, recSnap)) Refresh();
             });
 
-            var delIcon = UiKit.FluentIcon("\uE74D", 13);
+            var delBtn = UiKit.MakeIconButton("\uE74D", out var delIcon, iconSize: 13);
             delIcon.Foreground = UiKit.BrushOf(UiKit.AccessibleDangerColor());
-            var delBtn = new Button
-            {
-                Width = 32, Height = 32, Padding = new Thickness(0), CornerRadius = new CornerRadius(6),
-                Content = delIcon, VerticalAlignment = VerticalAlignment.Center
-            };
             UiKit.SetA11y(delBtn, isEn ? "Delete" : "删除");
             delBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, async () =>
             {

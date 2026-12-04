@@ -22,15 +22,12 @@ public static class AppNotificationService
     public static void InitializeEarly(bool isCustomDataDir)
     {
         // Skip COM server registration in custom test data directories or elevated sessions (PDF p. 2103).
-        if (isCustomDataDir || AdminService.IsAdministrator())
-            return;
+        if (isCustomDataDir || AdminService.IsAdministrator()) return;
 
         AppNotificationManager? manager = null;
         try
         {
-            if (!AppNotificationManager.IsSupported())
-                return;
-
+            if (!AppNotificationManager.IsSupported()) return;
             manager = AppNotificationManager.Default;
             manager.NotificationInvoked += OnNotificationInvoked;
             manager.Register();
@@ -39,9 +36,7 @@ public static class AppNotificationService
         catch
         {
             if (manager != null)
-            {
                 try { manager.NotificationInvoked -= OnNotificationInvoked; } catch { }
-            }
             _registered = false;
         }
     }
@@ -55,15 +50,12 @@ public static class AppNotificationService
             pending = _pendingActivationTab;
             _pendingActivationTab = null;
         }
-        if (pending != null)
-            onActivateTab(pending);
+        if (pending != null) onActivateTab(pending);
     }
 
     public static void TryShowNotification(string title, string message, string targetTab = "dashboard")
     {
-        if (!_registered)
-            return;
-
+        if (!_registered) return;
         try
         {
             var notification = new AppNotificationBuilder()
@@ -72,20 +64,14 @@ public static class AppNotificationService
                 .AddText(title)
                 .AddText(message)
                 .BuildNotification();
-
             AppNotificationManager.Default.Show(notification);
         }
-        catch
-        {
-            // Ignore notification failures on unsupported shell configurations.
-        }
+        catch { }
     }
 
     public static void Unregister()
     {
-        if (!_registered)
-            return;
-
+        if (!_registered) return;
         try
         {
             var manager = AppNotificationManager.Default;
@@ -93,10 +79,7 @@ public static class AppNotificationService
             manager.Unregister();
         }
         catch { }
-        finally
-        {
-            _registered = false;
-        }
+        finally { _registered = false; }
     }
 
     private static void OnNotificationInvoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args)
@@ -114,8 +97,7 @@ public static class AppNotificationService
         lock (Gate)
         {
             handler = _onActivateTab;
-            if (handler == null)
-                _pendingActivationTab = resolved;
+            if (handler == null) _pendingActivationTab = resolved;
         }
         handler?.Invoke(resolved);
     }

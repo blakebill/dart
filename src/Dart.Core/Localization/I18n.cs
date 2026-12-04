@@ -7,7 +7,6 @@ public static class I18n
 {
     private static readonly FrozenDictionary<string, (string Zh, string En)> Strings = new Dictionary<string, (string Zh, string En)>(StringComparer.Ordinal)
     {
-        // Nav & Sidebar
         ["nav.settings"] = ("设置", "Settings"),
         ["status.running"] = ("运行中", "Running"),
         ["status.stopped"] = ("已停止", "Stopped"),
@@ -17,7 +16,6 @@ public static class I18n
         ["theme.light"] = ("浅色", "Light"),
         ["theme.dark"] = ("深色", "Dark"),
 
-        // Dashboard
         ["dash.sysProxy"] = ("系统代理", "System Proxy"),
         ["dash.activeConns"] = ("活动连接", "Active Connections"),
         ["dash.sessionDown"] = ("会话 ↓", "Session ↓"),
@@ -38,12 +36,10 @@ public static class I18n
         ["dash.noEvents"] = ("暂无重要事件", "No important events yet"),
         ["dash.viewLogs"] = ("查看日志", "View Logs"),
 
-        // Profiles
         ["subs.namePlaceholder"] = ("名称（留空随机生成）", "Name (random if empty)"),
         ["subs.urlPlaceholder"] = ("配置链接或分享链接", "Profile URL or share links"),
         ["subs.addBtn"] = ("添加", "Add"),
         ["subs.fetching"] = ("拉取中...", "Fetching..."),
-        ["subs.listTitle"] = ("配置列表", "Profile List"),
         ["subs.enable"] = ("启用", "Enable"),
         ["subs.active"] = ("已启用", "Active"),
         ["subs.update"] = ("更新", "Update"),
@@ -53,7 +49,6 @@ public static class I18n
         ["subs.delete"] = ("删除", "Remove"),
         ["subs.viaProxy"] = ("通过代理更新", "Update via proxy"),
 
-        // Nodes
         ["nodes.searchPlaceholder"] = ("搜索节点...", "Search nodes..."),
         ["nodes.test"] = ("测速", "Test"),
         ["nodes.timeout"] = ("超时", "Timeout"),
@@ -66,30 +61,22 @@ public static class I18n
         ["quality.bad"] = ("较差", "Degraded"),
         ["quality.unavailable"] = ("不可用", "Unavailable"),
 
-        // Connections
         ["conns.searchPlaceholder"] = ("搜索域名、IP、规则或节点...", "Search host, IP, rule, or node..."),
-        ["conns.allNetworks"] = ("全部网络", "All networks"),
-        ["conns.allRoutes"] = ("全部路由", "All routes"),
         ["conns.closeMatches"] = ("关闭筛选结果", "Close Matches"),
         ["conns.closeAll"] = ("关闭全部", "Close All"),
         ["conns.reset"] = ("重置", "Reset"),
 
-        // DNS
         ["dns.searchPlaceholder"] = ("搜索域名、IP 或上游...", "Search domain, IP, or upstream..."),
-        ["dns.allSources"] = ("全部来源", "All sources"),
-        ["dns.allTypes"] = ("全部类型", "All types"),
         ["dns.clearCache"] = ("清理缓存", "Clear Cache"),
         ["dns.flushDns"] = ("刷新 DNS 缓存", "Flush DNS Cache"),
         ["dns.flushFakeIp"] = ("清空 Fake-IP 映射池", "Flush Fake-IP Pool"),
         ["dns.clearList"] = ("清空", "Clear"),
         ["dns.reset"] = ("重置", "Reset"),
 
-        // Rules
         ["rules.activeTitle"] = ("当前生效规则", "Active Rules"),
         ["rules.local"] = ("本地规则", "Local Rules"),
         ["rules.remote"] = ("远程规则集", "Remote Rule-Sets"),
 
-        // Tools
         ["tools.groupDiag"] = ("常用诊断", "Quick Diagnostics"),
         ["tools.groupConfig"] = ("配置维护", "Config Maintenance"),
         ["tools.groupSys"] = ("系统工具", "System Tools"),
@@ -103,7 +90,6 @@ public static class I18n
         ["tools.geodata"] = ("GeoData 规则库", "GeoData & Index"),
         ["tools.uwp"] = ("UWP 回环豁免", "UWP Loopback"),
 
-        // Logs
         ["logs.all"] = ("全部", "All"),
         ["logs.debug"] = ("调试", "Debug"),
         ["logs.info"] = ("信息", "Info"),
@@ -112,7 +98,6 @@ public static class I18n
         ["logs.autoScroll"] = ("自动滚动", "Auto-scroll"),
         ["logs.clear"] = ("清空", "Clear"),
 
-        // Tray
         ["tray.running"] = ("● 运行中", "● Running"),
         ["tray.stopped"] = ("○ 已停止", "○ Stopped"),
         ["tray.proxyMode"] = ("代理模式", "Proxy mode"),
@@ -120,42 +105,35 @@ public static class I18n
         ["tray.quit"] = ("退出", "Quit")
     }.ToFrozenDictionary(StringComparer.Ordinal);
 
-    internal static IReadOnlyCollection<string> AllKeys => Strings.Keys;
-
-    public static string T(string key, string? lang = "zh")
-    {
-        if (!Strings.TryGetValue(key, out var pair)) return key;
-        return string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase) ? pair.En : pair.Zh;
-    }
-
     private static readonly string[] ByteUnits = ["B", "KB", "MB", "GB", "TB"];
     private static readonly string[] CompactAxisUnits = ["K", "M", "G", "T"];
+
+    internal static IReadOnlyCollection<string> AllKeys => Strings.Keys;
+
+    public static string T(string key, string? lang = "zh") =>
+        Strings.TryGetValue(key, out var pair)
+            ? (string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase) ? pair.En : pair.Zh)
+            : key;
+
+    private static double ScaleBytes(long bytes, out int idx)
+    {
+        double v = bytes;
+        idx = 0;
+        while (v >= 1024 && idx < ByteUnits.Length - 1) { v /= 1024; idx++; }
+        return v;
+    }
 
     public static string FormatBytes(long bytes)
     {
         if (bytes <= 0) return "0 B";
-        double v = bytes;
-        var idx = 0;
-        while (v >= 1024 && idx < ByteUnits.Length - 1)
-        {
-            v /= 1024;
-            idx++;
-        }
-        return idx == 0
-            ? $"{(long)v} B"
-            : $"{v.ToString(v >= 100 ? "0" : "0.00", CultureInfo.InvariantCulture)} {ByteUnits[idx]}";
+        var v = ScaleBytes(bytes, out var idx);
+        return idx == 0 ? $"{(long)v} B" : $"{v.ToString(v >= 100 ? "0" : "0.00", CultureInfo.InvariantCulture)} {ByteUnits[idx]}";
     }
 
     public static string FormatRate(long bytesPerSec)
     {
         if (bytesPerSec < 1) return "0 B/s";
-        double v = bytesPerSec;
-        var idx = 0;
-        while (v >= 1024 && idx < ByteUnits.Length - 1)
-        {
-            v /= 1024;
-            idx++;
-        }
+        var v = ScaleBytes(bytesPerSec, out var idx);
         return idx == 0 || v >= 100
             ? $"{Math.Round(v).ToString("0", CultureInfo.InvariantCulture)} {ByteUnits[idx]}/s"
             : $"{v.ToString("0.0", CultureInfo.InvariantCulture)} {ByteUnits[idx]}/s";

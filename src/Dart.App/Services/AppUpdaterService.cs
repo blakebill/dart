@@ -13,7 +13,6 @@ public sealed class AppUpdateCheckResult
     public bool IsDeltaUpdate { get; init; }
     public bool UsedDirectWebSource { get; init; }
     public string? VelopackFailureReason { get; init; }
-    public string CurrentVersion { get; init; } = AppConstants.AppVersion;
     public string? LatestVersion { get; init; }
     public string ReleasePageUrl { get; init; } = $"https://github.com/{AppConstants.GitHubRepo}/releases/latest";
     public UpdateInfo? VelopackUpdate { get; internal set; }
@@ -27,28 +26,20 @@ public sealed class AppUpdateCheckResult
 /// Prefers GitHub's direct <c>/releases/latest/download/</c> static web feed to avoid <c>api.github.com</c>
 /// 60 req/hr IP rate limits on shared proxy exit nodes, with automatic fallback to <see cref="GithubSource"/>.
 /// </summary>
-public sealed class AppUpdaterService
+public sealed class AppUpdaterService(UpdateService coreUpdates)
 {
     private static readonly string LatestReleaseWebFeedUrl =
         $"https://github.com/{AppConstants.GitHubRepo}/releases/latest/download/";
 
-    private readonly UpdateService _coreUpdates;
-
-    public AppUpdaterService(UpdateService coreUpdates)
-    {
-        _coreUpdates = coreUpdates;
-    }
-
-    private static SimpleWebSource CreateDirectWebSource(IFileDownloader? downloader) =>
-        new(LatestReleaseWebFeedUrl, downloader: downloader);
-
-    private static GithubSource CreateGithubSource(IFileDownloader? downloader) =>
-        new(AppConstants.HomepageUrl, accessToken: null, prerelease: false, downloader: downloader);
+    private static IUpdateSource CreateSource(bool directWeb, IFileDownloader? downloader) => directWeb
+        ? new SimpleWebSource(LatestReleaseWebFeedUrl, downloader: downloader)
+        : new GithubSource(AppConstants.HomepageUrl, accessToken: null, prerelease: false, downloader: downloader);
 
     public async Task<AppUpdateCheckResult> CheckForUpdatesAsync(int proxyPort, CancellationToken ct = default)
     {
         var downloader = new ProxyAwareVelopackDownloader(proxyPort);
-        var webMgr = new UpdateManager(CreateDirectWebSource(downloader));
+        var webMgr = new UpdateManager(CreateSource(directWeb: true, downloader));
+        string? failureReason = null;
 
         if (webMgr.IsInstalled)
         {
@@ -60,94 +51,54 @@ public sealed class AppUpdaterService
             try
             {
                 ct.ThrowIfCancellationRequested();
-                var updateInfo = await webMgr.CheckForUpdatesAsync().ConfigureAwait(false);
-                return BuildVelopackResult(webMgr, updateInfo, usedDirectWebSource: true);
+                return BuildVelopackResult(webMgr, await webMgr.CheckForUpdatesAsync().ConfigureAwait(false), usedDirectWebSource: true);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                webError = ex;
-            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { webError = ex; }
 
             // 2. Fallback to GitHub Releases API source in case latest/download redirect fails.
             try
             {
                 ct.ThrowIfCancellationRequested();
-                var apiMgr = new UpdateManager(CreateGithubSource(downloader));
-                var updateInfo = await apiMgr.CheckForUpdatesAsync().ConfigureAwait(false);
-                return BuildVelopackResult(apiMgr, updateInfo, usedDirectWebSource: false);
+                var apiMgr = new UpdateManager(CreateSource(directWeb: false, downloader));
+                return BuildVelopackResult(apiMgr, await apiMgr.CheckForUpdatesAsync().ConfigureAwait(false), usedDirectWebSource: false);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                apiError = ex;
-            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { apiError = ex; }
 
             // 3. Both Velopack feeds failed: preserve IsInstalledApp = true and surface the diagnostic reason
             //    instead of misleadingly labeling an installed Velopack build as a portable build.
-            var failureReason = $"web-feed: {webError?.Message ?? "failed"}; github-api: {apiError?.Message ?? "failed"}";
-            var fallback = await _coreUpdates.CheckAppUpdateAsync(proxyPort, ct).ConfigureAwait(false);
-            return new AppUpdateCheckResult
-            {
-                HasUpdate = fallback.HasUpdate,
-                IsInstalledApp = true,
-                IsSeamlessVelopack = false,
-                VelopackFailureReason = failureReason,
-                CurrentVersion = fallback.CurrentVersion,
-                LatestVersion = fallback.LatestVersion,
-                ReleasePageUrl = fallback.ReleasePageUrl ?? $"https://github.com/{AppConstants.GitHubRepo}/releases/latest",
-                FallbackInfo = fallback
-            };
+            failureReason = $"web-feed: {webError?.Message ?? "failed"}; github-api: {apiError?.Message ?? "failed"}";
         }
 
-        var portableInfo = await _coreUpdates.CheckAppUpdateAsync(proxyPort, ct).ConfigureAwait(false);
+        var fallback = await coreUpdates.CheckAppUpdateAsync(proxyPort, ct).ConfigureAwait(false);
         return new AppUpdateCheckResult
         {
-            HasUpdate = portableInfo.HasUpdate,
-            IsInstalledApp = false,
+            HasUpdate = fallback.HasUpdate,
+            IsInstalledApp = webMgr.IsInstalled,
             IsSeamlessVelopack = false,
-            CurrentVersion = portableInfo.CurrentVersion,
-            LatestVersion = portableInfo.LatestVersion,
-            ReleasePageUrl = portableInfo.ReleasePageUrl ?? $"https://github.com/{AppConstants.GitHubRepo}/releases/latest",
-            FallbackInfo = portableInfo
+            VelopackFailureReason = failureReason,
+            LatestVersion = fallback.LatestVersion,
+            ReleasePageUrl = fallback.ReleasePageUrl ?? $"https://github.com/{AppConstants.GitHubRepo}/releases/latest",
+            FallbackInfo = fallback
         };
     }
 
     private static AppUpdateCheckResult BuildVelopackResult(UpdateManager mgr, UpdateInfo? updateInfo, bool usedDirectWebSource)
     {
-        var currentVer = mgr.CurrentVersion?.ToString() ?? AppConstants.AppVersion;
-        if (updateInfo != null)
-        {
-            var latest = updateInfo.TargetFullRelease.Version.ToString();
-            return new AppUpdateCheckResult
-            {
-                HasUpdate = true,
-                IsInstalledApp = true,
-                IsSeamlessVelopack = true,
-                IsDeltaUpdate = updateInfo.DeltasToTarget is { Length: > 0 },
-                UsedDirectWebSource = usedDirectWebSource,
-                CurrentVersion = currentVer,
-                LatestVersion = latest,
-                ReleasePageUrl = $"https://github.com/{AppConstants.GitHubRepo}/releases/tag/v{latest}",
-                VelopackUpdate = updateInfo,
-                VelopackManager = mgr
-            };
-        }
-
+        var latest = updateInfo?.TargetFullRelease.Version.ToString();
         return new AppUpdateCheckResult
         {
-            HasUpdate = false,
+            HasUpdate = updateInfo != null,
             IsInstalledApp = true,
             IsSeamlessVelopack = true,
+            IsDeltaUpdate = updateInfo?.DeltasToTarget is { Length: > 0 },
             UsedDirectWebSource = usedDirectWebSource,
-            CurrentVersion = currentVer,
-            LatestVersion = currentVer,
+            LatestVersion = latest ?? mgr.CurrentVersion?.ToString() ?? AppConstants.AppVersion,
+            ReleasePageUrl = latest != null
+                ? $"https://github.com/{AppConstants.GitHubRepo}/releases/tag/v{latest}"
+                : $"https://github.com/{AppConstants.GitHubRepo}/releases/latest",
+            VelopackUpdate = updateInfo,
             VelopackManager = mgr
         };
     }
@@ -164,10 +115,7 @@ public sealed class AppUpdaterService
         // Bind a fresh downloader to the current proxy port in case the core started/stopped since check,
         // matching the source type that succeeded during check and falling back to the alternate source if needed.
         var downloader = new ProxyAwareVelopackDownloader(proxyPort);
-        var primarySource = checkResult.UsedDirectWebSource
-            ? (IUpdateSource)CreateDirectWebSource(downloader)
-            : CreateGithubSource(downloader);
-        var primaryMgr = new UpdateManager(primarySource);
+        var primaryMgr = new UpdateManager(CreateSource(checkResult.UsedDirectWebSource, downloader));
 
         try
         {
@@ -176,16 +124,10 @@ public sealed class AppUpdaterService
                 progress: pct => progress?.Report(Math.Clamp(pct, 0, 100)),
                 cancelToken: ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
-            var alternateSource = checkResult.UsedDirectWebSource
-                ? (IUpdateSource)CreateGithubSource(downloader)
-                : CreateDirectWebSource(downloader);
-            var alternateMgr = new UpdateManager(alternateSource);
+            var alternateMgr = new UpdateManager(CreateSource(!checkResult.UsedDirectWebSource, downloader));
             // Re-query UpdateInfo from the alternate source so asset subtype matches (avoids InvalidCastException in GitBase<T>).
             var refreshedUpdate = await alternateMgr.CheckForUpdatesAsync().ConfigureAwait(false)
                 ?? throw new InvalidOperationException("No update package found on fallback update feed.");
@@ -203,11 +145,8 @@ public sealed class AppUpdaterService
         if (!checkResult.IsSeamlessVelopack || checkResult.VelopackUpdate == null)
             throw new InvalidOperationException("Seamless Velopack update is not available for this build.");
 
-        var mgr = checkResult.VelopackManager ?? new UpdateManager(CreateDirectWebSource(null));
-        mgr.WaitExitThenApplyUpdates(
-            checkResult.VelopackUpdate.TargetFullRelease,
-            silent: true,
-            restart: true);
+        var mgr = checkResult.VelopackManager ?? new UpdateManager(CreateSource(directWeb: true, null));
+        mgr.WaitExitThenApplyUpdates(checkResult.VelopackUpdate.TargetFullRelease, silent: true, restart: true);
     }
 }
 
@@ -215,14 +154,9 @@ public sealed class AppUpdaterService
 /// Velopack <see cref="IFileDownloader"/> that routes through Dart's active local proxy when running
 /// and transparently falls back to direct connections, matching <see cref="UpdateService"/>.
 /// </summary>
-internal sealed class ProxyAwareVelopackDownloader : IFileDownloader
+internal sealed class ProxyAwareVelopackDownloader(int proxyPort) : IFileDownloader
 {
-    private readonly int _proxyPort;
-
-    public ProxyAwareVelopackDownloader(int proxyPort)
-    {
-        _proxyPort = proxyPort > 0 ? proxyPort : 0;
-    }
+    private readonly int _proxyPort = proxyPort > 0 ? proxyPort : 0;
 
     private static TimeSpan ResolveTimeout(double timeoutMinutes) =>
         TimeSpan.FromMinutes(double.IsFinite(timeoutMinutes) && timeoutMinutes > 0 ? Math.Clamp(timeoutMinutes, 0.5, 60) : 30);

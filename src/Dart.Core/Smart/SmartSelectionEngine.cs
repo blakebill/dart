@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dart.Core.Models;
@@ -44,17 +45,8 @@ public sealed class SmartHealthSignal
     public long LastFailure { get; set; }
     public double? DurationEwma { get; set; }
 
-    public SmartHealthSignal Clone() => new()
-    {
-        FailureRate = FailureRate,
-        SoftFails = SoftFails,
-        Samples = Samples,
-        Successes = Successes,
-        Failures = Failures,
-        LastSuccess = LastSuccess,
-        LastFailure = LastFailure,
-        DurationEwma = DurationEwma
-    };
+    public void Decay(double factor) { FailureRate *= factor; SoftFails *= factor; }
+    public SmartHealthSignal Clone() => (SmartHealthSignal)MemberwiseClone();
 }
 
 public sealed class RouteDetectorArm
@@ -70,19 +62,7 @@ public sealed class RouteDetectorArm
     public long LastChangeAt { get; set; }
     public string? LastDirection { get; set; }
 
-    public RouteDetectorArm Clone() => new()
-    {
-        Count = Count,
-        Mean = Mean,
-        Deviation = Deviation,
-        Positive = Positive,
-        Negative = Negative,
-        UpStreak = UpStreak,
-        DownStreak = DownStreak,
-        Changes = Changes,
-        LastChangeAt = LastChangeAt,
-        LastDirection = LastDirection
-    };
+    public RouteDetectorArm Clone() => (RouteDetectorArm)MemberwiseClone();
 }
 
 public sealed class RouteChangeState
@@ -94,15 +74,13 @@ public sealed class RouteChangeState
     public string? SecondaryDirection { get; set; }
     public long SecondaryAt { get; set; }
 
-    public RouteChangeState Clone() => new()
+    public RouteChangeState Clone()
     {
-        Primary = Primary.Clone(),
-        Secondary = Secondary.Clone(),
-        PrimaryDirection = PrimaryDirection,
-        PrimaryAt = PrimaryAt,
-        SecondaryDirection = SecondaryDirection,
-        SecondaryAt = SecondaryAt
-    };
+        var copy = (RouteChangeState)MemberwiseClone();
+        copy.Primary = Primary.Clone();
+        copy.Secondary = Secondary.Clone();
+        return copy;
+    }
 }
 
 public sealed class SmartNodeState
@@ -145,66 +123,25 @@ public sealed class SmartNodeState
     public SmartHealthSignal FirstByte { get; set; } = new();
     public RouteChangeState RouteChange { get; set; } = new();
 
-    public SmartNodeState Clone() => new()
+    public SmartNodeState Clone()
     {
-        Identity = Identity,
-        Attempts = Attempts,
-        EffectiveAttempts = EffectiveAttempts,
-        Samples = Samples,
-        EffectiveSamples = EffectiveSamples,
-        StabilitySamples = StabilitySamples,
-        PrimaryEwma = PrimaryEwma,
-        SecondaryEwma = SecondaryEwma,
-        Ewma = Ewma,
-        DelayMean = DelayMean,
-        DelayM2 = DelayM2,
-        Jitter = Jitter,
-        PeakJitter = PeakJitter,
-        FailureRate = FailureRate,
-        ConsecutiveFailures = ConsecutiveFailures,
-        CooldownUntil = CooldownUntil,
-        LastSeen = LastSeen,
-        LastSuccess = LastSuccess,
-        LastFailure = LastFailure,
-        SuccessSinceFailure = SuccessSinceFailure,
-        LastTraffic = LastTraffic,
-        TrafficBytes = TrafficBytes,
-        TrafficEvidence = TrafficEvidence,
-        SoftFails = SoftFails,
-        HealthUnavailable = HealthUnavailable,
-        ConnectionFailureRate = ConnectionFailureRate,
-        LastConnectionFailure = LastConnectionFailure,
-        ConnectionSuccesses = ConnectionSuccesses,
-        DisplayDelay = DisplayDelay,
-        LastDisplayDelay = LastDisplayDelay,
-        LastDecay = LastDecay,
-        Tcp = Tcp.Clone(),
-        Udp = Udp.Clone(),
-        Handshake = Handshake.Clone(),
-        FirstByte = FirstByte.Clone(),
-        RouteChange = RouteChange.Clone()
-    };
+        var copy = (SmartNodeState)MemberwiseClone();
+        copy.Tcp = Tcp.Clone();
+        copy.Udp = Udp.Clone();
+        copy.Handshake = Handshake.Clone();
+        copy.FirstByte = FirstByte.Clone();
+        copy.RouteChange = RouteChange.Clone();
+        return copy;
+    }
 }
 
-public readonly record struct SmartProbeSample(
-    string Name,
-    int? PrimaryDelayMs,
-    int? SecondaryDelayMs,
-    bool IsFresh = true);
+public readonly record struct SmartProbeSample(string Name, int? PrimaryDelayMs, int? SecondaryDelayMs, bool IsFresh = true);
 
 public sealed record SmartModeParameters(
-    double EwmaWeight,
-    double JitterWeight,
-    double FailurePenalty,
-    double ConsecutiveFailurePenalty,
-    double ExplorationBonusMs,
-    double SelectionRiskWeight,
-    double SwitchConfidenceZ,
-    double SwitchThresholdMs,
-    double SwitchThresholdRatio,
-    int SwitchConfirmRounds,
-    long MinDwellMs,
-    long FailedDwellMs)
+    double EwmaWeight, double JitterWeight, double FailurePenalty, double ConsecutiveFailurePenalty,
+    double ExplorationBonusMs, double SelectionRiskWeight, double SwitchConfidenceZ,
+    double SwitchThresholdMs, double SwitchThresholdRatio, int SwitchConfirmRounds,
+    long MinDwellMs, long FailedDwellMs)
 {
     public static SmartModeParameters ForMode(string? mode) => (mode ?? "balanced").ToLowerInvariant() switch
     {
@@ -254,15 +191,11 @@ public sealed partial class SmartSelectionEngine
         LoadFromDisk();
     }
 
-    public void SetMode(string mode)
-    {
-        lock (_gate) _params = SmartModeParameters.ForMode(mode);
-    }
+    public void SetMode(string mode) { lock (_gate) _params = SmartModeParameters.ForMode(mode); }
 
     public void ActivateContext(string activeProfileId, string testUrl, IReadOnlyList<ProxyNode> nodes)
     {
-        var contextKey = $"dart:{activeProfileId}:{testUrl}";
-        var hash = FileUtils.Sha256Hex(contextKey)[..32];
+        var hash = FileUtils.Sha256Hex($"dart:{activeProfileId}:{testUrl}")[..32];
         var legacyHash = FileUtils.Sha256Hex($"mihomo:{activeProfileId}:{testUrl}")[..32];
         var netKey = ComputeNetworkFingerprint();
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -279,11 +212,7 @@ public sealed partial class SmartSelectionEngine
                 }
                 else
                 {
-                    ctx = new SmartContextEntry
-                    {
-                        SavedAt = now,
-                        NetworkKey = netKey
-                    };
+                    ctx = new SmartContextEntry { SavedAt = now, NetworkKey = netKey };
                 }
                 _storeDoc.Contexts[hash] = ctx;
             }
@@ -296,6 +225,9 @@ public sealed partial class SmartSelectionEngine
             PruneContextsLocked();
         }
     }
+
+    private static double StepEwma(double? prev, double sample, double alpha) =>
+        prev.HasValue ? prev.Value * (1 - alpha) + sample * alpha : sample;
 
     public void RecordSweep(IReadOnlyList<SmartProbeSample> samples, long? nowOverride = null)
     {
@@ -313,13 +245,9 @@ public sealed partial class SmartSelectionEngine
             foreach (var sample in adjusted)
             {
                 if (!ctx.Nodes.TryGetValue(sample.Name, out var state))
-                {
-                    state = new SmartNodeState { LastDecay = now };
-                    ctx.Nodes[sample.Name] = state;
-                }
+                    ctx.Nodes[sample.Name] = state = new SmartNodeState { LastDecay = now };
                 DecayNodeLocked(state, now);
                 state.LastSeen = now;
-
                 if (!sample.IsFresh) continue;
 
                 state.Attempts++;
@@ -327,31 +255,21 @@ public sealed partial class SmartSelectionEngine
 
                 var pValid = sample.PrimaryDelayMs is > 0 and <= 120_000;
                 var sValid = sample.SecondaryDelayMs is > 0 and <= 120_000;
-
                 if (pValid || sValid)
                 {
                     CheckRouteShiftAndRebaseLocked(state, sample.PrimaryDelayMs, sample.SecondaryDelayMs, now);
+                    if (pValid) state.PrimaryEwma = StepEwma(state.PrimaryEwma, sample.PrimaryDelayMs!.Value, Alpha);
+                    if (sValid) state.SecondaryEwma = StepEwma(state.SecondaryEwma, sample.SecondaryDelayMs!.Value, Alpha);
 
-                    if (pValid)
-                        state.PrimaryEwma = state.PrimaryEwma.HasValue
-                            ? state.PrimaryEwma.Value * (1 - Alpha) + sample.PrimaryDelayMs!.Value * Alpha
-                            : sample.PrimaryDelayMs!.Value;
-                    if (sValid)
-                        state.SecondaryEwma = state.SecondaryEwma.HasValue
-                            ? state.SecondaryEwma.Value * (1 - Alpha) + sample.SecondaryDelayMs!.Value * Alpha
-                            : sample.SecondaryDelayMs!.Value;
-
-                    double blended = (state.PrimaryEwma.HasValue, state.SecondaryEwma.HasValue) switch
+                    var blended = (state.PrimaryEwma.HasValue, state.SecondaryEwma.HasValue) switch
                     {
                         (true, true) => state.PrimaryEwma!.Value * wPrimary + state.SecondaryEwma!.Value * wSecondary,
                         (true, false) => state.PrimaryEwma!.Value,
                         _ => state.SecondaryEwma!.Value
                     };
 
-                    var rawDisplay = pValid ? sample.PrimaryDelayMs!.Value : sample.SecondaryDelayMs!.Value;
-                    state.DisplayDelay = rawDisplay;
+                    state.DisplayDelay = pValid ? sample.PrimaryDelayMs!.Value : sample.SecondaryDelayMs!.Value;
                     state.LastDisplayDelay = now;
-
                     state.Samples++;
                     state.EffectiveSamples = Math.Min(1000, state.EffectiveSamples + 1);
                     state.StabilitySamples = Math.Min(1000, state.StabilitySamples + 1);
@@ -366,12 +284,11 @@ public sealed partial class SmartSelectionEngine
                     state.Ewma = prevEwma * (1 - Alpha) + blended * Alpha;
                     state.PeakJitter = Math.Max(state.Jitter, state.PeakJitter * 0.92);
 
-                    state.FailureRate *= (1 - FailureAlpha);
+                    state.FailureRate *= 1 - FailureAlpha;
                     state.ConsecutiveFailures = 0;
                     state.CooldownUntil = 0;
                     state.LastSuccess = now;
-                    if (state.LastFailure > 0)
-                        state.SuccessSinceFailure++;
+                    if (state.LastFailure > 0) state.SuccessSinceFailure++;
                 }
                 else
                 {
@@ -380,11 +297,7 @@ public sealed partial class SmartSelectionEngine
                     state.LastFailure = now;
                     state.SuccessSinceFailure = 0;
                     if (state.ConsecutiveFailures >= 2)
-                    {
-                        var exp = Math.Min(8, state.ConsecutiveFailures - 2);
-                        var cd = Math.Min(CooldownMaxMs, CooldownBaseMs * (1L << exp));
-                        state.CooldownUntil = now + cd;
-                    }
+                        state.CooldownUntil = now + Math.Min(CooldownMaxMs, CooldownBaseMs * (1L << Math.Min(8, state.ConsecutiveFailures - 2)));
                 }
             }
 
@@ -408,112 +321,83 @@ public sealed partial class SmartSelectionEngine
             var ctx = GetCurrentContextLocked(now);
             var candidateSet = candidateNames.ToHashSet(StringComparer.Ordinal);
             foreach (var name in candidateNames)
-            {
-                if (ctx.Nodes.TryGetValue(name, out var st))
-                    DecayNodeLocked(st, now);
-            }
+                if (ctx.Nodes.TryGetValue(name, out var st)) DecayNodeLocked(st, now);
 
             var acceptableMs = ComputeAcceptableDelayLocked(ctx, candidateNames, now);
             var (median, spread, failPenalty, softPenalty) = ComputeCohortProfileLocked(ctx, candidateNames, now);
 
             var scored = new List<(string Name, double Score)>();
             var usedStrictPass = true;
-            foreach (var passStrict in new[] { true, false })
+            foreach (var passStrict in (ReadOnlySpan<bool>)[true, false])
             {
                 usedStrictPass = passStrict;
                 scored.Clear();
                 foreach (var name in candidateNames)
                 {
-                    if (!ctx.Nodes.TryGetValue(name, out var st) || IsHardUnusable(st, now))
-                        continue;
-
-                    if (passStrict)
-                    {
-                        if (st.Ewma!.Value >= acceptableMs || ComputeStabilityLevel(st, now) == "bad")
-                            continue;
-                    }
+                    if (!ctx.Nodes.TryGetValue(name, out var st) || IsHardUnusable(st, now)) continue;
+                    if (passStrict && (st.Ewma!.Value >= acceptableMs || ComputeStabilityLevel(st, now) == "bad")) continue;
 
                     var cost = ComputeSelectionCost(st, now, median, spread, failPenalty, softPenalty);
-                    if (!passStrict && st.Ewma!.Value >= acceptableMs)
-                        cost += 2000 + (st.Ewma.Value - acceptableMs);
+                    if (!passStrict && st.Ewma!.Value >= acceptableMs) cost += 2000 + (st.Ewma.Value - acceptableMs);
                     scored.Add((name, cost));
                 }
                 if (scored.Count > 0) break;
             }
 
             if (scored.Count == 0)
-                return currentRuntimeNode != null && candidateSet.Contains(currentRuntimeNode)
-                    ? currentRuntimeNode
-                    : candidateNames[0];
+                return currentRuntimeNode != null && candidateSet.Contains(currentRuntimeNode) ? currentRuntimeNode : candidateNames[0];
 
-            scored.Sort((a, b) => a.Score.CompareTo(b.Score));
+            scored.Sort(static (a, b) => a.Score.CompareTo(b.Score));
             var (bestName, bestScore) = scored[0];
 
-            var incumbent = !string.IsNullOrEmpty(ctx.Selected) && candidateSet.Contains(ctx.Selected)
-                ? ctx.Selected
-                : (!string.IsNullOrEmpty(currentRuntimeNode) && candidateSet.Contains(currentRuntimeNode) ? currentRuntimeNode : null);
+            var incumbent = !string.IsNullOrEmpty(ctx.Selected) && candidateSet.Contains(ctx.Selected) ? ctx.Selected
+                : !string.IsNullOrEmpty(currentRuntimeNode) && candidateSet.Contains(currentRuntimeNode) ? currentRuntimeNode : null;
 
             if (string.IsNullOrEmpty(incumbent) || string.Equals(incumbent, bestName, StringComparison.Ordinal))
             {
                 ctx.Selected = bestName;
                 if (ctx.SelectedAt <= 0) ctx.SelectedAt = now;
-                _pendingChallenger = null;
-                _pendingConfirmCount = 0;
+                (_pendingChallenger, _pendingConfirmCount) = (null, 0);
                 return bestName;
             }
 
             ctx.Nodes.TryGetValue(incumbent, out var incState);
             var incFailed = incState == null || IsHardUnusable(incState, now);
             var explicitDialFail = incState is { HealthUnavailable: true } &&
-                                   Math.Max(incState.Tcp.LastFailure, incState.Handshake.LastFailure) >
-                                   Math.Max(incState.Tcp.LastSuccess, incState.Handshake.LastSuccess);
+                Math.Max(incState.Tcp.LastFailure, incState.Handshake.LastFailure) >
+                Math.Max(incState.Tcp.LastSuccess, incState.Handshake.LastSuccess);
 
             // Gate 1: Minimum Dwell
             var dwellMs = incFailed ? (explicitDialFail ? 0 : _params.FailedDwellMs) : _params.MinDwellMs;
-            if (ctx.SelectedAt > 0 && now - ctx.SelectedAt < dwellMs)
-                return incumbent;
+            if (ctx.SelectedAt > 0 && now - ctx.SelectedAt < dwellMs) return incumbent;
 
             if (!incFailed && incState != null)
             {
                 // Gate 2: Uncertainty-adjusted cost improvement threshold
                 var incScore = ComputeSelectionCost(incState, now, median, spread, failPenalty, softPenalty);
-                if (!usedStrictPass && incState.Ewma!.Value >= acceptableMs)
-                    incScore += 2000 + (incState.Ewma.Value - acceptableMs);
-                var bestState = ctx.Nodes[bestName];
-                var seBest = StandardError(bestState, 15.0);
+                if (!usedStrictPass && incState.Ewma!.Value >= acceptableMs) incScore += 2000 + (incState.Ewma.Value - acceptableMs);
+                var seBest = StandardError(ctx.Nodes[bestName], 15.0);
                 var seInc = StandardError(incState, 15.0);
-                var combinedSe = Math.Sqrt(seBest * seBest + seInc * seInc);
-                var margin = Math.Min(180.0, Math.Min(spread * 3.0, _params.SwitchConfidenceZ * combinedSe));
+                var margin = Math.Min(180.0, Math.Min(spread * 3.0, _params.SwitchConfidenceZ * Math.Sqrt(seBest * seBest + seInc * seInc)));
                 var threshold = Math.Max(_params.SwitchThresholdMs, incScore * _params.SwitchThresholdRatio) + margin;
 
                 if (incScore <= bestScore + threshold)
                 {
-                    _pendingChallenger = null;
-                    _pendingConfirmCount = 0;
+                    (_pendingChallenger, _pendingConfirmCount) = (null, 0);
                     return incumbent;
                 }
 
                 // Gate 3: Multi-round confirmation
                 var freshHit = freshlyMeasuredNames == null || freshlyMeasuredNames.Contains(bestName);
                 if (!string.Equals(_pendingChallenger, bestName, StringComparison.Ordinal))
-                {
-                    _pendingChallenger = bestName;
-                    _pendingConfirmCount = freshHit ? 1 : 0;
-                }
+                    (_pendingChallenger, _pendingConfirmCount) = (bestName, freshHit ? 1 : 0);
                 else if (freshHit)
-                {
                     _pendingConfirmCount++;
-                }
 
-                if (_pendingConfirmCount < _params.SwitchConfirmRounds)
-                    return incumbent;
+                if (_pendingConfirmCount < _params.SwitchConfirmRounds) return incumbent;
             }
 
-            ctx.Selected = bestName;
-            ctx.SelectedAt = now;
-            _pendingChallenger = null;
-            _pendingConfirmCount = 0;
-            _dirty = true;
+            (ctx.Selected, ctx.SelectedAt, _pendingChallenger, _pendingConfirmCount, _dirty) = (bestName, now, null, 0, true);
             return bestName;
         }
     }
@@ -522,75 +406,61 @@ public sealed partial class SmartSelectionEngine
         IReadOnlyList<ProxyNode> allNodes,
         string? currentSelected,
         bool force,
-        ref int rotationCursor)
+        ref int rotationCursor,
+        int? maxBatchOverride = null)
     {
         var n = allNodes.Count;
-        if (n <= 16)
-            return allNodes.Select(x => x.Name).ToList();
+        if (n == 0) return [];
+        var cap = maxBatchOverride is > 0 ? Math.Min(n, maxBatchOverride.Value) : (int?)null;
+        if (n <= 16 && (cap == null || n <= cap.Value))
+            return allNodes.Select(static x => x.Name).ToList();
 
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var hasCurrent = !string.IsNullOrEmpty(currentSelected) && allNodes.Any(x => x.Name == currentSelected);
-        var target = force
-            ? Math.Min(n, 24)
-            : Math.Min(n, Math.Max(16, (int)Math.Ceiling(n / 10.0)) + (hasCurrent ? 1 : 0));
+        var defaultTarget = force ? Math.Min(n, 24) : Math.Min(n, Math.Max(16, (int)Math.Ceiling(n / 10.0)) + (hasCurrent ? 1 : 0));
+        var target = cap.HasValue ? Math.Min(defaultTarget, cap.Value) : defaultTarget;
 
         lock (_gate)
         {
             var ctx = GetCurrentContextLocked(now);
-            var totalAttempts = Math.Max(1.0, ctx.Nodes.Values.Sum(s => s.EffectiveAttempts));
+            var totalAttempts = Math.Max(1.0, ctx.Nodes.Values.Sum(static s => s.EffectiveAttempts));
             var ranked = new List<(string Name, string Family, double Priority, bool Recovering)>(n);
 
-            var normCursor = ((rotationCursor % n) + n) % n;
+            var normCursor = (rotationCursor % n + n) % n;
             for (var i = 0; i < n; i++)
             {
                 var node = allNodes[i];
-                var fam = ProbeFamily(node);
                 ctx.Nodes.TryGetValue(node.Name, out var st);
                 if (st != null) DecayNodeLocked(st, now);
 
-                var prio = ComputeProbePriority(st, totalAttempts, now);
-                if (node.Name == currentSelected)
-                    prio += 1_000_000;
-                var tieOffset = ((i - normCursor + n) % n) * 0.001;
-                prio -= tieOffset;
-                var recovering = st is { ConsecutiveFailures: > 0 } && st.CooldownUntil <= now;
-                ranked.Add((node.Name, fam, prio, recovering));
+                var prio = ComputeProbePriority(st, totalAttempts, now)
+                    + (node.Name == currentSelected ? 1_000_000 : 0)
+                    - (i - normCursor + n) % n * 0.001;
+                ranked.Add((node.Name, ProbeFamily(node), prio, st is { ConsecutiveFailures: > 0 } && st.CooldownUntil <= now));
             }
 
             rotationCursor = (normCursor + target) % n;
-            ranked.Sort((a, b) => b.Priority.CompareTo(a.Priority));
+            ranked.Sort(static (a, b) => b.Priority.CompareTo(a.Priority));
 
             var picked = new List<string>(target);
             var pickedSet = new HashSet<string>(StringComparer.Ordinal);
             var usedFamilies = new HashSet<string>(StringComparer.Ordinal);
             var recoveringUsed = 0;
 
-            // Pass 1: distinct physical families
-            foreach (var item in ranked)
+            // Pass 1: distinct physical families; Pass 2: fill remaining slots.
+            foreach (var requireDistinct in (ReadOnlySpan<bool>)[true, false])
             {
-                if (picked.Count >= target) break;
-                if (!force && item.Recovering && recoveringUsed >= 2) continue;
-                if (item.Name != currentSelected && !usedFamilies.Add(item.Family)) continue;
-                usedFamilies.Add(item.Family);
-                if (pickedSet.Add(item.Name))
+                foreach (var item in ranked)
                 {
+                    if (picked.Count >= target) break;
+                    if (!force && item.Recovering && recoveringUsed >= 2) continue;
+                    if (requireDistinct && item.Name != currentSelected && !usedFamilies.Add(item.Family)) continue;
+                    if (requireDistinct) usedFamilies.Add(item.Family);
+                    if (!pickedSet.Add(item.Name)) continue;
                     picked.Add(item.Name);
                     if (item.Recovering) recoveringUsed++;
                 }
             }
-
-            // Pass 2: fill remaining slots
-            foreach (var item in ranked)
-            {
-                if (picked.Count >= target) break;
-                if (!force && item.Recovering && recoveringUsed >= 2) continue;
-                if (pickedSet.Add(item.Name))
-                {
-                    picked.Add(item.Name);
-                    if (item.Recovering) recoveringUsed++;
-                }
-            }
-
             return picked;
         }
     }
@@ -602,10 +472,7 @@ public sealed partial class SmartSelectionEngine
         {
             var ctx = GetCurrentContextLocked(now);
             if (!ctx.Nodes.TryGetValue(nodeName, out var st))
-            {
-                st = new SmartNodeState { LastDecay = now };
-                ctx.Nodes[nodeName] = st;
-            }
+                ctx.Nodes[nodeName] = st = new SmartNodeState { LastDecay = now };
             DecayNodeLocked(st, now);
 
             var normPhase = phase.ToLowerInvariant();
@@ -623,35 +490,22 @@ public sealed partial class SmartSelectionEngine
                 case "traffic" or "success" or "dialSuccess":
                     sig.Successes++;
                     sig.LastSuccess = now;
-                    sig.FailureRate *= (1 - FailureAlpha * 0.85);
+                    sig.FailureRate *= 1 - FailureAlpha * 0.85;
                     sig.SoftFails = Math.Max(0, sig.SoftFails - (kind == "dialSuccess" ? 0.75 : 1.0));
-                    if (durationMs is > 0)
-                        sig.DurationEwma = sig.DurationEwma.HasValue
-                            ? sig.DurationEwma.Value * 0.75 + durationMs.Value * 0.25
-                            : durationMs.Value;
-                    var ev = bytes > 0 ? Math.Clamp(Math.Log2(1 + bytes / 12000.0) / 4.0, 0.25, 1.0) : 0.5;
-                    st.TrafficEvidence = Math.Min(4.0, st.TrafficEvidence + ev);
+                    if (durationMs is > 0) sig.DurationEwma = StepEwma(sig.DurationEwma, durationMs.Value, 0.25);
+                    st.TrafficEvidence = Math.Min(4.0, st.TrafficEvidence + (bytes > 0 ? Math.Clamp(Math.Log2(1 + bytes / 12000.0) / 4.0, 0.25, 1.0) : 0.5));
                     st.TrafficBytes += Math.Max(0, bytes);
                     st.LastTraffic = now;
                     st.ConnectionSuccesses++;
                     break;
 
-                case "dialFailure":
+                case "dialFailure" or "softFail":
                     sig.Failures++;
                     sig.LastFailure = now;
-                    sig.FailureRate += (1 - sig.FailureRate) * FailureAlpha;
-                    sig.SoftFails = normPhase is "tcp" or "handshake"
+                    sig.FailureRate += (1 - sig.FailureRate) * (kind == "dialFailure" ? FailureAlpha : SoftFailAlpha);
+                    sig.SoftFails = kind == "dialFailure" && normPhase is "tcp" or "handshake"
                         ? Math.Min(16, Math.Max(3.0, sig.SoftFails + 1.0))
                         : Math.Min(16, sig.SoftFails + (normPhase.StartsWith("first", StringComparison.Ordinal) ? 1.25 : 1.0));
-                    st.LastConnectionFailure = now;
-                    st.SuccessSinceFailure = 0;
-                    break;
-
-                case "softFail":
-                    sig.Failures++;
-                    sig.LastFailure = now;
-                    sig.FailureRate += (1 - sig.FailureRate) * SoftFailAlpha;
-                    sig.SoftFails = Math.Min(16, sig.SoftFails + (normPhase.StartsWith("first", StringComparison.Ordinal) ? 1.25 : 1.0));
                     st.LastConnectionFailure = now;
                     st.SuccessSinceFailure = 0;
                     break;
@@ -668,9 +522,7 @@ public sealed partial class SmartSelectionEngine
         lock (_gate)
         {
             var result = new Dictionary<string, SmartNodeQuality>(StringComparer.Ordinal);
-            if (!_storeDoc.Contexts.TryGetValue(_currentContextHash, out var ctx))
-                return result;
-
+            if (!_storeDoc.Contexts.TryGetValue(_currentContextHash, out var ctx)) return result;
             foreach (var (name, st) in ctx.Nodes)
             {
                 DecayNodeLocked(st, now);
@@ -699,14 +551,10 @@ public sealed partial class SmartSelectionEngine
             {
                 if (sel.ConsecutiveFailures > 0 || sel.CooldownUntil > now || sel.FailureRate >= 0.2 ||
                     sel.ConnectionFailureRate >= 0.2 || sel.HealthUnavailable)
-                {
                     return 30_000;
-                }
                 if (sel.EffectiveSamples >= 4.5 && sel.FailureRate < 0.05 && sel.ConnectionFailureRate < 0.05 &&
                     sel.SoftFails == 0 && sel.Ewma.HasValue)
-                {
                     return 150_000;
-                }
             }
             return 60_000;
         }
@@ -729,12 +577,8 @@ public sealed partial class SmartSelectionEngine
     {
         if (string.IsNullOrEmpty(_currentContextHash))
             _currentContextHash = FileUtils.Sha256Hex("dart:default:" + AppConstants.DefaultTestUrl)[..32];
-
         if (!_storeDoc.Contexts.TryGetValue(_currentContextHash, out var ctx))
-        {
-            ctx = new SmartContextEntry { SavedAt = now, NetworkKey = ComputeNetworkFingerprint() };
-            _storeDoc.Contexts[_currentContextHash] = ctx;
-        }
+            _storeDoc.Contexts[_currentContextHash] = ctx = new SmartContextEntry { SavedAt = now, NetworkKey = ComputeNetworkFingerprint() };
         ctx.SavedAt = now;
         return ctx;
     }
@@ -757,14 +601,10 @@ public sealed partial class SmartSelectionEngine
         st.StabilitySamples *= stabFactor;
         st.FailureRate *= failFactor;
 
-        st.Tcp.FailureRate *= failFactor;
-        st.Tcp.SoftFails *= failFactor;
-        st.Udp.FailureRate *= failFactor;
-        st.Udp.SoftFails *= failFactor;
-        st.Handshake.FailureRate *= failFactor;
-        st.Handshake.SoftFails *= failFactor;
-        st.FirstByte.FailureRate *= failFactor;
-        st.FirstByte.SoftFails *= failFactor;
+        st.Tcp.Decay(failFactor);
+        st.Udp.Decay(failFactor);
+        st.Handshake.Decay(failFactor);
+        st.FirstByte.Decay(failFactor);
         RecomputeAggregatedHealth(st);
     }
 
@@ -776,10 +616,8 @@ public sealed partial class SmartSelectionEngine
         st.SoftFails = RobustTail(softs, 0.5);
 
         var hardUnavailable = st.Tcp.SoftFails >= 1.95 || st.Handshake.SoftFails >= 1.95 || st.FirstByte.SoftFails >= 1.95;
-        var countHigh = (st.Tcp.SoftFails >= 1.95 ? 1 : 0) +
-                        (st.Udp.SoftFails >= 1.95 ? 1 : 0) +
-                        (st.Handshake.SoftFails >= 1.95 ? 1 : 0) +
-                        (st.FirstByte.SoftFails >= 1.95 ? 1 : 0);
+        var countHigh = (st.Tcp.SoftFails >= 1.95 ? 1 : 0) + (st.Udp.SoftFails >= 1.95 ? 1 : 0) +
+            (st.Handshake.SoftFails >= 1.95 ? 1 : 0) + (st.FirstByte.SoftFails >= 1.95 ? 1 : 0);
         st.HealthUnavailable = hardUnavailable || (countHigh >= 2 && st.SoftFails >= 1.95);
     }
 
@@ -787,37 +625,24 @@ public sealed partial class SmartSelectionEngine
     {
         vals.Sort();
         var median = (vals[1] + vals[2]) * 0.5;
-        var max = vals[3];
-        return median + (max - median) * weight;
+        return median + (vals[3] - median) * weight;
     }
 
-    private List<SmartProbeSample> SuppressCorrelatedOutageLocked(
-        SmartContextEntry ctx,
-        IReadOnlyList<SmartProbeSample> samples,
-        long now)
+    private List<SmartProbeSample> SuppressCorrelatedOutageLocked(SmartContextEntry ctx, IReadOnlyList<SmartProbeSample> samples, long now)
     {
-        var fresh = samples.Where(s => s.IsFresh).ToList();
-        var succeeded = fresh.Count(s => s.PrimaryDelayMs is > 0 || s.SecondaryDelayMs is > 0);
-        if (succeeded >= 2)
-        {
-            _globalOutageUntil = 0;
-            return [.. samples];
-        }
+        var fresh = samples.Where(static s => s.IsFresh).ToList();
+        var succeeded = fresh.Count(static s => s.PrimaryDelayMs is > 0 || s.SecondaryDelayMs is > 0);
+        if (succeeded >= 2) { _globalOutageUntil = 0; return [.. samples]; }
 
-        if (fresh.Count >= 4 && succeeded <= 1 && (fresh.Count - succeeded) >= fresh.Count * 0.75)
+        if (fresh.Count >= 4 && succeeded <= 1 && fresh.Count - succeeded >= fresh.Count * 0.75)
         {
             var prevHealthyFailed = fresh.Count(s =>
-                s.PrimaryDelayMs is null or <= 0 &&
-                s.SecondaryDelayMs is null or <= 0 &&
-                ctx.Nodes.TryGetValue(s.Name, out var st) &&
-                st.ConsecutiveFailures == 0 &&
-                now - st.LastSuccess <= MaxSampleAgeMs);
-
+                s.PrimaryDelayMs is null or <= 0 && s.SecondaryDelayMs is null or <= 0 &&
+                ctx.Nodes.TryGetValue(s.Name, out var st) && st.ConsecutiveFailures == 0 && now - st.LastSuccess <= MaxSampleAgeMs);
             if (prevHealthyFailed >= 2)
             {
                 _globalOutageUntil = now + 20_000;
-                return samples.Select(s =>
-                    (s.PrimaryDelayMs is > 0 || s.SecondaryDelayMs is > 0) ? s : s with { IsFresh = false }).ToList();
+                return samples.Select(static s => s.PrimaryDelayMs is > 0 || s.SecondaryDelayMs is > 0 ? s : s with { IsFresh = false }).ToList();
             }
         }
         return [.. samples];
@@ -825,27 +650,23 @@ public sealed partial class SmartSelectionEngine
 
     private void UpdateProbeSourceWeightsLocked(SmartContextEntry ctx, IReadOnlyList<SmartProbeSample> samples)
     {
-        var fresh = samples.Where(s => s.IsFresh).ToList();
+        var fresh = samples.Where(static s => s.IsFresh).ToList();
         if (fresh.Count == 0) return;
 
         int pSucc = 0, sSucc = 0;
-        var pInnov = new List<double>();
-        var sInnov = new List<double>();
-
+        List<double> pInnov = [], sInnov = [];
         foreach (var s in fresh)
         {
             ctx.Nodes.TryGetValue(s.Name, out var st);
             if (s.PrimaryDelayMs is > 0)
             {
                 pSucc++;
-                if (st?.PrimaryEwma is > 0)
-                    pInnov.Add(Math.Abs(s.PrimaryDelayMs.Value - st.PrimaryEwma.Value) / Math.Max(40.0, st.PrimaryEwma.Value));
+                if (st?.PrimaryEwma is > 0) pInnov.Add(Math.Abs(s.PrimaryDelayMs.Value - st.PrimaryEwma.Value) / Math.Max(40.0, st.PrimaryEwma.Value));
             }
             if (s.SecondaryDelayMs is > 0)
             {
                 sSucc++;
-                if (st?.SecondaryEwma is > 0)
-                    sInnov.Add(Math.Abs(s.SecondaryDelayMs.Value - st.SecondaryEwma.Value) / Math.Max(40.0, st.SecondaryEwma.Value));
+                if (st?.SecondaryEwma is > 0) sInnov.Add(Math.Abs(s.SecondaryDelayMs.Value - st.SecondaryEwma.Value) / Math.Max(40.0, st.SecondaryEwma.Value));
             }
         }
 
@@ -856,9 +677,7 @@ public sealed partial class SmartSelectionEngine
     private static void UpdateSingleSourceHealth(ref double avail, ref double stab, double nextAvail, List<double> innov)
     {
         var nextStab = innov.Count == 0 ? 1.0 : Math.Clamp(1.0 / (1.0 + 2.0 * Median(innov)), 0.15, 1.0);
-        var curHealth = avail * stab;
-        var nextHealth = nextAvail * nextStab;
-        var a = nextHealth < curHealth ? 0.40 : 0.12;
+        var a = nextAvail * nextStab < avail * stab ? 0.40 : 0.12;
         avail = avail * (1 - a) + nextAvail * a;
         stab = stab * (1 - a) + nextStab * a;
     }
@@ -867,47 +686,32 @@ public sealed partial class SmartSelectionEngine
     {
         var pScore = 0.55 * Math.Clamp(_primaryAvail * _primaryStab, 0.02, 1.0);
         var sScore = 0.45 * Math.Clamp(_secondaryAvail * _secondaryStab, 0.02, 1.0);
-        var sum = pScore + sScore;
-        var wp = Math.Clamp(pScore / sum, 0.12, 0.88);
+        var wp = Math.Clamp(pScore / (pScore + sScore), 0.12, 0.88);
         return (wp, 1.0 - wp);
     }
 
     private static void CheckRouteShiftAndRebaseLocked(SmartNodeState st, int? primaryMs, int? secondaryMs, long now)
     {
         var rc = st.RouteChange;
-        if (primaryMs is > 0)
-        {
-            var dir = StepPageHinkley(rc.Primary, primaryMs.Value, now);
-            if (dir != null) { rc.PrimaryDirection = dir; rc.PrimaryAt = now; }
-        }
-        if (secondaryMs is > 0)
-        {
-            var dir = StepPageHinkley(rc.Secondary, secondaryMs.Value, now);
-            if (dir != null) { rc.SecondaryDirection = dir; rc.SecondaryAt = now; }
-        }
+        if (primaryMs is > 0 && StepPageHinkley(rc.Primary, primaryMs.Value, now) is { } pDir)
+            (rc.PrimaryDirection, rc.PrimaryAt) = (pDir, now);
+        if (secondaryMs is > 0 && StepPageHinkley(rc.Secondary, secondaryMs.Value, now) is { } sDir)
+            (rc.SecondaryDirection, rc.SecondaryAt) = (sDir, now);
 
-        if (rc.PrimaryDirection != null &&
-            rc.PrimaryDirection == rc.SecondaryDirection &&
-            Math.Abs(rc.PrimaryAt - rc.SecondaryAt) <= 180_000)
+        if (rc.PrimaryDirection != null && rc.PrimaryDirection == rc.SecondaryDirection && Math.Abs(rc.PrimaryAt - rc.SecondaryAt) <= 180_000)
         {
-            // Consensus route shift: rebase node latency stats while keeping identity
             st.PrimaryEwma = primaryMs is > 0 ? primaryMs.Value : null;
             st.SecondaryEwma = secondaryMs is > 0 ? secondaryMs.Value : null;
             st.Ewma = null;
-            st.DelayMean = 0;
-            st.DelayM2 = 0;
+            st.DelayMean = st.DelayM2 = st.EffectiveSamples = 0;
             st.Jitter *= 0.25;
-            st.EffectiveSamples = 0;
-            rc.PrimaryDirection = null;
-            rc.SecondaryDirection = null;
+            rc.PrimaryDirection = rc.SecondaryDirection = null;
         }
     }
 
     private static string? StepPageHinkley(RouteDetectorArm arm, double sample, long now)
     {
-        const double thresholdMs = 45.0;
-        const double driftMs = 4.0;
-
+        const double thresholdMs = 45.0, driftMs = 4.0;
         if (arm.Count < 6 || !arm.Mean.HasValue)
         {
             arm.Count++;
@@ -930,20 +734,16 @@ public sealed partial class SmartSelectionEngine
         var dirFloor = Math.Max(allowance, Math.Max(threshold * 0.75, scale * 3.0));
         if (residual > dirFloor) { arm.UpStreak++; arm.DownStreak = 0; }
         else if (residual < -dirFloor) { arm.DownStreak++; arm.UpStreak = 0; }
-        else { arm.UpStreak = 0; arm.DownStreak = 0; }
+        else arm.UpStreak = arm.DownStreak = 0;
 
-        string? fired = null;
-        if (arm.Positive > threshold && arm.UpStreak >= 2) fired = "up";
-        else if (arm.Negative > threshold && arm.DownStreak >= 2) fired = "down";
-
+        var fired = arm.Positive > threshold && arm.UpStreak >= 2 ? "up"
+            : arm.Negative > threshold && arm.DownStreak >= 2 ? "down" : null;
         if (fired != null)
         {
             arm.Count = 1;
             arm.Mean = sample;
-            arm.Positive = 0;
-            arm.Negative = 0;
-            arm.UpStreak = 0;
-            arm.DownStreak = 0;
+            arm.Positive = arm.Negative = 0;
+            arm.UpStreak = arm.DownStreak = 0;
             arm.Changes++;
             arm.LastChangeAt = now;
             arm.LastDirection = fired;
@@ -960,70 +760,46 @@ public sealed partial class SmartSelectionEngine
     }
 
     private static bool IsHardUnusable(SmartNodeState st, long now) =>
-        !st.Ewma.HasValue ||
-        now - st.LastSuccess > MaxSampleAgeMs ||
-        st.CooldownUntil > now ||
-        st.ConsecutiveFailures > 0 ||
-        st.HealthUnavailable;
+        !st.Ewma.HasValue || now - st.LastSuccess > MaxSampleAgeMs ||
+        st.CooldownUntil > now || st.ConsecutiveFailures > 0 || st.HealthUnavailable;
 
     private static double ComputeAcceptableDelayLocked(SmartContextEntry ctx, IReadOnlyList<string> names, long now)
     {
         var healthy = new List<double>();
         foreach (var name in names)
-        {
             if (ctx.Nodes.TryGetValue(name, out var st) && !IsHardUnusable(st, now) && st.EffectiveSamples >= 0.5)
                 healthy.Add(st.Ewma!.Value);
-        }
         if (healthy.Count < 5) return 500.0;
         healthy.Sort();
-        var p75 = healthy[(int)Math.Floor((healthy.Count - 1) * 0.75)];
-        return Math.Clamp(Math.Round(p75 * 1.5), 400.0, 2000.0);
+        return Math.Clamp(Math.Round(healthy[(int)Math.Floor((healthy.Count - 1) * 0.75)] * 1.5), 400.0, 2000.0);
     }
 
     private (double Median, double Spread, double FailPenalty, double SoftPenalty) ComputeCohortProfileLocked(
-        SmartContextEntry ctx,
-        IReadOnlyList<string> names,
-        long now)
+        SmartContextEntry ctx, IReadOnlyList<string> names, long now)
     {
         var ewmas = new List<double>();
         foreach (var n in names)
-        {
             if (ctx.Nodes.TryGetValue(n, out var st) && !IsHardUnusable(st, now))
                 ewmas.Add(st.Ewma!.Value);
-        }
 
         var median = ewmas.Count > 0 ? Median(ewmas) : 100.0;
-        var absDevs = ewmas.Select(x => Math.Abs(x - median)).ToList();
-        var mad = absDevs.Count > 0 ? Median(absDevs) : 15.0;
+        var mad = ewmas.Count > 0 ? Median(ewmas.Select(x => Math.Abs(x - median)).ToList()) : 15.0;
         var spread = Math.Max(20.0, mad * 1.4826);
-        var modeFactor = Math.Clamp(_params.FailurePenalty / 950.0, 0.6, 1.6);
-        var failPenalty = Math.Clamp((450.0 + median + spread * 4.0) * modeFactor, 450.0, 2000.0);
-        var softPenalty = Math.Max(120.0, failPenalty * 0.24);
-        return (median, spread, failPenalty, softPenalty);
+        var failPenalty = Math.Clamp((450.0 + median + spread * 4.0) * Math.Clamp(_params.FailurePenalty / 950.0, 0.6, 1.6), 450.0, 2000.0);
+        return (median, spread, failPenalty, Math.Max(120.0, failPenalty * 0.24));
     }
 
-    private double ComputeSelectionCost(
-        SmartNodeState st,
-        long now,
-        double median,
-        double spread,
-        double failPenalty,
-        double softPenalty)
+    private double ComputeSelectionCost(SmartNodeState st, long now, double median, double spread, double failPenalty, double softPenalty)
     {
-        var varFloor = Math.Max(15.0, Math.Min(60.0, spread * 0.5));
-        var se = StandardError(st, varFloor);
-        var ewmaTerm = median + (st.Ewma!.Value - median) * _params.EwmaWeight;
+        var se = StandardError(st, Math.Max(15.0, Math.Min(60.0, spread * 0.5)));
         var staleMs = Math.Max(0, now - st.LastSuccess - StaleAfterMs);
-
-        var baseCost = ewmaTerm
-                       + Math.Min(st.Jitter, spread * 4.0) * _params.JitterWeight
-                       + st.FailureRate * failPenalty
-                       + st.ConnectionFailureRate * failPenalty
-                       + st.ConsecutiveFailures * _params.ConsecutiveFailurePenalty
-                       + st.SoftFails * softPenalty
-                       + (staleMs / 60_000.0) * 10.0;
-
-        return baseCost + Math.Min(spread * 3.0, se) * _params.SelectionRiskWeight;
+        return median + (st.Ewma!.Value - median) * _params.EwmaWeight
+            + Math.Min(st.Jitter, spread * 4.0) * _params.JitterWeight
+            + (st.FailureRate + st.ConnectionFailureRate) * failPenalty
+            + st.ConsecutiveFailures * _params.ConsecutiveFailurePenalty
+            + st.SoftFails * softPenalty
+            + staleMs / 60_000.0 * 10.0
+            + Math.Min(spread * 3.0, se) * _params.SelectionRiskWeight;
     }
 
     private static double StandardError(SmartNodeState st, double floorMs)
@@ -1043,9 +819,7 @@ public sealed partial class SmartSelectionEngine
         var logT = Math.Log(Math.Max(2.0, totalAttempts + 2.0));
         var nodeVar = Math.Max(225.0, st.EffectiveSamples > 0.25 ? st.DelayM2 / st.EffectiveSamples : 225.0);
         var normVar = Math.Min(9.0, nodeVar / (scale * scale));
-        var uncertainty = Math.Min(4.0 * scale,
-            scale * Math.Sqrt(2.0 * (1.0 + normVar) * logT / attempts) + scale * 0.25 * logT / attempts);
-
+        var uncertainty = Math.Min(4.0 * scale, scale * Math.Sqrt(2.0 * (1.0 + normVar) * logT / attempts) + scale * 0.25 * logT / attempts);
         var staleBonus = st.LastSuccess > 0 ? Math.Min(scale, Math.Max(0, now - st.LastSuccess - StaleAfterMs) / 60_000.0 * 12.0) : scale;
         var recovBonus = st.ConsecutiveFailures > 0 && st.CooldownUntil <= now ? scale * 0.5 : 0.0;
         return uncertainty + staleBonus + recovBonus - (st.ConsecutiveFailures * scale + st.FailureRate * 2.0 * scale);
@@ -1053,15 +827,12 @@ public sealed partial class SmartSelectionEngine
 
     public static string ComputeStabilityLevel(SmartNodeState st, long now)
     {
-        if (st.CooldownUntil > now || st.ConsecutiveFailures > 0 || st.HealthUnavailable)
-            return "unavailable";
-        if (st.StabilitySamples < 0.5 || !st.Ewma.HasValue)
-            return "unknown";
-        if (st.StabilitySamples < 4.5)
-            return "probing";
+        if (st.CooldownUntil > now || st.ConsecutiveFailures > 0 || st.HealthUnavailable) return "unavailable";
+        if (st.StabilitySamples < 0.5 || !st.Ewma.HasValue) return "unknown";
+        if (st.StabilitySamples < 4.5) return "probing";
 
         var recentFail = (st.LastFailure > 0 && now - st.LastFailure <= StabilityFailHoldMs) ||
-                         (st.LastConnectionFailure > 0 && now - st.LastConnectionFailure <= StabilityFailHoldMs);
+            (st.LastConnectionFailure > 0 && now - st.LastConnectionFailure <= StabilityFailHoldMs);
         if (recentFail)
         {
             if (st.SuccessSinceFailure < 3) return "bad";
@@ -1069,10 +840,8 @@ public sealed partial class SmartSelectionEngine
         }
 
         var jitterRatio = Math.Max(st.Jitter, st.PeakJitter) / Math.Max(20.0, st.Ewma.Value);
-        if (jitterRatio > 0.40 || st.FailureRate >= 0.28 || st.ConnectionFailureRate >= 0.28)
-            return "bad";
-        if (jitterRatio > 0.20 || st.FailureRate >= 0.12 || st.ConnectionFailureRate >= 0.12 || recentFail)
-            return "mid";
+        if (jitterRatio > 0.40 || st.FailureRate >= 0.28 || st.ConnectionFailureRate >= 0.28) return "bad";
+        if (jitterRatio > 0.20 || st.FailureRate >= 0.12 || st.ConnectionFailureRate >= 0.12 || recentFail) return "mid";
         return "good";
     }
 
@@ -1088,10 +857,7 @@ public sealed partial class SmartSelectionEngine
     {
         var byIdentity = new Dictionary<string, SmartNodeState>(StringComparer.Ordinal);
         foreach (var (_, st) in ctx.Nodes)
-        {
-            if (!string.IsNullOrEmpty(st.Identity) && !byIdentity.ContainsKey(st.Identity))
-                byIdentity[st.Identity] = st;
-        }
+            if (!string.IsNullOrEmpty(st.Identity)) byIdentity.TryAdd(st.Identity, st);
 
         var occurrences = new Dictionary<string, int>(StringComparer.Ordinal);
         var nextIdentities = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -1099,28 +865,18 @@ public sealed partial class SmartSelectionEngine
         foreach (var node in nodes)
         {
             activeNames.Add(node.Name);
-            var baseId = !string.IsNullOrEmpty(node.ProviderName)
-                ? $"proxy-provider:{node.ProviderName}:{node.Name}"
-                : Fingerprints.NodeFingerprint(node);
-            var occ = occurrences.GetValueOrDefault(baseId, 0) + 1;
-            occurrences[baseId] = occ;
+            var baseId = !string.IsNullOrEmpty(node.ProviderName) ? $"proxy-provider:{node.ProviderName}:{node.Name}" : Fingerprints.NodeFingerprint(node);
+            var occ = occurrences[baseId] = occurrences.GetValueOrDefault(baseId) + 1;
             var id = occ == 1 ? baseId : $"{baseId}:{occ}";
             nextIdentities[node.Name] = id;
 
             if (!ctx.Nodes.ContainsKey(node.Name) && byIdentity.TryGetValue(id, out var migrated))
-            {
                 ctx.Nodes[node.Name] = migrated.Clone();
-            }
             if (ctx.Nodes.TryGetValue(node.Name, out var existing))
                 existing.Identity = id;
         }
-        // Prune removed/renamed stale node entries so deleted nodes don't bloat state or skew UCB totals
         if (activeNames.Count > 0)
-        {
-            var staleKeys = ctx.Nodes.Keys.Where(k => !activeNames.Contains(k)).ToList();
-            foreach (var k in staleKeys)
-                ctx.Nodes.Remove(k);
-        }
+            foreach (var k in ctx.Nodes.Keys.Where(k => !activeNames.Contains(k)).ToList()) ctx.Nodes.Remove(k);
         ctx.Identities = nextIdentities;
     }
 
@@ -1132,19 +888,16 @@ public sealed partial class SmartSelectionEngine
             {
                 SavedAt = now,
                 Selected = ctx.Selected,
-                Nodes = ctx.Nodes.Take(256).ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.Ordinal)
+                Nodes = ctx.Nodes.Take(256).ToDictionary(static kv => kv.Key, static kv => kv.Value.Clone(), StringComparer.Ordinal)
             };
             while (ctx.NetworkContexts.Count > 3)
-            {
-                var oldest = ctx.NetworkContexts.OrderBy(kv => kv.Value.SavedAt).First().Key;
-                ctx.NetworkContexts.Remove(oldest);
-            }
+                ctx.NetworkContexts.Remove(ctx.NetworkContexts.OrderBy(static kv => kv.Value.SavedAt).First().Key);
         }
 
         ctx.NetworkKey = nextNetKey;
         if (ctx.NetworkContexts.TryGetValue(nextNetKey, out var saved) && now - saved.SavedAt <= 7L * 86400 * 1000)
         {
-            ctx.Nodes = saved.Nodes.ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.Ordinal);
+            ctx.Nodes = saved.Nodes.ToDictionary(static kv => kv.Key, static kv => kv.Value.Clone(), StringComparer.Ordinal);
             ctx.Selected = saved.Selected;
         }
         else
@@ -1177,17 +930,9 @@ public sealed partial class SmartSelectionEngine
             if (!_netChangeSubscribed)
             {
                 _netChangeSubscribed = true;
-                try
-                {
-                    NetworkChange.NetworkAddressChanged += static (_, _) =>
-                    {
-                        lock (NetFpCacheLock) _cachedNetFpUntilMs = 0;
-                    };
-                }
-                catch { }
+                try { NetworkChange.NetworkAddressChanged += static (_, _) => { lock (NetFpCacheLock) _cachedNetFpUntilMs = 0; }; } catch { }
             }
-            if (_cachedNetFp != null && nowMs < _cachedNetFpUntilMs)
-                return _cachedNetFp;
+            if (_cachedNetFp != null && nowMs < _cachedNetFpUntilMs) return _cachedNetFp;
         }
 
         string computed;
@@ -1196,48 +941,30 @@ public sealed partial class SmartSelectionEngine
             var parts = new List<string>();
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
             {
-                if (nic.OperationalStatus != OperationalStatus.Up ||
-                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                    TunnelNicRegex().IsMatch(nic.Name) ||
-                    TunnelNicRegex().IsMatch(nic.Description))
-                {
+                if (nic.OperationalStatus != OperationalStatus.Up || nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    TunnelNicRegex().IsMatch(nic.Name) || TunnelNicRegex().IsMatch(nic.Description))
                     continue;
-                }
 
                 var props = nic.GetIPProperties();
                 var mac = nic.GetPhysicalAddress().ToString();
                 var ipv4s = props.UnicastAddresses
-                    .Where(u => u.Address.AddressFamily == AddressFamily.InterNetwork && !u.Address.ToString().StartsWith("169.254.", StringComparison.Ordinal))
-                    .Select(u => u.Address.ToString())
+                    .Where(static u => u.Address.AddressFamily == AddressFamily.InterNetwork && !u.Address.ToString().StartsWith("169.254.", StringComparison.Ordinal))
+                    .Select(static u => u.Address.ToString())
                     .ToList();
 
                 if (ipv4s.Count > 0)
-                {
-                    foreach (var ip in ipv4s)
-                        parts.Add($"{nic.Name}|{mac}|ipv4|{ip}");
-                }
+                    foreach (var ip in ipv4s) parts.Add($"{nic.Name}|{mac}|ipv4|{ip}");
                 else
-                {
                     foreach (var u in props.UnicastAddresses)
-                    {
                         if (u.Address.AddressFamily == AddressFamily.InterNetworkV6 && !u.Address.IsIPv6LinkLocal)
                             parts.Add($"{nic.Name}|{mac}|ipv6|{u.Address}");
-                    }
-                }
             }
             parts.Sort(StringComparer.Ordinal);
             computed = string.Join(';', parts);
         }
-        catch
-        {
-            computed = "default-network";
-        }
+        catch { computed = "default-network"; }
 
-        lock (NetFpCacheLock)
-        {
-            _cachedNetFp = computed;
-            _cachedNetFpUntilMs = nowMs + 3_000;
-        }
+        lock (NetFpCacheLock) (_cachedNetFp, _cachedNetFpUntilMs) = (computed, nowMs + 3_000);
         return computed;
     }
 
@@ -1247,41 +974,30 @@ public sealed partial class SmartSelectionEngine
         if (count == 0) return 0;
         if (count == 1) return values[0];
 
-        if (count <= 64)
-        {
-            Span<double> buf = stackalloc double[count];
-            for (var i = 0; i < count; i++) buf[i] = values[i];
-            buf.Sort();
-            var mid = count / 2;
-            return (count & 1) == 1 ? buf[mid] : (buf[mid - 1] + buf[mid]) * 0.5;
-        }
-
-        var rented = ArrayPool<double>.Shared.Rent(count);
+        double[]? rented = count > 64 ? ArrayPool<double>.Shared.Rent(count) : null;
         try
         {
-            var span = rented.AsSpan(0, count);
-            values.CopyTo(rented, 0);
+            Span<double> span = rented != null ? rented.AsSpan(0, count) : stackalloc double[count];
+            CollectionsMarshal.AsSpan(values).CopyTo(span);
             span.Sort();
             var mid = count / 2;
             return (count & 1) == 1 ? span[mid] : (span[mid - 1] + span[mid]) * 0.5;
         }
-        finally
-        {
-            ArrayPool<double>.Shared.Return(rented);
-        }
+        finally { if (rented != null) ArrayPool<double>.Shared.Return(rented); }
+    }
+
+    private bool EvictOldestNonCurrentContextLocked()
+    {
+        var oldest = _storeDoc.Contexts
+            .Where(kv => kv.Key != _currentContextHash)
+            .OrderBy(static kv => kv.Value.SavedAt)
+            .FirstOrDefault().Key;
+        return oldest != null && _storeDoc.Contexts.Remove(oldest);
     }
 
     private void PruneContextsLocked()
     {
-        while (_storeDoc.Contexts.Count > MaxStoredContexts)
-        {
-            var oldest = _storeDoc.Contexts
-                .Where(kv => kv.Key != _currentContextHash)
-                .OrderBy(kv => kv.Value.SavedAt)
-                .FirstOrDefault().Key;
-            if (oldest == null) break;
-            _storeDoc.Contexts.Remove(oldest);
-        }
+        while (_storeDoc.Contexts.Count > MaxStoredContexts && EvictOldestNonCurrentContextLocked()) { }
     }
 
     private void LoadFromDisk()
@@ -1299,8 +1015,7 @@ public sealed partial class SmartSelectionEngine
                 return;
             }
 
-            var doc = JsonSerializer.Deserialize(rawBytes, DartJsonContext.Default.SmartStoreDocument);
-            if (doc is { Version: 1, Contexts: not null })
+            if (JsonSerializer.Deserialize(rawBytes, DartJsonContext.Default.SmartStoreDocument) is { Version: 1, Contexts: not null } doc)
             {
                 SanitizeLoadedDocument(doc);
                 _storeDoc = doc;
@@ -1310,18 +1025,18 @@ public sealed partial class SmartSelectionEngine
                 ResetIncompatibleStateFileOnDisk();
             }
         }
-        catch
-        {
-            ResetIncompatibleStateFileOnDisk();
-        }
+        catch { ResetIncompatibleStateFileOnDisk(); }
+    }
+
+    private static void RemoveNullValues<T>(Dictionary<string, T> map) where T : class
+    {
+        foreach (var k in map.Where(static kv => kv.Value == null).Select(static kv => kv.Key).ToList())
+            map.Remove(k);
     }
 
     private static void SanitizeLoadedDocument(SmartStoreDocument doc)
     {
-        var nullCtxKeys = doc.Contexts.Where(kv => kv.Value == null).Select(kv => kv.Key).ToList();
-        foreach (var k in nullCtxKeys)
-            doc.Contexts.Remove(k);
-
+        RemoveNullValues(doc.Contexts);
         foreach (var ctx in doc.Contexts.Values)
         {
             ctx.NetworkKey ??= "";
@@ -1330,10 +1045,7 @@ public sealed partial class SmartSelectionEngine
             ctx.NetworkContexts ??= new(StringComparer.Ordinal);
 
             SanitizeNodeMap(ctx.Nodes);
-            var nullNetKeys = ctx.NetworkContexts.Where(kv => kv.Value == null).Select(kv => kv.Key).ToList();
-            foreach (var nk in nullNetKeys)
-                ctx.NetworkContexts.Remove(nk);
-
+            RemoveNullValues(ctx.NetworkContexts);
             foreach (var snap in ctx.NetworkContexts.Values)
             {
                 snap.Nodes ??= new(StringComparer.Ordinal);
@@ -1344,10 +1056,7 @@ public sealed partial class SmartSelectionEngine
 
     private static void SanitizeNodeMap(Dictionary<string, SmartNodeState> map)
     {
-        var nullKeys = map.Where(kv => kv.Value == null).Select(kv => kv.Key).ToList();
-        foreach (var k in nullKeys)
-            map.Remove(k);
-
+        RemoveNullValues(map);
         foreach (var st in map.Values)
         {
             st.Identity ??= "";
@@ -1369,13 +1078,9 @@ public sealed partial class SmartSelectionEngine
             var bakPath = _stateFilePath + ".legacy.bak";
             if (File.Exists(_stateFilePath) && !File.Exists(bakPath))
                 File.Copy(_stateFilePath, bakPath, overwrite: false);
-            var cleanBytes = JsonSerializer.SerializeToUtf8Bytes(_storeDoc, DartJsonContext.Compact.SmartStoreDocument);
-            FileUtils.WriteBytesAtomic(_stateFilePath, cleanBytes);
+            FileUtils.WriteBytesAtomic(_stateFilePath, JsonSerializer.SerializeToUtf8Bytes(_storeDoc, DartJsonContext.Compact.SmartStoreDocument));
         }
-        catch
-        {
-            // Ignore backup/reset I/O errors
-        }
+        catch { }
     }
 
     private byte[]? PrepareFlushBytesLocked(long now, bool force)
@@ -1385,33 +1090,18 @@ public sealed partial class SmartSelectionEngine
         {
             PruneContextsLocked();
             var bytes = JsonSerializer.SerializeToUtf8Bytes(_storeDoc, DartJsonContext.Compact.SmartStoreDocument);
-            while (bytes.Length > MaxFileBytes && _storeDoc.Contexts.Count > 1)
-            {
-                var victim = _storeDoc.Contexts
-                    .Where(kv => kv.Key != _currentContextHash)
-                    .OrderBy(kv => kv.Value.SavedAt)
-                    .FirstOrDefault().Key;
-                if (victim == null) break;
-                _storeDoc.Contexts.Remove(victim);
+            while (bytes.Length > MaxFileBytes && _storeDoc.Contexts.Count > 1 && EvictOldestNonCurrentContextLocked())
                 bytes = JsonSerializer.SerializeToUtf8Bytes(_storeDoc, DartJsonContext.Compact.SmartStoreDocument);
-            }
-            _lastSavedAt = now;
-            _dirty = false;
+            (_lastSavedAt, _dirty) = (now, false);
             return bytes.Length <= MaxFileBytes ? bytes : null;
         }
-        catch
-        {
-            return null;
-        }
+        catch { return null; }
     }
 
     private void WritePreparedFlushBytes(byte[]? bytes)
     {
         if (bytes == null) return;
         lock (_flushIoLock)
-        {
-            try { FileUtils.WriteBytesAtomic(_stateFilePath, bytes); }
-            catch { }
-        }
+            try { FileUtils.WriteBytesAtomic(_stateFilePath, bytes); } catch { }
     }
 }

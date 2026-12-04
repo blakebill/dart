@@ -7,6 +7,7 @@ using Dart.Core.Runtime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Navigation;
 using Windows.System;
@@ -15,30 +16,23 @@ namespace Dart.App.Views;
 
 public sealed partial class RulesView : Page, IShellPage
 {
+    private static readonly (string Key, string Zh, string En)[] RuleTargetOptions =
+        [("proxy", "代理", "Proxy"), ("direct", "直连", "Direct"), ("reject", "拒绝", "Reject")];
+
     private DartController _ctrl = null!;
     private bool _initialized;
 
-    private readonly SelectorBar _tabBar = new();
-    private readonly SelectorBarItem _tabLocalItem = new() { Tag = "local", FontSize = 14 };
-    private readonly SelectorBarItem _tabRemoteItem = new() { Tag = "remote", FontSize = 14 };
-    private readonly SelectorBarItem _tabLiveItem = new() { Tag = "live", FontSize = 14 };
+    private SelectorBar _tabBar = null!;
+    private SelectorBarItem[] _tabItems = null!;
+    private Action<IReadOnlyList<string>?, string?> _syncTabBar = null!;
     private string _activeSubTab = "local";
-    private bool _suppressTabEvents;
     private Action<UIElement, int, bool> _navigateSubTab = null!;
 
     private readonly BadgeSlot _summaryBadge = new() { HorizontalAlignment = HorizontalAlignment.Left };
-    private readonly CommandBar _cmdBar = new()
-    {
-        DefaultLabelPosition = CommandBarDefaultLabelPosition.Right,
-        Background = UiKit.BrushOf(Microsoft.UI.Colors.Transparent),
-        VerticalAlignment = VerticalAlignment.Center
-    };
     private readonly AppBarButton _addLocalCmd = new() { Icon = new SymbolIcon(Symbol.Add), AccessKey = "N" };
     private readonly AppBarButton _routeTestCmd = new() { Icon = UiKit.FluentIcon("\uE816", 15), AccessKey = "I" };
     private readonly AppBarButton _refreshCmd = new() { Icon = new SymbolIcon(Symbol.Refresh), AccessKey = "R" };
-
     private Action<double> _applyHeaderWidth = null!;
-    private StackPanel _rootStack = null!;
 
     // Pane 1: Local Rules
     private readonly StackPanel _localPane = new() { Spacing = 6 };
@@ -51,6 +45,8 @@ public sealed partial class RulesView : Page, IShellPage
     private Grid? _crsForm;
     private TextBox? _crsName, _crsUrl;
     private ComboBox? _crsTarget;
+    private Action<bool, string?>? _syncCrsTarget;
+    private string _crsTargetValue = "proxy";
     private Button? _crsAddBtn;
 
     // Pane 3: Live Active Rules Inspector (lazy)
@@ -58,8 +54,8 @@ public sealed partial class RulesView : Page, IShellPage
     private StackPanel? _livePane;
     private Action<double>? _applyLiveToolbarWidth;
     private AutoSuggestBox? _ruleSearch;
-    private SelectorBar? _liveTargetBar;
-    private SelectorBarItem? _fltAll, _fltProxy, _fltDirect, _fltReject;
+    private Action<IReadOnlyList<string>?, string?>? _syncLiveTargetBar;
+    private string _liveTargetFilter = "";
     private ItemsRepeater? _liveRepeater;
     private PooledElementFactory? _liveFactory;
     private Border? _liveEmptyHost;
@@ -71,7 +67,6 @@ public sealed partial class RulesView : Page, IShellPage
     private List<RuleDisplayItem> _filteredRules = [];
     private bool _isCompactWidth;
     private bool _isActive;
-    private bool _suppressLiveFilter;
     private int _refreshSeq;
     private string _lastLocalRenderKey = "";
     private string _lastRemoteRenderKey = "";
@@ -106,7 +101,7 @@ public sealed partial class RulesView : Page, IShellPage
     internal async Task SelectSubTabForTestAsync(string subTab)
     {
         EnsureBuilt();
-        _tabBar.SelectedItem = subTab switch { "remote" => _tabRemoteItem, "live" => _tabLiveItem, _ => _tabLocalItem };
+        _tabBar.SelectedItem = subTab switch { "remote" => _tabItems[1], "live" => _tabItems[2], _ => _tabItems[0] };
         if (subTab == "live") await RefreshAsync();
     }
 
@@ -133,9 +128,7 @@ public sealed partial class RulesView : Page, IShellPage
         if (_activeSubTab != "live")
         {
             _activeSubTab = "live";
-            _suppressTabEvents = true;
-            _tabBar.SelectedItem = _tabLiveItem;
-            _suppressTabEvents = false;
+            _syncTabBar(null, "live");
             EnsureLivePaneBuilt();
             _addLocalCmd.Visibility = Visibility.Collapsed;
             _navigateSubTab(_livePane!, 2, true);
@@ -151,28 +144,9 @@ public sealed partial class RulesView : Page, IShellPage
         _ctrl ??= App.CurrentApp.Controller;
         _initialized = true;
 
-        _tabLocalItem.Icon = UiKit.FluentIcon("\uE8A5", 16);
-        _tabRemoteItem.Icon = UiKit.FluentIcon("\uE753", 16);
-        _tabLiveItem.Icon = UiKit.FluentIcon("\uE721", 16);
-        _tabBar.Items.Add(_tabLocalItem);
-        _tabBar.Items.Add(_tabRemoteItem);
-        _tabBar.Items.Add(_tabLiveItem);
-        _tabBar.SelectedItem = _tabLocalItem;
-        _tabBar.SelectionChanged += async (_, _) =>
-        {
-            if (_suppressTabEvents || _tabBar.SelectedItem is not SelectorBarItem { Tag: string key }) return;
-            var idx = _tabBar.Items.IndexOf(_tabBar.SelectedItem);
-            _activeSubTab = key;
-            if (key == "remote") EnsureRemotePaneBuilt();
-            else if (key == "live") EnsureLivePaneBuilt();
-            _addLocalCmd.Visibility = key == "local" ? Visibility.Visible : Visibility.Collapsed;
-            UIElement activePane = key switch { "remote" => _remotePane!, "live" => _livePane!, _ => _localPane };
-            if (key != "live" || _cachedRules.Count > 0)
-                RenderStoreRulesSync(_ctrl.Store.CurrentLanguage, totalRuleCountOverride: key == "live" ? _cachedRules.Count : null, isLive: _ctrl.Core.IsRunning);
-            _navigateSubTab(activePane, idx, false);
-            if (key == "live" && _cachedRules.Count == 0)
-                await UiKit.RunSafeAsync(_ctrl, () => RefreshAsync());
-        };
+        (_tabBar, _tabItems, _syncTabBar) = UiKit.CreateSelectorBar(
+            [("local", "\uE8A5"), ("remote", "\uE753"), ("live", "\uE721")], "local",
+            (key, idx) => _ = OnSubTabChangedAsync(key, idx));
 
         _addLocalCmd.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
         _addLocalCmd.KeyboardAccelerators.Add(new KeyboardAccelerator { Key = VirtualKey.N, Modifiers = VirtualKeyModifiers.Control });
@@ -184,12 +158,8 @@ public sealed partial class RulesView : Page, IShellPage
         _routeTestCmd.Click += async (_, _) => await UiKit.RunSafeAsync(_ctrl, () => AppDialogs.ShowRouteInspectorDialogAsync(XamlRoot, _ctrl));
         _refreshCmd.Click += async (_, _) => await UiKit.RunSafeAsync(_ctrl, () => RefreshAsync());
 
-        _cmdBar.PrimaryCommands.Add(_addLocalCmd);
-        _cmdBar.PrimaryCommands.Add(new AppBarSeparator());
-        _cmdBar.PrimaryCommands.Add(_routeTestCmd);
-        _cmdBar.PrimaryCommands.Add(_refreshCmd);
-
-        var (topHeaderGrid, applyHeaderWidth) = UiKit.CreateReflowCommandHeader(_tabBar, _summaryBadge, _cmdBar, wrapBelowWidth: 680);
+        var cmdBar = UiKit.CreateCommandBar(_addLocalCmd, new AppBarSeparator(), _routeTestCmd, _refreshCmd);
+        var (topHeaderGrid, applyHeaderWidth) = UiKit.CreateReflowCommandHeader(_tabBar, _summaryBadge, cmdBar, wrapBelowWidth: 680);
         _applyHeaderWidth = applyHeaderWidth;
 
         _localPane.Children.Add(_localInfoBar);
@@ -197,9 +167,7 @@ public sealed partial class RulesView : Page, IShellPage
 
         var (subTabFrame, navSubTab) = UiKit.CreateSubTabFrame(_localPane, 0);
         _navigateSubTab = navSubTab;
-
-        _rootStack = UiKit.VStack(8, UiKit.MakePanel(topHeaderGrid, new Thickness(10, 2, 6, 2)), subTabFrame);
-        Content = _rootStack;
+        Content = UiKit.VStack(8, UiKit.MakePanel(topHeaderGrid, new Thickness(10, 2, 6, 2)), subTabFrame);
 
         var initLang = _ctrl.Store.CurrentLanguage;
         ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : 1024, force: true);
@@ -207,24 +175,38 @@ public sealed partial class RulesView : Page, IShellPage
         RenderStoreRulesSync(initLang, totalRuleCountOverride: null, isLive: _ctrl.Core.IsRunning);
     }
 
+    private async Task OnSubTabChangedAsync(string key, int idx)
+    {
+        _activeSubTab = key;
+        if (key == "remote") EnsureRemotePaneBuilt();
+        else if (key == "live") EnsureLivePaneBuilt();
+        _addLocalCmd.Visibility = key == "local" ? Visibility.Visible : Visibility.Collapsed;
+        UIElement activePane = key switch { "remote" => _remotePane!, "live" => _livePane!, _ => _localPane };
+        if (key != "live" || _cachedRules.Count > 0)
+            RenderStoreRulesSync(_ctrl.Store.CurrentLanguage, totalRuleCountOverride: key == "live" ? _cachedRules.Count : null, isLive: _ctrl.Core.IsRunning);
+        _navigateSubTab(activePane, idx, false);
+        if (key == "live" && _cachedRules.Count == 0)
+            await UiKit.RunSafeAsync(_ctrl, () => RefreshAsync());
+    }
+
     private void EnsureRemotePaneBuilt()
     {
         if (_remotePaneBuilt) return;
         _remotePaneBuilt = true;
 
-        _crsName = new TextBox { MinWidth = 160, Height = 32, MinHeight = 32, FontSize = 13, Padding = new Thickness(10, 5, 10, 5), VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6) };
-        _crsUrl = new TextBox { Height = 32, MinHeight = 32, FontSize = 13, Padding = new Thickness(10, 5, 10, 5), VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6) };
-        _crsTarget = new ComboBox { Width = 120, Height = 32, MinHeight = 32, FontSize = 13, VerticalAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6) };
-        _crsTarget.Items.Add(new ComboBoxItem { Content = "代理", Tag = "proxy" });
-        _crsTarget.Items.Add(new ComboBoxItem { Content = "直连", Tag = "direct" });
-        _crsTarget.Items.Add(new ComboBoxItem { Content = "拒绝", Tag = "reject" });
-        _crsTarget.SelectedIndex = 0;
+        _crsName = UiKit.CreateCompactTextBox(minWidth: 160);
+        _crsUrl = UiKit.CreateCompactTextBox();
+        (_crsTarget, _syncCrsTarget) = UiKit.CreateLocalizedComboBox(RuleTargetOptions, _crsTargetValue, v => _crsTargetValue = v, width: 120);
 
-        _crsAddBtn = new Button { MinWidth = 92, Height = 32, MinHeight = 32, Padding = new Thickness(14, 0, 14, 0), FontSize = 13, VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(6), Style = UiKit.TryGetStyle("AccentButtonStyle") };
+        _crsAddBtn = new Button
+        {
+            MinWidth = 92, Height = 32, MinHeight = 32, Padding = new Thickness(14, 0, 14, 0), FontSize = 13,
+            VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(6), Style = UiKit.TryGetStyle("AccentButtonStyle")
+        };
         _crsAddBtn.Click += async (_, _) => await UiKit.RunSafeAsync(_ctrl, async () =>
         {
-            var target = (_crsTarget.SelectedItem as ComboBoxItem)?.Tag as string ?? "proxy";
-            await _ctrl.AddRemoteRuleSetAsync(_crsName.Text, _crsUrl.Text, target);
+            await _ctrl.AddRemoteRuleSetAsync(_crsName.Text, _crsUrl.Text, _crsTargetValue);
             _crsName.Text = _crsUrl.Text = "";
             await RefreshAsync();
         }, _crsAddBtn);
@@ -243,30 +225,22 @@ public sealed partial class RulesView : Page, IShellPage
         _livePaneBuilt = true;
 
         _ruleSearch = UiKit.CreateSearchBox("搜索域名、CIDR、规则类型或出站...");
-        _liveTargetBar = new SelectorBar();
-        _fltAll = new SelectorBarItem { Tag = "", FontSize = 14 };
-        _fltProxy = new SelectorBarItem { Tag = "proxy", FontSize = 14 };
-        _fltDirect = new SelectorBarItem { Tag = "direct", FontSize = 14 };
-        _fltReject = new SelectorBarItem { Tag = "reject", FontSize = 14 };
-        foreach (var item in new[] { _fltAll, _fltProxy, _fltDirect, _fltReject }) _liveTargetBar.Items.Add(item);
-        _liveTargetBar.SelectedItem = _fltAll;
+        _ruleSearch.TextChanged += (_, _) => FilterLiveRules();
+        _ruleSearch.QuerySubmitted += (_, _) => FilterLiveRules();
 
-        _ruleSearch.TextChanged += (_, _) => { if (!_suppressLiveFilter) FilterLiveRules(); };
-        _ruleSearch.QuerySubmitted += (_, _) => { if (!_suppressLiveFilter) FilterLiveRules(); };
-        _liveTargetBar.SelectionChanged += (_, _) => { if (!_suppressLiveFilter) FilterLiveRules(); };
+        var (liveTargetBar, _, syncLiveTargetBar) = UiKit.CreateSelectorBar(
+            [("", null), ("proxy", null), ("direct", null), ("reject", null)], _liveTargetFilter,
+            (key, _) => { _liveTargetFilter = key; FilterLiveRules(); });
+        _syncLiveTargetBar = syncLiveTargetBar;
 
-        var (liveToolbar, applyLiveWidth) = UiKit.CreateReflowHeaderBar(_ruleSearch, _liveTargetBar, wrapBelowWidth: 680, columnSpacing: 10, rowSpacing: 6);
+        var (liveToolbar, applyLiveWidth) = UiKit.CreateReflowHeaderBar(_ruleSearch, liveTargetBar, wrapBelowWidth: 680, columnSpacing: 10, rowSpacing: 6);
         _applyLiveToolbarWidth = applyLiveWidth;
 
-        _liveFactory = new PooledElementFactory(() => new LiveRuleRowControl(), maxPool: 16);
-        _liveRepeater = new ItemsRepeater { Layout = new StackLayout { Spacing = 4 }, ItemTemplate = _liveFactory };
-        _liveRepeater.ElementPrepared += (_, e) =>
-        {
-            if (e.Element is LiveRuleRowControl r && e.Index >= 0 && e.Index < _filteredRules.Count)
-                r.Bind(_filteredRules[e.Index], _ctrl.Store.CurrentLanguage);
-        };
+        (_liveRepeater, _liveFactory) = UiKit.CreatePooledRepeater(
+            () => new LiveRuleRowControl(),
+            (r, idx) => { if (idx >= 0 && idx < _filteredRules.Count) r.Bind(_filteredRules[idx], _ctrl.Store.CurrentLanguage); },
+            spacing: 4, maxPool: 16);
         _liveEmptyHost = new Border { Visibility = Visibility.Collapsed, MinHeight = Math.Clamp(_lastViewportHeight - 180, 96, 360) };
-
         _livePane = UiKit.VStack(8, UiKit.MakePanel(liveToolbar, new Thickness(10, 4, 10, 4)), _liveEmptyHost, _liveRepeater);
 
         applyLiveWidth(_lastViewportWidth);
@@ -315,17 +289,7 @@ public sealed partial class RulesView : Page, IShellPage
     private void ApplyStaticLabels(string lang)
     {
         var isEn = lang == "en";
-        _suppressTabEvents = true;
-        _tabLocalItem.Text = I18n.T("rules.local", lang);
-        _tabRemoteItem.Text = I18n.T("rules.remote", lang);
-        _tabLiveItem.Text = I18n.T("rules.activeTitle", lang);
-        _tabBar.SelectedItem = _activeSubTab switch
-        {
-            "remote" => _tabRemoteItem,
-            "live" => _tabLiveItem,
-            _ => _tabLocalItem
-        };
-        _suppressTabEvents = false;
+        _syncTabBar([I18n.T("rules.local", lang), I18n.T("rules.remote", lang), I18n.T("rules.activeTitle", lang)], _activeSubTab);
 
         _addLocalCmd.Label = isEn ? "New Rule" : "新建规则";
         ToolTipService.SetToolTip(_addLocalCmd, isEn ? "New Local Rule (Ctrl+N)" : "新建本地分流规则 (Ctrl+N)");
@@ -343,27 +307,20 @@ public sealed partial class RulesView : Page, IShellPage
             _crsUrl!.PlaceholderText = isEn ? "Remote rule-set URL..." : "远程规则集 URL...";
             AutomationProperties.SetName(_crsUrl, _crsUrl.PlaceholderText);
             AutomationProperties.SetName(_crsTarget!, isEn ? "Target action" : "目标策略");
-            ((ComboBoxItem)_crsTarget!.Items[0]).Content = isEn ? "Proxy" : "代理";
-            ((ComboBoxItem)_crsTarget.Items[1]).Content = isEn ? "Direct" : "直连";
-            ((ComboBoxItem)_crsTarget.Items[2]).Content = isEn ? "Reject" : "拒绝";
+            _syncCrsTarget!(isEn, null);
             _crsAddBtn!.Content = I18n.T("subs.addBtn", lang);
         }
 
         if (_livePaneBuilt)
         {
-            _suppressLiveFilter = true;
             UiKit.SetSearchPlaceholder(_ruleSearch!, isEn ? "Search domain, process, or rule..." : "搜索域名、进程名或规则...");
-            _fltAll!.Text = isEn ? "All" : "全部";
-            _fltProxy!.Text = isEn ? "Proxy" : "代理";
-            _fltDirect!.Text = isEn ? "Direct" : "直连";
-            _fltReject!.Text = isEn ? "Reject" : "拒绝";
-            _suppressLiveFilter = false;
+            _syncLiveTargetBar!([isEn ? "All" : "全部", isEn ? "Proxy" : "代理", isEn ? "Direct" : "直连", isEn ? "Reject" : "拒绝"], null);
         }
 
         _addLocalCmd.Visibility = _activeSubTab == "local" ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    public async Task RefreshAsync()
+    private async Task RefreshAsync()
     {
         if (!_initialized || !_isActive) return;
         var seq = ++_refreshSeq;
@@ -392,7 +349,7 @@ public sealed partial class RulesView : Page, IShellPage
                 {
                     var (_, built) = await _ctrl.BuildCurrentConfigInternalAsync();
                     var builtYaml = built.Yaml;
-                    var parsedRules = await Task.Run(() =>
+                    parsedItems = await Task.Run(() =>
                     {
                         var parsed = Dart.Core.Parsers.ClashYamlParser.Parse(builtYaml);
                         var list = new List<RuleDisplayItem>(parsed.Rules.Count);
@@ -400,7 +357,6 @@ public sealed partial class RulesView : Page, IShellPage
                             list.Add(ParseRawRuleLine(i + 1, parsed.Rules[i]));
                         return list;
                     });
-                    parsedItems = parsedRules;
                     live = false;
                 }
                 catch { }
@@ -466,14 +422,13 @@ public sealed partial class RulesView : Page, IShellPage
                     }, sw);
                 };
 
-                var menu = new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight };
-                menu.Items.Add(UiKit.MakeMenuItem(I18n.T("subs.delete", lang), "\uE74D", async () =>
-                    await UiKit.RunSafeAsync(_ctrl, async () =>
-                    {
-                        _ctrl.Store.RemoveLocalRule(ruleId);
-                        await _ctrl.RestartCoreIfRunningAsync();
-                        await RefreshAsync();
-                    }), danger: true));
+                var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+                menu.Items.Add(UiKit.MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", _ctrl, async () =>
+                {
+                    _ctrl.Store.RemoveLocalRule(ruleId);
+                    await _ctrl.RestartCoreIfRunningAsync();
+                    await RefreshAsync();
+                }, danger: true));
 
                 var splitEdit = new SplitButton { Content = I18n.T("subs.edit", lang), Flyout = menu };
                 splitEdit.Click += async (_, _) => await UiKit.RunSafeAsync(_ctrl, async () =>
@@ -510,24 +465,22 @@ public sealed partial class RulesView : Page, IShellPage
             foreach (var crs in remoteSets)
             {
                 var crsId = crs.Id;
-                var menu = new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight };
-                menu.Items.Add(UiKit.MakeMenuItem(I18n.T("subs.edit", lang), "\uE70F", async () =>
-                    await UiKit.RunSafeAsync(_ctrl, async () =>
+                var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+                menu.Items.Add(UiKit.MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", _ctrl, async () =>
+                {
+                    if (_ctrl.Store.ListCustomRuleSets().FirstOrDefault(x => x.Id == crsId) is { } latest)
                     {
-                        if (_ctrl.Store.ListCustomRuleSets().FirstOrDefault(x => x.Id == crsId) is { } latest)
-                        {
-                            await AppDialogs.ShowRemoteRuleDialogAsync(XamlRoot, _ctrl, latest);
-                            await RefreshAsync();
-                        }
-                    })));
-                menu.Items.Add(new MenuFlyoutSeparator());
-                menu.Items.Add(UiKit.MakeMenuItem(I18n.T("subs.delete", lang), "\uE74D", async () =>
-                    await UiKit.RunSafeAsync(_ctrl, async () =>
-                    {
-                        _ctrl.Store.RemoveCustomRuleSet(crsId);
-                        await _ctrl.RestartCoreIfRunningAsync();
+                        await AppDialogs.ShowRemoteRuleDialogAsync(XamlRoot, _ctrl, latest);
                         await RefreshAsync();
-                    }), danger: true));
+                    }
+                }));
+                menu.Items.Add(new MenuFlyoutSeparator());
+                menu.Items.Add(UiKit.MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", _ctrl, async () =>
+                {
+                    _ctrl.Store.RemoveCustomRuleSet(crsId);
+                    await _ctrl.RestartCoreIfRunningAsync();
+                    await RefreshAsync();
+                }, danger: true));
 
                 var splitSync = new SplitButton { Content = isEn ? "Sync" : "更新", Flyout = menu };
                 splitSync.Click += async (_, _) => await UiKit.RunSafeAsync(_ctrl, async () =>
@@ -556,38 +509,25 @@ public sealed partial class RulesView : Page, IShellPage
     {
         EnsureLivePaneBuilt();
         var q = _ruleSearch!.Text.Trim();
-        var cat = (_liveTargetBar!.SelectedItem as SelectorBarItem)?.Tag as string ?? "";
+        var hasCat = !string.IsNullOrEmpty(_liveTargetFilter);
+        var hasQ = !string.IsNullOrEmpty(q);
 
         var filtered = new List<RuleDisplayItem>(Math.Min(_cachedRules.Count, 400));
-        var hasCat = !string.IsNullOrEmpty(cat);
-        var hasQ = !string.IsNullOrEmpty(q);
         for (var i = 0; i < _cachedRules.Count && filtered.Count < 400; i++)
         {
             var r = _cachedRules[i];
-            if (hasCat && r.Category != cat) continue;
+            if (hasCat && r.Category != _liveTargetFilter) continue;
             if (hasQ && !r.Type.Contains(q, StringComparison.OrdinalIgnoreCase) && !r.Payload.Contains(q, StringComparison.OrdinalIgnoreCase) && !r.Target.Contains(q, StringComparison.OrdinalIgnoreCase))
                 continue;
             filtered.Add(r);
         }
 
         _filteredRules = filtered;
-        _liveEmptyHost!.Visibility = _filteredRules.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (_filteredRules.Count == 0)
-        {
-            _liveEmptyHost.Child = UiKit.MakeEmptyPanel(
-                _ctrl.Store.CurrentLanguage == "en" ? "No matching rules found." : "未找到匹配当前筛选条件的规则。", center: true);
-            _boundLiveCount = 0;
-            _liveRepeater!.ItemsSource = null;
-            _liveRepeater.Visibility = Visibility.Collapsed;
-            return;
-        }
-        _liveRepeater!.Visibility = Visibility.Visible;
         var lang = _ctrl.Store.CurrentLanguage;
-        UiKit.SyncRepeater(_liveRepeater, _filteredRules.Count, ref _boundLiveCount, (el, idx) =>
-        {
-            if (el is LiveRuleRowControl row && idx < _filteredRules.Count)
-                row.Bind(_filteredRules[idx], lang);
-        });
+        UiKit.SyncRepeaterWithEmpty(
+            _liveRepeater!, _liveEmptyHost!, _filteredRules.Count, ref _boundLiveCount, 0,
+            lang == "en" ? "No matching rules found." : "未找到匹配当前筛选条件的规则。",
+            (el, idx) => { if (el is LiveRuleRowControl row && idx < _filteredRules.Count) row.Bind(_filteredRules[idx], lang); });
     }
 
     private sealed record RuleDisplayItem(int Index, string Type, string Payload, string Target)
@@ -610,22 +550,9 @@ public sealed partial class RulesView : Page, IShellPage
         public LiveRuleRowControl()
         {
             UiKit.StyleCardPanel(this, new Thickness(10, 6, 10, 6), 6);
-            ColumnSpacing = 12;
             _idxText.Width = 48;
             _payloadText.IsTextSelectionEnabled = true;
-
-            ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            SetColumn(_idxText, 0);
-            SetColumn(_typeBadge, 1);
-            SetColumn(_payloadText, 2);
-            SetColumn(_targetBadge, 3);
-            Children.Add(_idxText);
-            Children.Add(_typeBadge);
-            Children.Add(_payloadText);
-            Children.Add(_targetBadge);
+            UiKit.InitCols(this, "Auto,Auto,1*,Auto", 12, _idxText, _typeBadge, _payloadText, _targetBadge);
         }
 
         public void Bind(RuleDisplayItem item, string lang)

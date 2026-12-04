@@ -9,6 +9,7 @@ using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 
 namespace Dart.App.Services;
 
@@ -34,24 +35,21 @@ internal static class UiSelfTestRunner
             {
                 var detail = await body();
                 sw.Stop();
-                checks.Add(new UiSelfTestCheckResult
-                {
-                    Name = name,
-                    Passed = true,
-                    DurationMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
-                    Detail = detail
-                });
+                checks.Add(new UiSelfTestCheckResult { Name = name, Passed = true, DurationMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2), Detail = detail });
             }
             catch (Exception ex)
             {
                 sw.Stop();
-                checks.Add(new UiSelfTestCheckResult
-                {
-                    Name = name,
-                    Passed = false,
-                    DurationMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
-                    Detail = ex.Message
-                });
+                checks.Add(new UiSelfTestCheckResult { Name = name, Passed = false, DurationMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2), Detail = ex.Message });
+            }
+        }
+
+        async Task VisitTabsAsync(params string[] tabs)
+        {
+            foreach (var tab in tabs)
+            {
+                win.NavigateToTab(tab);
+                await WaitUiSettleAsync(win.DispatcherQueue);
             }
         }
 
@@ -60,12 +58,7 @@ internal static class UiSelfTestRunner
 
         await RunCheckAsync("seed.test_data", async () =>
         {
-            ctrl.Store.UpdateSettings(s =>
-            {
-                s.Language = "zh";
-                s.Theme = "system";
-                s.Notifications = false;
-            });
+            ctrl.Store.UpdateSettings(s => { s.Language = "zh"; s.Theme = "system"; s.Notifications = false; });
             win.ApplyConfiguredTheme();
             win.ApplyLanguageImmediately("zh");
 
@@ -104,13 +97,7 @@ internal static class UiSelfTestRunner
             ctrl.Core.ClearLogs();
             for (var i = 1; i <= 400; i++)
             {
-                var levelToken = (i % 10) switch
-                {
-                    0 => "level=error",
-                    3 => "level=warning",
-                    6 => "level=debug",
-                    _ => "level=info"
-                };
+                var levelToken = (i % 10) switch { 0 => "level=error", 3 => "level=warning", 6 => "level=debug", _ => "level=info" };
                 var wrappedPayload = (i % 4 == 0)
                     ? " detail=long-wrapped-log-payload-for-directwrite-layout-regression-check-abcdefghijklmnopqrstuvwxyz-0123456789"
                     : "";
@@ -160,7 +147,14 @@ internal static class UiSelfTestRunner
                     $"Expected header '{expectedTitle}' for '{navArg}', got '{win.CurrentPageHeaderTitle}'");
 
                 // Exercise NativeAOT WinRT vector ItemsSource paths on NodesView & RulesView before leaving them
-                if (navArg == "nodes" && win.CurrentShellPage is NodesView nv)
+                if (navArg == "dashboard" && win.CurrentShellPage is DashboardView dv)
+                {
+                    Require(dv.HasRenderedInitialSyncForTest, "Expected DashboardView to populate subscription & event panels synchronously on Frame 0");
+                    dv.PushTraffic(new TrafficSample { Up = 2048, Down = 4096, TotalUp = 2048, TotalDown = 4096 }, "zh");
+                    dv.PushTraffic(new TrafficSample(), "zh");
+                    await WaitUiSettleAsync(win.DispatcherQueue);
+                }
+                else if (navArg == "nodes" && win.CurrentShellPage is NodesView nv)
                 {
                     metrics["nodes.createdRows"] = nv.CreatedPairRowCountForTest;
                     VerifyTopHeaderCentered(nv, "nodes", metrics);
@@ -174,13 +168,12 @@ internal static class UiSelfTestRunner
                     if (win.CurrentShellPage is ProfilesView pv)
                         VerifyTopHeaderCentered(pv, "subs", metrics);
                     var selectedIdx = -1;
-                    double barW = 0;
-                    double item0W = 0;
+                    double barW = 0, item0W = 0;
                     var (bar, navItems, getSelected, select) = Dart.App.Dialogs.AppDialogs.CreateDialogSelectorBar(
                         [("手动填写", "\uE70F"), ("链接 / 批量导入", "\uE71B")],
                         idx => selectedIdx = idx);
                     var probeDlg = UiKit.CreateDialog(dlgRoot, "DialogTopNavProbe");
-                    probeDlg.Content = UiKit.VStack(8, bar, new Microsoft.UI.Xaml.Controls.TextBox { Header = "Probe" });
+                    probeDlg.Content = UiKit.VStack(8, bar, new TextBox { Header = "Probe" });
                     probeDlg.CloseButtonText = "OK";
                     bar.Loaded += (_, _) =>
                     {
@@ -198,20 +191,19 @@ internal static class UiSelfTestRunner
                 else if (navArg == "rules" && win.CurrentShellPage is RulesView rv)
                 {
                     VerifyTopHeaderCentered(rv, "rules", metrics);
-                    await rv.SelectSubTabForTestAsync("remote");
-                    await WaitUiSettleAsync(win.DispatcherQueue);
-                    await rv.SelectSubTabForTestAsync("live");
-                    await WaitUiSettleAsync(win.DispatcherQueue);
-                    await rv.SelectSubTabForTestAsync("local");
-                    await WaitUiSettleAsync(win.DispatcherQueue);
+                    foreach (var sub in new[] { "remote", "live", "local" })
+                    {
+                        await rv.SelectSubTabForTestAsync(sub);
+                        await WaitUiSettleAsync(win.DispatcherQueue);
+                    }
+                }
+                else if (navArg == "conns" && win.CurrentShellPage is ConnectionsView cv)
+                {
+                    await cv.ExerciseSubTabRecyclingForTestAsync(() => WaitUiSettleAsync(win.DispatcherQueue));
                 }
                 else if (navArg == "dns")
                 {
-                    foreach (var rapidTab in new[] { "conns", "dns", "conns", "dns" })
-                    {
-                        win.NavigateToTab(rapidTab);
-                        await WaitUiSettleAsync(win.DispatcherQueue);
-                    }
+                    await VisitTabsAsync("conns", "dns", "conns", "dns");
                 }
             }
 
@@ -238,8 +230,7 @@ internal static class UiSelfTestRunner
         await RunCheckAsync("perf.logs_400", async () =>
         {
             // Force a true cold entry into LogsView by evicting Frame cache via ApplyLanguageImmediately("zh")
-            win.NavigateToTab("dashboard");
-            await WaitUiSettleAsync(win.DispatcherQueue);
+            await VisitTabsAsync("dashboard");
             win.ApplyLanguageImmediately("zh");
             await WaitUiSettleAsync(win.DispatcherQueue);
 
@@ -301,8 +292,7 @@ internal static class UiSelfTestRunner
                 $"Expected last rendered sequence {latestSeq}, got {postRot.LastRenderedSequence}");
 
             // Verify CacheSize=3 keeps dashboard + nodes + logs cached AND off-page LogsView releases live rows
-            win.NavigateToTab("dashboard");
-            await WaitUiSettleAsync(win.DispatcherQueue);
+            await VisitTabsAsync("dashboard");
             var offPage = logsView.GetDiagnosticsSnapshot();
             Require(offPage.VisibleRowCount == 0, $"Expected off-page LogsView to release live rows, got {offPage.VisibleRowCount}");
             Require(offPage.PooledRowCount is > 0 and <= 80, $"Expected pooled rows in (0, 80], got {offPage.PooledRowCount}");
@@ -343,12 +333,7 @@ internal static class UiSelfTestRunner
             await WaitUiSettleAsync(win.DispatcherQueue);
             Require(win.CurrentRootRequestedTheme == ElementTheme.Light, $"Expected Light theme, got {win.CurrentRootRequestedTheme}");
             Require(!UiKit.IsDarkTheme, "Expected UiKit.IsDarkTheme == false in Light mode");
-
-            foreach (var tab in new[] { "dashboard", "nodes", "logs", "settings" })
-            {
-                win.NavigateToTab(tab);
-                await WaitUiSettleAsync(win.DispatcherQueue);
-            }
+            await VisitTabsAsync("dashboard", "nodes", "logs", "settings");
 
             ctrl.Store.UpdateSettings(s => s.Theme = "dark");
             win.ApplyConfiguredTheme();
@@ -356,12 +341,7 @@ internal static class UiSelfTestRunner
             await WaitUiSettleAsync(win.DispatcherQueue);
             Require(win.CurrentRootRequestedTheme == ElementTheme.Dark, $"Expected Dark theme, got {win.CurrentRootRequestedTheme}");
             Require(UiKit.IsDarkTheme, "Expected UiKit.IsDarkTheme == true in Dark mode");
-
-            foreach (var tab in new[] { "dashboard", "nodes", "logs", "settings" })
-            {
-                win.NavigateToTab(tab);
-                await WaitUiSettleAsync(win.DispatcherQueue);
-            }
+            await VisitTabsAsync("dashboard", "nodes", "logs", "settings");
 
             ctrl.Store.UpdateSettings(s => s.Theme = "system");
             win.ApplyConfiguredTheme();
@@ -422,8 +402,7 @@ internal static class UiSelfTestRunner
 
         await RunCheckAsync("lifecycle.deep_sleep_restore", async () =>
         {
-            win.NavigateToTab("groups");
-            await WaitUiSettleAsync(win.DispatcherQueue);
+            await VisitTabsAsync("groups");
             Require(win.ActiveTabKey == "nodes", $"Expected 'nodes' for groups sub-tab, got '{win.ActiveTabKey}'");
 
             win.HideToTray();
@@ -481,32 +460,20 @@ internal static class UiSelfTestRunner
         if (!string.IsNullOrWhiteSpace(reportPath))
         {
             var dir = Path.GetDirectoryName(Path.GetFullPath(reportPath));
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
-            var json = JsonSerializer.Serialize(report, DartJsonContext.Default.UiSelfTestReport);
-            FileUtils.WriteTextAtomic(reportPath, json);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            FileUtils.WriteTextAtomic(reportPath, JsonSerializer.Serialize(report, DartJsonContext.Default.UiSelfTestReport));
         }
 
         return allPassed ? 0 : 1;
     }
 
-    private static void VerifyTopHeaderCentered(
-        Microsoft.UI.Xaml.Controls.Page page,
-        string pageKey,
-        Dictionary<string, double> metrics)
+    private static void VerifyTopHeaderCentered(Page page, string pageKey, Dictionary<string, double> metrics)
     {
-        Require(
-            page.Content is Microsoft.UI.Xaml.Controls.StackPanel root &&
-            root.Children.Count > 0 &&
-            root.Children[0] is Microsoft.UI.Xaml.Controls.Border headerCard &&
-            headerCard.Child is Microsoft.UI.Xaml.Controls.Grid topGrid &&
-            topGrid.Children.Count >= 3,
-            $"Expected top command header card on '{pageKey}'");
-
-        var card = (Microsoft.UI.Xaml.Controls.Border)((Microsoft.UI.Xaml.Controls.StackPanel)page.Content!).Children[0];
-        var grid = (Microsoft.UI.Xaml.Controls.Grid)card.Child!;
-        Require(card.ActualHeight > 0, $"Top header card height was 0 on '{pageKey}'");
-        Require(grid.RowDefinitions.Count == 1 && grid.RowSpacing == 0,
+        var card = page.Content is StackPanel { Children.Count: > 0 } root ? root.Children[0] as Border : null;
+        var grid = card?.Child as Grid;
+        Require(grid is { Children.Count: >= 3 }, $"Expected top command header card on '{pageKey}'");
+        Require(card!.ActualHeight > 0, $"Top header card height was 0 on '{pageKey}'");
+        Require(grid!.RowDefinitions.Count == 1 && grid.RowSpacing == 0,
             $"Expected unwrapped 1-row top header on '{pageKey}', got rows={grid.RowDefinitions.Count}, rowSpacing={grid.RowSpacing}");
 
         double MeasureGapDiff(FrameworkElement elem, string label)
@@ -522,18 +489,15 @@ internal static class UiSelfTestRunner
         }
 
         var maxDiff = 0.0;
-        if (grid.Children[1] is FrameworkElement badge && badge.Visibility == Visibility.Visible && badge.ActualHeight > 0)
+        if (grid.Children[1] is FrameworkElement { Visibility: Visibility.Visible, ActualHeight: > 0 } badge)
             maxDiff = Math.Max(maxDiff, MeasureGapDiff(badge, "badge"));
 
-        Require(grid.Children[2] is FrameworkElement rightActions, $"Expected rightActions element on '{pageKey}'");
-        var rightEl = (FrameworkElement)grid.Children[2];
-        maxDiff = Math.Max(maxDiff, MeasureGapDiff(rightEl, "rightActions"));
+        var rightEl = grid.Children[2] as FrameworkElement;
+        Require(rightEl != null, $"Expected rightActions element on '{pageKey}'");
+        maxDiff = Math.Max(maxDiff, MeasureGapDiff(rightEl!, "rightActions"));
 
-        if (rightEl is Microsoft.UI.Xaml.Controls.CommandBar cmdBar &&
-            cmdBar.PrimaryCommands.Count > 0 &&
-            cmdBar.PrimaryCommands[0] is FrameworkElement firstCmd &&
-            firstCmd.Visibility == Visibility.Visible &&
-            firstCmd.ActualHeight > 0)
+        if (rightEl is CommandBar { PrimaryCommands.Count: > 0 } cmdBar &&
+            cmdBar.PrimaryCommands[0] is FrameworkElement { Visibility: Visibility.Visible, ActualHeight: > 0 } firstCmd)
         {
             maxDiff = Math.Max(maxDiff, MeasureGapDiff(firstCmd, "firstCmd"));
         }
@@ -543,8 +507,7 @@ internal static class UiSelfTestRunner
 
     private static void Require(bool condition, string message)
     {
-        if (!condition)
-            throw new InvalidOperationException(message);
+        if (!condition) throw new InvalidOperationException(message);
     }
 
     private static async Task WaitUiSettleAsync(DispatcherQueue dq, int cycles = 2)

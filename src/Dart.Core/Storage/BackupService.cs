@@ -16,11 +16,7 @@ public sealed class BackupService
     private readonly Lock _gate = new();
     private StagedBackupSelection? _selection;
 
-    private sealed record StagedBackupSelection(
-        string Token,
-        string FilePath,
-        string Digest,
-        DateTimeOffset ExpiresAt);
+    private sealed record StagedBackupSelection(string Token, string FilePath, string Digest, DateTimeOffset ExpiresAt);
 
     public BackupService(AppStore store, ProfileHistoryStore history)
     {
@@ -38,8 +34,7 @@ public sealed class BackupService
             CreatedAt = DateTimeOffset.UtcNow.ToString("O"),
             Data = _store.ExportSnapshot()
         };
-        FileUtils.WriteStreamAtomic(destinationPath, fs =>
-            JsonSerializer.Serialize(fs, doc, DartJsonContext.Default.BackupDocument));
+        FileUtils.WriteStreamAtomic(destinationPath, fs => JsonSerializer.Serialize(fs, doc, DartJsonContext.Default.BackupDocument));
         return destinationPath;
     }
 
@@ -47,10 +42,7 @@ public sealed class BackupService
     {
         var (doc, digest) = LoadAndValidateBackup(filePath);
         var token = Guid.NewGuid().ToString("N");
-        lock (_gate)
-        {
-            _selection = new StagedBackupSelection(token, filePath, digest, DateTimeOffset.UtcNow + TokenTtl);
-        }
+        lock (_gate) { _selection = new StagedBackupSelection(token, filePath, digest, DateTimeOffset.UtcNow + TokenTtl); }
 
         return new BackupSummary
         {
@@ -92,29 +84,17 @@ public sealed class BackupService
         var before = _store.ExportSnapshot();
         var nextIds = doc.Data.Subscriptions.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
         foreach (var existing in before.Subscriptions)
-        {
-            if (nextIds.Contains(existing.Id))
-                _history.Save(existing);
-        }
+            if (nextIds.Contains(existing.Id)) _history.Save(existing);
 
-        try
-        {
-            _store.ReplaceSnapshot(doc.Data);
-        }
-        catch
-        {
-            _store.ReplaceSnapshot(before);
-            throw;
-        }
+        try { _store.ReplaceSnapshot(doc.Data); }
+        catch { _store.ReplaceSnapshot(before); throw; }
     }
 
     public static (BackupDocument Document, string Digest) LoadAndValidateBackup(string filePath)
     {
         var info = new FileInfo(filePath);
-        if (!info.Exists)
-            throw new FileNotFoundException("Backup file does not exist.", filePath);
-        if (info.Length > MaxBackupBytes)
-            throw new InvalidDataException("Backup file exceeds maximum 64 MB size.");
+        if (!info.Exists) throw new FileNotFoundException("Backup file does not exist.", filePath);
+        if (info.Length > MaxBackupBytes) throw new InvalidDataException("Backup file exceeds maximum 64 MB size.");
 
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
         var digest = Convert.ToHexStringLower(SHA256.HashData(fs));
@@ -124,29 +104,12 @@ public sealed class BackupService
 
         if (!string.Equals(doc.Kind, "dart-network-control-backup", StringComparison.Ordinal) || doc.SchemaVersion != 1)
             throw new InvalidDataException("Unsupported backup document kind or schemaVersion.");
-        if (doc.Data == null)
-            throw new InvalidDataException("Backup document is missing data section.");
+        var data = doc.Data ?? throw new InvalidDataException("Backup document is missing data section.");
 
-        var data = doc.Data;
-        if (data.Subscriptions == null || data.CustomRuleSets == null || data.LocalRules == null)
-            throw new InvalidDataException("Backup document is missing required collections.");
-        if (data.Subscriptions.Any(static s => s == null))
-            throw new InvalidDataException("Backup contains null subscription entries.");
-        if (data.CustomRuleSets.Any(static c => c == null))
-            throw new InvalidDataException("Backup contains null custom rule-set entries.");
-        if (data.LocalRules.Any(static r => r == null))
-            throw new InvalidDataException("Backup contains null local rule entries.");
-
-        if (data.Subscriptions.Count > 500)
-            throw new InvalidDataException("Backup exceeds maximum subscription count (500).");
-        if (data.CustomRuleSets.Count > 2000)
-            throw new InvalidDataException("Backup exceeds maximum remote rule-set count (2000).");
-        if (data.LocalRules.Count > 10000)
-            throw new InvalidDataException("Backup exceeds maximum local rule count (10000).");
-
-        EnsureUniqueIds(data.Subscriptions.Select(s => s.Id), "subscription");
-        EnsureUniqueIds(data.CustomRuleSets.Select(c => c.Id), "custom rule-set");
-        EnsureUniqueIds(data.LocalRules.Select(r => r.Id), "local rule");
+        ValidateBackupList(data.Subscriptions, "subscription", 500, static s => s.Id);
+        ValidateBackupList(data.CustomRuleSets, "custom rule-set", 2000, static c => c.Id);
+        ValidateBackupList(data.LocalRules, "local rule", 10000, static r => r.Id);
+        data.CustomNodes = ValidateBackupList(data.CustomNodes, "custom node", 2000, static c => c.Id, required: false);
 
         var totalNodes = 0;
         var totalProviders = 0;
@@ -164,30 +127,16 @@ public sealed class BackupService
 
             totalNodes += sub.Nodes.Count;
             totalProviders += sub.ClashProxyProviders.Count;
-            if (totalNodes > 100_000)
-                throw new InvalidDataException("Backup exceeds maximum total proxy nodes (100,000).");
-            if (totalProviders > 10_000)
-                throw new InvalidDataException("Backup exceeds maximum total proxy providers (10,000).");
+            if (totalNodes > 100_000) throw new InvalidDataException("Backup exceeds maximum total proxy nodes (100,000).");
+            if (totalProviders > 10_000) throw new InvalidDataException("Backup exceeds maximum total proxy providers (10,000).");
 
-            var normalizedProviders = ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders);
-            if (normalizedProviders.Count != sub.ClashProxyProviders.Count)
+            if (ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders).Count != sub.ClashProxyProviders.Count)
                 throw new InvalidDataException($"Backup subscription '{sub.Name}' contains malformed proxy providers.");
         }
 
-        foreach (var crs in data.CustomRuleSets)
-            crs.Rules ??= [];
-
-        foreach (var lr in data.LocalRules)
-            LocalRulesEngine.ValidateAndNormalize(lr);
-
-        data.CustomNodes ??= [];
-        if (data.CustomNodes.Any(static c => c == null))
-            throw new InvalidDataException("Backup contains null custom node entries.");
-        if (data.CustomNodes.Count > 2000)
-            throw new InvalidDataException("Backup exceeds maximum custom node count (2000).");
-        EnsureUniqueIds(data.CustomNodes.Select(c => c.Id), "custom node");
-        foreach (var cn in data.CustomNodes)
-            AppStore.ValidateAndNormalizeCustomNode(cn);
+        foreach (var crs in data.CustomRuleSets) crs.Rules ??= [];
+        foreach (var lr in data.LocalRules) LocalRulesEngine.ValidateAndNormalize(lr);
+        foreach (var cn in data.CustomNodes) AppStore.ValidateAndNormalizeCustomNode(cn);
 
         data.Settings ??= new AppSettings();
         data.Settings.CoreType = AppConstants.NormalizeCoreType(data.Settings.CoreType);
@@ -196,13 +145,22 @@ public sealed class BackupService
         return (doc, digest);
     }
 
-    private static void EnsureUniqueIds(IEnumerable<string> ids, string label)
+    private static List<T> ValidateBackupList<T>(List<T>? list, string label, int maxCount, Func<T, string> idSelector, bool required = true) where T : class
     {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var id in ids)
+        if (list == null)
         {
+            if (required) throw new InvalidDataException("Backup document is missing required collections.");
+            return [];
+        }
+        if (list.Any(static x => x == null)) throw new InvalidDataException($"Backup contains null {label} entries.");
+        if (list.Count > maxCount) throw new InvalidDataException($"Backup exceeds maximum {label} count ({maxCount}).");
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in list)
+        {
+            var id = idSelector(item);
             if (string.IsNullOrWhiteSpace(id) || id.Length > 256 || !seen.Add(id))
                 throw new InvalidDataException($"Backup contains missing, oversized, or duplicate {label} ID.");
         }
+        return list;
     }
 }

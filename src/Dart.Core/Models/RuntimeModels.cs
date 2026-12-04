@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Dart.Core.Serialization;
 
 namespace Dart.Core.Models;
 
@@ -38,30 +39,11 @@ public sealed class LogEntry
 
 public sealed class ConnectionMetadata
 {
-    private string _destinationPort = "";
-    private string _sourcePort = "";
-
     public string Host { get; set; } = "";
-
-    [JsonPropertyName("destinationIP")]
-    public string DestinationIp { get; set; } = "";
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string DestinationPort
-    {
-        get => _destinationPort;
-        set => _destinationPort = value ?? "";
-    }
-
-    [JsonPropertyName("sourceIP")]
-    public string SourceIp { get; set; } = "";
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string SourcePort
-    {
-        get => _sourcePort;
-        set => _sourcePort = value ?? "";
-    }
+    [JsonPropertyName("destinationIP")] public string DestinationIp { get; set; } = "";
+    [JsonConverter(typeof(FlexibleStringConverter))] public string DestinationPort { get => field ?? ""; set => field = value ?? ""; } = "";
+    [JsonPropertyName("sourceIP")] public string SourceIp { get; set; } = "";
+    [JsonConverter(typeof(FlexibleStringConverter))] public string SourcePort { get => field ?? ""; set => field = value ?? ""; } = "";
     public string Type { get; set; } = "";
     public string Network { get; set; } = "tcp";
     public string Process { get; set; } = "";
@@ -78,24 +60,12 @@ public sealed class ConnectionItem
     public string RulePayload { get; set; } = "";
     public List<string> Chains { get; set; } = [];
     public ConnectionMetadata Metadata { get; set; } = new();
-
-    [JsonIgnore]
-    public long UploadRate { get; set; }
-
-    [JsonIgnore]
-    public long DownloadRate { get; set; }
-
-    [JsonIgnore]
-    public long ClosedAtUnixMs { get; set; }
-
-    [JsonIgnore]
-    public long StartTicks { get; set; } = long.MinValue;
-
-    [JsonIgnore]
-    public string? CachedRouteClass { get; set; }
-
-    [JsonIgnore]
-    public string? CachedPrimaryOutbound { get; set; }
+    [JsonIgnore] public long UploadRate { get; set; }
+    [JsonIgnore] public long DownloadRate { get; set; }
+    [JsonIgnore] public long ClosedAtUnixMs { get; set; }
+    [JsonIgnore] public long StartTicks { get; set; } = long.MinValue;
+    [JsonIgnore] public string? CachedRouteClass { get; set; }
+    [JsonIgnore] public string? CachedPrimaryOutbound { get; set; }
 }
 
 public sealed class ConnectionsResponse
@@ -138,28 +108,17 @@ public sealed class ClashProxyState
     public List<string>? All { get; set; }
 }
 
-public sealed class ClashProxiesResponse
-{
-    public Dictionary<string, ClashProxyState>? Proxies { get; set; }
-}
-
-public sealed class ClashDelayResponse
-{
-    public int Delay { get; set; }
-    public string? Message { get; set; }
-}
+public sealed class ClashProxiesResponse { public Dictionary<string, ClashProxyState>? Proxies { get; set; } }
+public sealed class ClashDelayResponse { public int Delay { get; set; } }
+public sealed class ClashTunState { public bool Enable { get; set; } }
+public sealed class ClashRulesResponse { public List<ClashRuleItem>? Rules { get; set; } }
+public sealed class ClashVersionResponse { public string? Version { get; set; } }
 
 public sealed class ClashConfigsResponse
 {
     public string? Mode { get; set; }
-    [JsonPropertyName("log-level")]
-    public string? LogLevel { get; set; }
+    [JsonPropertyName("log-level")] public string? LogLevel { get; set; }
     public ClashTunState? Tun { get; set; }
-}
-
-public sealed class ClashTunState
-{
-    public bool Enable { get; set; }
 }
 
 public sealed class ClashRuleItem
@@ -167,16 +126,6 @@ public sealed class ClashRuleItem
     public string Type { get; set; } = "";
     public string Payload { get; set; } = "";
     public string Proxy { get; set; } = "";
-}
-
-public sealed class ClashRulesResponse
-{
-    public List<ClashRuleItem>? Rules { get; set; }
-}
-
-public sealed class ClashVersionResponse
-{
-    public string? Version { get; set; }
 }
 
 public sealed class FletchLogEnvelope
@@ -193,9 +142,7 @@ public sealed class FletchInfoResponse
     public string? Engine { get; set; }
     public string? Version { get; set; }
     public bool Smart { get; set; }
-    public bool Tun { get; set; }
     public int TunMtu { get; set; }
-    public string? TunStack { get; set; }
     public bool Mrs { get; set; }
     public bool Fgd { get; set; }
     public string? GeodataBackend { get; set; }
@@ -221,47 +168,29 @@ public sealed class DnsRecordItem
     {
         if (string.IsNullOrWhiteSpace(rawSource)) return "upstream";
         var s = rawSource.AsSpan().Trim();
-        if (s.Equals("fake-ip", StringComparison.OrdinalIgnoreCase) ||
-            s.Equals("fakeip", StringComparison.OrdinalIgnoreCase) ||
-            s.Equals("suppressed", StringComparison.OrdinalIgnoreCase))
-            return "fake-ip";
+        if (s.Equals("fake-ip", StringComparison.OrdinalIgnoreCase) || s.Equals("fakeip", StringComparison.OrdinalIgnoreCase) || s.Equals("suppressed", StringComparison.OrdinalIgnoreCase)) return "fake-ip";
         if (s.Equals("cache", StringComparison.OrdinalIgnoreCase)) return "cache";
         if (s.Equals("hosts", StringComparison.OrdinalIgnoreCase)) return "hosts";
-        if (s.Equals("error", StringComparison.OrdinalIgnoreCase)) return "error";
-        return "upstream";
+        return s.Equals("error", StringComparison.OrdinalIgnoreCase) ? "error" : "upstream";
     }
 
     public static bool MatchesFilter(DnsRecordItem r, string query, string srcFilter, string qtypeFilter)
     {
-        if (!string.IsNullOrEmpty(srcFilter) && ClassifySource(r.Source) != srcFilter)
-            return false;
-
-        if (!string.IsNullOrEmpty(qtypeFilter) && !string.Equals(r.Qtype, qtypeFilter, StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        if (string.IsNullOrEmpty(query))
+        if (!string.IsNullOrEmpty(srcFilter) && ClassifySource(r.Source) != srcFilter) return false;
+        if (!string.IsNullOrEmpty(qtypeFilter) && !string.Equals(r.Qtype, qtypeFilter, StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.IsNullOrEmpty(query)) return true;
+        if (r.Domain.Contains(query, StringComparison.OrdinalIgnoreCase) || r.Qtype.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            r.Source.Contains(query, StringComparison.OrdinalIgnoreCase) || r.Upstream.Contains(query, StringComparison.OrdinalIgnoreCase))
             return true;
-
-        if (r.Domain.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-            r.Qtype.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-            r.Source.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-            r.Upstream.Contains(query, StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        var answers = r.Answers;
-        for (var i = 0; i < answers.Count; i++)
-        {
-            if (answers[i].Contains(query, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
+        for (var i = 0; i < r.Answers.Count; i++)
+            if (r.Answers[i].Contains(query, StringComparison.OrdinalIgnoreCase)) return true;
         return false;
     }
 }
 
 public sealed class DnsRecordsSnapshot
 {
-    [JsonIgnore]
-    public bool Supported { get; set; } = true;
+    [JsonIgnore] public bool Supported { get; set; } = true;
     public bool FakeIpEnabled { get; set; }
     public int CacheCount { get; set; }
     public int FakeIpCount { get; set; }
@@ -274,44 +203,22 @@ public sealed class DnsRecordsSnapshot
 
 public sealed class FletchGeodataCompileResult
 {
-    [JsonPropertyName("file_size")]
-    public long FileSize { get; set; }
-
-    [JsonPropertyName("geosite_categories")]
-    public int GeositeCategories { get; set; }
-
-    [JsonPropertyName("geoip_categories")]
-    public int GeoipCategories { get; set; }
-
-    [JsonPropertyName("asn_ranges")]
-    public long AsnRanges { get; set; }
-
-    [JsonPropertyName("compile_ms")]
-    public long CompileMs { get; set; }
+    [JsonPropertyName("file_size")] public long FileSize { get; set; }
+    [JsonPropertyName("geosite_categories")] public int GeositeCategories { get; set; }
+    [JsonPropertyName("geoip_categories")] public int GeoipCategories { get; set; }
+    [JsonPropertyName("asn_ranges")] public long AsnRanges { get; set; }
+    [JsonPropertyName("compile_ms")] public long CompileMs { get; set; }
 }
 
 public sealed class FletchGeodataInspectResult
 {
-    [JsonPropertyName("file_size")]
-    public long FileSize { get; set; }
-
-    [JsonPropertyName("is_mmap")]
-    public bool IsMmap { get; set; }
-
-    [JsonPropertyName("crc32_ok")]
-    public bool Crc32Ok { get; set; }
-
-    [JsonPropertyName("geosite_categories")]
-    public int GeositeCategories { get; set; }
-
-    [JsonPropertyName("geoip_categories")]
-    public int GeoipCategories { get; set; }
-
-    [JsonPropertyName("has_asn")]
-    public bool HasAsn { get; set; }
-
-    [JsonPropertyName("asn_ranges")]
-    public long AsnRanges { get; set; }
+    [JsonPropertyName("file_size")] public long FileSize { get; set; }
+    [JsonPropertyName("is_mmap")] public bool IsMmap { get; set; }
+    [JsonPropertyName("crc32_ok")] public bool Crc32Ok { get; set; }
+    [JsonPropertyName("geosite_categories")] public int GeositeCategories { get; set; }
+    [JsonPropertyName("geoip_categories")] public int GeoipCategories { get; set; }
+    [JsonPropertyName("has_asn")] public bool HasAsn { get; set; }
+    [JsonPropertyName("asn_ranges")] public long AsnRanges { get; set; }
 }
 
 public sealed class DialFeedbackEvent
@@ -332,20 +239,9 @@ public sealed class DialFeedbackResponse
     public List<DialFeedbackEvent>? Events { get; set; }
 }
 
-public sealed class NodeRegionSummary
-{
-    public string Code { get; set; } = "ZZ";
-    public string Label { get; set; } = "";
-    public int Count { get; set; }
-}
-
-public sealed class SmartNodeQuality
-{
-    public string Level { get; set; } = "unknown";
-    public int? DisplayDelay { get; set; }
-    public double? Ewma { get; set; }
-    public double FailureRate { get; set; }
-}
+public sealed class NodeRegionSummary { public string Code { get; set; } = "ZZ"; public string Label { get; set; } = ""; public int Count { get; set; } }
+public sealed class SmartNodeQuality { public string Level { get; set; } = "unknown"; public int? DisplayDelay { get; set; } public double? Ewma { get; set; } public double FailureRate { get; set; } }
+public sealed class RunningAppItem { public string Name { get; set; } = ""; public string Executable { get; set; } = ""; }
 
 public sealed class PolicyGroupViewItem
 {
@@ -376,12 +272,6 @@ public sealed class UwpAppItem
     public string? PackageFullName { get; set; }
     public bool IsSystem { get; set; }
     public bool Exempt { get; set; }
-}
-
-public sealed class RunningAppItem
-{
-    public string Name { get; set; } = "";
-    public string Executable { get; set; } = "";
 }
 
 public sealed class RouteInspectResult
@@ -476,33 +366,17 @@ public sealed class UpdateCheckInfo
 
 public sealed class GitHubReleaseDto
 {
-    [JsonPropertyName("tag_name")]
-    public string? TagName { get; set; }
-
-    [JsonPropertyName("html_url")]
-    public string? HtmlUrl { get; set; }
-
-    [JsonPropertyName("assets")]
-    public List<GitHubAssetDto>? Assets { get; set; }
+    [JsonPropertyName("tag_name")] public string? TagName { get; set; }
+    [JsonPropertyName("html_url")] public string? HtmlUrl { get; set; }
+    [JsonPropertyName("assets")] public List<GitHubAssetDto>? Assets { get; set; }
 }
 
 public sealed class GitHubAssetDto
 {
-    [JsonPropertyName("name")]
-    public string? Name { get; set; }
-
-    [JsonPropertyName("size")]
-    public long Size { get; set; }
-
-    [JsonPropertyName("digest")]
-    public string? Digest { get; set; }
-
-    [JsonPropertyName("browser_download_url")]
-    public string? BrowserDownloadUrl { get; set; }
+    [JsonPropertyName("name")] public string? Name { get; set; }
+    [JsonPropertyName("size")] public long Size { get; set; }
+    [JsonPropertyName("digest")] public string? Digest { get; set; }
+    [JsonPropertyName("browser_download_url")] public string? BrowserDownloadUrl { get; set; }
 }
 
-public sealed class IpifyResponseDto
-{
-    [JsonPropertyName("ip")]
-    public string? Ip { get; set; }
-}
+public sealed class IpifyResponseDto { [JsonPropertyName("ip")] public string? Ip { get; set; } }

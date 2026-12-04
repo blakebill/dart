@@ -26,7 +26,7 @@ public sealed partial class MainWindow
     {
         // Ignore narrow scrollbar appearance/disappearance width jitter during NavigationThemeTransition
         // so LayoutTransition is never cancelled mid-flight by a 12px scrollbar toggle.
-        if (Environment.TickCount64 - _lastNavTick < 400 &&
+        if (Environment.TickCount64 - _lastNavTick < UiKit.EntranceSettleWindowMs &&
             _lastWorkspaceScrollWidth > 0 &&
             Math.Abs(e.NewSize.Width - _lastWorkspaceScrollWidth) <= 20)
         {
@@ -41,15 +41,26 @@ public sealed partial class MainWindow
     internal double CurrentContentViewportWidth =>
         ContentFrame.ActualWidth > 0
             ? ContentFrame.ActualWidth
-            : Math.Max(320, WorkspaceScroll.ActualWidth - (RootGrid.ActualWidth is > 0 and < 680 ? 24.0 : 48.0));
+            : (WorkspaceScroll.ActualWidth > 0
+                ? Math.Max(320, WorkspaceScroll.ActualWidth - (RootGrid.ActualWidth is > 0 and < 680 ? 24.0 : 48.0))
+                : Math.Max(320, _lastRestoredLogicalW - (_sidebarCollapsed ? 72.0 : 260.0) - (_lastRestoredLogicalW < 680 ? 24.0 : 48.0)));
+
+    internal (double Width, double Height) CurrentContentViewportMetrics
+    {
+        get
+        {
+            var availW = CurrentContentViewportWidth;
+            var availH = WorkspaceScroll.ActualHeight > 0
+                ? Math.Max(200, WorkspaceScroll.ActualHeight - WorkspaceScroll.Padding.Top - WorkspaceScroll.Padding.Bottom)
+                : Math.Max(200, (RootGrid.ActualHeight > 0 ? RootGrid.ActualHeight : _lastRestoredLogicalH) - 128);
+            return (availW, availH);
+        }
+    }
 
     private void NotifyActivePageViewport(bool forceRelayout = false)
     {
-        if (ActiveShellPage is not { } page) return;
-        var availW = CurrentContentViewportWidth;
-        var availH = WorkspaceScroll.ActualHeight > 0
-            ? Math.Max(200, WorkspaceScroll.ActualHeight - WorkspaceScroll.Padding.Top - WorkspaceScroll.Padding.Bottom)
-            : Math.Max(200, RootGrid.ActualHeight - 128);
+        if (CurrentShellPage is not { } page) return;
+        var (availW, availH) = CurrentContentViewportMetrics;
         page.OnHostMetricsChanged(availW, availH, forceRelayout);
     }
 
@@ -94,16 +105,13 @@ public sealed partial class MainWindow
         _userManuallyCollapsedPane = !MainNav.IsPaneOpen;
     }
 
-    private void OnTitleBarBackRequested(TitleBar sender, object args)
-    {
-        TryGoBack();
-    }
+    private void OnTitleBarBackRequested(TitleBar sender, object args) => TryGoBack();
 
     public bool TryGoBack()
     {
-        if (!ContentFrame.CanGoBack)
-            return false;
-
+        if (!ContentFrame.CanGoBack) return false;
+        if (WorkspaceScroll.VerticalOffset > 0.5)
+            WorkspaceScroll.ChangeView(0, 0, null, disableAnimation: true);
         _lastNavTick = Environment.TickCount64;
         ContentFrame.GoBack();
         NotifyActivePageViewport();
@@ -111,21 +119,19 @@ public sealed partial class MainWindow
     }
 
     // ==================== KEYBOARD ACCELERATORS & F6 PANE TRAVERSAL (PDF pp. 44-47 & 1736-1744) ====================
-    private void OnBackAcceleratorInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
-    {
+    private void OnBackAcceleratorInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args) =>
         args.Handled = TryGoBack();
-    }
 
     private void OnSearchAcceleratorInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        if (ActiveShellPage?.FocusSearchBox() == true)
+        if (CurrentShellPage?.FocusSearchBox() == true)
             args.Handled = true;
     }
 
     private void OnRefreshAcceleratorInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
         args.Handled = true;
-        _ = RefreshShellAndActiveTabAsync();
+        _ = RefreshShellAndActiveTabAsync(forceImmediate: true);
     }
 
     private void OnNavDigitAcceleratorInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
@@ -140,8 +146,7 @@ public sealed partial class MainWindow
 
     private void OnRootGridPointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        var props = e.GetCurrentPoint(RootGrid).Properties;
-        if (props.IsXButton1Pressed && TryGoBack())
+        if (e.GetCurrentPoint(RootGrid).Properties.IsXButton1Pressed && TryGoBack())
             e.Handled = true;
     }
 
@@ -150,16 +155,13 @@ public sealed partial class MainWindow
         // Per windows-apps-develop.pdf pp. 44-45: Explicit F6 / Shift+F6 pane cycling
         if (e.Key != VirtualKey.F6) return;
 
-        var shiftDown = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
-            .HasFlag(CoreVirtualKeyStates.Down);
-
+        var shiftDown = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
         Control? navTarget = MainNav.SelectedItem as Control ?? NavDashboard;
         Control? capsuleTarget = _sidebarCollapsed ? CompactProfileBtn : HeaderProfileDropDown;
-        Control? contentTarget = FindFirstFocusableInContent();
+        Control? contentTarget = ContentFrame.Content is DependencyObject contentRoot ? FindFirstFocusableControl(contentRoot) : null;
 
         var panes = new List<Control> { navTarget, capsuleTarget };
-        if (contentTarget != null)
-            panes.Add(contentTarget);
+        if (contentTarget != null) panes.Add(contentTarget);
 
         var focused = FocusManager.GetFocusedElement(RootGrid.XamlRoot) as DependencyObject;
         var currentIdx = GetContainingPaneIndex(focused);
@@ -179,30 +181,20 @@ public sealed partial class MainWindow
             if (ReferenceEquals(cur, SidebarPowerCapsule)) return 1;
             if (ReferenceEquals(cur, WorkspaceMainRegion)) return 2;
             if (ReferenceEquals(cur, MainNav)) return 0;
-            cur = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(cur);
+            cur = VisualTreeHelper.GetParent(cur);
         }
         return -1;
     }
 
-    private Control? FindFirstFocusableInContent()
-    {
-        if (ContentFrame.Content is not DependencyObject root) return null;
-        return FindFirstFocusableControl(root);
-    }
-
     private static Control? FindFirstFocusableControl(DependencyObject parent)
     {
-        var count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(parent);
+        var count = VisualTreeHelper.GetChildrenCount(parent);
         for (var i = 0; i < count; i++)
         {
-            var child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(parent, i);
-            if (child is UIElement { Visibility: Visibility.Collapsed })
-                continue;
-            if (child is Control { IsEnabled: true, IsTabStop: true } ctrl)
-                return ctrl;
-            var nested = FindFirstFocusableControl(child);
-            if (nested != null)
-                return nested;
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is UIElement { Visibility: Visibility.Collapsed }) continue;
+            if (child is Control { IsEnabled: true, IsTabStop: true } ctrl) return ctrl;
+            if (FindFirstFocusableControl(child) is { } nested) return nested;
         }
         return null;
     }
@@ -211,28 +203,22 @@ public sealed partial class MainWindow
     private void OnMainNavItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
     {
         if (ReferenceEquals(args.InvokedItemContainer, NavCompactTheme))
-        {
             ShowThemeFlyoutAt(NavCompactTheme, FlyoutPlacementMode.RightEdgeAlignedBottom);
-        }
     }
 
     private void OnMainNavSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
-        if (_suppressNavEvent) return;
-        if (args.SelectedItem is NavigationViewItem { Tag: string tabKey })
+        if (!_suppressNavEvent && args.SelectedItem is NavigationViewItem { Tag: string tabKey })
             NavigateCore(tabKey, subTab: null, recordBackStack: true);
     }
 
-    private void OnMainNavPaneOpening(NavigationView sender, object args)
-    {
-        _sidebarCollapsed = false;
-        SyncPaneCompactVisuals();
-        ScheduleCrossMonitorReflow(clampToWorkArea: false, clampPosition: false, forcePageRelayout: false);
-    }
+    private void OnMainNavPaneOpening(NavigationView sender, object args) => SetSidebarCollapsedAndReflow(false);
 
-    private void OnMainNavPaneClosing(NavigationView sender, NavigationViewPaneClosingEventArgs args)
+    private void OnMainNavPaneClosing(NavigationView sender, NavigationViewPaneClosingEventArgs args) => SetSidebarCollapsedAndReflow(true);
+
+    private void SetSidebarCollapsedAndReflow(bool collapsed)
     {
-        _sidebarCollapsed = true;
+        _sidebarCollapsed = collapsed;
         SyncPaneCompactVisuals();
         ScheduleCrossMonitorReflow(clampToWorkArea: false, clampPosition: false, forcePageRelayout: false);
     }
@@ -242,39 +228,28 @@ public sealed partial class MainWindow
         var expandedVis = _sidebarCollapsed ? Visibility.Collapsed : Visibility.Visible;
         var compactVis = _sidebarCollapsed ? Visibility.Visible : Visibility.Collapsed;
 
-        NavHeaderCore.Visibility = expandedVis;
-        NavHeaderMonitor.Visibility = expandedVis;
+        NavHeaderCore.Visibility = NavHeaderMonitor.Visibility = HeaderProfileDropDown.Visibility =
+            CapsuleTextColumn.Visibility = ThemeDropDownBtn.Visibility = expandedVis;
+        CompactProfileBtn.Visibility = NavCompactTheme.Visibility = compactVis;
 
-        HeaderProfileDropDown.Visibility = expandedVis;
-        CompactProfileBtn.Visibility = compactVis;
         SidebarCapsuleDivider.Margin = _sidebarCollapsed ? new Thickness(4, 3, 4, 3) : new Thickness(2, 6, 2, 6);
-
-        CapsuleTextColumn.Visibility = expandedVis;
         CapsuleTextColDef.Width = _sidebarCollapsed ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
         CapsuleGrid.ColumnSpacing = _sidebarCollapsed ? 0 : 8;
         SidebarPowerCapsule.Margin = _sidebarCollapsed ? new Thickness(4, 2, 4, 4) : new Thickness(6, 2, 6, 4);
         SidebarPowerCapsule.Padding = _sidebarCollapsed ? new Thickness(3) : new Thickness(8, 6, 8, 6);
         SidebarPowerCapsule.HorizontalAlignment = _sidebarCollapsed ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
-
-        ThemeDropDownBtn.Visibility = expandedVis;
-        NavCompactTheme.Visibility = compactVis;
         ApplyNavTooltips(_ctrl.Store.CurrentLanguage);
     }
 
-    public void NavigateToTab(string tabKey) =>
-        NavigateToTab(tabKey, isInitial: false);
+    public void NavigateToTab(string tabKey) => NavigateToTab(tabKey, isInitial: false);
 
     private void NavigateToTab(string tabKey, bool isInitial)
     {
         var requestedGroupsSubTab = string.Equals(tabKey, "groups", StringComparison.OrdinalIgnoreCase);
         var normalized = requestedGroupsSubTab ? "nodes" : tabKey.ToLowerInvariant();
-        if (FindTabIndex(normalized) < 0)
-            normalized = "dashboard";
+        if (FindTabIndex(normalized) < 0) normalized = "dashboard";
 
-        NavigateCore(
-            normalized,
-            subTab: requestedGroupsSubTab ? "groups" : null,
-            recordBackStack: !isInitial);
+        NavigateCore(normalized, subTab: requestedGroupsSubTab ? "groups" : null, recordBackStack: !isInitial);
     }
 
     private void NavigateCore(string tabKey, string? subTab, bool recordBackStack)
@@ -287,9 +262,14 @@ public sealed partial class MainWindow
         {
             if (tabKey == "nodes" && subTab != null && ContentFrame.Content is NodesView nv)
                 nv.SetSubTab(subTab);
-            _ = RefreshShellAndActiveTabAsync();
+            _ = RefreshShellAndActiveTabAsync(forceImmediate: true);
             return;
         }
+
+        // Reset vertical scroll before ContentFrame.Navigate so incoming NavigationThemeTransition
+        // is not interrupted by a post-mount ChangeView + scrollbar toggle on Frame 1.
+        if (WorkspaceScroll.VerticalOffset > 0.5)
+            WorkspaceScroll.ChangeView(0, 0, null, disableAnimation: true);
 
         // Use WinUI 3's native NavigationThemeTransition (EntranceNavigationTransitionInfo)
         // for user tab navigation, and suppress only initial/silent restore navigations.
@@ -303,10 +283,7 @@ public sealed partial class MainWindow
         }
         else
         {
-            ContentFrame.Navigate(
-                targetType,
-                subTab ?? "",
-                new SuppressNavigationTransitionInfo());
+            ContentFrame.Navigate(targetType, subTab ?? "", new SuppressNavigationTransitionInfo());
             ContentFrame.BackStack.Clear();
             AppTitleBar.IsBackButtonEnabled = false;
         }
@@ -317,7 +294,6 @@ public sealed partial class MainWindow
     {
         var tabKey = (e.Content as IShellPage)?.TabKey ?? "dashboard";
         _activeTab = tabKey;
-
         AppTitleBar.IsBackButtonEnabled = ContentFrame.CanGoBack;
 
         _suppressNavEvent = true;
@@ -332,8 +308,8 @@ public sealed partial class MainWindow
 
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (_allowRealDestroy || IsHiddenInTray) return;
-            _ = RefreshShellAndActiveTabAsync();
+            if (!_allowRealDestroy && !IsHiddenInTray)
+                _ = RefreshShellAndActiveTabAsync();
         });
     }
 

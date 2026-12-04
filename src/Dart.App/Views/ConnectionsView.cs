@@ -16,6 +16,8 @@ namespace Dart.App.Views;
 
 public sealed partial class ConnectionsView : Page, IShellPage
 {
+    private static readonly (string Key, string? Glyph)[] ViewModeSpecs =
+        [("live", null), ("closed", null), ("stats", null)];
     private static readonly (string Key, string Zh, string En)[] NetOptions =
         [("", "全部协议", "All Protocols"), ("tcp", "TCP", "TCP"), ("udp", "UDP", "UDP")];
     private static readonly (string Key, string Zh, string En)[] RouteOptions =
@@ -45,17 +47,9 @@ public sealed partial class ConnectionsView : Page, IShellPage
     private readonly TextBlock _kpiUpSub = UiKit.Txt("· 0 B", size: 11.5, subtle: true, ellipsis: true);
 
     // Row 1: View Mode Tabs (Active / Closed / Statistics) + CommandBar
-    private readonly SelectorBar _viewModeBar = new() { VerticalAlignment = VerticalAlignment.Center };
-    private readonly SelectorBarItem _tabLiveItem = new() { Tag = "live", FontSize = 14 };
-    private readonly SelectorBarItem _tabClosedItem = new() { Tag = "closed", FontSize = 14 };
-    private readonly SelectorBarItem _tabStatsItem = new() { Tag = "stats", FontSize = 14 };
+    private SelectorBar _viewModeBar = null!;
+    private Action<IReadOnlyList<string>?, string?> _syncViewModeBar = null!;
 
-    private readonly CommandBar _cmdBar = new()
-    {
-        DefaultLabelPosition = CommandBarDefaultLabelPosition.Right,
-        Background = UiKit.BrushOf(Microsoft.UI.Colors.Transparent),
-        VerticalAlignment = VerticalAlignment.Center
-    };
     private readonly AppBarToggleButton _pauseCmd = new() { Icon = new SymbolIcon(Symbol.Pause), AccessKey = "U" };
     private readonly AppBarButton _resetCmd = new() { Icon = new SymbolIcon(Symbol.ClearSelection), Visibility = Visibility.Collapsed, AccessKey = "C" };
     private readonly AppBarButton _closeFilteredCmd = new() { Icon = new SymbolIcon(Symbol.Cancel), Visibility = Visibility.Collapsed };
@@ -72,8 +66,8 @@ public sealed partial class ConnectionsView : Page, IShellPage
     private readonly TextBlock _outboundDropLabel = UiKit.Txt(size: 12.5, ellipsis: true);
     private readonly MenuFlyout _outboundMenu = new() { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
 
-    private readonly Button _sortDirBtn = new() { Width = 32, Height = 32, Padding = new Thickness(0), CornerRadius = new CornerRadius(6), VerticalAlignment = VerticalAlignment.Center };
-    private readonly FontIcon _sortDirIcon = UiKit.FluentIcon("\uE74B", 12);
+    private Button _sortDirBtn = null!;
+    private FontIcon _sortDirIcon = null!;
     private StackPanel _sortControls = null!;
 
     // Lazy Stats dimension & scope controls
@@ -82,7 +76,6 @@ public sealed partial class ConnectionsView : Page, IShellPage
     private StackPanel? _statsControls;
 
     private Action<double> _applyFilterBarWidth = null!;
-    private StackPanel _rootStack = null!;
     private StackPanel _rightControls = null!;
 
     private Action<UIElement, int, bool> _navigateModePane = null!;
@@ -95,6 +88,7 @@ public sealed partial class ConnectionsView : Page, IShellPage
     private StackPanel? _closedPane;
     private Border? _closedEmptyHost;
     private ItemsRepeater? _closedRepeater;
+    private PooledElementFactory? _closedRowFactory;
     private StackPanel? _statsPane;
     private Border? _statsEmptyHost;
     private ItemsRepeater? _statsRepeater;
@@ -204,20 +198,11 @@ public sealed partial class ConnectionsView : Page, IShellPage
         _kpiValues[0].FontSize = _kpiValues[1].FontSize = 16;
         _kpiValues[0].FontWeight = _kpiValues[1].FontWeight = FontWeights.SemiBold;
 
-        _viewModeBar.Items.Add(_tabLiveItem);
-        _viewModeBar.Items.Add(_tabClosedItem);
-        _viewModeBar.Items.Add(_tabStatsItem);
-        _viewModeBar.SelectedItem = _tabLiveItem;
-        _viewModeBar.SelectionChanged += (_, _) =>
+        (_viewModeBar, _, _syncViewModeBar) = UiKit.CreateSelectorBar(ViewModeSpecs, "live", (next, _) =>
         {
-            if (!_suppressFilterEvents && _viewModeBar.SelectedItem is SelectorBarItem { Tag: string next } && next != _viewMode)
-            {
-                var idx = _viewModeBar.Items.IndexOf(_viewModeBar.SelectedItem);
-                _viewMode = next;
-                ReapplyCurrentSnapshot();
-                _navigateModePane(EnsureActiveModePane().Pane, idx, false);
-            }
-        };
+            if (!_suppressFilterEvents && next != _viewMode)
+                SwitchViewMode(next);
+        });
 
         _pauseCmd.Click += async (_, _) =>
         {
@@ -263,14 +248,8 @@ public sealed partial class ConnectionsView : Page, IShellPage
             await RefreshAsync(forceLive: true);
         }, _closeAllCmd);
 
-        _cmdBar.PrimaryCommands.Add(_pauseCmd);
-        _cmdBar.PrimaryCommands.Add(_resetCmd);
-        _cmdBar.PrimaryCommands.Add(_closeFilteredCmd);
-        _cmdBar.PrimaryCommands.Add(_clearClosedCmd);
-        _cmdBar.PrimaryCommands.Add(_closeAllSep);
-        _cmdBar.PrimaryCommands.Add(_closeAllCmd);
-
-        var (modeHeaderGrid, applyModeBarWidth) = UiKit.CreateReflowHeaderBar(_viewModeBar, _cmdBar, wrapBelowWidth: 640, columnSpacing: 8, rowSpacing: 4);
+        var cmdBar = UiKit.CreateCommandBar(_pauseCmd, _resetCmd, _closeFilteredCmd, _clearClosedCmd, _closeAllSep, _closeAllCmd);
+        var (modeHeaderGrid, applyModeBarWidth) = UiKit.CreateReflowHeaderBar(_viewModeBar, cmdBar, wrapBelowWidth: 640, columnSpacing: 8, rowSpacing: 4);
         _applyModeBarWidth = applyModeBarWidth;
 
         _searchBox = UiKit.CreateSearchBox(I18n.T("conns.searchPlaceholder", _ctrl.Store.CurrentLanguage), 220);
@@ -286,7 +265,7 @@ public sealed partial class ConnectionsView : Page, IShellPage
         _outboundMenu.Opening += (_, _) => PopulateOutboundFilterFlyout();
         _outboundDropDown.Flyout = _outboundMenu;
 
-        _sortDirBtn.Content = _sortDirIcon;
+        _sortDirBtn = UiKit.MakeIconButton("\uE74B", out _sortDirIcon);
         _sortDirBtn.Click += (_, _) => { _sortDesc = !_sortDesc; ReapplyCurrentSnapshot(); };
         _sortControls = UiKit.HStack(6, _sortDropDown, _sortDirBtn);
 
@@ -330,30 +309,23 @@ public sealed partial class ConnectionsView : Page, IShellPage
                 catch { }
             });
 
-        _rowFactory = new PooledElementFactory(
-            () => new ConnectionRowControl(
-                text => _ctxMenu.FilterText(text),
-                conn => _ctxMenu.ShowDetails(conn),
-                id => _ctxMenu.CloseConn(id),
-                _ctxMenu.Show),
-            el => (el as ConnectionRowControl)?.Clear(),
+        (_liveRepeater, _rowFactory) = UiKit.CreatePooledRepeater<ConnectionRowControl>(
+            CreateConnectionRow,
+            (row, idx) =>
+            {
+                if (idx >= 0 && idx < _currentLiveFiltered.Count)
+                    row.Bind(_currentLiveFiltered[idx], _ctrl.Store.CurrentLanguage == "en", _lastRenderUtc);
+            },
+            row => row.Clear(),
+            spacing: 4,
             maxPool: 16);
-
-        _liveRepeater = new ItemsRepeater { Layout = new StackLayout { Spacing = 4 }, ItemTemplate = _rowFactory };
-        _liveRepeater.ElementPrepared += (_, e) =>
-        {
-            if (e.Element is ConnectionRowControl row && e.Index >= 0 && e.Index < _currentLiveFiltered.Count)
-                row.Bind(_currentLiveFiltered[e.Index], _ctrl.Store.CurrentLanguage == "en", _lastRenderUtc);
-        };
-        _liveRepeater.ElementClearing += (_, e) => (e.Element as ConnectionRowControl)?.Clear();
 
         var controlsPanel = UiKit.MakePanel(UiKit.VStack(4, modeHeaderGrid, UiKit.MakeHorizontalDivider(), filterGrid), new Thickness(10, 2, 8, 6));
         _livePane.Children.Add(_liveEmptyHost);
         _livePane.Children.Add(_liveRepeater);
         var (subTabFrame, navModePane) = UiKit.CreateSubTabFrame(_livePane, 0);
         _navigateModePane = navModePane;
-        _rootStack = UiKit.VStack(8, _kpiGrid, controlsPanel, subTabFrame);
-        Content = _rootStack;
+        Content = UiKit.VStack(8, _kpiGrid, controlsPanel, subTabFrame);
 
         var initLang = _ctrl.Store.CurrentLanguage;
         ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : (App.CurrentApp.MainShell?.CurrentContentViewportWidth ?? 780));
@@ -361,18 +333,27 @@ public sealed partial class ConnectionsView : Page, IShellPage
         RenderInitialStateSync(initLang);
     }
 
+    private ConnectionRowControl CreateConnectionRow() => new(
+        text => _ctxMenu.FilterText(text),
+        conn => _ctxMenu.ShowDetails(conn),
+        id => _ctxMenu.CloseConn(id),
+        _ctxMenu.Show);
+
     private void EnsureClosedUiBuilt()
     {
         if (_closedUiBuilt) return;
         _closedUiBuilt = true;
         _closedEmptyHost = new Border { Visibility = Visibility.Collapsed };
-        _closedRepeater = new ItemsRepeater { Layout = new StackLayout { Spacing = 4 }, ItemTemplate = _rowFactory };
-        _closedRepeater.ElementPrepared += (_, e) =>
-        {
-            if (e.Element is ConnectionRowControl row && e.Index >= 0 && e.Index < _currentClosedFiltered.Count)
-                row.Bind(_currentClosedFiltered[e.Index], _ctrl.Store.CurrentLanguage == "en", _lastRenderUtc);
-        };
-        _closedRepeater.ElementClearing += (_, e) => (e.Element as ConnectionRowControl)?.Clear();
+        (_closedRepeater, _closedRowFactory) = UiKit.CreatePooledRepeater<ConnectionRowControl>(
+            CreateConnectionRow,
+            (row, idx) =>
+            {
+                if (idx >= 0 && idx < _currentClosedFiltered.Count)
+                    row.Bind(_currentClosedFiltered[idx], _ctrl.Store.CurrentLanguage == "en", _lastRenderUtc);
+            },
+            row => row.Clear(),
+            spacing: 4,
+            maxPool: 16);
         _closedPane = UiKit.VStack(0, _closedEmptyHost, _closedRepeater);
     }
 
@@ -391,14 +372,16 @@ public sealed partial class ConnectionsView : Page, IShellPage
         _rightControls.Children.Add(_statsControls);
 
         _statsEmptyHost = new Border { Visibility = Visibility.Collapsed };
-        _statsFactory = new PooledElementFactory(() => new StatsRowControl(OnStatCardClicked), el => (el as StatsRowControl)?.Clear(), maxPool: 16);
-        _statsRepeater = new ItemsRepeater { Layout = new StackLayout { Spacing = 6 }, ItemTemplate = _statsFactory };
-        _statsRepeater.ElementPrepared += (_, e) =>
-        {
-            if (e.Element is StatsRowControl row && e.Index >= 0 && e.Index < _currentStats.Count)
-                row.Bind(e.Index + 1, _currentStats[e.Index], _statsGroupBy, _ctrl.Store.CurrentLanguage);
-        };
-        _statsRepeater.ElementClearing += (_, e) => (e.Element as StatsRowControl)?.Clear();
+        (_statsRepeater, _statsFactory) = UiKit.CreatePooledRepeater<StatsRowControl>(
+            () => new StatsRowControl(OnStatCardClicked),
+            (row, idx) =>
+            {
+                if (idx >= 0 && idx < _currentStats.Count)
+                    row.Bind(idx + 1, _currentStats[idx], _statsGroupBy, _ctrl.Store.CurrentLanguage);
+            },
+            row => row.Clear(),
+            spacing: 6,
+            maxPool: 16);
         _statsPane = UiKit.VStack(0, _statsEmptyHost, _statsRepeater);
     }
 
@@ -409,16 +392,18 @@ public sealed partial class ConnectionsView : Page, IShellPage
         return (_livePane, _liveEmptyHost, _liveRepeater);
     }
 
+    private void SetViewModeVisual(string mode, bool suppressAnim)
+    {
+        var idx = mode switch { "closed" => 1, "stats" => 2, _ => 0 };
+        _viewMode = mode;
+        _syncViewModeBar(null, mode);
+        _navigateModePane(EnsureActiveModePane().Pane, idx, suppressAnim);
+    }
+
     private void SwitchViewMode(string targetMode)
     {
-        var newItem = targetMode switch { "closed" => _tabClosedItem, "stats" => _tabStatsItem, _ => _tabLiveItem };
-        var idx = _viewModeBar.Items.IndexOf(newItem);
-        _viewMode = targetMode;
-        _suppressFilterEvents = true;
-        _viewModeBar.SelectedItem = newItem;
-        _suppressFilterEvents = false;
+        SetViewModeVisual(targetMode, suppressAnim: false);
         ReapplyCurrentSnapshot();
-        _navigateModePane(EnsureActiveModePane().Pane, idx, false);
     }
 
     private void OnStatCardClicked(ConnectionGroupStat stat)
@@ -492,9 +477,12 @@ public sealed partial class ConnectionsView : Page, IShellPage
         var activeCount = _lastRenderedSnap?.TotalConnections ?? 0;
         var closedCount = _lastRenderedSnap?.ClosedRows.Count ?? 0;
 
-        _tabLiveItem.Text = isEn ? $"Active ({activeCount})" : $"活动连接 ({activeCount})";
-        _tabClosedItem.Text = isEn ? $"Closed ({closedCount})" : $"已关闭 ({closedCount})";
-        _tabStatsItem.Text = isEn ? "Statistics" : "统计排行";
+        _syncViewModeBar(
+        [
+            isEn ? $"Active ({activeCount})" : $"活动连接 ({activeCount})",
+            isEn ? $"Closed ({closedCount})" : $"已关闭 ({closedCount})",
+            isEn ? "Statistics" : "统计排行"
+        ], null);
 
         _kpiLabels[0].Text = _viewMode switch
         {
@@ -558,6 +546,7 @@ public sealed partial class ConnectionsView : Page, IShellPage
             if (trimPool)
             {
                 _rowFactory.TrimPool();
+                _closedRowFactory?.TrimPool();
                 _statsFactory?.TrimPool();
             }
         }
@@ -578,6 +567,81 @@ public sealed partial class ConnectionsView : Page, IShellPage
             if (clearCache) _ctrl.Connections.TrimForBackground();
             ClearListsAndPools();
         }
+    }
+
+    internal async Task ExerciseSubTabRecyclingForTestAsync(Func<Task> settleAsync)
+    {
+        EnsureBuilt();
+        static List<ConnectionItem> BuildMockRows(int count, string prefix, long closedAtMs)
+        {
+            var list = new List<ConnectionItem>(count);
+            for (var i = 0; i < count; i++)
+            {
+                list.Add(new ConnectionItem
+                {
+                    Id = $"{prefix}-{i}",
+                    Start = "2026-12-04T08:00:00Z",
+                    Upload = 1024 * (i + 1),
+                    Download = 4096 * (i + 1),
+                    Rule = "DOMAIN-SUFFIX",
+                    RulePayload = $"host{i}.example.com",
+                    Chains = ["Smart", "🇭🇰 HK 01"],
+                    ClosedAtUnixMs = closedAtMs,
+                    Metadata = new ConnectionMetadata
+                    {
+                        Network = i % 2 == 0 ? "tcp" : "udp",
+                        Host = $"host{i}.example.com",
+                        DestinationPort = "443",
+                        ProcessPath = @"C:\Windows\System32\curl.exe"
+                    }
+                });
+            }
+            return list;
+        }
+
+        var closedRows = BuildMockRows(10, "closed", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 5000);
+        var snapFull = new ConnectionSnapshotView
+        {
+            Sequence = 101,
+            TotalConnections = 10,
+            Up = 20_480,
+            Down = 81_920,
+            TotalUpRate = 1024,
+            TotalDownRate = 4096,
+            Rows = BuildMockRows(10, "live", 0),
+            ClosedRows = closedRows
+        };
+        var snapShrunk = new ConnectionSnapshotView
+        {
+            Sequence = 102,
+            TotalConnections = 2,
+            Up = 20_480,
+            Down = 81_920,
+            TotalUpRate = 512,
+            TotalDownRate = 2048,
+            Rows = BuildMockRows(2, "live", 0),
+            ClosedRows = closedRows
+        };
+
+        // 1. Realize 10 live rows, then shrink to 2 so 8 rows recycle into _rowFactory
+        ApplySnapshotToUi(snapFull, isEn: false);
+        await settleAsync();
+        ApplySnapshotToUi(snapShrunk, isEn: false);
+        await settleAsync();
+
+        // 2. Switch to Closed sub-tab and realize 10 closed rows
+        SetViewModeVisual("closed", suppressAnim: true);
+        ApplySnapshotToUi(snapShrunk, isEn: false);
+        await settleAsync();
+
+        // 3. Switch to Stats sub-tab and back to Live, then restore clean stopped state
+        SetViewModeVisual("stats", suppressAnim: true);
+        ApplySnapshotToUi(snapShrunk, isEn: false);
+        await settleAsync();
+
+        SetViewModeVisual("live", suppressAnim: true);
+        ApplyStoppedState(isEn: false);
+        await settleAsync();
     }
 
     private void RenderInitialStateSync(string lang)
@@ -657,23 +721,16 @@ public sealed partial class ConnectionsView : Page, IShellPage
             _kpiValues[0].Text = $"{_currentStats.Count} / {matchedConns}";
             _kpiValues[1].Text = $"{tcpCount} / {udpCount}";
 
-            if (_currentStats.Count == 0)
-            {
-                _boundStatsCount = 0;
-                _statsRepeater!.ItemsSource = null;
-                ShowEmpty(_statsEmptyHost!, _statsRepeater, isEn ? "No connections available to aggregate." : "暂无可供统计汇总的连接记录。");
-                return;
-            }
-
-            _statsEmptyHost!.Visibility = Visibility.Collapsed;
-            _statsRepeater!.MinHeight = Math.Min(_currentStats.Count * 54.0, Math.Max(160.0, _lastViewportHeight - 210.0));
-            _statsRepeater.Visibility = Visibility.Visible;
             var lang = isEn ? "en" : "zh";
-            UiKit.SyncRepeater(_statsRepeater, _currentStats.Count, ref _boundStatsCount, (el, idx) =>
-            {
-                if (el is StatsRowControl row && idx < _currentStats.Count)
-                    row.Bind(idx + 1, _currentStats[idx], _statsGroupBy, lang);
-            });
+            UiKit.SyncRepeaterWithEmpty(
+                _statsRepeater!, _statsEmptyHost!, _currentStats.Count, ref _boundStatsCount,
+                Math.Min(_currentStats.Count * 54.0, Math.Max(160.0, _lastViewportHeight - 210.0)),
+                isEn ? "No connections available to aggregate." : "暂无可供统计汇总的连接记录。",
+                (el, idx) =>
+                {
+                    if (el is StatsRowControl row && idx < _currentStats.Count)
+                        row.Bind(idx + 1, _currentStats[idx], _statsGroupBy, lang);
+                });
             return;
         }
 
@@ -703,39 +760,25 @@ public sealed partial class ConnectionsView : Page, IShellPage
         var repeater = isClosed ? _closedRepeater! : _liveRepeater;
         ref var boundCount = ref (isClosed ? ref _boundClosedCount : ref _boundLiveCount);
 
-        if (sorted.Count == 0)
-        {
-            boundCount = 0;
-            repeater.ItemsSource = null;
-            ShowEmpty(emptyHost, repeater, isClosed
+        UiKit.SyncRepeaterWithEmpty(
+            repeater, emptyHost, sorted.Count, ref boundCount,
+            Math.Min(sorted.Count * 54.0, Math.Max(160.0, _lastViewportHeight - 210.0)),
+            isClosed
                 ? (isEn ? "No closed connection history yet." : "暂无已关闭的连接历史记录。")
-                : (isEn ? "No matching connections." : "未找到匹配当前筛选条件的连接。"));
-            return;
-        }
-
-        emptyHost.Visibility = Visibility.Collapsed;
-        repeater.MinHeight = Math.Min(sorted.Count * 54.0, Math.Max(160.0, _lastViewportHeight - 210.0));
-        repeater.Visibility = Visibility.Visible;
-        UiKit.SyncRepeater(repeater, sorted.Count, ref boundCount, (el, idx) =>
-        {
-            if (el is ConnectionRowControl row && idx < sorted.Count)
-                row.Bind(sorted[idx], isEn, _lastRenderUtc);
-        });
+                : (isEn ? "No matching connections." : "未找到匹配当前筛选条件的连接。"),
+            (el, idx) =>
+            {
+                if (el is ConnectionRowControl row && idx < sorted.Count)
+                    row.Bind(sorted[idx], isEn, _lastRenderUtc);
+            });
     }
 
-    public async Task RefreshAsync(bool forceLive = false)
+    private async Task RefreshAsync(bool forceLive = false)
     {
         if (!_initialized || !_isActive) return;
         var seq = ++_refreshSeq;
-        if (!forceLive && _hasInitialRender && UiKit.AreAnimationsEnabled())
-        {
-            var rem = 380 - (Environment.TickCount64 - _enteredTick);
-            if (rem > 0)
-            {
-                await Task.Delay((int)rem);
-                if (seq != _refreshSeq || !_isActive) return;
-            }
-        }
+        if (!await UiKit.WaitEntranceSettleAsync(_enteredTick, skip: forceLive || !_hasInitialRender, () => seq == _refreshSeq && _isActive))
+            return;
         var lang = _ctrl.Store.CurrentLanguage;
         var isEn = lang == "en";
         ApplyStaticLabels(lang);
@@ -768,9 +811,9 @@ public sealed partial class ConnectionsView : Page, IShellPage
         public readonly Func<string, Task> CloseConn;
 
         private readonly MenuFlyout _ctxFlyout = new();
-        private readonly MenuFlyoutItem _ctxDetailsItem = new(), _ctxCopyHostItem = new(), _ctxCopyEndpointItem = new(),
-            _ctxCopyRuleItem = new(), _ctxCopyProcPathItem = new(), _ctxFilterHostItem = new(),
-            _ctxFilterOutboundItem = new(), _ctxFilterProcItem = new(), _ctxCloseItem = new();
+        private readonly MenuFlyoutItem _ctxDetailsItem, _ctxCopyHostItem, _ctxCopyEndpointItem,
+            _ctxCopyRuleItem, _ctxCopyProcPathItem, _ctxFilterHostItem,
+            _ctxFilterOutboundItem, _ctxFilterProcItem, _ctxCloseItem;
         private readonly MenuFlyoutSubItem _ctxRuleSubMenu = new();
         private readonly MenuFlyoutItem[] _hostRuleItems = new MenuFlyoutItem[3];
         private readonly MenuFlyoutItem[] _procRuleItems = new MenuFlyoutItem[3];
@@ -792,24 +835,22 @@ public sealed partial class ConnectionsView : Page, IShellPage
             ShowDetails = onShowDetails;
             CloseConn = onCloseConn;
 
-            _ctxDetailsItem.Click += async (_, _) => { if (_ctxSnapConn is { } c) await onShowDetails(c); };
-            _ctxCopyHostItem.Click += (_, _) => onCopyText(_ctxSnapHostOrIp, _ctxSnapIsEn ? "host" : "域名/IP");
-            _ctxCopyEndpointItem.Click += (_, _) => onCopyText(_ctxSnapEndpoint, _ctxSnapIsEn ? "endpoint" : "目标端点");
-            _ctxCopyRuleItem.Click += (_, _) => { if (_ctxSnapConn != null) onCopyText(_ctxSnapConn.Rule, _ctxSnapIsEn ? "rule" : "规则"); };
-            _ctxCopyProcPathItem.Click += (_, _) => { if (_ctxSnapConn != null) onCopyText(_ctxSnapConn.Metadata.ProcessPath, _ctxSnapIsEn ? "process path" : "进程路径"); };
-            _ctxFilterHostItem.Click += (_, _) => { if (!string.IsNullOrEmpty(_ctxSnapHostOrIp)) onFilterText(_ctxSnapHostOrIp); };
-            _ctxFilterOutboundItem.Click += (_, _) => { if (!string.IsNullOrEmpty(_ctxSnapOutbound)) onFilterOutbound(_ctxSnapOutbound); };
-            _ctxFilterProcItem.Click += (_, _) => { if (!string.IsNullOrEmpty(_ctxSnapProc)) onFilterText(_ctxSnapProc); };
-            _ctxCloseItem.Click += async (_, _) => { if (_ctxSnapConn is { ClosedAtUnixMs: 0, Id.Length: > 0 } c) await onCloseConn(c.Id); };
+            _ctxDetailsItem = UiKit.MakeBoundMenuItem(null, () => { if (_ctxSnapConn is { } c) _ = onShowDetails(c); });
+            _ctxCopyHostItem = UiKit.MakeBoundMenuItem(null, () => onCopyText(_ctxSnapHostOrIp, _ctxSnapIsEn ? "host" : "域名/IP"));
+            _ctxCopyEndpointItem = UiKit.MakeBoundMenuItem(null, () => onCopyText(_ctxSnapEndpoint, _ctxSnapIsEn ? "endpoint" : "目标端点"));
+            _ctxCopyRuleItem = UiKit.MakeBoundMenuItem(null, () => { if (_ctxSnapConn != null) onCopyText(_ctxSnapConn.Rule, _ctxSnapIsEn ? "rule" : "规则"); });
+            _ctxCopyProcPathItem = UiKit.MakeBoundMenuItem(null, () => { if (_ctxSnapConn != null) onCopyText(_ctxSnapConn.Metadata.ProcessPath, _ctxSnapIsEn ? "process path" : "进程路径"); });
+            _ctxFilterHostItem = UiKit.MakeBoundMenuItem(null, () => { if (!string.IsNullOrEmpty(_ctxSnapHostOrIp)) onFilterText(_ctxSnapHostOrIp); });
+            _ctxFilterOutboundItem = UiKit.MakeBoundMenuItem(null, () => { if (!string.IsNullOrEmpty(_ctxSnapOutbound)) onFilterOutbound(_ctxSnapOutbound); });
+            _ctxFilterProcItem = UiKit.MakeBoundMenuItem(null, () => { if (!string.IsNullOrEmpty(_ctxSnapProc)) onFilterText(_ctxSnapProc); });
+            _ctxCloseItem = UiKit.MakeBoundMenuItem(null, () => { if (_ctxSnapConn is { ClosedAtUnixMs: 0, Id.Length: > 0 } c) _ = onCloseConn(c.Id); });
 
             string[] targets = ["proxy", "direct", "reject"];
             for (var i = 0; i < 3; i++)
             {
                 var t = targets[i];
-                _hostRuleItems[i] = new MenuFlyoutItem();
-                _hostRuleItems[i].Click += async (_, _) => { if (!string.IsNullOrEmpty(_ctxSnapHostMatchVal)) await onAddQuickRule(_ctxSnapHostMatchType, _ctxSnapHostMatchVal, t); };
-                _procRuleItems[i] = new MenuFlyoutItem();
-                _procRuleItems[i].Click += async (_, _) => { if (!string.IsNullOrEmpty(_ctxSnapProc)) await onAddQuickRule("process_name", _ctxSnapProc, t); };
+                _hostRuleItems[i] = UiKit.MakeBoundMenuItem(null, () => { if (!string.IsNullOrEmpty(_ctxSnapHostMatchVal)) _ = onAddQuickRule(_ctxSnapHostMatchType, _ctxSnapHostMatchVal, t); });
+                _procRuleItems[i] = UiKit.MakeBoundMenuItem(null, () => { if (!string.IsNullOrEmpty(_ctxSnapProc)) _ = onAddQuickRule("process_name", _ctxSnapProc, t); });
                 _ctxRuleSubMenu.Items.Add(_hostRuleItems[i]);
             }
             _ctxRuleSubMenu.Items.Add(_ctxRuleProcSep);
@@ -893,9 +934,7 @@ public sealed partial class ConnectionsView : Page, IShellPage
             _ctxCloseSep.Visibility = _ctxCloseItem.Visibility = canClose ? Visibility.Visible : Visibility.Collapsed;
             _ctxCloseItem.Text = isEn ? "Close Connection" : "断开此连接";
 
-            if (args.TryGetPosition(target, out var pt)) _ctxFlyout.ShowAt(target, pt);
-            else _ctxFlyout.ShowAt(target);
-            args.Handled = true;
+            UiKit.ShowContextFlyoutAt(_ctxFlyout, target, args);
         }
     }
 
@@ -927,7 +966,6 @@ public sealed partial class ConnectionsView : Page, IShellPage
             Action<ConnectionRowControl, FrameworkElement, ContextRequestedEventArgs> onContextRequested)
         {
             UiKit.StyleCardPanel(this, new Thickness(10, 6, 10, 6), 6);
-            ColumnSpacing = 12;
             _chainText.HorizontalAlignment = HorizontalAlignment.Right;
             _trafficText.HorizontalAlignment = HorizontalAlignment.Right;
 
@@ -947,15 +985,7 @@ public sealed partial class ConnectionsView : Page, IShellPage
             rightStack.HorizontalAlignment = HorizontalAlignment.Right;
             rightStack.VerticalAlignment = VerticalAlignment.Center;
 
-            ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.35, GridUnitType.Star) });
-            ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            SetColumn(leftStack, 0);
-            SetColumn(rightStack, 1);
-            SetColumn(_actionBtn, 2);
-            Children.Add(leftStack);
-            Children.Add(rightStack);
-            Children.Add(_actionBtn);
+            UiKit.InitCols(this, "1.35*,1*,Auto", 12, leftStack, rightStack, _actionBtn);
             ContextRequested += (_, args) => onContextRequested(this, this, args);
         }
 

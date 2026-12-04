@@ -1,24 +1,14 @@
-using System.ComponentModel;
-using System.Diagnostics;
-using System.IO.Pipes;
 using System.Runtime.InteropServices;
-using System.Security.AccessControl;
-using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
-using System.Text.Json;
+using System.Text.Json.Serialization;
 using Dart.Core.Models;
-using Dart.Core.Serialization;
 using Dart.Core.Storage;
-using Dart.Core.SystemIntegration;
 using Microsoft.Win32.SafeHandles;
 
 namespace Dart.Core.Runtime;
 
-public sealed class TunElevationCanceledException : OperationCanceledException
-{
-    public TunElevationCanceledException(string message) : base(message) { }
-}
+public sealed class TunElevationCanceledException(string message) : OperationCanceledException(message);
 
 public sealed class TunHelperStartRequest
 {
@@ -29,38 +19,16 @@ public sealed class TunHelperStartRequest
     public string RuntimeDirectory { get; set; } = "";
     public bool EnableTun { get; set; } = true;
 
-    [System.Text.Json.Serialization.JsonPropertyName("mihomoDirectory")]
-    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("mihomoDirectory")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? LegacyMihomoDirectory
     {
         get => null;
-        set
-        {
-            if (string.IsNullOrEmpty(CoreDataDirectory) && !string.IsNullOrWhiteSpace(value))
-                CoreDataDirectory = value;
-        }
+        set { if (string.IsNullOrEmpty(CoreDataDirectory) && !string.IsNullOrWhiteSpace(value)) CoreDataDirectory = value; }
     }
 }
 
-/// <summary>
-/// Manages the on-demand <c>NT AUTHORITY\SYSTEM</c> Windows Service (<c>DartTunService</c>) embedded
-/// inside <c>Dart.exe</c> so the active core (<c>fletch.exe</c> / <c>mihomo.exe</c>) can create and start
-/// the <c>Dart TUN</c> Wintun virtual adapter reliably on Windows 10/11 (including builds where user-token
-/// elevated processes fail Wintun PnP initialization with <c>0xC00002F0</c>) — with zero app restarts and
-/// zero repeated UAC prompts.
-///
-/// Security &amp; lifecycle guarantees:
-/// - Installed once as <c>SERVICE_DEMAND_START</c> under <c>LocalSystem</c> with a least-privilege Service DACL
-///   granting only <c>QUERY_CONFIG | QUERY_STATUS | START | STOP</c> to the installing user SID.
-/// - Named Pipe ACL restricts access strictly to the owner SID + LocalSystem + Administrators, and every
-///   connected client is additionally verified via <c>RunAsClient</c> + <c>GetNamedPipeClientProcessId</c>.
-/// - <c>START</c> strictly validates that <c>BinPath</c> is an existing permitted core binary (<c>fletch.exe</c>
-///   or <c>mihomo.exe</c>) and <c>ConfigYamlPath</c> is an existing <c>.yaml</c> file inside <c>CoreDataDirectory</c>.
-/// - The spawned core process is bound to a <c>JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</c> Job Object and torn down
-///   immediately if the GUI disconnects, exits, or crashes.
-/// - Auto-stops cleanly (<c>SERVICE_STOPPED</c>) a few seconds after the GUI disconnects so zero idle
-///   background daemon lingers when Dart is closed.
-/// </summary>
+/// <summary>Manages the on-demand <c>LocalSystem</c> Windows Service (<c>DartTunService</c>) embedded in <c>Dart.exe</c>.</summary>
 public static partial class ElevatedTunHelperServer
 {
     public const string ServiceName = "DartTunService";
@@ -71,20 +39,11 @@ public static partial class ElevatedTunHelperServer
     public const string UninstallServiceSwitchArg = "--uninstall-tun-service";
     public const string SwitchArg = "--tun-helper";
 
-    public static string ProtectedServiceDirectory =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "DartTunService");
-
-    public static string ProtectedServiceWorkDirectory =>
-        Path.Combine(ProtectedServiceDirectory, "workdir");
-
-    public static string ProtectedServiceExePath =>
-        Path.Combine(ProtectedServiceDirectory, "Dart.exe");
-
-    public static string ProtectedServiceMihomoPath =>
-        Path.Combine(ProtectedServiceDirectory, AppConstants.MihomoBinaryName);
-
-    public static string ProtectedServiceFletchPath =>
-        Path.Combine(ProtectedServiceDirectory, AppConstants.FletchBinaryName);
+    public static string ProtectedServiceDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "DartTunService");
+    public static string ProtectedServiceWorkDirectory => Path.Combine(ProtectedServiceDirectory, "workdir");
+    public static string ProtectedServiceExePath => Path.Combine(ProtectedServiceDirectory, "Dart.exe");
+    public static string ProtectedServiceMihomoPath => Path.Combine(ProtectedServiceDirectory, AppConstants.MihomoBinaryName);
+    public static string ProtectedServiceFletchPath => Path.Combine(ProtectedServiceDirectory, AppConstants.FletchBinaryName);
 
     public static bool IsPermittedCoreBinaryName(string? fileName) =>
         string.Equals(fileName, AppConstants.MihomoBinaryName, StringComparison.OrdinalIgnoreCase) ||
@@ -163,19 +122,9 @@ public static partial class ElevatedTunHelperServer
 
     [LibraryImport("advapi32.dll", EntryPoint = "CreateServiceW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     private static partial nint CreateServiceW(
-        nint hSCManager,
-        string lpServiceName,
-        string lpDisplayName,
-        uint dwDesiredAccess,
-        uint dwServiceType,
-        uint dwStartType,
-        uint dwErrorControl,
-        string lpBinaryPathName,
-        string? lpLoadOrderGroup,
-        nint lpdwTagId,
-        string? lpDependencies,
-        string? lpServiceStartName,
-        string? lpPassword);
+        nint hSCManager, string lpServiceName, string lpDisplayName, uint dwDesiredAccess, uint dwServiceType,
+        uint dwStartType, uint dwErrorControl, string lpBinaryPathName, string? lpLoadOrderGroup, nint lpdwTagId,
+        string? lpDependencies, string? lpServiceStartName, string? lpPassword);
 
     [LibraryImport("advapi32.dll", EntryPoint = "OpenServiceW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     private static partial nint OpenServiceW(nint hSCManager, string lpServiceName, uint dwDesiredAccess);
@@ -211,10 +160,7 @@ public static partial class ElevatedTunHelperServer
     [LibraryImport("advapi32.dll", EntryPoint = "ConvertStringSecurityDescriptorToSecurityDescriptorW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        string stringSecurityDescriptor,
-        uint stringSDRevision,
-        out nint securityDescriptor,
-        out uint securityDescriptorSize);
+        string stringSecurityDescriptor, uint stringSDRevision, out nint securityDescriptor, out uint securityDescriptorSize);
 
     [LibraryImport("advapi32.dll", EntryPoint = "StartServiceCtrlDispatcherW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -222,9 +168,7 @@ public static partial class ElevatedTunHelperServer
 
     [LibraryImport("advapi32.dll", EntryPoint = "RegisterServiceCtrlHandlerExW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     private static unsafe partial nint RegisterServiceCtrlHandlerExW(
-        string lpServiceName,
-        delegate* unmanaged[Stdcall]<uint, uint, nint, nint, uint> lpHandlerProc,
-        nint lpContext);
+        string lpServiceName, delegate* unmanaged[Stdcall]<uint, uint, nint, nint, uint> lpHandlerProc, nint lpContext);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -239,45 +183,33 @@ public static partial class ElevatedTunHelperServer
 
     private static string _serviceOwnerSid = "";
 
+    private static bool HasArg(string[] args, string flag) =>
+        args.Any(a => string.Equals(a, flag, StringComparison.OrdinalIgnoreCase));
+
     public static bool IsHelperInvocation(string[] args) =>
-        args.Any(a =>
-            string.Equals(a, ServiceSwitchArg, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(a, InstallServiceSwitchArg, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(a, UninstallServiceSwitchArg, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(a, SwitchArg, StringComparison.OrdinalIgnoreCase));
+        HasArg(args, ServiceSwitchArg) || HasArg(args, InstallServiceSwitchArg) ||
+        HasArg(args, UninstallServiceSwitchArg) || HasArg(args, SwitchArg);
 
-    public static string BuildServicePipeName(string ownerSid)
-    {
-        var hash = FileUtils.Sha256Hex(ownerSid.Trim().ToUpperInvariant());
-        return "DartTunService_" + hash[..16];
-    }
+    public static string BuildServicePipeName(string ownerSid) =>
+        "DartTunService_" + FileUtils.Sha256Hex(ownerSid.Trim().ToUpperInvariant())[..16];
 
-    public static string BuildServiceBinaryCommand(string exePath, string ownerSid)
-    {
-        var canonicalExe = Path.GetFullPath(exePath.Trim().Trim('"'));
-        var validatedSid = new SecurityIdentifier(ownerSid.Trim()).Value;
-        return $"\"{canonicalExe}\" {ServiceSwitchArg} --owner-sid \"{validatedSid}\"";
-    }
+    public static string BuildServiceBinaryCommand(string exePath, string ownerSid) =>
+        $"\"{Path.GetFullPath(exePath.Trim().Trim('"'))}\" {ServiceSwitchArg} --owner-sid \"{new SecurityIdentifier(ownerSid.Trim()).Value}\"";
 
-    public static string BuildServiceDaclSddl(string ownerSid)
-    {
-        var validatedSid = new SecurityIdentifier(ownerSid.Trim()).Value;
-        // SY/BA get FullControl; ownerSid gets only QUERY_CONFIG (CC), QUERY_STATUS (LC), START (RP), STOP (WP), READ_CONTROL (RC)
-        return $"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCRPWPRC;;;{validatedSid})";
-    }
+    public static string BuildServiceDaclSddl(string ownerSid) =>
+        // SY/BA get FullControl; ownerSid gets QUERY_CONFIG (CC), QUERY_STATUS (LC), START (RP), STOP (WP), READ_CONTROL (RC)
+        $"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCRPWPRC;;;{new SecurityIdentifier(ownerSid.Trim()).Value})";
 
     public static int Run(string[] args)
     {
-        if (args.Any(a => string.Equals(a, InstallServiceSwitchArg, StringComparison.OrdinalIgnoreCase)))
+        if (HasArg(args, InstallServiceSwitchArg))
         {
             var ownerSid = ReadArgValue(args, "--owner-sid");
             var coreBin = ReadArgValue(args, "--core-bin");
-            if (string.IsNullOrWhiteSpace(coreBin))
-                coreBin = ReadArgValue(args, "--mihomo-bin");
+            if (string.IsNullOrWhiteSpace(coreBin)) coreBin = ReadArgValue(args, "--mihomo-bin");
             var runtimeDir = ReadArgValue(args, "--runtime-dir");
             var errFile = ReadArgValue(args, "--error-file");
-            if (string.IsNullOrWhiteSpace(ownerSid))
-                return 2;
+            if (string.IsNullOrWhiteSpace(ownerSid)) return 2;
             try
             {
                 InstallAndStartService(ownerSid, coreBin, runtimeDir);
@@ -299,38 +231,25 @@ public static partial class ElevatedTunHelperServer
             }
         }
 
-        if (args.Any(a => string.Equals(a, UninstallServiceSwitchArg, StringComparison.OrdinalIgnoreCase)))
+        if (HasArg(args, UninstallServiceSwitchArg))
         {
-            try
-            {
-                UninstallService();
-                return 0;
-            }
-            catch
-            {
-                return 1;
-            }
+            try { UninstallService(); return 0; } catch { return 1; }
         }
 
-        if (args.Any(a => string.Equals(a, ServiceSwitchArg, StringComparison.OrdinalIgnoreCase)))
+        if (HasArg(args, ServiceSwitchArg))
         {
             var ownerSid = ReadArgValue(args, "--owner-sid");
-            if (string.IsNullOrWhiteSpace(ownerSid))
-                return 2;
-            return RunAsWindowsService(ownerSid);
+            return string.IsNullOrWhiteSpace(ownerSid) ? 2 : RunAsWindowsService(ownerSid);
         }
 
-        // Legacy standalone one-shot pipe helper mode (`--tun-helper`, useful for isolated tests)
         return RunStandaloneHelper(args);
     }
 
     private static string ReadArgValue(string[] args, string flag)
     {
         for (var i = 0; i < args.Length - 1; i++)
-        {
             if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase))
                 return args[i + 1].Trim();
-        }
         return "";
     }
 }

@@ -13,7 +13,64 @@ namespace Dart.App;
 
 public sealed partial class MainWindow
 {
-    public async Task RefreshShellAndActiveTabAsync()
+    private void RestartOneShotTimer(ref DispatcherQueueTimer? timer, TimeSpan interval, Action onTick)
+    {
+        if (timer == null)
+        {
+            timer = _dispatcher.CreateTimer();
+            timer.IsRepeating = false;
+            timer.Tick += (_, _) => onTick();
+        }
+        timer.Stop();
+        timer.Interval = interval;
+        timer.Start();
+    }
+
+    private void SyncSidebarPowerLabels(bool running, bool tunOn, string lang)
+    {
+        var isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
+        var nextStatusText = !running
+            ? I18n.T("status.stopped", lang)
+            : (tunOn ? (isEn ? "Running · Dart TUN" : "运行中 · Dart TUN") : I18n.T("status.running", lang));
+        if (!string.Equals(SidebarStatusText.Text, nextStatusText, StringComparison.Ordinal))
+            SidebarStatusText.Text = nextStatusText;
+
+        var powerLabel = I18n.T(running ? "power.stop" : "power.start", lang);
+        UiKit.SetToolTipIfChanged(PowerBtn, $"{powerLabel} (Alt+P)");
+        AutomationProperties.SetName(PowerBtn, powerLabel);
+    }
+
+    private void StopShellTimers()
+    {
+        _boundsSaveTimer?.Stop();
+        _reflowTimer?.Stop();
+        _snapBridgeSyncTimer?.Stop();
+        _logCoalesceTimer?.Stop();
+        Volatile.Write(ref _logCoalescePending, 0);
+        _toastTimer?.Stop();
+    }
+
+    private void SuspendForegroundUiForBackground(bool focusRoot)
+    {
+        _toastTimer?.Stop();
+        GlobalToast.IsOpen = false;
+        AppDialogs.DismissActiveDialog();
+        ShellFileDialogCom.DismissActiveDialog();
+        _ctrl.Connections.TrimForBackground();
+        if (CachedNodesViewRef != null && CachedNodesViewRef.TryGetTarget(out var cachedNv))
+            cachedNv.TrimForBackground();
+        if (ContentFrame.Content is ConnectionsView cv)
+            cv.SetPollingActive(false, clearCache: true);
+        else if (ContentFrame.Content is DnsView dv)
+            dv.SetPollingActive(false);
+        if (focusRoot)
+        {
+            // Move focus away from any TextBox/AutoSuggestBox before hiding/closing to avoid WinUI 3 teardown AV (0xc0000005)
+            try { RootGrid.Focus(FocusState.Programmatic); } catch { }
+        }
+    }
+
+    public async Task RefreshShellAndActiveTabAsync(bool forceImmediate = false)
     {
         if (IsHiddenInTray || _allowRealDestroy) return;
         var myVersion = ++_refreshVersion;
@@ -21,7 +78,6 @@ public sealed partial class MainWindow
         try
         {
             var lang = _ctrl.Store.CurrentLanguage;
-            var isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
             ApplyStaticLabels(lang);
 
             var queryAllGroups = _activeTab == "nodes" ||
@@ -37,25 +93,18 @@ public sealed partial class MainWindow
                 ? UiKit.MutedGray
                 : (st.TunOn ? UiKit.AccessibleAccentColor() : UiKit.AccessibleSuccessColor());
             SidebarStatusDot.Fill = UiKit.BrushOf(activeColor);
+            SyncSidebarPowerLabels(st.Running, st.TunOn, lang);
 
-            var nextStatusText = !st.Running
-                ? I18n.T("status.stopped", lang)
-                : (st.TunOn ? (isEn ? "Running · Dart TUN" : "运行中 · Dart TUN") : I18n.T("status.running", lang));
-            if (!string.Equals(SidebarStatusText.Text, nextStatusText, StringComparison.Ordinal))
-                SidebarStatusText.Text = nextStatusText;
-
-            var powerLabel = I18n.T(st.Running ? "power.stop" : "power.start", lang);
             var nextPowerGlyph = st.Running ? "\uE71A" : "\uE768";
             if (!string.Equals(PowerBtnIcon.Glyph, nextPowerGlyph, StringComparison.Ordinal))
                 PowerBtnIcon.Glyph = nextPowerGlyph;
-            SetToolTipIfChanged(PowerBtn, $"{powerLabel} (Alt+P)");
-            AutomationProperties.SetName(PowerBtn, powerLabel);
             var nextPowerStyle = st.Running ? null : UiKit.TryGetStyle("AccentButtonStyle");
             if (!ReferenceEquals(PowerBtn.Style, nextPowerStyle))
                 PowerBtn.Style = nextPowerStyle;
 
             if (!st.Running)
             {
+                LastTrafficSample = null;
                 const string zeroRate = "↓ 0 B/s · ↑ 0 B/s";
                 if (!string.Equals(SidebarMiniRateText.Text, zeroRate, StringComparison.Ordinal))
                     SidebarMiniRateText.Text = zeroRate;
@@ -75,15 +124,14 @@ public sealed partial class MainWindow
                     if (NavConnsBadge.Visibility != Visibility.Visible)
                         NavConnsBadge.Visibility = Visibility.Visible;
                 }
-                else
+                else if (NavConnsBadge.Visibility != Visibility.Collapsed)
                 {
-                    if (NavConnsBadge.Visibility != Visibility.Collapsed)
-                        NavConnsBadge.Visibility = Visibility.Collapsed;
+                    NavConnsBadge.Visibility = Visibility.Collapsed;
                 }
             }
 
-            if (ActiveShellPage is { } activePage)
-                await activePage.RefreshPageAsync(st);
+            if (CurrentShellPage is { } activePage)
+                await activePage.RefreshPageAsync(st, forceImmediate);
         }
         catch (Exception ex)
         {
@@ -105,6 +153,7 @@ public sealed partial class MainWindow
         _dispatcher.TryEnqueue(() =>
         {
             if (_isHiddenInTray || _allowRealDestroy || App.CurrentApp.IsDisplayOff) return;
+            LastTrafficSample = sample;
             var lang = _ctrl.Store.CurrentLanguage;
             if (!_sidebarCollapsed)
             {
@@ -127,19 +176,12 @@ public sealed partial class MainWindow
         var queued = _dispatcher.TryEnqueue(() =>
         {
             if (_allowRealDestroy) { Volatile.Write(ref _logCoalescePending, 0); return; }
-            if (_logCoalesceTimer == null)
+            RestartOneShotTimer(ref _logCoalesceTimer, TimeSpan.FromMilliseconds(150), () =>
             {
-                _logCoalesceTimer = _dispatcher.CreateTimer();
-                _logCoalesceTimer.Interval = TimeSpan.FromMilliseconds(150);
-                _logCoalesceTimer.IsRepeating = false;
-                _logCoalesceTimer.Tick += (_, _) =>
-                {
-                    Volatile.Write(ref _logCoalescePending, 0);
-                    if (!_isHiddenInTray && !_allowRealDestroy && ContentFrame.Content is LogsView lv)
-                        lv.Refresh();
-                };
-            }
-            _logCoalesceTimer.Start();
+                Volatile.Write(ref _logCoalescePending, 0);
+                if (!_isHiddenInTray && !_allowRealDestroy && ContentFrame.Content is LogsView lv)
+                    lv.Refresh();
+            });
         });
         if (!queued)
             Volatile.Write(ref _logCoalescePending, 0);
@@ -168,15 +210,10 @@ public sealed partial class MainWindow
         GlobalToast.Message = message;
         GlobalToast.IsOpen = true;
 
-        if (_toastTimer == null)
+        RestartOneShotTimer(ref _toastTimer, TimeSpan.FromSeconds(isError ? 5.0 : 3.4), () =>
         {
-            _toastTimer = _dispatcher.CreateTimer();
-            _toastTimer.IsRepeating = false;
-            _toastTimer.Tick += (_, _) => { if (!_allowRealDestroy) GlobalToast.IsOpen = false; };
-        }
-        _toastTimer.Stop();
-        _toastTimer.Interval = TimeSpan.FromSeconds(isError ? 5.0 : 3.4);
-        _toastTimer.Start();
+            if (!_allowRealDestroy) GlobalToast.IsOpen = false;
+        });
     }
 
     public void ActivateInitial()
@@ -192,18 +229,7 @@ public sealed partial class MainWindow
     public void HideToTray()
     {
         _isHiddenInTray = true;
-        _toastTimer?.Stop();
-        GlobalToast.IsOpen = false;
-        AppDialogs.DismissActiveDialog();
-        ShellFileDialogCom.DismissActiveDialog();
-        _ctrl.Connections.TrimForBackground();
-        if (CachedNodesViewRef != null && CachedNodesViewRef.TryGetTarget(out var cachedNv))
-            cachedNv.TrimForBackground();
-        if (ContentFrame.Content is ConnectionsView cv)
-            cv.SetPollingActive(false, clearCache: true);
-        else if (ContentFrame.Content is DnsView dv)
-            dv.SetPollingActive(false);
-        try { RootGrid.Focus(FocusState.Programmatic); } catch { }
+        SuspendForegroundUiForBackground(focusRoot: true);
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         _wasMaximizedBeforeHide = hwnd != 0 && Win32Native.IsZoomed(hwnd);
         _wasArrangedBeforeHide = hwnd != 0 && Win32Native.TryIsWindowArranged(hwnd);
@@ -266,23 +292,10 @@ public sealed partial class MainWindow
         if (_allowRealDestroy || !_isHiddenInTray || _isDeepSleeping) return;
         _isDeepSleeping = true;
         SaveWindowBoundsNow();
-        _boundsSaveTimer?.Stop();
-        _reflowTimer?.Stop();
-        _snapBridgeSyncTimer?.Stop();
-        _logCoalesceTimer?.Stop();
-        Volatile.Write(ref _logCoalescePending, 0);
-        _toastTimer?.Stop();
-        GlobalToast.IsOpen = false;
-        AppDialogs.DismissActiveDialog();
-        ShellFileDialogCom.DismissActiveDialog();
+        StopShellTimers();
         if (ContentFrame.Content is NodesView nv)
             _savedNodesSubTab = nv.ActiveSubTab;
-        if (CachedNodesViewRef != null && CachedNodesViewRef.TryGetTarget(out var cachedNv))
-            cachedNv.TrimForBackground();
-        if (ContentFrame.Content is ConnectionsView cv)
-            cv.SetPollingActive(false, clearCache: true);
-        else if (ContentFrame.Content is DnsView dv)
-            dv.SetPollingActive(false);
+        SuspendForegroundUiForBackground(focusRoot: false);
 
         var prevCacheSize = ContentFrame.CacheSize;
         ContentFrame.CacheSize = 0;
@@ -340,9 +353,7 @@ public sealed partial class MainWindow
 
     private async Task TryShowWhatsNewIfPendingAsync()
     {
-        if (_whatsNewChecked || _allowRealDestroy || _isHiddenInTray || App.CurrentApp.IsUiSelfTestMode)
-            return;
-        if (RootGrid.XamlRoot == null)
+        if (_whatsNewChecked || _allowRealDestroy || _isHiddenInTray || App.CurrentApp.IsUiSelfTestMode || RootGrid.XamlRoot == null)
             return;
 
         var entry = _ctrl.PeekPendingWhatsNew();
@@ -360,12 +371,9 @@ public sealed partial class MainWindow
             return;
         }
 
-        var lang = _ctrl.Store.CurrentLanguage;
-        var shown = await AppDialogs.ShowWhatsNewAsync(RootGrid.XamlRoot, entry, lang);
-        if (shown)
-            _ctrl.AcknowledgeWhatsNew(entry.Version);
-        else
-            _whatsNewChecked = false;
+        var shown = await AppDialogs.ShowWhatsNewAsync(RootGrid.XamlRoot, entry, _ctrl.Store.CurrentLanguage);
+        if (shown) _ctrl.AcknowledgeWhatsNew(entry.Version);
+        else _whatsNewChecked = false;
     }
 
     public void DestroyForShutdown()
@@ -374,23 +382,9 @@ public sealed partial class MainWindow
         _allowRealDestroy = true;
         _isDeepSleeping = false;
         SaveWindowBoundsNow();
-        _boundsSaveTimer?.Stop();
-        _reflowTimer?.Stop();
-        _snapBridgeSyncTimer?.Stop();
-        _logCoalesceTimer?.Stop();
-        Volatile.Write(ref _logCoalescePending, 0);
-        _toastTimer?.Stop();
-        AppDialogs.DismissActiveDialog();
-        ShellFileDialogCom.DismissActiveDialog();
-        _ctrl.Connections.TrimForBackground();
-        if (CachedNodesViewRef != null && CachedNodesViewRef.TryGetTarget(out var cachedNv))
-            cachedNv.TrimForBackground();
-        if (ContentFrame.Content is ConnectionsView cv)
-            cv.SetPollingActive(false, clearCache: true);
-        else if (ContentFrame.Content is DnsView dv)
-            dv.SetPollingActive(false);
-        // Move focus away from any TextBox/AutoSuggestBox before closing to avoid WinUI 3 teardown AV (0xc0000005)
-        try { RootGrid.Focus(FocusState.Programmatic); } catch { }
+        StopShellTimers();
+        SuspendForegroundUiForBackground(focusRoot: true);
+
         if (_highContrastSubscribed)
         {
             try { _a11ySettings.HighContrastChanged -= OnHighContrastChanged; } catch { }

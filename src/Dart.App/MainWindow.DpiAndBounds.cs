@@ -15,6 +15,30 @@ public sealed partial class MainWindow
 {
     private static readonly ConcurrentDictionary<nint, MainWindow> SubclassedWindows = new();
 
+    private static bool TryGetMonitorWorkRect(nint hMon, out Win32Native.RECT work)
+    {
+        if (hMon != 0)
+        {
+            var mi = new Win32Native.MONITORINFO { cbSize = (uint)Unsafe.SizeOf<Win32Native.MONITORINFO>() };
+            if (Win32Native.GetMonitorInfoW(hMon, ref mi))
+            {
+                work = mi.rcWork;
+                return true;
+            }
+        }
+        work = default;
+        return false;
+    }
+
+    private bool SyncRasterizationScaleAndTitleBar(XamlRoot? xamlRoot)
+    {
+        if (xamlRoot == null || Math.Abs(xamlRoot.RasterizationScale - _lastRasterizationScale) <= 0.005)
+            return false;
+        _lastRasterizationScale = xamlRoot.RasterizationScale;
+        try { SetTitleBar(AppTitleBar); } catch { }
+        return true;
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static unsafe nint NativeWindowSubclassProc(nint hWnd, uint uMsg, nuint wParam, nint lParam, nuint uIdSubclass, nuint dwRefData)
     {
@@ -60,18 +84,11 @@ public sealed partial class MainWindow
 
             if (!_ctrl.IsCustomDataDirectory && TryLoadWindowBounds(out var savedX, out var savedY, out var savedLogicalW, out var savedLogicalH))
             {
-                var probeRect = new RectInt32(savedX, savedY, 100, 100);
-                var nearest = DisplayArea.GetFromRect(probeRect, DisplayAreaFallback.Primary);
+                var nearest = DisplayArea.GetFromRect(new RectInt32(savedX, savedY, 100, 100), DisplayAreaFallback.Primary);
                 if (nearest != null)
                 {
                     var work = nearest.WorkArea;
-                    var monRect = new Win32Native.RECT
-                    {
-                        Left = work.X,
-                        Top = work.Y,
-                        Right = work.X + work.Width,
-                        Bottom = work.Y + work.Height
-                    };
+                    var monRect = new Win32Native.RECT { Left = work.X, Top = work.Y, Right = work.X + work.Width, Bottom = work.Y + work.Height };
                     var hMon = Win32Native.MonitorFromRect(ref monRect, Win32Native.MONITOR_DEFAULTTONEAREST);
                     uint targetDpi = 0;
                     if (hMon != 0 && Win32Native.GetDpiForMonitor(hMon, Win32Native.MDT_EFFECTIVE_DPI, out var dpiX, out _) == 0 && dpiX > 0)
@@ -79,13 +96,13 @@ public sealed partial class MainWindow
                     if (targetDpi == 0)
                         targetDpi = Win32Native.GetDpiForWindow(_hwnd);
                     var targetScale = targetDpi > 0 ? targetDpi / 96.0 : 1.0;
-                    var physMinW = (int)Math.Round(MinLogicalWidth * targetScale);
-                    var physMinH = (int)Math.Round(MinLogicalHeight * targetScale);
-                    var physW = (int)Math.Round(savedLogicalW * targetScale);
-                    var physH = (int)Math.Round(savedLogicalH * targetScale);
 
                     Win32Native.GetInvisibleFrameMargins(_hwnd, out var bL, out var bT, out var bR, out var bB);
-                    var clamped = ComputeClampedOuterRect(work, bL, bT, bR, bB, savedX, savedY, physW, physH, physMinW, physMinH, clampPosition: true);
+                    var clamped = ComputeClampedOuterRect(
+                        work, bL, bT, bR, bB, savedX, savedY,
+                        (int)Math.Round(savedLogicalW * targetScale), (int)Math.Round(savedLogicalH * targetScale),
+                        (int)Math.Round(MinLogicalWidth * targetScale), (int)Math.Round(MinLogicalHeight * targetScale),
+                        clampPosition: true);
                     AppWindow.MoveAndResize(clamped);
                     restoredFromSaved = true;
                 }
@@ -168,27 +185,13 @@ public sealed partial class MainWindow
                     var minW = (int)Math.Round(MinLogicalWidth * scale);
                     var minH = (int)Math.Round(MinLogicalHeight * scale);
 
-                    if (_hasPendingMonitorWork)
+                    var work = _pendingMonitorWork;
+                    var hasWork = _hasPendingMonitorWork ||
+                        TryGetMonitorWorkRect(Win32Native.MonitorFromWindow(hWnd, Win32Native.MONITOR_DEFAULTTONEAREST), out work);
+                    if (hasWork)
                     {
-                        var workW = Math.Max(320, _pendingMonitorWork.Right - _pendingMonitorWork.Left);
-                        var workH = Math.Max(240, _pendingMonitorWork.Bottom - _pendingMonitorWork.Top);
-                        minW = Math.Min(minW, workW);
-                        minH = Math.Min(minH, workH);
-                    }
-                    else
-                    {
-                        var hMon = Win32Native.MonitorFromWindow(hWnd, Win32Native.MONITOR_DEFAULTTONEAREST);
-                        if (hMon != 0)
-                        {
-                            var mi = new Win32Native.MONITORINFO { cbSize = (uint)Unsafe.SizeOf<Win32Native.MONITORINFO>() };
-                            if (Win32Native.GetMonitorInfoW(hMon, ref mi))
-                            {
-                                var workW = Math.Max(320, mi.rcWork.Right - mi.rcWork.Left);
-                                var workH = Math.Max(240, mi.rcWork.Bottom - mi.rcWork.Top);
-                                minW = Math.Min(minW, workW);
-                                minH = Math.Min(minH, workH);
-                            }
-                        }
+                        minW = Math.Min(minW, Math.Max(320, work.Right - work.Left));
+                        minH = Math.Min(minH, Math.Max(240, work.Bottom - work.Top));
                     }
                     mmi->ptMinTrackSize.X = minW;
                     mmi->ptMinTrackSize.Y = minH;
@@ -196,15 +199,11 @@ public sealed partial class MainWindow
                 return res;
             }
 
-            if (uMsg == Win32Native.WM_QUERYENDSESSION)
-            {
-                return 1;
-            }
+            if (uMsg == Win32Native.WM_QUERYENDSESSION) return 1;
 
             if (uMsg == Win32Native.WM_ENDSESSION)
             {
-                if (wParam != 0)
-                    _ctrl.EmergencySessionEnd(isCrash: false);
+                if (wParam != 0) _ctrl.EmergencySessionEnd(isCrash: false);
                 return 0;
             }
 
@@ -233,14 +232,9 @@ public sealed partial class MainWindow
             {
                 var res = Win32Native.DefSubclassProc(hWnd, uMsg, wParam, lParam);
                 if (_isHiddenInTray)
-                {
                     _pendingDisplayReconcileOnRestore = true;
-                }
                 else
-                {
-                    _dispatcher.TryEnqueue(() =>
-                        ScheduleCrossMonitorReflow(clampToWorkArea: true, clampPosition: true, forcePageRelayout: true));
-                }
+                    _dispatcher.TryEnqueue(() => ScheduleCrossMonitorReflow(clampToWorkArea: true, clampPosition: true, forcePageRelayout: true));
                 return res;
             }
 
@@ -250,18 +244,8 @@ public sealed partial class MainWindow
                 Win32Native.RECT suggested;
                 unsafe { suggested = *(Win32Native.RECT*)lParam; }
 
-                var hasTargetWork = false;
-                var targetWork = default(Win32Native.RECT);
-                var hMon = Win32Native.MonitorFromRect(ref suggested, Win32Native.MONITOR_DEFAULTTONEAREST);
-                if (hMon != 0)
-                {
-                    var mi = new Win32Native.MONITORINFO { cbSize = (uint)Unsafe.SizeOf<Win32Native.MONITORINFO>() };
-                    if (Win32Native.GetMonitorInfoW(hMon, ref mi))
-                    {
-                        targetWork = mi.rcWork;
-                        hasTargetWork = true;
-                    }
-                }
+                var hasTargetWork = TryGetMonitorWorkRect(
+                    Win32Native.MonitorFromRect(ref suggested, Win32Native.MONITOR_DEFAULTTONEAREST), out var targetWork);
 
                 _pendingDpi = newDpi;
                 _pendingMonitorWork = targetWork;
@@ -345,11 +329,9 @@ public sealed partial class MainWindow
 
     private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args)
     {
-        if (Math.Abs(sender.RasterizationScale - _lastRasterizationScale) > 0.005)
+        if (SyncRasterizationScaleAndTitleBar(sender))
         {
-            _lastRasterizationScale = sender.RasterizationScale;
             // Re-sync WinUI TitleBar drag regions & force two-stage reflow once new DPI settles
-            try { SetTitleBar(AppTitleBar); } catch { }
             ScheduleCrossMonitorReflow(clampToWorkArea: !_inSizeMove, clampPosition: !_inSizeMove, forcePageRelayout: true, resyncBridge: true);
         }
         else
@@ -376,33 +358,20 @@ public sealed partial class MainWindow
         // WM_DPICHANGED / WM_DISPLAYCHANGE / monitor switch. Coalesce into one clean 120ms pass.
         _pendingForceReflow |= forcePageRelayout;
         _pendingClampReflow |= clampToWorkArea;
-        if (_reflowTimer == null)
+        RestartOneShotTimer(ref _reflowTimer, TimeSpan.FromMilliseconds(120), () =>
         {
-            _reflowTimer = DispatcherQueue.CreateTimer();
-            _reflowTimer.Interval = TimeSpan.FromMilliseconds(120);
-            _reflowTimer.IsRepeating = false;
-            _reflowTimer.Tick += (_, _) =>
-            {
-                var doForce = _pendingForceReflow;
-                var doClamp = _pendingClampReflow;
-                var doResync = _needsBridgeSizeResync;
-                _pendingForceReflow = false;
-                _pendingClampReflow = false;
-                _needsBridgeSizeResync = false;
-                if (_allowRealDestroy || IsHiddenInTray) return;
-                if (doClamp && !_inSizeMove)
-                    ClampWindowToCurrentMonitorWorkArea(clampPosition: false);
-                if (doResync && !_inSizeMove)
-                {
-                    ResyncXamlContentSiteAfterDpiChange();
-                }
-                else
-                {
-                    ApplyFullLayoutReflow(doForce);
-                }
-            };
-        }
-        _reflowTimer.Start();
+            var doForce = _pendingForceReflow;
+            var doClamp = _pendingClampReflow;
+            var doResync = _needsBridgeSizeResync;
+            _pendingForceReflow = _pendingClampReflow = _needsBridgeSizeResync = false;
+            if (_allowRealDestroy || IsHiddenInTray) return;
+            if (doClamp && !_inSizeMove)
+                ClampWindowToCurrentMonitorWorkArea(clampPosition: false);
+            if (doResync && !_inSizeMove)
+                ResyncXamlContentSiteAfterDpiChange();
+            else
+                ApplyFullLayoutReflow(doForce);
+        });
     }
 
     /// <summary>
@@ -442,17 +411,12 @@ public sealed partial class MainWindow
                 : (Math.Max(96u, Win32Native.GetDpiForWindow(_hwnd)) / 96.0);
 
             var bridge = Win32Native.FindWindowExW(_hwnd, 0, "Microsoft.UI.Content.DesktopChildSiteBridge", null);
-            var bridgeMismatch = false;
-            if (bridge != 0 && Win32Native.GetClientRect(bridge, out var br))
-            {
-                bridgeMismatch = Math.Abs(br.Right - cr.Right) > 2 || Math.Abs(br.Bottom - cr.Bottom) > 2;
-            }
+            var bridgeMismatch = bridge != 0 && Win32Native.GetClientRect(bridge, out var br) &&
+                (Math.Abs(br.Right - cr.Right) > 2 || Math.Abs(br.Bottom - cr.Bottom) > 2);
 
-            var xamlW = RootGrid.ActualWidth * scale;
-            var xamlH = RootGrid.ActualHeight * scale;
             var sizeMismatch = bridgeMismatch ||
-                Math.Abs(xamlW - cr.Right) > 2.5 ||
-                Math.Abs(xamlH - cr.Bottom) > 2.5;
+                Math.Abs(RootGrid.ActualWidth * scale - cr.Right) > 2.5 ||
+                Math.Abs(RootGrid.ActualHeight * scale - cr.Bottom) > 2.5;
 
             if (!forceWmSize && !sizeMismatch)
                 return;
@@ -487,11 +451,7 @@ public sealed partial class MainWindow
         if (_allowRealDestroy || IsHiddenInTray) return;
         try
         {
-            if (RootGrid.XamlRoot != null && Math.Abs(RootGrid.XamlRoot.RasterizationScale - _lastRasterizationScale) > 0.005)
-            {
-                _lastRasterizationScale = RootGrid.XamlRoot.RasterizationScale;
-                try { SetTitleBar(AppTitleBar); } catch { }
-            }
+            SyncRasterizationScaleAndTitleBar(RootGrid.XamlRoot);
 
             AppTitleBar.InvalidateMeasure();
             MainNav.InvalidateMeasure();
@@ -500,12 +460,8 @@ public sealed partial class MainWindow
             RootGrid.InvalidateMeasure();
             RootGrid.UpdateLayout();
 
-            var logicalW = RootGrid.ActualWidth > 0
-                ? RootGrid.ActualWidth
-                : (RootGrid.XamlRoot?.Size.Width ?? 0);
-            var logicalH = RootGrid.ActualHeight > 0
-                ? RootGrid.ActualHeight
-                : (RootGrid.XamlRoot?.Size.Height ?? 0);
+            var logicalW = RootGrid.ActualWidth > 0 ? RootGrid.ActualWidth : (RootGrid.XamlRoot?.Size.Width ?? 0);
+            var logicalH = RootGrid.ActualHeight > 0 ? RootGrid.ActualHeight : (RootGrid.XamlRoot?.Size.Height ?? 0);
 
             if (logicalW <= 0 && _hwnd != 0)
             {
@@ -575,7 +531,6 @@ public sealed partial class MainWindow
             var visLeft = pos.X + bL;
             var visTop = pos.Y + bT;
             var visW = Math.Max(1, newW - bL - bR);
-            var visH = Math.Max(1, newH - bT - bB);
             var offScreen = visLeft + visW <= work.X + 80 || visLeft >= work.X + work.Width - 80 ||
                             visTop < work.Y || visTop >= work.Y + work.Height - 60;
             var clamped = clampPosition || offScreen || newW != sz.Width || newH != sz.Height
@@ -653,19 +608,12 @@ public sealed partial class MainWindow
 
         if (args.DidSizeChange)
         {
-            if (_snapBridgeSyncTimer == null)
+            RestartOneShotTimer(ref _snapBridgeSyncTimer, TimeSpan.FromMilliseconds(60), () =>
             {
-                _snapBridgeSyncTimer = DispatcherQueue.CreateTimer();
-                _snapBridgeSyncTimer.Interval = TimeSpan.FromMilliseconds(60);
-                _snapBridgeSyncTimer.IsRepeating = false;
-                _snapBridgeSyncTimer.Tick += (_, _) =>
-                {
-                    if (_allowRealDestroy || IsHiddenInTray || _inSizeMove) return;
-                    EnsureXamlBridgeMatchesClientRect(forceWmSize: false);
-                    NotifyActivePageViewport(forceRelayout: false);
-                };
-            }
-            _snapBridgeSyncTimer.Start();
+                if (_allowRealDestroy || IsHiddenInTray || _inSizeMove) return;
+                EnsureXamlBridgeMatchesClientRect(forceWmSize: false);
+                NotifyActivePageViewport(forceRelayout: false);
+            });
         }
 
         // Track user-chosen logical dimensions ONLY during genuine same-DPI unarranged Restored resizes
@@ -686,14 +634,7 @@ public sealed partial class MainWindow
         if (_ctrl.IsCustomDataDirectory) return;
         if (sender.Presenter is OverlappedPresenter { State: not OverlappedPresenterState.Restored }) return;
 
-        if (_boundsSaveTimer == null)
-        {
-            _boundsSaveTimer = DispatcherQueue.CreateTimer();
-            _boundsSaveTimer.Interval = TimeSpan.FromMilliseconds(500);
-            _boundsSaveTimer.IsRepeating = false;
-            _boundsSaveTimer.Tick += (_, _) => SaveWindowBoundsNow();
-        }
-        _boundsSaveTimer.Start();
+        RestartOneShotTimer(ref _boundsSaveTimer, TimeSpan.FromMilliseconds(500), SaveWindowBoundsNow);
     }
 
     private string WindowBoundsPath => Path.Combine(_ctrl.Store.RootDirectory, "window-bounds.json");
@@ -725,10 +666,7 @@ public sealed partial class MainWindow
             }
             return logicalW >= MinLogicalWidth && logicalH >= MinLogicalHeight;
         }
-        catch
-        {
-            return false;
-        }
+        catch { return false; }
     }
 
     private void SaveWindowBoundsNow()

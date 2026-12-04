@@ -4,7 +4,6 @@ using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
 using Dart.Core.SystemIntegration;
-using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -21,78 +20,23 @@ public static partial class AppDialogs
             var contentWidth = Math.Clamp(root.Size.Width - 120, 440, 620);
             var yamlHeight = Math.Clamp(root.Size.Height - 420, 150, 260);
 
-            var headerRow = new Grid { ColumnSpacing = 8 };
-            headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var sourceTitle = new TextBlock
-            {
-                Text = isEn ? "Preparing configuration..." : "正在生成配置...",
-                FontSize = 13.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = UiKit.PrimaryTextBrush(),
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center
-            };
+            var sourceTitle = UiKit.Txt(isEn ? "Preparing configuration..." : "正在生成配置...", 13.5, semi: true, ellipsis: true);
             var checkingSpinner = new ProgressRing { Width = 14, Height = 14, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
-            var statusBadge = new BadgeSlot();
-            statusBadge.Set(isEn ? "Checking..." : "检查中...", "accent");
-            Grid.SetColumn(sourceTitle, 0);
-            Grid.SetColumn(checkingSpinner, 1);
-            Grid.SetColumn(statusBadge, 2);
-            headerRow.Children.Add(sourceTitle);
-            headerRow.Children.Add(checkingSpinner);
-            headerRow.Children.Add(statusBadge);
+            var statusBadge = new BadgeSlot(isEn ? "Checking..." : "检查中...", "accent");
+            var headerRow = UiKit.Cols("1*,Auto,Auto", 8, sourceTitle, checkingSpinner, statusBadge);
 
             var metaPanel = new StackPanel { Spacing = 4 };
-            var validationMsgText = new TextBlock
-            {
-                Text = isEn ? "Validating configuration syntax..." : "正在校验配置语法...",
-                FontSize = 12,
-                Foreground = UiKit.SubtleTextBrush(),
-                TextWrapping = TextWrapping.Wrap,
-                IsTextSelectionEnabled = true
-            };
+            var validationMsgText = UiKit.Txt(isEn ? "Validating configuration syntax..." : "正在校验配置语法...", 12, subtle: true, wrap: true);
+            validationMsgText.IsTextSelectionEnabled = true;
             var valScroll = MakeDialogScroll(new Border { Padding = new Thickness(0, 0, 14, 0), Child = validationMsgText }, maxHeight: 64);
 
-            var valRow = new Grid { ColumnSpacing = 10 };
-            valRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(108) });
-            valRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            valRow.Children.Add(new TextBlock { Text = isEn ? "Check Result" : "检查结果", FontSize = 12, Foreground = UiKit.SubtleTextBrush(), VerticalAlignment = VerticalAlignment.Top });
-            Grid.SetColumn(valScroll, 1);
-            valRow.Children.Add(valScroll);
+            var valLabel = UiKit.Txt(isEn ? "Check Result" : "检查结果", 12, subtle: true);
+            valLabel.VerticalAlignment = VerticalAlignment.Top;
+            var valRow = UiKit.Cols("108,1*", 10, valLabel, valScroll);
 
-            var compatInfoBar = new InfoBar
-            {
-                Severity = InfoBarSeverity.Warning,
-                IsClosable = false,
-                Visibility = Visibility.Collapsed
-            };
-            var switchBackBtn = new Button
-            {
-                Content = isEn ? "Switch to Mihomo" : "切回 Mihomo 内核",
-                CornerRadius = new CornerRadius(6)
-            };
-            compatInfoBar.ActionButton = switchBackBtn;
-
-            var summaryBox = UiKit.MakeSubPanel(new StackPanel
-            {
-                Spacing = 6,
-                Children = { metaPanel, valRow, compatInfoBar }
-            }, new Thickness(12, 8, 12, 8), 6);
-
-            var previewHeader = new Grid { ColumnSpacing = 8 };
-            previewHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            previewHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            previewHeader.Children.Add(new TextBlock
-            {
-                Text = isEn ? "Config Preview (YAML)" : "配置预览（YAML）",
-                FontSize = 12.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = UiKit.PrimaryTextBrush(),
-                VerticalAlignment = VerticalAlignment.Center
-            });
+            var switchBackBtn = new Button { Content = isEn ? "Switch to Mihomo" : "切回 Mihomo 内核", CornerRadius = new CornerRadius(6) };
+            var compatInfoBar = new InfoBar { Severity = InfoBarSeverity.Warning, IsClosable = false, Visibility = Visibility.Collapsed, ActionButton = switchBackBtn };
+            var summaryBox = UiKit.MakeSubPanel(UiKit.VStack(6, metaPanel, valRow, compatInfoBar), new Thickness(12, 8, 12, 8), 6);
 
             var fullYaml = "";
             var copyYamlBtn = UiKit.CreateToolbarButton("\uE8C8", isEn ? "Copy Full YAML" : "复制完整 YAML");
@@ -103,70 +47,43 @@ public static partial class AppDialogs
                 if (!string.IsNullOrEmpty(fullYaml))
                     UiKit.CopyTextWithToast(fullYaml, ctrl, isEn ? "Copied full YAML to clipboard." : "已复制完整 YAML 到剪贴板。");
             };
-            Grid.SetColumn(copyYamlBtn, 1);
-            previewHeader.Children.Add(copyYamlBtn);
+            var previewHeader = UiKit.Cols("1*,Auto", 8, UiKit.Txt(isEn ? "Config Preview (YAML)" : "配置预览（YAML）", 12.5, semi: true), copyYamlBtn);
 
             var previewLines = Array.Empty<string>();
-            var lineFactory = new PooledElementFactory(() => new YamlPreviewLineControl(), maxPool: 32);
-            var yamlRepeater = new ItemsRepeater
-            {
-                Margin = new Thickness(8, 6, 18, 10),
-                Layout = new StackLayout { Spacing = 2 },
-                ItemTemplate = lineFactory
-            };
-            yamlRepeater.ElementPrepared += (_, e) =>
-            {
-                if (e.Element is YamlPreviewLineControl row && e.Index >= 0 && e.Index < previewLines.Length)
-                    row.Bind(e.Index + 1, previewLines[e.Index]);
-            };
+            var (yamlRepeater, lineFactory) = UiKit.CreatePooledRepeater(
+                () => new YamlPreviewLineControl(),
+                (row, idx) => { if (idx >= 0 && idx < previewLines.Length) row.Bind(idx + 1, previewLines[idx]); },
+                spacing: 2, maxPool: 32);
+            yamlRepeater.Margin = new Thickness(8, 6, 18, 10);
             var yamlContainer = UiKit.MakeSubPanel(MakeDialogScroll(yamlRepeater, height: yamlHeight), new Thickness(0), 6);
 
-            var panel = new Grid { Width = contentWidth, RowSpacing = 10 };
-            for (var r = 0; r < 4; r++)
-                panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            Grid.SetRow(headerRow, 0);
-            Grid.SetRow(summaryBox, 1);
-            Grid.SetRow(previewHeader, 2);
-            Grid.SetRow(yamlContainer, 3);
-            panel.Children.Add(headerRow);
-            panel.Children.Add(summaryBox);
-            panel.Children.Add(previewHeader);
-            panel.Children.Add(yamlContainer);
+            var panel = UiKit.VStack(10, headerRow, summaryBox, previewHeader, yamlContainer);
+            panel.Width = contentWidth;
 
-            var cts = new CancellationTokenSource();
+            using var cts = new CancellationTokenSource();
             var token = cts.Token;
             var dlg = UiKit.CreateDialog(root, I18n.T("tools.config", lang));
             dlg.Resources["ContentDialogMaxWidth"] = 700.0;
             dlg.Content = panel;
             dlg.CloseButtonText = isEn ? "Close" : "关闭";
-            dlg.Closed += (_, _) =>
-            {
-                checkingSpinner.IsActive = false;
-                try { cts.Cancel(); } catch { }
-                lineFactory.TrimPool();
-            };
 
-            switchBackBtn.Click += async (_, _) =>
+            switchBackBtn.Click += async (_, _) => await UiKit.RunSafeAsync(ctrl, async () =>
             {
-                switchBackBtn.IsEnabled = false;
+                if (ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null)
+                {
+                    ctrl.RaiseToast(isEn
+                        ? "Mihomo core is not installed yet. Install it in Settings -> Core Management."
+                        : "尚未安装 Mihomo 内核，请前往「设置 -> 管理内核」安装。", true);
+                    return;
+                }
                 try
                 {
-                    if (ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) == null)
-                    {
-                        ctrl.RaiseToast(isEn
-                            ? "Mihomo core is not installed yet. Install it in Settings -> Core Management."
-                            : "尚未安装 Mihomo 内核，请前往「设置 -> 管理内核」安装。", true);
-                        return;
-                    }
                     await ctrl.SwitchCoreTypeAsync(AppConstants.CoreTypeMihomo, token);
                     ctrl.RaiseToast(isEn ? "Switched back to Mihomo core." : "已切回 Mihomo 内核。", false);
                     dlg.Hide();
                 }
-                catch (OperationSupersededException) { }
                 catch (OperationCanceledException) { }
-                catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); }
-                finally { switchBackBtn.IsEnabled = true; }
-            };
+            }, switchBackBtn);
 
             var dq = dlg.DispatcherQueue;
             var bgTask = Task.Run(async () =>
@@ -176,9 +93,7 @@ public static partial class AppDialogs
                     var (profile, built) = await ctrl.BuildCurrentConfigInternalAsync().ConfigureAwait(false);
                     var activeCore = ctrl.Store.CurrentCoreType;
                     var enableTun = ctrl.Store.CurrentEnableTun;
-                    var coreDisplay = activeCore == AppConstants.CoreTypeFletch
-                        ? (isEn ? "Fletch Core" : "Fletch 专属内核")
-                        : "Mihomo";
+                    var coreDisplay = activeCore == AppConstants.CoreTypeFletch ? (isEn ? "Fletch Core" : "Fletch 专属内核") : "Mihomo";
                     var yaml = built.Yaml;
                     var bytes = System.Text.Encoding.UTF8.GetByteCount(yaml);
                     var allLines = yaml.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
@@ -277,46 +192,22 @@ public static partial class AppDialogs
                 }
             }, token);
 
-            try
-            {
-                await ShowDialogSerializedAsync(dlg);
-            }
-            finally
-            {
-                try { cts.Cancel(); } catch { }
-                try { await bgTask.ConfigureAwait(false); } catch { }
-                cts.Dispose();
-            }
+            await ShowDialogCancellableAsync(dlg, cts, () => bgTask, () => { checkingSpinner.IsActive = false; lineFactory.TrimPool(); });
         });
 
     private sealed partial class YamlPreviewLineControl : Grid
     {
         private readonly TextBlock _ln = new()
         {
-            Width = 34,
-            FontSize = 11,
-            FontFamily = UiKit.MonoFontFamily,
-            Foreground = UiKit.SubtleTextBrush(),
-            TextAlignment = TextAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 0, 8, 0)
+            Width = 34, FontSize = 11, FontFamily = UiKit.MonoFontFamily,
+            Foreground = UiKit.SubtleTextBrush(), TextAlignment = TextAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 0, 8, 0)
         };
-        private readonly TextBlock _code = new()
-        {
-            FontSize = 11,
-            FontFamily = UiKit.MonoFontFamily,
-            Foreground = UiKit.PrimaryTextBrush(),
-            TextWrapping = TextWrapping.Wrap
-        };
+        private readonly TextBlock _code = UiKit.Txt(size: 11, mono: true, wrap: true);
 
         public YamlPreviewLineControl()
         {
-            ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            SetColumn(_ln, 0);
-            SetColumn(_code, 1);
-            Children.Add(_ln);
-            Children.Add(_code);
+            UiKit.InitCols(this, "Auto,1*", 0, _ln, _code);
             // Defer text-selection peer creation until pointer hover/press for faster scrolling
             PointerEntered += (_, _) => { if (!_code.IsTextSelectionEnabled) _code.IsTextSelectionEnabled = true; };
         }
@@ -342,20 +233,13 @@ public static partial class AppDialogs
             var dlg = UiKit.CreateDialog(root, I18n.T("tools.backup", lang));
             dlg.CloseButtonText = isEn ? "Close" : "关闭";
 
-            exportBtn.Click += async (_, _) =>
+            exportBtn.Click += async (_, _) => await UiKit.RunSafeAsync(ctrl, async () =>
             {
-                if (!exportBtn.IsEnabled) return;
-                exportBtn.IsEnabled = false;
-                try
-                {
-                    var path = await UiKit.PickSaveFileAsync(ownerWindow, $"Dart-backup-{DateTime.Now:yyyyMMdd}.json", ".json", "Dart Backup");
-                    if (string.IsNullOrEmpty(path)) return;
-                    await Task.Run(() => ctrl.Backups.ExportBackup(path));
-                    ctrl.RaiseToast(isEn ? $"Backup saved: {path}" : $"备份已导出：{path}", false);
-                }
-                catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); }
-                finally { exportBtn.IsEnabled = true; }
-            };
+                var path = await UiKit.PickSaveFileAsync(ownerWindow, $"Dart-backup-{DateTime.Now:yyyyMMdd}.json", ".json", "Dart Backup");
+                if (string.IsNullOrEmpty(path)) return;
+                await Task.Run(() => ctrl.Backups.ExportBackup(path));
+                ctrl.RaiseToast(isEn ? $"Backup saved: {path}" : $"备份已导出：{path}", false);
+            }, exportBtn);
 
             selectBtn.Click += async (_, _) =>
             {
@@ -383,10 +267,9 @@ public static partial class AppDialogs
                 finally { selectBtn.IsEnabled = true; }
             };
 
-            dlg.PrimaryButtonClick += async (_, e) =>
+            BindDeferredClick(dlg, true, async e =>
             {
                 if (selectedSummary == null) return;
-                var d = e.GetDeferral();
                 var token = selectedSummary.Token;
                 var restoredOk = false;
                 try
@@ -425,20 +308,18 @@ public static partial class AppDialogs
                     }
 
                     ctrl.RaiseStateChanged();
-                    ctrl.RaiseToast(
-                        restoredSettings.Language == "en" ? "Backup restored successfully." : "备份已成功恢复。",
-                        false);
+                    ctrl.RaiseToast(restoredSettings.Language == "en" ? "Backup restored successfully." : "备份已成功恢复。", false);
                 }
-                catch (Exception ex)
+                catch when (!restoredOk)
                 {
-                    ctrl.RaiseToast(ex.Message, true);
-                    if (!restoredOk) e.Cancel = true;
+                    e.Cancel = true;
+                    throw;
                 }
-                finally { d.Complete(); }
-            };
+            }, toastCtrl: ctrl, cancelOnError: false);
 
-            var bar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { exportBtn, selectBtn } };
-            dlg.Content = new StackPanel { Spacing = 12, MinWidth = 460, Children = { bar, summaryPanel } };
+            var body = UiKit.VStack(12, UiKit.HStack(8, exportBtn, selectBtn), summaryPanel);
+            body.MinWidth = 460;
+            dlg.Content = body;
             await ShowDialogSerializedAsync(dlg);
         });
 }

@@ -5,7 +5,6 @@ using Dart.Core.Models;
 using Dart.Core.Runtime;
 using Dart.Core.Serialization;
 using Dart.Core.Storage;
-using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -54,11 +53,7 @@ public static partial class AppDialogs
 
             void StopDiagSpinner()
             {
-                if (diagSpinner != null)
-                {
-                    diagSpinner.IsActive = false;
-                    diagSpinner = null;
-                }
+                if (diagSpinner != null) { diagSpinner.IsActive = false; diagSpinner = null; }
             }
 
             using var diagCts = new CancellationTokenSource();
@@ -79,45 +74,24 @@ public static partial class AppDialogs
                     StopDiagSpinner();
                     listPanel.Children.Clear();
                     var diagIsFletch = lastResult.CoreType == AppConstants.CoreTypeFletch;
-                    var summaryRow = new Grid { ColumnSpacing = 8 };
-                    summaryRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                    summaryRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    summaryRow.Children.Add(new TextBlock
-                    {
-                        Text = isEn
-                            ? $"Engine: {(diagIsFletch ? "Fletch Core" : "Mihomo")}"
-                            : $"当前内核：{(diagIsFletch ? "Fletch 专属内核" : "Mihomo")}",
-                        FontWeight = FontWeights.SemiBold,
-                        Foreground = UiKit.PrimaryTextBrush(),
-                        VerticalAlignment = VerticalAlignment.Center
-                    });
-                    var summaryBadge = UiKit.MakeBadge(
-                        isEn
-                            ? $"{lastResult.PassCount} pass · {lastResult.WarnCount} warn · {lastResult.FailCount} fail"
-                            : $"{lastResult.PassCount} 通过 · {lastResult.WarnCount} 警告 · {lastResult.FailCount} 失败",
-                        lastResult.FailCount > 0 ? "fail" : (lastResult.WarnCount > 0 ? "warn" : "pass"));
-                    Grid.SetColumn(summaryBadge, 1);
-                    summaryRow.Children.Add(summaryBadge);
+                    var summaryRow = UiKit.Cols("1*,Auto", 8,
+                        UiKit.Txt(
+                            isEn ? $"Engine: {(diagIsFletch ? "Fletch Core" : "Mihomo")}" : $"当前内核：{(diagIsFletch ? "Fletch 专属内核" : "Mihomo")}",
+                            14, semi: true),
+                        UiKit.MakeBadge(
+                            isEn ? $"{lastResult.PassCount} pass · {lastResult.WarnCount} warn · {lastResult.FailCount} fail"
+                                 : $"{lastResult.PassCount} 通过 · {lastResult.WarnCount} 警告 · {lastResult.FailCount} 失败",
+                            lastResult.FailCount > 0 ? "fail" : (lastResult.WarnCount > 0 ? "warn" : "pass")));
                     listPanel.Children.Add(UiKit.MakeSubPanel(summaryRow, new Thickness(12, 8, 12, 8), 8));
 
                     foreach (var c in lastResult.Checks)
                     {
-                        var row = new Grid { ColumnSpacing = 8 };
-                        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(142) });
-                        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                        var idBlock = new TextBlock { Text = FormatDiagCheckLabel(c.Id, isEn), FontWeight = FontWeights.SemiBold, Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center };
-                        var detailBlock = new TextBlock { Text = c.Detail, FontSize = 12, Foreground = UiKit.SubtleTextBrush(), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+                        var detailBlock = UiKit.Txt(c.Detail, 12, subtle: true, ellipsis: true);
                         ToolTipService.SetToolTip(detailBlock, c.Detail);
-                        var badge = UiKit.MakeBadge(c.DurationMs > 0 ? $"{c.Status} · {c.DurationMs}ms" : c.Status, c.Status);
-
-                        Grid.SetColumn(idBlock, 0);
-                        Grid.SetColumn(detailBlock, 1);
-                        Grid.SetColumn(badge, 2);
-                        row.Children.Add(idBlock);
-                        row.Children.Add(detailBlock);
-                        row.Children.Add(badge);
+                        var row = UiKit.Cols("142,1*,Auto", 8,
+                            UiKit.Txt(FormatDiagCheckLabel(c.Id, isEn), 14, semi: true),
+                            detailBlock,
+                            UiKit.MakeBadge(c.DurationMs > 0 ? $"{c.Status} · {c.DurationMs}ms" : c.Status, c.Status));
                         listPanel.Children.Add(UiKit.MakePanel(row, new Thickness(12, 8, 12, 8), 8));
                     }
                     exportBtn.Visibility = Visibility.Visible;
@@ -138,9 +112,8 @@ public static partial class AppDialogs
             runBtn.Click += async (_, _) => await ExecuteDiagAsync();
             exportBtn.Click += async (_, _) =>
             {
-                if (lastResult == null || !exportBtn.IsEnabled) return;
-                exportBtn.IsEnabled = false;
-                try
+                if (lastResult == null) return;
+                await UiKit.RunSafeAsync(ctrl, async () =>
                 {
                     var savePath = await UiKit.PickSaveFileAsync(ownerWindow, $"dart-network-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.json", ".json", "JSON Report");
                     if (!string.IsNullOrEmpty(savePath))
@@ -149,27 +122,18 @@ public static partial class AppDialogs
                         FileUtils.WriteTextAtomic(savePath, ctrl.Toolbox.RedactForExport(rawJson));
                         ctrl.RaiseToast(savePath, false);
                     }
-                }
-                catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); }
-                finally { exportBtn.IsEnabled = true; }
+                }, exportBtn);
             };
 
-            var bar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { runBtn, exportBtn } };
-            var diagWidth = Math.Clamp(root.Size.Width - 120, 440, 560);
-            var body = new StackPanel { Spacing = 10, Width = diagWidth, Children = { bar, MakeDialogScroll(listPanel, height: 360) } };
+            var body = UiKit.VStack(10, UiKit.HStack(8, runBtn, exportBtn), MakeDialogScroll(listPanel, height: 360));
+            body.Width = Math.Clamp(root.Size.Width - 120, 440, 560);
 
             _ = ExecuteDiagAsync();
             var dlg = UiKit.CreateDialog(root, I18n.T("tools.diag", lang));
             dlg.Resources["ContentDialogMaxWidth"] = 640.0;
             dlg.Content = body;
             dlg.CloseButtonText = isEn ? "Close" : "关闭";
-            dlg.Closed += (_, _) =>
-            {
-                diagClosed = true;
-                StopDiagSpinner();
-                try { diagCts.Cancel(); } catch { }
-            };
-            await ShowDialogSerializedAsync(dlg);
+            await ShowDialogCancellableAsync(dlg, diagCts, onClosed: () => { diagClosed = true; StopDiagSpinner(); });
         });
 
     private static string FormatDiagCheckLabel(string id, bool isEn) => id switch
@@ -209,13 +173,7 @@ public static partial class AppDialogs
                         var owner = r.Listening
                             ? (r.OwnerName != null ? $"{r.OwnerName} (PID {r.OwnerPid})" : (isEn ? "Listening" : "正在监听"))
                             : (isEn ? "Available" : "空闲可用");
-                        var line = new Grid();
-                        line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                        line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                        line.Children.Add(new TextBlock { Text = $":{r.Port} ({r.Role}) — {owner}", Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center });
-                        var badge = UiKit.MakeBadge(r.Status, r.Status);
-                        Grid.SetColumn(badge, 1);
-                        line.Children.Add(badge);
+                        var line = UiKit.Cols("1*,Auto", 0, UiKit.Txt($":{r.Port} ({r.Role}) — {owner}", 14), UiKit.MakeBadge(r.Status, r.Status));
                         list.Children.Add(UiKit.MakePanel(line, new Thickness(12, 8, 12, 8), 8));
                     }
                 }, useScroll: false);
@@ -236,35 +194,24 @@ public static partial class AppDialogs
                 {
                     var res = await ctrl.Toolbox.CompareDnsAsync(host, ct);
                     if (ct.IsCancellationRequested) return;
-                    var assessRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-                    assessRow.Children.Add(new TextBlock { Text = isEn ? "Assessment:" : "污染检测：", FontWeight = FontWeights.SemiBold, Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center });
-                    assessRow.Children.Add(UiKit.MakeBadge(res.AssessmentResult, res.AssessmentStatus));
-                    resultsPanel.Children.Add(assessRow);
+                    resultsPanel.Children.Add(UiKit.HStack(8,
+                        UiKit.Txt(isEn ? "Assessment:" : "污染检测：", 14, semi: true),
+                        UiKit.MakeBadge(res.AssessmentResult, res.AssessmentStatus)));
 
                     foreach (var p in res.Results)
                     {
-                        var cardStack = new StackPanel { Spacing = 4 };
-                        var top = new Grid();
-                        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                        top.Children.Add(new TextBlock { Text = $"{p.Id.ToUpperInvariant()} · {p.Address} ({p.Via})", FontWeight = FontWeights.SemiBold, Foreground = UiKit.PrimaryTextBrush() });
-                        var b = UiKit.MakeBadge($"{p.Status} · {p.DurationMs}ms", p.Status);
-                        Grid.SetColumn(b, 1);
-                        top.Children.Add(b);
-
-                        cardStack.Children.Add(top);
-                        cardStack.Children.Add(new TextBlock
-                        {
-                            Text = p.Answers.Count > 0 ? string.Join(", ", p.Answers) : (p.Error ?? "-"),
-                            FontSize = 12,
-                            Foreground = UiKit.SubtleTextBrush(),
-                            TextWrapping = TextWrapping.Wrap,
-                            IsTextSelectionEnabled = true
-                        });
-                        resultsPanel.Children.Add(UiKit.MakePanel(cardStack, new Thickness(12, 8, 12, 8), 8));
+                        var top = UiKit.Cols("1*,Auto", 0,
+                            UiKit.Txt($"{p.Id.ToUpperInvariant()} · {p.Address} ({p.Via})", 14, semi: true),
+                            UiKit.MakeBadge($"{p.Status} · {p.DurationMs}ms", p.Status));
+                        var answers = UiKit.Txt(p.Answers.Count > 0 ? string.Join(", ", p.Answers) : (p.Error ?? "-"), 12, subtle: true, wrap: true);
+                        answers.IsTextSelectionEnabled = true;
+                        resultsPanel.Children.Add(UiKit.MakePanel(UiKit.VStack(4, top, answers), new Thickness(12, 8, 12, 8), 8));
                     }
                 });
         });
+
+    private static string FormatEndpoint(string ip, string port) =>
+        string.IsNullOrEmpty(ip) ? "-" : (string.IsNullOrEmpty(port) ? ip : $"{ip}:{port}");
 
     // 10. Connection Details Dialog
     public static Task ShowConnectionDetailsDialogAsync(XamlRoot? xamlRoot, ConnectionItem conn, bool isEn) =>
@@ -274,14 +221,8 @@ public static partial class AppDialogs
             var nowUtc = DateTimeOffset.UtcNow;
             var isClosed = conn.ClosedAtUnixMs > 0;
             var host = conn.Metadata.Host;
-            var destEp = string.IsNullOrEmpty(conn.Metadata.DestinationPort)
-                ? conn.Metadata.DestinationIp
-                : $"{conn.Metadata.DestinationIp}:{conn.Metadata.DestinationPort}";
-            var srcEp = string.IsNullOrEmpty(conn.Metadata.SourceIp)
-                ? "-"
-                : (string.IsNullOrEmpty(conn.Metadata.SourcePort)
-                    ? conn.Metadata.SourceIp
-                    : $"{conn.Metadata.SourceIp}:{conn.Metadata.SourcePort}");
+            var destEp = FormatEndpoint(conn.Metadata.DestinationIp, conn.Metadata.DestinationPort);
+            var srcEp = FormatEndpoint(conn.Metadata.SourceIp, conn.Metadata.SourcePort);
             var procName = ConnectionAnalytics.GetProcessName(conn);
             var chainText = conn.Chains.Count > 0
                 ? string.Join(" → ", Enumerable.Reverse(conn.Chains).Select(c => UiKit.CleanStrategyName(c, lang)))
@@ -302,14 +243,11 @@ public static partial class AppDialogs
             var panel = new StackPanel { Spacing = 8, Padding = new Thickness(0, 0, 12, 0) };
             AddKvRow(panel, isEn ? "Status" : "状态", statusDisplay);
             AddKvRow(panel, isEn ? "Network" : "网络协议", netText);
-            if (!string.IsNullOrEmpty(host))
-                AddKvRow(panel, isEn ? "Host / SNI" : "目标域名", host);
-            AddKvRow(panel, isEn ? "Destination" : "目标地址", string.IsNullOrEmpty(destEp) ? "-" : destEp);
+            if (!string.IsNullOrEmpty(host)) AddKvRow(panel, isEn ? "Host / SNI" : "目标域名", host);
+            AddKvRow(panel, isEn ? "Destination" : "目标地址", destEp);
             AddKvRow(panel, isEn ? "Source" : "来源地址", srcEp);
-            if (!string.IsNullOrEmpty(procName))
-                AddKvRow(panel, isEn ? "Process" : "来源进程", procName);
-            if (!string.IsNullOrEmpty(conn.Metadata.ProcessPath))
-                AddKvRow(panel, isEn ? "Process Path" : "进程路径", conn.Metadata.ProcessPath);
+            if (!string.IsNullOrEmpty(procName)) AddKvRow(panel, isEn ? "Process" : "来源进程", procName);
+            if (!string.IsNullOrEmpty(conn.Metadata.ProcessPath)) AddKvRow(panel, isEn ? "Process Path" : "进程路径", conn.Metadata.ProcessPath);
             AddKvRow(panel, isEn ? "Matched Rule" : "命中规则", string.IsNullOrEmpty(conn.Rule) ? "-" : conn.Rule);
             AddKvRow(panel, isEn ? "Outbound Chain" : "出站链路", chainText);
             AddKvRow(panel, isEn ? "Started / Duration" : "建立时间 / 时长", $"{startDisplay} ({durationStr})");

@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Dart.Core.Serialization;
 
 namespace Dart.Core.Models;
 
@@ -34,46 +35,23 @@ public sealed class AppSettings
     public string SmartMode { get; set; } = "balanced";
     public List<string> SmartRegions { get; set; } = [];
 
-    public AppSettings Clone() => new()
+    public AppSettings Clone()
     {
-        MixedPort = MixedPort,
-        ClashApiPort = ClashApiPort,
-        EnableTun = EnableTun,
-        TunStrictRoute = TunStrictRoute,
-        TunStack = AppConstants.NormalizeTunStack(TunStack),
-        TunMtu = AppConstants.NormalizeTunMtu(TunMtu),
-        LogLevel = LogLevel,
-        AutoSetSystemProxy = AutoSetSystemProxy,
-        AutoLaunch = AutoLaunch,
-        SilentStart = SilentStart,
-        Notifications = Notifications,
-        EnableIpv6 = EnableIpv6,
-        BlockQuic = BlockQuic,
-        UseProfileDns = UseProfileDns,
-        EnableDnsOverride = EnableDnsOverride,
-        DnsRemote = DnsRemote,
-        DnsLocal = DnsLocal,
-        DnsStrategy = DnsStrategy,
-        Language = Language,
-        Theme = Theme,
-        ClashMode = ClashMode,
-        CoreType = AppConstants.NormalizeCoreType(CoreType),
-        CoreSource = CoreSource,
-        UseBuiltinRules = UseBuiltinRules,
-        RuleOverrides = new Dictionary<string, string>(RuleOverrides, StringComparer.Ordinal),
-        RuleGroupSelections = new Dictionary<string, string>(RuleGroupSelections, StringComparer.Ordinal),
-        TestUrl = TestUrl,
-        SmartMode = SmartMode,
-        SmartRegions = [.. SmartRegions]
-    };
+        var c = (AppSettings)MemberwiseClone();
+        c.TunStack = AppConstants.NormalizeTunStack(TunStack);
+        c.TunMtu = AppConstants.NormalizeTunMtu(TunMtu);
+        c.CoreType = AppConstants.NormalizeCoreType(CoreType);
+        c.RuleOverrides = new(RuleOverrides, StringComparer.Ordinal);
+        c.RuleGroupSelections = new(RuleGroupSelections, StringComparer.Ordinal);
+        c.SmartRegions = [.. SmartRegions];
+        return c;
+    }
 }
 
 public sealed class ProxyRegistryValue
 {
     public bool Exists { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Value { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Value { get; set; }
 }
 
 public sealed class ProxyRegistrySnapshot
@@ -89,6 +67,7 @@ public sealed class ManagedNodeOverride
     public string Name { get; set; } = "";
     public string Group { get; set; } = AppConstants.SmartGroup;
     public string ProfileId { get; set; } = "";
+    public ManagedNodeOverride Clone() => (ManagedNodeOverride)MemberwiseClone();
 }
 
 public sealed class KernelSmartCapabilityCache
@@ -111,13 +90,10 @@ public sealed class ActiveSessionInfo
 
 public sealed class AppStoreIndex
 {
-    public int SchemaVersion { get; set; } = 0;
+    public int SchemaVersion { get; set; }
     public List<SubscriptionIndexEntry> Subscriptions { get; set; } = [];
     public AppSettings Settings { get; set; } = new();
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleSelectedNodeConverter))]
-    public string? Selected { get; set; }
-
+    [JsonConverter(typeof(FlexibleSelectedNodeConverter))] public string? Selected { get; set; }
     public string? ActiveSub { get; set; }
     public List<CustomRuleSetIndexEntry> CustomRuleSets { get; set; } = [];
     public List<LocalRuleRecord> LocalRules { get; set; } = [];
@@ -126,36 +102,23 @@ public sealed class AppStoreIndex
     public string? OwnedSystemProxyServer { get; set; }
     public ProxyRegistrySnapshot? OwnedSystemProxyRestore { get; set; }
     public List<string>? PendingUwpLoopbackSids { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.ManagedNodeOverrideConverter))]
-    public ManagedNodeOverride? ManagedNodeOverride { get; set; }
+    [JsonConverter(typeof(ManagedNodeOverrideConverter))] public ManagedNodeOverride? ManagedNodeOverride { get; set; }
     public KernelSmartCapabilityCache? KernelSmartCapabilityCache { get; set; }
-
     public long GeoUpdatedAt { get; set; }
     public long GeoAttemptedAt { get; set; }
 
-    [JsonPropertyName("geoUpdatedAt_mihomo")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("geoUpdatedAt_mihomo"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? LegacyGeoUpdatedAtMihomo
     {
         get => null;
-        set
-        {
-            if (GeoUpdatedAt == 0 && value is > 0)
-                GeoUpdatedAt = value.Value;
-        }
+        set { if (GeoUpdatedAt == 0 && value is > 0) GeoUpdatedAt = value.Value; }
     }
 
-    [JsonPropertyName("geoAttemptedAt_mihomo")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("geoAttemptedAt_mihomo"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? LegacyGeoAttemptedAtMihomo
     {
         get => null;
-        set
-        {
-            if (GeoAttemptedAt == 0 && value is > 0)
-                GeoAttemptedAt = value.Value;
-        }
+        set { if (GeoAttemptedAt == 0 && value is > 0) GeoAttemptedAt = value.Value; }
     }
 
     public string? LastSeenAppVersion { get; set; }

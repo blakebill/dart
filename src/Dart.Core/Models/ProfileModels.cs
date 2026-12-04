@@ -1,30 +1,13 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Dart.Core.Serialization;
 
 namespace Dart.Core.Models;
 
-public sealed class RealityOptions
-{
-    public string? PublicKey { get; set; }
-    public string? ShortId { get; set; }
-}
-
-public sealed class WsOptions
-{
-    public string Path { get; set; } = "/";
-    public Dictionary<string, string>? Headers { get; set; }
-}
-
-public sealed class GrpcOptions
-{
-    public string ServiceName { get; set; } = "";
-}
-
-public sealed class H2Options
-{
-    public string Path { get; set; } = "/";
-    public List<string>? Host { get; set; }
-}
+public sealed class RealityOptions { public string? PublicKey { get; set; } public string? ShortId { get; set; } }
+public sealed class WsOptions { public string Path { get; set; } = "/"; public Dictionary<string, string>? Headers { get; set; } }
+public sealed class GrpcOptions { public string ServiceName { get; set; } = ""; }
+public sealed class H2Options { public string Path { get; set; } = "/"; public List<string>? Host { get; set; } }
 
 public sealed class ProxyNode
 {
@@ -32,129 +15,58 @@ public sealed class ProxyNode
     public string Type { get; set; } = "";
     public string Server { get; set; } = "";
     public int Port { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Cipher { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Password { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Uuid { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Cipher { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Password { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Uuid { get; set; }
     public int? AlterId { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Username { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? AuthStr { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Flow { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Network { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Username { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? AuthStr { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Flow { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Network { get; set; }
     public bool? Tls { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Servername { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Servername { get; set; }
     public List<string>? Alpn { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? ClientFingerprint { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? ClientFingerprint { get; set; }
     public bool? SkipCertVerify { get; set; }
     public bool? Udp { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Plugin { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Plugin { get; set; }
     public Dictionary<string, JsonElement>? PluginOpts { get; set; }
     public RealityOptions? Reality { get; set; }
     public WsOptions? WsOpts { get; set; }
     public GrpcOptions? GrpcOpts { get; set; }
     public H2Options? H2Opts { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Obfs { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? ObfsPassword { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Up { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? Down { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? CongestionControl { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? UdpRelayMode { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? IdleCheck { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? IdleTimeout { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Obfs { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? ObfsPassword { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Up { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Down { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? CongestionControl { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? UdpRelayMode { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? IdleCheck { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? IdleTimeout { get; set; }
     public int? MinIdleSession { get; set; }
-
     public string? ProviderName { get; set; }
     public Dictionary<string, JsonElement>? RawProxy { get; set; }
+    [JsonIgnore] public string? CustomNodeId { get; set; }
 
-    [JsonIgnore]
-    public string? CustomNodeId { get; set; }
-
-    [JsonPropertyName("mihomoProxy")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonPropertyName("mihomoProxy"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, JsonElement>? LegacyMihomoProxy
     {
         get => null;
-        set
-        {
-            if (RawProxy == null && value is { Count: > 0 })
-                RawProxy = value;
-        }
+        set { if (RawProxy == null && value is { Count: > 0 }) RawProxy = value; }
     }
 
-    public ProxyNode Clone() => new()
+    public ProxyNode Clone()
     {
-        Name = Name,
-        Type = Type,
-        Server = Server,
-        Port = Port,
-        Cipher = Cipher,
-        Password = Password,
-        Uuid = Uuid,
-        AlterId = AlterId,
-        Username = Username,
-        AuthStr = AuthStr,
-        Flow = Flow,
-        Network = Network,
-        Tls = Tls,
-        Servername = Servername,
-        Alpn = Alpn != null ? [.. Alpn] : null,
-        ClientFingerprint = ClientFingerprint,
-        SkipCertVerify = SkipCertVerify,
-        Udp = Udp,
-        Plugin = Plugin,
-        PluginOpts = PluginOpts != null ? new Dictionary<string, JsonElement>(PluginOpts, StringComparer.Ordinal) : null,
-        Reality = Reality != null ? new RealityOptions { PublicKey = Reality.PublicKey, ShortId = Reality.ShortId } : null,
-        WsOpts = WsOpts != null ? new WsOptions { Path = WsOpts.Path, Headers = WsOpts.Headers != null ? new Dictionary<string, string>(WsOpts.Headers, StringComparer.Ordinal) : null } : null,
-        GrpcOpts = GrpcOpts != null ? new GrpcOptions { ServiceName = GrpcOpts.ServiceName } : null,
-        H2Opts = H2Opts != null ? new H2Options { Path = H2Opts.Path, Host = H2Opts.Host != null ? [.. H2Opts.Host] : null } : null,
-        Obfs = Obfs,
-        ObfsPassword = ObfsPassword,
-        Up = Up,
-        Down = Down,
-        CongestionControl = CongestionControl,
-        UdpRelayMode = UdpRelayMode,
-        IdleCheck = IdleCheck,
-        IdleTimeout = IdleTimeout,
-        MinIdleSession = MinIdleSession,
-        ProviderName = ProviderName,
-        RawProxy = RawProxy != null ? new Dictionary<string, JsonElement>(RawProxy, StringComparer.Ordinal) : null,
-        CustomNodeId = CustomNodeId
-    };
+        var c = (ProxyNode)MemberwiseClone();
+        c.Alpn = Alpn != null ? [.. Alpn] : null;
+        c.PluginOpts = PluginOpts != null ? new(PluginOpts, StringComparer.Ordinal) : null;
+        c.Reality = Reality != null ? new() { PublicKey = Reality.PublicKey, ShortId = Reality.ShortId } : null;
+        c.WsOpts = WsOpts != null ? new() { Path = WsOpts.Path, Headers = WsOpts.Headers != null ? new(WsOpts.Headers, StringComparer.Ordinal) : null } : null;
+        c.GrpcOpts = GrpcOpts != null ? new() { ServiceName = GrpcOpts.ServiceName } : null;
+        c.H2Opts = H2Opts != null ? new() { Path = H2Opts.Path, Host = H2Opts.Host != null ? [.. H2Opts.Host] : null } : null;
+        c.RawProxy = RawProxy != null ? new(RawProxy, StringComparer.Ordinal) : null;
+        return c;
+    }
 }
 
 public sealed class CustomNodeRecord
@@ -166,15 +78,10 @@ public sealed class CustomNodeRecord
 
     public CustomNodeRecord Clone()
     {
-        var clonedNode = Node.Clone();
-        clonedNode.CustomNodeId = Id;
-        return new CustomNodeRecord
-        {
-            Id = Id,
-            Enabled = Enabled,
-            UpdatedAt = UpdatedAt,
-            Node = clonedNode
-        };
+        var c = (CustomNodeRecord)MemberwiseClone();
+        c.Node = Node.Clone();
+        c.Node.CustomNodeId = Id;
+        return c;
     }
 }
 
@@ -187,11 +94,9 @@ public sealed class PolicyGroup
     public string? Default { get; set; }
     public string? Url { get; set; }
     public int? Interval { get; set; }
-    public int? IdleTimeout { get; set; }
     public int? Timeout { get; set; }
     public int? Tolerance { get; set; }
     public bool? Lazy { get; set; }
-    public bool? Interrupt { get; set; }
     public bool? DisableUdp { get; set; }
     public bool? IncludeAll { get; set; }
     public bool? IncludeAllProxies { get; set; }
@@ -200,41 +105,19 @@ public sealed class PolicyGroup
     public string? Filter { get; set; }
     public string? ExcludeFilter { get; set; }
     public string? ExcludeType { get; set; }
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleStringConverter))]
-    public string? ExpectedStatus { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? ExpectedStatus { get; set; }
     public string? EmptyFallback { get; set; }
     public string? Icon { get; set; }
     public int? MaxFailedTimes { get; set; }
     public string? Strategy { get; set; }
 
-    public PolicyGroup Clone() => new()
+    public PolicyGroup Clone()
     {
-        Name = Name,
-        Type = Type,
-        Members = [.. Members],
-        Providers = Providers != null ? [.. Providers] : null,
-        Default = Default,
-        Url = Url,
-        Interval = Interval,
-        IdleTimeout = IdleTimeout,
-        Timeout = Timeout,
-        Tolerance = Tolerance,
-        Lazy = Lazy,
-        Interrupt = Interrupt,
-        DisableUdp = DisableUdp,
-        IncludeAll = IncludeAll,
-        IncludeAllProxies = IncludeAllProxies,
-        IncludeAllProviders = IncludeAllProviders,
-        Hidden = Hidden,
-        Filter = Filter,
-        ExcludeFilter = ExcludeFilter,
-        ExcludeType = ExcludeType,
-        ExpectedStatus = ExpectedStatus,
-        EmptyFallback = EmptyFallback,
-        Icon = Icon,
-        MaxFailedTimes = MaxFailedTimes,
-        Strategy = Strategy
-    };
+        var c = (PolicyGroup)MemberwiseClone();
+        c.Members = [.. Members];
+        c.Providers = Providers != null ? [.. Providers] : null;
+        return c;
+    }
 }
 
 public sealed class RuleProviderDef
@@ -246,44 +129,12 @@ public sealed class RuleProviderDef
     public int? Interval { get; set; }
     public string? Path { get; set; }
     public string? Proxy { get; set; }
-
-    public RuleProviderDef Clone() => new()
-    {
-        Type = Type,
-        Behavior = Behavior,
-        Url = Url,
-        Format = Format,
-        Interval = Interval,
-        Path = Path,
-        Proxy = Proxy
-    };
-}
-
-public sealed class ProfileDnsFallbackFilter
-{
-    public bool? Geoip { get; set; }
-    public string? GeoipCode { get; set; }
-    public List<string> Geosite { get; set; } = [];
-    public List<string> IpCidr { get; set; } = [];
-    public List<string> Domain { get; set; } = [];
-
-    public ProfileDnsFallbackFilter Clone() => new()
-    {
-        Geoip = Geoip,
-        GeoipCode = GeoipCode,
-        Geosite = [.. (Geosite ?? [])],
-        IpCidr = [.. (IpCidr ?? [])],
-        Domain = [.. (Domain ?? [])]
-    };
+    public RuleProviderDef Clone() => (RuleProviderDef)MemberwiseClone();
 }
 
 public sealed class ProfileDnsConfig
 {
     public string? Listen { get; set; }
-    public bool? RespectRules { get; set; }
-    public bool? PreferH3 { get; set; }
-    public bool? DirectNameserverFollowPolicy { get; set; }
-    public string? FakeIpFilterMode { get; set; }
     public List<string> DefaultNameserver { get; set; } = [];
     public List<string> Nameserver { get; set; } = [];
     public List<string> ProxyServerNameserver { get; set; } = [];
@@ -291,44 +142,30 @@ public sealed class ProfileDnsConfig
     public List<string> Fallback { get; set; } = [];
     public Dictionary<string, List<string>> NameserverPolicy { get; set; } = new(StringComparer.Ordinal);
     public List<string> FakeIpFilter { get; set; } = [];
-    public ProfileDnsFallbackFilter? FallbackFilter { get; set; }
 
     [JsonIgnore]
     public bool HasAnyEffectiveEntries =>
-        (Nameserver is { Count: > 0 }) ||
-        (NameserverPolicy is { Count: > 0 }) ||
-        (FakeIpFilter is { Count: > 0 }) ||
-        (DefaultNameserver is { Count: > 0 }) ||
-        (DirectNameserver is { Count: > 0 }) ||
-        (ProxyServerNameserver is { Count: > 0 }) ||
-        (Fallback is { Count: > 0 });
+        Nameserver is { Count: > 0 } || NameserverPolicy is { Count: > 0 } || FakeIpFilter is { Count: > 0 } ||
+        DefaultNameserver is { Count: > 0 } || DirectNameserver is { Count: > 0 } ||
+        ProxyServerNameserver is { Count: > 0 } || Fallback is { Count: > 0 };
 
     public ProfileDnsConfig Clone()
     {
         var policyCopy = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         if (NameserverPolicy != null)
-        {
             foreach (var (k, v) in NameserverPolicy)
-            {
                 if (!string.IsNullOrWhiteSpace(k) && v is { Count: > 0 })
                     policyCopy[k] = [.. v];
-            }
-        }
-        return new ProfileDnsConfig
+        return new()
         {
             Listen = Listen,
-            RespectRules = RespectRules,
-            PreferH3 = PreferH3,
-            DirectNameserverFollowPolicy = DirectNameserverFollowPolicy,
-            FakeIpFilterMode = FakeIpFilterMode,
             DefaultNameserver = [.. (DefaultNameserver ?? [])],
             Nameserver = [.. (Nameserver ?? [])],
             ProxyServerNameserver = [.. (ProxyServerNameserver ?? [])],
             DirectNameserver = [.. (DirectNameserver ?? [])],
             Fallback = [.. (Fallback ?? [])],
             NameserverPolicy = policyCopy,
-            FakeIpFilter = [.. (FakeIpFilter ?? [])],
-            FallbackFilter = FallbackFilter?.Clone()
+            FakeIpFilter = [.. (FakeIpFilter ?? [])]
         };
     }
 }
@@ -339,26 +176,14 @@ public sealed class SubscriptionUserInfo
     public long? Download { get; set; }
     public long? Total { get; set; }
     public long? Expire { get; set; }
-
-    public SubscriptionUserInfo Clone() => new()
-    {
-        Upload = Upload,
-        Download = Download,
-        Total = Total,
-        Expire = Expire
-    };
+    public SubscriptionUserInfo Clone() => (SubscriptionUserInfo)MemberwiseClone();
 }
 
 public sealed class FallbackNodeEntry
 {
     public string Name { get; set; } = "";
     public string? Fingerprint { get; set; }
-
-    public FallbackNodeEntry Clone() => new()
-    {
-        Name = Name,
-        Fingerprint = Fingerprint
-    };
+    public FallbackNodeEntry Clone() => (FallbackNodeEntry)MemberwiseClone();
 }
 
 public class SubscriptionMetadata
@@ -375,12 +200,8 @@ public class SubscriptionMetadata
     public string ConfigHash { get; set; } = "";
     public int NodeCount { get; set; }
     public int ProviderCount { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public List<FallbackNodeEntry>? FallbackNodes { get; set; }
-
-    [JsonIgnore]
-    public bool CanRollback { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public List<FallbackNodeEntry>? FallbackNodes { get; set; }
+    [JsonIgnore] public bool CanRollback { get; set; }
 
     public void CopyMetadataTo(SubscriptionMetadata dst)
     {
@@ -407,60 +228,35 @@ public sealed class SubscriptionIndexEntry : SubscriptionMetadata
 {
     public string? DataFile { get; set; }
     public string? RawFile { get; set; }
-
     // Legacy inline migration fields
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public List<ProxyNode>? Nodes { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public List<PolicyGroup>? PolicyGroups { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonConverter(typeof(Dart.Core.Serialization.StringListLenientConverter))]
-    public List<string>? ClashRules { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public Dictionary<string, RuleProviderDef>? ClashRuleProviders { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public Dictionary<string, Dictionary<string, JsonElement>>? ClashProxyProviders { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public Dictionary<string, List<string>>? ClashHosts { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public ProfileDnsConfig? ClashDns { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? Raw { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public List<ProxyNode>? Nodes { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public List<PolicyGroup>? PolicyGroups { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonConverter(typeof(StringListLenientConverter))] public List<string>? ClashRules { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, RuleProviderDef>? ClashRuleProviders { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, Dictionary<string, JsonElement>>? ClashProxyProviders { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Dictionary<string, List<string>>? ClashHosts { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ProfileDnsConfig? ClashDns { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Raw { get; set; }
 }
 
 public sealed class SubscriptionPayload
 {
     public List<ProxyNode> Nodes { get; set; } = [];
     public List<PolicyGroup> PolicyGroups { get; set; } = [];
-
-    [JsonConverter(typeof(Dart.Core.Serialization.StringListLenientConverter))]
-    public List<string> ClashRules { get; set; } = [];
+    [JsonConverter(typeof(StringListLenientConverter))] public List<string> ClashRules { get; set; } = [];
     public Dictionary<string, RuleProviderDef> ClashRuleProviders { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, Dictionary<string, JsonElement>> ClashProxyProviders { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, List<string>> ClashHosts { get; set; } = new(StringComparer.Ordinal);
     public ProfileDnsConfig? ClashDns { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool DnsChecked { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public string? Raw { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool DnsChecked { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Raw { get; set; }
 }
 
 public sealed class HydratedSubscription : SubscriptionMetadata
 {
     public List<ProxyNode> Nodes { get; set; } = [];
     public List<PolicyGroup> PolicyGroups { get; set; } = [];
-
-    [JsonConverter(typeof(Dart.Core.Serialization.StringListLenientConverter))]
-    public List<string> ClashRules { get; set; } = [];
+    [JsonConverter(typeof(StringListLenientConverter))] public List<string> ClashRules { get; set; } = [];
     public Dictionary<string, RuleProviderDef> ClashRuleProviders { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, Dictionary<string, JsonElement>> ClashProxyProviders { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, List<string>> ClashHosts { get; set; } = new(StringComparer.Ordinal);
@@ -484,27 +280,18 @@ public sealed class HydratedSubscription : SubscriptionMetadata
     {
         var copyProviders = new Dictionary<string, Dictionary<string, JsonElement>>(ClashProxyProviders?.Count ?? 0, StringComparer.Ordinal);
         if (ClashProxyProviders != null)
-        {
             foreach (var (k, v) in ClashProxyProviders)
-                if (!string.IsNullOrWhiteSpace(k) && v != null)
-                    copyProviders[k] = new Dictionary<string, JsonElement>(v, StringComparer.Ordinal);
-        }
+                if (!string.IsNullOrWhiteSpace(k) && v != null) copyProviders[k] = new(v, StringComparer.Ordinal);
 
         var copyRuleProviders = new Dictionary<string, RuleProviderDef>(ClashRuleProviders?.Count ?? 0, StringComparer.Ordinal);
         if (ClashRuleProviders != null)
-        {
             foreach (var (k, v) in ClashRuleProviders)
-                if (!string.IsNullOrWhiteSpace(k) && v != null)
-                    copyRuleProviders[k] = v.Clone();
-        }
+                if (!string.IsNullOrWhiteSpace(k) && v != null) copyRuleProviders[k] = v.Clone();
 
         var copyHosts = new Dictionary<string, List<string>>(ClashHosts?.Count ?? 0, StringComparer.Ordinal);
         if (ClashHosts != null)
-        {
             foreach (var (k, v) in ClashHosts)
-                if (!string.IsNullOrWhiteSpace(k) && v is { Count: > 0 })
-                    copyHosts[k] = [.. v];
-        }
+                if (!string.IsNullOrWhiteSpace(k) && v is { Count: > 0 }) copyHosts[k] = [.. v];
 
         var copy = new HydratedSubscription
         {
@@ -536,35 +323,40 @@ public class CustomRuleSetMetadata
     public int AutoUpdateMinutes { get; set; }
     public long AutoUpdateLastAttemptAt { get; set; }
     public long UpdatedAt { get; set; }
+
+    public void CopyMetadataTo(CustomRuleSetMetadata dst)
+    {
+        dst.Id = Id;
+        dst.Name = Name;
+        dst.Url = Url;
+        dst.Format = Format;
+        dst.Target = Target;
+        dst.Enabled = Enabled;
+        dst.Kind = Kind;
+        dst.Count = Count;
+        dst.Error = Error;
+        dst.AutoUpdateMinutes = AutoUpdateMinutes;
+        dst.AutoUpdateLastAttemptAt = AutoUpdateLastAttemptAt;
+        dst.UpdatedAt = UpdatedAt;
+    }
 }
 
 public sealed class CustomRuleSetIndexEntry : CustomRuleSetMetadata
 {
     public string? PayloadFile { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonConverter(typeof(Dart.Core.Serialization.StringListLenientConverter))]
-    public List<string>? Rules { get; set; }
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonConverter(typeof(Dart.Core.Serialization.StringListLenientConverter))]
-    public List<string>? Rule { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonConverter(typeof(StringListLenientConverter))] public List<string>? Rules { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonConverter(typeof(StringListLenientConverter))] public List<string>? Rule { get; set; }
 }
 
 public sealed class CustomRuleSetPayload
 {
-    [JsonConverter(typeof(Dart.Core.Serialization.StringListLenientConverter))]
-    public List<string> Rules { get; set; } = [];
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    [JsonConverter(typeof(Dart.Core.Serialization.StringListLenientConverter))]
-    public List<string>? Rule { get; set; }
+    [JsonConverter(typeof(StringListLenientConverter))] public List<string> Rules { get; set; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonConverter(typeof(StringListLenientConverter))] public List<string>? Rule { get; set; }
 }
 
 public sealed class HydratedCustomRuleSet : CustomRuleSetMetadata
 {
-    [JsonConverter(typeof(Dart.Core.Serialization.StringListLenientConverter))]
-    public List<string> Rules { get; set; } = [];
+    [JsonConverter(typeof(StringListLenientConverter))] public List<string> Rules { get; set; } = [];
 }
 
 public sealed class LocalRuleRecord
@@ -577,6 +369,14 @@ public sealed class LocalRuleRecord
     public string Target { get; set; } = "proxy";
     public List<string> Rules { get; set; } = [];
     public bool Enabled { get; set; } = true;
+
+    public LocalRuleRecord Clone()
+    {
+        var c = (LocalRuleRecord)MemberwiseClone();
+        c.Values = [.. Values];
+        c.Rules = [.. Rules];
+        return c;
+    }
 }
 
 public sealed class ProfileHistoryEnvelope
@@ -608,10 +408,7 @@ public sealed class BackupData
     public AppSettings Settings { get; set; } = new();
     public List<HydratedSubscription> Subscriptions { get; set; } = [];
     public string? ActiveSub { get; set; }
-
-    [JsonConverter(typeof(Dart.Core.Serialization.FlexibleSelectedNodeConverter))]
-    public string? Selected { get; set; }
-
+    [JsonConverter(typeof(FlexibleSelectedNodeConverter))] public string? Selected { get; set; }
     public List<HydratedCustomRuleSet> CustomRuleSets { get; set; } = [];
     public List<LocalRuleRecord> LocalRules { get; set; } = [];
     public List<CustomNodeRecord> CustomNodes { get; set; } = [];

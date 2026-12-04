@@ -20,14 +20,6 @@
             <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnSearchAcceleratorInvoked" />
             <KeyboardAccelerator Key="F5" Invoked="OnRefreshAcceleratorInvoked" />
             <KeyboardAccelerator Key="R" Modifiers="Control" Invoked="OnRefreshAcceleratorInvoked" />
-            <KeyboardAccelerator Key="Number1" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
-            <KeyboardAccelerator Key="Number2" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
-            <KeyboardAccelerator Key="Number3" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
-            <KeyboardAccelerator Key="Number4" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
-            <KeyboardAccelerator Key="Number5" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
-            <KeyboardAccelerator Key="Number6" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
-            <KeyboardAccelerator Key="Number7" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
-            <KeyboardAccelerator Key="Number8" Modifiers="Control" Invoked="OnNavDigitAcceleratorInvoked" />
         </Grid.KeyboardAccelerators>
 
         <Grid.RowDefinitions>
@@ -246,7 +238,7 @@
                                     AccessKey="S"
                                     AutomationProperties.AcceleratorKey="Ctrl+,">
                     <NavigationViewItem.Icon>
-                        <AnimatedIcon x:Name="NavSettingsAnimatedIcon">
+                        <AnimatedIcon>
                             <AnimatedIcon.Source>
                                 <animatedvisuals:AnimatedSettingsVisualSource />
                             </AnimatedIcon.Source>

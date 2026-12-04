@@ -1,40 +1,35 @@
-using Dart.Core.Localization;
 using Dart.App.Helpers;
 using Dart.Core.Converter;
+using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
-using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Windows.ApplicationModel.DataTransfer;
 
 namespace Dart.App.Dialogs;
 
 public static partial class AppDialogs
 {
-    private static ComboBox CreateRuleTargetCombo(bool isEn, string currentTarget, bool includeEnglishParen)
-    {
-        var combo = new ComboBox { Header = isEn ? "Target" : "目标策略", HorizontalAlignment = HorizontalAlignment.Stretch };
-        combo.Items.Add(new ComboBoxItem { Content = isEn ? "Proxy" : (includeEnglishParen ? "代理 (Proxy)" : "代理"), Tag = "proxy" });
-        combo.Items.Add(new ComboBoxItem { Content = isEn ? (includeEnglishParen ? "Direct (DIRECT)" : "Direct") : (includeEnglishParen ? "直连 (DIRECT)" : "直连"), Tag = "direct" });
-        combo.Items.Add(new ComboBoxItem { Content = isEn ? (includeEnglishParen ? "Reject (REJECT)" : "Reject") : (includeEnglishParen ? "拒绝 (REJECT)" : "拒绝"), Tag = "reject" });
-        combo.SelectedIndex = currentTarget switch { "direct" => 1, "reject" => 2, _ => 0 };
-        return combo;
-    }
+    private static ComboBox CreateRuleTargetCombo(bool isEn, string currentTarget, bool includeEnglishParen) =>
+        MakeTagCombo(
+            isEn ? "Target" : "目标策略",
+            [
+                ("proxy", isEn ? "Proxy" : (includeEnglishParen ? "代理 (Proxy)" : "代理")),
+                ("direct", isEn ? (includeEnglishParen ? "Direct (DIRECT)" : "Direct") : (includeEnglishParen ? "直连 (DIRECT)" : "直连")),
+                ("reject", isEn ? (includeEnglishParen ? "Reject (REJECT)" : "Reject") : (includeEnglishParen ? "拒绝 (REJECT)" : "拒绝"))
+            ],
+            currentTarget);
 
     private static Button MakeSmallIconButton(string glyph, string tooltip, bool isEnabled, Action onClick)
     {
         var btn = new Button
         {
             Content = UiKit.FluentIcon(glyph, 11),
-            Width = 28,
-            Height = 26,
-            Padding = new Thickness(0),
-            CornerRadius = new CornerRadius(4),
-            IsEnabled = isEnabled
+            Width = 28, Height = 26, Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(4), IsEnabled = isEnabled
         };
         ToolTipService.SetToolTip(btn, tooltip);
         btn.Click += (_, _) => onClick();
@@ -47,52 +42,32 @@ public static partial class AppDialogs
         {
             var isEn = ctrl.Store.CurrentLanguage == "en";
 
-            var nameBox = new TextBox
-            {
-                Header = isEn ? "Rule Name" : "规则名称",
-                Text = existing?.Name ?? "",
-                PlaceholderText = isEn ? "e.g. Direct Games / Proxy Apps" : "例如：游戏直连 / 指定应用代理"
-            };
+            var nameBox = MakeBox(isEn ? "Rule Name" : "规则名称", existing?.Name, isEn ? "e.g. Direct Games / Proxy Apps" : "例如：游戏直连 / 指定应用代理");
 
             var modeRadios = new RadioButtons { Header = isEn ? "Editor Mode" : "编辑模式", MaxColumns = 2 };
             modeRadios.Items.Add(new RadioButton { Content = isEn ? "Structured Rule" : "结构化向导", Tag = "structured" });
             modeRadios.Items.Add(new RadioButton { Content = isEn ? "Raw Rule Text" : "原生规则文本", Tag = "text" });
             modeRadios.SelectedIndex = existing?.Mode == "text" ? 1 : 0;
 
-            var typeCombo = new ComboBox { Header = isEn ? "Match Type" : "匹配类型", HorizontalAlignment = HorizontalAlignment.Stretch };
-            (string Key, string Label)[] matchTypes =
-            [
-                ("domain_suffix", "DOMAIN-SUFFIX"),
-                ("domain", "DOMAIN"),
-                ("domain_keyword", "DOMAIN-KEYWORD"),
-                ("ip_cidr", "IP-CIDR"),
-                ("ip_asn", "IP-ASN"),
-                ("process_name", "PROCESS-NAME")
-            ];
-            foreach (var (k, lbl) in matchTypes)
-                typeCombo.Items.Add(new ComboBoxItem { Content = lbl, Tag = k });
-            typeCombo.SelectedIndex = Math.Max(0, Array.FindIndex(matchTypes, m => m.Key == (existing?.MatchType ?? "domain_suffix")));
+            var typeCombo = MakeTagCombo(isEn ? "Match Type" : "匹配类型",
+                [("domain_suffix", "DOMAIN-SUFFIX"), ("domain", "DOMAIN"), ("domain_keyword", "DOMAIN-KEYWORD"),
+                 ("ip_cidr", "IP-CIDR"), ("ip_asn", "IP-ASN"), ("process_name", "PROCESS-NAME")],
+                existing?.MatchType ?? "domain_suffix");
 
             var targetCombo = CreateRuleTargetCombo(isEn, existing?.Target ?? "proxy", includeEnglishParen: true);
 
             var procCombo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch, PlaceholderText = isEn ? "Select running app..." : "选择正在运行的程序..." };
             AutomationProperties.SetName(procCombo, isEn ? "Running application" : "正在运行的应用程序");
 
-            var procReloadLabel = isEn ? "Refresh running processes" : "刷新运行中程序列表";
             var procReloadBtn = new Button { Content = UiKit.FluentIcon("\uE72C", 13), Margin = new Thickness(8, 0, 8, 0) };
-            AutomationProperties.SetName(procReloadBtn, procReloadLabel);
-            ToolTipService.SetToolTip(procReloadBtn, procReloadLabel);
+            UiKit.SetA11y(procReloadBtn, isEn ? "Refresh running processes" : "刷新运行中程序列表");
 
             var procAddBtn = new Button { Content = isEn ? "Add" : "添加" };
-            var valuesBox = new TextBox
-            {
-                Header = isEn ? "Entries (one per line)" : "匹配内容（每行一条）",
-                AcceptsReturn = true,
-                Height = 160,
-                TextWrapping = TextWrapping.Wrap,
-                FontFamily = UiKit.MonoFontFamily,
-                Text = existing != null ? string.Join('\n', existing.Values) : ""
-            };
+            var valuesBox = MakeBox(isEn ? "Entries (one per line)" : "匹配内容（每行一条）", existing != null ? string.Join('\n', existing.Values) : null);
+            valuesBox.AcceptsReturn = true;
+            valuesBox.Height = 160;
+            valuesBox.TextWrapping = TextWrapping.Wrap;
+            valuesBox.FontFamily = UiKit.MonoFontFamily;
 
             var procLoadSeq = 0;
             async Task LoadProcsAsync(bool force)
@@ -109,10 +84,7 @@ public static partial class AppDialogs
                     if (procCombo.Items.Count > 0) procCombo.SelectedIndex = 0;
                 }
                 catch { }
-                finally
-                {
-                    if (seq == procLoadSeq) procReloadBtn.IsEnabled = true;
-                }
+                finally { if (seq == procLoadSeq) procReloadBtn.IsEnabled = true; }
             }
             procReloadBtn.Click += (_, _) => _ = LoadProcsAsync(true);
             procAddBtn.Click += (_, _) =>
@@ -121,34 +93,24 @@ public static partial class AppDialogs
                     valuesBox.Text = string.IsNullOrWhiteSpace(valuesBox.Text) ? exe : $"{valuesBox.Text.TrimEnd()}\n{exe}";
             };
 
-            var procRow = new Grid { Margin = new Thickness(0, 4, 0, 4) };
-            procRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            procRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            procRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            Grid.SetColumn(procCombo, 0);
-            Grid.SetColumn(procReloadBtn, 1);
-            Grid.SetColumn(procAddBtn, 2);
-            procRow.Children.Add(procCombo);
-            procRow.Children.Add(procReloadBtn);
-            procRow.Children.Add(procAddBtn);
+            var procRow = UiKit.Cols("1*,Auto,Auto", 0, procCombo, procReloadBtn, procAddBtn);
+            procRow.Margin = new Thickness(0, 4, 0, 4);
 
-            var structuredPanel = new StackPanel { Spacing = 12, Children = { typeCombo, targetCombo, procRow, valuesBox } };
+            var structuredPanel = UiKit.VStack(12, typeCombo, targetCombo, procRow, valuesBox);
 
-            var textRulesBox = new TextBox
-            {
-                Header = isEn ? "Rule Lines (e.g. DOMAIN-SUFFIX,openai.com,PROXY)" : "分流规则行（如 DOMAIN-SUFFIX,openai.com,PROXY）",
-                AcceptsReturn = true,
-                Height = 232,
-                FontFamily = UiKit.MonoFontFamily,
-                Text = existing != null ? string.Join('\n', existing.Rules) : ""
-            };
+            var textRulesBox = MakeBox(
+                isEn ? "Rule Lines (e.g. DOMAIN-SUFFIX,openai.com,PROXY)" : "分流规则行（如 DOMAIN-SUFFIX,openai.com,PROXY）",
+                existing != null ? string.Join('\n', existing.Rules) : null);
+            textRulesBox.AcceptsReturn = true;
+            textRulesBox.Height = 232;
+            textRulesBox.FontFamily = UiKit.MonoFontFamily;
 
             void SyncPaneVisibility()
             {
                 var isText = (modeRadios.SelectedItem as RadioButton)?.Tag as string == "text";
                 structuredPanel.Visibility = isText ? Visibility.Collapsed : Visibility.Visible;
                 textRulesBox.Visibility = isText ? Visibility.Visible : Visibility.Collapsed;
-                var isProc = !isText && (typeCombo.SelectedItem as ComboBoxItem)?.Tag as string == "process_name";
+                var isProc = !isText && SelectedComboTag(typeCombo) == "process_name";
                 procRow.Visibility = isProc ? Visibility.Visible : Visibility.Collapsed;
                 if (isProc && procCombo.Items.Count == 0) _ = LoadProcsAsync(false);
             }
@@ -157,7 +119,8 @@ public static partial class AppDialogs
             SyncPaneVisibility();
 
             var errBar = MakeErrorBar();
-            var body = new StackPanel { Spacing = 12, MinWidth = 460, Children = { nameBox, modeRadios, structuredPanel, textRulesBox, errBar } };
+            var body = UiKit.VStack(12, nameBox, modeRadios, structuredPanel, textRulesBox, errBar);
+            body.MinWidth = 460;
 
             var dlg = UiKit.CreateDialog(root, existing == null
                 ? (isEn ? "Add Local Rule" : "添加本地规则")
@@ -167,34 +130,23 @@ public static partial class AppDialogs
             dlg.CloseButtonText = isEn ? "Close" : "关闭";
             dlg.DefaultButton = ContentDialogButton.Primary;
 
-            dlg.PrimaryButtonClick += async (_, e) =>
+            BindDeferredClick(dlg, true, async _ =>
             {
-                var deferral = e.GetDeferral();
-                try
+                var rec = new LocalRuleRecord
                 {
-                    var rec = new LocalRuleRecord
-                    {
-                        Id = existing?.Id ?? Guid.NewGuid().ToString(),
-                        Name = nameBox.Text,
-                        Mode = (modeRadios.SelectedItem as RadioButton)?.Tag as string ?? "structured",
-                        MatchType = (typeCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "domain_suffix",
-                        Target = (targetCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "proxy",
-                        Values = valuesBox.Text.Split(['\r', '\n', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList(),
-                        Rules = textRulesBox.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).ToList(),
-                        Enabled = existing?.Enabled ?? true
-                    };
-                    ctrl.Store.SaveLocalRule(rec);
-                    await ctrl.RestartCoreIfRunningAsync();
-                    ctrl.RaiseStateChanged();
-                }
-                catch (OperationSupersededException) { }
-                catch (Exception ex)
-                {
-                    e.Cancel = true;
-                    ShowDialogError(errBar, ex.Message);
-                }
-                finally { deferral.Complete(); }
-            };
+                    Id = existing?.Id ?? Guid.NewGuid().ToString(),
+                    Name = nameBox.Text,
+                    Mode = (modeRadios.SelectedItem as RadioButton)?.Tag as string ?? "structured",
+                    MatchType = SelectedComboTag(typeCombo, "domain_suffix"),
+                    Target = SelectedComboTag(targetCombo, "proxy"),
+                    Values = valuesBox.Text.Split(['\r', '\n', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList(),
+                    Rules = textRulesBox.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).ToList(),
+                    Enabled = existing?.Enabled ?? true
+                };
+                ctrl.Store.SaveLocalRule(rec);
+                await ctrl.RestartCoreIfRunningAsync();
+                ctrl.RaiseStateChanged();
+            }, errBar: errBar);
 
             await ShowDialogSerializedAsync(dlg);
         });
@@ -207,54 +159,37 @@ public static partial class AppDialogs
             var full = ctrl.Store.GetCustomRuleSet(meta.Id);
             if (full == null) return;
 
-            var nameBox = new TextBox { Header = isEn ? "Name" : "名称", Text = full.Name };
-            var urlBox = new TextBox { Header = "URL", Text = full.Url };
+            var nameBox = MakeBox(isEn ? "Name" : "名称", full.Name);
+            var urlBox = MakeBox("URL", full.Url);
             var targetCombo = CreateRuleTargetCombo(isEn, full.Target, includeEnglishParen: false);
-
-            var autoCombo = new ComboBox { Header = isEn ? "Auto-update" : "自动更新间隔", HorizontalAlignment = HorizontalAlignment.Stretch };
-            int[] mins = [0, 60, 360, 720, 1440, 4320, 10080];
-            string[] labels = isEn
-                ? ["Off", "1 h", "6 h", "12 h", "24 h", "3 d", "7 d"]
-                : ["关闭", "1 小时", "6 小时", "12 小时", "24 小时", "3 天", "7 天"];
-            for (var i = 0; i < mins.Length; i++)
-                autoCombo.Items.Add(new ComboBoxItem { Content = labels[i], Tag = mins[i] });
-            autoCombo.SelectedIndex = Math.Max(0, Array.IndexOf(mins, full.AutoUpdateMinutes));
-
+            var autoCombo = MakeTagCombo(isEn ? "Auto-update" : "自动更新间隔",
+                [("0", isEn ? "Off" : "关闭"), ("60", isEn ? "1 h" : "1 小时"), ("360", isEn ? "6 h" : "6 小时"),
+                 ("720", isEn ? "12 h" : "12 小时"), ("1440", isEn ? "24 h" : "24 小时"), ("4320", isEn ? "3 d" : "3 天"), ("10080", isEn ? "7 d" : "7 天")],
+                full.AutoUpdateMinutes.ToString());
             var enabledCheck = new CheckBox { Content = isEn ? "Enabled" : "启用规则集", IsChecked = full.Enabled };
 
             var dlg = UiKit.CreateDialog(root, isEn ? "Edit Remote Rule-Set" : "编辑远程规则集");
-            dlg.Content = new StackPanel { Spacing = 12, MinWidth = 420, Children = { nameBox, urlBox, targetCombo, autoCombo, enabledCheck } };
+            var body = UiKit.VStack(12, nameBox, urlBox, targetCombo, autoCombo, enabledCheck);
+            body.MinWidth = 420;
+            dlg.Content = body;
             dlg.PrimaryButtonText = isEn ? "Save" : "保存";
             dlg.SecondaryButtonText = isEn ? "Refresh Now" : "立即刷新";
             dlg.CloseButtonText = isEn ? "Close" : "关闭";
             dlg.DefaultButton = ContentDialogButton.Primary;
 
-            dlg.PrimaryButtonClick += async (_, e) =>
+            BindDeferredClick(dlg, true, async _ =>
             {
-                var d = e.GetDeferral();
-                try
-                {
-                    full.Name = nameBox.Text.Trim();
-                    full.Url = urlBox.Text.Trim();
-                    full.Target = (targetCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "proxy";
-                    full.AutoUpdateMinutes = (autoCombo.SelectedItem as ComboBoxItem)?.Tag is int m ? m : 0;
-                    full.Enabled = enabledCheck.IsChecked == true;
-                    ctrl.Store.SaveCustomRuleSet(full);
-                    await ctrl.RestartCoreIfRunningAsync();
-                    ctrl.RaiseStateChanged();
-                }
-                catch (OperationSupersededException) { }
-                catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); e.Cancel = true; }
-                finally { d.Complete(); }
-            };
+                full.Name = nameBox.Text.Trim();
+                full.Url = urlBox.Text.Trim();
+                full.Target = SelectedComboTag(targetCombo, "proxy");
+                full.AutoUpdateMinutes = int.TryParse(SelectedComboTag(autoCombo, "0"), out var m) ? m : 0;
+                full.Enabled = enabledCheck.IsChecked == true;
+                ctrl.Store.SaveCustomRuleSet(full);
+                await ctrl.RestartCoreIfRunningAsync();
+                ctrl.RaiseStateChanged();
+            }, toastCtrl: ctrl);
 
-            dlg.SecondaryButtonClick += async (_, e) =>
-            {
-                var d = e.GetDeferral();
-                try { await ctrl.RefreshRemoteRuleSetAsync(full.Id); }
-                catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); e.Cancel = true; }
-                finally { d.Complete(); }
-            };
+            BindDeferredClick(dlg, false, _ => ctrl.RefreshRemoteRuleSetAsync(full.Id), toastCtrl: ctrl);
 
             await ShowDialogSerializedAsync(dlg);
         });
@@ -267,52 +202,35 @@ public static partial class AppDialogs
             var sub = ctrl.Store.GetSubscription(profileId, includeRaw: true);
             if (sub == null) return;
 
-            var editor = new TextBox
-            {
-                Header = isEn ? "Profile Content" : "配置原文",
-                AcceptsReturn = true,
-                Height = 380,
-                TextWrapping = TextWrapping.NoWrap,
-                FontFamily = UiKit.MonoFontFamily,
-                FontSize = 12,
-                Text = sub.Raw ?? ""
-            };
+            var editor = MakeBox(isEn ? "Profile Content" : "配置原文", sub.Raw);
+            editor.AcceptsReturn = true;
+            editor.Height = 380;
+            editor.TextWrapping = TextWrapping.NoWrap;
+            editor.FontFamily = UiKit.MonoFontFamily;
+            editor.FontSize = 12;
             ScrollViewer.SetHorizontalScrollBarVisibility(editor, ScrollBarVisibility.Auto);
             ScrollViewer.SetVerticalScrollBarVisibility(editor, ScrollBarVisibility.Auto);
 
-            var hint = new TextBlock
-            {
-                Text = isEn
-                    ? "Applied immediately upon saving; overwritten on the next remote subscription update."
-                    : "保存后立即应用；下次更新远程订阅时将被覆盖。",
-                FontSize = 12,
-                Foreground = UiKit.SubtleTextBrush(),
-                TextWrapping = TextWrapping.Wrap
-            };
+            var hint = UiKit.Txt(
+                isEn ? "Applied immediately upon saving; overwritten on the next remote subscription update."
+                     : "保存后立即应用；下次更新远程订阅时将被覆盖。",
+                size: 12, subtle: true, wrap: true);
             var err = MakeErrorBar();
 
             var dlg = UiKit.CreateDialog(root, isEn ? $"Edit Content · {sub.Name}" : $"编辑配置内容 · {sub.Name}");
             dlg.Resources["ContentDialogMaxWidth"] = 700.0;
-            dlg.Content = new StackPanel { Spacing = 10, Width = Math.Clamp(root.Size.Width - 120, 440, 620), Children = { hint, editor, err } };
+            var content = UiKit.VStack(10, hint, editor, err);
+            content.Width = Math.Clamp(root.Size.Width - 120, 440, 620);
+            dlg.Content = content;
             dlg.PrimaryButtonText = isEn ? "Save" : "保存";
             dlg.CloseButtonText = isEn ? "Close" : "关闭";
             dlg.DefaultButton = ContentDialogButton.Primary;
 
-            dlg.PrimaryButtonClick += async (_, e) =>
+            BindDeferredClick(dlg, true, async _ =>
             {
-                var d = e.GetDeferral();
-                try
-                {
-                    var updated = await ctrl.SaveRawSubscriptionContentAsync(profileId, editor.Text);
-                    ctrl.RaiseToast(isEn ? $"Saved ({updated.NodeCount} nodes)" : $"已保存，解析出 {updated.NodeCount} 个节点", false);
-                }
-                catch (Exception ex)
-                {
-                    e.Cancel = true;
-                    ShowDialogError(err, ex.Message);
-                }
-                finally { d.Complete(); }
-            };
+                var updated = await ctrl.SaveRawSubscriptionContentAsync(profileId, editor.Text);
+                ctrl.RaiseToast(isEn ? $"Saved ({updated.NodeCount} nodes)" : $"已保存，解析出 {updated.NodeCount} 个节点", false);
+            }, errBar: err);
 
             await ShowDialogSerializedAsync(dlg);
         });
@@ -323,30 +241,21 @@ public static partial class AppDialogs
         {
             var lang = ctrl.Store.CurrentLanguage;
             var isEn = lang == "en";
-            var nameBox = new TextBox { Header = isEn ? "Profile Name" : "配置名称", Text = sub.Name };
-            var urlBox = new TextBox { Header = isEn ? "Subscription URL" : "订阅更新地址", Text = sub.Url };
-            var autoCombo = new ComboBox { Header = isEn ? "Auto-Update Interval" : "自动更新周期", HorizontalAlignment = HorizontalAlignment.Stretch };
-            (int Mins, string Zh, string En)[] intervals =
-                [(0, "关闭", "Off"), (30, "30 分钟", "30 min"), (60, "1 小时", "1 h"), (180, "3 小时", "3 h"), (360, "6 小时", "6 h"), (720, "12 小时", "12 h"), (1440, "24 小时", "24 h")];
-            var selIdx = 0;
-            for (var i = 0; i < intervals.Length; i++)
-            {
-                autoCombo.Items.Add(new ComboBoxItem { Content = isEn ? intervals[i].En : intervals[i].Zh, Tag = intervals[i].Mins });
-                if (intervals[i].Mins == sub.AutoUpdateMinutes) selIdx = i;
-            }
-            autoCombo.SelectedIndex = selIdx;
+            var nameBox = MakeBox(isEn ? "Profile Name" : "配置名称", sub.Name);
+            var urlBox = MakeBox(isEn ? "Subscription URL" : "订阅更新地址", sub.Url);
+            var autoCombo = MakeTagCombo(isEn ? "Auto-Update Interval" : "自动更新周期",
+                [("0", isEn ? "Off" : "关闭"), ("30", isEn ? "30 min" : "30 分钟"), ("60", isEn ? "1 h" : "1 小时"),
+                 ("180", isEn ? "3 h" : "3 小时"), ("360", isEn ? "6 h" : "6 小时"), ("720", isEn ? "12 h" : "12 小时"), ("1440", isEn ? "24 h" : "24 小时")],
+                sub.AutoUpdateMinutes.ToString());
 
-            var viaProxySwitch = new ToggleSwitch
-            {
-                Header = I18n.T("subs.viaProxy", lang),
-                OnContent = isEn ? "On" : "开启",
-                OffContent = isEn ? "Off" : "关闭",
-                IsOn = sub.UpdateViaProxy
-            };
+            var viaProxySwitch = MakeSwitch(I18n.T("subs.viaProxy", lang), sub.UpdateViaProxy);
+            viaProxySwitch.OnContent = isEn ? "On" : "开启";
+            viaProxySwitch.OffContent = isEn ? "Off" : "关闭";
 
             var dlg = UiKit.CreateDialog(root, isEn ? "Edit Subscription" : "编辑配置属性");
-            dlg.Content = UiKit.VStack(12, nameBox, urlBox, autoCombo, viaProxySwitch);
-            ((StackPanel)dlg.Content).MinWidth = 420;
+            var body = UiKit.VStack(12, nameBox, urlBox, autoCombo, viaProxySwitch);
+            body.MinWidth = 420;
+            dlg.Content = body;
             dlg.PrimaryButtonText = isEn ? "Save" : "保存";
             dlg.CloseButtonText = isEn ? "Cancel" : "取消";
             dlg.DefaultButton = ContentDialogButton.Primary;
@@ -356,7 +265,7 @@ public static partial class AppDialogs
             {
                 e.Name = string.IsNullOrWhiteSpace(nameBox.Text) ? e.Name : nameBox.Text.Trim();
                 e.Url = urlBox.Text.Trim();
-                e.AutoUpdateMinutes = (autoCombo.SelectedItem as ComboBoxItem)?.Tag is int m ? m : 0;
+                e.AutoUpdateMinutes = int.TryParse(SelectedComboTag(autoCombo, "0"), out var m) ? m : 0;
                 e.UpdateViaProxy = viaProxySwitch.IsOn;
             });
             ctrl.RaiseStateChanged();
@@ -376,7 +285,6 @@ public static partial class AppDialogs
             }
 
             var activeCoreType = ctrl.Store.CurrentCoreType;
-            var seenCandidateNames = new HashSet<string>(StringComparer.Ordinal);
             var candidates = new List<(ProxyNode Node, string CleanName, string Region)>();
             var candidateByName = new Dictionary<string, (ProxyNode Node, string CleanName, string Region)>(StringComparer.Ordinal);
             foreach (var n in profile.Nodes)
@@ -384,7 +292,7 @@ public static partial class AppDialogs
                 if (n == null || string.IsNullOrWhiteSpace(n.Name)) continue;
                 if (PolicyGroupNormalizer.IsInfoPseudoNodeName(n.Name)) continue;
                 if (!CoreConfigBuilder.IsNodeSupportedByCore(n, activeCoreType, out _)) continue;
-                if (!seenCandidateNames.Add(n.Name)) continue;
+                if (candidateByName.ContainsKey(n.Name)) continue;
                 var entry = (n, UiKit.StripLeadingFlagRunes(n.Name), NodeRegionDetector.DetectRegion(n));
                 candidates.Add(entry);
                 candidateByName[n.Name] = entry;
@@ -398,59 +306,32 @@ public static partial class AppDialogs
                     selectedNodes.Add(entry);
             }
 
-            var rootStack = new StackPanel { Spacing = 10, MinWidth = 460 };
-            rootStack.Children.Add(new TextBlock
-            {
-                Text = isEn
-                    ? "Ordered by priority: automatically fails over down the list when the primary node becomes unavailable. Leave empty to use all available nodes."
-                    : "按优先级排序：主力节点不可用时自动按顺序切至备用节点；留空则恢复默认（使用全部可用节点）。",
-                FontSize = 12,
-                Foreground = UiKit.SubtleTextBrush(),
-                TextWrapping = TextWrapping.Wrap
-            });
-
-            var selectedHeaderRow = new Grid { ColumnSpacing = 8 };
-            selectedHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            selectedHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var selectedHeaderText = new TextBlock { FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = UiKit.PrimaryTextBrush(), VerticalAlignment = VerticalAlignment.Center };
-            var selectedHintText = new TextBlock { FontSize = 11.5, Foreground = UiKit.SubtleTextBrush(), VerticalAlignment = VerticalAlignment.Center };
-            Grid.SetColumn(selectedHeaderText, 0);
-            Grid.SetColumn(selectedHintText, 1);
-            selectedHeaderRow.Children.Add(selectedHeaderText);
-            selectedHeaderRow.Children.Add(selectedHintText);
-            rootStack.Children.Add(selectedHeaderRow);
-
+            var selectedHeaderText = UiKit.Txt(size: 13, semi: true);
+            var selectedHintText = UiKit.Txt(size: 11.5, subtle: true);
             var selectedStack = new StackPanel { Spacing = 4 };
-            rootStack.Children.Add(UiKit.MakePanel(MakeDialogScroll(selectedStack, maxHeight: 190), new Thickness(6)));
 
-            var availHeaderRow = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 2, 0, 0) };
-            availHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            availHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            var availTitle = new TextBlock
-            {
-                Text = isEn ? "Add Nodes" : "添加主备节点",
-                FontSize = 13,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = UiKit.PrimaryTextBrush(),
-                VerticalAlignment = VerticalAlignment.Center
-            };
             var searchBox = new TextBox
             {
                 PlaceholderText = isEn ? "Filter by node name or region..." : "搜索节点名称或地区...",
-                Height = 32,
-                MinHeight = 32
+                Height = 32, MinHeight = 32
             };
-            Grid.SetColumn(availTitle, 0);
-            Grid.SetColumn(searchBox, 1);
-            availHeaderRow.Children.Add(availTitle);
-            availHeaderRow.Children.Add(searchBox);
-            rootStack.Children.Add(availHeaderRow);
+            var availHeaderRow = UiKit.Cols("Auto,1*", 8, UiKit.Txt(isEn ? "Add Nodes" : "添加主备节点", 13, semi: true), searchBox);
+            availHeaderRow.Margin = new Thickness(0, 2, 0, 0);
 
             var availStack = new StackPanel { Spacing = 4 };
-            rootStack.Children.Add(UiKit.MakePanel(MakeDialogScroll(availStack, maxHeight: 200), new Thickness(6)));
-
             var errBar = MakeErrorBar();
-            rootStack.Children.Add(errBar);
+
+            var rootStack = UiKit.VStack(10,
+                UiKit.Txt(
+                    isEn ? "Ordered by priority: automatically fails over down the list when the primary node becomes unavailable. Leave empty to use all available nodes."
+                         : "按优先级排序：主力节点不可用时自动按顺序切至备用节点；留空则恢复默认（使用全部可用节点）。",
+                    size: 12, subtle: true, wrap: true),
+                UiKit.Cols("1*,Auto", 8, selectedHeaderText, selectedHintText),
+                UiKit.MakePanel(MakeDialogScroll(selectedStack, maxHeight: 190), new Thickness(6)),
+                availHeaderRow,
+                UiKit.MakePanel(MakeDialogScroll(availStack, maxHeight: 200), new Thickness(6)),
+                errBar);
+            rootStack.MinWidth = 460;
 
             var dlg = UiKit.CreateDialog(root, isEn ? "Configure Fallback Priority" : "配置 Fallback 主备顺序");
             dlg.Resources["ContentDialogMaxWidth"] = 560.0;
@@ -460,8 +341,7 @@ public static partial class AppDialogs
             dlg.CloseButtonText = isEn ? "Cancel" : "取消";
             dlg.DefaultButton = ContentDialogButton.Primary;
 
-            var selectedSet = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var s in selectedNodes) selectedSet.Add(s.Node.Name);
+            var selectedSet = new HashSet<string>(selectedNodes.Select(static s => s.Node.Name), StringComparer.Ordinal);
 
             void RenderAvailable()
             {
@@ -481,15 +361,13 @@ public static partial class AppDialogs
                 availStack.Children.Clear();
                 if (filtered.Count == 0)
                 {
-                    availStack.Children.Add(new TextBlock
-                    {
-                        Text = selectedSet.Count == candidates.Count && candidates.Count > 0
+                    var empty = UiKit.Txt(
+                        selectedSet.Count == candidates.Count && candidates.Count > 0
                             ? (isEn ? "All available nodes have been added." : "全部可用节点均已添加。")
                             : (isEn ? "No matching nodes." : "没有匹配的节点。"),
-                        FontSize = 12,
-                        Foreground = UiKit.SubtleTextBrush(),
-                        Margin = new Thickness(6, 10, 6, 10)
-                    });
+                        size: 12, subtle: true);
+                    empty.Margin = new Thickness(6, 10, 6, 10);
+                    availStack.Children.Add(empty);
                     return;
                 }
 
@@ -498,33 +376,13 @@ public static partial class AppDialogs
                 for (var i = 0; i < limit; i++)
                 {
                     var cand = filtered[i];
-                    var row = new Grid { ColumnSpacing = 6 };
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                    var regBadge = UiKit.MakeBadge(cand.Region == "ZZ" ? "NET" : cand.Region, "neutral");
-                    var nameTxt = new TextBlock
-                    {
-                        Text = cand.CleanName,
-                        FontSize = 12.5,
-                        Foreground = UiKit.PrimaryTextBrush(),
-                        TextTrimming = TextTrimming.CharacterEllipsis,
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
-                    var protoBadge = UiKit.MakeBadge(cand.Node.Type.ToUpperInvariant(), "indigo");
                     var addIcon = UiKit.FluentIcon("\uE710", 12);
                     addIcon.Foreground = UiKit.BrushOf(UiKit.AccessibleAccentColor());
-
-                    Grid.SetColumn(regBadge, 0);
-                    Grid.SetColumn(nameTxt, 1);
-                    Grid.SetColumn(protoBadge, 2);
-                    Grid.SetColumn(addIcon, 3);
-                    row.Children.Add(regBadge);
-                    row.Children.Add(nameTxt);
-                    row.Children.Add(protoBadge);
-                    row.Children.Add(addIcon);
+                    var row = UiKit.Cols("Auto,1*,Auto,Auto", 6,
+                        UiKit.MakeBadge(cand.Region == "ZZ" ? "NET" : cand.Region, "neutral"),
+                        UiKit.Txt(cand.CleanName, 12.5, ellipsis: true),
+                        UiKit.MakeBadge(cand.Node.Type.ToUpperInvariant(), "indigo"),
+                        addIcon);
 
                     var addBtn = new Button
                     {
@@ -550,15 +408,12 @@ public static partial class AppDialogs
 
                 if (filtered.Count > MaxVisibleCandidates)
                 {
-                    availStack.Children.Add(new TextBlock
-                    {
-                        Text = isEn
-                            ? $"Showing first {MaxVisibleCandidates} of {filtered.Count} nodes. Refine your search to see more."
-                            : $"仅展示前 {MaxVisibleCandidates} / {filtered.Count} 个节点，请输入关键词缩小范围。",
-                        FontSize = 11.5,
-                        Foreground = UiKit.SubtleTextBrush(),
-                        Margin = new Thickness(6, 4, 6, 4)
-                    });
+                    var more = UiKit.Txt(
+                        isEn ? $"Showing first {MaxVisibleCandidates} of {filtered.Count} nodes. Refine your search to see more."
+                             : $"仅展示前 {MaxVisibleCandidates} / {filtered.Count} 个节点，请输入关键词缩小范围。",
+                        size: 11.5, subtle: true);
+                    more.Margin = new Thickness(6, 4, 6, 4);
+                    availStack.Children.Add(more);
                 }
             }
 
@@ -573,16 +428,12 @@ public static partial class AppDialogs
                 selectedStack.Children.Clear();
                 if (selectedNodes.Count == 0)
                 {
-                    selectedStack.Children.Add(new TextBlock
-                    {
-                        Text = isEn
-                            ? "Default mode: all available nodes in subscription order. Click any node below to customize."
-                            : "当前为默认模式（按订阅顺序包含全部可用节点），点击下方节点即可开始定制主备顺序。",
-                        FontSize = 12,
-                        Foreground = UiKit.SubtleTextBrush(),
-                        TextWrapping = TextWrapping.Wrap,
-                        Margin = new Thickness(6, 10, 6, 10)
-                    });
+                    var empty = UiKit.Txt(
+                        isEn ? "Default mode: all available nodes in subscription order. Click any node below to customize."
+                             : "当前为默认模式（按订阅顺序包含全部可用节点），点击下方节点即可开始定制主备顺序。",
+                        size: 12, subtle: true, wrap: true);
+                    empty.Margin = new Thickness(6, 10, 6, 10);
+                    selectedStack.Children.Add(empty);
                     return;
                 }
 
@@ -590,25 +441,7 @@ public static partial class AppDialogs
                 {
                     var idx = i;
                     var item = selectedNodes[i];
-                    var row = new Grid { ColumnSpacing = 6, Padding = new Thickness(8, 5, 6, 5) };
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                    var roleBadge = UiKit.MakeBadge(
-                        idx == 0 ? (isEn ? "Primary #1" : "主力 #1") : (isEn ? $"Backup #{idx + 1}" : $"备用 #{idx + 1}"),
-                        idx == 0 ? "pass" : "neutral");
-                    var regBadge = UiKit.MakeBadge(item.Region == "ZZ" ? "NET" : item.Region, "neutral");
-                    var nameTxt = new TextBlock
-                    {
-                        Text = item.CleanName,
-                        FontSize = 12.5,
-                        FontWeight = idx == 0 ? FontWeights.SemiBold : FontWeights.Normal,
-                        Foreground = UiKit.PrimaryTextBrush(),
-                        TextTrimming = TextTrimming.CharacterEllipsis,
-                        VerticalAlignment = VerticalAlignment.Center
-                    };
+                    var nameTxt = UiKit.Txt(item.CleanName, 12.5, semi: idx == 0, ellipsis: true);
                     ToolTipService.SetToolTip(nameTxt, item.CleanName);
 
                     var upBtn = MakeSmallIconButton("\uE74A", isEn ? "Move up" : "上移", idx > 0, () =>
@@ -632,15 +465,14 @@ public static partial class AppDialogs
                         RenderAvailable();
                     });
 
-                    var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center, Children = { upBtn, downBtn, delBtn } };
-                    Grid.SetColumn(roleBadge, 0);
-                    Grid.SetColumn(regBadge, 1);
-                    Grid.SetColumn(nameTxt, 2);
-                    Grid.SetColumn(actions, 3);
-                    row.Children.Add(roleBadge);
-                    row.Children.Add(regBadge);
-                    row.Children.Add(nameTxt);
-                    row.Children.Add(actions);
+                    var row = UiKit.Cols("Auto,Auto,1*,Auto", 6,
+                        UiKit.MakeBadge(
+                            idx == 0 ? (isEn ? "Primary #1" : "主力 #1") : (isEn ? $"Backup #{idx + 1}" : $"备用 #{idx + 1}"),
+                            idx == 0 ? "pass" : "neutral"),
+                        UiKit.MakeBadge(item.Region == "ZZ" ? "NET" : item.Region, "neutral"),
+                        nameTxt,
+                        UiKit.HStack(4, upBtn, downBtn, delBtn));
+                    row.Padding = new Thickness(8, 5, 6, 5);
 
                     selectedStack.Children.Add(new Border
                     {
@@ -658,57 +490,34 @@ public static partial class AppDialogs
             RenderAvailable();
 
             var saved = false;
-            dlg.PrimaryButtonClick += async (_, e) =>
+            BindDeferredClick(dlg, true, async _ =>
             {
-                var d = e.GetDeferral();
-                try
-                {
-                    var entries = selectedNodes
-                        .Select(n => new FallbackNodeEntry { Name = n.Node.Name, Fingerprint = Fingerprints.NodeFingerprint(n.Node) })
-                        .ToList();
-                    var appliedLive = await ctrl.SetActiveProfileFallbackNodesAsync(entries);
-                    saved = true;
-                    ctrl.RaiseToast(entries.Count == 0
-                        ? (isEn ? "Reset Fallback to default (all available nodes)." : "已恢复 Fallback 默认策略（全部可用节点）。")
-                        : (appliedLive
-                            ? (isEn ? $"Saved {entries.Count} Fallback node(s) and applied." : $"已保存 Fallback 主备顺序（{entries.Count} 个节点）并立即生效。")
-                            : (isEn ? $"Saved {entries.Count} Fallback node(s); applies when Fallback is active." : $"已保存 Fallback 主备顺序（{entries.Count} 个节点），切换至 Fallback 时生效。")),
-                        false);
-                }
-                catch (Exception ex)
-                {
-                    e.Cancel = true;
-                    ShowDialogError(errBar, ex.Message);
-                }
-                finally { d.Complete(); }
-            };
+                var entries = selectedNodes
+                    .Select(n => new FallbackNodeEntry { Name = n.Node.Name, Fingerprint = Fingerprints.NodeFingerprint(n.Node) })
+                    .ToList();
+                var appliedLive = await ctrl.SetActiveProfileFallbackNodesAsync(entries);
+                saved = true;
+                ctrl.RaiseToast(entries.Count == 0
+                    ? (isEn ? "Reset Fallback to default (all available nodes)." : "已恢复 Fallback 默认策略（全部可用节点）。")
+                    : (appliedLive
+                        ? (isEn ? $"Saved {entries.Count} Fallback node(s) and applied." : $"已保存 Fallback 主备顺序（{entries.Count} 个节点）并立即生效。")
+                        : (isEn ? $"Saved {entries.Count} Fallback node(s); applies when Fallback is active." : $"已保存 Fallback 主备顺序（{entries.Count} 个节点），切换至 Fallback 时生效。")),
+                    false);
+            }, errBar: errBar);
 
-            dlg.SecondaryButtonClick += async (_, e) =>
+            BindDeferredClick(dlg, false, async _ =>
             {
-                var d = e.GetDeferral();
-                try
-                {
-                    await ctrl.SetActiveProfileFallbackNodesAsync(null);
-                    saved = true;
-                    ctrl.RaiseToast(isEn ? "Reset Fallback to default (all available nodes)." : "已恢复 Fallback 默认策略（全部可用节点）。", false);
-                }
-                catch (Exception ex)
-                {
-                    e.Cancel = true;
-                    ShowDialogError(errBar, ex.Message);
-                }
-                finally { d.Complete(); }
-            };
+                await ctrl.SetActiveProfileFallbackNodesAsync(null);
+                saved = true;
+                ctrl.RaiseToast(isEn ? "Reset Fallback to default (all available nodes)." : "已恢复 Fallback 默认策略（全部可用节点）。", false);
+            }, errBar: errBar);
 
             await ShowDialogSerializedAsync(dlg);
             return saved;
         });
 
     // 5. Add / Edit Standalone Custom Node Dialog (Manual Form + Batch Link/Proxy Import)
-    public static Task<bool> ShowCustomNodeDialogAsync(
-        XamlRoot? xamlRoot,
-        DartController ctrl,
-        CustomNodeRecord? existing = null) =>
+    public static Task<bool> ShowCustomNodeDialogAsync(XamlRoot? xamlRoot, DartController ctrl, CustomNodeRecord? existing = null) =>
         RunDialogAsync(xamlRoot, false, async root =>
         {
             var isEn = string.Equals(ctrl.Store.CurrentLanguage, "en", StringComparison.OrdinalIgnoreCase);
@@ -716,13 +525,13 @@ public static partial class AppDialogs
             var saved = false;
             var activeCore = AppConstants.NormalizeCoreType(ctrl.Store.CurrentCoreType);
 
-            (string Key, string Label)[] protoOptions =
+            (string Tag, string Label)[] protoOptions =
             [
                 ("socks5", "SOCKS5"), ("http", "HTTP / HTTPS"), ("ss", "Shadowsocks (SS)"),
                 ("vless", "VLESS"), ("vmess", "VMess"), ("trojan", "Trojan"),
                 ("hysteria2", "Hysteria2"), ("anytls", "AnyTLS"), ("tuic", "TUIC v5")
             ];
-            (string Key, string Label)[] ssCiphers =
+            (string Tag, string Label)[] ssCiphers =
             [
                 ("2022-blake3-aes-128-gcm", "2022-blake3-aes-128-gcm"),
                 ("2022-blake3-aes-256-gcm", "2022-blake3-aes-256-gcm"),
@@ -731,85 +540,45 @@ public static partial class AppDialogs
                 ("aes-128-gcm", "aes-128-gcm"),
                 ("chacha20-ietf-poly1305", "chacha20-ietf-poly1305")
             ];
-            (string Key, string Label)[] netOptions = [("tcp", "TCP"), ("ws", "WebSocket (ws)"), ("grpc", "gRPC")];
+            (string Tag, string Label)[] netOptions = [("tcp", "TCP"), ("ws", "WebSocket (ws)"), ("grpc", "gRPC")];
 
-            static TextBox Box(string hdr, string val = "", string ph = "") => new() { Header = hdr, Text = val, PlaceholderText = ph };
             static string? TrimOrNull(TextBox b) => string.IsNullOrWhiteSpace(b.Text) ? null : b.Text.Trim();
             static void SetVis(UIElement el, bool vis) => el.Visibility = vis ? Visibility.Visible : Visibility.Collapsed;
-            static string SelectedTag(ComboBox cb, string fallback) => (cb.SelectedItem as ComboBoxItem)?.Tag as string ?? fallback;
-            ToggleSwitch MakeSwitch(string hdr, bool isOn, string onZh = "开启", string offZh = "关闭", string onEn = "On", string offEn = "Off") =>
-                new() { Header = hdr, IsOn = isOn, MinWidth = 0, OnContent = isEn ? onEn : onZh, OffContent = isEn ? offEn : offZh };
-            static ComboBox MakeCombo(string hdr, (string Key, string Label)[] opts, string initKey, bool allowCustom = false)
+            ToggleSwitch MakeLabeledSwitch(string hdr, bool isOn, string onZh = "开启", string offZh = "关闭", string onEn = "On", string offEn = "Off")
             {
-                var cb = new ComboBox { Header = hdr, HorizontalAlignment = HorizontalAlignment.Stretch };
-                var sel = -1;
-                for (var i = 0; i < opts.Length; i++)
-                {
-                    cb.Items.Add(new ComboBoxItem { Content = opts[i].Label, Tag = opts[i].Key });
-                    if (sel < 0 && string.Equals(opts[i].Key, initKey, StringComparison.OrdinalIgnoreCase)) sel = i;
-                }
-                if (sel < 0 && allowCustom && !string.IsNullOrWhiteSpace(initKey))
-                {
-                    cb.Items.Add(new ComboBoxItem { Content = initKey, Tag = initKey });
-                    sel = cb.Items.Count - 1;
-                }
-                cb.SelectedIndex = Math.Max(0, sel);
-                return cb;
-            }
-            static void SelectComboTag(ComboBox cb, string key, bool allowCustom = false, bool fallbackFirst = false)
-            {
-                for (var i = 0; i < cb.Items.Count; i++)
-                {
-                    if (cb.Items[i] is ComboBoxItem ci && string.Equals(ci.Tag as string, key, StringComparison.OrdinalIgnoreCase))
-                    {
-                        cb.SelectedIndex = i;
-                        return;
-                    }
-                }
-                if (allowCustom && !string.IsNullOrWhiteSpace(key))
-                {
-                    cb.Items.Add(new ComboBoxItem { Content = key, Tag = key });
-                    cb.SelectedIndex = cb.Items.Count - 1;
-                }
-                else if (fallbackFirst && cb.Items.Count > 0) cb.SelectedIndex = 0;
-            }
-            static async Task<string?> ReadClipAsync()
-            {
-                try
-                {
-                    var pkg = Clipboard.GetContent();
-                    return pkg.Contains(StandardDataFormats.Text) && (await pkg.GetTextAsync()) is { Length: > 0 } t ? t : null;
-                }
-                catch { return null; }
+                var sw = MakeSwitch(hdr, isOn);
+                sw.OnContent = isEn ? onEn : onZh;
+                sw.OffContent = isEn ? offEn : offZh;
+                return sw;
             }
 
             var en = existing?.Node;
             var initNet = string.IsNullOrWhiteSpace(en?.Network) ? "tcp" : en!.Network!.ToLowerInvariant();
-            var nameBox = Box(isEn ? "Node Name" : "节点名称", en?.Name ?? "");
-            var protoCombo = MakeCombo(isEn ? "Protocol" : "代理协议", protoOptions, en != null ? CoreConfigBuilder.NormalizeProxyType(en) : "socks5");
-            var serverBox = Box(isEn ? "Server Address" : "服务器地址（IP 或域名）", en?.Server ?? "", "1.2.3.4 / node.example.com");
-            var portBox = Box(isEn ? "Port" : "端口", en is { Port: > 0 } ? en.Port.ToString() : "1080", "1080");
+            var nameBox = MakeBox(isEn ? "Node Name" : "节点名称", en?.Name);
+            var protoCombo = MakeTagCombo(isEn ? "Protocol" : "代理协议", protoOptions, en != null ? CoreConfigBuilder.NormalizeProxyType(en) : "socks5");
+            var serverBox = MakeBox(isEn ? "Server Address" : "服务器地址（IP 或域名）", en?.Server, "1.2.3.4 / node.example.com");
+            var portBox = MakeBox(isEn ? "Port" : "端口", en is { Port: > 0 } ? en.Port.ToString() : "1080", "1080");
             var hostPortGrid = UiKit.Cols("3*,1.2*", 8, serverBox, portBox);
 
-            var userBox = Box(isEn ? "Username (optional)" : "用户名（可选）", en?.Username ?? "");
-            var passBox = Box(isEn ? "Password" : "密码", en?.Password ?? "");
-            var uuidBox = Box("UUID", en?.Uuid ?? "", "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
-            var cipherCombo = MakeCombo(isEn ? "Encryption Cipher" : "加密方式", ssCiphers, string.IsNullOrWhiteSpace(en?.Cipher) ? "aes-256-gcm" : en!.Cipher!, allowCustom: true);
-            var obfsPassBox = Box(isEn ? "Salamander Obfs Password (optional)" : "Salamander 混淆密码（可选）", en?.ObfsPassword ?? "");
+            var userBox = MakeBox(isEn ? "Username (optional)" : "用户名（可选）", en?.Username);
+            var passBox = MakeBox(isEn ? "Password" : "密码", en?.Password);
+            var uuidBox = MakeBox("UUID", en?.Uuid, "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
+            var cipherCombo = MakeTagCombo(isEn ? "Encryption Cipher" : "加密方式", ssCiphers, string.IsNullOrWhiteSpace(en?.Cipher) ? "aes-256-gcm" : en!.Cipher!, editable: true);
+            var obfsPassBox = MakeBox(isEn ? "Salamander Obfs Password (optional)" : "Salamander 混淆密码（可选）", en?.ObfsPassword);
 
-            var netCombo = MakeCombo(isEn ? "Transport" : "传输协议", netOptions, initNet);
-            var pathBox = Box(isEn ? "WS Path / gRPC ServiceName" : "WS 路径 / gRPC 服务名", initNet == "grpc" ? (en?.GrpcOpts?.ServiceName ?? "") : (en?.WsOpts?.Path ?? ""), "/ws");
+            var netCombo = MakeTagCombo(isEn ? "Transport" : "传输协议", netOptions, initNet);
+            var pathBox = MakeBox(isEn ? "WS Path / gRPC ServiceName" : "WS 路径 / gRPC 服务名", initNet == "grpc" ? en?.GrpcOpts?.ServiceName : en?.WsOpts?.Path, "/ws");
             var transportGrid = UiKit.Cols("1*,1.4*", 8, netCombo, pathBox);
 
-            var flowBox = Box(isEn ? "Flow (optional)" : "流控 Flow（可选）", en?.Flow ?? "", "xtls-rprx-vision");
-            var realityPkBox = Box("REALITY Public Key (optional)", en?.Reality?.PublicKey ?? "");
-            var realitySidBox = Box("REALITY Short ID (optional)", en?.Reality?.ShortId ?? "");
+            var flowBox = MakeBox(isEn ? "Flow (optional)" : "流控 Flow（可选）", en?.Flow, "xtls-rprx-vision");
+            var realityPkBox = MakeBox("REALITY Public Key (optional)", en?.Reality?.PublicKey);
+            var realitySidBox = MakeBox("REALITY Short ID (optional)", en?.Reality?.ShortId);
             var realityGrid = UiKit.Cols("1.6*,1*", 8, realityPkBox, realitySidBox);
 
-            var tlsSwitch = MakeSwitch(isEn ? "Enable TLS / HTTPS" : "启用 TLS / HTTPS", en?.Tls == true);
-            var sniBox = Box(isEn ? "SNI / ServerName (optional)" : "SNI 伪装域名（可选）", en?.Servername ?? "");
-            var skipCertSwitch = MakeSwitch(isEn ? "Skip Cert Verify" : "跳过证书验证", en?.SkipCertVerify == true, "跳过", "严格", "Yes", "No");
-            var udpSwitch = MakeSwitch(isEn ? "UDP Relay" : "允许 UDP 转发", en?.Udp ?? true);
+            var tlsSwitch = MakeLabeledSwitch(isEn ? "Enable TLS / HTTPS" : "启用 TLS / HTTPS", en?.Tls == true);
+            var sniBox = MakeBox(isEn ? "SNI / ServerName (optional)" : "SNI 伪装域名（可选）", en?.Servername);
+            var skipCertSwitch = MakeLabeledSwitch(isEn ? "Skip Cert Verify" : "跳过证书验证", en?.SkipCertVerify == true, "跳过", "严格", "Yes", "No");
+            var udpSwitch = MakeLabeledSwitch(isEn ? "UDP Relay" : "允许 UDP 转发", en?.Udp ?? true);
             var switchesRow = UiKit.HStack(16, tlsSwitch, skipCertSwitch, udpSwitch);
 
             var compatHint = new TextBlock
@@ -822,7 +591,7 @@ public static partial class AppDialogs
 
             void UpdateFormVisibility()
             {
-                var p = SelectedTag(protoCombo, "socks5");
+                var p = SelectedComboTag(protoCombo, "socks5");
                 var isSocksHttp = p is "socks5" or "http";
                 var isVless = p == "vless";
                 var hasTransport = p is "vless" or "vmess" or "trojan";
@@ -836,7 +605,7 @@ public static partial class AppDialogs
                 SetVis(cipherCombo, p == "ss");
                 SetVis(obfsPassBox, p == "hysteria2");
                 SetVis(transportGrid, hasTransport);
-                var net = SelectedTag(netCombo, "tcp");
+                var net = SelectedComboTag(netCombo, "tcp");
                 SetVis(pathBox, hasTransport && net != "tcp");
                 pathBox.Header = net == "grpc" ? (isEn ? "gRPC Service Name" : "gRPC 服务名") : (isEn ? "WebSocket Path" : "WebSocket 路径");
                 SetVis(flowBox, isVless);
@@ -862,10 +631,10 @@ public static partial class AppDialogs
                 userBox.Text = n.Username ?? "";
                 passBox.Text = n.Password ?? "";
                 uuidBox.Text = n.Uuid ?? "";
-                if (!string.IsNullOrWhiteSpace(n.Cipher)) SelectComboTag(cipherCombo, n.Cipher, allowCustom: true);
+                if (!string.IsNullOrWhiteSpace(n.Cipher)) SelectComboTag(cipherCombo, n.Cipher);
                 obfsPassBox.Text = n.ObfsPassword ?? "";
                 var net = string.IsNullOrWhiteSpace(n.Network) ? "tcp" : n.Network.ToLowerInvariant();
-                SelectComboTag(netCombo, net, fallbackFirst: true);
+                SelectComboTag(netCombo, net is "ws" or "grpc" ? net : "tcp");
                 pathBox.Text = net == "grpc" ? (n.GrpcOpts?.ServiceName ?? "") : (n.WsOpts?.Path ?? "");
                 flowBox.Text = n.Flow ?? "";
                 realityPkBox.Text = n.Reality?.PublicKey ?? "";
@@ -904,7 +673,7 @@ public static partial class AppDialogs
             void ClearErr() { errBar.IsOpen = false; errBar.Visibility = Visibility.Collapsed; }
             fillClipBtn.Click += async (_, _) =>
             {
-                if (await ReadClipAsync() is not { } clip) return;
+                if (await UiKit.ReadClipboardTextAsync() is not { Length: > 0 } clip) return;
                 var parsed = ShareLinkParser.ParseCustomNodeBatchInput(clip, "socks5");
                 if (parsed.Count > 0)
                 {
@@ -926,16 +695,19 @@ public static partial class AppDialogs
             Grid EnsureBatchPane()
             {
                 if (batchPane != null) return batchPane;
-                batchProtoCombo = MakeCombo(
+                batchProtoCombo = MakeTagCombo(
                     isEn ? "Default protocol for bare host:port:user:pass lines" : "纯 host:port:user:pass 格式的默认协议",
                     [("socks5", "SOCKS5"), ("http", "HTTP")], "socks5");
-                batchBox = new TextBox
-                {
-                    Header = isEn ? "Share Links, Proxy Strings, or YAML proxies:" : "分享链接、代理串或 YAML 节点列表（每行一条）",
-                    PlaceholderText = "socks5://user:pass@1.2.3.4:1080\nhttp://user:pass@1.2.3.4:8080\n1.2.3.4:1080:user:pass\nvless://...\nss://...\nhy2://...",
-                    AcceptsReturn = true, MinHeight = 180, VerticalAlignment = VerticalAlignment.Stretch,
-                    TextWrapping = TextWrapping.NoWrap, FontFamily = UiKit.MonoFontFamily, FontSize = 12
-                };
+                batchBox = MakeBox(
+                    isEn ? "Share Links, Proxy Strings, or YAML proxies:" : "分享链接、代理串或 YAML 节点列表（每行一条）",
+                    null,
+                    "socks5://user:pass@1.2.3.4:1080\nhttp://user:pass@1.2.3.4:8080\n1.2.3.4:1080:user:pass\nvless://...\nss://...\nhy2://...");
+                batchBox.AcceptsReturn = true;
+                batchBox.MinHeight = 180;
+                batchBox.VerticalAlignment = VerticalAlignment.Stretch;
+                batchBox.TextWrapping = TextWrapping.NoWrap;
+                batchBox.FontFamily = UiKit.MonoFontFamily;
+                batchBox.FontSize = 12;
                 ScrollViewer.SetHorizontalScrollBarVisibility(batchBox, ScrollBarVisibility.Auto);
                 ScrollViewer.SetVerticalScrollBarVisibility(batchBox, ScrollBarVisibility.Auto);
                 var batchPasteBtn = new Button
@@ -945,7 +717,7 @@ public static partial class AppDialogs
                 };
                 batchPasteBtn.Click += async (_, _) =>
                 {
-                    if (await ReadClipAsync() is { } clip)
+                    if (await UiKit.ReadClipboardTextAsync() is { Length: > 0 } clip)
                         batchBox.Text = string.IsNullOrWhiteSpace(batchBox.Text) ? clip.Trim() : $"{batchBox.Text.TrimEnd()}\n{clip.Trim()}";
                 };
                 batchPane = new Grid { RowSpacing = 10 };
@@ -977,120 +749,104 @@ public static partial class AppDialogs
                             if (prevFormH > 220) pane.Height = prevFormH;
                             navPane(pane, idx, false);
                         }
-                        else
-                        {
-                            navPane(formStack, idx, false);
-                        }
+                        else navPane(formStack, idx, false);
                         dlg.PrimaryButtonText = isBatchMode ? (isEn ? "Import" : "导入") : (isEn ? "Add" : "添加");
                         ClearErr();
                     });
                 body.Children.Add(modeBar);
                 body.Children.Add(paneFrame);
             }
-            else
-            {
-                body.Children.Add(formStack);
-            }
+            else body.Children.Add(formStack);
 
             body.Children.Add(errBar);
             dlg.Content = body;
 
-            dlg.PrimaryButtonClick += async (_, e) =>
+            BindDeferredClick(dlg, true, async _ =>
             {
-                var d = e.GetDeferral();
-                try
+                if (isBatchMode)
                 {
-                    ClearErr();
-                    if (isBatchMode)
-                    {
-                        var imported = await ctrl.ImportCustomNodesAsync(batchBox?.Text ?? "", batchProtoCombo != null ? SelectedTag(batchProtoCombo, "socks5") : "socks5");
-                        saved = true;
-                        ctrl.RaiseToast(isEn ? $"Imported {imported.Count} local node(s)." : $"已导入 {imported.Count} 个本地节点。", false);
-                        return;
-                    }
-
-                    var name = nameBox.Text.Trim();
-                    if (string.IsNullOrEmpty(name))
-                        throw new ArgumentException(isEn ? "Please enter a node name." : "请填写节点名称。");
-
-                    var p = SelectedTag(protoCombo, "socks5");
-                    var server = serverBox.Text.Trim();
-                    if (string.IsNullOrEmpty(server))
-                        throw new ArgumentException(isEn ? "Please enter a server address." : "请填写服务器地址。");
-                    if (!int.TryParse(portBox.Text.Trim(), out var port) || port is < 1 or > 65535)
-                        throw new ArgumentException(isEn ? "Port must be between 1 and 65535." : "端口必须在 1 到 65535 之间。");
-
-                    var node = new ProxyNode { Name = name, Type = p, Server = server, Port = port, RawProxy = null };
-                    switch (p)
-                    {
-                        case "socks5" or "http":
-                            node.Username = TrimOrNull(userBox);
-                            node.Password = string.IsNullOrWhiteSpace(passBox.Text) ? null : passBox.Text;
-                            if (p == "socks5") node.Udp = udpSwitch.IsOn; else node.Tls = tlsSwitch.IsOn;
-                            break;
-                        case "ss":
-                            node.Cipher = SelectedTag(cipherCombo, "aes-256-gcm");
-                            node.Password = passBox.Text.Trim();
-                            if (string.IsNullOrEmpty(node.Password))
-                                throw new ArgumentException(isEn ? "Please enter the Shadowsocks password." : "请填写 Shadowsocks 密码。");
-                            node.Udp = udpSwitch.IsOn;
-                            break;
-                        case "vless" or "vmess":
-                            node.Uuid = uuidBox.Text.Trim();
-                            if (string.IsNullOrEmpty(node.Uuid))
-                                throw new ArgumentException(isEn ? "Please enter a UUID." : "请填写 UUID。");
-                            if (p == "vmess") { node.Cipher = "auto"; node.AlterId = 0; }
-                            else
-                            {
-                                node.Flow = TrimOrNull(flowBox);
-                                var rpk = TrimOrNull(realityPkBox);
-                                var rsid = TrimOrNull(realitySidBox);
-                                if (rpk != null || rsid != null) node.Reality = new RealityOptions { PublicKey = rpk, ShortId = rsid };
-                            }
-                            node.Tls = tlsSwitch.IsOn || node.Reality != null;
-                            node.Udp = udpSwitch.IsOn;
-                            break;
-                        case "trojan" or "hysteria2" or "anytls":
-                            node.Password = passBox.Text.Trim();
-                            if (string.IsNullOrEmpty(node.Password))
-                                throw new ArgumentException(isEn ? "Please enter a password." : "请填写密码。");
-                            node.Tls = true;
-                            node.Udp = udpSwitch.IsOn;
-                            if (p == "hysteria2" && TrimOrNull(obfsPassBox) is { } obfs) { node.Obfs = "salamander"; node.ObfsPassword = obfs; }
-                            break;
-                        case "tuic":
-                            node.Uuid = uuidBox.Text.Trim();
-                            node.Password = passBox.Text.Trim();
-                            if (string.IsNullOrEmpty(node.Uuid))
-                                throw new ArgumentException(isEn ? "Please enter a UUID." : "请填写 UUID。");
-                            node.Tls = true;
-                            node.Udp = udpSwitch.IsOn;
-                            break;
-                    }
-
-                    if (p is "vless" or "vmess" or "trojan")
-                    {
-                        var net = SelectedTag(netCombo, "tcp");
-                        node.Network = net;
-                        var path = pathBox.Text.Trim();
-                        if (net == "ws") node.WsOpts = new WsOptions { Path = string.IsNullOrEmpty(path) ? "/" : path };
-                        else if (net == "grpc" && !string.IsNullOrEmpty(path)) node.GrpcOpts = new GrpcOptions { ServiceName = path };
-                    }
-                    if (node.Tls == true)
-                    {
-                        node.Servername = TrimOrNull(sniBox);
-                        node.SkipCertVerify = skipCertSwitch.IsOn ? true : null;
-                    }
-
-                    var res = await ctrl.SaveCustomNodeAsync(new CustomNodeRecord { Id = existing?.Id ?? "", Enabled = existing?.Enabled ?? true, Node = node });
+                    var imported = await ctrl.ImportCustomNodesAsync(batchBox?.Text ?? "", batchProtoCombo != null ? SelectedComboTag(batchProtoCombo, "socks5") : "socks5");
                     saved = true;
-                    ctrl.RaiseToast(isEdit
-                        ? (isEn ? $"Updated local node '{res.Node.Name}'." : $"已更新本地节点「{res.Node.Name}」。")
-                        : (isEn ? $"Added local node '{res.Node.Name}'." : $"已添加本地节点「{res.Node.Name}」。"), false);
+                    ctrl.RaiseToast(isEn ? $"Imported {imported.Count} local node(s)." : $"已导入 {imported.Count} 个本地节点。", false);
+                    return;
                 }
-                catch (Exception ex) { e.Cancel = true; ShowDialogError(errBar, ex.Message); }
-                finally { d.Complete(); }
-            };
+
+                var name = nameBox.Text.Trim();
+                if (string.IsNullOrEmpty(name))
+                    throw new ArgumentException(isEn ? "Please enter a node name." : "请填写节点名称。");
+
+                var p = SelectedComboTag(protoCombo, "socks5");
+                var server = serverBox.Text.Trim();
+                if (string.IsNullOrEmpty(server))
+                    throw new ArgumentException(isEn ? "Please enter a server address." : "请填写服务器地址。");
+                if (!int.TryParse(portBox.Text.Trim(), out var port) || port is < 1 or > 65535)
+                    throw new ArgumentException(isEn ? "Port must be between 1 and 65535." : "端口必须在 1 到 65535 之间。");
+
+                var node = new ProxyNode { Name = name, Type = p, Server = server, Port = port, RawProxy = null };
+                switch (p)
+                {
+                    case "socks5" or "http":
+                        node.Username = TrimOrNull(userBox);
+                        node.Password = string.IsNullOrWhiteSpace(passBox.Text) ? null : passBox.Text;
+                        if (p == "http") node.Tls = tlsSwitch.IsOn;
+                        break;
+                    case "ss":
+                        node.Cipher = SelectedComboTag(cipherCombo, "aes-256-gcm");
+                        node.Password = passBox.Text.Trim();
+                        if (string.IsNullOrEmpty(node.Password))
+                            throw new ArgumentException(isEn ? "Please enter the Shadowsocks password." : "请填写 Shadowsocks 密码。");
+                        break;
+                    case "vless" or "vmess":
+                        node.Uuid = uuidBox.Text.Trim();
+                        if (string.IsNullOrEmpty(node.Uuid))
+                            throw new ArgumentException(isEn ? "Please enter a UUID." : "请填写 UUID。");
+                        if (p == "vmess") { node.Cipher = "auto"; node.AlterId = 0; }
+                        else
+                        {
+                            node.Flow = TrimOrNull(flowBox);
+                            var rpk = TrimOrNull(realityPkBox);
+                            var rsid = TrimOrNull(realitySidBox);
+                            if (rpk != null || rsid != null) node.Reality = new RealityOptions { PublicKey = rpk, ShortId = rsid };
+                        }
+                        node.Tls = tlsSwitch.IsOn || node.Reality != null;
+                        break;
+                    case "trojan" or "hysteria2" or "anytls":
+                        node.Password = passBox.Text.Trim();
+                        if (string.IsNullOrEmpty(node.Password))
+                            throw new ArgumentException(isEn ? "Please enter a password." : "请填写密码。");
+                        node.Tls = true;
+                        if (p == "hysteria2" && TrimOrNull(obfsPassBox) is { } obfs) { node.Obfs = "salamander"; node.ObfsPassword = obfs; }
+                        break;
+                    case "tuic":
+                        node.Uuid = uuidBox.Text.Trim();
+                        node.Password = passBox.Text.Trim();
+                        if (string.IsNullOrEmpty(node.Uuid))
+                            throw new ArgumentException(isEn ? "Please enter a UUID." : "请填写 UUID。");
+                        node.Tls = true;
+                        break;
+                }
+                if (p != "http") node.Udp = udpSwitch.IsOn;
+
+                if (p is "vless" or "vmess" or "trojan")
+                {
+                    var net = SelectedComboTag(netCombo, "tcp");
+                    node.Network = net;
+                    var path = pathBox.Text.Trim();
+                    if (net == "ws") node.WsOpts = new WsOptions { Path = string.IsNullOrEmpty(path) ? "/" : path };
+                    else if (net == "grpc" && !string.IsNullOrEmpty(path)) node.GrpcOpts = new GrpcOptions { ServiceName = path };
+                }
+                if (node.Tls == true)
+                {
+                    node.Servername = TrimOrNull(sniBox);
+                    node.SkipCertVerify = skipCertSwitch.IsOn ? true : null;
+                }
+
+                var res = await ctrl.SaveCustomNodeAsync(new CustomNodeRecord { Id = existing?.Id ?? "", Enabled = existing?.Enabled ?? true, Node = node });
+                saved = true;
+                ctrl.RaiseToast(isEdit
+                    ? (isEn ? $"Updated local node '{res.Node.Name}'." : $"已更新本地节点「{res.Node.Name}」。")
+                    : (isEn ? $"Added local node '{res.Node.Name}'." : $"已添加本地节点「{res.Node.Name}」。"), false);
+            }, errBar: errBar);
 
             await ShowDialogSerializedAsync(dlg);
             return saved;

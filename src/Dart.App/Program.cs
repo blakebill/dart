@@ -46,6 +46,7 @@ public static partial class Program
         out uint dwIndex);
 
     private static readonly Lock ActivationGate = new();
+    private static readonly SecurityIdentifier BuiltinAdminsSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
     private static Mutex? _fallbackMutex;
     private static EventWaitHandle? _showWindowEvent;
     private static App? _runningApp;
@@ -78,21 +79,32 @@ public static partial class Program
         if (LegacyInstallMigrationService.IsCleanupHelperInvocation(args))
             return LegacyInstallMigrationService.RunCleanupHelper(args);
 
-        string? uiSelfTestReportPath = null;
         var uiSelfTestMode = false;
+        string? uiSelfTestReportPath = null;
+        var startHidden = false;
+        string? customDataDir = null;
+        string? initialTab = null;
+
         for (var i = 0; i < args.Length; i++)
         {
-            if (string.Equals(args[i], "--ui-selftest", StringComparison.OrdinalIgnoreCase))
+            var arg = args[i];
+            if (string.Equals(arg, "--ui-selftest", StringComparison.OrdinalIgnoreCase))
             {
                 uiSelfTestMode = true;
                 if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
-                    uiSelfTestReportPath = args[i + 1];
+                    uiSelfTestReportPath = args[++i];
             }
-            else if (args[i].StartsWith("--ui-selftest=", StringComparison.OrdinalIgnoreCase))
+            else if (arg.StartsWith("--ui-selftest=", StringComparison.OrdinalIgnoreCase))
             {
                 uiSelfTestMode = true;
-                uiSelfTestReportPath = args[i]["--ui-selftest=".Length..].Trim('"');
+                uiSelfTestReportPath = arg["--ui-selftest=".Length..].Trim('"');
             }
+            else if (string.Equals(arg, "--hidden", StringComparison.OrdinalIgnoreCase))
+                startHidden = true;
+            else if (i + 1 < args.Length && string.Equals(arg, "--data-dir", StringComparison.OrdinalIgnoreCase))
+                customDataDir = args[++i];
+            else if (i + 1 < args.Length && string.Equals(arg, "--tab", StringComparison.OrdinalIgnoreCase))
+                initialTab = args[++i];
         }
 
         if (!uiSelfTestMode)
@@ -109,23 +121,11 @@ public static partial class Program
             }
             catch (Exception ex)
             {
-                VelopackLifecycle.LogWarning($"Velopack initialization warning: {ex.Message}");
+                VelopackLifecycle.Log($"Velopack initialization warning: {ex.Message}");
             }
         }
 
         AdminService.WaitForPreviousInstanceIfRequested(args);
-
-        var startHidden = args.Any(a => string.Equals(a, "--hidden", StringComparison.OrdinalIgnoreCase));
-        string? customDataDir = null;
-        string? initialTab = null;
-
-        for (var i = 0; i < args.Length - 1; i++)
-        {
-            if (string.Equals(args[i], "--data-dir", StringComparison.OrdinalIgnoreCase))
-                customDataDir = args[i + 1];
-            else if (string.Equals(args[i], "--tab", StringComparison.OrdinalIgnoreCase))
-                initialTab = args[i + 1];
-        }
 
         string? autoSelfTestDataDir = null;
         if (uiSelfTestMode && string.IsNullOrWhiteSpace(customDataDir))
@@ -161,13 +161,9 @@ public static partial class Program
         {
             Application.Start(_ =>
             {
-                var context = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
-                SynchronizationContext.SetSynchronizationContext(context);
+                SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
                 var app = new App(startHidden, _showWindowEvent, customDataDir, resolvedInitialTab, uiSelfTestMode, uiSelfTestReportPath);
-                lock (ActivationGate)
-                {
-                    _runningApp = app;
-                }
+                lock (ActivationGate) _runningApp = app;
             });
 
             lock (ActivationGate)
@@ -182,14 +178,10 @@ public static partial class Program
             _fallbackMutex?.Dispose();
             _showWindowEvent?.Dispose();
             if (autoSelfTestDataDir != null)
-            {
                 try { Directory.Delete(autoSelfTestDataDir, recursive: true); } catch { }
-            }
         }
         return exitCode;
     }
-
-    private static readonly SecurityIdentifier BuiltinAdminsSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
 
     private static EventWaitHandle? CreateOrOpenCrossElevationEvent(string name)
     {
@@ -232,13 +224,7 @@ public static partial class Program
                 security.AddAccessRule(new MutexAccessRule(curUser, MutexRights.FullControl, AccessControlType.Allow));
             security.AddAccessRule(new MutexAccessRule(BuiltinAdminsSid, MutexRights.FullControl, AccessControlType.Allow));
             mutex = MutexAcl.Create(initiallyOwned: true, name, out var createdNew, security);
-            if (!createdNew)
-            {
-                mutex.Dispose();
-                mutex = null;
-                return false;
-            }
-            return true;
+            return KeepIfCreatedNew(ref mutex, createdNew);
         }
         catch (UnauthorizedAccessException)
         {
@@ -250,23 +236,43 @@ public static partial class Program
             try
             {
                 mutex = new Mutex(initiallyOwned: true, name, out var createdNew);
-                if (!createdNew)
-                {
-                    mutex.Dispose();
-                    mutex = null;
-                    return false;
-                }
-                return true;
+                return KeepIfCreatedNew(ref mutex, createdNew);
             }
-            catch (UnauthorizedAccessException)
-            {
-                return false;
-            }
-            catch
-            {
-                return true;
-            }
+            catch (UnauthorizedAccessException) { return false; }
+            catch { return true; }
         }
+
+        static bool KeepIfCreatedNew(ref Mutex? m, bool createdNew)
+        {
+            if (createdNew) return true;
+            m?.Dispose();
+            m = null;
+            return false;
+        }
+    }
+
+    private static bool TryGetNotificationTab(AppActivationArguments args, out string? tab)
+    {
+        if (args.Kind == ExtendedActivationKind.AppNotification &&
+            args.Data is AppNotificationActivatedEventArgs notif &&
+            notif.Arguments != null &&
+            notif.Arguments.TryGetValue("tab", out var parsed) &&
+            !string.IsNullOrWhiteSpace(parsed))
+        {
+            tab = parsed;
+            return true;
+        }
+        tab = null;
+        return false;
+    }
+
+    private static bool AcquireFallbackMutexOrSignal(string mutexName, bool startHidden)
+    {
+        if (TryAcquireCrossElevationMutex(mutexName, out _fallbackMutex))
+            return false;
+        if (!startHidden)
+            try { _showWindowEvent?.Set(); } catch { }
+        return true;
     }
 
     private static bool DecideRedirection(string scopeSuffix, bool startHidden)
@@ -279,26 +285,12 @@ public static partial class Program
             var keyInstance = AppInstance.FindOrRegisterForKey(key);
             if (keyInstance.IsCurrent)
             {
-                if (activatedArgs.Kind == ExtendedActivationKind.AppNotification &&
-                    activatedArgs.Data is AppNotificationActivatedEventArgs coldNotif &&
-                    coldNotif.Arguments != null &&
-                    coldNotif.Arguments.TryGetValue("tab", out var parsedColdTab) &&
-                    !string.IsNullOrWhiteSpace(parsedColdTab))
-                {
+                if (TryGetNotificationTab(activatedArgs, out var parsedColdTab))
                     _coldNotificationTab = parsedColdTab;
-                }
 
                 keyInstance.Activated += OnAppInstanceActivated;
                 // Also acquire cross-IL mutex so non-admin -> admin TUN launches detect the running elevated instance
-                if (!TryAcquireCrossElevationMutex(mutexName, out _fallbackMutex))
-                {
-                    if (!startHidden)
-                    {
-                        try { _showWindowEvent?.Set(); } catch { }
-                    }
-                    return true;
-                }
-                return false;
+                return AcquireFallbackMutexOrSignal(mutexName, startHidden);
             }
 
             if (!startHidden)
@@ -307,15 +299,7 @@ public static partial class Program
         }
         catch
         {
-            if (!TryAcquireCrossElevationMutex(mutexName, out _fallbackMutex))
-            {
-                if (!startHidden)
-                {
-                    try { _showWindowEvent?.Set(); } catch { }
-                }
-                return true;
-            }
-            return false;
+            return AcquireFallbackMutexOrSignal(mutexName, startHidden);
         }
     }
 
@@ -346,8 +330,7 @@ public static partial class Program
                 catch { }
                 finally
                 {
-                    if (redirectEventHandle != 0)
-                        SetEvent(redirectEventHandle);
+                    if (redirectEventHandle != 0) SetEvent(redirectEventHandle);
                     ReleaseHandle();
                 }
             });
@@ -368,14 +351,9 @@ public static partial class Program
 
             // Only signal the fallback ShowWindow event when WinAppSDK redirection failed or timed out
             if (Volatile.Read(ref redirectedOk) == 0)
-            {
                 try { _showWindowEvent?.Set(); } catch { }
-            }
         }
-        finally
-        {
-            ReleaseHandle();
-        }
+        finally { ReleaseHandle(); }
     }
 
     private static void OnAppInstanceActivated(object? sender, AppActivationArguments args)
@@ -394,11 +372,7 @@ public static partial class Program
                         requestedTab = parts[i + 1].Trim('"');
                 }
             }
-            else if (args.Kind == ExtendedActivationKind.AppNotification &&
-                     args.Data is AppNotificationActivatedEventArgs notifArgs &&
-                     notifArgs.Arguments != null &&
-                     notifArgs.Arguments.TryGetValue("tab", out var parsedTab) &&
-                     !string.IsNullOrWhiteSpace(parsedTab))
+            else if (TryGetNotificationTab(args, out var parsedTab))
             {
                 requestedTab = parsedTab;
             }

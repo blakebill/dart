@@ -13,8 +13,7 @@ public static class VelopackLifecycle
     public static void OnAfterInstall(string version)
     {
         Log($"OnAfterInstallFastCallback started for v{version}.");
-        var rootDir = ResolveCurrentVelopackRootDir();
-        var result = LegacyInstallMigrationService.CleanupLegacyInstallations(rootDir, Log);
+        var result = LegacyInstallMigrationService.CleanupLegacyInstallations(ResolveCurrentVelopackRootDir(), Log);
         Log($"OnAfterInstallFastCallback completed (legacy migrated={result.UninstalledCount}).");
     }
 
@@ -23,8 +22,7 @@ public static class VelopackLifecycle
         Log($"Updated to v{version}.");
         try
         {
-            var dir = FileUtils.ResolveAppDataDirectory();
-            var markerPath = Path.Combine(dir, Dart.Core.Models.ReleaseNotesCatalog.PendingUpdateMarkerFileName);
+            var markerPath = Path.Combine(FileUtils.ResolveAppDataDirectory(), Dart.Core.Models.ReleaseNotesCatalog.PendingUpdateMarkerFileName);
             FileUtils.WriteTextAtomic(markerPath, version?.Trim() ?? "");
         }
         catch { }
@@ -39,8 +37,6 @@ public static class VelopackLifecycle
 
     public static void OnFirstRun(string version) => Log($"First run of Velopack install v{version}.");
 
-    public static void LogWarning(string message) => Log(message);
-
     private static string? ResolveCurrentVelopackRootDir()
     {
         try
@@ -54,22 +50,16 @@ public static class VelopackLifecycle
         {
             var baseDir = AppContext.BaseDirectory.TrimEnd('\\');
             var parent = Path.GetDirectoryName(baseDir);
-            if (!string.IsNullOrEmpty(parent) && File.Exists(Path.Combine(parent, "Update.exe")))
-                return parent;
-            return baseDir;
+            return !string.IsNullOrEmpty(parent) && File.Exists(Path.Combine(parent, "Update.exe")) ? parent : baseDir;
         }
-        catch
-        {
-            return null;
-        }
+        catch { return null; }
     }
 
-    private static void Log(string message)
+    internal static void Log(string message)
     {
         try
         {
-            var dir = FileUtils.ResolveAppDataDirectory();
-            var logPath = Path.Combine(dir, "velopack-lifecycle.log");
+            var logPath = Path.Combine(FileUtils.ResolveAppDataDirectory(), "velopack-lifecycle.log");
             var info = new FileInfo(logPath);
             if (info.Exists && info.Length > 256 * 1024)
                 FileUtils.ReplaceFile(logPath, logPath + ".old");

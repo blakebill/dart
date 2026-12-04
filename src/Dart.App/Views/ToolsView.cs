@@ -3,7 +3,6 @@ using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
-using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
@@ -16,6 +15,7 @@ public sealed partial class ToolsView : Page, IShellPage
     private DartController _ctrl = null!;
     private MainWindow _shell = null!;
     private bool _initialized;
+    private bool _exportingBundle;
     private int _columnsPerRow = 3;
     private string _builtLang = "";
     private string _builtThemeKey = "";
@@ -27,7 +27,7 @@ public sealed partial class ToolsView : Page, IShellPage
     public ToolsView()
     {
         InitializeComponent();
-        SizeChanged += OnToolsSizeChanged;
+        SizeChanged += (_, e) => { if (_initialized) UpdateColumns(e.NewSize.Width); };
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -43,20 +43,10 @@ public sealed partial class ToolsView : Page, IShellPage
         return Task.CompletedTask;
     }
 
-    public bool FocusSearchBox() => false;
-
     public void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false)
     {
         EnsureBuilt();
-        var w = viewportWidth > 0 ? viewportWidth : ActualWidth;
-        if (w <= 0) return;
-        var cols = ComputeColumns(w);
-        if (forceRelayout || cols != _columnsPerRow)
-        {
-            _columnsPerRow = cols;
-            if (forceRelayout) _builtCols = -1;
-            Refresh();
-        }
+        UpdateColumns(viewportWidth > 0 ? viewportWidth : ActualWidth, forceRelayout);
     }
 
     private void EnsureBuilt()
@@ -70,21 +60,19 @@ public sealed partial class ToolsView : Page, IShellPage
         Refresh();
     }
 
-    private static int ComputeColumns(double width) =>
-        width < 560 ? 1 : (width < 760 ? 2 : 3);
+    private static int ComputeColumns(double width) => width < 560 ? 1 : (width < 760 ? 2 : 3);
 
-    private void OnToolsSizeChanged(object sender, SizeChangedEventArgs e)
+    private void UpdateColumns(double width, bool forceRelayout = false)
     {
-        if (!_initialized) return;
-        var cols = ComputeColumns(e.NewSize.Width);
-        if (cols != _columnsPerRow)
-        {
-            _columnsPerRow = cols;
-            Refresh();
-        }
+        if (width <= 0) return;
+        var cols = ComputeColumns(width);
+        if (!forceRelayout && cols == _columnsPerRow) return;
+        _columnsPerRow = cols;
+        if (forceRelayout) _builtCols = -1;
+        Refresh();
     }
 
-    public void Refresh()
+    private void Refresh()
     {
         if (!_initialized) return;
         var lang = _ctrl.Store.CurrentLanguage;
@@ -130,24 +118,16 @@ public sealed partial class ToolsView : Page, IShellPage
 
     private void AddToolGroup(string groupTitle, Color accent, (string Glyph, string Title, string Desc, Func<Task> Action)[] cards)
     {
-        var section = new StackPanel { Spacing = 8 };
-        section.Children.Add(UiKit.MakeSectionHeader(groupTitle));
-
         var cols = Math.Max(1, _columnsPerRow);
         var rows = (cards.Length + cols - 1) / cols;
         var grid = new Grid { ColumnSpacing = 10, RowSpacing = 10 };
-        for (var cIdx = 0; cIdx < cols; cIdx++)
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        for (var rIdx = 0; rIdx < rows; rIdx++)
-            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        for (var c = 0; c < cols; c++) grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        for (var r = 0; r < rows; r++) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         for (var i = 0; i < cards.Length; i++)
         {
             var c = cards[i];
-            var tBlock = UiKit.Txt(c.Title, 13.5, bold: true);
-            var dBlock = UiKit.Txt(c.Desc, 11.5, subtle: true, wrap: true);
-
-            var btn = UiKit.MakeActionCardButton(c.Glyph, accent, tBlock, dBlock, showChevron: true);
+            var btn = UiKit.MakeActionCardButton(c.Glyph, accent, UiKit.Txt(c.Title, 13.5, bold: true), UiKit.Txt(c.Desc, 11.5, subtle: true, wrap: true), showChevron: true);
             btn.MinHeight = 72;
             btn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, c.Action);
             Grid.SetColumn(btn, i % cols);
@@ -155,11 +135,8 @@ public sealed partial class ToolsView : Page, IShellPage
             grid.Children.Add(btn);
         }
 
-        section.Children.Add(grid);
-        _groupsRoot.Children.Add(section);
+        _groupsRoot.Children.Add(UiKit.VStack(8, UiKit.MakeSectionHeader(groupTitle), grid));
     }
-
-    private bool _exportingBundle;
 
     private async Task ExportSupportBundleAsync()
     {

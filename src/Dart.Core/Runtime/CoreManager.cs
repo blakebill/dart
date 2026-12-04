@@ -1,10 +1,10 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using System.Text.RegularExpressions;
 using Dart.Core.Models;
 using Dart.Core.Serialization;
@@ -108,29 +108,22 @@ public sealed partial class CoreManager : IDisposable
             var runtimeExe = Path.Combine(FletchDirectory, AppConstants.FletchBinaryName);
             var bundledExe = Path.Combine(BundledBinDirectory, "fletch", AppConstants.FletchBinaryName);
             var manifestPath = Path.Combine(BundledBinDirectory, "manifest.json");
-            if (!File.Exists(runtimeExe) || !File.Exists(FletchVersionMarkerPath) ||
-                !File.Exists(bundledExe) || !File.Exists(manifestPath))
-            {
+            if (!File.Exists(runtimeExe) || !File.Exists(FletchVersionMarkerPath) || !File.Exists(bundledExe) || !File.Exists(manifestPath))
                 return;
-            }
 
             var runtimeVer = File.ReadAllText(FletchVersionMarkerPath).Trim();
-            if (string.IsNullOrWhiteSpace(runtimeVer))
-                return;
+            if (string.IsNullOrWhiteSpace(runtimeVer)) return;
 
             using var doc = JsonDocument.Parse(File.ReadAllText(manifestPath));
             if (doc.RootElement.ValueKind != JsonValueKind.Object ||
-                !doc.RootElement.TryGetProperty("components", out var comps) ||
-                comps.ValueKind != JsonValueKind.Array)
-            {
+                !doc.RootElement.TryGetProperty("components", out var comps) || comps.ValueKind != JsonValueKind.Array)
                 return;
-            }
 
             string? bundledVer = null;
             foreach (var comp in comps.EnumerateArray())
             {
-                if (comp.ValueKind != JsonValueKind.Object) continue;
-                if (comp.TryGetProperty("name", out var nameEl) &&
+                if (comp.ValueKind == JsonValueKind.Object &&
+                    comp.TryGetProperty("name", out var nameEl) &&
                     string.Equals(nameEl.GetString(), "fletch", StringComparison.OrdinalIgnoreCase) &&
                     comp.TryGetProperty("version", out var verEl))
                 {
@@ -139,8 +132,7 @@ public sealed partial class CoreManager : IDisposable
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(bundledVer) &&
-                UpdateService.CompareVersionTags(bundledVer, runtimeVer) > 0)
+            if (!string.IsNullOrWhiteSpace(bundledVer) && UpdateService.CompareVersionTags(bundledVer, runtimeVer) > 0)
             {
                 FileUtils.TryDelete(runtimeExe);
                 FileUtils.TryDelete(FletchVersionMarkerPath);
@@ -149,38 +141,13 @@ public sealed partial class CoreManager : IDisposable
         catch { }
     }
 
-    private void CleanupLegacyExternalUiDirectory()
-    {
-        try
-        {
-            var legacyUi = Path.Combine(RuntimeDirectory, "ui");
-            if (Directory.Exists(legacyUi))
-                Directory.Delete(legacyUi, recursive: true);
-        }
-        catch { }
-    }
-
-    public bool IsRunning
-    {
-        get
-        {
-            if (_runningViaHelper)
-                return _tunHelper.IsConnected && _tunHelper.RemoteCorePid.HasValue;
-            lock (_procLock)
-            {
-                if (_process == null) return false;
-                try { return !_process.HasExited; }
-                catch { return false; }
-            }
-        }
-    }
+    public bool IsRunning => ProcessId.HasValue;
 
     public int? ProcessId
     {
         get
         {
-            if (_runningViaHelper)
-                return _tunHelper.RemoteCorePid;
+            if (_runningViaHelper) return _tunHelper.IsConnected ? _tunHelper.RemoteCorePid : null;
             lock (_procLock)
             {
                 if (_process == null) return null;
@@ -201,12 +168,13 @@ public sealed partial class CoreManager : IDisposable
 
     public Task ShutdownHelperAsync() => _tunHelper.DisconnectGracefullyAsync();
 
-    internal static ProcessStartInfo CreateCoreProcessStartInfo(
-        string binPath,
-        string configPath,
-        string workDir,
-        string safePaths,
-        bool isFletch)
+    private string BuildSafePathsValue()
+    {
+        var existing = Environment.GetEnvironmentVariable("SAFE_PATHS");
+        return string.IsNullOrWhiteSpace(existing) ? RuntimeDirectory : $"{existing};{RuntimeDirectory}";
+    }
+
+    internal static ProcessStartInfo CreateCoreProcessStartInfo(string binPath, string configPath, string workDir, string safePaths, bool isFletch)
     {
         var psi = new ProcessStartInfo
         {
@@ -222,28 +190,19 @@ public sealed partial class CoreManager : IDisposable
         if (isFletch)
         {
             psi.RedirectStandardInput = true;
-            psi.ArgumentList.Add("--config");
-            psi.ArgumentList.Add(configPath);
-            psi.ArgumentList.Add("--workdir");
-            psi.ArgumentList.Add(workDir);
-            psi.ArgumentList.Add("--log-format");
-            psi.ArgumentList.Add("json");
-            psi.ArgumentList.Add("--graceful-stdin");
+            foreach (var arg in (ReadOnlySpan<string>)["--config", configPath, "--workdir", workDir, "--log-format", "json", "--graceful-stdin"])
+                psi.ArgumentList.Add(arg);
         }
         else
         {
-            psi.ArgumentList.Add("-f");
-            psi.ArgumentList.Add(configPath);
-            psi.ArgumentList.Add("-d");
-            psi.ArgumentList.Add(workDir);
+            foreach (var arg in (ReadOnlySpan<string>)["-f", configPath, "-d", workDir])
+                psi.ArgumentList.Add(arg);
         }
         psi.Environment["SAFE_PATHS"] = safePaths;
         return psi;
     }
 
-    /// <summary>
-    /// Best-effort synchronous process kill for crash/WM_ENDSESSION paths without async waits.
-    /// </summary>
+    /// <summary>Best-effort synchronous process kill for crash/WM_ENDSESSION paths without async waits.</summary>
     public void EmergencyKillSync()
     {
         _runningViaHelper = false;
@@ -252,52 +211,37 @@ public sealed partial class CoreManager : IDisposable
         _tunHelper.ShutdownSync();
 
         Process? proc;
-        lock (_procLock)
+        lock (_procLock) { proc = _process; _process = null; }
+        if (proc == null) return;
+
+        try
         {
-            proc = _process;
-            _process = null;
-        }
-        if (proc != null)
-        {
-            try
+            if (!proc.HasExited && proc.StartInfo.RedirectStandardInput)
             {
-                if (!proc.HasExited && proc.StartInfo.RedirectStandardInput)
-                {
-                    try { proc.StandardInput.WriteLine("QUIT"); proc.StandardInput.Flush(); } catch { }
-                    try { proc.StandardInput.Close(); } catch { }
-                    try { proc.WaitForExit(350); } catch { }
-                }
-                if (!proc.HasExited) proc.Kill();
+                try { proc.StandardInput.WriteLine("QUIT"); proc.StandardInput.Flush(); } catch { }
+                try { proc.StandardInput.Close(); } catch { }
+                try { proc.WaitForExit(350); } catch { }
             }
-            catch { }
-            try { proc.Dispose(); } catch { }
+            if (!proc.HasExited) proc.Kill();
         }
+        catch { }
+        try { proc.Dispose(); } catch { }
     }
 
     private static string ResolveDefaultBundledBinDir()
     {
         var baseDir = AppContext.BaseDirectory;
-        var direct = new[]
-        {
-            Path.Combine(baseDir, "bin"),
-            Path.Combine(baseDir, "resources", "bin")
-        };
+        string[] direct = [Path.Combine(baseDir, "bin"), Path.Combine(baseDir, "resources", "bin")];
         foreach (var d in direct)
-        {
             if (Directory.Exists(d)) return d;
-        }
 
-        // Walk up parent directories during local IDE debugging inside the Dart repository
         var cur = new DirectoryInfo(baseDir);
         for (var depth = 0; depth < 9 && cur != null; depth++, cur = cur.Parent)
         {
-            if (!File.Exists(Path.Combine(cur.FullName, "Dart.sln")))
-                continue;
+            if (!File.Exists(Path.Combine(cur.FullName, "Dart.sln"))) continue;
             var candidate = Path.Combine(cur.FullName, "bin");
-            if (Directory.Exists(candidate))
-                return candidate;
+            if (Directory.Exists(candidate)) return candidate;
         }
-
         return direct[0];
     }
 
@@ -305,65 +249,52 @@ public sealed partial class CoreManager : IDisposable
     {
         var coreType = ActiveCoreType;
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (!bypassCache &&
-            _cachedBinaryPath != null &&
+        if (!bypassCache && _cachedBinaryPath != null &&
             string.Equals(_cachedBinaryCoreType, coreType, StringComparison.Ordinal) &&
-            now - _cachedBinaryAt < 5000 &&
-            File.Exists(_cachedBinaryPath))
-        {
+            now - _cachedBinaryAt < 5000 && File.Exists(_cachedBinaryPath))
             return _cachedBinaryPath;
-        }
 
         var found = ResolveBinaryPathForCore(coreType);
-        _cachedBinaryPath = found;
-        _cachedBinaryCoreType = coreType;
-        _cachedBinaryAt = now;
+        (_cachedBinaryPath, _cachedBinaryCoreType, _cachedBinaryAt) = (found, coreType, now);
         return found;
     }
 
     public string? ResolveBinaryPathForCore(string coreType)
     {
-        var normalized = AppConstants.NormalizeCoreType(coreType);
-        if (normalized == AppConstants.CoreTypeFletch)
+        var isFletch = AppConstants.NormalizeCoreType(coreType) == AppConstants.CoreTypeFletch;
+        var exe = isFletch ? AppConstants.FletchBinaryName : AppConstants.MihomoBinaryName;
+        // Preserve runtime-before-bundled precedence.
+        string[] dirs = isFletch
+            ? [
+                FletchDirectory, Path.Combine(FletchDirectory, "bin"), CoreDataDirectory, LegacyMihomoRuntimeDirectory,
+                Path.Combine(RuntimeDirectory, "bin"), RuntimeDirectory,
+                Path.Combine(BundledBinDirectory, "fletch"), Path.Combine(BundledBinDirectory, "fletch", "bin"),
+                BundledBinDirectory, Path.Combine(BundledBinDirectory, "bin")
+            ]
+            : [
+                CoreDataDirectory, Path.Combine(CoreDataDirectory, "bin"),
+                LegacyMihomoRuntimeDirectory, Path.Combine(LegacyMihomoRuntimeDirectory, "bin"),
+                Path.Combine(RuntimeDirectory, "bin"), RuntimeDirectory,
+                Path.Combine(BundledBinDirectory, "mihomo"), Path.Combine(BundledBinDirectory, "mihomo", "bin"),
+                BundledBinDirectory, Path.Combine(BundledBinDirectory, "bin")
+            ];
+
+        foreach (var dir in dirs)
         {
-            var candidates = new List<string>
-            {
-                Path.Combine(FletchDirectory, AppConstants.FletchBinaryName),
-                Path.Combine(FletchDirectory, "bin", AppConstants.FletchBinaryName),
-                Path.Combine(CoreDataDirectory, AppConstants.FletchBinaryName),
-                Path.Combine(LegacyMihomoRuntimeDirectory, AppConstants.FletchBinaryName),
-                Path.Combine(RuntimeDirectory, "bin", AppConstants.FletchBinaryName),
-                Path.Combine(RuntimeDirectory, AppConstants.FletchBinaryName),
-                Path.Combine(BundledBinDirectory, "fletch", AppConstants.FletchBinaryName),
-                Path.Combine(BundledBinDirectory, "fletch", "bin", AppConstants.FletchBinaryName),
-                Path.Combine(BundledBinDirectory, AppConstants.FletchBinaryName),
-                Path.Combine(BundledBinDirectory, "bin", AppConstants.FletchBinaryName)
-            };
-            try
-            {
-                var devSibling = Path.GetFullPath(Path.Combine(
-                    BundledBinDirectory, "..", "..", "Kernel", "fletch", "target", "release", AppConstants.FletchBinaryName));
-                candidates.Add(devSibling);
-            }
-            catch { }
-            return candidates.FirstOrDefault(File.Exists);
+            var path = Path.Combine(dir, exe);
+            if (File.Exists(path)) return path;
         }
 
-        string[] mihomoCandidates =
-        [
-            Path.Combine(CoreDataDirectory, AppConstants.MihomoBinaryName),
-            Path.Combine(CoreDataDirectory, "bin", AppConstants.MihomoBinaryName),
-            Path.Combine(LegacyMihomoRuntimeDirectory, AppConstants.MihomoBinaryName),
-            Path.Combine(LegacyMihomoRuntimeDirectory, "bin", AppConstants.MihomoBinaryName),
-            Path.Combine(RuntimeDirectory, "bin", AppConstants.MihomoBinaryName),
-            Path.Combine(RuntimeDirectory, AppConstants.MihomoBinaryName),
-            Path.Combine(BundledBinDirectory, "mihomo", AppConstants.MihomoBinaryName),
-            Path.Combine(BundledBinDirectory, "mihomo", "bin", AppConstants.MihomoBinaryName),
-            Path.Combine(BundledBinDirectory, AppConstants.MihomoBinaryName),
-            Path.Combine(BundledBinDirectory, "bin", AppConstants.MihomoBinaryName)
-        ];
-
-        return mihomoCandidates.FirstOrDefault(File.Exists);
+        if (isFletch)
+        {
+            try
+            {
+                var devSibling = Path.GetFullPath(Path.Combine(BundledBinDirectory, "..", "..", "Kernel", "fletch", "target", "release", exe));
+                if (File.Exists(devSibling)) return devSibling;
+            }
+            catch { }
+        }
+        return null;
     }
 
     public void InvalidateBinaryCache()
@@ -378,9 +309,9 @@ public sealed partial class CoreManager : IDisposable
     public (bool KernelSmart, bool KernelSmartMode) GetCachedKernelSmart()
     {
         var cached = _store.GetKernelSmartCache();
-        if (cached != null && string.Equals(AppConstants.NormalizeCoreType(cached.CoreType), ActiveCoreType, StringComparison.Ordinal))
-            return (cached.KernelSmart, cached.KernelSmartMode);
-        return (false, false);
+        return cached != null && string.Equals(AppConstants.NormalizeCoreType(cached.CoreType), ActiveCoreType, StringComparison.Ordinal)
+            ? (cached.KernelSmart, cached.KernelSmartMode)
+            : (false, false);
     }
 
     public async Task<string?> GetCoreVersionAsync(CancellationToken ct = default)
@@ -390,39 +321,20 @@ public sealed partial class CoreManager : IDisposable
 
         var info = new FileInfo(bin);
         var fp = $"{bin}:{info.Length}:{info.LastWriteTimeUtc.Ticks}";
-        var cached = _cachedVersion;
-        if (cached != null && cached.Fingerprint == fp)
-            return cached.Version;
+        if (_cachedVersion is { } cached && cached.Fingerprint == fp) return cached.Version;
 
         try
         {
             var isFletch = ActiveCoreType == AppConstants.CoreTypeFletch;
             var (_, output) = await RunCoreCommandAsync(bin, [isFletch ? "--version" : "-v"], 5000, ct).ConfigureAwait(false);
-            string? ver = null;
-            if (isFletch)
-            {
-                var mf = FletchVersionRegex().Match(output);
-                if (mf.Success) ver = mf.Groups[1].Value;
-            }
+            string? ver = isFletch && FletchVersionRegex().Match(output) is { Success: true } mf ? mf.Groups[1].Value : null;
             if (string.IsNullOrWhiteSpace(ver))
-            {
-                var m1 = VersionLineRegex().Match(output);
-                if (m1.Success) ver = m1.Groups[1].Value;
-                else
-                {
-                    var m2 = SemverFallbackRegex().Match(output);
-                    if (m2.Success) ver = m2.Groups[1].Value;
-                }
-            }
-            if (!string.IsNullOrWhiteSpace(ver))
-                _cachedVersion = new CachedVersionEntry(fp, ver);
+                ver = VersionLineRegex().Match(output) is { Success: true } m1 ? m1.Groups[1].Value
+                    : SemverFallbackRegex().Match(output) is { Success: true } m2 ? m2.Groups[1].Value : null;
+            if (!string.IsNullOrWhiteSpace(ver)) _cachedVersion = new CachedVersionEntry(fp, ver);
             return ver;
         }
-        catch
-        {
-            // Never cache transient failure/timeout permanently
-            return null;
-        }
+        catch { return null; }
     }
 
     public async Task<(bool KernelSmart, bool KernelSmartMode)> ProbeKernelSmartCapabilityAsync(CancellationToken ct = default)
@@ -433,29 +345,20 @@ public sealed partial class CoreManager : IDisposable
 
         var info = new FileInfo(bin);
         var cacheKey = $"{coreType}:{bin}:{info.Length}:{info.LastWriteTimeUtc.Ticks}";
-        var cached = _store.GetKernelSmartCache();
-        if (cached != null && cached.Schema == 1 && cached.Key == cacheKey)
+        if (_store.GetKernelSmartCache() is { Schema: 1 } cached && cached.Key == cacheKey)
             return (cached.KernelSmart, cached.KernelSmartMode);
 
-        // Fletch natively implements `type: smart` and `mode: balanced|latency|stable` — no child --check probes required.
+        // Fletch natively implements `type: smart` and `mode: balanced|latency|stable`.
         if (coreType == AppConstants.CoreTypeFletch)
-        {
-            SaveSmartCache(cacheKey, coreType, _cachedVersion?.Version, true, true);
-            return (true, true);
-        }
+            return SaveSmartCache(cacheKey, coreType, _cachedVersion?.Version, true, true);
 
         Task<(bool KernelSmart, bool KernelSmartMode)> probeTask;
         lock (_probeLock)
         {
             if (_inflightSmartProbe is { } inflight && inflight.Key == cacheKey && !inflight.Task.IsCompleted)
-            {
                 probeTask = inflight.Task;
-            }
             else
-            {
-                probeTask = ExecuteMihomoSmartProbeAsync(bin, coreType, cacheKey);
-                _inflightSmartProbe = (cacheKey, probeTask);
-            }
+                _inflightSmartProbe = (cacheKey, probeTask = ExecuteMihomoSmartProbeAsync(bin, coreType, cacheKey));
         }
         return await probeTask.WaitAsync(ct).ConfigureAwait(false);
     }
@@ -463,32 +366,16 @@ public sealed partial class CoreManager : IDisposable
     private async Task<(bool KernelSmart, bool KernelSmartMode)> ExecuteMihomoSmartProbeAsync(string bin, string coreType, string cacheKey)
     {
         var ver = await GetCoreVersionAsync(CancellationToken.None).ConfigureAwait(false);
-        var (okWithMode, _) = await CheckTempConfigAsync(bin, BuildSmartProbeYaml(includeMode: true), CancellationToken.None, coreType).ConfigureAwait(false);
-        if (okWithMode)
-        {
-            SaveSmartCache(cacheKey, coreType, ver, true, true);
-            return (true, true);
-        }
-
-        var (okWithoutMode, _) = await CheckTempConfigAsync(bin, BuildSmartProbeYaml(includeMode: false), CancellationToken.None, coreType).ConfigureAwait(false);
-        if (okWithoutMode)
-        {
-            SaveSmartCache(cacheKey, coreType, ver, true, false);
-            return (true, false);
-        }
-
-        var fallbackRev = ver != null ? DartForkRevRegex().Match(ver) : Match.Empty;
-        if (fallbackRev.Success && int.TryParse(fallbackRev.Groups[1].Value, out var rev) && rev >= 4)
-        {
-            SaveSmartCache(cacheKey, coreType, ver, true, true);
-            return (true, true);
-        }
-
-        SaveSmartCache(cacheKey, coreType, ver, false, false);
-        return (false, false);
+        if ((await CheckTempConfigAsync(bin, BuildSmartProbeYaml(includeMode: true), CancellationToken.None, coreType).ConfigureAwait(false)).Ok)
+            return SaveSmartCache(cacheKey, coreType, ver, true, true);
+        if ((await CheckTempConfigAsync(bin, BuildSmartProbeYaml(includeMode: false), CancellationToken.None, coreType).ConfigureAwait(false)).Ok)
+            return SaveSmartCache(cacheKey, coreType, ver, true, false);
+        if (ver != null && DartForkRevRegex().Match(ver) is { Success: true } m && int.TryParse(m.Groups[1].Value, out var rev) && rev >= 4)
+            return SaveSmartCache(cacheKey, coreType, ver, true, true);
+        return SaveSmartCache(cacheKey, coreType, ver, false, false);
     }
 
-    private void SaveSmartCache(string key, string coreType, string? ver, bool smart, bool mode)
+    private (bool KernelSmart, bool KernelSmartMode) SaveSmartCache(string key, string coreType, string? ver, bool smart, bool mode)
     {
         _store.SetKernelSmartCache(new KernelSmartCapabilityCache
         {
@@ -499,6 +386,7 @@ public sealed partial class CoreManager : IDisposable
             KernelSmart = smart,
             KernelSmartMode = mode
         });
+        return (smart, mode);
     }
 
     private static string BuildSmartProbeYaml(bool includeMode) =>
@@ -526,20 +414,14 @@ public sealed partial class CoreManager : IDisposable
             var info = new FileInfo(filePath);
             if (!info.Exists || info.Length < 1024) return false;
             var ticks = info.LastWriteTimeUtc.Ticks;
-            if (GeoValidCache.TryGetValue(filePath, out var entry) &&
-                entry.Length == info.Length && entry.LastWriteTicks == ticks)
-            {
+            if (GeoValidCache.TryGetValue(filePath, out var entry) && entry.Length == info.Length && entry.LastWriteTicks == ticks)
                 return entry.Valid;
-            }
             var valid = FileUtils.IsValidGeoDataFile(filePath);
             if (GeoValidCache.Count > 64) GeoValidCache.Clear();
             GeoValidCache[filePath] = (info.Length, ticks, valid);
             return valid;
         }
-        catch
-        {
-            return false;
-        }
+        catch { return false; }
     }
 
     private Dictionary<string, bool> EnsureAndValidateGeoDataMap()
@@ -552,8 +434,7 @@ public sealed partial class CoreManager : IDisposable
         {
             var dest = Path.Combine(CoreDataDirectory, file);
             var isValid = File.Exists(dest) && IsValidGeoDataFileCached(dest);
-            if (File.Exists(dest) && !isValid)
-                FileUtils.TryDelete(dest);
+            if (File.Exists(dest) && !isValid) FileUtils.TryDelete(dest);
 
             if (!isValid)
             {
@@ -564,21 +445,14 @@ public sealed partial class CoreManager : IDisposable
                     Path.Combine(BundledBinDirectory, file),
                     Path.Combine(RuntimeDirectory, file)
                 ];
-                var validSrc = sources.FirstOrDefault(IsValidGeoDataFileCached);
-                if (validSrc != null)
+                if (sources.FirstOrDefault(IsValidGeoDataFileCached) is { } validSrc)
                 {
-                    try
-                    {
-                        File.Copy(validSrc, dest, overwrite: true);
-                        GeoValidCache.TryRemove(dest, out _);
-                        isValid = true;
-                    }
+                    try { File.Copy(validSrc, dest, overwrite: true); GeoValidCache.TryRemove(dest, out _); isValid = true; }
                     catch { }
                 }
             }
             validity[file] = isValid;
         }
-
         return validity;
     }
 
@@ -588,8 +462,7 @@ public sealed partial class CoreManager : IDisposable
         var dest = FletchGeoDataPath;
         long destBuildSec = 0;
         var destValid = File.Exists(dest) && FileUtils.TryReadFletchGeoHeader(dest, out _, out _, out destBuildSec);
-        if (File.Exists(dest) && !destValid)
-            FileUtils.TryDelete(dest);
+        if (File.Exists(dest) && !destValid) FileUtils.TryDelete(dest);
 
         string[] sources =
         [
@@ -605,12 +478,10 @@ public sealed partial class CoreManager : IDisposable
         var fullDest = Path.GetFullPath(dest);
         foreach (var src in sources)
         {
-            if (string.Equals(Path.GetFullPath(src), fullDest, StringComparison.OrdinalIgnoreCase))
-                continue;
+            if (string.Equals(Path.GetFullPath(src), fullDest, StringComparison.OrdinalIgnoreCase)) continue;
             if (File.Exists(src) && FileUtils.TryReadFletchGeoHeader(src, out _, out _, out var sBuild))
             {
-                validSrc = src;
-                srcBuildSec = sBuild;
+                (validSrc, srcBuildSec) = (src, sBuild);
                 break;
             }
         }
@@ -623,26 +494,12 @@ public sealed partial class CoreManager : IDisposable
                 var bundledTimeUtc = DateTimeOffset.FromUnixTimeSeconds(srcBuildSec).UtcDateTime;
                 var geoip = Path.Combine(CoreDataDirectory, "geoip.dat");
                 var geosite = Path.Combine(CoreDataDirectory, "geosite.dat");
-                var localDatNewer =
-                    (FileUtils.IsValidGeoDataFile(geoip) && File.GetLastWriteTimeUtc(geoip) > bundledTimeUtc) ||
-                    (FileUtils.IsValidGeoDataFile(geosite) && File.GetLastWriteTimeUtc(geosite) > bundledTimeUtc);
-                shouldCopy = !localDatNewer;
+                shouldCopy = !((FileUtils.IsValidGeoDataFile(geoip) && File.GetLastWriteTimeUtc(geoip) > bundledTimeUtc) ||
+                    (FileUtils.IsValidGeoDataFile(geosite) && File.GetLastWriteTimeUtc(geosite) > bundledTimeUtc));
             }
-
             if (shouldCopy)
-            {
-                try
-                {
-                    File.Copy(validSrc, dest, overwrite: true);
-                    destValid = true;
-                }
-                catch
-                {
-                    // Destination may be memory-mapped by a running fletch.exe; keep existing valid file.
-                }
-            }
+                try { File.Copy(validSrc, dest, overwrite: true); destValid = true; } catch { }
         }
-
         return destValid;
     }
 
@@ -655,13 +512,10 @@ public sealed partial class CoreManager : IDisposable
     public bool EnsureAndCheckGeoData(string? coreType = null)
     {
         var effectiveCore = AppConstants.NormalizeCoreType(coreType ?? ActiveCoreType);
-        if (effectiveCore == AppConstants.CoreTypeFletch && EnsureBundledFletchGeoData())
-            return true;
+        if (effectiveCore == AppConstants.CoreTypeFletch && EnsureBundledFletchGeoData()) return true;
         var validity = EnsureAndValidateGeoDataMap();
         var hasFgd = EnsureBundledFletchGeoData();
-        if (effectiveCore == AppConstants.CoreTypeFletch)
-            return hasFgd || RequiredGeoFiles.All(f => validity.GetValueOrDefault(f));
-        return RequiredGeoFiles.All(f => validity.GetValueOrDefault(f));
+        return (effectiveCore == AppConstants.CoreTypeFletch && hasFgd) || RequiredGeoFiles.All(f => validity.GetValueOrDefault(f));
     }
 
     public List<GeoDataFileInfo> GetGeoDataInventory()
@@ -682,25 +536,16 @@ public sealed partial class CoreManager : IDisposable
         foreach (var name in AllGeoFiles)
         {
             var path = Path.Combine(CoreDataDirectory, name);
-            if (!File.Exists(path))
-            {
-                list.Add(new GeoDataFileInfo { Name = name, Status = "missing" });
-                continue;
-            }
+            if (!File.Exists(path)) { list.Add(new GeoDataFileInfo { Name = name, Status = "missing" }); continue; }
             var info = new FileInfo(path);
             var valid = validity.GetValueOrDefault(name);
-            if (valid && (string.Equals(name, "geoip.dat", StringComparison.OrdinalIgnoreCase) ||
-                          string.Equals(name, "geosite.dat", StringComparison.OrdinalIgnoreCase)))
-            {
-                if (latestDatWriteUtc == null || info.LastWriteTimeUtc > latestDatWriteUtc.Value)
-                    latestDatWriteUtc = info.LastWriteTimeUtc;
-            }
-            long? updated = null;
-            if (meta != null && meta.TryGetValue(name, out var entry) && entry.TryGetValue("updatedAt", out var ts))
-                updated = ts;
-            else
-                updated = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+            if (valid && (name.Equals("geoip.dat", StringComparison.OrdinalIgnoreCase) || name.Equals("geosite.dat", StringComparison.OrdinalIgnoreCase)) &&
+                (latestDatWriteUtc == null || info.LastWriteTimeUtc > latestDatWriteUtc.Value))
+                latestDatWriteUtc = info.LastWriteTimeUtc;
 
+            var updated = meta != null && meta.TryGetValue(name, out var entry) && entry.TryGetValue("updatedAt", out var ts)
+                ? ts
+                : new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds();
             list.Add(new GeoDataFileInfo
             {
                 Name = name,
@@ -721,175 +566,114 @@ public sealed partial class CoreManager : IDisposable
             else
             {
                 var info = new FileInfo(fgdPath);
-                if (FileUtils.TryReadFletchGeoHeader(fgdPath, out var gsCount, out var giCount, out var buildUnixSec, out var hasAsn))
-                {
-                    var isStale = latestDatWriteUtc.HasValue &&
-                                  latestDatWriteUtc.Value > info.LastWriteTimeUtc.AddSeconds(2);
-                    var updatedMs = buildUnixSec > 0
-                        ? buildUnixSec * 1000L
-                        : new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds();
-                    fgdEntry = new GeoDataFileInfo
+                fgdEntry = FileUtils.TryReadFletchGeoHeader(fgdPath, out var gsCount, out var giCount, out var buildUnixSec, out var hasAsn)
+                    ? new GeoDataFileInfo
                     {
                         Name = AppConstants.FletchGeoDataFileName,
                         Size = info.Length,
-                        UpdatedAt = updatedMs,
-                        Status = isStale ? "stale" : "compiled",
+                        UpdatedAt = buildUnixSec > 0 ? buildUnixSec * 1000L : new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
+                        Status = latestDatWriteUtc.HasValue && latestDatWriteUtc.Value > info.LastWriteTimeUtc.AddSeconds(2) ? "stale" : "compiled",
                         GeositeCategories = gsCount,
                         GeoipCategories = giCount,
                         HasAsn = hasAsn
-                    };
-                }
-                else
-                {
-                    fgdEntry = new GeoDataFileInfo
+                    }
+                    : new GeoDataFileInfo
                     {
                         Name = AppConstants.FletchGeoDataFileName,
                         Size = info.Length,
                         UpdatedAt = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeMilliseconds(),
                         Status = "corrupt"
                     };
-                }
             }
 
-            if (ActiveCoreType == AppConstants.CoreTypeFletch)
-                list.Insert(0, fgdEntry);
-            else
-                list.Add(fgdEntry);
+            if (ActiveCoreType == AppConstants.CoreTypeFletch) list.Insert(0, fgdEntry);
+            else list.Add(fgdEntry);
         }
-
         return list;
     }
 
     public bool HasValidDatGeoFiles(string? workdir = null)
     {
         var dir = string.IsNullOrWhiteSpace(workdir) ? CoreDataDirectory : workdir;
-        var geoip = Path.Combine(dir, "geoip.dat");
-        var geosite = Path.Combine(dir, "geosite.dat");
-        return FileUtils.IsValidGeoDataFile(geoip) || FileUtils.IsValidGeoDataFile(geosite);
+        return FileUtils.IsValidGeoDataFile(Path.Combine(dir, "geoip.dat")) ||
+            FileUtils.IsValidGeoDataFile(Path.Combine(dir, "geosite.dat"));
     }
 
     public bool IsFletchGeoDataStaleOrMissing(string? workdir = null)
     {
         var dir = string.IsNullOrWhiteSpace(workdir) ? CoreDataDirectory : workdir;
-        var geoip = Path.Combine(dir, "geoip.dat");
-        var geosite = Path.Combine(dir, "geosite.dat");
-        var hasGeoip = FileUtils.IsValidGeoDataFile(geoip);
-        var hasGeosite = FileUtils.IsValidGeoDataFile(geosite);
-        if (!hasGeoip && !hasGeosite)
-            return false;
+        var (geoip, geosite) = (Path.Combine(dir, "geoip.dat"), Path.Combine(dir, "geosite.dat"));
+        var (hasGeoip, hasGeosite) = (FileUtils.IsValidGeoDataFile(geoip), FileUtils.IsValidGeoDataFile(geosite));
+        if (!hasGeoip && !hasGeosite) return false;
 
         var fgdPath = Path.Combine(dir, AppConstants.FletchGeoDataFileName);
-        if (!FileUtils.IsValidFletchGeoFile(fgdPath))
-            return true;
+        if (!FileUtils.IsValidFletchGeoFile(fgdPath)) return true;
 
-        var fgdWrite = File.GetLastWriteTimeUtc(fgdPath);
-        if (hasGeoip && File.GetLastWriteTimeUtc(geoip) > fgdWrite.AddSeconds(2))
-            return true;
-        if (hasGeosite && File.GetLastWriteTimeUtc(geosite) > fgdWrite.AddSeconds(2))
-            return true;
-
-        return false;
+        var threshold = File.GetLastWriteTimeUtc(fgdPath).AddSeconds(2);
+        return (hasGeoip && File.GetLastWriteTimeUtc(geoip) > threshold) ||
+            (hasGeosite && File.GetLastWriteTimeUtc(geosite) > threshold);
     }
 
-    public async Task<FletchGeodataCompileResult> CompileFletchGeoDataOfflineAsync(
-        string? workdir = null,
-        string? outputPath = null,
-        CancellationToken ct = default)
+    private string RequireFletchBinary()
     {
         var bin = ResolveBinaryPathForCore(AppConstants.CoreTypeFletch);
-        if (string.IsNullOrEmpty(bin) || !File.Exists(bin))
-            throw new FileNotFoundException("Fletch core binary (fletch.exe) is not installed.");
+        return !string.IsNullOrEmpty(bin) && File.Exists(bin)
+            ? bin
+            : throw new FileNotFoundException("Fletch core binary (fletch.exe) is not installed.");
+    }
 
+    private async Task<T> RunFletchGeoCliAsync<T>(
+        string bin, string subcommand, IReadOnlyList<string> args, int timeoutMs, JsonTypeInfo<T> typeInfo, CancellationToken ct, bool allowJsonOnNonZeroExit = false)
+    {
+        var (code, stdOut, stdErr) = await RunProcessSeparatedAsync(bin, args, timeoutMs, ct).ConfigureAwait(false);
+        if (allowJsonOnNonZeroExit && !string.IsNullOrWhiteSpace(stdOut))
+        {
+            try { if (JsonSerializer.Deserialize(stdOut, typeInfo) is { } parsed) return parsed; }
+            catch when (code != 0) { }
+        }
+        if (code != 0 || allowJsonOnNonZeroExit)
+        {
+            var errDetail = string.IsNullOrWhiteSpace(stdErr) ? stdOut : stdErr;
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(errDetail)
+                ? $"fletch geodata {subcommand} failed with exit code {code}."
+                : $"fletch geodata {subcommand} failed: {errDetail}");
+        }
+        return JsonSerializer.Deserialize(stdOut, typeInfo)
+            ?? throw new InvalidDataException($"fletch geodata {subcommand} returned empty JSON output.");
+    }
+
+    public async Task<FletchGeodataCompileResult> CompileFletchGeoDataOfflineAsync(string? workdir = null, string? outputPath = null, CancellationToken ct = default)
+    {
+        var bin = RequireFletchBinary();
         var dir = string.IsNullOrWhiteSpace(workdir) ? CoreDataDirectory : Path.GetFullPath(workdir);
         if (!HasValidDatGeoFiles(dir))
             throw new FileNotFoundException("Neither geoip.dat nor geosite.dat was found for .fgd compilation.");
 
         var args = new List<string> { "geodata", "compile", "-d", dir };
-        if (!string.IsNullOrWhiteSpace(outputPath))
-        {
-            args.Add("-o");
-            args.Add(Path.GetFullPath(outputPath));
-        }
+        if (!string.IsNullOrWhiteSpace(outputPath)) { args.Add("-o"); args.Add(Path.GetFullPath(outputPath)); }
 
-        var (code, stdOut, stdErr) = await RunProcessSeparatedAsync(bin, args, 60_000, ct).ConfigureAwait(false);
-        if (code != 0)
-        {
-            var errDetail = string.IsNullOrWhiteSpace(stdErr) ? stdOut : stdErr;
-            throw new InvalidOperationException(
-                string.IsNullOrWhiteSpace(errDetail)
-                    ? $"fletch geodata compile failed with exit code {code}."
-                    : $"fletch geodata compile failed: {errDetail}");
-        }
-
-        var result = JsonSerializer.Deserialize(stdOut, DartJsonContext.Default.FletchGeodataCompileResult)
-            ?? throw new InvalidDataException("fletch geodata compile returned empty JSON output.");
+        var result = await RunFletchGeoCliAsync(bin, "compile", args, 60_000, DartJsonContext.Default.FletchGeodataCompileResult, ct).ConfigureAwait(false);
         AppendGuiLog($"Compiled {AppConstants.FletchGeoDataFileName}: {result.GeositeCategories} GeoSite / {result.GeoipCategories} GeoIP ({result.FileSize} B, {result.CompileMs} ms).");
         return result;
     }
 
-    public async Task<FletchGeodataInspectResult> InspectFletchGeoDataAsync(
-        string? fgdPath = null,
-        CancellationToken ct = default)
+    public Task<FletchGeodataInspectResult> InspectFletchGeoDataAsync(string? fgdPath = null, CancellationToken ct = default)
     {
-        var bin = ResolveBinaryPathForCore(AppConstants.CoreTypeFletch);
-        if (string.IsNullOrEmpty(bin) || !File.Exists(bin))
-            throw new FileNotFoundException("Fletch core binary (fletch.exe) is not installed.");
-
+        var bin = RequireFletchBinary();
         var target = string.IsNullOrWhiteSpace(fgdPath) ? FletchGeoDataPath : Path.GetFullPath(fgdPath);
-        if (!File.Exists(target))
-            throw new FileNotFoundException($"Fletch GeoData file not found: {target}", target);
-
-        var (code, stdOut, stdErr) = await RunProcessSeparatedAsync(bin, ["geodata", "inspect", target], 15_000, ct).ConfigureAwait(false);
-        if (!string.IsNullOrWhiteSpace(stdOut))
-        {
-            try
-            {
-                var parsed = JsonSerializer.Deserialize(stdOut, DartJsonContext.Default.FletchGeodataInspectResult);
-                if (parsed != null)
-                    return parsed;
-            }
-            catch when (code != 0) { }
-        }
-
-        var errDetail = string.IsNullOrWhiteSpace(stdErr) ? stdOut : stdErr;
-        throw new InvalidOperationException(
-            string.IsNullOrWhiteSpace(errDetail)
-                ? $"fletch geodata inspect failed with exit code {code}."
-                : $"fletch geodata inspect failed: {errDetail}");
+        if (!File.Exists(target)) throw new FileNotFoundException($"Fletch GeoData file not found: {target}", target);
+        return RunFletchGeoCliAsync(bin, "inspect", ["geodata", "inspect", target], 15_000, DartJsonContext.Default.FletchGeodataInspectResult, ct, allowJsonOnNonZeroExit: true);
     }
 
-    public async Task<FletchGeodataInspectResult> UnpackFletchGeoDataOfflineAsync(
-        string zstPath,
-        string? outputPath = null,
-        CancellationToken ct = default)
+    public async Task<FletchGeodataInspectResult> UnpackFletchGeoDataOfflineAsync(string zstPath, string? outputPath = null, CancellationToken ct = default)
     {
-        var bin = ResolveBinaryPathForCore(AppConstants.CoreTypeFletch);
-        if (string.IsNullOrEmpty(bin) || !File.Exists(bin))
-            throw new FileNotFoundException("Fletch core binary (fletch.exe) is not installed.");
-
+        var bin = RequireFletchBinary();
         var src = Path.GetFullPath(zstPath);
-        if (!File.Exists(src))
-            throw new FileNotFoundException($"Compressed Fletch GeoData file not found: {src}", src);
-
+        if (!File.Exists(src)) throw new FileNotFoundException($"Compressed Fletch GeoData file not found: {src}", src);
         var target = string.IsNullOrWhiteSpace(outputPath) ? FletchGeoDataPath : Path.GetFullPath(outputPath);
-        var (code, stdOut, stdErr) = await RunProcessSeparatedAsync(
-            bin,
-            ["geodata", "unpack", src, "-o", target],
-            60_000,
-            ct).ConfigureAwait(false);
-        if (code != 0)
-        {
-            var errDetail = string.IsNullOrWhiteSpace(stdErr) ? stdOut : stdErr;
-            throw new InvalidOperationException(
-                string.IsNullOrWhiteSpace(errDetail)
-                    ? $"fletch geodata unpack failed with exit code {code}."
-                    : $"fletch geodata unpack failed: {errDetail}");
-        }
 
-        var result = JsonSerializer.Deserialize(stdOut, DartJsonContext.Default.FletchGeodataInspectResult)
-            ?? throw new InvalidDataException("fletch geodata unpack returned empty JSON output.");
-        if (!result.Crc32Ok)
-            throw new InvalidDataException("Unpacked fletch.fgd failed CRC32 integrity verification.");
+        var result = await RunFletchGeoCliAsync(bin, "unpack", ["geodata", "unpack", src, "-o", target], 60_000, DartJsonContext.Default.FletchGeodataInspectResult, ct).ConfigureAwait(false);
+        if (!result.Crc32Ok) throw new InvalidDataException("Unpacked fletch.fgd failed CRC32 integrity verification.");
         return result;
     }
 
@@ -898,9 +682,7 @@ public sealed partial class CoreManager : IDisposable
         var coreType = ActiveCoreType;
         var bin = ResolveBinaryPath();
         if (bin == null || !File.Exists(bin))
-            return (false, coreType == AppConstants.CoreTypeFletch
-                ? "Fletch core binary is not installed."
-                : "Mihomo core binary is not installed.");
+            return (false, $"{AppConstants.CoreDisplayName(coreType)} core binary is not installed.");
         EnsureAndCheckGeoData();
         return await CheckTempConfigAsync(bin, yamlContent, ct, coreType).ConfigureAwait(false);
     }
@@ -915,34 +697,22 @@ public sealed partial class CoreManager : IDisposable
             if (effectiveCore == AppConstants.CoreTypeFletch)
             {
                 var (code, output) = await RunCoreCommandAsync(
-                    binPath,
-                    ["--check", "--config", tempFile, "--workdir", CoreDataDirectory, "--log-format", "json"],
-                    15_000,
-                    ct).ConfigureAwait(false);
-                var cleanMsg = ExtractFletchCheckMessage(output);
-                return (code == 0, cleanMsg);
+                    binPath, ["--check", "--config", tempFile, "--workdir", CoreDataDirectory, "--log-format", "json"], 15_000, ct).ConfigureAwait(false);
+                return (code == 0, ExtractFletchCheckMessage(output));
             }
-
             var (mCode, mOutput) = await RunCoreCommandAsync(binPath, ["-t", "-f", tempFile, "-d", CoreDataDirectory], 15_000, ct).ConfigureAwait(false);
-            var ok = mCode == 0 && !ConfigErrorOutputRegex().IsMatch(mOutput);
-            return (ok, mOutput);
+            return (mCode == 0 && !ConfigErrorOutputRegex().IsMatch(mOutput), mOutput);
         }
-        finally
-        {
-            FileUtils.TryDelete(tempFile);
-        }
+        finally { FileUtils.TryDelete(tempFile); }
     }
 
     private static string ExtractFletchCheckMessage(string rawOutput)
     {
-        if (string.IsNullOrWhiteSpace(rawOutput))
-            return "";
+        if (string.IsNullOrWhiteSpace(rawOutput)) return "";
         string? lastMsg = null;
         foreach (var line in rawOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
             if (TryParseFletchLogEnvelope(line, out var env) && !string.IsNullOrWhiteSpace(env.Msg))
                 lastMsg = env.Msg;
-        }
         return lastMsg ?? rawOutput;
     }
 
@@ -950,39 +720,25 @@ public sealed partial class CoreManager : IDisposable
     {
         envelope = null!;
         var trimmed = rawLine.Trim();
-        if (trimmed.Length < 2 || trimmed[0] != '{' || trimmed[^1] != '}')
-            return false;
+        if (trimmed.Length < 2 || trimmed[0] != '{' || trimmed[^1] != '}') return false;
         try
         {
-            var parsed = JsonSerializer.Deserialize(trimmed, DartJsonContext.Default.FletchLogEnvelope);
-            if (parsed == null || string.IsNullOrEmpty(parsed.Msg))
-                return false;
-            envelope = parsed;
-            return true;
-        }
-        catch
-        {
+            if (JsonSerializer.Deserialize(trimmed, DartJsonContext.Default.FletchLogEnvelope) is { Msg: { Length: > 0 } } parsed)
+            {
+                envelope = parsed;
+                return true;
+            }
             return false;
         }
+        catch { return false; }
     }
 
-    public async Task StartAsync(
-        string yamlContent,
-        int mixedPort,
-        int clashApiPort,
-        bool enableTun,
-        ClashApiClient apiClient,
-        CancellationToken ct = default)
+    public async Task StartAsync(string yamlContent, int mixedPort, int clashApiPort, bool enableTun, ClashApiClient apiClient, CancellationToken ct = default)
     {
         var lang = _store.GetSettings().Language;
         var isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
-        // Always launch TUN-enabled mihomo via the LocalSystem DartTunService so Wintun driver
-        // initialization runs under NT AUTHORITY\SYSTEM (avoids Win11 user-Admin 0xC00002F0 failures,
-        // requires no GUI restart, and needs zero UAC prompts after one-time installation).
         var useElevatedHelper = enableTun;
 
-        // Authorize/connect the Dart TUN service BEFORE stopping any currently running core
-        // so canceling UAC never disrupts an existing connection.
         if (useElevatedHelper)
             await _tunHelper.EnsureConnectedAsync(RuntimeDirectory, ResolveBinaryPath(bypassCache: true), lang, ct).ConfigureAwait(false);
 
@@ -997,23 +753,14 @@ public sealed partial class CoreManager : IDisposable
                 : $"未找到 {coreDisplay} 内核文件，请前往「设置」检查运行内核。");
 
         if (await IsPortOpenAsync(mixedPort).ConfigureAwait(false))
-            throw new InvalidOperationException(isEn
-                ? $"Mixed proxy port {mixedPort} is already in use by another process."
-                : $"混合代理端口 {mixedPort} 已被其他程序占用。");
+            throw new InvalidOperationException(isEn ? $"Mixed proxy port {mixedPort} is already in use by another process." : $"混合代理端口 {mixedPort} 已被其他程序占用。");
         if (await IsPortOpenAsync(clashApiPort).ConfigureAwait(false))
-            throw new InvalidOperationException(isEn
-                ? $"Clash API port {clashApiPort} is already in use by another process."
-                : $"控制接口端口 {clashApiPort} 已被其他程序占用。");
+            throw new InvalidOperationException(isEn ? $"Clash API port {clashApiPort} is already in use by another process." : $"控制接口端口 {clashApiPort} 已被其他程序占用。");
 
         FileUtils.WriteTextAtomic(ConfigYamlPath, yamlContent);
 
-        string? fatalStartupError = null;
-        string? lastDiagnosticLine = null;
-        var tunLogReady = 0;
-        var tunRetrying = 0;
-        // Atomic startup state machine: 0 = Starting, 1 = Running, 2 = EarlyExited
-        var startState = 0;
-        var earlyExitCode = 0;
+        string? fatalStartupError = null, lastDiagnosticLine = null;
+        int tunLogReady = 0, tunRetrying = 0, startState = 0, earlyExitCode = 0; // startState: 0=Starting, 1=Running, 2=EarlyExited
 
         void HandleLine(string? raw)
         {
@@ -1029,17 +776,11 @@ public sealed partial class CoreManager : IDisposable
                     "debug" or "trace" => "debug",
                     _ => "info"
                 };
-                var displayLine = string.IsNullOrWhiteSpace(env.Component)
-                    ? env.Msg!
-                    : $"[{env.Component}] {env.Msg}";
-                var ts = env.Ts > 0
-                    ? DateTimeOffset.FromUnixTimeMilliseconds(env.Ts).ToLocalTime()
-                    : DateTimeOffset.Now;
+                var displayLine = string.IsNullOrWhiteSpace(env.Component) ? env.Msg! : $"[{env.Component}] {env.Msg}";
+                var ts = env.Ts > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(env.Ts).ToLocalTime() : DateTimeOffset.Now;
                 AppendStructuredLog(ts, normLvl, displayLine);
 
-                if (normLvl is "warning" or "error")
-                    Volatile.Write(ref lastDiagnosticLine, displayLine);
-
+                if (normLvl is "warning" or "error") Volatile.Write(ref lastDiagnosticLine, displayLine);
                 if (string.Equals(env.Event, "fatal", StringComparison.OrdinalIgnoreCase))
                     Interlocked.CompareExchange(ref fatalStartupError, displayLine, null);
                 else if (enableTun && string.Equals(env.Event, "tun_ready", StringComparison.OrdinalIgnoreCase))
@@ -1051,20 +792,10 @@ public sealed partial class CoreManager : IDisposable
             }
 
             AppendLog(clean);
-
-            var lvl = DetectLogLevel(clean);
-            if (lvl is "warning" or "error")
-                Volatile.Write(ref lastDiagnosticLine, clean);
-
-            if (clean.Contains("Start Tun interface timeout", StringComparison.OrdinalIgnoreCase))
-                Volatile.Write(ref tunRetrying, 1);
-
-            if (FatalPortListenRegex().IsMatch(clean) ||
-                (enableTun && FatalTunListenRegex().IsMatch(clean)) ||
-                clean.Contains("level=fatal", StringComparison.OrdinalIgnoreCase))
-            {
+            if (DetectLogLevel(clean) is "warning" or "error") Volatile.Write(ref lastDiagnosticLine, clean);
+            if (clean.Contains("Start Tun interface timeout", StringComparison.OrdinalIgnoreCase)) Volatile.Write(ref tunRetrying, 1);
+            if (FatalPortListenRegex().IsMatch(clean) || (enableTun && FatalTunListenRegex().IsMatch(clean)) || clean.Contains("level=fatal", StringComparison.OrdinalIgnoreCase))
                 Interlocked.CompareExchange(ref fatalStartupError, clean, null);
-            }
             if (enableTun && TunListeningRegex().IsMatch(clean))
             {
                 Volatile.Write(ref tunRetrying, 0);
@@ -1077,17 +808,11 @@ public sealed partial class CoreManager : IDisposable
             Volatile.Write(ref _helperLineHandler, HandleLine);
             Volatile.Write(ref _helperExitHandler, code =>
             {
-                if (Interlocked.CompareExchange(ref startState, 2, 0) == 0)
-                {
-                    Volatile.Write(ref earlyExitCode, code);
-                    return;
-                }
-                if (_runningViaHelper)
-                {
-                    _runningViaHelper = false;
-                    AppendLog($"[gui] Elevated core process exited unexpectedly (code {code}).");
-                    UnexpectedExit?.Invoke(code);
-                }
+                if (Interlocked.CompareExchange(ref startState, 2, 0) == 0) { Volatile.Write(ref earlyExitCode, code); return; }
+                if (!_runningViaHelper) return;
+                _runningViaHelper = false;
+                AppendLog($"[gui] Elevated core process exited unexpectedly (code {code}).");
+                UnexpectedExit?.Invoke(code);
             });
 
             await _tunHelper.StartCoreAsync(new TunHelperStartRequest
@@ -1099,74 +824,39 @@ public sealed partial class CoreManager : IDisposable
                 RuntimeDirectory = RuntimeDirectory,
                 EnableTun = enableTun
             }, ct).ConfigureAwait(false);
-
             _runningViaHelper = true;
         }
         else
         {
-            var existingSafe = Environment.GetEnvironmentVariable("SAFE_PATHS");
-            var safePaths = string.IsNullOrWhiteSpace(existingSafe)
-                ? RuntimeDirectory
-                : $"{existingSafe};{RuntimeDirectory}";
-            var psi = CreateCoreProcessStartInfo(bin, ConfigYamlPath, CoreDataDirectory, safePaths, isFletch);
-
-            var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            var proc = new Process { StartInfo = CreateCoreProcessStartInfo(bin, ConfigYamlPath, CoreDataDirectory, BuildSafePathsValue(), isFletch), EnableRaisingEvents = true };
             proc.OutputDataReceived += (_, e) => HandleLine(e.Data);
             proc.ErrorDataReceived += (_, e) => HandleLine(e.Data);
             proc.Exited += (_, _) =>
             {
                 var code = 0;
                 try { code = proc.ExitCode; } catch { }
-
-                if (Interlocked.CompareExchange(ref startState, 2, 0) == 0)
-                {
-                    Volatile.Write(ref earlyExitCode, code);
-                    return;
-                }
+                if (Interlocked.CompareExchange(ref startState, 2, 0) == 0) { Volatile.Write(ref earlyExitCode, code); return; }
 
                 var wasActive = false;
-                lock (_procLock)
-                {
-                    if (ReferenceEquals(_process, proc))
-                    {
-                        _process = null;
-                        wasActive = true;
-                    }
-                }
-                if (wasActive)
-                {
-                    try { proc.Dispose(); } catch { }
-                    AppendLog($"[gui] {coreDisplay} process exited unexpectedly (code {code}).");
-                    UnexpectedExit?.Invoke(code);
-                }
+                lock (_procLock) { if (ReferenceEquals(_process, proc)) { _process = null; wasActive = true; } }
+                if (!wasActive) return;
+                try { proc.Dispose(); } catch { }
+                AppendLog($"[gui] {coreDisplay} process exited unexpectedly (code {code}).");
+                UnexpectedExit?.Invoke(code);
             };
 
-            if (!proc.Start())
-            {
-                proc.Dispose();
-                throw new InvalidOperationException($"Failed to spawn {Path.GetFileName(bin)}.");
-            }
-
-            if (_jobHandle != 0)
-            {
-                try { Win32Native.AssignProcessToJobObject(_jobHandle, proc.Handle); } catch { }
-            }
+            if (!proc.Start()) { proc.Dispose(); throw new InvalidOperationException($"Failed to spawn {Path.GetFileName(bin)}."); }
+            if (_jobHandle != 0) try { Win32Native.AssignProcessToJobObject(_jobHandle, proc.Handle); } catch { }
 
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
-            lock (_procLock)
-            {
-                _process = proc;
-            }
+            lock (_procLock) _process = proc;
             _runningViaHelper = false;
         }
 
         var sw = Stopwatch.StartNew();
         var maxWaitMs = enableTun ? 35_000 : 12_000;
-        var lastMixedReady = false;
-        var lastApiReady = false;
-        var lastTunReady = !enableTun;
-        var apiVerified = false;
+        bool lastMixedReady = false, lastApiReady = false, apiVerified = false;
         var pollDelayMs = 15;
 
         try
@@ -1174,21 +864,17 @@ public sealed partial class CoreManager : IDisposable
             while (sw.ElapsedMilliseconds < maxWaitMs)
             {
                 ct.ThrowIfCancellationRequested();
-                var fatal = Volatile.Read(ref fatalStartupError);
-                if (fatal != null)
-                    throw new InvalidOperationException(fatal);
+                if (Volatile.Read(ref fatalStartupError) is { } fatal) throw new InvalidOperationException(fatal);
                 if (Volatile.Read(ref startState) == 2)
                 {
-                    if (Volatile.Read(ref fatalStartupError) == null)
-                        await Task.Delay(150, ct).ConfigureAwait(false);
+                    if (Volatile.Read(ref fatalStartupError) == null) await Task.Delay(150, ct).ConfigureAwait(false);
                     throw new InvalidOperationException(Volatile.Read(ref fatalStartupError) ?? $"Core exited early (code {Volatile.Read(ref earlyExitCode)}).");
                 }
 
                 var portsReady = Win32Native.AreLoopbackTcpPortsListening(mixedPort, clashApiPort);
                 if (portsReady)
                 {
-                    lastMixedReady = true;
-                    lastApiReady = true;
+                    lastMixedReady = lastApiReady = true;
                 }
                 else
                 {
@@ -1210,29 +896,19 @@ public sealed partial class CoreManager : IDisposable
                         {
                             var cfg = await apiClient.GetConfigsAsync(1500, ct).ConfigureAwait(false);
                             apiVerified = cfg != null;
-                            if (cfg?.Tun?.Enable == true)
-                                tunReady = true;
+                            if (cfg?.Tun?.Enable == true) tunReady = true;
                         }
                         catch { }
                     }
                 }
-                lastTunReady = tunReady;
 
                 if (portsReady && tunReady)
                 {
                     if (!apiVerified)
                     {
-                        try
-                        {
-                            var cfg = await apiClient.GetConfigsAsync(1500, ct).ConfigureAwait(false);
-                            apiVerified = cfg != null;
-                        }
-                        catch
-                        {
-                            apiVerified = false;
-                        }
+                        try { apiVerified = await apiClient.GetConfigsAsync(1500, ct).ConfigureAwait(false) != null; }
+                        catch { apiVerified = false; }
                     }
-
                     if (apiVerified)
                     {
                         if (Interlocked.CompareExchange(ref startState, 1, 0) != 0)
@@ -1243,7 +919,7 @@ public sealed partial class CoreManager : IDisposable
                 }
 
                 await Task.Delay(pollDelayMs, ct).ConfigureAwait(false);
-                pollDelayMs = pollDelayMs < 120 ? Math.Min(120, pollDelayMs * 2) : 120;
+                pollDelayMs = Math.Min(120, pollDelayMs * 2);
             }
 
             var diag = Volatile.Read(ref lastDiagnosticLine);
@@ -1253,19 +929,11 @@ public sealed partial class CoreManager : IDisposable
                 var detail = !lastMixedReady || !lastApiReady
                     ? (isEn ? "local proxy/API ports did not open" : "本地代理或控制端口未就绪")
                     : (isEn ? "Dart TUN adapter did not become ready" : "Dart TUN 虚拟网卡未就绪");
-                throw new TimeoutException(isEn
-                    ? $"Timed out waiting for Dart TUN ({detail}){suffix}"
-                    : $"等待 Dart TUN 就绪超时（{detail}）{suffix}");
+                throw new TimeoutException(isEn ? $"Timed out waiting for Dart TUN ({detail}){suffix}" : $"等待 Dart TUN 就绪超时（{detail}）{suffix}");
             }
-            throw new TimeoutException(isEn
-                ? $"Timed out waiting for local proxy ports to become ready.{suffix}"
-                : $"等待本地代理端口就绪超时。{suffix}");
+            throw new TimeoutException(isEn ? $"Timed out waiting for local proxy ports to become ready.{suffix}" : $"等待本地代理端口就绪超时。{suffix}");
         }
-        catch
-        {
-            await StopAsync().ConfigureAwait(false);
-            throw;
-        }
+        catch { await StopAsync().ConfigureAwait(false); throw; }
     }
 
     public async Task StopAsync()
@@ -1275,55 +943,37 @@ public sealed partial class CoreManager : IDisposable
 
         var wasHelper = _runningViaHelper;
         _runningViaHelper = false;
-        if (wasHelper)
-            await _tunHelper.StopCoreAsync().ConfigureAwait(false);
+        if (wasHelper) await _tunHelper.StopCoreAsync().ConfigureAwait(false);
 
         Process? proc;
-        lock (_procLock)
-        {
-            proc = _process;
-            _process = null;
-        }
-        if (proc != null)
-        {
-            await ElevatedTunHelperServer.TerminateCoreProcessGracefullyAsync(proc).ConfigureAwait(false);
-        }
+        lock (_procLock) { proc = _process; _process = null; }
+        if (proc != null) await ElevatedTunHelperServer.TerminateCoreProcessGracefullyAsync(proc).ConfigureAwait(false);
     }
 
     public void AppendGuiLog(string message) => AppendLog($"[gui] {message}");
 
-    private void AppendLog(string line) =>
-        AppendStructuredLog(DateTimeOffset.Now, DetectLogLevel(line), line);
+    private void AppendLog(string line) => AppendStructuredLog(DateTimeOffset.Now, DetectLogLevel(line), line);
 
     private void AppendStructuredLog(DateTimeOffset timestamp, string level, string line)
     {
-        var bounded = line.Length <= 2048 ? line : line[..2048];
         var entry = new LogEntry
         {
             Sequence = Interlocked.Increment(ref _logSeq),
             Timestamp = timestamp,
             Level = level,
-            Line = bounded
+            Line = line.Length <= 2048 ? line : line[..2048]
         };
-
         lock (_logLock)
         {
             _logs.AddLast(entry);
-            while (_logs.Count > 400)
-                _logs.RemoveFirst();
+            while (_logs.Count > 400) _logs.RemoveFirst();
         }
         LogAdded?.Invoke(entry);
     }
 
-    public List<LogEntry> GetRecentLogs()
-    {
-        lock (_logLock) return [.. _logs];
-    }
+    public List<LogEntry> GetRecentLogs() { lock (_logLock) return [.. _logs]; }
 
-    public void ClearLogs()
-    {
-        lock (_logLock) _logs.Clear();
-    }
+    public void ClearLogs() { lock (_logLock) _logs.Clear(); }
 
     internal static string DetectLogLevel(string line)
     {
@@ -1333,11 +983,9 @@ public sealed partial class CoreManager : IDisposable
             line.Contains("exited unexpectedly", StringComparison.OrdinalIgnoreCase) ||
             line.Contains(" error", StringComparison.OrdinalIgnoreCase))
             return "error";
-        if (line.Contains("level=warn", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains(" warning", StringComparison.OrdinalIgnoreCase))
+        if (line.Contains("level=warn", StringComparison.OrdinalIgnoreCase) || line.Contains(" warning", StringComparison.OrdinalIgnoreCase))
             return "warning";
-        if (line.Contains("level=debug", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains("level=trace", StringComparison.OrdinalIgnoreCase))
+        if (line.Contains("level=debug", StringComparison.OrdinalIgnoreCase) || line.Contains("level=trace", StringComparison.OrdinalIgnoreCase))
             return "debug";
         return "info";
     }
@@ -1351,28 +999,16 @@ public sealed partial class CoreManager : IDisposable
             await client.ConnectAsync("127.0.0.1", port, cts.Token).ConfigureAwait(false);
             return true;
         }
-        catch
-        {
-            return false;
-        }
+        catch { return false; }
     }
 
-    private async Task<(int ExitCode, string Output)> RunCoreCommandAsync(
-        string binPath,
-        IReadOnlyList<string> args,
-        int timeoutMs,
-        CancellationToken ct)
+    private async Task<(int ExitCode, string Output)> RunCoreCommandAsync(string binPath, IReadOnlyList<string> args, int timeoutMs, CancellationToken ct)
     {
         var (exitCode, stdOut, stdErr) = await RunProcessSeparatedAsync(binPath, args, timeoutMs, ct).ConfigureAwait(false);
-        var combined = $"{stdOut}\n{stdErr}".Trim();
-        return (exitCode, combined);
+        return (exitCode, $"{stdOut}\n{stdErr}".Trim());
     }
 
-    private async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessSeparatedAsync(
-        string binPath,
-        IReadOnlyList<string> args,
-        int timeoutMs,
-        CancellationToken ct)
+    private async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessSeparatedAsync(string binPath, IReadOnlyList<string> args, int timeoutMs, CancellationToken ct)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeoutMs);
@@ -1389,23 +1025,15 @@ public sealed partial class CoreManager : IDisposable
             StandardErrorEncoding = Encoding.UTF8
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
-
-        var existingSafe = Environment.GetEnvironmentVariable("SAFE_PATHS");
-        psi.Environment["SAFE_PATHS"] = string.IsNullOrWhiteSpace(existingSafe)
-            ? RuntimeDirectory
-            : $"{existingSafe};{RuntimeDirectory}";
+        psi.Environment["SAFE_PATHS"] = BuildSafePathsValue();
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start core process.");
-        if (_jobHandle != 0)
-        {
-            try { Win32Native.AssignProcessToJobObject(_jobHandle, proc.Handle); } catch { }
-        }
+        if (_jobHandle != 0) try { Win32Native.AssignProcessToJobObject(_jobHandle, proc.Handle); } catch { }
         try
         {
             var stdOutTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
             var stdErrTask = proc.StandardError.ReadToEndAsync(cts.Token);
             await Task.WhenAll(stdOutTask, stdErrTask, proc.WaitForExitAsync(cts.Token)).ConfigureAwait(false);
-
             return (proc.ExitCode, StripAnsi(stdOutTask.Result).Trim(), StripAnsi(stdErrTask.Result).Trim());
         }
         catch (OperationCanceledException)
@@ -1415,21 +1043,16 @@ public sealed partial class CoreManager : IDisposable
         }
     }
 
-    public static string StripAnsi(string s)
-    {
-        if (string.IsNullOrEmpty(s) || s.IndexOf('\x1b') < 0)
-            return s;
-        return AnsiRegex().Replace(s, "");
-    }
+    public static string StripAnsi(string s) =>
+        string.IsNullOrEmpty(s) || s.IndexOf('\x1b') < 0 ? s : AnsiRegex().Replace(s, "");
 
     private void CleanupRetiredCoresOnce()
     {
         var marker = Path.Combine(RuntimeDirectory, ".retired-core-cleanup-v1");
         if (File.Exists(marker)) return;
-
         try
         {
-            foreach (var oldDir in new[] { "singbox", "sing-box" })
+            foreach (var oldDir in (ReadOnlySpan<string>)["singbox", "sing-box"])
             {
                 var p = Path.Combine(RuntimeDirectory, oldDir);
                 if (Directory.Exists(p) && (new DirectoryInfo(p).Attributes & FileAttributes.ReparsePoint) == 0)
@@ -1446,40 +1069,30 @@ public sealed partial class CoreManager : IDisposable
     {
         var marker = Path.Combine(RuntimeDirectory, ".layout-migrated-v2");
         if (File.Exists(marker)) return;
-
-        CleanupLegacyExternalUiDirectory();
         try
         {
-            // Migrate legacy runtime\mihomo\* and runtime\* files into shared runtime\core\* seamlessly
-            string[] legacyDirs = [LegacyMihomoRuntimeDirectory, RuntimeDirectory];
-            foreach (var srcDir in legacyDirs)
+            var legacyUi = Path.Combine(RuntimeDirectory, "ui");
+            if (Directory.Exists(legacyUi)) Directory.Delete(legacyUi, recursive: true);
+        }
+        catch { }
+
+        try
+        {
+            foreach (var srcDir in (ReadOnlySpan<string>)[LegacyMihomoRuntimeDirectory, RuntimeDirectory])
             {
                 if (!Directory.Exists(srcDir)) continue;
-
-                var legacyBin = Path.Combine(srcDir, AppConstants.MihomoBinaryName);
-                var targetBin = Path.Combine(CoreDataDirectory, AppConstants.MihomoBinaryName);
-                if (File.Exists(legacyBin) && !File.Exists(targetBin))
-                    File.Copy(legacyBin, targetBin);
-
-                foreach (var gf in AllGeoFiles)
+                void CopyIfMissing(string fileName, Func<string, bool>? isValid = null)
                 {
-                    var legacyGeo = Path.Combine(srcDir, gf);
-                    var targetGeo = Path.Combine(CoreDataDirectory, gf);
-                    if (!File.Exists(targetGeo) && FileUtils.IsValidGeoDataFile(legacyGeo))
-                        File.Copy(legacyGeo, targetGeo);
+                    var (src, dst) = (Path.Combine(srcDir, fileName), Path.Combine(CoreDataDirectory, fileName));
+                    if (!File.Exists(dst) && (isValid != null ? isValid(src) : File.Exists(src)))
+                        File.Copy(src, dst);
                 }
 
-                var legacyFgd = Path.Combine(srcDir, AppConstants.FletchGeoDataFileName);
-                if (!File.Exists(FletchGeoDataPath) && FileUtils.IsValidFletchGeoFile(legacyFgd))
-                    File.Copy(legacyFgd, FletchGeoDataPath);
-
-                foreach (var extra in new[] { "geodata-meta.json", "cache.db" })
-                {
-                    var legacyExtra = Path.Combine(srcDir, extra);
-                    var targetExtra = Path.Combine(CoreDataDirectory, extra);
-                    if (File.Exists(legacyExtra) && !File.Exists(targetExtra))
-                        File.Copy(legacyExtra, targetExtra);
-                }
+                CopyIfMissing(AppConstants.MihomoBinaryName);
+                foreach (var gf in AllGeoFiles) CopyIfMissing(gf, FileUtils.IsValidGeoDataFile);
+                CopyIfMissing(AppConstants.FletchGeoDataFileName, FileUtils.IsValidFletchGeoFile);
+                CopyIfMissing("geodata-meta.json");
+                CopyIfMissing("cache.db");
             }
             File.WriteAllText(marker, "1\n");
         }
@@ -1491,7 +1104,6 @@ public sealed partial class CoreManager : IDisposable
         StopAsync().GetAwaiter().GetResult();
         _tunHelper.Dispose();
         var job = Interlocked.Exchange(ref _jobHandle, 0);
-        if (job != 0)
-            Win32Native.CloseHandle(job);
+        if (job != 0) Win32Native.CloseHandle(job);
     }
 }

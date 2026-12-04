@@ -47,18 +47,12 @@ public sealed partial class DnsView : Page, IShellPage
     private DropDownButton _typeDropDown = null!;
     private Action<bool, string> _syncTypeDropDown = null!;
 
-    private readonly CommandBar _cmdBar = new()
-    {
-        DefaultLabelPosition = CommandBarDefaultLabelPosition.Right,
-        Background = UiKit.BrushOf(Microsoft.UI.Colors.Transparent),
-        VerticalAlignment = VerticalAlignment.Center
-    };
     private readonly AppBarToggleButton _pauseCmd = new() { Icon = new SymbolIcon(Symbol.Pause), AccessKey = "U" };
     private readonly AppBarButton _resetCmd = new() { Icon = new SymbolIcon(Symbol.ClearSelection), Visibility = Visibility.Collapsed, AccessKey = "C" };
     private readonly AppBarButton _clearListCmd = new() { Icon = new SymbolIcon(Symbol.Clear), AccessKey = "L" };
     private readonly AppBarButton _clearCacheCmd = new() { Icon = new SymbolIcon(Symbol.Refresh), AccessKey = "D" };
-    private readonly MenuFlyoutItem _flushDnsItem = new() { Icon = UiKit.FluentIcon("\uE72C", 14) };
-    private readonly MenuFlyoutItem _flushFakeIpItem = new() { Icon = UiKit.FluentIcon("\uE74D", 14) };
+    private MenuFlyoutItem _flushDnsItem = null!;
+    private MenuFlyoutItem _flushFakeIpItem = null!;
 
     private Action<double> _applyToolbarWidth = null!;
     private readonly Border _emptyHost = new() { Visibility = Visibility.Collapsed };
@@ -183,8 +177,7 @@ public sealed partial class DnsView : Page, IShellPage
         {
             _suppressFilterEvents = true;
             _searchBox.Text = "";
-            _srcFilter = "";
-            _typeFilter = "";
+            _srcFilter = _typeFilter = "";
             _suppressFilterEvents = false;
             ApplyInMemoryFilterOrRefresh();
         };
@@ -200,44 +193,32 @@ public sealed partial class DnsView : Page, IShellPage
             _clearListCmd.IsEnabled = _ctrl.Core.IsRunning && (_lastSnap?.Supported ?? true);
         };
 
-        _flushDnsItem.Click += (_, _) => _ = RunCacheFlushAsync(
+        _flushDnsItem = UiKit.MakeBoundMenuItem("\uE72C", () => _ = RunCacheFlushAsync(
             () => _ctrl.Api.FlushDnsCacheAsync(),
             "DNS cache flushed.", "已刷新内核 DNS 缓存。",
-            "Active core does not support DNS cache flush.", "当前内核不支持刷新 DNS 缓存。");
-
-        _flushFakeIpItem.Click += (_, _) => _ = RunCacheFlushAsync(
+            "Active core does not support DNS cache flush.", "当前内核不支持刷新 DNS 缓存。"));
+        _flushFakeIpItem = UiKit.MakeBoundMenuItem("\uE74D", () => _ = RunCacheFlushAsync(
             () => _ctrl.Api.FlushFakeIpCacheAsync(),
             "Fake-IP cache pool flushed.", "已清空 Fake-IP 映射缓存池。",
-            "Active core does not support Fake-IP flush.", "当前内核不支持清空 Fake-IP 缓存。");
+            "Active core does not support Fake-IP flush.", "当前内核不支持清空 Fake-IP 缓存。"));
 
         var cacheFlyout = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
         cacheFlyout.Items.Add(_flushDnsItem);
         cacheFlyout.Items.Add(_flushFakeIpItem);
         _clearCacheCmd.Flyout = cacheFlyout;
 
-        _cmdBar.PrimaryCommands.Add(_pauseCmd);
-        _cmdBar.PrimaryCommands.Add(_resetCmd);
-        _cmdBar.PrimaryCommands.Add(_clearListCmd);
-        _cmdBar.PrimaryCommands.Add(_clearCacheCmd);
-
+        var cmdBar = UiKit.CreateCommandBar(_pauseCmd, _resetCmd, _clearListCmd, _clearCacheCmd);
         var (toolbarGrid, applyToolbarWidth) = UiKit.CreateReflowHeaderBar(
-            UiKit.HStack(8, _searchBox, _srcDropDown, _typeDropDown), _cmdBar, wrapBelowWidth: 680, columnSpacing: 8, rowSpacing: 8);
+            UiKit.HStack(8, _searchBox, _srcDropDown, _typeDropDown), cmdBar, wrapBelowWidth: 680, columnSpacing: 8, rowSpacing: 8);
         _applyToolbarWidth = applyToolbarWidth;
 
-        _rowFactory = new PooledElementFactory(
+        (_rowsRepeater, _rowFactory) = UiKit.CreatePooledRepeater(
             () => new DnsRowControl(
                 domain => _searchBox.Text = domain,
                 text => UiKit.CopyTextWithToast(text, _ctrl, "Copied DNS record.", "已复制 DNS 记录。")),
-            el => (el as DnsRowControl)?.Clear(),
-            maxPool: 16);
-
-        _rowsRepeater = new ItemsRepeater { Layout = new StackLayout { Spacing = 4 }, ItemTemplate = _rowFactory };
-        _rowsRepeater.ElementPrepared += (_, e) =>
-        {
-            if (e.Element is DnsRowControl row && e.Index >= 0 && e.Index < _currentFiltered.Count)
-                row.Bind(_currentFiltered[e.Index], _ctrl.Store.CurrentLanguage == "en");
-        };
-        _rowsRepeater.ElementClearing += (_, e) => (e.Element as DnsRowControl)?.Clear();
+            (row, idx) => { if (idx >= 0 && idx < _currentFiltered.Count) row.Bind(_currentFiltered[idx], _ctrl.Store.CurrentLanguage == "en"); },
+            row => row.Clear(),
+            spacing: 4, maxPool: 16);
 
         Content = UiKit.VStack(8, _kpiGrid, UiKit.MakePanel(toolbarGrid, new Thickness(10, 2, 6, 2)), _emptyHost, _rowsRepeater);
 
@@ -251,19 +232,11 @@ public sealed partial class DnsView : Page, IShellPage
     {
         var isEn = lang == "en";
         if (!_ctrl.Core.IsRunning)
-        {
             ApplyStoppedState(isEn);
-        }
         else if (_ctrl.LastDnsSnapshot is { } cached)
-        {
             ApplySnapshotToUi(cached, isEn);
-        }
         else
-        {
-            ShowEmpty(isEn
-                ? "Loading live DNS query records..."
-                : "正在读取实时 DNS 解析记录...");
-        }
+            ShowEmpty(isEn ? "Loading live DNS query records..." : "正在读取实时 DNS 解析记录...");
         _hasInitialRender = true;
     }
 
@@ -340,21 +313,13 @@ public sealed partial class DnsView : Page, IShellPage
         }
     }
 
-    private void ShowEmpty(string message)
-    {
-        _lastBoundCount = 0;
-        _rowsRepeater.ItemsSource = null;
-        _rowsRepeater.MinHeight = 0;
-        _rowsRepeater.Visibility = Visibility.Collapsed;
-        _emptyHost.Child = UiKit.MakeEmptyPanel(message);
-        _emptyHost.Visibility = Visibility.Visible;
-    }
+    private void ShowEmpty(string message) =>
+        UiKit.SyncRepeaterWithEmpty(_rowsRepeater, _emptyHost, 0, ref _lastBoundCount, 0, message, static (_, _) => { });
 
     private void ApplyStoppedState(bool isEn)
     {
         for (var i = 0; i < 4; i++) _kpiValues[i].Text = "0";
-        _clearCacheCmd.IsEnabled = false;
-        _clearListCmd.IsEnabled = false;
+        _clearCacheCmd.IsEnabled = _clearListCmd.IsEnabled = false;
         ResetViewState();
         ShowEmpty(isEn
             ? "Core is not running. Start it to inspect live DNS queries and flush DNS/Fake-IP caches."
@@ -396,37 +361,22 @@ public sealed partial class DnsView : Page, IShellPage
         var hitPct = realQueries > 0 ? (int)Math.Round(snap.CacheHits * 100.0 / realQueries) : 0;
         _kpiValues[3].Text = realQueries > 0 ? $"{snap.TotalQueries} · {hitPct}%" : snap.TotalQueries.ToString();
 
-        if (_currentFiltered.Count == 0)
-        {
-            ShowEmpty(snap.Records.Count == 0
-                ? (isEn ? "No DNS queries recorded yet." : "暂无 DNS 解析记录，访问网页后将自动显示。")
-                : (isEn ? "No DNS records match the current filter." : "未找到匹配当前筛选条件的 DNS 记录。"));
-            return;
-        }
-
-        _emptyHost.Visibility = Visibility.Collapsed;
-        _rowsRepeater.MinHeight = Math.Min(_currentFiltered.Count * 52.0, Math.Max(160.0, _lastViewportHeight - 170.0));
-        _rowsRepeater.Visibility = Visibility.Visible;
-        UiKit.SyncRepeater(_rowsRepeater, _currentFiltered.Count, ref _lastBoundCount, (el, idx) =>
-        {
-            if (el is DnsRowControl row && idx < _currentFiltered.Count)
-                row.Bind(_currentFiltered[idx], isEn);
-        });
+        var emptyMsg = snap.Records.Count == 0
+            ? (isEn ? "No DNS queries recorded yet." : "暂无 DNS 解析记录，访问网页后将自动显示。")
+            : (isEn ? "No DNS records match the current filter." : "未找到匹配当前筛选条件的 DNS 记录。");
+        var minH = Math.Min(_currentFiltered.Count * 52.0, Math.Max(160.0, _lastViewportHeight - 170.0));
+        UiKit.SyncRepeaterWithEmpty(
+            _rowsRepeater, _emptyHost, _currentFiltered.Count, ref _lastBoundCount, minH, emptyMsg,
+            (el, idx) => { if (el is DnsRowControl row && idx < _currentFiltered.Count) row.Bind(_currentFiltered[idx], isEn); });
     }
 
-    public async Task RefreshAsync(bool forceLive = false)
+    private async Task RefreshAsync(bool forceLive = false)
     {
         if (!_initialized || !_isActive) return;
         var seq = ++_refreshSeq;
-        if (!forceLive && _hasInitialRender && UiKit.AreAnimationsEnabled())
-        {
-            var rem = 380 - (Environment.TickCount64 - _enteredTick);
-            if (rem > 0)
-            {
-                await Task.Delay((int)rem);
-                if (seq != _refreshSeq || !_isActive) return;
-            }
-        }
+        if (!await UiKit.WaitEntranceSettleAsync(_enteredTick, forceLive || !_hasInitialRender, () => seq == _refreshSeq && _isActive))
+            return;
+
         var lang = _ctrl.Store.CurrentLanguage;
         var isEn = lang == "en";
         ApplyStaticLabels(lang);
@@ -439,8 +389,7 @@ public sealed partial class DnsView : Page, IShellPage
 
         if (_pauseCmd.IsChecked == true && !forceLive)
         {
-            if (_lastSnap != null)
-                ApplySnapshotToUi(_lastSnap, isEn);
+            if (_lastSnap != null) ApplySnapshotToUi(_lastSnap, isEn);
             return;
         }
 
@@ -472,34 +421,17 @@ public sealed partial class DnsView : Page, IShellPage
         public DnsRowControl(Action<string> onFilterDomain, Action<string> onCopyRecord)
         {
             UiKit.StyleCardPanel(this, new Thickness(10, 6, 10, 6), 6);
-            ColumnSpacing = 12;
-            _answerText.HorizontalAlignment = HorizontalAlignment.Right;
-            _latencyText.HorizontalAlignment = HorizontalAlignment.Right;
+            _answerText.HorizontalAlignment = _latencyText.HorizontalAlignment = HorizontalAlignment.Right;
 
             _domainBtn.Click += (_, _) => { if (!string.IsNullOrEmpty(_boundDomain)) onFilterDomain(_boundDomain); };
-            _copyBtn = new Button
-            {
-                Content = UiKit.FluentIcon("\uE8C8", 11),
-                Padding = new Thickness(8, 6, 8, 6),
-                CornerRadius = new CornerRadius(6),
-                VerticalAlignment = VerticalAlignment.Center
-            };
+            _copyBtn = UiKit.MakeIconButton("\uE8C8", out _, iconSize: 11, boxSize: 28);
             _copyBtn.Click += (_, _) => { if (!string.IsNullOrEmpty(_boundCopyText)) onCopyRecord(_boundCopyText); };
 
             var leftStack = UiKit.VStack(2, UiKit.HStack(6, _srcBadge, _typeBadge, _domainBtn), _metaText);
             var rightStack = UiKit.VStack(2, _answerText, _latencyText);
             rightStack.HorizontalAlignment = HorizontalAlignment.Right;
             rightStack.VerticalAlignment = VerticalAlignment.Center;
-
-            ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.3, GridUnitType.Star) });
-            ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            SetColumn(leftStack, 0);
-            SetColumn(rightStack, 1);
-            SetColumn(_copyBtn, 2);
-            Children.Add(leftStack);
-            Children.Add(rightStack);
-            Children.Add(_copyBtn);
+            UiKit.InitCols(this, "1.3*,1*,Auto", 12, leftStack, rightStack, _copyBtn);
         }
 
         public void Bind(DnsRecordItem item, bool isEn)
@@ -537,10 +469,6 @@ public sealed partial class DnsView : Page, IShellPage
             UiKit.SetA11y(_copyBtn, isEn ? $"Copy {item.Domain}" : $"复制 {item.Domain} 解析记录");
         }
 
-        public void Clear()
-        {
-            _boundDomain = "";
-            _boundCopyText = "";
-        }
+        public void Clear() => _boundDomain = _boundCopyText = "";
     }
 }

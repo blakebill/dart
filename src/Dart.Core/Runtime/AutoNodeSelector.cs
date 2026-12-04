@@ -1,10 +1,6 @@
 namespace Dart.Core.Runtime;
 
-/// <summary>
-/// Stateful selector with sliding delay cache and hysteresis for the managed <c>♻️ Auto</c> group.
-/// Ensures the currently active node is always probed alongside each rotating batch and prevents
-/// flapping across nodes unless the current node fails or a challenger is meaningfully faster.
-/// </summary>
+/// <summary>Stateful selector with sliding delay cache and hysteresis for the managed <c>♻️ Auto</c> group.</summary>
 public sealed class AutoNodeSelector
 {
     public const int DefaultSwitchToleranceMs = 30;
@@ -28,41 +24,42 @@ public sealed class AutoNodeSelector
         IReadOnlyList<string> routableNodes,
         string? currentNode,
         string? pinnedNode,
-        bool forceAll)
+        bool forceAll,
+        int? maxBatchOverride = null)
     {
-        if (routableNodes.Count == 0)
-            return [];
+        if (routableNodes.Count == 0) return [];
 
-        var batchSize = forceAll || routableNodes.Count <= 16
+        var defaultBatchSize = forceAll || routableNodes.Count <= 16
             ? routableNodes.Count
             : Math.Max(16, (int)Math.Ceiling(routableNodes.Count / 10.0));
+        var batchSize = !forceAll && maxBatchOverride is > 0
+            ? Math.Min(routableNodes.Count, maxBatchOverride.Value)
+            : defaultBatchSize;
 
         var batch = new List<string>(batchSize + 2);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var nodeSet = new HashSet<string>(routableNodes, StringComparer.Ordinal);
 
-        if (!string.IsNullOrWhiteSpace(currentNode) && nodeSet.Contains(currentNode) && seen.Add(currentNode))
-            batch.Add(currentNode);
+        void TryAdd(string? node)
+        {
+            if (!string.IsNullOrWhiteSpace(node) && nodeSet.Contains(node) && seen.Add(node))
+                batch.Add(node);
+        }
 
-        if (!string.IsNullOrWhiteSpace(pinnedNode) && nodeSet.Contains(pinnedNode) && seen.Add(pinnedNode))
-            batch.Add(pinnedNode);
+        TryAdd(currentNode);
+        TryAdd(pinnedNode);
 
         lock (_gate)
         {
-            if (_cursor >= routableNodes.Count)
-                _cursor = 0;
-
+            if (_cursor >= routableNodes.Count) _cursor = 0;
             var inspected = 0;
             while (batch.Count < batchSize && inspected < routableNodes.Count)
             {
-                var candidate = routableNodes[(_cursor + inspected) % routableNodes.Count];
-                inspected++;
-                if (seen.Add(candidate))
-                    batch.Add(candidate);
+                var candidate = routableNodes[(_cursor + inspected++) % routableNodes.Count];
+                if (seen.Add(candidate)) batch.Add(candidate);
             }
             _cursor = (_cursor + Math.Max(1, inspected)) % routableNodes.Count;
         }
-
         return batch;
     }
 
@@ -71,10 +68,8 @@ public sealed class AutoNodeSelector
         lock (_gate)
         {
             foreach (var (name, delay) in samples)
-            {
                 if (!string.IsNullOrWhiteSpace(name))
                     _samples[name] = (delay is > 0 ? delay : null, nowMs);
-            }
         }
     }
 
@@ -86,8 +81,7 @@ public sealed class AutoNodeSelector
         double toleranceRatio = DefaultSwitchToleranceRatio,
         long sampleTtlMs = DefaultSampleTtlMs)
     {
-        if (routableNodes.Count == 0)
-            return null;
+        if (routableNodes.Count == 0) return null;
 
         lock (_gate)
         {
@@ -99,38 +93,21 @@ public sealed class AutoNodeSelector
             foreach (var name in routableNodes)
             {
                 var isCurrent = !string.IsNullOrEmpty(currentNode) && string.Equals(name, currentNode, StringComparison.Ordinal);
-                if (isCurrent)
-                    currentInRoutable = true;
+                if (isCurrent) currentInRoutable = true;
 
-                if (!_samples.TryGetValue(name, out var sample))
-                    continue;
-                if (nowMs - sample.ObservedAtMs > sampleTtlMs)
-                    continue;
-
-                if (isCurrent)
-                    currentDelay = sample.DelayMs;
+                if (!_samples.TryGetValue(name, out var sample) || nowMs - sample.ObservedAtMs > sampleTtlMs) continue;
+                if (isCurrent) currentDelay = sample.DelayMs;
 
                 if (sample.DelayMs is > 0 && sample.DelayMs.Value < bestDelay)
-                {
-                    bestDelay = sample.DelayMs.Value;
-                    bestName = name;
-                }
+                    (bestDelay, bestName) = (sample.DelayMs.Value, name);
             }
 
-            if (bestName == null)
-                return null;
-
-            // Current node missing, not in routable set, or failed its probe -> fail over immediately
-            if (!currentInRoutable || currentDelay is not > 0)
-                return bestName;
-
-            if (string.Equals(bestName, currentNode, StringComparison.Ordinal))
-                return currentNode;
+            if (bestName == null) return null;
+            if (!currentInRoutable || currentDelay is not > 0) return bestName;
+            if (string.Equals(bestName, currentNode, StringComparison.Ordinal)) return currentNode;
 
             var requiredImprovement = Math.Max(toleranceMs, (int)Math.Round(currentDelay.Value * toleranceRatio));
-            return bestDelay + requiredImprovement <= currentDelay.Value
-                ? bestName
-                : currentNode;
+            return bestDelay + requiredImprovement <= currentDelay.Value ? bestName : currentNode;
         }
     }
 }

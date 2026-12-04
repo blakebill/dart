@@ -23,11 +23,8 @@ public sealed class ProfileHistoryStore
         Directory.CreateDirectory(DirectoryPath);
     }
 
-    private string EntryPath(string profileId)
-    {
-        var hash = FileUtils.Sha256Hex(profileId)[..32];
-        return Path.Combine(DirectoryPath, $"{hash}.json.gz");
-    }
+    private string EntryPath(string profileId) =>
+        Path.Combine(DirectoryPath, $"{FileUtils.Sha256Hex(profileId)[..32]}.json.gz");
 
     public bool Has(string? profileId)
     {
@@ -37,8 +34,7 @@ public sealed class ProfileHistoryStore
             var path = EntryPath(profileId);
             if (!File.Exists(path)) return false;
             var info = new FileInfo(path);
-            var ageMs = (DateTimeOffset.UtcNow - info.LastWriteTimeUtc).TotalMilliseconds;
-            if (ageMs > MaxAgeMs || info.Length > MaxSingleFileBytes)
+            if ((DateTimeOffset.UtcNow - info.LastWriteTimeUtc).TotalMilliseconds > MaxAgeMs || info.Length > MaxSingleFileBytes)
             {
                 FileUtils.TryDelete(path);
                 return false;
@@ -59,19 +55,14 @@ public sealed class ProfileHistoryStore
                 Profile = previousProfile
             };
             var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(envelope, DartJsonContext.Compact.ProfileHistoryEnvelope);
-            if (jsonBytes.Length > MaxUncompressedBytes)
-                return;
+            if (jsonBytes.Length > MaxUncompressedBytes) return;
 
             using var ms = new MemoryStream();
             using (var gz = new GZipStream(ms, CompressionLevel.Fastest, leaveOpen: true))
-            {
                 gz.Write(jsonBytes, 0, jsonBytes.Length);
-            }
-            var compressed = ms.ToArray();
-            if (compressed.Length > MaxSingleFileBytes)
-                return;
+            if (ms.Length > MaxSingleFileBytes) return;
 
-            FileUtils.WriteBytesAtomic(EntryPath(previousProfile.Id), compressed);
+            FileUtils.WriteBytesAtomic(EntryPath(previousProfile.Id), ms.GetBuffer().AsSpan(0, (int)ms.Length));
             PruneLocked();
         }
     }
@@ -96,21 +87,14 @@ public sealed class ProfileHistoryStore
                     while ((read = gz.Read(buffer, 0, 65536)) > 0)
                     {
                         total += read;
-                        if (total > MaxUncompressedBytes)
-                            throw new InvalidDataException("Profile history exceeds uncompressed safety limit.");
+                        if (total > MaxUncompressedBytes) throw new InvalidDataException("Profile history exceeds uncompressed safety limit.");
                         outMs.Write(buffer, 0, read);
                     }
                 }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(buffer);
-                }
+                finally { ArrayPool<byte>.Shared.Return(buffer); }
 
-                var env = JsonSerializer.Deserialize(
-                    outMs.GetBuffer().AsSpan(0, (int)outMs.Length),
-                    DartJsonContext.Compact.ProfileHistoryEnvelope);
-                if (env?.Profile == null || env.Version != HistoryVersion)
-                    return null;
+                var env = JsonSerializer.Deserialize(outMs.GetBuffer().AsSpan(0, (int)outMs.Length), DartJsonContext.Compact.ProfileHistoryEnvelope);
+                if (env?.Profile == null || env.Version != HistoryVersion) return null;
                 if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - env.SavedAt > MaxAgeMs)
                 {
                     FileUtils.TryDelete(path);
@@ -118,11 +102,7 @@ public sealed class ProfileHistoryStore
                 }
                 return env.Profile;
             }
-            catch
-            {
-                FileUtils.TryDelete(path);
-                return null;
-            }
+            catch { FileUtils.TryDelete(path); return null; }
         }
     }
 
@@ -132,10 +112,7 @@ public sealed class ProfileHistoryStore
         lock (_gate) FileUtils.TryDelete(EntryPath(profileId));
     }
 
-    public void Prune()
-    {
-        lock (_gate) PruneLocked();
-    }
+    public void Prune() { lock (_gate) PruneLocked(); }
 
     private void PruneLocked()
     {
@@ -148,8 +125,7 @@ public sealed class ProfileHistoryStore
             var info = new FileInfo(file);
             if (!info.Name.EndsWith(".json.gz", StringComparison.OrdinalIgnoreCase))
             {
-                if ((now - info.LastWriteTimeUtc).TotalHours > 24)
-                    FileUtils.TryDelete(file);
+                if ((now - info.LastWriteTimeUtc).TotalHours > 24) FileUtils.TryDelete(file);
                 continue;
             }
             if ((now - info.LastWriteTimeUtc).TotalMilliseconds > MaxAgeMs || info.Length > MaxSingleFileBytes)
@@ -160,13 +136,9 @@ public sealed class ProfileHistoryStore
             validFiles.Add(info);
         }
 
-        validFiles.Sort((a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
+        validFiles.Sort(static (a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
         long cumulative = 0;
         foreach (var info in validFiles)
-        {
-            cumulative += info.Length;
-            if (cumulative > MaxTotalBytes)
-                FileUtils.TryDelete(info.FullName);
-        }
+            if ((cumulative += info.Length) > MaxTotalBytes) FileUtils.TryDelete(info.FullName);
     }
 }

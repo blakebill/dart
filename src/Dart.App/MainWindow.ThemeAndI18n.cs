@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Windows.UI.ViewManagement;
 
 namespace Dart.App;
@@ -21,68 +22,44 @@ public sealed partial class MainWindow
             _ = RefreshShellAndActiveTabAsync();
     }
 
-    private void OnHighContrastChanged(AccessibilitySettings sender, object args)
-    {
+    private void OnHighContrastChanged(AccessibilitySettings sender, object args) =>
         _dispatcher.TryEnqueue(() =>
         {
             if (_allowRealDestroy) return;
             ApplyConfiguredTheme();
-            _ = RefreshShellAndActiveTabAsync();
+            _ = RefreshShellAndActiveTabAsync(forceImmediate: true);
         });
-    }
 
     public void ApplyConfiguredTheme()
     {
         var pref = _ctrl.Store.CurrentTheme;
-        if (_a11ySettings.HighContrast)
+        RootGrid.RequestedTheme = _a11ySettings.HighContrast ? ElementTheme.Default : pref switch
         {
-            RootGrid.RequestedTheme = ElementTheme.Default;
-        }
-        else
-        {
-            RootGrid.RequestedTheme = pref switch
-            {
-                "light" => ElementTheme.Light,
-                "dark" => ElementTheme.Dark,
-                _ => ElementTheme.Default
-            };
-        }
+            "light" => ElementTheme.Light,
+            "dark" => ElementTheme.Dark,
+            _ => ElementTheme.Default
+        };
         UpdateEffectiveThemePalette();
     }
 
     private void UpdateEffectiveThemePalette()
     {
         var pref = _ctrl.Store.CurrentTheme;
-        bool isDark;
-        if (_a11ySettings.HighContrast)
+        var actualDark = RootGrid.ActualTheme == ElementTheme.Default
+            ? Application.Current.RequestedTheme == ApplicationTheme.Dark
+            : RootGrid.ActualTheme == ElementTheme.Dark;
+        var isDark = _a11ySettings.HighContrast ? actualDark : pref switch
         {
-            isDark = RootGrid.ActualTheme == ElementTheme.Default
-                ? Application.Current.RequestedTheme == ApplicationTheme.Dark
-                : RootGrid.ActualTheme == ElementTheme.Dark;
-        }
-        else
-        {
-            isDark = pref switch
-            {
-                "dark" => true,
-                "light" => false,
-                _ => RootGrid.ActualTheme == ElementTheme.Default
-                    ? Application.Current.RequestedTheme == ApplicationTheme.Dark
-                    : RootGrid.ActualTheme == ElementTheme.Dark
-            };
-        }
+            "dark" => true,
+            "light" => false,
+            _ => actualDark
+        };
 
         UiKit.SyncThemePalette(isDark);
         App.CurrentApp.SyncTrayTheme(isDark);
 
-        var themeGlyph = pref switch
-        {
-            "light" => "\uE706",
-            "dark" => "\uE708",
-            _ => "\uE793"
-        };
-        ThemeCycleIcon.Glyph = themeGlyph;
-        CompactThemeIcon.Glyph = themeGlyph;
+        var themeGlyph = pref switch { "light" => "\uE706", "dark" => "\uE708", _ => "\uE793" };
+        ThemeCycleIcon.Glyph = CompactThemeIcon.Glyph = themeGlyph;
 
         EnsureThemeFlyout();
         _themeMenuSystem!.IsChecked = pref is not ("light" or "dark");
@@ -94,18 +71,14 @@ public sealed partial class MainWindow
             if (AppWindowTitleBar.IsCustomizationSupported())
             {
                 var tb = AppWindow.TitleBar;
-                tb.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
-                tb.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+                tb.ButtonBackgroundColor = tb.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
 
                 if (UiKit.IsHighContrast)
                 {
-                    var fg = new UISettings().GetColorValue(UIColorType.Foreground);
-                    tb.ButtonForegroundColor = fg;
-                    tb.ButtonInactiveForegroundColor = fg;
-                    tb.ButtonHoverForegroundColor = null;
-                    tb.ButtonHoverBackgroundColor = null;
-                    tb.ButtonPressedForegroundColor = null;
-                    tb.ButtonPressedBackgroundColor = null;
+                    var fg = ((SolidColorBrush)UiKit.PrimaryTextBrush()).Color;
+                    tb.ButtonForegroundColor = tb.ButtonInactiveForegroundColor = fg;
+                    tb.ButtonHoverForegroundColor = tb.ButtonHoverBackgroundColor =
+                        tb.ButtonPressedForegroundColor = tb.ButtonPressedBackgroundColor = null;
                 }
                 else
                 {
@@ -113,11 +86,10 @@ public sealed partial class MainWindow
                         ? Windows.UI.Color.FromArgb(255, 241, 245, 249)
                         : Windows.UI.Color.FromArgb(255, 15, 23, 42);
                     tb.ButtonInactiveForegroundColor = Windows.UI.Color.FromArgb(160, 148, 163, 184);
-                    tb.ButtonHoverForegroundColor = isDark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
+                    tb.ButtonHoverForegroundColor = tb.ButtonPressedForegroundColor = isDark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
                     tb.ButtonHoverBackgroundColor = isDark
                         ? Windows.UI.Color.FromArgb(28, 255, 255, 255)
                         : Windows.UI.Color.FromArgb(20, 15, 23, 42);
-                    tb.ButtonPressedForegroundColor = isDark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
                     tb.ButtonPressedBackgroundColor = isDark
                         ? Windows.UI.Color.FromArgb(44, 255, 255, 255)
                         : Windows.UI.Color.FromArgb(36, 15, 23, 42);
@@ -125,14 +97,6 @@ public sealed partial class MainWindow
             }
         }
         catch { }
-    }
-
-    private static void SetToolTipIfChanged(DependencyObject target, string? tip)
-    {
-        var current = ToolTipService.GetToolTip(target) as string;
-        if (string.Equals(current, tip, StringComparison.Ordinal))
-            return;
-        ToolTipService.SetToolTip(target, tip);
     }
 
     private void ApplyNavTooltips(string lang)
@@ -144,7 +108,7 @@ public sealed partial class MainWindow
             if (item.Content is string label)
             {
                 // Only attach ToolTipService in collapsed icon-only rail mode so expanded sidebar hover stays lag-free.
-                SetToolTipIfChanged(item, _sidebarCollapsed ? $"{label} (Ctrl+{i + 1})" : null);
+                UiKit.SetToolTipIfChanged(item, _sidebarCollapsed ? $"{label} (Ctrl+{i + 1})" : null);
             }
         }
 
@@ -152,42 +116,31 @@ public sealed partial class MainWindow
         if (!string.Equals(NavSettingsLabel.Text, settingsLabel, StringComparison.Ordinal))
             NavSettingsLabel.Text = settingsLabel;
         AutomationProperties.SetName(NavSettings, settingsLabel);
-        SetToolTipIfChanged(NavSettings, _sidebarCollapsed ? $"{settingsLabel} (Ctrl+,)" : null);
+        UiKit.SetToolTipIfChanged(NavSettings, _sidebarCollapsed ? $"{settingsLabel} (Ctrl+,)" : null);
 
         var themeName = isEn ? "Appearance Theme" : "外观主题";
         var themeTip = isEn ? "Switch Appearance Theme (Alt+T)" : "切换外观主题 (Alt+T)";
         NavCompactTheme.Content = themeName;
         AutomationProperties.SetName(NavCompactTheme, themeName);
-        SetToolTipIfChanged(NavCompactTheme, _sidebarCollapsed ? themeTip : null);
-        SetToolTipIfChanged(ThemeDropDownBtn, themeTip);
+        UiKit.SetToolTipIfChanged(NavCompactTheme, _sidebarCollapsed ? themeTip : null);
+        UiKit.SetToolTipIfChanged(ThemeDropDownBtn, themeTip);
         AutomationProperties.SetName(ThemeDropDownBtn, themeName);
 
         var profileTip = string.IsNullOrEmpty(_activeProfileLabel)
             ? (isEn ? "Switch Active Subscription (Alt+M)" : "切换当前订阅 (Alt+M)")
             : (isEn ? $"Subscription: {_activeProfileLabel} (Alt+M)" : $"当前订阅：{_activeProfileLabel} (Alt+M)");
-        SetToolTipIfChanged(HeaderProfileDropDown, profileTip);
-        SetToolTipIfChanged(CompactProfileBtn, profileTip);
+        UiKit.SetToolTipIfChanged(HeaderProfileDropDown, profileTip);
+        UiKit.SetToolTipIfChanged(CompactProfileBtn, profileTip);
         AutomationProperties.SetName(HeaderProfileDropDown, isEn ? "Active Subscription" : "当前订阅");
         AutomationProperties.SetName(CompactProfileBtn, isEn ? "Switch Active Subscription" : "切换当前订阅");
     }
 
     public void ApplyLanguageImmediately(string lang)
     {
-        var isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
         ApplyStaticLabels(lang);
 
         var running = _ctrl.Core.IsRunning;
-        var tunOn = running && _ctrl.Store.CurrentEnableTun;
-        var nextStatus = !running
-            ? I18n.T("status.stopped", lang)
-            : (tunOn ? (isEn ? "Running · Dart TUN" : "运行中 · Dart TUN") : I18n.T("status.running", lang));
-        if (!string.Equals(SidebarStatusText.Text, nextStatus, StringComparison.Ordinal))
-            SidebarStatusText.Text = nextStatus;
-
-        var powerLabel = I18n.T(running ? "power.stop" : "power.start", lang);
-        SetToolTipIfChanged(PowerBtn, $"{powerLabel} (Alt+P)");
-        AutomationProperties.SetName(PowerBtn, powerLabel);
-
+        SyncSidebarPowerLabels(running, running && _ctrl.Store.CurrentEnableTun, lang);
         SyncHeaderProfileMenu(_ctrl.Store.ActiveSubId, lang);
 
         // Evict cached Frame pages (DashboardView / NodesView) so navigating to any tab renders in the new language immediately
@@ -198,7 +151,7 @@ public sealed partial class MainWindow
             ContentFrame.CacheSize = prevCacheSize;
         }
 
-        _ = RefreshShellAndActiveTabAsync();
+        _ = RefreshShellAndActiveTabAsync(forceImmediate: true);
     }
 
     private void ApplyStaticLabels(string lang)
@@ -236,15 +189,16 @@ public sealed partial class MainWindow
     {
         if (_themeFlyout != null) return;
         _themeFlyout = new MenuFlyout();
-        _themeMenuSystem = new RadioMenuFlyoutItem { Text = "跟随系统", GroupName = "AppThemeGroup", Tag = "system" };
-        _themeMenuLight = new RadioMenuFlyoutItem { Text = "浅色", GroupName = "AppThemeGroup", Tag = "light" };
-        _themeMenuDark = new RadioMenuFlyoutItem { Text = "深色", GroupName = "AppThemeGroup", Tag = "dark" };
-        _themeMenuSystem.Click += OnThemeMenuClick;
-        _themeMenuLight.Click += OnThemeMenuClick;
-        _themeMenuDark.Click += OnThemeMenuClick;
-        _themeFlyout.Items.Add(_themeMenuSystem);
-        _themeFlyout.Items.Add(_themeMenuLight);
-        _themeFlyout.Items.Add(_themeMenuDark);
+        RadioMenuFlyoutItem AddThemeRadio(string text, string tag)
+        {
+            var item = new RadioMenuFlyoutItem { Text = text, GroupName = "AppThemeGroup", Tag = tag };
+            item.Click += OnThemeMenuClick;
+            _themeFlyout.Items.Add(item);
+            return item;
+        }
+        _themeMenuSystem = AddThemeRadio("跟随系统", "system");
+        _themeMenuLight = AddThemeRadio("浅色", "light");
+        _themeMenuDark = AddThemeRadio("深色", "dark");
     }
 
     private void ShowThemeFlyoutAt(FrameworkElement target, FlyoutPlacementMode placement)
@@ -253,30 +207,20 @@ public sealed partial class MainWindow
         _themeFlyout!.ShowAt(target, new FlyoutShowOptions { Placement = placement });
     }
 
-    private void OnThemeBtnClick(object sender, RoutedEventArgs e)
-    {
+    private void OnThemeBtnClick(object sender, RoutedEventArgs e) =>
         ShowThemeFlyoutAt(ThemeDropDownBtn, FlyoutPlacementMode.TopEdgeAlignedRight);
-    }
 
-    private void OnThemeBtnTapped(object sender, TappedRoutedEventArgs e)
-    {
-        e.Handled = true;
-    }
+    private void OnThemeBtnTapped(object sender, TappedRoutedEventArgs e) => e.Handled = true;
 
     private void OnThemeMenuClick(object sender, RoutedEventArgs e)
     {
-        if (sender is RadioMenuFlyoutItem { Tag: string next })
-        {
-            _ctrl.Store.UpdateSettings(s => s.Theme = next);
-            ApplyConfiguredTheme();
-            _ = RefreshShellAndActiveTabAsync();
-        }
+        if (sender is not RadioMenuFlyoutItem { Tag: string next }) return;
+        _ctrl.Store.UpdateSettings(s => s.Theme = next);
+        ApplyConfiguredTheme();
+        _ = RefreshShellAndActiveTabAsync(forceImmediate: true);
     }
 
-    private async void OnPowerBtnClick(object sender, RoutedEventArgs e)
-    {
-        await ToggleCoreWithUiAsync();
-    }
+    private async void OnPowerBtnClick(object sender, RoutedEventArgs e) => await ToggleCoreWithUiAsync();
 
     public async Task ToggleCoreWithUiAsync()
     {
@@ -291,24 +235,12 @@ public sealed partial class MainWindow
 
         try
         {
-            if (_ctrl.Core.IsRunning)
-            {
-                await _ctrl.StopCoreAsync(rememberStopped: true);
-            }
-            else
-            {
-                await _ctrl.StartCoreAsync();
-            }
+            if (_ctrl.Core.IsRunning) await _ctrl.StopCoreAsync(rememberStopped: true);
+            else await _ctrl.StartCoreAsync();
         }
         catch (OperationSupersededException) { }
-        catch (TunElevationCanceledException ex)
-        {
-            ShowToast(ex.Message, isError: false);
-        }
-        catch (Exception ex)
-        {
-            ShowToast(ex.Message, isError: true);
-        }
+        catch (TunElevationCanceledException ex) { ShowToast(ex.Message, isError: false); }
+        catch (Exception ex) { ShowToast(ex.Message, isError: true); }
         finally
         {
             _isPowerTransitioning = false;
@@ -321,9 +253,16 @@ public sealed partial class MainWindow
                 startedDashboard?.SetPowerBusy(false);
                 if (ContentFrame.Content is DashboardView dvDone && !ReferenceEquals(dvDone, startedDashboard))
                     dvDone.SetPowerBusy(false);
-                await RefreshShellAndActiveTabAsync();
+                await RefreshShellAndActiveTabAsync(forceImmediate: true);
             }
         }
+    }
+
+    private MenuFlyout CreateProfileFlyout(FlyoutPlacementMode placement)
+    {
+        var flyout = new MenuFlyout { Placement = placement };
+        flyout.Opening += (_, _) => PopulateProfileFlyout(flyout);
+        return flyout;
     }
 
     private void SyncHeaderProfileMenu(string? activeId, string lang)
@@ -331,43 +270,21 @@ public sealed partial class MainWindow
         var isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
         var subs = _ctrl.Store.ListSubscriptions();
 
-        if (subs.Count == 0)
-        {
-            _activeProfileLabel = isEn ? "No Profile" : "未添加配置";
-        }
-        else
-        {
-            var activeSub = subs.FirstOrDefault(s => s.Id == activeId) ?? subs[0];
-            _activeProfileLabel = activeSub.Name;
-        }
+        _activeProfileLabel = subs.Count == 0
+            ? (isEn ? "No Profile" : "未添加配置")
+            : (subs.FirstOrDefault(s => s.Id == activeId) ?? subs[0]).Name;
         if (!string.Equals(HeaderProfileText.Text, _activeProfileLabel, StringComparison.Ordinal))
             HeaderProfileText.Text = _activeProfileLabel;
 
-        var profileTip = isEn
-            ? $"Profile: {_activeProfileLabel} (Alt+M)"
-            : $"当前配置：{_activeProfileLabel} (Alt+M)";
-        SetToolTipIfChanged(HeaderProfileDropDown, profileTip);
-        SetToolTipIfChanged(CompactProfileBtn, profileTip);
+        var profileTip = isEn ? $"Profile: {_activeProfileLabel} (Alt+M)" : $"当前配置：{_activeProfileLabel} (Alt+M)";
+        UiKit.SetToolTipIfChanged(HeaderProfileDropDown, profileTip);
+        UiKit.SetToolTipIfChanged(CompactProfileBtn, profileTip);
 
+        // Two distinct MenuFlyout instances (never share a Flyout across two buttons)
         if (_headerProfileFlyout == null)
-        {
-            _headerProfileFlyout = new MenuFlyout
-            {
-                Placement = FlyoutPlacementMode.TopEdgeAlignedLeft
-            };
-            _headerProfileFlyout.Opening += (_, _) => PopulateProfileFlyout(_headerProfileFlyout);
-            HeaderProfileDropDown.Flyout = _headerProfileFlyout;
-        }
-
+            HeaderProfileDropDown.Flyout = _headerProfileFlyout = CreateProfileFlyout(FlyoutPlacementMode.TopEdgeAlignedLeft);
         if (_compactProfileFlyout == null)
-        {
-            _compactProfileFlyout = new MenuFlyout
-            {
-                Placement = FlyoutPlacementMode.RightEdgeAlignedBottom
-            };
-            _compactProfileFlyout.Opening += (_, _) => PopulateProfileFlyout(_compactProfileFlyout);
-            CompactProfileBtn.Flyout = _compactProfileFlyout;
-        }
+            CompactProfileBtn.Flyout = _compactProfileFlyout = CreateProfileFlyout(FlyoutPlacementMode.RightEdgeAlignedBottom);
     }
 
     private void PopulateProfileFlyout(MenuFlyout flyout)
@@ -396,25 +313,16 @@ public sealed partial class MainWindow
                     try
                     {
                         await _ctrl.ActivateSubscriptionAsync(subId);
-                        await RefreshShellAndActiveTabAsync();
+                        await RefreshShellAndActiveTabAsync(forceImmediate: true);
                     }
                     catch (OperationSupersededException) { }
-                    catch (Exception ex)
-                    {
-                        ShowToast(ex.Message, isError: true);
-                    }
+                    catch (Exception ex) { ShowToast(ex.Message, isError: true); }
                 };
                 flyout.Items.Add(radio);
             }
             flyout.Items.Add(new MenuFlyoutSeparator());
         }
 
-        var manageItem = new MenuFlyoutItem
-        {
-            Text = isEn ? "Node Management..." : "节点管理...",
-            Icon = UiKit.FluentIcon("\uE8B7", 14)
-        };
-        manageItem.Click += (_, _) => NavigateToTab("subs");
-        flyout.Items.Add(manageItem);
+        flyout.Items.Add(UiKit.MakeMenuItem(isEn ? "Node Management..." : "节点管理...", "\uE8B7", () => NavigateToTab("subs")));
     }
 }

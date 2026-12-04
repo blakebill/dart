@@ -1,7 +1,6 @@
-using System.Diagnostics;
 using Dart.App.Helpers;
 using Dart.Core.Models;
-using Microsoft.UI.Text;
+using Dart.Core.Runtime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -18,39 +17,106 @@ public static partial class AppDialogs
 
     public static void DismissActiveDialog()
     {
-        var dlg = _currentDialog;
-        if (dlg != null)
-        {
-            try { dlg.Hide(); } catch { }
-        }
+        if (_currentDialog is { } dlg) { try { dlg.Hide(); } catch { } }
     }
 
     private static async Task<ContentDialogResult> ShowDialogSerializedAsync(ContentDialog dlg)
     {
         _currentDialog = dlg;
-        try
+        try { return await dlg.ShowAsync(); }
+        catch (System.Runtime.InteropServices.COMException) { return ContentDialogResult.None; }
+        finally { if (ReferenceEquals(_currentDialog, dlg)) _currentDialog = null; }
+    }
+
+    internal static async Task<ContentDialogResult> ShowDialogCancellableAsync(
+        ContentDialog dlg, CancellationTokenSource cts, Func<Task?>? getActiveOp = null, Action? onClosed = null)
+    {
+        dlg.Closed += (_, _) =>
         {
-            return await dlg.ShowAsync();
-        }
-        catch (System.Runtime.InteropServices.COMException)
-        {
-            return ContentDialogResult.None;
-        }
+            onClosed?.Invoke();
+            try { cts.Cancel(); } catch { }
+        };
+        try { return await ShowDialogSerializedAsync(dlg); }
         finally
         {
-            if (ReferenceEquals(_currentDialog, dlg))
-                _currentDialog = null;
+            try { cts.Cancel(); } catch { }
+            if (getActiveOp?.Invoke() is { } op) { try { await op; } catch { } }
         }
     }
 
-    private static async Task RunDialogAsync(XamlRoot? candidate, Func<XamlRoot, Task> body)
+    internal static void BindDeferredClick(
+        ContentDialog dlg, bool primary, Func<ContentDialogButtonClickEventArgs, Task> action,
+        InfoBar? errBar = null, DartController? toastCtrl = null, bool cancelOnError = true)
     {
-        var root = ResolveXamlRoot(candidate);
-        if (root == null || _dialogActive) return;
-        _dialogActive = true;
-        try { await body(root); }
-        finally { _dialogActive = false; }
+        void Handler(ContentDialog s, ContentDialogButtonClickEventArgs e) => _ = RunAsync(e);
+        async Task RunAsync(ContentDialogButtonClickEventArgs e)
+        {
+            var d = e.GetDeferral();
+            try
+            {
+                if (errBar != null) { errBar.IsOpen = false; errBar.Visibility = Visibility.Collapsed; }
+                await action(e);
+            }
+            catch (OperationSupersededException) { }
+            catch (Exception ex)
+            {
+                if (cancelOnError) e.Cancel = true;
+                if (errBar != null) ShowDialogError(errBar, ex.Message);
+                else toastCtrl?.RaiseToast(ex.Message, true);
+            }
+            finally { d.Complete(); }
+        }
+        if (primary) dlg.PrimaryButtonClick += Handler;
+        else dlg.SecondaryButtonClick += Handler;
     }
+
+    internal static TextBox MakeBox(string header, string? val = null, string? ph = null) => new()
+    {
+        Header = header, Text = val ?? "", PlaceholderText = ph ?? "", HorizontalAlignment = HorizontalAlignment.Stretch
+    };
+
+    internal static ToggleSwitch MakeSwitch(string label, bool isOn) => new()
+    {
+        Header = label, IsOn = isOn, OnContent = null, OffContent = null, MinWidth = 0
+    };
+
+    internal static ComboBox MakeTagCombo(string? header, IEnumerable<(string Tag, string Label)> opts, string? initTag, bool editable = false)
+    {
+        var cb = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch, IsEditable = editable };
+        if (!string.IsNullOrEmpty(header)) cb.Header = header;
+        var matched = false;
+        foreach (var (tag, label) in opts)
+        {
+            var item = new ComboBoxItem { Tag = tag, Content = label };
+            cb.Items.Add(item);
+            if (!matched && initTag != null && string.Equals(tag, initTag, StringComparison.OrdinalIgnoreCase))
+            {
+                cb.SelectedItem = item;
+                matched = true;
+            }
+        }
+        if (!matched)
+        {
+            if (editable && !string.IsNullOrWhiteSpace(initTag)) cb.Text = initTag;
+            else if (cb.Items.Count > 0) cb.SelectedIndex = 0;
+        }
+        return cb;
+    }
+
+    internal static string SelectedComboTag(ComboBox cb, string fallback = "") =>
+        cb.SelectedItem is ComboBoxItem { Tag: string t } ? t : (!string.IsNullOrWhiteSpace(cb.Text) ? cb.Text.Trim() : fallback);
+
+    internal static void SelectComboTag(ComboBox cb, string? tag)
+    {
+        if (string.IsNullOrEmpty(tag)) return;
+        foreach (var obj in cb.Items)
+            if (obj is ComboBoxItem { Tag: string t } item && string.Equals(t, tag, StringComparison.OrdinalIgnoreCase))
+            { cb.SelectedItem = item; return; }
+        if (cb.IsEditable) cb.Text = tag;
+    }
+
+    private static Task RunDialogAsync(XamlRoot? candidate, Func<XamlRoot, Task> body) =>
+        RunDialogAsync(candidate, false, async root => { await body(root); return true; });
 
     private static async Task<T> RunDialogAsync<T>(XamlRoot? candidate, T fallback, Func<XamlRoot, Task<T>> body)
     {
@@ -65,10 +131,8 @@ public static partial class AppDialogs
     {
         var sv = new ScrollViewer
         {
-            Content = content,
-            HorizontalScrollMode = ScrollMode.Disabled,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            Content = content, HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         };
         if (maxHeight > 0) sv.MaxHeight = maxHeight;
         if (height > 0) sv.Height = height;
@@ -78,10 +142,7 @@ public static partial class AppDialogs
 
     private static InfoBar MakeErrorBar() => new()
     {
-        Severity = InfoBarSeverity.Error,
-        IsClosable = false,
-        IsOpen = false,
-        Visibility = Visibility.Collapsed
+        Severity = InfoBarSeverity.Error, IsClosable = false, IsOpen = false, Visibility = Visibility.Collapsed
     };
 
     private static void ShowDialogError(InfoBar bar, string message)
@@ -93,87 +154,50 @@ public static partial class AppDialogs
     }
 
     internal static (NavigationView Bar, NavigationViewItem[] Items, Func<int> GetSelectedIndex, Action<int> Select) CreateDialogSelectorBar(
-        (string Text, string Glyph)[] tabs,
-        Action<int> onSelectionChanged,
-        int initialIndex = 0)
+        (string Text, string Glyph)[] tabs, Action<int> onSelectionChanged, int initialIndex = 0)
     {
         var nav = new NavigationView
         {
             PaneDisplayMode = NavigationViewPaneDisplayMode.Top,
             IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed,
-            IsSettingsVisible = false,
-            IsPaneToggleButtonVisible = false,
-            AlwaysShowHeader = false,
-            IsTitleBarAutoPaddingEnabled = false,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Top,
+            IsSettingsVisible = false, IsPaneToggleButtonVisible = false,
+            AlwaysShowHeader = false, IsTitleBarAutoPaddingEnabled = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(-4, -6, -4, 0)
         };
-
         var items = new NavigationViewItem[tabs.Length];
         var activeIndex = initialIndex;
         var suppress = true;
 
         for (var i = 0; i < tabs.Length; i++)
         {
-            var item = new NavigationViewItem
-            {
-                Content = tabs[i].Text,
-                Icon = UiKit.FluentIcon(tabs[i].Glyph, 14),
-                Tag = i,
-                SelectsOnInvoked = true
-            };
-            items[i] = item;
-            nav.MenuItems.Add(item);
+            items[i] = new NavigationViewItem { Content = tabs[i].Text, Icon = UiKit.FluentIcon(tabs[i].Glyph, 14), Tag = i, SelectsOnInvoked = true };
+            nav.MenuItems.Add(items[i]);
         }
-
-        if (initialIndex >= 0 && initialIndex < items.Length)
-            nav.SelectedItem = items[initialIndex];
+        if (initialIndex >= 0 && initialIndex < items.Length) nav.SelectedItem = items[initialIndex];
 
         nav.SelectionChanged += (_, args) =>
         {
-            if (suppress || args.SelectedItem is not NavigationViewItem { Tag: int idx } || idx == activeIndex)
-                return;
+            if (suppress || args.SelectedItem is not NavigationViewItem { Tag: int idx } || idx == activeIndex) return;
             activeIndex = idx;
             onSelectionChanged(idx);
         };
         suppress = false;
 
-        void Select(int idx)
-        {
-            if (idx < 0 || idx >= items.Length || idx == activeIndex) return;
-            nav.SelectedItem = items[idx];
-        }
-
+        void Select(int idx) { if (idx >= 0 && idx < items.Length && idx != activeIndex) nav.SelectedItem = items[idx]; }
         return (nav, items, () => activeIndex, Select);
     }
 
     private static async Task ShowInputToolDialogAsync(
-        XamlRoot xamlRoot,
-        string title,
-        string initialText,
-        string placeholder,
-        string inputA11yName,
-        string runLabel,
-        bool autoRun,
-        bool isEn,
-        Func<string, StackPanel, CancellationToken, Task> runAsync,
-        bool useScroll = true)
+        XamlRoot xamlRoot, string title, string initialText, string placeholder, string inputA11yName,
+        string runLabel, bool autoRun, bool isEn, Func<string, StackPanel, CancellationToken, Task> runAsync, bool useScroll = true)
     {
-        var input = new TextBox
-        {
-            Text = initialText,
-            PlaceholderText = placeholder,
-            HorizontalAlignment = HorizontalAlignment.Stretch
-        };
+        var input = new TextBox { Text = initialText, PlaceholderText = placeholder, HorizontalAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(input, inputA11yName);
         var runBtn = new Button { Content = runLabel, MinWidth = 100, CornerRadius = new CornerRadius(6), Style = UiKit.TryGetStyle("AccentButtonStyle") };
         var outputPanel = new StackPanel { Spacing = 8, Padding = useScroll ? new Thickness(0, 0, 14, 0) : new Thickness(0) };
-        UIElement resultHost = useScroll
-            ? MakeDialogScroll(outputPanel, maxHeight: 360)
-            : outputPanel;
-        if (useScroll && !autoRun)
-            resultHost.Visibility = Visibility.Collapsed;
+        UIElement resultHost = useScroll ? MakeDialogScroll(outputPanel, maxHeight: 360) : outputPanel;
+        if (useScroll && !autoRun) resultHost.Visibility = Visibility.Collapsed;
 
         using var cts = new CancellationTokenSource();
         var closed = false;
@@ -183,15 +207,11 @@ public static partial class AppDialogs
             runBtn.IsEnabled = false;
             outputPanel.Children.Clear();
             resultHost.Visibility = Visibility.Visible;
-            try
-            {
-                await runAsync(input.Text, outputPanel, cts.Token);
-            }
+            try { await runAsync(input.Text, outputPanel, cts.Token); }
             catch (OperationCanceledException) { }
             catch (Exception ex)
             {
-                if (!closed)
-                    outputPanel.Children.Add(new TextBlock { Text = ex.Message, Foreground = UiKit.BrushOf(UiKit.AccessibleDangerColor()), TextWrapping = TextWrapping.Wrap });
+                if (!closed) outputPanel.Children.Add(new TextBlock { Text = ex.Message, Foreground = UiKit.BrushOf(UiKit.AccessibleDangerColor()), TextWrapping = TextWrapping.Wrap });
             }
             finally { if (!closed) runBtn.IsEnabled = true; }
         }
@@ -199,33 +219,15 @@ public static partial class AppDialogs
         runBtn.Click += async (_, _) => await ExecuteAsync();
         if (autoRun) _ = ExecuteAsync();
 
-        var cmdRow = new Grid { ColumnSpacing = 8 };
-        cmdRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        cmdRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(input, 0);
-        Grid.SetColumn(runBtn, 1);
-        cmdRow.Children.Add(input);
-        cmdRow.Children.Add(runBtn);
-
-        var root = new StackPanel { Spacing = 12 };
-        if (useScroll)
-            root.Width = Math.Clamp(xamlRoot.Size.Width - 120, 440, 560);
-        else
-            root.MinWidth = 460;
-        root.Children.Add(cmdRow);
-        root.Children.Add(resultHost);
+        var root = UiKit.VStack(12, UiKit.Cols("1*,Auto", 8, input, runBtn), resultHost);
+        if (useScroll) root.Width = Math.Clamp(xamlRoot.Size.Width - 120, 440, 560);
+        else root.MinWidth = 460;
 
         var dlg = UiKit.CreateDialog(xamlRoot, title);
-        if (useScroll)
-            dlg.Resources["ContentDialogMaxWidth"] = 640.0;
+        if (useScroll) dlg.Resources["ContentDialogMaxWidth"] = 640.0;
         dlg.Content = root;
         dlg.CloseButtonText = isEn ? "Close" : "关闭";
-        dlg.Closed += (_, _) =>
-        {
-            closed = true;
-            try { cts.Cancel(); } catch { }
-        };
-        await ShowDialogSerializedAsync(dlg);
+        await ShowDialogCancellableAsync(dlg, cts, onClosed: () => closed = true);
     }
 
     private static Border BuildReleaseNoteSectionCard(ReleaseNoteSection sec, bool isEn)
@@ -233,7 +235,6 @@ public static partial class AppDialogs
         var secIcon = UiKit.FluentIcon(sec.Glyph, 14);
         secIcon.Foreground = UiKit.BrushOf(UiKit.AccessibleAccentColor());
         var cardContent = UiKit.VStack(8, UiKit.HStack(8, secIcon, UiKit.Txt(isEn ? sec.HeadingEn : sec.HeadingZh, 13.5, semi: true)));
-
         foreach (var item in isEn ? sec.ItemsEn : sec.ItemsZh)
         {
             var bullet = new TextBlock { Text = "•", FontSize = 13, Foreground = UiKit.SubtleTextBrush(), Margin = new Thickness(2, 0, 0, 0) };
@@ -259,8 +260,7 @@ public static partial class AppDialogs
             {
                 var heroRow = UiKit.Cols("Auto,*", 8, new BadgeSlot($"v{target.Version}", tone), UiKit.Txt(isEn ? target.SubtitleEn : target.SubtitleZh, 12.5, subtle: true, wrap: true));
                 var host = new StackPanel { Spacing = 10, Padding = new Thickness(0, 0, 12, 4) };
-                foreach (var sec in target.Sections)
-                    host.Children.Add(BuildReleaseNoteSectionCard(sec, isEn));
+                foreach (var sec in target.Sections) host.Children.Add(BuildReleaseNoteSectionCard(sec, isEn));
                 var sv = MakeDialogScroll(host);
                 return (UiKit.VStack(10, heroRow, sv), sv, true);
             }
@@ -271,21 +271,16 @@ public static partial class AppDialogs
             (StackPanel Pane, ScrollViewer Scroll, bool HasHero) EnsureRecentPane()
             {
                 if (recentPane != null) return recentPane.Value;
-                if (recentEntries.Count == 1)
-                {
-                    recentPane = BuildSinglePane(recentEntries[0], "teal");
-                }
+                if (recentEntries.Count == 1) recentPane = BuildSinglePane(recentEntries[0], "teal");
                 else
                 {
                     var host = new StackPanel { Spacing = 10, Padding = new Thickness(0, 0, 12, 4) };
                     foreach (var recent in recentEntries)
                     {
-                        var sub = UiKit.Txt(isEn ? recent.SubtitleEn : recent.SubtitleZh, 12.5, subtle: true, wrap: true);
-                        var head = UiKit.Cols("Auto,*", 8, UiKit.MakeBadge($"v{recent.Version}", "teal"), sub);
+                        var head = UiKit.Cols("Auto,*", 8, UiKit.MakeBadge($"v{recent.Version}", "teal"), UiKit.Txt(isEn ? recent.SubtitleEn : recent.SubtitleZh, 12.5, subtle: true, wrap: true));
                         head.Margin = new Thickness(0, host.Children.Count > 0 ? 6 : 0, 0, 0);
                         host.Children.Add(head);
-                        foreach (var sec in recent.Sections)
-                            host.Children.Add(BuildReleaseNoteSectionCard(sec, isEn));
+                        foreach (var sec in recent.Sections) host.Children.Add(BuildReleaseNoteSectionCard(sec, isEn));
                     }
                     var sv = MakeDialogScroll(host);
                     recentPane = (UiKit.VStack(0, sv), sv, false);
@@ -298,8 +293,7 @@ public static partial class AppDialogs
             {
                 dlg.Resources["ContentDialogMaxHeight"] = Math.Max(756.0, root.Size.Height - 32.0);
                 thisPane.Scroll.MaxHeight = Math.Clamp(root.Size.Height - 372.0, 160.0, 640.0);
-                if (recentPane is { } rp)
-                    rp.Scroll.MaxHeight = Math.Clamp(root.Size.Height - (rp.HasHero ? 372.0 : 300.0), 160.0, 640.0);
+                if (recentPane is { } rp) rp.Scroll.MaxHeight = Math.Clamp(root.Size.Height - (rp.HasHero ? 372.0 : 300.0), 160.0, 640.0);
             }
 
             SyncScrollMaxHeight();
@@ -320,10 +314,7 @@ public static partial class AppDialogs
                 body.Children.Add(selectorBar);
                 body.Children.Add(paneFrame);
             }
-            else
-            {
-                body.Children.Add(thisPane.Pane);
-            }
+            else body.Children.Add(thisPane.Pane);
 
             Windows.Foundation.TypedEventHandler<XamlRoot, XamlRootChangedEventArgs> onRootChanged = (_, _) => SyncScrollMaxHeight();
             root.Changed += onRootChanged;
@@ -335,10 +326,7 @@ public static partial class AppDialogs
             dlg.DefaultButton = ContentDialogButton.Primary;
 
             if (await ShowDialogSerializedAsync(dlg) == ContentDialogResult.Secondary)
-            {
-                var url = $"https://github.com/{AppConstants.GitHubRepo}/releases/tag/v{activeTagVersion}";
-                try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
-            }
+                UiKit.TryOpenShellTarget($"https://github.com/{AppConstants.GitHubRepo}/releases/tag/v{activeTagVersion}");
             return true;
         });
 
@@ -346,13 +334,8 @@ public static partial class AppDialogs
 
     private static void AddKvRow(Panel parent, string key, string value, double keyWidth = 152, double spacing = 12)
     {
-        var g = new Grid { ColumnSpacing = spacing };
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(keyWidth) });
-        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        g.Children.Add(new TextBlock { Text = key, FontSize = 12, Foreground = UiKit.SubtleTextBrush() });
-        var v = new TextBlock { Text = value, FontSize = 12, Foreground = UiKit.PrimaryTextBrush(), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
-        Grid.SetColumn(v, 1);
-        g.Children.Add(v);
-        parent.Children.Add(g);
+        var k = new TextBlock { Text = key, FontSize = 12, Foreground = UiKit.SubtleTextBrush(), VerticalAlignment = VerticalAlignment.Top };
+        var v = new TextBlock { Text = value, FontSize = 12, Foreground = UiKit.PrimaryTextBrush(), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, VerticalAlignment = VerticalAlignment.Top };
+        parent.Children.Add(UiKit.Cols($"{keyWidth},1*", spacing, k, v));
     }
 }

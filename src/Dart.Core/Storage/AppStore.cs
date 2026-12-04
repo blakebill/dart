@@ -2,11 +2,13 @@ using System.Collections.Frozen;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using System.Text.RegularExpressions;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Serialization;
+using Dart.Core.SystemIntegration;
 
 namespace Dart.Core.Storage;
 
@@ -79,46 +81,33 @@ public sealed partial class AppStore
     [GeneratedRegex(@"^[A-Z]{2}$")]
     private static partial Regex RegionCodeRegex();
 
-    [GeneratedRegex(@"^S-1-15-2-[0-9-]+$", RegexOptions.IgnoreCase)]
-    private static partial Regex AppContainerSidRegex();
-
     public static string SafeId(string? id)
     {
         var raw = string.IsNullOrEmpty(id) ? "item" : id;
         return SafeIdRegex().IsMatch(raw) ? raw : FileUtils.Sha256Hex(raw)[..32];
     }
 
-    private static bool IsValidPayloadFileName(string? name, string expectedExt)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return false;
-        if (!string.Equals(Path.GetFileName(name), name, StringComparison.Ordinal)) return false;
-        return ValidPayloadFileRegex().IsMatch(name) &&
-               name.EndsWith("." + expectedExt, StringComparison.Ordinal);
-    }
+    private static bool IsValidPayloadFileName(string? name, string expectedExt) =>
+        !string.IsNullOrWhiteSpace(name) &&
+        string.Equals(Path.GetFileName(name), name, StringComparison.Ordinal) &&
+        ValidPayloadFileRegex().IsMatch(name) &&
+        name.EndsWith("." + expectedExt, StringComparison.Ordinal);
 
     private void LoadAndRepair()
     {
         lock (_gate)
         {
             HadExistingConfigOnLoad = File.Exists(ConfigPath) || File.Exists(ConfigBackupPath);
-            AppStoreIndex? loaded = null;
             var rawPrimary = TryReadAllText(ConfigPath);
-            if (rawPrimary != null)
-            {
-                loaded = TryDeserializeIndex(rawPrimary);
-            }
+            var loaded = rawPrimary != null ? TryDeserializeIndex(rawPrimary) : null;
 
             if (loaded == null)
             {
                 var rawBak = TryReadAllText(ConfigBackupPath);
-                if (rawBak != null)
+                if (rawBak != null && (loaded = TryDeserializeIndex(rawBak)) != null)
                 {
-                    loaded = TryDeserializeIndex(rawBak);
-                    if (loaded != null)
-                    {
-                        rawPrimary = rawBak;
-                        FileUtils.WriteTextAtomic(ConfigPath, rawBak);
-                    }
+                    rawPrimary = rawBak;
+                    FileUtils.WriteTextAtomic(ConfigPath, rawBak);
                 }
             }
 
@@ -127,21 +116,16 @@ public sealed partial class AppStore
             {
                 hadCorruptPrimary = true;
                 var corruptTag = $"corrupt-{Environment.ProcessId}-{Guid.NewGuid().ToString("N")[..8]}";
-                if (File.Exists(ConfigPath))
-                    FileUtils.ReplaceFile(ConfigPath, $"{ConfigPath}.{corruptTag}");
+                if (File.Exists(ConfigPath)) FileUtils.ReplaceFile(ConfigPath, $"{ConfigPath}.{corruptTag}");
                 FileUtils.WriteTextAtomic(RecoveryMarkerPath, DateTimeOffset.UtcNow.ToString("O"));
             }
 
-            // Self-recover ONLY when primary config.json failed to load (never resurrect old corrupt backups
-            // when a valid config.json intentionally has 0 subscriptions after the user deleted them).
-            // Iterate ALL corrupt-* files newest-to-oldest so a freshly quarantined bad config does not
-            // shadow an older valid backup.
+            // Self-recover ONLY when primary config.json failed to load (never resurrect old corrupt backups when user emptied subscriptions).
             if (loaded == null && Directory.Exists(RootDirectory))
             {
-                var corruptCandidates = Directory.EnumerateFiles(RootDirectory, "config.json.corrupt-*")
-                    .Select(p => new FileInfo(p))
-                    .OrderByDescending(f => f.LastWriteTimeUtc);
-                foreach (var candidate in corruptCandidates)
+                foreach (var candidate in Directory.EnumerateFiles(RootDirectory, "config.json.corrupt-*")
+                             .Select(static p => new FileInfo(p))
+                             .OrderByDescending(static f => f.LastWriteTimeUtc))
                 {
                     var recoveredRaw = TryReadAllText(candidate.FullName);
                     var recovered = recoveredRaw != null ? TryDeserializeIndex(recoveredRaw) : null;
@@ -159,15 +143,11 @@ public sealed partial class AppStore
             _index = loaded ?? new AppStoreIndex { SchemaVersion = CurrentSchemaVersion };
             var dirty = MigrateAndRepairIndex(_index, rawPrimary);
             SyncScalarSettingsLocked();
-            if (dirty || !File.Exists(ConfigPath))
-                CommitIndexLocked(preserveRecoveryState);
+            if (dirty || !File.Exists(ConfigPath)) CommitIndexLocked(preserveRecoveryState);
         }
     }
 
-    public void PruneOrphanPayloads()
-    {
-        lock (_gate) PruneOrphanPayloadsLocked();
-    }
+    public void PruneOrphanPayloads() { lock (_gate) PruneOrphanPayloadsLocked(); }
 
     private static string? TryReadAllText(string path)
     {
@@ -187,8 +167,7 @@ public sealed partial class AppStore
         if (idx.SchemaVersion < CurrentSchemaVersion && originalRawJson != null)
         {
             var migPath = Path.Combine(RootDirectory, "config.json.migration.bak");
-            if (!File.Exists(migPath))
-                FileUtils.WriteTextAtomic(migPath, originalRawJson);
+            if (!File.Exists(migPath)) FileUtils.WriteTextAtomic(migPath, originalRawJson);
 
             // Migrate schemaVersion < 1 legacy selected object { subId, nodeName } -> ActiveSub
             if (string.IsNullOrWhiteSpace(idx.ActiveSub))
@@ -196,18 +175,13 @@ public sealed partial class AppStore
                 try
                 {
                     using var doc = JsonDocument.Parse(originalRawJson);
-                    if (doc.RootElement.TryGetProperty("selected", out var selEl) &&
-                        selEl.ValueKind == JsonValueKind.Object &&
-                        selEl.TryGetProperty("subId", out var subIdEl) &&
-                        subIdEl.ValueKind == JsonValueKind.String &&
+                    if (doc.RootElement.TryGetProperty("selected", out var selEl) && selEl.ValueKind == JsonValueKind.Object &&
+                        selEl.TryGetProperty("subId", out var subIdEl) && subIdEl.ValueKind == JsonValueKind.String &&
                         !string.IsNullOrWhiteSpace(subIdEl.GetString()))
-                    {
                         idx.ActiveSub = subIdEl.GetString()!.Trim();
-                    }
                 }
                 catch { }
             }
-
             idx.SchemaVersion = CurrentSchemaVersion;
             changed = true;
         }
@@ -216,22 +190,12 @@ public sealed partial class AppStore
         if (RepairSettings(idx.Settings)) changed = true;
 
         idx.Subscriptions ??= [];
-        if (idx.Subscriptions.RemoveAll(static s => s == null) > 0)
-            changed = true;
+        if (idx.Subscriptions.RemoveAll(static s => s == null) > 0) changed = true;
         foreach (var sub in idx.Subscriptions)
         {
-            if (string.IsNullOrWhiteSpace(sub.Id))
-            {
-                sub.Id = Guid.NewGuid().ToString();
-                changed = true;
-            }
-
+            if (string.IsNullOrWhiteSpace(sub.Id)) { sub.Id = Guid.NewGuid().ToString(); changed = true; }
             var cleanedFb = SanitizeFallbackNodes(sub.FallbackNodes);
-            if (!FallbackListsEqual(sub.FallbackNodes, cleanedFb))
-            {
-                sub.FallbackNodes = cleanedFb;
-                changed = true;
-            }
+            if (!FallbackListsEqual(sub.FallbackNodes, cleanedFb)) { sub.FallbackNodes = cleanedFb; changed = true; }
 
             if (!IsValidPayloadFileName(sub.DataFile, "json") ||
                 sub.Nodes != null || sub.PolicyGroups != null || sub.ClashRules != null ||
@@ -240,50 +204,37 @@ public sealed partial class AppStore
             {
                 var payload = new SubscriptionPayload
                 {
-                    Nodes = (sub.Nodes ?? []).Where(static n => n != null).ToList(),
-                    PolicyGroups = (sub.PolicyGroups ?? []).Where(static g => g != null).ToList(),
-                    ClashRules = (sub.ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r)).ToList(),
-                    ClashRuleProviders = SanitizeNonNullDict(sub.ClashRuleProviders),
-                    ClashProxyProviders = SanitizeNonNullDict(sub.ClashProxyProviders),
-                    ClashHosts = SanitizeHosts(sub.ClashHosts),
+                    Nodes = sub.Nodes ?? [],
+                    PolicyGroups = sub.PolicyGroups ?? [],
+                    ClashRules = sub.ClashRules ?? [],
+                    ClashRuleProviders = sub.ClashRuleProviders ?? new(StringComparer.Ordinal),
+                    ClashProxyProviders = sub.ClashProxyProviders ?? new(StringComparer.Ordinal),
+                    ClashHosts = sub.ClashHosts ?? new(StringComparer.Ordinal),
                     ClashDns = sub.ClashDns?.Clone()
                 };
-                var dataFile = StagePayloadBytes(ProfilesDirectory, sub.Id, null,
+                SanitizePayloadInPlace(payload);
+                sub.DataFile = StagePayloadBytes(ProfilesDirectory, sub.Id, null,
                     JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.SubscriptionPayload), "json");
-                sub.DataFile = dataFile;
-                if (!string.IsNullOrEmpty(sub.Raw))
-                    sub.RawFile = StagePayloadText(ProfilesDirectory, sub.Id, null, sub.Raw, "raw");
+                if (!string.IsNullOrEmpty(sub.Raw)) sub.RawFile = StagePayloadText(ProfilesDirectory, sub.Id, null, sub.Raw, "raw");
                 sub.NodeCount = payload.Nodes.Count;
                 sub.ProviderCount = payload.ClashProxyProviders.Count;
-                sub.Nodes = null;
-                sub.PolicyGroups = null;
-                sub.ClashRules = null;
-                sub.ClashRuleProviders = null;
-                sub.ClashProxyProviders = null;
-                sub.ClashHosts = null;
-                sub.ClashDns = null;
-                sub.Raw = null;
+                sub.Nodes = null; sub.PolicyGroups = null; sub.ClashRules = null;
+                sub.ClashRuleProviders = null; sub.ClashProxyProviders = null;
+                sub.ClashHosts = null; sub.ClashDns = null; sub.Raw = null;
                 changed = true;
             }
         }
 
         idx.CustomRuleSets ??= [];
-        if (idx.CustomRuleSets.RemoveAll(static c => c == null) > 0)
-            changed = true;
+        if (idx.CustomRuleSets.RemoveAll(static c => c == null) > 0) changed = true;
         foreach (var crs in idx.CustomRuleSets)
         {
-            if (string.IsNullOrWhiteSpace(crs.Id))
-            {
-                crs.Id = Guid.NewGuid().ToString();
-                changed = true;
-            }
+            if (string.IsNullOrWhiteSpace(crs.Id)) { crs.Id = Guid.NewGuid().ToString(); changed = true; }
             if (!IsValidPayloadFileName(crs.PayloadFile, "json") || crs.Rules != null || crs.Rule != null)
             {
-                var mergedRules = crs.Rules is { Count: > 0 } ? crs.Rules : (crs.Rule ?? []);
-                var payload = new CustomRuleSetPayload { Rules = mergedRules.Where(static r => !string.IsNullOrWhiteSpace(r)).ToList() };
-                crs.PayloadFile = StagePayloadBytes(RemoteRulesDirectory, crs.Id, null,
-                    JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.CustomRuleSetPayload), "json");
-                crs.Count = payload.Rules.Count;
+                var merged = (crs.Rules is { Count: > 0 } ? crs.Rules : (crs.Rule ?? [])).Where(static r => !string.IsNullOrWhiteSpace(r)).ToList();
+                crs.PayloadFile = StageCustomRuleSetPayload(crs.Id, merged, null);
+                crs.Count = merged.Count;
                 crs.Rules = null;
                 crs.Rule = null;
                 changed = true;
@@ -291,8 +242,7 @@ public sealed partial class AppStore
         }
 
         idx.LocalRules ??= [];
-        if (idx.LocalRules.RemoveAll(static r => r == null) > 0)
-            changed = true;
+        if (idx.LocalRules.RemoveAll(static r => r == null) > 0) changed = true;
 
         idx.CustomNodes ??= [];
         if (idx.CustomNodes.Count > 0)
@@ -313,13 +263,9 @@ public sealed partial class AppStore
                     }
                     sanitizedNodes.Add(norm);
                 }
-                catch
-                {
-                    changed = true;
-                }
+                catch { changed = true; }
             }
-            if (sanitizedNodes.Count != idx.CustomNodes.Count)
-                changed = true;
+            if (sanitizedNodes.Count != idx.CustomNodes.Count) changed = true;
             idx.CustomNodes = sanitizedNodes;
         }
 
@@ -332,8 +278,8 @@ public sealed partial class AppStore
         if (idx.PendingUwpLoopbackSids != null)
         {
             idx.PendingUwpLoopbackSids = idx.PendingUwpLoopbackSids
-                .Where(s => !string.IsNullOrWhiteSpace(s) && AppContainerSidRegex().IsMatch(s.Trim()))
-                .Select(s => s.Trim())
+                .Where(static s => !string.IsNullOrWhiteSpace(s) && UwpLoopbackService.ValidSidRegex().IsMatch(s.Trim()))
+                .Select(static s => s.Trim())
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
@@ -343,15 +289,14 @@ public sealed partial class AppStore
             idx.ActiveSub = idx.Subscriptions.FirstOrDefault()?.Id;
             changed = true;
         }
-
         return changed;
     }
 
-    private static bool RepairOption(FrozenSet<string> valid, ref string field, string fallback)
+    private static string NormalizeChoice(string? current, FrozenSet<string> valid, string fallback, ref bool changed)
     {
-        if (valid.Contains(field)) return false;
-        field = fallback;
-        return true;
+        if (current != null && valid.Contains(current)) return current;
+        changed = true;
+        return fallback;
     }
 
     public static bool RepairSettings(AppSettings s)
@@ -360,17 +305,17 @@ public sealed partial class AppStore
         if (s.MixedPort is < 1 or > 65535) { s.MixedPort = 7890; changed = true; }
         if (s.ClashApiPort is < 1 or > 65535) { s.ClashApiPort = 9090; changed = true; }
         if (s.MixedPort == s.ClashApiPort) { s.MixedPort = 7890; s.ClashApiPort = 9090; changed = true; }
+
         var normalizedLogLevel = AppConstants.NormalizeLogLevel(s.LogLevel);
         if (!ValidLogLevels.Contains(normalizedLogLevel) || !string.Equals(s.LogLevel, normalizedLogLevel, StringComparison.Ordinal))
-        {
-            s.LogLevel = normalizedLogLevel;
-            changed = true;
-        }
-        var dnsStrategy = s.DnsStrategy; if (RepairOption(ValidDnsStrategies, ref dnsStrategy, "prefer_ipv4")) { s.DnsStrategy = dnsStrategy; changed = true; }
-        var lang = s.Language; if (RepairOption(ValidLanguages, ref lang, "zh")) { s.Language = lang; changed = true; }
-        var theme = s.Theme; if (RepairOption(ValidThemes, ref theme, "system")) { s.Theme = theme; changed = true; }
-        var clashMode = s.ClashMode; if (RepairOption(ValidClashModes, ref clashMode, "rule")) { s.ClashMode = clashMode; changed = true; }
-        var smartMode = s.SmartMode; if (RepairOption(ValidSmartModes, ref smartMode, "balanced")) { s.SmartMode = smartMode; changed = true; }
+        { s.LogLevel = normalizedLogLevel; changed = true; }
+
+        s.DnsStrategy = NormalizeChoice(s.DnsStrategy, ValidDnsStrategies, "prefer_ipv4", ref changed);
+        s.Language = NormalizeChoice(s.Language, ValidLanguages, "zh", ref changed);
+        s.Theme = NormalizeChoice(s.Theme, ValidThemes, "system", ref changed);
+        s.ClashMode = NormalizeChoice(s.ClashMode, ValidClashModes, "rule", ref changed);
+        s.SmartMode = NormalizeChoice(s.SmartMode, ValidSmartModes, "balanced", ref changed);
+
         var normalizedCore = AppConstants.NormalizeCoreType(s.CoreType);
         if (!string.Equals(s.CoreType, normalizedCore, StringComparison.Ordinal)) { s.CoreType = normalizedCore; changed = true; }
         var normalizedTunStack = AppConstants.NormalizeTunStack(s.TunStack);
@@ -385,20 +330,11 @@ public sealed partial class AppStore
             string.Equals(s.TestUrl.Trim(), "https://www.gstatic.com/generate_204", StringComparison.OrdinalIgnoreCase) ||
             !Uri.TryCreate(s.TestUrl.Trim(), UriKind.Absolute, out var parsedTestUri) ||
             (parsedTestUri.Scheme != Uri.UriSchemeHttp && parsedTestUri.Scheme != Uri.UriSchemeHttps))
-        {
-            s.TestUrl = AppConstants.DefaultTestUrl;
-            changed = true;
-        }
+        { s.TestUrl = AppConstants.DefaultTestUrl; changed = true; }
 
         s.RuleOverrides ??= new(StringComparer.Ordinal);
         foreach (var k in s.RuleOverrides.Keys.ToList())
-        {
-            if (!ValidRuleOverrides.Contains(s.RuleOverrides[k]))
-            {
-                s.RuleOverrides.Remove(k);
-                changed = true;
-            }
-        }
+            if (!ValidRuleOverrides.Contains(s.RuleOverrides[k])) { s.RuleOverrides.Remove(k); changed = true; }
 
         s.RuleGroupSelections ??= new(StringComparer.Ordinal);
         foreach (var k in s.RuleGroupSelections.Keys.ToList())
@@ -406,46 +342,33 @@ public sealed partial class AppStore
             var v = s.RuleGroupSelections[k]?.Trim() ?? "";
             if (string.IsNullOrEmpty(k) || k.Length > 256 || string.IsNullOrEmpty(v) || v.Length > 256 ||
                 k.IndexOfAny(['\r', '\n', ',']) >= 0 || v.IndexOfAny(['\r', '\n', ',']) >= 0)
-            {
-                s.RuleGroupSelections.Remove(k);
-                changed = true;
-            }
+            { s.RuleGroupSelections.Remove(k); changed = true; }
         }
 
         s.SmartRegions = NormalizeSmartRegions(s.SmartRegions);
         return changed;
     }
 
-    public static List<string> NormalizeSmartRegions(IEnumerable<string>? regions)
-    {
-        if (regions == null) return [];
-        return regions
-            .Where(r => !string.IsNullOrWhiteSpace(r))
-            .Select(r => r.Trim().ToUpperInvariant())
-            .Where(r => RegionCodeRegex().IsMatch(r))
+    public static List<string> NormalizeSmartRegions(IEnumerable<string>? regions) =>
+        regions == null ? [] : regions
+            .Where(static r => !string.IsNullOrWhiteSpace(r))
+            .Select(static r => r.Trim().ToUpperInvariant())
+            .Where(static r => RegionCodeRegex().IsMatch(r))
             .Distinct(StringComparer.Ordinal)
-            .OrderBy(r => r, StringComparer.Ordinal)
+            .OrderBy(static r => r, StringComparer.Ordinal)
             .Take(64)
             .ToList();
-    }
 
     public static void ValidateSettingsCandidate(AppSettings s)
     {
-        if (s.MixedPort is < 1 or > 65535)
-            throw new ArgumentException("Mixed proxy port must be between 1 and 65535.");
-        if (s.ClashApiPort is < 1 or > 65535)
-            throw new ArgumentException("Clash API port must be between 1 and 65535.");
-        if (s.MixedPort == s.ClashApiPort)
-            throw new ArgumentException("Mixed proxy port and Clash API port cannot be identical.");
-        if (!IsValidDnsAddress(s.DnsRemote))
-            throw new ArgumentException("Invalid remote DNS server address.");
-        if (!IsValidDnsAddress(s.DnsLocal))
-            throw new ArgumentException("Invalid local DNS server address.");
+        if (s.MixedPort is < 1 or > 65535) throw new ArgumentException("Mixed proxy port must be between 1 and 65535.");
+        if (s.ClashApiPort is < 1 or > 65535) throw new ArgumentException("Clash API port must be between 1 and 65535.");
+        if (s.MixedPort == s.ClashApiPort) throw new ArgumentException("Mixed proxy port and Clash API port cannot be identical.");
+        if (!IsValidDnsAddress(s.DnsRemote)) throw new ArgumentException("Invalid remote DNS server address.");
+        if (!IsValidDnsAddress(s.DnsLocal)) throw new ArgumentException("Invalid local DNS server address.");
         if (!Uri.TryCreate(s.TestUrl, UriKind.Absolute, out var testUri) ||
             (testUri.Scheme != Uri.UriSchemeHttp && testUri.Scheme != Uri.UriSchemeHttps))
-        {
             throw new ArgumentException("Latency test URL must be an http:// or https:// URL.");
-        }
         RepairSettings(s);
     }
 
@@ -455,12 +378,9 @@ public sealed partial class AppStore
         var s = value.Trim();
         if (s.Any(char.IsWhiteSpace)) return false;
         if (IPAddress.TryParse(s, out _)) return true;
-        if (Uri.TryCreate(s, UriKind.Absolute, out var uri))
-        {
-            return uri.Scheme.ToLowerInvariant() is "https" or "tls" or "quic" or "h3" or "http3" or "tcp" or "udp" &&
-                   !string.IsNullOrWhiteSpace(uri.Host);
-        }
-        return false;
+        return Uri.TryCreate(s, UriKind.Absolute, out var uri) &&
+               uri.Scheme.ToLowerInvariant() is "https" or "tls" or "quic" or "h3" or "http3" or "tcp" or "udp" &&
+               !string.IsNullOrWhiteSpace(uri.Host);
     }
 
     private void CommitIndexLocked(bool preserveRecoveryState = false)
@@ -468,8 +388,7 @@ public sealed partial class AppStore
         Interlocked.Increment(ref _storeMutationVersion);
         var json = JsonSerializer.Serialize(_index, DartJsonContext.Default.AppStoreIndex);
         FileUtils.WriteTextAtomic(ConfigPath, json);
-        // Never overwrite an existing .bak or wipe .payload-recovery-needed when booting into an empty
-        // recovery index after a corrupt config.json, so surviving profiles/* and remote-rules/* are not pruned.
+        // Never overwrite .bak or wipe .payload-recovery-needed when booting into an empty recovery index after a corrupt config.json
         var keepMarker = preserveRecoveryState || (File.Exists(RecoveryMarkerPath) && _index.Subscriptions.Count == 0);
         if (!keepMarker)
         {
@@ -478,29 +397,44 @@ public sealed partial class AppStore
         }
     }
 
+    private void MutateIndex(Action<AppStoreIndex> mutate)
+    {
+        lock (_gate)
+        {
+            mutate(_index);
+            CommitIndexLocked();
+        }
+    }
+
+    private static void SanitizePayloadInPlace(SubscriptionPayload payload)
+    {
+        payload.Nodes = (payload.Nodes ?? []).Where(static n => n != null).ToList();
+        payload.PolicyGroups = (payload.PolicyGroups ?? []).Where(static g => g != null).ToList();
+        payload.ClashRules = (payload.ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r)).ToList();
+        payload.ClashRuleProviders = SanitizeNonNullDict(payload.ClashRuleProviders);
+        payload.ClashProxyProviders = SanitizeNonNullDict(payload.ClashProxyProviders);
+        payload.ClashHosts = SanitizeHosts(payload.ClashHosts);
+    }
+
     private static Dictionary<string, T> SanitizeNonNullDict<T>(Dictionary<string, T>? src) where T : class
     {
         var dst = new Dictionary<string, T>(src?.Count ?? 0, StringComparer.Ordinal);
-        if (src == null) return dst;
-        foreach (var (k, v) in src)
-        {
-            if (!string.IsNullOrWhiteSpace(k) && v != null)
-                dst[k] = v;
-        }
+        if (src != null)
+            foreach (var (k, v) in src)
+                if (!string.IsNullOrWhiteSpace(k) && v != null) dst[k] = v;
         return dst;
     }
 
     private static Dictionary<string, List<string>> SanitizeHosts(Dictionary<string, List<string>>? src)
     {
         var dst = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        if (src == null) return dst;
-        foreach (var (k, v) in src)
-        {
-            if (string.IsNullOrWhiteSpace(k) || v == null) continue;
-            var cleaned = v.Where(static x => !string.IsNullOrWhiteSpace(x)).Select(static x => x.Trim()).ToList();
-            if (cleaned.Count > 0)
-                dst[k.Trim()] = cleaned;
-        }
+        if (src != null)
+            foreach (var (k, v) in src)
+            {
+                if (string.IsNullOrWhiteSpace(k) || v == null) continue;
+                var cleaned = v.Where(static x => !string.IsNullOrWhiteSpace(x)).Select(static x => x.Trim()).ToList();
+                if (cleaned.Count > 0) dst[k.Trim()] = cleaned;
+            }
         return dst;
     }
 
@@ -511,40 +445,28 @@ public sealed partial class AppStore
         var activeProfileFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var sub in _index.Subscriptions)
         {
-            if (!string.IsNullOrEmpty(sub.DataFile))
-            {
-                activeProfileFiles.Add(sub.DataFile);
-                activeProfileFiles.Add(sub.DataFile + ".bak");
-            }
-            if (!string.IsNullOrEmpty(sub.RawFile))
-            {
-                activeProfileFiles.Add(sub.RawFile);
-                activeProfileFiles.Add(sub.RawFile + ".bak");
-            }
+            AddKeepWithBak(activeProfileFiles, sub.DataFile);
+            AddKeepWithBak(activeProfileFiles, sub.RawFile);
         }
         CleanupUnreferencedFiles(ProfilesDirectory, activeProfileFiles);
 
         var activeRuleFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var crs in _index.CustomRuleSets)
-        {
-            if (!string.IsNullOrEmpty(crs.PayloadFile))
-            {
-                activeRuleFiles.Add(crs.PayloadFile);
-                activeRuleFiles.Add(crs.PayloadFile + ".bak");
-            }
-        }
+        foreach (var crs in _index.CustomRuleSets) AddKeepWithBak(activeRuleFiles, crs.PayloadFile);
         CleanupUnreferencedFiles(RemoteRulesDirectory, activeRuleFiles);
+    }
+
+    private static void AddKeepWithBak(HashSet<string> keep, string? fileName)
+    {
+        if (string.IsNullOrEmpty(fileName)) return;
+        keep.Add(fileName);
+        keep.Add(fileName + ".bak");
     }
 
     private static void CleanupUnreferencedFiles(string dir, HashSet<string> keep)
     {
         if (!Directory.Exists(dir)) return;
         foreach (var file in Directory.EnumerateFiles(dir))
-        {
-            var name = Path.GetFileName(file);
-            if (!keep.Contains(name))
-                FileUtils.TryDelete(file);
-        }
+            if (!keep.Contains(Path.GetFileName(file))) FileUtils.TryDelete(file);
     }
 
     private static string StagePayloadBytes(string dir, string id, string? currentFile, byte[] utf8Bytes, string ext, bool forceUniqueHashName = false)
@@ -559,40 +481,89 @@ public sealed partial class AppStore
         }
 
         var safeId = SafeId(id);
-        var targetName = (!forceUniqueHashName && string.IsNullOrEmpty(currentFile))
-            ? $"{safeId}.{ext}"
-            : $"{safeId}-{digest[..24]}.{ext}";
-        var targetPath = Path.Combine(dir, targetName);
-        FileUtils.WriteBytesAtomic(targetPath, utf8Bytes);
+        var targetName = !forceUniqueHashName && string.IsNullOrEmpty(currentFile) ? $"{safeId}.{ext}" : $"{safeId}-{digest[..24]}.{ext}";
+        FileUtils.WriteBytesAtomic(Path.Combine(dir, targetName), utf8Bytes);
         return targetName;
     }
 
     private static string StagePayloadText(string dir, string id, string? currentFile, string content, string ext, bool forceUniqueHashName = false) =>
         StagePayloadBytes(dir, id, currentFile, Encoding.UTF8.GetBytes(content), ext, forceUniqueHashName);
 
+    private (SubscriptionPayload Payload, string DataFile, string? RawFile) StageSubscriptionPayload(
+        HydratedSubscription sub, string? oldDataFile, string? oldRawFile, bool forceUniqueHashName = false)
+    {
+        var hasDnsChecked = sub.ClashDns != null || sub.ClashHosts.Count > 0 ||
+            !string.Equals(sub.Format, "clash", StringComparison.OrdinalIgnoreCase);
+        var payload = sub.ToPayload(raw: null, dnsChecked: hasDnsChecked);
+        payload.ClashHosts = SanitizeHosts(sub.ClashHosts);
+        payload.ClashDns = sub.ClashDns?.Clone();
+        var dataFile = StagePayloadBytes(ProfilesDirectory, sub.Id, oldDataFile,
+            JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.SubscriptionPayload), "json", forceUniqueHashName);
+        var rawFile = sub.Raw == null
+            ? oldRawFile
+            : (string.IsNullOrEmpty(sub.Raw) ? null : StagePayloadText(ProfilesDirectory, sub.Id, oldRawFile, sub.Raw, "raw", forceUniqueHashName));
+        return (payload, dataFile, rawFile);
+    }
+
+    private string StageCustomRuleSetPayload(string id, List<string> rules, string? oldPayloadFile, bool forceUniqueHashName = false) =>
+        StagePayloadBytes(RemoteRulesDirectory, id, oldPayloadFile,
+            JsonSerializer.SerializeToUtf8Bytes(new CustomRuleSetPayload { Rules = rules }, DartJsonContext.Compact.CustomRuleSetPayload),
+            "json", forceUniqueHashName);
+
     private static void RetirePayloadFile(string dir, string? oldFile, string? newFile)
     {
-        if (string.IsNullOrEmpty(oldFile) || string.Equals(oldFile, newFile, StringComparison.OrdinalIgnoreCase))
-            return;
-
+        if (string.IsNullOrEmpty(oldFile) || string.Equals(oldFile, newFile, StringComparison.OrdinalIgnoreCase)) return;
         var oldPath = Path.Combine(dir, oldFile);
         if (!File.Exists(oldPath)) return;
 
         if (!string.IsNullOrEmpty(newFile))
         {
-            var newBak = Path.Combine(dir, newFile + ".bak");
-            try
-            {
-                File.Copy(oldPath, newBak, overwrite: true);
-            }
-            catch
-            {
-                return;
-            }
+            try { File.Copy(oldPath, Path.Combine(dir, newFile + ".bak"), overwrite: true); }
+            catch { return; }
         }
-
         FileUtils.TryDelete(oldPath);
         FileUtils.TryDelete(oldPath + ".bak");
+    }
+
+    private static void DeletePayloadWithBackup(string dir, string? fileName)
+    {
+        if (string.IsNullOrEmpty(fileName)) return;
+        var path = Path.Combine(dir, fileName);
+        FileUtils.TryDelete(path);
+        FileUtils.TryDelete(path + ".bak");
+    }
+
+    private static T? ReadJsonPayloadWithBackup<T>(string dir, string? fileName, JsonTypeInfo<T> typeInfo) where T : class
+    {
+        if (string.IsNullOrEmpty(fileName)) return null;
+        var primary = Path.Combine(dir, fileName);
+        if (File.Exists(primary))
+        {
+            try
+            {
+                using var fs = File.OpenRead(primary);
+                var parsed = JsonSerializer.Deserialize(fs, typeInfo);
+                if (parsed != null) return parsed;
+            }
+            catch { }
+        }
+
+        var bak = primary + ".bak";
+        if (File.Exists(bak))
+        {
+            try
+            {
+                using var fs = File.OpenRead(bak);
+                var parsed = JsonSerializer.Deserialize(fs, typeInfo);
+                if (parsed != null)
+                {
+                    try { File.Copy(bak, primary, overwrite: true); } catch { }
+                    return parsed;
+                }
+            }
+            catch { }
+        }
+        return null;
     }
 
     private static string? ReadPayloadTextWithBackup(string dir, string? fileName)
@@ -602,21 +573,14 @@ public sealed partial class AppStore
         var text = TryReadAllText(primary);
         if (text != null) return text;
 
-        var bak = primary + ".bak";
-        var bakText = TryReadAllText(bak);
-        if (bakText != null)
-        {
-            try { FileUtils.WriteTextAtomic(primary, bakText); } catch { }
-        }
+        var bakText = TryReadAllText(primary + ".bak");
+        if (bakText != null) { try { FileUtils.WriteTextAtomic(primary, bakText); } catch { } }
         return bakText;
     }
 
     // --- Public Accessors & Mutators ---
 
-    public AppSettings GetSettings()
-    {
-        lock (_gate) return _index.Settings.Clone();
-    }
+    public AppSettings GetSettings() { lock (_gate) return _index.Settings.Clone(); }
 
     public AppSettings UpdateSettings(Action<AppSettings> mutate)
     {
@@ -635,40 +599,19 @@ public sealed partial class AppStore
     public string? ActiveSubId
     {
         get { lock (_gate) return _index.ActiveSub; }
-        set
-        {
-            lock (_gate)
-            {
-                _index.ActiveSub = value;
-                CommitIndexLocked();
-            }
-        }
+        set => MutateIndex(idx => idx.ActiveSub = value);
     }
 
     public string? SelectedNode
     {
         get { lock (_gate) return _index.Selected; }
-        set
-        {
-            lock (_gate)
-            {
-                _index.Selected = value;
-                CommitIndexLocked();
-            }
-        }
+        set => MutateIndex(idx => idx.Selected = value);
     }
 
     public bool LastRunning
     {
         get { lock (_gate) return _index.LastRunning; }
-        set
-        {
-            lock (_gate)
-            {
-                _index.LastRunning = value;
-                CommitIndexLocked();
-            }
-        }
+        set => MutateIndex(idx => idx.LastRunning = value);
     }
 
     public (string? Server, ProxyRegistrySnapshot? Restore) GetSystemProxyOwnership()
@@ -684,94 +627,41 @@ public sealed partial class AppStore
         Override = new ProxyRegistryValue { Exists = s.Override?.Exists ?? false, Value = s.Override?.Value }
     };
 
-    public void SetSystemProxyOwnership(string? server, ProxyRegistrySnapshot? restore)
-    {
-        lock (_gate)
+    public void SetSystemProxyOwnership(string? server, ProxyRegistrySnapshot? restore) =>
+        MutateIndex(idx => { idx.OwnedSystemProxyServer = server; idx.OwnedSystemProxyRestore = CloneProxySnapshot(restore); });
+
+    public List<string>? GetPendingUwpSids() { lock (_gate) return _index.PendingUwpLoopbackSids?.ToList(); }
+
+    public void SetPendingUwpSids(List<string>? sids) =>
+        MutateIndex(idx => idx.PendingUwpLoopbackSids = sids?.ToList());
+
+    public ManagedNodeOverride? GetNodeOverride() { lock (_gate) return _index.ManagedNodeOverride?.Clone(); }
+
+    public void SetNodeOverride(ManagedNodeOverride? value) =>
+        MutateIndex(idx => idx.ManagedNodeOverride = value);
+
+    public KernelSmartCapabilityCache? GetKernelSmartCache() { lock (_gate) return _index.KernelSmartCapabilityCache; }
+
+    public void SetKernelSmartCache(KernelSmartCapabilityCache cache) =>
+        MutateIndex(idx => idx.KernelSmartCapabilityCache = cache);
+
+    public (long UpdatedAt, long AttemptedAt) GetGeoTimestamps() { lock (_gate) return (_index.GeoUpdatedAt, _index.GeoAttemptedAt); }
+
+    public void SetGeoTimestamps(long? updatedAt = null, long? attemptedAt = null) =>
+        MutateIndex(idx =>
         {
-            _index.OwnedSystemProxyServer = server;
-            _index.OwnedSystemProxyRestore = CloneProxySnapshot(restore);
-            CommitIndexLocked();
-        }
-    }
+            if (updatedAt.HasValue) idx.GeoUpdatedAt = updatedAt.Value;
+            if (attemptedAt.HasValue) idx.GeoAttemptedAt = attemptedAt.Value;
+        });
 
-    public List<string>? GetPendingUwpSids()
-    {
-        lock (_gate) return _index.PendingUwpLoopbackSids?.ToList();
-    }
-
-    public void SetPendingUwpSids(List<string>? sids)
-    {
-        lock (_gate)
-        {
-            _index.PendingUwpLoopbackSids = sids?.ToList();
-            CommitIndexLocked();
-        }
-    }
-
-    public ManagedNodeOverride? GetNodeOverride()
-    {
-        lock (_gate)
-        {
-            if (_index.ManagedNodeOverride == null) return null;
-            return new ManagedNodeOverride
-            {
-                Name = _index.ManagedNodeOverride.Name,
-                Group = _index.ManagedNodeOverride.Group,
-                ProfileId = _index.ManagedNodeOverride.ProfileId
-            };
-        }
-    }
-
-    public void SetNodeOverride(ManagedNodeOverride? value)
-    {
-        lock (_gate)
-        {
-            _index.ManagedNodeOverride = value;
-            CommitIndexLocked();
-        }
-    }
-
-    public KernelSmartCapabilityCache? GetKernelSmartCache()
-    {
-        lock (_gate) return _index.KernelSmartCapabilityCache;
-    }
-
-    public void SetKernelSmartCache(KernelSmartCapabilityCache cache)
-    {
-        lock (_gate)
-        {
-            _index.KernelSmartCapabilityCache = cache;
-            CommitIndexLocked();
-        }
-    }
-
-    public (long UpdatedAt, long AttemptedAt) GetGeoTimestamps()
-    {
-        lock (_gate) return (_index.GeoUpdatedAt, _index.GeoAttemptedAt);
-    }
-
-    public void SetGeoTimestamps(long? updatedAt = null, long? attemptedAt = null)
-    {
-        lock (_gate)
-        {
-            if (updatedAt.HasValue) _index.GeoUpdatedAt = updatedAt.Value;
-            if (attemptedAt.HasValue) _index.GeoAttemptedAt = attemptedAt.Value;
-            CommitIndexLocked();
-        }
-    }
-
-    public string? GetLastSeenAppVersion()
-    {
-        lock (_gate) return _index.LastSeenAppVersion;
-    }
+    public string? GetLastSeenAppVersion() { lock (_gate) return _index.LastSeenAppVersion; }
 
     public void SetLastSeenAppVersion(string? version)
     {
         lock (_gate)
         {
             var normalized = AppConstants.NormalizeVersionString(version);
-            if (string.Equals(_index.LastSeenAppVersion, normalized, StringComparison.Ordinal))
-                return;
+            if (string.Equals(_index.LastSeenAppVersion, normalized, StringComparison.Ordinal)) return;
             _index.LastSeenAppVersion = normalized;
             CommitIndexLocked();
         }
@@ -810,6 +700,28 @@ public sealed partial class AppStore
             return _index.Subscriptions.Select(s => ToMetadataCopy(s, canRollbackPredicate?.Invoke(s.Id) ?? false)).ToList();
     }
 
+    private static bool IsAutoUpdateDue(int autoUpdateMinutes, string? url, long updatedAt, long lastAttemptAt, long nowUnixMs) =>
+        autoUpdateMinutes > 0 && !string.IsNullOrEmpty(url) &&
+        nowUnixMs - Math.Max(updatedAt, lastAttemptAt) >= autoUpdateMinutes * 60_000L;
+
+    internal (IReadOnlyList<(string Id, string Name)> Subscriptions, IReadOnlyList<string> CustomRuleSets) GetDueAutoUpdateTargets(long nowUnixMs)
+    {
+        lock (_gate)
+        {
+            List<(string Id, string Name)>? dueSubs = null;
+            foreach (var sub in _index.Subscriptions)
+                if (IsAutoUpdateDue(sub.AutoUpdateMinutes, sub.Url, sub.UpdatedAt, sub.AutoUpdateLastAttemptAt, nowUnixMs))
+                    (dueSubs ??= []).Add((sub.Id, sub.Name));
+
+            List<string>? dueCrs = null;
+            foreach (var crs in _index.CustomRuleSets)
+                if (IsAutoUpdateDue(crs.AutoUpdateMinutes, crs.Url, crs.UpdatedAt, crs.AutoUpdateLastAttemptAt, nowUnixMs))
+                    (dueCrs ??= []).Add(crs.Id);
+
+            return (dueSubs ?? (IReadOnlyList<(string Id, string Name)>)[], dueCrs ?? (IReadOnlyList<string>)[]);
+        }
+    }
+
     public SubscriptionMetadata? GetSubscriptionMetadata(string? id)
     {
         if (string.IsNullOrWhiteSpace(id)) return null;
@@ -825,8 +737,8 @@ public sealed partial class AppStore
         if (string.IsNullOrWhiteSpace(id)) return [];
         lock (_gate)
         {
-            var s = _index.Subscriptions.FirstOrDefault(x => x.Id == id);
-            return CloneFallbackNodes(s?.FallbackNodes) ?? [];
+            var fb = _index.Subscriptions.FirstOrDefault(x => x.Id == id)?.FallbackNodes;
+            return fb is { Count: > 0 } ? fb.Select(static f => f.Clone()).ToList() : [];
         }
     }
 
@@ -838,8 +750,7 @@ public sealed partial class AppStore
                 ?? throw new KeyNotFoundException($"Profile '{id}' not found.");
             entry.FallbackNodes = SanitizeFallbackNodes(entries);
             CommitIndexLocked();
-            if (_cachedProfile.HasValue && _cachedProfile.Value.Id == id)
-                _cachedProfile = null;
+            if (_cachedProfile.HasValue && _cachedProfile.Value.Id == id) _cachedProfile = null;
         }
     }
 
@@ -851,89 +762,36 @@ public sealed partial class AppStore
         var seenFps = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in raw)
         {
-            if (item == null || string.IsNullOrWhiteSpace(item.Name))
-                continue;
+            if (item == null || string.IsNullOrWhiteSpace(item.Name)) continue;
             var name = item.Name.Trim();
             if (name.Length > 512) name = name[..512];
             var fp = string.IsNullOrWhiteSpace(item.Fingerprint) ? null : item.Fingerprint.Trim();
             if (fp != null && fp.Length > 128) fp = fp[..128];
-            if (!seenNames.Add(name))
-                continue;
-            if (fp != null && !seenFps.Add(fp))
-                continue;
+            if (!seenNames.Add(name) || (fp != null && !seenFps.Add(fp))) continue;
             result.Add(new FallbackNodeEntry { Name = name, Fingerprint = fp });
-            if (result.Count >= 64)
-                break;
+            if (result.Count >= 64) break;
         }
         return result.Count > 0 ? result : null;
     }
 
-    private static List<FallbackNodeEntry>? CloneFallbackNodes(List<FallbackNodeEntry>? src) =>
-        src is { Count: > 0 } ? src.Select(f => f.Clone()).ToList() : null;
-
     private static bool FallbackListsEqual(List<FallbackNodeEntry>? a, List<FallbackNodeEntry>? b)
     {
         var countA = a?.Count ?? 0;
-        var countB = b?.Count ?? 0;
-        if (countA != countB) return false;
+        if (countA != (b?.Count ?? 0)) return false;
         if (countA == 0) return (a == null) == (b == null);
         for (var i = 0; i < countA; i++)
         {
-            if (a![i] == null || b![i] == null) return false;
-            if (!string.Equals(a[i].Name, b[i].Name, StringComparison.Ordinal) ||
+            if (a![i] == null || b![i] == null ||
+                !string.Equals(a[i].Name, b[i].Name, StringComparison.Ordinal) ||
                 !string.Equals(a[i].Fingerprint, b[i].Fingerprint, StringComparison.Ordinal))
                 return false;
         }
         return true;
     }
 
-    internal bool HasCachedProfile
-    {
-        get
-        {
-            lock (_gate) return _cachedProfile.HasValue;
-        }
-    }
+    internal bool HasCachedProfile { get { lock (_gate) return _cachedProfile.HasValue; } }
 
-    public void TrimMemoryCache()
-    {
-        lock (_gate)
-        {
-            _cachedProfile = null;
-        }
-    }
-
-    private static SubscriptionPayload? ReadSubscriptionPayloadFromDisk(string dir, string? fileName)
-    {
-        if (string.IsNullOrEmpty(fileName)) return null;
-        var primary = Path.Combine(dir, fileName);
-        if (File.Exists(primary))
-        {
-            try
-            {
-                using var fs = File.OpenRead(primary);
-                return JsonSerializer.Deserialize(fs, DartJsonContext.Default.SubscriptionPayload);
-            }
-            catch { }
-        }
-
-        var bak = primary + ".bak";
-        if (File.Exists(bak))
-        {
-            try
-            {
-                using var fs = File.OpenRead(bak);
-                var parsed = JsonSerializer.Deserialize(fs, DartJsonContext.Default.SubscriptionPayload);
-                if (parsed != null)
-                {
-                    try { File.Copy(bak, primary, overwrite: true); } catch { }
-                    return parsed;
-                }
-            }
-            catch { }
-        }
-        return null;
-    }
+    public void TrimMemoryCache() { lock (_gate) _cachedProfile = null; }
 
     public HydratedSubscription? GetSubscription(string? id, bool includeRaw = false)
     {
@@ -942,12 +800,10 @@ public sealed partial class AppStore
         {
             var entry = _index.Subscriptions.FirstOrDefault(s => s.Id == id);
             if (entry == null) return null;
-
-            HydratedSubscription hydrated;
             if (!includeRaw && _cachedProfile.HasValue && _cachedProfile.Value.Id == id)
                 return _cachedProfile.Value.Sub.Clone(includeRaw: false);
 
-            var payload = ReadSubscriptionPayloadFromDisk(ProfilesDirectory, entry.DataFile);
+            var payload = ReadJsonPayloadWithBackup(ProfilesDirectory, entry.DataFile, DartJsonContext.Default.SubscriptionPayload);
             if (payload == null)
             {
                 var rawFallback = ReadPayloadTextWithBackup(ProfilesDirectory, entry.RawFile);
@@ -971,15 +827,9 @@ public sealed partial class AppStore
                 }
             }
             payload ??= new SubscriptionPayload();
-            payload.Nodes = (payload.Nodes ?? []).Where(static n => n != null).ToList();
-            payload.PolicyGroups = (payload.PolicyGroups ?? []).Where(static g => g != null).ToList();
-            payload.ClashRules = (payload.ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r)).ToList();
-            payload.ClashRuleProviders = SanitizeNonNullDict(payload.ClashRuleProviders);
-            payload.ClashProxyProviders = SanitizeNonNullDict(payload.ClashProxyProviders);
-            payload.ClashHosts = SanitizeHosts(payload.ClashHosts);
+            SanitizePayloadInPlace(payload);
 
             var payloadNeedsSave = false;
-            // Lazy legacy raw migration
             if (!string.IsNullOrEmpty(payload.Raw) && string.IsNullOrEmpty(entry.RawFile))
             {
                 entry.RawFile = StagePayloadText(ProfilesDirectory, entry.Id, null, payload.Raw, "raw");
@@ -989,13 +839,11 @@ public sealed partial class AppStore
                 if (includeRaw) payload.Raw = legacyRaw;
             }
 
-            string? rawText = includeRaw ? (ReadPayloadTextWithBackup(ProfilesDirectory, entry.RawFile) ?? payload.Raw ?? "") : null;
+            var rawText = includeRaw ? (ReadPayloadTextWithBackup(ProfilesDirectory, entry.RawFile) ?? payload.Raw ?? "") : null;
 
             // Lazily hydrate ClashHosts / ClashDns once from persisted .raw YAML for legacy profiles; persist DnsChecked so future cold loads skip .raw
-            if (!payload.DnsChecked &&
-                string.Equals(entry.Format, "clash", StringComparison.OrdinalIgnoreCase) &&
-                payload.ClashDns == null &&
-                payload.ClashHosts.Count == 0 &&
+            if (!payload.DnsChecked && string.Equals(entry.Format, "clash", StringComparison.OrdinalIgnoreCase) &&
+                payload.ClashDns == null && payload.ClashHosts.Count == 0 &&
                 (!string.IsNullOrEmpty(entry.RawFile) || !string.IsNullOrEmpty(rawText)))
             {
                 var rawForDns = rawText ?? ReadPayloadTextWithBackup(ProfilesDirectory, entry.RawFile);
@@ -1021,11 +869,8 @@ public sealed partial class AppStore
                 payload.Raw = savedRaw;
             }
 
-            hydrated = HydrateEntry(entry, payload, rawText);
-
-            if (!includeRaw)
-                _cachedProfile = (id, hydrated.Clone(includeRaw: false));
-
+            var hydrated = HydrateEntry(entry, payload, rawText);
+            if (!includeRaw) _cachedProfile = (id, hydrated.Clone(includeRaw: false));
             return hydrated;
         }
     }
@@ -1034,35 +879,17 @@ public sealed partial class AppStore
     {
         lock (_gate)
         {
-            if (string.IsNullOrWhiteSpace(sub.Id))
-                sub.Id = Guid.NewGuid().ToString();
-
+            if (string.IsNullOrWhiteSpace(sub.Id)) sub.Id = Guid.NewGuid().ToString();
             sub.AutoUpdateMinutes = Math.Clamp(sub.AutoUpdateMinutes, 0, 365 * 24 * 60);
             sub.NodeCount = sub.Nodes.Count;
             sub.ProviderCount = sub.ClashProxyProviders.Count;
             sub.ConfigHash = Fingerprints.ConfigFingerprint(sub);
-            if (sub.UpdatedAt <= 0)
-                sub.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (sub.UpdatedAt <= 0) sub.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
             var existing = _index.Subscriptions.FirstOrDefault(s => s.Id == sub.Id);
             var oldDataFile = existing?.DataFile;
             var oldRawFile = existing?.RawFile;
-
-            var hasDnsChecked = sub.ClashDns != null || sub.ClashHosts.Count > 0 ||
-                !string.Equals(sub.Format, "clash", StringComparison.OrdinalIgnoreCase);
-            var payload = sub.ToPayload(raw: null, dnsChecked: hasDnsChecked);
-            payload.ClashHosts = SanitizeHosts(sub.ClashHosts);
-            payload.ClashDns = sub.ClashDns?.Clone();
-            var newDataFile = StagePayloadBytes(ProfilesDirectory, sub.Id, oldDataFile,
-                JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.SubscriptionPayload), "json");
-
-            string? newRawFile = oldRawFile;
-            if (sub.Raw != null)
-            {
-                newRawFile = string.IsNullOrEmpty(sub.Raw)
-                    ? null
-                    : StagePayloadText(ProfilesDirectory, sub.Id, oldRawFile, sub.Raw, "raw");
-            }
+            var (payload, newDataFile, newRawFile) = StageSubscriptionPayload(sub, oldDataFile, oldRawFile);
 
             if (existing == null)
             {
@@ -1070,8 +897,7 @@ public sealed partial class AppStore
                 _index.Subscriptions.Add(existing);
             }
 
-            var incomingFallback = SanitizeFallbackNodes(sub.FallbackNodes);
-            var preservedFallback = incomingFallback ?? SanitizeFallbackNodes(existing.FallbackNodes);
+            var preservedFallback = SanitizeFallbackNodes(sub.FallbackNodes) ?? SanitizeFallbackNodes(existing.FallbackNodes);
             sub.CopyMetadataTo(existing);
             existing.Name = string.IsNullOrWhiteSpace(sub.Name) ? "Profile" : sub.Name.Trim();
             existing.Url = sub.Url?.Trim() ?? "";
@@ -1079,13 +905,11 @@ public sealed partial class AppStore
             existing.DataFile = newDataFile;
             existing.RawFile = newRawFile;
 
-            if (makeActiveIfNone && string.IsNullOrEmpty(_index.ActiveSub))
-                _index.ActiveSub = existing.Id;
+            if (makeActiveIfNone && string.IsNullOrEmpty(_index.ActiveSub)) _index.ActiveSub = existing.Id;
 
             CommitIndexLocked();
             RetirePayloadFile(ProfilesDirectory, oldDataFile, newDataFile);
-            if (sub.Raw != null)
-                RetirePayloadFile(ProfilesDirectory, oldRawFile, newRawFile);
+            if (sub.Raw != null) RetirePayloadFile(ProfilesDirectory, oldRawFile, newRawFile);
 
             var savedHydrated = HydrateEntry(existing, payload, sub.Raw);
             _cachedProfile = (existing.Id, savedHydrated.Clone(includeRaw: false));
@@ -1102,8 +926,7 @@ public sealed partial class AppStore
             mutate(entry);
             entry.AutoUpdateMinutes = Math.Clamp(entry.AutoUpdateMinutes, 0, 365 * 24 * 60);
             CommitIndexLocked();
-            if (_cachedProfile.HasValue && _cachedProfile.Value.Id == id)
-                _cachedProfile = null;
+            if (_cachedProfile.HasValue && _cachedProfile.Value.Id == id) _cachedProfile = null;
         }
     }
 
@@ -1115,54 +938,27 @@ public sealed partial class AppStore
             if (entry == null) return false;
 
             _index.Subscriptions.Remove(entry);
-            if (_index.ActiveSub == id)
-                _index.ActiveSub = _index.Subscriptions.FirstOrDefault()?.Id;
-            if (_index.ManagedNodeOverride?.ProfileId == id)
-                _index.ManagedNodeOverride = null;
+            if (_index.ActiveSub == id) _index.ActiveSub = _index.Subscriptions.FirstOrDefault()?.Id;
+            if (_index.ManagedNodeOverride?.ProfileId == id) _index.ManagedNodeOverride = null;
 
             CommitIndexLocked();
-            if (!string.IsNullOrEmpty(entry.DataFile))
-            {
-                FileUtils.TryDelete(Path.Combine(ProfilesDirectory, entry.DataFile));
-                FileUtils.TryDelete(Path.Combine(ProfilesDirectory, entry.DataFile + ".bak"));
-            }
-            if (!string.IsNullOrEmpty(entry.RawFile))
-            {
-                FileUtils.TryDelete(Path.Combine(ProfilesDirectory, entry.RawFile));
-                FileUtils.TryDelete(Path.Combine(ProfilesDirectory, entry.RawFile + ".bak"));
-            }
-            if (_cachedProfile.HasValue && _cachedProfile.Value.Id == id)
-                _cachedProfile = null;
+            DeletePayloadWithBackup(ProfilesDirectory, entry.DataFile);
+            DeletePayloadWithBackup(ProfilesDirectory, entry.RawFile);
+            if (_cachedProfile.HasValue && _cachedProfile.Value.Id == id) _cachedProfile = null;
             return true;
         }
     }
 
     // --- Custom Rule Sets ---
 
-    private static void CopyCrsMetadata(CustomRuleSetMetadata src, CustomRuleSetMetadata dst)
-    {
-        dst.Id = src.Id;
-        dst.Name = src.Name;
-        dst.Url = src.Url;
-        dst.Format = src.Format;
-        dst.Target = src.Target;
-        dst.Enabled = src.Enabled;
-        dst.Kind = src.Kind;
-        dst.Count = src.Count;
-        dst.Error = src.Error;
-        dst.AutoUpdateMinutes = src.AutoUpdateMinutes;
-        dst.AutoUpdateLastAttemptAt = src.AutoUpdateLastAttemptAt;
-        dst.UpdatedAt = src.UpdatedAt;
-    }
-
     public List<CustomRuleSetMetadata> ListCustomRuleSets()
     {
         lock (_gate)
         {
-            return _index.CustomRuleSets.Select(c =>
+            return _index.CustomRuleSets.Select(static c =>
             {
                 var m = new CustomRuleSetMetadata();
-                CopyCrsMetadata(c, m);
+                c.CopyMetadataTo(m);
                 return m;
             }).ToList();
         }
@@ -1174,16 +970,10 @@ public sealed partial class AppStore
         {
             var entry = _index.CustomRuleSets.FirstOrDefault(c => c.Id == id);
             if (entry == null) return null;
-            var json = ReadPayloadTextWithBackup(RemoteRulesDirectory, entry.PayloadFile);
-            CustomRuleSetPayload? payload = null;
-            if (json != null)
-            {
-                try { payload = JsonSerializer.Deserialize(json, DartJsonContext.Default.CustomRuleSetPayload); }
-                catch { payload = new CustomRuleSetPayload(); }
-            }
+            var payload = ReadJsonPayloadWithBackup(RemoteRulesDirectory, entry.PayloadFile, DartJsonContext.Default.CustomRuleSetPayload);
             var rules = payload?.Rules is { Count: > 0 } ? payload.Rules : (payload?.Rule ?? []);
             var h = new HydratedCustomRuleSet { Rules = rules };
-            CopyCrsMetadata(entry, h);
+            entry.CopyMetadataTo(h);
             h.Count = rules.Count;
             return h;
         }
@@ -1192,13 +982,10 @@ public sealed partial class AppStore
     public List<HydratedCustomRuleSet> GetAllHydratedCustomRuleSets(bool enabledOnly = false)
     {
         List<string> ids;
-        lock (_gate) ids = _index.CustomRuleSets.Where(c => !enabledOnly || c.Enabled).Select(c => c.Id).ToList();
+        lock (_gate) ids = _index.CustomRuleSets.Where(c => !enabledOnly || c.Enabled).Select(static c => c.Id).ToList();
         var list = new List<HydratedCustomRuleSet>(ids.Count);
         foreach (var id in ids)
-        {
-            var item = GetCustomRuleSet(id);
-            if (item != null) list.Add(item);
-        }
+            if (GetCustomRuleSet(id) is { } item) list.Add(item);
         return list;
     }
 
@@ -1206,18 +993,14 @@ public sealed partial class AppStore
     {
         lock (_gate)
         {
-            if (string.IsNullOrWhiteSpace(crs.Id))
-                crs.Id = Guid.NewGuid().ToString();
-
+            if (string.IsNullOrWhiteSpace(crs.Id)) crs.Id = Guid.NewGuid().ToString();
             crs.Target = LocalRulesEngine.NormalizeTarget(crs.Target);
             crs.Count = crs.Rules.Count;
-            if (crs.UpdatedAt <= 0)
-                crs.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (crs.UpdatedAt <= 0) crs.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
             var existing = _index.CustomRuleSets.FirstOrDefault(c => c.Id == crs.Id);
             var oldPayloadFile = existing?.PayloadFile;
-            var newPayloadFile = StagePayloadBytes(RemoteRulesDirectory, crs.Id, oldPayloadFile,
-                JsonSerializer.SerializeToUtf8Bytes(new CustomRuleSetPayload { Rules = crs.Rules }, DartJsonContext.Compact.CustomRuleSetPayload), "json");
+            var newPayloadFile = StageCustomRuleSetPayload(crs.Id, crs.Rules, oldPayloadFile);
 
             if (existing == null)
             {
@@ -1225,7 +1008,7 @@ public sealed partial class AppStore
                 _index.CustomRuleSets.Add(existing);
             }
 
-            CopyCrsMetadata(crs, existing);
+            crs.CopyMetadataTo(existing);
             existing.Name = string.IsNullOrWhiteSpace(crs.Name) ? "Rule Set" : crs.Name.Trim();
             existing.Url = crs.Url.Trim();
             existing.Format = "clash";
@@ -1236,7 +1019,7 @@ public sealed partial class AppStore
             CommitIndexLocked();
             RetirePayloadFile(RemoteRulesDirectory, oldPayloadFile, newPayloadFile);
             var result = new HydratedCustomRuleSet { Rules = [.. crs.Rules] };
-            CopyCrsMetadata(existing, result);
+            existing.CopyMetadataTo(result);
             result.Count = crs.Rules.Count;
             return result;
         }
@@ -1250,34 +1033,14 @@ public sealed partial class AppStore
             if (entry == null) return false;
             _index.CustomRuleSets.Remove(entry);
             CommitIndexLocked();
-            if (!string.IsNullOrEmpty(entry.PayloadFile))
-            {
-                FileUtils.TryDelete(Path.Combine(RemoteRulesDirectory, entry.PayloadFile));
-                FileUtils.TryDelete(Path.Combine(RemoteRulesDirectory, entry.PayloadFile + ".bak"));
-            }
+            DeletePayloadWithBackup(RemoteRulesDirectory, entry.PayloadFile);
             return true;
         }
     }
 
     // --- Local Rules ---
 
-    public List<LocalRuleRecord> ListLocalRules()
-    {
-        lock (_gate)
-        {
-            return _index.LocalRules.Select(r => new LocalRuleRecord
-            {
-                Id = r.Id,
-                Name = r.Name,
-                Mode = r.Mode,
-                MatchType = r.MatchType,
-                Values = [.. r.Values],
-                Target = r.Target,
-                Rules = [.. r.Rules],
-                Enabled = r.Enabled
-            }).ToList();
-        }
-    }
+    public List<LocalRuleRecord> ListLocalRules() { lock (_gate) return _index.LocalRules.Select(static r => r.Clone()).ToList(); }
 
     public LocalRuleRecord SaveLocalRule(LocalRuleRecord input)
     {
@@ -1285,10 +1048,8 @@ public sealed partial class AppStore
         lock (_gate)
         {
             var idx = _index.LocalRules.FindIndex(r => r.Id == normalized.Id);
-            if (idx >= 0)
-                _index.LocalRules[idx] = normalized;
-            else
-                _index.LocalRules.Add(normalized);
+            if (idx >= 0) _index.LocalRules[idx] = normalized;
+            else _index.LocalRules.Add(normalized);
             CommitIndexLocked();
             return normalized;
         }
@@ -1314,8 +1075,7 @@ public sealed partial class AppStore
         var server = (node.Server ?? "").Trim();
         if (string.IsNullOrEmpty(server) || server.Length > 255 || server.Any(static c => char.IsWhiteSpace(c) || char.IsControl(c)))
             throw new ArgumentException("Server address must be a valid hostname or IP.");
-        if (node.Port is < 1 or > 65535)
-            throw new ArgumentException("Port must be between 1 and 65535.");
+        if (node.Port is < 1 or > 65535) throw new ArgumentException("Port must be between 1 and 65535.");
 
         var normType = CoreConfigBuilder.NormalizeProxyType(node);
         if (string.IsNullOrEmpty(normType) || !CoreConfigBuilder.SupportedMihomoProxyTypes.Contains(normType) ||
@@ -1344,21 +1104,20 @@ public sealed partial class AppStore
         };
     }
 
-    public bool HasEnabledCustomNodes() { lock (_gate) { return _index.CustomNodes.Any(static c => c.Enabled); } }
-    public List<CustomNodeRecord> ListCustomNodes() { lock (_gate) { return _index.CustomNodes.Select(static c => c.Clone()).ToList(); } }
+    public bool HasEnabledCustomNodes() { lock (_gate) return _index.CustomNodes.Any(static c => c.Enabled); }
+    public List<CustomNodeRecord> ListCustomNodes() { lock (_gate) return _index.CustomNodes.Select(static c => c.Clone()).ToList(); }
 
     public CustomNodeRecord? GetCustomNode(string? id)
     {
         if (string.IsNullOrWhiteSpace(id)) return null;
-        lock (_gate) { return _index.CustomNodes.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.Ordinal))?.Clone(); }
+        lock (_gate) return _index.CustomNodes.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.Ordinal))?.Clone();
     }
 
     private (HashSet<string> Used, Dictionary<string, int> NextSuffix) BeginCustomNodeNamesLocked(string? excludeId = null, int extraCap = 0)
     {
         var used = new HashSet<string>(_index.CustomNodes.Count + extraCap, StringComparer.Ordinal);
         foreach (var c in _index.CustomNodes)
-            if (excludeId == null || !string.Equals(c.Id, excludeId, StringComparison.Ordinal))
-                used.Add(c.Node.Name);
+            if (excludeId == null || !string.Equals(c.Id, excludeId, StringComparison.Ordinal)) used.Add(c.Node.Name);
         return (used, new Dictionary<string, int>(StringComparer.Ordinal));
     }
 
@@ -1375,8 +1134,7 @@ public sealed partial class AppStore
         lock (_gate)
         {
             var idx = _index.CustomNodes.FindIndex(c => string.Equals(c.Id, normalized.Id, StringComparison.Ordinal));
-            if (idx < 0 && _index.CustomNodes.Count >= 2000)
-                throw new InvalidOperationException("Custom node limit reached (2,000).");
+            if (idx < 0 && _index.CustomNodes.Count >= 2000) throw new InvalidOperationException("Custom node limit reached (2,000).");
 
             var (usedNames, nextSuffix) = BeginCustomNodeNamesLocked(normalized.Id);
             if (usedNames.Contains(normalized.Node.Name))
@@ -1401,9 +1159,7 @@ public sealed partial class AppStore
 
         lock (_gate)
         {
-            if (_index.CustomNodes.Count + validated.Count > 2000)
-                throw new InvalidOperationException("Custom node limit reached (2,000).");
-
+            if (_index.CustomNodes.Count + validated.Count > 2000) throw new InvalidOperationException("Custom node limit reached (2,000).");
             var (usedNames, nextSuffix) = BeginCustomNodeNamesLocked(extraCap: validated.Count);
             foreach (var rec in validated)
                 rec.Node.Name = CoreConfigBuilder.AllocateUniqueNodeName(rec.Node.Name, usedNames, nextSuffix);
@@ -1432,18 +1188,10 @@ public sealed partial class AppStore
         lock (_gate)
         {
             var subs = new List<HydratedSubscription>(_index.Subscriptions.Count);
-            foreach (var s in _index.Subscriptions)
-            {
-                var h = GetSubscription(s.Id, includeRaw: true);
-                if (h != null) subs.Add(h);
-            }
+            foreach (var s in _index.Subscriptions) if (GetSubscription(s.Id, includeRaw: true) is { } h) subs.Add(h);
 
             var crsList = new List<HydratedCustomRuleSet>(_index.CustomRuleSets.Count);
-            foreach (var c in _index.CustomRuleSets)
-            {
-                var h = GetCustomRuleSet(c.Id);
-                if (h != null) crsList.Add(h);
-            }
+            foreach (var c in _index.CustomRuleSets) if (GetCustomRuleSet(c.Id) is { } h) crsList.Add(h);
 
             return new BackupData
             {
@@ -1468,17 +1216,7 @@ public sealed partial class AppStore
             var nextSubs = new List<SubscriptionIndexEntry>(snapshot.Subscriptions.Count);
             foreach (var sub in snapshot.Subscriptions)
             {
-                var hasDnsChecked = sub.ClashDns != null || sub.ClashHosts.Count > 0 ||
-                !string.Equals(sub.Format, "clash", StringComparison.OrdinalIgnoreCase);
-            var payload = sub.ToPayload(raw: null, dnsChecked: hasDnsChecked);
-                payload.ClashHosts = SanitizeHosts(sub.ClashHosts);
-                payload.ClashDns = sub.ClashDns?.Clone();
-                var dataFile = StagePayloadBytes(ProfilesDirectory, sub.Id, null,
-                    JsonSerializer.SerializeToUtf8Bytes(payload, DartJsonContext.Compact.SubscriptionPayload), "json", forceUniqueHashName: true);
-                var rawFile = string.IsNullOrEmpty(sub.Raw)
-                    ? null
-                    : StagePayloadText(ProfilesDirectory, sub.Id, null, sub.Raw, "raw", forceUniqueHashName: true);
-
+                var (_, dataFile, rawFile) = StageSubscriptionPayload(sub, oldDataFile: null, oldRawFile: null, forceUniqueHashName: true);
                 var entry = new SubscriptionIndexEntry { DataFile = dataFile, RawFile = rawFile };
                 sub.CopyMetadataTo(entry);
                 entry.UpdatedAt = sub.UpdatedAt > 0 ? sub.UpdatedAt : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -1492,10 +1230,8 @@ public sealed partial class AppStore
             var nextCrs = new List<CustomRuleSetIndexEntry>(snapshot.CustomRuleSets.Count);
             foreach (var crs in snapshot.CustomRuleSets)
             {
-                var payloadFile = StagePayloadBytes(RemoteRulesDirectory, crs.Id, null,
-                    JsonSerializer.SerializeToUtf8Bytes(new CustomRuleSetPayload { Rules = crs.Rules }, DartJsonContext.Compact.CustomRuleSetPayload), "json", forceUniqueHashName: true);
-                var entry = new CustomRuleSetIndexEntry { PayloadFile = payloadFile };
-                CopyCrsMetadata(crs, entry);
+                var entry = new CustomRuleSetIndexEntry { PayloadFile = StageCustomRuleSetPayload(crs.Id, crs.Rules, null, forceUniqueHashName: true) };
+                crs.CopyMetadataTo(entry);
                 entry.Format = "clash";
                 entry.Target = LocalRulesEngine.NormalizeTarget(crs.Target);
                 entry.Kind = "inline";

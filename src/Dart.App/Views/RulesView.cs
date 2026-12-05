@@ -67,6 +67,7 @@ public sealed partial class RulesView : Page, IShellPage
     private List<RuleDisplayItem> _filteredRules = [];
     private bool _isCompactWidth;
     private bool _isActive;
+    private long _enteredTick;
     private int _refreshSeq;
     private string _lastLocalRenderKey = "";
     private string _lastRemoteRenderKey = "";
@@ -76,14 +77,28 @@ public sealed partial class RulesView : Page, IShellPage
     public RulesView()
     {
         InitializeComponent();
-        SizeChanged += (_, e) => { if (_initialized) ApplyResponsiveLayout(e.NewSize.Width, force: false); };
+        SizeChanged += (_, e) =>
+        {
+            if (!_initialized) return;
+            if (_lastViewportWidth > 0 &&
+                Environment.TickCount64 - _enteredTick < UiKit.EntranceSettleWindowMs &&
+                Math.Abs(e.NewSize.Width - _lastViewportWidth) <= 20)
+            {
+                return;
+            }
+            ApplyResponsiveLayout(e.NewSize.Width, force: false);
+        };
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
         base.OnNavigatedTo(e);
         _isActive = true;
+        _enteredTick = Environment.TickCount64;
+        var wasInitialized = _initialized;
         EnsureBuilt();
+        if (wasInitialized && _activeSubTab != "live")
+            RenderStoreRulesSync(_ctrl.Store.CurrentLanguage, totalRuleCountOverride: null, isLive: _ctrl.Core.IsRunning);
     }
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
@@ -169,8 +184,10 @@ public sealed partial class RulesView : Page, IShellPage
         _navigateSubTab = navSubTab;
         Content = UiKit.VStack(8, UiKit.MakePanel(topHeaderGrid, new Thickness(10, 2, 6, 2)), subTabFrame);
 
+        var (initW, initH) = App.CurrentApp.MainShell?.CurrentContentViewportMetrics ?? (1024, 680);
+        _lastViewportHeight = initH;
         var initLang = _ctrl.Store.CurrentLanguage;
-        ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : 1024, force: true);
+        ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : initW, force: true);
         ApplyStaticLabels(initLang);
         RenderStoreRulesSync(initLang, totalRuleCountOverride: null, isLive: _ctrl.Core.IsRunning);
     }

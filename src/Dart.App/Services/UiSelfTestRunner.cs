@@ -166,7 +166,11 @@ internal static class UiSelfTestRunner
                 else if (navArg == "subs" && win.Content?.XamlRoot is { } dlgRoot)
                 {
                     if (win.CurrentShellPage is ProfilesView pv)
+                    {
                         VerifyTopHeaderCentered(pv, "subs", metrics);
+                        Require(pv.HasInheritedAccentForegroundForTest,
+                            "Expected ProfilesView accent buttons to inherit AccentButtonStyle foreground");
+                    }
                     var selectedIdx = -1;
                     double barW = 0, item0W = 0;
                     var (bar, navItems, getSelected, select) = Dart.App.Dialogs.AppDialogs.CreateDialogSelectorBar(

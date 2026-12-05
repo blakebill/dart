@@ -520,10 +520,15 @@ public sealed class UiLogicAndRegressionTests
     [Fact]
     public void ReleaseNotesCatalog_BilingualWhatsNewAndFirstLaunchAfterUpdate()
     {
-        // 1. Current app version release notes exist with complete bilingual zh & en content
+        // 1. Current app version is 2.3.4; verify effective catalog resolution & bilingual zh/en content
         var curVer = AppConstants.AppVersion;
-        Assert.Equal("2.3.3", curVer);
-        Assert.True(ReleaseNotesCatalog.TryGetForVersion(curVer, out var entry));
+        Assert.Equal("2.3.4", curVer);
+        var hasCurrentEntry = ReleaseNotesCatalog.TryGetForVersion(curVer, out _);
+        var catalogVer = hasCurrentEntry ? curVer : "2.3.3";
+        Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion(curVer, out var effectiveEntry));
+        Assert.NotNull(effectiveEntry);
+        Assert.Equal(catalogVer, effectiveEntry!.Version);
+        Assert.True(ReleaseNotesCatalog.TryGetForVersion(catalogVer, out var entry));
         Assert.NotNull(entry);
         Assert.False(string.IsNullOrWhiteSpace(entry!.TitleZh));
         Assert.False(string.IsNullOrWhiteSpace(entry.TitleEn));
@@ -538,9 +543,12 @@ public sealed class UiLogicAndRegressionTests
             Assert.Equal(sec.ItemsZh.Count, sec.ItemsEn.Count);
         }
 
-        // 1b. Recent releases list exposes v2.3.2 -> v2.3.1 -> v2.3.0 (same major series) without legacy 1.x entries
+        // 1b. Recent releases list exposes prior 2.3.x entries (same major series) without legacy 1.x entries
+        var recentFrom233 = ReleaseNotesCatalog.GetRecentEntries("2.3.3");
+        Assert.Equal(["2.3.2", "2.3.1", "2.3.0"], recentFrom233.Select(r => r.Version).ToList());
         var recent = ReleaseNotesCatalog.GetRecentEntries(curVer);
-        Assert.Equal(["2.3.2", "2.3.1", "2.3.0"], recent.Select(r => r.Version).ToList());
+        if (!hasCurrentEntry)
+            Assert.Equal(["2.3.3", "2.3.2", "2.3.1", "2.3.0"], recent.Select(r => r.Version).ToList());
         foreach (var recentEntry in recent)
         {
             Assert.False(string.IsNullOrWhiteSpace(recentEntry.TitleZh));
@@ -558,7 +566,7 @@ public sealed class UiLogicAndRegressionTests
         }
         Assert.Empty(ReleaseNotesCatalog.GetRecentEntries("1.1.0"));
 
-        // 2. Pure decision matrix
+        // 2. Pure decision matrix (including cross-version jump 2.3.2 -> 2.3.4 vs same-notes patch 2.3.3 -> 2.3.4)
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "1.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
@@ -567,8 +575,10 @@ public sealed class UiLogicAndRegressionTests
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: true));
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: true));
+        if (!hasCurrentEntry)
+            Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.3", hadExistingConfig: true, hasPendingUpdateMarker: true));
 
-        // 3. End-to-end AppStore + DartController lifecycle (fresh install vs upgrade from v1.0.0 vs acknowledged repeat)
+        // 3. End-to-end AppStore + DartController lifecycle (fresh install vs upgrade from v1.0.0 vs patch upgrade from v2.3.3)
         var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-whatsnew-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempRoot);
         try
@@ -589,7 +599,7 @@ public sealed class UiLogicAndRegressionTests
                 Assert.True(upgCtrl.Store.HadExistingConfigOnLoad);
                 var pending = upgCtrl.PeekPendingWhatsNew();
                 Assert.NotNull(pending);
-                Assert.Equal(curVer, pending!.Version);
+                Assert.Equal(catalogVer, pending!.Version);
 
                 upgCtrl.AcknowledgeWhatsNew(pending.Version);
                 Assert.Null(upgCtrl.PeekPendingWhatsNew());
@@ -599,6 +609,17 @@ public sealed class UiLogicAndRegressionTests
             using (var secondLaunch = new DartController(upgradeDir))
             {
                 Assert.Null(secondLaunch.PeekPendingWhatsNew());
+            }
+
+            if (!hasCurrentEntry)
+            {
+                var patchDir = Path.Combine(tempRoot, "upgrade-from-233");
+                Directory.CreateDirectory(patchDir);
+                File.WriteAllText(Path.Combine(patchDir, "config.json"), """{"schemaVersion":4,"lastSeenAppVersion":"2.3.3","settings":{"language":"en"}}""");
+                using var patchCtrl = new DartController(patchDir);
+                Assert.True(patchCtrl.Store.HadExistingConfigOnLoad);
+                Assert.Null(patchCtrl.PeekPendingWhatsNew());
+                Assert.Equal(curVer, patchCtrl.Store.GetLastSeenAppVersion());
             }
         }
         finally

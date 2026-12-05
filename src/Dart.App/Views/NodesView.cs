@@ -286,7 +286,6 @@ public sealed partial class NodesView : Page, IShellPage
         _testAllBtn.Padding = new Thickness(12, 0, 12, 0);
         _testAllText.FontSize = 13;
         _testAllText.FontWeight = FontWeights.SemiBold;
-        _testAllText.ClearValue(TextBlock.ForegroundProperty);
         _testAllBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, async () =>
         {
             await _ctrl.TestAllNodesDelayAsync((_, _) =>

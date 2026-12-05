@@ -20,6 +20,8 @@ public sealed partial class ProfilesView : Page, IShellPage
     private MainWindow _shell = null!;
     private bool _initialized;
     private bool _isCompactWidth;
+    private long _enteredTick;
+    private double _lastAppliedWidth;
     private bool _isAdding;
     private bool _isDropping;
     private string _activeSubTab = "local";
@@ -58,19 +60,37 @@ public sealed partial class ProfilesView : Page, IShellPage
     private readonly StackPanel _cardsStack = new() { Spacing = 6 };
 
     public string TabKey => "subs";
+    internal bool HasInheritedAccentForegroundForTest =>
+        _initialized &&
+        _addLocalLabel.ReadLocalValue(TextBlock.ForegroundProperty) == DependencyProperty.UnsetValue &&
+        _addLabel.ReadLocalValue(TextBlock.ForegroundProperty) == DependencyProperty.UnsetValue;
 
     public ProfilesView()
     {
         InitializeComponent();
-        SizeChanged += (_, e) => { if (_initialized) ApplyResponsiveLayout(e.NewSize.Width, force: false); };
+        SizeChanged += (_, e) =>
+        {
+            if (!_initialized) return;
+            if (_lastAppliedWidth > 0 &&
+                Environment.TickCount64 - _enteredTick < UiKit.EntranceSettleWindowMs &&
+                Math.Abs(e.NewSize.Width - _lastAppliedWidth) <= 20)
+            {
+                return;
+            }
+            ApplyResponsiveLayout(e.NewSize.Width, force: false);
+        };
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
         base.OnNavigatedTo(e);
+        _enteredTick = Environment.TickCount64;
+        var wasInitialized = _initialized;
         EnsureBuilt();
         if (e.Parameter is string sub && sub is "local" or "remote")
             SetSubTab(sub);
+        else if (wasInitialized)
+            Refresh();
     }
 
     public Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus = null)
@@ -189,12 +209,13 @@ public sealed partial class ProfilesView : Page, IShellPage
         _navigateSubTab = navSubTab;
         _addLocalBtn.Visibility = Visibility.Visible;
         Content = UiKit.VStack(8, UiKit.MakePanel(topHeaderGrid, new Thickness(10, 4, 10, 4)), subTabFrame);
-        ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : 1024, force: true);
+        ApplyResponsiveLayout(ActualWidth > 0 ? ActualWidth : _shell.CurrentContentViewportWidth, force: true);
         Refresh();
     }
 
     private void ApplyResponsiveLayout(double width, bool force)
     {
+        if (width > 0) _lastAppliedWidth = width;
         _applyHeaderWidth(width);
         var compact = width < 700;
         if (!force && compact == _isCompactWidth) return;

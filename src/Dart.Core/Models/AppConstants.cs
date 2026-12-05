@@ -4,7 +4,7 @@ public static class AppConstants
 {
     public const string AppName = "Dart Network Control";
     public const string ShortName = "Dart";
-    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "2.3.3";
+    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "2.3.4";
 
     public const string GitHubRepo = "blakebill/dart";
     public const string FletchCoreRepo = "blakebill/fletch";

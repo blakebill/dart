@@ -1204,7 +1204,8 @@ public static class UiKit
         string? glyph, string label, out TextBlock labelBlock, out ProgressRing? ring, out FontIcon? icon,
         bool withRing = false, bool accent = false, string? accessKey = null)
     {
-        labelBlock = Txt(label, 12.5);
+        labelBlock = new TextBlock { Text = label, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+        if (!accent) labelBlock.Foreground = LivePrimaryText;
         ring = withRing ? new ProgressRing { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center } : null;
         icon = !string.IsNullOrEmpty(glyph) ? FluentIcon(glyph, 13) : null;
         if (icon != null) icon.VerticalAlignment = VerticalAlignment.Center;

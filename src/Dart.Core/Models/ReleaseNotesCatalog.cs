@@ -152,6 +152,14 @@ public static class ReleaseNotesCatalog
         return entry != null;
     }
 
+    public static bool TryGetEffectiveForVersion(string? version, out ReleaseNotesEntry? entry)
+    {
+        if (TryGetForVersion(version, out entry)) return true;
+        var recent = GetRecentEntries(version, 1);
+        entry = recent.Count > 0 ? recent[0] : null;
+        return entry != null;
+    }
+
     public static IReadOnlyList<ReleaseNotesEntry> GetRecentEntries(string? currentVersion, int maxCount = 5)
     {
         if (maxCount <= 0) return [];
@@ -173,12 +181,22 @@ public static class ReleaseNotesCatalog
         return int.TryParse(dot > 0 ? span[..dot] : span, out major);
     }
 
-    public static bool ShouldShowWhatsNew(string? currentVersion, string? lastSeenVersion, bool hadExistingConfig, bool hasPendingUpdateMarker)
+    public static bool TryResolvePendingWhatsNew(
+        string? currentVersion, string? lastSeenVersion, bool hadExistingConfig, bool hasPendingUpdateMarker,
+        out ReleaseNotesEntry? entry)
     {
+        entry = null;
         var current = AppConstants.NormalizeVersionString(currentVersion);
-        if (string.IsNullOrEmpty(current) || !Entries.ContainsKey(current)) return false;
+        if (string.IsNullOrEmpty(current) || !TryGetEffectiveForVersion(current, out var candidate) || candidate == null)
+            return false;
         var seen = AppConstants.NormalizeVersionString(lastSeenVersion);
-        if (hasPendingUpdateMarker) return seen == null || UpdateService.CompareVersionTags(current, seen) > 0;
-        return hadExistingConfig && (string.IsNullOrEmpty(seen) || UpdateService.CompareVersionTags(current, seen) > 0);
+        var unseen = string.IsNullOrEmpty(seen) || UpdateService.CompareVersionTags(candidate.Version, seen) > 0;
+        if (!unseen || (!hasPendingUpdateMarker && !hadExistingConfig))
+            return false;
+        entry = candidate;
+        return true;
     }
+
+    public static bool ShouldShowWhatsNew(string? currentVersion, string? lastSeenVersion, bool hadExistingConfig, bool hasPendingUpdateMarker) =>
+        TryResolvePendingWhatsNew(currentVersion, lastSeenVersion, hadExistingConfig, hasPendingUpdateMarker, out _);
 }

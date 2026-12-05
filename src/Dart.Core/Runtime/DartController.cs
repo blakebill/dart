@@ -2709,8 +2709,7 @@ public sealed class DartController : IDisposable
         var hasMarker = File.Exists(markerPath);
         var lastSeen = Store.GetLastSeenAppVersion();
 
-        if (ReleaseNotesCatalog.ShouldShowWhatsNew(current, lastSeen, Store.HadExistingConfigOnLoad, hasMarker) &&
-            ReleaseNotesCatalog.TryGetForVersion(current, out var entry))
+        if (ReleaseNotesCatalog.TryResolvePendingWhatsNew(current, lastSeen, Store.HadExistingConfigOnLoad, hasMarker, out var entry))
             return entry;
 
         if (hasMarker) FileUtils.TryDelete(markerPath);
@@ -2721,7 +2720,11 @@ public sealed class DartController : IDisposable
     public void AcknowledgeWhatsNew(string? version = null)
     {
         FileUtils.TryDelete(Path.Combine(Store.RootDirectory, ReleaseNotesCatalog.PendingUpdateMarkerFileName));
-        Store.SetLastSeenAppVersion(string.IsNullOrWhiteSpace(version) ? AppConstants.AppVersion : version);
+        var current = AppConstants.AppVersion;
+        var target = string.IsNullOrWhiteSpace(version) || UpdateService.CompareVersionTags(current, version) > 0
+            ? current
+            : version;
+        Store.SetLastSeenAppVersion(target);
     }
 
     public void Dispose()

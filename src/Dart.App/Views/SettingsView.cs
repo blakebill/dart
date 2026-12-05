@@ -624,7 +624,7 @@ public sealed partial class SettingsView : Page, IShellPage
         _geoManageBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, () => AppDialogs.ShowGeoDataDialogAsync(XamlRoot, _ctrl));
         _whatsNewBtn.Click += async (_, _) =>
         {
-            if (ReleaseNotesCatalog.TryGetForVersion(AppConstants.AppVersion, out var entry) && entry != null)
+            if (ReleaseNotesCatalog.TryGetEffectiveForVersion(AppConstants.AppVersion, out var entry) && entry != null)
                 await AppDialogs.ShowWhatsNewAsync(XamlRoot, entry, _ctrl.Store.CurrentLanguage);
         };
 
@@ -772,6 +772,7 @@ public sealed partial class SettingsView : Page, IShellPage
         if ((result.IsInstalledApp || IsLegacyUninstallerPresent) && result.FallbackInfo is { DownloadUrl: not null, Sha256: not null } fallback)
         {
             SetUpdateBusy(true);
+            ShowUpdateBar(InfoBarSeverity.Informational, isEn ? $"Downloading v{result.LatestVersion}..." : $"正在下载 v{result.LatestVersion}...", closable: false);
             try
             {
                 var proxyPort = _ctrl.Core.IsRunning ? _ctrl.Store.CurrentMixedPort : 0;
@@ -782,14 +783,20 @@ public sealed partial class SettingsView : Page, IShellPage
                     _updateInfoBar.Message = isEn ? $"Downloading v{result.LatestVersion}... {pct}%" : $"正在下载 v{result.LatestVersion}... {pct}%";
                 });
                 var exe = await _ctrl.Updates.DownloadVerifiedAppInstallerAsync(fallback, proxyPort, dlProgress);
-                Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true });
-                await Task.Delay(800);
-                await App.CurrentApp.QuitApplicationAsync();
+                _updateProgressBar.IsIndeterminate = true;
+                _updateInfoBar.Message = isEn ? "Preparing update and closing..." : "正在停止服务并启动安装程序...";
+                if (await App.CurrentApp.PrepareForUpdateExitAsync())
+                {
+                    try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true }); }
+                    catch { if (!string.IsNullOrWhiteSpace(result.ReleasePageUrl)) UiKit.TryOpenShellTarget(result.ReleasePageUrl); }
+                    App.CurrentApp.FinishExitAfterUpdatePrepared();
+                }
                 return;
             }
             catch (Exception ex)
             {
                 SetUpdateBusy(false);
+                ShowUpdateBar(InfoBarSeverity.Error, ex.Message);
                 _ctrl.RaiseToast(ex.Message, true);
                 if (!string.IsNullOrWhiteSpace(result.ReleasePageUrl)) UiKit.TryOpenShellTarget(result.ReleasePageUrl);
                 return;

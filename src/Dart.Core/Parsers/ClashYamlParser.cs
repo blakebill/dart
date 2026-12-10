@@ -1,553 +1,352 @@
 using System.Buffers;
 using System.Collections.Frozen;
 using System.Globalization;
+using System.Net;
 using System.Text.Json;
+using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Serialization;
 using YamlDotNet.Core;
 using YamlDotNet.RepresentationModel;
+using SC = System.StringComparer;
 
 namespace Dart.Core.Parsers;
 
-public sealed class ParsedClashDocument
-{
-    public bool IsClash { get; init; }
-    public List<ProxyNode> Nodes { get; init; } = [];
-    public List<PolicyGroup> PolicyGroups { get; init; } = [];
-    public List<string> Rules { get; init; } = [];
-    public Dictionary<string, RuleProviderDef> RuleProviders { get; init; } = new(StringComparer.Ordinal);
-    public Dictionary<string, Dictionary<string, JsonElement>> ProxyProviders { get; init; } = new(StringComparer.Ordinal);
-    public Dictionary<string, List<string>> Hosts { get; init; } = new(StringComparer.Ordinal);
-    public ProfileDnsConfig? Dns { get; init; }
-}
+public sealed class ParsedClashDocument {
+    public bool IsClash { get; init; } public List<ProxyNode> Nodes { get; init; } = [];
+    public List<PolicyGroup> PolicyGroups { get; init; } = []; public List<string> Rules { get; init; } = [];
+    public Dictionary<string, RuleProviderDef> RuleProviders { get; init; } = new(SC.Ordinal);
+    public Dictionary<string, Dictionary<string, JsonElement>> ProxyProviders { get; init; } = new(SC.Ordinal);
+    public Dictionary<string, List<string>> Hosts { get; init; } = new(SC.Ordinal); public ProfileDnsConfig? Dns { get; init; } }
 
-public static class ClashYamlParser
-{
-    private static readonly FrozenSet<string> AlwaysStringYamlKeys = FrozenSet.ToFrozenSet(
-    [
-        "name", "server", "password", "uuid", "short-id", "public-key",
-        "username", "auth", "auth-str", "obfs-password", "sni", "servername",
-        "cipher", "path", "host", "grpc-service-name", "flow", "token",
-        "private-key", "pre-shared-key", "fingerprint", "client-fingerprint"
-    ], StringComparer.OrdinalIgnoreCase);
+public static class ClashYamlParser {
+    public const int MaxMergedYamlParsingEvents = 4_000_000;
+    private const StringComparison Ord = StringComparison.Ordinal, Ci = StringComparison.OrdinalIgnoreCase;
+    private static readonly FrozenSet<string> AlwaysStringYamlKeys = (
+        "name server password uuid short-id public-key username auth auth-str obfs-password sni servername " +
+        "cipher path host grpc-service-name flow token private-key pre-shared-key fingerprint client-fingerprint")
+        .Split(' ').ToFrozenSet(SC.OrdinalIgnoreCase);
+    [ThreadStatic] private static ArrayBufferWriter<byte>? t_jsonBuffer;
 
-    [ThreadStatic]
-    private static ArrayBufferWriter<byte>? t_jsonBuffer;
-
-    public static ParsedClashDocument Parse(string yamlText)
-    {
-        if (string.IsNullOrWhiteSpace(yamlText)) return new ParsedClashDocument();
-
-        YamlMappingNode? root;
-        try
-        {
-            var stream = LoadYamlStreamWithMerge(yamlText);
-            if (stream.Documents.Count == 0 || stream.Documents[0].RootNode is not YamlMappingNode mapping)
-                return new ParsedClashDocument();
-            root = mapping;
-        }
-        catch { return new ParsedClashDocument(); }
-
-        var hasProxiesKey = TryGetNode(root, "proxies", out var proxiesNode) && proxiesNode is YamlSequenceNode;
-        var normalizedProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(ParseProxyProviders(root));
-        if (!hasProxiesKey && normalizedProxyProviders.Count == 0) return new ParsedClashDocument();
-
-        var legacyGlobalFp = NullIfEmpty(GetStr(root, "global-client-fingerprint").Trim());
-        if (legacyGlobalFp != null && (legacyGlobalFp.Length > 64 || legacyGlobalFp.IndexOfAny(['\r', '\n']) >= 0))
-            legacyGlobalFp = null;
-
-        var nodes = new List<ProxyNode>();
-        if (proxiesNode is YamlSequenceNode proxySeq)
-            foreach (var item in proxySeq.Children)
-                if (item is YamlMappingNode map && ParseProxyNode(map, legacyGlobalFp) is { } parsed)
-                    nodes.Add(parsed);
-
+    public static ParsedClashDocument Parse(string yamlText) {
+        if (string.IsNullOrWhiteSpace(yamlText)) return new();
+        var hasFast = TryExtractSimpleTopLevelRules(yamlText, out var fastRules, out var yamlForDom);
+        var root = hasFast ? TryLoadRootMapping(yamlForDom) : null;
+        if (root == null) { hasFast = false; if ((root = TryLoadRootMapping(yamlText)) == null) return new(); }
+        // Batch 1 (retained): only proxies + proxy-providers so RawProxy does not retain rules/metadata JSON memory.
+        JsonElement retained;
+        using (var d = YamlSubsetToJsonDoc(root, static k => k is "proxies" or "proxy-providers")) retained = d.RootElement.Clone();
+        var hasProxies = retained.TryGetProperty("proxies", out var proxiesEl) && proxiesEl.ValueKind == JsonValueKind.Array;
+        var providers = ProxyProviderValidator.NormalizeProxyProviders(ParseProxyProviders(retained));
+        if (!hasProxies && providers.Count == 0) return new();
+        using var metaDoc = YamlSubsetToJsonDoc(root, k =>
+            k is "global-client-fingerprint" or "proxy-groups" or "rule-providers" or "hosts" or "dns" || (!hasFast && k == "rules"));
+        var meta = metaDoc.RootElement;
+        var legacyFp = NullIfEmpty(JStr(meta, "global-client-fingerprint").Trim()) is { Length: <= 64 } fp &&
+            fp.IndexOfAny(['\r', '\n']) < 0 ? fp : null;
+        var nodes = hasProxies ? proxiesEl.EnumerateArray().Where(static x => x.ValueKind == JsonValueKind.Object)
+            .Select(x => HydrateProxyNode(x, legacyFp)).OfType<ProxyNode>().ToList() : [];
         SubscriptionService.DeduplicateNodeNames(nodes);
-
-        return new ParsedClashDocument
-        {
-            IsClash = true,
-            Nodes = nodes,
+        return new() {
+            IsClash = true, Nodes = nodes,
             PolicyGroups = PolicyGroupNormalizer.NormalizePolicyGroups(
-                ParseRawPolicyGroups(root),
-                nodes.Select(static n => n.Name).ToList(),
-                normalizedProxyProviders.Keys.ToList()),
-            Rules = ParseRules(root),
-            RuleProviders = ParseRuleProviders(root),
-            ProxyProviders = normalizedProxyProviders,
-            Hosts = ParseHosts(root),
-            Dns = ParseDns(root)
-        };
+                ParseRawPolicyGroups(meta), nodes.Select(static n => n.Name).ToList(), providers.Keys.ToList()),
+            Rules = hasFast ? fastRules : (JStrList(meta, "rules") ?? []), RuleProviders = ParseRuleProviders(meta),
+            ProxyProviders = providers, Hosts = ParseStringListMap(meta, "hosts", 4096, 64), Dns = ParseDns(meta) };
     }
 
-    public static (Dictionary<string, List<string>> Hosts, ProfileDnsConfig? Dns) ParseHostsAndDns(string? yamlText)
-    {
-        if (string.IsNullOrWhiteSpace(yamlText) || !HasTopLevelHostsOrDns(yamlText))
-            return (new Dictionary<string, List<string>>(StringComparer.Ordinal), null);
-
-        try
-        {
-            var stream = LoadYamlStreamWithMerge(yamlText);
-            if (stream.Documents.Count > 0 && stream.Documents[0].RootNode is YamlMappingNode root)
-                return (ParseHosts(root), ParseDns(root));
-        }
-        catch { }
-        return (new Dictionary<string, List<string>>(StringComparer.Ordinal), null);
+    public static (Dictionary<string, List<string>> Hosts, ProfileDnsConfig? Dns) ParseHostsAndDns(string? yamlText) {
+        if (string.IsNullOrWhiteSpace(yamlText) || !HasTopLevelHostsOrDns(yamlText) || TryLoadRootMapping(yamlText) is not { } root)
+            return (new(SC.Ordinal), null);
+        using var doc = YamlSubsetToJsonDoc(root, static k => k is "hosts" or "dns");
+        return (ParseStringListMap(doc.RootElement, "hosts", 4096, 64), ParseDns(doc.RootElement));
     }
 
-    private static bool HasTopLevelHostsOrDns(string yamlText)
-    {
-        foreach (var rawLine in yamlText.AsSpan().EnumerateLines())
-        {
-            if (rawLine.IsEmpty || rawLine[0] is ' ' or '\t' or '#') continue;
-            var line = rawLine[0] == '\uFEFF' ? rawLine[1..] : rawLine;
-            if (line.StartsWith("hosts:", StringComparison.Ordinal) || line.StartsWith("dns:", StringComparison.Ordinal) ||
-                line.StartsWith("'hosts':", StringComparison.Ordinal) || line.StartsWith("\"hosts\":", StringComparison.Ordinal) ||
-                line.StartsWith("'dns':", StringComparison.Ordinal) || line.StartsWith("\"dns\":", StringComparison.Ordinal))
-                return true;
-        }
-        return false;
+    private static YamlMappingNode? TryLoadRootMapping(string yamlText) {
+        try {
+            using var reader = new StringReader(yamlText); IParser p = new Parser(reader);
+            if (HasPotentialYamlMergeKey(yamlText)) p = new MergingParser(p, MaxMergedYamlParsingEvents);
+            var stream = new YamlStream(); stream.Load(p);
+            return stream.Documents.Count > 0 && stream.Documents[0].RootNode is YamlMappingNode m ? m : null;
+        } catch { return null; }
     }
 
-    private static YamlStream LoadYamlStreamWithMerge(string yamlText)
-    {
-        using var reader = new StringReader(yamlText);
-        IParser parser = new Parser(reader);
-        if (yamlText.Contains("<<", StringComparison.Ordinal)) parser = new MergingParser(parser);
-        var stream = new YamlStream();
-        stream.Load(parser);
-        return stream;
-    }
-
-    private static Dictionary<string, List<string>> ParseStringListMap(YamlMappingNode parent, string key, int maxEntries, int maxItemsPerEntry)
-    {
-        var dict = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        if (!TryGetMapping(parent, key, out var subMap)) return dict;
-        foreach (var (kNode, vNode) in subMap.Children)
-        {
-            if (dict.Count >= maxEntries) break;
-            if (kNode is not YamlScalarNode k || string.IsNullOrWhiteSpace(k.Value)) continue;
-            var cleanKey = k.Value.Trim();
-            if (cleanKey.Length > 512 || cleanKey.IndexOfAny(['\r', '\n']) >= 0) continue;
-            var values = ExtractCleanStringList(vNode, maxItemsPerEntry);
-            if (values.Count > 0) dict[cleanKey] = values;
-        }
-        return dict;
-    }
-
-    private static Dictionary<string, List<string>> ParseHosts(YamlMappingNode root) =>
-        ParseStringListMap(root, "hosts", maxEntries: 4096, maxItemsPerEntry: 64);
-
-    private static ProfileDnsConfig? ParseDns(YamlMappingNode root)
-    {
-        if (!TryGetMapping(root, "dns", out var dnsMap) || GetBool(dnsMap, "enable") == false) return null;
-
-        var cfg = new ProfileDnsConfig
-        {
-            Listen = NullIfEmpty(GetStr(dnsMap, "listen").Trim()),
-            DefaultNameserver = GetStrList(dnsMap, "default-nameserver") ?? [],
-            Nameserver = GetStrList(dnsMap, "nameserver") ?? [],
-            ProxyServerNameserver = GetStrList(dnsMap, "proxy-server-nameserver") ?? [],
-            DirectNameserver = GetStrList(dnsMap, "direct-nameserver") ?? [],
-            Fallback = GetStrList(dnsMap, "fallback") ?? [],
-            FakeIpFilter = GetStrList(dnsMap, "fake-ip-filter") ?? [],
-            NameserverPolicy = ParseStringListMap(dnsMap, "nameserver-policy", maxEntries: 2048, maxItemsPerEntry: 32)
-        };
-        return cfg.HasAnyEffectiveEntries ? cfg : null;
-    }
-
-    private static List<string> ExtractCleanStringList(YamlNode node, int maxItems)
-    {
-        var list = new List<string>();
-        static void TryAdd(List<string> target, string? raw)
-        {
-            var v = raw?.Trim() ?? "";
-            if (!string.IsNullOrEmpty(v) && v.Length <= 1024 && v.IndexOfAny(['\r', '\n']) < 0) target.Add(v);
-        }
-
-        if (node is YamlScalarNode single)
-            TryAdd(list, single.Value);
-        else if (node is YamlSequenceNode seq)
-            foreach (var item in seq.Children)
-            {
-                if (list.Count >= maxItems) break;
-                if (item is YamlScalarNode s) TryAdd(list, s.Value);
+    // Fast slicer for plain top-level `rules:` block sequences (bypasses 150k-300k YamlDotNet events on large rule lists).
+    private static bool TryExtractSimpleTopLevelRules(string yamlText, out List<string> rules, out string strippedYaml) {
+        rules = []; strippedYaml = ""; var span = yamlText.AsSpan();
+        int pos = 0, len = span.Length, blockStart = -1, blockEnd = -1;
+        while (pos < len) {
+            var lineStart = pos; var nl = span[pos..].IndexOfAny('\r', '\n'); var lineEnd = nl >= 0 ? pos + nl : len;
+            var nextPos = nl < 0 ? len : lineEnd + (lineEnd + 1 < len && span[lineEnd] == '\r' && span[lineEnd + 1] == '\n' ? 2 : 1);
+            var line = span[lineStart..lineEnd]; if (lineStart == 0 && line.Length > 0 && line[0] == '\uFEFF') line = line[1..];
+            if (blockStart < 0) {
+                if (!line.IsEmpty && line[0] is not (' ' or '\t' or '#') && TryMatchKeyHeader(line, "rules", out var after)) {
+                    if (after.Trim() is { IsEmpty: false } rem && rem[0] != '#') return false;
+                    blockStart = lineStart; blockEnd = nextPos;
+                    rules = new List<string>(Math.Max(16, (len - blockStart) / 36));
+                }
             }
-        return list;
+            else if (blockEnd == lineStart) {
+                if (line.IsEmpty || line[0] == '#') { blockEnd = pos = nextPos; continue; }
+                if (line.StartsWith("---", Ord) || line.StartsWith("...", Ord)) return false;
+                if (line[0] is not (' ' or '\t' or '-'))
+                { if (TryMatchKeyHeader(line, "rules", out _)) return false; pos = nextPos; continue; }
+                var trimmed = line.Trim(); if (trimmed.IsEmpty || trimmed[0] == '#') { blockEnd = pos = nextPos; continue; }
+                if (!trimmed.StartsWith("- ", Ord)) return false;
+                var val = trimmed[2..].TrimStart();
+                if (val.IsEmpty || val[0] is '&' or '*' or '[' or '{' or '|' or '>' or '!' or '?') return false;
+                ReadOnlySpan<char> ext;
+                if (val[0] is '\'' or '"') {
+                    if (val.Length < 2 || val[^1] != val[0] || (val[0] == '\''
+                            ? val[1..^1].IndexOf('\'') >= 0 : val[1..^1].IndexOfAny('\\', '"') >= 0)) return false;
+                    ext = val[1..^1].Trim();
+                }
+                else if (val.Contains(" #", Ord) || val.Contains(": ", Ord) || val[^1] == ':' || val.IndexOf('\t') >= 0) return false;
+                else ext = val.Trim();
+                if (!ext.IsEmpty) rules.Add(ext.ToString()); blockEnd = nextPos;
+            }
+            else if (!line.IsEmpty && line[0] is not (' ' or '\t' or '#') && TryMatchKeyHeader(line, "rules", out _)) return false;
+            pos = nextPos;
+        }
+        if (blockStart < 0 || rules.Count == 0) return false;
+        strippedYaml = string.Concat(span[..blockStart], span[blockEnd..]); return true;
     }
 
-    private static void ReadYamlTlsCommon(ProxyNode node, YamlMappingNode map, bool sniFirst, bool includeFp, string? fallbackServer = null)
-    {
-        var primary = GetStr(map, sniFirst ? "sni" : "servername");
-        var secondary = GetStr(map, sniFirst ? "servername" : "sni");
-        node.Servername = NonEmptyOr(primary, fallbackServer != null ? NonEmptyOr(secondary, fallbackServer) : secondary);
-        node.Alpn = GetStrList(map, "alpn");
-        if (includeFp) node.ClientFingerprint = NullIfEmpty(GetStr(map, "client-fingerprint"));
-        node.SkipCertVerify = GetBool(map, "skip-cert-verify");
+    internal static bool HasTopLevelHostsOrDns(string yamlText) {
+        var saw = false;
+        foreach (var raw in yamlText.AsSpan().EnumerateLines()) {
+            var line = raw.Length > 0 && raw[0] == '\uFEFF' ? raw[1..] : raw;
+            if (!saw && line.TrimStart() is { IsEmpty: false } first && (saw = true) && first[0] == '{')
+                return ((string[])["\"hosts\"", "'hosts'", "hosts:", "\"dns\"", "'dns'", "dns:"])
+                    .Any(k => yamlText.Contains(k, Ord));
+            if (!line.IsEmpty && line[0] is not (' ' or '\t' or '#') &&
+                (TryMatchKeyHeader(line, "hosts", out _) || TryMatchKeyHeader(line, "dns", out _))) return true;
+        }
+        return false;
     }
 
-    private static void ReadYamlTransportCommon(ProxyNode node, YamlMappingNode map, bool includeH2 = true)
-    {
-        node.Network = NonEmptyOr(GetStr(map, "network"), "tcp");
-        node.WsOpts = ParseWsOpts(map);
-        if (includeH2) node.H2Opts = ParseH2Opts(map);
-        node.GrpcOpts = ParseGrpcOpts(map);
+    private static bool TryMatchKeyHeader(ReadOnlySpan<char> line, string key, out ReadOnlySpan<char> afterColon) {
+        afterColon = [];
+        var rest = line.StartsWith(key, Ord) ? line[key.Length..]
+            : line.Length >= key.Length + 2 && line[0] is '\'' or '"' && line[1..].StartsWith(key, Ord) &&
+              line[key.Length + 1] == line[0] ? line[(key.Length + 2)..] : default;
+        if (rest.IsEmpty) return false;
+        var i = 0; while (i < rest.Length && rest[i] is ' ' or '\t') i++;
+        if (i >= rest.Length || rest[i] != ':') return false;
+        afterColon = rest[(i + 1)..]; return true;
     }
 
-    private static ProxyNode? ParseProxyNode(YamlMappingNode map, string? legacyGlobalClientFingerprint = null)
-    {
-        var rawType = GetStr(map, "type").Trim().ToLowerInvariant();
-        var server = GetStr(map, "server").Trim();
-        var port = GetInt(map, "port") ?? 0;
+    internal static bool HasPotentialYamlMergeKey(ReadOnlySpan<char> yaml) {
+        for (int idx = 0, f; idx < yaml.Length && (f = yaml[idx..].IndexOf("<<", Ord)) >= 0; idx += f + 2) {
+            var pos = idx + f + 2; if (pos < yaml.Length && yaml[pos] is '\'' or '"') pos++;
+            while (pos < yaml.Length && yaml[pos] is ' ' or '\t') pos++;
+            if (pos < yaml.Length && yaml[pos] == ':') return true;
+        }
+        return false;
+    }
+
+    private static ProxyNode? HydrateProxyNode(JsonElement el, string? legacyFp) {
+        string S(string k) => JStr(el, k); string? N(string k) => NullIfEmpty(JStr(el, k));
+        int? I(string k) => JInt(el, k); bool? B(string k) => JBool(el, k);
+        var rawType = S("type").Trim().ToLowerInvariant(); var server = StripIpv6Brackets(S("server").Trim());
+        var port = I("port") ?? 0;
         if (string.IsNullOrEmpty(rawType) || string.IsNullOrEmpty(server) || port is < 1 or > 65535) return null;
-
-        var rawProxyDict = YamlMappingToJsonDictionary(map, depth: 0);
-        var node = new ProxyNode
-        {
-            Name = GetStr(map, "name").Trim(),
-            Server = server,
-            Port = port,
-            Udp = GetBool(map, "udp"),
-            RawProxy = rawProxyDict
-        };
-
-        switch (rawType)
-        {
+        var fbSni = IPAddress.TryParse(server, out _) ? null : server; var raw = ToDict(el);
+        var dp = N("dialer-proxy") ?? N("detour");
+        var n = new ProxyNode { Name = S("name").Trim(), Server = server, Port = port, Udp = B("udp"), RawProxy = raw,
+            DialerProxy = dp != null && !dp.Equals("direct", StringComparison.OrdinalIgnoreCase) ? dp : null };
+        void Tls(bool sniFirst, bool fp, string? fb = null) {
+            var (p1, p2) = sniFirst ? (S("sni"), S("servername")) : (S("servername"), S("sni"));
+            n.Servername = NonEmptyOr(p1, fb != null ? NonEmptyOr(p2, fb) : p2);
+            n.Alpn = JStrList(el, "alpn"); n.SkipCertVerify = B("skip-cert-verify");
+            if (fp) n.ClientFingerprint = N("client-fingerprint");
+        }
+        void Transport(bool h2 = true) {
+            n.Network = NonEmptyOr(S("network"), "tcp");
+            if (JObj(el, "ws-opts") is { } ws) {
+                var hdrs = JObj(ws, "headers") is { } hEl ? hEl.EnumerateObject()
+                    .Select(static p => (p.Name, Val: ScalarStr(p.Value)))
+                    .Where(static x => !string.IsNullOrEmpty(x.Name) && x.Val != null)
+                    .Aggregate(new Dictionary<string, string>(SC.Ordinal), static (d, x) => { d[x.Name] = x.Val!; return d; }) : null;
+                n.WsOpts = new() { Path = NonEmptyOr(JStr(ws, "path"), "/"), Headers = hdrs };
+            }
+            if (h2 && JObj(el, "h2-opts") is { } o)
+                n.H2Opts = new() { Path = NonEmptyOr(JStr(o, "path"), "/"), Host = JStrList(o, "host") };
+            if (JObj(el, "grpc-opts") is { } g)
+                n.GrpcOpts = new() { ServiceName = NonEmptyOr(JStr(g, "grpc-service-name"), JStr(g, "serviceName")) };
+        }
+        switch (rawType) {
             case "ss" or "shadowsocks":
-                node.Type = "ss";
-                node.Cipher = NullIfEmpty(GetStr(map, "cipher"));
-                node.Password = GetStr(map, "password");
-                node.Plugin = NullIfEmpty(GetStr(map, "plugin"));
-                if (TryGetMapping(map, "plugin-opts", out var pOpts)) node.PluginOpts = YamlMappingToJsonDictionary(pOpts, 1);
-                break;
-
+                n.Type = "ss"; n.Cipher = N("cipher"); n.Password = S("password"); n.Plugin = N("plugin");
+                if (JObj(el, "plugin-opts") is { } po) n.PluginOpts = ToDict(po); break;
             case "vmess":
-                node.Type = "vmess";
-                node.Uuid = GetStr(map, "uuid");
-                node.AlterId = GetInt(map, "alterId") ?? GetInt(map, "alterid") ?? 0;
-                node.Cipher = NonEmptyOr(GetStr(map, "cipher"), "auto");
-                node.Tls = GetBool(map, "tls") == true;
-                ReadYamlTlsCommon(node, map, sniFirst: false, includeFp: true);
-                ReadYamlTransportCommon(node, map);
-                break;
-
+                n.Type = "vmess"; n.Uuid = S("uuid"); n.AlterId = I("alterId") ?? I("alterid") ?? 0;
+                n.Cipher = NonEmptyOr(S("cipher"), "auto"); n.Tls = B("tls") == true; Tls(false, true); Transport(); break;
             case "vless":
-                node.Type = "vless";
-                node.Uuid = GetStr(map, "uuid");
-                node.Flow = NullIfEmpty(GetStr(map, "flow"));
-                if (TryGetMapping(map, "reality-opts", out var rMap))
-                    node.Reality = new RealityOptions { PublicKey = GetStr(rMap, "public-key"), ShortId = GetStr(rMap, "short-id") };
-                node.Tls = GetBool(map, "tls") == true || !string.IsNullOrEmpty(node.Reality?.PublicKey);
-                ReadYamlTlsCommon(node, map, sniFirst: false, includeFp: true);
-                ReadYamlTransportCommon(node, map);
-                break;
-
+                n.Type = "vless"; n.Uuid = S("uuid"); n.Flow = N("flow");
+                n.PacketEncoding = CoreConfigBuilder.NormalizePacketEncodingValue(S("packet-encoding"));
+                if (JObj(el, "reality-opts") is { } ro)
+                    n.Reality = new() { PublicKey = JStr(ro, "public-key"), ShortId = JStr(ro, "short-id") };
+                n.Tls = B("tls") == true || !string.IsNullOrEmpty(n.Reality?.PublicKey); Tls(false, true); Transport(); break;
             case "trojan":
-                node.Type = "trojan";
-                node.Password = GetStr(map, "password");
-                node.Tls = true;
-                ReadYamlTlsCommon(node, map, sniFirst: true, includeFp: true, fallbackServer: server);
-                ReadYamlTransportCommon(node, map, includeH2: false);
-                break;
-
+                n.Type = "trojan"; n.Password = S("password"); n.Tls = true; Tls(true, true, fbSni); Transport(false); break;
             case "hysteria2" or "hy2":
-                node.Type = "hysteria2";
-                node.Password = NonEmptyOr(GetStr(map, "password"), GetStr(map, "auth"));
-                node.Obfs = NullIfEmpty(GetStr(map, "obfs"));
-                node.ObfsPassword = NullIfEmpty(GetStr(map, "obfs-password"));
-                ReadYamlTlsCommon(node, map, sniFirst: true, includeFp: false);
-                node.Up = NullIfEmpty(GetStr(map, "up"));
-                node.Down = NullIfEmpty(GetStr(map, "down"));
-                break;
-
+                n.Type = "hysteria2"; n.Password = NonEmptyOr(S("password"), S("auth")); n.Obfs = N("obfs");
+                n.ObfsPassword = N("obfs-password"); Tls(true, false); n.Up = N("up"); n.Down = N("down"); break;
             case "hysteria":
-                node.Type = "hysteria";
-                node.AuthStr = NonEmptyOr(GetStr(map, "auth-str"), NonEmptyOr(GetStr(map, "auth_str"), GetStr(map, "auth")));
-                node.Obfs = NullIfEmpty(GetStr(map, "obfs"));
-                ReadYamlTlsCommon(node, map, sniFirst: true, includeFp: false);
-                node.Up = NullIfEmpty(GetStr(map, "up"));
-                node.Down = NullIfEmpty(GetStr(map, "down"));
-                break;
-
+                n.Type = "hysteria"; n.AuthStr = NonEmptyOr(S("auth-str"), NonEmptyOr(S("auth_str"), S("auth")));
+                n.Obfs = N("obfs"); Tls(true, false); n.Up = N("up"); n.Down = N("down"); break;
             case "anytls":
-                node.Type = "anytls";
-                node.Password = GetStr(map, "password");
-                ReadYamlTlsCommon(node, map, sniFirst: true, includeFp: true, fallbackServer: server);
-                node.IdleCheck = NullIfEmpty(GetStr(map, "idle-session-check-interval"));
-                node.IdleTimeout = NullIfEmpty(GetStr(map, "idle-session-timeout"));
-                node.MinIdleSession = GetInt(map, "min-idle-session");
-                break;
-
+                n.Type = "anytls"; n.Password = S("password"); Tls(true, true, fbSni); n.MinIdleSession = I("min-idle-session");
+                n.IdleCheck = N("idle-session-check-interval"); n.IdleTimeout = N("idle-session-timeout"); break;
             case "tuic":
-                node.Type = "tuic";
-                node.Uuid = GetStr(map, "uuid");
-                node.Password = GetStr(map, "password");
-                node.CongestionControl = NonEmptyOr(GetStr(map, "congestion-controller"), NonEmptyOr(GetStr(map, "congestion-control"), "bbr"));
-                node.UdpRelayMode = NonEmptyOr(GetStr(map, "udp-relay-mode"), "native");
-                ReadYamlTlsCommon(node, map, sniFirst: true, includeFp: false);
-                break;
-
-            case "socks5" or "socks":
-                node.Type = "socks";
-                node.Username = NullIfEmpty(GetStr(map, "username"));
-                node.Password = NullIfEmpty(GetStr(map, "password"));
-                break;
-
+                n.Type = "tuic"; n.Uuid = S("uuid"); n.Password = S("password"); Tls(true, false);
+                n.CongestionControl = NonEmptyOr(S("congestion-controller"), NonEmptyOr(S("congestion-control"), "bbr"));
+                n.UdpRelayMode = NonEmptyOr(S("udp-relay-mode"), "native"); break;
+            case "socks5" or "socks": n.Type = "socks"; n.Username = N("username"); n.Password = N("password"); break;
             case "http" or "https":
-                node.Type = "http";
-                node.Username = NullIfEmpty(GetStr(map, "username"));
-                node.Password = NullIfEmpty(GetStr(map, "password"));
-                node.Tls = GetBool(map, "tls") == true || rawType == "https";
-                node.Servername = NullIfEmpty(GetStr(map, "sni"));
-                node.SkipCertVerify = GetBool(map, "skip-cert-verify");
-                break;
-
-            default:
-                node.Type = rawType;
-                break;
+                n.Type = "http"; n.Username = N("username"); n.Password = N("password"); n.Servername = N("sni");
+                n.Tls = B("tls") == true || rawType == "https"; n.SkipCertVerify = B("skip-cert-verify"); break;
+            default: n.Type = rawType; break;
         }
-
-        // Mihomo v1.19+ removed top-level global-client-fingerprint: migrate legacy value down to uTLS nodes that omitted one.
-        if (!string.IsNullOrEmpty(legacyGlobalClientFingerprint) &&
-            string.IsNullOrEmpty(node.ClientFingerprint) &&
-            SupportsUtlsFingerprint(node) &&
-            (!rawProxyDict.TryGetValue("client-fingerprint", out var existingFp) ||
-             existingFp.ValueKind != JsonValueKind.String ||
-             string.IsNullOrWhiteSpace(existingFp.GetString())))
-        {
-            node.ClientFingerprint = legacyGlobalClientFingerprint;
-            rawProxyDict["client-fingerprint"] = JsonSerializer.SerializeToElement(legacyGlobalClientFingerprint, DartJsonContext.Compact.String);
+        if (!string.IsNullOrEmpty(legacyFp) && string.IsNullOrEmpty(n.ClientFingerprint) &&
+            (n.Type is "trojan" or "anytls" || (n.Type is "vless" or "vmess" && (n.Tls == true || n.Reality != null))) &&
+            (!raw.TryGetValue("client-fingerprint", out var fpEl) || fpEl.ValueKind != JsonValueKind.String ||
+             string.IsNullOrWhiteSpace(fpEl.GetString()))) {
+            n.ClientFingerprint = legacyFp;
+            raw["client-fingerprint"] = JsonSerializer.SerializeToElement(legacyFp, DartJsonContext.Compact.String);
         }
-
-        return node;
+        return n;
     }
 
-    private static bool SupportsUtlsFingerprint(ProxyNode node) =>
-        node.Type is "trojan" or "anytls" ||
-        (node.Type is "vless" or "vmess" && (node.Tls == true || node.Reality != null));
+    private static List<PolicyGroup> ParseRawPolicyGroups(JsonElement root) =>
+        !root.TryGetProperty("proxy-groups", out var seq) || seq.ValueKind != JsonValueKind.Array ? []
+            : seq.EnumerateArray().Where(static m => m.ValueKind == JsonValueKind.Object).Select(static m => {
+                string? N(string k) => NullIfEmpty(JStr(m, k));
+                return new PolicyGroup {
+                    Name = JStr(m, "name"), Type = NonEmptyOr(JStr(m, "type"), "select"),
+                    Members = JStrList(m, "proxies") ?? [], Providers = JStrList(m, "use"), Default = N("default"), Url = N("url"),
+                    Interval = PolicyGroupNormalizer.ParseDurationSeconds(JStr(m, "interval")), Timeout = JInt(m, "timeout"),
+                    Tolerance = JInt(m, "tolerance"), Lazy = JBool(m, "lazy"), DisableUdp = JBool(m, "disable-udp"),
+                    IncludeAll = JBool(m, "include-all"), IncludeAllProxies = JBool(m, "include-all-proxies"),
+                    IncludeAllProviders = JBool(m, "include-all-providers"), Hidden = JBool(m, "hidden"), Filter = N("filter"),
+                    ExcludeFilter = N("exclude-filter"), ExcludeType = N("exclude-type"), ExpectedStatus = N("expected-status"),
+                    EmptyFallback = N("empty-fallback"), Icon = N("icon"), MaxFailedTimes = JInt(m, "max-failed-times"),
+                    Strategy = N("strategy") };
+            }).ToList();
 
-    private static WsOptions? ParseWsOpts(YamlMappingNode parent)
-    {
-        if (!TryGetMapping(parent, "ws-opts", out var m)) return null;
-        Dictionary<string, string>? headers = null;
-        if (TryGetMapping(m, "headers", out var hMap))
-        {
-            headers = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var (kNode, vNode) in hMap.Children)
-                if (kNode is YamlScalarNode k && vNode is YamlScalarNode v && !string.IsNullOrEmpty(k.Value))
-                    headers[k.Value] = v.Value ?? "";
-        }
-        return new WsOptions { Path = NonEmptyOr(GetStr(m, "path"), "/"), Headers = headers };
-    }
-
-    private static H2Options? ParseH2Opts(YamlMappingNode parent) =>
-        TryGetMapping(parent, "h2-opts", out var m)
-            ? new H2Options { Path = NonEmptyOr(GetStr(m, "path"), "/"), Host = GetStrList(m, "host") }
-            : null;
-
-    private static GrpcOptions? ParseGrpcOpts(YamlMappingNode parent) =>
-        TryGetMapping(parent, "grpc-opts", out var m)
-            ? new GrpcOptions { ServiceName = NonEmptyOr(GetStr(m, "grpc-service-name"), GetStr(m, "serviceName")) }
-            : null;
-
-    private static List<PolicyGroup> ParseRawPolicyGroups(YamlMappingNode root)
-    {
-        var list = new List<PolicyGroup>();
-        if (!TryGetNode(root, "proxy-groups", out var node) || node is not YamlSequenceNode seq) return list;
-
-        foreach (var child in seq.Children)
-        {
-            if (child is not YamlMappingNode m) continue;
-            list.Add(new PolicyGroup
-            {
-                Name = GetStr(m, "name"),
-                Type = NonEmptyOr(GetStr(m, "type"), "select"),
-                Members = GetStrList(m, "proxies") ?? [],
-                Providers = GetStrList(m, "use"),
-                Default = NullIfEmpty(GetStr(m, "default")),
-                Url = NullIfEmpty(GetStr(m, "url")),
-                Interval = PolicyGroupNormalizer.ParseDurationSeconds(GetStr(m, "interval")),
-                Timeout = GetInt(m, "timeout"),
-                Tolerance = GetInt(m, "tolerance"),
-                Lazy = GetBool(m, "lazy"),
-                DisableUdp = GetBool(m, "disable-udp"),
-                IncludeAll = GetBool(m, "include-all"),
-                IncludeAllProxies = GetBool(m, "include-all-proxies"),
-                IncludeAllProviders = GetBool(m, "include-all-providers"),
-                Hidden = GetBool(m, "hidden"),
-                Filter = NullIfEmpty(GetStr(m, "filter")),
-                ExcludeFilter = NullIfEmpty(GetStr(m, "exclude-filter")),
-                ExcludeType = NullIfEmpty(GetStr(m, "exclude-type")),
-                ExpectedStatus = NullIfEmpty(GetStr(m, "expected-status")),
-                EmptyFallback = NullIfEmpty(GetStr(m, "empty-fallback")),
-                Icon = NullIfEmpty(GetStr(m, "icon")),
-                MaxFailedTimes = GetInt(m, "max-failed-times"),
-                Strategy = NullIfEmpty(GetStr(m, "strategy"))
-            });
-        }
-        return list;
-    }
-
-    private static List<string> ParseRules(YamlMappingNode root)
-    {
-        var list = new List<string>();
-        if (!TryGetNode(root, "rules", out var node) || node is not YamlSequenceNode seq) return list;
-        foreach (var item in seq.Children)
-            if (item is YamlScalarNode s && !string.IsNullOrWhiteSpace(s.Value)) list.Add(s.Value.Trim());
-        return list;
-    }
-
-    private static Dictionary<string, RuleProviderDef> ParseRuleProviders(YamlMappingNode root)
-    {
-        var dict = new Dictionary<string, RuleProviderDef>(StringComparer.Ordinal);
-        if (!TryGetMapping(root, "rule-providers", out var rpMap)) return dict;
-
-        foreach (var (kNode, vNode) in rpMap.Children)
-        {
-            if (kNode is not YamlScalarNode k || string.IsNullOrWhiteSpace(k.Value) || vNode is not YamlMappingNode m) continue;
-            var rawInterval = GetInt(m, "interval");
-            var rawProxy = GetStr(m, "proxy").Trim();
-            if (rawProxy.Length > 256 || rawProxy.IndexOfAny(['\r', '\n', ',']) >= 0) rawProxy = "";
-            dict[k.Value.Trim()] = new RuleProviderDef
-            {
-                Type = NonEmptyOr(GetStr(m, "type"), "http"),
-                Behavior = NonEmptyOr(GetStr(m, "behavior"), "classical"),
-                Url = GetStr(m, "url"),
-                Format = NonEmptyOr(GetStr(m, "format"), "yaml"),
-                Interval = rawInterval is > 0 ? rawInterval : null,
-                Path = ProxyProviderValidator.SafeProviderPath(GetStr(m, "path")),
-                Proxy = NullIfEmpty(rawProxy)
-            };
+    private static Dictionary<string, RuleProviderDef> ParseRuleProviders(JsonElement root) {
+        var dict = new Dictionary<string, RuleProviderDef>(SC.Ordinal);
+        if (JObj(root, "rule-providers") is not { } rpMap) return dict;
+        foreach (var p in rpMap.EnumerateObject()) {
+            if (string.IsNullOrWhiteSpace(p.Name) || p.Value.ValueKind != JsonValueKind.Object) continue;
+            var rp = JStr(p.Value, "proxy").Trim() is { Length: <= 256 } x && x.IndexOfAny(['\r', '\n', ',']) < 0 ? x : "";
+            dict[p.Name.Trim()] = new() {
+                Type = NonEmptyOr(JStr(p.Value, "type"), "http"), Behavior = NonEmptyOr(JStr(p.Value, "behavior"), "classical"),
+                Url = JStr(p.Value, "url"), Format = NonEmptyOr(JStr(p.Value, "format"), "yaml"),
+                Interval = JInt(p.Value, "interval") is > 0 and var iv ? iv : null,
+                Path = ProxyProviderValidator.SafeProviderPath(JStr(p.Value, "path")), Proxy = NullIfEmpty(rp) };
         }
         return dict;
     }
+    private static Dictionary<string, Dictionary<string, JsonElement>> ParseProxyProviders(JsonElement root) =>
+        JObj(root, "proxy-providers") is not { } m ? new(SC.Ordinal)
+            : m.EnumerateObject().Where(static p => !string.IsNullOrWhiteSpace(p.Name) && p.Value.ValueKind == JsonValueKind.Object)
+                .ToDictionary(static p => p.Name.Trim(), static p => ToDict(p.Value), SC.Ordinal);
 
-    private static Dictionary<string, Dictionary<string, JsonElement>> ParseProxyProviders(YamlMappingNode root)
-    {
-        var dict = new Dictionary<string, Dictionary<string, JsonElement>>(StringComparer.Ordinal);
-        if (!TryGetMapping(root, "proxy-providers", out var ppMap)) return dict;
-        foreach (var (kNode, vNode) in ppMap.Children)
-            if (kNode is YamlScalarNode k && !string.IsNullOrWhiteSpace(k.Value) && vNode is YamlMappingNode m)
-                dict[k.Value.Trim()] = YamlMappingToJsonDictionary(m, 0);
+    private static Dictionary<string, List<string>> ParseStringListMap(JsonElement parent, string key, int maxEntries, int maxItems) {
+        var dict = new Dictionary<string, List<string>>(SC.Ordinal);
+        if (JObj(parent, key) is not { } sub) return dict;
+        foreach (var p in sub.EnumerateObject())
+            if (dict.Count < maxEntries && !string.IsNullOrWhiteSpace(p.Name) && p.Name.Trim() is { Length: <= 512 } k &&
+                k.IndexOfAny(['\r', '\n']) < 0 && ExtractCleanList(p.Value, maxItems) is { Count: > 0 } v) dict[k] = v;
         return dict;
     }
 
-    private static ArrayBufferWriter<byte> RentThreadBuffer()
-    {
-        var buf = t_jsonBuffer ??= new ArrayBufferWriter<byte>(1024);
-        buf.ResetWrittenCount();
-        return buf;
+    private static ProfileDnsConfig? ParseDns(JsonElement root) =>
+        JObj(root, "dns") is { } d && JBool(d, "enable") != false && new ProfileDnsConfig {
+            Listen = NullIfEmpty(JStr(d, "listen").Trim()), DefaultNameserver = JStrList(d, "default-nameserver") ?? [],
+            Nameserver = JStrList(d, "nameserver") ?? [], ProxyServerNameserver = JStrList(d, "proxy-server-nameserver") ?? [],
+            DirectNameserver = JStrList(d, "direct-nameserver") ?? [], Fallback = JStrList(d, "fallback") ?? [],
+            FakeIpFilter = JStrList(d, "fake-ip-filter") ?? [],
+            NameserverPolicy = ParseStringListMap(d, "nameserver-policy", 2048, 32),
+            ProxyServerNameserverPolicy = ParseStringListMap(d, "proxy-server-nameserver-policy", 2048, 32)
+        } is { HasAnyEffectiveEntries: true } cfg ? cfg : null;
+
+    public static Dictionary<string, JsonElement> YamlMappingToJsonDictionary(YamlMappingNode map, int depth) {
+        if (depth > 24 || map.Children.Count == 0) return new(SC.Ordinal);
+        using var doc = YamlSubsetToJsonDoc(map, null, depth); return ToDict(doc.RootElement.Clone());
     }
-
-    public static Dictionary<string, JsonElement> YamlMappingToJsonDictionary(YamlMappingNode map, int depth)
-    {
-        var dict = new Dictionary<string, JsonElement>(map.Children.Count, StringComparer.Ordinal);
-        if (depth > 24 || map.Children.Count == 0) return dict;
-
-        var buffer = RentThreadBuffer();
-        using (var writer = new Utf8JsonWriter(buffer))
-            WriteYamlToJson(writer, map, depth);
-        using var doc = JsonDocument.Parse(buffer.WrittenMemory);
-        foreach (var prop in doc.RootElement.EnumerateObject())
-            dict[prop.Name] = prop.Value.Clone();
-        return dict;
+    private static JsonDocument YamlSubsetToJsonDoc(YamlMappingNode map, Func<string, bool>? filter, int depth = 0) {
+        var buf = t_jsonBuffer ??= new ArrayBufferWriter<byte>(4096); buf.ResetWrittenCount();
+        try {
+            using (var w = new Utf8JsonWriter(buf)) WriteYamlMap(w, map, depth, false, filter);
+            return JsonDocument.Parse(buf.WrittenMemory);
+        } finally { if (buf.Capacity > 2 * 1024 * 1024) t_jsonBuffer = null; }
     }
-
-    private static void WriteYamlToJson(Utf8JsonWriter writer, YamlNode node, int depth, string? propertyName = null)
-    {
-        if (depth > 24) { writer.WriteNullValue(); return; }
-        switch (node)
-        {
-            case YamlScalarNode scalar:
-                WriteScalarToJson(writer, scalar, propertyName);
-                break;
+    private static void WriteYamlMap(
+        Utf8JsonWriter w, YamlMappingNode map, int depth, bool forceStr, Func<string, bool>? filter = null) {
+        w.WriteStartObject();
+        foreach (var (kn, vn) in map.Children)
+            if (kn is YamlScalarNode k && !string.IsNullOrEmpty(k.Value) &&
+                k.Value is not ("__proto__" or "prototype" or "constructor") && (filter == null || filter(k.Value)))
+            { w.WritePropertyName(k.Value); WriteYamlToJson(w, vn, depth + 1, k.Value, forceStr); }
+        w.WriteEndObject();
+    }
+    private static void WriteYamlToJson(Utf8JsonWriter w, YamlNode node, int depth, string? prop = null, bool forceStr = false) {
+        if (depth > 24) { w.WriteNullValue(); return; }
+        switch (node) {
+            case YamlScalarNode s: WriteScalarToJson(w, s, prop, forceStr); break;
             case YamlSequenceNode seq:
-                writer.WriteStartArray();
-                var count = 0;
-                foreach (var child in seq.Children)
-                {
-                    if (count++ >= 100_000) break;
-                    WriteYamlToJson(writer, child, depth + 1);
-                }
-                writer.WriteEndArray();
-                break;
-            case YamlMappingNode map:
-                writer.WriteStartObject();
-                foreach (var (kNode, vNode) in map.Children)
-                {
-                    if (kNode is not YamlScalarNode k || string.IsNullOrEmpty(k.Value) || k.Value is "__proto__" or "prototype" or "constructor")
-                        continue;
-                    writer.WritePropertyName(k.Value);
-                    WriteYamlToJson(writer, vNode, depth + 1, k.Value);
-                }
-                writer.WriteEndObject();
-                break;
-            default:
-                writer.WriteNullValue();
-                break;
+                w.WriteStartArray(); int max = depth <= 1 ? 500_000 : 100_000, n = 0;
+                foreach (var c in seq.Children) { if (n++ >= max) break; WriteYamlToJson(w, c, depth + 1, forceStr: forceStr); }
+                w.WriteEndArray(); break;
+            case YamlMappingNode map: WriteYamlMap(w, map, depth, forceStr || string.Equals(prop, "headers", Ci)); break;
+            default: w.WriteNullValue(); break;
         }
     }
-
-    private static void WriteScalarToJson(Utf8JsonWriter writer, YamlScalarNode scalar, string? propertyName = null)
-    {
-        var val = scalar.Value;
-        if (val == null) { writer.WriteNullValue(); return; }
-        if (scalar.Style is ScalarStyle.SingleQuoted or ScalarStyle.DoubleQuoted or ScalarStyle.Literal or ScalarStyle.Folded)
-        { writer.WriteStringValue(val); return; }
-        if (val is "null" or "~" or "") { writer.WriteNullValue(); return; }
-        if (!string.IsNullOrEmpty(propertyName) && AlwaysStringYamlKeys.Contains(propertyName)) { writer.WriteStringValue(val); return; }
-        if (val.Equals("true", StringComparison.OrdinalIgnoreCase)) { writer.WriteBooleanValue(true); return; }
-        if (val.Equals("false", StringComparison.OrdinalIgnoreCase)) { writer.WriteBooleanValue(false); return; }
-
-        // Preserve leading-zero numeric tokens (e.g. hex short-id 01234567 or PIN passwords 001234) as strings
-        var hasLeadingZero = val.Length > 1 && val[0] == '0' && val[1] != '.';
-        if (!hasLeadingZero && long.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l))
-        { writer.WriteNumberValue(l); return; }
-        if (!hasLeadingZero && val.Contains('.') && double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) && double.IsFinite(d))
-        { writer.WriteNumberValue(d); return; }
-        writer.WriteStringValue(val);
+    private static void WriteScalarToJson(Utf8JsonWriter w, YamlScalarNode s, string? prop, bool forceStr) {
+        if (s.Value is not { } v) { w.WriteNullValue(); return; }
+        if (s.Style is ScalarStyle.SingleQuoted or ScalarStyle.DoubleQuoted or ScalarStyle.Literal or ScalarStyle.Folded ||
+            forceStr || (!string.IsNullOrEmpty(prop) && AlwaysStringYamlKeys.Contains(prop))) { w.WriteStringValue(v); return; }
+        if (v is "null" or "~" or "") { w.WriteNullValue(); return; }
+        if (v.Equals("true", Ci) || v.Equals("false", Ci)) { w.WriteBooleanValue(v.Equals("true", Ci)); return; }
+        var ok = !(v.Length > 1 && v[0] == '0' && v[1] != '.');
+        if (ok && long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l)) { w.WriteNumberValue(l); return; }
+        if (ok && v.Contains('.') && double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) &&
+            double.IsFinite(d)) { w.WriteNumberValue(d); return; }
+        w.WriteStringValue(v);
     }
 
-    private static bool TryGetNode(YamlMappingNode map, string key, out YamlNode value)
-    {
-        foreach (var (kNode, vNode) in map.Children)
-            if (kNode is YamlScalarNode s && string.Equals(s.Value, key, StringComparison.Ordinal)) { value = vNode; return true; }
-        value = null!;
-        return false;
+    private static Dictionary<string, JsonElement> ToDict(JsonElement obj) =>
+        obj.EnumerateObject().ToDictionary(static p => p.Name, static p => p.Value, SC.Ordinal);
+    internal static string StripIpv6Brackets(string h) =>
+        h.Length >= 4 && h[0] == '[' && h[^1] == ']' && IPAddress.TryParse(h[1..^1], out _) ? h[1..^1] : h;
+    internal static string? ScalarStr(JsonElement el) => el.ValueKind switch {
+        JsonValueKind.String => el.GetString(), JsonValueKind.Number => el.GetRawText(),
+        JsonValueKind.True => "true", JsonValueKind.False => "false", _ => null };
+    internal static string JStr(JsonElement o, string k) => o.TryGetProperty(k, out var el) ? ScalarStr(el) ?? "" : "";
+    private static JsonElement? JObj(JsonElement o, string k) =>
+        o.TryGetProperty(k, out var el) && el.ValueKind == JsonValueKind.Object ? el : null;
+    internal static int? JInt(JsonElement o, string k) => !o.TryGetProperty(k, out var el) ? null
+        : el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var n) ? n
+        : el.ValueKind == JsonValueKind.String && int.TryParse(
+            el.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var s) ? s : null;
+    private static bool? JBool(JsonElement o, string k) => !o.TryGetProperty(k, out var el) ? null
+        : el.ValueKind == JsonValueKind.True ? true : el.ValueKind == JsonValueKind.False ? false
+        : el.ValueKind == JsonValueKind.String && el.GetString() is { } s
+            ? (s.Equals("true", Ci) ? true : s.Equals("false", Ci) ? false : null) : null;
+    private static List<string>? JStrList(JsonElement o, string k) => !o.TryGetProperty(k, out var el) ? null
+        : el.ValueKind != JsonValueKind.Array ? (ScalarStr(el)?.Trim() is { Length: > 0 } single ? [single] : null)
+        : el.EnumerateArray().Select(static x => ScalarStr(x)?.Trim()).Where(static s => !string.IsNullOrEmpty(s))
+            .OfType<string>().ToList() is { Count: > 0 } list ? list : null;
+    private static List<string> ExtractCleanList(JsonElement el, int maxItems) {
+        static string? Clean(JsonElement x) =>
+            ScalarStr(x)?.Trim() is { Length: > 0 and <= 1024 } s && s.IndexOfAny(['\r', '\n']) < 0 ? s : null;
+        return el.ValueKind == JsonValueKind.Array
+            ? el.EnumerateArray().Select(Clean).OfType<string>().Take(maxItems).ToList()
+            : Clean(el) is { } single ? [single] : [];
     }
-
-    private static bool TryGetMapping(YamlMappingNode map, string key, out YamlMappingNode child)
-    {
-        if (TryGetNode(map, key, out var n) && n is YamlMappingNode m) { child = m; return true; }
-        child = null!;
-        return false;
-    }
-
-    private static string GetStr(YamlMappingNode map, string key) =>
-        TryGetNode(map, key, out var n) && n is YamlScalarNode s ? s.Value ?? "" : "";
-
-    private static int? GetInt(YamlMappingNode map, string key) =>
-        int.TryParse(GetStr(map, key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : null;
-
-    private static bool? GetBool(YamlMappingNode map, string key)
-    {
-        var s = GetStr(map, key);
-        if (s.Equals("true", StringComparison.OrdinalIgnoreCase)) return true;
-        if (s.Equals("false", StringComparison.OrdinalIgnoreCase)) return false;
-        return null;
-    }
-
-    private static List<string>? GetStrList(YamlMappingNode map, string key)
-    {
-        if (!TryGetNode(map, key, out var n)) return null;
-        if (n is YamlSequenceNode seq)
-        {
-            var list = seq.Children.OfType<YamlScalarNode>().Select(static s => s.Value?.Trim() ?? "").Where(static s => !string.IsNullOrEmpty(s)).ToList();
-            return list.Count > 0 ? list : null;
-        }
-        return n is YamlScalarNode single && !string.IsNullOrWhiteSpace(single.Value) ? [single.Value.Trim()] : null;
-    }
-
-    private static string NonEmptyOr(string? a, string fallback) => !string.IsNullOrWhiteSpace(a) ? a : fallback;
-    private static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
+    internal static string NonEmptyOr(string? a, string fb) => !string.IsNullOrWhiteSpace(a) ? a : fb;
+    internal static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
 }

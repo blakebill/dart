@@ -7,14 +7,6 @@ on:
         description: 'fletch core version to bundle (empty = latest)'
         required: false
         default: ''
-      include_mihomo:
-        description: 'Also bundle Mihomo core + GeoData (default: Fletch only)'
-        type: boolean
-        default: false
-      mihomo_version:
-        description: 'Optional Mihomo version to pin when bundling (empty or latest = latest release)'
-        required: false
-        default: ''
       tag:
         description: 'Release tag to publish (leave empty to use v<Directory.Build.props Version>)'
         required: false
@@ -44,34 +36,27 @@ jobs:
       actions: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
-      - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
-      - name: Download cores and GeoData for test & packaging
+      - name: Download Fletch core and GeoData for test & packaging
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FLETCH_VERSION: ${{ inputs.fletch_version }}
-          MIHOMO_VERSION: ${{ inputs.mihomo_version }}
-        run: |
-          if ($env:MIHOMO_VERSION -and $env:MIHOMO_VERSION.Trim().Equals('latest', [System.StringComparison]::OrdinalIgnoreCase)) {
-            $env:MIHOMO_VERSION = ''
-          }
-          # Always fetch both cores into bin/ so dual-core integration tests (mihomo -t) run cleanly;
-          # whether Mihomo is bundled into the release artifact is controlled below by -IncludeMihomo.
-          ./scripts/fetch-core.ps1
+        run: ./scripts/fetch-core.ps1
 
       - name: Restore, Build & Test
         run: |
           dotnet restore Dart.sln
           dotnet build Dart.sln -c Release
-          dotnet test tests/Dart.Tests/Dart.Tests.csproj -c Release --no-build --verbosity normal
+          dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release --no-build
 
       - name: Restore Velopack CLI (vpk)
         shell: pwsh
@@ -82,15 +67,14 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FLETCH_VERSION: ${{ inputs.fletch_version }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
-          INCLUDE_MIHOMO: ${{ inputs.include_mihomo }}
-          MIHOMO_VERSION: ${{ inputs.mihomo_version }}
         run: |
           $propsXml = [xml](Get-Content Directory.Build.props)
           $defaultVer = ([string]$propsXml.Project.PropertyGroup.Version).Trim()
-          if ([string]::IsNullOrWhiteSpace($defaultVer)) { $defaultVer = "2.3.4" }
+          if ([string]::IsNullOrWhiteSpace($defaultVer)) { $defaultVer = "3.0.0" }
           if ($env:EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
             $tag = $env:INPUT_TAG.Trim()
           } elseif ($env:REF_NAME -like "v*") {
@@ -100,15 +84,24 @@ jobs:
           }
           $ver = $tag.TrimStart('v')
           "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          $includeMihomo = ($env:INCLUDE_MIHOMO -eq 'true') -or (-not [string]::IsNullOrWhiteSpace($env:MIHOMO_VERSION))
-          ./scripts/build-installer.ps1 -Version $ver -NativeAot -SkipTests -SkipFetchCore -IncludeMihomo:$includeMihomo -GitHubToken $env:GH_TOKEN
+          $installerArgs = @{
+            Version = $ver
+            NativeAot = $true
+            SkipTests = $true
+            SkipFetchCore = $true
+            GitHubToken = $env:GH_TOKEN
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:FLETCH_VERSION)) {
+            $installerArgs["ExpectedFletchVersion"] = $env:FLETCH_VERSION.Trim()
+          }
+          ./scripts/build-installer.ps1 @installerArgs
 
       - name: Verify NativeAOT release binary (UI self-test)
         shell: pwsh
         run: ./scripts/run-ui-selftest.ps1 -ExePath publish/Dart/Dart.exe
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dart-windows
           path: |
@@ -124,13 +117,13 @@ jobs:
       contents: write
     steps:
       - name: Download verified build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dart-windows
           path: release
 
       - name: Publish to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.build-windows.outputs.release_tag }}
           target_commitish: ${{ github.sha }}

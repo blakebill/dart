@@ -92,7 +92,6 @@ public sealed class BugAuditRegressionTests : IDisposable
 
         var req = new TunHelperStartRequest
         {
-            CoreType = AppConstants.CoreTypeFletch,
             BinPath = pinnedCore,
             ConfigYamlPath = Path.Combine(userCoreDir, "config.yaml"),
             CoreDataDirectory = userCoreDir,
@@ -253,31 +252,6 @@ public sealed class BugAuditRegressionTests : IDisposable
         Assert.Equal(["10.0.0.5"], ips);
         Assert.NotNull(restored.ClashDns);
         Assert.Contains("https://1.1.1.1/dns-query", restored.ClashDns!.Nameserver);
-
-        // Legacy schema-0 inline migration must also preserve ClashHosts and ClashDns
-        var dirLegacy = Path.Combine(_tempDir, "store-legacy");
-        Directory.CreateDirectory(dirLegacy);
-        var legacyJson = """
-            {
-              "schemaVersion": 0,
-              "subscriptions": [
-                {
-                  "id": "leg-1",
-                  "name": "Legacy",
-                  "nodes": [ { "name": "US-01", "type": "ss", "server": "1.2.3.4", "port": 8388, "cipher": "aes-128-gcm", "password": "pw" } ],
-                  "clashHosts": { "my.local": ["192.168.1.9"] },
-                  "clashDns": { "nameserver": ["https://dns.alidns.com/dns-query"] }
-                }
-              ],
-              "activeSub": "leg-1"
-            }
-            """;
-        File.WriteAllText(Path.Combine(dirLegacy, "config.json"), legacyJson);
-        var legacyStore = new AppStore(dirLegacy);
-        var migrated = legacyStore.GetSubscription("leg-1");
-        Assert.NotNull(migrated);
-        Assert.Equal(["192.168.1.9"], migrated!.ClashHosts["my.local"]);
-        Assert.Contains("https://dns.alidns.com/dns-query", migrated.ClashDns!.Nameserver);
     }
 
     [Fact]
@@ -338,27 +312,20 @@ public sealed class BugAuditRegressionTests : IDisposable
         };
         var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, UseBuiltinRules = false },
+            Settings = new AppSettings { UseBuiltinRules = false },
             HasGeoData = false
         });
         Assert.Contains("interval: 86400", built.Yaml);
         Assert.Contains("path: rules/apple.yaml", built.Yaml);
         Assert.Contains("proxy: DIRECT", built.Yaml);
 
-        // Verify generated config passes both Fletch and Mihomo validation when binaries are present
+        // Verify generated config passes Fletch validation when binary is present
         var store = new AppStore(Path.Combine(_tempDir, "anchor-core"));
         using var core = new CoreManager(store);
-        if (core.ResolveBinaryPathForCore(AppConstants.CoreTypeFletch) != null)
+        if (core.ResolveBinaryPath() != null)
         {
-            store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
             var (okFletch, outFletch) = await core.ValidateConfigYamlAsync(built.Yaml);
             Assert.True(okFletch, $"fletch --check failed:\n{outFletch}");
-        }
-        if (core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) != null)
-        {
-            store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
-            var (okMihomo, outMihomo) = await core.ValidateConfigYamlAsync(built.Yaml);
-            Assert.True(okMihomo, $"mihomo -t failed:\n{outMihomo}");
         }
     }
 
@@ -416,7 +383,6 @@ public sealed class BugAuditRegressionTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeFletch,
                 UseBuiltinRules = false,
                 EnableIpv6 = true,
                 EnableDnsOverride = false,
@@ -447,7 +413,6 @@ public sealed class BugAuditRegressionTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeMihomo,
                 EnableIpv6 = true,
                 EnableDnsOverride = true,
                 DnsStrategy = "ipv6_only"
@@ -460,7 +425,6 @@ public sealed class BugAuditRegressionTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeMihomo,
                 EnableIpv6 = true,
                 EnableDnsOverride = true,
                 DnsStrategy = "prefer_ipv6"
@@ -473,7 +437,6 @@ public sealed class BugAuditRegressionTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeMihomo,
                 EnableIpv6 = true,
                 EnableDnsOverride = true,
                 DnsStrategy = "ipv4_only"
@@ -483,20 +446,16 @@ public sealed class BugAuditRegressionTests : IDisposable
         Assert.DoesNotContain("ipv6: true", builtV4Only.Yaml);
         Assert.Contains("ip-version: ipv4", builtV4Only.Yaml);
 
-        // Validate Fletch YAML with real fletch.exe --check
+        // Validate Fletch YAMLs with real fletch.exe --check
         var store = new AppStore(Path.Combine(_tempDir, "fletch-regex-check"));
         using var core = new CoreManager(store);
-        if (core.ResolveBinaryPathForCore(AppConstants.CoreTypeFletch) != null)
+        if (core.ResolveBinaryPath() != null)
         {
-            store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
             var (ok, output) = await core.ValidateConfigYamlAsync(builtFletch.Yaml);
             Assert.True(ok, $"fletch --check rejected expanded PCRE group / regex rule:\n{output}");
-        }
-        if (core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo) != null)
-        {
-            store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
-            var (ok, output) = await core.ValidateConfigYamlAsync(builtV6Pref.Yaml);
-            Assert.True(ok, $"mihomo -t rejected ip-version: ipv6-prefer:\n{output}");
+
+            var (okV6Pref, outV6Pref) = await core.ValidateConfigYamlAsync(builtV6Pref.Yaml);
+            Assert.True(okV6Pref, $"fletch --check rejected ip-version: ipv6-prefer:\n{outV6Pref}");
         }
     }
 
@@ -733,7 +692,7 @@ public sealed class BugAuditRegressionTests : IDisposable
     }
 
     [Fact]
-    public async Task CoreConfigBuilder_TagsRemoteDohWithGlobalDetour_AndValidatesBothKernels()
+    public async Task CoreConfigBuilder_TagsRemoteDohWithGlobalDetour_AndValidatesWithFletch()
     {
         const string sourceYaml = """
             dns:
@@ -778,7 +737,6 @@ public sealed class BugAuditRegressionTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeFletch,
                 EnableTun = true,
                 UseProfileDns = true,
                 EnableDnsOverride = false,
@@ -794,7 +752,6 @@ public sealed class BugAuditRegressionTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeFletch,
                 EnableTun = true,
                 UseProfileDns = true,
                 EnableDnsOverride = false,
@@ -808,7 +765,6 @@ public sealed class BugAuditRegressionTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeFletch,
                 EnableTun = true,
                 EnableDnsOverride = true,
                 DnsRemote = "https://223.5.5.5/dns-query",
@@ -819,23 +775,13 @@ public sealed class BugAuditRegressionTests : IDisposable
         Assert.Contains("https://223.5.5.5/dns-query#DIRECT", builtCustomDomestic.Yaml);
         Assert.DoesNotContain("https://223.5.5.5/dns-query#GLOBAL", builtCustomDomestic.Yaml);
 
-        // Validate generated YAML with real mihomo -t (zero warnings) and fletch -t
+        // Validate generated YAML with real fletch --check
         var store = new AppStore(Path.Combine(_tempDir, "dns-detour-validate"));
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         if (core.ResolveBinaryPath() != null)
         {
-            var (okM, outM) = await core.ValidateConfigYamlAsync(builtRule.Yaml);
-            Assert.True(okM, $"mihomo -t failed:\n{outM}");
-            Assert.DoesNotContain("level=warning", outM, StringComparison.OrdinalIgnoreCase);
-        }
-
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
-        core.InvalidateBinaryCache();
-        if (core.ResolveBinaryPath() != null)
-        {
             var (okF, outF) = await core.ValidateConfigYamlAsync(builtRule.Yaml);
-            Assert.True(okF, $"fletch -t failed:\n{outF}");
+            Assert.True(okF, $"fletch --check failed:\n{outF}");
         }
     }
 
@@ -892,5 +838,184 @@ public sealed class BugAuditRegressionTests : IDisposable
         ctrl.Store.UpdateSettings(s => s.RuleOverrides["Apple"] = "source");
         var viewSource = await ctrl.GetPolicyGroupsViewAsync();
         Assert.Equal("DIRECT", viewSource.Single(g => g.Name == "Apple").CurrentOutbound);
+    }
+
+    [Fact]
+    public void ValidateSafeServiceConfigYaml_And_ClashYamlParser_HandleOver100kEventsAndRejectAnchorSmuggling()
+    {
+        // 1. ValidateSafeServiceConfigYaml must accept large config.yaml (>110,000 YAML parsing events) without hitting YamlDotNet's 100,000 MergingParser limit.
+        var cfgSb = new StringBuilder(3_600_000);
+        cfgSb.Append("""
+            mixed-port: 7890
+            proxy-providers:
+              local1:
+                type: file
+                path: providers/local.yaml
+            rules:
+            """);
+        cfgSb.Append('\n');
+        for (var i = 0; i < 110_000; i++)
+            cfgSb.Append("  - DOMAIN,h").Append(i).Append(".example.com,DIRECT\n");
+
+        Assert.True(
+            ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(cfgSb.ToString(), out var localFiles, out var cfgErr),
+            cfgErr);
+        Assert.Equal(["providers/local.yaml"], localFiles);
+
+        // 2. ValidateSafeServiceConfigYaml must reject anchor/merge smuggling and multi-document smuggling.
+        Assert.False(ElevatedTunHelperServer.ValidateSafeServiceConfigYaml("""
+            _hidden: &p
+              external-ui: C:\Temp
+            <<: *p
+            """, out _, out _));
+        Assert.False(ElevatedTunHelperServer.ValidateSafeServiceConfigYaml("""
+            _hidden: &prov
+              bad:
+                type: http
+                path: ../evil.yaml
+            rule-providers: *prov
+            """, out _, out _));
+        Assert.False(ElevatedTunHelperServer.ValidateSafeServiceConfigYaml("""
+            mixed-port: 7890
+            ---
+            external-ui: C:\Temp
+            """, out _, out _));
+
+        // 3. ClashYamlParser must parse large merged Clash subscriptions (>105,000 YAML parsing events) and ignore non-merge "<<" text.
+        Assert.False(ClashYamlParser.HasPotentialYamlMergeKey("# <<Section>>\nproxies:\n  - { name: '<<VIP>>', type: ss }\n"));
+        Assert.True(ClashYamlParser.HasPotentialYamlMergeKey("proxies:\n  - <<: *base\n"));
+
+        var subSb = new StringBuilder(3_600_000);
+        subSb.Append("""
+            base: &base
+              type: ss
+              server: 1.2.3.4
+              port: 443
+              cipher: aes-256-gcm
+              password: pw
+            proxies:
+              - name: N1
+                <<: *base
+            rules:
+            """);
+        subSb.Append('\n');
+        for (var i = 0; i < 105_000; i++)
+            subSb.Append("  - DOMAIN,s").Append(i).Append(".example.com,DIRECT\n");
+
+        var parsed = ClashYamlParser.Parse(subSb.ToString());
+        Assert.True(parsed.IsClash);
+        Assert.Single(parsed.Nodes);
+        Assert.Equal("N1", parsed.Nodes[0].Name);
+        Assert.Equal("1.2.3.4", parsed.Nodes[0].Server);
+        Assert.Equal(105_000, parsed.Rules.Count);
+    }
+
+    [Fact]
+    public async Task FetchSubscriptionAsync_RecoversFromHttp403ViaUserAgentAndRouteFallback()
+    {
+        const string clashYaml = """
+            proxies:
+              - name: HK-Recovered
+                type: ss
+                server: 1.2.3.4
+                port: 443
+                cipher: aes-256-gcm
+                password: secret
+            """;
+
+        static async Task ServeLoopAsync(TcpListener listener, Func<int, string, (int Status, string Body)> responder, CancellationToken ct)
+        {
+            var reqCount = 0;
+            while (!ct.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(ct); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    {
+                        try
+                        {
+                            var stream = client.GetStream();
+                            var buf = new byte[4096];
+                            var sb = new StringBuilder();
+                            while (true)
+                            {
+                                var n = await stream.ReadAsync(buf, ct);
+                                if (n <= 0) break;
+                                sb.Append(Encoding.ASCII.GetString(buf, 0, n));
+                                if (sb.ToString().Contains("\r\n\r\n", StringComparison.Ordinal)) break;
+                            }
+
+                            var idx = Interlocked.Increment(ref reqCount);
+                            var (status, body) = responder(idx, sb.ToString());
+                            var bodyBytes = Encoding.UTF8.GetBytes(body);
+                            var statusText = status == 200 ? "OK" : "Forbidden";
+                            var header = $"HTTP/1.1 {status} {statusText}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                            var headerBytes = Encoding.ASCII.GetBytes(header);
+                            await stream.WriteAsync(headerBytes, ct);
+                            await stream.WriteAsync(bodyBytes, ct);
+                            await stream.FlushAsync(ct);
+                            client.Client.Shutdown(SocketShutdown.Send);
+                            while (await stream.ReadAsync(buf, ct) > 0) { }
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        }
+
+        // Case 1: Origin returns HTTP 403 for first two User-Agents, then 200 OK on a later User-Agent.
+        using var uaCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var uaListener = new TcpListener(IPAddress.Loopback, 0);
+        uaListener.Start();
+        try
+        {
+            var port = ((IPEndPoint)uaListener.LocalEndpoint).Port;
+            var serverTask = ServeLoopAsync(uaListener, (n, _) => n <= 2 ? (403, "blocked") : (200, clashYaml), uaCts.Token);
+            var res = await SubscriptionService.FetchSubscriptionAsync($"http://127.0.0.1:{port}/sub", proxyPort: 0, uaCts.Token);
+            Assert.Equal("clash", res.Parsed.Format);
+            Assert.Single(res.Parsed.Nodes);
+            Assert.Equal("HK-Recovered", res.Parsed.Nodes[0].Name);
+            uaCts.Cancel();
+            uaListener.Stop();
+            await serverTask;
+        }
+        finally { uaListener.Stop(); }
+
+        // Case 2: Direct route returns HTTP 403 for every User-Agent, while fallbackProxyPort returns 200 OK Clash YAML.
+        using var routeCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var direct403Listener = new TcpListener(IPAddress.Loopback, 0);
+        var fallbackProxyListener = new TcpListener(IPAddress.Loopback, 0);
+        direct403Listener.Start();
+        fallbackProxyListener.Start();
+        try
+        {
+            var originPort = ((IPEndPoint)direct403Listener.LocalEndpoint).Port;
+            var proxyPort = ((IPEndPoint)fallbackProxyListener.LocalEndpoint).Port;
+            var directTask = ServeLoopAsync(direct403Listener, (_, _) => (403, "cf-waf-block"), routeCts.Token);
+            var proxyTask = ServeLoopAsync(fallbackProxyListener, (_, _) => (200, clashYaml), routeCts.Token);
+
+            var res = await SubscriptionService.FetchSubscriptionAsync(
+                $"http://127.0.0.1:{originPort}/sub",
+                proxyPort: 0,
+                routeCts.Token,
+                fallbackProxyPort: proxyPort);
+            Assert.Equal("clash", res.Parsed.Format);
+            Assert.Single(res.Parsed.Nodes);
+            Assert.Equal("HK-Recovered", res.Parsed.Nodes[0].Name);
+
+            routeCts.Cancel();
+            direct403Listener.Stop();
+            fallbackProxyListener.Stop();
+            await Task.WhenAll(directTask, proxyTask);
+        }
+        finally
+        {
+            direct403Listener.Stop();
+            fallbackProxyListener.Stop();
+        }
     }
 }

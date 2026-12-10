@@ -2,302 +2,254 @@ using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Text;
-using System.Text.RegularExpressions;
+using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
+using SC = System.StringComparer;
 
 namespace Dart.Core.Parsers;
 
-public sealed class ParsedSubscriptionResult
-{
-    public string Format { get; init; } = "unknown";
-    public List<ProxyNode> Nodes { get; init; } = [];
-    public List<PolicyGroup> PolicyGroups { get; init; } = [];
-    public List<string> ClashRules { get; init; } = [];
-    public Dictionary<string, RuleProviderDef> ClashRuleProviders { get; init; } = new(StringComparer.Ordinal);
-    public Dictionary<string, Dictionary<string, System.Text.Json.JsonElement>> ClashProxyProviders { get; init; } = new(StringComparer.Ordinal);
-    public Dictionary<string, List<string>> ClashHosts { get; init; } = new(StringComparer.Ordinal);
-    public ProfileDnsConfig? ClashDns { get; init; }
-}
+public sealed class ParsedSubscriptionResult {
+    public string Format { get; init; } = "unknown"; public List<ProxyNode> Nodes { get; init; } = [];
+    public List<PolicyGroup> PolicyGroups { get; init; } = []; public List<string> ClashRules { get; init; } = [];
+    public Dictionary<string, RuleProviderDef> ClashRuleProviders { get; init; } = new(SC.Ordinal);
+    public Dictionary<string, Dictionary<string, JsonElement>> ClashProxyProviders { get; init; } = new(SC.Ordinal);
+    public Dictionary<string, List<string>> ClashHosts { get; init; } = new(SC.Ordinal);
+    public ProfileDnsConfig? ClashDns { get; init; } }
 
-public sealed class FetchedSubscriptionResult
-{
-    public string Raw { get; init; } = "";
-    public ParsedSubscriptionResult Parsed { get; init; } = new();
-    public SubscriptionUserInfo? UserInfo { get; init; }
-}
+public sealed class FetchedSubscriptionResult { public string Raw { get; init; } = "";
+    public ParsedSubscriptionResult Parsed { get; init; } = new(); public SubscriptionUserInfo? UserInfo { get; init; } }
 
-public static partial class SubscriptionService
-{
+public static class SubscriptionService {
     public const int MaxSubscriptionBytes = 32 * 1024 * 1024;
+    private const StringComparison Ord = StringComparison.Ordinal;
+    private static readonly HttpClient DirectClient = new(CreateHttpHandler(0)) {
+        Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = MaxSubscriptionBytes };
+    // External subscription panels require Clash Meta/Verge UAs for VLESS Reality/Hy2/TUIC/AnyTLS; browser UA is fallback.
+    private static readonly string[] SubscriptionUserAgents = [
+        "clash-verge/v2.2.3", "mihomo/1.19.10", "ClashMetaForAndroid/2.11.5.Meta", "clash.meta",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" ];
 
-    private static readonly HttpClient DirectClient = new(CreateHttpHandler(proxyPort: 0))
-    {
-        Timeout = TimeSpan.FromSeconds(25),
-        MaxResponseContentBufferSize = MaxSubscriptionBytes
-    };
-
-    private static readonly string[] SubscriptionUserAgents =
-        ["mihomo/1.18.10", "clash-verge/v2.0.2", "ClashforWindows/0.20.39", "clash.meta", "Clash/2023.08.17"];
-
-    [GeneratedRegex(@"^\s*(?:proxies|proxy-providers)\s*:", RegexOptions.Multiline)]
-    private static partial Regex FastClashRegex();
-
-    private static SocketsHttpHandler CreateHttpHandler(int proxyPort)
-    {
-        var handler = new SocketsHttpHandler
-        {
-            AutomaticDecompression = DecompressionMethods.All,
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 5,
-            ConnectTimeout = TimeSpan.FromSeconds(15),
-            UseProxy = proxyPort > 0
-        };
-        if (proxyPort > 0) handler.Proxy = new WebProxy($"http://127.0.0.1:{proxyPort}");
-        else handler.PooledConnectionLifetime = TimeSpan.FromMinutes(2);
-        return handler;
-    }
-
+    private static SocketsHttpHandler CreateHttpHandler(int proxyPort) => new() {
+        AutomaticDecompression = DecompressionMethods.All, AllowAutoRedirect = true, MaxAutomaticRedirections = 5,
+        ConnectTimeout = TimeSpan.FromSeconds(15), UseProxy = proxyPort > 0,
+        Proxy = proxyPort > 0 ? new WebProxy($"http://127.0.0.1:{proxyPort}") : null,
+        PooledConnectionLifetime = proxyPort > 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMinutes(2) };
     private static Uri ParseHttpUri(string url, string label) =>
-        Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-            ? uri
-            : throw new ArgumentException($"{label} must begin with http:// or https://.");
-
-    public static void DeduplicateNodeNames(IList<ProxyNode> nodes)
-    {
-        var used = new HashSet<string>(nodes.Count, StringComparer.Ordinal);
-        var nextSuffix = new Dictionary<string, int>(nodes.Count, StringComparer.Ordinal);
-        for (var i = 0; i < nodes.Count; i++)
-        {
-            var baseName = string.IsNullOrWhiteSpace(nodes[i].Name)
-                ? $"{(string.IsNullOrWhiteSpace(nodes[i].Type) ? "node" : nodes[i].Type)} {i + 1}"
-                : nodes[i].Name.Trim();
-            nodes[i].Name = CoreConfigBuilder.AllocateUniqueNodeName(baseName, used, nextSuffix);
+        Uri.TryCreate(url.Trim(), UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps)
+            ? u : throw new ArgumentException($"{label} must begin with http:// or https://.");
+    private static bool HasFastClashKey(string text) {
+        foreach (var raw in text.AsSpan().EnumerateLines()) {
+            var l = raw.TrimStart();
+            if ((l.StartsWith("proxies", Ord) ? l[7..] : l.StartsWith("proxy-providers", Ord) ? l[15..] : [])
+                .TrimStart() is [':', ..]) return true;
         }
+        return false;
     }
 
-    public static async Task<ParsedSubscriptionResult> ParseContentAsync(string rawText, CancellationToken ct = default)
-    {
-        var text = rawText ?? "";
-        return text.Length >= 65_536 || Encoding.UTF8.GetByteCount(text) >= 128 * 1024
-            ? await Task.Run(() => ParseContent(text), ct).ConfigureAwait(false)
-            : ParseContent(text);
+    public static void DeduplicateNodeNames(IList<ProxyNode> nodes) {
+        HashSet<string> used = new(nodes.Count, SC.Ordinal); Dictionary<string, int> next = new(nodes.Count, SC.Ordinal);
+        for (var i = 0; i < nodes.Count; i++) {
+            var n = string.IsNullOrWhiteSpace(nodes[i].Name)
+                ? $"{(string.IsNullOrWhiteSpace(nodes[i].Type) ? "node" : nodes[i].Type)} {i + 1}" : nodes[i].Name.Trim();
+            nodes[i].Name = CoreConfigBuilder.AllocateUniqueNodeName(n, used, next);
+        }
+    }
+    public static async Task<ParsedSubscriptionResult> ParseContentAsync(string rawText, CancellationToken ct = default) =>
+        (rawText ?? "") is var t && (t.Length >= 65_536 || Encoding.UTF8.GetByteCount(t) >= 128 * 1024)
+            ? await Task.Run(() => ParseContent(t), ct).ConfigureAwait(false) : ParseContent(t);
+
+    public static ParsedSubscriptionResult ParseContent(string rawText) {
+        if (string.IsNullOrWhiteSpace(rawText)) return new() { Format = "empty" };
+        rawText = rawText.TrimStart('\uFEFF'); var hasDec = TryMaybeBase64Decode(rawText, out var dec);
+        string[] cands = hasDec ? [rawText, dec] : [rawText]; var fast = new bool[cands.Length];
+        static ParsedSubscriptionResult ToClash(ParsedClashDocument c) => new() {
+            Format = "clash", Nodes = c.Nodes, PolicyGroups = c.PolicyGroups, ClashRules = c.Rules, ClashHosts = c.Hosts,
+            ClashRuleProviders = c.RuleProviders, ClashProxyProviders = c.ProxyProviders, ClashDns = c.Dns };
+        for (var i = 0; i < cands.Length; i++)
+            if (HasFastClashKey(cands[i]) && (fast[i] = true) && ClashYamlParser.Parse(cands[i]) is { IsClash: true } cl &&
+                (cl.Nodes.Count > 0 || cl.ProxyProviders.Count > 0)) return ToClash(cl);
+        var links = ShareLinkParser.ParseSubscriptionLinks(hasDec ? dec : rawText, alreadyDecoded: hasDec);
+        if (links.Count > 0) { DeduplicateNodeNames(links); return new() { Format = "links", Nodes = links }; }
+        for (var i = 0; i < cands.Length; i++)
+            if (!fast[i] && ClashYamlParser.Parse(cands[i]) is var c && (c.Nodes.Count > 0 || c.ProxyProviders.Count > 0))
+                return ToClash(c);
+        return new() { Format = "unknown" };
     }
 
-    public static ParsedSubscriptionResult ParseContent(string rawText)
-    {
-        if (string.IsNullOrWhiteSpace(rawText)) return new ParsedSubscriptionResult { Format = "empty" };
-
-        var hasDecoded = TryMaybeBase64Decode(rawText, out var decoded);
-        string[] candidates = hasDecoded ? [rawText, decoded] : [rawText];
-        var parsedFast = new bool[candidates.Length];
-
-        for (var i = 0; i < candidates.Length; i++)
-        {
-            if (!FastClashRegex().IsMatch(candidates[i])) continue;
-            parsedFast[i] = true;
-            var clash = ClashYamlParser.Parse(candidates[i]);
-            if (clash.IsClash && (clash.Nodes.Count > 0 || clash.ProxyProviders.Count > 0)) return ToClashResult(clash);
-        }
-
-        // Reuse already-decoded base64 payload directly to avoid decoding multi-MB base64 twice.
-        var linkNodes = ShareLinkParser.ParseSubscriptionLinks(hasDecoded ? decoded : rawText, alreadyDecoded: hasDecoded);
-        if (linkNodes.Count > 0)
-        {
-            DeduplicateNodeNames(linkNodes);
-            return new ParsedSubscriptionResult { Format = "links", Nodes = linkNodes };
-        }
-
-        for (var i = 0; i < candidates.Length; i++)
-        {
-            if (parsedFast[i]) continue;
-            var clash = ClashYamlParser.Parse(candidates[i]);
-            if (clash.Nodes.Count > 0 || clash.ProxyProviders.Count > 0) return ToClashResult(clash);
-        }
-        return new ParsedSubscriptionResult { Format = "unknown" };
-    }
-
-    private static ParsedSubscriptionResult ToClashResult(ParsedClashDocument clash) => new()
-    {
-        Format = "clash",
-        Nodes = clash.Nodes,
-        PolicyGroups = clash.PolicyGroups,
-        ClashRules = clash.Rules,
-        ClashRuleProviders = clash.RuleProviders,
-        ClashProxyProviders = clash.ProxyProviders,
-        ClashHosts = clash.Hosts,
-        ClashDns = clash.Dns
-    };
-
-    public static async Task<FetchedSubscriptionResult> FetchSubscriptionAsync(string url, int proxyPort, CancellationToken ct = default)
-    {
+    public static async Task<FetchedSubscriptionResult> FetchSubscriptionAsync(
+        string url, int proxyPort, CancellationToken ct = default, int fallbackProxyPort = 0) {
         var uri = ParseHttpUri(url, "Subscription URL");
-        FetchedSubscriptionResult? usableLinksFallback = null;
-        Exception? lastError = null;
-        var effectiveProxyPort = proxyPort;
-
-        using var overallCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        overallCts.CancelAfter(TimeSpan.FromSeconds(45));
-
-        foreach (var ua in SubscriptionUserAgents)
-        {
-            if (overallCts.IsCancellationRequested)
-            {
-                if (ct.IsCancellationRequested) throw new OperationCanceledException(ct);
-                lastError ??= new TimeoutException("Timed out fetching subscription.");
-                break;
-            }
-            try
-            {
-                var (body, userInfo, statusCode, usedDirectFallback) = await FetchUrlWithProxyFallbackAsync(uri, ua, effectiveProxyPort, overallCts.Token).ConfigureAwait(false);
-                if (usedDirectFallback) effectiveProxyPort = 0;
-
-                if (statusCode is 400 or 401 or 403 or 406)
-                {
-                    lastError = new HttpRequestException($"Subscription server returned HTTP {statusCode}.");
-                    continue;
-                }
-                if (statusCode is < 200 or >= 300) throw new HttpRequestException($"Subscription server returned HTTP {statusCode}.");
-
-                var parsed = await ParseContentAsync(body, ct).ConfigureAwait(false);
-                var current = new FetchedSubscriptionResult { Raw = body, Parsed = parsed, UserInfo = userInfo };
-                if (parsed.Format == "clash" && (parsed.Nodes.Count > 0 || parsed.ClashProxyProviders.Count > 0)) return current;
-                if (parsed.Format == "links" && parsed.Nodes.Count > 0) usableLinksFallback ??= current;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (OperationCanceledException) { lastError = new TimeoutException("Timed out fetching subscription."); break; }
-            catch (Exception ex) { lastError = ex; break; }
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct); cts.CancelAfter(TimeSpan.FromSeconds(45));
+        int? altPort = proxyPort > 0 ? 0 : (fallbackProxyPort > 0 ? fallbackProxyPort : null);
+        var (clash, links, err, tryAlt) = await TryFetchOnRouteAsync(uri, proxyPort, cts.Token, ct).ConfigureAwait(false);
+        if (clash != null) return clash;
+        if (links == null && tryAlt && altPort.HasValue && !cts.IsCancellationRequested) {
+            var (ac, al, ae, _) = await TryFetchOnRouteAsync(uri, altPort.Value, cts.Token, ct).ConfigureAwait(false);
+            if (ac != null) return ac; links ??= al; err = ae ?? err;
         }
-
-        return usableLinksFallback ?? throw (lastError ?? new InvalidDataException("Subscription response did not contain any valid Clash config or proxy links."));
+        return links ?? throw (err ?? new InvalidDataException(
+            "Subscription response did not contain any valid Clash config or proxy links."));
+    }
+    private static async Task<(FetchedSubscriptionResult? Clash, FetchedSubscriptionResult? Links, Exception? Error, bool TryAlt)>
+        TryFetchOnRouteAsync(Uri uri, int routePort, CancellationToken overallCt, CancellationToken userCt) {
+        FetchedSubscriptionResult? linksFb = null; Exception? lastErr = null; bool tryAlt = false; int linksHits = 0;
+        foreach (var ua in SubscriptionUserAgents) {
+            if (linksFb != null && ua.StartsWith("Mozilla/5.0", Ord)) break;
+            if (overallCt.IsCancellationRequested) {
+                userCt.ThrowIfCancellationRequested(); lastErr ??= new TimeoutException("Timed out fetching subscription."); break;
+            }
+            try {
+                var (body, ui, status) = await ExecuteGetAsync(uri, ua, routePort, overallCt).ConfigureAwait(false);
+                if (status is < 200 or >= 300) {
+                    lastErr = new HttpRequestException($"Subscription server returned HTTP {status}.");
+                    if (status is 400 or 401 or 403 or 406) { tryAlt = true; continue; }
+                    if (status is >= 500 or 407) tryAlt = true; break;
+                }
+                var parsed = await ParseContentAsync(body, userCt).ConfigureAwait(false);
+                var cur = new FetchedSubscriptionResult { Raw = body, Parsed = parsed, UserInfo = ui };
+                if (parsed.Format == "clash" && (parsed.Nodes.Count > 0 || parsed.ClashProxyProviders.Count > 0))
+                    return (cur, linksFb, null, false);
+                if (parsed.Format == "links" && parsed.Nodes.Count > 0) { linksFb ??= cur; if (++linksHits >= 2) break; }
+                else tryAlt = true;
+            } catch (OperationCanceledException) when (userCt.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException)
+                { lastErr = new TimeoutException("Timed out fetching subscription."); tryAlt = true; break; }
+            catch (Exception ex) { lastErr = ex; tryAlt = true; break; }
+        }
+        return (null, linksFb, lastErr, tryAlt);
     }
 
-    public static async Task<List<string>> FetchRemoteRuleSetAsync(string url, string target, int proxyPort, CancellationToken ct = default)
-    {
-        var uri = ParseHttpUri(url, "Remote rule URL");
-        var (body, _, status, _) = await FetchUrlWithProxyFallbackAsync(uri, "clash-verge/v2.0.2", proxyPort, ct).ConfigureAwait(false);
-        if (status is < 200 or >= 300) throw new HttpRequestException($"Rule-set server returned HTTP {status}.");
-
-        var rules = LocalRulesEngine.RuleListToClashRules(body, target);
-        return rules.Count > 0 ? rules : throw new InvalidDataException("Remote rule-set response did not contain any valid rules.");
+    public static async Task<List<string>> FetchRemoteRuleSetAsync(
+        string url, string target, int proxyPort, CancellationToken ct = default) {
+        var uri = ParseHttpUri(url, "Remote rule URL"); const string ua = "clash-verge/v2.0.2";
+        (string Body, SubscriptionUserInfo? UserInfo, int StatusCode) resp = default; var ok = false;
+        if (proxyPort > 0) try {
+            var p = await ExecuteGetAsync(uri, ua, proxyPort, ct).ConfigureAwait(false);
+            if (p.StatusCode is not (>= 500 or 407)) { resp = p; ok = true; }
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { }
+        if (!ok) resp = await ExecuteGetAsync(uri, ua, 0, ct).ConfigureAwait(false);
+        if (resp.StatusCode is < 200 or >= 300) throw new HttpRequestException($"Rule-set server returned HTTP {resp.StatusCode}.");
+        return LocalRulesEngine.RuleListToClashRules(resp.Body ?? "", target) is { Count: > 0 } rules
+            ? rules : throw new InvalidDataException("Remote rule-set response did not contain any valid rules.");
     }
 
-    public static SubscriptionUserInfo? ParseSubscriptionUserInfo(string? headerValue)
-    {
+    public static SubscriptionUserInfo? ParseSubscriptionUserInfo(string? headerValue) {
         if (string.IsNullOrWhiteSpace(headerValue)) return null;
         long? upload = null, download = null, total = null, expire = null;
-
-        foreach (var part in headerValue.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var eq = part.IndexOf('=');
-            if (eq <= 0) continue;
-            if (!double.TryParse(part[(eq + 1)..].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var num) || !double.IsFinite(num) || num < 0)
-                continue;
-            var floored = Math.Floor(num);
-            var val = floored >= 9223372036854775808.0 ? long.MaxValue : (long)floored;
-            switch (part[..eq].Trim().ToLowerInvariant())
-            {
-                case "upload": upload = val; break;
-                case "download": download = val; break;
-                case "total": total = val; break;
-                case "expire": expire = val; break;
-            }
+        foreach (var part in headerValue.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) {
+            if (part.IndexOf('=') is not (> 0 and var eq) || !double.TryParse(
+                    part[(eq + 1)..].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var num) ||
+                !double.IsFinite(num) || num < 0) continue;
+            var val = Math.Floor(num) is var fl && fl >= 9223372036854775808.0 ? long.MaxValue : (long)fl;
+            switch (part[..eq].Trim().ToLowerInvariant()) {
+                case "upload": upload = val; break; case "download": download = val; break;
+                case "total": total = val; break; case "expire": expire = val; break; }
         }
         return upload == null && download == null && total == null && expire == null
-            ? null
-            : new SubscriptionUserInfo { Upload = upload, Download = download, Total = total, Expire = expire };
+            ? null : new() { Upload = upload, Download = download, Total = total, Expire = expire };
     }
-
-    private static async Task<(string Body, SubscriptionUserInfo? UserInfo, int StatusCode, bool UsedDirectFallback)> FetchUrlWithProxyFallbackAsync(
-        Uri uri, string userAgent, int proxyPort, CancellationToken ct)
-    {
-        if (proxyPort > 0)
-        {
-            try
-            {
-                var proxied = await ExecuteGetAsync(uri, userAgent, proxyPort, ct).ConfigureAwait(false);
-                // Proxy node failure often surfaces as HTTP 502/503/504/407; retry direct before failing.
-                if (proxied.StatusCode is not (502 or 503 or 504 or 407))
-                    return (proxied.Body, proxied.UserInfo, proxied.StatusCode, false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { }
-
-            var directAfterProxy = await ExecuteGetAsync(uri, userAgent, 0, ct).ConfigureAwait(false);
-            return (directAfterProxy.Body, directAfterProxy.UserInfo, directAfterProxy.StatusCode, true);
-        }
-        var direct = await ExecuteGetAsync(uri, userAgent, 0, ct).ConfigureAwait(false);
-        return (direct.Body, direct.UserInfo, direct.StatusCode, false);
-    }
-
     internal static Task<(string Body, SubscriptionUserInfo? UserInfo, int StatusCode)> ExecuteGetForTestAsync(
         Uri uri, string userAgent, int proxyPort, int bodyReadTimeoutMs, CancellationToken ct) =>
         ExecuteGetAsync(uri, userAgent, proxyPort, ct, bodyReadTimeoutMs);
-
     private static async Task<(string Body, SubscriptionUserInfo? UserInfo, int StatusCode)> ExecuteGetAsync(
-        Uri uri, string userAgent, int proxyPort, CancellationToken ct, int? bodyReadTimeoutMs = null)
-    {
-        using var ownedClient = proxyPort > 0
-            ? new HttpClient(CreateHttpHandler(proxyPort), disposeHandler: true)
-            {
-                Timeout = TimeSpan.FromSeconds(25),
-                MaxResponseContentBufferSize = MaxSubscriptionBytes
-            }
-            : null;
-        var client = ownedClient ?? DirectClient;
-        var readTimeout = TimeSpan.FromMilliseconds(bodyReadTimeoutMs ?? 15_000);
-        var totalTimeout = TimeSpan.FromMilliseconds(bodyReadTimeoutMs.HasValue ? Math.Max(bodyReadTimeoutMs.Value * 2, 1000) : 25_000);
-
+        Uri uri, string userAgent, int proxyPort, CancellationToken ct, int? bodyReadTimeoutMs = null) {
+        using var owned = proxyPort > 0 ? new HttpClient(CreateHttpHandler(proxyPort), true)
+            { Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = MaxSubscriptionBytes } : null;
+        var readTo = TimeSpan.FromMilliseconds(bodyReadTimeoutMs ?? 15_000);
+        var totalTo = TimeSpan.FromMilliseconds(bodyReadTimeoutMs.HasValue ? Math.Max(bodyReadTimeoutMs.Value * 2, 1000) : 25_000);
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-        req.Headers.TryAddWithoutValidation("User-Agent", userAgent);
-        req.Headers.TryAddWithoutValidation("Accept", "*/*");
-
-        using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        totalCts.CancelAfter(totalTimeout);
-
-        try
-        {
-            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, totalCts.Token).ConfigureAwait(false);
-            SubscriptionUserInfo? userInfo = resp.Headers.TryGetValues("subscription-userinfo", out var values)
-                ? ParseSubscriptionUserInfo(values.FirstOrDefault())
-                : null;
-
+        req.Headers.TryAddWithoutValidation("User-Agent", userAgent); req.Headers.TryAddWithoutValidation("Accept", "*/*");
+        using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct); totalCts.CancelAfter(totalTo);
+        try {
+            using var resp = await (owned ?? DirectClient)
+                .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, totalCts.Token).ConfigureAwait(false);
+            var ui = resp.Headers.TryGetValues("subscription-userinfo", out var v)
+                ? ParseSubscriptionUserInfo(v.FirstOrDefault()) : null;
             await using var stream = await resp.Content.ReadAsStreamAsync(totalCts.Token).ConfigureAwait(false);
-            using var ms = new MemoryStream();
-            var buffer = ArrayPool<byte>.Shared.Rent(32768);
-            try
-            {
-                while (true)
-                {
-                    using var chunkCts = CancellationTokenSource.CreateLinkedTokenSource(totalCts.Token);
-                    chunkCts.CancelAfter(readTimeout);
-                    var read = await stream.ReadAsync(buffer.AsMemory(0, 32768), chunkCts.Token).ConfigureAwait(false);
-                    if (read <= 0) break;
+            using var ms = new MemoryStream(); using var chunkCts = CancellationTokenSource.CreateLinkedTokenSource(totalCts.Token);
+            var buf = ArrayPool<byte>.Shared.Rent(32768);
+            try {
+                for (int read; ; ms.Write(buf, 0, read)) {
+                    chunkCts.CancelAfter(readTo);
+                    if ((read = await stream.ReadAsync(buf.AsMemory(0, 32768), chunkCts.Token).ConfigureAwait(false)) <= 0) break;
                     if (ms.Length + read > MaxSubscriptionBytes) throw new InvalidDataException("Response exceeds 32 MB limit.");
-                    ms.Write(buffer, 0, read);
                 }
-            }
-            finally { ArrayPool<byte>.Shared.Return(buffer); }
-
-            return (Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length), userInfo, (int)resp.StatusCode);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new TimeoutException($"Timed out reading response from {uri.Host}.");
-        }
+            } finally { ArrayPool<byte>.Shared.Return(buf); }
+            return (Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length), ui, (int)resp.StatusCode);
+        } catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        { throw new TimeoutException($"Timed out reading response from {uri.Host}."); }
     }
 
-    private static bool TryMaybeBase64Decode(string raw, out string decoded)
-    {
-        if (raw.IndexOfAny(['{', '}', ':', '"', '\'']) < 0 &&
-            ShareLinkParser.TryDecodeCompactBase64(raw, minLength: 12, out var candidate, strictPadding: true) &&
-            candidate.Length > 0 &&
-            candidate.Count(static c => c is >= ' ' and <= '~' or '\r' or '\n' or '\t') >= candidate.Length * 0.7)
-        {
-            decoded = candidate;
-            return true;
+    public static string NormalizeEditorLineEndings(string? raw) =>
+        string.IsNullOrEmpty(raw) ? "" : !raw.Contains('\r') ? raw : raw.Replace("\r\n", "\n").Replace('\r', '\n');
+    private static bool IsAsciiPrint(ReadOnlySpan<char> s) => s.IndexOfAnyExceptInRange('\u0020', '\u007E') < 0;
+    private static bool IsRegInd(ReadOnlySpan<char> s, int i) =>
+        i + 1 < s.Length && s[i] == '\uD83C' && s[i + 1] is >= '\uDDE6' and <= '\uDDFF';
+    private static bool IsComb(char c) =>
+        c >= 0x0300 && CharUnicodeInfo.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark;
+    private static void AdvanceVisualCluster(ReadOnlySpan<char> s, ref int i, ref int col) {
+        var c = s[i];
+        if (c <= 0x7F) {
+            col++; var keycap = false;
+            while (++i < s.Length) if (s[i] == '\u20E3') keycap = true;
+                else if (s[i] is not ('\uFE0E' or '\uFE0F') && !IsComb(s[i])) break;
+            if (keycap) col++; return;
         }
-        decoded = "";
-        return false;
+        i += IsRegInd(s, i) ? (IsRegInd(s, i + 2) ? 4 : 2)
+            : (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]) ? 2 : 1);
+        col += 2;
+        while (i < s.Length)
+            if (s[i] is '\uFE0E' or '\uFE0F' or '\u20E3' || IsComb(s[i])) i++;
+            else if (i + 1 < s.Length && ((s[i] == '\uD83C' && s[i + 1] is >= '\uDFFB' and <= '\uDFFF') ||
+                                          (s[i] == '\uDB40' && s[i + 1] is >= '\uDC20' and <= '\uDC7F'))) i += 2;
+            else if (s[i] == '\u200D' && i + 1 < s.Length)
+                { i++; i += i + 1 < s.Length && char.IsHighSurrogate(s[i]) && char.IsLowSurrogate(s[i + 1]) ? 2 : 1; }
+            else break;
+    }
+    private static (int Idx, int Prev, int Col) StepVisual(ReadOnlySpan<char> s, int maxIdx, long maxCol) {
+        int i = 0, prev = 0, col = 0;
+        while (i < maxIdx && col < maxCol) { prev = i; AdvanceVisualCluster(s, ref i, ref col); } return (i, prev, col);
+    }
+    public static int MeasureVisualCols(string? line) => CharOffsetToVisualCol(line, int.MaxValue);
+    public static string SliceVisualCols(string? line, int startCol, int maxCols) =>
+        SliceVisualCols(line, startCol, maxCols, out _, out _);
+    public static string SliceVisualCols(string? line, int startCol, int maxCols, out int startChar, out int endChar) {
+        if (string.IsNullOrEmpty(line) || maxCols <= 0 || (startCol > 0 && 2L * line.Length <= startCol))
+            { startChar = endChar = line?.Length ?? 0; return ""; }
+        var span = line.AsSpan(); var sc = Math.Max(0, startCol);
+        if (IsAsciiPrint(span)) {
+            if (sc >= span.Length) { startChar = endChar = span.Length; return ""; }
+            startChar = sc; endChar = (int)Math.Min((long)sc + maxCols, span.Length);
+            return startChar == 0 && endChar == span.Length ? line : line[startChar..endChar];
+        }
+        var (i, _, col) = StepVisual(span, span.Length, sc); if (i >= span.Length) { startChar = endChar = span.Length; return ""; }
+        startChar = i;
+        for (var endCol = (long)sc + maxCols; i < span.Length && col < endCol;) AdvanceVisualCluster(span, ref i, ref col);
+        endChar = i; var slice = span[startChar..endChar];
+        return slice.IsEmpty ? "" : slice.IndexOf('\t') >= 0 ? slice.ToString().Replace('\t', ' ')
+            : (startChar == 0 && endChar == span.Length ? line : slice.ToString());
+    }
+    public static int CharOffsetToVisualCol(string? line, int charOffset) =>
+        string.IsNullOrEmpty(line) || charOffset <= 0 ? 0 : Math.Min(charOffset, line.Length) is var lim &&
+        IsAsciiPrint(line.AsSpan()) ? lim : StepVisual(line.AsSpan(), lim, long.MaxValue).Col;
+    public static int VisualColToCharOffset(string? line, int targetCol) =>
+        string.IsNullOrEmpty(line) || targetCol <= 0 ? 0 : IsAsciiPrint(line.AsSpan())
+            ? Math.Min(targetCol, line.Length) : StepVisual(line.AsSpan(), line.Length, targetCol).Idx;
+    public static int PrevClusterStart(string? line, int charOffset) =>
+        string.IsNullOrEmpty(line) || charOffset <= 0 ? 0 : Math.Min(charOffset, line.Length) is var lim &&
+        IsAsciiPrint(line.AsSpan()) ? Math.Max(0, lim - 1) : StepVisual(line.AsSpan(), lim, long.MaxValue).Prev;
+    public static int NextClusterEnd(string? line, int charOffset) {
+        if (string.IsNullOrEmpty(line) || charOffset >= line.Length) return line?.Length ?? 0;
+        var s = line.AsSpan(); var i = Math.Max(0, charOffset);
+        if (IsAsciiPrint(s)) return Math.Min(s.Length, i + 1);
+        var col = 0; AdvanceVisualCluster(s, ref i, ref col); return i;
+    }
+    private static bool TryMaybeBase64Decode(string raw, out string decoded) {
+        if (raw.IndexOfAny(['{', '}', ':', '"', '\'']) < 0 &&
+            ShareLinkParser.TryDecodeCompactBase64(raw, 12, out var cand, true) && cand.Length > 0 &&
+            cand.Count(static c => (!char.IsControl(c) || c is '\r' or '\n' or '\t') && c != '\uFFFD') >= cand.Length * 0.85)
+        { decoded = cand; return true; }
+        decoded = ""; return false;
     }
 }

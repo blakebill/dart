@@ -1,742 +1,402 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net.Http.Headers;
-using System.Text;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Dart.Core.Models;
-using Dart.Core.Serialization;
+using Hm = System.Net.Http.HttpMethod;
+using Jc = Dart.Core.Serialization.DartJsonContext;
+using static Dart.Core.Models.AppConstants;
+using static Dart.Core.Runtime.Rt;
 
 namespace Dart.Core.Runtime;
 
-public sealed class ClashApiClient : IDisposable
-{
-    private readonly HttpClient _http;
-    private readonly HttpClient _streamHttp;
-    private readonly ConcurrentDictionary<string, (int? Delay, long ExpiresAt, string TestUrl)> _primaryDelayCache = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, (int? Delay, long ExpiresAt, string TestUrl)> _secondaryDelayCache = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, int?> _sessionDelays = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Task<int?>> _inflightDelays = new(StringComparer.Ordinal);
-    private long _delayCacheEpoch;
-
+public sealed class ClashApiClient : IDisposable {
+    private const int InitialTrafficBuf = 4096, MaxTrafficLine = 65536;
+    private readonly record struct DelayEntry(int? Delay, long ExpiresAt, string TestUrl);
     private sealed record EndpointConfig(int Port, string Secret);
 
+    private readonly HttpClient _http = CreateHttp(5, 16, 8 * 1024 * 1024), _streamHttp = CreateHttp(10);
+    private readonly ConcurrentDictionary<string, DelayEntry> _priCache = new(ScOrd), _secCache = new(ScOrd);
+    private readonly ConcurrentDictionary<string, int?> _sessionDelays = new(ScOrd);
+    private readonly ConcurrentDictionary<string, Task<int?>> _inflight = new(ScOrd);
+    private readonly Lock _sessionTotalsLock = new();
+    private long _cacheEpoch, _sessionTotalUp, _sessionTotalDown, _lastSessionSyncMs;
     private volatile EndpointConfig _endpoint = new(9090, "");
 
-    public ClashApiClient()
-    {
-        _http = new HttpClient(new SocketsHttpHandler
-        {
-            UseProxy = false,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-            MaxConnectionsPerServer = 16,
-            ConnectTimeout = TimeSpan.FromSeconds(3)
-        })
-        {
-            Timeout = Timeout.InfiniteTimeSpan,
-            MaxResponseContentBufferSize = 8 * 1024 * 1024
+    private static HttpClient CreateHttp(int poolMin, int? maxConns = null, long? maxBuf = null) {
+        var h = new SocketsHttpHandler {
+            UseProxy = false, PooledConnectionLifetime = TimeSpan.FromMinutes(poolMin), ConnectTimeout = TimeSpan.FromSeconds(3)
         };
-
-        _streamHttp = new HttpClient(new SocketsHttpHandler
-        {
-            UseProxy = false,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-            ConnectTimeout = TimeSpan.FromSeconds(3)
-        })
-        {
-            Timeout = Timeout.InfiniteTimeSpan
-        };
+        if (maxConns.HasValue) h.MaxConnectionsPerServer = maxConns.Value;
+        var c = new HttpClient(h) { Timeout = Timeout.InfiniteTimeSpan };
+        if (maxBuf.HasValue) c.MaxResponseContentBufferSize = maxBuf.Value; return c;
     }
 
-    public void Configure(int port, string secret) => _endpoint = new EndpointConfig(port, secret ?? "");
-
-    public void ClearDelayCaches()
-    {
-        Interlocked.Increment(ref _delayCacheEpoch);
-        _primaryDelayCache.Clear();
-        _secondaryDelayCache.Clear();
-        _sessionDelays.Clear();
-        _inflightDelays.Clear();
+    public void Configure(int port, string secret) => _endpoint = new(port, secret ?? "");
+    public (long TotalUp, long TotalDown) SessionTrafficTotals {
+        get { lock (_sessionTotalsLock) return (_sessionTotalUp, _sessionTotalDown); }
     }
-
+    internal long LastSessionTrafficSyncMs => Volatile.Read(ref _lastSessionSyncMs);
+    public void ResetSessionTraffic() {
+        lock (_sessionTotalsLock) (_sessionTotalUp, _sessionTotalDown) = (0, 0);
+        Volatile.Write(ref _lastSessionSyncMs, 0);
+    }
+    public (long TotalUp, long TotalDown) SyncSessionTraffic(long kernelUpTotal, long kernelDownTotal) {
+        Volatile.Write(ref _lastSessionSyncMs, NowMs());
+        lock (_sessionTotalsLock) {
+            if (kernelUpTotal > _sessionTotalUp) _sessionTotalUp = kernelUpTotal;
+            if (kernelDownTotal > _sessionTotalDown) _sessionTotalDown = kernelDownTotal;
+            return (_sessionTotalUp, _sessionTotalDown);
+        }
+    }
+    private (long TotalUp, long TotalDown) AddTrafficDelta(long upDelta, long downDelta) {
+        lock (_sessionTotalsLock) {
+            if (upDelta > 0) _sessionTotalUp += upDelta;
+            if (downDelta > 0) _sessionTotalDown += downDelta;
+            return (_sessionTotalUp, _sessionTotalDown);
+        }
+    }
+    public void ClearDelayCaches() {
+        Interlocked.Increment(ref _cacheEpoch); _priCache.Clear(); _secCache.Clear(); _sessionDelays.Clear(); _inflight.Clear();
+    }
     public int? GetCachedDelay(string nodeName) =>
-        _primaryDelayCache.TryGetValue(nodeName, out var entry) && entry.ExpiresAt > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-            ? entry.Delay
-            : null;
-
+        _priCache.TryGetValue(nodeName, out var e) && e.ExpiresAt > NowMs() ? e.Delay : null;
     public bool TryGetSessionDelay(string nodeName, out int? delay) => _sessionDelays.TryGetValue(nodeName, out delay);
-
     internal void RecordSessionDelayForTest(string nodeName, int? delay) => _sessionDelays[nodeName] = delay is > 0 ? delay : null;
+    public void Dispose() { _http.Dispose(); _streamHttp.Dispose(); }
 
-    private HttpRequestMessage CreateRequest(HttpMethod method, string relativePath)
-    {
+    private HttpRequestMessage CreateReq(Hm method, string path) {
         var ep = _endpoint;
-        // Disable path/query canonicalization so escaped backslashes (%5C) and trailing dots in node names survive verbatim.
-        var uri = new Uri($"http://127.0.0.1:{ep.Port}{relativePath}", new UriCreationOptions
-        {
-            DangerousDisablePathAndQueryCanonicalization = true
-        });
-        var req = new HttpRequestMessage(method, uri);
-        if (!string.IsNullOrEmpty(ep.Secret))
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.Secret);
+        var req = new HttpRequestMessage(method, new Uri($"http://127.0.0.1:{ep.Port}{path}",
+            new UriCreationOptions { DangerousDisablePathAndQueryCanonicalization = true }));
+        if (ep.Secret.Length > 0) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ep.Secret);
         return req;
     }
 
-    private static CancellationTokenSource CreateTimeoutCts(int timeoutMs, CancellationToken ct)
-    {
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(timeoutMs);
-        return cts;
-    }
-
-    private async Task<T?> GetJsonAsync<T>(string path, JsonTypeInfo<T> typeInfo, int timeoutMs = 6000, bool ensureSuccess = true, bool nullOnUnsupported = false, CancellationToken ct = default)
-    {
-        using var cts = CreateTimeoutCts(timeoutMs, ct);
-        using var req = CreateRequest(HttpMethod.Get, path);
-        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
-        if (nullOnUnsupported && (int)resp.StatusCode is 404 or 405 or 501) return default;
-        if (ensureSuccess) resp.EnsureSuccessStatusCode();
-        else if (!resp.IsSuccessStatusCode) return default;
-        await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
-        return await JsonSerializer.DeserializeAsync(stream, typeInfo, cts.Token).ConfigureAwait(false);
-    }
-
-    private async Task<bool> SendRawAsync(HttpMethod method, string path, string? jsonBody = null, int timeoutMs = 6000, bool ensureSuccess = true, CancellationToken ct = default)
-    {
-        using var cts = CreateTimeoutCts(timeoutMs, ct);
-        using var req = CreateRequest(method, path);
-        if (jsonBody != null) req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
-        using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
-        if (ensureSuccess) resp.EnsureSuccessStatusCode();
-        return resp.IsSuccessStatusCode;
-    }
-
-    private Task SendJsonAsync<TReq>(HttpMethod method, string path, TReq body, JsonTypeInfo<TReq> typeInfo, int timeoutMs = 6000, CancellationToken ct = default) =>
-        SendRawAsync(method, path, JsonSerializer.Serialize(body, typeInfo), timeoutMs, ensureSuccess: true, ct);
-
-    private async Task<bool> SendNoContentBoolAsync(HttpMethod method, string path, int timeoutMs = 6000, CancellationToken ct = default)
-    {
-        using var cts = CreateTimeoutCts(timeoutMs, ct);
-        using var req = CreateRequest(method, path);
-        using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
-        if ((int)resp.StatusCode is 404 or 405 or 501) return false;
-        resp.EnsureSuccessStatusCode();
-        return true;
-    }
-
-    private async Task<T> PostJsonWithErrorAsync<T>(string path, JsonTypeInfo<T> typeInfo, string label, int timeoutMs = 60_000, CancellationToken ct = default)
-    {
-        using var cts = CreateTimeoutCts(timeoutMs, ct);
-        using var req = CreateRequest(HttpMethod.Post, path);
-        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
-        var body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode)
-        {
-            var errMsg = ExtractApiErrorMessage(body);
-            throw new HttpRequestException(
-                string.IsNullOrWhiteSpace(errMsg) ? $"{label} returned HTTP {(int)resp.StatusCode}." : errMsg,
-                null,
-                resp.StatusCode);
+    private async Task<T?> SendJsonAsync<T>(Hm method, string path, JsonTypeInfo<T> ti, int ms = 6000, bool ensureOk = true,
+        bool nullOnUnsup = false, string? errLabel = null, CancellationToken ct = default) {
+        using var cts = TimeoutCts(ms, ct); using var req = CreateReq(method, path);
+        using var resp = await CA(_http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
+        if (nullOnUnsup && (int)resp.StatusCode is 404 or 405 or 501) return default;
+        if (errLabel != null) {
+            var body = await CA(resp.Content.ReadAsStringAsync(cts.Token));
+            if (!resp.IsSuccessStatusCode) throw new HttpRequestException(
+                ExtractApiErrorMessage(body) is var e && HasText(e) ? e : $"{errLabel} returned HTTP {(int)resp.StatusCode}.",
+                null, resp.StatusCode);
+            return JsonSerializer.Deserialize(body, ti) ?? throw new InvalidDataException($"{errLabel} returned an empty response.");
         }
-        return JsonSerializer.Deserialize(body, typeInfo)
-            ?? throw new InvalidDataException($"{label} returned an empty response.");
+        if (ensureOk) resp.EnsureSuccessStatusCode(); else if (!resp.IsSuccessStatusCode) return default;
+        await using var s = await CA(resp.Content.ReadAsStreamAsync(cts.Token));
+        return await CA(JsonSerializer.DeserializeAsync(s, ti, cts.Token));
     }
+    private async Task<bool> SendStatusAsync(Hm method, string path, string? json = null, int ms = 6000, bool ensureOk = true,
+        bool falseOnUnsup = false, CancellationToken ct = default) {
+        using var cts = TimeoutCts(ms, ct); using var req = CreateReq(method, path);
+        if (json != null) req.Content = new StringContent(json, Utf8, "application/json");
+        using var resp = await CA(_http.SendAsync(req, cts.Token));
+        if (falseOnUnsup && (int)resp.StatusCode is 404 or 405 or 501) return false;
+        if (ensureOk) resp.EnsureSuccessStatusCode(); return resp.IsSuccessStatusCode;
+    }
+    private Task<T?> GetAsync<T>(string path, JsonTypeInfo<T> ti, int ms = 6000, bool ok = true, bool unsup = false,
+        CancellationToken ct = default) => SendJsonAsync(Hm.Get, path, ti, ms, ok, unsup, ct: ct);
+    private static string KvJson(string k, string v) =>
+        JsonSerializer.Serialize(new Dictionary<string, string> { [k] = v }, Jc.Compact.DictionaryStringString);
 
     public Task<ClashVersionResponse?> GetVersionAsync(CancellationToken ct = default) =>
-        GetJsonAsync("/version", DartJsonContext.Default.ClashVersionResponse, ct: ct);
-
+        GetAsync("/version", Jc.Default.ClashVersionResponse, ct: ct);
     public Task<ClashConfigsResponse?> GetConfigsAsync(int timeoutMs = 6000, CancellationToken ct = default) =>
-        GetJsonAsync("/configs", DartJsonContext.Default.ClashConfigsResponse, timeoutMs, ct: ct);
-
+        GetAsync("/configs", Jc.Default.ClashConfigsResponse, timeoutMs, ct: ct);
     public Task PatchModeAsync(string mode, CancellationToken ct = default) =>
-        SendJsonAsync(HttpMethod.Patch, "/configs", new Dictionary<string, string> { ["mode"] = mode }, DartJsonContext.Compact.DictionaryStringString, ct: ct);
-
+        SendStatusAsync(Hm.Patch, "/configs", KvJson("mode", mode), ct: ct);
     public Task PatchLogLevelAsync(string logLevel, CancellationToken ct = default) =>
-        SendJsonAsync(HttpMethod.Patch, "/configs", new Dictionary<string, string> { ["log-level"] = logLevel }, DartJsonContext.Compact.DictionaryStringString, ct: ct);
-
+        SendStatusAsync(Hm.Patch, "/configs", KvJson("log-level", logLevel), ct: ct);
     public Task<bool> ReloadConfigsAsync(string yamlPayload, CancellationToken ct = default) =>
-        SendRawAsync(
-            HttpMethod.Put,
-            "/configs?force=true",
-            JsonSerializer.Serialize(new Dictionary<string, string> { ["payload"] = yamlPayload }, DartJsonContext.Compact.DictionaryStringString),
-            timeoutMs: 10_000,
-            ensureSuccess: false,
-            ct);
-
+        SendStatusAsync(Hm.Put, "/configs?force=true", KvJson("payload", yamlPayload), 10_000, false, ct: ct);
     public Task PatchTunMtuAsync(int mtu, CancellationToken ct = default) =>
-        SendRawAsync(HttpMethod.Patch, "/configs", $$"""{"tun-mtu":{{AppConstants.NormalizeTunMtu(mtu)}}}""", ct: ct);
-
+        SendStatusAsync(Hm.Patch, "/configs", $$"""{"tun-mtu":{{NormalizeTunMtu(mtu)}}}""", ct: ct);
     public Task<ClashProxyState?> GetProxyGroupAsync(string groupName, CancellationToken ct = default) =>
-        GetJsonAsync($"/proxies/{Uri.EscapeDataString(groupName)}", DartJsonContext.Default.ClashProxyState, ensureSuccess: false, ct: ct);
-
+        GetAsync($"/proxies/{Uri.EscapeDataString(groupName)}", Jc.Default.ClashProxyState, ok: false, ct: ct);
     public async Task<Dictionary<string, ClashProxyState>?> GetAllProxyStatesAsync(CancellationToken ct = default) =>
-        (await GetJsonAsync("/proxies", DartJsonContext.Default.ClashProxiesResponse, ensureSuccess: false, ct: ct).ConfigureAwait(false))?.Proxies;
-
+        (await CA(GetAsync("/proxies", Jc.Default.ClashProxiesResponse, ok: false, ct: ct)))?.Proxies;
     public Task SelectProxyAsync(string groupName, string targetName, CancellationToken ct = default) =>
-        SendJsonAsync(HttpMethod.Put, $"/proxies/{Uri.EscapeDataString(groupName)}", new Dictionary<string, string> { ["name"] = targetName }, DartJsonContext.Compact.DictionaryStringString, ct: ct);
-
-    public async Task<int?> TestNodeDelayAsync(
-        string nodeName,
-        string testUrl,
-        int timeoutMs = 8000,
-        bool force = false,
-        bool isSecondary = false,
-        CancellationToken ct = default)
-    {
-        var cache = isSecondary ? _secondaryDelayCache : _primaryDelayCache;
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (!force && cache.TryGetValue(nodeName, out var cached) && cached.ExpiresAt > now &&
-            string.Equals(cached.TestUrl, testUrl, StringComparison.Ordinal))
-            return cached.Delay;
-
-        var epoch = Volatile.Read(ref _delayCacheEpoch);
-        var inflightKey = $"{epoch}:{(isSecondary ? "2" : "1")}:{nodeName}:{testUrl}";
-        var task = _inflightDelays.GetOrAdd(inflightKey, key => ExecuteDelayProbeAsync(key, epoch, nodeName, testUrl, timeoutMs, isSecondary, CancellationToken.None));
-        return await task.WaitAsync(ct).ConfigureAwait(false);
-    }
-
-    private async Task<int?> ExecuteDelayProbeAsync(
-        string inflightKey,
-        long cacheEpoch,
-        string nodeName,
-        string testUrl,
-        int timeoutMs,
-        bool isSecondary,
-        CancellationToken ct)
-    {
-        var clamped = Math.Clamp(timeoutMs, 500, 60000);
-        int? result = null;
-        try
-        {
-            using var cts = CreateTimeoutCts(clamped + 2000, ct);
-            var path = $"/proxies/{Uri.EscapeDataString(nodeName)}/delay?url={Uri.EscapeDataString(testUrl)}&timeout={clamped}";
-            using var req = CreateRequest(HttpMethod.Get, path);
-            using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
-            if (resp.IsSuccessStatusCode)
-            {
-                var json = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
-                if (JsonSerializer.Deserialize(json, DartJsonContext.Default.ClashDelayResponse) is { Delay: > 0 } dto)
-                    result = dto.Delay;
-            }
-        }
-        catch { result = null; }
-        finally { _inflightDelays.TryRemove(inflightKey, out _); }
-
-        if (Volatile.Read(ref _delayCacheEpoch) != cacheEpoch) return result;
-
-        var cache = isSecondary ? _secondaryDelayCache : _primaryDelayCache;
-        if (cache.Count >= 2048)
-            foreach (var k in cache.Keys.Take(256)) cache.TryRemove(k, out _);
-
-        var ttl = result.HasValue ? (isSecondary ? 90_000L : 45_000L) : (isSecondary ? 12_000L : 8_000L);
-        cache[nodeName] = (result, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + ttl, testUrl);
-        if (!isSecondary) _sessionDelays[nodeName] = result;
-        return result;
-    }
-
-    public async Task<(int? Primary, int? Secondary)> TestNodeDelayDualAsync(
-        string nodeName,
-        string primaryUrl,
-        bool force = false,
-        CancellationToken ct = default)
-    {
-        var t1 = TestNodeDelayAsync(nodeName, primaryUrl, 8000, force, isSecondary: false, ct);
-        var t2 = TestNodeDelayAsync(nodeName, AppConstants.SmartSecondaryTestUrl, 8000, force, isSecondary: true, ct);
-        await Task.WhenAll(t1, t2).ConfigureAwait(false);
-        return (t1.Result, t2.Result);
-    }
-
+        SendStatusAsync(Hm.Put, $"/proxies/{Uri.EscapeDataString(groupName)}", KvJson("name", targetName), ct: ct);
     public Task<ConnectionsResponse?> GetConnectionsRawAsync(CancellationToken ct = default) =>
-        GetJsonAsync("/connections", DartJsonContext.Default.ConnectionsResponse, ensureSuccess: false, ct: ct);
-
-    public Task CloseConnectionAsync(string id, CancellationToken ct = default)
-    {
-        ValidateConnectionId(id);
-        return SendRawAsync(HttpMethod.Delete, $"/connections/{Uri.EscapeDataString(id)}", ct: ct);
+        GetAsync("/connections", Jc.Default.ConnectionsResponse, ok: false, ct: ct);
+    public Task CloseConnectionAsync(string id, CancellationToken ct = default) {
+        ValidateConnectionId(id); return SendStatusAsync(Hm.Delete, $"/connections/{Uri.EscapeDataString(id)}", ct: ct);
     }
-
-    public async Task<int> CloseConnectionsManyAsync(IReadOnlyList<string> ids, CancellationToken ct = default)
-    {
-        var distinct = ids.Where(static s => !string.IsNullOrWhiteSpace(s)).Distinct(StringComparer.Ordinal).Take(300).ToList();
-        foreach (var id in distinct) ValidateConnectionId(id);
-
-        var closed = 0;
-        var errors = new List<Exception>();
-        for (var offset = 0; offset < distinct.Count; offset += 8)
-        {
-            var tasks = distinct.Skip(offset).Take(8).Select(async id =>
-            {
-                try { await CloseConnectionAsync(id, ct).ConfigureAwait(false); Interlocked.Increment(ref closed); }
-                catch (Exception ex) { lock (errors) errors.Add(ex); }
-            });
-            await Task.WhenAll(tasks).ConfigureAwait(false);
-        }
-
+    public Task CloseAllConnectionsAsync(CancellationToken ct = default) => SendStatusAsync(Hm.Delete, "/connections", ct: ct);
+    public Task<bool> FlushDnsCacheAsync(CancellationToken ct = default) =>
+        SendStatusAsync(Hm.Post, "/cache/dns/flush", falseOnUnsup: true, ct: ct);
+    public Task<bool> FlushFakeIpCacheAsync(CancellationToken ct = default) =>
+        SendStatusAsync(Hm.Post, "/cache/fakeip/flush", falseOnUnsup: true, ct: ct);
+    public Task<bool> ClearDnsRecordsAsync(CancellationToken ct = default) =>
+        SendStatusAsync(Hm.Delete, "/fletch/dns/records", ms: 5000, falseOnUnsup: true, ct: ct);
+    public Task<FletchInfoResponse?> GetFletchInfoAsync(CancellationToken ct = default) =>
+        GetAsync("/fletch/info", Jc.Default.FletchInfoResponse, 4000, false, ct: ct);
+    public Task<DialFeedbackResponse?> GetDialFeedbackAsync(long sinceSeq, CancellationToken ct = default) =>
+        GetAsync($"/fletch/dial-feedback?since={sinceSeq}&signals=1", Jc.Default.DialFeedbackResponse, unsup: true, ct: ct);
+    public async Task<List<ClashRuleItem>> GetLiveRulesAsync(CancellationToken ct = default) =>
+        (await CA(GetAsync("/rules", Jc.Default.ClashRulesResponse, 8000, false, ct: ct)))?.Rules ?? [];
+    public async Task<FletchGeodataInspectResult> ReloadFletchGeoDataAsync(CancellationToken ct = default) =>
+        (await CA(SendJsonAsync(Hm.Post, "/fletch/geodata/reload", Jc.Default.FletchGeodataInspectResult, 60_000,
+            errLabel: "Fletch GeoData reload API", ct: ct)))!;
+    public async Task<DnsRecordsSnapshot> GetDnsRecordsAsync(CancellationToken ct = default) {
+        var snap = await CA(GetAsync("/fletch/dns/records", Jc.Default.DnsRecordsSnapshot, 5000, unsup: true, ct: ct));
+        if (snap != null) snap.Supported = true; return snap ?? new() { Supported = false };
+    }
+    public async Task<int?> TestNodeDelayAsync(string nodeName, string testUrl, int timeoutMs = 8000, bool force = false,
+        bool isSecondary = false, CancellationToken ct = default) {
+        var cache = isSecondary ? _secCache : _priCache;
+        if (!force && cache.TryGetValue(nodeName, out var c) && c.ExpiresAt > NowMs() && Eq(c.TestUrl, testUrl)) return c.Delay;
+        var epoch = Volatile.Read(ref _cacheEpoch); var key = $"{epoch}:{(isSecondary ? "2" : "1")}:{nodeName}:{testUrl}";
+        var task = _inflight.GetOrAdd(key, k => ProbeDelayAsync(k, epoch, nodeName, testUrl, timeoutMs, isSecondary));
+        return await CA(task.WaitAsync(ct));
+    }
+    private async Task<int?> ProbeDelayAsync(
+        string key, long epoch, string nodeName, string testUrl, int timeoutMs, bool isSecondary) {
+        var clamped = Math.Clamp(timeoutMs, 500, 60_000); int? res = null;
+        try {
+            var path = $"/proxies/{Uri.EscapeDataString(nodeName)}/delay?url={Uri.EscapeDataString(testUrl)}&timeout={clamped}";
+            if (await CA(GetAsync(path, Jc.Default.ClashDelayResponse, clamped + 2000, false)) is { Delay: > 0 } dto) res = dto.Delay;
+        } catch { res = null; } finally { _inflight.TryRemove(key, out _); }
+        if (Volatile.Read(ref _cacheEpoch) != epoch) return res;
+        var cache = isSecondary ? _secCache : _priCache;
+        if (cache.Count >= 2048) { var ev = 0; foreach (var k in cache.Keys) { cache.TryRemove(k, out _); if (++ev >= 256) break; } }
+        var ttl = res.HasValue ? (isSecondary ? 90_000L : 45_000L) : (isSecondary ? 12_000L : 8_000L);
+        cache[nodeName] = new(res, NowMs() + ttl, testUrl);
+        if (!isSecondary) _sessionDelays[nodeName] = res; return res;
+    }
+    public async Task<(int? Primary, int? Secondary)> TestNodeDelayDualAsync(
+        string nodeName, string primaryUrl, bool force = false, CancellationToken ct = default) {
+        var (t1, t2) = (TestNodeDelayAsync(nodeName, primaryUrl, 8000, force, false, ct),
+            TestNodeDelayAsync(nodeName, SmartSecondaryTestUrl, 8000, force, true, ct));
+        await CA(Task.WhenAll(t1, t2)); return (t1.Result, t2.Result);
+    }
+    public async Task<int> CloseConnectionsManyAsync(IReadOnlyList<string> ids, CancellationToken ct = default) {
+        HashSet<string> seen = new(ScOrd); List<string> distinct = new(Math.Min(ids.Count, 300));
+        for (var i = 0; i < ids.Count && distinct.Count < 300; i++)
+            if (HasText(ids[i]) && seen.Add(ids[i])) { ValidateConnectionId(ids[i]); distinct.Add(ids[i]); }
+        var closed = 0; List<Exception> errors = [];
+        var po = new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = CancellationToken.None };
+        await CA(Parallel.ForEachAsync(distinct, po, async (id, _) => {
+            try { await CA(CloseConnectionAsync(id, ct)); Interlocked.Increment(ref closed); }
+            catch (Exception ex) { lock (errors) errors.Add(ex); }
+        }));
         if (errors.Count > 0)
             throw new InvalidOperationException($"Failed to close {errors.Count} connection(s): {errors[0].Message}");
         return closed;
     }
-
-    public Task CloseAllConnectionsAsync(CancellationToken ct = default) =>
-        SendRawAsync(HttpMethod.Delete, "/connections", ct: ct);
-
-    public Task<bool> FlushDnsCacheAsync(CancellationToken ct = default) =>
-        SendNoContentBoolAsync(HttpMethod.Post, "/cache/dns/flush", ct: ct);
-
-    public Task<bool> FlushFakeIpCacheAsync(CancellationToken ct = default) =>
-        SendNoContentBoolAsync(HttpMethod.Post, "/cache/fakeip/flush", ct: ct);
-
-    public async Task<DnsRecordsSnapshot> GetDnsRecordsAsync(CancellationToken ct = default)
-    {
-        var snap = await GetJsonAsync("/fletch/dns/records", DartJsonContext.Default.DnsRecordsSnapshot, timeoutMs: 5000, nullOnUnsupported: true, ct: ct).ConfigureAwait(false);
-        if (snap == null) return new DnsRecordsSnapshot { Supported = false };
-        snap.Supported = true;
-        return snap;
-    }
-
-    public Task<bool> ClearDnsRecordsAsync(CancellationToken ct = default) =>
-        SendNoContentBoolAsync(HttpMethod.Delete, "/fletch/dns/records", timeoutMs: 5000, ct: ct);
-
-    public async Task<List<ClashRuleItem>> GetLiveRulesAsync(CancellationToken ct = default) =>
-        (await GetJsonAsync("/rules", DartJsonContext.Default.ClashRulesResponse, timeoutMs: 8000, ensureSuccess: false, ct: ct).ConfigureAwait(false))?.Rules ?? [];
-
-    public async Task<List<ProxyNode>> GetProviderNodesAsync(CancellationToken ct = default)
-    {
-        using var cts = CreateTimeoutCts(8000, ct);
-        using var req = CreateRequest(HttpMethod.Get, "/providers/proxies");
-        using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+    public async Task<List<ProxyNode>> GetProviderNodesAsync(CancellationToken ct = default) {
+        using var cts = TimeoutCts(8000, ct); using var req = CreateReq(Hm.Get, "/providers/proxies");
+        using var resp = await CA(_http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
         if (!resp.IsSuccessStatusCode) return [];
-
-        await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cts.Token).ConfigureAwait(false);
-        if (!doc.RootElement.TryGetProperty("providers", out var providersObj) || providersObj.ValueKind != JsonValueKind.Object)
-            return [];
-
-        var list = new List<ProxyNode>();
-        foreach (var provProp in providersObj.EnumerateObject())
-        {
-            var provName = provProp.Name;
-            if (provName.Equals("default", StringComparison.OrdinalIgnoreCase) ||
-                !provProp.Value.TryGetProperty("proxies", out var arr) || arr.ValueKind != JsonValueKind.Array)
-                continue;
-
-            foreach (var p in arr.EnumerateArray())
-            {
-                var name = p.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
-                var type = p.TryGetProperty("type", out var tEl) ? tEl.GetString() ?? "" : "";
-                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(type) ||
-                    type.Equals("Direct", StringComparison.OrdinalIgnoreCase) ||
-                    type.Equals("Reject", StringComparison.OrdinalIgnoreCase) ||
-                    type.Equals("Selector", StringComparison.OrdinalIgnoreCase) ||
-                    type.Equals("URLTest", StringComparison.OrdinalIgnoreCase) ||
-                    type.Equals("Fallback", StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                list.Add(new ProxyNode { Name = name, Type = type.ToLowerInvariant(), Server = provName, Port = 443, ProviderName = provName });
+        await using var stream = await CA(resp.Content.ReadAsStreamAsync(cts.Token));
+        using var doc = await CA(JsonDocument.ParseAsync(stream, cancellationToken: cts.Token));
+        if (!doc.RootElement.TryGetProperty("providers", out var provs) || provs.ValueKind != JsonValueKind.Object) return [];
+        List<ProxyNode> list = [];
+        foreach (var prov in provs.EnumerateObject()) {
+            if (prov.Name.Equals("default", IC)
+                || !prov.Value.TryGetProperty("proxies", out var arr) || arr.ValueKind != JsonValueKind.Array) continue;
+            foreach (var p in arr.EnumerateArray()) {
+                var name = p.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                var type = (p.TryGetProperty("type", out var t) ? t.GetString() ?? "" : "").ToLowerInvariant();
+                if (Blank(name) || Blank(type) || type is "direct" or "reject" or "selector" or "urltest" or "fallback") continue;
+                list.Add(new() { Name = name, Type = type, Server = prov.Name, Port = 443, ProviderName = prov.Name });
             }
         }
         return list;
     }
-
-    public Task<FletchInfoResponse?> GetFletchInfoAsync(CancellationToken ct = default) =>
-        GetJsonAsync("/fletch/info", DartJsonContext.Default.FletchInfoResponse, timeoutMs: 4000, ensureSuccess: false, ct: ct);
-
-    public Task<FletchGeodataCompileResult> CompileFletchGeoDataAsync(CancellationToken ct = default) =>
-        PostJsonWithErrorAsync("/fletch/geodata/compile", DartJsonContext.Default.FletchGeodataCompileResult, "Fletch GeoData compile API", ct: ct);
-
-    public Task<FletchGeodataInspectResult> ReloadFletchGeoDataAsync(CancellationToken ct = default) =>
-        PostJsonWithErrorAsync("/fletch/geodata/reload", DartJsonContext.Default.FletchGeodataInspectResult, "Fletch GeoData reload API", ct: ct);
-
-    private static string? ExtractApiErrorMessage(string? body)
-    {
-        if (string.IsNullOrWhiteSpace(body)) return null;
-        try
-        {
-            using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
-                doc.RootElement.TryGetProperty("message", out var msgProp) &&
-                msgProp.ValueKind == JsonValueKind.String)
-                return msgProp.GetString();
-        }
-        catch { }
-        return body.Trim();
-    }
-
-    public Task<DialFeedbackResponse?> GetDialFeedbackAsync(long sinceSeq, CancellationToken ct = default, bool useFletchEndpoint = false) =>
-        GetJsonAsync(
-            useFletchEndpoint ? $"/fletch/dial-feedback?since={sinceSeq}&signals=1" : $"/dart/dial-feedback?since={sinceSeq}&signals=1",
-            DartJsonContext.Default.DialFeedbackResponse,
-            nullOnUnsupported: true,
-            ct: ct);
-
-    private const int InitialTrafficBufferBytes = 4096;
-    private const int MaxTrafficLineBytes = 65536;
-
-    /// <summary>Zero-allocation UTF-8 JSON parser for <c>/traffic</c> stream lines.</summary>
-    internal static bool TryParseTrafficLine(ReadOnlySpan<byte> utf8Line, out long up, out long down)
-    {
-        up = 0;
-        down = 0;
-        var start = 0;
-        var end = utf8Line.Length;
-        while (start < end && utf8Line[start] <= (byte)' ') start++;
-        while (end > start && utf8Line[end - 1] <= (byte)' ') end--;
-        if (end - start < 2 || utf8Line[start] != (byte)'{') return false;
-
-        try
-        {
-            var reader = new Utf8JsonReader(utf8Line.Slice(start, end - start), isFinalBlock: true, state: default);
-            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
-
-            var sawField = false;
-            while (reader.Read())
-            {
-                if (reader.TokenType == JsonTokenType.EndObject) return sawField;
-                if (reader.TokenType != JsonTokenType.PropertyName) continue;
-
-                var isUp = reader.ValueTextEquals("up"u8) || reader.ValueTextEquals("Up"u8);
-                var isDown = !isUp && (reader.ValueTextEquals("down"u8) || reader.ValueTextEquals("Down"u8));
-                if (!reader.Read()) return false;
-                if ((isUp || isDown) && reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out var val))
-                {
-                    if (isUp) up = val; else down = val;
-                    sawField = true;
-                }
-                else
-                {
-                    reader.Skip();
-                }
+    private static string? ExtractApiErrorMessage(string? body) => Blank(body) ? null : Try(() => {
+        using var doc = JsonDocument.Parse(body);
+        return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("message", out var m)
+            && m.ValueKind == JsonValueKind.String ? m.GetString() : body.Trim();
+    }, body.Trim());
+    internal static bool TryParseTrafficLine(ReadOnlySpan<byte> utf8Line, out long up, out long down) {
+        up = down = 0; int s = 0, e = utf8Line.Length;
+        while (s < e && utf8Line[s] <= (byte)' ') s++; while (e > s && utf8Line[e - 1] <= (byte)' ') e--;
+        if (e - s < 2 || utf8Line[s] != (byte)'{') return false;
+        try {
+            var r = new Utf8JsonReader(utf8Line[s..e], true, default);
+            if (!r.Read() || r.TokenType != JsonTokenType.StartObject) return false;
+            var saw = false;
+            while (r.Read() && r.TokenType != JsonTokenType.EndObject) {
+                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                bool isUp = r.ValueTextEquals("up"u8) || r.ValueTextEquals("Up"u8);
+                bool isDown = !isUp && (r.ValueTextEquals("down"u8) || r.ValueTextEquals("Down"u8));
+                if (!r.Read()) return false;
+                if ((isUp || isDown) && r.TokenType == JsonTokenType.Number && r.TryGetInt64(out var val)) {
+                    if (isUp) up = val; else down = val; saw = true;
+                } else r.Skip();
             }
-            return sawField;
-        }
-        catch (JsonException) { return false; }
+            return saw;
+        } catch (JsonException) { return false; }
     }
 
-    public async Task StreamTrafficAsync(Action<TrafficSample> onSample, CancellationToken ct)
-    {
-        long totalUp = 0, totalDown = 0;
-        var buffer = ArrayPool<byte>.Shared.Rent(InitialTrafficBufferBytes);
-        try
-        {
-            while (!ct.IsCancellationRequested)
-            {
-                try
-                {
-                    using var req = CreateRequest(HttpMethod.Get, "/traffic");
-                    using var resp = await _streamHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                    resp.EnsureSuccessStatusCode();
-                    await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-
-                    var buffered = 0;
-                    var discardUntilNewline = false;
-                    using var readTimeoutCts = new CancellationTokenSource();
-                    using var ctReg = ct.Register(static state => ((CancellationTokenSource)state!).Cancel(), readTimeoutCts);
-
-                    void EmitLine(ReadOnlySpan<byte> line)
-                    {
-                        if (!TryParseTrafficLine(line, out var up, out var down)) return;
-                        totalUp += Math.Max(0, up);
-                        totalDown += Math.Max(0, down);
-                        onSample(new TrafficSample(up, down, totalUp, totalDown));
+    public async Task StreamTrafficAsync(Action<TrafficSample> onSample, CancellationToken ct) {
+        var buf = ArrayPool<byte>.Shared.Rent(InitialTrafficBuf);
+        try {
+            while (!ct.IsCancellationRequested) {
+                try {
+                    using var req = CreateReq(Hm.Get, "/traffic");
+                    using var resp = await CA(_streamHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct));
+                    resp.EnsureSuccessStatusCode(); await using var stream = await CA(resp.Content.ReadAsStreamAsync(ct));
+                    int buffered = 0; var discard = false; using var readCts = new CancellationTokenSource();
+                    using var reg = ct.Register(static s => ((CancellationTokenSource)s!).Cancel(), readCts);
+                    void Emit(ReadOnlySpan<byte> line) {
+                        if (!TryParseTrafficLine(line, out var u, out var d)) return;
+                        var (totUp, totDown) = AddTrafficDelta(u, d);
+                        onSample(new(u, d, totUp, totDown));
                     }
-
-                    while (!ct.IsCancellationRequested)
-                    {
-                        readTimeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
-                        var read = await stream.ReadAsync(buffer.AsMemory(buffered), readTimeoutCts.Token).ConfigureAwait(false);
-                        readTimeoutCts.CancelAfter(Timeout.InfiniteTimeSpan);
-                        if (read == 0)
-                        {
-                            if (!discardUntilNewline && buffered > 0) EmitLine(buffer.AsSpan(0, buffered));
-                            break;
+                    while (!ct.IsCancellationRequested) {
+                        readCts.CancelAfter(TimeSpan.FromSeconds(15));
+                        var read = await CA(stream.ReadAsync(buf.AsMemory(buffered), readCts.Token));
+                        readCts.CancelAfter(Timeout.InfiniteTimeSpan);
+                        if (read == 0) { if (!discard && buffered > 0) Emit(buf.AsSpan(0, buffered)); break; }
+                        buffered += read; var consumed = 0;
+                        while (consumed < buffered) {
+                            var rem = buf.AsSpan(consumed, buffered - consumed); var nl = rem.IndexOf((byte)'\n'); if (nl < 0) break;
+                            if (discard) discard = false; else if (nl > 0) Emit(rem[..nl]); consumed += nl + 1;
                         }
-
-                        buffered += read;
-                        var consumed = 0;
-                        while (consumed < buffered)
-                        {
-                            var remaining = buffer.AsSpan(consumed, buffered - consumed);
-                            var nlIdx = remaining.IndexOf((byte)'\n');
-                            if (nlIdx < 0) break;
-
-                            if (discardUntilNewline) discardUntilNewline = false;
-                            else if (nlIdx > 0) EmitLine(remaining[..nlIdx]);
-                            consumed += nlIdx + 1;
-                        }
-
-                        var leftover = buffered - consumed;
-                        if (leftover > 0 && consumed > 0) buffer.AsSpan(consumed, leftover).CopyTo(buffer);
-                        buffered = leftover;
-
-                        if (buffered == buffer.Length)
-                        {
-                            if (!discardUntilNewline && buffer.Length < MaxTrafficLineBytes)
-                            {
-                                var grown = ArrayPool<byte>.Shared.Rent(Math.Min(MaxTrafficLineBytes, buffer.Length * 2));
-                                buffer.AsSpan(0, buffered).CopyTo(grown);
-                                ArrayPool<byte>.Shared.Return(buffer);
-                                buffer = grown;
-                            }
-                            else
-                            {
-                                discardUntilNewline = true;
-                                buffered = 0;
-                            }
-                        }
+                        var left = buffered - consumed; if (left > 0 && consumed > 0) buf.AsSpan(consumed, left).CopyTo(buf);
+                        if ((buffered = left) < buf.Length) continue;
+                        if (!discard && buf.Length < MaxTrafficLine) {
+                            var grown = ArrayPool<byte>.Shared.Rent(Math.Min(MaxTrafficLine, buf.Length * 2));
+                            buf.AsSpan(0, buffered).CopyTo(grown); ArrayPool<byte>.Shared.Return(buf); buf = grown;
+                        } else (discard, buffered) = (true, 0);
                     }
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-                catch { }
-
-                try { await Task.Delay(1000, ct).ConfigureAwait(false); }
-                catch (OperationCanceledException) { break; }
+                } catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; } catch { }
+                try { await CA(Task.Delay(1000, ct)); } catch (OperationCanceledException) { break; }
             }
-        }
-        finally { ArrayPool<byte>.Shared.Return(buffer); }
+        } finally { ArrayPool<byte>.Shared.Return(buf); }
     }
 
-    public static void ValidateConnectionId(string id)
-    {
-        if (string.IsNullOrWhiteSpace(id) || id.Length > 1024 || id.Any(char.IsControl))
-            throw new ArgumentException("Invalid connection ID.");
-    }
-
-    public void Dispose()
-    {
-        _http.Dispose();
-        _streamHttp.Dispose();
+    public static void ValidateConnectionId(string id) {
+        if (Blank(id) || id.Length > 1024) throw new ArgumentException("Invalid connection ID.");
+        for (var i = 0; i < id.Length; i++) if (char.IsControl(id[i])) throw new ArgumentException("Invalid connection ID.");
     }
 }
 
-public sealed class ConnectionSnapshotService(ClashApiClient api)
-{
-    public const int MaxUiConnections = 300;
-    public const int MaxClosedHistory = 200;
+public sealed class ConnectionSnapshotService(ClashApiClient api) {
+    public const int MaxUiConnections = 300, MaxClosedHistory = 200;
     private const int MaxTrackedActive = 2048;
-
     private readonly record struct TrackedConn(ConnectionItem Item, long Up, long Down, long SampleAtMs);
 
-    private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly Lock _stateLock = new();
-    private Dictionary<string, TrackedConn> _prevActive = new(StringComparer.Ordinal);
-    private readonly LinkedList<ConnectionItem> _closedHistory = new();
-    private List<ConnectionItem> _closedSnapshotCache = [];
-    private bool _closedDirty;
-    private volatile ConnectionSnapshotView? _cached;
-    private volatile ConnectionSnapshotView? _lastSnapshot;
-    private long _expiresAt;
-    private long _invalidateVersion;
-    private long _sequence;
+    private readonly SemaphoreSlim _gate = new(1, 1); private readonly Lock _stateLock = new();
+    private Dictionary<string, TrackedConn> _prevActive = new(ScOrd), _nextActive = new(ScOrd);
+    private readonly ConnectionItem[] _closedRing = new ConnectionItem[MaxClosedHistory];
+    private int _closedNext, _closedCount; private List<ConnectionItem> _closedCache = []; private bool _closedDirty;
+    private volatile ConnectionSnapshotView? _cached, _lastSnapshot;
+    private long _expiresAt, _invVer, _resetEpoch, _seq;
 
     public ConnectionSnapshotView? LastSnapshot => _lastSnapshot;
-
-    public void Invalidate()
-    {
-        Interlocked.Increment(ref _invalidateVersion);
-        _cached = null;
-        Volatile.Write(ref _expiresAt, 0);
-    }
-
-    public void ClearClosedHistory()
-    {
-        lock (_stateLock)
-        {
-            _closedHistory.Clear();
-            _closedSnapshotCache = [];
-            _closedDirty = false;
-            if (_lastSnapshot is { } last)
-            {
-                _lastSnapshot = new ConnectionSnapshotView
-                {
-                    Sequence = ++_sequence,
-                    TotalConnections = last.TotalConnections,
-                    Up = last.Up,
-                    Down = last.Down,
-                    TotalUpRate = last.TotalUpRate,
-                    TotalDownRate = last.TotalDownRate,
-                    Rows = last.Rows,
-                    ClosedRows = []
-                };
-            }
-            Invalidate();
-        }
-    }
-
-    public void ResetSession()
-    {
-        lock (_stateLock)
-        {
-            _prevActive.Clear();
-            _closedHistory.Clear();
-            _closedSnapshotCache = [];
-            _closedDirty = false;
-            _sequence++;
-            _lastSnapshot = null;
-            Invalidate();
-        }
-    }
-
+    public void Invalidate() { Interlocked.Increment(ref _invVer); _cached = null; Volatile.Write(ref _expiresAt, 0); }
     public void TrimForBackground() => ResetSession();
-
-    public async Task<ConnectionSnapshotView> GetSnapshotAsync(CancellationToken ct = default)
-    {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (_cached is { } snap && now < Volatile.Read(ref _expiresAt)) return snap;
-
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if (_cached is { } existing && now < Volatile.Read(ref _expiresAt)) return existing;
-
-            var fetchVersion = Volatile.Read(ref _invalidateVersion);
-            var raw = await api.GetConnectionsRawAsync(ct).ConfigureAwait(false);
-            if (raw == null) return new ConnectionSnapshotView();
-
-            var sampleNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var view = ProcessRawResponse(raw, sampleNow);
-            if (Volatile.Read(ref _invalidateVersion) == fetchVersion)
-            {
-                _cached = view;
-                _lastSnapshot = view;
-                Volatile.Write(ref _expiresAt, sampleNow + 450);
+    private void ClearClosedLocked() {
+        Array.Clear(_closedRing); (_closedNext, _closedCount, _closedCache, _closedDirty) = (0, 0, [], false);
+    }
+    public void ClearClosedHistory() {
+        lock (_stateLock) {
+            ClearClosedLocked();
+            if (_lastSnapshot is { } l) _lastSnapshot = new() {
+                Sequence = ++_seq, TotalConnections = l.TotalConnections, Up = l.Up, Down = l.Down,
+                TotalUpRate = l.TotalUpRate, TotalDownRate = l.TotalDownRate, Rows = l.Rows, ClosedRows = []
+            };
+            Invalidate();
+        }
+    }
+    public void ResetSession() {
+        lock (_stateLock) {
+            _resetEpoch++; _prevActive.Clear(); _nextActive.Clear(); ClearClosedLocked(); _seq++; _lastSnapshot = null; Invalidate();
+        }
+    }
+    public async Task<ConnectionSnapshotView> GetSnapshotAsync(CancellationToken ct = default) {
+        if (_cached is { } snap && NowMs() < Volatile.Read(ref _expiresAt)) return snap;
+        await CA(_gate.WaitAsync(ct));
+        try {
+            if (_cached is { } ex && NowMs() < Volatile.Read(ref _expiresAt)) return ex;
+            long ver = Volatile.Read(ref _invVer), epoch = Volatile.Read(ref _resetEpoch);
+            if (await CA(api.GetConnectionsRawAsync(ct)) is not { } raw) return new();
+            var sampleNow = NowMs(); var view = ProcessRawResponse(raw, sampleNow, epoch);
+            if (Volatile.Read(ref _invVer) == ver && Volatile.Read(ref _resetEpoch) == epoch) {
+                _cached = _lastSnapshot = view; Volatile.Write(ref _expiresAt, sampleNow + 450);
             }
             return view;
-        }
-        finally { _gate.Release(); }
+        } finally { _gate.Release(); }
     }
 
-    internal ConnectionSnapshotView ProcessRawResponse(ConnectionsResponse raw, long nowUnixMs)
-    {
-        var list = raw.Connections ?? [];
-        var currentIds = new HashSet<string>(list.Count, StringComparer.Ordinal);
-        foreach (var c in list)
-            if (c != null && !string.IsNullOrEmpty(c.Id) && c.Id.Length <= 1024) currentIds.Add(c.Id);
-
-        List<ConnectionItem> allProjected = new(list.Count);
-        long totalDownRate = 0, totalUpRate = 0, seq;
-        List<ConnectionItem> closedSnapshot;
-
-        lock (_stateLock)
-        {
-            foreach (var (prevId, prev) in _prevActive)
-            {
-                if (currentIds.Contains(prevId)) continue;
-                _closedHistory.AddFirst(CloneRow(prev.Item, prev.Item.Upload, prev.Item.Download, nowUnixMs));
-                while (_closedHistory.Count > MaxClosedHistory) _closedHistory.RemoveLast();
-                _closedDirty = true;
-            }
-
-            var nextActive = new Dictionary<string, TrackedConn>(Math.Min(list.Count, MaxTrackedActive), StringComparer.Ordinal);
-            foreach (var c in list)
-            {
+    internal ConnectionSnapshotView ProcessRawResponse(ConnectionsResponse raw, long nowUnixMs, long? expectedResetEpoch = null) {
+        var list = raw.Connections ?? []; var proj = new List<ConnectionItem>(list.Count);
+        long downRate = 0, upRate = 0, seq; List<ConnectionItem> closedSnap;
+        lock (_stateLock) {
+            if (expectedResetEpoch.HasValue && _resetEpoch != expectedResetEpoch.Value) return new() { Sequence = _seq };
+            _nextActive.Clear();
+            foreach (var c in CollectionsMarshal.AsSpan(list)) {
                 if (c == null) continue;
-                TrackedConn prev = default;
-                var hasPrev = !string.IsNullOrEmpty(c.Id) && c.Id.Length <= 1024 && _prevActive.TryGetValue(c.Id, out prev);
-                var item = hasPrev
-                    ? CloneRow(prev.Item, Math.Max(0, c.Upload), Math.Max(0, c.Download))
-                    : ProjectNewRow(c);
-
-                if (hasPrev)
-                {
-                    var elapsedMs = nowUnixMs - prev.SampleAtMs;
-                    if (elapsedMs >= 150)
-                    {
-                        item.DownloadRate = (long)(Math.Max(0, item.Download - prev.Down) * 1000.0 / elapsedMs);
-                        item.UploadRate = (long)(Math.Max(0, item.Upload - prev.Up) * 1000.0 / elapsedMs);
-                    }
-                    else
-                    {
-                        item.DownloadRate = prev.Item.DownloadRate;
-                        item.UploadRate = prev.Item.UploadRate;
-                    }
-                }
-
-                totalDownRate += item.DownloadRate;
-                totalUpRate += item.UploadRate;
-                allProjected.Add(item);
+                ConnectionItem item;
+                if (!string.IsNullOrEmpty(c.Id) && c.Id.Length <= 1024 && _prevActive.Remove(c.Id, out var prev)) {
+                    item = CloneRow(prev.Item, Math.Max(0, c.Upload), Math.Max(0, c.Download)); var ms = nowUnixMs - prev.SampleAtMs;
+                    var (dDelta, uDelta) = (Math.Max(0, item.Download - prev.Down), Math.Max(0, item.Upload - prev.Up));
+                    item.DownloadRate = ms >= 150 ? (long)(dDelta * 1000.0 / ms) : prev.Item.DownloadRate;
+                    item.UploadRate = ms >= 150 ? (long)(uDelta * 1000.0 / ms) : prev.Item.UploadRate;
+                } else item = SanitizeNewRow(c);
+                downRate += item.DownloadRate; upRate += item.UploadRate; proj.Add(item);
             }
-
-            IEnumerable<ConnectionItem> trackSource = allProjected.Count <= MaxTrackedActive
-                ? allProjected
-                : allProjected.OrderByDescending(static x => x.StartTicks).ThenByDescending(static x => x.Id, StringComparer.Ordinal).Take(MaxTrackedActive);
-            foreach (var item in trackSource)
-                if (!string.IsNullOrEmpty(item.Id))
-                    nextActive[item.Id] = new TrackedConn(item, item.Upload, item.Download, nowUnixMs);
-
-            _prevActive = nextActive;
-            if (_closedDirty) { _closedSnapshotCache = [.. _closedHistory]; _closedDirty = false; }
-            closedSnapshot = _closedSnapshotCache;
-            seq = ++_sequence;
+            if (_prevActive.Count > 0) {
+                foreach (var p in _prevActive.Values) {
+                    _closedRing[_closedNext] = CloneRow(p.Item, p.Item.Upload, p.Item.Download, nowUnixMs);
+                    _closedNext = (_closedNext + 1) % MaxClosedHistory; if (_closedCount < MaxClosedHistory) _closedCount++;
+                }
+                _prevActive.Clear(); _closedDirty = true;
+            }
+            var span = CollectionsMarshal.AsSpan(proj);
+            span.Sort(static (a, b) => b.StartTicks.CompareTo(a.StartTicks) is not 0 and var c1 ? c1
+                : string.CompareOrdinal(b.Start, a.Start) is not 0 and var c2 ? c2 : string.CompareOrdinal(b.Id, a.Id));
+            for (var i = 0; i < Math.Min(span.Length, MaxTrackedActive); i++)
+                if (span[i] is var r && !string.IsNullOrEmpty(r.Id)) _nextActive[r.Id] = new(r, r.Upload, r.Download, nowUnixMs);
+            (_prevActive, _nextActive) = (_nextActive, _prevActive);
+            if (_closedDirty) {
+                var s = new List<ConnectionItem>(_closedCount);
+                for (var i = 0; i < _closedCount; i++) s.Add(_closedRing[(_closedNext - 1 - i + MaxClosedHistory) % MaxClosedHistory]);
+                (_closedCache, _closedDirty) = (s, false);
+            }
+            (closedSnap, seq) = (_closedCache, ++_seq);
         }
-
-        allProjected.Sort(static (a, b) =>
-        {
-            var cmp = b.StartTicks.CompareTo(a.StartTicks);
-            if (cmp != 0) return cmp;
-            cmp = string.CompareOrdinal(b.Start, a.Start);
-            return cmp != 0 ? cmp : string.CompareOrdinal(b.Id, a.Id);
-        });
-
-        return new ConnectionSnapshotView
-        {
-            Sequence = seq,
-            TotalConnections = list.Count,
-            Up = Math.Max(0, raw.UploadTotal),
-            Down = Math.Max(0, raw.DownloadTotal),
-            TotalUpRate = totalUpRate,
-            TotalDownRate = totalDownRate,
-            Rows = allProjected.Count <= MaxUiConnections ? allProjected : allProjected.GetRange(0, MaxUiConnections),
-            ClosedRows = closedSnapshot
+        var (totUp, totDown) = api.SyncSessionTraffic(Math.Max(0, raw.UploadTotal), Math.Max(0, raw.DownloadTotal));
+        return new() {
+            Sequence = seq, TotalConnections = list.Count, Up = totUp, Down = totDown,
+            TotalUpRate = upRate, TotalDownRate = downRate, ClosedRows = closedSnap,
+            Rows = proj.Count <= MaxUiConnections ? proj : proj.GetRange(0, MaxUiConnections)
         };
     }
 
-    private static ConnectionItem CloneRow(ConnectionItem src, long upload, long download, long closedAtUnixMs = 0) => new()
-    {
-        Id = src.Id,
-        Start = src.Start,
-        StartTicks = src.StartTicks,
-        CachedRouteClass = src.CachedRouteClass,
-        CachedPrimaryOutbound = src.CachedPrimaryOutbound,
-        Upload = upload,
-        Download = download,
-        Rule = src.Rule,
-        RulePayload = src.RulePayload,
-        Chains = src.Chains,
-        Metadata = src.Metadata,
-        ClosedAtUnixMs = closedAtUnixMs
+    private static ConnectionItem CloneRow(ConnectionItem s, long up, long down, long closedAt = 0) => new() {
+        Id = s.Id, Start = s.Start, StartTicks = s.StartTicks, CachedRoute = s.CachedRoute, CachedOutbound = s.CachedOutbound,
+        CachedProcessName = s.CachedProcessName, CachedHostOrIp = s.CachedHostOrIp, Upload = up, Download = down,
+        Rule = s.Rule, RulePayload = s.RulePayload, Chains = s.Chains, Metadata = s.Metadata, ClosedAtUnixMs = closedAt
     };
 
-    private static ConnectionItem ProjectNewRow(ConnectionItem c)
-    {
-        var item = new ConnectionItem
-        {
-            Id = c.Id.Length <= 1024 ? c.Id : "",
-            Start = Bound(c.Start, 128),
-            Upload = Math.Max(0, c.Upload),
-            Download = Math.Max(0, c.Download),
-            Rule = string.IsNullOrEmpty(c.RulePayload) ? Bound(c.Rule, 256) : Bound($"{c.Rule} · {c.RulePayload}", 256),
-            RulePayload = Bound(c.RulePayload, 256),
-            Chains = c.Chains.Take(16).Select(static x => Bound(x, 256)).ToList(),
-            Metadata = new ConnectionMetadata
-            {
-                Host = Bound(c.Metadata?.Host, 1024),
-                DestinationIp = Bound(c.Metadata?.DestinationIp, 128),
-                DestinationPort = Bound(c.Metadata?.DestinationPort, 32),
-                SourceIp = Bound(c.Metadata?.SourceIp, 128),
-                SourcePort = Bound(c.Metadata?.SourcePort, 32),
-                Type = Bound(c.Metadata?.Type, 64),
-                Network = Bound(c.Metadata?.Network, 32),
-                Process = Bound(c.Metadata?.Process, 256),
-                ProcessPath = Bound(c.Metadata?.ProcessPath, 512)
-            }
-        };
-        ConnectionAnalytics.EnsureStartTicks(item);
-        ConnectionAnalytics.ClassifyRoute(item);
-        ConnectionAnalytics.GetPrimaryOutbound(item);
-        return item;
+    private static ConnectionItem SanitizeNewRow(ConnectionItem c) {
+        c.Id = c.Id.Length <= 1024 ? c.Id : ""; c.Start = Bound(c.Start, 128);
+        c.Upload = Math.Max(0, c.Upload); c.Download = Math.Max(0, c.Download); c.RulePayload = Bound(c.RulePayload, 256);
+        c.Rule = string.IsNullOrEmpty(c.RulePayload) || c.Rule.Contains(" · ", Ord)
+            ? Bound(c.Rule, 256) : Bound($"{c.Rule} · {c.RulePayload}", 256);
+        if (c.Chains.Count > 16) c.Chains.RemoveRange(16, c.Chains.Count - 16);
+        int w = 0;
+        for (var i = 0; i < c.Chains.Count; i++) {
+            var ch = Bound(Converter.CoreConfigBuilder.StripInternalDialPrefix(c.Chains[i] ?? ""), 256);
+            if (w > 0 && string.Equals(c.Chains[w - 1], ch, Ord)) continue;
+            c.Chains[w++] = ch;
+        }
+        if (w < c.Chains.Count) c.Chains.RemoveRange(w, c.Chains.Count - w);
+        var m = c.Metadata ??= new();
+        m.Host = Bound(m.Host, 1024); m.DestinationIp = Bound(m.DestinationIp, 128); m.DestinationPort = Bound(m.DestinationPort, 32);
+        m.SourceIp = Bound(m.SourceIp, 128); m.SourcePort = Bound(m.SourcePort, 32); m.Type = Bound(m.Type, 64);
+        m.Network = Bound(m.Network, 32); m.Process = Bound(m.Process, 256); m.ProcessPath = Bound(m.ProcessPath, 512);
+        ConnectionAnalytics.EnsureStartTicks(c); ConnectionAnalytics.ClassifyRoute(c); ConnectionAnalytics.GetPrimaryOutbound(c);
+        ConnectionAnalytics.GetProcessName(c); ConnectionAnalytics.GetHostOrIp(c); return c;
     }
-
-    private static string Bound(string? s, int max) =>
-        string.IsNullOrEmpty(s) ? "" : s.Length <= max ? s : s[..max];
+    private static string Bound(string? s, int max) => string.IsNullOrEmpty(s) ? "" : s.Length <= max ? s : s[..max];
 }

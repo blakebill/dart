@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>Dart.App</RootNamespace>
     <AssemblyName>Dart</AssemblyName>
@@ -20,13 +20,24 @@
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <EnableAotAnalyzer>true</EnableAotAnalyzer>
     <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+    <CsWinRTAotWarningLevel>2</CsWinRTAotWarningLevel>
+    <SuppressTrimAnalysisWarnings>false</SuppressTrimAnalysisWarnings>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
-    <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL2046;IL2050;IL3050;IL3051;SYSLIB1054</WarningsAsErrors>
+    <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL2046;IL2050;IL3050;IL3051;SYSLIB1054;CsWinRT1028;CsWinRT1029;CsWinRT1030</WarningsAsErrors>
     <PublishAot Condition="'$(EnableNativeAot)' == 'true'">true</PublishAot>
+    <OptimizationPreference Condition="'$(PublishAot)' == 'true'">Speed</OptimizationPreference>
     <IlcFoldIdenticalMethodBodies Condition="'$(PublishAot)' == 'true'">true</IlcFoldIdenticalMethodBodies>
     <DebugType Condition="'$(PublishAot)' == 'true'">none</DebugType>
     <CopyOutputSymbolsToPublishDirectory Condition="'$(Configuration)' == 'Release'">false</CopyOutputSymbolsToPublishDirectory>
-    <WindowsSdkPackageVersion>10.0.22621.57</WindowsSdkPackageVersion>
+    <!-- Trim unused cloud telemetry, QUIC/HTTP3, and hot-reload/debugger plumbing in Release/NativeAOT -->
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetricsSupport>false</MetricsSupport>
+    <Http3Support>false</Http3Support>
+    <AutoreleasePoolSupport>false</AutoreleasePoolSupport>
+    <DebuggerSupport Condition="'$(PublishAot)' == 'true'">false</DebuggerSupport>
+    <MetadataUpdaterSupport Condition="'$(Configuration)' == 'Release'">false</MetadataUpdaterSupport>
+    <StartupHookSupport Condition="'$(Configuration)' == 'Release'">false</StartupHookSupport>
     <!-- Low-Footprint Workstation GC (works for both CoreCLR and PublishAot) -->
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
@@ -41,8 +52,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.250310001" />
-    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.0" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.9457" />
     <PackageReference Include="Velopack" Version="1.2.161" />
   </ItemGroup>
 

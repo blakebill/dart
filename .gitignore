@@ -37,7 +37,7 @@ coverage*/
 *.rsuser
 *.DotSettings.user
 
-# Bundled Mihomo runtime & GeoData (fetched via scripts/fetch-core.ps1)
+# Bundled Fletch runtime & GeoData (fetched via scripts/fetch-core.ps1)
 !/bin/
 /bin/*
 !/bin/README.md
@@ -57,3 +57,4 @@ Thumbs.db
 Desktop.ini
 AGENTS.md
 .agents/skills/release-packaging/SKILL.md
+.agents/skills/dart-architecture/SKILL.md

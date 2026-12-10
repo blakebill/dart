@@ -1,28 +1,33 @@
-using System.Diagnostics;
+using System.Collections;
 using System.Globalization;
-using System.Numerics;
 using System.Text;
+using Dart.App.Dialogs;
+using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
+using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Microsoft.UI.Text;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
-using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.UI;
 using Windows.UI.ViewManagement;
+using static System.Math;
+using static Microsoft.UI.Xaml.Visibility;
+using AP = Microsoft.UI.Xaml.Automation.AutomationProperties;
+using HAlign = Microsoft.UI.Xaml.HorizontalAlignment;
+using VAlign = Microsoft.UI.Xaml.VerticalAlignment;
 
 namespace Dart.App.Helpers;
 
-public interface IShellPage
-{
+public interface IShellPage {
     string TabKey { get; }
     Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus = null);
     Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus, bool forceImmediate) => RefreshPageAsync(preloadedStatus);
@@ -30,1492 +35,750 @@ public interface IShellPage
     void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false) { }
 }
 
-public static class UiKit
-{
-    // Base brand hues (used for icon accents; text/badges use WCAG >= 4.5:1 theme-adapted shades below)
-    public static readonly Color AccentBlue = Color.FromArgb(255, 0, 120, 212);
-    public static readonly Color AccentTeal = Color.FromArgb(255, 13, 148, 136);
-    public static readonly Color AccentIndigo = Color.FromArgb(255, 79, 70, 229);
-    public static readonly Color StatusGreen = Color.FromArgb(255, 16, 137, 62);
-    public static readonly Color StatusYellow = Color.FromArgb(255, 161, 98, 7);
-    public static readonly Color MutedGray = Color.FromArgb(255, 100, 116, 139);
+public static class UiKit {
+    public const int EntranceSettleWindowMs = 450;
+    internal static Color ColorOf(uint a) => Color.FromArgb((byte)(a >> 24), (byte)(a >> 16), (byte)(a >> 8), (byte)a);
 
-    // Live theme-synced brushes supporting Light, Dark, AND Contrast Themes (PDF pp. 51-57 & 65)
-    private static readonly SolidColorBrush LiveLayerSurface = new(Color.FromArgb(140, 255, 255, 255));
-    private static readonly SolidColorBrush LiveCardSurface = new(Color.FromArgb(200, 255, 255, 255));
-    private static readonly SolidColorBrush LiveSubCardSurface = new(Color.FromArgb(150, 243, 245, 249));
-    internal static readonly SolidColorBrush LiveCardBorder = new(Color.FromArgb(22, 0, 0, 0));
-    private static readonly SolidColorBrush LiveSubCardBorder = new(Color.FromArgb(16, 0, 0, 0));
-    private static readonly SolidColorBrush LiveDividerBrush = new(Color.FromArgb(20, 0, 0, 0));
-    private static readonly SolidColorBrush LivePrimaryText = new(Color.FromArgb(232, 0, 0, 0));
-    private static readonly SolidColorBrush LiveSubtleText = new(Color.FromArgb(158, 0, 0, 0));
-    private static readonly SolidColorBrush SelectedAccentBorder = new(Color.FromArgb(216, 0, 103, 192));
-    private static readonly SolidColorBrush SelectedAccentSurface = new(Color.FromArgb(22, 0, 103, 192));
+    public static readonly Color AccentBlue = ColorOf(0xFF0078D4), AccentTeal = ColorOf(0xFF0D9488),
+        AccentIndigo = ColorOf(0xFF4F46E5), StatusGreen = ColorOf(0xFF10893E),
+        StatusYellow = ColorOf(0xFFA16207), MutedGray = ColorOf(0xFF64748B);
+    // 0:Layer 1:Card 2:SubCard 3:CardBorder 4:SubBorder 5:Divider 6:Primary 7:Subtle 8:SelBorder 9:SelSurface
+    private static readonly uint[] LightPal = [0x8CFFFFFF, 0xC8FFFFFF, 0x96F3F5F9, 0x16000000, 0x10000000,
+        0x14000000, 0xE8000000, 0x9E000000, 0xD80067C0, 0x160067C0];
+    private static readonly uint[] DarkPal = [0x5A3A3A3A, 0x962C2E34, 0x78202228, 0x1EFFFFFF, 0x16FFFFFF,
+        0x18FFFFFF, 0xFFFFFFFF, 0xC8CDD6E2, 0xE660CDFF, 0x2260CDFF];
+    private static readonly (Color L, uint D)[] DarkAccents = [(AccentBlue, 0xFF60CDFF), (AccentTeal, 0xFF5EEAD4),
+        (AccentIndigo, 0xFFA5B4FC), (StatusGreen, 0xFF6CCB5F), (StatusYellow, 0xFFFACC15), (MutedGray, 0xFFCBD5E1)];
+    internal static readonly SolidColorBrush[] Pal = Array.ConvertAll(LightPal, c => new SolidColorBrush(ColorOf(c)));
+    private static readonly Lazy<UISettings?> UiSettingsRef = new(() => { try { return new(); } catch { return null; } });
+    private static readonly Lazy<AccessibilitySettings?> A11yRef = new(() => { try { return new(); } catch { return null; } });
+    private static readonly Dictionary<Color, SolidColorBrush> BrushCache = new(32);
+    private static readonly FontFamily FallbackIconFont = new("Segoe Fluent Icons, Segoe MDL2 Assets");
+    private static FontFamily? _iconFont;
 
-    // Cached static WinRT helpers, fonts & brushes (UI-thread affinity; eliminates thousands of COM allocations)
-    private static readonly Lazy<UISettings?> SharedUiSettings = new(() => { try { return new UISettings(); } catch { return null; } });
-    private static readonly Lazy<AccessibilitySettings?> SharedA11ySettings = new(() => { try { return new AccessibilitySettings(); } catch { return null; } });
-    private static readonly Dictionary<Color, SolidColorBrush> CachedSolidBrushes = new(32);
-    public static readonly FontFamily IconFontFamily = new("Segoe Fluent Icons, Segoe MDL2 Assets");
+    public static FontFamily IconFontFamily => _iconFont ??= Application.Current?.Resources
+        .TryGetValue("SymbolThemeFontFamily", out var v) == true && v is FontFamily ff ? ff : FallbackIconFont;
     public static readonly FontFamily MonoFontFamily = new("Cascadia Mono, Consolas, Microsoft YaHei UI");
-
     public static bool IsDarkTheme { get; private set; }
     public static bool IsHighContrast { get; private set; }
+    internal static int ThemeKey => (IsDarkTheme ? 1 : 0) | (IsHighContrast ? 2 : 0);
+    internal static Brush TransparentBrush => BrushOf(Microsoft.UI.Colors.Transparent);
+    public static bool AreAnimationsEnabled() { try { return UiSettingsRef.Value?.AnimationsEnabled ?? true; } catch { return true; } }
 
-    public static bool AreAnimationsEnabled()
-    {
-        try { return SharedUiSettings.Value?.AnimationsEnabled ?? true; }
-        catch { return true; }
+    public static void SyncThemePalette(bool isDark) {
+        var hc = false; UISettings? ui = null;
+        try { hc = A11yRef.Value?.HighContrast == true; if (hc) ui = UiSettingsRef.Value; } catch { }
+        (IsHighContrast, IsDarkTheme) = (hc, isDark);
+        if (hc && ui != null) {
+            Color bg = ui.GetColorValue(UIColorType.Background), fg = ui.GetColorValue(UIColorType.Foreground);
+            ReadOnlySpan<Color> c = [bg, bg, bg, fg, fg, fg, fg, fg, ui.GetColorValue(UIColorType.Accent), bg];
+            for (var i = 0; i < Pal.Length; i++) Pal[i].Color = c[i]; return;
+        }
+        var src = isDark ? DarkPal : LightPal;
+        for (var i = 0; i < Pal.Length; i++) Pal[i].Color = ColorOf(src[i]);
     }
-
-    private static void SetPalette(Color layer, Color card, Color sub, Color cardBorder, Color subBorder,
-        Color divider, Color primary, Color subtle, Color selBorder, Color selSurf)
-    {
-        LiveLayerSurface.Color = layer;
-        LiveCardSurface.Color = card;
-        LiveSubCardSurface.Color = sub;
-        LiveCardBorder.Color = cardBorder;
-        LiveSubCardBorder.Color = subBorder;
-        LiveDividerBrush.Color = divider;
-        LivePrimaryText.Color = primary;
-        LiveSubtleText.Color = subtle;
-        SelectedAccentBorder.Color = selBorder;
-        SelectedAccentSurface.Color = selSurf;
+    public static void ApplyTitleBarButtonColors(AppWindow appWindow, bool isDark) {
+        try {
+            if (!AppWindowTitleBar.IsCustomizationSupported()) return;
+            var tb = appWindow.TitleBar;
+            tb.ButtonBackgroundColor = tb.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+            if (IsHighContrast) {
+                tb.ButtonForegroundColor = tb.ButtonInactiveForegroundColor = Pal[6].Color;
+                tb.ButtonHoverForegroundColor = tb.ButtonHoverBackgroundColor =
+                    tb.ButtonPressedForegroundColor = tb.ButtonPressedBackgroundColor = null; return;
+            }
+            tb.ButtonForegroundColor = ColorOf(isDark ? 0xFFF1F5F9u : 0xFF0F172Au);
+            tb.ButtonInactiveForegroundColor = ColorOf(0xA094A3B8u);
+            tb.ButtonHoverForegroundColor = tb.ButtonPressedForegroundColor =
+                isDark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
+            tb.ButtonHoverBackgroundColor = ColorOf(isDark ? 0x1CFFFFFFu : 0x140F172Au);
+            tb.ButtonPressedBackgroundColor = ColorOf(isDark ? 0x2CFFFFFFu : 0x240F172Au);
+        } catch { }
     }
-
-    public static void SyncThemePalette(bool isDark)
-    {
-        var highContrast = false;
-        UISettings? uiSettings = null;
-        try
-        {
-            highContrast = SharedA11ySettings.Value?.HighContrast == true;
-            if (highContrast)
-                uiSettings = SharedUiSettings.Value;
-        }
-        catch { }
-
-        IsHighContrast = highContrast;
-        IsDarkTheme = isDark;
-
-        if (highContrast && uiSettings != null)
-        {
-            var winBg = uiSettings.GetColorValue(UIColorType.Background);
-            var winFg = uiSettings.GetColorValue(UIColorType.Foreground);
-            var accent = uiSettings.GetColorValue(UIColorType.Accent);
-            SetPalette(winBg, winBg, winBg, winFg, winFg, winFg, winFg, winFg, accent, Color.FromArgb(64, accent.R, accent.G, accent.B));
-            return;
-        }
-
-        if (isDark)
-        {
-            SetPalette(
-                Color.FromArgb(90, 58, 58, 58), Color.FromArgb(150, 44, 46, 52), Color.FromArgb(120, 32, 34, 40),
-                Color.FromArgb(30, 255, 255, 255), Color.FromArgb(22, 255, 255, 255), Color.FromArgb(24, 255, 255, 255),
-                Color.FromArgb(255, 255, 255, 255), Color.FromArgb(200, 205, 214, 226),
-                Color.FromArgb(230, 96, 205, 255), Color.FromArgb(34, 96, 205, 255));
-        }
-        else
-        {
-            SetPalette(
-                Color.FromArgb(140, 255, 255, 255), Color.FromArgb(200, 255, 255, 255), Color.FromArgb(150, 243, 245, 249),
-                Color.FromArgb(22, 0, 0, 0), Color.FromArgb(16, 0, 0, 0), Color.FromArgb(20, 0, 0, 0),
-                Color.FromArgb(232, 0, 0, 0), Color.FromArgb(158, 0, 0, 0),
-                Color.FromArgb(216, 0, 103, 192), Color.FromArgb(22, 0, 103, 192));
-        }
-    }
-
     public static Style? TryGetStyle(string key) =>
-        Application.Current?.Resources.TryGetValue(key, out var val) == true ? val as Style : null;
+        Application.Current?.Resources.TryGetValue(key, out var v) == true ? v as Style : null;
+    public static Brush BrushOf(Color c) =>
+        BrushCache.TryGetValue(c, out var b) ? b : (BrushCache.Count < 128 ? BrushCache[c] = new(c) : new(c));
+    public static Brush DividerBrush() => Pal[5];
+    public static Brush SelectedBorderBrush() => Pal[8];
+    public static Brush SelectedSurfaceBrush() => Pal[9];
+    public static Brush PrimaryTextBrush() => Pal[6];
+    public static Brush SubtleTextBrush() => Pal[7];
+    private static Color AccColor(int hc, uint d, uint l) => IsHighContrast ? Pal[hc].Color : ColorOf(IsDarkTheme ? d : l);
+    public static Color AccessibleSuccessColor() => AccColor(6, 0xFF6CCB5Fu, 0xFF0E700Eu);
+    public static Color AccessibleWarningColor() => AccColor(6, 0xFFFACC15u, 0xFF925E00u);
+    public static Color AccessibleDangerColor() => AccColor(8, 0xFFFF8A98u, 0xFFB91C30u);
+    public static Color AccessibleAccentColor() => AccColor(8, 0xFF60CDFFu, 0xFF0F6CBDu);
+    internal static GridLength Star(double v = 1) => new(v, GridUnitType.Star);
 
-    public static Brush BrushOf(Color c)
-    {
-        if (CachedSolidBrushes.TryGetValue(c, out var existing))
-            return existing;
-        var brush = new SolidColorBrush(c);
-        if (CachedSolidBrushes.Count < 128)
-            CachedSolidBrushes[c] = brush;
-        return brush;
-    }
-    public static Brush DividerBrush() => LiveDividerBrush;
-    public static Brush SelectedBorderBrush() => SelectedAccentBorder;
-    public static Brush SelectedSurfaceBrush() => SelectedAccentSurface;
-    public static Brush PrimaryTextBrush() => LivePrimaryText;
-    public static Brush SubtleTextBrush() => LiveSubtleText;
-
-    // WCAG 2.0 G18 (>= 4.5:1 luminance contrast) semantic foreground colors per PDF p. 65
-    public static Color AccessibleSuccessColor() =>
-        IsHighContrast ? LivePrimaryText.Color :
-        IsDarkTheme ? Color.FromArgb(255, 108, 203, 95) : Color.FromArgb(255, 14, 112, 14);
-
-    public static Color AccessibleWarningColor() =>
-        IsHighContrast ? LivePrimaryText.Color :
-        IsDarkTheme ? Color.FromArgb(255, 250, 204, 21) : Color.FromArgb(255, 146, 94, 0);
-
-    public static Color AccessibleDangerColor() =>
-        IsHighContrast ? SelectedAccentBorder.Color :
-        IsDarkTheme ? Color.FromArgb(255, 255, 138, 152) : Color.FromArgb(255, 185, 28, 48);
-
-    public static Color AccessibleAccentColor() =>
-        IsHighContrast ? SelectedAccentBorder.Color :
-        IsDarkTheme ? Color.FromArgb(255, 96, 205, 255) : Color.FromArgb(255, 15, 108, 189);
-
-    /// <summary>
-    /// Creates an in-page <see cref="Frame"/> backed by WinUI 3's native <see cref="NavigationThemeTransition"/>
-    /// and <see cref="SlideNavigationTransitionInfo"/> (<see cref="SlideNavigationTransitionEffect.FromRight"/> /
-    /// <see cref="SlideNavigationTransitionEffect.FromLeft"/>) so <see cref="SelectorBar"/> sub-tab switches play
-    /// the authentic outgoing-accelerate + incoming-decelerate transition.
-    /// </summary>
     public static (Frame HostFrame, Action<UIElement, int, bool> NavigateToPane) CreateSubTabFrame(
-        UIElement initialPane,
-        int initialIndex = 0)
-    {
-        var hostByPane = new Dictionary<UIElement, Page>();
-        double lastClipW = 4096, lastClipH = 16384;
-        var clip = new RectangleGeometry { Rect = new Windows.Foundation.Rect(0, -16, lastClipW, lastClipH) };
-        var frame = new Frame
-        {
-            IsNavigationStackEnabled = false,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Top,
-            Clip = clip,
-            ContentTransitions = [new NavigationThemeTransition()]
-        };
-        frame.SizeChanged += (_, e) =>
-        {
-            var w = e.NewSize.Width;
-            var neededH = Math.Max(e.NewSize.Height + 64, 16384);
-            if (w > 0 && (w > lastClipW + 0.5 || Math.Abs(w - lastClipW) > 20 || neededH > lastClipH))
-            {
-                lastClipW = w;
-                lastClipH = Math.Max(lastClipH, neededH);
-                clip.Rect = new Windows.Foundation.Rect(0, -16, lastClipW, lastClipH);
-            }
-        };
-        frame.Navigated += (_, e) =>
-        {
-            if (e.Content is not Page hostPage || e.Parameter is not UIElement pane)
-                return;
-            hostPage.HorizontalAlignment = HorizontalAlignment.Stretch;
-            hostPage.VerticalAlignment = VerticalAlignment.Top;
-            if (hostByPane.TryGetValue(pane, out var prevHost) && !ReferenceEquals(prevHost, hostPage))
-                prevHost.Content = null;
-            var curParent = VisualTreeHelper.GetParent(pane);
-            if (curParent != null && !ReferenceEquals(curParent, hostPage))
-            {
-                if (curParent is Page p) p.Content = null;
-                else if (curParent is ContentControl cc) cc.Content = null;
-                else if (curParent is ContentPresenter cp) cp.Content = null;
-                else if (curParent is Border b) b.Child = null;
-                else if (curParent is Panel pnl) pnl.Children.Remove(pane);
-            }
-            hostByPane[pane] = hostPage;
-            hostPage.Content = pane;
-        };
-
-        var previousSelectedIndex = initialIndex;
-        frame.Navigate(typeof(Page), initialPane, new SuppressNavigationTransitionInfo());
-
-        void NavigateToPane(UIElement targetPane, int currentSelectedIndex, bool suppressAnimation)
-        {
-            if (currentSelectedIndex == previousSelectedIndex &&
-                frame.Content is Page curPage &&
-                ReferenceEquals(curPage.Content, targetPane))
-            {
-                return;
-            }
-
-            NavigationTransitionInfo transitionInfo;
-            if (suppressAnimation || currentSelectedIndex == previousSelectedIndex || !AreAnimationsEnabled())
-            {
-                transitionInfo = new SuppressNavigationTransitionInfo();
-            }
-            else
-            {
-                if (frame.ActualWidth > 0)
-                {
-                    lastClipW = frame.ActualWidth;
-                    lastClipH = Math.Max(lastClipH, Math.Max(frame.ActualHeight + 64, 16384));
-                    clip.Rect = new Windows.Foundation.Rect(0, -16, lastClipW, lastClipH);
-                }
-                var slideNavigationTransitionEffect = currentSelectedIndex - previousSelectedIndex > 0
-                    ? SlideNavigationTransitionEffect.FromRight
-                    : SlideNavigationTransitionEffect.FromLeft;
-                transitionInfo = new SlideNavigationTransitionInfo { Effect = slideNavigationTransitionEffect };
-            }
-
-            previousSelectedIndex = currentSelectedIndex;
-            frame.Navigate(typeof(Page), targetPane, transitionInfo);
+        UIElement initialPane, int initialIndex = 0) {
+        var hosts = new Dictionary<UIElement, Page>();
+        var clip = new RectangleGeometry { Rect = new(0, -16, 4096, 16384) };
+        var frame = new Frame { IsNavigationStackEnabled = false, HorizontalAlignment = HAlign.Stretch,
+            VerticalAlignment = VAlign.Top, Clip = clip, ContentTransitions = new() { new NavigationThemeTransition() } };
+        void ClipTo(double w, double h, bool f) {
+            var nh = Max(h + 64, 16384);
+            if (w > 0 && (f || w > clip.Rect.Width + 0.5 || Abs(w - clip.Rect.Width) > 20 || nh > clip.Rect.Height))
+                clip.Rect = new(0, -16, w, Max(clip.Rect.Height, nh));
         }
-
-        return (frame, NavigateToPane);
+        frame.SizeChanged += (_, e) => ClipTo(e.NewSize.Width, e.NewSize.Height, false);
+        frame.Navigated += (_, e) => {
+            if (e.Content is not Page host || e.Parameter is not UIElement pane) return;
+            (host.HorizontalAlignment, host.VerticalAlignment) = (HAlign.Stretch, VAlign.Top);
+            if (hosts.TryGetValue(pane, out var prev) && !ReferenceEquals(prev, host)) prev.Content = null;
+            if (VisualTreeHelper.GetParent(pane) is { } p && !ReferenceEquals(p, host)) {
+                if (p is Page pg) pg.Content = null; else if (p is ContentControl cc) cc.Content = null;
+                else if (p is ContentPresenter cp) cp.Content = null; else if (p is Border b) b.Child = null;
+                else if (p is Panel pnl) pnl.Children.Remove(pane);
+            }
+            hosts[pane] = host; host.Content = pane;
+        };
+        var prevIdx = initialIndex; frame.Navigate(typeof(Page), initialPane, new SuppressNavigationTransitionInfo());
+        return (frame, (target, idx, suppress) => {
+            if (idx == prevIdx && frame.Content is Page cur && ReferenceEquals(cur.Content, target)) return;
+            var slide = !suppress && idx != prevIdx && AreAnimationsEnabled();
+            if (slide) ClipTo(frame.ActualWidth, frame.ActualHeight, true);
+            var eff = idx > prevIdx ? SlideNavigationTransitionEffect.FromRight : SlideNavigationTransitionEffect.FromLeft;
+            prevIdx = idx; frame.Navigate(typeof(Page), target,
+                slide ? new SlideNavigationTransitionInfo { Effect = eff } : new SuppressNavigationTransitionInfo());
+        });
     }
 
-    /// <summary>
-    /// Attaches a subtle WinUI 3 Animation Interop <see cref="Microsoft.UI.Composition.SpringVector3NaturalMotionAnimation"/>
-    /// (<c>Target = "Scale"</c>, <see cref="UIElement.StartAnimation"/>) centered on the control.
-    /// </summary>
-    public static void AttachHoverSpringScale(Control target, float hoverScale = 1.045f)
-    {
-        Microsoft.UI.Composition.SpringVector3NaturalMotionAnimation? springAnim = null;
-        var isHovered = false;
-
-        void SyncCenter()
-        {
-            if (target.ActualWidth > 0 && target.ActualHeight > 0)
-                target.CenterPoint = new Vector3((float)(target.ActualWidth * 0.5), (float)(target.ActualHeight * 0.5), 0f);
+    public static void AttachHoverSpringScale(Control target, float hoverScale = 1.045f) {
+        Microsoft.UI.Composition.SpringVector3NaturalMotionAnimation? anim = null; var hovered = false;
+        void Anim(float s) {
+            try {
+                if (target.ActualWidth > 0 && target.ActualHeight > 0)
+                    target.CenterPoint = new((float)(target.ActualWidth * 0.5), (float)(target.ActualHeight * 0.5), 0f);
+                if (!AreAnimationsEnabled()) { target.Scale = System.Numerics.Vector3.One; return; }
+                anim ??= CompositionTarget.GetCompositorForCurrentThread().CreateSpringVector3Animation();
+                (anim.Target, anim.DampingRatio, anim.Period, anim.FinalValue) =
+                    ("Scale", 0.65f, TimeSpan.FromMilliseconds(50), new(s, s, 1f));
+                target.StartAnimation(anim);
+            } catch { }
         }
-
-        void AnimateScale(float scale)
-        {
-            try
-            {
-                SyncCenter();
-                if (!AreAnimationsEnabled())
-                {
-                    target.Scale = Vector3.One;
-                    return;
-                }
-                if (springAnim == null)
-                {
-                    var compositor = Microsoft.UI.Xaml.Media.CompositionTarget.GetCompositorForCurrentThread();
-                    springAnim = compositor.CreateSpringVector3Animation();
-                    springAnim.Target = "Scale";
-                    springAnim.DampingRatio = 0.65f;
-                    springAnim.Period = TimeSpan.FromMilliseconds(50);
-                }
-                springAnim.FinalValue = new Vector3(scale, scale, 1f);
-                target.StartAnimation(springAnim);
-            }
-            catch
-            {
-                // Never allow composition interop issues to disrupt button interaction
-            }
-        }
-
-        target.SizeChanged += (_, _) => SyncCenter();
-        target.PointerEntered += (_, _) =>
-        {
-            isHovered = true;
-            if (target.IsEnabled)
-                AnimateScale(hoverScale);
-        };
-        target.PointerExited += (_, _) =>
-        {
-            isHovered = false;
-            AnimateScale(1f);
-        };
-        target.PointerCanceled += (_, _) =>
-        {
-            isHovered = false;
-            AnimateScale(1f);
-        };
-        target.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) =>
-        {
-            if (target.IsEnabled)
-                AnimateScale(0.975f);
-        }), handledEventsToo: true);
-        target.AddHandler(UIElement.PointerReleasedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) =>
-        {
-            AnimateScale(isHovered && target.IsEnabled ? hoverScale : 1f);
-        }), handledEventsToo: true);
-        target.IsEnabledChanged += (_, _) =>
-        {
-            if (!target.IsEnabled)
-                AnimateScale(1f);
-        };
+        void Ptr(RoutedEvent ev, Action fn) => target.AddHandler(ev, new PointerEventHandler((_, _) => fn()), true);
+        PointerEventHandler leave = (_, _) => { hovered = false; Anim(1f); };
+        target.PointerExited += leave; target.PointerCanceled += leave;
+        target.PointerEntered += (_, _) => { hovered = true; if (target.IsEnabled) Anim(hoverScale); };
+        Ptr(UIElement.PointerPressedEvent, () => { if (target.IsEnabled) Anim(0.975f); });
+        Ptr(UIElement.PointerReleasedEvent, () => Anim(hovered && target.IsEnabled ? hoverScale : 1f));
+        target.IsEnabledChanged += (_, _) => { if (!target.IsEnabled) Anim(1f); };
     }
 
-    public static TransitionCollection CreateRepositionTransitions() =>
-        AreAnimationsEnabled() ? [new RepositionThemeTransition()] : [];
-
-    public static ContentDialog CreateDialog(XamlRoot xamlRoot, string title) => new()
-    {
-        XamlRoot = xamlRoot,
-        RequestedTheme = IsHighContrast ? ElementTheme.Default : (IsDarkTheme ? ElementTheme.Dark : ElementTheme.Light),
-        Title = title
-    };
-
-    public static TextBlock MakeSectionHeader(string text)
-    {
-        var tb = Txt(text, 15, bold: true);
-        AutomationProperties.SetHeadingLevel(tb, AutomationHeadingLevel.Level2);
-        return tb;
+    public static ContentDialog CreateDialog(XamlRoot root, string title) => new() { XamlRoot = root, Title = title,
+        RequestedTheme = IsHighContrast ? ElementTheme.Default : (IsDarkTheme ? ElementTheme.Dark : ElementTheme.Light) };
+    public static TextBlock MakeSectionHeader(string text) {
+        var tb = Txt(text, 15, bold: true); AP.SetHeadingLevel(tb, AutomationHeadingLevel.Level2); return tb;
     }
-
-    private static Border MakeSurfaceBorder(Brush bg, Brush border, UIElement child, Thickness pad, double radius) => new()
-    {
-        Background = bg, BorderBrush = border, BorderThickness = new Thickness(1),
-        CornerRadius = new CornerRadius(radius), Padding = pad, Child = child
-    };
-
-    public static Border MakePanel(UIElement child, Thickness? padding = null, double cornerRadius = 8) =>
-        MakeSurfaceBorder(LiveCardSurface, LiveCardBorder, child, padding ?? new Thickness(12, 10, 12, 10), cornerRadius);
-
-    public static Border MakeLayerContainer(UIElement child, Thickness? padding = null, double cornerRadius = 8) =>
-        MakeSurfaceBorder(LiveLayerSurface, LiveCardBorder, child, padding ?? new Thickness(14, 10, 14, 10), cornerRadius);
-
+    private static Border MakeSurface(int bg, int br, UIElement child, Thickness pad, double r) => new() {
+        Background = Pal[bg], BorderBrush = Pal[br], BorderThickness = new(1), CornerRadius = new(r), Padding = pad, Child = child };
+    public static Border MakePanel(UIElement child, Thickness? padding = null, double cornerRadius = 8, bool layer = false) =>
+        MakeSurface(layer ? 0 : 1, 3, child, padding ?? (layer ? new(14, 10, 14, 10) : new(12, 10, 12, 10)), cornerRadius);
     public static Border MakeSubPanel(UIElement child, Thickness? padding = null, double cornerRadius = 6) =>
-        MakeSurfaceBorder(LiveSubCardSurface, LiveSubCardBorder, child, padding ?? new Thickness(10, 6, 10, 6), cornerRadius);
-
-    public static Button MakeActionCardButton(
-        string glyph, Color accent, TextBlock titleBlock, TextBlock descBlock,
-        bool showChevron = false, ProgressRing? inlineSpinner = null)
-    {
-        FrameworkElement? trailing = null;
-        if (inlineSpinner != null)
-        {
-            inlineSpinner.Width = inlineSpinner.Height = 16;
-            inlineSpinner.IsActive = false;
-            inlineSpinner.Visibility = Visibility.Collapsed;
-            inlineSpinner.VerticalAlignment = VerticalAlignment.Center;
-            trailing = inlineSpinner;
-        }
-        else if (showChevron)
-        {
-            var chevron = FluentIcon("\uE76C", 12);
-            chevron.Foreground = LiveSubtleText;
-            chevron.VerticalAlignment = VerticalAlignment.Center;
-            AutomationProperties.SetAccessibilityView(chevron, AccessibilityView.Raw);
-            trailing = chevron;
-        }
-
-        var textStack = VStack(2, titleBlock, descBlock);
-        textStack.VerticalAlignment = VerticalAlignment.Center;
-        var btn = new Button
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            VerticalContentAlignment = VerticalAlignment.Center,
-            Padding = new Thickness(12, 8, 12, 8),
-            CornerRadius = new CornerRadius(8),
-            Content = Cols("Auto,1*,Auto", 10, MakeIconChip(glyph, accent, 32, 15, 6), textStack, trailing)
-        };
-        AutomationProperties.SetLabeledBy(btn, titleBlock);
-        if (!string.IsNullOrEmpty(descBlock.Text)) AutomationProperties.SetHelpText(btn, descBlock.Text);
-        return btn;
+        MakeSurface(2, 4, child, padding ?? new(10, 6, 10, 6), cornerRadius);
+    private static FontIcon RawIcon(string g, double sz, Brush? fg = null, HAlign? h = null) {
+        var ic = Align(FluentIcon(g, sz), h, VAlign.Center); if (fg != null) ic.Foreground = fg;
+        AP.SetAccessibilityView(ic, AccessibilityView.Raw); return ic;
     }
 
-    public static Border MakeSettingsCard(
-        string glyph, string title, string description, FrameworkElement rightControl,
-        out TextBlock titleBlock, out TextBlock descBlock)
-    {
-        var card = MakePanel(BuildSettingsHeaderGrid(glyph, title, description, rightControl, out titleBlock, out descBlock), new Thickness(16, 10, 16, 10));
-        card.MinHeight = 56;
-        return card;
+    public static Button MakeActionCardButton(string glyph, Color accent, TextBlock titleBlock, TextBlock descBlock,
+        bool showChevron = false, ProgressRing? inlineSpinner = null) {
+        var trail = (FrameworkElement?)inlineSpinner ?? (showChevron ? RawIcon("\uE76C", 12, Pal[7]) : null);
+        var btn = new Button { HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
+            VerticalContentAlignment = VAlign.Center, Padding = new(12, 8, 12, 8), CornerRadius = new(8),
+            Content = Cols("Auto,1*,Auto", 10, MakeIconChip(glyph, accent, 32, 15, 6), VCenter(2, titleBlock, descBlock), trail) };
+        AP.SetLabeledBy(btn, titleBlock); if (!string.IsNullOrEmpty(descBlock.Text)) AP.SetHelpText(btn, descBlock.Text); return btn;
     }
-
-    public static Expander MakeSettingsExpander(
-        string glyph, string title, string description, FrameworkElement? headerRightControl, UIElement expandedContent,
-        out TextBlock titleBlock, out TextBlock descBlock, bool isExpanded = false)
-    {
-        var headerGrid = BuildSettingsHeaderGrid(glyph, title, description, headerRightControl, out titleBlock, out descBlock);
-        headerGrid.MinHeight = 54;
-        headerGrid.Padding = new Thickness(0, 10, 0, 10);
-
-        var expander = new Expander
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            ExpandDirection = ExpandDirection.Down, IsExpanded = isExpanded,
-            Padding = new Thickness(16, 10, 16, 10), CornerRadius = new CornerRadius(8),
-            Header = headerGrid, Content = expandedContent
-        };
-        AutomationProperties.SetLabeledBy(expander, titleBlock);
-        return expander;
+    public static Border MakeSettingsCard(string glyph, string title, string desc, FrameworkElement right,
+        out TextBlock titleBlock, out TextBlock descBlock) {
+        var c = MakePanel(BuildSettingsHeader(glyph, title, desc, right, out titleBlock, out descBlock), new(16, 10, 16, 10));
+        c.MinHeight = 56; return c;
     }
-
-    public static Grid BuildSettingsHeaderGrid(
-        string glyph, string title, string description, FrameworkElement? rightControl,
-        out TextBlock titleBlock, out TextBlock descBlock)
-    {
-        if (rightControl is ToggleSwitch ts)
-        {
-            ts.OnContent = ts.OffContent = null;
-            ts.MinWidth = 0;
-            // Cancel ToggleSwitch's empty 12px On/OffContent spacer column and match 32px control height (6+20+6)
-            ts.Margin = new Thickness(0, 0, -12, 0);
-            ts.Resources["ToggleSwitchPreContentMargin"] = 6.0;
-            ts.Resources["ToggleSwitchPostContentMargin"] = 6.0;
-        }
-        else if (rightControl is ComboBox cb)
-        {
-            cb.FontSize = 13;
-            cb.Padding = new Thickness(11, 5, 8, 5);
-            cb.VerticalContentAlignment = VerticalAlignment.Center;
-        }
-
-        var icon = FluentIcon(glyph, 15);
-        icon.Foreground = LivePrimaryText;
-        icon.VerticalAlignment = VerticalAlignment.Center;
-        icon.Margin = new Thickness(2, 0, 0, 0);
-        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
-
-        titleBlock = Txt(title, 13, wrap: true);
-        descBlock = Txt(description, 11.5, subtle: true, wrap: true);
-        descBlock.Visibility = string.IsNullOrEmpty(description) ? Visibility.Collapsed : Visibility.Visible;
-
-        var textStack = VStack(2, titleBlock, descBlock);
-        textStack.VerticalAlignment = VerticalAlignment.Center;
-
-        if (rightControl != null)
-        {
-            rightControl.VerticalAlignment = VerticalAlignment.Center;
-            var a11yTarget = rightControl as Control ?? (rightControl as Panel)?.Children.OfType<Control>().FirstOrDefault();
-            if (a11yTarget != null)
-            {
-                AutomationProperties.SetLabeledBy(a11yTarget, titleBlock);
-                if (!string.IsNullOrEmpty(description)) AutomationProperties.SetHelpText(a11yTarget, description);
+    internal static Grid BuildSettingsHeader(string glyph, string title, string desc, FrameworkElement? right,
+        out TextBlock titleBlock, out TextBlock descBlock, bool policyStyle = false, Action? onToggle = null, Button? chevron = null) {
+        var icon = RawIcon(glyph, 15, policyStyle ? Pal[7] : Pal[6]); icon.Margin = new(2, 0, 0, 0);
+        titleBlock = Txt(title, policyStyle ? 14 : 13, semi: policyStyle, wrap: !policyStyle, ellipsis: policyStyle);
+        descBlock = Txt(desc, policyStyle ? 12 : 11.5, subtle: true, wrap: !policyStyle, ellipsis: policyStyle);
+        SetVis(descBlock, !string.IsNullOrEmpty(desc));
+        FrameworkElement left = Cols("Auto,1*", 12, icon, VCenter(2, titleBlock, descBlock));
+        if (right != null) {
+            right.VerticalAlignment = VAlign.Center;
+            if (right is ToggleSwitch ts) StyleToggle(ts, true);
+            else if (right is ComboBox cb) (cb.FontSize, cb.Padding, cb.VerticalContentAlignment) = (13, new(11, 5, 8, 5), VAlign.Center);
+            if ((right as Control ?? (right as Panel)?.Children.OfType<Control>().FirstOrDefault()) is { } t) {
+                AP.SetLabeledBy(t, titleBlock); if (!string.IsNullOrEmpty(desc)) AP.SetHelpText(t, desc);
             }
         }
-
-        var grid = Cols("Auto,1*,Auto", 12, icon, textStack, rightControl);
-        grid.ColumnDefinitions[1].MinWidth = 140;
-        return grid;
-    }
-
-    public static Color AdaptIconAccentColor(Color baseColor, bool? darkOverride = null)
-    {
-        if (IsHighContrast) return LivePrimaryText.Color;
-        var dark = darkOverride ?? IsDarkTheme;
-        if (!dark) return baseColor;
-
-        if (baseColor == AccentBlue) return Color.FromArgb(255, 96, 205, 255);
-        if (baseColor == AccentTeal) return Color.FromArgb(255, 94, 234, 212);
-        if (baseColor == AccentIndigo) return Color.FromArgb(255, 165, 180, 252);
-        if (baseColor == StatusGreen) return Color.FromArgb(255, 108, 203, 95);
-        if (baseColor == StatusYellow) return Color.FromArgb(255, 250, 204, 21);
-        if (baseColor == MutedGray) return Color.FromArgb(255, 203, 213, 225);
-
-        // Lighten any custom dark hue toward white for crisp dark-surface contrast
-        var lum = 0.2126 * baseColor.R + 0.7152 * baseColor.G + 0.0722 * baseColor.B;
-        if (lum < 150)
-        {
-            static byte Lift(byte c) => (byte)Math.Clamp((int)Math.Round(c + (255 - c) * 0.45), 0, 255);
-            return Color.FromArgb(255, Lift(baseColor.R), Lift(baseColor.G), Lift(baseColor.B));
+        if (onToggle != null) {
+            var btn = new Button { HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
+                VerticalAlignment = VAlign.Center, Padding = new(0, 2, 4, 2), BorderThickness = new(0),
+                Background = TransparentBrush, Content = left };
+            btn.Click += (_, _) => onToggle(); AP.SetLabeledBy(btn, titleBlock); left = btn;
         }
-        return baseColor;
+        var g = chevron != null ? Cols("1*,Auto,30", 12, left, right, chevron) : Cols("1*,Auto", 12, left, right);
+        g.ColumnDefinitions[0].MinWidth = 140; return g;
     }
 
-    private static void ApplyIconChipColors(Border chip)
-    {
+    private static Color AdaptIconAccentColor(Color c, bool dark) {
+        if (IsHighContrast) return Pal[6].Color; if (!dark) return c;
+        foreach (var (l, d) in DarkAccents) if (c == l) return ColorOf(d);
+        if (0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B >= 150) return c;
+        static byte Lift(byte v) => (byte)Clamp((int)Round(v + (255 - v) * 0.45), 0, 255);
+        return Color.FromArgb(255, Lift(c.R), Lift(c.G), Lift(c.B));
+    }
+    private static void ApplyIconChipColors(Border chip) {
         if (chip.Tag is not Color color || chip.Child is not FontIcon icon) return;
-        var dark = chip.ActualTheme == ElementTheme.Default
-            ? IsDarkTheme
-            : chip.ActualTheme == ElementTheme.Dark;
-        var fg = AdaptIconAccentColor(color, dark);
-        var bg = IsHighContrast
-            ? LiveCardSurface.Color
-            : Color.FromArgb(dark ? (byte)42 : (byte)26, fg.R, fg.G, fg.B);
-        icon.Foreground = BrushOf(fg);
-        chip.Background = BrushOf(bg);
-        chip.BorderBrush = IsHighContrast ? LiveCardBorder : null;
-        chip.BorderThickness = IsHighContrast ? new Thickness(1) : new Thickness(0);
+        var dark = chip.ActualTheme == ElementTheme.Default ? IsDarkTheme : chip.ActualTheme == ElementTheme.Dark;
+        var fg = AdaptIconAccentColor(color, dark); icon.Foreground = BrushOf(fg);
+        chip.Background = BrushOf(IsHighContrast ? Pal[1].Color : Color.FromArgb(dark ? (byte)42 : (byte)26, fg.R, fg.G, fg.B));
+        (chip.BorderBrush, chip.BorderThickness) = (IsHighContrast ? Pal[3] : null, new(IsHighContrast ? 1 : 0));
     }
-
-    private static void OnIconChipThemeChanged(FrameworkElement sender, object args) { if (sender is Border chip) ApplyIconChipColors(chip); }
-    private static void OnIconChipLoaded(object sender, RoutedEventArgs e) { if (sender is Border chip) ApplyIconChipColors(chip); }
-
-    public static void UpdateIconChip(Border chip, string glyph, Color color)
-    {
-        if (chip.Child is FontIcon icon) icon.Glyph = glyph;
-        chip.Tag = color;
-        ApplyIconChipColors(chip);
+    public static void UpdateIconChip(Border chip, string glyph, Color color) {
+        if (chip.Child is FontIcon ic) ic.Glyph = glyph; chip.Tag = color; ApplyIconChipColors(chip);
     }
-
-    public static Border MakeIconChip(string glyph, Color color, double boxSize = 36, double iconSize = 16, double radius = 8)
-    {
-        var icon = FluentIcon(glyph, iconSize);
-        icon.HorizontalAlignment = HorizontalAlignment.Center;
-        icon.VerticalAlignment = VerticalAlignment.Center;
-        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
-
-        var chip = new Border
-        {
-            Width = boxSize, Height = boxSize, CornerRadius = new CornerRadius(radius),
-            VerticalAlignment = VerticalAlignment.Center, Tag = color, Child = icon
-        };
+    public static Border MakeIconChip(string glyph, Color color, double boxSize = 36, double iconSize = 16, double radius = 8) {
+        var chip = new Border { Width = boxSize, Height = boxSize, CornerRadius = new(radius), VerticalAlignment = VAlign.Center,
+            Tag = color, Child = RawIcon(glyph, iconSize, h: HAlign.Center) };
         ApplyIconChipColors(chip);
-        chip.ActualThemeChanged += OnIconChipThemeChanged;
-        chip.Loaded += OnIconChipLoaded;
+        chip.ActualThemeChanged += (_, _) => ApplyIconChipColors(chip); chip.Loaded += (_, _) => ApplyIconChipColors(chip);
         return chip;
     }
 
-    public static (Color Fg, Color Bg) GetBadgeColors(string status = "neutral")
-    {
-        var (fg, bg) = status switch
-        {
-            "pass" or "good" or "active" or "updated" or "bundled" =>
-                (AccessibleSuccessColor(), IsDarkTheme ? Color.FromArgb(36, 108, 203, 95) : Color.FromArgb(24, 14, 112, 14)),
-            "warn" or "mid" =>
-                (AccessibleWarningColor(), IsDarkTheme ? Color.FromArgb(36, 250, 204, 21) : Color.FromArgb(32, 234, 179, 8)),
-            "bad" =>
-                (IsDarkTheme ? Color.FromArgb(255, 251, 146, 60) : Color.FromArgb(255, 194, 65, 12),
-                 IsDarkTheme ? Color.FromArgb(38, 251, 146, 60) : Color.FromArgb(30, 249, 115, 22)),
-            "fail" or "unavailable" or "missing" =>
-                (AccessibleDangerColor(), IsDarkTheme ? Color.FromArgb(38, 244, 63, 94) : Color.FromArgb(26, 225, 29, 72)),
-            "accent" =>
-                (AccessibleAccentColor(), IsDarkTheme ? Color.FromArgb(36, 96, 205, 255) : Color.FromArgb(24, 15, 108, 189)),
-            "teal" =>
-                (IsDarkTheme ? Color.FromArgb(255, 94, 234, 212) : Color.FromArgb(255, 15, 118, 110),
-                 IsDarkTheme ? Color.FromArgb(34, 94, 234, 212) : Color.FromArgb(24, 15, 118, 110)),
-            "indigo" =>
-                (IsDarkTheme ? Color.FromArgb(255, 165, 180, 252) : Color.FromArgb(255, 67, 56, 202),
-                 IsDarkTheme ? Color.FromArgb(34, 165, 180, 252) : Color.FromArgb(24, 67, 56, 202)),
-            _ =>
-                (IsDarkTheme ? Color.FromArgb(255, 203, 213, 225) : Color.FromArgb(255, 71, 85, 105),
-                 IsDarkTheme ? Color.FromArgb(32, 148, 163, 184) : Color.FromArgb(24, 100, 116, 139))
+    internal static (Color Fg, Color Bg) GetBadgeColors(string status) {
+        Color C(uint d, uint l) => ColorOf(IsDarkTheme ? d : l);
+        return IsHighContrast ? (Pal[6].Color, Pal[1].Color) : status switch {
+            "pass" or "good" or "active" or "updated" or "bundled" => (AccessibleSuccessColor(), C(0x246CCB5Fu, 0x180E700Eu)),
+            "warn" or "mid" => (AccessibleWarningColor(), C(0x24FACC15u, 0x20EAB308u)),
+            "bad" => (C(0xFFFB923Cu, 0xFFC2410Cu), C(0x26FB923Cu, 0x1EF97316u)),
+            "fail" or "unavailable" or "missing" => (AccessibleDangerColor(), C(0x26F43F5Eu, 0x1AE11D48u)),
+            "accent" => (AccessibleAccentColor(), C(0x2460CDFFu, 0x180F6CBDu)),
+            "teal" => (C(0xFF5EEAD4u, 0xFF0F766Eu), C(0x225EEAD4u, 0x180F766Eu)),
+            "indigo" => (C(0xFFA5B4FCu, 0xFF4338CAu), C(0x22A5B4FCu, 0x184338CAu)),
+            _ => (C(0xFFCBD5E1u, 0xFF475569u), C(0x2094A3B8u, 0x1864748Bu))
         };
-
-        if (IsHighContrast)
-        {
-            fg = LivePrimaryText.Color;
-            bg = LiveCardSurface.Color;
-        }
-
-        return (fg, bg);
     }
-
-    public static void ApplyBadgeStyle(Border badge, TextBlock label, string text, string status = "neutral")
-    {
+    public static Border MakeBadge(string text, string status = "neutral") {
         var (fg, bg) = GetBadgeColors(status);
-        badge.Background = BrushOf(bg);
-        badge.BorderBrush = IsHighContrast ? LiveCardBorder : null;
-        badge.BorderThickness = IsHighContrast ? new Thickness(1) : new Thickness(0);
-        label.Text = text;
-        label.Foreground = BrushOf(fg);
+        return new() { CornerRadius = new(4), Padding = new(6, 1.5, 6, 1.5), VerticalAlignment = VAlign.Center,
+            Background = BrushOf(bg), BorderBrush = IsHighContrast ? Pal[3] : null, BorderThickness = new(IsHighContrast ? 1 : 0),
+            Child = new TextBlock { Text = text, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = BrushOf(fg) } };
     }
 
-    public static Border MakeBadge(string text, string status = "neutral")
-    {
-        var label = new TextBlock { FontSize = 11, FontWeight = FontWeights.SemiBold };
-        var badge = new Border
-        {
-            CornerRadius = new CornerRadius(4),
-            Padding = new Thickness(6, 1.5, 6, 1.5),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = label
+    public static FontIcon FluentIcon(string glyph, double size = 16) => new() { Glyph = glyph, FontSize = size, FontFamily = IconFontFamily };
+    public static string StripLeadingFlagRunes(string? raw) {
+        if (string.IsNullOrWhiteSpace(raw)) return ""; var off = 0;
+        foreach (var r in raw.EnumerateRunes())
+            if (r.Value is (>= 0x1F1E6 and <= 0x1F1FF) or 0xFE0F or 0x200D || Rune.IsWhiteSpace(r)) off += r.Utf16SequenceLength;
+            else break;
+        var s = raw.AsSpan(off).Trim(); return s.IsEmpty ? raw.Trim() : (off == 0 && s.Length == raw.Length ? raw : s.ToString());
+    }
+    public static string CleanStrategyName(string? name, string lang = "zh") {
+        if (string.IsNullOrWhiteSpace(name)) return "-"; var en = EqI(lang, "en");
+        return name == AppConstants.AutoGroup ? (en ? "Auto (Lowest Latency)" : "Auto · 自动测速")
+            : name == AppConstants.SmartGroup ? (en ? "Smart (Adaptive)" : "Smart · 智能选路")
+            : name == AppConstants.FallbackGroup ? (en ? "Fallback (Failover)" : "Fallback · 故障转移") : StripLeadingFlagRunes(name);
+    }
+
+    public static AutoSuggestBox CreateSearchBox(string placeholder, double width = double.NaN) {
+        static T? Find<T>(DependencyObject r, string? n = null) where T : DependencyObject {
+            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(r); i++) {
+                var c = VisualTreeHelper.GetChild(r, i);
+                if (c is T t && (n == null || c is FrameworkElement fe && fe.Name == n)) return t;
+                if (Find<T>(c, n) is { } sub) return sub;
+            }
+            return null;
+        }
+        var box = new AutoSuggestBox { QueryIcon = FluentIcon("\uE721", 13), Height = 32, MinHeight = 32, FontSize = 13,
+            VerticalAlignment = VAlign.Center };
+        var patched = false;
+        box.Loaded += (_, _) => {
+            if (patched) return; box.ApplyTemplate(); if (Find<TextBox>(box) is not { } tb) return; patched = true;
+            (tb.Height, tb.MinHeight, tb.FontSize, tb.Padding, tb.VerticalContentAlignment) = (32, 32, 13, new(10, 5, 6, 5), VAlign.Center);
+            tb.ApplyTemplate();
+            if (Find<FrameworkElement>(tb, "PlaceholderTextContentPresenter") is { } ph) {
+                ph.VerticalAlignment = VAlign.Center; if (ph is TextBlock p) p.Padding = new(10, 0, 6, 1);
+            }
+            if (Find<ScrollViewer>(tb, "ContentElement") is { } sv) (sv.VerticalAlignment, sv.Padding) = (VAlign.Center, new(10, 0, 6, 1));
+            if (Find<Button>(tb, "QueryButton") is { } qb)
+                (qb.Height, qb.MinHeight, qb.Padding, qb.VerticalAlignment) = (30, 30, new(6, 0, 8, 0), VAlign.Center);
         };
-        ApplyBadgeStyle(badge, label, text, status);
-        return badge;
+        AP.SetLandmarkType(box, AutomationLandmarkType.Search); AP.SetAcceleratorKey(box, "Ctrl+F"); SetSearchPlaceholder(box, placeholder);
+        if (!double.IsNaN(width)) box.Width = width; else box.HorizontalAlignment = HAlign.Stretch; return box;
+    }
+    public static Color DelayColor(int? ms) => ms is > 0 and < 200 ? AccessibleSuccessColor()
+        : ms is >= 200 and < 500 ? AccessibleWarningColor() : AccessibleDangerColor();
+    public static bool TryParseUnixTimestamp(long raw, out DateTimeOffset dto) {
+        dto = default; var secs = raw >= 10_000_000_000L ? raw / 1000L : raw;
+        if (raw <= 0 || secs is < -62135596800L or > 253402300799L) return false;
+        dto = DateTimeOffset.FromUnixTimeSeconds(secs); return true;
+    }
+    internal static string FormatUnixLocal(long raw, string fmt = "yyyy-MM-dd HH:mm") =>
+        raw > 0 && TryParseUnixTimestamp(raw, out var utc) ? utc.ToLocalTime().ToString(fmt) : "-";
+    public static Task<string?> PickSaveFileAsync(Window owner, string name, string ext, string desc) {
+        var c = ext.TrimStart('.');
+        return ShellFileDialogCom.PickFileAsync(true, WinRT.Interop.WindowNative.GetWindowHandle(owner),
+            name, c, new[] { ($"{desc} (*.{c})", $"*.{c}"), ("All Files (*.*)", "*.*") });
+    }
+    public static Task<string?> PickOpenFileAsync(Window owner, params string[] exts) {
+        var pat = exts.Length > 0 ? string.Join(';', exts.Select(e => "*" + (e.StartsWith('.') ? e : "." + e))) : "*.*";
+        return ShellFileDialogCom.PickFileAsync(false, WinRT.Interop.WindowNative.GetWindowHandle(owner),
+            null, exts.FirstOrDefault()?.TrimStart('.'), new[] { ($"Supported Files ({pat})", pat), ("All Files (*.*)", "*.*") });
+    }
+    public static void SetSearchPlaceholder(AutoSuggestBox b, string ph) { b.PlaceholderText = ph; SetA11y(b, ph, $"{ph} (Ctrl+F)"); }
+    public static void CopyText(string text) { try { var dp = new DataPackage(); dp.SetText(text); Clipboard.SetContent(dp); } catch { } }
+    public static void CopyTextWithToast(string text, DartController ctrl, string msg) { CopyText(text); ctrl.RaiseToast(msg, false); }
+    public static void CopyTextWithToast(string text, DartController ctrl, string en, string zh) =>
+        CopyTextWithToast(text, ctrl, ctrl.Store.CurrentLanguage == "en" ? en : zh);
+    public static Grid Cols(string spec, double spacing, params FrameworkElement?[] cells) => InitCols(new(), spec, spacing, cells);
+    internal static void SetCols(Grid g, string spec, int rows = 0) {
+        g.ColumnDefinitions.Clear(); g.RowDefinitions.Clear();
+        foreach (var part in spec.Split(',')) {
+            var p = part.AsSpan().Trim();
+            GridLength gl = p.Equals("Auto", StringComparison.OrdinalIgnoreCase) ? GridLength.Auto
+                : p.EndsWith('*') ? Star(p.Length == 1 ? 1.0 : double.Parse(p[..^1], CultureInfo.InvariantCulture))
+                : new(double.Parse(p, CultureInfo.InvariantCulture));
+            g.ColumnDefinitions.Add(new() { Width = gl });
+        }
+        for (var r = 0; r < rows; r++) g.RowDefinitions.Add(new() { Height = GridLength.Auto });
+    }
+    public static Grid InitCols(Grid g, string spec, double spacing, params FrameworkElement?[] cells) {
+        g.ColumnSpacing = spacing; SetCols(g, spec);
+        for (var i = 0; i < cells.Length; i++) if (cells[i] is { } c) { Grid.SetColumn(c, i); g.Children.Add(c); }
+        return g;
+    }
+    internal static void SetPos(FrameworkElement el, int r, int c, int span = 1) {
+        Grid.SetRow(el, r); Grid.SetColumn(el, c); Grid.SetColumnSpan(el, span);
+    }
+    internal static void SetVis(UIElement el, bool vis) { var v = vis ? Visible : Collapsed; if (el.Visibility != v) el.Visibility = v; }
+    internal static T Id<T>(T el, string id) where T : DependencyObject { AP.SetAutomationId(el, id); return el; }
+    internal static T Align<T>(T el, HAlign? h = null, VAlign? v = null) where T : FrameworkElement {
+        if (h.HasValue) el.HorizontalAlignment = h.Value; if (v.HasValue) el.VerticalAlignment = v.Value; return el;
+    }
+    internal static void SetStyle(FrameworkElement el, Style? st) {
+        if (st != null) { if (!ReferenceEquals(el.Style, st)) el.Style = st; }
+        else if (el.ReadLocalValue(FrameworkElement.StyleProperty) != DependencyProperty.UnsetValue)
+            el.ClearValue(FrameworkElement.StyleProperty);
+    }
+    internal static void SetRingActive(ProgressRing r, bool active) { r.IsActive = active; SetVis(r, active); }
+    internal static T AddTo<T>(T p, params UIElement?[] items) where T : Panel {
+        foreach (var it in items) if (it != null) p.Children.Add(it); return p;
+    }
+    private static T CompactCtrl<T>(T c, Thickness? pad = null, double fontSize = 13) where T : Control {
+        (c.Height, c.MinHeight, c.FontSize, c.CornerRadius, c.VerticalAlignment, c.VerticalContentAlignment) =
+            (32, 32, fontSize, new(6), VAlign.Center, VAlign.Center);
+        if (pad.HasValue) c.Padding = pad.Value; return c;
+    }
+    private static StackPanel MakeStack(Orientation o, double sp, VAlign va, UIElement?[] items) =>
+        AddTo(new StackPanel { Orientation = o, Spacing = sp, VerticalAlignment = va }, items);
+    public static StackPanel HStack(double sp, params UIElement?[] items) => MakeStack(Orientation.Horizontal, sp, VAlign.Center, items);
+    public static StackPanel VStack(double sp, params UIElement?[] items) => MakeStack(Orientation.Vertical, sp, VAlign.Stretch, items);
+    internal static StackPanel VCenter(double sp, params UIElement?[] items) => MakeStack(Orientation.Vertical, sp, VAlign.Center, items);
+    internal static StackPanel VStackDivided(double sp, params UIElement[] items) {
+        var p = new StackPanel { Spacing = sp };
+        for (var i = 0; i < items.Length; i++) {
+            if (i > 0) p.Children.Add(new Border { Height = 1, Background = Pal[5], Margin = new(0, 2, 0, 2) });
+            p.Children.Add(items[i]);
+        }
+        return p;
+    }
+    public static TextBlock Txt(string text = "", double size = 12, bool subtle = false, bool bold = false,
+        bool semi = false, bool mono = false, bool wrap = false, bool ellipsis = false) {
+        var tb = new TextBlock { Text = text, FontSize = size, Foreground = subtle ? Pal[7] : Pal[6], VerticalAlignment = VAlign.Center };
+        if (bold) tb.FontWeight = FontWeights.Bold; else if (semi) tb.FontWeight = FontWeights.SemiBold;
+        if (mono) tb.FontFamily = MonoFontFamily; if (wrap) tb.TextWrapping = TextWrapping.Wrap;
+        if (ellipsis) tb.TextTrimming = TextTrimming.CharacterEllipsis; return tb;
+    }
+    internal static bool Eq(string? a, string? b) => string.Equals(a, b, StringComparison.Ordinal);
+    internal static bool EqI(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+    public static void SetText(TextBlock tb, string text) { if (!Eq(tb.Text, text)) tb.Text = text; }
+    internal static void SetName(DependencyObject el, string name) => AP.SetName(el, name);
+    internal static void SetTip(DependencyObject el, string? tip) => ToolTipService.SetToolTip(el, tip);
+    public static void SetA11y(DependencyObject el, string name, string? tip = null) { SetName(el, name); SetTip(el, tip ?? name); }
+    internal static void SetA11yNameCached(DependencyObject el, string v, ref string c) { if (!Eq(c, v)) { c = v; SetName(el, v); } }
+
+    public static async Task RunSafeAsync(
+        DartController ctrl, Func<Task> action, Control? busy = null, ProgressRing? ring = null, UIElement? hideIcon = null) {
+        if (busy != null) busy.IsEnabled = false; if (hideIcon != null) hideIcon.Visibility = Collapsed;
+        if (ring != null) SetRingActive(ring, true);
+        try { await action(); } catch (OperationSupersededException) { } catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); }
+        finally {
+            if (ring != null) SetRingActive(ring, false);
+            if (hideIcon != null) hideIcon.Visibility = Visible; if (busy != null) busy.IsEnabled = true;
+        }
     }
 
-    public static FontIcon FluentIcon(string glyph, double size = 16) => new()
-    {
-        Glyph = glyph,
-        FontSize = size,
-        FontFamily = IconFontFamily
+    public static MenuFlyoutItem MakeMenuItem(string text, string? glyph, Action onClick, bool danger = false) {
+        var it = new MenuFlyoutItem { Text = text, Icon = string.IsNullOrEmpty(glyph) ? null : FluentIcon(glyph, 14) };
+        if (danger) it.Foreground = BrushOf(AccessibleDangerColor()); it.Click += (_, _) => onClick(); return it;
+    }
+    public static MenuFlyoutItem MakeAsyncMenuItem(string text, string? glyph, DartController ctrl, Func<Task> fn, bool danger = false) =>
+        MakeMenuItem(text, glyph, () => _ = RunSafeAsync(ctrl, fn), danger);
+    internal static MenuFlyout MakeFlyout(FlyoutPlacementMode placement, params MenuFlyoutItemBase?[] items) {
+        var f = new MenuFlyout { Placement = placement }; foreach (var it in items) if (it != null) f.Items.Add(it); return f;
+    }
+    internal static InfoBar MakeInfoBar(InfoBarSeverity sev = InfoBarSeverity.Informational, bool open = false, bool closable = false) =>
+        new() { Severity = sev, IsOpen = open, IsClosable = closable, Visibility = open ? Visible : Collapsed };
+    internal static AppBarButton MakeAppBarBtn(IconElement icon, string? ak = null, bool vis = true, string? id = null) {
+        var b = new AppBarButton { Icon = icon, Visibility = vis ? Visible : Collapsed };
+        if (ak != null) b.AccessKey = ak; return id != null ? Id(b, id) : b;
+    }
+    internal static Button MakeBtn(
+        string? content = null, double fontSize = 12.5, bool accent = false, double minWidth = 0, Thickness? padding = null) {
+        var b = new Button { FontSize = fontSize, CornerRadius = new(6), VerticalAlignment = VAlign.Center };
+        if (content != null) b.Content = content; if (minWidth > 0) b.MinWidth = minWidth;
+        if (padding.HasValue) CompactCtrl(b, padding.Value, fontSize);
+        if (accent && TryGetStyle("AccentButtonStyle") is { } st) b.Style = st; return b;
+    }
+    private static ToggleSwitch StyleToggle(ToggleSwitch sw, bool headerMargins = false) {
+        (sw.OnContent, sw.OffContent, sw.MinWidth, sw.Margin, sw.VerticalAlignment) = (null, null, 0, new(0, 0, -12, 0), VAlign.Center);
+        if (headerMargins) sw.Resources["ToggleSwitchPreContentMargin"] = sw.Resources["ToggleSwitchPostContentMargin"] = 6.0;
+        return sw;
+    }
+    internal static ToggleSwitch MakeToggleSwitch(bool isOn = false, string? a11yName = null) {
+        var sw = StyleToggle(new() { IsOn = isOn }); if (a11yName != null) SetA11y(sw, a11yName); return sw;
+    }
+    internal static ProgressRing MakeProgressRing(double size = 14, bool active = false) => new() {
+        Width = size, Height = size, IsActive = active, Visibility = active ? Visible : Collapsed, VerticalAlignment = VAlign.Center
     };
 
-    public static string StripLeadingFlagRunes(string? rawName)
-    {
-        if (string.IsNullOrWhiteSpace(rawName)) return "";
-        var offset = 0;
-        foreach (var rune in rawName.EnumerateRunes())
-        {
-            if (rune.Value is (>= 0x1F1E6 and <= 0x1F1FF) or 0xFE0F or 0x200D || Rune.IsWhiteSpace(rune))
-            {
-                offset += rune.Utf16SequenceLength;
-                continue;
-            }
-            break;
-        }
-        var trimmed = rawName.AsSpan(offset).Trim();
-        return trimmed.IsEmpty ? rawName.Trim() : (offset == 0 && trimmed.Length == rawName.Length ? rawName : trimmed.ToString());
+    public static Border MakeEmptyPanel(string text, bool center = false) {
+        var tb = Txt(text, 12.5, subtle: true, wrap: true);
+        if (center) (tb.TextAlignment, tb.HorizontalAlignment) = (TextAlignment.Center, HAlign.Center);
+        return MakePanel(tb, new(center ? 16 : 12, center ? 22 : 12, center ? 16 : 12, center ? 22 : 12));
     }
-
-    public static string CleanStrategyName(string? groupOrNodeName, string lang = "zh")
-    {
-        if (string.IsNullOrWhiteSpace(groupOrNodeName)) return "-";
-        var isEn = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
-        if (groupOrNodeName == AppConstants.AutoGroup)
-            return isEn ? "Auto (Lowest Latency)" : "Auto · 自动测速";
-        if (groupOrNodeName == AppConstants.SmartGroup)
-            return isEn ? "Smart (Adaptive)" : "Smart · 智能选路";
-        if (groupOrNodeName == AppConstants.FallbackGroup)
-            return isEn ? "Fallback (Failover)" : "Fallback · 故障转移";
-        return StripLeadingFlagRunes(groupOrNodeName);
+    public static UIElement MakeEmptyActionPanel(string? title, string sub, string btnText, Action onClick, bool framed = true) {
+        var btn = MakeBtn(btnText, 14, accent: true, minWidth: 120); btn.Click += (_, _) => onClick();
+        if (!framed) return VStack(6, Txt(sub, 12, subtle: true, wrap: true), btn);
+        TextBlock t = Txt(title ?? "", 14, semi: true), s = Txt(sub, 12, subtle: true);
+        t.HorizontalAlignment = s.HorizontalAlignment = btn.HorizontalAlignment = HAlign.Center;
+        var st = Align(VStack(12, t, s, btn), HAlign.Center); st.Padding = new(24); return MakePanel(st);
     }
-
-    public static Border MakeHorizontalDivider() => new()
-    {
-        Height = 1,
-        Background = LiveDividerBrush,
-        Margin = new Thickness(0, 2, 0, 2)
-    };
-
-    /// <summary>
-    /// Creates a compact 32-epx accessible AutoSuggestBox annotated with AutomationLandmarkType.Search
-    /// per windows-apps-develop.pdf ("Landmarks and headings", pp. 10-11, and "Auto-suggest box", pp. 3591-3595),
-    /// with vertically centered placeholder, text input, and query glyph.
-    /// </summary>
-    public static AutoSuggestBox CreateSearchBox(string placeholder, double width = double.NaN)
-    {
-        var box = new AutoSuggestBox
-        {
-            PlaceholderText = placeholder,
-            QueryIcon = FluentIcon("\uE721", 13),
-            Height = 32,
-            MinHeight = 32,
-            FontSize = 13,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        var templatePatched = false;
-        box.Loaded += (s, _) =>
-        {
-            if (templatePatched || s is not AutoSuggestBox asb) return;
-            asb.ApplyTemplate();
-            if (FindDescendant(asb, static c => c is TextBox) is TextBox tb)
-            {
-                templatePatched = true;
-                tb.Height = 32;
-                tb.MinHeight = 32;
-                tb.FontSize = 13;
-                tb.Padding = new Thickness(10, 5, 6, 5);
-                tb.VerticalContentAlignment = VerticalAlignment.Center;
-                tb.ApplyTemplate();
-
-                if (FindDescendantByName(tb, "PlaceholderTextContentPresenter") is FrameworkElement ph)
-                {
-                    ph.VerticalAlignment = VerticalAlignment.Center;
-                    if (ph is TextBlock phTb)
-                        phTb.Padding = new Thickness(10, 0, 6, 1);
-                }
-                if (FindDescendantByName(tb, "ContentElement") is ScrollViewer sv)
-                {
-                    sv.VerticalAlignment = VerticalAlignment.Center;
-                    sv.Padding = new Thickness(10, 0, 6, 1);
-                }
-                if (FindDescendantByName(tb, "QueryButton") is Button qb)
-                {
-                    qb.Height = 30;
-                    qb.MinHeight = 30;
-                    qb.Padding = new Thickness(6, 0, 8, 0);
-                    qb.VerticalAlignment = VerticalAlignment.Center;
-                }
-            }
-        };
-
-        AutomationProperties.SetLandmarkType(box, AutomationLandmarkType.Search);
-        AutomationProperties.SetName(box, placeholder);
-        AutomationProperties.SetAcceleratorKey(box, "Ctrl+F");
-        ToolTipService.SetToolTip(box, $"{placeholder} (Ctrl+F)");
-
-        if (!double.IsNaN(width))
-            box.Width = width;
-        else
-            box.HorizontalAlignment = HorizontalAlignment.Stretch;
-        return box;
+    public static void SyncStaticList<T>(Panel host, IReadOnlyList<T> items, int sig, ref int lastSig,
+        string emptyText, Func<T, UIElement> buildItem, bool centerEmpty = false) {
+        if (sig == lastSig && host.Children.Count > 0) return;
+        lastSig = sig; host.Children.Clear();
+        if (items.Count == 0) { host.Children.Add(MakeEmptyPanel(emptyText, centerEmpty)); return; }
+        for (var i = 0; i < items.Count; i++) host.Children.Add(buildItem(items[i]));
     }
-
-    private static DependencyObject? FindDescendantByName(DependencyObject root, string name) =>
-        FindDescendant(root, c => c is FrameworkElement fe && string.Equals(fe.Name, name, StringComparison.Ordinal));
-
-    private static DependencyObject? FindDescendant(DependencyObject root, Func<DependencyObject, bool> predicate)
-    {
-        var count = VisualTreeHelper.GetChildrenCount(root);
-        for (var i = 0; i < count; i++)
-        {
-            var child = VisualTreeHelper.GetChild(root, i);
-            if (predicate(child)) return child;
-            if (FindDescendant(child, predicate) is { } nested) return nested;
-        }
-        return null;
+    public static Task<bool> ConfirmDeleteAsync(XamlRoot root, bool isEn, string tEn, string tZh, string mEn, string mZh) =>
+        AppDialogs.ShowDeleteConfirmDialogAsync(root, isEn ? tEn : tZh, isEn ? mEn : mZh,
+            I18n.T("subs.delete", isEn ? "en" : "zh"), isEn ? "Cancel" : "取消");
+    internal static Grid CreateStarGrid(int cols, int count, double gap) {
+        cols = Max(1, cols); var g = new Grid { ColumnSpacing = gap, RowSpacing = gap };
+        for (var c = 0; c < cols; c++) g.ColumnDefinitions.Add(new() { Width = Star() });
+        for (var r = 0; r < (count + cols - 1) / cols; r++) g.RowDefinitions.Add(new() { Height = GridLength.Auto }); return g;
     }
-
-    public static Color DelayColor(int? delayMs) => delayMs switch
-    {
-        null or <= 0 => AccessibleDangerColor(),
-        < 200 => AccessibleSuccessColor(),
-        < 500 => AccessibleWarningColor(),
-        _ => AccessibleDangerColor()
-    };
-
-    /// <summary>
-    /// Safely parses Unix timestamps from remote Subscription-Userinfo headers (handling both seconds and
-    /// millisecond timestamps, while rejecting out-of-range unlimited sentinels without throwing).
-    /// </summary>
-    public static bool TryParseUnixTimestamp(long raw, out DateTimeOffset dto)
-    {
-        dto = default;
-        if (raw <= 0) return false;
-        var secs = raw >= 10_000_000_000L ? raw / 1000L : raw;
-        if (secs < -62135596800L || secs > 253402300799L) return false;
-        dto = DateTimeOffset.FromUnixTimeSeconds(secs);
-        return true;
-    }
-
-    /// <summary>
-    /// Native Shell COM <c>IFileSaveDialog</c> file save picker (modern Explorer UI, Per-Monitor V2 DPI,
-    /// arbitrary path lengths, works identically in both standard AND elevated Admin/TUN sessions).
-    /// </summary>
-    public static Task<string?> PickSaveFileAsync(Window ownerWindow, string suggestedFileName, string ext, string desc)
-    {
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(ownerWindow);
-        var cleanExt = ext.TrimStart('.');
-        var filters = new (string Name, string Spec)[]
-        {
-            ($"{desc} (*.{cleanExt})", $"*.{cleanExt}"),
-            ("All Files (*.*)", "*.*")
-        };
-        return ShellFileDialogCom.PickFileAsync(isSave: true, hwnd, suggestedFileName, cleanExt, filters);
-    }
-
-    /// <summary>
-    /// Native Shell COM <c>IFileOpenDialog</c> file open picker (modern Explorer UI, Per-Monitor V2 DPI,
-    /// arbitrary path lengths, works identically in both standard AND elevated Admin/TUN sessions).
-    /// </summary>
-    public static Task<string?> PickOpenFileAsync(Window ownerWindow, params string[] extensions)
-    {
-        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(ownerWindow);
-        var patterns = extensions.Length > 0
-            ? string.Join(';', extensions.Select(e => "*" + (e.StartsWith('.') ? e : "." + e)))
-            : "*.*";
-        var filters = new (string Name, string Spec)[]
-        {
-            ($"Supported Files ({patterns})", patterns),
-            ("All Files (*.*)", "*.*")
-        };
-        return ShellFileDialogCom.PickFileAsync(
-            isSave: false,
-            hwnd,
-            suggestedFileName: null,
-            defaultExtension: extensions.FirstOrDefault()?.TrimStart('.'),
-            filters);
-    }
-
-    public static void SetSearchPlaceholder(AutoSuggestBox box, string placeholder)
-    {
-        box.PlaceholderText = placeholder;
-        AutomationProperties.SetName(box, placeholder);
-        ToolTipService.SetToolTip(box, $"{placeholder} (Ctrl+F)");
-    }
-
-    public static void CopyText(string text)
-    {
-        try
-        {
-            var dp = new DataPackage();
-            dp.SetText(text);
-            Clipboard.SetContent(dp);
-        }
-        catch { }
-    }
-
-    public static void CopyTextWithToast(string text, DartController ctrl, string message)
-    {
-        CopyText(text);
-        ctrl.RaiseToast(message, false);
-    }
-
-    public static void CopyTextWithToast(string text, DartController ctrl, string toastEn, string toastZh) =>
-        CopyTextWithToast(text, ctrl, ctrl.Store.CurrentLanguage == "en" ? toastEn : toastZh);
-
-    public static Grid Cols(string spec, double spacing, params FrameworkElement?[] cells) =>
-        InitCols(new Grid(), spec, spacing, cells);
-
-    public static Grid InitCols(Grid g, string spec, double spacing, params FrameworkElement?[] cells)
-    {
-        g.ColumnSpacing = spacing;
-        var parts = spec.Split(',');
-        for (var i = 0; i < parts.Length; i++)
-        {
-            var p = parts[i].AsSpan().Trim();
-            GridLength gl = p.Equals("Auto", StringComparison.OrdinalIgnoreCase)
-                ? GridLength.Auto
-                : p.EndsWith('*')
-                    ? new GridLength(p.Length == 1 ? 1.0 : double.Parse(p[..^1], CultureInfo.InvariantCulture), GridUnitType.Star)
-                    : new GridLength(double.Parse(p, CultureInfo.InvariantCulture));
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = gl });
-        }
-        for (var i = 0; i < cells.Length; i++)
-        {
-            if (cells[i] is { } c)
-            {
-                Grid.SetColumn(c, i);
-                g.Children.Add(c);
-            }
+    internal static Grid BuildActionCardGrid(DartController ctrl, int cols, Color accent, string lang,
+        ReadOnlySpan<(string Glyph, string Key, string En, string Zh, Func<Task> Action)> cards) {
+        cols = Max(1, cols); var g = CreateStarGrid(cols, cards.Length, 10);
+        for (var i = 0; i < cards.Length; i++) {
+            var c = cards[i]; var btn = MakeActionCardButton(c.Glyph, accent, Txt(I18n.T(c.Key, lang), 13.5, bold: true),
+                Txt(lang == "en" ? c.En : c.Zh, 11.5, subtle: true, wrap: true), showChevron: true);
+            btn.MinHeight = 72; btn.Click += (_, _) => _ = RunSafeAsync(ctrl, c.Action); SetPos(btn, i / cols, i % cols); g.Children.Add(btn);
         }
         return g;
     }
-
-    public static StackPanel HStack(double spacing, params UIElement[] items)
-    {
-        var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = spacing, VerticalAlignment = VerticalAlignment.Center };
-        foreach (var item in items) sp.Children.Add(item);
-        return sp;
+    public static (int? DaysLeft, long UsedBytes, long TotalBytes, Grid? QuotaTrack) BuildQuotaAndExpiryElements(
+        SubscriptionUserInfo? info, string a11yName, double maxWidth = double.NaN) {
+        int? days = info?.Expire is > 0 && TryParseUnixTimestamp(info.Expire.Value, out var utc)
+            ? (int)Ceiling((utc.ToLocalTime() - DateTimeOffset.Now).TotalDays) : null;
+        long used = (info?.Upload ?? 0) + (info?.Download ?? 0), total = info?.Total ?? 0;
+        if (total <= 0) return (days, used, total, null);
+        var (track, fill, rest, _) = CreateProportionalTrack(BrushOf(AccessibleAccentColor()), 5, 2.5);
+        track.HorizontalAlignment = HAlign.Stretch; if (!double.IsNaN(maxWidth)) track.MaxWidth = maxWidth;
+        SetProportionalTrack(fill, rest, Clamp((double)used / total, 0, 1)); SetName(track, a11yName);
+        return (days, used, total, track);
     }
-
-    public static StackPanel VStack(double spacing, params UIElement[] items)
-    {
-        var sp = new StackPanel { Spacing = spacing };
-        foreach (var item in items) sp.Children.Add(item);
-        return sp;
+    private static (Grid Header, Action<double> ApplyWidth) CreateReflow(
+        string spec, double colGap, double rowGap, double wrapBelow, FrameworkElement? spanLeft, params FrameworkElement[] cells) {
+        foreach (var c in cells) c.VerticalAlignment = VAlign.Center;
+        var g = Cols(spec, colGap, cells); g.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        var right = cells[^1]; var wrapped = false;
+        return (g, w => {
+            var wrap = w < wrapBelow; if (w <= 0 || wrap == wrapped) return; wrapped = wrap;
+            if (wrap) g.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            else if (g.RowDefinitions.Count > 1) g.RowDefinitions.RemoveAt(1);
+            g.RowSpacing = wrap ? rowGap : 0; if (spanLeft != null) Grid.SetColumnSpan(spanLeft, wrap ? cells.Length : 1);
+            SetPos(right, wrap ? 1 : 0, wrap ? 0 : cells.Length - 1, wrap ? cells.Length : 1);
+            right.HorizontalAlignment = wrap ? HAlign.Left : HAlign.Right;
+        });
     }
-
-    public static TextBlock Txt(string text = "", double size = 12, bool subtle = false, bool bold = false,
-        bool semi = false, bool mono = false, bool wrap = false, bool ellipsis = false)
-    {
-        var tb = new TextBlock
-        {
-            Text = text,
-            FontSize = size,
-            Foreground = subtle ? LiveSubtleText : LivePrimaryText,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        if (bold) tb.FontWeight = FontWeights.Bold;
-        else if (semi) tb.FontWeight = FontWeights.SemiBold;
-        if (mono) tb.FontFamily = MonoFontFamily;
-        if (wrap) tb.TextWrapping = TextWrapping.Wrap;
-        if (ellipsis) tb.TextTrimming = TextTrimming.CharacterEllipsis;
-        return tb;
-    }
-
-    public static void SetA11y(DependencyObject el, string name, string? tip = null)
-    {
-        AutomationProperties.SetName(el, name);
-        ToolTipService.SetToolTip(el, tip ?? name);
-    }
-
-    public static async Task RunSafeAsync(DartController ctrl, Func<Task> action, Control? busyCtrl = null,
-        ProgressRing? ring = null, UIElement? hideIcon = null)
-    {
-        if (busyCtrl != null) busyCtrl.IsEnabled = false;
-        if (hideIcon != null) hideIcon.Visibility = Visibility.Collapsed;
-        if (ring != null) { ring.Visibility = Visibility.Visible; ring.IsActive = true; }
-        try
-        {
-            await action();
-        }
-        catch (OperationSupersededException) { }
-        catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); }
-        finally
-        {
-            if (ring != null) { ring.IsActive = false; ring.Visibility = Visibility.Collapsed; }
-            if (hideIcon != null) hideIcon.Visibility = Visibility.Visible;
-            if (busyCtrl != null) busyCtrl.IsEnabled = true;
-        }
-    }
-
-    public static MenuFlyoutItem MakeMenuItem(string text, string? glyph, Action onClick, bool danger = false)
-    {
-        var item = new MenuFlyoutItem { Text = text };
-        if (!string.IsNullOrEmpty(glyph)) item.Icon = FluentIcon(glyph, 14);
-        if (danger) item.Foreground = BrushOf(AccessibleDangerColor());
-        item.Click += (_, _) => onClick();
-        return item;
-    }
-
-    public static Border MakeEmptyPanel(string text, bool center = false)
-    {
-        var tb = Txt(text, size: 12.5, subtle: true, wrap: true);
-        if (center)
-        {
-            tb.TextAlignment = TextAlignment.Center;
-            tb.HorizontalAlignment = HorizontalAlignment.Center;
-        }
-        return MakePanel(tb, new Thickness(center ? 16 : 12, center ? 22 : 12, center ? 16 : 12, center ? 22 : 12));
-    }
-
-    private static Action<double> CreateReflowWrapHandler(
-        Grid g, FrameworkElement right, int totalCols, double wrapBelowWidth, double rowSpacing, FrameworkElement? spanLeftOnWrap = null)
-    {
-        var wrapped = false;
-        return width =>
-        {
-            if (width <= 0) return;
-            var shouldWrap = width < wrapBelowWidth;
-            if (shouldWrap == wrapped) return;
-            wrapped = shouldWrap;
-            if (shouldWrap && g.RowDefinitions.Count < 2)
-                g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            g.RowSpacing = shouldWrap ? rowSpacing : 0;
-            if (spanLeftOnWrap != null) Grid.SetColumnSpan(spanLeftOnWrap, shouldWrap ? totalCols : 1);
-            Grid.SetRow(right, shouldWrap ? 1 : 0);
-            Grid.SetColumn(right, shouldWrap ? 0 : totalCols - 1);
-            Grid.SetColumnSpan(right, shouldWrap ? totalCols : 1);
-            right.HorizontalAlignment = shouldWrap ? HorizontalAlignment.Left : HorizontalAlignment.Right;
-            if (!shouldWrap)
-                while (g.RowDefinitions.Count > 1) g.RowDefinitions.RemoveAt(g.RowDefinitions.Count - 1);
-        };
-    }
-
     public static (Grid Header, Action<double> ApplyWidth) CreateReflowCommandHeader(
-        FrameworkElement leftTabs, FrameworkElement badge, FrameworkElement rightActions, double wrapBelowWidth = 680)
-    {
-        leftTabs.VerticalAlignment = badge.VerticalAlignment = rightActions.VerticalAlignment = VerticalAlignment.Center;
-        var g = Cols("Auto,1*,Auto", 8, leftTabs, badge, rightActions);
-        g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid.SetRow(leftTabs, 0); Grid.SetRow(badge, 0); Grid.SetRow(rightActions, 0);
-        return (g, CreateReflowWrapHandler(g, rightActions, 3, wrapBelowWidth, 6));
-    }
-
-    public static (DropDownButton Button, Action<bool, string> Sync) CreateLocalizedRadioDropDown(
-        string groupName,
-        (string Key, string Zh, string En)[] options,
-        string initialKey,
-        Action<string> onSelect,
-        string? glyph = null,
-        string? accessKey = null)
-    {
-        var label = new TextBlock { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
-        var flyout = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
-        var items = new RadioMenuFlyoutItem[options.Length];
-        for (var i = 0; i < options.Length; i++)
-        {
-            var opt = options[i];
-            var item = new RadioMenuFlyoutItem { GroupName = groupName, Tag = opt.Key, IsChecked = opt.Key == initialKey };
-            item.Click += (_, _) => onSelect(opt.Key);
-            flyout.Items.Add(item);
-            items[i] = item;
-        }
-        var btn = new DropDownButton
-        {
-            Height = 32,
-            MinHeight = 32,
-            Padding = new Thickness(10, 0, 10, 0),
-            CornerRadius = new CornerRadius(6),
-            VerticalAlignment = VerticalAlignment.Center,
-            Flyout = flyout,
-            Content = string.IsNullOrEmpty(glyph) ? (object)label : HStack(6, FluentIcon(glyph, 13), label)
-        };
+        FrameworkElement leftTabs, FrameworkElement badge, FrameworkElement rightActions, double wrapBelow = 680) =>
+        CreateReflow("Auto,1*,Auto", 8, 6, wrapBelow, null, leftTabs, badge, rightActions);
+    public static (Grid Header, Action<double> ApplyWidth) CreateReflowHeaderBar(
+        FrameworkElement left, FrameworkElement right, double wrapBelow = 680, double colGap = 10, double rowGap = 8) =>
+        CreateReflow("1*,Auto", colGap, rowGap, wrapBelow, left, left, right);
+    public static (DropDownButton Button, Action<bool, string> Sync) CreateLocalizedRadioDropDown(string group,
+        (string Key, string Zh, string En)[] opts, string initKey, Action<string> onSel, string? glyph = null, string? accessKey = null) {
+        var label = Txt(size: 12.5); var flyout = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+        var items = Array.ConvertAll(opts, o => {
+            var it = new RadioMenuFlyoutItem { GroupName = group, Tag = o.Key, IsChecked = o.Key == initKey };
+            it.Click += (_, _) => onSel(o.Key); flyout.Items.Add(it); return it;
+        });
+        object content = string.IsNullOrEmpty(glyph) ? label : HStack(6, FluentIcon(glyph, 13), label);
+        var btn = CompactCtrl(new DropDownButton { Flyout = flyout, Content = content }, new(9, 0, 9, 0), 12.5);
         if (!string.IsNullOrEmpty(accessKey)) btn.AccessKey = accessKey;
-
-        void Sync(bool isEn, string currentKey)
-        {
-            for (var i = 0; i < options.Length; i++)
-            {
-                var text = isEn ? options[i].En : options[i].Zh;
-                items[i].Text = text;
-                var match = options[i].Key == currentKey;
-                items[i].IsChecked = match;
-                if (match) label.Text = text;
+        return (btn, (en, cur) => {
+            for (var i = 0; i < opts.Length; i++) {
+                items[i].Text = en ? opts[i].En : opts[i].Zh;
+                if (items[i].IsChecked = opts[i].Key == cur) label.Text = items[i].Text;
             }
-        }
-        return (btn, Sync);
-    }
-
-    public static void SyncRepeater(
-        ItemsRepeater repeater,
-        int newCount,
-        ref int lastCount,
-        Action<UIElement, int> bindRealized)
-    {
-        if (newCount == lastCount && newCount > 0)
-        {
-            for (var i = 0; i < newCount; i++)
-            {
-                if (repeater.TryGetElement(i) is { } el)
-                    bindRealized(el, i);
-            }
-            return;
-        }
-        lastCount = newCount;
-        repeater.ItemsSource = AotItemsVector.FromCount(newCount);
-    }
-
-    public static T StyleCardPanel<T>(T panel, Thickness? padding = null, double cornerRadius = 6) where T : Panel
-    {
-        var pad = padding ?? new Thickness(10, 6, 10, 6);
-        var cr = new CornerRadius(cornerRadius);
-        var bt = new Thickness(1);
-        panel.Background = LiveCardSurface;
-        if (panel is Grid g)
-        {
-            g.BorderBrush = LiveCardBorder;
-            g.BorderThickness = bt;
-            g.CornerRadius = cr;
-            g.Padding = pad;
-        }
-        else if (panel is StackPanel sp)
-        {
-            sp.BorderBrush = LiveCardBorder;
-            sp.BorderThickness = bt;
-            sp.CornerRadius = cr;
-            sp.Padding = pad;
-        }
-        return panel;
+        });
     }
 
     public static (Grid Container, TextBlock[] Labels, TextBlock[] Values, Action<double> ApplyWidth) CreateKpiStrip(
-        int count,
-        double wrapBelowWidth = 660,
-        UIElement[]? customValueElements = null)
-    {
-        var grid = new Grid { ColumnSpacing = 8, RowSpacing = 0 };
-        for (var i = 0; i < count; i++)
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var labels = new TextBlock[count];
-        var values = new TextBlock[count];
-        var cards = new Border[count];
-        for (var i = 0; i < count; i++)
-        {
-            labels[i] = new TextBlock { FontSize = 11.5, Foreground = LiveSubtleText, TextTrimming = TextTrimming.CharacterEllipsis };
-            values[i] = new TextBlock { FontSize = 18, FontWeight = FontWeights.Bold, Foreground = LivePrimaryText, TextTrimming = TextTrimming.CharacterEllipsis };
-            var valHost = customValueElements != null && i < customValueElements.Length && customValueElements[i] != null
-                ? customValueElements[i]
-                : values[i];
-            cards[i] = MakePanel(new StackPanel { Spacing = 3, Children = { labels[i], valHost } }, new Thickness(12, 8, 12, 8));
-            Grid.SetColumn(cards[i], i);
-            Grid.SetRow(cards[i], 0);
-            grid.Children.Add(cards[i]);
+        int count, double wrapBelow = 660, UIElement[]? customVals = null, double valSize = 18, bool valSemi = false, string initVal = "") {
+        var g = CreateStarGrid(count, count >= 4 ? count * 2 : count, 8); g.RowSpacing = 0;
+        TextBlock[] labels = new TextBlock[count], values = new TextBlock[count]; var cards = new Border[count];
+        for (var i = 0; i < count; i++) {
+            labels[i] = Txt(size: 11.5, subtle: true, ellipsis: true);
+            values[i] = Txt(initVal, valSize, bold: !valSemi, semi: valSemi, ellipsis: true);
+            var ve = customVals != null && i < customVals.Length && customVals[i] != null ? customVals[i] : values[i];
+            cards[i] = MakePanel(VStack(3, labels[i], ve), new(12, 8, 12, 8)); SetPos(cards[i], 0, i); g.Children.Add(cards[i]);
         }
-
         var wrapped = false;
-        void ApplyWidth(double width)
-        {
-            if (width <= 0) return;
-            var shouldWrap = count >= 4 && width < wrapBelowWidth;
-            if (shouldWrap == wrapped) return;
-            wrapped = shouldWrap;
-            var targetCols = shouldWrap ? 2 : count;
-            var targetRows = shouldWrap ? (count + 1) / 2 : 1;
-            while (grid.ColumnDefinitions.Count < targetCols)
-                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            while (grid.RowDefinitions.Count < targetRows)
-                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            for (var i = 0; i < count; i++)
-            {
-                Grid.SetRow(cards[i], shouldWrap ? i / 2 : 0);
-                Grid.SetColumn(cards[i], shouldWrap ? i % 2 : i);
-            }
-            while (grid.ColumnDefinitions.Count > targetCols)
-                grid.ColumnDefinitions.RemoveAt(grid.ColumnDefinitions.Count - 1);
-            while (grid.RowDefinitions.Count > targetRows)
-                grid.RowDefinitions.RemoveAt(grid.RowDefinitions.Count - 1);
-            grid.RowSpacing = shouldWrap ? 8 : 0;
-        }
-
-        return (grid, labels, values, ApplyWidth);
+        return (g, labels, values, w => {
+            var wrap = w < wrapBelow; if (w <= 0 || count < 4 || wrap == wrapped) return; wrapped = wrap; g.RowSpacing = wrap ? 8 : 0;
+            for (var i = 0; i < count; i++) SetPos(cards[i], wrap ? i / 2 : 0, wrap ? (i % 2) * 2 : i, wrap ? 2 : 1);
+        });
     }
 
-    public static (Grid Header, Action<double> ApplyWidth) CreateReflowHeaderBar(
-        FrameworkElement left, FrameworkElement right, double wrapBelowWidth = 680, double columnSpacing = 10, double rowSpacing = 8)
-    {
-        left.VerticalAlignment = right.VerticalAlignment = VerticalAlignment.Center;
-        var grid = Cols("1*,Auto", columnSpacing, left, right);
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid.SetRow(left, 0); Grid.SetRow(right, 0);
-        return (grid, CreateReflowWrapHandler(grid, right, 2, wrapBelowWidth, rowSpacing, spanLeftOnWrap: left));
-    }
-
-    public static Button CreateToolbarButton(string glyph, string label) => new()
-    {
-        Height = 32,
-        Padding = new Thickness(10, 0, 10, 0),
-        Content = HStack(6, FluentIcon(glyph, 13), Txt(label, 12.5))
-    };
-
-    public static (SelectorBar Bar, SelectorBarItem[] Items, Action<IReadOnlyList<string>?, string?> Sync) CreateSelectorBar(
-        (string Key, string? Glyph)[] specs, string initialKey, Action<string, int> onSelect,
-        double fontSize = 14, Thickness? itemPadding = null)
-    {
-        var bar = new SelectorBar { VerticalAlignment = VerticalAlignment.Center };
-        var items = new SelectorBarItem[specs.Length];
+    public static (SelectorBar Bar, SelectorBarItem[] Items, Action<string[]?, string?> Sync) CreateSelectorBar(
+        (string Key, string? Glyph)[] specs, string initKey, Action<string, int> onSel, double fontSize = 14, Thickness? itemPadding = null) {
+        var bar = new SelectorBar { VerticalAlignment = VAlign.Center };
+        var items = Array.ConvertAll(specs, s => {
+            var it = new SelectorBarItem { Tag = s.Key, FontSize = fontSize };
+            if (!string.IsNullOrEmpty(s.Glyph)) it.Icon = FluentIcon(s.Glyph, 16);
+            if (itemPadding.HasValue) it.Padding = itemPadding.Value; bar.Items.Add(it); return it;
+        });
         var suppress = true;
-        SelectorBarItem? initial = null;
-        for (var i = 0; i < specs.Length; i++)
-        {
-            var item = new SelectorBarItem { Tag = specs[i].Key, FontSize = fontSize };
-            if (!string.IsNullOrEmpty(specs[i].Glyph)) item.Icon = FluentIcon(specs[i].Glyph!, 16);
-            if (itemPadding.HasValue) item.Padding = itemPadding.Value;
-            items[i] = item;
-            bar.Items.Add(item);
-            if (string.Equals(specs[i].Key, initialKey, StringComparison.Ordinal)) initial = item;
-        }
-        bar.SelectedItem = initial ?? (items.Length > 0 ? items[0] : null);
-        bar.SelectionChanged += (_, _) =>
-        {
-            if (suppress || bar.SelectedItem is not SelectorBarItem { Tag: string key } sel) return;
-            onSelect(key, bar.Items.IndexOf(sel));
+        bar.SelectedItem = Array.Find(items, it => it.Tag as string == initKey) ?? (items.Length > 0 ? items[0] : null);
+        bar.SelectionChanged += (_, _) => {
+            if (!suppress && bar.SelectedItem is SelectorBarItem { Tag: string k } sel) onSel(k, bar.Items.IndexOf(sel));
         };
         suppress = false;
-
-        void Sync(IReadOnlyList<string>? labels, string? selectedKey)
-        {
+        return (bar, items, (labels, selKey) => {
             suppress = true;
-            try
-            {
-                if (labels != null)
-                    for (var i = 0; i < items.Length && i < labels.Count; i++) items[i].Text = labels[i];
-                if (selectedKey != null)
-                    foreach (var it in items)
-                        if (it.Tag is string k && string.Equals(k, selectedKey, StringComparison.Ordinal)) { bar.SelectedItem = it; break; }
-            }
-            finally { suppress = false; }
-        }
-        return (bar, items, Sync);
+            try {
+                if (labels != null) for (var i = 0; i < Min(items.Length, labels.Length); i++) items[i].Text = labels[i];
+                if (selKey != null && Array.Find(items, it => it.Tag as string == selKey) is { } m) bar.SelectedItem = m;
+            } finally { suppress = false; }
+        });
     }
 
     public static (ComboBox Combo, Action<bool, string?> Sync) CreateLocalizedComboBox(
-        (string Key, string Zh, string En)[] options, string initialKey, Action<string> onSelect, double width = 176)
-    {
-        var combo = new ComboBox
-        {
-            Height = 32, MinHeight = 32, FontSize = 13, CornerRadius = new CornerRadius(6),
-            VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center
-        };
-        if (width > 0) combo.Width = width;
-        else if (width < 0) combo.MinWidth = -width;
-
-        var items = new ComboBoxItem[options.Length];
-        var initIdx = 0;
-        for (var i = 0; i < options.Length; i++)
-        {
-            items[i] = new ComboBoxItem { Content = options[i].Zh, Tag = options[i].Key };
-            combo.Items.Add(items[i]);
-            if (string.Equals(options[i].Key, initialKey, StringComparison.OrdinalIgnoreCase)) initIdx = i;
-        }
-        var suppress = true;
-        bool? appliedIsEn = null;
-        combo.SelectedIndex = initIdx;
-        combo.SelectionChanged += (_, _) =>
-        {
-            if (suppress) return;
-            if (combo.SelectedItem is ComboBoxItem { Tag: string key }) onSelect(key);
-        };
+        (string Key, string Zh, string En)[] opts, string initKey, Action<string> onSel, double width = 176) {
+        var combo = CompactCtrl(new ComboBox()); if (width > 0) combo.Width = width; else if (width < 0) combo.MinWidth = -width;
+        var items = Array.ConvertAll(opts, o => { var it = new ComboBoxItem { Content = o.Zh, Tag = o.Key }; combo.Items.Add(it); return it; });
+        var suppress = true; bool? appliedEn = null; int FindIdx(string k) => Max(0, Array.FindIndex(opts, o => EqI(o.Key, k)));
+        combo.SelectedIndex = FindIdx(initKey);
+        combo.SelectionChanged += (_, _) => { if (!suppress && combo.SelectedItem is ComboBoxItem { Tag: string k }) onSel(k); };
         suppress = false;
-
-        void Sync(bool isEn, string? selectedKey)
-        {
+        return (combo, (en, selKey) => {
             suppress = true;
-            try
-            {
-                if (appliedIsEn != isEn)
-                {
-                    appliedIsEn = isEn;
-                    for (var i = 0; i < options.Length; i++) items[i].Content = isEn ? options[i].En : options[i].Zh;
-                }
-                if (selectedKey != null)
-                {
-                    var idx = 0;
-                    for (var i = 0; i < options.Length; i++)
-                        if (string.Equals(options[i].Key, selectedKey, StringComparison.OrdinalIgnoreCase)) { idx = i; break; }
-                    if (combo.SelectedIndex != idx) combo.SelectedIndex = idx;
-                }
-            }
-            finally { suppress = false; }
-        }
-        return (combo, Sync);
+            try {
+                if (appliedEn != en) { appliedEn = en; for (var i = 0; i < opts.Length; i++) items[i].Content = en ? opts[i].En : opts[i].Zh; }
+                if (selKey != null && FindIdx(selKey) is var idx && combo.SelectedIndex != idx) combo.SelectedIndex = idx;
+            } finally { suppress = false; }
+        });
     }
 
-    public static Button CreateActionButton(
-        string? glyph, string label, out TextBlock labelBlock, out ProgressRing? ring, out FontIcon? icon,
-        bool withRing = false, bool accent = false, string? accessKey = null)
-    {
-        labelBlock = new TextBlock { Text = label, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
-        if (!accent) labelBlock.Foreground = LivePrimaryText;
-        ring = withRing ? new ProgressRing { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center } : null;
-        icon = !string.IsNullOrEmpty(glyph) ? FluentIcon(glyph, 13) : null;
-        if (icon != null) icon.VerticalAlignment = VerticalAlignment.Center;
-        var sp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        if (ring != null) sp.Children.Add(ring);
-        if (icon != null) sp.Children.Add(icon);
-        sp.Children.Add(labelBlock);
-        var btn = new Button
-        {
-            Height = 32, MinHeight = 32, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(6),
-            VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, Content = sp
-        };
-        if (accent && TryGetStyle("AccentButtonStyle") is { } style) btn.Style = style;
-        if (!string.IsNullOrEmpty(accessKey)) btn.AccessKey = accessKey;
-        return btn;
+    public static Button CreateActionButton(string? glyph, string label, out TextBlock labelBlock, out ProgressRing? ring,
+        out FontIcon? icon, bool withRing = false, bool accent = false, string? accessKey = null,
+        bool bold = false, double fontSize = 12.5, Thickness? padding = null) {
+        labelBlock = new() { Text = label, FontSize = fontSize, VerticalAlignment = VAlign.Center };
+        if (bold) labelBlock.FontWeight = FontWeights.SemiBold; if (!accent) labelBlock.Foreground = Pal[6];
+        ring = withRing ? MakeProgressRing(14) : null;
+        icon = !string.IsNullOrEmpty(glyph) ? Align(FluentIcon(glyph, 13), v: VAlign.Center) : null;
+        var btn = MakeBtn(accent: accent, padding: padding ?? new(10, 0, 10, 0));
+        btn.Content = HStack(6, ring, icon, labelBlock); if (!string.IsNullOrEmpty(accessKey)) btn.AccessKey = accessKey; return btn;
     }
-
-    public static T MakeCompactIconLabelButton<T>(string glyph, string? accessKey, out TextBlock label) where T : ContentControl, new()
-    {
-        label = new TextBlock { FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
-        var icon = FluentIcon(glyph, 13);
-        icon.VerticalAlignment = VerticalAlignment.Center;
-        var btn = new T
-        {
-            Height = 32, MinHeight = 32, Padding = new Thickness(9, 0, 9, 0), CornerRadius = new CornerRadius(6),
-            VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center,
-            Content = HStack(5, icon, label)
-        };
-        if (!string.IsNullOrEmpty(accessKey)) btn.AccessKey = accessKey;
-        return btn;
+    public static T MakeCompactIconLabelButton<T>(string glyph, string? accessKey, out TextBlock label) where T : ContentControl, new() {
+        label = new() { FontSize = 12.5, VerticalAlignment = VAlign.Center };
+        var btn = CompactCtrl(new T { Content = HStack(5, Align(FluentIcon(glyph, 13), v: VAlign.Center), label) }, new(9, 0, 9, 0), 12.5);
+        if (!string.IsNullOrEmpty(accessKey)) btn.AccessKey = accessKey; return btn;
     }
-
-    public static Button MakeIconButton(string glyph, out FontIcon icon, double iconSize = 12, double boxSize = 32, bool transparent = false)
-    {
-        icon = FluentIcon(glyph, iconSize);
-        var btn = new Button
-        {
-            Width = boxSize, Height = boxSize, MinWidth = boxSize, MinHeight = boxSize,
-            Padding = new Thickness(0), CornerRadius = new CornerRadius(6),
-            VerticalAlignment = VerticalAlignment.Center, Content = icon
-        };
-        if (transparent)
-        {
-            btn.BorderThickness = new Thickness(0);
-            btn.Background = BrushOf(Microsoft.UI.Colors.Transparent);
-        }
-        return btn;
+    public static Button MakeIconButton(string glyph, out FontIcon icon, double iconSize = 12, double boxSize = 32, bool transparent = false) {
+        var btn = new Button { Width = boxSize, Height = boxSize, MinWidth = boxSize, MinHeight = boxSize, Padding = new(0),
+            CornerRadius = new(6), VerticalAlignment = VAlign.Center, Content = icon = FluentIcon(glyph, iconSize) };
+        if (transparent) (btn.BorderThickness, btn.Background) = (new(0), TransparentBrush); return btn;
     }
-
-    public static TextBox CreateCompactTextBox(double minWidth = 0)
-    {
-        var tb = new TextBox
-        {
-            Height = 32, MinHeight = 32, FontSize = 13, Padding = new Thickness(10, 5, 10, 5),
-            VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center,
-            CornerRadius = new CornerRadius(6)
-        };
-        if (minWidth > 0) tb.MinWidth = minWidth;
-        return tb;
+    public static TextBox CreateCompactTextBox(double minWidth = 0) {
+        var tb = CompactCtrl(new TextBox(), new(10, 5, 10, 5)); if (minWidth > 0) tb.MinWidth = minWidth; return tb;
     }
-
-    public static CommandBar CreateCommandBar(params ICommandBarElement[] commands)
-    {
-        var bar = new CommandBar
-        {
-            DefaultLabelPosition = CommandBarDefaultLabelPosition.Right,
-            Background = BrushOf(Microsoft.UI.Colors.Transparent),
-            OverflowButtonVisibility = CommandBarOverflowButtonVisibility.Auto,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        foreach (var c in commands) bar.PrimaryCommands.Add(c);
-        return bar;
+    public static CommandBar CreateCommandBar(params ICommandBarElement[] commands) {
+        var bar = new CommandBar { DefaultLabelPosition = CommandBarDefaultLabelPosition.Right, Background = TransparentBrush,
+            OverflowButtonVisibility = CommandBarOverflowButtonVisibility.Auto, VerticalAlignment = VAlign.Center };
+        foreach (var c in commands) bar.PrimaryCommands.Add(c); return bar;
     }
-
+    public static Grid StyleCardPanel(Grid g, Thickness? padding = null, double cornerRadius = 6) {
+        (g.Background, g.BorderBrush, g.BorderThickness, g.CornerRadius, g.Padding) =
+            (Pal[1], Pal[3], new(1), new(cornerRadius), padding ?? new(10, 6, 10, 6));
+        return g;
+    }
     internal static (ItemsRepeater Repeater, PooledElementFactory Factory) CreatePooledRepeater<TRow>(
-        Func<TRow> createRow, Action<TRow, int> bindRow, Action<TRow>? clearRow = null, double spacing = 4, int maxPool = 16)
-        where TRow : UIElement
-    {
+        Func<TRow> createRow, Action<TRow, int> bindRow, Action<TRow>? clearRow = null, double spacing = 4, int maxPool = 16) where TRow : UIElement {
         var factory = new PooledElementFactory(() => createRow(), clearRow != null ? el => { if (el is TRow r) clearRow(r); } : null, maxPool);
-        var repeater = new ItemsRepeater { Layout = new StackLayout { Spacing = spacing }, ItemTemplate = factory };
-        repeater.ElementPrepared += (_, e) => { if (e.Element is TRow r) bindRow(r, e.Index); };
-        if (clearRow != null) repeater.ElementClearing += (_, e) => { if (e.Element is TRow r) clearRow(r); };
-        return (repeater, factory);
+        var rep = new ItemsRepeater { Layout = new StackLayout { Spacing = spacing }, ItemTemplate = factory };
+        rep.ElementPrepared += (_, e) => { if (e.Element is TRow r) bindRow(r, e.Index); };
+        if (clearRow != null) rep.ElementClearing += (_, e) => { if (e.Element is TRow r) clearRow(r); }; return (rep, factory);
     }
-
-    public static void SyncRepeaterWithEmpty(
-        ItemsRepeater repeater, Border emptyHost, int count, ref int boundCount,
-        double minHeight, string emptyMessage, Action<UIElement, int> bindRealized)
-    {
-        if (count == 0)
-        {
-            boundCount = 0;
-            repeater.ItemsSource = null;
-            repeater.MinHeight = 0;
-            repeater.Visibility = Visibility.Collapsed;
-            emptyHost.Child = MakeEmptyPanel(emptyMessage);
-            emptyHost.Visibility = Visibility.Visible;
-            return;
+    public static void SyncRepeater(ItemsRepeater rep, int newCount, ref int lastCount, Action<UIElement, int> bind) {
+        if (newCount == lastCount && newCount > 0) { for (var i = 0; i < newCount; i++) if (rep.TryGetElement(i) is { } el) bind(el, i); return; }
+        lastCount = newCount; rep.ItemsSource = AotItemsVector.FromCount(newCount);
+    }
+    public static void SyncRepeaterWithEmpty(ItemsRepeater rep, Border emptyHost, int count, ref int boundCount,
+        double minHeight, string emptyMsg, Action<UIElement, int> bind) {
+        if (count == 0) {
+            boundCount = 0; rep.ItemsSource = null; rep.MinHeight = 0; rep.Visibility = Collapsed;
+            emptyHost.Child = MakeEmptyPanel(emptyMsg); emptyHost.Visibility = Visible; return;
         }
-        emptyHost.Visibility = Visibility.Collapsed;
-        repeater.MinHeight = minHeight;
-        repeater.Visibility = Visibility.Visible;
-        SyncRepeater(repeater, count, ref boundCount, bindRealized);
+        emptyHost.Visibility = Collapsed; rep.MinHeight = minHeight; rep.Visibility = Visible; SyncRepeater(rep, count, ref boundCount, bind);
     }
-
-    public static MenuFlyoutItem MakeBoundMenuItem(string? glyph, Action onClick, bool danger = false)
-    {
-        var item = new MenuFlyoutItem();
-        if (!string.IsNullOrEmpty(glyph)) item.Icon = FluentIcon(glyph, 14);
-        if (danger) item.Foreground = BrushOf(AccessibleDangerColor());
-        item.Click += (_, _) => onClick();
-        return item;
+    public static void ShowContextFlyoutAt(MenuFlyout flyout, UIElement target, ContextRequestedEventArgs args) {
+        var opts = new FlyoutShowOptions(); if (args.TryGetPosition(target, out var pt)) opts.Position = pt;
+        flyout.ShowAt(target, opts); args.Handled = true;
     }
-
-    public static MenuFlyoutItem MakeAsyncMenuItem(string text, string? glyph, DartController ctrl, Func<Task> onClickAsync, bool danger = false) =>
-        MakeMenuItem(text, glyph, () => _ = RunSafeAsync(ctrl, onClickAsync), danger);
-
-    public static void ShowContextFlyoutAt(MenuFlyout flyout, UIElement target, ContextRequestedEventArgs args)
-    {
-        var opts = new FlyoutShowOptions();
-        if (args.TryGetPosition(target, out var pt)) opts.Position = pt;
-        flyout.ShowAt(target, opts);
-        args.Handled = true;
-    }
-
-    public static void ReflowGrid(Grid g, bool compact, ReadOnlySpan<double> weights, ReadOnlySpan<FrameworkElement> items)
-    {
-        g.ColumnDefinitions.Clear();
-        g.RowDefinitions.Clear();
-        if (compact)
-        {
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            for (var i = 0; i < items.Length; i++)
-            {
-                g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                Grid.SetRow(items[i], i); Grid.SetColumn(items[i], 0);
-            }
+    public static void ReflowGrid(Grid g, bool compact, ReadOnlySpan<double> weights, ReadOnlySpan<FrameworkElement> items) {
+        g.ColumnDefinitions.Clear(); g.RowDefinitions.Clear();
+        if (compact) {
+            g.ColumnDefinitions.Add(new() { Width = Star() });
+            for (var i = 0; i < items.Length; i++) { g.RowDefinitions.Add(new() { Height = GridLength.Auto }); SetPos(items[i], i, 0); } return;
         }
-        else
-        {
-            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            for (var i = 0; i < items.Length; i++)
-            {
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(weights[i], GridUnitType.Star) });
-                Grid.SetRow(items[i], 0); Grid.SetColumn(items[i], i);
-            }
-        }
+        g.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        for (var i = 0; i < items.Length; i++) { g.ColumnDefinitions.Add(new() { Width = Star(weights[i]) }); SetPos(items[i], 0, i); }
     }
-
-    public const int EntranceSettleWindowMs = 450;
-
-    public static void SetToolTipIfChanged(DependencyObject target, string? tip)
-    {
-        if (!string.Equals(ToolTipService.GetToolTip(target) as string, tip, StringComparison.Ordinal))
-            ToolTipService.SetToolTip(target, tip);
-    }
-
-    public static async Task<bool> WaitEntranceSettleAsync(long enteredTick, bool skip, Func<bool> stillValid, int windowMs = EntranceSettleWindowMs)
-    {
-        if (!skip && !App.CurrentApp.IsUiSelfTestMode && AreAnimationsEnabled())
-        {
-            var rem = windowMs - (Environment.TickCount64 - enteredTick);
-            if (rem > 0) await Task.Delay((int)rem);
-        }
-        return stillValid();
-    }
-
-    public static async Task<string?> ReadClipboardTextAsync()
-    {
-        try
-        {
-            var pkg = Clipboard.GetContent();
-            if (pkg != null && pkg.Contains(StandardDataFormats.Text))
-                return await pkg.GetTextAsync();
-        }
-        catch { }
+    public static void SetToolTipIfChanged(DependencyObject t, string? tip) { if (!Eq(ToolTipService.GetToolTip(t) as string, tip)) SetTip(t, tip); }
+    public static async Task<string?> ReadClipboardTextAsync() {
+        try { var pkg = Clipboard.GetContent(); if (pkg?.Contains(StandardDataFormats.Text) == true) return await pkg.GetTextAsync(); } catch { }
         return null;
     }
-
-    public static void TryOpenShellTarget(string pathOrUrl)
-    {
-        try { Process.Start(new ProcessStartInfo(pathOrUrl) { UseShellExecute = true }); } catch { }
+    public static void TryOpenShellTarget(string? pathOrUrl) {
+        if (!FileUtils.TryNormalizeSafeOpenTarget(pathOrUrl, out var safe)) return;
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(safe) { UseShellExecute = true }); } catch { }
     }
-
     public static (Grid Track, ColumnDefinition FillCol, ColumnDefinition RestCol, Border FillBar) CreateProportionalTrack(
-        Brush fillBrush,
-        double height = 4,
-        double cornerRadius = 2)
-    {
-        var fillCol = new ColumnDefinition { Width = new GridLength(0, GridUnitType.Star) };
-        var restCol = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
-        var track = new Grid
-        {
-            Height = height,
-            CornerRadius = new CornerRadius(cornerRadius),
-            Background = LiveSubCardBorder,
-            ColumnDefinitions = { fillCol, restCol }
-        };
-        var bar = new Border
-        {
-            Background = fillBrush,
-            CornerRadius = new CornerRadius(cornerRadius)
-        };
-        Grid.SetColumn(bar, 0);
-        track.Children.Add(bar);
-        return (track, fillCol, restCol, bar);
+        Brush fillBrush, double height = 4, double cornerRadius = 2) {
+        ColumnDefinition fill = new() { Width = Star(0) }, rest = new() { Width = Star() };
+        var bar = new Border { Background = fillBrush, CornerRadius = new(cornerRadius) };
+        var track = new Grid { Height = height, CornerRadius = new(cornerRadius), Background = Pal[4],
+            ColumnDefinitions = { fill, rest }, Children = { bar } };
+        return (track, fill, rest, bar);
     }
-
-    public static void SetProportionalTrack(ColumnDefinition fillCol, ColumnDefinition restCol, double ratio)
-    {
-        var clamped = Math.Clamp(ratio, 0.0, 1.0);
-        fillCol.Width = new GridLength(clamped, GridUnitType.Star);
-        restCol.Width = new GridLength(Math.Max(0.0001, 1.0 - clamped), GridUnitType.Star);
+    public static void SetProportionalTrack(ColumnDefinition fill, ColumnDefinition rest, double ratio) {
+        var c = Clamp(ratio, 0.0, 1.0); (fill.Width, rest.Width) = (Star(c), Star(Max(0.0001, 1.0 - c)));
     }
 }
 
-/// <summary>
-/// Cached zero-churn badge control for high-frequency polling rows and cards.
-/// Derives from Grid (Border is sealed in WinUI 3) to avoid wrapper overhead.
-/// </summary>
-internal sealed partial class BadgeSlot : Grid
-{
+internal sealed partial class AotItemsVector(int count, IReadOnlyList<string>? strings) : IList<object>, IReadOnlyList<object>, IList {
+    public static object? FromCount(int count) => count > 0 ? new AotItemsVector(count, null) : null;
+    public static object? FromStrings(IReadOnlyList<string>? s) => s is { Count: > 0 } ? new AotItemsVector(s.Count, s) : null;
+    public int Count => count; public object SyncRoot => this;
+    public bool IsReadOnly => true; public bool IsFixedSize => true; public bool IsSynchronized => false;
+    public object this[int i] {
+        get => (uint)i < (uint)count ? (strings != null ? strings[i] : i) : throw new ArgumentOutOfRangeException(nameof(i));
+        set => throw Ro();
+    }
+    object? IList.this[int i] { get => this[i]; set => throw Ro(); }
+    public int IndexOf(object? item) {
+        if (strings == null) return item is int idx && (uint)idx < (uint)count ? idx : -1;
+        if (item is not string target) return -1;
+        for (var i = 0; i < strings.Count; i++) if (UiKit.Eq(strings[i], target)) return i; return -1;
+    }
+    private static NotSupportedException Ro() => new();
+    public bool Contains(object? item) => IndexOf(item) >= 0;
+    public void CopyTo(object[] a, int i) { ArgumentNullException.ThrowIfNull(a); for (var k = 0; k < count; k++) a[i + k] = this[k]; }
+    public void CopyTo(Array a, int i) { ArgumentNullException.ThrowIfNull(a); for (var k = 0; k < count; k++) a.SetValue(this[k], i + k); }
+    public IEnumerator<object> GetEnumerator() { for (var i = 0; i < count; i++) yield return this[i]; }
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    public void Add(object item) => throw Ro(); int IList.Add(object? value) => throw Ro();
+    public void Clear() => throw Ro(); public void RemoveAt(int index) => throw Ro();
+    public void Insert(int i, object item) => throw Ro(); void IList.Insert(int i, object? value) => throw Ro();
+    public bool Remove(object item) => throw Ro(); void IList.Remove(object? value) => throw Ro();
+}
+
+internal sealed partial class BadgeSlot : Grid {
     private readonly TextBlock _label;
-    private string? _text;
-    private string? _status;
+    private string? _text, _status;
     private int _themeKey = -1;
-
-    public BadgeSlot(string text = "", string status = "neutral", double fontSize = 11)
-    {
-        CornerRadius = new CornerRadius(4);
-        Padding = new Thickness(6, 1.5, 6, 1.5);
-        VerticalAlignment = VerticalAlignment.Center;
-        _label = new TextBlock { FontSize = fontSize, FontWeight = FontWeights.SemiBold };
-        Children.Add(_label);
-        if (!string.IsNullOrEmpty(text))
-            Set(text, status);
+    public BadgeSlot(string text = "", string status = "neutral", double fontSize = 11, bool centerLabel = false) {
+        (CornerRadius, Padding, VerticalAlignment) = (new(4), new(6, 1.5, 6, 1.5), VAlign.Center);
+        _label = new() { FontSize = fontSize, FontWeight = FontWeights.SemiBold };
+        if (centerLabel) _label.HorizontalAlignment = HAlign.Center;
+        Children.Add(_label); if (!string.IsNullOrEmpty(text)) Set(text, status);
     }
-
-    public void Set(string text, string status = "neutral")
-    {
-        var themeKey = (UiKit.IsDarkTheme ? 1 : 0) | (UiKit.IsHighContrast ? 2 : 0);
-        if (themeKey == _themeKey &&
-            string.Equals(_status, status, StringComparison.Ordinal) &&
-            string.Equals(_text, text, StringComparison.Ordinal))
-        {
-            return;
-        }
-        _themeKey = themeKey;
-        _status = status;
-        _text = text;
-        var (fg, bg) = UiKit.GetBadgeColors(status);
-        Background = UiKit.BrushOf(bg);
-        BorderBrush = UiKit.IsHighContrast ? UiKit.LiveCardBorder : null;
-        BorderThickness = UiKit.IsHighContrast ? new Thickness(1) : new Thickness(0);
-        _label.Text = text;
-        _label.Foreground = UiKit.BrushOf(fg);
+    public void Set(string text, string status = "neutral") {
+        var tk = UiKit.ThemeKey; if (tk == _themeKey && UiKit.Eq(_status, status) && UiKit.Eq(_text, text)) return;
+        (_themeKey, _status, _text) = (tk, status, text); var (fg, bg) = UiKit.GetBadgeColors(status);
+        (Background, BorderBrush, BorderThickness) =
+            (UiKit.BrushOf(bg), UiKit.IsHighContrast ? UiKit.Pal[5] : null, new(UiKit.IsHighContrast ? 1 : 0));
+        (_label.Text, _label.Foreground) = (text, UiKit.BrushOf(fg));
     }
-
-    public void SetVisible(bool visible)
-    {
-        var target = visible ? Visibility.Visible : Visibility.Collapsed;
-        if (Visibility != target) Visibility = target;
-    }
+    public void SetVisible(bool visible) => UiKit.SetVis(this, visible);
 }
 
-/// <summary>
-/// Non-generic NativeAOT/CsWinRT-safe pooling IElementFactory for WinUI 3 ItemsRepeater.
-/// </summary>
-internal sealed partial class PooledElementFactory : IElementFactory
-{
-    private readonly Func<UIElement> _create;
-    private readonly Action<UIElement>? _onRecycle;
-    private readonly int _maxPool;
+internal sealed partial class PooledElementFactory(Func<UIElement> create, Action<UIElement>? onRecycle = null, int maxPool = 16) : IElementFactory {
+    private readonly int _maxPool = Max(0, maxPool);
     private readonly Stack<UIElement> _pool = new();
     private readonly HashSet<UIElement> _pooledSet = new(ReferenceEqualityComparer.Instance);
-
-    public PooledElementFactory(Func<UIElement> create, Action<UIElement>? onRecycle = null, int maxPool = 16)
-    {
-        _create = create;
-        _onRecycle = onRecycle;
-        _maxPool = Math.Max(0, maxPool);
-    }
-
     public int CreatedCount { get; private set; }
-
-    public UIElement GetElement(ElementFactoryGetArgs args)
-    {
-        while (_pool.Count > 0)
-        {
-            var candidate = _pool.Pop();
-            _pooledSet.Remove(candidate);
-            var parent = VisualTreeHelper.GetParent(candidate);
-            if (parent == null || ReferenceEquals(parent, args.Parent))
-                return candidate;
+    public UIElement GetElement(ElementFactoryGetArgs args) {
+        while (_pool.Count > 0) {
+            var c = _pool.Pop(); _pooledSet.Remove(c);
+            if (VisualTreeHelper.GetParent(c) is not { } p || ReferenceEquals(p, args.Parent)) return c;
         }
-        CreatedCount++;
-        return _create();
+        CreatedCount++; return create();
     }
-
-    public void RecycleElement(ElementFactoryRecycleArgs args)
-    {
+    public void RecycleElement(ElementFactoryRecycleArgs args) {
         if (args.Element is not { } el) return;
-        _onRecycle?.Invoke(el);
-        if (_pool.Count < _maxPool && _pooledSet.Add(el))
-            _pool.Push(el);
+        onRecycle?.Invoke(el); if (_pool.Count < _maxPool && _pooledSet.Add(el)) _pool.Push(el);
     }
+    public void TrimPool() { _pool.Clear(); _pooledSet.Clear(); }
+}
 
-    public void TrimPool()
-    {
-        _pool.Clear();
-        _pooledSet.Clear();
+public sealed partial class SettingsExpanderCard : Grid {
+    private readonly FontIcon? _chevronIcon;
+    private readonly StackPanel? _bodyHost, _lazyBodyStack;
+    private Action<StackPanel>? _populateOnExpand;
+    private readonly Action<bool>? _onExpandedChanged;
+    private bool _isExpanded;
+    private void PopulateLazyIfNeeded() {
+        if (_populateOnExpand is not { } pop || _lazyBodyStack == null) return;
+        _populateOnExpand = null; pop(_lazyBodyStack);
+    }
+    public bool IsExpanded {
+        get => _isExpanded;
+        set {
+            if (_bodyHost == null || _isExpanded == value) return;
+            _isExpanded = value; if (value) PopulateLazyIfNeeded();
+            UiKit.SetVis(_bodyHost, value); if (_chevronIcon != null) _chevronIcon.Glyph = value ? "\uE70E" : "\uE70D";
+            _onExpandedChanged?.Invoke(value);
+        }
+    }
+    internal SettingsExpanderCard(string glyph, string title, string desc, FrameworkElement? right, UIElement? bodyContent,
+        out TextBlock titleBlock, out TextBlock descBlock, bool isExpanded = false, bool canExpand = true,
+        Action<StackPanel>? populateOnExpand = null, Thickness? headerPadding = null,
+        Action<bool>? onExpandedChanged = null, bool policyStyle = false) {
+        (Background, BorderBrush, BorderThickness, CornerRadius, HorizontalAlignment) =
+            (UiKit.Pal[1], UiKit.Pal[3], new(1), new(8), HAlign.Stretch);
+        (_isExpanded, _populateOnExpand, _onExpandedChanged) = (canExpand && isExpanded, populateOnExpand, onExpandedChanged);
+        Button? chevron = null;
+        if (canExpand) {
+            chevron = UiKit.MakeIconButton(_isExpanded ? "\uE70E" : "\uE70D", out _chevronIcon, 12, 30, true);
+            _chevronIcon.Foreground = UiKit.Pal[7]; chevron.Click += (_, _) => IsExpanded = !IsExpanded;
+        }
+        var header = UiKit.BuildSettingsHeader(glyph, title, desc, right, out titleBlock, out descBlock,
+            policyStyle, canExpand ? () => IsExpanded = !IsExpanded : null, chevron);
+        if (chevron != null) AP.SetLabeledBy(chevron, titleBlock);
+        (header.MinHeight, header.Padding) = (headerPadding.HasValue ? 36 : 56, headerPadding ?? new(16, 10, 12, 10));
+        if (!canExpand) { Children.Add(header); return; }
+        UIElement body = populateOnExpand != null ? (_lazyBodyStack = new() { Spacing = 10 }) : (bodyContent ?? new Grid());
+        if (_isExpanded) PopulateLazyIfNeeded();
+        _bodyHost = new() { Visibility = _isExpanded ? Visible : Collapsed,
+            Children = { new Border { Height = 1, Background = UiKit.Pal[5] }, new Border { Padding = new(16, 10, 16, 12), Child = body } } };
+        Children.Add(UiKit.VStack(0, header, _bodyHost));
     }
 }

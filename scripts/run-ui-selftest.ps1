@@ -15,8 +15,8 @@ if ([string]::IsNullOrWhiteSpace($ExePath)) {
     }
 
     $candidates = @(
-        (Join-Path $RepoRoot "src\Dart.App\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\Dart.exe"),
-        (Join-Path $RepoRoot "src\Dart.App\bin\Release\net10.0-windows10.0.19041.0\win-x64\Dart.exe")
+        (Join-Path $RepoRoot "src\Dart.App\bin\x64\Release\net11.0-windows10.0.19041.0\win-x64\Dart.exe"),
+        (Join-Path $RepoRoot "src\Dart.App\bin\Release\net11.0-windows10.0.19041.0\win-x64\Dart.exe")
     )
     $ExePath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
@@ -39,7 +39,15 @@ try {
 
     $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
     if (-not $exited) {
-        try { $proc.Kill($true) } catch { }
+        try {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-Null
+            $ErrorActionPreference = $prevEap
+        } catch { }
+        try {
+            if (-not $proc.HasExited) { $proc.Kill() }
+        } catch { }
         throw "UI self-test timed out after ${TimeoutSeconds}s."
     }
 

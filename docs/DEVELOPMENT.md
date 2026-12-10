@@ -1,34 +1,35 @@
 # Development Guide
 
-This guide covers environment setup, building, debugging, testing, packaging, and contribution conventions for **Dart Network Control** (`.NET 10` + `WinUI 3`).
+This guide covers environment setup, building, debugging, testing, packaging, and contribution conventions for **Dart Network Control** (`.NET 11` + `WinUI 3`).
 
 ## 1. Prerequisites
 
 | Tool / SDK | Requirement | Purpose |
 | --- | --- | --- |
 | Windows | Windows 10 (19041+) or Windows 11 (`x64`) | Required for WinUI 3 / Windows App SDK & Win32 P/Invoke |
-| .NET SDK | `.NET 10` (`10.0.100+`, pinned in `global.json` with `rollForward: latestFeature`) | Compiling `Dart.Core`, `Dart.App`, and `Dart.Tests` |
+| .NET SDK | `.NET 11` (`11.0.100+`, pinned in `global.json` with `rollForward: latestFeature`) | Compiling `Dart.Core`, `Dart.App`, and `Dart.Tests` |
 | PowerShell | Windows PowerShell 5.1+ or PowerShell 7 (`pwsh`) | Running `scripts/*.ps1` |
 | Velopack CLI (`vpk`) | Pinned in `dotnet-tools.json` (`1.2.161`, restored via `dotnet tool restore`) | Installer & delta patch packaging (`Dart-win-Setup.exe`, `.nupkg`, `releases.win.json`) |
 | VS 2022/2026 C++ Build Tools | MSVC `link.exe` + Windows SDK | Required for default NativeAOT release publishing (`-p:EnableNativeAot=true`; optional when using `-CoreClr`) |
 
 Core NuGet dependencies (managed in project files and monitored by `.github/dependabot.yml`):
-- `Dart.Core`: `YamlDotNet` (`16.3.0`); exposes internal APIs to `Dart.Tests` via `<InternalsVisibleTo Include="Dart.Tests" />`
-- `Dart.App`: `Microsoft.WindowsAppSDK` (`1.7.250310001`), `Microsoft.Windows.SDK.BuildTools` (`10.0.26100.1742`), `Velopack` (`1.2.161`)
-- `Dart.Tests`: `Microsoft.NET.Test.Sdk`, `xunit`, `xunit.runner.visualstudio`
+- `Dart.Core`: `YamlDotNet` (`18.1.0`); exposes internal APIs to `Dart.Tests` via `<InternalsVisibleTo Include="Dart.Tests" />`
+- `Dart.App`: `Microsoft.WindowsAppSDK.WinUI` (`2.7.0`), `Microsoft.Windows.SDK.BuildTools` (`10.0.26100.9457`), `Velopack` (`1.2.161`)
+- `Dart.Tests`: `Microsoft.NET.Test.Sdk` (`18.12.0`), `xunit.v3` (`4.0.3`), `xunit.runner.visualstudio` (`4.0.2`)
 
 ## 2. Solution Layout
 
 ```text
 Dart.sln
-├─ Directory.Build.props           Shared version (1.1.0), LangVersion=latest, Nullable, Deterministic
-├─ global.json                     Pins .NET 10 SDK
+├─ Directory.Build.props           Shared version (3.0.0), LangVersion=latest, Nullable, Deterministic
+├─ global.json                     Pins .NET 11 SDK
 ├─ dotnet-tools.json               Pins local Velopack CLI (`vpk` 1.2.161)
 ├─ src/Dart.Core/                  AOT-compatible core library (zero UI dependencies)
 ├─ src/Dart.App/                   Unpackaged self-contained WinUI 3 x64 desktop application
-├─ tests/Dart.Tests/               xUnit unit & Mihomo live-validation test suite
+├─ tests/Dart.Tests/               xUnit unit & Fletch live-validation test suite
 ├─ scripts/
-│  ├─ fetch-core.ps1               Downloads & SHA-256-verifies Mihomo + MetaCubeX GeoData into bin/
+│  ├─ fetch-core.ps1               Downloads & SHA-256-verifies Fletch + unified 4-in-1 fletch.fgd GeoData into bin/
+│  ├─ build-fgd.ps1                Downloads or compiles unified 4-in-1 fletch.fgd GeoData into bin/fletch/
 │  ├─ run-ui-selftest.ps1          Runs isolated WinUI 3 lifecycle, theme, i18n & 400-log perf self-test
 │  ├─ build-installer.ps1          Publishes win-x64 portable ZIPs (full + no-core) & Velopack installer/delta packages into release/
 │  └─ release-metadata.ps1         Emits release/sbom.cdx.json (CycloneDX 1.5) and SHA256SUMS.txt
@@ -42,7 +43,7 @@ Dart.sln
 ### Initial Setup
 
 ```powershell
-# 1. Fetch verified Mihomo binary and GeoData into ./bin/mihomo
+# 1. Fetch verified Fletch binary and unified fletch.fgd GeoData into ./bin/fletch
 ./scripts/fetch-core.ps1
 
 # 2. Restore and build (Debug or Release)
@@ -65,13 +66,13 @@ dotnet run --project src/Dart.App/Dart.App.csproj -c Debug -- --data-dir ./.dev-
 | Argument | Behavior |
 | --- | --- |
 | `--data-dir <path>` | Uses a custom data directory instead of `%APPDATA%\Dart`; scopes single-instance mutex/event to that directory and skips unpackaged `AppNotificationManager` registration |
-| `--tab <key>` | Opens directly to a specific workspace tab (`dashboard`, `nodes`, `subs`, `rules`, `conns`, `logs`, `tools`, `settings`) |
+| `--tab <key>` | Opens directly to a specific workspace tab (`dashboard`, `nodes`, `groups`, `subs`, `rules`, `conns`, `dns`, `logs`, `tools`, `settings`) |
 | `--hidden` | Starts minimized to the system tray (used by Windows login auto-start when `SilentStart` is enabled) |
 | `--wait-pid <pid>` | Waits up to 10 seconds for a previous Dart process to exit during an elevated handoff (`AdminService.LaunchElevatedHandoff`) |
 | `--tun-service ...` | Internal `LocalSystem` Windows Service (`DartTunService`) entry point embedded in `Dart.exe` (managed by SCM; not for manual use) |
 | `--install-tun-service` / `--uninstall-tun-service` | Installs (with least-privilege user SID DACL) or removes the on-demand `DartTunService` Windows Service |
 | `--tun-helper ...` | Internal fallback headless elevated child-process entry point (one-time token auth; not for manual use) |
-| `--ui-selftest [report.json]` | Runs isolated automated WinUI 3 UI self-test (8-page lifecycle, BackStack, theme & language hot-switching, 400-log performance & windowing, Deep Sleep/restore) and writes a JSON report |
+| `--ui-selftest [report.json]` | Runs isolated automated WinUI 3 UI self-test (9-page / 10-route lifecycle, RawProfileEditor 2D scroll & multiline checks, BackStack, theme & language hot-switching, 400-log performance & windowing, Deep Sleep/restore) and writes a JSON report |
 
 ### IDE Debugging
 
@@ -81,11 +82,11 @@ dotnet run --project src/Dart.App/Dart.App.csproj -c Debug -- --data-dir ./.dev-
 ## 4. Testing
 
 ```powershell
-# Ensure ./bin/mihomo/mihomo.exe and GeoData exist first
+# Ensure ./bin/fletch/fletch.exe and fletch.fgd exist first
 ./scripts/fetch-core.ps1
 
 # Run full unit test suite
-dotnet test tests/Dart.Tests/Dart.Tests.csproj -c Release -p:Platform=x64
+dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release -p:Platform=x64
 
 # Run isolated WinUI 3 UI self-test (lifecycle, theme, i18n, 400-log perf)
 ./scripts/run-ui-selftest.ps1
@@ -95,10 +96,13 @@ Test suites in `tests/Dart.Tests/`:
 - **`AppVersionTests.cs`**: Dynamic assembly version resolution (`AppConstants.AppVersion`) and `NormalizeVersionString` stripping of `+sha` metadata, `v` prefixes, and trailing `.0` revisions.
 - **`LegacyMigrationTests.cs`**: `LegacyInstallMigrationService` command-line parsing, Inno vs. NSIS detection, registry uninstall matching (excluding Velopack's own entry, Google Dart SDK, and `msiexec`), and silent uninstall argument formatting.
 - **`UiLogicAndRegressionTests.cs`**: `LogWindowPlanner` tail-windowing & O(shift) ring-buffer rotation plans, `CoreManager` 400-log cap/throughput bounds, `I18n` zh/en catalog completeness & formatters, and AOT JSON round-trip for `UiSelfTestReport`.
-- **`ParsersAndConverterTests.cs`**: Share-link parsing (`vmess`, `vless`, `trojan`, `ss`, `hysteria2`/`hy2`, `tuic`, `anytls`), region detection, policy group cycle-breaking/normalization, proxy-provider security validation, local rules engine, YAML scalar/schema edge cases, and **real `mihomo.exe -t` + live API validation** across TUN / DNS / routing-mode permutations.
+- **`ParsersAndConverterTests.cs`**: Share-link parsing (`vmess`, `vless` including Reality, `trojan`, `ss`, `hysteria2`/`hy2`, `tuic`, `anytls`), region detection, policy group cycle-breaking/normalization, proxy-provider security validation, local rules engine, YAML scalar/schema edge cases, and **real `fletch.exe --check` + live API validation** across TUN / DNS / routing-mode permutations.
 - **`StoreAndSmartEngineTests.cs`**: `AppStore` v4 split-payload persistence, backup/double-corrupt recovery & null sanitization, legacy Electron config & schema v0 migration, `ProfileHistoryStore` & `BackupService` round-trips, `SmartSelectionEngine` hysteresis / outage suppression / persistence, update tag comparison & secret redaction, `ElevatedTunHelper` / `DartTunService` (CLI switch detection, DACL SDDL, protected directory ACL & binary pinning, request path validation, deterministic Wintun GUIDs, Named Pipe identity verification), native `UwpLoopback` SID marshalling & `FirewallAPI` query, `TaskSchedulerCom` round-trips, `ShellFileDialogCom` probes, stalled-body timeout & empty Clash rule-set handling, and crash/TUN diagnostics.
+- **`FletchKernelIntegrationTests.cs`**: End-to-end live `fletch.exe` kernel lifecycle, native JSON logs, Smart failover & dial feedback, staged hot reload, split-horizon private DNS, and independent SHA-256 core updater verification.
+- **`BugAuditRegressionTests.cs` & `ComprehensiveAuditRegressionTests.cs`**: Targeted regression coverage for Named Pipe ACLs, YAML escaping & merge-key safety, DNS `MatchSpecificity` precedence, loopback HTTP 403 UA/route recovery, delay cache epoch isolation, and AOT serialization boundaries.
+- **`HotPathBenchmarkTests.cs`**: Deterministic 7-workload hot-path benchmark covering 50k-rule Clash YAML parsing, `CoreConfigBuilder.Build`, 40k region/pseudo-node evaluations, 20k local rules & share links, 128 KB secret redaction, 50k-rule route inspection, and 1,500-connection analytics + Smart selection (`DART_BENCH_OUT` JSON export).
 
-> **Note**: Tests that invoke `mihomo.exe -t` require `bin/mihomo/mihomo.exe`, `geoip.dat`, `geosite.dat`, and `country.mmdb` to be present (fetched by `./scripts/fetch-core.ps1`). When running tests in a clean checkout without bundled binaries, run `./scripts/fetch-core.ps1` beforehand.
+> **Note**: Tests that invoke `fletch.exe --check` require `bin/fletch/fletch.exe` and `bin/fletch/fletch.fgd` to be present (fetched by `./scripts/fetch-core.ps1`). When running tests in a clean checkout without bundled binaries, run `./scripts/fetch-core.ps1` beforehand.
 
 ## 5. Packaging & Release Pipeline
 
@@ -122,27 +126,27 @@ Test suites in `tests/Dart.Tests/`:
 ```
 
 Outputs generated in `release/` (ignored by Git):
-- `Dart-win-Setup.exe` *(Velopack wizard-free installer with bundled Mihomo & GeoData)*
+- `Dart-win-Setup.exe` *(Velopack wizard-free installer with bundled Fletch & GeoData)*
 - `Dart-<version>-full.nupkg` and `Dart-<version>-delta.nupkg` *(when a prior Velopack release exists on GitHub)*
 - `releases.win.json` and `RELEASES` *(Velopack update feed metadata)*
-- `Dart.Portable.<version>.win-x64.zip` *(self-contained portable archive with bundled Mihomo & GeoData)*
+- `Dart.Portable.<version>.win-x64.zip` *(self-contained portable archive with bundled Fletch & GeoData)*
 - `Dart.Portable.<version>.win-x64-nocore.zip` *(self-contained portable archive without pre-bundled core/GeoData)*
 - `sbom.cdx.json` *(CycloneDX 1.5 SBOM generated from `bin/manifest.json`)*
 - `SHA256SUMS.txt`
 
-Note that `build-installer.ps1` bundles only whitelisted files from `bin/` (`manifest.json` and `mihomo/{mihomo.exe, geoip.dat, geosite.dat, country.mmdb, ASN.mmdb, geodata-meta.json}`), excluding stray local binaries and `cache.db`.
+Note that `build-installer.ps1` bundles only whitelisted files from `bin/` (`manifest.json` and `fletch/{fletch.exe, fletch.fgd}`), excluding stray local binaries and `cache.db`.
 
 For Velopack installs, `VelopackLifecycle` + `LegacyInstallMigrationService` automatically uninstall legacy Electron/NSIS (`0.9.x`) and Inno Setup (`1.0.x`) installations on first install while preserving `%APPDATA%\Dart` (and restoring shortcuts if NSIS removed them), and clean up `DartTunService` and `Dart-AutoStart` on uninstall.
 
 ### CI / GitHub Actions
 
-- **`.github/workflows/ci.yml`**: Runs on pushes to `main` and `CW` and on pull requests (`windows-2025`): `build-and-test` runs `.NET 10` restore, Release x64 build, xUnit suite, and `./scripts/run-ui-selftest.ps1 -NoBuild`; `native-aot-verify` publishes with `-p:EnableNativeAot=true` and runs `./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe`.
-- **`.github/workflows/release.yml`**: Runs on `v*` tags or manual `workflow_dispatch` (optional `mihomo_version`, `tag`, `prerelease`, `publish`). Restores `vpk` via `dotnet tool restore`, runs `./scripts/build-installer.ps1 -Version $ver -NativeAot -SkipTests -SkipFetchCore -GitHubToken $env:GH_TOKEN` to build NativeAOT portable ZIPs, Velopack installer/delta packages, SBOM, and `SHA256SUMS.txt`, runs `./scripts/run-ui-selftest.ps1 -ExePath publish/Dart/Dart.exe` to gate the release binary, and publishes all `release/*` assets to GitHub Releases.
+- **`.github/workflows/ci.yml`**: Runs on pushes to `main` and `CW` and on pull requests (`windows-2025`): `build-and-test` runs `.NET 11` restore, Release x64 build, xUnit suite, and `./scripts/run-ui-selftest.ps1 -NoBuild`; `native-aot-verify` publishes with `-p:EnableNativeAot=true` and runs `./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe`.
+- **`.github/workflows/release.yml`**: Runs via manual `workflow_dispatch` (optional `fletch_version`, `tag`, `draft`, `prerelease`, `publish`). Restores `vpk` via `dotnet tool restore`, runs `./scripts/build-installer.ps1 -Version $ver -NativeAot -SkipTests -SkipFetchCore -GitHubToken $env:GH_TOKEN` to build NativeAOT portable ZIPs, Velopack installer/delta packages, SBOM, and `SHA256SUMS.txt`, runs `./scripts/run-ui-selftest.ps1 -ExePath publish/Dart/Dart.exe` to gate the release binary, and publishes all `release/*` assets to GitHub Releases.
 
 ## 6. Coding & Repository Conventions
 
 1. **AOT & Trimming Safety (`IsAotCompatible = true`)**:
-   - Never use reflection-based `JsonSerializer.Serialize/Deserialize` calls without `DartJsonContext` (`src/Dart.Core/Serialization/DartJsonContext.cs`). Whenever adding or modifying a persisted or HTTP DTO, register a `[JsonSerializable(typeof(...))]` entry on `DartJsonContext`.
+   - Never use reflection-based `JsonSerializer.Serialize/Deserialize` calls without `DartJsonContext` (`src/Dart.Core/Serialization/FlexibleJsonConverters.cs`). Whenever adding or modifying a persisted or HTTP DTO, register a `[JsonSerializable(typeof(...))]` entry on `DartJsonContext`.
    - Use `[GeneratedRegex(...)]` source-generated regular expressions instead of runtime-compiled regexes where possible.
    - Avoid reflection-based XAML `{Binding}` in `Dart.App`.
 2. **UI & Core Separation**:
@@ -152,4 +156,4 @@ For Velopack installs, `VelopackLifecycle` + `LegacyInstallMigrationService` aut
    - Add both `zh` and `en` entries in `src/Dart.Core/Localization/I18n.cs` for every user-facing label, dialog, and error message.
 4. **Line Endings & Git Hygiene**:
    - `.gitattributes` enforces LF (`eol=lf`) for text files. Keep `.cs`, `.xaml`, `.ps1`, `.md`, and `.json` files UTF-8 without BOM.
-   - Never commit `bin/mihomo/`, `publish/`, `release/`, `backups/`, `*.pdf`, or project `bin/`/`obj/` outputs (configured in `.gitignore`).
+   - Never commit `bin/fletch/`, `publish/`, `release/`, `backups/`, `*.pdf`, or project `bin/`/`obj/` outputs (configured in `.gitignore`).

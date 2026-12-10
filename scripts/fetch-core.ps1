@@ -2,12 +2,9 @@ param(
     [string]$FletchVersion = $env:FLETCH_VERSION,
     [string]$FletchRepo = $(if ($env:FLETCH_REPO) { $env:FLETCH_REPO } else { "blakebill/fletch" }),
     [string]$FletchRulesRepo = $(if ($env:FLETCH_RULES_REPO) { $env:FLETCH_RULES_REPO } else { "blakebill/fletch-rules" }),
-    [string]$MihomoVersion = $env:MIHOMO_VERSION,
-    [string]$Arch = $(if ($env:CORE_ARCH) { $env:CORE_ARCH } elseif ($env:MIHOMO_ARCH) { $env:MIHOMO_ARCH } else { "amd64" }),
+    [string]$Arch = $(if ($env:CORE_ARCH) { $env:CORE_ARCH } else { "amd64" }),
     [string]$GitHubToken = "",
-    [switch]$FletchOnly,
-    [switch]$SkipFletch,
-    [switch]$SkipMihomo
+    [switch]$AllowMissingFgd
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,21 +15,38 @@ try {
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BinDir = Join-Path $RepoRoot "bin"
 $FletchDir = Join-Path $BinDir "fletch"
-$MihomoDir = Join-Path $BinDir "mihomo"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-
-if ($FletchOnly) {
-    $SkipFletch = $false
-    $SkipMihomo = $true
-}
 
 $effectiveToken = if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $GitHubToken } else { $env:GITHUB_TOKEN }
 $Headers = @{ "User-Agent" = "dart-build" }
 if (-not [string]::IsNullOrWhiteSpace($effectiveToken)) { $Headers["Authorization"] = "Bearer $effectiveToken" }
 
-function Get-AssetSha256($asset) {
+function Get-Sha256FromSumsAsset($release, $assetName) {
+    if (-not $release -or -not $release.assets) { return $null }
+    $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" -or $_.name -eq "SHA256SUMS" } | Select-Object -First 1
+    if (-not $sumsAsset) { return $null }
+    try {
+        $resp = Invoke-WebRequest -Uri $sumsAsset.browser_download_url -UseBasicParsing -Headers @{ "User-Agent" = "dart-build" }
+        foreach ($line in ([string]$resp.Content -split "`r?`n")) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                $name = $Matches[2].Trim()
+                if ($name -eq $assetName -or (Split-Path -Leaf $name) -eq $assetName) {
+                    return $Matches[1].ToLowerInvariant()
+                }
+            }
+        }
+    } catch { }
+    return $null
+}
+
+function Get-AssetSha256($asset, $release = $null) {
     if ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
         return $Matches[1].ToLowerInvariant()
+    }
+    $fromSums = Get-Sha256FromSumsAsset $release $asset.name
+    if (-not [string]::IsNullOrWhiteSpace($fromSums)) {
+        return $fromSums
     }
     throw "Release asset $($asset.name) has no trusted SHA-256 digest."
 }
@@ -68,173 +82,115 @@ New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 $components = @()
 
 try {
-    if (-not $SkipFletch) {
-        New-Item -ItemType Directory -Force -Path $FletchDir | Out-Null
-        Write-Host "Resolving $FletchRepo release..."
-        $fletchReleases = Invoke-GitHubJson "https://api.github.com/repos/$FletchRepo/releases?per_page=50"
-        $selectedFletch = $fletchReleases | Where-Object {
-            -not $_.draft -and -not $_.prerelease -and
-            ($_.tag_name -match '^v?\d+\.\d+\.\d+$') -and
-            (-not $FletchVersion -or $_.tag_name.TrimStart('v').StartsWith($FletchVersion.TrimStart('v')))
-        } | Select-Object -First 1
+    New-Item -ItemType Directory -Force -Path $FletchDir | Out-Null
+    Write-Host "Resolving $FletchRepo release..."
+    $fletchReleases = Invoke-GitHubJson "https://api.github.com/repos/$FletchRepo/releases?per_page=50"
+    $reqFletch = if (-not [string]::IsNullOrWhiteSpace($FletchVersion)) { $FletchVersion.TrimStart('v') } else { "" }
+    $selectedFletch = $fletchReleases | Where-Object {
+        if ($_.draft -or $_.prerelease -or ($_.tag_name -notmatch '^v?\d+\.\d+\.\d+$')) { return $false }
+        if ([string]::IsNullOrWhiteSpace($reqFletch)) { return $true }
+        $ver = $_.tag_name.TrimStart('v')
+        return ($ver -ieq $reqFletch) -or
+               $ver.StartsWith("$reqFletch.", [StringComparison]::OrdinalIgnoreCase) -or
+               $ver.StartsWith("$reqFletch-", [StringComparison]::OrdinalIgnoreCase)
+    } | Select-Object -First 1
 
-        if (-not $selectedFletch) {
-            throw "No matching stable $FletchRepo release found (expected tag vX.Y.Z with asset fletch-windows-$Arch-vX.Y.Z.zip)."
-        }
-
-        $fletchVer = $selectedFletch.tag_name.TrimStart('v')
-        $fletchZipName = "fletch-windows-$Arch-v$fletchVer.zip"
-        $fletchZipAsset = $selectedFletch.assets | Where-Object { $_.name -eq $fletchZipName } | Select-Object -First 1
-        if (-not $fletchZipAsset) {
-            throw "Asset $fletchZipName not found in $FletchRepo release $($selectedFletch.tag_name)."
-        }
-
-        $fletchSha = Get-AssetSha256 $fletchZipAsset
-        $fletchStage = Join-Path $stageDir "fletch"
-        New-Item -ItemType Directory -Force -Path $fletchStage | Out-Null
-        $fletchZipPath = Join-Path $fletchStage $fletchZipName
-
-        Write-Host "Downloading $fletchZipName..."
-        Invoke-WebRequest -Uri $fletchZipAsset.browser_download_url -OutFile $fletchZipPath -Headers @{ "User-Agent" = "dart-build" }
-        Assert-Sha256 $fletchZipPath $fletchSha
-
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($fletchZipPath, $fletchStage)
-        $fletchExeFile = Get-ChildItem -Path $fletchStage -Filter "fletch*.exe" -Recurse | Select-Object -First 1
-        if (-not $fletchExeFile) {
-            throw "fletch.exe not found after extracting $fletchZipName"
-        }
-
-        $fletchTarget = Join-Path $FletchDir "fletch.exe"
-        Copy-Item $fletchExeFile.FullName $fletchTarget -Force
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        $fletchVerOut = @(& $fletchTarget --version 2>&1)
-        $fletchVerCode = $LASTEXITCODE
-        $ErrorActionPreference = $prevEap
-        $fletchVerLine = [string]($fletchVerOut | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
-        if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($fletchVerLine)) {
-            throw "Extracted fletch.exe failed self-check (--version exit code $fletchVerCode)."
-        }
-        $fletchExeSha = (Get-FileHash -Path $fletchTarget -Algorithm SHA256).Hash.ToLowerInvariant()
-        Write-Host "Bundled Fletch v$fletchVer in $FletchDir ($fletchVerLine | sha256=$fletchExeSha)"
-
-        # Prefer prebuilt fletch.fgd.zst (+ optional ASN.mmdb) from blakebill/fletch-rules
-        try {
-            Write-Host "Resolving $FletchRulesRepo release for Fletch GeoData..."
-            $rulesRel = Invoke-GitHubJson "https://api.github.com/repos/$FletchRulesRepo/releases/latest"
-            $zstAsset = $rulesRel.assets | Where-Object { $_.name -eq "fletch.fgd.zst" } | Select-Object -First 1
-            if ($zstAsset) {
-                $zstSha = Get-AssetSha256 $zstAsset
-                $zstPath = Join-Path $fletchStage "fletch.fgd.zst"
-                Write-Host "Downloading fletch.fgd.zst ($($rulesRel.tag_name))..."
-                Invoke-WebRequest -Uri $zstAsset.browser_download_url -OutFile $zstPath -Headers @{ "User-Agent" = "dart-build" }
-                Assert-Sha256 $zstPath $zstSha
-                $fgdOut = Join-Path $FletchDir "fletch.fgd"
-                $prevEap = $ErrorActionPreference
-                $ErrorActionPreference = "Continue"
-                $unpackLines = @(& $fletchTarget geodata unpack $zstPath -o $fgdOut 2>&1)
-                $unpackCode = $LASTEXITCODE
-                $ErrorActionPreference = $prevEap
-                if ($unpackLines) { Write-Host ($unpackLines -join "`n") }
-                if ($unpackCode -ne 0) { throw "fletch geodata unpack failed (exit code $unpackCode)." }
-                $components += [ordered]@{
-                    type = "data"
-                    name = "fletch-rules-fgd"
-                    version = $rulesRel.tag_name.TrimStart('v')
-                    repository = "https://github.com/$FletchRulesRepo"
-                    asset = "fletch.fgd.zst"
-                    assetSha256 = $zstSha
-                    binaryPath = "fletch/fletch.fgd"
-                }
-            }
-        } catch {
-            Write-Warning "Skipping prebuilt $FletchRulesRepo fetch ($($_.Exception.Message)); will fall back if local GeoData is compiled."
-        }
-
-        $components += [ordered]@{
-            type = "application"
-            name = "fletch"
-            version = $fletchVer
-            repository = "https://github.com/$FletchRepo"
-            asset = $fletchZipName
-            assetSha256 = $fletchSha
-            binaryPath = "fletch/fletch.exe"
-        }
+    if (-not $selectedFletch) {
+        throw "No matching stable $FletchRepo release found (expected tag vX.Y.Z with asset fletch-windows-$Arch-vX.Y.Z.zip)."
     }
 
-    if (-not $SkipMihomo) {
-        New-Item -ItemType Directory -Force -Path $MihomoDir | Out-Null
-        Write-Host "Resolving blakebill/mihomo release..."
-        $releases = Invoke-GitHubJson "https://api.github.com/repos/blakebill/mihomo/releases?per_page=50"
-        $selected = $releases | Where-Object {
-            -not $_.draft -and -not $_.prerelease -and
-            ($_.tag_name -match '^v?\d+\.\d+\.\d+-dart\.\d+$') -and
-            (-not $MihomoVersion -or $_.tag_name.TrimStart('v').StartsWith($MihomoVersion.TrimStart('v')))
-        } | Select-Object -First 1
+    $fletchVer = $selectedFletch.tag_name.TrimStart('v')
+    $fletchZipName = "fletch-windows-$Arch-v$fletchVer.zip"
+    $fletchZipAsset = $selectedFletch.assets | Where-Object { $_.name -eq $fletchZipName } | Select-Object -First 1
+    if (-not $fletchZipAsset) {
+        throw "Asset $fletchZipName not found in $FletchRepo release $($selectedFletch.tag_name)."
+    }
 
-        if (-not $selected) { throw "No matching stable blakebill/mihomo release found." }
-        $ver = $selected.tag_name.TrimStart('v')
-        $zipName = "mihomo-windows-$Arch-v$ver.zip"
-        $zipAsset = $selected.assets | Where-Object { $_.name -eq $zipName } | Select-Object -First 1
-        if (-not $zipAsset) { throw "Asset $zipName not found in release $($selected.tag_name)." }
-        $zipSha = Get-AssetSha256 $zipAsset
+    $fletchSha = Get-AssetSha256 $fletchZipAsset $selectedFletch
+    $fletchStage = Join-Path $stageDir "fletch"
+    New-Item -ItemType Directory -Force -Path $fletchStage | Out-Null
+    $fletchZipPath = Join-Path $fletchStage $fletchZipName
 
-        $mihomoStage = Join-Path $stageDir "mihomo"
-        New-Item -ItemType Directory -Force -Path $mihomoStage | Out-Null
-        $zipPath = Join-Path $mihomoStage $zipName
+    Write-Host "Downloading $fletchZipName..."
+    Invoke-WebRequest -Uri $fletchZipAsset.browser_download_url -OutFile $fletchZipPath -Headers @{ "User-Agent" = "dart-build" }
+    Assert-Sha256 $fletchZipPath $fletchSha
 
-        Write-Host "Downloading $zipName..."
-        Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -Headers @{ "User-Agent" = "dart-build" }
-        Assert-Sha256 $zipPath $zipSha
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $mihomoStage)
-        $exe = Get-ChildItem -Path $mihomoStage -Filter "mihomo*.exe" -Recurse | Select-Object -First 1
-        if (-not $exe) { throw "mihomo.exe not found after extracting $zipName" }
-        Copy-Item $exe.FullName (Join-Path $MihomoDir "mihomo.exe") -Force
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($fletchZipPath, $fletchStage)
+    $fletchExeFile = Get-ChildItem -Path $fletchStage -Filter "fletch*.exe" -Recurse | Select-Object -First 1
+    if (-not $fletchExeFile) {
+        throw "fletch.exe not found after extracting $fletchZipName"
+    }
 
-        Write-Host "Resolving MetaCubeX/meta-rules-dat release..."
-        $geoRel = Invoke-GitHubJson "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/latest"
-        $geoMeta = [ordered]@{}
+    $fletchTarget = Join-Path $FletchDir "fletch.exe"
+    Copy-Item $fletchExeFile.FullName $fletchTarget -Force
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $fletchVerOut = @(& $fletchTarget --version 2>&1)
+    $fletchVerCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    $fletchVerLine = [string]($fletchVerOut | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
+    if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($fletchVerLine)) {
+        throw "Extracted fletch.exe failed self-check (--version exit code $fletchVerCode)."
+    }
+    $fletchExeSha = (Get-FileHash -Path $fletchTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "Bundled Fletch v$fletchVer in $FletchDir ($fletchVerLine | sha256=$fletchExeSha)"
+
+    $components += [ordered]@{
+        type = "application"
+        name = "fletch"
+        version = $fletchVer
+        repository = "https://github.com/$FletchRepo"
+        asset = $fletchZipName
+        assetSha256 = $fletchSha
+        binaryPath = "fletch/fletch.exe"
+    }
+
+    # Fetch prebuilt unified 4-in-1 fletch.fgd.zst from blakebill/fletch-rules
+    try {
+        Write-Host "Resolving $FletchRulesRepo release for Fletch GeoData..."
+        $rulesRel = Invoke-GitHubJson "https://api.github.com/repos/$FletchRulesRepo/releases/latest"
+        $zstAsset = $rulesRel.assets | Where-Object { $_.name -eq "fletch.fgd.zst" } | Select-Object -First 1
+        if (-not $zstAsset) {
+            throw "Release $($rulesRel.tag_name) in $FletchRulesRepo is missing fletch.fgd.zst."
+        }
+        $zstSha = Get-AssetSha256 $zstAsset $rulesRel
+        $zstPath = Join-Path $fletchStage "fletch.fgd.zst"
+        Write-Host "Downloading fletch.fgd.zst ($($rulesRel.tag_name))..."
+        Invoke-WebRequest -Uri $zstAsset.browser_download_url -OutFile $zstPath -Headers @{ "User-Agent" = "dart-build" }
+        Assert-Sha256 $zstPath $zstSha
+        $fgdOut = Join-Path $FletchDir "fletch.fgd"
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $unpackLines = @(& $fletchTarget geodata unpack $zstPath -o $fgdOut 2>&1)
+        $unpackCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if ($unpackLines) { Write-Host ($unpackLines -join "`n") }
+        if ($unpackCode -ne 0) { throw "fletch geodata unpack failed (exit code $unpackCode)." }
+
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $inspectLines = @(& $fletchTarget geodata inspect $fgdOut 2>&1)
+        $inspectCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        $inspectText = ($inspectLines | ForEach-Object { [string]$_ }) -join "`n"
+        if ($inspectCode -ne 0 -or ($inspectText -notmatch '"has_asn"\s*:\s*true')) {
+            throw "Unpacked fletch.fgd failed geodata inspect verification (exit code $inspectCode, requires has_asn=true)."
+        }
+
         $components += [ordered]@{
-            type = "application"
-            name = "mihomo"
-            version = $ver
-            repository = "https://github.com/blakebill/mihomo"
-            license = "GPL-3.0-only"
-            asset = $zipName
-            assetSha256 = $zipSha
-            binaryPath = "mihomo/mihomo.exe"
+            type = "data"
+            name = "fletch-rules-fgd"
+            version = $rulesRel.tag_name.TrimStart('v')
+            repository = "https://github.com/$FletchRulesRepo"
+            asset = "fletch.fgd.zst"
+            assetSha256 = $zstSha
+            binaryPath = "fletch/fletch.fgd"
         }
-
-        foreach ($file in @("geoip.dat", "geosite.dat", "country.mmdb")) {
-            $ga = $geoRel.assets | Where-Object { $_.name -eq $file } | Select-Object -First 1
-            $gSha = Get-AssetSha256 $ga
-            $dest = Join-Path $MihomoDir $file
-            Write-Host "Downloading $file..."
-            Invoke-WebRequest -Uri $ga.browser_download_url -OutFile $dest -Headers @{ "User-Agent" = "dart-build" }
-            Assert-Sha256 $dest $gSha
-            $geoMeta[$file] = [ordered]@{ updatedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
-            $components += [ordered]@{
-                type = "data"
-                name = "meta-rules-dat-$([IO.Path]::GetFileNameWithoutExtension($file))"
-                version = $geoRel.tag_name.TrimStart('v')
-                repository = "https://github.com/MetaCubeX/meta-rules-dat"
-                license = "GPL-3.0-only"
-                asset = $file
-                assetSha256 = $gSha
-                binaryPath = "mihomo/$file"
-            }
-        }
-
-        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-        $geoMetaJson = (($geoMeta | ConvertTo-Json -Compress) -replace "`r`n", "`n") + "`n"
-        [System.IO.File]::WriteAllText((Join-Path $MihomoDir "geodata-meta.json"), $geoMetaJson, $utf8NoBom)
-
-        Write-Host "Bundled Mihomo v$ver and GeoData in $MihomoDir"
-
-        $fletchExe = Join-Path $FletchDir "fletch.exe"
-        $fletchFgd = Join-Path $FletchDir "fletch.fgd"
-        if ((Test-Path $fletchExe) -and -not (Test-Path $fletchFgd)) {
-            & (Join-Path $PSScriptRoot "build-fgd.ps1") -SourceDir $MihomoDir
+    } catch {
+        if ($AllowMissingFgd) {
+            Write-Warning "Skipping prebuilt $FletchRulesRepo fetch ($($_.Exception.Message)); run build-fgd.ps1 to download or compile fletch.fgd."
+        } else {
+            throw "Failed to fetch and verify prebuilt unified fletch.fgd from ${FletchRulesRepo}: $($_.Exception.Message)"
         }
     }
 
@@ -258,6 +214,12 @@ try {
                     if (-not $oldComp -or -not $oldComp.name -or $updatedNames.ContainsKey($oldComp.name)) {
                         continue
                     }
+                    $isLegacyMihomo = ($oldComp.name -eq "mihomo") -or
+                                      ($oldComp.name -like "meta-rules-dat*") -or
+                                      ($oldComp.PSObject.Properties["binaryPath"] -and ([string]$oldComp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
+                    if ($isLegacyMihomo) {
+                        continue
+                    }
                     $relBin = if ($oldComp.PSObject.Properties["binaryPath"]) { [string]$oldComp.binaryPath } else { "" }
                     if (-not [string]::IsNullOrWhiteSpace($relBin)) {
                         $absBin = Join-Path $BinDir ($relBin -replace '/', '\')
@@ -275,15 +237,6 @@ try {
             Get-ChildItem -Path $FletchDir -File | Sort-Object Name | ForEach-Object {
                 $fileEntries += [ordered]@{
                     path = "fletch/$($_.Name)"
-                    size = $_.Length
-                    sha256 = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-                }
-            }
-        }
-        if (Test-Path $MihomoDir) {
-            Get-ChildItem -Path $MihomoDir -File | Sort-Object Name | ForEach-Object {
-                $fileEntries += [ordered]@{
-                    path = "mihomo/$($_.Name)"
                     size = $_.Length
                     sha256 = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
                 }

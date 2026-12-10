@@ -1,951 +1,452 @@
 using Dart.App.Controls;
-using Dart.App.Dialogs;
 using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Navigation;
 using Microsoft.UI.Xaml.Shapes;
+using Windows.UI;
+using static System.Math;
+using static Dart.App.Helpers.UiKit;
+using static Microsoft.UI.Xaml.Visibility;
+using AD = Dart.App.Dialogs.AppDialogs;
+using HAlign = Microsoft.UI.Xaml.HorizontalAlignment;
+using VAlign = Microsoft.UI.Xaml.VerticalAlignment;
 
 namespace Dart.App.Views;
 
-public sealed partial class DashboardView : Page, IShellPage
-{
-    private DartController _ctrl = null!;
-    private MainWindow _shell = null!;
-    private bool _initialized;
-
-    // Section 1: Core Control & Immediate ToggleSwitches
-    private readonly Border _statusIconBox = new() { Width = 38, Height = 38, CornerRadius = new CornerRadius(8), VerticalAlignment = VerticalAlignment.Center };
-    private readonly FontIcon _statusGlyph = UiKit.FluentIcon("\uE950", 18);
-    private readonly TextBlock _heroHeadline = UiKit.Txt(size: 18, bold: true);
-    private readonly BadgeSlot _heroStateBadge = new();
-    private readonly BadgeSlot _coreUpdateBadge = new();
-    private readonly Button _coreUpdateBtn = new()
-    {
-        Padding = new Thickness(0),
-        MinWidth = 0,
-        MinHeight = 0,
-        BorderThickness = new Thickness(0),
-        Background = UiKit.BrushOf(Microsoft.UI.Colors.Transparent),
-        CornerRadius = new CornerRadius(4),
-        VerticalAlignment = VerticalAlignment.Center,
-        Visibility = Visibility.Collapsed
-    };
-    private readonly TextBlock _heroSubtitle = UiKit.Txt(size: 11.5, subtle: true, ellipsis: true);
-
-    private readonly TextBlock _routeCaptionText = UiKit.Txt(size: 11.5, subtle: true);
-    private readonly HyperlinkButton _routeLinkBtn = new() { Padding = new Thickness(4, 1, 4, 1), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-    private readonly Button _heroPingBtn = new() { Padding = new Thickness(10, 3, 10, 3), CornerRadius = new CornerRadius(6), FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
-    private readonly ProgressRing _heroPingRing = new() { Width = 12, Height = 12, IsActive = false, Visibility = Visibility.Collapsed };
-    private readonly TextBlock _heroPingText = UiKit.Txt(size: 11.5);
-
-    // Primary Call-to-Action Button (Alt+K avoids colliding with Settings Alt+S)
-    private readonly Button _masterPowerBtn = new() { MinWidth = 112, Height = 34, CornerRadius = new CornerRadius(6), VerticalAlignment = VerticalAlignment.Center, AccessKey = "K" };
-    private readonly ProgressRing _masterPowerRing = new() { Width = 14, Height = 14, IsActive = false, Visibility = Visibility.Collapsed };
-    private readonly FontIcon _masterPowerIcon = UiKit.FluentIcon("\uE768", 12);
-    private readonly TextBlock _masterPowerLabel = new() { FontSize = 13, FontWeight = FontWeights.SemiBold };
-
-    private readonly InfoBar _missingCoreBar = new() { Severity = InfoBarSeverity.Warning, IsClosable = false, Visibility = Visibility.Collapsed };
-    private readonly Button _missingCoreActionBtn = new() { FontSize = 12, CornerRadius = new CornerRadius(6) };
-
-    // Routing Mode SelectorBar + Genuine ToggleSwitch SettingsCards
+[Bindable]
+public sealed partial class DashboardView : ShellPageBase {
     private static readonly (string Key, string? Glyph)[] ModeSpecs =
         [("rule", "\uE8AB"), ("global", "\uE774"), ("direct", "\uE896"), ("block", "\uE733")];
-    private SelectorBar _modeSelectorBar = null!;
-    private Action<IReadOnlyList<string>?, string?> _syncModeBar = null!;
 
-    private readonly ToggleSwitch _sysProxySwitch = new();
-    private TextBlock _sysProxyTitle = null!;
-    private readonly ToggleSwitch _tunSwitch = new();
-    private TextBlock _tunTitle = null!;
-
-    private Border _modePanel = null!, _sysProxyCard = null!, _tunCard = null!;
-    private readonly Grid _controlsRow = new() { ColumnSpacing = 8, RowSpacing = 8 };
-
-    // Section 2 Left: Real-Time Throughput with Genuine CheckBox Series Filters
-    private readonly TextBlock _trafficTitle = UiKit.MakeSectionHeader("");
-    private readonly BadgeSlot _peakBadge = new();
-    private readonly CheckBox _downSeriesCheck = new() { IsChecked = true, MinWidth = 0, Padding = new Thickness(0), VerticalAlignment = VerticalAlignment.Center };
-    private readonly CheckBox _upSeriesCheck = new() { IsChecked = true, MinWidth = 0, Padding = new Thickness(0), VerticalAlignment = VerticalAlignment.Center };
-    private readonly TextBlock _downSpeedVal = UiKit.Txt("↓ 0 B/s", 17, bold: true);
-    private readonly TextBlock _downTotalText = UiKit.Txt(size: 11.5, subtle: true);
-    private readonly TextBlock _upSpeedVal = UiKit.Txt("↑ 0 B/s", 17, bold: true);
-    private readonly TextBlock _upTotalText = UiKit.Txt(size: 11.5, subtle: true);
+    private readonly Border _statusIconBox = MakeIconChip("\uE950", AccentBlue, 38, 18, 8);
+    private readonly TextBlock _heroHeadline = Txt(size: 18, bold: true), _heroSubtitle = Txt(size: 11.5, subtle: true, ellipsis: true),
+        _heroPingText = Txt(size: 11.5), _masterPowerLabel = new() { FontSize = 13, FontWeight = FontWeights.SemiBold },
+        _downSpeedVal = Txt("↓ 0 B/s", 17, bold: true), _downTotalText = Txt(size: 11.5, subtle: true),
+        _upSpeedVal = Txt("↑ 0 B/s", 17, bold: true), _upTotalText = Txt(size: 11.5, subtle: true);
+    private readonly BadgeSlot _heroStateBadge = new(), _coreUpdateBadge = new(), _peakBadge = new(),
+        _kpiQualityBadge = new() { Margin = new(0, 2, 0, 0), HorizontalAlignment = HAlign.Left };
+    private readonly ProgressRing _heroPingRing = MakeProgressRing(12), _masterPowerRing = MakeProgressRing(14);
+    private readonly FontIcon _masterPowerIcon = FluentIcon("\uE768", 12);
+    private readonly InfoBar _missingCoreBar = MakeInfoBar(InfoBarSeverity.Warning);
+    private readonly Button _missingCoreActionBtn = MakeBtn(fontSize: 12);
+    private readonly ToggleSwitch _sysProxySwitch = Id(new ToggleSwitch(), "DashboardSystemProxySwitch"),
+        _tunSwitch = Id(new ToggleSwitch(), "DashboardTunSwitch");
+    private readonly Grid _controlsRow = new() { ColumnSpacing = 8, RowSpacing = 8 },
+        _tier2Grid = new() { ColumnSpacing = 10, RowSpacing = 10 }, _tier3Grid = new() { ColumnSpacing = 10, RowSpacing = 10 };
+    private readonly StackPanel _rootStack = new() { Spacing = 10 }, _activeSubBox = new() { Spacing = 6 },
+        _eventsList = new() { Spacing = 6 };
     private readonly TrafficChartControl _chart = new(60) { Height = 96 };
-
-    // Section 2 Right: Active Subscription + Accessible KPI Navigation Links
-    private readonly TextBlock _profileCardTitle = UiKit.MakeSectionHeader("");
-    private readonly HyperlinkButton _manageProfilesLink = new() { Padding = new Thickness(6, 1, 6, 1), FontSize = 11.5 };
-    private readonly StackPanel _activeSubBox = new() { Spacing = 6 };
-    private readonly TextBlock _kpiConnsLabel = UiKit.Txt(size: 11.5, subtle: true);
-    private readonly HyperlinkButton _kpiConnsLink = new() { Padding = new Thickness(0), FontSize = 16, FontWeight = FontWeights.SemiBold };
-    private readonly TextBlock _kpiNodesLabel = UiKit.Txt(size: 11.5, subtle: true);
-    private readonly HyperlinkButton _kpiNodesLink = new() { Padding = new Thickness(0), FontSize = 16, FontWeight = FontWeights.SemiBold };
-    private readonly TextBlock _kpiQualityLabel = UiKit.Txt(size: 11.5, subtle: true);
-    private readonly BadgeSlot _kpiQualityBadge = new() { Margin = new Thickness(0, 2, 0, 0), HorizontalAlignment = HorizontalAlignment.Left };
-
-    private Border _leftTier2Panel = null!, _rightTier2Panel = null!;
-    private readonly Grid _tier2Grid = new() { ColumnSpacing = 10, RowSpacing = 10 };
-
-    // Section 3: Genuine Action Card Buttons + Structured Event Feed
-    private readonly TextBlock _quickTitle = UiKit.MakeSectionHeader("");
-    private readonly (TextBlock Lbl, TextBlock Desc)[] _qaTexts = new (TextBlock, TextBlock)[4];
-
-    private readonly TextBlock _eventsTitle = UiKit.MakeSectionHeader("");
-    private readonly HyperlinkButton _viewLogsBtn = new() { Padding = new Thickness(6, 1, 6, 1), FontSize = 11.5 };
-    private readonly StackPanel _eventsList = new() { Spacing = 6 };
-
-    private Border _leftTier3Panel = null!, _rightTier3Panel = null!;
-    private readonly Grid _tier3Grid = new() { ColumnSpacing = 10, RowSpacing = 10 };
-    private StackPanel _rootStack = null!;
-    private Border _heroContainer = null!;
-
-    private bool _isCompactWidth;
-    private bool _isActive;
-    private double _viewportHeight = 680;
-    private double _lastAppliedWidth;
-    private int _maxEventRows = 4;
-    private bool _suppressSwitchEvents;
-    private int _refreshSeq;
-    private long _enteredTick;
-    private bool _hasInitialSyncRender;
-    private string _lastStaticStringsKey = "";
-    private TrafficSample? _deferredTrafficSample;
-    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _entranceTrafficFlushTimer;
-    private string _lastSessionKey = "";
-    private string _lastActiveSubKey = "";
-    private string _lastEventsKey = "";
-    private string _lastCoreUpdateTip = "";
+    private Button _coreUpdateBtn = null!, _heroPingBtn = null!, _masterPowerBtn = null!;
+    private HyperlinkButton _routeLinkBtn = null!, _kpiConnsLink = null!, _kpiNodesLink = null!;
+    private Action<string[]?, string?> _syncModeBar = null!;
+    private Border _heroContainer = null!, _modePanel = null!, _sysProxyCard = null!, _tunCard = null!;
+    private Border[] _tierPanels = [];
+    private bool _isCompactWidth, _suppressSwitchEvents, _hasInitialSyncRender;
+    private int _maxEventRows = 4, _lastActiveSubHash, _lastEventsHash;
+    private string _lastStaticStringsKey = "", _lastSessionKey = "", _lastCoreUpdateTip = "";
     private string? _lastResolvedNode;
+    private TrafficSample? _deferredTrafficSample;
+    private DispatcherQueueTimer? _entranceTrafficFlushTimer;
 
-    public string TabKey => "dashboard";
+    public override string TabKey => "dashboard";
     internal bool HasRenderedInitialSyncForTest =>
-        _initialized && _hasInitialSyncRender && _activeSubBox.Children.Count > 0 && _eventsList.Children.Count > 0;
-
-    public DashboardView()
-    {
-        InitializeComponent();
-        SizeChanged += OnDashboardSizeChanged;
+        Initialized && _hasInitialSyncRender && _activeSubBox.Children.Count > 0 && _eventsList.Children.Count > 0;
+    internal bool HasRenderedTrafficCurveForTest => _chart.HasRenderedNonZeroCurveForTest;
+    public DashboardView() => NavigationCacheMode = NavigationCacheMode.Enabled;
+    protected override void OnPageEntered(NavigationEventArgs e, bool wasInit) {
+        if (!App.CurrentApp.IsUiSelfTestMode && AreAnimationsEnabled())
+            _chart.SuppressScrollbarJitterUntilTick = EnteredTick + EntranceSettleWindowMs;
+        if (wasInit) RenderDashboardInitialSync();
+    }
+    protected override void OnPageLeft() {
+        _entranceTrafficFlushTimer?.Stop(); _deferredTrafficSample = null; _chart.SuppressScrollbarJitterUntilTick = 0;
+    }
+    protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshAsync(s, f);
+    protected override void OnViewReady() {
+        var s = Ctrl.Store.GetSettings(); ResetThroughputReadouts(s.Language); ApplyStaticStrings(s); RenderDashboardInitialSync();
+    }
+    private TextBlock LocTxt(string? key, string en = "", string zh = "", bool header = false) {
+        var tb = header ? MakeSectionHeader("") : Txt(size: 11.5, subtle: true);
+        OnLoc((l, isEn) => tb.Text = key != null ? I18n.T(key, l) : (isEn ? en : zh)); return tb;
+    }
+    private HyperlinkButton NavLink(string tab, double fs, Thickness pad, bool semi = false) {
+        var b = new HyperlinkButton { Padding = pad, FontSize = fs, VerticalAlignment = VAlign.Center };
+        if (semi) b.FontWeight = FontWeights.SemiBold; b.Click += (_, _) => Shell.NavigateToTab(tab); return b;
+    }
+    private HyperlinkButton LocLink(string tab, string? key, string en = "", string zh = "") {
+        var b = NavLink(tab, 11.5, new(6, 1, 6, 1));
+        OnLoc((l, isEn) => b.Content = key != null ? I18n.T(key, l) : (isEn ? en : zh)); return b;
     }
 
-    protected override void OnNavigatedTo(NavigationEventArgs e)
-    {
-        base.OnNavigatedTo(e);
-        _isActive = true;
-        _enteredTick = Environment.TickCount64;
-        var wasInitialized = _initialized;
-        EnsureBuilt();
-        if (!App.CurrentApp.IsUiSelfTestMode && UiKit.AreAnimationsEnabled())
-            _chart.SuppressScrollbarJitterUntilTick = _enteredTick + UiKit.EntranceSettleWindowMs;
-        if (wasInitialized)
-            RenderDashboardInitialSync();
-    }
-
-    protected override void OnNavigatedFrom(NavigationEventArgs e)
-    {
-        base.OnNavigatedFrom(e);
-        _isActive = false;
-        _refreshSeq++;
-        _entranceTrafficFlushTimer?.Stop();
-        _deferredTrafficSample = null;
-        _chart.SuppressScrollbarJitterUntilTick = 0;
-    }
-
-    public Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus = null) =>
-        RefreshPageAsync(preloadedStatus, forceImmediate: false);
-
-    public Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus, bool forceImmediate)
-    {
-        EnsureBuilt();
-        return RefreshAsync(preloadedStatus, forceImmediate);
-    }
-
-    public void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false)
-    {
-        EnsureBuilt();
-        if (viewportWidth > 0)
-            ApplyResponsiveGridState(viewportWidth, force: forceRelayout);
-        if (viewportHeight > 0)
-            ApplyVerticalViewportAdaptation(viewportHeight);
-        if (forceRelayout)
-            _chart.Redraw();
-    }
-
-    private void EnsureBuilt()
-    {
-        if (_initialized) return;
-        _ctrl ??= App.CurrentApp.Controller;
-        _shell ??= App.CurrentApp.MainShell!;
-        _initialized = true;
-
-        _rootStack = new StackPanel { Spacing = 10 };
-
-        // ==================== SECTION 1: CORE CONTROL & TOGGLE CARDS ====================
+    protected override void BuildView() {
         AutomationProperties.SetHeadingLevel(_heroHeadline, AutomationHeadingLevel.Level2);
-        AutomationProperties.SetAccessibilityView(_statusGlyph, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
-        _statusIconBox.Child = _statusGlyph;
+        _masterPowerBtn = Id(new Button { MinWidth = 112, Height = 34, CornerRadius = new(6), VerticalAlignment = VAlign.Center,
+            AccessKey = "K", Content = Align(HStack(8, _masterPowerRing, _masterPowerIcon, _masterPowerLabel), HAlign.Center)
+        }, "DashboardMasterPowerButton");
+        _masterPowerBtn.Click += async (_, _) => await Shell.ToggleCoreWithUiAsync(); AttachHoverSpringScale(_masterPowerBtn, 1.045f);
+        _routeLinkBtn = NavLink("nodes", 12, new(4, 1, 4, 1));
+        _heroPingBtn = new() { Padding = new(10, 3, 10, 3), CornerRadius = new(6), FontSize = 11.5,
+            VerticalAlignment = VAlign.Center, Content = HStack(6, _heroPingRing, _heroPingText) };
+        _heroPingBtn.Click += (_, _) => _ = RunSafe(ProbeResolvedNodeAsync, _heroPingBtn, _heroPingRing);
+        _coreUpdateBtn = new() { Padding = new(0), MinWidth = 0, MinHeight = 0, BorderThickness = new(0), CornerRadius = new(4),
+            Background = TransparentBrush, VerticalAlignment = VAlign.Center, Visibility = Collapsed, Content = _coreUpdateBadge };
+        _coreUpdateBtn.Click += (_, _) => _ = OpenCoreManageAsync();
+        _missingCoreActionBtn.Click += (_, _) => _ = OpenCoreManageAsync(); _missingCoreBar.ActionButton = _missingCoreActionBtn;
 
-        var powerContent = UiKit.HStack(8, _masterPowerRing, _masterPowerIcon, _masterPowerLabel);
-        powerContent.HorizontalAlignment = HorizontalAlignment.Center;
-        _masterPowerBtn.Content = powerContent;
-        _masterPowerBtn.Click += async (_, _) => await _shell.ToggleCoreWithUiAsync();
-        UiKit.AttachHoverSpringScale(_masterPowerBtn, 1.045f);
-
-        _routeLinkBtn.Click += (_, _) => _shell.NavigateToTab("nodes");
-        _heroPingBtn.Content = UiKit.HStack(6, _heroPingRing, _heroPingText);
-        _heroPingBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, async () =>
-        {
-            var st = await _ctrl.GetRuntimeStatusAsync();
-            if (!_isActive) return;
-            if (!st.Running || string.IsNullOrEmpty(st.ResolvedNode))
-            {
-                _shell.NavigateToTab("nodes");
-                return;
-            }
-            var targetNode = st.ResolvedNode;
-            var d = await _ctrl.Api.TestNodeDelayAsync(targetNode, _ctrl.Store.GetSettings().TestUrl, 8000, force: true);
-            if (_isActive && string.Equals(_lastResolvedNode, targetNode, StringComparison.Ordinal))
-            {
-                _heroPingText.Text = d.HasValue ? $"{d.Value} ms" : I18n.T("nodes.timeout", _ctrl.Store.GetSettings().Language);
-                _heroPingText.Foreground = UiKit.BrushOf(UiKit.DelayColor(d));
-            }
-        }, _heroPingBtn, _heroPingRing);
-
-        _coreUpdateBtn.Content = _coreUpdateBadge;
-        _coreUpdateBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, async () =>
-        {
-            await AppDialogs.ShowCoreManageDialogAsync(XamlRoot, _ctrl);
-            await RefreshAsync(forceImmediate: true);
-        });
-
-        var heroMidInfo = UiKit.VStack(2,
-            UiKit.HStack(8, _heroHeadline, _heroStateBadge, _coreUpdateBtn),
-            _heroSubtitle,
-            UiKit.HStack(2, _routeCaptionText, _routeLinkBtn, _heroPingBtn));
-        heroMidInfo.VerticalAlignment = VerticalAlignment.Center;
-
-        var heroTopBannerGrid = UiKit.Cols("Auto,1*,Auto", 12, _statusIconBox, heroMidInfo, _masterPowerBtn);
-
-        // Use native WinUI 3 SelectorBarItem default geometry (no overridden Height/asymmetric Padding)
-        // so icon, label, and bottom selection indicator stay optically centered inside the card.
-        (_modeSelectorBar, _, _syncModeBar) = UiKit.CreateSelectorBar(ModeSpecs, "rule", (modeKey, idx) =>
-        {
-            _ = idx;
-            _ = UiKit.RunSafeAsync(_ctrl, async () =>
-            {
-                try { await _ctrl.SetClashModeAsync(modeKey); }
-                catch (OperationSupersededException) { }
-                catch (Exception ex)
-                {
-                    _ctrl.RaiseToast(ex.Message, true);
-                    if (_isActive) await RefreshAsync(forceImmediate: true);
-                }
-            }, _modeSelectorBar);
-        });
-        _modeSelectorBar.HorizontalAlignment = HorizontalAlignment.Center;
-        _modeSelectorBar.Margin = new Thickness(0);
-
-        _sysProxySwitch.Toggled += async (_, _) =>
-        {
-            if (_suppressSwitchEvents) return;
-            var want = _sysProxySwitch.IsOn;
-            _sysProxySwitch.IsEnabled = false;
-            try { await _ctrl.SetSystemProxyAsync(want); }
+        var heroBanner = Cols("Auto,1*,Auto", 12, _statusIconBox, VCenter(2,
+            HStack(8, _heroHeadline, _heroStateBadge, _coreUpdateBtn), _heroSubtitle,
+            HStack(2, LocTxt(null, "Outbound:", "当前选路："), _routeLinkBtn, _heroPingBtn)), _masterPowerBtn);
+        SelectorBar modeBar = null!;
+        (modeBar, _, _syncModeBar) = CreateSelectorBar(ModeSpecs, "rule", (modeKey, idx) => _ = RunSafe(async () => {
+            try { await Ctrl.SetClashModeAsync(modeKey); }
             catch (OperationSupersededException) { }
-            catch (Exception ex)
-            {
-                _ctrl.RaiseToast(ex.Message, true);
-                if (_isActive) await RefreshAsync(forceImmediate: true);
-                else SetSwitchSuppressed(_sysProxySwitch, !want);
-            }
-            finally
-            {
-                var s = _ctrl.Store.GetSettings();
-                _sysProxySwitch.IsEnabled = (_ctrl.Core.IsRunning && !s.EnableTun) || _sysProxySwitch.IsOn;
-            }
-        };
+            catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); if (IsPageActive) await RefreshAsync(forceImmediate: true); }
+        }, modeBar));
+        Id(modeBar, "DashboardModeSelectorBar"); modeBar.HorizontalAlignment = HAlign.Center; modeBar.Margin = new(0);
+        OnLoc((_, en) => SetName(modeBar, en ? "Routing Mode" : "代理路由模式"));
+        _sysProxySwitch.Toggled += async (_, _) => await RunToggleAsync(_sysProxySwitch,
+            async want => { await Ctrl.SetSystemProxyAsync(want); return true; },
+            () => (Ctrl.Core.IsRunning && !Ctrl.Store.GetSettings().EnableTun) || _sysProxySwitch.IsOn);
+        _tunSwitch.Toggled += async (_, _) => await RunToggleAsync(_tunSwitch, want => Ctrl.SetTunModeAsync(want), () => true);
 
-        _tunSwitch.Toggled += async (_, _) =>
-        {
-            if (_suppressSwitchEvents) return;
-            var want = _tunSwitch.IsOn;
-            _tunSwitch.IsEnabled = false;
-            try
-            {
-                if (!await _ctrl.SetTunModeAsync(want))
-                    SetSwitchSuppressed(_tunSwitch, !want);
-            }
-            catch (OperationSupersededException) { }
-            catch (TunElevationCanceledException ex)
-            {
-                SetSwitchSuppressed(_tunSwitch, !want);
-                _ctrl.RaiseToast(ex.Message, false);
-            }
-            catch (Exception ex)
-            {
-                _ctrl.RaiseToast(ex.Message, true);
-                if (_isActive) await RefreshAsync(forceImmediate: true);
-                else SetSwitchSuppressed(_tunSwitch, !want);
-            }
-            finally
-            {
-                _tunSwitch.IsEnabled = true;
-            }
-        };
+        _modePanel = MakePanel(modeBar, new(6, 2, 6, 2));
+        _sysProxyCard = MakeSettingsCard("\uE774", "系统代理", "", _sysProxySwitch, out var sysTitle, out _);
+        _tunCard = MakeSettingsCard("\uEA18", "Dart TUN", "", _tunSwitch, out var tunTitle, out _);
+        _modePanel.MinHeight = _sysProxyCard.MinHeight = _tunCard.MinHeight = 42;
+        _sysProxyCard.Padding = _tunCard.Padding = new(12, 4, 12, 4);
+        OnLoc((lang, _) => (sysTitle.Text, tunTitle.Text) = (I18n.T("dash.sysProxy", lang), "Dart TUN"));
+        AddTo(_controlsRow, _modePanel, _sysProxyCard, _tunCard);
+        _heroContainer = MakePanel(VStack(10, heroBanner, _missingCoreBar, _controlsRow), new(14, 10, 14, 10), layer: true);
 
-        // Center mode SelectorBar both horizontally and vertically inside the compact card
-        var modeCenterHost = new Grid
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Center,
-            Children = { _modeSelectorBar }
-        };
-        _modePanel = UiKit.MakePanel(modeCenterHost, new Thickness(6, 2, 6, 2), 8);
-        _modePanel.MinHeight = 42;
-        _sysProxyCard = UiKit.MakeSettingsCard("\uE774", "系统代理", "", _sysProxySwitch, out _sysProxyTitle, out _);
-        _sysProxyCard.MinHeight = 42;
-        _sysProxyCard.Padding = new Thickness(12, 4, 12, 4);
-        _tunCard = UiKit.MakeSettingsCard("\uEA18", "Dart TUN", "", _tunSwitch, out _tunTitle, out _);
-        _tunCard.MinHeight = 42;
-        _tunCard.Padding = new Thickness(12, 4, 12, 4);
+        var downCard = BuildSeriesCard("\uE896", StatusGreen, _downSpeedVal, _downTotalText,
+            v => { _chart.ShowDownload = v; _chart.Redraw(); }, "Show download throughput curve", "显示下载流量曲线");
+        var upCard = BuildSeriesCard("\uE898", AccentBlue, _upSpeedVal, _upTotalText,
+            v => { _chart.ShowUpload = v; _chart.Redraw(); }, "Show upload throughput curve", "显示上传流量曲线");
+        var leftT2 = MakePanel(VStack(8, Cols("1*,Auto", 0, LocTxt(null, "Real-Time Throughput", "实时吞吐流量", true), _peakBadge),
+            Cols("1*,1*", 8, downCard, upCard), MakeSubPanel(_chart, new(10, 6, 10, 6))));
+        _kpiConnsLink = NavLink("conns", 16, new(0), true); _kpiNodesLink = NavLink("nodes", 16, new(0), true);
+        TextBlock connsLbl = LocTxt("dash.activeConns"), nodesLbl = LocTxt(null, "Available Nodes", "可用节点");
+        AutomationProperties.SetLabeledBy(_kpiConnsLink, connsLbl); AutomationProperties.SetLabeledBy(_kpiNodesLink, nodesLbl);
+        static Border KpiBox(UIElement lbl, UIElement val) => MakeSubPanel(VStack(2, lbl, val), new(10, 6, 10, 6));
+        var rightT2 = MakePanel(VStack(8,
+            Cols("1*,Auto", 0, LocTxt(null, "Active Subscription", "当前订阅与运行状态", true),
+                LocLink("subs", null, "Node Management", "节点管理")),
+            MakeSubPanel(_activeSubBox, new(12, 8, 12, 8)),
+            Cols("1*,1*,1*", 8, KpiBox(connsLbl, _kpiConnsLink), KpiBox(nodesLbl, _kpiNodesLink),
+                KpiBox(LocTxt("dash.netQuality"), _kpiQualityBadge))));
+        var leftT3 = MakePanel(VStack(8, LocTxt("dash.quickActions", header: true), BuildQuickActionsGrid()));
+        var rightT3 = MakePanel(VStack(8, Cols("*,Auto", 0, LocTxt("dash.events", header: true),
+            LocLink("logs", "dash.viewLogs")), _eventsList));
+        _tierPanels = [leftT2, rightT2, leftT3, rightT3];
+        AddTo(_tier2Grid, leftT2, rightT2); AddTo(_tier3Grid, leftT3, rightT3);
+        Content = AddTo(_rootStack, _heroContainer, _tier2Grid, _tier3Grid);
+    }
 
-        _controlsRow.Children.Add(_modePanel);
-        _controlsRow.Children.Add(_sysProxyCard);
-        _controlsRow.Children.Add(_tunCard);
-
-        _missingCoreActionBtn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, async () =>
-        {
-            await AppDialogs.ShowCoreManageDialogAsync(XamlRoot, _ctrl);
-            await RefreshAsync(forceImmediate: true);
-        });
-        _missingCoreBar.ActionButton = _missingCoreActionBtn;
-
-        _heroContainer = UiKit.MakeLayerContainer(UiKit.VStack(10, heroTopBannerGrid, _missingCoreBar, _controlsRow), new Thickness(14, 10, 14, 10), 8);
-        _rootStack.Children.Add(_heroContainer);
-
-        // ==================== SECTION 2: THROUGHPUT + SUBSCRIPTION ====================
-        _downSeriesCheck.Checked += (_, _) => { _chart.ShowDownload = true; _chart.Redraw(); };
-        _downSeriesCheck.Unchecked += (_, _) => { _chart.ShowDownload = false; _chart.Redraw(); };
-        _upSeriesCheck.Checked += (_, _) => { _chart.ShowUpload = true; _chart.Redraw(); };
-        _upSeriesCheck.Unchecked += (_, _) => { _chart.ShowUpload = false; _chart.Redraw(); };
-
-        var downCard = UiKit.MakeSubPanel(BuildSeriesReadoutRow("\uE896", UiKit.StatusGreen, _downSpeedVal, _downTotalText, _downSeriesCheck), new Thickness(10, 6, 8, 6), 6);
-        var upCard = UiKit.MakeSubPanel(BuildSeriesReadoutRow("\uE898", UiKit.AccentBlue, _upSpeedVal, _upTotalText, _upSeriesCheck), new Thickness(10, 6, 8, 6), 6);
-        var trafficStack = UiKit.VStack(8,
-            UiKit.Cols("1*,Auto", 0, _trafficTitle, _peakBadge),
-            UiKit.Cols("1*,1*", 8, downCard, upCard),
-            UiKit.MakeSubPanel(_chart, new Thickness(10, 6, 10, 6), 6));
-
-        _manageProfilesLink.Click += (_, _) => _shell.NavigateToTab("subs");
-        _kpiConnsLink.Click += (_, _) => _shell.NavigateToTab("conns");
-        _kpiNodesLink.Click += (_, _) => _shell.NavigateToTab("nodes");
-        AutomationProperties.SetLabeledBy(_kpiConnsLink, _kpiConnsLabel);
-        AutomationProperties.SetLabeledBy(_kpiNodesLink, _kpiNodesLabel);
-
-        static Border MakeKpiBox(UIElement lbl, UIElement val) =>
-            UiKit.MakeSubPanel(UiKit.VStack(2, lbl, val), new Thickness(10, 6, 10, 6), 6);
-
-        var rightTier2Stack = UiKit.VStack(8,
-            UiKit.Cols("1*,Auto", 0, _profileCardTitle, _manageProfilesLink),
-            UiKit.MakeSubPanel(_activeSubBox, new Thickness(12, 8, 12, 8), 6),
-            UiKit.Cols("1*,1*,1*", 8,
-                MakeKpiBox(_kpiConnsLabel, _kpiConnsLink),
-                MakeKpiBox(_kpiNodesLabel, _kpiNodesLink),
-                MakeKpiBox(_kpiQualityLabel, _kpiQualityBadge)));
-
-        _leftTier2Panel = UiKit.MakePanel(trafficStack);
-        _rightTier2Panel = UiKit.MakePanel(rightTier2Stack);
-        _tier2Grid.Children.Add(_leftTier2Panel);
-        _tier2Grid.Children.Add(_rightTier2Panel);
-        _rootStack.Children.Add(_tier2Grid);
-
-        // ==================== SECTION 3: GENUINE BUTTON ACTION CARDS + EVENTS ====================
-        (string Glyph, Windows.UI.Color Accent, bool HasSpinner, bool ShowChevron, Action<Button, ProgressRing?> OnClick)[] qaSpecs =
-        [
-            ("\uEC4A", UiKit.AccentBlue, true, false, (b, r) => _ = UiKit.RunSafeAsync(_ctrl, () => _ctrl.TestAllNodesDelayAsync(), b, r)),
-            ("\uE72C", UiKit.AccentTeal, true, false, (b, r) =>
-            {
-                var id = _ctrl.Store.ActiveSubId;
-                if (string.IsNullOrEmpty(id)) { _shell.NavigateToTab("subs"); return; }
-                _ = UiKit.RunSafeAsync(_ctrl, () => _ctrl.RefreshSubscriptionAsync(id), b, r);
+    private Border BuildSeriesCard(string glyph, Color accent, TextBlock speed, TextBlock total,
+        Action<bool> onToggle, string a11yEn, string a11yZh) {
+        var chk = new CheckBox { IsChecked = true, MinWidth = 0, Padding = new(0), VerticalAlignment = VAlign.Center };
+        chk.Checked += (_, _) => onToggle(true); chk.Unchecked += (_, _) => onToggle(false);
+        OnLoc((_, en) => SetA11y(chk, en ? a11yEn : a11yZh));
+        return MakeSubPanel(Cols("Auto,1*,Auto", 10, MakeIconChip(glyph, accent, 32, 14, 6), VCenter(2, speed, total), chk),
+            new(10, 6, 8, 6));
+    }
+    private Grid BuildQuickActionsGrid() {
+        (string Glyph, Color Accent, bool Spin, string Key, string En, string Zh, Action<Button, ProgressRing?> Click)[] specs = [
+            ("\uEC4A", AccentBlue, true, "dash.testAll", "Test latency for all nodes", "测试全部节点延迟",
+                (b, r) => _ = RunSafe(() => Ctrl.TestAllNodesDelayAsync(), b, r)),
+            ("\uE72C", AccentTeal, true, "dash.updateProfile", "Sync nodes and quota", "同步节点与流量信息", (b, r) => {
+                if (Ctrl.Store.ActiveSubId is not { Length: > 0 } id) { Shell.NavigateToTab("subs"); return; }
+                _ = RunSafe(() => Ctrl.RefreshSubscriptionAsync(id), b, r);
             }),
-            ("\uE9D2", UiKit.StatusGreen, false, true, (_, _) => _ = UiKit.RunSafeAsync(_ctrl, () => AppDialogs.ShowNetworkDiagnosticsDialogAsync(XamlRoot, _shell, _ctrl))),
-            ("\uE816", UiKit.AccentIndigo, false, true, (_, _) => _ = UiKit.RunSafeAsync(_ctrl, () => AppDialogs.ShowRouteInspectorDialogAsync(XamlRoot, _ctrl)))
+            ("\uE9D2", StatusGreen, false, "dash.diagnostics", "Check proxy connectivity", "检测代理与网络状态",
+                (_, _) => _ = RunSafe(() => AD.ShowNetworkDiagnosticsDialogAsync(XamlRoot, Shell, Ctrl))),
+            ("\uE816", AccentIndigo, false, "dash.routeCheck", "Inspect matched rule & outbound", "查询域名命中规则与出站",
+                (_, _) => _ = RunSafe(() => AD.ShowRouteInspectorDialogAsync(XamlRoot, Ctrl)))
         ];
-        var qaGrid = UiKit.InitCols(new Grid { RowSpacing = 8 }, "1*,1*", 8);
-        qaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        qaGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        for (var i = 0; i < qaSpecs.Length; i++)
-        {
-            var spec = qaSpecs[i];
-            var lbl = UiKit.Txt(size: 13, bold: true);
-            var desc = UiKit.Txt(size: 11.5, subtle: true, ellipsis: true);
-            _qaTexts[i] = (lbl, desc);
-            var ring = spec.HasSpinner ? new ProgressRing() : null;
-            var btn = UiKit.MakeActionCardButton(spec.Glyph, spec.Accent, lbl, desc, showChevron: spec.ShowChevron, inlineSpinner: ring);
-            btn.Click += (_, _) => spec.OnClick(btn, ring);
-            Grid.SetColumn(btn, i % 2);
-            Grid.SetRow(btn, i / 2);
-            qaGrid.Children.Add(btn);
+        var g = CreateStarGrid(2, specs.Length, 8);
+        for (var i = 0; i < specs.Length; i++) {
+            var s = specs[i]; TextBlock lbl = Txt(size: 13.5, bold: true), desc = Txt(size: 11.5, subtle: true, wrap: true);
+            OnLoc((lang, en) => (lbl.Text, desc.Text) = (I18n.T(s.Key, lang), en ? s.En : s.Zh));
+            var ring = s.Spin ? MakeProgressRing(16) : null;
+            var btn = MakeActionCardButton(s.Glyph, s.Accent, lbl, desc, !s.Spin, ring);
+            btn.Click += (_, _) => s.Click(btn, ring); SetPos(btn, i / 2, i % 2); g.Children.Add(btn);
         }
-
-        _viewLogsBtn.Click += (_, _) => _shell.NavigateToTab("logs");
-        _leftTier3Panel = UiKit.MakePanel(UiKit.VStack(8, _quickTitle, qaGrid));
-        _rightTier3Panel = UiKit.MakePanel(UiKit.VStack(8, UiKit.Cols("*,Auto", 0, _eventsTitle, _viewLogsBtn), _eventsList));
-        _tier3Grid.Children.Add(_leftTier3Panel);
-        _tier3Grid.Children.Add(_rightTier3Panel);
-        _rootStack.Children.Add(_tier3Grid);
-
-        var (initW, initH) = _shell.CurrentContentViewportMetrics;
-        Content = _rootStack;
-        ApplyResponsiveGridState(ActualWidth > 0 ? ActualWidth : initW, force: true);
-        ApplyVerticalViewportAdaptation(initH);
-        var initSettings = _ctrl.Store.GetSettings();
-        ResetThroughputReadouts(initSettings.Language);
-        ApplyStaticStrings(initSettings);
-        RenderDashboardInitialSync();
+        return g;
     }
 
-    private void ApplyVerticalViewportAdaptation(double viewportHeight)
-    {
-        _viewportHeight = viewportHeight;
-        var shortH = viewportHeight < 600;
-        _rootStack.Spacing = shortH ? 10 : (viewportHeight > 860 ? 14 : 12);
-        _tier2Grid.RowSpacing = _rootStack.Spacing;
-        _tier3Grid.RowSpacing = _rootStack.Spacing;
-
-        var panelPad = shortH ? new Thickness(12, 10, 12, 10) : new Thickness(14, 12, 14, 12);
-        _leftTier2Panel.Padding = panelPad;
-        _rightTier2Panel.Padding = panelPad;
-        _leftTier3Panel.Padding = panelPad;
-        _rightTier3Panel.Padding = panelPad;
+    private Task OpenCoreManageAsync() => RunSafe(async () => {
+        await AD.ShowCoreManageDialogAsync(XamlRoot, Ctrl); await RefreshAsync(forceImmediate: true);
+    });
+    private async Task ProbeResolvedNodeAsync() {
+        var st = await Ctrl.GetRuntimeStatusAsync(); if (!IsPageActive) return;
+        if (!st.Running || string.IsNullOrEmpty(st.ResolvedNode)) { Shell.NavigateToTab("nodes"); return; }
+        var d = await Ctrl.Api.TestNodeDelayAsync(st.ResolvedNode, Ctrl.Store.GetSettings().TestUrl, 8000, force: true);
+        if (IsPageActive && Eq(_lastResolvedNode, st.ResolvedNode))
+            (_heroPingText.Text, _heroPingText.Foreground) = (d.HasValue ? $"{d.Value} ms" : T("nodes.timeout"), BrushOf(DelayColor(d)));
+    }
+    private async Task RunToggleAsync(ToggleSwitch sw, Func<bool, Task<bool>> applyAsync, Func<bool> computeEnabled) {
+        if (_suppressSwitchEvents) return; var want = sw.IsOn; sw.IsEnabled = false;
+        try { if (!await applyAsync(want)) SetSwitchSuppressed(sw, !want); }
+        catch (OperationSupersededException) { }
+        catch (TunElevationCanceledException ex) { SetSwitchSuppressed(sw, !want); Ctrl.RaiseToast(ex.Message, false); }
+        catch (Exception ex) {
+            Ctrl.RaiseToast(ex.Message, true);
+            if (IsPageActive) await RefreshAsync(forceImmediate: true); else SetSwitchSuppressed(sw, !want);
+        } finally { sw.IsEnabled = computeEnabled(); }
+    }
+    protected override void OnViewportHeightChanged(double height) {
+        var shortH = height < 600;
+        _rootStack.Spacing = _tier2Grid.RowSpacing = _tier3Grid.RowSpacing = shortH ? 10 : height > 860 ? 14 : 12;
+        var pad = shortH ? new Thickness(12, 10, 12, 10) : new Thickness(14, 12, 14, 12);
+        foreach (var p in _tierPanels) p.Padding = pad;
         _heroContainer.Padding = shortH ? new Thickness(14, 10, 14, 10) : new Thickness(16, 12, 16, 12);
-
-        // Smoothly stretch/compact traffic chart so all 3 sections fit at normal height and grow gracefully when dragged taller
-        var targetChartH = _isCompactWidth
-            ? Math.Clamp(viewportHeight * 0.20, 80, 160)
-            : Math.Clamp(viewportHeight - 496, 76, 260);
-        if (Math.Abs(_chart.Height - targetChartH) > 1.5)
-        {
-            _chart.Height = targetChartH;
-        }
-
-        var prevMax = _maxEventRows;
-        _maxEventRows = viewportHeight > 880 ? 7 : (viewportHeight > 740 ? 5 : 4);
-        if (_maxEventRows != prevMax && _initialized && _isActive)
-            RenderEventsList(_ctrl.Store.CurrentLanguage);
+        var targetH = _isCompactWidth ? Clamp(height * 0.20, 80, 160) : Clamp(height - 496, 76, 260);
+        if (Abs(_chart.Height - targetH) > 1.5) _chart.Height = targetH;
+        var prevMax = _maxEventRows; _maxEventRows = height > 880 ? 7 : height > 740 ? 5 : 4;
+        if (_maxEventRows != prevMax && _hasInitialSyncRender && IsPageActive) RenderEventsList(Lang);
     }
-
-    private void OnDashboardSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        if (!_initialized) return;
-        if (_lastAppliedWidth > 0 &&
-            Environment.TickCount64 - _enteredTick < UiKit.EntranceSettleWindowMs &&
-            Math.Abs(e.NewSize.Width - _lastAppliedWidth) <= 20)
-        {
-            return;
-        }
-        ApplyResponsiveGridState(e.NewSize.Width, force: false);
-    }
-
-    private void ApplyResponsiveGridState(double width, bool force)
-    {
-        if (width > 0) _lastAppliedWidth = width;
+    protected override void OnResponsiveWidthChanged(double width, bool force) {
         var compact = width < 700;
-        if (!force && compact == _isCompactWidth) return;
-        _isCompactWidth = compact;
-
-        UiKit.ReflowGrid(_controlsRow, compact, [1.15, 1.0, 1.0], [_modePanel, _sysProxyCard, _tunCard]);
-        UiKit.ReflowGrid(_tier2Grid, compact, [1.4, 1.0], [_leftTier2Panel, _rightTier2Panel]);
-        UiKit.ReflowGrid(_tier3Grid, compact, [1.05, 1.15], [_leftTier3Panel, _rightTier3Panel]);
+        if (force || compact != _isCompactWidth) {
+            _isCompactWidth = compact;
+            ReflowGrid(_controlsRow, compact, [1.15, 1.0, 1.0], [_modePanel, _sysProxyCard, _tunCard]);
+            ReflowGrid(_tier2Grid, compact, [1.4, 1.0], [_tierPanels[0], _tierPanels[1]]);
+            ReflowGrid(_tier3Grid, compact, [1.05, 1.15], [_tierPanels[2], _tierPanels[3]]);
+        }
+        if (force) _chart.Redraw();
     }
 
-    public void SetPowerBusy(bool busy)
-    {
-        if (!_initialized) return;
-        _masterPowerBtn.IsEnabled = !busy;
-        _masterPowerIcon.Visibility = busy ? Visibility.Collapsed : Visibility.Visible;
-        _masterPowerRing.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
-        _masterPowerRing.IsActive = busy;
+    public void SetPowerBusy(bool busy) {
+        if (!Initialized) return;
+        _masterPowerBtn.IsEnabled = !busy; SetVis(_masterPowerIcon, !busy); SetRingActive(_masterPowerRing, busy);
     }
-
-    private void SetSwitchSuppressed(ToggleSwitch sw, bool isOn)
-    {
-        _suppressSwitchEvents = true;
-        try { sw.IsOn = isOn; }
-        finally { _suppressSwitchEvents = false; }
+    private void SetSwitchSuppressed(ToggleSwitch sw, bool isOn) {
+        _suppressSwitchEvents = true; try { sw.IsOn = isOn; } finally { _suppressSwitchEvents = false; }
     }
-
-    private void ResetThroughputReadouts(string lang, bool resetChart = false)
-    {
+    private void UpdatePeakBadge(bool en) {
+        var peak = I18n.FormatRate((long)_chart.PeakBytesPerSec);
+        _peakBadge.Set(en ? $"Peak {peak}" : $"峰值 {peak}", _chart.PeakBytesPerSec > 1024 ? "accent" : "neutral");
+    }
+    private void ResetThroughputReadouts(string lang, bool resetChart = false) {
         if (resetChart) _chart.Reset();
-        _downSpeedVal.Text = "↓ 0 B/s";
-        _upSpeedVal.Text = "↑ 0 B/s";
-        _downTotalText.Text = $"{I18n.T("dash.sessionDown", lang)} 0 B";
-        _upTotalText.Text = $"{I18n.T("dash.sessionUp", lang)} 0 B";
+        SetText(_downSpeedVal, "↓ 0 B/s"); SetText(_upSpeedVal, "↑ 0 B/s");
+        SetText(_downTotalText, $"{I18n.T("dash.sessionDown", lang)} 0 B");
+        SetText(_upTotalText, $"{I18n.T("dash.sessionUp", lang)} 0 B");
         _peakBadge.Set(lang == "en" ? "Peak 0 B/s" : "峰值 0 B/s");
     }
-
-    private static Grid BuildSeriesReadoutRow(string glyph, Windows.UI.Color accent, TextBlock speedVal, TextBlock totalText, CheckBox seriesCheck)
-    {
-        var textStack = UiKit.VStack(2, speedVal, totalText);
-        textStack.VerticalAlignment = VerticalAlignment.Center;
-        return UiKit.Cols("Auto,1*,Auto", 10, UiKit.MakeIconChip(glyph, accent, 32, 14, 6), textStack, seriesCheck);
+    private void ApplyStaticStrings(AppSettings settings) {
+        var lang = settings.Language; var key = $"{lang}|{ThemeKey}";
+        if (Eq(key, _lastStaticStringsKey)) { _syncModeBar(null, settings.ClashMode); return; }
+        _lastStaticStringsKey = key;
+        _syncModeBar(Array.ConvertAll(ModeSpecs, s => I18n.T("mode." + s.Key, lang)), settings.ClashMode);
+        (_downSpeedVal.Foreground, _upSpeedVal.Foreground) = (BrushOf(AccessibleSuccessColor()), BrushOf(AccessibleAccentColor()));
+        ApplyLoc(lang);
     }
 
-    private void ApplyStaticStrings(AppSettings settings)
-    {
-        var lang = settings.Language;
-        var isEn = lang == "en";
-        var staticKey = $"{lang}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
-        if (string.Equals(staticKey, _lastStaticStringsKey, StringComparison.Ordinal))
-        {
-            _syncModeBar(null, settings.ClashMode);
-            return;
-        }
-        _lastStaticStringsKey = staticKey;
-
-        _syncModeBar(ModeSpecs.Select(m => I18n.T("mode." + m.Key, lang)).ToArray(), settings.ClashMode);
-        AutomationProperties.SetName(_modeSelectorBar, isEn ? "Routing Mode" : "代理路由模式");
-
-        _sysProxyTitle.Text = I18n.T("dash.sysProxy", lang);
-        _tunTitle.Text = "Dart TUN";
-
-        _downSpeedVal.Foreground = UiKit.BrushOf(UiKit.AccessibleSuccessColor());
-        _upSpeedVal.Foreground = UiKit.BrushOf(UiKit.AccessibleAccentColor());
-        UiKit.SetA11y(_downSeriesCheck, isEn ? "Show download throughput curve" : "显示下载流量曲线");
-        UiKit.SetA11y(_upSeriesCheck, isEn ? "Show upload throughput curve" : "显示上传流量曲线");
-
-        _routeCaptionText.Text = isEn ? "Outbound:" : "当前选路：";
-        _trafficTitle.Text = isEn ? "Real-Time Throughput" : "实时吞吐流量";
-
-        _profileCardTitle.Text = isEn ? "Active Subscription" : "当前订阅与运行状态";
-        _manageProfilesLink.Content = isEn ? "Node Management" : "节点管理";
-        _kpiConnsLabel.Text = I18n.T("dash.activeConns", lang);
-        _kpiNodesLabel.Text = isEn ? "Available Nodes" : "可用节点";
-        _kpiQualityLabel.Text = I18n.T("dash.netQuality", lang);
-
-        _quickTitle.Text = I18n.T("dash.quickActions", lang);
-        void SetQa(int i, string lbl, string desc) { _qaTexts[i].Lbl.Text = lbl; _qaTexts[i].Desc.Text = desc; }
-        SetQa(0, I18n.T("dash.testAll", lang), isEn ? "Test latency for all nodes" : "测试全部节点延迟");
-        SetQa(1, I18n.T("dash.updateProfile", lang), isEn ? "Sync nodes and quota" : "同步节点与流量信息");
-        SetQa(2, I18n.T("dash.diagnostics", lang), isEn ? "Check proxy connectivity" : "检测代理与网络状态");
-        SetQa(3, I18n.T("dash.routeCheck", lang), isEn ? "Inspect matched rule & outbound" : "查询域名命中规则与出站");
-
-        _eventsTitle.Text = I18n.T("dash.events", lang);
-        _viewLogsBtn.Content = I18n.T("dash.viewLogs", lang);
-    }
-
-    public void PushTraffic(TrafficSample sample, string lang)
-    {
-        if (!_initialized) return;
-        var rem = UiKit.EntranceSettleWindowMs - (Environment.TickCount64 - _enteredTick);
-        if (_isActive && !App.CurrentApp.IsUiSelfTestMode && UiKit.AreAnimationsEnabled() && rem > 0)
-        {
-            _chart.PushSample(sample.Up, sample.Down, redraw: false);
-            _deferredTrafficSample = sample;
-            if (_entranceTrafficFlushTimer == null)
-            {
-                _entranceTrafficFlushTimer = DispatcherQueue.CreateTimer();
-                _entranceTrafficFlushTimer.IsRepeating = false;
-                _entranceTrafficFlushTimer.Tick += (_, _) =>
-                {
-                    if (!_isActive || _deferredTrafficSample is not { } pending) return;
-                    _deferredTrafficSample = null;
-                    _chart.Redraw();
-                    ApplyTrafficReadouts(pending, _ctrl.Store.CurrentLanguage);
+    public void PushTraffic(TrafficSample sample, string lang) {
+        if (!Initialized) return;
+        var rem = EntranceSettleWindowMs - (Environment.TickCount64 - EnteredTick);
+        if (IsPageActive && !App.CurrentApp.IsUiSelfTestMode && AreAnimationsEnabled() && rem > 0) {
+            _chart.PushSample(sample.Up, sample.Down, redraw: false); _deferredTrafficSample = sample;
+            if (_entranceTrafficFlushTimer == null) {
+                _entranceTrafficFlushTimer = DispatcherQueue.CreateTimer(); _entranceTrafficFlushTimer.IsRepeating = false;
+                _entranceTrafficFlushTimer.Tick += (_, _) => {
+                    if (!IsPageActive || _deferredTrafficSample is not { } p) return;
+                    _deferredTrafficSample = null; _chart.Redraw(); ApplyTrafficReadouts(p, Lang);
                 };
             }
-            if (!_entranceTrafficFlushTimer.IsRunning)
-            {
-                _entranceTrafficFlushTimer.Interval = TimeSpan.FromMilliseconds(rem + 15);
-                _entranceTrafficFlushTimer.Start();
+            if (!_entranceTrafficFlushTimer.IsRunning) {
+                _entranceTrafficFlushTimer.Interval = TimeSpan.FromMilliseconds(rem + 15); _entranceTrafficFlushTimer.Start();
             }
             return;
         }
-
-        _deferredTrafficSample = null;
-        _chart.PushSample(sample.Up, sample.Down, redraw: true);
-        ApplyTrafficReadouts(sample, lang);
+        _deferredTrafficSample = null; _chart.PushSample(sample.Up, sample.Down, redraw: true); ApplyTrafficReadouts(sample, lang);
     }
-
-    private void ApplyTrafficReadouts(TrafficSample sample, string lang)
-    {
-        var isEn = lang == "en";
-        var downStr = I18n.FormatRate(sample.Down);
-        var upStr = I18n.FormatRate(sample.Up);
-        var downSpeedText = $"↓ {downStr}";
-        if (!string.Equals(_downSpeedVal.Text, downSpeedText, StringComparison.Ordinal))
-            _downSpeedVal.Text = downSpeedText;
-        var upSpeedText = $"↑ {upStr}";
-        if (!string.Equals(_upSpeedVal.Text, upSpeedText, StringComparison.Ordinal))
-            _upSpeedVal.Text = upSpeedText;
-        var downTotalText = $"{I18n.T("dash.sessionDown", lang)} {I18n.FormatBytes(sample.TotalDown)}";
-        if (!string.Equals(_downTotalText.Text, downTotalText, StringComparison.Ordinal))
-            _downTotalText.Text = downTotalText;
-        var upTotalText = $"{I18n.T("dash.sessionUp", lang)} {I18n.FormatBytes(sample.TotalUp)}";
-        if (!string.Equals(_upTotalText.Text, upTotalText, StringComparison.Ordinal))
-            _upTotalText.Text = upTotalText;
-        var peakText = isEn ? $"Peak {I18n.FormatRate((long)_chart.PeakBytesPerSec)}" : $"峰值 {I18n.FormatRate((long)_chart.PeakBytesPerSec)}";
-        _peakBadge.Set(peakText, _chart.PeakBytesPerSec > 1024 ? "accent" : "neutral");
-        var summary = isEn
-            ? $"Real-time throughput: download {downStr}, upload {upStr}"
-            : $"实时吞吐图表：下载 {downStr}，上传 {upStr}";
-        if (!string.Equals(AutomationProperties.GetName(_chart), summary, StringComparison.Ordinal))
-            _chart.UpdateAccessibleSummary(summary);
+    private void ApplySessionTotalsOnly(long totalUp, long totalDown, string lang) {
+        SetText(_downTotalText, $"{I18n.T("dash.sessionDown", lang)} {I18n.FormatBytes(totalDown)}");
+        SetText(_upTotalText, $"{I18n.T("dash.sessionUp", lang)} {I18n.FormatBytes(totalUp)}");
     }
-
-    /// <summary>
-    /// Synchronously paints Dashboard cards from cached runtime state on Frame 0 so
-    /// EntranceNavigationTransitionInfo glides on real content without Frame 1-2 visual tree churn.
-    /// </summary>
-    private void RenderDashboardInitialSync()
-    {
-        try
-        {
-            var settings = _ctrl.Store.GetSettings();
-            ApplyStaticStrings(settings);
-
-            var cachedSt = _ctrl.LastRuntimeStatus;
-            var initialSt = cachedSt != null && cachedSt.Running == _ctrl.Core.IsRunning
-                ? cachedSt
-                : new CoreRuntimeStatus
-                {
-                    Running = _ctrl.Core.IsRunning,
-                    CoreType = AppConstants.NormalizeCoreType(settings.CoreType),
-                    CoreInstalled = _ctrl.Core.ResolveBinaryPathForCore(settings.CoreType) != null,
-                    ClashMode = settings.ClashMode,
-                    TunOn = _ctrl.Core.IsRunning && settings.EnableTun,
-                    Selected = _ctrl.Store.SelectedNode,
-                    ActiveProfileId = _ctrl.GetEffectiveActiveProfileId()
-                };
-            var totalConns = initialSt.Running ? (_ctrl.Connections.LastSnapshot?.TotalConnections ?? 0) : 0;
-            var cachedNodes = _ctrl.GetCachedDisplayNodes();
-            RenderDashboardBody(initialSt, totalConns, cachedNodes, settings, triggerSilentCoreCheck: false);
-            if (initialSt.Running && _shell.LastTrafficSample is { } lastTraffic)
-                ApplyTrafficReadouts(lastTraffic, settings.Language);
+    private void ApplyTrafficReadouts(TrafficSample sample, string lang) {
+        var en = lang == "en"; string downStr = I18n.FormatRate(sample.Down), upStr = I18n.FormatRate(sample.Up);
+        SetText(_downSpeedVal, $"↓ {downStr}"); SetText(_upSpeedVal, $"↑ {upStr}");
+        ApplySessionTotalsOnly(sample.TotalUp, sample.TotalDown, lang);
+        UpdatePeakBadge(en);
+        var summary = en ? $"Real-time throughput: download {downStr}, upload {upStr}" : $"实时吞吐图表：下载 {downStr}，上传 {upStr}";
+        if (!Eq(AutomationProperties.GetName(_chart), summary)) _chart.UpdateAccessibleSummary(summary);
+    }
+    private void RenderDashboardInitialSync() {
+        try {
+            var s = Ctrl.Store.GetSettings(); ApplyStaticStrings(s); var cached = Ctrl.LastRuntimeStatus;
+            var st = cached != null && cached.Running == Ctrl.Core.IsRunning ? cached : new CoreRuntimeStatus {
+                Running = Ctrl.Core.IsRunning, CoreInstalled = Ctrl.Core.ResolveBinaryPath() != null, ClashMode = s.ClashMode,
+                TunOn = Ctrl.Core.IsRunning && s.EnableTun, Selected = Ctrl.Store.SelectedNode,
+                ActiveProfileId = Ctrl.GetEffectiveActiveProfileId()
+            };
+            RenderDashboardBody(st, st.Running ? (Ctrl.Connections.LastSnapshot?.TotalConnections ?? 0) : 0,
+                Ctrl.GetCachedDisplayNodes(), s, false);
+            if (st.Running) {
+                var (tu, td) = Ctrl.Api.SessionTrafficTotals;
+                if (Shell.LastTrafficSample is { } last)
+                    ApplyTrafficReadouts(last with { TotalUp = Max(last.TotalUp, tu), TotalDown = Max(last.TotalDown, td) }, s.Language);
+                else if (tu > 0 || td > 0) ApplySessionTotalsOnly(tu, td, s.Language);
+            }
             _hasInitialSyncRender = true;
-        }
-        catch
-        {
-            // RefreshAsync will populate shortly if synchronous cache read fails
-        }
+        } catch { }
     }
 
-    private async Task RefreshAsync(CoreRuntimeStatus? preloadedStatus = null, bool forceImmediate = false)
-    {
-        if (!_initialized || !_isActive) return;
-        var seq = ++_refreshSeq;
-        var shouldDefer = !forceImmediate && _hasInitialSyncRender && !App.CurrentApp.IsUiSelfTestMode &&
-                          UiKit.AreAnimationsEnabled() &&
-                          Environment.TickCount64 - _enteredTick < UiKit.EntranceSettleWindowMs;
-        if (!await UiKit.WaitEntranceSettleAsync(_enteredTick, !shouldDefer, () => seq == _refreshSeq && _isActive))
-            return;
-        if (shouldDefer) preloadedStatus = null;
-        if (ActualWidth > 0 && Math.Abs(ActualWidth - _lastAppliedWidth) > 0.5)
-            ApplyResponsiveGridState(ActualWidth, force: false);
-
-        var settings = _ctrl.Store.GetSettings();
-        var lang = settings.Language;
-        ApplyStaticStrings(settings);
-
-        CoreRuntimeStatus st;
-        try
-        {
-            st = preloadedStatus ?? await _ctrl.GetRuntimeStatusAsync();
+    private async Task RefreshAsync(CoreRuntimeStatus? preloadedStatus = null, bool forceImmediate = false) {
+        if (!Initialized || !IsPageActive) return;
+        var seq = ++RefreshSeq; var defer = !forceImmediate && _hasInitialSyncRender && IsInEntranceSettle;
+        if (!await WaitEntranceSettleAsync(seq, skip: !defer)) return;
+        if (defer) preloadedStatus = null;
+        SyncWidthIfChanged(); var s = Ctrl.Store.GetSettings(); ApplyStaticStrings(s);
+        CoreRuntimeStatus st; try { st = preloadedStatus ?? await Ctrl.GetRuntimeStatusAsync(); } catch { return; }
+        if (seq != RefreshSeq || !IsPageActive) return;
+        ConnectionSnapshotView? connSnap = null;
+        if (st.Running) try { connSnap = await Ctrl.Connections.GetSnapshotAsync(); } catch { }
+        var allNodes = await Ctrl.GetAllDisplayNodesAsync();
+        if (seq != RefreshSeq || !IsPageActive) return;
+        _entranceTrafficFlushTimer?.Stop(); var pending = _deferredTrafficSample; _deferredTrafficSample = null;
+        RenderDashboardBody(st, connSnap?.TotalConnections ?? 0, allNodes, s, true);
+        if (st.Running) {
+            var (tu, td) = Ctrl.Api.SessionTrafficTotals;
+            if (pending is { } p)
+                ApplyTrafficReadouts(p with { TotalUp = Max(p.TotalUp, tu), TotalDown = Max(p.TotalDown, td) }, s.Language);
+            else if (connSnap != null) ApplySessionTotalsOnly(Max(connSnap.Up, tu), Max(connSnap.Down, td), s.Language);
         }
-        catch
-        {
-            return;
-        }
-        if (seq != _refreshSeq || !_isActive) return;
-
-        int totalConns = 0;
-        if (st.Running)
-        {
-            try
-            {
-                var snap = await _ctrl.Connections.GetSnapshotAsync();
-                if (seq != _refreshSeq || !_isActive) return;
-                totalConns = snap.TotalConnections;
-            }
-            catch { }
-        }
-
-        var allNodes = await _ctrl.GetAllDisplayNodesAsync();
-        if (seq != _refreshSeq || !_isActive) return;
-
-        _entranceTrafficFlushTimer?.Stop();
-        var pendingTraffic = _deferredTrafficSample;
-        _deferredTrafficSample = null;
-        RenderDashboardBody(st, totalConns, allNodes, settings, triggerSilentCoreCheck: true);
-        if (st.Running && pendingTraffic is { } pending)
-            ApplyTrafficReadouts(pending, lang);
         _hasInitialSyncRender = true;
     }
 
-    private void RenderDashboardBody(
-        CoreRuntimeStatus st,
-        int totalConns,
-        IReadOnlyList<ProxyNode> allNodes,
-        AppSettings settings,
-        bool triggerSilentCoreCheck)
-    {
-        var lang = settings.Language;
-        var isEn = lang == "en";
-
-        _lastResolvedNode = st.ResolvedNode;
-        var sessionKey = st.Running ? $"{_ctrl.Core.ProcessId}|{st.ActiveProfileId}" : "stopped";
-        if (!string.Equals(sessionKey, _lastSessionKey, StringComparison.Ordinal))
-        {
-            _lastSessionKey = sessionKey;
-            _chart.Reset();
-        }
+    private void RenderDashboardBody(CoreRuntimeStatus st, int totalConns, IReadOnlyList<ProxyNode> allNodes,
+        AppSettings s, bool triggerSilentCoreCheck) {
+        var lang = s.Language; var en = lang == "en"; _lastResolvedNode = st.ResolvedNode;
+        var sessionKey = st.Running ? $"{Ctrl.Core.ProcessId}|{st.ActiveProfileId}" : "stopped";
+        if (!Eq(sessionKey, _lastSessionKey)) { _lastSessionKey = sessionKey; _chart.Reset(); }
         _chart.Redraw();
+        UpdateIconChip(_statusIconBox, st.Running ? (st.TunOn ? "\uEA18" : "\uE73E") : "\uE950",
+            !st.Running ? AccentBlue : st.TunOn ? AccentTeal : StatusGreen);
 
-        var baseAccent = !st.Running ? UiKit.AccentBlue : (st.TunOn ? UiKit.AccentTeal : UiKit.StatusGreen);
-        UiKit.UpdateIconChip(_statusIconBox, st.Running ? (st.TunOn ? "\uEA18" : "\uE73E") : "\uE950", baseAccent);
+        var pGlyph = st.Running ? "\uE71A" : "\uE768"; if (!Eq(_masterPowerIcon.Glyph, pGlyph)) _masterPowerIcon.Glyph = pGlyph;
+        var pLbl = st.Running ? (en ? "Stop Core" : "停止内核") : (en ? "Start Core" : "启动内核");
+        SetText(_masterPowerLabel, pLbl); SetStyle(_masterPowerBtn, st.Running ? null : TryGetStyle("AccentButtonStyle"));
+        SetToolTipIfChanged(_masterPowerBtn, $"{pLbl} (Alt+K)"); SetName(_masterPowerBtn, pLbl);
 
-        var nextPowerGlyph = st.Running ? "\uE71A" : "\uE768";
-        if (!string.Equals(_masterPowerIcon.Glyph, nextPowerGlyph, StringComparison.Ordinal))
-            _masterPowerIcon.Glyph = nextPowerGlyph;
-        var nextPowerLabel = st.Running
-            ? (isEn ? "Stop Core" : "停止内核")
-            : (isEn ? "Start Core" : "启动内核");
-        if (!string.Equals(_masterPowerLabel.Text, nextPowerLabel, StringComparison.Ordinal))
-            _masterPowerLabel.Text = nextPowerLabel;
-        var nextPowerStyle = st.Running ? null : UiKit.TryGetStyle("AccentButtonStyle");
-        if (!ReferenceEquals(_masterPowerBtn.Style, nextPowerStyle))
-            _masterPowerBtn.Style = nextPowerStyle;
-        UiKit.SetToolTipIfChanged(_masterPowerBtn, $"{nextPowerLabel} (Alt+K)");
+        var coreLbl = string.IsNullOrEmpty(st.CoreVersion) ? "Fletch" : $"Fletch v{st.CoreVersion}";
+        var fgdTag = EqI(st.GeodataBackend, "fgd-mmap") ? (en ? " · Fast Rules" : " · 规则加速") : "";
+        SetText(_heroHeadline, st.Running ? (en ? "Fletch Core Running" : "Fletch 内核运行中") : (en ? "Fletch Core Stopped" : "Fletch 内核已停止"));
+        _heroStateBadge.Set(!st.Running ? I18n.T("status.stopped", lang)
+            : st.TunOn ? "Dart TUN" : st.SystemProxyOn ? (en ? "System Proxy" : "系统代理") : (en ? "Listening" : "本地监听"),
+            st.Running ? (st.TunOn ? "teal" : "pass") : "neutral");
+        SetText(_heroSubtitle, st.Running
+            ? (en ? $"{coreLbl}{fgdTag} · Proxy {s.MixedPort} · API {s.ClashApiPort}"
+                  : $"{coreLbl}{fgdTag} · 代理端口 {s.MixedPort} · 控制端口 {s.ClashApiPort}")
+            : (en ? $"{coreLbl} · Proxy port {s.MixedPort} · Click Start Core to enable service"
+                  : $"{coreLbl} · 代理端口 {s.MixedPort} · 点击「启动内核」以启用服务"));
 
-        var isFletch = st.CoreType == AppConstants.CoreTypeFletch;
-        var coreLabel = isFletch
-            ? (string.IsNullOrEmpty(st.CoreVersion) ? "Fletch" : $"Fletch v{st.CoreVersion}")
-            : (string.IsNullOrEmpty(st.CoreVersion) ? "Mihomo" : $"Mihomo v{st.CoreVersion}");
-        var fgdTag = isFletch && string.Equals(st.GeodataBackend, "fgd-mmap", StringComparison.OrdinalIgnoreCase)
-            ? (isEn ? " · Fast Rules" : " · 规则加速")
-            : "";
-
-        if (st.Running)
-        {
-            _heroHeadline.Text = isEn ? $"{AppConstants.CoreDisplayName(st.CoreType)} Core Running" : $"{AppConstants.CoreDisplayName(st.CoreType)} 内核运行中";
-            _heroStateBadge.Set(
-                st.TunOn ? "Dart TUN" : (st.SystemProxyOn ? (isEn ? "System Proxy" : "系统代理") : (isEn ? "Listening" : "本地监听")),
-                st.TunOn ? "teal" : "pass");
-            _heroSubtitle.Text = isEn
-                ? $"{coreLabel}{fgdTag} · Proxy {settings.MixedPort} · API {settings.ClashApiPort}"
-                : $"{coreLabel}{fgdTag} · 代理端口 {settings.MixedPort} · 控制端口 {settings.ClashApiPort}";
+        var availVer = st.CoreInstalled ? Ctrl.GetAvailableCoreUpdateVersion(st.CoreVersion) : null;
+        if (!string.IsNullOrEmpty(availVer)) {
+            _coreUpdateBadge.Set(en ? "New Version" : "新版本", "warn");
+            var tip = en ? $"New Fletch v{availVer} available (current v{st.CoreVersion}) — click to update"
+                         : $"发现 Fletch 新版本 v{availVer}（当前 v{st.CoreVersion}），点击打开内核管理进行更新";
+            if (!Eq(_lastCoreUpdateTip, tip)) { _lastCoreUpdateTip = tip; SetA11y(_coreUpdateBtn, tip); }
         }
-        else
-        {
-            _heroHeadline.Text = isEn ? $"{AppConstants.CoreDisplayName(st.CoreType)} Core Stopped" : $"{AppConstants.CoreDisplayName(st.CoreType)} 内核已停止";
-            _heroStateBadge.Set(I18n.T("status.stopped", lang));
-            _heroSubtitle.Text = isEn
-                ? $"{coreLabel} · Proxy port {settings.MixedPort} · Click Start Core to enable service"
-                : $"{coreLabel} · 代理端口 {settings.MixedPort} · 点击「启动内核」以启用服务";
+        SetVis(_coreUpdateBtn, !string.IsNullOrEmpty(availVer));
+        if (triggerSilentCoreCheck && !App.CurrentApp.IsUiSelfTestMode && !Ctrl.IsCustomDataDirectory && st.CoreInstalled)
+            _ = Ctrl.CheckCoreUpdateSilentlyAsync();
+
+        var cachedDelay = st.ResolvedNode != null ? Ctrl.Api.GetCachedDelay(st.ResolvedNode) : null;
+        _routeLinkBtn.Content = CleanStrategyName(st.Running ? st.ResolvedNode : st.Selected, lang);
+        SetVis(_heroPingBtn, st.Running && !string.IsNullOrEmpty(st.ResolvedNode));
+        if (st.Running) {
+            SetText(_heroPingText, cachedDelay.HasValue ? $"{cachedDelay.Value} ms" : I18n.T("nodes.test", lang));
+            _heroPingText.Foreground = cachedDelay.HasValue ? BrushOf(DelayColor(cachedDelay)) : PrimaryTextBrush();
+            SetName(_heroPingBtn, en ? "Probe outbound latency" : "探测当前节点延迟");
         }
+        _syncModeBar(null, st.ClashMode); SetSwitchSuppressed(_sysProxySwitch, st.SystemProxyOn);
+        _sysProxySwitch.IsEnabled = (st.Running && !s.EnableTun) || st.SystemProxyOn;
+        SetToolTipIfChanged(_sysProxyCard, s.EnableTun ? (en ? "Not required while TUN mode is active" : "启用 TUN 模式时无需开启系统代理")
+            : st.SystemProxyOn ? $"127.0.0.1:{s.MixedPort}"
+            : (en ? "Route proxy-aware apps through local proxy" : "启用后，支持系统代理的应用将自动转发流量"));
+        SetSwitchSuppressed(_tunSwitch, s.EnableTun);
+        SetToolTipIfChanged(_tunCard, st.TunOn ? (en ? "Dart TUN virtual adapter is active" : "Dart TUN 虚拟网卡运行中")
+            : (en ? "Capture all system traffic via Dart TUN without restarting the app (UAC elevation required once)"
+                  : "通过 Dart TUN 虚拟网卡接管全局流量，无需重启软件（首次开启将请求一次管理员授权）"));
 
-        var availCoreVer = st.CoreInstalled ? _ctrl.GetAvailableCoreUpdateVersion(st.CoreType, st.CoreVersion) : null;
-        if (!string.IsNullOrEmpty(availCoreVer))
-        {
-            _coreUpdateBadge.Set(isEn ? "New Version" : "新版本", "warn");
-            _coreUpdateBtn.Visibility = Visibility.Visible;
-            var coreShort = isFletch ? "Fletch" : "Mihomo";
-            var tip = isEn
-                ? $"New {coreShort} v{availCoreVer} available (current v{st.CoreVersion}) — click to update"
-                : $"发现 {coreShort} 新版本 v{availCoreVer}（当前 v{st.CoreVersion}），点击打开内核管理进行更新";
-            if (!string.Equals(_lastCoreUpdateTip, tip, StringComparison.Ordinal))
-            {
-                _lastCoreUpdateTip = tip;
-                UiKit.SetToolTipIfChanged(_coreUpdateBtn, tip);
-                AutomationProperties.SetName(_coreUpdateBtn, tip);
-            }
-        }
-        else
-        {
-            _coreUpdateBtn.Visibility = Visibility.Collapsed;
-        }
+        (_missingCoreBar.Message, _missingCoreActionBtn.Content, _missingCoreBar.IsOpen) =
+            (I18n.T("dash.missingFletch", lang), en ? "Manage Core" : "管理内核", !st.CoreInstalled);
+        SetVis(_missingCoreBar, !st.CoreInstalled);
+        if (!st.Running) ResetThroughputReadouts(lang, resetChart: true); else UpdatePeakBadge(en);
 
-        if (triggerSilentCoreCheck && !App.CurrentApp.IsUiSelfTestMode && !_ctrl.IsCustomDataDirectory && st.CoreInstalled)
-            _ = _ctrl.CheckCoreUpdateSilentlyAsync();
-
-        var cachedDelay = st.ResolvedNode != null ? _ctrl.Api.GetCachedDelay(st.ResolvedNode) : null;
-        _routeLinkBtn.Content = st.Running
-            ? UiKit.CleanStrategyName(st.ResolvedNode, lang)
-            : UiKit.CleanStrategyName(st.Selected, lang);
-        _heroPingBtn.Visibility = st.Running && !string.IsNullOrEmpty(st.ResolvedNode) ? Visibility.Visible : Visibility.Collapsed;
-        if (st.Running)
-        {
-            _heroPingText.Text = cachedDelay.HasValue ? $"{cachedDelay.Value} ms" : I18n.T("nodes.test", lang);
-            _heroPingText.Foreground = cachedDelay.HasValue ? UiKit.BrushOf(UiKit.DelayColor(cachedDelay)) : UiKit.PrimaryTextBrush();
-            AutomationProperties.SetName(_heroPingBtn, isEn ? "Probe outbound latency" : "探测当前节点延迟");
-        }
-
-        _syncModeBar(null, st.ClashMode);
-
-        SetSwitchSuppressed(_sysProxySwitch, st.SystemProxyOn);
-        _sysProxySwitch.IsEnabled = (st.Running && !settings.EnableTun) || st.SystemProxyOn;
-        UiKit.SetToolTipIfChanged(_sysProxyCard, settings.EnableTun
-            ? (isEn ? "Not required while TUN mode is active" : "启用 TUN 模式时无需开启系统代理")
-            : (st.SystemProxyOn
-                ? $"127.0.0.1:{settings.MixedPort}"
-                : (isEn ? "Route proxy-aware apps through local proxy" : "启用后，支持系统代理的应用将自动转发流量")));
-
-        SetSwitchSuppressed(_tunSwitch, settings.EnableTun);
-        UiKit.SetToolTipIfChanged(_tunCard, st.TunOn
-            ? (isEn ? "Dart TUN virtual adapter is active" : "Dart TUN 虚拟网卡运行中")
-            : (isEn ? "Capture all system traffic via Dart TUN without restarting the app (UAC elevation required once)" : "通过 Dart TUN 虚拟网卡接管全局流量，无需重启软件（首次开启将请求一次管理员授权）"));
-
-        _missingCoreBar.Message = isFletch
-            ? I18n.T("dash.missingFletch", lang)
-            : I18n.T("dash.missingCore", lang);
-        _missingCoreActionBtn.Content = isEn ? "Manage Core" : "管理内核";
-        _missingCoreBar.IsOpen = !st.CoreInstalled;
-        _missingCoreBar.Visibility = !st.CoreInstalled ? Visibility.Visible : Visibility.Collapsed;
-
-        if (!st.Running)
-        {
-            ResetThroughputReadouts(lang, resetChart: true);
-        }
-        else
-        {
-            _peakBadge.Set(
-                isEn ? $"Peak {I18n.FormatRate((long)_chart.PeakBytesPerSec)}" : $"峰值 {I18n.FormatRate((long)_chart.PeakBytesPerSec)}",
-                _chart.PeakBytesPerSec > 1024 ? "accent" : "neutral");
-        }
-
-        // Active Subscription Summary (skip rebuild when unchanged to avoid bar/layout flicker)
-        var subs = _ctrl.Store.ListSubscriptions();
-        var activeSub = subs.FirstOrDefault(s => s.Id == st.ActiveProfileId) ?? subs.FirstOrDefault();
-        var customNodesCount = _ctrl.Store.ListCustomNodes().Count(static c => c.Enabled);
-        var subUsed = (activeSub?.UserInfo?.Upload ?? 0) + (activeSub?.UserInfo?.Download ?? 0);
-        var subTotal = activeSub?.UserInfo?.Total ?? 0;
-        var activeSubKey = $"{isEn}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}|{_ctrl.Store.CustomNodesVersion}|{customNodesCount}|{activeSub?.Id}|{activeSub?.Name}|{activeSub?.NodeCount}|{subUsed}|{subTotal}|{activeSub?.UserInfo?.Expire}|{activeSub?.UpdatedAt}";
-        if (!string.Equals(_lastActiveSubKey, activeSubKey, StringComparison.Ordinal))
-        {
-            _lastActiveSubKey = activeSubKey;
-            _activeSubBox.Children.Clear();
-            if (activeSub == null && customNodesCount > 0)
-            {
-                var nameTxt = UiKit.Txt(isEn ? "Local Nodes" : "本地节点", 14, semi: true, ellipsis: true);
-                var nodesTag = UiKit.MakeBadge(isEn ? $"{customNodesCount} nodes" : $"{customNodesCount} 节点", "indigo");
-                _activeSubBox.Children.Add(UiKit.Cols("*,Auto", 8, nameTxt, nodesTag));
-                _activeSubBox.Children.Add(UiKit.Txt(isEn ? "Running with local nodes" : "当前使用本地节点运行", 12, subtle: true, wrap: true));
-            }
-            else if (activeSub == null)
-            {
-                var addBtn = new Button
-                {
-                    Content = isEn ? "Open Node Management" : "前往节点管理",
-                    Style = UiKit.TryGetStyle("AccentButtonStyle"),
-                    MinWidth = 120,
-                    CornerRadius = new CornerRadius(6)
-                };
-                addBtn.Click += (_, _) => _shell.NavigateToTab("subs");
-                _activeSubBox.Children.Add(UiKit.Txt(
-                    isEn ? "No nodes configured yet. Add local nodes or import a remote subscription." : "尚未添加节点，请前往「节点管理」添加本地节点或导入远程订阅。",
-                    12, subtle: true, wrap: true));
-                _activeSubBox.Children.Add(addBtn);
-            }
-            else
-            {
-                var nameTxt = UiKit.Txt(activeSub.Name, 14, semi: true, ellipsis: true);
-                var badges = UiKit.HStack(6, UiKit.MakeBadge(isEn ? $"{activeSub.NodeCount} nodes" : $"{activeSub.NodeCount} 节点", "accent"));
-                if (customNodesCount > 0)
-                    badges.Children.Add(UiKit.MakeBadge(isEn ? $"+{customNodesCount} local" : $"+{customNodesCount} 本地", "indigo"));
-                _activeSubBox.Children.Add(UiKit.Cols("*,Auto", 8, nameTxt, badges));
-
-                var expText = "";
-                if (activeSub.UserInfo?.Expire is > 0 && UiKit.TryParseUnixTimestamp(activeSub.UserInfo.Expire.Value, out var expUtc))
-                {
-                    var expDate = expUtc.ToLocalTime();
-                    var daysLeft = (int)Math.Ceiling((expDate - DateTimeOffset.Now).TotalDays);
-                    expText = daysLeft < 0
-                        ? (isEn ? " · Expired" : " · 已过期")
-                        : (isEn ? $" · {daysLeft}d left" : $" · 剩余 {daysLeft} 天");
-                }
-                if (subTotal > 0)
-                {
-                    var ratio = Math.Clamp((double)subUsed / subTotal, 0, 1);
-                    var pct = ratio * 100.0;
-                    var (quotaTrack, fillCol, restCol, _) = UiKit.CreateProportionalTrack(UiKit.BrushOf(UiKit.AccessibleAccentColor()), 5, 2.5);
-                    UiKit.SetProportionalTrack(fillCol, restCol, ratio);
-                    AutomationProperties.SetName(quotaTrack, isEn ? $"Subscription data usage {pct:0}%" : $"订阅流量已用 {pct:0}%");
-                    _activeSubBox.Children.Add(quotaTrack);
-                    _activeSubBox.Children.Add(UiKit.Txt($"{I18n.FormatBytes(subUsed)} / {I18n.FormatBytes(subTotal)} ({pct:0}%){expText}", 12, subtle: true));
-                }
-                else
-                {
-                    var updatedStr = activeSub.UpdatedAt > 0 && UiKit.TryParseUnixTimestamp(activeSub.UpdatedAt, out var updatedUtc)
-                        ? updatedUtc.ToLocalTime().ToString("MM-dd HH:mm")
-                        : "-";
-                    _activeSubBox.Children.Add(UiKit.Txt((isEn ? $"Last synced: {updatedStr}" : $"上次更新：{updatedStr}") + expText, 12, subtle: true));
-                }
-            }
-        }
-
+        RenderActiveSubSummary(st, en);
         _kpiConnsLink.Content = st.Running ? totalConns.ToString() : "0";
-        var (reachableNodes, totalNodes, nodesReady) = _ctrl.GetAvailableNodesSummary(allNodes, st.Running);
-        _kpiNodesLink.Content = nodesReady ? $"{reachableNodes} / {totalNodes}" : totalNodes.ToString();
-
-        if (!st.Running)
-            _kpiQualityBadge.Set(I18n.T("status.stopped", lang));
-        else
-            _kpiQualityBadge.Set(
-                cachedDelay is < 200 ? (isEn ? "Good" : "良好") : cachedDelay is < 500 ? (isEn ? "Fair" : "一般") : (isEn ? "Online" : "在线"),
-                cachedDelay is < 200 ? "pass" : cachedDelay is < 500 ? "warn" : "accent");
-
-        // Runtime Events
+        var (reachable, total, ready) = Ctrl.GetAvailableNodesSummary(allNodes, st.Running);
+        _kpiNodesLink.Content = ready ? $"{reachable} / {total}" : total.ToString();
+        _kpiQualityBadge.Set(!st.Running ? I18n.T("status.stopped", lang)
+            : cachedDelay is < 200 ? (en ? "Good" : "良好") : cachedDelay is < 500 ? (en ? "Fair" : "一般") : (en ? "Online" : "在线"),
+            !st.Running ? "neutral" : cachedDelay is < 200 ? "pass" : cachedDelay is < 500 ? "warn" : "accent");
         RenderEventsList(lang);
     }
 
-    private void RenderEventsList(string lang)
-    {
-        var allLogs = _ctrl.Core.GetRecentLogs();
-        var importantLogs = new List<LogEntry>(_maxEventRows);
-        for (var i = allLogs.Count - 1; i >= 0 && importantLogs.Count < _maxEventRows; i--)
-        {
-            var l = allLogs[i];
-            if (l.Line.StartsWith("[gui]", StringComparison.Ordinal) || l.Level is "warning" or "error")
-                importantLogs.Add(l);
+    private void RenderActiveSubSummary(CoreRuntimeStatus st, bool en) {
+        var subs = Ctrl.Store.ListSubscriptions();
+        var activeSub = subs.FirstOrDefault(s => s.Id == st.ActiveProfileId) ?? subs.FirstOrDefault();
+        var customCount = Ctrl.Store.ListCustomNodes().Count(static n => n.Enabled);
+        long subUsed = (activeSub?.UserInfo?.Upload ?? 0) + (activeSub?.UserInfo?.Download ?? 0), subTotal = activeSub?.UserInfo?.Total ?? 0;
+        var hash = HashCode.Combine(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, customCount, activeSub?.Id, activeSub?.Name),
+            activeSub?.NodeCount, subUsed, subTotal, activeSub?.UserInfo?.Expire, activeSub?.UpdatedAt);
+        if (hash == _lastActiveSubHash && _activeSubBox.Children.Count > 0) return;
+        _lastActiveSubHash = hash; _activeSubBox.Children.Clear();
+        if (activeSub == null && customCount > 0) {
+            AddTo(_activeSubBox, Cols("*,Auto", 8, Txt(en ? "Local Nodes" : "本地节点", 14, semi: true, ellipsis: true),
+                MakeBadge(en ? $"{customCount} nodes" : $"{customCount} 节点", "indigo")),
+                Txt(en ? "Running with local nodes" : "当前使用本地节点运行", 12, subtle: true, wrap: true)); return;
         }
-
-        var topSeq = importantLogs.Count > 0 ? importantLogs[0].Sequence : 0L;
-        var lastSeq = importantLogs.Count > 0 ? importantLogs[^1].Sequence : 0L;
-        var eventsKey = $"{lang}|{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}|{_maxEventRows}|{importantLogs.Count}|{topSeq}|{lastSeq}";
-        if (string.Equals(_lastEventsKey, eventsKey, StringComparison.Ordinal) && _eventsList.Children.Count > 0)
-            return;
-        _lastEventsKey = eventsKey;
-
-        _eventsList.Children.Clear();
-        if (importantLogs.Count == 0)
-        {
-            _eventsList.Children.Add(UiKit.MakeSubPanel(UiKit.Txt(I18n.T("dash.noEvents", lang), 12, subtle: true), new Thickness(12, 8, 12, 8), 6));
+        if (activeSub == null) {
+            _activeSubBox.Children.Add(MakeEmptyActionPanel(null,
+                en ? "No nodes configured yet. Add local nodes or import a remote subscription."
+                   : "尚未添加节点，请前往「节点管理」添加本地节点或导入远程订阅。",
+                en ? "Open Node Management" : "前往节点管理", () => Shell.NavigateToTab("subs"), framed: false)); return;
         }
-        else
-        {
-            foreach (var ev in importantLogs)
-            {
-                var dotColor = ev.Level == "error"
-                    ? UiKit.AccessibleDangerColor()
-                    : ev.Level == "warning" ? UiKit.AccessibleWarningColor() : UiKit.AccessibleAccentColor();
-                var dot = new Ellipse { Width = 6, Height = 6, Fill = UiKit.BrushOf(dotColor), VerticalAlignment = VerticalAlignment.Center };
-                var ts = UiKit.Txt(ev.Timestamp.ToString("HH:mm:ss"), 11, subtle: true, mono: true);
-                ts.VerticalAlignment = VerticalAlignment.Center;
-                var cleanLine = ev.Line.StartsWith("[gui]", StringComparison.Ordinal) ? ev.Line[5..].Trim() : ev.Line;
-                var msg = UiKit.Txt(cleanLine, 12, ellipsis: true);
-                msg.Foreground = ev.Level == "error" ? UiKit.BrushOf(UiKit.AccessibleDangerColor()) : UiKit.PrimaryTextBrush();
-                msg.VerticalAlignment = VerticalAlignment.Center;
-                msg.IsTextSelectionEnabled = true;
-                _eventsList.Children.Add(UiKit.MakeSubPanel(UiKit.Cols("Auto,Auto,*", 8, dot, ts, msg), new Thickness(10, 4, 10, 4), 6));
-            }
+        _activeSubBox.Children.Add(Cols("*,Auto", 8, Txt(activeSub.Name, 14, semi: true, ellipsis: true),
+            HStack(6, MakeBadge(en ? $"{activeSub.NodeCount} nodes" : $"{activeSub.NodeCount} 节点", "accent"),
+                customCount > 0 ? MakeBadge(en ? $"+{customCount} local" : $"+{customCount} 本地", "indigo") : null)));
+        var pct = subTotal > 0 ? Clamp((double)subUsed / subTotal, 0, 1) * 100.0 : 0.0;
+        var (daysLeft, _, _, track) = BuildQuotaAndExpiryElements(activeSub.UserInfo,
+            en ? $"Subscription data usage {pct:0}%" : $"订阅流量已用 {pct:0}%");
+        var exp = daysLeft is { } d ? (d < 0 ? (en ? " · Expired" : " · 已过期") : (en ? $" · {d}d left" : $" · 剩余 {d} 天")) : "";
+        var synced = FormatUnixLocal(activeSub.UpdatedAt, "MM-dd HH:mm");
+        var detail = track != null ? $"{I18n.FormatBytes(subUsed)} / {I18n.FormatBytes(subTotal)} ({pct:0}%){exp}"
+            : (en ? $"Last synced: {synced}" : $"上次更新：{synced}") + exp;
+        AddTo(_activeSubBox, track, Txt(detail, 12, subtle: true));
+    }
+
+    private void RenderEventsList(string lang) {
+        var allLogs = Ctrl.Core.GetRecentLogs(); var events = new List<LogEntry>(_maxEventRows);
+        for (var i = allLogs.Count - 1; i >= 0 && events.Count < _maxEventRows; i--)
+            if (allLogs[i] is var l && (l.Line.StartsWith("[gui]", StringComparison.Ordinal) || l.Level is "warning" or "error")) events.Add(l);
+        var hash = HashCode.Combine(lang, ThemeKey, _maxEventRows, events.Count,
+            events.Count > 0 ? events[0].Sequence : 0L, events.Count > 0 ? events[^1].Sequence : 0L);
+        if (hash == _lastEventsHash && _eventsList.Children.Count > 0) return;
+        _lastEventsHash = hash; _eventsList.Children.Clear();
+        if (events.Count == 0) {
+            _eventsList.Children.Add(MakeSubPanel(Txt(I18n.T("dash.noEvents", lang), 12, subtle: true), new(12, 8, 12, 8))); return;
+        }
+        foreach (var ev in events) {
+            var c = ev.Level == "error" ? AccessibleDangerColor() : ev.Level == "warning" ? AccessibleWarningColor() : AccessibleAccentColor();
+            var dot = new Ellipse { Width = 6, Height = 6, Fill = BrushOf(c), VerticalAlignment = VAlign.Center };
+            var msg = Txt(ev.Line.StartsWith("[gui]", StringComparison.Ordinal) ? ev.Line[5..].Trim() : ev.Line, 12, ellipsis: true);
+            (msg.Foreground, msg.IsTextSelectionEnabled) = (ev.Level == "error" ? BrushOf(AccessibleDangerColor()) : PrimaryTextBrush(), true);
+            _eventsList.Children.Add(MakeSubPanel(
+                Cols("Auto,Auto,*", 8, dot, Txt(ev.Timestamp.ToString("HH:mm:ss"), 11, subtle: true, mono: true), msg), new(10, 4, 10, 4)));
         }
     }
 }

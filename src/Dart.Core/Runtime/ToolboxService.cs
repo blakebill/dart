@@ -1,4 +1,4 @@
-using System.Buffers.Binary;
+using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -12,1046 +12,649 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dart.Core.Converter;
 using Dart.Core.Models;
-using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
+using Bp = System.Buffers.Binary.BinaryPrimitives;
+using Ccb = Dart.Core.Converter.CoreConfigBuilder;
+using Fu = Dart.Core.Storage.FileUtils;
+using Jc = Dart.Core.Serialization.DartJsonContext;
+using static Dart.Core.Models.AppConstants;
+using static Dart.Core.Runtime.Rt;
 
 namespace Dart.Core.Runtime;
 
 public sealed partial class ToolboxService(
-    AppStore store,
-    CoreManager core,
-    ClashApiClient api,
-    Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> buildCurrentConfig)
-{
-    private static readonly HttpClient DirectProbeClient = new(new SocketsHttpHandler
-    {
-        UseProxy = false,
-        PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-        ConnectTimeout = TimeSpan.FromSeconds(5)
-    })
-    {
-        Timeout = TimeSpan.FromSeconds(8)
-    };
+    AppStore store, CoreManager core, ClashApiClient api,
+    Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> buildCurrentConfig) {
+    private readonly record struct Hit(int Idx, string Type, string Payload, string Target);
+    private static readonly HashSet<string> UnresolvedRuleTypes = new(ScIc) {
+        "OR", "AND", "NOT", "GEOIP", "GEOSITE", "RULE-SET", "RULESET",
+        "LOGICAL", "DOMAIN-REGEX", "DOMAINREGEX", "DOMAIN-WILDCARD", "DOMAINWILDCARD" };
+    private readonly Lock _secretCacheLock = new();
+    private (long StoreVer, long CustomVer, string ApiSecret, SecretMatcher? Matcher)? _secretCache;
+    private volatile CompiledRuleIndex? _cachedRuleIndex;
 
     [GeneratedRegex(@"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", RegexOptions.IgnoreCase)]
     private static partial Regex UuidRegex();
-
-    [GeneratedRegex(@"\b(authorization|password|passwd|secret|token|private[-_]?key|client[-_]?secret)\b(\s*[:=]\s*)([^\s,;""']+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(authorization|password|passwd|secret|token|private[-_]?key|client[-_]?secret)\b(\s*[:=]\s*)([^\s,;""']+)",
+        RegexOptions.IgnoreCase)]
     private static partial Regex InlineSecretKeyRegex();
-
     [GeneratedRegex(@"(?:https?|socks5?|ss|trojan|vmess|vless|hysteria2?|hy2|tuic|anytls)://[^\s""'<>]+", RegexOptions.IgnoreCase)]
     private static partial Regex UrlRedactRegex();
 
-    private static HttpClient RentProbeClient(int proxyPort, int timeoutSeconds, out HttpClient? owned)
-    {
-        if (proxyPort <= 0) { owned = null; return DirectProbeClient; }
-        var handler = new SocketsHttpHandler
-        {
-            UseProxy = true,
-            Proxy = new WebProxy($"http://127.0.0.1:{proxyPort}"),
-            ConnectTimeout = TimeSpan.FromSeconds(5)
-        };
-        return owned = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(timeoutSeconds) };
+    private static NetworkDiagCheck Check(string id, string st, string det, long ms = 0) =>
+        new() { Id = id, Status = st, Detail = det, DurationMs = ms };
+    private static DnsProbeItem DnsItem(string id, string addr, string via, string st, Stopwatch sw, List<string>? ans = null,
+        string? err = null) => new() { Id = id, Address = addr, Via = via, Status = st, Answers = ans ?? [],
+        DurationMs = sw.ElapsedMilliseconds, Error = err };
+    private static bool TryParsePort(ReadOnlySpan<char> s, out int port) =>
+        int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out port) && port is >= 1 and <= 65535;
+    private static int IpFamilyVer(IPAddress ip) => ip.AddressFamily == AddressFamily.InterNetworkV6 ? 6 : 4;
+    private static async Task<T> RunTimedAsync<T>(
+        int ms, CancellationToken ct, Func<CancellationToken, Stopwatch, Task<T>> run, Func<Exception, Stopwatch, T> onErr) {
+        var sw = Stopwatch.StartNew();
+        try { using var cts = TimeoutCts(ms, ct); return await CA(run(cts.Token, sw)); } catch (Exception ex) { return onErr(ex, sw); }
+    }
+    private static bool TrySplitHostPort(string s, out string host, out int port) {
+        port = 0;
+        if (s.StartsWith('[') && s.IndexOf(']') is > 1 and var cl)
+            return (host = s[1..cl]) != null && cl + 2 < s.Length && s[cl + 1] == ':' && TryParsePort(s.AsSpan(cl + 2), out port);
+        var c = s.IndexOf(':');
+        if (c > 0 && s.LastIndexOf(':') == c && TryParsePort(s.AsSpan(c + 1), out port)) { host = s[..c].Trim('[', ']'); return true; }
+        host = s.Trim('[', ']'); return false;
     }
 
-    private static NetworkDiagCheck Check(string id, string status, string detail, long durationMs = 0) =>
-        new() { Id = id, Status = status, Detail = detail, DurationMs = durationMs };
-
-    // --- Tool 1: Route Inspector ---
-
-    public async Task<RouteInspectResult> InspectRouteAsync(string rawTarget, CancellationToken ct = default)
-    {
+    public async Task<RouteInspectResult> InspectRouteAsync(string rawTarget, CancellationToken ct = default) {
         var (host, port, ipVer) = NormalizeTarget(rawTarget);
-        var addresses = new List<string>();
-        string? dnsError = null;
-
-        if (ipVer.HasValue)
-        {
-            addresses.Add(host);
+        List<string> addrs = []; List<uint> v4 = []; List<UInt128> v6 = []; string? dnsErr = null;
+        void AddIp(IPAddress ip) {
+            var s = ip.ToString(); if (addrs.Contains(s, ScOrd)) return; addrs.Add(s);
+            Span<byte> b = stackalloc byte[16]; if (!ip.TryWriteBytes(b, out var w)) return;
+            if (w == 4) v4.Add(Bp.ReadUInt32BigEndian(b)); else if (w == 16) v6.Add(Bp.ReadUInt128BigEndian(b));
         }
-        else
-        {
-            try
-            {
-                using var dnsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                dnsCts.CancelAfter(5000);
-                var resolved = await Dns.GetHostAddressesAsync(host, dnsCts.Token).ConfigureAwait(false);
-                addresses = resolved.Select(static a => a.ToString()).Distinct(StringComparer.Ordinal).ToList();
-            }
-            catch (Exception ex) { dnsError = ex.Message; }
+        if (ipVer.HasValue && IPAddress.TryParse(host, out var directIp)) AddIp(directIp);
+        else if (!ipVer.HasValue) dnsErr = await CA(RunTimedAsync<string?>(5000, ct, async (t, _) => {
+            foreach (var r in await CA(Dns.GetHostAddressesAsync(host, t))) AddIp(r); return null;
+        }, static (ex, _) => ex.Message));
+        uint[] tV4 = [.. v4]; UInt128[] tV6 = [.. v6];
+        var (live, dnsSkipped) = (core.IsRunning, ipVer.HasValue); AppSettings? settings = null;
+        var mode = !live && dnsSkipped ? store.CurrentClashMode : (settings = store.GetSettings()).ClashMode;
+        List<ClashRuleItem>? liveRules = null;
+        if (live) {
+            if ((await CA(TryAsync(() => api.GetConfigsAsync(4000, ct))))?.Mode is { Length: > 0 } m) mode = m.ToLowerInvariant();
+            if ((liveRules = await CA(api.GetLiveRulesAsync(ct))).Count == 0) (liveRules, live) = (null, false);
         }
-
-        var settings = store.GetSettings();
-        var live = core.IsRunning;
-        var mode = settings.ClashMode;
-        List<(string Type, string Payload, string Target)> rules;
-
-        if (live)
-        {
-            try
-            {
-                var cfg = await api.GetConfigsAsync(4000, ct).ConfigureAwait(false);
-                if (!string.IsNullOrEmpty(cfg?.Mode)) mode = cfg.Mode.ToLowerInvariant();
-            }
-            catch { }
-
-            var liveRules = await api.GetLiveRulesAsync(ct).ConfigureAwait(false);
-            if (liveRules.Count > 0)
-            {
-                rules = liveRules.Select(static r => (r.Type.ToUpperInvariant(), r.Payload, r.Proxy)).ToList();
-            }
-            else
-            {
-                rules = await BuildGeneratedRuleTuplesAsync().ConfigureAwait(false);
-                live = false;
-            }
-        }
-        else
-        {
-            rules = await BuildGeneratedRuleTuplesAsync().ConfigureAwait(false);
-        }
-
-        var unresolved = new List<string>();
-        (string Type, string Payload, string Target) matched = mode switch
-        {
-            "direct" => ("MODE", "direct", "DIRECT"),
-            "global" => ("MODE", "global", AppConstants.ProxyGroup),
-            "block" => ("MODE", "block", "REJECT"),
-            _ => ("MATCH", "", AppConstants.ProxyGroup)
+        var unresolved = 0;
+        var matched = mode switch {
+            "direct" => new Hit(0, "MODE", "direct", "DIRECT"), "global" => new Hit(0, "MODE", "global", ProxyGroup),
+            "block" => new Hit(0, "MODE", "block", "REJECT"), _ => new Hit(int.MaxValue, "MATCH", "", ProxyGroup)
         };
-
-        if (mode is not ("direct" or "global" or "block"))
-        {
-            foreach (var r in rules)
-            {
-                var eval = EvaluateSingleRule(r.Type, r.Payload, host, port, addresses);
-                if (eval == true) { matched = r; break; }
-                if (eval == null && unresolved.Count < 8) unresolved.Add($"{r.Type},{r.Payload}");
+        if (mode is not ("direct" or "global" or "block")) {
+            var hs = host.AsSpan();
+            if (liveRules != null) foreach (var r in CollectionsMarshal.AsSpan(liveRules)) {
+                var ev = EvaluateSingleRule(r.Type, r.Payload, hs, port, tV4, tV6);
+                if (ev == true) { matched = new(0, r.Type.ToUpperInvariant(), r.Payload, r.Proxy); break; }
+                if (ev == null) unresolved++;
+            } else {
+                var (_, built) = await CA(buildCurrentConfig()); var idx = _cachedRuleIndex;
+                if (idx == null || !ReferenceEquals(idx.RulesRef, built.Rules))
+                    _cachedRuleIndex = idx = CompiledRuleIndex.Build(built.Rules);
+                (matched, unresolved) = idx.Evaluate(hs, ipVer.HasValue, port, tV4, tV6);
             }
         }
-
-        var chain = new List<string> { matched.Target };
-        if (core.IsRunning)
-        {
-            var allProxies = await api.GetAllProxyStatesAsync(ct).ConfigureAwait(false);
-            var cur = matched.Target;
-            for (var hop = 0; hop < 8 && cur is not ("DIRECT" or "REJECT"); hop++)
-            {
-                ClashProxyState? grp = null;
-                if (allProxies != null) allProxies.TryGetValue(cur, out grp);
-                else grp = await api.GetProxyGroupAsync(cur, ct).ConfigureAwait(false);
-                if (string.IsNullOrEmpty(grp?.Now) || grp.Now == cur) break;
-                chain.Add(cur = grp.Now);
+        List<string> chain = [matched.Target];
+        if (core.IsRunning) {
+            var all = await CA(api.GetAllProxyStatesAsync(ct));
+            for (var hop = 0; hop < 8 && chain[^1] is not ("DIRECT" or "REJECT") and var cur; hop++) {
+                var grp = all != null ? all.GetValueOrDefault(cur) : await CA(api.GetProxyGroupAsync(cur, ct));
+                if (grp == null) break;
+                if (grp.Type.Equals("Relay", StringComparison.OrdinalIgnoreCase) && grp.All is { Count: > 0 }) {
+                    if (grp.All[^1].StartsWith(Ccb.InternalDialPrefix, StringComparison.Ordinal) && chain.Count > 1)
+                        chain.RemoveAt(chain.Count - 1);
+                    foreach (var h in grp.All) {
+                        var clean = Ccb.StripInternalDialPrefix(h);
+                        if (chain.Count == 0 || chain[^1] != clean) chain.Add(clean);
+                        if (h.StartsWith(Ccb.InternalDialPrefix, StringComparison.Ordinal)) continue;
+                        var subCur = h;
+                        for (var subHop = 0; subHop < 3; subHop++) {
+                            var sub = all?.GetValueOrDefault(subCur);
+                            if (string.IsNullOrEmpty(sub?.Now) || sub.Now == subCur) break;
+                            if (chain[^1] != sub.Now) chain.Add(sub.Now); subCur = sub.Now;
+                        }
+                    }
+                    break;
+                }
+                if (string.IsNullOrEmpty(grp.Now) || grp.Now == cur) break; chain.Add(grp.Now);
             }
         }
-
-        var finalOutbound = chain[^1];
-        var dnsSkipped = ipVer.HasValue;
-        var dnsResolver = dnsSkipped ? "" : finalOutbound == "DIRECT"
-            ? (settings.EnableTun || settings.EnableDnsOverride ? settings.DnsLocal : $"system, {settings.DnsLocal}")
-            : settings.DnsRemote;
-
-        return new RouteInspectResult
-        {
-            Input = rawTarget.Trim(),
-            Host = host,
-            Port = port,
-            Addresses = addresses,
-            DnsError = dnsError,
-            Source = live ? "live" : "generated",
-            MatchedType = matched.Type,
-            MatchedPayload = matched.Payload,
-            Chain = chain,
-            FinalOutbound = finalOutbound,
-            DnsResolver = dnsResolver,
-            DnsDetour = dnsSkipped ? "" : finalOutbound != "DIRECT" ? AppConstants.ProxyGroup : "DIRECT",
-            DnsSkipped = dnsSkipped,
-            Confidence = unresolved.Count == 0 && dnsError == null ? "exact" : "estimated"
+        var (dnsRes, dnsDet, _) = dnsSkipped ? ("", "", (string?)null) : Ccb.DescribeEffectiveDnsForHost(
+            store.GetSubscription(store.ActiveSubId), settings ?? store.GetSettings(), host, chain[^1]);
+        return new() {
+            Input = rawTarget.Trim(), Host = host, Port = port, Addresses = addrs, DnsError = dnsErr,
+            Source = live ? "live" : "generated", MatchedType = matched.Type, MatchedPayload = matched.Payload,
+            Chain = chain, FinalOutbound = chain[^1], DnsResolver = dnsRes, DnsDetour = dnsDet, DnsSkipped = dnsSkipped,
+            Confidence = unresolved == 0 && dnsErr == null ? "exact" : "estimated"
         };
     }
 
-    private async Task<List<(string Type, string Payload, string Target)>> BuildGeneratedRuleTuplesAsync()
-    {
-        var (_, built) = await buildCurrentConfig().ConfigureAwait(false);
-        var tuples = new List<(string, string, string)>(built.Rules.Count);
-        foreach (var line in built.Rules)
-            if (CoreConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var target, out _))
-                tuples.Add(type == "MATCH" ? ("MATCH", "", target) : (type, payload, target));
-        return tuples;
-    }
-
-    private static bool? EvaluateSingleRule(string rawType, string payload, string host, int? port, List<string> addresses)
-    {
-        switch (rawType.Replace("-", "", StringComparison.Ordinal).ToUpperInvariant())
-        {
-            case "MATCH" or "FINAL": return true;
-            case "DOMAIN": return string.Equals(host, payload, StringComparison.OrdinalIgnoreCase);
-            case "DOMAINSUFFIX":
-                var sfx = payload.TrimStart('.', '+');
-                return string.Equals(host, sfx, StringComparison.OrdinalIgnoreCase) || host.EndsWith("." + sfx, StringComparison.OrdinalIgnoreCase);
-            case "DOMAINKEYWORD": return host.Contains(payload, StringComparison.OrdinalIgnoreCase);
-            case "DSTPORT": return port.HasValue && MatchesPortSpec(payload, port.Value);
-            case "IPCIDR" or "IPCIDR6":
-                if (addresses.Count == 0) return null;
-                if (!TryParseMaskedNetwork(payload.Split(',')[0].Trim(), out var net)) return false;
-                return addresses.Any(a => IPAddress.TryParse(a, out var ip) && net.Contains(ip));
-            case "GEOIP" or "GEOSITE" or "RULESET" or "DOMAINREGEX" or "DOMAINWILDCARD" or "LOGICAL" or "AND" or "OR" or "NOT":
-                return null;
-            default:
-                return false;
+    private sealed class CompiledRuleIndex(IReadOnlyList<string> rulesRef, Dictionary<string, Hit> exact,
+        Dictionary<string, Hit> sfx, (uint N, uint M, Hit H)[] v4, (UInt128 N, UInt128 M, Hit H)[] v6,
+        (Hit H, bool DomOnly)[] fb, int firstCidrIdx) {
+        public IReadOnlyList<string> RulesRef { get; } = rulesRef;
+        public static CompiledRuleIndex Build(IReadOnlyList<string> rules) {
+            Dictionary<string, Hit> ex = new(ScIc), sf = new(ScIc); List<(uint, uint, Hit)> c4 = [];
+            List<(UInt128, UInt128, Hit)> c6 = []; List<(Hit, bool)> flb = []; var firstCidr = int.MaxValue;
+            for (var i = 0; i < rules.Count; i++) {
+                if (!Ccb.TrySplitClashRule(rules[i], out var t, out var p, out var target, out _)) {
+                    var sp = rules[i].AsSpan().Trim();
+                    if (sp.IndexOf(',') is > 0 and var c1
+                        && EvaluateSingleRule(sp[..c1].Trim(), default, default, null, default, default) == null)
+                        flb.Add((new(i, sp[..c1].Trim().ToString(), "", ""), false));
+                    continue;
+                }
+                Hit h = new(i, t, t == "MATCH" ? "" : p, target);
+                if (t == "DOMAIN") ex.TryAdd(p, h);
+                else if (t == "DOMAIN-SUFFIX") { if (p.TrimStart('.', '+') is { Length: > 0 } k) sf.TryAdd(k, h); }
+                else if (t is "IP-CIDR" or "IP-CIDR6") {
+                    if (firstCidr == int.MaxValue) firstCidr = i;
+                    if (TryParseCidrV4(p, out var n4, out var m4)) c4.Add((n4, m4, h));
+                    else if (TryParseCidrV6(p, out var n6, out var m6)) c6.Add((n6, m6, h));
+                } else flb.Add((h, t == "DOMAIN-KEYWORD"));
+            }
+            return new(rules, ex, sf, [.. c4], [.. c6], [.. flb], firstCidr);
+        }
+        public (Hit Matched, int Unresolved) Evaluate(
+            ReadOnlySpan<char> hostSpan, bool isIp, int? port, ReadOnlySpan<uint> tV4, ReadOnlySpan<UInt128> tV6) {
+            var best = new Hit(int.MaxValue, "MATCH", "", ProxyGroup);
+            if (!isIp && !hostSpan.IsEmpty) {
+                if (exact.Count > 0 && exact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hostSpan, out var eh)
+                    && eh.Idx < best.Idx) best = eh;
+                if (sfx.Count > 0) {
+                    var lk = sfx.GetAlternateLookup<ReadOnlySpan<char>>();
+                    for (var sub = hostSpan; !sub.IsEmpty;) {
+                        if (lk.TryGetValue(sub, out var sh) && sh.Idx < best.Idx) best = sh;
+                        var dot = sub.IndexOf('.'); if (dot < 0 || dot == sub.Length - 1) break; sub = sub[(dot + 1)..];
+                    }
+                }
+            }
+            for (var i = 0; !tV4.IsEmpty && i < v4.Length && v4[i].H.Idx < best.Idx; i++)
+                foreach (var ip in tV4) if ((ip & v4[i].M) == v4[i].N) { best = v4[i].H; break; }
+            for (var i = 0; !tV6.IsEmpty && i < v6.Length && v6[i].H.Idx < best.Idx; i++)
+                foreach (var ip in tV6) if ((ip & v6[i].M) == v6[i].N) { best = v6[i].H; break; }
+            var unresolved = 0;
+            for (var i = 0; i < fb.Length && fb[i].H.Idx < best.Idx; i++) {
+                ref readonly var f = ref fb[i]; if (isIp && f.DomOnly) continue;
+                var ev = EvaluateSingleRule(f.H.Type, f.H.Payload, hostSpan, port, tV4, tV6);
+                if (ev == true) { best = f.H; break; } if (ev == null) unresolved++;
+            }
+            if (tV4.IsEmpty && tV6.IsEmpty && firstCidrIdx < best.Idx) unresolved++;
+            return (best, unresolved);
         }
     }
 
-    internal static bool MatchesPortSpec(string payload, int port)
-    {
-        if (string.IsNullOrWhiteSpace(payload) || port is < 1 or > 65535) return false;
-        foreach (var part in payload.Split(['/', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var dash = part.IndexOf('-');
-            if (dash > 0 && dash < part.Length - 1)
-            {
-                if (int.TryParse(part[..dash], NumberStyles.None, CultureInfo.InvariantCulture, out var start) &&
-                    int.TryParse(part[(dash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var end) &&
-                    start <= end && port >= start && port <= end)
-                    return true;
-            }
-            else if (int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out var exact) && exact == port)
-            {
-                return true;
-            }
+    private static bool? EvaluateSingleRule(ReadOnlySpan<char> type, ReadOnlySpan<char> payload,
+        ReadOnlySpan<char> host, int? port, ReadOnlySpan<uint> tV4, ReadOnlySpan<UInt128> tV6) {
+        static bool Is(ReadOnlySpan<char> s, string lit) => s.Equals(lit, IC);
+        if (Is(type, "MATCH") || Is(type, "FINAL")) return true;
+        if (Is(type, "DOMAIN")) return host.Equals(payload, IC);
+        if (Is(type, "DOMAIN-SUFFIX") || Is(type, "DOMAINSUFFIX"))
+            return payload.TrimStart(".+") is var s && (host.Equals(s, IC)
+                || (host.Length > s.Length && host[host.Length - s.Length - 1] == '.' && host[^s.Length..].Equals(s, IC)));
+        if (Is(type, "DOMAIN-KEYWORD") || Is(type, "DOMAINKEYWORD")) return host.Contains(payload, IC);
+        if (Is(type, "DST-PORT") || Is(type, "DSTPORT")) return port.HasValue && MatchesPortSpec(payload, port.Value);
+        if (Is(type, "IP-CIDR") || Is(type, "IPCIDR") || Is(type, "IP-CIDR6") || Is(type, "IPCIDR6"))
+            return tV4.IsEmpty && tV6.IsEmpty ? null : MatchesCidr(payload, tV4, tV6);
+        return UnresolvedRuleTypes.GetAlternateLookup<ReadOnlySpan<char>>().Contains(type) ? null : false;
+    }
+    private static bool MatchesCidr(ReadOnlySpan<char> p, ReadOnlySpan<uint> v4, ReadOnlySpan<UInt128> v6) {
+        if (!p.Contains(':')) {
+            if (!v4.IsEmpty && TryParseCidrV4(p, out var n, out var m)) foreach (var a in v4) if ((a & m) == n) return true;
+        } else if (!v6.IsEmpty && TryParseCidrV6(p, out var n6, out var m6))
+            foreach (var a in v6) if ((a & m6) == n6) return true;
+        return false;
+    }
+    private static bool TryParseCidrBytes(ReadOnlySpan<char> p, bool v6, Span<byte> buf, out int pre) {
+        pre = 0; if (p.Contains(':') != v6) return false;
+        var c = (p.IndexOf(',') is >= 0 and var ci ? p[..ci] : p).Trim(); var sl = c.IndexOf('/');
+        if (sl <= 0 || sl >= c.Length - 1 || !int.TryParse(c[(sl + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out pre)
+            || pre < 0 || pre > (v6 ? 128 : 32)) return false;
+        var ipSpan = c[..sl]; var fam = v6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork;
+        return (v6 || ipSpan.Count('.') == 3) && IPAddress.TryParse(ipSpan, out var ip)
+            && ip.AddressFamily == fam && ip.TryWriteBytes(buf, out var w) && w == buf.Length;
+    }
+    private static bool TryParseCidrV4(ReadOnlySpan<char> p, out uint net, out uint mask) {
+        net = mask = 0; Span<byte> b = stackalloc byte[4]; if (!TryParseCidrBytes(p, false, b, out var pre)) return false;
+        mask = pre == 0 ? 0u : uint.MaxValue << (32 - pre); net = Bp.ReadUInt32BigEndian(b) & mask; return true;
+    }
+    private static bool TryParseCidrV6(ReadOnlySpan<char> p, out UInt128 net, out UInt128 mask) {
+        net = mask = UInt128.Zero; Span<byte> b = stackalloc byte[16]; if (!TryParseCidrBytes(p, true, b, out var pre)) return false;
+        mask = pre == 0 ? UInt128.Zero : UInt128.MaxValue << (128 - pre); net = Bp.ReadUInt128BigEndian(b) & mask; return true;
+    }
+    internal static bool MatchesPortSpec(string payload, int port) => HasText(payload) && MatchesPortSpec(payload.AsSpan(), port);
+    private static bool MatchesPortSpec(ReadOnlySpan<char> p, int port) {
+        if (p.IsEmpty || port is < 1 or > 65535) return false;
+        while (!p.IsEmpty) {
+            var sep = p.IndexOfAny('/', ','); var part = (sep >= 0 ? p[..sep] : p).Trim();
+            p = sep >= 0 ? p[(sep + 1)..] : default; if (part.IsEmpty) continue;
+            var d = part.IndexOf('-');
+            if (d > 0 && d < part.Length - 1
+                ? TryParsePort(part[..d], out var a) && TryParsePort(part[(d + 1)..], out var b) && a <= b && port >= a && port <= b
+                : TryParsePort(part, out var eq) && eq == port) return true;
         }
         return false;
     }
-
-    private static bool TryParseMaskedNetwork(string raw, out IPNetwork network)
-    {
-        if (IPNetwork.TryParse(raw, out network)) return true;
-        network = default;
-        var slash = raw.IndexOf('/');
-        if (slash <= 0 || slash >= raw.Length - 1 ||
-            !IPAddress.TryParse(raw[..slash], out var ip) ||
-            !int.TryParse(raw[(slash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var prefix))
-            return false;
-
-        var bytes = ip.GetAddressBytes();
-        if (prefix < 0 || prefix > bytes.Length * 8) return false;
-        var fullBytes = prefix / 8;
-        var remBits = prefix % 8;
-        if (fullBytes < bytes.Length)
-        {
-            if (remBits > 0) bytes[fullBytes++] &= (byte)(0xFF << (8 - remBits));
-            Array.Clear(bytes, fullBytes, bytes.Length - fullBytes);
+    internal static (string Host, int? Port, int? IpVersion) NormalizeTarget(string raw) {
+        if (Blank(raw)) throw new ArgumentException("Please enter a domain, IP address, or URL."); var s = raw.Trim();
+        static int? IpVer(string h) => IPAddress.TryParse(h, out var ip) ? IpFamilyVer(ip) : null;
+        if (s.Contains("://", Ord)) {
+            if (!Uri.TryCreate(s, UriKind.Absolute, out var u)) throw new ArgumentException("Invalid URL.");
+            var h = u.Host.Trim('[', ']'); return (h, u.Port > 0 ? u.Port : null, IpVer(h));
         }
-        network = new IPNetwork(new IPAddress(bytes), prefix);
-        return true;
+        if (IPAddress.TryParse(s, out var ip0)) return (ip0.ToString(), null, IpFamilyVer(ip0));
+        if (s.IndexOfAny(['/', '?', '#']) is >= 0 and var pi) s = s[..pi].Trim();
+        if (s.Length == 0) throw new ArgumentException("Please enter a domain, IP address, or URL.");
+        if (TrySplitHostPort(s, out var hpHost, out var hpPort)) return (hpHost, hpPort, IpVer(hpHost));
+        return IPAddress.TryParse(hpHost, out var ip1) ? (ip1.ToString(), null, IpFamilyVer(ip1)) : (s, null, null);
     }
-
-    private static (string Host, int? Port, int? IpVersion) NormalizeTarget(string raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw)) throw new ArgumentException("Please enter a domain, IP address, or URL.");
-        var s = raw.Trim();
-        static int? ParseIpVer(string h) => IPAddress.TryParse(h, out var ip) ? (ip.AddressFamily == AddressFamily.InterNetworkV6 ? 6 : 4) : null;
-
-        if (s.Contains("://", StringComparison.Ordinal))
-        {
-            if (!Uri.TryCreate(s, UriKind.Absolute, out var uri)) throw new ArgumentException("Invalid URL.");
-            var cleanHost = uri.Host.Trim('[', ']');
-            return (cleanHost, uri.Port > 0 ? uri.Port : null, ParseIpVer(cleanHost));
-        }
-
-        if (IPAddress.TryParse(s, out var directIp))
-            return (directIp.ToString(), null, directIp.AddressFamily == AddressFamily.InterNetworkV6 ? 6 : 4);
-
-        var colon = s.LastIndexOf(':');
-        if (colon > 0 && int.TryParse(s[(colon + 1)..], out var parsedPort) && parsedPort is >= 1 and <= 65535)
-        {
-            var h = s[..colon].Trim('[', ']');
-            return (h, parsedPort, ParseIpVer(h));
-        }
-        return (s, null, null);
-    }
-
-    // --- Tool 2: Port Inspector ---
-
-    public async Task<List<PortInspectItem>> InspectPortsAsync(string rawPorts, CancellationToken ct = default)
-    {
-        var ports = ParsePortList(rawPorts);
-        var settings = store.GetSettings();
-        var running = core.IsRunning;
-        var corePid = core.ProcessId;
+    public async Task<List<PortInspectItem>> InspectPortsAsync(string rawPorts, CancellationToken ct = default) {
+        var ports = (rawPorts ?? "").Split([',', ' ', ';', '\r', '\n'],
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(static tok => TryParsePort(tok, out var pt) ? pt : throw new ArgumentException($"Invalid port number: {tok}"))
+            .Distinct().ToList();
+        if (ports.Count is < 1 or > 20) throw new ArgumentException("Specify between 1 and 20 ports.");
+        var (s, running, corePid) = (store.GetSettings(), core.IsRunning, core.ProcessId);
         var listeners = Win32Native.QueryTcpListenersByPort();
-
-        var tasks = ports.Select(async port =>
-        {
-            var sw = Stopwatch.StartNew();
-            var hasListener = listeners.TryGetValue(port, out var pid);
-            var listening = hasListener && await CoreManager.IsPortOpenAsync(port, 500).ConfigureAwait(false);
-            sw.Stop();
-
-            var role = port == settings.MixedPort ? "mixed" : port == settings.ClashApiPort ? "clash-api" : "custom";
+        return [.. await CA(Task.WhenAll(ports.Select(async port => {
+            var sw = Stopwatch.StartNew(); var hasL = listeners.TryGetValue(port, out var pid);
+            var open = hasL && await CA(CoreManager.IsPortOpenAsync(port, 500)); sw.Stop();
+            var role = port == s.MixedPort ? "mixed" : port == s.ClashApiPort ? "clash-api" : "custom";
             var expected = running && role != "custom";
-            int? ownerPid = hasListener ? pid : null;
-            string? ownerName = null;
-            if (hasListener)
-            {
-                try { using var p = Process.GetProcessById(pid); ownerName = p.ProcessName; }
-                catch { ownerName = $"PID {pid}"; }
-            }
-
-            var ours = ownerPid.HasValue && corePid.HasValue && ownerPid.Value == corePid.Value;
-            var conflict = listening && !ours && (expected || role != "custom");
-            var status = conflict || (expected && !listening) ? "fail" : listening && !expected ? "warn" : "pass";
-
-            return new PortInspectItem
-            {
-                Port = port,
-                Role = role,
-                Listening = listening,
-                OwnerPid = ownerPid,
-                OwnerName = ownerName,
-                DurationMs = sw.ElapsedMilliseconds,
-                Status = status
-            };
-        });
-
-        return [.. await Task.WhenAll(tasks).ConfigureAwait(false)];
+            var owner = hasL ? Try(() => { using var p = Process.GetProcessById(pid); return p.ProcessName; }, $"PID {pid}") : null;
+            var conflict = open && !(hasL && corePid == pid) && (expected || role != "custom");
+            var st = conflict || (expected && !open) ? "fail" : open && !expected ? "warn" : "pass";
+            return new PortInspectItem { Port = port, Role = role, Listening = open, OwnerPid = hasL ? pid : null,
+                OwnerName = owner, DurationMs = sw.ElapsedMilliseconds, Status = st };
+        })))];
     }
-
-    private static List<int> ParsePortList(string raw)
-    {
-        var list = new List<int>();
-        foreach (var tok in (raw ?? "").Split([',', ' ', ';', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            if (!int.TryParse(tok, NumberStyles.None, CultureInfo.InvariantCulture, out var port) || port is < 1 or > 65535)
-                throw new ArgumentException($"Invalid port number: {tok}");
-            if (!list.Contains(port)) list.Add(port);
-        }
-        if (list.Count is < 1 or > 20) throw new ArgumentException("Specify between 1 and 20 ports.");
-        return list;
-    }
-
-    // --- Tool 3: DNS Comparison & Poisoning Detector ---
-
-    public async Task<DnsCompareResult> CompareDnsAsync(string rawHost, CancellationToken ct = default)
-    {
+    public async Task<DnsCompareResult> CompareDnsAsync(string rawHost, CancellationToken ct = default) {
         var (host, _, ipVer) = NormalizeTarget(rawHost);
         if (ipVer.HasValue) throw new ArgumentException("Enter a domain name rather than an IP literal.");
-
-        var settings = store.GetSettings();
-        var proxyPort = core.IsRunning ? settings.MixedPort : 0;
-
-        var sysTask = ProbeSystemDnsAsync(host, ct);
-        var localTask = ProbeWireDnsAsync("local", settings.DnsLocal, host, proxyPort: 0, ct);
-        var remoteTask = ProbeWireDnsAsync("remote", settings.DnsRemote, host, proxyPort, ct);
-        await Task.WhenAll(sysTask, localTask, remoteTask).ConfigureAwait(false);
-
-        List<DnsProbeItem> results = [sysTask.Result, localTask.Result, remoteTask.Result];
+        var (s, sub) = (store.GetSettings(), store.GetSubscription(store.ActiveSubId));
+        var proxyPort = core.IsRunning ? s.MixedPort : 0;
+        static string StripTag(string x) => x.Split('#', 2)[0].Trim();
+        string? PickPriv(string h) => Ccb.DescribeEffectiveDnsForHost(sub, s, h, "DIRECT").ProfilePrivateServer is { Length: > 0 } p
+            && StripTag(p) is var b && !EqIc(b, "system") && !b.StartsWith("dhcp://", IC)
+            && !EqIc(b, StripTag(s.DnsLocal)) && !EqIc(b, StripTag(s.DnsRemote)) ? p : null;
+        int PortFor(string spec) => Ccb.IsProxyDetouredDnsServer(spec) ? proxyPort : 0;
+        var (sysT, locT, remT) = (ProbeSystemDnsAsync(host, ct), ProbeWireDnsAsync("local", s.DnsLocal, host, 0, ct),
+            ProbeWireDnsAsync("remote", s.DnsRemote, host, proxyPort, ct));
+        var profT = PickPriv(host) is { } sp ? ProbeWireDnsAsync("profile", sp, host, PortFor(sp), ct) : null;
+        await CA(Task.WhenAll(profT != null ? [sysT, locT, remT, profT] : new Task[] { sysT, locT, remT }));
+        List<DnsProbeItem> results = [sysT.Result, locT.Result.Item, remT.Result.Item];
+        if (profT != null) results.Add(profT.Result.Item);
+        else if ((locT.Result.Cname ?? remT.Result.Cname) is { Length: > 0 } cn && PickPriv(cn) is { } cp)
+            results.Add((await CA(ProbeWireDnsAsync("profile", cp, cn, PortFor(cp), ct))).Item);
         var (status, code, _) = AssessDnsAnomalies(results);
-        return new DnsCompareResult { Host = host, Results = results, AssessmentStatus = status, AssessmentResult = code };
+        return new() { Host = host, Results = results, AssessmentStatus = status, AssessmentResult = code };
     }
-
-    private static async Task<DnsProbeItem> ProbeSystemDnsAsync(string host, CancellationToken ct)
-    {
-        var sw = Stopwatch.StartNew();
-        try
-        {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(6000);
-            var addrs = await Dns.GetHostAddressesAsync(host, cts.Token).ConfigureAwait(false);
-            return new DnsProbeItem
-            {
-                Id = "system",
-                Address = "System DNS",
-                Via = "system",
-                Status = "pass",
-                Answers = addrs.Select(static a => a.ToString()).Distinct(StringComparer.Ordinal).ToList(),
-                DurationMs = sw.ElapsedMilliseconds
-            };
-        }
-        catch (Exception ex)
-        {
-            return new DnsProbeItem { Id = "system", Address = "System DNS", Via = "system", Status = "fail", DurationMs = sw.ElapsedMilliseconds, Error = ex.Message };
-        }
-    }
-
-    private static async Task<DnsProbeItem> ProbeWireDnsAsync(string id, string serverSpec, string domain, int proxyPort, CancellationToken ct)
-    {
-        var sw = Stopwatch.StartNew();
-        var via = proxyPort > 0 ? "proxy" : "direct";
-        try
-        {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(7000);
-
-            var t1 = SendDnsWireSafeAsync(serverSpec, BuildDnsWireQuery(domain, 1), proxyPort, cts.Token);
-            var t2 = SendDnsWireSafeAsync(serverSpec, BuildDnsWireQuery(domain, 28), proxyPort, cts.Token);
-            await Task.WhenAll(t1, t2).ConfigureAwait(false);
-
-            var (resA, errA) = t1.Result;
-            var (resAAAA, errAAAA) = t2.Result;
-            if (resA == null && resAAAA == null) throw errA ?? errAAAA ?? new IOException("DNS query failed.");
-
-            var answers = (resA != null ? ParseDnsWireAnswers(resA) : Enumerable.Empty<string>())
-                .Concat(resAAAA != null ? ParseDnsWireAnswers(resAAAA) : Enumerable.Empty<string>())
-                .Distinct(StringComparer.Ordinal)
-                .ToList();
-
-            return new DnsProbeItem
-            {
-                Id = id,
-                Address = serverSpec,
-                Via = via,
-                Status = answers.Count > 0 ? "pass" : "fail",
-                Answers = answers,
-                DurationMs = sw.ElapsedMilliseconds,
-                Error = answers.Count == 0 ? "No A/AAAA records returned." : null
-            };
-        }
-        catch (Exception ex)
-        {
-            return new DnsProbeItem { Id = id, Address = serverSpec, Via = via, Status = "fail", DurationMs = sw.ElapsedMilliseconds, Error = ex.Message };
-        }
-    }
-
-    private static async Task<(byte[]? Data, Exception? Error)> SendDnsWireSafeAsync(string serverSpec, byte[] wireQuery, int proxyPort, CancellationToken ct)
-    {
-        try { return (await SendDnsWireAsync(serverSpec, wireQuery, proxyPort, ct).ConfigureAwait(false), null); }
-        catch (Exception ex) { return (null, ex); }
-    }
-
-    internal static async Task<byte[]> SendDnsWireAsync(string serverSpec, byte[] wireQuery, int proxyPort, CancellationToken ct)
-    {
-        var spec = serverSpec.Trim();
-        var hashIdx = spec.IndexOf('#');
-        if (hashIdx >= 0) spec = spec[..hashIdx].Trim();
-        if (string.IsNullOrWhiteSpace(spec)) throw new ArgumentException("DNS server specification is empty.");
-
-        if (spec.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-            spec.StartsWith("h3://", StringComparison.OrdinalIgnoreCase) ||
-            spec.StartsWith("http3://", StringComparison.OrdinalIgnoreCase))
-        {
-            var httpsUrl = "https://" + spec[(spec.IndexOf("://", StringComparison.Ordinal) + 3)..];
-            var b64Url = Convert.ToBase64String(wireQuery).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-            var sep = httpsUrl.Contains('?') ? '&' : '?';
-
-            var client = RentProbeClient(proxyPort, 7, out var owned);
-            try
-            {
-                using var req = new HttpRequestMessage(HttpMethod.Get, $"{httpsUrl}{sep}dns={b64Url}");
-                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-message"));
-                using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
-                resp.EnsureSuccessStatusCode();
-                return await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+    private static Task<DnsProbeItem> ProbeSystemDnsAsync(string host, CancellationToken ct) =>
+        RunTimedAsync(6000, ct, async (t, sw) => DnsItem("system", "System DNS", "system", "pass", sw,
+            [.. (await CA(Dns.GetHostAddressesAsync(host, t))).Select(static a => a.ToString()).Distinct(ScOrd)]),
+            static (ex, sw) => DnsItem("system", "System DNS", "system", "fail", sw, err: ex.Message));
+    private static Task<(DnsProbeItem Item, string? Cname)> ProbeWireDnsAsync(
+        string id, string serverSpec, string domain, int proxyPort, CancellationToken ct) =>
+        RunTimedAsync<(DnsProbeItem, string?)>(7000, ct, async (t, sw) => {
+            async Task<(byte[]? D, Exception? E)> Send(ushort qt) {
+                try { return (await CA(SendDnsWireAsync(serverSpec, BuildDnsWireQuery(domain, qt), proxyPort, t)), null); }
+                catch (Exception ex) { return (null, ex); }
             }
-            finally { owned?.Dispose(); }
+            var (t1, t2) = (Send(1), Send(28)); await CA(Task.WhenAll(t1, t2)); var ((rA, eA), (r4A, e4A)) = (t1.Result, t2.Result);
+            if (rA == null && r4A == null) throw eA ?? e4A ?? new IOException("DNS query failed.");
+            List<string> ans = [];
+            var cn = (rA != null ? ParseDnsWireResponse(rA, domain, ans) : null)
+                ?? (r4A != null ? ParseDnsWireResponse(r4A, domain, ans) : null);
+            var rc = ExtractRcode(rA) is > 0 and var a ? a : ExtractRcode(r4A);
+            var err = ans.Count > 0 ? null : rc != 0 ? $"DNS server returned {FormatRcode(rc)}." : "No A/AAAA records returned.";
+            return (DnsItem(id, serverSpec, proxyPort > 0 ? "proxy" : "direct", ans.Count > 0 ? "pass" : "fail", sw, ans, err), cn);
+        }, (ex, sw) => (DnsItem(id, serverSpec, proxyPort > 0 ? "proxy" : "direct", "fail", sw, err: ex.Message), null));
+
+    internal static async Task<byte[]> SendDnsWireAsync(string serverSpec, byte[] wireQuery, int proxyPort, CancellationToken ct) {
+        var spec = (serverSpec.IndexOf('#') is >= 0 and var hi ? serverSpec[..hi] : serverSpec).Trim();
+        if (Blank(spec)) throw new ArgumentException("DNS server specification is empty.");
+        if (spec.StartsWith("https://", IC) || spec.StartsWith("h3://", IC) || spec.StartsWith("http3://", IC)) {
+            var https = "https://" + spec[(spec.IndexOf("://", Ord) + 3)..];
+            var b64 = Convert.ToBase64String(wireQuery).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            using var req = new HttpRequestMessage(HttpMethod.Get, $"{https}{(https.Contains('?') ? '&' : '?')}dns={b64}");
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-message"));
+            using var resp = await CA(UpdateService.GetHttpClient(proxyPort, false).SendAsync(req, ct));
+            resp.EnsureSuccessStatusCode(); return ValidateDnsResp(wireQuery, await CA(resp.Content.ReadAsByteArrayAsync(ct)));
         }
-
-        string host;
-        int port;
-        var useTls = false;
-        bool useUdp;
-
-        if (spec.Contains("://", StringComparison.Ordinal))
-        {
+        string host; int port; bool useTls = false, useUdp;
+        if (spec.Contains("://", Ord)) {
             var u = new Uri(spec);
-            if (u.Scheme.Equals("quic", StringComparison.OrdinalIgnoreCase))
-                throw new NotSupportedException("DNS-over-QUIC (quic://) direct comparison probe is not supported.");
-            host = u.Host.Trim('[', ']');
-            useTls = u.Scheme.Equals("tls", StringComparison.OrdinalIgnoreCase);
-            useUdp = u.Scheme.Equals("udp", StringComparison.OrdinalIgnoreCase) && proxyPort <= 0;
+            if (EqIc(u.Scheme, "quic")) throw new NotSupportedException("DNS-over-QUIC (quic://) direct probe is not supported.");
+            (host, useTls, useUdp) = (u.Host.Trim('[', ']'), EqIc(u.Scheme, "tls"), EqIc(u.Scheme, "udp") && proxyPort <= 0);
             port = u.Port > 0 ? u.Port : useTls ? 853 : 53;
+        } else { ParseBareDnsHostPort(spec, out host, out port); useUdp = proxyPort <= 0; }
+        if (useUdp) {
+            if (!IPAddress.TryParse(host, out var ip))
+                ip = (await CA(Dns.GetHostAddressesAsync(host, ct))) is { Length: > 0 } a
+                    ? a.FirstOrDefault(static x => x.AddressFamily == AddressFamily.InterNetwork) ?? a[0]
+                    : throw new IOException($"Could not resolve DNS server host: {host}");
+            using var udp = new UdpClient(ip.AddressFamily); await CA(udp.SendAsync(wireQuery, new IPEndPoint(ip, port), ct));
+            var buf = ValidateDnsResp(wireQuery, (await CA(udp.ReceiveAsync(ct))).Buffer);
+            if ((buf[2] & 0x02) == 0) return buf;
         }
-        else
-        {
-            ParseBareDnsHostPort(spec, out host, out port);
-            useUdp = proxyPort <= 0;
-        }
-
-        if (useUdp)
-        {
-            var family = IPAddress.TryParse(host, out var udpIp) ? udpIp.AddressFamily : AddressFamily.InterNetwork;
-            using var udp = new UdpClient(family);
-            await udp.SendAsync(wireQuery, host, port, ct).ConfigureAwait(false);
-            var res = await udp.ReceiveAsync(ct).ConfigureAwait(false);
-            // Retry over TCP if DNS response is truncated (TC=1) per RFC 1035.
-            if (res.Buffer.Length < 12 || (res.Buffer[2] & 0x02) == 0) return res.Buffer;
-        }
-
         using var tcp = new TcpClient();
-        if (proxyPort > 0)
-        {
-            await tcp.ConnectAsync("127.0.0.1", proxyPort, ct).ConfigureAwait(false);
-            var ns = tcp.GetStream();
-            var connectHost = host.Contains(':') ? $"[{host}]" : host;
-            var connectReq = Encoding.ASCII.GetBytes($"CONNECT {connectHost}:{port} HTTP/1.1\r\nHost: {connectHost}:{port}\r\n\r\n");
-            await ns.WriteAsync(connectReq, ct).ConfigureAwait(false);
-            var statusLine = await ReadHttpConnectResponseHeadersAsync(ns, ct).ConfigureAwait(false);
-            if (!IsHttp200StatusLine(statusLine)) throw new IOException($"Proxy CONNECT failed: {statusLine}");
-        }
-        else
-        {
-            await tcp.ConnectAsync(host, port, ct).ConfigureAwait(false);
-        }
-
-        Stream transport = tcp.GetStream();
-        if (useTls)
-        {
-            var ssl = new SslStream(transport, leaveInnerStreamOpen: false);
-            try { await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, ct).ConfigureAwait(false); }
-            catch { await ssl.DisposeAsync().ConfigureAwait(false); throw; }
-            transport = ssl;
-        }
-
-        await using (transport)
-        {
-            var framed = new byte[wireQuery.Length + 2];
-            BinaryPrimitives.WriteUInt16BigEndian(framed.AsSpan(0, 2), (ushort)wireQuery.Length);
-            Buffer.BlockCopy(wireQuery, 0, framed, 2, wireQuery.Length);
-            await transport.WriteAsync(framed, ct).ConfigureAwait(false);
-
-            var lenBuf = new byte[2];
-            await transport.ReadExactlyAsync(lenBuf, ct).ConfigureAwait(false);
-            var respBuf = new byte[BinaryPrimitives.ReadUInt16BigEndian(lenBuf)];
-            await transport.ReadExactlyAsync(respBuf, ct).ConfigureAwait(false);
-            return respBuf;
-        }
-    }
-
-    private static byte[] BuildDnsWireQuery(string domain, ushort qtype)
-    {
-        var asciiDomain = new IdnMapping().GetAscii(domain.Trim().TrimEnd('.'));
-        using var ms = new MemoryStream(64);
-        Span<byte> header = stackalloc byte[12];
-        BinaryPrimitives.WriteUInt16BigEndian(header[0..2], (ushort)RandomNumberGenerator.GetInt32(1, 65535));
-        BinaryPrimitives.WriteUInt16BigEndian(header[2..4], 0x0100); // RD=1
-        BinaryPrimitives.WriteUInt16BigEndian(header[4..6], 1);      // QDCOUNT=1
-        ms.Write(header);
-
-        foreach (var label in asciiDomain.Split('.'))
-        {
-            var bytes = Encoding.ASCII.GetBytes(label);
-            if (bytes.Length is 0 or > 63) throw new ArgumentException($"Invalid DNS label in domain: {domain}");
-            ms.WriteByte((byte)bytes.Length);
-            ms.Write(bytes);
-        }
-        ms.WriteByte(0);
-
-        Span<byte> tail = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt16BigEndian(tail[0..2], qtype);
-        BinaryPrimitives.WriteUInt16BigEndian(tail[2..4], 1); // IN
-        ms.Write(tail);
-        return ms.ToArray();
-    }
-
-    private static List<string> ParseDnsWireAnswers(ReadOnlySpan<byte> msg)
-    {
-        var list = new List<string>();
-        if (msg.Length < 12) return list;
-        var qdCount = BinaryPrimitives.ReadUInt16BigEndian(msg[4..6]);
-        var anCount = BinaryPrimitives.ReadUInt16BigEndian(msg[6..8]);
-        var offset = 12;
-
-        for (var q = 0; q < qdCount; q++)
-        {
-            if (!SkipDnsName(msg, ref offset) || offset + 4 > msg.Length) return list;
-            offset += 4;
-        }
-
-        for (var a = 0; a < anCount; a++)
-        {
-            if (!SkipDnsName(msg, ref offset) || offset + 10 > msg.Length) break;
-            var rtype = BinaryPrimitives.ReadUInt16BigEndian(msg.Slice(offset, 2));
-            var rdLen = BinaryPrimitives.ReadUInt16BigEndian(msg.Slice(offset + 8, 2));
-            offset += 10;
-            if (offset + rdLen > msg.Length) break;
-
-            if ((rtype == 1 && rdLen == 4) || (rtype == 28 && rdLen == 16))
-                list.Add(new IPAddress(msg.Slice(offset, rdLen)).ToString());
-            offset += rdLen;
-        }
-        return list;
-    }
-
-    private static bool SkipDnsName(ReadOnlySpan<byte> msg, ref int offset)
-    {
-        var jumps = 0;
-        while (offset < msg.Length && jumps++ < 64)
-        {
-            var len = msg[offset];
-            if (len == 0) { offset++; return true; }
-            if ((len & 0xC0) == 0xC0)
-            {
-                if (offset + 1 >= msg.Length) return false;
-                offset += 2;
-                return true;
+        if (proxyPort > 0) {
+            await CA(tcp.ConnectAsync("127.0.0.1", proxyPort, ct));
+            var (ns, ch) = (tcp.GetStream(), host.Contains(':') ? $"[{host}]" : host);
+            await CA(ns.WriteAsync(Encoding.ASCII.GetBytes($"CONNECT {ch}:{port} HTTP/1.1\r\nHost: {ch}:{port}\r\n\r\n"), ct));
+            if (await CA(ReadConnectStatusLineAsync(ns, ct)) is var st && !IsHttp200StatusLine(st))
+                throw new IOException($"Proxy CONNECT failed: {st}");
+        } else await CA(tcp.ConnectAsync(host, port, ct));
+        Stream tr = tcp.GetStream();
+        try {
+            if (useTls) {
+                var ssl = new SslStream(tr, false); tr = ssl;
+                await CA(ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, ct));
             }
-            offset += 1 + len;
+            var framed = new byte[wireQuery.Length + 2]; Bp.WriteUInt16BigEndian(framed, (ushort)wireQuery.Length);
+            Buffer.BlockCopy(wireQuery, 0, framed, 2, wireQuery.Length); await CA(tr.WriteAsync(framed, ct));
+            var lb = new byte[2]; await CA(tr.ReadExactlyAsync(lb, ct));
+            var resp = new byte[Bp.ReadUInt16BigEndian(lb)]; await CA(tr.ReadExactlyAsync(resp, ct));
+            return ValidateDnsResp(wireQuery, resp);
+        } finally { await CA(tr.DisposeAsync()); }
+    }
+    private static byte[] ValidateDnsResp(ReadOnlySpan<byte> q, byte[] r) {
+        if (r.Length < 12) throw new IOException("DNS response packet is truncated (< 12 bytes).");
+        if ((r[2] & 0x80) == 0) throw new IOException("DNS packet is not a response (QR=0).");
+        if (q.Length >= 2 && (r[0] != q[0] || r[1] != q[1])) throw new IOException("DNS response transaction ID mismatch.");
+        return r;
+    }
+    private static int ExtractRcode(byte[]? m) => m is { Length: >= 12 } && (m[2] & 0x80) != 0 ? m[3] & 0x0F : 0;
+    private static string FormatRcode(int r) =>
+        r switch { 1 => "FORMERR", 2 => "SERVFAIL", 3 => "NXDOMAIN", 4 => "NOTIMP", 5 => "REFUSED", _ => $"RCODE {r}" };
+    private static byte[] BuildDnsWireQuery(string domain, ushort qtype) {
+        var ascii = new IdnMapping().GetAscii(domain.Trim().TrimEnd('.')); var (buf, off) = (new byte[12 + ascii.Length + 6], 12);
+        Bp.WriteUInt16BigEndian(buf, (ushort)RandomNumberGenerator.GetInt32(1, 65535)); (buf[2], buf[5]) = (1, 1);
+        foreach (var lbl in ascii.Split('.')) {
+            if (lbl.Length is 0 or > 63) throw new ArgumentException($"Invalid DNS label in domain: {domain}");
+            buf[off++] = (byte)lbl.Length; Encoding.ASCII.GetBytes(lbl, buf.AsSpan(off, lbl.Length)); off += lbl.Length;
+        }
+        Bp.WriteUInt16BigEndian(buf.AsSpan(off + 1, 2), qtype); buf[off + 4] = 1; return buf;
+    }
+    private static string? ParseDnsWireResponse(ReadOnlySpan<byte> msg, string queryHost, List<string> answers) {
+        if (msg.Length < 12 || (msg[2] & 0x80) == 0) return null;
+        var collect = (msg[3] & 0x0F) == 0;
+        int qd = Bp.ReadUInt16BigEndian(msg[4..6]), an = Bp.ReadUInt16BigEndian(msg[6..8]), off = 12;
+        for (var q = 0; q < qd; q++) { if (!TryScanDnsName(msg, ref off, null) || off + 4 > msg.Length) return null; off += 4; }
+        var sb = new StringBuilder(64); List<(string Owner, string Target)>? cnames = null;
+        for (var a = 0; a < an; a++) {
+            sb.Clear(); if (!TryScanDnsName(msg, ref off, sb) || off + 10 > msg.Length) break;
+            ushort rt = Bp.ReadUInt16BigEndian(msg.Slice(off, 2)), rl = Bp.ReadUInt16BigEndian(msg.Slice(off + 8, 2));
+            off += 10; if (off + rl > msg.Length) break;
+            if (collect && ((rt == 1 && rl == 4) || (rt == 28 && rl == 16))) {
+                if (new IPAddress(msg.Slice(off, rl)).ToString() is var ip && !answers.Contains(ip, ScOrd)) answers.Add(ip);
+            } else if (rt == 5) {
+                var (owner, ro) = (sb.ToString(), off); sb.Clear();
+                if (TryScanDnsName(msg, ref ro, sb) && sb.Length > 0) (cnames ??= []).Add((owner, sb.ToString()));
+            }
+            off += rl;
+        }
+        if (cnames == null) return null;
+        var cur = queryHost.Trim().TrimEnd('.').ToLowerInvariant(); var seen = new HashSet<string>(ScIc) { cur };
+        for (var hop = 0; hop < 8; hop++) {
+            if (cnames.FirstOrDefault(c => EqIc(c.Owner, cur) && !seen.Contains(c.Target)).Target is not { Length: > 0 } nx) break;
+            seen.Add(cur = nx);
+        }
+        return seen.Count > 1 ? cur : null;
+    }
+    private static bool TryScanDnsName(ReadOnlySpan<byte> msg, ref int offset, StringBuilder? sb) {
+        for (int pos = offset, endOff = -1, jumps = 0; pos < msg.Length && jumps++ < 64;) {
+            var len = msg[pos];
+            if (len == 0) { offset = endOff < 0 ? pos + 1 : endOff; return true; }
+            if ((len & 0xC0) == 0xC0) {
+                if (pos + 1 >= msg.Length) return false;
+                if (sb == null) { offset = pos + 2; return true; }
+                if ((((len & 0x3F) << 8) | msg[pos + 1]) is var ptr && ptr >= msg.Length) return false;
+                if (endOff < 0) endOff = pos + 2; pos = ptr; continue;
+            }
+            if ((len & 0xC0) != 0 || pos + 1 + len > msg.Length) return false;
+            if (sb != null) {
+                if (sb.Length > 0) sb.Append('.');
+                for (var i = 0; i < len; i++) sb.Append(char.ToLowerInvariant((char)msg[pos + 1 + i]));
+            }
+            pos += 1 + len;
         }
         return false;
     }
-
-    private static async Task<string> ReadHttpConnectResponseHeadersAsync(Stream stream, CancellationToken ct)
-    {
-        var headerBytes = new List<byte>(256);
-        var one = new byte[1];
-        while (headerBytes.Count < 16_384)
-        {
-            if (await stream.ReadAsync(one, ct).ConfigureAwait(false) == 0)
-                throw new IOException("Proxy closed connection before completing CONNECT response.");
-            headerBytes.Add(one[0]);
-            var n = headerBytes.Count;
-            if (n >= 4 && headerBytes[n - 4] == '\r' && headerBytes[n - 3] == '\n' && headerBytes[n - 2] == '\r' && headerBytes[n - 1] == '\n')
-            {
-                var text = Encoding.ASCII.GetString(CollectionsMarshal.AsSpan(headerBytes));
-                var crlf = text.IndexOf("\r\n", StringComparison.Ordinal);
-                return crlf >= 0 ? text[..crlf] : text;
+    private static async Task<string> ReadConnectStatusLineAsync(Stream s, CancellationToken ct) {
+        List<byte> buf = new(256); var one = new byte[1];
+        while (buf.Count < 16_384) {
+            if (await CA(s.ReadAsync(one, ct)) == 0) throw new IOException("Proxy closed connection during CONNECT.");
+            buf.Add(one[0]);
+            if (buf.Count >= 4 && CollectionsMarshal.AsSpan(buf)[^4..].SequenceEqual("\r\n\r\n"u8)) {
+                var txt = Encoding.ASCII.GetString(CollectionsMarshal.AsSpan(buf));
+                return txt.IndexOf("\r\n", Ord) is >= 0 and var crlf ? txt[..crlf] : txt;
             }
         }
         throw new IOException("Proxy CONNECT response headers exceeded 16 KB.");
     }
-
-    internal static bool IsHttp200StatusLine(string statusLine)
-    {
-        if (string.IsNullOrWhiteSpace(statusLine) || !statusLine.StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase)) return false;
-        var sp = statusLine.IndexOf(' ');
-        if (sp < 0) return false;
-        var rest = statusLine[(sp + 1)..].TrimStart();
-        return rest.Length >= 3 && rest.StartsWith("200", StringComparison.Ordinal) &&
-            (rest.Length == 3 || rest[3] == ' ' || rest[3] == '\t');
+    internal static bool IsHttp200StatusLine(string statusLine) {
+        int sp; if (Blank(statusLine) || !statusLine.StartsWith("HTTP/", IC) || (sp = statusLine.IndexOf(' ')) < 0) return false;
+        var rest = statusLine.AsSpan(sp + 1).TrimStart();
+        return rest.Length >= 3 && rest.StartsWith("200", Ord) && (rest.Length == 3 || rest[3] is ' ' or '\t');
     }
-
-    internal static (string Status, string Code, List<string> Values) AssessDnsAnomalies(List<DnsProbeItem> items)
-    {
-        var suspicious = new List<string>();
-        foreach (var item in items.Where(static x => x.Status == "pass"))
-        {
-            if (IsExpectedTunFakeIpItem(item)) continue;
-            foreach (var ans in item.Answers)
-                if (IPAddress.TryParse(ans, out var ip) && IsPrivateOrReservedIp(ip))
-                    suspicious.Add($"{item.Id}:{ans}");
-        }
-        if (suspicious.Count > 0) return ("warn", "suspicious-private", suspicious);
-
-        var passed = items.Where(static x => x.Status == "pass" && x.Answers.Count > 0 && !IsExpectedTunFakeIpItem(x)).ToList();
+    internal static (string Status, string Code, List<string> Values) AssessDnsAnomalies(List<DnsProbeItem> items) {
+        List<string> susp = [.. items.Where(static it => it.Status == "pass" && !IsTunFakeItem(it))
+            .SelectMany(static it => it.Answers.Where(static a => IPAddress.TryParse(a, out var ip) && IsPrivateIp(ip))
+                .Select(a => $"{it.Id}:{a}"))];
+        if (susp.Count > 0) return ("warn", "suspicious-private", susp);
+        var passed = items.Where(static x => x.Status == "pass" && x.Answers.Count > 0 && !IsTunFakeItem(x)).ToList();
         if (passed.Count < 2) return ("skip", "inconclusive", []);
-
-        var remote = passed.FirstOrDefault(static x => x.Id == "remote") ?? passed[^1];
-        var remoteSet = remote.Answers.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var divergent = passed.Where(x => x.Id != remote.Id && !x.Answers.Any(remoteSet.Contains)).Select(static x => x.Id).ToList();
-        return divergent.Count > 0 ? ("warn", "divergent", divergent) : ("pass", "no-anomaly", []);
+        var rem = passed.FirstOrDefault(static x => x.Id == "remote") ?? passed[^1]; var remSet = rem.Answers.ToHashSet(ScIc);
+        var div = passed.Where(x => x.Id != rem.Id && !x.Answers.Any(remSet.Contains)).Select(static x => x.Id).ToList();
+        return div.Count > 0 ? ("warn", "divergent", div) : ("pass", "no-anomaly", []);
     }
-
-    private static bool IsExpectedTunFakeIpItem(DnsProbeItem item) =>
-        string.Equals(item.Id, "system", StringComparison.OrdinalIgnoreCase) &&
-        item.Answers.Count > 0 &&
-        item.Answers.All(static ans => IPAddress.TryParse(ans, out var ip) && IsTunFakeIp(ip));
-
-    internal static bool IsTunFakeIp(IPAddress ip)
-    {
-        if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
-        var b = ip.GetAddressBytes();
-        return b[0] == 198 && b[1] is 18 or 19;
+    private static bool IsTunFakeItem(DnsProbeItem it) => EqIc(it.Id, "system") && it.Answers.Count > 0
+        && it.Answers.All(static a => IPAddress.TryParse(a, out var ip) && IsTunFakeIp(ip));
+    internal static bool IsTunFakeIp(IPAddress ip) {
+        Span<byte> b = stackalloc byte[4];
+        return ip.AddressFamily == AddressFamily.InterNetwork && ip.TryWriteBytes(b, out _) && b[0] == 198 && b[1] is 18 or 19;
     }
-
-    private static bool IsPrivateOrReservedIp(IPAddress ip)
-    {
+    private static bool IsPrivateIp(IPAddress ip) {
         if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.IsIPv6LinkLocal) return true;
-        var b = ip.GetAddressBytes();
-        if (ip.AddressFamily == AddressFamily.InterNetwork)
-            return b[0] is 0 or 10 or 127 || (b[0] == 172 && b[1] is >= 16 and <= 31) ||
-                (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || b[0] >= 224;
-        return (b[0] & 0xFE) == 0xFC;
+        Span<byte> b = stackalloc byte[16];
+        return ip.TryWriteBytes(b, out _) && (ip.AddressFamily == AddressFamily.InterNetwork
+            ? b[0] is 0 or 10 or 127 || (b[0] == 172 && b[1] is >= 16 and <= 31) || (b[0] == 192 && b[1] == 168)
+                || (b[0] == 169 && b[1] == 254) || b[0] >= 224 : (b[0] & 0xFE) == 0xFC);
     }
-
-    // --- Tool 4: One-Click Network Diagnostics ---
-
-    public async Task<NetworkDiagResult> RunNetworkDiagnosticsAsync(bool systemProxyEnabled, CancellationToken ct = default)
-    {
-        var settings = store.GetSettings();
-        var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
-        var coreDisplay = AppConstants.CoreDisplayName(activeCore);
-        var isFletch = activeCore == AppConstants.CoreTypeFletch;
-        var bin = core.ResolveBinaryPath();
-        var running = core.IsRunning;
-
-        static async Task<(bool Open, long Ms)> ProbePortAsync(int port)
-        {
-            var sw = Stopwatch.StartNew();
-            return (await CoreManager.IsPortOpenAsync(port, 800).ConfigureAwait(false), sw.ElapsedMilliseconds);
-        }
-
-        async Task<(NetworkDiagCheck Check, FletchInfoResponse? Info)> ProbeApiAsync()
-        {
-            if (!running) return (Check("clashApi", "skip", $"{coreDisplay} stopped"), null);
-            var sw = Stopwatch.StartNew();
-            FletchInfoResponse? fInfo = null;
-            try
-            {
-                var ver = await api.GetVersionAsync(ct).ConfigureAwait(false);
-                if (isFletch) try { fInfo = await api.GetFletchInfoAsync(ct).ConfigureAwait(false); } catch { }
-                var detail = fInfo != null ? $"Fletch v{fInfo.Version ?? ver?.Version ?? "0.1.0"}"
-                    : ver?.Version != null ? $"{coreDisplay} v{ver.Version}" : $"{coreDisplay} Authenticated";
-                return (Check("clashApi", "pass", detail, sw.ElapsedMilliseconds), fInfo);
-            }
-            catch (Exception ex) { return (Check("clashApi", "fail", ex.Message, sw.ElapsedMilliseconds), fInfo); }
-        }
-
-        var mixedTask = ProbePortAsync(settings.MixedPort);
-        var apiPortTask = ProbePortAsync(settings.ClashApiPort);
-        var apiCheckTask = ProbeApiAsync();
-        var dnsTask = ProbeSystemDnsAsync("www.gstatic.com", ct);
-        var directIpTask = ProbeEgressIpAsync(proxyPort: 0, ct);
-        var proxyIpTask = running ? ProbeEgressIpAsync(settings.MixedPort, ct) : Task.FromResult<(string?, long, string?)>((null, 0L, null));
-
-        await Task.WhenAll(mixedTask, apiPortTask, apiCheckTask, dnsTask, directIpTask, proxyIpTask).ConfigureAwait(false);
-
-        var (mixedOpen, mixedMs) = mixedTask.Result;
-        var (apiOpen, apiMs) = apiPortTask.Result;
-        var (apiCheck, fletchInfo) = apiCheckTask.Result;
-        var dnsProbe = dnsTask.Result;
-        var (directIp, directMs, directErr) = directIpTask.Result;
-        var (proxyIp, proxyMs, proxyErr) = proxyIpTask.Result;
-
-        string PortStatus(bool open) => running ? (open ? "pass" : "fail") : (open ? "warn" : "skip");
-
-        var checks = new List<NetworkDiagCheck>(12)
-        {
-            Check("coreInstalled", bin != null ? "pass" : "fail", bin != null ? $"{coreDisplay} ({bin})" : $"{coreDisplay} binary missing"),
-            Check("coreRunning", running ? "pass" : "warn", running ? $"{coreDisplay} PID {core.ProcessId}" : $"{coreDisplay} stopped"),
-            Check("mixedPort", PortStatus(mixedOpen), $"127.0.0.1:{settings.MixedPort} ({(mixedOpen ? "open" : "closed")})", mixedMs),
-            Check("apiPort", PortStatus(apiOpen), $"127.0.0.1:{settings.ClashApiPort} ({(apiOpen ? "open" : "closed")})", apiMs),
-            apiCheck
-        };
-
-        if (isFletch)
-        {
-            if (running && fletchInfo != null)
-            {
-                var backend = fletchInfo.GeodataBackend ?? "none";
-                var isMmap = string.Equals(backend, "fgd-mmap", StringComparison.OrdinalIgnoreCase);
-                checks.Add(Check("geodataBackend", isMmap ? "pass" : "warn", isMmap
-                    ? $"Fast Rule Index ({fletchInfo.FgdGeositeCategories} GeoSite / {fletchInfo.FgdGeoipCategories} GeoIP)"
-                    : $"{backend} (rebuild fletch.fgd for faster startup & lower memory)"));
-            }
-            else if (FileUtils.TryReadFletchGeoHeader(core.FletchGeoDataPath, out var gsCount, out var giCount, out _))
-            {
-                var stale = core.IsFletchGeoDataStaleOrMissing();
-                checks.Add(Check("geodataBackend", stale ? "warn" : "pass",
-                    $"fletch.fgd {(stale ? "stale" : "ready")} ({gsCount} GeoSite / {giCount} GeoIP)"));
-            }
-            else
-            {
-                checks.Add(Check("geodataBackend", "warn", "fletch.fgd not compiled"));
-            }
-        }
-
-        var regActive = SystemProxyService.IsProxyActiveFor(settings.MixedPort);
-        checks.Add(Check("systemProxy", systemProxyEnabled == regActive ? "pass" : "warn", regActive ? $"127.0.0.1:{settings.MixedPort}" : "Disabled"));
-
-        var hasTun = settings.EnableTun && TunAdapterService.HasActiveTunInterface();
-        checks.Add(!settings.EnableTun
-            ? Check("tun", "skip", "TUN disabled")
-            : Check("tun", hasTun ? "pass" : "fail", hasTun ? "Adapter active" : "Adapter not detected"));
-
-        checks.Add(Check("dns", dnsProbe.Status, dnsProbe.Status == "pass" ? string.Join(", ", dnsProbe.Answers.Take(3)) : dnsProbe.Error ?? "Failed", dnsProbe.DurationMs));
-        checks.Add(Check("directIp", directIp != null ? "pass" : "warn", directIp ?? directErr ?? "Unavailable", directMs));
-
-        if (running)
-        {
-            checks.Add(Check("proxyIp", proxyIp != null ? "pass" : "fail", proxyIp ?? proxyErr ?? "Unavailable", proxyMs));
-            if (directIp != null && proxyIp != null)
-            {
-                var same = string.Equals(directIp, proxyIp, StringComparison.OrdinalIgnoreCase);
-                var tunActive = settings.EnableTun && hasTun;
-                checks.Add(Check("egressCompare", same && !tunActive ? "warn" : "pass", same && tunActive ? $"{directIp} → {proxyIp} (TUN)" : $"{directIp} → {proxyIp}"));
-            }
-            else
-            {
-                checks.Add(Check("egressCompare", "skip", "Incomplete egress IP data"));
-            }
-        }
-        else
-        {
-            checks.Add(Check("proxyIp", "skip", "Core stopped"));
-            checks.Add(Check("egressCompare", "skip", "Core stopped"));
-        }
-
-        return new NetworkDiagResult
-        {
-            GeneratedAt = DateTimeOffset.UtcNow.ToString("O"),
-            CoreType = activeCore,
-            Checks = checks,
-            PassCount = checks.Count(static c => c.Status == "pass"),
-            WarnCount = checks.Count(static c => c.Status == "warn"),
-            FailCount = checks.Count(static c => c.Status == "fail"),
-            SkipCount = checks.Count(static c => c.Status == "skip")
-        };
+    public async Task<NetworkDiagResult> RunNetworkDiagnosticsAsync(bool systemProxyEnabled, CancellationToken ct = default) {
+        var (s, bin, running) = (store.GetSettings(), core.ResolveBinaryPath(), core.IsRunning);
+        Task<(bool Open, long Ms)> Port(int p) => RunTimedAsync(1000, ct,
+            async (_, sw) => (await CA(CoreManager.IsPortOpenAsync(p, 800)), sw.ElapsedMilliseconds),
+            static (_, sw) => (false, sw.ElapsedMilliseconds));
+        var apiT = !running
+            ? Task.FromResult<(NetworkDiagCheck, FletchInfoResponse?)>((Check("clashApi", "skip", "Fletch stopped"), null))
+            : RunTimedAsync<(NetworkDiagCheck, FletchInfoResponse?)>(6000, ct, async (t, sw) => {
+                var (ver, fi) = (await CA(api.GetVersionAsync(t)), await CA(TryAsync(() => api.GetFletchInfoAsync(t))));
+                var v = fi?.Version ?? ver?.Version;
+                return (Check("clashApi", "pass", fi != null ? $"Fletch v{v ?? "0.1.0"}"
+                    : v != null ? $"Fletch v{v}" : "Fletch Authenticated", sw.ElapsedMilliseconds), fi);
+            }, static (ex, sw) => (Check("clashApi", "fail", ex.Message, sw.ElapsedMilliseconds), null));
+        var (mT, aT, dnsT, dIpT) = (Port(s.MixedPort), Port(s.ClashApiPort),
+            ProbeSystemDnsAsync("www.gstatic.com", ct), ProbeEgressIpAsync(0, ct));
+        var pIpT = running ? ProbeEgressIpAsync(s.MixedPort, ct) : Task.FromResult<(string?, long, string?)>((null, 0L, null));
+        await CA(Task.WhenAll(mT, aT, apiT, dnsT, dIpT, pIpT));
+        var ((mOpen, mMs), (aOpen, aMs), (apiChk, fi)) = (mT.Result, aT.Result, apiT.Result);
+        var (dns, (dIp, dMs, dErr), (pIp, pMs, pErr)) = (dnsT.Result, dIpT.Result, pIpT.Result);
+        string Ps(bool o) => running ? (o ? "pass" : "fail") : (o ? "warn" : "skip");
+        var regOn = SystemProxyService.IsProxyActiveFor(s.MixedPort);
+        var hasTun = s.EnableTun && TunAdapterService.HasActiveTunInterface();
+        var (geoSt, geoDet) = running && fi != null
+            ? EqIc(fi.GeodataBackend, "fgd-mmap")
+                ? ("pass", $"Fast Rule Index ({fi.FgdGeositeCategories} GeoSite / {fi.FgdGeoipCategories} GeoIP)")
+                : ("warn", $"{fi.GeodataBackend ?? "none"} (update fletch.fgd for faster startup)")
+            : Fu.TryReadFletchGeoHeader(core.FletchGeoDataPath, out var gs, out var gi, out _)
+                ? ("pass", $"fletch.fgd ready ({gs} GeoSite / {gi} GeoIP)") : ("warn", "fletch.fgd missing");
+        var sameIp = dIp != null && pIp != null && EqIc(dIp, pIp);
+        var egressChk = !running ? Check("egressCompare", "skip", "Core stopped")
+            : dIp == null || pIp == null ? Check("egressCompare", "skip", "Incomplete egress IP data")
+            : Check("egressCompare", sameIp && !hasTun ? "warn" : "pass", $"{dIp} → {pIp}{(sameIp && hasTun ? " (TUN)" : "")}");
+        var dnsDet = dns.Status == "pass" ? string.Join(", ", dns.Answers.Take(3)) : dns.Error ?? "Failed";
+        List<NetworkDiagCheck> checks = [
+            Check("coreInstalled", bin != null ? "pass" : "fail", bin != null ? $"Fletch ({bin})" : "Fletch binary missing"),
+            Check("coreRunning", running ? "pass" : "warn", running ? $"Fletch PID {core.ProcessId}" : "Fletch stopped"),
+            Check("mixedPort", Ps(mOpen), $"127.0.0.1:{s.MixedPort} ({(mOpen ? "open" : "closed")})", mMs),
+            Check("apiPort", Ps(aOpen), $"127.0.0.1:{s.ClashApiPort} ({(aOpen ? "open" : "closed")})", aMs),
+            apiChk, Check("geodataBackend", geoSt, geoDet),
+            Check("systemProxy", systemProxyEnabled == regOn ? "pass" : "warn", regOn ? $"127.0.0.1:{s.MixedPort}" : "Disabled"),
+            !s.EnableTun ? Check("tun", "skip", "TUN disabled")
+                : Check("tun", hasTun ? "pass" : "fail", hasTun ? "Adapter active" : "Adapter not detected"),
+            Check("dns", dns.Status, dnsDet, dns.DurationMs),
+            Check("directIp", dIp != null ? "pass" : "warn", dIp ?? dErr ?? "Unavailable", dMs),
+            running ? Check("proxyIp", pIp != null ? "pass" : "fail", pIp ?? pErr ?? "Unavailable", pMs)
+                : Check("proxyIp", "skip", "Core stopped"), egressChk
+        ];
+        int Cnt(string st) => checks.Count(c => c.Status == st);
+        return new() { GeneratedAt = DateTimeOffset.UtcNow.ToString("O"), Checks = checks,
+            PassCount = Cnt("pass"), WarnCount = Cnt("warn"), FailCount = Cnt("fail"), SkipCount = Cnt("skip") };
     }
-
-    private static async Task<(string? Ip, long DurationMs, string? Error)> ProbeEgressIpAsync(int proxyPort, CancellationToken ct)
-    {
-        var sw = Stopwatch.StartNew();
-        try
-        {
-            var client = RentProbeClient(proxyPort, 8, out var owned);
-            try
-            {
-                var json = await client.GetStringAsync("https://api.ipify.org?format=json", ct).ConfigureAwait(false);
-                var dto = JsonSerializer.Deserialize(json, DartJsonContext.Default.IpifyResponseDto);
-                return (dto?.Ip, sw.ElapsedMilliseconds, null);
-            }
-            finally { owned?.Dispose(); }
-        }
-        catch (Exception ex) { return (null, sw.ElapsedMilliseconds, ex.Message); }
+    private static Task<(string? Ip, long Ms, string? Error)> ProbeEgressIpAsync(int proxyPort, CancellationToken ct) =>
+        RunTimedAsync<(string?, long, string?)>(8000, ct, async (t, sw) => {
+            var json = await CA(UpdateService.GetHttpClient(proxyPort, false).GetStringAsync("https://api.ipify.org?format=json", t));
+            return (JsonSerializer.Deserialize(json, Jc.Default.IpifyResponseDto)?.Ip, sw.ElapsedMilliseconds, null);
+        }, static (ex, sw) => (null, sw.ElapsedMilliseconds, ex.Message));
+    public async Task<ConfigCheckResult> CheckConfigAsync(CancellationToken ct = default) {
+        var (_, built) = await CA(buildCurrentConfig()); var (st, msg) = ("missing", "Fletch binary is not installed.");
+        if (core.ResolveBinaryPath() != null && await CA(core.ValidateConfigYamlAsync(built.Yaml, ct)) is var (ok, outp))
+            (st, msg) = (ok ? "pass" : "fail", HasText(outp) ? outp : $"Configuration test {(ok ? "passed" : "failed")}.");
+        return new() { ValidationStatus = st, ValidationMessage = msg, GeneratedNodes = built.GeneratedNodes,
+            DroppedNodes = built.DroppedNodes, IncompatibleNodes = built.IncompatibleNodes,
+            IncompatibleReasons = [.. built.IncompatibleReasons], GeneratedRules = built.GeneratedRules };
     }
-
-    // --- Tool 5: Config Validator ---
-
-    public async Task<ConfigCheckResult> CheckConfigAsync(CancellationToken ct = default)
-    {
-        var (_, built) = await buildCurrentConfig().ConfigureAwait(false);
-        var activeCore = AppConstants.NormalizeCoreType(store.GetSettings().CoreType);
-        var coreDisplay = AppConstants.CoreDisplayName(activeCore);
-        string valStatus, valMessage;
-
-        if (core.ResolveBinaryPath() == null)
-        {
-            (valStatus, valMessage) = ("missing", $"{coreDisplay} binary is not installed.");
+    public async Task<string> ExportDiagnosticBundleAsync(string destinationPath, bool systemProxyOn, CancellationToken ct = default) {
+        var matcher = GetCachedSecretMatcher();
+        var (diag, ver) = (await CA(RunNetworkDiagnosticsAsync(systemProxyOn, ct)), await CA(core.GetCoreVersionAsync(ct)));
+        var (s, sub) = (store.GetSettings(), store.GetSubscriptionMetadata(store.ActiveSubId));
+        var fi = core.IsRunning ? await CA(TryAsync(() => api.GetFletchInfoAsync(ct))) : null;
+        foreach (var ch in diag.Checks) ch.Detail = RedactWithMatcher(ch.Detail, matcher);
+        var logs = core.GetRecentLogs();
+        var redLogs = logs.Count > 0
+            ? RedactWithMatcher(string.Join('\u001E', logs.Select(static l => l.Line)), matcher).Split('\u001E') : [];
+        using var ms = new MemoryStream();
+        await using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true })) {
+            void Ws(params ReadOnlySpan<(string K, string V)> ps) { foreach (var (k, v) in ps) w.WriteString(k, v); }
+            void Wn(params ReadOnlySpan<(string K, long V)> ps) { foreach (var (k, v) in ps) w.WriteNumber(k, v); }
+            void Wb(params ReadOnlySpan<(string K, bool V)> ps) { foreach (var (k, v) in ps) w.WriteBoolean(k, v); }
+            void Obj(string? name, Action body) {
+                if (name != null) w.WriteStartObject(name); else w.WriteStartObject(); body(); w.WriteEndObject();
+            }
+            Obj(null, () => {
+                Ws(("kind", "dart-diagnostic-bundle"), ("generatedAt", DateTimeOffset.UtcNow.ToString("O"))); Wn(("schemaVersion", 1));
+                Obj("application", () => { Ws(("version", AppVersion), ("runtime", RuntimeInformation.FrameworkDescription),
+                    ("platform", "win32"), ("arch", RuntimeInformation.OSArchitecture.ToString()),
+                    ("osRelease", Environment.OSVersion.VersionString)); Wn(("workingSetBytes", Environment.WorkingSet)); });
+                Obj("runtime", () => {
+                    Ws(("core", "Fletch"), ("coreType", CoreTypeFletch), ("coreVersion", ver ?? "missing"));
+                    Wb(("running", core.IsRunning), ("systemProxy", systemProxyOn));
+                    Wn(("profileCount", store.ListSubscriptions().Count));
+                    if (fi != null) { Ws(("geodataBackend", fi.GeodataBackend ?? "none"));
+                        Wn(("fgdGeositeCategories", fi.FgdGeositeCategories), ("fgdGeoipCategories", fi.FgdGeoipCategories)); }
+                    if (sub != null) Obj("activeProfile", () => { Ws(("format", sub.Format));
+                        Wn(("nodeCount", sub.NodeCount), ("providerCount", sub.ProviderCount)); });
+                });
+                Obj("settings", () => {
+                    Ws(("coreType", CoreTypeFletch), ("logLevel", s.LogLevel), ("dnsStrategy", s.DnsStrategy),
+                        ("clashMode", s.ClashMode), ("smartMode", s.SmartMode), ("theme", s.Theme), ("language", s.Language));
+                    Wn(("mixedPort", s.MixedPort), ("clashApiPort", s.ClashApiPort), ("smartRegionCount", s.SmartRegions.Count));
+                    Wb(("enableTun", s.EnableTun), ("systemProxyOnStart", s.AutoSetSystemProxy), ("enableIpv6", s.EnableIpv6),
+                        ("enableDnsOverride", s.EnableDnsOverride), ("useBuiltinRules", s.UseBuiltinRules));
+                });
+                w.WritePropertyName("network"); JsonSerializer.Serialize(w, diag, Jc.Default.NetworkDiagResult);
+                w.WriteStartArray("logs");
+                for (var i = 0; i < logs.Count; i++)
+                    Obj(null, () => { Wn(("sequence", logs[i].Sequence)); Ws(("line", i < redLogs.Length ? redLogs[i] : "")); });
+                w.WriteEndArray();
+                Obj("privacy", () => Wb(("subscriptionUrlsRemoved", true), ("credentialsRemoved", true),
+                    ("generatedProxyDefinitionsIncluded", false)));
+            });
         }
-        else
-        {
-            var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml, ct).ConfigureAwait(false);
-            valStatus = ok ? "pass" : "fail";
-            valMessage = string.IsNullOrWhiteSpace(output) ? (ok ? "Configuration test passed." : "Configuration test failed.") : output;
-        }
-
-        return new ConfigCheckResult
-        {
-            CoreType = activeCore,
-            ValidationStatus = valStatus,
-            ValidationMessage = valMessage,
-            GeneratedNodes = built.GeneratedNodes,
-            DroppedNodes = built.DroppedNodes,
-            IncompatibleNodes = built.IncompatibleNodes,
-            IncompatibleReasons = [.. built.IncompatibleReasons],
-            GeneratedRules = built.GeneratedRules
-        };
+        Fu.WriteBytesAtomic(destinationPath, ms.ToArray()); return destinationPath;
     }
-
-    // --- Tool 6: Redacted Diagnostic Bundle ---
-
-    public async Task<string> ExportDiagnosticBundleAsync(string destinationPath, bool systemProxyOn, CancellationToken ct = default)
-    {
-        var secrets = HarvestSecrets();
-        var diag = await RunNetworkDiagnosticsAsync(systemProxyOn, ct).ConfigureAwait(false);
-        var ver = await core.GetCoreVersionAsync(ct).ConfigureAwait(false);
-        var settings = store.GetSettings();
-        var activeCore = AppConstants.NormalizeCoreType(settings.CoreType);
-        var activeSub = store.GetSubscriptionMetadata(store.ActiveSubId);
-        FletchInfoResponse? fletchInfo = null;
-        if (activeCore == AppConstants.CoreTypeFletch && core.IsRunning)
-            try { fletchInfo = await api.GetFletchInfoAsync(ct).ConfigureAwait(false); } catch { }
-
-        foreach (var check in diag.Checks) check.Detail = RedactText(check.Detail, secrets);
-
-        var recentLogs = core.GetRecentLogs();
-        var redactedLines = recentLogs.Count > 0
-            ? RedactText(string.Join('\u001E', recentLogs.Select(static l => l.Line)), secrets).Split('\u001E')
-            : [];
-
-        using var utf8Ms = new MemoryStream();
-        await using (var writer = new Utf8JsonWriter(utf8Ms, new JsonWriterOptions { Indented = true }))
-        {
-            writer.WriteStartObject();
-            writer.WriteString("kind", "dart-diagnostic-bundle");
-            writer.WriteNumber("schemaVersion", 1);
-            writer.WriteString("generatedAt", DateTimeOffset.UtcNow.ToString("O"));
-
-            writer.WriteStartObject("application");
-            writer.WriteString("version", AppConstants.AppVersion);
-            writer.WriteString("runtime", RuntimeInformation.FrameworkDescription);
-            writer.WriteString("platform", "win32");
-            writer.WriteString("arch", RuntimeInformation.OSArchitecture.ToString());
-            writer.WriteString("osRelease", Environment.OSVersion.VersionString);
-            writer.WriteNumber("workingSetBytes", Environment.WorkingSet);
-            writer.WriteEndObject();
-
-            writer.WriteStartObject("runtime");
-            writer.WriteString("core", AppConstants.CoreDisplayName(activeCore));
-            writer.WriteString("coreType", activeCore);
-            writer.WriteString("coreVersion", ver ?? "missing");
-            writer.WriteBoolean("running", core.IsRunning);
-            writer.WriteBoolean("systemProxy", systemProxyOn);
-            if (fletchInfo != null)
-            {
-                writer.WriteString("geodataBackend", fletchInfo.GeodataBackend ?? "none");
-                writer.WriteNumber("fgdGeositeCategories", fletchInfo.FgdGeositeCategories);
-                writer.WriteNumber("fgdGeoipCategories", fletchInfo.FgdGeoipCategories);
-            }
-            writer.WriteNumber("profileCount", store.ListSubscriptions().Count);
-            if (activeSub != null)
-            {
-                writer.WriteStartObject("activeProfile");
-                writer.WriteString("format", activeSub.Format);
-                writer.WriteNumber("nodeCount", activeSub.NodeCount);
-                writer.WriteNumber("providerCount", activeSub.ProviderCount);
-                writer.WriteEndObject();
-            }
-            writer.WriteEndObject();
-
-            writer.WriteStartObject("settings");
-            writer.WriteString("coreType", activeCore);
-            writer.WriteNumber("mixedPort", settings.MixedPort);
-            writer.WriteNumber("clashApiPort", settings.ClashApiPort);
-            writer.WriteString("logLevel", settings.LogLevel);
-            writer.WriteBoolean("enableTun", settings.EnableTun);
-            writer.WriteBoolean("systemProxyOnStart", settings.AutoSetSystemProxy);
-            writer.WriteBoolean("enableIpv6", settings.EnableIpv6);
-            writer.WriteBoolean("enableDnsOverride", settings.EnableDnsOverride);
-            writer.WriteString("dnsStrategy", settings.DnsStrategy);
-            writer.WriteString("clashMode", settings.ClashMode);
-            writer.WriteString("smartMode", settings.SmartMode);
-            writer.WriteNumber("smartRegionCount", settings.SmartRegions.Count);
-            writer.WriteBoolean("useBuiltinRules", settings.UseBuiltinRules);
-            writer.WriteString("theme", settings.Theme);
-            writer.WriteString("language", settings.Language);
-            writer.WriteEndObject();
-
-            writer.WritePropertyName("network");
-            JsonSerializer.Serialize(writer, diag, DartJsonContext.Default.NetworkDiagResult);
-
-            writer.WriteStartArray("logs");
-            for (var i = 0; i < recentLogs.Count; i++)
-            {
-                writer.WriteStartObject();
-                writer.WriteNumber("sequence", recentLogs[i].Sequence);
-                writer.WriteString("line", i < redactedLines.Length ? redactedLines[i] : "");
-                writer.WriteEndObject();
-            }
-            writer.WriteEndArray();
-
-            writer.WriteStartObject("privacy");
-            writer.WriteBoolean("subscriptionUrlsRemoved", true);
-            writer.WriteBoolean("credentialsRemoved", true);
-            writer.WriteBoolean("generatedProxyDefinitionsIncluded", false);
-            writer.WriteEndObject();
-
-            writer.WriteEndObject();
-        }
-
-        FileUtils.WriteBytesAtomic(destinationPath, utf8Ms.ToArray());
-        return destinationPath;
+    public string RedactForExport(string? text) => RedactWithMatcher(text, GetCachedSecretMatcher());
+    internal static void ParseBareDnsHostPort(string spec, out string host, out int port) {
+        if (!TrySplitHostPort(spec, out host, out port)) port = 53;
     }
-
-    public string RedactForExport(string? text) => RedactText(text, HarvestSecrets());
-
-    internal static void ParseBareDnsHostPort(string spec, out string host, out int port)
-    {
-        port = 53;
-        if (spec.StartsWith('['))
-        {
-            var close = spec.IndexOf(']');
-            if (close > 1)
-            {
-                host = spec[1..close];
-                if (close + 2 < spec.Length && spec[close + 1] == ':' &&
-                    int.TryParse(spec[(close + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out var p) && p is >= 1 and <= 65535)
-                    port = p;
-                return;
-            }
-        }
-
-        var firstColon = spec.IndexOf(':');
-        if (firstColon > 0 && spec.LastIndexOf(':') == firstColon &&
-            int.TryParse(spec[(firstColon + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var barePort) && barePort is >= 1 and <= 65535)
-        {
-            host = spec[..firstColon];
-            port = barePort;
-            return;
-        }
-        host = spec.Trim('[', ']');
+    private SecretMatcher? GetCachedSecretMatcher() {
+        var (sv, cv, sec) = (store.StoreMutationVersion, store.CustomNodesVersion, core.ClashApiSecret ?? "");
+        lock (_secretCacheLock)
+            if (_secretCache is { } c && c.StoreVer == sv && c.CustomVer == cv && Eq(c.ApiSecret, sec)) return c.Matcher;
+        var m = SecretMatcher.Build(HarvestSecrets()); lock (_secretCacheLock) _secretCache = (sv, cv, sec, m); return m;
     }
-
-    internal List<string> HarvestSecrets()
-    {
-        var set = new HashSet<string>(StringComparer.Ordinal);
-        void AddSecret(string? val, bool priority = false)
-        {
-            if (string.IsNullOrWhiteSpace(val)) return;
-            var trimmed = val.Trim();
-            if (trimmed.Length >= 4 && (priority || set.Count < 4000)) set.Add(trimmed);
+    internal List<string> HarvestSecrets() {
+        var set = new HashSet<string>(ScOrd);
+        void AddAll(bool prio, params ReadOnlySpan<string?> vs) {
+            foreach (var v in vs) if (HasText(v) && v.Trim() is { Length: >= 4 } t && (prio || set.Count < 4000)) set.Add(t);
         }
-
-        void AddUrlWithTokens(string? rawUrl)
-        {
-            if (string.IsNullOrWhiteSpace(rawUrl)) return;
-            AddSecret(rawUrl, priority: true);
-            if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var u)) return;
-            if (!string.IsNullOrEmpty(u.UserInfo)) AddSecret(u.UserInfo, priority: true);
-            if (!string.IsNullOrEmpty(u.Query)) AddSecret(u.Query.TrimStart('?'), priority: true);
+        void AddUrl(string? uRaw) {
+            if (Blank(uRaw)) return; AddAll(true, uRaw);
+            if (!Uri.TryCreate(uRaw.Trim(), UriKind.Absolute, out var u)) return;
+            AddAll(true, u.UserInfo, u.Query.TrimStart('?'));
             foreach (var seg in u.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
-                if (seg.Length >= 8 && !seg.Equals("download", StringComparison.OrdinalIgnoreCase) && !seg.Equals("subscribe", StringComparison.OrdinalIgnoreCase))
-                    AddSecret(seg, priority: true);
+                if (seg.Length >= 8 && !EqIc(seg, "download") && !EqIc(seg, "subscribe")) AddAll(true, seg);
         }
-
-        AddSecret(core.ClashApiSecret, priority: true);
-        AddSecret(store.RootDirectory, priority: true);
-        AddSecret(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), priority: true);
-        AddSecret(Environment.UserName, priority: true);
-
-        foreach (var crs in store.ListCustomRuleSets()) AddUrlWithTokens(crs.Url);
-
-        // Pass 1: collect all subscription/provider URLs before per-node credentials.
-        var metas = store.ListSubscriptions();
-        var loadedSubs = new List<HydratedSubscription>(metas.Count);
-        foreach (var meta in metas)
-        {
-            AddUrlWithTokens(meta.Url);
-            var full = store.GetSubscription(meta.Id);
-            if (full == null) continue;
-            loadedSubs.Add(full);
-            foreach (var rp in full.ClashRuleProviders.Values) AddUrlWithTokens(rp.Url);
+        AddAll(true, core.ClashApiSecret, store.RootDirectory,
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.UserName);
+        foreach (var crs in store.ListCustomRuleSets()) AddUrl(crs.Url);
+        List<HydratedSubscription> loaded = [];
+        foreach (var meta in store.ListSubscriptions()) {
+            AddUrl(meta.Url); if (store.GetSubscription(meta.Id) is not { } full) continue; loaded.Add(full);
+            foreach (var rp in full.ClashRuleProviders.Values) AddUrl(rp.Url);
             foreach (var pp in full.ClashProxyProviders.Values)
-                if (pp.TryGetValue("url", out var urlEl) && urlEl.ValueKind == JsonValueKind.String)
-                    AddUrlWithTokens(urlEl.GetString());
+                if (pp.TryGetValue("url", out var el) && el.ValueKind == JsonValueKind.String) AddUrl(el.GetString());
         }
-
-        // Pass 2: collect per-node credentials up to the safety cap.
-        foreach (var full in loadedSubs)
-        {
-            foreach (var n in full.Nodes)
-            {
-                if (set.Count >= 4000) break;
-                AddSecret(n.Password);
-                AddSecret(n.Uuid);
-                AddSecret(n.AuthStr);
-                AddSecret(n.Username);
-                AddSecret(n.ObfsPassword);
-                AddSecret(n.Server);
-            }
+        foreach (var n in store.ListCustomNodes().Select(static r => r.Node).Concat(loaded.SelectMany(static f => f.Nodes))) {
+            if (set.Count >= 4000) break;
+            if (n != null) AddAll(false, n.Password, n.Uuid, n.AuthStr, n.Username, n.ObfsPassword, n.Server);
         }
-
         return [.. set.OrderByDescending(static s => s.Length)];
     }
-
-    public static string RedactText(string? text, IReadOnlyList<string> secrets)
-    {
-        if (string.IsNullOrEmpty(text)) return "";
-        var s = text;
-        foreach (var sec in secrets) s = s.Replace(sec, "<redacted>", StringComparison.OrdinalIgnoreCase);
-
-        s = UuidRegex().Replace(s, "<uuid>");
+    public static string RedactText(string? text, IReadOnlyList<string> secrets) => string.IsNullOrEmpty(text) ? ""
+        : secrets.Count == 0 ? ApplyRegexRedaction(text)
+        : secrets.Count == 1 ? ApplyRegexRedaction(secrets[0] is { Length: > 0 } s ? text.Replace(s, "<redacted>", IC) : text)
+        : RedactWithMatcher(text, SecretMatcher.Build(secrets));
+    private static string RedactWithMatcher(string? text, SecretMatcher? m) =>
+        string.IsNullOrEmpty(text) ? "" : ApplyRegexRedaction(m != null ? m.Redact(text) : text);
+    private static string ApplyRegexRedaction(string s) {
+        if (s.Contains('-')) s = UuidRegex().Replace(s, "<uuid>");
         s = InlineSecretKeyRegex().Replace(s, "$1$2<redacted>");
-        return UrlRedactRegex().Replace(s, static m =>
-        {
-            var raw = m.Value;
-            var scheme = raw[..raw.IndexOf("://", StringComparison.Ordinal)].ToLowerInvariant();
-            if (scheme is "ss" or "trojan" or "vmess" or "vless" or "hysteria" or "hysteria2" or "hy2" or "tuic" or "anytls")
-                return $"{scheme}://<redacted>";
+        return !s.Contains("://", Ord) ? s : UrlRedactRegex().Replace(s, static m => {
+            var raw = m.Value; var sc = raw[..raw.IndexOf("://", Ord)].ToLowerInvariant();
+            if (sc is "ss" or "trojan" or "vmess" or "vless" or "hysteria" or "hysteria2" or "hy2" or "tuic" or "anytls")
+                return $"{sc}://<redacted>";
             return Uri.TryCreate(raw, UriKind.Absolute, out var u)
-                ? $"{u.Scheme}://{u.Host}{u.AbsolutePath}{(string.IsNullOrEmpty(u.Query) ? "" : "?<redacted>")}"
-                : "<redacted-url>";
+                ? $"{u.Scheme}://{u.Host}{u.AbsolutePath}{(string.IsNullOrEmpty(u.Query) ? "" : "?<redacted>")}" : "<redacted-url>";
         });
+    }
+    private sealed class SecretMatcher(SearchValues<string> sv, HashSet<string> set, Dictionary<char, int[]> lenMap) {
+        public static SecretMatcher? Build(IReadOnlyList<string> secrets) =>
+            secrets.Where(static s => !string.IsNullOrEmpty(s)).ToHashSet(ScIc) is { Count: > 0 } hs
+                ? new(SearchValues.Create([.. hs], IC), hs, hs.GroupBy(static s => char.ToUpperInvariant(s[0])).ToDictionary(
+                    static g => g.Key, static g => g.Select(static s => s.Length).Distinct().OrderDescending().ToArray())) : null;
+        public string Redact(string text) {
+            var span = text.AsSpan(); var hit = span.IndexOfAny(sv); if (hit < 0) return text;
+            var (lk, sb) = (set.GetAlternateLookup<ReadOnlySpan<char>>(), new StringBuilder(text.Length));
+            for (var pos = 0; ;) {
+                var abs = pos + hit; if (abs > pos) sb.Append(span[pos..abs]);
+                var rem = span[abs..]; var ml = 0;
+                if (lenMap.TryGetValue(char.ToUpperInvariant(rem[0]), out var lens))
+                    foreach (var l in lens) if (l <= rem.Length && lk.Contains(rem[..l])) { ml = l; break; }
+                if (ml > 0) { sb.Append("<redacted>"); pos = abs + ml; } else { sb.Append(span[abs]); pos = abs + 1; }
+                if (pos >= span.Length || (hit = span[pos..].IndexOfAny(sv)) < 0)
+                    return (pos < span.Length ? sb.Append(span[pos..]) : sb).ToString();
+            }
+        }
     }
 }

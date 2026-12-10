@@ -27,7 +27,7 @@ public sealed class ParsersAndConverterTests : IDisposable
     {
         var vmessJson = """{"v":"2","ps":"HK VMess","add":"hk.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","scy":"auto","net":"ws","host":"cdn.example.com","path":"/ws","tls":"tls","sni":"sni.example.com"}""";
         var vmessLink = "vmess://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(vmessJson));
-        var vlessLink = "vless://11111111-2222-3333-4444-555555555555@jp.example.com:443?security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY123&sid=abcd&type=tcp&flow=xtls-rprx-vision#JP%20VLESS";
+        var vlessLink = "vless://11111111-2222-3333-4444-555555555555@jp.example.com:443?security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY123&sid=abcd&type=tcp&flow=xtls-rprx-vision&packetEncoding=xudp#JP%20VLESS";
         var trojanLink = "trojan://secretpass@sg.example.com:8443?sni=sg.example.com&type=grpc&serviceName=grpc-svc&allowInsecure=1#SG%20Trojan";
         var ssCred = Convert.ToBase64String(Encoding.UTF8.GetBytes("2022-blake3-aes-128-gcm:mykey"));
         var ssLink = $"ss://{ssCred}@us.example.com:8388?plugin=obfs-local%3Bobfs%3Dtls%3Bobfs-host%3Dbing.com#US%20SS";
@@ -49,6 +49,8 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal("vless", parsed.Nodes[1].Type);
         Assert.Equal("PUBKEY123", parsed.Nodes[1].Reality?.PublicKey);
         Assert.Equal("xtls-rprx-vision", parsed.Nodes[1].Flow);
+        Assert.Equal("chrome", parsed.Nodes[1].ClientFingerprint);
+        Assert.Equal("xudp", parsed.Nodes[1].PacketEncoding);
 
         Assert.Equal("trojan", parsed.Nodes[2].Type);
         Assert.Equal("grpc-svc", parsed.Nodes[2].GrpcOpts?.ServiceName);
@@ -239,18 +241,14 @@ public sealed class ParsersAndConverterTests : IDisposable
     }
 
     [Fact]
-    public async Task RealMihomoBinary_ValidatesAllGeneratedConfigsAndRunsLiveApiCleanly()
+    public async Task RealFletchBinary_ValidatesAllGeneratedConfigsWithVlessRealityAndRunsLiveApiCleanly()
     {
         var store = new AppStore(_tempDir);
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         var binPath = core.ResolveBinaryPath();
         Assert.NotNull(binPath);
         Assert.True(File.Exists(binPath));
         Assert.True(core.EnsureAndCheckGeoData());
-
-        var (kSmart, kSmartMode) = await core.ProbeKernelSmartCapabilityAsync();
-        Assert.True(kSmart);
 
         var profile = new HydratedSubscription
         {
@@ -259,7 +257,17 @@ public sealed class ParsersAndConverterTests : IDisposable
             Format = "clash",
             Nodes =
             [
-                new ProxyNode { Name = "HK Reality", Type = "vless", Server = "hk.example.com", Port = 443, Uuid = "11111111-2222-3333-4444-555555555555", Tls = true, Reality = new RealityOptions { PublicKey = "cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM", ShortId = "0123" } },
+                new ProxyNode
+                {
+                    Name = "HK Reality",
+                    Type = "vless",
+                    Server = "hk.example.com",
+                    Port = 443,
+                    Uuid = "11111111-2222-3333-4444-555555555555",
+                    Tls = true,
+                    Servername = "www.microsoft.com",
+                    Reality = new RealityOptions { PublicKey = "cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM", ShortId = "0123" }
+                },
                 new ProxyNode { Name = "SG SS", Type = "ss", Server = "sg.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "secret" }
             ],
             PolicyGroups =
@@ -277,7 +285,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             ]
         };
 
-        // Validate every TUN x StrictRoute x IPv6 x BlockQuic x DNS Override x Strategy x Mode permutation via real mihomo.exe -t
+        // Validate every TUN x StrictRoute x IPv6 x BlockQuic x DNS Override x Strategy x Mode permutation via real fletch.exe --check
         var scenarios = new (bool Tun, bool StrictRoute, bool Ipv6, bool BlockQuic, bool DnsOverride, string DnsStrategy, string Mode)[]
         {
             (false, true, false, true, false, "prefer_ipv4", "rule"),
@@ -297,7 +305,6 @@ public sealed class ParsersAndConverterTests : IDisposable
             {
                 Settings = new AppSettings
                 {
-                    CoreType = AppConstants.CoreTypeMihomo,
                     MixedPort = 17890,
                     ClashApiPort = 19090,
                     EnableTun = sc.Tun,
@@ -310,15 +317,17 @@ public sealed class ParsersAndConverterTests : IDisposable
                 },
                 Selected = AppConstants.SmartGroup,
                 ClashApiSecret = "testsecret123456",
-                KernelSmart = kSmart,
-                KernelSmartMode = kSmartMode,
+                KernelSmart = true,
+                KernelSmartMode = true,
                 HasGeoData = true,
                 ExtraRules = ["PROCESS-NAME,chrome.exe,🚀 Proxy"]
             });
 
+            Assert.Contains("HK Reality", built.Yaml);
+            Assert.Contains("reality-opts:", built.Yaml);
+
             var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
-            Assert.True(ok, $"mihomo -t failed for Tun={sc.Tun}, Strict={sc.StrictRoute}, Ipv6={sc.Ipv6}, BlockQuic={sc.BlockQuic}, DnsOverride={sc.DnsOverride}, Strategy={sc.DnsStrategy}, Mode={sc.Mode}:\n{output}");
-            Assert.DoesNotContain("level=warning", output, StringComparison.OrdinalIgnoreCase);
+            Assert.True(ok, $"fletch --check failed for Tun={sc.Tun}, Strict={sc.StrictRoute}, Ipv6={sc.Ipv6}, BlockQuic={sc.BlockQuic}, DnsOverride={sc.DnsOverride}, Strategy={sc.DnsStrategy}, Mode={sc.Mode}:\n{output}");
         }
 
         // End-to-end live DartController start/query/stop without touching Windows system proxy
@@ -328,7 +337,6 @@ public sealed class ParsersAndConverterTests : IDisposable
         var apiPort = GetFreeLoopbackPort();
         ctrl.Store.UpdateSettings(s =>
         {
-            s.CoreType = AppConstants.CoreTypeMihomo;
             s.MixedPort = mixedPort;
             s.ClashApiPort = apiPort;
             s.AutoSetSystemProxy = false;
@@ -413,7 +421,12 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal("abc+def+123", parsedVless!.Reality?.PublicKey);
         Assert.True(parsedVless.SkipCertVerify);
 
-        // 2. CoreConfigBuilder emits valid Mihomo schemas for http+tls, hysteria v1, tuic, anytls, aligns ipv6/dns.ipv6, and filters GeoData extra rules
+        // 2. CoreConfigBuilder emits valid Fletch schemas for http+tls, hysteria2, vless+reality, tuic, anytls,
+        //    drops unsupported hysteria v1, aligns ipv6/dns.ipv6, and filters GeoData extra rules
+        var hy1 = new ProxyNode { Name = "Hy1 Node", Type = "hysteria", Server = "hy1.example.com", Port = 443, AuthStr = "plain-auth", Up = "50", Down = "200" };
+        Assert.False(CoreConfigBuilder.IsNodeSupported(hy1, out var hy1Reason));
+        Assert.Equal("protocol:hysteria", hy1Reason);
+
         var profile = new HydratedSubscription
         {
             Id = "audit-sub",
@@ -421,7 +434,19 @@ public sealed class ParsersAndConverterTests : IDisposable
             Nodes =
             [
                 new ProxyNode { Name = "HTTPS Proxy", Type = "http", Server = "proxy.example.com", Port = 443, Tls = true, Username = "u", Password = "p+1" },
-                new ProxyNode { Name = "Hy1 Node", Type = "hysteria", Server = "hy1.example.com", Port = 443, AuthStr = "plain-auth", Up = "50", Down = "200" },
+                hy1,
+                new ProxyNode { Name = "Hy2 Node", Type = "hysteria2", Server = "hy2.example.com", Port = 443, Password = "pw", Up = "50", Down = "200", Servername = "hy2.example.com" },
+                new ProxyNode
+                {
+                    Name = "Reality Node",
+                    Type = "vless",
+                    Server = "re.example.com",
+                    Port = 443,
+                    Uuid = "11111111-2222-3333-4444-555555555555",
+                    Tls = true,
+                    Servername = "www.microsoft.com",
+                    Reality = new RealityOptions { PublicKey = "cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM", ShortId = "0123" }
+                },
                 new ProxyNode { Name = "TUIC Node", Type = "tuic", Server = "tuic.example.com", Port = 443, Uuid = "11111111-2222-3333-4444-555555555555", Password = "pw", CongestionControl = "cubic" },
                 new ProxyNode { Name = "AnyTLS Node", Type = "anytls", Server = "any.example.com", Port = 443, Password = "pw", IdleCheck = "30s", IdleTimeout = "60" }
             ]
@@ -431,7 +456,6 @@ public sealed class ParsersAndConverterTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeMihomo,
                 EnableIpv6 = false,
                 EnableDnsOverride = true,
                 DnsStrategy = "ipv6_only",
@@ -442,7 +466,9 @@ public sealed class ParsersAndConverterTests : IDisposable
         });
 
         Assert.DoesNotContain("type: https", built.Yaml);
-        Assert.Contains("auth-str: plain-auth", built.Yaml);
+        Assert.DoesNotContain("Hy1 Node", built.Yaml);
+        Assert.Contains("type: hysteria2", built.Yaml);
+        Assert.Contains("reality-opts:", built.Yaml);
         Assert.Contains("congestion-controller: cubic", built.Yaml);
         Assert.Contains("idle-session-check-interval: 30", built.Yaml);
         Assert.Contains("idle-session-timeout: 60", built.Yaml);
@@ -454,12 +480,11 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.DoesNotContain("SRC-GEOIP,CN", built.Yaml);
         Assert.Contains("DOMAIN-SUFFIX,example.org,DIRECT", built.Yaml);
 
-        // Validate generated config against real mihomo.exe -t
+        // Validate generated config against real fletch.exe --check
         var store = new AppStore(_tempDir);
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
-        Assert.True(ok, $"mihomo -t failed for audit schema config:\n{output}");
+        Assert.True(ok, $"fletch --check failed for audit schema config:\n{output}");
     }
 
     [Fact]
@@ -473,8 +498,9 @@ public sealed class ParsersAndConverterTests : IDisposable
                 port: 443
                 uuid: 11111111-2222-3333-4444-555555555555
                 tls: true
+                servername: www.microsoft.com
                 reality-opts:
-                  public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+                  public-key: cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM
                   short-id: 01234567
               - name: RealitySciShortId
                 type: vless
@@ -482,8 +508,9 @@ public sealed class ParsersAndConverterTests : IDisposable
                 port: 443
                 uuid: 11111111-2222-3333-4444-555555555555
                 tls: true
+                servername: www.microsoft.com
                 reality-opts:
-                  public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+                  public-key: cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM
                   short-id: 0123e4
               - name: SsNumericPass
                 type: shadowsocks
@@ -542,7 +569,7 @@ public sealed class ParsersAndConverterTests : IDisposable
 
         var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeMihomo, MixedPort = 27890, ClashApiPort = 29090, EnableTun = false },
+            Settings = new AppSettings { MixedPort = 27890, ClashApiPort = 29090, EnableTun = false },
             HasGeoData = false
         });
 
@@ -558,10 +585,9 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.DoesNotContain("\U0001F600", built.Yaml);
 
         var store = new AppStore(_tempDir);
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
-        Assert.True(ok, $"mihomo -t failed for deep-audit config:\n{output}");
+        Assert.True(ok, $"fletch --check failed for deep-audit config:\n{output}");
     }
 
     [Fact]
@@ -637,7 +663,7 @@ public sealed class ParsersAndConverterTests : IDisposable
     }
 
     [Fact]
-    public async Task DartTunConfig_UsesDartTunDeviceNameFakeIpAndValidatesWithRealMihomo()
+    public async Task DartTunConfig_UsesDartTunDeviceNameFakeIpAndValidatesWithRealFletch()
     {
         Assert.Equal("Dart TUN", AppConstants.TunDeviceName);
         Assert.Equal("Dart TUN", AppConstants.TunDisplayName);
@@ -653,7 +679,6 @@ public sealed class ParsersAndConverterTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27892,
                 ClashApiPort = 29092,
                 EnableTun = true,
@@ -663,6 +688,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         });
 
         Assert.Contains("device: Dart TUN", built.Yaml);
+        Assert.Contains("stack: smoltcp", built.Yaml);
         Assert.Contains("inet4-address:", built.Yaml);
         Assert.Contains("enhanced-mode: fake-ip", built.Yaml);
         Assert.Contains("mtu: 1500", built.Yaml);
@@ -672,10 +698,9 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Contains("parse-pure-ip: true", built.Yaml);
 
         var store = new AppStore(_tempDir);
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
-        Assert.True(ok, $"mihomo -t failed for Dart TUN config:\n{output}");
+        Assert.True(ok, $"fletch --check failed for Dart TUN config:\n{output}");
     }
 
     [Fact]
@@ -751,12 +776,11 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal(AppConstants.AutoGroup, applied.Single(g => g.Name == "Streaming").Default);
 
         // 3. Built config routes Proxies rules to 🚀 Proxy, deduplicates GEOIP,CN,DIRECT, excludes info nodes from Auto/Smart/Fallback,
-        //    sets TUN MTU 1500, sniffer, fast domestic DNS + remote fallback + geosite:cn fake-ip-filter, and validates with real mihomo -t!
+        //    sets TUN MTU 1500, sniffer, fast domestic DNS + remote fallback + geosite:cn fake-ip-filter, and validates with real fletch --check!
         var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27894,
                 ClashApiPort = 29094,
                 EnableTun = true,
@@ -802,11 +826,9 @@ public sealed class ParsersAndConverterTests : IDisposable
         }
 
         var store = new AppStore(_tempDir);
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
         var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
-        Assert.True(ok, $"mihomo -t failed for WebRoutingFix config:\n{output}");
-        Assert.DoesNotContain("level=warning", output, StringComparison.OrdinalIgnoreCase);
+        Assert.True(ok, $"fletch --check failed for WebRoutingFix config:\n{output}");
     }
 
     [Fact]
@@ -874,16 +896,14 @@ public sealed class ParsersAndConverterTests : IDisposable
         };
 
         var store = new AppStore(_tempDir);
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
         using var core = new CoreManager(store);
 
         // 1. TUN mode with UseProfileDns = true: preserves hosts, private DoH, nameserver-policy, fake-ip-filter,
-        //    strips self-loopback udp://127.0.0.1:7874, enforces Dart's ipv6 & safe fake-ip-range, and passes real mihomo -t!
+        //    strips self-loopback udp://127.0.0.1:7874, enforces Dart's ipv6 & safe fake-ip-range, and passes real fletch --check!
         var builtTun = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27895,
                 ClashApiPort = 29095,
                 EnableTun = true,
@@ -916,26 +936,13 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Contains("223.5.5.5#DIRECT", globalNsSlice);
         Assert.DoesNotContain("private-doh.vendor.example", globalNsSlice);
         var (okTun, outTun) = await core.ValidateConfigYamlAsync(builtTun.Yaml);
-        Assert.True(okTun, $"mihomo -t failed for TUN profile DNS:\n{outTun}");
-        Assert.DoesNotContain("level=warning", outTun, StringComparison.OrdinalIgnoreCase);
-
-        // Also validate the same scoped DNS YAML with real fletch.exe --check
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
-        core.InvalidateBinaryCache();
-        if (core.ResolveBinaryPath() != null)
-        {
-            var (okFletchTun, outFletchTun) = await core.ValidateConfigYamlAsync(builtTun.Yaml);
-            Assert.True(okFletchTun, $"fletch --check failed for TUN profile DNS:\n{outFletchTun}");
-        }
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
-        core.InvalidateBinaryCache();
+        Assert.True(okTun, $"fletch --check failed for TUN profile DNS:\n{outTun}");
 
         // 2. System Proxy mode with UseProfileDns = true: still preserves hosts & private DNS, uses redir-host!
         var builtSysProxy = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27896,
                 ClashApiPort = 29096,
                 EnableTun = false,
@@ -949,14 +956,13 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Contains("https://private-doh.vendor.example:44443/dns-query/test-uuid-1234", builtSysProxy.Yaml);
         Assert.Contains("enhanced-mode: redir-host", builtSysProxy.Yaml);
         var (okSys, outSys) = await core.ValidateConfigYamlAsync(builtSysProxy.Yaml);
-        Assert.True(okSys, $"mihomo -t failed for SystemProxy profile DNS:\n{outSys}");
+        Assert.True(okSys, $"fletch --check failed for SystemProxy profile DNS:\n{outSys}");
 
         // 3. UseProfileDns = false: ignores profile hosts & private DNS completely and falls back to Dart's built-in DNS
         var builtDisabled = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27897,
                 ClashApiPort = 29097,
                 EnableTun = true,
@@ -975,7 +981,6 @@ public sealed class ParsersAndConverterTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeMihomo,
                 MixedPort = 27898,
                 ClashApiPort = 29098,
                 EnableTun = true,
@@ -991,7 +996,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.DoesNotContain("private-doh.vendor.example:44443", builtOverride.Yaml);
         Assert.Contains("private-doh.vendor.example", builtOverride.Yaml); // preserved in fake-ip-filter
         var (okOv, outOv) = await core.ValidateConfigYamlAsync(builtOverride.Yaml);
-        Assert.True(okOv, $"mihomo -t failed for Override + ProfileHosts:\n{outOv}");
+        Assert.True(okOv, $"fletch --check failed for Override + ProfileHosts:\n{outOv}");
 
         // 5. Targeted policy-only profile (no custom nameserver) overlays onto Dart's optimized split DNS
         const string targetedYaml = """
@@ -1023,7 +1028,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             ClashDns = targetedParsed.ClashDns
         }, new CoreConfigBuildOptions
         {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeMihomo, EnableTun = true, UseProfileDns = true, EnableDnsOverride = false },
+            Settings = new AppSettings { EnableTun = true, UseProfileDns = true, EnableDnsOverride = false },
             HasGeoData = true
         });
         Assert.Contains("intranet.corp.local: '10.20.30.40'", builtTargeted.Yaml);
@@ -1031,7 +1036,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Contains("'10.20.30.53'", builtTargeted.Yaml);
         Assert.Contains("'geosite:gfw,geolocation-!cn':", builtTargeted.Yaml);
         var (okTgt, outTgt) = await core.ValidateConfigYamlAsync(builtTargeted.Yaml);
-        Assert.True(okTgt, $"mihomo -t failed for targeted profile DNS:\n{outTgt}");
+        Assert.True(okTgt, $"fletch --check failed for targeted profile DNS:\n{outTgt}");
 
         // 6. Lazy hydration from pre-existing saved .raw file (simulates profile saved before this feature existed)
         var legacySub = new HydratedSubscription
@@ -1054,6 +1059,150 @@ public sealed class ParsersAndConverterTests : IDisposable
     }
 
     [Fact]
+    public async Task AirportPrivateDns_HandlesPublicProxyServerNameserver_ProxyServerPolicy_Providers_Schemes_AndRehydration()
+    {
+        static string Slice(string yaml, string start, string? end = null)
+        {
+            var n = yaml.Replace("\r\n", "\n");
+            var s = n.IndexOf(start, StringComparison.Ordinal);
+            var e = end == null ? n.Length : n.IndexOf(end, s + start.Length, StringComparison.Ordinal);
+            Assert.True(s > 0 && e > s, $"Missing YAML section '{start}'..'{end}'");
+            return n[s..e];
+        }
+
+        // 1. Public proxy-server-nameserver + private nameserver/policy + hosts alias + bootstrap policy + scheme normalization + custom node isolation + local :443 DoH
+        const string airportYaml = """
+            hosts:
+              portal.entry.example: portal.real.vendor
+            dns:
+              enable: true
+              default-nameserver: [223.5.5.5, 119.29.29.29]
+              proxy-server-nameserver: [223.5.5.5, 'https://doh.pub/dns-query']
+              nameserver: ['h3://iqsjp.com:44443/dns-query/uuid-1111', 'HTTPS://backup-doh.vendor.example/dns-query', 'quic://unsupported.vendor.example:853', 'https://127.0.0.1/dns-query']
+              nameserver-policy:
+                '+.emby.vendor.example': ['https://iqsjp.com:44443/dns-query/uuid-1111', 223.5.5.5]
+                '+.dns-boot.example': '198.51.100.53'
+                '+.boot-nodes.example': 'https://ns1.dns-boot.example:44443/dns-query'
+                '+.self-dns.example': 'https://ns.self-dns.example:44443/dns-query'
+              proxy-server-nameserver-policy: { '+.special.vendor.sbs': ['https://priv-policy.vendor.example:44443/dns-query/uuid-2222', 223.5.5.5] }
+            proxies:
+              - { name: HK-Main, type: trojan, server: node1.vendor.sbs, port: 443, password: secret }
+              - { name: HK-Special, type: trojan, server: edge.special.vendor.sbs, port: 443, password: secret }
+            rules: ['DOMAIN-SUFFIX,emby.vendor.example,DIRECT', 'MATCH,🚀 Proxy']
+            """;
+
+        var parsed = SubscriptionService.ParseContent(airportYaml);
+        Assert.True(parsed.ClashDns!.ProxyServerNameserverPolicy.ContainsKey("+.special.vendor.sbs"));
+        var (fastHosts, fastDns) = ClashYamlParser.ParseHostsAndDns(airportYaml);
+        Assert.Equal(["portal.real.vendor"], fastHosts["portal.entry.example"]);
+        Assert.True(fastDns!.ProxyServerNameserverPolicy.ContainsKey("+.special.vendor.sbs"));
+
+        var sub = new HydratedSubscription
+        {
+            Id = "airport-priv-dns", Name = "Airport Private DNS", Format = "clash", Raw = airportYaml,
+            Nodes = [.. parsed.Nodes, new ProxyNode { Name = "My-Custom-VPS", Type = "trojan", Server = "my-vps.personal.example", Port = 443, Password = "pw", CustomNodeId = "cn-1" }],
+            ClashRules = parsed.ClashRules, ClashHosts = parsed.ClashHosts, ClashDns = parsed.ClashDns
+        };
+        var settings = new AppSettings { EnableTun = true, UseProfileDns = true, EnableDnsOverride = false };
+        var built = CoreConfigBuilder.Build(sub, new CoreConfigBuildOptions { Settings = settings, HasGeoData = true });
+
+        foreach (var expected in new[] { "direct-nameserver-follow-policy: true", "https://iqsjp.com:44443/dns-query/uuid-1111#DIRECT",
+            "https://backup-doh.vendor.example/dns-query#DIRECT", "https://127.0.0.1/dns-query#DIRECT", "node1.vendor.sbs:",
+            "'+.special.vendor.sbs':", "https://priv-policy.vendor.example:44443/dns-query/uuid-2222#DIRECT", "portal.real.vendor:" })
+            Assert.Contains(expected, built.Yaml);
+        foreach (var forbidden in new[] { "h3://", "HTTPS://", "quic://" }) Assert.DoesNotContain(forbidden, built.Yaml);
+        Assert.DoesNotContain("my-vps.personal.example", built.Yaml.Split("proxies:")[0]);
+
+        var fakeSlice = Slice(built.Yaml, "  fake-ip-filter:\n", "  default-nameserver:\n");
+        foreach (var f in new[] { "+.emby.vendor.example", "iqsjp.com", "priv-policy.vendor.example", "portal.real.vendor" }) Assert.Contains(f, fakeSlice);
+        var psPolicySlice = Slice(built.Yaml, "  proxy-server-nameserver-policy:\n", "  direct-nameserver:\n");
+        Assert.Contains("'+.special.vendor.sbs':", psPolicySlice);
+        Assert.Contains("'+.emby.vendor.example':", psPolicySlice);
+        Assert.DoesNotContain("223.5.5.5", Slice(psPolicySlice, "'+.special.vendor.sbs':", "'+.emby.vendor.example':"));
+        Assert.DoesNotContain("223.5.5.5", Slice(psPolicySlice, "'+.emby.vendor.example':", "'+.dns-boot.example':"));
+        Assert.Contains("ns.self-dns.example:\n      - '223.5.5.5#DIRECT'", psPolicySlice);
+        var nsPolicySlice = Slice(built.Yaml, "  nameserver-policy:\n", "  nameserver:\n");
+        Assert.Contains("'+.dns-boot.example':", nsPolicySlice);
+        Assert.Contains("198.51.100.53#DIRECT", nsPolicySlice);
+        Assert.DoesNotContain("\n    ns1.dns-boot.example:", nsPolicySlice);
+        Assert.Contains("\n    ns.self-dns.example:", nsPolicySlice);
+
+        var store = new AppStore(_tempDir);
+        using var core = new CoreManager(store);
+        var (ok1, out1) = await core.ValidateConfigYamlAsync(built.Yaml);
+        Assert.True(ok1, $"fletch --check failed:\n{out1}");
+
+        // 2. proxy-providers uses private DNS as proxy-server-nameserver while pinning standalone custom node to domestic DNS
+        const string providerYaml = """
+            dns: { enable: true, proxy-server-nameserver: [223.5.5.5], nameserver: ['https://prov-dns.vendor.example:44443/dns-query/uuid-prov'] }
+            proxy-providers: { airport_pool: { type: http, url: 'https://example.com/provider.yaml', path: ./providers/airport.yaml, interval: 3600 } }
+            rules: ['MATCH,🚀 Proxy']
+            """;
+        var parsedProv = SubscriptionService.ParseContent(providerYaml);
+        var builtProv = CoreConfigBuilder.Build(new HydratedSubscription
+        {
+            Id = "prov-sub", Name = "Provider Sub", Format = "clash",
+            Nodes = [new ProxyNode { Name = "My-VPS", Type = "trojan", Server = "vps.personal.example", Port = 443, Password = "pw", CustomNodeId = "cn-2" }],
+            ClashProxyProviders = parsedProv.ClashProxyProviders, ClashRules = parsedProv.ClashRules, ClashDns = parsedProv.ClashDns
+        }, new CoreConfigBuildOptions { Settings = new AppSettings { EnableTun = false, UseProfileDns = true }, HasGeoData = true });
+        Assert.Contains("https://prov-dns.vendor.example:44443/dns-query/uuid-prov#DIRECT", Slice(builtProv.Yaml, "  proxy-server-nameserver:\n", "  proxy-server-nameserver-policy:\n"));
+        Assert.Contains("vps.personal.example:", Slice(builtProv.Yaml, "  proxy-server-nameserver-policy:\n"));
+        var (ok2, out2) = await core.ValidateConfigYamlAsync(builtProv.Yaml);
+        Assert.True(ok2, $"fletch --check failed for proxy-providers:\n{out2}");
+
+        // 3. One-time schema v1 -> v2 re-hydration from persisted .raw + lightweight GetSubscriptionNameAndRaw
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "schema-rehydrate-sub", Name = "Legacy Schema Sub", Format = "clash",
+            Nodes = parsed.Nodes, ClashRules = parsed.ClashRules, ClashDns = new ProfileDnsConfig { Nameserver = ["223.5.5.5"] }, Raw = airportYaml
+        }, makeActiveIfNone: true);
+        var nameAndRaw = store.GetSubscriptionNameAndRaw("schema-rehydrate-sub");
+        Assert.NotNull(nameAndRaw);
+        Assert.Equal("Legacy Schema Sub", nameAndRaw!.Value.Name);
+        Assert.Equal(airportYaml, nameAndRaw.Value.Raw);
+        foreach (var jf in Directory.EnumerateFiles(Path.Combine(_tempDir, "profiles"), "schema-rehydrate-sub*.json"))
+            File.WriteAllText(jf, File.ReadAllText(jf).Replace("\"dnsSchemaVersion\":2", "\"dnsSchemaVersion\":0", StringComparison.Ordinal));
+        store.TrimMemoryCache();
+        Assert.True(store.GetSubscription("schema-rehydrate-sub")!.ClashDns!.ProxyServerNameserverPolicy.ContainsKey("+.special.vendor.sbs"));
+
+        // 4. Route Inspector / DNS Compare effective DNS resolution (including hosts alias -> private DNS)
+        foreach (var (host, expectedHost) in new[] { ("node1.vendor.sbs", "iqsjp.com:44443"), ("edge.special.vendor.sbs", "priv-policy.vendor.example:44443"),
+            ("play.emby.vendor.example", "iqsjp.com:44443"), ("portal.entry.example", "iqsjp.com:44443") })
+        {
+            var (dns, detour, priv) = CoreConfigBuilder.DescribeEffectiveDnsForHost(sub, settings, host, "DIRECT");
+            Assert.Contains(expectedHost, dns);
+            Assert.Equal("DIRECT", detour);
+            Assert.Contains(expectedHost, priv);
+        }
+
+        // 5. Raw editor line-ending normalization & cluster-safe UTF-16 visual-column helpers
+        Assert.Equal("a\nb\nc", SubscriptionService.NormalizeEditorLineEndings("a\r\nb\rc"));
+        Assert.Equal("a\nb\n", SubscriptionService.NormalizeEditorLineEndings("a\nb\n"));
+        Assert.Equal("", SubscriptionService.NormalizeEditorLineEndings(null));
+
+        const string emojiLine = "  - { name: 🇭🇰 香港⚡️Node👨‍💻🚀, server: a.test }";
+        var totalCols = SubscriptionService.MeasureVisualCols(emojiLine);
+        Assert.True(totalCols > 30 && totalCols == SubscriptionService.CharOffsetToVisualCol(emojiLine, emojiLine.Length));
+        for (var sc = 0; sc <= 40; sc++)
+        {
+            var sliced = SubscriptionService.SliceVisualCols(emojiLine, sc, 16, out var startChar, out var endChar);
+            Assert.Equal(sliced, SubscriptionService.SliceVisualCols(emojiLine, sc, 16));
+            Assert.Equal(endChar - startChar, sliced.Length);
+            for (var k = 0; k < sliced.Length; k++)
+            {
+                if (char.IsHighSurrogate(sliced[k])) Assert.True(k + 1 < sliced.Length && char.IsLowSurrogate(sliced[k + 1]), $"Split high surrogate at col={sc}");
+                else if (char.IsLowSurrogate(sliced[k])) Assert.True(k > 0 && char.IsHighSurrogate(sliced[k - 1]), $"Split low surrogate at col={sc}");
+            }
+        }
+        Assert.Equal(120, SubscriptionService.SliceVisualCols(new string('x', 40_000), 12_345, 120).Length);
+
+        const string cs = "🇭🇰A👨‍💻B";
+        Assert.Equal((4, 5, 10, 11), (SubscriptionService.NextClusterEnd(cs, 0), SubscriptionService.NextClusterEnd(cs, 4), SubscriptionService.NextClusterEnd(cs, 5), SubscriptionService.NextClusterEnd(cs, 10)));
+        Assert.Equal((10, 5, 4, 0), (SubscriptionService.PrevClusterStart(cs, 11), SubscriptionService.PrevClusterStart(cs, 10), SubscriptionService.PrevClusterStart(cs, 5), SubscriptionService.PrevClusterStart(cs, 4)));
+        Assert.Equal(5, SubscriptionService.VisualColToCharOffset(cs, SubscriptionService.CharOffsetToVisualCol(cs, 5)));
+    }
+
+    [Fact]
     public async Task BackgroundDeepSleep_PausesIdleSweepsAndUsesLightweightNodeSnapshotWithoutReloadingStore()
     {
         // 1. Sweep gating logic: foreground runs both; deep sleep only runs the actively selected dynamic group
@@ -1072,12 +1221,8 @@ public sealed class ParsersAndConverterTests : IDisposable
         using var ctrl = new DartController(liveDir);
         var mixedPort = GetFreeLoopbackPort();
         var apiPort = GetFreeLoopbackPort();
-        var deepSleepCoreType = ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeFletch) != null
-            ? AppConstants.CoreTypeFletch
-            : AppConstants.CoreTypeMihomo;
         ctrl.Store.UpdateSettings(s =>
         {
-            s.CoreType = deepSleepCoreType;
             s.MixedPort = mixedPort;
             s.ClashApiPort = apiPort;
             s.AutoSetSystemProxy = false;
@@ -1212,12 +1357,8 @@ public sealed class ParsersAndConverterTests : IDisposable
         // 4. Starting core while already in deep sleep trims AppStore's hydrated profile cache
         var mixedPort = GetFreeLoopbackPort();
         var apiPort = GetFreeLoopbackPort();
-        var coreType = ctrl.Core.ResolveBinaryPathForCore(AppConstants.CoreTypeFletch) != null
-            ? AppConstants.CoreTypeFletch
-            : AppConstants.CoreTypeMihomo;
         ctrl.Store.UpdateSettings(s =>
         {
-            s.CoreType = coreType;
             s.MixedPort = mixedPort;
             s.ClashApiPort = apiPort;
             s.AutoSetSystemProxy = false;
@@ -1249,7 +1390,15 @@ public sealed class ParsersAndConverterTests : IDisposable
             Port = 443,
             Uuid = "11111111-2222-3333-4444-555555555555",
             Tls = true,
-            Reality = new RealityOptions { PublicKey = "pub123", ShortId = "01ab" }
+            Servername = "us.example.com",
+            Reality = new RealityOptions { PublicKey = "cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM", ShortId = "01ab" }
+        };
+        var wireguard = new ProxyNode
+        {
+            Name = "🇩🇪 DE WG",
+            Type = "wireguard",
+            Server = "de.example.com",
+            Port = 51820
         };
 
         static List<string> ExtractFallbackMembers(string yaml)
@@ -1271,7 +1420,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             Id = "fb-sub",
             Name = "Fallback Test",
             Format = "clash",
-            Nodes = [hk, jp, sg, reality],
+            Nodes = [hk, jp, sg, reality, wireguard],
             FallbackNodes =
             [
                 new FallbackNodeEntry { Name = jp.Name, Fingerprint = Fingerprints.NodeFingerprint(jp) },
@@ -1281,7 +1430,7 @@ public sealed class ParsersAndConverterTests : IDisposable
 
         var builtCustom = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, BlockQuic = false },
+            Settings = new AppSettings { BlockQuic = false },
             HasGeoData = false
         });
         Assert.Equal([jp.Name, hk.Name], ExtractFallbackMembers(builtCustom.Yaml));
@@ -1293,20 +1442,30 @@ public sealed class ParsersAndConverterTests : IDisposable
         renamedProfile.Nodes = [hk, jpRenamed, sg];
         var builtRenamed = CoreConfigBuilder.Build(renamedProfile, new CoreConfigBuildOptions
         {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, BlockQuic = false },
+            Settings = new AppSettings { BlockQuic = false },
             HasGeoData = false
         });
         Assert.Equal([jpRenamed.Name, hk.Name], ExtractFallbackMembers(builtRenamed.Yaml));
 
-        // 3. When all custom nodes are unsupported on Fletch (e.g. only VLESS Reality), gracefully falls back to all supported nodes
-        var onlyIncompatFallback = profile.Clone(includeRaw: false);
-        onlyIncompatFallback.FallbackNodes = [new FallbackNodeEntry { Name = reality.Name, Fingerprint = Fingerprints.NodeFingerprint(reality) }];
-        var builtFallbackDefault = CoreConfigBuilder.Build(onlyIncompatFallback, new CoreConfigBuildOptions
+        // 3a. Valid VLESS Reality node is natively supported and preserved when selected as custom fallback
+        var realityFallback = profile.Clone(includeRaw: false);
+        realityFallback.FallbackNodes = [new FallbackNodeEntry { Name = reality.Name, Fingerprint = Fingerprints.NodeFingerprint(reality) }];
+        var builtRealityFallback = CoreConfigBuilder.Build(realityFallback, new CoreConfigBuildOptions
         {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, BlockQuic = false },
+            Settings = new AppSettings { BlockQuic = false },
             HasGeoData = false
         });
-        Assert.Equal([hk.Name, jp.Name, sg.Name], ExtractFallbackMembers(builtFallbackDefault.Yaml));
+        Assert.Equal([reality.Name], ExtractFallbackMembers(builtRealityFallback.Yaml));
+
+        // 3b. When all custom fallback nodes are unsupported on Fletch (e.g. WireGuard), gracefully falls back to all supported nodes
+        var onlyIncompatFallback = profile.Clone(includeRaw: false);
+        onlyIncompatFallback.FallbackNodes = [new FallbackNodeEntry { Name = wireguard.Name, Fingerprint = Fingerprints.NodeFingerprint(wireguard) }];
+        var builtFallbackDefault = CoreConfigBuilder.Build(onlyIncompatFallback, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { BlockQuic = false },
+            HasGeoData = false
+        });
+        Assert.Equal([hk.Name, jp.Name, sg.Name, reality.Name], ExtractFallbackMembers(builtFallbackDefault.Yaml));
 
         // 4. AppStore persistence, preservation across subscription refresh, DartController quick actions, and Backup round-trip
         var storeDir = Path.Combine(_tempDir, "fb-store");
@@ -1396,7 +1555,6 @@ public sealed class ParsersAndConverterTests : IDisposable
         {
             Settings = new AppSettings
             {
-                CoreType = AppConstants.CoreTypeFletch,
                 MixedPort = 27895,
                 ClashApiPort = 29095,
                 RuleGroupSelections = new Dictionary<string, string> { ["Streaming"] = "🇸🇬 SG 01" }
@@ -1421,6 +1579,187 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal(
             [AppConstants.AutoGroup, AppConstants.SmartGroup, AppConstants.FallbackGroup, "🇭🇰 HK 01", "🇯🇵 JP 01", "🇸🇬 SG 01", AppConstants.ProxyGroup, "DIRECT", "REJECT"],
             yamlMembers);
+    }
+
+    [Fact]
+    public async Task VlessRealityVisionUtlsXudp_ThreePathsClosedLoop_PassesRealFletchCheck()
+    {
+        const string validPbk = "cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM";
+
+        // Path 1: Clash YAML subscription with packet-encoding: packetaddr -> normalized to xudp
+        var clashYaml = $"""
+            proxies:
+              - name: YAML-Reality-PacketAddr
+                type: vless
+                server: yaml.example.com
+                port: 443
+                uuid: 11111111-2222-3333-4444-555555555555
+                network: tcp
+                tls: true
+                udp: true
+                flow: xtls-rprx-vision
+                servername: www.microsoft.com
+                client-fingerprint: safari
+                packet-encoding: packetaddr
+                reality-opts:
+                  public-key: {validPbk}
+                  short-id: 1122
+            """;
+        var yamlParsed = ClashYamlParser.Parse(clashYaml);
+        var yamlNode = Assert.Single(yamlParsed.Nodes);
+        Assert.Equal("vless", yamlNode.Type);
+        Assert.Equal("xtls-rprx-vision", yamlNode.Flow);
+        Assert.Equal("safari", yamlNode.ClientFingerprint);
+        Assert.Equal("xudp", yamlNode.PacketEncoding);
+        Assert.Equal(validPbk, yamlNode.Reality?.PublicKey);
+        Assert.Equal("1122", yamlNode.Reality?.ShortId);
+        Assert.NotNull(yamlNode.RawProxy);
+
+        // Path 2: vless:// share link with security=reality + pbk + sid + fp + flow + packetEncoding=xudp
+        var shareLink = $"vless://11111111-2222-3333-4444-555555555555@jp.example.com:443?security=reality&sni=www.microsoft.com&fp=firefox&pbk={validPbk}&sid=01ab&type=tcp&flow=xtls-rprx-vision&packetEncoding=xudp#ShareLink-Reality";
+        var linkNode = Assert.Single(ShareLinkParser.ParseSubscriptionLinks(shareLink));
+        Assert.Null(linkNode.RawProxy);
+        Assert.Equal("vless", linkNode.Type);
+        Assert.Equal("xtls-rprx-vision", linkNode.Flow);
+        Assert.Equal("firefox", linkNode.ClientFingerprint);
+        Assert.Equal("xudp", linkNode.PacketEncoding);
+        Assert.Equal(validPbk, linkNode.Reality?.PublicKey);
+        Assert.Equal("01ab", linkNode.Reality?.ShortId);
+
+        // Path 3: Typed manual/local CustomNodeRecord persisted & reloaded via AppStore
+        var storeDir = Path.Combine(_tempDir, "vless-closed-loop");
+        var store = new AppStore(storeDir);
+        store.SaveCustomNode(new CustomNodeRecord
+        {
+            Enabled = true,
+            Node = new ProxyNode
+            {
+                Name = "Local-Edge-XUDP",
+                Type = "vless",
+                Server = "local1.example.com",
+                Port = 443,
+                Uuid = "11111111-2222-3333-4444-555555555555",
+                Network = "tcp",
+                Tls = true,
+                Udp = true,
+                Servername = "www.microsoft.com",
+                Flow = "xtls-rprx-vision",
+                ClientFingerprint = "edge",
+                PacketEncoding = "xudp",
+                Reality = new RealityOptions { PublicKey = validPbk, ShortId = "abcd" }
+            }
+        });
+        store.SaveCustomNode(new CustomNodeRecord
+        {
+            Enabled = true,
+            Node = new ProxyNode
+            {
+                Name = "Local-AutoFp-None",
+                Type = "vless",
+                Server = "local2.example.com",
+                Port = 443,
+                Uuid = "11111111-2222-3333-4444-555555555555",
+                Network = "tcp",
+                Tls = true,
+                Udp = true,
+                Servername = "www.microsoft.com",
+                Flow = "xtls-rprx-vision",
+                ClientFingerprint = null,
+                PacketEncoding = "none",
+                Reality = new RealityOptions { PublicKey = validPbk, ShortId = "ef01" }
+            }
+        });
+
+        var reloadedStore = new AppStore(storeDir);
+        var localNodes = reloadedStore.ListCustomNodes().Select(c => c.Node).ToList();
+        Assert.Equal(2, localNodes.Count);
+        Assert.Equal("edge", localNodes[0].ClientFingerprint);
+        Assert.Equal("xudp", localNodes[0].PacketEncoding);
+        Assert.Null(localNodes[1].ClientFingerprint);
+        Assert.Equal("none", localNodes[1].PacketEncoding);
+
+        // Also cover remaining UI uTLS fingerprint options (chrome, ios, random, randomized)
+        var extraFpNodes = new[] { "chrome", "ios", "random", "randomized" }
+            .Select(fp => new ProxyNode
+            {
+                Name = $"Local-FP-{fp}",
+                Type = "vless",
+                Server = $"{fp}.example.com",
+                Port = 443,
+                Uuid = "11111111-2222-3333-4444-555555555555",
+                Network = "tcp",
+                Tls = true,
+                Udp = true,
+                Servername = "www.microsoft.com",
+                Flow = "xtls-rprx-vision",
+                ClientFingerprint = fp,
+                PacketEncoding = "xudp",
+                Reality = new RealityOptions { PublicKey = validPbk, ShortId = "aa" }
+            })
+            .ToList();
+
+        var allNodes = new List<ProxyNode> { yamlNode, linkNode };
+        allNodes.AddRange(localNodes);
+        allNodes.AddRange(extraFpNodes);
+
+        var profile = new HydratedSubscription
+        {
+            Id = "vless-3path",
+            Name = "VLESS 3-Path Closed Loop",
+            Format = "clash-yaml",
+            Nodes = allNodes
+        };
+
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { MixedPort = 27898, ClashApiPort = 29098, EnableTun = false, BlockQuic = false },
+            Selected = "ShareLink-Reality",
+            ClashApiSecret = "testsecret123456",
+            HasGeoData = false
+        });
+        Assert.Equal(allNodes.Count, built.GeneratedNodes);
+        Assert.Equal(0, built.DroppedNodes);
+
+        var yamlStream = new YamlDotNet.RepresentationModel.YamlStream();
+        yamlStream.Load(new StringReader(built.Yaml));
+        var rootMap = (YamlDotNet.RepresentationModel.YamlMappingNode)yamlStream.Documents[0].RootNode;
+        var proxiesSeq = (YamlDotNet.RepresentationModel.YamlSequenceNode)rootMap.Children[new YamlDotNet.RepresentationModel.YamlScalarNode("proxies")];
+
+        static string? ScalarOf(YamlDotNet.RepresentationModel.YamlMappingNode m, string key) =>
+            m.Children.TryGetValue(new YamlDotNet.RepresentationModel.YamlScalarNode(key), out var v) && v is YamlDotNet.RepresentationModel.YamlScalarNode s ? s.Value : null;
+
+        var byName = proxiesSeq.Children
+            .OfType<YamlDotNet.RepresentationModel.YamlMappingNode>()
+            .ToDictionary(m => ScalarOf(m, "name")!, StringComparer.Ordinal);
+
+        void AssertProxy(string name, string expectedFp, string expectedPe, string expectedSid)
+        {
+            Assert.True(byName.TryGetValue(name, out var p), $"Missing proxy '{name}' in built YAML");
+            Assert.Equal("vless", ScalarOf(p, "type"));
+            Assert.Equal("xtls-rprx-vision", ScalarOf(p, "flow"));
+            Assert.Equal(expectedFp, ScalarOf(p, "client-fingerprint"));
+            Assert.Equal(expectedPe, ScalarOf(p, "packet-encoding"));
+            Assert.True(p.Children.TryGetValue(new YamlDotNet.RepresentationModel.YamlScalarNode("reality-opts"), out var rNode));
+            var rMap = Assert.IsType<YamlDotNet.RepresentationModel.YamlMappingNode>(rNode);
+            Assert.Equal(validPbk, ScalarOf(rMap, "public-key"));
+            Assert.Equal(expectedSid, ScalarOf(rMap, "short-id"));
+        }
+
+        AssertProxy("YAML-Reality-PacketAddr", "safari", "xudp", "1122");
+        AssertProxy("ShareLink-Reality", "firefox", "xudp", "01ab");
+        AssertProxy("Local-Edge-XUDP", "edge", "xudp", "abcd");
+        AssertProxy("Local-AutoFp-None", "chrome", "none", "ef01");
+        AssertProxy("Local-FP-chrome", "chrome", "xudp", "aa");
+        AssertProxy("Local-FP-ios", "ios", "xudp", "aa");
+        AssertProxy("Local-FP-random", "random", "xudp", "aa");
+        AssertProxy("Local-FP-randomized", "randomized", "xudp", "aa");
+
+        using var core = new CoreManager(reloadedStore);
+        var binPath = core.ResolveBinaryPath();
+        Assert.NotNull(binPath);
+        Assert.True(File.Exists(binPath));
+        var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
+        Assert.True(ok, $"Real fletch.exe --check failed: {output}");
     }
 
     private static int GetFreeLoopbackPort()

@@ -1,7 +1,7 @@
 param(
     [string]$ReleaseDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "release"),
-    [string]$Version = "2.3.4",
-    [switch]$IncludeMihomo
+    [string]$Version = "3.0.0",
+    [switch]$NoBundleCore
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,16 +12,15 @@ if (-not (Test-Path $ReleaseDir)) {
 
 $sbomComponents = @()
 $manifestPath = Join-Path $RepoRoot "bin\manifest.json"
-if (Test-Path $manifestPath) {
+if ((-not $NoBundleCore) -and (Test-Path $manifestPath)) {
     $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
     foreach ($comp in $manifest.components) {
-        if (-not $IncludeMihomo) {
-            $isMihomoComp = ($comp.name -eq "mihomo") -or
-                            ($comp.name -like "meta-rules-dat*") -or
-                            ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
-            if ($isMihomoComp) {
-                continue
-            }
+        if (-not $comp) { continue }
+        $isMihomoComp = ($comp.name -eq "mihomo") -or
+                        ($comp.name -like "meta-rules-dat*") -or
+                        ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
+        if ($isMihomoComp) {
+            continue
         }
         $entry = @{
             type = $comp.type

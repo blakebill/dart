@@ -18,16 +18,17 @@ This document defines the visual, interaction, accessibility, and lifecycle conv
 
 ## 2. Workspace Pages & Dialogs
 
-- **Lazy Page Hosting**: `MainWindow` hosts **8** top-level `IShellPage` views inside a scrollable `<Frame CacheSize="3" MaxWidth="1280">`:
+- **Lazy Code-Only Page Hosting**: `MainWindow` hosts **9** top-level `[Bindable]` code-only `IShellPage` views (inheriting `ShellPageBase` / `LivePollingPageBase`, zero `.xaml` stubs) inside a scrollable `<Frame CacheSize="3" MaxWidth="1280">`:
   1. `dashboard` (`DashboardView`) — Core status, quick mode/proxy/TUN toggles, live throughput chart, active node & summary cards
-  2. `nodes` (`NodesView`) — Node list, search/filter, region/group switching, delay tests, Smart overrides
+  2. `nodes` (`NodesView`) — Node list & `groups` policy-group sub-tab, search/filter, region/group switching, delay tests, Smart overrides
   3. `subs` (`ProfilesView`) — Subscription & local profile management, import, refresh, raw editor, history rollback
   4. `rules` (`RulesView`) — Policy groups overview, local rules & remote rule-sets
-  5. `conns` (`ConnectionsView`) — Live active connections inspector with search, sort, and close actions
-  6. `logs` (`LogsView`) — Coalesced (150 ms) real-time Mihomo & GUI log viewer with level filtering
-  7. `tools` (`ToolsView`) — Diagnostic & maintenance entry cards
-  8. `settings` (`SettingsView`) — Core, proxy, TUN, DNS, Smart mode/regions, startup, language, and theme settings
-- **Modal Dialogs (`AppDialogs`)**: 13 feature `ContentDialog`s (Local Rule, Remote Rule, Raw Profile Editor, Core Manager, Smart Regions, GeoData, UWP Loopback, Route Inspector, Network Diagnostics, Config Checker, Port Inspector, Backup & Restore, DNS Comparator) plus a TUN elevation confirmation dialog. `ContentDialogMaxWidth` is set to `720` in `App.xaml` so editors and inspectors breathe without clipping.
+  5. `conns` (`ConnectionsView`) — Live active & closed connections inspector with search, sort, and close actions
+  6. `dns` (`DnsView`) — Live DNS record inspector, query filtering, and DNS / Fake-IP cache flush actions
+  7. `logs` (`LogsView`) — Coalesced (150 ms) real-time Fletch & GUI log viewer with level filtering
+  8. `tools` (`ToolsView`) — Diagnostic & maintenance entry cards
+  9. `settings` (`SettingsView`) — Core, proxy, TUN, DNS, Smart mode/regions, startup, language, and theme settings
+- **Modal Dialogs & Raw Profile Editor (`AppDialogs.cs`, `RawProfileEditorWindow.cs`)**: All modal `ContentDialog` flows (Local Rule, Remote Rule, Custom Node, Core Manager, Smart Regions, Fallback Nodes, GeoData, UWP Loopback, Route Inspector, Network Diagnostics, Config Checker, Port Inspector, Backup & Restore, DNS Comparator, Release Notes, TUN elevation confirmation) are unified in `AppDialogs.cs` (`ContentDialogMaxWidth = 720`). Raw profile editing uses the standalone Fluent Mica WinUI 3 `RawProfileEditorWindow` with 2D viewport virtualization (`HChunkStride = 160`, lazy row `_slots`, `UndoPatch` line-range undo/redo, full-text search).
 - **Inline Feedback**: Non-modal `<InfoBar x:Name="GlobalToast">` sits above the page `Frame`. `ShowToast` closes and re-opens `IsOpen` so screen readers reliably announce consecutive messages.
 - **Keyboard Shortcuts**:
   - `Ctrl+1` .. `Ctrl+7`: Switch main workspace tabs
@@ -43,7 +44,7 @@ This document defines the visual, interaction, accessibility, and lifecycle conv
 - **20-Second Deep Sleep**:
   - Closing the main window hides it to the tray (`HideToTray()`), stops foreground timers/polling, dismisses active dialogs, and schedules a 20-second one-shot timer.
   - After 20 seconds hidden, `EnterDeepSleep()` releases cached page visual trees (`ContentFrame.CacheSize = 0`, `BackStack.Clear()`, `Content = null`) **without closing the `Window`** (closing the last WinUI 3 `Window` terminates `Application.Start()` and risks `Microsoft.UI.Xaml.dll` teardown crashes).
-  - Simultaneously trims `AppStore`, `UwpLoopbackService`, and idle `ConnectionSnapshotService` caches, then runs LOH-compacting GC and `SetProcessWorkingSetSize(-1, -1)` while `DartController` keeps Mihomo, system proxy, and Smart selection active.
+  - Simultaneously trims `AppStore`, `UwpLoopbackService`, and idle `ConnectionSnapshotService` caches, then runs LOH-compacting GC and `SetProcessWorkingSetSize(-1, -1)` while `DartController` keeps Fletch, system proxy, and Smart selection active.
 - **Power Awareness (`PowerManager`)**:
   - `App` subscribes to Windows App SDK `PowerManager` display, Energy Saver, and battery events.
   - When `IsDisplayOff` is true, foreground chart, traffic, state, and log UI updates are skipped entirely.
@@ -56,7 +57,7 @@ This document defines the visual, interaction, accessibility, and lifecycle conv
   - `UiKit` maintains live theme-synced `SolidColorBrush` instances (`LiveLayerSurface`, `LiveCardSurface`, `LiveSubCardSurface`, borders, dividers, primary/subtle text, accent selection) synchronized via `UiKit.SyncThemePalette(isDark)`.
   - Supports **Light**, **Dark**, **System**, and **Windows Contrast Themes** (Aquatic, Desert, Dusk, Night sky via `AccessibilitySettings.HighContrast` + `UISettings.GetColorValue`).
   - Semantic status foregrounds (`AccessibleSuccessColor`, `AccessibleWarningColor`, `AccessibleDangerColor`, `AccessibleAccentColor`) target WCAG 2.0 G18 (`>= 4.5:1`) contrast.
-  - Standard geometry follows a compact 4-epx spacing grid (`8px` card corner radius via `MakePanel` / `MakeLayerContainer` / `MakeSettingsCard` / `MakeSettingsExpander`, `6px` sub-panels via `MakeSubPanel`).
+  - Standard geometry follows a compact 4-epx spacing grid (`8px` card corner radius via `MakePanel(..., layer: true)` / `MakeSettingsCard` / `SettingsExpanderCard : Grid`, `6px` sub-panels via `MakeSubPanel`), with shared `UiKit` layout builders (`Cols`, `HStack`, `VStack`, `CreateReflowHeaderBar`, `CreateKpiStrip`, `CreatePooledRepeater`) and `BadgeSlot : Grid` state caching.
 - **Motion & Accessibility**:
   - `UiKit.AreAnimationsEnabled()` honors Windows animation preferences (`SuppressNavigationTransitionInfo` when disabled).
   - Pages, landmarks, section headings (`HeadingLevel`), icons (`AccessibilityView.Raw`), and labeled controls (`AutomationProperties.LabeledBy` / `Name` / `HelpText`) are wired explicitly.

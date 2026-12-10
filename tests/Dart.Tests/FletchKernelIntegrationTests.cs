@@ -15,69 +15,99 @@ using Xunit;
 
 namespace Dart.Tests;
 
-public sealed class DualKernelIntegrationTests : IDisposable
+public sealed class FletchKernelIntegrationTests : IDisposable
 {
+    private const string ValidRealityPublicKey = "cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM";
+
     private readonly string _tempDir;
 
-    public DualKernelIntegrationTests()
+    public FletchKernelIntegrationTests()
     {
-        _tempDir = Path.Combine(AppContext.BaseDirectory, "test-dualkernel-" + Guid.NewGuid().ToString("N")[..10]);
+        _tempDir = Path.Combine(AppContext.BaseDirectory, "test-fletchkernel-" + Guid.NewGuid().ToString("N")[..10]);
         Directory.CreateDirectory(_tempDir);
     }
 
     [Fact]
-    public void AppSettings_AppStore_And_BackupService_PreserveMihomoAndFletch_NormalizeRetiredCores()
+    public void AppSettings_AppStore_And_BackupService_NormalizeLegacySettingsAndRoundTrip()
     {
-        var fletchSettings = new AppSettings { CoreType = AppConstants.CoreTypeFletch };
-        Assert.Equal(AppConstants.CoreTypeFletch, fletchSettings.Clone().CoreType);
-
-        var mihomoSettings = new AppSettings { CoreType = AppConstants.CoreTypeMihomo };
-        Assert.Equal(AppConstants.CoreTypeMihomo, mihomoSettings.Clone().CoreType);
-
         var defaultSettings = new AppSettings();
-        Assert.Equal(AppConstants.CoreTypeFletch, defaultSettings.CoreType);
+        Assert.Equal(AppConstants.DefaultTunStack, defaultSettings.TunStack);
+        Assert.Equal("smoltcp", defaultSettings.TunStack);
 
-        var retired = new AppSettings { CoreType = "sing-box" };
-        Assert.True(AppStore.RepairSettings(retired));
-        Assert.Equal(AppConstants.CoreTypeFletch, retired.CoreType);
+        var customSettings = new AppSettings { MixedPort = 17890, TunStack = "system" };
+        var cloned = customSettings.Clone();
+        Assert.Equal(17890, cloned.MixedPort);
+        Assert.Equal("system", cloned.TunStack);
 
-        var validFletch = new AppSettings { CoreType = AppConstants.CoreTypeFletch };
-        Assert.False(AppStore.RepairSettings(validFletch));
-        Assert.Equal(AppConstants.CoreTypeFletch, validFletch.CoreType);
+        var legacyGvisor = new AppSettings { TunStack = "gvisor" };
+        Assert.True(AppStore.RepairSettings(legacyGvisor));
+        Assert.Equal("smoltcp", legacyGvisor.TunStack);
+
+        var validDefault = new AppSettings();
+        Assert.False(AppStore.RepairSettings(validDefault));
+        Assert.Equal("smoltcp", validDefault.TunStack);
+
+        // Legacy config.json containing retired coreType/coreSource & gvisor stack loads cleanly
+        var legacyDir = Path.Combine(_tempDir, "legacy-config");
+        Directory.CreateDirectory(legacyDir);
+        File.WriteAllText(Path.Combine(legacyDir, "config.json"), """
+            {
+              "schemaVersion": 4,
+              "settings": {
+                "coreType": "mihomo",
+                "coreSource": "custom",
+                "tunStack": "gvisor",
+                "mixedPort": 17891
+              }
+            }
+            """);
+        var legacyStore = new AppStore(legacyDir);
+        Assert.Equal("smoltcp", legacyStore.GetSettings().TunStack);
+        Assert.Equal(17891, legacyStore.GetSettings().MixedPort);
 
         var store = new AppStore(_tempDir);
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
-        Assert.Equal(AppConstants.CoreTypeFletch, store.GetSettings().CoreType);
+        store.UpdateSettings(s =>
+        {
+            s.MixedPort = 17895;
+            s.TunStack = "system";
+        });
+        Assert.Equal(17895, store.GetSettings().MixedPort);
+        Assert.Equal("system", store.GetSettings().TunStack);
 
         var history = new ProfileHistoryStore(_tempDir);
         var backups = new BackupService(store, history);
-        var backupPath = Path.Combine(_tempDir, "dual-core-backup.json");
+        var backupPath = Path.Combine(_tempDir, "fletch-backup.json");
         backups.ExportBackup(backupPath);
 
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeMihomo);
-        var summary = backups.SelectBackupFile(backupPath);
-        Assert.Equal(AppConstants.CoreTypeFletch, summary.CoreType);
+        store.UpdateSettings(s =>
+        {
+            s.MixedPort = 27895;
+            s.TunStack = "smoltcp";
+        });
+        Assert.Equal(27895, store.GetSettings().MixedPort);
 
+        var summary = backups.SelectBackupFile(backupPath);
         backups.RestoreSelectedBackup(summary.Token);
-        Assert.Equal(AppConstants.CoreTypeFletch, store.GetSettings().CoreType);
+        Assert.Equal(17895, store.GetSettings().MixedPort);
+        Assert.Equal("system", store.GetSettings().TunStack);
     }
 
     [Fact]
-    public void ElevatedTunHelper_PermitsMihomoAndFletch_RejectsArbitraryBinaries()
+    public void ElevatedTunHelper_PermitsFletchOnly_RejectsMihomoAndArbitraryBinaries()
     {
         var rtDir = Path.Combine(_tempDir, "rt");
-        var mihomoDir = Path.Combine(rtDir, "mihomo");
+        var coreDir = Path.Combine(rtDir, "core");
         var fletchDir = Path.Combine(rtDir, "fletch");
         var pinnedDir = Path.Combine(_tempDir, "protected");
-        Directory.CreateDirectory(mihomoDir);
+        Directory.CreateDirectory(coreDir);
         Directory.CreateDirectory(fletchDir);
         Directory.CreateDirectory(pinnedDir);
 
-        var cfg = Path.Combine(mihomoDir, "config.yaml");
-        var mihomoBin = Path.Combine(mihomoDir, AppConstants.MihomoBinaryName);
+        var cfg = Path.Combine(coreDir, "config.yaml");
+        var mihomoBin = Path.Combine(coreDir, "mihomo.exe");
         var fletchBin = Path.Combine(fletchDir, AppConstants.FletchBinaryName);
         var evilBin = Path.Combine(fletchDir, "evil.exe");
-        var pinnedMihomo = Path.Combine(pinnedDir, AppConstants.MihomoBinaryName);
+        var pinnedMihomo = Path.Combine(pinnedDir, "mihomo.exe");
         var pinnedFletch = Path.Combine(pinnedDir, AppConstants.FletchBinaryName);
         var pinnedCmd = Path.Combine(pinnedDir, "cmd.exe");
 
@@ -89,51 +119,53 @@ public sealed class DualKernelIntegrationTests : IDisposable
         File.WriteAllText(pinnedFletch, "pinned-fletch");
         File.WriteAllText(pinnedCmd, "pinned-cmd");
 
-        // Standalone mode: both mihomo.exe and fletch.exe are allowed; evil.exe is rejected
-        Assert.True(ElevatedTunHelperServer.ValidateStartRequest(new TunHelperStartRequest
-        {
-            CoreType = AppConstants.CoreTypeMihomo,
-            BinPath = mihomoBin,
-            ConfigYamlPath = cfg,
-            CoreDataDirectory = mihomoDir,
-            RuntimeDirectory = rtDir,
-            EnableTun = true
-        }, out _));
+        Assert.True(ElevatedTunHelperServer.IsPermittedCoreBinaryName(AppConstants.FletchBinaryName));
+        Assert.False(ElevatedTunHelperServer.IsPermittedCoreBinaryName("mihomo.exe"));
+        Assert.False(ElevatedTunHelperServer.IsPermittedCoreBinaryName("evil.exe"));
+        Assert.False(ElevatedTunHelperServer.IsPermittedCoreBinaryName("cmd.exe"));
 
+        // Standalone mode: only fletch.exe is allowed; mihomo.exe and evil.exe are rejected
         Assert.True(ElevatedTunHelperServer.ValidateStartRequest(new TunHelperStartRequest
         {
-            CoreType = AppConstants.CoreTypeFletch,
             BinPath = fletchBin,
             ConfigYamlPath = cfg,
-            CoreDataDirectory = mihomoDir,
+            CoreDataDirectory = coreDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, out _));
 
         Assert.False(ElevatedTunHelperServer.ValidateStartRequest(new TunHelperStartRequest
         {
-            CoreType = AppConstants.CoreTypeFletch,
-            BinPath = evilBin,
+            BinPath = mihomoBin,
             ConfigYamlPath = cfg,
-            CoreDataDirectory = mihomoDir,
+            CoreDataDirectory = coreDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, out _));
 
-        // Pinned LocalSystem service mode: client BinPath is ignored; CoreType selects pinned mihomo.exe or fletch.exe
-        var fletchReq = new TunHelperStartRequest
+        Assert.False(ElevatedTunHelperServer.ValidateStartRequest(new TunHelperStartRequest
         {
-            CoreType = AppConstants.CoreTypeFletch,
             BinPath = evilBin,
             ConfigYamlPath = cfg,
-            CoreDataDirectory = mihomoDir,
+            CoreDataDirectory = coreDir,
+            RuntimeDirectory = rtDir,
+            EnableTun = true
+        }, out _));
+
+        // Pinned LocalSystem service mode: client BinPath is ignored; only pinned fletch.exe is permitted
+        var fletchReq = new TunHelperStartRequest
+        {
+            BinPath = evilBin,
+            ConfigYamlPath = cfg,
+            CoreDataDirectory = coreDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         };
-        Assert.True(ElevatedTunHelperServer.ValidateStartRequest(fletchReq, pinnedMihomo, out _));
-        Assert.Equal(Path.GetFullPath(pinnedFletch), ElevatedTunHelperServer.ResolveEffectiveCoreBinaryPath(fletchReq, pinnedMihomo));
+        Assert.True(ElevatedTunHelperServer.ValidateStartRequest(fletchReq, pinnedFletch, out _));
+        Assert.Equal(Path.GetFullPath(pinnedFletch), ElevatedTunHelperServer.ResolveEffectiveCoreBinaryPath(fletchReq, pinnedFletch));
 
-        // Bad pinned path (cmd.exe) must still be rejected regardless of CoreType
+        // Pinned mihomo.exe and cmd.exe must be rejected
+        Assert.False(ElevatedTunHelperServer.ValidateStartRequest(fletchReq, pinnedMihomo, out _));
         Assert.False(ElevatedTunHelperServer.ValidateStartRequest(fletchReq, pinnedCmd, out _));
     }
 
@@ -145,25 +177,18 @@ public sealed class DualKernelIntegrationTests : IDisposable
             $"Built fletch.exe not found; expected in bin/fletch/fletch.exe");
 
         var store = new AppStore(_tempDir);
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
-
         using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin"));
         Directory.CreateDirectory(core.FletchDirectory);
         var stagedBin = Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName);
         File.Copy(fletchSrc!, stagedBin, overwrite: true);
 
-        Assert.Equal(AppConstants.CoreTypeFletch, core.ActiveCoreType);
         Assert.Equal(stagedBin, core.ResolveBinaryPath(bypassCache: true));
 
-        // 1. Independent Fletch version (clean semver, no fake -dart.4 suffix) & native Smart capability probe
+        // 1. Independent Fletch version (clean semver, no fake -dart.4 suffix)
         var ver = await core.GetCoreVersionAsync();
         Assert.NotNull(ver);
         Assert.Matches(@"^\d+\.\d+\.\d+$", ver!);
         Assert.DoesNotContain("-dart", ver!, StringComparison.OrdinalIgnoreCase);
-
-        var (kSmart, kSmartMode) = await core.ProbeKernelSmartCapabilityAsync();
-        Assert.True(kSmart);
-        Assert.True(kSmartMode);
 
         // 2. Spin up local HTTP target (/generate_204 + /echo), local working SOCKS5 proxy, and a closed dead port
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -184,7 +209,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
         var testUrl = $"http://127.0.0.1:{httpTargetPort}/generate_204";
         var settings = store.UpdateSettings(s =>
         {
-            s.CoreType = AppConstants.CoreTypeFletch;
             s.MixedPort = mixedPort;
             s.ClashApiPort = apiPort;
             s.EnableTun = false;
@@ -210,8 +234,8 @@ public sealed class DualKernelIntegrationTests : IDisposable
             Settings = settings,
             Selected = AppConstants.SmartGroup,
             ClashApiSecret = core.ClashApiSecret,
-            KernelSmart = kSmart,
-            KernelSmartMode = kSmartMode,
+            KernelSmart = true,
+            KernelSmartMode = true,
             HasGeoData = false
         });
 
@@ -228,7 +252,7 @@ public sealed class DualKernelIntegrationTests : IDisposable
         {
             Assert.True(core.IsRunning);
 
-            // Verify structured NDJSON logs were parsed into clean [component] message lines (no Mihomo time="..." clutter!)
+            // Verify structured NDJSON logs were parsed into clean [component] message lines
             var logs = core.GetRecentLogs();
             Assert.Contains(logs, l => l.Line.StartsWith("[inbound]", StringComparison.Ordinal) || l.Line.StartsWith("[api]", StringComparison.Ordinal));
             Assert.DoesNotContain(logs, l => l.Line.Contains("time=\"", StringComparison.Ordinal));
@@ -320,7 +344,7 @@ public sealed class DualKernelIntegrationTests : IDisposable
                 l.Line.Contains("resumed-info.example", StringComparison.OrdinalIgnoreCase));
 
             // 6. Verify native /fletch/dial-feedback endpoint
-            var feedback = await api.GetDialFeedbackAsync(0, cts.Token, useFletchEndpoint: true);
+            var feedback = await api.GetDialFeedbackAsync(0, cts.Token);
             Assert.NotNull(feedback);
             Assert.NotNull(feedback!.Events);
             Assert.Contains(feedback.Events!, e =>
@@ -374,20 +398,30 @@ public sealed class DualKernelIntegrationTests : IDisposable
     }
 
     [Fact]
-    public void LogLevelNormalization_And_ConfigMapping_SupportsSilentAndDualCores()
+    public void LogLevelNormalization_And_ConfigMapping_SupportsAllSixFletchLevels()
     {
         Assert.Equal("silent", AppConstants.NormalizeLogLevel("silent"));
         Assert.Equal("silent", AppConstants.NormalizeLogLevel("off"));
+        Assert.Equal("error", AppConstants.NormalizeLogLevel("error"));
+        Assert.Equal("error", AppConstants.NormalizeLogLevel("fatal"));
         Assert.Equal("warn", AppConstants.NormalizeLogLevel("warning"));
         Assert.Equal("warn", AppConstants.NormalizeLogLevel("WARN"));
         Assert.Equal("info", AppConstants.NormalizeLogLevel("unknown-value"));
+        Assert.Equal("debug", AppConstants.NormalizeLogLevel("debug"));
+        Assert.Equal("trace", AppConstants.NormalizeLogLevel("trace"));
 
-        Assert.Equal("warning", AppConstants.ToKernelLogLevel("warn", AppConstants.CoreTypeFletch));
-        Assert.Equal("warning", AppConstants.ToKernelLogLevel("warn", AppConstants.CoreTypeMihomo));
-        Assert.Equal("trace", AppConstants.ToKernelLogLevel("trace", AppConstants.CoreTypeFletch));
-        Assert.Equal("debug", AppConstants.ToKernelLogLevel("trace", AppConstants.CoreTypeMihomo));
-        Assert.Equal("silent", AppConstants.ToKernelLogLevel("silent", AppConstants.CoreTypeFletch));
-        Assert.Equal("silent", AppConstants.ToKernelLogLevel("silent", AppConstants.CoreTypeMihomo));
+        var expectedMappings = new (string Setting, string Kernel)[]
+        {
+            ("silent", "silent"),
+            ("error", "error"),
+            ("warn", "warning"),
+            ("info", "info"),
+            ("debug", "debug"),
+            ("trace", "trace")
+        };
+
+        foreach (var (settingLevel, kernelLevel) in expectedMappings)
+            Assert.Equal(kernelLevel, AppConstants.ToKernelLogLevel(settingLevel));
 
         var store = new AppStore(_tempDir);
         var saved = store.UpdateSettings(s => s.LogLevel = "silent");
@@ -401,41 +435,32 @@ public sealed class DualKernelIntegrationTests : IDisposable
             Nodes = [new ProxyNode { Name = "Node-A", Type = "socks", Server = "127.0.0.1", Port = 1080 }]
         };
 
-        var mihomoWarnYaml = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        foreach (var (settingLevel, kernelLevel) in expectedMappings)
         {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeMihomo, LogLevel = "warn", BlockQuic = false },
-            HasGeoData = false
-        }).Yaml;
-        Assert.Contains("log-level: warning", mihomoWarnYaml);
-
-        var mihomoTraceYaml = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
-        {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeMihomo, LogLevel = "trace", BlockQuic = false },
-            HasGeoData = false
-        }).Yaml;
-        Assert.Contains("log-level: debug", mihomoTraceYaml);
-
-        var fletchSilentYaml = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
-        {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, LogLevel = "silent", BlockQuic = false },
-            HasGeoData = false
-        }).Yaml;
-        Assert.Contains("log-level: silent", fletchSilentYaml);
+            var yaml = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+            {
+                Settings = new AppSettings { LogLevel = settingLevel, BlockQuic = false },
+                HasGeoData = false
+            }).Yaml;
+            Assert.Contains($"log-level: {kernelLevel}", yaml);
+        }
     }
 
     [Fact]
-    public async Task FletchProtocolFilter_DropsUnsupportedProtocolsAndVlessFeatures_KeepsTier1AndMihomoIntact()
+    public async Task FletchProtocolFilter_AllowsVlessRealityAndVision_DropsUnsupportedProtocols()
     {
         var rawRealityProxy = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
-            """{"name":"VLESS-Raw-Reality","type":"vless","server":"1.1.1.1","port":443,"uuid":"11111111-1111-1111-1111-111111111111","tls":true,"reality-opts":{"public-key":"pub123","short-id":"abcd"}}""")!;
+            $$$"""{"name":"VLESS-Raw-Reality","type":"vless","server":"1.1.1.1","port":443,"uuid":"11111111-1111-1111-1111-111111111111","tls":true,"servername":"www.microsoft.com","reality-opts":{"public-key":"{{{ValidRealityPublicKey}}}","short-id":"abcd"}}""")!;
         var rawVisionProxy = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
-            """{"name":"VLESS-Raw-Vision","type":"vless","server":"1.1.1.2","port":443,"uuid":"11111111-1111-1111-1111-111111111111","tls":true,"flow":"xtls-rprx-vision"}""")!;
+            """{"name":"VLESS-Raw-Vision","type":"vless","server":"1.1.1.2","port":443,"uuid":"11111111-1111-1111-1111-111111111111","tls":true,"servername":"www.microsoft.com","flow":"xtls-rprx-vision"}""")!;
         var rawWgProxy = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
             """{"name":"WG-Node","type":"wireguard","server":"2.2.2.2","port":51820,"ip":"10.0.0.2","private-key":"priv","public-key":"pub"}""")!;
         var rawSnellProxy = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
             """{"name":"Snell-Node","type":"snell","server":"2.2.2.3","port":443,"psk":"secret","version":4}""")!;
         var rawSsrProxy = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
             """{"name":"SSR-Node","type":"ssr","server":"2.2.2.4","port":443,"cipher":"aes-256-cfb","password":"pw","obfs":"plain","protocol":"origin"}""")!;
+        var rawHy1Proxy = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
+            """{"name":"Hy1-Node","type":"hysteria","server":"2.2.2.7","port":443,"auth-str":"plain","up":"50","down":"200"}""")!;
         var rawMieruProxy = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
             """{"name":"Mieru-Node","type":"mieru","server":"2.2.2.5","port":443,"username":"u","password":"p"}""")!;
         var rawSshProxy = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
@@ -447,7 +472,7 @@ public sealed class DualKernelIntegrationTests : IDisposable
             Name = "Mixed Protocol Profile",
             Nodes =
             [
-                // Supported Tier-1 protocols
+                // Supported protocols including native VLESS Reality & XTLS Vision
                 new ProxyNode { Name = "SS-GCM", Type = "ss", Server = "10.0.0.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pass" },
                 new ProxyNode { Name = "SS-2022", Type = "ss", Server = "10.0.0.2", Port = 8388, Cipher = "2022-blake3-aes-128-gcm", Password = "AAAAAAAAAAAAAAAAAAAAAA==" },
                 new ProxyNode { Name = "Trojan-TLS", Type = "trojan", Server = "10.0.0.3", Port = 443, Password = "pw", Servername = "example.com" },
@@ -457,8 +482,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
                 new ProxyNode { Name = "Hy2-Node", Type = "hysteria2", Server = "10.0.0.7", Port = 443, Password = "pw", Servername = "example.com" },
                 new ProxyNode { Name = "TUIC-Node", Type = "tuic", Server = "10.0.0.8", Port = 443, Uuid = "33333333-3333-3333-3333-333333333333", Password = "pw", Servername = "example.com" },
                 new ProxyNode { Name = "SOCKS5-Node", Type = "socks", Server = "10.0.0.9", Port = 1080 },
-
-                // Unsupported on Fletch (must be dropped and counted)
                 new ProxyNode
                 {
                     Name = "VLESS-Typed-Reality",
@@ -467,7 +490,8 @@ public sealed class DualKernelIntegrationTests : IDisposable
                     Port = 443,
                     Uuid = "11111111-1111-1111-1111-111111111111",
                     Tls = true,
-                    Reality = new RealityOptions { PublicKey = "pubkey", ShortId = "1234" }
+                    Servername = "www.microsoft.com",
+                    Reality = new RealityOptions { PublicKey = ValidRealityPublicKey, ShortId = "0123" }
                 },
                 new ProxyNode { Name = "VLESS-Raw-Reality", Type = "vless", Server = "1.1.1.1", Port = 443, RawProxy = rawRealityProxy },
                 new ProxyNode
@@ -478,235 +502,159 @@ public sealed class DualKernelIntegrationTests : IDisposable
                     Port = 443,
                     Uuid = "11111111-1111-1111-1111-111111111111",
                     Tls = true,
+                    Servername = "www.microsoft.com",
                     Flow = "xtls-rprx-vision"
                 },
                 new ProxyNode { Name = "VLESS-Raw-Vision", Type = "vless", Server = "1.1.1.2", Port = 443, RawProxy = rawVisionProxy },
+
+                // Unsupported on Fletch (must be dropped and counted)
                 new ProxyNode { Name = "WG-Node", Type = "wireguard", Server = "2.2.2.2", Port = 51820, RawProxy = rawWgProxy },
                 new ProxyNode { Name = "Snell-Node", Type = "snell", Server = "2.2.2.3", Port = 443, RawProxy = rawSnellProxy },
                 new ProxyNode { Name = "SSR-Node", Type = "ssr", Server = "2.2.2.4", Port = 443, RawProxy = rawSsrProxy },
+                new ProxyNode { Name = "Hy1-Node", Type = "hysteria", Server = "2.2.2.7", Port = 443, RawProxy = rawHy1Proxy },
                 new ProxyNode { Name = "Mieru-Node", Type = "mieru", Server = "2.2.2.5", Port = 443, RawProxy = rawMieruProxy },
                 new ProxyNode { Name = "SSH-Node", Type = "ssh", Server = "2.2.2.6", Port = 22, RawProxy = rawSshProxy },
-                new ProxyNode { Name = "SS-Legacy-RC4", Type = "ss", Server = "10.0.1.9", Port = 8388, Cipher = "rc4-md5", Password = "pw" }
+                new ProxyNode { Name = "SS-Legacy-RC4", Type = "ss", Server = "10.0.1.9", Port = 8388, Cipher = "rc4-md5", Password = "pw" },
+                new ProxyNode
+                {
+                    Name = "VLESS-Legacy-Flow",
+                    Type = "vless",
+                    Server = "10.0.1.10",
+                    Port = 443,
+                    Uuid = "11111111-1111-1111-1111-111111111111",
+                    Tls = true,
+                    Servername = "www.microsoft.com",
+                    Flow = "xtls-rprx-direct"
+                },
+                new ProxyNode
+                {
+                    Name = "VLESS-Bad-Reality",
+                    Type = "vless",
+                    Server = "10.0.1.11",
+                    Port = 443,
+                    Uuid = "11111111-1111-1111-1111-111111111111",
+                    Tls = true,
+                    Servername = "www.microsoft.com",
+                    Reality = new RealityOptions { PublicKey = "not-32-bytes", ShortId = "0123" }
+                }
             ]
         };
 
-        // 1. Under Fletch: only the 9 Tier-1 nodes survive; 10 incompatible nodes are dropped
+        // 1. All 13 supported nodes (including VLESS Reality & Vision) survive; 9 unsupported nodes are dropped
         var fletchBuilt = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, BlockQuic = false },
+            Settings = new AppSettings { BlockQuic = false },
             HasGeoData = false,
             KernelSmart = true,
             KernelSmartMode = true
         });
 
-        Assert.Equal(9, fletchBuilt.GeneratedNodes);
-        Assert.Equal(10, fletchBuilt.DroppedNodes);
-        Assert.Equal(10, fletchBuilt.IncompatibleNodes);
-        Assert.Contains("vless-reality", fletchBuilt.IncompatibleReasons);
-        Assert.Contains("vless-vision", fletchBuilt.IncompatibleReasons);
+        Assert.Equal(13, fletchBuilt.GeneratedNodes);
+        Assert.Equal(9, fletchBuilt.DroppedNodes);
+        Assert.Equal(9, fletchBuilt.IncompatibleNodes);
         Assert.Contains("protocol:wireguard", fletchBuilt.IncompatibleReasons);
         Assert.Contains("protocol:snell", fletchBuilt.IncompatibleReasons);
         Assert.Contains("protocol:ssr", fletchBuilt.IncompatibleReasons);
+        Assert.Contains("protocol:hysteria", fletchBuilt.IncompatibleReasons);
         Assert.Contains("protocol:mieru", fletchBuilt.IncompatibleReasons);
         Assert.Contains("protocol:ssh", fletchBuilt.IncompatibleReasons);
         Assert.Contains("ss-cipher:rc4-md5", fletchBuilt.IncompatibleReasons);
+        Assert.Contains("vless-flow:xtls-rprx-direct", fletchBuilt.IncompatibleReasons);
+        Assert.Contains("vless-reality-invalid", fletchBuilt.IncompatibleReasons);
 
         Assert.Contains("SS-2022", fletchBuilt.Yaml);
         Assert.Contains("VLESS-WS-TLS", fletchBuilt.Yaml);
         Assert.Contains("AnyTLS-Node", fletchBuilt.Yaml);
         Assert.Contains("Hy2-Node", fletchBuilt.Yaml);
         Assert.Contains("TUIC-Node", fletchBuilt.Yaml);
-        Assert.DoesNotContain("VLESS-Typed-Reality", fletchBuilt.Yaml);
-        Assert.DoesNotContain("VLESS-Raw-Reality", fletchBuilt.Yaml);
-        Assert.DoesNotContain("VLESS-Typed-Vision", fletchBuilt.Yaml);
-        Assert.DoesNotContain("VLESS-Raw-Vision", fletchBuilt.Yaml);
+        Assert.Contains("VLESS-Typed-Reality", fletchBuilt.Yaml);
+        Assert.Contains("VLESS-Raw-Reality", fletchBuilt.Yaml);
+        Assert.Contains("VLESS-Typed-Vision", fletchBuilt.Yaml);
+        Assert.Contains("VLESS-Raw-Vision", fletchBuilt.Yaml);
         Assert.DoesNotContain("WG-Node", fletchBuilt.Yaml);
         Assert.DoesNotContain("Snell-Node", fletchBuilt.Yaml);
         Assert.DoesNotContain("SSR-Node", fletchBuilt.Yaml);
+        Assert.DoesNotContain("Hy1-Node", fletchBuilt.Yaml);
         Assert.DoesNotContain("Mieru-Node", fletchBuilt.Yaml);
         Assert.DoesNotContain("SSH-Node", fletchBuilt.Yaml);
         Assert.DoesNotContain("SS-Legacy-RC4", fletchBuilt.Yaml);
+        Assert.DoesNotContain("VLESS-Legacy-Flow", fletchBuilt.Yaml);
+        Assert.DoesNotContain("VLESS-Bad-Reality", fletchBuilt.Yaml);
 
-        // Verify filtered YAML passes real fletch.exe --check
+        // Verify filtered YAML (with Reality + Vision) passes real fletch.exe --check
         var fletchSrc = ResolveBuiltFletchBinary();
+        CoreManager? checkerCore = null;
         if (fletchSrc != null && File.Exists(fletchSrc))
         {
             var store = new AppStore(_tempDir);
-            store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
-            using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin"));
-            Directory.CreateDirectory(core.FletchDirectory);
-            File.Copy(fletchSrc, Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
-            var (ok, checkMsg) = await core.ValidateConfigYamlAsync(fletchBuilt.Yaml);
+            checkerCore = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin"));
+            Directory.CreateDirectory(checkerCore.FletchDirectory);
+            File.Copy(fletchSrc, Path.Combine(checkerCore.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
+            var (ok, checkMsg) = await checkerCore.ValidateConfigYamlAsync(fletchBuilt.Yaml);
             Assert.True(ok, $"Filtered Fletch config failed --check: {checkMsg}");
         }
 
-        // 2. Under Mihomo: all 19 nodes are preserved untouched
-        var mihomoBuilt = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
-        {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeMihomo, BlockQuic = false },
-            HasGeoData = false
-        });
-        Assert.Equal(19, mihomoBuilt.GeneratedNodes);
-        Assert.Equal(0, mihomoBuilt.DroppedNodes);
-        Assert.Equal(0, mihomoBuilt.IncompatibleNodes);
-        Assert.Contains("VLESS-Typed-Reality", mihomoBuilt.Yaml);
-        Assert.Contains("WG-Node", mihomoBuilt.Yaml);
-
-        // 3. Profile containing ONLY Fletch-incompatible nodes throws clear actionable message
-        var onlyUnsupported = new HydratedSubscription
-        {
-            Id = "only-reality",
-            Name = "Only Reality",
-            Nodes =
-            [
-                new ProxyNode
-                {
-                    Name = "Reality-Only",
-                    Type = "vless",
-                    Server = "10.0.1.1",
-                    Port = 443,
-                    Uuid = "11111111-1111-1111-1111-111111111111",
-                    Tls = true,
-                    Reality = new RealityOptions { PublicKey = "pubkey", ShortId = "1234" }
-                }
-            ]
-        };
-        var ex = Assert.Throws<InvalidOperationException>(() => CoreConfigBuilder.Build(onlyUnsupported, new CoreConfigBuildOptions
-        {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, Language = "en" },
-            HasGeoData = false
-        }));
-        Assert.Contains("Fletch", ex.Message);
-        Assert.Contains("Mihomo", ex.Message);
-    }
-
-    [Fact]
-    public async Task FletchGeoData_OfflineCompile_Inspect_Inventory_And_LiveHotReloadMmap()
-    {
-        var fletchSrc = ResolveBuiltFletchBinary();
-        Assert.True(fletchSrc != null && File.Exists(fletchSrc),
-            "Built fletch.exe not found; expected in bin/fletch/fletch.exe");
-
-        var store = new AppStore(_tempDir);
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
-
-        using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin"));
-        Directory.CreateDirectory(core.FletchDirectory);
-        File.Copy(fletchSrc!, Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
-
-        // Write valid synthetic protobuf geoip.dat and geosite.dat (> 1024 bytes so IsValidGeoDataFile accepts them)
-        var geoipPath = Path.Combine(core.CoreDataDirectory, "geoip.dat");
-        var geositePath = Path.Combine(core.CoreDataDirectory, "geosite.dat");
-        WriteSyntheticGeoIpDat(geoipPath, ["CN", "US", "JP"]);
-        WriteSyntheticGeoSiteDat(geositePath, ["cn", "google", "category-ads-all"]);
-
-        Assert.True(FileUtils.IsValidGeoDataFile(geoipPath));
-        Assert.True(FileUtils.IsValidGeoDataFile(geositePath));
-        Assert.True(core.IsFletchGeoDataStaleOrMissing());
-
-        // 1. Before compile: inventory reports fletch.fgd as missing
-        var invBefore = core.GetGeoDataInventory();
-        var fgdBefore = Assert.Single(invBefore, f => f.Name == AppConstants.FletchGeoDataFileName);
-        Assert.Equal("missing", fgdBefore.Status);
-
-        // 2. Offline CLI compile + inspect + inventory verification
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var offlineStats = await core.CompileFletchGeoDataOfflineAsync(ct: cts.Token);
-        Assert.True(offlineStats.FileSize >= 64);
-        Assert.Equal(3, offlineStats.GeositeCategories);
-        Assert.Equal(3, offlineStats.GeoipCategories);
-        Assert.True(FileUtils.IsValidFletchGeoFile(core.FletchGeoDataPath));
-        Assert.False(core.IsFletchGeoDataStaleOrMissing());
-
-        var inspect = await core.InspectFletchGeoDataAsync(ct: cts.Token);
-        Assert.True(inspect.Crc32Ok);
-        Assert.True(inspect.IsMmap);
-        Assert.Equal(3, inspect.GeositeCategories);
-        Assert.Equal(3, inspect.GeoipCategories);
-
-        var invAfter = core.GetGeoDataInventory();
-        var fgdAfter = Assert.Single(invAfter, f => f.Name == AppConstants.FletchGeoDataFileName);
-        Assert.Equal("compiled", fgdAfter.Status);
-        Assert.Equal(3, fgdAfter.GeositeCategories);
-        Assert.Equal(3, fgdAfter.GeoipCategories);
-
-        // Touch geosite.dat forward -> inventory detects stale .fgd
-        File.SetLastWriteTimeUtc(geositePath, DateTime.UtcNow.AddSeconds(15));
-        Assert.True(core.IsFletchGeoDataStaleOrMissing());
-        var invStale = core.GetGeoDataInventory();
-        Assert.Equal("stale", Assert.Single(invStale, f => f.Name == AppConstants.FletchGeoDataFileName).Status);
-
-        // 3. Delete fletch.fgd so live Fletch boots into dat-lazy, then hot-compile via POST /fletch/geodata/compile
-        FileUtils.TryDelete(core.FletchGeoDataPath);
-        File.SetLastWriteTimeUtc(geositePath, DateTime.UtcNow);
-
-        var mixedPort = AllocateFreePort();
-        var apiPort = AllocateFreePort();
-        var settings = store.UpdateSettings(s =>
-        {
-            s.CoreType = AppConstants.CoreTypeFletch;
-            s.MixedPort = mixedPort;
-            s.ClashApiPort = apiPort;
-            s.EnableTun = false;
-            s.BlockQuic = false;
-        });
-
-        var profile = new HydratedSubscription
-        {
-            Id = "fgd-hot-reload",
-            Name = "FGD Hot Reload",
-            Nodes = [new ProxyNode { Name = "Socks-Local", Type = "socks", Server = "127.0.0.1", Port = AllocateFreePort() }]
-        };
-        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
-        {
-            Settings = settings,
-            ClashApiSecret = core.ClashApiSecret,
-            KernelSmart = true,
-            KernelSmartMode = true,
-            HasGeoData = true
-        });
-
-        using var api = new ClashApiClient();
-        api.Configure(apiPort, core.ClashApiSecret);
-        await core.StartAsync(built.Yaml, mixedPort, apiPort, enableTun: false, api, cts.Token);
         try
         {
-            var infoBefore = await api.GetFletchInfoAsync(cts.Token);
-            Assert.NotNull(infoBefore);
-            Assert.Equal("dat-lazy", infoBefore!.GeodataBackend);
-
-            // Live hot compile #1: dat-lazy -> fgd-mmap
-            var hot1 = await api.CompileFletchGeoDataAsync(cts.Token);
-            Assert.True(hot1.FileSize >= 64);
-            Assert.Equal(3, hot1.GeositeCategories);
-            Assert.Equal(3, hot1.GeoipCategories);
-
-            var infoHot1 = await api.GetFletchInfoAsync(cts.Token);
-            Assert.NotNull(infoHot1);
-            Assert.Equal("fgd-mmap", infoHot1!.GeodataBackend);
-            Assert.Equal(3, infoHot1.FgdGeositeCategories);
-            Assert.Equal(3, infoHot1.FgdGeoipCategories);
-
-            // Live hot compile #2: replace geosite.dat while fgd-mmap is actively mapped, then re-compile atomically
-            WriteSyntheticGeoSiteDat(geositePath, ["cn", "google", "category-ads-all", "openai"]);
-            var hot2 = await api.CompileFletchGeoDataAsync(cts.Token);
-            Assert.Equal(4, hot2.GeositeCategories);
-
-            var infoHot2 = await api.GetFletchInfoAsync(cts.Token);
-            Assert.NotNull(infoHot2);
-            Assert.Equal("fgd-mmap", infoHot2!.GeodataBackend);
-            Assert.Equal(4, infoHot2.FgdGeositeCategories);
+            // 2. Profile containing ONLY VLESS Reality + Vision succeeds and validates with fletch.exe --check
+            var onlyReality = new HydratedSubscription
+            {
+                Id = "only-reality",
+                Name = "Only Reality",
+                Nodes =
+                [
+                    new ProxyNode
+                    {
+                        Name = "Reality-Only",
+                        Type = "vless",
+                        Server = "10.0.1.1",
+                        Port = 443,
+                        Uuid = "11111111-1111-1111-1111-111111111111",
+                        Tls = true,
+                        Servername = "www.microsoft.com",
+                        Flow = "xtls-rprx-vision",
+                        Reality = new RealityOptions { PublicKey = ValidRealityPublicKey, ShortId = "0123" }
+                    }
+                ]
+            };
+            var realityBuilt = CoreConfigBuilder.Build(onlyReality, new CoreConfigBuildOptions
+            {
+                Settings = new AppSettings { Language = "en", BlockQuic = false },
+                HasGeoData = false
+            });
+            Assert.Equal(1, realityBuilt.GeneratedNodes);
+            Assert.Equal(0, realityBuilt.IncompatibleNodes);
+            Assert.Contains("Reality-Only", realityBuilt.Yaml);
+            Assert.Contains("reality-opts:", realityBuilt.Yaml);
+            if (checkerCore != null)
+            {
+                var (ok, checkMsg) = await checkerCore.ValidateConfigYamlAsync(realityBuilt.Yaml);
+                Assert.True(ok, $"Only-Reality Fletch config failed --check: {checkMsg}");
+            }
         }
         finally
         {
-            await core.StopAsync();
+            checkerCore?.Dispose();
         }
-        // Verify graceful stdin shutdown ran cleanly instead of forced TerminateProcess
-        Assert.Contains(core.GetRecentLogs(), l => l.Line.Contains("Fletch stopped cleanly", StringComparison.OrdinalIgnoreCase));
+
+        // 3. Profile containing ONLY unsupported nodes (e.g., WireGuard) throws a clean engine-neutral message
+        var onlyWireGuard = new HydratedSubscription
+        {
+            Id = "only-wireguard",
+            Name = "Only WireGuard",
+            Nodes = [new ProxyNode { Name = "WG-Only", Type = "wireguard", Server = "2.2.2.2", Port = 51820, RawProxy = rawWgProxy }]
+        };
+        var ex = Assert.Throws<InvalidOperationException>(() => CoreConfigBuilder.Build(onlyWireGuard, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { Language = "en" },
+            HasGeoData = false
+        }));
+        Assert.Contains("WIREGUARD", ex.Message);
+        Assert.DoesNotContain("Mihomo", ex.Message);
     }
 
     [Fact]
-    public async Task FletchDiagnostics_ConfigCheck_SupportBundle_And_MihomoUpdaterGuard()
+    public async Task FletchDiagnostics_ConfigCheck_And_SupportBundle()
     {
         var fletchSrc = ResolveBuiltFletchBinary();
         Assert.True(fletchSrc != null && File.Exists(fletchSrc),
@@ -716,7 +664,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
         using var ctrl = new DartController(ctrlDir);
         ctrl.Store.UpdateSettings(s =>
         {
-            s.CoreType = AppConstants.CoreTypeFletch;
             s.Language = "en";
             s.BlockQuic = false;
         });
@@ -734,43 +681,38 @@ public sealed class DualKernelIntegrationTests : IDisposable
                 new ProxyNode { Name = "OK-Socks", Type = "socks", Server = "127.0.0.1", Port = 1080 },
                 new ProxyNode
                 {
-                    Name = "Skipped-Reality",
+                    Name = "OK-Reality",
                     Type = "vless",
                     Server = "10.0.0.1",
                     Port = 443,
                     Uuid = "11111111-1111-1111-1111-111111111111",
                     Tls = true,
-                    Reality = new RealityOptions { PublicKey = "pub", ShortId = "ab" }
-                }
+                    Servername = "www.microsoft.com",
+                    Reality = new RealityOptions { PublicKey = ValidRealityPublicKey, ShortId = "ab" }
+                },
+                new ProxyNode { Name = "Skipped-WireGuard", Type = "wireguard", Server = "10.0.0.2", Port = 51820 }
             ]
         };
         ctrl.Store.SaveSubscription(sub, makeActiveIfNone: true);
 
-        // 1. Updater must refuse to download/overwrite Mihomo releases when Fletch core is active
-        var guardEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            ctrl.UpdateCoreSafelyAsync("custom"));
-        Assert.Contains("Fletch", guardEx.Message);
-        Assert.Contains("Mihomo", guardEx.Message);
-
-        // 2. ConfigCheckResult reports Fletch core + incompatible node skip metadata and passes --check
+        // 1. ConfigCheckResult keeps valid VLESS Reality, reports skipped WireGuard metadata, and passes fletch.exe --check
         var check = await ctrl.Toolbox.CheckConfigAsync();
-        Assert.Equal(AppConstants.CoreTypeFletch, check.CoreType);
         Assert.Equal("pass", check.ValidationStatus);
-        Assert.Equal(1, check.GeneratedNodes);
+        Assert.Equal(2, check.GeneratedNodes);
         Assert.Equal(1, check.DroppedNodes);
         Assert.Equal(1, check.IncompatibleNodes);
-        Assert.Contains("vless-reality", check.IncompatibleReasons);
+        Assert.DoesNotContain("vless-reality", check.IncompatibleReasons);
+        Assert.Contains("protocol:wireguard", check.IncompatibleReasons);
 
-        // 3. Network diagnostics report Fletch engine + geodataBackend check (no hardcoded Mihomo string)
+        // 2. Network diagnostics report Fletch engine + geodataBackend check
         var diag = await ctrl.Toolbox.RunNetworkDiagnosticsAsync(systemProxyEnabled: false);
-        Assert.Equal(AppConstants.CoreTypeFletch, diag.CoreType);
         var coreCheck = Assert.Single(diag.Checks, c => c.Id == "coreInstalled");
         Assert.Equal("pass", coreCheck.Status);
         Assert.Contains("Fletch", coreCheck.Detail);
         Assert.DoesNotContain("Mihomo", coreCheck.Detail);
         Assert.Contains(diag.Checks, c => c.Id == "geodataBackend");
 
-        // 4. Support bundle records core = "Fletch" and coreType = "fletch"
+        // 3. Support bundle records core = "Fletch" and coreType = "fletch"
         var bundlePath = Path.Combine(_tempDir, "fletch-support-bundle.json");
         await ctrl.Toolbox.ExportDiagnosticBundleAsync(bundlePath, systemProxyOn: false);
         using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(bundlePath));
@@ -781,92 +723,26 @@ public sealed class DualKernelIntegrationTests : IDisposable
     }
 
     [Fact]
-    public async Task DartController_FletchStart_AutoCompilesFgdMmap_And_CompileFletchGeoDataAsync_HotReloads()
+    public async Task BundledFletchFgdOnly_StagesCleanly_And_SatisfiesFletchConfigBuild()
     {
         var fletchSrc = ResolveBuiltFletchBinary();
         Assert.True(fletchSrc != null && File.Exists(fletchSrc),
             "Built fletch.exe not found; expected in bin/fletch/fletch.exe");
 
-        var ctrlDir = Path.Combine(_tempDir, "ctrl-fgd");
-        using var ctrl = new DartController(ctrlDir);
-        var mixedPort = AllocateFreePort();
-        var apiPort = AllocateFreePort();
-        ctrl.Store.UpdateSettings(s =>
-        {
-            s.CoreType = AppConstants.CoreTypeFletch;
-            s.MixedPort = mixedPort;
-            s.ClashApiPort = apiPort;
-            s.EnableTun = false;
-            s.AutoSetSystemProxy = false;
-            s.BlockQuic = false;
-        });
-
-        Directory.CreateDirectory(ctrl.Core.FletchDirectory);
-        File.Copy(fletchSrc!, Path.Combine(ctrl.Core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
-        ctrl.Core.InvalidateBinaryCache();
-
-        var geoipPath = Path.Combine(ctrl.Core.CoreDataDirectory, "geoip.dat");
-        var geositePath = Path.Combine(ctrl.Core.CoreDataDirectory, "geosite.dat");
-        WriteSyntheticGeoIpDat(geoipPath, ["CN", "US"]);
-        WriteSyntheticGeoSiteDat(geositePath, ["cn", "google"]);
-        FileUtils.TryDelete(ctrl.Core.FletchGeoDataPath);
-
-        ctrl.Store.SaveSubscription(new HydratedSubscription
-        {
-            Id = "ctrl-fgd-sub",
-            Name = "FGD Auto Start",
-            Nodes = [new ProxyNode { Name = "Socks-1", Type = "socks", Server = "127.0.0.1", Port = AllocateFreePort() }]
-        }, makeActiveIfNone: true);
-
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-
-        // 1. Offline manual compile when stopped -> HotReloaded = false
-        var (offlineRes, offlineHot) = await ctrl.CompileFletchGeoDataAsync(cts.Token);
-        Assert.False(offlineHot);
-        Assert.Equal(2, offlineRes.GeositeCategories);
-        Assert.True(FileUtils.IsValidFletchGeoFile(ctrl.Core.FletchGeoDataPath));
-
-        // 2. Delete fletch.fgd so StartCoreAsync auto-compiles it before launching Fletch into fgd-mmap
-        FileUtils.TryDelete(ctrl.Core.FletchGeoDataPath);
-        await ctrl.StartCoreAsync(cts.Token);
-        try
-        {
-            Assert.True(FileUtils.IsValidFletchGeoFile(ctrl.Core.FletchGeoDataPath));
-            var status = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
-            Assert.True(status.Running);
-            Assert.Equal(AppConstants.CoreTypeFletch, status.CoreType);
-            Assert.Equal("fgd-mmap", status.GeodataBackend);
-            Assert.Equal(2, status.FgdGeositeCategories);
-            Assert.Equal(2, status.FgdGeoipCategories);
-
-            // 3. Update geosite.dat and call CompileFletchGeoDataAsync while running -> HotReloaded = true
-            WriteSyntheticGeoSiteDat(geositePath, ["cn", "google", "github"]);
-            var (hotRes, hotReloaded) = await ctrl.CompileFletchGeoDataAsync(cts.Token);
-            Assert.True(hotReloaded);
-            Assert.Equal(3, hotRes.GeositeCategories);
-
-            var statusAfter = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
-            Assert.Equal("fgd-mmap", statusAfter.GeodataBackend);
-            Assert.Equal(3, statusAfter.FgdGeositeCategories);
-        }
-        finally
-        {
-            await ctrl.StopCoreAsync(ct: CancellationToken.None);
-        }
-    }
-
-    [Fact]
-    public async Task BundledFletchFgdOnly_StagesWithoutMihomoGeoFiles_And_SatisfiesFletchConfigBuild()
-    {
-        var fletchSrc = ResolveBuiltFletchBinary();
-        Assert.True(fletchSrc != null && File.Exists(fletchSrc),
-            "Built fletch.exe not found; expected in bin/fletch/fletch.exe");
-
-        // 1. Compile a synthetic fletch.fgd into a clean temporary source dir, then copy ONLY fletch.exe + fletch.fgd into bundledBin
+        // 1. Build a synthetic 4-in-1 fletch.fgd from raw sources into slim-bin/fletch/{fletch.exe,fletch.fgd} (no .dat/.mmdb)
         var compileScratch = Path.Combine(_tempDir, "fgd-src");
-        Directory.CreateDirectory(compileScratch);
-        WriteSyntheticGeoIpDat(Path.Combine(compileScratch, "geoip.dat"), ["CN", "US"]);
-        WriteSyntheticGeoSiteDat(Path.Combine(compileScratch, "geosite.dat"), ["cn", "google", "category-ads-all"]);
+        var dlcDir = Path.Combine(compileScratch, "dlc");
+        var geoipDir = Path.Combine(compileScratch, "geoip");
+        Directory.CreateDirectory(dlcDir);
+        Directory.CreateDirectory(geoipDir);
+        File.WriteAllText(Path.Combine(dlcDir, "cn"), "domain:baidu.com\n");
+        File.WriteAllText(Path.Combine(dlcDir, "google"), "domain:google.com\n");
+        File.WriteAllText(Path.Combine(dlcDir, "category-ads-all"), "domain:ads.example.com\n");
+        var v4Csv = Path.Combine(compileScratch, "ipv4.csv");
+        File.WriteAllText(v4Csv, "8.8.8.0,8.8.8.255,US\n");
+        File.WriteAllText(Path.Combine(geoipDir, "cn.txt"), "223.5.5.0/24\n");
+        var asnV4Csv = Path.Combine(compileScratch, "asn-ipv4.csv");
+        File.WriteAllText(asnV4Csv, "1.1.1.0,1.1.1.255,13335,Cloudflare\n");
 
         var bundledBin = Path.Combine(_tempDir, "slim-bin");
         var bundledFletchDir = Path.Combine(bundledBin, "fletch");
@@ -875,44 +751,33 @@ public sealed class DualKernelIntegrationTests : IDisposable
         var bundledFgd = Path.Combine(bundledFletchDir, AppConstants.FletchGeoDataFileName);
         File.Copy(fletchSrc!, bundledFletchExe, overwrite: true);
 
-        var compileStore = new AppStore(Path.Combine(_tempDir, "compiler-store"));
-        using (var compilerCore = new CoreManager(compileStore, bundledBinDirectory: bundledBin))
-        {
-            var compiled = await compilerCore.CompileFletchGeoDataOfflineAsync(compileScratch, bundledFgd);
-            Assert.Equal(3, compiled.GeositeCategories);
-            Assert.Equal(2, compiled.GeoipCategories);
-        }
+        await RunBuildRawAsync(bundledFletchExe, dlcDir, v4Csv, geoipDir, asnV4Csv, bundledFgd, CancellationToken.None);
         Assert.True(FileUtils.IsValidFletchGeoFile(bundledFgd));
 
-        // 2. Boot a fresh user profile with ONLY slim-bin/fletch/{fletch.exe,fletch.fgd} (no mihomo.exe, no .dat/.mmdb)
+        // 2. Boot a fresh user profile with ONLY slim-bin/fletch/{fletch.exe,fletch.fgd} (no .dat/.mmdb)
         var userDataDir = Path.Combine(_tempDir, "slim-user");
         var store = new AppStore(userDataDir);
         store.UpdateSettings(s =>
         {
-            s.CoreType = AppConstants.CoreTypeFletch;
             s.BlockQuic = true;
             s.UseBuiltinRules = true;
         });
 
         using var core = new CoreManager(store, bundledBinDirectory: bundledBin);
-        Assert.Null(core.ResolveBinaryPathForCore(AppConstants.CoreTypeMihomo));
-        Assert.Equal(bundledFletchExe, core.ResolveBinaryPathForCore(AppConstants.CoreTypeFletch));
+        Assert.Equal(bundledFletchExe, core.ResolveBinaryPath());
 
-        // Fletch sees GeoData ready from pre-bundled fletch.fgd; Mihomo still accurately reports missing .dat/.mmdb
+        // Fletch sees GeoData ready from pre-bundled fletch.fgd
         Assert.True(core.EnsureAndCheckGeoData());
         Assert.True(FileUtils.IsValidFletchGeoFile(core.FletchGeoDataPath));
-        Assert.False(core.HasValidDatGeoFiles());
-        Assert.False(core.HasMihomoRequiredGeoData());
-        Assert.False(core.EnsureAndCheckGeoData(AppConstants.CoreTypeMihomo));
-        Assert.False(core.IsFletchGeoDataStaleOrMissing());
 
-        // Inventory places fletch.fgd first for Fletch with compiled status & category counts
+        // Inventory returns the unified fletch.fgd entry with compiled status & category counts
         var inv = core.GetGeoDataInventory();
-        Assert.NotEmpty(inv);
-        Assert.Equal(AppConstants.FletchGeoDataFileName, inv[0].Name);
-        Assert.Equal("compiled", inv[0].Status);
-        Assert.Equal(3, inv[0].GeositeCategories);
-        Assert.Equal(2, inv[0].GeoipCategories);
+        var fgdItem = Assert.Single(inv);
+        Assert.Equal(AppConstants.FletchGeoDataFileName, fgdItem.Name);
+        Assert.Equal("compiled", fgdItem.Status);
+        Assert.Equal(3, fgdItem.GeositeCategories);
+        Assert.Equal(2, fgdItem.GeoipCategories);
+        Assert.True(fgdItem.HasAsn);
 
         // Verify DartController.BuildCurrentConfigInternalAsync keeps GEOSITE/GEOIP & BlockQuic rules when only slim bundled fletch.fgd exists
         using var ctrl = new DartController(
@@ -920,7 +785,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
             bundledBinDirectory: bundledBin);
         ctrl.Store.UpdateSettings(s =>
         {
-            s.CoreType = AppConstants.CoreTypeFletch;
             s.BlockQuic = true;
             s.UseBuiltinRules = true;
         });
@@ -932,7 +796,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
         }, makeActiveIfNone: true);
 
         var (_, built) = await ctrl.BuildCurrentConfigInternalAsync();
-        Assert.False(ctrl.Core.HasValidDatGeoFiles());
         Assert.True(FileUtils.IsValidFletchGeoFile(ctrl.Core.FletchGeoDataPath));
         Assert.Contains("GEOSITE,cn,DIRECT", built.Yaml);
         Assert.Contains("GEOIP,CN,DIRECT", built.Yaml);
@@ -947,7 +810,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
             "Built fletch.exe not found; expected in bin/fletch/fletch.exe");
 
         var store = new AppStore(_tempDir);
-        store.UpdateSettings(s => s.CoreType = AppConstants.CoreTypeFletch);
         using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin"));
         Directory.CreateDirectory(core.FletchDirectory);
         var fletchBin = Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName);
@@ -969,27 +831,8 @@ public sealed class DualKernelIntegrationTests : IDisposable
         var asnV4Csv = Path.Combine(rawDir, "asn-ipv4.csv");
         File.WriteAllText(asnV4Csv, "1.1.1.0,1.1.1.255,13335,Cloudflare\n8.8.8.0,8.8.8.255,15169,Google\n");
 
-        static async Task RunBuildRawAsync(string exe, string dlc, string csv, string gdir, string asnCsv, string outFgd, CancellationToken ct)
-        {
-            using var p = new System.Diagnostics.Process
-            {
-                StartInfo = new System.Diagnostics.ProcessStartInfo
-                {
-                    FileName = exe,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                }
-            };
-            foreach (var a in new[] { "geodata", "build-raw", "--dlc-dir", dlc, "--country-ipv4-csv", csv, "--geoip-dir", gdir, "--asn-ipv4-csv", asnCsv, "-o", outFgd })
-                p.StartInfo.ArgumentList.Add(a);
-            p.Start();
-            var stdout = await p.StandardOutput.ReadToEndAsync(ct);
-            var stderr = await p.StandardError.ReadToEndAsync(ct);
-            await p.WaitForExitAsync(ct);
-            Assert.True(p.ExitCode == 0, $"fletch geodata build-raw failed ({p.ExitCode}): {stderr} {stdout}");
-        }
+        // Before fletch.fgd exists: inventory reports missing
+        Assert.Equal("missing", Assert.Single(core.GetGeoDataInventory()).Status);
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await RunBuildRawAsync(fletchBin, dlcDir, v4Csv, geoipDir, asnV4Csv, core.FletchGeoDataPath, cts.Token);
@@ -1010,7 +853,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
         var apiPort = AllocateFreePort();
         var settings = store.UpdateSettings(s =>
         {
-            s.CoreType = AppConstants.CoreTypeFletch;
             s.MixedPort = mixedPort;
             s.ClashApiPort = apiPort;
             s.EnableTun = false;
@@ -1069,72 +911,30 @@ public sealed class DualKernelIntegrationTests : IDisposable
         {
             await core.StopAsync();
         }
+        // Verify graceful stdin shutdown ran cleanly instead of forced TerminateProcess
+        Assert.Contains(core.GetRecentLogs(), l => l.Line.Contains("Fletch stopped cleanly", StringComparison.OrdinalIgnoreCase));
     }
 
-    private static void WriteSyntheticGeoIpDat(string path, IReadOnlyList<string> countryCodes)
+    private static async Task RunBuildRawAsync(string exe, string dlc, string csv, string gdir, string asnCsv, string outFgd, CancellationToken ct)
     {
-        using var ms = new MemoryStream();
-        for (var idx = 0; idx < countryCodes.Count; idx++)
+        using var p = new System.Diagnostics.Process
         {
-            using var entry = new MemoryStream();
-            WritePbString(entry, 1, countryCodes[idx]);
-            // Emit 80 distinct /24 IPv4 CIDRs per country so even 2 countries comfortably exceed 1024 bytes
-            for (var n = 0; n < 80; n++)
+            StartInfo = new System.Diagnostics.ProcessStartInfo
             {
-                using var cidr = new MemoryStream();
-                WritePbBytes(cidr, 1, [(byte)(11 + idx), (byte)(n + 1), 0, 0]);
-                WritePbVarint(cidr, 2, 24);
-                WritePbBytes(entry, 2, cidr.ToArray());
+                FileName = exe,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
             }
-            WritePbBytes(ms, 1, entry.ToArray());
-        }
-        File.WriteAllBytes(path, ms.ToArray());
-    }
-
-    private static void WriteSyntheticGeoSiteDat(string path, IReadOnlyList<string> categories)
-    {
-        using var ms = new MemoryStream();
-        for (var idx = 0; idx < categories.Count; idx++)
-        {
-            using var entry = new MemoryStream();
-            WritePbString(entry, 1, categories[idx]);
-            // Emit 30 distinct domain suffixes per category so file size comfortably exceeds 1024 bytes
-            for (var n = 0; n < 30; n++)
-            {
-                using var dom = new MemoryStream();
-                WritePbVarint(dom, 1, 2); // Domain suffix
-                WritePbString(dom, 2, $"svc{n}.{categories[idx].Replace('-', '_')}.example.com");
-                WritePbBytes(entry, 2, dom.ToArray());
-            }
-            WritePbBytes(ms, 1, entry.ToArray());
-        }
-        File.WriteAllBytes(path, ms.ToArray());
-    }
-
-    private static void WritePbVarint(Stream s, int fieldNum, ulong val)
-    {
-        WriteRawVarint(s, (ulong)((fieldNum << 3) | 0));
-        WriteRawVarint(s, val);
-    }
-
-    private static void WritePbString(Stream s, int fieldNum, string text) =>
-        WritePbBytes(s, fieldNum, Encoding.UTF8.GetBytes(text));
-
-    private static void WritePbBytes(Stream s, int fieldNum, byte[] data)
-    {
-        WriteRawVarint(s, (ulong)((fieldNum << 3) | 2));
-        WriteRawVarint(s, (ulong)data.Length);
-        s.Write(data, 0, data.Length);
-    }
-
-    private static void WriteRawVarint(Stream s, ulong v)
-    {
-        while (v >= 0x80)
-        {
-            s.WriteByte((byte)((v & 0x7F) | 0x80));
-            v >>= 7;
-        }
-        s.WriteByte((byte)v);
+        };
+        foreach (var a in new[] { "geodata", "build-raw", "--dlc-dir", dlc, "--country-ipv4-csv", csv, "--geoip-dir", gdir, "--asn-ipv4-csv", asnCsv, "-o", outFgd })
+            p.StartInfo.ArgumentList.Add(a);
+        p.Start();
+        var stdout = await p.StandardOutput.ReadToEndAsync(ct);
+        var stderr = await p.StandardError.ReadToEndAsync(ct);
+        await p.WaitForExitAsync(ct);
+        Assert.True(p.ExitCode == 0, $"fletch geodata build-raw failed ({p.ExitCode}): {stderr} {stdout}");
     }
 
     private static string? ResolveBuiltFletchBinary()
@@ -1415,7 +1215,6 @@ public sealed class DualKernelIntegrationTests : IDisposable
         var apiPort = AllocateFreePort();
         ctrl.Store.UpdateSettings(s =>
         {
-            s.CoreType = AppConstants.CoreTypeFletch;
             s.MixedPort = mixedPort;
             s.ClashApiPort = apiPort;
             s.EnableTun = false;
@@ -1486,7 +1285,362 @@ public sealed class DualKernelIntegrationTests : IDisposable
         using var cleanMgr = new CoreManager(staleStore, bundledBinDirectory: fakeBundled);
         Assert.False(File.Exists(staleExe), "Stale runtime fletch.exe should be cleaned when bundled manifest is newer");
         Assert.False(File.Exists(staleMarker));
-        Assert.Equal(Path.Combine(fakeBundled, "fletch", AppConstants.FletchBinaryName), cleanMgr.ResolveBinaryPathForCore(AppConstants.CoreTypeFletch));
+        Assert.Equal(Path.Combine(fakeBundled, "fletch", AppConstants.FletchBinaryName), cleanMgr.ResolveBinaryPath());
+    }
+
+    [Fact]
+    public async Task LiveFletchKernel_AirportPrivateDns_ResolvesNodeAndDirectSplitHorizonViaPrivateUpstream()
+    {
+        var fletchSrc = ResolveBuiltFletchBinary();
+        Assert.True(fletchSrc != null && File.Exists(fletchSrc), "Built fletch.exe not found");
+
+        var store = new AppStore(_tempDir);
+        using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin-privdns"));
+        Directory.CreateDirectory(core.FletchDirectory);
+        File.Copy(fletchSrc!, Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var httpTarget = new TcpListener(IPAddress.Loopback, 0); httpTarget.Start();
+        var httpPort = ((IPEndPoint)httpTarget.LocalEndpoint).Port;
+        _ = RunLocalHttpTargetAsync(httpTarget, cts.Token);
+
+        using var liveSocks = new TcpListener(IPAddress.Loopback, 0); liveSocks.Start();
+        var socksPort = ((IPEndPoint)liveSocks.LocalEndpoint).Port;
+        _ = RunMinimalSocks5ForwarderAsync(liveSocks, httpPort, cts.Token);
+
+        var privQueries = new System.Collections.Concurrent.ConcurrentBag<string>();
+        using var privDns = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var privDnsPort = ((IPEndPoint)privDns.Client.LocalEndPoint!).Port;
+        _ = RunMockUdpDnsServerAsync(privDns, new(StringComparer.OrdinalIgnoreCase)
+            {
+                ["priv-node.airport.test"] = IPAddress.Loopback,
+                ["cnode.airport.internal"] = IPAddress.Loopback,
+                ["portal.airport.internal"] = IPAddress.Loopback,
+                ["emby.airport.internal"] = IPAddress.Loopback,
+                ["hosts-real.unlisted.vendor"] = IPAddress.Loopback
+            }, privQueries, cts.Token);
+        using var pubDns = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var pubDnsPort = ((IPEndPoint)pubDns.Client.LocalEndPoint!).Port;
+        _ = RunMockUdpDnsServerAsync(pubDns, new(StringComparer.OrdinalIgnoreCase), null, cts.Token, new(StringComparer.OrdinalIgnoreCase)
+            {
+                ["cname-entry.public.test"] = ("cnode.airport.internal", null, true),
+                ["emby-entry.public.test"] = ("emby.airport.internal", IPAddress.Parse("198.51.100.254"), false)
+            });
+
+        var (mixedPort, apiPort) = (AllocateFreePort(), AllocateFreePort());
+        var parsed = Dart.Core.Parsers.SubscriptionService.ParseContent($$"""
+            hosts: { 'hosts-entry.public.test': 'hosts-real.unlisted.vendor' }
+            dns: { enable: true, proxy-server-nameserver: [223.5.5.5, 119.29.29.29], nameserver: ['udp://127.0.0.1:{{privDnsPort}}'], nameserver-policy: { '+.airport.internal': 'udp://127.0.0.1:{{privDnsPort}}' } }
+            proxies:
+              - { name: PrivNode, type: socks5, server: priv-node.airport.test, port: {{socksPort}} }
+            rules: ['DOMAIN,via-cname.example,CnameNode', 'DOMAIN-SUFFIX,airport.internal,DIRECT', 'DOMAIN,emby-entry.public.test,DIRECT', 'DOMAIN,hosts-entry.public.test,DIRECT', 'MATCH,🚀 Proxy']
+            """);
+        var settings = store.UpdateSettings(s => { s.MixedPort = mixedPort; s.ClashApiPort = apiPort; s.EnableTun = false; s.UseProfileDns = true; s.EnableDnsOverride = false; s.DnsLocal = $"udp://127.0.0.1:{pubDnsPort}"; s.BlockQuic = false; });
+        var nodes = new List<ProxyNode>(parsed.Nodes)
+        {
+            new() { Name = "CnameNode", Type = "socks5", Server = "cname-entry.public.test", Port = socksPort, CustomNodeId = "cn-cname" }
+        };
+        var built = CoreConfigBuilder.Build(new HydratedSubscription
+        {
+            Id = "live-priv-dns", Name = "Live Private DNS", Format = "clash",
+            Nodes = nodes, ClashRules = parsed.ClashRules, ClashHosts = parsed.ClashHosts, ClashDns = parsed.ClashDns
+        }, new CoreConfigBuildOptions { Settings = settings, Selected = "PrivNode", ClashApiSecret = core.ClashApiSecret, KernelSmart = true, KernelSmartMode = true, HasGeoData = false });
+        // Ensure direct-nameserver and nameserver hit our mock pubDns (not external 223.5.5.5) for CNAME tests
+        var yamlForLive = built.Yaml
+            .Replace("    - '223.5.5.5'\n    - '119.29.29.29'\n    - system\n", $"    - 'udp://127.0.0.1:{pubDnsPort}'\n", StringComparison.Ordinal)
+            .Replace("    - '223.5.5.5#DIRECT'\n    - '119.29.29.29#DIRECT'\n    - system\n", $"    - 'udp://127.0.0.1:{pubDnsPort}#DIRECT'\n", StringComparison.Ordinal);
+        Assert.Contains($"  direct-nameserver:\n    - 'udp://127.0.0.1:{pubDnsPort}'\n", yamlForLive.Replace("\r\n", "\n"));
+
+        var (validOk, validOut) = await core.ValidateConfigYamlAsync(yamlForLive, cts.Token);
+        Assert.True(validOk, $"fletch.exe --check failed:\n{validOut}");
+
+        using var api = new ClashApiClient();
+        api.Configure(apiPort, core.ClashApiSecret);
+        await core.StartAsync(yamlForLive, mixedPort, apiPort, enableTun: false, api, cts.Token);
+        try
+        {
+            using var http = new HttpClient(new SocketsHttpHandler { UseProxy = true, Proxy = new WebProxy($"http://127.0.0.1:{mixedPort}"), ConnectTimeout = TimeSpan.FromSeconds(5) }, true) { Timeout = TimeSpan.FromSeconds(10) };
+            Assert.Equal("fletch-rust-kernel-ok", await http.GetStringAsync($"http://overseas.example:{httpPort}/echo", cts.Token));
+            Assert.Equal("fletch-rust-kernel-ok", await http.GetStringAsync($"http://via-cname.example:{httpPort}/echo", cts.Token));
+            Assert.Equal("fletch-rust-kernel-ok", await http.GetStringAsync($"http://portal.airport.internal:{httpPort}/echo", cts.Token));
+            Assert.Equal("fletch-rust-kernel-ok", await http.GetStringAsync($"http://emby-entry.public.test:{httpPort}/echo", cts.Token));
+            Assert.Equal("fletch-rust-kernel-ok", await http.GetStringAsync($"http://hosts-entry.public.test:{httpPort}/echo", cts.Token));
+
+            var snap = await api.GetDnsRecordsAsync(cts.Token);
+            foreach (var q in new[] { "priv-node.airport.test", "cnode.airport.internal", "portal.airport.internal", "emby.airport.internal", "hosts-real.unlisted.vendor" })
+                Assert.Contains(privQueries, seen => seen.Equals(q, StringComparison.OrdinalIgnoreCase));
+            foreach (var (domain, src) in new[] { ("priv-node.airport.test", "proxy-policy"), ("cname-entry.public.test", "proxy-policy"), ("portal.airport.internal", "policy"), ("emby-entry.public.test", "policy"), ("hosts-entry.public.test", "policy") })
+                Assert.Contains(snap!.Records, r => r.Domain.Equals(domain, StringComparison.OrdinalIgnoreCase) &&
+                    r.Source.Equals(src, StringComparison.OrdinalIgnoreCase) && r.Upstream.Contains($":{privDnsPort}", StringComparison.Ordinal));
+        }
+        finally { await core.StopAsync(); cts.Cancel(); }
+    }
+
+    [Fact]
+    public async Task ChainedProxy_YamlShareLinks_DagIsolation_And_PrivacyNoDirectLeak()
+    {
+        var fletchSrc = ResolveBuiltFletchBinary();
+        Assert.True(fletchSrc != null && File.Exists(fletchSrc), "Built fletch.exe not found");
+
+        // 1. Clash YAML dialer-proxy + type: relay + include-all + 3-hop chain + broken relay pruning
+        var yamlInput = """
+            proxies:
+              - { name: HK-Transit, type: socks5, server: 198.51.100.10, port: 10801 }
+              - { name: US-Hop2, type: socks5, server: 198.51.100.20, port: 10802, dialer-proxy: HK-Transit }
+              - { name: DE-Hop3, type: socks5, server: 198.51.100.30, port: 10803, dialer-proxy: US-Hop2 }
+              - { name: UK-ViaGroup, type: socks5, server: 198.51.100.40, port: 10804, dialer-proxy: HK-Group }
+              - { name: Broken-Missing, type: socks5, server: 203.0.113.99, port: 19999, dialer-proxy: NonExistentHop }
+              - { name: Cyc-A, type: socks5, server: 203.0.113.101, port: 19991, dialer-proxy: Cyc-B }
+              - { name: Cyc-B, type: socks5, server: 203.0.113.102, port: 19992, dialer-proxy: Cyc-A }
+            proxy-groups:
+              - name: HK-Group
+                type: select
+                proxies: [HK-Transit]
+              - name: All-Include
+                type: url-test
+                include-all: true
+              - name: Valid-Relay
+                type: relay
+                proxies: [HK-Transit, US-Hop2]
+              - name: Broken-Relay
+                type: relay
+                proxies: [Missing-Transit, HK-Transit]
+            rules:
+              - DOMAIN,example.com,DE-Hop3
+              - MATCH,🚀 Proxy
+            """;
+        var parsed = Dart.Core.Parsers.SubscriptionService.ParseContent(yamlInput);
+        Assert.Equal("HK-Transit", parsed.Nodes.First(n => n.Name == "US-Hop2").DialerProxy);
+        Assert.Equal("US-Hop2", parsed.Nodes.First(n => n.Name == "DE-Hop3").DialerProxy);
+
+        // 2. ShareLinkParser dialer-proxy query + AppStore self-reference guard + batch dialer assignment
+        var linkNode = Dart.Core.Parsers.ShareLinkParser.ParseSingleLink(
+            "socks5://u:p@198.51.100.50:1080?dialer-proxy=HK-Transit#Res-Link");
+        Assert.NotNull(linkNode);
+        Assert.Equal("HK-Transit", linkNode!.DialerProxy);
+        Assert.Throws<ArgumentException>(() => AppStore.ValidateAndNormalizeCustomNode(new CustomNodeRecord
+        {
+            Node = new ProxyNode { Name = "SelfLoop", Type = "socks5", Server = "198.51.100.51", Port = 1080, DialerProxy = "SelfLoop" }
+        }));
+
+        using var ctrl = new DartController(customDataDir: Path.Combine(_tempDir, "chain-ctrl"),
+            bundledBinDirectory: Path.Combine(_tempDir, "empty-bin-chain"));
+        var batch = await ctrl.ImportCustomNodesAsync("198.51.100.60:1080:u:p#Batch-Res", "socks5", AppConstants.SmartGroup);
+        Assert.Single(batch);
+        Assert.Equal(AppConstants.SmartGroup, batch[0].Node.DialerProxy);
+
+        // 3. Build Fletch YAML & validate with real fletch.exe --check
+        var store = new AppStore(Path.Combine(_tempDir, "chain-dag"));
+        using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin-dag"));
+        Directory.CreateDirectory(core.FletchDirectory);
+        File.Copy(fletchSrc!, Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
+
+        var settings = store.UpdateSettings(s => { s.UseBuiltinRules = false; s.EnableTun = false; s.BlockQuic = false; });
+        var sub = new HydratedSubscription
+        {
+            Id = "chain-dag-sub", Name = "Chain DAG", Format = "clash",
+            Nodes = parsed.Nodes, PolicyGroups = parsed.PolicyGroups, ClashRules = parsed.ClashRules
+        };
+        var built = CoreConfigBuilder.Build(sub, new CoreConfigBuildOptions
+        {
+            Settings = settings, Selected = "DE-Hop3", ClashApiSecret = core.ClashApiSecret,
+            KernelSmart = true, KernelSmartMode = true, HasGeoData = false
+        });
+        // Privacy no-leak assertions: broken/cyclic landing servers must NEVER appear in emitted YAML
+        Assert.Equal(4, built.GeneratedNodes); // HK-Transit, US-Hop2, DE-Hop3, UK-ViaGroup
+        Assert.Contains("dialer-proxy-invalid", built.IncompatibleReasons);
+        Assert.DoesNotContain("203.0.113.99", built.Yaml);
+        Assert.DoesNotContain("203.0.113.101", built.Yaml);
+        Assert.DoesNotContain("203.0.113.102", built.Yaml);
+        Assert.DoesNotContain("Broken-Relay", built.Yaml);
+        Assert.DoesNotContain("dialer-proxy:", built.Yaml);
+        // 3-hop flattened relay & include-all isolation (no raw include-all pulling __dart_dial__)
+        Assert.Contains("name: DE-Hop3\n    type: relay\n    proxies:\n      - HK-Transit\n      - __dart_dial__US-Hop2\n      - __dart_dial__DE-Hop3",
+            built.Yaml.Replace("\r\n", "\n"));
+        Assert.DoesNotContain("include-all: true", built.Yaml);
+        Assert.Contains("name: Valid-Relay\n    type: relay", built.Yaml.Replace("\r\n", "\n"));
+
+        var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml, CancellationToken.None);
+        Assert.True(ok, $"fletch.exe --check failed on chained DAG:\n{output}\n\nYAML:\n{built.Yaml}");
+    }
+
+    [Fact]
+    public async Task LiveFletchKernel_ChainedProxy_EndToEnd_ForwardsTwoHopTrafficThroughTransitAndLandingSocks5()
+    {
+        var fletchSrc = ResolveBuiltFletchBinary();
+        Assert.True(fletchSrc != null && File.Exists(fletchSrc), "Built fletch.exe not found");
+
+        var store = new AppStore(Path.Combine(_tempDir, "chain-e2e"));
+        using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin-chaine2e"));
+        Directory.CreateDirectory(core.FletchDirectory);
+        File.Copy(fletchSrc!, Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var httpTarget = new TcpListener(IPAddress.Loopback, 0); httpTarget.Start();
+        var httpPort = ((IPEndPoint)httpTarget.LocalEndpoint).Port;
+        _ = RunLocalHttpTargetAsync(httpTarget, cts.Token);
+
+        var hop1Ports = new System.Collections.Concurrent.ConcurrentBag<int>();
+        var hop2Ports = new System.Collections.Concurrent.ConcurrentBag<int>();
+        using var hop2Listener = new TcpListener(IPAddress.Loopback, 0); hop2Listener.Start();
+        var hop2Port = ((IPEndPoint)hop2Listener.LocalEndpoint).Port;
+        _ = RunInspectingSocks5ForwarderAsync(hop2Listener, p => hop2Ports.Add(p), cts.Token);
+
+        using var hop1Listener = new TcpListener(IPAddress.Loopback, 0); hop1Listener.Start();
+        var hop1Port = ((IPEndPoint)hop1Listener.LocalEndpoint).Port;
+        _ = RunInspectingSocks5ForwarderAsync(hop1Listener, p => hop1Ports.Add(p), cts.Token);
+
+        var (mixedPort, apiPort) = (AllocateFreePort(), AllocateFreePort());
+        var settings = store.UpdateSettings(s =>
+        {
+            s.MixedPort = mixedPort; s.ClashApiPort = apiPort; s.EnableTun = false;
+            s.UseBuiltinRules = true; s.BlockQuic = false; s.TestUrl = $"http://probe.example:{httpPort}/generate_204";
+        });
+        var sub = new HydratedSubscription
+        {
+            Id = "chain-e2e-sub", Name = "Chain E2E", Format = "custom",
+            Nodes =
+            [
+                new ProxyNode { Name = "HK-Transit", Type = "socks5", Server = "127.0.0.1", Port = hop1Port },
+                new ProxyNode { Name = "US-Residential", Type = "socks5", Server = "127.0.0.1", Port = hop2Port,
+                    DialerProxy = AppConstants.SmartGroup },
+                new ProxyNode { Name = "US-DirectChain", Type = "socks5", Server = "127.0.0.1", Port = hop2Port,
+                    DialerProxy = "HK-Transit" }
+            ]
+        };
+        var built = CoreConfigBuilder.Build(sub, new CoreConfigBuildOptions
+        {
+            Settings = settings, Selected = "US-Residential", ClashApiSecret = core.ClashApiSecret,
+            KernelSmart = true, KernelSmartMode = true, HasGeoData = false,
+            ExtraRules = ["DOMAIN,chained-e2e.example,🚀 节点选择"]
+        });
+        var (ok, outMsg) = await core.ValidateConfigYamlAsync(built.Yaml, cts.Token);
+        Assert.True(ok, $"fletch.exe --check failed:\n{outMsg}");
+
+        using var api = new ClashApiClient();
+        api.Configure(apiPort, core.ClashApiSecret);
+        await core.StartAsync(built.Yaml, mixedPort, apiPort, enableTun: false, api, cts.Token);
+        try
+        {
+            using var http = new HttpClient(new SocketsHttpHandler
+            {
+                UseProxy = true, Proxy = new WebProxy($"http://127.0.0.1:{mixedPort}"),
+                ConnectTimeout = TimeSpan.FromSeconds(5)
+            }, true) { Timeout = TimeSpan.FromSeconds(10) };
+
+            // 1. Two-hop traffic via SmartGroup -> HK-Transit (Hop1) -> US-Residential (Hop2) -> Target
+            var body1 = await http.GetStringAsync($"http://chained-e2e.example:{httpPort}/echo", cts.Token);
+            Assert.Equal("fletch-rust-kernel-ok", body1);
+            Assert.Contains(hop2Port, hop1Ports);
+            Assert.Contains(httpPort, hop2Ports);
+            var h1Count = hop1Ports.Count; var h2Count = hop2Ports.Count;
+
+            // 2. Switch to explicit node-to-node chain: HK-Transit (Hop1) -> US-DirectChain (Hop2) -> Target
+            await api.SelectProxyAsync(AppConstants.ProxyGroup, "US-DirectChain", cts.Token);
+            var body2 = await http.GetStringAsync($"http://chained-e2e.example:{httpPort}/echo", cts.Token);
+            Assert.Equal("fletch-rust-kernel-ok", body2);
+            Assert.True(hop1Ports.Count > h1Count, "Second chained request did not traverse Hop1.");
+            Assert.True(hop2Ports.Count > h2Count, "Second chained request did not traverse Hop2.");
+
+            // 3. End-to-end delay probe on chained node succeeds through both hops
+            var delay = await api.TestNodeDelayAsync("US-DirectChain", $"http://chained-e2e.example:{httpPort}/generate_204",
+                5000, force: true, ct: cts.Token);
+            Assert.True(delay is > 0, $"Expected positive chained delay, got {delay}");
+        }
+        finally { await core.StopAsync(); cts.Cancel(); }
+    }
+
+    private static async Task RunInspectingSocks5ForwarderAsync(TcpListener listener, Action<int> onConnectPort, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var s = client.GetStream())
+                    {
+                        var hdr = new byte[2]; await s.ReadExactlyAsync(hdr, ct).ConfigureAwait(false);
+                        await s.ReadExactlyAsync(new byte[hdr[1]], ct).ConfigureAwait(false);
+                        await s.WriteAsync(new byte[] { 0x05, 0x00 }, ct).ConfigureAwait(false);
+                        var reqHdr = new byte[4]; await s.ReadExactlyAsync(reqHdr, ct).ConfigureAwait(false);
+                        switch (reqHdr[3])
+                        {
+                            case 0x01: await s.ReadExactlyAsync(new byte[4], ct).ConfigureAwait(false); break;
+                            case 0x03:
+                                var lenB = new byte[1]; await s.ReadExactlyAsync(lenB, ct).ConfigureAwait(false);
+                                await s.ReadExactlyAsync(new byte[lenB[0]], ct).ConfigureAwait(false); break;
+                            case 0x04: await s.ReadExactlyAsync(new byte[16], ct).ConfigureAwait(false); break;
+                        }
+                        var pBuf = new byte[2]; await s.ReadExactlyAsync(pBuf, ct).ConfigureAwait(false);
+                        var dstPort = (pBuf[0] << 8) | pBuf[1];
+                        onConnectPort(dstPort);
+                        using var upstream = new TcpClient();
+                        await upstream.ConnectAsync(IPAddress.Loopback, dstPort, ct).ConfigureAwait(false);
+                        await s.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0 }, ct).ConfigureAwait(false);
+                        await using var up = upstream.GetStream();
+                        var c2u = s.CopyToAsync(up, ct); var u2c = up.CopyToAsync(s, ct);
+                        await Task.WhenAny(c2u, u2c).ConfigureAwait(false);
+                        try { await s.FlushAsync(ct).ConfigureAwait(false); } catch { }
+                        await Task.WhenAny(c2u, Task.Delay(200, ct)).ConfigureAwait(false);
+                    }
+                }, ct);
+            }
+        }
+        catch { }
+    }
+
+    private static async Task RunMockUdpDnsServerAsync(
+        UdpClient udp, Dictionary<string, IPAddress> records, System.Collections.Concurrent.ConcurrentBag<string>? queryLog, CancellationToken ct,
+        Dictionary<string, (string Target, IPAddress? DecoyIp, bool NxDomain)>? cnames = null)
+    {
+        static byte[] EncodeDnsName(string domain)
+        {
+            List<byte> buf = [];
+            foreach (var lbl in domain.Split('.', StringSplitOptions.RemoveEmptyEntries)) { var b = Encoding.ASCII.GetBytes(lbl); buf.Add((byte)b.Length); buf.AddRange(b); }
+            buf.Add(0);
+            return [.. buf];
+        }
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var recv = await udp.ReceiveAsync(ct).ConfigureAwait(false);
+                var req = recv.Buffer;
+                if (req.Length < 17) continue;
+                int idx = 12;
+                List<string> labels = [];
+                while (idx < req.Length && req[idx] != 0 && idx + 1 + req[idx] <= req.Length) { labels.Add(Encoding.ASCII.GetString(req, idx + 1, req[idx])); idx += 1 + req[idx]; }
+                if (idx >= req.Length || req[idx] != 0 || idx + 5 > req.Length) continue;
+                var (qtype, qEnd, qname) = ((req[idx + 1] << 8) | req[idx + 2], idx + 5, string.Join('.', labels));
+                queryLog?.Add(qname);
+                byte rcode = 0x83, ancount = 0;
+                List<byte> tail = [];
+                if (records.TryGetValue(qname, out var ip) && ip.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    rcode = 0x80;
+                    if (qtype == 1) { ancount = 1; tail.AddRange([0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, .. ip.GetAddressBytes()]); }
+                }
+                else if (cnames != null && cnames.TryGetValue(qname, out var cn))
+                {
+                    rcode = cn.NxDomain ? (byte)0x83 : (byte)0x80;
+                    var enc = EncodeDnsName(cn.Target);
+                    tail.AddRange([0xC0, 0x0C, 0, 5, 0, 1, 0, 0, 0, 60, (byte)(enc.Length >> 8), (byte)(enc.Length & 0xFF), .. enc]);
+                    ancount = 1;
+                    if (cn.DecoyIp != null && qtype == 1)
+                    {
+                        tail.AddRange([.. enc, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, .. cn.DecoyIp.GetAddressBytes()]);
+                        ancount = 2;
+                    }
+                }
+                byte[] hdr = [req[0], req[1], 0x81, rcode, 0, 1, 0, ancount, 0, 0, 0, 0];
+                byte[] resp = [.. hdr, .. req.AsSpan(12, qEnd - 12), .. tail];
+                await udp.SendAsync(resp, resp.Length, recv.RemoteEndPoint).ConfigureAwait(false);
+            }
+        }
+        catch { }
     }
 
     public void Dispose()

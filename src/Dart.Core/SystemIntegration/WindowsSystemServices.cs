@@ -11,706 +11,337 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Dart.Core.Models;
+using Dart.Core.Runtime;
 using Dart.Core.Storage;
 using Microsoft.Win32;
+using Nic = System.Net.NetworkInformation.NetworkInterface;
+using Sid = System.Security.Principal.SecurityIdentifier;
+using W32 = Dart.Core.SystemIntegration.Win32Native;
+using static System.IO.Path;
+using static Dart.Core.Models.AppConstants;
+using static Dart.Core.Runtime.Rt;
 
 namespace Dart.Core.SystemIntegration;
 
-public static class AdminService
-{
-    private static readonly bool CachedIsAdmin = ComputeIsAdministrator();
-
+public static class AdminService {
+    private static readonly bool CachedIsAdmin = Try(static () => {
+        using var id = WindowsIdentity.GetCurrent(); return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+    });
     public static bool IsAdministrator() => CachedIsAdmin;
 
-    private static bool ComputeIsAdministrator()
-    {
-        try
-        {
-            using var identity = WindowsIdentity.GetCurrent();
-            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
-        }
-        catch { return false; }
-    }
-
-    internal static bool TryRunElevatedProcess(string fileName, string arguments, out int? exitCode, out bool userDeclinedUac, bool hidden = true, int? waitTimeoutMs = null)
-    {
-        exitCode = null;
-        userDeclinedUac = false;
-        try
-        {
-            using var proc = Process.Start(new ProcessStartInfo(fileName, arguments)
-            {
-                Verb = "runas",
-                UseShellExecute = true,
-                WindowStyle = hidden ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal
-            });
-            if (proc == null) return false;
-            if (waitTimeoutMs is int timeoutMs)
-            {
-                if (!proc.WaitForExit(timeoutMs)) return false;
-                exitCode = proc.ExitCode;
-            }
+    internal static bool TryRunElevatedProcess(string fileName, string arguments, out int? exitCode, out bool userDeclinedUac,
+        bool hidden = true, int? waitTimeoutMs = null) {
+        (exitCode, userDeclinedUac) = (null, false);
+        try {
+            var style = hidden ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal;
+            var psi = new ProcessStartInfo(fileName, arguments) { Verb = "runas", UseShellExecute = true, WindowStyle = style };
+            using var p = Process.Start(psi); if (p == null) return false;
+            if (waitTimeoutMs is int ms) { if (!p.WaitForExit(ms)) return false; exitCode = p.ExitCode; }
             return true;
-        }
-        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
-        {
-            userDeclinedUac = true;
-            return false;
-        }
+        } catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { userDeclinedUac = true; return false; }
     }
 
-    public static bool LaunchElevatedHandoff(bool hidden, string? customDataDir = null)
-    {
-        var exePath = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath)) return false;
-
-        var sb = new StringBuilder($"--wait-pid {Environment.ProcessId}");
-        if (hidden) sb.Append(" --hidden");
-        if (!string.IsNullOrWhiteSpace(customDataDir))
-        {
-            var full = Path.GetFullPath(customDataDir);
-            if (full.EndsWith('\\')) full += "\\"; // Escape trailing backslash before closing quote
-            sb.Append($" --data-dir \"{full}\"");
+    public static bool LaunchElevatedHandoff(bool hidden, string? customDataDir = null) {
+        if (Environment.ProcessPath is not { Length: > 0 } exe || !File.Exists(exe)) return false;
+        var args = $"--wait-pid {Environment.ProcessId}{(hidden ? " --hidden" : "")}";
+        if (HasText(customDataDir)) {
+            var full = GetFullPath(customDataDir); args += $" --data-dir \"{(full.EndsWith('\\') ? full + "\\" : full)}\"";
         }
-        return TryRunElevatedProcess(exePath, sb.ToString(), out _, out _, hidden: hidden);
+        return TryRunElevatedProcess(exe, args, out _, out _, hidden: hidden);
     }
-
-    public static void WaitForPreviousInstanceIfRequested(string[] args)
-    {
-        for (var i = 0; i < args.Length - 1; i++)
-        {
-            if (string.Equals(args[i], "--wait-pid", StringComparison.OrdinalIgnoreCase) &&
-                int.TryParse(args[i + 1], out var pid) && pid > 0)
-            {
-                try { using var prev = Process.GetProcessById(pid); prev.WaitForExit(10_000); } catch { }
-                break;
-            }
-        }
+    public static void WaitForPreviousInstanceIfRequested(string[] args) {
+        var i = Array.FindIndex(args, static a => a.Equals("--wait-pid", IC));
+        if (i >= 0 && i + 1 < args.Length && int.TryParse(args[i + 1], out var pid) && pid > 0)
+            Try(() => { using var prev = Process.GetProcessById(pid); prev.WaitForExit(10_000); });
     }
 }
 
-public static partial class TunAdapterService
-{
-    [GeneratedRegex(@"sing-tun|wintun|mihomo|clash|meta|dart", RegexOptions.IgnoreCase)]
+public static partial class TunAdapterService {
+    [GeneratedRegex(@"fletch|sing-tun|wintun|mihomo|clash|meta|dart", RegexOptions.IgnoreCase)]
     private static partial Regex VirtualAdapterRegex();
+    private static bool Matches(string n, string t) => n.Equals(t, IC) || n.StartsWith(t + " ", IC);
+    public static bool IsDartTunAdapter(Nic nic) =>
+        VirtualAdapterRegex().IsMatch(nic.Description) && (Matches(nic.Name, TunDeviceName) || Matches(nic.Name, TunDisplayName));
+    public static bool HasActiveTunInterface() => Try(static () =>
+        Nic.GetAllNetworkInterfaces().Any(static n => n.OperationalStatus == OperationalStatus.Up && IsDartTunAdapter(n)));
+    public static Guid ComputeDeterministicWintunGuid(string deviceName) => new(MD5.HashData(Utf8.GetBytes("wintun" + deviceName)));
 
-    public static bool IsDartTunAdapter(NetworkInterface nic)
-    {
-        if (!VirtualAdapterRegex().IsMatch(nic.Description)) return false;
-        if (string.Equals(nic.Name, AppConstants.TunDeviceName, StringComparison.OrdinalIgnoreCase) ||
-            nic.Name.StartsWith(AppConstants.TunDeviceName + " ", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(nic.Name, AppConstants.TunDisplayName, StringComparison.OrdinalIgnoreCase) ||
-            nic.Name.StartsWith(AppConstants.TunDisplayName + " ", StringComparison.OrdinalIgnoreCase))
-            return true;
-        return AppConstants.LegacyTunAdapterNames.Any(legacy => string.Equals(nic.Name, legacy, StringComparison.OrdinalIgnoreCase));
-    }
+    private static (string Tun, string Fake, long At) _subnetCache;
+    static TunAdapterService() => Try(static () => NetworkChange.NetworkAddressChanged += static (_, _) => _subnetCache = default);
 
-    public static bool HasActiveTunInterface()
-    {
-        try { return NetworkInterface.GetAllNetworkInterfaces().Any(nic => nic.OperationalStatus == OperationalStatus.Up && IsDartTunAdapter(nic)); }
-        catch { return false; }
-    }
-
-    /// <summary>Picks a conflict-free RFC 2544 TUN IPv4 /30 address and aligned Fake-IP /16 range.</summary>
-    public static (string TunInet4Cidr, string FakeIpRange) ResolveAvailableTunSubnet()
-    {
-        var usedPrefixes = new HashSet<string>(StringComparer.Ordinal);
-        try
-        {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (nic.OperationalStatus != OperationalStatus.Up || IsDartTunAdapter(nic)) continue;
-                foreach (var ua in nic.GetIPProperties().UnicastAddresses)
-                {
-                    if (ua.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
-                    var b = ua.Address.GetAddressBytes();
-                    if (b.Length == 4) { usedPrefixes.Add($"{b[0]}.{b[1]}.{b[2]}"); usedPrefixes.Add($"{b[0]}.{b[1]}"); }
-                }
-            }
-        }
-        catch { }
-
-        if (!usedPrefixes.Contains("198.18.0") && !usedPrefixes.Contains("198.18")) return ("198.18.0.1/30", "198.18.0.1/16");
-        if (!usedPrefixes.Contains("198.19.0") && !usedPrefixes.Contains("198.19")) return ("198.19.0.1/30", "198.19.0.1/16");
-        foreach (var third in (ReadOnlySpan<int>)[4, 8, 16, 32, 64])
-            if (!usedPrefixes.Contains($"198.19.{third}")) return ($"198.19.{third}.1/30", "198.19.0.1/16");
-        return ("198.19.128.1/30", "198.19.0.1/16");
-    }
-
-    /// <summary>Computes the deterministic Wintun software device GUID generated by sing-tun: <c>MD5("wintun" + deviceName)</c>.</summary>
-    public static Guid ComputeDeterministicWintunGuid(string deviceName) =>
-        new(MD5.HashData(Encoding.UTF8.GetBytes("wintun" + deviceName)));
-
-    /// <summary>Removes wedged/disconnected Dart-only Wintun device nodes during <c>DartTunService</c> install.</summary>
-    public static async Task CleanupBrokenDartTunAdaptersAsync()
-    {
-        if (!AdminService.IsAdministrator()) return;
-        try
-        {
-            var activeGuids = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n => n.OperationalStatus == OperationalStatus.Up)
-                .Select(n => n.Id?.Trim() ?? "")
-                .Where(id => id.Length > 0)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var name in AppConstants.LegacyTunAdapterNames.Prepend(AppConstants.TunDeviceName).Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                var guidStr = "{" + ComputeDeterministicWintunGuid(name).ToString().ToUpperInvariant() + "}";
-                if (activeGuids.Contains(guidStr)) continue;
-                var instanceId = $@"SWD\Wintun\{guidStr}";
-                using var enumKey = Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\{instanceId}", writable: false);
-                if (enumKey != null) await RunToolWithCodeAsync("pnputil.exe", $"/remove-device \"{instanceId}\"", 5000).ConfigureAwait(false);
-            }
-        }
-        catch { }
-    }
-
-    internal static async Task<(int ExitCode, string Output)> RunToolWithCodeAsync(string fileName, string arguments, int timeoutMs)
-    {
-        using var cts = new CancellationTokenSource(timeoutMs);
-        using var proc = Process.Start(new ProcessStartInfo(fileName, arguments)
-        {
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
+    public static (string TunInet4Cidr, string FakeIpRange) ResolveAvailableTunSubnet() {
+        var now = Environment.TickCount64;
+        var cached = _subnetCache;
+        if (cached.Tun != null && now - cached.At < 2_000) return (cached.Tun, cached.Fake);
+        bool u18 = false, u19 = false; int u19Mask = 0;
+        Try(() => {
+            Span<byte> b = stackalloc byte[4];
+            foreach (var nic in Nic.GetAllNetworkInterfaces())
+                if (nic.OperationalStatus == OperationalStatus.Up && !IsDartTunAdapter(nic))
+                    foreach (var ua in nic.GetIPProperties().UnicastAddresses)
+                        if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
+                            && ua.Address.TryWriteBytes(b, out var w) && w == 4 && b[0] == 198) {
+                            if (b[1] == 18) u18 = true;
+                            else if (b[1] == 19) {
+                                u19 = true;
+                                if (b[2] is 4 or 8 or 16 or 32 or 64) u19Mask |= b[2];
+                            }
+                        }
         });
-        if (proc == null) return (-1, "");
-        try
-        {
-            var outTask = proc.StandardOutput.ReadToEndAsync(cts.Token);
-            var errTask = proc.StandardError.ReadToEndAsync(cts.Token);
-            await Task.WhenAll(outTask, errTask, proc.WaitForExitAsync(cts.Token)).ConfigureAwait(false);
-            return (proc.ExitCode, outTask.Result);
-        }
-        catch (OperationCanceledException)
-        {
-            try { if (!proc.HasExited) proc.Kill(); } catch { }
-            return (-1, "");
-        }
+        (string Tun, string Fake) res = !u18 ? ("198.18.0.1/30", "198.18.0.1/16")
+            : !u19 ? ("198.19.0.1/30", "198.19.0.1/16")
+            : (u19Mask & 4) == 0 ? ("198.19.4.1/30", "198.19.0.1/16")
+            : (u19Mask & 8) == 0 ? ("198.19.8.1/30", "198.19.0.1/16")
+            : (u19Mask & 16) == 0 ? ("198.19.16.1/30", "198.19.0.1/16")
+            : (u19Mask & 32) == 0 ? ("198.19.32.1/30", "198.19.0.1/16")
+            : (u19Mask & 64) == 0 ? ("198.19.64.1/30", "198.19.0.1/16") : ("198.19.128.1/30", "198.19.0.1/16");
+        _subnetCache = (res.Tun, res.Fake, now); return res;
     }
+    public static Task CleanupBrokenDartTunAdaptersAsync() =>
+        !AdminService.IsAdministrator() ? Task.CompletedTask : TryAsync(async () => {
+        var active = Nic.GetAllNetworkInterfaces().Where(static n => n.OperationalStatus == OperationalStatus.Up && HasText(n.Id))
+            .Select(static n => n.Id.Trim()).ToHashSet(ScIc);
+        var guid = "{" + ComputeDeterministicWintunGuid(TunDeviceName).ToString().ToUpperInvariant() + "}";
+        var id = $@"SWD\Wintun\{guid}";
+        using var k = !active.Contains(guid) ? Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\{id}", false) : null;
+        if (k != null) await CA(CoreManager.RunCapturedProcessAsync("pnputil.exe", ["/remove-device", id], 5000));
+    });
 }
 
-public static class AutoLaunchService
-{
-    internal const string RunSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    internal const string RunValueName = "DartNetworkControl";
-
-    public static async Task<bool> ApplyAsync(bool enable, bool silent, bool elevatedForTun, bool interactive)
-    {
-        var exePath = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(exePath)) return false;
-
-        if (!enable)
-        {
-            var regOk = RemoveRegistryRun();
-            var taskOk = await DeleteScheduledTaskAsync(interactive).ConfigureAwait(false);
-            return regOk && taskOk;
-        }
-
-        if (await TryRegisterScheduledTaskAsync(exePath, silent, elevatedForTun, interactive).ConfigureAwait(false))
-        {
-            RemoveRegistryRun();
-            return true;
-        }
-
-        return !elevatedForTun && !await ScheduledTaskExistsAsync().ConfigureAwait(false) && SetRegistryRun(exePath, silent);
+public static class AutoLaunchService {
+    internal const string RunSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunValueName = "DartNetworkControl";
+    public static async Task<bool> ApplyAsync(bool enable, bool silent, bool elevatedForTun, bool interactive) {
+        if (Environment.ProcessPath is not { Length: > 0 } exe) return false;
+        if (!enable) return EditRunKey(null) & await CA(DeleteTaskAsync(interactive));
+        if (await CA(TryRegisterTaskAsync(exe, silent, elevatedForTun, interactive))) { EditRunKey(null); return true; }
+        return !elevatedForTun && !await CA(Task.Run(static () => TaskSchedulerCom.TaskExists(AutoStartTaskName)))
+            && EditRunKey(silent ? $"\"{exe}\" --hidden" : $"\"{exe}\"");
     }
-
-    public static async Task ReconcileOnBootAsync(bool enable, bool silent, bool elevatedForTun)
-    {
-        try { await ApplyAsync(enable, silent, elevatedForTun, interactive: false).ConfigureAwait(false); } catch { }
-    }
-
-    public static string BuildTaskXml(string exePath, bool silent, bool elevated)
-    {
-        string rawUserId;
-        try { using var identity = WindowsIdentity.GetCurrent(); rawUserId = identity.User?.Value ?? ""; }
-        catch { rawUserId = ""; }
-        if (string.IsNullOrWhiteSpace(rawUserId))
-        {
-            var domain = string.IsNullOrWhiteSpace(Environment.UserDomainName) ? Environment.MachineName : Environment.UserDomainName;
-            rawUserId = $"{domain}\\{Environment.UserName}";
-        }
-        var userId = SecurityElement.Escape(rawUserId);
-        var trimmedExe = exePath.Trim().Trim('"');
-        var escapedExe = SecurityElement.Escape(trimmedExe.Contains(' ') ? $"\"{trimmedExe}\"" : trimmedExe);
-        var runLevel = elevated ? "HighestAvailable" : "LeastPrivilege";
-        var argsTag = silent ? "<Arguments>--hidden</Arguments>" : "";
-
+    public static Task ReconcileOnBootAsync(bool enable, bool silent, bool elevatedForTun) =>
+        TryAsync(() => ApplyAsync(enable, silent, elevatedForTun, false));
+    public static string BuildTaskXml(string exePath, bool silent, bool elevated) {
+        var raw = Try(static () => { using var id = WindowsIdentity.GetCurrent(); return id.User?.Value ?? ""; }, "");
+        var dom = Blank(Environment.UserDomainName) ? Environment.MachineName : Environment.UserDomainName;
+        var (uid, tr) = (SecurityElement.Escape(Blank(raw) ? $"{dom}\\{Environment.UserName}" : raw), exePath.Trim().Trim('"'));
+        var exe = SecurityElement.Escape(tr.Contains(' ') ? $"\"{tr}\"" : tr);
+        var lvl = elevated ? "HighestAvailable" : "LeastPrivilege";
+        var argsXml = silent ? "<Arguments>--hidden</Arguments>" : "";
         return $"""
-            <?xml version="1.0" encoding="UTF-16"?>
-            <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-              <Triggers>
-                <LogonTrigger>
-                  <Enabled>true</Enabled>
-                  <UserId>{userId}</UserId>
-                </LogonTrigger>
-              </Triggers>
-              <Principals>
-                <Principal id="Author">
-                  <UserId>{userId}</UserId>
-                  <LogonType>InteractiveToken</LogonType>
-                  <RunLevel>{runLevel}</RunLevel>
-                </Principal>
-              </Principals>
-              <Settings>
-                <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-                <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-                <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-                <AllowHardTerminate>false</AllowHardTerminate>
-                <StartWhenAvailable>true</StartWhenAvailable>
-                <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-                <IdleSettings>
-                  <StopOnIdleEnd>false</StopOnIdleEnd>
-                  <RestartOnIdle>false</RestartOnIdle>
-                </IdleSettings>
-                <AllowStartOnDemand>true</AllowStartOnDemand>
-                <Enabled>true</Enabled>
-                <Hidden>false</Hidden>
-                <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-                <Priority>4</Priority>
-              </Settings>
-              <Actions Context="Author">
-                <Exec>
-                  <Command>{escapedExe}</Command>
-                  {argsTag}
-                </Exec>
-              </Actions>
-            </Task>
+            <?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+            <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{uid}</UserId></LogonTrigger></Triggers>
+            <Principals><Principal id="Author"><UserId>{uid}</UserId><LogonType>InteractiveToken</LogonType>
+            <RunLevel>{lvl}</RunLevel></Principal></Principals>
+            <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+            <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+            <AllowHardTerminate>false</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable>
+            <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand>
+            <Enabled>true</Enabled><Hidden>false</Hidden>
+            <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+            <ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>
+            <Actions Context="Author"><Exec><Command>{exe}</Command>{argsXml}</Exec></Actions></Task>
             """;
     }
-
-    private static async Task<bool> TryRegisterScheduledTaskAsync(string exePath, bool silent, bool elevated, bool interactive)
-    {
-        if (await TaskMatchesCurrentAsync(exePath, silent, elevated).ConfigureAwait(false)) return true;
-        if (elevated && !AdminService.IsAdministrator() && !interactive) return false;
-        try
-        {
+    private static async Task<bool> TryRegisterTaskAsync(string exePath, bool silent, bool elevated, bool interactive) {
+        if (await CA(Task.Run(() => TaskMatchesCurrent(AutoStartTaskName, exePath, silent, elevated)))) return true;
+        var isAdmin = AdminService.IsAdministrator(); if (elevated && !isAdmin && !interactive) return false;
+        return await CA(TryAsync(async () => {
             var xml = BuildTaskXml(exePath, silent, elevated);
-            if (elevated && !AdminService.IsAdministrator()) return RunElevatedSchtasksRegister(xml);
-
-            var hr = await Task.Run(() => TaskSchedulerCom.RegisterTask(AppConstants.AutoStartTaskName, xml)).ConfigureAwait(false);
-            if (hr >= 0) return true;
-            // Older Dart builds registered \Dart-AutoStart with HighestAvailable, causing E_ACCESSDENIED when unelevated
-            return hr == Win32Native.E_ACCESSDENIED && interactive && !AdminService.IsAdministrator() && RunElevatedSchtasksRegister(xml);
-        }
-        catch { return false; }
+            if (elevated && !isAdmin) return RunSchtasksReg(xml);
+            var hr = await CA(Task.Run(() => TaskSchedulerCom.RegisterTask(AutoStartTaskName, xml)));
+            return hr >= 0 || (hr == W32.E_ACCESSDENIED && interactive && !isAdmin && RunSchtasksReg(xml));
+        }));
     }
-
-    /// <summary>Migrates any existing legacy <c>HighestAvailable</c> or stale-path <c>\Dart-AutoStart</c> task to <paramref name="exePath"/> with <c>LeastPrivilege</c>.</summary>
-    public static void TryMigrateExistingTaskForInstalledExe(string exePath)
-    {
-        if (string.IsNullOrWhiteSpace(exePath)) return;
-        try
-        {
-            if (!TryReadRegisteredTaskInfo(AppConstants.AutoStartTaskName, out var cmd, out var args, out var runLevel, out _)) return;
-            if (string.Equals(cmd, exePath, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(runLevel, "LeastPrivilege", StringComparison.OrdinalIgnoreCase)) return;
-
-            var updatedXml = BuildTaskXml(exePath, args.Contains("--hidden", StringComparison.OrdinalIgnoreCase), elevated: false);
-            if (TaskSchedulerCom.RegisterTask(AppConstants.AutoStartTaskName, updatedXml) >= 0) RemoveRegistryRun();
-        }
-        catch { }
+    internal static bool TaskMatchesCurrent(string taskName, string exePath, bool silent, bool elevated) => Try(() => {
+        if (!TaskSchedulerCom.TryGetTaskXml(taskName, out var xml)) return false;
+        var doc = XDocument.Parse(xml); var ns = doc.Root?.Name.Namespace ?? XNamespace.None;
+        string? El(string n, string? c = null) =>
+            (c == null ? doc.Descendants(ns + n) : doc.Descendants(ns + n).Elements(ns + c)).FirstOrDefault()?.Value;
+        if (EqIc(El("LogonTrigger", "Enabled"), "false") || EqIc(El("Settings", "Enabled"), "false")) return false;
+        var lvl = El("RunLevel")?.Trim();
+        return (El("Command")?.Trim().Trim('"') ?? "").Equals(exePath, IC)
+            && (El("Arguments")?.Trim() ?? "").Equals(silent ? "--hidden" : "", Ord)
+            && (string.IsNullOrEmpty(lvl) ? "LeastPrivilege" : lvl).Equals(elevated ? "HighestAvailable" : "LeastPrivilege", IC);
+    });
+    private static async Task<bool> DeleteTaskAsync(bool interactive) {
+        var hr = await CA(Task.Run(static () => TaskSchedulerCom.DeleteTask(AutoStartTaskName)));
+        return hr >= 0 || hr is W32.HRESULT_FILE_NOT_FOUND or W32.HRESULT_PATH_NOT_FOUND
+            || (hr == W32.E_ACCESSDENIED && interactive && !AdminService.IsAdministrator()
+                && RunSchtasks($"/delete /tn \"{AutoStartTaskName}\" /f"));
     }
-
-    private static Task<bool> TaskMatchesCurrentAsync(string exePath, bool silent, bool elevated) =>
-        Task.Run(() => TaskMatchesCurrent(AppConstants.AutoStartTaskName, exePath, silent, elevated));
-
-    internal static bool TaskMatchesCurrent(string taskName, string exePath, bool silent, bool elevated)
-    {
-        try
-        {
-            if (!TryReadRegisteredTaskInfo(taskName, out var cmd, out var args, out var runLevel, out var enabled) || !enabled)
-                return false;
-            return string.Equals(cmd, exePath, StringComparison.OrdinalIgnoreCase) &&
-                   string.Equals(args, silent ? "--hidden" : "", StringComparison.Ordinal) &&
-                   string.Equals(runLevel, elevated ? "HighestAvailable" : "LeastPrivilege", StringComparison.OrdinalIgnoreCase);
-        }
-        catch { return false; }
+    private static bool RunSchtasksReg(string xml) {
+        var tmp = Combine(GetTempPath(), $"dart-autostart-{Environment.ProcessId}-{Guid.NewGuid():N}.xml");
+        try {
+            File.WriteAllText(tmp, xml, new UnicodeEncoding(false, true));
+            return RunSchtasks($"/create /tn \"{AutoStartTaskName}\" /xml \"{tmp}\" /f");
+        } catch { return false; } finally { FileUtils.TryDelete(tmp); }
     }
-
-    private static bool TryReadRegisteredTaskInfo(string taskName, out string cmd, out string args, out string runLevel, out bool enabled)
-    {
-        cmd = args = runLevel = "";
-        enabled = false;
-        if (!TaskSchedulerCom.TryGetTaskXml(taskName, out var xmlText)) return false;
-
-        var doc = XDocument.Parse(xmlText);
-        var ns = doc.Root?.Name.Namespace ?? XNamespace.None;
-        var triggerEnabled = doc.Descendants(ns + "LogonTrigger").Elements(ns + "Enabled").FirstOrDefault()?.Value;
-        var settingsEnabled = doc.Descendants(ns + "Settings").Elements(ns + "Enabled").FirstOrDefault()?.Value;
-        enabled = !string.Equals(triggerEnabled, "false", StringComparison.OrdinalIgnoreCase) &&
-                  !string.Equals(settingsEnabled, "false", StringComparison.OrdinalIgnoreCase);
-        cmd = doc.Descendants(ns + "Command").FirstOrDefault()?.Value?.Trim().Trim('"') ?? "";
-        args = doc.Descendants(ns + "Arguments").FirstOrDefault()?.Value?.Trim() ?? "";
-        var level = doc.Descendants(ns + "RunLevel").FirstOrDefault()?.Value?.Trim();
-        runLevel = string.IsNullOrEmpty(level) ? "LeastPrivilege" : level;
+    private static bool RunSchtasks(string args) =>
+        Try(() => AdminService.TryRunElevatedProcess("schtasks.exe", args, out var c, out _, waitTimeoutMs: 10_000) && c == 0);
+    private static bool EditRunKey(string? value) => Try(() => {
+        using var k = Registry.CurrentUser.OpenSubKey(RunSubKey, true)
+            ?? (value != null ? Registry.CurrentUser.CreateSubKey(RunSubKey, true) : null);
+        if (value != null) k?.SetValue(RunValueName, value, RegistryValueKind.String); else k?.DeleteValue(RunValueName, false);
         return true;
-    }
-
-    private static Task<bool> ScheduledTaskExistsAsync() =>
-        Task.Run(() => TaskSchedulerCom.TaskExists(AppConstants.AutoStartTaskName));
-
-    private static async Task<bool> DeleteScheduledTaskAsync(bool interactive)
-    {
-        var hr = await Task.Run(() => TaskSchedulerCom.DeleteTask(AppConstants.AutoStartTaskName)).ConfigureAwait(false);
-        if (hr >= 0 || hr is Win32Native.HRESULT_FILE_NOT_FOUND or Win32Native.HRESULT_PATH_NOT_FOUND) return true;
-        return hr == Win32Native.E_ACCESSDENIED && interactive && !AdminService.IsAdministrator() &&
-               RunElevatedSchtasks($"/delete /tn \"{AppConstants.AutoStartTaskName}\" /f");
-    }
-
-    private static bool RunElevatedSchtasksRegister(string xml)
-    {
-        var tempXml = Path.Combine(Path.GetTempPath(), $"dart-autostart-{Environment.ProcessId}-{Guid.NewGuid():N}.xml");
-        try
-        {
-            File.WriteAllText(tempXml, xml, new UnicodeEncoding(bigEndian: false, byteOrderMark: true));
-            return RunElevatedSchtasks($"/create /tn \"{AppConstants.AutoStartTaskName}\" /xml \"{tempXml}\" /f");
-        }
-        catch { return false; }
-        finally { FileUtils.TryDelete(tempXml); }
-    }
-
-    private static bool RunElevatedSchtasks(string args)
-    {
-        try { return AdminService.TryRunElevatedProcess("schtasks.exe", args, out var exitCode, out _, waitTimeoutMs: 10_000) && exitCode == 0; }
-        catch { return false; }
-    }
-
-    private static bool SetRegistryRun(string exePath, bool silent)
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(RunSubKey, writable: true)
-                ?? Registry.CurrentUser.CreateSubKey(RunSubKey, writable: true);
-            key.SetValue(RunValueName, silent ? $"\"{exePath}\" --hidden" : $"\"{exePath}\"", RegistryValueKind.String);
-            return true;
-        }
-        catch { return false; }
-    }
-
-    private static bool RemoveRegistryRun()
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(RunSubKey, writable: true);
-            key?.DeleteValue(RunValueName, throwOnMissingValue: false);
-            return true;
-        }
-        catch { return false; }
-    }
+    });
 }
 
-public sealed partial class UwpLoopbackService
-{
-    private const string MappingsSubKey = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
-
-    private readonly SemaphoreSlim _gate = new(1, 1);
-    private List<UwpAppItem>? _cached;
-    private long _cachedAt;
-
-    [GeneratedRegex(@"^S-1-15-2-[0-9-]+$", RegexOptions.IgnoreCase)]
-    internal static partial Regex ValidSidRegex();
-
-    public static string DeriveSidFromFamilyName(string packageFamilyName)
-    {
-        Span<byte> hash = stackalloc byte[32];
-        SHA256.HashData(Encoding.Unicode.GetBytes(packageFamilyName.Trim().ToLowerInvariant()), hash);
-        var parts = new uint[7];
-        for (var i = 0; i < 7; i++) parts[i] = BinaryPrimitives.ReadUInt32LittleEndian(hash.Slice(i * 4, 4));
+public sealed partial class UwpLoopbackService {
+    private const string MappingsSubKey =
+        @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
+    private readonly record struct UwpMeta(string? DisplayName, string? Moniker, string? PackageFullName);
+    private readonly SemaphoreSlim _gate = new(1, 1); private List<UwpAppItem>? _cached; private long _cachedAt;
+    [GeneratedRegex(@"^S-1-15-2-[0-9-]+$", RegexOptions.IgnoreCase)] internal static partial Regex ValidSidRegex();
+    public void TrimCache() { if (_gate.Wait(0)) try { _cached = null; } finally { _gate.Release(); } }
+    private static string? PtrStr(nint p) => p != 0 ? Marshal.PtrToStringUni(p) : null;
+    private static bool IsUsable(string? s) =>
+        HasText(s) && !s.TrimStart().StartsWith('@') && !s.TrimStart().StartsWith("ms-resource:", IC);
+    private static UwpAppItem Clone(UwpAppItem x) => new() {
+        Sid = x.Sid, Name = x.Name, Moniker = x.Moniker, PackageFullName = x.PackageFullName, IsSystem = x.IsSystem, Exempt = x.Exempt
+    };
+    private async Task<T> WithGateAsync<T>(Func<Task<T>> body) {
+        await CA(_gate.WaitAsync()); try { return await CA(body()); } finally { _gate.Release(); }
+    }
+    public static string DeriveSidFromFamilyName(string packageFamilyName) {
+        Span<byte> h = stackalloc byte[32]; SHA256.HashData(Encoding.Unicode.GetBytes(packageFamilyName.Trim().ToLowerInvariant()), h);
+        var parts = new uint[7]; for (var i = 0; i < 7; i++) parts[i] = BinaryPrimitives.ReadUInt32LittleEndian(h.Slice(i * 4, 4));
         return "S-1-15-2-" + string.Join('-', parts);
     }
-
-    public async Task<List<UwpAppItem>> ListAppsAsync(bool force = false)
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if (!force && _cached != null && now - _cachedAt < 300_000) return _cached.Select(CloneItem).ToList();
-
-            var merged = new Dictionary<string, (string? DisplayName, string? Moniker, string? PackageFullName)>(StringComparer.OrdinalIgnoreCase);
-            EnumerateFirewallContainers(merged);
-            EnumerateRegistryMappings(merged);
-
-            var exemptSet = QueryExemptSidsNative();
-            foreach (var sid in exemptSet) merged.TryAdd(sid, (null, null, null));
-
-            var items = new List<UwpAppItem>(merged.Count);
-            foreach (var (sid, meta) in merged)
-            {
-                var display = IsUsableDisplayName(meta.DisplayName) ? meta.DisplayName!.Trim() : null;
-                var fallbackPkg = (meta.PackageFullName ?? meta.Moniker ?? "").Split('_')[0];
-                var name = !string.IsNullOrEmpty(display) ? display : (!string.IsNullOrEmpty(fallbackPkg) ? fallbackPkg : sid);
-                items.Add(new UwpAppItem
-                {
-                    Sid = sid,
-                    Name = name,
-                    Moniker = meta.Moniker,
-                    PackageFullName = meta.PackageFullName,
-                    IsSystem = IsSystemAppContainer(name, $"{meta.Moniker} {meta.PackageFullName}"),
-                    Exempt = exemptSet.Contains(sid)
-                });
-            }
-
-            foreach (var dupGroup in items.GroupBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1))
-                foreach (var item in dupGroup)
-                {
-                    var tail = item.PackageFullName ?? item.Moniker ?? ("…" + item.Sid.Split('-').LastOrDefault());
-                    if (tail.Length > 48) tail = tail[..47] + "…";
-                    item.Name = $"{item.Name} ({tail})";
-                }
-
-            items.Sort((a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(a.Name, b.Name));
-            _cached = items;
-            _cachedAt = now;
-            return items.Select(CloneItem).ToList();
+    public Task<List<UwpAppItem>> ListAppsAsync(bool force = false) => WithGateAsync(() => {
+        var now = NowMs();
+        if (!force && _cached != null && now - _cachedAt < 300_000)
+            return Task.FromResult<List<UwpAppItem>>([.. _cached.Select(Clone)]);
+        Dictionary<string, UwpMeta> merged = new(ScIc); EnumFirewall(merged); EnumRegistry(merged);
+        var exempt = QueryExemptSidsNative(); foreach (var sid in exempt) merged.TryAdd(sid, default);
+        var items = new List<UwpAppItem>(merged.Count);
+        foreach (var (sid, m) in merged) {
+            var fb = (m.PackageFullName ?? m.Moniker ?? "").Split('_')[0];
+            var name = IsUsable(m.DisplayName) ? m.DisplayName!.Trim() : fb.Length > 0 ? fb : sid;
+            items.Add(new() { Sid = sid, Name = name, Moniker = m.Moniker, PackageFullName = m.PackageFullName,
+                IsSystem = IsSystemAppContainer(name, $"{m.Moniker} {m.PackageFullName}"), Exempt = exempt.Contains(sid) });
         }
-        finally { _gate.Release(); }
-    }
-
-    public async Task ApplyExemptionsAsync(IEnumerable<string> sids)
-    {
+        foreach (var dup in items.GroupBy(static x => x.Name, ScIc).Where(static g => g.Count() > 1))
+            foreach (var it in dup) {
+                var tail = it.PackageFullName ?? it.Moniker ?? ("…" + it.Sid.Split('-').LastOrDefault());
+                it.Name = $"{it.Name} ({(tail.Length > 48 ? tail[..47] + "…" : tail)})";
+            }
+        items.Sort(static (a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(a.Name, b.Name));
+        (_cached, _cachedAt) = (items, now); return Task.FromResult<List<UwpAppItem>>([.. items.Select(Clone)]);
+    });
+    public Task ApplyExemptionsAsync(IEnumerable<string> sids) {
         var parsed = ParseValidAppContainerSids(sids);
-        var validNext = parsed.Select(x => x.Sid).ToList();
-
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            if (QueryExemptSidsNative().SetEquals(validNext)) return;
-            try { await Task.Run(() => ApplyExemptionsNative(parsed)).ConfigureAwait(false); }
-            finally { _cached = null; }
+        return WithGateAsync(async () => {
+            if (!QueryExemptSidsNative().SetEquals(parsed.Select(static x => x.Sid)))
+                try { await CA(Task.Run(() => ApplyExemptionsNative(parsed))); } finally { _cached = null; }
+            return 0;
+        });
+    }
+    internal static List<(string Sid, byte[] BinarySid)> ParseValidAppContainerSids(IEnumerable<string> sids) {
+        HashSet<string> seen = new(ScIc); List<(string Sid, byte[] BinarySid)> res = [];
+        foreach (var raw in sids) {
+            var t = raw?.Trim() ?? ""; if (t.Length == 0 || !ValidSidRegex().IsMatch(t) || !seen.Add(t)) continue;
+            Try(() => {
+                var sid = new Sid(t); if (!sid.Value.Equals(t, IC)) return;
+                var bytes = new byte[sid.BinaryLength]; sid.GetBinaryForm(bytes, 0); res.Add((sid.Value, bytes));
+            });
         }
-        finally { _gate.Release(); }
+        return res;
     }
-
-    internal static List<(string Sid, byte[] BinarySid)> ParseValidAppContainerSids(IEnumerable<string> sids)
-    {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var result = new List<(string Sid, byte[] BinarySid)>();
-        foreach (var raw in sids)
-        {
-            if (string.IsNullOrWhiteSpace(raw)) continue;
-            var trimmed = raw.Trim();
-            if (!ValidSidRegex().IsMatch(trimmed) || !seen.Add(trimmed)) continue;
-            try
-            {
-                var sid = new SecurityIdentifier(trimmed);
-                if (!string.Equals(sid.Value, trimmed, StringComparison.OrdinalIgnoreCase)) continue;
-                var bytes = new byte[sid.BinaryLength];
-                sid.GetBinaryForm(bytes, 0);
-                result.Add((sid.Value, bytes));
-            }
-            catch { }
-        }
-        return result;
-    }
-
-    private static unsafe void ApplyExemptionsNative(IReadOnlyList<(string Sid, byte[] BinarySid)> entries)
-    {
-        if (entries.Count == 0)
-        {
-            var clearRes = Win32Native.NetworkIsolationSetAppContainerConfig(0, 0);
-            if (clearRes != 0) throw new Win32Exception((int)clearRes, $"NetworkIsolationSetAppContainerConfig failed with error {clearRes}.");
-            return;
-        }
-
-        nint arrayPtr = 0;
-        var sidPtrs = new List<nint>(entries.Count);
-        try
-        {
-            arrayPtr = Marshal.AllocHGlobal(entries.Count * sizeof(Win32Native.SID_AND_ATTRIBUTES));
-            var arr = (Win32Native.SID_AND_ATTRIBUTES*)arrayPtr;
-            for (var i = 0; i < entries.Count; i++)
-            {
-                var bin = entries[i].BinarySid;
-                var sidPtr = Marshal.AllocHGlobal(bin.Length);
-                sidPtrs.Add(sidPtr);
-                Marshal.Copy(bin, 0, sidPtr, bin.Length);
-                arr[i] = new Win32Native.SID_AND_ATTRIBUTES { Sid = sidPtr, Attributes = 0 };
-            }
-            var res = Win32Native.NetworkIsolationSetAppContainerConfig((uint)entries.Count, arrayPtr);
-            if (res != 0) throw new Win32Exception((int)res, $"NetworkIsolationSetAppContainerConfig failed with error {res}.");
-        }
-        finally
-        {
-            foreach (var ptr in sidPtrs) Marshal.FreeHGlobal(ptr);
-            if (arrayPtr != 0) Marshal.FreeHGlobal(arrayPtr);
-        }
-    }
-
-    public void TrimCache()
-    {
-        if (!_gate.Wait(0)) return;
-        try { _cached = null; }
-        finally { _gate.Release(); }
-    }
-
-    private static unsafe void EnumerateFirewallContainers(Dictionary<string, (string? DisplayName, string? Moniker, string? PackageFullName)> map)
-    {
-        nint pContainers = 0;
-        try
-        {
-            // Pass flags = 0 (do NOT pass NETISO_FLAG_FORCE_COMPUTE_BINARIES, which walks all disk binaries across 300+ packages and stalls 1-2.5s)
-            var res = Win32Native.NetworkIsolationEnumAppContainers(0, out var count, out pContainers);
-            if (res != 0 || pContainers == 0 || count == 0) return;
-
-            var stride = Unsafe.SizeOf<Win32Native.INET_FIREWALL_APP_CONTAINER>();
-            for (var i = 0; i < count; i++)
-            {
-                var ac = Unsafe.ReadUnaligned<Win32Native.INET_FIREWALL_APP_CONTAINER>((void*)(pContainers + i * stride));
-                if (ac.appContainerSid == 0) continue;
-                string sid;
-                try { sid = new SecurityIdentifier(ac.appContainerSid).Value; } catch { continue; }
-                if (!ValidSidRegex().IsMatch(sid)) continue;
-
-                MergeContainer(map, sid,
-                    ac.displayName != 0 ? Marshal.PtrToStringUni(ac.displayName) : null,
-                    ac.appContainerName != 0 ? Marshal.PtrToStringUni(ac.appContainerName) : null,
-                    ac.packageFullName != 0 ? Marshal.PtrToStringUni(ac.packageFullName) : null);
-            }
-        }
-        catch { }
-        finally { if (pContainers != 0) Win32Native.NetworkIsolationFreeAppContainers(pContainers); }
-    }
-
-    private static void EnumerateRegistryMappings(Dictionary<string, (string? DisplayName, string? Moniker, string? PackageFullName)> map)
-    {
-        try
-        {
-            using var root = Registry.CurrentUser.OpenSubKey(MappingsSubKey, writable: false);
-            if (root == null) return;
-            foreach (var subName in root.GetSubKeyNames())
-            {
-                if (!ValidSidRegex().IsMatch(subName)) continue;
-                using var sub = root.OpenSubKey(subName, writable: false);
-                if (sub != null) MergeContainer(map, subName, sub.GetValue("DisplayName") as string, sub.GetValue("Moniker") as string, null);
-            }
-        }
-        catch { }
-    }
-
-    private static void MergeContainer(Dictionary<string, (string? DisplayName, string? Moniker, string? PackageFullName)> map, string sid, string? display, string? moniker, string? pkgFull)
-    {
-        map.TryGetValue(sid, out var cur);
-        map[sid] = (
-            IsUsableDisplayName(cur.DisplayName) ? cur.DisplayName : (IsUsableDisplayName(display) ? display : cur.DisplayName),
-            !string.IsNullOrWhiteSpace(cur.Moniker) ? cur.Moniker : moniker,
-            !string.IsNullOrWhiteSpace(cur.PackageFullName) ? cur.PackageFullName : pkgFull);
-    }
-
-    private static bool IsUsableDisplayName(string? s) =>
-        !string.IsNullOrWhiteSpace(s) && !s.TrimStart().StartsWith('@') && !s.TrimStart().StartsWith("ms-resource:", StringComparison.OrdinalIgnoreCase);
-
-    internal static bool IsSystemAppContainer(string name, string combinedMeta)
-    {
-        if (combinedMeta.Contains("cw5n1h2txyewy", StringComparison.OrdinalIgnoreCase) ||
-            combinedMeta.Contains("cr.sb.", StringComparison.OrdinalIgnoreCase) ||
-            combinedMeta.Contains("Microsoft.Win32WebViewHost", StringComparison.OrdinalIgnoreCase) ||
-            combinedMeta.Contains("Windows.CBSPreview", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        var trimmed = name.Trim();
-        return Guid.TryParse(trimmed, out _) ||
-               trimmed.StartsWith("S-1-15-2-", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.Contains("Chrome Sandbox", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.Contains("Edge Sandbox", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.Equals("CapturePicker", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.Equals("LockApp", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.Equals("BioEnrollment", StringComparison.OrdinalIgnoreCase) ||
-               trimmed.Equals("NcsiUwpApp", StringComparison.OrdinalIgnoreCase);
-    }
-
-    internal static unsafe HashSet<string> QueryExemptSidsNative()
-    {
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        nint pSids = 0;
-        uint count = 0;
-        try
-        {
-            if (Win32Native.NetworkIsolationGetAppContainerConfig(out count, out pSids) == 0 && pSids != 0 && count > 0)
-            {
-                var arr = (Win32Native.SID_AND_ATTRIBUTES*)pSids;
-                for (var i = 0; i < count; i++)
-                {
-                    if (arr[i].Sid == 0) continue;
-                    try
-                    {
-                        var sidStr = new SecurityIdentifier(arr[i].Sid).Value;
-                        if (ValidSidRegex().IsMatch(sidStr)) set.Add(sidStr);
-                    }
-                    catch { }
+    private static unsafe void ApplyExemptionsNative(IReadOnlyList<(string Sid, byte[] BinarySid)> entries) {
+        nint buf = 0;
+        try {
+            if (entries.Count > 0) {
+                int hdr = entries.Count * sizeof(W32.SID_AND_ATTRIBUTES), total = hdr + entries.Sum(static e => e.BinarySid.Length);
+                var arr = (W32.SID_AND_ATTRIBUTES*)(buf = Marshal.AllocHGlobal(total)); var cur = buf + hdr;
+                for (var i = 0; i < entries.Count; i++) {
+                    var bin = entries[i].BinarySid; Marshal.Copy(bin, 0, cur, bin.Length);
+                    arr[i] = new() { Sid = cur, Attributes = 0 }; cur += bin.Length;
                 }
             }
+            var res = W32.NetworkIsolationSetAppContainerConfig((uint)entries.Count, buf);
+            if (res != 0) throw new Win32Exception((int)res, $"NetworkIsolationSetAppContainerConfig failed with error {res}.");
+        } finally { if (buf != 0) Marshal.FreeHGlobal(buf); }
+    }
+    private static bool TryReadSid(nint ptr, out string sid) {
+        sid = ""; if (ptr == 0) return false;
+        try { sid = new Sid(ptr).Value; return ValidSidRegex().IsMatch(sid); } catch { return false; }
+    }
+    private static unsafe void EnumFirewall(Dictionary<string, UwpMeta> map) {
+        nint p = 0;
+        try {
+            if (W32.NetworkIsolationEnumAppContainers(0, out var cnt, out p) != 0 || p == 0 || cnt == 0) return;
+            var stride = Unsafe.SizeOf<W32.INET_FIREWALL_APP_CONTAINER>();
+            for (var i = 0; i < cnt; i++) {
+                var ac = Unsafe.ReadUnaligned<W32.INET_FIREWALL_APP_CONTAINER>((void*)(p + i * stride));
+                if (TryReadSid(ac.appContainerSid, out var sid))
+                    Merge(map, sid, PtrStr(ac.displayName), PtrStr(ac.appContainerName), PtrStr(ac.packageFullName));
+            }
+        } catch { } finally { if (p != 0) W32.NetworkIsolationFreeAppContainers(p); }
+    }
+    private static void EnumRegistry(Dictionary<string, UwpMeta> map) => Try(() => {
+        using var root = Registry.CurrentUser.OpenSubKey(MappingsSubKey, false); if (root == null) return;
+        foreach (var sub in root.GetSubKeyNames()) {
+            if (!ValidSidRegex().IsMatch(sub)) continue;
+            using var k = root.OpenSubKey(sub, false);
+            if (k != null) Merge(map, sub, k.GetValue("DisplayName") as string, k.GetValue("Moniker") as string, null);
         }
-        catch { }
-        finally
-        {
-            if (pSids != 0)
-            {
-                var heap = Win32Native.GetProcessHeap();
-                var arr = (Win32Native.SID_AND_ATTRIBUTES*)pSids;
-                for (var i = 0; i < count; i++)
-                    if (arr[i].Sid != 0) Win32Native.HeapFree(heap, 0, arr[i].Sid);
-                Win32Native.HeapFree(heap, 0, pSids);
+    });
+    private static void Merge(Dictionary<string, UwpMeta> map, string sid, string? d, string? m, string? pkg) {
+        map.TryGetValue(sid, out var c);
+        map[sid] = new(IsUsable(c.DisplayName) ? c.DisplayName : IsUsable(d) ? d : c.DisplayName,
+            HasText(c.Moniker) ? c.Moniker : m, HasText(c.PackageFullName) ? c.PackageFullName : pkg);
+    }
+    internal static bool IsSystemAppContainer(string name, string combinedMeta) {
+        foreach (var tok in (ReadOnlySpan<string>)["cw5n1h2txyewy", "cr.sb.", "Microsoft.Win32WebViewHost", "Windows.CBSPreview"])
+            if (combinedMeta.Contains(tok, IC)) return true;
+        var t = name.Trim();
+        if (Guid.TryParse(t, out _) || t.StartsWith("S-1-15-2-", IC)
+            || t.Contains("Chrome Sandbox", IC) || t.Contains("Edge Sandbox", IC)) return true;
+        foreach (var ex in (ReadOnlySpan<string>)["CapturePicker", "LockApp", "BioEnrollment", "NcsiUwpApp"])
+            if (t.Equals(ex, IC)) return true;
+        return false;
+    }
+    internal static unsafe HashSet<string> QueryExemptSidsNative() {
+        HashSet<string> set = new(ScIc); nint pSids = 0; uint count = 0;
+        try {
+            if (W32.NetworkIsolationGetAppContainerConfig(out count, out pSids) == 0 && pSids != 0 && count > 0)
+                for (var i = 0; i < count; i++) if (TryReadSid(((W32.SID_AND_ATTRIBUTES*)pSids)[i].Sid, out var s)) set.Add(s);
+        } catch { } finally {
+            if (pSids != 0) {
+                var heap = W32.GetProcessHeap(); var arr = (W32.SID_AND_ATTRIBUTES*)pSids;
+                for (var i = 0; i < count; i++) if (arr[i].Sid != 0) W32.HeapFree(heap, 0, arr[i].Sid);
+                W32.HeapFree(heap, 0, pSids);
             }
         }
         return set;
     }
-
-    private static UwpAppItem CloneItem(UwpAppItem x) => new() { Sid = x.Sid, Name = x.Name, Moniker = x.Moniker, PackageFullName = x.PackageFullName, IsSystem = x.IsSystem, Exempt = x.Exempt };
 }
 
-public sealed class ProcessDiscoveryService
-{
-    private readonly Lock _gate = new();
-    private List<RunningAppItem>? _cached;
-    private long _cachedAt;
-
-    public List<RunningAppItem> ListRunningApps(bool force = false)
-    {
-        lock (_gate)
-        {
-            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if (!force && _cached != null && now - _cachedAt < 5_000) return [.. _cached];
-
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var rows = new List<RunningAppItem>(128);
-            EnumerateToolhelpProcessNames(seen, rows);
-
-            rows.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+public sealed class ProcessDiscoveryService {
+    private readonly Lock _gate = new(); private List<RunningAppItem>? _cached; private long _cachedAt;
+    public List<RunningAppItem> ListRunningApps(bool force = false) {
+        lock (_gate) {
+            var now = NowMs(); if (!force && _cached != null && now - _cachedAt < 5_000) return [.. _cached];
+            var rows = new List<RunningAppItem>(128); EnumProcs(new(ScIc), rows);
+            rows.Sort(static (a, b) => ScIc.Compare(a.Name, b.Name));
             if (rows.Count > 400) rows.RemoveRange(400, rows.Count - 400);
-            _cached = rows;
-            _cachedAt = now;
-            return [.. rows];
+            (_cached, _cachedAt) = (rows, now); return [.. rows];
         }
     }
-
-    private static unsafe void EnumerateToolhelpProcessNames(HashSet<string> seen, List<RunningAppItem> rows)
-    {
-        var snap = Win32Native.CreateToolhelp32Snapshot(Win32Native.TH32CS_SNAPPROCESS, 0);
-        if (snap == 0 || snap == Win32Native.INVALID_HANDLE_VALUE) return;
-        try
-        {
-            var entry = new Win32Native.PROCESSENTRY32W { dwSize = (uint)Unsafe.SizeOf<Win32Native.PROCESSENTRY32W>() };
-            if (!Win32Native.Process32FirstW(snap, ref entry)) return;
-
-            do
-            {
-                var nameSpan = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(entry.szExeFile).Trim();
-                if (nameSpan.IsEmpty || nameSpan.Length > 250) continue;
-                var hasControl = false;
-                foreach (var ch in nameSpan) if (char.IsControl(ch)) { hasControl = true; break; }
-                if (hasControl) continue;
-
-                var rawName = nameSpan.ToString();
-                var exe = rawName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? rawName : rawName + ".exe";
-                if (!seen.Add(exe)) continue;
-                rows.Add(new RunningAppItem { Name = Path.GetFileNameWithoutExtension(exe), Executable = exe });
-            }
-            while (Win32Native.Process32NextW(snap, ref entry));
-        }
-        finally { Win32Native.CloseHandle(snap); }
+    private static unsafe void EnumProcs(HashSet<string> seen, List<RunningAppItem> rows) {
+        var snap = W32.CreateToolhelp32Snapshot(W32.TH32CS_SNAPPROCESS, 0);
+        if (snap == 0 || snap == W32.INVALID_HANDLE_VALUE) return;
+        try {
+            var e = new W32.PROCESSENTRY32W { dwSize = (uint)Unsafe.SizeOf<W32.PROCESSENTRY32W>() };
+            if (!W32.Process32FirstW(snap, ref e)) return;
+            do {
+                var span = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(e.szExeFile).Trim();
+                if (span.IsEmpty || span.Length > 250 || ContainsControl(span)) continue;
+                var raw = span.ToString(); var exe = raw.EndsWith(".exe", IC) ? raw : raw + ".exe";
+                if (seen.Add(exe)) rows.Add(new() { Name = GetFileNameWithoutExtension(exe), Executable = exe });
+            } while (W32.Process32NextW(snap, ref e));
+        } finally { W32.CloseHandle(snap); }
+    }
+    private static bool ContainsControl(ReadOnlySpan<char> s) {
+        foreach (var c in s) if (char.IsControl(c)) return true; return false;
     }
 }

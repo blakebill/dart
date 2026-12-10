@@ -18,9 +18,6 @@ if (-not (Test-Path $FletchExe)) {
     throw "Fletch core binary not found: $FletchExe"
 }
 
-if ([string]::IsNullOrWhiteSpace($SourceDir)) {
-    $SourceDir = Join-Path $RepoRoot "bin\mihomo"
-}
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     $OutputPath = Join-Path $RepoRoot "bin\fletch\fletch.fgd"
 }
@@ -75,11 +72,18 @@ function Invoke-FletchNative {
     return [pscustomobject]@{ ExitCode = $code; Output = $lines }
 }
 
-$hasLocalGeoIp = Test-Path (Join-Path $SourceDir "geoip.dat")
-$hasLocalGeoSite = Test-Path (Join-Path $SourceDir "geosite.dat")
-$needDownload = $Download -or (-not $hasLocalGeoIp) -or (-not $hasLocalGeoSite)
+$hasLocalGeoIp = $false
+$hasLocalGeoSite = $false
+if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
+    $hasLocalGeoIp = Test-Path (Join-Path $SourceDir "geoip.dat")
+    $hasLocalGeoSite = Test-Path (Join-Path $SourceDir "geosite.dat")
+}
+$needDownload = $Download -or [string]::IsNullOrWhiteSpace($SourceDir) -or (-not $hasLocalGeoIp) -or (-not $hasLocalGeoSite)
 
 $tempDir = $null
+$fgdCompVersion = "local-compile"
+$fgdCompAsset = "local-compile"
+$fgdCompSha = ""
 
 try {
     if ($needDownload) {
@@ -118,6 +122,9 @@ try {
         $zstPath = Join-Path $tempDir "fletch.fgd.zst"
         Invoke-WebRequest -Uri $zstAsset.browser_download_url -OutFile $zstPath -Headers @{ "User-Agent" = "dart-build" }
         Assert-Sha256 $zstPath $expectedSha
+        $fgdCompVersion = $rel.tag_name.TrimStart('v')
+        $fgdCompAsset = "fletch.fgd.zst"
+        $fgdCompSha = $expectedSha
 
         Write-Host "Unpacking fletch.fgd.zst -> $OutputPath..." -ForegroundColor Cyan
         $unpackRes = Invoke-FletchNative -FletchArgs @("geodata", "unpack", $zstPath, "-o", $OutputPath)
@@ -142,6 +149,65 @@ try {
     $info = Get-Item $OutputPath
     $sizeMb = [Math]::Round($info.Length / 1MB, 2)
     $sha = (Get-FileHash -Path $OutputPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($fgdCompSha)) { $fgdCompSha = $sha }
+
+    $binDir = Join-Path $RepoRoot "bin"
+    $fletchDir = Join-Path $binDir "fletch"
+    $defaultFgdPath = [System.IO.Path]::GetFullPath((Join-Path $fletchDir "fletch.fgd"))
+    $resolvedOutPath = [System.IO.Path]::GetFullPath($OutputPath)
+    if ([string]::Equals($resolvedOutPath, $defaultFgdPath, [StringComparison]::OrdinalIgnoreCase)) {
+        $manifestPath = Join-Path $binDir "manifest.json"
+        $fgdComponent = [ordered]@{
+            type = "data"
+            name = "fletch-rules-fgd"
+            version = $fgdCompVersion
+            repository = "https://github.com/$RulesRepo"
+            asset = $fgdCompAsset
+            assetSha256 = $fgdCompSha
+            binaryPath = "fletch/fletch.fgd"
+        }
+        $mergedComponents = @()
+        if (Test-Path $manifestPath) {
+            try {
+                $existingManifest = Get-Content -Path $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($oldComp in @($existingManifest.components)) {
+                    if (-not $oldComp -or -not $oldComp.name -or $oldComp.name -eq "fletch-rules-fgd") { continue }
+                    $isLegacyMihomo = ($oldComp.name -eq "mihomo") -or
+                                      ($oldComp.name -like "meta-rules-dat*") -or
+                                      ($oldComp.PSObject.Properties["binaryPath"] -and ([string]$oldComp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
+                    if ($isLegacyMihomo) { continue }
+                    $relBin = if ($oldComp.PSObject.Properties["binaryPath"]) { [string]$oldComp.binaryPath } else { "" }
+                    if (-not [string]::IsNullOrWhiteSpace($relBin)) {
+                        $absBin = Join-Path $binDir ($relBin -replace '/', '\')
+                        if (-not (Test-Path $absBin)) { continue }
+                    }
+                    $mergedComponents += $oldComp
+                }
+            } catch {
+                Write-Warning "Failed to merge existing manifest.json; regenerating fresh manifest."
+            }
+        }
+        $mergedComponents += $fgdComponent
+
+        $fileEntries = @()
+        if (Test-Path $fletchDir) {
+            Get-ChildItem -Path $fletchDir -File | Sort-Object Name | ForEach-Object {
+                $fileEntries += [ordered]@{
+                    path = "fletch/$($_.Name)"
+                    size = $_.Length
+                    sha256 = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                }
+            }
+        }
+
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        $manifestJson = (([ordered]@{
+            schemaVersion = 1
+            components = $mergedComponents
+            files = $fileEntries
+        } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
+        [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
+    }
 
     Write-Host "Pre-compiled fletch.fgd ready:" -ForegroundColor Green
     Write-Host "  Path   : $OutputPath"

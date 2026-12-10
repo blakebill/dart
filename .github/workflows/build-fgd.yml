@@ -11,18 +11,26 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout Dart repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Download Fletch binary and prebuilt fletch.fgd
         shell: pwsh
-        run: ./scripts/fetch-core.ps1 -FletchOnly
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/fetch-core.ps1
 
       - name: Verify fletch.fgd integrity (fallback download from blakebill/fletch-rules)
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if (-not (Test-Path bin\fletch\fletch.fgd)) {
             ./scripts/build-fgd.ps1 -Download -OutputPath bin\fletch\fletch.fgd
           }
-          .\bin\fletch\fletch.exe geodata inspect bin\fletch\fletch.fgd
+          $inspectOut = (& .\bin\fletch\fletch.exe geodata inspect bin\fletch\fletch.fgd 2>&1) -join "`n"
+          Write-Host $inspectOut
+          if ($LASTEXITCODE -ne 0 -or ($inspectOut -notmatch '"has_asn"\s*:\s*true')) {
+            throw "fletch.fgd verification failed (exit=$LASTEXITCODE, requires has_asn=true)."
+          }

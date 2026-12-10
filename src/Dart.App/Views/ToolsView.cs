@@ -1,160 +1,65 @@
-using Dart.App.Dialogs;
-using Dart.App.Helpers;
-using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Navigation;
+using Microsoft.UI.Xaml.Data;
 using Windows.UI;
+using static Dart.App.Helpers.UiKit;
+using AD = Dart.App.Dialogs.AppDialogs;
 
 namespace Dart.App.Views;
 
-public sealed partial class ToolsView : Page, IShellPage
-{
-    private DartController _ctrl = null!;
-    private MainWindow _shell = null!;
-    private bool _initialized;
-    private bool _exportingBundle;
-    private int _columnsPerRow = 3;
-    private string _builtLang = "";
-    private string _builtThemeKey = "";
-    private int _builtCols = -1;
+[Bindable]
+public sealed partial class ToolsView : ShellPageBase {
     private readonly StackPanel _groupsRoot = new() { Spacing = 16 };
+    private bool _exportingBundle;
+    private int _cols = 3, _builtCols = -1, _builtTheme = -1;
+    private string _builtLang = "";
 
-    public string TabKey => "tools";
+    public override string TabKey => "tools";
+    protected override void BuildView() => Content = _groupsRoot;
+    protected override void OnViewReady() => Refresh();
+    protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) { Refresh(); return Task.CompletedTask; }
+    private Func<Task> D(Func<XamlRoot?, DartController, Task> fn) => () => fn(XamlRoot, Ctrl);
+    private Func<Task> W(Func<XamlRoot?, Window, DartController, Task> fn) => () => fn(XamlRoot, Shell, Ctrl);
 
-    public ToolsView()
-    {
-        InitializeComponent();
-        SizeChanged += (_, e) => { if (_initialized) UpdateColumns(e.NewSize.Width); };
+    protected override void OnResponsiveWidthChanged(double width, bool force) {
+        var next = width < 560 ? 1 : width < 700 ? 2 : 3;
+        if (!force && next == _cols) return;
+        _cols = next; if (force) _builtCols = -1; if (_builtLang.Length > 0) Refresh();
     }
 
-    protected override void OnNavigatedTo(NavigationEventArgs e)
-    {
-        base.OnNavigatedTo(e);
-        EnsureBuilt();
-    }
-
-    public Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus = null)
-    {
-        EnsureBuilt();
-        Refresh();
-        return Task.CompletedTask;
-    }
-
-    public void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false)
-    {
-        EnsureBuilt();
-        UpdateColumns(viewportWidth > 0 ? viewportWidth : ActualWidth, forceRelayout);
-    }
-
-    private void EnsureBuilt()
-    {
-        if (_initialized) return;
-        _ctrl ??= App.CurrentApp.Controller;
-        _shell ??= App.CurrentApp.MainShell!;
-        _initialized = true;
-        Content = _groupsRoot;
-        _columnsPerRow = ComputeColumns(ActualWidth > 0 ? ActualWidth : 1024);
-        Refresh();
-    }
-
-    private static int ComputeColumns(double width) => width < 560 ? 1 : (width < 760 ? 2 : 3);
-
-    private void UpdateColumns(double width, bool forceRelayout = false)
-    {
-        if (width <= 0) return;
-        var cols = ComputeColumns(width);
-        if (!forceRelayout && cols == _columnsPerRow) return;
-        _columnsPerRow = cols;
-        if (forceRelayout) _builtCols = -1;
-        Refresh();
-    }
-
-    private void Refresh()
-    {
-        if (!_initialized) return;
-        var lang = _ctrl.Store.CurrentLanguage;
-        var themeKey = $"{UiKit.IsDarkTheme}|{UiKit.IsHighContrast}";
-        if (_builtLang == lang && _builtThemeKey == themeKey && _builtCols == _columnsPerRow && _groupsRoot.Children.Count > 0)
+    private void Refresh() {
+        if (!Initialized || (_builtLang == Lang && _builtTheme == ThemeKey && _builtCols == _cols && _groupsRoot.Children.Count > 0))
             return;
-        _builtLang = lang;
-        _builtThemeKey = themeKey;
-        _builtCols = _columnsPerRow;
-        var isEn = lang == "en";
-        _groupsRoot.Children.Clear();
+        (_builtLang, _builtTheme, _builtCols) = (Lang, ThemeKey, _cols); _groupsRoot.Children.Clear();
+        void Add(string key, Color accent, (string, string, string, string, Func<Task>)[] cards) =>
+            _groupsRoot.Children.Add(VStack(8, MakeSectionHeader(T(key)), BuildActionCardGrid(Ctrl, _cols, accent, Lang, cards)));
 
-        AddToolGroup(I18n.T("tools.groupDiag", lang), UiKit.AccentBlue,
-        [
-            ("\uE9D2", I18n.T("tools.diag", lang), isEn ? "Check proxy service, connectivity, and egress IP" : "检测代理服务、网络连通性与出口 IP",
-                () => AppDialogs.ShowNetworkDiagnosticsDialogAsync(XamlRoot, _shell, _ctrl)),
-            ("\uE816", I18n.T("tools.route", lang), isEn ? "Inspect matched rule and outbound for a host" : "查询域名或 IP 的命中规则与出站",
-                () => AppDialogs.ShowRouteInspectorDialogAsync(XamlRoot, _ctrl)),
-            ("\uE774", I18n.T("tools.dns", lang), isEn ? "Compare DNS resolvers to detect hijacking" : "对比多路 DNS 解析并检测污染风险",
-                () => AppDialogs.ShowDnsCompareDialogAsync(XamlRoot, _ctrl))
+        Add("tools.groupDiag", AccentBlue, [
+            ("\uE9D2", "tools.diag", "Check proxy & egress IP", "检测代理服务与出口 IP", W(AD.ShowNetworkDiagnosticsDialogAsync)),
+            ("\uE816", "tools.route", "Inspect matched rule & outbound", "查询域名或 IP 的命中规则与出站", D(AD.ShowRouteInspectorDialogAsync)),
+            ("\uE774", "tools.dns", "Compare DNS resolvers", "对比多路 DNS 解析并检测污染风险", D(AD.ShowDnsCompareDialogAsync))
         ]);
-
-        AddToolGroup(I18n.T("tools.groupConfig", lang), UiKit.AccentTeal,
-        [
-            ("\uE9D9", I18n.T("tools.config", lang), isEn ? "Preview generated config and validate syntax" : "预览运行配置并验证语法有效性",
-                () => AppDialogs.ShowConfigCheckerDialogAsync(XamlRoot, _ctrl)),
-            ("\uE74E", I18n.T("tools.backup", lang), isEn ? "Export all profiles and settings or restore" : "导出全部配置与规则，或从备份恢复",
-                () => AppDialogs.ShowBackupRestoreDialogAsync(XamlRoot, _shell, _ctrl)),
-            ("\uE8B7", I18n.T("tools.bundle", lang), isEn ? "Export a redacted diagnostic bundle" : "导出已脱敏的系统诊断包以便排查",
-                ExportSupportBundleAsync)
+        Add("tools.groupConfig", AccentTeal, [
+            ("\uE9D9", "tools.config", "Preview generated config & validate", "预览运行配置并验证语法有效性", D(AD.ShowConfigCheckerDialogAsync)),
+            ("\uE74E", "tools.backup", "Export or restore profiles", "导出全部配置与规则，或从备份恢复", W(AD.ShowBackupRestoreDialogAsync)),
+            ("\uE8B7", "tools.bundle", "Export a redacted diagnostic bundle", "导出已脱敏的系统诊断包以便排查", ExportSupportBundleAsync)
         ]);
-
-        AddToolGroup(I18n.T("tools.groupSys", lang), UiKit.StatusGreen,
-        [
-            ("\uE968", I18n.T("tools.port", lang), isEn ? "Check whether proxy and API ports are in use" : "检查本地代理与控制端口占用情况",
-                () => AppDialogs.ShowPortInspectorDialogAsync(XamlRoot, _ctrl)),
-            ("\uE8F1", I18n.T("tools.geodata", lang), isEn ? "View and update routing databases and compiled rule index" : "查看与更新分流规则库及预编译规则索引",
-                () => AppDialogs.ShowGeoDataDialogAsync(XamlRoot, _ctrl)),
-            ("\uECAA", I18n.T("tools.uwp", lang), isEn ? "Manage loopback proxy exemptions for Store apps" : "管理 Microsoft Store 应用代理豁免",
-                () => AppDialogs.ShowUwpLoopbackDialogAsync(XamlRoot, _ctrl))
+        Add("tools.groupSys", StatusGreen, [
+            ("\uE968", "tools.port", "Check proxy and API port usage", "检查本地代理与控制端口占用情况", D(AD.ShowPortInspectorDialogAsync)),
+            ("\uE8F1", "tools.geodata", "Manage routing databases & index", "查看与更新分流规则库及规则索引", D(AD.ShowGeoDataDialogAsync)),
+            ("\uECAA", "tools.uwp", "Manage Store app exemptions", "管理 Microsoft Store 应用代理豁免", D(AD.ShowUwpLoopbackDialogAsync))
         ]);
     }
 
-    private void AddToolGroup(string groupTitle, Color accent, (string Glyph, string Title, string Desc, Func<Task> Action)[] cards)
-    {
-        var cols = Math.Max(1, _columnsPerRow);
-        var rows = (cards.Length + cols - 1) / cols;
-        var grid = new Grid { ColumnSpacing = 10, RowSpacing = 10 };
-        for (var c = 0; c < cols; c++) grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        for (var r = 0; r < rows; r++) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        for (var i = 0; i < cards.Length; i++)
-        {
-            var c = cards[i];
-            var btn = UiKit.MakeActionCardButton(c.Glyph, accent, UiKit.Txt(c.Title, 13.5, bold: true), UiKit.Txt(c.Desc, 11.5, subtle: true, wrap: true), showChevron: true);
-            btn.MinHeight = 72;
-            btn.Click += (_, _) => _ = UiKit.RunSafeAsync(_ctrl, c.Action);
-            Grid.SetColumn(btn, i % cols);
-            Grid.SetRow(btn, i / cols);
-            grid.Children.Add(btn);
-        }
-
-        _groupsRoot.Children.Add(UiKit.VStack(8, UiKit.MakeSectionHeader(groupTitle), grid));
-    }
-
-    private async Task ExportSupportBundleAsync()
-    {
-        if (_exportingBundle) return;
-        _exportingBundle = true;
-        try
-        {
-            var isEn = _ctrl.Store.GetSettings().Language == "en";
-            var dest = await UiKit.PickSaveFileAsync(_shell, $"dart-diagnostic-bundle-{DateTime.Now:yyyyMMdd-HHmmss}.json", ".json", "Diagnostic Bundle");
-            if (string.IsNullOrEmpty(dest)) return;
-
-            var st = await _ctrl.GetRuntimeStatusAsync();
-            await _ctrl.Toolbox.ExportDiagnosticBundleAsync(dest, st.SystemProxyOn);
-            _ctrl.RaiseToast(isEn ? $"Diagnostic bundle exported: {dest}" : $"脱敏诊断包已导出：{dest}", false);
-        }
-        finally
-        {
-            _exportingBundle = false;
-        }
+    private async Task ExportSupportBundleAsync() {
+        if (_exportingBundle) return; _exportingBundle = true;
+        try {
+            var name = $"dart-diagnostic-bundle-{DateTime.Now:yyyyMMdd-HHmmss}.json";
+            if (await PickSaveFileAsync(Shell, name, ".json", "Diagnostic Bundle") is not { Length: > 0 } dest) return;
+            await Ctrl.Toolbox.ExportDiagnosticBundleAsync(dest, (await Ctrl.GetRuntimeStatusAsync()).SystemProxyOn);
+            Toast($"Diagnostic bundle exported: {dest}", $"脱敏诊断包已导出：{dest}");
+        } finally { _exportingBundle = false; }
     }
 }

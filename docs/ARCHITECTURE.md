@@ -1,48 +1,50 @@
 # Dart Architecture Overview
 
-Dart Network Control (`v1.1.0`) is a native Windows 11 desktop client for Mihomo written in C# (`.NET 10`) and WinUI 3 (`Windows App SDK 1.7`). It is split into a UI-free, NativeAOT-compatible core library (`Dart.Core`) and an unpackaged self-contained WinUI 3 shell (`Dart.App`).
+Dart Network Control is a native Windows 10/11 desktop client powered by **Fletch Core** (with native VLESS Reality support) written in C# (`.NET 11`) and WinUI 3 (`Windows App SDK`). It is split into a UI-free, NativeAOT-compatible core library (`Dart.Core`) and an unpackaged self-contained WinUI 3 shell (`Dart.App`).
 
 ## 1. High-Level Layering
 
 ```text
 +-----------------------------------------------------------------------------+
-|  Dart.App (WinUI 3 / Windows App SDK 1.7, Unpackaged Self-Contained x64)    |
+|  Dart.App (WinUI 3 / Windows App SDK, Unpackaged Self-Contained x64, 23f)   |
 |  Program.cs (Helper dispatch, Velopack hooks, single-instance, CLI)         |
 |  App.xaml.cs (Tray residency, 20s deep sleep, PowerManager, GC compaction)  |
-|  MainWindow + 8 IShellPage Views + 13 Feature ContentDialogs + UiKit        |
-|  Services: SystemTrayIcon | AppNotificationService | VelopackLifecycle |    |
-|            AppUpdaterService (proxy-aware Velopack delta updater)           |
+|  MainWindow + 9 code-only [Bindable] Views (ShellPageBase / LivePolling)    |
+|  Dialogs: AppDialogs.cs (ContentDialogs) | RawProfileEditorWindow (Mica 2D) |
+|  Helpers/Controls: UiKit.cs (incl. AotItemsVector) | TrafficChartControl    |
+|  Services: SystemTrayIcon | AppLifecycleServices (Updater/Notify/Velopack)  |
 +-------------------------------------+---------------------------------------+
                                       | Direct in-process calls & C# events
                                       v
 +-----------------------------------------------------------------------------+
-|  Dart.Core (AOT-compatible, reflection-free, System.Text.Json source-gen)   |
-|  DartController (Central orchestrator & lifecycle coordinator)              |
-|  ├─ Parsers & Converter : SubscriptionService, ClashYamlParser,             |
+|  Dart.Core (AOT-compatible, reflection-free, source-gen JSON, 27 files)     |
+|  DartController (Central orchestrator & coordinated lifecycle pipelines)    |
+|  ├─ Parsers & Converter : SubscriptionService, ClashYamlParser (span slicer)|
 |  │                        ShareLinkParser, PolicyGroupNormalizer,           |
 |  │                        ProxyProviderValidator, NodeRegionDetector,       |
-|  │                        LocalRulesEngine, MihomoConfigBuilder             |
-|  ├─ Smart Engine        : SmartSelectionEngine (smart-model-state.json)     |
-|  ├─ Runtime             : CoreManager, ClashApiClient, UpdateService,       |
-|  │                        ConnectionSnapshotService, ToolboxService,        |
-|  │                        ElevatedTunHelperClient / ElevatedTunHelperServer |
-|  ├─ Storage             : AppStore (schema v4), ProfileHistoryStore,        |
-|  │                        BackupService, FileUtils, Fingerprints            |
-|  └─ SystemIntegration   : SystemProxyService, Win32Native, NativeComServices|
-|                           (TaskSchedulerCom, ShellFileDialogCom),           |
-|                           LegacyInstallMigrationService, AdminService,      |
-|                           TunAdapterService, AutoLaunchService,             |
-|                           UwpLoopbackService, ProcessDiscoveryService       |
+|  │                        LocalRulesEngine, CoreConfigBuilder (YamlWriter)  |
+|  ├─ Smart Engine        : SmartSelectionEngine (ArrayPool + DecayCache)     |
+|  ├─ Runtime             : CoreManager, ClashApiClient & ConnectionSnapshot, |
+|  │                        UpdateService, ToolboxService (CompiledRuleIndex),|
+|  │                        ElevatedTunHelper (Server+Client), RuntimeHelpers |
+|  ├─ Models & Serializ.  : DartModels, ReleaseNotesCatalog,                  |
+|  │                        FlexibleJsonConverters (incl. DartJsonContext)    |
+|  ├─ Storage             : AppStore (schema v4, lock-free ScalarSettings),   |
+|  │                        StorageHelpers (FileUtils/Backup/History/Hash)    |
+|  └─ SystemIntegration   : SystemProxyService, Win32Native (P/Invoke + COM:  |
+|                           TaskSchedulerCom, ShellFileDialogCom, ACLs),      |
+|                           LegacyInstallMigrationService,                    |
+|                           WindowsSystemServices (Admin/TUN/AutoLaunch/UWP)  |
 +-------------------------------------+---------------------------------------+
                                       |
             +-------------------------+--------------------------+
             | Standard mode (direct)                             | TUN mode (when GUI unelevated)
             v                                                    v
-  mihomo.exe (Win32 Job Object)             DartTunService (On-demand LocalSystem Windows Service)
-  - Local HTTP/1.1 Clash API (secret)         ├─ Staged/pinned in %ProgramFiles%\DartTunService
-  - Config validated via `mihomo -t`          ├─ Least-privilege Service DACL + Named Pipe ACL/PID check
+  fletch.exe (Win32 Job Object)             DartTunService (On-demand LocalSystem Windows Service)
+  - Local HTTP/1.1 REST API (secret)          ├─ Staged/pinned in %ProgramFiles%\DartTunService
+  - Config validated via `fletch --check`     ├─ Least-privilege Service DACL + Named Pipe ACL/PID check
                                               ├─ Strict START path validation & Win32 Job Object
-                                              └─ Manages mihomo.exe + `Dart TUN`; auto-stops on disconnect
+                                              └─ Manages fletch.exe + `Dart TUN`; auto-stops on disconnect
 ```
 
 ## 2. Process & Application Lifecycle
@@ -70,7 +72,7 @@ Version metadata (`AppConstants.AppVersion`) is resolved dynamically from entry/
   - Closing the window hides it (`SW_HIDE`) and pauses active view polling.
   - After 20 seconds hidden, `MainWindow.EnterDeepSleep()` clears `ContentFrame` cache and content **without destroying the `Window`** (preventing WinUI 3 `Application.Start()` exit and XAML teardown crashes), trims `AppStore`/`UwpLoopbackService`/`ConnectionSnapshotService` caches, and runs compacting GC + `SetProcessWorkingSetSize(-1, -1)`.
 - **PowerManager Adaptation**: Subscribes to display, Energy Saver, and battery status changes so foreground visual updates pause while the display is off and background UI polling backs off on low battery / Energy Saver.
-- **Clean Shutdown**: `QuitApplicationAsync()` and `WM_ENDSESSION` call `DartController.ShutdownAsync()` / `EmergencySessionEnd()` to restore the user's pre-Dart system proxy, terminate `mihomo.exe` / elevated helper, flush Smart state, and remove the tray icon.
+- **Clean Shutdown**: `QuitApplicationAsync()` and `WM_ENDSESSION` call `DartController.ShutdownAsync()` / `EmergencySessionEnd()` to restore the user's pre-Dart system proxy, terminate `fletch.exe` / elevated helper, flush Smart state, and remove the tray icon.
 
 ## 3. Core Orchestration (`DartController`)
 
@@ -80,21 +82,22 @@ Version metadata (`AppConstants.AppVersion`) is resolved dynamically from entry/
 - **Startup Initialization (`InitializeOnStartupAsync`)**:
   - Heals any stale loopback system proxy left behind by an unclean crash (`SystemProxy.HealStaleProxyOnBootAsync`).
   - Reconciles the Windows Task Scheduler auto-start entry (`AutoLaunchService.ReconcileOnBootAsync`).
-  - Probes the bundled/installed Mihomo binary version and kernel Smart capability asynchronously.
+  - Probes the bundled/installed Fletch binary version and runtime capability asynchronously.
   - Applies any deferred UWP loopback exemptions queued before an elevated relaunch.
   - Auto-resumes the core when `Store.LastRunning` is true (unless TUN is enabled in an unelevated session, in which case the user clicks Start Core to authorize the elevated TUN helper without restarting).
 
-## 4. Profile Parsing & Mihomo Config Pipeline
+## 4. Profile Parsing & Fletch Config Pipeline
 
 1. **Import & Parsing (`src/Dart.Core/Parsers/`)**:
-   - `SubscriptionService` fetches remote subscriptions (HTTP/HTTPS) and dispatches Clash YAML (`ClashYamlParser`), Base64 node lists, or raw share links (`ShareLinkParser`: `vmess`, `vless`, `trojan`, `ss`, `hysteria2`/`hy2`, `tuic`, `anytls`).
+   - `SubscriptionService` fetches remote subscriptions (HTTP/HTTPS) and dispatches Clash YAML (`ClashYamlParser`), Base64 node lists, or raw share links (`ShareLinkParser`: `vmess`, `vless` including Reality, `trojan`, `ss`, `hysteria2`/`hy2`, `tuic`, `anytls`).
+   - `ClashYamlParser` uses a zero-DOM top-level `rules:` span slicer (`TryExtractSimpleTopLevelRules`) to bypass `YamlDotNet` events on 50k+ rule profiles and hydrates sections in two `Utf8JsonWriter` batches (retaining only `proxies`/`proxy-providers` for `RawProxy` while immediately disposing metadata JSON).
    - `ProxyProviderValidator` blocks path traversal and unsafe provider URLs.
-   - `PolicyGroupNormalizer` validates group graphs, breaks circular references, and infers routing modes.
-   - `NodeRegionDetector` infers 2-letter region codes locally from flags, names, and ccTLDs.
+   - `PolicyGroupNormalizer` validates group graphs, breaks circular references, preserves natural subscription member order, and infers routing modes.
+   - `NodeRegionDetector` infers 2-letter region codes locally via static `FrozenDictionary.AlternateLookup<ReadOnlySpan<char>>` tables, first-token indexed multi-word aliases, and direct UTF-16 flag surrogate scans.
    - `LocalRulesEngine` validates structured local rules and logical rules (`AND`, `OR`, `NOT`).
-2. **YAML Generation & Pre-Start Validation (`MihomoConfigBuilder`, `CoreManager`)**:
-   - `MihomoConfigBuilder` generates deterministic Mihomo YAML combining built-in groups (`🚀 Proxy`, `♻️ Auto`, `🧠 Smart`, `🛟 Fallback`), normalized user groups, private LAN bypass rules, DNS / Fake-IP settings, `Dart TUN` interface config, external controller with random 128-bit per-session `ClashApiSecret`, and Zashboard external UI path.
-   - Before replacing a running core or starting fresh, `CoreManager` validates the generated YAML with `mihomo.exe -t`.
+2. **YAML Generation & Pre-Start Validation (`CoreConfigBuilder`, `CoreManager`)**:
+   - `CoreConfigBuilder` emits deterministic Fletch YAML directly via stack-only `ref struct YamlWriter(StringBuilder)` (zero `YamlDotNet` DOM) with `PlainRuleBodyChars` single-pass SIMD rule checks, hoisted pre-resolved target lookups, single-pass `BuildDnsSection`, and `TunAdapterService` `NetworkAddressChanged`-invalidated subnet caching. Chained nodes (`DialerProxy` / `dialer-proxy`) compile into cycle-free Fletch `type: relay` groups backed by isolated internal raw endpoints (`__dart_dial__*`), preserving privacy by dropping broken/cyclic chains instead of falling back to direct dialing. Output combines built-in groups (`🚀 Proxy`, `♻️ Auto`, `🧠 Smart`, `🛟 Fallback`), normalized user groups, private LAN bypass rules, DNS / Fake-IP settings, `Dart TUN` interface config (`smoltcp` pure userspace stack by default), unified 4-in-1 `fletch.fgd` GeoData path, and external controller with random 128-bit per-session `ClashApiSecret`.
+   - Before replacing a running core or starting fresh, `CoreManager` validates the generated YAML with `fletch.exe --check`.
 
 ## 5. Storage Schema v4 & Legacy Migration
 
@@ -112,33 +115,32 @@ Application data lives in `%APPDATA%\Dart` (case-normalized automatically from l
 ├─ ui-crash.log                  Unhandled UI/AppDomain crash diagnostics
 ├─ velopack-lifecycle.log        Velopack install/update/uninstall & legacy migration log (256 KB rotation)
 └─ runtime/
-   ├─ mihomo/                    Active config.yaml, mihomo.exe (if updated/copied), GeoData
-   └─ ui/zashboard/              Local Zashboard web controller assets
+   └─ fletch/                    Active config.yaml, fletch.exe (if updated/copied), unified fletch.fgd
 ```
 
 Key persistence guarantees:
-- **Atomic Writes (`FileUtils`)**: All index, payload, and state writes write to a unique sibling temp file, flush to disk (`Flush(flushToDisk: true)`), and replace via retry-backed `File.Move(..., overwrite: true)`.
-- **Corruption Recovery**: `AppStore` falls back from `config.json` -> `config.json.bak` -> newest `config.json.corrupt-*` only when the primary index fails to load (never resurrecting old backups when a valid index intentionally contains 0 subscriptions).
+- **Atomic Writes (`StorageHelpers.cs` / `FileUtils`)**: All index, payload, and state writes write to a unique sibling temp file, flush to disk (`Flush(flushToDisk: true)`), and replace via retry-backed `File.Move(..., overwrite: true)`.
+- **Corruption Recovery & Lock-Free Scalars (`AppStore.cs`)**: `AppStore` falls back from `config.json` -> `config.json.bak` -> newest `config.json.corrupt-*` only when the primary index fails to load (never resurrecting old backups when a valid index intentionally contains 0 subscriptions), and exposes high-frequency scalar reads via immutable `ScalarSettings` snapshots (`CurrentLanguage`, `CurrentTheme`, `CurrentClashMode`, etc.).
 - **Legacy Electron Compatibility**: Automatically migrates `schemaVersion < 4` configs, legacy `selected: { subId, nodeName }` objects, and inline subscription/rule payloads into split v4 files, and converts legacy array-shaped `smart-model-state.json` cleanly.
-- **Serialization**: All JSON serialization uses AOT source-generated `DartJsonContext` (`CamelCase`, case-insensitive reads, flexible string/number/bool converters for heterogeneous Clash/Electron JSON).
+- **Serialization (`FlexibleJsonConverters.cs`)**: All JSON serialization uses AOT source-generated `DartJsonContext` (`CamelCase`, case-insensitive reads, flexible string/number/bool converters for heterogeneous Clash/Electron JSON).
 
 ## 6. Privilege Separation & On-Demand TUN Service (`DartTunService`)
 
 Toggling TUN mode requires elevated privileges to create and configure the `Dart TUN` Wintun/sing-tun adapter, while elevating the entire WinUI 3 GUI breaks unpackaged Windows notifications, disrupts drag-and-drop, forces restarts, and can fail Wintun PnP initialization (`0xC00002F0`) under user-token elevation on some Windows 10/11 builds.
 
-`src/Dart.Core/Runtime/ElevatedTunHelper*.cs` (`ElevatedTunHelperServer` + `ElevatedTunHelperClient`) solves this with an on-demand `NT AUTHORITY\SYSTEM` (`LocalSystem`) Windows Service embedded directly inside `Dart.exe`:
-1. **Protected Staging & Least-Privilege Install**: On first TUN authorization, `Dart.exe --install-tun-service --owner-sid <sid>` stages and pins `Dart.exe` and `mihomo.exe` inside an admin-protected directory (`%ProgramFiles%\DartTunService\`, hardened directory ACL preventing non-admin tampering even when the user's app is installed under `%LOCALAPPDATA%` by Velopack) and registers `DartTunService` (`Dart TUN Helper Service`) as `SERVICE_DEMAND_START` with `"<ProtectedServiceExePath>" --tun-service --owner-sid "<sid>"`. Its Service DACL grants full control to `LocalSystem` and `Administrators`, and strictly `QUERY_CONFIG | QUERY_STATUS | START | STOP` (`CCLCRPWPRC`) to the installing user SID—eliminating repeated UAC prompts and app restarts on subsequent TUN toggles.
+`src/Dart.Core/Runtime/ElevatedTunHelper.cs` (`ElevatedTunHelperServer` + `ElevatedTunHelperClient`) solves this with an on-demand `NT AUTHORITY\SYSTEM` (`LocalSystem`) Windows Service embedded directly inside `Dart.exe`:
+1. **Protected Staging & Least-Privilege Install**: On first TUN authorization, `Dart.exe --install-tun-service --owner-sid <sid>` stages and pins `Dart.exe` and `fletch.exe` inside an admin-protected directory (`%ProgramFiles%\DartTunService\`, hardened directory ACL preventing non-admin tampering even when the user's app is installed under `%LOCALAPPDATA%` by Velopack) and registers `DartTunService` (`Dart TUN Helper Service`) as `SERVICE_DEMAND_START` with `"<ProtectedServiceExePath>" --tun-service --owner-sid "<sid>"`. Its Service DACL grants full control to `LocalSystem` and `Administrators`, and strictly `QUERY_CONFIG | QUERY_STATUS | START | STOP` (`CCLCRPWPRC`) to the installing user SID—eliminating repeated UAC prompts and app restarts on subsequent TUN toggles.
 2. **Authenticated Named Pipe IPC**: The service exposes `DartTunService_<sidHash>` with a Named Pipe ACL restricted to the owner SID, `LocalSystem`, and `Administrators`. Every connected client is additionally verified via `RunAsClient` and `GetNamedPipeClientProcessId`.
 3. **Strict Request & Process Containment**:
-   - `START` strictly verifies that `BinPath` matches the pinned/valid `mihomo.exe` and `ConfigYamlPath` is an existing `.yaml` file inside `MihomoDirectory`.
-   - `mihomo.exe` runs inside a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and is torn down immediately if the GUI disconnects, exits, or crashes.
+   - `START` strictly verifies that `BinPath` matches the pinned/valid `fletch.exe` and `ConfigYamlPath` is an existing `.yaml` file inside the Fletch runtime directory.
+   - `fletch.exe` runs inside a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and is torn down immediately if the GUI disconnects, exits, or crashes.
    - `TunAdapterService.ComputeDeterministicWintunGuid` mirrors sing-tun's deterministic `MD5("wintun" + name)` GUID for clean `Dart TUN` adapter detection and cleanup.
    - The service auto-stops cleanly (`SERVICE_STOPPED`) a few seconds after the GUI disconnects so no idle background daemon lingers.
 4. **Fallback Helper Mode**: `--tun-helper` (per-session elevated child process with a one-time 256-bit auth token file deleted on read and parent-PID watchdog) remains supported for direct/test invocation.
 
 ## 7. Seamless Updates & Legacy Install Migration
 
-- **Velopack Updates (`src/Dart.App/Services/AppUpdaterService.cs`)**:
+- **Velopack Updates (`src/Dart.App/Services/AppLifecycleServices.cs` — `AppUpdaterService`, `VelopackLifecycle`)**:
   - For Velopack-installed builds, checks GitHub Releases (`releases.win.json`), downloads delta or full `.nupkg` updates with progress reporting, and schedules wizard-free installation via `WaitExitThenApplyUpdates(silent: true, restart: true)`.
   - `ProxyAwareVelopackDownloader` routes update requests through Dart's active local proxy when running and transparently falls back to direct connections, writing downloads atomically via `.vpkpart` temporary files with a 512 MB safety cap.
   - Portable/dev builds (or releases predating Velopack metadata) fall back cleanly to `UpdateService.CheckAppUpdateAsync`.
@@ -148,9 +150,9 @@ Toggling TUN mode requires elevated privileges to create and configure the `Dart
 ## 8. Direct Win32 / Native COM Integration & Security Boundaries
 
 - **System Proxy (`SystemProxyService`)**: Reads/writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` and notifies WinINet (`InternetSetOptionW`). Captures a pre-Dart registry snapshot before enabling `127.0.0.1:<MixedPort>` so stopping Dart or recovering after a crash restores the user's original proxy settings without clobbering third-party proxy changes.
-- **AOT-Safe Native COM (`NativeComServices.cs`)**:
+- **AOT-Safe Native COM (`Win32Native.cs`)**:
   - `TaskSchedulerCom`: Calls Windows Task Scheduler 2.0 (`taskschd.dll`, `ITaskService`/`ITaskFolder`/`IRegisteredTask`) directly via verified COM vtable slots—eliminating `schtasks.exe` child processes and temp XML files on standard query/register/update/delete paths (falling back to elevated `schtasks.exe` only when modifying legacy elevated tasks).
   - `ShellFileDialogCom`: Calls `IFileOpenDialog`/`IFileSaveDialog` + `IShellItem` COM vtables directly on an STA thread, replacing legacy `comdlg32.dll` pickers with modern Explorer dialogs, Per-Monitor V2 DPI scaling, arbitrary path lengths, and standard/elevated session compatibility.
-- **System Services (`WindowsSystemServices.cs`)**: Direct P/Invoke integration for UWP Loopback Exemptions (`FirewallAPI.dll` `NetworkIsolationGetAppContainerConfig` / `SetAppContainerConfig` without spawning `CheckNetIsolation.exe`, plus deferred admin apply), `Dart-AutoStart` Task Scheduler reconciliation, TUN adapter lifecycle, and local process discovery.
-- **Asset Verification (`FileUtils`, `UpdateService`)**: Downloaded cores, app updates, and GeoData are verified against GitHub release SHA-256 digests, PE (`MZ`/`PE\0\0`) executable headers, and GeoData/MaxMind MMDB signatures before replacing active files.
-- **Redaction (`ToolboxService`)**: Exported diagnostic support bundles redact subscription URLs, passwords/UUIDs, and local API secrets before writing to disk.
+- **System Services (`WindowsSystemServices.cs`)**: Direct P/Invoke integration for UWP Loopback Exemptions (`FirewallAPI.dll` `NetworkIsolationGetAppContainerConfig` / `SetAppContainerConfig` without spawning `CheckNetIsolation.exe`, plus deferred admin apply), `Dart-AutoStart` Task Scheduler reconciliation, TUN adapter lifecycle (with `NetworkAddressChanged`-invalidated subnet caching), and local process discovery.
+- **Asset Verification (`StorageHelpers.cs`, `UpdateService.cs`)**: Downloaded cores, app updates, and GeoData are verified against GitHub release SHA-256 digests, PE (`MZ`/`PE\0\0`) executable headers, and unified Fletch GeoData (`fletch.fgd`) integrity checks before replacing active files.
+- **Route Inspection & Redaction (`ToolboxService.cs`)**: Offline route inspection uses a cached `CompiledRuleIndex` (`O(1)` exact domain, `O(labels)` suffix dot-walk, bitwise IPv4/IPv6 CIDR arrays, IP-target domain skipping), and exported diagnostic support bundles redact subscription URLs, passwords/UUIDs, and local API secrets using a SIMD `SearchValues<string>` `SecretMatcher` before writing to disk.

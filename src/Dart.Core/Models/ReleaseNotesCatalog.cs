@@ -2,201 +2,138 @@ using Dart.Core.Runtime;
 
 namespace Dart.Core.Models;
 
-public sealed record ReleaseNoteSection(string Glyph, string HeadingZh, string HeadingEn, IReadOnlyList<string> ItemsZh, IReadOnlyList<string> ItemsEn);
-public sealed record ReleaseNotesEntry(string Version, string TitleZh, string TitleEn, string SubtitleZh, string SubtitleEn, IReadOnlyList<ReleaseNoteSection> Sections);
+public sealed record ReleaseNoteSection(
+    string Glyph, string HeadingZh, string HeadingEn, IReadOnlyList<string> ItemsZh, IReadOnlyList<string> ItemsEn);
+public sealed record ReleaseNotesEntry(
+    string Version, string TitleZh, string TitleEn, string SubtitleZh, string SubtitleEn, IReadOnlyList<ReleaseNoteSection> Sections);
 
-public static class ReleaseNotesCatalog
-{
+public static class ReleaseNotesCatalog {
     public const string PendingUpdateMarkerFileName = ".pending-whats-new";
 
-    private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["2.3.3"] = new("2.3.3", "Dart Network Control v2.3.3 更新说明", "What's New in Dart Network Control v2.3.3",
-            "「配置订阅」升级为更顺手的「节点管理」，软件与 Fletch 专属内核全面瘦身提速：高速下载与传文件更快、全天后台仅占几兆内存，满速下载时打游戏开语音依然稳当不卡顿。",
-            "Profiles is now Node Management, paired with a lighter, faster app and Fletch Core — faster downloads and file uploads, just a few megabytes of background memory, and rock-solid gaming and voice calls even during heavy downloads.",
-            [
-                new("\uE945", "桌面端更轻快、切换更顺滑", "Lighter App & Smoother Navigation",
-                [
-                    "打开软件更快、挂在后台更省内存：双击图标即可迅速亮起主界面，开机自动启动或最小化到右下角托盘时会自动释放闲置内存，全天挂着也轻巧无感。",
-                    "切节点、改规则即点即用：优化日常切换流程，更换节点、调整分流规则或策略组时直接生效，省去反复重启等待。",
-                    "页面过渡自然、列表刷新不闪烁：切换左侧页面与顶部标签时带来顺滑的滑动过渡（设置图标与启动按钮也加入了灵动反馈），实时连接、DNS 记录与节点测速在刷新数字时稳定不跳动，安装包也更精简。"
-                ],
-                [
-                    "Quicker launch & lighter background footprint: the main window opens right away, and minimizing to the system tray or starting silently with Windows automatically frees idle memory.",
-                    "Instant node & rule switching: everyday node, routing rule, and policy changes take effect immediately with far fewer waits.",
-                    "Smooth page transitions & steady live lists: switching sidebar pages and top tabs now glides naturally (with subtle motion on the Settings icon and power button), while live Connections, DNS, and Node lists update numbers smoothly without visual flicker."
-                ]),
-                new("\uE950", "Fletch 专属内核更快更省资源（v0.14.0）", "Faster, Lighter Fletch Core (v0.14.0)",
-                [
-                    "下载与传文件全面提速，内存只占几兆：优化部分协议参数，多任务同时下载速度翻倍，上传大文件与发视频提速约一半；内核平时待机仅占约 2 MB 内存，就算跑满宽带也只占约 5–11 MB。",
-                    "规则再多、开的软件再满也秒连不卡：对 Fletch 专属内核进行了大幅瘦身精简，升级了网址与本地软件的快速识别机制；就算导入几万条分流规则、电脑同时开着十几个软件，打开网页和联网依然瞬间响应。",
-                    "开着虚拟网卡（TUN）边下载边打游戏依然稳：加快了 TUN 模式下的网页连接响应，并为实时流量加上智能保护——就算后台正在满速下载大文件或遇到慢速连接，打游戏、开语音会议依然不卡麦、不掉线，内存也不会越积越多。",
-                    "改设置免重复下载、遇小状况不断网：修改设置或切换分流方案时，没变过的订阅和规则库会直接复用，不用每次重新联网下载；万一切换途中遇到端口被占用等小状况，也会自动退回原来的可用连接，不会突然断网。"
-                ],
-                [
-                    "Faster downloads & uploads in just a few MB of RAM: tuned protocol parameters to double multi-task download speeds and speed up large uploads by ~50%, while Fletch Core uses only ~2 MB idle and ~5–11 MB at full speed.",
-                    "Instant connections even with huge rule lists: a slimmer Fletch Core and faster app-and-website lookup mean pages and apps connect right away, even with tens of thousands of routing rules and dozens of programs open.",
-                    "Smooth gaming & voice calls in TUN mode during heavy downloads: faster TUN domain responses and smart memory protection keep online games and voice calls steady without lag or memory growth, even while downloading large files in the background.",
-                    "Hassle-free setting changes without dropped connections: changing settings or routing rules reuses unchanged subscriptions locally instead of re-downloading them, and automatically falls back to your working connection if a port conflict or hiccup occurs mid-switch."
-                ]),
-                new("\uE968", "节点管理升级与实用小改进", "Easier Node Management & Handy Touches",
-                [
-                    "「配置订阅」升级为「节点管理」，自建与订阅都能用：现在分设「本地节点」与「远程订阅」两块，除了导入订阅链接，还能直接填表添加自己的节点（支持 SOCKS5、HTTP/HTTPS、SS、VLESS、VMess、Trojan、Hysteria2、AnyTLS、TUIC）或批量粘贴分享链接，可单独使用也能和订阅搭配使用。",
-                    "多任务同时联网更稳当：修复了大量网页与软件同时联网时偶发短暂卡顿的小问题，并优化了异常请求的断开方式，减少浏览器或软件偶发弹出连接报错。",
-                    "查网址走哪条线秒出结果、新内核贴心提醒：在「实用工具 → 路由检查」里输入网址就能立刻看到它会走直连还是哪个代理节点；当内核有新版本时，首页状态卡会安静显示「新版本」小标签，点一下就能去升级。"
-                ],
-                [
-                    "Profiles upgraded to Node Management for both custom & subscription nodes: now organized into Local Nodes and Remote Subscriptions — add your own nodes via a simple form (SOCKS5, HTTP/HTTPS, SS, VLESS, VMess, Trojan, Hysteria2, AnyTLS, TUIC) or paste share links in bulk, standalone or alongside subscriptions.",
-                    "Steadier connections under heavy multitasking: fixed a rare brief hiccup when many apps or browser tabs connect at once, and smoothed out how unsupported requests close so apps see fewer connection errors.",
-                    "Instant Route Inspector & gentle update reminder: type any website into Tools -> Route Inspector to see right away whether it goes direct or through a proxy, and look for a quiet \"New Version\" badge on the Home core card whenever a core update is ready."
-                ])
-            ]),
-        ["2.3.2"] = new("2.3.2", "Dart Network Control v2.3.2 更新说明", "What's New in Dart Network Control v2.3.2",
-            "重点解决看视频与刷多图网页时偶发卡图、转圈的问题，让长连接自愈与虚拟网卡（TUN）切换更干脆。",
-            "Eliminates intermittent stalled thumbnails and image loads while streaming video, with faster long-connection recovery and instant TUN fallback.",
-            [
-                new("\uE950", "看视频与刷大图不再偶发卡住（Fletch v0.13.0）", "Smooth Video & Image Loading (Fletch v0.13.0)",
-                [
-                    "视频与网页图片互不抢道：优化底层多路连接调度，遇到高流量视频或后台长连接繁忙时会自动开辟新通道，彻底解决看了一会儿视频后网页缩略图、头像刷不出来的问题。",
-                    "旧连接失活自动换新：新增后台空闲通道巡检与超时快速换线机制，一旦发现复用通道没反应便立即切到新连接；智能优选（🧠 Smart）也会按真实响应速度打分，不再死守卡顿节点。"
-                ],
-                [
-                    "No more video-vs-thumbnail head-of-line stalls: upgraded session pooling to open fresh channels whenever existing ones are busy, preventing video streams or background connections from blocking thumbnails and avatars.",
-                    "Automatic dead-session recovery: added background idle liveness sweeps and fast first-byte timeout eviction so unresponsive channels switch immediately, while Smart routing scores nodes by real response times."
-                ]),
-                new("\uE968", "虚拟网卡（TUN）秒级回退与长连接保活", "Instant TUN Fallback & Connection Keep-Alive",
-                [
-                    "屏蔽 QUIC 时网页瞬间切回常规连接：开启「屏蔽代理 QUIC」后，TUN 模式会直接给浏览器发明确的拒绝回应，浏览器无需傻等超时就能瞬间切回稳定的常规连接，打开网页更干脆。",
-                    "底层心跳保活与规则库加固：真正启用系统网卡级 TCP 保活机制，减少路由器或运营商半路掐断空闲连接；同时加大 TUN 高速收发缓冲，并在打包更新时完整保留四合一规则库中的运营商（ASN）分流数据。"
-                ],
-                [
-                    "Instant browser fallback when blocking QUIC: TUN now sends an explicit rejection response on blocked UDP 443 traffic so browsers fall back to reliable TCP connections in milliseconds instead of waiting for timeouts.",
-                    "OS-level TCP keep-alive & intact 4-in-1 rule data: enabled native socket keep-alive probes to reduce mid-path idle drops, expanded TUN high-load send buffers, and ensured ASN routing data stays intact across updates."
-                ])
-            ]),
-        ["2.3.1"] = new("2.3.1", "Dart Network Control v2.3.1 更新说明", "What's New in Dart Network Control v2.3.1",
-            "大幅加快首次打开网页的域名解析速度，精简安装包体积，并全面加固 Windows 11 新版系统下的运行稳定性。",
-            "Dramatically faster initial DNS resolution for snappier web browsing, a slimmer installer footprint, and hardened Windows 11 stability.",
-            [
-                new("\uE945", "域名解析竞速提速，打开网页不干等（Fletch v0.12.0）", "Faster Racing DNS Lookups (Fletch v0.12.0)",
-                [
-                    "多路 DNS 自动赛跑择优：同时配置多个解析服务器时会自动并发比快，遇到响应慢或临时抽风的地址自动降权绕开，不再因为单个上游卡顿导致打开新网站干等好几秒。",
-                    "加密解析复用与节点无感续期：复用加密 DNS 连接、合并同一域名的重复查询，并在后台提前静默刷新即将过期的节点域名；海外加密 DNS 也会自动走代理通道，国内外解析各行其道。"
-                ],
-                [
-                    "Concurrent DNS racing with automatic failover: multiple configured DNS servers now race concurrently while slow or failing endpoints are automatically deprioritized, eliminating multi-second stalls on new sites.",
-                    "Encrypted DNS reuse & seamless node renewal: reuses encrypted DoH connections, deduplicates concurrent queries for the same domain, refreshes expiring node hostnames silently in the background, and routes remote encrypted DNS through the proxy automatically."
-                ]),
-                new("\uE968", "策略组更干净、系统兼容更稳固", "Cleaner Policy Groups & Hardened Stability",
-                [
-                    "精准还原策略组与剔除提示假节点：完整保留订阅里原有的「直连 / 拦截」策略选择，并自动过滤「剩余流量 / 套餐到期」这类提示信息节点，避免它们混进自动测速和智能优选列表。",
-                    "Win11 稳定加固与安装包瘦身：TUN 模式默认锁定纯用户态协议栈，规避新版 Windows 11 与第三方网络驱动冲突引发的蓝屏风险；加固后台 TUN 服务目录安全隔离，并将安装包精简为默认仅内置 Fletch 专属内核（Mihomo 仍支持在软件内一键按需下载）。"
-                ],
-                [
-                    "Cleaner policy groups without info pseudo-nodes: preserves subscription direct/reject policy choices accurately and filters out quota/expiration notice entries from latency tests and Smart routing.",
-                    "Windows 11 hardening & slimmer installer: keeps TUN on the pure userspace stack by default to avoid Windows 11 third-party driver conflicts, strengthens background TUN service isolation, and bundles Fletch Core by default (with Mihomo available on demand in one click)."
-                ])
-            ]),
-        ["2.3.0"] = new("2.3.0", "Dart Network Control v2.3.0 更新说明", "What's New in Dart Network Control v2.3.0",
-            "内存占用大幅降低（后台待机最低仅约 2 MB），全面升级传输性能，并正式带来全新的 Fletch 专属内核。",
-            "Dramatically lower memory usage (as low as ~2 MB idle in the background), faster throughput, and the debut of Fletch Core.",
-            [
-                new("\uE945", "超低内存占用与性能飞跃", "Ultra-Low Memory & Faster Performance",
-                [
-                    "后台待机内存最低仅约 2 MB：最小化到系统托盘后会自动释放界面缓存并深度休眠，全天挂在后台几乎不占电脑资源。",
-                    "启动更迅速、连续切换更跟手：全面采用原生编译技术并优化操作响应，快速连续切换节点、代理模式或开关虚拟网卡（TUN）时顺滑不卡顿。",
-                    "高速下载与大流量传输大幅提速：升级虚拟网卡（TUN）底层收发引擎，跑满高带宽网络更轻松，在 Windows 11 新版系统下长时间运行更稳健，后台 TUN 服务内存也进一步精简。"
-                ],
-                [
-                    "Idle background memory as low as ~2 MB: minimizing to the system tray automatically releases UI caches into deep sleep so Dart stays practically invisible to system resources.",
-                    "Snappier startup and instant switching: natively compiled from the ground up so rapid node switches, mode changes, and TUN toggles feel effortless without lag.",
-                    "Major TUN speed boost: a redesigned packet engine delivers much higher upload and download speeds on fast connections, rock-solid Windows 11 stability, and a leaner TUN background service."
-                ]),
-                new("\uE950", "认识全新的 Fletch 专属内核", "Meet the New Fletch Core",
-                [
-                    "专为轻量与高速打造：本版默认搭载全新的 Fletch 专属内核，兼顾更低的内存占用、毫秒级启动与海量分流规则极速匹配；同时仍支持按需一键下载切换 Mihomo 内核，原有订阅直接通用。",
-                    "内核可单独在线升级：无需等待软件大版本更新，在「设置 → 内核与关于」中即可单独检查并一键热更新 Fletch 内核，几秒内自动重启恢复连接。",
-                    "分流数据无感热更新：将网站、IP、国家地区与运营商数据整合为单一高速规则库，在线更新规则数据时直接生效，不会打断正在观看的视频或下载任务。"
-                ],
-                [
-                    "Built for speed and efficiency: Fletch Core is now the default engine, combining low memory usage, near-instant startup, and fast rule matching — while Mihomo Core remains one click away using the same profiles.",
-                    "Independent one-click core updates: update Fletch Core anytime in Settings -> Core & About without waiting for a full app release, restarting seamlessly in seconds.",
-                    "Zero-interruption rule updates: domain, IP, country, and carrier routing data now live in a single fast index that updates live without dropping active streams or downloads."
-                ]),
-                new("\uE968", "更聪明的联网体验与直观监控", "Smarter Networking & Clearer Insights",
-                [
-                    "订阅专属 DNS 精准隔离：自动识别订阅提供的私有 DNS 并仅用于解析节点服务器地址，日常浏览网页依然使用干净快速的分流解析，节点连通率与日常网速两不误。",
-                    "新增「DNS 记录」与多维「实时连接」统计：一眼看清域名解析结果与缓存命中情况，并支持按节点、网站、分流规则或应用程序查看流量排行。",
-                    "网卡加速与日志详略随心调：「设置 → 网络与端口」新增大包加速（MTU 9000）实时切换；「运行日志」支持 6 档详细程度一键切换，平时安静省资源，排障时细节一目了然。"
-                ],
-                [
-                    "Smarter profile DNS isolation: profile-supplied private DNS is now used strictly to resolve proxy node addresses, keeping your everyday web browsing fast and clean.",
-                    "New DNS Records & richer Connection stats: inspect live domain lookups at a glance and break down traffic usage by node, website, rule, or app.",
-                    "Live network & log controls: toggle Jumbo MTU (9000) on the fly in Settings -> Network & Ports, and switch between 6 log detail levels live without restarting."
-                ]),
-                new("\uE7F4", "更精致的桌面细节", "Refined Desktop Experience",
-                [
-                    "完美适配 Windows 分屏与多屏缩放：修复使用系统分屏贴靠后窗口边缘留缝或出现空白区域的问题，跨不同缩放比例屏幕移动更自然，全局选项卡字号也更协调统一。",
-                    "软件在线升级更省心：当免安装增量通道受网络影响时自动切换为完整安装包升级；你也可以随时在「设置 → 内核与关于」点击「更新日志」重看本页内容。"
-                ],
-                [
-                    "Seamless Windows split-screen & multi-monitor scaling: fixed edge gaps and blank areas when using Windows Snap, with cleaner tab typography across every page.",
-                    "More reliable app updates: automatically falls back to the full installer when delta feeds are unreachable, and you can revisit What's New anytime in Settings -> Core & About."
-                ])
-            ])
-    };
+    private static ReleaseNoteSection Sec(string g, string zhH, string enH, params (string Zh, string En)[] items) =>
+        new(g, zhH, enH, items.Select(static i => i.Zh).ToArray(), items.Select(static i => i.En).ToArray());
 
-    public static bool TryGetForVersion(string? version, out ReleaseNotesEntry? entry)
-    {
+    private static ReleaseNotesEntry Entry(string v, string subZh, string subEn, params ReleaseNoteSection[] sections) =>
+        new(v, $"Dart Network Control v{v} 更新说明", $"What's New in Dart Network Control v{v}", subZh, subEn, sections);
+
+    private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
+        Entry("3.0.0",
+            "全新 3.0 版本：Fletch 专属内核直连 Reality 并支持链式代理，大配置秒开不卡顿，挂后台更省内存、流量统计更准确。",
+            "Version 3.0 brings direct Reality & chained proxy support, instant large-profile editing, lower tray RAM, and accurate traffic stats.",
+            Sec("\uE950", "Fletch 专属内核：Reality 直连与链式代理", "Fletch Core: Direct Reality & Chained Proxies",
+                ("Reality 节点开箱即用：无论是订阅导入、粘贴分享链接还是手动添加，VLESS Reality 节点现在都能直接连接。",
+                 "VLESS Reality nodes now work out of the box across subscriptions, share links, and manual entries."),
+                ("新增链式代理（前置中转）：添加或批量导入住宅 IP、落地节点时可一键指定「前置代理」（支持智能选路、自动测速或任意中转节点），同时兼容订阅自带的链式配置。",
+                 "Chained proxy support: attach any transit proxy or Smart/Auto routing to local or batch-imported " +
+                 "landing/residential IPs in one click, with built-in subscription relay compatibility."),
+                ("安装包更轻巧，更新不断网：精简掉旧版冗余组件，应用内一键更新内核或规则库实时生效，不中断当前连接。",
+                 "Slimmer install without legacy bloat, and one-click core or rule updates apply live without dropping links.")),
+            Sec("\uE945", "响应更快，编辑大配置不再卡顿", "Snappier App & Smooth Config Editing",
+                ("大订阅秒加载：大幅精简并重写底层逻辑，导入含几万条规则的大型订阅、切换节点和查询分流去向几乎瞬间完成。",
+                 "Streamlined under the hood so huge subscriptions, node switches, and route checks finish almost instantly."),
+                ("全新配置编辑器：换用原生独立编辑窗口，上万行配置秒开，上下滚动、左右拖长行都很跟手，支持全文搜索与撤销。",
+                 "New native editor window opens 10,000+ line configs right away with smooth scrolling, search, and undo."),
+                ("画面更清晰跟手：优化多屏缩放与浅色/深色主题细节，页面切换干脆不闪烁，节点快慢与可用状态一眼分清。",
+                 "Crisper multi-monitor scaling, clearer theme contrast, smooth transitions, and easy-to-read node health.")),
+            Sec("\uE9D9", "挂后台更省心，流量统计不再漏算", "Lighter in the Tray & Accurate Traffic",
+                ("全天挂机几乎不占资源：关窗退到托盘或息屏后自动休眠释放内存，鼠标移到托盘图标上就能直接查看实时网速。",
+                 "Sleeps automatically in the tray or when the screen turns off to save RAM; hover the tray icon for speeds."),
+                ("后台流量完整累计：修复关窗后台期间「会话流量」不统计、重开窗口又清零的问题，只要内核运行全程准确累计。",
+                 "Fixed session traffic pausing in the tray or resetting on reopen; foreground and background bytes stay synced."),
+                ("日常使用更稳当：全面修复实时连接切换、配置保存及覆盖安装升级前的细节问题，长时间运行更踏实。",
+                 "Fixed connection tab switching, profile saving, and installer upgrade edge cases for steady all-day use."))),
+        Entry("2.3.3",
+            "升级为「节点管理」，应用与 Fletch 专属内核全面瘦身提速：下载上传更快、后台仅占几兆内存，满速下载时游戏语音依旧稳定。",
+            "Node Management debuts alongside a faster app and Fletch Core (~2–11 MB RAM) for steady gaming under load.",
+            Sec("\uE945", "桌面端更轻快、切换更顺滑", "Lighter App & Smoother Navigation",
+                ("启动更迅速，最小化到托盘或开机静默启动时自动释放闲置内存；切节点、改规则与策略组即时生效。",
+                 "Faster launches with automatic idle memory trimming in the tray, and instant node/rule switches."),
+                ("页面过渡流畅自然，实时连接、DNS 记录与节点测速刷新数值稳定不闪烁。",
+                 "Smooth page transitions and flicker-free live updates across Connections, DNS, and Node tests.")),
+            Sec("\uE950", "Fletch 专属内核更快更省资源（v0.14.0）", "Faster, Lighter Fletch Core (v0.14.0)",
+                ("多任务下载翻倍、大文件上传提速约 50%；内核待机约 2 MB、满速仅占约 5–11 MB，数万条规则下依旧秒连。",
+                 "2x downloads and ~50% faster uploads in ~2 MB idle / 5–11 MB peak RAM even with 50k+ rules."),
+                ("TUN 模式兼顾高负载与低延迟，改设置自动复用本地缓存并支持切换异常自动回退不掉线。",
+                 "Low-latency TUN under load, local cache reuse across setting edits, and safe switch fallback.")),
+            Sec("\uE968", "节点管理升级与实用改进", "Node Management & Handy Touches",
+                ("区分「本地节点」与「远程订阅」，支持表单建节点与批量粘贴分享链接；新增路由检查器与内核更新静默徽标。",
+                 "Local Nodes + Remote Subscriptions with form/link import, Route Inspector, and quiet update badges."))),
+        Entry("2.3.2",
+            "消除看视频与刷多图网页偶发卡图转圈问题，带来更干脆的长连接自愈与虚拟网卡（TUN）秒级回退。",
+            "Eliminates stalled thumbnails during video playback with faster session recovery and instant TUN fallback.",
+            Sec("\uE950", "看视频与刷大图不再偶发卡住（Fletch v0.13.0）", "Smooth Video & Image Loading (Fletch v0.13.0)",
+                ("优化多路连接池调度避免高流量视频阻塞图片加载，并自动巡检剔除失活通道、按真实首包速度智能选路。",
+                 "Improved pooling stops video from blocking thumbnails, with idle liveness sweeps and fast eviction.")),
+            Sec("\uE968", "TUN 秒级回退与长连接保活", "Instant TUN Fallback & Keep-Alive",
+                ("屏蔽代理 QUIC 时发送明确拒绝响应让浏览器毫秒级切回 TCP，启用系统级 TCP 保活并完整保留 ASN 分流数据。",
+                 "Explicit UDP 443 reject enables instant TCP fallback, plus OS TCP keep-alive and intact ASN data."))),
+        Entry("2.3.1",
+            "大幅加快首次打开网页的域名解析速度，精简安装包体积，并加固 Windows 11 稳定性。",
+            "Faster racing DNS resolution, slimmer installer footprint, and hardened Windows 11 stability.",
+            Sec("\uE945", "域名解析竞速提速（Fletch v0.12.0）", "Faster Racing DNS Lookups (Fletch v0.12.0)",
+                ("多上游 DNS 自动并发竞速并对慢速节点自动降权，复用加密 DoH 连接并后台静默续期节点域名。",
+                 "Concurrent DNS racing deprioritizes slow servers, reuses DoH connections, and refreshes node hosts.")),
+            Sec("\uE968", "策略组更干净、系统兼容更稳固", "Cleaner Policy Groups & Stability",
+                ("保留原订阅直连/拦截策略并自动过滤流量到期提示假节点；默认锁定用户态 TUN 栈规避 Win11 驱动冲突。",
+                 "Preserves direct/reject choices, filters quota pseudo-nodes, and defaults to userspace TUN stack."))),
+        Entry("2.3.0",
+            "后台待机内存最低仅约 2 MB，全面升级传输性能，正式带来全新的 Fletch 专属内核。",
+            "Idle background memory down to ~2 MB, major throughput gains, and the debut of Fletch Core.",
+            Sec("\uE945", "超低内存占用与性能飞跃", "Ultra-Low Memory & Performance",
+                ("最小化托盘自动释放缓存进入深度休眠；原生编译启动迅捷，全新 TUN 收发引擎显著提升高带宽吞吐。",
+                 "Deep-sleep tray trimming down to ~2 MB, native-compiled startup, and high-throughput TUN engine.")),
+            Sec("\uE950", "认识全新的 Fletch 专属内核", "Meet Fletch Core",
+                ("默认搭载轻量高速的 Fletch 专属内核，支持应用内一键热更新内核及四合一规则库且不打断现有连接。",
+                 "Lightweight Fletch Core with one-click core updates and zero-drop 4-in-1 rule index hot reloads.")),
+            Sec("\uE968", "更聪明的联网体验与桌面细节", "Smarter Networking & Desktop Polish",
+                ("订阅私有 DNS 精准隔离，新增 DNS 记录、多维连接统计、MTU 9000 与 6 档日志，并修复多屏分屏贴靠边缘缝隙。",
+                 "Isolated private DNS, DNS Records, connection stats, Jumbo MTU 9000, 6 log levels, and Snap fixes."))),
+    }.ToDictionary(static e => e.Version, StringComparer.OrdinalIgnoreCase);
+
+    private static IEnumerable<ReleaseNotesEntry> QueryPrior(string norm, Func<int, bool> majorMatch) => Entries.Values
+        .Where(e => TryParseMajor(e.Version, out var m) && majorMatch(m) && UpdateService.CompareVersionTags(norm, e.Version) > 0)
+        .OrderByDescending(static e => e.Version, Comparer<string>.Create(UpdateService.CompareVersionTags));
+
+    public static bool TryGetForVersion(string? version, out ReleaseNotesEntry? entry) {
         entry = AppConstants.NormalizeVersionString(version) is { } norm && Entries.TryGetValue(norm, out var found) ? found : null;
         return entry != null;
     }
 
-    public static bool TryGetEffectiveForVersion(string? version, out ReleaseNotesEntry? entry)
-    {
+    public static bool TryGetEffectiveForVersion(string? version, out ReleaseNotesEntry? entry) {
         if (TryGetForVersion(version, out entry)) return true;
-        var recent = GetRecentEntries(version, 1);
-        entry = recent.Count > 0 ? recent[0] : null;
+        var norm = AppConstants.NormalizeVersionString(version);
+        entry = !string.IsNullOrEmpty(norm) && TryParseMajor(norm, out var maj)
+            ? QueryPrior(norm, m => m == maj).FirstOrDefault() : null;
         return entry != null;
     }
 
-    public static IReadOnlyList<ReleaseNotesEntry> GetRecentEntries(string? currentVersion, int maxCount = 5)
-    {
-        if (maxCount <= 0) return [];
-        var normalized = AppConstants.NormalizeVersionString(currentVersion);
-        if (string.IsNullOrEmpty(normalized) || !TryParseMajor(normalized, out var currentMajor)) return [];
-        return Entries.Values
-            .Where(e => TryParseMajor(e.Version, out var major) && major == currentMajor && UpdateService.CompareVersionTags(normalized, e.Version) > 0)
-            .OrderByDescending(e => e.Version, Comparer<string>.Create(UpdateService.CompareVersionTags))
-            .Take(maxCount)
-            .ToList();
-    }
+    public static IReadOnlyList<ReleaseNotesEntry> GetRecentEntries(string? currentVersion, int maxCount = 5) =>
+        maxCount > 0 && AppConstants.NormalizeVersionString(currentVersion) is { Length: > 0 } norm &&
+        TryParseMajor(norm, out var major) && major >= 2
+            ? QueryPrior(norm, static m => m >= 2).Take(maxCount).ToList() : [];
 
-    private static bool TryParseMajor(string? ver, out int major)
-    {
+    private static bool TryParseMajor(string? ver, out int major) {
         major = 0;
         if (string.IsNullOrWhiteSpace(ver)) return false;
-        var span = ver.AsSpan().Trim().TrimStart(['v', 'V']);
-        var dot = span.IndexOf('.');
-        return int.TryParse(dot > 0 ? span[..dot] : span, out major);
+        var s = ver.AsSpan().Trim().TrimStart("vV");
+        var dot = s.IndexOf('.');
+        return int.TryParse(dot > 0 ? s[..dot] : s, out major);
     }
 
     public static bool TryResolvePendingWhatsNew(
         string? currentVersion, string? lastSeenVersion, bool hadExistingConfig, bool hasPendingUpdateMarker,
-        out ReleaseNotesEntry? entry)
-    {
+        out ReleaseNotesEntry? entry) {
         entry = null;
-        var current = AppConstants.NormalizeVersionString(currentVersion);
-        if (string.IsNullOrEmpty(current) || !TryGetEffectiveForVersion(current, out var candidate) || candidate == null)
-            return false;
+        var cur = AppConstants.NormalizeVersionString(currentVersion);
+        if (string.IsNullOrEmpty(cur) || !TryGetEffectiveForVersion(cur, out var cand) || cand == null) return false;
         var seen = AppConstants.NormalizeVersionString(lastSeenVersion);
-        var unseen = string.IsNullOrEmpty(seen) || UpdateService.CompareVersionTags(candidate.Version, seen) > 0;
-        if (!unseen || (!hasPendingUpdateMarker && !hadExistingConfig))
-            return false;
-        entry = candidate;
+        var unseen = string.IsNullOrEmpty(seen) || UpdateService.CompareVersionTags(cand.Version, seen) > 0;
+        if (!unseen || (!hasPendingUpdateMarker && !hadExistingConfig)) return false;
+        entry = cand;
         return true;
     }
 
-    public static bool ShouldShowWhatsNew(string? currentVersion, string? lastSeenVersion, bool hadExistingConfig, bool hasPendingUpdateMarker) =>
+    public static bool ShouldShowWhatsNew(
+        string? currentVersion, string? lastSeenVersion, bool hadExistingConfig, bool hasPendingUpdateMarker) =>
         TryResolvePendingWhatsNew(currentVersion, lastSeenVersion, hadExistingConfig, hasPendingUpdateMarker, out _);
 }

@@ -1,460 +1,219 @@
 using System.Diagnostics;
 using System.Text;
-using Dart.Core.Models;
-using Dart.Core.Runtime;
 using Dart.Core.Storage;
 using Microsoft.Win32;
+using Adm = Dart.Core.SystemIntegration.AdminService;
+using Eth = Dart.Core.Runtime.ElevatedTunHelperServer;
+using Fu = Dart.Core.Storage.FileUtils;
+using static System.IO.Path;
+using static Dart.Core.Models.AppConstants;
+using static Dart.Core.Runtime.Rt;
 
 namespace Dart.Core.SystemIntegration;
 
 public sealed record LegacyCleanupResult(int UninstalledCount, List<string> Notes);
 
-/// <summary>
-/// Handles clean migration from legacy Dart installations (Electron 0.9.9 NSIS and Inno Setup 1.0.x)
-/// to Velopack without touching user profiles/settings in <c>%APPDATA%\Dart</c>, plus full cleanup
-/// of optional system artifacts (<c>DartTunService</c> and <c>Dart-AutoStart</c>) on uninstall.
-///
-/// Legacy installations are removed directly in C# (validated directory + Uninstall registry key
-/// + stale shortcuts) rather than spawning <c>unins000.exe</c> or <c>Uninstall Dart.exe</c>,
-/// because those legacy uninstallers execute <c>taskkill /IM Dart.exe /T /F</c>, which kills Velopack's
-/// own <c>OnAfterInstallFastCallback</c> process.
-/// </summary>
-public static class LegacyInstallMigrationService
-{
+public static class LegacyInstallMigrationService {
     public const string LegacyInnoUninstallKeyName = "{9B7C5E8E-64D2-4F8B-A19E-D4A7C3E0B102}_is1";
     public const string CleanupHelperSwitchArg = "--cleanup-legacy-install";
-    private const string UninstallRegRoot = @"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    private const string UninstallRoot = @"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    private readonly record struct Entry(string Sub, string Display, string Cmd, string Location);
 
-    public static bool IsCleanupHelperInvocation(string[] args) =>
-        args.Any(a => string.Equals(a, CleanupHelperSwitchArg, StringComparison.OrdinalIgnoreCase));
+    public static bool IsCleanupHelperInvocation(string[] args) => args.Any(static a => a.Equals(CleanupHelperSwitchArg, IC));
+    public static int RunCleanupHelper(string[] args) => Try(() => {
+        var i = Array.FindIndex(args, static a => a.Equals("--current-root", IC));
+        CleanupLegacyInstallations(i >= 0 && i + 1 < args.Length ? args[i + 1].Trim().Trim('"') : null, null, true); return 0;
+    }, 1);
 
-    public static int RunCleanupHelper(string[] args)
-    {
-        string? currentRoot = null;
-        for (var i = 0; i < args.Length - 1; i++)
-            if (string.Equals(args[i], "--current-root", StringComparison.OrdinalIgnoreCase))
-                currentRoot = args[i + 1].Trim().Trim('"');
-
-        try { CleanupLegacyInstallations(currentRoot, log: null, machineWideOnly: true); return 0; }
-        catch { return 1; }
+    public static LegacyCleanupResult CleanupLegacyInstallations(
+        string? currentRootDir, Action<string>? log = null, bool machineWideOnly = false) {
+        List<string> notes = []; void Log(string m) { notes.Add(m); Try(() => log?.Invoke(m)); }
+        var root = NormalizeDir(currentRootDir);
+        var scopes = new List<(RegistryHive Hive, RegistryView View, bool Machine, List<Entry> Items)>(3);
+        foreach (var (h, v, m) in new[] { (RegistryHive.CurrentUser, RegistryView.Default, false),
+            (RegistryHive.LocalMachine, RegistryView.Registry64, true), (RegistryHive.LocalMachine, RegistryView.Registry32, true) })
+            if ((!m ? !machineWideOnly : (v != RegistryView.Registry64 || Environment.Is64BitOperatingSystem))
+                && FindEntries(h, v, root, Log) is { Count: > 0 } f) scopes.Add((h, v, m, f));
+        if (scopes.Count == 0) return new(0, notes);
+        var removed = 0; if (!machineWideOnly) RemoveStaleAutoStart(root, Log);
+        var (isAdmin, ranElev) = (Adm.IsAdministrator(), false);
+        foreach (var (h, v, m, items) in scopes)
+            if (!m || isAdmin) removed += RemoveInHive(h, v, root, m, items, Log);
+            else if (!machineWideOnly && !ranElev) { ranElev = true; if (TryRunElevatedCleanup(root, Log)) removed++; }
+        return new(removed, notes);
     }
-
-    public static LegacyCleanupResult CleanupLegacyInstallations(string? currentRootDir, Action<string>? log = null, bool machineWideOnly = false)
-    {
-        var notes = new List<string>();
-        void Log(string msg) { notes.Add(msg); try { log?.Invoke(msg); } catch { } }
-
-        var normalizedRoot = NormalizeDir(currentRootDir);
-        var removed = 0;
-        if (!machineWideOnly)
-        {
-            StopExternalDartProcesses(normalizedRoot, Log);
-            RemoveStaleAutoStartEntries(normalizedRoot, Log);
-            removed += RemoveLegacyVersionsInHive(RegistryHive.CurrentUser, RegistryView.Default, normalizedRoot, isMachineWide: false, Log);
-        }
-
-        if (HasLegacyVersionsInHive(RegistryHive.LocalMachine, RegistryView.Registry64, normalizedRoot) ||
-            HasLegacyVersionsInHive(RegistryHive.LocalMachine, RegistryView.Registry32, normalizedRoot))
-        {
-            if (AdminService.IsAdministrator())
-            {
-                if (Environment.Is64BitOperatingSystem)
-                    removed += RemoveLegacyVersionsInHive(RegistryHive.LocalMachine, RegistryView.Registry64, normalizedRoot, isMachineWide: true, Log);
-                removed += RemoveLegacyVersionsInHive(RegistryHive.LocalMachine, RegistryView.Registry32, normalizedRoot, isMachineWide: true, Log);
-            }
-            else if (!machineWideOnly && TryInvokeElevatedMachineCleanup(normalizedRoot, Log))
-            {
-                removed++;
-            }
-        }
-
-        return new LegacyCleanupResult(removed, notes);
-    }
-
-    public static void CleanupSystemArtifactsOnUninstall(Action<string>? log = null)
-    {
-        void Log(string msg) { try { log?.Invoke(msg); } catch { } }
-
-        KillProcessesByName("fletch", excludeRootDir: null, Log);
-        KillProcessesByName("mihomo", excludeRootDir: null, Log);
-
-        try
-        {
-            using var sysProxy = new SystemProxyService(new AppStore());
-            sysProxy.HealStaleProxyOnBootAsync().GetAwaiter().GetResult();
+    public static void CleanupSystemArtifactsOnUninstall(Action<string>? log = null) {
+        void Log(string m) => Try(() => log?.Invoke(m));
+        void Step(string lbl, Action a) { try { a(); } catch (Exception ex) { Log($"{lbl}: {ex.Message}"); } }
+        StopProcesses(["fletch", "mihomo"], null, Log);
+        Step("System proxy cleanup skipped", () => {
+            using var p = new SystemProxyService(new AppStore()); p.HealStaleProxyOnBootAsync().GetAwaiter().GetResult();
             Log("Verified and restored Windows system proxy state on uninstall.");
-        }
-        catch (Exception ex) { Log($"System proxy cleanup skipped: {ex.Message}"); }
-
-        try
-        {
-            AutoLaunchService.ApplyAsync(enable: false, silent: false, elevatedForTun: false, interactive: false).GetAwaiter().GetResult();
+        });
+        Step("AutoStart cleanup skipped", () => {
+            AutoLaunchService.ApplyAsync(false, false, false, false).GetAwaiter().GetResult();
             Log("Cleaned up Dart-AutoStart task and Run key.");
-        }
-        catch (Exception ex) { Log($"AutoStart cleanup skipped: {ex.Message}"); }
-
-        try
-        {
-            if (!ElevatedTunHelperServer.IsServiceInstalledOrStaged()) return;
-            if (AdminService.IsAdministrator())
-            {
-                ElevatedTunHelperServer.UninstallService();
-                Log("Uninstalled DartTunService directly (elevated).");
-            }
-            else
-            {
-                var exePath = Environment.ProcessPath;
-                if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
-                {
-                    if (AdminService.TryRunElevatedProcess(exePath, ElevatedTunHelperServer.UninstallServiceSwitchArg, out var code, out var declined, waitTimeoutMs: 10_000))
-                        Log($"Invoked elevated DartTunService uninstall (exit={code}).");
-                    else if (declined)
-                        Log("User declined UAC for DartTunService removal.");
-                }
-            }
-        }
-        catch (Exception ex) { Log($"DartTunService cleanup error: {ex.Message}"); }
+        });
+        Step("DartTunService cleanup error", () => {
+            if (!Eth.IsServiceInstalledOrStaged()) return;
+            if (Adm.IsAdministrator()) { Eth.UninstallService(); Log("Uninstalled DartTunService directly (elevated)."); }
+            else if (Environment.ProcessPath is { Length: > 0 } exe && File.Exists(exe))
+                if (Adm.TryRunElevatedProcess(exe, Eth.UninstallServiceSwitchArg, out var c, out var dec, waitTimeoutMs: 10_000))
+                    Log($"Invoked elevated DartTunService uninstall (exit={c}).");
+                else if (dec) Log("User declined UAC for DartTunService removal.");
+        });
     }
 
-    public static (string ExePath, string ExistingArgs) SplitCommandLine(string? rawCmd)
-    {
-        var s = (rawCmd ?? "").Trim();
-        if (s.Length == 0) return ("", "");
-        if (s[0] == '"')
-        {
-            var endQuote = s.IndexOf('"', 1);
-            return endQuote > 0 ? (s[1..endQuote].Trim(), s[(endQuote + 1)..].Trim()) : (s[1..].Trim(), "");
-        }
+    public static (string ExePath, string ExistingArgs) SplitCommandLine(string? rawCmd) {
+        var s = (rawCmd ?? "").Trim(); if (s.Length == 0) return ("", "");
+        if (s[0] == '"') return s.IndexOf('"', 1) is > 0 and var q ? (s[1..q].Trim(), s[(q + 1)..].Trim()) : (s[1..].Trim(), "");
         if (File.Exists(s)) return (s, "");
-        var exeIdx = s.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
-        if (exeIdx > 0) return (s[..(exeIdx + 4)].Trim(), s[(exeIdx + 4)..].Trim());
-        var spaceIdx = s.IndexOf(' ');
-        return spaceIdx > 0 ? (s[..spaceIdx].Trim(), s[(spaceIdx + 1)..].Trim()) : (s, "");
+        if (s.IndexOf(".exe", IC) is > 0 and var ei) return (s[..(ei + 4)].Trim(), s[(ei + 4)..].Trim());
+        return s.IndexOf(' ') is > 0 and var sp ? (s[..sp].Trim(), s[(sp + 1)..].Trim()) : (s, "");
     }
-
-    public static bool IsInnoUninstallerFileName(string? fileName)
-    {
-        if (string.IsNullOrWhiteSpace(fileName)) return false;
-        var lower = fileName.Trim().ToLowerInvariant();
-        return lower.Length == 12 &&
-               lower.StartsWith("unins", StringComparison.Ordinal) &&
-               lower.EndsWith(".exe", StringComparison.Ordinal) &&
-               char.IsAsciiDigit(lower[5]) && char.IsAsciiDigit(lower[6]) && char.IsAsciiDigit(lower[7]);
-    }
-
-    public static bool IsLegacyDartUninstallEntry(string? subKeyName, string? displayName, string? publisher, string? uninstallCmd, string? currentRootDir)
-    {
-        var key = (subKeyName ?? "").Trim();
-        var nameLower = (displayName ?? "").Trim().ToLowerInvariant();
-        var pubLower = (publisher ?? "").Trim().ToLowerInvariant();
-        var cmdLower = (uninstallCmd ?? "").Trim().ToLowerInvariant();
-        if (cmdLower.Length == 0) return false;
-
-        // Never uninstall Velopack itself or any entry pointing inside current Velopack root
-        if (cmdLower.Contains("update.exe", StringComparison.Ordinal) && cmdLower.Contains("--uninstall", StringComparison.Ordinal)) return false;
-        var (exePath, _) = SplitCommandLine(uninstallCmd);
-        var normalizedRoot = NormalizeDir(currentRootDir);
-        if (!string.IsNullOrEmpty(normalizedRoot) && !string.IsNullOrEmpty(exePath) && IsPathInsideDirectory(exePath, normalizedRoot)) return false;
-        if (cmdLower.Contains("msiexec", StringComparison.Ordinal)) return false;
-
-        if (string.Equals(key, LegacyInnoUninstallKeyName, StringComparison.OrdinalIgnoreCase)) return true;
-        if (nameLower.Length == 0 || nameLower.Contains("sdk", StringComparison.Ordinal)) return false;
-
-        return (nameLower == "dart" || nameLower.StartsWith("dart ", StringComparison.Ordinal) ||
-                nameLower == "dart network control" || nameLower.StartsWith("dart network control", StringComparison.Ordinal)) &&
-               (pubLower.Contains("blakebill", StringComparison.Ordinal) ||
-                pubLower.Contains("dart", StringComparison.Ordinal) ||
-                cmdLower.Contains("uninstall dart", StringComparison.Ordinal) ||
-                cmdLower.Contains(@"\dart\", StringComparison.Ordinal) ||
-                cmdLower.Contains(@"\dart network control\", StringComparison.Ordinal));
-    }
-
-    public static bool IsSafeLegacyInstallDirectory(string? dirPath, string? currentRootDir, string? appDataDartDir = null)
-    {
-        if (string.IsNullOrWhiteSpace(dirPath)) return false;
-        string full;
-        try
-        {
-            if (!Path.IsPathFullyQualified(dirPath)) return false;
-            full = Path.GetFullPath(dirPath.Trim().Trim('"')).TrimEnd('\\');
-        }
-        catch { return false; }
-
-        if (full.Length <= 3 || !Directory.Exists(full)) return false;
-        var leaf = Path.GetFileName(full);
-        if (!string.Equals(leaf, "Dart", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(leaf, "Dart Network Control", StringComparison.OrdinalIgnoreCase))
+    public static bool IsInnoUninstallerFileName(string? fileName) =>
+        HasText(fileName) && fileName.AsSpan().Trim() is { Length: 12 } s && s.StartsWith("unins", IC)
+        && s.EndsWith(".exe", IC) && char.IsAsciiDigit(s[5]) && char.IsAsciiDigit(s[6]) && char.IsAsciiDigit(s[7]);
+    public static bool IsLegacyDartUninstallEntry(
+        string? subKeyName, string? displayName, string? publisher, string? uninstallCmd, string? currentRootDir) {
+        var cmd = (uninstallCmd ?? "").Trim().ToLowerInvariant();
+        if (cmd.Length == 0 || cmd.Contains("msiexec", Ord) || (cmd.Contains("update.exe", Ord) && cmd.Contains("--uninstall", Ord)))
             return false;
-
-        // Never touch symlinks/junctions, current Velopack root, %APPDATA%\Dart, DartTunService, or any Velopack root
-        if (FileUtils.HasReparsePointInPath(full)) return false;
-        if (PathsOverlap(full, currentRootDir)) return false;
-        if (PathsOverlap(full, appDataDartDir ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Dart"))) return false;
-        if (PathsOverlap(full, ElevatedTunHelperServer.ProtectedServiceDirectory)) return false;
-        if (File.Exists(Path.Combine(full, "Update.exe"))) return false;
-
-        return HasLegacyDartMarkerFiles(full);
+        var (exe, root) = (SplitCommandLine(uninstallCmd).ExePath, NormalizeDir(currentRootDir));
+        if (!string.IsNullOrEmpty(root) && exe.Length > 0 && IsPathInsideDirectory(exe, root)) return false;
+        if ((subKeyName ?? "").Trim().Equals(LegacyInnoUninstallKeyName, IC)) return true;
+        var (name, pub) = ((displayName ?? "").Trim().ToLowerInvariant(), (publisher ?? "").Trim().ToLowerInvariant());
+        var isDart = name.Length > 0 && !name.Contains("sdk", Ord) && (name is "dart" or "dart network control"
+            || name.StartsWith("dart ", Ord) || name.StartsWith("dart network control", Ord));
+        return isDart && (pub.Contains("blakebill", Ord) || pub.Contains("dart", Ord)
+            || cmd.Contains("uninstall dart", Ord) || cmd.Contains(@"\dart\", Ord) || cmd.Contains(@"\dart network control\", Ord));
+    }
+    public static bool IsSafeLegacyInstallDirectory(string? dirPath, string? currentRootDir, string? appDataDartDir = null) {
+        if (Blank(dirPath) || !IsPathFullyQualified(dirPath) || NormalizeDir(dirPath) is not { Length: > 3 } full
+            || !Directory.Exists(full)) return false;
+        var leaf = GetFileName(full);
+        if (!leaf.Equals("Dart", IC) && !leaf.Equals("Dart Network Control", IC)) return false;
+        var appData = appDataDartDir ?? Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Dart");
+        if (Fu.HasReparsePointInPath(full) || File.Exists(Combine(full, "Update.exe"))
+            || PathsOverlap(full, currentRootDir) || PathsOverlap(full, appData)
+            || PathsOverlap(full, Eth.ProtectedServiceDirectory)) return false;
+        return Try(() => new[] { "Dart.exe", "Uninstall Dart.exe", @"resources\app.asar" }.Any(f => File.Exists(Combine(full, f)))
+            || Directory.EnumerateFiles(full, "unins*.exe").Any(static f => IsInnoUninstallerFileName(GetFileName(f))));
+    }
+    internal static bool ShortcutBytesPointToLegacyDir(ReadOnlySpan<byte> lnkBytes, string legacyDir, string? currentRootDir) {
+        var legacy = legacyDir?.Trim().TrimEnd('\\') ?? ""; if (lnkBytes.IsEmpty || legacy.Length == 0) return false;
+        string u16 = Encoding.Unicode.GetString(lnkBytes), lat = Encoding.Latin1.GetString(lnkBytes);
+        var cur = NormalizeDir(currentRootDir);
+        return (string.IsNullOrEmpty(cur) || (!u16.Contains(cur, IC) && !lat.Contains(cur, IC)))
+            && (u16.Contains(legacy, IC) || lat.Contains(legacy, IC));
     }
 
-    internal static bool ShortcutBytesPointToLegacyDir(ReadOnlySpan<byte> lnkBytes, string legacyDir, string? currentRootDir)
-    {
-        if (lnkBytes.IsEmpty || string.IsNullOrWhiteSpace(legacyDir)) return false;
-        var normLegacy = legacyDir.Trim().TrimEnd('\\');
-        if (normLegacy.Length == 0) return false;
-
-        var utf16Text = Encoding.Unicode.GetString(lnkBytes);
-        var asciiText = Encoding.Latin1.GetString(lnkBytes);
-        var normCurrent = NormalizeDir(currentRootDir);
-        if (!string.IsNullOrEmpty(normCurrent) &&
-            (utf16Text.Contains(normCurrent, StringComparison.OrdinalIgnoreCase) || asciiText.Contains(normCurrent, StringComparison.OrdinalIgnoreCase)))
-            return false;
-
-        return utf16Text.Contains(normLegacy, StringComparison.OrdinalIgnoreCase) || asciiText.Contains(normLegacy, StringComparison.OrdinalIgnoreCase);
+    private static void WithKey(RegistryHive h, RegistryView v, bool w, Action<string>? log, Action<RegistryKey> body) {
+        try { using var bk = RegistryKey.OpenBaseKey(h, v); using var k = bk.OpenSubKey(UninstallRoot, w); if (k != null) body(k); }
+        catch (Exception ex) { log?.Invoke($"Error migrating {h}/{v} uninstall registry: {ex.Message}"); }
     }
-
-    private static bool HasLegacyDartMarkerFiles(string dir)
-    {
-        try
-        {
-            if (File.Exists(Path.Combine(dir, "Dart.exe")) ||
-                File.Exists(Path.Combine(dir, "Uninstall Dart.exe")) ||
-                File.Exists(Path.Combine(dir, "resources", "app.asar")))
-                return true;
-            return Directory.EnumerateFiles(dir, "unins*.exe").Any(f => IsInnoUninstallerFileName(Path.GetFileName(f)));
-        }
-        catch { return false; }
+    private static List<Entry> FindEntries(RegistryHive h, RegistryView v, string? root, Action<string>? log) {
+        List<Entry> list = [];
+        WithKey(h, v, false, log, key => {
+            foreach (var sub in key.GetSubKeyNames()) try {
+                using var sk = key.OpenSubKey(sub, false); if (sk == null) continue;
+                var q = sk.GetValue("QuietUninstallString") as string ?? "";
+                var cmd = HasText(q) ? q : sk.GetValue("UninstallString") as string ?? "";
+                var (d, p) = (sk.GetValue("DisplayName") as string ?? "", sk.GetValue("Publisher") as string ?? "");
+                if (IsLegacyDartUninstallEntry(sub, d, p, cmd, root))
+                    list.Add(new(sub, d, cmd, sk.GetValue("InstallLocation") as string ?? ""));
+            } catch (Exception ex) { log?.Invoke($"Error inspecting uninstall key {sub}: {ex.Message}"); }
+        });
+        return list;
     }
-
-    private static List<(string SubName, string DisplayName, string EffectiveCmd, string InstallLocation)> FindLegacyUninstallEntriesInHive(
-        RegistryHive hive, RegistryView view, string? normalizedCurrentRoot, Action<string>? log = null)
-    {
-        var matched = new List<(string SubName, string DisplayName, string EffectiveCmd, string InstallLocation)>();
-        try
-        {
-            using var baseKey = RegistryKey.OpenBaseKey(hive, view);
-            using var uninstallKey = baseKey.OpenSubKey(UninstallRegRoot, writable: false);
-            if (uninstallKey == null) return matched;
-
-            foreach (var subName in uninstallKey.GetSubKeyNames())
-            {
-                try
-                {
-                    using var sub = uninstallKey.OpenSubKey(subName, writable: false);
-                    if (sub == null) continue;
-                    var displayName = sub.GetValue("DisplayName") as string ?? "";
-                    var publisher = sub.GetValue("Publisher") as string ?? "";
-                    var quietCmd = sub.GetValue("QuietUninstallString") as string ?? "";
-                    var uninstallCmd = sub.GetValue("UninstallString") as string ?? "";
-                    var effectiveCmd = !string.IsNullOrWhiteSpace(quietCmd) ? quietCmd : uninstallCmd;
-                    if (!IsLegacyDartUninstallEntry(subName, displayName, publisher, effectiveCmd, normalizedCurrentRoot)) continue;
-                    matched.Add((subName, displayName, effectiveCmd, sub.GetValue("InstallLocation") as string ?? ""));
-                }
-                catch (Exception ex) { log?.Invoke($"Error inspecting uninstall key {subName}: {ex.Message}"); }
-            }
-        }
-        catch (Exception ex) { log?.Invoke($"Error migrating {hive}/{view} uninstall registry: {ex.Message}"); }
-        return matched;
-    }
-
-    private static bool HasLegacyVersionsInHive(RegistryHive hive, RegistryView view, string? normalizedCurrentRoot) =>
-        FindLegacyUninstallEntriesInHive(hive, view, normalizedCurrentRoot).Count > 0;
-
-    private static int RemoveLegacyVersionsInHive(RegistryHive hive, RegistryView view, string? normalizedCurrentRoot, bool isMachineWide, Action<string> log)
-    {
-        var matchedKeys = FindLegacyUninstallEntriesInHive(hive, view, normalizedCurrentRoot, log);
-        if (matchedKeys.Count == 0) return 0;
-
+    private static int RemoveInHive(
+        RegistryHive h, RegistryView v, string? root, bool machine, List<Entry> entries, Action<string> log) {
         var count = 0;
-        try
-        {
-            using var baseKey = RegistryKey.OpenBaseKey(hive, view);
-            using var uninstallKey = baseKey.OpenSubKey(UninstallRegRoot, writable: true);
-            if (uninstallKey == null) return 0;
-
-            foreach (var (subName, displayName, effectiveCmd, installLocation) in matchedKeys)
-            {
-                log($"Migrating legacy Dart installation '{displayName}' ({hive}/{view}/{subName}).");
-
-                var (exePath, _) = SplitCommandLine(effectiveCmd);
-                var dirFromExe = !string.IsNullOrWhiteSpace(exePath) ? Path.GetDirectoryName(exePath) : null;
-                var candidateDir = !string.IsNullOrWhiteSpace(installLocation) ? installLocation : dirFromExe;
-                if (!IsSafeLegacyInstallDirectory(candidateDir, normalizedCurrentRoot) &&
-                    !string.IsNullOrWhiteSpace(dirFromExe) && IsSafeLegacyInstallDirectory(dirFromExe, normalizedCurrentRoot))
-                    candidateDir = dirFromExe;
-
-                if (!string.IsNullOrWhiteSpace(candidateDir) && IsSafeLegacyInstallDirectory(candidateDir, normalizedCurrentRoot))
-                {
-                    var normLegacy = NormalizeDir(candidateDir)!;
-                    DeleteLegacyDirectoryWithRetry(normLegacy, log);
-                    RemoveStaleShortcutsPointingTo(normLegacy, normalizedCurrentRoot, isMachineWide, log);
+        WithKey(h, v, true, log, key => {
+            foreach (var e in entries) {
+                log($"Migrating legacy Dart installation '{e.Display}' ({h}/{v}/{e.Sub}).");
+                var exeDir = SplitCommandLine(e.Cmd).ExePath is { Length: > 0 } ep ? GetDirectoryName(ep) : null;
+                var dir = HasText(e.Location) ? e.Location : exeDir;
+                if (!IsSafeLegacyInstallDirectory(dir, root) && IsSafeLegacyInstallDirectory(exeDir, root)) dir = exeDir;
+                if (IsSafeLegacyInstallDirectory(dir, root)) {
+                    var leg = NormalizeDir(dir)!;
+                    if (StopProcesses(["Dart", "fletch", "mihomo"], leg, log)) Thread.Sleep(250);
+                    DeleteDirWithRetry(leg, log); RemoveStaleShortcuts(leg, root, machine, log);
                 }
-
-                try
-                {
-                    uninstallKey.DeleteSubKeyTree(subName, throwOnMissingSubKey: false);
-                    log($"Removed legacy uninstall registry key '{subName}'.");
-                    count++;
-                }
-                catch (Exception ex) { log($"Failed to remove legacy uninstall registry key '{subName}': {ex.Message}"); }
+                try { key.DeleteSubKeyTree(e.Sub, false); log($"Removed legacy uninstall registry key '{e.Sub}'."); count++; }
+                catch (Exception ex) { log($"Failed to remove legacy uninstall registry key '{e.Sub}': {ex.Message}"); }
             }
-        }
-        catch (Exception ex) { log($"Error migrating {hive}/{view} uninstall registry: {ex.Message}"); }
+        });
         return count;
     }
-
-    private static bool TryInvokeElevatedMachineCleanup(string? normalizedCurrentRoot, Action<string> log)
-    {
-        try
-        {
-            var exePath = Environment.ProcessPath;
-            if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath)) return false;
-
-            var args = string.IsNullOrEmpty(normalizedCurrentRoot)
-                ? CleanupHelperSwitchArg
-                : $"{CleanupHelperSwitchArg} --current-root \"{normalizedCurrentRoot}\"";
-            var started = AdminService.TryRunElevatedProcess(exePath, args, out var exitCode, out var declined, waitTimeoutMs: 12_000);
-            if (declined) { log("User declined UAC for machine-wide legacy Dart removal."); return false; }
-            if (!started || exitCode is not int code) return false;
-            log($"Elevated machine-wide legacy cleanup exited with code {code}.");
-            return code == 0;
-        }
-        catch (Exception ex) { log($"Elevated machine-wide legacy cleanup failed: {ex.Message}"); return false; }
+    private static bool TryRunElevatedCleanup(string? root, Action<string> log) {
+        try {
+            if (Environment.ProcessPath is not { Length: > 0 } exe || !File.Exists(exe)) return false;
+            var args = string.IsNullOrEmpty(root) ? CleanupHelperSwitchArg : $"{CleanupHelperSwitchArg} --current-root \"{root}\"";
+            var ok = Adm.TryRunElevatedProcess(exe, args, out var code, out var dec, waitTimeoutMs: 12_000);
+            if (dec) { log("User declined UAC for machine-wide legacy Dart removal."); return false; }
+            if (!ok || code is not int c) return false;
+            log($"Elevated machine-wide legacy cleanup exited with code {c}."); return c == 0;
+        } catch (Exception ex) { log($"Elevated machine-wide legacy cleanup failed: {ex.Message}"); return false; }
     }
-
-    private static void DeleteLegacyDirectoryWithRetry(string legacyDir, Action<string> log)
-    {
-        var delayMs = 100;
-        for (var attempt = 0; attempt < 5; attempt++)
-        {
-            if (!Directory.Exists(legacyDir)) return;
-            try { Directory.Delete(legacyDir, recursive: true); log($"Removed legacy install directory '{legacyDir}'."); return; }
-            catch { Thread.Sleep(delayMs); delayMs *= 2; }
-        }
-
-        try
-        {
-            foreach (var file in Directory.EnumerateFiles(legacyDir, "*", SearchOption.AllDirectories))
-                try { File.Delete(file); } catch { }
-            foreach (var dir in Directory.EnumerateDirectories(legacyDir, "*", SearchOption.AllDirectories).OrderByDescending(d => d.Length))
-                try { Directory.Delete(dir, recursive: false); } catch { }
-            Directory.Delete(legacyDir, recursive: false);
-            log($"Removed legacy install directory '{legacyDir}' (best-effort).");
-        }
-        catch (Exception ex) { log($"Partially cleaned legacy install directory '{legacyDir}': {ex.Message}"); }
+    private static void DeleteDirWithRetry(string dir, Action<string> log) {
+        for (int i = 0, d = 100; i < 5 && Directory.Exists(dir); i++, d *= 2)
+            try { Directory.Delete(dir, true); log($"Removed legacy install directory '{dir}'."); return; } catch { Thread.Sleep(d); }
+        if (!Directory.Exists(dir)) return;
+        try {
+            foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)) Try(() => File.Delete(f));
+            foreach (var s in Directory.EnumerateDirectories(dir, "*", SearchOption.AllDirectories)
+                .OrderByDescending(static x => x.Length)) Try(() => Directory.Delete(s, false));
+            Directory.Delete(dir, false); log($"Removed legacy install directory '{dir}' (best-effort).");
+        } catch (Exception ex) { log($"Partially cleaned legacy install directory '{dir}': {ex.Message}"); }
     }
-
-    private static void RemoveStaleShortcutsPointingTo(string legacyDir, string? currentRootDir, bool isMachineWide, Action<string> log)
-    {
-        var desktop = Environment.GetFolderPath(isMachineWide ? Environment.SpecialFolder.CommonDesktopDirectory : Environment.SpecialFolder.DesktopDirectory);
-        var programs = Environment.GetFolderPath(isMachineWide ? Environment.SpecialFolder.CommonPrograms : Environment.SpecialFolder.Programs);
-        string[] candidateFolders = [desktop, programs, Path.Combine(programs, "Dart")];
-
-        foreach (var folder in candidateFolders.Where(f => !string.IsNullOrWhiteSpace(f) && Directory.Exists(f)))
-        {
-            try
-            {
-                foreach (var lnk in Directory.EnumerateFiles(folder, "*Dart*.lnk", SearchOption.TopDirectoryOnly))
-                {
-                    try
-                    {
-                        if (!ShortcutBytesPointToLegacyDir(File.ReadAllBytes(lnk), legacyDir, currentRootDir)) continue;
-                        File.Delete(lnk);
-                        log($"Removed stale shortcut '{lnk}'.");
-                    }
-                    catch { }
-                }
-                if (string.Equals(Path.GetFileName(folder), "Dart", StringComparison.OrdinalIgnoreCase) && !Directory.EnumerateFileSystemEntries(folder).Any())
-                    Directory.Delete(folder, recursive: false);
-            }
-            catch { }
-        }
+    private static void RemoveStaleShortcuts(string legacyDir, string? root, bool machine, Action<string> log) {
+        var desk = Environment.GetFolderPath(machine
+            ? Environment.SpecialFolder.CommonDesktopDirectory : Environment.SpecialFolder.DesktopDirectory);
+        var progs = Environment.GetFolderPath(machine ? Environment.SpecialFolder.CommonPrograms : Environment.SpecialFolder.Programs);
+        foreach (var dir in (ReadOnlySpan<string>)[desk, progs, Combine(progs, "Dart")])
+            if (HasText(dir) && Directory.Exists(dir)) Try(() => {
+                foreach (var lnk in Directory.EnumerateFiles(dir, "*Dart*.lnk", SearchOption.TopDirectoryOnly)) Try(() => {
+                    if (!ShortcutBytesPointToLegacyDir(File.ReadAllBytes(lnk), legacyDir, root)) return;
+                    File.Delete(lnk); log($"Removed stale shortcut '{lnk}'.");
+                });
+                if (EqIc(GetFileName(dir), "Dart") && !Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir, false);
+            });
     }
-
-    private static void StopExternalDartProcesses(string? normalizedCurrentRoot, Action<string> log)
-    {
-        KillProcessesByName("Dart", normalizedCurrentRoot, log);
-        KillProcessesByName("fletch", normalizedCurrentRoot, log);
-        KillProcessesByName("mihomo", normalizedCurrentRoot, log);
-        Thread.Sleep(250);
+    private static bool StopProcesses(ReadOnlySpan<string> names, string? reqDir, Action<string> log) {
+        var (selfPid, stopped) = (Environment.ProcessId, false);
+        foreach (var name in names)
+            if (Try(() => Process.GetProcessesByName(name)) is { } procs)
+                foreach (var p in procs) try {
+                    if (p.Id == selfPid || (reqDir != null && (Try(() => p.MainModule?.FileName) is not { Length: > 0 } path
+                        || !IsPathInsideDirectory(path, reqDir)))) continue;
+                    p.Kill(true); p.WaitForExit(3000); stopped = true;
+                    var lbl = reqDir != null ? $"legacy {name} process in '{reqDir}'" : $"external {name} process";
+                    log($"Stopped {lbl} (PID {p.Id}).");
+                } catch { } finally { Try(p.Dispose); }
+        return stopped;
     }
-
-    private static void KillProcessesByName(string processName, string? excludeRootDir, Action<string> log)
-    {
-        var selfPid = Environment.ProcessId;
-        Process[] procs;
-        try { procs = Process.GetProcessesByName(processName); } catch { return; }
-
-        foreach (var proc in procs)
-        {
-            try
-            {
-                if (proc.Id == selfPid) continue;
-                string? path = null;
-                try { path = proc.MainModule?.FileName; } catch { }
-
-                if (!string.IsNullOrEmpty(excludeRootDir) && !string.IsNullOrEmpty(path) && IsPathInsideDirectory(path, excludeRootDir)) continue;
-                if (!string.IsNullOrEmpty(excludeRootDir) && string.IsNullOrEmpty(path) && string.Equals(processName, "Dart", StringComparison.OrdinalIgnoreCase)) continue;
-
-                proc.Kill(entireProcessTree: true);
-                proc.WaitForExit(3000);
-                log($"Stopped external {processName} process (PID {proc.Id}).");
-            }
-            catch { }
-            finally { try { proc.Dispose(); } catch { } }
-        }
+    private static void RemoveStaleAutoStart(string? root, Action<string> log) {
+        Try(() => {
+            using var k = Registry.CurrentUser.OpenSubKey(AutoLaunchService.RunSubKey, true);
+            if (k?.GetValue(AutoLaunchService.RunValueName) is not string raw || Blank(raw)) return;
+            var exe = SplitCommandLine(raw).ExePath;
+            if (!string.IsNullOrEmpty(root) && exe.Length > 0 && IsPathInsideDirectory(exe, root)) return;
+            k.DeleteValue(AutoLaunchService.RunValueName, false); log("Removed stale HKCU Run auto-start entry.");
+        });
+        Try(() => {
+            if (TaskSchedulerCom.TryGetTaskXml(AutoStartTaskName, out var xml)
+                && (string.IsNullOrEmpty(root) || !xml.Contains(root, IC))
+                && TaskSchedulerCom.DeleteTask(AutoStartTaskName) >= 0) log("Removed stale Dart-AutoStart scheduled task.");
+        });
     }
-
-    private static void RemoveStaleAutoStartEntries(string? normalizedCurrentRoot, Action<string> log)
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(AutoLaunchService.RunSubKey, writable: true);
-            if (key?.GetValue(AutoLaunchService.RunValueName) is string rawVal && !string.IsNullOrWhiteSpace(rawVal))
-            {
-                var (exePath, _) = SplitCommandLine(rawVal);
-                if (string.IsNullOrEmpty(normalizedCurrentRoot) || string.IsNullOrEmpty(exePath) || !IsPathInsideDirectory(exePath, normalizedCurrentRoot))
-                {
-                    key.DeleteValue(AutoLaunchService.RunValueName, throwOnMissingValue: false);
-                    log("Removed stale HKCU Run auto-start entry.");
-                }
-            }
-        }
-        catch { }
-
-        try
-        {
-            if (TaskSchedulerCom.TryGetTaskXml(AppConstants.AutoStartTaskName, out var xmlText) &&
-                (string.IsNullOrEmpty(normalizedCurrentRoot) || !xmlText.Contains(normalizedCurrentRoot, StringComparison.OrdinalIgnoreCase)) &&
-                TaskSchedulerCom.DeleteTask(AppConstants.AutoStartTaskName) >= 0)
-            {
-                log("Removed stale Dart-AutoStart scheduled task.");
-            }
-        }
-        catch { }
-    }
-
-    private static bool PathsOverlap(string fullPath, string? otherDir)
-    {
-        var norm = NormalizeDir(otherDir);
-        return !string.IsNullOrEmpty(norm) && (IsPathInsideDirectory(fullPath, norm) || IsPathInsideDirectory(norm, fullPath));
-    }
-
-    private static string? NormalizeDir(string? dir)
-    {
-        if (string.IsNullOrWhiteSpace(dir)) return null;
-        try { return Path.GetFullPath(dir.Trim().Trim('"')).TrimEnd('\\'); }
-        catch { return dir.Trim().Trim('"').TrimEnd('\\'); }
-    }
-
-    internal static bool IsPathInsideDirectory(string filePath, string normalizedDir)
-    {
-        try
-        {
-            var fullFile = Path.GetFullPath(filePath.Trim().Trim('"'));
-            var prefix = normalizedDir.EndsWith('\\') ? normalizedDir : normalizedDir + "\\";
-            return fullFile.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(fullFile.TrimEnd('\\'), normalizedDir, StringComparison.OrdinalIgnoreCase);
-        }
-        catch { return false; }
-    }
+    private static bool PathsOverlap(string a, string? b) =>
+        NormalizeDir(b) is { Length: > 0 } n && (IsPathInsideDirectory(a, n) || IsPathInsideDirectory(n, a));
+    private static string? NormalizeDir(string? d) => Blank(d) ? null
+        : Try(() => GetFullPath(d.Trim().Trim('"')).TrimEnd('\\'), d.Trim().Trim('"').TrimEnd('\\'));
+    internal static bool IsPathInsideDirectory(string filePath, string normalizedDir) => Try(() => {
+        var full = GetFullPath(filePath.Trim().Trim('"'));
+        return full.StartsWith(normalizedDir.EndsWith('\\') ? normalizedDir : normalizedDir + "\\", IC)
+            || EqIc(full.TrimEnd('\\'), normalizedDir);
+    });
 }

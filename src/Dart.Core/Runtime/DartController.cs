@@ -5,2734 +5,1208 @@ using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
-using Dart.Core.Serialization;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
+using Ccb = Dart.Core.Converter.CoreConfigBuilder;
+using Fu = Dart.Core.Storage.FileUtils;
+using Jc = Dart.Core.Serialization.DartJsonContext;
+using Pgn = Dart.Core.Parsers.PolicyGroupNormalizer;
+using static Dart.Core.Models.AppConstants;
+using static Dart.Core.Runtime.Rt;
 
 namespace Dart.Core.Runtime;
 
-public sealed class DartController : IDisposable
-{
-    public const string CoreLifecycleLane = "core-lifecycle";
-    public const string RoutingSelectionLane = "routing-selection";
-    public const string ProbeAndTestLane = "probe-and-test";
-    public const string CustomOnlyProfileId = "__custom__";
+public sealed class DartController : IDisposable {
+    public const string CoreLifecycleLane = "core-lifecycle", RoutingSelectionLane = "routing-selection";
+    public const string ProbeAndTestLane = "probe-and-test", CustomOnlyProfileId = "__custom__";
+    private const string GProxy = ProxyGroup, GAuto = AutoGroup, GSmart = SmartGroup, GFallback = FallbackGroup, GGlobal = GlobalGroup;
 
-    private sealed record ActiveSweepNodesSnapshot(string ProfileId, string CoreType, List<ProxyNode> RoutableNodes, bool HasProxyProviders);
+    private sealed record ActiveSweepNodesSnapshot(string ProfileId, List<ProxyNode> RoutableNodes, bool HasProxyProviders);
+    private sealed record RunningCoreTopology(int Mixed, int Api, bool Tun, string Stack, bool Strict, int Mtu, bool Ipv6);
+    private sealed class CallbackProgress<T>(Action<T> onReport) : IProgress<T> { public void Report(T v) => onReport(v); }
 
-    private sealed record RunningCoreTopology(
-        string CoreType, int MixedPort, int ClashApiPort, bool EnableTun,
-        string TunStack, bool TunStrictRoute, int TunMtu, bool EnableIpv6);
-
-    private readonly SemaphoreSlim _sweepLock = new(1, 1);
-    private readonly SemaphoreSlim _networkRecoveryLock = new(1, 1);
-    private readonly Lock _crashWindowLock = new();
-    private readonly Lock _smartInitLock = new();
-    private readonly Queue<long> _unexpectedExitTimestamps = new();
-    private readonly string? _customDataDir;
-    private SmartSelectionEngine? _smart;
-    private RunningCoreTopology? _runningTopology;
-    private CancellationTokenSource? _runtimeLoopsCts;
-    private CancellationTokenSource? _backgroundTimersCts;
+    private readonly SemaphoreSlim _sweepLock = new(1, 1), _recoveryLock = new(1, 1);
+    private readonly Lock _crashLock = new(), _smartLock = new(), _wakeGate = new(), _liveGroupsGate = new();
+    private readonly Queue<long> _crashTimestamps = new(); private readonly AutoNodeSelector _autoSelector = new();
+    private readonly string? _customDataDir; private SmartSelectionEngine? _smart; private RunningCoreTopology? _runningTopology;
+    private CancellationTokenSource? _runtimeLoopsCts, _bgTimersCts, _activeTrafficCts;
     private volatile ActiveSweepNodesSnapshot? _activeSweepNodes;
-    private volatile bool _isBackgroundDeepSleep;
-    private volatile bool _isDisplayOff;
-    private volatile bool _isLowPowerState;
-    private long _transientTrafficUntilTick;
-    private long _lastSmartSweepAtTick;
-    private CancellationTokenSource? _activeTrafficStreamCts;
-    private readonly Lock _loopWakeGate = new();
-    private TaskCompletionSource _trafficWakeTcs = CreateWakeTcs();
-    private TaskCompletionSource _sweepWakeTcs = CreateWakeTcs();
-    private volatile bool _systemProxyOn;
-    private volatile bool _intendedSystemProxyOn;
-    private volatile bool _coreIntendedRunning;
-    private volatile bool _shuttingDown;
-    private long _coreGeneration;
-    private long _coreStartedAtMs;
-    private long _networkRecoverySeq;
-    private long _lastRecoveryCompletedAtMs;
-    private string _lastPhysicalNetworkKey = "";
-    private volatile bool _networkAddressSubscribed;
-    private volatile bool _activeKernelSmart;
-    private volatile bool _activeKernelSmartMode;
-    private volatile bool _fallbackConfigDirty;
-    private volatile bool _initialReachabilityDone;
-    private HashSet<string> _liveRoutedSelectGroups = new(StringComparer.Ordinal);
-    private readonly Lock _liveGroupsGate = new();
-    private readonly AutoNodeSelector _autoSelector = new();
-    private int _smartBatchCursor;
-    private int _overrideFailStreak;
-    private long _dialFeedbackSeq;
-    private bool _dialFeedbackSupported = true;
-    private volatile string? _detectedCoreUpdateType;
-    private volatile string? _detectedCoreUpdateVersion;
-    private string _lastCoreCheckKey = "";
-    private bool _lastCoreCheckUsedProxy;
-    private bool _lastCoreCheckSucceeded;
-    private long _lastCoreCheckTick;
-    private int _coreCheckInFlight;
-    private bool _coreCheckInitialDelayDone;
-    private List<ProxyNode>? _cachedBaseDisplayNodes;
-    private string _cachedBaseDisplayNodesKey = "";
-    private List<ProxyNode>? _cachedDisplayNodes;
-    private string _cachedDisplayNodesKey = "";
-    private int _prewarmInFlight;
+    private volatile bool _isDeepSleep, _isDisplayOff, _isLowPower, _systemProxyOn, _intendedSysProxy, _coreIntended;
+    private volatile bool _shuttingDown, _netAddrSub, _fallbackDirty, _initReachDone;
+    private long _transientTrafficUntil, _lastSmartSweepTick, _coreGen, _coreStartedMs, _recoverySeq, _lastRecoveryMs;
+    private long _dialSeq, _lastCoreCheckTick = -1; private TaskCompletionSource _trafficWake = WakeTcs(), _sweepWake = WakeTcs();
+    private string _lastPhysNetKey = "", _cachedBaseNodesKey = "", _cachedNodesKey = "";
+    private HashSet<string> _liveRoutedSelectGroups = new(ScOrd);
+    private int _smartCursor, _overrideFailStreak, _coreCheckInFlight, _prewarmInFlight;
+    private bool _dialSupported = true, _lastCoreCheckProxy, _lastCoreCheckOk, _coreCheckDelayed;
+    private volatile string? _detectedCoreUpdate; private List<ProxyNode>? _cachedBaseNodes, _cachedNodes;
+    private volatile IReadOnlyDictionary<string, ClashProxyState>? _lastProxyStates;
 
     public CoreRuntimeStatus? LastRuntimeStatus { get; private set; }
     public DnsRecordsSnapshot? LastDnsSnapshot { get; set; }
-
-    private string BaseDisplayNodesKey => $"{Store.ActiveSubId}|{Store.StoreMutationVersion}|{Store.CustomNodesVersion}";
-
-    private List<ProxyNode> GetOrBuildBaseDisplayNodes()
-    {
-        var key = BaseDisplayNodesKey;
-        if (_cachedBaseDisplayNodes != null && string.Equals(_cachedBaseDisplayNodesKey, key, StringComparison.Ordinal))
-            return _cachedBaseDisplayNodes;
-        var nodes = GetEffectiveActiveProfile()?.Nodes ?? [];
-        (_cachedBaseDisplayNodes, _cachedBaseDisplayNodesKey) = (nodes, key);
-        return nodes;
-    }
-
-    public IReadOnlyList<ProxyNode> GetCachedDisplayNodes()
-    {
-        var fullKey = $"{BaseDisplayNodesKey}|{Core.IsRunning}";
-        return _cachedDisplayNodes != null && string.Equals(_cachedDisplayNodesKey, fullKey, StringComparison.Ordinal)
-            ? _cachedDisplayNodes
-            : GetOrBuildBaseDisplayNodes();
-    }
-
-    public void ClearLiveViewCaches(bool clearBaseNodes = false)
-    {
-        LastDnsSnapshot = null;
-        _cachedDisplayNodes = null;
-        _cachedDisplayNodesKey = "";
-        if (clearBaseNodes)
-        {
-            _cachedBaseDisplayNodes = null;
-            _cachedBaseDisplayNodesKey = "";
-        }
-    }
-
-    public async Task PrewarmLiveViewCachesAsync(CancellationToken ct = default)
-    {
-        if (!Core.IsRunning || Interlocked.CompareExchange(ref _prewarmInFlight, 1, 0) != 0) return;
-        try
-        {
-            if (_cachedDisplayNodes == null)
-                try { await GetAllDisplayNodesAsync(ct).ConfigureAwait(false); } catch { }
-            if (Core.IsRunning && LastDnsSnapshot == null)
-                try { LastDnsSnapshot = await Api.GetDnsRecordsAsync(ct).ConfigureAwait(false); } catch { }
-        }
-        finally { Volatile.Write(ref _prewarmInFlight, 0); }
-    }
-
-    public bool IsCustomDataDirectory => !string.IsNullOrWhiteSpace(_customDataDir);
-    public OperationCoordinator Operations { get; } = new();
-    public AppStore Store { get; }
-    public ProfileHistoryStore History { get; }
-    public BackupService Backups { get; }
-    public CoreManager Core { get; }
-    public ClashApiClient Api { get; }
-    public ConnectionSnapshotService Connections { get; }
-    public SystemProxyService SystemProxy { get; }
-    public SmartSelectionEngine Smart
-    {
-        get
-        {
-            if (Volatile.Read(ref _smart) is { } existing) return existing;
-            lock (_smartInitLock) return _smart ??= CreateSmartEngine();
-        }
-    }
-    public UwpLoopbackService Uwp { get; }
-    public ProcessDiscoveryService Processes { get; }
-    public UpdateService Updates { get; }
+    public bool IsCustomDataDirectory => HasText(_customDataDir); public OperationCoordinator Operations { get; } = new();
+    public AppStore Store { get; } public ProfileHistoryStore History { get; } public BackupService Backups { get; }
+    public CoreManager Core { get; } public ClashApiClient Api { get; } = new(); public ConnectionSnapshotService Connections { get; }
+    public SystemProxyService SystemProxy { get; } public UwpLoopbackService Uwp { get; } = new();
+    public ProcessDiscoveryService Processes { get; } = new(); public UpdateService Updates { get; }
     public ToolboxService Toolbox { get; }
+    public bool IsBackgroundDeepSleep => _isDeepSleep; public bool IsDisplayOff => _isDisplayOff;
+    public bool IsLowPowerState => _isLowPower; public SmartSelectionEngine Smart => Volatile.Read(ref _smart) ?? InitSmartEngine();
+    public event Action? StateChanged; public event Action<TrafficSample>? TrafficUpdated;
+    public event Action<LogEntry>? LogAdded; public event Action<string, bool>? ToastRequested;
+    public event Action? BackgroundSweepCompleted; public event Action? BackgroundMemoryReclaimRequested;
 
-    public event Action? StateChanged;
-    public event Action<TrafficSample>? TrafficUpdated;
-    public event Action<LogEntry>? LogAdded;
-    public event Action<string, bool>? ToastRequested;
-    public event Action? BackgroundSweepCompleted;
-    public event Action? BackgroundMemoryReclaimRequested;
-
-    public bool IsBackgroundDeepSleep => _isBackgroundDeepSleep;
-    public bool IsDisplayOff => _isDisplayOff;
-    public bool IsLowPowerState => _isLowPowerState;
-
-    private static TaskCompletionSource CreateWakeTcs() => new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    private void SignalWake(ref TaskCompletionSource tcs)
-    {
-        TaskCompletionSource prev;
-        lock (_loopWakeGate)
-        {
-            prev = tcs;
-            if (prev.Task.IsCompleted) tcs = CreateWakeTcs();
-        }
-        prev.TrySetResult();
+    public DartController(string? customDataDir = null, string? bundledBinDirectory = null) {
+        _customDataDir = Blank(customDataDir) ? null : Path.GetFullPath(customDataDir);
+        Store = new(_customDataDir); History = new(Store.RootDirectory); Backups = new(Store, History);
+        Core = new(Store, bundledBinDirectory); Connections = new(Api); SystemProxy = new(Store);
+        Updates = new(Store, Core); Toolbox = new(Store, Core, Api, BuildCurrentConfigInternalAsync);
+        Core.LogAdded += entry => LogAdded?.Invoke(entry); Core.UnexpectedExit += OnCoreUnexpectedExit;
     }
 
-    private Task GetWakeTask(ref TaskCompletionSource tcs)
-    {
-        lock (_loopWakeGate)
-        {
-            if (tcs.Task.IsCompleted) tcs = CreateWakeTcs();
-            return tcs.Task;
-        }
+    private bool IsEn => Store.CurrentLanguage.Equals("en", IC); private string Msg(string en, string zh) => IsEn ? en : zh;
+    private AppSettings Cfg => Store.GetSettings(); private AppSettings SetCfg(Action<AppSettings> fn) => Store.UpdateSettings(fn);
+    private void Log(string msg) => Core.AppendGuiLog(msg);
+    private int RunningProxyPort => Core.IsRunning ? Store.CurrentMixedPort : 0;
+    private bool ActiveOrIntended => Core.IsRunning || _coreIntended; private bool HasSysProxy => _systemProxyOn || _intendedSysProxy;
+    private CancellationToken LoopCt => _runtimeLoopsCts?.Token ?? default;
+    private string BaseNodesKey => $"{Store.ActiveSubId}|{Store.StoreMutationVersion}|{Store.CustomNodesVersion}";
+    private string SessionPath => Path.Combine(Store.RootDirectory, "active-session.json");
+    private string WhatsNewPath => Path.Combine(Store.RootDirectory, ReleaseNotesCatalog.PendingUpdateMarkerFileName);
+    private static TaskCompletionSource WakeTcs() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private static string MapOut(string tok) => tok switch { "direct" => "DIRECT", "reject" => "REJECT", _ => tok };
+    private static string? ResolveOvOut(string mode, string? def) =>
+        (mode switch { "direct" => "DIRECT", "reject" => "REJECT", "proxy" => GProxy, _ => def }) is { } r ? MapOut(r) : null;
+    private static RunningCoreTopology CaptureTopo(AppSettings s) => new(s.MixedPort, s.ClashApiPort, s.EnableTun,
+        NormalizeTunStack(s.TunStack), s.TunStrictRoute, NormalizeTunMtu(s.TunMtu),
+        s.EnableIpv6 && !s.DnsStrategy.Equals("ipv4_only", IC));
+    private static string? NewerTag(string? l, string? c) =>
+        HasText(l) && HasText(c) && UpdateService.CompareVersionTags(l, c) > 0 ? l.Trim().TrimStart('v', 'V') : null;
+    private static bool IsCompat(ProxyNode n) => Ccb.IsNodeSupported(n, out _);
+    private static bool IsRoutable(ProxyNode n) => IsCompat(n) && !Pgn.IsInfoPseudoNodeName(n.Name);
+    private static bool IsTransitRoutable(ProxyNode n) => IsRoutable(n) && !Ccb.HasDialerProxy(n);
+    private void CancelTrafficStream() { if (Volatile.Read(ref _activeTrafficCts) is { } c) Try(c.Cancel); }
+    private void ResetLiveCaches() { _initReachDone = false; Api.ClearDelayCaches(); _autoSelector.Reset(); Connections.Invalidate(); }
+    private void WakeAll() { SignalWake(ref _trafficWake); SignalWake(ref _sweepWake); }
+    private Task RunLifecycleAsync(Func<CancellationToken, Task> fn, CancellationToken ct) =>
+        Operations.RunLatestAsync(CoreLifecycleLane, fn, ct);
+    private Task<T> RunLifecycleAsync<T>(Func<CancellationToken, Task<T>> fn, CancellationToken ct) =>
+        Operations.RunLatestAsync(CoreLifecycleLane, fn, ct);
+    private Task RunRoutingAsync(Func<CancellationToken, Task> fn, CancellationToken ct) =>
+        Operations.RunLatestAsync(RoutingSelectionLane, fn, ct);
+    private Task CancelAuxLanesAsync() =>
+        Task.WhenAll(Operations.CancelLaneAsync(ProbeAndTestLane), Operations.CancelLaneAsync(RoutingSelectionLane));
+    private Task GetWakeTask(ref TaskCompletionSource w) {
+        lock (_wakeGate) return w.Task.IsCompleted ? (w = WakeTcs()).Task : w.Task;
     }
-
-    private void CancelActiveTrafficStream()
-    {
-        if (Volatile.Read(ref _activeTrafficStreamCts) is { } cur)
-            try { cur.Cancel(); } catch { }
+    private void SignalWake(ref TaskCompletionSource w) {
+        TaskCompletionSource prev; lock (_wakeGate) { prev = w; if (prev.Task.IsCompleted) w = WakeTcs(); } prev.TrySetResult();
     }
-
-    private static async Task WaitForWakeOrDelayAsync(Task wakeTask, int delayMs, CancellationToken ct)
-    {
-        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var delayTask = Task.Delay(delayMs, delayCts.Token);
-        if (await Task.WhenAny(wakeTask, delayTask).ConfigureAwait(false) != delayTask)
-            try { delayCts.Cancel(); } catch { }
-        ct.ThrowIfCancellationRequested();
+    private SmartSelectionEngine InitSmartEngine() {
+        lock (_smartLock) { if (_smart == null) (_smart = new(Store.RootDirectory)).SetMode(Cfg.SmartMode); return _smart; }
     }
-
-    private static async Task<TOut[]> RunBoundedAsync<TIn, TOut>(
-        IEnumerable<TIn> items, int maxConcurrency, CancellationToken ct, Func<TIn, Task<TOut>> body)
-    {
-        using var sem = new SemaphoreSlim(maxConcurrency, maxConcurrency);
-        var tasks = items.Select(async item =>
-        {
-            await sem.WaitAsync(ct).ConfigureAwait(false);
-            try { return await body(item).ConfigureAwait(false); }
-            finally { sem.Release(); }
-        });
-        return await Task.WhenAll(tasks).ConfigureAwait(false);
-    }
-
-    private async Task RestartOrNotifyAsync(bool shouldRestart, CancellationToken ct)
-    {
-        if (shouldRestart) await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
-        else RaiseStateChanged();
-    }
-
-    private async Task RevertAndRecoverCoreAsync(Action revert, bool wasRunning, bool wasSysProxy)
-    {
-        revert();
-        if (wasRunning && !Core.IsRunning && !_shuttingDown)
-            try { await StartCoreUnlockedAsync(CancellationToken.None, preserveSystemProxy: wasSysProxy).ConfigureAwait(false); } catch { }
-        RaiseStateChanged();
-    }
-
-    internal bool ShouldStreamTrafficNow(long nowTick) =>
-        !_isDisplayOff && (!_isBackgroundDeepSleep || nowTick < Volatile.Read(ref _transientTrafficUntilTick));
-
-    public void PulseTrafficStreamForTrayHover(int durationMs = 8_000)
-    {
-        Volatile.Write(ref _transientTrafficUntilTick, Environment.TickCount64 + Math.Clamp(durationMs, 1_000, 30_000));
-        if (!_isDisplayOff) SignalWake(ref _trafficWakeTcs);
-    }
-
-    public void SetBackgroundDeepSleep(bool active)
-    {
-        _isBackgroundDeepSleep = active;
-        if (active)
-        {
-            Volatile.Write(ref _transientTrafficUntilTick, 0);
-            ClearLiveViewCaches(clearBaseNodes: true);
-            CancelActiveTrafficStream();
-        }
-        else
-        {
-            SignalWake(ref _trafficWakeTcs);
-            SignalWake(ref _sweepWakeTcs);
-        }
-    }
-
-    public void SetPowerSavingState(bool displayOff, bool lowPower)
-    {
-        var (prevDisplayOff, prevLowPower) = (_isDisplayOff, _isLowPowerState);
-        (_isDisplayOff, _isLowPowerState) = (displayOff, lowPower);
-
-        if (displayOff && !prevDisplayOff)
-            CancelActiveTrafficStream();
-        else if (!displayOff && prevDisplayOff)
-        {
-            SignalWake(ref _trafficWakeTcs);
-            SignalWake(ref _sweepWakeTcs);
-        }
-        else if (!lowPower && prevLowPower)
-            SignalWake(ref _sweepWakeTcs);
-    }
-
-    private void TrimCachesIfDeepSleeping(bool requestProcessCompaction)
-    {
-        if (!_isBackgroundDeepSleep) return;
-        Store.TrimMemoryCache();
-        ClearLiveViewCaches(clearBaseNodes: true);
-        if (requestProcessCompaction) BackgroundMemoryReclaimRequested?.Invoke();
-    }
-
-    internal static bool ShouldRunBackgroundSweep(bool isDeepSleep, string? selectedNode, string targetGroup) =>
-        !isDeepSleep || string.Equals(selectedNode, targetGroup, StringComparison.Ordinal);
-
-    private SmartSelectionEngine CreateSmartEngine()
-    {
-        var engine = new SmartSelectionEngine(Store.RootDirectory);
-        engine.SetMode(Store.GetSettings().SmartMode);
-        return engine;
-    }
-
-    private void FlushSmartIfInitialized() => Volatile.Read(ref _smart)?.Flush();
-
+    private List<ProxyNode> GetOrBuildBaseNodes() => _cachedBaseNodes != null && _cachedBaseNodesKey == BaseNodesKey
+        ? _cachedBaseNodes : (_cachedBaseNodes = GetEffectiveActiveProfile()?.Nodes ?? [], _cachedBaseNodesKey = BaseNodesKey).Item1;
     public Dictionary<string, SmartNodeQuality>? PeekNodeQualities() => Volatile.Read(ref _smart)?.GetNodeQualities();
-
-    public (int Reachable, int Total, bool Ready) GetAvailableNodesSummary(IReadOnlyList<ProxyNode> allNodes, bool running)
-    {
-        var total = allNodes.Count;
-        if (!running || total == 0) return (0, total, false);
-        var activeCore = Core.ActiveCoreType;
-        int routableCount = 0, probedRoutable = 0, reachable = 0;
-        foreach (var n in allNodes)
-        {
-            var hasProbe = Api.TryGetSessionDelay(n.Name, out var d);
-            if (hasProbe && d is > 0) reachable++;
-            if (CoreConfigBuilder.IsNodeSupportedByCore(n, activeCore, out _) && !PolicyGroupNormalizer.IsInfoPseudoNodeName(n.Name))
-            {
-                routableCount++;
-                if (hasProbe) probedRoutable++;
-            }
-        }
-        return (reachable, total, _initialReachabilityDone || (routableCount > 0 && probedRoutable >= routableCount));
+    public IReadOnlyList<ProxyNode> GetCachedDisplayNodes() =>
+        _cachedNodes != null && _cachedNodesKey == $"{BaseNodesKey}|{Core.IsRunning}" ? _cachedNodes : GetOrBuildBaseNodes();
+    public void ClearLiveViewCaches(bool clearBaseNodes = false) {
+        (LastDnsSnapshot, _lastProxyStates, _cachedNodes, _cachedNodesKey) = (null, null, null, "");
+        if (clearBaseNodes) (_cachedBaseNodes, _cachedBaseNodesKey) = (null, "");
+    }
+    internal bool ShouldStreamTrafficNow(long nowTick) =>
+        !_isDisplayOff && (!_isDeepSleep || nowTick < Volatile.Read(ref _transientTrafficUntil));
+    internal static bool ShouldRunBackgroundSweep(bool isDeepSleep, string? selectedNode, string targetGroup) =>
+        !isDeepSleep || Eq(selectedNode, targetGroup);
+    public void PulseTrafficStreamForTrayHover(int durationMs = 8_000) {
+        Volatile.Write(ref _transientTrafficUntil, Environment.TickCount64 + Math.Clamp(durationMs, 1_000, 30_000));
+        if (!_isDisplayOff) SignalWake(ref _trafficWake);
+    }
+    public void SetBackgroundDeepSleep(bool active) {
+        _isDeepSleep = active; if (!active) { WakeAll(); return; }
+        Volatile.Write(ref _transientTrafficUntil, 0); ClearLiveViewCaches(true); CancelTrafficStream();
+    }
+    public void SetPowerSavingState(bool displayOff, bool lowPower) {
+        var (prevOff, prevLow) = (_isDisplayOff, _isLowPower); (_isDisplayOff, _isLowPower) = (displayOff, lowPower);
+        if (displayOff && !prevOff) CancelTrafficStream();
+        else if (!displayOff && prevOff) WakeAll(); else if (!lowPower && prevLow) SignalWake(ref _sweepWake);
+    }
+    private void TrimIfDeepSleep(bool compact) {
+        if (!_isDeepSleep) return; Store.TrimMemoryCache(); ClearLiveViewCaches(true);
+        if (compact) BackgroundMemoryReclaimRequested?.Invoke();
     }
 
-    private static RunningCoreTopology CaptureTopology(AppSettings settings) => new(
-        AppConstants.NormalizeCoreType(settings.CoreType), settings.MixedPort, settings.ClashApiPort, settings.EnableTun,
-        AppConstants.NormalizeTunStack(settings.TunStack), settings.TunStrictRoute, AppConstants.NormalizeTunMtu(settings.TunMtu), settings.EnableIpv6);
-
-    private static string MapOutboundToken(string token) => token switch
-    {
-        "direct" => "DIRECT",
-        "reject" => "REJECT",
-        _ => token
-    };
-
-    private static string? ResolveOverrideOutbound(string mode, string? sourceDefault)
-    {
-        var raw = mode switch
-        {
-            "direct" => "DIRECT",
-            "reject" => "REJECT",
-            "proxy" => AppConstants.ProxyGroup,
-            _ => sourceDefault
-        };
-        return raw != null ? MapOutboundToken(raw) : null;
+    public async Task PrewarmLiveViewCachesAsync(CancellationToken ct = default) {
+        if (!Core.IsRunning || Interlocked.CompareExchange(ref _prewarmInFlight, 1, 0) != 0) return;
+        try {
+            if (_cachedNodes == null) await CA(TryAsync(() => GetAllDisplayNodesAsync(ct)));
+            if (Core.IsRunning && LastDnsSnapshot == null) LastDnsSnapshot = await CA(TryAsync(() => Api.GetDnsRecordsAsync(ct)));
+        } finally { Volatile.Write(ref _prewarmInFlight, 0); }
     }
-
-    public DartController(string? customDataDir = null, string? bundledBinDirectory = null)
-    {
-        _customDataDir = string.IsNullOrWhiteSpace(customDataDir) ? null : Path.GetFullPath(customDataDir);
-        Store = new AppStore(_customDataDir);
-        History = new ProfileHistoryStore(Store.RootDirectory);
-        Backups = new BackupService(Store, History);
-        Core = new CoreManager(Store, bundledBinDirectory);
-        Api = new ClashApiClient();
-        Connections = new ConnectionSnapshotService(Api);
-        SystemProxy = new SystemProxyService(Store);
-        Uwp = new UwpLoopbackService();
-        Processes = new ProcessDiscoveryService();
-        Updates = new UpdateService(Store, Core);
-        Toolbox = new ToolboxService(Store, Core, Api, BuildCurrentConfigInternalAsync);
-
-        Core.LogAdded += entry => LogAdded?.Invoke(entry);
-        Core.UnexpectedExit += OnCoreUnexpectedExit;
+    private static async Task<TOut[]> RunBoundedAsync<TIn, TOut>(
+        IEnumerable<TIn> items, int max, CancellationToken ct, Func<TIn, Task<TOut>> fn) {
+        using var sem = new SemaphoreSlim(max, max);
+        return await CA(Task.WhenAll(items.Select(async x => {
+            await CA(sem.WaitAsync(ct)); try { return await CA(fn(x)); } finally { sem.Release(); }
+        })));
     }
-
-    public async Task InitializeOnStartupAsync()
-    {
-        WriteSessionMarker();
-        var settings = Store.GetSettings();
-        Api.Configure(settings.ClashApiPort, Core.ClashApiSecret);
-
-        await SystemProxy.HealStaleProxyOnBootAsync().ConfigureAwait(false);
-        if (!IsCustomDataDirectory)
-            _ = AutoLaunchService.ReconcileOnBootAsync(settings.AutoLaunch, settings.SilentStart, elevatedForTun: false);
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                try { Store.PruneOrphanPayloads(); } catch { }
-                try { History.Prune(); } catch { }
-                await Core.GetCoreVersionAsync().ConfigureAwait(false);
-                await Core.ProbeKernelSmartCapabilityAsync().ConfigureAwait(false);
-                RaiseStateChanged();
-            }
-            catch { }
-        });
-
-        var pendingUwp = Store.GetPendingUwpSids();
-        if (pendingUwp != null && AdminService.IsAdministrator())
-        {
-            try
-            {
-                await Uwp.ApplyExemptionsAsync(pendingUwp).ConfigureAwait(false);
-                RaiseToast(settings.Language == "en" ? "UWP loopback exemptions applied" : "UWP 回环豁免已应用", false);
-            }
-            catch (Exception ex)
-            {
-                Core.AppendGuiLog($"Failed to apply pending UWP exemptions: {ex.Message}");
-                RaiseToast(settings.Language == "en" ? $"Failed to apply UWP loopback exemptions: {ex.Message}" : $"应用 UWP 回环豁免失败：{ex.Message}", true);
-            }
-            finally { Store.SetPendingUwpSids(null); }
-        }
-
-        StartBackgroundSchedulers();
-
-        if (Store.LastRunning && Core.ResolveBinaryPath() != null)
-        {
-            if (settings.EnableTun && !AdminService.IsAdministrator() && !Core.CanStartTunWithoutElevation())
-                Core.AppendGuiLog("Skipped auto-resume: click Start Core to authorize Dart TUN without restarting.");
-            else
-                try { await StartCoreAsync().ConfigureAwait(false); }
-                catch (Exception ex) { Core.AppendGuiLog($"Auto-resume failed: {ex.Message}"); }
-        }
+    private async Task CommitMutationAsync(bool restart, CancellationToken ct, bool stopIfNoActive = false) {
+        if (!restart || !ActiveOrIntended) { RaiseStateChanged(); return; }
+        if (stopIfNoActive && GetEffectiveActiveProfile() == null) await CA(StopCoreAsync(true, ct));
+        else await CA(RestartCoreIfRunningAsync(ct));
     }
-
-    public async Task<CoreRuntimeStatus> GetRuntimeStatusAsync(bool queryAllGroups = false, CancellationToken ct = default)
-    {
-        var settings = Store.GetSettings();
-        var bin = Core.ResolveBinaryPath();
-        var ver = bin != null ? Core.GetCachedVersion() : null;
-        var (kSmart, kSmartMode) = bin != null ? Core.GetCachedKernelSmart() : (false, false);
-
-        var activeSub = Store.GetSubscriptionMetadata(Store.ActiveSubId);
-        var running = Core.IsRunning;
-        var coreType = AppConstants.NormalizeCoreType(settings.CoreType);
-        string? resolved = null, autoNow = null, smartNow = null, fallbackNow = null, geodataBackend = null;
-        int fgdGeositeCategories = 0, fgdGeoipCategories = 0;
-        var selected = Store.SelectedNode ?? AppConstants.AutoGroup;
-
-        if (running)
-        {
-            var fletchInfoTask = coreType == AppConstants.CoreTypeFletch ? Api.GetFletchInfoAsync(ct) : null;
-            try
-            {
-                if (queryAllGroups)
-                {
-                    if (await Api.GetAllProxyStatesAsync(ct).ConfigureAwait(false) is { } allProxies)
-                    {
-                        if (allProxies.TryGetValue(AppConstants.ProxyGroup, out var gMain) && !string.IsNullOrEmpty(gMain.Now))
-                            selected = gMain.Now;
-                        autoNow = allProxies.TryGetValue(AppConstants.AutoGroup, out var gAuto) ? gAuto.Now : null;
-                        smartNow = allProxies.TryGetValue(AppConstants.SmartGroup, out var gSmart) ? gSmart.Now : null;
-                        fallbackNow = allProxies.TryGetValue(AppConstants.FallbackGroup, out var gFb) ? gFb.Now : null;
-                    }
-                    else
-                    {
-                        var pMain = Api.GetProxyGroupAsync(AppConstants.ProxyGroup, ct);
-                        var pAuto = Api.GetProxyGroupAsync(AppConstants.AutoGroup, ct);
-                        var pSmart = Api.GetProxyGroupAsync(AppConstants.SmartGroup, ct);
-                        var pFb = Api.GetProxyGroupAsync(AppConstants.FallbackGroup, ct);
-                        await Task.WhenAll(pMain, pAuto, pSmart, pFb).ConfigureAwait(false);
-                        selected = pMain.Result?.Now ?? selected;
-                        (autoNow, smartNow, fallbackNow) = (pAuto.Result?.Now, pSmart.Result?.Now, pFb.Result?.Now);
-                    }
-                    resolved = selected switch
-                    {
-                        AppConstants.AutoGroup => autoNow,
-                        AppConstants.SmartGroup => smartNow,
-                        AppConstants.FallbackGroup => fallbackNow,
-                        _ => selected
-                    };
-                }
-                else
-                {
-                    selected = (await Api.GetProxyGroupAsync(AppConstants.ProxyGroup, ct).ConfigureAwait(false))?.Now ?? selected;
-                    if (selected is AppConstants.AutoGroup or AppConstants.SmartGroup or AppConstants.FallbackGroup)
-                    {
-                        resolved = (await Api.GetProxyGroupAsync(selected, ct).ConfigureAwait(false))?.Now;
-                        if (selected == AppConstants.AutoGroup) autoNow = resolved;
-                        else if (selected == AppConstants.SmartGroup) smartNow = resolved;
-                        else fallbackNow = resolved;
-                    }
-                    else
-                    {
-                        resolved = selected;
-                    }
-                }
-            }
-            catch { }
-
-            if (fletchInfoTask != null)
-            {
-                try
-                {
-                    if (await fletchInfoTask.ConfigureAwait(false) is { } info)
-                    {
-                        (geodataBackend, fgdGeositeCategories, fgdGeoipCategories) = (info.GeodataBackend, info.FgdGeositeCategories, info.FgdGeoipCategories);
-                        if (string.IsNullOrEmpty(ver) && !string.IsNullOrEmpty(info.Version)) ver = info.Version;
-                    }
-                }
-                catch { }
-            }
-        }
-
-        if (!running)
-            ClearLiveViewCaches();
-        else if (!queryAllGroups && LastRuntimeStatus is { Running: true } prev)
-        {
-            autoNow ??= prev.AutoNow;
-            smartNow ??= prev.SmartNow;
-            fallbackNow ??= prev.FallbackNow;
-        }
-
-        return LastRuntimeStatus = new CoreRuntimeStatus
-        {
-            Running = running,
-            SystemProxyOn = _systemProxyOn,
-            TunOn = running && settings.EnableTun,
-            CoreInstalled = bin != null,
-            CoreType = coreType,
-            CoreVersion = ver,
-            CoreBinaryPath = bin,
-            KernelSmart = kSmart,
-            KernelSmartMode = kSmartMode,
-            GeodataBackend = geodataBackend,
-            FgdGeositeCategories = fgdGeositeCategories,
-            FgdGeoipCategories = fgdGeoipCategories,
-            ClashMode = settings.ClashMode,
-            Selected = selected,
-            ResolvedNode = resolved,
-            AutoNow = autoNow,
-            SmartNow = smartNow,
-            FallbackNow = fallbackNow,
-            ActiveProfileId = activeSub?.Id ?? (Store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null),
-            NodeOverride = Store.GetNodeOverride()
-        };
+    private async Task<bool> SelectProxySafeAsync(string group, string target, CancellationToken ct, bool swallow = false) {
+        try { await CA(Api.SelectProxyAsync(group, target, ct)); _lastProxyStates = null; return true; }
+        catch (OperationCanceledException) { throw; } catch when (swallow) { return false; }
     }
-
-    // --- Core Lifecycle ---
-
-    public Task StartCoreAsync(CancellationToken ct = default) =>
-        Operations.RunLatestAsync(CoreLifecycleLane, opCt => StartCoreUnlockedAsync(opCt), ct);
-
-    private async Task StartCoreUnlockedAsync(CancellationToken ct, bool? preserveSystemProxy = null)
-    {
-        if (_shuttingDown) return;
-        ct.ThrowIfCancellationRequested();
-        _coreIntendedRunning = true;
-        var settings = Store.GetSettings();
-
-        var (profile, built) = await BuildCurrentConfigInternalAsync().ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        var missingFiles = ProxyProviderValidator.FindUnavailableProviderFiles(profile.ClashProxyProviders, Core.CoreDataDirectory);
-        if (missingFiles.Count > 0)
-            throw new FileNotFoundException($"Profile references missing local proxy-provider file(s): {string.Join(", ", missingFiles)}");
-
-        Api.Configure(settings.ClashApiPort, Core.ClashApiSecret);
-        Api.ClearDelayCaches();
-        Connections.Invalidate();
-        Interlocked.Increment(ref _coreGeneration);
-
-        if (Core.ActiveCoreType == AppConstants.CoreTypeFletch && Core.IsFletchGeoDataStaleOrMissing())
-        {
-            try { await Core.CompileFletchGeoDataOfflineAsync(ct: ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex) { Core.AppendGuiLog($"Auto-compile {AppConstants.FletchGeoDataFileName} skipped before start: {ex.Message}"); }
+    private async Task ToggleSysProxyAsync(bool enable, int port, bool setIntended, CancellationToken ct) {
+        if (enable) {
+            if (!await CA(SystemProxy.EnableOwnedProxyAsync(port, ct))) return;
+            _systemProxyOn = true; if (setIntended) _intendedSysProxy = true;
+            SystemProxy.StartGuard(() => (_systemProxyOn && Core.IsRunning, Store.CurrentMixedPort)); return;
         }
-
-        await Core.StartAsync(built.Yaml, settings.MixedPort, settings.ClashApiPort, settings.EnableTun, Api, ct).ConfigureAwait(false);
-        _runningTopology = CaptureTopology(settings);
-        _fallbackConfigDirty = false;
-        await ApplyInitialPolicyGroupSelectionsAsync(profile, settings, built, ct).ConfigureAwait(false);
-        if (_shuttingDown || ct.IsCancellationRequested)
-        {
-            await Core.StopAsync().ConfigureAwait(false);
-            _runningTopology = null;
-            ct.ThrowIfCancellationRequested();
-            return;
-        }
-        Store.LastRunning = true;
-
-        var wantSystemProxy = !settings.EnableTun && (preserveSystemProxy ?? settings.AutoSetSystemProxy);
-        _intendedSystemProxyOn = wantSystemProxy;
-        if (wantSystemProxy)
-        {
-            if (await SystemProxy.EnableOwnedProxyAsync(settings.MixedPort, ct).ConfigureAwait(false))
-            {
-                _systemProxyOn = true;
-                SystemProxy.StartGuard(() => (_systemProxyOn && Core.IsRunning, Store.CurrentMixedPort));
-            }
-        }
-        else if (_systemProxyOn)
-        {
-            SystemProxy.StopGuard();
-            await SystemProxy.DisableOwnedProxyAsync().ConfigureAwait(false);
-            _systemProxyOn = false;
-        }
-
-        await ApplyRunningProfileContextAsync(profile, settings, ct).ConfigureAwait(false);
-        TrimCachesIfDeepSleeping(requestProcessCompaction: false);
-        StartRuntimeLoops();
-        RaiseStateChanged();
-    }
-
-    private async Task ApplyRunningProfileContextAsync(HydratedSubscription profile, AppSettings settings, CancellationToken ct)
-    {
-        Smart.SetMode(settings.SmartMode);
-        var activeCoreNodes = profile.Nodes.Where(n => CoreConfigBuilder.IsNodeSupportedByCore(n, settings.CoreType, out _)).ToList();
-        Smart.ActivateContext(profile.Id, settings.TestUrl, activeCoreNodes);
-        _activeSweepNodes = CreateSweepNodesSnapshot(profile, Core.ActiveCoreType, activeCoreNodes);
-
-        if (Store.GetNodeOverride() is { } pin && pin.ProfileId == profile.Id)
-            try { await Api.SelectProxyAsync(pin.Group, pin.Name, ct).ConfigureAwait(false); } catch { }
-    }
-
-    private static bool HasLocalFileProxyProvider(HydratedSubscription profile) =>
-        profile.ClashProxyProviders.Values.Any(static raw =>
-            raw != null && raw.TryGetValue("type", out var t) && t.ValueKind == JsonValueKind.String &&
-            string.Equals(t.GetString(), "file", StringComparison.OrdinalIgnoreCase));
-
-    private async Task<bool> TryHotReloadCoreUnlockedAsync(CancellationToken ct, bool closeExistingConnections = false)
-    {
-        if (_shuttingDown || !Core.IsRunning || _runningTopology == null) return false;
-        var settings = Store.GetSettings();
-        if (_runningTopology != CaptureTopology(settings) ||
-            (Core.ActiveCoreType == AppConstants.CoreTypeFletch && Core.IsFletchGeoDataStaleOrMissing()))
-            return false;
-
-        var (profile, built) = await BuildCurrentConfigInternalAsync().ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
-        var missingFiles = ProxyProviderValidator.FindUnavailableProviderFiles(profile.ClashProxyProviders, Core.CoreDataDirectory);
-        if (missingFiles.Count > 0)
-            throw new FileNotFoundException($"Profile references missing local proxy-provider file(s): {string.Join(", ", missingFiles)}");
-        if (Core.IsRunningViaHelper && HasLocalFileProxyProvider(profile)) return false;
-
-        try { FileUtils.WriteTextAtomic(Core.ConfigYamlPath, built.Yaml); } catch { }
-
-        bool reloaded;
-        try { reloaded = await Api.ReloadConfigsAsync(built.Yaml, ct).ConfigureAwait(false); }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception ex) { Core.AppendGuiLog($"Hot config reload fell back to restart: {ex.Message}"); return false; }
-        if (!reloaded) return false;
-
-        _initialReachabilityDone = false;
-        Api.ClearDelayCaches();
-        Connections.Invalidate();
-        _fallbackConfigDirty = false;
-        if (closeExistingConnections)
-            try { await Api.CloseAllConnectionsAsync(ct).ConfigureAwait(false); } catch { }
-
-        await ApplyInitialPolicyGroupSelectionsAsync(profile, settings, built, ct).ConfigureAwait(false);
-        await ApplyRunningProfileContextAsync(profile, settings, ct).ConfigureAwait(false);
-        TrimCachesIfDeepSleeping(requestProcessCompaction: false);
-        if (!_isBackgroundDeepSleep)
-        {
-            var loopCt = _runtimeLoopsCts?.Token ?? CancellationToken.None;
-            _ = Task.Run(() => RunAutoSweepAsync(force: true, loopCt), loopCt);
-        }
-        RaiseStateChanged();
-        return true;
-    }
-
-    private async Task ReloadOrRestartCoreUnlockedAsync(CancellationToken opCt, bool? preserveSystemProxy = null, bool closeExistingConnections = false)
-    {
-        if (preserveSystemProxy == null && await TryHotReloadCoreUnlockedAsync(opCt, closeExistingConnections).ConfigureAwait(false))
-            return;
-        var wasSystemProxyOn = preserveSystemProxy ?? (_systemProxyOn || _intendedSystemProxyOn);
-        await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
-        opCt.ThrowIfCancellationRequested();
-        await StartCoreUnlockedAsync(opCt, preserveSystemProxy: wasSystemProxyOn).ConfigureAwait(false);
-    }
-
-    public Task StopCoreAsync(bool rememberStopped = true, CancellationToken ct = default) =>
-        Operations.RunExclusiveAsync(CoreLifecycleLane, async _ =>
-        {
-            await Operations.CancelLaneAsync(ProbeAndTestLane).ConfigureAwait(false);
-            await Operations.CancelLaneAsync(RoutingSelectionLane).ConfigureAwait(false);
-            await StopCoreUnlockedAsync(rememberStopped).ConfigureAwait(false);
-        }, cancelInFlight: true, linkShutdown: false, ct: ct);
-
-    private async Task StopCoreUnlockedAsync(bool rememberStopped)
-    {
-        if (rememberStopped) (_coreIntendedRunning, _intendedSystemProxyOn) = (false, false);
-        _runningTopology = null;
-        _initialReachabilityDone = false;
-        StopRuntimeLoops();
-        _activeSweepNodes = null;
-        Api.ClearDelayCaches();
         SystemProxy.StopGuard();
-        if (_systemProxyOn)
-        {
-            await SystemProxy.DisableOwnedProxyAsync().ConfigureAwait(false);
-            _systemProxyOn = false;
-        }
-        await Core.StopAsync().ConfigureAwait(false);
-        Connections.ResetSession();
-        FlushSmartIfInitialized();
-        if (rememberStopped) Store.LastRunning = false;
-        RaiseStateChanged();
+        if (_systemProxyOn || setIntended) { await CA(SystemProxy.DisableOwnedProxyAsync()); _systemProxyOn = false; }
+        if (setIntended) _intendedSysProxy = false;
     }
-
-    public Task RestartCoreIfRunningAsync(CancellationToken ct = default, bool? preserveSystemProxy = null) =>
-        _shuttingDown
-            ? Task.CompletedTask
-            : Operations.RunLatestAsync(CoreLifecycleLane, async opCt =>
-            {
-                if (_shuttingDown || (!Core.IsRunning && !_coreIntendedRunning)) return;
-                await Operations.CancelLaneAsync(ProbeAndTestLane).ConfigureAwait(false);
-                await ReloadOrRestartCoreUnlockedAsync(opCt, preserveSystemProxy).ConfigureAwait(false);
-            }, ct);
-
-    public Task SwitchCoreTypeAsync(string nextCoreType, CancellationToken ct = default)
-    {
-        var normalized = AppConstants.NormalizeCoreType(nextCoreType);
-        return Operations.RunLatestAsync(CoreLifecycleLane, async opCt =>
-        {
-            var prevSettings = Store.GetSettings();
-            var prevCore = AppConstants.NormalizeCoreType(prevSettings.CoreType);
-            if (string.Equals(prevCore, normalized, StringComparison.Ordinal)) return;
-
-            var isEn = string.Equals(prevSettings.Language, "en", StringComparison.OrdinalIgnoreCase);
-            var candidateBin = Core.ResolveBinaryPathForCore(normalized);
-            if (string.IsNullOrEmpty(candidateBin) || !File.Exists(candidateBin))
-            {
-                var label = normalized == AppConstants.CoreTypeFletch ? "Fletch (fletch.exe)" : "Mihomo (mihomo.exe)";
-                throw new FileNotFoundException(isEn
-                    ? $"{label} binary was not found. Please install or bundle it first."
-                    : $"未找到 {label} 内核程序，请先确认已构建或放入内核目录。");
-            }
-
-            await Operations.CancelLaneAsync(ProbeAndTestLane).ConfigureAwait(false);
-            await Operations.CancelLaneAsync(RoutingSelectionLane).ConfigureAwait(false);
-
-            var wasRunning = Core.IsRunning || _coreIntendedRunning;
-            var wasSysProxy = _systemProxyOn || _intendedSystemProxyOn;
-
-            Store.UpdateSettings(s => s.CoreType = normalized);
-            Core.InvalidateBinaryCache();
-            Api.ClearDelayCaches();
-            Connections.Invalidate();
-            _dialFeedbackSupported = true;
-            _dialFeedbackSeq = 0;
-
-            try
-            {
-                await Core.GetCoreVersionAsync(opCt).ConfigureAwait(false);
-                (_activeKernelSmart, _activeKernelSmartMode) = await Core.ProbeKernelSmartCapabilityAsync(opCt).ConfigureAwait(false);
-                if (wasRunning)
-                {
-                    await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
-                    opCt.ThrowIfCancellationRequested();
-                    await StartCoreUnlockedAsync(opCt, preserveSystemProxy: wasSysProxy).ConfigureAwait(false);
-                }
-                else
-                {
-                    RaiseStateChanged();
-                }
-            }
-            catch (OperationCanceledException) { throw; }
-            catch
-            {
-                await RevertAndRecoverCoreAsync(() => { Store.UpdateSettings(s => s.CoreType = prevCore); Core.InvalidateBinaryCache(); }, wasRunning, wasSysProxy).ConfigureAwait(false);
-                throw;
-            }
-        }, ct);
+    private async Task TeardownStoppedAsync(bool resetConns) {
+        (_runningTopology, _initReachDone) = (null, false); StopRuntimeLoops(); Api.ClearDelayCaches();
+        Api.ResetSessionTraffic();
+        if (resetConns) _activeSweepNodes = null; await CA(ToggleSysProxyAsync(false, 0, false, default));
+        if (resetConns) Connections.ResetSession(); else Connections.Invalidate(); Try(() => Volatile.Read(ref _smart)?.Flush());
     }
-
-    public string? GetEffectiveActiveProfileId() =>
-        Store.ActiveSubId ?? (Store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null);
-
-    public HydratedSubscription? GetEffectiveActiveProfile()
-    {
-        var baseSub = Store.GetSubscription(Store.ActiveSubId);
-        var enabledCustom = Store.ListCustomNodes().Where(static c => c.Enabled).ToList();
-        if (enabledCustom.Count == 0) return baseSub;
-
-        var capacity = enabledCustom.Count + (baseSub?.Nodes.Count ?? 0);
-        var usedNames = new HashSet<string>(capacity, StringComparer.Ordinal);
-        var nextSuffix = new Dictionary<string, int>(StringComparer.Ordinal);
-        var mergedNodes = new List<ProxyNode>(capacity);
-
-        foreach (var rec in enabledCustom)
-        {
-            var cn = rec.Node.Clone();
-            cn.CustomNodeId = rec.Id;
-            var baseName = string.IsNullOrWhiteSpace(cn.Name) ? $"{cn.Type.ToUpperInvariant()} {cn.Server}:{cn.Port}" : cn.Name;
-            cn.Name = CoreConfigBuilder.AllocateUniqueNodeName(baseName, usedNames, nextSuffix);
-            mergedNodes.Add(cn);
+    private async Task<T> RunWithRevertAsync<T>(Action revert, bool wasRun, bool wasSys, Func<Task<T>> body) {
+        try { return await CA(body()); } catch (OperationCanceledException) { throw; } catch {
+            revert();
+            if (wasRun && !Core.IsRunning && !_shuttingDown) await CA(TryAsync(() => StartCoreUnlockedAsync(default, wasSys)));
+            RaiseStateChanged(); throw;
         }
-
-        if (baseSub == null)
-        {
-            return new HydratedSubscription
-            {
-                Id = CustomOnlyProfileId,
-                Name = Store.CurrentLanguage == "en" ? "Custom Nodes" : "自定义节点",
-                Format = "custom",
-                UpdatedAt = enabledCustom.Max(static c => c.UpdatedAt),
-                Nodes = mergedNodes
-            };
-        }
-
-        foreach (var subNode in baseSub.Nodes)
-        {
-            if (subNode == null) continue;
-            var baseName = string.IsNullOrWhiteSpace(subNode.Name) ? "node" : subNode.Name;
-            if (usedNames.Contains(baseName) || CoreConfigBuilder.ReservedNodeNamesIgnoreCase.Contains(baseName))
-            {
-                var renamed = subNode.Clone();
-                renamed.Name = CoreConfigBuilder.AllocateUniqueNodeName(baseName, usedNames, nextSuffix);
-                mergedNodes.Add(renamed);
-            }
-            else
-            {
-                usedNames.Add(baseName);
-                nextSuffix.TryAdd(baseName, 2);
-                mergedNodes.Add(subNode);
-            }
-        }
-
-        var merged = new HydratedSubscription
-        {
-            Nodes = mergedNodes,
-            PolicyGroups = baseSub.PolicyGroups,
-            ClashRules = baseSub.ClashRules,
-            ClashRuleProviders = baseSub.ClashRuleProviders,
-            ClashProxyProviders = baseSub.ClashProxyProviders,
-            ClashHosts = baseSub.ClashHosts,
-            ClashDns = baseSub.ClashDns,
-            Raw = baseSub.Raw
-        };
-        baseSub.CopyMetadataTo(merged);
-        return merged;
     }
-
-    public async Task<(HydratedSubscription Profile, BuiltCoreConfig Built)> BuildCurrentConfigInternalAsync()
-    {
-        var profile = GetEffectiveActiveProfile()
-            ?? throw new InvalidOperationException(Store.GetSettings().Language == "en"
-                ? "Please import a subscription profile or add a custom node first."
-                : "请先导入订阅配置或添加自定义节点。");
-
-        var settings = Store.GetSettings();
-        var hasGeo = Core.EnsureAndCheckGeoData(settings.CoreType);
-        if (settings.BlockQuic && !hasGeo)
-            Core.AppendGuiLog("BlockQuic skipped because GeoData (fletch.fgd / geosite.dat) is missing.");
-        (_activeKernelSmart, _activeKernelSmartMode) = await Core.ProbeKernelSmartCapabilityAsync().ConfigureAwait(false);
-
-        var extraRules = new List<string>(LocalRulesEngine.BuildRuleLines(Store.ListLocalRules()));
-        foreach (var crs in Store.GetAllHydratedCustomRuleSets(enabledOnly: true))
-            if (crs.Rules.Count > 0) extraRules.AddRange(crs.Rules);
-
-        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
-        {
-            Settings = settings,
-            Selected = Store.SelectedNode,
-            ClashApiSecret = Core.ClashApiSecret,
-            KernelSmart = _activeKernelSmart,
-            KernelSmartMode = _activeKernelSmartMode,
-            HasGeoData = hasGeo,
-            ExtraRules = extraRules
+    private async Task<bool> PatchLiveOrRestartAsync(bool canPatch, bool changed, Func<Task> patch, CancellationToken ct) {
+        var hot = false;
+        if (canPatch) {
+            try { await CA(patch()); hot = true; } catch (OperationCanceledException) { throw; }
+            catch when (changed) { await CA(RestartCoreIfRunningAsync(ct)); return false; } catch { }
+        }
+        RaiseStateChanged(); return hot;
+    }
+    private async Task RunRoutingOrRestartAsync(
+        Func<CancellationToken, Task<bool>> work, CancellationToken ct, bool raiseAfter = false) {
+        if (!await CA(Operations.RunLatestAsync(RoutingSelectionLane, work, ct))) return;
+        await CA(RestartCoreIfRunningAsync(ct)); if (raiseAfter) RaiseStateChanged();
+    }
+    private Task<SmartProbeSample[]> ProbeDualBatchAsync(
+        IEnumerable<string> names, string url, int conc, Action<string, int?>? onTested, CancellationToken ct) =>
+        RunBoundedAsync(names, conc, ct, async name => {
+            var (p, s) = await CA(Api.TestNodeDelayDualAsync(name, url, true, ct));
+            onTested?.Invoke(name, p ?? s); return new SmartProbeSample(name, p, s, true);
         });
-
-        if (built.IncompatibleNodes > 0)
-            Core.AppendGuiLog($"Fletch compatibility filter skipped {built.IncompatibleNodes} unsupported node(s) ({CoreConfigBuilder.FormatCompatibilityReasonSummary(built.IncompatibleReasons, isEn: true)}).");
-
-        return (profile, built);
+    private async Task<List<ProxyNode>> MergeProviderNodesAsync(
+        IReadOnlyList<ProxyNode> baseNodes, bool routableOnly, CancellationToken ct) {
+        var list = new List<ProxyNode>(baseNodes);
+        await CA(TryAsync(async () => {
+            var seen = list.Select(static n => n.Name).ToHashSet(ScOrd);
+            foreach (var pn in await CA(Api.GetProviderNodesAsync(ct)))
+                if (seen.Add(pn.Name) && (!routableOnly || IsTransitRoutable(pn))) list.Add(pn);
+        })); return list;
+    }
+    private async Task<(HydratedSubscription Prof, BuiltCoreConfig Built)> BuildValidatedConfigAsync(CancellationToken ct) {
+        var res = await CA(BuildCurrentConfigInternalAsync()); ct.ThrowIfCancellationRequested();
+        var missing = ProxyProviderValidator.FindUnavailableProviderFiles(res.Profile.ClashProxyProviders, Core.CoreDataDirectory);
+        if (missing.Count > 0)
+            throw new FileNotFoundException($"Profile references missing local proxy-provider file(s): {string.Join(", ", missing)}");
+        return res;
     }
 
-    // --- System Proxy, TUN, Mode & Node Selection ---
+    public (int Reachable, int Total, bool Ready) GetAvailableNodesSummary(IReadOnlyList<ProxyNode> allNodes, bool running) {
+        var total = allNodes.Count; if (!running || total == 0) return (0, total, false);
+        int routable = 0, probed = 0, reachable = 0;
+        foreach (var n in allNodes) {
+            var has = Api.TryGetSessionDelay(n.Name, out var d); if (has && d is > 0) reachable++;
+            if (IsRoutable(n)) { routable++; if (has) probed++; }
+        }
+        return (reachable, total, _initReachDone || (routable > 0 && probed >= routable));
+    }
 
-    public Task SetSystemProxyAsync(bool enable, CancellationToken ct = default) =>
-        Operations.RunLatestAsync(CoreLifecycleLane, async opCt =>
-        {
-            var settings = Store.GetSettings();
-            if (enable)
-            {
-                if (!Core.IsRunning)
-                    throw new InvalidOperationException(settings.Language == "en" ? "Start the core first." : "请先启动内核。");
-                if (settings.EnableTun)
-                    throw new InvalidOperationException(settings.Language == "en"
-                        ? "Disable TUN mode before enabling System Proxy."
-                        : "TUN 模式开启时无需启用系统代理，请先关闭 TUN 模式。");
-                if (await SystemProxy.EnableOwnedProxyAsync(settings.MixedPort, opCt).ConfigureAwait(false))
-                {
-                    _systemProxyOn = _intendedSystemProxyOn = true;
-                    SystemProxy.StartGuard(() => (_systemProxyOn && Core.IsRunning, Store.CurrentMixedPort));
+    public async Task InitializeOnStartupAsync() {
+        WriteSessionMarker(); var s = Cfg; Api.Configure(s.ClashApiPort, Core.ClashApiSecret);
+        await CA(SystemProxy.HealStaleProxyOnBootAsync());
+        if (!IsCustomDataDirectory) _ = AutoLaunchService.ReconcileOnBootAsync(s.AutoLaunch, s.SilentStart, false);
+        _ = Task.Run(() => TryAsync(async () => {
+            Try(Store.PruneOrphanPayloads); Try(History.Prune); await Core.GetCoreVersionAsync(); RaiseStateChanged();
+        }));
+        if (Store.GetPendingUwpSids() is { } pendingUwp && AdminService.IsAdministrator()) {
+            try {
+                await CA(Uwp.ApplyExemptionsAsync(pendingUwp));
+                RaiseToast(Msg("UWP loopback exemptions applied", "UWP 回环豁免已应用"), false);
+            } catch (Exception ex) {
+                Log($"Failed to apply pending UWP exemptions: {ex.Message}");
+                RaiseToast(Msg($"Failed to apply UWP loopback exemptions: {ex.Message}", $"应用 UWP 回环豁免失败：{ex.Message}"), true);
+            } finally { Store.SetPendingUwpSids(null); }
+        }
+        StartBackgroundSchedulers(); if (!Store.LastRunning || Core.ResolveBinaryPath() == null) return;
+        if (s.EnableTun && !AdminService.IsAdministrator() && !Core.CanStartTunWithoutElevation())
+            Log("Skipped auto-resume: click Start Core to authorize Dart TUN without restarting.");
+        else try { await CA(StartCoreAsync()); } catch (Exception ex) { Log($"Auto-resume failed: {ex.Message}"); }
+    }
+
+    public async Task<CoreRuntimeStatus> GetRuntimeStatusAsync(bool queryAllGroups = false, CancellationToken ct = default) {
+        var (s, bin, running) = (Cfg, Core.ResolveBinaryPath(), Core.IsRunning);
+        var (ver, hasFletch) = (bin != null ? Core.GetCachedVersion() : null, bin != null);
+        string? resolved = null, autoNow = null, smartNow = null, fbNow = null, geoBk = null;
+        int fgdGs = 0, fgdGi = 0; var sel = Store.SelectedNode ?? GAuto;
+        if (running) {
+            var infoTask = Api.GetFletchInfoAsync(ct);
+            await CA(TryAsync(async () => {
+                if (queryAllGroups) {
+                    if (await CA(Api.GetAllProxyStatesAsync(ct)) is { } all) {
+                        _lastProxyStates = all;
+                        if (all.TryGetValue(GProxy, out var gm) && !string.IsNullOrEmpty(gm.Now)) sel = gm.Now;
+                        (autoNow, smartNow, fbNow) = (all.GetValueOrDefault(GAuto)?.Now,
+                            all.GetValueOrDefault(GSmart)?.Now, all.GetValueOrDefault(GFallback)?.Now);
+                    } else {
+                        string[] gs = [GProxy, GAuto, GSmart, GFallback];
+                        var r = await CA(Task.WhenAll(gs.Select(g => Api.GetProxyGroupAsync(g, ct))));
+                        (sel, autoNow, smartNow, fbNow) = (r[0]?.Now ?? sel, r[1]?.Now, r[2]?.Now, r[3]?.Now);
+                    }
+                    resolved = sel switch { GAuto => autoNow, GSmart => smartNow, GFallback => fbNow, _ => sel };
+                } else {
+                    sel = (await CA(Api.GetProxyGroupAsync(GProxy, ct)))?.Now ?? sel;
+                    resolved = sel is GAuto or GSmart or GFallback ? (await CA(Api.GetProxyGroupAsync(sel, ct)))?.Now : sel;
+                    if (sel == GAuto) autoNow = resolved; else if (sel == GSmart) smartNow = resolved;
+                    else if (sel == GFallback) fbNow = resolved;
                 }
+            }));
+            if (await CA(TryAsync(() => infoTask)) is { } info) {
+                (geoBk, fgdGs, fgdGi) = (info.GeodataBackend, info.FgdGeositeCategories, info.FgdGeoipCategories);
+                if (string.IsNullOrEmpty(ver) && !string.IsNullOrEmpty(info.Version)) ver = info.Version;
             }
-            else
-            {
-                SystemProxy.StopGuard();
-                await SystemProxy.DisableOwnedProxyAsync().ConfigureAwait(false);
-                _systemProxyOn = _intendedSystemProxyOn = false;
+        }
+        if (!running) ClearLiveViewCaches();
+        else if (!queryAllGroups && LastRuntimeStatus is { Running: true } prev)
+            (autoNow, smartNow, fbNow) = (autoNow ?? prev.AutoNow, smartNow ?? prev.SmartNow, fbNow ?? prev.FallbackNow);
+        return LastRuntimeStatus = new() {
+            Running = running, SystemProxyOn = _systemProxyOn, TunOn = running && s.EnableTun, CoreInstalled = hasFletch,
+            CoreVersion = ver, CoreBinaryPath = bin, KernelSmart = hasFletch, KernelSmartMode = hasFletch, GeodataBackend = geoBk,
+            FgdGeositeCategories = fgdGs, FgdGeoipCategories = fgdGi, ClashMode = s.ClashMode, Selected = sel, ResolvedNode = resolved,
+            AutoNow = autoNow, SmartNow = smartNow, FallbackNow = fbNow, NodeOverride = Store.GetNodeOverride(),
+            ActiveProfileId = Store.GetSubscriptionMetadata(Store.ActiveSubId)?.Id
+                ?? (Store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null)
+        };
+    }
+
+    public Task StartCoreAsync(CancellationToken ct = default) => RunLifecycleAsync(opCt => StartCoreUnlockedAsync(opCt), ct);
+    private async Task StartCoreUnlockedAsync(CancellationToken ct, bool? preserveSysProxy = null) {
+        if (_shuttingDown) return; ct.ThrowIfCancellationRequested(); var prevIntended = _coreIntended; _coreIntended = true;
+        try {
+            var (s, (prof, built)) = (Cfg, await CA(BuildValidatedConfigAsync(ct)));
+            Api.Configure(s.ClashApiPort, Core.ClashApiSecret); Api.ClearDelayCaches(); Connections.Invalidate();
+            Interlocked.Increment(ref _coreGen);
+            await CA(Core.StartAsync(built.Yaml, s.MixedPort, s.ClashApiPort, s.EnableTun, Api, ct));
+            (_runningTopology, _fallbackDirty) = (CaptureTopo(s), false);
+            await CA(ApplyInitialPolicyGroupSelectionsAsync(prof, s, built, ct));
+            if (_shuttingDown || ct.IsCancellationRequested) {
+                await CA(Core.StopAsync()); (_runningTopology, _coreIntended) = (null, !_shuttingDown && prevIntended);
+                ct.ThrowIfCancellationRequested(); return;
             }
-            RaiseStateChanged();
+            Store.LastRunning = true;
+            var wantSys = _intendedSysProxy = !s.EnableTun && (preserveSysProxy ?? s.AutoSetSystemProxy);
+            if (wantSys || _systemProxyOn) await CA(ToggleSysProxyAsync(wantSys, s.MixedPort, false, ct));
+            await CA(ApplyRunningProfileContextAsync(prof, s, ct)); TrimIfDeepSleep(false); StartRuntimeLoops(); RaiseStateChanged();
+        } catch { if (!Core.IsRunning) _coreIntended = prevIntended; throw; }
+    }
+    private async Task ApplyRunningProfileContextAsync(HydratedSubscription prof, AppSettings s, CancellationToken ct) {
+        Smart.SetMode(s.SmartMode); var active = prof.Nodes.Where(IsCompat).ToList();
+        Smart.ActivateContext(prof.Id, s.TestUrl, active);
+        var min = SelectRoutable(active).Select(static n => new ProxyNode {
+            Name = n.Name, Type = n.Type, Server = n.Server, Port = n.Port, ProviderName = n.ProviderName
+        }).ToList(); _activeSweepNodes = new(prof.Id, min, prof.ClashProxyProviders.Count > 0);
+        if (Store.GetNodeOverride() is { } pin && pin.ProfileId == prof.Id)
+            await CA(SelectProxySafeAsync(pin.Group, pin.Name, ct, true));
+    }
+    private async Task<bool> TryHotReloadUnlockedAsync(CancellationToken ct, bool closeConns = false) {
+        if (_shuttingDown || !Core.IsRunning || _runningTopology == null) return false;
+        var s = Cfg; if (_runningTopology != CaptureTopo(s)) return false;
+        var (prof, built) = await CA(BuildValidatedConfigAsync(ct));
+        if (Core.IsRunningViaHelper && prof.ClashProxyProviders.Values.Any(static r =>
+            r != null && r.TryGetValue("type", out var t) && t.ValueKind == JsonValueKind.String && EqIc(t.GetString(), "file")))
+            return false;
+        Try(() => Fu.WriteTextAtomic(Core.ConfigYamlPath, built.Yaml)); bool reloaded;
+        try { reloaded = await CA(Api.ReloadConfigsAsync(built.Yaml, ct)); } catch (OperationCanceledException) { throw; }
+        catch (Exception ex) { Log($"Hot config reload fell back to restart: {ex.Message}"); return false; }
+        if (!reloaded) return false; ResetLiveCaches(); _fallbackDirty = false;
+        if (closeConns) await CA(TryAsync(() => Api.CloseAllConnectionsAsync(ct)));
+        await CA(ApplyInitialPolicyGroupSelectionsAsync(prof, s, built, ct));
+        await CA(ApplyRunningProfileContextAsync(prof, s, ct)); TrimIfDeepSleep(false);
+        if (!_isDeepSleep) { var lct = LoopCt; _ = Task.Run(() => RunAutoSweepAsync(true, lct), lct); }
+        RaiseStateChanged(); return true;
+    }
+    private async Task ReloadOrRestartUnlockedAsync(CancellationToken opCt, bool? preserveSysProxy = null, bool closeConns = false) {
+        if (preserveSysProxy == null && await CA(TryHotReloadUnlockedAsync(opCt, closeConns))) return;
+        var wasSys = preserveSysProxy ?? HasSysProxy; await CA(StopCoreUnlockedAsync(false));
+        opCt.ThrowIfCancellationRequested(); await CA(StartCoreUnlockedAsync(opCt, wasSys));
+    }
+    public Task StopCoreAsync(bool rememberStopped = true, CancellationToken ct = default) =>
+        Operations.RunExclusiveAsync(CoreLifecycleLane, async _ => {
+            await CA(CancelAuxLanesAsync()); await CA(StopCoreUnlockedAsync(rememberStopped));
+        }, cancelInFlight: true, linkShutdown: false, ct: ct);
+    private async Task StopCoreUnlockedAsync(bool rememberStopped) {
+        if (rememberStopped) (_coreIntended, _intendedSysProxy) = (false, false);
+        await CA(TeardownStoppedAsync(true)); await CA(Core.StopAsync());
+        if (rememberStopped) Store.LastRunning = false; RaiseStateChanged();
+    }
+    public Task RestartCoreIfRunningAsync(CancellationToken ct = default, bool? preserveSystemProxy = null) =>
+        _shuttingDown ? Task.CompletedTask : RunLifecycleAsync(async opCt => {
+            if (_shuttingDown || !ActiveOrIntended) return; await CA(Operations.CancelLaneAsync(ProbeAndTestLane));
+            await CA(ReloadOrRestartUnlockedAsync(opCt, preserveSystemProxy));
         }, ct);
+    public string? GetEffectiveActiveProfileId() => Store.ActiveSubId ?? (Store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null);
 
-    public Task SetSmartModeAsync(string mode, CancellationToken ct = default)
-    {
-        var prev = Store.GetSettings().SmartMode;
-        Store.UpdateSettings(s => s.SmartMode = mode);
-        Volatile.Read(ref _smart)?.SetMode(mode);
-        return RestartOrNotifyAsync(
-            !string.Equals(prev, mode, StringComparison.OrdinalIgnoreCase) &&
-            (Core.IsRunning || _coreIntendedRunning) && _activeKernelSmart && _activeKernelSmartMode, ct);
+    public HydratedSubscription? GetEffectiveActiveProfile() {
+        var baseSub = Store.GetSubscription(Store.ActiveSubId);
+        var custom = Store.ListCustomNodes().Where(static c => c.Enabled).ToList(); if (custom.Count == 0) return baseSub;
+        var cap = custom.Count + (baseSub?.Nodes.Count ?? 0);
+        HashSet<string> used = new(cap, ScOrd); Dictionary<string, int> nextSfx = new(ScOrd); var nodes = new List<ProxyNode>(cap);
+        foreach (var rec in custom) {
+            var cn = rec.Node.Clone(); cn.CustomNodeId = rec.Id; var fb = $"{cn.Type.ToUpperInvariant()} {cn.Server}:{cn.Port}";
+            cn.Name = Ccb.AllocateUniqueNodeName(Blank(cn.Name) ? fb : cn.Name, used, nextSfx); nodes.Add(cn);
+        }
+        if (baseSub == null) return new() {
+            Id = CustomOnlyProfileId, Name = Msg("Custom Nodes", "自定义节点"), Format = "custom",
+            UpdatedAt = custom.Max(static c => c.UpdatedAt), Nodes = nodes
+        };
+        foreach (var n in baseSub.Nodes) {
+            if (n == null) continue; var bn = Blank(n.Name) ? "node" : n.Name;
+            if (used.Contains(bn) || Ccb.ReservedNodeNamesIgnoreCase.Contains(bn)) {
+                var ren = n.Clone(); ren.Name = Ccb.AllocateUniqueNodeName(bn, used, nextSfx); nodes.Add(ren);
+            } else { used.Add(bn); nextSfx.TryAdd(bn, 2); nodes.Add(n); }
+        }
+        var merged = new HydratedSubscription {
+            Nodes = nodes, PolicyGroups = baseSub.PolicyGroups, ClashRules = baseSub.ClashRules,
+            ClashRuleProviders = baseSub.ClashRuleProviders, ClashProxyProviders = baseSub.ClashProxyProviders,
+            ClashHosts = baseSub.ClashHosts, ClashDns = baseSub.ClashDns, Raw = baseSub.Raw
+        }; baseSub.CopyMetadataTo(merged); return merged;
     }
 
-    public async Task SetLogLevelAsync(string rawLevel, CancellationToken ct = default)
-    {
-        var normalized = AppConstants.NormalizeLogLevel(rawLevel);
-        var prev = Store.GetSettings().LogLevel;
-        var settings = Store.UpdateSettings(s => s.LogLevel = normalized);
-        if (Core.IsRunning)
-        {
-            try
-            {
-                await Api.PatchLogLevelAsync(AppConstants.ToKernelLogLevel(normalized, settings.CoreType), ct).ConfigureAwait(false);
-                Core.AppendGuiLog($"Core log level switched to {normalized} (live).");
-            }
-            catch (OperationCanceledException) { throw; }
-            catch
-            {
-                if (!string.Equals(prev, normalized, StringComparison.OrdinalIgnoreCase))
-                {
-                    await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
-                    return;
-                }
-            }
-        }
-        RaiseStateChanged();
+    public Task<(HydratedSubscription Profile, BuiltCoreConfig Built)> BuildCurrentConfigInternalAsync() {
+        var prof = GetEffectiveActiveProfile() ?? throw new InvalidOperationException(Msg(
+            "Please import a subscription profile or add a custom node first.", "请先导入订阅配置或添加自定义节点。"));
+        var (s, hasGeo) = (Cfg, Core.EnsureAndCheckGeoData());
+        if (s.BlockQuic && !hasGeo) Log("BlockQuic skipped because GeoData (fletch.fgd) is missing.");
+        var extra = new List<string>(LocalRulesEngine.BuildRuleLines(Store.ListLocalRules()));
+        foreach (var crs in Store.GetAllHydratedCustomRuleSets(true)) if (crs.Rules.Count > 0) extra.AddRange(crs.Rules);
+        var built = Ccb.Build(prof, new() {
+            Settings = s, Selected = Store.SelectedNode, ClashApiSecret = Core.ClashApiSecret,
+            KernelSmart = true, KernelSmartMode = true, HasGeoData = hasGeo, ExtraRules = extra
+        });
+        if (built.IncompatibleNodes > 0) Log($"Fletch compatibility filter skipped {built.IncompatibleNodes} unsupported node(s) "
+            + $"({Ccb.FormatCompatibilityReasonSummary(built.IncompatibleReasons, true)}).");
+        return Task.FromResult((prof, built));
     }
 
-    public async Task<bool> SetTunMtuAsync(int rawMtu, CancellationToken ct = default)
-    {
-        var normalized = AppConstants.NormalizeTunMtu(rawMtu);
-        var prev = AppConstants.NormalizeTunMtu(Store.GetSettings().TunMtu);
-        var settings = Store.UpdateSettings(s => s.TunMtu = normalized);
-        var hotSwitched = false;
-        if (Core.IsRunning && settings.EnableTun)
-        {
-            if (Core.ActiveCoreType == AppConstants.CoreTypeFletch)
-            {
-                try
-                {
-                    await Api.PatchTunMtuAsync(normalized, ct).ConfigureAwait(false);
-                    if (_runningTopology != null) _runningTopology = _runningTopology with { TunMtu = normalized };
-                    Core.AppendGuiLog($"TUN MTU switched to {normalized} (live).");
-                    hotSwitched = true;
-                }
-                catch (OperationCanceledException) { throw; }
-                catch
-                {
-                    if (prev != normalized) { await RestartCoreIfRunningAsync(ct).ConfigureAwait(false); return false; }
-                }
-            }
-            else if (prev != normalized)
-            {
-                await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
-                return false;
-            }
-        }
-        RaiseStateChanged();
-        return hotSwitched;
+    public Task SetSystemProxyAsync(bool enable, CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
+        var s = Cfg;
+        if (enable && !Core.IsRunning) throw new InvalidOperationException(Msg("Start the core first.", "请先启动内核。"));
+        if (enable && s.EnableTun) throw new InvalidOperationException(
+            Msg("Disable TUN mode before enabling System Proxy.", "TUN 模式开启时无需启用系统代理，请先关闭 TUN 模式。"));
+        await CA(ToggleSysProxyAsync(enable, s.MixedPort, true, opCt)); RaiseStateChanged();
+    }, ct);
+
+    public Task SetSmartModeAsync(string mode, CancellationToken ct = default) {
+        var prev = Cfg.SmartMode; SetCfg(s => s.SmartMode = mode); Volatile.Read(ref _smart)?.SetMode(mode);
+        return CommitMutationAsync(!EqIc(prev, mode), ct);
     }
-
-    public Task SetTunStackAsync(string rawStack, CancellationToken ct = default)
-    {
-        var normalized = AppConstants.NormalizeTunStack(rawStack);
-        var prev = AppConstants.NormalizeTunStack(Store.GetSettings().TunStack);
-        var settings = Store.UpdateSettings(s => s.TunStack = normalized);
-        return RestartOrNotifyAsync(Core.IsRunning && settings.EnableTun && !string.Equals(prev, normalized, StringComparison.OrdinalIgnoreCase), ct);
+    public Task SetLogLevelAsync(string rawLevel, CancellationToken ct = default) {
+        var (norm, prev) = (NormalizeLogLevel(rawLevel), Cfg.LogLevel); SetCfg(s => s.LogLevel = norm);
+        return PatchLiveOrRestartAsync(Core.IsRunning, !EqIc(prev, norm), async () => {
+            await CA(Api.PatchLogLevelAsync(ToKernelLogLevel(norm), ct)); Log($"Core log level switched to {norm} (live).");
+        }, ct);
     }
-
-    public async Task<(FletchGeodataCompileResult Result, bool HotReloaded)> CompileFletchGeoDataAsync(CancellationToken ct = default)
-    {
-        using var laneGuard = await Operations.AcquireCancellableGuardAsync(CoreLifecycleLane, cancelInFlight: false, ct: ct).ConfigureAwait(false);
-        var opCt = laneGuard?.Token ?? ct;
-        Core.EnsureAndCheckGeoData();
-        if (Core.IsRunning && Core.ActiveCoreType == AppConstants.CoreTypeFletch)
-        {
-            await Core.SyncElevatedGeoDataAsync(opCt).ConfigureAwait(false);
-            var res = await Api.CompileFletchGeoDataAsync(opCt).ConfigureAwait(false);
-            Core.AppendGuiLog($"Hot-reloaded {AppConstants.FletchGeoDataFileName} (fgd-mmap): {res.GeositeCategories} GeoSite / {res.GeoipCategories} GeoIP ({res.FileSize} B, {res.CompileMs} ms).");
-            RaiseStateChanged();
-            return (res, true);
-        }
-
-        var offline = await Core.CompileFletchGeoDataOfflineAsync(ct: opCt).ConfigureAwait(false);
-        RaiseStateChanged();
-        return (offline, false);
+    public Task<bool> SetTunMtuAsync(int rawMtu, CancellationToken ct = default) {
+        var (norm, prev) = (NormalizeTunMtu(rawMtu), NormalizeTunMtu(Cfg.TunMtu)); var s = SetCfg(x => x.TunMtu = norm);
+        return PatchLiveOrRestartAsync(Core.IsRunning && s.EnableTun, prev != norm, async () => {
+            await CA(Api.PatchTunMtuAsync(norm, ct));
+            if (_runningTopology != null) _runningTopology = _runningTopology with { Mtu = norm };
+            Log($"TUN MTU switched to {norm} (live).");
+        }, ct);
     }
-
-    public async Task UpdateGeoDataSafelyAsync(IProgress<double>? progress = null, CancellationToken ct = default, string? targetCoreType = null)
-    {
-        var effectiveCore = AppConstants.NormalizeCoreType(targetCoreType ?? Core.ActiveCoreType);
-        var proxyPort = Core.IsRunning ? Store.GetSettings().MixedPort : 0;
-        IDisposable? laneGuard = null;
-        var stoppedForCommit = false;
-        var hotFletchCommit = false;
-        var wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
-
-        async Task StopForFallbackAsync()
-        {
-            wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
-            await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
-            stoppedForCommit = true;
+    public Task SetTunStackAsync(string rawStack, CancellationToken ct = default) {
+        var (norm, prev) = (NormalizeTunStack(rawStack), NormalizeTunStack(Cfg.TunStack));
+        return CommitMutationAsync(SetCfg(x => x.TunStack = norm).EnableTun && !EqIc(prev, norm), ct);
+    }
+    private async Task<T> RunGuardedCommitAsync<T>(
+        string label, bool alwaysRaise, Func<Func<Task>, Func<Task>, Task<T>> run, CancellationToken ct) {
+        IDisposable? guard = null; bool stopped = false, wasSys = HasSysProxy;
+        async Task Acquire() => guard ??= await CA(Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, true, ct: ct));
+        async Task StopForCommit() {
+            await CA(Acquire()); wasSys = HasSysProxy; await CA(StopCoreUnlockedAsync(false)); stopped = true;
         }
-
-        async Task CompileOfflineSafeAsync(string failVerb, bool rethrowCancel)
-        {
-            try { await Core.CompileFletchGeoDataOfflineAsync(ct: ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) when (rethrowCancel) { throw; }
-            catch (Exception ex) { Core.AppendGuiLog($"Offline .fgd compile {failVerb}: {ex.Message}"); }
-        }
-
-        try
-        {
-            await Updates.UpdateGeoDataAsync(
-                proxyPort, progress,
-                beforeCommitAsync: async () =>
-                {
-                    laneGuard = await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, cancelInFlight: true, ct: ct).ConfigureAwait(false);
-                    if (Core.IsRunning && Core.ActiveCoreType == AppConstants.CoreTypeFletch) { hotFletchCommit = true; return; }
-                    if (Core.IsRunning || _coreIntendedRunning) await StopForFallbackAsync().ConfigureAwait(false);
-                },
-                ct, targetCoreType: effectiveCore).ConfigureAwait(false);
-
-            var stagedFgd = Path.Combine(Core.CoreDataDirectory, "fletch.fgd.stage");
-            var canHotFletch = hotFletchCommit && Core.IsRunning && Core.ActiveCoreType == AppConstants.CoreTypeFletch;
-            void CommitStagedFgd()
-            {
-                if (!File.Exists(stagedFgd)) return;
-                FileUtils.ReplaceFile(stagedFgd, Core.FletchGeoDataPath);
-                Updates.CommitFletchGeoDataTimestamp();
+        try { return await CA(run(Acquire, StopForCommit)); } finally {
+            if (guard != null) {
+                try {
+                    if (stopped && !_shuttingDown) await CA(StartCoreUnlockedAsync(default, wasSys));
+                    else if (!alwaysRaise) RaiseStateChanged();
+                } catch (Exception ex) { Log($"Failed to restart core after {label}: {ex.Message}"); } finally { guard.Dispose(); }
             }
-
-            if (effectiveCore == AppConstants.CoreTypeFletch && File.Exists(stagedFgd))
-            {
-                if (canHotFletch)
-                {
-                    try
-                    {
-                        await Core.SyncElevatedGeoDataAsync(ct).ConfigureAwait(false);
-                        var reloaded = await Api.ReloadFletchGeoDataAsync(ct).ConfigureAwait(false);
-                        if (File.Exists(stagedFgd))
-                            try { FileUtils.ReplaceFile(stagedFgd, Core.FletchGeoDataPath); } catch { FileUtils.TryDelete(stagedFgd); }
-                        Updates.CommitFletchGeoDataTimestamp();
-                        var asnSuffix = reloaded.HasAsn ? $" / {reloaded.AsnRanges} ASN" : "";
-                        Core.AppendGuiLog($"Hot-reloaded {AppConstants.FletchGeoDataFileName} from {AppConstants.FletchGeoDataRepo}: {reloaded.GeositeCategories} GeoSite / {reloaded.GeoipCategories} GeoIP{asnSuffix} ({reloaded.FileSize} B).");
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        Core.AppendGuiLog($"Hot .fgd reload via /fletch/geodata/reload failed ({ex.Message}); stopping core to commit staged file.");
-                        await StopForFallbackAsync().ConfigureAwait(false);
-                        CommitStagedFgd();
-                    }
-                }
-                else
-                {
-                    CommitStagedFgd();
-                }
-            }
-            else if (effectiveCore == AppConstants.CoreTypeFletch && Core.IsFletchInstalled && Core.HasValidDatGeoFiles())
-            {
-                if (canHotFletch)
-                {
-                    try
-                    {
-                        await Core.SyncElevatedGeoDataAsync(ct).ConfigureAwait(false);
-                        var compiled = await Api.CompileFletchGeoDataAsync(ct).ConfigureAwait(false);
-                        Core.AppendGuiLog($"Hot-reloaded {AppConstants.FletchGeoDataFileName} (fgd-mmap): {compiled.GeositeCategories} GeoSite / {compiled.GeoipCategories} GeoIP ({compiled.FileSize} B, {compiled.CompileMs} ms).");
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        Core.AppendGuiLog($"Hot .fgd compile via /fletch/geodata/compile failed ({ex.Message}); falling back to offline compile and restart.");
-                        await StopForFallbackAsync().ConfigureAwait(false);
-                        await CompileOfflineSafeAsync("failed", rethrowCancel: false).ConfigureAwait(false);
-                    }
-                }
-                else
-                {
-                    await CompileOfflineSafeAsync("skipped", rethrowCancel: true).ConfigureAwait(false);
-                }
-            }
-        }
-        finally
-        {
-            if (laneGuard != null)
-            {
-                try
-                {
-                    if (stoppedForCommit && !_shuttingDown)
-                        await StartCoreUnlockedAsync(CancellationToken.None, preserveSystemProxy: wasSystemProxy).ConfigureAwait(false);
-                    else
-                        RaiseStateChanged();
-                }
-                catch (Exception ex) { Core.AppendGuiLog($"Failed to restart core after GeoData update: {ex.Message}"); }
-                finally { laneGuard.Dispose(); }
-            }
+            if (alwaysRaise) RaiseStateChanged();
         }
     }
-
-    private async Task<T> RunWithCoreCommitGuardAsync<T>(
-        string targetCoreType, string label, Func<int, Func<Task>, Task<T>> executeAsync,
-        Func<T, Task>? afterCommitAsync = null, bool alwaysRaiseStateChanged = false, CancellationToken ct = default)
-    {
-        var proxyPort = Core.IsRunning ? Store.CurrentMixedPort : 0;
-        IDisposable? laneGuard = null;
-        var stoppedForCommit = false;
-        var wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
-
-        try
-        {
-            var result = await executeAsync(proxyPort, async () =>
-            {
-                laneGuard = await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, cancelInFlight: true, ct: ct).ConfigureAwait(false);
-                if (Core.ActiveCoreType == targetCoreType && (Core.IsRunning || _coreIntendedRunning))
-                {
-                    wasSystemProxy = _systemProxyOn || _intendedSystemProxyOn;
-                    await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
-                    stoppedForCommit = true;
-                }
-            }).ConfigureAwait(false);
-
-            if (afterCommitAsync != null) await afterCommitAsync(result).ConfigureAwait(false);
-            return result;
-        }
-        finally
-        {
-            if (laneGuard != null)
-            {
-                try
-                {
-                    if (stoppedForCommit && !_shuttingDown)
-                        await StartCoreUnlockedAsync(CancellationToken.None, preserveSystemProxy: wasSystemProxy).ConfigureAwait(false);
-                }
-                catch (Exception ex) { Core.AppendGuiLog($"Failed to restart core after {label} update: {ex.Message}"); }
-                finally { laneGuard.Dispose(); }
+    public Task UpdateGeoDataSafelyAsync(IProgress<double>? progress = null, CancellationToken ct = default) =>
+        RunGuardedCommitAsync("GeoData update", false, async (acquire, stopCore) => {
+            var hot = false;
+            await CA(Updates.UpdateGeoDataAsync(RunningProxyPort, progress, async () => {
+                await CA(acquire()); if (Core.IsRunning) hot = true; else if (_coreIntended) await CA(stopCore());
+            }, ct)); var staged = Path.Combine(Core.CoreDataDirectory, "fletch.fgd.stage");
+            if (!File.Exists(staged)) return 0;
+            void Commit() {
+                if (!File.Exists(staged)) return;
+                Fu.ReplaceFile(staged, Core.FletchGeoDataPath); Updates.CommitFletchGeoDataTimestamp();
             }
-            if (alwaysRaiseStateChanged) RaiseStateChanged();
-        }
-    }
-
-    public Task<string> UpdateFletchCoreSafelyAsync(IProgress<double>? progress = null, CancellationToken ct = default, string? overrideReleaseApiUrl = null) =>
-        RunWithCoreCommitGuardAsync(
-            AppConstants.CoreTypeFletch, "Fletch",
-            (proxyPort, beforeCommit) => Updates.DownloadFletchCoreAsync(proxyPort, progress, ct, beforeCommitAsync: beforeCommit, overrideReleaseApiUrl: overrideReleaseApiUrl),
-            afterCommitAsync: async ver =>
-            {
-                if (Core.ActiveCoreType == AppConstants.CoreTypeFletch)
-                {
-                    await Core.GetCoreVersionAsync(CancellationToken.None).ConfigureAwait(false);
-                    (_activeKernelSmart, _activeKernelSmartMode) = await Core.ProbeKernelSmartCapabilityAsync(CancellationToken.None).ConfigureAwait(false);
+            if (hot && Core.IsRunning) {
+                try {
+                    await CA(Core.SyncElevatedGeoDataAsync(ct)); var r = await CA(Api.ReloadFletchGeoDataAsync(ct));
+                    if (File.Exists(staged)) try { Fu.ReplaceFile(staged, Core.FletchGeoDataPath); } catch { Fu.TryDelete(staged); }
+                    Updates.CommitFletchGeoDataTimestamp(); var asn = r.HasAsn ? $" / {r.AsnRanges} ASN" : "";
+                    Log($"Hot-reloaded {FletchGeoDataFileName} from {FletchGeoDataRepo}: "
+                        + $"{r.GeositeCategories} GeoSite / {r.GeoipCategories} GeoIP{asn} ({r.FileSize} B).");
+                } catch (OperationCanceledException) { throw; } catch (Exception ex) {
+                    Log($"Hot .fgd reload via /fletch/geodata/reload failed ({ex.Message}); stopping core to commit.");
+                    await CA(stopCore()); Commit();
                 }
-                Core.AppendGuiLog($"[gui] Updated Fletch core to v{ver}.");
-            },
-            alwaysRaiseStateChanged: true, ct: ct);
-
-    public string? GetAvailableCoreUpdateVersion(string? coreType, string? currentCoreVersion)
-    {
-        var latest = _detectedCoreUpdateVersion;
-        if (string.IsNullOrWhiteSpace(latest) || string.IsNullOrWhiteSpace(currentCoreVersion) ||
-            !string.Equals(_detectedCoreUpdateType, AppConstants.NormalizeCoreType(coreType), StringComparison.Ordinal))
-            return null;
-        return UpdateService.CompareVersionTags(latest, currentCoreVersion) > 0 ? latest : null;
-    }
-
-    public void RecordDetectedCoreUpdate(string coreType, string? latestVersion, string? currentVersion)
-    {
-        var normType = AppConstants.NormalizeCoreType(coreType);
-        var nextVer = !string.IsNullOrWhiteSpace(latestVersion) && !string.IsNullOrWhiteSpace(currentVersion) &&
-            UpdateService.CompareVersionTags(latestVersion, currentVersion) > 0
-            ? latestVersion.Trim().TrimStart('v', 'V') : null;
-        if (string.Equals(_detectedCoreUpdateType, normType, StringComparison.Ordinal) &&
-            string.Equals(_detectedCoreUpdateVersion, nextVer, StringComparison.Ordinal))
-            return;
-        (_detectedCoreUpdateType, _detectedCoreUpdateVersion) = (normType, nextVer);
-        RaiseStateChanged();
-    }
-
-    public async Task CheckCoreUpdateSilentlyAsync(bool skipInitialDelay = false, string? overrideReleaseApiUrl = null, CancellationToken ct = default)
-    {
-        if (_shuttingDown || (IsBackgroundDeepSleep && overrideReleaseApiUrl == null)) return;
-
-        var initSettings = Store.GetSettings();
-        var initKey = $"{AppConstants.NormalizeCoreType(initSettings.CoreType)}|{initSettings.CoreSource ?? "custom"}";
-        var initUsedProxy = Core.IsRunning && Store.CurrentMixedPort > 0;
-        var now = Environment.TickCount64;
-
-        if (overrideReleaseApiUrl == null && string.Equals(_lastCoreCheckKey, initKey, StringComparison.Ordinal))
-        {
-            if (_lastCoreCheckSucceeded && now - _lastCoreCheckTick < 30 * 60 * 1000L) return;
-            if (!_lastCoreCheckSucceeded && _lastCoreCheckUsedProxy == initUsedProxy && now - _lastCoreCheckTick < 5 * 60 * 1000L) return;
+            } else Commit(); return 0;
+        }, ct);
+    public Task<string> UpdateFletchCoreSafelyAsync(
+        IProgress<double>? progress = null, CancellationToken ct = default, string? overrideReleaseApiUrl = null) =>
+        RunGuardedCommitAsync("Fletch update", true, async (acquire, stopCore) => {
+            var ver = await CA(Updates.DownloadFletchCoreAsync(RunningProxyPort, progress, ct, async () => {
+                await CA(acquire()); if (ActiveOrIntended) await CA(stopCore());
+            }, overrideReleaseApiUrl));
+            await CA(Core.GetCoreVersionAsync(default)); Log($"[gui] Updated Fletch core to v{ver}."); return ver;
+        }, ct);
+    public string? GetAvailableCoreUpdateVersion(string? currentVersion) =>
+        NewerTag(_detectedCoreUpdate, currentVersion) != null ? _detectedCoreUpdate : null;
+    public void RecordDetectedCoreUpdate(string? latestVersion, string? currentVersion) {
+        if (NewerTag(latestVersion, currentVersion) is var next && !Eq(_detectedCoreUpdate, next)) {
+            _detectedCoreUpdate = next; RaiseStateChanged();
         }
-        if (Interlocked.CompareExchange(ref _coreCheckInFlight, 1, 0) != 0) return;
-
-        var (key, usedProxy) = (initKey, initUsedProxy);
-        try
-        {
-            if (!skipInitialDelay && !_coreCheckInitialDelayDone)
-            {
-                _coreCheckInitialDelayDone = true;
-                await Task.Delay(1500, ct).ConfigureAwait(false);
-            }
-            if (_shuttingDown || (IsBackgroundDeepSleep && overrideReleaseApiUrl == null)) return;
-
-            var settings = Store.GetSettings();
-            var coreType = AppConstants.NormalizeCoreType(settings.CoreType);
-            var coreSource = settings.CoreSource ?? "custom";
-            var proxyPort = Core.IsRunning ? Store.CurrentMixedPort : 0;
-            (key, usedProxy) = ($"{coreType}|{coreSource}", proxyPort > 0);
-
-            if (Core.ResolveBinaryPathForCore(coreType) == null) { RecordDetectedCoreUpdate(coreType, null, null); return; }
-
-            var curVer = Core.GetCachedVersion() ?? await Core.GetCoreVersionAsync(ct).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(curVer)) return;
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(12));
-            var info = await Updates.CheckCoreVersionUpdateAsync(coreType, coreSource, curVer, proxyPort, timeoutCts.Token, overrideReleaseApiUrl).ConfigureAwait(false);
-
-            (_lastCoreCheckKey, _lastCoreCheckUsedProxy, _lastCoreCheckSucceeded, _lastCoreCheckTick) = (key, usedProxy, true, Environment.TickCount64);
-            RecordDetectedCoreUpdate(coreType, info.HasUpdate ? info.LatestVersion : null, curVer);
-        }
-        catch { (_lastCoreCheckKey, _lastCoreCheckUsedProxy, _lastCoreCheckSucceeded, _lastCoreCheckTick) = (key, usedProxy, false, Environment.TickCount64); }
+    }
+    public async Task CheckCoreUpdateSilentlyAsync(
+        bool skipInitialDelay = false, string? overrideReleaseApiUrl = null, CancellationToken ct = default) {
+        if (_shuttingDown || (_isDeepSleep && overrideReleaseApiUrl == null)) return;
+        var (initProxy, now) = (RunningProxyPort > 0, Environment.TickCount64);
+        if (overrideReleaseApiUrl == null && _lastCoreCheckTick >= 0
+            && ((_lastCoreCheckOk && now - _lastCoreCheckTick < 30 * 60 * 1000L)
+                || (!_lastCoreCheckOk && _lastCoreCheckProxy == initProxy && now - _lastCoreCheckTick < 5 * 60 * 1000L))) return;
+        if (Interlocked.CompareExchange(ref _coreCheckInFlight, 1, 0) != 0) return; var usedProxy = initProxy;
+        try {
+            if (!skipInitialDelay && !_coreCheckDelayed) { _coreCheckDelayed = true; await CA(Task.Delay(1500, ct)); }
+            if (_shuttingDown || (_isDeepSleep && overrideReleaseApiUrl == null)) return;
+            var port = RunningProxyPort; usedProxy = port > 0;
+            if (Core.ResolveBinaryPath() == null) { RecordDetectedCoreUpdate(null, null); return; }
+            var curVer = Core.GetCachedVersion() ?? await CA(Core.GetCoreVersionAsync(ct)); if (Blank(curVer)) return;
+            using var tc = TimeoutCts(12_000, ct);
+            var info = await CA(Updates.CheckFletchCoreUpdateAsync(curVer, port, tc.Token, overrideReleaseApiUrl));
+            (_lastCoreCheckProxy, _lastCoreCheckOk, _lastCoreCheckTick) = (usedProxy, true, Environment.TickCount64);
+            RecordDetectedCoreUpdate(info.HasUpdate ? info.LatestVersion : null, curVer);
+        } catch { (_lastCoreCheckProxy, _lastCoreCheckOk, _lastCoreCheckTick) = (usedProxy, false, Environment.TickCount64); }
         finally { Interlocked.Exchange(ref _coreCheckInFlight, 0); }
     }
-
-    private async Task<string> InstallCoreAndSwitchAsync(
-        string targetCoreType, bool needsGeo, bool geoOptional, Func<IProgress<double>?, Task<string>> downloadCoreAsync,
-        string coreNameEn, string coreNameZh, string geoStartEn, string geoStartZh, string geoProgEn, string geoProgZh,
-        IProgress<(double Progress, string Stage)>? progress, CancellationToken ct)
-    {
-        var isEn = string.Equals(Store.CurrentLanguage, "en", StringComparison.OrdinalIgnoreCase);
-        var coreWeight = needsGeo ? 0.65 : 1.0;
-
-        progress?.Report((0, isEn ? $"Downloading {coreNameEn} and verifying SHA-256..." : $"正在下载 {coreNameZh} 并校验 SHA-256..."));
-        var ver = await downloadCoreAsync(progress == null
-            ? null
-            : new Progress<double>(p => progress.Report((p * coreWeight, isEn ? $"Downloading {coreNameEn}..." : $"正在下载 {coreNameZh}...")))).ConfigureAwait(false);
-
-        if (needsGeo)
-        {
-            progress?.Report((coreWeight, isEn ? geoStartEn : geoStartZh));
-            var geoProgress = progress == null
-                ? null
-                : new Progress<double>(p => progress.Report((coreWeight + p * (1.0 - coreWeight), isEn ? geoProgEn : geoProgZh)));
-            try { await UpdateGeoDataSafelyAsync(geoProgress, ct, targetCoreType: targetCoreType).ConfigureAwait(false); }
+    public async Task<(string Version, bool Restarted)> InstallFletchCoreAsync(
+        Action<double, string>? onProgress = null, CancellationToken ct = default) {
+        bool wasRunning = ActiveOrIntended, needsGeo = !Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath);
+        var w = needsGeo ? 0.65 : 1.0;
+        var rep = onProgress == null ? null : SynchronizationContext.Current is { } sc
+            ? (Action<double, string>)((p, s) => sc.Post(_ => onProgress(p, s), null)) : onProgress;
+        CallbackProgress<double>? Prog(Func<double, double> map, string en, string zh) =>
+            rep == null ? null : new(p => rep(map(p), Msg(en, zh)));
+        rep?.Invoke(0, Msg("Downloading Fletch Core and verifying SHA-256...", "正在下载 Fletch 内核并校验 SHA-256..."));
+        var ver = await CA(UpdateFletchCoreSafelyAsync(Prog(p => p * w, "Downloading Fletch Core...", "正在下载 Fletch 内核..."), ct));
+        if (needsGeo) {
+            rep?.Invoke(w, Msg("Downloading Fletch fast rule index (fletch.fgd)...", "正在下载 Fletch 快速规则索引 (fletch.fgd)..."));
+            var gp = Prog(p => w + p * (1.0 - w), "Downloading Fletch rule index...", "正在下载 Fletch 规则索引...");
+            try { await CA(UpdateGeoDataSafelyAsync(gp, ct)); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) when (geoOptional) { Core.AppendGuiLog($"[gui] Optional {coreNameEn} rule index fetch skipped during core install: {ex.Message}"); }
+            catch (Exception ex) { Log($"[gui] Optional Fletch rule index fetch skipped: {ex.Message}"); }
         }
-
-        if (Core.ActiveCoreType != targetCoreType)
-        {
-            var shortName = targetCoreType == AppConstants.CoreTypeFletch ? "Fletch" : "Mihomo";
-            progress?.Report((1.0, isEn ? $"Switching active core to {shortName}..." : $"正在切换运行内核至 {shortName}..."));
-            await SwitchCoreTypeAsync(targetCoreType, ct).ConfigureAwait(false);
-        }
-        else
-        {
-            progress?.Report((1.0, isEn ? $"{coreNameEn} ready." : $"{coreNameZh}已就绪。"));
-            RaiseStateChanged();
-        }
-        return ver;
+        rep?.Invoke(1.0, Msg("Fletch Core ready.", "Fletch 内核已就绪。"));
+        RaiseStateChanged(); return (ver, wasRunning && Core.IsRunning);
     }
-
-    public Task<string> InstallAndSwitchToFletchAsync(IProgress<(double Progress, string Stage)>? progress = null, CancellationToken ct = default) =>
-        InstallCoreAndSwitchAsync(
-            AppConstants.CoreTypeFletch,
-            needsGeo: !FileUtils.IsValidFletchGeoFile(Core.FletchGeoDataPath) && !Core.HasValidDatGeoFiles(),
-            geoOptional: true,
-            downloadCoreAsync: p => UpdateFletchCoreSafelyAsync(p, ct),
-            "Fletch Core", "Fletch 内核",
-            "Downloading Fletch fast rule index (fletch.fgd)...", "正在下载 Fletch 快速规则索引 (fletch.fgd)...",
-            "Downloading Fletch rule index...", "正在下载 Fletch 规则索引...",
-            progress, ct);
-
-    public Task<string> UpdateCoreSafelyAsync(string source, IProgress<double>? progress = null, CancellationToken ct = default, bool allowWhenFletchActive = false)
-    {
-        if (!allowWhenFletchActive && Core.ActiveCoreType == AppConstants.CoreTypeFletch)
-        {
-            var isEn = string.Equals(Store.CurrentLanguage, "en", StringComparison.OrdinalIgnoreCase);
-            throw new InvalidOperationException(isEn
-                ? "Fletch core is currently active and does not use Mihomo GitHub releases. Switch to Mihomo core first to download or update Mihomo."
-                : "当前运行的是 Fletch 专属内核，不会从 Mihomo 发布源覆盖更新。如需下载或更新 Mihomo，请先切换至 Mihomo 内核。");
+    public Task<bool> SetTunModeAsync(bool enable, CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
+        var prevS = Cfg; bool prevTun = prevS.EnableTun, wasRun = ActiveOrIntended, wasSys = HasSysProxy;
+        if (enable && wasRun) await CA(Core.EnsureElevatedTunHelperAsync(prevS.Language, opCt));
+        opCt.ThrowIfCancellationRequested(); var s = SetCfg(x => x.EnableTun = enable);
+        return await CA(RunWithRevertAsync(() => SetCfg(x => x.EnableTun = prevTun), wasRun, wasSys, async () => {
+            if (wasRun) {
+                await CA(Operations.CancelLaneAsync(ProbeAndTestLane)); await CA(StopCoreUnlockedAsync(false));
+                opCt.ThrowIfCancellationRequested();
+                await CA(StartCoreUnlockedAsync(opCt, prevTun && !enable ? s.AutoSetSystemProxy : wasSys));
+            } else RaiseStateChanged();
+            if (!IsCustomDataDirectory) _ = AutoLaunchService.ApplyAsync(s.AutoLaunch, s.SilentStart, false, false); return true;
+        }));
+    }, ct);
+    public async Task<bool> RelaunchElevatedAndShutdownAsync(bool forTun, bool startCoreOnBoot = false) {
+        var (prevTun, prevLast) = (Store.CurrentEnableTun, Store.LastRunning); if (forTun) SetCfg(s => s.EnableTun = true);
+        if (startCoreOnBoot || Core.IsRunning) Store.LastRunning = true; if (AdminService.IsAdministrator()) return true;
+        if (!AdminService.LaunchElevatedHandoff(false, _customDataDir)) {
+            if (forTun) SetCfg(s => s.EnableTun = prevTun); Store.LastRunning = prevLast; return false;
         }
-        return RunWithCoreCommitGuardAsync(
-            AppConstants.CoreTypeMihomo, "Mihomo",
-            (proxyPort, beforeCommit) => Updates.DownloadMihomoCoreAsync(source, proxyPort, progress, ct, beforeCommitAsync: beforeCommit), ct: ct);
+        await CA(ShutdownAsync()); return true;
     }
-
-    public Task<string> InstallAndSwitchToMihomoAsync(string source, IProgress<(double Progress, string Stage)>? progress = null, CancellationToken ct = default) =>
-        InstallCoreAndSwitchAsync(
-            AppConstants.CoreTypeMihomo,
-            needsGeo: !Core.HasMihomoRequiredGeoData(),
-            geoOptional: false,
-            downloadCoreAsync: p => UpdateCoreSafelyAsync(source, p, ct, allowWhenFletchActive: true),
-            "Mihomo core", "Mihomo 内核",
-            "Downloading GeoData required by Mihomo...", "正在下载 Mihomo 所需的 GeoData 规则库...",
-            "Downloading GeoData for Mihomo...", "正在下载 Mihomo 规则库...",
-            progress, ct);
-
-    public Task<bool> SetTunModeAsync(bool enable, CancellationToken ct = default) =>
-        Operations.RunLatestAsync(CoreLifecycleLane, async opCt =>
-        {
-            var prevSettings = Store.GetSettings();
-            var prevTun = prevSettings.EnableTun;
-            var wasRunning = Core.IsRunning || _coreIntendedRunning;
-            var wasSysProxy = _systemProxyOn || _intendedSystemProxyOn;
-
-            if (enable && wasRunning)
-                await Core.EnsureElevatedTunHelperAsync(prevSettings.Language, opCt).ConfigureAwait(false);
-
-            opCt.ThrowIfCancellationRequested();
-            Store.UpdateSettings(s => s.EnableTun = enable);
-            var settings = Store.GetSettings();
-
-            try
-            {
-                if (wasRunning)
-                {
-                    await Operations.CancelLaneAsync(ProbeAndTestLane).ConfigureAwait(false);
-                    var restoreSysProxy = prevTun && !enable ? settings.AutoSetSystemProxy : wasSysProxy;
-                    await StopCoreUnlockedAsync(rememberStopped: false).ConfigureAwait(false);
-                    opCt.ThrowIfCancellationRequested();
-                    await StartCoreUnlockedAsync(opCt, preserveSystemProxy: restoreSysProxy).ConfigureAwait(false);
-                }
-                else
-                {
-                    RaiseStateChanged();
-                }
-
-                if (!IsCustomDataDirectory)
-                    _ = AutoLaunchService.ApplyAsync(settings.AutoLaunch, settings.SilentStart, elevatedForTun: false, interactive: false);
-                return true;
-            }
-            catch (OperationCanceledException) { throw; }
-            catch
-            {
-                await RevertAndRecoverCoreAsync(() => Store.UpdateSettings(s => s.EnableTun = prevTun), wasRunning, wasSysProxy).ConfigureAwait(false);
-                throw;
-            }
-        }, ct);
-
-    public async Task<bool> RelaunchElevatedAndShutdownAsync(bool forTun, bool startCoreOnBoot = false)
-    {
-        var prevTun = Store.GetSettings().EnableTun;
-        var prevLastRunning = Store.LastRunning;
-
-        if (forTun) Store.UpdateSettings(s => s.EnableTun = true);
-        if (startCoreOnBoot || Core.IsRunning) Store.LastRunning = true;
-
-        if (!AdminService.IsAdministrator())
-        {
-            if (!AdminService.LaunchElevatedHandoff(hidden: false, _customDataDir))
-            {
-                if (forTun) Store.UpdateSettings(s => s.EnableTun = prevTun);
-                Store.LastRunning = prevLastRunning;
-                return false;
-            }
-            await ShutdownAsync().ConfigureAwait(false);
-        }
-        return true;
-    }
-
-    public async Task SetClashModeAsync(string nextMode, CancellationToken ct = default)
-    {
-        var initialPrev = Store.GetSettings().ClashMode;
-        var needsLifecycleLane = string.Equals(initialPrev, "block", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(nextMode, "block", StringComparison.OrdinalIgnoreCase);
-
-        if (!needsLifecycleLane)
-        {
-            var escalate = await Operations.RunLatestAsync(RoutingSelectionLane, async opCt =>
-            {
-                var prev = Store.GetSettings().ClashMode;
-                if (string.Equals(prev, nextMode, StringComparison.OrdinalIgnoreCase)) return false;
-                if (string.Equals(prev, "block", StringComparison.OrdinalIgnoreCase)) return true;
-
-                var wasRunning = Core.IsRunning;
-                Store.UpdateSettings(s => s.ClashMode = nextMode);
-                try
-                {
-                    if (wasRunning)
-                    {
-                        if (nextMode == "global")
-                            await Api.SelectProxyAsync(AppConstants.GlobalGroup, AppConstants.ProxyGroup, opCt).ConfigureAwait(false);
-                        await Api.PatchModeAsync(nextMode, opCt).ConfigureAwait(false);
+    public async Task SetClashModeAsync(string nextMode, CancellationToken ct = default) {
+        void SetMode(string m) => SetCfg(s => s.ClashMode = m);
+        if (!Store.CurrentClashMode.Equals("block", IC) && !nextMode.Equals("block", IC)) {
+            var escalate = await CA(Operations.RunLatestAsync(RoutingSelectionLane, async opCt => {
+                var prev = Store.CurrentClashMode; if (prev.Equals(nextMode, IC)) return false;
+                if (prev.Equals("block", IC)) return true; var wasRun = Core.IsRunning; SetMode(nextMode);
+                try {
+                    if (wasRun) {
+                        if (nextMode == "global") await CA(SelectProxySafeAsync(GGlobal, GProxy, opCt));
+                        await CA(Api.PatchModeAsync(nextMode, opCt));
                     }
-                    RaiseStateChanged();
-                    return false;
-                }
-                catch (OperationCanceledException) { throw; }
-                catch { Store.UpdateSettings(s => s.ClashMode = prev); RaiseStateChanged(); throw; }
-            }, ct).ConfigureAwait(false);
-
-            if (!escalate) return;
+                    RaiseStateChanged(); return false;
+                } catch (OperationCanceledException) { throw; } catch { SetMode(prev); RaiseStateChanged(); throw; }
+            }, ct)); if (!escalate) return;
         }
-
-        await Operations.RunLatestAsync(CoreLifecycleLane, async opCt =>
-        {
-            await Operations.CancelLaneAsync(RoutingSelectionLane).ConfigureAwait(false);
-            var prev = Store.GetSettings().ClashMode;
-            if (string.Equals(prev, nextMode, StringComparison.OrdinalIgnoreCase)) return;
-
-            var wasRunning = Core.IsRunning || _coreIntendedRunning;
-            var wasSysProxy = _systemProxyOn || _intendedSystemProxyOn;
-            Store.UpdateSettings(s => s.ClashMode = nextMode);
-
-            try
-            {
-                if (wasRunning)
-                    await ReloadOrRestartCoreUnlockedAsync(opCt, preserveSystemProxy: null, closeExistingConnections: string.Equals(nextMode, "block", StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
-                else
-                    RaiseStateChanged();
-            }
-            catch (OperationCanceledException) { throw; }
-            catch
-            {
-                await RevertAndRecoverCoreAsync(() => Store.UpdateSettings(s => s.ClashMode = prev), wasRunning, wasSysProxy).ConfigureAwait(false);
-                throw;
-            }
-        }, ct).ConfigureAwait(false);
+        await CA(RunLifecycleAsync(async opCt => {
+            await CA(Operations.CancelLaneAsync(RoutingSelectionLane));
+            var prev = Store.CurrentClashMode; if (prev.Equals(nextMode, IC)) return;
+            var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy); SetMode(nextMode);
+            await CA(RunWithRevertAsync(() => SetMode(prev), wasRun, wasSys, async () => {
+                if (wasRun) await CA(ReloadOrRestartUnlockedAsync(opCt, null, nextMode.Equals("block", IC)));
+                else RaiseStateChanged(); return 0;
+            }));
+        }, ct));
     }
 
-    public async Task SelectNodeAsync(string nodeOrGroupName, CancellationToken ct = default)
-    {
-        var needsFallbackRestart = await Operations.RunLatestAsync(RoutingSelectionLane, async opCt =>
-        {
-            opCt.ThrowIfCancellationRequested();
-            Store.SelectedNode = nodeOrGroupName;
-            SignalWake(ref _sweepWakeTcs);
-            var pin = Store.GetNodeOverride();
-            if (pin != null && nodeOrGroupName is AppConstants.AutoGroup or AppConstants.SmartGroup && pin.Group != nodeOrGroupName)
-            {
-                pin.Group = nodeOrGroupName;
-                Store.SetNodeOverride(pin);
-                if (Core.IsRunning)
-                    try { await Api.SelectProxyAsync(pin.Group, pin.Name, opCt).ConfigureAwait(false); } catch (OperationCanceledException) { throw; } catch { }
-            }
-
-            if (Core.IsRunning || _coreIntendedRunning)
-            {
-                if (nodeOrGroupName == AppConstants.FallbackGroup && _fallbackConfigDirty) return true;
-                if (Core.IsRunning)
-                {
-                    await Api.SelectProxyAsync(AppConstants.ProxyGroup, nodeOrGroupName, opCt).ConfigureAwait(false);
-                    var loopCt = _runtimeLoopsCts?.Token ?? CancellationToken.None;
-                    if (nodeOrGroupName == AppConstants.AutoGroup)
-                        _ = Task.Run(() => RunAutoSweepAsync(force: false, loopCt), loopCt);
-                    else if (nodeOrGroupName == AppConstants.SmartGroup)
-                        _ = Task.Run(() => RunSmartSweepAsync(force: false, loopCt), loopCt);
-                }
-            }
-            RaiseStateChanged();
-            return false;
-        }, ct).ConfigureAwait(false);
-
-        if (needsFallbackRestart)
-        {
-            await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
-            RaiseStateChanged();
+    public Task SelectNodeAsync(string nodeOrGroupName, CancellationToken ct = default) => RunRoutingOrRestartAsync(async opCt => {
+        opCt.ThrowIfCancellationRequested(); Store.SelectedNode = nodeOrGroupName; SignalWake(ref _sweepWake);
+        if (Store.GetNodeOverride() is { } pin && nodeOrGroupName is GAuto or GSmart && pin.Group != nodeOrGroupName) {
+            pin.Group = nodeOrGroupName; Store.SetNodeOverride(pin);
+            if (Core.IsRunning) await CA(SelectProxySafeAsync(pin.Group, pin.Name, opCt, true));
         }
-    }
-
-    public async Task<bool> SetActiveProfileFallbackNodesAsync(IReadOnlyList<FallbackNodeEntry>? entries, CancellationToken ct = default)
-    {
-        var activeId = Store.ActiveSubId;
-        if (string.IsNullOrWhiteSpace(activeId)) return false;
-
-        Store.SetSubscriptionFallbackNodes(activeId, entries);
-        if (Core.IsRunning)
-        {
-            if (string.Equals(Store.SelectedNode, AppConstants.FallbackGroup, StringComparison.Ordinal))
-            {
-                await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
-                return true;
-            }
-            _fallbackConfigDirty = true;
+        if (ActiveOrIntended && nodeOrGroupName == GFallback && _fallbackDirty) return true;
+        if (Core.IsRunning) {
+            await CA(SelectProxySafeAsync(GProxy, nodeOrGroupName, opCt)); var lct = LoopCt;
+            if (nodeOrGroupName == GAuto) _ = Task.Run(() => RunAutoSweepAsync(false, lct), lct);
+            else if (nodeOrGroupName == GSmart) _ = Task.Run(() => RunSmartSweepAsync(false, lct), lct);
         }
-        RaiseStateChanged();
-        return false;
+        RaiseStateChanged(); return false;
+    }, ct, true);
+
+    public async Task<bool> SetActiveProfileFallbackNodesAsync(
+        IReadOnlyList<FallbackNodeEntry>? entries, CancellationToken ct = default) {
+        if (Blank(Store.ActiveSubId)) return false; Store.SetSubscriptionFallbackNodes(Store.ActiveSubId, entries);
+        if (Core.IsRunning) {
+            if (Eq(Store.SelectedNode, GFallback)) { await CA(RestartCoreIfRunningAsync(ct)); return true; }
+            _fallbackDirty = true;
+        }
+        RaiseStateChanged(); return false;
     }
-
-    private static bool MatchesFallbackEntry(FallbackNodeEntry e, ProxyNode node, string fp) =>
-        string.Equals(e.Name, node.Name, StringComparison.Ordinal) ||
-        (!string.IsNullOrEmpty(fp) && string.Equals(e.Fingerprint, fp, StringComparison.Ordinal));
-
-    private Task<bool> MutateFallbackNodesAsync(ProxyNode node, Action<List<FallbackNodeEntry>, string> mutate, CancellationToken ct)
-    {
-        var list = BuildNormalizedFallbackEntriesForActiveProfile();
-        mutate(list, Fingerprints.NodeFingerprint(node));
-        return SetActiveProfileFallbackNodesAsync(list, ct);
+    private Task<bool> MutateFallbackAsync(ProxyNode node, Action<List<FallbackNodeEntry>, string> mutate, CancellationToken ct) {
+        List<FallbackNodeEntry> list = [];
+        if (GetEffectiveActiveProfile() is { } prof) {
+            var byName = new Dictionary<string, ProxyNode>(ScOrd); foreach (var n in prof.Nodes) byName.TryAdd(n.Name, n);
+            foreach (var name in Ccb.ResolveCustomFallbackNames(prof)) {
+                var fp = byName.TryGetValue(name, out var m) ? Fingerprints.NodeFingerprint(m) : null;
+                list.Add(new() { Name = name, Fingerprint = fp });
+            }
+        }
+        mutate(list, Fingerprints.NodeFingerprint(node)); return SetActiveProfileFallbackNodesAsync(list, ct);
     }
-
-    public Task<bool> SetFallbackPrimaryNodeAsync(ProxyNode node, CancellationToken ct = default) =>
-        MutateFallbackNodesAsync(node, (list, fp) =>
-        {
-            list.RemoveAll(e => MatchesFallbackEntry(e, node, fp));
-            list.Insert(0, new FallbackNodeEntry { Name = node.Name, Fingerprint = fp });
-        }, ct);
-
-    public Task<bool> AddFallbackBackupNodeAsync(ProxyNode node, CancellationToken ct = default) =>
-        MutateFallbackNodesAsync(node, (list, fp) =>
-        {
-            if (!list.Any(e => MatchesFallbackEntry(e, node, fp)))
-                list.Add(new FallbackNodeEntry { Name = node.Name, Fingerprint = fp });
-        }, ct);
-
+    private static bool MatchesFb(FallbackNodeEntry e, ProxyNode n, string fp) =>
+        Eq(e.Name, n.Name) || (fp.Length > 0 && Eq(e.Fingerprint, fp));
+    public Task<bool> SetFallbackPrimaryNodeAsync(ProxyNode node, CancellationToken ct = default) => MutateFallbackAsync(node,
+        (l, fp) => { l.RemoveAll(e => MatchesFb(e, node, fp)); l.Insert(0, new() { Name = node.Name, Fingerprint = fp }); }, ct);
+    public Task<bool> AddFallbackBackupNodeAsync(ProxyNode node, CancellationToken ct = default) => MutateFallbackAsync(node,
+        (l, fp) => { if (!l.Any(e => MatchesFb(e, node, fp))) l.Add(new() { Name = node.Name, Fingerprint = fp }); }, ct);
     public Task<bool> RemoveFallbackNodeAsync(ProxyNode node, CancellationToken ct = default) =>
-        MutateFallbackNodesAsync(node, (list, fp) => list.RemoveAll(e => MatchesFallbackEntry(e, node, fp)), ct);
-
-    private List<FallbackNodeEntry> BuildNormalizedFallbackEntriesForActiveProfile()
-    {
-        var profile = GetEffectiveActiveProfile();
-        if (profile == null) return [];
-        var resolvedNames = CoreConfigBuilder.ResolveCustomFallbackNames(profile, Store.GetSettings().CoreType);
-        if (resolvedNames.Count == 0) return [];
-
-        var nodeByName = new Dictionary<string, ProxyNode>(StringComparer.Ordinal);
-        foreach (var n in profile.Nodes) nodeByName.TryAdd(n.Name, n);
-
-        return resolvedNames.Select(name => new FallbackNodeEntry
-        {
-            Name = name,
-            Fingerprint = nodeByName.TryGetValue(name, out var matched) ? Fingerprints.NodeFingerprint(matched) : null
-        }).ToList();
-    }
-
-    public Task SetNodeOverrideAsync(string nodeName, CancellationToken ct = default) =>
-        Operations.RunLatestAsync(RoutingSelectionLane, async opCt =>
-        {
-            opCt.ThrowIfCancellationRequested();
-            var currentOuter = Store.SelectedNode;
-            var group = currentOuter == AppConstants.AutoGroup ? AppConstants.AutoGroup : AppConstants.SmartGroup;
-            Store.SetNodeOverride(new ManagedNodeOverride { Name = nodeName, Group = group, ProfileId = GetEffectiveActiveProfileId() ?? "" });
-            _overrideFailStreak = 0;
-
-            if (Core.IsRunning)
-            {
-                if (currentOuter is not (AppConstants.AutoGroup or AppConstants.SmartGroup))
-                {
-                    Store.SelectedNode = group;
-                    await Api.SelectProxyAsync(AppConstants.ProxyGroup, group, opCt).ConfigureAwait(false);
-                }
-                await Api.SelectProxyAsync(group, nodeName, opCt).ConfigureAwait(false);
-            }
-            RaiseStateChanged();
-        }, ct);
-
-    public Task ClearNodeOverrideAsync(CancellationToken ct = default) =>
-        Operations.RunLatestAsync(RoutingSelectionLane, async opCt =>
-        {
-            var prev = Store.GetNodeOverride();
-            Store.SetNodeOverride(null);
-            _overrideFailStreak = 0;
-            if (Core.IsRunning && prev != null)
-            {
-                if (prev.Group == AppConstants.AutoGroup) await RunAutoSweepAsync(force: true, opCt).ConfigureAwait(false);
-                else await RunSmartSweepAsync(force: true, opCt).ConfigureAwait(false);
-            }
-            RaiseStateChanged();
-        }, ct);
-
-    public Task<Dictionary<string, int?>> TestAllNodesDelayAsync(Action<string, int?>? onNodeTested = null, CancellationToken ct = default) =>
-        Operations.RunLatestAsync(ProbeAndTestLane, async opCt =>
-        {
-            var results = new Dictionary<string, int?>(StringComparer.Ordinal);
-            if (!Core.IsRunning) return results;
-
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(opCt, _runtimeLoopsCts?.Token ?? CancellationToken.None);
-            var testCt = linked.Token;
-
-            var allNodes = await GetAllDisplayNodesAsync(testCt).ConfigureAwait(false);
-            var activeCore = Core.ActiveCoreType;
-            var nodes = allNodes.Where(n => CoreConfigBuilder.IsNodeSupportedByCore(n, activeCore, out _)).ToList();
-            var testUrl = Store.GetSettings().TestUrl;
-
-            var samples = await RunBoundedAsync(nodes, 8, testCt, async node =>
-            {
-                var (p, s) = await Api.TestNodeDelayDualAsync(node.Name, testUrl, force: true, testCt).ConfigureAwait(false);
-                lock (results) results[node.Name] = p ?? s;
-                onNodeTested?.Invoke(node.Name, p ?? s);
-                return new SmartProbeSample(node.Name, p, s, IsFresh: true);
-            }).ConfigureAwait(false);
-
-            testCt.ThrowIfCancellationRequested();
-            Smart.RecordSweep(samples);
-
-            if (Store.GetNodeOverride() == null)
-            {
-                var bestAuto = samples
-                    .Where(static s => s.PrimaryDelayMs is > 0 && !PolicyGroupNormalizer.IsInfoPseudoNodeName(s.Name))
-                    .OrderBy(static s => s.PrimaryDelayMs!.Value)
-                    .FirstOrDefault();
-                if (!string.IsNullOrEmpty(bestAuto.Name))
-                    try { await Api.SelectProxyAsync(AppConstants.AutoGroup, bestAuto.Name, testCt).ConfigureAwait(false); } catch (OperationCanceledException) { throw; } catch { }
-
-                var routableNodes = FilterRoutableNodes(nodes);
-                var smartNames = NodeRegionDetector.FilterSmartRegionMembers(routableNodes, routableNodes.Select(static n => n.Name).ToList(), Store.GetSettings().SmartRegions);
-                var smartGrp = await Api.GetProxyGroupAsync(AppConstants.SmartGroup, testCt).ConfigureAwait(false);
-                var bestSmart = Smart.ChooseBestNode(smartNames, smartGrp?.Now, samples.Select(static s => s.Name).ToHashSet(StringComparer.Ordinal));
-                if (!string.IsNullOrEmpty(bestSmart))
-                    try { await Api.SelectProxyAsync(AppConstants.SmartGroup, bestSmart, testCt).ConfigureAwait(false); } catch (OperationCanceledException) { throw; } catch { }
-            }
-
-            _initialReachabilityDone = true;
-            RaiseStateChanged();
-            return results;
-        }, ct);
-
-    public async Task<List<ProxyNode>> GetAllDisplayNodesAsync(CancellationToken ct = default)
-    {
-        var fullKey = $"{BaseDisplayNodesKey}|{Core.IsRunning}";
-        var baseNodes = GetOrBuildBaseDisplayNodes();
-        if (baseNodes.Count == 0 && Store.ActiveSubId == null)
-        {
-            _cachedDisplayNodes = [];
-            _cachedDisplayNodesKey = fullKey;
-            return [];
+        MutateFallbackAsync(node, (l, fp) => l.RemoveAll(e => MatchesFb(e, node, fp)), ct);
+    public Task SetNodeOverrideAsync(string nodeName, CancellationToken ct = default) => RunRoutingAsync(async opCt => {
+        opCt.ThrowIfCancellationRequested(); var (outer, grp) = (Store.SelectedNode, Store.SelectedNode == GAuto ? GAuto : GSmart);
+        Store.SetNodeOverride(new() { Name = nodeName, Group = grp, ProfileId = GetEffectiveActiveProfileId() ?? "" });
+        _overrideFailStreak = 0;
+        if (Core.IsRunning) {
+            if (outer is not (GAuto or GSmart)) { Store.SelectedNode = grp; await CA(SelectProxySafeAsync(GProxy, grp, opCt)); }
+            await CA(SelectProxySafeAsync(grp, nodeName, opCt));
         }
-
-        if (Core.IsRunning && Store.GetSubscriptionMetadata(Store.ActiveSubId) is { ProviderCount: > 0 })
-        {
-            var list = new List<ProxyNode>(baseNodes);
-            try
-            {
-                var provNodes = await Api.GetProviderNodesAsync(ct).ConfigureAwait(false);
-                var seen = list.Select(static n => n.Name).ToHashSet(StringComparer.Ordinal);
-                foreach (var pn in provNodes)
-                    if (seen.Add(pn.Name)) list.Add(pn);
-            }
-            catch { }
-            (_cachedDisplayNodes, _cachedDisplayNodesKey) = (list, fullKey);
-            return list;
-        }
-
-        if (_cachedDisplayNodes == null || !string.Equals(_cachedDisplayNodesKey, fullKey, StringComparison.Ordinal))
-            (_cachedDisplayNodes, _cachedDisplayNodesKey) = (baseNodes, fullKey);
-        return _cachedDisplayNodes;
-    }
-
-    // --- Standalone Custom Nodes CRUD ---
-
-    public async Task<CustomNodeRecord> SaveCustomNodeAsync(CustomNodeRecord record, CancellationToken ct = default)
-    {
-        var oldName = !string.IsNullOrWhiteSpace(record.Id) ? Store.GetCustomNode(record.Id)?.Node.Name : null;
-        var saved = Store.SaveCustomNode(record);
-        if (!string.IsNullOrEmpty(oldName) &&
-            !string.Equals(oldName, saved.Node.Name, StringComparison.Ordinal) &&
-            string.Equals(Store.SelectedNode, oldName, StringComparison.Ordinal))
-            Store.SelectedNode = saved.Node.Name;
-
-        await RestartOrNotifyAsync(Core.IsRunning || _coreIntendedRunning, ct).ConfigureAwait(false);
-        return saved;
-    }
-
-    public async Task<List<CustomNodeRecord>> ImportCustomNodesAsync(string rawText, string defaultHostPortProto = "socks5", CancellationToken ct = default)
-    {
-        var parsed = ShareLinkParser.ParseCustomNodeBatchInput(rawText, defaultHostPortProto);
-        if (parsed.Count == 0)
-        {
-            var isEn = string.Equals(Store.CurrentLanguage, "en", StringComparison.OrdinalIgnoreCase);
-            throw new InvalidDataException(isEn ? "No valid share links or proxy endpoints found." : "未能识别有效的节点分享链接或代理地址。");
-        }
-        var saved = Store.SaveCustomNodesBatch(parsed);
-        await RestartOrNotifyAsync(Core.IsRunning || _coreIntendedRunning, ct).ConfigureAwait(false);
-        return saved;
-    }
-
-    public async Task<bool> RemoveCustomNodeAsync(string id, CancellationToken ct = default)
-    {
-        var existing = Store.GetCustomNode(id);
-        if (!Store.RemoveCustomNode(id)) return false;
-
-        if (existing != null)
-        {
-            if (string.Equals(Store.SelectedNode, existing.Node.Name, StringComparison.Ordinal))
-                Store.SelectedNode = AppConstants.AutoGroup;
-            if (string.Equals(Store.GetNodeOverride()?.Name, existing.Node.Name, StringComparison.Ordinal))
-                Store.SetNodeOverride(null);
-        }
-
-        if (Core.IsRunning || _coreIntendedRunning)
-        {
-            if (GetEffectiveActiveProfile() == null) await StopCoreAsync(rememberStopped: true, ct).ConfigureAwait(false);
-            else await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
-        }
-        else
-        {
-            RaiseStateChanged();
-        }
-        return true;
-    }
-
-    // --- Subscriptions Management ---
-
-    public static string GenerateRandomProfileName(IReadOnlyCollection<string>? existingNames = null)
-    {
-        const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        static string RandomLetters(int len) => string.Create(len, alphabet, static (span, alpha) =>
-        {
-            for (var i = 0; i < span.Length; i++) span[i] = alpha[RandomNumberGenerator.GetInt32(alpha.Length)];
-        });
-
-        for (var attempt = 0; attempt < 32; attempt++)
-        {
-            var candidate = RandomLetters(attempt < 24 ? 4 : 6);
-            if (existingNames == null || !existingNames.Contains(candidate, StringComparer.OrdinalIgnoreCase))
-                return candidate;
-        }
-        return RandomLetters(6);
-    }
-
-    private static HydratedSubscription ApplyParsedSubscription(HydratedSubscription target, ParsedSubscriptionResult parsed, string raw, long nowMs)
-    {
-        target.Format = parsed.Format;
-        target.UpdatedAt = nowMs;
-        target.Nodes = parsed.Nodes;
-        target.PolicyGroups = parsed.PolicyGroups;
-        target.ClashRules = parsed.ClashRules;
-        target.ClashRuleProviders = parsed.ClashRuleProviders;
-        target.ClashProxyProviders = parsed.ClashProxyProviders;
-        target.ClashHosts = parsed.ClashHosts;
-        target.ClashDns = parsed.ClashDns;
-        target.Raw = raw;
-        return target;
-    }
-
-    public async Task<HydratedSubscription> AddSubscriptionAsync(string? customName, string inputUrlOrText, CancellationToken ct = default)
-    {
-        var trimmed = (inputUrlOrText ?? "").Trim();
-        if (string.IsNullOrEmpty(trimmed)) throw new ArgumentException("Please provide a subscription URL or share links.");
-
-        var proxyPort = Core.IsRunning ? Store.GetSettings().MixedPort : 0;
-        var existingNames = Store.ListSubscriptions().Select(static s => s.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var resolvedName = string.IsNullOrWhiteSpace(customName) ? GenerateRandomProfileName(existingNames) : customName.Trim();
-
-        ParsedSubscriptionResult parsed;
-        string raw, url = "";
-        SubscriptionUserInfo? userInfo = null;
-
-        var isSingleLineHttpUrl = !trimmed.Contains('\n') && !trimmed.Contains('\r') &&
-            (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
-        if (isSingleLineHttpUrl)
-        {
-            var fetched = await SubscriptionService.FetchSubscriptionAsync(trimmed, proxyPort, ct).ConfigureAwait(false);
-            if (fetched.Parsed.Nodes.Count == 0 && fetched.Parsed.ClashProxyProviders.Count == 0)
-                throw new InvalidDataException("Subscription response did not contain any valid nodes or proxy-providers.");
-            (parsed, raw, url, userInfo) = (fetched.Parsed, fetched.Raw, trimmed, fetched.UserInfo);
-        }
-        else
-        {
-            parsed = await SubscriptionService.ParseContentAsync(trimmed, ct).ConfigureAwait(false);
-            if (parsed.Nodes.Count == 0 && parsed.ClashProxyProviders.Count == 0)
-                throw new InvalidDataException("Could not parse any valid Clash nodes or share links.");
-            raw = trimmed;
-        }
-
-        var sub = ApplyParsedSubscription(
-            new HydratedSubscription { Id = Guid.NewGuid().ToString(), Name = resolvedName, Url = url, UserInfo = userInfo },
-            parsed, raw, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        var saved = Store.SaveSubscription(sub, makeActiveIfNone: true);
         RaiseStateChanged();
-        return saved;
-    }
-
-    public async Task<ProfileUpdateSummary> RefreshSubscriptionAsync(string id, CancellationToken ct = default)
-    {
-        var current = Store.GetSubscription(id, includeRaw: true) ?? throw new KeyNotFoundException("Subscription not found.");
-        if (string.IsNullOrWhiteSpace(current.Url)) throw new InvalidOperationException("Local profiles do not have a remote URL to update.");
-
-        var proxyPort = current.UpdateViaProxy && Core.IsRunning ? Store.GetSettings().MixedPort : 0;
-        Store.UpdateSubscriptionMetadata(id, e => e.AutoUpdateLastAttemptAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-
-        var fetched = await SubscriptionService.FetchSubscriptionAsync(current.Url, proxyPort, ct).ConfigureAwait(false);
-        if (fetched.Parsed.Nodes.Count == 0 && fetched.Parsed.ClashProxyProviders.Count == 0)
-            throw new InvalidDataException("Subscription update returned 0 nodes and 0 proxy-providers; kept existing configuration.");
-
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var next = ApplyParsedSubscription(new HydratedSubscription
-        {
-            Id = current.Id,
-            Name = current.Name,
-            Url = current.Url,
-            AutoUpdateMinutes = current.AutoUpdateMinutes,
-            UpdateViaProxy = current.UpdateViaProxy,
-            AutoUpdateLastAttemptAt = nowMs,
-            UserInfo = fetched.UserInfo ?? current.UserInfo
-        }, fetched.Parsed, fetched.Raw, nowMs);
-
-        var summary = Fingerprints.ComputeUpdateSummary(current, next);
-        History.Save(current);
-        var wasRunning = Store.ActiveSubId == id && (Core.IsRunning || _coreIntendedRunning);
-        Store.SaveSubscription(next, makeActiveIfNone: false);
-
-        if (wasRunning)
-        {
-            try { await RestartCoreIfRunningAsync(ct).ConfigureAwait(false); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested || _shuttingDown) { throw; }
-            catch
-            {
-                Store.SaveSubscription(current, makeActiveIfNone: false);
-                if (_coreIntendedRunning && !Core.IsRunning && !_shuttingDown)
-                    try { await StartCoreAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
-                RaiseStateChanged();
-                throw;
+    }, ct);
+    public Task ClearNodeOverrideAsync(CancellationToken ct = default) => RunRoutingAsync(async opCt => {
+        var prev = Store.GetNodeOverride(); Store.SetNodeOverride(null); _overrideFailStreak = 0;
+        if (Core.IsRunning && prev != null)
+            await CA(prev.Group == GAuto ? RunAutoSweepAsync(true, opCt) : RunSmartSweepAsync(true, opCt));
+        RaiseStateChanged();
+    }, ct);
+    public Task<Dictionary<string, int?>> TestAllNodesDelayAsync(
+        Action<string, int?>? onNodeTested = null, CancellationToken ct = default) =>
+        Operations.RunLatestAsync(ProbeAndTestLane, async opCt => {
+            var res = new Dictionary<string, int?>(ScOrd); if (!Core.IsRunning) return res;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(opCt, LoopCt); var tct = linked.Token;
+            var nodes = (await CA(GetAllDisplayNodesAsync(tct))).Where(IsCompat).ToList(); var s = Cfg;
+            var samples = await CA(ProbeDualBatchAsync(nodes.Select(static n => n.Name), s.TestUrl, 8,
+                (name, d) => { lock (res) res[name] = d; onNodeTested?.Invoke(name, d); }, tct));
+            tct.ThrowIfCancellationRequested(); Smart.RecordSweep(samples);
+            if (Store.GetNodeOverride() == null) {
+                var chainedSet = nodes.Where(Ccb.HasDialerProxy).Select(static n => n.Name).ToHashSet(ScOrd);
+                var bestAuto = samples.Where(x => x.PrimaryDelayMs is > 0 && !Pgn.IsInfoPseudoNodeName(x.Name)
+                    && !chainedSet.Contains(x.Name)).OrderBy(static x => x.PrimaryDelayMs!.Value).FirstOrDefault();
+                if (!string.IsNullOrEmpty(bestAuto.Name)) await CA(SelectProxySafeAsync(GAuto, bestAuto.Name, tct, true));
+                var rout = SelectRoutable(nodes);
+                var names = NodeRegionDetector.FilterSmartRegionMembers(rout, [.. rout.Select(static n => n.Name)], s.SmartRegions);
+                var smartNow = (await CA(Api.GetProxyGroupAsync(GSmart, tct)))?.Now;
+                var tested = samples.Select(static x => x.Name).ToHashSet(ScOrd);
+                if (Smart.ChooseBestNode(names, smartNow, tested) is { Length: > 0 } bs)
+                    await CA(SelectProxySafeAsync(GSmart, bs, tct, true));
             }
-            finally { TrimCachesIfDeepSleeping(requestProcessCompaction: true); }
-        }
-        else
-        {
-            TrimCachesIfDeepSleeping(requestProcessCompaction: true);
-            RaiseStateChanged();
-        }
-        return summary;
-    }
-
-    public async Task<HydratedSubscription> SaveRawSubscriptionContentAsync(string id, string rawContent, CancellationToken ct = default)
-    {
-        var current = Store.GetSubscription(id, includeRaw: true) ?? throw new KeyNotFoundException("Subscription not found.");
-        var parsed = await SubscriptionService.ParseContentAsync(rawContent, ct).ConfigureAwait(false);
-        if (parsed.Nodes.Count == 0 && parsed.ClashProxyProviders.Count == 0)
-            throw new InvalidDataException("Edited content contains no supported nodes or proxy-providers.");
-
-        History.Save(current);
-        ApplyParsedSubscription(current, parsed, rawContent, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        var saved = Store.SaveSubscription(current, makeActiveIfNone: false);
-        await RestartOrNotifyAsync(Store.ActiveSubId == id && Core.IsRunning, ct).ConfigureAwait(false);
-        return saved;
-    }
-
-    public async Task RollbackSubscriptionAsync(string id, CancellationToken ct = default)
-    {
-        var prev = History.Load(id) ?? throw new InvalidOperationException("No previous version is available.");
-        if (Store.GetSubscription(id, includeRaw: true) is { } cur) History.Save(cur);
-        Store.SaveSubscription(prev, makeActiveIfNone: false);
-        await RestartOrNotifyAsync(Store.ActiveSubId == id && Core.IsRunning, ct).ConfigureAwait(false);
-    }
-
-    public Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) =>
-        Operations.RunLatestAsync(CoreLifecycleLane, async opCt =>
-        {
-            if (Store.ActiveSubId == id) return;
-            Store.ActiveSubId = id;
-            Store.SetNodeOverride(null);
-            await Operations.CancelLaneAsync(ProbeAndTestLane).ConfigureAwait(false);
-            await Operations.CancelLaneAsync(RoutingSelectionLane).ConfigureAwait(false);
-            if (Core.IsRunning || _coreIntendedRunning)
-                await ReloadOrRestartCoreUnlockedAsync(opCt, preserveSystemProxy: null, closeExistingConnections: true).ConfigureAwait(false);
-            else
-                RaiseStateChanged();
+            _initReachDone = true; RaiseStateChanged(); return res;
         }, ct);
-
-    // --- Policy Groups & Remote Rule-Sets ---
-
-    private static (List<PolicyGroup> Prepared, List<PolicyGroup> Expanded) BuildPreparedPolicyGroups(HydratedSubscription sub, AppSettings settings)
-    {
-        var proxyNames = sub.Nodes.Where(n => CoreConfigBuilder.IsNodeSupportedByCore(n, settings.CoreType, out _)).Select(static n => n.Name).ToList();
-        var prepared = PolicyGroupNormalizer.PrepareSourcePolicyGroups(sub.PolicyGroups, proxyNames, sub.ClashProxyProviders.Keys.ToList());
-        return (prepared, PolicyGroupNormalizer.ApplySourceGroupSelections(prepared, proxyNames, settings.RuleGroupSelections));
+    public async Task<List<ProxyNode>> GetAllDisplayNodesAsync(CancellationToken ct = default) {
+        var (fullKey, baseNodes) = ($"{BaseNodesKey}|{Core.IsRunning}", GetOrBuildBaseNodes());
+        if (baseNodes.Count == 0 && Store.ActiveSubId == null) { (_cachedNodes, _cachedNodesKey) = ([], fullKey); return []; }
+        if (Core.IsRunning && Store.GetSubscriptionMetadata(Store.ActiveSubId) is { ProviderCount: > 0 }) {
+            var merged = await CA(MergeProviderNodesAsync(baseNodes, false, ct));
+            (_cachedNodes, _cachedNodesKey) = (merged, fullKey); return merged;
+        }
+        if (_cachedNodes == null || _cachedNodesKey != fullKey) (_cachedNodes, _cachedNodesKey) = (baseNodes, fullKey);
+        return _cachedNodes;
+    }
+    private void ClearDeadSelection(string? a, string? b = null) {
+        static bool M(string? v, string? x, string? y) => !string.IsNullOrEmpty(v) && (Eq(v, x) || Eq(v, y));
+        if (M(Store.SelectedNode, a, b)) Store.SelectedNode = GAuto;
+        if (M(Store.GetNodeOverride()?.Name, a, b)) Store.SetNodeOverride(null);
+    }
+    public async Task<CustomNodeRecord> SaveCustomNodeAsync(CustomNodeRecord record, CancellationToken ct = default) {
+        var oldName = HasText(record.Id) ? Store.GetCustomNode(record.Id)?.Node.Name : null;
+        var saved = Store.SaveCustomNode(record); if (!saved.Enabled) ClearDeadSelection(oldName, saved.Node.Name);
+        else if (!string.IsNullOrEmpty(oldName) && !Eq(oldName, saved.Node.Name) && Eq(Store.SelectedNode, oldName))
+            Store.SelectedNode = saved.Node.Name;
+        await CA(CommitMutationAsync(true, ct, true)); return saved;
+    }
+    public async Task<List<CustomNodeRecord>> ImportCustomNodesAsync(
+        string rawText, string defaultHostPortProto = "socks5", string? dialerProxy = null, CancellationToken ct = default) {
+        var parsed = ShareLinkParser.ParseCustomNodeBatchInput(rawText, defaultHostPortProto);
+        if (parsed.Count == 0) throw new InvalidDataException(
+            Msg("No valid share links or proxy endpoints found.", "未能识别有效的节点分享链接或代理地址。"));
+        if (!Blank(dialerProxy)) {
+            var dp = dialerProxy.Trim();
+            foreach (var n in parsed) if (Blank(n.DialerProxy)) n.DialerProxy = dp;
+        }
+        var saved = Store.SaveCustomNodesBatch(parsed); await CA(CommitMutationAsync(true, ct)); return saved;
+    }
+    public async Task<bool> RemoveCustomNodeAsync(string id, CancellationToken ct = default) {
+        var ex = Store.GetCustomNode(id); if (!Store.RemoveCustomNode(id)) return false;
+        if (ex != null) ClearDeadSelection(ex.Node.Name); await CA(CommitMutationAsync(true, ct, true)); return true;
     }
 
-    public async Task<List<PolicyGroupViewItem>> GetPolicyGroupsViewAsync(CancellationToken ct = default)
-    {
-        var sub = GetEffectiveActiveProfile();
-        var settings = Store.GetSettings();
-        if (sub == null || settings.UseBuiltinRules) return [];
+    public static string GenerateRandomProfileName(IReadOnlyCollection<string>? existingNames = null) {
+        const string alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        static string Gen(int len) => string.Create(len, alpha, static (sp, a) => {
+            for (var i = 0; i < sp.Length; i++) sp[i] = a[RandomNumberGenerator.GetInt32(a.Length)];
+        });
+        for (var i = 0; i < 32; i++)
+            if (Gen(i < 24 ? 4 : 6) is var c && (existingNames == null || !existingNames.Contains(c, ScIc))) return c;
+        return Gen(6);
+    }
+    private HydratedSubscription GetSubOrThrow(string id) =>
+        Store.GetSubscription(id, true) ?? throw new KeyNotFoundException("Subscription not found.");
+    private static HydratedSubscription ApplyParsed(HydratedSubscription t, ParsedSubscriptionResult p, string raw, long now) {
+        (t.Format, t.UpdatedAt, t.Nodes, t.PolicyGroups) = (p.Format, now, p.Nodes, p.PolicyGroups);
+        (t.ClashRules, t.ClashRuleProviders, t.ClashProxyProviders) = (p.ClashRules, p.ClashRuleProviders, p.ClashProxyProviders);
+        (t.ClashHosts, t.ClashDns, t.Raw) = (p.ClashHosts, p.ClashDns, raw); return t;
+    }
+    private static void RequireNodesOrProviders(ParsedSubscriptionResult p, string msg) {
+        if (p.Nodes.Count == 0 && p.ClashProxyProviders.Count == 0) throw new InvalidDataException(msg);
+    }
 
-        var (prepared, expanded) = BuildPreparedPolicyGroups(sub, settings);
-        var effectiveOverrides = CoreConfigBuilder.BuildEffectiveOverrides(prepared, settings.RuleOverrides);
-
-        var allProxies = Core.IsRunning && expanded.Count > 0
-            ? await Api.GetAllProxyStatesAsync(ct).ConfigureAwait(false) : null;
-
-        var items = new List<PolicyGroupViewItem>(expanded.Count);
-        foreach (var g in expanded)
-        {
-            var ov = effectiveOverrides.GetValueOrDefault(g.Name, "source");
-            var sourceDefault = !string.IsNullOrEmpty(g.Default) ? g.Default : g.Members.FirstOrDefault() ?? AppConstants.AutoGroup;
-            var currentOut = ResolveOverrideOutbound(ov, sourceDefault)!;
-            if (Core.IsRunning && ov == "source")
-            {
-                ClashProxyState? live = null;
-                if (allProxies != null) allProxies.TryGetValue(g.Name, out live);
-                else live = await Api.GetProxyGroupAsync(g.Name, ct).ConfigureAwait(false);
-                if (!string.IsNullOrEmpty(live?.Now)) currentOut = live.Now;
+    public async Task<HydratedSubscription> AddSubscriptionAsync(
+        string? customName, string inputUrlOrText, CancellationToken ct = default) {
+        var trimmed = (inputUrlOrText ?? "").Trim();
+        if (trimmed.Length == 0) throw new ArgumentException("Please provide a subscription URL or share links.");
+        var names = Store.ListSubscriptions().Select(static s => s.Name).ToHashSet(ScIc);
+        var name = Blank(customName) ? GenerateRandomProfileName(names) : customName.Trim();
+        ParsedSubscriptionResult parsed; string raw, url = ""; SubscriptionUserInfo? userInfo = null;
+        if (!trimmed.Contains('\n') && !trimmed.Contains('\r')
+            && (trimmed.StartsWith("http://", IC) || trimmed.StartsWith("https://", IC))) {
+            var f = await CA(SubscriptionService.FetchSubscriptionAsync(trimmed, RunningProxyPort, ct));
+            RequireNodesOrProviders(f.Parsed, "Subscription response did not contain any valid nodes or proxy-providers.");
+            (parsed, raw, url, userInfo) = (f.Parsed, f.Raw, trimmed, f.UserInfo);
+        } else {
+            parsed = await CA(SubscriptionService.ParseContentAsync(trimmed, ct));
+            RequireNodesOrProviders(parsed, "Could not parse any valid Clash nodes or share links."); raw = trimmed;
+        }
+        var sub = new HydratedSubscription { Id = Guid.NewGuid().ToString(), Name = name, Url = url, UserInfo = userInfo };
+        var saved = Store.SaveSubscription(ApplyParsed(sub, parsed, raw, NowMs()), true); RaiseStateChanged(); return saved;
+    }
+    public async Task<ProfileUpdateSummary> RefreshSubscriptionAsync(string id, CancellationToken ct = default) {
+        var cur = GetSubOrThrow(id);
+        if (Blank(cur.Url)) throw new InvalidOperationException("Local profiles do not have a remote URL to update.");
+        var port = RunningProxyPort; Store.UpdateSubscriptionMetadata(id, e => e.AutoUpdateLastAttemptAt = NowMs());
+        var fetched = await CA(SubscriptionService.FetchSubscriptionAsync(
+            cur.Url, cur.UpdateViaProxy ? port : 0, ct, cur.UpdateViaProxy ? 0 : port));
+        RequireNodesOrProviders(fetched.Parsed,
+            "Subscription update returned 0 nodes and 0 proxy-providers; kept existing configuration.");
+        var now = NowMs();
+        var next = ApplyParsed(new() {
+            Id = cur.Id, Name = cur.Name, Url = cur.Url, AutoUpdateMinutes = cur.AutoUpdateMinutes,
+            UpdateViaProxy = cur.UpdateViaProxy, AutoUpdateLastAttemptAt = now, UserInfo = fetched.UserInfo ?? cur.UserInfo
+        }, fetched.Parsed, fetched.Raw, now); var summary = Fingerprints.ComputeUpdateSummary(cur, next); History.Save(cur);
+        var wasRun = Store.ActiveSubId == id && ActiveOrIntended; Store.SaveSubscription(next, false);
+        try {
+            if (!wasRun) { RaiseStateChanged(); return summary; }
+            try { await CA(RestartCoreIfRunningAsync(ct)); } catch (OperationSupersededException) { return summary; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || _shuttingDown) { throw; } catch {
+                Store.SaveSubscription(cur, false);
+                if (_coreIntended && !Core.IsRunning && !_shuttingDown) await CA(TryAsync(() => StartCoreAsync(default)));
+                RaiseStateChanged(); throw;
             }
-            items.Add(new PolicyGroupViewItem
-            {
-                Name = g.Name,
-                Type = g.Type,
-                OverrideMode = ov,
-                Selectable = g.Type == "select",
-                CurrentOutbound = currentOut,
-                Choices = g.Members
-            });
+        } finally { TrimIfDeepSleep(true); } return summary;
+    }
+    public async Task<HydratedSubscription> SaveRawSubscriptionContentAsync(
+        string id, string rawContent, CancellationToken ct = default) {
+        var norm = SubscriptionService.NormalizeEditorLineEndings(rawContent);
+        var saved = await CA(Task.Run(() => {
+            var cur = GetSubOrThrow(id); var parsed = SubscriptionService.ParseContent(norm);
+            RequireNodesOrProviders(parsed, "Edited content contains no supported nodes or proxy-providers.");
+            History.Save(cur); return Store.SaveSubscription(ApplyParsed(cur, parsed, norm, NowMs()), false);
+        }, ct)); await CA(CommitMutationAsync(Store.ActiveSubId == id, ct)); return saved;
+    }
+    public async Task RollbackSubscriptionAsync(string id, CancellationToken ct = default) {
+        var prev = History.Load(id) ?? throw new InvalidOperationException("No previous version is available.");
+        if (Store.GetSubscription(id, true) is { } cur) History.Save(cur);
+        Store.SaveSubscription(prev, false); await CA(CommitMutationAsync(Store.ActiveSubId == id, ct));
+    }
+    public Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
+        if (Store.ActiveSubId == id) return; Store.ActiveSubId = id; Store.SetNodeOverride(null); await CA(CancelAuxLanesAsync());
+        if (ActiveOrIntended) await CA(ReloadOrRestartUnlockedAsync(opCt, null, true)); else RaiseStateChanged();
+    }, ct);
+    private static (List<PolicyGroup> Prep, List<PolicyGroup> Exp) BuildPreparedGroups(HydratedSubscription sub, AppSettings s) {
+        var names = sub.Nodes.Where(IsCompat).Select(static n => n.Name).ToList();
+        var prep = Pgn.PrepareSourcePolicyGroups(sub.PolicyGroups, names, [.. sub.ClashProxyProviders.Keys]);
+        return (prep, Pgn.ApplySourceGroupSelections(prep, names, s.RuleGroupSelections));
+    }
+    public List<PolicyGroupViewItem> GetCachedPolicyGroupsView() =>
+        GetEffectiveActiveProfile() is { } sub && Cfg is { UseBuiltinRules: false } s
+            ? BuildPolicyGroupsViewCore(s, BuildPreparedGroups(sub, s), Core.IsRunning ? _lastProxyStates : null) : [];
+    public async Task<List<PolicyGroupViewItem>> GetPolicyGroupsViewAsync(CancellationToken ct = default) {
+        if (GetEffectiveActiveProfile() is not { } sub || Cfg is not { UseBuiltinRules: false } s) return [];
+        var grp = BuildPreparedGroups(sub, s); IReadOnlyDictionary<string, ClashProxyState>? all = null;
+        if (Core.IsRunning && grp.Exp.Count > 0) {
+            if (await CA(Api.GetAllProxyStatesAsync(ct)) is { } fetched) all = _lastProxyStates = fetched;
+            else {
+                var eff = Ccb.BuildEffectiveOverrides(grp.Prep, s.RuleOverrides);
+                var map = new Dictionary<string, ClashProxyState>(grp.Exp.Count, ScOrd);
+                foreach (var g in grp.Exp)
+                    if (eff.GetValueOrDefault(g.Name, "source") == "source"
+                        && await CA(Api.GetProxyGroupAsync(g.Name, ct)) is { } live) map[g.Name] = live;
+                all = map;
+            }
+        }
+        return BuildPolicyGroupsViewCore(s, grp, all);
+    }
+    private List<PolicyGroupViewItem> BuildPolicyGroupsViewCore(
+        AppSettings s, (List<PolicyGroup> Prep, List<PolicyGroup> Exp) grp, IReadOnlyDictionary<string, ClashProxyState>? all) {
+        var eff = Ccb.BuildEffectiveOverrides(grp.Prep, s.RuleOverrides); var items = new List<PolicyGroupViewItem>(grp.Exp.Count);
+        foreach (var g in grp.Exp) {
+            var ov = eff.GetValueOrDefault(g.Name, "source");
+            var defOut = g.Type == "relay" && g.Members.Count > 0 ? string.Join(" → ", g.Members)
+                : !string.IsNullOrEmpty(g.Default) ? g.Default : g.Members.FirstOrDefault() ?? GAuto;
+            var curOut = ResolveOvOut(ov, defOut)!;
+            if (Core.IsRunning && ov == "source" && g.Type != "relay" && all != null && all.TryGetValue(g.Name, out var live)
+                && !string.IsNullOrEmpty(live.Now)) curOut = live.Now;
+            items.Add(new() { Name = g.Name, Type = g.Type, OverrideMode = ov,
+                Selectable = g.Type == "select", CurrentOutbound = curOut, Choices = g.Members });
         }
         return items;
     }
-
-    private async Task ApplyInitialPolicyGroupSelectionsAsync(HydratedSubscription profile, AppSettings settings, BuiltCoreConfig built, CancellationToken ct)
-    {
-        var liveSelectGroups = new HashSet<string>(StringComparer.Ordinal);
-        if (!settings.UseBuiltinRules && profile.PolicyGroups.Count > 0)
-        {
-            var pendingSelections = new List<(string Group, string Target)>();
-            foreach (var g in built.ExpandedGroups)
-            {
+    private async Task ApplyInitialPolicyGroupSelectionsAsync(
+        HydratedSubscription prof, AppSettings s, BuiltCoreConfig built, CancellationToken ct) {
+        var liveSelect = new HashSet<string>(ScOrd);
+        if (!s.UseBuiltinRules && prof.PolicyGroups.Count > 0) {
+            List<(string Group, string Target)> pending = [];
+            foreach (var g in built.ExpandedGroups) {
                 if (g.Type != "select") continue;
-                var ov = built.EffectiveOverrides.GetValueOrDefault(g.Name, "source");
-                if (ov == "source") liveSelectGroups.Add(g.Name);
-
-                var mapped = ResolveOverrideOutbound(ov, !string.IsNullOrEmpty(g.Default) ? g.Default : g.Members.FirstOrDefault());
-                if (!string.IsNullOrEmpty(mapped) && !string.Equals(mapped, g.Members.FirstOrDefault(), StringComparison.Ordinal))
-                    pendingSelections.Add((g.Name, mapped));
+                var ov = built.EffectiveOverrides.GetValueOrDefault(g.Name, "source"); if (ov == "source") liveSelect.Add(g.Name);
+                var first = g.Members.FirstOrDefault();
+                var mapped = ResolveOvOut(ov, !string.IsNullOrEmpty(g.Default) ? g.Default : first);
+                if (!string.IsNullOrEmpty(mapped) && !Eq(mapped, first)) pending.Add((g.Name, mapped));
             }
-
-            if (pendingSelections.Count > 0)
-            {
-                await RunBoundedAsync(pendingSelections, 8, ct, async item =>
-                {
-                    try { await Api.SelectProxyAsync(item.Group, item.Target, ct).ConfigureAwait(false); }
-                    catch (OperationCanceledException) { throw; }
-                    catch { }
-                    return 0;
-                }).ConfigureAwait(false);
-            }
+            if (pending.Count > 0) await CA(RunBoundedAsync(pending, 8, ct,
+                async it => { await CA(SelectProxySafeAsync(it.Group, it.Target, ct, true)); return 0; }));
         }
-        lock (_liveGroupsGate) _liveRoutedSelectGroups = liveSelectGroups;
+        lock (_liveGroupsGate) _liveRoutedSelectGroups = liveSelect;
     }
 
-    private bool IsLiveRoutedSelectGroup(string groupName) { lock (_liveGroupsGate) return _liveRoutedSelectGroups.Contains(groupName); }
-
-    public async Task SetPolicyGroupOverrideAsync(string groupName, string mode, CancellationToken ct = default)
-    {
-        var needsRestart = await Operations.RunLatestAsync(RoutingSelectionLane, async opCt =>
-        {
-            var settings = Store.UpdateSettings(s => s.RuleOverrides[groupName] = mode);
-            if (!Core.IsRunning && !_coreIntendedRunning) { RaiseStateChanged(); return false; }
-
-            if (Core.IsRunning && IsLiveRoutedSelectGroup(groupName))
-            {
-                try
-                {
-                    var target = ResolveOverrideOutbound(mode, null) ?? ResolveSavedOutboundForPolicyGroup(groupName, settings);
-                    await Api.SelectProxyAsync(groupName, target, opCt).ConfigureAwait(false);
-                    RaiseStateChanged();
-                    return false;
-                }
-                catch (OperationCanceledException) { throw; }
-                catch { }
+    public Task SetPolicyGroupOverrideAsync(string groupName, string mode, CancellationToken ct = default) =>
+        RunRoutingOrRestartAsync(async opCt => {
+            var s = SetCfg(x => x.RuleOverrides[groupName] = mode);
+            if (!ActiveOrIntended) { RaiseStateChanged(); return false; }
+            bool isLive; lock (_liveGroupsGate) isLive = _liveRoutedSelectGroups.Contains(groupName);
+            if (Core.IsRunning && isLive) {
+                var target = ResolveOvOut(mode, null) ?? ResolveSavedOutboundForPolicyGroup(groupName, s);
+                if (await CA(SelectProxySafeAsync(groupName, target, opCt, true))) { RaiseStateChanged(); return false; }
             }
             return true;
-        }, ct).ConfigureAwait(false);
-
-        if (needsRestart) await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
+        }, ct);
+    private string ResolveSavedOutboundForPolicyGroup(string groupName, AppSettings s) {
+        if (GetEffectiveActiveProfile() is { } sub
+            && BuildPreparedGroups(sub, s).Exp.FirstOrDefault(g => Eq(g.Name, groupName)) is { } m
+            && (m.Default ?? m.Members.FirstOrDefault()) is { Length: > 0 } ch) return MapOut(ch);
+        return s.RuleGroupSelections.TryGetValue(groupName, out var saved) && HasText(saved) ? MapOut(saved) : GAuto;
     }
+    public Task SetPolicyGroupOutboundAsync(string groupName, string outbound, CancellationToken ct = default) =>
+        RunRoutingOrRestartAsync(async opCt => {
+            SetCfg(s => s.RuleGroupSelections[groupName] = outbound);
+            var applied = !Core.IsRunning ? !_coreIntended : await CA(SelectProxySafeAsync(groupName, MapOut(outbound), opCt, true));
+            if (!applied) return true; RaiseStateChanged(); return false;
+        }, ct, true);
 
-    private string ResolveSavedOutboundForPolicyGroup(string groupName, AppSettings settings)
-    {
-        if (GetEffectiveActiveProfile() is { } sub)
-        {
-            var (_, expanded) = BuildPreparedPolicyGroups(sub, settings);
-            var match = expanded.FirstOrDefault(g => string.Equals(g.Name, groupName, StringComparison.Ordinal));
-            var chosen = match?.Default ?? match?.Members.FirstOrDefault();
-            if (!string.IsNullOrEmpty(chosen)) return MapOutboundToken(chosen);
-        }
-        return settings.RuleGroupSelections.TryGetValue(groupName, out var saved) && !string.IsNullOrWhiteSpace(saved)
-            ? MapOutboundToken(saved) : AppConstants.AutoGroup;
-    }
-
-    public async Task SetPolicyGroupOutboundAsync(string groupName, string outbound, CancellationToken ct = default)
-    {
-        var needsRestart = await Operations.RunLatestAsync(RoutingSelectionLane, async opCt =>
-        {
-            Store.UpdateSettings(s => s.RuleGroupSelections[groupName] = outbound);
-            if (Core.IsRunning)
-            {
-                try { await Api.SelectProxyAsync(groupName, MapOutboundToken(outbound), opCt).ConfigureAwait(false); }
-                catch (OperationCanceledException) { throw; }
-                catch { return true; }
-            }
-            else if (_coreIntendedRunning) return true;
-
-            RaiseStateChanged();
-            return false;
-        }, ct).ConfigureAwait(false);
-
-        if (needsRestart)
-        {
-            await RestartCoreIfRunningAsync(ct).ConfigureAwait(false);
-            RaiseStateChanged();
-        }
-    }
-
-    public async Task<HydratedCustomRuleSet> AddRemoteRuleSetAsync(string? name, string url, string target, CancellationToken ct = default)
-    {
-        var proxyPort = Core.IsRunning ? Store.GetSettings().MixedPort : 0;
-        var rules = await SubscriptionService.FetchRemoteRuleSetAsync(url, target, proxyPort, ct).ConfigureAwait(false);
+    public async Task<HydratedCustomRuleSet> AddRemoteRuleSetAsync(
+        string? name, string url, string target, CancellationToken ct = default) {
+        var rules = await CA(SubscriptionService.FetchRemoteRuleSetAsync(url, target, RunningProxyPort, ct));
         var host = Uri.TryCreate(url.Trim(), UriKind.Absolute, out var u) ? u.Host : "Remote Rule";
-        var saved = Store.SaveCustomRuleSet(new HydratedCustomRuleSet
-        {
-            Id = Guid.NewGuid().ToString(),
-            Name = string.IsNullOrWhiteSpace(name) ? host : name.Trim(),
-            Url = url.Trim(),
-            Target = target,
-            Enabled = true,
-            Rules = rules,
-            UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        });
-        await RestartOrNotifyAsync(Core.IsRunning, ct).ConfigureAwait(false);
-        return saved;
+        var saved = Store.SaveCustomRuleSet(new() { Id = Guid.NewGuid().ToString(), Name = Blank(name) ? host : name.Trim(),
+            Url = url.Trim(), Target = target, Enabled = true, Rules = rules, UpdatedAt = NowMs() });
+        await CA(CommitMutationAsync(true, ct)); return saved;
+    }
+    public async Task RefreshRemoteRuleSetAsync(string id, CancellationToken ct = default) {
+        var ex = Store.GetCustomRuleSet(id) ?? throw new KeyNotFoundException("Rule-set not found.");
+        ex.AutoUpdateLastAttemptAt = NowMs();
+        try {
+            ex.Rules = await CA(SubscriptionService.FetchRemoteRuleSetAsync(ex.Url, ex.Target, RunningProxyPort, ct));
+            (ex.Error, ex.UpdatedAt) = (null, NowMs());
+        } catch (Exception err) { ex.Error = err.Message; Store.SaveCustomRuleSet(ex); throw; }
+        Store.SaveCustomRuleSet(ex); try { await CA(CommitMutationAsync(ex.Enabled, ct)); } finally { TrimIfDeepSleep(true); }
+    }
+    public async Task<string> AddQuickLocalRuleAsync(
+        string matchType, string rawValue, string target, CancellationToken ct = default) {
+        var (nm, nt) = ((matchType ?? "").Trim().ToLowerInvariant(), LocalRulesEngine.NormalizeTarget(target));
+        var nv = nm switch {
+            "domain_suffix" => ConnectionAnalytics.IsDomainHost(rawValue, out var d)
+                ? d.ToLowerInvariant() : throw new ArgumentException("Invalid domain name for quick rule."),
+            "ip_cidr" => (rawValue ?? "").Trim() is var tip && tip.Contains('/') ? tip
+                : ConnectionAnalytics.TryNormalizeIp(tip, out var ip) && ip != null
+                    ? $"{ip}/{(ip.AddressFamily == AddressFamily.InterNetworkV6 ? 128 : 32)}"
+                    : throw new ArgumentException("Invalid IP address for quick rule."),
+            "process_name" => Path.GetFileName((rawValue ?? "").Trim()) is { Length: > 0 } proc
+                ? proc : throw new ArgumentException("Invalid process name for quick rule."),
+            _ => throw new ArgumentException($"Unsupported quick rule matchType: {matchType}")
+        };
+        var (all, tid) = (Store.ListLocalRules(), $"quick-{nm}-{nt}");
+        foreach (var o in (ReadOnlySpan<string>)["proxy", "direct", "reject"]) {
+            if (o == nt || all.FirstOrDefault(r => r.Id == $"quick-{nm}-{o}") is not { } sib) continue;
+            if (sib.Values.RemoveAll(v => v.Equals(nv, IC)) <= 0) continue;
+            if (sib.Values.Count == 0) Store.RemoveLocalRule(sib.Id); else Store.SaveLocalRule(sib);
+        }
+        var rec = all.FirstOrDefault(r => r.Id == tid);
+        List<string> vals = rec != null ? [.. rec.Values] : []; vals.RemoveAll(v => v.Equals(nv, IC)); vals.Insert(0, nv);
+        var tLbl = nt switch { "direct" => Msg("Direct", "直连"), "reject" => Msg("Reject", "拒绝"), _ => Msg("Proxy", "代理") };
+        var mLbl = nm switch { "domain_suffix" => Msg("Domain", "域名"), "ip_cidr" => "IP", _ => Msg("Process", "进程") };
+        var friendly = IsEn ? $"Quick Rules · {mLbl} {tLbl}" : $"快捷规则 · {mLbl}{(nm == "ip_cidr" ? " " : "")}{tLbl}";
+        Store.SaveLocalRule(new() { Id = tid, Name = rec != null && HasText(rec.Name) ? rec.Name : friendly,
+            Mode = "structured", MatchType = nm, Target = nt, Values = vals, Rules = [], Enabled = true });
+        await CA(CommitMutationAsync(true, ct)); return $"{LocalRulesEngine.StructuredMatchTypes[nm]}, {nv} → {tLbl}";
     }
 
-    public async Task RefreshRemoteRuleSetAsync(string id, CancellationToken ct = default)
-    {
-        var existing = Store.GetCustomRuleSet(id) ?? throw new KeyNotFoundException("Rule-set not found.");
-        var proxyPort = Core.IsRunning ? Store.GetSettings().MixedPort : 0;
-        existing.AutoUpdateLastAttemptAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        try
-        {
-            existing.Rules = await SubscriptionService.FetchRemoteRuleSetAsync(existing.Url, existing.Target, proxyPort, ct).ConfigureAwait(false);
-            existing.Error = null;
-            existing.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        }
-        catch (Exception ex) { existing.Error = ex.Message; Store.SaveCustomRuleSet(existing); throw; }
-
-        Store.SaveCustomRuleSet(existing);
-        try { await RestartOrNotifyAsync(Core.IsRunning && existing.Enabled, ct).ConfigureAwait(false); }
-        finally { TrimCachesIfDeepSleeping(requestProcessCompaction: true); }
+    private void StartRuntimeLoops() {
+        StopRuntimeLoops(); Api.ResetSessionTraffic(); var tok = (_runtimeLoopsCts = new CancellationTokenSource()).Token;
+        (_dialSeq, _dialSupported) = (0, true);
+        Volatile.Write(ref _lastSmartSweepTick, 0); Volatile.Write(ref _coreStartedMs, Environment.TickCount64);
+        _lastPhysNetKey = SmartSelectionEngine.ComputeNetworkFingerprint();
+        if (!_netAddrSub) Try(() => { NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged; _netAddrSub = true; });
+        var firstAuto = true;
+        _ = Task.Run(() => RunTrafficLoopAsync(tok), tok);
+        _ = Task.Run(() => RunPeriodicSweepAsync(500, GAuto, async (deep, off, maxB, ct) => {
+            var full = firstAuto && !deep && !off; firstAuto = false;
+            await RunAutoSweepAsync(full, ct, maxB, off ? 2_400_000L : deep ? 900_000L : AutoNodeSelector.DefaultSampleTtlMs);
+            return true;
+        }, run => !run ? 300_000 : _isDisplayOff ? 900_000 : _isDeepSleep ? (_isLowPower ? 300_000 : 180_000)
+            : Store.SelectedNode == GAuto ? (_isLowPower ? 120_000 : 60_000) : 240_000, tok), tok);
+        _ = Task.Run(() => RunPeriodicSweepAsync(800, GSmart, async (_, off, maxB, ct) => {
+            var fail = await PollDialFeedbackOnceAsync(ct); var last = Volatile.Read(ref _lastSmartSweepTick);
+            if (off && !fail && last != 0 && Environment.TickCount64 - last < 900_000) return false;
+            await RunSmartSweepAsync(false, ct, maxB); Volatile.Write(ref _lastSmartSweepTick, Environment.TickCount64); return true;
+        }, run => !run ? 300_000 : _isDisplayOff ? 180_000 : Store.SelectedNode != GSmart ? 240_000
+            : Smart.GetRecommendedSweepIntervalMs(Store.GetNodeOverride() != null) is var rec && _isDeepSleep
+                ? (rec <= 30_000 ? 30_000 : Math.Max(rec, _isLowPower ? 300_000 : 180_000))
+                : (_isLowPower && rec > 30_000 ? Math.Max(rec, 120_000) : rec), tok), tok);
     }
-
-    public async Task<string> AddQuickLocalRuleAsync(string matchType, string rawValue, string target, CancellationToken ct = default)
-    {
-        var normMatch = (matchType ?? "").Trim().ToLowerInvariant();
-        var normTarget = LocalRulesEngine.NormalizeTarget(target);
-        string normalizedValue;
-
-        switch (normMatch)
-        {
-            case "domain_suffix":
-                if (!ConnectionAnalytics.IsDomainHost(rawValue, out var domain))
-                    throw new ArgumentException("Invalid domain name for quick rule.");
-                normalizedValue = domain.ToLowerInvariant();
-                break;
-            case "ip_cidr":
-                var trimmedIp = (rawValue ?? "").Trim();
-                if (trimmedIp.Contains('/')) normalizedValue = trimmedIp;
-                else
-                {
-                    if (!ConnectionAnalytics.TryNormalizeIp(trimmedIp, out var ip) || ip == null)
-                        throw new ArgumentException("Invalid IP address for quick rule.");
-                    normalizedValue = $"{ip}/{(ip.AddressFamily == AddressFamily.InterNetworkV6 ? 128 : 32)}";
+    private async Task RunPeriodicSweepAsync(int initMs, string group,
+        Func<bool, bool, int?, CancellationToken, Task<bool>> sweep, Func<bool, int> delay, CancellationToken tok) =>
+        await CA(TryAsync(async () => {
+            await CA(Task.Delay(initMs, tok));
+            while (!tok.IsCancellationRequested) {
+                var (wake, deep, off) = (GetWakeTask(ref _sweepWake), _isDeepSleep, _isDisplayOff);
+                var run = ShouldRunBackgroundSweep(deep, Store.SelectedNode, group);
+                if (run) {
+                    try {
+                        if (await CA(sweep(deep, off, off ? 3 : deep ? 5 : null, tok)) && _isDeepSleep)
+                            BackgroundSweepCompleted?.Invoke();
+                    } catch (OperationCanceledException) when (tok.IsCancellationRequested) { break; } catch { }
                 }
-                break;
-            case "process_name":
-                normalizedValue = Path.GetFileName((rawValue ?? "").Trim());
-                if (string.IsNullOrWhiteSpace(normalizedValue)) throw new ArgumentException("Invalid process name for quick rule.");
-                break;
-            default:
-                throw new ArgumentException($"Unsupported quick rule matchType: {matchType}");
+                using var dCts = CancellationTokenSource.CreateLinkedTokenSource(tok); var dl = Task.Delay(delay(run), dCts.Token);
+                if (await CA(Task.WhenAny(wake, dl)) != dl) Try(dCts.Cancel); tok.ThrowIfCancellationRequested();
+            }
+        }));
+    private Task RunTrafficLoopAsync(CancellationToken tok) => TryAsync(async () => {
+        while (!tok.IsCancellationRequested) {
+            var wake = GetWakeTask(ref _trafficWake);
+            if (!ShouldStreamTrafficNow(Environment.TickCount64)) { await CA(wake.WaitAsync(tok)); continue; }
+            using var sCts = CancellationTokenSource.CreateLinkedTokenSource(tok); Interlocked.Exchange(ref _activeTrafficCts, sCts);
+            try {
+                if (!ShouldStreamTrafficNow(Environment.TickCount64)) continue;
+                if (NowMs() - Api.LastSessionTrafficSyncMs > 1_000)
+                    await CA(TryAsync(() => Connections.GetSnapshotAsync(sCts.Token)));
+                if (!ShouldStreamTrafficNow(Environment.TickCount64)) continue;
+                await CA(Api.StreamTrafficAsync(sample => {
+                    TrafficUpdated?.Invoke(sample); if (!ShouldStreamTrafficNow(Environment.TickCount64)) Try(sCts.Cancel);
+                }, sCts.Token));
+            } catch (OperationCanceledException) when (!tok.IsCancellationRequested) { }
+            finally { Interlocked.CompareExchange(ref _activeTrafficCts, null, sCts); }
         }
-
-        var isEn = Store.GetSettings().Language == "en";
-        var existingAll = Store.ListLocalRules();
-        var targetId = $"quick-{normMatch}-{normTarget}";
-
-        foreach (var otherTarget in new[] { "proxy", "direct", "reject" })
-        {
-            if (otherTarget == normTarget) continue;
-            var siblingId = $"quick-{normMatch}-{otherTarget}";
-            var sibling = existingAll.FirstOrDefault(r => string.Equals(r.Id, siblingId, StringComparison.Ordinal));
-            if (sibling != null && sibling.Values.RemoveAll(v => string.Equals(v, normalizedValue, StringComparison.OrdinalIgnoreCase)) > 0)
-            {
-                if (sibling.Values.Count == 0) Store.RemoveLocalRule(sibling.Id);
-                else Store.SaveLocalRule(sibling);
-            }
-        }
-
-        var targetRec = existingAll.FirstOrDefault(r => string.Equals(r.Id, targetId, StringComparison.Ordinal));
-        var values = targetRec != null ? [.. targetRec.Values] : new List<string>();
-        values.RemoveAll(v => string.Equals(v, normalizedValue, StringComparison.OrdinalIgnoreCase));
-        values.Insert(0, normalizedValue);
-
-        var targetLabel = normTarget switch { "direct" => isEn ? "Direct" : "直连", "reject" => isEn ? "Reject" : "拒绝", _ => isEn ? "Proxy" : "代理" };
-        var matchLabel = normMatch switch { "domain_suffix" => isEn ? "Domain" : "域名", "ip_cidr" => "IP", _ => isEn ? "Process" : "进程" };
-        var friendlyName = isEn ? $"Quick Rules · {matchLabel} {targetLabel}" : $"快捷规则 · {matchLabel}{(normMatch == "ip_cidr" ? " " : "")}{targetLabel}";
-
-        Store.SaveLocalRule(new LocalRuleRecord
-        {
-            Id = targetId,
-            Name = targetRec != null && !string.IsNullOrWhiteSpace(targetRec.Name) ? targetRec.Name : friendlyName,
-            Mode = "structured",
-            MatchType = normMatch,
-            Target = normTarget,
-            Values = values,
-            Rules = [],
-            Enabled = true
-        });
-
-        await RestartOrNotifyAsync(Core.IsRunning, ct).ConfigureAwait(false);
-        return $"{LocalRulesEngine.StructuredMatchTypes[normMatch]}, {normalizedValue} → {targetLabel}";
-    }
-
-    // --- Runtime Background Loops (Traffic, Auto/Smart Schedulers, Dial Feedback) ---
-
-    private void StartRuntimeLoops()
-    {
-        StopRuntimeLoops();
-        var cts = new CancellationTokenSource();
-        var token = cts.Token;
-        _runtimeLoopsCts = cts;
-        _dialFeedbackSeq = 0;
-        _dialFeedbackSupported = true;
-        Volatile.Write(ref _lastSmartSweepAtTick, 0);
-        Volatile.Write(ref _coreStartedAtMs, Environment.TickCount64);
-        _lastPhysicalNetworkKey = SmartSelectionEngine.ComputeNetworkFingerprint();
-        if (!_networkAddressSubscribed)
-            try { NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged; _networkAddressSubscribed = true; } catch { }
-
-        // 1. Traffic stream
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                while (!token.IsCancellationRequested)
-                {
-                    var wakeTask = GetWakeTask(ref _trafficWakeTcs);
-                    if (!ShouldStreamTrafficNow(Environment.TickCount64))
-                    {
-                        await wakeTask.WaitAsync(token).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    Interlocked.Exchange(ref _activeTrafficStreamCts, streamCts);
-                    try
-                    {
-                        if (!ShouldStreamTrafficNow(Environment.TickCount64)) continue;
-                        await Api.StreamTrafficAsync(sample =>
-                        {
-                            TrafficUpdated?.Invoke(sample);
-                            if (!ShouldStreamTrafficNow(Environment.TickCount64))
-                                try { streamCts.Cancel(); } catch { }
-                        }, streamCts.Token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (!token.IsCancellationRequested) { }
-                    finally { Interlocked.CompareExchange(ref _activeTrafficStreamCts, null, streamCts); }
-                }
-            }
-            catch { }
-        }, token);
-
-        // 2. Managed Auto loop
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(500, token).ConfigureAwait(false);
-                var firstAutoSweep = true;
-                while (!token.IsCancellationRequested)
-                {
-                    var wakeTask = GetWakeTask(ref _sweepWakeTcs);
-                    var (deepSleep, displayOff) = (_isBackgroundDeepSleep, _isDisplayOff);
-                    var shouldRun = ShouldRunBackgroundSweep(deepSleep, Store.SelectedNode, AppConstants.AutoGroup);
-                    if (shouldRun)
-                    {
-                        try
-                        {
-                            var fullProbe = firstAutoSweep && !deepSleep && !displayOff;
-                            firstAutoSweep = false;
-                            int? batchCap = displayOff ? 3 : deepSleep ? 5 : null;
-                            var sampleTtl = displayOff ? 2_400_000L : deepSleep ? 900_000L : AutoNodeSelector.DefaultSampleTtlMs;
-                            await RunAutoSweepAsync(fullProbe, token, batchCap, sampleTtl).ConfigureAwait(false);
-                            if (_isBackgroundDeepSleep) BackgroundSweepCompleted?.Invoke();
-                        }
-                        catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
-                        catch { }
-                    }
-                    var delayMs = !shouldRun ? 300_000
-                        : _isDisplayOff ? 900_000
-                        : _isBackgroundDeepSleep ? (_isLowPowerState ? 300_000 : 180_000)
-                        : Store.SelectedNode == AppConstants.AutoGroup ? (_isLowPowerState ? 120_000 : 60_000) : 240_000;
-                    await WaitForWakeOrDelayAsync(wakeTask, delayMs, token).ConfigureAwait(false);
-                }
-            }
-            catch { }
-        }, token);
-
-        // 3. Managed Smart loop + Dial feedback sampler
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(800, token).ConfigureAwait(false);
-                while (!token.IsCancellationRequested)
-                {
-                    var wakeTask = GetWakeTask(ref _sweepWakeTcs);
-                    var (deepSleep, displayOff) = (_isBackgroundDeepSleep, _isDisplayOff);
-                    var shouldRun = ShouldRunBackgroundSweep(deepSleep, Store.SelectedNode, AppConstants.SmartGroup);
-                    if (shouldRun)
-                    {
-                        try
-                        {
-                            var sawFailure = await PollDialFeedbackOnceAsync(token).ConfigureAwait(false);
-                            var lastSweepTick = Volatile.Read(ref _lastSmartSweepAtTick);
-                            if (!displayOff || sawFailure || lastSweepTick == 0 || Environment.TickCount64 - lastSweepTick >= 900_000)
-                            {
-                                await RunSmartSweepAsync(force: false, token, displayOff ? 3 : deepSleep ? 5 : null).ConfigureAwait(false);
-                                Volatile.Write(ref _lastSmartSweepAtTick, Environment.TickCount64);
-                                if (_isBackgroundDeepSleep) BackgroundSweepCompleted?.Invoke();
-                            }
-                        }
-                        catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
-                        catch { }
-                    }
-                    int delayMs;
-                    if (!shouldRun) delayMs = 300_000;
-                    else if (_isDisplayOff) delayMs = 180_000;
-                    else if (Store.SelectedNode == AppConstants.SmartGroup)
-                    {
-                        var recMs = Smart.GetRecommendedSweepIntervalMs(Store.GetNodeOverride() != null);
-                        delayMs = _isBackgroundDeepSleep
-                            ? (recMs <= 30_000 ? 30_000 : Math.Max(recMs, _isLowPowerState ? 300_000 : 180_000))
-                            : (_isLowPowerState && recMs > 30_000 ? Math.Max(recMs, 120_000) : recMs);
-                    }
-                    else delayMs = 240_000;
-                    await WaitForWakeOrDelayAsync(wakeTask, delayMs, token).ConfigureAwait(false);
-                }
-            }
-            catch { }
-        }, token);
-    }
-
-    private void StopRuntimeLoops()
-    {
-        _initialReachabilityDone = false;
-        Interlocked.Increment(ref _networkRecoverySeq);
-        if (_networkAddressSubscribed)
-        {
-            _networkAddressSubscribed = false;
-            try { NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged; } catch { }
-        }
-        CancelActiveTrafficStream();
+    });
+    private void StopRuntimeLoops() {
+        _initReachDone = false; Interlocked.Increment(ref _recoverySeq);
+        if (_netAddrSub) { _netAddrSub = false; Try(() => NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged); }
+        CancelTrafficStream();
         if (Interlocked.Exchange(ref _runtimeLoopsCts, null) is { } old) { old.Cancel(); old.Dispose(); }
         _autoSelector.Reset();
     }
 
-    public void NotifySystemPowerResume()
-    {
-        if (!_shuttingDown && Core.IsRunning) ScheduleNetworkRecovery("system resume", isPowerResume: true, delayMs: 1800);
+    public void NotifySystemPowerResume() {
+        if (!_shuttingDown && Core.IsRunning) ScheduleNetworkRecovery("system resume", true, 1800);
     }
-
-    private void OnNetworkAddressChanged(object? sender, EventArgs e)
-    {
-        if (!_shuttingDown && Core.IsRunning) ScheduleNetworkRecovery("network change", isPowerResume: false, delayMs: 1500);
+    private void OnNetworkAddressChanged(object? _, EventArgs __) {
+        if (!_shuttingDown && Core.IsRunning) ScheduleNetworkRecovery("network change", false, 1500);
     }
-
     internal static bool ShouldExecuteNetworkRecovery(
         bool isPowerResume, string previousPhysicalKey, string currentPhysicalKey,
-        long nowMs, long coreStartedAtMs, long lastRecoveryCompletedAtMs)
-    {
-        if (lastRecoveryCompletedAtMs > 0 && nowMs - lastRecoveryCompletedAtMs < 4_000) return false;
-        if (isPowerResume) return true;
-        if (coreStartedAtMs > 0 && nowMs - coreStartedAtMs < 5_000) return false;
-        return !string.IsNullOrWhiteSpace(currentPhysicalKey) && !string.Equals(previousPhysicalKey, currentPhysicalKey, StringComparison.Ordinal);
-    }
-
-    private void ScheduleNetworkRecovery(string reason, bool isPowerResume, int delayMs)
-    {
-        var loopCt = _runtimeLoopsCts?.Token ?? CancellationToken.None;
-        if (loopCt.IsCancellationRequested) return;
-        var seq = Interlocked.Increment(ref _networkRecoverySeq);
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(delayMs, loopCt).ConfigureAwait(false);
-                if (_shuttingDown || !Core.IsRunning || Volatile.Read(ref _networkRecoverySeq) != seq) return;
-
-                await _networkRecoveryLock.WaitAsync(loopCt).ConfigureAwait(false);
-                try
-                {
-                    if (_shuttingDown || !Core.IsRunning || Operations.IsLaneBusy(CoreLifecycleLane) || Volatile.Read(ref _networkRecoverySeq) != seq)
-                        return;
-
-                    var nowMs = Environment.TickCount64;
-                    var currentKey = SmartSelectionEngine.ComputeNetworkFingerprint();
-                    if (!ShouldExecuteNetworkRecovery(isPowerResume, _lastPhysicalNetworkKey, currentKey, nowMs,
-                        Volatile.Read(ref _coreStartedAtMs), Volatile.Read(ref _lastRecoveryCompletedAtMs)))
-                        return;
-
-                    if (!string.IsNullOrWhiteSpace(currentKey)) _lastPhysicalNetworkKey = currentKey;
-                    Volatile.Write(ref _lastRecoveryCompletedAtMs, nowMs);
-
-                    try { await Api.CloseAllConnectionsAsync(loopCt).ConfigureAwait(false); } catch { }
-                    var dnsFlushed = false;
-                    try { dnsFlushed = await Api.FlushDnsCacheAsync(loopCt).ConfigureAwait(false); } catch { }
-
-                    _initialReachabilityDone = false;
-                    Api.ClearDelayCaches();
-                    _autoSelector.Reset();
-                    Connections.Invalidate();
-
-                    if (GetEffectiveActiveProfile() is { } activeSub)
-                    {
-                        var curSettings = Store.GetSettings();
-                        var compatNodes = activeSub.Nodes.Where(n => CoreConfigBuilder.IsNodeSupportedByCore(n, curSettings.CoreType, out _)).ToList();
-                        Smart.ActivateContext(activeSub.Id, curSettings.TestUrl, compatNodes);
-                        _activeSweepNodes = CreateSweepNodesSnapshot(activeSub, Core.ActiveCoreType, compatNodes);
-                        TrimCachesIfDeepSleeping(requestProcessCompaction: true);
-                    }
-
-                    Core.AppendGuiLog(dnsFlushed
-                        ? $"Recovered after {reason}: closed stale connections and flushed DNS cache."
-                        : $"Recovered after {reason}: closed stale connections.");
-
-                    var selected = Store.SelectedNode;
-                    if (!_isBackgroundDeepSleep || selected == AppConstants.AutoGroup)
-                        _ = Task.Run(() => RunAutoSweepAsync(force: !_isBackgroundDeepSleep, loopCt, _isBackgroundDeepSleep ? 5 : null), loopCt);
-                    if (selected == AppConstants.SmartGroup)
-                        _ = Task.Run(() => RunSmartSweepAsync(force: false, loopCt, _isBackgroundDeepSleep ? 5 : null), loopCt);
-                    if (!_isBackgroundDeepSleep && !_isDisplayOff) RaiseStateChanged();
+        long nowMs, long coreStartedAtMs, long lastRecoveryCompletedAtMs) =>
+        !(lastRecoveryCompletedAtMs > 0 && nowMs - lastRecoveryCompletedAtMs < 4_000)
+        && (isPowerResume || (!(coreStartedAtMs > 0 && nowMs - coreStartedAtMs < 5_000)
+            && HasText(currentPhysicalKey) && !Eq(previousPhysicalKey, currentPhysicalKey)));
+    private void ScheduleNetworkRecovery(string reason, bool isPowerResume, int delayMs) {
+        var lct = LoopCt; if (lct.IsCancellationRequested) return;
+        var seq = Interlocked.Increment(ref _recoverySeq);
+        _ = Task.Run(() => TryAsync(async () => {
+            await Task.Delay(delayMs, lct);
+            if (_shuttingDown || !Core.IsRunning || Volatile.Read(ref _recoverySeq) != seq) return;
+            await _recoveryLock.WaitAsync(lct);
+            try {
+                if (_shuttingDown || !Core.IsRunning || Operations.IsLaneBusy(CoreLifecycleLane)
+                    || Volatile.Read(ref _recoverySeq) != seq) return;
+                var (nowMs, curKey) = (Environment.TickCount64, SmartSelectionEngine.ComputeNetworkFingerprint());
+                if (!ShouldExecuteNetworkRecovery(isPowerResume, _lastPhysNetKey, curKey, nowMs,
+                    Volatile.Read(ref _coreStartedMs), Volatile.Read(ref _lastRecoveryMs))) return;
+                if (HasText(curKey)) _lastPhysNetKey = curKey; Volatile.Write(ref _lastRecoveryMs, nowMs);
+                await TryAsync(() => Api.CloseAllConnectionsAsync(lct));
+                var dnsFlushed = await TryAsync(() => Api.FlushDnsCacheAsync(lct)); ResetLiveCaches();
+                if (GetEffectiveActiveProfile() is { } sub) {
+                    var compat = sub.Nodes.Where(IsCompat).ToList(); Smart.ActivateContext(sub.Id, Cfg.TestUrl, compat);
+                    var min = SelectRoutable(compat).Select(static n => new ProxyNode {
+                        Name = n.Name, Type = n.Type, Server = n.Server, Port = n.Port, ProviderName = n.ProviderName
+                    }).ToList();
+                    _activeSweepNodes = new(sub.Id, min, sub.ClashProxyProviders.Count > 0); TrimIfDeepSleep(true);
                 }
-                finally { _networkRecoveryLock.Release(); }
-            }
-            catch { }
-        }, loopCt);
+                Log($"Recovered after {reason}: closed stale connections{(dnsFlushed ? " and flushed DNS cache" : "")}.");
+                var (sel, maxB) = (Store.SelectedNode, _isDeepSleep ? 5 : (int?)null);
+                if (!_isDeepSleep || sel == GAuto) _ = Task.Run(() => RunAutoSweepAsync(!_isDeepSleep, lct, maxB), lct);
+                if (sel == GSmart) _ = Task.Run(() => RunSmartSweepAsync(false, lct, maxB), lct);
+                if (!_isDeepSleep && !_isDisplayOff) RaiseStateChanged();
+            } finally { _recoveryLock.Release(); }
+        }), lct);
     }
 
-    private static ActiveSweepNodesSnapshot CreateSweepNodesSnapshot(HydratedSubscription profile, string coreType, List<ProxyNode> activeCoreNodes)
-    {
-        var real = activeCoreNodes.Where(static n => !PolicyGroupNormalizer.IsInfoPseudoNodeName(n.Name)).ToList();
-        var minimal = (real.Count > 0 ? real : activeCoreNodes)
-            .Select(static n => new ProxyNode { Name = n.Name, Type = n.Type, Server = n.Server, Port = n.Port, ProviderName = n.ProviderName })
-            .ToList();
-        return new ActiveSweepNodesSnapshot(profile.Id, coreType, minimal, profile.ClashProxyProviders.Count > 0);
+    private static List<ProxyNode> SelectRoutable(List<ProxyNode> nodes) {
+        var compat = nodes.Where(static n => IsCompat(n) && !Ccb.HasDialerProxy(n)).ToList();
+        var real = compat.Where(static n => !Pgn.IsInfoPseudoNodeName(n.Name)).ToList();
+        return real.Count > 0 ? real : compat;
     }
-
-    internal async Task<List<ProxyNode>> GetRoutableSweepNodesAsync(CancellationToken ct = default)
-    {
-        var snap = _activeSweepNodes;
-        if (snap != null &&
-            string.Equals(snap.ProfileId, GetEffectiveActiveProfileId(), StringComparison.Ordinal) &&
-            string.Equals(snap.CoreType, Core.ActiveCoreType, StringComparison.Ordinal))
-        {
-            if (!snap.HasProxyProviders || !Core.IsRunning) return snap.RoutableNodes;
-            var list = new List<ProxyNode>(snap.RoutableNodes);
-            try
-            {
-                var provNodes = await Api.GetProviderNodesAsync(ct).ConfigureAwait(false);
-                var seen = list.Select(static n => n.Name).ToHashSet(StringComparer.Ordinal);
-                foreach (var pn in provNodes)
-                    if (seen.Add(pn.Name) && CoreConfigBuilder.IsNodeSupportedByCore(pn, snap.CoreType, out _) && !PolicyGroupNormalizer.IsInfoPseudoNodeName(pn.Name))
-                        list.Add(pn);
-            }
-            catch { }
-            return list;
-        }
-        return FilterRoutableNodes(await GetAllDisplayNodesAsync(ct).ConfigureAwait(false));
-    }
-
-    private List<ProxyNode> FilterRoutableNodes(List<ProxyNode> nodes)
-    {
-        var activeCore = Core.ActiveCoreType;
-        var compatible = nodes.Where(n => CoreConfigBuilder.IsNodeSupportedByCore(n, activeCore, out _)).ToList();
-        var real = compatible.Where(static n => !PolicyGroupNormalizer.IsInfoPseudoNodeName(n.Name)).ToList();
-        return real.Count > 0 ? real : compatible;
-    }
-
-    internal ManagedNodeOverride? ValidateActiveNodeOverride(string expectedGroup, IReadOnlyCollection<string> candidateNames)
-    {
-        var pin = Store.GetNodeOverride();
-        if (pin == null || !string.Equals(pin.Group, expectedGroup, StringComparison.Ordinal)) return null;
-
-        var profileMismatch = !string.IsNullOrEmpty(pin.ProfileId) && !string.Equals(pin.ProfileId, GetEffectiveActiveProfileId(), StringComparison.Ordinal);
-        if (profileMismatch || !candidateNames.Contains(pin.Name))
-        {
-            Store.SetNodeOverride(null);
-            _overrideFailStreak = 0;
-            RaiseStateChanged();
-            return null;
+    internal async Task<List<ProxyNode>> GetRoutableSweepNodesAsync(CancellationToken ct = default) =>
+        _activeSweepNodes is { } snap && snap.ProfileId == GetEffectiveActiveProfileId()
+            ? (!snap.HasProxyProviders || !Core.IsRunning
+                ? snap.RoutableNodes : await CA(MergeProviderNodesAsync(snap.RoutableNodes, true, ct)))
+            : SelectRoutable(await CA(GetAllDisplayNodesAsync(ct)));
+    internal ManagedNodeOverride? ValidateActiveNodeOverride(string expectedGroup, IReadOnlyCollection<string> candidateNames) {
+        var pin = Store.GetNodeOverride(); if (pin == null || !Eq(pin.Group, expectedGroup)) return null;
+        var wrongProf = !string.IsNullOrEmpty(pin.ProfileId) && pin.ProfileId != GetEffectiveActiveProfileId();
+        if (wrongProf || !candidateNames.Contains(pin.Name)) {
+            Store.SetNodeOverride(null); _overrideFailStreak = 0; RaiseStateChanged(); return null;
         }
         return pin;
     }
-
-    private bool HoldOrReleasePinnedOverride(bool probedAndFailed)
-    {
-        if (probedAndFailed)
-        {
-            if (++_overrideFailStreak < 2) return true;
-            Store.SetNodeOverride(null);
-            _overrideFailStreak = 0;
-            return false;
-        }
-        _overrideFailStreak = 0;
-        return true;
+    private bool HoldOrReleaseOverride(bool probedAndFailed) {
+        if (!probedAndFailed) { _overrideFailStreak = 0; return true; }
+        if (++_overrideFailStreak < 2) return true;
+        Store.SetNodeOverride(null); _overrideFailStreak = 0; return false;
     }
-
-    private async Task RunAutoSweepAsync(bool force, CancellationToken ct, int? maxBatchOverride = null, long sampleTtlMs = AutoNodeSelector.DefaultSampleTtlMs)
-    {
-        if (!Core.IsRunning || _shuttingDown || !await _sweepLock.WaitAsync(0, ct).ConfigureAwait(false)) return;
-        try
-        {
-            if (!Core.IsRunning || _shuttingDown) return;
-            var nodes = await GetRoutableSweepNodesAsync(ct).ConfigureAwait(false);
-            if (nodes.Count == 0) return;
-
-            var routableNames = nodes.Select(static n => n.Name).ToList();
-            var currentNode = (await Api.GetProxyGroupAsync(AppConstants.AutoGroup, ct).ConfigureAwait(false))?.Now;
-            var pin = ValidateActiveNodeOverride(AppConstants.AutoGroup, routableNames.ToHashSet(StringComparer.Ordinal));
-            var testUrl = Store.GetSettings().TestUrl;
-            var batch = _autoSelector.BuildProbeBatch(routableNames, currentNode, pin?.Name, force, maxBatchOverride);
-
-            var probeTimeout = force ? 5000 : 8000;
-            var results = await RunBoundedAsync(batch, force ? 10 : 6, ct, async name =>
-                (Name: name, Delay: await Api.TestNodeDelayAsync(name, testUrl, probeTimeout, force: true, isSecondary: false, ct).ConfigureAwait(false)))
-                .ConfigureAwait(false);
-
-            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            _autoSelector.RecordSamples(results, nowMs);
-            if (force) _initialReachabilityDone = true;
-
-            if (pin != null)
-            {
-                var pinRes = results.FirstOrDefault(r => r.Name == pin.Name);
-                if (HoldOrReleasePinnedOverride(pinRes.Name != null && pinRes.Delay == null))
-                {
-                    if (force) RaiseStateChanged();
-                    return;
-                }
-            }
-
-            var chosen = _autoSelector.ChooseTargetNode(routableNames, currentNode, nowMs, sampleTtlMs: sampleTtlMs);
-            if (!string.IsNullOrEmpty(chosen) && !string.Equals(chosen, currentNode, StringComparison.Ordinal))
-            {
-                await Api.SelectProxyAsync(AppConstants.AutoGroup, chosen, ct).ConfigureAwait(false);
-                if (!_isBackgroundDeepSleep && !_isDisplayOff) RaiseStateChanged();
-            }
-            else if (force)
-            {
-                RaiseStateChanged();
-            }
-        }
-        catch { }
-        finally { _sweepLock.Release(); }
+    private async Task RunSweepGuardedAsync(CancellationToken ct, Func<List<ProxyNode>, Task> body) {
+        if (!Core.IsRunning || _shuttingDown || !await CA(_sweepLock.WaitAsync(0, ct))) return;
+        try {
+            if (Core.IsRunning && !_shuttingDown && await CA(GetRoutableSweepNodesAsync(ct)) is { Count: > 0 } nodes)
+                await CA(body(nodes));
+        } catch { } finally { _sweepLock.Release(); }
     }
-
-    private async Task RunSmartSweepAsync(bool force, CancellationToken ct, int? maxBatchOverride = null)
-    {
-        if (!Core.IsRunning || _shuttingDown || !await _sweepLock.WaitAsync(0, ct).ConfigureAwait(false)) return;
-        try
-        {
-            if (!Core.IsRunning || _shuttingDown) return;
-            var nodes = await GetRoutableSweepNodesAsync(ct).ConfigureAwait(false);
-            if (nodes.Count == 0) return;
-
-            var settings = Store.GetSettings();
-            var smartNames = NodeRegionDetector.FilterSmartRegionMembers(nodes, nodes.Select(static n => n.Name).ToList(), settings.SmartRegions);
-            var smartSet = smartNames.ToHashSet(StringComparer.Ordinal);
-            var smartNodes = nodes.Where(n => smartSet.Contains(n.Name)).ToList();
+    private Task RunAutoSweepAsync(
+        bool force, CancellationToken ct, int? maxBatch = null, long sampleTtlMs = AutoNodeSelector.DefaultSampleTtlMs) =>
+        RunSweepGuardedAsync(ct, async nodes => {
+            var names = nodes.Select(static n => n.Name).ToList();
+            var cur = (await CA(Api.GetProxyGroupAsync(GAuto, ct)))?.Now;
+            var pin = ValidateActiveNodeOverride(GAuto, names.ToHashSet(ScOrd));
+            var (url, timeout) = (Cfg.TestUrl, force ? 5000 : 8000);
+            var batch = _autoSelector.BuildProbeBatch(names, cur, pin?.Name, force, maxBatch);
+            var res = await CA(RunBoundedAsync(batch, force ? 10 : 6, ct, async n =>
+                (Name: n, Delay: await CA(Api.TestNodeDelayAsync(n, url, timeout, true, false, ct)))));
+            var now = NowMs(); _autoSelector.RecordSamples(res, now); if (force) _initReachDone = true;
+            if (pin != null && res.FirstOrDefault(r => r.Name == pin.Name) is var pr
+                && HoldOrReleaseOverride(pr.Name != null && pr.Delay == null)) { if (force) RaiseStateChanged(); return; }
+            var chosen = _autoSelector.ChooseTargetNode(names, cur, now, sampleTtlMs: sampleTtlMs);
+            if (!string.IsNullOrEmpty(chosen) && !Eq(chosen, cur)) {
+                await CA(SelectProxySafeAsync(GAuto, chosen, ct)); if (!_isDeepSleep && !_isDisplayOff) RaiseStateChanged();
+            } else if (force) RaiseStateChanged();
+        });
+    private Task RunSmartSweepAsync(bool force, CancellationToken ct, int? maxBatch = null) =>
+        RunSweepGuardedAsync(ct, async nodes => {
+            var s = Cfg;
+            var smartNames = NodeRegionDetector.FilterSmartRegionMembers(nodes, [.. nodes.Select(static n => n.Name)], s.SmartRegions);
+            var smartSet = smartNames.ToHashSet(ScOrd); var smartNodes = nodes.Where(n => smartSet.Contains(n.Name)).ToList();
             if (smartNodes.Count == 0) return;
-
-            var grpNow = (await Api.GetProxyGroupAsync(AppConstants.SmartGroup, ct).ConfigureAwait(false))?.Now;
-            var batch = Smart.SelectProbeBatch(smartNodes, grpNow, force, ref _smartBatchCursor, maxBatchOverride);
-            var pin = ValidateActiveNodeOverride(AppConstants.SmartGroup, smartSet);
-            if (pin != null && !batch.Contains(pin.Name)) batch.Add(pin.Name);
-
-            var samples = await RunBoundedAsync(batch, 6, ct, async name =>
-            {
-                var (p, s) = await Api.TestNodeDelayDualAsync(name, settings.TestUrl, force: true, ct).ConfigureAwait(false);
-                return new SmartProbeSample(name, p, s, IsFresh: true);
-            }).ConfigureAwait(false);
-            Smart.RecordSweep(samples);
-
-            if (pin != null)
-            {
-                var pinSample = samples.FirstOrDefault(x => x.Name == pin.Name);
-                if (HoldOrReleasePinnedOverride(!string.IsNullOrEmpty(pinSample.Name) && pinSample.PrimaryDelayMs == null && pinSample.SecondaryDelayMs == null))
-                    return;
+            var grpNow = (await CA(Api.GetProxyGroupAsync(GSmart, ct)))?.Now;
+            var batch = Smart.SelectProbeBatch(smartNodes, grpNow, force, ref _smartCursor, maxBatch);
+            var pin = ValidateActiveNodeOverride(GSmart, smartSet); if (pin != null && !batch.Contains(pin.Name)) batch.Add(pin.Name);
+            var samples = await CA(ProbeDualBatchAsync(batch, s.TestUrl, 6, null, ct)); Smart.RecordSweep(samples);
+            if (pin != null && samples.FirstOrDefault(x => x.Name == pin.Name) is var ps) {
+                var failed = !string.IsNullOrEmpty(ps.Name) && ps.PrimaryDelayMs == null && ps.SecondaryDelayMs == null;
+                if (HoldOrReleaseOverride(failed)) return;
             }
-
-            var chosen = Smart.ChooseBestNode(smartNames, grpNow, batch.ToHashSet(StringComparer.Ordinal));
-            var switched = false;
-            if (!string.IsNullOrEmpty(chosen) && !string.Equals(chosen, grpNow, StringComparison.Ordinal))
-            {
-                await Api.SelectProxyAsync(AppConstants.SmartGroup, chosen, ct).ConfigureAwait(false);
-                switched = true;
-            }
-            if (switched || force || (!_isBackgroundDeepSleep && !_isDisplayOff)) RaiseStateChanged();
-        }
-        catch { }
-        finally { _sweepLock.Release(); }
-    }
-
-    private async Task<bool> PollDialFeedbackOnceAsync(CancellationToken ct)
-    {
-        if (!_dialFeedbackSupported || !Core.IsRunning) return false;
-        var sawFailureSignal = false;
-        try
-        {
-            var resp = await Api.GetDialFeedbackAsync(_dialFeedbackSeq, ct, useFletchEndpoint: Core.ActiveCoreType == AppConstants.CoreTypeFletch).ConfigureAwait(false);
-            if (resp == null) { _dialFeedbackSupported = false; return false; }
-            _dialFeedbackSeq = Math.Max(0, resp.Sequence);
-            if (resp.Events == null) return false;
-
-            foreach (var ev in resp.Events)
-            {
-                if (ev.Group != AppConstants.SmartGroup || string.Equals(ev.ErrorClass, "canceled", StringComparison.OrdinalIgnoreCase)) continue;
-                if (!ev.Success) sawFailureSignal = true;
+            var chosen = Smart.ChooseBestNode(smartNames, grpNow, batch.ToHashSet(ScOrd));
+            var switched = !string.IsNullOrEmpty(chosen) && !Eq(chosen, grpNow) && await CA(SelectProxySafeAsync(GSmart, chosen, ct));
+            if (switched || force || (!_isDeepSleep && !_isDisplayOff)) RaiseStateChanged();
+        });
+    private async Task<bool> PollDialFeedbackOnceAsync(CancellationToken ct) {
+        if (!_dialSupported || !Core.IsRunning) return false;
+        var sawFail = false;
+        await CA(TryAsync(async () => {
+            var resp = await CA(Api.GetDialFeedbackAsync(_dialSeq, ct));
+            if (resp == null) { _dialSupported = false; return; }
+            _dialSeq = Math.Max(0, resp.Sequence);
+            foreach (var ev in resp.Events ?? []) {
+                if (ev.Group != GSmart || EqIc(ev.ErrorClass, "canceled")) continue;
+                if (!ev.Success) sawFail = true;
                 var kind = ev.Success ? "dialSuccess" : ev.ErrorClass == "soft-fail" ? "softFail" : "dialFailure";
                 Smart.RecordHealthSignal(ev.Proxy, ev.Phase, kind, durationMs: ev.DurationMs);
             }
-        }
-        catch { }
-        return sawFailureSignal;
+        }));
+        return sawFail;
     }
-
-    private void StartBackgroundSchedulers()
-    {
-        if (Interlocked.Exchange(ref _backgroundTimersCts, null) is { } oldBg) { oldBg.Cancel(); oldBg.Dispose(); }
-        var cts = new CancellationTokenSource();
-        var token = cts.Token;
-        _backgroundTimersCts = cts;
-
-        // Subscription & Remote Rule-set 60s auto-updater
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(60));
-                while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
-                {
-                    try
-                    {
-                        var (dueSubs, dueCrs) = Store.GetDueAutoUpdateTargets(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                        foreach (var (subId, subName) in dueSubs)
-                        {
-                            try { await RefreshSubscriptionAsync(subId, token).ConfigureAwait(false); }
-                            catch (Exception ex) { Core.AppendGuiLog($"Auto-update '{subName}' failed: {ex.Message}"); }
-                        }
-                        foreach (var crsId in dueCrs)
-                            try { await RefreshRemoteRuleSetAsync(crsId, token).ConfigureAwait(false); } catch { }
-                    }
-                    catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
-                    catch (Exception ex) { Core.AppendGuiLog($"Background auto-updater error: {ex.Message}"); }
-                }
+    private void StartBackgroundSchedulers() {
+        if (Interlocked.Exchange(ref _bgTimersCts, null) is { } old) { old.Cancel(); old.Dispose(); }
+        var tok = (_bgTimersCts = new CancellationTokenSource()).Token;
+        _ = Task.Run(() => TryAsync(async () => {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(60));
+            while (await timer.WaitForNextTickAsync(tok)) {
+                try {
+                    var (dueSubs, dueCrs) = Store.GetDueAutoUpdateTargets(NowMs());
+                    foreach (var (subId, subName) in dueSubs)
+                        try { await RefreshSubscriptionAsync(subId, tok); }
+                        catch (Exception ex) { Log($"Auto-update '{subName}' failed: {ex.Message}"); }
+                    foreach (var crsId in dueCrs) await TryAsync(() => RefreshRemoteRuleSetAsync(crsId, tok));
+                } catch (OperationCanceledException) when (tok.IsCancellationRequested) { break; }
+                catch (Exception ex) { Log($"Background auto-updater error: {ex.Message}"); }
             }
-            catch { }
-        }, token);
-
-        // Weekly GeoData auto-update check 30s after launch
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(30), token).ConfigureAwait(false);
-                if (_shuttingDown) return;
-                var (geoUpd, geoAtt) = Store.GetGeoTimestamps();
-                var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                if (geoUpd == 0 && Core.EnsureAndCheckGeoData())
-                    Store.SetGeoTimestamps(updatedAt: geoUpd = now);
-                if (now - geoUpd >= 7L * 86400 * 1000 && now - geoAtt >= 6L * 3600 * 1000)
-                {
-                    await UpdateGeoDataSafelyAsync(null, token).ConfigureAwait(false);
-                    TrimCachesIfDeepSleeping(requestProcessCompaction: true);
-                }
+        }), tok);
+        _ = Task.Run(() => TryAsync(async () => {
+            await Task.Delay(TimeSpan.FromSeconds(30), tok); if (_shuttingDown) return;
+            var ((geoUpd, geoAtt), now) = (Store.GetGeoTimestamps(), NowMs());
+            if (geoUpd == 0 && Core.EnsureAndCheckGeoData()) Store.SetGeoTimestamps(updatedAt: geoUpd = now);
+            if (now - geoUpd >= 7L * 86400 * 1000 && now - geoAtt >= 6L * 3600 * 1000) {
+                await UpdateGeoDataSafelyAsync(null, tok); TrimIfDeepSleep(true);
             }
-            catch { }
-        }, token);
+        }), tok);
     }
-
-    private void OnCoreUnexpectedExit(int code)
-    {
-        var exitGen = Volatile.Read(ref _coreGeneration);
-        _ = Task.Run(async () =>
-        {
+    private void OnCoreUnexpectedExit(int code) {
+        var exitGen = Volatile.Read(ref _coreGen);
+        bool IsStale() => _shuttingDown || Volatile.Read(ref _coreGen) != exitGen || Core.IsRunning;
+        _ = Task.Run(async () => {
             if (_shuttingDown) return;
-            var wasSystemProxyOn = false;
-            var attempt = 0;
-
-            try
-            {
-                using (await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, ct: Operations.ShutdownToken).ConfigureAwait(false))
-                {
-                    if (_shuttingDown || Volatile.Read(ref _coreGeneration) != exitGen || Core.IsRunning) return;
-                    wasSystemProxyOn = _systemProxyOn || _intendedSystemProxyOn;
-                    _runningTopology = null;
-                    StopRuntimeLoops();
-                    SystemProxy.StopGuard();
-                    if (_systemProxyOn)
-                    {
-                        await SystemProxy.DisableOwnedProxyAsync().ConfigureAwait(false);
-                        _systemProxyOn = false;
-                    }
-                    Connections.Invalidate();
-                    Api.ClearDelayCaches();
-                    try { FlushSmartIfInitialized(); } catch { }
-
-                    var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    lock (_crashWindowLock)
-                    {
-                        while (_unexpectedExitTimestamps.Count > 0 && now - _unexpectedExitTimestamps.Peek() > 120_000)
-                            _unexpectedExitTimestamps.Dequeue();
-                        if (_unexpectedExitTimestamps.Count < 3)
-                        {
-                            _unexpectedExitTimestamps.Enqueue(now);
-                            attempt = _unexpectedExitTimestamps.Count;
-                        }
+            bool wasSys = false; var attempt = 0;
+            try {
+                using (await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, ct: Operations.ShutdownToken)) {
+                    if (IsStale()) return;
+                    wasSys = HasSysProxy; await TeardownStoppedAsync(false); var now = NowMs();
+                    lock (_crashLock) {
+                        while (_crashTimestamps.Count > 0 && now - _crashTimestamps.Peek() > 120_000) _crashTimestamps.Dequeue();
+                        if (_crashTimestamps.Count < 3) { _crashTimestamps.Enqueue(now); attempt = _crashTimestamps.Count; }
                     }
                 }
-            }
-            catch (OperationCanceledException) { return; }
-
-            var isEn = Store.GetSettings().Language == "en";
+            } catch (OperationCanceledException) { return; }
             RaiseStateChanged();
-
-            if (attempt <= 0)
-            {
-                RaiseToast(isEn
-                    ? $"Core stopped unexpectedly (code {code}); auto-restart paused after repeated crashes."
-                    : $"内核意外停止（退出码 {code}），连续异常已暂停自动重启。", true);
-                return;
+            if (attempt <= 0) {
+                _coreIntended = false;
+                RaiseToast(Msg($"Core stopped unexpectedly (code {code}); auto-restart paused after repeated crashes.",
+                    $"内核意外停止（退出码 {code}），连续异常已暂停自动重启。"), true);
+                RaiseStateChanged(); return;
             }
-
-            var backoffMs = attempt switch { 1 => 1500, 2 => 3000, _ => 6000 };
-            Core.AppendGuiLog($"Core exited unexpectedly (code {code}); scheduling auto-recovery attempt {attempt}/3 in {backoffMs}ms.");
-            RaiseToast(isEn
-                ? $"Core stopped unexpectedly (code {code}); recovering automatically ({attempt}/3)..."
-                : $"内核意外停止（退出码 {code}），正在自动恢复（{attempt}/3）...", true);
-
-            try { await Task.Delay(backoffMs, Operations.ShutdownToken).ConfigureAwait(false); }
-            catch (OperationCanceledException) { return; }
-            if (_shuttingDown || Volatile.Read(ref _coreGeneration) != exitGen) return;
-
-            try
-            {
-                using var guard = await Operations.AcquireCancellableGuardAsync(CoreLifecycleLane, ct: Operations.ShutdownToken).ConfigureAwait(false);
-                if (_shuttingDown || Volatile.Read(ref _coreGeneration) != exitGen || Core.IsRunning) return;
-                await StartCoreUnlockedAsync(guard?.Token ?? Operations.ShutdownToken, preserveSystemProxy: wasSystemProxyOn).ConfigureAwait(false);
-                Core.AppendGuiLog($"Auto-recovery attempt {attempt}/3 succeeded.");
-                RaiseToast(isEn ? "Core recovered automatically." : "内核已自动恢复运行。", false);
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex)
-            {
-                Core.AppendGuiLog($"Auto-recovery attempt {attempt}/3 failed: {ex.Message}");
-                RaiseToast(isEn ? $"Core auto-recovery failed: {ex.Message}" : $"内核自动恢复失败：{ex.Message}", true);
-                RaiseStateChanged();
+            var backoff = attempt switch { 1 => 1500, 2 => 3000, _ => 6000 };
+            Log($"Core exited unexpectedly (code {code}); scheduling auto-recovery {attempt}/3 in {backoff}ms.");
+            RaiseToast(Msg($"Core stopped unexpectedly (code {code}); recovering automatically ({attempt}/3)...",
+                $"内核意外停止（退出码 {code}），正在自动恢复（{attempt}/3）..."), true);
+            try { await Task.Delay(backoff, Operations.ShutdownToken); } catch (OperationCanceledException) { return; }
+            if (_shuttingDown || Volatile.Read(ref _coreGen) != exitGen) return;
+            try {
+                using var guard = await Operations.AcquireCancellableGuardAsync(CoreLifecycleLane, ct: Operations.ShutdownToken);
+                if (IsStale()) return;
+                await StartCoreUnlockedAsync(guard?.Token ?? Operations.ShutdownToken, wasSys);
+                Log($"Auto-recovery attempt {attempt}/3 succeeded.");
+                RaiseToast(Msg("Core recovered automatically.", "内核已自动恢复运行。"), false);
+            } catch (OperationCanceledException) { } catch (Exception ex) {
+                _coreIntended = false; Log($"Auto-recovery attempt {attempt}/3 failed: {ex.Message}");
+                RaiseToast(Msg($"Core auto-recovery failed: {ex.Message}", $"内核自动恢复失败：{ex.Message}"), true); RaiseStateChanged();
             }
         });
     }
-
-    private void WriteSessionMarker()
-    {
-        var sessionPath = Path.Combine(Store.RootDirectory, "active-session.json");
-        var crashLogPath = Path.Combine(Store.RootDirectory, "crash.log");
-        try
-        {
-            if (File.Exists(sessionPath))
-            {
-                var info = new FileInfo(crashLogPath);
-                if (info.Exists && info.Length > 512 * 1024) FileUtils.ReplaceFile(crashLogPath, crashLogPath + ".old");
-                File.AppendAllText(crashLogPath, $"[{DateTimeOffset.UtcNow:O}] Previous session ended unexpectedly.\n");
-            }
-            var session = new ActiveSessionInfo
-            {
-                Pid = Environment.ProcessId,
-                StartedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Version = AppConstants.AppVersion,
-                CoreType = AppConstants.NormalizeCoreType(Store.GetSettings().CoreType)
-            };
-            FileUtils.WriteTextAtomic(sessionPath, JsonSerializer.Serialize(session, DartJsonContext.Compact.ActiveSessionInfo));
+    private void WriteSessionMarker() => Try(() => {
+        if (File.Exists(SessionPath)) {
+            var crash = Path.Combine(Store.RootDirectory, "crash.log");
+            if (new FileInfo(crash) is { Exists: true, Length: > 512 * 1024 }) Fu.ReplaceFile(crash, crash + ".old");
+            File.AppendAllText(crash, $"[{DateTimeOffset.UtcNow:O}] Previous session ended unexpectedly.\n");
         }
-        catch { }
+        var s = new ActiveSessionInfo { Pid = Environment.ProcessId, StartedAt = NowMs(), Version = AppVersion };
+        Fu.WriteTextAtomic(SessionPath, JsonSerializer.Serialize(s, Jc.Compact.ActiveSessionInfo));
+    });
+
+    public void EmergencySessionEnd(bool isCrash = true) {
+        _shuttingDown = true; SystemProxy.BeginShutdown(); SystemProxy.RestoreSyncIfOursEmergency(!isCrash);
+        Core.EmergencyKillSync(); Try(() => Volatile.Read(ref _smart)?.Flush()); if (!isCrash) Fu.TryDelete(SessionPath);
     }
 
-    public void EmergencySessionEnd(bool isCrash = true)
-    {
-        _shuttingDown = true;
-        SystemProxy.BeginShutdown();
-        SystemProxy.RestoreSyncIfOursEmergency(clearStoreOwnership: !isCrash);
-        Core.EmergencyKillSync();
-        try { FlushSmartIfInitialized(); } catch { }
-        if (!isCrash) FileUtils.TryDelete(Path.Combine(Store.RootDirectory, "active-session.json"));
-    }
-
-    public async Task ShutdownAsync()
-    {
-        _shuttingDown = true;
-        _coreIntendedRunning = false;
-        await Operations.BeginShutdownAsync().ConfigureAwait(false);
-        if (Interlocked.Exchange(ref _backgroundTimersCts, null) is { } oldBg)
-        {
-            try { await oldBg.CancelAsync().ConfigureAwait(false); } catch { }
-            oldBg.Dispose();
+    public async Task ShutdownAsync() {
+        (_shuttingDown, _coreIntended) = (true, false); await CA(Operations.BeginShutdownAsync());
+        if (Interlocked.Exchange(ref _bgTimersCts, null) is { } oldBg) { await CA(TryAsync(oldBg.CancelAsync)); oldBg.Dispose(); }
+        StopRuntimeLoops(); SystemProxy.BeginShutdown();
+        using var guard = await CA(TryAsync(() => Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, true, 5000)));
+        var (owned, restore) = Store.GetSystemProxyOwnership();
+        if (!string.IsNullOrEmpty(owned)) {
+            try { await CA(SystemProxy.DisableIfOursAsync(owned, restore, true)); }
+            catch { SystemProxy.RestoreSyncIfOursEmergency(true); }
+            Store.SetSystemProxyOwnership(null, null);
         }
-        StopRuntimeLoops();
-        SystemProxy.BeginShutdown();
-
-        IDisposable? laneGuard = null;
-        try { laneGuard = await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, cancelInFlight: true, timeoutMs: 5000).ConfigureAwait(false); } catch { }
-        try
-        {
-            var (owned, restore) = Store.GetSystemProxyOwnership();
-            if (!string.IsNullOrEmpty(owned))
-            {
-                try { await SystemProxy.DisableIfOursAsync(owned, restore, restoreInterrupted: true).ConfigureAwait(false); }
-                catch { SystemProxy.RestoreSyncIfOursEmergency(clearStoreOwnership: true); }
-                Store.SetSystemProxyOwnership(null, null);
-            }
-            await Core.StopAsync().ConfigureAwait(false);
-            await Core.ShutdownHelperAsync().ConfigureAwait(false);
-            FlushSmartIfInitialized();
-            FileUtils.TryDelete(Path.Combine(Store.RootDirectory, "active-session.json"));
-        }
-        finally { laneGuard?.Dispose(); }
+        await CA(Core.StopAsync()); await CA(Core.ShutdownHelperAsync());
+        Volatile.Read(ref _smart)?.Flush(); Fu.TryDelete(SessionPath);
     }
 
     public void RaiseStateChanged() => StateChanged?.Invoke();
     public void RaiseToast(string msg, bool isError) => ToastRequested?.Invoke(msg, isError);
-
-    public ReleaseNotesEntry? PeekPendingWhatsNew()
-    {
-        var current = AppConstants.AppVersion;
-        var markerPath = Path.Combine(Store.RootDirectory, ReleaseNotesCatalog.PendingUpdateMarkerFileName);
-        var hasMarker = File.Exists(markerPath);
-        var lastSeen = Store.GetLastSeenAppVersion();
-
-        if (ReleaseNotesCatalog.TryResolvePendingWhatsNew(current, lastSeen, Store.HadExistingConfigOnLoad, hasMarker, out var entry))
-            return entry;
-
-        if (hasMarker) FileUtils.TryDelete(markerPath);
-        if (!string.Equals(lastSeen, current, StringComparison.Ordinal)) Store.SetLastSeenAppVersion(current);
-        return null;
+    public ReleaseNotesEntry? PeekPendingWhatsNew() {
+        var (cur, last, has) = (AppVersion, Store.GetLastSeenAppVersion(), File.Exists(WhatsNewPath));
+        if (ReleaseNotesCatalog.TryResolvePendingWhatsNew(cur, last, Store.HadExistingConfigOnLoad, has, out var entry)) return entry;
+        if (has) Fu.TryDelete(WhatsNewPath); if (!Eq(last, cur)) Store.SetLastSeenAppVersion(cur); return null;
     }
-
-    public void AcknowledgeWhatsNew(string? version = null)
-    {
-        FileUtils.TryDelete(Path.Combine(Store.RootDirectory, ReleaseNotesCatalog.PendingUpdateMarkerFileName));
-        var current = AppConstants.AppVersion;
-        var target = string.IsNullOrWhiteSpace(version) || UpdateService.CompareVersionTags(current, version) > 0
-            ? current
-            : version;
-        Store.SetLastSeenAppVersion(target);
+    public void AcknowledgeWhatsNew(string? version = null) {
+        Fu.TryDelete(WhatsNewPath); var cur = AppVersion;
+        Store.SetLastSeenAppVersion(Blank(version) || UpdateService.CompareVersionTags(cur, version) > 0 ? cur : version);
     }
-
-    public void Dispose()
-    {
-        ShutdownAsync().GetAwaiter().GetResult();
-        Operations.Dispose();
-        SystemProxy.Dispose();
-        Api.Dispose();
-        Core.Dispose();
+    public void Dispose() {
+        ShutdownAsync().GetAwaiter().GetResult(); Operations.Dispose(); SystemProxy.Dispose(); Api.Dispose(); Core.Dispose();
     }
 }

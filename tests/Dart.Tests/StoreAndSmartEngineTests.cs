@@ -185,7 +185,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
               "activeSub": "legacy-1",
               "selected": "🧠 Smart",
               "lastRunning": null,
-              "managedNodeOverride": "HK Legacy 01",
+              "managedNodeOverride": { "name": "HK Legacy 01", "group": "🧠 Smart" },
               "geoUpdatedAt_mihomo": null,
               "geoAttemptedAt_mihomo": 1700000000123.8,
               "ownedSystemProxyRestore": {
@@ -257,8 +257,9 @@ public sealed class StoreAndSmartEngineTests : IDisposable
               ],
               "clashRules": [
                 "DOMAIN-SUFFIX,youtube.com,Media",
-                { "logical": "AND", "parts": ["NETWORK,UDP", "DST-PORT,443"], "target": "REJECT" },
-                { "domain_suffix": ["cn"], "outbound": "direct" },
+                "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+                "DOMAIN-SUFFIX,cn,DIRECT",
+                { "ignoredObject": true },
                 "MATCH,🚀 Proxy"
               ]
             }
@@ -266,7 +267,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
 
         var legacyRulePayload = """
             {
-              "rule": ["DOMAIN-SUFFIX,cn,DIRECT"]
+              "rules": ["DOMAIN-SUFFIX,cn,DIRECT"]
             }
             """;
 
@@ -303,41 +304,8 @@ public sealed class StoreAndSmartEngineTests : IDisposable
     }
 
     [Fact]
-    public void AppStore_MigratesSchemaVersion0LegacySelectedObjectAndInlineSubscriptions()
+    public void AutoLaunchService_BuildTaskXml_PassesHiddenOnlyWhenSilentStartEnabled()
     {
-        var v0Dir = Path.Combine(_tempDir, "v0-migrate");
-        Directory.CreateDirectory(v0Dir);
-        File.WriteAllText(Path.Combine(v0Dir, "config.json"), """
-            {
-              "schemaVersion": 0,
-              "selected": { "subId": "v0-sub", "nodeName": "JP V0 Node" },
-              "settings": {
-                "testUrl": "https://www.gstatic.com/generate_204"
-              },
-              "subscriptions": [
-                {
-                  "id": "v0-sub",
-                  "name": "Inline V0",
-                  "nodes": [
-                    { "name": "JP V0 Node", "type": "ss", "server": "jp.example.com", "port": 8388, "cipher": "aes-128-gcm", "password": "pw" }
-                  ],
-                  "raw": "ss://inline-v0"
-                }
-              ]
-            }
-            """);
-
-        var store = new AppStore(v0Dir);
-        Assert.Equal("v0-sub", store.ActiveSubId);
-        Assert.Equal("JP V0 Node", store.SelectedNode);
-        Assert.Equal(AppConstants.DefaultTestUrl, store.GetSettings().TestUrl);
-        Assert.True(File.Exists(Path.Combine(v0Dir, "config.json.migration.bak")));
-
-        var sub = store.GetSubscription("v0-sub", includeRaw: true);
-        Assert.NotNull(sub);
-        Assert.Single(sub!.Nodes);
-        Assert.Equal("ss://inline-v0", sub.Raw);
-
         // Verify login auto-start XML passes --hidden only when SilentStart is enabled
         var silentXml = AutoLaunchService.BuildTaskXml(@"C:\App\Dart.exe", silent: true, elevated: false);
         var normalXml = AutoLaunchService.BuildTaskXml(@"C:\App\Dart.exe", silent: false, elevated: false);
@@ -346,33 +314,9 @@ public sealed class StoreAndSmartEngineTests : IDisposable
     }
 
     [Fact]
-    public void AuditFixes_MissingSchemaVersionMigrationOverflowClampAndNodeFingerprint()
+    public void AuditFixes_OverflowClampAndNodeFingerprint()
     {
-        // 1. Legacy config.json omitting schemaVersion completely must still trigger v0 migration
-        var omitDir = Path.Combine(_tempDir, "omit-schema-v0");
-        Directory.CreateDirectory(omitDir);
-        File.WriteAllText(Path.Combine(omitDir, "config.json"), """
-            {
-              "selected": { "subId": "legacy-omit", "nodeName": "Node 1" },
-              "subscriptions": [
-                {
-                  "id": "legacy-omit",
-                  "name": "Omitted Schema",
-                  "nodes": [
-                    { "name": "Node 1", "type": "ss", "server": "1.2.3.4", "port": 8388, "cipher": "aes-128-gcm", "password": "pw" }
-                  ]
-                }
-              ]
-            }
-            """);
-
-        var store = new AppStore(omitDir);
-        Assert.Equal("legacy-omit", store.ActiveSubId);
-        Assert.Equal("Node 1", store.SelectedNode);
-        Assert.True(File.Exists(Path.Combine(omitDir, "config.json.migration.bak")));
-        Assert.Equal("Omitted Schema", store.GetSubscriptionMetadata("legacy-omit")?.Name);
-
-        // 2. Large float values in subscription-userinfo & FlexibleInt64Converter clamp to long.MaxValue (not long.MinValue)
+        // 1. Large float values in subscription-userinfo & FlexibleInt64Converter clamp to long.MaxValue (not long.MinValue)
         var ui = Dart.Core.Parsers.SubscriptionService.ParseSubscriptionUserInfo("upload=1e30; download=0; total=9999999999999999999999");
         Assert.NotNull(ui);
         Assert.Equal(long.MaxValue, ui!.Upload);
@@ -548,16 +492,18 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Equal(Guid.Parse("0852f836-7a45-8746-4072-f9274bc31c13"), TunAdapterService.ComputeDeterministicWintunGuid("Dart TUN"));
         Assert.Equal(Guid.Parse("5045daf9-0d65-77bd-295f-b44f15309704"), TunAdapterService.ComputeDeterministicWintunGuid("Dart"));
 
-        // Request path validation blocks arbitrary executables and out-of-directory configs
+        // Request path validation blocks retired/arbitrary executables and out-of-directory configs
         var rtDir = Path.Combine(_tempDir, "runtime");
-        var mihomoDir = Path.Combine(rtDir, "mihomo");
-        Directory.CreateDirectory(mihomoDir);
-        var validBin = Path.Combine(mihomoDir, "mihomo.exe");
-        var validCfg = Path.Combine(mihomoDir, "config.yaml");
-        var evilBin = Path.Combine(mihomoDir, "cmd.exe");
+        var coreDir = Path.Combine(rtDir, "core");
+        Directory.CreateDirectory(coreDir);
+        var validBin = Path.Combine(coreDir, AppConstants.FletchBinaryName);
+        var validCfg = Path.Combine(coreDir, "config.yaml");
+        var retiredBin = Path.Combine(coreDir, "mihomo.exe");
+        var evilBin = Path.Combine(coreDir, "cmd.exe");
         var outsideCfg = Path.Combine(rtDir, "config.yaml");
         File.WriteAllText(validBin, "stub");
         File.WriteAllText(validCfg, "mixed-port: 7890");
+        File.WriteAllText(retiredBin, "stub");
         File.WriteAllText(evilBin, "stub");
         File.WriteAllText(outsideCfg, "mixed-port: 7890");
 
@@ -565,7 +511,16 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         {
             BinPath = validBin,
             ConfigYamlPath = validCfg,
-            CoreDataDirectory = mihomoDir,
+            CoreDataDirectory = coreDir,
+            RuntimeDirectory = rtDir,
+            EnableTun = true
+        }, out _));
+
+        Assert.False(Dart.Core.Runtime.ElevatedTunHelperServer.ValidateStartRequest(new Dart.Core.Runtime.TunHelperStartRequest
+        {
+            BinPath = retiredBin,
+            ConfigYamlPath = validCfg,
+            CoreDataDirectory = coreDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, out _));
@@ -574,7 +529,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         {
             BinPath = evilBin,
             ConfigYamlPath = validCfg,
-            CoreDataDirectory = mihomoDir,
+            CoreDataDirectory = coreDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, out _));
@@ -583,7 +538,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         {
             BinPath = validBin,
             ConfigYamlPath = outsideCfg,
-            CoreDataDirectory = mihomoDir,
+            CoreDataDirectory = coreDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, out _));
@@ -723,38 +678,47 @@ public sealed class StoreAndSmartEngineTests : IDisposable
     public void BoostAudit_DartTunServicePinningAndProtectedDirectoryAclWork()
     {
         var rtDir = Path.Combine(_tempDir, "svc-rt");
-        var mihomoDir = Path.Combine(rtDir, "mihomo");
+        var coreDir = Path.Combine(rtDir, "core");
         var pinnedDir = Path.Combine(_tempDir, "protected-svc");
-        Directory.CreateDirectory(mihomoDir);
+        Directory.CreateDirectory(coreDir);
         Directory.CreateDirectory(pinnedDir);
 
-        var cfg = Path.Combine(mihomoDir, "config.yaml");
+        var cfg = Path.Combine(coreDir, "config.yaml");
+        var pinnedFletch = Path.Combine(pinnedDir, AppConstants.FletchBinaryName);
         var pinnedMihomo = Path.Combine(pinnedDir, "mihomo.exe");
-        var clientEvil = Path.Combine(mihomoDir, "evil.exe");
+        var clientEvil = Path.Combine(coreDir, "evil.exe");
         File.WriteAllText(cfg, "mixed-port: 7890");
-        File.WriteAllText(pinnedMihomo, "pinned-stub");
+        File.WriteAllText(pinnedFletch, "pinned-stub");
+        File.WriteAllText(pinnedMihomo, "retired-stub");
         File.WriteAllText(clientEvil, "evil-stub");
 
-        // In LocalSystem service mode (pinnedCorePath set), client BinPath is ignored and pinned binary is validated
+        // In LocalSystem service mode (pinnedCorePath set), client BinPath is ignored and pinned fletch.exe is validated
         Assert.True(ElevatedTunHelperServer.ValidateStartRequest(new TunHelperStartRequest
         {
-            CoreType = AppConstants.CoreTypeMihomo,
             BinPath = clientEvil,
             ConfigYamlPath = cfg,
-            CoreDataDirectory = mihomoDir,
+            CoreDataDirectory = coreDir,
+            RuntimeDirectory = rtDir,
+            EnableTun = true
+        }, pinnedFletch, out _));
+
+        // Retired mihomo.exe and non-permitted pinned paths must be rejected
+        Assert.False(ElevatedTunHelperServer.ValidateStartRequest(new TunHelperStartRequest
+        {
+            BinPath = pinnedFletch,
+            ConfigYamlPath = cfg,
+            CoreDataDirectory = coreDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, pinnedMihomo, out _));
 
-        // Non-permitted pinned path must be rejected
         var badPinned = Path.Combine(pinnedDir, "cmd.exe");
         File.WriteAllText(badPinned, "stub");
         Assert.False(ElevatedTunHelperServer.ValidateStartRequest(new TunHelperStartRequest
         {
-            CoreType = AppConstants.CoreTypeMihomo,
-            BinPath = pinnedMihomo,
+            BinPath = pinnedFletch,
             ConfigYamlPath = cfg,
-            CoreDataDirectory = mihomoDir,
+            CoreDataDirectory = coreDir,
             RuntimeDirectory = rtDir,
             EnableTun = true
         }, badPinned, out _));
@@ -944,7 +908,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
     public void BoostAudit_CrashLogLevelTunDiagnosticsHttp200AndUwpSystemFilter()
     {
         // 1. Core unexpected exit logs at "error" level
-        Assert.Equal("error", CoreManager.DetectLogLevel("[gui] Mihomo process exited unexpectedly (code -1)."));
+        Assert.Equal("error", CoreManager.DetectLogLevel("[gui] Fletch process exited unexpectedly (code -1)."));
         Assert.Equal("error", CoreManager.DetectLogLevel("[gui] Elevated core process exited unexpectedly (code 1)."));
 
         // 2. Proxy CONNECT 200 parser accepts RFC 9112 empty reason-phrase
@@ -995,16 +959,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.DoesNotContain("geoUpdatedAt_mihomo", reserializedIndex);
         Assert.DoesNotContain("geoAttemptedAt_mihomo", reserializedIndex);
 
-        // 3. TunHelperStartRequest reads legacy "mihomoDirectory" into CoreDataDirectory and re-serializes cleanly
-        var legacyReqJson = """{"coreType":"fletch","binPath":"C:\\fletch.exe","configYamlPath":"C:\\config.yaml","mihomoDirectory":"C:\\runtime\\mihomo","runtimeDirectory":"C:\\runtime"}""";
-        var req = System.Text.Json.JsonSerializer.Deserialize(legacyReqJson, Dart.Core.Serialization.DartJsonContext.Default.TunHelperStartRequest);
-        Assert.NotNull(req);
-        Assert.Equal(@"C:\runtime\mihomo", req!.CoreDataDirectory);
-        var reserializedReq = System.Text.Json.JsonSerializer.Serialize(req, Dart.Core.Serialization.DartJsonContext.Default.TunHelperStartRequest);
-        Assert.Contains("\"coreDataDirectory\"", reserializedReq);
-        Assert.DoesNotContain("\"mihomoDirectory\"", reserializedReq);
-
-        // 4. SmartSelectionEngine migrates legacy "mihomo:{subId}:{testUrl}" context hash to "dart:{subId}:{testUrl}" in-place
+        // 3. SmartSelectionEngine migrates legacy "mihomo:{subId}:{testUrl}" context hash to "dart:{subId}:{testUrl}" in-place
         var smartDir = Path.Combine(_tempDir, "smart-legacy-hash");
         Directory.CreateDirectory(smartDir);
         const string subId = "sub-compat-1";
@@ -1052,23 +1007,33 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Contains(newHash, persistedState);
         Assert.DoesNotContain(legacyHash, persistedState);
 
-        // 5. CoreManager migrates legacy runtime\mihomo files into runtime\core
-        var migrateRoot = Path.Combine(_tempDir, "core-migrate");
-        var legacyRuntimeMihomo = Path.Combine(migrateRoot, "runtime", "mihomo");
+        // 4. CoreManager .retired-core-cleanup-v2 deletes legacy runtime\mihomo\ and retired runtime\core\ Mihomo/MMDB artifacts
+        var cleanupRoot = Path.Combine(_tempDir, "core-retired-cleanup");
+        var legacyRuntimeMihomo = Path.Combine(cleanupRoot, "runtime", "mihomo");
+        var runtimeCore = Path.Combine(cleanupRoot, "runtime", "core");
         Directory.CreateDirectory(legacyRuntimeMihomo);
-        var dummyDat = new byte[2048];
-        for (var i = 0; i < dummyDat.Length; i++)
-            dummyDat[i] = (byte)((i * 31 + 17) & 0xFF);
-        File.WriteAllBytes(Path.Combine(legacyRuntimeMihomo, "geoip.dat"), dummyDat);
-        File.WriteAllBytes(Path.Combine(legacyRuntimeMihomo, "geosite.dat"), dummyDat);
-        File.WriteAllText(Path.Combine(legacyRuntimeMihomo, "geodata-meta.json"), """{"geoip":{"etag":"v1"}}""");
+        Directory.CreateDirectory(runtimeCore);
+        File.WriteAllText(Path.Combine(legacyRuntimeMihomo, "mihomo.exe"), "old");
+        File.WriteAllText(Path.Combine(runtimeCore, "mihomo.exe"), "old");
+        File.WriteAllText(Path.Combine(runtimeCore, "country.mmdb"), "old");
+        File.WriteAllText(Path.Combine(runtimeCore, "ASN.mmdb"), "old");
+        File.WriteAllText(Path.Combine(runtimeCore, "geoip.dat"), "old");
+        File.WriteAllText(Path.Combine(runtimeCore, "geosite.dat"), "old");
+        File.WriteAllText(Path.Combine(runtimeCore, "geodata-meta.json"), """{"geoip":{"etag":"v1"}}""");
+        File.WriteAllText(Path.Combine(runtimeCore, AppConstants.FletchGeoDataFileName), "keep-fgd");
 
-        var migrateStore = new AppStore(migrateRoot);
-        using var migratedCore = new CoreManager(migrateStore, bundledBinDirectory: Path.Combine(_tempDir, "empty-bundled"));
-        Assert.Equal(Path.Combine(migrateRoot, "runtime", "core"), migratedCore.CoreDataDirectory);
-        Assert.True(File.Exists(Path.Combine(migratedCore.CoreDataDirectory, "geoip.dat")));
-        Assert.True(File.Exists(Path.Combine(migratedCore.CoreDataDirectory, "geosite.dat")));
-        Assert.True(File.Exists(Path.Combine(migratedCore.CoreDataDirectory, "geodata-meta.json")));
+        var cleanupStore = new AppStore(cleanupRoot);
+        using var cleanedCore = new CoreManager(cleanupStore, bundledBinDirectory: Path.Combine(_tempDir, "empty-bundled"));
+        Assert.Equal(runtimeCore, cleanedCore.CoreDataDirectory);
+        Assert.True(File.Exists(Path.Combine(cleanupRoot, "runtime", ".retired-core-cleanup-v2")));
+        Assert.False(Directory.Exists(legacyRuntimeMihomo));
+        Assert.False(File.Exists(Path.Combine(runtimeCore, "mihomo.exe")));
+        Assert.False(File.Exists(Path.Combine(runtimeCore, "country.mmdb")));
+        Assert.False(File.Exists(Path.Combine(runtimeCore, "ASN.mmdb")));
+        Assert.False(File.Exists(Path.Combine(runtimeCore, "geoip.dat")));
+        Assert.False(File.Exists(Path.Combine(runtimeCore, "geosite.dat")));
+        Assert.False(File.Exists(Path.Combine(runtimeCore, "geodata-meta.json")));
+        Assert.True(File.Exists(Path.Combine(runtimeCore, AppConstants.FletchGeoDataFileName)));
     }
 
     public void Dispose()

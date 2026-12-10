@@ -376,11 +376,12 @@ public sealed class UiLogicAndRegressionTests
                     Port = 443,
                     Uuid = "22222222-2222-2222-2222-222222222222",
                     Tls = true,
-                    Reality = new RealityOptions { PublicKey = "pub123", ShortId = "01ab" }
+                    Servername = "www.microsoft.com",
+                    Reality = new RealityOptions { PublicKey = "cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM", ShortId = "01ab" }
                 }
             ],
             ClashRules = parsedLegacyFp.ClashRules
-        }, new CoreConfigBuildOptions { Settings = new AppSettings { CoreType = AppConstants.CoreTypeMihomo }, HasGeoData = true });
+        }, new CoreConfigBuildOptions { Settings = new AppSettings(), HasGeoData = true });
         Assert.DoesNotContain("global-client-fingerprint:", builtLegacyFp.Yaml);
         Assert.Contains("client-fingerprint: firefox", builtLegacyFp.Yaml);
         Assert.Contains("client-fingerprint: safari", builtLegacyFp.Yaml);
@@ -428,20 +429,24 @@ public sealed class UiLogicAndRegressionTests
         Assert.Contains("RULE-SET,cncidr,DIRECT", builtRuleSet.Yaml);
         Assert.DoesNotContain("GEOIP,CN,DIRECT", builtRuleSet.Yaml);
 
-        // 8. TunStrictRoute defaults to true and respects false; TUN stack defaults to userspace gvisor (smoltcp on Fletch)
+        // 8. TunStrictRoute defaults to true and respects false; TUN stack defaults to userspace smoltcp on Fletch
         // to avoid Windows 11 24H2 kernel TCP/WFP 0x133 BSODs, while supporting explicit opt-in system stack & 9000 jumbo MTU
         var defOpts = new AppSettings();
         Assert.True(defOpts.TunStrictRoute);
-        Assert.Equal("gvisor", defOpts.TunStack);
+        Assert.Equal("smoltcp", defOpts.TunStack);
         Assert.Equal(1500, defOpts.TunMtu);
         Assert.Contains("strict-route: true", builtDefault.Yaml);
-        Assert.Contains("stack: gvisor", builtDefault.Yaml);
+        Assert.Contains("stack: smoltcp", builtDefault.Yaml);
         Assert.DoesNotContain("stack: mixed", builtDefault.Yaml);
 
         var repaired = new AppSettings { TunStack = "mixed", TunMtu = 0 };
         Assert.True(AppStore.RepairSettings(repaired));
-        Assert.Equal("gvisor", repaired.TunStack);
+        Assert.Equal("smoltcp", repaired.TunStack);
         Assert.Equal(1500, repaired.TunMtu);
+
+        var repairedGvisor = new AppSettings { TunStack = "gvisor" };
+        Assert.True(AppStore.RepairSettings(repairedGvisor));
+        Assert.Equal("smoltcp", repairedGvisor.TunStack);
 
         var builtJumboSystem = CoreConfigBuilder.Build(baseProfile, new CoreConfigBuildOptions
         {
@@ -520,16 +525,18 @@ public sealed class UiLogicAndRegressionTests
     [Fact]
     public void ReleaseNotesCatalog_BilingualWhatsNewAndFirstLaunchAfterUpdate()
     {
-        // 1. Current app version is 2.3.4; verify effective catalog resolution & bilingual zh/en content
+        // 1. Current app version is 3.0.0; verify effective catalog resolution & bilingual zh/en content
         var curVer = AppConstants.AppVersion;
-        Assert.Equal("2.3.4", curVer);
-        var hasCurrentEntry = ReleaseNotesCatalog.TryGetForVersion(curVer, out _);
-        var catalogVer = hasCurrentEntry ? curVer : "2.3.3";
-        Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion(curVer, out var effectiveEntry));
-        Assert.NotNull(effectiveEntry);
-        Assert.Equal(catalogVer, effectiveEntry!.Version);
-        Assert.True(ReleaseNotesCatalog.TryGetForVersion(catalogVer, out var entry));
+        Assert.Equal("3.0.0", curVer);
+        Assert.True(ReleaseNotesCatalog.TryGetForVersion(curVer, out var entry));
         Assert.NotNull(entry);
+        Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion(curVer, out var effectiveEntry));
+        Assert.Equal(curVer, effectiveEntry!.Version);
+        Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion("3.0.9", out var patchFallbackEntry));
+        Assert.Equal("3.0.0", patchFallbackEntry!.Version);
+        Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion("2.3.4", out var legacyPatchFallback));
+        Assert.Equal("2.3.3", legacyPatchFallback!.Version);
+        Assert.False(ReleaseNotesCatalog.TryGetEffectiveForVersion("4.0.0", out _));
         Assert.False(string.IsNullOrWhiteSpace(entry!.TitleZh));
         Assert.False(string.IsNullOrWhiteSpace(entry.TitleEn));
         Assert.False(string.IsNullOrWhiteSpace(entry.SubtitleZh));
@@ -543,12 +550,9 @@ public sealed class UiLogicAndRegressionTests
             Assert.Equal(sec.ItemsZh.Count, sec.ItemsEn.Count);
         }
 
-        // 1b. Recent releases list exposes prior 2.3.x entries (same major series) without legacy 1.x entries
-        var recentFrom233 = ReleaseNotesCatalog.GetRecentEntries("2.3.3");
-        Assert.Equal(["2.3.2", "2.3.1", "2.3.0"], recentFrom233.Select(r => r.Version).ToList());
+        // 1b. Recent releases list exposes prior 2.3.x entries without legacy 1.x entries
         var recent = ReleaseNotesCatalog.GetRecentEntries(curVer);
-        if (!hasCurrentEntry)
-            Assert.Equal(["2.3.3", "2.3.2", "2.3.1", "2.3.0"], recent.Select(r => r.Version).ToList());
+        Assert.Equal(["2.3.3", "2.3.2", "2.3.1", "2.3.0"], recent.Select(r => r.Version).ToList());
         foreach (var recentEntry in recent)
         {
             Assert.False(string.IsNullOrWhiteSpace(recentEntry.TitleZh));
@@ -566,19 +570,19 @@ public sealed class UiLogicAndRegressionTests
         }
         Assert.Empty(ReleaseNotesCatalog.GetRecentEntries("1.1.0"));
 
-        // 2. Pure decision matrix (including cross-version jump 2.3.2 -> 2.3.4 vs same-notes patch 2.3.3 -> 2.3.4)
+        // 2. Pure decision matrix (including future patch fallback 3.0.9 against 3.0.0 vs cross-major 2.3.4 -> 3.0.9)
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "1.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.2", hadExistingConfig: true, hasPendingUpdateMarker: false));
+        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.4", hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: true));
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: true));
-        if (!hasCurrentEntry)
-            Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.3", hadExistingConfig: true, hasPendingUpdateMarker: true));
+        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("3.0.9", "3.0.0", hadExistingConfig: true, hasPendingUpdateMarker: true));
+        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew("3.0.9", "2.3.4", hadExistingConfig: true, hasPendingUpdateMarker: false));
 
-        // 3. End-to-end AppStore + DartController lifecycle (fresh install vs upgrade from v1.0.0 vs patch upgrade from v2.3.3)
+        // 3. End-to-end AppStore + DartController lifecycle (fresh install vs upgrade from older version vs acknowledged repeat)
         var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-whatsnew-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempRoot);
         try
@@ -599,7 +603,7 @@ public sealed class UiLogicAndRegressionTests
                 Assert.True(upgCtrl.Store.HadExistingConfigOnLoad);
                 var pending = upgCtrl.PeekPendingWhatsNew();
                 Assert.NotNull(pending);
-                Assert.Equal(catalogVer, pending!.Version);
+                Assert.Equal(curVer, pending!.Version);
 
                 upgCtrl.AcknowledgeWhatsNew(pending.Version);
                 Assert.Null(upgCtrl.PeekPendingWhatsNew());
@@ -609,17 +613,6 @@ public sealed class UiLogicAndRegressionTests
             using (var secondLaunch = new DartController(upgradeDir))
             {
                 Assert.Null(secondLaunch.PeekPendingWhatsNew());
-            }
-
-            if (!hasCurrentEntry)
-            {
-                var patchDir = Path.Combine(tempRoot, "upgrade-from-233");
-                Directory.CreateDirectory(patchDir);
-                File.WriteAllText(Path.Combine(patchDir, "config.json"), """{"schemaVersion":4,"lastSeenAppVersion":"2.3.3","settings":{"language":"en"}}""");
-                using var patchCtrl = new DartController(patchDir);
-                Assert.True(patchCtrl.Store.HadExistingConfigOnLoad);
-                Assert.Null(patchCtrl.PeekPendingWhatsNew());
-                Assert.Equal(curVer, patchCtrl.Store.GetLastSeenAppVersion());
             }
         }
         finally
@@ -755,7 +748,7 @@ public sealed class UiLogicAndRegressionTests
         };
         var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
         {
-            Settings = new AppSettings { CoreType = AppConstants.CoreTypeFletch, MixedPort = 27896, ClashApiPort = 29096 },
+            Settings = new AppSettings { MixedPort = 27896, ClashApiPort = 29096 },
             Selected = "HK-01",
             ClashApiSecret = "sec-123",
             HasGeoData = false
@@ -764,22 +757,6 @@ public sealed class UiLogicAndRegressionTests
         Assert.DoesNotContain("external-ui", built.Yaml, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("zashboard", built.Yaml, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("external-controller", built.Yaml, StringComparison.Ordinal);
-
-        // Verify legacy runtime/ui/zashboard folder is cleaned up automatically on CoreManager startup
-        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-legacy-ui-{Guid.NewGuid():N}");
-        var legacyUiDir = Path.Combine(tempDir, "runtime", "ui", "zashboard");
-        Directory.CreateDirectory(legacyUiDir);
-        File.WriteAllText(Path.Combine(legacyUiDir, "index.html"), "<html>old</html>");
-        try
-        {
-            var store = new AppStore(tempDir);
-            using var core = new CoreManager(store, bundledBinDirectory: tempDir);
-            Assert.False(Directory.Exists(Path.Combine(tempDir, "runtime", "ui")));
-        }
-        finally
-        {
-            try { Directory.Delete(tempDir, recursive: true); } catch { }
-        }
     }
 
     [Fact]
@@ -1073,7 +1050,7 @@ public sealed class UiLogicAndRegressionTests
                 $"Content-Length: {bodyBytes.Length}\r\n" +
                 "Connection: close\r\n\r\n");
 
-            for (var handled = 0; handled < 2; handled++)
+            for (var handled = 0; handled < 3; handled++)
             {
                 using var client = await listener.AcceptTcpClientAsync(cts.Token);
                 using var stream = client.GetStream();
@@ -1097,31 +1074,35 @@ public sealed class UiLogicAndRegressionTests
 
         try
         {
-            using var ctrl = new DartController(tempRoot);
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
             var url = $"http://127.0.0.1:{port}/releases/latest";
 
-            var newer = await ctrl.Updates.CheckCoreVersionUpdateAsync(
-                AppConstants.CoreTypeFletch, "custom", "0.13.0", 0, cts.Token, overrideReleaseApiUrl: url);
+            var newer = await ctrl.Updates.CheckFletchCoreUpdateAsync(
+                "0.13.0", 0, cts.Token, overrideReleaseApiUrl: url);
             Assert.True(newer.HasUpdate);
             Assert.Equal("0.14.0", newer.LatestVersion);
 
-            var upToDate = await ctrl.Updates.CheckCoreVersionUpdateAsync(
-                AppConstants.CoreTypeFletch, "custom", "0.14.0", 0, cts.Token, overrideReleaseApiUrl: url);
+            var upToDate = await ctrl.Updates.CheckFletchCoreUpdateAsync(
+                "0.14.0", 0, cts.Token, overrideReleaseApiUrl: url);
             Assert.False(upToDate.HasUpdate);
 
-            // Empty current version should never report an update
-            var noVer = await ctrl.Updates.CheckCoreVersionUpdateAsync(
-                AppConstants.CoreTypeFletch, "custom", null, 0, cts.Token, overrideReleaseApiUrl: url);
-            Assert.False(noVer.HasUpdate);
+            // Empty current version reports an update (fresh install needed)
+            var noVer = await ctrl.Updates.CheckFletchCoreUpdateAsync(
+                null, 0, cts.Token, overrideReleaseApiUrl: url);
+            Assert.True(noVer.HasUpdate);
 
-            // Controller badge state reflects newer version, auto-clears once current version catches up or core switches
+            // Controller badge state reflects newer version, auto-clears once current version catches up or core is missing
             var stateEvents = 0;
             ctrl.StateChanged += () => stateEvents++;
-            ctrl.RecordDetectedCoreUpdate(AppConstants.CoreTypeFletch, newer.LatestVersion, "0.13.0");
+            ctrl.RecordDetectedCoreUpdate(newer.LatestVersion, "0.13.0");
             Assert.Equal(1, stateEvents);
-            Assert.Equal("0.14.0", ctrl.GetAvailableCoreUpdateVersion(AppConstants.CoreTypeFletch, "0.13.0"));
-            Assert.Null(ctrl.GetAvailableCoreUpdateVersion(AppConstants.CoreTypeFletch, "0.14.0"));
-            Assert.Null(ctrl.GetAvailableCoreUpdateVersion(AppConstants.CoreTypeMihomo, "0.13.0"));
+            Assert.Equal("0.14.0", ctrl.GetAvailableCoreUpdateVersion("0.13.0"));
+            Assert.Null(ctrl.GetAvailableCoreUpdateVersion("0.14.0"));
+            Assert.Null(ctrl.GetAvailableCoreUpdateVersion(null));
+
+            // Silent check clears detected update when no Fletch binary is installed
+            await ctrl.CheckCoreUpdateSilentlyAsync(skipInitialDelay: true, overrideReleaseApiUrl: url, ct: cts.Token);
+            Assert.Null(ctrl.GetAvailableCoreUpdateVersion("0.13.0"));
 
             await serverTask;
         }
@@ -1269,6 +1250,40 @@ public sealed class UiLogicAndRegressionTests
         finally
         {
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void FileUtils_TryNormalizeSafeOpenTarget_AllowsOnlyHttpsHttpAndExistingLocalDirectories()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-safeopen-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var tempExe = Path.Combine(tempDir, "dummy.exe");
+        File.WriteAllText(tempExe, "placeholder");
+        try
+        {
+            Assert.True(FileUtils.TryNormalizeSafeOpenTarget("https://github.com/example/releases/tag/v3.0.0", out var httpsUri));
+            Assert.Equal("https://github.com/example/releases/tag/v3.0.0", httpsUri);
+
+            Assert.True(FileUtils.TryNormalizeSafeOpenTarget("http://example.com/docs", out var httpUri));
+            Assert.Equal("http://example.com/docs", httpUri);
+
+            Assert.True(FileUtils.TryNormalizeSafeOpenTarget(tempDir, out var resolvedDir));
+            Assert.Equal(Path.GetFullPath(tempDir), resolvedDir);
+
+            Assert.False(FileUtils.TryNormalizeSafeOpenTarget(null, out _));
+            Assert.False(FileUtils.TryNormalizeSafeOpenTarget("   ", out _));
+            Assert.False(FileUtils.TryNormalizeSafeOpenTarget(Path.Combine(tempDir, "missing-dir"), out _));
+            Assert.False(FileUtils.TryNormalizeSafeOpenTarget(tempExe, out _));
+            Assert.False(FileUtils.TryNormalizeSafeOpenTarget("file:///C:/Windows/System32/calc.exe", out _));
+            Assert.False(FileUtils.TryNormalizeSafeOpenTarget(@"\\server\share\folder", out _));
+            Assert.False(FileUtils.TryNormalizeSafeOpenTarget("javascript:alert(1)", out _));
+            Assert.False(FileUtils.TryNormalizeSafeOpenTarget("ms-msdt:/id", out _));
+            Assert.False(FileUtils.TryNormalizeSafeOpenTarget("cmd://test", out _));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
 }

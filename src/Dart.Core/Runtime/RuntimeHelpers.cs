@@ -1,0 +1,338 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
+using System.Net;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using Dart.Core.Models;
+using static Dart.Core.Runtime.Rt;
+
+namespace Dart.Core.Runtime;
+
+internal static class Rt {
+    public const StringComparison IC = StringComparison.OrdinalIgnoreCase, Ord = StringComparison.Ordinal;
+    public static readonly StringComparer ScIc = StringComparer.OrdinalIgnoreCase, ScOrd = StringComparer.Ordinal;
+    public static readonly UTF8Encoding Utf8NoBom = new(false); public static readonly Encoding Utf8 = Encoding.UTF8;
+    public static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    public static bool HasText([NotNullWhen(true)] string? s) => !string.IsNullOrWhiteSpace(s);
+    public static bool Blank([NotNullWhen(false)] string? s) => string.IsNullOrWhiteSpace(s);
+    public static bool EqIc(string? a, string? b) => string.Equals(a, b, IC);
+    public static bool Eq(string? a, string? b) => string.Equals(a, b, Ord);
+    public static void Try(Action a) { try { a(); } catch { } }
+    public static T Try<T>(Func<T> a, T fb = default!) { try { return a(); } catch { return fb; } }
+    public static async Task TryAsync(Func<Task> a) { try { await CA(a()); } catch { } }
+    public static async Task<T?> TryAsync<T>(Func<Task<T>> a) { try { return await CA(a()); } catch { return default; } }
+    public static ConfiguredTaskAwaitable CA(Task t) => t.ConfigureAwait(false);
+    public static ConfiguredTaskAwaitable<T> CA<T>(Task<T> t) => t.ConfigureAwait(false);
+    public static ConfiguredValueTaskAwaitable CA(ValueTask t) => t.ConfigureAwait(false);
+    public static ConfiguredValueTaskAwaitable<T> CA<T>(ValueTask<T> t) => t.ConfigureAwait(false);
+    public static CancellationTokenSource TimeoutCts(int ms, CancellationToken ct = default) {
+        var c = CancellationTokenSource.CreateLinkedTokenSource(ct); c.CancelAfter(ms); return c;
+    }
+}
+public sealed class OperationSupersededException : OperationCanceledException {
+    private static string Msg(string lane) => $"Operation on lane '{lane}' was superseded by a newer request.";
+    public OperationSupersededException(string lane, CancellationToken token = default) : base(Msg(lane), token) { }
+    public OperationSupersededException(string lane, Exception innerException, CancellationToken token = default)
+        : base(Msg(lane), innerException, token) { }
+}
+public sealed class OperationCoordinator : IDisposable {
+    internal sealed class CtsSlot : IDisposable {
+        private readonly Lock _gate = new(); private readonly CancellationTokenSource _cts = new(); private bool _disposed;
+        public CancellationToken Token => _cts.Token; public bool IsCancellationRequested => _cts.IsCancellationRequested;
+        public Task TryCancelAsync() { lock (_gate) return _disposed || _cts.IsCancellationRequested
+            ? Task.CompletedTask : Try(_cts.CancelAsync, Task.CompletedTask); }
+        public void TryCancelSync() { lock (_gate) if (!_disposed && !_cts.IsCancellationRequested) Try(_cts.Cancel); }
+        public void Dispose() { lock (_gate) { if (_disposed) return; _disposed = true; _cts.Dispose(); } }
+    }
+    internal sealed class LaneState : IDisposable {
+        public readonly Lock Gate = new(); public readonly SemaphoreSlim Semaphore = new(1, 1);
+        public readonly List<CtsSlot> ActiveSlots = []; public int PendingCount;
+        public List<CtsSlot>? DetachAllSlots() {
+            lock (Gate) { if (ActiveSlots.Count == 0) return null; List<CtsSlot> c = [.. ActiveSlots]; ActiveSlots.Clear(); return c; }
+        }
+        public void Dispose() { if (DetachAllSlots() is { } s) foreach (var x in s) x.TryCancelSync(); Semaphore.Dispose(); }
+    }
+    public sealed class ExclusiveLaneGuard : IDisposable {
+        private readonly LaneState _state; internal readonly CtsSlot Slot;
+        private readonly CancellationTokenSource _linked; private int _released;
+        internal ExclusiveLaneGuard(LaneState s, CtsSlot sl, CancellationTokenSource lk) => (_state, Slot, _linked) = (s, sl, lk);
+        public CancellationToken Token => _linked.Token;
+        public void Dispose() {
+            if (Interlocked.Exchange(ref _released, 1) != 0) return;
+            Try(() => _state.Semaphore.Release()); lock (_state.Gate) _state.ActiveSlots.Remove(Slot);
+            _linked.Dispose(); Slot.Dispose(); Interlocked.Decrement(ref _state.PendingCount);
+        }
+    }
+    private readonly ConcurrentDictionary<string, LaneState> _lanes = new(ScOrd);
+    private readonly CancellationTokenSource _shutdownCts = new(); private volatile bool _disposed;
+    public CancellationToken ShutdownToken => _shutdownCts.Token;
+    public bool IsLaneBusy(string lane) => _lanes.TryGetValue(lane, out var s) && Volatile.Read(ref s.PendingCount) > 0;
+    public Task CancelLaneAsync(string lane) =>
+        _lanes.TryGetValue(lane, out var s) ? CancelSlotsAsync(s.DetachAllSlots()) : Task.CompletedTask;
+    public Task<T> RunLatestAsync<T>(string lane, Func<CancellationToken, Task<T>> work, CancellationToken ct = default) =>
+        RunCoreAsync(lane, work, true, true, ct);
+    public Task RunLatestAsync(string lane, Func<CancellationToken, Task> work, CancellationToken ct = default) =>
+        RunExclusiveAsync(lane, work, true, true, ct);
+    public Task RunExclusiveAsync(string lane, Func<CancellationToken, Task> work, bool cancelInFlight = false,
+        bool linkShutdown = true, CancellationToken ct = default) =>
+        RunCoreAsync<int>(lane, async t => { await CA(work(t)); return 0; }, cancelInFlight, linkShutdown, ct);
+    public async Task<IDisposable?> AcquireExclusiveGuardAsync(string lane, bool cancelInFlight = false,
+        int timeoutMs = Timeout.Infinite, CancellationToken ct = default) =>
+        await CA(AcquireCancellableGuardAsync(lane, cancelInFlight, timeoutMs, ct));
+    public Task<ExclusiveLaneGuard?> AcquireCancellableGuardAsync(string lane, bool cancelInFlight = false,
+        int timeoutMs = Timeout.Infinite, CancellationToken ct = default) =>
+        AcquireGuardCoreAsync(lane, cancelInFlight, true, timeoutMs, false, ct);
+    private static async Task CancelSlotsAsync(List<CtsSlot>? slots) {
+        if (slots != null) foreach (var s in slots) await CA(s.TryCancelAsync());
+    }
+    private bool IsSuperseded(CtsSlot slot, CancellationToken extCt, bool linkShutdown) =>
+        slot.IsCancellationRequested && !extCt.IsCancellationRequested && (!linkShutdown || !_shutdownCts.IsCancellationRequested);
+    public async Task BeginShutdownAsync() {
+        if (_disposed) return; await CA(TryAsync(_shutdownCts.CancelAsync));
+        foreach (var s in _lanes.Values) await CA(CancelSlotsAsync(s.DetachAllSlots()));
+    }
+    private async Task<ExclusiveLaneGuard?> AcquireGuardCoreAsync(
+        string lane, bool cancelInFlight, bool linkShutdown, int timeoutMs, bool throwOnSuperseded, CancellationToken ct) {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var state = _lanes.GetOrAdd(lane, static _ => new LaneState()); Interlocked.Increment(ref state.PendingCount);
+        var slot = new CtsSlot(); CancellationTokenSource? linked = null; var acquired = false;
+        try {
+            List<CtsSlot>? prev = null;
+            lock (state.Gate) {
+                if (cancelInFlight && state.ActiveSlots.Count > 0) { prev = [.. state.ActiveSlots]; state.ActiveSlots.Clear(); }
+                state.ActiveSlots.Add(slot);
+            }
+            await CA(CancelSlotsAsync(prev));
+            linked = linkShutdown ? CancellationTokenSource.CreateLinkedTokenSource(slot.Token, ct, _shutdownCts.Token)
+                : CancellationTokenSource.CreateLinkedTokenSource(slot.Token, ct);
+            try { acquired = await CA(state.Semaphore.WaitAsync(timeoutMs, linked.Token)); }
+            catch (OperationCanceledException ex) when (throwOnSuperseded && IsSuperseded(slot, ct, linkShutdown)) {
+                throw new OperationSupersededException(lane, ex, slot.Token);
+            }
+            return acquired ? new ExclusiveLaneGuard(state, slot, linked) : null;
+        } finally {
+            if (!acquired) {
+                lock (state.Gate) state.ActiveSlots.Remove(slot);
+                linked?.Dispose(); slot.Dispose(); Interlocked.Decrement(ref state.PendingCount);
+            }
+        }
+    }
+    private async Task<T> RunCoreAsync<T>(
+        string lane, Func<CancellationToken, Task<T>> work, bool cancelInFlight, bool linkShutdown, CancellationToken ct) {
+        using var g = (await CA(AcquireGuardCoreAsync(lane, cancelInFlight, linkShutdown, Timeout.Infinite, true, ct)))!;
+        if (g.Slot.IsCancellationRequested) throw new OperationSupersededException(lane, g.Slot.Token);
+        try { return await CA(work(g.Token)); }
+        catch (OperationCanceledException ex) when (IsSuperseded(g.Slot, ct, linkShutdown))
+            { throw new OperationSupersededException(lane, ex, g.Slot.Token); }
+    }
+    public void Dispose() {
+        if (_disposed) return; _disposed = true; Try(_shutdownCts.Cancel);
+        foreach (var s in _lanes.Values) s.Dispose(); _lanes.Clear(); _shutdownCts.Dispose();
+    }
+}
+
+public sealed class AutoNodeSelector {
+    public const int DefaultSwitchToleranceMs = 30; public const double DefaultSwitchToleranceRatio = 0.15;
+    public const long DefaultSampleTtlMs = 300_000;
+    private readonly Lock _gate = new(); private int _cursor;
+    private readonly Dictionary<string, (int? DelayMs, long ObservedAtMs)> _samples = new(ScOrd);
+    public void Reset() { lock (_gate) { _samples.Clear(); _cursor = 0; } }
+    public void RecordSamples(IEnumerable<(string Name, int? Delay)> samples, long nowMs) {
+        lock (_gate) foreach (var (n, d) in samples) if (HasText(n)) _samples[n] = (d is > 0 ? d : null, nowMs);
+    }
+    public List<string> BuildProbeBatch(IReadOnlyList<string> routableNodes, string? currentNode, string? pinnedNode,
+        bool forceAll, int? maxBatchOverride = null) {
+        var count = routableNodes.Count; if (count == 0) return [];
+        var def = forceAll || count <= 16 ? count : Math.Max(16, (count + 9) / 10);
+        var size = !forceAll && maxBatchOverride is > 0 ? Math.Min(count, maxBatchOverride.Value) : def;
+        var batch = new List<string>(size + 2); HashSet<string> seen = new(ScOrd);
+        foreach (var p in (ReadOnlySpan<string?>)[currentNode, pinnedNode])
+            if (HasText(p) && routableNodes.Contains(p, ScOrd) && seen.Add(p)) batch.Add(p);
+        lock (_gate) {
+            if (_cursor >= count) _cursor = 0; var inspected = 0;
+            while (batch.Count < size && inspected < count)
+                if (routableNodes[(_cursor + inspected++) % count] is var c && seen.Add(c)) batch.Add(c);
+            _cursor = (_cursor + Math.Max(1, inspected)) % count;
+        }
+        return batch;
+    }
+    public string? ChooseTargetNode(IReadOnlyList<string> routableNodes, string? currentNode, long nowMs,
+        int toleranceMs = DefaultSwitchToleranceMs, double toleranceRatio = DefaultSwitchToleranceRatio,
+        long sampleTtlMs = DefaultSampleTtlMs) {
+        if (routableNodes.Count == 0) return null;
+        lock (_gate) {
+            string? best = null; int bestDelay = int.MaxValue; int? curDelay = null;
+            foreach (var name in routableNodes) {
+                if (!_samples.TryGetValue(name, out var s) || nowMs - s.ObservedAtMs > sampleTtlMs) continue;
+                if (!string.IsNullOrEmpty(currentNode) && Eq(name, currentNode)) curDelay = s.DelayMs;
+                if (s.DelayMs is > 0 and var d && d < bestDelay) (bestDelay, best) = (d, name);
+            }
+            return best == null || curDelay is not > 0 || Eq(best, currentNode)
+                || bestDelay + Math.Max(toleranceMs, (int)Math.Round(curDelay.Value * toleranceRatio)) <= curDelay.Value
+                ? best : currentNode;
+        }
+    }
+}
+public enum LogWindowSyncKind { Clear, AppendTail, PrependHead, SlideRingBuffer, FullRebind }
+public readonly record struct LogWindowSlice(int WindowStart, int VisibleCount, int HiddenEarlierCount);
+public readonly record struct LogWindowSyncPlan(
+    LogWindowSyncKind Kind, int RemoveFromHeadCount = 0, int PrependCount = 0, int AppendFromOffset = 0);
+public static class LogWindowPlanner {
+    public static LogWindowSlice ComputeSlice(int totalCount, int visibleLimit) => totalCount <= 0 ? new(0, 0, 0)
+        : Math.Max(0, totalCount - Math.Max(1, visibleLimit)) is var st ? new(st, totalCount - st, st) : default;
+    public static LogWindowSyncPlan PlanSync(IReadOnlyList<long> currentSequences, IReadOnlyList<LogEntry> entries,
+        int windowStart, int visibleCount, bool sameFilterAndStyle) {
+        if (visibleCount <= 0) return new(LogWindowSyncKind.Clear);
+        var n = currentSequences.Count; if (!sameFilterAndStyle || n == 0) return new(LogWindowSyncKind.FullRebind);
+        long c0 = currentSequences[0], cL = currentSequences[^1];
+        long n0 = entries[windowStart].Sequence, nL = entries[windowStart + visibleCount - 1].Sequence;
+        if (visibleCount >= n && c0 == n0 && cL == entries[windowStart + n - 1].Sequence)
+            return new(LogWindowSyncKind.AppendTail, AppendFromOffset: n);
+        if (visibleCount > n && visibleCount - n is var pre && c0 == entries[windowStart + pre].Sequence && cL == nL)
+            return new(LogWindowSyncKind.PrependHead, PrependCount: pre);
+        if (n0 > c0 && n0 <= cL)
+            for (var sh = 1; sh < n; sh++) {
+                if (currentSequences[sh] != n0) continue; var ov = n - sh;
+                if (ov <= visibleCount && cL == entries[windowStart + ov - 1].Sequence)
+                    return new(LogWindowSyncKind.SlideRingBuffer, RemoveFromHeadCount: sh, AppendFromOffset: ov);
+                break;
+            }
+        return new(LogWindowSyncKind.FullRebind);
+    }
+}
+public static class ConnectionAnalytics {
+    private enum SortField { Time, DownRate, UpRate, DownTotal, UpTotal, Duration }
+    private static ReadOnlySpan<ConnectionItem> AsSpan(IEnumerable<ConnectionItem> src) => src switch {
+        List<ConnectionItem> list => CollectionsMarshal.AsSpan(list),
+        ConnectionItem[] arr => arr, _ => CollectionsMarshal.AsSpan([.. src])
+    };
+    public static string GetProcessName(ConnectionItem c) => c.CachedProcessName ??=
+        (HasText(c.Metadata.Process) ? c.Metadata.Process : c.Metadata.ProcessPath) is var r && HasText(r)
+            ? Path.GetFileName(r.Trim()) : "";
+    public static string GetHostOrIp(ConnectionItem c) =>
+        c.CachedHostOrIp ??= HasText(c.Metadata.Host) ? c.Metadata.Host.Trim() : c.Metadata.DestinationIp.Trim();
+    internal static long EnsureStartTicks(ConnectionItem c) => c.StartTicks != long.MinValue ? c.StartTicks : c.StartTicks =
+        HasText(c.Start) && DateTimeOffset.TryParse(c.Start, CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dto) ? dto.UtcTicks : 0L;
+    public static long GetDurationSeconds(ConnectionItem c, DateTimeOffset nowUtc) => GetDurationSeconds(c, nowUtc.UtcTicks);
+    private static long GetDurationSeconds(ConnectionItem c, long nowTicks) => EnsureStartTicks(c) is <= 0 ? 0 : Math.Max(0,
+        ((c.ClosedAtUnixMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(c.ClosedAtUnixMs).UtcTicks : nowTicks) - c.StartTicks)
+        / TimeSpan.TicksPerSecond);
+    public static string FormatDuration(long seconds) => Math.Max(0, seconds) switch {
+        < 60 and var s => $"{s}s", < 3600 and var s => $"{s / 60}m {s % 60:00}s", var s => $"{s / 3600}h {s % 3600 / 60:00}m"
+    };
+    private static int CompareStart(ConnectionItem a, ConnectionItem b) => EnsureStartTicks(a).CompareTo(EnsureStartTicks(b))
+        is not 0 and var c ? c : string.CompareOrdinal(a.Start ?? "", b.Start ?? "");
+    private static int CompareTime(ConnectionItem a, ConnectionItem b) => CompareStart(a, b) is not 0 and var c ? c
+        : a.ClosedAtUnixMs > 0 && b.ClosedAtUnixMs > 0 ? a.ClosedAtUnixMs.CompareTo(b.ClosedAtUnixMs)
+        : a.ClosedAtUnixMs == b.ClosedAtUnixMs ? 0 : a.ClosedAtUnixMs == 0 ? 1 : -1;
+    public static string ClassifyRoute(ConnectionItem c) {
+        if (c.CachedRoute != null) return c.CachedRoute;
+        var chains = CollectionsMarshal.AsSpan(c.Chains);
+        for (var i = 0; i <= chains.Length; i++) {
+            var tok = i < chains.Length ? chains[i] : c.Rule; if (Blank(tok)) continue; var t = tok.AsSpan().Trim();
+            if (t.Equals("reject", IC) || t.Equals("reject-drop", IC) || t.Equals("block", IC)) return c.CachedRoute = "reject";
+            if (t.Equals("direct", IC)) return c.CachedRoute = "direct";
+        }
+        return c.CachedRoute = "proxy";
+    }
+    public static string GetPrimaryOutbound(ConnectionItem c) {
+        if (c.CachedOutbound != null) return c.CachedOutbound;
+        foreach (var ch in CollectionsMarshal.AsSpan(c.Chains)) if (HasText(ch)) return c.CachedOutbound = ch.Trim();
+        return c.CachedOutbound = ClassifyRoute(c) switch { "direct" => "DIRECT", "reject" => "REJECT", _ => "-" };
+    }
+    public static bool IsDomainHost(string? host, out string normalizedDomain) {
+        var t = (host ?? "").AsSpan().Trim().Trim("[]").Trim('.');
+        normalizedDomain = t.IsEmpty || IPAddress.TryParse(t, out _) ? "" : t.ToString(); return normalizedDomain.Length > 0;
+    }
+    public static bool TryNormalizeIp(string? rawIp, out IPAddress? parsed) {
+        var c = (rawIp ?? "").AsSpan().Trim().Trim("[]"); if (c.IndexOf('%') is > 0 and var z) c = c[..z];
+        return IPAddress.TryParse(c, out parsed);
+    }
+    public static bool MatchesFilters(
+        ConnectionItem c, string query, string netFilter, string routeFilter, string outboundFilter) {
+        var m = c.Metadata;
+        if ((!string.IsNullOrEmpty(netFilter) && !EqIc(m.Network, netFilter))
+            || (!string.IsNullOrEmpty(routeFilter) && ClassifyRoute(c) != routeFilter)) return false;
+        var chains = CollectionsMarshal.AsSpan(c.Chains);
+        if (!string.IsNullOrEmpty(outboundFilter)) {
+            var ok = chains.Length == 0 && EqIc(GetPrimaryOutbound(c), outboundFilter);
+            for (var i = 0; i < chains.Length && !ok; i++) ok = chains[i].AsSpan().Trim().Equals(outboundFilter, IC);
+            if (!ok) return false;
+        }
+        if (string.IsNullOrEmpty(query) || m.Host.Contains(query, IC) || m.DestinationIp.Contains(query, IC)
+            || m.DestinationPort.Contains(query, IC) || m.SourceIp.Contains(query, IC) || m.Process.Contains(query, IC)
+            || m.ProcessPath.Contains(query, IC) || c.Rule.Contains(query, IC) || c.RulePayload.Contains(query, IC)) return true;
+        foreach (var ch in chains) if (ch.Contains(query, IC)) return true; return false;
+    }
+    public static List<ConnectionItem> SortConnections(
+        IEnumerable<ConnectionItem> items, string sortBy, bool descending, DateTimeOffset nowUtc) {
+        List<ConnectionItem> list = [.. items]; var span = CollectionsMarshal.AsSpan(list);
+        foreach (var item in span) EnsureStartTicks(item);
+        span.Sort(new ConnectionComparer(sortBy switch {
+            "downRate" => SortField.DownRate, "upRate" => SortField.UpRate, "downTotal" => SortField.DownTotal,
+            "upTotal" => SortField.UpTotal, "duration" => SortField.Duration, _ => SortField.Time
+        }, descending, nowUtc.UtcTicks)); return list;
+    }
+    public static List<(string Name, int Count)> CollectDistinctOutbounds(IEnumerable<ConnectionItem> items) {
+        Dictionary<string, (string Name, int Count)> counts = new(ScIc);
+        foreach (var c in AsSpan(items)) {
+            var ob = GetPrimaryOutbound(c); if (Blank(ob) || ob == "-") continue;
+            ref var e = ref CollectionsMarshal.GetValueRefOrAddDefault(counts, ob, out var ex);
+            e = ex ? (e.Name, e.Count + 1) : (ob, 1);
+        }
+        List<(string Name, int Count)> res = [.. counts.Values];
+        CollectionsMarshal.AsSpan(res).Sort(static (a, b) =>
+            b.Count != a.Count ? b.Count.CompareTo(a.Count) : ScIc.Compare(a.Name, b.Name)); return res;
+    }
+    public static List<ConnectionGroupStat> Aggregate(IEnumerable<ConnectionItem> activeRows, IEnumerable<ConnectionItem> closedRows,
+        bool includeClosed, string groupBy, string query, string netFilter, string routeFilter, string outboundFilter) =>
+        AggregateWithCounts(activeRows, closedRows, includeClosed, groupBy, query, netFilter, routeFilter, outboundFilter).Groups;
+    public static (List<ConnectionGroupStat> Groups, int MatchedCount, int TcpCount, int UdpCount) AggregateWithCounts(
+        IEnumerable<ConnectionItem> activeRows, IEnumerable<ConnectionItem> closedRows, bool includeClosed,
+        string groupBy, string query, string netFilter, string routeFilter, string outboundFilter) {
+        var closedSpan = includeClosed ? AsSpan(closedRows) : default;
+        var seen = !closedSpan.IsEmpty ? new HashSet<string>(ScOrd) : null;
+        Dictionary<string, ConnectionGroupStat> buckets = new(ScIc);
+        var mode = groupBy switch { "host" => 1, "rule" => 2, "process" => 3, _ => 0 };
+        long grand = 0; int matched = 0, tcp = 0, udp = 0;
+        void Process(ReadOnlySpan<ConnectionItem> rows) {
+            foreach (var c in rows) {
+                if ((seen != null && !string.IsNullOrEmpty(c.Id) && !seen.Add(c.Id))
+                    || !MatchesFilters(c, query, netFilter, routeFilter, outboundFilter)) continue;
+                matched++; if (EqIc(c.Metadata.Network, "tcp")) tcp++; else if (EqIc(c.Metadata.Network, "udp")) udp++;
+                var key = (mode switch { 1 => GetHostOrIp(c), 2 => c.Rule.Trim(), 3 => GetProcessName(c),
+                    _ => GetPrimaryOutbound(c) }) ?? "";
+                ref var st = ref CollectionsMarshal.GetValueRefOrAddDefault(buckets, key, out var ex);
+                if (!ex) st = new() { Key = key, DisplayName = key }; st!.ConnectionCount++;
+                if (c.ClosedAtUnixMs == 0) { st.ActiveCount++; st.DownloadRate += c.DownloadRate; st.UploadRate += c.UploadRate; }
+                st.Download += c.Download; st.Upload += c.Upload; grand += c.Download + c.Upload;
+            }
+        }
+        Process(AsSpan(activeRows)); if (!closedSpan.IsEmpty) Process(closedSpan);
+        List<ConnectionGroupStat> res = [.. buckets.Values]; var span = CollectionsMarshal.AsSpan(res);
+        span.Sort(static (a, b) => (b.Download + b.Upload).CompareTo(a.Download + a.Upload) is not 0 and var c1 ? c1
+            : (b.DownloadRate + b.UploadRate).CompareTo(a.DownloadRate + a.UploadRate) is not 0 and var c2 ? c2
+            : b.ConnectionCount.CompareTo(a.ConnectionCount) is not 0 and var c3 ? c3 : ScIc.Compare(a.Key, b.Key));
+        foreach (var s in span) s.TrafficShare = grand > 0 ? (double)(s.Download + s.Upload) / grand
+            : matched > 0 ? (double)s.ConnectionCount / matched : 0.0;
+        return (res, matched, tcp, udp);
+    }
+    private readonly struct ConnectionComparer(SortField field, bool desc, long nowTicks) : IComparer<ConnectionItem> {
+        public int Compare(ConnectionItem? a, ConnectionItem? b) {
+            if (ReferenceEquals(a, b)) return 0; if (a is null || b is null) return a is null ? -1 : 1;
+            var cmp = field switch {
+                SortField.DownRate => a.DownloadRate.CompareTo(b.DownloadRate),
+                SortField.UpRate => a.UploadRate.CompareTo(b.UploadRate), SortField.DownTotal => a.Download.CompareTo(b.Download),
+                SortField.UpTotal => a.Upload.CompareTo(b.Upload),
+                SortField.Duration => GetDurationSeconds(a, nowTicks).CompareTo(GetDurationSeconds(b, nowTicks)),
+                _ => CompareTime(a, b)
+            };
+            if (cmp != 0) return desc ? -cmp : cmp;
+            if ((a.Download + a.Upload).CompareTo(b.Download + b.Upload) is not 0 and var tc) return desc ? -tc : tc;
+            return CompareStart(a, b) is not 0 and var sc ? -sc : string.CompareOrdinal(b.Id, a.Id);
+        }
+    }
+}

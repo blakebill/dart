@@ -11,387 +11,184 @@ using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
 using Microsoft.Windows.AppNotifications;
 using Velopack;
+using static Dart.App.Services.VelopackLifecycle;
 
 namespace Dart.App;
 
-/// <summary>
-/// Single-instanced WinUI 3 entry point following windows-apps-develop.pdf
-/// ("Create a single-instanced WinUI 3 app with C#", pp. 166-171, and "App notifications", p. 2105).
-/// </summary>
-public static partial class Program
-{
-    private const uint CWMO_DEFAULT = 0;
-
-    [LibraryImport("kernel32.dll", EntryPoint = "CreateEventW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-    private static partial nint CreateEvent(
-        nint lpEventAttributes,
-        [MarshalAs(UnmanagedType.Bool)] bool bManualReset,
-        [MarshalAs(UnmanagedType.Bool)] bool bInitialState,
-        string? lpName);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetEvent(nint hEvent);
-
-    [LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool CloseHandle(nint hObject);
-
+public static partial class Program {
     [LibraryImport("ole32.dll")]
     private static partial uint CoWaitForMultipleObjects(
-        uint dwFlags,
-        uint dwMilliseconds,
-        uint nHandles,
-        ref nint pHandles,
-        out uint dwIndex);
+        uint dwFlags, uint dwMilliseconds, uint nHandles, ref nint pHandles, out uint dwIndex);
 
     private static readonly Lock ActivationGate = new();
     private static readonly SecurityIdentifier BuiltinAdminsSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
-    private static Mutex? _fallbackMutex;
-    private static EventWaitHandle? _showWindowEvent;
-    private static App? _runningApp;
-    private static bool _hasPendingActivation;
-    private static string? _pendingActivationTab;
-    private static string? _coldNotificationTab;
+    private static Mutex? _fallbackMutex; private static EventWaitHandle? _showWindowEvent; private static App? _runningApp;
+    private static bool _hasPendingActivation; private static string? _pendingActivationTab, _coldNotificationTab;
 
-    internal static bool TryConsumePendingActivation(out string? tab)
-    {
-        lock (ActivationGate)
-        {
-            if (!_hasPendingActivation)
-            {
-                tab = null;
-                return false;
-            }
-            _hasPendingActivation = false;
-            tab = _pendingActivationTab;
-            _pendingActivationTab = null;
+    internal static bool TryConsumePendingActivation(out string? tab) {
+        lock (ActivationGate) {
+            if (!_hasPendingActivation) { tab = null; return false; }
+            (_hasPendingActivation, tab, _pendingActivationTab) = (false, _pendingActivationTab, null);
             return true;
         }
     }
 
+    private static string? FindCliValue(string[] parts, string flag) {
+        for (var i = 0; i < parts.Length - 1; i++)
+            if (string.Equals(parts[i], flag, StringComparison.OrdinalIgnoreCase)) return parts[i + 1].Trim('"');
+        return null;
+    }
+
     [STAThread]
-    public static int Main(string[] args)
-    {
+    public static int Main(string[] args) {
         if (Dart.Core.Runtime.ElevatedTunHelperServer.IsHelperInvocation(args))
             return Dart.Core.Runtime.ElevatedTunHelperServer.Run(args);
+        if (LegacyInstallMigrationService.IsCleanupHelperInvocation(args)) return LegacyInstallMigrationService.RunCleanupHelper(args);
 
-        if (LegacyInstallMigrationService.IsCleanupHelperInvocation(args))
-            return LegacyInstallMigrationService.RunCleanupHelper(args);
-
-        var uiSelfTestMode = false;
-        string? uiSelfTestReportPath = null;
-        var startHidden = false;
-        string? customDataDir = null;
-        string? initialTab = null;
-
-        for (var i = 0; i < args.Length; i++)
-        {
+        bool uiSelfTestMode = false, startHidden = false;
+        string? reportPath = null, customDataDir = FindCliValue(args, "--data-dir"), initialTab = FindCliValue(args, "--tab");
+        for (var i = 0; i < args.Length; i++) {
             var arg = args[i];
-            if (string.Equals(arg, "--ui-selftest", StringComparison.OrdinalIgnoreCase))
-            {
+            if (string.Equals(arg, "--ui-selftest", StringComparison.OrdinalIgnoreCase)) {
                 uiSelfTestMode = true;
-                if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
-                    uiSelfTestReportPath = args[++i];
-            }
-            else if (arg.StartsWith("--ui-selftest=", StringComparison.OrdinalIgnoreCase))
-            {
-                uiSelfTestMode = true;
-                uiSelfTestReportPath = arg["--ui-selftest=".Length..].Trim('"');
-            }
-            else if (string.Equals(arg, "--hidden", StringComparison.OrdinalIgnoreCase))
-                startHidden = true;
-            else if (i + 1 < args.Length && string.Equals(arg, "--data-dir", StringComparison.OrdinalIgnoreCase))
-                customDataDir = args[++i];
-            else if (i + 1 < args.Length && string.Equals(arg, "--tab", StringComparison.OrdinalIgnoreCase))
-                initialTab = args[++i];
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal)) reportPath = args[++i];
+            } else if (arg.StartsWith("--ui-selftest=", StringComparison.OrdinalIgnoreCase))
+                (uiSelfTestMode, reportPath) = (true, arg["--ui-selftest=".Length..].Trim('"'));
+            else if (string.Equals(arg, "--hidden", StringComparison.OrdinalIgnoreCase)) startHidden = true;
         }
 
         if (!uiSelfTestMode)
-        {
-            try
-            {
-                VelopackApp.Build()
-                    .SetArgs(args)
-                    .OnAfterInstallFastCallback(v => VelopackLifecycle.OnAfterInstall(v.ToString()))
-                    .OnAfterUpdateFastCallback(v => VelopackLifecycle.OnAfterUpdate(v.ToString()))
-                    .OnBeforeUninstallFastCallback(v => VelopackLifecycle.OnBeforeUninstall(v.ToString()))
-                    .OnFirstRun(v => VelopackLifecycle.OnFirstRun(v.ToString()))
-                    .Run();
-            }
-            catch (Exception ex)
-            {
-                VelopackLifecycle.Log($"Velopack initialization warning: {ex.Message}");
-            }
-        }
+            try {
+                VelopackApp.Build().SetArgs(args)
+                    .OnAfterInstallFastCallback(v => OnAfterInstall(v.ToString()))
+                    .OnAfterUpdateFastCallback(v => OnAfterUpdate(v.ToString()))
+                    .OnBeforeUninstallFastCallback(v => OnBeforeUninstall(v.ToString()))
+                    .OnFirstRun(v => OnFirstRun(v.ToString())).Run();
+            } catch (Exception ex) { Log($"Velopack initialization warning: {ex.Message}"); }
 
         AdminService.WaitForPreviousInstanceIfRequested(args);
-
-        string? autoSelfTestDataDir = null;
-        if (uiSelfTestMode && string.IsNullOrWhiteSpace(customDataDir))
-        {
-            autoSelfTestDataDir = Path.Combine(Path.GetTempPath(), $"dart-ui-selftest-{Guid.NewGuid():N}");
-            Directory.CreateDirectory(autoSelfTestDataDir);
-            customDataDir = autoSelfTestDataDir;
+        string? autoSelfTestDir = null;
+        if (uiSelfTestMode && string.IsNullOrWhiteSpace(customDataDir)) {
+            customDataDir = autoSelfTestDir = Path.Combine(Path.GetTempPath(), $"dart-ui-selftest-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(autoSelfTestDir);
         }
 
         var scopeSuffix = string.IsNullOrWhiteSpace(customDataDir)
-            ? ""
-            : "_" + FileUtils.Sha256Hex(Path.GetFullPath(customDataDir))[..12];
-
+            ? "" : "_" + FileUtils.Sha256Hex(Path.GetFullPath(customDataDir))[..12];
         WinRT.ComWrappersSupport.InitializeComWrappers();
-
         _showWindowEvent = CreateOrOpenCrossElevationEvent(AppConstants.ShowWindowEventName + scopeSuffix);
+        if (!uiSelfTestMode && DecideRedirection(scopeSuffix, startHidden)) { _showWindowEvent?.Dispose(); return 0; }
+        if (!uiSelfTestMode) AppNotificationService.InitializeEarly(!string.IsNullOrWhiteSpace(customDataDir));
 
-        if (!uiSelfTestMode && DecideRedirection(scopeSuffix, startHidden))
-        {
-            _showWindowEvent?.Dispose();
-            return 0;
-        }
-
-        // Register unpackaged AppNotificationManager ONLY in the surviving primary instance so short-lived
-        // secondary processes never unregister or overwrite the primary instance's COM notification handler.
-        if (!uiSelfTestMode)
-            AppNotificationService.InitializeEarly(isCustomDataDir: !string.IsNullOrWhiteSpace(customDataDir));
-
-        var resolvedInitialTab = !string.IsNullOrWhiteSpace(_coldNotificationTab) ? _coldNotificationTab : initialTab;
-        var exitCode = 0;
-
-        try
-        {
-            Application.Start(_ =>
-            {
-                SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
-                var app = new App(startHidden, _showWindowEvent, customDataDir, resolvedInitialTab, uiSelfTestMode, uiSelfTestReportPath);
+        var resolvedTab = !string.IsNullOrWhiteSpace(_coldNotificationTab) ? _coldNotificationTab : initialTab; var exitCode = 0;
+        try {
+            Application.Start(_ => {
+                var ctx = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
+                SynchronizationContext.SetSynchronizationContext(ctx);
+                var app = new App(startHidden, _showWindowEvent, customDataDir, resolvedTab, uiSelfTestMode, reportPath);
                 lock (ActivationGate) _runningApp = app;
             });
-
-            lock (ActivationGate)
-            {
-                if (uiSelfTestMode && _runningApp != null)
-                    exitCode = _runningApp.SelfTestExitCode;
-            }
-        }
-        finally
-        {
-            try { _fallbackMutex?.ReleaseMutex(); } catch { }
-            _fallbackMutex?.Dispose();
-            _showWindowEvent?.Dispose();
-            if (autoSelfTestDataDir != null)
-                try { Directory.Delete(autoSelfTestDataDir, recursive: true); } catch { }
+            lock (ActivationGate) if (uiSelfTestMode && _runningApp != null) exitCode = _runningApp.SelfTestExitCode;
+        } finally {
+            TryIgnore(() => _fallbackMutex?.ReleaseMutex()); _fallbackMutex?.Dispose(); _showWindowEvent?.Dispose();
+            if (autoSelfTestDir != null) TryIgnore(() => Directory.Delete(autoSelfTestDir, recursive: true));
         }
         return exitCode;
     }
 
-    private static EventWaitHandle? CreateOrOpenCrossElevationEvent(string name)
-    {
-        try
-        {
-            var security = new EventWaitHandleSecurity();
-            if (WindowsIdentity.GetCurrent().User is { } curUser)
-                security.AddAccessRule(new EventWaitHandleAccessRule(curUser, EventWaitHandleRights.FullControl, AccessControlType.Allow));
-            security.AddAccessRule(new EventWaitHandleAccessRule(BuiltinAdminsSid, EventWaitHandleRights.FullControl, AccessControlType.Allow));
-            // Allow interactive desktop users in the same session to signal wakeup across Over-the-Shoulder UAC
-            security.AddAccessRule(new EventWaitHandleAccessRule(
-                new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
-                EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize,
-                AccessControlType.Allow));
-            return EventWaitHandleAcl.Create(false, EventResetMode.AutoReset, name, out _, security);
-        }
-        catch (UnauthorizedAccessException)
-        {
-            try { return EventWaitHandleAcl.OpenExisting(name, EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize); }
-            catch
-            {
-                try { return EventWaitHandleAcl.OpenExisting(name, EventWaitHandleRights.Modify); }
-                catch { return null; }
-            }
-        }
-        catch
-        {
-            try { return new EventWaitHandle(false, EventResetMode.AutoReset, name); }
-            catch { return null; }
-        }
+    private static SecurityIdentifier[] OwnerSids() =>
+        WindowsIdentity.GetCurrent().User is { } cur ? [cur, BuiltinAdminsSid] : [BuiltinAdminsSid];
+
+    private static EventWaitHandle? CreateOrOpenCrossElevationEvent(string name) {
+        try {
+            var sec = new EventWaitHandleSecurity();
+            foreach (var sid in OwnerSids()) sec.AddAccessRule(new(sid, EventWaitHandleRights.FullControl, AccessControlType.Allow));
+            sec.AddAccessRule(new(new SecurityIdentifier(WellKnownSidType.InteractiveSid, null),
+                EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize, AccessControlType.Allow));
+            return EventWaitHandleAcl.Create(false, EventResetMode.AutoReset, name, out _, sec);
+        } catch (UnauthorizedAccessException) {
+            foreach (var r in (ReadOnlySpan<EventWaitHandleRights>)[
+                EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize, EventWaitHandleRights.Modify])
+                try { return EventWaitHandleAcl.OpenExisting(name, r); } catch { }
+            return null;
+        } catch { try { return new EventWaitHandle(false, EventResetMode.AutoReset, name); } catch { return null; } }
     }
 
-    private static bool TryAcquireCrossElevationMutex(string name, out Mutex? mutex)
-    {
+    private static bool TryAcquireCrossElevationMutex(string name, out Mutex? mutex) {
         mutex = null;
-        try
-        {
-            var security = new MutexSecurity();
-            if (WindowsIdentity.GetCurrent().User is { } curUser)
-                security.AddAccessRule(new MutexAccessRule(curUser, MutexRights.FullControl, AccessControlType.Allow));
-            security.AddAccessRule(new MutexAccessRule(BuiltinAdminsSid, MutexRights.FullControl, AccessControlType.Allow));
-            mutex = MutexAcl.Create(initiallyOwned: true, name, out var createdNew, security);
-            return KeepIfCreatedNew(ref mutex, createdNew);
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Mutex already exists and is owned by an elevated (Admin) primary instance
-            return false;
-        }
-        catch
-        {
-            try
-            {
-                mutex = new Mutex(initiallyOwned: true, name, out var createdNew);
-                return KeepIfCreatedNew(ref mutex, createdNew);
-            }
-            catch (UnauthorizedAccessException) { return false; }
-            catch { return true; }
-        }
-
-        static bool KeepIfCreatedNew(ref Mutex? m, bool createdNew)
-        {
-            if (createdNew) return true;
-            m?.Dispose();
-            m = null;
-            return false;
+        static bool Keep(Mutex m, bool created, out Mutex? t) { t = created ? m : null; if (!created) m.Dispose(); return created; }
+        try {
+            var sec = new MutexSecurity();
+            foreach (var sid in OwnerSids()) sec.AddAccessRule(new(sid, MutexRights.FullControl, AccessControlType.Allow));
+            return Keep(MutexAcl.Create(true, name, out var created, sec), created, out mutex);
+        } catch (UnauthorizedAccessException) { return false; }
+        catch {
+            try { return Keep(new Mutex(true, name, out var created), created, out mutex); }
+            catch (UnauthorizedAccessException) { return false; } catch { return true; }
         }
     }
 
-    private static bool TryGetNotificationTab(AppActivationArguments args, out string? tab)
-    {
+    private static bool TryGetNotificationTab(AppActivationArguments args, out string? tab) {
         if (args.Kind == ExtendedActivationKind.AppNotification &&
-            args.Data is AppNotificationActivatedEventArgs notif &&
-            notif.Arguments != null &&
-            notif.Arguments.TryGetValue("tab", out var parsed) &&
-            !string.IsNullOrWhiteSpace(parsed))
-        {
-            tab = parsed;
-            return true;
-        }
-        tab = null;
-        return false;
+            args.Data is AppNotificationActivatedEventArgs { Arguments: { } dict } &&
+            dict.TryGetValue("tab", out var parsed) && !string.IsNullOrWhiteSpace(parsed)) { tab = parsed; return true; }
+        tab = null; return false;
     }
 
-    private static bool AcquireFallbackMutexOrSignal(string mutexName, bool startHidden)
-    {
-        if (TryAcquireCrossElevationMutex(mutexName, out _fallbackMutex))
-            return false;
-        if (!startHidden)
-            try { _showWindowEvent?.Set(); } catch { }
+    private static bool AcquireFallbackMutexOrSignal(string mutexName, bool startHidden) {
+        if (TryAcquireCrossElevationMutex(mutexName, out _fallbackMutex)) return false;
+        if (!startHidden) TryIgnore(() => _showWindowEvent?.Set());
         return true;
     }
 
-    private static bool DecideRedirection(string scopeSuffix, bool startHidden)
-    {
-        var key = "DartNetworkControl_Instance" + scopeSuffix;
-        var mutexName = AppConstants.SingleInstanceMutexName + scopeSuffix;
-        try
-        {
+    private static bool DecideRedirection(string scopeSuffix, bool startHidden) {
+        string key = "DartNetworkControl_Instance" + scopeSuffix, mutexName = AppConstants.SingleInstanceMutexName + scopeSuffix;
+        try {
             var activatedArgs = AppInstance.GetCurrent().GetActivatedEventArgs();
             var keyInstance = AppInstance.FindOrRegisterForKey(key);
-            if (keyInstance.IsCurrent)
-            {
-                if (TryGetNotificationTab(activatedArgs, out var parsedColdTab))
-                    _coldNotificationTab = parsedColdTab;
-
+            if (keyInstance.IsCurrent) {
+                if (TryGetNotificationTab(activatedArgs, out var coldTab)) _coldNotificationTab = coldTab;
                 keyInstance.Activated += OnAppInstanceActivated;
-                // Also acquire cross-IL mutex so non-admin -> admin TUN launches detect the running elevated instance
                 return AcquireFallbackMutexOrSignal(mutexName, startHidden);
             }
-
-            if (!startHidden)
-                RedirectActivationTo(activatedArgs, keyInstance);
+            if (!startHidden) RedirectActivationTo(activatedArgs, keyInstance);
             return true;
-        }
-        catch
-        {
-            return AcquireFallbackMutexOrSignal(mutexName, startHidden);
-        }
+        } catch { return AcquireFallbackMutexOrSignal(mutexName, startHidden); }
     }
 
-    private static void RedirectActivationTo(AppActivationArguments args, AppInstance keyInstance)
-    {
-        var redirectEventHandle = CreateEvent(0, true, false, null);
-        var handleRefs = redirectEventHandle != 0 ? 2 : 0;
-        var redirectedOk = 0;
-
-        void ReleaseHandle()
-        {
-            if (redirectEventHandle != 0 && Interlocked.Decrement(ref handleRefs) == 0)
-                CloseHandle(redirectEventHandle);
-        }
-
-        try
-        {
-            // Grant the existing primary process permission to take foreground focus even when hidden in tray
-            try { Win32Native.AllowSetForegroundWindow((int)keyInstance.ProcessId); } catch { }
-
-            _ = Task.Run(() =>
-            {
-                try
-                {
-                    if (keyInstance.RedirectActivationToAsync(args).AsTask().Wait(3500))
-                        Volatile.Write(ref redirectedOk, 1);
-                }
-                catch { }
-                finally
-                {
-                    if (redirectEventHandle != 0) SetEvent(redirectEventHandle);
-                    ReleaseHandle();
-                }
+    private static void RedirectActivationTo(AppActivationArguments args, AppInstance keyInstance) {
+        var done = new ManualResetEvent(false); int refs = 2, redirectedOk = 0;
+        void Release() { if (Interlocked.Decrement(ref refs) == 0) done.Dispose(); }
+        try {
+            TryIgnore(() => Win32Native.AllowSetForegroundWindow((int)keyInstance.ProcessId));
+            _ = Task.Run(() => {
+                try { if (keyInstance.RedirectActivationToAsync(args).AsTask().Wait(3500)) Volatile.Write(ref redirectedOk, 1); }
+                catch { } finally { TryIgnore(() => done.Set()); Release(); }
             });
-
-            if (redirectEventHandle != 0)
-            {
-                var waitHandle = redirectEventHandle;
-                _ = CoWaitForMultipleObjects(CWMO_DEFAULT, 4000, 1, ref waitHandle, out _);
-            }
-
-            try
-            {
-                using var process = Process.GetProcessById((int)keyInstance.ProcessId);
-                if (process.MainWindowHandle != 0)
-                    Win32Native.SetForegroundWindow(process.MainWindowHandle);
-            }
-            catch { }
-
-            // Only signal the fallback ShowWindow event when WinAppSDK redirection failed or timed out
-            if (Volatile.Read(ref redirectedOk) == 0)
-                try { _showWindowEvent?.Set(); } catch { }
-        }
-        finally { ReleaseHandle(); }
+            var handle = done.SafeWaitHandle.DangerousGetHandle();
+            if (handle != 0) _ = CoWaitForMultipleObjects(0, 4000, 1, ref handle, out _);
+            TryIgnore(() => {
+                using var proc = Process.GetProcessById((int)keyInstance.ProcessId);
+                if (proc.MainWindowHandle != 0) Win32Native.SetForegroundWindow(proc.MainWindowHandle);
+            });
+            if (Volatile.Read(ref redirectedOk) == 0) TryIgnore(() => _showWindowEvent?.Set());
+        } finally { Release(); }
     }
 
-    private static void OnAppInstanceActivated(object? sender, AppActivationArguments args)
-    {
+    private static void OnAppInstanceActivated(object? sender, AppActivationArguments args) {
         string? requestedTab = null;
-        try
-        {
+        TryIgnore(() => {
             if (args.Kind == ExtendedActivationKind.Launch &&
-                args.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launchArgs &&
-                !string.IsNullOrWhiteSpace(launchArgs.Arguments))
-            {
-                var parts = launchArgs.Arguments.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                for (var i = 0; i < parts.Length - 1; i++)
-                {
-                    if (string.Equals(parts[i], "--tab", StringComparison.OrdinalIgnoreCase))
-                        requestedTab = parts[i + 1].Trim('"');
-                }
-            }
-            else if (TryGetNotificationTab(args, out var parsedTab))
-            {
-                requestedTab = parsedTab;
-            }
-        }
-        catch { }
-
+                args.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs { Arguments: { Length: > 0 } raw })
+                requestedTab = FindCliValue(raw.Split(' ', StringSplitOptions.RemoveEmptyEntries), "--tab");
+            else if (TryGetNotificationTab(args, out var parsedTab)) requestedTab = parsedTab;
+        });
         App? app;
-        lock (ActivationGate)
-        {
-            app = _runningApp;
-            if (app == null)
-            {
-                _hasPendingActivation = true;
-                if (!string.IsNullOrWhiteSpace(requestedTab))
-                    _pendingActivationTab = requestedTab;
-                return;
-            }
+        lock (ActivationGate) if ((app = _runningApp) == null) {
+            _hasPendingActivation = true;
+            if (!string.IsNullOrWhiteSpace(requestedTab)) _pendingActivationTab = requestedTab;
+            return;
         }
-
         app.ShowMainWindow(requestedTab);
     }
 }

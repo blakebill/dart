@@ -8,7 +8,6 @@ param(
     [string]$FletchSourceDir = "",
     [string]$FletchVersion = "",
     [string]$ExpectedFletchVersion = "",
-    [switch]$IncludeMihomo,
     [switch]$NoBundleCore,
     [switch]$PortableOnly,
     [switch]$SkipDeltaDownload,
@@ -24,8 +23,6 @@ $PublishDir = Join-Path $RepoRoot "publish\Dart"
 $ReleaseDir = Join-Path $RepoRoot "release"
 $BinDir = Join-Path $RepoRoot "bin"
 $FletchDir = Join-Path $BinDir "fletch"
-$MihomoDir = Join-Path $BinDir "mihomo"
-$MihomoExe = Join-Path $MihomoDir "mihomo.exe"
 $FletchExe = Join-Path $FletchDir "fletch.exe"
 $FletchFgd = Join-Path $FletchDir "fletch.fgd"
 $IconPath = Join-Path $RepoRoot "build\icon.ico"
@@ -79,6 +76,10 @@ function Update-BinManifestFletchEntry {
             $existing = Get-Content -Path $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
             foreach ($oldComp in @($existing.components)) {
                 if (-not $oldComp -or -not $oldComp.name -or $oldComp.name -eq "fletch") { continue }
+                $isLegacyMihomo = ($oldComp.name -eq "mihomo") -or
+                                  ($oldComp.name -like "meta-rules-dat*") -or
+                                  ($oldComp.PSObject.Properties["binaryPath"] -and ([string]$oldComp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
+                if ($isLegacyMihomo) { continue }
                 $relBin = if ($oldComp.PSObject.Properties["binaryPath"]) { [string]$oldComp.binaryPath } else { "" }
                 if (-not [string]::IsNullOrWhiteSpace($relBin)) {
                     $absBin = Join-Path $BinDir ($relBin -replace '/', '\')
@@ -94,15 +95,6 @@ function Update-BinManifestFletchEntry {
         Get-ChildItem -Path $FletchDir -File | Sort-Object Name | ForEach-Object {
             $fileEntries += [ordered]@{
                 path = "fletch/$($_.Name)"
-                size = $_.Length
-                sha256 = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            }
-        }
-    }
-    if (Test-Path $MihomoDir) {
-        Get-ChildItem -Path $MihomoDir -File | Sort-Object Name | ForEach-Object {
-            $fileEntries += [ordered]@{
-                path = "mihomo/$($_.Name)"
                 size = $_.Length
                 sha256 = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             }
@@ -129,14 +121,16 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     throw "Unable to resolve application version."
 }
 
-$bundleModeLabel = if ($NoBundleCore) { "No bundled cores (online on-demand)" } elseif ($IncludeMihomo) { "Fletch + Mihomo" } else { "Fletch slim (Mihomo on-demand)" }
+$bundleModeLabel = if ($NoBundleCore) { "No bundled core (online on-demand)" } else { "Fletch bundled" }
 Write-Host "=== Building Dart Network Control v$Version [$bundleModeLabel] ===" -ForegroundColor Cyan
 
-# [1/6] Synchronize bundled core binaries (GitHub Release first; -BuildFletch overrides with local Cargo build; -SkipFetchCore reuses local bin/; -NoBundleCore skips bundling cores)
+# [1/6] Synchronize bundled Fletch core & GeoData (GitHub Release first; -BuildFletch overrides with local Cargo build; -SkipFetchCore reuses local bin/; -NoBundleCore skips bundling core)
 $fletchSourceLabel = ""
+$fletchVersionLine = ""
+$fletchSha256 = ""
 
 if ($NoBundleCore) {
-    Write-Host "[1/6] Skipping bundled core synchronization (-NoBundleCore); cores will be downloaded on-demand in Dart..." -ForegroundColor DarkGray
+    Write-Host "[1/6] Skipping bundled core synchronization (-NoBundleCore); Fletch core will be downloaded on-demand in Dart..." -ForegroundColor DarkGray
 } else {
 if ($BuildFletch) {
     $resolvedFletchSrc = Resolve-LocalFletchSourceDir -ExplicitDir $FletchSourceDir
@@ -177,46 +171,21 @@ if ($BuildFletch) {
     New-Item -ItemType Directory -Force -Path $FletchDir | Out-Null
     Copy-Item -Path $builtFletchExe -Destination $FletchExe -Force
     $fletchSourceLabel = if ($localGitRev) { "Local Cargo Build ($resolvedFletchSrc @ $localGitRev)" } else { "Local Cargo Build ($resolvedFletchSrc)" }
-
-    if ($IncludeMihomo -and -not $SkipFetchCore) {
-        Write-Host "[1/6] Fetching latest Mihomo core and GeoData from GitHub Releases..." -ForegroundColor Yellow
-        $mihomoFetchArgs = @{ SkipFletch = $true }
-        if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $mihomoFetchArgs["GitHubToken"] = $GitHubToken }
-        & (Join-Path $PSScriptRoot "fetch-core.ps1") @mihomoFetchArgs
-    }
 } elseif (-not $SkipFetchCore) {
     $fetchParams = @{}
     if (-not [string]::IsNullOrWhiteSpace($FletchVersion)) { $fetchParams["FletchVersion"] = $FletchVersion }
     if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $fetchParams["GitHubToken"] = $GitHubToken }
 
-    if ($IncludeMihomo) {
-        Write-Host "[1/6] Fetching latest Fletch, Mihomo, and GeoData from GitHub Releases..." -ForegroundColor Yellow
-        & (Join-Path $PSScriptRoot "fetch-core.ps1") @fetchParams
-    } else {
-        Write-Host "[1/6] Fetching latest Fletch release from GitHub (blakebill/fletch)..." -ForegroundColor Yellow
-        $fetchParams["FletchOnly"] = $true
-        & (Join-Path $PSScriptRoot "fetch-core.ps1") @fetchParams
-    }
+    Write-Host "[1/6] Fetching latest Fletch core and GeoData from GitHub Releases..." -ForegroundColor Yellow
+    & (Join-Path $PSScriptRoot "fetch-core.ps1") @fetchParams
     $fletchSourceLabel = if (-not [string]::IsNullOrWhiteSpace($FletchVersion)) {
         "GitHub Release (blakebill/fletch $FletchVersion)"
     } else {
         "GitHub Release (blakebill/fletch latest)"
     }
 } else {
-    Write-Host "[1/6] Reusing local cached core binaries (-SkipFetchCore)..." -ForegroundColor DarkGray
+    Write-Host "[1/6] Reusing local cached Fletch core binary (-SkipFetchCore)..." -ForegroundColor DarkGray
     $fletchSourceLabel = "Local Cached (-SkipFetchCore)"
-    if ($IncludeMihomo) {
-        $requiredCoreFiles = @(
-            $MihomoExe,
-            (Join-Path $MihomoDir "geoip.dat"),
-            (Join-Path $MihomoDir "geosite.dat"),
-            (Join-Path $MihomoDir "country.mmdb")
-        )
-        $missingCoreFiles = @($requiredCoreFiles | Where-Object { -not (Test-Path $_) })
-        if ($missingCoreFiles.Count -gt 0) {
-            Write-Warning "Bundled Mihomo/GeoData missing ($($missingCoreFiles.Count) file(s)); continuing without full Mihomo bundle."
-        }
-    }
 }
 
 # Verify bundled Fletch binary, print exact version & SHA-256 fingerprint, and enforce optional version check
@@ -246,8 +215,13 @@ $requiredFletchVer = if (-not [string]::IsNullOrWhiteSpace($ExpectedFletchVersio
 } else {
     ""
 }
-if (-not [string]::IsNullOrWhiteSpace($requiredFletchVer) -and -not $parsedFletchVer.StartsWith($requiredFletchVer, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Bundled Fletch version mismatch: expected '$requiredFletchVer', got '$parsedFletchVer' ($fletchVersionLine)."
+if (-not [string]::IsNullOrWhiteSpace($requiredFletchVer)) {
+    $verMatches = ($parsedFletchVer -ieq $requiredFletchVer) -or
+                  $parsedFletchVer.StartsWith("$requiredFletchVer.", [StringComparison]::OrdinalIgnoreCase) -or
+                  $parsedFletchVer.StartsWith("$requiredFletchVer-", [StringComparison]::OrdinalIgnoreCase)
+    if (-not $verMatches) {
+        throw "Bundled Fletch version mismatch: expected '$requiredFletchVer', got '$parsedFletchVer' ($fletchVersionLine)."
+    }
 }
 
 Write-Host "[1/6] Bundled Fletch core verified:" -ForegroundColor Green
@@ -256,22 +230,7 @@ Write-Host ("  Source  : {0}" -f $fletchSourceLabel) -ForegroundColor DarkGray
 Write-Host ("  Updated : {0} ({1} MB)" -f $fletchInfo.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss"), $fletchSizeMb) -ForegroundColor DarkGray
 Write-Host ("  SHA256  : {0}" -f $fletchSha256) -ForegroundColor DarkGray
 
-if ($IncludeMihomo -and (Test-Path $MihomoExe)) {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $mihomoVerLines = @(& $MihomoExe -v 2>&1)
-    $ErrorActionPreference = $prevEap
-    $mihomoVerRaw = [string]($mihomoVerLines | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
-    $mihomoSha256 = (Get-FileHash -Path $MihomoExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    Write-Host ("[1/6] Bundled Mihomo core: {0} (sha256={1})" -f $mihomoVerRaw.Trim(), $mihomoSha256) -ForegroundColor DarkGray
-}
-
 # Ensure pre-compiled Fletch fast rule index (bin\fletch\fletch.fgd) is present, compatible with this fletch.exe, and preserves unified 4-in-1 ASN coverage
-$srcGeoIp = Join-Path $MihomoDir "geoip.dat"
-$srcGeoSite = Join-Path $MihomoDir "geosite.dat"
-$srcAsnMmdb = Join-Path $MihomoDir "ASN.mmdb"
-$hasLocalDats = (Test-Path $srcGeoIp) -and (Test-Path $srcGeoSite)
-$hasFullLocalFgdInputs = $hasLocalDats -and (Test-Path $srcAsnMmdb)
 $needBuildFgd = -not (Test-Path $FletchFgd)
 $fgdReason = if ($needBuildFgd) { "missing" } else { "" }
 $fgdHasAsn = $false
@@ -295,34 +254,28 @@ if (-not $needBuildFgd) {
     }
 }
 
-if (-not $needBuildFgd -and $hasFullLocalFgdInputs) {
-    $fgdTime = (Get-Item $FletchFgd).LastWriteTimeUtc
-    if (((Get-Item $srcGeoIp).LastWriteTimeUtc -gt $fgdTime.AddSeconds(2)) -or
-        ((Get-Item $srcGeoSite).LastWriteTimeUtc -gt $fgdTime.AddSeconds(2)) -or
-        ((Get-Item $srcAsnMmdb).LastWriteTimeUtc -gt $fgdTime.AddSeconds(2))) {
-        $needBuildFgd = $true
-        $fgdReason = "local GeoData updated"
-    } elseif ($fletchInfo.LastWriteTimeUtc -gt $fgdTime.AddSeconds(2)) {
-        $needBuildFgd = $true
-        $fgdReason = "Fletch core updated"
-    }
-}
-
 if ($needBuildFgd) {
-    if ($hasFullLocalFgdInputs) {
-        Write-Host "[1/6] Pre-compiling 4-in-1 fletch.fgd from local GeoData ($fgdReason)..." -ForegroundColor Yellow
-        & (Join-Path $PSScriptRoot "build-fgd.ps1")
-    } elseif (-not $SkipFetchCore) {
+    if (-not $SkipFetchCore) {
         Write-Host "[1/6] Downloading unified 4-in-1 fletch.fgd ($fgdReason)..." -ForegroundColor Yellow
         $fgdArgs = @{ Download = $true }
         if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $fgdArgs["GitHubToken"] = $GitHubToken }
         & (Join-Path $PSScriptRoot "build-fgd.ps1") @fgdArgs
-    } elseif ($hasLocalDats) {
-        Write-Warning "Downloading unified 4-in-1 fletch.fgd skipped (-SkipFetchCore); compiling local GeoData without ASN.mmdb ($fgdReason)..."
-        & (Join-Path $PSScriptRoot "build-fgd.ps1")
     } else {
-        Write-Warning "Pre-compiled bin\fletch\fletch.fgd needs rebuild ($fgdReason), but -SkipFetchCore was specified and local GeoData is absent."
+        Write-Warning "Pre-compiled bin\fletch\fletch.fgd needs refresh ($fgdReason), but -SkipFetchCore was specified."
     }
+}
+
+if (-not (Test-Path $FletchFgd)) {
+    throw "Bundled unified GeoData missing: $FletchFgd. Run scripts/build-fgd.ps1 -Download or omit -SkipFetchCore (or pass -NoBundleCore)."
+}
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$finalInspectLines = @(& $FletchExe geodata inspect $FletchFgd 2>&1)
+$finalInspectCode = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+$finalInspectText = ($finalInspectLines | ForEach-Object { [string]$_ }) -join "`n"
+if ($finalInspectCode -ne 0 -or ($finalInspectText -notmatch '"has_asn"\s*:\s*true')) {
+    throw "Bundled fletch.fgd failed integrity check (exit=$finalInspectCode, requires has_asn=true). Run scripts/build-fgd.ps1 -Download to refresh."
 }
 
 if ($BuildFletch) {
@@ -333,7 +286,7 @@ if ($BuildFletch) {
 
 if (-not $SkipTests) {
     Write-Host "[2/6] Running unit tests..." -ForegroundColor Yellow
-    dotnet test (Join-Path $RepoRoot "tests\Dart.Tests\Dart.Tests.csproj") -c Release -p:Platform=x64
+    dotnet test --project (Join-Path $RepoRoot "tests\Dart.Tests\Dart.Tests.csproj") -c Release -p:Platform=x64
     if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE." }
 }
 
@@ -378,11 +331,11 @@ function New-ZipArchive {
     )
 }
 
-# 4a. Clean portable archive without pre-bundled Mihomo core or GeoData
+# 4a. Clean portable archive without pre-bundled Fletch core or GeoData
 $portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64-nocore.zip"
 New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableNoCoreZip
 
-# 4b. Bundle bin/ (default: Fletch core + pre-compiled fletch.fgd only; pass -IncludeMihomo to also bundle Mihomo + .dat/.mmdb; pass -NoBundleCore to omit all bundled cores)
+# 4b. Bundle bin/ (Fletch core + pre-compiled unified 4-in-1 fletch.fgd; pass -NoBundleCore to omit bundled core)
 if ((-not $NoBundleCore) -and (Test-Path $BinDir)) {
     $destBin = Join-Path $PublishDir "bin"
     New-Item -ItemType Directory -Force -Path $destBin | Out-Null
@@ -390,38 +343,34 @@ if ((-not $NoBundleCore) -and (Test-Path $BinDir)) {
     $manifestSrc = Join-Path $BinDir "manifest.json"
     if (Test-Path $manifestSrc) {
         $manifestDest = Join-Path $destBin "manifest.json"
-        if ($IncludeMihomo) {
-            Copy-Item -Path $manifestSrc -Destination $manifestDest -Force
-        } else {
-            try {
-                $parsedManifest = Get-Content -Path $manifestSrc -Raw -Encoding UTF8 | ConvertFrom-Json
-                $filteredComponents = @()
-                foreach ($comp in @($parsedManifest.components)) {
-                    if (-not $comp) { continue }
-                    $isMihomoComp = ($comp.name -eq "mihomo") -or
-                                    ($comp.name -like "meta-rules-dat*") -or
-                                    ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
-                    if (-not $isMihomoComp) {
-                        $filteredComponents += $comp
-                    }
+        try {
+            $parsedManifest = Get-Content -Path $manifestSrc -Raw -Encoding UTF8 | ConvertFrom-Json
+            $filteredComponents = @()
+            foreach ($comp in @($parsedManifest.components)) {
+                if (-not $comp) { continue }
+                $isMihomoComp = ($comp.name -eq "mihomo") -or
+                                ($comp.name -like "meta-rules-dat*") -or
+                                ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
+                if (-not $isMihomoComp) {
+                    $filteredComponents += $comp
                 }
-                $filteredFiles = @()
-                foreach ($fe in @($parsedManifest.files)) {
-                    if (-not $fe) { continue }
-                    if (-not ([string]$fe.path).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase)) {
-                        $filteredFiles += $fe
-                    }
-                }
-                $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-                $filteredJson = (([ordered]@{
-                    schemaVersion = 1
-                    components = $filteredComponents
-                    files = $filteredFiles
-                } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
-                [System.IO.File]::WriteAllText($manifestDest, $filteredJson, $utf8NoBom)
-            } catch {
-                Copy-Item -Path $manifestSrc -Destination $manifestDest -Force
             }
+            $filteredFiles = @()
+            foreach ($fe in @($parsedManifest.files)) {
+                if (-not $fe) { continue }
+                if (-not ([string]$fe.path).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase)) {
+                    $filteredFiles += $fe
+                }
+            }
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            $filteredJson = (([ordered]@{
+                schemaVersion = 1
+                components = $filteredComponents
+                files = $filteredFiles
+            } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
+            [System.IO.File]::WriteAllText($manifestDest, $filteredJson, $utf8NoBom)
+        } catch {
+            Copy-Item -Path $manifestSrc -Destination $manifestDest -Force
         }
     }
 
@@ -433,21 +382,6 @@ if ((-not $NoBundleCore) -and (Test-Path $BinDir)) {
         }
         if (Test-Path $FletchFgd) {
             Copy-Item -Path $FletchFgd -Destination (Join-Path $destFletch "fletch.fgd") -Force
-        }
-    }
-
-    if ($IncludeMihomo) {
-        $destMihomo = Join-Path $destBin "mihomo"
-        New-Item -ItemType Directory -Force -Path $destMihomo | Out-Null
-
-        $srcMihomoDir = Join-Path $BinDir "mihomo"
-        if (Test-Path $srcMihomoDir) {
-            foreach ($allowedName in @("mihomo.exe", "geoip.dat", "geosite.dat", "country.mmdb", "ASN.mmdb", "geodata-meta.json")) {
-                $srcFile = Join-Path $srcMihomoDir $allowedName
-                if (Test-Path $srcFile) {
-                    Copy-Item -Path $srcFile -Destination (Join-Path $destMihomo $allowedName) -Force
-                }
-            }
         }
     }
 }
@@ -552,10 +486,14 @@ if (-not $PortableOnly) {
 }
 
 Write-Host "[6/6] Generating SHA256SUMS.txt and SBOM..." -ForegroundColor Yellow
-& (Join-Path $PSScriptRoot "release-metadata.ps1") -ReleaseDir $ReleaseDir -Version $Version -IncludeMihomo:$IncludeMihomo
+& (Join-Path $PSScriptRoot "release-metadata.ps1") -ReleaseDir $ReleaseDir -Version $Version -NoBundleCore:$NoBundleCore
 
 Write-Host "`nRelease artifacts ready in ${ReleaseDir}:" -ForegroundColor Green
-Write-Host ("  Bundled Fletch : {0} [{1}] (sha256={2})" -f $fletchVersionLine, $fletchSourceLabel, $fletchSha256) -ForegroundColor Cyan
+if (-not $NoBundleCore) {
+    Write-Host ("  Bundled Fletch : {0} [{1}] (sha256={2})" -f $fletchVersionLine, $fletchSourceLabel, $fletchSha256) -ForegroundColor Cyan
+} else {
+    Write-Host "  Bundled Core   : None (-NoBundleCore)" -ForegroundColor DarkGray
+}
 Get-ChildItem -Path $ReleaseDir -File | Sort-Object Name | ForEach-Object {
     $mb = [Math]::Round($_.Length / 1MB, 2)
     Write-Host ("  - {0} ({1} MB)" -f $_.Name, $mb)

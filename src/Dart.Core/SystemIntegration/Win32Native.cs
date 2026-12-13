@@ -10,7 +10,8 @@ namespace Dart.Core.SystemIntegration;
 
 public static partial class Win32Native {
     private const string K32 = "kernel32.dll", U32 = "user32.dll", Fw = "FirewallAPI.dll", Ole = "ole32.dll", Cc = "comctl32.dll";
-    public const int INTERNET_OPTION_REFRESH = 37, INTERNET_OPTION_SETTINGS_CHANGED = 39, AF_INET = 2, AF_INET6 = 23;
+    public const int INTERNET_OPTION_REFRESH = 37, INTERNET_OPTION_SETTINGS_CHANGED = 39, AF_UNSPEC = 0, AF_INET = 2, AF_INET6 = 23;
+    public const int MIB_IPPROTO_NETMGMT = 3, ERROR_OBJECT_ALREADY_EXISTS = 5010;
     public const int TCP_TABLE_OWNER_PID_LISTENER = 3, JobObjectExtendedLimitInformation = 9, MDT_EFFECTIVE_DPI = 0;
     public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9, GWLP_HWNDPARENT = -8, IMAGE_ICON = 1, SM_CXSMICON = 49, SM_CYSMICON = 50;
     public const int SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOWMAXIMIZED = 3, SW_SHOW = 5, SW_RESTORE = 9;
@@ -82,6 +83,23 @@ public static partial class Win32Native {
         public uint th32ModuleID, cntThreads, th32ParentProcessID; public int pcPriClassBase;
         public uint dwFlags; public fixed char szExeFile[260];
     }
+    [StructLayout(LayoutKind.Explicit, Size = 28)] public unsafe struct SOCKADDR_INET {
+        [FieldOffset(0)] public ushort Family;
+        [FieldOffset(4)] public fixed byte Ipv4Addr[4];
+        [FieldOffset(8)] public fixed byte Ipv6Addr[16];
+        [FieldOffset(24)] public uint Ipv6ScopeId;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct IP_ADDRESS_PREFIX {
+        public SOCKADDR_INET Prefix; public byte PrefixLength; private byte _p1, _p2, _p3;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct MIB_IPFORWARD_ROW2 {
+        public ulong InterfaceLuid; public uint InterfaceIndex;
+        public IP_ADDRESS_PREFIX DestinationPrefix; public SOCKADDR_INET NextHop;
+        public byte SitePrefixLength; private byte _p1, _p2, _p3;
+        public uint ValidLifetime, PreferredLifetime, Metric; public int Protocol;
+        public byte Loopback, AutoconfigureAddress, Publish, Immortal;
+        public uint Age; public int Origin;
+    }
 
     [LibraryImport("wininet.dll")] [return: MarshalAs(Bool)]
     public static partial bool InternetSetOptionW(nint h, int o, nint b, int l);
@@ -108,6 +126,11 @@ public static partial class Win32Native {
     [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool Process32NextW(nint s, ref PROCESSENTRY32W p);
     [LibraryImport("iphlpapi.dll")]
     public static partial uint GetExtendedTcpTable(nint t, ref int sz, [MarshalAs(Bool)] bool ord, int af, int cls, uint r);
+    [LibraryImport("iphlpapi.dll")] public static partial uint GetIpForwardTable2(ushort af, out nint table);
+    [LibraryImport("iphlpapi.dll")] public static partial void FreeMibTable(nint mem);
+    [LibraryImport("iphlpapi.dll")] public static partial void InitializeIpForwardEntry(out MIB_IPFORWARD_ROW2 row);
+    [LibraryImport("iphlpapi.dll")] public static partial uint CreateIpForwardEntry2(ref MIB_IPFORWARD_ROW2 row);
+    [LibraryImport("iphlpapi.dll")] public static partial uint DeleteIpForwardEntry2(ref MIB_IPFORWARD_ROW2 row);
     [LibraryImport("shell32.dll")] [return: MarshalAs(Bool)]
     public static partial bool Shell_NotifyIconW(uint m, ref NOTIFYICONDATAW d);
     [LibraryImport("shcore.dll")] public static partial int GetDpiForMonitor(nint m, int t, out uint x, out uint y);

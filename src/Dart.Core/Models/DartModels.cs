@@ -28,10 +28,13 @@ public static class AppConstants {
     public static readonly string[] ReservedGroupNames =
         [ProxyGroup, AutoGroup, SmartGroup, FallbackGroup, "direct", "DIRECT", "REJECT", "REJECT-DROP", GlobalGroup],
         ReservedNodeNames = [.. ReservedGroupNames, "PASS", "COMPATIBLE"],
+        LoopbackAndLinkLocalRules = [
+            "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR6,fe80::/10,DIRECT,no-resolve", "IP-CIDR6,::1/128,DIRECT,no-resolve" ],
         PrivateLanRules = [
-            .."127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16".Split(' ')
+            .."127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 224.0.0.0/4".Split(' ')
                 .Select(static c => $"IP-CIDR,{c},DIRECT,no-resolve"),
-            .."fc00::/7 fe80::/10 ::1/128".Split(' ').Select(static c => $"IP-CIDR6,{c},DIRECT,no-resolve") ];
+            .."fc00::/7 fe80::/10 ff00::/8 ::1/128".Split(' ').Select(static c => $"IP-CIDR6,{c},DIRECT,no-resolve") ];
     internal static string? NormalizeVersionString(string? raw) {
         if (string.IsNullOrWhiteSpace(raw)) return null;
         var s = raw.Trim(); if (s.IndexOf('+') is >= 0 and var plus) s = s[..plus].Trim();
@@ -45,7 +48,9 @@ public static class AppConstants {
     public static string ToKernelLogLevel(string? raw) => NormalizeLogLevel(raw) is var l && l == "warn" ? "warning" : l;
     public static string NormalizeTunStack(string? raw) =>
         string.Equals(raw?.Trim(), "system", StringComparison.OrdinalIgnoreCase) ? "system" : DefaultTunStack;
-    public static int NormalizeTunMtu(int raw) => raw == 9000 ? 9000 : DefaultTunMtu;
+    public static string NormalizeTunDnsMode(string? raw) =>
+        string.Equals(raw?.Trim(), "redir-host", StringComparison.OrdinalIgnoreCase) ? "redir-host" : "fake-ip";
+    public static int NormalizeTunMtu(int raw) => raw is >= 1280 and <= 9000 ? raw : DefaultTunMtu;
 }
 
 internal static class ModelCloneHelpers {
@@ -61,8 +66,12 @@ internal static class ModelCloneHelpers {
 
 public sealed class AppSettings {
     public int MixedPort { get; set; } = 7890; public int ClashApiPort { get; set; } = 9090; public bool EnableTun { get; set; }
-    public bool TunStrictRoute { get; set; } = true; public string TunStack { get; set; } = AC.DefaultTunStack;
-    public int TunMtu { get; set; } = AC.DefaultTunMtu; public string LogLevel { get; set; } = "info";
+    public bool TunStrictRoute { get; set; } = true; public bool TunAutoRoute { get; set; } = true;
+    public bool TunAutoDetectInterface { get; set; } = true; public bool TunDnsHijack { get; set; } = true;
+    public string TunDnsMode { get; set; } = "fake-ip"; public bool TunBypassLan { get; set; } = true;
+    public string TunStack { get; set; } = AC.DefaultTunStack; public int TunMtu { get; set; } = AC.DefaultTunMtu;
+    public List<string> TunBypassCidrs { get; set; } = []; public List<string> TunBypassProcesses { get; set; } = [];
+    public List<string> TunBypassDomains { get; set; } = []; public string LogLevel { get; set; } = "info";
     public bool AutoSetSystemProxy { get; set; } = true; public bool AutoLaunch { get; set; } public bool SilentStart { get; set; }
     public bool Notifications { get; set; } = true; public bool EnableIpv6 { get; set; } public bool BlockQuic { get; set; } = true;
     public bool UseProfileDns { get; set; } = true; public bool EnableDnsOverride { get; set; }
@@ -75,6 +84,8 @@ public sealed class AppSettings {
     public Dictionary<string, string> RuleGroupSelections { get; set; } = new(SC.Ordinal);
     public AppSettings Clone() {
         var c = (AppSettings)MemberwiseClone(); c.TunStack = AC.NormalizeTunStack(TunStack); c.TunMtu = AC.NormalizeTunMtu(TunMtu);
+        c.TunDnsMode = AC.NormalizeTunDnsMode(TunDnsMode); c.TunBypassCidrs = [.. TunBypassCidrs];
+        c.TunBypassProcesses = [.. TunBypassProcesses]; c.TunBypassDomains = [.. TunBypassDomains];
         c.RuleOverrides = new(RuleOverrides, SC.Ordinal); c.RuleGroupSelections = new(RuleGroupSelections, SC.Ordinal);
         c.SmartRegions = [.. SmartRegions]; return c;
     }

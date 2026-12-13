@@ -32,7 +32,7 @@ public sealed class TunElevationCanceledException(string message) : OperationCan
 public sealed class TunHelperStartRequest {
     public string BinPath { get; set; } = ""; public string ConfigYamlPath { get; set; } = "";
     public string CoreDataDirectory { get; set; } = ""; public string RuntimeDirectory { get; set; } = "";
-    public bool EnableTun { get; set; } = true;
+    public bool EnableTun { get; set; } = true; public List<string> BypassCidrs { get; set; } = [];
 }
 
 public static partial class ElevatedTunHelperServer {
@@ -88,10 +88,19 @@ public static partial class ElevatedTunHelperServer {
         public readonly nint V = v; public bool Ok => V != 0; public void Dispose() { if (V != 0) CloseServiceHandle(V); }
     }
     private sealed class ManagedCoreSlot : IAsyncDisposable {
-        public readonly nint Job = Win32Native.CreateKillOnCloseJobObject(); public readonly Lock Gate = new(); private Process? _p;
+        public readonly nint Job = Win32Native.CreateKillOnCloseJobObject(); public readonly Lock Gate = new();
+        private Process? _p; private List<Win32Native.MIB_IPFORWARD_ROW2> _bypassRoutes = [];
         public Process? Get() { lock (Gate) return _p; }
         public void Set(Process? p) { lock (Gate) _p = p; }
-        public Task StopAsync() { Process? p; lock (Gate) { p = _p; _p = null; } return TerminateCoreProcessGracefullyAsync(p); }
+        public void SetBypassRoutes(List<Win32Native.MIB_IPFORWARD_ROW2> routes) {
+            List<Win32Native.MIB_IPFORWARD_ROW2> old; lock (Gate) { old = _bypassRoutes; _bypassRoutes = routes; }
+            TunAdapterService.RemoveBypassRoutes(old);
+        }
+        public Task StopAsync() {
+            Process? p; List<Win32Native.MIB_IPFORWARD_ROW2> routes;
+            lock (Gate) { p = _p; _p = null; routes = _bypassRoutes; _bypassRoutes = []; }
+            TunAdapterService.RemoveBypassRoutes(routes); return TerminateCoreProcessGracefullyAsync(p);
+        }
         public async ValueTask DisposeAsync() { await CA(StopAsync()); if (Job != 0) Win32Native.CloseHandle(Job); }
     }
     private static readonly HashSet<string> ProhibitedConfigKeys =
@@ -172,6 +181,7 @@ public static partial class ElevatedTunHelperServer {
                 : !EqIc(GetDirectoryName(cfg)?.TrimEnd('\\') ?? "", coreDir) ? "Config file must reside inside CoreDataDirectory."
                 : HasText(pinnedCorePath) || IsUnderDir(bin, coreDir) || IsUnderDir(bin, rtDir)
                     || (appDir.Length > 0 && IsUnderDir(bin, appDir)) ? null : "Core binary path is outside permitted directories.";
+            req.BypassCidrs = Storage.AppStore.NormalizeTunBypassCidrs(req.BypassCidrs);
             return msg == null || Fail(out error, msg);
         } catch (Exception ex) { return Fail(out error, ex.Message); }
     }
@@ -445,7 +455,8 @@ public static partial class ElevatedTunHelperServer {
         using (var c = TimeoutCts(connectSec * 1000, sessCts.Token)) await CA(srv.WaitForConnectionAsync(c.Token));
         if (watchPid <= 0) { var pid = 0u; Try(() => GetNamedPipeClientProcessId(srv.SafePipeHandle, out pid)); Watch((int)pid); }
         var res = await CA(ServeConnectedClientAsync(srv, authTok, verifySid, slot.Job, slot.Gate,
-            slot.Get, slot.Set, slot.StopAsync, sessCts.Token, pinnedCore));
+            slot.Get, slot.Set, slot.StopAsync, sessCts.Token, pinnedCore,
+            cidrs => slot.SetBypassRoutes(TunAdapterService.ApplyBypassRoutes(cidrs))));
         Try(sessCts.Cancel); await CA(slot.StopAsync()); Try(() => { if (srv.IsConnected) srv.Disconnect(); }); return res;
     }
     private static async Task RunServicePipeLoopAsync(string ownerSid, CancellationToken stopCt, Action? onBound = null) {
@@ -510,7 +521,7 @@ public static partial class ElevatedTunHelperServer {
     internal static async Task<(bool ExplicitQuit, bool Authorized)> ServeConnectedClientAsync(
         NamedPipeServerStream server, string? expectedAuthToken, string? verifyOwnerSid, nint jobHandle, Lock procGate,
         Func<Process?> getActiveCore, Action<Process?> setActiveCore, Func<Task> stopCoreAsync, CancellationToken ct,
-        string? pinnedCorePath = null) {
+        string? pinnedCorePath = null, Action<IReadOnlyList<string>>? applyBypassRoutes = null) {
         var writeGate = new SemaphoreSlim(1, 1); var closed = false;
         using var reader = new StreamReader(server, Utf8NoBom, false, 4096, true);
         using var writer = new StreamWriter(server, Utf8NoBom, 4096, true) { AutoFlush = true };
@@ -567,7 +578,8 @@ public static partial class ElevatedTunHelperServer {
                 } catch (Exception ex) { await CA(Send(ErrLine(ex))); }
                 else if (cmd.StartsWith("START ", Ord)) try {
                     if (await CA(TryStartCoreAsync(cmd[6..].Trim(), pinnedCorePath, jobHandle, procGate,
-                        getActiveCore, setActiveCore, stopCoreAsync, Send, ForwardLog, ct)) is { } err) await CA(Send("ERR " + err));
+                        getActiveCore, setActiveCore, stopCoreAsync, Send, ForwardLog, applyBypassRoutes, ct)) is { } err)
+                        await CA(Send("ERR " + err));
                 } catch (Exception ex) { await CA(Send(ErrLine(ex))); }
             }
             return (quit, peerOk);
@@ -575,7 +587,8 @@ public static partial class ElevatedTunHelperServer {
     }
     private static async Task<string?> TryStartCoreAsync(
         string b64, string? pinnedCorePath, nint jobHandle, Lock procGate, Func<Process?> getCore, Action<Process?> setCore,
-        Func<Task> stopCoreAsync, Func<string, Task> sendLine, Action<string?> forwardLog, CancellationToken ct) {
+        Func<Task> stopCoreAsync, Func<string, Task> sendLine, Action<string?> forwardLog,
+        Action<IReadOnlyList<string>>? applyBypassRoutes, CancellationToken ct) {
         var req = JsonSerializer.Deserialize(Convert.FromBase64String(b64), Jc.Default.TunHelperStartRequest);
         if (!ValidateStartRequest(req, pinnedCorePath, out var err)) return err;
         await CA(stopCoreAsync()); if (!ValidateStartRequest(req, pinnedCorePath, out err)) return err;
@@ -599,6 +612,7 @@ public static partial class ElevatedTunHelperServer {
             if (proc.HasExited) { immExit = true; Try(() => immCode = proc.ExitCode); } else { pid = proc.Id; setCore(proc); }
         }
         if (immExit) { Try(proc.Dispose); return $"Core exited immediately (code {immCode})."; }
+        if (req.EnableTun && req.BypassCidrs.Count > 0) Try(() => applyBypassRoutes?.Invoke(req.BypassCidrs));
         await CA(sendLine($"STARTED {pid}")); startedSent.TrySetResult(); TrimServiceWorkingSet(); return null;
     }
     private static void TrimServiceWorkingSet() => _ = Task.Run(() => Try(static () => {

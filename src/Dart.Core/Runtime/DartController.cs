@@ -23,7 +23,8 @@ public sealed class DartController : IDisposable {
     private const string GProxy = ProxyGroup, GAuto = AutoGroup, GSmart = SmartGroup, GFallback = FallbackGroup, GGlobal = GlobalGroup;
 
     private sealed record ActiveSweepNodesSnapshot(string ProfileId, List<ProxyNode> RoutableNodes, bool HasProxyProviders);
-    private sealed record RunningCoreTopology(int Mixed, int Api, bool Tun, string Stack, bool Strict, int Mtu, bool Ipv6);
+    private sealed record RunningCoreTopology(int Mixed, int Api, bool Tun, string Stack, bool Strict, int Mtu, bool Ipv6,
+        bool AutoRoute, bool AutoDetect, bool DnsHijack, string TunDns, string BypassCidrsKey);
     private sealed class CallbackProgress<T>(Action<T> onReport) : IProgress<T> { public void Report(T v) => onReport(v); }
 
     private readonly SemaphoreSlim _sweepLock = new(1, 1), _recoveryLock = new(1, 1);
@@ -80,7 +81,9 @@ public sealed class DartController : IDisposable {
         (mode switch { "direct" => "DIRECT", "reject" => "REJECT", "proxy" => GProxy, _ => def }) is { } r ? MapOut(r) : null;
     private static RunningCoreTopology CaptureTopo(AppSettings s) => new(s.MixedPort, s.ClashApiPort, s.EnableTun,
         NormalizeTunStack(s.TunStack), s.TunStrictRoute, NormalizeTunMtu(s.TunMtu),
-        s.EnableIpv6 && !s.DnsStrategy.Equals("ipv4_only", IC));
+        s.EnableIpv6 && !s.DnsStrategy.Equals("ipv4_only", IC), s.TunAutoRoute, s.TunAutoDetectInterface, s.TunDnsHijack,
+        NormalizeTunDnsMode(s.TunDnsMode), s.EnableTun && s.TunAutoRoute && s.TunBypassCidrs.Count > 0
+            ? string.Join(';', s.TunBypassCidrs) : "");
     private static string? NewerTag(string? l, string? c) =>
         HasText(l) && HasText(c) && UpdateService.CompareVersionTags(l, c) > 0 ? l.Trim().TrimStart('v', 'V') : null;
     private static bool IsCompat(ProxyNode n) => Ccb.IsNodeSupported(n, out _);

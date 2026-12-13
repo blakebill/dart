@@ -1047,16 +1047,28 @@ public sealed class FletchKernelIntegrationTests : IDisposable
                         await s.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0 }, ct).ConfigureAwait(false);
 
                         await using var up = upstream.GetStream();
-                        var c2u = s.CopyToAsync(up, ct);
-                        var u2c = up.CopyToAsync(s, ct);
-                        await Task.WhenAny(c2u, u2c).ConfigureAwait(false);
-                        try { await s.FlushAsync(ct).ConfigureAwait(false); } catch { }
-                        await Task.WhenAny(c2u, Task.Delay(200, ct)).ConfigureAwait(false);
+                        await RelayBidirectionalAsync(client, s, upstream, up, ct).ConfigureAwait(false);
                     }
                 }, ct);
             }
         }
         catch { }
+    }
+
+    private static async Task RelayBidirectionalAsync(
+        TcpClient client, NetworkStream s, TcpClient upstream, NetworkStream up, CancellationToken ct)
+    {
+        var c2u = Task.Run(async () =>
+        {
+            try { await s.CopyToAsync(up, ct).ConfigureAwait(false); await up.FlushAsync(ct).ConfigureAwait(false); } catch { }
+            try { upstream.Client.Shutdown(SocketShutdown.Send); } catch { }
+        }, ct);
+        var u2c = Task.Run(async () =>
+        {
+            try { await up.CopyToAsync(s, ct).ConfigureAwait(false); await s.FlushAsync(ct).ConfigureAwait(false); } catch { }
+            try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+        }, ct);
+        await Task.WhenAll(u2c, Task.WhenAny(c2u, Task.Delay(1500, ct))).ConfigureAwait(false);
     }
 
     [Fact]
@@ -1335,7 +1347,7 @@ public sealed class FletchKernelIntegrationTests : IDisposable
               - { name: PrivNode, type: socks5, server: priv-node.airport.test, port: {{socksPort}} }
             rules: ['DOMAIN,via-cname.example,CnameNode', 'DOMAIN-SUFFIX,airport.internal,DIRECT', 'DOMAIN,emby-entry.public.test,DIRECT', 'DOMAIN,hosts-entry.public.test,DIRECT', 'MATCH,🚀 Proxy']
             """);
-        var settings = store.UpdateSettings(s => { s.MixedPort = mixedPort; s.ClashApiPort = apiPort; s.EnableTun = false; s.UseProfileDns = true; s.EnableDnsOverride = false; s.DnsLocal = $"udp://127.0.0.1:{pubDnsPort}"; s.BlockQuic = false; });
+        var settings = store.UpdateSettings(s => { s.MixedPort = mixedPort; s.ClashApiPort = apiPort; s.EnableTun = false; s.UseProfileDns = true; s.EnableDnsOverride = false; s.DnsLocal = $"udp://127.0.0.1:{pubDnsPort}"; s.DnsRemote = $"udp://127.0.0.1:{pubDnsPort}"; s.BlockQuic = false; });
         var nodes = new List<ProxyNode>(parsed.Nodes)
         {
             new() { Name = "CnameNode", Type = "socks5", Server = "cname-entry.public.test", Port = socksPort, CustomNodeId = "cn-cname" }
@@ -1345,11 +1357,16 @@ public sealed class FletchKernelIntegrationTests : IDisposable
             Id = "live-priv-dns", Name = "Live Private DNS", Format = "clash",
             Nodes = nodes, ClashRules = parsed.ClashRules, ClashHosts = parsed.ClashHosts, ClashDns = parsed.ClashDns
         }, new CoreConfigBuildOptions { Settings = settings, Selected = "PrivNode", ClashApiSecret = core.ClashApiSecret, KernelSmart = true, KernelSmartMode = true, HasGeoData = false });
-        // Ensure direct-nameserver and nameserver hit our mock pubDns (not external 223.5.5.5) for CNAME tests
+        // Isolate all non-private DNS lists strictly to our mock pubDns (never race external 223.5.5.5 / 119.29.29.29 / system DNS in CI)
         var yamlForLive = built.Yaml
+            .Replace("  default-nameserver:\n    - '223.5.5.5'\n    - '119.29.29.29'\n", $"  default-nameserver:\n    - '127.0.0.1:{pubDnsPort}'\n", StringComparison.Ordinal)
             .Replace("    - '223.5.5.5'\n    - '119.29.29.29'\n    - system\n", $"    - 'udp://127.0.0.1:{pubDnsPort}'\n", StringComparison.Ordinal)
-            .Replace("    - '223.5.5.5#DIRECT'\n    - '119.29.29.29#DIRECT'\n    - system\n", $"    - 'udp://127.0.0.1:{pubDnsPort}#DIRECT'\n", StringComparison.Ordinal);
+            .Replace("    - '223.5.5.5#DIRECT'\n    - '119.29.29.29#DIRECT'\n    - system\n", $"    - 'udp://127.0.0.1:{pubDnsPort}#DIRECT'\n", StringComparison.Ordinal)
+            .Replace("    - '223.5.5.5'\n    - '119.29.29.29'\n", "", StringComparison.Ordinal);
         Assert.Contains($"  direct-nameserver:\n    - 'udp://127.0.0.1:{pubDnsPort}'\n", yamlForLive.Replace("\r\n", "\n"));
+        Assert.DoesNotContain("223.5.5.5", yamlForLive);
+        Assert.DoesNotContain("119.29.29.29", yamlForLive);
+        Assert.DoesNotContain("- system", yamlForLive);
 
         var (validOk, validOut) = await core.ValidateConfigYamlAsync(yamlForLive, cts.Token);
         Assert.True(validOk, $"fletch.exe --check failed:\n{validOut}");
@@ -1550,6 +1567,129 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         finally { await core.StopAsync(); cts.Cancel(); }
     }
 
+    [Fact]
+    public void Win32IpForwardTable2_StructAbiAndNonTunLpmLookup_ReadsSystemRoutesCleanly()
+    {
+        Assert.Equal(104, Marshal.SizeOf<Dart.Core.SystemIntegration.Win32Native.MIB_IPFORWARD_ROW2>());
+        var routeCount = Dart.Core.SystemIntegration.TunAdapterService.ReadSystemIpv4RouteCountForTest();
+        Assert.True(routeCount > 0, $"Expected at least one IPv4 route in Windows routing table, got {routeCount}.");
+
+        static Dart.Core.SystemIntegration.Win32Native.MIB_IPFORWARD_ROW2 MakeV4Row(
+            uint ifIdx, string ipStr, byte pfx, uint metric, byte loopback = 0) =>
+            Dart.Core.SystemIntegration.TunAdapterService.MakeSyntheticIpv4RouteForTest(
+                ifIdx, IPAddress.Parse(ipStr), pfx, metric, loopback);
+
+        Dart.Core.SystemIntegration.Win32Native.MIB_IPFORWARD_ROW2[] synth =
+        [
+            MakeV4Row(99, "0.0.0.0", 1, 0),          // Dart TUN /1 route (must be ignored!)
+            MakeV4Row(99, "128.0.0.0", 1, 0),        // Dart TUN /1 route (must be ignored!)
+            MakeV4Row(12, "0.0.0.0", 0, 25),         // Physical default gateway
+            MakeV4Row(15, "100.64.0.0", 10, 5),      // Tailscale adapter route
+            MakeV4Row(1, "127.0.0.0", 8, 0, 1)       // Loopback (ignored)
+        ];
+        var tunSet = new HashSet<uint> { 99 };
+
+        Assert.True(Dart.Core.SystemIntegration.TunAdapterService.TrySelectBestNonTunRoute(
+            synth, tunSet, IPAddress.Parse("203.0.113.0"), 24, out var pubParent));
+        Assert.Equal(12u, pubParent.InterfaceIndex);
+
+        Assert.True(Dart.Core.SystemIntegration.TunAdapterService.TrySelectBestNonTunRoute(
+            synth, tunSet, IPAddress.Parse("100.100.10.5"), 32, out var tsParent));
+        Assert.Equal(15u, tsParent.InterfaceIndex);
+    }
+
+    [Fact]
+    public async Task TunSettingsAndBypass_ConfigGeneration_Validation_And_FletchCheck()
+    {
+        var fletchSrc = ResolveBuiltFletchBinary();
+        Assert.True(fletchSrc != null && File.Exists(fletchSrc), "Built fletch.exe not found");
+
+        // 1. MTU presets & normalization
+        Assert.Equal(1280, AppConstants.NormalizeTunMtu(1280));
+        Assert.Equal(1400, AppConstants.NormalizeTunMtu(1400));
+        Assert.Equal(1492, AppConstants.NormalizeTunMtu(1492));
+        Assert.Equal(1500, AppConstants.NormalizeTunMtu(0));
+        Assert.Equal(1500, AppConstants.NormalizeTunMtu(1279));
+        Assert.Equal(1500, AppConstants.NormalizeTunMtu(9001));
+        Assert.Equal(9000, AppConstants.NormalizeTunMtu(9000));
+
+        // 2. CIDR host-bit masking, single IP promotion, and /0 /1 safety rejection
+        Assert.True(AppStore.TryNormalizeTunBypassCidr("192.168.1.5/24", out var c1));
+        Assert.Equal("192.168.1.0/24", c1);
+        Assert.True(AppStore.TryNormalizeTunBypassCidr("203.0.113.8", out var c2));
+        Assert.Equal("203.0.113.8/32", c2);
+        Assert.True(AppStore.TryNormalizeTunBypassCidr("2001:db8::1", out var c3));
+        Assert.Equal("2001:db8::1/128", c3);
+        Assert.False(AppStore.TryNormalizeTunBypassCidr("0.0.0.0/0", out _));
+        Assert.False(AppStore.TryNormalizeTunBypassCidr("0.0.0.0/1", out _));
+        Assert.False(AppStore.TryNormalizeTunBypassCidr("128.0.0.0/1", out _));
+        Assert.False(AppStore.TryNormalizeTunBypassCidr("not-an-ip", out _));
+
+        // 3. Build Fake-IP TUN config with full bypasses + validate with real fletch.exe --check
+        var store = new AppStore(Path.Combine(_tempDir, "tun-bypass"));
+        using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin-tunbypass"));
+        Directory.CreateDirectory(core.FletchDirectory);
+        File.Copy(fletchSrc!, Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
+
+        var sub = new HydratedSubscription
+        {
+            Id = "tun-bypass-sub", Name = "TUN Bypass", Format = "custom",
+            Nodes = [new ProxyNode { Name = "HK-1", Type = "socks5", Server = "198.51.100.10", Port = 1080 }]
+        };
+        var sFake = store.UpdateSettings(s =>
+        {
+            s.EnableTun = true; s.TunMtu = 1400; s.TunAutoRoute = true; s.TunStrictRoute = false;
+            s.TunAutoDetectInterface = true; s.TunDnsHijack = true; s.TunDnsMode = "fake-ip"; s.TunBypassLan = true;
+            s.TunBypassCidrs = ["203.0.113.5/24", "198.51.100.99", "0.0.0.0/1"];
+            s.TunBypassProcesses = ["WeChat.exe", @"C:\Games\Game.exe"];
+            s.TunBypassDomains = ["https://nas.corp.local/path", "*.stun.*.*"];
+            s.BlockQuic = false; s.UseBuiltinRules = true;
+        });
+        Assert.Equal(["203.0.113.0/24", "198.51.100.99/32"], sFake.TunBypassCidrs);
+
+        var builtFake = CoreConfigBuilder.Build(sub, new CoreConfigBuildOptions
+        {
+            Settings = sFake, Selected = "HK-1", ClashApiSecret = core.ClashApiSecret,
+            KernelSmart = true, KernelSmartMode = true, HasGeoData = false
+        });
+        Assert.Contains("mtu: 1400", builtFake.Yaml);
+        Assert.Contains("auto-route: true", builtFake.Yaml);
+        Assert.Contains("strict-route: false", builtFake.Yaml);
+        Assert.Contains("enhanced-mode: fake-ip", builtFake.Yaml);
+        Assert.Contains("find-process-mode: strict", builtFake.Yaml);
+        Assert.Contains("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve", builtFake.Yaml);
+        Assert.Contains("IP-CIDR,203.0.113.0/24,DIRECT,no-resolve", builtFake.Yaml);
+        Assert.Contains("PROCESS-NAME,WeChat.exe,DIRECT", builtFake.Yaml);
+        Assert.Contains("PROCESS-PATH,C:\\Games\\Game.exe,DIRECT", builtFake.Yaml);
+        Assert.Contains("DOMAIN-SUFFIX,nas.corp.local,DIRECT", builtFake.Yaml);
+        Assert.Contains("DOMAIN-WILDCARD,*.stun.*.*,DIRECT", builtFake.Yaml);
+        Assert.Contains("'+.nas.corp.local'", builtFake.Yaml);
+        Assert.Contains("'203.0.113.0/24'", builtFake.Yaml);
+
+        var (ok1, out1) = await core.ValidateConfigYamlAsync(builtFake.Yaml, CancellationToken.None);
+        Assert.True(ok1, $"fletch.exe --check failed on Fake-IP TUN bypass config:\n{out1}");
+
+        // 4. Build Redir-Host TUN config with auto-route/dns-hijack/auto-detect/bypass-lan OFF + validate with fletch.exe --check
+        var sRedir = sFake.Clone();
+        sRedir.TunAutoRoute = false; sRedir.TunDnsHijack = false; sRedir.TunAutoDetectInterface = false;
+        sRedir.TunDnsMode = "redir-host"; sRedir.TunBypassLan = false;
+        sRedir.TunBypassCidrs = []; sRedir.TunBypassProcesses = []; sRedir.TunBypassDomains = [];
+        var builtRedir = CoreConfigBuilder.Build(sub, new CoreConfigBuildOptions
+        {
+            Settings = sRedir, Selected = "HK-1", ClashApiSecret = core.ClashApiSecret,
+            KernelSmart = true, KernelSmartMode = true, HasGeoData = false
+        });
+        Assert.Contains("auto-route: false", builtRedir.Yaml);
+        Assert.Contains("auto-detect-interface: false", builtRedir.Yaml);
+        Assert.Contains("dns-hijack: []", builtRedir.Yaml);
+        Assert.Contains("enhanced-mode: redir-host", builtRedir.Yaml);
+        Assert.DoesNotContain("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve", builtRedir.Yaml);
+        Assert.Contains("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", builtRedir.Yaml);
+
+        var (ok2, out2) = await core.ValidateConfigYamlAsync(builtRedir.Yaml, CancellationToken.None);
+        Assert.True(ok2, $"fletch.exe --check failed on Redir-Host TUN config:\n{out2}");
+    }
+
     private static async Task RunInspectingSocks5ForwarderAsync(TcpListener listener, Action<int> onConnectPort, CancellationToken ct)
     {
         try
@@ -1581,10 +1721,7 @@ public sealed class FletchKernelIntegrationTests : IDisposable
                         await upstream.ConnectAsync(IPAddress.Loopback, dstPort, ct).ConfigureAwait(false);
                         await s.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0 }, ct).ConfigureAwait(false);
                         await using var up = upstream.GetStream();
-                        var c2u = s.CopyToAsync(up, ct); var u2c = up.CopyToAsync(s, ct);
-                        await Task.WhenAny(c2u, u2c).ConfigureAwait(false);
-                        try { await s.FlushAsync(ct).ConfigureAwait(false); } catch { }
-                        await Task.WhenAny(c2u, Task.Delay(200, ct)).ConfigureAwait(false);
+                        await RelayBidirectionalAsync(client, s, upstream, up, ct).ConfigureAwait(false);
                     }
                 }, ct);
             }

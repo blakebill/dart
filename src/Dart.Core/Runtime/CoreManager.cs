@@ -294,8 +294,10 @@ public sealed partial class CoreManager : IDisposable {
             });
             _runningViaHelper = true;
             try {
+                var st = _store.GetSettings();
                 await CA(_tunHelper.StartCoreAsync(new() { BinPath = bin, ConfigYamlPath = ConfigYamlPath,
-                    CoreDataDirectory = CoreDataDirectory, RuntimeDirectory = RuntimeDirectory, EnableTun = true }, ct));
+                    CoreDataDirectory = CoreDataDirectory, RuntimeDirectory = RuntimeDirectory, EnableTun = true,
+                    BypassCidrs = st.TunAutoRoute ? st.TunBypassCidrs : [] }, ct));
             } catch { await CA(StopAsync()); throw; }
         } else {
             var proc = SpawnCoreProcess(bin, ConfigYamlPath, CoreDataDirectory, BuildSafePaths(), _jobHandle, HandleLine,

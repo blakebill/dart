@@ -356,6 +356,97 @@ public static partial class AppDialogs {
         public void Clear() => _hasEntry = false;
     }
 
+    private static Grid BuildRunningProcessPicker(
+        DartController ctrl, bool en, Action<string> onPick, out Action<bool> loadProcs, out Func<bool> hasItems) {
+        string T(string e, string z) => en ? e : z;
+        var procCombo = new ComboBox { HorizontalAlignment = HAlign.Stretch,
+            PlaceholderText = T("Select running app...", "选择正在运行的程序...") };
+        AutomationProperties.SetName(procCombo, T("Running application", "正在运行的应用程序"));
+        var procReloadBtn = new Button { Content = FluentIcon("\uE72C", 13), Margin = new(8, 0, 8, 0) };
+        SetA11y(procReloadBtn, T("Refresh running processes", "刷新运行中程序列表"));
+        var procSeq = 0;
+        async Task LoadAsync(bool force) {
+            var seq = ++procSeq; procReloadBtn.IsEnabled = false;
+            try {
+                var apps = await Task.Run(() => ctrl.Processes.ListRunningApps(force)); if (seq != procSeq) return;
+                procCombo.Items.Clear();
+                foreach (var a in apps)
+                    procCombo.Items.Add(new ComboBoxItem { Content = $"{a.Name} · {a.Executable}", Tag = a.Executable });
+                if (procCombo.Items.Count > 0) procCombo.SelectedIndex = 0;
+            } catch { } finally { if (seq == procSeq) procReloadBtn.IsEnabled = true; }
+        }
+        procReloadBtn.Click += (_, _) => _ = LoadAsync(true);
+        loadProcs = force => _ = LoadAsync(force); hasItems = () => procCombo.Items.Count > 0;
+        var row = Cols("1*,Auto,Auto", 0, procCombo, procReloadBtn, MakeBtn(T("Add", "添加"), () => {
+            if (procCombo.SelectedItem is ComboBoxItem { Tag: string exe }) onPick(exe);
+        }));
+        row.Margin = new(0, 4, 0, 4); return row;
+    }
+
+    public static async Task<bool> ShowTunBypassDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
+        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;
+        string T(string e, string z) => en ? e : z;
+        var cur = ctrl.Store.GetSettings();
+        var cidrBox = MakeMonoBox(T("Bypass IP / CIDR Subnets (one per line)", "绕过网段 IP / CIDR（每行一条）"),
+            string.Join('\n', cur.TunBypassCidrs), "10.20.0.0/16\n192.168.50.0/24\n203.0.113.8", h: 210, wrap: true);
+        var procBox = MakeMonoBox(T("Bypass Process Names or Full Paths (one per line)", "绕过进程名或完整路径（每行一条）"),
+            string.Join('\n', cur.TunBypassProcesses), "WeChat.exe\nsteam.exe\nC:\\Games\\Game.exe", h: 170, wrap: true);
+        var domBox = MakeMonoBox(T("Bypass Domains / Fake-IP Exemptions (one per line)", "绕过域名 / Fake-IP 豁免（每行一条）"),
+            string.Join('\n', cur.TunBypassDomains), "+.corp.local\nnas.example.com\n*.stun.*.*", h: 210, wrap: true);
+        var procRow = BuildRunningProcessPicker(ctrl, en, exe => procBox.Text = AppendLine(procBox.Text, exe),
+            out var loadProcs, out var hasProcs);
+        var cidrPane = VStack(8, Txt(T(
+            "Excludes subnets via Windows OS routes & direct rules (beats TUN even in Global mode; prefix >= /2).",
+            "同时注入 Windows 系统路由与最高优先级直连规则（全局模式下也生效，掩码须 >= /2）。"), 12, subtle: true, wrap: true), cidrBox);
+        var procPane = VStack(8, Txt(T(
+            "Traffic from listed executables or full paths bypasses proxy directly when TUN is enabled.",
+            "开启 TUN 时，以下程序或路径发起的连接直接走直连，不经代理转发。"), 12, subtle: true, wrap: true), procRow, procBox);
+        var domPane = VStack(8, Txt(T(
+            "Domains return real DNS IPs (exempt from Fake-IP) and route directly without proxy.",
+            "跳过 Fake-IP 分配（返回真实 DNS 解析 IP）并直连绕过，适合内网、NAS 与联机服务。"), 12, subtle: true, wrap: true), domBox);
+        var errBar = MakeErrorBar(); var body = new StackPanel { Spacing = 10 };
+        AddTabbedFrame(body, [
+            (T("Subnets (IP/CIDR)", "网段 IP/CIDR"), "\uE968"),
+            (T("Processes", "绕过进程"), "\uE756"),
+            (T("Domains / Fake-IP", "域名 / Fake-IP"), "\uE774")
+        ], cidrPane, (idx, nav) => {
+            SetErrorBar(errBar, null);
+            if (idx == 1 && !hasProcs()) loadProcs(false);
+            nav(idx switch { 1 => procPane, 2 => domPane, _ => cidrPane }, idx, false);
+        });
+        body.Children.Add(errBar);
+        var saved = false;
+        var dlg = BuildDlg(root, T("Custom TUN Bypass", "自定义 TUN 绕过"), body, pri: T("Save", "保存"),
+            sec: T("Clear All", "清空全部"), close: T("Cancel", "取消"), w: DlgW(root, 400, 500), maxW: 560);
+        static string[] SplitEntries(string raw) =>
+            raw.Split(['\r', '\n', ',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        async Task CommitAsync(List<string> cidrs, List<string> procs, List<string> doms) {
+            var u = ctrl.Store.UpdateSettings(s => {
+                s.TunBypassCidrs = cidrs; s.TunBypassProcesses = procs; s.TunBypassDomains = doms;
+            });
+            saved = true;
+            if (u.EnableTun) await ctrl.RestartCoreIfRunningAsync();
+            ctrl.RaiseStateChanged();
+            var tot = u.TunBypassCidrs.Count + u.TunBypassProcesses.Count + u.TunBypassDomains.Count;
+            ctrl.RaiseToast(tot == 0 ? T("Cleared custom TUN bypass lists.", "已清空自定义 TUN 绕过列表。")
+                : T($"Saved {tot} TUN bypass item(s).", $"已保存 {tot} 项自定义 TUN 绕过规则。"), false);
+        }
+        BindDeferredClick(dlg, true, async _ => {
+            List<string> cidrs = [];
+            foreach (var raw in SplitEntries(cidrBox.Text)) {
+                if (!AppStore.TryNormalizeTunBypassCidr(raw, out var norm))
+                    throw new ArgumentException(T($"Invalid IP or CIDR: '{raw}' (prefix must be >= /2).",
+                        $"无效的 IP 或 CIDR 网段：「{raw}」（前缀掩码须 >= /2）。"));
+                cidrs.Add(norm);
+            }
+            await CommitAsync(AppStore.NormalizeTunBypassCidrs(cidrs),
+                AppStore.NormalizeTunBypassProcesses(SplitEntries(procBox.Text)),
+                AppStore.NormalizeTunBypassDomains(SplitEntries(domBox.Text)));
+        }, errBar: errBar);
+        BindDeferredClick(dlg, false, _ => CommitAsync([], [], []), errBar: errBar);
+        await ShowDialogSerializedAsync(dlg); return saved;
+    }
+
     public static async Task ShowLocalRuleDialogAsync(XamlRoot? xamlRoot, DartController ctrl, LocalRuleRecord? existing = null) {
         using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return;
         string T(string e, string z) => en ? e : z;
@@ -369,29 +460,10 @@ public static partial class AppDialogs {
             ("ip_cidr", "IP-CIDR"), ("ip_asn", "IP-ASN"), ("process_name", "PROCESS-NAME")
         ], existing?.MatchType ?? "domain_suffix");
         var targetCombo = CreateRuleTargetCombo(en, existing?.Target ?? "proxy", paren: true);
-        var procCombo = new ComboBox { HorizontalAlignment = HAlign.Stretch,
-            PlaceholderText = T("Select running app...", "选择正在运行的程序...") };
-        AutomationProperties.SetName(procCombo, T("Running application", "正在运行的应用程序"));
-        var procReloadBtn = new Button { Content = FluentIcon("\uE72C", 13), Margin = new(8, 0, 8, 0) };
-        SetA11y(procReloadBtn, T("Refresh running processes", "刷新运行中程序列表"));
         var valuesBox = MakeMonoBox(T("Entries (one per line)", "匹配内容（每行一条）"),
             existing != null ? string.Join('\n', existing.Values) : null, h: 160, wrap: true);
-        var procSeq = 0;
-        async Task LoadProcsAsync(bool force) {
-            var seq = ++procSeq; procReloadBtn.IsEnabled = false;
-            try {
-                var apps = await Task.Run(() => ctrl.Processes.ListRunningApps(force)); if (seq != procSeq) return;
-                procCombo.Items.Clear();
-                foreach (var a in apps)
-                    procCombo.Items.Add(new ComboBoxItem { Content = $"{a.Name} · {a.Executable}", Tag = a.Executable });
-                if (procCombo.Items.Count > 0) procCombo.SelectedIndex = 0;
-            } catch { } finally { if (seq == procSeq) procReloadBtn.IsEnabled = true; }
-        }
-        procReloadBtn.Click += (_, _) => _ = LoadProcsAsync(true);
-        var procRow = Cols("1*,Auto,Auto", 0, procCombo, procReloadBtn, MakeBtn(T("Add", "添加"), () => {
-            if (procCombo.SelectedItem is ComboBoxItem { Tag: string exe }) valuesBox.Text = AppendLine(valuesBox.Text, exe);
-        }));
-        procRow.Margin = new(0, 4, 0, 4);
+        var procRow = BuildRunningProcessPicker(ctrl, en, exe => valuesBox.Text = AppendLine(valuesBox.Text, exe),
+            out var loadProcs, out var hasProcs);
         var structuredPanel = VStack(12, typeCombo, targetCombo, procRow, valuesBox);
         var textRulesBox = MakeMonoBox(T("Rule Lines (e.g. DOMAIN-SUFFIX,openai.com,PROXY)",
             "分流规则行（如 DOMAIN-SUFFIX,openai.com,PROXY）"), existing != null ? string.Join('\n', existing.Rules) : null, h: 232);
@@ -399,7 +471,7 @@ public static partial class AppDialogs {
             bool isText = (modeRadios.SelectedItem as RadioButton)?.Tag as string == "text",
                 isProc = !isText && SelectedComboTag(typeCombo) == "process_name";
             SetVisAll((structuredPanel, !isText), (textRulesBox, isText), (procRow, isProc));
-            if (isProc && procCombo.Items.Count == 0) _ = LoadProcsAsync(false);
+            if (isProc && !hasProcs()) loadProcs(false);
         }
         modeRadios.SelectionChanged += (_, _) => SyncPane(); typeCombo.SelectionChanged += (_, _) => SyncPane(); SyncPane();
         var errBar = MakeErrorBar();

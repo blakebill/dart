@@ -26,6 +26,10 @@ public static class ReleaseNotesCatalog {
                 ("新增链式代理（前置中转）：添加或批量导入住宅 IP、落地节点时可一键指定「前置代理」（支持智能选路、自动测速或任意中转节点），同时兼容订阅自带的链式配置。",
                  "Chained proxy support: attach any transit proxy or Smart/Auto routing to local or batch-imported " +
                  "landing/residential IPs in one click, with built-in subscription relay compatibility."),
+                ("完善 TUN 虚拟网卡与绕过设置：支持自定义绕过网段（系统路由级免进 TUN）、绕过进程与 Fake-IP 豁免域名，" +
+                 "并提供 Fake-IP / 真实 IP 切换、多档 MTU 与局域网/Tailscale 绕过开关。",
+                 "Full TUN controls & bypass: exclude subnets via Windows routes, bypass apps/processes, exempt " +
+                 "Fake-IP domains, toggle Fake-IP/Redir-Host, LAN/Tailscale bypass, and multi-preset live MTU."),
                 ("安装包更轻巧，更新不断网：精简掉旧版冗余组件，应用内一键更新内核或规则库实时生效，不中断当前连接。",
                  "Slimmer install without legacy bloat, and one-click core or rule updates apply live without dropping links.")),
             Sec("\uE945", "响应更快，编辑大配置不再卡顿", "Snappier App & Smooth Config Editing",

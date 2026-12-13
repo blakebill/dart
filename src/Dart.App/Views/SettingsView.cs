@@ -33,8 +33,13 @@ public sealed partial class SettingsView : ShellPageBase {
     ];
     private static readonly (string Key, string Zh, string En)[] TunStackOpts =
         [(AppConstants.DefaultTunStack, "用户态（推荐）", "Userspace (Safe)"), ("system", "系统内核（实验性）", "System (Experimental)")];
-    private static readonly (string Key, string Zh, string En)[] TunMtuOpts =
-        [("1500", "1500（标准兼容）", "1500 (Standard)"), ("9000", "9000（巨型帧高速）", "9000 (Jumbo Fast)")];
+    private static readonly (string Key, string Zh, string En)[] TunMtuOpts = [
+        ("1280", "1280（隧道/校园网）", "1280 (Tunnel Safe)"), ("1400", "1400（二次封装）", "1400 (VPN Encap)"),
+        ("1492", "1492（PPPoE 宽带）", "1492 (PPPoE)"), ("1500", "1500（标准兼容）", "1500 (Standard)"),
+        ("4064", "4064（中型帧）", "4064 (Medium)"), ("9000", "9000（巨型帧高速）", "9000 (Jumbo Fast)")
+    ];
+    private static readonly (string Key, string Zh, string En)[] TunDnsModeOpts =
+        [("fake-ip", "Fake-IP（极速推荐）", "Fake-IP (Fastest)"), ("redir-host", "Redir-Host（真实 IP）", "Redir-Host (Real IP)")];
     private static readonly (string Key, string Zh, string En)[] DnsStrategies = [
         ("prefer_ipv4", "IPv4 优先", "Prefer IPv4"), ("prefer_ipv6", "IPv6 优先", "Prefer IPv6"),
         ("ipv4_only", "仅 IPv4", "IPv4 Only"), ("ipv6_only", "仅 IPv6", "IPv6 Only")
@@ -190,6 +195,20 @@ public sealed partial class SettingsView : ShellPageBase {
                 var hot = await Ctrl.SetTunMtuAsync(mtu); UpdateTunSummaryBadge(Ctrl.Store.GetSettings());
                 if (hot) Toast($"Switched TUN MTU to {mtu} (live, no restart).", $"已实时切换 TUN MTU 为 {mtu}（无需重启）。");
             });
+        var tunDnsModeCombo = BindCombo(TunDnsModeOpts, "fake-ip", s => AppConstants.NormalizeTunDnsMode(s.TunDnsMode),
+            onAsync: async mode => {
+                var u = Ctrl.Store.UpdateSettings(s => s.TunDnsMode = mode); UpdateTunSummaryBadge(u);
+                if (u.EnableTun) await Ctrl.RestartCoreIfRunningAsync();
+            });
+        var tunBypassBtn = MakeBtn();
+        _locUpdaters.Add((en, s) => {
+            var cnt = s.TunBypassCidrs.Count + s.TunBypassProcesses.Count + s.TunBypassDomains.Count;
+            tunBypassBtn.Content = cnt == 0 ? (en ? "Configure..." : "配置绕过...")
+                : (en ? $"{cnt} item(s) · Edit" : $"已设 {cnt} 项 · 编辑");
+        });
+        tunBypassBtn.Click += (_, _) => _ = RunSafe(async () => {
+            if (await AD.ShowTunBypassDialogAsync(XamlRoot, Ctrl)) await RefreshAsync();
+        });
         var logCombo = BindCombo(LogLevelOpts, "info", s => AppConstants.NormalizeLogLevel(s.LogLevel),
             onAsync: lvl => Ctrl.SetLogLevelAsync(lvl), numSized: true);
 
@@ -205,19 +224,42 @@ public sealed partial class SettingsView : ShellPageBase {
                 "拦截非国内 UDP 443，让浏览器回退 TCP HTTP/2 减少卡顿（不影响 Hysteria2/TUIC）",
                 "Reject non-CN UDP 443 so browsers fall back to TCP HTTP/2 (Hysteria2/TUIC unaffected)",
                 s => s.BlockQuic, (s, on) => s.BlockQuic = on, true),
-            RegExpander("\uE968", "TUN 虚拟网卡配置", "TUN Virtual Adapter", "调整 TUN 协议栈、网卡 MTU（1500 / 9000）与严格路由",
-                "Configure TUN stack, adapter MTU (1500 / 9000), and strict routing", _tunSummaryBadge, VStackDivided(6,
+            RegExpander("\uE968", "TUN 虚拟网卡配置", "TUN Virtual Adapter", "调整 TUN 协议栈、MTU、路由、DNS 劫持与绕过白名单",
+                "Configure TUN stack, MTU, routing, DNS hijack, and bypass lists", _tunSummaryBadge, VStackDivided(6,
                     RegRow("\uE950", "TUN 协议栈", "TUN Stack",
                         "默认纯用户态 (4 分片 smoltcp) 规避 Win11 24H2 WFP 蓝屏；系统内核栈属实验性",
                         "Pure userspace (4-shard smoltcp) prevents Win11 24H2 WFP BSODs; system stack may conflict with WFP drivers",
                         tunStackCombo),
                     RegRow("\uEC4A", "TUN 网卡 MTU", "TUN Interface MTU",
-                        "1500 标准兼容；9000 巨型帧大幅减少拆包并提升大流量吞吐（免重启热切换）",
-                        "1500 for compatibility; 9000 jumbo frames boost multi-Gbps throughput (live switch)", tunMtuCombo),
+                        "1500 标准兼容；1280/1400/1492 适合隧道与 PPPoE；9000 巨型帧高速（免重启热切换）",
+                        "1500 standard; 1280/1400/1492 for tunnels/PPPoE; 9000 jumbo frames (live switch)", tunMtuCombo),
+                    RegRow("\uE774", "TUN DNS 模式", "TUN DNS Mode",
+                        "Fake-IP 极速防污染；Redir-Host 返回真实 IP（兼容部分联机游戏或局域网工具）",
+                        "Fake-IP for fastest anti-hijack DNS; Redir-Host returns real IPs for sensitive apps", tunDnsModeCombo),
+                    RegRow("\uE8AB", "自动接管全局路由 (auto-route)", "TUN Auto Route",
+                        "自动写入系统路由接管全机流量；关闭后仅接管手动指向 Dart TUN 的流量",
+                        "Automatically install system default routes; disable for manual route-table steering",
+                        MakeToggle(s => s.TunAutoRoute, (s, on) => s.TunAutoRoute = on, true, s => s.EnableTun)),
                     RegRow("\uEA18", "TUN 严格路由 (strict-route)", "TUN Strict Route",
                         "防止非局域网流量绕过 TUN；若与 WSL2 / Docker / Hyper-V / VPN 冲突可关闭",
                         "Prevent non-LAN TUN bypass; disable if conflicting with WSL2, Docker, Hyper-V, or VPNs",
-                        MakeToggle(s => s.TunStrictRoute, (s, on) => s.TunStrictRoute = on, true, s => s.EnableTun))), true),
+                        MakeToggle(s => s.TunStrictRoute, (s, on) => s.TunStrictRoute = on, true, s => s.EnableTun)),
+                    RegRow("\uE964", "DNS 流量劫持 (dns-hijack)", "TUN DNS Hijack",
+                        "自动劫持 53 端口 UDP / TCP DNS 查询交由内核解析；排查内网 DNS 冲突时可关闭",
+                        "Hijack port 53 UDP/TCP DNS queries into core resolver; disable if conflicting with LAN DNS",
+                        MakeToggle(s => s.TunDnsHijack, (s, on) => s.TunDnsHijack = on, true, s => s.EnableTun)),
+                    RegRow("\uE839", "自动探测物理出站网卡", "Auto-Detect Interface",
+                        "自动绑定物理上游网卡防止 TUN 回环；多网卡特殊路由环境可关闭",
+                        "Bind physical egress NIC automatically to prevent TUN loops",
+                        MakeToggle(s => s.TunAutoDetectInterface, (s, on) => s.TunAutoDetectInterface = on, true, s => s.EnableTun)),
+                    RegRow("\uE704", "绕过局域网与异地组网 (LAN / Tailscale)", "Bypass LAN & Private Subnets",
+                        "直连绕过内网、组播与 Tailscale / ZeroTier (100.64.0.0/10)；需代理远端内网时可关闭",
+                        "Bypass RFC1918 LAN, multicast, and Tailscale/ZeroTier (100.64.0.0/10); disable to proxy remote LANs",
+                        MakeToggle(s => s.TunBypassLan, (s, on) => s.TunBypassLan = on, true, s => s.EnableTun)),
+                    RegRow("\uE72E", "自定义 TUN 绕过（网段 / 进程 / 域名）", "Custom TUN Bypass Lists",
+                        "添加系统路由级绕过网段、直连绕过进程与 Fake-IP 豁免域名（开启 TUN 时生效）",
+                        "Configure OS-route subnet exclusions, bypassed processes, and Fake-IP exempt domains",
+                        tunBypassBtn)), true),
             BindToggleCard("\uE8A5", "使用精简内置分流规则", "Built-in Rules", "启用内置精简分流规则（国内直连与广告拦截）",
                 "Use built-in China-direct and ad-blocking rules", s => s.UseBuiltinRules, (s, on) => s.UseBuiltinRules = on, true),
             RegCard("\uE9D5", "内核日志级别", "Core Log Level", "实时切换内核日志级别（无需重启；警告/静默几乎零开销）",
@@ -431,7 +473,9 @@ public sealed partial class SettingsView : ShellPageBase {
         if (_paneNetwork == null) return;
         var en = s.Language == "en"; var stack = AppConstants.NormalizeTunStack(s.TunStack);
         var sLbl = stack == "system" ? (en ? "System" : "系统内核") : (en ? "Userspace" : "用户态");
-        _tunSummaryBadge.Set($"{sLbl} · MTU {AppConstants.NormalizeTunMtu(s.TunMtu)}", stack == "system" ? "warn" : "accent");
+        var cnt = s.TunBypassCidrs.Count + s.TunBypassProcesses.Count + s.TunBypassDomains.Count;
+        var bSfx = cnt > 0 ? (en ? $" · {cnt} bypass" : $" · 绕过 {cnt}") : "";
+        _tunSummaryBadge.Set($"{sLbl} · MTU {AppConstants.NormalizeTunMtu(s.TunMtu)}{bSfx}", stack == "system" ? "warn" : "accent");
     }
     private void UpdateInstallButtonLabel(bool en) {
         if (_paneAbout == null) return;

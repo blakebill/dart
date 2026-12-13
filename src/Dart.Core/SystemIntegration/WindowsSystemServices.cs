@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security;
@@ -106,6 +108,86 @@ public static partial class TunAdapterService {
         using var k = !active.Contains(guid) ? Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\{id}", false) : null;
         if (k != null) await CA(CoreManager.RunCapturedProcessAsync("pnputil.exe", ["/remove-device", id], 5000));
     });
+
+    internal static unsafe bool PrefixMatches(in W32.IP_ADDRESS_PREFIX pfx, ReadOnlySpan<byte> target, ushort af) {
+        if (pfx.Prefix.Family != af) return false;
+        int len = pfx.PrefixLength, max = target.Length * 8; if (len > max) return false;
+        if (len == 0) return true;
+        int fb = len / 8, rb = len % 8;
+        fixed (byte* v4 = pfx.Prefix.Ipv4Addr, v6 = pfx.Prefix.Ipv6Addr) {
+            var src = new ReadOnlySpan<byte>(af == W32.AF_INET6 ? v6 : v4, target.Length);
+            for (var i = 0; i < fb; i++) if (src[i] != target[i]) return false;
+            if (rb > 0) { var mask = (byte)(0xFF << (8 - rb)); if ((src[fb] & mask) != (target[fb] & mask)) return false; }
+        }
+        return true;
+    }
+    internal static bool TrySelectBestNonTunRoute(ReadOnlySpan<W32.MIB_IPFORWARD_ROW2> rows, IReadOnlySet<uint> tunIndices,
+        IPAddress targetIp, int targetPrefix, out W32.MIB_IPFORWARD_ROW2 best) {
+        best = default; var v6 = targetIp.AddressFamily == AddressFamily.InterNetworkV6;
+        ushort af = (ushort)(v6 ? W32.AF_INET6 : W32.AF_INET);
+        Span<byte> bytes = stackalloc byte[v6 ? 16 : 4];
+        if (!targetIp.TryWriteBytes(bytes, out _)) return false;
+        var found = false;
+        foreach (ref readonly var r in rows) {
+            if (r.Loopback != 0 || tunIndices.Contains(r.InterfaceIndex) || r.DestinationPrefix.PrefixLength > targetPrefix
+                || !PrefixMatches(in r.DestinationPrefix, bytes, af)) continue;
+            if (!found || r.DestinationPrefix.PrefixLength > best.DestinationPrefix.PrefixLength
+                || (r.DestinationPrefix.PrefixLength == best.DestinationPrefix.PrefixLength && r.Metric < best.Metric))
+                { best = r; found = true; }
+        }
+        return found;
+    }
+    public static unsafe List<W32.MIB_IPFORWARD_ROW2> ApplyBypassRoutes(IReadOnlyList<string>? cidrs) {
+        List<W32.MIB_IPFORWARD_ROW2> added = [];
+        if (cidrs is not { Count: > 0 }) return added;
+        HashSet<uint> tunIdx = [];
+        Try(() => {
+            foreach (var nic in Nic.GetAllNetworkInterfaces()) if (IsDartTunAdapter(nic)) {
+                var props = nic.GetIPProperties();
+                Try(() => { if (props.GetIPv4Properties() is { Index: > 0 } p4) tunIdx.Add((uint)p4.Index); });
+                Try(() => { if (props.GetIPv6Properties() is { Index: > 0 } p6) tunIdx.Add((uint)p6.Index); });
+            }
+        });
+        if (W32.GetIpForwardTable2((ushort)W32.AF_UNSPEC, out var tbl) != 0 || tbl == 0) return added;
+        try {
+            var count = (int)*(uint*)tbl;
+            var rows = new ReadOnlySpan<W32.MIB_IPFORWARD_ROW2>((void*)(tbl + 8), count);
+            Span<byte> addrBuf = stackalloc byte[16];
+            foreach (var raw in cidrs) {
+                if (!AppStore.TryNormalizeTunBypassCidr(raw, out var norm)) continue;
+                var sl = norm.IndexOf('/');
+                if (!IPAddress.TryParse(norm.AsSpan(0, sl), out var ip) || !int.TryParse(norm.AsSpan(sl + 1), out var pre)) continue;
+                if (!TrySelectBestNonTunRoute(rows, tunIdx, ip, pre, out var parent)) continue;
+                W32.InitializeIpForwardEntry(out var row);
+                row.InterfaceLuid = parent.InterfaceLuid; row.InterfaceIndex = parent.InterfaceIndex;
+                row.NextHop = parent.NextHop; row.Metric = 0; row.Protocol = W32.MIB_IPPROTO_NETMGMT;
+                var v6 = ip.AddressFamily == AddressFamily.InterNetworkV6;
+                row.DestinationPrefix.Prefix.Family = (ushort)(v6 ? W32.AF_INET6 : W32.AF_INET);
+                row.DestinationPrefix.PrefixLength = (byte)pre;
+                var b = addrBuf[..(v6 ? 16 : 4)]; ip.TryWriteBytes(b, out _);
+                if (v6) for (var i = 0; i < 16; i++) row.DestinationPrefix.Prefix.Ipv6Addr[i] = b[i];
+                else for (var i = 0; i < 4; i++) row.DestinationPrefix.Prefix.Ipv4Addr[i] = b[i];
+                if (W32.CreateIpForwardEntry2(ref row) == 0) added.Add(row);
+            }
+        } finally { W32.FreeMibTable(tbl); }
+        return added;
+    }
+    internal static unsafe int ReadSystemIpv4RouteCountForTest() {
+        if (W32.GetIpForwardTable2((ushort)W32.AF_INET, out var tbl) != 0 || tbl == 0) return -1;
+        try { return (int)*(uint*)tbl; } finally { W32.FreeMibTable(tbl); }
+    }
+    internal static unsafe W32.MIB_IPFORWARD_ROW2 MakeSyntheticIpv4RouteForTest(
+        uint ifIdx, IPAddress ip, byte pfx, uint metric, byte loopback = 0) {
+        W32.MIB_IPFORWARD_ROW2 r = new() { InterfaceIndex = ifIdx, InterfaceLuid = ifIdx, Metric = metric, Loopback = loopback };
+        r.DestinationPrefix.Prefix.Family = (ushort)W32.AF_INET; r.DestinationPrefix.PrefixLength = pfx;
+        Span<byte> b = stackalloc byte[4]; ip.TryWriteBytes(b, out _);
+        for (var i = 0; i < 4; i++) r.DestinationPrefix.Prefix.Ipv4Addr[i] = b[i];
+        return r;
+    }
+    public static void RemoveBypassRoutes(IReadOnlyList<W32.MIB_IPFORWARD_ROW2>? routes) {
+        if (routes is not { Count: > 0 }) return;
+        for (var i = routes.Count - 1; i >= 0; i--) { var r = routes[i]; Try(() => W32.DeleteIpForwardEntry2(ref r)); }
+    }
 }
 
 public static class AutoLaunchService {

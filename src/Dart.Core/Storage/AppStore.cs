@@ -157,17 +157,75 @@ public sealed class AppStore {
         s.ClashMode = FixIn(s.ClashMode, "rule", "rule", "global", "direct", "block");
         s.SmartMode = FixIn(s.SmartMode, "balanced", "balanced", "latency", "stable");
         s.TunStack = Norm(s.TunStack, AC.NormalizeTunStack(s.TunStack)); s.TunMtu = Norm(s.TunMtu, AC.NormalizeTunMtu(s.TunMtu));
+        s.TunDnsMode = Norm(s.TunDnsMode, AC.NormalizeTunDnsMode(s.TunDnsMode));
         s.DnsRemote = Fix(s.DnsRemote, AC.DefaultDnsRemote, !IsValidDnsAddress(s.DnsRemote));
         s.DnsLocal = Fix(s.DnsLocal, AC.DefaultDnsLocal, !IsValidDnsAddress(s.DnsLocal));
         s.TestUrl = Fix(s.TestUrl, AC.DefaultTestUrl,
             !IsHttpUrl(s.TestUrl) || EqI(s.TestUrl!.Trim(), "https://www.gstatic.com/generate_204"));
         void PruneMap(Dictionary<string, string> m, Func<string, string?, bool> bad)
             { foreach (var k in m.Keys.ToList()) if (bad(k, m[k])) { m.Remove(k); ch = true; } }
+        void FixList(List<string>? cur, List<string> norm, Action<List<string>> assign)
+            { if (cur == null || !cur.SequenceEqual(norm, SC.Ordinal)) { assign(norm); ch = true; } }
         PruneMap(s.RuleOverrides ??= new(SC.Ordinal), static (_, v) => v is not ("source" or "proxy" or "direct" or "reject"));
         PruneMap(s.RuleGroupSelections ??= new(SC.Ordinal), static (k, v) => BadKey(k) || BadKey(v?.Trim()));
-        var nr = NormalizeSmartRegions(s.SmartRegions);
-        if (s.SmartRegions == null || !s.SmartRegions.SequenceEqual(nr, SC.Ordinal)) { s.SmartRegions = nr; ch = true; }
+        FixList(s.SmartRegions, NormalizeSmartRegions(s.SmartRegions), v => s.SmartRegions = v);
+        FixList(s.TunBypassCidrs, NormalizeTunBypassCidrs(s.TunBypassCidrs), v => s.TunBypassCidrs = v);
+        FixList(s.TunBypassProcesses, NormalizeTunBypassProcesses(s.TunBypassProcesses), v => s.TunBypassProcesses = v);
+        FixList(s.TunBypassDomains, NormalizeTunBypassDomains(s.TunBypassDomains), v => s.TunBypassDomains = v);
         return ch;
+    }
+
+    public static bool TryNormalizeTunBypassCidr(string? raw, out string canonical) {
+        canonical = ""; if (string.IsNullOrWhiteSpace(raw)) return false;
+        var s = raw.Trim(); int sl = s.IndexOf('/');
+        var ipPart = (sl >= 0 ? s[..sl] : s).Trim().Trim('[', ']');
+        if (ipPart.Length == 0 || (!ipPart.Contains('.') && !ipPart.Contains(':'))) return false;
+        if (!IPAddress.TryParse(ipPart, out var ip)) return false;
+        var v6 = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+        int max = v6 ? 128 : 32, pre = max;
+        if (sl >= 0 && (!int.TryParse(s[(sl + 1)..].Trim(), System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out pre))) return false;
+        if (pre < 2 || pre > max) return false;
+        Span<byte> bytes = stackalloc byte[v6 ? 16 : 4];
+        if (!ip.TryWriteBytes(bytes, out _)) return false;
+        int fb = pre / 8, rb = pre % 8;
+        if (fb < bytes.Length) {
+            if (rb > 0) bytes[fb] &= (byte)(0xFF << (8 - rb));
+            for (var i = fb + (rb > 0 ? 1 : 0); i < bytes.Length; i++) bytes[i] = 0;
+        }
+        canonical = $"{new IPAddress(bytes)}/{pre}"; return true;
+    }
+    public static List<string> NormalizeTunBypassCidrs(IEnumerable<string>? raw) {
+        if (raw == null) return [];
+        List<string> list = []; HashSet<string> seen = new(SC.OrdinalIgnoreCase);
+        foreach (var item in raw)
+            if (list.Count < 256 && TryNormalizeTunBypassCidr(item, out var c) && seen.Add(c)) list.Add(c);
+        return list;
+    }
+    public static List<string> NormalizeTunBypassProcesses(IEnumerable<string>? raw) {
+        if (raw == null) return [];
+        List<string> list = []; HashSet<string> seen = new(SC.OrdinalIgnoreCase);
+        foreach (var item in raw) {
+            if (list.Count >= 256 || string.IsNullOrWhiteSpace(item)) continue;
+            var t = item.Trim().Trim('"', '\'').Trim();
+            if (t.Length is 0 or > 260 || t.IndexOfAny(['\r', '\n', ',']) >= 0 || t.Any(char.IsControl)) continue;
+            if (seen.Add(t)) list.Add(t);
+        }
+        return list;
+    }
+    public static List<string> NormalizeTunBypassDomains(IEnumerable<string>? raw) {
+        if (raw == null) return [];
+        List<string> list = []; HashSet<string> seen = new(SC.OrdinalIgnoreCase);
+        foreach (var item in raw) {
+            if (list.Count >= 512 || string.IsNullOrWhiteSpace(item)) continue;
+            var t = item.Trim();
+            if (t.StartsWith("http://", Ci)) t = t[7..]; else if (t.StartsWith("https://", Ci)) t = t[8..];
+            if (t.IndexOf('/') is >= 0 and var sl) t = t[..sl];
+            t = t.Trim().TrimEnd('.').ToLowerInvariant();
+            if (t.Length is 0 or > 253 || t.IndexOfAny([' ', '\t', '\r', '\n', ',', ':']) >= 0 || t.Any(char.IsControl)) continue;
+            if (seen.Add(t)) list.Add(t);
+        }
+        return list;
     }
 
     public static List<string> NormalizeSmartRegions(IEnumerable<string>? regions) => regions == null ? [] :

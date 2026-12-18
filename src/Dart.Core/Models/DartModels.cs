@@ -24,7 +24,7 @@ public static class AppConstants {
         DefaultProxyBypass = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;" +
             "172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;169.254.*;<local>";
     public const int DefaultTunMtu = 1500;
-    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.0.0";
+    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.1.0";
     public static readonly string[] ReservedGroupNames =
         [ProxyGroup, AutoGroup, SmartGroup, FallbackGroup, "direct", "DIRECT", "REJECT", "REJECT-DROP", GlobalGroup],
         ReservedNodeNames = [.. ReservedGroupNames, "PASS", "COMPATIBLE"],
@@ -124,7 +124,8 @@ public sealed class H2Options { public string Path { get; set; } = "/"; public L
 public sealed class ProxyNode {
     public string Name { get; set; } = ""; public string Type { get; set; } = ""; public string Server { get; set; } = "";
     public int Port { get; set; } public int? AlterId { get; set; } public bool? Tls { get; set; } public bool? Udp { get; set; }
-    public bool? SkipCertVerify { get; set; } public int? MinIdleSession { get; set; } public string? ProviderName { get; set; }
+    public bool? SkipCertVerify { get; set; } public int? MinIdleSession { get; set; } public int? PortHopInterval { get; set; }
+    public string? ProviderName { get; set; }
     [JC(typeof(FS))] public string? Cipher { get; set; } [JC(typeof(FS))] public string? Password { get; set; }
     [JC(typeof(FS))] public string? Uuid { get; set; } [JC(typeof(FS))] public string? Username { get; set; }
     [JC(typeof(FS))] public string? AuthStr { get; set; } [JC(typeof(FS))] public string? Flow { get; set; }

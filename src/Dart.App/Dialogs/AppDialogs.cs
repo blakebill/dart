@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Dart.App.Helpers;
 using Dart.Core.Converter;
@@ -28,7 +29,8 @@ public static partial class AppDialogs {
 
     private static readonly (string Tag, string Label)[] ProtoOptions = [
         ("socks5", "SOCKS5"), ("http", "HTTP / HTTPS"), ("ss", "Shadowsocks (SS)"), ("vless", "VLESS"),
-        ("vmess", "VMess"), ("trojan", "Trojan"), ("hysteria2", "Hysteria2"), ("anytls", "AnyTLS"), ("tuic", "TUIC v5")
+        ("vmess", "VMess"), ("trojan", "Trojan"), ("halo", "HALO"), ("hysteria2", "Hysteria2"),
+        ("anytls", "AnyTLS"), ("tuic", "TUIC v5")
     ];
     private static readonly (string Tag, string Label)[] SsCipherOptions = Array.ConvertAll([
         "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
@@ -650,10 +652,16 @@ public static partial class AppDialogs {
             portBox = Box("Port", "端口", "1080", "1080"), userBox = Box("Username (optional)", "用户名（可选）"),
             passBox = Box("Password", "密码"), uuidBox = MakeBox("UUID", ph: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"),
             obfsPassBox = Box("Salamander Obfs Password (optional)", "Salamander 混淆密码（可选）"),
+            haloPathBox = Box("Disguise Path (optional)", "伪装路径 Path（可选）",
+                T("Leave empty for key-derived polymorphic path (Recommended)", "留空则按密钥自动派生多态路径（推荐）")),
+            portHopBox = Box("QUIC Port Hop Interval (s, 0 = off)", "QUIC 端口跳跃间隔（秒，填 0 关闭）", "45"),
             pathBox = Box("WS Path / gRPC ServiceName", "WS 路径 / gRPC 服务名", "/ws"),
             flowBox = Box("Flow (optional)", "流控 Flow（可选）", "xtls-rprx-vision"),
             realityPkBox = MakeBox("REALITY Public Key (optional)"), realitySidBox = MakeBox("REALITY Short ID (optional)"),
             sniBox = Box("SNI / ServerName (optional)", "SNI 伪装域名（可选）");
+        var genKeyBtn = MakeBtn(T("Generate Key", "随机生成密钥"), () => passBox.Text = CoreConfigBuilder.GenerateHaloKey());
+        (genKeyBtn.Margin, genKeyBtn.VerticalAlignment) = (new(8, 0, 0, 0), VAlign.Bottom);
+        var passRow = Cols("1*,Auto", 0, passBox, genKeyBtn);
         (string Tag, string Label)[] BuildDialerOptions(string? preserveTag) {
             List<(string Tag, string Label)> opts = [
                 ("", T("None — Connect Directly", "无（直连连接该节点）")),
@@ -686,6 +694,15 @@ public static partial class AppDialogs {
             dialerCombo = MakeTagCombo(T("Transit / Dialer Proxy (Chained, optional)", "前置代理 / 链式跳板（可选，用于落地机 / 住宅 IP）"),
                 BuildDialerOptions(existing?.Node.DialerProxy), ""),
             cipherCombo = MakeTagCombo(T("Encryption Cipher", "加密方式"), SsCipherOptions, "aes-256-gcm", editable: true),
+            haloFlowCombo = MakeTagCombo(T("Flow Mode", "流模式 (Flow)"), [
+                ("auto", T("Auto (Default)", "自动 (auto)")),
+                ("halo-splice", T("TLS 1.3 Splice (halo-splice)", "内层 TLS 1.3 裸拼接 (halo-splice)")),
+                ("halo-cdn", T("Over CDN (halo-cdn)", "过 CDN 模式 (halo-cdn)"))
+            ], "auto"),
+            haloNetCombo = MakeTagCombo(T("Transport Mode", "传输模式 (Network)"), [
+                ("auto", T("Auto (QUIC + TCP/H2)", "自动 (QUIC 优先 + TCP/H2 兜底)")),
+                ("quic", "QUIC"), ("h2", "HTTP/2 (h2)"), ("tcp", "TCP")
+            ], "auto"),
             netCombo = MakeTagCombo(T("Transport", "传输协议"), NetOptions, "tcp"),
             packetEncCombo = MakeTagCombo(T("UDP Packet Encoding", "UDP 包编码（可选）"),
                 [("default", T("Default", "默认")), ("xudp", "XUDP (xudp)"), ("none", T("None (none)", "不编码 (none)"))], "default"),
@@ -694,47 +711,77 @@ public static partial class AppDialogs {
         ToggleSwitch tlsSwitch = MakeLabeledSwitch(T("Enable TLS / HTTPS", "启用 TLS / HTTPS"), false, en),
             skipCertSwitch = MakeLabeledSwitch(T("Skip Cert Verify", "跳过证书验证"), false, en, "Yes", "No", "跳过", "严格"),
             udpSwitch = MakeLabeledSwitch(T("UDP Relay", "允许 UDP 转发"), true, en);
-        Grid transportGrid = Cols("1*,1.4*", 8, netCombo, pathBox), vlessFlowGrid = Cols("1.35*,1*", 8, flowBox, packetEncCombo),
+        Grid haloModeGrid = Cols("1*,1*", 8, haloFlowCombo, haloNetCombo),
+            transportGrid = Cols("1*,1.4*", 8, netCombo, pathBox), vlessFlowGrid = Cols("1.35*,1*", 8, flowBox, packetEncCombo),
             realityGrid = Cols("1.6*,1*", 8, realityPkBox, realitySidBox);
+        var savedHaloNet = "auto"; bool syncingHaloNet = false, populating = false;
+        void SetHaloNet(string tag, bool enabled) {
+            (syncingHaloNet, haloNetCombo.IsEnabled) = (true, enabled);
+            SelectComboTag(haloNetCombo, tag); syncingHaloNet = false;
+        }
         void UpdateVis() {
             string p = SelectedComboTag(protoCombo, "socks5"), net = SelectedComboTag(netCombo, "tcp");
-            bool isSH = p is "socks5" or "http", isVless = p == "vless", hasTr = p is "vless" or "vmess" or "trojan",
-                hasOptTls = p is "http" or "vless" or "vmess",
-                showTls = p is "trojan" or "hysteria2" or "anytls" or "tuic"
+            bool isSH = p is "socks5" or "http", isVless = p == "vless", isHalo = p == "halo",
+                hasTr = p is "vless" or "vmess" or "trojan", hasOptTls = p is "http" or "vless" or "vmess",
+                showTls = p is "trojan" or "halo" or "hysteria2" or "anytls" or "tuic"
                     || (hasOptTls && tlsSwitch.IsOn) || (isVless && !string.IsNullOrWhiteSpace(realityPkBox.Text));
+            var isHaloCdn = isHalo && SelectedComboTag(haloFlowCombo, "auto") == "halo-cdn";
+            if (isHaloCdn) { if (haloNetCombo.IsEnabled) savedHaloNet = SelectedComboTag(haloNetCombo, "auto"); SetHaloNet("h2", false); }
+            else if (isHalo && !haloNetCombo.IsEnabled) SetHaloNet(savedHaloNet, true);
+            (portBox.PlaceholderText, sniBox.PlaceholderText) =
+                (isSH ? "1080" : "443", isHalo ? T("Leave empty to use server address", "留空默认取服务器地址") : "");
             passBox.Header = isSH ? T("Password (optional)", "密码（可选）") : T("Password", "密码");
             pathBox.Header = net == "grpc" ? T("gRPC Service Name", "gRPC 服务名") : T("WebSocket Path", "WebSocket 路径");
-            SetVisAll((userBox, isSH), (passBox, p is not ("vless" or "vmess")), (uuidBox, p is "vless" or "vmess" or "tuic"),
-                (cipherCombo, p == "ss"), (obfsPassBox, p == "hysteria2"), (transportGrid, hasTr),
+            SetVisAll((userBox, isSH), (passRow, p is not ("vless" or "vmess")), (genKeyBtn, isHalo),
+                (uuidBox, p is "vless" or "vmess" or "tuic"), (cipherCombo, p == "ss"),
+                (obfsPassBox, p == "hysteria2" || (isHalo && !isHaloCdn)), (haloModeGrid, isHalo),
+                (haloPathBox, isHalo), (portHopBox, isHalo && !isHaloCdn), (transportGrid, hasTr),
                 (pathBox, hasTr && net != "tcp"), (vlessFlowGrid, isVless), (realityGrid, isVless), (tlsSwitch, hasOptTls),
                 (sniBox, showTls), (fpCombo, showTls && p is "vless" or "vmess" or "trojan" or "anytls"),
                 (skipCertSwitch, showTls), (udpSwitch, p != "http"));
         }
         void PopulateFromNode(ProxyNode n, bool useName) {
-            if (useName && !string.IsNullOrWhiteSpace(n.Name)) nameBox.Text = n.Name;
-            SelectComboTag(protoCombo, CoreConfigBuilder.NormalizeProxyType(n));
-            (serverBox.Text, portBox.Text, userBox.Text, passBox.Text, uuidBox.Text) =
-                (n.Server ?? "", n.Port > 0 ? n.Port.ToString() : "", n.Username ?? "", n.Password ?? "", n.Uuid ?? "");
-            if (!string.IsNullOrWhiteSpace(n.Cipher)) SelectComboTag(cipherCombo, n.Cipher);
-            var net = string.IsNullOrWhiteSpace(n.Network) ? "tcp" : n.Network.ToLowerInvariant();
-            SelectComboTag(netCombo, net is "ws" or "grpc" ? net : "tcp");
-            (obfsPassBox.Text, flowBox.Text, pathBox.Text) =
-                (n.ObfsPassword ?? "", n.Flow ?? "", net == "grpc" ? (n.GrpcOpts?.ServiceName ?? "") : (n.WsOpts?.Path ?? ""));
-            (packetEncCombo.SelectedIndex, fpCombo.SelectedIndex) = (0, 0);
-            SelectComboTag(packetEncCombo, CoreConfigBuilder.NormalizePacketEncodingValue(n.PacketEncoding) ?? "default");
-            SelectComboTag(fpCombo, TrimOrNull(n.ClientFingerprint)?.ToLowerInvariant() ?? "default");
-            (realityPkBox.Text, realitySidBox.Text, sniBox.Text) =
-                (n.Reality?.PublicKey ?? "", n.Reality?.ShortId ?? "", n.Servername ?? "");
-            (tlsSwitch.IsOn, skipCertSwitch.IsOn, udpSwitch.IsOn) = (n.Tls == true, n.SkipCertVerify == true, n.Udp ?? true);
-            if (CoreConfigBuilder.ExtractDialerProxy(n) is { } dp) {
-                var normDp = CoreConfigBuilder.NormalizeDialerTargetToken(dp);
-                if (!dialerCombo.Items.OfType<ComboBoxItem>().Any(it => string.Equals(it.Tag as string, normDp, StringComparison.Ordinal)))
-                    dialerCombo.Items.Add(new ComboBoxItem { Content = T($"Link · {normDp}", $"链接指定 · {normDp}"), Tag = normDp });
-                SelectComboTag(dialerCombo, normDp);
-            } else SelectComboTag(dialerCombo, "");
+            populating = true;
+            try {
+                if (useName && !string.IsNullOrWhiteSpace(n.Name)) nameBox.Text = n.Name;
+                var np = CoreConfigBuilder.NormalizeProxyType(n); SelectComboTag(protoCombo, np);
+                (serverBox.Text, portBox.Text, userBox.Text, passBox.Text, uuidBox.Text) =
+                    (n.Server ?? "", n.Port > 0 ? n.Port.ToString() : "", n.Username ?? "", n.Password ?? "", n.Uuid ?? "");
+                if (!string.IsNullOrWhiteSpace(n.Cipher)) SelectComboTag(cipherCombo, n.Cipher);
+                var net = string.IsNullOrWhiteSpace(n.Network) ? "tcp" : n.Network.ToLowerInvariant();
+                SelectComboTag(netCombo, net is "ws" or "grpc" ? net : "tcp");
+                var hf = CoreConfigBuilder.NormalizeHaloFlow(n.Flow);
+                var hn = hf == "halo-cdn" ? "h2" : CoreConfigBuilder.NormalizeHaloNetwork(n.Network);
+                savedHaloNet = hf == "halo-cdn" ? "auto" : hn; SelectComboTag(haloFlowCombo, hf); SetHaloNet(hn, hf != "halo-cdn");
+                (haloPathBox.Text, portHopBox.Text) = (np == "halo" ? n.H2Opts?.Path ?? "" : "",
+                    np == "halo" && n.PortHopInterval is >= 0 and var phi ? phi.ToString(CultureInfo.InvariantCulture) : "");
+                (obfsPassBox.Text, flowBox.Text, pathBox.Text) =
+                    (n.ObfsPassword ?? "", n.Flow ?? "", net == "grpc" ? (n.GrpcOpts?.ServiceName ?? "") : (n.WsOpts?.Path ?? ""));
+                (packetEncCombo.SelectedIndex, fpCombo.SelectedIndex) = (0, 0);
+                SelectComboTag(packetEncCombo, CoreConfigBuilder.NormalizePacketEncodingValue(n.PacketEncoding) ?? "default");
+                SelectComboTag(fpCombo, TrimOrNull(n.ClientFingerprint)?.ToLowerInvariant() ?? "default");
+                (realityPkBox.Text, realitySidBox.Text, sniBox.Text) =
+                    (n.Reality?.PublicKey ?? "", n.Reality?.ShortId ?? "", n.Servername ?? "");
+                (tlsSwitch.IsOn, skipCertSwitch.IsOn, udpSwitch.IsOn) = (n.Tls == true, n.SkipCertVerify == true, n.Udp ?? true);
+                if (CoreConfigBuilder.ExtractDialerProxy(n) is { } dp) {
+                    var normDp = CoreConfigBuilder.NormalizeDialerTargetToken(dp);
+                    if (!dialerCombo.Items.OfType<ComboBoxItem>().Any(it => string.Equals(it.Tag as string, normDp, StringComparison.Ordinal)))
+                        dialerCombo.Items.Add(new ComboBoxItem { Content = T($"Link · {normDp}", $"链接指定 · {normDp}"), Tag = normDp });
+                    SelectComboTag(dialerCombo, normDp);
+                } else SelectComboTag(dialerCombo, "");
+            } finally { populating = false; }
             UpdateVis();
         }
-        protoCombo.SelectionChanged += (_, _) => UpdateVis(); netCombo.SelectionChanged += (_, _) => UpdateVis();
+        protoCombo.SelectionChanged += (_, _) => {
+            if (!populating && !isEdit && portBox.Text.Trim() is "" or "1080" or "443")
+                portBox.Text = SelectedComboTag(protoCombo, "socks5") is "socks5" or "http" ? "1080" : "443";
+            UpdateVis();
+        };
+        netCombo.SelectionChanged += (_, _) => UpdateVis();
+        haloFlowCombo.SelectionChanged += (_, _) => UpdateVis();
+        haloNetCombo.SelectionChanged += (_, _) => {
+            if (!syncingHaloNet && haloNetCombo.IsEnabled) savedHaloNet = SelectedComboTag(haloNetCombo, "auto");
+        };
         tlsSwitch.Toggled += (_, _) => UpdateVis(); realityPkBox.TextChanged += (_, _) => UpdateVis();
         var errBar = MakeErrorBar();
         var formStack = VStack(10, isEdit ? null : MakeClipBtn(T("Fill from Clipboard", "从剪贴板识别填入"), async () => {
@@ -745,8 +792,9 @@ public static partial class AppDialogs {
                 PopulateFromNode(parsed[0], clip.Contains('#') || clip.Contains("name:", StringComparison.OrdinalIgnoreCase));
             } else SetErrorBar(errBar, T("Clipboard does not contain a recognized proxy link or host:port.",
                 "剪贴板中未识别到有效的节点链接或代理地址。"));
-        }), nameBox, protoCombo, Cols("3*,1.2*", 8, serverBox, portBox), dialerCombo, cipherCombo, uuidBox, userBox, passBox,
-            obfsPassBox, transportGrid, vlessFlowGrid, realityGrid, HStack(16, tlsSwitch, skipCertSwitch, udpSwitch), sniBox, fpCombo);
+        }), nameBox, protoCombo, Cols("3*,1.2*", 8, serverBox, portBox), dialerCombo, cipherCombo, uuidBox, userBox, passRow,
+            haloModeGrid, haloPathBox, portHopBox, obfsPassBox, transportGrid, vlessFlowGrid, realityGrid,
+            HStack(16, tlsSwitch, skipCertSwitch, udpSwitch), sniBox, fpCombo);
         if (existing?.Node is { } existingNode) PopulateFromNode(existingNode, true); else UpdateVis();
         ComboBox? batchProtoCombo = null, batchDialerCombo = null; TextBox? batchBox = null; Grid? batchPane = null; var isBatchMode = false;
         var body = new StackPanel { Spacing = 10 };
@@ -760,7 +808,7 @@ public static partial class AppDialogs {
                 "统一挂载前置代理（可选）"), BuildDialerOptions(null), "");
             var batchTopRow = Cols("1*,1.15*", 8, batchProtoCombo, batchDialerCombo);
             batchBox = MakeMonoBox(T("Share Links, Proxy Strings, or YAML proxies:", "分享链接、代理串或 YAML 节点列表（每行一条）"),
-                null, "socks5://user:pass@1.2.3.4:1080\nhttp://user:pass@1.2.3.4:8080\n1.2.3.4:1080:user:pass\nvless://...\nss://...",
+                null, "halo://...\nvless://...\nss://...\nsocks5://user:pass@1.2.3.4:1080\n1.2.3.4:1080:user:pass",
                 autoScroll: true);
             var pasteBtn = MakeClipBtn(T("Paste from Clipboard", "粘贴剪贴板"), async () => {
                 if (await ReadClipboardTextAsync() is { Length: > 0 } clip) batchBox.Text = AppendLine(batchBox.Text, clip.Trim());
@@ -791,14 +839,27 @@ public static partial class AppDialogs {
                 server = Req(serverBox, "Please enter a server address.", "请填写服务器地址。");
             if (!int.TryParse(portBox.Text.Trim(), out var port) || port is < 1 or > 65535)
                 throw new ArgumentException(T("Port must be between 1 and 65535.", "端口必须在 1 到 65535 之间。"));
+            var isHalo = p == "halo";
+            var hFlow = isHalo ? SelectedComboTag(haloFlowCombo, "auto") : null;
+            var hNet = isHalo ? (hFlow == "halo-cdn" ? "h2" : SelectedComboTag(haloNetCombo, "auto")) : null;
+            int? portHop = null;
+            if (isHalo && hFlow != "halo-cdn" && TrimOrNull(portHopBox.Text) is { } phiRaw) {
+                if (!int.TryParse(phiRaw, NumberStyles.None, CultureInfo.InvariantCulture, out var phiVal) || phiVal < 0)
+                    throw new ArgumentException(T("Port hop interval must be a non-negative integer (0 to disable).",
+                        "端口跳跃间隔必须为非负整数（填 0 关闭）。"));
+                portHop = phiVal;
+            }
             string? rpk = p == "vless" ? TrimOrNull(realityPkBox.Text) : null,
                 rsid = p == "vless" ? TrimOrNull(realitySidBox.Text) : null,
-                obfs = p == "hysteria2" ? TrimOrNull(obfsPassBox.Text) : null;
+                obfs = p == "hysteria2" || (isHalo && hFlow != "halo-cdn") ? TrimOrNull(obfsPassBox.Text) : null,
+                hPath = isHalo ? TrimOrNull(haloPathBox.Text) : null;
             var reality = rpk != null || rsid != null ? new RealityOptions { PublicKey = rpk, ShortId = rsid } : null;
             bool? tls = p is "trojan" or "hysteria2" or "anytls" or "tuic" ? true
                 : p is "http" or "vless" or "vmess" ? tlsSwitch.IsOn || reality != null : null;
+            var hasTlsOpts = tls == true || isHalo;
             var hasTr = p is "vless" or "vmess" or "trojan";
-            string? net = hasTr ? SelectedComboTag(netCombo, "tcp") : null; var path = pathBox.Text.Trim();
+            string? net = isHalo ? hNet : hasTr ? SelectedComboTag(netCombo, "tcp") : null; var path = pathBox.Text.Trim();
+            var preserveHalo = isHalo && existing?.Node is { } exHalo && CoreConfigBuilder.NormalizeProxyType(exHalo) == "halo";
             var node = new ProxyNode {
                 Name = name, Type = p, Server = server, Port = port, RawProxy = null,
                 Uuid = p is "vless" or "vmess" or "tuic" ? Req(uuidBox, "Please enter a UUID.", "请填写 UUID。") : null,
@@ -806,18 +867,20 @@ public static partial class AppDialogs {
                 Password = p switch {
                     "socks5" or "http" => string.IsNullOrWhiteSpace(passBox.Text) ? null : passBox.Text,
                     "ss" => Req(passBox, "Please enter the Shadowsocks password.", "请填写 Shadowsocks 密码。"),
-                    "trojan" or "hysteria2" or "anytls" => Req(passBox, "Please enter a password.", "请填写密码。"),
+                    "trojan" or "halo" or "hysteria2" or "anytls" => Req(passBox, "Please enter a password.", "请填写密码。"),
                     "tuic" => passBox.Text.Trim(), _ => null
                 },
                 Cipher = p == "ss" ? SelectedComboTag(cipherCombo, "aes-256-gcm") : p == "vmess" ? "auto" : null,
-                AlterId = p == "vmess" ? 0 : null, Flow = p == "vless" ? TrimOrNull(flowBox.Text) : null,
-                PacketEncoding = p == "vless" ? OptTag(packetEncCombo) : null,
+                AlterId = p == "vmess" ? 0 : null, Flow = isHalo ? hFlow : p == "vless" ? TrimOrNull(flowBox.Text) : null,
+                PacketEncoding = p == "vless" ? OptTag(packetEncCombo) : null, PortHopInterval = portHop,
                 Reality = reality, Obfs = obfs != null ? "salamander" : null, ObfsPassword = obfs,
                 Tls = tls, Udp = p != "http" ? udpSwitch.IsOn : null, Network = net,
                 WsOpts = net == "ws" ? new() { Path = path.Length == 0 ? "/" : path } : null,
                 GrpcOpts = net == "grpc" && path.Length > 0 ? new() { ServiceName = path } : null,
-                Servername = tls == true ? TrimOrNull(sniBox.Text) : null,
-                SkipCertVerify = tls == true && skipCertSwitch.IsOn ? true : null,
+                H2Opts = hPath != null ? new() { Path = hPath, Host = preserveHalo ? existing!.Node.H2Opts?.Host : null } : null,
+                Alpn = preserveHalo ? existing!.Node.Alpn : null,
+                Servername = hasTlsOpts ? TrimOrNull(sniBox.Text) : null,
+                SkipCertVerify = hasTlsOpts && skipCertSwitch.IsOn ? true : null,
                 ClientFingerprint = tls == true && p is "vless" or "vmess" or "trojan" or "anytls" ? OptTag(fpCombo) : null,
                 DialerProxy = TrimOrNull(SelectedComboTag(dialerCombo, ""))
             };

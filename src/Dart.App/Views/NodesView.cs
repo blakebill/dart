@@ -310,6 +310,7 @@ public sealed partial class NodesView : ShellPageBase {
             if (supported && invalidChained.Contains(n.Name)) (supported, compatReason) = (false, "dialer-proxy-invalid");
             if (CoreConfigBuilder.ExtractDialerProxy(n) is { } dp) parts.Add($"🔗 {StripLeadingFlagRunes(dp)}");
             if (!string.IsNullOrEmpty(n.Network)) parts.Add(n.Network.ToUpperInvariant());
+            if (EqI(n.Type, "halo") && !string.IsNullOrEmpty(n.Flow) && !EqI(n.Flow, "auto")) parts.Add(n.Flow.ToLowerInvariant());
             if (n.Tls == true) parts.Add(n.Reality != null ? "Reality" : "TLS");
             if (!string.IsNullOrEmpty(n.CustomNodeId)) parts.Add($"{n.Server}:{n.Port}");
             else if (!string.IsNullOrEmpty(n.ProviderName)) parts.Add(n.ProviderName);
@@ -599,11 +600,15 @@ public sealed partial class NodesView : ShellPageBase {
                         RunFb(n => _ctrl.RemoveFallbackNodeAsync(n), "Removed {0} from Fallback", "已将 {0} 移出 Fallback 列表");
                     else
                         RunFb(n => _ctrl.AddFallbackBackupNodeAsync(n), "Added {0} to Fallback backups", "已将 {0} 加入 Fallback 备用");
+                }),
+                MakeMenuItem("", "\uE71B", () => {
+                    if (_slot is { HasState: true } s && ShareLinkParser.TryBuildShareLink(s.State.Entry.Node, out var link))
+                        CopyTextWithToast(link, _ctrl, "Copied share link to clipboard.", "已复制节点分享链接到剪贴板。");
                 })
             ];
             _it[4].Icon = _fbToggleIcon;
             _menu = MakeFlyout(FlyoutPlacementMode.Bottom, _it[0], new MenuFlyoutSeparator(),
-                _it[1], _it[2], new MenuFlyoutSeparator(), _it[3], _it[4]);
+                _it[1], _it[2], new MenuFlyoutSeparator(), _it[3], _it[4], new MenuFlyoutSeparator(), _it[5]);
         }
         private void RunFb(Func<ProxyNode, Task<bool>> action, string enFmt, string zhFmt, string zhLive = "并立即生效。") {
             if (_slot is not { HasState: true } s) return;
@@ -628,6 +633,8 @@ public sealed partial class NodesView : ShellPageBase {
             (_it[3].Text, _it[3].IsEnabled) = (en ? "Set as Fallback Primary (#1)" : "设为 Fallback 主力 (#1)", canFb && (!inFb || st.FbRank != 1));
             _it[4].Text = inFb ? (en ? "Remove from Fallback" : "移出 Fallback 列表") : (en ? "Add to Fallback Backups" : "加入 Fallback 备用");
             (_fbToggleIcon.Glyph, _it[4].IsEnabled) = (inFb ? "\uE74D" : "\uE710", canFb);
+            (_it[5].Text, _it[5].IsEnabled) = (en ? "Copy Share Link" : "复制分享链接",
+                ShareLinkParser.TryBuildShareLink(st.Entry.Node, out _));
             ShowContextFlyoutAt(_menu, target, args);
         }
     }

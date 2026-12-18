@@ -17,6 +17,29 @@ public static class ReleaseNotesCatalog {
         new(v, $"Dart Network Control v{v} 更新说明", $"What's New in Dart Network Control v{v}", subZh, subEn, sections);
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
+        Entry("3.1.0",
+            "新增 Fletch 专属内核原生 HALO 协议全链路支持（双栈自适应传输、多态路径派生与一键生成密钥），并支持全协议节点分享链接一键导出。",
+            "Adds full native HALO protocol support for Fletch Core (dual-stack transport, polymorphic paths, " +
+            "and one-click keygen) plus share link export.",
+            Sec("\uE950", "Fletch 专属内核：原生 HALO 协议支持", "Fletch Core: Native HALO Protocol",
+                ("HALO 节点开箱即用：全面支持订阅解析、halo:// 分享链接导入与本地表单创建，自动适配 QUIC / H2 / TCP 双栈传输与动态端口跳跃。",
+                 "HALO nodes work out of the box across subscriptions, halo:// share links, and local forms with " +
+                 "adaptive QUIC / H2 / TCP transport and port hopping."),
+                ("智能表单联动与一键密钥生成：新建 HALO 节点支持一键随机生成 32 字节安全密钥；" +
+                 "切换 halo-cdn（过 CDN）自动锁定 H2 传输，路径留空自动按密钥派生多态路径。",
+                 "Smart form UX & one-click keygen: generate 32-byte keys in one click, auto-lock H2 in halo-cdn " +
+                 "mode, and leave path blank for key-derived polymorphic routing."),
+                ("完整接入链式代理与智能选路：HALO 节点可作为任意前置中转跳或落地跳参与链式代理（relay / dialer-proxy），" +
+                 "并支持 Smart 传输探测分类。",
+                 "Full chained-proxy & Smart support: use HALO as transit or landing hop in relay / dialer-proxy " +
+                 "chains with transport-aware Smart probing.")),
+            Sec("\uE968", "节点分享链接导出与诊断脱敏", "Share Link Export & Redaction Polish",
+                ("一键复制分享链接：在「代理与策略」节点右键菜单与「节点管理 · 本地节点」卡片上均可一键复制标准分享链接" +
+                 "（覆盖 HALO、VLESS Reality、VMess、Trojan、SS、Hysteria2、TUIC、AnyTLS、SOCKS5、HTTP/HTTPS）。",
+                 "One-click Copy Share Link from node context menus and Local Node cards across HALO, VLESS Reality, " +
+                 "VMess, Trojan, SS, Hysteria2, TUIC, AnyTLS, SOCKS5, and HTTP/S."),
+                ("日志与诊断包自动脱敏：导出支持诊断包及日志脱敏时自动擦除 halo:// 链接中的密钥凭据，排查分享更安全。",
+                 "Automatic halo:// credential redaction in logs and exported support bundles keeps troubleshooting safe."))),
         Entry("3.0.0",
             "全新 3.0 版本：Fletch 专属内核直连 Reality 并支持链式代理，大配置秒开不卡顿，挂后台更省内存、流量统计更准确。",
             "Version 3.0 brings direct Reality & chained proxy support, instant large-profile editing, lower tray RAM, and accurate traffic stats.",

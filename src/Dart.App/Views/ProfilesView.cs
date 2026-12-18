@@ -2,6 +2,7 @@ using Dart.App.Helpers;
 using Dart.Core.Converter;
 using Dart.Core.Localization;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -241,8 +242,8 @@ public sealed partial class ProfilesView : ShellPageBase {
     private void RenderLocalNodes(bool en, List<CustomNodeRecord> nodes) {
         var hc = new HashCode(); hc.Add(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, nodes.Count));
         foreach (var c in nodes)
-            hc.Add(HashCode.Combine(c.Id, c.Enabled, c.UpdatedAt, c.Node.Name, c.Node.Type,
-                c.Node.Server, c.Node.Port, (c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy)));
+            hc.Add(HashCode.Combine(c.Id, c.Enabled, c.UpdatedAt, c.Node.Name, c.Node.Type, c.Node.Server, c.Node.Port,
+                (c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow, c.Node.PortHopInterval)));
         SyncStaticList(_localCardsStack, nodes, hc.ToHashCode(), ref _lastLocalHash,
             en ? "No local nodes yet. Click Add Node above to add manually or import links."
                : "暂无本地节点，点击右上角「添加节点」可手动填写或批量导入。", rec => BuildLocalNodeCard(rec, en));
@@ -252,6 +253,8 @@ public sealed partial class ProfilesView : ShellPageBase {
         var dp = CoreConfigBuilder.ExtractDialerProxy(n);
         var titleRow = HStack(8, Txt(n.Name, 14, bold: true, ellipsis: true), MakeBadge(n.Type.ToUpperInvariant(), "indigo"),
             n.Tls == true ? MakeBadge(n.Reality != null ? "REALITY" : "TLS", "teal") : null,
+            EqI(n.Type, "halo") && !string.IsNullOrWhiteSpace(n.Flow) && !EqI(n.Flow, "auto")
+                ? MakeBadge(n.Flow.ToUpperInvariant(), "teal") : null,
             dp != null ? MakeBadge(en ? $"Via {StripLeadingFlagRunes(dp)}" : $"前置: {StripLeadingFlagRunes(dp)}", "teal") : null,
             !rec.Enabled ? MakeBadge(en ? "Disabled" : "已停用") : null);
         var net = !string.IsNullOrWhiteSpace(n.Network) && !EqI(n.Network, "tcp") ? $"  ·  {n.Network}" : "";
@@ -259,6 +262,12 @@ public sealed partial class ProfilesView : ShellPageBase {
         var mid = VCenter(3, titleRow, Txt($"{n.Server}:{n.Port}{net}{sni}", 12, subtle: true, mono: true, ellipsis: true));
         var toggle = MakeToggleSwitch(rec.Enabled, en ? $"Enable {n.Name}" : $"启用 {n.Name}");
         toggle.Toggled += async (_, _) => { rec.Enabled = toggle.IsOn; await RunSafe(() => Ctrl.SaveCustomNodeAsync(rec), toggle); Refresh(); };
+        Button? copyBtn = null;
+        if (ShareLinkParser.TryBuildShareLink(n, out var link)) {
+            copyBtn = MakeIconButton("\uE71B", out _, 13);
+            SetA11y(copyBtn, en ? $"Copy share link for {n.Name}" : $"复制 {n.Name} 分享链接", en ? "Copy Share Link" : "复制分享链接");
+            copyBtn.Click += (_, _) => CopyTextWithToast(link, Ctrl, "Copied share link to clipboard.", "已复制节点分享链接到剪贴板。");
+        }
         var editBtn = MakeIconButton("\uE70F", out _, 13); SetA11y(editBtn, en ? $"Edit {n.Name}" : $"编辑 {n.Name}", en ? "Edit" : "编辑");
         editBtn.Click += (_, _) => _ = RunSafe(async () => { if (await AD.ShowCustomNodeDialogAsync(XamlRoot, Ctrl, rec)) Refresh(); });
         var delBtn = MakeIconButton("\uE74D", out var delIcon, 13); delIcon.Foreground = BrushOf(AccessibleDangerColor());
@@ -268,7 +277,7 @@ public sealed partial class ProfilesView : ShellPageBase {
                 $"Delete local node '{n.Name}'?", $"确定要删除本地节点「{n.Name}」吗？删除后无法恢复。")) return;
             if (await Ctrl.RemoveCustomNodeAsync(rec.Id)) { Toast($"Removed local node '{n.Name}'.", $"已删除本地节点「{n.Name}」。"); Refresh(); }
         });
-        var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(6, toggle, editBtn, delBtn)), new(12, 8, 12, 8));
+        var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(6, toggle, copyBtn, editBtn, delBtn)), new(12, 8, 12, 8));
         if (!rec.Enabled) card.Opacity = 0.65; return card;
     }
 }

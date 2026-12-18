@@ -23,8 +23,8 @@ public static class ClashYamlParser {
     public const int MaxMergedYamlParsingEvents = 4_000_000;
     private const StringComparison Ord = StringComparison.Ordinal, Ci = StringComparison.OrdinalIgnoreCase;
     private static readonly FrozenSet<string> AlwaysStringYamlKeys = (
-        "name server password uuid short-id public-key username auth auth-str obfs-password sni servername " +
-        "cipher path host grpc-service-name flow token private-key pre-shared-key fingerprint client-fingerprint")
+        "name server password uuid short-id public-key username auth auth-str obfs obfs-password sni servername " +
+        "cipher path host grpc-service-name flow network token private-key pre-shared-key fingerprint client-fingerprint")
         .Split(' ').ToFrozenSet(SC.OrdinalIgnoreCase);
     [ThreadStatic] private static ArrayBufferWriter<byte>? t_jsonBuffer;
 
@@ -203,6 +203,16 @@ public static class ClashYamlParser {
                 n.Type = "tuic"; n.Uuid = S("uuid"); n.Password = S("password"); Tls(true, false);
                 n.CongestionControl = NonEmptyOr(S("congestion-controller"), NonEmptyOr(S("congestion-control"), "bbr"));
                 n.UdpRelayMode = NonEmptyOr(S("udp-relay-mode"), "native"); break;
+            case "halo":
+                n.Type = "halo"; n.Password = S("password");
+                n.Flow = NullIfEmpty(S("flow").Trim().ToLowerInvariant());
+                n.Network = NullIfEmpty(S("network").Trim().ToLowerInvariant());
+                n.PortHopInterval = I("port-hop-interval") is >= 0 and var phi ? phi : null;
+                n.Obfs = N("obfs"); n.ObfsPassword = N("obfs-password");
+                Tls(true, false); n.Servername = NullIfEmpty(n.Servername);
+                if (JObj(el, "h2-opts") is { } ho && NullIfEmpty(JStr(ho, "path").Trim()) is { } hp)
+                    n.H2Opts = new() { Path = hp, Host = JStrList(ho, "host") };
+                break;
             case "socks5" or "socks": n.Type = "socks"; n.Username = N("username"); n.Password = N("password"); break;
             case "http" or "https":
                 n.Type = "http"; n.Username = N("username"); n.Password = N("password"); n.Servername = N("sni");

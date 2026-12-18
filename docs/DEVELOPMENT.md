@@ -21,7 +21,7 @@ Core NuGet dependencies (managed in project files and monitored by `.github/depe
 
 ```text
 Dart.sln
-├─ Directory.Build.props           Shared version (3.0.0), LangVersion=latest, Nullable, Deterministic
+├─ Directory.Build.props           Shared version (3.1.0), LangVersion=latest, Nullable, Deterministic
 ├─ global.json                     Pins .NET 11 SDK
 ├─ dotnet-tools.json               Pins local Velopack CLI (`vpk` 1.2.161)
 ├─ src/Dart.Core/                  AOT-compatible core library (zero UI dependencies)

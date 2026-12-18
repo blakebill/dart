@@ -1762,6 +1762,159 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.True(ok, $"Real fletch.exe --check failed: {output}");
     }
 
+    [Fact]
+    public void HaloProtocol_Keygen_ShareLink_ImportExport_And_Redaction_RoundTrip()
+    {
+        // 1. Key generator matches fletch keygen halo (32 random bytes -> 43-char unpadded base64url)
+        string k1 = CoreConfigBuilder.GenerateHaloKey(), k2 = CoreConfigBuilder.GenerateHaloKey();
+        Assert.NotEqual(k1, k2);
+        Assert.Matches("^[A-Za-z0-9_-]{43}$", k1);
+        Assert.Equal(32, System.Buffers.Text.Base64Url.DecodeFromChars(k1).Length);
+
+        // 2. Minimal halo:// link (portless defaults to 443, defaults omitted on export)
+        var minNode = ShareLinkParser.ParseSingleLink("halo://k9_A-bc123@example.com#HALO%20Node");
+        Assert.NotNull(minNode);
+        Assert.Equal(("halo", "example.com", 443, "k9_A-bc123", "auto", "auto", "HALO Node"),
+            (minNode!.Type, minNode.Server, minNode.Port, minNode.Password, minNode.Network, minNode.Flow, minNode.Name));
+        Assert.Null(minNode.H2Opts);
+        Assert.Null(minNode.SkipCertVerify);
+        Assert.Equal("halo://k9_A-bc123@example.com:443#HALO%20Node", ShareLinkParser.BuildShareLink(minNode));
+
+        // 3. Full query params, aliases (peer/net/insecure=yes), path+host, IPv6, port-hop-interval, dialer-proxy
+        var fullLink = "halo://a%2Fb%3Dc%40d%3Ae@[2001:db8::1]:8443?peer=cdn.example.com&net=h2&flow=halo-cdn" +
+                       "&path=%2Fapi%2Fv2&host=a.example.com,b.example.com&alpn=h3,h2&insecure=yes" +
+                       "&obfs=salamander&obfs-password=obfs%40pw&port-hop-interval=0&dialer-proxy=HK-Transit#HALO%20CDN";
+        var fullNode = ShareLinkParser.ParseSingleLink(fullLink);
+        Assert.NotNull(fullNode);
+        Assert.Equal(("2001:db8::1", 8443, "a/b=c@d:e", "cdn.example.com", "h2", "halo-cdn", "/api/v2", 0, "HK-Transit"),
+            (fullNode!.Server, fullNode.Port, fullNode.Password, fullNode.Servername, fullNode.Network, fullNode.Flow,
+             fullNode.H2Opts?.Path, fullNode.PortHopInterval, fullNode.DialerProxy));
+        Assert.Equal(["a.example.com", "b.example.com"], fullNode.H2Opts?.Host);
+        Assert.Equal(["h3", "h2"], fullNode.Alpn);
+        Assert.True(fullNode.SkipCertVerify);
+        Assert.Equal(("salamander", "obfs@pw"), (fullNode.Obfs, fullNode.ObfsPassword));
+
+        var exported = ShareLinkParser.BuildShareLink(fullNode);
+        Assert.NotNull(exported);
+        Assert.Contains("sni=cdn.example.com", exported!);
+        Assert.Contains("type=h2&flow=halo-cdn", exported);
+        Assert.Contains("path=%2Fapi%2Fv2", exported);
+        Assert.Contains("insecure=1", exported);
+        Assert.Contains("obfs=salamander&obfs-password=obfs%40pw", exported);
+        Assert.Contains("port-hop-interval=0", exported);
+        var reparsed = ShareLinkParser.ParseSingleLink(exported);
+        Assert.NotNull(reparsed);
+        Assert.Equal((fullNode.Password, fullNode.Server, fullNode.Port, fullNode.Servername, fullNode.Network,
+            fullNode.Flow, fullNode.H2Opts?.Path, fullNode.Obfs, fullNode.ObfsPassword, fullNode.PortHopInterval, fullNode.DialerProxy),
+            (reparsed!.Password, reparsed.Server, reparsed.Port, reparsed.Servername, reparsed.Network,
+             reparsed.Flow, reparsed.H2Opts?.Path, reparsed.Obfs, reparsed.ObfsPassword, reparsed.PortHopInterval, reparsed.DialerProxy));
+        Assert.Equal(fullNode.H2Opts!.Host, reparsed.H2Opts?.Host);
+        Assert.Equal(fullNode.Alpn, reparsed.Alpn);
+        Assert.True(reparsed.SkipCertVerify);
+
+        // 4. flow=halo-cdn without type defaults network to h2; stray host without path omits h2-opts; allowInsecure=yes works
+        var cdnAuto = ShareLinkParser.ParseSingleLink("halo://secret@cdn.test:443?flow=halo-cdn&host=ignored.test&allowInsecure=yes#CdnAuto");
+        Assert.NotNull(cdnAuto);
+        Assert.Equal(("h2", "halo-cdn", true), (cdnAuto!.Network, cdnAuto.Flow, cdnAuto.SkipCertVerify == true));
+        Assert.Null(cdnAuto.H2Opts);
+        Assert.DoesNotContain("path=", ShareLinkParser.BuildShareLink(cdnAuto)!);
+        Assert.DoesNotContain("host=", ShareLinkParser.BuildShareLink(cdnAuto)!);
+
+        // 5. Missing password rejected; base64 halo:// subscription decoded; redaction strips credentials; provider stub supported
+        Assert.Null(ShareLinkParser.ParseSingleLink("halo://@example.com:443#NoPass"));
+        var subParsed = SubscriptionService.ParseContent(Convert.ToBase64String(Encoding.UTF8.GetBytes($"halo://{k1}@sub.example.com:443#B64-HALO\n")));
+        Assert.Equal(("links", "halo", k1), (subParsed.Format, Assert.Single(subParsed.Nodes).Type, subParsed.Nodes[0].Password));
+        var redacted = ToolboxService.RedactText($"connect halo://{k1}@sub.example.com:443?sni=sub.example.com#H done", []);
+        Assert.Contains("halo://<redacted>", redacted);
+        Assert.DoesNotContain(k1, redacted);
+        Assert.Equal("HALO", "Halo".ToUpperInvariant());
+        var provStub = new ProxyNode { Name = "Provider-HALO", Type = "halo", Server = "prov", Port = 443, ProviderName = "prov" };
+        Assert.True(CoreConfigBuilder.IsNodeSupported(provStub, out _));
+        Assert.Null(ShareLinkParser.BuildShareLink(provStub));
+    }
+
+    [Fact]
+    public void HaloProtocol_YamlParseEmit_CompatibilityBoundary_RelayChaining_And_StorePersistence()
+    {
+        const string yaml = """
+            proxies:
+              - { name: HALO-Yaml-Default, type: halo, server: h1.example.com, port: 443, password: 123456, port-hop-interval: 45, h2-opts: { path: "" } }
+              - { name: HALO-Yaml-CDN, type: halo, server: h2.example.com, port: 443, password: "cdn-secret", sni: cdn.example.com, network: h2, flow: halo-cdn, skip-cert-verify: true, h2-opts: { path: "/custom/path", host: [cdn.example.com] } }
+              - { name: HALO-Relay-Landing, type: halo, server: land.example.com, port: 443, password: "land-secret", dialer-proxy: HALO-Yaml-Default }
+            proxy-groups:
+              - { name: Explicit-HALO-Relay, type: relay, proxies: [HALO-Yaml-Default, HALO-Yaml-CDN] }
+            rules:
+              - MATCH,Explicit-HALO-Relay
+            """;
+        var parsed = ClashYamlParser.Parse(yaml);
+        Assert.True(parsed.IsClash);
+        Assert.Equal(3, parsed.Nodes.Count);
+        Assert.Equal(("123456", 45, (string?)null), (parsed.Nodes[0].Password, parsed.Nodes[0].PortHopInterval, parsed.Nodes[0].H2Opts?.Path));
+        Assert.Equal(("/custom/path", "HALO-Yaml-Default"), (parsed.Nodes[1].H2Opts?.Path, parsed.Nodes[2].DialerProxy));
+        Assert.Equal(["cdn.example.com"], parsed.Nodes[1].H2Opts?.Host);
+
+        var typedSplice = new ProxyNode {
+            Name = "HALO-Typed-Splice", Type = "halo", Server = "splice.example.com", Port = 443,
+            Password = "plainKeyNoSpecials", Network = "auto", Flow = "halo-splice", Udp = true,
+            PortHopInterval = 0, Obfs = "salamander", ObfsPassword = "obfsKeyValue"
+        };
+        var profile = new HydratedSubscription {
+            Id = "halo-closed-loop", Name = "HALO Loop", Format = "clash",
+            Nodes = [.. parsed.Nodes, typedSplice,
+                new ProxyNode { Name = "Socks-Via-HALO", Type = "socks5", Server = "10.0.0.5", Port = 1080, DialerProxy = "HALO-Typed-Splice" },
+                new ProxyNode { Name = "Bad-NoPass", Type = "halo", Server = "a.com", Port = 443 },
+                new ProxyNode { Name = "Bad-Flow", Type = "halo", Server = "a.com", Port = 443, Password = "p", Flow = "unknown-flow" },
+                new ProxyNode { Name = "Bad-Net", Type = "halo", Server = "a.com", Port = 443, Password = "p", Network = "ws" },
+                new ProxyNode { Name = "Bad-CdnQuic", Type = "halo", Server = "a.com", Port = 443, Password = "p", Flow = "halo-cdn", Network = "quic" },
+                new ProxyNode { Name = "Bad-Obfs", Type = "halo", Server = "a.com", Port = 443, Password = "p", Obfs = "salamander" }],
+            PolicyGroups = parsed.PolicyGroups, ClashRules = parsed.Rules
+        };
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions { Settings = new AppSettings { BlockQuic = false }, HasGeoData = false });
+        Assert.Equal((5, 5), (built.GeneratedNodes, built.IncompatibleNodes));
+        foreach (var r in (string[])["halo-password-missing", "halo-flow:unknown-flow", "halo-network:ws", "halo-cdn-transport", "halo-obfs-invalid"])
+            Assert.Contains(r, built.IncompatibleReasons);
+        foreach (var tok in (string[])["type: halo", "password: \"123456\"", "password: \"plainKeyNoSpecials\"", "obfs: salamander",
+            "obfs-password: \"obfsKeyValue\"", "port-hop-interval: 0", "path: /custom/path",
+            "name: HALO-Relay-Landing\n    type: relay", "name: Socks-Via-HALO\n    type: relay", "name: Explicit-HALO-Relay\n    type: relay"])
+            Assert.Contains(tok, built.Yaml);
+
+        var ys = new YamlDotNet.RepresentationModel.YamlStream(); ys.Load(new StringReader(built.Yaml));
+        var root = (YamlDotNet.RepresentationModel.YamlMappingNode)ys.Documents[0].RootNode;
+        var proxies = ((YamlDotNet.RepresentationModel.YamlSequenceNode)root.Children[new YamlDotNet.RepresentationModel.YamlScalarNode("proxies")])
+            .Children.OfType<YamlDotNet.RepresentationModel.YamlMappingNode>()
+            .ToDictionary(m => ((YamlDotNet.RepresentationModel.YamlScalarNode)m.Children[new YamlDotNet.RepresentationModel.YamlScalarNode("name")]).Value!, StringComparer.Ordinal);
+        Assert.False(proxies["HALO-Yaml-Default"].Children.ContainsKey(new YamlDotNet.RepresentationModel.YamlScalarNode("h2-opts")));
+        Assert.False(proxies["HALO-Typed-Splice"].Children.ContainsKey(new YamlDotNet.RepresentationModel.YamlScalarNode("h2-opts")));
+        Assert.True(proxies["HALO-Yaml-CDN"].Children.ContainsKey(new YamlDotNet.RepresentationModel.YamlScalarNode("h2-opts")));
+
+        // Multi-core boundary: SupportsHalo = false filters HALO nodes
+        var nonHalo = CoreConfigBuilder.Build(new HydratedSubscription {
+            Id = "non-fletch", Name = "NonFletch", Format = "custom",
+            Nodes = [typedSplice, new ProxyNode { Name = "Direct-Socks", Type = "socks5", Server = "10.0.0.1", Port = 1080 }]
+        }, new CoreConfigBuildOptions { Settings = new AppSettings { BlockQuic = false }, HasGeoData = false, SupportsHalo = false });
+        Assert.Equal((1, 1), (nonHalo.GeneratedNodes, nonHalo.IncompatibleNodes));
+        Assert.Contains("halo-core-unsupported", nonHalo.IncompatibleReasons);
+        Assert.DoesNotContain("type: halo", nonHalo.Yaml);
+        Assert.Contains("Fletch", CoreConfigBuilder.FormatCompatibilityReason("halo-core-unsupported", true));
+        Assert.Contains("Fletch", CoreConfigBuilder.FormatCompatibilityReason("halo-core-unsupported", false));
+
+        // Store & Backup persistence round-trip
+        var storeDir = Path.Combine(_tempDir, "halo-store");
+        var store = new AppStore(storeDir);
+        var saved = store.SaveCustomNode(new CustomNodeRecord { Node = typedSplice });
+        var reloaded = new AppStore(storeDir).GetCustomNode(saved.Id);
+        Assert.Equal(("halo", "halo-splice", "auto", 0, "salamander", "obfsKeyValue"),
+            (reloaded!.Node.Type, reloaded.Node.Flow, reloaded.Node.Network, reloaded.Node.PortHopInterval, reloaded.Node.Obfs, reloaded.Node.ObfsPassword));
+        var bakPath = Path.Combine(_tempDir, "halo-bak.json");
+        new BackupService(store, new ProfileHistoryStore(storeDir)).ExportBackup(bakPath);
+        var restoreDir = Path.Combine(_tempDir, "halo-restore");
+        var restoreStore = new AppStore(restoreDir);
+        var restoreSvc = new BackupService(restoreStore, new ProfileHistoryStore(restoreDir));
+        restoreSvc.RestoreSelectedBackup(restoreSvc.SelectBackupFile(bakPath).Token);
+        var restored = restoreStore.GetCustomNode(saved.Id);
+        Assert.Equal((0, "halo-splice"), (restored!.Node.PortHopInterval, restored.Node.Flow));
+    }
+
     private static int GetFreeLoopbackPort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

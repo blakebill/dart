@@ -1690,6 +1690,35 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         Assert.True(ok2, $"fletch.exe --check failed on Redir-Host TUN config:\n{out2}");
     }
 
+    [Fact]
+    public async Task HaloProtocol_RealFletchCheck_ValidatesAllModesAndRelayChain()
+    {
+        var fletchSrc = ResolveBuiltFletchBinary();
+        Assert.True(fletchSrc != null && File.Exists(fletchSrc), "Built fletch.exe not found");
+        var store = new AppStore(Path.Combine(_tempDir, "halo-fletch"));
+        using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin-halo"));
+        Directory.CreateDirectory(core.FletchDirectory);
+        File.Copy(fletchSrc!, Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
+
+        var key = CoreConfigBuilder.GenerateHaloKey();
+        var sub = new HydratedSubscription {
+            Id = "halo-fletch-sub", Name = "HALO Fletch Check", Format = "custom",
+            Nodes = [
+                new ProxyNode { Name = "HALO-Auto", Type = "halo", Server = "edge.example.com", Port = 443, Password = key, Network = "auto", Flow = "auto", Udp = true, PortHopInterval = 45 },
+                new ProxyNode { Name = "HALO-Splice-Obfs", Type = "halo", Server = "splice.example.com", Port = 443, Password = key, Network = "quic", Flow = "halo-splice", PortHopInterval = 0, Obfs = "salamander", ObfsPassword = "obfs-secret-password" },
+                new ProxyNode { Name = "HALO-CDN-Landing", Type = "halo", Server = "cdn.example.com", Port = 443, Password = key, Servername = "cdn.example.com", Network = "h2", Flow = "halo-cdn", H2Opts = new H2Options { Path = "/custom/halo", Host = ["cdn.example.com"] }, DialerProxy = "HALO-Auto" }
+            ]
+        };
+        var built = CoreConfigBuilder.Build(sub, new CoreConfigBuildOptions {
+            Settings = new AppSettings { BlockQuic = false, UseBuiltinRules = true }, Selected = "HALO-Auto",
+            ClashApiSecret = core.ClashApiSecret, KernelSmart = true, KernelSmartMode = true, HasGeoData = false
+        });
+        Assert.Equal((3, 0), (built.GeneratedNodes, built.IncompatibleNodes));
+        Assert.Contains($"password: \"{key}\"", built.Yaml);
+        var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml, CancellationToken.None);
+        Assert.True(ok, $"fletch.exe --check failed for HALO config:\n{output}");
+    }
+
     private static async Task RunInspectingSocks5ForwarderAsync(TcpListener listener, Action<int> onConnectPort, CancellationToken ct)
     {
         try

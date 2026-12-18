@@ -39,7 +39,7 @@ public sealed partial class ToolboxService(
     [GeneratedRegex(@"\b(authorization|password|passwd|secret|token|private[-_]?key|client[-_]?secret)\b(\s*[:=]\s*)([^\s,;""']+)",
         RegexOptions.IgnoreCase)]
     private static partial Regex InlineSecretKeyRegex();
-    [GeneratedRegex(@"(?:https?|socks5?|ss|trojan|vmess|vless|hysteria2?|hy2|tuic|anytls)://[^\s""'<>]+", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?:https?|socks5?|ss|trojan|vmess|vless|hysteria2?|hy2|tuic|anytls|halo)://[^\s""'<>]+", RegexOptions.IgnoreCase)]
     private static partial Regex UrlRedactRegex();
 
     private static NetworkDiagCheck Check(string id, string st, string det, long ms = 0) =>
@@ -632,7 +632,7 @@ public sealed partial class ToolboxService(
         s = InlineSecretKeyRegex().Replace(s, "$1$2<redacted>");
         return !s.Contains("://", Ord) ? s : UrlRedactRegex().Replace(s, static m => {
             var raw = m.Value; var sc = raw[..raw.IndexOf("://", Ord)].ToLowerInvariant();
-            if (sc is "ss" or "trojan" or "vmess" or "vless" or "hysteria" or "hysteria2" or "hy2" or "tuic" or "anytls")
+            if (sc is "ss" or "trojan" or "vmess" or "vless" or "hysteria" or "hysteria2" or "hy2" or "tuic" or "anytls" or "halo")
                 return $"{sc}://<redacted>";
             return Uri.TryCreate(raw, UriKind.Absolute, out var u)
                 ? $"{u.Scheme}://{u.Host}{u.AbsolutePath}{(string.IsNullOrEmpty(u.Query) ? "" : "?<redacted>")}" : "<redacted-url>";

@@ -18,7 +18,7 @@
     <PropertyGroup>
       <_DartBuildInfoFile>$(IntermediateOutputPath)DartBuildInfo.g.cs</_DartBuildInfoFile>
       <_DartBuildVersion>$(Version)</_DartBuildVersion>
-      <_DartBuildVersion Condition="'$(_DartBuildVersion)' == ''">3.0.0</_DartBuildVersion>
+      <_DartBuildVersion Condition="'$(_DartBuildVersion)' == ''">3.1.0</_DartBuildVersion>
     </PropertyGroup>
     <ItemGroup>
       <_DartBuildInfoLines Include="// &lt;auto-generated /&gt;" />

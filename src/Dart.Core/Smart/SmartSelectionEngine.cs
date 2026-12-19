@@ -412,7 +412,7 @@ public sealed partial class SmartSelectionEngine {
         ? $"node:{n.Name}"
         : $"{(n.Type.ToLowerInvariant() switch {
             "hysteria" or "hysteria2" or "tuic" or "wireguard" => "udp",
-            "halo" => (n.Network ?? "").Trim().ToLowerInvariant() switch { "quic" => "udp", "tcp" or "h2" => "tcp", _ => "dual" },
+            "halo" => (n.Network ?? "").Trim().ToLowerInvariant() switch { "quic" or "h3" => "udp", "tcp" or "h2" => "tcp", _ => "dual" },
             _ => "tcp" })}:{h}";
     private static void ReconcileIdentitiesLocked(SmartContextEntry ctx, IReadOnlyList<ProxyNode> nodes) {
         var byId = M.D<SmartNodeState>(); foreach (var s in ctx.Nodes.Values) if (s.Identity.Length > 0) byId.TryAdd(s.Identity, s);

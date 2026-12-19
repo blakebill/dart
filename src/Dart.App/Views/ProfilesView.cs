@@ -257,7 +257,8 @@ public sealed partial class ProfilesView : ShellPageBase {
                 ? MakeBadge(n.Flow.ToUpperInvariant(), "teal") : null,
             dp != null ? MakeBadge(en ? $"Via {StripLeadingFlagRunes(dp)}" : $"前置: {StripLeadingFlagRunes(dp)}", "teal") : null,
             !rec.Enabled ? MakeBadge(en ? "Disabled" : "已停用") : null);
-        var net = !string.IsNullOrWhiteSpace(n.Network) && !EqI(n.Network, "tcp") ? $"  ·  {n.Network}" : "";
+        var defNet = EqI(n.Type, "halo") ? "auto" : "tcp";
+        var net = !string.IsNullOrWhiteSpace(n.Network) && !EqI(n.Network, defNet) ? $"  ·  {n.Network}" : "";
         var sni = !string.IsNullOrWhiteSpace(n.Servername) ? $"  ·  {n.Servername}" : "";
         var mid = VCenter(3, titleRow, Txt($"{n.Server}:{n.Port}{net}{sni}", 12, subtle: true, mono: true, ellipsis: true));
         var toggle = MakeToggleSwitch(rec.Enabled, en ? $"Enable {n.Name}" : $"启用 {n.Name}");

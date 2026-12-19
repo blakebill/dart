@@ -209,9 +209,19 @@ public static class ClashYamlParser {
                 n.Network = NullIfEmpty(S("network").Trim().ToLowerInvariant());
                 n.PortHopInterval = I("port-hop-interval") is >= 0 and var phi ? phi : null;
                 n.Obfs = N("obfs"); n.ObfsPassword = N("obfs-password");
-                Tls(true, false); n.Servername = NullIfEmpty(n.Servername);
-                if (JObj(el, "h2-opts") is { } ho && NullIfEmpty(JStr(ho, "path").Trim()) is { } hp)
-                    n.H2Opts = new() { Path = hp, Host = JStrList(ho, "host") };
+                Tls(true, false);
+                var hWs = JObj(el, "ws-opts");
+                if (string.IsNullOrWhiteSpace(n.Servername) && hWs is { } wsEl && JObj(wsEl, "headers") is { } hdrEl)
+                    foreach (var hpProp in hdrEl.EnumerateObject())
+                        if (hpProp.Name.Equals("host", Ci) && NullIfEmpty(ScalarStr(hpProp.Value)?.Trim()) is { } hsni)
+                            { n.Servername = hsni; break; }
+                n.Servername = NullIfEmpty(n.Servername?.Trim());
+                var h2Obj = JObj(el, "h2-opts");
+                var hPath = h2Obj is { } ho ? JStr(ho, "path")
+                    : JObj(el, "http-opts") is { } htp ? JStrList(htp, "path")?.FirstOrDefault() ?? ""
+                    : hWs is { } wsP ? JStr(wsP, "path") : "";
+                if (hPath.Trim() is { Length: > 0 } hp && hp != "/")
+                    n.H2Opts = new() { Path = hp, Host = h2Obj is { } h2h ? JStrList(h2h, "host") : null };
                 break;
             case "socks5" or "socks": n.Type = "socks"; n.Username = N("username"); n.Password = N("password"); break;
             case "http" or "https":

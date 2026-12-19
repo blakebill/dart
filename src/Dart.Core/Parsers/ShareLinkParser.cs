@@ -153,12 +153,14 @@ public static class ShareLinkParser {
             case "halo": {
                 n.Password = NonEmptyOr(SafeUnescape(uri.UserInfo), Q("password") ?? "");
                 if (string.IsNullOrEmpty(n.Password)) return null;
-                var hFlow = NullIfEmpty((Q("flow") ?? "").Trim().ToLowerInvariant());
-                var hNet = NullIfEmpty(((Q("type") ?? Q("net")) ?? "").Trim().ToLowerInvariant());
+                var hFlow = NullIfEmpty((Q("flow") ?? "").Trim().ToLowerInvariant()) switch {
+                    "splice" => "halo-splice", "cdn" => "halo-cdn", var f => f };
+                var hNet = NullIfEmpty(((Q("type") ?? Q("net")) ?? "").Trim().ToLowerInvariant()) switch {
+                    "h3" => "quic", var nt => nt };
                 n.Flow = hFlow ?? "auto";
                 n.Network = hNet ?? (string.Equals(n.Flow, "halo-cdn", Ci) ? "h2" : "auto");
                 ApplyQueryTls(n, q, includeFp: false, includePeer: true);
-                if ((Q("path") ?? "").Trim() is { Length: > 0 } hPath) {
+                if ((Q("path") ?? "").Trim() is { Length: > 0 } hPath && hPath != "/") {
                     var hHosts = SplitCsv(Q("host"));
                     n.H2Opts = new() { Path = hPath, Host = hHosts.Count > 0 ? hHosts : null };
                 }
@@ -268,11 +270,31 @@ public static class ShareLinkParser {
     private static List<string> SplitCsv(string? s) => string.IsNullOrWhiteSpace(s) ? []
         : [.. s.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
 
+    private static List<ProxyNode>? TryParseYamlBatch(string rawText, string trimmed) {
+        static List<ProxyNode>? TryParse(string y) {
+            try { return ClashYamlParser.Parse(y) is { Nodes.Count: > 0 } d ? d.Nodes : null; } catch { return null; }
+        }
+        if (trimmed.Contains("proxies:", Ci) && TryParse(trimmed) is { } full) return full;
+        if (!trimmed.Contains("type:", Ci) || !trimmed.Contains("server:", Ci)) return null;
+        var lines = rawText.TrimStart('\uFEFF', '\r', '\n').TrimEnd().Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        if (lines.Length == 0) return null;
+        var first = lines[0].TrimStart();
+        if (first.StartsWith('-')) return TryParse("proxies:\n" + string.Join('\n', lines.Select(static l => "  " + l)));
+        if (first.StartsWith('{')) return TryParse("proxies:\n  - " + trimmed);
+        var ind = lines[0].Length - first.Length;
+        var sb = new StringBuilder(rawText.Length + 32).Append("proxies:\n");
+        for (var i = 0; i < lines.Length; i++) {
+            var l = lines[i]; var cut = 0;
+            while (cut < ind && cut < l.Length && l[cut] == ' ') cut++;
+            sb.Append(i == 0 ? "  - " : "    ").Append(l, cut, l.Length - cut).Append('\n');
+        }
+        return TryParse(sb.ToString());
+    }
+
     public static List<ProxyNode> ParseCustomNodeBatchInput(string rawText, string defaultHostPortProto = "socks5") {
         if (string.IsNullOrWhiteSpace(rawText)) return [];
         var trimmed = rawText.Trim().TrimStart('\uFEFF');
-        if (trimmed.Contains("proxies:", Ci))
-            try { if (ClashYamlParser.Parse(trimmed) is { Nodes.Count: > 0 } yaml) return yaml.Nodes; } catch { }
+        if (TryParseYamlBatch(rawText, trimmed) is { } yamlNodes) return yamlNodes;
         var src = (TryProbablyBase64Decode(trimmed, out var dec) ? dec : trimmed).TrimStart('\uFEFF');
         var defProto = defaultHostPortProto.Equals("http", Ci) ? "http" : "socks5";
         List<ProxyNode> nodes = [];
@@ -386,7 +408,7 @@ public static class ShareLinkParser {
                 var hf = CoreConfigBuilder.NormalizeHaloFlow(n.Flow); var hn = CoreConfigBuilder.NormalizeHaloNetwork(n.Network, hf);
                 if (!string.IsNullOrWhiteSpace(n.Servername) && !n.Servername.Trim().Equals(srv, Ci)) Add("sni", n.Servername);
                 if (hn != "auto") q.Add(("type", hn)); if (hf != "auto") q.Add(("flow", hf));
-                if (n.H2Opts?.Path?.Trim() is { Length: > 0 } hp) { q.Add(("path", hp)); Add("host", Csv(n.H2Opts.Host)); }
+                if (n.H2Opts?.Path?.Trim() is { Length: > 0 } hp && hp != "/") { q.Add(("path", hp)); Add("host", Csv(n.H2Opts.Host)); }
                 Add("alpn", Csv(n.Alpn)); if (n.SkipCertVerify == true) q.Add(("insecure", "1"));
                 if (!string.IsNullOrWhiteSpace(n.Obfs) && !string.IsNullOrEmpty(n.ObfsPassword))
                     { q.Add(("obfs", n.Obfs.Trim().ToLowerInvariant())); q.Add(("obfs-password", n.ObfsPassword)); }

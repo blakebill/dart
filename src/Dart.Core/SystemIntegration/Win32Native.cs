@@ -103,6 +103,7 @@ public static partial class Win32Native {
 
     [LibraryImport("wininet.dll")] [return: MarshalAs(Bool)]
     public static partial bool InternetSetOptionW(nint h, int o, nint b, int l);
+    [LibraryImport("dnsapi.dll")] [return: MarshalAs(Bool)] public static partial bool DnsFlushResolverCache();
     [LibraryImport(Fw)] public static partial uint NetworkIsolationEnumAppContainers(uint f, out uint c, out nint acs);
     [LibraryImport(Fw)] public static partial uint NetworkIsolationFreeAppContainers(nint acs);
     [LibraryImport(Fw)] public static partial uint NetworkIsolationGetAppContainerConfig(out uint c, out nint sids);

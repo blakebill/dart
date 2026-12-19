@@ -1915,6 +1915,136 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal((0, "halo-splice"), (restored!.Node.PortHopInterval, restored.Node.Flow));
     }
 
+    [Fact]
+    public void HaloProtocol_KernelAliases_Fallbacks_And_BareYamlImport()
+    {
+        // 1. Fletch short aliases (flow: splice|cdn, network: h3), path:"/" omission, ws-opts/http-opts fallbacks
+        const string yaml = """
+            proxies:
+              - { name: H3-Splice, type: halo, server: h3.example.com, port: 443, password: "k1", network: h3, flow: splice, h2-opts: { path: "/" } }
+              - { name: Cdn-Short, type: halo, server: cdn.example.com, port: 443, password: "k2", flow: cdn, http-opts: { path: ["/api/http"] } }
+              - { name: Ws-Fallback, type: halo, server: 35.213.25.240, port: 443, password: "k3", ws-opts: { path: "/api/ws", headers: { Host: www.microsoft.com } } }
+              - { name: Bad-CdnH3, type: halo, server: bad.example.com, port: 443, password: "k4", flow: cdn, network: h3 }
+            """;
+        var parsed = ClashYamlParser.Parse(yaml);
+        Assert.Equal(4, parsed.Nodes.Count);
+        Assert.True(CoreConfigBuilder.IsNodeSupported(parsed.Nodes[0], out _));
+        Assert.True(CoreConfigBuilder.IsNodeSupported(parsed.Nodes[1], out _));
+        Assert.True(CoreConfigBuilder.IsNodeSupported(parsed.Nodes[2], out _));
+        Assert.False(CoreConfigBuilder.IsNodeSupported(parsed.Nodes[3], out var cdnReason));
+        Assert.Equal("halo-cdn-transport", cdnReason);
+        Assert.Null(parsed.Nodes[0].H2Opts);
+        Assert.Equal("/api/http", parsed.Nodes[1].H2Opts?.Path);
+        Assert.Equal(("www.microsoft.com", "/api/ws"), (parsed.Nodes[2].Servername, parsed.Nodes[2].H2Opts?.Path));
+
+        var built = CoreConfigBuilder.Build(new HydratedSubscription { Id = "alias", Name = "Alias", Format = "clash", Nodes = parsed.Nodes },
+            new CoreConfigBuildOptions { Settings = new AppSettings { BlockQuic = false }, HasGeoData = false });
+        Assert.Equal((3, 1), (built.GeneratedNodes, built.IncompatibleNodes));
+        Assert.Contains("network: quic", built.Yaml);
+        Assert.Contains("flow: halo-splice", built.Yaml);
+        Assert.Contains("flow: halo-cdn", built.Yaml);
+        Assert.DoesNotContain("path: /\"", built.Yaml);
+
+        // 2. Share link short aliases (type=h3, flow=splice/cdn) and path=/ ignored
+        var linkAlias = ShareLinkParser.ParseSingleLink("halo://secret@1.2.3.4:443?type=h3&flow=splice&path=/&sni=www.bing.com#Alias");
+        Assert.NotNull(linkAlias);
+        Assert.Equal(("quic", "halo-splice", "www.bing.com", (string?)null),
+            (linkAlias!.Network, linkAlias.Flow, linkAlias.Servername, linkAlias.H2Opts?.Path));
+        var linkCdn = ShareLinkParser.ParseSingleLink("halo://secret@1.2.3.4:443?flow=cdn#Cdn");
+        Assert.Equal(("h2", "halo-cdn"), (linkCdn!.Network, linkCdn.Flow));
+
+        // 3. Bare YAML proxy snippet paste without top-level `proxies:` header (sequence item & bare mapping)
+        const string bareSeq = """
+              - name: GCP-Tokyo
+                type: halo
+                server: 35.213.25.240
+                port: 443
+                password: "secret"
+                sni: www.microsoft.com
+                alpn:
+                  - h3
+            """;
+        var seqNodes = ShareLinkParser.ParseCustomNodeBatchInput(bareSeq);
+        Assert.Single(seqNodes);
+        Assert.Equal(("GCP-Tokyo", "halo", "35.213.25.240", 443, "www.microsoft.com"),
+            (seqNodes[0].Name, seqNodes[0].Type, seqNodes[0].Server, seqNodes[0].Port, seqNodes[0].Servername));
+        Assert.Equal(["h3"], seqNodes[0].Alpn);
+
+        const string bareMap = """
+                name: Bare-Map
+                type: halo
+                server: 35.213.25.240
+                port: 443
+                password: "secret"
+                sni: www.bing.com
+                h2-opts:
+                  path: /api/v1
+            """;
+        var mapNodes = ShareLinkParser.ParseCustomNodeBatchInput(bareMap);
+        Assert.Single(mapNodes);
+        Assert.Equal(("Bare-Map", "www.bing.com", "/api/v1"), (mapNodes[0].Name, mapNodes[0].Servername, mapNodes[0].H2Opts?.Path));
+    }
+
+    [Fact]
+    public async Task TunFakeIpFilter_IncludesSubscriptionNodeDomainsUnderDnsOverride_AndExcludesCustomDomains()
+    {
+        var profile = new HydratedSubscription
+        {
+            Id = "tun-fakeip-custom",
+            Name = "TUN FakeIP Custom",
+            Format = "clash-yaml",
+            Nodes =
+            [
+                new ProxyNode
+                {
+                    CustomNodeId = "cust-halo-1",
+                    Name = "Custom-HALO",
+                    Type = "halo",
+                    Server = "halo-custom.example.com",
+                    Port = 443,
+                    Password = "secret-key"
+                },
+                new ProxyNode
+                {
+                    Name = "Sub-Node",
+                    Type = "trojan",
+                    Server = "sub-node.example.com",
+                    Port = 443,
+                    Password = "subpw"
+                }
+            ],
+            ClashRules = ["MATCH,🚀 Proxy"]
+        };
+
+        using var core = new CoreManager(new AppStore(Path.Combine(_tempDir, "tun-fakeip-store")));
+        foreach (var dnsOverride in new[] { false, true })
+        {
+            var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+            {
+                Settings = new AppSettings
+                {
+                    MixedPort = 27896,
+                    ClashApiPort = 29096,
+                    EnableTun = true,
+                    TunDnsMode = "fake-ip",
+                    EnableDnsOverride = dnsOverride,
+                    BlockQuic = false
+                },
+                HasGeoData = false
+            });
+            var fakeStart = built.Yaml.IndexOf("  fake-ip-filter:\n", StringComparison.Ordinal);
+            var fakeEnd = built.Yaml.IndexOf("  default-nameserver:\n", fakeStart, StringComparison.Ordinal);
+            Assert.True(fakeStart > 0 && fakeEnd > fakeStart);
+            var fakeSlice = built.Yaml[fakeStart..fakeEnd];
+            Assert.Contains("sub-node.example.com", fakeSlice);
+            Assert.DoesNotContain("halo-custom.example.com", fakeSlice);
+            Assert.Contains("server: halo-custom.example.com", built.Yaml);
+
+            var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
+            Assert.True(ok, $"fletch --check failed (EnableDnsOverride={dnsOverride}):\n{output}");
+        }
+    }
+
     private static int GetFreeLoopbackPort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

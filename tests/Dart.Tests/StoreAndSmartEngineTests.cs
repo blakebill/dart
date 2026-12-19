@@ -599,6 +599,97 @@ public sealed class StoreAndSmartEngineTests : IDisposable
     }
 
     [Fact]
+    public async Task TunSubnetFallback_AvoidsFakeIpOverlap_AndSyncConfigUpdatesProtectedWorkdir()
+    {
+        static uint ParseNet(string cidr)
+        {
+            var parts = cidr.Split('/');
+            var b = System.Net.IPAddress.Parse(parts[0]).GetAddressBytes();
+            var raw = ((uint)b[0] << 24) | ((uint)b[1] << 16) | ((uint)b[2] << 8) | b[3];
+            var pfx = int.Parse(parts[1]);
+            return pfx == 0 ? 0u : raw & (uint.MaxValue << (32 - pfx));
+        }
+
+        var cases = new (bool U18, bool U19, int Mask, bool U100, string ExpTun, string ExpFake)[]
+        {
+            (false, false, 0, false, "198.18.0.1/30", "198.18.0.1/16"),
+            (true, false, 0, false, "198.19.0.1/30", "198.19.0.1/16"),
+            (true, true, 0b0001, false, "198.19.64.1/30", "198.19.64.1/18"),
+            (true, true, 0b0011, false, "198.19.128.1/30", "198.19.128.1/18"),
+            (true, true, 0b0111, false, "198.19.192.1/30", "198.19.192.1/18"),
+            (true, true, 0b1111, false, "100.127.0.1/30", "100.127.0.1/16")
+        };
+        foreach (var c in cases)
+        {
+            var (tun, fake) = TunAdapterService.ChooseTunSubnet(c.U18, c.U19, c.Mask, c.U100);
+            Assert.Equal((c.ExpTun, c.ExpFake), (tun, fake));
+            // Adapter /30 sits at offset 0..3 of fakeIpRange, outside FakeIpPool's b+4..broadcast-1 range
+            Assert.Equal(ParseNet(fake), ParseNet(tun));
+        }
+
+        // Verify SYNC_CONFIG updates protected workdir\config.yaml and rejects unsafe configs
+        var currentSid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value!;
+        var rtDir = Path.Combine(_tempDir, "sync-rt");
+        var coreDir = Path.Combine(rtDir, "core");
+        var pinnedDir = Path.Combine(_tempDir, "sync-pinned");
+        Directory.CreateDirectory(coreDir);
+        Directory.CreateDirectory(pinnedDir);
+        var pinnedBin = Path.Combine(pinnedDir, AppConstants.FletchBinaryName);
+        var cfgPath = Path.Combine(coreDir, "config.yaml");
+        var outsideCfg = Path.Combine(rtDir, "outside.yaml");
+        await File.WriteAllTextAsync(pinnedBin, "stub");
+        await File.WriteAllTextAsync(cfgPath, "mixed-port: 27890\nmode: rule\n");
+        await File.WriteAllTextAsync(outsideCfg, "mixed-port: 27890\n");
+
+        var pipeName = $"DartTunSync_{Guid.NewGuid():N}";
+        using var server = new System.IO.Pipes.NamedPipeServerStream(
+            pipeName, System.IO.Pipes.PipeDirection.InOut, 1,
+            System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+        var serverTask = Task.Run(async () =>
+        {
+            using var acceptCts = new CancellationTokenSource(5000);
+            await server.WaitForConnectionAsync(acceptCts.Token);
+            return await Dart.Core.Runtime.ElevatedTunHelperServer.ServeConnectedClientAsync(
+                server, null, currentSid, 0, new Lock(), () => null, _ => { }, () => Task.CompletedTask,
+                acceptCts.Token, pinnedCorePath: pinnedBin);
+        });
+
+        using var client = new System.IO.Pipes.NamedPipeClientStream(
+            ".", pipeName, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+        await client.ConnectAsync(5000);
+        using var writer = new StreamWriter(client, new System.Text.UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+        using var reader = new StreamReader(client, new System.Text.UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+
+        static string EncodeReq(string bin, string cfg, string cDir, string rDir) =>
+            Convert.ToBase64String(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                new Dart.Core.Runtime.TunHelperStartRequest
+                {
+                    BinPath = bin, ConfigYamlPath = cfg, CoreDataDirectory = cDir, RuntimeDirectory = rDir, EnableTun = true
+                },
+                Dart.Core.Serialization.DartJsonContext.Compact.TunHelperStartRequest));
+
+        await writer.WriteLineAsync("SYNC_CONFIG " + EncodeReq(pinnedBin, cfgPath, coreDir, rtDir));
+        Assert.Equal("OK", await reader.ReadLineAsync());
+        var syncedCfg = Path.Combine(pinnedDir, "workdir", "config.yaml");
+        Assert.True(File.Exists(syncedCfg));
+        Assert.Contains("mixed-port: 27890", await File.ReadAllTextAsync(syncedCfg));
+
+        // Prohibited key must be rejected without modifying synced config.yaml
+        await File.WriteAllTextAsync(cfgPath, "mixed-port: 27891\nexternal-ui: evil-ui\n");
+        await writer.WriteLineAsync("SYNC_CONFIG " + EncodeReq(pinnedBin, cfgPath, coreDir, rtDir));
+        Assert.StartsWith("ERR ", await reader.ReadLineAsync() ?? "");
+        Assert.Contains("mixed-port: 27890", await File.ReadAllTextAsync(syncedCfg));
+
+        // Out-of-directory config path must be rejected
+        await writer.WriteLineAsync("SYNC_CONFIG " + EncodeReq(pinnedBin, outsideCfg, coreDir, rtDir));
+        Assert.StartsWith("ERR ", await reader.ReadLineAsync() ?? "");
+
+        await writer.WriteLineAsync("QUIT");
+        Assert.Equal("BYE", await reader.ReadLineAsync());
+        await serverTask;
+    }
+
+    [Fact]
     public void UwpLoopback_NativeSidMarshallingAndQueryWorkWithoutChildProcesses()
     {
         var derived = UwpLoopbackService.DeriveSidFromFamilyName("Microsoft.WindowsStore_8wekyb3d8bbwe");

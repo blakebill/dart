@@ -1298,6 +1298,22 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         Assert.False(File.Exists(staleExe), "Stale runtime fletch.exe should be cleaned when bundled manifest is newer");
         Assert.False(File.Exists(staleMarker));
         Assert.Equal(Path.Combine(fakeBundled, "fletch", AppConstants.FletchBinaryName), cleanMgr.ResolveBinaryPath());
+
+        // 5. Verify bundled "-local" manifest cleans older runtime binary while keeping newer runtime downloads
+        await File.WriteAllTextAsync(
+            Path.Combine(fakeBundled, "manifest.json"),
+            """{"schemaVersion":1,"components":[{"type":"application","name":"fletch","version":"0.17.1-local","binaryPath":"fletch/fletch.exe"}]}""");
+        File.Copy(fletchSrc!, staleExe, overwrite: true);
+        await File.WriteAllTextAsync(staleMarker, "0.16.0");
+        using var localCleanMgr = new CoreManager(staleStore, bundledBinDirectory: fakeBundled);
+        Assert.False(File.Exists(staleExe), "Bundled -local manifest should clean older stale runtime fletch.exe");
+        Assert.False(File.Exists(staleMarker));
+
+        File.Copy(fletchSrc!, staleExe, overwrite: true);
+        await File.WriteAllTextAsync(staleMarker, "0.18.0");
+        using var newerKeepMgr = new CoreManager(staleStore, bundledBinDirectory: fakeBundled);
+        Assert.True(File.Exists(staleExe), "Newer runtime fletch.exe must be preserved against older bundled -local manifest");
+        Assert.Equal(staleExe, newerKeepMgr.ResolveBinaryPath());
     }
 
     [Fact]

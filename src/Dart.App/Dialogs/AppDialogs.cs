@@ -36,7 +36,8 @@ public static partial class AppDialogs {
         "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
         "aes-256-gcm", "aes-128-gcm", "chacha20-ietf-poly1305"
     ], static c => (c, c));
-    private static readonly (string Tag, string Label)[] NetOptions = [("tcp", "TCP"), ("ws", "WebSocket (ws)"), ("grpc", "gRPC")];
+    private static readonly (string Tag, string Label)[] NetOptions =
+        [("tcp", "TCP"), ("ws", "WebSocket (ws)"), ("grpc", "gRPC"), ("h2", "HTTP/2 (h2)")];
     private static readonly (string Tag, string Label)[] FpTail = [
         ("chrome", "Chrome"), ("firefox", "Firefox"), ("safari", "Safari"), ("ios", "iOS"),
         ("edge", "Edge"), ("random", "Random"), ("randomized", "Randomized")
@@ -653,12 +654,14 @@ public static partial class AppDialogs {
             passBox = Box("Password", "密码"), uuidBox = MakeBox("UUID", ph: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"),
             obfsPassBox = Box("Salamander Obfs Password (optional)", "Salamander 混淆密码（可选）"),
             haloPathBox = Box("Disguise Path (optional)", "伪装路径 Path（可选）",
-                T("Leave empty for key-derived polymorphic path (Recommended)", "留空则按密钥自动派生多态路径（推荐）")),
-            portHopBox = Box("QUIC Port Hop Interval (s, 0 = off)", "QUIC 端口跳跃间隔（秒，填 0 关闭）", "45"),
+                T("Blank = key-derived polymorphic (Recommended)", "留空按密钥派生多态路径（推荐）")),
+            haloHostBox = Box("H2 Host (optional, with path)", "H2 Host（可选，配路径生效）", "cdn.example.com"),
+            portHopBox = Box("QUIC Port Hop (s, 0 = off)", "QUIC 端口跳跃（秒，0 关闭）", "45"),
             pathBox = Box("WS Path / gRPC ServiceName", "WS 路径 / gRPC 服务名", "/ws"),
             flowBox = Box("Flow (optional)", "流控 Flow（可选）", "xtls-rprx-vision"),
             realityPkBox = MakeBox("REALITY Public Key (optional)"), realitySidBox = MakeBox("REALITY Short ID (optional)"),
-            sniBox = Box("SNI / ServerName (optional)", "SNI 伪装域名（可选）");
+            sniBox = Box("SNI / ServerName (optional)", "SNI 伪装域名（可选）"),
+            alpnBox = Box("ALPN (optional, comma-sep)", "ALPN（可选，逗号分隔）");
         var genKeyBtn = MakeBtn(T("Generate Key", "随机生成密钥"), () => passBox.Text = CoreConfigBuilder.GenerateHaloKey());
         (genKeyBtn.Margin, genKeyBtn.VerticalAlignment) = (new(8, 0, 0, 0), VAlign.Bottom);
         var passRow = Cols("1*,Auto", 0, passBox, genKeyBtn);
@@ -711,7 +714,12 @@ public static partial class AppDialogs {
         ToggleSwitch tlsSwitch = MakeLabeledSwitch(T("Enable TLS / HTTPS", "启用 TLS / HTTPS"), false, en),
             skipCertSwitch = MakeLabeledSwitch(T("Skip Cert Verify", "跳过证书验证"), false, en, "Yes", "No", "跳过", "严格"),
             udpSwitch = MakeLabeledSwitch(T("UDP Relay", "允许 UDP 转发"), true, en);
-        Grid haloModeGrid = Cols("1*,1*", 8, haloFlowCombo, haloNetCombo),
+        Grid nameProtoGrid = Cols("1.45*,1*", 8, nameBox, protoCombo),
+            serverPortGrid = Cols("3*,1.15*", 8, serverBox, portBox),
+            sniAlpnGrid = Cols("1.5*,1*", 8, sniBox, alpnBox),
+            haloModeGrid = Cols("1*,1*", 8, haloFlowCombo, haloNetCombo),
+            haloH2Grid = Cols("1.35*,1*", 8, haloPathBox, haloHostBox),
+            quicObfsGrid = Cols("1*,1.15*", 8, portHopBox, obfsPassBox),
             transportGrid = Cols("1*,1.4*", 8, netCombo, pathBox), vlessFlowGrid = Cols("1.35*,1*", 8, flowBox, packetEncCombo),
             realityGrid = Cols("1.6*,1*", 8, realityPkBox, realitySidBox);
         var savedHaloNet = "auto"; bool syncingHaloNet = false, populating = false;
@@ -719,6 +727,7 @@ public static partial class AppDialogs {
             (syncingHaloNet, haloNetCombo.IsEnabled) = (true, enabled);
             SelectComboTag(haloNetCombo, tag); syncingHaloNet = false;
         }
+        void SyncHaloHostEnabled() => haloHostBox.IsEnabled = haloPathBox.Text.Trim() is { Length: > 0 } hp && hp != "/";
         void UpdateVis() {
             string p = SelectedComboTag(protoCombo, "socks5"), net = SelectedComboTag(netCombo, "tcp");
             bool isSH = p is "socks5" or "http", isVless = p == "vless", isHalo = p == "halo",
@@ -728,16 +737,23 @@ public static partial class AppDialogs {
             var isHaloCdn = isHalo && SelectedComboTag(haloFlowCombo, "auto") == "halo-cdn";
             if (isHaloCdn) { if (haloNetCombo.IsEnabled) savedHaloNet = SelectedComboTag(haloNetCombo, "auto"); SetHaloNet("h2", false); }
             else if (isHalo && !haloNetCombo.IsEnabled) SetHaloNet(savedHaloNet, true);
-            (portBox.PlaceholderText, sniBox.PlaceholderText) =
-                (isSH ? "1080" : "443", isHalo ? T("Leave empty to use server address", "留空默认取服务器地址") : "");
+            bool haloQuic = isHalo && !isHaloCdn && SelectedComboTag(haloNetCombo, "auto") is not ("h2" or "tcp"),
+                showQuicObfs = p == "hysteria2" || haloQuic, showAlpn = showTls && p != "http";
+            (portBox.PlaceholderText, sniBox.PlaceholderText, alpnBox.PlaceholderText) = (isSH ? "1080" : "443",
+                isHalo ? T("Blank = use server address", "留空默认取服务器地址") : "example.com",
+                p is "halo" or "hysteria2" or "tuic" ? "h3" : "h2, http/1.1");
             passBox.Header = isSH ? T("Password (optional)", "密码（可选）") : T("Password", "密码");
-            pathBox.Header = net == "grpc" ? T("gRPC Service Name", "gRPC 服务名") : T("WebSocket Path", "WebSocket 路径");
+            pathBox.Header = net == "grpc" ? T("gRPC Service Name", "gRPC 服务名")
+                : net == "h2" ? T("HTTP/2 Path", "HTTP/2 路径") : T("WebSocket Path", "WebSocket 路径");
+            Grid.SetColumnSpan(sniBox, showAlpn ? 1 : 2); Grid.SetColumnSpan(netCombo, net == "tcp" ? 2 : 1);
+            Grid.SetColumn(obfsPassBox, haloQuic ? 1 : 0); Grid.SetColumnSpan(obfsPassBox, haloQuic ? 1 : 2);
+            SyncHaloHostEnabled();
             SetVisAll((userBox, isSH), (passRow, p is not ("vless" or "vmess")), (genKeyBtn, isHalo),
                 (uuidBox, p is "vless" or "vmess" or "tuic"), (cipherCombo, p == "ss"),
-                (obfsPassBox, p == "hysteria2" || (isHalo && !isHaloCdn)), (haloModeGrid, isHalo),
-                (haloPathBox, isHalo), (portHopBox, isHalo && !isHaloCdn), (transportGrid, hasTr),
-                (pathBox, hasTr && net != "tcp"), (vlessFlowGrid, isVless), (realityGrid, isVless), (tlsSwitch, hasOptTls),
-                (sniBox, showTls), (fpCombo, showTls && p is "vless" or "vmess" or "trojan" or "anytls"),
+                (sniAlpnGrid, showTls), (sniBox, showTls), (alpnBox, showAlpn), (haloModeGrid, isHalo),
+                (haloH2Grid, isHalo), (quicObfsGrid, showQuicObfs), (portHopBox, haloQuic), (obfsPassBox, showQuicObfs),
+                (transportGrid, hasTr), (pathBox, hasTr && net != "tcp"), (vlessFlowGrid, isVless), (realityGrid, isVless),
+                (tlsSwitch, hasOptTls), (fpCombo, showTls && p is "vless" or "vmess" or "trojan" or "anytls"),
                 (skipCertSwitch, showTls), (udpSwitch, p != "http"));
         }
         void PopulateFromNode(ProxyNode n, bool useName) {
@@ -748,20 +764,22 @@ public static partial class AppDialogs {
                 (serverBox.Text, portBox.Text, userBox.Text, passBox.Text, uuidBox.Text) =
                     (n.Server ?? "", n.Port > 0 ? n.Port.ToString() : "", n.Username ?? "", n.Password ?? "", n.Uuid ?? "");
                 if (!string.IsNullOrWhiteSpace(n.Cipher)) SelectComboTag(cipherCombo, n.Cipher);
-                var net = string.IsNullOrWhiteSpace(n.Network) ? "tcp" : n.Network.ToLowerInvariant();
-                SelectComboTag(netCombo, net is "ws" or "grpc" ? net : "tcp");
+                var net = string.IsNullOrWhiteSpace(n.Network) ? "tcp" : n.Network.Trim().ToLowerInvariant();
+                SelectComboTag(netCombo, net is "ws" or "grpc" or "h2" ? net : "tcp");
                 var hf = CoreConfigBuilder.NormalizeHaloFlow(n.Flow);
-                var hn = hf == "halo-cdn" ? "h2" : CoreConfigBuilder.NormalizeHaloNetwork(n.Network);
+                var hn = CoreConfigBuilder.NormalizeHaloNetwork(n.Network, hf);
                 savedHaloNet = hf == "halo-cdn" ? "auto" : hn; SelectComboTag(haloFlowCombo, hf); SetHaloNet(hn, hf != "halo-cdn");
-                (haloPathBox.Text, portHopBox.Text) = (np == "halo" ? n.H2Opts?.Path ?? "" : "",
+                var hp = np == "halo" && n.H2Opts?.Path?.Trim() is { Length: > 0 } p0 && p0 != "/" ? p0 : "";
+                (haloPathBox.Text, haloHostBox.Text, portHopBox.Text) = (hp,
+                    hp.Length > 0 && n.H2Opts?.Host is { Count: > 0 } hh ? string.Join(", ", hh) : "",
                     np == "halo" && n.PortHopInterval is >= 0 and var phi ? phi.ToString(CultureInfo.InvariantCulture) : "");
-                (obfsPassBox.Text, flowBox.Text, pathBox.Text) =
-                    (n.ObfsPassword ?? "", n.Flow ?? "", net == "grpc" ? (n.GrpcOpts?.ServiceName ?? "") : (n.WsOpts?.Path ?? ""));
+                (obfsPassBox.Text, flowBox.Text, pathBox.Text) = (n.ObfsPassword ?? "", np == "vless" ? n.Flow ?? "" : "",
+                    net == "grpc" ? (n.GrpcOpts?.ServiceName ?? "") : net == "h2" ? (n.H2Opts?.Path ?? "") : (n.WsOpts?.Path ?? ""));
                 (packetEncCombo.SelectedIndex, fpCombo.SelectedIndex) = (0, 0);
                 SelectComboTag(packetEncCombo, CoreConfigBuilder.NormalizePacketEncodingValue(n.PacketEncoding) ?? "default");
                 SelectComboTag(fpCombo, TrimOrNull(n.ClientFingerprint)?.ToLowerInvariant() ?? "default");
-                (realityPkBox.Text, realitySidBox.Text, sniBox.Text) =
-                    (n.Reality?.PublicKey ?? "", n.Reality?.ShortId ?? "", n.Servername ?? "");
+                (realityPkBox.Text, realitySidBox.Text, sniBox.Text, alpnBox.Text) = (n.Reality?.PublicKey ?? "",
+                    n.Reality?.ShortId ?? "", n.Servername ?? "", n.Alpn is { Count: > 0 } al ? string.Join(", ", al) : "");
                 (tlsSwitch.IsOn, skipCertSwitch.IsOn, udpSwitch.IsOn) = (n.Tls == true, n.SkipCertVerify == true, n.Udp ?? true);
                 if (CoreConfigBuilder.ExtractDialerProxy(n) is { } dp) {
                     var normDp = CoreConfigBuilder.NormalizeDialerTargetToken(dp);
@@ -780,8 +798,11 @@ public static partial class AppDialogs {
         netCombo.SelectionChanged += (_, _) => UpdateVis();
         haloFlowCombo.SelectionChanged += (_, _) => UpdateVis();
         haloNetCombo.SelectionChanged += (_, _) => {
-            if (!syncingHaloNet && haloNetCombo.IsEnabled) savedHaloNet = SelectedComboTag(haloNetCombo, "auto");
+            if (syncingHaloNet) return;
+            if (haloNetCombo.IsEnabled) savedHaloNet = SelectedComboTag(haloNetCombo, "auto");
+            UpdateVis();
         };
+        haloPathBox.TextChanged += (_, _) => SyncHaloHostEnabled();
         tlsSwitch.Toggled += (_, _) => UpdateVis(); realityPkBox.TextChanged += (_, _) => UpdateVis();
         var errBar = MakeErrorBar();
         var formStack = VStack(10, isEdit ? null : MakeClipBtn(T("Fill from Clipboard", "从剪贴板识别填入"), async () => {
@@ -792,14 +813,23 @@ public static partial class AppDialogs {
                 PopulateFromNode(parsed[0], clip.Contains('#') || clip.Contains("name:", StringComparison.OrdinalIgnoreCase));
             } else SetErrorBar(errBar, T("Clipboard does not contain a recognized proxy link or host:port.",
                 "剪贴板中未识别到有效的节点链接或代理地址。"));
-        }), nameBox, protoCombo, Cols("3*,1.2*", 8, serverBox, portBox), dialerCombo, cipherCombo, uuidBox, userBox, passRow,
-            haloModeGrid, haloPathBox, portHopBox, obfsPassBox, transportGrid, vlessFlowGrid, realityGrid,
-            HStack(16, tlsSwitch, skipCertSwitch, udpSwitch), sniBox, fpCombo);
+        }), nameProtoGrid, serverPortGrid, cipherCombo, uuidBox, userBox, passRow, sniAlpnGrid,
+            haloModeGrid, haloH2Grid, quicObfsGrid, transportGrid, vlessFlowGrid, realityGrid, dialerCombo,
+            HStack(16, tlsSwitch, skipCertSwitch, udpSwitch), fpCombo);
+        formStack.Padding = new(0, 0, 10, 0);
+        var formScroll = MakeDialogScroll(formStack);
         if (existing?.Node is { } existingNode) PopulateFromNode(existingNode, true); else UpdateVis();
         ComboBox? batchProtoCombo = null, batchDialerCombo = null; TextBox? batchBox = null; Grid? batchPane = null; var isBatchMode = false;
         var body = new StackPanel { Spacing = 10 };
         var dlg = BuildDlg(root, isEdit ? T("Edit Local Node", "编辑本地节点") : T("Add Local Node", "添加本地节点"), body,
-            pri: isEdit ? T("Save", "保存") : T("Add", "添加"), close: T("Cancel", "取消"), w: DlgW(root, 360, 456), maxW: 548);
+            pri: isEdit ? T("Save", "保存") : T("Add", "添加"), close: T("Cancel", "取消"), w: DlgW(root, 380, 500), maxW: 560);
+        void SyncHeight() {
+            dlg.Resources["ContentDialogMaxHeight"] = Max(756.0, root.Size.Height - 32.0);
+            var maxH = Clamp(root.Size.Height - (isEdit ? 216.0 : 272.0), 220.0, 560.0);
+            formScroll.MaxHeight = maxH;
+            if (batchPane != null) batchPane.Height = Clamp(maxH, 260.0, 440.0);
+        }
+        SyncHeight();
         Grid EnsureBatchPane() {
             if (batchPane != null) return batchPane;
             batchProtoCombo = MakeTagCombo(T("Default protocol for bare host:port lines",
@@ -807,8 +837,8 @@ public static partial class AppDialogs {
             batchDialerCombo = MakeTagCombo(T("Transit Proxy for Imported Nodes (optional)",
                 "统一挂载前置代理（可选）"), BuildDialerOptions(null), "");
             var batchTopRow = Cols("1*,1.15*", 8, batchProtoCombo, batchDialerCombo);
-            batchBox = MakeMonoBox(T("Share Links, Proxy Strings, or YAML proxies:", "分享链接、代理串或 YAML 节点列表（每行一条）"),
-                null, "halo://...\nvless://...\nss://...\nsocks5://user:pass@1.2.3.4:1080\n1.2.3.4:1080:user:pass",
+            batchBox = MakeMonoBox(T("Share Links, Proxy Strings, or YAML proxies:", "分享链接、代理串或 YAML 节点列表（支持省略 proxies:）"),
+                null, "halo://...\nvless://...\nss://...\n- name: HALO\n  type: halo\n  server: 1.2.3.4\n  port: 443",
                 autoScroll: true);
             var pasteBtn = MakeClipBtn(T("Paste from Clipboard", "粘贴剪贴板"), async () => {
                 if (await ReadClipboardTextAsync() is { Length: > 0 } clip) batchBox.Text = AppendLine(batchBox.Text, clip.Trim());
@@ -820,14 +850,19 @@ public static partial class AppDialogs {
         }
         if (!isEdit)
             AddTabbedFrame(body, [(T("Manual Form", "手动填写"), "\uE70F"), (T("Link / Batch Import", "链接 / 批量导入"), "\uE71B")],
-                formStack, (idx, nav) => {
-                    var prevH = !isBatchMode ? formStack.ActualHeight : 0; isBatchMode = idx == 1;
-                    if (isBatchMode) { var pane = EnsureBatchPane(); if (prevH > 220) pane.Height = prevH; nav(pane, idx, false); }
-                    else nav(formStack, idx, false);
+                formScroll, (idx, nav) => {
+                    isBatchMode = idx == 1;
+                    if (isBatchMode) { var pane = EnsureBatchPane(); SyncHeight(); nav(pane, idx, false); }
+                    else nav(formScroll, idx, false);
                     dlg.PrimaryButtonText = isBatchMode ? T("Import", "导入") : T("Add", "添加"); SetErrorBar(errBar, null);
                 });
-        else body.Children.Add(formStack);
+        else body.Children.Add(formScroll);
         body.Children.Add(errBar);
+        Windows.Foundation.TypedEventHandler<XamlRoot, XamlRootChangedEventArgs> onRoot = (_, _) => SyncHeight();
+        root.Changed += onRoot; dlg.Closed += (_, _) => root.Changed -= onRoot;
+        static List<string>? CsvList(string? raw) => string.IsNullOrWhiteSpace(raw) ? null
+            : raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList() is { Count: > 0 } l
+                ? l : null;
         BindDeferredClick(dlg, true, async _ => {
             if (isBatchMode) {
                 var defProto = batchProtoCombo != null ? SelectedComboTag(batchProtoCombo, "socks5") : "socks5";
@@ -842,8 +877,9 @@ public static partial class AppDialogs {
             var isHalo = p == "halo";
             var hFlow = isHalo ? SelectedComboTag(haloFlowCombo, "auto") : null;
             var hNet = isHalo ? (hFlow == "halo-cdn" ? "h2" : SelectedComboTag(haloNetCombo, "auto")) : null;
+            var haloQuic = isHalo && hNet is not ("h2" or "tcp");
             int? portHop = null;
-            if (isHalo && hFlow != "halo-cdn" && TrimOrNull(portHopBox.Text) is { } phiRaw) {
+            if (haloQuic && TrimOrNull(portHopBox.Text) is { } phiRaw) {
                 if (!int.TryParse(phiRaw, NumberStyles.None, CultureInfo.InvariantCulture, out var phiVal) || phiVal < 0)
                     throw new ArgumentException(T("Port hop interval must be a non-negative integer (0 to disable).",
                         "端口跳跃间隔必须为非负整数（填 0 关闭）。"));
@@ -851,15 +887,15 @@ public static partial class AppDialogs {
             }
             string? rpk = p == "vless" ? TrimOrNull(realityPkBox.Text) : null,
                 rsid = p == "vless" ? TrimOrNull(realitySidBox.Text) : null,
-                obfs = p == "hysteria2" || (isHalo && hFlow != "halo-cdn") ? TrimOrNull(obfsPassBox.Text) : null,
-                hPath = isHalo ? TrimOrNull(haloPathBox.Text) : null;
+                obfs = p == "hysteria2" || haloQuic ? TrimOrNull(obfsPassBox.Text) : null,
+                hPath = isHalo && TrimOrNull(haloPathBox.Text) is { } rhp && rhp != "/" ? rhp : null;
             var reality = rpk != null || rsid != null ? new RealityOptions { PublicKey = rpk, ShortId = rsid } : null;
             bool? tls = p is "trojan" or "hysteria2" or "anytls" or "tuic" ? true
                 : p is "http" or "vless" or "vmess" ? tlsSwitch.IsOn || reality != null : null;
             var hasTlsOpts = tls == true || isHalo;
             var hasTr = p is "vless" or "vmess" or "trojan";
             string? net = isHalo ? hNet : hasTr ? SelectedComboTag(netCombo, "tcp") : null; var path = pathBox.Text.Trim();
-            var preserveHalo = isHalo && existing?.Node is { } exHalo && CoreConfigBuilder.NormalizeProxyType(exHalo) == "halo";
+            var sameEx = existing?.Node is { } ex && CoreConfigBuilder.NormalizeProxyType(ex) == p ? ex : null;
             var node = new ProxyNode {
                 Name = name, Type = p, Server = server, Port = port, RawProxy = null,
                 Uuid = p is "vless" or "vmess" or "tuic" ? Req(uuidBox, "Please enter a UUID.", "请填写 UUID。") : null,
@@ -874,11 +910,17 @@ public static partial class AppDialogs {
                 AlterId = p == "vmess" ? 0 : null, Flow = isHalo ? hFlow : p == "vless" ? TrimOrNull(flowBox.Text) : null,
                 PacketEncoding = p == "vless" ? OptTag(packetEncCombo) : null, PortHopInterval = portHop,
                 Reality = reality, Obfs = obfs != null ? "salamander" : null, ObfsPassword = obfs,
+                Up = p == "hysteria2" ? sameEx?.Up : null, Down = p == "hysteria2" ? sameEx?.Down : null,
+                CongestionControl = p == "tuic" ? sameEx?.CongestionControl : null,
+                UdpRelayMode = p == "tuic" ? sameEx?.UdpRelayMode : null,
+                MinIdleSession = p == "anytls" ? sameEx?.MinIdleSession : null,
+                IdleCheck = p == "anytls" ? sameEx?.IdleCheck : null, IdleTimeout = p == "anytls" ? sameEx?.IdleTimeout : null,
                 Tls = tls, Udp = p != "http" ? udpSwitch.IsOn : null, Network = net,
-                WsOpts = net == "ws" ? new() { Path = path.Length == 0 ? "/" : path } : null,
+                WsOpts = net == "ws" ? new() { Path = path.Length == 0 ? "/" : path, Headers = sameEx?.WsOpts?.Headers } : null,
                 GrpcOpts = net == "grpc" && path.Length > 0 ? new() { ServiceName = path } : null,
-                H2Opts = hPath != null ? new() { Path = hPath, Host = preserveHalo ? existing!.Node.H2Opts?.Host : null } : null,
-                Alpn = preserveHalo ? existing!.Node.Alpn : null,
+                H2Opts = isHalo ? (hPath != null ? new() { Path = hPath, Host = CsvList(haloHostBox.Text) } : null)
+                    : net == "h2" ? new() { Path = path.Length == 0 ? "/" : path, Host = sameEx?.H2Opts?.Host } : null,
+                Alpn = hasTlsOpts && p != "http" ? CsvList(alpnBox.Text) : null,
                 Servername = hasTlsOpts ? TrimOrNull(sniBox.Text) : null,
                 SkipCertVerify = hasTlsOpts && skipCertSwitch.IsOn ? true : null,
                 ClientFingerprint = tls == true && p is "vless" or "vmess" or "trojan" or "anytls" ? OptTag(fpCombo) : null,

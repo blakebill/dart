@@ -309,7 +309,8 @@ public sealed partial class NodesView : ShellPageBase {
             var supported = CoreConfigBuilder.IsNodeSupported(n, out var compatReason); parts.Clear();
             if (supported && invalidChained.Contains(n.Name)) (supported, compatReason) = (false, "dialer-proxy-invalid");
             if (CoreConfigBuilder.ExtractDialerProxy(n) is { } dp) parts.Add($"🔗 {StripLeadingFlagRunes(dp)}");
-            if (!string.IsNullOrEmpty(n.Network)) parts.Add(n.Network.ToUpperInvariant());
+            if (!string.IsNullOrEmpty(n.Network) && !(EqI(n.Type, "halo") && EqI(n.Network, "auto")))
+                parts.Add(n.Network.ToUpperInvariant());
             if (EqI(n.Type, "halo") && !string.IsNullOrEmpty(n.Flow) && !EqI(n.Flow, "auto")) parts.Add(n.Flow.ToLowerInvariant());
             if (n.Tls == true) parts.Add(n.Reality != null ? "Reality" : "TLS");
             if (!string.IsNullOrEmpty(n.CustomNodeId)) parts.Add($"{n.Server}:{n.Port}");

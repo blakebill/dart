@@ -173,10 +173,11 @@ public sealed class DartController : IDisposable {
         if (_systemProxyOn || setIntended) { await CA(SystemProxy.DisableOwnedProxyAsync()); _systemProxyOn = false; }
         if (setIntended) _intendedSysProxy = false;
     }
-    private async Task TeardownStoppedAsync(bool resetConns) {
+    private async Task TeardownStoppedAsync(bool resetConns, bool keepSysProxy = false) {
         (_runningTopology, _initReachDone) = (null, false); StopRuntimeLoops(); Api.ClearDelayCaches();
         Api.ResetSessionTraffic();
-        if (resetConns) _activeSweepNodes = null; await CA(ToggleSysProxyAsync(false, 0, false, default));
+        if (resetConns) _activeSweepNodes = null;
+        if (!keepSysProxy) await CA(ToggleSysProxyAsync(false, 0, false, default));
         if (resetConns) Connections.ResetSession(); else Connections.Invalidate(); Try(() => Volatile.Read(ref _smart)?.Flush());
     }
     private async Task<T> RunWithRevertAsync<T>(Action revert, bool wasRun, bool wasSys, Func<Task<T>> body) {
@@ -309,15 +310,25 @@ public sealed class DartController : IDisposable {
             await CA(Core.StartAsync(built.Yaml, s.MixedPort, s.ClashApiPort, s.EnableTun, Api, ct));
             (_runningTopology, _fallbackDirty) = (CaptureTopo(s), false);
             await CA(ApplyInitialPolicyGroupSelectionsAsync(prof, s, built, ct));
+            await CA(ApplyRunningProfileContextAsync(prof, s, ct));
             if (_shuttingDown || ct.IsCancellationRequested) {
-                await CA(Core.StopAsync()); (_runningTopology, _coreIntended) = (null, !_shuttingDown && prevIntended);
+                await CA(Core.StopAsync());
+                if (_systemProxyOn) await CA(ToggleSysProxyAsync(false, 0, false, default));
+                (_runningTopology, _coreIntended) = (null, !_shuttingDown && prevIntended);
                 ct.ThrowIfCancellationRequested(); return;
             }
             Store.LastRunning = true;
             var wantSys = _intendedSysProxy = !s.EnableTun && (preserveSysProxy ?? s.AutoSetSystemProxy);
             if (wantSys || _systemProxyOn) await CA(ToggleSysProxyAsync(wantSys, s.MixedPort, false, ct));
-            await CA(ApplyRunningProfileContextAsync(prof, s, ct)); TrimIfDeepSleep(false); StartRuntimeLoops(); RaiseStateChanged();
-        } catch { if (!Core.IsRunning) _coreIntended = prevIntended; throw; }
+            if (s.EnableTun) TunAdapterService.FlushDnsAndNotifyBrowsers(true);
+            TrimIfDeepSleep(false); StartRuntimeLoops(); RaiseStateChanged();
+        } catch {
+            if (!Core.IsRunning) {
+                _coreIntended = prevIntended;
+                if (_systemProxyOn) await CA(TryAsync(() => ToggleSysProxyAsync(false, 0, false, default)));
+            }
+            throw;
+        }
     }
     private async Task ApplyRunningProfileContextAsync(HydratedSubscription prof, AppSettings s, CancellationToken ct) {
         Smart.SetMode(s.SmartMode); var active = prof.Nodes.Where(IsCompat).ToList();
@@ -325,8 +336,16 @@ public sealed class DartController : IDisposable {
         var min = SelectRoutable(active).Select(static n => new ProxyNode {
             Name = n.Name, Type = n.Type, Server = n.Server, Port = n.Port, ProviderName = n.ProviderName
         }).ToList(); _activeSweepNodes = new(prof.Id, min, prof.ClashProxyProviders.Count > 0);
-        if (Store.GetNodeOverride() is { } pin && pin.ProfileId == prof.Id)
-            await CA(SelectProxySafeAsync(pin.Group, pin.Name, ct, true));
+        var pin = Store.GetNodeOverride() is { } p && p.ProfileId == prof.Id ? p : null;
+        if (min.Count > 1) {
+            var rNames = min.Select(static n => n.Name).ToList();
+            if (pin?.Group != GAuto && Smart.ChooseBestNode(rNames, null) is { Length: > 0 } wAuto && !Eq(wAuto, rNames[0]))
+                await CA(SelectProxySafeAsync(GAuto, wAuto, ct, true));
+            var sNames = NodeRegionDetector.FilterSmartRegionMembers(min, rNames, s.SmartRegions);
+            if (pin?.Group != GSmart && sNames.Count > 1 && Smart.ChooseBestNode(sNames, null) is { Length: > 0 } wSmart && !Eq(wSmart, sNames[0]))
+                await CA(SelectProxySafeAsync(GSmart, wSmart, ct, true));
+        }
+        if (pin != null) await CA(SelectProxySafeAsync(pin.Group, pin.Name, ct, true));
     }
     private async Task<bool> TryHotReloadUnlockedAsync(CancellationToken ct, bool closeConns = false) {
         if (_shuttingDown || !Core.IsRunning || _runningTopology == null) return false;
@@ -335,7 +354,9 @@ public sealed class DartController : IDisposable {
         if (Core.IsRunningViaHelper && prof.ClashProxyProviders.Values.Any(static r =>
             r != null && r.TryGetValue("type", out var t) && t.ValueKind == JsonValueKind.String && EqIc(t.GetString(), "file")))
             return false;
-        Try(() => Fu.WriteTextAtomic(Core.ConfigYamlPath, built.Yaml)); bool reloaded;
+        Try(() => Fu.WriteTextAtomic(Core.ConfigYamlPath, built.Yaml));
+        if (Core.IsRunningViaHelper) await CA(TryAsync(() => Core.SyncElevatedConfigAsync(ct)));
+        bool reloaded;
         try { reloaded = await CA(Api.ReloadConfigsAsync(built.Yaml, ct)); } catch (OperationCanceledException) { throw; }
         catch (Exception ex) { Log($"Hot config reload fell back to restart: {ex.Message}"); return false; }
         if (!reloaded) return false; ResetLiveCaches(); _fallbackDirty = false;
@@ -347,16 +368,17 @@ public sealed class DartController : IDisposable {
     }
     private async Task ReloadOrRestartUnlockedAsync(CancellationToken opCt, bool? preserveSysProxy = null, bool closeConns = false) {
         if (preserveSysProxy == null && await CA(TryHotReloadUnlockedAsync(opCt, closeConns))) return;
-        var wasSys = preserveSysProxy ?? HasSysProxy; await CA(StopCoreUnlockedAsync(false));
+        var wasSys = preserveSysProxy ?? HasSysProxy;
+        await CA(StopCoreUnlockedAsync(false, keepSysProxyForHandover: Cfg.EnableTun && _systemProxyOn));
         opCt.ThrowIfCancellationRequested(); await CA(StartCoreUnlockedAsync(opCt, wasSys));
     }
     public Task StopCoreAsync(bool rememberStopped = true, CancellationToken ct = default) =>
         Operations.RunExclusiveAsync(CoreLifecycleLane, async _ => {
             await CA(CancelAuxLanesAsync()); await CA(StopCoreUnlockedAsync(rememberStopped));
         }, cancelInFlight: true, linkShutdown: false, ct: ct);
-    private async Task StopCoreUnlockedAsync(bool rememberStopped) {
+    private async Task StopCoreUnlockedAsync(bool rememberStopped, bool keepSysProxyForHandover = false) {
         if (rememberStopped) (_coreIntended, _intendedSysProxy) = (false, false);
-        await CA(TeardownStoppedAsync(true)); await CA(Core.StopAsync());
+        await CA(TeardownStoppedAsync(true, !rememberStopped && keepSysProxyForHandover)); await CA(Core.StopAsync());
         if (rememberStopped) Store.LastRunning = false; RaiseStateChanged();
     }
     public Task RestartCoreIfRunningAsync(CancellationToken ct = default, bool? preserveSystemProxy = null) =>
@@ -541,7 +563,8 @@ public sealed class DartController : IDisposable {
         opCt.ThrowIfCancellationRequested(); var s = SetCfg(x => x.EnableTun = enable);
         return await CA(RunWithRevertAsync(() => SetCfg(x => x.EnableTun = prevTun), wasRun, wasSys, async () => {
             if (wasRun) {
-                await CA(Operations.CancelLaneAsync(ProbeAndTestLane)); await CA(StopCoreUnlockedAsync(false));
+                await CA(Operations.CancelLaneAsync(ProbeAndTestLane));
+                await CA(StopCoreUnlockedAsync(false, keepSysProxyForHandover: enable && _systemProxyOn));
                 opCt.ThrowIfCancellationRequested();
                 await CA(StartCoreUnlockedAsync(opCt, prevTun && !enable ? s.AutoSetSystemProxy : wasSys));
             } else RaiseStateChanged();
@@ -919,16 +942,16 @@ public sealed class DartController : IDisposable {
         if (!_netAddrSub) Try(() => { NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged; _netAddrSub = true; });
         var firstAuto = true;
         _ = Task.Run(() => RunTrafficLoopAsync(tok), tok);
-        _ = Task.Run(() => RunPeriodicSweepAsync(500, GAuto, async (deep, off, maxB, ct) => {
+        _ = Task.Run(() => RunPeriodicSweepAsync(150, GAuto, async (deep, off, maxB, ct) => {
             var full = firstAuto && !deep && !off; firstAuto = false;
-            await RunAutoSweepAsync(full, ct, maxB, off ? 2_400_000L : deep ? 900_000L : AutoNodeSelector.DefaultSampleTtlMs);
-            return true;
+            return await RunAutoSweepAsync(full, ct, maxB, off ? 2_400_000L : deep ? 900_000L : AutoNodeSelector.DefaultSampleTtlMs);
         }, run => !run ? 300_000 : _isDisplayOff ? 900_000 : _isDeepSleep ? (_isLowPower ? 300_000 : 180_000)
             : Store.SelectedNode == GAuto ? (_isLowPower ? 120_000 : 60_000) : 240_000, tok), tok);
-        _ = Task.Run(() => RunPeriodicSweepAsync(800, GSmart, async (_, off, maxB, ct) => {
+        _ = Task.Run(() => RunPeriodicSweepAsync(300, GSmart, async (_, off, maxB, ct) => {
             var fail = await PollDialFeedbackOnceAsync(ct); var last = Volatile.Read(ref _lastSmartSweepTick);
             if (off && !fail && last != 0 && Environment.TickCount64 - last < 900_000) return false;
-            await RunSmartSweepAsync(false, ct, maxB); Volatile.Write(ref _lastSmartSweepTick, Environment.TickCount64); return true;
+            if (!await RunSmartSweepAsync(last == 0, ct, maxB, last == 0 || fail ? 15_000 : 0)) return false;
+            Volatile.Write(ref _lastSmartSweepTick, Environment.TickCount64); return true;
         }, run => !run ? 300_000 : _isDisplayOff ? 180_000 : Store.SelectedNode != GSmart ? 240_000
             : Smart.GetRecommendedSweepIntervalMs(Store.GetNodeOverride() != null) is var rec && _isDeepSleep
                 ? (rec <= 30_000 ? 30_000 : Math.Max(rec, _isLowPower ? 300_000 : 180_000))
@@ -1043,14 +1066,15 @@ public sealed class DartController : IDisposable {
         if (++_overrideFailStreak < 2) return true;
         Store.SetNodeOverride(null); _overrideFailStreak = 0; return false;
     }
-    private async Task RunSweepGuardedAsync(CancellationToken ct, Func<List<ProxyNode>, Task> body) {
-        if (!Core.IsRunning || _shuttingDown || !await CA(_sweepLock.WaitAsync(0, ct))) return;
+    private async Task<bool> RunSweepGuardedAsync(CancellationToken ct, Func<List<ProxyNode>, Task> body, int waitMs = 0) {
+        if (!Core.IsRunning || _shuttingDown || !await CA(_sweepLock.WaitAsync(waitMs, ct))) return false;
         try {
-            if (Core.IsRunning && !_shuttingDown && await CA(GetRoutableSweepNodesAsync(ct)) is { Count: > 0 } nodes)
-                await CA(body(nodes));
-        } catch { } finally { _sweepLock.Release(); }
+            if (!Core.IsRunning || _shuttingDown || await CA(GetRoutableSweepNodesAsync(ct)) is not { Count: > 0 } nodes)
+                return false;
+            await CA(body(nodes)); return true;
+        } catch { return false; } finally { _sweepLock.Release(); }
     }
-    private Task RunAutoSweepAsync(
+    private Task<bool> RunAutoSweepAsync(
         bool force, CancellationToken ct, int? maxBatch = null, long sampleTtlMs = AutoNodeSelector.DefaultSampleTtlMs) =>
         RunSweepGuardedAsync(ct, async nodes => {
             var names = nodes.Select(static n => n.Name).ToList();
@@ -1067,8 +1091,8 @@ public sealed class DartController : IDisposable {
             if (!string.IsNullOrEmpty(chosen) && !Eq(chosen, cur)) {
                 await CA(SelectProxySafeAsync(GAuto, chosen, ct)); if (!_isDeepSleep && !_isDisplayOff) RaiseStateChanged();
             } else if (force) RaiseStateChanged();
-        });
-    private Task RunSmartSweepAsync(bool force, CancellationToken ct, int? maxBatch = null) =>
+        }, force ? 15_000 : 0);
+    private Task<bool> RunSmartSweepAsync(bool force, CancellationToken ct, int? maxBatch = null, int waitMs = 0) =>
         RunSweepGuardedAsync(ct, async nodes => {
             var s = Cfg;
             var smartNames = NodeRegionDetector.FilterSmartRegionMembers(nodes, [.. nodes.Select(static n => n.Name)], s.SmartRegions);
@@ -1085,7 +1109,7 @@ public sealed class DartController : IDisposable {
             var chosen = Smart.ChooseBestNode(smartNames, grpNow, batch.ToHashSet(ScOrd));
             var switched = !string.IsNullOrEmpty(chosen) && !Eq(chosen, grpNow) && await CA(SelectProxySafeAsync(GSmart, chosen, ct));
             if (switched || force || (!_isDeepSleep && !_isDisplayOff)) RaiseStateChanged();
-        });
+        }, force ? 15_000 : waitMs);
     private async Task<bool> PollDialFeedbackOnceAsync(CancellationToken ct) {
         if (!_dialSupported || !Core.IsRunning) return false;
         var sawFail = false;

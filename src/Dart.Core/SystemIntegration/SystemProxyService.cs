@@ -134,13 +134,14 @@ public sealed partial class SystemProxyService(AppStore store) : IDisposable {
         }, tok);
     }
 
+    public static void NotifyWinInetRefresh() => Try(static () => {
+        W32.InternetSetOptionW(0, W32.INTERNET_OPTION_SETTINGS_CHANGED, 0, 0);
+        W32.InternetSetOptionW(0, W32.INTERNET_OPTION_REFRESH, 0, 0);
+    });
+
     private static void WriteRegistry(Action<RegistryKey> write, bool create = false) {
         using var k = OpenKey(true, create); if (k == null) return;
-        write(k);
-        Try(static () => {
-            W32.InternetSetOptionW(0, W32.INTERNET_OPTION_SETTINGS_CHANGED, 0, 0);
-            W32.InternetSetOptionW(0, W32.INTERNET_OPTION_REFRESH, 0, 0);
-        });
+        write(k); NotifyWinInetRefresh();
     }
 
     private static void RestoreSnapshot(ProxyRegistrySnapshot r) => WriteRegistry(k => {

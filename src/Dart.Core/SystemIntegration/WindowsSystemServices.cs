@@ -71,32 +71,40 @@ public static partial class TunAdapterService {
     private static (string Tun, string Fake, long At) _subnetCache;
     static TunAdapterService() => Try(static () => NetworkChange.NetworkAddressChanged += static (_, _) => _subnetCache = default);
 
+    public static void FlushDnsAndNotifyBrowsers(bool notifyWinInet = true) {
+        _subnetCache = default;
+        Try(static () => W32.DnsFlushResolverCache());
+        if (notifyWinInet) SystemProxyService.NotifyWinInetRefresh();
+    }
+
+    internal static (string Tun, string Fake) ChooseTunSubnet(bool u18, bool u19, int u19QuadMask, bool u100_127 = false) =>
+        !u18 ? ("198.18.0.1/30", "198.18.0.1/16")
+        : !u19 ? ("198.19.0.1/30", "198.19.0.1/16")
+        : (u19QuadMask & 1) == 0 ? ("198.19.0.1/30", "198.19.0.1/18")
+        : (u19QuadMask & 2) == 0 ? ("198.19.64.1/30", "198.19.64.1/18")
+        : (u19QuadMask & 4) == 0 ? ("198.19.128.1/30", "198.19.128.1/18")
+        : (u19QuadMask & 8) == 0 ? ("198.19.192.1/30", "198.19.192.1/18")
+        : !u100_127 ? ("100.127.0.1/30", "100.127.0.1/16") : ("198.19.192.1/30", "198.19.192.1/18");
+
     public static (string TunInet4Cidr, string FakeIpRange) ResolveAvailableTunSubnet() {
         var now = Environment.TickCount64;
         var cached = _subnetCache;
         if (cached.Tun != null && now - cached.At < 2_000) return (cached.Tun, cached.Fake);
-        bool u18 = false, u19 = false; int u19Mask = 0;
+        bool u18 = false, u19 = false, u100_127 = false; int u19QuadMask = 0;
         Try(() => {
             Span<byte> b = stackalloc byte[4];
             foreach (var nic in Nic.GetAllNetworkInterfaces())
                 if (nic.OperationalStatus == OperationalStatus.Up && !IsDartTunAdapter(nic))
                     foreach (var ua in nic.GetIPProperties().UnicastAddresses)
                         if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
-                            && ua.Address.TryWriteBytes(b, out var w) && w == 4 && b[0] == 198) {
-                            if (b[1] == 18) u18 = true;
-                            else if (b[1] == 19) {
-                                u19 = true;
-                                if (b[2] is 4 or 8 or 16 or 32 or 64) u19Mask |= b[2];
-                            }
+                            && ua.Address.TryWriteBytes(b, out var w) && w == 4) {
+                            if (b[0] == 198) {
+                                if (b[1] == 18) u18 = true;
+                                else if (b[1] == 19) { u19 = true; u19QuadMask |= 1 << (b[2] >> 6); }
+                            } else if (b[0] == 100 && b[1] == 127) u100_127 = true;
                         }
         });
-        (string Tun, string Fake) res = !u18 ? ("198.18.0.1/30", "198.18.0.1/16")
-            : !u19 ? ("198.19.0.1/30", "198.19.0.1/16")
-            : (u19Mask & 4) == 0 ? ("198.19.4.1/30", "198.19.0.1/16")
-            : (u19Mask & 8) == 0 ? ("198.19.8.1/30", "198.19.0.1/16")
-            : (u19Mask & 16) == 0 ? ("198.19.16.1/30", "198.19.0.1/16")
-            : (u19Mask & 32) == 0 ? ("198.19.32.1/30", "198.19.0.1/16")
-            : (u19Mask & 64) == 0 ? ("198.19.64.1/30", "198.19.0.1/16") : ("198.19.128.1/30", "198.19.0.1/16");
+        var res = ChooseTunSubnet(u18, u19, u19QuadMask, u100_127);
         _subnetCache = (res.Tun, res.Fake, now); return res;
     }
     public static Task CleanupBrokenDartTunAdaptersAsync() =>

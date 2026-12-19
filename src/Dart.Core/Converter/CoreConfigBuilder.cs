@@ -43,8 +43,8 @@ public static class CoreConfigBuilder {
 
     internal static readonly FrozenSet<string> SupportedProxyTypes =
         WordSet("direct reject reject-drop socks5 http ss trojan vless vmess anytls hysteria2 tuic halo", false);
-    private static readonly FrozenSet<string> SupportedHaloNetworks = WordSet("auto quic h2 tcp"),
-        SupportedHaloFlows = WordSet("auto halo-splice halo-cdn");
+    private static readonly FrozenSet<string> SupportedHaloNetworks = WordSet("auto quic h3 h2 tcp"),
+        SupportedHaloFlows = WordSet("auto halo-splice splice halo-cdn cdn");
     private static readonly FrozenSet<string> SupportedSsCiphers = WordSet(
         "aes-128-gcm aes-256-gcm chacha20-ietf-poly1305 chacha20-poly1305 " +
         "2022-blake3-aes-128-gcm 2022-blake3-aes-256-gcm 2022-blake3-chacha20-poly1305");
@@ -193,10 +193,10 @@ public static class CoreConfigBuilder {
         (ExtractNodeStr(node, "type", node.Type) ?? "").ToLowerInvariant() switch {
             "shadowsocks" => "ss", "hy2" => "hysteria2", "socks" => "socks5", "https" => "http", var t => t };
     public static string NormalizeHaloFlow(string? raw) => (raw ?? "").Trim().ToLowerInvariant() switch {
-        "halo-splice" => "halo-splice", "halo-cdn" => "halo-cdn", _ => "auto" };
+        "halo-splice" or "splice" => "halo-splice", "halo-cdn" or "cdn" => "halo-cdn", _ => "auto" };
     public static string NormalizeHaloNetwork(string? raw, string? flow = null) =>
-        EqI(flow?.Trim(), "halo-cdn") && (string.IsNullOrWhiteSpace(raw) || EqI(raw.Trim(), "auto")) ? "h2"
-        : (raw ?? "").Trim().ToLowerInvariant() switch { "quic" => "quic", "h2" => "h2", "tcp" => "tcp", _ => "auto" };
+        NormalizeHaloFlow(flow) == "halo-cdn" && (string.IsNullOrWhiteSpace(raw) || EqI(raw.Trim(), "auto")) ? "h2"
+        : (raw ?? "").Trim().ToLowerInvariant() switch { "quic" or "h3" => "quic", "h2" => "h2", "tcp" => "tcp", _ => "auto" };
     public static string GenerateHaloKey() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
 
     public static bool IsNodeSupported(ProxyNode node, out string? reason, bool supportsHalo = true) =>
@@ -212,7 +212,8 @@ public static class CoreConfigBuilder {
             if (!string.IsNullOrEmpty(hf) && !SupportedHaloFlows.Contains(hf)) return $"halo-flow:{hf.ToLowerInvariant()}";
             var hn = ExtractNodeStr(n, "network", n.Network);
             if (!string.IsNullOrEmpty(hn) && !SupportedHaloNetworks.Contains(hn)) return $"halo-network:{hn.ToLowerInvariant()}";
-            if (EqI(hf, "halo-cdn") && !string.IsNullOrEmpty(hn) && !EqI(hn, "h2") && !EqI(hn, "auto")) return "halo-cdn-transport";
+            if (NormalizeHaloFlow(hf) == "halo-cdn" && !string.IsNullOrEmpty(hn) && !EqI(hn, "h2") && !EqI(hn, "auto"))
+                return "halo-cdn-transport";
             var ho = ExtractNodeStr(n, "obfs", n.Obfs);
             if (!string.IsNullOrEmpty(ho) && (!EqI(ho, "salamander") ||
                 string.IsNullOrEmpty(ExtractNodeStr(n, "obfs-password", n.ObfsPassword)))) return "halo-obfs-invalid";
@@ -569,10 +570,11 @@ public static class CoreConfigBuilder {
                 if (t == "halo") {
                     if (kl is "password" or "obfs-password") {
                         if (ClashYamlParser.ScalarStr(v) is { Length: > 0 } qv) p.PropQuoted(k, qv); continue; }
-                    if (kl is "flow" or "network" && v.ValueKind == JK.String) {
-                        if (v.GetString()?.Trim().ToLowerInvariant() is { Length: > 0 } lv) p.Prop(kl, lv); continue; }
+                    if (kl == "flow" && v.ValueKind == JK.String) { p.Prop("flow", NormalizeHaloFlow(v.GetString())); continue; }
+                    if (kl == "network" && v.ValueKind == JK.String) {
+                        p.Prop("network", NormalizeHaloNetwork(v.GetString(), ExtractNodeStr(n, "flow", n.Flow))); continue; }
                     if (kl == "h2-opts" && !(v.ValueKind == JK.Object && v.TryGetProperty("path", out var pe) &&
-                        pe.ValueKind == JK.String && !string.IsNullOrWhiteSpace(pe.GetString()))) continue;
+                        pe.ValueKind == JK.String && pe.GetString()?.Trim() is { Length: > 0 } rhp && rhp != "/")) continue;
                 }
                 hasRelOpts |= kl == "reality-opts"; hasFp |= kl == "client-fingerprint"; hasIp |= kl == "ip-version"; p.JsonProp(k, v);
             }
@@ -605,7 +607,7 @@ public static class CoreConfigBuilder {
                 if (n.Alpn is { Count: > 0 }) p.Seq("alpn", n.Alpn);
                 p.Opt("udp", n.Udp); p.Opt("skip-cert-verify", n.SkipCertVerify);
                 if (n.PortHopInterval is >= 0 and var phi) p.Prop("port-hop-interval", phi);
-                if (n.H2Opts?.Path?.Trim() is { Length: > 0 } hp)
+                if (n.H2Opts?.Path?.Trim() is { Length: > 0 } hp && hp != "/")
                     { var h2 = p.Sub("h2-opts"); h2.Prop("path", hp); if (n.H2Opts.Host is { Count: > 0 } hh) h2.Seq("host", hh); }
                 if (!string.IsNullOrWhiteSpace(n.Obfs) && !string.IsNullOrWhiteSpace(n.ObfsPassword))
                     { p.Prop("obfs", n.Obfs.Trim().ToLowerInvariant()); p.PropQuoted("obfs-password", n.ObfsPassword); }
@@ -822,7 +824,8 @@ public static class CoreConfigBuilder {
                 ? profileHosts.Keys.Select(static k => CleanToken(k)).OfType<string>() : []).Concat(aliasDoms);
             if (s.TunBypassDomains.Count > 0)
                 extra = extra.Concat(AppStore.NormalizeTunBypassDomains(s.TunBypassDomains).Select(ToFakeIpFilterToken));
-            if (!s.EnableDnsOverride) extra = extra.Concat(nodeDoms).Concat(privFilterDoms).Concat(privResHosts);
+            extra = extra.Concat(nodeDoms);
+            if (!s.EnableDnsOverride) extra = extra.Concat(privFilterDoms).Concat(privResHosts);
             dw.Seq("fake-ip-filter", DistinctTrim(extra.Concat(
                 hasGeoData ? [.. BaseFakeIpFilters, "geosite:private", "geosite:cn"] : BaseFakeIpFilters)));
         }

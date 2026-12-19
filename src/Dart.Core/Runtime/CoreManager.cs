@@ -63,6 +63,11 @@ public sealed partial class CoreManager : IDisposable {
         _tunHelper.EnsureConnectedAsync(RuntimeDirectory, ResolveBinaryPath(true), lang, ct);
     public Task SyncElevatedGeoDataAsync(CancellationToken ct = default) =>
         _runningViaHelper ? _tunHelper.SyncGeoDataAsync(CoreDataDirectory, ct) : Task.CompletedTask;
+    public Task SyncElevatedConfigAsync(CancellationToken ct = default) =>
+        _runningViaHelper && ResolveBinaryPath() is { Length: > 0 } bin
+            ? _tunHelper.SyncConfigAsync(new() { BinPath = bin, ConfigYamlPath = ConfigYamlPath,
+                CoreDataDirectory = CoreDataDirectory, RuntimeDirectory = RuntimeDirectory, EnableTun = true }, ct)
+            : Task.CompletedTask;
     public Task ShutdownHelperAsync() => _tunHelper.DisconnectGracefullyAsync();
     public void InvalidateBinaryCache() { _cachedBinaryPath = null; _cachedVersion = null; }
     public string? GetCachedVersion() => _cachedVersion?.Version;
@@ -82,10 +87,12 @@ public sealed partial class CoreManager : IDisposable {
         using var doc = JsonDocument.Parse(File.ReadAllText(man));
         if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("components", out var comps)
             || comps.ValueKind != JsonValueKind.Array) return;
+        static string CleanLocal(string s) => s.EndsWith("-local", IC) ? s[..^6] : s;
         foreach (var c in comps.EnumerateArray())
             if (c.ValueKind == JsonValueKind.Object && c.TryGetProperty("name", out var n) && EqIc(n.GetString(), "fletch")
                 && c.TryGetProperty("version", out var v) && NormalizeVersionString(v.GetString()) is { Length: > 0 } bv
-                && UpdateService.CompareVersionTags(bv, rtVer) > 0) {
+                && UpdateService.CompareVersionTags(CleanLocal(bv), CleanLocal(rtVer)) is var cmp
+                && (cmp > 0 || (cmp == 0 && bv.EndsWith("-local", IC) && File.GetLastWriteTimeUtc(bun) > File.GetLastWriteTimeUtc(rt)))) {
                 Fu.TryDelete(rt); if (!File.Exists(rt)) Fu.TryDelete(FletchVersionMarkerPath); break;
             }
     });
@@ -328,6 +335,7 @@ public sealed partial class CoreManager : IDisposable {
                     (apiOk, tunOk) = (true, cfg.Tun?.Enable == true);
                 if (portsOk && tunOk && (apiOk || (apiOk = await CA(TryAsync(() => apiClient.GetConfigsAsync(1500, ct))) != null))) {
                     if (Interlocked.CompareExchange(ref startState, 1, 0) != 0) throw new InvalidOperationException(EarlyErr());
+                    if (enableTun) TunAdapterService.FlushDnsAndNotifyBrowsers(true);
                     AppendLog(enableTun ? "[gui] Dart TUN is ready." : "[gui] Core is ready."); return;
                 }
                 await CA(Task.Delay(pollMs, ct)); pollMs = Math.Min(120, pollMs * 2);
@@ -350,6 +358,7 @@ public sealed partial class CoreManager : IDisposable {
         if (wasHelper) await CA(_tunHelper.StopCoreAsync());
         Process? proc; lock (_procLock) { proc = _process; _process = null; }
         if (proc != null) await CA(ElevatedTunHelperServer.TerminateCoreProcessGracefullyAsync(proc));
+        if (wasHelper) TunAdapterService.FlushDnsAndNotifyBrowsers(true);
     }
     private void AppendStructuredLog(DateTimeOffset ts, string level, string line) {
         var entry = new LogEntry { Sequence = Interlocked.Increment(ref _logSeq), Timestamp = ts, Level = level,

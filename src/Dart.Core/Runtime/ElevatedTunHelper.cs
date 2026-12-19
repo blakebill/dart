@@ -96,10 +96,11 @@ public static partial class ElevatedTunHelperServer {
             List<Win32Native.MIB_IPFORWARD_ROW2> old; lock (Gate) { old = _bypassRoutes; _bypassRoutes = routes; }
             TunAdapterService.RemoveBypassRoutes(old);
         }
-        public Task StopAsync() {
+        public async Task StopAsync() {
             Process? p; List<Win32Native.MIB_IPFORWARD_ROW2> routes;
             lock (Gate) { p = _p; _p = null; routes = _bypassRoutes; _bypassRoutes = []; }
-            TunAdapterService.RemoveBypassRoutes(routes); return TerminateCoreProcessGracefullyAsync(p);
+            TunAdapterService.RemoveBypassRoutes(routes); await CA(TerminateCoreProcessGracefullyAsync(p));
+            if (p != null) TunAdapterService.FlushDnsAndNotifyBrowsers(false);
         }
         public async ValueTask DisposeAsync() { await CA(StopAsync()); if (Job != 0) Win32Native.CloseHandle(Job); }
     }
@@ -576,6 +577,13 @@ public static partial class ElevatedTunHelperServer {
                         && !Reparse(wd)) SyncGeoDataFiles(dir, wd);
                     await CA(Send("OK"));
                 } catch (Exception ex) { await CA(Send(ErrLine(ex))); }
+                else if (cmd.StartsWith("SYNC_CONFIG ", Ord)) try {
+                    var req = JsonSerializer.Deserialize(Convert.FromBase64String(cmd[12..].Trim()), Jc.Default.TunHelperStartRequest);
+                    var (yaml, localFiles, err) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, ct));
+                    if (err != null) { await CA(Send("ERR " + err)); continue; }
+                    if (HasText(pinnedCorePath)) SyncProtectedWorkDirectory(pinnedCorePath, req!, yaml!, localFiles!, out _, out _);
+                    await CA(Send("OK"));
+                } catch (Exception ex) { await CA(Send(ErrLine(ex))); }
                 else if (cmd.StartsWith("START ", Ord)) try {
                     if (await CA(TryStartCoreAsync(cmd[6..].Trim(), pinnedCorePath, jobHandle, procGate,
                         getActiveCore, setActiveCore, stopCoreAsync, Send, ForwardLog, applyBypassRoutes, ct)) is { } err)
@@ -585,19 +593,26 @@ public static partial class ElevatedTunHelperServer {
             return (quit, peerOk);
         } finally { Volatile.Write(ref closed, true); await CA(TryAsync(stopCoreAsync)); Try(writeGate.Dispose); }
     }
+    private static async Task<(string? Yaml, List<string>? LocalFiles, string? Error)> LoadValidatedConfigAsync(
+        TunHelperStartRequest? req, string? pinnedCorePath, CancellationToken ct) {
+        if (!ValidateStartRequest(req, pinnedCorePath, out var err)) return (null, null, err);
+        if (new FileInfo(req!.ConfigYamlPath) is var ci && (!ci.Exists || ci.Length > 64 * 1024 * 1024 || Reparse(req.ConfigYamlPath)))
+            return (null, null, "Core config.yaml not found or invalid.");
+        var yaml = await CA(File.ReadAllTextAsync(req.ConfigYamlPath, Utf8, ct));
+        return ValidateSafeServiceConfigYaml(yaml, out var localFiles, out var cfgErr)
+            ? (yaml, localFiles, null) : (null, null, cfgErr);
+    }
     private static async Task<string?> TryStartCoreAsync(
         string b64, string? pinnedCorePath, nint jobHandle, Lock procGate, Func<Process?> getCore, Action<Process?> setCore,
         Func<Task> stopCoreAsync, Func<string, Task> sendLine, Action<string?> forwardLog,
         Action<IReadOnlyList<string>>? applyBypassRoutes, CancellationToken ct) {
         var req = JsonSerializer.Deserialize(Convert.FromBase64String(b64), Jc.Default.TunHelperStartRequest);
-        if (!ValidateStartRequest(req, pinnedCorePath, out var err)) return err;
-        await CA(stopCoreAsync()); if (!ValidateStartRequest(req, pinnedCorePath, out err)) return err;
-        if (new FileInfo(req!.ConfigYamlPath) is var ci && (!ci.Exists || ci.Length > 64 * 1024 * 1024 || Reparse(req.ConfigYamlPath)))
-            return "Core config.yaml not found or invalid.";
-        var yaml = await CA(File.ReadAllTextAsync(req.ConfigYamlPath, Utf8, ct));
-        if (!ValidateSafeServiceConfigYaml(yaml, out var localFiles, out var cfgErr)) return cfgErr;
+        if (!ValidateStartRequest(req, pinnedCorePath, out var err) || req == null) return err;
+        await CA(stopCoreAsync());
+        var (yaml, localFiles, cfgErr) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, ct));
+        if (cfgErr != null) return cfgErr;
         string workDir, cfgPath;
-        if (HasText(pinnedCorePath)) SyncProtectedWorkDirectory(pinnedCorePath, req, yaml, localFiles, out workDir, out cfgPath);
+        if (HasText(pinnedCorePath)) SyncProtectedWorkDirectory(pinnedCorePath, req, yaml!, localFiles!, out workDir, out cfgPath);
         else (workDir, cfgPath) = (Full(req.CoreDataDirectory), Full(req.ConfigYamlPath));
         var startedSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var proc = CoreManager.SpawnCoreProcess(ResolveEffectiveCoreBinaryPath(req, pinnedCorePath), cfgPath, workDir, workDir,
@@ -720,6 +735,12 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
         if (!IsConnected || Blank(coreDataDir)) return;
         var reply = await CA(SendCommandAsync("SYNC_GEODATA " + Convert.ToBase64String(Utf8.GetBytes(coreDataDir)), 15_000, ct));
         if (!Eq(reply, "OK")) throw new IOException(ExtractErr(reply, "Dart TUN service failed to sync GeoData."));
+    }
+    public async Task SyncConfigAsync(TunHelperStartRequest request, CancellationToken ct) {
+        if (!IsConnected) return;
+        var b64 = Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(request, Jc.Compact.TunHelperStartRequest));
+        var reply = await CA(SendCommandAsync("SYNC_CONFIG " + b64, 12_000, ct));
+        if (!Eq(reply, "OK")) throw new IOException(ExtractErr(reply, "Dart TUN service failed to sync config.yaml."));
     }
     public void ShutdownSync() {
         _remoteCorePid = 0; var locked = false;

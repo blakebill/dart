@@ -115,7 +115,7 @@ Dart.sln
 - [Development Guide](docs/DEVELOPMENT.md) — Prerequisites, building, debugging, testing, packaging, and contribution conventions
 - [Architecture Overview](docs/ARCHITECTURE.md) — Solution layering, runtime lifecycle, storage v4, elevated TUN helper, and Win32 integration
 - [WinUI 3 Design Contract](docs/DESIGN.md) — Shell layout, theme/contrast palette, deep sleep, power management, and AOT UI rules
-- [Smart Selection Specification](docs/smart-kernel.md) — Adaptive outbound selection model, scoring, switching rules, and persistence
+- [Smart Selection Specification](docs/SMARTKERNEL.md) — Adaptive outbound selection model, scoring, switching rules, and persistence
 - [Bundled Core Assets](bin/README.md) — Fetching, compiling, and verifying Fletch core and GeoData into `bin/`
 
 ---

@@ -494,4 +494,545 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             try { await serverTask; } catch { }
         }
     }
+
+    private sealed class DelayedLoopbackHttpServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new(TimeSpan.FromSeconds(20));
+        private readonly Task _acceptTask;
+
+        public int Port { get; }
+        public TaskCompletionSource RequestReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseResponse { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public DelayedLoopbackHttpServer(string responseBody, string contentType = "text/yaml; charset=utf-8")
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            var bodyBytes = Encoding.UTF8.GetBytes(responseBody);
+            _acceptTask = Task.Run(async () =>
+            {
+                while (!_cts.IsCancellationRequested)
+                {
+                    TcpClient client;
+                    try { client = await _listener.AcceptTcpClientAsync(_cts.Token); }
+                    catch { break; }
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using (client)
+                            await using (var stream = client.GetStream())
+                            {
+                                var buf = new byte[4096];
+                                var hdr = new StringBuilder();
+                                while (!hdr.ToString().Contains("\r\n\r\n", StringComparison.Ordinal))
+                                {
+                                    var n = await stream.ReadAsync(buf, _cts.Token);
+                                    if (n <= 0) return;
+                                    hdr.Append(Encoding.ASCII.GetString(buf, 0, n));
+                                }
+                                RequestReceived.TrySetResult();
+                                await ReleaseResponse.Task.WaitAsync(_cts.Token);
+                                var head = Encoding.ASCII.GetBytes(
+                                    $"HTTP/1.1 200 OK\r\nContent-Type: {contentType}\r\n" +
+                                    $"Content-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
+                                await stream.WriteAsync(head, _cts.Token);
+                                await stream.WriteAsync(bodyBytes, _cts.Token);
+                                await stream.FlushAsync(_cts.Token);
+                                try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                                using var drainCts = new CancellationTokenSource(150);
+                                try { while (await stream.ReadAsync(buf, drainCts.Token) > 0) { } } catch { }
+                            }
+                        }
+                        catch { }
+                    });
+                }
+            });
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            ReleaseResponse.TrySetCanceled();
+            _cts.Cancel();
+            _listener.Stop();
+            try { await _acceptTask; } catch { }
+            _cts.Dispose();
+        }
+    }
+
+    private static (int PortA, int PortB) AllocateTwoFreePorts()
+    {
+        using var a = new TcpListener(IPAddress.Loopback, 0);
+        using var b = new TcpListener(IPAddress.Loopback, 0);
+        a.Start();
+        b.Start();
+        return (((IPEndPoint)a.LocalEndpoint).Port, ((IPEndPoint)b.LocalEndpoint).Port);
+    }
+
+    private static string? ResolveBundledBinDirectory()
+    {
+        var cur = new DirectoryInfo(AppContext.BaseDirectory);
+        for (var i = 0; i < 10 && cur != null; i++, cur = cur.Parent)
+        {
+            var binDir = Path.Combine(cur.FullName, "bin");
+            if (File.Exists(Path.Combine(binDir, "fletch", AppConstants.FletchBinaryName))) return binDir;
+        }
+        return null;
+    }
+
+    private DartController CreateIsolatedController(string name, out int dummyNodePort)
+    {
+        var dir = Path.Combine(_tempDir, name);
+        var ctrl = new DartController(dir, bundledBinDirectory: ResolveBundledBinDirectory());
+        var (mixedPort, apiPort) = AllocateTwoFreePorts();
+        dummyNodePort = AllocateTwoFreePorts().PortA;
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiPort;
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.BlockQuic = false;
+            s.Language = "en";
+        });
+        return ctrl;
+    }
+
+    [Fact]
+    public async Task RefreshSubscriptionAsync_ConcurrentDeleteViaControllerAndStore_NeverResurrectsSubscription()
+    {
+        const string updatedYaml = """
+            proxies:
+              - name: Refreshed-HK-01
+                type: socks5
+                server: 127.0.0.1
+                port: 1080
+            """;
+
+        // (a) Concurrent delete via DartController.RemoveSubscriptionAsync cancels in-flight refresh & never resurrects
+        var dirA = Path.Combine(_tempDir, "bug2-ctrl-remove");
+        await using (var serverA = new DelayedLoopbackHttpServer(updatedYaml))
+        using (var ctrlA = new DartController(dirA))
+        {
+            var subA = ctrlA.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-delete-ctrl",
+                Name = "Delete Via Ctrl",
+                Url = $"http://127.0.0.1:{serverA.Port}/sub",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Old-Node", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
+
+            var refreshTask = ctrlA.RefreshSubscriptionAsync(subA.Id);
+            await serverA.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(await ctrlA.RemoveSubscriptionAsync(subA.Id));
+            serverA.ReleaseResponse.TrySetResult();
+
+            var ex = await Assert.ThrowsAnyAsync<Exception>(() => refreshTask);
+            Assert.True(ex is OperationCanceledException or KeyNotFoundException, $"Unexpected exception: {ex}");
+            Assert.Null(ctrlA.Store.GetSubscriptionMetadata(subA.Id));
+            Assert.Null(ctrlA.Store.GetSubscription(subA.Id, includeRaw: true));
+            Assert.Empty(ctrlA.Store.ListSubscriptions());
+            Assert.False(ctrlA.History.Has(subA.Id));
+            Assert.Null(new AppStore(dirA).GetSubscriptionMetadata(subA.Id));
+        }
+
+        // (b) Concurrent direct AppStore.RemoveSubscription blocks commit resurrection even when HTTP succeeds
+        var dirB = Path.Combine(_tempDir, "bug2-store-remove");
+        await using (var serverB = new DelayedLoopbackHttpServer(updatedYaml))
+        using (var ctrlB = new DartController(dirB))
+        {
+            var subB = ctrlB.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-delete-store",
+                Name = "Delete Via Store",
+                Url = $"http://127.0.0.1:{serverB.Port}/sub",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Old-Node", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
+
+            var refreshTask = ctrlB.RefreshSubscriptionAsync(subB.Id);
+            await serverB.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(ctrlB.Store.RemoveSubscription(subB.Id));
+            serverB.ReleaseResponse.TrySetResult();
+
+            await Assert.ThrowsAsync<KeyNotFoundException>(() => refreshTask);
+            Assert.Null(ctrlB.Store.GetSubscriptionMetadata(subB.Id));
+            Assert.Null(ctrlB.Store.GetSubscription(subB.Id, includeRaw: true));
+            Assert.Empty(ctrlB.Store.ListSubscriptions());
+            Assert.False(ctrlB.History.Has(subB.Id));
+            Assert.Null(new AppStore(dirB).GetSubscriptionMetadata(subB.Id));
+        }
+
+        // (c) Concurrent direct AppStore.RemoveCustomRuleSet during RefreshRemoteRuleSetAsync never resurrects
+        var dirC = Path.Combine(_tempDir, "bug2-crs-remove");
+        await using (var serverC = new DelayedLoopbackHttpServer("example.com\nopenai.com\n", "text/plain; charset=utf-8"))
+        using (var ctrlC = new DartController(dirC))
+        {
+            var crs = ctrlC.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "crs-delete-race",
+                Name = "Race Rule Set",
+                Url = $"http://127.0.0.1:{serverC.Port}/rules.list",
+                Target = "proxy",
+                Enabled = true,
+                Rules = [$"DOMAIN-SUFFIX,old.example,{AppConstants.ProxyGroup}"]
+            });
+
+            var refreshTask = ctrlC.RefreshRemoteRuleSetAsync(crs.Id);
+            await serverC.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(ctrlC.Store.RemoveCustomRuleSet(crs.Id));
+            serverC.ReleaseResponse.TrySetResult();
+
+            await Assert.ThrowsAsync<KeyNotFoundException>(() => refreshTask);
+            Assert.Null(ctrlC.Store.GetCustomRuleSet(crs.Id));
+            Assert.Empty(ctrlC.Store.ListCustomRuleSets());
+            Assert.Null(new AppStore(dirC).GetCustomRuleSet(crs.Id));
+        }
+    }
+
+    [Fact]
+    public async Task RefreshSubscriptionAsync_ConcurrentMetadataEdits_SurviveRefreshAndNodesUpdate()
+    {
+        const string updatedYaml = """
+            proxies:
+              - name: Updated-HK-01
+                type: socks5
+                server: 127.0.0.1
+                port: 1080
+              - name: Updated-JP-02
+                type: socks5
+                server: 127.0.0.1
+                port: 1082
+            """;
+
+        var dir = Path.Combine(_tempDir, "bug3-meta-preserve");
+        await using var server = new DelayedLoopbackHttpServer(updatedYaml);
+        using var ctrl = new DartController(dir);
+
+        var sub = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-edit-race",
+            Name = "Original Name",
+            Url = $"http://127.0.0.1:{server.Port}/sub-v1",
+            AutoUpdateMinutes = 0,
+            UpdateViaProxy = false,
+            FallbackNodes = [new FallbackNodeEntry { Name = "Updated-HK-01" }],
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Old-Node-01", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+        }, makeActiveIfNone: true);
+
+        var refreshTask = ctrl.RefreshSubscriptionAsync(sub.Id);
+        await server.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var newUrl = $"http://127.0.0.1:{server.Port}/sub-v2";
+        ctrl.Store.UpdateSubscriptionMetadata(sub.Id, e =>
+        {
+            e.Name = "Renamed";
+            e.Url = newUrl;
+            e.AutoUpdateMinutes = 240;
+            e.UpdateViaProxy = true;
+        });
+
+        server.ReleaseResponse.TrySetResult();
+        var summary = await refreshTask;
+
+        Assert.True(summary.Changed);
+        Assert.Equal(2, summary.NodesAfter);
+
+        var live = ctrl.Store.GetSubscription(sub.Id, includeRaw: true);
+        Assert.NotNull(live);
+        Assert.Equal(["Updated-HK-01", "Updated-JP-02"], live!.Nodes.Select(static n => n.Name).ToList());
+        Assert.Equal("Renamed", live.Name);
+        Assert.Equal(newUrl, live.Url);
+        Assert.Equal(240, live.AutoUpdateMinutes);
+        Assert.True(live.UpdateViaProxy);
+        Assert.Equal("Updated-HK-01", Assert.Single(live.FallbackNodes!).Name);
+
+        var reloaded = new AppStore(dir).GetSubscription(sub.Id, includeRaw: true);
+        Assert.NotNull(reloaded);
+        Assert.Equal(["Updated-HK-01", "Updated-JP-02"], reloaded!.Nodes.Select(static n => n.Name).ToList());
+        Assert.Equal("Renamed", reloaded.Name);
+        Assert.Equal(newUrl, reloaded.Url);
+        Assert.Equal(240, reloaded.AutoUpdateMinutes);
+        Assert.True(reloaded.UpdateViaProxy);
+
+        // Concurrent remote rule-set metadata edits also survive RefreshRemoteRuleSetAsync
+        await using var ruleServer = new DelayedLoopbackHttpServer("example.com\nopenai.com\n", "text/plain; charset=utf-8");
+        var crs = ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-edit-race",
+            Name = "Original Rule",
+            Url = $"http://127.0.0.1:{ruleServer.Port}/rules.list",
+            Target = "proxy",
+            Enabled = true,
+            Rules = [$"DOMAIN-SUFFIX,old.example,{AppConstants.ProxyGroup}"]
+        });
+
+        var ruleRefresh = ctrl.RefreshRemoteRuleSetAsync(crs.Id);
+        await ruleServer.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var editedCrs = ctrl.Store.GetCustomRuleSet(crs.Id)!;
+        editedCrs.Name = "Renamed Rule";
+        editedCrs.Enabled = false;
+        ctrl.Store.SaveCustomRuleSet(editedCrs);
+
+        ruleServer.ReleaseResponse.TrySetResult();
+        await ruleRefresh;
+
+        var crsAfter = ctrl.Store.GetCustomRuleSet(crs.Id);
+        Assert.NotNull(crsAfter);
+        Assert.Equal("Renamed Rule", crsAfter!.Name);
+        Assert.False(crsAfter.Enabled);
+        Assert.Contains($"DOMAIN-SUFFIX,example.com,{AppConstants.ProxyGroup}", crsAfter.Rules);
+        Assert.Contains($"DOMAIN-SUFFIX,openai.com,{AppConstants.ProxyGroup}", crsAfter.Rules);
+    }
+
+    [Fact]
+    public async Task RestoreSelectedBackupAsync_TamperedBackupThrows_AndRecoversRunningCore()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var ctrl = CreateIsolatedController("bug5-backup-recover", out var dummyPort);
+        var bin = ctrl.Core.ResolveBinaryPath();
+        Assert.True(!string.IsNullOrEmpty(bin) && File.Exists(bin), "Built fletch.exe not found.");
+
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "bug5-good-sub",
+            Name = "Backup Good Sub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Socks-1", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }]
+        }, makeActiveIfNone: true);
+
+        try
+        {
+            await ctrl.StartCoreAsync(cts.Token);
+            Assert.True(ctrl.Core.IsRunning);
+            var pidBefore = ctrl.Core.ProcessId;
+
+            var backupPath = Path.Combine(_tempDir, "bug5-tampered-backup.json");
+            ctrl.Backups.ExportBackup(backupPath);
+            var summary = ctrl.Backups.SelectBackupFile(backupPath);
+
+            // Tamper the backup file on disk after selection so digest validation fails during restore
+            File.AppendAllText(backupPath, "\n ");
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => ctrl.RestoreSelectedBackupAsync(summary.Token, cts.Token));
+            Assert.True(ctrl.Core.IsRunning);
+            Assert.NotNull(ctrl.Core.ProcessId);
+            Assert.NotEqual(pidBefore, ctrl.Core.ProcessId);
+        }
+        finally
+        {
+            await ctrl.ShutdownAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ActivateSubscriptionAsync_MissingProviderFailure_RollsBackActiveSubAndNodeOverrideAndKeepsCoreRunning()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var ctrl = CreateIsolatedController("bug6-activate-rollback", out var dummyPort);
+        var bin = ctrl.Core.ResolveBinaryPath();
+        Assert.True(!string.IsNullOrEmpty(bin) && File.Exists(bin), "Built fletch.exe not found.");
+
+        var goodSub = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "bug6-good-sub",
+            Name = "Good Sub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Good-Node-1", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }]
+        }, makeActiveIfNone: true);
+
+        var badSub = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "bug6-bad-sub",
+            Name = "Bad Sub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Bad-Node-1", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }],
+            ClashProxyProviders = new Dictionary<string, Dictionary<string, JsonElement>>(StringComparer.Ordinal)
+            {
+                ["missing-local"] = new(StringComparer.Ordinal)
+                {
+                    ["type"] = JsonSerializer.SerializeToElement("file"),
+                    ["path"] = JsonSerializer.SerializeToElement("providers/does-not-exist.yaml")
+                }
+            }
+        }, makeActiveIfNone: false);
+
+        try
+        {
+            await ctrl.StartCoreAsync(cts.Token);
+            Assert.True(ctrl.Core.IsRunning);
+
+            var pinned = new ManagedNodeOverride
+            {
+                Name = "Good-Node-1",
+                Group = AppConstants.SmartGroup,
+                ProfileId = goodSub.Id
+            };
+            ctrl.Store.SetNodeOverride(pinned);
+
+            await Assert.ThrowsAsync<FileNotFoundException>(
+                () => ctrl.ActivateSubscriptionAsync(badSub.Id, cts.Token));
+
+            Assert.Equal(goodSub.Id, ctrl.Store.ActiveSubId);
+            var restoredPin = ctrl.Store.GetNodeOverride();
+            Assert.NotNull(restoredPin);
+            Assert.Equal(pinned.Name, restoredPin!.Name);
+            Assert.Equal(pinned.Group, restoredPin.Group);
+            Assert.Equal(pinned.ProfileId, restoredPin.ProfileId);
+            Assert.True(ctrl.Core.IsRunning);
+        }
+        finally
+        {
+            await ctrl.ShutdownAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SaveRawSubscriptionContentAndRollbackAsync_ApplyFailure_RollsBackProfileAndKeepsCoreRunning()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var ctrl = CreateIsolatedController("bug7-raw-rollback", out var dummyPort);
+        var bin = ctrl.Core.ResolveBinaryPath();
+        Assert.True(!string.IsNullOrEmpty(bin) && File.Exists(bin), "Built fletch.exe not found.");
+
+        var origRaw = $"""
+            proxies:
+              - name: Orig-Node-1
+                type: socks5
+                server: 127.0.0.1
+                port: {dummyPort}
+            """;
+        var parsedOrig = SubscriptionService.ParseContent(origRaw);
+        var goodSub = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "bug7-good-sub",
+            Name = "Good Raw Sub",
+            Format = parsedOrig.Format,
+            Nodes = parsedOrig.Nodes,
+            Raw = origRaw
+        }, makeActiveIfNone: true);
+
+        var badRaw = $"""
+            proxies:
+              - name: Broken-Node-1
+                type: socks5
+                server: 127.0.0.1
+                port: {dummyPort}
+            proxy-providers:
+              missing-local:
+                type: file
+                path: providers/missing-raw-provider.yaml
+            """;
+
+        try
+        {
+            await ctrl.StartCoreAsync(cts.Token);
+            Assert.True(ctrl.Core.IsRunning);
+
+            // Edit live metadata before raw save and verify failed save preserves live metadata + original payload
+            ctrl.Store.UpdateSubscriptionMetadata(goodSub.Id, e =>
+            {
+                e.Name = "Live Edited Name";
+                e.UpdateViaProxy = true;
+                e.AutoUpdateMinutes = 180;
+            });
+
+            // 1. SaveRawSubscriptionContentAsync fails validation against missing local provider -> rolls back nodes & raw YAML
+            await Assert.ThrowsAsync<FileNotFoundException>(
+                () => ctrl.SaveRawSubscriptionContentAsync(goodSub.Id, badRaw, cts.Token));
+
+            var afterRaw = ctrl.Store.GetSubscription(goodSub.Id, includeRaw: true);
+            Assert.NotNull(afterRaw);
+            Assert.Equal(["Orig-Node-1"], afterRaw!.Nodes.Select(static n => n.Name).ToList());
+            Assert.Equal(origRaw, afterRaw.Raw);
+            Assert.Empty(afterRaw.ClashProxyProviders);
+            Assert.Equal("Live Edited Name", afterRaw.Name);
+            Assert.True(afterRaw.UpdateViaProxy);
+            Assert.Equal(180, afterRaw.AutoUpdateMinutes);
+            Assert.False(ctrl.History.Has(goodSub.Id));
+            Assert.True(ctrl.Core.IsRunning);
+
+            // 2. RollbackSubscriptionAsync onto a history snapshot with missing local provider rolls back & keeps live metadata
+            var parsedBad = SubscriptionService.ParseContent(badRaw);
+            ctrl.History.Save(new HydratedSubscription
+            {
+                Id = goodSub.Id,
+                Name = "Stale History Name",
+                UpdateViaProxy = false,
+                AutoUpdateMinutes = 15,
+                Format = parsedBad.Format,
+                Nodes = parsedBad.Nodes,
+                ClashProxyProviders = parsedBad.ClashProxyProviders,
+                Raw = badRaw
+            });
+            ctrl.Store.UpdateSubscriptionMetadata(goodSub.Id, e =>
+            {
+                e.Name = "Edited After History";
+                e.UpdateViaProxy = true;
+                e.AutoUpdateMinutes = 240;
+            });
+
+            await Assert.ThrowsAsync<FileNotFoundException>(
+                () => ctrl.RollbackSubscriptionAsync(goodSub.Id, cts.Token));
+
+            var afterRollback = ctrl.Store.GetSubscription(goodSub.Id, includeRaw: true);
+            Assert.NotNull(afterRollback);
+            Assert.Equal(["Orig-Node-1"], afterRollback!.Nodes.Select(static n => n.Name).ToList());
+            Assert.Equal(origRaw, afterRollback.Raw);
+            Assert.Empty(afterRollback.ClashProxyProviders);
+            Assert.Equal("Edited After History", afterRollback.Name);
+            Assert.True(afterRollback.UpdateViaProxy);
+            Assert.Equal(240, afterRollback.AutoUpdateMinutes);
+            Assert.True(ctrl.Core.IsRunning);
+            var preservedHistory = ctrl.History.Load(goodSub.Id);
+            Assert.NotNull(preservedHistory);
+            Assert.Equal(["Broken-Node-1"], preservedHistory!.Nodes.Select(static n => n.Name).ToList());
+
+            // 3. Successful RollbackSubscriptionAsync restores historical payload while preserving live metadata edits
+            var prevValidRaw = $"""
+                proxies:
+                  - name: Prev-Valid-Node
+                    type: socks5
+                    server: 127.0.0.1
+                    port: {dummyPort}
+                """;
+            var parsedValid = SubscriptionService.ParseContent(prevValidRaw);
+            ctrl.History.Save(new HydratedSubscription
+            {
+                Id = goodSub.Id,
+                Name = "Old Snapshot Name",
+                UpdateViaProxy = false,
+                AutoUpdateMinutes = 30,
+                Format = parsedValid.Format,
+                Nodes = parsedValid.Nodes,
+                Raw = prevValidRaw
+            });
+
+            await ctrl.RollbackSubscriptionAsync(goodSub.Id, cts.Token);
+
+            var afterSuccess = ctrl.Store.GetSubscription(goodSub.Id, includeRaw: true);
+            Assert.NotNull(afterSuccess);
+            Assert.Equal(["Prev-Valid-Node"], afterSuccess!.Nodes.Select(static n => n.Name).ToList());
+            Assert.Equal(prevValidRaw, afterSuccess.Raw);
+            Assert.Equal("Edited After History", afterSuccess.Name);
+            Assert.True(afterSuccess.UpdateViaProxy);
+            Assert.Equal(240, afterSuccess.AutoUpdateMinutes);
+            Assert.True(ctrl.Core.IsRunning);
+            var swappedHistory = ctrl.History.Load(goodSub.Id);
+            Assert.NotNull(swappedHistory);
+            Assert.Equal(["Orig-Node-1"], swappedHistory!.Nodes.Select(static n => n.Name).ToList());
+        }
+        finally
+        {
+            await ctrl.ShutdownAsync();
+        }
+    }
 }

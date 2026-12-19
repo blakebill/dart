@@ -28,12 +28,11 @@ public sealed partial class ToolboxService(
     AppStore store, CoreManager core, ClashApiClient api,
     Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> buildCurrentConfig) {
     private readonly record struct Hit(int Idx, string Type, string Payload, string Target);
-    private static readonly HashSet<string> UnresolvedRuleTypes = new(ScIc) {
-        "OR", "AND", "NOT", "GEOIP", "GEOSITE", "RULE-SET", "RULESET",
-        "LOGICAL", "DOMAIN-REGEX", "DOMAINREGEX", "DOMAIN-WILDCARD", "DOMAINWILDCARD" };
     private readonly Lock _secretCacheLock = new();
     private (long StoreVer, long CustomVer, string ApiSecret, SecretMatcher? Matcher)? _secretCache;
     private volatile CompiledRuleIndex? _cachedRuleIndex;
+    internal Func<bool>? IsCoreRunningOverride { get; set; }
+    private bool IsCoreRunning => IsCoreRunningOverride?.Invoke() ?? core.IsRunning;
 
     [GeneratedRegex(@"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", RegexOptions.IgnoreCase)]
     private static partial Regex UuidRegex();
@@ -79,7 +78,7 @@ public sealed partial class ToolboxService(
         else if (!ipVer.HasValue) dnsErr = await CA(RunTimedAsync<string?>(5000, ct, async (t, _) => {
             foreach (var r in await CA(Dns.GetHostAddressesAsync(host, t))) AddIp(r, false); return null;
         }, static (ex, _) => ex.Message));
-        var (live, dnsSkipped) = (core.IsRunning, ipVer.HasValue); AppSettings? settings = null;
+        var (live, dnsSkipped) = (IsCoreRunning, ipVer.HasValue); AppSettings? settings = null;
         var mode = !live && dnsSkipped ? store.CurrentClashMode : (settings = store.GetSettings()).ClashMode;
         List<ClashRuleItem>? liveRules = null;
         if (live) {
@@ -114,7 +113,7 @@ public sealed partial class ToolboxService(
             (matched, unresolved) = EvalSync();
         }
         List<string> chain = [matched.Target];
-        if (core.IsRunning) {
+        if (IsCoreRunning) {
             var all = await CA(api.GetAllProxyStatesAsync(ct));
             for (var hop = 0; hop < 8 && chain[^1] is not ("DIRECT" or "REJECT") and var cur; hop++) {
                 var grp = all != null ? all.GetValueOrDefault(cur) : await CA(api.GetProxyGroupAsync(cur, ct));
@@ -153,7 +152,7 @@ public sealed partial class ToolboxService(
             Dictionary<string, Hit> ex = new(ScIc), sf = new(ScIc); Dictionary<ulong, Hit> c4 = []; ulong m4 = 0;
             List<(UInt128, UInt128, Hit)> c6 = []; List<(Hit, bool)> flb = []; var firstCidr = int.MaxValue;
             for (var i = 0; i < rules.Count; i++) {
-                if (!Ccb.TrySplitClashRule(rules[i], out var t, out var p, out var target, out _)) {
+                if (!Ccb.TrySplitClashRule(rules[i], out var t, out var p, out var target, out var extras)) {
                     var sp = rules[i].AsSpan().Trim();
                     if (sp.IndexOf(',') is > 0 and var c1
                         && EvaluateSingleRule(sp[..c1].Trim(), default, default, null, default, default) == null)
@@ -163,11 +162,12 @@ public sealed partial class ToolboxService(
                 Hit h = new(i, t, t == "MATCH" ? "" : p, target);
                 if (t == "DOMAIN") ex.TryAdd(p, h);
                 else if (t == "DOMAIN-SUFFIX") { if (p.TrimStart('.', '+') is { Length: > 0 } k) sf.TryAdd(k, h); }
-                else if (t is "IP-CIDR" or "IP-CIDR6") {
+                else if (t is "IP-CIDR" or "IP-CIDR6" or "IPCIDR" or "IPCIDR6") {
+                    if (HasSrcExtra(extras)) { flb.Add((new(i, "SRC-" + t, p, target), false)); continue; }
                     if (firstCidr == int.MaxValue) firstCidr = i;
                     if (TryParseCidrV4(p, out var n4, out _, out var pre4)) { m4 |= 1UL << pre4; c4.TryAdd(((ulong)pre4 << 32) | n4, h); }
                     else if (TryParseCidrV6(p, out var n6, out var m6)) c6.Add((n6, m6, h));
-                } else flb.Add((h, t == "DOMAIN-KEYWORD"));
+                } else flb.Add((h, t is "DOMAIN-KEYWORD" or "DOMAINKEYWORD"));
             }
             return new(rules, ex, sf, c4, m4, [.. c6], [.. flb], firstCidr);
         }
@@ -214,10 +214,32 @@ public sealed partial class ToolboxService(
             return payload.TrimStart(".+") is var s && (host.Equals(s, IC)
                 || (host.Length > s.Length && host[host.Length - s.Length - 1] == '.' && host[^s.Length..].Equals(s, IC)));
         if (Is(type, "DOMAIN-KEYWORD") || Is(type, "DOMAINKEYWORD")) return host.Contains(payload, IC);
-        if (Is(type, "DST-PORT") || Is(type, "DSTPORT")) return port.HasValue && MatchesPortSpec(payload, port.Value);
+        if (Is(type, "DST-PORT") || Is(type, "DSTPORT")) return port.HasValue ? MatchesPortSpec(payload, port.Value) : null;
         if (Is(type, "IP-CIDR") || Is(type, "IPCIDR") || Is(type, "IP-CIDR6") || Is(type, "IPCIDR6"))
-            return tV4.IsEmpty && tV6.IsEmpty ? null : MatchesCidr(payload, tV4, tV6);
-        return UnresolvedRuleTypes.GetAlternateLookup<ReadOnlySpan<char>>().Contains(type) ? null : false;
+            return HasSrcOption(payload) || (tV4.IsEmpty && tV6.IsEmpty) ? null : MatchesCidr(payload, tV4, tV6);
+        return IsRuleTypeToken(type) ? null : false;
+    }
+    private static bool HasSrcExtra(string[] extras) {
+        for (var i = 0; i < extras.Length; i++) if (EqIc(extras[i], "src")) return true;
+        return false;
+    }
+    private static bool HasSrcOption(ReadOnlySpan<char> payload) {
+        var ci = payload.IndexOf(',');
+        if (ci < 0) return false;
+        var rest = payload[(ci + 1)..];
+        while (!rest.IsEmpty) {
+            var next = rest.IndexOf(',');
+            var tok = (next >= 0 ? rest[..next] : rest).Trim();
+            if (tok.Equals("src", IC)) return true;
+            if (next < 0) break;
+            rest = rest[(next + 1)..];
+        }
+        return false;
+    }
+    private static bool IsRuleTypeToken(ReadOnlySpan<char> s) {
+        if (s.IsEmpty || !char.IsAsciiLetter(s[0])) return false;
+        for (var i = 1; i < s.Length; i++) if (!char.IsAsciiLetterOrDigit(s[i]) && s[i] is not ('-' or '_')) return false;
+        return true;
     }
     private static bool MatchesCidr(ReadOnlySpan<char> p, ReadOnlySpan<uint> v4, ReadOnlySpan<UInt128> v6) {
         if (!p.Contains(':')) {
@@ -324,8 +346,9 @@ public sealed partial class ToolboxService(
             var (t1, t2) = (Send(1), Send(28)); await CA(Task.WhenAll(t1, t2)); var ((rA, eA), (r4A, e4A)) = (t1.Result, t2.Result);
             if (rA == null && r4A == null) throw eA ?? e4A ?? new IOException("DNS query failed.");
             List<string> ans = [];
-            var cn = (rA != null ? ParseDnsWireResponse(rA, domain, ans) : null)
-                ?? (r4A != null ? ParseDnsWireResponse(r4A, domain, ans) : null);
+            var cnA = rA != null ? ParseDnsWireResponse(rA, domain, ans) : null;
+            var cn4A = r4A != null ? ParseDnsWireResponse(r4A, domain, ans) : null;
+            var cn = cnA ?? cn4A;
             var rc = ExtractRcode(rA) is > 0 and var a ? a : ExtractRcode(r4A);
             var err = ans.Count > 0 ? null : rc != 0 ? $"DNS server returned {FormatRcode(rc)}." : "No A/AAAA records returned.";
             return (DnsItem(id, serverSpec, proxyPort > 0 ? "proxy" : "direct", ans.Count > 0 ? "pass" : "fail", sw, ans, err), cn);
@@ -458,8 +481,8 @@ public sealed partial class ToolboxService(
     }
     internal static (string Status, string Code, List<string> Values) AssessDnsAnomalies(List<DnsProbeItem> items) {
         List<string> susp = [.. items.Where(static it => it.Status == "pass" && !IsTunFakeItem(it))
-            .SelectMany(static it => it.Answers.Where(static a => IPAddress.TryParse(a, out var ip) && IsPrivateIp(ip))
-                .Select(a => $"{it.Id}:{a}"))];
+            .SelectMany(static it => it.Answers.Where(a => IPAddress.TryParse(a, out var ip) && IsPrivateIp(ip)
+                && !(EqIc(it.Id, "system") && IsTunFakeIp(ip))).Select(a => $"{it.Id}:{a}"))];
         if (susp.Count > 0) return ("warn", "suspicious-private", susp);
         var passed = items.Where(static x => x.Status == "pass" && x.Answers.Count > 0 && !IsTunFakeItem(x)).ToList();
         if (passed.Count < 2) return ("skip", "inconclusive", []);
@@ -470,8 +493,13 @@ public sealed partial class ToolboxService(
     private static bool IsTunFakeItem(DnsProbeItem it) => EqIc(it.Id, "system") && it.Answers.Count > 0
         && it.Answers.All(static a => IPAddress.TryParse(a, out var ip) && IsTunFakeIp(ip));
     internal static bool IsTunFakeIp(IPAddress ip) {
-        Span<byte> b = stackalloc byte[4];
-        return ip.AddressFamily == AddressFamily.InterNetwork && ip.TryWriteBytes(b, out _) && b[0] == 198 && b[1] is 18 or 19;
+        Span<byte> b = stackalloc byte[16];
+        if (!ip.TryWriteBytes(b, out var w)) return false;
+        return ip.AddressFamily switch {
+            AddressFamily.InterNetwork when w == 4 => (b[0] == 198 && b[1] is 18 or 19) || (b[0] == 100 && b[1] == 127),
+            AddressFamily.InterNetworkV6 when w == 16 => b[0] == 0xFC && b[1] == 0x00 && (b[2] & 0xC0) == 0x00,
+            _ => false
+        };
     }
     private static bool IsPrivateIp(IPAddress ip) {
         if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.IsIPv6LinkLocal) return true;

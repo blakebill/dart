@@ -114,6 +114,16 @@ internal static class UiSelfTestRunner {
                         if (win.CurrentShellPage is ProfilesView pv) {
                             VerifyTopHeaderCentered(pv, "subs", metrics);
                             Require(pv.HasInheritedAccentForegroundForTest, "Expected ProfilesView accent foreground");
+                            pv.RefreshForTest(); var hashBefore = pv.LastCardsHashForTest;
+                            ctrl.Store.UpdateSubscriptionMetadata("selftest-profile", static e => e.UpdateViaProxy = !e.UpdateViaProxy);
+                            try {
+                                pv.RefreshForTest();
+                                Require(pv.LastCardsHashForTest != hashBefore,
+                                    "Expected ProfilesView card cache hash to change when UpdateViaProxy toggles");
+                            } finally {
+                                ctrl.Store.UpdateSubscriptionMetadata("selftest-profile", static e => e.UpdateViaProxy = !e.UpdateViaProxy);
+                                pv.RefreshForTest();
+                            }
                         }
                         await RunSubsDialogAndRawEditorProbesAsync(win, dlgRoot, metrics); break;
                     case "rules" when win.CurrentShellPage is RulesView rv:

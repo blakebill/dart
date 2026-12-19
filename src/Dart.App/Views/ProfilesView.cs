@@ -33,6 +33,8 @@ public sealed partial class ProfilesView : ShellPageBase {
     internal bool HasInheritedAccentForegroundForTest => Initialized
         && _addLocalLabel.ReadLocalValue(TextBlock.ForegroundProperty) == DependencyProperty.UnsetValue
         && _addLabel.ReadLocalValue(TextBlock.ForegroundProperty) == DependencyProperty.UnsetValue;
+    internal int LastCardsHashForTest => _lastCardsHash;
+    internal void RefreshForTest() => Refresh();
     public override bool FocusSearchBox() => Initialized && _activeSubTab == "remote" && _urlInput.Focus(FocusState.Keyboard);
     protected override void OnViewReady() => Refresh();
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) { Refresh(); return Task.CompletedTask; }
@@ -152,7 +154,8 @@ public sealed partial class ProfilesView : ShellPageBase {
         var hc = new HashCode(); hc.Add(HashCode.Combine(lang, ThemeKey, activeId));
         foreach (var s in subs) {
             hc.Add(HashCode.Combine(s.Id, s.Name, s.Url, s.NodeCount, s.ProviderCount, s.AutoUpdateMinutes, s.UpdatedAt, s.CanRollback));
-            hc.Add(HashCode.Combine(_updatingSubIds.Contains(s.Id), s.UserInfo?.Upload, s.UserInfo?.Download, s.UserInfo?.Total, s.UserInfo?.Expire));
+            hc.Add(HashCode.Combine(s.UpdateViaProxy, s.ConfigHash, _updatingSubIds.Contains(s.Id),
+                s.UserInfo?.Upload, s.UserInfo?.Download, s.UserInfo?.Total, s.UserInfo?.Expire));
         }
         SyncStaticList(_cardsStack, subs, hc.ToHashCode(), ref _lastCardsHash,
             en ? "No remote subscriptions saved yet. Import a subscription URL or drop a file above."
@@ -177,14 +180,16 @@ public sealed partial class ProfilesView : ShellPageBase {
             enableBtn.Click += async (_, _) => await RunSafe(async () => { await Ctrl.ActivateSubscriptionAsync(subId); Refresh(); });
         }
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight,
-            MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl,
-                async () => { if (await AD.ShowProfileMetadataDialogAsync(XamlRoot, Ctrl, sub)) Refresh(); }),
+            MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl, async () => {
+                if (await AD.ShowProfileMetadataDialogAsync(XamlRoot, Ctrl, Ctrl.Store.GetSubscriptionMetadata(subId) ?? sub)) Refresh();
+            }),
             MakeAsyncMenuItem(I18n.T("subs.editRaw", lang), "\uE943", Ctrl,
                 async () => { if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh(); }),
             sub.CanRollback ? MakeAsyncMenuItem(I18n.T("subs.rollback", lang), "\uE7A7", Ctrl,
                 async () => { await Ctrl.RollbackSubscriptionAsync(subId); Refresh(); }) : null,
             new MenuFlyoutSeparator(),
-            MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl, () => DeleteSubscriptionAsync(sub, en), danger: true));
+            MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl,
+                () => DeleteSubscriptionAsync(Ctrl.Store.GetSubscriptionMetadata(subId) ?? sub, en), danger: true));
         bool hasUrl = !string.IsNullOrWhiteSpace(sub.Url), updating = _updatingSubIds.Contains(subId);
         var updRing = MakeProgressRing(14, updating);
         var updIcon = Align(FluentIcon(hasUrl ? "\uE72C" : "\uE943", 13), v: VAlign.Center); SetVis(updIcon, !updating);
@@ -218,12 +223,7 @@ public sealed partial class ProfilesView : ShellPageBase {
             ? $"确定删除使用中的订阅「{sub.Name}」吗？删除后内核将自动切换或停止。"
             : $"确定要删除订阅「{sub.Name}」吗？删除后无法恢复。";
         if (!await ConfirmDeleteAsync(XamlRoot, en, "Delete Subscription", "删除订阅配置", msgEn, msgZh)) return;
-        var delActive = Ctrl.Store.ActiveSubId == sub.Id; Ctrl.Store.RemoveSubscription(sub.Id); Ctrl.History.Remove(sub.Id);
-        if (delActive && Ctrl.Core.IsRunning) {
-            if (Ctrl.GetEffectiveActiveProfileId() != null) await Ctrl.RestartCoreIfRunningAsync();
-            else await Ctrl.StopCoreAsync(rememberStopped: true);
-        }
-        Ctrl.RaiseStateChanged(); Refresh();
+        await Ctrl.RemoveSubscriptionAsync(sub.Id); Refresh();
     }
     private void RenderLocalNodes(bool en, List<CustomNodeRecord> nodes) {
         var hc = new HashCode(); hc.Add(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, nodes.Count));

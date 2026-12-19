@@ -133,9 +133,13 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
     private static void Require(bool ok, string msg) { if (!ok) throw new InvalidDataException(msg); }
 
     public string ExportBackup(string destinationPath) {
-        var doc = new BackupDocument { Kind = "dart-network-control-backup", SchemaVersion = 1, AppVersion = AppConstants.AppVersion,
-            CreatedAt = DateTimeOffset.UtcNow.ToString("O"), Data = store.ExportSnapshot() };
-        FileUtils.WriteStreamAtomic(destinationPath, fs => JsonSerializer.Serialize(fs, doc, J.Default.BackupDocument));
+        var doc = ValidateBackupDocument(new BackupDocument {
+            Kind = "dart-network-control-backup", SchemaVersion = 1, AppVersion = AppConstants.AppVersion,
+            CreatedAt = DateTimeOffset.UtcNow.ToString("O"), Data = store.ExportSnapshot() });
+        FileUtils.WriteStreamAtomic(destinationPath, fs => {
+            using var bw = new BoundedWriteStream(fs, MaxBackupBytes);
+            JsonSerializer.Serialize(bw, doc, J.Default.BackupDocument);
+        });
         return destinationPath;
     }
     public BackupSummary SelectBackupFile(string filePath) {
@@ -171,7 +175,12 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
         Require(info.Length <= MaxBackupBytes, "Backup file exceeds maximum 64 MB size.");
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
         var digest = Convert.ToHexStringLower(SHA256.HashData(fs)); fs.Position = 0;
-        var doc = JsonSerializer.Deserialize(fs, J.Default.BackupDocument) ?? throw new InvalidDataException("Invalid backup JSON document.");
+        var doc = ValidateBackupDocument(JsonSerializer.Deserialize(fs, J.Default.BackupDocument));
+        return (doc, digest);
+    }
+
+    private static BackupDocument ValidateBackupDocument(BackupDocument? doc) {
+        if (doc == null) throw new InvalidDataException("Invalid backup JSON document.");
         Require(string.Equals(doc.Kind, "dart-network-control-backup", StringComparison.Ordinal) && doc.SchemaVersion == 1,
             "Unsupported backup document kind or schemaVersion.");
         var data = doc.Data ?? throw new InvalidDataException("Backup document is missing data section.");
@@ -195,7 +204,30 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
         foreach (var lr in data.LocalRules) LocalRulesEngine.ValidateAndNormalize(lr);
         data.CustomNodes = AppStore.SanitizeCustomNodes(data.CustomNodes);
         AppStore.ValidateSettingsCandidate(data.Settings ??= new());
-        return (doc, digest);
+        return doc;
+    }
+
+    private sealed class BoundedWriteStream(Stream inner, long maxBytes) : Stream {
+        private long _written;
+        private void AddBytes(int count) {
+            if (count <= 0) return;
+            if (_written > maxBytes - count) throw new InvalidDataException("Backup file exceeds maximum 64 MB size.");
+            _written += count;
+        }
+        public override bool CanRead => false; public override bool CanSeek => false; public override bool CanWrite => true;
+        public override long Length => _written;
+        public override long Position { get => _written; set => throw new NotSupportedException(); }
+        public override void Flush() => inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { AddBytes(count); inner.Write(buffer, offset, count); }
+        public override void Write(ReadOnlySpan<byte> buffer) { AddBytes(buffer.Length); inner.Write(buffer); }
+        public override void WriteByte(byte value) { AddBytes(1); inner.WriteByte(value); }
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+            { AddBytes(count); return inner.WriteAsync(buffer, offset, count, ct); }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+            { AddBytes(buffer.Length); return inner.WriteAsync(buffer, ct); }
     }
 
     private static List<T> ValidateList<T>(

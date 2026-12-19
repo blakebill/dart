@@ -29,6 +29,8 @@ public sealed class DartController : IDisposable {
 
     private readonly SemaphoreSlim _sweepLock = new(1, 1), _recoveryLock = new(1, 1);
     private readonly Lock _crashLock = new(), _smartLock = new(), _wakeGate = new(), _liveGroupsGate = new();
+    private readonly Lock _subRefreshGate = new();
+    private readonly Dictionary<string, List<CancellationTokenSource>> _subRefreshTokens = new(ScOrd);
     private readonly Queue<long> _crashTimestamps = new(); private readonly AutoNodeSelector _autoSelector = new();
     private readonly string? _customDataDir; private SmartSelectionEngine? _smart; private RunningCoreTopology? _runningTopology;
     private CancellationTokenSource? _runtimeLoopsCts, _bgTimersCts, _activeTrafficCts;
@@ -39,8 +41,8 @@ public sealed class DartController : IDisposable {
     private long _dialSeq, _lastCoreCheckTick = -1; private TaskCompletionSource _trafficWake = WakeTcs(), _sweepWake = WakeTcs();
     private string _lastPhysNetKey = "", _cachedBaseNodesKey = "", _cachedNodesKey = "";
     private HashSet<string> _liveRoutedSelectGroups = new(ScOrd);
-    private int _smartCursor, _overrideFailStreak, _coreCheckInFlight, _prewarmInFlight;
-    private bool _dialSupported = true, _lastCoreCheckProxy, _lastCoreCheckOk, _coreCheckDelayed;
+    private int _smartCursor, _overrideFailStreak, _coreCheckInFlight, _prewarmInFlight, _pendingPowerResume;
+    private bool _dialSupported = true, _lastCoreCheckProxy, _lastCoreCheckOk, _coreCheckDelayed, _forceCoreRunningForTest;
     private volatile string? _detectedCoreUpdate; private List<ProxyNode>? _cachedBaseNodes, _cachedNodes;
     private volatile IReadOnlyDictionary<string, ClashProxyState>? _lastProxyStates;
 
@@ -70,7 +72,8 @@ public sealed class DartController : IDisposable {
     private AppSettings Cfg => Store.GetSettings(); private AppSettings SetCfg(Action<AppSettings> fn) => Store.UpdateSettings(fn);
     private void Log(string msg) => Core.AppendGuiLog(msg);
     private int RunningProxyPort => Core.IsRunning ? Store.CurrentMixedPort : 0;
-    private bool ActiveOrIntended => Core.IsRunning || _coreIntended; private bool HasSysProxy => _systemProxyOn || _intendedSysProxy;
+    private bool IsCoreRunning => Core.IsRunning || _forceCoreRunningForTest;
+    private bool ActiveOrIntended => IsCoreRunning || _coreIntended; private bool HasSysProxy => _systemProxyOn || _intendedSysProxy;
     private CancellationToken LoopCt => _runtimeLoopsCts?.Token ?? default;
     private string BaseNodesKey => $"{Store.ActiveSubId}|{Store.StoreMutationVersion}|{Store.CustomNodesVersion}";
     private string SessionPath => Path.Combine(Store.RootDirectory, "active-session.json");
@@ -343,7 +346,7 @@ public sealed class DartController : IDisposable {
         if (pin != null) await CA(SelectProxySafeAsync(pin.Group, pin.Name, ct, true));
     }
     private async Task<bool> TryHotReloadUnlockedAsync(CancellationToken ct, bool closeConns = false) {
-        if (_shuttingDown || !Core.IsRunning || _runningTopology == null) return false;
+        if (_shuttingDown || !IsCoreRunning || _runningTopology == null) return false;
         var s = Cfg; if (_runningTopology != CaptureTopo(s)) return false;
         var (prof, built) = await CA(BuildValidatedConfigAsync(ct));
         if (Core.IsRunningViaHelper && prof.ClashProxyProviders.Values.Any(static r =>
@@ -387,21 +390,27 @@ public sealed class DartController : IDisposable {
         var baseSub = Store.GetSubscription(Store.ActiveSubId);
         var custom = Store.ListCustomNodes().Where(static c => c.Enabled).ToList(); if (custom.Count == 0) return baseSub;
         var cap = custom.Count + (baseSub?.Nodes.Count ?? 0);
-        HashSet<string> used = new(cap, ScOrd); Dictionary<string, int> nextSfx = new(ScOrd); var nodes = new List<ProxyNode>(cap);
+        HashSet<string> used = new(cap, ScOrd); Dictionary<string, int> nextSfx = new(ScOrd);
+        List<ProxyNode>? subNodes = null;
+        if (baseSub != null) {
+            subNodes = new List<ProxyNode>(baseSub.Nodes.Count);
+            foreach (var n in baseSub.Nodes) {
+                if (n == null) continue; var bn = Blank(n.Name) ? "node" : n.Name;
+                if (used.Contains(bn) || Ccb.ReservedNodeNamesIgnoreCase.Contains(bn)) {
+                    var ren = n.Clone(); ren.Name = Ccb.AllocateUniqueNodeName(bn, used, nextSfx); subNodes.Add(ren);
+                } else { used.Add(bn); nextSfx.TryAdd(bn, 2); subNodes.Add(n); }
+            }
+        }
+        var customNodes = new List<ProxyNode>(custom.Count);
         foreach (var rec in custom) {
             var cn = rec.Node.Clone(); cn.CustomNodeId = rec.Id; var fb = $"{cn.Type.ToUpperInvariant()} {cn.Server}:{cn.Port}";
-            cn.Name = Ccb.AllocateUniqueNodeName(Blank(cn.Name) ? fb : cn.Name, used, nextSfx); nodes.Add(cn);
+            cn.Name = Ccb.AllocateUniqueNodeName(Blank(cn.Name) ? fb : cn.Name, used, nextSfx); customNodes.Add(cn);
         }
         if (baseSub == null) return new() {
             Id = CustomOnlyProfileId, Name = Msg("Custom Nodes", "自定义节点"), Format = "custom",
-            UpdatedAt = custom.Max(static c => c.UpdatedAt), Nodes = nodes
+            UpdatedAt = custom.Max(static c => c.UpdatedAt), Nodes = customNodes
         };
-        foreach (var n in baseSub.Nodes) {
-            if (n == null) continue; var bn = Blank(n.Name) ? "node" : n.Name;
-            if (used.Contains(bn) || Ccb.ReservedNodeNamesIgnoreCase.Contains(bn)) {
-                var ren = n.Clone(); ren.Name = Ccb.AllocateUniqueNodeName(bn, used, nextSfx); nodes.Add(ren);
-            } else { used.Add(bn); nextSfx.TryAdd(bn, 2); nodes.Add(n); }
-        }
+        List<ProxyNode> nodes = [.. customNodes, .. subNodes!];
         var merged = new HydratedSubscription {
             Nodes = nodes, PolicyGroups = baseSub.PolicyGroups, ClashRules = baseSub.ClashRules,
             ClashRuleProviders = baseSub.ClashRuleProviders, ClashProxyProviders = baseSub.ClashProxyProviders,
@@ -572,24 +581,26 @@ public sealed class DartController : IDisposable {
         if (!Store.CurrentClashMode.Equals("block", IC) && !nextMode.Equals("block", IC)) {
             var escalate = await CA(Operations.RunLatestAsync(RoutingSelectionLane, async opCt => {
                 var prev = Store.CurrentClashMode; if (prev.Equals(nextMode, IC)) return false;
-                if (prev.Equals("block", IC)) return true; var wasRun = Core.IsRunning; SetMode(nextMode);
+                if (prev.Equals("block", IC)) return true; var wasRun = IsCoreRunning;
                 try {
                     if (wasRun) {
                         if (nextMode == "global") await CA(SelectProxySafeAsync(GGlobal, GProxy, opCt));
                         await CA(Api.PatchModeAsync(nextMode, opCt));
                     }
-                    RaiseStateChanged(); return false;
-                } catch (OperationCanceledException) { throw; } catch { SetMode(prev); RaiseStateChanged(); throw; }
+                    SetMode(nextMode); RaiseStateChanged(); return false;
+                } catch (OperationCanceledException) { throw; } catch { RaiseStateChanged(); throw; }
             }, ct)); if (!escalate) return;
         }
         await CA(RunLifecycleAsync(async opCt => {
             await CA(Operations.CancelLaneAsync(RoutingSelectionLane));
             var prev = Store.CurrentClashMode; if (prev.Equals(nextMode, IC)) return;
             var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy); SetMode(nextMode);
-            await CA(RunWithRevertAsync(() => SetMode(prev), wasRun, wasSys, async () => {
-                if (wasRun) await CA(ReloadOrRestartUnlockedAsync(opCt, null, nextMode.Equals("block", IC)));
-                else RaiseStateChanged(); return 0;
-            }));
+            try {
+                await CA(RunWithRevertAsync(() => SetMode(prev), wasRun, wasSys, async () => {
+                    if (wasRun) await CA(ReloadOrRestartUnlockedAsync(opCt, null, nextMode.Equals("block", IC)));
+                    else RaiseStateChanged(); return 0;
+                }));
+            } catch (OperationCanceledException) when (!_shuttingDown) { SetMode(prev); RaiseStateChanged(); throw; }
         }, ct));
     }
 
@@ -597,10 +608,10 @@ public sealed class DartController : IDisposable {
         opCt.ThrowIfCancellationRequested(); Store.SelectedNode = nodeOrGroupName; SignalWake(ref _sweepWake);
         if (Store.GetNodeOverride() is { } pin && nodeOrGroupName is GAuto or GSmart && pin.Group != nodeOrGroupName) {
             pin.Group = nodeOrGroupName; Store.SetNodeOverride(pin);
-            if (Core.IsRunning) await CA(SelectProxySafeAsync(pin.Group, pin.Name, opCt, true));
+            if (IsCoreRunning) await CA(SelectProxySafeAsync(pin.Group, pin.Name, opCt, true));
         }
         if (ActiveOrIntended && nodeOrGroupName == GFallback && _fallbackDirty) return true;
-        if (Core.IsRunning) {
+        if (IsCoreRunning) {
             await CA(SelectProxySafeAsync(GProxy, nodeOrGroupName, opCt)); var lct = LoopCt;
             if (nodeOrGroupName == GAuto) _ = Task.Run(() => RunAutoSweepAsync(false, lct), lct);
             else if (nodeOrGroupName == GSmart) _ = Task.Run(() => RunSmartSweepAsync(false, lct), lct);
@@ -745,48 +756,148 @@ public sealed class DartController : IDisposable {
         var sub = new HydratedSubscription { Id = Guid.NewGuid().ToString(), Name = name, Url = url, UserInfo = userInfo };
         var saved = Store.SaveSubscription(ApplyParsed(sub, parsed, raw, NowMs()), true); RaiseStateChanged(); return saved;
     }
-    public async Task<ProfileUpdateSummary> RefreshSubscriptionAsync(string id, CancellationToken ct = default) {
-        var cur = GetSubOrThrow(id);
-        if (Blank(cur.Url)) throw new InvalidOperationException("Local profiles do not have a remote URL to update.");
-        var port = RunningProxyPort; Store.UpdateSubscriptionMetadata(id, e => e.AutoUpdateLastAttemptAt = NowMs());
-        var fetched = await CA(SubscriptionService.FetchSubscriptionAsync(
-            cur.Url, cur.UpdateViaProxy ? port : 0, ct, cur.UpdateViaProxy ? 0 : port));
-        RequireNodesOrProviders(fetched.Parsed,
-            "Subscription update returned 0 nodes and 0 proxy-providers; kept existing configuration.");
-        var now = NowMs();
-        var next = ApplyParsed(new() {
-            Id = cur.Id, Name = cur.Name, Url = cur.Url, AutoUpdateMinutes = cur.AutoUpdateMinutes,
-            UpdateViaProxy = cur.UpdateViaProxy, AutoUpdateLastAttemptAt = now, UserInfo = fetched.UserInfo ?? cur.UserInfo
-        }, fetched.Parsed, fetched.Raw, now); var summary = Fingerprints.ComputeUpdateSummary(cur, next); History.Save(cur);
-        var wasRun = Store.ActiveSubId == id && ActiveOrIntended; Store.SaveSubscription(next, false);
-        try {
-            if (!wasRun) { RaiseStateChanged(); return summary; }
-            try { await CA(RestartCoreIfRunningAsync(ct)); } catch (OperationSupersededException) { return summary; }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested || _shuttingDown) { throw; } catch {
-                Store.SaveSubscription(cur, false);
-                if (_coreIntended && !Core.IsRunning && !_shuttingDown) await CA(TryAsync(() => StartCoreAsync(default)));
-                RaiseStateChanged(); throw;
+    private CancellationTokenSource RegisterSubscriptionRefresh(string id, CancellationToken ct) {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var cancelNow = false;
+        lock (_subRefreshGate) {
+            if (_shuttingDown) cancelNow = true;
+            else {
+                if (!_subRefreshTokens.TryGetValue(id, out var list)) _subRefreshTokens[id] = list = [];
+                list.Add(cts);
             }
-        } finally { TrimIfDeepSleep(true); } return summary;
+        }
+        if (cancelNow) Try(cts.Cancel);
+        return cts;
+    }
+    private void UnregisterSubscriptionRefresh(string id, CancellationTokenSource cts) {
+        lock (_subRefreshGate)
+            if (_subRefreshTokens.TryGetValue(id, out var list) && list.Remove(cts) && list.Count == 0)
+                _subRefreshTokens.Remove(id);
+    }
+    private void CancelSubscriptionRefreshes(string? id = null) {
+        List<CancellationTokenSource>? toCancel = null;
+        lock (_subRefreshGate) {
+            if (id != null) {
+                if (_subRefreshTokens.Remove(id, out var list)) toCancel = list;
+            } else if (_subRefreshTokens.Count > 0) {
+                toCancel = [];
+                foreach (var list in _subRefreshTokens.Values) toCancel.AddRange(list);
+                _subRefreshTokens.Clear();
+            }
+        }
+        if (toCancel != null) foreach (var cts in toCancel) Try(cts.Cancel);
+    }
+    private async Task ApplySubMutationOrRollbackAsync(
+        string id, HydratedSubscription rollback, bool wasRun, CancellationToken ct) {
+        if (!wasRun) {
+            if (Store.GetSubscriptionMetadata(id) != null) History.Save(rollback);
+            RaiseStateChanged(); return;
+        }
+        try {
+            await CA(RestartCoreIfRunningAsync(ct));
+            if (Store.GetSubscriptionMetadata(id) != null) History.Save(rollback);
+        } catch (OperationSupersededException) {
+            if (Store.GetSubscriptionMetadata(id) != null) History.Save(rollback);
+        } catch (OperationCanceledException) when (_shuttingDown) { throw; }
+        catch {
+            var restored = Store.TryRestoreSubscriptionContent(id, rollback, out _, out _);
+            if (restored && _coreIntended && !Core.IsRunning && !_shuttingDown)
+                await CA(TryAsync(() => StartCoreAsync(default)));
+            RaiseStateChanged(); throw;
+        }
+    }
+
+    public async Task<bool> RemoveSubscriptionAsync(string id, CancellationToken ct = default) {
+        if (Blank(id)) return false;
+        var wasActive = Eq(Store.ActiveSubId, id);
+        var removed = Store.RemoveSubscription(id);
+        CancelSubscriptionRefreshes(id);
+        History.Remove(id);
+        if (!removed) return false;
+        if (wasActive && ActiveOrIntended) {
+            if (GetEffectiveActiveProfileId() != null) await CA(RestartCoreIfRunningAsync(ct));
+            else await CA(StopCoreAsync(true, ct));
+        } else RaiseStateChanged();
+        return true;
+    }
+    public Task<string?> RestoreSelectedBackupAsync(string token, CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
+        var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy);
+        if (wasRun) { await CA(Operations.CancelLaneAsync(ProbeAndTestLane)); await CA(StopCoreUnlockedAsync(false)); }
+        try { await CA(Task.Run(() => Backups.RestoreSelectedBackup(token), CancellationToken.None)); }
+        catch {
+            if (wasRun && !Core.IsRunning && !_shuttingDown) await CA(TryAsync(() => StartCoreUnlockedAsync(default, wasSys)));
+            RaiseStateChanged(); throw;
+        }
+        CancelSubscriptionRefreshes();
+        var r = Cfg; Smart.SetMode(r.SmartMode); string? startErr = null;
+        if (wasRun) {
+            try { await CA(StartCoreUnlockedAsync(opCt, !r.EnableTun && r.AutoSetSystemProxy)); }
+            catch (Exception sx) { if (!Core.IsRunning) _coreIntended = false; startErr = sx.Message; }
+        }
+        RaiseStateChanged(); return startErr;
+    }, ct);
+
+    public async Task<ProfileUpdateSummary> RefreshSubscriptionAsync(string id, CancellationToken ct = default) {
+        if (Blank(id)) throw new KeyNotFoundException("Subscription not found.");
+        using var linkedCts = RegisterSubscriptionRefresh(id, ct);
+        var rct = linkedCts.Token;
+        try {
+            var cur = GetSubOrThrow(id);
+            if (Blank(cur.Url)) throw new InvalidOperationException("Local profiles do not have a remote URL to update.");
+            var port = RunningProxyPort;
+            if (!Store.TryUpdateSubscriptionMetadata(id, e => e.AutoUpdateLastAttemptAt = NowMs()))
+                throw new KeyNotFoundException("Subscription not found.");
+            var fetched = await CA(SubscriptionService.FetchSubscriptionAsync(
+                cur.Url, cur.UpdateViaProxy ? port : 0, rct, cur.UpdateViaProxy ? 0 : port));
+            RequireNodesOrProviders(fetched.Parsed,
+                "Subscription update returned 0 nodes and 0 proxy-providers; kept existing configuration.");
+            var now = NowMs();
+            if (!Store.TryCommitSubscriptionRefresh(id, fetched.Parsed, fetched.Raw, fetched.UserInfo,
+                now, now, out var prev, out var saved))
+                throw new KeyNotFoundException("Subscription was deleted during update.");
+            var summary = Fingerprints.ComputeUpdateSummary(prev!, saved!);
+            var wasRun = Eq(Store.ActiveSubId, id) && ActiveOrIntended;
+            try { await CA(ApplySubMutationOrRollbackAsync(id, prev!, wasRun, rct)); }
+            finally { TrimIfDeepSleep(true); }
+            return summary;
+        } finally { UnregisterSubscriptionRefresh(id, linkedCts); }
     }
     public async Task<HydratedSubscription> SaveRawSubscriptionContentAsync(
         string id, string rawContent, CancellationToken ct = default) {
         var norm = SubscriptionService.NormalizeEditorLineEndings(rawContent);
-        var saved = await CA(Task.Run(() => {
-            var cur = GetSubOrThrow(id); var parsed = SubscriptionService.ParseContent(norm);
-            RequireNodesOrProviders(parsed, "Edited content contains no supported nodes or proxy-providers.");
-            History.Save(cur); return Store.SaveSubscription(ApplyParsed(cur, parsed, norm, NowMs()), false);
-        }, ct)); await CA(CommitMutationAsync(Store.ActiveSubId == id, ct)); return saved;
+        var parsed = await CA(Task.Run(() => SubscriptionService.ParseContent(norm), ct));
+        RequireNodesOrProviders(parsed, "Edited content contains no supported nodes or proxy-providers.");
+        var next = ApplyParsed(new() { Id = id }, parsed, norm, NowMs());
+        if (!Store.TryRestoreSubscriptionContent(id, next, out var prev, out var saved, replaceUserInfo: false))
+            throw new KeyNotFoundException("Subscription not found.");
+        var wasRun = Eq(Store.ActiveSubId, id) && ActiveOrIntended;
+        await CA(ApplySubMutationOrRollbackAsync(id, prev!, wasRun, ct));
+        return saved!;
     }
     public async Task RollbackSubscriptionAsync(string id, CancellationToken ct = default) {
         var prev = History.Load(id) ?? throw new InvalidOperationException("No previous version is available.");
-        if (Store.GetSubscription(id, true) is { } cur) History.Save(cur);
-        Store.SaveSubscription(prev, false); await CA(CommitMutationAsync(Store.ActiveSubId == id, ct));
+        if (!Store.TryRestoreSubscriptionContent(id, prev, out var cur, out _))
+            throw new KeyNotFoundException("Subscription not found.");
+        var wasRun = Eq(Store.ActiveSubId, id) && ActiveOrIntended;
+        await CA(ApplySubMutationOrRollbackAsync(id, cur!, wasRun, ct));
     }
-    public Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
-        if (Store.ActiveSubId == id) return; Store.ActiveSubId = id; Store.SetNodeOverride(null); await CA(CancelAuxLanesAsync());
-        if (ActiveOrIntended) await CA(ReloadOrRestartUnlockedAsync(opCt, null, true)); else RaiseStateChanged();
-    }, ct);
+    public async Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) {
+        _ = Store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
+        await CA(RunLifecycleAsync(async opCt => {
+            _ = Store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
+            var (prevId, prevPin, wasRun, wasSys) = (Store.ActiveSubId, Store.GetNodeOverride(), ActiveOrIntended, HasSysProxy);
+            if (Eq(prevId, id)) return;
+            Store.ActiveSubId = id; Store.SetNodeOverride(null); await CA(CancelAuxLanesAsync());
+            if (!wasRun) { RaiseStateChanged(); return; }
+            try { await CA(ReloadOrRestartUnlockedAsync(opCt, null, true)); }
+            catch {
+                if (prevId == null || Store.GetSubscriptionMetadata(prevId) != null) Store.ActiveSubId = prevId;
+                Store.SetNodeOverride(prevPin);
+                if (wasRun && !Core.IsRunning && !_shuttingDown) await CA(TryAsync(() => StartCoreUnlockedAsync(default, wasSys)));
+                RaiseStateChanged(); throw;
+            }
+        }, ct));
+    }
     private static (List<PolicyGroup> Prep, List<PolicyGroup> Exp) BuildPreparedGroups(HydratedSubscription sub, AppSettings s) {
         var names = sub.Nodes.Where(IsCompat).Select(static n => n.Name).ToList();
         var prep = Pgn.PrepareSourcePolicyGroups(sub.PolicyGroups, names, [.. sub.ClashProxyProviders.Keys]);
@@ -878,12 +989,13 @@ public sealed class DartController : IDisposable {
     }
     public async Task RefreshRemoteRuleSetAsync(string id, CancellationToken ct = default) {
         var ex = Store.GetCustomRuleSet(id) ?? throw new KeyNotFoundException("Rule-set not found.");
-        ex.AutoUpdateLastAttemptAt = NowMs();
-        try {
-            ex.Rules = await CA(SubscriptionService.FetchRemoteRuleSetAsync(ex.Url, ex.Target, RunningProxyPort, ct));
-            (ex.Error, ex.UpdatedAt) = (null, NowMs());
-        } catch (Exception err) { ex.Error = err.Message; Store.SaveCustomRuleSet(ex); throw; }
-        Store.SaveCustomRuleSet(ex); try { await CA(CommitMutationAsync(ex.Enabled, ct)); } finally { TrimIfDeepSleep(true); }
+        var attemptedAt = NowMs();
+        List<string> rules;
+        try { rules = await CA(SubscriptionService.FetchRemoteRuleSetAsync(ex.Url, ex.Target, RunningProxyPort, ct)); }
+        catch (Exception err) { Store.TryCommitCustomRuleSetRefresh(id, null, err.Message, attemptedAt, 0, out _); throw; }
+        if (!Store.TryCommitCustomRuleSetRefresh(id, rules, null, attemptedAt, NowMs(), out var enabled))
+            throw new KeyNotFoundException("Rule-set was deleted during update.");
+        try { await CA(CommitMutationAsync(enabled, ct)); } finally { TrimIfDeepSleep(true); }
     }
     public async Task<string> AddQuickLocalRuleAsync(
         string matchType, string rawValue, string target, CancellationToken ct = default) {
@@ -973,35 +1085,52 @@ public sealed class DartController : IDisposable {
         }
     });
     private void StopRuntimeLoops() {
-        _initReachDone = false; Interlocked.Increment(ref _recoverySeq);
+        _initReachDone = false; Interlocked.Increment(ref _recoverySeq); Interlocked.Exchange(ref _pendingPowerResume, 0);
         if (_netAddrSub) { _netAddrSub = false; Try(() => NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged); }
         CancelTrafficStream();
         if (Interlocked.Exchange(ref _runtimeLoopsCts, null) is { } old) { old.Cancel(); old.Dispose(); }
         _autoSelector.Reset();
     }
 
-    public void NotifySystemPowerResume() { if (!_shuttingDown && Core.IsRunning) ScheduleNetworkRecovery("system resume", true, 1800); }
+    internal bool HasPendingPowerResumeForTest => Volatile.Read(ref _pendingPowerResume) != 0;
+    internal void AttachMockRunningCoreForTest(int apiPort, bool initTopology = false) {
+        Api.Configure(apiPort, ""); _forceCoreRunningForTest = true;
+        _runtimeLoopsCts?.Dispose(); _runtimeLoopsCts = new CancellationTokenSource();
+        _lastPhysNetKey = SmartSelectionEngine.ComputeNetworkFingerprint();
+        Volatile.Write(ref _coreStartedMs, Environment.TickCount64 - 10_000);
+        if (initTopology) _runningTopology = CaptureTopo(Cfg);
+    }
+
+    public void NotifySystemPowerResume() { if (!_shuttingDown && IsCoreRunning) ScheduleNetworkRecovery("system resume", true, 1800); }
     private void OnNetworkAddressChanged(object? _, EventArgs __)
-        { if (!_shuttingDown && Core.IsRunning) ScheduleNetworkRecovery("network change", false, 1500); }
+        { if (!_shuttingDown && IsCoreRunning) ScheduleNetworkRecovery("network change", false, 1500); }
     internal static bool ShouldExecuteNetworkRecovery(
         bool isPowerResume, string previousPhysicalKey, string currentPhysicalKey,
         long nowMs, long coreStartedAtMs, long lastRecoveryCompletedAtMs) =>
         !(lastRecoveryCompletedAtMs > 0 && nowMs - lastRecoveryCompletedAtMs < 4_000)
         && (isPowerResume || (!(coreStartedAtMs > 0 && nowMs - coreStartedAtMs < 5_000)
             && HasText(currentPhysicalKey) && !Eq(previousPhysicalKey, currentPhysicalKey)));
-    private void ScheduleNetworkRecovery(string reason, bool isPowerResume, int delayMs) {
-        var lct = LoopCt; if (lct.IsCancellationRequested) return;
+    private void ScheduleNetworkRecovery(string reason, bool isPowerResume, int delayMs) =>
+        _ = ScheduleNetworkRecoveryAsync(reason, isPowerResume, delayMs);
+    internal Task ScheduleNetworkRecoveryAsync(string reason, bool isPowerResume, int delayMs) {
+        var lct = LoopCt; if (lct.IsCancellationRequested) return Task.CompletedTask;
+        if (isPowerResume) Interlocked.Exchange(ref _pendingPowerResume, 1);
         var seq = Interlocked.Increment(ref _recoverySeq);
-        _ = Task.Run(() => TryAsync(async () => {
-            await Task.Delay(delayMs, lct);
-            if (_shuttingDown || !Core.IsRunning || Volatile.Read(ref _recoverySeq) != seq) return;
+        return Task.Run(() => TryAsync(async () => {
+            if (delayMs > 0) await Task.Delay(delayMs, lct);
+            if (_shuttingDown || !IsCoreRunning || Volatile.Read(ref _recoverySeq) != seq) return;
             await _recoveryLock.WaitAsync(lct);
             try {
-                if (_shuttingDown || !Core.IsRunning || Operations.IsLaneBusy(CoreLifecycleLane)
+                if (_shuttingDown || !IsCoreRunning || Operations.IsLaneBusy(CoreLifecycleLane)
                     || Volatile.Read(ref _recoverySeq) != seq) return;
                 var (nowMs, curKey) = (Environment.TickCount64, SmartSelectionEngine.ComputeNetworkFingerprint());
-                if (!ShouldExecuteNetworkRecovery(isPowerResume, _lastPhysNetKey, curKey, nowMs,
-                    Volatile.Read(ref _coreStartedMs), Volatile.Read(ref _lastRecoveryMs))) return;
+                var effResume = isPowerResume || Volatile.Read(ref _pendingPowerResume) != 0;
+                if (!ShouldExecuteNetworkRecovery(effResume, _lastPhysNetKey, curKey, nowMs,
+                    Volatile.Read(ref _coreStartedMs), Volatile.Read(ref _lastRecoveryMs))) {
+                    if (effResume) Interlocked.Exchange(ref _pendingPowerResume, 0);
+                    return;
+                }
+                Interlocked.Exchange(ref _pendingPowerResume, 0);
                 if (HasText(curKey)) _lastPhysNetKey = curKey; Volatile.Write(ref _lastRecoveryMs, nowMs);
                 await TryAsync(() => Api.CloseAllConnectionsAsync(lct));
                 var dnsFlushed = await TryAsync(() => Api.FlushDnsCacheAsync(lct)); ResetLiveCaches();
@@ -1009,7 +1138,8 @@ public sealed class DartController : IDisposable {
                     var compat = sub.Nodes.Where(IsCompat).ToList(); Smart.ActivateContext(sub.Id, Cfg.TestUrl, compat);
                     _activeSweepNodes = BuildMinimalSweepSnapshot(sub, compat); TrimIfDeepSleep(true);
                 }
-                Log($"Recovered after {reason}: closed stale connections{(dnsFlushed ? " and flushed DNS cache" : "")}.");
+                var label = effResume ? "system resume" : reason;
+                Log($"Recovered after {label}: closed stale connections{(dnsFlushed ? " and flushed DNS cache" : "")}.");
                 var (sel, maxB) = (Store.SelectedNode, _isDeepSleep ? 5 : (int?)null);
                 if (!_isDeepSleep || sel == GAuto) _ = Task.Run(() => RunAutoSweepAsync(!_isDeepSleep, lct, maxB), lct);
                 if (sel == GSmart) _ = Task.Run(() => RunSmartSweepAsync(false, lct, maxB), lct);
@@ -1179,7 +1309,9 @@ public sealed class DartController : IDisposable {
         Core.EmergencyKillSync(); Try(() => Volatile.Read(ref _smart)?.Flush()); if (!isCrash) Fu.TryDelete(SessionPath);
     }
     public async Task ShutdownAsync() {
-        (_shuttingDown, _coreIntended) = (true, false); await CA(Operations.BeginShutdownAsync());
+        (_shuttingDown, _coreIntended, _forceCoreRunningForTest) = (true, false, false);
+        CancelSubscriptionRefreshes();
+        await CA(Operations.BeginShutdownAsync());
         if (Interlocked.Exchange(ref _bgTimersCts, null) is { } oldBg) { await CA(TryAsync(oldBg.CancelAsync)); oldBg.Dispose(); }
         StopRuntimeLoops(); SystemProxy.BeginShutdown();
         using var guard = await CA(TryAsync(() => Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, true, 5000)));

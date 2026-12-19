@@ -950,8 +950,9 @@ public static class CoreConfigBuilder {
     private static List<string> DistinctTrim(IEnumerable<string?> items) =>
         [.. items.Where(static r => !string.IsNullOrWhiteSpace(r)).Select(static r => r!.Trim()).Distinct(CiCmp)];
     private static bool IsSelfDns(string srv, int? listenPort) => ParseDnsEndpoint(srv) is var (h, port) &&
-        (h.StartsWith("198.18.", Ord) || h.StartsWith("198.19.", Ord) || ((EqI(h, "localhost") || Eq(h, "::1") ||
-            h.StartsWith("127.", Ord)) && (port is null or 53 || (listenPort.HasValue && port.Value == listenPort.Value))));
+        (h.StartsWith("198.18.", Ord) || h.StartsWith("198.19.", Ord) || h.StartsWith("100.127.", Ord) ||
+            ((EqI(h, "localhost") || Eq(h, "::1") || h.StartsWith("127.", Ord)) &&
+                (port is null or 53 || (listenPort.HasValue && port.Value == listenPort.Value))));
 
     private static HostTable ParseHostTable(IReadOnlyDictionary<string, List<string>>? profileHosts) {
         List<(string, List<string>)> ips = []; Dictionary<string, string> exact = new(CiCmp); List<(string, string)> wild = [];
@@ -1112,21 +1113,26 @@ public static class CoreConfigBuilder {
         var provs = ruleProviders.GetAlternateLookup<ReadOnlySpan<char>>();
         var tgts = resolvedTargets.GetAlternateLookup<ReadOnlySpan<char>>();
         string lastR1 = "", lastM1 = "", lastR2 = "", lastM2 = "";
+        string? extraFinalRule = null;
         foreach (var raw in extraRules)
-            if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is { } c &&
-                !(c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord))) rules.Add(c);
+            if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is { } c)
+                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) extraFinalRule ??= c; else rules.Add(c);
         if (s.BlockQuic && hasGeoData && "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn)))),REJECT" is var quic &&
             !rules.Contains(quic, CiCmp)) rules.Add(quic);
-        var finalRule = $"MATCH,{AC.ProxyGroup}";
+        var finalRule = extraFinalRule ?? $"MATCH,{AC.ProxyGroup}";
         if (s.UseBuiltinRules || clashRules.Count == 0)
             { if (hasGeoData) rules.AddRange(["GEOSITE,category-ads-all,REJECT", "GEOSITE,cn,DIRECT", "GEOIP,CN,DIRECT"]); }
         else if (clashRules is List<string> cl) {
             foreach (var raw in CollectionsMarshal.AsSpan(cl))
-                if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is { } c)
-                    if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) finalRule = c; else rules.Add(c);
+                if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is { } c) {
+                    if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
+                    else rules.Add(c);
+                }
         } else foreach (var raw in clashRules)
-            if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is { } c)
-                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) finalRule = c; else rules.Add(c);
+            if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is { } c) {
+                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
+                else rules.Add(c);
+            }
         rules.Add(finalRule); return (rules, hasProc);
     }
 

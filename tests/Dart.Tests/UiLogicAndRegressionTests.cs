@@ -1191,14 +1191,15 @@ public sealed class UiLogicAndRegressionTests
 
             var displayNodes = await ctrl.GetAllDisplayNodesAsync();
             Assert.Equal(6, displayNodes.Count);
-            // Custom node keeps its exact name and CustomNodeId; colliding subscription node is cleanly suffixed
-            Assert.Equal("US-Home-Socks", displayNodes[0].Name);
+            // Subscription node keeps its original name; colliding custom node is cleanly suffixed while rendering first
+            Assert.Equal("US-Home-Socks 2", displayNodes[0].Name);
             Assert.False(string.IsNullOrEmpty(displayNodes[0].CustomNodeId));
-            Assert.Contains(displayNodes, n => n.Name == "US-Home-Socks 2" && string.IsNullOrEmpty(n.CustomNodeId));
+            Assert.Contains(displayNodes, n => n.Name == "US-Home-Socks" && string.IsNullOrEmpty(n.CustomNodeId));
 
             // Select policy groups expose custom nodes automatically
             var groups = await ctrl.GetPolicyGroupsViewAsync();
             var aiGroup = Assert.Single(groups, g => g.Name == "AI");
+            Assert.Contains("US-Home-Socks 2", aiGroup.Choices);
             Assert.Contains("US-Home-Socks", aiGroup.Choices);
             Assert.Contains("JP-Res-Https", aiGroup.Choices);
 

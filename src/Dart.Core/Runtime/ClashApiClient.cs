@@ -14,7 +14,7 @@ namespace Dart.Core.Runtime;
 
 public sealed class ClashApiClient : IDisposable {
     private const int InitialTrafficBuf = 4096, MaxTrafficLine = 65536;
-    private readonly record struct DelayEntry(int? Delay, long ExpiresAt, string TestUrl);
+    private readonly record struct DelayEntry(int? Delay, long ExpiresAt, string TestUrl, long WriteSeq);
     private sealed record EndpointConfig(int Port, string Secret);
 
     private readonly HttpClient _http = CreateHttp(5, 16, 8 * 1024 * 1024), _streamHttp = CreateHttp(10);
@@ -22,7 +22,7 @@ public sealed class ClashApiClient : IDisposable {
     private readonly ConcurrentDictionary<string, int?> _sessionDelays = new(ScOrd);
     private readonly ConcurrentDictionary<string, Task<int?>> _inflight = new(ScOrd);
     private readonly Lock _sessionTotalsLock = new();
-    private long _cacheEpoch, _sessionTotalUp, _sessionTotalDown, _lastSessionSyncMs;
+    private long _cacheEpoch, _cacheWriteSeq, _sessionTotalUp, _sessionTotalDown, _lastSessionSyncMs;
     private volatile EndpointConfig _endpoint = new(9090, "");
 
     private static HttpClient CreateHttp(int poolMin, int? maxConns = null, long? maxBuf = null) {
@@ -151,23 +151,36 @@ public sealed class ClashApiClient : IDisposable {
         bool isSecondary = false, CancellationToken ct = default) {
         var cache = isSecondary ? _secCache : _priCache;
         if (!force && cache.TryGetValue(nodeName, out var c) && c.ExpiresAt > NowMs() && Eq(c.TestUrl, testUrl)) return c.Delay;
-        var epoch = Volatile.Read(ref _cacheEpoch); var key = $"{epoch}:{(isSecondary ? "2" : "1")}:{nodeName}:{testUrl}";
-        var task = _inflight.GetOrAdd(key, k => ProbeDelayAsync(k, epoch, nodeName, testUrl, timeoutMs, isSecondary));
+        var clamped = Math.Clamp(timeoutMs, 500, 60_000); var epoch = Volatile.Read(ref _cacheEpoch);
+        var key = $"{epoch}:{(isSecondary ? "2" : "1")}:{clamped}:{nodeName}:{testUrl}";
+        var task = _inflight.GetOrAdd(key, k => ProbeDelayAsync(k, epoch, nodeName, testUrl, clamped, isSecondary));
         return await CA(task.WaitAsync(ct));
     }
     private async Task<int?> ProbeDelayAsync(
-        string key, long epoch, string nodeName, string testUrl, int timeoutMs, bool isSecondary) {
-        var clamped = Math.Clamp(timeoutMs, 500, 60_000); int? res = null;
+        string key, long epoch, string nodeName, string testUrl, int clamped, bool isSecondary) {
+        var startSeq = Volatile.Read(ref _cacheWriteSeq); int? res = null;
         try {
             var path = $"/proxies/{Uri.EscapeDataString(nodeName)}/delay?url={Uri.EscapeDataString(testUrl)}&timeout={clamped}";
             if (await CA(GetAsync(path, Jc.Default.ClashDelayResponse, clamped + 2000, false)) is { Delay: > 0 } dto) res = dto.Delay;
         } catch { res = null; } finally { _inflight.TryRemove(key, out _); }
         if (Volatile.Read(ref _cacheEpoch) != epoch) return res;
-        var cache = isSecondary ? _secCache : _priCache;
+        var cache = isSecondary ? _secCache : _priCache; var now = NowMs();
         if (cache.Count >= 2048) { var ev = 0; foreach (var k in cache.Keys) { cache.TryRemove(k, out _); if (++ev >= 256) break; } }
         var ttl = res.HasValue ? (isSecondary ? 90_000L : 45_000L) : (isSecondary ? 12_000L : 8_000L);
-        cache[nodeName] = new(res, NowMs() + ttl, testUrl);
-        if (!isSecondary) _sessionDelays[nodeName] = res; return res;
+        DelayEntry stored;
+        if (res.HasValue) stored = cache[nodeName] = new(res, now + ttl, testUrl, Interlocked.Increment(ref _cacheWriteSeq));
+        else {
+            var entry = new DelayEntry(null, now + ttl, testUrl, 0);
+            stored = cache.AddOrUpdate(nodeName, entry, (_, cur) =>
+                cur.Delay.HasValue && cur.ExpiresAt > now && Eq(cur.TestUrl, testUrl) && cur.WriteSeq > startSeq ? cur : entry);
+        }
+        if (!isSecondary) {
+            if (res.HasValue) _sessionDelays[nodeName] = res;
+            else if (!stored.Delay.HasValue) _sessionDelays.AddOrUpdate(nodeName, (int?)null, (_, cur) =>
+                cur.HasValue && cache.TryGetValue(nodeName, out var e) && e.Delay.HasValue && e.ExpiresAt > NowMs()
+                && Eq(e.TestUrl, testUrl) && e.WriteSeq > startSeq ? cur : null);
+        }
+        return res;
     }
     public async Task<(int? Primary, int? Secondary)> TestNodeDelayDualAsync(
         string nodeName, string primaryUrl, bool force = false, CancellationToken ct = default) {

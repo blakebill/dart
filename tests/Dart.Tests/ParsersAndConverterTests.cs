@@ -2045,6 +2045,194 @@ public sealed class ParsersAndConverterTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task LocalExtraMatchRule_OverridesSubscriptionAndDefault_AndFirstLocalMatchWins()
+    {
+        const string blockQuic = "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn)))),REJECT";
+        var baseNode = new ProxyNode
+        {
+            Name = "HK 01",
+            Type = "ss",
+            Server = "hk.example.com",
+            Port = 8388,
+            Cipher = "aes-256-gcm",
+            Password = "pass"
+        };
+        var baseGroups = new List<PolicyGroup>
+        {
+            new() { Name = "Streaming", Type = "select", Members = ["HK 01", "DIRECT"] }
+        };
+        var subRules = new List<string>
+        {
+            "DOMAIN-SUFFIX,netflix.com,Streaming",
+            $"MATCH,{AppConstants.ProxyGroup}"
+        };
+
+        static int IndexOfRule(IReadOnlyList<string> rules, string rule)
+        {
+            for (var i = 0; i < rules.Count; i++)
+                if (string.Equals(rules[i], rule, StringComparison.Ordinal)) return i;
+            return -1;
+        }
+
+        static void AssertFinalMatchOnlyOnce(BuiltCoreConfig built, string expectedMatch)
+        {
+            Assert.NotEmpty(built.Rules);
+            Assert.Equal(expectedMatch, built.Rules[^1]);
+            Assert.Equal(1, built.Rules.Count(r => r.StartsWith("MATCH,", StringComparison.Ordinal)));
+            var yamlLines = built.Yaml.Replace("\r\n", "\n")
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(l => l.Trim())
+                .ToList();
+            var yamlMatches = yamlLines
+                .Where(l => l.StartsWith("- MATCH,", StringComparison.Ordinal) || l.StartsWith("- 'MATCH,", StringComparison.Ordinal))
+                .ToList();
+            Assert.Single(yamlMatches);
+            Assert.Contains(expectedMatch, yamlMatches[0]);
+            Assert.Contains(expectedMatch, yamlLines[^1]);
+        }
+
+        // 1. Non-empty ClashRules: local MATCH,REJECT overrides subscription MATCH,🚀 Proxy while preserving ordering
+        var profileWithRules = new HydratedSubscription
+        {
+            Id = "local-match-sub",
+            Name = "Local Match Sub",
+            Format = "clash",
+            Nodes = [baseNode],
+            PolicyGroups = baseGroups,
+            ClashRules = [.. subRules]
+        };
+        var builtReject = CoreConfigBuilder.Build(profileWithRules, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { BlockQuic = true, UseBuiltinRules = false },
+            HasGeoData = true,
+            ExtraRules = ["DOMAIN-SUFFIX,local.test,DIRECT", "MATCH,REJECT"]
+        });
+        AssertFinalMatchOnlyOnce(builtReject, "MATCH,REJECT");
+        Assert.DoesNotContain($"MATCH,{AppConstants.ProxyGroup}", builtReject.Rules);
+        var idxLocal1 = IndexOfRule(builtReject.Rules, "DOMAIN-SUFFIX,local.test,DIRECT");
+        var idxQuic1 = IndexOfRule(builtReject.Rules, blockQuic);
+        var idxSub1 = IndexOfRule(builtReject.Rules, "DOMAIN-SUFFIX,netflix.com,Streaming");
+        Assert.True(idxLocal1 >= 0 && idxQuic1 > idxLocal1 && idxSub1 > idxQuic1 && builtReject.Rules.Count - 1 > idxSub1);
+
+        // 2. Empty ClashRules: local MATCH,DIRECT overrides default MATCH,🚀 Proxy after local/BlockQuic/builtin rules
+        var profileEmptyRules = new HydratedSubscription
+        {
+            Id = "local-match-empty",
+            Name = "Local Match Empty",
+            Format = "links",
+            Nodes = [baseNode],
+            ClashRules = []
+        };
+        var builtEmptyDirect = CoreConfigBuilder.Build(profileEmptyRules, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { BlockQuic = true, UseBuiltinRules = false },
+            HasGeoData = true,
+            ExtraRules = ["DOMAIN-SUFFIX,local.test,REJECT", "MATCH,DIRECT"]
+        });
+        AssertFinalMatchOnlyOnce(builtEmptyDirect, "MATCH,DIRECT");
+        Assert.DoesNotContain($"MATCH,{AppConstants.ProxyGroup}", builtEmptyDirect.Rules);
+        var idxLocal2 = IndexOfRule(builtEmptyDirect.Rules, "DOMAIN-SUFFIX,local.test,REJECT");
+        var idxQuic2 = IndexOfRule(builtEmptyDirect.Rules, blockQuic);
+        var idxCn2 = IndexOfRule(builtEmptyDirect.Rules, "GEOSITE,cn,DIRECT");
+        Assert.True(idxLocal2 >= 0 && idxQuic2 > idxLocal2 && idxCn2 > idxQuic2 && builtEmptyDirect.Rules.Count - 1 > idxCn2);
+
+        // 3. UseBuiltinRules = true with non-empty ClashRules: local MATCH,DIRECT overrides default MATCH,🚀 Proxy
+        var builtBuiltinDirect = CoreConfigBuilder.Build(profileWithRules, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { BlockQuic = true, UseBuiltinRules = true },
+            HasGeoData = true,
+            ExtraRules = ["DOMAIN-SUFFIX,local.test,REJECT", "MATCH,DIRECT"]
+        });
+        AssertFinalMatchOnlyOnce(builtBuiltinDirect, "MATCH,DIRECT");
+        Assert.DoesNotContain("DOMAIN-SUFFIX,netflix.com,Streaming", builtBuiltinDirect.Rules);
+        var idxLocal3 = IndexOfRule(builtBuiltinDirect.Rules, "DOMAIN-SUFFIX,local.test,REJECT");
+        var idxQuic3 = IndexOfRule(builtBuiltinDirect.Rules, blockQuic);
+        var idxCn3 = IndexOfRule(builtBuiltinDirect.Rules, "GEOSITE,cn,DIRECT");
+        Assert.True(idxLocal3 >= 0 && idxQuic3 > idxLocal3 && idxCn3 > idxQuic3 && builtBuiltinDirect.Rules.Count - 1 > idxCn3);
+
+        // 4. Multiple MATCH lines in ExtraRules: first local MATCH (MATCH,DIRECT) wins, only one MATCH emitted at the end
+        var builtMultiMatch = CoreConfigBuilder.Build(profileWithRules, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { BlockQuic = true, UseBuiltinRules = false },
+            HasGeoData = true,
+            ExtraRules = ["DOMAIN-SUFFIX,first.test,DIRECT", "MATCH,DIRECT", "DOMAIN-SUFFIX,second.test,REJECT", "MATCH,REJECT"]
+        });
+        AssertFinalMatchOnlyOnce(builtMultiMatch, "MATCH,DIRECT");
+        Assert.DoesNotContain("MATCH,REJECT", builtMultiMatch.Rules);
+        Assert.DoesNotContain($"MATCH,{AppConstants.ProxyGroup}", builtMultiMatch.Rules);
+        var idxFirst = IndexOfRule(builtMultiMatch.Rules, "DOMAIN-SUFFIX,first.test,DIRECT");
+        var idxSecond = IndexOfRule(builtMultiMatch.Rules, "DOMAIN-SUFFIX,second.test,REJECT");
+        var idxQuic4 = IndexOfRule(builtMultiMatch.Rules, blockQuic);
+        var idxSub4 = IndexOfRule(builtMultiMatch.Rules, "DOMAIN-SUFFIX,netflix.com,Streaming");
+        Assert.True(idxFirst >= 0 && idxSecond > idxFirst && idxQuic4 > idxSecond && idxSub4 > idxQuic4
+            && builtMultiMatch.Rules.Count - 1 > idxSub4);
+
+        // 5. Validate generated YAML with Fletch binary if installed
+        using var core = new CoreManager(new AppStore(Path.Combine(_tempDir, "local-match-store")));
+        if (core.ResolveBinaryPath() != null)
+        {
+            foreach (var (label, yaml) in new[]
+            {
+                ("non-empty-clashRules", builtReject.Yaml),
+                ("empty-clashRules", builtEmptyDirect.Yaml),
+                ("useBuiltinRules", builtBuiltinDirect.Yaml),
+                ("multi-extra-match", builtMultiMatch.Yaml)
+            })
+            {
+                var (ok, output) = await core.ValidateConfigYamlAsync(yaml);
+                Assert.True(ok, $"fletch --check failed for {label}:\n{output}");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ProfileDns_FiltersFallbackFakeIpSelfDnsEndpoints()
+    {
+        var profile = new HydratedSubscription
+        {
+            Id = "fallback-fakeip-selfdns",
+            Name = "Fallback FakeIP SelfDNS",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK 01", Type = "ss", Server = "node.vendor.example", Port = 8388, Cipher = "aes-256-gcm", Password = "pass" }],
+            ClashDns = new ProfileDnsConfig
+            {
+                DefaultNameserver = ["100.127.0.2", "198.18.0.2", "223.5.5.5"],
+                ProxyServerNameserver = ["100.127.9.9:53", "https://private-doh.vendor.example/dns-query"],
+                Nameserver = ["udp://100.127.0.53:53", "https://100.127.0.10/dns-query", "https://private-doh.vendor.example/dns-query"],
+                NameserverPolicy = new Dictionary<string, List<string>>(StringComparer.Ordinal)
+                {
+                    ["+.corp.local"] = ["100.127.0.8", "10.0.0.53"],
+                    ["+.tail.local"] = ["100.100.100.100"]
+                }
+            },
+            ClashRules = ["MATCH,🚀 Proxy"]
+        };
+
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { EnableTun = true, UseProfileDns = true, EnableDnsOverride = false },
+            HasGeoData = true
+        });
+
+        var dnsServersStart = built.Yaml.IndexOf("  default-nameserver:\n", StringComparison.Ordinal);
+        var dnsServersEnd = built.Yaml.IndexOf("\nproxies:\n", dnsServersStart, StringComparison.Ordinal);
+        Assert.True(dnsServersStart > 0 && dnsServersEnd > dnsServersStart);
+        var dnsServersSlice = built.Yaml[dnsServersStart..dnsServersEnd];
+        foreach (var selfIp in new[] { "100.127.0.2", "100.127.9.9", "100.127.0.53", "100.127.0.10", "100.127.0.8", "198.18.0.2" })
+            Assert.DoesNotContain(selfIp, dnsServersSlice);
+        Assert.Contains("https://private-doh.vendor.example/dns-query#DIRECT", dnsServersSlice);
+        Assert.Contains("10.0.0.53", dnsServersSlice);
+        Assert.Contains("100.100.100.100", dnsServersSlice);
+
+        using var core = new CoreManager(new AppStore(Path.Combine(_tempDir, "fallback-selfdns-store")));
+        if (core.ResolveBinaryPath() != null)
+        {
+            var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
+            Assert.True(ok, $"fletch --check failed for fallback self-DNS filter config:\n{output}");
+        }
+    }
+
     private static int GetFreeLoopbackPort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

@@ -1018,4 +1018,444 @@ public sealed class BugAuditRegressionTests : IDisposable
             fallbackProxyListener.Stop();
         }
     }
+
+    [Fact]
+    public async Task ToolboxService_CompareDns_PreservesIpv6AnswersWhenAResponseContainsCname()
+    {
+        static byte[] EncodeDnsName(string domain)
+        {
+            using var ms = new MemoryStream();
+            foreach (var label in domain.Trim().TrimEnd('.').Split('.'))
+            {
+                var bytes = Encoding.ASCII.GetBytes(label);
+                ms.WriteByte((byte)bytes.Length);
+                ms.Write(bytes, 0, bytes.Length);
+            }
+            ms.WriteByte(0);
+            return ms.ToArray();
+        }
+
+        static void WriteU16(Stream s, ushort v)
+        {
+            s.WriteByte((byte)(v >> 8));
+            s.WriteByte((byte)(v & 0xFF));
+        }
+
+        static (string QName, ushort QType, int QuestionEnd) ParseQuery(byte[] q)
+        {
+            var sb = new StringBuilder();
+            var off = 12;
+            while (off < q.Length && q[off] != 0)
+            {
+                var len = q[off++];
+                if (sb.Length > 0) sb.Append('.');
+                sb.Append(Encoding.ASCII.GetString(q, off, len));
+                off += len;
+            }
+            off++;
+            var qtype = (ushort)((q[off] << 8) | q[off + 1]);
+            return (sb.ToString().ToLowerInvariant(), qtype, off + 4);
+        }
+
+        static byte[] BuildWireResp(byte[] query, int qEnd, string owner, string cnameTarget, IPAddress? ip)
+        {
+            using var ms = new MemoryStream();
+            var anCount = ip != null ? (ushort)2 : (ushort)1;
+            ms.WriteByte(query[0]);
+            ms.WriteByte(query[1]);
+            ms.WriteByte(0x81); // QR=1, RD=1
+            ms.WriteByte(0x80); // RA=1, RCODE=0 (NOERROR)
+            WriteU16(ms, 1);    // QDCOUNT
+            WriteU16(ms, anCount);
+            WriteU16(ms, 0);    // NSCOUNT
+            WriteU16(ms, 0);    // ARCOUNT
+            ms.Write(query, 12, qEnd - 12);
+
+            var ownerWire = EncodeDnsName(owner);
+            var targetWire = EncodeDnsName(cnameTarget);
+            ms.Write(ownerWire, 0, ownerWire.Length);
+            WriteU16(ms, 5); // CNAME
+            WriteU16(ms, 1); // IN
+            WriteU16(ms, 0);
+            WriteU16(ms, 60);
+            WriteU16(ms, (ushort)targetWire.Length);
+            ms.Write(targetWire, 0, targetWire.Length);
+
+            if (ip != null)
+            {
+                var ipBytes = ip.GetAddressBytes();
+                ms.Write(targetWire, 0, targetWire.Length);
+                WriteU16(ms, ip.AddressFamily == AddressFamily.InterNetworkV6 ? (ushort)28 : (ushort)1);
+                WriteU16(ms, 1);
+                WriteU16(ms, 0);
+                WriteU16(ms, 60);
+                WriteU16(ms, (ushort)ipBytes.Length);
+                ms.Write(ipBytes, 0, ipBytes.Length);
+            }
+            return ms.ToArray();
+        }
+
+        using var dnsServer = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var dnsPort = ((IPEndPoint)dnsServer.Client.LocalEndPoint!).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                UdpReceiveResult req;
+                try { req = await dnsServer.ReceiveAsync(serverCts.Token); }
+                catch { break; }
+                if (req.Buffer.Length < 17) continue;
+
+                var (qname, qtype, qend) = ParseQuery(req.Buffer);
+                byte[] resp;
+                if (qname == "ipv6-cname.example.invalid")
+                {
+                    // A query returns NOERROR + CNAME + 0 A records; AAAA returns CNAME + 2001:db8::42
+                    var ip = qtype == 28 ? IPAddress.Parse("2001:db8::42") : null;
+                    resp = BuildWireResp(req.Buffer, qend, qname, "v6only.cdn.invalid", ip);
+                }
+                else
+                {
+                    // Dual-stack CNAME: A returns CNAME + 93.184.216.34; AAAA returns CNAME + 2001:db8::42
+                    var ip = qtype == 1 ? IPAddress.Parse("93.184.216.34")
+                        : qtype == 28 ? IPAddress.Parse("2001:db8::42") : null;
+                    resp = BuildWireResp(req.Buffer, qend, qname, "dual.cdn.invalid", ip);
+                }
+                try { await dnsServer.SendAsync(resp, req.RemoteEndPoint, serverCts.Token); }
+                catch { break; }
+            }
+        });
+
+        try
+        {
+            var store = new AppStore(Path.Combine(_tempDir, "dns-cname-store"));
+            store.UpdateSettings(s =>
+            {
+                s.DnsLocal = $"udp://127.0.0.1:{dnsPort}";
+                s.DnsRemote = $"udp://127.0.0.1:{dnsPort}";
+            });
+            using var core = new CoreManager(store);
+            using var api = new ClashApiClient();
+            var toolbox = new ToolboxService(store, core, api, () => throw new NotSupportedException());
+
+            // 1. IPv6-only CNAME: A returns CNAME with 0 A records; AAAA returns CNAME + 2001:db8::42
+            var v6Only = await toolbox.CompareDnsAsync("ipv6-cname.example.invalid");
+            var locV6 = Assert.Single(v6Only.Results, r => r.Id == "local");
+            var remV6 = Assert.Single(v6Only.Results, r => r.Id == "remote");
+            Assert.Equal("pass", locV6.Status);
+            Assert.Equal("pass", remV6.Status);
+            Assert.Contains("2001:db8::42", locV6.Answers);
+            Assert.Contains("2001:db8::42", remV6.Answers);
+            Assert.Equal("pass", v6Only.AssessmentStatus);
+            Assert.Equal("no-anomaly", v6Only.AssessmentResult);
+
+            // 2. Dual-stack CNAME: A returns CNAME + IPv4; AAAA returns CNAME + IPv6 -> both retained
+            var dual = await toolbox.CompareDnsAsync("dual-cname.example.invalid");
+            var locDual = Assert.Single(dual.Results, r => r.Id == "local");
+            var remDual = Assert.Single(dual.Results, r => r.Id == "remote");
+            Assert.Equal("pass", locDual.Status);
+            Assert.Equal("pass", remDual.Status);
+            Assert.Contains("93.184.216.34", locDual.Answers);
+            Assert.Contains("2001:db8::42", locDual.Answers);
+            Assert.Contains("93.184.216.34", remDual.Answers);
+            Assert.Contains("2001:db8::42", remDual.Answers);
+            Assert.Equal("pass", dual.AssessmentStatus);
+            Assert.Equal("no-anomaly", dual.AssessmentResult);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            dnsServer.Close();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public void ToolboxService_FakeIpDetection_HandlesFallbackIpv4AndIpv6Ranges()
+    {
+        // 1. IsTunFakeIp recognizes 198.18.0.0/15, 100.127.0.0/16, and fc00::/18, and rejects out-of-range IPs
+        Assert.True(ToolboxService.IsTunFakeIp(IPAddress.Parse("198.18.0.5")));
+        Assert.True(ToolboxService.IsTunFakeIp(IPAddress.Parse("198.19.255.254")));
+        Assert.True(ToolboxService.IsTunFakeIp(IPAddress.Parse("100.127.0.8")));
+        Assert.True(ToolboxService.IsTunFakeIp(IPAddress.Parse("100.127.255.254")));
+        Assert.True(ToolboxService.IsTunFakeIp(IPAddress.Parse("fc00::1234")));
+        Assert.True(ToolboxService.IsTunFakeIp(IPAddress.Parse("fc00:3fff::1")));
+        Assert.False(ToolboxService.IsTunFakeIp(IPAddress.Parse("fc00:4000::1")));
+        Assert.False(ToolboxService.IsTunFakeIp(IPAddress.Parse("fc01::1")));
+        Assert.False(ToolboxService.IsTunFakeIp(IPAddress.Parse("fd00::1")));
+        Assert.False(ToolboxService.IsTunFakeIp(IPAddress.Parse("100.126.255.255")));
+        Assert.False(ToolboxService.IsTunFakeIp(IPAddress.Parse("198.20.0.1")));
+
+        // 2. AssessDnsAnomalies accepts fallback IPv4, IPv6 fc00::/18, and mixed Fake-IP answers on system
+        foreach (var sysAnswers in new[]
+        {
+            new List<string> { "100.127.0.8" },
+            new List<string> { "fc00::1234" },
+            new List<string> { "fc00:3fff::1" },
+            new List<string> { "198.18.0.5", "fc00::5" },
+            new List<string> { "fc00::5", "142.250.190.46" }
+        })
+        {
+            var (status, code, values) = ToolboxService.AssessDnsAnomalies([
+                new DnsProbeItem { Id = "system", Status = "pass", Answers = sysAnswers },
+                new DnsProbeItem { Id = "local", Status = "pass", Answers = ["142.250.190.46"] },
+                new DnsProbeItem { Id = "remote", Status = "pass", Answers = ["142.250.190.46"] }
+            ]);
+            Assert.Equal("pass", status);
+            Assert.Equal("no-anomaly", code);
+            Assert.Empty(values);
+        }
+
+        // 3. IPv6 ULA outside fc00::/18 on system is still flagged as suspicious-private
+        var (outStatus, outCode, outVals) = ToolboxService.AssessDnsAnomalies([
+            new DnsProbeItem { Id = "system", Status = "pass", Answers = ["fc00:4000::1"] },
+            new DnsProbeItem { Id = "local", Status = "pass", Answers = ["142.250.190.46"] },
+            new DnsProbeItem { Id = "remote", Status = "pass", Answers = ["142.250.190.46"] }
+        ]);
+        Assert.Equal("warn", outStatus);
+        Assert.Equal("suspicious-private", outCode);
+        Assert.Contains("system:fc00:4000::1", outVals);
+
+        // 4. Synthetic Fake-IP range returned by a non-system resolver is still flagged as suspicious-private
+        var (locStatus, locCode, locVals) = ToolboxService.AssessDnsAnomalies([
+            new DnsProbeItem { Id = "local", Status = "pass", Answers = ["fc00::1234"] },
+            new DnsProbeItem { Id = "remote", Status = "pass", Answers = ["142.250.190.46"] }
+        ]);
+        Assert.Equal("warn", locStatus);
+        Assert.Equal("suspicious-private", locCode);
+        Assert.Contains("local:fc00::1234", locVals);
+    }
+
+    [Fact]
+    public async Task ToolboxService_InspectRoute_IgnoresSrcIpCidrAsDestinationInOfflineAndLiveRules()
+    {
+        var store = new AppStore(Path.Combine(_tempDir, "route-src-store"));
+        var profile = new HydratedSubscription
+        {
+            Id = "sub-src",
+            Name = "Src Test",
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "trojan", Server = "hk.example.com", Port = 443, Password = "pw" }]
+        };
+        store.SaveSubscription(profile, makeActiveIfNone: true);
+        store.UpdateSettings(s => { s.UseBuiltinRules = false; s.BlockQuic = false; });
+
+        using var core = new CoreManager(store);
+        using var api = new ClashApiClient();
+
+        // 1. Offline CompiledRuleIndex: IP-CIDR,...,src must NOT match destination IP; falls through to MATCH as estimated
+        var offlineBuilt = new BuiltCoreConfig
+        {
+            Rules = ["IP-CIDR,192.168.50.0/24,REJECT,src", $"MATCH,{AppConstants.ProxyGroup}"]
+        };
+        var offlineToolbox = new ToolboxService(store, core, api, () => Task.FromResult((profile, offlineBuilt)));
+        var resOffline = await offlineToolbox.InspectRouteAsync("192.168.50.10");
+        Assert.Equal("generated", resOffline.Source);
+        Assert.Equal("MATCH", resOffline.MatchedType);
+        Assert.Equal(AppConstants.ProxyGroup, resOffline.FinalOutbound);
+        Assert.Equal("estimated", resOffline.Confidence);
+
+        // 2. Offline IP-CIDR6 with no-resolve,src must also NOT match destination IPv6
+        var offlineV6Built = new BuiltCoreConfig
+        {
+            Rules = ["IP-CIDR6,2001:db8:50::/48,REJECT,no-resolve,src", $"MATCH,{AppConstants.ProxyGroup}"]
+        };
+        var offlineV6Toolbox = new ToolboxService(store, core, api, () => Task.FromResult((profile, offlineV6Built)));
+        var resOfflineV6 = await offlineV6Toolbox.InspectRouteAsync("2001:db8:50::10");
+        Assert.Equal("MATCH", resOfflineV6.MatchedType);
+        Assert.Equal(AppConstants.ProxyGroup, resOfflineV6.FinalOutbound);
+        Assert.Equal("estimated", resOfflineV6.Confidence);
+
+        // 3. Control: destination IP-CIDR without src still matches REJECT with exact confidence
+        var destBuilt = new BuiltCoreConfig
+        {
+            Rules = ["IP-CIDR,192.168.50.0/24,REJECT,no-resolve", $"MATCH,{AppConstants.ProxyGroup}"]
+        };
+        var destToolbox = new ToolboxService(store, core, api, () => Task.FromResult((profile, destBuilt)));
+        var resDest = await destToolbox.InspectRouteAsync("192.168.50.10");
+        Assert.Equal("IP-CIDR", resDest.MatchedType);
+        Assert.Equal("REJECT", resDest.FinalOutbound);
+        Assert.Equal("exact", resDest.Confidence);
+
+        // 4. Live /rules API mock returning "192.168.50.0/24,src" and IPv6 "2001:db8:50::/48,no-resolve,src"
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var rulesJson = $$"""
+            {"rules":[
+              {"type":"IP-CIDR","payload":"192.168.50.0/24,src","proxy":"REJECT"},
+              {"type":"IPCIDR6","payload":"2001:db8:50::/48,no-resolve,src","proxy":"REJECT"},
+              {"type":"Match","payload":"","proxy":"{{AppConstants.ProxyGroup}}"}
+            ]}
+            """;
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var buf = new byte[4096];
+                            var total = 0;
+                            while (total < buf.Length)
+                            {
+                                var n = await stream.ReadAsync(buf.AsMemory(total), serverCts.Token);
+                                if (n <= 0) break;
+                                total += n;
+                                if (buf.AsSpan(0, total).IndexOf("\r\n\r\n"u8) >= 0) break;
+                            }
+                            if (total <= 0) return;
+
+                            var reqLine = Encoding.ASCII.GetString(buf, 0, total).Split("\r\n")[0];
+                            var path = reqLine.Split(' ')[1];
+                            var body = path.StartsWith("/configs", StringComparison.Ordinal) ? """{"mode":"rule"}"""
+                                : path.StartsWith("/rules", StringComparison.Ordinal) ? rulesJson
+                                : """{"proxies":{}}""";
+                            var bodyBytes = Encoding.UTF8.GetBytes(body);
+                            var hdr = Encoding.ASCII.GetBytes(
+                                $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
+                            await stream.WriteAsync(hdr, serverCts.Token);
+                            await stream.WriteAsync(bodyBytes, serverCts.Token);
+                            await stream.FlushAsync(serverCts.Token);
+                            try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                            using var dcts = new CancellationTokenSource(150);
+                            try { while (await stream.ReadAsync(buf, dcts.Token) > 0) { } } catch { }
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        try
+        {
+            api.Configure(port, "");
+            var liveToolbox = new ToolboxService(store, core, api, () => throw new NotSupportedException())
+            {
+                IsCoreRunningOverride = () => true
+            };
+
+            var resLiveV4 = await liveToolbox.InspectRouteAsync("192.168.50.10");
+            Assert.Equal("live", resLiveV4.Source);
+            Assert.Equal("MATCH", resLiveV4.MatchedType);
+            Assert.Equal(AppConstants.ProxyGroup, resLiveV4.FinalOutbound);
+            Assert.Equal("estimated", resLiveV4.Confidence);
+
+            var resLiveV6 = await liveToolbox.InspectRouteAsync("2001:db8:50::10");
+            Assert.Equal("live", resLiveV6.Source);
+            Assert.Equal("MATCH", resLiveV6.MatchedType);
+            Assert.Equal(AppConstants.ProxyGroup, resLiveV6.FinalOutbound);
+            Assert.Equal("estimated", resLiveV6.Confidence);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ToolboxService_InspectRoute_MarksUnresolvedContextAndPortlessRulesAsEstimated()
+    {
+        var store = new AppStore(Path.Combine(_tempDir, "route-conf-store"));
+        var profile = new HydratedSubscription
+        {
+            Id = "sub-conf",
+            Name = "Conf Test",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "trojan", Server = "hk.example.com", Port = 443, Password = "pw" }]
+        };
+        store.SaveSubscription(profile, makeActiveIfNone: true);
+        store.UpdateSettings(s => { s.UseBuiltinRules = false; s.BlockQuic = false; });
+
+        using var core = new CoreManager(store);
+        using var api = new ClashApiClient();
+
+        ToolboxService MakeToolbox(params string[] rules)
+        {
+            var built = new BuiltCoreConfig { Rules = [.. rules] };
+            return new ToolboxService(store, core, api, () => Task.FromResult((profile, built)));
+        }
+
+        // 1. Omitted port before DST-PORT, or context-dependent rules before MATCH -> Confidence == "estimated"
+        foreach (var rule in new[]
+        {
+            "DST-PORT,443,REJECT",
+            "PROCESS-NAME,chrome.exe,DIRECT",
+            "NETWORK,UDP,REJECT",
+            "SRC-PORT,12345,DIRECT",
+            "IN-TYPE,HTTP,DIRECT",
+            "IP-ASN,13335,DIRECT",
+            "UID,1000,DIRECT"
+        })
+        {
+            var tb = MakeToolbox(rule, $"MATCH,{AppConstants.ProxyGroup}");
+            var resIp = await tb.InspectRouteAsync("1.1.1.1");
+            Assert.Null(resIp.DnsError);
+            Assert.Equal("MATCH", resIp.MatchedType);
+            Assert.Equal(AppConstants.ProxyGroup, resIp.FinalOutbound);
+            Assert.Equal("estimated", resIp.Confidence);
+        }
+
+        foreach (var rule in new[]
+        {
+            "DST-PORT,443,REJECT",
+            "PROCESS-NAME,chrome.exe,DIRECT",
+            "NETWORK,UDP,REJECT"
+        })
+        {
+            var tb = MakeToolbox(rule, $"MATCH,{AppConstants.ProxyGroup}");
+            var resDom = await tb.InspectRouteAsync("example.com");
+            Assert.Equal("MATCH", resDom.MatchedType);
+            Assert.Equal(AppConstants.ProxyGroup, resDom.FinalOutbound);
+            Assert.Equal("estimated", resDom.Confidence);
+        }
+
+        // 2. Explicit port (:80) with only DST-PORT,443,REJECT + MATCH (BlockQuic = false) -> "exact"
+        var builtFromProfile = CoreConfigBuilder.Build(
+            new HydratedSubscription
+            {
+                Id = "sub-conf-built",
+                Name = "Conf Built",
+                Format = "clash",
+                Nodes = profile.Nodes,
+                ClashRules = ["DST-PORT,443,REJECT", $"MATCH,{AppConstants.ProxyGroup}"]
+            },
+            new CoreConfigBuildOptions { Settings = store.GetSettings(), HasGeoData = true });
+        var builtTb = new ToolboxService(store, core, api, () => Task.FromResult((profile, builtFromProfile)));
+
+        var resIp80 = await builtTb.InspectRouteAsync("1.1.1.1:80");
+        Assert.Null(resIp80.DnsError);
+        Assert.Equal("MATCH", resIp80.MatchedType);
+        Assert.Equal(AppConstants.ProxyGroup, resIp80.FinalOutbound);
+        Assert.Equal("exact", resIp80.Confidence);
+
+        var resIp443 = await builtTb.InspectRouteAsync("1.1.1.1:443");
+        Assert.Null(resIp443.DnsError);
+        Assert.Equal("DST-PORT", resIp443.MatchedType);
+        Assert.Equal("REJECT", resIp443.FinalOutbound);
+        Assert.Equal("exact", resIp443.Confidence);
+
+        var resExample80 = await builtTb.InspectRouteAsync("example.com:80");
+        Assert.Equal("MATCH", resExample80.MatchedType);
+        Assert.Equal(AppConstants.ProxyGroup, resExample80.FinalOutbound);
+        Assert.Equal(resExample80.DnsError == null ? "exact" : "estimated", resExample80.Confidence);
+
+        var minimalTb = MakeToolbox("DST-PORT,443,REJECT", $"MATCH,{AppConstants.ProxyGroup}");
+        var resLocal80 = await minimalTb.InspectRouteAsync("localhost:80");
+        Assert.Null(resLocal80.DnsError);
+        Assert.Equal("MATCH", resLocal80.MatchedType);
+        Assert.Equal(AppConstants.ProxyGroup, resLocal80.FinalOutbound);
+        Assert.Equal("exact", resLocal80.Confidence);
+    }
 }

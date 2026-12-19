@@ -1204,16 +1204,11 @@ public static partial class AppDialogs {
             if (selectedSummary == null) return;
             var token = selectedSummary.Token; var restoredOk = false;
             try {
-                var wasRunning = ctrl.Core.IsRunning;
-                if (wasRunning) await ctrl.StopCoreAsync(rememberStopped: false);
-                await Task.Run(() => ctrl.Backups.RestoreSelectedBackup(token));
+                var startErr = await ctrl.RestoreSelectedBackupAsync(token);
                 (restoredOk, selectedSummary, dlg.PrimaryButtonText) = (true, null, "");
-                var r = ctrl.Store.GetSettings(); ctrl.Smart.SetMode(r.SmartMode);
+                var r = ctrl.Store.GetSettings();
                 if (!ctrl.IsCustomDataDirectory) await AutoLaunchService.ApplyAsync(r.AutoLaunch, r.SilentStart, false, false);
                 if (App.CurrentApp.MainShell is { } sh) { sh.ApplyConfiguredTheme(); sh.ApplyLanguageImmediately(r.Language); }
-                string? startErr = null;
-                if (wasRunning) { try { await ctrl.StartCoreAsync(); } catch (Exception sx) { startErr = sx.Message; } }
-                ctrl.RaiseStateChanged();
                 ctrl.RaiseToast(startErr == null
                     ? (r.Language == "en" ? "Backup restored successfully." : "备份已成功恢复。")
                     : (r.Language == "en" ? $"Backup restored, but core restart failed: {startErr}"

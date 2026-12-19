@@ -12,26 +12,20 @@ namespace Dart.App.Views;
 [Bindable]
 public sealed partial class ToolsView : ShellPageBase {
     private readonly StackPanel _groupsRoot = new() { Spacing = 16 };
-    private bool _exportingBundle;
-    private int _cols = 3, _builtCols = -1, _builtTheme = -1;
-    private string _builtLang = "";
-
+    private bool _exportingBundle; private int _cols = 3, _builtCols = -1, _builtTheme = -1; private string _builtLang = "";
     public override string TabKey => "tools";
     protected override void BuildView() => Content = _groupsRoot;
     protected override void OnViewReady() => Refresh();
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) { Refresh(); return Task.CompletedTask; }
     private Func<Task> D(Func<XamlRoot?, DartController, Task> fn) => () => fn(XamlRoot, Ctrl);
     private Func<Task> W(Func<XamlRoot?, Window, DartController, Task> fn) => () => fn(XamlRoot, Shell, Ctrl);
-
     protected override void OnResponsiveWidthChanged(double width, bool force) {
-        var next = width < 560 ? 1 : width < 700 ? 2 : 3;
-        if (!force && next == _cols) return;
+        var next = width < 560 ? 1 : width < 700 ? 2 : 3; if (!force && next == _cols) return;
         _cols = next; if (force) _builtCols = -1; if (_builtLang.Length > 0) Refresh();
     }
 
     private void Refresh() {
-        if (!Initialized || (_builtLang == Lang && _builtTheme == ThemeKey && _builtCols == _cols && _groupsRoot.Children.Count > 0))
-            return;
+        if (!Initialized || (_builtLang == Lang && _builtTheme == ThemeKey && _builtCols == _cols && _groupsRoot.Children.Count > 0)) return;
         (_builtLang, _builtTheme, _builtCols) = (Lang, ThemeKey, _cols); _groupsRoot.Children.Clear();
         void Add(string key, Color accent, (string, string, string, string, Func<Task>)[] cards) =>
             _groupsRoot.Children.Add(VStack(8, MakeSectionHeader(T(key)), BuildActionCardGrid(Ctrl, _cols, accent, Lang, cards)));

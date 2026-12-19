@@ -30,16 +30,11 @@ public sealed partial class LogsView : ShellPageBase {
         [("all", null), ("debug", null), ("info", null), ("warning", null), ("error", null)];
     private static readonly string[] LevelI18nKeys = ["logs.all", "logs.debug", "logs.info", "logs.warn", "logs.error"];
 
-    private SelectorBar _lvlSelectorBar = null!;
-    private ComboBox _coreLogLevelCombo = null!;
-    private Action<bool, string?> _syncCoreLogLevel = null!;
-    private AutoSuggestBox _logSearch = null!;
-    private ToggleButton _autoScrollBtn = null!;
-    private TextBlock _wrapLbl = null!, _copyLbl = null!;
-    private TextBlock[] _actionLabels = [];
-    private Control[] _actionBtns = [];
-    private Grid _toolbar = null!;
-    private StackPanel _actionsBar = null!;
+    private SelectorBar _lvlSelectorBar = null!; private ComboBox _coreLogLevelCombo = null!;
+    private Action<bool, string?> _syncCoreLogLevel = null!; private AutoSuggestBox _logSearch = null!;
+    private ToggleButton _autoScrollBtn = null!; private TextBlock _wrapLbl = null!, _copyLbl = null!;
+    private TextBlock[] _actionLabels = []; private Control[] _actionBtns = [];
+    private Grid _toolbar = null!; private StackPanel _actionsBar = null!;
     private readonly ScrollViewer _logScroll = new() { MinHeight = 180, Height = 480, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
         HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
     private readonly StackPanel _logContentPanel = new() { Spacing = 4, HorizontalAlignment = HAlign.Stretch },
@@ -48,15 +43,12 @@ public sealed partial class LogsView : ShellPageBase {
         CornerRadius = new(6), HorizontalAlignment = HAlign.Left, Visibility = Collapsed };
     private readonly TextBlock _earlierBtnLbl = Txt(size: 11.5, subtle: true),
         _emptyHint = new() { FontSize = 12.5, Foreground = SubtleTextBrush(), Margin = new(16), Visibility = Collapsed };
-    private readonly List<LogRowElement> _activeRows = [];
-    private readonly Stack<LogRowElement> _rowPool = new();
-    private readonly List<long> _seqScratch = new(InitialWindowSize);
-    private readonly List<LogEntry> _filteredScratch = new(256);
+    private readonly List<LogRowElement> _activeRows = []; private readonly Stack<LogRowElement> _rowPool = new();
+    private readonly List<long> _seqScratch = new(InitialWindowSize); private readonly List<LogEntry> _filteredScratch = new(256);
     private IReadOnlyList<LogEntry> _filteredEntries = [];
     private string _levelFilter = "all", _lastFilterKey = "", _lastFilterStyleKey = "", _lastRenderKey = "",
         _lastAutoScrolledKey = "", _lastIncFilterKey = "";
-    private string? _appliedLabelsLang;
-    private long _lastFilteredRawSeq = -1, _lastFilteredFirstSeq = -1;
+    private string? _appliedLabelsLang; private long _lastFilteredRawSeq = -1, _lastFilteredFirstSeq = -1;
     private int _navGeneration, _visibleLimit = InitialWindowSize, _hiddenEarlierCount;
     private bool _isCompactWidth, _isStackedToolbar, _wrapLines = true, _pendingAutoScroll, _hasCompletedInitialScroll, _isExpandingEarlier;
 
@@ -94,9 +86,8 @@ public sealed partial class LogsView : ShellPageBase {
         var row = _activeRows[idx]; _activeRows.RemoveAt(idx); _logStack.Children.RemoveAt(idx);
         row.ResetForPool(); if (_rowPool.Count < MaxActivePoolSize) _rowPool.Push(row);
     }
-    private void UpdateLogScrollHeight(double h) {
-        var nextH = Max(180, h - (_isStackedToolbar ? 116.0 : 78.0)); if (Abs(_logScroll.Height - nextH) > 0.5) _logScroll.Height = nextH;
-    }
+    private void UpdateLogScrollHeight(double h)
+        { var nextH = Max(180, h - (_isStackedToolbar ? 116.0 : 78.0)); if (Abs(_logScroll.Height - nextH) > 0.5) _logScroll.Height = nextH; }
 
     protected override void BuildView() {
         (_lvlSelectorBar, _, var syncLvlBar) = CreateSelectorBar(LevelSpecs, _levelFilter,
@@ -275,21 +266,18 @@ public sealed partial class LogsView : ShellPageBase {
         _activeRows.Count > 0 ? _activeRows[^1].BoundSequence : 0L);
     internal void TriggerExpandEarlierForTest() => ExpandEarlierLogs();
     internal void SetLevelFilterForTest(string level) { _levelFilter = level; Refresh(); }
-    private LogRowElement Rent(LogEntry e, int tk) {
-        var r = _rowPool.Count > 0 ? _rowPool.Pop() : new LogRowElement(); r.BindIfChanged(e, _wrapLines, tk); return r;
-    }
-    private void AppendRows(IReadOnlyList<LogEntry> es, int ws, int from, int vis, int tk) {
-        for (var i = from; i < vis; i++) { var r = Rent(es[ws + i], tk); _activeRows.Add(r); _logStack.Children.Add(r); }
-    }
+    private LogRowElement Rent(LogEntry e, int tk)
+        { var r = _rowPool.Count > 0 ? _rowPool.Pop() : new LogRowElement(); r.BindIfChanged(e, _wrapLines, tk); return r; }
+    private void AppendRows(IReadOnlyList<LogEntry> es, int ws, int from, int vis, int tk)
+        { for (var i = from; i < vis; i++) { var r = Rent(es[ws + i], tk); _activeRows.Add(r); _logStack.Children.Add(r); } }
     private void SyncVisibleRows(IReadOnlyList<LogEntry> es, int ws, int vis, bool sameFilterAndStyle, int tk) {
         _seqScratch.Clear(); for (var i = 0; i < _activeRows.Count; i++) _seqScratch.Add(_activeRows[i].BoundSequence);
         var plan = LogWindowPlanner.PlanSync(_seqScratch, es, ws, vis, sameFilterAndStyle);
         switch (plan.Kind) {
             case LogWindowSyncKind.Clear: ReleaseAllLogRows(); return;
             case LogWindowSyncKind.PrependHead:
-                for (var i = 0; i < plan.PrependCount; i++) {
-                    var r = Rent(es[ws + i], tk); _activeRows.Insert(i, r); _logStack.Children.Insert(i, r);
-                }
+                for (var i = 0; i < plan.PrependCount; i++)
+                    { var r = Rent(es[ws + i], tk); _activeRows.Insert(i, r); _logStack.Children.Insert(i, r); }
                 return;
             case LogWindowSyncKind.SlideRingBuffer:
                 for (var k = 0; k < plan.RemoveFromHeadCount; k++) RemoveActiveRowAt(0); goto case LogWindowSyncKind.AppendTail;
@@ -301,16 +289,12 @@ public sealed partial class LogsView : ShellPageBase {
     }
 
     private sealed partial class LogRowElement : Grid {
-        private static int _cachedSecOfDay = -1;
-        private static string _cachedTimeStr = "";
+        private static int _cachedSecOfDay = -1; private static string _cachedTimeStr = "";
         private readonly TextBlock _timeText = Align(Txt(size: 11.5, subtle: true, mono: true), v: VAlign.Top),
             _msgText = Align(Txt(size: 12, mono: true, wrap: true), v: VAlign.Top);
         private readonly BadgeSlot _lvlBadge = new(centerLabel: true) {
             MinWidth = 44, VerticalAlignment = VAlign.Top, HorizontalAlignment = HAlign.Left, Margin = new(0, 1, 0, 0) };
-        private bool _appliedWrap = true;
-        private long _boundSeq = -1;
-        private string? _boundLevel;
-        private int _boundThemeKey = -1;
+        private bool _appliedWrap = true; private long _boundSeq = -1; private string? _boundLevel; private int _boundThemeKey = -1;
         public long BoundSequence => _boundSeq;
 
         public static string FormatTime(DateTimeOffset ts) {

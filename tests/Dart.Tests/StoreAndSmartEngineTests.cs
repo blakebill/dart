@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
 using Dart.Core.Smart;
@@ -145,6 +146,13 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.True(UpdateService.CompareVersionTags("1.19.29-dart.18", "1.19.29") > 0);
         Assert.True(UpdateService.CompareVersionTags("1.19.29", "1.19.29-alpha.1") > 0);
         Assert.True(UpdateService.CompareVersionTags("1.19.29-dart.18", "1.19.29-dart.4") > 0);
+
+        Assert.Equal("amd64", UpdateService.GetFletchArch(Architecture.X64));
+        Assert.Equal("arm64", UpdateService.GetFletchArch(Architecture.Arm64));
+        Assert.Equal(("Dart-win-Setup.exe", "Dart.Setup.3.1.0.exe"),
+            UpdateService.GetAppInstallerAssetNames(Architecture.X64, "3.1.0"));
+        Assert.Equal(("Dart-win-arm64-Setup.exe", (string?)null),
+            UpdateService.GetAppInstallerAssetNames(Architecture.Arm64, "3.1.0"));
 
         // Verify jsDelivr v1/packages/gh object-array format AND legacy string-array format
         var v1ObjVersions = UpdateService.ExtractJsDelivrVersions("""

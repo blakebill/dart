@@ -56,11 +56,9 @@ public sealed partial class SystemTrayIcon : IDisposable {
         try {
             nint proc; unsafe { proc = (nint)(delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nint>)&NativeWndProc; }
             var wc = new W32.WNDCLASSEXW {
-                cbSize = (uint)Unsafe.SizeOf<W32.WNDCLASSEXW>(), lpfnWndProc = proc, hInstance = hInst, lpszClassName = classPtr
-            };
+                cbSize = (uint)Unsafe.SizeOf<W32.WNDCLASSEXW>(), lpfnWndProc = proc, hInstance = hInst, lpszClassName = classPtr };
             W32.RegisterClassExW(ref wc);
         } finally { Marshal.FreeHGlobal(classPtr); }
-
         _creatingInstance = this;
         try {
             if ((_hwnd = W32.CreateWindowExW(0, className, "DartTrayHost", 0, 0, 0, 0, 0, 0, 0, hInst, 0)) != 0)
@@ -69,29 +67,22 @@ public sealed partial class SystemTrayIcon : IDisposable {
         if (_hwnd != 0) TryIgnore(() =>
             _suspendResumeHandle = W32.RegisterSuspendResumeNotification(_hwnd, W32.DEVICE_NOTIFY_WINDOW_HANDLE));
         ReloadIconsForCurrentDpi(force: true); _lastVisualMode = CurrentVisualMode();
-        var nid = CreateNotifyData(AppConstants.AppName, ActiveIconHandle());
-        _added = W32.Shell_NotifyIconW(W32.NIM_ADD, ref nid);
+        var nid = CreateNotifyData(AppConstants.AppName, ActiveIconHandle()); _added = W32.Shell_NotifyIconW(W32.NIM_ADD, ref nid);
     }
-
     public void ApplyTheme(bool isDark) => TryIgnore(() => { W32.SetPreferredAppMode(isDark ? 2 : 3); W32.FlushMenuThemes(); });
     private static int GetSmIcon(int m, uint dpi) {
-        try { return Clamp(W32.GetSystemMetricsForDpi(m, dpi), 16, 64); }
-        catch { return Clamp(W32.GetSystemMetrics(m), 16, 64); }
+        try { return Clamp(W32.GetSystemMetricsForDpi(m, dpi), 16, 64); } catch { return Clamp(W32.GetSystemMetrics(m), 16, 64); }
     }
-    private void DestroyIcons() {
-        for (var i = 0; i < _icons.Length; i++) if (_icons[i] != 0) { W32.DestroyIcon(_icons[i]); _icons[i] = 0; }
-    }
-
+    private void DestroyIcons()
+        { for (var i = 0; i < _icons.Length; i++) if (_icons[i] != 0) { W32.DestroyIcon(_icons[i]); _icons[i] = 0; } }
     private void ReloadIconsForCurrentDpi(bool force = false) {
         uint dpi = 96; TryIgnore(() => dpi = Max(96u, W32.GetDpiForSystem()));
         int cx = GetSmIcon(W32.SM_CXSMICON, dpi), cy = GetSmIcon(W32.SM_CYSMICON, dpi);
         if (!force && cx == _loadedIconSize && cy == _loadedIconHeight) return;
         (_loadedIconSize, _loadedIconHeight, _iconLoadMask) = (cx, cy, 0); DestroyIcons();
     }
-
     private nint EnsureIcon(int slot) {
-        var bit = 1 << slot; if ((_iconLoadMask & bit) != 0) return _icons[slot];
-        _iconLoadMask |= bit;
+        var bit = 1 << slot; if ((_iconLoadMask & bit) != 0) return _icons[slot]; _iconLoadMask |= bit;
         int cx = _loadedIconSize > 0 ? _loadedIconSize : 16, cy = _loadedIconHeight > 0 ? _loadedIconHeight : cx;
         var path = Path.Combine(AppContext.BaseDirectory, "Assets", SlotFiles[slot]);
         try {
@@ -102,26 +93,20 @@ public sealed partial class SystemTrayIcon : IDisposable {
         } catch { _icons[slot] = 0; }
         return _icons[slot];
     }
-
     private int CurrentVisualMode() => !_controller.Core.IsRunning ? 0 : (_controller.Store.CurrentEnableTun ? 2 : 1);
     private static string FormatRateTip(long up, long down) =>
         $"{AppConstants.AppName}\n↑ {I18n.FormatRate(up)}   ↓ {I18n.FormatRate(down)}";
     private static bool IsSigRateChange(long c, long p) => (p == 0) != (c == 0) || Abs(c - p) >= Max(1024, Max(p, c) * 0.15);
-
-    private nint ActiveIconHandle() {
-        var mode = CurrentVisualMode();
-        if (mode == 2 && EnsureIcon(3) is not 0 and var tun) return tun;
-        if (mode >= 1 && EnsureIcon(2) is not 0 and var run) return run;
-        return mode == 0 && EnsureIcon(1) is not 0 and var stop ? stop : EnsureIcon(0);
-    }
-
+    private nint ActiveIconHandle() => CurrentVisualMode() switch {
+        2 when EnsureIcon(3) is not 0 and var tun => tun,
+        >= 1 when EnsureIcon(2) is not 0 and var run => run,
+        0 when EnsureIcon(1) is not 0 and var stop => stop, _ => EnsureIcon(0)
+    };
     private void ApplyTip(string tip, bool force = false) {
-        if (_hwnd == 0 || (!_added && !force)) return;
-        if (!force && string.Equals(_currentTip, tip, StringComparison.Ordinal)) return;
+        if (_hwnd == 0 || (!_added && !force) || (!force && string.Equals(_currentTip, tip, StringComparison.Ordinal))) return;
         _currentTip = tip; var nid = CreateNotifyData(tip, ActiveIconHandle());
         _added = (_added && W32.Shell_NotifyIconW(W32.NIM_MODIFY, ref nid)) || W32.Shell_NotifyIconW(W32.NIM_ADD, ref nid);
     }
-
     public void RefreshStatus() {
         if (!_added) return;
         var mode = CurrentVisualMode(); var changed = _lastVisualMode != mode; _lastVisualMode = mode;
@@ -139,7 +124,6 @@ public sealed partial class SystemTrayIcon : IDisposable {
             }
         } else if (_added && _controller.Core.IsRunning) _dispatcher.TryEnqueue(RefreshLiveTooltipDirect);
     }
-
     private void OnTrafficSample(TrafficSample sample) {
         Volatile.Write(ref _latestUp, sample.Up); Volatile.Write(ref _latestDown, sample.Down);
         if (!_added || !_controller.Core.IsRunning) return;
@@ -152,23 +136,17 @@ public sealed partial class SystemTrayIcon : IDisposable {
         _lastTipTick = now; var tip = FormatRateTip(sample.Up, sample.Down);
         _dispatcher.TryEnqueue(() => { if (_controller.Core.IsRunning && _isDeepSleeping == deep) ApplyTip(tip); });
     }
-
     private void RefreshLiveTooltipDirect() {
         if (_hwnd == 0 || !_added || !_controller.Core.IsRunning) return;
         long up = Volatile.Read(ref _latestUp), down = Volatile.Read(ref _latestDown);
         (_prevUp, _prevDown, _lastTipTick) = (up, down, Environment.TickCount64); ApplyTip(FormatRateTip(up, down));
     }
-
     private unsafe W32.NOTIFYICONDATAW CreateNotifyData(string tooltip, nint hIcon) {
-        var nid = new W32.NOTIFYICONDATAW {
-            cbSize = (uint)Unsafe.SizeOf<W32.NOTIFYICONDATAW>(), hWnd = _hwnd, uID = TrayUid, uCallbackMessage = W32.WM_TRAYICON,
-            hIcon = hIcon, uFlags = W32.NIF_MESSAGE | W32.NIF_TIP | (hIcon != 0 ? W32.NIF_ICON : 0)
-        };
-        var max = Min(tooltip.Length, 127);
-        for (var i = 0; i < max; i++) nid.szTip[i] = tooltip[i];
+        var nid = new W32.NOTIFYICONDATAW { cbSize = (uint)Unsafe.SizeOf<W32.NOTIFYICONDATAW>(), hWnd = _hwnd, uID = TrayUid,
+            uCallbackMessage = W32.WM_TRAYICON, hIcon = hIcon, uFlags = W32.NIF_MESSAGE | W32.NIF_TIP | (hIcon != 0 ? W32.NIF_ICON : 0) };
+        var max = Min(tooltip.Length, 127); for (var i = 0; i < max; i++) nid.szTip[i] = tooltip[i];
         nid.szTip[max] = 0; return nid;
     }
-
     private void PulseDeepSleepHoverTooltip(bool throttle) {
         if (!_isDeepSleeping || !_added || !_controller.Core.IsRunning) return;
         var now = Environment.TickCount64;
@@ -266,12 +244,10 @@ public sealed partial class SystemTrayIcon : IDisposable {
             W32.Shell_NotifyIconW(W32.NIM_DELETE, ref nid); _added = false;
         }
         DestroyIcons();
-        if (_suspendResumeHandle != 0) {
-            TryIgnore(() => W32.UnregisterSuspendResumeNotification(_suspendResumeHandle)); _suspendResumeHandle = 0;
-        }
+        if (_suspendResumeHandle != 0)
+            { TryIgnore(() => W32.UnregisterSuspendResumeNotification(_suspendResumeHandle)); _suspendResumeHandle = 0; }
         if (_hwnd != 0) { ActiveInstances.TryRemove(_hwnd, out _); W32.DestroyWindow(_hwnd); _hwnd = 0; }
-        if (!string.IsNullOrEmpty(_windowClassName)) {
-            TryIgnore(() => W32.UnregisterClassW(_windowClassName, W32.GetModuleHandleW(null))); _windowClassName = null;
-        }
+        if (!string.IsNullOrEmpty(_windowClassName))
+            { TryIgnore(() => W32.UnregisterClassW(_windowClassName, W32.GetModuleHandleW(null))); _windowClassName = null; }
     }
 }

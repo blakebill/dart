@@ -29,9 +29,8 @@ namespace Dart.Core.Serialization;
 [JsonSerializable(typeof(Dictionary<string, string>)), JsonSerializable(typeof(Dictionary<string, Dictionary<string, long>>))]
 public partial class DartJsonContext : JsonSerializerContext {
     private static DartJsonContext? _compact;
-    public static DartJsonContext Compact => _compact ??= new(new JsonSerializerOptions(Default.Options) {
-        WriteIndented = false, TypeInfoResolver = null
-    });
+    public static DartJsonContext Compact =>
+        _compact ??= new(new JsonSerializerOptions(Default.Options) { WriteIndented = false, TypeInfoResolver = null });
 }
 
 internal static class FlexibleReadCore {
@@ -40,43 +39,35 @@ internal static class FlexibleReadCore {
         while (a <= b && s[a] <= 0x20) a++; while (b >= a && s[b] <= 0x20) b--;
         return a <= b ? s[a..(b + 1)] : [];
     }
-    public static long ClampDoubleToInt64(double d) => Math.Round(d) switch {
-        >= 9223372036854775808.0 => long.MaxValue, <= -9223372036854775808.0 => long.MinValue, var r => (long)r
-    };
+    public static long ClampDoubleToInt64(double d) => Math.Round(d) switch
+        { >= 9223372036854775808.0 => long.MaxValue, <= -9223372036854775808.0 => long.MinValue, var r => (long)r };
     public static int? ReadInt32(ref Utf8JsonReader r) =>
         ReadInt64Core(ref r, true) is { } v ? (int)Math.Clamp(v, int.MinValue, int.MaxValue) : null;
     public static long? ReadInt64(ref Utf8JsonReader r) => ReadInt64Core(ref r, false);
-
     private static long? ReadInt64Core(ref Utf8JsonReader r, bool allowDuration) => r.TokenType switch {
         JsonTokenType.Null => null, JsonTokenType.True => 1L, JsonTokenType.False => 0L,
         JsonTokenType.Number => r.TryGetInt64(out var l) ? l
             : r.TryGetDouble(out var d) && double.IsFinite(d) ? ClampDoubleToInt64(d) : null,
         JsonTokenType.String => ReadInt64String(ref r, allowDuration), _ => SkipVal<long>(ref r)
     };
-
     private static long? ReadInt64String(ref Utf8JsonReader r, bool allowDuration) {
-        if (!r.HasValueSequence) {
-            var u = TrimAscii(r.ValueSpan);
+        if (!r.HasValueSequence && TrimAscii(r.ValueSpan) is var u) {
             if (u.IsEmpty) return null;
             if (Utf8Parser.TryParse(u, out long fl, out var c) && c == u.Length) return fl;
         }
-        var s = r.GetString()?.Trim();
-        if (string.IsNullOrEmpty(s)) return null;
+        if (r.GetString()?.Trim() is not { Length: > 0 } s) return null;
         if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sl)) return sl;
         if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var sd) && double.IsFinite(sd))
             return ClampDoubleToInt64(sd);
         return allowDuration ? PolicyGroupNormalizer.ParseDurationSeconds(s) : null;
     }
-
     public static bool? ReadBool(ref Utf8JsonReader r) => r.TokenType switch {
         JsonTokenType.Null => null, JsonTokenType.True => true, JsonTokenType.False => false,
         JsonTokenType.Number => r.TryGetInt64(out var l) ? l != 0 : r.TryGetDouble(out var d) ? d != 0 && !double.IsNaN(d) : null,
         JsonTokenType.String => ReadBoolString(ref r), _ => SkipVal<bool>(ref r)
     };
-
     private static bool? ReadBoolString(ref Utf8JsonReader r) {
-        if (!r.HasValueSequence) {
-            var u = TrimAscii(r.ValueSpan);
+        if (!r.HasValueSequence && TrimAscii(r.ValueSpan) is var u) {
             if (u.IsEmpty) return null;
             if (u.SequenceEqual("1"u8) || u.SequenceEqual("0"u8)) return u[0] == (byte)'1';
             if (Utf8Parser.TryParse(u, out bool fb, out var c) && c == u.Length) return fb;
@@ -135,7 +126,6 @@ public sealed class StringListLenientConverter : JsonConverter<List<string>> {
         }
         return list;
     }
-    public override void Write(Utf8JsonWriter w, List<string> v, JsonSerializerOptions o) {
-        w.WriteStartArray(); foreach (var item in v) w.WriteStringValue(item); w.WriteEndArray();
-    }
+    public override void Write(Utf8JsonWriter w, List<string> v, JsonSerializerOptions o)
+        { w.WriteStartArray(); foreach (var item in v) w.WriteStringValue(item); w.WriteEndArray(); }
 }

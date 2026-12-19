@@ -31,11 +31,9 @@ public static class ProxyProviderValidator {
                 ReservedDos.Contains(seg.IndexOf('.') is >= 0 and var dot ? seg[..dot] : seg)) return null;
             clean.Add(seg);
         }
-        if (clean.Count == 0) return null;
-        var leaf = clean[^1];
-        return leaf.Equals("config.yaml", Ci) || leaf.Equals("wintun.dll", Ci) ||
-            leaf.Equals(AppConstants.FletchGeoDataFileName, Ci) ||
-            (Path.GetExtension(leaf) is { Length: > 0 } ext && BlockedExts.Contains(ext)) ? null : string.Join('/', clean);
+        return clean.Count > 0 && clean[^1] is var leaf && !leaf.Equals("config.yaml", Ci) && !leaf.Equals("wintun.dll", Ci)
+            && !leaf.Equals(AppConstants.FletchGeoDataFileName, Ci)
+            && !(Path.GetExtension(leaf) is { Length: > 0 } ext && BlockedExts.Contains(ext)) ? string.Join('/', clean) : null;
     }
 
     public static Dictionary<string, Dictionary<string, JsonElement>> NormalizeProxyProviders(
@@ -56,10 +54,9 @@ public static class ProxyProviderValidator {
                 if (def.ContainsKey("path"))
                     if (SafeProviderPath(GetStr(def, "path")) is { } sp) clone["path"] = ToJsonStr(sp); else clone.Remove("path");
             }
-            else if (type == "file" && SafeProviderPath(GetStr(def, "path")) is { } fp)
-            { clone["path"] = ToJsonStr(fp); clone.Remove("url"); }
-            else if (type == "inline" && def.TryGetValue("payload", out var pl) &&
-                     pl.ValueKind == JsonValueKind.Array && pl.GetArrayLength() > 0) { clone.Remove("url"); clone.Remove("path"); }
+            else if (type == "file" && SafeProviderPath(GetStr(def, "path")) is { } fp) { clone["path"] = ToJsonStr(fp); clone.Remove("url"); }
+            else if (type == "inline" && def.TryGetValue("payload", out var pl) && pl.ValueKind == JsonValueKind.Array && pl.GetArrayLength() > 0)
+                { clone.Remove("url"); clone.Remove("path"); }
             else continue;
             result[name] = clone;
         }

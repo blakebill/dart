@@ -14,16 +14,17 @@ public static class PolicyGroupNormalizer {
     private static readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> GenericRoleLookup =
         FrozenSet.ToFrozenSet(["proxy", "proxies", "direct", "global", "reject", "reject-drop"], SC.OrdinalIgnoreCase)
             .GetAlternateLookup<ReadOnlySpan<char>>();
+    private static readonly SearchValues<char> ChineseInfoTrigger = SearchValues.Create("流到过重官网域订客失");
     private static readonly SearchValues<string> ChineseInfoTokens = SearchValues.Create([
         "当前流量", "剩余流量", "已用流量", "流量剩余", "套餐到期", "到期时间", "过期时间", "距离下次重置", "下次重置",
         "最新官网", "最新网址", "最新域名", "备用官网", "备用网址", "备用域名", "更新订阅", "官方群组", "联系客服", "防失联" ], Ord);
     private static readonly string[] EnglishInfoKeywords = ["traffic", "expired", "expire", "remaining"];
 
     public static bool IsInfoPseudoNodeName(string? name) {
-        if (string.IsNullOrWhiteSpace(name)) return false;
-        var span = name.AsSpan();
-        if (!Ascii.IsValid(span) && span.ContainsAny(ChineseInfoTokens)) return true;
-        if (span.IndexOfAny(':', '：') < 0) return false;
+        if (string.IsNullOrEmpty(name)) return false;
+        var span = name.AsSpan(); var isAscii = Ascii.IsValid(span);
+        if (!isAscii && span.ContainsAny(ChineseInfoTrigger) && span.ContainsAny(ChineseInfoTokens)) return true;
+        if ((isAscii ? span.IndexOf(':') : span.IndexOfAny(':', '：')) < 0) return false;
         foreach (var kw in EnglishInfoKeywords)
             for (int off = 0, rel; off <= span.Length - kw.Length && (rel = span[off..].IndexOf(kw, Ci)) >= 0; off += rel + 1) {
                 var idx = off + rel;

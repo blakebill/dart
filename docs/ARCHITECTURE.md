@@ -6,7 +6,7 @@ Dart Network Control is a native Windows 10/11 desktop client powered by **Fletc
 
 ```text
 +-----------------------------------------------------------------------------+
-|  Dart.App (WinUI 3 / Windows App SDK, Unpackaged Self-Contained x64, 23f)   |
+|  Dart.App (WinUI 3 / Windows App SDK, Unpackaged x64 / ARM64, 23f)          |
 |  Program.cs (Helper dispatch, Velopack hooks, single-instance, CLI)         |
 |  App.xaml.cs (Tray residency, 20s deep sleep, PowerManager, GC compaction)  |
 |  MainWindow + 9 code-only [Bindable] Views (ShellPageBase / LivePolling)    |

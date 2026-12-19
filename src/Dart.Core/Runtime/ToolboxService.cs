@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -66,17 +67,18 @@ public sealed partial class ToolboxService(
 
     public async Task<RouteInspectResult> InspectRouteAsync(string rawTarget, CancellationToken ct = default) {
         var (host, port, ipVer) = NormalizeTarget(rawTarget);
-        List<string> addrs = []; List<uint> v4 = []; List<UInt128> v6 = []; string? dnsErr = null;
-        void AddIp(IPAddress ip) {
-            var s = ip.ToString(); if (addrs.Contains(s, ScOrd)) return; addrs.Add(s);
+        List<string> addrs = []; List<uint>? v4 = null; List<UInt128>? v6 = null;
+        uint sV4 = 0; UInt128 sV6 = 0; bool hasV4 = false, hasV6 = false; string? dnsErr = null;
+        void AddIp(IPAddress ip, bool single) {
+            var s = ip.ToString(); if (!single && addrs.Contains(s, ScOrd)) return; addrs.Add(s);
             Span<byte> b = stackalloc byte[16]; if (!ip.TryWriteBytes(b, out var w)) return;
-            if (w == 4) v4.Add(Bp.ReadUInt32BigEndian(b)); else if (w == 16) v6.Add(Bp.ReadUInt128BigEndian(b));
+            if (w == 4) { var val = Bp.ReadUInt32BigEndian(b); if (single) (sV4, hasV4) = (val, true); else (v4 ??= []).Add(val); }
+            else if (w == 16) { var val = Bp.ReadUInt128BigEndian(b); if (single) (sV6, hasV6) = (val, true); else (v6 ??= []).Add(val); }
         }
-        if (ipVer.HasValue && IPAddress.TryParse(host, out var directIp)) AddIp(directIp);
+        if (ipVer.HasValue && IPAddress.TryParse(host, out var directIp)) AddIp(directIp, true);
         else if (!ipVer.HasValue) dnsErr = await CA(RunTimedAsync<string?>(5000, ct, async (t, _) => {
-            foreach (var r in await CA(Dns.GetHostAddressesAsync(host, t))) AddIp(r); return null;
+            foreach (var r in await CA(Dns.GetHostAddressesAsync(host, t))) AddIp(r, false); return null;
         }, static (ex, _) => ex.Message));
-        uint[] tV4 = [.. v4]; UInt128[] tV6 = [.. v6];
         var (live, dnsSkipped) = (core.IsRunning, ipVer.HasValue); AppSettings? settings = null;
         var mode = !live && dnsSkipped ? store.CurrentClashMode : (settings = store.GetSettings()).ClashMode;
         List<ClashRuleItem>? liveRules = null;
@@ -90,17 +92,26 @@ public sealed partial class ToolboxService(
             "block" => new Hit(0, "MODE", "block", "REJECT"), _ => new Hit(int.MaxValue, "MATCH", "", ProxyGroup)
         };
         if (mode is not ("direct" or "global" or "block")) {
-            var hs = host.AsSpan();
-            if (liveRules != null) foreach (var r in CollectionsMarshal.AsSpan(liveRules)) {
-                var ev = EvaluateSingleRule(r.Type, r.Payload, hs, port, tV4, tV6);
-                if (ev == true) { matched = new(0, r.Type.ToUpperInvariant(), r.Payload, r.Proxy); break; }
-                if (ev == null) unresolved++;
-            } else {
-                var (_, built) = await CA(buildCurrentConfig()); var idx = _cachedRuleIndex;
-                if (idx == null || !ReferenceEquals(idx.RulesRef, built.Rules))
-                    _cachedRuleIndex = idx = CompiledRuleIndex.Build(built.Rules);
-                (matched, unresolved) = idx.Evaluate(hs, ipVer.HasValue, port, tV4, tV6);
+            CompiledRuleIndex? idx = null;
+            if (liveRules == null) {
+                var (_, built) = await CA(buildCurrentConfig()); idx = _cachedRuleIndex;
+                if (idx == null || !ReferenceEquals(idx.RulesRef, built.Rules)) _cachedRuleIndex = idx = CompiledRuleIndex.Build(built.Rules);
             }
+            (Hit M, int U) EvalSync() {
+                Span<uint> b4 = stackalloc uint[1]; b4[0] = sV4; Span<UInt128> b6 = stackalloc UInt128[1]; b6[0] = sV6;
+                ReadOnlySpan<uint> tV4 = hasV4 ? b4 : CollectionsMarshal.AsSpan(v4);
+                ReadOnlySpan<UInt128> tV6 = hasV6 ? b6 : CollectionsMarshal.AsSpan(v6);
+                var hs = host.AsSpan();
+                if (liveRules == null) return idx!.Evaluate(hs, ipVer.HasValue, port, tV4, tV6);
+                var unres = 0;
+                foreach (var r in CollectionsMarshal.AsSpan(liveRules)) {
+                    var ev = EvaluateSingleRule(r.Type, r.Payload, hs, port, tV4, tV6);
+                    if (ev == true) return (new(0, r.Type.ToUpperInvariant(), r.Payload, r.Proxy), unres);
+                    if (ev == null) unres++;
+                }
+                return (matched, unres);
+            }
+            (matched, unresolved) = EvalSync();
         }
         List<string> chain = [matched.Target];
         if (core.IsRunning) {
@@ -109,16 +120,13 @@ public sealed partial class ToolboxService(
                 var grp = all != null ? all.GetValueOrDefault(cur) : await CA(api.GetProxyGroupAsync(cur, ct));
                 if (grp == null) break;
                 if (grp.Type.Equals("Relay", StringComparison.OrdinalIgnoreCase) && grp.All is { Count: > 0 }) {
-                    if (grp.All[^1].StartsWith(Ccb.InternalDialPrefix, StringComparison.Ordinal) && chain.Count > 1)
-                        chain.RemoveAt(chain.Count - 1);
+                    if (grp.All[^1].StartsWith(Ccb.InternalDialPrefix, StringComparison.Ordinal) && chain.Count > 1) chain.RemoveAt(chain.Count - 1);
                     foreach (var h in grp.All) {
                         var clean = Ccb.StripInternalDialPrefix(h);
                         if (chain.Count == 0 || chain[^1] != clean) chain.Add(clean);
                         if (h.StartsWith(Ccb.InternalDialPrefix, StringComparison.Ordinal)) continue;
-                        var subCur = h;
-                        for (var subHop = 0; subHop < 3; subHop++) {
-                            var sub = all?.GetValueOrDefault(subCur);
-                            if (string.IsNullOrEmpty(sub?.Now) || sub.Now == subCur) break;
+                        for (var (subCur, subHop) = (h, 0); subHop < 3; subHop++) {
+                            if (all?.GetValueOrDefault(subCur) is not { Now.Length: > 0 } sub || sub.Now == subCur) break;
                             if (chain[^1] != sub.Now) chain.Add(sub.Now); subCur = sub.Now;
                         }
                     }
@@ -138,11 +146,11 @@ public sealed partial class ToolboxService(
     }
 
     private sealed class CompiledRuleIndex(IReadOnlyList<string> rulesRef, Dictionary<string, Hit> exact,
-        Dictionary<string, Hit> sfx, (uint N, uint M, Hit H)[] v4, (UInt128 N, UInt128 M, Hit H)[] v6,
+        Dictionary<string, Hit> sfx, Dictionary<ulong, Hit> v4ByLen, ulong v4Mask, (UInt128 N, UInt128 M, Hit H)[] v6,
         (Hit H, bool DomOnly)[] fb, int firstCidrIdx) {
         public IReadOnlyList<string> RulesRef { get; } = rulesRef;
         public static CompiledRuleIndex Build(IReadOnlyList<string> rules) {
-            Dictionary<string, Hit> ex = new(ScIc), sf = new(ScIc); List<(uint, uint, Hit)> c4 = [];
+            Dictionary<string, Hit> ex = new(ScIc), sf = new(ScIc); Dictionary<ulong, Hit> c4 = []; ulong m4 = 0;
             List<(UInt128, UInt128, Hit)> c6 = []; List<(Hit, bool)> flb = []; var firstCidr = int.MaxValue;
             for (var i = 0; i < rules.Count; i++) {
                 if (!Ccb.TrySplitClashRule(rules[i], out var t, out var p, out var target, out _)) {
@@ -157,11 +165,11 @@ public sealed partial class ToolboxService(
                 else if (t == "DOMAIN-SUFFIX") { if (p.TrimStart('.', '+') is { Length: > 0 } k) sf.TryAdd(k, h); }
                 else if (t is "IP-CIDR" or "IP-CIDR6") {
                     if (firstCidr == int.MaxValue) firstCidr = i;
-                    if (TryParseCidrV4(p, out var n4, out var m4)) c4.Add((n4, m4, h));
+                    if (TryParseCidrV4(p, out var n4, out _, out var pre4)) { m4 |= 1UL << pre4; c4.TryAdd(((ulong)pre4 << 32) | n4, h); }
                     else if (TryParseCidrV6(p, out var n6, out var m6)) c6.Add((n6, m6, h));
                 } else flb.Add((h, t == "DOMAIN-KEYWORD"));
             }
-            return new(rules, ex, sf, [.. c4], [.. c6], [.. flb], firstCidr);
+            return new(rules, ex, sf, c4, m4, [.. c6], [.. flb], firstCidr);
         }
         public (Hit Matched, int Unresolved) Evaluate(
             ReadOnlySpan<char> hostSpan, bool isIp, int? port, ReadOnlySpan<uint> tV4, ReadOnlySpan<UInt128> tV6) {
@@ -177,8 +185,13 @@ public sealed partial class ToolboxService(
                     }
                 }
             }
-            for (var i = 0; !tV4.IsEmpty && i < v4.Length && v4[i].H.Idx < best.Idx; i++)
-                foreach (var ip in tV4) if ((ip & v4[i].M) == v4[i].N) { best = v4[i].H; break; }
+            if (!tV4.IsEmpty && v4Mask != 0)
+                foreach (var ip in tV4)
+                    for (var bits = v4Mask; bits != 0; bits &= bits - 1) {
+                        var pre = BitOperations.TrailingZeroCount(bits);
+                        var net = pre == 0 ? 0u : ip & (uint.MaxValue << (32 - pre));
+                        if (v4ByLen.TryGetValue(((ulong)pre << 32) | net, out var h4) && h4.Idx < best.Idx) best = h4;
+                    }
             for (var i = 0; !tV6.IsEmpty && i < v6.Length && v6[i].H.Idx < best.Idx; i++)
                 foreach (var ip in tV6) if ((ip & v6[i].M) == v6[i].N) { best = v6[i].H; break; }
             var unresolved = 0;
@@ -208,7 +221,7 @@ public sealed partial class ToolboxService(
     }
     private static bool MatchesCidr(ReadOnlySpan<char> p, ReadOnlySpan<uint> v4, ReadOnlySpan<UInt128> v6) {
         if (!p.Contains(':')) {
-            if (!v4.IsEmpty && TryParseCidrV4(p, out var n, out var m)) foreach (var a in v4) if ((a & m) == n) return true;
+            if (!v4.IsEmpty && TryParseCidrV4(p, out var n, out var m, out _)) foreach (var a in v4) if ((a & m) == n) return true;
         } else if (!v6.IsEmpty && TryParseCidrV6(p, out var n6, out var m6))
             foreach (var a in v6) if ((a & m6) == n6) return true;
         return false;
@@ -222,8 +235,8 @@ public sealed partial class ToolboxService(
         return (v6 || ipSpan.Count('.') == 3) && IPAddress.TryParse(ipSpan, out var ip)
             && ip.AddressFamily == fam && ip.TryWriteBytes(buf, out var w) && w == buf.Length;
     }
-    private static bool TryParseCidrV4(ReadOnlySpan<char> p, out uint net, out uint mask) {
-        net = mask = 0; Span<byte> b = stackalloc byte[4]; if (!TryParseCidrBytes(p, false, b, out var pre)) return false;
+    private static bool TryParseCidrV4(ReadOnlySpan<char> p, out uint net, out uint mask, out int pre) {
+        net = mask = 0; Span<byte> b = stackalloc byte[4]; if (!TryParseCidrBytes(p, false, b, out pre)) return false;
         mask = pre == 0 ? 0u : uint.MaxValue << (32 - pre); net = Bp.ReadUInt32BigEndian(b) & mask; return true;
     }
     private static bool TryParseCidrV6(ReadOnlySpan<char> p, out UInt128 net, out UInt128 mask) {
@@ -355,10 +368,8 @@ public sealed partial class ToolboxService(
         } else await CA(tcp.ConnectAsync(host, port, ct));
         Stream tr = tcp.GetStream();
         try {
-            if (useTls) {
-                var ssl = new SslStream(tr, false); tr = ssl;
-                await CA(ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, ct));
-            }
+            if (useTls) { var ssl = new SslStream(tr, false); tr = ssl;
+                await CA(ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, ct)); }
             var framed = new byte[wireQuery.Length + 2]; Bp.WriteUInt16BigEndian(framed, (ushort)wireQuery.Length);
             Buffer.BlockCopy(wireQuery, 0, framed, 2, wireQuery.Length); await CA(tr.WriteAsync(framed, ct));
             var lb = new byte[2]; await CA(tr.ReadExactlyAsync(lb, ct));
@@ -404,10 +415,9 @@ public sealed partial class ToolboxService(
         }
         if (cnames == null) return null;
         var cur = queryHost.Trim().TrimEnd('.').ToLowerInvariant(); var seen = new HashSet<string>(ScIc) { cur };
-        for (var hop = 0; hop < 8; hop++) {
-            if (cnames.FirstOrDefault(c => EqIc(c.Owner, cur) && !seen.Contains(c.Target)).Target is not { Length: > 0 } nx) break;
-            seen.Add(cur = nx);
-        }
+        for (var hop = 0; hop < 8; hop++)
+            if (cnames.FirstOrDefault(c => EqIc(c.Owner, cur) && !seen.Contains(c.Target)).Target is { Length: > 0 } nx) seen.Add(cur = nx);
+            else break;
         return seen.Count > 1 ? cur : null;
     }
     private static bool TryScanDnsName(ReadOnlySpan<byte> msg, ref int offset, StringBuilder? sb) {
@@ -548,9 +558,7 @@ public sealed partial class ToolboxService(
             void Ws(params ReadOnlySpan<(string K, string V)> ps) { foreach (var (k, v) in ps) w.WriteString(k, v); }
             void Wn(params ReadOnlySpan<(string K, long V)> ps) { foreach (var (k, v) in ps) w.WriteNumber(k, v); }
             void Wb(params ReadOnlySpan<(string K, bool V)> ps) { foreach (var (k, v) in ps) w.WriteBoolean(k, v); }
-            void Obj(string? name, Action body) {
-                if (name != null) w.WriteStartObject(name); else w.WriteStartObject(); body(); w.WriteEndObject();
-            }
+            void Obj(string? name, Action body) { if (name != null) w.WriteStartObject(name); else w.WriteStartObject(); body(); w.WriteEndObject(); }
             Obj(null, () => {
                 Ws(("kind", "dart-diagnostic-bundle"), ("generatedAt", DateTimeOffset.UtcNow.ToString("O"))); Wn(("schemaVersion", 1));
                 Obj("application", () => { Ws(("version", AppVersion), ("runtime", RuntimeInformation.FrameworkDescription),
@@ -584,9 +592,8 @@ public sealed partial class ToolboxService(
         Fu.WriteBytesAtomic(destinationPath, ms.ToArray()); return destinationPath;
     }
     public string RedactForExport(string? text) => RedactWithMatcher(text, GetCachedSecretMatcher());
-    internal static void ParseBareDnsHostPort(string spec, out string host, out int port) {
-        if (!TrySplitHostPort(spec, out host, out port)) port = 53;
-    }
+    internal static void ParseBareDnsHostPort(string spec, out string host, out int port)
+        { if (!TrySplitHostPort(spec, out host, out port)) port = 53; }
     private SecretMatcher? GetCachedSecretMatcher() {
         var (sv, cv, sec) = (store.StoreMutationVersion, store.CustomNodesVersion, core.ClashApiSecret ?? "");
         lock (_secretCacheLock)
@@ -595,9 +602,8 @@ public sealed partial class ToolboxService(
     }
     internal List<string> HarvestSecrets() {
         var set = new HashSet<string>(ScOrd);
-        void AddAll(bool prio, params ReadOnlySpan<string?> vs) {
-            foreach (var v in vs) if (HasText(v) && v.Trim() is { Length: >= 4 } t && (prio || set.Count < 4000)) set.Add(t);
-        }
+        void AddAll(bool prio, params ReadOnlySpan<string?> vs)
+            { foreach (var v in vs) if (HasText(v) && v.Trim() is { Length: >= 4 } t && (prio || set.Count < 4000)) set.Add(t); }
         void AddUrl(string? uRaw) {
             if (Blank(uRaw)) return; AddAll(true, uRaw);
             if (!Uri.TryCreate(uRaw.Trim(), UriKind.Absolute, out var u)) return;
@@ -629,7 +635,7 @@ public sealed partial class ToolboxService(
         string.IsNullOrEmpty(text) ? "" : ApplyRegexRedaction(m != null ? m.Redact(text) : text);
     private static string ApplyRegexRedaction(string s) {
         if (s.Contains('-')) s = UuidRegex().Replace(s, "<uuid>");
-        s = InlineSecretKeyRegex().Replace(s, "$1$2<redacted>");
+        if (s.AsSpan().IndexOfAny(':', '=') >= 0) s = InlineSecretKeyRegex().Replace(s, "$1$2<redacted>");
         return !s.Contains("://", Ord) ? s : UrlRedactRegex().Replace(s, static m => {
             var raw = m.Value; var sc = raw[..raw.IndexOf("://", Ord)].ToLowerInvariant();
             if (sc is "ss" or "trojan" or "vmess" or "vless" or "hysteria" or "hysteria2" or "hy2" or "tuic" or "anytls" or "halo")
@@ -638,21 +644,41 @@ public sealed partial class ToolboxService(
                 ? $"{u.Scheme}://{u.Host}{u.AbsolutePath}{(string.IsNullOrEmpty(u.Query) ? "" : "?<redacted>")}" : "<redacted-url>";
         });
     }
-    private sealed class SecretMatcher(SearchValues<string> sv, HashSet<string> set, Dictionary<char, int[]> lenMap) {
-        public static SecretMatcher? Build(IReadOnlyList<string> secrets) =>
-            secrets.Where(static s => !string.IsNullOrEmpty(s)).ToHashSet(ScIc) is { Count: > 0 } hs
-                ? new(SearchValues.Create([.. hs], IC), hs, hs.GroupBy(static s => char.ToUpperInvariant(s[0])).ToDictionary(
-                    static g => g.Key, static g => g.Select(static s => s.Length).Distinct().OrderDescending().ToArray())) : null;
+    private sealed class SecretMatcher(SearchValues<string>? sv, string? single, HashSet<string> set, int fixedLen,
+        Dictionary<char, int[]>? lenMap) {
+        public static SecretMatcher? Build(IReadOnlyList<string> secrets) {
+            HashSet<string> hs = new(secrets.Count, ScIc); int minL = int.MaxValue, maxL = 0;
+            for (var i = 0; i < secrets.Count; i++)
+                if (secrets[i] is { Length: > 0 } s && hs.Add(s)) { if (s.Length < minL) minL = s.Length; if (s.Length > maxL) maxL = s.Length; }
+            if (hs.Count == 0) return null;
+            Dictionary<char, int[]>? lm = null;
+            if (minL != maxL) {
+                Dictionary<char, HashSet<int>> byC = new();
+                foreach (var s in hs) {
+                    var c = char.ToUpperInvariant(s[0]);
+                    if (!byC.TryGetValue(c, out var ls)) byC[c] = ls = []; ls.Add(s.Length);
+                }
+                lm = new(byC.Count);
+                foreach (var (c, ls) in byC) { var a = ls.ToArray(); Array.Sort(a); Array.Reverse(a); lm[c] = a; }
+            }
+            int k = Math.Min(minL, 4); HashSet<string> pfxs = new(Math.Min(hs.Count, 64), ScIc);
+            var pfxLk = pfxs.GetAlternateLookup<ReadOnlySpan<char>>();
+            foreach (var s in hs) if (!pfxLk.Contains(s.AsSpan(0, k))) pfxs.Add(s[..k]);
+            return pfxs.Count == 1 ? new(null, pfxs.First(), hs, minL == maxL ? minL : 0, lm)
+                : new(SearchValues.Create([.. pfxs], IC), null, hs, minL == maxL ? minL : 0, lm);
+        }
+        private int NextHit(ReadOnlySpan<char> s) => single != null ? s.IndexOf(single, IC) : s.IndexOfAny(sv!);
         public string Redact(string text) {
-            var span = text.AsSpan(); var hit = span.IndexOfAny(sv); if (hit < 0) return text;
+            var span = text.AsSpan(); var hit = NextHit(span); if (hit < 0) return text;
             var (lk, sb) = (set.GetAlternateLookup<ReadOnlySpan<char>>(), new StringBuilder(text.Length));
             for (var pos = 0; ;) {
                 var abs = pos + hit; if (abs > pos) sb.Append(span[pos..abs]);
                 var rem = span[abs..]; var ml = 0;
-                if (lenMap.TryGetValue(char.ToUpperInvariant(rem[0]), out var lens))
+                if (fixedLen > 0) { if (fixedLen <= rem.Length && lk.Contains(rem[..fixedLen])) ml = fixedLen; }
+                else if (lenMap!.TryGetValue(char.ToUpperInvariant(rem[0]), out var lens))
                     foreach (var l in lens) if (l <= rem.Length && lk.Contains(rem[..l])) { ml = l; break; }
                 if (ml > 0) { sb.Append("<redacted>"); pos = abs + ml; } else { sb.Append(span[abs]); pos = abs + 1; }
-                if (pos >= span.Length || (hit = span[pos..].IndexOfAny(sv)) < 0)
+                if (pos >= span.Length || (hit = NextHit(span[pos..])) < 0)
                     return (pos < span.Length ? sb.Append(span[pos..]) : sb).ToString();
             }
         }

@@ -99,10 +99,8 @@ public static class UiKit {
         Application.Current?.Resources.TryGetValue(key, out var v) == true ? v as Style : null;
     public static Brush BrushOf(Color c) =>
         BrushCache.TryGetValue(c, out var b) ? b : (BrushCache.Count < 128 ? BrushCache[c] = new(c) : new(c));
-    public static Brush DividerBrush() => Pal[5];
-    public static Brush SelectedBorderBrush() => Pal[8];
-    public static Brush SelectedSurfaceBrush() => Pal[9];
-    public static Brush PrimaryTextBrush() => Pal[6];
+    public static Brush DividerBrush() => Pal[5]; public static Brush SelectedBorderBrush() => Pal[8];
+    public static Brush SelectedSurfaceBrush() => Pal[9]; public static Brush PrimaryTextBrush() => Pal[6];
     public static Brush SubtleTextBrush() => Pal[7];
     private static Color AccColor(int hc, uint d, uint l) => IsHighContrast ? Pal[hc].Color : ColorOf(IsDarkTheme ? d : l);
     public static Color AccessibleSuccessColor() => AccColor(6, 0xFF6CCB5Fu, 0xFF0E700Eu);
@@ -169,9 +167,8 @@ public static class UiKit {
 
     public static ContentDialog CreateDialog(XamlRoot root, string title) => new() { XamlRoot = root, Title = title,
         RequestedTheme = IsHighContrast ? ElementTheme.Default : (IsDarkTheme ? ElementTheme.Dark : ElementTheme.Light) };
-    public static TextBlock MakeSectionHeader(string text) {
-        var tb = Txt(text, 15, bold: true); AP.SetHeadingLevel(tb, AutomationHeadingLevel.Level2); return tb;
-    }
+    public static TextBlock MakeSectionHeader(string text)
+        { var tb = Txt(text, 15, bold: true); AP.SetHeadingLevel(tb, AutomationHeadingLevel.Level2); return tb; }
     private static Border MakeSurface(int bg, int br, UIElement child, Thickness pad, double r) => new() {
         Background = Pal[bg], BorderBrush = Pal[br], BorderThickness = new(1), CornerRadius = new(r), Padding = pad, Child = child };
     public static Border MakePanel(UIElement child, Thickness? padding = null, double cornerRadius = 8, bool layer = false) =>
@@ -179,7 +176,8 @@ public static class UiKit {
     public static Border MakeSubPanel(UIElement child, Thickness? padding = null, double cornerRadius = 6) =>
         MakeSurface(2, 4, child, padding ?? new(10, 6, 10, 6), cornerRadius);
     private static FontIcon RawIcon(string g, double sz, Brush? fg = null, HAlign? h = null) {
-        var ic = Align(FluentIcon(g, sz), h, VAlign.Center); if (fg != null) ic.Foreground = fg;
+        var ic = Align(FluentIcon(g, sz), h, VAlign.Center);
+        if (fg != null) ic.Foreground = fg;
         AP.SetAccessibilityView(ic, AccessibilityView.Raw); return ic;
     }
 
@@ -235,9 +233,8 @@ public static class UiKit {
         chip.Background = BrushOf(IsHighContrast ? Pal[1].Color : Color.FromArgb(dark ? (byte)42 : (byte)26, fg.R, fg.G, fg.B));
         (chip.BorderBrush, chip.BorderThickness) = (IsHighContrast ? Pal[3] : null, new(IsHighContrast ? 1 : 0));
     }
-    public static void UpdateIconChip(Border chip, string glyph, Color color) {
-        if (chip.Child is FontIcon ic) ic.Glyph = glyph; chip.Tag = color; ApplyIconChipColors(chip);
-    }
+    public static void UpdateIconChip(Border chip, string glyph, Color color)
+        { if (chip.Child is FontIcon ic) ic.Glyph = glyph; chip.Tag = color; ApplyIconChipColors(chip); }
     public static Border MakeIconChip(string glyph, Color color, double boxSize = 36, double iconSize = 16, double radius = 8) {
         var chip = new Border { Width = boxSize, Height = boxSize, CornerRadius = new(radius), VerticalAlignment = VAlign.Center,
             Tag = color, Child = RawIcon(glyph, iconSize, h: HAlign.Center) };
@@ -348,23 +345,19 @@ public static class UiKit {
         for (var i = 0; i < cells.Length; i++) if (cells[i] is { } c) { Grid.SetColumn(c, i); g.Children.Add(c); }
         return g;
     }
-    internal static void SetPos(FrameworkElement el, int r, int c, int span = 1) {
-        Grid.SetRow(el, r); Grid.SetColumn(el, c); Grid.SetColumnSpan(el, span);
-    }
+    internal static void SetPos(FrameworkElement el, int r, int c, int span = 1)
+        { Grid.SetRow(el, r); Grid.SetColumn(el, c); Grid.SetColumnSpan(el, span); }
     internal static void SetVis(UIElement el, bool vis) { var v = vis ? Visible : Collapsed; if (el.Visibility != v) el.Visibility = v; }
     internal static T Id<T>(T el, string id) where T : DependencyObject { AP.SetAutomationId(el, id); return el; }
-    internal static T Align<T>(T el, HAlign? h = null, VAlign? v = null) where T : FrameworkElement {
-        if (h.HasValue) el.HorizontalAlignment = h.Value; if (v.HasValue) el.VerticalAlignment = v.Value; return el;
-    }
+    internal static T Align<T>(T el, HAlign? h = null, VAlign? v = null) where T : FrameworkElement
+        { if (h.HasValue) el.HorizontalAlignment = h.Value; if (v.HasValue) el.VerticalAlignment = v.Value; return el; }
     internal static void SetStyle(FrameworkElement el, Style? st) {
         if (st != null) { if (!ReferenceEquals(el.Style, st)) el.Style = st; }
-        else if (el.ReadLocalValue(FrameworkElement.StyleProperty) != DependencyProperty.UnsetValue)
-            el.ClearValue(FrameworkElement.StyleProperty);
+        else if (el.ReadLocalValue(FrameworkElement.StyleProperty) != DependencyProperty.UnsetValue) el.ClearValue(FrameworkElement.StyleProperty);
     }
     internal static void SetRingActive(ProgressRing r, bool active) { r.IsActive = active; SetVis(r, active); }
-    internal static T AddTo<T>(T p, params UIElement?[] items) where T : Panel {
-        foreach (var it in items) if (it != null) p.Children.Add(it); return p;
-    }
+    internal static T AddTo<T>(T p, params UIElement?[] items) where T : Panel
+        { foreach (var it in items) if (it != null) p.Children.Add(it); return p; }
     private static T CompactCtrl<T>(T c, Thickness? pad = null, double fontSize = 13) where T : Control {
         (c.Height, c.MinHeight, c.FontSize, c.CornerRadius, c.VerticalAlignment, c.VerticalContentAlignment) =
             (32, 32, fontSize, new(6), VAlign.Center, VAlign.Center);
@@ -436,12 +429,10 @@ public static class UiKit {
         if (headerMargins) sw.Resources["ToggleSwitchPreContentMargin"] = sw.Resources["ToggleSwitchPostContentMargin"] = 6.0;
         return sw;
     }
-    internal static ToggleSwitch MakeToggleSwitch(bool isOn = false, string? a11yName = null) {
-        var sw = StyleToggle(new() { IsOn = isOn }); if (a11yName != null) SetA11y(sw, a11yName); return sw;
-    }
-    internal static ProgressRing MakeProgressRing(double size = 14, bool active = false) => new() {
-        Width = size, Height = size, IsActive = active, Visibility = active ? Visible : Collapsed, VerticalAlignment = VAlign.Center
-    };
+    internal static ToggleSwitch MakeToggleSwitch(bool isOn = false, string? a11yName = null)
+        { var sw = StyleToggle(new() { IsOn = isOn }); if (a11yName != null) SetA11y(sw, a11yName); return sw; }
+    internal static ProgressRing MakeProgressRing(double size = 14, bool active = false) =>
+        new() { Width = size, Height = size, IsActive = active, Visibility = active ? Visible : Collapsed, VerticalAlignment = VAlign.Center };
 
     public static Border MakeEmptyPanel(string text, bool center = false) {
         var tb = Txt(text, 12.5, subtle: true, wrap: true);
@@ -606,9 +597,8 @@ public static class UiKit {
             CornerRadius = new(6), VerticalAlignment = VAlign.Center, Content = icon = FluentIcon(glyph, iconSize) };
         if (transparent) (btn.BorderThickness, btn.Background) = (new(0), TransparentBrush); return btn;
     }
-    public static TextBox CreateCompactTextBox(double minWidth = 0) {
-        var tb = CompactCtrl(new TextBox(), new(10, 5, 10, 5)); if (minWidth > 0) tb.MinWidth = minWidth; return tb;
-    }
+    public static TextBox CreateCompactTextBox(double minWidth = 0)
+        { var tb = CompactCtrl(new TextBox(), new(10, 5, 10, 5)); if (minWidth > 0) tb.MinWidth = minWidth; return tb; }
     public static CommandBar CreateCommandBar(params ICommandBarElement[] commands) {
         var bar = new CommandBar { DefaultLabelPosition = CommandBarDefaultLabelPosition.Right, Background = TransparentBrush,
             OverflowButtonVisibility = CommandBarOverflowButtonVisibility.Auto, VerticalAlignment = VAlign.Center };
@@ -616,8 +606,7 @@ public static class UiKit {
     }
     public static Grid StyleCardPanel(Grid g, Thickness? padding = null, double cornerRadius = 6) {
         (g.Background, g.BorderBrush, g.BorderThickness, g.CornerRadius, g.Padding) =
-            (Pal[1], Pal[3], new(1), new(cornerRadius), padding ?? new(10, 6, 10, 6));
-        return g;
+            (Pal[1], Pal[3], new(1), new(cornerRadius), padding ?? new(10, 6, 10, 6)); return g;
     }
     internal static (ItemsRepeater Repeater, PooledElementFactory Factory) CreatePooledRepeater<TRow>(
         Func<TRow> createRow, Action<TRow, int> bindRow, Action<TRow>? clearRow = null, double spacing = 4, int maxPool = 16) where TRow : UIElement {
@@ -668,9 +657,8 @@ public static class UiKit {
             ColumnDefinitions = { fill, rest }, Children = { bar } };
         return (track, fill, rest, bar);
     }
-    public static void SetProportionalTrack(ColumnDefinition fill, ColumnDefinition rest, double ratio) {
-        var c = Clamp(ratio, 0.0, 1.0); (fill.Width, rest.Width) = (Star(c), Star(Max(0.0001, 1.0 - c)));
-    }
+    public static void SetProportionalTrack(ColumnDefinition fill, ColumnDefinition rest, double ratio)
+        { var c = Clamp(ratio, 0.0, 1.0); (fill.Width, rest.Width) = (Star(c), Star(Max(0.0001, 1.0 - c))); }
 }
 
 internal sealed partial class AotItemsVector(int count, IReadOnlyList<string>? strings) : IList<object>, IReadOnlyList<object>, IList {
@@ -701,9 +689,7 @@ internal sealed partial class AotItemsVector(int count, IReadOnlyList<string>? s
 }
 
 internal sealed partial class BadgeSlot : Grid {
-    private readonly TextBlock _label;
-    private string? _text, _status;
-    private int _themeKey = -1;
+    private readonly TextBlock _label; private string? _text, _status; private int _themeKey = -1;
     public BadgeSlot(string text = "", string status = "neutral", double fontSize = 11, bool centerLabel = false) {
         (CornerRadius, Padding, VerticalAlignment) = (new(4), new(6, 1.5, 6, 1.5), VAlign.Center);
         _label = new() { FontSize = fontSize, FontWeight = FontWeights.SemiBold };
@@ -721,8 +707,7 @@ internal sealed partial class BadgeSlot : Grid {
 }
 
 internal sealed partial class PooledElementFactory(Func<UIElement> create, Action<UIElement>? onRecycle = null, int maxPool = 16) : IElementFactory {
-    private readonly int _maxPool = Max(0, maxPool);
-    private readonly Stack<UIElement> _pool = new();
+    private readonly int _maxPool = Max(0, maxPool); private readonly Stack<UIElement> _pool = new();
     private readonly HashSet<UIElement> _pooledSet = new(ReferenceEqualityComparer.Instance);
     public int CreatedCount { get; private set; }
     public UIElement GetElement(ElementFactoryGetArgs args) {
@@ -732,23 +717,16 @@ internal sealed partial class PooledElementFactory(Func<UIElement> create, Actio
         }
         CreatedCount++; return create();
     }
-    public void RecycleElement(ElementFactoryRecycleArgs args) {
-        if (args.Element is not { } el) return;
-        onRecycle?.Invoke(el); if (_pool.Count < _maxPool && _pooledSet.Add(el)) _pool.Push(el);
-    }
+    public void RecycleElement(ElementFactoryRecycleArgs args)
+        { if (args.Element is { } el) { onRecycle?.Invoke(el); if (_pool.Count < _maxPool && _pooledSet.Add(el)) _pool.Push(el); } }
     public void TrimPool() { _pool.Clear(); _pooledSet.Clear(); }
 }
 
 public sealed partial class SettingsExpanderCard : Grid {
-    private readonly FontIcon? _chevronIcon;
-    private readonly StackPanel? _bodyHost, _lazyBodyStack;
-    private Action<StackPanel>? _populateOnExpand;
-    private readonly Action<bool>? _onExpandedChanged;
-    private bool _isExpanded;
-    private void PopulateLazyIfNeeded() {
-        if (_populateOnExpand is not { } pop || _lazyBodyStack == null) return;
-        _populateOnExpand = null; pop(_lazyBodyStack);
-    }
+    private readonly FontIcon? _chevronIcon; private readonly StackPanel? _bodyHost, _lazyBodyStack;
+    private Action<StackPanel>? _populateOnExpand; private readonly Action<bool>? _onExpandedChanged; private bool _isExpanded;
+    private void PopulateLazyIfNeeded()
+        { if (_populateOnExpand is { } pop && _lazyBodyStack != null) { _populateOnExpand = null; pop(_lazyBodyStack); } }
     public bool IsExpanded {
         get => _isExpanded;
         set {

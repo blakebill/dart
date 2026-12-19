@@ -62,8 +62,7 @@ public static class FileUtils {
         { if (!string.IsNullOrEmpty(path)) try { if (File.Exists(path)) File.Delete(path); } catch { } }
     public static string Sha256Hex(string input) => Sha256Hex(Utf8NoBom.GetBytes(input));
     public static string Sha256Hex(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
-    public static string Sha256File(string filePath)
-        { using var fs = File.OpenRead(filePath); return Convert.ToHexStringLower(SHA256.HashData(fs)); }
+    public static string Sha256File(string filePath) { using var fs = File.OpenRead(filePath); return Convert.ToHexStringLower(SHA256.HashData(fs)); }
     public static string? NormalizeSha256(string? raw) {
         if (string.IsNullOrWhiteSpace(raw)) return null;
         var s = raw.AsSpan().Trim(); if (s.StartsWith("sha256:", Ci)) s = s[7..].Trim();
@@ -114,15 +113,12 @@ public static class FileUtils {
     }
 
     public static bool TryNormalizeSafeOpenTarget(string? pathOrUrl, out string safeTarget) {
-        safeTarget = "";
-        if (string.IsNullOrWhiteSpace(pathOrUrl)) return false;
-        var t = pathOrUrl.Trim();
+        safeTarget = ""; if (string.IsNullOrWhiteSpace(pathOrUrl)) return false; var t = pathOrUrl.Trim();
         if (t.StartsWith("file:", Ci) || t.StartsWith(@"\\", Ord) || t.StartsWith("//", Ord)) return false;
         if (Path.IsPathFullyQualified(t) && Directory.Exists(t)) { safeTarget = Path.GetFullPath(t); return true; }
         if (!Uri.TryCreate(t, UriKind.Absolute, out var u) || u.Scheme is not ("https" or "http")) return false;
         safeTarget = u.AbsoluteUri; return true;
     }
-
     public static string ResolveAppDataDirectory(string? customDir = null) {
         var t = !string.IsNullOrWhiteSpace(customDir) ? Path.GetFullPath(customDir)
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Dart");
@@ -137,8 +133,7 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
     private static void Require(bool ok, string msg) { if (!ok) throw new InvalidDataException(msg); }
 
     public string ExportBackup(string destinationPath) {
-        var doc = new BackupDocument {
-            Kind = "dart-network-control-backup", SchemaVersion = 1, AppVersion = AppConstants.AppVersion,
+        var doc = new BackupDocument { Kind = "dart-network-control-backup", SchemaVersion = 1, AppVersion = AppConstants.AppVersion,
             CreatedAt = DateTimeOffset.UtcNow.ToString("O"), Data = store.ExportSnapshot() };
         FileUtils.WriteStreamAtomic(destinationPath, fs => JsonSerializer.Serialize(fs, doc, J.Default.BackupDocument));
         return destinationPath;
@@ -158,10 +153,8 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
         lock (_gate) {
             if (_selection == null || !string.Equals(_selection.Token, token, StringComparison.Ordinal))
                 throw new InvalidOperationException("Backup selection token is invalid.");
-            if (DateTimeOffset.UtcNow > _selection.ExpiresAt) {
-                _selection = null;
-                throw new InvalidOperationException("Backup selection expired. Please select the backup file again.");
-            }
+            if (DateTimeOffset.UtcNow > _selection.ExpiresAt)
+                { _selection = null; throw new InvalidOperationException("Backup selection expired. Please select the backup file again."); }
             (sel, _selection) = (_selection, null);
         }
         var (doc, digest) = LoadAndValidateBackup(sel.FilePath);
@@ -178,8 +171,7 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
         Require(info.Length <= MaxBackupBytes, "Backup file exceeds maximum 64 MB size.");
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
         var digest = Convert.ToHexStringLower(SHA256.HashData(fs)); fs.Position = 0;
-        var doc = JsonSerializer.Deserialize(fs, J.Default.BackupDocument)
-            ?? throw new InvalidDataException("Invalid backup JSON document.");
+        var doc = JsonSerializer.Deserialize(fs, J.Default.BackupDocument) ?? throw new InvalidDataException("Invalid backup JSON document.");
         Require(string.Equals(doc.Kind, "dart-network-control-backup", StringComparison.Ordinal) && doc.SchemaVersion == 1,
             "Unsupported backup document kind or schemaVersion.");
         var data = doc.Data ?? throw new InvalidDataException("Backup document is missing data section.");
@@ -189,8 +181,9 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
         data.CustomNodes = ValidateList(data.CustomNodes, "custom node", 2000, static c => c.Id, false);
         int totalNodes = 0, totalProvs = 0;
         foreach (var sub in data.Subscriptions) {
-            sub.Nodes ??= []; sub.PolicyGroups ??= []; sub.ClashRules ??= []; sub.ClashRuleProviders ??= new(SC.Ordinal);
-            sub.ClashProxyProviders ??= new(SC.Ordinal); sub.ClashHosts ??= new(SC.Ordinal);
+            (sub.Nodes, sub.PolicyGroups, sub.ClashRules) = (sub.Nodes ?? [], sub.PolicyGroups ?? [], sub.ClashRules ?? []);
+            (sub.ClashRuleProviders, sub.ClashProxyProviders, sub.ClashHosts) =
+                (sub.ClashRuleProviders ?? new(SC.Ordinal), sub.ClashProxyProviders ?? new(SC.Ordinal), sub.ClashHosts ?? new(SC.Ordinal));
             sub.FallbackNodes = AppStore.SanitizeFallbackNodes(sub.FallbackNodes);
             Require(!sub.Nodes.Any(static n => n == null), $"Backup subscription '{sub.Name}' contains null proxy nodes.");
             Require((totalNodes += sub.Nodes.Count) <= 100_000, "Backup exceeds maximum total proxy nodes (100,000).");
@@ -230,10 +223,9 @@ public sealed class ProfileHistoryStore {
         if ((DateTimeOffset.UtcNow - i.LastWriteTimeUtc).TotalMilliseconds <= MaxAgeMs && i.Length <= MaxSingleFileBytes) return true;
         FileUtils.TryDelete(path); return false;
     }
-    public bool Has(string? profileId)
-        { if (string.IsNullOrWhiteSpace(profileId)) return false; lock (_gate) return IsValidFile(EntryPath(profileId)); }
-    public void Remove(string? profileId)
-        { if (!string.IsNullOrWhiteSpace(profileId)) lock (_gate) FileUtils.TryDelete(EntryPath(profileId)); }
+    public bool Has(string? profileId) => !string.IsNullOrWhiteSpace(profileId) && WithGate(() => IsValidFile(EntryPath(profileId)));
+    public void Remove(string? profileId) { if (!string.IsNullOrWhiteSpace(profileId)) lock (_gate) FileUtils.TryDelete(EntryPath(profileId)); }
+    private bool WithGate(Func<bool> fn) { lock (_gate) return fn(); }
     public void Prune() { lock (_gate) PruneLocked(); }
 
     public void Save(HydratedSubscription previousProfile) {
@@ -285,8 +277,7 @@ public sealed class ProfileHistoryStore {
 
 public static class Fingerprints {
     [ThreadStatic] private static ArrayBufferWriter<byte>? t_buf;
-    public static string NodeFingerprint(ProxyNode node) =>
-        HashElement(JsonSerializer.SerializeToElement(node, J.Compact.ProxyNode), "name");
+    public static string NodeFingerprint(ProxyNode node) => HashElement(JsonSerializer.SerializeToElement(node, J.Compact.ProxyNode), "name");
     public static string ConfigFingerprint(HydratedSubscription sub) =>
         HashElement(JsonSerializer.SerializeToElement(sub.ToPayload(false), J.Compact.SubscriptionPayload), null);
 
@@ -303,9 +294,8 @@ public static class Fingerprints {
         try { WriteToken(buf, el, skip); return Convert.ToHexStringLower(SHA256.HashData(buf.WrittenSpan)); }
         finally { if (buf.Capacity > 1024 * 1024) t_buf = null; }
     }
-    private static void WritePrefixed(ArrayBufferWriter<byte> buf, byte pre, int val, byte sfx) {
-        var sp = buf.GetSpan(16); sp[0] = pre; Utf8Formatter.TryFormat(val, sp[1..], out var w); sp[1 + w] = sfx; buf.Advance(w + 2);
-    }
+    private static void WritePrefixed(ArrayBufferWriter<byte> buf, byte pre, int val, byte sfx)
+        { var sp = buf.GetSpan(16); sp[0] = pre; Utf8Formatter.TryFormat(val, sp[1..], out var w); sp[1 + w] = sfx; buf.Advance(w + 2); }
     private static void WriteStr(ArrayBufferWriter<byte> buf, string s) {
         var len = Encoding.UTF8.GetByteCount(s); WritePrefixed(buf, (byte)'s', len, (byte)':');
         if (len > 0) { Encoding.UTF8.GetBytes(s, buf.GetSpan(len)); buf.Advance(len); }
@@ -330,10 +320,8 @@ public static class Fingerprints {
                     (skip == null || !string.Equals(p.Name, skip, StringComparison.Ordinal)))
                     .OrderBy(static p => p.Name, SC.Ordinal).ToList();
                 WritePrefixed(buf, (byte)'o', props.Count, (byte)'{');
-                foreach (var p in props) {
-                    WriteStr(buf, p.Name);
-                    WriteToken(buf, p.Value, skip != null && p.Name is "rawProxy" or "mihomoProxy" ? skip : null);
-                }
+                foreach (var p in props)
+                    { WriteStr(buf, p.Name); WriteToken(buf, p.Value, skip != null && p.Name is "rawProxy" or "mihomoProxy" ? skip : null); }
                 buf.Write("}"u8); break;
         }
     }

@@ -45,23 +45,15 @@ public sealed partial class SettingsView : ShellPageBase {
         ("ipv4_only", "仅 IPv4", "IPv4 Only"), ("ipv6_only", "仅 IPv6", "IPv6 Only")
     ];
 
-    private AppUpdaterService? _appUpdater;
-    private bool _isUpdatingApp, _loading;
-    private string _activeCat = "general";
-    private Action<string[]?, string?> _syncCatBar = null!;
-    private Action<UIElement, int, bool> _navigateCatPane = null!;
-    private readonly StackPanel _paneGeneral = new() { Spacing = 6 };
-    private StackPanel? _paneNetwork, _paneRouting, _paneAbout;
+    private AppUpdaterService? _appUpdater; private bool _isUpdatingApp, _loading; private string _activeCat = "general";
+    private Action<string[]?, string?> _syncCatBar = null!; private Action<UIElement, int, bool> _navigateCatPane = null!;
+    private readonly StackPanel _paneGeneral = new() { Spacing = 6 }; private StackPanel? _paneNetwork, _paneRouting, _paneAbout;
     private SettingsExpanderCard _startupExpander = null!, _dnsExpander = null!;
     private readonly ToggleSwitch _autoLaunchSwitch = new(), _silentStartSwitch = new();
-    private BadgeSlot _portsSummaryBadge = null!, _tunSummaryBadge = null!;
-    private TextBlock _coreVerText = null!;
-    private Button _checkUpdateBtn = null!, _installUpdateBtn = null!;
-    private ProgressRing _checkUpdateRing = null!;
-    private InfoBar _updateInfoBar = null!;
-    private ProgressBar _updateProgressBar = null!;
-    private readonly List<Action<bool, AppSettings>> _locUpdaters = [];
-    private readonly List<Action<AppSettings>> _syncValues = [];
+    private BadgeSlot _portsSummaryBadge = null!, _tunSummaryBadge = null!; private TextBlock _coreVerText = null!;
+    private Button _checkUpdateBtn = null!, _installUpdateBtn = null!; private ProgressRing _checkUpdateRing = null!;
+    private InfoBar _updateInfoBar = null!; private ProgressBar _updateProgressBar = null!;
+    private readonly List<Action<bool, AppSettings>> _locUpdaters = []; private readonly List<Action<AppSettings>> _syncValues = [];
 
     public override string TabKey => "settings";
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshAsync();
@@ -203,14 +195,12 @@ public sealed partial class SettingsView : ShellPageBase {
         var tunBypassBtn = MakeBtn();
         _locUpdaters.Add((en, s) => {
             var cnt = s.TunBypassCidrs.Count + s.TunBypassProcesses.Count + s.TunBypassDomains.Count;
-            tunBypassBtn.Content = cnt == 0 ? (en ? "Configure..." : "配置绕过...")
-                : (en ? $"{cnt} item(s) · Edit" : $"已设 {cnt} 项 · 编辑");
+            tunBypassBtn.Content = cnt == 0 ? (en ? "Configure..." : "配置绕过...") : (en ? $"{cnt} item(s) · Edit" : $"已设 {cnt} 项 · 编辑");
         });
-        tunBypassBtn.Click += (_, _) => _ = RunSafe(async () => {
-            if (await AD.ShowTunBypassDialogAsync(XamlRoot, Ctrl)) await RefreshAsync();
-        });
+        tunBypassBtn.Click += (_, _) => _ = RunSafe(async () => { if (await AD.ShowTunBypassDialogAsync(XamlRoot, Ctrl)) await RefreshAsync(); });
         var logCombo = BindCombo(LogLevelOpts, "info", s => AppConstants.NormalizeLogLevel(s.LogLevel),
             onAsync: lvl => Ctrl.SetLogLevelAsync(lvl), numSized: true);
+        ToggleSwitch TunToggle(Func<AppSettings, bool> g, Action<AppSettings, bool> a) => MakeToggle(g, a, true, static s => s.EnableTun);
 
         _paneNetwork = VStack(6,
             RegExpander("\uE968", "本地监听端口", "Listening Ports", "配置本地代理与控制接口监听端口",
@@ -228,8 +218,7 @@ public sealed partial class SettingsView : ShellPageBase {
                 "Configure TUN stack, MTU, routing, DNS hijack, and bypass lists", _tunSummaryBadge, VStackDivided(6,
                     RegRow("\uE950", "TUN 协议栈", "TUN Stack",
                         "默认纯用户态 (4 分片 smoltcp) 规避 Win11 24H2 WFP 蓝屏；系统内核栈属实验性",
-                        "Pure userspace (4-shard smoltcp) prevents Win11 24H2 WFP BSODs; system stack may conflict with WFP drivers",
-                        tunStackCombo),
+                        "Pure userspace (4-shard smoltcp) prevents Win11 24H2 WFP BSODs; system stack may conflict with WFP drivers", tunStackCombo),
                     RegRow("\uEC4A", "TUN 网卡 MTU", "TUN Interface MTU",
                         "1500 标准兼容；1280/1400/1492 适合隧道与 PPPoE；9000 巨型帧高速（免重启热切换）",
                         "1500 standard; 1280/1400/1492 for tunnels/PPPoE; 9000 jumbo frames (live switch)", tunMtuCombo),
@@ -239,27 +228,26 @@ public sealed partial class SettingsView : ShellPageBase {
                     RegRow("\uE8AB", "自动接管全局路由 (auto-route)", "TUN Auto Route",
                         "自动写入系统路由接管全机流量；关闭后仅接管手动指向 Dart TUN 的流量",
                         "Automatically install system default routes; disable for manual route-table steering",
-                        MakeToggle(s => s.TunAutoRoute, (s, on) => s.TunAutoRoute = on, true, s => s.EnableTun)),
+                        TunToggle(s => s.TunAutoRoute, (s, on) => s.TunAutoRoute = on)),
                     RegRow("\uEA18", "TUN 严格路由 (strict-route)", "TUN Strict Route",
                         "防止非局域网流量绕过 TUN；若与 WSL2 / Docker / Hyper-V / VPN 冲突可关闭",
                         "Prevent non-LAN TUN bypass; disable if conflicting with WSL2, Docker, Hyper-V, or VPNs",
-                        MakeToggle(s => s.TunStrictRoute, (s, on) => s.TunStrictRoute = on, true, s => s.EnableTun)),
+                        TunToggle(s => s.TunStrictRoute, (s, on) => s.TunStrictRoute = on)),
                     RegRow("\uE964", "DNS 流量劫持 (dns-hijack)", "TUN DNS Hijack",
                         "自动劫持 53 端口 UDP / TCP DNS 查询交由内核解析；排查内网 DNS 冲突时可关闭",
                         "Hijack port 53 UDP/TCP DNS queries into core resolver; disable if conflicting with LAN DNS",
-                        MakeToggle(s => s.TunDnsHijack, (s, on) => s.TunDnsHijack = on, true, s => s.EnableTun)),
+                        TunToggle(s => s.TunDnsHijack, (s, on) => s.TunDnsHijack = on)),
                     RegRow("\uE839", "自动探测物理出站网卡", "Auto-Detect Interface",
                         "自动绑定物理上游网卡防止 TUN 回环；多网卡特殊路由环境可关闭",
                         "Bind physical egress NIC automatically to prevent TUN loops",
-                        MakeToggle(s => s.TunAutoDetectInterface, (s, on) => s.TunAutoDetectInterface = on, true, s => s.EnableTun)),
+                        TunToggle(s => s.TunAutoDetectInterface, (s, on) => s.TunAutoDetectInterface = on)),
                     RegRow("\uE704", "绕过局域网与异地组网 (LAN / Tailscale)", "Bypass LAN & Private Subnets",
                         "直连绕过内网、组播与 Tailscale / ZeroTier (100.64.0.0/10)；需代理远端内网时可关闭",
                         "Bypass RFC1918 LAN, multicast, and Tailscale/ZeroTier (100.64.0.0/10); disable to proxy remote LANs",
-                        MakeToggle(s => s.TunBypassLan, (s, on) => s.TunBypassLan = on, true, s => s.EnableTun)),
+                        TunToggle(s => s.TunBypassLan, (s, on) => s.TunBypassLan = on)),
                     RegRow("\uE72E", "自定义 TUN 绕过（网段 / 进程 / 域名）", "Custom TUN Bypass Lists",
                         "添加系统路由级绕过网段、直连绕过进程与 Fake-IP 豁免域名（开启 TUN 时生效）",
-                        "Configure OS-route subnet exclusions, bypassed processes, and Fake-IP exempt domains",
-                        tunBypassBtn)), true),
+                        "Configure OS-route subnet exclusions, bypassed processes, and Fake-IP exempt domains", tunBypassBtn)), true),
             BindToggleCard("\uE8A5", "使用精简内置分流规则", "Built-in Rules", "启用内置精简分流规则（国内直连与广告拦截）",
                 "Use built-in China-direct and ad-blocking rules", s => s.UseBuiltinRules, (s, on) => s.UseBuiltinRules = on, true),
             RegCard("\uE9D5", "内核日志级别", "Core Log Level", "实时切换内核日志级别（无需重启；警告/静默几乎零开销）",
@@ -359,9 +347,8 @@ public sealed partial class SettingsView : ShellPageBase {
 
     private static bool CanRunFallback(AppUpdateCheckResult? r) =>
         r != null && (r.IsInstalledApp || IsLegacyUninstallerPresent) && r.FallbackInfo is { DownloadUrl: not null, Sha256: not null };
-    private static void OpenRelease(AppUpdateCheckResult r) {
-        if (!string.IsNullOrWhiteSpace(r.ReleasePageUrl)) TryOpenShellTarget(r.ReleasePageUrl);
-    }
+    private static void OpenRelease(AppUpdateCheckResult r)
+        { if (!string.IsNullOrWhiteSpace(r.ReleasePageUrl)) TryOpenShellTarget(r.ReleasePageUrl); }
     private void ShowUpdateBar(InfoBarSeverity sev, string msg, bool closable = true) {
         (_updateInfoBar.IsOpen, _updateInfoBar.IsClosable, _updateInfoBar.Severity, _updateInfoBar.Message, _updateInfoBar.Visibility) =
             (false, closable, sev, msg, Visible);
@@ -437,9 +424,8 @@ public sealed partial class SettingsView : ShellPageBase {
             if (ctrl is Control c) AutomationProperties.SetHelpText(c, desc);
             else if (ctrl is Panel p) foreach (var ch in p.Children) if (ch is Control cc) AutomationProperties.SetHelpText(cc, desc);
         });
-    private Border RegCard(string g, string tZh, string tEn, string dZh, string dEn, FrameworkElement right) {
-        var c = MakeSettingsCard(g, tZh, dZh, right, out var t, out var d); TrackRow(tZh, tEn, dZh, dEn, t, d, right); return c;
-    }
+    private Border RegCard(string g, string tZh, string tEn, string dZh, string dEn, FrameworkElement right)
+        { var c = MakeSettingsCard(g, tZh, dZh, right, out var t, out var d); TrackRow(tZh, tEn, dZh, dEn, t, d, right); return c; }
     private SettingsExpanderCard RegExpander(string g, string tZh, string tEn, string dZh, string dEn,
         FrameworkElement? right, UIElement body, bool exp) {
         var c = new SettingsExpanderCard(g, tZh, dZh, right, body, out var t, out var d, exp);

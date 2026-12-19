@@ -30,9 +30,7 @@ internal static class UiSelfTestRunner {
             try { AddCheck(name, true, sw.Elapsed.TotalMilliseconds, await body()); }
             catch (Exception ex) { AddCheck(name, false, sw.Elapsed.TotalMilliseconds, ex.Message); }
         }
-        async Task<double> MeasureAsync(Func<Task> op) {
-            var sw = Stopwatch.StartNew(); await op(); return Round(sw.Elapsed.TotalMilliseconds, 2);
-        }
+        async Task<double> MeasureAsync(Func<Task> op) { var sw = Stopwatch.StartNew(); await op(); return Round(sw.Elapsed.TotalMilliseconds, 2); }
         async Task<(double SyncMs, double TotalMs)> MeasureNavAsync(string tab, int cycles = 2) {
             var syncMs = 0.0;
             var totalMs = await MeasureAsync(async () => {
@@ -41,47 +39,38 @@ internal static class UiSelfTestRunner {
             });
             return (syncMs, totalMs);
         }
-        async Task VisitTabsAsync(params string[] tabs) {
-            foreach (var t in tabs) { win.NavigateToTab(t); await WaitUiSettleAsync(dq); }
-        }
+        async Task VisitTabsAsync(params string[] tabs) { foreach (var t in tabs) { win.NavigateToTab(t); await WaitUiSettleAsync(dq); } }
         await WaitUiSettleAsync(dq, cycles: 3);
 
         await RunCheckAsync("seed.test_data", async () => {
             ctrl.Store.UpdateSettings(s => (s.Language, s.Theme, s.Notifications, s.UseBuiltinRules) = ("zh", "system", false, false));
             win.ApplyConfiguredTheme(); win.ApplyLanguageImmediately("zh");
-
             string[] regions = ["🇭🇰 香港", "🇯🇵 日本", "🇺🇸 美国", "🇸🇬 新加坡", "🇩🇪 德国", "🇹🇼 台湾", "🇬🇧 英国", "🇰🇷 韩国"];
             var nodes = Enumerable.Range(0, 80).Select(i => {
                 var r = i % 6 == 0;
                 return new ProxyNode {
                     Name = $"{regions[i % regions.Length]} Node-{i + 1:00}",
-                    Type = (i % 3) switch { 0 => "vless", 1 => "trojan", _ => "ss" },
-                    Server = $"node{i + 1}.example.invalid", Port = 443,
+                    Type = (i % 3) switch { 0 => "vless", 1 => "trojan", _ => "ss" }, Server = $"node{i + 1}.example.invalid", Port = 443,
                     Uuid = "00000000-0000-0000-0000-000000000001", Password = "test-password", Cipher = "aes-256-gcm",
                     Tls = r ? true : null, Servername = r ? "www.microsoft.com" : null, Flow = r ? "xtls-rprx-vision" : null,
                     Reality = r ? new() { PublicKey = "cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM", ShortId = "0123" } : null
                 };
             }).ToList();
-
             ctrl.Store.SaveSubscription(new HydratedSubscription {
                 Id = "selftest-profile", Name = "SelfTest Profile", Format = "yaml",
                 NodeCount = nodes.Count, UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), Nodes = nodes,
-                PolicyGroups = [
-                    new() { Name = "📲 电报消息", Type = "select", Members = [nodes[0].Name, nodes[1].Name, "DIRECT"] },
-                    new() { Name = "📹 流媒体", Type = "select", Members = [nodes[1].Name, nodes[2].Name, "DIRECT"] }
-                ],
+                PolicyGroups = [new() { Name = "📲 电报消息", Type = "select", Members = [nodes[0].Name, nodes[1].Name, "DIRECT"] },
+                    new() { Name = "📹 流媒体", Type = "select", Members = [nodes[1].Name, nodes[2].Name, "DIRECT"] }],
                 ClashRules = ["DOMAIN-SUFFIX,example.com,🚀 节点选择", "IP-CIDR,10.0.0.0/8,DIRECT", "MATCH,🚀 节点选择"]
             }, makeActiveIfNone: true);
-
             ctrl.Core.ClearLogs();
-            const string longDetail =
-                " detail=long-wrapped-log-payload-for-directwrite-layout-regression-check-abcdefghijklmnopqrstuvwxyz-0123456789";
+            const string longDetail = " detail=long-wrapped-log-payload-for-directwrite-layout"
+                + "-regression-check-abcdefghijklmnopqrstuvwxyz-0123456789";
             for (var i = 1; i <= 400; i++) {
                 var lvl = (i % 10) switch { 0 => "level=error", 3 => "level=warning", 6 => "level=debug", _ => "level=info" };
                 ctrl.Core.AppendGuiLog($"{lvl} msg=\"selftest log #{i:000}\"{(i % 4 == 0 ? longDetail : "")}");
             }
-            await WaitUiSettleAsync(dq);
-            var recent = ctrl.Core.GetRecentLogs();
+            await WaitUiSettleAsync(dq); var recent = ctrl.Core.GetRecentLogs();
             Require(recent.Count == 400, $"Expected 400 seeded logs, got {recent.Count}");
             return $"Seeded {nodes.Count} nodes + {recent.Count} logs";
         });
@@ -318,17 +307,13 @@ internal static class UiSelfTestRunner {
         var rawYaml = string.Join('\n', rawLines);
         var ownerHwnd = WinRT.Interop.WindowNative.GetWindowHandle(win);
 
-        double rawOpenMs = 0, hAvgMs = 0, vAvgMs = 0;
-        bool foundHit = false, caretMoved = false, editedChanged = false;
-        int roundTripLen = 0, maxColsBefore = 0, maxColsAfterDelete = -1;
-        Windows.UI.Color lightBg = default, darkBg = default;
+        double rawOpenMs = 0, hAvgMs = 0, vAvgMs = 0; bool foundHit = false, caretMoved = false, editedChanged = false;
+        int roundTripLen = 0, maxColsBefore = 0, maxColsAfterDelete = -1; Windows.UI.Color lightBg = default, darkBg = default;
         var rawOpenSw = Stopwatch.StartNew();
-        static double BenchLoop(int n, Action<int> step) {
-            var sw = Stopwatch.StartNew(); for (var i = 0; i < n; i++) step(i); return sw.Elapsed.TotalMilliseconds / n;
-        }
+        static double BenchLoop(int n, Action<int> step)
+            { var sw = Stopwatch.StartNew(); for (var i = 0; i < n; i++) step(i); return sw.Elapsed.TotalMilliseconds / n; }
         await RawProfileEditorWindow.ShowModalAsync(
-            ownerHwnd, "RawEditorPerfProbe", rawYaml, UiKit.IsDarkTheme, isEn: false, _ => Task.FromResult<string?>(null),
-            ed => {
+            ownerHwnd, "RawEditorPerfProbe", rawYaml, UiKit.IsDarkTheme, isEn: false, _ => Task.FromResult<string?>(null), ed => {
                 void HookFirstFrame() {
                     EventHandler<object>? onRender = null;
                     onRender = (_, _) => {
@@ -336,8 +321,7 @@ internal static class UiSelfTestRunner {
                         ed.DispatcherQueue.TryEnqueue(() => {
                             hAvgMs = BenchLoop(40, s => { ed.SetLeftColForTest(s * 16); ed.EditorRoot.UpdateLayout(); });
                             vAvgMs = BenchLoop(25, s => { ed.SetTopLineForTest(s * 400); ed.EditorRoot.UpdateLayout(); });
-                            foundHit = ed.FindNextForTest("rule9999.example.com");
-                            caretMoved = ed.VerifyCaretMovesForTest();
+                            foundHit = ed.FindNextForTest("rule9999.example.com"); caretMoved = ed.VerifyCaretMovesForTest();
                             ed.InsertTextForTest("# test"); editedChanged = ed.ReadNormalizedText().Length != rawYaml.Length;
                             ed.UndoForTest(); roundTripLen = ed.ReadNormalizedText().Length;
                             ed.ApplyThemeForTest(false); lightBg = ed.EditorBgColorForTest;

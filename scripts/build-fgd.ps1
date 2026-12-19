@@ -3,6 +3,7 @@ param(
     [string]$OutputPath = "",
     [string]$RulesRepo = $(if ($env:FLETCH_RULES_REPO) { $env:FLETCH_RULES_REPO } else { "blakebill/fletch-rules" }),
     [string]$GitHubToken = "",
+    [string]$FletchExePath = "",
     [switch]$Download
 )
 
@@ -12,7 +13,7 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch { }
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$FletchExe = Join-Path $RepoRoot "bin\fletch\fletch.exe"
+$FletchExe = if (-not [string]::IsNullOrWhiteSpace($FletchExePath)) { $FletchExePath } else { Join-Path $RepoRoot "bin\fletch\fletch.exe" }
 
 if (-not (Test-Path $FletchExe)) {
     throw "Fletch core binary not found: $FletchExe"

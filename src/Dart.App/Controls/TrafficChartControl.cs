@@ -14,18 +14,13 @@ using static Microsoft.UI.Xaml.Visibility;
 namespace Dart.App.Controls;
 
 public sealed partial class TrafficChartControl : UserControl {
-    private readonly Canvas _canvas = new();
-    private readonly SeriesVisual[] _series;
-    private readonly Line[] _gridLines = [new(), new(), new()];
-    private readonly TextBlock[] _yLabels = [new(), new(), new()];
-    private int _appliedThemeKey = -1;
-    private double _lastW = -1, _lastH = -1, _lastMaxScale = -1;
+    private readonly Canvas _canvas = new(); private readonly SeriesVisual[] _series;
+    private readonly Line[] _gridLines = [new(), new(), new()]; private readonly TextBlock[] _yLabels = [new(), new(), new()];
+    private int _appliedThemeKey = -1; private double _lastW = -1, _lastH = -1, _lastMaxScale = -1;
     private bool _renderedFlatZero, _lastShowDown = true, _lastShowUp = true;
 
-    public bool ShowDownload { get; set; } = true;
-    public bool ShowUpload { get; set; } = true;
-    public double PeakBytesPerSec { get; private set; }
-    internal long SuppressScrollbarJitterUntilTick { get; set; }
+    public bool ShowDownload { get; set; } = true; public bool ShowUpload { get; set; } = true;
+    public double PeakBytesPerSec { get; private set; } internal long SuppressScrollbarJitterUntilTick { get; set; }
     internal bool HasRenderedNonZeroCurveForTest => ActualWidth > 20 && ActualHeight > 20
         && _series[0].HasNonZeroRenderedPoints(ActualHeight) && _series[1].HasNonZeroRenderedPoints(ActualHeight);
 
@@ -96,16 +91,12 @@ public sealed partial class TrafficChartControl : UserControl {
     }
 
     private sealed class SeriesVisual {
-        private readonly double[] _samples;
-        private readonly PointCollection _linePts = new(), _fillPts = new();
+        private readonly double[] _samples; private readonly PointCollection _linePts = new(), _fillPts = new();
         private readonly Point[] _lineCache, _fillCache;
         private readonly LinearGradientBrush _area = new() { StartPoint = new(0, 0), EndPoint = new(0, 1),
             GradientStops = { new GradientStop { Offset = 0 }, new GradientStop { Offset = 1 } } };
-        private readonly byte _lightAlpha, _darkAlpha;
-        private int _head;
-        private bool _wasFlatZero;
-        public Polygon Fill { get; }
-        public Polyline Line { get; }
+        private readonly byte _lightAlpha, _darkAlpha; private int _head; private bool _wasFlatZero;
+        public Polygon Fill { get; } public Polyline Line { get; }
         public Ellipse Dot { get; } = new() { Width = 8, Height = 8, StrokeThickness = 1.5, Visibility = Collapsed };
 
         public SeriesVisual(int cap, byte lightAlpha, byte darkAlpha) {

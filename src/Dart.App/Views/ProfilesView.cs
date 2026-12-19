@@ -20,20 +20,14 @@ namespace Dart.App.Views;
 
 [Bindable]
 public sealed partial class ProfilesView : ShellPageBase {
-    private bool _compact, _isAdding, _isDropping;
-    private string _activeSubTab = "local";
-    private int _lastLocalHash, _lastCardsHash;
-    private Action<UIElement, int, bool> _navigateSubTab = null!;
-    private Action<string[]?, string?> _syncTabBar = null!;
+    private bool _compact, _isAdding, _isDropping; private string _activeSubTab = "local"; private int _lastLocalHash, _lastCardsHash;
+    private Action<UIElement, int, bool> _navigateSubTab = null!; private Action<string[]?, string?> _syncTabBar = null!;
     private readonly HashSet<string> _updatingSubIds = new(StringComparer.Ordinal);
     private readonly BadgeSlot _listCountBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly StackPanel _localCardsStack = new() { Spacing = 6 }, _cardsStack = new() { Spacing = 6 };
     private readonly StackPanel _remotePane = new() { Spacing = 8, AllowDrop = true, Background = TransparentBrush };
-    private Button _addLocalBtn = null!;
-    private TextBlock _addLocalLabel = null!, _addLabel = null!;
-    private TextBox _nameInput = null!, _urlInput = null!;
-    private Grid _addForm = null!;
-    private StackPanel _formButtonsRow = null!;
+    private Button _addLocalBtn = null!; private TextBlock _addLocalLabel = null!, _addLabel = null!;
+    private TextBox _nameInput = null!, _urlInput = null!; private Grid _addForm = null!; private StackPanel _formButtonsRow = null!;
 
     public override string TabKey => "subs";
     internal bool HasInheritedAccentForegroundForTest => Initialized
@@ -42,9 +36,8 @@ public sealed partial class ProfilesView : ShellPageBase {
     public override bool FocusSearchBox() => Initialized && _activeSubTab == "remote" && _urlInput.Focus(FocusState.Keyboard);
     protected override void OnViewReady() => Refresh();
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) { Refresh(); return Task.CompletedTask; }
-    protected override void OnPageEntered(NavigationEventArgs e, bool wasInit) {
-        if (e.Parameter is "local" or "remote") SwitchSubTab((string)e.Parameter, true); else if (wasInit) Refresh();
-    }
+    protected override void OnPageEntered(NavigationEventArgs e, bool wasInit)
+        { if (e.Parameter is "local" or "remote") SwitchSubTab((string)e.Parameter, true); else if (wasInit) Refresh(); }
 
     private void SwitchSubTab(string sub, bool suppressAnim) {
         _activeSubTab = sub == "remote" ? "remote" : "local";
@@ -184,32 +177,25 @@ public sealed partial class ProfilesView : ShellPageBase {
             enableBtn.Click += async (_, _) => await RunSafe(async () => { await Ctrl.ActivateSubscriptionAsync(subId); Refresh(); });
         }
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight,
-            MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl, async () => {
-                if (await AD.ShowProfileMetadataDialogAsync(XamlRoot, Ctrl, sub)) Refresh();
-            }),
-            MakeAsyncMenuItem(I18n.T("subs.editRaw", lang), "\uE943", Ctrl, async () => {
-                if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh();
-            }),
-            sub.CanRollback ? MakeAsyncMenuItem(I18n.T("subs.rollback", lang), "\uE7A7", Ctrl, async () => {
-                await Ctrl.RollbackSubscriptionAsync(subId); Refresh();
-            }) : null,
+            MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl,
+                async () => { if (await AD.ShowProfileMetadataDialogAsync(XamlRoot, Ctrl, sub)) Refresh(); }),
+            MakeAsyncMenuItem(I18n.T("subs.editRaw", lang), "\uE943", Ctrl,
+                async () => { if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh(); }),
+            sub.CanRollback ? MakeAsyncMenuItem(I18n.T("subs.rollback", lang), "\uE7A7", Ctrl,
+                async () => { await Ctrl.RollbackSubscriptionAsync(subId); Refresh(); }) : null,
             new MenuFlyoutSeparator(),
             MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl, () => DeleteSubscriptionAsync(sub, en), danger: true));
         bool hasUrl = !string.IsNullOrWhiteSpace(sub.Url), updating = _updatingSubIds.Contains(subId);
         var updRing = MakeProgressRing(14, updating);
         var updIcon = Align(FluentIcon(hasUrl ? "\uE72C" : "\uE943", 13), v: VAlign.Center); SetVis(updIcon, !updating);
         var splitLbl = hasUrl ? I18n.T("subs.update", lang) : "YAML";
-        var splitBtn = new SplitButton {
-            Height = 32, MinHeight = 32, CornerRadius = new(6), VerticalAlignment = VAlign.Center,
-            IsEnabled = !updating, Flyout = menu, Content = HStack(6, updRing, updIcon, Txt(splitLbl, 13))
-        };
+        var splitBtn = new SplitButton { Height = 32, MinHeight = 32, CornerRadius = new(6), VerticalAlignment = VAlign.Center,
+            IsEnabled = !updating, Flyout = menu, Content = HStack(6, updRing, updIcon, Txt(splitLbl, 13)) };
         SetName(splitBtn, $"{splitLbl} {sub.Name}");
         splitBtn.Click += async (_, _) => await OnSubscriptionPrimaryActionAsync(subId, hasUrl, splitBtn, updRing, updIcon);
         var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(8, enableBtn, splitBtn)), new(12, 8, 12, 8));
-        if (isActive) {
-            (card.Background, card.BorderBrush) = (SelectedSurfaceBrush(), SelectedBorderBrush());
-            if (IsHighContrast) card.BorderThickness = new(2);
-        }
+        if (isActive) { (card.Background, card.BorderBrush) = (SelectedSurfaceBrush(), SelectedBorderBrush());
+            if (IsHighContrast) card.BorderThickness = new(2); }
         return card;
     }
 

@@ -27,18 +27,13 @@ public sealed partial class CoreManager : IDisposable {
     private Process? _process; private nint _jobHandle; private volatile bool _runningViaHelper;
     private Action<string>? _helperLineHandler; private Action<int>? _helperExitHandler;
     private string? _cachedBinaryPath; private volatile CachedVersionEntry? _cachedVersion;
-    public string RuntimeDirectory { get; }
-    public bool IsRunningViaHelper => _runningViaHelper;
-    public string CoreDataDirectory => Combine(RuntimeDirectory, "core");
-    public string FletchDirectory => Combine(RuntimeDirectory, "fletch");
+    public string RuntimeDirectory { get; } public bool IsRunningViaHelper => _runningViaHelper;
+    public string CoreDataDirectory => Combine(RuntimeDirectory, "core"); public string FletchDirectory => Combine(RuntimeDirectory, "fletch");
     public string FletchVersionMarkerPath => Combine(FletchDirectory, "fletch-version.txt");
     public string FletchGeoDataPath => Combine(CoreDataDirectory, FletchGeoDataFileName);
     public string ConfigYamlPath => Combine(CoreDataDirectory, "config.yaml");
-    public string BundledBinDirectory { get; }
-    public string ClashApiSecret { get; }
-    public bool IsRunning => ProcessId.HasValue;
-    public event Action<LogEntry>? LogAdded;
-    public event Action<int>? UnexpectedExit;
+    public string BundledBinDirectory { get; } public string ClashApiSecret { get; } public bool IsRunning => ProcessId.HasValue;
+    public event Action<LogEntry>? LogAdded; public event Action<int>? UnexpectedExit;
     [GeneratedRegex(@"\x1b\[[0-9;]*[A-Za-z]")] private static partial Regex AnsiRegex();
     [GeneratedRegex(@"(?:Fletch|version)\s+v?(\S+)|\bv?(\d+\.\d+\.\d+(?:[-.\w]*)?)", RegexOptions.IgnoreCase)]
     private static partial Regex VersionExtractRegex();
@@ -54,20 +49,16 @@ public sealed partial class CoreManager : IDisposable {
         CleanupRetiredCoresOnce(); CleanupStaleRuntimeFletchIfBundledNewer();
     }
     public int? ProcessId => _runningViaHelper ? (_tunHelper.IsConnected ? _tunHelper.RemoteCorePid : null) : DirectPid();
-    private int? DirectPid() {
-        lock (_procLock) return _process == null ? null : Try(() => _process.HasExited ? (int?)null : _process.Id);
-    }
-    public bool CanStartTunWithoutElevation() =>
-        ElevatedTunHelperServer.CanStartInstalledServiceWithoutElevation(ResolveBinaryPath());
+    private int? DirectPid() { lock (_procLock) return _process == null ? null : Try(() => _process.HasExited ? (int?)null : _process.Id); }
+    public bool CanStartTunWithoutElevation() => ElevatedTunHelperServer.CanStartInstalledServiceWithoutElevation(ResolveBinaryPath());
     public Task EnsureElevatedTunHelperAsync(string lang, CancellationToken ct = default) =>
         _tunHelper.EnsureConnectedAsync(RuntimeDirectory, ResolveBinaryPath(true), lang, ct);
     public Task SyncElevatedGeoDataAsync(CancellationToken ct = default) =>
         _runningViaHelper ? _tunHelper.SyncGeoDataAsync(CoreDataDirectory, ct) : Task.CompletedTask;
     public Task SyncElevatedConfigAsync(CancellationToken ct = default) =>
-        _runningViaHelper && ResolveBinaryPath() is { Length: > 0 } bin
-            ? _tunHelper.SyncConfigAsync(new() { BinPath = bin, ConfigYamlPath = ConfigYamlPath,
-                CoreDataDirectory = CoreDataDirectory, RuntimeDirectory = RuntimeDirectory, EnableTun = true }, ct)
-            : Task.CompletedTask;
+        _runningViaHelper && ResolveBinaryPath() is { Length: > 0 } bin ? _tunHelper.SyncConfigAsync(new() {
+            BinPath = bin, ConfigYamlPath = ConfigYamlPath, CoreDataDirectory = CoreDataDirectory,
+            RuntimeDirectory = RuntimeDirectory, EnableTun = true }, ct) : Task.CompletedTask;
     public Task ShutdownHelperAsync() => _tunHelper.DisconnectGracefullyAsync();
     public void InvalidateBinaryCache() { _cachedBinaryPath = null; _cachedVersion = null; }
     public string? GetCachedVersion() => _cachedVersion?.Version;
@@ -96,23 +87,18 @@ public sealed partial class CoreManager : IDisposable {
                 Fu.TryDelete(rt); if (!File.Exists(rt)) Fu.TryDelete(FletchVersionMarkerPath); break;
             }
     });
-    private static ProcessStartInfo MakePsi(string file, string workDir, string? safePaths, bool redirectIn,
-        IEnumerable<string>? args = null) {
-        var psi = new ProcessStartInfo {
-            FileName = file, WorkingDirectory = workDir, CreateNoWindow = true, UseShellExecute = false,
+    private static ProcessStartInfo MakePsi(string file, string workDir, string? safePaths, bool redirectIn, IEnumerable<string>? args = null) {
+        var psi = new ProcessStartInfo { FileName = file, WorkingDirectory = workDir, CreateNoWindow = true, UseShellExecute = false,
             RedirectStandardInput = redirectIn, RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardOutputEncoding = Utf8, StandardErrorEncoding = Utf8
-        };
+            StandardOutputEncoding = Utf8, StandardErrorEncoding = Utf8 };
         if (safePaths != null) psi.Environment["SAFE_PATHS"] = safePaths;
         if (args != null) foreach (var a in args) psi.ArgumentList.Add(a); return psi;
     }
     internal static ProcessStartInfo CreateCoreProcessStartInfo(string binPath, string configPath, string workDir, string safePaths) =>
-        MakePsi(binPath, workDir, safePaths, true,
-            ["--config", configPath, "--workdir", workDir, "--log-format", "json", "--graceful-stdin"]);
+        MakePsi(binPath, workDir, safePaths, true, ["--config", configPath, "--workdir", workDir, "--log-format", "json", "--graceful-stdin"]);
     internal static Process? SpawnCoreProcess(string binPath, string cfgPath, string workDir, string safePaths, nint jobHandle,
         Action<string?> onLine, Action<Process, int> onExit) {
-        var proc = new Process { StartInfo = CreateCoreProcessStartInfo(binPath, cfgPath, workDir, safePaths),
-            EnableRaisingEvents = true };
+        var proc = new Process { StartInfo = CreateCoreProcessStartInfo(binPath, cfgPath, workDir, safePaths), EnableRaisingEvents = true };
         proc.OutputDataReceived += (_, e) => onLine(e.Data); proc.ErrorDataReceived += (_, e) => onLine(e.Data);
         proc.Exited += (_, _) => { var code = 0; Try(() => code = proc.ExitCode); onExit(proc, code); };
         if (!proc.Start()) { proc.Dispose(); return null; }
@@ -124,12 +110,10 @@ public sealed partial class CoreManager : IDisposable {
         _tunHelper.ShutdownSync(); Process? p; lock (_procLock) { p = _process; _process = null; }
         if (p == null) return;
         Try(() => {
-            if (!p.HasExited && p.StartInfo.RedirectStandardInput) Try(() => {
-                p.StandardInput.WriteLine("QUIT"); p.StandardInput.Flush(); p.StandardInput.Close(); p.WaitForExit(350);
-            });
+            if (!p.HasExited && p.StartInfo.RedirectStandardInput) Try(() =>
+                { p.StandardInput.WriteLine("QUIT"); p.StandardInput.Flush(); p.StandardInput.Close(); p.WaitForExit(350); });
             if (!p.HasExited) p.Kill();
-        });
-        Try(p.Dispose);
+        }); Try(p.Dispose);
     }
     private static string ResolveDefaultBundledBinDir() {
         var (b, direct) = (AppContext.BaseDirectory, Combine(AppContext.BaseDirectory, "bin"));
@@ -164,8 +148,7 @@ public sealed partial class CoreManager : IDisposable {
             if (HasText(ver)) _cachedVersion = new(fp, ver); return ver;
         }));
     }
-    private Task<(int Code, string Out, string Err)> RunFletchCliAsync(
-        string bin, IReadOnlyList<string> args, int ms, CancellationToken ct) =>
+    private Task<(int Code, string Out, string Err)> RunFletchCliAsync(string bin, IReadOnlyList<string> args, int ms, CancellationToken ct) =>
         RunCapturedProcessAsync(bin, args, ms, ct, safePaths: BuildSafePaths(), jobHandle: _jobHandle, stripAnsi: true);
     public bool EnsureAndCheckGeoData() {
         Directory.CreateDirectory(CoreDataDirectory); var dest = FletchGeoDataPath; long destSec = 0;
@@ -199,8 +182,7 @@ public sealed partial class CoreManager : IDisposable {
             var tail = (Blank(se) ? so : se) is var err && Blank(err) ? $" with exit code {code}." : $": {err}";
             throw new InvalidOperationException($"fletch geodata {sub} failed{tail}");
         }
-        return JsonSerializer.Deserialize(so, ti)
-            ?? throw new InvalidDataException($"fletch geodata {sub} returned empty JSON output.");
+        return JsonSerializer.Deserialize(so, ti) ?? throw new InvalidDataException($"fletch geodata {sub} returned empty JSON output.");
     }
     public Task<FletchGeodataInspectResult> InspectFletchGeoDataAsync(string? fgdPath = null, CancellationToken ct = default) {
         var (bin, t) = (RequireFletch(), Blank(fgdPath) ? FletchGeoDataPath : GetFullPath(fgdPath));
@@ -212,8 +194,8 @@ public sealed partial class CoreManager : IDisposable {
         var (bin, src) = (RequireFletch(), GetFullPath(zstPath));
         if (!File.Exists(src)) throw new FileNotFoundException($"Compressed Fletch GeoData file not found: {src}", src);
         var target = Blank(outputPath) ? FletchGeoDataPath : GetFullPath(outputPath);
-        var res = await CA(RunGeoCliAsync(
-            bin, "unpack", ["geodata", "unpack", src, "-o", target], 60_000, Jc.Default.FletchGeodataInspectResult, ct));
+        var res = await CA(RunGeoCliAsync(bin, "unpack", ["geodata", "unpack", src, "-o", target], 60_000,
+            Jc.Default.FletchGeodataInspectResult, ct));
         return res.Crc32Ok ? res : throw new InvalidDataException("Unpacked fletch.fgd failed CRC32 integrity verification.");
     }
     public async Task<(bool Ok, string Output)> ValidateConfigYamlAsync(string yamlContent, CancellationToken ct = default) {
@@ -256,9 +238,8 @@ public sealed partial class CoreManager : IDisposable {
         : Ascii.EqualsIgnoreCase(l, "warn"u8) || Ascii.EqualsIgnoreCase(l, "warning"u8) ? "warning"
         : Ascii.EqualsIgnoreCase(l, "debug"u8) || Ascii.EqualsIgnoreCase(l, "trace"u8) ? "debug" : "info";
 
-    private void NotifyUnexpectedExit(string label, int code) {
-        AppendLog($"[gui] {label} exited unexpectedly (code {code})."); UnexpectedExit?.Invoke(code);
-    }
+    private void NotifyUnexpectedExit(string label, int code)
+        { AppendLog($"[gui] {label} exited unexpectedly (code {code})."); UnexpectedExit?.Invoke(code); }
     public async Task StartAsync(string yamlContent, int mixedPort, int clashApiPort, bool enableTun,
         ClashApiClient apiClient, CancellationToken ct = default) {
         var (lang, isEn) = (_store.CurrentLanguage, EqIc(_store.CurrentLanguage, "en"));
@@ -275,8 +256,7 @@ public sealed partial class CoreManager : IDisposable {
         string? fatalErr = null, lastDiag = null; int tunLogReady = 0, tunRetrying = 0, startState = 0, earlyCode = 0;
         string EarlyErr() => Volatile.Read(ref fatalErr) ?? $"Core exited early (code {Volatile.Read(ref earlyCode)}).";
         bool TryEarly(int c) {
-            if (Interlocked.CompareExchange(ref startState, 2, 0) != 0) return false;
-            Volatile.Write(ref earlyCode, c); return true;
+            if (Interlocked.CompareExchange(ref startState, 2, 0) != 0) return false; Volatile.Write(ref earlyCode, c); return true;
         }
         void HandleLine(string? raw) {
             if (string.IsNullOrEmpty(raw)) return; var clean = StripAnsi(raw);
@@ -288,10 +268,8 @@ public sealed partial class CoreManager : IDisposable {
             if (!json && clean.Contains("Start Tun interface timeout", IC)) Volatile.Write(ref tunRetrying, 1);
             if (json ? EqIc(evt, "fatal") : IsFatalStartupLine(clean, enableTun))
                 Interlocked.CompareExchange(ref fatalErr, disp, null);
-            if (enableTun && (json ? EqIc(evt, "tun_ready")
-                : clean.Contains("[TUN]", IC) && clean.Contains("Tun adapter listening at:", IC))) {
-                Volatile.Write(ref tunRetrying, 0); Volatile.Write(ref tunLogReady, 1);
-            }
+            if (enableTun && (json ? EqIc(evt, "tun_ready") : clean.Contains("[TUN]", IC) && clean.Contains("Tun adapter listening at:", IC)))
+                { Volatile.Write(ref tunRetrying, 0); Volatile.Write(ref tunLogReady, 1); }
         }
         if (enableTun) {
             Volatile.Write(ref _helperLineHandler, HandleLine);
@@ -327,8 +305,7 @@ public sealed partial class CoreManager : IDisposable {
                 }
                 var portsOk = Win32Native.AreLoopbackTcpPortsListening(mixedPort, clashApiPort, ProcessId ?? 0)
                     ? (lastMixed = lastApi = true)
-                    : (lastMixed = await CA(IsPortOpenAsync(mixedPort, 80)))
-                        && (lastApi = await CA(IsPortOpenAsync(clashApiPort, 80)));
+                    : (lastMixed = await CA(IsPortOpenAsync(mixedPort, 80))) && (lastApi = await CA(IsPortOpenAsync(clashApiPort, 80)));
                 var tunOk = !enableTun || Volatile.Read(ref tunLogReady) != 0;
                 if (!tunOk && portsOk && !(tunOk = TunAdapterService.HasActiveTunInterface()) && Volatile.Read(ref tunRetrying) == 0
                     && await CA(TryAsync(() => apiClient.GetConfigsAsync(1500, ct))) is { } cfg)
@@ -363,10 +340,8 @@ public sealed partial class CoreManager : IDisposable {
     private void AppendStructuredLog(DateTimeOffset ts, string level, string line) {
         var entry = new LogEntry { Sequence = Interlocked.Increment(ref _logSeq), Timestamp = ts, Level = level,
             Line = line.Length <= 2048 ? line : line[..2048] };
-        lock (_logLock) {
-            _logs[(_logHead + _logCount) % MaxLogs] = entry;
-            if (_logCount < MaxLogs) _logCount++; else _logHead = (_logHead + 1) % MaxLogs;
-        }
+        lock (_logLock) { _logs[(_logHead + _logCount) % MaxLogs] = entry;
+            if (_logCount < MaxLogs) _logCount++; else _logHead = (_logHead + 1) % MaxLogs; }
         LogAdded?.Invoke(entry);
     }
     public List<LogEntry> GetRecentLogs() { lock (_logLock) {
@@ -404,8 +379,7 @@ public sealed partial class CoreManager : IDisposable {
                 Combine(RuntimeDirectory, "bin", "mihomo.exe")];
             var hasLeg = Directory.Exists(legDir) || bins.Any(File.Exists) || File.Exists(Combine(CoreDataDirectory, "country.mmdb"))
                 || File.Exists(Combine(RuntimeDirectory, "country.mmdb"));
-            if (Directory.Exists(legDir) && (new DirectoryInfo(legDir).Attributes & FileAttributes.ReparsePoint) == 0)
-                Directory.Delete(legDir, true);
+            if (Directory.Exists(legDir) && (new DirectoryInfo(legDir).Attributes & FileAttributes.ReparsePoint) == 0) Directory.Delete(legDir, true);
             foreach (var p in bins) Fu.TryDelete(p);
             foreach (var f in RetFiles) { Fu.TryDelete(Combine(CoreDataDirectory, f)); Fu.TryDelete(Combine(RuntimeDirectory, f)); }
             if (hasLeg) foreach (var f in (ReadOnlySpan<string>)["geoip.dat", "geosite.dat", "geodata-meta.json"])
@@ -413,8 +387,6 @@ public sealed partial class CoreManager : IDisposable {
             File.WriteAllText(marker, "1\n");
         });
     }
-    public void Dispose() {
-        StopAsync().GetAwaiter().GetResult(); _tunHelper.Dispose();
-        if (Interlocked.Exchange(ref _jobHandle, 0) is not 0 and var job) Win32Native.CloseHandle(job);
-    }
+    public void Dispose() { StopAsync().GetAwaiter().GetResult(); _tunHelper.Dispose();
+        if (Interlocked.Exchange(ref _jobHandle, 0) is not 0 and var job) Win32Native.CloseHandle(job); }
 }

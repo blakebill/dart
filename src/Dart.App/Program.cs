@@ -33,11 +33,9 @@ public static partial class Program {
         }
     }
 
-    private static string? FindCliValue(string[] parts, string flag) {
-        for (var i = 0; i < parts.Length - 1; i++)
-            if (string.Equals(parts[i], flag, StringComparison.OrdinalIgnoreCase)) return parts[i + 1].Trim('"');
-        return null;
-    }
+    private static string? FindCliValue(string[] parts, string flag) =>
+        Array.FindIndex(parts, a => a.Equals(flag, StringComparison.OrdinalIgnoreCase)) is >= 0 and var i && i + 1 < parts.Length
+            ? parts[i + 1].Trim('"') : null;
 
     [STAThread]
     public static int Main(string[] args) {
@@ -49,42 +47,34 @@ public static partial class Program {
         string? reportPath = null, customDataDir = FindCliValue(args, "--data-dir"), initialTab = FindCliValue(args, "--tab");
         for (var i = 0; i < args.Length; i++) {
             var arg = args[i];
-            if (string.Equals(arg, "--ui-selftest", StringComparison.OrdinalIgnoreCase)) {
+            if (arg.Equals("--ui-selftest", StringComparison.OrdinalIgnoreCase)) {
                 uiSelfTestMode = true;
                 if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal)) reportPath = args[++i];
             } else if (arg.StartsWith("--ui-selftest=", StringComparison.OrdinalIgnoreCase))
                 (uiSelfTestMode, reportPath) = (true, arg["--ui-selftest=".Length..].Trim('"'));
-            else if (string.Equals(arg, "--hidden", StringComparison.OrdinalIgnoreCase)) startHidden = true;
+            else if (arg.Equals("--hidden", StringComparison.OrdinalIgnoreCase)) startHidden = true;
         }
+        if (!uiSelfTestMode) try {
+            VelopackApp.Build().SetArgs(args).OnAfterInstallFastCallback(v => OnAfterInstall(v.ToString()))
+                .OnAfterUpdateFastCallback(v => OnAfterUpdate(v.ToString())).OnBeforeUninstallFastCallback(v => OnBeforeUninstall(v.ToString()))
+                .OnFirstRun(v => OnFirstRun(v.ToString())).Run();
+        } catch (Exception ex) { Log($"Velopack initialization warning: {ex.Message}"); }
 
-        if (!uiSelfTestMode)
-            try {
-                VelopackApp.Build().SetArgs(args)
-                    .OnAfterInstallFastCallback(v => OnAfterInstall(v.ToString()))
-                    .OnAfterUpdateFastCallback(v => OnAfterUpdate(v.ToString()))
-                    .OnBeforeUninstallFastCallback(v => OnBeforeUninstall(v.ToString()))
-                    .OnFirstRun(v => OnFirstRun(v.ToString())).Run();
-            } catch (Exception ex) { Log($"Velopack initialization warning: {ex.Message}"); }
-
-        AdminService.WaitForPreviousInstanceIfRequested(args);
-        string? autoSelfTestDir = null;
+        AdminService.WaitForPreviousInstanceIfRequested(args); string? autoSelfTestDir = null;
         if (uiSelfTestMode && string.IsNullOrWhiteSpace(customDataDir)) {
             customDataDir = autoSelfTestDir = Path.Combine(Path.GetTempPath(), $"dart-ui-selftest-{Guid.NewGuid():N}");
             Directory.CreateDirectory(autoSelfTestDir);
         }
-
         var scopeSuffix = string.IsNullOrWhiteSpace(customDataDir)
             ? "" : "_" + FileUtils.Sha256Hex(Path.GetFullPath(customDataDir))[..12];
         WinRT.ComWrappersSupport.InitializeComWrappers();
         _showWindowEvent = CreateOrOpenCrossElevationEvent(AppConstants.ShowWindowEventName + scopeSuffix);
         if (!uiSelfTestMode && DecideRedirection(scopeSuffix, startHidden)) { _showWindowEvent?.Dispose(); return 0; }
         if (!uiSelfTestMode) AppNotificationService.InitializeEarly(!string.IsNullOrWhiteSpace(customDataDir));
-
         var resolvedTab = !string.IsNullOrWhiteSpace(_coldNotificationTab) ? _coldNotificationTab : initialTab; var exitCode = 0;
         try {
             Application.Start(_ => {
-                var ctx = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
-                SynchronizationContext.SetSynchronizationContext(ctx);
+                SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
                 var app = new App(startHidden, _showWindowEvent, customDataDir, resolvedTab, uiSelfTestMode, reportPath);
                 lock (ActivationGate) _runningApp = app;
             });
@@ -98,7 +88,6 @@ public static partial class Program {
 
     private static SecurityIdentifier[] OwnerSids() =>
         WindowsIdentity.GetCurrent().User is { } cur ? [cur, BuiltinAdminsSid] : [BuiltinAdminsSid];
-
     private static EventWaitHandle? CreateOrOpenCrossElevationEvent(string name) {
         try {
             var sec = new EventWaitHandleSecurity();
@@ -113,7 +102,6 @@ public static partial class Program {
             return null;
         } catch { try { return new EventWaitHandle(false, EventResetMode.AutoReset, name); } catch { return null; } }
     }
-
     private static bool TryAcquireCrossElevationMutex(string name, out Mutex? mutex) {
         mutex = null;
         static bool Keep(Mutex m, bool created, out Mutex? t) { t = created ? m : null; if (!created) m.Dispose(); return created; }
@@ -127,35 +115,26 @@ public static partial class Program {
             catch (UnauthorizedAccessException) { return false; } catch { return true; }
         }
     }
-
     private static bool TryGetNotificationTab(AppActivationArguments args, out string? tab) {
-        if (args.Kind == ExtendedActivationKind.AppNotification &&
-            args.Data is AppNotificationActivatedEventArgs { Arguments: { } dict } &&
+        if (args.Kind == ExtendedActivationKind.AppNotification && args.Data is AppNotificationActivatedEventArgs { Arguments: { } dict } &&
             dict.TryGetValue("tab", out var parsed) && !string.IsNullOrWhiteSpace(parsed)) { tab = parsed; return true; }
         tab = null; return false;
     }
-
     private static bool AcquireFallbackMutexOrSignal(string mutexName, bool startHidden) {
         if (TryAcquireCrossElevationMutex(mutexName, out _fallbackMutex)) return false;
-        if (!startHidden) TryIgnore(() => _showWindowEvent?.Set());
-        return true;
+        if (!startHidden) TryIgnore(() => _showWindowEvent?.Set()); return true;
     }
-
     private static bool DecideRedirection(string scopeSuffix, bool startHidden) {
         string key = "DartNetworkControl_Instance" + scopeSuffix, mutexName = AppConstants.SingleInstanceMutexName + scopeSuffix;
         try {
-            var activatedArgs = AppInstance.GetCurrent().GetActivatedEventArgs();
-            var keyInstance = AppInstance.FindOrRegisterForKey(key);
+            var activatedArgs = AppInstance.GetCurrent().GetActivatedEventArgs(); var keyInstance = AppInstance.FindOrRegisterForKey(key);
             if (keyInstance.IsCurrent) {
                 if (TryGetNotificationTab(activatedArgs, out var coldTab)) _coldNotificationTab = coldTab;
-                keyInstance.Activated += OnAppInstanceActivated;
-                return AcquireFallbackMutexOrSignal(mutexName, startHidden);
+                keyInstance.Activated += OnAppInstanceActivated; return AcquireFallbackMutexOrSignal(mutexName, startHidden);
             }
-            if (!startHidden) RedirectActivationTo(activatedArgs, keyInstance);
-            return true;
+            if (!startHidden) RedirectActivationTo(activatedArgs, keyInstance); return true;
         } catch { return AcquireFallbackMutexOrSignal(mutexName, startHidden); }
     }
-
     private static void RedirectActivationTo(AppActivationArguments args, AppInstance keyInstance) {
         var done = new ManualResetEvent(false); int refs = 2, redirectedOk = 0;
         void Release() { if (Interlocked.Decrement(ref refs) == 0) done.Dispose(); }
@@ -174,7 +153,6 @@ public static partial class Program {
             if (Volatile.Read(ref redirectedOk) == 0) TryIgnore(() => _showWindowEvent?.Set());
         } finally { Release(); }
     }
-
     private static void OnAppInstanceActivated(object? sender, AppActivationArguments args) {
         string? requestedTab = null;
         TryIgnore(() => {
@@ -186,8 +164,7 @@ public static partial class Program {
         App? app;
         lock (ActivationGate) if ((app = _runningApp) == null) {
             _hasPendingActivation = true;
-            if (!string.IsNullOrWhiteSpace(requestedTab)) _pendingActivationTab = requestedTab;
-            return;
+            if (!string.IsNullOrWhiteSpace(requestedTab)) _pendingActivationTab = requestedTab; return;
         }
         app.ShowMainWindow(requestedTab);
     }

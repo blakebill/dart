@@ -2,7 +2,7 @@ param(
     [string]$FletchVersion = $env:FLETCH_VERSION,
     [string]$FletchRepo = $(if ($env:FLETCH_REPO) { $env:FLETCH_REPO } else { "blakebill/fletch" }),
     [string]$FletchRulesRepo = $(if ($env:FLETCH_RULES_REPO) { $env:FLETCH_RULES_REPO } else { "blakebill/fletch-rules" }),
-    [string]$Arch = $(if ($env:CORE_ARCH) { $env:CORE_ARCH } else { "amd64" }),
+    [string]$Arch = $env:CORE_ARCH,
     [string]$GitHubToken = "",
     [switch]$AllowMissingFgd
 )
@@ -12,6 +12,26 @@ $ProgressPreference = "SilentlyContinue"
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch { }
+
+$hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -ieq "ARM64")
+$hostArch = if ($hostIsArm64) { "arm64" } else { "x64" }
+$rawArch = if (-not [string]::IsNullOrWhiteSpace($Arch)) { $Arch.Trim().ToLowerInvariant() } else { $hostArch }
+switch ($rawArch) {
+    { $_ -in @("x64", "amd64", "x86_64", "win-x64") } {
+        $archNorm = "x64"
+        $fletchArch = "amd64"
+        $expectedPeMachine = [uint16]0x8664
+    }
+    { $_ -in @("arm64", "aarch64", "win-arm64") } {
+        $archNorm = "arm64"
+        $fletchArch = "arm64"
+        $expectedPeMachine = [uint16]0xAA64
+    }
+    default {
+        throw "Unsupported architecture '$Arch'. Supported values: x64 (amd64) or arm64 (aarch64)."
+    }
+}
+$canExecTarget = ($archNorm -eq $hostArch) -or ($hostArch -eq "arm64")
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BinDir = Join-Path $RepoRoot "bin"
 $FletchDir = Join-Path $BinDir "fletch"
@@ -58,6 +78,34 @@ function Assert-Sha256($path, $expected) {
     }
 }
 
+function Assert-PeMachine([string]$Path, [uint16]$ExpectedMachine, [string]$Label) {
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        if ($fs.Length -lt 64) { throw "$Label is too small to be a valid PE executable." }
+        $hdr = New-Object byte[] 64
+        $read = $fs.Read($hdr, 0, 64)
+        if ($read -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
+            throw "$Label does not have a valid MZ executable header."
+        }
+        $peOff = [BitConverter]::ToInt32($hdr, 0x3C)
+        if ($peOff -lt 64 -or $peOff -gt ($fs.Length - 6)) {
+            throw "$Label has an invalid PE header offset ($peOff)."
+        }
+        [void]$fs.Seek($peOff, [System.IO.SeekOrigin]::Begin)
+        $pe = New-Object byte[] 6
+        $peRead = $fs.Read($pe, 0, 6)
+        if ($peRead -lt 6 -or $pe[0] -ne 0x50 -or $pe[1] -ne 0x45 -or $pe[2] -ne 0 -or $pe[3] -ne 0) {
+            throw "$Label does not have a valid PE signature."
+        }
+        $machine = [BitConverter]::ToUInt16($pe, 4)
+        if ($machine -ne $ExpectedMachine) {
+            throw ("{0} architecture mismatch: expected PE machine 0x{1:X4}, got 0x{2:X4}." -f $Label, $ExpectedMachine, $machine)
+        }
+    } finally {
+        $fs.Dispose()
+    }
+}
+
 function Invoke-GitHubJson([string]$Uri) {
     try {
         return Invoke-RestMethod -Uri $Uri -Headers $Headers
@@ -96,11 +144,11 @@ try {
     } | Select-Object -First 1
 
     if (-not $selectedFletch) {
-        throw "No matching stable $FletchRepo release found (expected tag vX.Y.Z with asset fletch-windows-$Arch-vX.Y.Z.zip)."
+        throw "No matching stable $FletchRepo release found (expected tag vX.Y.Z with asset fletch-windows-$fletchArch-vX.Y.Z.zip)."
     }
 
     $fletchVer = $selectedFletch.tag_name.TrimStart('v')
-    $fletchZipName = "fletch-windows-$Arch-v$fletchVer.zip"
+    $fletchZipName = "fletch-windows-$fletchArch-v$fletchVer.zip"
     $fletchZipAsset = $selectedFletch.assets | Where-Object { $_.name -eq $fletchZipName } | Select-Object -First 1
     if (-not $fletchZipAsset) {
         throw "Asset $fletchZipName not found in $FletchRepo release $($selectedFletch.tag_name)."
@@ -123,22 +171,30 @@ try {
 
     $fletchTarget = Join-Path $FletchDir "fletch.exe"
     Copy-Item $fletchExeFile.FullName $fletchTarget -Force
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $fletchVerOut = @(& $fletchTarget --version 2>&1)
-    $fletchVerCode = $LASTEXITCODE
-    $ErrorActionPreference = $prevEap
-    $fletchVerLine = [string]($fletchVerOut | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
-    if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($fletchVerLine)) {
-        throw "Extracted fletch.exe failed self-check (--version exit code $fletchVerCode)."
+    Assert-PeMachine -Path $fletchTarget -ExpectedMachine $expectedPeMachine -Label "Extracted fletch.exe ($fletchArch)"
+
+    $fletchExecForGeo = $fletchTarget
+    if ($canExecTarget) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $fletchVerOut = @(& $fletchTarget --version 2>&1)
+        $fletchVerCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        $fletchVerLine = [string]($fletchVerOut | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
+        if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($fletchVerLine)) {
+            throw "Extracted fletch.exe failed self-check (--version exit code $fletchVerCode)."
+        }
+    } else {
+        $fletchVerLine = "Fletch v$fletchVer ($fletchArch cross-fetch; PE 0x$($expectedPeMachine.ToString('X4')) verified)"
     }
     $fletchExeSha = (Get-FileHash -Path $fletchTarget -Algorithm SHA256).Hash.ToLowerInvariant()
-    Write-Host "Bundled Fletch v$fletchVer in $FletchDir ($fletchVerLine | sha256=$fletchExeSha)"
+    Write-Host "Bundled Fletch v$fletchVer ($fletchArch) in $FletchDir ($fletchVerLine | sha256=$fletchExeSha)"
 
     $components += [ordered]@{
         type = "application"
         name = "fletch"
         version = $fletchVer
+        arch = $fletchArch
         repository = "https://github.com/$FletchRepo"
         asset = $fletchZipName
         assetSha256 = $fletchSha
@@ -147,6 +203,28 @@ try {
 
     # Fetch prebuilt unified 4-in-1 fletch.fgd.zst from blakebill/fletch-rules
     try {
+        if (-not $canExecTarget) {
+            $hostFletchArch = if ($hostArch -eq "arm64") { "arm64" } else { "amd64" }
+            $hostPeMachine = if ($hostArch -eq "arm64") { [uint16]0xAA64 } else { [uint16]0x8664 }
+            $hostZipName = "fletch-windows-$hostFletchArch-v$fletchVer.zip"
+            $hostZipAsset = $selectedFletch.assets | Where-Object { $_.name -eq $hostZipName } | Select-Object -First 1
+            if (-not $hostZipAsset) {
+                throw "Host helper asset $hostZipName not found in $FletchRepo release $($selectedFletch.tag_name) for cross-arch fletch.fgd unpack."
+            }
+            $hostSha = Get-AssetSha256 $hostZipAsset $selectedFletch
+            $hostStage = Join-Path $stageDir "host-fletch"
+            New-Item -ItemType Directory -Force -Path $hostStage | Out-Null
+            $hostZipPath = Join-Path $hostStage $hostZipName
+            Write-Host "Downloading host helper $hostZipName for cross-arch GeoData unpack..."
+            Invoke-WebRequest -Uri $hostZipAsset.browser_download_url -OutFile $hostZipPath -Headers @{ "User-Agent" = "dart-build" }
+            Assert-Sha256 $hostZipPath $hostSha
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($hostZipPath, $hostStage)
+            $hostExeFile = Get-ChildItem -Path $hostStage -Filter "fletch*.exe" -Recurse | Select-Object -First 1
+            if (-not $hostExeFile) { throw "Host helper fletch.exe not found inside $hostZipName." }
+            Assert-PeMachine -Path $hostExeFile.FullName -ExpectedMachine $hostPeMachine -Label "Host helper fletch.exe"
+            $fletchExecForGeo = $hostExeFile.FullName
+        }
+
         Write-Host "Resolving $FletchRulesRepo release for Fletch GeoData..."
         $rulesRel = Invoke-GitHubJson "https://api.github.com/repos/$FletchRulesRepo/releases/latest"
         $zstAsset = $rulesRel.assets | Where-Object { $_.name -eq "fletch.fgd.zst" } | Select-Object -First 1
@@ -161,7 +239,7 @@ try {
         $fgdOut = Join-Path $FletchDir "fletch.fgd"
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        $unpackLines = @(& $fletchTarget geodata unpack $zstPath -o $fgdOut 2>&1)
+        $unpackLines = @(& $fletchExecForGeo geodata unpack $zstPath -o $fgdOut 2>&1)
         $unpackCode = $LASTEXITCODE
         $ErrorActionPreference = $prevEap
         if ($unpackLines) { Write-Host ($unpackLines -join "`n") }
@@ -169,7 +247,7 @@ try {
 
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        $inspectLines = @(& $fletchTarget geodata inspect $fgdOut 2>&1)
+        $inspectLines = @(& $fletchExecForGeo geodata inspect $fgdOut 2>&1)
         $inspectCode = $LASTEXITCODE
         $ErrorActionPreference = $prevEap
         $inspectText = ($inspectLines | ForEach-Object { [string]$_ }) -join "`n"

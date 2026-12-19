@@ -1,5 +1,6 @@
 param(
     [string]$Version = "",
+    [string]$Arch = "",
     [switch]$NativeAot,
     [switch]$CoreClr,
     [switch]$SkipTests,
@@ -18,6 +19,35 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $useNativeAot = -not $CoreClr
+
+$hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -ieq "ARM64")
+$hostArch = if ($hostIsArm64) { "arm64" } else { "x64" }
+$rawArch = if (-not [string]::IsNullOrWhiteSpace($Arch)) { $Arch.Trim().ToLowerInvariant() } else { $hostArch }
+switch ($rawArch) {
+    { $_ -in @("x64", "amd64", "x86_64", "win-x64") } {
+        $archNorm = "x64"
+        $fletchArch = "amd64"
+        $rid = "win-x64"
+        $msbuildPlatform = "x64"
+        $rustTarget = "x86_64-pc-windows-msvc"
+        $velopackChannel = "win"
+        $expectedPeMachine = [uint16]0x8664
+    }
+    { $_ -in @("arm64", "aarch64", "win-arm64") } {
+        $archNorm = "arm64"
+        $fletchArch = "arm64"
+        $rid = "win-arm64"
+        $msbuildPlatform = "ARM64"
+        $rustTarget = "aarch64-pc-windows-msvc"
+        $velopackChannel = "win-arm64"
+        $expectedPeMachine = [uint16]0xAA64
+    }
+    default {
+        throw "Unsupported architecture '$Arch'. Supported values: x64 (amd64) or arm64 (aarch64)."
+    }
+}
+$canExecTarget = ($archNorm -eq $hostArch) -or ($hostArch -eq "arm64")
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PublishDir = Join-Path $RepoRoot "publish\Dart"
 $ReleaseDir = Join-Path $RepoRoot "release"
@@ -26,6 +56,57 @@ $FletchDir = Join-Path $BinDir "fletch"
 $FletchExe = Join-Path $FletchDir "fletch.exe"
 $FletchFgd = Join-Path $FletchDir "fletch.fgd"
 $IconPath = Join-Path $RepoRoot "build\icon.ico"
+
+function Assert-PeMachine {
+    param([string]$Path, [uint16]$ExpectedMachine, [string]$Label)
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        if ($fs.Length -lt 64) { throw "$Label is too small to be a valid PE executable." }
+        $hdr = New-Object byte[] 64
+        $read = $fs.Read($hdr, 0, 64)
+        if ($read -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
+            throw "$Label does not have a valid MZ executable header."
+        }
+        $peOff = [BitConverter]::ToInt32($hdr, 0x3C)
+        if ($peOff -lt 64 -or $peOff -gt ($fs.Length - 6)) {
+            throw "$Label has an invalid PE header offset ($peOff)."
+        }
+        [void]$fs.Seek($peOff, [System.IO.SeekOrigin]::Begin)
+        $pe = New-Object byte[] 6
+        $peRead = $fs.Read($pe, 0, 6)
+        if ($peRead -lt 6 -or $pe[0] -ne 0x50 -or $pe[1] -ne 0x45 -or $pe[2] -ne 0 -or $pe[3] -ne 0) {
+            throw "$Label does not have a valid PE signature."
+        }
+        $machine = [BitConverter]::ToUInt16($pe, 4)
+        if ($machine -ne $ExpectedMachine) {
+            throw ("{0} architecture mismatch: expected PE machine 0x{1:X4}, got 0x{2:X4}." -f $Label, $ExpectedMachine, $machine)
+        }
+    } finally {
+        $fs.Dispose()
+    }
+}
+
+function Test-FgdHeaderHasAsn {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return $false }
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        if ($fs.Length -lt 64) { return $false }
+        $h = New-Object byte[] 64
+        if ($fs.Read($h, 0, 64) -lt 64) { return $false }
+        if ($h[0] -ne 0x46 -or $h[1] -ne 0x47 -or $h[2] -ne 0x44) { return $false }
+        if ($h[3] -lt 2) { return $false }
+        $flags = [BitConverter]::ToUInt32($h, 4)
+        $decl = [BitConverter]::ToUInt64($h, 32)
+        $asnOff = [BitConverter]::ToUInt64($h, 52)
+        $asnLen = [BitConverter]::ToUInt32($h, 60)
+        if ($decl -ne [uint64]$fs.Length) { return $false }
+        if (($flags -band [uint32]1) -eq 0) { return $false }
+        return ($asnOff -ge 64) -and ($asnLen -ge 32) -and ($asnOff -le $decl) -and ($asnLen -le ($decl - $asnOff))
+    } finally {
+        $fs.Dispose()
+    }
+}
 
 function Resolve-LocalFletchSourceDir {
     param([string]$ExplicitDir)
@@ -56,6 +137,7 @@ function Resolve-LocalFletchSourceDir {
 function Update-BinManifestFletchEntry {
     param(
         [string]$FletchVersionStr,
+        [string]$FletchArchStr,
         [string]$FletchSha256,
         [string]$SourceLabel
     )
@@ -64,6 +146,7 @@ function Update-BinManifestFletchEntry {
         type = "application"
         name = "fletch"
         version = $FletchVersionStr
+        arch = $FletchArchStr
         repository = "https://github.com/blakebill/fletch"
         asset = $SourceLabel
         assetSha256 = $FletchSha256
@@ -122,7 +205,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 
 $bundleModeLabel = if ($NoBundleCore) { "No bundled core (online on-demand)" } else { "Fletch bundled" }
-Write-Host "=== Building Dart Network Control v$Version [$bundleModeLabel] ===" -ForegroundColor Cyan
+Write-Host "=== Building Dart Network Control v$Version ($rid) [$bundleModeLabel] ===" -ForegroundColor Cyan
 
 # [1/6] Synchronize bundled Fletch core & GeoData (GitHub Release first; -BuildFletch overrides with local Cargo build; -SkipFetchCore reuses local bin/; -NoBundleCore skips bundling core)
 $fletchSourceLabel = ""
@@ -139,12 +222,18 @@ if ($BuildFletch) {
         throw "Rust toolchain (cargo) not found on PATH; cannot run -BuildFletch."
     }
 
-    Write-Host "[1/6] Building Fletch core from local source ($resolvedFletchSrc)..." -ForegroundColor Yellow
+    $cargoArgs = @("build", "--release")
+    $useExplicitRustTarget = ($archNorm -ne $hostArch)
+    if ($useExplicitRustTarget) {
+        $cargoArgs += @("--target", $rustTarget)
+    }
+
+    Write-Host "[1/6] Building Fletch core ($fletchArch) from local source ($resolvedFletchSrc)..." -ForegroundColor Yellow
     Push-Location $resolvedFletchSrc
     try {
-        & cargo build --release
+        & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release failed with exit code $LASTEXITCODE."
+            throw "cargo $($cargoArgs -join ' ') failed with exit code $LASTEXITCODE."
         }
         $localGitRev = ""
         $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
@@ -163,7 +252,11 @@ if ($BuildFletch) {
         Pop-Location
     }
 
-    $builtFletchExe = Join-Path $resolvedFletchSrc "target\release\fletch.exe"
+    $builtFletchExe = if ($useExplicitRustTarget) {
+        Join-Path $resolvedFletchSrc "target\$rustTarget\release\fletch.exe"
+    } else {
+        Join-Path $resolvedFletchSrc "target\release\fletch.exe"
+    }
     if (-not (Test-Path $builtFletchExe)) {
         throw "Expected compiled binary not found: $builtFletchExe"
     }
@@ -172,38 +265,55 @@ if ($BuildFletch) {
     Copy-Item -Path $builtFletchExe -Destination $FletchExe -Force
     $fletchSourceLabel = if ($localGitRev) { "Local Cargo Build ($resolvedFletchSrc @ $localGitRev)" } else { "Local Cargo Build ($resolvedFletchSrc)" }
 } elseif (-not $SkipFetchCore) {
-    $fetchParams = @{}
+    $fetchParams = @{ Arch = $fletchArch }
     if (-not [string]::IsNullOrWhiteSpace($FletchVersion)) { $fetchParams["FletchVersion"] = $FletchVersion }
     if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $fetchParams["GitHubToken"] = $GitHubToken }
 
-    Write-Host "[1/6] Fetching latest Fletch core and GeoData from GitHub Releases..." -ForegroundColor Yellow
+    Write-Host "[1/6] Fetching latest Fletch core ($fletchArch) and GeoData from GitHub Releases..." -ForegroundColor Yellow
     & (Join-Path $PSScriptRoot "fetch-core.ps1") @fetchParams
     $fletchSourceLabel = if (-not [string]::IsNullOrWhiteSpace($FletchVersion)) {
-        "GitHub Release (blakebill/fletch $FletchVersion)"
+        "GitHub Release (blakebill/fletch $FletchVersion, $fletchArch)"
     } else {
-        "GitHub Release (blakebill/fletch latest)"
+        "GitHub Release (blakebill/fletch latest, $fletchArch)"
     }
 } else {
     Write-Host "[1/6] Reusing local cached Fletch core binary (-SkipFetchCore)..." -ForegroundColor DarkGray
     $fletchSourceLabel = "Local Cached (-SkipFetchCore)"
 }
 
-# Verify bundled Fletch binary, print exact version & SHA-256 fingerprint, and enforce optional version check
+# Verify bundled Fletch binary architecture, print exact version & SHA-256 fingerprint, and enforce optional version check
 if (-not (Test-Path $FletchExe)) {
     throw "Bundled Fletch core not found: $FletchExe. Omit -SkipFetchCore to download latest GitHub Release, or pass -BuildFletch to compile locally."
 }
+Assert-PeMachine -Path $FletchExe -ExpectedMachine $expectedPeMachine -Label "Bundled fletch.exe ($fletchArch)"
 
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-$fletchVerLines = @(& $FletchExe --version 2>&1)
-$fletchVerCode = $LASTEXITCODE
-$ErrorActionPreference = $prevEap
-$fletchVerRaw = [string]($fletchVerLines | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
-if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($fletchVerRaw)) {
-    throw "Bundled fletch.exe failed self-check (--version exit code $fletchVerCode)."
+if ($canExecTarget) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $fletchVerLines = @(& $FletchExe --version 2>&1)
+    $fletchVerCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    $fletchVerRaw = [string]($fletchVerLines | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
+    if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($fletchVerRaw)) {
+        throw "Bundled fletch.exe failed self-check (--version exit code $fletchVerCode)."
+    }
+    $fletchVersionLine = ([string]$fletchVerRaw).Trim()
+    $parsedFletchVer = if ($fletchVersionLine -match 'Fletch\s+v?([0-9]+\.[0-9]+\.[0-9]+[^\s]*)') { $Matches[1] } else { $fletchVersionLine }
+} else {
+    $parsedFletchVer = ""
+    $manifestPathCheck = Join-Path $BinDir "manifest.json"
+    if (Test-Path $manifestPathCheck) {
+        try {
+            $mDoc = Get-Content -Path $manifestPathCheck -Raw -Encoding UTF8 | ConvertFrom-Json
+            $fc = $mDoc.components | Where-Object { $_ -and $_.name -eq "fletch" } | Select-Object -First 1
+            if ($fc -and -not [string]::IsNullOrWhiteSpace([string]$fc.version)) {
+                $parsedFletchVer = ([string]$fc.version).TrimStart('v')
+            }
+        } catch { }
+    }
+    $verDisplay = if (-not [string]::IsNullOrWhiteSpace($parsedFletchVer)) { "v$parsedFletchVer" } else { "cross-build" }
+    $fletchVersionLine = "Fletch $verDisplay ($fletchArch; PE 0x$($expectedPeMachine.ToString('X4')) verified)"
 }
-$fletchVersionLine = ([string]$fletchVerRaw).Trim()
-$parsedFletchVer = if ($fletchVersionLine -match 'Fletch\s+v?([0-9]+\.[0-9]+\.[0-9]+[^\s]*)') { $Matches[1] } else { $fletchVersionLine }
 $fletchInfo = Get-Item $FletchExe
 $fletchSha256 = (Get-FileHash -Path $FletchExe -Algorithm SHA256).Hash.ToLowerInvariant()
 $fletchSizeMb = [Math]::Round($fletchInfo.Length / 1MB, 2)
@@ -236,30 +346,42 @@ $fgdReason = if ($needBuildFgd) { "missing" } else { "" }
 $fgdHasAsn = $false
 
 if (-not $needBuildFgd) {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $inspectLines = @(& $FletchExe geodata inspect $FletchFgd 2>&1)
-    $inspectCode = $LASTEXITCODE
-    $ErrorActionPreference = $prevEap
-    $inspectText = ($inspectLines | ForEach-Object { [string]$_ }) -join "`n"
-    if ($inspectCode -ne 0) {
-        $needBuildFgd = $true
-        $fgdReason = "incompatible with current fletch.exe"
-    } else {
-        $fgdHasAsn = $inspectText -match '"has_asn"\s*:\s*true'
-        if ((-not $fgdHasAsn) -and (-not $SkipFetchCore)) {
+    if ($canExecTarget) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $inspectLines = @(& $FletchExe geodata inspect $FletchFgd 2>&1)
+        $inspectCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        $inspectText = ($inspectLines | ForEach-Object { [string]$_ }) -join "`n"
+        if ($inspectCode -ne 0) {
             $needBuildFgd = $true
-            $fgdReason = "missing ASN table in fletch.fgd"
+            $fgdReason = "incompatible with current fletch.exe"
+        } else {
+            $fgdHasAsn = $inspectText -match '"has_asn"\s*:\s*true'
+            if ((-not $fgdHasAsn) -and (-not $SkipFetchCore)) {
+                $needBuildFgd = $true
+                $fgdReason = "missing ASN table in fletch.fgd"
+            }
+        }
+    } else {
+        $fgdHasAsn = Test-FgdHeaderHasAsn -Path $FletchFgd
+        if (-not $fgdHasAsn) {
+            $needBuildFgd = $true
+            $fgdReason = "invalid header or missing ASN table in fletch.fgd"
         }
     }
 }
 
 if ($needBuildFgd) {
     if (-not $SkipFetchCore) {
-        Write-Host "[1/6] Downloading unified 4-in-1 fletch.fgd ($fgdReason)..." -ForegroundColor Yellow
-        $fgdArgs = @{ Download = $true }
-        if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $fgdArgs["GitHubToken"] = $GitHubToken }
-        & (Join-Path $PSScriptRoot "build-fgd.ps1") @fgdArgs
+        if ($canExecTarget) {
+            Write-Host "[1/6] Downloading unified 4-in-1 fletch.fgd ($fgdReason)..." -ForegroundColor Yellow
+            $fgdArgs = @{ Download = $true }
+            if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $fgdArgs["GitHubToken"] = $GitHubToken }
+            & (Join-Path $PSScriptRoot "build-fgd.ps1") @fgdArgs
+        } else {
+            throw "Pre-compiled bin\fletch\fletch.fgd needs refresh ($fgdReason), and cannot run target $fletchArch fletch.exe on $hostArch host. Run fetch-core.ps1 -Arch $fletchArch first."
+        }
     } else {
         Write-Warning "Pre-compiled bin\fletch\fletch.fgd needs refresh ($fgdReason), but -SkipFetchCore was specified."
     }
@@ -268,39 +390,50 @@ if ($needBuildFgd) {
 if (-not (Test-Path $FletchFgd)) {
     throw "Bundled unified GeoData missing: $FletchFgd. Run scripts/build-fgd.ps1 -Download or omit -SkipFetchCore (or pass -NoBundleCore)."
 }
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-$finalInspectLines = @(& $FletchExe geodata inspect $FletchFgd 2>&1)
-$finalInspectCode = $LASTEXITCODE
-$ErrorActionPreference = $prevEap
-$finalInspectText = ($finalInspectLines | ForEach-Object { [string]$_ }) -join "`n"
-if ($finalInspectCode -ne 0 -or ($finalInspectText -notmatch '"has_asn"\s*:\s*true')) {
-    throw "Bundled fletch.fgd failed integrity check (exit=$finalInspectCode, requires has_asn=true). Run scripts/build-fgd.ps1 -Download to refresh."
+if ($canExecTarget) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $finalInspectLines = @(& $FletchExe geodata inspect $FletchFgd 2>&1)
+    $finalInspectCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    $finalInspectText = ($finalInspectLines | ForEach-Object { [string]$_ }) -join "`n"
+    if ($finalInspectCode -ne 0 -or ($finalInspectText -notmatch '"has_asn"\s*:\s*true')) {
+        throw "Bundled fletch.fgd failed integrity check (exit=$finalInspectCode, requires has_asn=true). Run scripts/build-fgd.ps1 -Download to refresh."
+    }
+} else {
+    if (-not (Test-FgdHeaderHasAsn -Path $FletchFgd)) {
+        throw "Bundled fletch.fgd failed binary header check (requires FGD v2+ with has_asn=true)."
+    }
 }
 
 if ($BuildFletch) {
-    $manifestVer = if ($localGitRev) { "$parsedFletchVer-local+$localGitRev" } else { "$parsedFletchVer-local" }
-    Update-BinManifestFletchEntry -FletchVersionStr $manifestVer -FletchSha256 $fletchSha256 -SourceLabel "local-cargo-build"
+    $manifestVerBase = if (-not [string]::IsNullOrWhiteSpace($parsedFletchVer)) { $parsedFletchVer } else { "0.0.0" }
+    $manifestVer = if ($localGitRev) { "$manifestVerBase-local+$localGitRev" } else { "$manifestVerBase-local" }
+    Update-BinManifestFletchEntry -FletchVersionStr $manifestVer -FletchArchStr $fletchArch -FletchSha256 $fletchSha256 -SourceLabel "local-cargo-build"
 }
 }
 
 if (-not $SkipTests) {
-    Write-Host "[2/6] Running unit tests..." -ForegroundColor Yellow
-    dotnet test --project (Join-Path $RepoRoot "tests\Dart.Tests\Dart.Tests.csproj") -c Release -p:Platform=x64
-    if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE." }
+    if ($canExecTarget) {
+        Write-Host "[2/6] Running unit tests ($msbuildPlatform)..." -ForegroundColor Yellow
+        dotnet test --project (Join-Path $RepoRoot "tests\Dart.Tests\Dart.Tests.csproj") -c Release -p:Platform=$msbuildPlatform
+        if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE." }
+    } else {
+        Write-Warning "[2/6] Skipping unit tests during cross-architecture ($hostArch -> $archNorm) build; run tests on a native $archNorm host."
+    }
 }
 
 $publishModeLabel = if ($useNativeAot) { "NativeAOT" } else { "CoreCLR" }
-Write-Host "[3/6] Publishing self-contained WinUI 3 x64 app ($publishModeLabel)..." -ForegroundColor Yellow
+Write-Host "[3/6] Publishing self-contained WinUI 3 $archNorm app ($publishModeLabel)..." -ForegroundColor Yellow
 if (Test-Path $PublishDir) { Remove-Item -Recurse -Force $PublishDir }
 New-Item -ItemType Directory -Force -Path $PublishDir | Out-Null
 
 $publishArgs = @(
     "publish", (Join-Path $RepoRoot "src\Dart.App\Dart.App.csproj"),
     "-c", "Release",
-    "-r", "win-x64",
+    "-r", $rid,
     "--self-contained", "true",
-    "-p:Platform=x64",
+    "-p:Platform=$msbuildPlatform",
     "-p:Version=$Version",
     "-o", $PublishDir
 )
@@ -313,7 +446,7 @@ if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXIT
 # Strip debug symbol files from release publish directory to prevent ~100 MB PDB bloat in installers/ZIPs
 Get-ChildItem -Path $PublishDir -Filter "*.pdb" -Recurse -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
-Write-Host "[4/6] Creating portable archives (no-core & bundled)..." -ForegroundColor Yellow
+Write-Host "[4/6] Creating portable archives ($rid, no-core & bundled)..." -ForegroundColor Yellow
 if (Test-Path $ReleaseDir) { Remove-Item -Recurse -Force $ReleaseDir }
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
@@ -332,7 +465,7 @@ function New-ZipArchive {
 }
 
 # 4a. Clean portable archive without pre-bundled Fletch core or GeoData
-$portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64-nocore.zip"
+$portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid-nocore.zip"
 New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableNoCoreZip
 
 # 4b. Bundle bin/ (Fletch core + pre-compiled unified 4-in-1 fletch.fgd; pass -NoBundleCore to omit bundled core)
@@ -388,12 +521,12 @@ if ((-not $NoBundleCore) -and (Test-Path $BinDir)) {
 
 # 4c. Full portable archive (with bundled core unless -NoBundleCore was specified)
 if (-not $NoBundleCore) {
-    $portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.win-x64.zip"
+    $portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid.zip"
     New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableZip
 }
 
 if (-not $PortableOnly) {
-    Write-Host "[5/6] Building Velopack installer and delta packages..." -ForegroundColor Yellow
+    Write-Host "[5/6] Building Velopack installer and delta packages (channel=$velopackChannel, runtime=$rid)..." -ForegroundColor Yellow
 
     $useLocalTool = $false
     $globalVpk = Get-Command "vpk" -ErrorAction SilentlyContinue
@@ -429,8 +562,8 @@ if (-not $PortableOnly) {
     # Download previous Velopack release (if one exists) so vpk pack can compute delta patches
     $preExistingNupkgs = @()
     if (-not $SkipDeltaDownload -and -not [string]::IsNullOrWhiteSpace($PreviousReleaseRepo)) {
-        Write-Host "  Checking previous Velopack release from $PreviousReleaseRepo for delta generation..." -ForegroundColor DarkGray
-        $dlArgs = @("download", "github", "--repoUrl", $PreviousReleaseRepo, "--channel", "win", "--outputDir", $ReleaseDir)
+        Write-Host "  Checking previous Velopack release from $PreviousReleaseRepo (channel=$velopackChannel) for delta generation..." -ForegroundColor DarkGray
+        $dlArgs = @("download", "github", "--repoUrl", $PreviousReleaseRepo, "--channel", $velopackChannel, "--outputDir", $ReleaseDir)
         if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) {
             $dlArgs += @("--token", $GitHubToken)
         }
@@ -457,8 +590,8 @@ if (-not $PortableOnly) {
         "--packAuthors", "blakebill",
         "--mainExe", "Dart.exe",
         "--icon", $IconPath,
-        "--channel", "win",
-        "--runtime", "win-x64",
+        "--channel", $velopackChannel,
+        "--runtime", $rid,
         "--shortcuts", "Desktop,StartMenuRoot",
         "--noPortable",
         "--outputDir", $ReleaseDir
@@ -477,7 +610,7 @@ if (-not $PortableOnly) {
     }
 
     # Remove Velopack's duplicate portable zip and internal CLI upload state file
-    foreach ($extraFile in @("Dart-win-Portable.zip", "assets.win.json")) {
+    foreach ($extraFile in @("Dart-$velopackChannel-Portable.zip", "assets.$velopackChannel.json")) {
         $extraPath = Join-Path $ReleaseDir $extraFile
         if (Test-Path $extraPath) {
             Remove-Item -Force $extraPath
@@ -486,7 +619,7 @@ if (-not $PortableOnly) {
 }
 
 Write-Host "[6/6] Generating SHA256SUMS.txt and SBOM..." -ForegroundColor Yellow
-& (Join-Path $PSScriptRoot "release-metadata.ps1") -ReleaseDir $ReleaseDir -Version $Version -NoBundleCore:$NoBundleCore
+& (Join-Path $PSScriptRoot "release-metadata.ps1") -ReleaseDir $ReleaseDir -Version $Version -Arch $archNorm -NoBundleCore:$NoBundleCore
 
 Write-Host "`nRelease artifacts ready in ${ReleaseDir}:" -ForegroundColor Green
 if (-not $NoBundleCore) {

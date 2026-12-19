@@ -15,7 +15,22 @@ concurrency:
 
 jobs:
   build-and-test:
-    runs-on: windows-2025
+    name: Build & Test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            rid: win-x64
+            platform: x64
+            fletch_arch: amd64
+            runner: windows-2025
+          - arch: arm64
+            rid: win-arm64
+            platform: ARM64
+            fletch_arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     steps:
@@ -29,27 +44,40 @@ jobs:
         with:
           dotnet-version: '11.0.x'
 
-      - name: Restore dependencies
-        run: dotnet restore Dart.sln
+      - name: Restore dependencies (${{ matrix.rid }})
+        run: dotnet restore Dart.sln -r ${{ matrix.rid }}
 
-      - name: Download bundled Fletch and GeoData
+      - name: Download bundled Fletch (${{ matrix.fletch_arch }}) and GeoData
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/fetch-core.ps1
+        run: ./scripts/fetch-core.ps1 -Arch ${{ matrix.fletch_arch }}
 
-      - name: Build solution (Release x64)
-        run: dotnet build Dart.sln -c Release
+      - name: Build solution (Release ${{ matrix.platform }})
+        run: dotnet build Dart.sln -c Release -p:Platform=${{ matrix.platform }}
 
-      - name: Run unit tests
+      - name: Run unit tests (${{ matrix.platform }})
         run: dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release --no-build
 
       - name: Run WinUI 3 UI self-test (lifecycle, theme, i18n, 400-log perf)
         shell: pwsh
-        run: ./scripts/run-ui-selftest.ps1 -NoBuild
+        run: ./scripts/run-ui-selftest.ps1 -NoBuild -Arch ${{ matrix.arch }}
 
   native-aot-verify:
-    runs-on: windows-2025
+    name: NativeAOT Verify (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            rid: win-x64
+            platform: x64
+            runner: windows-2025
+          - arch: arm64
+            rid: win-arm64
+            platform: ARM64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     steps:
@@ -63,8 +91,8 @@ jobs:
         with:
           dotnet-version: '11.0.x'
 
-      - name: Publish NativeAOT (Release win-x64)
-        run: dotnet publish src/Dart.App/Dart.App.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -p:EnableNativeAot=true -o publish/aot
+      - name: Publish NativeAOT (Release ${{ matrix.rid }})
+        run: dotnet publish src/Dart.App/Dart.App.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:Platform=${{ matrix.platform }} -p:EnableNativeAot=true -o publish/aot
 
       - name: Run WinUI 3 UI self-test (NativeAOT binary)
         shell: pwsh

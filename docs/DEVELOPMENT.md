@@ -6,7 +6,7 @@ This guide covers environment setup, building, debugging, testing, packaging, an
 
 | Tool / SDK | Requirement | Purpose |
 | --- | --- | --- |
-| Windows | Windows 10 (19041+) or Windows 11 (`x64`) | Required for WinUI 3 / Windows App SDK & Win32 P/Invoke |
+| Windows | Windows 10 (19041+) or Windows 11 (`x64` / `ARM64`) | Required for WinUI 3 / Windows App SDK & Win32 P/Invoke |
 | .NET SDK | `.NET 11` (`11.0.100+`, pinned in `global.json` with `rollForward: latestFeature`) | Compiling `Dart.Core`, `Dart.App`, and `Dart.Tests` |
 | PowerShell | Windows PowerShell 5.1+ or PowerShell 7 (`pwsh`) | Running `scripts/*.ps1` |
 | Velopack CLI (`vpk`) | Pinned in `dotnet-tools.json` (`1.2.161`, restored via `dotnet tool restore`) | Installer & delta patch packaging (`Dart-win-Setup.exe`, `.nupkg`, `releases.win.json`) |
@@ -25,14 +25,14 @@ Dart.sln
 ├─ global.json                     Pins .NET 11 SDK
 ├─ dotnet-tools.json               Pins local Velopack CLI (`vpk` 1.2.161)
 ├─ src/Dart.Core/                  AOT-compatible core library (zero UI dependencies)
-├─ src/Dart.App/                   Unpackaged self-contained WinUI 3 x64 desktop application
+├─ src/Dart.App/                   Unpackaged self-contained WinUI 3 (x64 / ARM64) desktop application
 ├─ tests/Dart.Tests/               xUnit unit & Fletch live-validation test suite
 ├─ scripts/
 │  ├─ fetch-core.ps1               Downloads & SHA-256-verifies Fletch + unified 4-in-1 fletch.fgd GeoData into bin/
 │  ├─ build-fgd.ps1                Downloads or compiles unified 4-in-1 fletch.fgd GeoData into bin/fletch/
 │  ├─ run-ui-selftest.ps1          Runs isolated WinUI 3 lifecycle, theme, i18n & 400-log perf self-test
-│  ├─ build-installer.ps1          Publishes win-x64 portable ZIPs (full + no-core) & Velopack installer/delta packages into release/
-│  └─ release-metadata.ps1         Emits release/sbom.cdx.json (CycloneDX 1.5) and SHA256SUMS.txt
+│  ├─ build-installer.ps1          Publishes win-x64 / win-arm64 portable ZIPs (full + no-core) & Velopack installer/delta packages into release/
+│  └─ release-metadata.ps1         Emits release/sbom.win-<arch>.cdx.json (CycloneDX 1.5) and SHA256SUMS.txt
 └─ build/
    ├─ icon.ico                     Application & installer icon
    └─ icon-source.png              Source icon artwork
@@ -109,8 +109,9 @@ Test suites in `tests/Dart.Tests/`:
 ### Local Packaging (`scripts/build-installer.ps1`)
 
 ```powershell
-# Default NativeAOT build: fetch core (if missing) + tests + NativeAOT win-x64 publish + portable ZIPs + Velopack installer & delta packages + SBOM/checksums
+# Default NativeAOT build (auto-detects host arch; pass -Arch x64 or -Arch arm64 to target explicitly)
 ./scripts/build-installer.ps1
+./scripts/build-installer.ps1 -Arch arm64
 
 # Local Velopack build without downloading prior GitHub releases for delta generation
 ./scripts/build-installer.ps1 -SkipDeltaDownload
@@ -126,13 +127,13 @@ Test suites in `tests/Dart.Tests/`:
 ```
 
 Outputs generated in `release/` (ignored by Git):
-- `Dart-win-Setup.exe` *(Velopack wizard-free installer with bundled Fletch & GeoData)*
-- `Dart-<version>-full.nupkg` and `Dart-<version>-delta.nupkg` *(when a prior Velopack release exists on GitHub)*
-- `releases.win.json` and `RELEASES` *(Velopack update feed metadata)*
-- `Dart.Portable.<version>.win-x64.zip` *(self-contained portable archive with bundled Fletch & GeoData)*
-- `Dart.Portable.<version>.win-x64-nocore.zip` *(self-contained portable archive without pre-bundled core/GeoData)*
-- `sbom.cdx.json` *(CycloneDX 1.5 SBOM generated from `bin/manifest.json`)*
-- `SHA256SUMS.txt`
+- `Dart-win-Setup.exe` / `Dart-win-arm64-Setup.exe` *(Velopack wizard-free installers for `win` / `win-arm64` channels with bundled Fletch & GeoData)*
+- `Dart-<version>-full.nupkg` / `Dart-<version>-win-arm64-full.nupkg` and matching `-delta.nupkg` *(when a prior Velopack release exists on GitHub)*
+- `releases.win.json` / `RELEASES` and `releases.win-arm64.json` / `RELEASES-win-arm64` *(Velopack update feed metadata)*
+- `Dart.Portable.<version>.win-x64.zip` / `Dart.Portable.<version>.win-arm64.zip` *(self-contained portable archives with bundled Fletch & GeoData)*
+- `Dart.Portable.<version>.win-x64-nocore.zip` / `Dart.Portable.<version>.win-arm64-nocore.zip` *(self-contained portable archives without pre-bundled core/GeoData)*
+- `sbom.win-x64.cdx.json` / `sbom.win-arm64.cdx.json` *(CycloneDX 1.5 SBOMs generated from `bin/manifest.json`)*
+- `SHA256SUMS.txt` *(unified checksum list covering all published architectures in GitHub Releases)*
 
 Note that `build-installer.ps1` bundles only whitelisted files from `bin/` (`manifest.json` and `fletch/{fletch.exe, fletch.fgd}`), excluding stray local binaries and `cache.db`.
 
@@ -140,8 +141,8 @@ For Velopack installs, `VelopackLifecycle` + `LegacyInstallMigrationService` aut
 
 ### CI / GitHub Actions
 
-- **`.github/workflows/ci.yml`**: Runs on pushes to `main` and `CW` and on pull requests (`windows-2025`): `build-and-test` runs `.NET 11` restore, Release x64 build, xUnit suite, and `./scripts/run-ui-selftest.ps1 -NoBuild`; `native-aot-verify` publishes with `-p:EnableNativeAot=true` and runs `./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe`.
-- **`.github/workflows/release.yml`**: Runs via manual `workflow_dispatch` (optional `fletch_version`, `tag`, `draft`, `prerelease`, `publish`). Restores `vpk` via `dotnet tool restore`, runs `./scripts/build-installer.ps1 -Version $ver -NativeAot -SkipTests -SkipFetchCore -GitHubToken $env:GH_TOKEN` to build NativeAOT portable ZIPs, Velopack installer/delta packages, SBOM, and `SHA256SUMS.txt`, runs `./scripts/run-ui-selftest.ps1 -ExePath publish/Dart/Dart.exe` to gate the release binary, and publishes all `release/*` assets to GitHub Releases.
+- **`.github/workflows/ci.yml`**: Runs on pushes to `main` and `CW` and on pull requests across `windows-2025` (`x64`) and `windows-11-arm` (`arm64`): `build-and-test` runs `.NET 11` restore, Release build, xUnit suite, and `./scripts/run-ui-selftest.ps1 -NoBuild -Arch <arch>`; `native-aot-verify` publishes with `-p:EnableNativeAot=true` and runs `./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe`.
+- **`.github/workflows/release.yml`**: Runs via manual `workflow_dispatch` (optional `fletch_version`, `tag`, `draft`, `prerelease`, `publish`) across `windows-2025` (`x64`) and `windows-11-arm` (`arm64`). Restores `vpk` via `dotnet tool restore`, runs `./scripts/build-installer.ps1 -Version $ver -Arch <arch> -NativeAot -SkipTests -SkipFetchCore -GitHubToken $env:GH_TOKEN` to build NativeAOT portable ZIPs, Velopack installer/delta packages, and per-arch SBOMs, runs `./scripts/run-ui-selftest.ps1 -ExePath publish/Dart/Dart.exe` to gate each release binary, then merges both architectures' outputs, regenerates a unified `SHA256SUMS.txt`, and publishes all `release/*` assets to GitHub Releases.
 
 ## 6. Coding & Repository Conventions
 

@@ -12,16 +12,11 @@ using static System.Math;
 namespace Dart.App.Services;
 
 public sealed class AppUpdateCheckResult {
-    public bool HasUpdate { get; init; }
-    public bool IsInstalledApp { get; init; }
-    public bool IsSeamlessVelopack { get; init; }
-    public bool IsDeltaUpdate { get; init; }
-    public bool UsedDirectWebSource { get; init; }
-    public string? VelopackFailureReason { get; init; }
-    public string? LatestVersion { get; init; }
+    public bool HasUpdate { get; init; } public bool IsInstalledApp { get; init; } public bool IsSeamlessVelopack { get; init; }
+    public bool IsDeltaUpdate { get; init; } public bool UsedDirectWebSource { get; init; }
+    public string? VelopackFailureReason { get; init; } public string? LatestVersion { get; init; }
     public string ReleasePageUrl { get; init; } = $"https://github.com/{AppConstants.GitHubRepo}/releases/latest";
-    public UpdateInfo? VelopackUpdate { get; internal set; }
-    public UpdateManager? VelopackManager { get; internal set; }
+    public UpdateInfo? VelopackUpdate { get; internal set; } public UpdateManager? VelopackManager { get; internal set; }
     public UpdateCheckInfo? FallbackInfo { get; init; }
 }
 
@@ -111,39 +106,29 @@ internal sealed class ProxyAwareVelopackDownloader(int proxyPort) : IFileDownloa
 
 public static class AppNotificationService {
     private static readonly Lock Gate = new();
-    private static bool _registered;
-    private static Action<string?>? _onActivateTab;
-    private static string? _pendingTab;
+    private static bool _registered; private static Action<string?>? _onActivateTab; private static string? _pendingTab;
 
     public static void InitializeEarly(bool isCustomDataDir) {
         if (isCustomDataDir || AdminService.IsAdministrator()) return;
         AppNotificationManager? mgr = null;
         try {
             if (!AppNotificationManager.IsSupported()) return;
-            (mgr = AppNotificationManager.Default).NotificationInvoked += OnInvoked;
-            mgr.Register(); _registered = true;
+            (mgr = AppNotificationManager.Default).NotificationInvoked += OnInvoked; mgr.Register(); _registered = true;
         } catch { _registered = false; if (mgr != null) VelopackLifecycle.TryIgnore(() => mgr.NotificationInvoked -= OnInvoked); }
     }
-
     public static void SetActivationHandler(Action<string?> onActivateTab) {
-        string? pending;
-        lock (Gate) (_onActivateTab, pending, _pendingTab) = (onActivateTab, _pendingTab, null);
+        string? pending; lock (Gate) (_onActivateTab, pending, _pendingTab) = (onActivateTab, _pendingTab, null);
         if (pending != null) onActivateTab(pending);
     }
-
     public static void TryShowNotification(string title, string message, string targetTab = "dashboard") {
         if (_registered) VelopackLifecycle.TryIgnore(() => AppNotificationManager.Default.Show(new AppNotificationBuilder()
             .AddArgument("action", "open").AddArgument("tab", targetTab).AddText(title).AddText(message).BuildNotification()));
     }
-
     public static void Unregister() {
         if (!_registered) return;
-        VelopackLifecycle.TryIgnore(() => {
-            var m = AppNotificationManager.Default; m.NotificationInvoked -= OnInvoked; m.Unregister();
-        });
+        VelopackLifecycle.TryIgnore(() => { var m = AppNotificationManager.Default; m.NotificationInvoked -= OnInvoked; m.Unregister(); });
         _registered = false;
     }
-
     private static void OnInvoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args) {
         string? tab = null; VelopackLifecycle.TryIgnore(() => args.Arguments?.TryGetValue("tab", out tab));
         var resolved = string.IsNullOrWhiteSpace(tab) ? AppConstants.ShortName : tab;
@@ -155,26 +140,22 @@ public static class AppNotificationService {
 public static class VelopackLifecycle {
     internal static void TryIgnore(Action action) { try { action(); } catch { } }
     private static T? TryGet<T>(Func<T?> fn) { try { return fn(); } catch { return default; } }
-    private static void RunPhase(string name, string ver, Func<string> body) {
-        Log($"{name} started for v{ver}."); Log($"{name} completed{body()}.");
-    }
+    private static void RunPhase(string name, string ver, Func<string> body)
+        { Log($"{name} started for v{ver}."); Log($"{name} completed{body()}."); }
     public static void OnAfterInstall(string version) => RunPhase("OnAfterInstallFastCallback", version, () =>
         $" (legacy migrated={LegacyInstallMigrationService.CleanupLegacyInstallations(ResolveRootDir(), Log).UninstalledCount})");
     public static void OnAfterUpdate(string version) {
         Log($"Updated to v{version}.");
         TryIgnore(() => FileUtils.WriteTextAtomic(
-            Path.Combine(FileUtils.ResolveAppDataDirectory(), ReleaseNotesCatalog.PendingUpdateMarkerFileName),
-            version?.Trim() ?? ""));
+            Path.Combine(FileUtils.ResolveAppDataDirectory(), ReleaseNotesCatalog.PendingUpdateMarkerFileName), version?.Trim() ?? ""));
     }
     public static void OnBeforeUninstall(string version) => RunPhase("OnBeforeUninstallFastCallback", version,
         () => { LegacyInstallMigrationService.CleanupSystemArtifactsOnUninstall(Log); return ""; });
     public static void OnFirstRun(string version) => Log($"First run of Velopack install v{version}.");
-
     private static string? ResolveRootDir() =>
         TryGet(() => VelopackLocator.IsCurrentSet ? VelopackLocator.Current.RootAppDir?.Trim() : null) is { Length: > 0 } root ? root
         : TryGet(() => AppContext.BaseDirectory.TrimEnd('\\') is var dir
             && Path.GetDirectoryName(dir) is { Length: > 0 } p && File.Exists(Path.Combine(p, "Update.exe")) ? p : dir);
-
     internal static void Log(string message) => TryIgnore(() => {
         var path = Path.Combine(FileUtils.ResolveAppDataDirectory(), "velopack-lifecycle.log");
         if (new FileInfo(path) is { Exists: true, Length: > 256 * 1024 }) FileUtils.ReplaceFile(path, path + ".old");

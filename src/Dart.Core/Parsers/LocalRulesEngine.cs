@@ -133,17 +133,27 @@ public static class LocalRulesEngine {
                 var after = line[(fc + 1)..]; var sc = after.IndexOf(',');
                 var val = (sc >= 0 ? after[..sc] : after).Trim(); if (val.IsEmpty) continue;
                 var noRes = false;
-                if (sc >= 0) foreach (var r in after[(sc + 1)..].Split(','))
-                    if (EqI(after[(sc + 1)..][r].Trim(), "no-resolve")) { noRes = true; break; }
+                if (sc >= 0) {
+                    var tail = after[(sc + 1)..].Trim();
+                    if (tail.IndexOf(',') < 0) noRes = EqI(tail, "no-resolve");
+                    else foreach (var r in tail.Split(',')) if (EqI(tail[r].Trim(), "no-resolve")) { noRes = true; break; }
+                }
                 var k = StripSpaces(line[..fc].Trim(), kindBuf); var nr = noRes ? ",no-resolve" : "";
-                if (EqI(k, "DOMAIN") || EqI(k, "HOST")) b[0].Add($"DOMAIN,{val},{tgt}");
-                else if (EqI(k, "DOMAIN-SUFFIX") || EqI(k, "HOST-SUFFIX")) b[1].Add($"DOMAIN-SUFFIX,{val},{tgt}");
-                else if (EqI(k, "DOMAIN-WILDCARD")) b[2].Add($"DOMAIN-WILDCARD,{val},{tgt}");
-                else if (EqI(k, "DOMAIN-KEYWORD") || EqI(k, "HOST-KEYWORD")) b[3].Add($"DOMAIN-KEYWORD,{val},{tgt}");
-                else if ((EqI(k, "IP-CIDR") || EqI(k, "IP-CIDR6") || EqI(k, "IP6-CIDR")) && TryParseCidr(val, out var v6))
-                    b[4].Add($"{(v6 ? "IP-CIDR6" : "IP-CIDR")},{val},{tgt}{nr}");
-                else if (EqI(k, "IP-ASN") && IsValidAsn(val)) b[5].Add($"IP-ASN,{val},{tgt}{nr}");
-                else if (EqI(k, "PROCESS-NAME")) b[6].Add($"PROCESS-NAME,{val},{tgt}");
+                switch (k.Length) {
+                    case 4 when EqI(k, "HOST"): b[0].Add($"DOMAIN,{val},{tgt}"); break;
+                    case 6 when EqI(k, "DOMAIN"): b[0].Add($"DOMAIN,{val},{tgt}"); break;
+                    case 6 when EqI(k, "IP-ASN") && IsValidAsn(val): b[5].Add($"IP-ASN,{val},{tgt}{nr}"); break;
+                    case 7 when EqI(k, "IP-CIDR") && TryParseCidr(val, out var v6):
+                        b[4].Add($"{(v6 ? "IP-CIDR6" : "IP-CIDR")},{val},{tgt}{nr}"); break;
+                    case 8 when (EqI(k, "IP-CIDR6") || EqI(k, "IP6-CIDR")) && TryParseCidr(val, out var v6):
+                        b[4].Add($"{(v6 ? "IP-CIDR6" : "IP-CIDR")},{val},{tgt}{nr}"); break;
+                    case 11 when EqI(k, "HOST-SUFFIX"): b[1].Add($"DOMAIN-SUFFIX,{val},{tgt}"); break;
+                    case 12 when EqI(k, "HOST-KEYWORD"): b[3].Add($"DOMAIN-KEYWORD,{val},{tgt}"); break;
+                    case 12 when EqI(k, "PROCESS-NAME"): b[6].Add($"PROCESS-NAME,{val},{tgt}"); break;
+                    case 13 when EqI(k, "DOMAIN-SUFFIX"): b[1].Add($"DOMAIN-SUFFIX,{val},{tgt}"); break;
+                    case 14 when EqI(k, "DOMAIN-KEYWORD"): b[3].Add($"DOMAIN-KEYWORD,{val},{tgt}"); break;
+                    case 15 when EqI(k, "DOMAIN-WILDCARD"): b[2].Add($"DOMAIN-WILDCARD,{val},{tgt}"); break;
+                }
             }
             else if (line.IndexOf(": ", Ord) < 0 || TryParseCidr(line, out _)) {
                 if (line.StartsWith("+.", Ord) && IsValidBareDomain(line[2..])) b[1].Add($"DOMAIN-SUFFIX,{line[2..]},{tgt}");
@@ -165,9 +175,26 @@ public static class LocalRulesEngine {
     }
     private static bool TryParseCidr(ReadOnlySpan<char> raw, out bool isV6) {
         isV6 = false; var sl = raw.IndexOf('/');
-        if (sl <= 0 || sl >= raw.Length - 1 || !IPAddress.TryParse(raw[..sl], out var ip) ||
-            !int.TryParse(raw[(sl + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var prefix)) return false;
+        if (sl <= 0 || sl >= raw.Length - 1) return false;
+        ReadOnlySpan<char> ipSpan = raw[..sl], prefSpan = raw[(sl + 1)..];
+        if (prefSpan.Length is 0 or > 3 || !int.TryParse(prefSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var prefix))
+            return false;
+        if (ipSpan.IndexOf(':') < 0 && TryParseStrictIpv4Fast(ipSpan)) return prefix is >= 0 and <= 32;
+        if (!IPAddress.TryParse(ipSpan, out var ip)) return false;
         isV6 = ip.AddressFamily == AddressFamily.InterNetworkV6; return prefix >= 0 && prefix <= (isV6 ? 128 : 32);
+    }
+    private static bool TryParseStrictIpv4Fast(ReadOnlySpan<char> s) {
+        if (s.Length is < 7 or > 15) return false;
+        int parts = 0, i = 0;
+        while (i < s.Length) {
+            if (parts == 4) return false;
+            int start = i, val = 0;
+            while (i < s.Length && s[i] is >= '0' and <= '9') { val = val * 10 + (s[i++] - '0'); if (val > 255) return false; }
+            int dlen = i - start; if (dlen == 0 || (dlen > 1 && s[start] == '0')) return false;
+            parts++;
+            if (i < s.Length) { if (s[i++] != '.' || i == s.Length) return false; }
+        }
+        return parts == 4;
     }
     private static string NormalizeRuleTokenTarget(string rawTarget) => rawTarget.Trim() switch {
         var t when t.Equals("DIRECT", Ci) => "DIRECT",

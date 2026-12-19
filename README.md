@@ -1,6 +1,25 @@
 # Dart Network Control
 
+[![CI](https://github.com/blakebill/dart/actions/workflows/ci.yml/badge.svg)](https://github.com/blakebill/dart/actions/workflows/ci.yml)
+[![Build & Release](https://github.com/blakebill/dart/actions/workflows/release.yml/badge.svg)](https://github.com/blakebill/dart/actions/workflows/release.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/blakebill/dart)](https://github.com/blakebill/dart/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%7C%20ARM64)-0078D4)](https://github.com/blakebill/dart/releases)
+[![Fletch Core](https://img.shields.io/badge/Engine-Fletch%20Core-008080)](https://github.com/blakebill/fletch)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Dart is a native Windows 10/11 desktop proxy client built with **C# (.NET 11 NativeAOT)** and **WinUI 3 (Windows App SDK)**, powered by **Fletch Core** with native HALO and VLESS Reality support. It delivers a genuine Windows 11 Mica & Fluent interface for profile management, routing, native traffic & DNS telemetry, high-throughput userspace TUN, system proxy control, and adaptive Smart node selection.
+
+---
+
+## Screenshots
+
+| Console & Live Throughput | Proxies & Smart Selection |
+| :---: | :---: |
+| ![Console & Live Throughput](docs/screenshots/dashboard.png) | ![Proxies & Smart Selection](docs/screenshots/nodes.png) |
+| **Live Connections & Analytics** | **Routing Rules & GeoData** |
+| ![Live Connections & Analytics](docs/screenshots/connections.png) | ![Routing Rules & GeoData](docs/screenshots/rules.png) |
+
+---
 
 ## Highlights
 
@@ -11,9 +30,11 @@ Dart is a native Windows 10/11 desktop proxy client built with **C# (.NET 11 Nat
 - **Adaptive node selection & native WinUI telemetry**: Choose **Manual**, **Auto**, **Fallback**, or **Smart** node selection (EWMA + Welford variance + dual-probe blending + Page-Hinkley route-change consensus + multi-signal dial health); inspect live & closed **Connections** with multi-dimensional traffic analytics (by outbound, host, rule, or process), live **DNS Records**, and **6-level live log switching** (`silent` to `trace`).
 - **Direct Win32/COM integration, diagnostic toolbox & Velopack updates**: Built-in One-Click Network Diagnostics, Route Inspector, RFC 1035 / DoT / DoH DNS Poisoning Comparator, Port Conflict Inspector, UWP Loopback Exemption Manager, Atomic Backup/Restore, Redacted Support Bundle export, and seamless **Velopack** delta updates with automatic full-installer fallback.
 
+---
+
 ## Requirements
 
-- Windows 10 (19041+) or Windows 11 (x64)
+- Windows 10 (19041+) or Windows 11 (x64 / ARM64)
 - .NET 11 SDK (`11.0.100` or newer) for building from source
 - Visual Studio 2022/2026 C++ Desktop Build Tools *(required for default NativeAOT release publishing; omit only with `-CoreClr`)*
 
@@ -23,7 +44,7 @@ Dart is a native Windows 10/11 desktop proxy client built with **C# (.NET 11 Nat
 # Fetch latest verified Fletch Core & unified fletch.fgd into ./bin/fletch
 ./scripts/fetch-core.ps1
 
-# Restore & build
+# Restore & build (use -p:Platform=ARM64 on ARM64 Windows)
 dotnet restore Dart.sln
 dotnet build Dart.sln -c Release -p:Platform=x64
 
@@ -39,8 +60,9 @@ dotnet run --project src/Dart.App/Dart.App.csproj -c Release -p:Platform=x64
 Installer packaging uses **Velopack** (restored automatically via `dotnet-tools.json`):
 
 ```powershell
-# Default Fletch build: fetches latest Fletch + fletch.fgd, runs tests, builds NativeAOT portable ZIPs + Velopack installer & delta packages into ./release
+# Default Fletch build (auto-detects host arch; pass -Arch arm64 or -Arch x64 to target explicitly)
 ./scripts/build-installer.ps1
+./scripts/build-installer.ps1 -Arch arm64
 
 # Reuse locally cached ./bin/fletch assets without re-fetching from GitHub
 ./scripts/build-installer.ps1 -SkipFetchCore
@@ -61,6 +83,8 @@ Installer packaging uses **Velopack** (restored automatically via `dotnet-tools.
 ./scripts/build-installer.ps1 -CoreClr
 ```
 
+---
+
 ## Solution Structure
 
 ```text
@@ -70,7 +94,7 @@ Dart.sln
 │  ├─ Models/                      Strongly-typed settings, profile, release notes, dynamic version & runtime models
 │  ├─ Serialization/               System.Text.Json source-generated AOT context
 │  ├─ Storage/                     Split payload config.json v4 store, GZip history & backups
-│  ├─ Parsers/                     Clash YAML DOM parser, share-link parser, region & rule engines
+│  ├─ Parsers/                     Clash YAML span parser, share-link parser, region & rule engines
 │  ├─ Converter/                   Fletch YAML configuration builder (CoreConfigBuilder)
 │  ├─ Smart/                       Adaptive Smart selection model & persistence
 │  ├─ SystemIntegration/           Win32 P/Invoke, AOT-safe native COM (TaskScheduler, Shell dialogs), proxy, TUN, UWP loopback & legacy install migration
@@ -84,6 +108,8 @@ Dart.sln
 └─ tests/Dart.Tests/               xUnit test suite for parsers, config builder, store, Fletch integration, TUN service & Smart engine
 ```
 
+---
+
 ## Documentation
 
 - [Development Guide](docs/DEVELOPMENT.md) — Prerequisites, building, debugging, testing, packaging, and contribution conventions
@@ -91,6 +117,8 @@ Dart.sln
 - [WinUI 3 Design Contract](docs/DESIGN.md) — Shell layout, theme/contrast palette, deep sleep, power management, and AOT UI rules
 - [Smart Selection Specification](docs/smart-kernel.md) — Adaptive outbound selection model, scoring, switching rules, and persistence
 - [Bundled Core Assets](bin/README.md) — Fetching, compiling, and verifying Fletch core and GeoData into `bin/`
+
+---
 
 ## Runtime & Data Components
 

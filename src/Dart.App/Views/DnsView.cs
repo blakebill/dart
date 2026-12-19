@@ -22,17 +22,14 @@ public sealed partial class DnsView : LivePollingPageBase {
         ("", "全部类型", "All Types"), ("A", "A", "A"), ("AAAA", "AAAA", "AAAA"), ("HTTPS", "HTTPS", "HTTPS"), ("HOST", "HOST", "HOST")
     ];
 
-    private readonly AppBarButton _clearListCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Clear), "L");
-    private readonly AppBarButton _clearCacheCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Refresh), "D", id: "DnsClearCacheButton");
+    private readonly AppBarButton _clearListCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Clear), "L"),
+        _clearCacheCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Refresh), "D", id: "DnsClearCacheButton");
     private readonly Border _emptyHost = new() { Visibility = Collapsed };
     private readonly List<DnsRecordItem> _filterScratch = [];
-    private ItemsRepeater _rowsRepeater = null!;
-    private PooledElementFactory _rowFactory = null!;
+    private ItemsRepeater _rowsRepeater = null!; private PooledElementFactory _rowFactory = null!;
     private IReadOnlyList<DnsRecordItem> _filtered = [];
     private string _srcFilter = "", _typeFilter = "", _lastLabelsKey = "";
-    private int _boundCount, _lastSigHash;
-    private bool _hasSig;
-    private DnsRecordsSnapshot? _lastSnap;
+    private int _boundCount, _lastSigHash; private bool _hasSig; private DnsRecordsSnapshot? _lastSnap;
 
     public override string TabKey => "dns";
     protected override TimeSpan BasePollInterval => TimeSpan.FromSeconds(2.5);
@@ -160,8 +157,7 @@ public sealed partial class DnsView : LivePollingPageBase {
             _answer = Align(Txt(size: 12, mono: true, ellipsis: true), HAlign.Right),
             _latency = Align(Txt(size: 11, subtle: true, mono: true), HAlign.Right);
         private readonly Button _copyBtn = MakeIconButton("\uE8C8", out _, 11, 28);
-        private DnsRecordItem? _item;
-        private (long Id, bool En, int Theme) _boundKey = (-1, false, -1);
+        private DnsRecordItem? _item; private (long Id, bool En, int Theme) _boundKey = (-1, false, -1);
         private static string FmtAns(IReadOnlyList<string> a, bool en) => a.Count > 0 ? string.Join(", ", a) : (en ? "(empty)" : "无记录");
 
         public DnsRowControl(Action<string> onFilterDomain, Action<string> onCopy) {

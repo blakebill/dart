@@ -14,3 +14,8 @@
 *.srs binary
 *.pak binary
 *.bin binary
+
+# Exclude build/packaging helper scripts from GitHub repository language statistics.
+*.ps1 linguist-detectable=false
+*.psm1 linguist-detectable=false
+*.psd1 linguist-detectable=false

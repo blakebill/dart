@@ -44,18 +44,13 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         _closeAllCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Delete), "X", id: "ConnectionsCloseAllButton");
     private readonly AppBarSeparator _closeAllSep = new();
     private readonly MenuFlyout _outboundMenu = new() { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
-    private readonly StackPanel _livePane = new();
-    private readonly Border _liveEmptyHost = new() { Visibility = Collapsed };
+    private readonly StackPanel _livePane = new(); private readonly Border _liveEmptyHost = new() { Visibility = Collapsed };
     private readonly List<ConnectionItem> _filterScratch = [];
-    private Action<string[]?, string?> _syncViewModeBar = null!;
-    private Action<UIElement, int, bool> _navigateModePane = null!;
-    private StackPanel _sortControls = null!, _rightControls = null!;
-    private StackPanel? _statsControls, _closedPane, _statsPane;
+    private Action<string[]?, string?> _syncViewModeBar = null!; private Action<UIElement, int, bool> _navigateModePane = null!;
+    private StackPanel _sortControls = null!, _rightControls = null!; private StackPanel? _statsControls, _closedPane, _statsPane;
     private Border? _closedEmptyHost, _statsEmptyHost;
-    private ItemsRepeater _liveRepeater = null!;
-    private ItemsRepeater? _closedRepeater, _statsRepeater;
-    private PooledElementFactory _rowFactory = null!;
-    private PooledElementFactory? _closedRowFactory, _statsFactory;
+    private ItemsRepeater _liveRepeater = null!; private ItemsRepeater? _closedRepeater, _statsRepeater;
+    private PooledElementFactory _rowFactory = null!; private PooledElementFactory? _closedRowFactory, _statsFactory;
     private ConnectionRowContextMenu _ctxMenu = null!;
     private List<ConnectionItem> _currentLiveFiltered = [], _currentClosedFiltered = [];
     private List<ConnectionGroupStat> _currentStats = [];
@@ -63,8 +58,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         _sortBy = "time", _statsGroupBy = "outbound", _lastLabelsKey = "";
     private bool _sortDesc = true, _statsIncludeClosed = true, _hasRenderedSig;
     private int _boundLiveCount, _boundClosedCount, _boundStatsCount, _lastFilterSigHash;
-    private DateTimeOffset _lastRenderUtc = DateTimeOffset.UtcNow;
-    private ConnectionSnapshotView? _lastRenderedSnap;
+    private DateTimeOffset _lastRenderUtc = DateTimeOffset.UtcNow; private ConnectionSnapshotView? _lastRenderedSnap;
 
     public override string TabKey => "conns";
     protected override TimeSpan BasePollInterval => TimeSpan.FromSeconds(1.0);
@@ -131,23 +125,16 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             text => { SearchBox.Text = text; if (_viewMode == "stats") SetViewModeVisual("live", false); ReapplyCurrentSnapshot(); },
             ob => { _outboundFilter = ob; if (_viewMode == "stats") SetViewModeVisual("live", false); ReapplyCurrentSnapshot(); },
             conn => RunSafe(() => AD.ShowConnectionDetailsDialogAsync(XamlRoot, conn, IsEn)),
-            (m, v, t) => RunSafe(async () => {
-                var s = await Ctrl.AddQuickLocalRuleAsync(m, v, t); Toast($"Rule added: {s}", $"已添加本地规则：{s}");
-            }),
+            (m, v, t) => RunSafe(async () => { var s = await Ctrl.AddQuickLocalRuleAsync(m, v, t); Toast($"Rule added: {s}", $"已添加本地规则：{s}"); }),
             (text, label) => CopyTextWithToast(text, Ctrl, L($"Copied {label}", $"已复制{label}")),
-            async id => {
-                try { await Ctrl.Api.CloseConnectionAsync(id); Ctrl.Connections.Invalidate(); await RefreshLiveAsync(true); } catch { }
-            });
-        (_liveRepeater, _rowFactory) = MakeConnRepeater(() => _currentLiveFiltered);
-        AddTo(_livePane, _liveEmptyHost, _liveRepeater);
+            async id => { try { await Ctrl.Api.CloseConnectionAsync(id); Ctrl.Connections.Invalidate(); await RefreshLiveAsync(true); } catch { } });
+        (_liveRepeater, _rowFactory) = MakeConnRepeater(() => _currentLiveFiltered); AddTo(_livePane, _liveEmptyHost, _liveRepeater);
         var (subTabFrame, navModePane) = CreateSubTabFrame(_livePane, 0); _navigateModePane = navModePane;
         Content = VStack(8, KpiGrid, MakePanel(VStackDivided(4, modeHeaderGrid, filterGrid), new(10, 2, 8, 6)), subTabFrame);
     }
-
     protected override void OnViewportHeightChanged(double height) {
-        var minH = Clamp(height - 210, 96, 360); _liveEmptyHost.MinHeight = minH;
-        if (_closedEmptyHost != null) _closedEmptyHost.MinHeight = minH;
-        if (_statsEmptyHost != null) _statsEmptyHost.MinHeight = minH;
+        var minH = _liveEmptyHost.MinHeight = Clamp(height - 210, 96, 360);
+        if (_closedEmptyHost != null) _closedEmptyHost.MinHeight = minH; if (_statsEmptyHost != null) _statsEmptyHost.MinHeight = minH;
     }
     private void EnsureClosedUiBuilt() {
         if (_closedPane != null) return;
@@ -340,16 +327,12 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     }
 
     private sealed class ConnectionRowContextMenu {
-        public readonly Action<string> FilterText;
-        public readonly Func<ConnectionItem, Task> ShowDetails;
-        public readonly Func<string, Task> CloseConn;
-        private readonly MenuFlyout _flyout;
+        public readonly Action<string> FilterText; public readonly Func<ConnectionItem, Task> ShowDetails;
+        public readonly Func<string, Task> CloseConn; private readonly MenuFlyout _flyout;
         private readonly (MenuFlyoutItem Item, Func<bool, string> Lbl, Func<bool> Vis)[] _entries;
         private readonly MenuFlyoutItem[] _hostRules = new MenuFlyoutItem[3], _procRules = new MenuFlyoutItem[3];
-        private readonly MenuFlyoutSubItem _ruleSub = new();
-        private readonly MenuFlyoutSeparator _ruleProcSep = new(), _closeSep = new();
-        private ConnectionItem? _conn;
-        private bool _en, _canClose;
+        private readonly MenuFlyoutSubItem _ruleSub = new(); private readonly MenuFlyoutSeparator _ruleProcSep = new(), _closeSep = new();
+        private ConnectionItem? _conn; private bool _en, _canClose;
         private string _host = "", _ep = "", _out = "", _co = "", _proc = "", _mType = "", _mVal = "";
 
         public ConnectionRowContextMenu(Action<string> onFilter, Action<string> onOut, Func<ConnectionItem, Task> onDetails,
@@ -419,15 +402,11 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             _ruleText = Txt(size: 11.5, subtle: true, ellipsis: true),
             _chainText = Align(Txt(size: 12, ellipsis: true), HAlign.Right),
             _trafficText = Align(Txt(size: 11, subtle: true, mono: true), HAlign.Right);
-        private readonly Button _actionBtn;
-        private readonly FontIcon _actionIcon = FluentIcon("\uE711", 10);
-        private ConnectionItem? _boundConn;
-        private string _boundHost = "";
+        private readonly Button _actionBtn; private readonly FontIcon _actionIcon = FluentIcon("\uE711", 10);
+        private ConnectionItem? _boundConn; private string _boundHost = "";
         private (string Id, bool Closed, bool En, int Theme) _boundKey = ("", false, false, -1);
-        private long _lastDurSec = -1;
-        private (long D, long U, long Dr, long Ur, long C) _lastTraffic = (-1, -1, -1, -1, -1);
-        internal ConnectionItem? BoundConn => _boundConn;
-        internal bool BoundIsEn => _boundKey.En;
+        private long _lastDurSec = -1; private (long D, long U, long Dr, long Ur, long C) _lastTraffic = (-1, -1, -1, -1, -1);
+        internal ConnectionItem? BoundConn => _boundConn; internal bool BoundIsEn => _boundKey.En;
 
         public ConnectionRowControl(Action<string> onFilter, Func<ConnectionItem, Task> onDetails, Func<string, Task> onClose,
             Action<ConnectionRowControl, FrameworkElement, ContextRequestedEventArgs> onCtx) {

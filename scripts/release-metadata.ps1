@@ -1,6 +1,7 @@
 param(
     [string]$ReleaseDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "release"),
     [string]$Version = "3.1.0",
+    [string]$Arch = "",
     [switch]$NoBundleCore
 )
 
@@ -9,6 +10,16 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path $ReleaseDir)) {
     throw "Release directory does not exist: $ReleaseDir"
 }
+
+$archNorm = ""
+if (-not [string]::IsNullOrWhiteSpace($Arch)) {
+    switch ($Arch.Trim().ToLowerInvariant()) {
+        { $_ -in @("x64", "amd64", "x86_64", "win-x64") } { $archNorm = "x64" }
+        { $_ -in @("arm64", "aarch64", "win-arm64") } { $archNorm = "arm64" }
+        default { throw "Unsupported architecture '$Arch'. Supported values: x64 or arm64." }
+    }
+}
+$sbomFileName = if (-not [string]::IsNullOrWhiteSpace($archNorm)) { "sbom.win-$archNorm.cdx.json" } else { "sbom.cdx.json" }
 
 $sbomComponents = @()
 $manifestPath = Join-Path $RepoRoot "bin\manifest.json"
@@ -37,6 +48,16 @@ if ((-not $NoBundleCore) -and (Test-Path $manifestPath)) {
 }
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$metaComponent = [ordered]@{
+    type = "application"
+    name = "dart"
+    version = $Version
+}
+if (-not [string]::IsNullOrWhiteSpace($archNorm)) {
+    $metaComponent["properties"] = @(
+        @{ name = "dart:architecture"; value = "win-$archNorm" }
+    )
+}
 $sbom = @{
     bomFormat = "CycloneDX"
     specVersion = "1.5"
@@ -44,16 +65,12 @@ $sbom = @{
     version = 1
     metadata = @{
         timestamp = [DateTimeOffset]::UtcNow.ToString("O")
-        component = @{
-            type = "application"
-            name = "dart"
-            version = $Version
-        }
+        component = $metaComponent
     }
     components = $sbomComponents
 }
 $sbomJson = ($sbom | ConvertTo-Json -Depth 8) -replace "`r`n", "`n"
-[System.IO.File]::WriteAllText((Join-Path $ReleaseDir "sbom.cdx.json"), $sbomJson + "`n", $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $ReleaseDir $sbomFileName), $sbomJson + "`n", $utf8NoBom)
 
 $checksumLines = @()
 Get-ChildItem -Path $ReleaseDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
@@ -62,4 +79,4 @@ Get-ChildItem -Path $ReleaseDir -File | Where-Object { $_.Name -ne "SHA256SUMS.t
 }
 $checksumText = ($checksumLines -join "`n") + "`n"
 [System.IO.File]::WriteAllText((Join-Path $ReleaseDir "SHA256SUMS.txt"), $checksumText, $utf8NoBom)
-Write-Host "Generated SBOM and SHA256SUMS.txt in $ReleaseDir"
+Write-Host "Generated $sbomFileName and SHA256SUMS.txt in $ReleaseDir"

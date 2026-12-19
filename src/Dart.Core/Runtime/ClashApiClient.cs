@@ -282,14 +282,37 @@ public sealed class ClashApiClient : IDisposable {
 public sealed class ConnectionSnapshotService(ClashApiClient api) {
     public const int MaxUiConnections = 300, MaxClosedHistory = 200;
     private const int MaxTrackedActive = 2048;
-    private readonly record struct TrackedConn(ConnectionItem Item, long Up, long Down, long SampleAtMs);
+    private struct TrackedConn { public ConnectionItem Template; public long Up, Down, UpRate, DownRate, SampleAtMs, SeenTick; }
+    private readonly record struct RowRef(ConnectionItem Template, long Up, long Down, long UpRate, long DownRate);
+    private readonly struct RowRefStartDescComparer : IComparer<RowRef> {
+        public int Compare(RowRef a, RowRef b) => b.Template.StartTicks.CompareTo(a.Template.StartTicks) is not 0 and var c1 ? c1
+            : a.Template.StartTicks == 0 && string.CompareOrdinal(b.Template.Start, a.Template.Start) is not 0 and var c2 ? c2
+            : string.CompareOrdinal(b.Template.Id, a.Template.Id);
+    }
+    private static void SelectTopK<T, TCmp>(Span<T> a, int k, TCmp cmp) where TCmp : struct, IComparer<T> {
+        int lo = 0, hi = a.Length - 1;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            if (cmp.Compare(a[mid], a[lo]) < 0) (a[lo], a[mid]) = (a[mid], a[lo]);
+            if (cmp.Compare(a[hi], a[lo]) < 0) (a[lo], a[hi]) = (a[hi], a[lo]);
+            if (cmp.Compare(a[hi], a[mid]) < 0) (a[mid], a[hi]) = (a[hi], a[mid]);
+            var pivot = a[mid]; int i = lo, j = hi;
+            while (i <= j) {
+                while (cmp.Compare(a[i], pivot) < 0) i++;
+                while (cmp.Compare(a[j], pivot) > 0) j--;
+                if (i <= j) { (a[i], a[j]) = (a[j], a[i]); i++; j--; }
+            }
+            if (k <= j) hi = j; else if (k >= i) lo = i; else return;
+        }
+    }
 
     private readonly SemaphoreSlim _gate = new(1, 1); private readonly Lock _stateLock = new();
-    private Dictionary<string, TrackedConn> _prevActive = new(ScOrd), _nextActive = new(ScOrd);
+    private readonly Dictionary<string, TrackedConn> _active = new(ScOrd);
+    private readonly List<string> _staleKeys = [];
     private readonly ConnectionItem[] _closedRing = new ConnectionItem[MaxClosedHistory];
     private int _closedNext, _closedCount; private List<ConnectionItem> _closedCache = []; private bool _closedDirty;
     private volatile ConnectionSnapshotView? _cached, _lastSnapshot;
-    private long _expiresAt, _invVer, _resetEpoch, _seq;
+    private long _expiresAt, _invVer, _resetEpoch, _seq, _activeTick;
 
     public ConnectionSnapshotView? LastSnapshot => _lastSnapshot;
     public void Invalidate() { Interlocked.Increment(ref _invVer); _cached = null; Volatile.Write(ref _expiresAt, 0); }
@@ -309,7 +332,7 @@ public sealed class ConnectionSnapshotService(ClashApiClient api) {
     }
     public void ResetSession() {
         lock (_stateLock) {
-            _resetEpoch++; _prevActive.Clear(); _nextActive.Clear(); ClearClosedLocked(); _seq++; _lastSnapshot = null; Invalidate();
+            _resetEpoch++; _active.Clear(); _staleKeys.Clear(); _activeTick = 0; ClearClosedLocked(); _seq++; _lastSnapshot = null; Invalidate();
         }
     }
     public async Task<ConnectionSnapshotView> GetSnapshotAsync(CancellationToken ct = default) {
@@ -328,54 +351,77 @@ public sealed class ConnectionSnapshotService(ClashApiClient api) {
     }
 
     internal ConnectionSnapshotView ProcessRawResponse(ConnectionsResponse raw, long nowUnixMs, long? expectedResetEpoch = null) {
-        var list = raw.Connections ?? []; var proj = new List<ConnectionItem>(list.Count);
-        long downRate = 0, upRate = 0, seq; List<ConnectionItem> closedSnap;
-        lock (_stateLock) {
-            if (expectedResetEpoch.HasValue && _resetEpoch != expectedResetEpoch.Value) return new() { Sequence = _seq };
-            _nextActive.Clear();
-            foreach (var c in CollectionsMarshal.AsSpan(list)) {
-                if (c == null) continue;
-                ConnectionItem item;
-                if (!string.IsNullOrEmpty(c.Id) && c.Id.Length <= 1024 && _prevActive.Remove(c.Id, out var prev)) {
-                    item = CloneRow(prev.Item, Math.Max(0, c.Upload), Math.Max(0, c.Download)); var ms = nowUnixMs - prev.SampleAtMs;
-                    var (dDelta, uDelta) = (Math.Max(0, item.Download - prev.Down), Math.Max(0, item.Upload - prev.Up));
-                    item.DownloadRate = ms >= 150 ? (long)(dDelta * 1000.0 / ms) : prev.Item.DownloadRate;
-                    item.UploadRate = ms >= 150 ? (long)(uDelta * 1000.0 / ms) : prev.Item.UploadRate;
-                } else item = SanitizeNewRow(c);
-                downRate += item.DownloadRate; upRate += item.UploadRate; proj.Add(item);
-            }
-            if (_prevActive.Count > 0) {
-                foreach (var p in _prevActive.Values) {
-                    _closedRing[_closedNext] = CloneRow(p.Item, p.Item.Upload, p.Item.Download, nowUnixMs);
-                    _closedNext = (_closedNext + 1) % MaxClosedHistory; if (_closedCount < MaxClosedHistory) _closedCount++;
+        var list = raw.Connections ?? []; var buf = ArrayPool<RowRef>.Shared.Rent(Math.Max(1, list.Count));
+        long downRate = 0, upRate = 0, seq; int count = 0; List<ConnectionItem> rows, closedSnap;
+        try {
+            lock (_stateLock) {
+                if (expectedResetEpoch.HasValue && _resetEpoch != expectedResetEpoch.Value) return new() { Sequence = _seq };
+                long tick = ++_activeTick; int activeTouched = 0; _active.EnsureCapacity(Math.Min(list.Count, MaxTrackedActive));
+                foreach (var c in CollectionsMarshal.AsSpan(list)) {
+                    if (c == null) continue;
+                    RowRef rr;
+                    if (!string.IsNullOrEmpty(c.Id) && c.Id.Length <= 1024) {
+                        ref var slot = ref CollectionsMarshal.GetValueRefOrAddDefault(_active, c.Id, out var exists);
+                        if (exists && slot.SeenTick != tick) {
+                            long up = Math.Max(0, c.Upload), down = Math.Max(0, c.Download), ms = nowUnixMs - slot.SampleAtMs;
+                            long dRate = ms >= 150 ? (long)(Math.Max(0, down - slot.Down) * 1000.0 / ms) : slot.DownRate;
+                            long uRate = ms >= 150 ? (long)(Math.Max(0, up - slot.Up) * 1000.0 / ms) : slot.UpRate;
+                            slot.Up = up; slot.Down = down; slot.UpRate = uRate; slot.DownRate = dRate;
+                            slot.SampleAtMs = nowUnixMs; slot.SeenTick = tick; activeTouched++; rr = new(slot.Template, up, down, uRate, dRate);
+                        } else {
+                            var item = SanitizeNewRow(c); rr = new(item, item.Upload, item.Download, 0, 0);
+                            if (!exists) {
+                                slot = new() { Template = item, Up = item.Upload, Down = item.Download, SampleAtMs = nowUnixMs, SeenTick = tick };
+                                activeTouched++;
+                            }
+                        }
+                    } else { var item = SanitizeNewRow(c); rr = new(item, item.Upload, item.Download, 0, 0); }
+                    downRate += rr.DownRate; upRate += rr.UpRate; buf[count++] = rr;
                 }
-                _prevActive.Clear(); _closedDirty = true;
+                if (_active.Count > activeTouched) {
+                    _staleKeys.Clear();
+                    foreach (var (k, v) in _active) if (v.SeenTick != tick) {
+                        _closedRing[_closedNext] = CloneRow(v.Template, v.Up, v.Down, 0, 0, nowUnixMs);
+                        _closedNext = (_closedNext + 1) % MaxClosedHistory; if (_closedCount < MaxClosedHistory) _closedCount++;
+                        _staleKeys.Add(k);
+                    }
+                    foreach (var k in _staleKeys) _active.Remove(k);
+                    if (_staleKeys.Count > 0) _closedDirty = true;
+                }
+                var span = buf.AsSpan(0, count);
+                if (_active.Count > MaxTrackedActive) {
+                    if (count > MaxTrackedActive) SelectTopK(span, MaxTrackedActive - 1, default(RowRefStartDescComparer));
+                    var keep = new HashSet<string>(MaxTrackedActive, ScOrd);
+                    for (int i = 0, lim = Math.Min(count, MaxTrackedActive); i < lim; i++)
+                        if (!string.IsNullOrEmpty(span[i].Template.Id)) keep.Add(span[i].Template.Id);
+                    _staleKeys.Clear(); foreach (var k in _active.Keys) if (!keep.Contains(k)) _staleKeys.Add(k);
+                    foreach (var k in _staleKeys) _active.Remove(k);
+                }
+                int uiCount = Math.Min(count, MaxUiConnections);
+                if (count > MaxUiConnections) SelectTopK(span, MaxUiConnections - 1, default(RowRefStartDescComparer));
+                var uiSpan = span[..uiCount]; uiSpan.Sort(default(RowRefStartDescComparer));
+                rows = new List<ConnectionItem>(uiCount);
+                foreach (ref readonly var r in uiSpan) rows.Add(CloneRow(r.Template, r.Up, r.Down, r.UpRate, r.DownRate));
+                if (_closedDirty) {
+                    var s = new List<ConnectionItem>(_closedCount);
+                    for (var i = 0; i < _closedCount; i++) s.Add(_closedRing[(_closedNext - 1 - i + MaxClosedHistory) % MaxClosedHistory]);
+                    (_closedCache, _closedDirty) = (s, false);
+                }
+                (closedSnap, seq) = (_closedCache, ++_seq);
             }
-            var span = CollectionsMarshal.AsSpan(proj);
-            span.Sort(static (a, b) => b.StartTicks.CompareTo(a.StartTicks) is not 0 and var c1 ? c1
-                : string.CompareOrdinal(b.Start, a.Start) is not 0 and var c2 ? c2 : string.CompareOrdinal(b.Id, a.Id));
-            for (var i = 0; i < Math.Min(span.Length, MaxTrackedActive); i++)
-                if (span[i] is var r && !string.IsNullOrEmpty(r.Id)) _nextActive[r.Id] = new(r, r.Upload, r.Download, nowUnixMs);
-            (_prevActive, _nextActive) = (_nextActive, _prevActive);
-            if (_closedDirty) {
-                var s = new List<ConnectionItem>(_closedCount);
-                for (var i = 0; i < _closedCount; i++) s.Add(_closedRing[(_closedNext - 1 - i + MaxClosedHistory) % MaxClosedHistory]);
-                (_closedCache, _closedDirty) = (s, false);
-            }
-            (closedSnap, seq) = (_closedCache, ++_seq);
-        }
+        } finally { Array.Clear(buf, 0, count); ArrayPool<RowRef>.Shared.Return(buf); }
         var (totUp, totDown) = api.SyncSessionTraffic(Math.Max(0, raw.UploadTotal), Math.Max(0, raw.DownloadTotal));
         return new() {
             Sequence = seq, TotalConnections = list.Count, Up = totUp, Down = totDown,
-            TotalUpRate = upRate, TotalDownRate = downRate, ClosedRows = closedSnap,
-            Rows = proj.Count <= MaxUiConnections ? proj : proj.GetRange(0, MaxUiConnections)
+            TotalUpRate = upRate, TotalDownRate = downRate, ClosedRows = closedSnap, Rows = rows
         };
     }
 
-    private static ConnectionItem CloneRow(ConnectionItem s, long up, long down, long closedAt = 0) => new() {
+    private static ConnectionItem CloneRow(ConnectionItem s, long up, long down, long upRate = 0, long downRate = 0, long closedAt = 0) => new() {
         Id = s.Id, Start = s.Start, StartTicks = s.StartTicks, CachedRoute = s.CachedRoute, CachedOutbound = s.CachedOutbound,
         CachedProcessName = s.CachedProcessName, CachedHostOrIp = s.CachedHostOrIp, Upload = up, Download = down,
-        Rule = s.Rule, RulePayload = s.RulePayload, Chains = s.Chains, Metadata = s.Metadata, ClosedAtUnixMs = closedAt
+        UploadRate = upRate, DownloadRate = downRate, Rule = s.Rule, RulePayload = s.RulePayload,
+        Chains = s.Chains, Metadata = s.Metadata, ClosedAtUnixMs = closedAt
     };
 
     private static ConnectionItem SanitizeNewRow(ConnectionItem c) {

@@ -74,26 +74,20 @@ public sealed partial class MainWindow : Window {
     private MenuFlyout? _themeFlyout;
     internal WeakReference<NodesView>? CachedNodesViewRef;
     internal TrafficSample? LastTrafficSample { get; set; }
-    public bool IsHiddenInTray => _isHiddenInTray;
-    internal ScrollViewer HostScrollViewer => WorkspaceScroll;
-    internal string ActiveTabKey => _activeTab;
-    internal IShellPage? CurrentShellPage => ContentFrame.Content as IShellPage;
+    public bool IsHiddenInTray => _isHiddenInTray; internal ScrollViewer HostScrollViewer => WorkspaceScroll;
+    internal string ActiveTabKey => _activeTab; internal IShellPage? CurrentShellPage => ContentFrame.Content as IShellPage;
     internal List<string> SnapshotErrorToasts() { lock (_errorToastHistory) return [.. _errorToastHistory]; }
     internal string CurrentPageHeaderTitle => PageHeaderTitle.Text;
     internal string CurrentNavDashboardLabel => NavDashboard.Content?.ToString() ?? "";
     internal string CurrentNavLogsLabel => NavLogs.Content?.ToString() ?? "";
     internal string CurrentNavSettingsLabel => NavSettingsLabel.Text;
     internal ElementTheme CurrentRootRequestedTheme => RootGrid.RequestedTheme;
-    internal bool CanNavigateBack => ContentFrame.CanGoBack;
-    internal bool IsBackButtonUiEnabled => AppTitleBar.IsBackButtonEnabled;
-    internal int BackStackCount => ContentFrame.BackStack.Count;
-    internal bool HasFrameContent => ContentFrame.Content != null;
-    internal bool IsDeepSleeping => _isDeepSleeping;
-    internal bool HasAnimatedSettingsIconForTest => NavSettings.Icon is AnimatedIcon;
-    internal bool HasExpectedShellAutomationIdsForTest =>
-        AutomationProperties.GetAutomationId(PowerBtn) == "SidebarPowerButton" &&
-        AutomationProperties.GetAutomationId(NavDashboard) == "NavDashboard" &&
-        AutomationProperties.GetAutomationId(NavSettings) == "NavSettings";
+    internal bool CanNavigateBack => ContentFrame.CanGoBack; internal bool IsBackButtonUiEnabled => AppTitleBar.IsBackButtonEnabled;
+    internal int BackStackCount => ContentFrame.BackStack.Count; internal bool HasFrameContent => ContentFrame.Content != null;
+    internal bool IsDeepSleeping => _isDeepSleeping; internal bool HasAnimatedSettingsIconForTest => NavSettings.Icon is AnimatedIcon;
+    internal bool HasExpectedShellAutomationIdsForTest => AutomationProperties.GetAutomationId(PowerBtn) == "SidebarPowerButton"
+        && AutomationProperties.GetAutomationId(NavDashboard) == "NavDashboard"
+        && AutomationProperties.GetAutomationId(NavSettings) == "NavSettings";
 
     private bool IsLive => !_allowRealDestroy && !_isHiddenInTray;
     private nint EnsureHwnd() => _hwnd != 0 ? _hwnd : (_hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this));
@@ -132,9 +126,8 @@ public sealed partial class MainWindow : Window {
     }
 
     // ==================== RESPONSIVE METRICS & NAVIGATION ====================
-    private void OnRootGridSizeChanged(object s, SizeChangedEventArgs e) {
-        ApplyResponsiveShellMetrics(e.NewSize.Width, e.NewSize.Height); NotifyActivePageViewport();
-    }
+    private void OnRootGridSizeChanged(object s, SizeChangedEventArgs e)
+        { ApplyResponsiveShellMetrics(e.NewSize.Width, e.NewSize.Height); NotifyActivePageViewport(); }
     private void OnWorkspaceScrollSizeChanged(object s, SizeChangedEventArgs e) {
         if (Environment.TickCount64 - _lastNavTick < EntranceSettleWindowMs &&
             _lastWorkspaceScrollWidth > 0 && Abs(e.NewSize.Width - _lastWorkspaceScrollWidth) <= 20) return;
@@ -148,11 +141,8 @@ public sealed partial class MainWindow : Window {
         WorkspaceScroll.ActualHeight > 0
             ? Max(200, WorkspaceScroll.ActualHeight - WorkspaceScroll.Padding.Top - WorkspaceScroll.Padding.Bottom)
             : Max(200, (RootGrid.ActualHeight > 0 ? RootGrid.ActualHeight : _lastRestoredLogicalH) - 128));
-    private void NotifyActivePageViewport(bool forceRelayout = false) {
-        if (CurrentShellPage is not { } page) return;
-        var (w, h) = CurrentContentViewportMetrics; page.OnHostMetricsChanged(w, h, forceRelayout);
-    }
-
+    private void NotifyActivePageViewport(bool forceRelayout = false)
+        { if (CurrentShellPage is { } p) { var (w, h) = CurrentContentViewportMetrics; p.OnHostMetricsChanged(w, h, forceRelayout); } }
     private void ApplyResponsiveShellMetrics(double logicalW, double logicalH, bool force = false) {
         if (logicalW <= 0) return;
         var g = logicalW < 680 ? 12.0 : 24.0; var shortW = logicalH is > 0 and < 620;
@@ -169,32 +159,26 @@ public sealed partial class MainWindow : Window {
         SyncPaneCompactVisuals(!s.IsPaneOpen || e.DisplayMode == NavigationViewDisplayMode.Minimal);
         ScheduleCrossMonitorReflow(false, false, forcePageRelayout: true);
     }
-    private void OnTitleBarPaneToggleRequested(TitleBar s, object e) =>
-        _userManuallyCollapsedPane = !(MainNav.IsPaneOpen = !MainNav.IsPaneOpen);
+    private void OnTitleBarPaneToggleRequested(TitleBar s, object e) => _userManuallyCollapsedPane = !(MainNav.IsPaneOpen = !MainNav.IsPaneOpen);
     private void OnTitleBarBackRequested(TitleBar s, object e) => TryGoBack();
     private void OnMainNavPaneOpening(NavigationView s, object e) => SyncPaneCompactVisuals(false, true);
     private void OnMainNavPaneClosing(NavigationView s, NavigationViewPaneClosingEventArgs e) => SyncPaneCompactVisuals(true, true);
     private void OnThemeBtnTapped(object s, TappedRoutedEventArgs e) => e.Handled = true;
     private async void OnPowerBtnClick(object s, RoutedEventArgs e) => await ToggleCoreWithUiAsync();
-    private void OnBackAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e) {
-        if (!AppDialogs.IsDialogOpen) e.Handled = TryGoBack();
-    }
-    private void OnSearchAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e) {
-        if (!AppDialogs.IsDialogOpen && CurrentShellPage?.FocusSearchBox() == true) e.Handled = true;
-    }
-    private void OnRefreshAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e) {
-        if (!AppDialogs.IsDialogOpen) { e.Handled = true; _ = RefreshShellAndActiveTabAsync(true); }
-    }
-    private void OnRootGridPointerPressed(object s, PointerRoutedEventArgs e) {
-        if (!AppDialogs.IsDialogOpen && e.GetCurrentPoint(RootGrid).Properties.IsXButton1Pressed && TryGoBack()) e.Handled = true;
-    }
+    private void OnBackAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e)
+        { if (!AppDialogs.IsDialogOpen) e.Handled = TryGoBack(); }
+    private void OnSearchAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e)
+        { if (!AppDialogs.IsDialogOpen && CurrentShellPage?.FocusSearchBox() == true) e.Handled = true; }
+    private void OnRefreshAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e)
+        { if (!AppDialogs.IsDialogOpen) { e.Handled = true; _ = RefreshShellAndActiveTabAsync(true); } }
+    private void OnRootGridPointerPressed(object s, PointerRoutedEventArgs e)
+        { if (!AppDialogs.IsDialogOpen && e.GetCurrentPoint(RootGrid).Properties.IsXButton1Pressed && TryGoBack()) e.Handled = true; }
     private void OnMainNavItemInvoked(NavigationView s, NavigationViewItemInvokedEventArgs e) {
         if (ReferenceEquals(e.InvokedItemContainer, NavCompactTheme))
             EnsureThemeFlyout().ShowAt(NavCompactTheme, new FlyoutShowOptions { Placement = FlyoutPlacementMode.RightEdgeAlignedBottom });
     }
-    private void OnMainNavSelectionChanged(NavigationView s, NavigationViewSelectionChangedEventArgs e) {
-        if (!_suppressNavEvent && e.SelectedItem is NavigationViewItem { Tag: string key }) NavigateCore(key, null, true);
-    }
+    private void OnMainNavSelectionChanged(NavigationView s, NavigationViewSelectionChangedEventArgs e)
+        { if (!_suppressNavEvent && e.SelectedItem is NavigationViewItem { Tag: string key }) NavigateCore(key, null, true); }
     private void OnThemeBtnClick(object s, RoutedEventArgs e) =>
         EnsureThemeFlyout().ShowAt(ThemeDropDownBtn, new FlyoutShowOptions { Placement = FlyoutPlacementMode.TopEdgeAlignedRight });
 
@@ -388,13 +372,11 @@ public sealed partial class MainWindow : Window {
     }
 
     private void PopulateProfileFlyout(MenuFlyout flyout) {
-        flyout.Items.Clear();
-        var subs = _ctrl.Store.ListSubscriptions(); var activeId = _ctrl.Store.ActiveSubId;
+        flyout.Items.Clear(); var subs = _ctrl.Store.ListSubscriptions(); var activeId = _ctrl.Store.ActiveSubId;
         foreach (var s in subs) {
             var subId = s.Id;
             var radio = new RadioMenuFlyoutItem {
-                Text = $"{s.Name} ({s.NodeCount})", GroupName = "ActiveProfileGroup", IsChecked = subId == activeId
-            };
+                Text = $"{s.Name} ({s.NodeCount})", GroupName = "ActiveProfileGroup", IsChecked = subId == activeId };
             radio.Click += async (_, _) => {
                 if (subId == _ctrl.Store.ActiveSubId) return;
                 try { await _ctrl.ActivateSubscriptionAsync(subId); await RefreshShellAndActiveTabAsync(true); }
@@ -403,8 +385,7 @@ public sealed partial class MainWindow : Window {
             flyout.Items.Add(radio);
         }
         if (subs.Count > 0) flyout.Items.Add(new MenuFlyoutSeparator());
-        var mgmt = IsEn(_ctrl.Store.CurrentLanguage) ? "Node Management..." : "节点管理...";
-        flyout.Items.Add(MakeMenuItem(mgmt, "\uE8B7", () => NavigateToTab("subs")));
+        flyout.Items.Add(MakeMenuItem(IsEn(_ctrl.Store.CurrentLanguage) ? "Node Management..." : "节点管理...", "\uE8B7", () => NavigateToTab("subs")));
     }
 
     // ==================== SHELL LIFECYCLE, DEEP SLEEP & TELEMETRY ====================
@@ -422,9 +403,8 @@ public sealed partial class MainWindow : Window {
         _logCoalesceTimer?.Stop(); _toastTimer?.Stop(); Volatile.Write(ref _logCoalescePending, 0);
     }
     private void ClearContentFrame(bool restoreCacheSize) {
-        var prev = ContentFrame.CacheSize;
-        (ContentFrame.CacheSize, ContentFrame.Content) = (0, null); ContentFrame.BackStack.Clear();
-        if (restoreCacheSize) ContentFrame.CacheSize = prev > 0 ? prev : 3;
+        var prev = ContentFrame.CacheSize; (ContentFrame.CacheSize, ContentFrame.Content) = (0, null);
+        ContentFrame.BackStack.Clear(); if (restoreCacheSize) ContentFrame.CacheSize = prev > 0 ? prev : 3;
     }
     private void SetActiveViewPolling(bool active, bool clearConns = false) {
         if (ContentFrame.Content is ConnectionsView cv) cv.SetPollingActive(active, clearCache: clearConns);
@@ -442,21 +422,16 @@ public sealed partial class MainWindow : Window {
         if (!IsLive) return;
         var myVersion = ++_refreshVersion;
         try {
-            var lang = _ctrl.Store.CurrentLanguage; ApplyStaticLabels(lang);
-            var last = _ctrl.LastRuntimeStatus;
-            var queryAll = _activeTab == "nodes" || last is not { Running: true } ||
-                (_ctrl.Core.IsRunning && (last.AutoNow == null || last.SmartNow == null || last.FallbackNow == null));
+            var lang = _ctrl.Store.CurrentLanguage; ApplyStaticLabels(lang); var last = _ctrl.LastRuntimeStatus;
+            var queryAll = _activeTab == "nodes" || last is not { Running: true }
+                || (_ctrl.Core.IsRunning && (last.AutoNow == null || last.SmartNow == null || last.FallbackNow == null));
             var connSnapTask = _ctrl.Core.IsRunning ? _ctrl.Connections.GetSnapshotAsync() : null;
-            var st = await _ctrl.GetRuntimeStatusAsync(queryAll);
-            if (myVersion != _refreshVersion || !IsLive) return;
-
+            var st = await _ctrl.GetRuntimeStatusAsync(queryAll); if (myVersion != _refreshVersion || !IsLive) return;
             SyncHeaderProfileMenu(st.ActiveProfileId, lang);
             SidebarStatusDot.Fill = BrushOf(!st.Running ? MutedGray : (st.TunOn ? AccessibleAccentColor() : AccessibleSuccessColor()));
             SyncSidebarPowerLabels(st.Running, st.TunOn, lang);
-            if (!string.Equals(PowerBtnIcon.Glyph, st.Running ? "\uE71A" : "\uE768", StringComparison.Ordinal))
-                PowerBtnIcon.Glyph = st.Running ? "\uE71A" : "\uE768";
-            if (!ReferenceEquals(PowerBtn.Style, st.Running ? null : TryGetStyle("AccentButtonStyle")))
-                PowerBtn.Style = st.Running ? null : TryGetStyle("AccentButtonStyle");
+            var glyph = st.Running ? "\uE71A" : "\uE768"; if (!Eq(PowerBtnIcon.Glyph, glyph)) PowerBtnIcon.Glyph = glyph;
+            SetStyle(PowerBtn, st.Running ? null : TryGetStyle("AccentButtonStyle"));
             if (!st.Running) {
                 LastTrafficSample = null; SetText(SidebarMiniRateText, "↓ 0 B/s · ↑ 0 B/s"); SetVis(NavConnsBadge, false);
             } else {
@@ -464,25 +439,20 @@ public sealed partial class MainWindow : Window {
                 var snap = connSnapTask != null ? await connSnapTask : await _ctrl.Connections.GetSnapshotAsync();
                 if (myVersion != _refreshVersion || !IsLive) return;
                 LastTrafficSample = (LastTrafficSample ?? default) with { TotalUp = snap.Up, TotalDown = snap.Down };
-                var cnt = snap.TotalConnections;
-                if (cnt > 0 && NavConnsBadge.Value != cnt) NavConnsBadge.Value = cnt;
-                SetVis(NavConnsBadge, cnt > 0);
+                if (snap.TotalConnections is > 0 and var cnt && NavConnsBadge.Value != cnt) NavConnsBadge.Value = cnt;
+                SetVis(NavConnsBadge, snap.TotalConnections > 0);
             }
             if (CurrentShellPage is { } activePage) await activePage.RefreshPageAsync(st, forceImmediate);
-        } catch (Exception ex) {
-            _ctrl.Core.AppendGuiLog($"UI refresh error ({_activeTab}): {ex.Message}"); ShowToast(ex.Message, true);
-        }
+        } catch (Exception ex) { _ctrl.Core.AppendGuiLog($"UI refresh error ({_activeTab}): {ex.Message}"); ShowToast(ex.Message, true); }
     }
 
-    private void OnControllerStateChanged() {
-        if (IsLive && !App.CurrentApp.IsDisplayOff) _dispatcher.TryEnqueue(() => _ = RefreshShellAndActiveTabAsync());
-    }
+    private void OnControllerStateChanged()
+        { if (IsLive && !App.CurrentApp.IsDisplayOff) _dispatcher.TryEnqueue(() => _ = RefreshShellAndActiveTabAsync()); }
     private void OnControllerToastRequested(string msg, bool err) { if (IsLive) _dispatcher.TryEnqueue(() => ShowToast(msg, err)); }
     private void OnControllerTrafficUpdated(TrafficSample sample) {
         if (!IsLive || App.CurrentApp.IsDisplayOff) return;
         _dispatcher.TryEnqueue(() => {
-            if (!IsLive || App.CurrentApp.IsDisplayOff) return;
-            LastTrafficSample = sample;
+            if (!IsLive || App.CurrentApp.IsDisplayOff) return; LastTrafficSample = sample;
             if (!_sidebarCollapsed) SetText(SidebarMiniRateText, $"↓ {I18n.FormatRate(sample.Down)} · ↑ {I18n.FormatRate(sample.Up)}");
             if (ContentFrame.Content is DashboardView dv) dv.PushTraffic(sample, _ctrl.Store.CurrentLanguage);
         });
@@ -498,7 +468,6 @@ public sealed partial class MainWindow : Window {
             });
         })) Volatile.Write(ref _logCoalescePending, 0);
     }
-
     public void ShowToast(string message, bool isError) {
         if (_allowRealDestroy) return;
         if (isError && !string.IsNullOrWhiteSpace(message))
@@ -509,10 +478,8 @@ public sealed partial class MainWindow : Window {
         RestartOneShotTimer(ref _toastTimer, TimeSpan.FromSeconds(isError ? 5.0 : 3.4),
             () => { if (!_allowRealDestroy) GlobalToast.IsOpen = false; });
     }
-
-    private void ActivateInitialOrRestoreCommon(nint hwnd, int showCmd) {
-        W32.ShowWindow(hwnd, showCmd); W32.SetForegroundWindow(hwnd); Activate(); ScheduleCaptionButtonHoverReset(hwnd);
-    }
+    private void ActivateInitialOrRestoreCommon(nint hwnd, int showCmd)
+        { W32.ShowWindow(hwnd, showCmd); W32.SetForegroundWindow(hwnd); Activate(); ScheduleCaptionButtonHoverReset(hwnd); }
     public void ActivateInitial() { _isHiddenInTray = false; ActivateInitialOrRestoreCommon(EnsureHwnd(), W32.SW_SHOWNORMAL); }
     public void HideToTray() {
         _isHiddenInTray = true; SuspendForegroundUiForBackground(focusRoot: true); var h = EnsureHwnd();
@@ -525,17 +492,14 @@ public sealed partial class MainWindow : Window {
             foreach (var (m, w) in (ReadOnlySpan<(uint, nuint)>)[
                 (W32.WM_CANCELMODE, 0), (W32.WM_NCMOUSEMOVE, W32.HTNOWHERE), (W32.WM_NCMOUSELEAVE, 0), (W32.WM_MOUSELEAVE, 0)])
                 W32.SendMessageW(hwnd, m, w, 0);
-            for (nint i = 0, child = 0; i < 32 && (child = W32.FindWindowExW(hwnd, child, null, null)) != 0; i++) {
-                W32.PostMessageW(child, W32.WM_NCMOUSELEAVE, 0, 0); W32.PostMessageW(child, W32.WM_MOUSELEAVE, 0, 0);
-            }
+            for (nint i = 0, child = 0; i < 32 && (child = W32.FindWindowExW(hwnd, child, null, null)) != 0; i++)
+                { W32.PostMessageW(child, W32.WM_NCMOUSELEAVE, 0, 0); W32.PostMessageW(child, W32.WM_MOUSELEAVE, 0, 0); }
             if (!repaintFrame) return;
-            W32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SwpFrameChanged);
-            W32.RedrawWindow(hwnd, 0, 0, W32.RDW_FRAME | W32.RDW_INVALIDATE);
+            W32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SwpFrameChanged); W32.RedrawWindow(hwnd, 0, 0, W32.RDW_FRAME | W32.RDW_INVALIDATE);
         });
     }
     private void ScheduleCaptionButtonHoverReset(nint hwnd) {
-        if (hwnd == 0) return;
-        ResetCaptionButtonHoverState(hwnd, repaintFrame: true);
+        if (hwnd == 0) return; ResetCaptionButtonHoverState(hwnd, true);
         _dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () => { if (IsLive) ResetCaptionButtonHoverState(hwnd, true); });
     }
 
@@ -683,9 +647,7 @@ public sealed partial class MainWindow : Window {
                 case W32.WM_EXITSIZEMOVE:
                     _inSizeMove = false; var clamp = _pendingMonitorClampAfterDrag; _pendingMonitorClampAfterDrag = false;
                     var resExit = Def();
-                    _dispatcher.TryEnqueue(() => {
-                        ScheduleCrossMonitorReflow(clamp, false, clamp); EnsureXamlBridgeMatchesClientRect(false);
-                    });
+                    _dispatcher.TryEnqueue(() => { ScheduleCrossMonitorReflow(clamp, false, clamp); EnsureXamlBridgeMatchesClientRect(false); });
                     return resExit;
                 case W32.WM_DISPLAYCHANGE:
                 case W32.WM_SETTINGCHANGE when wParam == W32.SPI_SETWORKAREA:
@@ -698,8 +660,7 @@ public sealed partial class MainWindow : Window {
                     var hasW = TryGetMonitorWorkRect(W32.MonitorFromRect(ref sug, W32.MONITOR_DEFAULTTONEAREST), out var tw);
                     (_pendingDpi, _pendingMonitorWork, _hasPendingMonitorWork) = (newDpi, tw, hasW);
                     try {
-                        var resDpi = Def();
-                        RectInt32? fb = hasW ? new(tw.Left, tw.Top, tw.Right - tw.Left, tw.Bottom - tw.Top) : null;
+                        var resDpi = Def(); RectInt32? fb = hasW ? new(tw.Left, tw.Top, tw.Right - tw.Left, tw.Bottom - tw.Top) : null;
                         _dispatcher.TryEnqueue(() => ReconcileAfterDpiChanged(newDpi, fb)); return resDpi;
                     } finally { _pendingDpi = 0; _hasPendingMonitorWork = false; }
             }

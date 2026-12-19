@@ -14,7 +14,6 @@ namespace Dart.App;
 
 public partial class App : Application {
     private static long _lastCompactedManagedBytes;
-
     private readonly bool _cliHidden, _uiSelfTestMode;
     private readonly EventWaitHandle? _showWindowEvent;
     private readonly string? _initialTab, _uiSelfTestReportPath;
@@ -27,14 +26,10 @@ public partial class App : Application {
     private volatile bool _isDisplayOff, _isLowPowerState;
 
     public static App CurrentApp => (App)Current;
-    public MainWindow? MainShell => _mainWindow;
-    public DartController Controller { get; }
-    public bool IsDisplayOff => _isDisplayOff;
-    public bool IsLowPowerState => _isLowPowerState;
-    internal bool IsUiSelfTestMode => _uiSelfTestMode;
-    internal int SelfTestExitCode { get; private set; } = 1;
+    public MainWindow? MainShell => _mainWindow; public DartController Controller { get; }
+    public bool IsDisplayOff => _isDisplayOff; public bool IsLowPowerState => _isLowPowerState;
+    internal bool IsUiSelfTestMode => _uiSelfTestMode; internal int SelfTestExitCode { get; private set; } = 1;
     public event Action? PowerStateChanged;
-
     private bool IsQuitting => Volatile.Read(ref _isQuitting) != 0;
     private bool IsHiddenOrSleeping => Controller.IsBackgroundDeepSleep || _mainWindow is { IsHiddenInTray: true };
     public void RegisterActiveMainWindow(MainWindow window) => _mainWindow = window;
@@ -51,13 +46,9 @@ public partial class App : Application {
         string? initialTab = null, bool uiSelfTestMode = false, string? uiSelfTestReportPath = null) {
         (_cliHidden, _showWindowEvent, _initialTab, _uiSelfTestMode, _uiSelfTestReportPath) =
             (cliHidden, showWindowEvent, initialTab, uiSelfTestMode, uiSelfTestReportPath);
-        _dispatcher = DispatcherQueue.GetForCurrentThread();
-        Controller = new DartController(customDataDir);
-        InitializeComponent();
-
+        _dispatcher = DispatcherQueue.GetForCurrentThread(); Controller = new DartController(customDataDir); InitializeComponent();
         UnhandledException += (_, e) => {
-            var detail = e.Exception?.ToString() ?? e.Message;
-            RecordUnhandled("Xaml", detail, writeLog: true);
+            var detail = e.Exception?.ToString() ?? e.Message; RecordUnhandled("Xaml", detail, writeLog: true);
             Debug.WriteLine($"[Dart UI Exception] {detail}"); Console.Error.WriteLine($"[Dart UI Exception] {detail}");
             Controller.Core.AppendGuiLog($"Unhandled UI exception: {e.Message}"); e.Handled = true;
         };
@@ -76,7 +67,6 @@ public partial class App : Application {
         if (_dispatcher == null) { if (fallbackDirect) action(); return; }
         if (_dispatcher.HasThreadAccess) action(); else _dispatcher.TryEnqueue(() => action());
     }
-
     private void EnterControllerDeepSleepCore(bool trimUwpCache) {
         Controller.SetBackgroundDeepSleep(true); _tray?.SetDeepSleepMode(true);
         Controller.Store.TrimMemoryCache(); if (trimUwpCache) Controller.Uwp.TrimCache();
@@ -86,14 +76,11 @@ public partial class App : Application {
     protected override async void OnLaunched(LaunchActivatedEventArgs args) {
         _dispatcher = DispatcherQueue.GetForCurrentThread();
         if (_uiSelfTestMode) {
-            try {
-                ShowMainWindowCore("dashboard");
-                SelfTestExitCode = await UiSelfTestRunner.RunAsync(this, _mainWindow!, _uiSelfTestReportPath);
-            } catch (Exception ex) { RecordUnhandled("SelfTestRunner", ex.ToString()); SelfTestExitCode = 1; }
+            try { ShowMainWindowCore("dashboard"); SelfTestExitCode = await UiSelfTestRunner.RunAsync(this, _mainWindow!, _uiSelfTestReportPath); }
+            catch (Exception ex) { RecordUnhandled("SelfTestRunner", ex.ToString()); SelfTestExitCode = 1; }
             finally { await QuitApplicationAsync(); }
             return;
         }
-
         AppNotificationService.SetActivationHandler(tab =>
             ShowMainWindow(string.Equals(tab, AppConstants.ShortName, StringComparison.OrdinalIgnoreCase) ? null : tab));
         Controller.ToastRequested += OnControllerToastForBackgroundNotification;
@@ -103,35 +90,27 @@ public partial class App : Application {
         if (_showWindowEvent != null)
             _crossElevationWaitRegistration = ThreadPool.RegisterWaitForSingleObject(_showWindowEvent,
                 (_, timedOut) => { if (!timedOut && !IsQuitting) ShowMainWindow(); }, null, Timeout.Infinite, false);
-
         string? earlyTab = null;
         var startedHidden = _cliHidden && !Program.TryConsumePendingActivation(out earlyTab);
         if (!startedHidden) ShowMainWindowCore(earlyTab ?? _initialTab);
-
         _tray = new SystemTrayIcon(Controller, _dispatcher, () => ShowMainWindow(), async () => {
             ShowMainWindow(); if (_mainWindow != null) await _mainWindow.ToggleCoreWithUiAsync();
         }, QuitApplicationAsync);
         _tray.Initialize();
-
         try { await Controller.InitializeOnStartupAsync(); }
         catch (Exception ex) { Controller.Core.AppendGuiLog($"Startup initialization error: {ex.Message}"); }
         _tray?.RefreshStatus();
-
-        if (startedHidden && _mainWindow == null && !IsQuitting) {
-            EnterControllerDeepSleepCore(false); ScheduleDebouncedBackgroundCompaction(2500, trimStore: true);
-        }
+        if (startedHidden && _mainWindow == null && !IsQuitting)
+            { EnterControllerDeepSleepCore(false); ScheduleDebouncedBackgroundCompaction(2500, trimStore: true); }
     }
 
     public void ShowMainWindow(string? requestedTab = null) => RunOnUiThread(() => ShowMainWindowCore(requestedTab));
-
     private void ShowMainWindowCore(string? requestedTab = null) {
         if (IsQuitting) return;
         CancelDeepSleep(); Controller.SetBackgroundDeepSleep(false); _tray?.SetDeepSleepMode(false);
-        if (_mainWindow == null) {
-            (_mainWindow = new(Controller, OnMainWindowCloseRequested, requestedTab ?? _initialTab)).ActivateInitial();
-        } else _mainWindow.RestoreAndActivate(requestedTab);
+        if (_mainWindow == null) (_mainWindow = new(Controller, OnMainWindowCloseRequested, requestedTab ?? _initialTab)).ActivateInitial();
+        else _mainWindow.RestoreAndActivate(requestedTab);
     }
-
     private void OnControllerToastForBackgroundNotification(string message, bool isError) {
         if (IsQuitting || _mainWindow is { IsHiddenInTray: false }) return;
         var s = Controller.Store.GetSettings(); if (!s.Notifications) return;
@@ -139,7 +118,6 @@ public partial class App : Application {
         var title = isError ? (isEn ? "Dart Network Alert" : "Dart 运行异常提醒") : AppConstants.AppName;
         AppNotificationService.TryShowNotification(title, message, isError ? "logs" : "dashboard");
     }
-
     private void SetPowerManagerSubscriptions(bool sub) {
         if (sub == _powerSubscribed) return;
         try {
@@ -154,11 +132,9 @@ public partial class App : Application {
             }
         } catch { _powerSubscribed = false; }
     }
-
     private void OnMainWindowCloseRequested() {
         _mainWindow?.HideToTray(); if (IsQuitting) return;
-        _ = Task.Run(() => CompactMemoryFootprint(true));
-        CancelDeepSleep(); if (_dispatcher == null) return;
+        _ = Task.Run(() => CompactMemoryFootprint(true)); CancelDeepSleep(); if (_dispatcher == null) return;
         _deepSleepTimer = _dispatcher.CreateTimer();
         (_deepSleepTimer.Interval, _deepSleepTimer.IsRepeating) = (TimeSpan.FromSeconds(20), false);
         _deepSleepTimer.Tick += (_, _) => {
@@ -167,7 +143,6 @@ public partial class App : Application {
         };
         _deepSleepTimer.Start();
     }
-
     private void OnBackgroundSweepCompleted() => _sweepSignal?.TrySetResult();
     private void OnBackgroundMemoryReclaimRequested() => ScheduleDebouncedBackgroundCompaction(1500);
     private void CancelDeepSleep() { StopDeepSleepMaintenanceLoop(); _deepSleepTimer?.Stop(); _deepSleepTimer = null; }
@@ -178,20 +153,16 @@ public partial class App : Application {
         _ = Task.Run(async () => {
             try {
                 if (delayMs > 0) await Task.Delay(delayMs).ConfigureAwait(false);
-                if (!IsQuitting && IsHiddenOrSleeping) {
-                    if (trimStore) Controller.Store.TrimMemoryCache();
-                    CompactMemoryFootprint(emptyWorkingSet: true);
-                }
+                if (!IsQuitting && IsHiddenOrSleeping)
+                    { if (trimStore) Controller.Store.TrimMemoryCache(); CompactMemoryFootprint(emptyWorkingSet: true); }
             } catch { } finally { Volatile.Write(ref _backgroundReclaimPending, 0); }
         });
     }
-
     private void StartDeepSleepMaintenanceLoop() {
         StopDeepSleepMaintenanceLoop(); if (IsQuitting) return;
         var cts = new CancellationTokenSource();
         var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        (_deepSleepLoopCts, _sweepSignal) = (cts, signal);
-        var token = cts.Token;
+        (_deepSleepLoopCts, _sweepSignal) = (cts, signal); var token = cts.Token;
         _ = Task.Run(async () => {
             try {
                 var winner = await Task.WhenAny(Task.Delay(TimeSpan.FromSeconds(75), token), signal.Task).ConfigureAwait(false);
@@ -209,35 +180,28 @@ public partial class App : Application {
             } catch { }
         }, token);
     }
-
     private void StopDeepSleepMaintenanceLoop() {
         Interlocked.Exchange(ref _sweepSignal, null)?.TrySetCanceled();
         if (Interlocked.Exchange(ref _deepSleepLoopCts, null) is { } old) { TryIgnore(old.Cancel); old.Dispose(); }
     }
-
     public static void CompactMemoryFootprint(bool emptyWorkingSet) => TryIgnore(() => {
         GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
         GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        if (Current is not App app || app._dispatcher == null || !app._dispatcher.HasThreadAccess) {
-            GC.WaitForPendingFinalizers();
-            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-        }
+        if (Current is not App app || app._dispatcher == null || !app._dispatcher.HasThreadAccess)
+            { GC.WaitForPendingFinalizers(); GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true); }
         Volatile.Write(ref _lastCompactedManagedBytes, GC.GetTotalMemory(false));
         if (emptyWorkingSet) Win32Native.SetProcessWorkingSetSize(Win32Native.GetCurrentProcess(), -1, -1);
     });
-
     private void EvaluatePowerWorkloads() => TryIgnore(() => {
         var displayOff = PowerManager.DisplayStatus == DisplayStatus.Off;
         var lowPower = PowerManager.EnergySaverStatus == EnergySaverStatus.On ||
             (PowerManager.PowerSourceKind == PowerSourceKind.DC &&
              PowerManager.BatteryStatus == BatteryStatus.Discharging && PowerManager.RemainingChargePercent < 25);
         var wasOff = _isDisplayOff; Controller.SetPowerSavingState(displayOff, lowPower);
-        if (displayOff != _isDisplayOff || lowPower != _isLowPowerState) {
-            (_isDisplayOff, _isLowPowerState) = (displayOff, lowPower); _dispatcher?.TryEnqueue(() => PowerStateChanged?.Invoke());
-        }
+        if (displayOff != _isDisplayOff || lowPower != _isLowPowerState)
+            { (_isDisplayOff, _isLowPowerState) = (displayOff, lowPower); _dispatcher?.TryEnqueue(() => PowerStateChanged?.Invoke()); }
         if (displayOff && !wasOff && !IsQuitting && IsHiddenOrSleeping) ScheduleDebouncedBackgroundCompaction(2500);
     });
-
     private async Task<bool> TryBeginShutdownAsync(string logPrefix, bool disposeTrayEarly) {
         if (Interlocked.Exchange(ref _isQuitting, 1) != 0) return false;
         RunOnUiThread(() => {
@@ -249,16 +213,11 @@ public partial class App : Application {
         catch (Exception ex) { Controller.Core.AppendGuiLog($"{logPrefix}: {ex.Message}"); }
         return true;
     }
-
     public async Task QuitApplicationAsync() { if (await TryBeginShutdownAsync("Shutdown error", true)) CloseShellAndExit(); }
     public Task<bool> PrepareForUpdateExitAsync() => TryBeginShutdownAsync("Pre-update shutdown warning", false);
     public void FinishExitAfterUpdatePrepared() => CloseShellAndExit();
-
-    public void ExitAfterControllerShutdown() {
-        if (Interlocked.Exchange(ref _isQuitting, 1) != 0) return;
-        CleanupNonUiServicesBeforeExit(); CloseShellAndExit();
-    }
-
+    public void ExitAfterControllerShutdown()
+        { if (Interlocked.Exchange(ref _isQuitting, 1) == 0) { CleanupNonUiServicesBeforeExit(); CloseShellAndExit(); } }
     private void CleanupNonUiServicesBeforeExit() {
         TryIgnore(() => _crossElevationWaitRegistration?.Unregister(null)); _crossElevationWaitRegistration = null;
         SetPowerManagerSubscriptions(false); StopDeepSleepMaintenanceLoop();
@@ -266,7 +225,6 @@ public partial class App : Application {
         Controller.BackgroundSweepCompleted -= OnBackgroundSweepCompleted;
         Controller.BackgroundMemoryReclaimRequested -= OnBackgroundMemoryReclaimRequested;
     }
-
     private void CloseShellAndExit() => RunOnUiThread(() => {
         CancelDeepSleep(); if (!_uiSelfTestMode) AppNotificationService.Unregister();
         _tray?.Dispose(); _tray = null; _mainWindow?.DestroyForShutdown(); _mainWindow = null; Exit();

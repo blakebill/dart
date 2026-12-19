@@ -71,24 +71,17 @@ public static partial class TunAdapterService {
     private static (string Tun, string Fake, long At) _subnetCache;
     static TunAdapterService() => Try(static () => NetworkChange.NetworkAddressChanged += static (_, _) => _subnetCache = default);
 
-    public static void FlushDnsAndNotifyBrowsers(bool notifyWinInet = true) {
-        _subnetCache = default;
-        Try(static () => W32.DnsFlushResolverCache());
-        if (notifyWinInet) SystemProxyService.NotifyWinInetRefresh();
-    }
+    public static void FlushDnsAndNotifyBrowsers(bool notifyWinInet = true)
+        { _subnetCache = default; Try(static () => W32.DnsFlushResolverCache()); if (notifyWinInet) SystemProxyService.NotifyWinInetRefresh(); }
 
     internal static (string Tun, string Fake) ChooseTunSubnet(bool u18, bool u19, int u19QuadMask, bool u100_127 = false) =>
-        !u18 ? ("198.18.0.1/30", "198.18.0.1/16")
-        : !u19 ? ("198.19.0.1/30", "198.19.0.1/16")
-        : (u19QuadMask & 1) == 0 ? ("198.19.0.1/30", "198.19.0.1/18")
-        : (u19QuadMask & 2) == 0 ? ("198.19.64.1/30", "198.19.64.1/18")
-        : (u19QuadMask & 4) == 0 ? ("198.19.128.1/30", "198.19.128.1/18")
-        : (u19QuadMask & 8) == 0 ? ("198.19.192.1/30", "198.19.192.1/18")
+        !u18 ? ("198.18.0.1/30", "198.18.0.1/16") : !u19 ? ("198.19.0.1/30", "198.19.0.1/16")
+        : (u19QuadMask & 1) == 0 ? ("198.19.0.1/30", "198.19.0.1/18") : (u19QuadMask & 2) == 0 ? ("198.19.64.1/30", "198.19.64.1/18")
+        : (u19QuadMask & 4) == 0 ? ("198.19.128.1/30", "198.19.128.1/18") : (u19QuadMask & 8) == 0 ? ("198.19.192.1/30", "198.19.192.1/18")
         : !u100_127 ? ("100.127.0.1/30", "100.127.0.1/16") : ("198.19.192.1/30", "198.19.192.1/18");
 
     public static (string TunInet4Cidr, string FakeIpRange) ResolveAvailableTunSubnet() {
-        var now = Environment.TickCount64;
-        var cached = _subnetCache;
+        var (now, cached) = (Environment.TickCount64, _subnetCache);
         if (cached.Tun != null && now - cached.At < 2_000) return (cached.Tun, cached.Fake);
         bool u18 = false, u19 = false, u100_127 = false; int u19QuadMask = 0;
         Try(() => {
@@ -96,16 +89,12 @@ public static partial class TunAdapterService {
             foreach (var nic in Nic.GetAllNetworkInterfaces())
                 if (nic.OperationalStatus == OperationalStatus.Up && !IsDartTunAdapter(nic))
                     foreach (var ua in nic.GetIPProperties().UnicastAddresses)
-                        if (ua.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
-                            && ua.Address.TryWriteBytes(b, out var w) && w == 4) {
-                            if (b[0] == 198) {
-                                if (b[1] == 18) u18 = true;
-                                else if (b[1] == 19) { u19 = true; u19QuadMask |= 1 << (b[2] >> 6); }
-                            } else if (b[0] == 100 && b[1] == 127) u100_127 = true;
+                        if (ua.Address.AddressFamily == AddressFamily.InterNetwork && ua.Address.TryWriteBytes(b, out var w) && w == 4) {
+                            if (b[0] == 198) { if (b[1] == 18) u18 = true; else if (b[1] == 19) { u19 = true; u19QuadMask |= 1 << (b[2] >> 6); } }
+                            else if (b[0] == 100 && b[1] == 127) u100_127 = true;
                         }
         });
-        var res = ChooseTunSubnet(u18, u19, u19QuadMask, u100_127);
-        _subnetCache = (res.Tun, res.Fake, now); return res;
+        var res = ChooseTunSubnet(u18, u19, u19QuadMask, u100_127); _subnetCache = (res.Tun, res.Fake, now); return res;
     }
     public static Task CleanupBrokenDartTunAdaptersAsync() =>
         !AdminService.IsAdministrator() ? Task.CompletedTask : TryAsync(async () => {
@@ -132,10 +121,8 @@ public static partial class TunAdapterService {
     internal static bool TrySelectBestNonTunRoute(ReadOnlySpan<W32.MIB_IPFORWARD_ROW2> rows, IReadOnlySet<uint> tunIndices,
         IPAddress targetIp, int targetPrefix, out W32.MIB_IPFORWARD_ROW2 best) {
         best = default; var v6 = targetIp.AddressFamily == AddressFamily.InterNetworkV6;
-        ushort af = (ushort)(v6 ? W32.AF_INET6 : W32.AF_INET);
-        Span<byte> bytes = stackalloc byte[v6 ? 16 : 4];
-        if (!targetIp.TryWriteBytes(bytes, out _)) return false;
-        var found = false;
+        ushort af = (ushort)(v6 ? W32.AF_INET6 : W32.AF_INET); Span<byte> bytes = stackalloc byte[v6 ? 16 : 4];
+        if (!targetIp.TryWriteBytes(bytes, out _)) return false; var found = false;
         foreach (ref readonly var r in rows) {
             if (r.Loopback != 0 || tunIndices.Contains(r.InterfaceIndex) || r.DestinationPrefix.PrefixLength > targetPrefix
                 || !PrefixMatches(in r.DestinationPrefix, bytes, af)) continue;
@@ -146,8 +133,7 @@ public static partial class TunAdapterService {
         return found;
     }
     public static unsafe List<W32.MIB_IPFORWARD_ROW2> ApplyBypassRoutes(IReadOnlyList<string>? cidrs) {
-        List<W32.MIB_IPFORWARD_ROW2> added = [];
-        if (cidrs is not { Count: > 0 }) return added;
+        List<W32.MIB_IPFORWARD_ROW2> added = []; if (cidrs is not { Count: > 0 }) return added;
         HashSet<uint> tunIdx = [];
         Try(() => {
             foreach (var nic in Nic.GetAllNetworkInterfaces()) if (IsDartTunAdapter(nic)) {
@@ -158,21 +144,17 @@ public static partial class TunAdapterService {
         });
         if (W32.GetIpForwardTable2((ushort)W32.AF_UNSPEC, out var tbl) != 0 || tbl == 0) return added;
         try {
-            var count = (int)*(uint*)tbl;
-            var rows = new ReadOnlySpan<W32.MIB_IPFORWARD_ROW2>((void*)(tbl + 8), count);
-            Span<byte> addrBuf = stackalloc byte[16];
+            var rows = new ReadOnlySpan<W32.MIB_IPFORWARD_ROW2>((void*)(tbl + 8), (int)*(uint*)tbl); Span<byte> addrBuf = stackalloc byte[16];
             foreach (var raw in cidrs) {
-                if (!AppStore.TryNormalizeTunBypassCidr(raw, out var norm)) continue;
-                var sl = norm.IndexOf('/');
-                if (!IPAddress.TryParse(norm.AsSpan(0, sl), out var ip) || !int.TryParse(norm.AsSpan(sl + 1), out var pre)) continue;
-                if (!TrySelectBestNonTunRoute(rows, tunIdx, ip, pre, out var parent)) continue;
+                if (!AppStore.TryNormalizeTunBypassCidr(raw, out var norm)) continue; var sl = norm.IndexOf('/');
+                if (!IPAddress.TryParse(norm.AsSpan(0, sl), out var ip) || !int.TryParse(norm.AsSpan(sl + 1), out var pre)
+                    || !TrySelectBestNonTunRoute(rows, tunIdx, ip, pre, out var parent)) continue;
                 W32.InitializeIpForwardEntry(out var row);
-                row.InterfaceLuid = parent.InterfaceLuid; row.InterfaceIndex = parent.InterfaceIndex;
-                row.NextHop = parent.NextHop; row.Metric = 0; row.Protocol = W32.MIB_IPPROTO_NETMGMT;
+                (row.InterfaceLuid, row.InterfaceIndex, row.NextHop, row.Metric, row.Protocol) =
+                    (parent.InterfaceLuid, parent.InterfaceIndex, parent.NextHop, 0u, W32.MIB_IPPROTO_NETMGMT);
                 var v6 = ip.AddressFamily == AddressFamily.InterNetworkV6;
                 row.DestinationPrefix.Prefix.Family = (ushort)(v6 ? W32.AF_INET6 : W32.AF_INET);
-                row.DestinationPrefix.PrefixLength = (byte)pre;
-                var b = addrBuf[..(v6 ? 16 : 4)]; ip.TryWriteBytes(b, out _);
+                row.DestinationPrefix.PrefixLength = (byte)pre; var b = addrBuf[..(v6 ? 16 : 4)]; ip.TryWriteBytes(b, out _);
                 if (v6) for (var i = 0; i < 16; i++) row.DestinationPrefix.Prefix.Ipv6Addr[i] = b[i];
                 else for (var i = 0; i < 4; i++) row.DestinationPrefix.Prefix.Ipv4Addr[i] = b[i];
                 if (W32.CreateIpForwardEntry2(ref row) == 0) added.Add(row);
@@ -184,17 +166,14 @@ public static partial class TunAdapterService {
         if (W32.GetIpForwardTable2((ushort)W32.AF_INET, out var tbl) != 0 || tbl == 0) return -1;
         try { return (int)*(uint*)tbl; } finally { W32.FreeMibTable(tbl); }
     }
-    internal static unsafe W32.MIB_IPFORWARD_ROW2 MakeSyntheticIpv4RouteForTest(
-        uint ifIdx, IPAddress ip, byte pfx, uint metric, byte loopback = 0) {
+    internal static unsafe W32.MIB_IPFORWARD_ROW2 MakeSyntheticIpv4RouteForTest(uint ifIdx, IPAddress ip, byte pfx, uint metric, byte loopback = 0) {
         W32.MIB_IPFORWARD_ROW2 r = new() { InterfaceIndex = ifIdx, InterfaceLuid = ifIdx, Metric = metric, Loopback = loopback };
         r.DestinationPrefix.Prefix.Family = (ushort)W32.AF_INET; r.DestinationPrefix.PrefixLength = pfx;
         Span<byte> b = stackalloc byte[4]; ip.TryWriteBytes(b, out _);
-        for (var i = 0; i < 4; i++) r.DestinationPrefix.Prefix.Ipv4Addr[i] = b[i];
-        return r;
+        for (var i = 0; i < 4; i++) r.DestinationPrefix.Prefix.Ipv4Addr[i] = b[i]; return r;
     }
     public static void RemoveBypassRoutes(IReadOnlyList<W32.MIB_IPFORWARD_ROW2>? routes) {
-        if (routes is not { Count: > 0 }) return;
-        for (var i = routes.Count - 1; i >= 0; i--) { var r = routes[i]; Try(() => W32.DeleteIpForwardEntry2(ref r)); }
+        if (routes is { Count: > 0 }) for (var i = routes.Count - 1; i >= 0; i--) { var r = routes[i]; Try(() => W32.DeleteIpForwardEntry2(ref r)); }
     }
 }
 
@@ -268,29 +247,23 @@ public static class AutoLaunchService {
     private static bool RunSchtasks(string args) =>
         Try(() => AdminService.TryRunElevatedProcess("schtasks.exe", args, out var c, out _, waitTimeoutMs: 10_000) && c == 0);
     private static bool EditRunKey(string? value) => Try(() => {
-        using var k = Registry.CurrentUser.OpenSubKey(RunSubKey, true)
-            ?? (value != null ? Registry.CurrentUser.CreateSubKey(RunSubKey, true) : null);
-        if (value != null) k?.SetValue(RunValueName, value, RegistryValueKind.String); else k?.DeleteValue(RunValueName, false);
-        return true;
+        using var k = Registry.CurrentUser.OpenSubKey(RunSubKey, true) ?? (value != null ? Registry.CurrentUser.CreateSubKey(RunSubKey, true) : null);
+        if (value != null) k?.SetValue(RunValueName, value, RegistryValueKind.String); else k?.DeleteValue(RunValueName, false); return true;
     });
 }
 
 public sealed partial class UwpLoopbackService {
-    private const string MappingsSubKey =
-        @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
+    private const string MappingsSubKey = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
     private readonly record struct UwpMeta(string? DisplayName, string? Moniker, string? PackageFullName);
     private readonly SemaphoreSlim _gate = new(1, 1); private List<UwpAppItem>? _cached; private long _cachedAt;
     [GeneratedRegex(@"^S-1-15-2-[0-9-]+$", RegexOptions.IgnoreCase)] internal static partial Regex ValidSidRegex();
     public void TrimCache() { if (_gate.Wait(0)) try { _cached = null; } finally { _gate.Release(); } }
     private static string? PtrStr(nint p) => p != 0 ? Marshal.PtrToStringUni(p) : null;
-    private static bool IsUsable(string? s) =>
-        HasText(s) && !s.TrimStart().StartsWith('@') && !s.TrimStart().StartsWith("ms-resource:", IC);
-    private static UwpAppItem Clone(UwpAppItem x) => new() {
-        Sid = x.Sid, Name = x.Name, Moniker = x.Moniker, PackageFullName = x.PackageFullName, IsSystem = x.IsSystem, Exempt = x.Exempt
-    };
-    private async Task<T> WithGateAsync<T>(Func<Task<T>> body) {
-        await CA(_gate.WaitAsync()); try { return await CA(body()); } finally { _gate.Release(); }
-    }
+    private static bool IsUsable(string? s) => HasText(s) && !s.TrimStart().StartsWith('@') && !s.TrimStart().StartsWith("ms-resource:", IC);
+    private static UwpAppItem Clone(UwpAppItem x) => new()
+        { Sid = x.Sid, Name = x.Name, Moniker = x.Moniker, PackageFullName = x.PackageFullName, IsSystem = x.IsSystem, Exempt = x.Exempt };
+    private async Task<T> WithGateAsync<T>(Func<Task<T>> body)
+        { await CA(_gate.WaitAsync()); try { return await CA(body()); } finally { _gate.Release(); } }
     public static string DeriveSidFromFamilyName(string packageFamilyName) {
         Span<byte> h = stackalloc byte[32]; SHA256.HashData(Encoding.Unicode.GetBytes(packageFamilyName.Trim().ToLowerInvariant()), h);
         var parts = new uint[7]; for (var i = 0; i < 7; i++) parts[i] = BinaryPrimitives.ReadUInt32LittleEndian(h.Slice(i * 4, 4));
@@ -298,8 +271,7 @@ public sealed partial class UwpLoopbackService {
     }
     public Task<List<UwpAppItem>> ListAppsAsync(bool force = false) => WithGateAsync(() => {
         var now = NowMs();
-        if (!force && _cached != null && now - _cachedAt < 300_000)
-            return Task.FromResult<List<UwpAppItem>>([.. _cached.Select(Clone)]);
+        if (!force && _cached != null && now - _cachedAt < 300_000) return Task.FromResult<List<UwpAppItem>>([.. _cached.Select(Clone)]);
         Dictionary<string, UwpMeta> merged = new(ScIc); EnumFirewall(merged); EnumRegistry(merged);
         var exempt = QueryExemptSidsNative(); foreach (var sid in exempt) merged.TryAdd(sid, default);
         var items = new List<UwpAppItem>(merged.Count);
@@ -317,14 +289,12 @@ public sealed partial class UwpLoopbackService {
         items.Sort(static (a, b) => StringComparer.CurrentCultureIgnoreCase.Compare(a.Name, b.Name));
         (_cached, _cachedAt) = (items, now); return Task.FromResult<List<UwpAppItem>>([.. items.Select(Clone)]);
     });
-    public Task ApplyExemptionsAsync(IEnumerable<string> sids) {
-        var parsed = ParseValidAppContainerSids(sids);
-        return WithGateAsync(async () => {
+    public Task ApplyExemptionsAsync(IEnumerable<string> sids) => ParseValidAppContainerSids(sids) is var parsed
+        ? WithGateAsync(async () => {
             if (!QueryExemptSidsNative().SetEquals(parsed.Select(static x => x.Sid)))
                 try { await CA(Task.Run(() => ApplyExemptionsNative(parsed))); } finally { _cached = null; }
             return 0;
-        });
-    }
+        }) : Task.CompletedTask;
     internal static List<(string Sid, byte[] BinarySid)> ParseValidAppContainerSids(IEnumerable<string> sids) {
         HashSet<string> seen = new(ScIc); List<(string Sid, byte[] BinarySid)> res = [];
         foreach (var raw in sids) {
@@ -351,10 +321,8 @@ public sealed partial class UwpLoopbackService {
             if (res != 0) throw new Win32Exception((int)res, $"NetworkIsolationSetAppContainerConfig failed with error {res}.");
         } finally { if (buf != 0) Marshal.FreeHGlobal(buf); }
     }
-    private static bool TryReadSid(nint ptr, out string sid) {
-        sid = ""; if (ptr == 0) return false;
-        try { sid = new Sid(ptr).Value; return ValidSidRegex().IsMatch(sid); } catch { return false; }
-    }
+    private static bool TryReadSid(nint ptr, out string sid)
+        { sid = ""; if (ptr == 0) return false; try { sid = new Sid(ptr).Value; return ValidSidRegex().IsMatch(sid); } catch { return false; } }
     private static unsafe void EnumFirewall(Dictionary<string, UwpMeta> map) {
         nint p = 0;
         try {
@@ -386,8 +354,7 @@ public sealed partial class UwpLoopbackService {
         var t = name.Trim();
         if (Guid.TryParse(t, out _) || t.StartsWith("S-1-15-2-", IC)
             || t.Contains("Chrome Sandbox", IC) || t.Contains("Edge Sandbox", IC)) return true;
-        foreach (var ex in (ReadOnlySpan<string>)["CapturePicker", "LockApp", "BioEnrollment", "NcsiUwpApp"])
-            if (t.Equals(ex, IC)) return true;
+        foreach (var ex in (ReadOnlySpan<string>)["CapturePicker", "LockApp", "BioEnrollment", "NcsiUwpApp"]) if (t.Equals(ex, IC)) return true;
         return false;
     }
     internal static unsafe HashSet<string> QueryExemptSidsNative() {
@@ -411,10 +378,8 @@ public sealed class ProcessDiscoveryService {
     public List<RunningAppItem> ListRunningApps(bool force = false) {
         lock (_gate) {
             var now = NowMs(); if (!force && _cached != null && now - _cachedAt < 5_000) return [.. _cached];
-            var rows = new List<RunningAppItem>(128); EnumProcs(new(ScIc), rows);
-            rows.Sort(static (a, b) => ScIc.Compare(a.Name, b.Name));
-            if (rows.Count > 400) rows.RemoveRange(400, rows.Count - 400);
-            (_cached, _cachedAt) = (rows, now); return [.. rows];
+            var rows = new List<RunningAppItem>(128); EnumProcs(new(ScIc), rows); rows.Sort(static (a, b) => ScIc.Compare(a.Name, b.Name));
+            if (rows.Count > 400) rows.RemoveRange(400, rows.Count - 400); (_cached, _cachedAt) = (rows, now); return [.. rows];
         }
     }
     private static unsafe void EnumProcs(HashSet<string> seen, List<RunningAppItem> rows) {
@@ -431,7 +396,5 @@ public sealed class ProcessDiscoveryService {
             } while (W32.Process32NextW(snap, ref e));
         } finally { W32.CloseHandle(snap); }
     }
-    private static bool ContainsControl(ReadOnlySpan<char> s) {
-        foreach (var c in s) if (char.IsControl(c)) return true; return false;
-    }
+    private static bool ContainsControl(ReadOnlySpan<char> s) { foreach (var c in s) if (char.IsControl(c)) return true; return false; }
 }

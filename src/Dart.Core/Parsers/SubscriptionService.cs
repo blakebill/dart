@@ -96,9 +96,8 @@ public static class SubscriptionService {
         FetchedSubscriptionResult? linksFb = null; Exception? lastErr = null; bool tryAlt = false; int linksHits = 0;
         foreach (var ua in SubscriptionUserAgents) {
             if (linksFb != null && ua.StartsWith("Mozilla/5.0", Ord)) break;
-            if (overallCt.IsCancellationRequested) {
-                userCt.ThrowIfCancellationRequested(); lastErr ??= new TimeoutException("Timed out fetching subscription."); break;
-            }
+            if (overallCt.IsCancellationRequested)
+                { userCt.ThrowIfCancellationRequested(); lastErr ??= new TimeoutException("Timed out fetching subscription."); break; }
             try {
                 var (body, ui, status) = await ExecuteGetAsync(uri, ua, routePort, overallCt).ConfigureAwait(false);
                 if (status is < 200 or >= 300) {
@@ -113,8 +112,7 @@ public static class SubscriptionService {
                 if (parsed.Format == "links" && parsed.Nodes.Count > 0) { linksFb ??= cur; if (++linksHits >= 2) break; }
                 else tryAlt = true;
             } catch (OperationCanceledException) when (userCt.IsCancellationRequested) { throw; }
-            catch (OperationCanceledException)
-                { lastErr = new TimeoutException("Timed out fetching subscription."); tryAlt = true; break; }
+            catch (OperationCanceledException) { lastErr = new TimeoutException("Timed out fetching subscription."); tryAlt = true; break; }
             catch (Exception ex) { lastErr = ex; tryAlt = true; break; }
         }
         return (null, linksFb, lastErr, tryAlt);
@@ -156,8 +154,8 @@ public static class SubscriptionService {
         Uri uri, string userAgent, int proxyPort, CancellationToken ct, int? bodyReadTimeoutMs = null) {
         using var owned = proxyPort > 0 ? new HttpClient(CreateHttpHandler(proxyPort), true)
             { Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = MaxSubscriptionBytes } : null;
-        var readTo = TimeSpan.FromMilliseconds(bodyReadTimeoutMs ?? 15_000);
-        var totalTo = TimeSpan.FromMilliseconds(bodyReadTimeoutMs.HasValue ? Math.Max(bodyReadTimeoutMs.Value * 2, 1000) : 25_000);
+        var (readTo, totalTo) = (TimeSpan.FromMilliseconds(bodyReadTimeoutMs ?? 15_000),
+            TimeSpan.FromMilliseconds(bodyReadTimeoutMs.HasValue ? Math.Max(bodyReadTimeoutMs.Value * 2, 1000) : 25_000));
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
         req.Headers.TryAddWithoutValidation("User-Agent", userAgent); req.Headers.TryAddWithoutValidation("Accept", "*/*");
         using var totalCts = CancellationTokenSource.CreateLinkedTokenSource(ct); totalCts.CancelAfter(totalTo);
@@ -178,7 +176,7 @@ public static class SubscriptionService {
             } finally { ArrayPool<byte>.Shared.Return(buf); }
             return (Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length), ui, (int)resp.StatusCode);
         } catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        { throw new TimeoutException($"Timed out reading response from {uri.Host}."); }
+            { throw new TimeoutException($"Timed out reading response from {uri.Host}."); }
     }
 
     public static string NormalizeEditorLineEndings(string? raw) =>
@@ -246,10 +244,8 @@ public static class SubscriptionService {
         var col = 0; AdvanceVisualCluster(s, ref i, ref col); return i;
     }
     private static bool TryMaybeBase64Decode(string raw, out string decoded) {
-        if (raw.IndexOfAny(['{', '}', ':', '"', '\'']) < 0 &&
-            ShareLinkParser.TryDecodeCompactBase64(raw, 12, out var cand, true) && cand.Length > 0 &&
-            cand.Count(static c => (!char.IsControl(c) || c is '\r' or '\n' or '\t') && c != '\uFFFD') >= cand.Length * 0.85)
-        { decoded = cand; return true; }
-        decoded = ""; return false;
+        return (raw.IndexOfAny(['{', '}', ':', '"', '\'']) < 0 && ShareLinkParser.TryDecodeCompactBase64(raw, 12, out var cand, true)
+            && cand.Length > 0 && cand.Count(static c => (!char.IsControl(c) || c is '\r' or '\n' or '\t') && c != '\uFFFD') >= cand.Length * 0.85)
+            ? (decoded = cand) != null : (decoded = "") == null;
     }
 }

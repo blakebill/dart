@@ -106,6 +106,28 @@ public sealed partial class SmartSelectionEngine {
     private static bool OkDelay(int? d) => d is > 0 and <= 120_000;
     private static double MedSorted(ReadOnlySpan<double> s) =>
         (s.Length & 1) == 1 ? s[s.Length / 2] : (s[s.Length / 2 - 1] + s[s.Length / 2]) * 0.5;
+    private static void SelectKth(Span<double> a, int k) {
+        int lo = 0, hi = a.Length - 1;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            if (a[mid] < a[lo]) (a[lo], a[mid]) = (a[mid], a[lo]);
+            if (a[hi] < a[lo]) (a[lo], a[hi]) = (a[hi], a[lo]);
+            if (a[hi] < a[mid]) (a[mid], a[hi]) = (a[hi], a[mid]);
+            double pivot = a[mid]; int i = lo, j = hi;
+            while (i <= j) {
+                while (a[i] < pivot) i++;
+                while (a[j] > pivot) j--;
+                if (i <= j) { (a[i], a[j]) = (a[j], a[i]); i++; j--; }
+            }
+            if (k <= j) hi = j; else if (k >= i) lo = i; else return;
+        }
+    }
+    private static double MedianInPlace(Span<double> a) {
+        int n = a.Length, mid = n >> 1; SelectKth(a, mid);
+        if ((n & 1) == 1) return a[mid];
+        double loMax = a[0]; for (var i = 1; i < mid; i++) if (a[i] > loMax) loMax = a[i];
+        return (loMax + a[mid]) * 0.5;
+    }
     private static bool IsUnusable(SmartNodeState st, long now) => !st.Ewma.HasValue
         || now - st.LastSuccess > MaxAgeMs || st.CooldownUntil > now || st.ConsecutiveFailures > 0 || st.HealthUnavailable;
 
@@ -174,13 +196,19 @@ public sealed partial class SmartSelectionEngine {
                 }
                 double med = 100.0, mad = 15.0, accMs = 500.0;
                 if (usable > 0) {
-                    var ews = ewPool.AsSpan(0, usable); ews.Sort(); med = MedSorted(ews);
+                    var ews = ewPool.AsSpan(0, usable); med = MedianInPlace(ews);
                     if (healthy >= 5) {
-                        var hs = healthy == usable ? ews : scPool.AsSpan(0, healthy); if (healthy != usable) hs.Sort();
-                        accMs = Clamp(Round(hs[(int)((healthy - 1) * 0.75)] * 1.5), 400.0, 2000.0);
+                        var p75 = (int)((healthy - 1) * 0.75);
+                        double q75;
+                        if (healthy == usable) {
+                            int mid = usable >> 1; SelectKth(ews[mid..], p75 - mid); q75 = ews[p75];
+                        } else {
+                            var hs = scPool.AsSpan(0, healthy); SelectKth(hs, p75); q75 = hs[p75];
+                        }
+                        accMs = Clamp(Round(q75 * 1.5), 400.0, 2000.0);
                     }
                     var diffs = scPool.AsSpan(0, usable); for (var i = 0; i < usable; i++) diffs[i] = Abs(ews[i] - med);
-                    diffs.Sort(); mad = MedSorted(diffs);
+                    mad = MedianInPlace(diffs);
                 }
                 double spread = Max(20.0, mad * 1.4826);
                 double failPen = Clamp((450.0 + med + spread * 4.0) * Clamp(_params.FailurePenalty / 950.0, 0.6, 1.6), 450.0, 2000.0);
@@ -188,8 +216,10 @@ public sealed partial class SmartSelectionEngine {
                 string? sName = null, rName = null; SmartNodeState? sSt = null, rSt = null;
                 for (var i = 0; i < n; i++) {
                     if (stPool[i] is not { } st || IsUnusable(st, now)) continue;
-                    var (ew, cost) = (st.Ewma!.Value, SelectionCost(st, now, med, spread, failPen, softPen));
-                    if (ew < accMs && ComputeStabilityLevel(st, now) != "bad") {
+                    var ew = st.Ewma!.Value;
+                    if (sName != null && (ew >= accMs || med + (ew - med) * _params.EwmaWeight >= sScore)) continue;
+                    var cost = SelectionCost(st, now, med, spread, failPen, softPen);
+                    if (ew < accMs && (st.StabilitySamples < 4.5 || ComputeStabilityLevel(st, now) != "bad")) {
                         if (cost < sScore) (sScore, sName, sSt) = (cost, candidateNames[i], st);
                     } else if (sName == null && (ew >= accMs ? cost + 2000 + (ew - accMs) : cost) is var rc && rc < rScore)
                         (rScore, rName, rSt) = (rc, candidateNames[i], st);
@@ -307,7 +337,8 @@ public sealed partial class SmartSelectionEngine {
     }
     private static void ScaleEvidence(SmartNodeState st, double sf, double stf, double ff, bool health) {
         st.EffectiveAttempts *= sf; st.EffectiveSamples *= sf; st.DelayM2 *= sf; st.TrafficEvidence *= sf;
-        st.StabilitySamples *= stf; st.FailureRate *= ff; if (!health) return;
+        st.StabilitySamples *= stf; st.FailureRate *= ff;
+        if (!health || (st.ConnectionFailureRate == 0 && st.SoftFails == 0 && !st.HealthUnavailable)) return;
         st.Tcp.Decay(ff); st.Udp.Decay(ff); st.Handshake.Decay(ff); st.FirstByte.Decay(ff); RecomputeHealth(st);
     }
     private static void DecayNodeLocked(SmartNodeState st, long now, ref DecayCache c) {
@@ -317,14 +348,18 @@ public sealed partial class SmartSelectionEngine {
         ScaleEvidence(st, c.Sample, c.Stab, c.Fail, true);
     }
     private static void RecomputeHealth(SmartNodeState st) {
-        Span<double> fr = [st.Tcp.FailureRate, st.Udp.FailureRate, st.Handshake.FailureRate, st.FirstByte.FailureRate];
-        Span<double> sf = [st.Tcp.SoftFails, st.Udp.SoftFails, st.Handshake.SoftFails, st.FirstByte.SoftFails];
-        st.ConnectionFailureRate = RobustTail(fr, 0.4); st.SoftFails = RobustTail(sf, 0.5);
-        int hi = 0; foreach (var v in sf) if (v >= 1.95) hi++;
-        st.HealthUnavailable = st.Tcp.SoftFails >= 1.95 || st.Handshake.SoftFails >= 1.95 || st.FirstByte.SoftFails >= 1.95
-            || (hi >= 2 && st.SoftFails >= 1.95);
+        st.ConnectionFailureRate = RobustTail(st.Tcp.FailureRate, st.Udp.FailureRate, st.Handshake.FailureRate, st.FirstByte.FailureRate, 0.4);
+        double s0 = st.Tcp.SoftFails, s1 = st.Udp.SoftFails, s2 = st.Handshake.SoftFails, s3 = st.FirstByte.SoftFails;
+        st.SoftFails = RobustTail(s0, s1, s2, s3, 0.5);
+        int hi = (s0 >= 1.95 ? 1 : 0) + (s1 >= 1.95 ? 1 : 0) + (s2 >= 1.95 ? 1 : 0) + (s3 >= 1.95 ? 1 : 0);
+        st.HealthUnavailable = s0 >= 1.95 || s2 >= 1.95 || s3 >= 1.95 || (hi >= 2 && st.SoftFails >= 1.95);
     }
-    private static double RobustTail(Span<double> v, double w) { v.Sort(); var m = (v[1] + v[2]) * 0.5; return m + (v[3] - m) * w; }
+    private static double RobustTail(double a, double b, double c, double d, double w) {
+        if (a > b) (a, b) = (b, a); if (c > d) (c, d) = (d, c);
+        if (a > c) (a, c) = (c, a); if (b > d) (b, d) = (d, b);
+        if (b > c) (b, c) = (c, b);
+        var m = (b + c) * 0.5; return m + (d - m) * w;
+    }
     private IReadOnlyList<SmartProbeSample> SuppressOutageLocked(
         SmartContextEntry ctx, IReadOnlyList<SmartProbeSample> samples, long now) {
         int fresh = 0, succ = 0, hFail = 0;

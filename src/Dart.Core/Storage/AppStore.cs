@@ -195,38 +195,27 @@ public sealed class AppStore {
         }
         canonical = $"{new IPAddress(bytes)}/{pre}"; return true;
     }
-    public static List<string> NormalizeTunBypassCidrs(IEnumerable<string>? raw) {
-        if (raw == null) return [];
-        List<string> list = []; HashSet<string> seen = new(SC.OrdinalIgnoreCase);
-        foreach (var item in raw)
-            if (list.Count < 256 && TryNormalizeTunBypassCidr(item, out var c) && seen.Add(c)) list.Add(c);
-        return list;
-    }
-    public static List<string> NormalizeTunBypassProcesses(IEnumerable<string>? raw) {
+    private static List<string> DistinctClean(IEnumerable<string>? raw, int cap, Func<string, string?> norm) {
         if (raw == null) return [];
         List<string> list = []; HashSet<string> seen = new(SC.OrdinalIgnoreCase);
         foreach (var item in raw) {
-            if (list.Count >= 256 || string.IsNullOrWhiteSpace(item)) continue;
-            var t = item.Trim().Trim('"', '\'').Trim();
-            if (t.Length is 0 or > 260 || t.IndexOfAny(['\r', '\n', ',']) >= 0 || t.Any(char.IsControl)) continue;
-            if (seen.Add(t)) list.Add(t);
+            if (list.Count >= cap) break;
+            if (!string.IsNullOrWhiteSpace(item) && norm(item) is { Length: > 0 } c && seen.Add(c)) list.Add(c);
         }
         return list;
     }
-    public static List<string> NormalizeTunBypassDomains(IEnumerable<string>? raw) {
-        if (raw == null) return [];
-        List<string> list = []; HashSet<string> seen = new(SC.OrdinalIgnoreCase);
-        foreach (var item in raw) {
-            if (list.Count >= 512 || string.IsNullOrWhiteSpace(item)) continue;
-            var t = item.Trim();
-            if (t.StartsWith("http://", Ci)) t = t[7..]; else if (t.StartsWith("https://", Ci)) t = t[8..];
-            if (t.IndexOf('/') is >= 0 and var sl) t = t[..sl];
-            t = t.Trim().TrimEnd('.').ToLowerInvariant();
-            if (t.Length is 0 or > 253 || t.IndexOfAny([' ', '\t', '\r', '\n', ',', ':']) >= 0 || t.Any(char.IsControl)) continue;
-            if (seen.Add(t)) list.Add(t);
-        }
-        return list;
-    }
+    public static List<string> NormalizeTunBypassCidrs(IEnumerable<string>? raw) =>
+        DistinctClean(raw, 256, static x => TryNormalizeTunBypassCidr(x, out var c) ? c : null);
+    public static List<string> NormalizeTunBypassProcesses(IEnumerable<string>? raw) =>
+        DistinctClean(raw, 256, static x => x.Trim().Trim('"', '\'').Trim() is { Length: > 0 and <= 260 } t
+            && t.IndexOfAny(['\r', '\n', ',']) < 0 && !t.Any(char.IsControl) ? t : null);
+    public static List<string> NormalizeTunBypassDomains(IEnumerable<string>? raw) => DistinctClean(raw, 512, static x => {
+        var t = x.Trim();
+        if (t.StartsWith("http://", Ci)) t = t[7..]; else if (t.StartsWith("https://", Ci)) t = t[8..];
+        if (t.IndexOf('/') is >= 0 and var sl) t = t[..sl];
+        t = t.Trim().TrimEnd('.').ToLowerInvariant();
+        return t.Length is > 0 and <= 253 && t.IndexOfAny([' ', '\t', '\r', '\n', ',', ':']) < 0 && !t.Any(char.IsControl) ? t : null;
+    });
 
     public static List<string> NormalizeSmartRegions(IEnumerable<string>? regions) => regions == null ? [] :
         [.. regions.Where(static r => !string.IsNullOrWhiteSpace(r)).Select(static r => r.Trim().ToUpperInvariant())
@@ -296,8 +285,7 @@ public sealed class AppStore {
         var p = Path.Combine(dir, fileName!); FileUtils.TryDelete(p); FileUtils.TryDelete(p + ".bak");
     }
     private static void RetirePayloadFile(string dir, string? oldFile, string? newFile) {
-        if (!IsValidPayloadFileName(oldFile) || EqI(oldFile, newFile)) return;
-        var op = Path.Combine(dir, oldFile!); if (!File.Exists(op)) return;
+        if (!IsValidPayloadFileName(oldFile) || EqI(oldFile, newFile) || Path.Combine(dir, oldFile!) is var op && !File.Exists(op)) return;
         if (IsValidPayloadFileName(newFile)) { try { File.Copy(op, Path.Combine(dir, newFile! + ".bak"), true); } catch { return; } }
         DeletePayload(dir, oldFile);
     }
@@ -315,7 +303,6 @@ public sealed class AppStore {
     private static string? ReadRawPayload(string dir, string? fileName) => ReadWithBackup(dir, fileName, "raw", File.ReadAllText);
 
     // --- Settings & Session State ---
-
     public AppSettings GetSettings() => WithLock(static i => i.Settings.Clone());
     public AppSettings UpdateSettings(Action<AppSettings> mutate) => WithLock(i => {
         var cand = i.Settings.Clone(); mutate(cand); ValidateSettingsCandidate(cand);
@@ -344,7 +331,6 @@ public sealed class AppStore {
         Override = new() { Exists = s.Override?.Exists ?? false, Value = s.Override?.Value } };
 
     // --- Subscriptions ---
-
     private static SubscriptionMetadata ToMetadataCopy(SubscriptionIndexEntry s, bool canRollback = false)
         { var m = new SubscriptionMetadata(); s.CopyMetadataTo(m); m.CanRollback = canRollback; return m; }
     private static HydratedSubscription HydrateEntry(SubscriptionIndexEntry e, SubscriptionPayload p, string? raw) {
@@ -464,7 +450,6 @@ public sealed class AppStore {
     });
 
     // --- Custom Rule Sets & Local Rules ---
-
     public List<CustomRuleSetMetadata> ListCustomRuleSets() => WithLock(static i =>
         i.CustomRuleSets.Select(static c => { CustomRuleSetMetadata m = new(); c.CopyMetadataTo(m); return m; }).ToList());
     public HydratedCustomRuleSet? GetCustomRuleSet(string id) => WithLock(idx => {
@@ -499,16 +484,13 @@ public sealed class AppStore {
     });
 
     public List<LocalRuleRecord> ListLocalRules() => WithLock(static i => i.LocalRules.Select(static r => r.Clone()).ToList());
-    public LocalRuleRecord SaveLocalRule(LocalRuleRecord input) {
-        var norm = LocalRulesEngine.ValidateAndNormalize(input);
-        return WithLock(idx => { var i = idx.LocalRules.FindIndex(r => r.Id == norm.Id);
-            if (i >= 0) idx.LocalRules[i] = norm; else idx.LocalRules.Add(norm); CommitIndexLocked(); return norm; });
-    }
+    public LocalRuleRecord SaveLocalRule(LocalRuleRecord input) => LocalRulesEngine.ValidateAndNormalize(input) is var norm
+        ? WithLock(idx => { var i = idx.LocalRules.FindIndex(r => r.Id == norm.Id);
+            if (i >= 0) idx.LocalRules[i] = norm; else idx.LocalRules.Add(norm); CommitIndexLocked(); return norm; }) : norm;
     public bool RemoveLocalRule(string id) =>
         WithLock(idx => { var ok = idx.LocalRules.RemoveAll(r => r.Id == id) > 0; if (ok) CommitIndexLocked(); return ok; });
 
     // --- Standalone Custom Nodes ---
-
     public static CustomNodeRecord ValidateAndNormalizeCustomNode(CustomNodeRecord? input) {
         Arg(input?.Node == null, "Custom node payload is missing.");
         var node = input!.Node.Clone(); var server = ClashYamlParser.StripIpv6Brackets((node.Server ?? "").Trim());
@@ -570,7 +552,6 @@ public sealed class AppStore {
         WithLock(idx => { var ok = idx.CustomNodes.RemoveAll(c => Eq(c.Id, id)) > 0; if (ok) CommitCustomNodesLocked(); return ok; });
 
     // --- Backup Snapshot Export / Atomic Replace ---
-
     public BackupData ExportSnapshot() => WithLock(idx => new BackupData {
         Settings = idx.Settings.Clone(), ActiveSub = idx.ActiveSub, Selected = idx.Selected,
         Subscriptions = [.. idx.Subscriptions.Select(s => GetSubscription(s.Id, true)).OfType<HydratedSubscription>()],

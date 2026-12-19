@@ -46,10 +46,8 @@ public static class LegacyInstallMigrationService {
         void Log(string m) => Try(() => log?.Invoke(m));
         void Step(string lbl, Action a) { try { a(); } catch (Exception ex) { Log($"{lbl}: {ex.Message}"); } }
         StopProcesses(["fletch", "mihomo"], null, Log);
-        Step("System proxy cleanup skipped", () => {
-            using var p = new SystemProxyService(new AppStore()); p.HealStaleProxyOnBootAsync().GetAwaiter().GetResult();
-            Log("Verified and restored Windows system proxy state on uninstall.");
-        });
+        Step("System proxy cleanup skipped", () => { using var p = new SystemProxyService(new AppStore());
+            p.HealStaleProxyOnBootAsync().GetAwaiter().GetResult(); Log("Verified and restored Windows system proxy state on uninstall."); });
         Step("AutoStart cleanup skipped", () => {
             AutoLaunchService.ApplyAsync(false, false, false, false).GetAwaiter().GetResult();
             Log("Cleaned up Dart-AutoStart task and Run key.");
@@ -168,8 +166,7 @@ public static class LegacyInstallMigrationService {
         } catch (Exception ex) { log($"Partially cleaned legacy install directory '{dir}': {ex.Message}"); }
     }
     private static void RemoveStaleShortcuts(string legacyDir, string? root, bool machine, Action<string> log) {
-        var desk = Environment.GetFolderPath(machine
-            ? Environment.SpecialFolder.CommonDesktopDirectory : Environment.SpecialFolder.DesktopDirectory);
+        var desk = Environment.GetFolderPath(machine ? Environment.SpecialFolder.CommonDesktopDirectory : Environment.SpecialFolder.DesktopDirectory);
         var progs = Environment.GetFolderPath(machine ? Environment.SpecialFolder.CommonPrograms : Environment.SpecialFolder.Programs);
         foreach (var dir in (ReadOnlySpan<string>)[desk, progs, Combine(progs, "Dart")])
             if (HasText(dir) && Directory.Exists(dir)) Try(() => {
@@ -202,8 +199,7 @@ public static class LegacyInstallMigrationService {
             k.DeleteValue(AutoLaunchService.RunValueName, false); log("Removed stale HKCU Run auto-start entry.");
         });
         Try(() => {
-            if (TaskSchedulerCom.TryGetTaskXml(AutoStartTaskName, out var xml)
-                && (string.IsNullOrEmpty(root) || !xml.Contains(root, IC))
+            if (TaskSchedulerCom.TryGetTaskXml(AutoStartTaskName, out var xml) && (string.IsNullOrEmpty(root) || !xml.Contains(root, IC))
                 && TaskSchedulerCom.DeleteTask(AutoStartTaskName) >= 0) log("Removed stale Dart-AutoStart scheduled task.");
         });
     }

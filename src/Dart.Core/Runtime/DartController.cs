@@ -100,15 +100,12 @@ public sealed class DartController : IDisposable {
         Operations.RunLatestAsync(RoutingSelectionLane, fn, ct);
     private Task CancelAuxLanesAsync() =>
         Task.WhenAll(Operations.CancelLaneAsync(ProbeAndTestLane), Operations.CancelLaneAsync(RoutingSelectionLane));
-    private Task GetWakeTask(ref TaskCompletionSource w) {
-        lock (_wakeGate) return w.Task.IsCompleted ? (w = WakeTcs()).Task : w.Task;
-    }
+    private Task GetWakeTask(ref TaskCompletionSource w) { lock (_wakeGate) return w.Task.IsCompleted ? (w = WakeTcs()).Task : w.Task; }
     private void SignalWake(ref TaskCompletionSource w) {
         TaskCompletionSource prev; lock (_wakeGate) { prev = w; if (prev.Task.IsCompleted) w = WakeTcs(); } prev.TrySetResult();
     }
-    private SmartSelectionEngine InitSmartEngine() {
-        lock (_smartLock) { if (_smart == null) (_smart = new(Store.RootDirectory)).SetMode(Cfg.SmartMode); return _smart; }
-    }
+    private SmartSelectionEngine InitSmartEngine()
+        { lock (_smartLock) { if (_smart == null) (_smart = new(Store.RootDirectory)).SetMode(Cfg.SmartMode); return _smart; } }
     private List<ProxyNode> GetOrBuildBaseNodes() => _cachedBaseNodes != null && _cachedBaseNodesKey == BaseNodesKey
         ? _cachedBaseNodes : (_cachedBaseNodes = GetEffectiveActiveProfile()?.Nodes ?? [], _cachedBaseNodesKey = BaseNodesKey).Item1;
     public Dictionary<string, SmartNodeQuality>? PeekNodeQualities() => Volatile.Read(ref _smart)?.GetNodeQualities();
@@ -217,10 +214,9 @@ public sealed class DartController : IDisposable {
     }
     private async Task<(HydratedSubscription Prof, BuiltCoreConfig Built)> BuildValidatedConfigAsync(CancellationToken ct) {
         var res = await CA(BuildCurrentConfigInternalAsync()); ct.ThrowIfCancellationRequested();
-        var missing = ProxyProviderValidator.FindUnavailableProviderFiles(res.Profile.ClashProxyProviders, Core.CoreDataDirectory);
-        if (missing.Count > 0)
-            throw new FileNotFoundException($"Profile references missing local proxy-provider file(s): {string.Join(", ", missing)}");
-        return res;
+        var miss = ProxyProviderValidator.FindUnavailableProviderFiles(res.Profile.ClashProxyProviders, Core.CoreDataDirectory);
+        return miss.Count == 0 ? res
+            : throw new FileNotFoundException($"Profile references missing local proxy-provider file(s): {string.Join(", ", miss)}");
     }
 
     public (int Reachable, int Total, bool Ready) GetAvailableNodesSummary(IReadOnlyList<ProxyNode> allNodes, bool running) {
@@ -241,10 +237,8 @@ public sealed class DartController : IDisposable {
             Try(Store.PruneOrphanPayloads); Try(History.Prune); await Core.GetCoreVersionAsync(); RaiseStateChanged();
         }));
         if (Store.GetPendingUwpSids() is { } pendingUwp && AdminService.IsAdministrator()) {
-            try {
-                await CA(Uwp.ApplyExemptionsAsync(pendingUwp));
-                RaiseToast(Msg("UWP loopback exemptions applied", "UWP 回环豁免已应用"), false);
-            } catch (Exception ex) {
+            try { await CA(Uwp.ApplyExemptionsAsync(pendingUwp)); RaiseToast(Msg("UWP loopback exemptions applied", "UWP 回环豁免已应用"), false); }
+            catch (Exception ex) {
                 Log($"Failed to apply pending UWP exemptions: {ex.Message}");
                 RaiseToast(Msg($"Failed to apply UWP loopback exemptions: {ex.Message}", $"应用 UWP 回环豁免失败：{ex.Message}"), true);
             } finally { Store.SetPendingUwpSids(null); }
@@ -330,12 +324,13 @@ public sealed class DartController : IDisposable {
             throw;
         }
     }
+    private ActiveSweepNodesSnapshot BuildMinimalSweepSnapshot(HydratedSubscription prof, List<ProxyNode> compat) => new(prof.Id,
+        [.. SelectRoutable(compat).Select(static n => new ProxyNode { Name = n.Name, Type = n.Type, Server = n.Server,
+            Port = n.Port, ProviderName = n.ProviderName })], prof.ClashProxyProviders.Count > 0);
     private async Task ApplyRunningProfileContextAsync(HydratedSubscription prof, AppSettings s, CancellationToken ct) {
         Smart.SetMode(s.SmartMode); var active = prof.Nodes.Where(IsCompat).ToList();
         Smart.ActivateContext(prof.Id, s.TestUrl, active);
-        var min = SelectRoutable(active).Select(static n => new ProxyNode {
-            Name = n.Name, Type = n.Type, Server = n.Server, Port = n.Port, ProviderName = n.ProviderName
-        }).ToList(); _activeSweepNodes = new(prof.Id, min, prof.ClashProxyProviders.Count > 0);
+        var snap = _activeSweepNodes = BuildMinimalSweepSnapshot(prof, active); var min = snap.RoutableNodes;
         var pin = Store.GetNodeOverride() is { } p && p.ProfileId == prof.Id ? p : null;
         if (min.Count > 1) {
             var rNames = min.Select(static n => n.Name).ToList();
@@ -464,9 +459,7 @@ public sealed class DartController : IDisposable {
         string label, bool alwaysRaise, Func<Func<Task>, Func<Task>, Task<T>> run, CancellationToken ct) {
         IDisposable? guard = null; bool stopped = false, wasSys = HasSysProxy;
         async Task Acquire() => guard ??= await CA(Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, true, ct: ct));
-        async Task StopForCommit() {
-            await CA(Acquire()); wasSys = HasSysProxy; await CA(StopCoreUnlockedAsync(false)); stopped = true;
-        }
+        async Task StopForCommit() { await CA(Acquire()); wasSys = HasSysProxy; await CA(StopCoreUnlockedAsync(false)); stopped = true; }
         try { return await CA(run(Acquire, StopForCommit)); } finally {
             if (guard != null) {
                 try {
@@ -484,10 +477,7 @@ public sealed class DartController : IDisposable {
                 await CA(acquire()); if (Core.IsRunning) hot = true; else if (_coreIntended) await CA(stopCore());
             }, ct)); var staged = Path.Combine(Core.CoreDataDirectory, "fletch.fgd.stage");
             if (!File.Exists(staged)) return 0;
-            void Commit() {
-                if (!File.Exists(staged)) return;
-                Fu.ReplaceFile(staged, Core.FletchGeoDataPath); Updates.CommitFletchGeoDataTimestamp();
-            }
+            void Commit() { if (File.Exists(staged)) { Fu.ReplaceFile(staged, Core.FletchGeoDataPath); Updates.CommitFletchGeoDataTimestamp(); } }
             if (hot && Core.IsRunning) {
                 try {
                     await CA(Core.SyncElevatedGeoDataAsync(ct)); var r = await CA(Api.ReloadFletchGeoDataAsync(ct));
@@ -512,9 +502,7 @@ public sealed class DartController : IDisposable {
     public string? GetAvailableCoreUpdateVersion(string? currentVersion) =>
         NewerTag(_detectedCoreUpdate, currentVersion) != null ? _detectedCoreUpdate : null;
     public void RecordDetectedCoreUpdate(string? latestVersion, string? currentVersion) {
-        if (NewerTag(latestVersion, currentVersion) is var next && !Eq(_detectedCoreUpdate, next)) {
-            _detectedCoreUpdate = next; RaiseStateChanged();
-        }
+        if (NewerTag(latestVersion, currentVersion) is var n && !Eq(_detectedCoreUpdate, n)) { _detectedCoreUpdate = n; RaiseStateChanged(); }
     }
     public async Task CheckCoreUpdateSilentlyAsync(
         bool skipInitialDelay = false, string? overrideReleaseApiUrl = null, CancellationToken ct = default) {
@@ -633,10 +621,8 @@ public sealed class DartController : IDisposable {
         List<FallbackNodeEntry> list = [];
         if (GetEffectiveActiveProfile() is { } prof) {
             var byName = new Dictionary<string, ProxyNode>(ScOrd); foreach (var n in prof.Nodes) byName.TryAdd(n.Name, n);
-            foreach (var name in Ccb.ResolveCustomFallbackNames(prof)) {
-                var fp = byName.TryGetValue(name, out var m) ? Fingerprints.NodeFingerprint(m) : null;
-                list.Add(new() { Name = name, Fingerprint = fp });
-            }
+            foreach (var name in Ccb.ResolveCustomFallbackNames(prof))
+                list.Add(new() { Name = name, Fingerprint = byName.TryGetValue(name, out var m) ? Fingerprints.NodeFingerprint(m) : null });
         }
         mutate(list, Fingerprints.NodeFingerprint(node)); return SetActiveProfileFallbackNodesAsync(list, ct);
     }
@@ -698,9 +684,8 @@ public sealed class DartController : IDisposable {
         return _cachedNodes;
     }
     private void ClearDeadSelection(string? a, string? b = null) {
-        static bool M(string? v, string? x, string? y) => !string.IsNullOrEmpty(v) && (Eq(v, x) || Eq(v, y));
-        if (M(Store.SelectedNode, a, b)) Store.SelectedNode = GAuto;
-        if (M(Store.GetNodeOverride()?.Name, a, b)) Store.SetNodeOverride(null);
+        if (Store.SelectedNode is { Length: > 0 } s && (Eq(s, a) || Eq(s, b))) Store.SelectedNode = GAuto;
+        if (Store.GetNodeOverride()?.Name is { Length: > 0 } o && (Eq(o, a) || Eq(o, b))) Store.SetNodeOverride(null);
     }
     public async Task<CustomNodeRecord> SaveCustomNodeAsync(CustomNodeRecord record, CancellationToken ct = default) {
         var oldName = HasText(record.Id) ? Store.GetCustomNode(record.Id)?.Node.Name : null;
@@ -714,10 +699,7 @@ public sealed class DartController : IDisposable {
         var parsed = ShareLinkParser.ParseCustomNodeBatchInput(rawText, defaultHostPortProto);
         if (parsed.Count == 0) throw new InvalidDataException(
             Msg("No valid share links or proxy endpoints found.", "未能识别有效的节点分享链接或代理地址。"));
-        if (!Blank(dialerProxy)) {
-            var dp = dialerProxy.Trim();
-            foreach (var n in parsed) if (Blank(n.DialerProxy)) n.DialerProxy = dp;
-        }
+        if (!Blank(dialerProxy)) foreach (var n in parsed) if (Blank(n.DialerProxy)) n.DialerProxy = dialerProxy.Trim();
         var saved = Store.SaveCustomNodesBatch(parsed); await CA(CommitMutationAsync(true, ct)); return saved;
     }
     public async Task<bool> RemoveCustomNodeAsync(string id, CancellationToken ct = default) {
@@ -741,9 +723,8 @@ public sealed class DartController : IDisposable {
         (t.ClashRules, t.ClashRuleProviders, t.ClashProxyProviders) = (p.ClashRules, p.ClashRuleProviders, p.ClashProxyProviders);
         (t.ClashHosts, t.ClashDns, t.Raw) = (p.ClashHosts, p.ClashDns, raw); return t;
     }
-    private static void RequireNodesOrProviders(ParsedSubscriptionResult p, string msg) {
-        if (p.Nodes.Count == 0 && p.ClashProxyProviders.Count == 0) throw new InvalidDataException(msg);
-    }
+    private static void RequireNodesOrProviders(ParsedSubscriptionResult p, string msg)
+        { if (p.Nodes.Count == 0 && p.ClashProxyProviders.Count == 0) throw new InvalidDataException(msg); }
 
     public async Task<HydratedSubscription> AddSubscriptionAsync(
         string? customName, string inputUrlOrText, CancellationToken ct = default) {
@@ -999,12 +980,9 @@ public sealed class DartController : IDisposable {
         _autoSelector.Reset();
     }
 
-    public void NotifySystemPowerResume() {
-        if (!_shuttingDown && Core.IsRunning) ScheduleNetworkRecovery("system resume", true, 1800);
-    }
-    private void OnNetworkAddressChanged(object? _, EventArgs __) {
-        if (!_shuttingDown && Core.IsRunning) ScheduleNetworkRecovery("network change", false, 1500);
-    }
+    public void NotifySystemPowerResume() { if (!_shuttingDown && Core.IsRunning) ScheduleNetworkRecovery("system resume", true, 1800); }
+    private void OnNetworkAddressChanged(object? _, EventArgs __)
+        { if (!_shuttingDown && Core.IsRunning) ScheduleNetworkRecovery("network change", false, 1500); }
     internal static bool ShouldExecuteNetworkRecovery(
         bool isPowerResume, string previousPhysicalKey, string currentPhysicalKey,
         long nowMs, long coreStartedAtMs, long lastRecoveryCompletedAtMs) =>
@@ -1029,10 +1007,7 @@ public sealed class DartController : IDisposable {
                 var dnsFlushed = await TryAsync(() => Api.FlushDnsCacheAsync(lct)); ResetLiveCaches();
                 if (GetEffectiveActiveProfile() is { } sub) {
                     var compat = sub.Nodes.Where(IsCompat).ToList(); Smart.ActivateContext(sub.Id, Cfg.TestUrl, compat);
-                    var min = SelectRoutable(compat).Select(static n => new ProxyNode {
-                        Name = n.Name, Type = n.Type, Server = n.Server, Port = n.Port, ProviderName = n.ProviderName
-                    }).ToList();
-                    _activeSweepNodes = new(sub.Id, min, sub.ClashProxyProviders.Count > 0); TrimIfDeepSleep(true);
+                    _activeSweepNodes = BuildMinimalSweepSnapshot(sub, compat); TrimIfDeepSleep(true);
                 }
                 Log($"Recovered after {reason}: closed stale connections{(dnsFlushed ? " and flushed DNS cache" : "")}.");
                 var (sel, maxB) = (Store.SelectedNode, _isDeepSleep ? 5 : (int?)null);
@@ -1062,8 +1037,7 @@ public sealed class DartController : IDisposable {
         return pin;
     }
     private bool HoldOrReleaseOverride(bool probedAndFailed) {
-        if (!probedAndFailed) { _overrideFailStreak = 0; return true; }
-        if (++_overrideFailStreak < 2) return true;
+        if (!probedAndFailed || ++_overrideFailStreak < 2) { if (!probedAndFailed) _overrideFailStreak = 0; return true; }
         Store.SetNodeOverride(null); _overrideFailStreak = 0; return false;
     }
     private async Task<bool> RunSweepGuardedAsync(CancellationToken ct, Func<List<ProxyNode>, Task> body, int waitMs = 0) {
@@ -1146,9 +1120,8 @@ public sealed class DartController : IDisposable {
             await Task.Delay(TimeSpan.FromSeconds(30), tok); if (_shuttingDown) return;
             var ((geoUpd, geoAtt), now) = (Store.GetGeoTimestamps(), NowMs());
             if (geoUpd == 0 && Core.EnsureAndCheckGeoData()) Store.SetGeoTimestamps(updatedAt: geoUpd = now);
-            if (now - geoUpd >= 7L * 86400 * 1000 && now - geoAtt >= 6L * 3600 * 1000) {
-                await UpdateGeoDataSafelyAsync(null, tok); TrimIfDeepSleep(true);
-            }
+            if (now - geoUpd >= 7L * 86400 * 1000 && now - geoAtt >= 6L * 3600 * 1000)
+                { await UpdateGeoDataSafelyAsync(null, tok); TrimIfDeepSleep(true); }
         }), tok);
     }
     private void OnCoreUnexpectedExit(int code) {
@@ -1201,12 +1174,10 @@ public sealed class DartController : IDisposable {
         var s = new ActiveSessionInfo { Pid = Environment.ProcessId, StartedAt = NowMs(), Version = AppVersion };
         Fu.WriteTextAtomic(SessionPath, JsonSerializer.Serialize(s, Jc.Compact.ActiveSessionInfo));
     });
-
     public void EmergencySessionEnd(bool isCrash = true) {
         _shuttingDown = true; SystemProxy.BeginShutdown(); SystemProxy.RestoreSyncIfOursEmergency(!isCrash);
         Core.EmergencyKillSync(); Try(() => Volatile.Read(ref _smart)?.Flush()); if (!isCrash) Fu.TryDelete(SessionPath);
     }
-
     public async Task ShutdownAsync() {
         (_shuttingDown, _coreIntended) = (true, false); await CA(Operations.BeginShutdownAsync());
         if (Interlocked.Exchange(ref _bgTimersCts, null) is { } oldBg) { await CA(TryAsync(oldBg.CancelAsync)); oldBg.Dispose(); }
@@ -1233,7 +1204,5 @@ public sealed class DartController : IDisposable {
         Fu.TryDelete(WhatsNewPath); var cur = AppVersion;
         Store.SetLastSeenAppVersion(Blank(version) || UpdateService.CompareVersionTags(cur, version) > 0 ? cur : version);
     }
-    public void Dispose() {
-        ShutdownAsync().GetAwaiter().GetResult(); Operations.Dispose(); SystemProxy.Dispose(); Api.Dispose(); Core.Dispose();
-    }
+    public void Dispose() { ShutdownAsync().GetAwaiter().GetResult(); Operations.Dispose(); SystemProxy.Dispose(); Api.Dispose(); Core.Dispose(); }
 }

@@ -84,25 +84,18 @@ public static partial class Win32Native {
         public uint dwFlags; public fixed char szExeFile[260];
     }
     [StructLayout(LayoutKind.Explicit, Size = 28)] public unsafe struct SOCKADDR_INET {
-        [FieldOffset(0)] public ushort Family;
-        [FieldOffset(4)] public fixed byte Ipv4Addr[4];
-        [FieldOffset(8)] public fixed byte Ipv6Addr[16];
-        [FieldOffset(24)] public uint Ipv6ScopeId;
+        [FieldOffset(0)] public ushort Family; [FieldOffset(4)] public fixed byte Ipv4Addr[4];
+        [FieldOffset(8)] public fixed byte Ipv6Addr[16]; [FieldOffset(24)] public uint Ipv6ScopeId;
     }
-    [StructLayout(LayoutKind.Sequential)] public struct IP_ADDRESS_PREFIX {
-        public SOCKADDR_INET Prefix; public byte PrefixLength; private byte _p1, _p2, _p3;
-    }
+    [StructLayout(LayoutKind.Sequential)] public struct IP_ADDRESS_PREFIX
+        { public SOCKADDR_INET Prefix; public byte PrefixLength; private byte _p1, _p2, _p3; }
     [StructLayout(LayoutKind.Sequential)] public struct MIB_IPFORWARD_ROW2 {
-        public ulong InterfaceLuid; public uint InterfaceIndex;
-        public IP_ADDRESS_PREFIX DestinationPrefix; public SOCKADDR_INET NextHop;
-        public byte SitePrefixLength; private byte _p1, _p2, _p3;
-        public uint ValidLifetime, PreferredLifetime, Metric; public int Protocol;
-        public byte Loopback, AutoconfigureAddress, Publish, Immortal;
-        public uint Age; public int Origin;
+        public ulong InterfaceLuid; public uint InterfaceIndex; public IP_ADDRESS_PREFIX DestinationPrefix; public SOCKADDR_INET NextHop;
+        public byte SitePrefixLength; private byte _p1, _p2, _p3; public uint ValidLifetime, PreferredLifetime, Metric; public int Protocol;
+        public byte Loopback, AutoconfigureAddress, Publish, Immortal; public uint Age; public int Origin;
     }
 
-    [LibraryImport("wininet.dll")] [return: MarshalAs(Bool)]
-    public static partial bool InternetSetOptionW(nint h, int o, nint b, int l);
+    [LibraryImport("wininet.dll")] [return: MarshalAs(Bool)] public static partial bool InternetSetOptionW(nint h, int o, nint b, int l);
     [LibraryImport("dnsapi.dll")] [return: MarshalAs(Bool)] public static partial bool DnsFlushResolverCache();
     [LibraryImport(Fw)] public static partial uint NetworkIsolationEnumAppContainers(uint f, out uint c, out nint acs);
     [LibraryImport(Fw)] public static partial uint NetworkIsolationFreeAppContainers(nint acs);
@@ -132,8 +125,7 @@ public static partial class Win32Native {
     [LibraryImport("iphlpapi.dll")] public static partial void InitializeIpForwardEntry(out MIB_IPFORWARD_ROW2 row);
     [LibraryImport("iphlpapi.dll")] public static partial uint CreateIpForwardEntry2(ref MIB_IPFORWARD_ROW2 row);
     [LibraryImport("iphlpapi.dll")] public static partial uint DeleteIpForwardEntry2(ref MIB_IPFORWARD_ROW2 row);
-    [LibraryImport("shell32.dll")] [return: MarshalAs(Bool)]
-    public static partial bool Shell_NotifyIconW(uint m, ref NOTIFYICONDATAW d);
+    [LibraryImport("shell32.dll")] [return: MarshalAs(Bool)] public static partial bool Shell_NotifyIconW(uint m, ref NOTIFYICONDATAW d);
     [LibraryImport("shcore.dll")] public static partial int GetDpiForMonitor(nint m, int t, out uint x, out uint y);
     [LibraryImport("dwmapi.dll")] public static partial int DwmGetWindowAttribute(nint h, int a, out RECT v, int cb);
     [LibraryImport("uxtheme.dll", EntryPoint = "#135")] public static partial int SetPreferredAppMode(int mode);
@@ -160,8 +152,7 @@ public static partial class Win32Native {
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool ShowWindow(nint h, int cmd);
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool IsIconic(nint h);
     [LibraryImport(U32)] public static partial int TrackPopupMenuEx(nint m, uint f, int x, int y, nint h, nint tpm);
-    [LibraryImport(U32, StringMarshalling = Utf16)]
-    public static partial nint LoadImageW(nint i, string n, uint t, int x, int y, uint l);
+    [LibraryImport(U32, StringMarshalling = Utf16)] public static partial nint LoadImageW(nint i, string n, uint t, int x, int y, uint l);
     [LibraryImport(U32)] public static partial nint CreateIconFromResourceEx(
         byte[] bits, uint sz, [MarshalAs(Bool)] bool icon, uint ver, int cx, int cy, uint f);
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool DestroyIcon(nint icon);
@@ -169,15 +160,13 @@ public static partial class Win32Native {
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool GetWindowRect(nint h, out RECT r);
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool GetClientRect(nint h, out RECT r);
     [LibraryImport(U32)] public static partial nint SendMessageW(nint h, uint m, nuint w, nint l);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)]
-    public static partial bool SetWindowPos(nint h, nint a, int x, int y, int cx, int cy, uint f);
+    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool SetWindowPos(nint h, nint a, int x, int y, int cx, int cy, uint f);
     [LibraryImport(U32)] public static partial nint MonitorFromWindow(nint h, uint f);
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool GetMonitorInfoW(nint m, ref MONITORINFO mi);
     [LibraryImport(U32)] public static partial int GetSystemMetrics(int idx);
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool PostMessageW(nint h, uint m, nuint w, nint l);
     [LibraryImport(U32, StringMarshalling = Utf16)] public static partial uint RegisterWindowMessageW(string t);
-    [LibraryImport(U32, StringMarshalling = Utf16)] [return: MarshalAs(Bool)]
-    public static partial bool UnregisterClassW(string c, nint i);
+    [LibraryImport(U32, StringMarshalling = Utf16)] [return: MarshalAs(Bool)] public static partial bool UnregisterClassW(string c, nint i);
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool IsZoomed(nint h);
     [LibraryImport(U32)] public static partial nint MonitorFromRect(ref RECT rc, uint f);
     [LibraryImport(U32)] public static partial nint RegisterSuspendResumeNotification(nint h, uint f);
@@ -281,24 +270,18 @@ internal readonly unsafe ref struct ComScope {
         Win32Native.CoCreateInstance(ref clsid, 0, Win32Native.CLSCTX_INPROC_SERVER, ref iid, out p);
     public static int Call(nint o, int s, uint a) => ((delegate* unmanaged[MemberFunction]<nint, uint, int>)Vtbl(o, s))(o, a);
     public static int Call(nint o, int s, nint a) => ((delegate* unmanaged[MemberFunction]<nint, nint, int>)Vtbl(o, s))(o, a);
-    public static int CallStr(nint o, int s, string v) {
-        fixed (char* p = v) return ((delegate* unmanaged[MemberFunction]<nint, char*, int>)Vtbl(o, s))(o, p);
-    }
-    public static int OutPtr(nint o, int s, out nint r) {
-        nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, nint*, int>)Vtbl(o, s))(o, &v); r = v; return h;
-    }
-    public static int OutPtr(nint o, int s, nint a, out nint r) {
-        nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, nint, nint*, int>)Vtbl(o, s))(o, a, &v); r = v; return h;
-    }
-    public static int OutPtr(nint o, int s, uint a, out nint r) {
-        nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, uint, nint*, int>)Vtbl(o, s))(o, a, &v); r = v; return h;
-    }
-    public static int OutUInt(nint o, int s, out uint r) {
-        uint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, uint*, int>)Vtbl(o, s))(o, &v); r = v; return h;
-    }
-    public static T WithBstr<T>(string s, Func<nint, T> fn) {
-        var b = Marshal.StringToBSTR(s); try { return fn(b); } finally { Marshal.FreeBSTR(b); }
-    }
+    public static int CallStr(nint o, int s, string v)
+        { fixed (char* p = v) return ((delegate* unmanaged[MemberFunction]<nint, char*, int>)Vtbl(o, s))(o, p); }
+    public static int OutPtr(nint o, int s, out nint r)
+        { nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, nint*, int>)Vtbl(o, s))(o, &v); r = v; return h; }
+    public static int OutPtr(nint o, int s, nint a, out nint r)
+        { nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, nint, nint*, int>)Vtbl(o, s))(o, a, &v); r = v; return h; }
+    public static int OutPtr(nint o, int s, uint a, out nint r)
+        { nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, uint, nint*, int>)Vtbl(o, s))(o, a, &v); r = v; return h; }
+    public static int OutUInt(nint o, int s, out uint r)
+        { uint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, uint*, int>)Vtbl(o, s))(o, &v); r = v; return h; }
+    public static T WithBstr<T>(string s, Func<nint, T> fn)
+        { var b = Marshal.StringToBSTR(s); try { return fn(b); } finally { Marshal.FreeBSTR(b); } }
 }
 
 internal static unsafe class TaskSchedulerCom {
@@ -363,12 +346,9 @@ public static unsafe class ShellFileDialogCom {
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int CloseWinCb(nint hwnd, nint _) { Win32Native.PostMessageW(hwnd, Win32Native.WM_CLOSE, 0, 0); return 1; }
-    public static void DismissActiveDialog() {
-        if (_activeStaTid is > 0 and var tid) Try(() => Win32Native.EnumThreadWindows(tid, &CloseWinCb, 0));
-    }
-    private static Thread StartSta(ThreadStart action) {
-        var t = new Thread(action) { IsBackground = true }; t.SetApartmentState(ApartmentState.STA); t.Start(); return t;
-    }
+    public static void DismissActiveDialog() { if (_activeStaTid is > 0 and var tid) Try(() => Win32Native.EnumThreadWindows(tid, &CloseWinCb, 0)); }
+    private static Thread StartSta(ThreadStart action)
+        { var t = new Thread(action) { IsBackground = true }; t.SetApartmentState(ApartmentState.STA); t.Start(); return t; }
 
     public static Task<string?> PickFileAsync(
         bool isSave, nint ownerHwnd, string? suggestedFileName, string? defaultExtension,

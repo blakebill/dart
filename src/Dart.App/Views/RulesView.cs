@@ -26,13 +26,9 @@ public sealed partial class RulesView : ShellPageBase {
     private static readonly (string Key, string Zh, string En)[] RuleTargetOptions =
         [("proxy", "代理", "Proxy"), ("direct", "直连", "Direct"), ("reject", "拒绝", "Reject")];
 
-    private SelectorBar _tabBar = null!;
-    private SelectorBarItem[] _tabItems = null!;
-    private Action<string[]?, string?> _syncTabBar = null!;
-    private Action<UIElement, int, bool> _navigateSubTab = null!;
-    private string _activeSubTab = "local", _crsTargetValue = "proxy", _liveTargetFilter = "";
-    private string _lastFilterQuery = "", _cachedRulesDataKey = "";
-
+    private SelectorBar _tabBar = null!; private SelectorBarItem[] _tabItems = null!;
+    private Action<string[]?, string?> _syncTabBar = null!; private Action<UIElement, int, bool> _navigateSubTab = null!;
+    private string _activeSubTab = "local", _crsTargetValue = "proxy", _liveTargetFilter = "", _lastFilterQuery = "", _cachedRulesDataKey = "";
     private readonly BadgeSlot _summaryBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly AppBarButton _addLocalCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Add), "N", id: "RulesAddLocalButton"),
         _routeTestCmd = MakeAppBarBtn(FluentIcon("\uE816", 15), "I", id: "RulesRouteInspectorButton"),
@@ -43,18 +39,12 @@ public sealed partial class RulesView : ShellPageBase {
     private readonly List<LiveRuleRowControl> _activeLiveRows = [];
     private readonly Stack<LiveRuleRowControl> _liveRowPool = new();
     private readonly List<RuleDisplayItem> _filteredScratch = [];
-
     private bool _isCompactWidth, _hasAuthoritativeLiveRules;
     private StackPanel? _remotePane, _remoteList, _livePane, _liveListStack;
-    private Button? _loadMoreRulesBtn;
-    private AutoSuggestBox? _ruleSearch;
-    private TextBlock? _loadMoreRulesLbl;
-    private Border? _liveEmptyHost;
-    private List<RuleDisplayItem> _cachedRules = [];
-    private IReadOnlyList<RuleDisplayItem> _filteredRules = [];
+    private Button? _loadMoreRulesBtn; private AutoSuggestBox? _ruleSearch; private TextBlock? _loadMoreRulesLbl; private Border? _liveEmptyHost;
+    private List<RuleDisplayItem> _cachedRules = []; private IReadOnlyList<RuleDisplayItem> _filteredRules = [];
     private int _cachedRulesVer, _lastFilterVer = -1, _lastLocalHash, _lastRemoteHash, _visibleLiveLimit = InitialLiveRuleWindow;
-    private byte _liveTargetCatId = 255, _lastFilterCatId = 255;
-    private int? _authoritativeTotalRuleCount;
+    private byte _liveTargetCatId = 255, _lastFilterCatId = 255; private int? _authoritativeTotalRuleCount;
 
     public override string TabKey => "rules";
     protected override bool UseHostScrollHook => true;
@@ -148,8 +138,7 @@ public sealed partial class RulesView : ShellPageBase {
         _ruleSearch.TextChanged += (_, _) => FilterLiveRules(true); _ruleSearch.QuerySubmitted += (_, _) => FilterLiveRules(true);
         var (liveTargetBar, _, syncLiveBar) = CreateSelectorBar([("", null), ("proxy", null), ("direct", null), ("reject", null)],
             _liveTargetFilter, (key, _) => {
-                _liveTargetFilter = key;
-                _liveTargetCatId = key switch { "proxy" => 0, "direct" => 1, "reject" => 2, _ => 255 };
+                (_liveTargetFilter, _liveTargetCatId) = (key, key switch { "proxy" => 0, "direct" => 1, "reject" => 2, _ => (byte)255 });
                 FilterLiveRules(true);
             });
         var (liveToolbar, applyLiveW) = CreateReflowHeaderBar(_ruleSearch, liveTargetBar, 680, 10, 6); OnWidth(applyLiveW);
@@ -371,9 +360,8 @@ public sealed partial class RulesView : ShellPageBase {
     private sealed class RuleDisplayItem(int index, string type, string payload, string target) {
         public int Index { get; } = index; public string TypeUpper { get; } = type.ToUpperInvariant();
         public string Payload { get; } = payload; public string Target { get; } = target;
-        public byte CategoryId { get; } = target.Trim().ToLowerInvariant() switch {
-            "direct" => 1, "reject" or "reject-drop" or "block" => 2, _ => 0
-        };
+        public byte CategoryId { get; } = target.Trim().ToLowerInvariant() switch
+            { "direct" => 1, "reject" or "reject-drop" or "block" => 2, _ => 0 };
     }
 
     private sealed partial class LiveRuleRowControl : Grid {

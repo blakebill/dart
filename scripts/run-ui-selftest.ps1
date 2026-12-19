@@ -1,5 +1,6 @@
 param(
     [string]$ExePath = "",
+    [string]$Arch = "",
     [switch]$NoBuild,
     [int]$TimeoutSeconds = 90
 )
@@ -7,16 +8,33 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
+$hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -ieq "ARM64")
+$hostArch = if ($hostIsArm64) { "arm64" } else { "x64" }
+$rawArch = if (-not [string]::IsNullOrWhiteSpace($Arch)) { $Arch.Trim().ToLowerInvariant() } else { $hostArch }
+switch ($rawArch) {
+    { $_ -in @("x64", "amd64", "x86_64", "win-x64") } {
+        $msbuildPlatform = "x64"
+        $rid = "win-x64"
+    }
+    { $_ -in @("arm64", "aarch64", "win-arm64") } {
+        $msbuildPlatform = "ARM64"
+        $rid = "win-arm64"
+    }
+    default {
+        throw "Unsupported architecture '$Arch'. Supported values: x64 or arm64."
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($ExePath)) {
     if (-not $NoBuild) {
-        Write-Host "Building Dart.App (Release x64)..." -ForegroundColor Cyan
-        dotnet build (Join-Path $RepoRoot "src\Dart.App\Dart.App.csproj") -c Release -p:Platform=x64
+        Write-Host "Building Dart.App (Release $msbuildPlatform)..." -ForegroundColor Cyan
+        dotnet build (Join-Path $RepoRoot "src\Dart.App\Dart.App.csproj") -c Release -p:Platform=$msbuildPlatform
         if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE." }
     }
 
     $candidates = @(
-        (Join-Path $RepoRoot "src\Dart.App\bin\x64\Release\net11.0-windows10.0.19041.0\win-x64\Dart.exe"),
-        (Join-Path $RepoRoot "src\Dart.App\bin\Release\net11.0-windows10.0.19041.0\win-x64\Dart.exe")
+        (Join-Path $RepoRoot "src\Dart.App\bin\$msbuildPlatform\Release\net11.0-windows10.0.19041.0\$rid\Dart.exe"),
+        (Join-Path $RepoRoot "src\Dart.App\bin\Release\net11.0-windows10.0.19041.0\$rid\Dart.exe")
     )
     $ExePath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 }

@@ -83,11 +83,11 @@ public sealed class AppSettings {
     public Dictionary<string, string> RuleOverrides { get; set; } = new(SC.Ordinal);
     public Dictionary<string, string> RuleGroupSelections { get; set; } = new(SC.Ordinal);
     public AppSettings Clone() {
-        var c = (AppSettings)MemberwiseClone(); c.TunStack = AC.NormalizeTunStack(TunStack); c.TunMtu = AC.NormalizeTunMtu(TunMtu);
-        c.TunDnsMode = AC.NormalizeTunDnsMode(TunDnsMode); c.TunBypassCidrs = [.. TunBypassCidrs];
-        c.TunBypassProcesses = [.. TunBypassProcesses]; c.TunBypassDomains = [.. TunBypassDomains];
-        c.RuleOverrides = new(RuleOverrides, SC.Ordinal); c.RuleGroupSelections = new(RuleGroupSelections, SC.Ordinal);
-        c.SmartRegions = [.. SmartRegions]; return c;
+        var c = (AppSettings)MemberwiseClone();
+        (c.TunStack, c.TunMtu, c.TunDnsMode) = (AC.NormalizeTunStack(TunStack), AC.NormalizeTunMtu(TunMtu), AC.NormalizeTunDnsMode(TunDnsMode));
+        (c.TunBypassCidrs, c.TunBypassProcesses, c.TunBypassDomains, c.SmartRegions) =
+            ([.. TunBypassCidrs], [.. TunBypassProcesses], [.. TunBypassDomains], [.. SmartRegions]);
+        (c.RuleOverrides, c.RuleGroupSelections) = (new(RuleOverrides, SC.Ordinal), new(RuleGroupSelections, SC.Ordinal)); return c;
     }
 }
 
@@ -190,9 +190,9 @@ public sealed class ProfileDnsConfig {
         DirectNameserver is { Count: > 0 } || ProxyServerNameserver is { Count: > 0 } || Fallback is { Count: > 0 };
     public ProfileDnsConfig Clone() {
         var c = (ProfileDnsConfig)MemberwiseClone();
-        c.DefaultNameserver = [.. (DefaultNameserver ?? [])]; c.Nameserver = [.. (Nameserver ?? [])];
-        c.ProxyServerNameserver = [.. (ProxyServerNameserver ?? [])]; c.DirectNameserver = [.. (DirectNameserver ?? [])];
-        c.Fallback = [.. (Fallback ?? [])]; c.FakeIpFilter = [.. (FakeIpFilter ?? [])];
+        (c.DefaultNameserver, c.Nameserver, c.ProxyServerNameserver, c.DirectNameserver, c.Fallback, c.FakeIpFilter) =
+            ([.. (DefaultNameserver ?? [])], [.. (Nameserver ?? [])], [.. (ProxyServerNameserver ?? [])],
+             [.. (DirectNameserver ?? [])], [.. (Fallback ?? [])], [.. (FakeIpFilter ?? [])]);
         c.NameserverPolicy = ModelCloneHelpers.CloneStringListDict(NameserverPolicy);
         c.ProxyServerNameserverPolicy = ModelCloneHelpers.CloneStringListDict(ProxyServerNameserverPolicy); return c;
     }
@@ -213,10 +213,10 @@ public class SubscriptionMetadata {
     [JI(Condition = JIC.WhenWritingNull)] public List<FallbackNodeEntry>? FallbackNodes { get; set; }
     [JI] public bool CanRollback { get; set; }
     public void CopyMetadataTo(SubscriptionMetadata d) {
-        d.Id = Id; d.Name = Name; d.Url = Url; d.Format = Format; d.AutoUpdateMinutes = AutoUpdateMinutes;
-        d.UpdateViaProxy = UpdateViaProxy; d.AutoUpdateLastAttemptAt = AutoUpdateLastAttemptAt; d.UserInfo = UserInfo?.Clone();
-        d.UpdatedAt = UpdatedAt; d.ConfigHash = ConfigHash; d.NodeCount = NodeCount; d.ProviderCount = ProviderCount;
-        d.CanRollback = CanRollback; d.FallbackNodes = FallbackNodes is { Count: > 0 } ? [.. FallbackNodes
+        (d.Id, d.Name, d.Url, d.Format, d.AutoUpdateMinutes, d.UpdateViaProxy) = (Id, Name, Url, Format, AutoUpdateMinutes, UpdateViaProxy);
+        (d.AutoUpdateLastAttemptAt, d.UserInfo, d.UpdatedAt, d.ConfigHash) = (AutoUpdateLastAttemptAt, UserInfo?.Clone(), UpdatedAt, ConfigHash);
+        (d.NodeCount, d.ProviderCount, d.CanRollback) = (NodeCount, ProviderCount, CanRollback);
+        d.FallbackNodes = FallbackNodes is { Count: > 0 } ? [.. FallbackNodes
             .Where(static f => f != null && !string.IsNullOrWhiteSpace(f.Name)).Select(static f => f.Clone())] : null;
     }
 }
@@ -265,9 +265,9 @@ public class CustomRuleSetMetadata {
     public string? Error { get; set; } public int AutoUpdateMinutes { get; set; }
     public long AutoUpdateLastAttemptAt { get; set; } public long UpdatedAt { get; set; }
     public void CopyMetadataTo(CustomRuleSetMetadata d) {
-        d.Id = Id; d.Name = Name; d.Url = Url; d.Format = Format; d.Target = Target; d.Enabled = Enabled; d.Kind = Kind;
-        d.Count = Count; d.Error = Error; d.AutoUpdateMinutes = AutoUpdateMinutes;
-        d.AutoUpdateLastAttemptAt = AutoUpdateLastAttemptAt; d.UpdatedAt = UpdatedAt;
+        (d.Id, d.Name, d.Url, d.Format, d.Target, d.Enabled, d.Kind) = (Id, Name, Url, Format, Target, Enabled, Kind);
+        (d.Count, d.Error, d.AutoUpdateMinutes, d.AutoUpdateLastAttemptAt, d.UpdatedAt) =
+            (Count, Error, AutoUpdateMinutes, AutoUpdateLastAttemptAt, UpdatedAt);
     }
 }
 public sealed class CustomRuleSetIndexEntry : CustomRuleSetMetadata { public string? PayloadFile { get; set; } }

@@ -44,44 +44,32 @@ public sealed partial class NodesView : ShellPageBase {
     private static readonly Comparer<NodeRenderState> NameOrderComparer = Comparer<NodeRenderState>.Create(
         static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Entry.CleanName, b.Entry.CleanName));
 
-    private SelectorBar _viewModeBar = null!;
-    private Action<string[]?, string?> _syncViewModeBar = null!;
+    private SelectorBar _viewModeBar = null!; private Action<string[]?, string?> _syncViewModeBar = null!;
     private Action<UIElement, int, bool> _navigateSubTab = null!;
     private Action<CoreRuntimeStatus, List<string>, bool, bool>? _updateStrategies;
     private readonly BadgeSlot _countBadge = Align(new BadgeSlot(), HAlign.Left);
-    private StackPanel _nodeToolsCluster = null!;
-    private AutoSuggestBox _searchBox = null!;
-    private Button _refreshGroupsBtn = null!;
-    private Border _regionBarCard = null!;
+    private StackPanel _nodeToolsCluster = null!; private AutoSuggestBox _searchBox = null!;
+    private Button _refreshGroupsBtn = null!; private Border _regionBarCard = null!;
     private InfoBar? _coreCompatBar, _groupsInfoBar;
-    private ItemsRepeater _nodesRepeater = null!;
-    private PooledElementFactory _pairFactory = null!;
-    private NodePairContextMenu? _ctxMenu;
-    private FrameworkElement[] _strategyElements = [];
-    private readonly StackPanel _nodesPane = new() { Spacing = 8 }, _groupsPane = new() { Spacing = 8 },
-        _groupsCardsStack = new() { Spacing = 6 };
+    private ItemsRepeater _nodesRepeater = null!; private PooledElementFactory _pairFactory = null!;
+    private NodePairContextMenu? _ctxMenu; private FrameworkElement[] _strategyElements = [];
+    private readonly StackPanel _nodesPane = new() { Spacing = 8 }, _groupsPane = new() { Spacing = 8 }, _groupsCardsStack = new() { Spacing = 6 };
     private readonly Grid _strategyGrid = new() { ColumnSpacing = 8, RowSpacing = 8 };
     private readonly SelectorBar _regionSelectorBar = new();
     private readonly Border _emptyStateHost = new() { Visibility = Collapsed };
     private readonly List<(Action<string> Sync, Action<bool> Compact)> _groupCardSlots = [];
     private readonly HashSet<string> _expandedPolicyGroups = new(StringComparer.Ordinal);
-    private List<PrecomputedNodeEntry> _cachedNodeEntries = [];
-    private List<NodeRegionSummary> _cachedRegionSummaries = [];
-    private NodeRenderState[] _filteredStates = [];
-    private long[] _sortKeys = [];
+    private List<PrecomputedNodeEntry> _cachedNodeEntries = []; private List<NodeRegionSummary> _cachedRegionSummaries = [];
+    private NodeRenderState[] _filteredStates = []; private long[] _sortKeys = [];
     private int _filteredCount, _boundPairsCount, _lastPairsRenderHash, _lastGroupsStructHash;
     private bool _suppressRegionEvent, _isCompactWidth, _hasInitialSyncRender, _hasPairsRenderHash;
-    private long _initialEntranceUntilTick, _lastTestSweepUiAt;
-    private DispatcherQueueTimer? _expandPairsTimer;
-    private CoreRuntimeStatus _lastStatus = new();
-    private HashSet<string> _lastSmartMembers = new(StringComparer.Ordinal);
+    private long _initialEntranceUntilTick, _lastTestSweepUiAt; private DispatcherQueueTimer? _expandPairsTimer;
+    private CoreRuntimeStatus _lastStatus = new(); private HashSet<string> _lastSmartMembers = new(StringComparer.Ordinal);
     private Dictionary<string, int> _lastFallbackRanks = new(StringComparer.Ordinal);
     private string _activeRegionFilter = "ALL", _sortMode = "default", _lastLang = "zh", _cachedEntriesKey = "",
-        _cachedSmartMembersKey = "", _lastStaticLabelsKey = "", _lastStrategyKey = "", _lastRegionBarKey = "",
-        _cachedRegionSummariesKey = "";
+        _cachedSmartMembersKey = "", _lastStaticLabelsKey = "", _lastStrategyKey = "", _lastRegionBarKey = "", _cachedRegionSummariesKey = "";
 
-    public override string TabKey => "nodes";
-    protected override bool UseHostScrollHook => true;
+    public override string TabKey => "nodes"; protected override bool UseHostScrollHook => true;
     public string ActiveSubTab { get; private set; } = "nodes";
     internal bool HasRealizedItemsSourceForTest => Initialized && _nodesRepeater.ItemsSource != null;
     internal int CreatedPairRowCountForTest => _pairFactory?.CreatedCount ?? 0;
@@ -95,9 +83,8 @@ public sealed partial class NodesView : ShellPageBase {
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshAsync(s, f);
     private void CancelInitialPairCap() { _initialEntranceUntilTick = 0; _expandPairsTimer?.Stop(); }
     private void SyncSubTabToolbar() { var g = ActiveSubTab == "groups"; SetVis(_nodeToolsCluster, !g); SetVis(_refreshGroupsBtn, g); }
-    protected override void OnHostScrolled(ScrollViewer sv) {
-        if (_initialEntranceUntilTick > 0 && ActiveSubTab == "nodes" && sv.VerticalOffset > 8) FlushInitialPairCap();
-    }
+    protected override void OnHostScrolled(ScrollViewer sv)
+        { if (_initialEntranceUntilTick > 0 && ActiveSubTab == "nodes" && sv.VerticalOffset > 8) FlushInitialPairCap(); }
     internal void SelectSubTabForTest(string subTab) {
         EnsureBuilt();
         foreach (var it in _viewModeBar.Items)
@@ -230,7 +217,7 @@ public sealed partial class NodesView : ShellPageBase {
         var matches = new List<string>(8); var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (var i = 0; i < _cachedNodeEntries.Count && matches.Count < 8; i++)
             if (_cachedNodeEntries[i].CleanName is var c && c.Contains(q, StringComparison.OrdinalIgnoreCase) && seen.Add(c)) matches.Add(c);
-        _searchBox.ItemsSource = AotItemsVector.FromStrings(matches.Count == 0 ? (string[])[IsEn ? NoResultsEn : NoResultsZh] : matches);
+        _searchBox.ItemsSource = AotItemsVector.FromStrings(matches.Count == 0 ? new[] { IsEn ? NoResultsEn : NoResultsZh } : matches);
     }
     protected override void OnResponsiveWidthChanged(double width, bool force) {
         var compact = width < 680; if (!force && compact == _isCompactWidth) return;
@@ -575,38 +562,29 @@ public sealed partial class NodesView : ShellPageBase {
     }
 
     private sealed class NodePairContextMenu {
-        private readonly DartController _ctrl;
-        private readonly Func<Task> _refresh;
-        private readonly MenuFlyout _menu;
-        private readonly MenuFlyoutItem[] _it;
-        private readonly FontIcon _fbToggleIcon = FluentIcon("\uE710", 14);
-        private NodeCardSlot? _slot;
+        private readonly DartController _ctrl; private readonly Func<Task> _refresh;
+        private readonly MenuFlyout _menu; private readonly MenuFlyoutItem[] _it;
+        private readonly FontIcon _fbToggleIcon = FluentIcon("\uE710", 14); private NodeCardSlot? _slot;
 
         public NodePairContextMenu(DartController ctrl, Func<Task> refresh) {
             (_ctrl, _refresh) = (ctrl, refresh);
             void RunSlot(Func<NodeCardSlot, Task> fn) { if (_slot is { HasState: true } s) _ = RunSafeAsync(_ctrl, () => fn(s)); }
             _it = [
                 MakeMenuItem("", "\uEC4A", () => RunSlot(s => s.TestSingleNodeAsync(s.State.Entry.Node.Name))),
-                MakeMenuItem("", "\uE718", () => RunSlot(async s => {
-                    await _ctrl.SetNodeOverrideAsync(s.State.Entry.Node.Name); await _refresh();
-                })),
-                MakeMenuItem("", "\uE77A", () => _ = RunSafeAsync(_ctrl, async () => {
-                    await _ctrl.ClearNodeOverrideAsync(); await _refresh();
-                })),
+                MakeMenuItem("", "\uE718",
+                    () => RunSlot(async s => { await _ctrl.SetNodeOverrideAsync(s.State.Entry.Node.Name); await _refresh(); })),
+                MakeMenuItem("", "\uE77A", () => _ = RunSafeAsync(_ctrl, async () => { await _ctrl.ClearNodeOverrideAsync(); await _refresh(); })),
                 MakeMenuItem("", "\uEA18", () => RunFb(n => _ctrl.SetFallbackPrimaryNodeAsync(n),
                     "Set {0} as Fallback Primary (#1)", "已将 {0} 设为 Fallback 主力 (#1)", " 并立即生效。")),
                 MakeMenuItem("", null, () => {
                     if (_slot is not { HasState: true } s) return;
-                    if (s.State.FbRank > 0)
-                        RunFb(n => _ctrl.RemoveFallbackNodeAsync(n), "Removed {0} from Fallback", "已将 {0} 移出 Fallback 列表");
-                    else
-                        RunFb(n => _ctrl.AddFallbackBackupNodeAsync(n), "Added {0} to Fallback backups", "已将 {0} 加入 Fallback 备用");
+                    if (s.State.FbRank > 0) RunFb(n => _ctrl.RemoveFallbackNodeAsync(n), "Removed {0} from Fallback", "已将 {0} 移出 Fallback 列表");
+                    else RunFb(n => _ctrl.AddFallbackBackupNodeAsync(n), "Added {0} to Fallback backups", "已将 {0} 加入 Fallback 备用");
                 }),
                 MakeMenuItem("", "\uE71B", () => {
                     if (_slot is { HasState: true } s && ShareLinkParser.TryBuildShareLink(s.State.Entry.Node, out var link))
                         CopyTextWithToast(link, _ctrl, "Copied share link to clipboard.", "已复制节点分享链接到剪贴板。");
-                })
-            ];
+                })];
             _it[4].Icon = _fbToggleIcon;
             _menu = MakeFlyout(FlyoutPlacementMode.Bottom, _it[0], new MenuFlyoutSeparator(),
                 _it[1], _it[2], new MenuFlyoutSeparator(), _it[3], _it[4], new MenuFlyoutSeparator(), _it[5]);
@@ -667,16 +645,12 @@ public sealed partial class NodesView : ShellPageBase {
         private readonly TextBlock _pingText = Align(Txt(size: 11.5, semi: true), HAlign.Center, VAlign.Center),
             _nameText = Txt(size: 13, semi: true, ellipsis: true), _metaText = Txt(size: 11.5, subtle: true, ellipsis: true);
         private readonly BadgeSlot _regionBadge = new(), _protoBadge = new(), _qualityBadge = new() { Visibility = Collapsed };
-        private readonly StackPanel _winnerBadgesRow = HStack(4);
-        private readonly List<BadgeSlot> _winnerSlots = [];
-        private NodeRenderState _state;
-        private bool _hasState;
+        private readonly StackPanel _winnerBadgesRow = HStack(4); private readonly List<BadgeSlot> _winnerSlots = [];
+        private NodeRenderState _state; private bool _hasState;
         private string _boundLang = "zh", _selectTip = "", _pingTip = "", _appliedSelectA11y = "", _appliedPingA11y = "";
         private int _pingSeq, _lastWinnerMask = -1;
-        internal bool HasState => _hasState;
-        internal NodeRenderState State => _state;
-        internal string BoundLang => _boundLang;
-        internal bool IsPinging => _pingRing?.IsActive == true;
+        internal bool HasState => _hasState; internal NodeRenderState State => _state;
+        internal string BoundLang => _boundLang; internal bool IsPinging => _pingRing?.IsActive == true;
         public Grid Container { get; }
 
         public NodeCardSlot(DartController ctrl, Func<Task> refresh,

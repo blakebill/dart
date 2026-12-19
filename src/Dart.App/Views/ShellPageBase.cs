@@ -11,24 +11,16 @@ using static System.Math;
 namespace Dart.App.Views;
 
 public abstract partial class ShellPageBase : Page, IShellPage {
-    private ScrollViewer? _hookedHostScroll;
-    private Action<double>? _widthHooks;
-    private Action<string, bool>? _locHooks;
-    protected DartController Ctrl = null!;
-    protected MainWindow Shell = null!;
-    protected bool Initialized, IsPageActive;
-    protected long EnteredTick, SubTransitionTick;
-    protected double LastViewportWidth, LastViewportHeight = 680;
-    protected int RefreshSeq;
+    private ScrollViewer? _hookedHostScroll; private Action<double>? _widthHooks; private Action<string, bool>? _locHooks;
+    protected DartController Ctrl = null!; protected MainWindow Shell = null!;
+    protected bool Initialized, IsPageActive; protected long EnteredTick, SubTransitionTick;
+    protected double LastViewportWidth, LastViewportHeight = 680; protected int RefreshSeq;
 
     public abstract string TabKey { get; }
     protected virtual bool UseHostScrollHook => false;
-    protected string Lang => Ctrl.Store.CurrentLanguage;
-    protected bool IsEn => Lang == "en";
-    protected string L(string en, string zh) => IsEn ? en : zh;
-    protected string T(string key) => I18n.T(key, Lang);
-    protected void OnWidth(Action<double> fn) => _widthHooks += fn;
-    protected void OnLoc(Action<string, bool> fn) => _locHooks += fn;
+    protected string Lang => Ctrl.Store.CurrentLanguage; protected bool IsEn => Lang == "en";
+    protected string L(string en, string zh) => IsEn ? en : zh; protected string T(string key) => I18n.T(key, Lang);
+    protected void OnWidth(Action<double> fn) => _widthHooks += fn; protected void OnLoc(Action<string, bool> fn) => _locHooks += fn;
     protected void ApplyLoc(string lang) => _locHooks?.Invoke(lang, lang == "en");
     protected Task RunSafe(Func<Task> act, Control? busy = null, ProgressRing? ring = null, UIElement? hide = null) =>
         UiKit.RunSafeAsync(Ctrl, act, busy, ring, hide);
@@ -44,20 +36,17 @@ public abstract partial class ShellPageBase : Page, IShellPage {
     protected override void OnNavigatedTo(NavigationEventArgs e) {
         base.OnNavigatedTo(e); IsPageActive = true; EnteredTick = SubTransitionTick = Environment.TickCount64;
         var wasInit = Initialized; EnsureBuilt();
-        if (UseHostScrollHook && _hookedHostScroll == null && Shell?.HostScrollViewer is { } sv) {
-            _hookedHostScroll = sv; sv.ViewChanged += OnHostScrollChanged;
-        }
+        if (UseHostScrollHook && _hookedHostScroll == null && Shell?.HostScrollViewer is { } sv)
+            { _hookedHostScroll = sv; sv.ViewChanged += OnHostScrollChanged; }
         OnPageEntered(e, wasInit);
     }
-    protected override void OnNavigatedFrom(NavigationEventArgs e) {
-        base.OnNavigatedFrom(e); IsPageActive = false; RefreshSeq++; DetachHostScroll(); OnPageLeft();
-    }
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+        { base.OnNavigatedFrom(e); IsPageActive = false; RefreshSeq++; DetachHostScroll(); OnPageLeft(); }
     public Task RefreshPageAsync(CoreRuntimeStatus? s = null) => RefreshPageAsync(s, false);
     public Task RefreshPageAsync(CoreRuntimeStatus? s, bool force) { EnsureBuilt(); return RefreshCoreAsync(s, force); }
     public virtual bool FocusSearchBox() => false;
     public void OnHostMetricsChanged(double w, double h, bool forceRelayout = false) {
-        EnsureBuilt();
-        if (w > 0) { LastViewportWidth = w; DispatchWidth(w, forceRelayout); }
+        EnsureBuilt(); if (w > 0) { LastViewportWidth = w; DispatchWidth(w, forceRelayout); }
         if (h > 0) { LastViewportHeight = h; OnViewportHeightChanged(h); }
     }
     protected void SyncWidthIfChanged() { if (ActualWidth > 0 && Abs(ActualWidth - LastViewportWidth) > 0.5) DispatchWidth(ActualWidth, false); }
@@ -74,26 +63,21 @@ public abstract partial class ShellPageBase : Page, IShellPage {
             await Task.Delay((int)rem);
         return seq == RefreshSeq && IsPageActive;
     }
-    protected void DetachHostScroll() {
-        if (_hookedHostScroll is not { } sv) return; sv.ViewChanged -= OnHostScrollChanged; _hookedHostScroll = null;
-    }
+    protected void DetachHostScroll()
+        { if (_hookedHostScroll is { } sv) { sv.ViewChanged -= OnHostScrollChanged; _hookedHostScroll = null; } }
     private void OnHostScrollChanged(object? s, ScrollViewerViewChangedEventArgs e) { if (IsPageActive && s is ScrollViewer sv) OnHostScrolled(sv); }
 
     protected abstract void BuildView();
-    protected virtual void OnViewReady() { }
-    protected virtual void OnResponsiveWidthChanged(double width, bool force) { }
+    protected virtual void OnViewReady() { } protected virtual void OnResponsiveWidthChanged(double width, bool force) { }
     protected virtual void OnViewportHeightChanged(double height) { }
     protected virtual void OnPageEntered(NavigationEventArgs e, bool wasInitialized) { }
-    protected virtual void OnPageLeft() { }
-    protected virtual void OnHostScrolled(ScrollViewer sv) { }
+    protected virtual void OnPageLeft() { } protected virtual void OnHostScrolled(ScrollViewer sv) { }
     protected virtual Task RefreshCoreAsync(CoreRuntimeStatus? preloadedStatus, bool forceImmediate) => Task.CompletedTask;
 }
 
 public abstract partial class LivePollingPageBase : ShellPageBase {
-    protected DispatcherQueueTimer? PollTimer;
-    protected Grid KpiGrid = null!;
-    protected TextBlock[] KpiLabels = null!, KpiValues = null!;
-    protected AutoSuggestBox SearchBox = null!;
+    protected DispatcherQueueTimer? PollTimer; protected Grid KpiGrid = null!;
+    protected TextBlock[] KpiLabels = null!, KpiValues = null!; protected AutoSuggestBox SearchBox = null!;
     protected readonly AppBarToggleButton PauseCmd = new() { Icon = new SymbolIcon(Symbol.Pause), AccessKey = "U" };
     protected readonly AppBarButton ResetCmd = UiKit.MakeAppBarBtn(new SymbolIcon(Symbol.ClearSelection), "C", vis: false);
     protected bool SuppressFilterEvents, HasInitialRender;
@@ -102,9 +86,8 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
     protected LivePollingPageBase() => Unloaded += (_, _) => SetPollingActive(false);
     public override bool FocusSearchBox() => Initialized && SearchBox.Focus(FocusState.Keyboard);
     protected override void OnViewReady() { var l = Lang; ApplyStaticLabels(l); RenderInitialStateSync(l); }
-    protected void AdjustPollInterval(double s) {
-        if (PollTimer != null) PollTimer.Interval = TimeSpan.FromSeconds(App.CurrentApp.IsLowPowerState ? s * 2.0 : s);
-    }
+    protected void AdjustPollInterval(double s)
+        { if (PollTimer != null) PollTimer.Interval = TimeSpan.FromSeconds(App.CurrentApp.IsLowPowerState ? s * 2.0 : s); }
     public void SetPollingActive(bool active, bool clearCache = false) {
         if (!Initialized || PollTimer == null) return;
         if (active) { PauseCmd.IsChecked = false; PollTimer.Start(); } else { RefreshSeq++; PollTimer.Stop(); OnPollingStopped(clearCache); }
@@ -112,19 +95,14 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
     protected void InitPollingScaffolding(string ph, double searchW, Action onFilter, Action onReset,
         UIElement[]? customKpi = null, double kpiSize = 16, bool kpiSemi = true, string kpiInit = "0") {
         PollTimer = DispatcherQueue.GetForCurrentThread().CreateTimer(); PollTimer.Interval = BasePollInterval;
-        PollTimer.Tick += async (_, _) => {
-            if (IsPageActive && PauseCmd.IsChecked != true && !App.CurrentApp.IsDisplayOff) try { await RefreshLiveAsync(false); } catch { }
-        };
+        PollTimer.Tick += async (_, _) =>
+            { if (IsPageActive && PauseCmd.IsChecked != true && !App.CurrentApp.IsDisplayOff) try { await RefreshLiveAsync(false); } catch { } };
         (KpiGrid, KpiLabels, KpiValues, var applyKpiW) = UiKit.CreateKpiStrip(4, 620, customKpi, kpiSize, kpiSemi, kpiInit);
         OnWidth(applyKpiW); SearchBox = UiKit.CreateSearchBox(ph, searchW);
         SearchBox.TextChanged += (_, _) => { if (!SuppressFilterEvents) onFilter(); };
         SearchBox.QuerySubmitted += (_, _) => { if (!SuppressFilterEvents) onFilter(); };
-        PauseCmd.Click += async (_, _) => {
-            ApplyStaticLabels(Lang); if (PauseCmd.IsChecked != true) await RunSafe(() => RefreshLiveAsync(true));
-        };
-        ResetCmd.Click += (_, _) => {
-            SuppressFilterEvents = true; SearchBox.Text = ""; onReset(); SuppressFilterEvents = false; onFilter();
-        };
+        PauseCmd.Click += async (_, _) => { ApplyStaticLabels(Lang); if (PauseCmd.IsChecked != true) await RunSafe(() => RefreshLiveAsync(true)); };
+        ResetCmd.Click += (_, _) => { SuppressFilterEvents = true; SearchBox.Text = ""; onReset(); SuppressFilterEvents = false; onFilter(); };
     }
     protected async Task RefreshLiveAsync(bool forceLive) {
         if (!Initialized || !IsPageActive) return; var seq = ++RefreshSeq;
@@ -134,15 +112,11 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
         if (PauseCmd.IsChecked == true && !forceLive) { ReapplyCachedSnapshot(lang == "en"); return; }
         await FetchAndApplyLiveAsync(seq, lang == "en");
     }
-    protected override void OnPageEntered(NavigationEventArgs e, bool wasInit) {
-        if (!HasInitialRender) RenderInitialStateSync(Lang); SetPollingActive(!Shell.IsHiddenInTray);
-    }
+    protected override void OnPageEntered(NavigationEventArgs e, bool wasInit)
+        { if (!HasInitialRender) RenderInitialStateSync(Lang); SetPollingActive(!Shell.IsHiddenInTray); }
     protected override void OnPageLeft() { HasInitialRender = false; SetPollingActive(false); }
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshLiveAsync(f);
-    protected abstract void ApplyStaticLabels(string lang);
-    protected abstract void ApplyStoppedState(bool en);
-    protected abstract void ReapplyCachedSnapshot(bool en);
-    protected abstract void RenderInitialStateSync(string lang);
-    protected abstract Task FetchAndApplyLiveAsync(int seq, bool en);
-    protected abstract void OnPollingStopped(bool clearCache);
+    protected abstract void ApplyStaticLabels(string lang); protected abstract void ApplyStoppedState(bool en);
+    protected abstract void ReapplyCachedSnapshot(bool en); protected abstract void RenderInitialStateSync(string lang);
+    protected abstract Task FetchAndApplyLiveAsync(int seq, bool en); protected abstract void OnPollingStopped(bool clearCache);
 }

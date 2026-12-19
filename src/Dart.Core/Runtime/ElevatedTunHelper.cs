@@ -55,25 +55,20 @@ public static partial class ElevatedTunHelperServer {
     }
 
     private const StringMarshalling Utf16 = StringMarshalling.Utf16;
-    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
-    private static partial nint OpenSCManagerW(string? m, string? db, uint a);
+    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)] private static partial nint OpenSCManagerW(string? m, string? db, uint a);
     [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
     private static partial nint CreateServiceW(nint scm, string n, string d, uint a, uint t, uint s, uint e,
         string b, string? g, nint tg, string? dep, string? ac, string? p);
-    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
-    private static partial nint OpenServiceW(nint scm, string n, uint a);
+    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)] private static partial nint OpenServiceW(nint scm, string n, uint a);
     [LibraryImport(Adv)] [return: MarshalAs(Bool)] private static partial bool CloseServiceHandle(nint h);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
-    private static partial bool StartServiceW(nint s, uint c, nint v);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)] private static partial bool StartServiceW(nint s, uint c, nint v);
     [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
     private static partial bool ControlService(nint s, uint c, out SERVICE_STATUS st);
     [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)] private static partial bool DeleteService(nint s);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
-    private static partial bool QueryServiceStatus(nint s, out SERVICE_STATUS st);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)] private static partial bool QueryServiceStatus(nint s, out SERVICE_STATUS st);
     [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
     private static partial bool QueryServiceConfigW(nint s, nint c, uint cb, out uint n);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
-    private static partial bool SetServiceObjectSecurity(nint s, uint i, nint sd);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)] private static partial bool SetServiceObjectSecurity(nint s, uint i, nint sd);
     [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)] [return: MarshalAs(Bool)]
     private static partial bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint rev, out nint sd, out uint sz);
     [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)] private static partial bool StartServiceCtrlDispatcherW(nint t);
@@ -81,24 +76,22 @@ public static partial class ElevatedTunHelperServer {
         string name, delegate* unmanaged[Stdcall]<uint, uint, nint, nint, uint> handler, nint ctx);
     [LibraryImport(Adv)] [return: MarshalAs(Bool)] private static partial bool SetServiceStatus(nint h, ref SERVICE_STATUS st);
     [LibraryImport("kernel32.dll")] private static partial nint LocalFree(nint hMem);
-    [LibraryImport("kernel32.dll")] [return: MarshalAs(Bool)]
-    private static partial bool GetNamedPipeClientProcessId(SafePipeHandle p, out uint pid);
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(Bool)] private static partial bool GetNamedPipeClientProcessId(SafePipeHandle p, out uint pid);
 
-    private readonly struct ScHandle(nint v) : IDisposable {
-        public readonly nint V = v; public bool Ok => V != 0; public void Dispose() { if (V != 0) CloseServiceHandle(V); }
-    }
+    private readonly struct ScHandle(nint v) : IDisposable
+        { public readonly nint V = v; public bool Ok => V != 0; public void Dispose() { if (V != 0) CloseServiceHandle(V); } }
     private sealed class ManagedCoreSlot : IAsyncDisposable {
         public readonly nint Job = Win32Native.CreateKillOnCloseJobObject(); public readonly Lock Gate = new();
         private Process? _p; private List<Win32Native.MIB_IPFORWARD_ROW2> _bypassRoutes = [];
         public Process? Get() { lock (Gate) return _p; }
         public void Set(Process? p) { lock (Gate) _p = p; }
         public void SetBypassRoutes(List<Win32Native.MIB_IPFORWARD_ROW2> routes) {
-            List<Win32Native.MIB_IPFORWARD_ROW2> old; lock (Gate) { old = _bypassRoutes; _bypassRoutes = routes; }
+            List<Win32Native.MIB_IPFORWARD_ROW2> old; lock (Gate) (old, _bypassRoutes) = (_bypassRoutes, routes);
             TunAdapterService.RemoveBypassRoutes(old);
         }
         public async Task StopAsync() {
             Process? p; List<Win32Native.MIB_IPFORWARD_ROW2> routes;
-            lock (Gate) { p = _p; _p = null; routes = _bypassRoutes; _bypassRoutes = []; }
+            lock (Gate) (p, _p, routes, _bypassRoutes) = (_p, null, _bypassRoutes, []);
             TunAdapterService.RemoveBypassRoutes(routes); await CA(TerminateCoreProcessGracefullyAsync(p));
             if (p != null) TunAdapterService.FlushDnsAndNotifyBrowsers(false);
         }
@@ -342,8 +335,7 @@ public static partial class ElevatedTunHelperServer {
         if (Directory.Exists(dir) && Reparse(dir)) throw new InvalidOperationException($"{label} cannot be a symlink or junction.");
         Directory.CreateDirectory(dir);
     }
-    private static void ApplyProtectedDirectoryAcl(string dir) =>
-        new DirectoryInfo(dir).SetAccessControl(BuildProtectedDirectorySecurity());
+    private static void ApplyProtectedDirectoryAcl(string dir) => new DirectoryInfo(dir).SetAccessControl(BuildProtectedDirectorySecurity());
     private static void StageProtectedServiceBinaries(string srcDartExe, string srcFletchExe) {
         var srcDir = GetDirectoryName(Full(srcDartExe)) ?? throw new InvalidOperationException("Cannot resolve Dart directory.");
         var dst = ProtectedServiceDirectory; EnsureSafeDir(dst, "Protected service directory"); ApplyProtectedDirectoryAcl(dst);
@@ -378,8 +370,10 @@ public static partial class ElevatedTunHelperServer {
     }
     public static void UninstallService() {
         using (var scm = new ScHandle(OpenSCManagerW(null, null, SC_MGR_CONN))) if (scm.Ok) RemoveExistingService(scm.V);
-        Try(static () => { if (Directory.Exists(ProtectedServiceDirectory) && !Reparse(ProtectedServiceDirectory))
-            Directory.Delete(ProtectedServiceDirectory, true); });
+        Try(static () => {
+            if (Directory.Exists(ProtectedServiceDirectory) && !Reparse(ProtectedServiceDirectory))
+                Directory.Delete(ProtectedServiceDirectory, true);
+        });
     }
     private static void RemoveExistingService(nint scm) {
         using (var ex = new ScHandle(OpenServiceW(scm, ServiceName, SVC_QST | SVC_STOP | DELETE))) {
@@ -632,8 +626,7 @@ public static partial class ElevatedTunHelperServer {
     }
     private static void TrimServiceWorkingSet() => _ = Task.Run(() => Try(static () => {
         GC.Collect(2, GCCollectionMode.Aggressive, true, true); GC.WaitForPendingFinalizers();
-        GC.Collect(2, GCCollectionMode.Aggressive, true, true);
-        Win32Native.SetProcessWorkingSetSize(Win32Native.GetCurrentProcess(), -1, -1);
+        GC.Collect(2, GCCollectionMode.Aggressive, true, true); Win32Native.SetProcessWorkingSetSize(Win32Native.GetCurrentProcess(), -1, -1);
     }));
     internal static async Task TerminateCoreProcessGracefullyAsync(Process? proc) {
         if (proc == null) return;
@@ -687,15 +680,13 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
             }
             if (!client.IsConnected) {
                 client.Dispose();
-                throw new TimeoutException(lang == "en"
-                    ? $"Timed out connecting to Dart TUN service ({lastErr?.Message ?? "no response"})."
+                throw new TimeoutException(lang == "en" ? $"Timed out connecting to Dart TUN service ({lastErr?.Message ?? "no response"})."
                     : $"连接 Dart TUN 系统服务超时（{lastErr?.Message ?? "无响应"}）。");
             }
             (_pipe, _writer, _readerCts) = (client, new(client, Utf8NoBom, 4096, true) { AutoFlush = true }, new());
             StartReaderLoop(client, _readerCts.Token);
-            if (!Eq(await CA(SendCommandAsync("PING", 5000, ct)), "PONG")) {
-                DisconnectInternal(); throw new IOException("Unexpected Dart TUN service handshake response.");
-            }
+            if (!Eq(await CA(SendCommandAsync("PING", 5000, ct)), "PONG"))
+                { DisconnectInternal(); throw new IOException("Unexpected Dart TUN service handshake response."); }
         } finally { _lifecycleLock.Release(); }
     }
     private static async Task InstallServiceViaUacAsync(
@@ -725,12 +716,10 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
         if (reply.StartsWith("STARTED ", Ord) && int.TryParse(reply[8..].Trim(), out var pid) && pid > 0) return _remoteCorePid = pid;
         throw new InvalidOperationException(ExtractErr(reply, "Dart TUN service failed to start core."));
     }
-    public async Task StopCoreAsync() {
-        _remoteCorePid = 0; if (IsConnected) try { await CA(SendCommandAsync("STOP", 8000, default)); } catch { DisconnectInternal(); }
-    }
-    public async Task DisconnectGracefullyAsync() {
-        _remoteCorePid = 0; if (IsConnected) await CA(TryAsync(() => SendCommandAsync("QUIT", 2500, default))); DisconnectInternal();
-    }
+    public async Task StopCoreAsync()
+        { _remoteCorePid = 0; if (IsConnected) try { await CA(SendCommandAsync("STOP", 8000, default)); } catch { DisconnectInternal(); } }
+    public async Task DisconnectGracefullyAsync()
+        { _remoteCorePid = 0; if (IsConnected) await CA(TryAsync(() => SendCommandAsync("QUIT", 2500, default))); DisconnectInternal(); }
     public async Task SyncGeoDataAsync(string coreDataDir, CancellationToken ct) {
         if (!IsConnected || Blank(coreDataDir)) return;
         var reply = await CA(SendCommandAsync("SYNC_GEODATA " + Convert.ToBase64String(Utf8.GetBytes(coreDataDir)), 15_000, ct));
@@ -781,7 +770,6 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
         _remoteCorePid = 0; Try(() => _readerCts?.Cancel()); Try(() => _readerCts?.Dispose());
         Try(() => _writer?.Dispose()); Try(() => _pipe?.Dispose()); (_readerCts, _writer, _pipe) = (null, null, null);
     }
-    public void Dispose() {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0) { ShutdownSync(); Try(_lifecycleLock.Dispose); Try(_writeLock.Dispose); }
-    }
+    public void Dispose()
+        { if (Interlocked.Exchange(ref _disposed, 1) == 0) { ShutdownSync(); Try(_lifecycleLock.Dispose); Try(_writeLock.Dispose); } }
 }

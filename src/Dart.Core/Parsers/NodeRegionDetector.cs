@@ -10,7 +10,7 @@ public static class NodeRegionDetector {
     public const string OtherRegion = "ZZ";
     private const StringComparison Ci = StringComparison.OrdinalIgnoreCase;
     private readonly record struct RegionDef(string Code, string Zh, string En, string[] Aliases);
-    private readonly record struct AliasHit(string Code, int Rank);
+    private readonly record struct AliasWord(string Text, string Code, int Rank);
     private readonly record struct PatternHit(string Text, string Code, int Rank);
 
     // Keep ID before IN ("印度尼西亚" vs "印度") and CN last so specific regions always win over Mainland China.
@@ -52,85 +52,128 @@ public static class NodeRegionDetector {
 
     private static readonly FrozenDictionary<string, RegionDef> RegionByCode;
     private static readonly FrozenDictionary<char, PatternHit[]> NonAsciiByFirstChar;
-    private static readonly FrozenDictionary<string, AliasHit>.AlternateLookup<ReadOnlySpan<char>> WordLookup;
-    private static readonly FrozenDictionary<string, PatternHit[]>.AlternateLookup<ReadOnlySpan<char>> MultiWordFirstLookup;
-    private static readonly FrozenDictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> A3UpLookup, A3CiLookup, A2CiLookup;
-    private static readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> KnownLookup, ExcludedLookup;
+    private static readonly string[] RegionCodes;
+    private static readonly string?[] FlagTable = new string?[676], Alpha2UpperTable = new string?[676], Alpha2MixedTable = new string?[676];
+    private static readonly AliasWord[]?[] WordByPrefix2 = new AliasWord[]?[676];
+    private static readonly PatternHit[]?[] MultiByPrefix2 = new PatternHit[]?[676];
+    private static readonly byte[] A3Table = new byte[17576];
+    private static readonly ulong[] NonAsciiFirstBloom = new ulong[64];
+    private static readonly int MinWordLen;
+    private static readonly uint NonAsciiAsciiLetterMask;
+
+    private static int A2Idx(char a, char b) => ((a & ~0x20) - 'A') * 26 + ((b & ~0x20) - 'A');
+    private static int A3Idx(char a, char b, char c) => (((a & ~0x20) - 'A') * 26 + ((b & ~0x20) - 'A')) * 26 + ((c & ~0x20) - 'A');
 
     static NodeRegionDetector() {
-        static void Add<TK>(Dictionary<TK, List<PatternHit>> d, TK k, PatternHit v) where TK : notnull =>
+        static void Add<TK, TV>(Dictionary<TK, List<TV>> d, TK k, TV v) where TK : notnull =>
             (d.TryGetValue(k, out var l) ? l : d[k] = []).Add(v);
         var regions = RegionSpec.Split(';').Select(static s => s.Split('|'))
             .Select(static p => new RegionDef(p[0], p[1], p[2], p[3].Split(','))).ToArray();
         RegionByCode = regions.ToFrozenDictionary(static r => r.Code, SC.Ordinal);
-        KnownLookup = regions.Select(static r => r.Code).ToFrozenSet(SC.Ordinal).GetAlternateLookup<ReadOnlySpan<char>>();
-        ExcludedLookup = FrozenSet.ToFrozenSet(["NO", "AT"], SC.Ordinal).GetAlternateLookup<ReadOnlySpan<char>>();
-        var a3 = new Dictionary<string, string>(SC.Ordinal);
-        foreach (var e in Alpha3Spec.Split(' ')) { var c = e.IndexOf(':'); foreach (var t in e[(c + 1)..].Split(',')) a3[t] = e[..c]; }
-        A3UpLookup = a3.ToFrozenDictionary(SC.Ordinal).GetAlternateLookup<ReadOnlySpan<char>>();
-        A3CiLookup = "TWN TPE HKG JPN SGP USA KOR GBR DEU NLD CHE MYS VNM PHL IDN UKR NZL CHN".Split(' ')
-            .ToFrozenDictionary(static k => k, k => a3[k], SC.OrdinalIgnoreCase).GetAlternateLookup<ReadOnlySpan<char>>();
-        A2CiLookup = "HK TW JP SG KR UK GB".Split(' ').ToFrozenDictionary(static k => k,
-            static k => k == "UK" ? "GB" : k, SC.OrdinalIgnoreCase).GetAlternateLookup<ReadOnlySpan<char>>();
-        Dictionary<string, AliasHit> words = new(SC.OrdinalIgnoreCase);
-        Dictionary<string, List<PatternHit>> multi = new(SC.OrdinalIgnoreCase); Dictionary<char, List<PatternHit>> nonAscii = [];
+        RegionCodes = new string[regions.Length];
+        var codeToIdx = new Dictionary<string, int>(regions.Length, SC.Ordinal);
+        for (var rIdx = 0; rIdx < regions.Length; rIdx++) {
+            var r = regions[rIdx]; RegionCodes[rIdx] = r.Code; codeToIdx[r.Code] = rIdx;
+            var idx = A2Idx(r.Code[0], r.Code[1]);
+            FlagTable[idx] = r.Code;
+            if (r.Code is not ("NO" or "AT")) Alpha2UpperTable[idx] = r.Code;
+        }
+        FlagTable[A2Idx('U', 'K')] = Alpha2UpperTable[A2Idx('U', 'K')] = "GB";
+        foreach (var k in "HK TW JP SG KR UK GB".Split(' ')) Alpha2MixedTable[A2Idx(k[0], k[1])] = k == "UK" ? "GB" : k;
+        var a3Ci = "TWN TPE HKG JPN SGP USA KOR GBR DEU NLD CHE MYS VNM PHL IDN UKR NZL CHN".Split(' ').ToHashSet(SC.Ordinal);
+        foreach (var e in Alpha3Spec.Split(' ')) {
+            var c = e.IndexOf(':'); var ci = codeToIdx[e[..c]];
+            foreach (var t in e[(c + 1)..].Split(','))
+                A3Table[A3Idx(t[0], t[1], t[2])] = (byte)((ci + 1) | (a3Ci.Contains(t) ? 0x80 : 0));
+        }
+        HashSet<string> wordsSeen = new(SC.OrdinalIgnoreCase);
+        Dictionary<int, List<AliasWord>> wordsByP2 = []; Dictionary<int, List<PatternHit>> multiByP2 = [];
+        Dictionary<char, List<PatternHit>> nonAscii = []; var minW = int.MaxValue;
         for (var rank = 0; rank < regions.Length; rank++)
             foreach (var a in regions[rank].Aliases)
-                if (!Ascii.IsValid(a)) Add(nonAscii, char.ToLowerInvariant(a[0]), new(a, regions[rank].Code, rank));
-                else if (a.IndexOf(' ') is >= 0 and var sp) Add(multi, a[..sp], new(a, regions[rank].Code, rank));
-                else words.TryAdd(a, new(regions[rank].Code, rank));
-        WordLookup = words.ToFrozenDictionary(SC.OrdinalIgnoreCase).GetAlternateLookup<ReadOnlySpan<char>>();
-        MultiWordFirstLookup = multi.ToFrozenDictionary(static kv => kv.Key, static kv => kv.Value.ToArray(),
-            SC.OrdinalIgnoreCase).GetAlternateLookup<ReadOnlySpan<char>>();
+                if (!Ascii.IsValid(a)) {
+                    var fc = char.ToLowerInvariant(a[0]);
+                    if (fc < 0x80 && char.IsAsciiLetterLower(fc)) NonAsciiAsciiLetterMask |= 1u << (fc - 'a');
+                    NonAsciiFirstBloom[(fc & 4095) >> 6] |= 1UL << (fc & 63);
+                    Add(nonAscii, fc, new(a, regions[rank].Code, rank));
+                }
+                else if (a.IndexOf(' ') >= 0) Add(multiByP2, A2Idx(a[0], a[1]), new(a, regions[rank].Code, rank));
+                else if (wordsSeen.Add(a)) {
+                    if (a.Length < minW) minW = a.Length;
+                    Add(wordsByP2, A2Idx(a[0], a[1]), new(a, regions[rank].Code, rank));
+                }
+        MinWordLen = minW == int.MaxValue ? 2 : minW;
+        foreach (var (k, l) in wordsByP2) WordByPrefix2[k] = [.. l];
+        foreach (var (k, l) in multiByP2) MultiByPrefix2[k] = [.. l];
         NonAsciiByFirstChar = nonAscii.ToFrozenDictionary(static kv => kv.Key, static kv => kv.Value.ToArray());
     }
 
     public static string DetectRegion(ProxyNode node) {
-        var name = node.Name ?? "";
-        var flag = name.IndexOf('\uD83C') >= 0 ? TryExtractFlagRegion(name) : null;
+        var name = node.Name ?? ""; var span = name.AsSpan();
+        var isAscii = Ascii.IsValid(span);
+        var flag = !isAscii && span.IndexOf('\uD83C') >= 0 ? TryExtractFlagRegion(span) : null;
         if (flag != null && flag != "CN") return flag;
-        var (nonCn, hasCn) = ScanName(name.AsSpan());
+        var (nonCn, hasCn) = ScanName(span, isAscii);
         if (nonCn != null) return nonCn;
         var cc = TryExtractServerCcTld(node.Server);
         return cc != null && cc != "CN" ? cc : (flag == "CN" || hasCn || cc == "CN") ? "CN" : OtherRegion;
     }
 
-    private static (string? NonCn, bool HasCn) ScanName(ReadOnlySpan<char> name) {
+    private static (string? NonCn, bool HasCn) ScanName(ReadOnlySpan<char> name, bool isAscii) {
         string? bestAlias = null, hit3U = null, hit3M = null, hit2U = null, hit2M = null;
         int bestRank = int.MaxValue; var hasCn = false;
         void Record(string c, int r) { if (c == "CN") hasCn = true; else if (r < bestRank) { bestRank = r; bestAlias = c; } }
-        if (!Ascii.IsValid(name))
-            for (var i = 0; i < name.Length; i++)
-                if (NonAsciiByFirstChar.TryGetValue(char.ToLowerInvariant(name[i]), out var bucket))
+        if (!isAscii)
+            for (var i = 0; i < name.Length; i++) {
+                var ch = name[i];
+                if (ch < 0x80) {
+                    var bit = (uint)((ch | 0x20) - 'a');
+                    if (bit >= 26 || (NonAsciiAsciiLetterMask & (1u << (int)bit)) == 0) continue;
+                    ch = (char)(ch | 0x20);
+                } else if (ch < 0x2E80) ch = char.ToLowerInvariant(ch);
+                if ((NonAsciiFirstBloom[(ch & 4095) >> 6] & (1UL << (ch & 63))) != 0 &&
+                    NonAsciiByFirstChar.TryGetValue(ch, out var bucket))
                     foreach (ref readonly var pat in bucket.AsSpan())
-                        if (name[i..].StartsWith(pat.Text, Ci)) Record(pat.Code, pat.Rank);
+                        if (name[i..].StartsWith(pat.Text, Ci)) { Record(pat.Code, pat.Rank); if (bestRank == 0) return (bestAlias, false); }
+            }
         for (var i = 0; i < name.Length;) {
             if (!char.IsAsciiLetter(name[i])) { i++; continue; }
             int start = i; var allUpper = true;
             while (i < name.Length && char.IsAsciiLetter(name[i])) { if (!char.IsAsciiLetterUpper(name[i])) allUpper = false; i++; }
             var tok = name[start..i];
-            if (WordLookup.TryGetValue(tok, out var hit)) Record(hit.Code, hit.Rank);
-            if (i < name.Length && name[i] == ' ' && MultiWordFirstLookup.TryGetValue(tok, out var cands))
-                foreach (ref readonly var pat in cands.AsSpan()) {
-                    var end = start + pat.Text.Length;
-                    if ((pat.Code == "CN" ? !hasCn : pat.Rank < bestRank) && end <= name.Length &&
-                        name[start..end].Equals(pat.Text, Ci) && (end == name.Length || !char.IsAsciiLetter(name[end])))
-                        Record(pat.Code, pat.Rank);
+            if (tok.Length < 2) continue;
+            var p2 = A2Idx(tok[0], tok[1]);
+            if (tok.Length >= MinWordLen && WordByPrefix2[p2] is { } wb)
+                for (var j = 0; j < wb.Length; j++) {
+                    ref readonly var w = ref wb[j];
+                    if (w.Text.Length == tok.Length && tok.Equals(w.Text, Ci)) {
+                        Record(w.Code, w.Rank); if (bestRank == 0) return (bestAlias, false); break;
+                    }
                 }
-            if (tok.Length is not (2 or 3) || (start > 0 && char.IsLetterOrDigit(name[start - 1])) ||
+            if (i < name.Length && name[i] == ' ' && MultiByPrefix2[p2] is { } mb)
+                for (var j = 0; j < mb.Length; j++) {
+                    ref readonly var pat = ref mb[j]; var end = start + pat.Text.Length;
+                    if ((pat.Code == "CN" ? !hasCn : pat.Rank < bestRank) && end <= name.Length &&
+                        name[start..end].Equals(pat.Text, Ci) && (end == name.Length || !char.IsAsciiLetter(name[end]))) {
+                        Record(pat.Code, pat.Rank); if (bestRank == 0) return (bestAlias, false);
+                    }
+                }
+            if (bestAlias != null || tok.Length is not (2 or 3) || (start > 0 && char.IsLetterOrDigit(name[start - 1])) ||
                 (i < name.Length && char.IsLetter(name[i]))) continue;
             if (tok.Length == 3) {
-                if (allUpper && A3UpLookup.TryGetValue(tok, out var m3u)) { if (m3u == "CN") hasCn = true; else hit3U ??= m3u; }
-                if (A3CiLookup.TryGetValue(tok, out var m3m)) { if (m3m == "CN") hasCn = true; else hit3M ??= m3m; }
+                var e = A3Table[p2 * 26 + ((tok[2] & ~0x20) - 'A')];
+                if (e != 0) {
+                    var code = RegionCodes[(e & 0x7F) - 1];
+                    if (allUpper) { if (code == "CN") hasCn = true; else hit3U ??= code; }
+                    if ((e & 0x80) != 0) { if (code == "CN") hasCn = true; else hit3M ??= code; }
+                }
             }
             else {
-                var isCn2 = i < name.Length && name[i] == '2' && (i + 1 >= name.Length || !char.IsDigit(name[i + 1]));
-                if (allUpper) {
-                    if (tok.SequenceEqual("UK")) hit2U ??= "GB";
-                    else if (!ExcludedLookup.Contains(tok) && KnownLookup.TryGetValue(tok, out var canon) && !(canon == "CN" && isCn2))
-                    { if (canon == "CN") hasCn = true; else hit2U ??= canon; }
+                if (allUpper && Alpha2UpperTable[p2] is { } canon) {
+                    var isCn2 = canon == "CN" && i < name.Length && name[i] == '2' && (i + 1 >= name.Length || !char.IsDigit(name[i + 1]));
+                    if (!isCn2) { if (canon == "CN") hasCn = true; else hit2U ??= canon; }
                 }
-                if (hit2M == null && A2CiLookup.TryGetValue(tok, out var m2m)) hit2M = m2m;
+                if (hit2M == null && Alpha2MixedTable[p2] is { } m2m) hit2M = m2m;
             }
         }
         return (bestAlias ?? hit3U ?? hit3M ?? hit2U ?? hit2M, hasCn);
@@ -139,21 +182,22 @@ public static class NodeRegionDetector {
     private static string? TryExtractServerCcTld(string? raw) {
         if (string.IsNullOrWhiteSpace(raw)) return null;
         var s = raw.AsSpan().Trim().TrimEnd('.'); var dot = s.LastIndexOf('.');
-        if (s.Length < 4 || dot < 1 || s.Length - dot - 1 != 2 || !char.IsAsciiLetter(s[dot + 1]) || !char.IsAsciiLetter(s[dot + 2]))
-            return null;
-        Span<char> up = [char.ToUpperInvariant(s[dot + 1]), char.ToUpperInvariant(s[dot + 2])];
-        return up.SequenceEqual("UK") ? "GB" : KnownLookup.TryGetValue(up, out var c) ? c : null;
+        return s.Length >= 4 && dot >= 1 && s.Length - dot - 1 == 2 && char.IsAsciiLetter(s[dot + 1]) && char.IsAsciiLetter(s[dot + 2])
+            ? FlagTable[A2Idx(s[dot + 1], s[dot + 2])] : null;
     }
 
-    private static string? TryExtractFlagRegion(string text) {
-        Span<char> pair = stackalloc char[2]; string? lastNonCn = null; var sawCn = false;
-        for (var i = 0; i + 3 < text.Length; i++) {
-            if (text[i] != '\uD83C' || text[i + 1] is < '\uDDE6' or > '\uDDFF' ||
-                text[i + 2] != '\uD83C' || text[i + 3] is < '\uDDE6' or > '\uDDFF') continue;
-            pair[0] = (char)('A' + (text[i + 1] - '\uDDE6')); pair[1] = (char)('A' + (text[i + 3] - '\uDDE6'));
-            if (pair.SequenceEqual("UK")) { pair[0] = 'G'; pair[1] = 'B'; }
-            if (pair.SequenceEqual("CN")) sawCn = true; else if (KnownLookup.TryGetValue(pair, out var c)) lastNonCn = c;
-            i += 3;
+    private static string? TryExtractFlagRegion(ReadOnlySpan<char> text) {
+        string? lastNonCn = null; var sawCn = false;
+        for (var i = 0; i + 3 < text.Length;) {
+            var rel = text[i..].IndexOf('\uD83C');
+            if (rel < 0) break;
+            i += rel;
+            if (i + 3 >= text.Length) break;
+            if (text[i + 1] is >= '\uDDE6' and <= '\uDDFF' && text[i + 2] == '\uD83C' && text[i + 3] is >= '\uDDE6' and <= '\uDDFF') {
+                var c = FlagTable[(text[i + 1] - '\uDDE6') * 26 + (text[i + 3] - '\uDDE6')];
+                if (c == "CN") sawCn = true; else if (c != null) lastNonCn = c;
+                i += 4;
+            } else i++;
         }
         return lastNonCn ?? (sawCn ? "CN" : null);
     }

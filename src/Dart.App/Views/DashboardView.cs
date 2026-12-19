@@ -53,8 +53,7 @@ public sealed partial class DashboardView : ShellPageBase {
     private bool _isCompactWidth, _suppressSwitchEvents, _hasInitialSyncRender;
     private int _maxEventRows = 4, _lastActiveSubHash, _lastEventsHash;
     private string _lastStaticStringsKey = "", _lastSessionKey = "", _lastCoreUpdateTip = "";
-    private string? _lastResolvedNode;
-    private TrafficSample? _deferredTrafficSample;
+    private string? _lastResolvedNode; private TrafficSample? _deferredTrafficSample;
     private DispatcherQueueTimer? _entranceTrafficFlushTimer;
 
     public override string TabKey => "dashboard";
@@ -67,13 +66,11 @@ public sealed partial class DashboardView : ShellPageBase {
             _chart.SuppressScrollbarJitterUntilTick = EnteredTick + EntranceSettleWindowMs;
         if (wasInit) RenderDashboardInitialSync();
     }
-    protected override void OnPageLeft() {
-        _entranceTrafficFlushTimer?.Stop(); _deferredTrafficSample = null; _chart.SuppressScrollbarJitterUntilTick = 0;
-    }
+    protected override void OnPageLeft()
+        { _entranceTrafficFlushTimer?.Stop(); _deferredTrafficSample = null; _chart.SuppressScrollbarJitterUntilTick = 0; }
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshAsync(s, f);
-    protected override void OnViewReady() {
-        var s = Ctrl.Store.GetSettings(); ResetThroughputReadouts(s.Language); ApplyStaticStrings(s); RenderDashboardInitialSync();
-    }
+    protected override void OnViewReady()
+        { var s = Ctrl.Store.GetSettings(); ResetThroughputReadouts(s.Language); ApplyStaticStrings(s); RenderDashboardInitialSync(); }
     private TextBlock LocTxt(string? key, string en = "", string zh = "", bool header = false) {
         var tb = header ? MakeSectionHeader("") : Txt(size: 11.5, subtle: true);
         OnLoc((l, isEn) => tb.Text = key != null ? I18n.T(key, l) : (isEn ? en : zh)); return tb;
@@ -82,10 +79,8 @@ public sealed partial class DashboardView : ShellPageBase {
         var b = new HyperlinkButton { Padding = pad, FontSize = fs, VerticalAlignment = VAlign.Center };
         if (semi) b.FontWeight = FontWeights.SemiBold; b.Click += (_, _) => Shell.NavigateToTab(tab); return b;
     }
-    private HyperlinkButton LocLink(string tab, string? key, string en = "", string zh = "") {
-        var b = NavLink(tab, 11.5, new(6, 1, 6, 1));
-        OnLoc((l, isEn) => b.Content = key != null ? I18n.T(key, l) : (isEn ? en : zh)); return b;
-    }
+    private HyperlinkButton LocLink(string tab, string? key, string en = "", string zh = "")
+        { var b = NavLink(tab, 11.5, new(6, 1, 6, 1)); OnLoc((l, isEn) => b.Content = key != null ? I18n.T(key, l) : (isEn ? en : zh)); return b; }
 
     protected override void BuildView() {
         AutomationProperties.SetHeadingLevel(_heroHeadline, AutomationHeadingLevel.Level2);
@@ -183,9 +178,8 @@ public sealed partial class DashboardView : ShellPageBase {
         return g;
     }
 
-    private Task OpenCoreManageAsync() => RunSafe(async () => {
-        await AD.ShowCoreManageDialogAsync(XamlRoot, Ctrl); await RefreshAsync(forceImmediate: true);
-    });
+    private Task OpenCoreManageAsync() =>
+        RunSafe(async () => { await AD.ShowCoreManageDialogAsync(XamlRoot, Ctrl); await RefreshAsync(forceImmediate: true); });
     private async Task ProbeResolvedNodeAsync() {
         var st = await Ctrl.GetRuntimeStatusAsync(); if (!IsPageActive) return;
         if (!st.Running || string.IsNullOrEmpty(st.ResolvedNode)) { Shell.NavigateToTab("nodes"); return; }
@@ -224,24 +218,15 @@ public sealed partial class DashboardView : ShellPageBase {
         }
         if (force) _chart.Redraw();
     }
-
-    public void SetPowerBusy(bool busy) {
-        if (!Initialized) return;
-        _masterPowerBtn.IsEnabled = !busy; SetVis(_masterPowerIcon, !busy); SetRingActive(_masterPowerRing, busy);
-    }
-    private void SetSwitchSuppressed(ToggleSwitch sw, bool isOn) {
-        _suppressSwitchEvents = true; try { sw.IsOn = isOn; } finally { _suppressSwitchEvents = false; }
-    }
-    private void UpdatePeakBadge(bool en) {
-        var peak = I18n.FormatRate((long)_chart.PeakBytesPerSec);
-        _peakBadge.Set(en ? $"Peak {peak}" : $"峰值 {peak}", _chart.PeakBytesPerSec > 1024 ? "accent" : "neutral");
-    }
+    public void SetPowerBusy(bool busy)
+        { if (Initialized) { _masterPowerBtn.IsEnabled = !busy; SetVis(_masterPowerIcon, !busy); SetRingActive(_masterPowerRing, busy); } }
+    private void SetSwitchSuppressed(ToggleSwitch sw, bool isOn)
+        { _suppressSwitchEvents = true; try { sw.IsOn = isOn; } finally { _suppressSwitchEvents = false; } }
+    private void UpdatePeakBadge(bool en) => _peakBadge.Set(
+        $"{(en ? "Peak" : "峰值")} {I18n.FormatRate((long)_chart.PeakBytesPerSec)}", _chart.PeakBytesPerSec > 1024 ? "accent" : "neutral");
     private void ResetThroughputReadouts(string lang, bool resetChart = false) {
-        if (resetChart) _chart.Reset();
-        SetText(_downSpeedVal, "↓ 0 B/s"); SetText(_upSpeedVal, "↑ 0 B/s");
-        SetText(_downTotalText, $"{I18n.T("dash.sessionDown", lang)} 0 B");
-        SetText(_upTotalText, $"{I18n.T("dash.sessionUp", lang)} 0 B");
-        _peakBadge.Set(lang == "en" ? "Peak 0 B/s" : "峰值 0 B/s");
+        if (resetChart) _chart.Reset(); SetText(_downSpeedVal, "↓ 0 B/s"); SetText(_upSpeedVal, "↑ 0 B/s");
+        ApplySessionTotalsOnly(0, 0, lang); _peakBadge.Set(lang == "en" ? "Peak 0 B/s" : "峰值 0 B/s");
     }
     private void ApplyStaticStrings(AppSettings settings) {
         var lang = settings.Language; var key = $"{lang}|{ThemeKey}";

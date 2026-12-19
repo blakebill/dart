@@ -20,7 +20,10 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
     internal static string? LoopbackTestPinnedCertSha256 { get; set; }
     private static readonly HttpClient DirectMeta = CreateClient(0, false), DirectDl = CreateClient(0, true);
     private static readonly Lock ProxyLock = new(); private static (int Port, HttpClient Meta, HttpClient Dl)? _proxyClients;
-    private static string FletchArch => RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "amd64";
+    internal static string GetFletchArch(Architecture arch) => arch == Architecture.Arm64 ? "arm64" : "amd64";
+    internal static (string Primary, string? Legacy) GetAppInstallerAssetNames(Architecture arch, string cleanVersion) =>
+        arch == Architecture.Arm64 ? ("Dart-win-arm64-Setup.exe", null) : ("Dart-win-Setup.exe", $"Dart.Setup.{cleanVersion}.exe");
+    private static string FletchArch => GetFletchArch(RuntimeInformation.OSArchitecture);
     [GeneratedRegex(@"^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")] private static partial Regex SemverTagRegex();
     [GeneratedRegex(@"^dart\.(\d+)$", RegexOptions.IgnoreCase)] private static partial Regex DartSuffixRegex();
     internal static HttpClient GetHttpClient(int proxyPort, bool isDownload) {
@@ -66,17 +69,18 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
         DownloadUrl = url, Sha256 = sha, AssetSize = sz, ReleasePageUrl = html ?? $"https://github.com/{repo}/releases/latest" };
     public async Task<UpdateCheckInfo> CheckAppUpdateAsync(int proxyPort, CancellationToken ct = default) {
         var (tag, rel) = await CA(ResolveLatestReleaseAsync(GitHubRepo, proxyPort, ct));
-        var clean = tag.TrimStart('v'); const string vName = "Dart-win-Setup.exe"; var legName = $"Dart.Setup.{clean}.exe";
+        var clean = tag.TrimStart('v'); var (vName, legName) = GetAppInstallerAssetNames(RuntimeInformation.OSArchitecture, clean);
         string? url = null, sha = null; long? size = null;
         if (rel?.Assets != null) {
-            var exe = rel.Assets.FirstOrDefault(a => EqIc(a.Name, vName)) ?? rel.Assets.FirstOrDefault(a => EqIc(a.Name, legName));
+            var exe = rel.Assets.FirstOrDefault(a => EqIc(a.Name, vName))
+                ?? (legName != null ? rel.Assets.FirstOrDefault(a => EqIc(a.Name, legName)) : null);
             if (exe != null) (url, size) = (exe.BrowserDownloadUrl, exe.Size);
             sha = await CA(ResolveShaAsync(rel.Assets, exe, exe?.Name ?? vName, proxyPort, ct, legName));
         } else await CA(TryAsync(async () => {
             var bUrl = $"https://github.com/{GitHubRepo}/releases/download/v{clean}";
             var sums = await CA(DownloadStringAsync($"{bUrl}/SHA256SUMS.txt", proxyPort, ct));
-            foreach (var nm in (ReadOnlySpan<string>)[vName, legName])
-                if (ExtractChecksum(sums, nm) is { } s) { (sha, url) = (s, $"{bUrl}/{nm}"); break; }
+            foreach (var nm in (ReadOnlySpan<string>)[vName, legName ?? ""])
+                if (nm.Length > 0 && ExtractChecksum(sums, nm) is { } s) { (sha, url) = (s, $"{bUrl}/{nm}"); break; }
         }));
         return MakeInfo(CompareVersionTags(clean, AppVersion) > 0, AppVersion, clean, url, sha, size, rel?.HtmlUrl, GitHubRepo);
     }
@@ -85,7 +89,8 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
         if (string.IsNullOrEmpty(info.DownloadUrl) || string.IsNullOrEmpty(info.LatestVersion) || string.IsNullOrEmpty(info.Sha256))
             throw new InvalidOperationException(string.IsNullOrEmpty(info.DownloadUrl) || string.IsNullOrEmpty(info.LatestVersion)
                 ? "No installer download URL available." : "Release installer has no trusted SHA-256 digest.");
-        var dest = Combine(GetTempPath(), $"Dart.Setup.{info.LatestVersion}.exe"); var part = Fu.UniqueSibling(dest, "part");
+        var archSfx = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? ".arm64" : "";
+        var dest = Combine(GetTempPath(), $"Dart.Setup.{info.LatestVersion}{archSfx}.exe"); var part = Fu.UniqueSibling(dest, "part");
         try {
             await CA(DownloadFileAsync(info.DownloadUrl, part, proxyPort, progress, ct));
             if (info.AssetSize is > 0 && new FileInfo(part).Length != info.AssetSize.Value)
@@ -185,8 +190,8 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
         assets.Where(a => a.Name != null && a.BrowserDownloadUrl != null && a.Name.Contains("fletch", IC)
             && a.Name.Contains("windows", IC) && a.Name.Contains(arch, IC) && a.Name.EndsWith(".zip", IC))
             .OrderBy(a => EqIc(a.Name, canonical) ? 0 : 1).FirstOrDefault();
-    private static async Task DownloadVerifiedAsync(
-        string url, string sha, string dest, string label, int port, IProgress<double>? p, CancellationToken ct) {
+    private static async Task DownloadVerifiedAsync(string url, string sha, string dest, string label, int port, IProgress<double>? p,
+        CancellationToken ct) {
         try { await CA(DownloadFileAsync(url, dest, port, p, ct)); await CA(Fu.VerifyFileSha256Async(dest, sha, label, ct)); }
         catch { Fu.TryDelete(dest); throw; }
     }
@@ -232,19 +237,16 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
             if (defAccept != null && hdrs?.ContainsKey("Accept") != true) req.Headers.TryAddWithoutValidation("Accept", defAccept);
             using var cts = TimeoutCts(timeoutSec * 1000, ct);
             try {
-                using var resp = await CA(GetHttpClient(port, isDl).SendAsync(
-                    req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
+                using var resp = await CA(GetHttpClient(port, isDl).SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
                 resp.EnsureSuccessStatusCode(); return await CA(handle(resp, cts.Token));
-            } catch (OperationCanceledException) when (timeoutLbl != null && !ct.IsCancellationRequested) {
-                throw new TimeoutException($"Timed out downloading {timeoutLbl} from {url}.");
-            }
+            } catch (OperationCanceledException) when (timeoutLbl != null && !ct.IsCancellationRequested)
+                { throw new TimeoutException($"Timed out downloading {timeoutLbl} from {url}."); }
         }, ct);
-    public static Task<string> DownloadStringAsync(string url, int proxyPort, CancellationToken ct,
-        IDictionary<string, string>? headers = null) => FetchAsync(url, proxyPort, false, 25, headers,
-            "application/vnd.github+json, */*", "metadata", static (r, t) => r.Content.ReadAsStringAsync(t), ct);
-    public static Task<byte[]> DownloadBytesAsync(string url, int proxyPort, CancellationToken ct,
-        IDictionary<string, string>? headers = null) => FetchAsync(url, proxyPort, true, 120, headers, null, null,
-            static (r, t) => r.Content.ReadAsByteArrayAsync(t), ct);
+    public static Task<string> DownloadStringAsync(string url, int proxyPort, CancellationToken ct, IDictionary<string, string>? headers = null) =>
+        FetchAsync(url, proxyPort, false, 25, headers, "application/vnd.github+json, */*", "metadata",
+            static (r, t) => r.Content.ReadAsStringAsync(t), ct);
+    public static Task<byte[]> DownloadBytesAsync(string url, int proxyPort, CancellationToken ct, IDictionary<string, string>? headers = null) =>
+        FetchAsync(url, proxyPort, true, 120, headers, null, null, static (r, t) => r.Content.ReadAsByteArrayAsync(t), ct);
     public static Task DownloadFileAsync(string url, string destinationPath, int proxyPort, IProgress<double>? progress,
         CancellationToken ct, IDictionary<string, string>? headers = null) =>
         FetchAsync(url, proxyPort, true, 300, headers, null, "file", async (resp, tok) => {

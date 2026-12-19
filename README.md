@@ -5,7 +5,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/blakebill/dart)](https://github.com/blakebill/dart/releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(x64%20%7C%20ARM64)-0078D4)](https://github.com/blakebill/dart/releases)
 [![Fletch Core](https://img.shields.io/badge/Engine-Fletch%20Core-008080)](https://github.com/blakebill/fletch)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 Dart is a native Windows 10/11 desktop proxy client built with **C# (.NET 11 NativeAOT)** and **WinUI 3 (Windows App SDK)**, powered by **Fletch Core** with native HALO and VLESS Reality support. It delivers a genuine Windows 11 Mica & Fluent interface for profile management, routing, native traffic & DNS telemetry, high-throughput userspace TUN, system proxy control, and adaptive Smart node selection.
 
@@ -127,4 +127,4 @@ Dart.sln
 | [Fletch Core](https://github.com/blakebill/fletch) | Proxy & userspace TUN runtime with native HALO & VLESS Reality support | — |
 | [Fletch Rules](https://github.com/blakebill/fletch-rules) | Unified 4-in-1 `fletch.fgd` GeoSite, GeoIP, Country & ASN index | GPL-3.0-only |
 
-The Dart application source is licensed under the MIT License.
+The Dart application source is licensed under the [GNU General Public License v3.0](LICENSE).

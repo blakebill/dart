@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Serialization;
@@ -278,24 +279,35 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
     }
 }
 
-public sealed class TransactionJournal(string rootDirectory) {
+public sealed partial class TransactionJournal(string rootDirectory) {
     public const int CurrentVersion = 1;
     public const string JournalFileName = "pending-transactions.json";
     private readonly Lock _gate = new();
     public string RootDirectory { get; } = Path.GetFullPath(rootDirectory);
     public string JournalPath => Path.Combine(RootDirectory, JournalFileName);
 
+    [GeneratedRegex(@"(?:[a-zA-Z][a-zA-Z0-9+.-]*)?://[^\s""'<>)\]]*", RegexOptions.CultureInvariant)]
+    private static partial Regex ReasonUrlRegex();
+    [GeneratedRegex(
+        @"(?:(?:password|passwd|secret|token|api_?key|authorization)[""']?\s*[:=]\s*[""']?(?:bearer\s+)?|\bbearer\s+)[^\s&;,'""<>)\]]*[""']?",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ReasonSecretRegex();
+
     public PendingTransactionRecord Begin(
         string operationType, string? resourceId = null, string? previousValue = null,
         string? targetValue = null, string phase = "started",
-        IEnumerable<string>? protectedFiles = null, string? transactionId = null) {
+        IEnumerable<string>? protectedFiles = null, string? transactionId = null,
+        string? previousRevision = null, string? targetRevision = null,
+        bool requiresActiveProfile = false, string? failureReason = null) {
         var op = SanitizeToken(operationType, "");
         if (op.Length == 0) throw new ArgumentException("Transaction operationType is required.", nameof(operationType));
         var txId = SanitizeToken(transactionId, Guid.NewGuid().ToString("N"));
         PendingTransactionRecord rec = new() {
             TransactionId = txId, OperationType = op, ResourceId = SanitizeValue(resourceId),
             PreviousValue = SanitizeValue(previousValue), TargetValue = SanitizeValue(targetValue),
-            Phase = SanitizeToken(phase, "started"), ProtectedFiles = SanitizeFiles(protectedFiles),
+            Phase = SanitizeToken(phase, "started"), PreviousRevision = SanitizeValue(previousRevision),
+            TargetRevision = SanitizeValue(targetRevision), FailureReason = SanitizeReason(failureReason),
+            RequiresActiveProfile = requiresActiveProfile, ProtectedFiles = SanitizeFiles(protectedFiles),
             CreatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), RetryCount = 0
         };
         lock (_gate) {
@@ -308,7 +320,8 @@ public sealed class TransactionJournal(string rootDirectory) {
     }
 
     public bool UpdatePhase(
-        string transactionId, string phase, IEnumerable<string>? protectedFiles = null, string? targetValue = null) {
+        string transactionId, string phase, IEnumerable<string>? protectedFiles = null, string? targetValue = null,
+        string? targetRevision = null, string? failureReason = null) {
         if (string.IsNullOrWhiteSpace(transactionId)) return false;
         lock (_gate) {
             var doc = ReadDocLocked();
@@ -317,6 +330,21 @@ public sealed class TransactionJournal(string rootDirectory) {
             rec.Phase = SanitizeToken(phase, rec.Phase);
             if (protectedFiles != null) rec.ProtectedFiles = SanitizeFiles(protectedFiles);
             if (targetValue != null) rec.TargetValue = SanitizeValue(targetValue);
+            if (targetRevision != null) rec.TargetRevision = SanitizeValue(targetRevision);
+            if (failureReason != null) rec.FailureReason = SanitizeReason(failureReason) ?? rec.FailureReason;
+            WriteDocLocked(doc);
+            return true;
+        }
+    }
+
+    public bool MarkRecoveryRequired(string transactionId, string? failureReason) {
+        if (string.IsNullOrWhiteSpace(transactionId)) return false;
+        lock (_gate) {
+            var doc = ReadDocLocked();
+            if (doc.Records.FirstOrDefault(r => string.Equals(r.TransactionId, transactionId, StringComparison.Ordinal)) is not { } rec)
+                return false;
+            rec.Phase = "RecoveryRequired";
+            rec.FailureReason = SanitizeReason(failureReason) ?? rec.FailureReason;
             WriteDocLocked(doc);
             return true;
         }
@@ -387,6 +415,21 @@ public sealed class TransactionJournal(string rootDirectory) {
         s.Contains("secret=", StringComparison.OrdinalIgnoreCase) || s.Contains("token=", StringComparison.OrdinalIgnoreCase) ||
         s.Contains("apikey=", StringComparison.OrdinalIgnoreCase) || s.Contains("api_key=", StringComparison.OrdinalIgnoreCase) ||
         s.Contains("authorization", StringComparison.OrdinalIgnoreCase) || s.Contains("bearer ", StringComparison.OrdinalIgnoreCase);
+    public static string? SanitizeReason(string? raw) {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var sb = new StringBuilder(raw.Length);
+        var prevSpace = false;
+        foreach (var ch in raw) {
+            var c = ch is '\r' or '\n' or '\0' or '\t' ? ' ' : ch;
+            if (c == ' ') { if (!prevSpace && sb.Length > 0) sb.Append(' '); prevSpace = true; }
+            else { sb.Append(c); prevSpace = false; }
+        }
+        var s = sb.ToString().Trim();
+        if (s.Length == 0) return null;
+        if (s.Contains("://", StringComparison.Ordinal)) s = ReasonUrlRegex().Replace(s, "[redacted]");
+        s = ReasonSecretRegex().Replace(s, "[redacted]").Trim();
+        return s.Length == 0 ? null : s.Length <= 256 ? s : s[..256].TrimEnd();
+    }
     private static string? SanitizeValue(string? raw) {
         if (string.IsNullOrWhiteSpace(raw)) return null;
         var t = raw.Trim();

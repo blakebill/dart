@@ -1242,5 +1242,702 @@ public sealed class ModernizationAndCoordinatorTests
         Assert.Equal(OperationResultStatus.FailedWithRecoveryRequired, recoveryEx.Status);
         Assert.Same(primary, recoveryEx.InnerException);
         Assert.Same(secondary, recoveryEx.RecoveryException);
+
+        Assert.True(Enum.IsDefined(RuntimeConsistencyState.SavedNotApplied));
+        var runtimeStatus = new CoreRuntimeStatus
+        {
+            DesiredConfigVersion = 12,
+            AppliedConfigVersion = 10,
+            HasUnappliedChanges = true
+        };
+        Assert.Equal(12, runtimeStatus.DesiredConfigVersion);
+        Assert.Equal(10, runtimeStatus.AppliedConfigVersion);
+        Assert.True(runtimeStatus.HasUnappliedChanges);
+    }
+
+    private static StartupRecoveryObservation MakeRecoveryObs(
+        string? currentActiveSubId = "sub-1",
+        bool activeProfilePayloadReadable = true,
+        string? currentActiveConfigHash = "hash-v1",
+        bool previousProfileExistsAndReadable = true,
+        string? previousProfileConfigHash = "hash-prev",
+        bool currentEnableTun = false,
+        bool systemProxyHealedOk = true,
+        bool hasUnrestoredSystemProxyOwnership = false,
+        bool coreBinaryValid = true,
+        bool previousCoreBinaryAvailable = false,
+        bool geoDataValid = true,
+        bool previousGeoDataAvailable = false,
+        bool lastRunning = false,
+        bool hasEffectiveProfile = true) => new(
+            CurrentActiveSubId: currentActiveSubId,
+            ActiveProfilePayloadReadable: activeProfilePayloadReadable,
+            CurrentActiveConfigHash: currentActiveConfigHash,
+            PreviousProfileExistsAndReadable: previousProfileExistsAndReadable,
+            PreviousProfileConfigHash: previousProfileConfigHash,
+            CurrentEnableTun: currentEnableTun,
+            SystemProxyHealedOk: systemProxyHealedOk,
+            HasUnrestoredSystemProxyOwnership: hasUnrestoredSystemProxyOwnership,
+            CoreBinaryValid: coreBinaryValid,
+            PreviousCoreBinaryAvailable: previousCoreBinaryAvailable,
+            GeoDataValid: geoDataValid,
+            PreviousGeoDataAvailable: previousGeoDataAvailable,
+            LastRunning: lastRunning,
+            HasEffectiveProfile: hasEffectiveProfile);
+
+    [Fact]
+    public void StartupRecoveryEvaluator_ReadableProfileWithWrongVersionHash_RequiresManualRecovery()
+    {
+        // 1. RestoreBackup in CommittedIndex with readable profile but wrong hash -> KeepRecoveryRequired
+        var backupRec = new PendingTransactionRecord
+        {
+            TransactionId = "tx-backup-hash",
+            OperationType = "RestoreBackup",
+            PreviousValue = "sub-old",
+            PreviousRevision = "hash-old",
+            TargetValue = "sub-backup",
+            TargetRevision = "hash-backup-v2",
+            Phase = "CommittedIndex",
+            RequiresActiveProfile = true
+        };
+        var backupWrongHash = StartupRecoveryEvaluator.Evaluate(
+            backupRec,
+            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-stale-v1"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupWrongHash.Kind);
+        Assert.False(backupWrongHash.ShouldCompleteJournal);
+        Assert.Equal("RecoveryRequired", backupWrongHash.UpdatedJournalPhase);
+
+        // RestoreBackup CommittedIndex still pointing to old profile ID must also fail (not silently complete)
+        var backupWrongId = StartupRecoveryEvaluator.Evaluate(
+            backupRec,
+            MakeRecoveryObs(currentActiveSubId: "sub-old", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-old"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupWrongId.Kind);
+        Assert.False(backupWrongId.ShouldCompleteJournal);
+
+        // RestoreBackup CommittedIndex matching target ID and hash -> CompleteVerified
+        var backupVerified = StartupRecoveryEvaluator.Evaluate(
+            backupRec,
+            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-backup-v2"));
+        Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, backupVerified.Kind);
+        Assert.True(backupVerified.ShouldCompleteJournal);
+        Assert.True(backupVerified.ShouldCleanTempFiles);
+
+        // RestoreBackup ApplyingExternal still on intact previous -> CleanTempAndComplete; unreadable -> KeepRecoveryRequired
+        var backupApplying = backupRec.Clone();
+        backupApplying.Phase = "ApplyingExternal";
+        var backupPrevIntact = StartupRecoveryEvaluator.Evaluate(
+            backupApplying,
+            MakeRecoveryObs(currentActiveSubId: "sub-old", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-old"));
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete, backupPrevIntact.Kind);
+        Assert.True(backupPrevIntact.ShouldCompleteJournal);
+        var backupUnreadable = StartupRecoveryEvaluator.Evaluate(
+            backupApplying,
+            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: false, currentActiveConfigHash: "hash-backup-v2"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupUnreadable.Kind);
+        Assert.False(backupUnreadable.ShouldCompleteJournal);
+
+        // 2. SaveRawSubscription with readable payload but wrong hash -> KeepRecoveryRequired
+        var rawRec = new PendingTransactionRecord
+        {
+            TransactionId = "tx-raw-hash",
+            OperationType = "SaveRawSubscription",
+            ResourceId = "sub-1",
+            PreviousValue = "hash-v1",
+            PreviousRevision = "hash-v1",
+            TargetValue = "hash-v2",
+            TargetRevision = "hash-v2",
+            Phase = "CommittedIndex",
+            RequiresActiveProfile = true
+        };
+        var rawWrongHash = StartupRecoveryEvaluator.Evaluate(
+            rawRec,
+            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-corrupt-v3"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, rawWrongHash.Kind);
+        Assert.False(rawWrongHash.ShouldCompleteJournal);
+
+        // SaveRawSubscription in CommittedIndex still on previous hash must NOT complete
+        var rawStalePrevInCommitted = StartupRecoveryEvaluator.Evaluate(
+            rawRec,
+            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-v1"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, rawStalePrevInCommitted.Kind);
+        Assert.False(rawStalePrevInCommitted.ShouldCompleteJournal);
+
+        // SaveRawSubscription in ApplyingExternal still untouched on previous hash -> CleanTempAndComplete
+        var rawApplying = rawRec.Clone();
+        rawApplying.Phase = "ApplyingExternal";
+        var rawUntouchedPrev = StartupRecoveryEvaluator.Evaluate(
+            rawApplying,
+            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-v1"));
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete, rawUntouchedPrev.Kind);
+        Assert.True(rawUntouchedPrev.ShouldCompleteJournal);
+        Assert.True(rawUntouchedPrev.ShouldCleanTempFiles);
+
+        // SaveRawSubscription matching target hash -> CompleteVerified
+        var rawTargetOk = StartupRecoveryEvaluator.Evaluate(
+            rawRec,
+            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-v2"));
+        Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, rawTargetOk.Kind);
+        Assert.True(rawTargetOk.ShouldCompleteJournal);
+
+        // 3. ActivateProfile with readable target profile but wrong TargetRevision -> KeepRecoveryRequired
+        var actRec = new PendingTransactionRecord
+        {
+            TransactionId = "tx-act-hash",
+            OperationType = "ActivateProfile",
+            ResourceId = "sub-2",
+            PreviousValue = "sub-1",
+            PreviousRevision = "hash-1",
+            TargetValue = "sub-2",
+            TargetRevision = "hash-2",
+            Phase = "ApplyingExternal",
+            RequiresActiveProfile = true
+        };
+        var actWrongRev = StartupRecoveryEvaluator.Evaluate(
+            actRec,
+            MakeRecoveryObs(currentActiveSubId: "sub-2", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-unexpected"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, actWrongRev.Kind);
+        Assert.False(actWrongRev.ShouldCompleteJournal);
+
+        // ActivateProfile in ApplyingExternal untouched on previous -> CleanTempAndComplete
+        var actPrevIntact = StartupRecoveryEvaluator.Evaluate(
+            actRec,
+            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-1"));
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete, actPrevIntact.Kind);
+        Assert.True(actPrevIntact.ShouldCompleteJournal);
+
+        // ActivateProfile in CommittedIndex still on previous -> KeepRecoveryRequired
+        var actCommitted = actRec.Clone();
+        actCommitted.Phase = "CommittedIndex";
+        var actCommittedPrev = StartupRecoveryEvaluator.Evaluate(
+            actCommitted,
+            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-1"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, actCommittedPrev.Kind);
+        Assert.False(actCommittedPrev.ShouldCompleteJournal);
+
+        // ActivateProfile matching target ID and hash -> CompleteVerified
+        var actVerified = StartupRecoveryEvaluator.Evaluate(
+            actCommitted,
+            MakeRecoveryObs(currentActiveSubId: "sub-2", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-2"));
+        Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, actVerified.Kind);
+        Assert.True(actVerified.ShouldCompleteJournal);
+    }
+
+    [Fact]
+    public void StartupRecoveryEvaluator_NoActiveProfileWhenRequiredOrTargeted_RequiresManualRecovery()
+    {
+        var noActiveObs = MakeRecoveryObs(currentActiveSubId: null, activeProfilePayloadReadable: true, currentActiveConfigHash: null);
+
+        // ActivateProfile with TargetValue non-empty and RequiresActiveProfile = false still fails when no active profile exists
+        var actTargeted = new PendingTransactionRecord
+        {
+            TransactionId = "tx-no-active-act",
+            OperationType = "ActivateProfile",
+            PreviousValue = "sub-1",
+            TargetValue = "sub-2",
+            Phase = "ApplyingExternal",
+            RequiresActiveProfile = false
+        };
+        var actDec = StartupRecoveryEvaluator.Evaluate(actTargeted, noActiveObs);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, actDec.Kind);
+        Assert.False(actDec.ShouldCompleteJournal);
+
+        // RestoreBackup with RequiresActiveProfile = true and no active profile -> KeepRecoveryRequired
+        var backupReq = new PendingTransactionRecord
+        {
+            TransactionId = "tx-no-active-backup",
+            OperationType = "RestoreBackup",
+            PreviousValue = "sub-1",
+            TargetValue = "sub-2",
+            Phase = "CommittedIndex",
+            RequiresActiveProfile = true
+        };
+        var backupDec = StartupRecoveryEvaluator.Evaluate(backupReq, noActiveObs);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupDec.Kind);
+        Assert.False(backupDec.ShouldCompleteJournal);
+
+        // SaveRawSubscription with ResourceId and no active profile -> KeepRecoveryRequired
+        var rawReq = new PendingTransactionRecord
+        {
+            TransactionId = "tx-no-active-raw",
+            OperationType = "SaveRawSubscription",
+            ResourceId = "sub-1",
+            PreviousRevision = "hash-1",
+            TargetRevision = "hash-2",
+            Phase = "ApplyingExternal",
+            RequiresActiveProfile = true
+        };
+        var rawDec = StartupRecoveryEvaluator.Evaluate(rawReq, noActiveObs);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, rawDec.Kind);
+        Assert.False(rawDec.ShouldCompleteJournal);
+
+        // Preparing with RequiresActiveProfile = true and no active profile -> KeepRecoveryRequired
+        var prepReq = new PendingTransactionRecord
+        {
+            TransactionId = "tx-no-active-prep",
+            OperationType = "RestoreBackup",
+            Phase = "Preparing",
+            RequiresActiveProfile = true
+        };
+        var prepDec = StartupRecoveryEvaluator.Evaluate(prepReq, noActiveObs);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, prepDec.Kind);
+        Assert.False(prepDec.ShouldCompleteJournal);
+    }
+
+    [Fact]
+    public void StartupRecoveryEvaluator_RollingBack_ContinuesIncompleteVerifiesCompletedAndRejectsUnavailable()
+    {
+        var actRollback = new PendingTransactionRecord
+        {
+            TransactionId = "tx-rb-act",
+            OperationType = "ActivateProfile",
+            ResourceId = "sub-target",
+            PreviousValue = "sub-prev",
+            PreviousRevision = "hash-prev",
+            TargetValue = "sub-target",
+            TargetRevision = "hash-target",
+            Phase = "RollingBack",
+            RequiresActiveProfile = true
+        };
+
+        // Incomplete rollback (still on TargetValue) with readable matching previous -> ContinueRollbackToPrevious
+        var contDec = StartupRecoveryEvaluator.Evaluate(
+            actRollback,
+            MakeRecoveryObs(
+                currentActiveSubId: "sub-target",
+                currentActiveConfigHash: "hash-target",
+                previousProfileExistsAndReadable: true,
+                previousProfileConfigHash: "hash-prev"));
+        Assert.Equal(StartupRecoveryDecisionKind.ContinueRollbackToPrevious, contDec.Kind);
+        Assert.False(contDec.ShouldCompleteJournal);
+        Assert.Equal("sub-prev", contDec.RollbackTargetProfileId);
+        Assert.Equal("RollingBack", contDec.UpdatedJournalPhase);
+
+        // Incomplete rollback when previous profile is unavailable -> KeepRecoveryRequired
+        var missingPrevDec = StartupRecoveryEvaluator.Evaluate(
+            actRollback,
+            MakeRecoveryObs(
+                currentActiveSubId: "sub-target",
+                currentActiveConfigHash: "hash-target",
+                previousProfileExistsAndReadable: false,
+                previousProfileConfigHash: null));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, missingPrevDec.Kind);
+        Assert.False(missingPrevDec.ShouldCompleteJournal);
+
+        // Incomplete rollback when previous profile hash mismatches PreviousRevision -> KeepRecoveryRequired
+        var wrongPrevHashDec = StartupRecoveryEvaluator.Evaluate(
+            actRollback,
+            MakeRecoveryObs(
+                currentActiveSubId: "sub-target",
+                currentActiveConfigHash: "hash-target",
+                previousProfileExistsAndReadable: true,
+                previousProfileConfigHash: "hash-other"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, wrongPrevHashDec.Kind);
+        Assert.False(wrongPrevHashDec.ShouldCompleteJournal);
+
+        // Verified rollback (already back on PreviousValue + PreviousRevision) -> CompleteVerified
+        var verifiedDec = StartupRecoveryEvaluator.Evaluate(
+            actRollback,
+            MakeRecoveryObs(currentActiveSubId: "sub-prev", currentActiveConfigHash: "hash-prev"));
+        Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, verifiedDec.Kind);
+        Assert.True(verifiedDec.ShouldCompleteJournal);
+        Assert.True(verifiedDec.ShouldCleanTempFiles);
+
+        // SaveRawSubscription RollingBack: incomplete with history -> ContinueRollbackToPrevious; verified -> CompleteVerified
+        var rawRollback = new PendingTransactionRecord
+        {
+            TransactionId = "tx-rb-raw",
+            OperationType = "SaveRawSubscription",
+            ResourceId = "sub-1",
+            PreviousValue = "hash-prev",
+            PreviousRevision = "hash-prev",
+            TargetValue = "hash-target",
+            Phase = "RollingBack"
+        };
+        var rawCont = StartupRecoveryEvaluator.Evaluate(
+            rawRollback,
+            MakeRecoveryObs(
+                currentActiveSubId: "sub-1",
+                currentActiveConfigHash: "hash-target",
+                previousProfileExistsAndReadable: true,
+                previousProfileConfigHash: "hash-prev"));
+        Assert.Equal(StartupRecoveryDecisionKind.ContinueRollbackToPrevious, rawCont.Kind);
+        Assert.False(rawCont.ShouldCompleteJournal);
+        Assert.Equal("sub-1", rawCont.RollbackTargetProfileId);
+
+        var rawDone = StartupRecoveryEvaluator.Evaluate(
+            rawRollback,
+            MakeRecoveryObs(currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-prev"));
+        Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, rawDone.Kind);
+        Assert.True(rawDone.ShouldCompleteJournal);
+
+        var rawNoHistory = StartupRecoveryEvaluator.Evaluate(
+            rawRollback,
+            MakeRecoveryObs(
+                currentActiveSubId: "sub-1",
+                currentActiveConfigHash: "hash-target",
+                previousProfileExistsAndReadable: false,
+                previousProfileConfigHash: null));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, rawNoHistory.Kind);
+        Assert.False(rawNoHistory.ShouldCompleteJournal);
+
+        // RestoreBackup RollingBack: incomplete -> KeepRecoveryRequired; back on previous -> CompleteVerified
+        var backupRollback = new PendingTransactionRecord
+        {
+            TransactionId = "tx-rb-backup",
+            OperationType = "RestoreBackup",
+            PreviousValue = "sub-prev",
+            PreviousRevision = "hash-prev",
+            TargetValue = "sub-backup",
+            Phase = "RollingBack"
+        };
+        var backupIncomplete = StartupRecoveryEvaluator.Evaluate(
+            backupRollback,
+            MakeRecoveryObs(currentActiveSubId: "sub-backup", currentActiveConfigHash: "hash-backup"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupIncomplete.Kind);
+        Assert.False(backupIncomplete.ShouldCompleteJournal);
+
+        var backupDone = StartupRecoveryEvaluator.Evaluate(
+            backupRollback,
+            MakeRecoveryObs(currentActiveSubId: "sub-prev", currentActiveConfigHash: "hash-prev"));
+        Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, backupDone.Kind);
+        Assert.True(backupDone.ShouldCompleteJournal);
+
+        // Unhealed system proxy during RollingBack -> KeepRecoveryRequired
+        var proxyFail = StartupRecoveryEvaluator.Evaluate(
+            actRollback,
+            MakeRecoveryObs(currentActiveSubId: "sub-prev", currentActiveConfigHash: "hash-prev", systemProxyHealedOk: false));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, proxyFail.Kind);
+        Assert.False(proxyFail.ShouldCompleteJournal);
+    }
+
+    [Theory]
+    [InlineData("Preparing")]
+    [InlineData("Prepared")]
+    [InlineData("started")]
+    public void StartupRecoveryEvaluator_PreparingAndPrepared_VerifiesCleanBaselineAndRejectsMutations(string phase)
+    {
+        var actPrep = new PendingTransactionRecord
+        {
+            TransactionId = "tx-prep-act",
+            OperationType = "ActivateProfile",
+            PreviousValue = "sub-1",
+            PreviousRevision = "hash-1",
+            TargetValue = "sub-2",
+            Phase = phase,
+            RequiresActiveProfile = true
+        };
+
+        // Clean uncommitted baseline -> CleanTempAndComplete
+        var clean = StartupRecoveryEvaluator.Evaluate(
+            actPrep,
+            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-1"));
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete, clean.Kind);
+        Assert.True(clean.ShouldCleanTempFiles);
+        Assert.True(clean.ShouldCompleteJournal);
+
+        // Unexpected mutation to target profile before commit -> KeepRecoveryRequired
+        var mutated = StartupRecoveryEvaluator.Evaluate(
+            actPrep,
+            MakeRecoveryObs(currentActiveSubId: "sub-2", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-2"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, mutated.Kind);
+        Assert.False(mutated.ShouldCompleteJournal);
+
+        // Corrupt/unreadable payload -> KeepRecoveryRequired
+        var corrupt = StartupRecoveryEvaluator.Evaluate(
+            actPrep,
+            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: false, currentActiveConfigHash: "hash-1"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, corrupt.Kind);
+        Assert.False(corrupt.ShouldCompleteJournal);
+
+        // UpdateCoreBinary / UpdateGeoData / SwitchTunMode baseline checks
+        var corePrep = new PendingTransactionRecord { TransactionId = "tx-p-core", OperationType = "UpdateCoreBinary", Phase = phase };
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
+            StartupRecoveryEvaluator.Evaluate(corePrep, MakeRecoveryObs(coreBinaryValid: true)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(corePrep, MakeRecoveryObs(coreBinaryValid: false)).Kind);
+
+        var geoPrep = new PendingTransactionRecord { TransactionId = "tx-p-geo", OperationType = "UpdateGeoData", Phase = phase };
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
+            StartupRecoveryEvaluator.Evaluate(geoPrep, MakeRecoveryObs(geoDataValid: true)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(geoPrep, MakeRecoveryObs(geoDataValid: false)).Kind);
+
+        var rawPrep = new PendingTransactionRecord
+        {
+            TransactionId = "tx-p-raw",
+            OperationType = "SaveRawSubscription",
+            ResourceId = "sub-1",
+            PreviousRevision = "hash-1",
+            Phase = phase
+        };
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
+            StartupRecoveryEvaluator.Evaluate(rawPrep, MakeRecoveryObs(currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-1")).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(rawPrep, MakeRecoveryObs(currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-mutated")).Kind);
+
+        var backupPrep = new PendingTransactionRecord
+        {
+            TransactionId = "tx-p-backup",
+            OperationType = "RestoreBackup",
+            PreviousValue = "sub-1",
+            PreviousRevision = "hash-1",
+            Phase = phase
+        };
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
+            StartupRecoveryEvaluator.Evaluate(backupPrep, MakeRecoveryObs(currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-1")).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(backupPrep, MakeRecoveryObs(currentActiveSubId: "sub-2", currentActiveConfigHash: "hash-2")).Kind);
+
+        var tunPrep = new PendingTransactionRecord
+        {
+            TransactionId = "tx-p-tun",
+            OperationType = "SwitchTunMode",
+            PreviousValue = "false",
+            TargetValue = "true",
+            Phase = phase
+        };
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
+            StartupRecoveryEvaluator.Evaluate(tunPrep, MakeRecoveryObs(currentEnableTun: false, systemProxyHealedOk: true)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(tunPrep, MakeRecoveryObs(currentEnableTun: true, systemProxyHealedOk: true)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(tunPrep, MakeRecoveryObs(currentEnableTun: false, hasUnrestoredSystemProxyOwnership: true)).Kind);
+    }
+
+    [Fact]
+    public void StartupRecoveryEvaluator_SwitchTunModeRollingBack_HandlesMismatchMatchAndInvalidPrevious()
+    {
+        var tunRollbackFalse = new PendingTransactionRecord
+        {
+            TransactionId = "tx-tun-rb-1",
+            OperationType = "SwitchTunMode",
+            PreviousValue = "false",
+            TargetValue = "true",
+            Phase = "RollingBack"
+        };
+
+        // CurrentEnableTun != PreviousValue -> ContinueRollbackToPrevious
+        var incomplete = StartupRecoveryEvaluator.Evaluate(tunRollbackFalse, MakeRecoveryObs(currentEnableTun: true));
+        Assert.Equal(StartupRecoveryDecisionKind.ContinueRollbackToPrevious, incomplete.Kind);
+        Assert.False(incomplete.ShouldCompleteJournal);
+        Assert.Null(incomplete.RollbackTargetProfileId);
+
+        // CurrentEnableTun == PreviousValue -> CompleteVerified
+        var verified = StartupRecoveryEvaluator.Evaluate(tunRollbackFalse, MakeRecoveryObs(currentEnableTun: false));
+        Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, verified.Kind);
+        Assert.True(verified.ShouldCompleteJournal);
+
+        // Legacy "tun"/"proxy" encoding also works cleanly
+        var tunLegacy = new PendingTransactionRecord
+        {
+            TransactionId = "tx-tun-rb-legacy",
+            OperationType = "SwitchTunMode",
+            PreviousValue = "tun",
+            TargetValue = "proxy",
+            Phase = "RollingBack"
+        };
+        Assert.Equal(StartupRecoveryDecisionKind.ContinueRollbackToPrevious,
+            StartupRecoveryEvaluator.Evaluate(tunLegacy, MakeRecoveryObs(currentEnableTun: false)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified,
+            StartupRecoveryEvaluator.Evaluate(tunLegacy, MakeRecoveryObs(currentEnableTun: true)).Kind);
+
+        // Invalid/missing PreviousValue -> KeepRecoveryRequired
+        var tunInvalid = new PendingTransactionRecord
+        {
+            TransactionId = "tx-tun-rb-bad",
+            OperationType = "SwitchTunMode",
+            PreviousValue = "not-a-bool",
+            Phase = "RollingBack"
+        };
+        var invalidDec = StartupRecoveryEvaluator.Evaluate(tunInvalid, MakeRecoveryObs(currentEnableTun: false));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, invalidDec.Kind);
+        Assert.False(invalidDec.ShouldCompleteJournal);
+
+        // ApplyingExternal/CommittedIndex & RollingBack checks for SwitchTunMode, UpdateCoreBinary, UpdateGeoData
+        var tunApplying = new PendingTransactionRecord { TransactionId = "tx-tun-ap", OperationType = "SwitchTunMode", Phase = "ApplyingExternal" };
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
+            StartupRecoveryEvaluator.Evaluate(tunApplying, MakeRecoveryObs(activeProfilePayloadReadable: true, systemProxyHealedOk: true)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(tunApplying, MakeRecoveryObs(activeProfilePayloadReadable: false, systemProxyHealedOk: true)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(tunApplying, MakeRecoveryObs(activeProfilePayloadReadable: true, systemProxyHealedOk: false)).Kind);
+
+        var coreApply = new PendingTransactionRecord { TransactionId = "tx-core-ap", OperationType = "UpdateCoreBinary", Phase = "ApplyingExternal" };
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
+            StartupRecoveryEvaluator.Evaluate(coreApply, MakeRecoveryObs(coreBinaryValid: true)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(coreApply, MakeRecoveryObs(coreBinaryValid: false)).Kind);
+        var coreRb = new PendingTransactionRecord { TransactionId = "tx-core-rb", OperationType = "UpdateCoreBinary", Phase = "RollingBack" };
+        Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified,
+            StartupRecoveryEvaluator.Evaluate(coreRb, MakeRecoveryObs(coreBinaryValid: true)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(coreRb, MakeRecoveryObs(coreBinaryValid: false)).Kind);
+
+        var geoApply = new PendingTransactionRecord { TransactionId = "tx-geo-ap", OperationType = "UpdateGeoData", Phase = "CommittedIndex" };
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
+            StartupRecoveryEvaluator.Evaluate(geoApply, MakeRecoveryObs(geoDataValid: true)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(geoApply, MakeRecoveryObs(geoDataValid: false)).Kind);
+        var geoRb = new PendingTransactionRecord { TransactionId = "tx-geo-rb", OperationType = "UpdateGeoData", Phase = "RollingBack" };
+        Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified,
+            StartupRecoveryEvaluator.Evaluate(geoRb, MakeRecoveryObs(geoDataValid: true)).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            StartupRecoveryEvaluator.Evaluate(geoRb, MakeRecoveryObs(geoDataValid: false)).Kind);
+    }
+
+    [Fact]
+    public void StartupRecoveryEvaluator_RecoveryRequiredUnknownPhaseAndUnknownOperation_AlwaysKeepRecoveryWithFailureReason()
+    {
+        var obs = MakeRecoveryObs();
+
+        // 1. RecoveryRequired phase preserves FailureReason in EN/ZH diagnostic messages
+        var recReq = new PendingTransactionRecord
+        {
+            TransactionId = "tx-rec-req",
+            OperationType = "ActivateProfile",
+            Phase = "RecoveryRequired",
+            FailureReason = "Core start failed on [redacted]"
+        };
+        var decReq = StartupRecoveryEvaluator.Evaluate(recReq, obs);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, decReq.Kind);
+        Assert.False(decReq.ShouldCompleteJournal);
+        Assert.False(decReq.ShouldCleanTempFiles);
+        Assert.Equal("RecoveryRequired", decReq.UpdatedJournalPhase);
+        Assert.Contains("Core start failed on [redacted]", decReq.DiagnosticMessageEn);
+        Assert.Contains("Core start failed on [redacted]", decReq.DiagnosticMessageZh);
+
+        // 2. Unrecognized & empty phases ALWAYS return KeepRecoveryRequired and preserve FailureReason
+        foreach (var badPhase in new[] { "", "   ", "MysteryPhase", "Committed" })
+        {
+            var recBadPhase = new PendingTransactionRecord
+            {
+                TransactionId = "tx-bad-phase",
+                OperationType = "ActivateProfile",
+                Phase = badPhase,
+                FailureReason = "Prior crash during phase switch"
+            };
+            var decBad = StartupRecoveryEvaluator.Evaluate(recBadPhase, obs);
+            Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, decBad.Kind);
+            Assert.False(decBad.ShouldCompleteJournal);
+            Assert.Equal("RecoveryRequired", decBad.UpdatedJournalPhase);
+            Assert.Contains("Prior crash during phase switch", decBad.DiagnosticMessageEn);
+            Assert.Contains("Prior crash during phase switch", decBad.DiagnosticMessageZh);
+        }
+
+        // 3. Unknown OperationType across every valid phase ALWAYS returns KeepRecoveryRequired and preserves FailureReason
+        foreach (var phase in new[] { "Preparing", "Prepared", "ApplyingExternal", "CommittedIndex", "RollingBack" })
+        {
+            var recUnknownOp = new PendingTransactionRecord
+            {
+                TransactionId = "tx-unknown-op",
+                OperationType = "UnknownFutureOp",
+                Phase = phase,
+                FailureReason = "Unsupported op detail"
+            };
+            var decOp = StartupRecoveryEvaluator.Evaluate(recUnknownOp, obs);
+            Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, decOp.Kind);
+            Assert.False(decOp.ShouldCompleteJournal);
+            Assert.Equal("RecoveryRequired", decOp.UpdatedJournalPhase);
+            Assert.Contains("Unsupported op detail", decOp.DiagnosticMessageEn);
+            Assert.Contains("Unsupported op detail", decOp.DiagnosticMessageZh);
+        }
+    }
+
+    [Fact]
+    public void TransactionJournal_ExtendedFieldsSanitizeReasonAndMarkRecoveryRequired_RoundTripCleanly()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-journal-ext-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var journal = new TransactionJournal(tempDir);
+            var rec = journal.Begin(
+                operationType: "ActivateProfile",
+                resourceId: "sub-2",
+                previousValue: "sub-1",
+                targetValue: "sub-2",
+                phase: "Preparing",
+                protectedFiles: ["sub-1-data.json"],
+                previousRevision: "hash-prev-01",
+                targetRevision: "hash-target-02",
+                requiresActiveProfile: true,
+                failureReason: "Core start failed on http://127.0.0.1:9090\r\nwith token=secret123");
+
+            Assert.Equal("hash-prev-01", rec.PreviousRevision);
+            Assert.Equal("hash-target-02", rec.TargetRevision);
+            Assert.True(rec.RequiresActiveProfile);
+            Assert.NotNull(rec.FailureReason);
+            Assert.Contains("Core start failed on [redacted]", rec.FailureReason);
+            Assert.DoesNotContain("127.0.0.1:9090", rec.FailureReason);
+            Assert.DoesNotContain("secret123", rec.FailureReason);
+            Assert.DoesNotContain('\n', rec.FailureReason);
+            Assert.DoesNotContain('\r', rec.FailureReason);
+
+            // Clone preserves all new properties
+            var cloned = rec.Clone();
+            Assert.Equal(rec.PreviousRevision, cloned.PreviousRevision);
+            Assert.Equal(rec.TargetRevision, cloned.TargetRevision);
+            Assert.Equal(rec.FailureReason, cloned.FailureReason);
+            Assert.Equal(rec.RequiresActiveProfile, cloned.RequiresActiveProfile);
+
+            // UpdatePhase updates targetRevision and sanitizes failureReason
+            Assert.True(journal.UpdatePhase(
+                rec.TransactionId,
+                "ApplyingExternal",
+                targetRevision: "hash-target-03",
+                failureReason: "Reload failed: Authorization: Bearer jwtTopSecret99 and password=hunter2"));
+
+            var afterUpdate = Assert.Single(new TransactionJournal(tempDir).ListPending());
+            Assert.Equal("ApplyingExternal", afterUpdate.Phase);
+            Assert.Equal("hash-prev-01", afterUpdate.PreviousRevision);
+            Assert.Equal("hash-target-03", afterUpdate.TargetRevision);
+            Assert.True(afterUpdate.RequiresActiveProfile);
+            Assert.NotNull(afterUpdate.FailureReason);
+            Assert.Contains("Reload failed:", afterUpdate.FailureReason);
+            Assert.Contains("[redacted]", afterUpdate.FailureReason);
+            Assert.DoesNotContain("jwtTopSecret99", afterUpdate.FailureReason);
+            Assert.DoesNotContain("hunter2", afterUpdate.FailureReason);
+
+            // MarkRecoveryRequired transitions to RecoveryRequired WITHOUT deleting record and sanitizes URLs/credentials
+            Assert.True(journal.MarkRecoveryRequired(
+                rec.TransactionId,
+                "Rollback error contacting https://user:pass@airport.test/sub?secret=leak99\0after crash"));
+            var afterMark = Assert.Single(new TransactionJournal(tempDir).ListPending());
+            Assert.Equal("RecoveryRequired", afterMark.Phase);
+            Assert.NotNull(afterMark.FailureReason);
+            Assert.Contains("Rollback error contacting [redacted] after crash", afterMark.FailureReason);
+            Assert.DoesNotContain("airport.test", afterMark.FailureReason);
+            Assert.DoesNotContain("leak99", afterMark.FailureReason);
+            Assert.DoesNotContain('\0', afterMark.FailureReason);
+
+            // MarkRecoveryRequired with null/whitespace keeps existing FailureReason intact
+            Assert.True(journal.MarkRecoveryRequired(rec.TransactionId, "   \r\n "));
+            var afterBlankMark = Assert.Single(new TransactionJournal(tempDir).ListPending());
+            Assert.Equal("RecoveryRequired", afterBlankMark.Phase);
+            Assert.Equal(afterMark.FailureReason, afterBlankMark.FailureReason);
+
+            // Long FailureReason is truncated to <= 256 chars
+            var longReason = "Failed: " + new string('x', 400);
+            Assert.True(journal.MarkRecoveryRequired(rec.TransactionId, longReason));
+            var afterLong = Assert.Single(new TransactionJournal(tempDir).ListPending());
+            Assert.NotNull(afterLong.FailureReason);
+            Assert.True(afterLong.FailureReason!.Length <= 256);
+
+            // Raw journal file contains zero leaked secrets
+            var rawJson = File.ReadAllText(journal.JournalPath);
+            Assert.DoesNotContain("127.0.0.1:9090", rawJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("secret123", rawJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("jwtTopSecret99", rawJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("hunter2", rawJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("airport.test", rawJson, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("leak99", rawJson, StringComparison.OrdinalIgnoreCase);
+
+            // Unknown transactionId returns false
+            Assert.False(journal.MarkRecoveryRequired("does-not-exist", "some reason"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
     }
 }

@@ -2174,4 +2174,589 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             try { await serverTask; } catch { }
         }
     }
+
+    [Fact]
+    public async Task AddQuickLocalRuleAsync_PreservesDisabledGroups_MigratesAtomicallyWithSingleRevisionBump_AndPersists()
+    {
+        var dir = Path.Combine(_tempDir, "wave2-quick-rules");
+        using (var ctrl = new DartController(dir, bundledBinDirectory: Path.Combine(_tempDir, "no-bin-dir")))
+        {
+            ctrl.Store.UpdateSettings(s => s.Language = "en");
+            // Seed BOTH a disabled default quick-rule group AND a disabled custom-ID group containing old.example.org
+            ctrl.Store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "quick-domain_suffix-direct",
+                Name = "Disabled Quick Direct",
+                Mode = "structured",
+                MatchType = "domain_suffix",
+                Target = "direct",
+                Values = ["old.example.org"],
+                Enabled = false
+            });
+            ctrl.Store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "custom-disabled-direct",
+                Name = "Disabled Custom Direct",
+                Mode = "structured",
+                MatchType = "domain_suffix",
+                Target = "direct",
+                Values = ["legacy-disabled.example.org"],
+                Enabled = false
+            });
+
+            var revBeforeAdd = ctrl.Store.LocalRulesRevision;
+            var summaryAdd = await ctrl.AddQuickLocalRuleAsync("domain_suffix", "New.Example.ORG", "direct");
+            Assert.Equal(LocalRulesEngine.FormatQuickRuleSummary("domain_suffix", "new.example.org", "direct", true), summaryAdd);
+            Assert.Equal(revBeforeAdd + 1, ctrl.Store.LocalRulesRevision);
+
+            var rulesAfterAdd = ctrl.Store.ListLocalRules();
+            var disabledQuick = Assert.Single(rulesAfterAdd, static r => r.Id == "quick-domain_suffix-direct");
+            Assert.False(disabledQuick.Enabled);
+            Assert.Equal(["old.example.org"], disabledQuick.Values);
+
+            var disabledCustom = Assert.Single(rulesAfterAdd, static r => r.Id == "custom-disabled-direct");
+            Assert.False(disabledCustom.Enabled);
+            Assert.Equal(["legacy-disabled.example.org"], disabledCustom.Values);
+
+            var enabledDirect = Assert.Single(rulesAfterAdd, static r => r.Enabled && r.Target == "direct");
+            Assert.NotEqual("quick-domain_suffix-direct", enabledDirect.Id);
+            Assert.Equal(["new.example.org"], enabledDirect.Values);
+
+            var builtAfterAdd = LocalRulesEngine.BuildRuleLines(rulesAfterAdd);
+            Assert.Contains("DOMAIN-SUFFIX,new.example.org,DIRECT", builtAfterAdd);
+            Assert.DoesNotContain(builtAfterAdd, static l => l.Contains("old.example.org", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(builtAfterAdd, static l => l.Contains("legacy-disabled.example.org", StringComparison.OrdinalIgnoreCase));
+
+            // Duplicate idempotent add must be a no-op (no duplicate entry, no revision bump)
+            var revBeforeDup = ctrl.Store.LocalRulesRevision;
+            var summaryDup = await ctrl.AddQuickLocalRuleAsync("domain_suffix", "new.example.org", "direct");
+            Assert.Equal(summaryAdd, summaryDup);
+            Assert.Equal(revBeforeDup, ctrl.Store.LocalRulesRevision);
+
+            // Cross-group migration (direct -> reject) must commit in a SINGLE transaction (LocalRulesRevision += 1)
+            var revBeforeMigrate = ctrl.Store.LocalRulesRevision;
+            var summaryReject = await ctrl.AddQuickLocalRuleAsync("domain_suffix", "new.example.org", "reject");
+            Assert.Equal(LocalRulesEngine.FormatQuickRuleSummary("domain_suffix", "new.example.org", "reject", true), summaryReject);
+            Assert.Equal(revBeforeMigrate + 1, ctrl.Store.LocalRulesRevision);
+
+            var rulesAfterMigrate = ctrl.Store.ListLocalRules();
+            Assert.DoesNotContain(rulesAfterMigrate, static r => r.Enabled && r.Target == "direct");
+            var enabledReject = Assert.Single(rulesAfterMigrate, static r => r.Enabled && r.Target == "reject");
+            Assert.Equal(["new.example.org"], enabledReject.Values);
+
+            var stillDisabled = Assert.Single(rulesAfterMigrate, static r => r.Id == "quick-domain_suffix-direct");
+            Assert.False(stillDisabled.Enabled);
+            Assert.Equal(["old.example.org"], stillDisabled.Values);
+
+            var builtAfterMigrate = LocalRulesEngine.BuildRuleLines(rulesAfterMigrate);
+            Assert.Contains("DOMAIN-SUFFIX,new.example.org,REJECT", builtAfterMigrate);
+            Assert.DoesNotContain("DOMAIN-SUFFIX,new.example.org,DIRECT", builtAfterMigrate);
+            Assert.DoesNotContain(builtAfterMigrate, static l => l.Contains("old.example.org", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Reload fresh controller/store from disk and assert identical persisted state
+        using var reloaded = new DartController(dir, bundledBinDirectory: Path.Combine(_tempDir, "no-bin-dir"));
+        var persistedRules = reloaded.Store.ListLocalRules();
+        var persistedDisabled = Assert.Single(persistedRules, static r => r.Id == "quick-domain_suffix-direct");
+        Assert.False(persistedDisabled.Enabled);
+        Assert.Equal(["old.example.org"], persistedDisabled.Values);
+        var persistedReject = Assert.Single(persistedRules, static r => r.Enabled && r.Target == "reject");
+        Assert.Equal(["new.example.org"], persistedReject.Values);
+        var persistedLines = LocalRulesEngine.BuildRuleLines(persistedRules);
+        Assert.Contains("DOMAIN-SUFFIX,new.example.org,REJECT", persistedLines);
+        Assert.DoesNotContain(persistedLines, static l => l.Contains("old.example.org", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task RestoreSelectedBackupAsync_PostCommitStartFailure_PreservesRecoveryRequiredJournalAcrossRestartsUntilVerifiedStart()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var binDir = ResolveBundledBinDirectory();
+        Assert.True(!string.IsNullOrEmpty(binDir) && File.Exists(Path.Combine(binDir, "fletch", AppConstants.FletchBinaryName)),
+            "Built fletch.exe not found.");
+
+        var dir = Path.Combine(_tempDir, "wave2-backup-recovery-e2e");
+        var (backupMixedPort, backupApiPort) = AllocateTwoFreePorts();
+        var (liveMixedPort, liveApiPort) = AllocateTwoFreePorts();
+        var dummyPort = AllocateTwoFreePorts().PortA;
+        var backupPath = Path.Combine(_tempDir, "wave2-backup-target.json");
+
+        var userProxySnap = new ProxyRegistrySnapshot
+        {
+            Enable = new() { Exists = true, Value = "1" },
+            Server = new() { Exists = true, Value = "user-corp.proxy:8080" },
+            Override = new() { Exists = true, Value = "*.corp.local;<local>" }
+        };
+        var backend = new MockSystemProxyBackend(userProxySnap);
+        string expectedBackupHash;
+
+        // 1. Export backup containing sub-backup on (backupMixedPort, backupApiPort), then run live core on (liveMixedPort, liveApiPort)
+        using (var ctrl = new DartController(dir, bundledBinDirectory: binDir, proxyBackend: backend))
+        {
+            ctrl.Store.UpdateSettings(s =>
+            {
+                s.MixedPort = backupMixedPort;
+                s.ClashApiPort = backupApiPort;
+                s.EnableTun = false;
+                s.AutoSetSystemProxy = false;
+                s.BlockQuic = false;
+                s.Language = "en";
+            });
+            var backupSub = ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-backup-target",
+                Name = "Backup Target",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Backup-Node-1", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }]
+            }, makeActiveIfNone: true);
+            expectedBackupHash = backupSub.ConfigHash;
+            ctrl.Backups.ExportBackup(backupPath);
+
+            // Mutate live state to a different profile & different ports and start real fletch.exe
+            ctrl.Store.UpdateSettings(s =>
+            {
+                s.MixedPort = liveMixedPort;
+                s.ClashApiPort = liveApiPort;
+            });
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-live-current",
+                Name = "Live Current",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Live-Node-1", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }]
+            }, makeActiveIfNone: false);
+            ctrl.Store.ActiveSubId = "sub-live-current";
+
+            await ctrl.StartCoreAsync(cts.Token);
+            Assert.True(ctrl.Core.IsRunning);
+
+            var summary = ctrl.Backups.SelectBackupFile(backupPath);
+
+            // Occupy backupMixedPort so post-restore core start fails deterministically AFTER CommitPreparedRestore succeeds
+            using var portBlocker = new TcpListener(IPAddress.Loopback, backupMixedPort);
+            portBlocker.Start();
+            try
+            {
+                var startErr = await ctrl.RestoreSelectedBackupAsync(summary.Token, cts.Token);
+                Assert.False(string.IsNullOrWhiteSpace(startErr));
+                Assert.False(ctrl.Core.IsRunning);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+                Assert.Equal("sub-backup-target", ctrl.Store.ActiveSubId);
+
+                // pending-transactions.json MUST still contain RestoreBackup in RecoveryRequired with FailureReason!
+                var pendingAfterFail = ctrl.Transactions.ListPending();
+                var rec = Assert.Single(pendingAfterFail);
+                Assert.Equal("RestoreBackup", rec.OperationType);
+                Assert.Equal("RecoveryRequired", rec.Phase);
+                Assert.Equal("sub-backup-target", rec.TargetValue);
+                Assert.Equal(expectedBackupHash, rec.TargetRevision);
+                Assert.True(rec.RequiresActiveProfile);
+                Assert.False(string.IsNullOrWhiteSpace(rec.FailureReason));
+                Assert.Equal(0, rec.RetryCount);
+            }
+            finally
+            {
+                await ctrl.ShutdownAsync();
+                portBlocker.Stop();
+            }
+        }
+
+        // 2. Restart #1: ReconcileStartupConsistencyAsync MUST preserve RecoveryRequired and NOT consume retry count
+        string? savedReason;
+        using (var ctrlRestart1 = new DartController(dir, bundledBinDirectory: binDir, proxyBackend: backend))
+        {
+            await ctrlRestart1.ReconcileStartupConsistencyAsync();
+            Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrlRestart1.ConsistencyState);
+            var rec1 = Assert.Single(ctrlRestart1.Transactions.ListPending());
+            Assert.Equal("RestoreBackup", rec1.OperationType);
+            Assert.Equal("RecoveryRequired", rec1.Phase);
+            Assert.Equal(0, rec1.RetryCount);
+            Assert.False(string.IsNullOrWhiteSpace(rec1.FailureReason));
+            savedReason = rec1.FailureReason;
+            Assert.Contains(savedReason!, ctrlRestart1.LastConsistencyMessage ?? "", StringComparison.Ordinal);
+            Assert.Equal("user-corp.proxy:8080", backend.State.Server.Value);
+            Assert.Equal("1", backend.State.Enable.Value);
+        }
+
+        // 3. Consecutive Restart #1b with user-modified system proxy: still RecoveryRequired, RetryCount untouched, proxy untouched
+        backend.ApplyProxy("user-modified.proxy:9999", "*.custom;<local>");
+        using (var ctrlRestart1b = new DartController(dir, bundledBinDirectory: binDir, proxyBackend: backend))
+        {
+            await ctrlRestart1b.ReconcileStartupConsistencyAsync();
+            Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrlRestart1b.ConsistencyState);
+            var rec1b = Assert.Single(ctrlRestart1b.Transactions.ListPending());
+            Assert.Equal("RecoveryRequired", rec1b.Phase);
+            Assert.Equal(0, rec1b.RetryCount);
+            Assert.Equal(savedReason, rec1b.FailureReason);
+            Assert.Equal("sub-backup-target", ctrlRestart1b.Store.ActiveSubId);
+            Assert.Equal("user-modified.proxy:9999", backend.State.Server.Value);
+            Assert.Equal("1", backend.State.Enable.Value);
+
+            // 4. Verified recovery via RetryApplyPendingConfigAsync (port blocker is now released) completes journal!
+            try
+            {
+                await ctrlRestart1b.RetryApplyPendingConfigAsync(cts.Token);
+                Assert.True(ctrlRestart1b.Core.IsRunning);
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrlRestart1b.ConsistencyState);
+                Assert.Null(ctrlRestart1b.LastConsistencyMessage);
+                Assert.Empty(ctrlRestart1b.Transactions.ListPending());
+                Assert.Equal(ctrlRestart1b.DesiredConfigVersion, ctrlRestart1b.AppliedConfigVersion);
+                Assert.False(ctrlRestart1b.HasUnappliedChanges);
+            }
+            finally
+            {
+                await ctrlRestart1b.ShutdownAsync();
+            }
+        }
+
+        // 5. Restart #2: journal is empty, ConsistencyState is Synced, user proxy still untouched
+        using (var ctrlRestart2 = new DartController(dir, bundledBinDirectory: binDir, proxyBackend: backend))
+        {
+            await ctrlRestart2.ReconcileStartupConsistencyAsync();
+            Assert.Empty(ctrlRestart2.Transactions.ListPending());
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrlRestart2.ConsistencyState);
+            Assert.Null(ctrlRestart2.LastConsistencyMessage);
+            Assert.Equal("user-modified.proxy:9999", backend.State.Server.Value);
+            Assert.Equal("1", backend.State.Enable.Value);
+        }
+    }
+
+    [Fact]
+    public async Task ReconcileStartupConsistencyAsync_RejectsHashAndProfileMismatches_AndCompletesInterruptedRollbacks()
+    {
+        var dir = Path.Combine(_tempDir, "wave2-startup-eval");
+        var backend = new MockSystemProxyBackend(new ProxyRegistrySnapshot
+        {
+            Enable = new() { Exists = true, Value = "0" },
+            Server = new() { Exists = true, Value = "manual-proxy:3128" },
+            Override = new() { Exists = true, Value = "<local>" }
+        });
+
+        using var ctrl = new DartController(dir, bundledBinDirectory: Path.Combine(_tempDir, "no-bin-dir"), proxyBackend: backend);
+        ctrl.Store.UpdateSettings(s => s.Language = "en");
+        var subA = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "eval-sub-a",
+            Name = "Sub A",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Node-A", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+        }, makeActiveIfNone: true);
+        var subB = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "eval-sub-b",
+            Name = "Sub B",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Node-B", Type = "socks5", Server = "127.0.0.1", Port = 1082 }]
+        }, makeActiveIfNone: false);
+
+        // 1. Readable active profile with WRONG hash in RestoreBackup CommittedIndex MUST NOT complete journal
+        var wrongHashTx = ctrl.Transactions.Begin(
+            "RestoreBackup", subA.Id, subB.Id, subA.Id, "CommittedIndex",
+            previousRevision: subB.ConfigHash, targetRevision: "expected-different-hash", requiresActiveProfile: true);
+        await ctrl.ReconcileStartupConsistencyAsync();
+        Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+        var persistedWrongHash = Assert.Single(ctrl.Transactions.ListPending());
+        Assert.Equal(wrongHashTx.TransactionId, persistedWrongHash.TransactionId);
+        Assert.Equal("RecoveryRequired", persistedWrongHash.Phase);
+        Assert.Equal(0, persistedWrongHash.RetryCount);
+        ctrl.Transactions.Complete(wrongHashTx.TransactionId);
+
+        // 2. Missing active profile when TargetValue / RequiresActiveProfile set MUST NOT complete journal
+        ctrl.Store.ActiveSubId = null;
+        var missingActiveTx = ctrl.Transactions.Begin(
+            "ActivateProfile", subB.Id, subA.Id, subB.Id, "CommittedIndex",
+            previousRevision: subA.ConfigHash, targetRevision: subB.ConfigHash, requiresActiveProfile: true);
+        await ctrl.ReconcileStartupConsistencyAsync();
+        Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+        var persistedMissing = Assert.Single(ctrl.Transactions.ListPending());
+        Assert.Equal(missingActiveTx.TransactionId, persistedMissing.TransactionId);
+        Assert.Equal("RecoveryRequired", persistedMissing.Phase);
+        ctrl.Transactions.Complete(missingActiveTx.TransactionId);
+
+        // 3. Interrupted ActivateProfile RollingBack (still on subB, subA readable & matches PreviousRevision) -> rolls back to subA & completes
+        ctrl.Store.ActiveSubId = subB.Id;
+        var rbActTx = ctrl.Transactions.Begin(
+            "ActivateProfile", subB.Id, subA.Id, subB.Id, "RollingBack",
+            previousRevision: subA.ConfigHash, targetRevision: subB.ConfigHash, requiresActiveProfile: true);
+        await ctrl.ReconcileStartupConsistencyAsync();
+        Assert.Equal(subA.Id, ctrl.Store.ActiveSubId);
+        Assert.Empty(ctrl.Transactions.ListPending());
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+
+        // 4. Interrupted SwitchTunMode RollingBack (EnableTun still true, PreviousValue false) -> rolls back EnableTun to false & completes
+        ctrl.Store.UpdateSettings(s => s.EnableTun = true);
+        var rbTunTx = ctrl.Transactions.Begin("SwitchTunMode", null, "false", "true", "RollingBack");
+        await ctrl.ReconcileStartupConsistencyAsync();
+        Assert.False(ctrl.Store.GetSettings().EnableTun);
+        Assert.Empty(ctrl.Transactions.ListPending());
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+
+        // 5. Interrupted SaveRawSubscription RollingBack (active hash is new, History has prev hash) -> restores prev content & completes
+        var prevSnapshot = ctrl.Store.GetSubscription(subA.Id, includeRaw: true)!;
+        ctrl.History.Save(prevSnapshot);
+        var mutatedSub = prevSnapshot.Clone(true);
+        mutatedSub.Nodes = [new ProxyNode { Name = "Mutated-Node", Type = "socks5", Server = "127.0.0.1", Port = 1099 }];
+        Assert.True(ctrl.Store.TryRestoreSubscriptionContent(subA.Id, mutatedSub, out _, out var savedMutated, replaceUserInfo: false));
+        Assert.NotEqual(prevSnapshot.ConfigHash, savedMutated!.ConfigHash);
+
+        var rbRawTx = ctrl.Transactions.Begin(
+            "SaveRawSubscription", subA.Id, prevSnapshot.ConfigHash, savedMutated.ConfigHash, "RollingBack",
+            previousRevision: prevSnapshot.ConfigHash, targetRevision: savedMutated.ConfigHash, requiresActiveProfile: true);
+        await ctrl.ReconcileStartupConsistencyAsync();
+        Assert.Equal(prevSnapshot.ConfigHash, ctrl.Store.GetSubscriptionMetadata(subA.Id)?.ConfigHash);
+        Assert.Empty(ctrl.Transactions.ListPending());
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+        Assert.Equal("manual-proxy:3128", backend.State.Server.Value);
+    }
+
+    [Fact]
+    public async Task DesiredVsAppliedTracking_SavedNotApplied_Unknown_RetryReconciliation_AndAntiStaleClobbering()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var failReload = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var (firstLine, _) = await ReadHttpRequestAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            if (firstLine.StartsWith("PUT /configs?force=true ", StringComparison.Ordinal))
+                            {
+                                if (Volatile.Read(ref failReload) == 1)
+                                {
+                                    await WriteHttpJsonResponseAsync(
+                                        client, stream, 500, "Internal Server Error", """{"message":"mock-reload-500"}""", serverCts.Token);
+                                    return;
+                                }
+                                await WriteHttpJsonResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                                return;
+                            }
+                            if (firstLine.StartsWith("GET /configs ", StringComparison.Ordinal))
+                            {
+                                // Return mismatched mode so VerifyRuntimeConfigAsync returns false on simulated timeout
+                                await WriteHttpJsonResponseAsync(client, stream, 200, "OK", """{"mode":"direct"}""", serverCts.Token);
+                                return;
+                            }
+                            await WriteHttpJsonResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        var dir = Path.Combine(_tempDir, "wave2-desired-vs-applied");
+        try
+        {
+            using var ctrl = new DartController(dir, bundledBinDirectory: Path.Combine(_tempDir, "no-bin-dir"));
+            ctrl.Store.UpdateSettings(s => s.Language = "en");
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sync-sub",
+                Name = "Sync Sub",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Sync-Node-1", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
+
+            ctrl.AttachMockRunningCoreForTest(port, initTopology: true);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+            Assert.Equal(ctrl.DesiredConfigVersion, ctrl.AppliedConfigVersion);
+            Assert.False(ctrl.HasUnappliedChanges);
+
+            // UI-only settings must NOT bump DesiredConfigVersion or mark unapplied changes
+            var verBeforeUi = ctrl.DesiredConfigVersion;
+            ctrl.Store.UpdateSettings(s => { s.Theme = "dark"; s.Notifications = false; });
+            Assert.Equal(verBeforeUi, ctrl.DesiredConfigVersion);
+            Assert.False(ctrl.HasUnappliedChanges);
+
+            // 1. Running core + SaveCustomNodeAsync succeeds on disk + reload fails -> SavedNotApplied
+            Volatile.Write(ref failReload, 1);
+            var toasts = new List<(string Message, bool IsError)>();
+            ctrl.ToastRequested += (m, err) => { lock (toasts) toasts.Add((m, err)); };
+
+            var savedNode = await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+            {
+                Id = "custom-saved-not-applied",
+                Enabled = true,
+                Node = new ProxyNode { Name = "Custom-Fail-Reload", Type = "socks5", Server = "127.0.0.1", Port = 1088 }
+            }, serverCts.Token);
+
+            // Saved custom node stays persisted on disk and in Store!
+            Assert.NotNull(ctrl.Store.GetCustomNode(savedNode.Id));
+            Assert.NotNull(new AppStore(dir).GetCustomNode(savedNode.Id));
+            Assert.Equal(RuntimeConsistencyState.SavedNotApplied, ctrl.ConsistencyState);
+            Assert.True(ctrl.DesiredConfigVersion > ctrl.AppliedConfigVersion);
+            Assert.True(ctrl.HasUnappliedChanges);
+            Assert.Contains("Saved, not yet applied", ctrl.LastConsistencyMessage ?? "", StringComparison.Ordinal);
+            lock (toasts) Assert.Contains(toasts, static t => t.IsError && t.Message.Contains("Saved, not yet applied", StringComparison.Ordinal));
+
+            var statusFail = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("saved-not-applied", statusFail.ConsistencyState);
+            Assert.Equal(ctrl.DesiredConfigVersion, statusFail.DesiredConfigVersion);
+            Assert.Equal(ctrl.AppliedConfigVersion, statusFail.AppliedConfigVersion);
+            Assert.True(statusFail.HasUnappliedChanges);
+
+            // Also verify Chinese message localization on failed quick rule apply
+            ctrl.Store.UpdateSettings(s => s.Language = "zh");
+            await ctrl.AddQuickLocalRuleAsync("domain_suffix", "zh-fail.example.org", "direct", serverCts.Token);
+            Assert.Equal(RuntimeConsistencyState.SavedNotApplied, ctrl.ConsistencyState);
+            Assert.Contains("已保存，未生效", ctrl.LastConsistencyMessage ?? "", StringComparison.Ordinal);
+            ctrl.Store.UpdateSettings(s => s.Language = "en");
+
+            // 2. RetryApplyPendingConfigAsync when reload succeeds -> reconciles Applied == Desired & Synced
+            Volatile.Write(ref failReload, 0);
+            await ctrl.RetryApplyPendingConfigAsync(serverCts.Token);
+            Assert.Equal(ctrl.DesiredConfigVersion, ctrl.AppliedConfigVersion);
+            Assert.False(ctrl.HasUnappliedChanges);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+            Assert.Null(ctrl.LastConsistencyMessage);
+
+            var statusSynced = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("synced", statusSynced.ConsistencyState);
+            Assert.Equal(statusSynced.DesiredConfigVersion, statusSynced.AppliedConfigVersion);
+            Assert.False(statusSynced.HasUnappliedChanges);
+
+            // 3. Unconfirmed timeout -> ConsistencyState == Unknown ("unknown"), cleared after retry succeeds
+            ctrl.VerifyReloadTimeoutMsForTest = 150;
+            ctrl.HotReloadTestHook = (_, _, _, _) => throw new TimeoutException("simulated hot reload timeout");
+            await ctrl.AddQuickLocalRuleAsync("domain_suffix", "timeout-unknown.example.org", "reject", serverCts.Token);
+
+            Assert.Contains(ctrl.Store.ListLocalRules(), static r => r.Enabled && r.Values.Contains("timeout-unknown.example.org"));
+            Assert.Equal(RuntimeConsistencyState.Unknown, ctrl.ConsistencyState);
+            Assert.True(ctrl.HasUnappliedChanges);
+            Assert.True(ctrl.DesiredConfigVersion > ctrl.AppliedConfigVersion);
+            Assert.Contains("Saved, runtime state unknown", ctrl.LastConsistencyMessage ?? "", StringComparison.Ordinal);
+            var statusUnknown = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("unknown", statusUnknown.ConsistencyState);
+            Assert.True(statusUnknown.HasUnappliedChanges);
+
+            ctrl.HotReloadTestHook = null;
+            await ctrl.RetryApplyPendingConfigAsync(serverCts.Token);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+            Assert.Null(ctrl.LastConsistencyMessage);
+            Assert.Equal(ctrl.DesiredConfigVersion, ctrl.AppliedConfigVersion);
+            Assert.False(ctrl.HasUnappliedChanges);
+
+            // 4. Out-of-order / late stale apply completion & failure CANNOT overwrite newer confirmed state!
+            ctrl.Store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = "stale-order-1",
+                Enabled = true,
+                Node = new ProxyNode { Name = "Order-1", Type = "socks5", Server = "127.0.0.1", Port = 1091 }
+            });
+            var seq1 = ctrl.BeginApplyForTest(out var stamp1, out var ver1);
+            var prof1 = ctrl.GetEffectiveActiveProfile();
+
+            ctrl.Store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = "stale-order-2",
+                Enabled = true,
+                Node = new ProxyNode { Name = "Order-2", Type = "socks5", Server = "127.0.0.1", Port = 1092 }
+            });
+            var seq2 = ctrl.BeginApplyForTest(out var stamp2, out var ver2);
+            var prof2 = ctrl.GetEffectiveActiveProfile();
+            Assert.True(seq2 > seq1 && ver2 > ver1);
+
+            // Newer request seq2 confirms first
+            Assert.True(ctrl.TryCommitAppliedStateForTest(prof2, ctrl.Store.GetSettings(), null, seq2, stamp2, ver2));
+            Assert.Equal(ver2, ctrl.AppliedConfigVersion);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+            Assert.False(ctrl.HasUnappliedChanges);
+
+            // Late older seq1 success is ignored
+            Assert.False(ctrl.TryCommitAppliedStateForTest(prof1, ctrl.Store.GetSettings(), null, seq1, stamp1, ver1));
+            Assert.Equal(ver2, ctrl.AppliedConfigVersion);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+            Assert.False(ctrl.HasUnappliedChanges);
+
+            // Late older seq1 failure is ignored
+            Assert.False(ctrl.TryRecordApplyFailureForTest(seq1, isUnknown: true, "late stale timeout"));
+            Assert.Equal(ver2, ctrl.AppliedConfigVersion);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+            Assert.Null(ctrl.LastConsistencyMessage);
+
+            // Concurrent edit during in-flight apply: committing older snapshot leaves SavedNotApplied
+            var seq3 = ctrl.BeginApplyForTest(out var stamp3, out var ver3);
+            var prof3 = ctrl.GetEffectiveActiveProfile();
+            ctrl.Store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = "concurrent-edit-during-apply",
+                Enabled = true,
+                Node = new ProxyNode { Name = "Concurrent-After", Type = "socks5", Server = "127.0.0.1", Port = 1093 }
+            });
+            Assert.True(ctrl.TryCommitAppliedStateForTest(prof3, ctrl.Store.GetSettings(), null, seq3, stamp3, ver3));
+            Assert.Equal(ver3, ctrl.AppliedConfigVersion);
+            Assert.True(ctrl.DesiredConfigVersion > ver3);
+            Assert.Equal(RuntimeConsistencyState.SavedNotApplied, ctrl.ConsistencyState);
+            Assert.True(ctrl.HasUnappliedChanges);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task StoppedCore_SaveCustomNode_SetsSavedPendingStart_AndStartCoreReconcilesVersionsToSynced()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var ctrl = CreateIsolatedController("wave2-stopped-pending-start", out var dummyPort);
+        var bin = ctrl.Core.ResolveBinaryPath();
+        Assert.True(!string.IsNullOrEmpty(bin) && File.Exists(bin), "Built fletch.exe not found.");
+
+        try
+        {
+            var saved = await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+            {
+                Id = "stopped-custom-1",
+                Enabled = true,
+                Node = new ProxyNode { Name = "Stopped-Custom-Node", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }
+            }, cts.Token);
+
+            Assert.NotNull(ctrl.Store.GetCustomNode(saved.Id));
+            Assert.False(ctrl.Core.IsRunning);
+            Assert.Equal(RuntimeConsistencyState.SavedPendingStart, ctrl.ConsistencyState);
+            Assert.Equal(0, ctrl.AppliedConfigVersion);
+            Assert.True(ctrl.DesiredConfigVersion > 0);
+            Assert.True(ctrl.HasUnappliedChanges);
+
+            var stoppedStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
+            Assert.Equal("saved-pending-start", stoppedStatus.ConsistencyState);
+            Assert.Equal(0, stoppedStatus.AppliedConfigVersion);
+            Assert.Equal(ctrl.DesiredConfigVersion, stoppedStatus.DesiredConfigVersion);
+            Assert.True(stoppedStatus.HasUnappliedChanges);
+
+            await ctrl.StartCoreAsync(cts.Token);
+            Assert.True(ctrl.Core.IsRunning);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+            Assert.Null(ctrl.LastConsistencyMessage);
+            Assert.Equal(ctrl.DesiredConfigVersion, ctrl.AppliedConfigVersion);
+            Assert.False(ctrl.HasUnappliedChanges);
+
+            var runningStatus = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
+            Assert.Equal("synced", runningStatus.ConsistencyState);
+            Assert.Equal(runningStatus.DesiredConfigVersion, runningStatus.AppliedConfigVersion);
+            Assert.False(runningStatus.HasUnappliedChanges);
+        }
+        finally
+        {
+            await ctrl.ShutdownAsync();
+        }
+    }
 }

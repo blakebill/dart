@@ -5,9 +5,16 @@ using System.Net;
 using System.Net.Sockets;
 using Dart.Core.Converter;
 using Dart.Core.Models;
+using Dart.Core.Runtime;
 using SC = System.StringComparer;
 
 namespace Dart.Core.Parsers;
+
+public sealed record QuickRuleMigrationPlan(
+    string MatchType, string NormalizedValue, string Target, bool Changed,
+    IReadOnlyList<string> RemovedRuleIds, IReadOnlyList<LocalRuleRecord> UpdatedSourceRules,
+    LocalRuleRecord TargetRule, bool TargetIsNew);
+public sealed record QuickRuleCommitResult(QuickRuleMigrationPlan Plan, long LocalRulesRevision);
 
 public static class LocalRulesEngine {
     public const int MaxRuleLines = 10_000, MaxRuleTextBytes = 1024 * 1024;
@@ -29,10 +36,93 @@ public static class LocalRulesEngine {
         ParamAllowedTypes = "GEOIP IP-CIDR IP-CIDR6 IP-SUFFIX IP-ASN RULE-SET".Split(' ').ToFrozenSet(CiCmp);
 
     private static void Arg(bool bad, string msg) { if (bad) throw new ArgumentException(msg); }
+    private static string NormalizeMatchType(string? matchType) => (matchType ?? "").Trim().ToLowerInvariant();
     public static string NormalizeTarget(string? target) => (target ?? "proxy").Trim().ToLowerInvariant() switch {
         "direct" => "direct", "reject" or "reject-drop" or "block" => "reject", _ => "proxy" };
     public static string ToCoreRuleTarget(string? target) => NormalizeTarget(target) switch {
         "direct" => "DIRECT", "reject" => "REJECT", _ => AppConstants.ProxyGroup };
+
+    public static string NormalizeQuickRuleValue(string matchType, string rawValue) {
+        var nm = NormalizeMatchType(matchType);
+        return nm switch {
+            "domain_suffix" => ConnectionAnalytics.IsDomainHost(rawValue, out var d)
+                ? d.ToLowerInvariant() : throw new ArgumentException("Invalid domain name for quick rule."),
+            "ip_cidr" => (rawValue ?? "").Trim() is var tip && tip.Contains('/') ? tip
+                : ConnectionAnalytics.TryNormalizeIp(tip, out var ip) && ip != null
+                    ? $"{ip}/{(ip.AddressFamily == AddressFamily.InterNetworkV6 ? 128 : 32)}"
+                    : throw new ArgumentException("Invalid IP address for quick rule."),
+            "process_name" => Path.GetFileName((rawValue ?? "").Trim()) is { Length: > 0 } proc
+                ? proc : throw new ArgumentException("Invalid process name for quick rule."),
+            _ => throw new ArgumentException($"Unsupported quick rule matchType: {matchType}")
+        };
+    }
+    public static string BuildQuickRuleGroupName(string nm, string nt, bool isEn) {
+        var (m, t) = (NormalizeMatchType(nm), NormalizeTarget(nt));
+        var tLbl = t switch { "direct" => isEn ? "Direct" : "直连", "reject" => isEn ? "Reject" : "拒绝", _ => isEn ? "Proxy" : "代理" };
+        var mLbl = m switch { "domain_suffix" => isEn ? "Domain" : "域名", "ip_cidr" => "IP", _ => isEn ? "Process" : "进程" };
+        return isEn ? $"Quick Rules · {mLbl} {tLbl}" : $"快捷规则 · {mLbl}{(m == "ip_cidr" ? " " : "")}{tLbl}";
+    }
+    public static string FormatQuickRuleSummary(string nm, string nv, string nt, bool isEn) {
+        var (m, t) = (NormalizeMatchType(nm), NormalizeTarget(nt));
+        Arg(!StructuredMatchTypes.TryGetValue(m, out var ct), $"Unsupported quick rule matchType: {nm}");
+        var tLbl = t switch { "direct" => isEn ? "Direct" : "直连", "reject" => isEn ? "Reject" : "拒绝", _ => isEn ? "Proxy" : "代理" };
+        return $"{ct}, {nv} → {tLbl}";
+    }
+    public static QuickRuleMigrationPlan PlanQuickRuleMigration(
+        IReadOnlyList<LocalRuleRecord> existing, string matchType, string rawValue, string target, bool isEn = false) {
+        var nm = NormalizeMatchType(matchType);
+        var nt = NormalizeTarget(target);
+        var nv = NormalizeQuickRuleValue(nm, rawValue);
+        if (nm == "ip_cidr" && !TryParseCidr(nv, out _))
+            throw new ArgumentException($"Invalid IP-CIDR (expected address/prefix): {nv}");
+        var list = existing ?? [];
+        var (baseId, quickPrefix) = ($"quick-{nm}-{nt}", $"quick-{nm}-{nt}-");
+        HashSet<string> usedIds = new(list.Count, CiCmp);
+        List<string> removedIds = [];
+        List<LocalRuleRecord> updatedSources = [];
+        LocalRuleRecord? alreadyGroup = null, exactQuick = null, prefixedQuick = null, firstEnabled = null;
+        foreach (var r in list) {
+            if (r == null) continue;
+            var rid = r.Id ?? "";
+            if (rid.Length > 0) usedIds.Add(rid);
+            if (!r.Enabled || !string.Equals(r.Mode, "structured", Ci) || !string.Equals(NormalizeMatchType(r.MatchType), nm, Ord))
+                continue;
+            var vals = r.Values ?? [];
+            if (!string.Equals(NormalizeTarget(r.Target), nt, Ord)) {
+                if (!vals.Any(v => string.Equals(v, nv, Ci))) continue;
+                var clone = r.Clone();
+                clone.Values.RemoveAll(v => string.Equals(v, nv, Ci));
+                if (clone.Values.All(string.IsNullOrWhiteSpace)) removedIds.Add(rid);
+                else { clone.Enabled = true; updatedSources.Add(ValidateAndNormalize(clone)); }
+                continue;
+            }
+            if (alreadyGroup == null && vals.Any(v => string.Equals(v, nv, Ci))) alreadyGroup = r;
+            if (exactQuick == null && string.Equals(rid, baseId, Ord)) exactQuick = r;
+            else if (prefixedQuick == null && rid.StartsWith(quickPrefix, Ord)) prefixedQuick = r;
+            firstEnabled ??= r;
+        }
+        if (alreadyGroup != null)
+            return new(nm, nv, nt, removedIds.Count > 0 || updatedSources.Count > 0,
+                removedIds, updatedSources, alreadyGroup.Clone(), false);
+        if ((exactQuick ?? prefixedQuick ?? firstEnabled) is { } tgt) {
+            var clone = tgt.Clone();
+            clone.Values.RemoveAll(v => string.Equals(v, nv, Ci));
+            clone.Values.Insert(0, nv);
+            return new(nm, nv, nt, true, removedIds, updatedSources, ValidateAndNormalize(clone), false);
+        }
+        var newId = baseId;
+        if (usedIds.Contains(newId)) {
+            newId = "";
+            for (var n = 2; n <= list.Count + 2; n++)
+                if ($"{baseId}-{n}" is var cand && !usedIds.Contains(cand)) { newId = cand; break; }
+            if (newId.Length == 0) newId = $"{baseId}-{Guid.NewGuid().ToString("N")[..8]}";
+        }
+        var created = ValidateAndNormalize(new() {
+            Id = newId, Name = BuildQuickRuleGroupName(nm, nt, isEn), Mode = "structured",
+            MatchType = nm, Target = nt, Values = [nv], Rules = [], Enabled = true
+        });
+        return new(nm, nv, nt, true, removedIds, updatedSources, created, true);
+    }
 
     public static LocalRuleRecord ValidateAndNormalize(LocalRuleRecord input) {
         var id = string.IsNullOrWhiteSpace(input.Id) ? Guid.NewGuid().ToString() : input.Id.Trim();

@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
@@ -2237,6 +2238,363 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Throws<InvalidDataException>(() => exactBackups.ExportBackup(exactPath));
         Assert.Equal(BackupService.MaxBackupBytes, new FileInfo(exactPath).Length);
         Assert.Equal(exactHashBefore, FileUtils.Sha256File(exactPath));
+    }
+
+    [Fact]
+    public void LocalRulesEngine_PlanQuickRuleMigration_PureKernelFreeScenarios()
+    {
+        // 1. Value normalization & validation across all 3 quick-rule match types
+        Assert.Equal("sub.example.com", LocalRulesEngine.NormalizeQuickRuleValue("domain_suffix", "  Sub.Example.COM. "));
+        Assert.Equal("example.org", LocalRulesEngine.NormalizeQuickRuleValue("DOMAIN_SUFFIX", "[example.org]"));
+        Assert.Throws<ArgumentException>(() => LocalRulesEngine.NormalizeQuickRuleValue("domain_suffix", "1.2.3.4"));
+        Assert.Throws<ArgumentException>(() => LocalRulesEngine.NormalizeQuickRuleValue("domain_suffix", "::1"));
+        Assert.Throws<ArgumentException>(() => LocalRulesEngine.NormalizeQuickRuleValue("domain_suffix", "   "));
+
+        Assert.Equal("1.1.1.1/32", LocalRulesEngine.NormalizeQuickRuleValue("ip_cidr", " 1.1.1.1 "));
+        Assert.Equal("2001:db8::1/128", LocalRulesEngine.NormalizeQuickRuleValue("ip_cidr", "[2001:db8::1]"));
+        Assert.Equal("fe80::1/128", LocalRulesEngine.NormalizeQuickRuleValue("ip_cidr", "fe80::1%eth0"));
+        Assert.Equal("10.0.0.0/8", LocalRulesEngine.NormalizeQuickRuleValue("ip_cidr", " 10.0.0.0/8 "));
+        Assert.Throws<ArgumentException>(() => LocalRulesEngine.NormalizeQuickRuleValue("ip_cidr", "not-an-ip"));
+        Assert.Throws<ArgumentException>(() => LocalRulesEngine.PlanQuickRuleMigration([], "ip_cidr", "10.0.0.1/99", "direct"));
+
+        Assert.Equal("chrome.exe", LocalRulesEngine.NormalizeQuickRuleValue("process_name", @"C:\Program Files\Demo\chrome.exe"));
+        Assert.Equal("curl.exe", LocalRulesEngine.NormalizeQuickRuleValue("process_name", "  curl.exe  "));
+        Assert.Throws<ArgumentException>(() => LocalRulesEngine.NormalizeQuickRuleValue("process_name", "   "));
+        Assert.Throws<ArgumentException>(() => LocalRulesEngine.NormalizeQuickRuleValue("process_name", @"C:\Dir\"));
+        Assert.Throws<ArgumentException>(() => LocalRulesEngine.NormalizeQuickRuleValue("ip_asn", "13335"));
+
+        // 2. Group names & summary formatting (EN & ZH, including space after IP in ZH)
+        Assert.Equal("Quick Rules · Domain Direct", LocalRulesEngine.BuildQuickRuleGroupName("domain_suffix", "direct", isEn: true));
+        Assert.Equal("快捷规则 · 域名直连", LocalRulesEngine.BuildQuickRuleGroupName("domain_suffix", "direct", isEn: false));
+        Assert.Equal("快捷规则 · IP 直连", LocalRulesEngine.BuildQuickRuleGroupName("ip_cidr", "direct", isEn: false));
+        Assert.Equal("Quick Rules · Process Reject", LocalRulesEngine.BuildQuickRuleGroupName("process_name", "reject", isEn: true));
+        Assert.Equal("DOMAIN-SUFFIX, example.com → Direct", LocalRulesEngine.FormatQuickRuleSummary("domain_suffix", "example.com", "direct", isEn: true));
+        Assert.Equal("IP-CIDR, 1.1.1.1/32 → 直连", LocalRulesEngine.FormatQuickRuleSummary("ip_cidr", "1.1.1.1/32", "direct", isEn: false));
+
+        // 3. Pure priority selection & disabled group isolation (input list must never be mutated)
+        var disabledQuick = new LocalRuleRecord
+        {
+            Id = "quick-domain_suffix-direct", Name = "Disabled Quick", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["old.example.org"], Enabled = false
+        };
+        var disabledQuick2 = new LocalRuleRecord
+        {
+            Id = "quick-domain_suffix-direct-2", Name = "Disabled Quick 2", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["old2.example.org"], Enabled = false
+        };
+        var planFresh = LocalRulesEngine.PlanQuickRuleMigration([disabledQuick, disabledQuick2], "domain_suffix", "new.example.org", "direct", isEn: true);
+        Assert.True(planFresh.Changed);
+        Assert.True(planFresh.TargetIsNew);
+        Assert.Equal("quick-domain_suffix-direct-3", planFresh.TargetRule.Id);
+        Assert.Equal("Quick Rules · Domain Direct", planFresh.TargetRule.Name);
+        Assert.True(planFresh.TargetRule.Enabled);
+        Assert.Equal(["new.example.org"], planFresh.TargetRule.Values);
+        Assert.Empty(planFresh.RemovedRuleIds);
+        Assert.Empty(planFresh.UpdatedSourceRules);
+        Assert.False(disabledQuick.Enabled);
+        Assert.Equal(["old.example.org"], disabledQuick.Values);
+
+        // Priority: exact quick > prefixed quick > custom enabled
+        var customEnabled = new LocalRuleRecord
+        {
+            Id = "custom-direct", Name = "Custom Direct", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["c.example.org"], Enabled = true
+        };
+        var prefixedEnabled = new LocalRuleRecord
+        {
+            Id = "quick-domain_suffix-direct-2", Name = "Prefixed Quick", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["p.example.org"], Enabled = true
+        };
+        var exactEnabled = new LocalRuleRecord
+        {
+            Id = "quick-domain_suffix-direct", Name = "Exact Quick", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["e.example.org"], Enabled = true
+        };
+
+        var planPrefixed = LocalRulesEngine.PlanQuickRuleMigration([disabledQuick, customEnabled, prefixedEnabled], "domain_suffix", "x.example.org", "direct");
+        Assert.False(planPrefixed.TargetIsNew);
+        Assert.Equal("quick-domain_suffix-direct-2", planPrefixed.TargetRule.Id);
+        Assert.Equal(["x.example.org", "p.example.org"], planPrefixed.TargetRule.Values);
+        Assert.Equal(["p.example.org"], prefixedEnabled.Values); // input not mutated
+
+        var planExact = LocalRulesEngine.PlanQuickRuleMigration([customEnabled, prefixedEnabled, exactEnabled], "domain_suffix", "x.example.org", "direct");
+        Assert.Equal("quick-domain_suffix-direct", planExact.TargetRule.Id);
+        Assert.Equal(["x.example.org", "e.example.org"], planExact.TargetRule.Values);
+
+        var planCustom = LocalRulesEngine.PlanQuickRuleMigration([disabledQuick, customEnabled], "domain_suffix", "x.example.org", "direct");
+        Assert.Equal("custom-direct", planCustom.TargetRule.Id);
+        Assert.Equal(["x.example.org", "c.example.org"], planCustom.TargetRule.Values);
+
+        // Already present in enabled target with no conflicts => idempotent no-op
+        var planNoop = LocalRulesEngine.PlanQuickRuleMigration([customEnabled], "domain_suffix", "C.EXAMPLE.ORG", "direct");
+        Assert.False(planNoop.Changed);
+        Assert.False(planNoop.TargetIsNew);
+        Assert.Equal("custom-direct", planNoop.TargetRule.Id);
+        Assert.Empty(planNoop.RemovedRuleIds);
+        Assert.Empty(planNoop.UpdatedSourceRules);
+
+        // Already present in enabled target WITH conflicting enabled source => removes conflict without duplicating target
+        var conflictEnabled = new LocalRuleRecord
+        {
+            Id = "conflict-reject", Name = "Conflict Reject", Mode = "structured",
+            MatchType = "domain_suffix", Target = "reject", Values = ["c.example.org", "stay.example.org"], Enabled = true
+        };
+        var planResolveConflict = LocalRulesEngine.PlanQuickRuleMigration([customEnabled, conflictEnabled], "domain_suffix", "c.example.org", "direct");
+        Assert.True(planResolveConflict.Changed);
+        Assert.False(planResolveConflict.TargetIsNew);
+        Assert.Equal(["c.example.org"], planResolveConflict.TargetRule.Values);
+        var updatedConflict = Assert.Single(planResolveConflict.UpdatedSourceRules);
+        Assert.Equal("conflict-reject", updatedConflict.Id);
+        Assert.Equal(["stay.example.org"], updatedConflict.Values);
+        Assert.Equal(["c.example.org", "stay.example.org"], conflictEnabled.Values); // pure: input untouched
+    }
+
+    [Fact]
+    public void AppStore_ApplyQuickLocalRule_PreservesDisabledGroupsAndIsIdempotent()
+    {
+        // Case 1: Disabled group with canonical quick ID ("quick-domain_suffix-direct") must NEVER be re-enabled or modified
+        var dirA = Path.Combine(_tempDir, "quick-disabled-canonical");
+        var storeA = new AppStore(dirA);
+        storeA.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "quick-domain_suffix-direct", Name = "Old Quick Direct", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["old.example.org"], Enabled = false
+        });
+
+        var resA = storeA.ApplyQuickLocalRule("domain_suffix", "new.example.org", "direct", isEn: true);
+        Assert.True(resA.Plan.Changed);
+        Assert.True(resA.Plan.TargetIsNew);
+        Assert.Equal("quick-domain_suffix-direct-2", resA.Plan.TargetRule.Id);
+
+        void AssertStateA(AppStore s)
+        {
+            var rules = s.ListLocalRules();
+            Assert.Equal(2, rules.Count);
+            var oldGrp = Assert.Single(rules, r => r.Id == "quick-domain_suffix-direct");
+            Assert.False(oldGrp.Enabled);
+            Assert.Equal("Old Quick Direct", oldGrp.Name);
+            Assert.Equal(["old.example.org"], oldGrp.Values);
+
+            var newGrp = Assert.Single(rules, r => r.Id == "quick-domain_suffix-direct-2");
+            Assert.True(newGrp.Enabled);
+            Assert.Equal("direct", newGrp.Target);
+            Assert.Equal(["new.example.org"], newGrp.Values);
+
+            var lines = LocalRulesEngine.BuildRuleLines(rules);
+            Assert.Contains("DOMAIN-SUFFIX,new.example.org,DIRECT", lines);
+            Assert.DoesNotContain(lines, l => l.Contains("old.example.org", StringComparison.OrdinalIgnoreCase));
+        }
+        AssertStateA(storeA);
+        AssertStateA(new AppStore(dirA));
+
+        // Case 2: Disabled group with custom ID containing old.example.org must stay untouched
+        var dirB = Path.Combine(_tempDir, "quick-disabled-custom");
+        var storeB = new AppStore(dirB);
+        storeB.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "custom-disabled-direct", Name = "Paused Direct", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["old.example.org"], Enabled = false
+        });
+
+        var resB = storeB.ApplyQuickLocalRule("domain_suffix", "new.example.org", "direct");
+        Assert.True(resB.Plan.Changed);
+        Assert.True(resB.Plan.TargetIsNew);
+        Assert.Equal("quick-domain_suffix-direct", resB.Plan.TargetRule.Id);
+
+        void AssertStateB(AppStore s)
+        {
+            var rules = s.ListLocalRules();
+            Assert.Equal(2, rules.Count);
+            var disabled = Assert.Single(rules, r => r.Id == "custom-disabled-direct");
+            Assert.False(disabled.Enabled);
+            Assert.Equal("Paused Direct", disabled.Name);
+            Assert.Equal(["old.example.org"], disabled.Values);
+
+            var enabled = Assert.Single(rules, r => r.Id == "quick-domain_suffix-direct");
+            Assert.True(enabled.Enabled);
+            Assert.Equal(["new.example.org"], enabled.Values);
+
+            var lines = LocalRulesEngine.BuildRuleLines(rules);
+            Assert.Contains("DOMAIN-SUFFIX,new.example.org,DIRECT", lines);
+            Assert.DoesNotContain(lines, l => l.Contains("old.example.org", StringComparison.OrdinalIgnoreCase));
+        }
+        AssertStateB(storeB);
+        AssertStateB(new AppStore(dirB));
+
+        // Case 3: Both enabled & disabled matching groups exist => update only enabled; duplicate is idempotent no-op
+        var dirC = Path.Combine(_tempDir, "quick-both-and-idempotent");
+        var storeC = new AppStore(dirC);
+        storeC.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "quick-domain_suffix-direct", Name = "Paused Quick Direct", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["old.example.org"], Enabled = false
+        });
+        storeC.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "enabled-custom-direct", Name = "Active Direct", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["keep.example.org"], Enabled = true
+        });
+
+        var revBeforeAdd = storeC.LocalRulesRevision;
+        var addRes = storeC.ApplyQuickLocalRule("domain_suffix", "new.example.org", "direct");
+        Assert.True(addRes.Plan.Changed);
+        Assert.False(addRes.Plan.TargetIsNew);
+        Assert.Equal("enabled-custom-direct", addRes.Plan.TargetRule.Id);
+        Assert.Equal(revBeforeAdd + 1, addRes.LocalRulesRevision);
+        Assert.Equal(revBeforeAdd + 1, storeC.LocalRulesRevision);
+
+        // Duplicate addition (case-insensitive) => no-op, no duplicate entry, no revision or mutation bump
+        var revBeforeDup = storeC.LocalRulesRevision;
+        var mutBeforeDup = storeC.StoreMutationVersion;
+        var dupRes = storeC.ApplyQuickLocalRule("domain_suffix", "NEW.EXAMPLE.ORG", "direct");
+        Assert.False(dupRes.Plan.Changed);
+        Assert.Equal(revBeforeDup, dupRes.LocalRulesRevision);
+        Assert.Equal(revBeforeDup, storeC.LocalRulesRevision);
+        Assert.Equal(mutBeforeDup, storeC.StoreMutationVersion);
+
+        // Conflicting disabled group must not be modified when adding same domain to reject
+        var rejRes = storeC.ApplyQuickLocalRule("domain_suffix", "old.example.org", "reject");
+        Assert.True(rejRes.Plan.Changed);
+        Assert.Empty(rejRes.Plan.RemovedRuleIds);
+        Assert.Empty(rejRes.Plan.UpdatedSourceRules);
+
+        void AssertStateC(AppStore s)
+        {
+            var rules = s.ListLocalRules();
+            Assert.Equal(3, rules.Count);
+            var disabled = Assert.Single(rules, r => r.Id == "quick-domain_suffix-direct");
+            Assert.False(disabled.Enabled);
+            Assert.Equal(["old.example.org"], disabled.Values);
+
+            var activeDirect = Assert.Single(rules, r => r.Id == "enabled-custom-direct");
+            Assert.True(activeDirect.Enabled);
+            Assert.Equal(["new.example.org", "keep.example.org"], activeDirect.Values);
+
+            var activeReject = Assert.Single(rules, r => r.Id == "quick-domain_suffix-reject");
+            Assert.True(activeReject.Enabled);
+            Assert.Equal(["old.example.org"], activeReject.Values);
+        }
+        AssertStateC(storeC);
+        AssertStateC(new AppStore(dirC));
+    }
+
+    [Fact]
+    public void AppStore_ApplyQuickLocalRule_AtomicMigrationAndFaultRollback()
+    {
+        var dir = Path.Combine(_tempDir, "quick-atomic-migration");
+        var store = new AppStore(dir);
+        store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "src-single", Name = "Single Direct", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["solo.example.org"], Enabled = true
+        });
+        store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "src-multi", Name = "Multi Direct", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["hop.example.org", "keep.example.org"], Enabled = true
+        });
+        store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "quick-domain_suffix-reject", Name = "Disabled Reject", Mode = "structured",
+            MatchType = "domain_suffix", Target = "reject", Values = ["paused-reject.example.org"], Enabled = false
+        });
+        store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "text-unrelated", Name = "Raw Text", Mode = "text",
+            Rules = ["DOMAIN-SUFFIX,unrelated.example.org,DIRECT"], Enabled = true
+        });
+        store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "ip-unrelated", Name = "IP Direct", Mode = "structured",
+            MatchType = "ip_cidr", Target = "direct", Values = ["10.0.0.0/8"], Enabled = true
+        });
+
+        static string FingerprintRules(IEnumerable<LocalRuleRecord> rules) => string.Join('|', rules.Select(static r =>
+            $"{r.Id}:{r.Name}:{r.Mode}:{r.MatchType}:{r.Target}:{r.Enabled}:[{string.Join(',', r.Values)}]:[{string.Join(';', r.Rules)}]"));
+
+        var baselineSnap = FingerprintRules(store.ListLocalRules());
+        var baselineRev = store.LocalRulesRevision;
+        var baselineMut = store.StoreMutationVersion;
+
+        // Fault injection (a): failure right after source mutation and before target write/commit must roll back completely
+        Assert.Throws<InvalidOperationException>(() => store.ApplyQuickLocalRule(
+            "domain_suffix", "hop.example.org", "reject",
+            afterSourceMutatedHookForTest: () => throw new InvalidOperationException("Simulated crash after source mutation")));
+        Assert.Equal(baselineRev, store.LocalRulesRevision);
+        Assert.Equal(baselineMut, store.StoreMutationVersion);
+        Assert.Equal(baselineSnap, FingerprintRules(store.ListLocalRules()));
+        var reloadedAfterFaultA = new AppStore(dir);
+        Assert.Equal(baselineRev, reloadedAfterFaultA.LocalRulesRevision);
+        Assert.Equal(baselineSnap, FingerprintRules(reloadedAfterFaultA.ListLocalRules()));
+
+        // Fault injection (b): disk persistence failure before WriteTextAtomic(ConfigPath) must roll back completely
+        store.BeforePersistIndexHookForTest = () => throw new IOException("Simulated disk write failure");
+        try
+        {
+            Assert.Throws<IOException>(() => store.ApplyQuickLocalRule("domain_suffix", "hop.example.org", "reject"));
+        }
+        finally
+        {
+            store.BeforePersistIndexHookForTest = null;
+        }
+        Assert.Equal(baselineRev, store.LocalRulesRevision);
+        Assert.Equal(baselineMut, store.StoreMutationVersion);
+        Assert.Equal(baselineSnap, FingerprintRules(store.ListLocalRules()));
+        var reloadedAfterFaultB = new AppStore(dir);
+        Assert.Equal(baselineRev, reloadedAfterFaultB.LocalRulesRevision);
+        Assert.Equal(baselineSnap, FingerprintRules(reloadedAfterFaultB.ListLocalRules()));
+
+        // Migration 1: multi-domain source (remaining untouched) + target existed only as disabled group
+        var mig1 = store.ApplyQuickLocalRule("domain_suffix", "hop.example.org", "reject");
+        Assert.True(mig1.Plan.Changed);
+        Assert.True(mig1.Plan.TargetIsNew);
+        Assert.Equal("quick-domain_suffix-reject-2", mig1.Plan.TargetRule.Id);
+        Assert.Equal(baselineRev + 1, mig1.LocalRulesRevision);
+        Assert.Equal(baselineRev + 1, store.LocalRulesRevision);
+        Assert.Equal(baselineMut + 1, store.StoreMutationVersion);
+
+        var afterMig1 = store.ListLocalRules();
+        Assert.Equal(["keep.example.org"], Assert.Single(afterMig1, r => r.Id == "src-multi").Values);
+        var disabledReject = Assert.Single(afterMig1, r => r.Id == "quick-domain_suffix-reject");
+        Assert.False(disabledReject.Enabled);
+        Assert.Equal(["paused-reject.example.org"], disabledReject.Values);
+        var activeReject = Assert.Single(afterMig1, r => r.Id == "quick-domain_suffix-reject-2");
+        Assert.True(activeReject.Enabled);
+        Assert.Equal(["hop.example.org"], activeReject.Values);
+
+        // Migration 2: single-domain source (source deleted) -> merges into active quick-domain_suffix-reject-2
+        var mig2 = store.ApplyQuickLocalRule("domain_suffix", "solo.example.org", "reject");
+        Assert.True(mig2.Plan.Changed);
+        Assert.False(mig2.Plan.TargetIsNew);
+        Assert.Equal(["src-single"], mig2.Plan.RemovedRuleIds);
+        Assert.Equal(baselineRev + 2, mig2.LocalRulesRevision);
+        Assert.Equal(baselineRev + 2, store.LocalRulesRevision);
+        Assert.Equal(baselineMut + 2, store.StoreMutationVersion);
+
+        var afterMig2 = store.ListLocalRules();
+        Assert.DoesNotContain(afterMig2, r => r.Id == "src-single");
+        Assert.Equal(["solo.example.org", "hop.example.org"],
+            Assert.Single(afterMig2, r => r.Id == "quick-domain_suffix-reject-2").Values);
+
+        // Migration 3: target did not exist at all ("proxy") -> creates quick-domain_suffix-proxy cleanly
+        var mig3 = store.ApplyQuickLocalRule("domain_suffix", "hop.example.org", "proxy");
+        Assert.True(mig3.Plan.Changed);
+        Assert.True(mig3.Plan.TargetIsNew);
+        Assert.Equal("quick-domain_suffix-proxy", mig3.Plan.TargetRule.Id);
+        Assert.Equal(baselineRev + 3, mig3.LocalRulesRevision);
+        Assert.Equal(baselineRev + 3, store.LocalRulesRevision);
+        Assert.Equal(baselineMut + 3, store.StoreMutationVersion);
+
+        // Verify unrelated groups untouched and full state survives reload
+        var finalSnap = FingerprintRules(store.ListLocalRules());
+        var reloadedFinal = new AppStore(dir);
+        Assert.Equal(baselineRev + 3, reloadedFinal.LocalRulesRevision);
+        Assert.Equal(finalSnap, FingerprintRules(reloadedFinal.ListLocalRules()));
+        var finalRules = reloadedFinal.ListLocalRules();
+        Assert.Equal(["solo.example.org"], Assert.Single(finalRules, r => r.Id == "quick-domain_suffix-reject-2").Values);
+        Assert.Equal(["hop.example.org"], Assert.Single(finalRules, r => r.Id == "quick-domain_suffix-proxy").Values);
+        Assert.Equal(["DOMAIN-SUFFIX,unrelated.example.org,DIRECT"], Assert.Single(finalRules, r => r.Id == "text-unrelated").Rules);
+        Assert.Equal(["10.0.0.0/8"], Assert.Single(finalRules, r => r.Id == "ip-unrelated").Values);
     }
 
     public void Dispose()

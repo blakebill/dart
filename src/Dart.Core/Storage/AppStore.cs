@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -20,6 +21,8 @@ public readonly record struct SubscriptionRefreshTicket(
     string Id, string Url, bool UpdateViaProxy, long StoreEpoch, long ObjectGeneration, long SourceRevision, long ContentRevision);
 public readonly record struct CustomRuleSetRefreshTicket(
     string Id, string Url, string Target, long StoreEpoch, long ObjectGeneration, long SourceRevision, long ContentRevision);
+public readonly record struct TransactionTimingBreakdown(
+    double CloneMs, double PersistMs, double LockHoldMs, long AllocatedBytes, double TotalMs);
 
 public sealed class AppStore {
     public const int CurrentSchemaVersion = 4, MaxIdLength = 256, MaxSubscriptions = 500, MaxCustomRuleSets = 2000,
@@ -37,6 +40,10 @@ public sealed class AppStore {
     private HashSet<string> _backupReferencedFiles = new(SC.OrdinalIgnoreCase);
     private volatile ScalarSettings _scalars = new("zh", "system", 7890, false, "rule");
     private long _customNodesVersion = 1, _storeMutationVersion = 1, _storeEpoch = 1;
+    internal static volatile bool EnableTransactionTimingForTest;
+    [ThreadStatic] internal static TransactionTimingBreakdown LastTransactionTimingForTest;
+    [ThreadStatic] private static double t_lastPersistMs;
+    internal Action? BeforePersistIndexHookForTest { get; set; }
 
     public string CurrentLanguage => _scalars.Language; public string CurrentTheme => _scalars.Theme;
     public int CurrentMixedPort => _scalars.MixedPort; public bool CurrentEnableTun => _scalars.EnableTun;
@@ -72,6 +79,7 @@ public sealed class AppStore {
     private T WithLock<T>(Func<AppStoreIndex, T> fn) { lock (_gate) return fn(_index); }
     private void WithLock(Action<AppStoreIndex> fn) { lock (_gate) fn(_index); }
     private T Transact<T>(Func<AppStoreIndex, T> fn) {
+        if (EnableTransactionTimingForTest) return TransactTimed(fn);
         lock (_gate) {
             var prevIdx = CloneIndex(_index);
             var prevCache = _cachedProfile;
@@ -86,6 +94,38 @@ public sealed class AppStore {
                 }
                 throw;
             }
+        }
+    }
+    private T TransactTimed<T>(Func<AppStoreIndex, T> fn) {
+        var totalT0 = Stopwatch.GetTimestamp();
+        var alloc0 = GC.GetAllocatedBytesForCurrentThread();
+        t_lastPersistMs = 0;
+        double cloneMs = 0, lockMs = 0;
+        try {
+            lock (_gate) {
+                var lockT0 = Stopwatch.GetTimestamp();
+                try {
+                    var cloneT0 = Stopwatch.GetTimestamp();
+                    var prevIdx = CloneIndex(_index);
+                    cloneMs = Stopwatch.GetElapsedTime(cloneT0).TotalMilliseconds;
+                    var prevCache = _cachedProfile;
+                    var prevCustomVer = Volatile.Read(ref _customNodesVersion);
+                    var prevMutVer = Volatile.Read(ref _storeMutationVersion);
+                    try { return fn(_index); }
+                    catch {
+                        if (Volatile.Read(ref _storeMutationVersion) == prevMutVer) {
+                            (_index, _cachedProfile) = (prevIdx, prevCache);
+                            Volatile.Write(ref _customNodesVersion, prevCustomVer);
+                            SyncScalarSettingsLocked();
+                        }
+                        throw;
+                    }
+                } finally { lockMs = Stopwatch.GetElapsedTime(lockT0).TotalMilliseconds; }
+            }
+        } finally {
+            var totalMs = Stopwatch.GetElapsedTime(totalT0).TotalMilliseconds;
+            var allocBytes = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - alloc0);
+            LastTransactionTimingForTest = new(cloneMs, t_lastPersistMs, lockMs, allocBytes, totalMs);
         }
     }
     private void Transact(Action<AppStoreIndex> fn) => Transact(idx => { fn(idx); return 0; });
@@ -341,16 +381,23 @@ public sealed class AppStore {
             !string.IsNullOrWhiteSpace(u.Host) && u.Scheme is "https" or "tls" or "h3" or "http3" or "tcp" or "udp"));
 
     private void CommitIndexLocked(bool preserveRecovery = false) {
-        var json = JsonSerializer.Serialize(_index, J.Default.AppStoreIndex);
-        FileUtils.WriteTextAtomic(ConfigPath, json);
-        Interlocked.Increment(ref _storeMutationVersion);
-        if (preserveRecovery || (File.Exists(RecoveryMarkerPath) && _index.Subscriptions.Count == 0)) return;
+        var timed = EnableTransactionTimingForTest;
+        var persistT0 = timed ? Stopwatch.GetTimestamp() : 0L;
         try {
-            FileUtils.WriteTextAtomic(ConfigBackupPath, json);
-            _backupReferencedFiles = CollectReferencedPayloadFiles(_index);
-            IsBackupDegraded = false;
-            FileUtils.TryDelete(RecoveryMarkerPath);
-        } catch { IsBackupDegraded = true; }
+            var json = JsonSerializer.Serialize(_index, J.Default.AppStoreIndex);
+            BeforePersistIndexHookForTest?.Invoke();
+            FileUtils.WriteTextAtomic(ConfigPath, json);
+            Interlocked.Increment(ref _storeMutationVersion);
+            if (preserveRecovery || (File.Exists(RecoveryMarkerPath) && _index.Subscriptions.Count == 0)) return;
+            try {
+                FileUtils.WriteTextAtomic(ConfigBackupPath, json);
+                _backupReferencedFiles = CollectReferencedPayloadFiles(_index);
+                IsBackupDegraded = false;
+                FileUtils.TryDelete(RecoveryMarkerPath);
+            } catch { IsBackupDegraded = true; }
+        } finally {
+            if (timed) t_lastPersistMs += Stopwatch.GetElapsedTime(persistT0).TotalMilliseconds;
+        }
     }
 
     private static Dictionary<string, List<string>> SanitizeHosts(Dictionary<string, List<string>>? src) {
@@ -990,6 +1037,31 @@ public sealed class AppStore {
         if (ok) { idx.LocalRulesRevision++; CommitIndexLocked(); }
         return ok;
     });
+    public QuickRuleCommitResult ApplyQuickLocalRule(
+        string matchType, string rawValue, string target, bool isEn = false, Action? afterSourceMutatedHookForTest = null) =>
+        Transact(idx => {
+            var plan = LocalRulesEngine.PlanQuickRuleMigration(idx.LocalRules, matchType, rawValue, target, isEn);
+            if (!plan.Changed) return new QuickRuleCommitResult(plan, idx.LocalRulesRevision);
+            if (plan.RemovedRuleIds.Count > 0) {
+                HashSet<string> removed = new(plan.RemovedRuleIds, SC.Ordinal);
+                idx.LocalRules.RemoveAll(r => removed.Contains(r.Id));
+            }
+            foreach (var src in plan.UpdatedSourceRules) {
+                var si = idx.LocalRules.FindIndex(r => Eq(r.Id, src.Id));
+                if (si >= 0) idx.LocalRules[si] = src.Clone();
+            }
+            afterSourceMutatedHookForTest?.Invoke();
+            var ti = plan.TargetIsNew ? -1 : idx.LocalRules.FindIndex(r => Eq(r.Id, plan.TargetRule.Id));
+            if (ti < 0) {
+                Arg(plan.TargetRule.Id.Length > MaxIdLength, $"Local rule ID exceeds maximum length ({MaxIdLength}).");
+                if (idx.LocalRules.Count >= MaxLocalRules)
+                    throw new InvalidOperationException($"Local rule limit reached ({MaxLocalRules}).");
+                idx.LocalRules.Add(plan.TargetRule.Clone());
+            } else idx.LocalRules[ti] = plan.TargetRule.Clone();
+            idx.LocalRulesRevision++;
+            CommitIndexLocked();
+            return new QuickRuleCommitResult(plan, idx.LocalRulesRevision);
+        });
 
     // --- Standalone Custom Nodes ---
     public static CustomNodeRecord ValidateAndNormalizeCustomNode(CustomNodeRecord? input) {

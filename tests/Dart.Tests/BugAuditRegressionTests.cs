@@ -2644,4 +2644,1372 @@ public sealed class BugAuditRegressionTests : IDisposable
         Assert.Equal(disablesAfterHeal, backend.DisableCount);
         Assert.Equal("corp-proxy.internal:8080", backend.Current.Server.Value);
     }
+
+    // =========================================================================
+    // Wave 3B (Item 05): Real OS Child-Process Abrupt-Exit (Process.Kill) &
+    // Two-Consecutive-Startup Recovery Verification Across All 5 Interruption Points
+    // =========================================================================
+
+    private const string EnvAbruptScenario = "DART_ABRUPT_EXIT_SCENARIO";
+    private const string EnvAbruptDir = "DART_ABRUPT_EXIT_DIR";
+    private const string EnvAbruptProxyFile = "DART_ABRUPT_EXIT_PROXY_FILE";
+    private const string EnvAbruptBackupFile = "DART_ABRUPT_EXIT_BACKUP_FILE";
+    private const string EnvAbruptPrevHash = "DART_ABRUPT_EXIT_PREV_HASH";
+    private const string EnvAbruptTargetHash = "DART_ABRUPT_EXIT_TARGET_HASH";
+
+    private sealed record AbruptExitSummaryRow(
+        string Scenario,
+        string InterruptionPoint,
+        string PreCrashRevOrActive,
+        string JournalProgression,
+        string StateProgression,
+        string Verified);
+
+    private static void LogAbruptExitSummary(params AbruptExitSummaryRow[] rows)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("[AbruptExit-Item05] Scenario | Interruption Point | Pre-Crash Rev/Active | Journal Before -> R1 -> R2 | State R1 -> R2 | Verified");
+        foreach (var r in rows)
+        {
+            sb.Append("[AbruptExit-Item05] ")
+                .Append(r.Scenario).Append(" | ")
+                .Append(r.InterruptionPoint).Append(" | ")
+                .Append(r.PreCrashRevOrActive).Append(" | ")
+                .Append(r.JournalProgression).Append(" | ")
+                .Append(r.StateProgression).Append(" | ")
+                .AppendLine(r.Verified);
+        }
+        Console.Write(sb.ToString());
+    }
+
+    private static string FormatJournalState(IReadOnlyList<PendingTransactionRecord> records) =>
+        records.Count == 0
+            ? "empty"
+            : string.Join("+", records.Select(static r => $"{r.OperationType}:{r.Phase}(retry={r.RetryCount})"));
+
+    private static string? FindBundledBinDirectory()
+    {
+        var fletchExe = FindBundledFletchFile(AppConstants.FletchBinaryName);
+        if (string.IsNullOrEmpty(fletchExe)) return null;
+        var fletchDir = Path.GetDirectoryName(fletchExe);
+        return string.IsNullOrEmpty(fletchDir) ? null : Path.GetDirectoryName(fletchDir);
+    }
+
+    private static (int PortA, int PortB) AllocateTwoFreePorts()
+    {
+        using var l1 = new TcpListener(IPAddress.Loopback, 0);
+        using var l2 = new TcpListener(IPAddress.Loopback, 0);
+        l1.Start();
+        l2.Start();
+        return (((IPEndPoint)l1.LocalEndpoint).Port, ((IPEndPoint)l2.LocalEndpoint).Port);
+    }
+
+    private sealed class FileBackedSystemProxyBackend : ISystemProxyBackend
+    {
+        private readonly string _stateJsonPath;
+        private readonly Lock _gate = new();
+
+        public FileBackedSystemProxyBackend(string stateJsonPath, ProxyRegistrySnapshot? initial = null)
+        {
+            _stateJsonPath = Path.GetFullPath(stateJsonPath);
+            if (initial != null)
+            {
+                WriteLocked(CloneSnapshot(initial));
+            }
+            else if (!File.Exists(_stateJsonPath))
+            {
+                WriteLocked(new ProxyRegistrySnapshot());
+            }
+        }
+
+        public ProxyRegistrySnapshot ReadSnapshot()
+        {
+            lock (_gate) return ReadLocked();
+        }
+
+        public void ApplyProxy(string server, string bypass)
+        {
+            lock (_gate)
+            {
+                WriteLocked(new ProxyRegistrySnapshot
+                {
+                    Enable = new() { Exists = true, Value = "1" },
+                    Server = new() { Exists = true, Value = server },
+                    Override = new() { Exists = true, Value = bypass }
+                });
+            }
+        }
+
+        public void RestoreSnapshot(ProxyRegistrySnapshot snapshot)
+        {
+            lock (_gate) WriteLocked(CloneSnapshot(snapshot));
+        }
+
+        public void DisableIfServerMatches(string server)
+        {
+            lock (_gate)
+            {
+                var cur = ReadLocked();
+                if (cur.Server.Exists && string.Equals(cur.Server.Value?.Trim(), server.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    cur.Enable = new() { Exists = true, Value = "0" };
+                    WriteLocked(cur);
+                }
+            }
+        }
+
+        private ProxyRegistrySnapshot ReadLocked()
+        {
+            if (!File.Exists(_stateJsonPath)) return new ProxyRegistrySnapshot();
+            var json = File.ReadAllText(_stateJsonPath, Encoding.UTF8);
+            var parsed = JsonSerializer.Deserialize<ProxyRegistrySnapshot>(json) ?? new ProxyRegistrySnapshot();
+            return CloneSnapshot(parsed);
+        }
+
+        private void WriteLocked(ProxyRegistrySnapshot snapshot)
+        {
+            var json = JsonSerializer.Serialize(snapshot);
+            FileUtils.WriteTextAtomic(_stateJsonPath, json);
+        }
+
+        private static ProxyRegistrySnapshot CloneSnapshot(ProxyRegistrySnapshot s) => new()
+        {
+            OwnedServer = s.OwnedServer,
+            Enable = new() { Exists = s.Enable?.Exists ?? false, Value = s.Enable?.Value },
+            Server = new() { Exists = s.Server?.Exists ?? false, Value = s.Server?.Value },
+            Override = new() { Exists = s.Override?.Exists ?? false, Value = s.Override?.Value }
+        };
+    }
+
+    private sealed class LoopbackMockClashApiServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts;
+        private readonly Task _loopTask;
+        private int _reloadCount;
+        private string? _lastReloadPayload;
+
+        public int Port { get; }
+        public int ReloadCount => Volatile.Read(ref _reloadCount);
+        public string? LastReloadPayload => Volatile.Read(ref _lastReloadPayload);
+
+        public LoopbackMockClashApiServer()
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            _loopTask = Task.Run(RunLoopAsync);
+        }
+
+        private async Task RunLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await _listener.AcceptTcpClientAsync(_cts.Token); }
+                catch { break; }
+
+                _ = Task.Run(() => HandleClientAsync(client), CancellationToken.None);
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient client)
+        {
+            using (client)
+            await using (var stream = client.GetStream())
+            {
+                try
+                {
+                    var headerMs = new MemoryStream(1024);
+                    var buf = new byte[4096];
+                    var headerEnd = -1;
+                    while (headerMs.Length < 65536)
+                    {
+                        var n = await stream.ReadAsync(buf, _cts.Token);
+                        if (n <= 0) break;
+                        headerMs.Write(buf, 0, n);
+                        var arr = headerMs.GetBuffer();
+                        var len = (int)headerMs.Length;
+                        var idx = arr.AsSpan(0, len).IndexOf("\r\n\r\n"u8);
+                        if (idx >= 0) { headerEnd = idx + 4; break; }
+                    }
+                    if (headerEnd < 0) return;
+
+                    var rawBytes = headerMs.GetBuffer();
+                    var totalBuffered = (int)headerMs.Length;
+                    var headerText = Encoding.ASCII.GetString(rawBytes, 0, headerEnd);
+                    var lines = headerText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+                    if (lines.Length == 0) return;
+
+                    var firstLine = lines[0];
+                    var contentLength = 0;
+                    foreach (var line in lines.Skip(1))
+                    {
+                        if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase) &&
+                            int.TryParse(line["Content-Length:".Length..].Trim(), out var parsedLen) && parsedLen > 0)
+                        {
+                            contentLength = parsedLen;
+                            break;
+                        }
+                    }
+
+                    string? bodyText = null;
+                    if (contentLength > 0)
+                    {
+                        var bodyMs = new MemoryStream(Math.Min(contentLength, 256 * 1024));
+                        var already = totalBuffered - headerEnd;
+                        if (already > 0) bodyMs.Write(rawBytes, headerEnd, Math.Min(already, contentLength));
+                        while (bodyMs.Length < contentLength)
+                        {
+                            var toRead = (int)Math.Min(buf.Length, contentLength - bodyMs.Length);
+                            var n = await stream.ReadAsync(buf.AsMemory(0, toRead), _cts.Token);
+                            if (n <= 0) break;
+                            bodyMs.Write(buf, 0, n);
+                        }
+                        bodyText = Encoding.UTF8.GetString(bodyMs.GetBuffer(), 0, (int)bodyMs.Length);
+                    }
+
+                    var parts = firstLine.Split(' ');
+                    var method = parts.Length > 0 ? parts[0] : "GET";
+                    var path = parts.Length > 1 ? parts[1] : "/";
+
+                    int statusCode;
+                    string statusText;
+                    string responseBody;
+
+                    if (method.Equals("PUT", StringComparison.OrdinalIgnoreCase) &&
+                        path.StartsWith("/configs", StringComparison.Ordinal))
+                    {
+                        Interlocked.Increment(ref _reloadCount);
+                        Volatile.Write(ref _lastReloadPayload, bodyText);
+                        (statusCode, statusText, responseBody) = (204, "No Content", "");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.StartsWith("/configs", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"mode":"rule"}""");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.Contains("/delay?", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"delay":25}""");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.Equals("/proxies", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"proxies":{"DIRECT":{"name":"DIRECT","type":"Direct"}}}""");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.StartsWith("/proxies/", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"name":"Proxy","type":"Selector","now":"DIRECT","all":["DIRECT"]}""");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.StartsWith("/rules", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}""");
+                    }
+                    else if (method.Equals("PUT", StringComparison.OrdinalIgnoreCase) ||
+                             method.Equals("PATCH", StringComparison.OrdinalIgnoreCase) ||
+                             method.Equals("DELETE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        (statusCode, statusText, responseBody) = (204, "No Content", "");
+                    }
+                    else
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", "{}");
+                    }
+
+                    var bodyBytes = Encoding.UTF8.GetBytes(responseBody);
+                    var headerBytes = Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 {statusCode} {statusText}\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(headerBytes, _cts.Token);
+                    if (bodyBytes.Length > 0) await stream.WriteAsync(bodyBytes, _cts.Token);
+                    await stream.FlushAsync(_cts.Token);
+                    try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    using var drainCts = new CancellationTokenSource(100);
+                    try { while (await stream.ReadAsync(buf, drainCts.Token) > 0) { } } catch { }
+                }
+                catch { }
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            try { _listener.Stop(); } catch { }
+            try { await _loopTask; } catch { }
+            _cts.Dispose();
+        }
+    }
+
+    private static void AttachUnappliedMockRunningCore(DartController ctrl, int apiPort)
+    {
+        var prevConsistency = ctrl.ConsistencyState;
+        var prevMessage = ctrl.LastConsistencyMessage;
+        ctrl.AttachMockRunningCoreForTest(apiPort, initTopology: true);
+
+        var clearApplied = typeof(DartController).GetMethod("ClearAppliedState", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(clearApplied);
+        clearApplied!.Invoke(ctrl, null);
+
+        var consistencyField = typeof(DartController).GetField("_consistencyState", BindingFlags.Instance | BindingFlags.NonPublic);
+        var msgField = typeof(DartController).GetField("_lastConsistencyMessage", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(consistencyField);
+        Assert.NotNull(msgField);
+        consistencyField!.SetValue(ctrl, (int)prevConsistency);
+        msgField!.SetValue(ctrl, prevMessage);
+    }
+
+    private async Task<int> RunChildAndWaitForAbruptExitAsync(
+        string scenario,
+        string dataDir,
+        string proxyStateFile,
+        Dictionary<string, string>? extraEnv = null)
+    {
+        var exePath = Path.Combine(AppContext.BaseDirectory, "Dart.Tests.exe");
+        var dllPath = Path.Combine(AppContext.BaseDirectory, "Dart.Tests.dll");
+        var useExe = File.Exists(exePath);
+        Assert.True(useExe || File.Exists(dllPath), $"Could not locate Dart.Tests executable in '{AppContext.BaseDirectory}'.");
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = useExe ? exePath : "dotnet",
+            WorkingDirectory = AppContext.BaseDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        if (!useExe)
+        {
+            psi.ArgumentList.Add("exec");
+            psi.ArgumentList.Add(dllPath);
+        }
+        psi.ArgumentList.Add("-noLogo");
+        psi.ArgumentList.Add("-noColor");
+        psi.ArgumentList.Add("-parallelMode");
+        psi.ArgumentList.Add("none");
+        psi.ArgumentList.Add("-method");
+        psi.ArgumentList.Add("Dart.Tests.BugAuditRegressionTests.AbruptExitChildProcessWorker_EntryPoint");
+
+        foreach (var staleKey in new[]
+        {
+            EnvAbruptScenario, EnvAbruptDir, EnvAbruptProxyFile,
+            EnvAbruptBackupFile, EnvAbruptPrevHash, EnvAbruptTargetHash
+        })
+        {
+            psi.Environment.Remove(staleKey);
+        }
+
+        psi.Environment[EnvAbruptScenario] = scenario;
+        psi.Environment[EnvAbruptDir] = Path.GetFullPath(dataDir);
+        psi.Environment[EnvAbruptProxyFile] = Path.GetFullPath(proxyStateFile);
+        if (extraEnv != null)
+        {
+            foreach (var (k, v) in extraEnv)
+                psi.Environment[k] = v;
+        }
+
+        var child = new Process { StartInfo = psi };
+        _spawnedProcesses.Add(child);
+        Assert.True(child.Start(), $"Failed to start abrupt-exit child process for scenario '{scenario}'.");
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var stdoutTask = child.StandardOutput.ReadToEndAsync(cts.Token);
+        var stderrTask = child.StandardError.ReadToEndAsync(cts.Token);
+        try
+        {
+            await child.WaitForExitAsync(cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch { }
+            Assert.Fail($"Child process for scenario '{scenario}' did not terminate abruptly within 20s.");
+        }
+
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
+        Assert.True(child.HasExited);
+        Assert.True(child.ExitCode != 0,
+            $"Child process for scenario '{scenario}' exited gracefully (code 0) instead of abrupt Process.Kill.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
+        Assert.DoesNotContain("[FAIL]", stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("TEST EXECUTION SUMMARY", stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("Finished:", stdout, StringComparison.Ordinal);
+        return child.ExitCode;
+    }
+
+    [Fact]
+    public async Task AbruptExitChildProcessWorker_EntryPoint()
+    {
+        var scenario = Environment.GetEnvironmentVariable(EnvAbruptScenario);
+        if (string.IsNullOrWhiteSpace(scenario)) return;
+
+        // Clean up unused per-instance _tempDir before self-killing (Process.Kill bypasses Dispose).
+        try { Directory.Delete(_tempDir, recursive: true); } catch { }
+
+        var dataDir = Environment.GetEnvironmentVariable(EnvAbruptDir)
+            ?? throw new InvalidOperationException($"Missing {EnvAbruptDir}.");
+        var proxyFile = Environment.GetEnvironmentVariable(EnvAbruptProxyFile)
+            ?? throw new InvalidOperationException($"Missing {EnvAbruptProxyFile}.");
+        var emptyBinDir = Path.Combine(dataDir, "no-bin");
+        var proxyBackend = new FileBackedSystemProxyBackend(proxyFile);
+
+        switch (scenario)
+        {
+            case "s1a_after_source_mutated":
+            {
+                var store = new AppStore(dataDir);
+                store.ApplyQuickLocalRule(
+                    "domain_suffix",
+                    "hop.example.org",
+                    "reject",
+                    isEn: true,
+                    afterSourceMutatedHookForTest: () => Process.GetCurrentProcess().Kill());
+                throw new InvalidOperationException("Expected abrupt kill in afterSourceMutatedHookForTest.");
+            }
+            case "s1a_before_persist_index":
+            {
+                var store = new AppStore(dataDir);
+                store.BeforePersistIndexHookForTest = () => Process.GetCurrentProcess().Kill();
+                store.ApplyQuickLocalRule("domain_suffix", "hop.example.org", "reject", isEn: true);
+                throw new InvalidOperationException("Expected abrupt kill in BeforePersistIndexHookForTest.");
+            }
+            case "s1b_after_persist_before_reload":
+            {
+                var store = new AppStore(dataDir);
+                var result = store.ApplyQuickLocalRule("domain_suffix", "hop.example.org", "reject", isEn: true);
+                if (!result.Plan.Changed)
+                    throw new InvalidOperationException("Quick local rule migration unexpectedly produced no change.");
+                Process.GetCurrentProcess().Kill();
+                return;
+            }
+            case "s2a_backup_partial_before_commit":
+            {
+                var backupFile = Environment.GetEnvironmentVariable(EnvAbruptBackupFile)
+                    ?? throw new InvalidOperationException($"Missing {EnvAbruptBackupFile}.");
+                var prevHash = Environment.GetEnvironmentVariable(EnvAbruptPrevHash);
+                var targetHash = Environment.GetEnvironmentVariable(EnvAbruptTargetHash);
+                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                ctrl.Transactions.Begin(
+                    operationType: "RestoreBackup",
+                    resourceId: "sub-new",
+                    previousValue: "sub-old",
+                    targetValue: "sub-new",
+                    phase: "ApplyingExternal",
+                    previousRevision: prevHash,
+                    targetRevision: targetHash,
+                    requiresActiveProfile: true);
+                File.WriteAllText(
+                    Path.Combine(ctrl.Store.ProfilesDirectory, "sub-new-partial.json.tmp-abrupt"),
+                    """{"partial":true}""");
+                var sel = ctrl.Backups.SelectBackupFile(backupFile);
+                ctrl.Store.BeforePersistIndexHookForTest = () => Process.GetCurrentProcess().Kill();
+                ctrl.Backups.RestoreSelectedBackup(sel.Token);
+                throw new InvalidOperationException("Expected abrupt kill before CommitIndexLocked during backup restore.");
+            }
+            case "s2b_backup_committed_recovery_required":
+            {
+                var backupFile = Environment.GetEnvironmentVariable(EnvAbruptBackupFile)
+                    ?? throw new InvalidOperationException($"Missing {EnvAbruptBackupFile}.");
+                var prevHash = Environment.GetEnvironmentVariable(EnvAbruptPrevHash);
+                var targetHash = Environment.GetEnvironmentVariable(EnvAbruptTargetHash);
+                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                var tx = ctrl.Transactions.Begin(
+                    operationType: "RestoreBackup",
+                    resourceId: "sub-new",
+                    previousValue: "sub-old",
+                    targetValue: "sub-new",
+                    phase: "ApplyingExternal",
+                    previousRevision: prevHash,
+                    targetRevision: targetHash,
+                    requiresActiveProfile: true);
+                var sel = ctrl.Backups.SelectBackupFile(backupFile);
+                ctrl.Backups.RestoreSelectedBackup(sel.Token);
+                ctrl.Transactions.UpdatePhase(tx.TransactionId, "CommittedIndex");
+                ctrl.Transactions.MarkRecoveryRequired(tx.TransactionId, "Post-restore core start failed before kernel verification.");
+                Process.GetCurrentProcess().Kill();
+                return;
+            }
+            case "s3_data_committed_kernel_not_applied":
+            {
+                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                ctrl.Store.SaveCustomNode(new CustomNodeRecord
+                {
+                    Id = "cn-abrupt-3",
+                    Enabled = true,
+                    Node = new ProxyNode
+                    {
+                        Name = "Custom-Abrupt-3",
+                        Type = "socks5",
+                        Server = "127.0.0.1",
+                        Port = 1083
+                    }
+                });
+                var qr = ctrl.Store.ApplyQuickLocalRule("domain_suffix", "pending-apply.example.org", "direct", isEn: true);
+                if (!qr.Plan.Changed)
+                    throw new InvalidOperationException("Expected quick rule change in Scenario 3.");
+                Process.GetCurrentProcess().Kill();
+                return;
+            }
+            case "s4a_owned_proxy_kill":
+            {
+                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                var enabled = await ctrl.SystemProxy.EnableOwnedProxyAsync(17890);
+                if (!enabled)
+                    throw new InvalidOperationException("EnableOwnedProxyAsync(17890) failed.");
+                Process.GetCurrentProcess().Kill();
+                return;
+            }
+            case "s4b_switch_tun_kill":
+            {
+                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                var enabled = await ctrl.SystemProxy.EnableOwnedProxyAsync(17891);
+                if (!enabled)
+                    throw new InvalidOperationException("EnableOwnedProxyAsync(17891) failed.");
+                ctrl.Transactions.Begin(
+                    operationType: "SwitchTunMode",
+                    resourceId: null,
+                    previousValue: "false",
+                    targetValue: "true",
+                    phase: "ApplyingExternal",
+                    requiresActiveProfile: true);
+                ctrl.Store.UpdateSettings(s => s.EnableTun = true);
+                Process.GetCurrentProcess().Kill();
+                return;
+            }
+            case "s5_kill_mid_rollback":
+            {
+                var prevHash = Environment.GetEnvironmentVariable(EnvAbruptPrevHash);
+                var targetHash = Environment.GetEnvironmentVariable(EnvAbruptTargetHash);
+                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                ctrl.Store.CommitProfileActivation("sub-b", clearIncompatibleOverride: false);
+                ctrl.Transactions.Begin(
+                    operationType: "ActivateProfile",
+                    resourceId: "sub-b",
+                    previousValue: "sub-a",
+                    targetValue: "sub-b",
+                    phase: "RollingBack",
+                    previousRevision: prevHash,
+                    targetRevision: targetHash,
+                    requiresActiveProfile: true);
+                Process.GetCurrentProcess().Kill();
+                return;
+            }
+            case "s5_kill_during_reconcile_rollback":
+            {
+                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                ctrl.Store.BeforePersistIndexHookForTest = () => Process.GetCurrentProcess().Kill();
+                await ctrl.ReconcileStartupConsistencyAsync();
+                throw new InvalidOperationException("Expected abrupt kill in BeforePersistIndexHookForTest during rollback.");
+            }
+            default:
+                throw new InvalidOperationException($"Unknown abrupt-exit scenario '{scenario}'.");
+        }
+    }
+
+    [Fact]
+    public async Task AbruptExit_01_RuleMigration_BeforeAndAfterWrite()
+    {
+        static long SeedDirectRuleStore(string dir)
+        {
+            Directory.CreateDirectory(dir);
+            var store = new AppStore(dir);
+            store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "quick-domain_suffix-direct",
+                Name = "Quick Direct Domains",
+                Mode = "structured",
+                MatchType = "domain_suffix",
+                Target = "direct",
+                Values = ["hop.example.org", "keep.example.org"],
+                Enabled = true
+            });
+            return store.LocalRulesRevision;
+        }
+
+        var rows = new List<AbruptExitSummaryRow>();
+
+        // 1a-i: Kill inside afterSourceMutatedHookForTest (source mutated in memory, before atomic persist)
+        {
+            var dir = Path.Combine(_tempDir, "abrupt-01a-after-src");
+            var proxyFile = Path.Combine(_tempDir, "abrupt-01a-after-src-proxy.json");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var r0 = SeedDirectRuleStore(dir);
+            var proxy = new FileBackedSystemProxyBackend(proxyFile);
+
+            var exitCode = await RunChildAndWaitForAbruptExitAsync("s1a_after_source_mutated", dir, proxyFile);
+            var jBefore = FormatJournalState(new TransactionJournal(dir).ListPending());
+
+            string jR1, sR1;
+            using (var ctrl1 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl1.ReconcileStartupConsistencyAsync();
+                Assert.Equal(r0, ctrl1.Store.LocalRulesRevision);
+                var rules1 = ctrl1.Store.ListLocalRules();
+                var direct1 = Assert.Single(rules1, static r => r.Enabled && r.Target == "direct");
+                Assert.Contains("hop.example.org", direct1.Values);
+                Assert.Contains("keep.example.org", direct1.Values);
+                Assert.DoesNotContain(rules1, static r => r.Target == "reject");
+                Assert.Empty(ctrl1.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConsistencyState);
+                jR1 = FormatJournalState(ctrl1.Transactions.ListPending());
+                sR1 = ctrl1.ConsistencyState.ToString();
+            }
+
+            string jR2, sR2;
+            using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                Assert.Equal(r0, ctrl2.Store.LocalRulesRevision);
+                var rules2 = ctrl2.Store.ListLocalRules();
+                var direct2 = Assert.Single(rules2, static r => r.Enabled && r.Target == "direct");
+                Assert.Contains("hop.example.org", direct2.Values);
+                Assert.Contains("keep.example.org", direct2.Values);
+                Assert.DoesNotContain(rules2, static r => r.Target == "reject");
+                Assert.Empty(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+                jR2 = FormatJournalState(ctrl2.Transactions.ListPending());
+                sR2 = ctrl2.ConsistencyState.ToString();
+            }
+
+            rows.Add(new(
+                "01a-i RuleMigration",
+                $"Process.Kill in afterSourceMutatedHook (exit={exitCode})",
+                $"Rev={r0} direct=[hop,keep]",
+                $"{jBefore} -> {jR1} -> {jR2}",
+                $"{sR1} -> {sR2}",
+                $"PASS (Rev={r0}, 0 loss)"));
+        }
+
+        // 1a-ii: Kill inside BeforePersistIndexHookForTest (serialized in memory, right before atomic write)
+        {
+            var dir = Path.Combine(_tempDir, "abrupt-01a-before-persist");
+            var proxyFile = Path.Combine(_tempDir, "abrupt-01a-before-persist-proxy.json");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var r0 = SeedDirectRuleStore(dir);
+            var proxy = new FileBackedSystemProxyBackend(proxyFile);
+
+            var exitCode = await RunChildAndWaitForAbruptExitAsync("s1a_before_persist_index", dir, proxyFile);
+            var jBefore = FormatJournalState(new TransactionJournal(dir).ListPending());
+
+            string jR1, sR1;
+            using (var ctrl1 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl1.ReconcileStartupConsistencyAsync();
+                Assert.Equal(r0, ctrl1.Store.LocalRulesRevision);
+                var rules1 = ctrl1.Store.ListLocalRules();
+                var direct1 = Assert.Single(rules1, static r => r.Enabled && r.Target == "direct");
+                Assert.Contains("hop.example.org", direct1.Values);
+                Assert.Contains("keep.example.org", direct1.Values);
+                Assert.DoesNotContain(rules1, static r => r.Target == "reject");
+                Assert.Empty(ctrl1.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConsistencyState);
+                jR1 = FormatJournalState(ctrl1.Transactions.ListPending());
+                sR1 = ctrl1.ConsistencyState.ToString();
+            }
+
+            string jR2, sR2;
+            using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                Assert.Equal(r0, ctrl2.Store.LocalRulesRevision);
+                var rules2 = ctrl2.Store.ListLocalRules();
+                var direct2 = Assert.Single(rules2, static r => r.Enabled && r.Target == "direct");
+                Assert.Contains("hop.example.org", direct2.Values);
+                Assert.Contains("keep.example.org", direct2.Values);
+                Assert.DoesNotContain(rules2, static r => r.Target == "reject");
+                Assert.Empty(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+                jR2 = FormatJournalState(ctrl2.Transactions.ListPending());
+                sR2 = ctrl2.ConsistencyState.ToString();
+            }
+
+            rows.Add(new(
+                "01a-ii RuleMigration",
+                $"Process.Kill in BeforePersistIndexHook (exit={exitCode})",
+                $"Rev={r0} direct=[hop,keep]",
+                $"{jBefore} -> {jR1} -> {jR2}",
+                $"{sR1} -> {sR2}",
+                $"PASS (Rev={r0}, 0 loss)"));
+        }
+
+        // 1b: Kill immediately AFTER atomic persist, before any kernel reload
+        {
+            var dir = Path.Combine(_tempDir, "abrupt-01b-after-persist");
+            var proxyFile = Path.Combine(_tempDir, "abrupt-01b-after-persist-proxy.json");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var r0 = SeedDirectRuleStore(dir);
+            var proxy = new FileBackedSystemProxyBackend(proxyFile);
+
+            var exitCode = await RunChildAndWaitForAbruptExitAsync("s1b_after_persist_before_reload", dir, proxyFile);
+            var jBefore = FormatJournalState(new TransactionJournal(dir).ListPending());
+
+            string jR1, sR1;
+            using (var ctrl1 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl1.ReconcileStartupConsistencyAsync();
+                Assert.Equal(r0 + 1, ctrl1.Store.LocalRulesRevision);
+                var rules1 = ctrl1.Store.ListLocalRules();
+                var direct1 = Assert.Single(rules1, static r => r.Enabled && r.Target == "direct");
+                var reject1 = Assert.Single(rules1, static r => r.Enabled && r.Target == "reject");
+                Assert.Equal(["keep.example.org"], direct1.Values);
+                Assert.Equal(["hop.example.org"], reject1.Values);
+                var lines1 = LocalRulesEngine.BuildRuleLines(rules1);
+                Assert.Contains("DOMAIN-SUFFIX,hop.example.org,REJECT", lines1);
+                Assert.Contains("DOMAIN-SUFFIX,keep.example.org,DIRECT", lines1);
+                Assert.DoesNotContain("DOMAIN-SUFFIX,hop.example.org,DIRECT", lines1);
+                Assert.Empty(ctrl1.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConsistencyState);
+                jR1 = FormatJournalState(ctrl1.Transactions.ListPending());
+                sR1 = ctrl1.ConsistencyState.ToString();
+            }
+
+            string jR2, sR2;
+            using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                Assert.Equal(r0 + 1, ctrl2.Store.LocalRulesRevision);
+                var rules2 = ctrl2.Store.ListLocalRules();
+                var direct2 = Assert.Single(rules2, static r => r.Enabled && r.Target == "direct");
+                var reject2 = Assert.Single(rules2, static r => r.Enabled && r.Target == "reject");
+                Assert.Equal(["keep.example.org"], direct2.Values);
+                Assert.Equal(["hop.example.org"], reject2.Values);
+                Assert.Empty(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+                jR2 = FormatJournalState(ctrl2.Transactions.ListPending());
+                sR2 = ctrl2.ConsistencyState.ToString();
+            }
+
+            rows.Add(new(
+                "01b RuleMigration",
+                $"Process.Kill after atomic persist before reload (exit={exitCode})",
+                $"Rev={r0}->{r0 + 1} hop->reject",
+                $"{jBefore} -> {jR1} -> {jR2}",
+                $"{sR1} -> {sR2}",
+                $"PASS (Rev={r0 + 1}, idempotent)"));
+        }
+
+        LogAbruptExitSummary([.. rows]);
+    }
+
+    [Fact]
+    public async Task AbruptExit_02_BackupRestore_PartialFilesAndUnconfirmedCore()
+    {
+        // Build a valid backup file containing sub-new (hash H_new)
+        var backupStageDir = Path.Combine(_tempDir, "abrupt-02-backup-stage");
+        Directory.CreateDirectory(backupStageDir);
+        var stageStore = new AppStore(backupStageDir);
+        var subNewSeed = stageStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-new",
+            Name = "Backup Target Profile",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "New-HK-01", Type = "socks5", Server = "127.0.0.1", Port = 1091 }],
+            Raw = "proxies:\n  - { name: New-HK-01, type: socks5, server: 127.0.0.1, port: 1091 }\n"
+        }, makeActiveIfNone: true);
+        var hNew = subNewSeed.ConfigHash;
+        var backupPath = Path.Combine(_tempDir, "abrupt-02-valid-backup.json");
+        new BackupService(stageStore, new ProfileHistoryStore(backupStageDir)).ExportBackup(backupPath);
+
+        static string SeedBaselineOld(string dir)
+        {
+            Directory.CreateDirectory(dir);
+            var store = new AppStore(dir);
+            store.UpdateSettings(s => s.Language = "en");
+            var subOld = store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-old",
+                Name = "Baseline Old Profile",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Old-JP-01", Type = "socks5", Server = "127.0.0.1", Port = 1090 }],
+                Raw = "proxies:\n  - { name: Old-JP-01, type: socks5, server: 127.0.0.1, port: 1090 }\n"
+            }, makeActiveIfNone: true);
+            return subOld.ConfigHash;
+        }
+
+        var rows = new List<AbruptExitSummaryRow>();
+
+        // 2a: Killed after staging partial files & .tmp-abrupt, before CommitIndexLocked
+        {
+            var dir = Path.Combine(_tempDir, "abrupt-02a-partial");
+            var proxyFile = Path.Combine(_tempDir, "abrupt-02a-proxy.json");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var hOld = SeedBaselineOld(dir);
+            var proxy = new FileBackedSystemProxyBackend(proxyFile);
+
+            var exitCode = await RunChildAndWaitForAbruptExitAsync(
+                "s2a_backup_partial_before_commit",
+                dir,
+                proxyFile,
+                new Dictionary<string, string>
+                {
+                    [EnvAbruptBackupFile] = backupPath,
+                    [EnvAbruptPrevHash] = hOld,
+                    [EnvAbruptTargetHash] = hNew
+                });
+
+            var pendingBefore = new TransactionJournal(dir).ListPending();
+            var recBefore = Assert.Single(pendingBefore);
+            Assert.Equal("RestoreBackup", recBefore.OperationType);
+            Assert.Equal("ApplyingExternal", recBefore.Phase);
+            var jBefore = FormatJournalState(pendingBefore);
+
+            var profilesDir = Path.Combine(dir, "profiles");
+            Assert.Contains(Directory.GetFiles(profilesDir), static f => f.Contains(".tmp-abrupt", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(Directory.GetFiles(profilesDir), static f => Path.GetFileName(f).StartsWith("sub-new", StringComparison.OrdinalIgnoreCase));
+
+            string jR1, sR1;
+            using (var ctrl1 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl1.ReconcileStartupConsistencyAsync();
+                Assert.Equal("sub-old", ctrl1.Store.ActiveSubId);
+                Assert.Equal(hOld, ctrl1.Store.GetSubscriptionMetadata("sub-old")?.ConfigHash);
+                Assert.Equal("Old-JP-01", Assert.Single(ctrl1.Store.GetSubscription("sub-old")!.Nodes).Name);
+                Assert.DoesNotContain(Directory.GetFiles(profilesDir), static f => f.Contains(".tmp-abrupt", StringComparison.OrdinalIgnoreCase));
+                Assert.DoesNotContain(Directory.GetFiles(profilesDir), static f => Path.GetFileName(f).StartsWith("sub-new", StringComparison.OrdinalIgnoreCase));
+                Assert.Empty(ctrl1.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConsistencyState);
+                jR1 = FormatJournalState(ctrl1.Transactions.ListPending());
+                sR1 = ctrl1.ConsistencyState.ToString();
+            }
+
+            string jR2, sR2;
+            using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                Assert.Equal("sub-old", ctrl2.Store.ActiveSubId);
+                Assert.Equal(hOld, ctrl2.Store.GetSubscriptionMetadata("sub-old")?.ConfigHash);
+                Assert.Empty(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+                jR2 = FormatJournalState(ctrl2.Transactions.ListPending());
+                sR2 = ctrl2.ConsistencyState.ToString();
+            }
+
+            rows.Add(new(
+                "02a BackupRestore",
+                $"Process.Kill after partial stage before CommitIndex (exit={exitCode})",
+                $"Active=sub-old ({hOld[..8]})",
+                $"{jBefore} -> {jR1} -> {jR2}",
+                $"{sR1} -> {sR2}",
+                "PASS (sub-old intact, temp+orphans cleaned)"));
+        }
+
+        // 2b: Killed after CommittedIndex / RecoveryRequired before kernel verified -> preserved across R1 & R2 -> verified recovery clears journal
+        {
+            var dir = Path.Combine(_tempDir, "abrupt-02b-unconfirmed");
+            var proxyFile = Path.Combine(_tempDir, "abrupt-02b-proxy.json");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var hOld = SeedBaselineOld(dir);
+            var proxy = new FileBackedSystemProxyBackend(proxyFile);
+
+            var exitCode = await RunChildAndWaitForAbruptExitAsync(
+                "s2b_backup_committed_recovery_required",
+                dir,
+                proxyFile,
+                new Dictionary<string, string>
+                {
+                    [EnvAbruptBackupFile] = backupPath,
+                    [EnvAbruptPrevHash] = hOld,
+                    [EnvAbruptTargetHash] = hNew
+                });
+
+            var pendingBefore = new TransactionJournal(dir).ListPending();
+            var recBefore = Assert.Single(pendingBefore);
+            Assert.Equal("RestoreBackup", recBefore.OperationType);
+            Assert.Equal("RecoveryRequired", recBefore.Phase);
+            var jBefore = FormatJournalState(pendingBefore);
+
+            string jR1, sR1;
+            using (var ctrl1 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl1.ReconcileStartupConsistencyAsync();
+                Assert.Equal("sub-new", ctrl1.Store.ActiveSubId);
+                Assert.Equal(hNew, ctrl1.Store.GetSubscriptionMetadata("sub-new")?.ConfigHash);
+                var rec1 = Assert.Single(ctrl1.Transactions.ListPending());
+                Assert.Equal("RestoreBackup", rec1.OperationType);
+                Assert.Equal("RecoveryRequired", rec1.Phase);
+                Assert.Equal(0, rec1.RetryCount);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl1.ConsistencyState);
+                jR1 = FormatJournalState(ctrl1.Transactions.ListPending());
+                sR1 = ctrl1.ConsistencyState.ToString();
+            }
+
+            string jR2, sR2;
+            await using var mockApi = new LoopbackMockClashApiServer();
+            using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                Assert.Equal("sub-new", ctrl2.Store.ActiveSubId);
+                var rec2 = Assert.Single(ctrl2.Transactions.ListPending());
+                Assert.Equal("RestoreBackup", rec2.OperationType);
+                Assert.Equal("RecoveryRequired", rec2.Phase);
+                Assert.Equal(0, rec2.RetryCount);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
+                jR2 = FormatJournalState(ctrl2.Transactions.ListPending());
+                sR2 = ctrl2.ConsistencyState.ToString();
+
+                // Verify recovery against loopback mock Clash API -> journal completes & ConsistencyState becomes Synced
+                AttachUnappliedMockRunningCore(ctrl2, mockApi.Port);
+                Assert.Single(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
+
+                using var retryCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await ctrl2.RetryApplyPendingConfigAsync(retryCts.Token);
+                Assert.True(mockApi.ReloadCount >= 1);
+                Assert.Empty(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+                Assert.Equal(ctrl2.DesiredConfigVersion, ctrl2.AppliedConfigVersion);
+                Assert.False(ctrl2.HasUnappliedChanges);
+                await ctrl2.ShutdownAsync();
+            }
+
+            // Post-recovery boot confirms journal stays empty and Synced
+            using (var ctrlPost = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrlPost.ReconcileStartupConsistencyAsync();
+                Assert.Equal("sub-new", ctrlPost.Store.ActiveSubId);
+                Assert.Empty(ctrlPost.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrlPost.ConsistencyState);
+            }
+
+            rows.Add(new(
+                "02b BackupRestore",
+                $"Process.Kill after CommittedIndex+RecoveryRequired (exit={exitCode})",
+                $"Active=sub-new ({hNew[..8]})",
+                $"{jBefore} -> {jR1} -> {jR2} -> retry:empty",
+                $"{sR1} -> {sR2} -> retry:Synced",
+                "PASS (preserved R1+R2, verified retry cleared)"));
+        }
+
+        LogAbruptExitSummary([.. rows]);
+    }
+
+    [Fact]
+    public async Task AbruptExit_03_DataCommitted_KernelNotYetApplied()
+    {
+        var dir = Path.Combine(_tempDir, "abrupt-03-committed-unapplied");
+        var proxyFile = Path.Combine(_tempDir, "abrupt-03-proxy.json");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        Directory.CreateDirectory(dir);
+
+        var (mixedPort, apiPort) = AllocateTwoFreePorts();
+        var dummyNodePort = AllocateTwoFreePorts().PortA;
+        var seedStore = new AppStore(dir);
+        seedStore.UpdateSettings(s =>
+        {
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiPort;
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.BlockQuic = false;
+            s.UseBuiltinRules = false;
+            s.Language = "en";
+        });
+        seedStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-03",
+            Name = "Scenario 3 Profile",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Base-S3-Node", Type = "socks5", Server = "127.0.0.1", Port = dummyNodePort }]
+        }, makeActiveIfNone: true);
+        seedStore.LastRunning = true;
+
+        var proxy = new FileBackedSystemProxyBackend(proxyFile);
+        var exitCode = await RunChildAndWaitForAbruptExitAsync("s3_data_committed_kernel_not_applied", dir, proxyFile);
+        var jBefore = FormatJournalState(new TransactionJournal(dir).ListPending());
+
+        // Restart #1: persisted custom node & quick rule exist with Desired >= 1 and Applied == 0; RetryApplyPendingConfigAsync reconciles to Synced
+        var bundledBin = FindBundledBinDirectory();
+        var useRealFletch = !string.IsNullOrEmpty(bundledBin) &&
+            File.Exists(Path.Combine(bundledBin, "fletch", AppConstants.FletchBinaryName));
+
+        string jR1, sR1, applyMode;
+        long desiredBeforeRetry, appliedAfterRetry;
+        using (var ctrl1 = new DartController(dir, useRealFletch ? bundledBin : emptyBin, proxy))
+        {
+            await ctrl1.ReconcileStartupConsistencyAsync();
+            Assert.True(ctrl1.Store.LastRunning);
+            var persistedCustom = ctrl1.Store.GetCustomNode("cn-abrupt-3");
+            Assert.NotNull(persistedCustom);
+            Assert.Equal("Custom-Abrupt-3", persistedCustom!.Node.Name);
+            var persistedRule = Assert.Single(ctrl1.Store.ListLocalRules(),
+                static r => r.Enabled && r.Target == "direct" && r.Values.Contains("pending-apply.example.org"));
+            Assert.NotNull(persistedRule);
+
+            desiredBeforeRetry = ctrl1.DesiredConfigVersion;
+            Assert.True(desiredBeforeRetry >= 1);
+            Assert.Equal(0, ctrl1.AppliedConfigVersion);
+
+            using var applyCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            try
+            {
+                if (useRealFletch)
+                {
+                    applyMode = "real-fletch";
+                    await ctrl1.RetryApplyPendingConfigAsync(applyCts.Token);
+                    Assert.True(ctrl1.Core.IsRunning);
+                    var liveProxies = await ctrl1.Api.GetAllProxyStatesAsync(applyCts.Token);
+                    Assert.NotNull(liveProxies);
+                    Assert.True(liveProxies!.ContainsKey("Custom-Abrupt-3"),
+                        "Live Fletch kernel should contain Custom-Abrupt-3 after RetryApplyPendingConfigAsync.");
+                    var liveRules = await ctrl1.Api.GetLiveRulesAsync(applyCts.Token);
+                    Assert.Contains(liveRules, static r =>
+                        string.Equals(r.Payload, "pending-apply.example.org", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(r.Proxy, "DIRECT", StringComparison.OrdinalIgnoreCase));
+                }
+                else
+                {
+                    applyMode = "mock-api";
+                    await using var mockApi = new LoopbackMockClashApiServer();
+                    AttachUnappliedMockRunningCore(ctrl1, mockApi.Port);
+                    Assert.Equal(0, ctrl1.AppliedConfigVersion);
+                    await ctrl1.RetryApplyPendingConfigAsync(applyCts.Token);
+                    Assert.True(mockApi.ReloadCount >= 1);
+                }
+
+                appliedAfterRetry = ctrl1.AppliedConfigVersion;
+                Assert.Equal(ctrl1.DesiredConfigVersion, appliedAfterRetry);
+                Assert.False(ctrl1.HasUnappliedChanges);
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConsistencyState);
+                jR1 = FormatJournalState(ctrl1.Transactions.ListPending());
+                sR1 = ctrl1.ConsistencyState.ToString();
+            }
+            finally
+            {
+                await ctrl1.ShutdownAsync();
+            }
+        }
+
+        // Restart #2: persisted custom node & quick rule remain intact, idempotent Synced
+        string jR2, sR2;
+        using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+        {
+            await ctrl2.ReconcileStartupConsistencyAsync();
+            Assert.NotNull(ctrl2.Store.GetCustomNode("cn-abrupt-3"));
+            Assert.Contains(ctrl2.Store.ListLocalRules(),
+                static r => r.Enabled && r.Target == "direct" && r.Values.Contains("pending-apply.example.org"));
+            Assert.Empty(ctrl2.Transactions.ListPending());
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+            jR2 = FormatJournalState(ctrl2.Transactions.ListPending());
+            sR2 = ctrl2.ConsistencyState.ToString();
+        }
+
+        LogAbruptExitSummary(new AbruptExitSummaryRow(
+            "03 DataCommitted",
+            $"Process.Kill after SaveCustomNode+QuickRule before reload (exit={exitCode})",
+            $"Active=sub-03 LastRun=true D={desiredBeforeRetry}/A=0",
+            $"{jBefore} -> {jR1} -> {jR2}",
+            $"{sR1} -> {sR2}",
+            $"PASS ({applyMode}, A==D=={appliedAfterRetry})"));
+    }
+
+    [Fact]
+    public async Task AbruptExit_04_KernelCrash_SysProxyAndTunSwitchInterrupted()
+    {
+        static ProxyRegistrySnapshot MakeUserOriginalProxy() => new()
+        {
+            Enable = new() { Exists = true, Value = "1" },
+            Server = new() { Exists = true, Value = "10.0.0.5:8080" },
+            Override = new() { Exists = true, Value = "<local>" }
+        };
+
+        var rows = new List<AbruptExitSummaryRow>();
+
+        // 4a: Dart-owned system proxy residual healed on R1 + user third-party proxy protected on R2
+        {
+            var dir = Path.Combine(_tempDir, "abrupt-04a-sysproxy");
+            var proxyFile = Path.Combine(_tempDir, "abrupt-04a-proxy.json");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            Directory.CreateDirectory(dir);
+            var proxy = new FileBackedSystemProxyBackend(proxyFile, MakeUserOriginalProxy());
+
+            var exitCode = await RunChildAndWaitForAbruptExitAsync("s4a_owned_proxy_kill", dir, proxyFile);
+            var jBefore = FormatJournalState(new TransactionJournal(dir).ListPending());
+
+            var preRestartSnap = proxy.ReadSnapshot();
+            Assert.Equal("1", preRestartSnap.Enable.Value);
+            Assert.Equal("127.0.0.1:17890", preRestartSnap.Server.Value);
+            Assert.Equal("127.0.0.1:17890", new AppStore(dir).GetSystemProxyOwnership().Server);
+
+            string jR1, sR1;
+            using (var ctrl1 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl1.ReconcileStartupConsistencyAsync();
+                var healed = proxy.ReadSnapshot();
+                Assert.Equal("1", healed.Enable.Value);
+                Assert.Equal("10.0.0.5:8080", healed.Server.Value);
+                Assert.Equal("<local>", healed.Override.Value);
+                Assert.Null(ctrl1.Store.GetSystemProxyOwnership().Server);
+                Assert.False(ctrl1.SystemProxy.HasPendingUnrestoredOwnership);
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConsistencyState);
+                jR1 = FormatJournalState(ctrl1.Transactions.ListPending());
+                sR1 = ctrl1.ConsistencyState.ToString();
+            }
+
+            // Simulate user/third-party setting a new proxy 127.0.0.1:9999 before Restart #2
+            proxy.ApplyProxy("127.0.0.1:9999", "*.custom;<local>");
+
+            string jR2, sR2;
+            using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                var afterR2 = proxy.ReadSnapshot();
+                Assert.Equal("1", afterR2.Enable.Value);
+                Assert.Equal("127.0.0.1:9999", afterR2.Server.Value);
+                Assert.Equal("*.custom;<local>", afterR2.Override.Value);
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+                jR2 = FormatJournalState(ctrl2.Transactions.ListPending());
+                sR2 = ctrl2.ConsistencyState.ToString();
+            }
+
+            rows.Add(new(
+                "04a SysProxyCrash",
+                $"Process.Kill with owned proxy 127.0.0.1:17890 (exit={exitCode})",
+                "Owned=127.0.0.1:17890 Restore=10.0.0.5:8080",
+                $"{jBefore} -> {jR1} -> {jR2}",
+                $"{sR1} -> {sR2}",
+                "PASS (healed 10.0.0.5:8080, 127.0.0.1:9999 preserved)"));
+        }
+
+        // 4b: Killed mid SwitchTunMode + real isolated fletch.exe abrupt kill
+        {
+            var dir = Path.Combine(_tempDir, "abrupt-04b-tun-switch");
+            var proxyFile = Path.Combine(_tempDir, "abrupt-04b-proxy.json");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            Directory.CreateDirectory(dir);
+            var seedStore = new AppStore(dir);
+            seedStore.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-04b",
+                Name = "TUN Switch Profile",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Node-4B", Type = "socks5", Server = "127.0.0.1", Port = 1094 }]
+            }, makeActiveIfNone: true);
+            var proxy = new FileBackedSystemProxyBackend(proxyFile, MakeUserOriginalProxy());
+
+            var exitCode = await RunChildAndWaitForAbruptExitAsync("s4b_switch_tun_kill", dir, proxyFile);
+            var pendingBefore = new TransactionJournal(dir).ListPending();
+            var recBefore = Assert.Single(pendingBefore);
+            Assert.Equal("SwitchTunMode", recBefore.OperationType);
+            Assert.Equal("ApplyingExternal", recBefore.Phase);
+            var jBefore = FormatJournalState(pendingBefore);
+            Assert.Equal("127.0.0.1:17891", proxy.ReadSnapshot().Server.Value);
+
+            string jR1, sR1;
+            using (var ctrl1 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl1.ReconcileStartupConsistencyAsync();
+                Assert.Equal("10.0.0.5:8080", proxy.ReadSnapshot().Server.Value);
+                Assert.Null(ctrl1.Store.GetSystemProxyOwnership().Server);
+                Assert.Empty(ctrl1.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConsistencyState);
+                jR1 = FormatJournalState(ctrl1.Transactions.ListPending());
+                sR1 = ctrl1.ConsistencyState.ToString();
+            }
+
+            string jR2, sR2;
+            using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                Assert.Equal("10.0.0.5:8080", proxy.ReadSnapshot().Server.Value);
+                Assert.Empty(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+                jR2 = FormatJournalState(ctrl2.Transactions.ListPending());
+                sR2 = ctrl2.ConsistencyState.ToString();
+            }
+
+            var liveCoreNote = "fletch-absent";
+            var bundledBin = FindBundledBinDirectory();
+            if (!string.IsNullOrEmpty(bundledBin) &&
+                File.Exists(Path.Combine(bundledBin, "fletch", AppConstants.FletchBinaryName)))
+            {
+                var liveDir = Path.Combine(_tempDir, "abrupt-04b-live-core");
+                var liveProxyFile = Path.Combine(_tempDir, "abrupt-04b-live-proxy.json");
+                Directory.CreateDirectory(liveDir);
+                var liveProxy = new FileBackedSystemProxyBackend(liveProxyFile, MakeUserOriginalProxy());
+                var (mixedPort, apiPort) = AllocateTwoFreePorts();
+                var dummyPort = AllocateTwoFreePorts().PortA;
+
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+                using var ctrlLive = new DartController(liveDir, bundledBin, liveProxy);
+                ctrlLive.Store.UpdateSettings(s =>
+                {
+                    s.MixedPort = mixedPort;
+                    s.ClashApiPort = apiPort;
+                    s.EnableTun = false;
+                    s.AutoSetSystemProxy = true;
+                    s.BlockQuic = false;
+                    s.UseBuiltinRules = false;
+                    s.Language = "en";
+                });
+                ctrlLive.Store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "sub-live-kill",
+                    Name = "Live Core Kill Profile",
+                    Format = "clash",
+                    Nodes = [new ProxyNode { Name = "Live-Kill-Node", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }]
+                }, makeActiveIfNone: true);
+
+                var killedFlag = 0;
+                var unexpectedExitTcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var proxyRestoredTcs = new TaskCompletionSource<ProxyRegistrySnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+                ctrlLive.Core.UnexpectedExit += code => unexpectedExitTcs.TrySetResult(code);
+                ctrlLive.StateChanged += () =>
+                {
+                    if (Volatile.Read(ref killedFlag) != 0 && !ctrlLive.Core.IsRunning)
+                    {
+                        var snap = liveProxy.ReadSnapshot();
+                        if (string.Equals(snap.Server.Value, "10.0.0.5:8080", StringComparison.OrdinalIgnoreCase) &&
+                            !ctrlLive.SystemProxy.HasPendingUnrestoredOwnership)
+                        {
+                            proxyRestoredTcs.TrySetResult(snap);
+                        }
+                    }
+                };
+
+                try
+                {
+                    await ctrlLive.StartCoreAsync(cts.Token);
+                    Assert.True(ctrlLive.Core.IsRunning);
+                    var corePid = ctrlLive.Core.ProcessId;
+                    Assert.True(corePid.HasValue);
+                    Assert.Equal($"127.0.0.1:{mixedPort}", liveProxy.ReadSnapshot().Server.Value);
+
+                    // Kill ONLY this isolated child fletch.exe PID
+                    Volatile.Write(ref killedFlag, 1);
+                    using (var coreProc = Process.GetProcessById(corePid.Value))
+                    {
+                        coreProc.Kill();
+                    }
+
+                    var coreExitCode = await unexpectedExitTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.NotEqual(0, coreExitCode);
+
+                    var restoredSnap = await proxyRestoredTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal("1", restoredSnap.Enable.Value);
+                    Assert.Equal("10.0.0.5:8080", restoredSnap.Server.Value);
+                    liveCoreNote = $"real-fletch-killed(pid={corePid.Value},code={coreExitCode},proxy-restored)";
+                }
+                finally
+                {
+                    await ctrlLive.ShutdownAsync();
+                }
+            }
+
+            rows.Add(new(
+                "04b SwitchTun+Core",
+                $"Process.Kill mid SwitchTunMode (exit={exitCode}) + {liveCoreNote}",
+                "Tun=true Owned=127.0.0.1:17891",
+                $"{jBefore} -> {jR1} -> {jR2}",
+                $"{sR1} -> {sR2}",
+                "PASS (proxy healed, SwitchTun reconciled)"));
+        }
+
+        LogAbruptExitSummary([.. rows]);
+    }
+
+    [Fact]
+    public async Task AbruptExit_05_KilledMidRollback_RepeatedRestartsStable()
+    {
+        var dir = Path.Combine(_tempDir, "abrupt-05-mid-rollback");
+        var proxyFile = Path.Combine(_tempDir, "abrupt-05-proxy.json");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        Directory.CreateDirectory(dir);
+
+        var seedStore = new AppStore(dir);
+        seedStore.UpdateSettings(s => s.Language = "en");
+        var subA = seedStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-a",
+            Name = "Stable Profile A",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Node-A-01", Type = "socks5", Server = "127.0.0.1", Port = 1095 }]
+        }, makeActiveIfNone: true);
+        var subB = seedStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-b",
+            Name = "Candidate Profile B",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Node-B-01", Type = "socks5", Server = "127.0.0.1", Port = 1096 }]
+        }, makeActiveIfNone: false);
+        var hashA = subA.ConfigHash;
+        var hashB = subB.ConfigHash;
+        var proxy = new FileBackedSystemProxyBackend(proxyFile);
+
+        // Child 1: switches to sub-b, writes ActivateProfile(RollingBack), kills before rollback finishes
+        var exit1 = await RunChildAndWaitForAbruptExitAsync(
+            "s5_kill_mid_rollback",
+            dir,
+            proxyFile,
+            new Dictionary<string, string>
+            {
+                [EnvAbruptPrevHash] = hashA,
+                [EnvAbruptTargetHash] = hashB
+            });
+
+        var pendingAfterKill1 = new TransactionJournal(dir).ListPending();
+        var recKill1 = Assert.Single(pendingAfterKill1);
+        Assert.Equal("ActivateProfile", recKill1.OperationType);
+        Assert.Equal("RollingBack", recKill1.Phase);
+        Assert.Equal(0, recKill1.RetryCount);
+        Assert.Equal("sub-b", new AppStore(dir).ActiveSubId);
+
+        // Child 2 (nested kill mid-rollback): runs ReconcileStartupConsistencyAsync which increments RetryCount=1
+        // and kills inside BeforePersistIndexHookForTest right before CommitProfileActivation("sub-a") writes config.json!
+        var exit2 = await RunChildAndWaitForAbruptExitAsync("s5_kill_during_reconcile_rollback", dir, proxyFile);
+
+        var pendingBefore = new TransactionJournal(dir).ListPending();
+        var recKill2 = Assert.Single(pendingBefore);
+        Assert.Equal("ActivateProfile", recKill2.OperationType);
+        Assert.Equal("RollingBack", recKill2.Phase);
+        Assert.Equal(1, recKill2.RetryCount);
+        Assert.Equal("sub-b", new AppStore(dir).ActiveSubId);
+        var jBefore = FormatJournalState(pendingBefore);
+
+        // Restart #1: continues rollback -> restores sub-a (H_a), verifies rollback, completes journal -> Synced
+        string jR1, sR1, configDigestAfterR1;
+        long selRevAfterR1;
+        using (var ctrl1 = new DartController(dir, emptyBin, proxy))
+        {
+            await ctrl1.ReconcileStartupConsistencyAsync();
+            Assert.Equal("sub-a", ctrl1.Store.ActiveSubId);
+            Assert.Equal(hashA, ctrl1.Store.GetSubscriptionMetadata("sub-a")?.ConfigHash);
+            Assert.Equal("Node-A-01", Assert.Single(ctrl1.Store.GetSubscription("sub-a")!.Nodes).Name);
+            Assert.Empty(ctrl1.Transactions.ListPending());
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConsistencyState);
+            selRevAfterR1 = ctrl1.Store.SelectionRevision;
+            configDigestAfterR1 = FileUtils.Sha256File(ctrl1.Store.ConfigPath);
+            jR1 = FormatJournalState(ctrl1.Transactions.ListPending());
+            sR1 = ctrl1.ConsistencyState.ToString();
+        }
+
+        // Restart #2: 100% idempotent — sub-a stays active, SelectionRevision & StoreMutationVersion & config.json unchanged, journal empty, Synced
+        string jR2, sR2;
+        using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+        {
+            var mutVerBeforeR2 = ctrl2.Store.StoreMutationVersion;
+            var selRevBeforeR2 = ctrl2.Store.SelectionRevision;
+            await ctrl2.ReconcileStartupConsistencyAsync();
+            Assert.Equal("sub-a", ctrl2.Store.ActiveSubId);
+            Assert.Equal(hashA, ctrl2.Store.GetSubscriptionMetadata("sub-a")?.ConfigHash);
+            Assert.Equal(selRevAfterR1, ctrl2.Store.SelectionRevision);
+            Assert.Equal(selRevBeforeR2, ctrl2.Store.SelectionRevision);
+            Assert.Equal(mutVerBeforeR2, ctrl2.Store.StoreMutationVersion);
+            Assert.Equal(configDigestAfterR1, FileUtils.Sha256File(ctrl2.Store.ConfigPath));
+            Assert.Empty(ctrl2.Transactions.ListPending());
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+            jR2 = FormatJournalState(ctrl2.Transactions.ListPending());
+            sR2 = ctrl2.ConsistencyState.ToString();
+        }
+
+        LogAbruptExitSummary(new AbruptExitSummaryRow(
+            "05 KilledMidRollback",
+            $"2x Process.Kill mid-rollback (exits={exit1},{exit2})",
+            $"Active=sub-b->sub-a ({hashA[..8]})",
+            $"{jBefore} -> {jR1} -> {jR2}",
+            $"{sR1} -> {sR2}",
+            $"PASS (sub-a restored, SelRev={selRevAfterR1} stable)"));
+    }
 }

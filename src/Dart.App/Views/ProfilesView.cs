@@ -3,6 +3,8 @@ using Dart.Core.Converter;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
+using Dart.Core.Runtime;
+using Dart.Core.Storage;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -22,7 +24,8 @@ namespace Dart.App.Views;
 public sealed partial class ProfilesView : ShellPageBase {
     private bool _compact, _isAdding, _isDropping; private string _activeSubTab = "local"; private int _lastLocalHash, _lastCardsHash;
     private Action<UIElement, int, bool> _navigateSubTab = null!; private Action<string[]?, string?> _syncTabBar = null!;
-    private readonly HashSet<string> _updatingSubIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _updatingSubIds = new(StringComparer.Ordinal),
+        _togglingNodeIds = new(StringComparer.Ordinal);
     private readonly BadgeSlot _listCountBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly StackPanel _localCardsStack = new() { Spacing = 6 }, _cardsStack = new() { Spacing = 6 };
     private readonly StackPanel _remotePane = new() { Spacing = 8, AllowDrop = true, Background = TransparentBrush };
@@ -154,8 +157,8 @@ public sealed partial class ProfilesView : ShellPageBase {
         var hc = new HashCode(); hc.Add(HashCode.Combine(lang, ThemeKey, activeId));
         foreach (var s in subs) {
             hc.Add(HashCode.Combine(s.Id, s.Name, s.Url, s.NodeCount, s.ProviderCount, s.AutoUpdateMinutes, s.UpdatedAt, s.CanRollback));
-            hc.Add(HashCode.Combine(s.UpdateViaProxy, s.ConfigHash, _updatingSubIds.Contains(s.Id),
-                s.UserInfo?.Upload, s.UserInfo?.Download, s.UserInfo?.Total, s.UserInfo?.Expire));
+            hc.Add(HashCode.Combine(s.MetadataRevision, s.ContentRevision, s.UpdateViaProxy, s.ConfigHash, _updatingSubIds.Contains(s.Id)));
+            hc.Add(HashCode.Combine(s.UserInfo?.Upload, s.UserInfo?.Download, s.UserInfo?.Total, s.UserInfo?.Expire));
         }
         SyncStaticList(_cardsStack, subs, hc.ToHashCode(), ref _lastCardsHash,
             en ? "No remote subscriptions saved yet. Import a subscription URL or drop a file above."
@@ -181,15 +184,34 @@ public sealed partial class ProfilesView : ShellPageBase {
         }
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight,
             MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl, async () => {
-                if (await AD.ShowProfileMetadataDialogAsync(XamlRoot, Ctrl, Ctrl.Store.GetSubscriptionMetadata(subId) ?? sub)) Refresh();
+                var latest = Ctrl.Store.GetSubscriptionMetadata(subId);
+                if (latest == null) { Refresh(); return; }
+                if (await AD.ShowProfileMetadataDialogAsync(XamlRoot, Ctrl, latest)) Refresh();
             }),
-            MakeAsyncMenuItem(I18n.T("subs.editRaw", lang), "\uE943", Ctrl,
-                async () => { if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh(); }),
-            sub.CanRollback ? MakeAsyncMenuItem(I18n.T("subs.rollback", lang), "\uE7A7", Ctrl,
-                async () => { await Ctrl.RollbackSubscriptionAsync(subId); Refresh(); }) : null,
+            MakeAsyncMenuItem(I18n.T("subs.editRaw", lang), "\uE943", Ctrl, async () => {
+                if (Ctrl.Store.GetSubscriptionMetadata(subId) == null) { Refresh(); return; }
+                if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh();
+            }),
+            sub.CanRollback ? MakeAsyncMenuItem(I18n.T("subs.rollback", lang), "\uE7A7", Ctrl, async () => {
+                var latest = Ctrl.Store.GetSubscriptionMetadata(subId);
+                if (latest == null) { Refresh(); return; }
+                var ok = await AD.ShowDeleteConfirmDialogAsync(XamlRoot,
+                    en ? "Rollback Profile Content" : "回滚订阅内容",
+                    en ? $"Rollback content and nodes of '{latest.Name}' to the previous version? "
+                            + "Profile name, URL, and update preferences will be preserved."
+                       : $"确定将订阅「{latest.Name}」的节点和配置内容回滚到上一版本吗？配置名称、订阅地址和更新偏好将保持不变。",
+                    I18n.T("subs.rollback", lang), en ? "Cancel" : "取消");
+                if (!ok) return;
+                await Ctrl.RollbackSubscriptionAsync(subId); Refresh();
+                Toast($"Rolled back content of '{latest.Name}' (name, URL, and update preferences preserved).",
+                    $"已回滚「{latest.Name}」的配置内容（名称、订阅地址与更新偏好保持不变）。");
+            }) : null,
             new MenuFlyoutSeparator(),
-            MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl,
-                () => DeleteSubscriptionAsync(Ctrl.Store.GetSubscriptionMetadata(subId) ?? sub, en), danger: true));
+            MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl, async () => {
+                var latest = Ctrl.Store.GetSubscriptionMetadata(subId);
+                if (latest == null) { Refresh(); return; }
+                await DeleteSubscriptionAsync(latest, en);
+            }, danger: true));
         bool hasUrl = !string.IsNullOrWhiteSpace(sub.Url), updating = _updatingSubIds.Contains(subId);
         var updRing = MakeProgressRing(14, updating);
         var updIcon = Align(FluentIcon(hasUrl ? "\uE72C" : "\uE943", 13), v: VAlign.Center); SetVis(updIcon, !updating);
@@ -197,15 +219,20 @@ public sealed partial class ProfilesView : ShellPageBase {
         var splitBtn = new SplitButton { Height = 32, MinHeight = 32, CornerRadius = new(6), VerticalAlignment = VAlign.Center,
             IsEnabled = !updating, Flyout = menu, Content = HStack(6, updRing, updIcon, Txt(splitLbl, 13)) };
         SetName(splitBtn, $"{splitLbl} {sub.Name}");
-        splitBtn.Click += async (_, _) => await OnSubscriptionPrimaryActionAsync(subId, hasUrl, splitBtn, updRing, updIcon);
+        splitBtn.Click += async (_, _) => await OnSubscriptionPrimaryActionAsync(subId, splitBtn, updRing, updIcon);
         var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(8, enableBtn, splitBtn)), new(12, 8, 12, 8));
         if (isActive) { (card.Background, card.BorderBrush) = (SelectedSurfaceBrush(), SelectedBorderBrush());
             if (IsHighContrast) card.BorderThickness = new(2); }
         return card;
     }
 
-    private async Task OnSubscriptionPrimaryActionAsync(string subId, bool hasUrl, Control btn, ProgressRing ring, FontIcon icon) {
-        if (!hasUrl) { await RunSafe(async () => { if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh(); }); return; }
+    private async Task OnSubscriptionPrimaryActionAsync(string subId, Control btn, ProgressRing ring, FontIcon icon) {
+        var latest = Ctrl.Store.GetSubscriptionMetadata(subId);
+        if (latest == null) { Refresh(); return; }
+        if (string.IsNullOrWhiteSpace(latest.Url)) {
+            await RunSafe(async () => { if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh(); });
+            return;
+        }
         if (!_updatingSubIds.Add(subId)) return;
         await RunSafe(async () => {
             var sum = await Ctrl.RefreshSubscriptionAsync(subId);
@@ -227,16 +254,18 @@ public sealed partial class ProfilesView : ShellPageBase {
     }
     private void RenderLocalNodes(bool en, List<CustomNodeRecord> nodes) {
         var hc = new HashCode(); hc.Add(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, nodes.Count));
-        foreach (var c in nodes)
+        foreach (var c in nodes) {
             hc.Add(HashCode.Combine(c.Id, c.Enabled, c.UpdatedAt, c.Node.Name, c.Node.Type, c.Node.Server, c.Node.Port,
-                (c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow, c.Node.PortHopInterval,
-                    EqI(c.Node.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(c.Node) : c.Node.UdpRelayMode)));
+                Fingerprints.NodeFingerprint(c.Node)));
+            hc.Add(HashCode.Combine(c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow,
+                c.Node.PortHopInterval, EqI(c.Node.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(c.Node) : c.Node.UdpRelayMode));
+        }
         SyncStaticList(_localCardsStack, nodes, hc.ToHashCode(), ref _lastLocalHash,
             en ? "No local nodes yet. Click Add Node above to add manually or import links."
                : "暂无本地节点，点击右上角「添加节点」可手动填写或批量导入。", rec => BuildLocalNodeCard(rec, en));
     }
     private UIElement BuildLocalNodeCard(CustomNodeRecord rec, bool en) {
-        var n = rec.Node; var chip = MakeIconChip("\uE774", rec.Enabled ? AccentIndigo : MutedGray, 32, 15, 6);
+        var recId = rec.Id; var n = rec.Node; var chip = MakeIconChip("\uE774", rec.Enabled ? AccentIndigo : MutedGray, 32, 15, 6);
         var dp = CoreConfigBuilder.ExtractDialerProxy(n);
         var haloUdp = EqI(n.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(n) : "auto";
         var titleRow = HStack(8, Txt(n.Name, 14, bold: true, ellipsis: true), MakeBadge(n.Type.ToUpperInvariant(), "indigo"),
@@ -250,22 +279,60 @@ public sealed partial class ProfilesView : ShellPageBase {
         var net = !string.IsNullOrWhiteSpace(n.Network) && !EqI(n.Network, defNet) ? $"  ·  {n.Network}" : "";
         var sni = !string.IsNullOrWhiteSpace(n.Servername) ? $"  ·  {n.Servername}" : "";
         var mid = VCenter(3, titleRow, Txt($"{n.Server}:{n.Port}{net}{sni}", 12, subtle: true, mono: true, ellipsis: true));
+        var suppressToggle = false;
         var toggle = MakeToggleSwitch(rec.Enabled, en ? $"Enable {n.Name}" : $"启用 {n.Name}");
-        toggle.Toggled += async (_, _) => { rec.Enabled = toggle.IsOn; await RunSafe(() => Ctrl.SaveCustomNodeAsync(rec), toggle); Refresh(); };
+        toggle.Toggled += async (_, _) => {
+            if (suppressToggle) return;
+            var want = toggle.IsOn;
+            if (!_togglingNodeIds.Add(recId)) {
+                suppressToggle = true;
+                try { toggle.IsOn = Ctrl.Store.GetCustomNode(recId)?.Enabled ?? !want; } finally { suppressToggle = false; }
+                return;
+            }
+            toggle.IsEnabled = false;
+            try {
+                var cur = Ctrl.Store.GetCustomNode(recId);
+                if (cur == null) return;
+                if (cur.Enabled == want) return;
+                cur.Enabled = want;
+                await Ctrl.SaveCustomNodeAsync(cur);
+            } catch (OperationSupersededException) { }
+            catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); }
+            finally {
+                _togglingNodeIds.Remove(recId);
+                var auth = Ctrl.Store.GetCustomNode(recId);
+                suppressToggle = true;
+                try { if (auth != null) toggle.IsOn = auth.Enabled; } finally { suppressToggle = false; }
+                toggle.IsEnabled = true;
+                Refresh();
+            }
+        };
         Button? copyBtn = null;
-        if (ShareLinkParser.TryBuildShareLink(n, out var link)) {
+        if (ShareLinkParser.TryBuildShareLink(n, out _)) {
             copyBtn = MakeIconButton("\uE71B", out _, 13);
             SetA11y(copyBtn, en ? $"Copy share link for {n.Name}" : $"复制 {n.Name} 分享链接", en ? "Copy Share Link" : "复制分享链接");
-            copyBtn.Click += (_, _) => CopyTextWithToast(link, Ctrl, "Copied share link to clipboard.", "已复制节点分享链接到剪贴板。");
+            copyBtn.Click += (_, _) => {
+                var latest = Ctrl.Store.GetCustomNode(recId);
+                if (latest == null) { Refresh(); return; }
+                if (ShareLinkParser.TryBuildShareLink(latest.Node, out var link))
+                    CopyTextWithToast(link, Ctrl, "Copied share link to clipboard.", "已复制节点分享链接到剪贴板。");
+            };
         }
         var editBtn = MakeIconButton("\uE70F", out _, 13); SetA11y(editBtn, en ? $"Edit {n.Name}" : $"编辑 {n.Name}", en ? "Edit" : "编辑");
-        editBtn.Click += (_, _) => _ = RunSafe(async () => { if (await AD.ShowCustomNodeDialogAsync(XamlRoot, Ctrl, rec)) Refresh(); });
+        editBtn.Click += (_, _) => _ = RunSafe(async () => {
+            var latest = Ctrl.Store.GetCustomNode(recId);
+            if (latest == null) { Refresh(); return; }
+            if (await AD.ShowCustomNodeDialogAsync(XamlRoot, Ctrl, latest)) Refresh();
+        });
         var delBtn = MakeIconButton("\uE74D", out var delIcon, 13); delIcon.Foreground = BrushOf(AccessibleDangerColor());
         SetA11y(delBtn, en ? $"Delete {n.Name}" : $"删除 {n.Name}", en ? "Delete" : "删除");
         delBtn.Click += (_, _) => _ = RunSafe(async () => {
+            var latest = Ctrl.Store.GetCustomNode(recId);
+            if (latest == null) { Refresh(); return; }
+            var nodeName = latest.Node.Name;
             if (!await ConfirmDeleteAsync(XamlRoot, en, "Delete Local Node", "删除本地节点",
-                $"Delete local node '{n.Name}'?", $"确定要删除本地节点「{n.Name}」吗？删除后无法恢复。")) return;
-            if (await Ctrl.RemoveCustomNodeAsync(rec.Id)) { Toast($"Removed local node '{n.Name}'.", $"已删除本地节点「{n.Name}」。"); Refresh(); }
+                $"Delete local node '{nodeName}'?", $"确定要删除本地节点「{nodeName}」吗？删除后无法恢复。")) return;
+            if (await Ctrl.RemoveCustomNodeAsync(recId)) { Toast($"Removed local node '{nodeName}'.", $"已删除本地节点「{nodeName}」。"); Refresh(); }
         });
         var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(6, toggle, copyBtn, editBtn, delBtn)), new(12, 8, 12, 8));
         if (!rec.Enabled) card.Opacity = 0.65; return card;

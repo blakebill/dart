@@ -1292,4 +1292,275 @@ public sealed class UiLogicAndRegressionTests
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task UiConsistency_D08MetadataReread_RevisionSignatureAndNodeFingerprintSameMillisecondEdits()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-ui-d08-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+            const string yamlV1 = """
+                proxies:
+                  - name: HK-01
+                    type: ss
+                    server: hk1.example.com
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: pw1
+                rules:
+                  - MATCH,DIRECT
+                """;
+            const string yamlV2 = """
+                proxies:
+                  - name: HK-01
+                    type: ss
+                    server: hk1.example.com
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: pw2
+                  - name: JP-01
+                    type: ss
+                    server: jp1.example.com
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: pw2
+                rules:
+                  - MATCH,DIRECT
+                """;
+            const string yamlDraft = """
+                proxies:
+                  - name: SG-Draft
+                    type: ss
+                    server: sg.example.com
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: draft
+                rules:
+                  - MATCH,DIRECT
+                """;
+
+            var created = await ctrl.AddSubscriptionAsync("SubA", yamlV1);
+            var meta0 = ctrl.Store.GetSubscriptionMetadata(created.Id);
+            Assert.NotNull(meta0);
+            Assert.False(meta0!.UpdateViaProxy);
+
+            // 1. Toggling UpdateViaProxy + changing URL increments MetadataRevision & SourceRevision, keeps ContentRevision
+            await ctrl.UpdateSubscriptionMetadataAsync(created.Id, "SubA", "https://example.com/sub.yaml", 60, updateViaProxy: true);
+            var meta1 = ctrl.Store.GetSubscriptionMetadata(created.Id);
+            Assert.NotNull(meta1);
+            Assert.True(meta1!.UpdateViaProxy);
+            Assert.Equal(60, meta1.AutoUpdateMinutes);
+            Assert.Equal("https://example.com/sub.yaml", meta1.Url);
+            Assert.True(meta1.MetadataRevision > meta0.MetadataRevision);
+            Assert.True(meta1.SourceRevision > meta0.SourceRevision);
+            Assert.Equal(meta0.ContentRevision, meta1.ContentRevision);
+
+            // 2. Dialog re-read preserves UpdateViaProxy on subsequent rename-only update
+            var latestForDialog = ctrl.Store.GetSubscriptionMetadata(created.Id)!;
+            await ctrl.UpdateSubscriptionMetadataAsync(
+                latestForDialog.Id, "SubA-Renamed", latestForDialog.Url, latestForDialog.AutoUpdateMinutes, latestForDialog.UpdateViaProxy);
+            var meta2 = ctrl.Store.GetSubscriptionMetadata(created.Id)!;
+            Assert.Equal("SubA-Renamed", meta2.Name);
+            Assert.True(meta2.UpdateViaProxy);
+            Assert.True(meta2.MetadataRevision > meta1.MetadataRevision);
+            Assert.Equal(meta1.SourceRevision, meta2.SourceRevision);
+
+            // 3. Raw editor optimistic conflict detection via expectedConfigHash + deliberate overwrite preserves UpdateViaProxy
+            var openHash = meta2.ConfigHash;
+            var bgUpdated = await ctrl.SaveRawSubscriptionContentAsync(created.Id, yamlV2);
+            Assert.NotEqual(openHash, bgUpdated.ConfigHash);
+            Assert.True(bgUpdated.ContentRevision > meta2.ContentRevision);
+
+            await Assert.ThrowsAsync<ProfileVersionConflictException>(() =>
+                ctrl.SaveRawSubscriptionContentAsync(created.Id, yamlDraft, expectedConfigHash: openHash));
+            Assert.Equal(2, ctrl.Store.GetSubscriptionMetadata(created.Id)!.NodeCount);
+
+            var refreshedHash = ctrl.Store.GetSubscriptionMetadata(created.Id)!.ConfigHash;
+            var overwritten = await ctrl.SaveRawSubscriptionContentAsync(created.Id, yamlDraft, expectedConfigHash: refreshedHash);
+            Assert.Equal(1, overwritten.NodeCount);
+            Assert.True(ctrl.Store.GetSubscriptionMetadata(created.Id)!.UpdateViaProxy);
+
+            // 4. Deleting profile causes subsequent UpdateSubscriptionMetadataAsync to fail cleanly
+            Assert.True(await ctrl.RemoveSubscriptionAsync(created.Id));
+            await Assert.ThrowsAsync<KeyNotFoundException>(() =>
+                ctrl.UpdateSubscriptionMetadataAsync(created.Id, "Ghost", "", 0, false));
+
+            // 5. Same-millisecond custom node edits to password/UUID/SNI/TLS/transport produce distinct Fingerprints.NodeFingerprint
+            ProxyNode MakeVless(string uuid, string? sni, bool? tls, string? net, string wsPath) => new()
+            {
+                Name = "Local-VLESS",
+                Type = "vless",
+                Server = "edge.example.com",
+                Port = 443,
+                Uuid = uuid,
+                Servername = sni,
+                Tls = tls,
+                Network = net,
+                WsOpts = net == "ws" ? new WsOptions { Path = wsPath } : null
+            };
+            var fpBase = Fingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", true, "ws", "/v1"));
+            var fpUuid = Fingerprints.NodeFingerprint(MakeVless("22222222-2222-2222-2222-222222222222", "a.example.com", true, "ws", "/v1"));
+            var fpSni = Fingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "b.example.com", true, "ws", "/v1"));
+            var fpTls = Fingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", false, "ws", "/v1"));
+            var fpNet = Fingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", true, "tcp", "/v1"));
+            var fpPath = Fingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", true, "ws", "/v2"));
+            Assert.Equal(6, new HashSet<string>(StringComparer.Ordinal) { fpBase, fpUuid, fpSni, fpTls, fpNet, fpPath }.Count);
+
+            var ss1 = Fingerprints.NodeFingerprint(new ProxyNode { Name = "SS", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "secret-a" });
+            var ss2 = Fingerprints.NodeFingerprint(new ProxyNode { Name = "SS", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "secret-b" });
+            Assert.NotEqual(ss1, ss2);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UiConsistency_CoreRuntimeStatusContract_StoppedPendingStartSyncedAndRecoveryRequired()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-ui-status-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+
+            // 1. Fresh stopped state starts as stopped / synced
+            var stInit = await ctrl.GetRuntimeStatusAsync();
+            Assert.False(stInit.Running);
+            Assert.Equal("stopped", stInit.RuntimeState);
+            Assert.Equal("synced", stInit.ConsistencyState);
+            Assert.Null(stInit.ConsistencyMessage);
+
+            // 2. Saving a subscription while stopped marks saved-pending-start
+            const string yaml = """
+                proxies:
+                  - name: Status-Node
+                    type: socks5
+                    server: 127.0.0.1
+                    port: 1081
+                rules:
+                  - MATCH,DIRECT
+                """;
+            var sub = await ctrl.AddSubscriptionAsync("StatusSub", yaml);
+            var stPending = await ctrl.GetRuntimeStatusAsync();
+            Assert.False(stPending.Running);
+            Assert.Equal("stopped", stPending.RuntimeState);
+            Assert.Equal("saved-pending-start", stPending.ConsistencyState);
+
+            // 3. Running core reports running / synced with applied profile & hash metadata
+            ctrl.AttachMockRunningCoreForTest(apiPort: 29099, initTopology: true);
+            var stRunning = await ctrl.GetRuntimeStatusAsync();
+            Assert.Equal("running", stRunning.RuntimeState);
+            Assert.Equal("synced", stRunning.ConsistencyState);
+            Assert.Equal(sub.Id, stRunning.AppliedProfileId);
+            Assert.Equal(sub.ConfigHash, stRunning.AppliedConfigHash);
+            Assert.True(stRunning.CoreGeneration > 0);
+            Assert.Null(stRunning.ConsistencyMessage);
+
+            // 4. Exhausted startup recovery transaction surfaces recovery-required with non-empty ConsistencyMessage
+            var tx = ctrl.Transactions.Begin("ActivateProfile", sub.Id, sub.Id, "other", "Prepared");
+            Assert.True(ctrl.Transactions.TryIncrementRetry(tx.TransactionId, 2));
+            Assert.True(ctrl.Transactions.TryIncrementRetry(tx.TransactionId, 2));
+            await ctrl.ReconcileStartupConsistencyAsync();
+
+            var stRecovery = await ctrl.GetRuntimeStatusAsync();
+            Assert.Equal("recovery-required", stRecovery.ConsistencyState);
+            Assert.False(string.IsNullOrWhiteSpace(stRecovery.ConsistencyMessage));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UiConsistency_CoordinatedRuleAndCustomNodeMutations_GuardFailuresAndPreserveAuthoritativeState()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-ui-rules-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+            var stateChangedCount = 0;
+            ctrl.StateChanged += () => Interlocked.Increment(ref stateChangedCount);
+
+            // 1. Coordinated SaveLocalRuleAsync & RemoveLocalRuleAsync update revisions and raise StateChanged
+            var revBefore = ctrl.Store.LocalRulesRevision;
+            var savedRule = await ctrl.SaveLocalRuleAsync(new LocalRuleRecord
+            {
+                Id = "ui-rule-1",
+                Name = "Work Domains",
+                Mode = "structured",
+                MatchType = "domain_suffix",
+                Target = "proxy",
+                Values = ["example.org"],
+                Enabled = true
+            });
+            Assert.True(ctrl.Store.LocalRulesRevision > revBefore);
+            Assert.True(Volatile.Read(ref stateChangedCount) >= 1);
+            Assert.Equal("saved-pending-start", (await ctrl.GetRuntimeStatusAsync()).ConsistencyState);
+
+            // 2. Locked config.json during local-rule toggle leaves authoritative Store.Enabled untouched for UI revert
+            using (new FileStream(ctrl.Store.ConfigPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var copy = ctrl.Store.ListLocalRules().Single(r => r.Id == savedRule.Id);
+                copy.Enabled = false;
+                var ex = await Assert.ThrowsAnyAsync<Exception>(() => ctrl.SaveLocalRuleAsync(copy));
+                Assert.True(ex is IOException or UnauthorizedAccessException, $"Unexpected exception: {ex}");
+            }
+            Assert.True(ctrl.Store.ListLocalRules().Single(r => r.Id == savedRule.Id).Enabled);
+
+            Assert.True(await ctrl.RemoveLocalRuleAsync(savedRule.Id));
+            Assert.Empty(ctrl.Store.ListLocalRules());
+            Assert.False(await ctrl.RemoveLocalRuleAsync(savedRule.Id));
+
+            // 3. Coordinated SaveRemoteRuleSetAsync & RemoveRemoteRuleSetAsync bump MetadataRevision / SourceRevision cleanly
+            var crs1 = await ctrl.SaveRemoteRuleSetAsync(new HydratedCustomRuleSet
+            {
+                Id = "ui-crs-1",
+                Name = "Remote Set",
+                Url = "https://example.com/rules-v1.yaml",
+                Target = "proxy",
+                Enabled = true,
+                Rules = ["DOMAIN-SUFFIX,a.example.com,DIRECT"]
+            });
+            var crs2 = await ctrl.SaveRemoteRuleSetAsync(new HydratedCustomRuleSet
+            {
+                Id = crs1.Id,
+                Name = "Remote Set Edited",
+                Url = "https://example.com/rules-v2.yaml",
+                Target = "direct",
+                Enabled = false,
+                Rules = crs1.Rules
+            });
+            Assert.True(crs2.MetadataRevision > crs1.MetadataRevision);
+            Assert.True(crs2.SourceRevision > crs1.SourceRevision);
+            Assert.False(crs2.Enabled);
+            Assert.True(await ctrl.RemoveRemoteRuleSetAsync(crs1.Id));
+            Assert.Empty(ctrl.Store.ListCustomRuleSets());
+            Assert.False(await ctrl.RemoveRemoteRuleSetAsync(crs1.Id));
+
+            // 4. Locked config.json during custom-node toggle leaves authoritative Store.GetCustomNode(id).Enabled untouched
+            var customNode = await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+            {
+                Enabled = true,
+                Node = new ProxyNode { Name = "Local-Socks", Type = "socks5", Server = "127.0.0.1", Port = 1080 }
+            });
+            using (new FileStream(ctrl.Store.ConfigPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var cur = ctrl.Store.GetCustomNode(customNode.Id)!;
+                cur.Enabled = false;
+                var ex = await Assert.ThrowsAnyAsync<Exception>(() => ctrl.SaveCustomNodeAsync(cur));
+                Assert.True(ex is IOException or UnauthorizedAccessException, $"Unexpected exception: {ex}");
+            }
+            Assert.True(ctrl.Store.GetCustomNode(customNode.Id)!.Enabled);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

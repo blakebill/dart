@@ -428,24 +428,26 @@ public static partial class AppDialogs {
 
     public static async Task ShowLocalRuleDialogAsync(XamlRoot? xamlRoot, DartController ctrl, LocalRuleRecord? existing = null) {
         using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return;
+        var initial = existing != null ? ctrl.Store.ListLocalRules().FirstOrDefault(x => Eq(x.Id, existing.Id)) : null;
+        if (existing != null && initial == null) return;
         string T(string e, string z) => en ? e : z;
-        var nameBox = MakeBox(T("Rule Name", "规则名称"), existing?.Name, T("e.g. Direct Games / Proxy Apps", "例如：游戏直连 / 指定应用代理"));
+        var nameBox = MakeBox(T("Rule Name", "规则名称"), initial?.Name, T("e.g. Direct Games / Proxy Apps", "例如：游戏直连 / 指定应用代理"));
         var modeRadios = new RadioButtons { Header = T("Editor Mode", "编辑模式"), MaxColumns = 2,
-            SelectedIndex = existing?.Mode == "text" ? 1 : 0,
+            SelectedIndex = initial?.Mode == "text" ? 1 : 0,
             Items = { new RadioButton { Content = T("Structured Rule", "结构化向导"), Tag = "structured" },
                       new RadioButton { Content = T("Raw Rule Text", "原生规则文本"), Tag = "text" } } };
         var typeCombo = MakeTagCombo(T("Match Type", "匹配类型"), [
             ("domain_suffix", "DOMAIN-SUFFIX"), ("domain", "DOMAIN"), ("domain_keyword", "DOMAIN-KEYWORD"),
             ("ip_cidr", "IP-CIDR"), ("ip_asn", "IP-ASN"), ("process_name", "PROCESS-NAME")
-        ], existing?.MatchType ?? "domain_suffix");
-        var targetCombo = CreateRuleTargetCombo(en, existing?.Target ?? "proxy", paren: true);
+        ], initial?.MatchType ?? "domain_suffix");
+        var targetCombo = CreateRuleTargetCombo(en, initial?.Target ?? "proxy", paren: true);
         var valuesBox = MakeMonoBox(T("Entries (one per line)", "匹配内容（每行一条）"),
-            existing != null ? string.Join('\n', existing.Values) : null, h: 160, wrap: true);
+            initial != null ? string.Join('\n', initial.Values) : null, h: 160, wrap: true);
         var procRow = BuildRunningProcessPicker(ctrl, en, exe => valuesBox.Text = AppendLine(valuesBox.Text, exe),
             out var loadProcs, out var hasProcs);
         var structuredPanel = VStack(12, typeCombo, targetCombo, procRow, valuesBox);
         var textRulesBox = MakeMonoBox(T("Rule Lines (e.g. DOMAIN-SUFFIX,openai.com,PROXY)",
-            "分流规则行（如 DOMAIN-SUFFIX,openai.com,PROXY）"), existing != null ? string.Join('\n', existing.Rules) : null, h: 232);
+            "分流规则行（如 DOMAIN-SUFFIX,openai.com,PROXY）"), initial != null ? string.Join('\n', initial.Rules) : null, h: 232);
         void SyncPane() {
             bool isText = (modeRadios.SelectedItem as RadioButton)?.Tag as string == "text",
                 isProc = !isText && SelectedComboTag(typeCombo) == "process_name";
@@ -455,16 +457,18 @@ public static partial class AppDialogs {
         modeRadios.SelectionChanged += (_, _) => SyncPane(); typeCombo.SelectionChanged += (_, _) => SyncPane(); SyncPane();
         var errBar = MakeErrorBar();
         var body = VStack(12, nameBox, modeRadios, structuredPanel, textRulesBox, errBar); body.MinWidth = 460;
-        var dlg = BuildDlg(root, existing == null ? T("Add Local Rule", "添加本地规则") : T("Edit Local Rule", "编辑本地规则"),
+        var dlg = BuildDlg(root, initial == null ? T("Add Local Rule", "添加本地规则") : T("Edit Local Rule", "编辑本地规则"),
             MakeDialogScroll(body, maxH: 520), pri: T("Save", "保存"), close: T("Close", "关闭"));
         BindDeferredClick(dlg, true, async _ => {
             var vals = valuesBox.Text.Split(['\r', '\n', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            ctrl.Store.SaveLocalRule(new() { Id = existing?.Id ?? Guid.NewGuid().ToString(), Name = nameBox.Text,
+            var enabled = initial != null
+                ? (ctrl.Store.ListLocalRules().FirstOrDefault(x => Eq(x.Id, initial.Id))?.Enabled ?? initial.Enabled)
+                : true;
+            await ctrl.SaveLocalRuleAsync(new() { Id = initial?.Id ?? Guid.NewGuid().ToString(), Name = nameBox.Text,
                 Mode = (modeRadios.SelectedItem as RadioButton)?.Tag as string ?? "structured",
                 MatchType = SelectedComboTag(typeCombo, "domain_suffix"), Target = SelectedComboTag(targetCombo, "proxy"),
                 Values = [.. vals], Rules = [.. textRulesBox.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)],
-                Enabled = existing?.Enabled ?? true });
-            await RestartAndNotifyAsync(ctrl);
+                Enabled = enabled });
         }, errBar: errBar);
         await ShowDialogSerializedAsync(dlg);
     }
@@ -472,6 +476,7 @@ public static partial class AppDialogs {
     public static async Task ShowRemoteRuleDialogAsync(XamlRoot? xamlRoot, DartController ctrl, CustomRuleSetMetadata meta) {
         using var g = Enter(xamlRoot, ctrl, out var root, out var en);
         if (!g.Ok || ctrl.Store.GetCustomRuleSet(meta.Id) is not { } full) return;
+        var crsId = full.Id;
         TextBox nameBox = MakeBox(L(en, "Name", "名称"), full.Name), urlBox = MakeBox("URL", full.Url);
         ComboBox targetCombo = CreateRuleTargetCombo(en, full.Target, false),
             autoCombo = MakeAutoUpdateCombo(en, L(en, "Auto-update", "自动更新间隔"), full.AutoUpdateMinutes, false);
@@ -479,43 +484,89 @@ public static partial class AppDialogs {
         var dlg = BuildDlg(root, L(en, "Edit Remote Rule-Set", "编辑远程规则集"),
             VStack(12, nameBox, urlBox, targetCombo, autoCombo, enabledCheck, errBar),
             pri: L(en, "Save", "保存"), sec: L(en, "Refresh Now", "立即刷新"), close: L(en, "Close", "关闭"), minW: 420);
-        void SaveEdits() {
-            (full.Name, full.Url, full.Target) = (nameBox.Text.Trim(), urlBox.Text.Trim(), SelectedComboTag(targetCombo, "proxy"));
-            (full.AutoUpdateMinutes, full.Enabled) = (ParseIntTag(autoCombo), enabledCheck.IsChecked == true);
-            ctrl.Store.SaveCustomRuleSet(full);
+        async Task SaveEditsAsync() {
+            var latest = ctrl.Store.GetCustomRuleSet(crsId)
+                ?? throw new KeyNotFoundException(L(en, "Remote rule-set no longer exists.", "远程规则集已不存在。"));
+            (latest.Name, latest.Url, latest.Target) = (nameBox.Text.Trim(), urlBox.Text.Trim(), SelectedComboTag(targetCombo, "proxy"));
+            (latest.AutoUpdateMinutes, latest.Enabled) = (ParseIntTag(autoCombo), enabledCheck.IsChecked == true);
+            await ctrl.SaveRemoteRuleSetAsync(latest);
         }
-        BindDeferredClick(dlg, true, async _ => { SaveEdits(); await RestartAndNotifyAsync(ctrl); }, errBar: errBar);
-        BindDeferredClick(dlg, false, async _ => { SaveEdits(); await ctrl.RefreshRemoteRuleSetAsync(full.Id); }, errBar: errBar);
+        BindDeferredClick(dlg, true, _ => SaveEditsAsync(), errBar: errBar);
+        BindDeferredClick(dlg, false, async _ => { await SaveEditsAsync(); await ctrl.RefreshRemoteRuleSetAsync(crsId); }, errBar: errBar);
         await ShowDialogSerializedAsync(dlg);
     }
 
     public static async Task<bool> ShowRawProfileEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl, string profileId) {
         using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
-        var loaded = await Task.Run(() => ctrl.Store.GetSubscriptionNameAndRaw(profileId));
-        if (loaded == null || App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
-        var (subName, raw) = loaded.Value;
+        var loaded = await Task.Run(() => (Raw: ctrl.Store.GetSubscriptionNameAndRaw(profileId),
+            Meta: ctrl.Store.GetSubscriptionMetadata(profileId)));
+        if (loaded.Raw == null || loaded.Meta == null || App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
+        var (subName, raw) = loaded.Raw.Value;
+        var expectedHash = loaded.Meta.ConfigHash;
+        var isActiveAndRunning = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
+        var saveText = isActiveAndRunning ? L(en, "Save & Apply", "保存并应用") : L(en, "Save", "保存");
+        var hint = isActiveAndRunning
+            ? L(en, "Applied on save · Ctrl+F Find · F3 Next · Ctrl+Z Undo · Ctrl+S Save",
+                "保存后立即应用 · Ctrl+F 搜索 · F3 下一处 · Ctrl+Z 撤销 · Ctrl+S 保存")
+            : L(en, "Saved to disk; takes effect when core starts or profile is activated · Ctrl+S Save",
+                "仅保存到本地，内核启动或启用该配置后生效 · Ctrl+S 保存");
         var ownerHwnd = App.CurrentApp.MainShell is { } sh ? WinRT.Interop.WindowNative.GetWindowHandle(sh) : 0;
         return await RawProfileEditorWindow.ShowModalAsync(ownerHwnd, L(en, $"Edit Content · {subName}", $"编辑配置内容 · {subName}"),
             raw, IsDarkTheme, en, async edited => {
-                var upd = await ctrl.SaveRawSubscriptionContentAsync(profileId, edited);
-                ctrl.RaiseToast(L(en, $"Saved ({upd.NodeCount} nodes)", $"已保存，解析出 {upd.NodeCount} 个节点"), false); return null;
-            });
+                var willApplyLive = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
+                try {
+                    var upd = await ctrl.SaveRawSubscriptionContentAsync(profileId, edited, expectedConfigHash: expectedHash);
+                    if (willApplyLive)
+                        ctrl.RaiseToast(L(en, $"Saved and applied to running core ({upd.NodeCount} nodes)",
+                            $"已保存并应用到运行中的内核（{upd.NodeCount} 个节点）"), false);
+                    else if (!ctrl.Core.IsRunning)
+                        ctrl.RaiseToast(L(en, $"Configuration saved ({upd.NodeCount} nodes); core is stopped, takes effect on next start.",
+                            $"配置已保存（{upd.NodeCount} 个节点），内核停止中，下次启动后生效。"), false);
+                    else
+                        ctrl.RaiseToast(L(en, $"Configuration saved ({upd.NodeCount} nodes); takes effect when this profile is activated.",
+                            $"配置已保存（{upd.NodeCount} 个节点），启用该配置后生效。"), false);
+                    return null;
+                } catch (ProfileVersionConflictException ex) {
+                    expectedHash = ctrl.Store.GetSubscriptionMetadata(profileId)?.ConfigHash;
+                    return ex.Message;
+                } catch (OperationSupersededException) {
+                    return L(en, "Save was interrupted by another operation. Click Save to try again.",
+                        "保存被其他操作中断，请再次点击「保存」重试。");
+                } catch (OperationRecoveryException ex) {
+                    return L(en, $"Apply failed and recovery is required: {ex.Message}",
+                        $"应用配置失败且需要恢复：{ex.Message}");
+                } catch (InvalidDataException ex) {
+                    return L(en, $"Validation failed (not saved): {ex.Message}",
+                        $"配置校验失败（未保存）：{ex.Message}");
+                } catch (Exception ex) {
+                    if (willApplyLive && ctrl.ConsistencyState == RuntimeConsistencyState.RolledBack)
+                        return L(en, $"Apply failed and rolled back to previous configuration: {ex.Message}",
+                            $"应用失败，已自动回滚至原配置：{ex.Message}");
+                    return L(en, $"Save failed: {ex.Message}", $"保存失败：{ex.Message}");
+                }
+            }, saveButtonText: saveText, footerHint: hint);
     }
 
     public static async Task<bool> ShowProfileMetadataDialogAsync(XamlRoot? xamlRoot, DartController ctrl, SubscriptionMetadata sub) {
         using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;
-        TextBox nameBox = MakeBox(L(en, "Profile Name", "配置名称"), sub.Name),
-            urlBox = MakeBox(L(en, "Subscription URL", "订阅更新地址"), sub.Url);
-        var autoCombo = MakeAutoUpdateCombo(en, L(en, "Auto-Update Interval", "自动更新周期"), sub.AutoUpdateMinutes, true);
-        var viaProxy = MakeLabeledSwitch(I18n.T("subs.viaProxy", ctrl.Store.CurrentLanguage), sub.UpdateViaProxy, en);
-        var dlg = BuildDlg(root, L(en, "Edit Subscription", "编辑配置属性"), VStack(12, nameBox, urlBox, autoCombo, viaProxy),
+        var latest = ctrl.Store.GetSubscriptionMetadata(sub.Id); if (latest == null) return false;
+        TextBox nameBox = MakeBox(L(en, "Profile Name", "配置名称"), latest.Name),
+            urlBox = MakeBox(L(en, "Subscription URL", "订阅更新地址"), latest.Url);
+        var autoCombo = MakeAutoUpdateCombo(en, L(en, "Auto-Update Interval", "自动更新周期"), latest.AutoUpdateMinutes, true);
+        var viaProxy = MakeLabeledSwitch(I18n.T("subs.viaProxy", ctrl.Store.CurrentLanguage), latest.UpdateViaProxy, en);
+        var errBar = MakeErrorBar();
+        var dlg = BuildDlg(root, L(en, "Edit Subscription", "编辑配置属性"),
+            VStack(12, nameBox, urlBox, autoCombo, viaProxy, errBar),
             pri: L(en, "Save", "保存"), close: L(en, "Cancel", "取消"), minW: 420);
-        if (await ShowDialogSerializedAsync(dlg) != ContentDialogResult.Primary) return false;
-        ctrl.Store.UpdateSubscriptionMetadata(sub.Id, e => {
-            e.Name = string.IsNullOrWhiteSpace(nameBox.Text) ? e.Name : nameBox.Text.Trim();
-            (e.Url, e.AutoUpdateMinutes, e.UpdateViaProxy) = (urlBox.Text.Trim(), ParseIntTag(autoCombo), viaProxy.IsOn);
-        });
-        ctrl.RaiseStateChanged(); return true;
+        var saved = false;
+        BindDeferredClick(dlg, true, async _ => {
+            var cur = ctrl.Store.GetSubscriptionMetadata(latest.Id)
+                ?? throw new KeyNotFoundException(L(en, "Subscription no longer exists.", "订阅配置已不存在。"));
+            var nextName = string.IsNullOrWhiteSpace(nameBox.Text) ? cur.Name : nameBox.Text.Trim();
+            await ctrl.UpdateSubscriptionMetadataAsync(latest.Id, nextName, urlBox.Text.Trim(), ParseIntTag(autoCombo), viaProxy.IsOn);
+            saved = true;
+        }, errBar: errBar);
+        await ShowDialogSerializedAsync(dlg); return saved;
     }
 
     public static async Task<bool> ShowFallbackConfigDialogAsync(XamlRoot? xamlRoot, DartController ctrl, string lang) {
@@ -886,7 +937,8 @@ public static partial class AppDialogs {
                 ClientFingerprint = tls == true && p is "vless" or "vmess" or "trojan" or "anytls" ? OptTag(fpCombo) : null,
                 DialerProxy = TrimOrNull(SelectedComboTag(dialerCombo, ""))
             };
-            var res = await ctrl.SaveCustomNodeAsync(new() { Id = existing?.Id ?? "", Enabled = existing?.Enabled ?? true, Node = node });
+            var latestEnabled = existing != null ? ctrl.Store.GetCustomNode(existing.Id)?.Enabled ?? existing.Enabled : true;
+            var res = await ctrl.SaveCustomNodeAsync(new() { Id = existing?.Id ?? "", Enabled = latestEnabled, Node = node });
             saved = true;
             ctrl.RaiseToast(isEdit ? T($"Updated local node '{res.Node.Name}'.", $"已更新本地节点「{res.Node.Name}」。")
                 : T($"Added local node '{res.Node.Name}'.", $"已添加本地节点「{res.Node.Name}」。"), false);
@@ -1236,12 +1288,21 @@ public static partial class AppDialogs {
                 var startErr = await ctrl.RestoreSelectedBackupAsync(token);
                 (restoredOk, selectedSummary, dlg.PrimaryButtonText) = (true, null, "");
                 var r = ctrl.Store.GetSettings();
+                var rEn = string.Equals(r.Language, "en", StringComparison.OrdinalIgnoreCase);
                 if (!ctrl.IsCustomDataDirectory) await AutoLaunchService.ApplyAsync(r.AutoLaunch, r.SilentStart, false, false);
                 if (App.CurrentApp.MainShell is { } sh) { sh.ApplyConfiguredTheme(); sh.ApplyLanguageImmediately(r.Language); }
-                ctrl.RaiseToast(startErr == null
-                    ? (r.Language == "en" ? "Backup restored successfully." : "备份已成功恢复。")
-                    : (r.Language == "en" ? $"Backup restored, but core restart failed: {startErr}"
-                        : $"备份已恢复，但重启内核失败：{startErr}"), startErr != null);
+                if (startErr != null)
+                    ctrl.RaiseToast(rEn
+                        ? $"Backup data restored, but core did not start. Check port conflicts and retry. ({startErr})"
+                        : $"备份数据已恢复，但内核未启动。请检查端口占用后重试。（{startErr}）", true);
+                else if (ctrl.Core.IsRunning)
+                    ctrl.RaiseToast(rEn
+                        ? "Backup restored and applied to running core."
+                        : "备份数据已恢复并已重新启动内核。", false);
+                else
+                    ctrl.RaiseToast(rEn
+                        ? "Backup data restored (core is stopped; takes effect on next start)."
+                        : "备份数据已恢复（内核停止中，下次启动后生效）。", false);
             } catch when (!restoredOk) { e.Cancel = true; throw; }
         }, toastCtrl: ctrl, cancelOnError: false);
         await ShowDialogSerializedAsync(dlg);

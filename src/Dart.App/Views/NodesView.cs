@@ -537,21 +537,39 @@ public sealed partial class NodesView : ShellPageBase {
         });
         syncRef = syncMode; syncMode(modeLabels, g.OverrideMode);
         var canExp = g.Selectable && g.OverrideMode == "source" && g.Choices.Count > 0;
-        RadioButtons? radios = null; TextBlock? subRef = null; var suppress = false;
+        RadioButtons? radios = null; TextBlock? subRef = null; var suppress = false; var radioSeq = 0;
+        void SelectRadioFor(string target) {
+            if (radios == null) return;
+            suppress = true;
+            try {
+                var idx = -1;
+                for (var i = 0; i < g.Choices.Count; i++) if (EqI(g.Choices[i], target)) { idx = i; break; }
+                radios.SelectedIndex = idx;
+            } finally { suppress = false; }
+        }
         var card = new SettingsExpanderCard("\uE8AB", StripLeadingFlagRunes(g.Name), $"{typeUp} · {FmtSummary(curVal)}",
             modeSel, null, out _, out var subText, canExp && _expandedPolicyGroups.Contains(g.Name), canExp,
             populateOnExpand: body => {
                 radios = new() { MaxColumns = _isCompactWidth ? 1 : 3, Header = en ? "Select Outbound Node / Group" : "选择出站节点或子策略组" };
-                var selIdx = -1;
-                for (var i = 0; i < g.Choices.Count; i++) {
+                for (var i = 0; i < g.Choices.Count; i++)
                     radios.Items.Add(new RadioButton { Content = FmtChoice(g.Choices[i]), Tag = g.Choices[i] });
-                    if (EqI(g.Choices[i], curVal)) selIdx = i;
-                }
-                suppress = true; if (selIdx >= 0) radios.SelectedIndex = selIdx; suppress = false;
+                SelectRadioFor(curVal);
                 radios.SelectionChanged += (_, _) => {
                     if (suppress || radios.SelectedItem is not RadioButton { Tag: string p } || EqI(p, curVal)) return;
+                    var prevVal = curVal; var seq = ++radioSeq;
                     curVal = p; if (subRef != null) subRef.Text = $"{typeUp} · {FmtChoice(p)}";
-                    _ = RunSafe(() => Ctrl.SetPolicyGroupOutboundAsync(g.Name, p));
+                    _ = RunSafe(async () => {
+                        try { await Ctrl.SetPolicyGroupOutboundAsync(g.Name, p); }
+                        catch (OperationSupersededException) { throw; }
+                        catch {
+                            if (seq == radioSeq) {
+                                curVal = prevVal;
+                                if (subRef != null) subRef.Text = $"{typeUp} · {FmtChoice(prevVal)}";
+                                SelectRadioFor(prevVal);
+                            }
+                            throw;
+                        }
+                    });
                 };
                 body.Children.Add(radios);
             }, headerPadding: new(16, 10, 14, 10),
@@ -560,9 +578,7 @@ public sealed partial class NodesView : ShellPageBase {
         subRef = subText; _groupsCardsStack.Children.Add(card);
         _groupCardSlots.Add((next => {
             if (EqI(next, curVal)) return; curVal = next; subText.Text = $"{typeUp} · {FmtSummary(next)}";
-            if (radios == null) return; suppress = true;
-            for (var i = 0; i < g.Choices.Count; i++) if (EqI(g.Choices[i], next)) { radios.SelectedIndex = i; break; }
-            suppress = false;
+            SelectRadioFor(next);
         }, compact => { if (radios != null) radios.MaxColumns = compact ? 1 : 3; }));
     }
 

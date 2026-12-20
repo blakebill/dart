@@ -274,7 +274,21 @@ public sealed partial class DashboardView : ShellPageBase {
             var st = cached != null && cached.Running == Ctrl.Core.IsRunning ? cached : new CoreRuntimeStatus {
                 Running = Ctrl.Core.IsRunning, CoreInstalled = Ctrl.Core.ResolveBinaryPath() != null, ClashMode = s.ClashMode,
                 TunOn = Ctrl.Core.IsRunning && s.EnableTun, Selected = Ctrl.Store.SelectedNode,
-                ActiveProfileId = Ctrl.GetEffectiveActiveProfileId()
+                ActiveProfileId = Ctrl.GetEffectiveActiveProfileId(),
+                RuntimeState = Ctrl.RuntimeState switch {
+                    CoreRuntimeState.Running => "running", CoreRuntimeState.Faulted => "faulted",
+                    CoreRuntimeState.Starting => "starting", CoreRuntimeState.Stopping => "stopping",
+                    CoreRuntimeState.Reloading => "reloading", CoreRuntimeState.Restarting => "restarting",
+                    CoreRuntimeState.Recovering => "recovering", _ => Ctrl.Core.IsRunning ? "running" : "stopped"
+                },
+                ConsistencyState = Ctrl.ConsistencyState switch {
+                    RuntimeConsistencyState.RecoveryRequired => "recovery-required",
+                    RuntimeConsistencyState.SavedPendingStart => "saved-pending-start",
+                    RuntimeConsistencyState.RolledBack => "rolled-back",
+                    RuntimeConsistencyState.Applying => "applying",
+                    _ => "synced"
+                },
+                ConsistencyMessage = Ctrl.LastConsistencyMessage
             };
             RenderDashboardBody(st, st.Running ? (Ctrl.Connections.LastSnapshot?.TotalConnections ?? 0) : 0,
                 Ctrl.GetCachedDisplayNodes(), s, false);
@@ -317,8 +331,9 @@ public sealed partial class DashboardView : ShellPageBase {
         var sessionKey = st.Running ? $"{Ctrl.Core.ProcessId}|{st.ActiveProfileId}" : "stopped";
         if (!Eq(sessionKey, _lastSessionKey)) { _lastSessionKey = sessionKey; _chart.Reset(); }
         _chart.Redraw();
-        UpdateIconChip(_statusIconBox, st.Running ? (st.TunOn ? "\uEA18" : "\uE73E") : "\uE950",
-            !st.Running ? AccentBlue : st.TunOn ? AccentTeal : StatusGreen);
+        var needsRecovery = EqI(st.ConsistencyState, "recovery-required") || EqI(st.RuntimeState, "faulted");
+        UpdateIconChip(_statusIconBox, needsRecovery ? "\uE7BA" : st.Running ? (st.TunOn ? "\uEA18" : "\uE73E") : "\uE950",
+            needsRecovery ? StatusYellow : !st.Running ? AccentBlue : st.TunOn ? AccentTeal : StatusGreen);
 
         var pGlyph = st.Running ? "\uE71A" : "\uE768"; if (!Eq(_masterPowerIcon.Glyph, pGlyph)) _masterPowerIcon.Glyph = pGlyph;
         var pLbl = st.Running ? (en ? "Stop Core" : "停止内核") : (en ? "Start Core" : "启动内核");
@@ -327,15 +342,23 @@ public sealed partial class DashboardView : ShellPageBase {
 
         var coreLbl = string.IsNullOrEmpty(st.CoreVersion) ? "Fletch" : $"Fletch v{st.CoreVersion}";
         var fgdTag = EqI(st.GeodataBackend, "fgd-mmap") ? (en ? " · Fast Rules" : " · 规则加速") : "";
-        SetText(_heroHeadline, st.Running ? (en ? "Fletch Core Running" : "Fletch 内核运行中") : (en ? "Fletch Core Stopped" : "Fletch 内核已停止"));
-        _heroStateBadge.Set(!st.Running ? I18n.T("status.stopped", lang)
+        SetText(_heroHeadline, needsRecovery
+            ? (en ? "Fletch Core Recovery Needed" : "Fletch 内核需要恢复")
+            : st.Running ? (en ? "Fletch Core Running" : "Fletch 内核运行中") : (en ? "Fletch Core Stopped" : "Fletch 内核已停止"));
+        _heroStateBadge.Set(needsRecovery ? (en ? "Recovery Needed" : "需要恢复")
+            : !st.Running ? I18n.T("status.stopped", lang)
             : st.TunOn ? "Dart TUN" : st.SystemProxyOn ? (en ? "System Proxy" : "系统代理") : (en ? "Listening" : "本地监听"),
-            st.Running ? (st.TunOn ? "teal" : "pass") : "neutral");
-        SetText(_heroSubtitle, st.Running
-            ? (en ? $"{coreLbl}{fgdTag} · Proxy {s.MixedPort} · API {s.ClashApiPort}"
-                  : $"{coreLbl}{fgdTag} · 代理端口 {s.MixedPort} · 控制端口 {s.ClashApiPort}")
-            : (en ? $"{coreLbl} · Proxy port {s.MixedPort} · Click Start Core to enable service"
-                  : $"{coreLbl} · 代理端口 {s.MixedPort} · 点击「启动内核」以启用服务"));
+            needsRecovery ? "warn" : st.Running ? (st.TunOn ? "teal" : "pass") : "neutral");
+        var recoveryMsg = !string.IsNullOrWhiteSpace(st.ConsistencyMessage) ? st.ConsistencyMessage
+            : en ? $"{coreLbl} · Core or configuration recovery needed; check logs and retry."
+                 : $"{coreLbl} · 内核或配置需要恢复，请检查日志后重试。";
+        SetText(_heroSubtitle, needsRecovery ? recoveryMsg
+            : st.Running
+                ? (en ? $"{coreLbl}{fgdTag} · Proxy {s.MixedPort} · API {s.ClashApiPort}"
+                      : $"{coreLbl}{fgdTag} · 代理端口 {s.MixedPort} · 控制端口 {s.ClashApiPort}")
+                : (en ? $"{coreLbl} · Proxy port {s.MixedPort} · Click Start Core to enable service"
+                      : $"{coreLbl} · 代理端口 {s.MixedPort} · 点击「启动内核」以启用服务"));
+        SetToolTipIfChanged(_heroSubtitle, needsRecovery ? recoveryMsg : null);
 
         var availVer = st.CoreInstalled ? Ctrl.GetAvailableCoreUpdateVersion(st.CoreVersion) : null;
         if (!string.IsNullOrEmpty(availVer)) {
@@ -375,9 +398,10 @@ public sealed partial class DashboardView : ShellPageBase {
         _kpiConnsLink.Content = st.Running ? totalConns.ToString() : "0";
         var (reachable, total, ready) = Ctrl.GetAvailableNodesSummary(allNodes, st.Running);
         _kpiNodesLink.Content = ready ? $"{reachable} / {total}" : total.ToString();
-        _kpiQualityBadge.Set(!st.Running ? I18n.T("status.stopped", lang)
+        _kpiQualityBadge.Set(needsRecovery ? (en ? "Recovery Needed" : "需要恢复")
+            : !st.Running ? I18n.T("status.stopped", lang)
             : cachedDelay is < 200 ? (en ? "Good" : "良好") : cachedDelay is < 500 ? (en ? "Fair" : "一般") : (en ? "Online" : "在线"),
-            !st.Running ? "neutral" : cachedDelay is < 200 ? "pass" : cachedDelay is < 500 ? "warn" : "accent");
+            needsRecovery ? "warn" : !st.Running ? "neutral" : cachedDelay is < 200 ? "pass" : cachedDelay is < 500 ? "warn" : "accent");
         RenderEventsList(lang);
     }
 

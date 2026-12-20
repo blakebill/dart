@@ -94,8 +94,9 @@ internal sealed partial class RawProfileEditorWindow : Window {
     }
     public static Task<bool> ShowModalAsync(
         nint ownerHwnd, string title, string initialRaw, bool isDark, bool isEn,
-        Func<string, Task<string?>> onSaveAsync, Action<RawProfileEditorWindow>? onCreatedForTest = null) {
-        var win = new RawProfileEditorWindow(ownerHwnd, title, initialRaw, isDark, isEn, onSaveAsync);
+        Func<string, Task<string?>> onSaveAsync, Action<RawProfileEditorWindow>? onCreatedForTest = null,
+        string? saveButtonText = null, string? footerHint = null) {
+        var win = new RawProfileEditorWindow(ownerHwnd, title, initialRaw, isDark, isEn, onSaveAsync, saveButtonText, footerHint);
         if (win._hwnd != 0) ActiveWindows[win._hwnd] = win;
         if (ownerHwnd != 0) { W32.EnableWindow(ownerHwnd, false); win._ownerDisabled = true; }
         try { win.Activate(); } catch { win.BeginClose(false, force: true); throw; }
@@ -103,7 +104,8 @@ internal sealed partial class RawProfileEditorWindow : Window {
     }
 
     private RawProfileEditorWindow(
-        nint ownerHwnd, string title, string initialRaw, bool isDark, bool isEn, Func<string, Task<string?>> onSaveAsync) {
+        nint ownerHwnd, string title, string initialRaw, bool isDark, bool isEn, Func<string, Task<string?>> onSaveAsync,
+        string? saveButtonText = null, string? footerHint = null) {
         (_ownerHwnd, _isEn, _onSaveAsync) = (ownerHwnd, isEn, onSaveAsync);
         SystemBackdrop = new MicaBackdrop { Kind = Microsoft.UI.Composition.SystemBackdrops.MicaKind.Base };
         (Title, ExtendsContentIntoTitleBar) = (title, true);
@@ -157,9 +159,14 @@ internal sealed partial class RawProfileEditorWindow : Window {
         SetPos(_hBar, 1, 0, 2); editorShell.Children.Add(_hBar); editorShell.PointerWheelChanged += OnEditorWheelChanged;
         var editorCard = MakeSubPanel(editorShell, new(0), 8); editorCard.Margin = new(16, 0, 16, 10);
         _errorBar.Closed += (_, _) => _errorBar.Visibility = Collapsed;
-        var hint = Txt(T("Applied on save · Ctrl+F Find · F3 Next · Ctrl+Z Undo · Ctrl+S Save",
-            "保存后立即应用 · Ctrl+F 搜索 · F3 下一处 · Ctrl+Z 撤销 · Ctrl+S 保存"), 12, subtle: true, ellipsis: true);
-        _saveBtn = CreateActionButton(null, T("Save", "保存"), out _, out _, out _, accent: true);
+        var hintText = !string.IsNullOrWhiteSpace(footerHint)
+            ? footerHint
+            : T("Applied on save · Ctrl+F Find · F3 Next · Ctrl+Z Undo · Ctrl+S Save",
+                "保存后立即应用 · Ctrl+F 搜索 · F3 下一处 · Ctrl+Z 撤销 · Ctrl+S 保存");
+        var hint = Txt(hintText, 12, subtle: true, ellipsis: true);
+        SetTip(hint, hintText);
+        var saveLbl = !string.IsNullOrWhiteSpace(saveButtonText) ? saveButtonText : T("Save", "保存");
+        _saveBtn = CreateActionButton(null, saveLbl, out _, out _, out _, accent: true);
         var closeBtn = CreateActionButton(null, T("Close", "关闭"), out _, out _, out _);
         _saveBtn.MinWidth = closeBtn.MinWidth = 88;
         _saveBtn.Click += (_, _) => _ = SaveAsync(); closeBtn.Click += (_, _) => BeginClose(false);

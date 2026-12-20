@@ -77,13 +77,35 @@ public sealed partial class SettingsView : ShellPageBase {
     private ToggleSwitch MakeToggle(Func<AppSettings, bool> get, Action<AppSettings, bool> set,
         bool restartCore = false, Func<AppSettings, bool>? shouldRestart = null, Action<bool>? onToggled = null) {
         var sw = new ToggleSwitch(); _syncValues.Add(s => sw.IsOn = get(s));
-        sw.Toggled += (_, _) => {
-            if (_loading) return; var on = sw.IsOn; onToggled?.Invoke(on);
-            if (!restartCore) { Ctrl.Store.UpdateSettings(s => set(s, on)); return; }
-            _ = RunSafe(() => {
+        void SyncAuthoritative() { var auth = Ctrl.Store.GetSettings(); PopulateValues(auth); onToggled?.Invoke(get(auth)); }
+        sw.Toggled += async (_, _) => {
+            if (_loading) return;
+            var on = sw.IsOn; var prev = get(Ctrl.Store.GetSettings());
+            onToggled?.Invoke(on);
+            if (!restartCore) {
+                try { Ctrl.Store.UpdateSettings(s => set(s, on)); }
+                catch (Exception ex) {
+                    SyncAuthoritative();
+                    Toast($"Save failed; original configuration unchanged ({ex.Message}).",
+                        $"保存失败，原配置未改变（{ex.Message}）。", true);
+                }
+                return;
+            }
+            sw.IsEnabled = false;
+            var persisted = false;
+            try {
                 var u = Ctrl.Store.UpdateSettings(s => set(s, on));
-                return shouldRestart == null || shouldRestart(u) ? Ctrl.RestartCoreIfRunningAsync() : Task.CompletedTask;
-            });
+                persisted = true;
+                if (shouldRestart == null || shouldRestart(u)) await Ctrl.RestartCoreIfRunningAsync();
+            } catch (OperationSupersededException) { SyncAuthoritative(); }
+            catch (Exception ex) {
+                if (persisted) try { Ctrl.Store.UpdateSettings(s => set(s, prev)); } catch { }
+                SyncAuthoritative();
+                if (!persisted)
+                    Toast($"Save failed; original configuration unchanged ({ex.Message}).",
+                        $"保存失败，原配置未改变（{ex.Message}）。", true);
+                else Ctrl.RaiseToast(ex.Message, true);
+            } finally { sw.IsEnabled = true; }
         };
         return sw;
     }
@@ -94,10 +116,18 @@ public sealed partial class SettingsView : ShellPageBase {
         Action<string>? onSync = null, Func<string, Task>? onAsync = null, bool numSized = false, string? autoId = null) {
         Action<bool, string?>? syncRef = null;
         var (cb, sync) = CreateLocalizedComboBox(opts, init, async next => {
-            if (_loading) return; if (onSync != null) { onSync(next); return; }
-            var prev = get(Ctrl.Store.GetSettings()); if (onAsync == null || EqI(next, prev)) return;
-            try { await onAsync(next); } catch (OperationSupersededException) { }
-            catch (Exception ex) { syncRef!(IsEn, prev); Ctrl.RaiseToast(ex.Message, true); }
+            if (_loading) return;
+            var prev = get(Ctrl.Store.GetSettings());
+            if (onSync != null) {
+                if (EqI(next, prev)) return;
+                try { onSync(next); }
+                catch (Exception ex) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); Ctrl.RaiseToast(ex.Message, true); }
+                return;
+            }
+            if (onAsync == null || EqI(next, prev)) return;
+            try { await onAsync(next); }
+            catch (OperationSupersededException) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); }
+            catch (Exception ex) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); Ctrl.RaiseToast(ex.Message, true); }
         });
         syncRef = sync; if (autoId != null) Id(cb, autoId);
         OnWidth(w => cb.Width = numSized ? (w < 700 ? 116 : 160) : (w < 700 ? 136 : 176));
@@ -106,8 +136,11 @@ public sealed partial class SettingsView : ShellPageBase {
     private void BindAutoLaunchToggle(ToggleSwitch sw, bool isAuto, string failEn, string failZh) {
         AppSettings Save(bool v) => Ctrl.Store.UpdateSettings(s => { if (isAuto) s.AutoLaunch = v; else s.SilentStart = v; });
         void Revert(bool prev) {
-            Save(prev); _loading = true;
-            try { sw.IsOn = prev; if (isAuto) _silentStartSwitch.IsEnabled = prev; } finally { _loading = false; }
+            try { Save(prev); } catch { }
+            var auth = Ctrl.Store.GetSettings();
+            var val = isAuto ? auth.AutoLaunch : auth.SilentStart;
+            _loading = true;
+            try { sw.IsOn = val; if (isAuto) _silentStartSwitch.IsEnabled = val; } finally { _loading = false; }
         }
         sw.Toggled += async (_, _) => {
             if (_loading) return; var on = sw.IsOn; sw.IsEnabled = false;
@@ -171,14 +204,25 @@ public sealed partial class SettingsView : ShellPageBase {
         _syncValues.Add(UpdateTunSummaryBadge);
         _locUpdaters.Add((_, s) => { _portsSummaryBadge.Set($"Mixed {s.MixedPort} · API {s.ClashApiPort}", "accent"); UpdateTunSummaryBadge(s); });
         var applyPortsBtn = LocBtn("Apply", "应用端口", accent: true, minW: 100);
-        applyPortsBtn.Click += (_, _) => _ = RunSafe(async () => {
-            var prev = Ctrl.Store.GetSettings();
-            int mp = double.IsNaN(mixedPortBox.Value) ? prev.MixedPort : (int)Round(mixedPortBox.Value);
-            int cp = double.IsNaN(clashPortBox.Value) ? prev.ClashApiPort : (int)Round(clashPortBox.Value);
-            Ctrl.Store.UpdateSettings(s => { s.MixedPort = mp; s.ClashApiPort = cp; });
-            _portsSummaryBadge.Set($"Mixed {mp} · API {cp}", "accent");
-            await Ctrl.RestartCoreIfRunningAsync(); Toast("Ports updated.", "监听端口已应用。");
-        }, applyPortsBtn);
+        applyPortsBtn.Click += async (_, _) => {
+            applyPortsBtn.IsEnabled = false;
+            try {
+                var prev = Ctrl.Store.GetSettings();
+                int mp = double.IsNaN(mixedPortBox.Value) ? prev.MixedPort : (int)Round(mixedPortBox.Value);
+                int cp = double.IsNaN(clashPortBox.Value) ? prev.ClashApiPort : (int)Round(clashPortBox.Value);
+                var updated = Ctrl.Store.UpdateSettings(s => { s.MixedPort = mp; s.ClashApiPort = cp; });
+                _portsSummaryBadge.Set($"Mixed {updated.MixedPort} · API {updated.ClashApiPort}", "accent");
+                await Ctrl.RestartCoreIfRunningAsync(); Toast("Ports updated.", "监听端口已应用。");
+            } catch (OperationSupersededException) {
+                var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
+                _portsSummaryBadge.Set($"Mixed {auth.MixedPort} · API {auth.ClashApiPort}", "accent"); UpdateTunSummaryBadge(auth);
+            } catch (Exception ex) {
+                var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
+                (mixedPortBox.Value, clashPortBox.Value) = (auth.MixedPort, auth.ClashApiPort);
+                _portsSummaryBadge.Set($"Mixed {auth.MixedPort} · API {auth.ClashApiPort}", "accent"); UpdateTunSummaryBadge(auth);
+                Ctrl.RaiseToast(ex.Message, true);
+            } finally { applyPortsBtn.IsEnabled = true; }
+        };
         var tunStackCombo = BindCombo(TunStackOpts, AppConstants.DefaultTunStack, s => AppConstants.NormalizeTunStack(s.TunStack),
             onAsync: async st => { await Ctrl.SetTunStackAsync(st); UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); });
         var tunMtuCombo = BindCombo(TunMtuOpts, AppConstants.DefaultTunMtu.ToString(), s => AppConstants.NormalizeTunMtu(s.TunMtu).ToString(),
@@ -189,8 +233,16 @@ public sealed partial class SettingsView : ShellPageBase {
             });
         var tunDnsModeCombo = BindCombo(TunDnsModeOpts, "fake-ip", s => AppConstants.NormalizeTunDnsMode(s.TunDnsMode),
             onAsync: async mode => {
-                var u = Ctrl.Store.UpdateSettings(s => s.TunDnsMode = mode); UpdateTunSummaryBadge(u);
-                if (u.EnableTun) await Ctrl.RestartCoreIfRunningAsync();
+                var prev = AppConstants.NormalizeTunDnsMode(Ctrl.Store.GetSettings().TunDnsMode);
+                var u = Ctrl.Store.UpdateSettings(s => s.TunDnsMode = mode);
+                try {
+                    if (u.EnableTun) await Ctrl.RestartCoreIfRunningAsync();
+                    UpdateTunSummaryBadge(Ctrl.Store.GetSettings());
+                } catch (OperationSupersededException) { UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); throw; }
+                catch {
+                    try { Ctrl.Store.UpdateSettings(s => s.TunDnsMode = prev); } catch { }
+                    UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); throw;
+                }
             });
         var tunBypassBtn = MakeBtn();
         _locUpdaters.Add((en, s) => {
@@ -267,22 +319,37 @@ public sealed partial class SettingsView : ShellPageBase {
             dnsRemoteBox.IsEnabled = dnsLocalBox.IsEnabled = applyDnsBtn.IsEnabled = on; if (on) _dnsExpander.IsExpanded = true;
         });
         _syncValues.Add(s => dnsRemoteBox.IsEnabled = dnsLocalBox.IsEnabled = applyDnsBtn.IsEnabled = s.EnableDnsOverride);
-        applyTestUrlBtn.Click += (_, _) => _ = RunSafe(() => {
-            testUrlBox.Text = Ctrl.Store.UpdateSettings(s => s.TestUrl = testUrlBox.Text.Trim()).TestUrl;
-            Toast("Probe URL saved.", "测速探测地址已保存。"); return Task.CompletedTask;
-        });
+        applyTestUrlBtn.Click += (_, _) => {
+            try {
+                testUrlBox.Text = Ctrl.Store.UpdateSettings(s => s.TestUrl = testUrlBox.Text.Trim()).TestUrl;
+                Toast("Probe URL saved.", "测速探测地址已保存。");
+            } catch (Exception ex) {
+                var auth = Ctrl.Store.GetSettings(); PopulateValues(auth); testUrlBox.Text = auth.TestUrl;
+                Ctrl.RaiseToast(ex.Message, true);
+            }
+        };
         applyDnsBtn.Click += async (_, _) => {
-            await RunSafe(async () => {
-                Ctrl.Store.UpdateSettings(s => { s.DnsRemote = dnsRemoteBox.Text.Trim(); s.DnsLocal = dnsLocalBox.Text.Trim(); });
+            applyDnsBtn.IsEnabled = false;
+            try {
+                var u = Ctrl.Store.UpdateSettings(s => { s.DnsRemote = dnsRemoteBox.Text.Trim(); s.DnsLocal = dnsLocalBox.Text.Trim(); });
+                (dnsRemoteBox.Text, dnsLocalBox.Text) = (u.DnsRemote, u.DnsLocal);
                 await Ctrl.RestartCoreIfRunningAsync(); Toast("DNS servers updated.", "DNS 服务器地址已应用。");
-            }, applyDnsBtn);
-            applyDnsBtn.IsEnabled = Ctrl.Store.GetSettings().EnableDnsOverride;
+            } catch (OperationSupersededException) { PopulateValues(Ctrl.Store.GetSettings()); }
+            catch (Exception ex) {
+                var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
+                (dnsRemoteBox.Text, dnsLocalBox.Text) = (auth.DnsRemote, auth.DnsLocal);
+                Ctrl.RaiseToast(ex.Message, true);
+            } finally { applyDnsBtn.IsEnabled = Ctrl.Store.GetSettings().EnableDnsOverride; }
         };
         smartRegionsBtn.Click += (_, _) => _ = RunSafe(async () => { await AD.ShowSmartRegionsDialogAsync(XamlRoot, Ctrl); await RefreshAsync(); });
-        var dnsStratCombo = BindCombo(DnsStrategies, "prefer_ipv4", s => s.DnsStrategy, st => _ = RunSafe(() => {
-            Ctrl.Store.UpdateSettings(s => s.DnsStrategy = st); return Ctrl.RestartCoreIfRunningAsync();
-        }));
-        var smartModeCombo = BindCombo(SmartModes, "balanced", s => s.SmartMode, mode => _ = RunSafe(() => Ctrl.SetSmartModeAsync(mode)));
+        var dnsStratCombo = BindCombo(DnsStrategies, "prefer_ipv4", s => s.DnsStrategy, onAsync: async st => {
+            var prev = Ctrl.Store.GetSettings().DnsStrategy;
+            Ctrl.Store.UpdateSettings(s => s.DnsStrategy = st);
+            try { await Ctrl.RestartCoreIfRunningAsync(); }
+            catch (OperationSupersededException) { throw; }
+            catch { try { Ctrl.Store.UpdateSettings(s => s.DnsStrategy = prev); } catch { } throw; }
+        });
+        var smartModeCombo = BindCombo(SmartModes, "balanced", s => s.SmartMode, onAsync: mode => Ctrl.SetSmartModeAsync(mode));
 
         _dnsExpander = RegExpander("\uE713", "覆写订阅 DNS 配置", "Override Subscription DNS", "使用自定义防污染 DNS（TUN 模式下自动启用 Fake-IP）",
             "Use custom anti-hijack DNS (auto Fake-IP in TUN mode)", dnsOverrideSwitch, VStackDivided(6,

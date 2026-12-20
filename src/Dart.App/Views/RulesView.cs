@@ -39,6 +39,7 @@ public sealed partial class RulesView : ShellPageBase {
     private readonly List<LiveRuleRowControl> _activeLiveRows = [];
     private readonly Stack<LiveRuleRowControl> _liveRowPool = new();
     private readonly List<RuleDisplayItem> _filteredScratch = [];
+    private readonly HashSet<string> _togglingLocalRuleIds = new(StringComparer.Ordinal);
     private bool _isCompactWidth, _hasAuthoritativeLiveRules;
     private StackPanel? _remotePane, _remoteList, _livePane, _liveListStack;
     private Button? _loadMoreRulesBtn; private AutoSuggestBox? _ruleSearch; private TextBlock? _loadMoreRulesLbl; private Border? _liveEmptyHost;
@@ -105,9 +106,9 @@ public sealed partial class RulesView : ShellPageBase {
         SetCachedRules([]); _cachedRulesDataKey = ""; _hasAuthoritativeLiveRules = false; _authoritativeTotalRuleCount = null;
         return RefreshAsync(true);
     }
-    private async Task ConfirmDeleteAndReloadAsync(bool en, string tEn, string tZh, string mEn, string mZh, Action remove) {
+    private async Task ConfirmDeleteAndReloadAsync(bool en, string tEn, string tZh, string mEn, string mZh, Func<Task> removeAsync) {
         if (!await ConfirmDeleteAsync(XamlRoot, en, tEn, tZh, mEn, mZh)) return;
-        remove(); await Ctrl.RestartCoreIfRunningAsync(); await ReloadAfterMutationAsync();
+        await removeAsync(); await ReloadAfterMutationAsync();
     }
     private void EnsureRemotePaneBuilt() {
         if (_remotePane != null) return;
@@ -241,8 +242,10 @@ public sealed partial class RulesView : ShellPageBase {
                 lr => BuildLocalRuleCard(lr, lang, en));
         } else if (_activeSubTab == "remote") {
             EnsureRemotePaneBuilt(); var hc = new HashCode(); hc.Add(HashCode.Combine(lang, ThemeKey, remoteSets.Count));
-            foreach (var r in remoteSets)
+            foreach (var r in remoteSets) {
                 hc.Add(HashCode.Combine(r.Id, r.Name, r.Enabled, r.AutoUpdateMinutes, r.Target, r.Count, r.Url, r.Error));
+                hc.Add(HashCode.Combine(r.MetadataRevision, r.ContentRevision, r.UpdatedAt));
+            }
             SyncStaticList(_remoteList!, remoteSets, hc.ToHashCode(), ref _lastRemoteHash,
                 en ? "No remote rule-sets yet. Enter a rule-set URL above to add one." : "暂无远程规则集，请在上方输入规则集链接并添加。",
                 crs => BuildRemoteRuleSetCard(crs, lang, en));
@@ -255,20 +258,55 @@ public sealed partial class RulesView : ShellPageBase {
     }
     private UIElement BuildLocalRuleCard(LocalRuleRecord lr, string lang, bool en) {
         var count = lr.Mode == "text" ? lr.Rules.Count : lr.Values.Count; var ruleId = lr.Id;
+        var suppressToggle = false;
         var sw = MakeToggleSwitch(lr.Enabled, en ? $"Enable {lr.Name}" : $"启用 {lr.Name}");
         sw.Toggled += async (_, _) => {
-            if (Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId) is not { } cur || cur.Enabled == sw.IsOn) return;
-            await RunSafe(async () => {
-                cur.Enabled = sw.IsOn; Ctrl.Store.SaveLocalRule(cur);
-                await Ctrl.RestartCoreIfRunningAsync(); await ReloadAfterMutationAsync();
-            }, sw);
+            if (suppressToggle) return;
+            var want = sw.IsOn;
+            if (!_togglingLocalRuleIds.Add(ruleId)) {
+                suppressToggle = true;
+                try { sw.IsOn = Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId)?.Enabled ?? !want; }
+                finally { suppressToggle = false; }
+                return;
+            }
+            sw.IsEnabled = false;
+            try {
+                if (Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId) is not { } cur) {
+                    await ReloadAfterMutationAsync(); return;
+                }
+                if (cur.Enabled == want) return;
+                cur.Enabled = want;
+                await Ctrl.SaveLocalRuleAsync(cur);
+                await ReloadAfterMutationAsync();
+            } catch (OperationSupersededException) {
+                var auth = Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId);
+                suppressToggle = true;
+                try { if (auth != null) sw.IsOn = auth.Enabled; } finally { suppressToggle = false; }
+            } catch (Exception ex) {
+                var auth = Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId);
+                suppressToggle = true;
+                try { sw.IsOn = auth?.Enabled ?? !want; } finally { suppressToggle = false; }
+                Ctrl.RaiseToast(ex.Message, true);
+            } finally {
+                _togglingLocalRuleIds.Remove(ruleId);
+                sw.IsEnabled = true;
+            }
         };
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight, MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl,
-            () => ConfirmDeleteAndReloadAsync(en, "Delete Custom Rule", "删除自定义规则",
-                $"Delete custom rule '{lr.Name}' ({count} entries)?", $"确定要删除自定义规则「{lr.Name}」（共 {count} 条）吗？",
-                () => Ctrl.Store.RemoveLocalRule(ruleId)), danger: true));
+            async () => {
+                if (Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId) is not { } cur) {
+                    await ReloadAfterMutationAsync(); return;
+                }
+                var curCount = cur.Mode == "text" ? cur.Rules.Count : cur.Values.Count;
+                await ConfirmDeleteAndReloadAsync(en, "Delete Custom Rule", "删除自定义规则",
+                    $"Delete custom rule '{cur.Name}' ({curCount} entries)?",
+                    $"确定要删除自定义规则「{cur.Name}」（共 {curCount} 条）吗？",
+                    () => Ctrl.RemoveLocalRuleAsync(ruleId));
+            }, danger: true));
         var splitEdit = MakeRuleSplit(I18n.T("subs.edit", lang), lr.Name, menu, _ => RunSafe(async () => {
-            if (Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId) is not { } cur) return;
+            if (Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId) is not { } cur) {
+                await ReloadAfterMutationAsync(); return;
+            }
             await AD.ShowLocalRuleDialogAsync(XamlRoot, Ctrl, cur); await ReloadAfterMutationAsync();
         }));
         var preview = lr.Mode == "text" ? string.Join(" · ", lr.Rules.Take(3)) : string.Join(" · ", lr.Values.Take(4));
@@ -279,12 +317,19 @@ public sealed partial class RulesView : ShellPageBase {
         var crsId = crs.Id;
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight,
             MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl, async () => {
-                if (Ctrl.Store.ListCustomRuleSets().FirstOrDefault(x => x.Id == crsId) is not { } cur) return;
+                if (Ctrl.Store.ListCustomRuleSets().FirstOrDefault(x => x.Id == crsId) is not { } cur) {
+                    await ReloadAfterMutationAsync(); return;
+                }
                 await AD.ShowRemoteRuleDialogAsync(XamlRoot, Ctrl, cur); await ReloadAfterMutationAsync();
             }), new MenuFlyoutSeparator(),
-            MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl, () => ConfirmDeleteAndReloadAsync(
-                en, "Delete Remote Rule-Set", "删除远程规则集", $"Delete remote rule-set '{crs.Name}'?",
-                $"确定要删除远程规则集「{crs.Name}」吗？", () => Ctrl.Store.RemoveCustomRuleSet(crsId)), danger: true));
+            MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl, async () => {
+                if (Ctrl.Store.ListCustomRuleSets().FirstOrDefault(x => x.Id == crsId) is not { } cur) {
+                    await ReloadAfterMutationAsync(); return;
+                }
+                await ConfirmDeleteAndReloadAsync(en, "Delete Remote Rule-Set", "删除远程规则集",
+                    $"Delete remote rule-set '{cur.Name}'?", $"确定要删除远程规则集「{cur.Name}」吗？",
+                    () => Ctrl.RemoveRemoteRuleSetAsync(crsId));
+            }, danger: true));
         var splitSync = MakeRuleSplit(en ? "Sync" : "更新", crs.Name, menu, b => RunSafe(async () => {
             await Ctrl.RefreshRemoteRuleSetAsync(crsId); await ReloadAfterMutationAsync();
         }, b));

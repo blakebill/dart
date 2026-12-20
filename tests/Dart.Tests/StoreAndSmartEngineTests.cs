@@ -1302,7 +1302,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Directory.CreateDirectory(dir);
         var store = new AppStore(dir);
 
-        store.SaveSubscription(new HydratedSubscription
+        var initial = store.SaveSubscription(new HydratedSubscription
         {
             Id = "sub-live",
             Name = "Initial Name",
@@ -1314,49 +1314,130 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             Nodes = [new ProxyNode { Name = "HK-01", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw1" }],
             Raw = "ss://v1"
         });
+        Assert.True(initial.ObjectGeneration >= 1);
+        Assert.Equal(1, initial.MetadataRevision);
+        Assert.Equal(1, initial.SourceRevision);
+        Assert.Equal(1, initial.ContentRevision);
 
-        // Concurrent user metadata edits while fetch is in flight
+        // 1. Ticketed refresh merges concurrent non-URL metadata edits while advancing ContentRevision
+        Assert.True(store.TryBeginSubscriptionRefresh("sub-live", 1001, out var ticket1));
+        Assert.True(store.TryBeginSubscriptionRefresh("sub-live", 1001, out var concurrentTicket));
+        Assert.False(store.TryBeginSubscriptionRefresh("missing-sub", 1001, out _));
+
         Assert.True(store.TryUpdateSubscriptionMetadata("sub-live", e =>
         {
             e.Name = "Edited Name";
-            e.Url = "https://example.com/new";
             e.AutoUpdateMinutes = 180;
             e.UpdateViaProxy = true;
         }));
+        store.SetSubscriptionFallbackNodes("sub-live", [
+            new FallbackNodeEntry { Name = "HK-01", Fingerprint = "fp1" },
+            new FallbackNodeEntry { Name = "SG-01", Fingerprint = "fp2" }
+        ]);
         Assert.False(store.TryUpdateSubscriptionMetadata("missing-sub", e => e.Name = "Nope"));
 
-        var parsed = new Dart.Core.Parsers.ParsedSubscriptionResult
+        var parsedV2 = new Dart.Core.Parsers.ParsedSubscriptionResult
         {
             Format = "links",
             Nodes = [new ProxyNode { Name = "JP-02", Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-128-gcm", Password = "pw2" }]
         };
         var ok = store.TryCommitSubscriptionRefresh(
-            "sub-live", parsed, "ss://v2", new SubscriptionUserInfo { Total = 1000, Download = 250 },
-            attemptedAt: 1001, updatedAt: 1002, out var prev, out var saved);
+            in ticket1, parsedV2, "ss://v2", new SubscriptionUserInfo { Total = 1000, Download = 250 },
+            updatedAt: 1002, out var status1, out var prev1, out var saved1);
         Assert.True(ok);
-        Assert.NotNull(prev);
-        Assert.NotNull(saved);
-        Assert.Equal("ss://v1", prev!.Raw);
-        Assert.Equal("HK-01", prev.Nodes[0].Name);
-        Assert.Equal("Edited Name", saved!.Name);
-        Assert.Equal("https://example.com/new", saved.Url);
-        Assert.Equal(180, saved.AutoUpdateMinutes);
-        Assert.True(saved.UpdateViaProxy);
-        Assert.Equal("JP-02", saved.Nodes[0].Name);
-        Assert.Equal("ss://v2", saved.Raw);
-        Assert.Equal(1000, saved.UserInfo?.Total);
-        Assert.Single(saved.FallbackNodes!);
+        Assert.Equal(RefreshCommitStatus.Committed, status1);
+        Assert.NotNull(prev1);
+        Assert.NotNull(saved1);
+        Assert.Equal("ss://v1", prev1!.Raw);
+        Assert.Equal("HK-01", prev1.Nodes[0].Name);
+        Assert.Equal("Edited Name", saved1!.Name);
+        Assert.Equal("https://example.com/old", saved1.Url);
+        Assert.Equal(180, saved1.AutoUpdateMinutes);
+        Assert.True(saved1.UpdateViaProxy);
+        Assert.Equal("JP-02", saved1.Nodes[0].Name);
+        Assert.Equal("ss://v2", saved1.Raw);
+        Assert.Equal(1000, saved1.UserInfo?.Total);
+        Assert.Equal(2, saved1.FallbackNodes!.Count);
+        Assert.Equal(ticket1.ContentRevision + 1, saved1.ContentRevision);
 
-        // Deleting before refresh commit must NOT resurrect the subscription
+        // 2. Newer ContentRevision strictly rejects out-of-order concurrent refresh (ContentSuperseded)
+        var parsedStale = new Dart.Core.Parsers.ParsedSubscriptionResult
+        {
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "STALE-99", Type = "ss", Server = "9.9.9.9", Port = 8388, Cipher = "aes-128-gcm", Password = "pw9" }]
+        };
+        Assert.False(store.TryCommitSubscriptionRefresh(
+            in concurrentTicket, parsedStale, "ss://stale", null, 1003, out var supersededStatus, out var supPrev, out var supSaved));
+        Assert.Equal(RefreshCommitStatus.ContentSuperseded, supersededStatus);
+        Assert.Null(supPrev);
+        Assert.Null(supSaved);
+        Assert.Equal("JP-02", store.GetSubscription("sub-live")!.Nodes[0].Name);
+
+        // 3. URL change strictly rejects in-flight refresh from old URL (SourceChanged - D03)
+        Assert.True(store.TryBeginSubscriptionRefresh("sub-live", 1100, out var ticketOldUrl));
+        Assert.True(store.TryUpdateSubscriptionMetadata("sub-live", e => e.Url = "https://example.com/new"));
+        Assert.Equal(ticketOldUrl.SourceRevision + 1, store.GetSubscriptionMetadata("sub-live")!.SourceRevision);
+        Assert.False(store.TryCommitSubscriptionRefresh(
+            in ticketOldUrl, parsedStale, "ss://old-url-nodes", null, 1101, out var srcStatus, out _, out _));
+        Assert.Equal(RefreshCommitStatus.SourceChanged, srcStatus);
+        // Even reverting URL string back still has higher SourceRevision and must stay rejected
+        Assert.True(store.TryUpdateSubscriptionMetadata("sub-live", e => e.Url = "https://example.com/old"));
+        Assert.False(store.TryCommitSubscriptionRefresh(
+            in ticketOldUrl, parsedStale, "ss://old-url-nodes", null, 1102, out var srcStatus2, out _, out _));
+        Assert.Equal(RefreshCommitStatus.SourceChanged, srcStatus2);
+        Assert.Equal("JP-02", store.GetSubscription("sub-live")!.Nodes[0].Name);
+
+        // 4. Conditional rollback rejects stale ObjectGeneration or stale ContentRevision and succeeds on exact match
+        Assert.False(store.TryRollbackSubscriptionContent("sub-live", saved1.ObjectGeneration + 99, saved1.ContentRevision, prev1, out _));
+        Assert.False(store.TryRollbackSubscriptionContent("sub-live", saved1.ObjectGeneration, saved1.ContentRevision - 1, prev1, out _));
+        Assert.True(store.TryRollbackSubscriptionContent("sub-live", saved1.ObjectGeneration, saved1.ContentRevision, prev1, out var rolledBack));
+        Assert.NotNull(rolledBack);
+        Assert.Equal("HK-01", rolledBack!.Nodes[0].Name);
+        Assert.Equal("ss://v1", rolledBack.Raw);
+        Assert.Equal("Edited Name", rolledBack.Name);
+        Assert.Equal(saved1.ContentRevision + 1, rolledBack.ContentRevision);
+        Assert.False(store.TryRollbackSubscriptionContent("sub-live", saved1.ObjectGeneration, saved1.ContentRevision, prev1, out _));
+
+        // 5. Delete -> Deleted; Same-ID recreate -> Replaced; stale rollback -> rejected
+        Assert.True(store.TryBeginSubscriptionRefresh("sub-live", 1200, out var ticketBeforeDel));
         Assert.True(store.RemoveSubscription("sub-live"));
         Assert.False(store.TryCommitSubscriptionRefresh(
-            "sub-live", parsed, "ss://v3", null, 2001, 2002, out var delPrev, out var delSaved));
+            in ticketBeforeDel, parsedV2, "ss://v3", null, 1201, out var delStatus, out var delPrev, out var delSaved));
+        Assert.Equal(RefreshCommitStatus.Deleted, delStatus);
         Assert.Null(delPrev);
         Assert.Null(delSaved);
         Assert.Empty(store.ListSubscriptions());
+        // Legacy overload also never resurrects deleted subscription
+        Assert.False(store.TryCommitSubscriptionRefresh("sub-live", parsedV2, "ss://v3", null, 1202, 1202, out _, out _));
 
-        // Custom rule-set refresh preserves live edits and never resurrects deleted rule-sets
-        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        var recreated = store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-live",
+            Name = "Recreated Sub",
+            Url = "https://example.com/old",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "NEW-01", Type = "ss", Server = "3.3.3.3", Port = 8388, Cipher = "aes-128-gcm", Password = "pw3" }],
+            Raw = "ss://recreated"
+        });
+        Assert.True(recreated.ObjectGeneration > ticketBeforeDel.ObjectGeneration);
+        Assert.False(store.TryCommitSubscriptionRefresh(
+            in ticketBeforeDel, parsedStale, "ss://ghost", null, 1203, out var repStatus, out _, out _));
+        Assert.Equal(RefreshCommitStatus.Replaced, repStatus);
+        Assert.False(store.TryRollbackSubscriptionContent(
+            "sub-live", ticketBeforeDel.ObjectGeneration, recreated.ContentRevision, prev1, out _));
+        Assert.Equal("NEW-01", store.GetSubscription("sub-live")!.Nodes[0].Name);
+
+        // 6. ReplaceSnapshot increments StoreEpoch and rejects in-flight refresh ticket (Replaced)
+        Assert.True(store.TryBeginSubscriptionRefresh("sub-live", 1300, out var ticketBeforeSnap));
+        var epochBefore = store.StoreEpoch;
+        store.ReplaceSnapshot(store.ExportSnapshot());
+        Assert.Equal(epochBefore + 1, store.StoreEpoch);
+        Assert.False(store.TryCommitSubscriptionRefresh(
+            in ticketBeforeSnap, parsedStale, "ss://pre-snap", null, 1301, out var snapStatus, out _, out _));
+        Assert.Equal(RefreshCommitStatus.Replaced, snapStatus);
+
+        // 7. Custom rule-set ticketed refresh, Target/Url SourceChanged, ContentSuperseded, Replaced, Deleted, and error rejection
+        var crsInit = store.SaveCustomRuleSet(new HydratedCustomRuleSet
         {
             Id = "crs-live",
             Name = "Rule A",
@@ -1366,23 +1447,98 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             AutoUpdateMinutes = 120,
             Rules = ["DOMAIN-SUFFIX,a.com,DIRECT"]
         });
-        Assert.True(store.TryCommitCustomRuleSetRefresh("crs-live", null, "network timeout", 3001, 3002, out var enErr));
-        Assert.True(enErr);
-        Assert.Equal("network timeout", store.GetCustomRuleSet("crs-live")!.Error);
-        Assert.Single(store.GetCustomRuleSet("crs-live")!.Rules);
+        Assert.True(store.TryBeginCustomRuleSetRefresh("crs-live", 3001, out var crsTicket1));
+        Assert.True(store.TryBeginCustomRuleSetRefresh("crs-live", 3001, out var crsTicketConcurrent));
+        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-live", e => { e.Name = "Rule A Edited"; e.AutoUpdateMinutes = 240; }));
 
         Assert.True(store.TryCommitCustomRuleSetRefresh(
-            "crs-live", ["DOMAIN-SUFFIX,b.com,DIRECT", "DOMAIN-SUFFIX,c.com,DIRECT"], null, 4001, 4002, out var enOk));
-        Assert.True(enOk);
-        var updatedCrs = store.GetCustomRuleSet("crs-live")!;
-        Assert.Null(updatedCrs.Error);
-        Assert.Equal(2, updatedCrs.Rules.Count);
-        Assert.Equal("Rule A", updatedCrs.Name);
+            in crsTicket1, null, "network timeout", 3002, out var crsErrStatus, out _, out var crsAfterErr));
+        Assert.Equal(RefreshCommitStatus.Committed, crsErrStatus);
+        Assert.Equal("network timeout", crsAfterErr!.Error);
+        Assert.Single(crsAfterErr.Rules);
 
+        Assert.True(store.TryCommitCustomRuleSetRefresh(
+            in crsTicket1, ["DOMAIN-SUFFIX,b.com,DIRECT", "DOMAIN-SUFFIX,c.com,DIRECT"], null, 4002,
+            out var crsOkStatus, out var crsPrev, out var crsSaved));
+        Assert.Equal(RefreshCommitStatus.Committed, crsOkStatus);
+        Assert.Null(crsSaved!.Error);
+        Assert.Equal("Rule A Edited", crsSaved.Name);
+        Assert.Equal(240, crsSaved.AutoUpdateMinutes);
+        Assert.Equal(2, crsSaved.Rules.Count);
+        Assert.Single(crsPrev!.Rules);
+        Assert.Equal(crsInit.ContentRevision + 1, crsSaved.ContentRevision);
+
+        // Stale concurrent rule-set commit (both rules AND error) rejected as ContentSuperseded
+        Assert.False(store.TryCommitCustomRuleSetRefresh(
+            in crsTicketConcurrent, ["DOMAIN-SUFFIX,stale.com,DIRECT"], null, 4003, out var crsSupRules, out _, out _));
+        Assert.Equal(RefreshCommitStatus.ContentSuperseded, crsSupRules);
+        Assert.False(store.TryCommitCustomRuleSetRefresh(
+            in crsTicketConcurrent, null, "late error", 4004, out var crsSupErr, out _, out _));
+        Assert.Equal(RefreshCommitStatus.ContentSuperseded, crsSupErr);
+        Assert.Null(store.GetCustomRuleSet("crs-live")!.Error);
+
+        // Target change increments SourceRevision and rejects both rules and error commits (SourceChanged)
+        Assert.True(store.TryBeginCustomRuleSetRefresh("crs-live", 4100, out var crsTicketTarget));
+        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-live", e => e.Target = "proxy"));
+        Assert.False(store.TryCommitCustomRuleSetRefresh(
+            in crsTicketTarget, ["DOMAIN-SUFFIX,wrong-target.com,DIRECT"], null, 4101, out var crsTgtSt, out _, out _));
+        Assert.Equal(RefreshCommitStatus.SourceChanged, crsTgtSt);
+        Assert.False(store.TryCommitCustomRuleSetRefresh(
+            in crsTicketTarget, null, "stale target error", 4102, out var crsTgtErrSt, out _, out _));
+        Assert.Equal(RefreshCommitStatus.SourceChanged, crsTgtErrSt);
+
+        // Url change also increments SourceRevision and rejects stale commits (SourceChanged)
+        Assert.True(store.TryBeginCustomRuleSetRefresh("crs-live", 4200, out var crsTicketUrl));
+        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-live", e => e.Url = "https://example.com/r2.txt"));
+        Assert.False(store.TryCommitCustomRuleSetRefresh(
+            in crsTicketUrl, ["DOMAIN-SUFFIX,wrong-url.com,PROXY"], null, 4201, out var crsUrlSt, out _, out _));
+        Assert.Equal(RefreshCommitStatus.SourceChanged, crsUrlSt);
+
+        // Conditional rule-set rollback
+        Assert.False(store.TryRollbackCustomRuleSetContent("crs-live", crsSaved.ObjectGeneration + 1, crsSaved.ContentRevision, crsPrev, out _));
+        Assert.False(store.TryRollbackCustomRuleSetContent("crs-live", crsSaved.ObjectGeneration, crsSaved.ContentRevision - 1, crsPrev, out _));
+        Assert.True(store.TryRollbackCustomRuleSetContent("crs-live", crsSaved.ObjectGeneration, crsSaved.ContentRevision, crsPrev, out var crsRolled));
+        Assert.NotNull(crsRolled);
+        Assert.Single(crsRolled!.Rules);
+        Assert.Equal("proxy", crsRolled.Target);
+        Assert.Equal("https://example.com/r2.txt", crsRolled.Url);
+        Assert.False(store.TryRollbackCustomRuleSetContent("crs-live", crsSaved.ObjectGeneration, crsSaved.ContentRevision, crsPrev, out _));
+
+        // Delete -> Deleted, recreate -> Replaced, ReplaceSnapshot -> Replaced
+        Assert.True(store.TryBeginCustomRuleSetRefresh("crs-live", 4300, out var crsTicketDel));
         Assert.True(store.RemoveCustomRuleSet("crs-live"));
+        Assert.False(store.TryCommitCustomRuleSetRefresh(
+            in crsTicketDel, ["DOMAIN-SUFFIX,z.com,DIRECT"], null, 4301, out var crsDelSt, out _, out _));
+        Assert.Equal(RefreshCommitStatus.Deleted, crsDelSt);
+        Assert.False(store.TryCommitCustomRuleSetRefresh(
+            in crsTicketDel, null, "deleted err", 4302, out var crsDelErrSt, out _, out _));
+        Assert.Equal(RefreshCommitStatus.Deleted, crsDelErrSt);
         Assert.False(store.TryCommitCustomRuleSetRefresh("crs-live", ["DOMAIN-SUFFIX,z.com,DIRECT"], null, 5001, 5002, out var enDel));
         Assert.False(enDel);
         Assert.Empty(store.ListCustomRuleSets());
+
+        var crsRecreated = store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-live",
+            Name = "Recreated Rule",
+            Url = "https://example.com/r2.txt",
+            Target = "proxy",
+            Enabled = true,
+            Rules = ["DOMAIN-SUFFIX,fresh.com,PROXY"]
+        });
+        Assert.True(crsRecreated.ObjectGeneration > crsTicketDel.ObjectGeneration);
+        Assert.False(store.TryCommitCustomRuleSetRefresh(
+            in crsTicketDel, ["DOMAIN-SUFFIX,ghost.com,PROXY"], null, 4303, out var crsRepSt, out _, out _));
+        Assert.Equal(RefreshCommitStatus.Replaced, crsRepSt);
+        Assert.False(store.TryCommitCustomRuleSetRefresh(
+            in crsTicketDel, null, "ghost err", 4304, out var crsRepErrSt, out _, out _));
+        Assert.Equal(RefreshCommitStatus.Replaced, crsRepErrSt);
+
+        Assert.True(store.TryBeginCustomRuleSetRefresh("crs-live", 4400, out var crsTicketSnap));
+        store.ReplaceSnapshot(store.ExportSnapshot());
+        Assert.False(store.TryCommitCustomRuleSetRefresh(
+            in crsTicketSnap, ["DOMAIN-SUFFIX,pre-snap.com,PROXY"], null, 4401, out var crsSnapSt, out _, out _));
+        Assert.Equal(RefreshCommitStatus.Replaced, crsSnapSt);
     }
 
     [Fact]
@@ -1553,6 +1709,534 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         var exOverwrite = Assert.Throws<InvalidDataException>(() => backups.ExportBackup(normalDest));
         Assert.Contains("64 MB", exOverwrite.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(normalBackupText, File.ReadAllText(normalDest));
+    }
+
+    [Fact]
+    public void AppStore_BackupIndexDegraded_PreservesBackupPayloadsAndHealsOnUnlock()
+    {
+        var dir = Path.Combine(_tempDir, "bak-degraded");
+        Directory.CreateDirectory(dir);
+        var store = new AppStore(dir);
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-bak",
+            Name = "Sub V1",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "HK-V1", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw1" }],
+            Raw = "ss://v1-payload"
+        });
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-bak",
+            Name = "Rules V1",
+            Target = "direct",
+            Rules = ["DOMAIN-SUFFIX,v1.example.com,DIRECT"]
+        });
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-recreate",
+            Name = "Recreate V1",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "SG-V1", Type = "ss", Server = "3.3.3.3", Port = 8388, Cipher = "aes-128-gcm", Password = "pw3" }],
+            Raw = "ss://recreate-v1"
+        });
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-recreate",
+            Name = "Recreate Rules V1",
+            Target = "direct",
+            Rules = ["DOMAIN-SUFFIX,recreate-v1.example.com,DIRECT"]
+        });
+        Assert.False(store.IsBackupDegraded);
+
+        var v1ProfileFiles = Directory.GetFiles(store.ProfilesDirectory).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+        var v1RuleFiles = Directory.GetFiles(store.RemoteRulesDirectory).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+        Assert.Equal(4, v1ProfileFiles.Length);
+        Assert.Equal(2, v1RuleFiles.Length);
+        var v1FileDigests = v1ProfileFiles.Concat(v1RuleFiles).ToDictionary(static p => p, FileUtils.Sha256File, StringComparer.OrdinalIgnoreCase);
+
+        // Lock config.json.bak exclusively so backup index writes fail while primary commits succeed
+        using (new FileStream(store.ConfigBackupPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-bak",
+                Name = "Sub V2",
+                Format = "links",
+                Nodes = [new ProxyNode { Name = "JP-V2", Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-128-gcm", Password = "pw2" }],
+                Raw = "ss://v2-payload"
+            });
+            Assert.True(store.IsBackupDegraded);
+
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "crs-bak",
+                Name = "Rules V2",
+                Target = "direct",
+                Rules = ["DOMAIN-SUFFIX,v2.example.com,DIRECT"]
+            });
+            Assert.True(store.IsBackupDegraded);
+
+            // Delete + same-ID recreate while .bak is locked must NOT overwrite protected unhashed V1 payload files in place
+            Assert.True(store.RemoveSubscription("sub-recreate"));
+            store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-recreate",
+                Name = "Recreate V2",
+                Format = "links",
+                Nodes = [new ProxyNode { Name = "US-V2", Type = "ss", Server = "4.4.4.4", Port = 8388, Cipher = "aes-128-gcm", Password = "pw4" }],
+                Raw = "ss://recreate-v2"
+            });
+            Assert.True(store.RemoveCustomRuleSet("crs-recreate"));
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "crs-recreate",
+                Name = "Recreate Rules V2",
+                Target = "direct",
+                Rules = ["DOMAIN-SUFFIX,recreate-v2.example.com,DIRECT"]
+            });
+
+            // Old payloads still referenced by config.json.bak MUST survive and keep exact V1 content
+            store.PruneOrphanPayloads();
+            foreach (var (path, digest) in v1FileDigests)
+            {
+                Assert.True(File.Exists(path), $"Expected backup-referenced payload to survive: {path}");
+                Assert.Equal(digest, FileUtils.Sha256File(path));
+            }
+        }
+
+        // Verify cold reload still initializes _backupReferencedFiles from config.json.bak and preserves them across PruneOrphanPayloads
+        var reopenedBeforeHeal = new AppStore(dir);
+        reopenedBeforeHeal.PruneOrphanPayloads();
+        foreach (var (path, digest) in v1FileDigests)
+        {
+            Assert.True(File.Exists(path));
+            Assert.Equal(digest, FileUtils.Sha256File(path));
+        }
+
+        // Copy directory, corrupt primary config.json, and verify full recovery from config.json.bak + preserved v1 payloads
+        var recDir = Path.Combine(_tempDir, "bak-degraded-recover");
+        CopyDir(dir, recDir);
+        File.WriteAllText(Path.Combine(recDir, "config.json"), "{corrupt-primary!!!");
+        var recovered = new AppStore(recDir);
+        var recSub = recovered.GetSubscription("sub-bak", includeRaw: true);
+        Assert.NotNull(recSub);
+        Assert.Equal("HK-V1", recSub!.Nodes[0].Name);
+        Assert.Equal("ss://v1-payload", recSub.Raw);
+        var recCrs = recovered.GetCustomRuleSet("crs-bak");
+        Assert.NotNull(recCrs);
+        Assert.Equal("DOMAIN-SUFFIX,v1.example.com,DIRECT", Assert.Single(recCrs!.Rules));
+        var recRecreateSub = recovered.GetSubscription("sub-recreate", includeRaw: true);
+        Assert.NotNull(recRecreateSub);
+        Assert.Equal("SG-V1", recRecreateSub!.Nodes[0].Name);
+        Assert.Equal("ss://recreate-v1", recRecreateSub.Raw);
+        var recRecreateCrs = recovered.GetCustomRuleSet("crs-recreate");
+        Assert.NotNull(recRecreateCrs);
+        Assert.Equal("DOMAIN-SUFFIX,recreate-v1.example.com,DIRECT", Assert.Single(recRecreateCrs!.Rules));
+
+        // Once config.json.bak is unlocked, next commit heals IsBackupDegraded and allows pruning old v1 payloads
+        store.UpdateSettings(s => s.Theme = "dark");
+        Assert.False(store.IsBackupDegraded);
+        store.PruneOrphanPayloads();
+        foreach (var f in v1ProfileFiles) Assert.False(File.Exists(f));
+        foreach (var f in v1RuleFiles) Assert.False(File.Exists(f));
+        var liveSub = store.GetSubscription("sub-bak", includeRaw: true);
+        Assert.Equal("JP-V2", liveSub!.Nodes[0].Name);
+        Assert.Equal("ss://v2-payload", liveSub.Raw);
+        var liveRecreateSub = store.GetSubscription("sub-recreate", includeRaw: true);
+        Assert.Equal("US-V2", liveRecreateSub!.Nodes[0].Name);
+        Assert.Equal("ss://recreate-v2", liveRecreateSub.Raw);
+
+        static void CopyDir(string src, string dst)
+        {
+            Directory.CreateDirectory(dst);
+            foreach (var file in Directory.EnumerateFiles(src))
+                File.Copy(file, Path.Combine(dst, Path.GetFileName(file)), overwrite: true);
+            foreach (var subDir in Directory.EnumerateDirectories(src))
+                CopyDir(subDir, Path.Combine(dst, Path.GetFileName(subDir)));
+        }
+    }
+
+    [Fact]
+    public void AppStore_GetSubscription_LockedConfigDuringLazyDnsUpgrade_AndAtomicRevisionsWork()
+    {
+        var dir = Path.Combine(_tempDir, "lazy-dns-lock");
+        Directory.CreateDirectory(Path.Combine(dir, "profiles"));
+
+        File.WriteAllText(Path.Combine(dir, "profiles", "dns-sub.json"), """
+            {
+              "nodes": [
+                { "name": "HK-DNS", "type": "ss", "server": "1.1.1.1", "port": 8388, "cipher": "aes-128-gcm", "password": "pw" }
+              ]
+            }
+            """);
+        File.WriteAllText(Path.Combine(dir, "profiles", "dns-sub.raw"), """
+            hosts:
+              custom.internal: 10.0.0.5
+            dns:
+              nameserver:
+                - https://1.1.1.1/dns-query
+            proxies:
+              - name: HK-DNS
+                type: ss
+                server: 1.1.1.1
+                port: 8388
+                cipher: aes-128-gcm
+                password: pw
+            """);
+        File.WriteAllText(Path.Combine(dir, "config.json"), """
+            {
+              "schemaVersion": 4,
+              "nextObjectGeneration": 0,
+              "settingsRevision": 0,
+              "selectionRevision": 0,
+              "localRulesRevision": 0,
+              "activeSub": "dns-sub",
+              "subscriptions": [
+                {
+                  "id": "dns-sub",
+                  "name": "DNS Upgrade Sub",
+                  "format": "clash",
+                  "objectGeneration": 0,
+                  "metadataRevision": 0,
+                  "sourceRevision": 0,
+                  "contentRevision": 0,
+                  "nodeCount": 1,
+                  "dataFile": "dns-sub.json",
+                  "rawFile": "dns-sub.raw"
+                }
+              ]
+            }
+            """);
+
+        var store = new AppStore(dir);
+        Assert.Equal(1, store.SettingsRevision);
+        Assert.Equal(1, store.SelectionRevision);
+        Assert.Equal(1, store.LocalRulesRevision);
+        var meta = store.GetSubscriptionMetadata("dns-sub")!;
+        Assert.Equal(1, meta.ObjectGeneration);
+        Assert.Equal(1, meta.MetadataRevision);
+        Assert.Equal(1, meta.SourceRevision);
+        Assert.Equal(1, meta.ContentRevision);
+
+        var mutVerBefore = store.StoreMutationVersion;
+        var filesBefore = Directory.GetFiles(store.ProfilesDirectory).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+        using (new FileStream(store.ConfigPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var hydrated = store.GetSubscription("dns-sub", includeRaw: false);
+            Assert.NotNull(hydrated);
+            Assert.NotNull(hydrated!.ClashDns);
+            Assert.Contains("https://1.1.1.1/dns-query", hydrated.ClashDns!.Nameserver);
+            Assert.True(hydrated.ClashHosts.TryGetValue("custom.internal", out var ips));
+            Assert.Contains("10.0.0.5", ips!);
+            Assert.Equal(mutVerBefore, store.StoreMutationVersion);
+            var filesWhileLocked = Directory.GetFiles(store.ProfilesDirectory).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+            Assert.Equal(filesBefore, filesWhileLocked);
+        }
+
+        // Once unlocked and cache trimmed, lazy DNS upgrade persists cleanly
+        store.TrimMemoryCache();
+        var upgraded = store.GetSubscription("dns-sub", includeRaw: false);
+        Assert.NotNull(upgraded?.ClashDns);
+        Assert.Equal(mutVerBefore + 1, store.StoreMutationVersion);
+
+        // Verify atomic CommitProfileActivation, CommitRoutingSelection, and revision counters
+        var sub2 = store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-2",
+            Name = "Second",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "JP-1", Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-128-gcm", Password = "pw2" }]
+        });
+        Assert.True(sub2.ObjectGeneration >= 2);
+
+        var selRev0 = store.SelectionRevision;
+        var mutBeforeSel = store.StoreMutationVersion;
+        store.CommitRoutingSelection("🧠 Smart", new ManagedNodeOverride { Name = "HK-DNS", ProfileId = "dns-sub", Group = AppConstants.SmartGroup }, updateOverride: true);
+        Assert.Equal(mutBeforeSel + 1, store.StoreMutationVersion);
+        Assert.Equal(selRev0 + 1, store.SelectionRevision);
+        Assert.Equal("🧠 Smart", store.SelectedNode);
+        Assert.Equal("HK-DNS", store.GetNodeOverride()?.Name);
+
+        var mutBeforeAct = store.StoreMutationVersion;
+        store.CommitProfileActivation("sub-2", clearIncompatibleOverride: true);
+        Assert.Equal(mutBeforeAct + 1, store.StoreMutationVersion);
+        Assert.Equal(selRev0 + 2, store.SelectionRevision);
+        Assert.Equal("sub-2", store.ActiveSubId);
+        Assert.Null(store.GetNodeOverride());
+
+        var setRev = store.SettingsRevision;
+        store.UpdateSettings(s => s.Theme = "dark");
+        Assert.Equal(setRev + 1, store.SettingsRevision);
+
+        var lrRev = store.LocalRulesRevision;
+        store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "lr-rev", Name = "Rev Rule", Mode = "structured", MatchType = "domain_suffix", Values = ["rev.test"], Target = "proxy"
+        });
+        Assert.Equal(lrRev + 1, store.LocalRulesRevision);
+        Assert.True(store.RemoveLocalRule("lr-rev"));
+        Assert.Equal(lrRev + 2, store.LocalRulesRevision);
+    }
+
+    [Fact]
+    public void TransactionJournal_LifecycleRetryCapRedactionAndPayloadProtection()
+    {
+        var dir = Path.Combine(_tempDir, "tx-journal");
+        Directory.CreateDirectory(dir);
+        var store = new AppStore(dir);
+        var journal = new TransactionJournal(dir);
+
+        Assert.Empty(journal.ListPending());
+        Assert.Empty(TransactionJournal.GetProtectedPayloadFiles(dir));
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-j",
+            Name = "Journal Sub",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "N1", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw1" }],
+            Raw = "ss://j-v1"
+        });
+        var v1Files = Directory.GetFiles(store.ProfilesDirectory).Select(Path.GetFileName).OfType<string>().ToArray();
+        Assert.Equal(2, v1Files.Length);
+        var v1Digests = v1Files.ToDictionary(static f => f, f => FileUtils.Sha256File(Path.Combine(store.ProfilesDirectory, f)), StringComparer.OrdinalIgnoreCase);
+
+        var tx = journal.Begin(
+            operationType: "profile_refresh",
+            resourceId: "sub-j",
+            previousValue: "rev-1",
+            targetValue: "rev-2",
+            phase: "staging",
+            protectedFiles: v1Files);
+        Assert.False(string.IsNullOrWhiteSpace(tx.TransactionId));
+        Assert.Equal("staging", tx.Phase);
+        Assert.Equal(0, tx.RetryCount);
+
+        Assert.True(journal.UpdatePhase(tx.TransactionId, "applying"));
+        Assert.True(journal.TryIncrementRetry(tx.TransactionId, maxRetries: 2));
+        Assert.True(journal.TryIncrementRetry(tx.TransactionId, maxRetries: 2));
+        Assert.False(journal.TryIncrementRetry(tx.TransactionId, maxRetries: 2));
+
+        // Reload fresh TransactionJournal instance to verify persistence
+        var reloadedJournal = new TransactionJournal(dir);
+        var pending = Assert.Single(reloadedJournal.ListPending());
+        Assert.Equal(tx.TransactionId, pending.TransactionId);
+        Assert.Equal("applying", pending.Phase);
+        Assert.Equal(2, pending.RetryCount);
+        var protectedSet = TransactionJournal.GetProtectedPayloadFiles(dir);
+        foreach (var f in v1Files) Assert.Contains(f, protectedSet);
+
+        // Sensitive URLs, credentials, and multi-line raw YAML must never be persisted to pending-transactions.json
+        var sensitiveTx = journal.Begin(
+            operationType: "sanitize_check",
+            resourceId: "https://user:pass@airport.test/sub?token=secret123",
+            previousValue: "password=hunter2",
+            targetValue: "proxies:\n  - name: raw-yaml-secret",
+            phase: "started");
+        var rawJournalText = File.ReadAllText(journal.JournalPath);
+        Assert.DoesNotContain("airport.test", rawJournalText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("secret123", rawJournalText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("hunter2", rawJournalText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("raw-yaml-secret", rawJournalText, StringComparison.OrdinalIgnoreCase);
+        Assert.True(journal.Complete(sensitiveTx.TransactionId));
+
+        // Update AND delete+same-ID recreate while journal protects unhashed v1 payloads must not delete or overwrite v1 files
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-j",
+            Name = "Journal Sub",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "N2", Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-128-gcm", Password = "pw2" }],
+            Raw = "ss://j-v2"
+        });
+        Assert.True(store.RemoveSubscription("sub-j"));
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-j",
+            Name = "Journal Sub V3",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "N3", Type = "ss", Server = "3.3.3.3", Port = 8388, Cipher = "aes-128-gcm", Password = "pw3" }],
+            Raw = "ss://j-v3"
+        });
+        Assert.False(store.IsBackupDegraded);
+        store.PruneOrphanPayloads();
+        foreach (var (f, digest) in v1Digests)
+        {
+            var full = Path.Combine(store.ProfilesDirectory, f);
+            Assert.True(File.Exists(full), $"Expected journal-protected payload to remain: {f}");
+            Assert.Equal(digest, FileUtils.Sha256File(full));
+        }
+
+        // Completing the transaction releases payload protection so pruning cleans up v1 files
+        Assert.True(journal.Complete(tx.TransactionId));
+        Assert.False(journal.Complete(tx.TransactionId));
+        Assert.Empty(journal.ListPending());
+        Assert.Empty(TransactionJournal.GetProtectedPayloadFiles(dir));
+        store.PruneOrphanPayloads();
+        foreach (var f in v1Files) Assert.False(File.Exists(Path.Combine(store.ProfilesDirectory, f)));
+    }
+
+    [Fact]
+    public void BackupService_PrepareCommitSymmetricalLimitsAndExact64MiBBoundary()
+    {
+        var dir = Path.Combine(_tempDir, "backup-prepare-symmetry");
+        Directory.CreateDirectory(dir);
+        var store = new AppStore(dir);
+        var history = new ProfileHistoryStore(dir);
+        var backups = new BackupService(store, history);
+
+        // 1. PrepareRestore / CommitPreparedRestore flow & single-use enforcement
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-prep",
+            Name = "Prep Sub",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw1" }],
+            ClashProxyProviders = new Dictionary<string, Dictionary<string, System.Text.Json.JsonElement>>(StringComparer.Ordinal)
+            {
+                ["bad-provider"] = new(StringComparer.Ordinal) { ["type"] = System.Text.Json.JsonSerializer.SerializeToElement("ftp") }
+            },
+            Raw = "ss://prep-v1"
+        });
+        // Malformed provider was normalized away on save so export/import round-trips cleanly
+        Assert.Empty(store.GetSubscription("sub-prep")!.ClashProxyProviders);
+
+        var prepFile = Path.Combine(dir, "prep-backup.json");
+        backups.ExportBackup(prepFile);
+
+        // Tampered file fails during PrepareRestore without touching store
+        var badSel = backups.SelectBackupFile(prepFile);
+        var tamperedCopy = File.ReadAllText(prepFile);
+        File.AppendAllText(prepFile, " ");
+        Assert.Throws<InvalidOperationException>(() => backups.PrepareRestore(badSel.Token));
+        File.WriteAllText(prepFile, tamperedCopy);
+
+        // Valid PrepareRestore inspects document without mutating store, then CommitPreparedRestore applies atomically
+        store.RemoveSubscription("sub-prep");
+        Assert.Empty(store.ListSubscriptions());
+        var goodSel = backups.SelectBackupFile(prepFile);
+        var prepared = backups.PrepareRestore(goodSel.Token);
+        Assert.Equal(goodSel.Token, prepared.Token);
+        Assert.Equal(prepFile, prepared.FilePath);
+        Assert.False(string.IsNullOrWhiteSpace(prepared.Digest));
+        Assert.Single(prepared.Document.Data.Subscriptions);
+        Assert.Empty(store.ListSubscriptions()); // Not applied yet
+
+        var epochBefore = store.StoreEpoch;
+        backups.CommitPreparedRestore(prepared);
+        Assert.Equal(epochBefore + 1, store.StoreEpoch);
+        Assert.Single(store.ListSubscriptions());
+        Assert.Throws<InvalidOperationException>(() => backups.CommitPreparedRestore(prepared));
+
+        // 2. Oversized ID (> 256) rejected symmetrically by AppStore and BackupService
+        var overId = new string('x', AppStore.MaxIdLength + 1);
+        Assert.Throws<ArgumentException>(() => store.SaveSubscription(new HydratedSubscription
+        {
+            Id = overId, Name = "OverId", Nodes = [new ProxyNode { Name = "N1", Type = "ss", Server = "1.1.1.1", Port = 8388 }]
+        }));
+        Assert.Throws<ArgumentException>(() => store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = overId, Name = "OverCrs", Rules = ["DOMAIN-SUFFIX,a.com,DIRECT"]
+        }));
+        Assert.Throws<ArgumentException>(() => store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = overId, Name = "OverLr", Mode = "structured", MatchType = "domain_suffix", Values = ["a.com"], Target = "direct"
+        }));
+        var overIdBackup = Path.Combine(dir, "over-id-backup.json");
+        File.WriteAllText(overIdBackup,
+            "{\"kind\":\"dart-network-control-backup\",\"schemaVersion\":1,\"data\":{\"subscriptions\":[{\"id\":\"" + overId + "\",\"name\":\"Bad\",\"nodes\":[]}],\"customRuleSets\":[],\"localRules\":[]}}");
+        Assert.Throws<InvalidDataException>(() => BackupService.LoadAndValidateBackup(overIdBackup));
+
+        // 3. Collection cap symmetry (exact MaxSubscriptions=500 succeeds; 501st rejected by both AppStore and BackupService)
+        var capDir = Path.Combine(_tempDir, "backup-cap-symmetry");
+        var capStore = new AppStore(capDir);
+        var capBackups = new BackupService(capStore, new ProfileHistoryStore(capDir));
+        var subs500 = Enumerable.Range(0, AppStore.MaxSubscriptions).Select(i => new HydratedSubscription
+        {
+            Id = $"cap-sub-{i}",
+            Name = $"Sub {i}",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = $"N-{i}", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "p" }]
+        }).ToList();
+        capStore.ReplaceSnapshot(new BackupData { Subscriptions = subs500 });
+        Assert.Equal(AppStore.MaxSubscriptions, capStore.ListSubscriptions().Count);
+
+        // 501st subscription rejected by AppStore
+        Assert.Throws<InvalidOperationException>(() => capStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "cap-sub-overflow", Name = "Overflow", Format = "links",
+            Nodes = [new ProxyNode { Name = "NO", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "p" }]
+        }));
+        // Export of exact 500 subscriptions succeeds and validates symmetrically
+        var cap500Path = Path.Combine(capDir, "cap-500.json");
+        capBackups.ExportBackup(cap500Path);
+        var (capDoc, _) = BackupService.LoadAndValidateBackup(cap500Path);
+        Assert.Equal(AppStore.MaxSubscriptions, capDoc.Data.Subscriptions.Count);
+
+        // 501 subscriptions in backup JSON rejected by BackupService
+        capDoc.Data.Subscriptions.Add(new HydratedSubscription { Id = "cap-sub-501", Name = "Sub 501", Nodes = [] });
+        var cap501Path = Path.Combine(capDir, "cap-501.json");
+        File.WriteAllText(cap501Path, System.Text.Json.JsonSerializer.Serialize(capDoc, Dart.Core.Serialization.DartJsonContext.Compact.BackupDocument));
+        Assert.Throws<InvalidDataException>(() => BackupService.LoadAndValidateBackup(cap501Path));
+
+        // 4. Exact 64 MiB (allowed) vs 64 MiB + 1 (rejected) on BOTH ExportBackup and LoadAndValidateBackup
+        var exactDir = Path.Combine(_tempDir, "backup-exact-64mib");
+        var exactStore = new AppStore(exactDir);
+        var exactBackups = new BackupService(exactStore, new ProfileHistoryStore(exactDir));
+        var fixedUpdatedAt = 1_700_000_000_000L;
+        exactStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "exact-sub",
+            Name = "Exact",
+            Format = "links",
+            UpdatedAt = fixedUpdatedAt,
+            Nodes = [new ProxyNode { Name = "N1", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+            Raw = ""
+        });
+        var probePath = Path.Combine(exactDir, "probe.json");
+        exactBackups.ExportBackup(probePath);
+        var baseLen = new FileInfo(probePath).Length;
+        // Raw="" serializes as `"raw": ""`, so adding N ASCII 'A' chars increases exported UTF-8 size by exact N bytes
+        var padExact = (int)(BackupService.MaxBackupBytes - baseLen);
+        Assert.True(padExact > 0);
+        exactStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "exact-sub",
+            Name = "Exact",
+            Format = "links",
+            UpdatedAt = fixedUpdatedAt,
+            Nodes = [new ProxyNode { Name = "N1", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+            Raw = new string('A', padExact)
+        });
+        var exactPath = Path.Combine(exactDir, "exact-64mib.json");
+        exactBackups.ExportBackup(exactPath);
+        Assert.Equal(BackupService.MaxBackupBytes, new FileInfo(exactPath).Length);
+        var (exactLoaded, _) = BackupService.LoadAndValidateBackup(exactPath);
+        Assert.Equal(padExact, exactLoaded.Data.Subscriptions[0].Raw!.Length);
+
+        // Exactly 64 MiB + 1 byte on disk fails LoadAndValidateBackup
+        var overImportPath = Path.Combine(exactDir, "over-64mib-import.json");
+        File.Copy(exactPath, overImportPath, overwrite: true);
+        using (var fs = new FileStream(overImportPath, FileMode.Append, FileAccess.Write, FileShare.None)) fs.WriteByte((byte)' ');
+        Assert.Equal(BackupService.MaxBackupBytes + 1, new FileInfo(overImportPath).Length);
+        Assert.Throws<InvalidDataException>(() => BackupService.LoadAndValidateBackup(overImportPath));
+
+        // Exactly 64 MiB + 1 byte on ExportBackup fails without modifying existing exactPath
+        exactStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "exact-sub",
+            Name = "Exact",
+            Format = "links",
+            UpdatedAt = fixedUpdatedAt,
+            Nodes = [new ProxyNode { Name = "N1", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+            Raw = new string('A', padExact + 1)
+        });
+        var exactHashBefore = FileUtils.Sha256File(exactPath);
+        Assert.Throws<InvalidDataException>(() => exactBackups.ExportBackup(exactPath));
+        Assert.Equal(BackupService.MaxBackupBytes, new FileInfo(exactPath).Length);
+        Assert.Equal(exactHashBefore, FileUtils.Sha256File(exactPath));
     }
 
     public void Dispose()

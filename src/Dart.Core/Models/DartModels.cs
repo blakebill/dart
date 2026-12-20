@@ -109,6 +109,8 @@ public sealed class AppStoreIndex {
     public ProxyRegistrySnapshot? OwnedSystemProxyRestore { get; set; } public List<string>? PendingUwpLoopbackSids { get; set; }
     public ManagedNodeOverride? ManagedNodeOverride { get; set; } public string? LastSeenAppVersion { get; set; }
     public long GeoUpdatedAt { get; set; } public long GeoAttemptedAt { get; set; }
+    public long NextObjectGeneration { get; set; } = 1; public long SettingsRevision { get; set; } = 1;
+    public long SelectionRevision { get; set; } = 1; public long LocalRulesRevision { get; set; } = 1;
     [JPN("geoUpdatedAt_mihomo"), JI(Condition = JIC.WhenWritingNull)]
     public long? LegacyGeoUpdatedAtMihomo { get => null; set { if (GeoUpdatedAt == 0 && value is > 0) GeoUpdatedAt = value.Value; } }
     [JPN("geoAttemptedAt_mihomo"), JI(Condition = JIC.WhenWritingNull)]
@@ -210,12 +212,16 @@ public class SubscriptionMetadata {
     public long AutoUpdateLastAttemptAt { get; set; } public long UpdatedAt { get; set; }
     public SubscriptionUserInfo? UserInfo { get; set; } public string ConfigHash { get; set; } = "";
     public int NodeCount { get; set; } public int ProviderCount { get; set; }
+    public long ObjectGeneration { get; set; } = 1; public long MetadataRevision { get; set; } = 1;
+    public long SourceRevision { get; set; } = 1; public long ContentRevision { get; set; } = 1;
     [JI(Condition = JIC.WhenWritingNull)] public List<FallbackNodeEntry>? FallbackNodes { get; set; }
     [JI] public bool CanRollback { get; set; }
     public void CopyMetadataTo(SubscriptionMetadata d) {
         (d.Id, d.Name, d.Url, d.Format, d.AutoUpdateMinutes, d.UpdateViaProxy) = (Id, Name, Url, Format, AutoUpdateMinutes, UpdateViaProxy);
         (d.AutoUpdateLastAttemptAt, d.UserInfo, d.UpdatedAt, d.ConfigHash) = (AutoUpdateLastAttemptAt, UserInfo?.Clone(), UpdatedAt, ConfigHash);
         (d.NodeCount, d.ProviderCount, d.CanRollback) = (NodeCount, ProviderCount, CanRollback);
+        (d.ObjectGeneration, d.MetadataRevision, d.SourceRevision, d.ContentRevision) =
+            (ObjectGeneration, MetadataRevision, SourceRevision, ContentRevision);
         d.FallbackNodes = FallbackNodes is { Count: > 0 } ? [.. FallbackNodes
             .Where(static f => f != null && !string.IsNullOrWhiteSpace(f.Name)).Select(static f => f.Clone())] : null;
     }
@@ -264,10 +270,14 @@ public class CustomRuleSetMetadata {
     public bool Enabled { get; set; } = true; public string Kind { get; set; } = "inline"; public int Count { get; set; }
     public string? Error { get; set; } public int AutoUpdateMinutes { get; set; }
     public long AutoUpdateLastAttemptAt { get; set; } public long UpdatedAt { get; set; }
+    public long ObjectGeneration { get; set; } = 1; public long MetadataRevision { get; set; } = 1;
+    public long SourceRevision { get; set; } = 1; public long ContentRevision { get; set; } = 1;
     public void CopyMetadataTo(CustomRuleSetMetadata d) {
         (d.Id, d.Name, d.Url, d.Format, d.Target, d.Enabled, d.Kind) = (Id, Name, Url, Format, Target, Enabled, Kind);
         (d.Count, d.Error, d.AutoUpdateMinutes, d.AutoUpdateLastAttemptAt, d.UpdatedAt) =
             (Count, Error, AutoUpdateMinutes, AutoUpdateLastAttemptAt, UpdatedAt);
+        (d.ObjectGeneration, d.MetadataRevision, d.SourceRevision, d.ContentRevision) =
+            (ObjectGeneration, MetadataRevision, SourceRevision, ContentRevision);
     }
 }
 public sealed class CustomRuleSetIndexEntry : CustomRuleSetMetadata { public string? PayloadFile { get; set; } }
@@ -304,7 +314,25 @@ public sealed class CoreRuntimeStatus { public bool Running { get; set; } public
     public int FgdGeoipCategories { get; set; } public string ClashMode { get; set; } = "rule"; public string? Selected { get; set; }
     public string? ResolvedNode { get; set; } public string? AutoNow { get; set; } public string? SmartNow { get; set; }
     public string? FallbackNow { get; set; } public string? ActiveProfileId { get; set; }
-    public ManagedNodeOverride? NodeOverride { get; set; } }
+    public ManagedNodeOverride? NodeOverride { get; set; }
+    public string RuntimeState { get; set; } = "stopped"; public string ConsistencyState { get; set; } = "synced";
+    public long CoreGeneration { get; set; } public string? AppliedProfileId { get; set; }
+    public string? AppliedConfigHash { get; set; } public string? AppliedClashMode { get; set; }
+    public string? AppliedSelectedNode { get; set; } public string? ConsistencyMessage { get; set; } }
+public sealed class PendingTransactionRecord {
+    public string TransactionId { get; set; } = ""; public string OperationType { get; set; } = "";
+    public string? ResourceId { get; set; } public string? PreviousValue { get; set; }
+    public string? TargetValue { get; set; } public string Phase { get; set; } = "";
+    public List<string> ProtectedFiles { get; set; } = []; public long CreatedAtUnixMs { get; set; }
+    public int RetryCount { get; set; }
+    public PendingTransactionRecord Clone() {
+        var c = (PendingTransactionRecord)MemberwiseClone();
+        c.ProtectedFiles = [.. (ProtectedFiles ?? [])]; return c;
+    }
+}
+public sealed class PendingTransactionJournal {
+    public int Version { get; set; } = 1; public List<PendingTransactionRecord> Records { get; set; } = [];
+}
 public readonly record struct TrafficSample(long Up, long Down, long TotalUp = 0, long TotalDown = 0);
 public sealed class LogEntry { public long Sequence { get; set; } public DateTimeOffset Timestamp { get; set; }
     public string Level { get; set; } = "info"; public string Line { get; set; } = ""; }

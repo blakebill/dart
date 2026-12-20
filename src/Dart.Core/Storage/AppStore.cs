@@ -15,8 +15,16 @@ using SC = System.StringComparer;
 
 namespace Dart.Core.Storage;
 
+public enum RefreshCommitStatus { Committed, Deleted, Replaced, SourceChanged, ContentSuperseded }
+public readonly record struct SubscriptionRefreshTicket(
+    string Id, string Url, bool UpdateViaProxy, long StoreEpoch, long ObjectGeneration, long SourceRevision, long ContentRevision);
+public readonly record struct CustomRuleSetRefreshTicket(
+    string Id, string Url, string Target, long StoreEpoch, long ObjectGeneration, long SourceRevision, long ContentRevision);
+
 public sealed class AppStore {
-    public const int CurrentSchemaVersion = 4; private const int MaxAutoUpdateMins = 365 * 24 * 60;
+    public const int CurrentSchemaVersion = 4, MaxIdLength = 256, MaxSubscriptions = 500, MaxCustomRuleSets = 2000,
+        MaxLocalRules = 10_000, MaxCustomNodes = 2000, MaxTotalSubscriptionNodes = 100_000, MaxTotalProxyProviders = 10_000;
+    private const int MaxAutoUpdateMins = 365 * 24 * 60;
     private const StringComparison Ord = StringComparison.Ordinal, Ci = StringComparison.OrdinalIgnoreCase;
     private static readonly SearchValues<char> SafeIdChars = SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_-");
     private static readonly SearchValues<char> PayloadStemChars =
@@ -26,14 +34,20 @@ public sealed class AppStore {
     private readonly Lock _gate = new();
     private AppStoreIndex _index = new() { SchemaVersion = CurrentSchemaVersion };
     private (string Id, HydratedSubscription Sub)? _cachedProfile;
+    private HashSet<string> _backupReferencedFiles = new(SC.OrdinalIgnoreCase);
     private volatile ScalarSettings _scalars = new("zh", "system", 7890, false, "rule");
-    private long _customNodesVersion = 1, _storeMutationVersion = 1;
+    private long _customNodesVersion = 1, _storeMutationVersion = 1, _storeEpoch = 1;
 
     public string CurrentLanguage => _scalars.Language; public string CurrentTheme => _scalars.Theme;
     public int CurrentMixedPort => _scalars.MixedPort; public bool CurrentEnableTun => _scalars.EnableTun;
     public string CurrentClashMode => _scalars.ClashMode; public bool HadExistingConfigOnLoad { get; private set; }
     public long CustomNodesVersion => Volatile.Read(ref _customNodesVersion);
     public long StoreMutationVersion => Volatile.Read(ref _storeMutationVersion);
+    public long StoreEpoch => Volatile.Read(ref _storeEpoch);
+    public long SettingsRevision => WithLock(static i => i.SettingsRevision);
+    public long SelectionRevision => WithLock(static i => i.SelectionRevision);
+    public long LocalRulesRevision => WithLock(static i => i.LocalRulesRevision);
+    public bool IsBackupDegraded { get => Volatile.Read(ref field); private set => Volatile.Write(ref field, value); }
     public string RootDirectory { get; } internal bool HasCachedProfile => WithLock(_ => _cachedProfile.HasValue);
     public string ConfigPath => Path.Combine(RootDirectory, "config.json");
     public string ConfigBackupPath => Path.Combine(RootDirectory, "config.json.bak");
@@ -62,17 +76,42 @@ public sealed class AppStore {
             var prevIdx = CloneIndex(_index);
             var prevCache = _cachedProfile;
             var prevCustomVer = Volatile.Read(ref _customNodesVersion);
+            var prevMutVer = Volatile.Read(ref _storeMutationVersion);
             try { return fn(_index); }
             catch {
-                (_index, _cachedProfile) = (prevIdx, prevCache);
-                Volatile.Write(ref _customNodesVersion, prevCustomVer);
-                SyncScalarSettingsLocked();
+                if (Volatile.Read(ref _storeMutationVersion) == prevMutVer) {
+                    (_index, _cachedProfile) = (prevIdx, prevCache);
+                    Volatile.Write(ref _customNodesVersion, prevCustomVer);
+                    SyncScalarSettingsLocked();
+                }
                 throw;
             }
         }
     }
     private void Transact(Action<AppStoreIndex> fn) => Transact(idx => { fn(idx); return 0; });
     private void Commit(Action<AppStoreIndex> fn) => Transact(idx => { fn(idx); CommitIndexLocked(); });
+    private static void TryPostCommit(Action action) { try { action(); } catch { } }
+    private static long AllocateObjectGeneration(AppStoreIndex idx) {
+        long next = Math.Max(1L, idx.NextObjectGeneration);
+        foreach (var s in idx.Subscriptions) if (s.ObjectGeneration >= next) next = s.ObjectGeneration + 1;
+        foreach (var c in idx.CustomRuleSets) if (c.ObjectGeneration >= next) next = c.ObjectGeneration + 1;
+        idx.NextObjectGeneration = next + 1;
+        return next;
+    }
+    private static HashSet<string> CollectReferencedPayloadFiles(AppStoreIndex? idx) {
+        HashSet<string> files = new(SC.OrdinalIgnoreCase);
+        if (idx == null) return files;
+        if (idx.Subscriptions != null)
+            foreach (var s in idx.Subscriptions) {
+                if (s == null) continue;
+                if (IsValidPayloadFileName(s.DataFile, "json")) files.Add(s.DataFile!);
+                if (IsValidPayloadFileName(s.RawFile, "raw")) files.Add(s.RawFile!);
+            }
+        if (idx.CustomRuleSets != null)
+            foreach (var c in idx.CustomRuleSets)
+                if (c != null && IsValidPayloadFileName(c.PayloadFile, "json")) files.Add(c.PayloadFile!);
+        return files;
+    }
     private static AppStoreIndex CloneIndex(AppStoreIndex src) => new() {
         SchemaVersion = src.SchemaVersion,
         Subscriptions = [.. src.Subscriptions.Select(CloneSubEntry)],
@@ -89,7 +128,11 @@ public sealed class AppStore {
         ManagedNodeOverride = src.ManagedNodeOverride?.Clone(),
         LastSeenAppVersion = src.LastSeenAppVersion,
         GeoUpdatedAt = src.GeoUpdatedAt,
-        GeoAttemptedAt = src.GeoAttemptedAt
+        GeoAttemptedAt = src.GeoAttemptedAt,
+        NextObjectGeneration = src.NextObjectGeneration,
+        SettingsRevision = src.SettingsRevision,
+        SelectionRevision = src.SelectionRevision,
+        LocalRulesRevision = src.LocalRulesRevision
     };
     private static SubscriptionIndexEntry CloneSubEntry(SubscriptionIndexEntry s) {
         SubscriptionIndexEntry c = new() { DataFile = s.DataFile, RawFile = s.RawFile };
@@ -119,9 +162,11 @@ public sealed class AppStore {
             { try { return j == null ? null : JsonSerializer.Deserialize(j, J.Default.AppStoreIndex); } catch { return null; } }
         lock (_gate) {
             HadExistingConfigOnLoad = File.Exists(ConfigPath) || File.Exists(ConfigBackupPath);
+            var rawBak = TryRead(ConfigBackupPath); var bakLoaded = TryParse(rawBak);
+            _backupReferencedFiles = CollectReferencedPayloadFiles(bakLoaded);
             var rawPrimary = TryRead(ConfigPath); var loaded = TryParse(rawPrimary);
-            if (loaded == null && TryRead(ConfigBackupPath) is { } rawBak && (loaded = TryParse(rawBak)) != null)
-                { rawPrimary = rawBak; FileUtils.WriteTextAtomic(ConfigPath, rawBak); }
+            if (loaded == null && bakLoaded != null && rawBak != null)
+                { loaded = bakLoaded; rawPrimary = rawBak; FileUtils.WriteTextAtomic(ConfigPath, rawBak); }
             var hadCorrupt = loaded == null && (rawPrimary != null || File.Exists(ConfigBackupPath));
             if (hadCorrupt) {
                 if (File.Exists(ConfigPath)) FileUtils.ReplaceFile(ConfigPath,
@@ -145,18 +190,36 @@ public sealed class AppStore {
 
     private bool RepairIndex(AppStoreIndex idx) {
         var ch = false;
-        string FixId(string? id) { if (!string.IsNullOrWhiteSpace(id)) return id; ch = true; return Guid.NewGuid().ToString(); }
+        string FixId(string? id) {
+            if (!string.IsNullOrWhiteSpace(id) && id.Length <= MaxIdLength) return id;
+            ch = true; return Guid.NewGuid().ToString();
+        }
         string? FixFile(string? f, string ext) { if (f == null || IsValidPayloadFileName(f, ext)) return f; ch = true; return null; }
+        long FixRev(long v) { if (v > 0) return v; ch = true; return 1; }
         if (idx.SchemaVersion != CurrentSchemaVersion) { idx.SchemaVersion = CurrentSchemaVersion; ch = true; }
+        idx.SettingsRevision = FixRev(idx.SettingsRevision);
+        idx.SelectionRevision = FixRev(idx.SelectionRevision);
+        idx.LocalRulesRevision = FixRev(idx.LocalRulesRevision);
         ch |= RepairSettings(idx.Settings ??= new()) | ((idx.Subscriptions ??= []).RemoveAll(static s => s == null) > 0) |
             ((idx.CustomRuleSets ??= []).RemoveAll(static c => c == null) > 0) |
             ((idx.LocalRules ??= []).RemoveAll(static r => r == null) > 0);
+        long maxGen = 0;
         foreach (var s in idx.Subscriptions) {
             s.Id = FixId(s.Id); s.DataFile = FixFile(s.DataFile, "json"); s.RawFile = FixFile(s.RawFile, "raw");
+            s.ObjectGeneration = FixRev(s.ObjectGeneration); s.MetadataRevision = FixRev(s.MetadataRevision);
+            s.SourceRevision = FixRev(s.SourceRevision); s.ContentRevision = FixRev(s.ContentRevision);
+            if (s.ObjectGeneration > maxGen) maxGen = s.ObjectGeneration;
             if (SanitizeFallbackNodes(s.FallbackNodes) is var fb && !FallbackListsEqual(s.FallbackNodes, fb))
                 { s.FallbackNodes = fb; ch = true; }
         }
-        foreach (var c in idx.CustomRuleSets) { c.Id = FixId(c.Id); c.PayloadFile = FixFile(c.PayloadFile, "json"); }
+        foreach (var c in idx.CustomRuleSets) {
+            c.Id = FixId(c.Id); c.PayloadFile = FixFile(c.PayloadFile, "json");
+            c.ObjectGeneration = FixRev(c.ObjectGeneration); c.MetadataRevision = FixRev(c.MetadataRevision);
+            c.SourceRevision = FixRev(c.SourceRevision); c.ContentRevision = FixRev(c.ContentRevision);
+            if (c.ObjectGeneration > maxGen) maxGen = c.ObjectGeneration;
+        }
+        var minNextGen = maxGen + 1;
+        if (idx.NextObjectGeneration < minNextGen) { idx.NextObjectGeneration = minNextGen; ch = true; }
         if ((idx.CustomNodes ??= []).Count > 0) { idx.CustomNodes = SanitizeCustomNodes(idx.CustomNodes, true, out var nc); ch |= nc; }
         if (idx.OwnedSystemProxyRestore is { } r && (r.Enable == null || r.Server == null || r.Override == null))
             { r.Enable ??= new(); r.Server ??= new(); r.Override ??= new(); ch = true; }
@@ -282,7 +345,12 @@ public sealed class AppStore {
         FileUtils.WriteTextAtomic(ConfigPath, json);
         Interlocked.Increment(ref _storeMutationVersion);
         if (preserveRecovery || (File.Exists(RecoveryMarkerPath) && _index.Subscriptions.Count == 0)) return;
-        try { FileUtils.WriteTextAtomic(ConfigBackupPath, json); } catch { } FileUtils.TryDelete(RecoveryMarkerPath);
+        try {
+            FileUtils.WriteTextAtomic(ConfigBackupPath, json);
+            _backupReferencedFiles = CollectReferencedPayloadFiles(_index);
+            IsBackupDegraded = false;
+            FileUtils.TryDelete(RecoveryMarkerPath);
+        } catch { IsBackupDegraded = true; }
     }
 
     private static Dictionary<string, List<string>> SanitizeHosts(Dictionary<string, List<string>>? src) {
@@ -292,11 +360,19 @@ public sealed class AppStore {
                 .Select(static x => x.Trim()).ToList() is { Count: > 0 } c) dst[k.Trim()] = c;
         return dst;
     }
+    private bool IsPayloadProtectedLocked(string? fileName, HashSet<string>? journalProtected = null) {
+        if (string.IsNullOrEmpty(fileName)) return false;
+        if (_backupReferencedFiles.Contains(fileName)) return true;
+        var jp = journalProtected ?? TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
+        return jp.Contains(fileName);
+    }
     private void PruneOrphanPayloadsLocked() {
         if (File.Exists(RecoveryMarkerPath)) return;
-        static void Clean(string dir, IEnumerable<string?> active) {
+        var journalProtected = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
+        void Clean(string dir, IEnumerable<string?> active) {
             if (!Directory.Exists(dir)) return;
-            var keep = active.Where(static f => !string.IsNullOrEmpty(f))
+            var keep = active.Concat(_backupReferencedFiles).Concat(journalProtected)
+                .Where(static f => !string.IsNullOrEmpty(f))
                 .SelectMany(static f => new[] { f!, f + ".bak" }).ToHashSet(SC.OrdinalIgnoreCase);
             foreach (var p in Directory.EnumerateFiles(dir)) if (!keep.Contains(Path.GetFileName(p))) FileUtils.TryDelete(p);
         }
@@ -304,42 +380,49 @@ public sealed class AppStore {
         Clean(RemoteRulesDirectory, _index.CustomRuleSets.Select(static c => c.PayloadFile));
     }
 
-    private static string StagePayloadBytes(string dir, string id, string? cur, byte[] bytes, string ext, bool forceUnique = false) {
-        Directory.CreateDirectory(dir); var digest = FileUtils.Sha256Hex(bytes);
-        if (!forceUnique && IsValidPayloadFileName(cur, ext) && Path.Combine(dir, cur!) is var curPath &&
-            File.Exists(curPath) && EqI(FileUtils.Sha256File(curPath), digest)) return cur!;
-        var name = !forceUnique && string.IsNullOrEmpty(cur) ? $"{SafeId(id)}.{ext}" : $"{SafeId(id)}-{digest[..24]}.{ext}";
-        FileUtils.WriteBytesAtomic(Path.Combine(dir, name), bytes); return name;
+    private static bool FileHasDigest(string path, string digest) {
+        try { return File.Exists(path) && EqI(FileUtils.Sha256File(path), digest); } catch { return false; }
     }
-    private static string StageJson<T>(string dir, string id, string? cur, T val, JsonTypeInfo<T> ti, bool forceUnique = false) =>
-        StagePayloadBytes(dir, id, cur, JsonSerializer.SerializeToUtf8Bytes(val, ti), "json", forceUnique);
+    private string StagePayloadBytesLocked(string dir, string id, string? cur, byte[] bytes, string ext, bool forceUnique = false) {
+        Directory.CreateDirectory(dir); var digest = FileUtils.Sha256Hex(bytes);
+        if (!forceUnique && IsValidPayloadFileName(cur, ext) && FileHasDigest(Path.Combine(dir, cur!), digest)) return cur!;
+        var plain = $"{SafeId(id)}.{ext}";
+        var name = !forceUnique && string.IsNullOrEmpty(cur) && !IsPayloadProtectedLocked(plain)
+            ? plain : $"{SafeId(id)}-{digest[..24]}.{ext}";
+        var target = Path.Combine(dir, name);
+        if (!FileHasDigest(target, digest)) FileUtils.WriteBytesAtomic(target, bytes);
+        return name;
+    }
+    private string StageJsonLocked<T>(string dir, string id, string? cur, T val, JsonTypeInfo<T> ti, bool forceUnique = false) =>
+        StagePayloadBytesLocked(dir, id, cur, JsonSerializer.SerializeToUtf8Bytes(val, ti), "json", forceUnique);
     private (SubscriptionPayload Payload, string DataFile, string? RawFile) StageSubscriptionPayload(
         HydratedSubscription sub, string? oldData, string? oldRaw,
         bool forceUnique = false, HashSet<string>? preserveFiles = null) {
         var payload = sub.ToPayload(sub.ClashDns != null || sub.ClashHosts.Count > 0 || !EqI(sub.Format, "clash"));
         payload.ClashHosts = SanitizeHosts(sub.ClashHosts); payload.ClashDns = sub.ClashDns?.Clone();
-        var dataFile = StageJson(ProfilesDirectory, sub.Id, oldData, payload, J.Compact.SubscriptionPayload, forceUnique);
+        payload.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders);
+        var dataFile = StageJsonLocked(ProfilesDirectory, sub.Id, oldData, payload, J.Compact.SubscriptionPayload, forceUnique);
         try {
             var rawFile = sub.Raw == null ? oldRaw : sub.Raw.Length == 0 ? null
-                : StagePayloadBytes(ProfilesDirectory, sub.Id, oldRaw, Encoding.UTF8.GetBytes(sub.Raw), "raw", forceUnique);
+                : StagePayloadBytesLocked(ProfilesDirectory, sub.Id, oldRaw, Encoding.UTF8.GetBytes(sub.Raw), "raw", forceUnique);
             return (payload, dataFile, rawFile);
         } catch {
             if (!forceUnique || (preserveFiles != null && !preserveFiles.Contains(dataFile)))
-                CleanupStagedFile(ProfilesDirectory, oldData, dataFile);
+                CleanupStagedFileLocked(ProfilesDirectory, oldData, dataFile);
             throw;
         }
     }
-    private static void DeletePayload(string dir, string? fileName) {
-        if (!IsValidPayloadFileName(fileName)) return;
+    private void DeletePayloadLocked(string dir, string? fileName, HashSet<string>? journalProtected = null) {
+        if (!IsValidPayloadFileName(fileName) || IsPayloadProtectedLocked(fileName, journalProtected)) return;
         var p = Path.Combine(dir, fileName!); FileUtils.TryDelete(p); FileUtils.TryDelete(p + ".bak");
     }
-    private static void CleanupStagedFile(string dir, string? oldFile, string? newFile) {
-        if (!string.IsNullOrEmpty(newFile) && !EqI(newFile, oldFile)) DeletePayload(dir, newFile);
+    private void CleanupStagedFileLocked(string dir, string? oldFile, string? newFile, HashSet<string>? journalProtected = null) {
+        if (!string.IsNullOrEmpty(newFile) && !EqI(newFile, oldFile)) DeletePayloadLocked(dir, newFile, journalProtected);
     }
-    private static void RetirePayloadFile(string dir, string? oldFile, string? newFile) {
+    private void RetirePayloadFileLocked(string dir, string? oldFile, string? newFile, HashSet<string>? journalProtected = null) {
         if (!IsValidPayloadFileName(oldFile) || EqI(oldFile, newFile) || Path.Combine(dir, oldFile!) is var op && !File.Exists(op)) return;
         if (IsValidPayloadFileName(newFile)) { try { File.Copy(op, Path.Combine(dir, newFile! + ".bak"), true); } catch { return; } }
-        DeletePayload(dir, oldFile);
+        DeletePayloadLocked(dir, oldFile, journalProtected);
     }
     private static T? ReadWithBackup<T>(string dir, string? fileName, string ext, Func<string, T?> reader) where T : class {
         if (!IsValidPayloadFileName(fileName, ext)) return null;
@@ -358,10 +441,10 @@ public sealed class AppStore {
     public AppSettings GetSettings() => WithLock(static i => i.Settings.Clone());
     public AppSettings UpdateSettings(Action<AppSettings> mutate) => Transact(i => {
         var cand = i.Settings.Clone(); mutate(cand); ValidateSettingsCandidate(cand);
-        i.Settings = cand; CommitIndexLocked(); SyncScalarSettingsLocked(); return i.Settings.Clone();
+        i.Settings = cand; i.SettingsRevision++; CommitIndexLocked(); SyncScalarSettingsLocked(); return i.Settings.Clone();
     });
-    public string? ActiveSubId { get => WithLock(static i => i.ActiveSub); set => Commit(i => i.ActiveSub = value); }
-    public string? SelectedNode { get => WithLock(static i => i.Selected); set => Commit(i => i.Selected = value); }
+    public string? ActiveSubId { get => WithLock(static i => i.ActiveSub); set => Commit(i => { i.ActiveSub = value; i.SelectionRevision++; }); }
+    public string? SelectedNode { get => WithLock(static i => i.Selected); set => Commit(i => { i.Selected = value; i.SelectionRevision++; }); }
     public bool LastRunning { get => WithLock(static i => i.LastRunning); set => Commit(i => i.LastRunning = value); }
     public (string? Server, ProxyRegistrySnapshot? Restore) GetSystemProxyOwnership() =>
         WithLock(static i => (i.OwnedSystemProxyServer, CloneProxySnapshot(i.OwnedSystemProxyRestore)));
@@ -370,7 +453,22 @@ public sealed class AppStore {
     public List<string>? GetPendingUwpSids() => WithLock(static i => i.PendingUwpLoopbackSids?.ToList());
     public void SetPendingUwpSids(List<string>? sids) => Commit(i => i.PendingUwpLoopbackSids = sids?.ToList());
     public ManagedNodeOverride? GetNodeOverride() => WithLock(static i => i.ManagedNodeOverride?.Clone());
-    public void SetNodeOverride(ManagedNodeOverride? value) => Commit(i => i.ManagedNodeOverride = value?.Clone());
+    public void SetNodeOverride(ManagedNodeOverride? value) =>
+        Commit(i => { i.ManagedNodeOverride = value?.Clone(); i.SelectionRevision++; });
+    public void CommitProfileActivation(string? activeSubId, bool clearIncompatibleOverride = true) => Commit(i => {
+        if (activeSubId != null && i.Subscriptions.All(s => s.Id != activeSubId))
+            throw new KeyNotFoundException($"Profile '{activeSubId}' not found.");
+        i.ActiveSub = activeSubId;
+        if (clearIncompatibleOverride && i.ManagedNodeOverride is { } ov &&
+            (string.IsNullOrEmpty(activeSubId) || string.IsNullOrEmpty(ov.ProfileId) || !Eq(ov.ProfileId, activeSubId)))
+            i.ManagedNodeOverride = null;
+        i.SelectionRevision++;
+    });
+    public void CommitRoutingSelection(string? selectedNode, ManagedNodeOverride? nodeOverride, bool updateOverride = false) => Commit(i => {
+        i.Selected = selectedNode;
+        if (updateOverride) i.ManagedNodeOverride = nodeOverride?.Clone();
+        i.SelectionRevision++;
+    });
     public (long UpdatedAt, long AttemptedAt) GetGeoTimestamps() => WithLock(static i => (i.GeoUpdatedAt, i.GeoAttemptedAt));
     public void SetGeoTimestamps(long? updatedAt = null, long? attemptedAt = null) => Commit(i =>
         { if (updatedAt.HasValue) i.GeoUpdatedAt = updatedAt.Value; if (attemptedAt.HasValue) i.GeoAttemptedAt = attemptedAt.Value; });
@@ -410,7 +508,7 @@ public sealed class AppStore {
         : WithLock<List<FallbackNodeEntry>>(i => i.Subscriptions.FirstOrDefault(x => x.Id == id)?.FallbackNodes is { Count: > 0 } fb
             ? [.. fb.Select(static f => f.Clone())] : []);
     public void SetSubscriptionFallbackNodes(string id, IReadOnlyList<FallbackNodeEntry>? entries) => Transact(i => {
-        FindSubOrThrow(i, id).FallbackNodes = SanitizeFallbackNodes(entries);
+        var e = FindSubOrThrow(i, id); e.FallbackNodes = SanitizeFallbackNodes(entries); e.MetadataRevision++;
         CommitIndexLocked(); if (_cachedProfile?.Id == id) _cachedProfile = null;
     });
     public (string Name, string Raw)? GetSubscriptionNameAndRaw(string? id) => string.IsNullOrWhiteSpace(id) ? null
@@ -444,7 +542,7 @@ public sealed class AppStore {
         payload.PolicyGroups = [.. (payload.PolicyGroups ?? []).OfType<PolicyGroup>()];
         payload.ClashRules = [.. (payload.ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r))];
         payload.ClashRuleProviders = ModelCloneHelpers.CloneDict(payload.ClashRuleProviders, static v => v);
-        payload.ClashProxyProviders = ModelCloneHelpers.CloneDict(payload.ClashProxyProviders, static v => v);
+        payload.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(payload.ClashProxyProviders);
         payload.ClashHosts = SanitizeHosts(payload.ClashHosts); return payload;
     }
 
@@ -464,11 +562,16 @@ public sealed class AppStore {
                 if (hosts.Count > 0) payload.ClashHosts = hosts; if (dns != null) payload.ClashDns = dns;
             }
             payload.DnsChecked = true; payload.DnsSchemaVersion = SubscriptionPayload.CurrentDnsSchemaVersion;
-            var oldData = entry.DataFile;
-            var newData = StageJson(ProfilesDirectory, entry.Id, oldData, payload, J.Compact.SubscriptionPayload);
-            try { entry.DataFile = newData; CommitIndexLocked(); }
-            catch { entry.DataFile = oldData; CleanupStagedFile(ProfilesDirectory, oldData, newData); throw; }
-            RetirePayloadFile(ProfilesDirectory, oldData, newData);
+            var oldData = entry.DataFile; string? newData = null; var committed = false;
+            try {
+                newData = StageJsonLocked(ProfilesDirectory, entry.Id, oldData, payload, J.Compact.SubscriptionPayload);
+                entry.DataFile = newData;
+                CommitIndexLocked();
+                committed = true;
+            } catch {
+                if (!committed) { entry.DataFile = oldData; CleanupStagedFileLocked(ProfilesDirectory, oldData, newData); }
+            }
+            if (committed) TryPostCommit(() => RetirePayloadFileLocked(ProfilesDirectory, oldData, newData));
         }
         var hydrated = HydrateEntry(entry, payload, rawText);
         if (!includeRaw) _cachedProfile = (id, hydrated.Clone(false)); return hydrated;
@@ -483,26 +586,60 @@ public sealed class AppStore {
         e.NodeCount = sub.Nodes.Count; e.ProviderCount = sub.ClashProxyProviders.Count;
         e.FallbackNodes = fb; e.DataFile = dataFile; e.RawFile = rawFile; return e;
     }
+    private static void EnforceSubscriptionTotalsLocked(AppStoreIndex idx, string subId, int nodeCount, int providerCount) {
+        long otherNodes = 0, otherProvs = 0;
+        foreach (var s in idx.Subscriptions) { if (Eq(s.Id, subId)) continue; otherNodes += s.NodeCount; otherProvs += s.ProviderCount; }
+        if (otherNodes + nodeCount > MaxTotalSubscriptionNodes)
+            throw new InvalidOperationException($"Total subscription proxy node limit reached ({MaxTotalSubscriptionNodes:N0}).");
+        if (otherProvs + providerCount > MaxTotalProxyProviders)
+            throw new InvalidOperationException($"Total proxy provider limit reached ({MaxTotalProxyProviders:N0}).");
+    }
 
     public HydratedSubscription SaveSubscription(HydratedSubscription sub, bool makeActiveIfNone = true) => Transact(idx => {
-        if (string.IsNullOrWhiteSpace(sub.Id)) sub.Id = Guid.NewGuid().ToString();
+        sub.Id = string.IsNullOrWhiteSpace(sub.Id) ? Guid.NewGuid().ToString() : sub.Id.Trim();
+        Arg(sub.Id.Length > MaxIdLength, $"Subscription ID exceeds maximum length ({MaxIdLength}).");
         sub.AutoUpdateMinutes = Math.Clamp(sub.AutoUpdateMinutes, 0, MaxAutoUpdateMins);
+        sub.Nodes = [.. (sub.Nodes ?? []).OfType<ProxyNode>()];
+        sub.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders);
         sub.ConfigHash = Fingerprints.ConfigFingerprint(sub); if (sub.UpdatedAt <= 0) sub.UpdatedAt = NowMs;
-        var ex = idx.Subscriptions.FirstOrDefault(s => s.Id == sub.Id); var (oldData, oldRaw) = (ex?.DataFile, ex?.RawFile);
+        var ex = idx.Subscriptions.FirstOrDefault(s => s.Id == sub.Id);
+        if (ex == null && idx.Subscriptions.Count >= MaxSubscriptions)
+            throw new InvalidOperationException($"Subscription limit reached ({MaxSubscriptions}).");
+        EnforceSubscriptionTotalsLocked(idx, sub.Id, sub.Nodes.Count, sub.ClashProxyProviders.Count);
+        var (oldData, oldRaw) = (ex?.DataFile, ex?.RawFile);
+        var isNew = ex == null;
+        var (prevGen, prevMetaRev, prevSrcRev, prevContentRev) =
+            ex != null ? (ex.ObjectGeneration, ex.MetadataRevision, ex.SourceRevision, ex.ContentRevision) : (0L, 1L, 1L, 1L);
+        var (prevUrl, prevHash) = ex != null ? ((ex.Url ?? "").Trim(), ex.ConfigHash) : ("", "");
         var (payload, newData, newRaw) = StageSubscriptionPayload(sub, oldData, oldRaw);
         try {
+            var allocatedGen = isNew ? AllocateObjectGeneration(idx) : prevGen;
             if (ex == null) idx.Subscriptions.Add(ex = new() { Id = sub.Id });
             var fb = SanitizeFallbackNodes(sub.FallbackNodes) ?? SanitizeFallbackNodes(ex.FallbackNodes);
             PopulateSubEntry(ex, sub, newData, newRaw, fb, true);
-            if (makeActiveIfNone && string.IsNullOrEmpty(idx.ActiveSub)) idx.ActiveSub = ex.Id;
+            if (isNew) {
+                ex.ObjectGeneration = allocatedGen;
+                ex.MetadataRevision = 1; ex.SourceRevision = 1; ex.ContentRevision = 1;
+            } else {
+                ex.ObjectGeneration = prevGen;
+                ex.MetadataRevision = prevMetaRev + 1;
+                ex.SourceRevision = !Eq(prevUrl, (ex.Url ?? "").Trim()) ? prevSrcRev + 1 : prevSrcRev;
+                var contentChanged = !Eq(prevHash, ex.ConfigHash) || !EqI(oldData, newData) || !EqI(oldRaw, newRaw);
+                ex.ContentRevision = contentChanged ? prevContentRev + 1 : prevContentRev;
+            }
+            if (makeActiveIfNone && string.IsNullOrEmpty(idx.ActiveSub)) { idx.ActiveSub = ex.Id; idx.SelectionRevision++; }
             CommitIndexLocked();
         } catch {
-            CleanupStagedFile(ProfilesDirectory, oldData, newData);
-            CleanupStagedFile(ProfilesDirectory, oldRaw, newRaw);
+            var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
+            CleanupStagedFileLocked(ProfilesDirectory, oldData, newData, jp);
+            CleanupStagedFileLocked(ProfilesDirectory, oldRaw, newRaw, jp);
             throw;
         }
-        RetirePayloadFile(ProfilesDirectory, oldData, newData);
-        if (sub.Raw != null) RetirePayloadFile(ProfilesDirectory, oldRaw, newRaw);
+        TryPostCommit(() => {
+            var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
+            RetirePayloadFileLocked(ProfilesDirectory, oldData, newData, jp);
+            if (sub.Raw != null) RetirePayloadFileLocked(ProfilesDirectory, oldRaw, newRaw, jp);
+        });
         var saved = HydrateEntry(ex, payload, sub.Raw);
         _cachedProfile = (ex.Id, saved.Clone(false)); return saved.Clone(sub.Raw != null);
     });
@@ -511,41 +648,99 @@ public sealed class AppStore {
     }
     public bool TryUpdateSubscriptionMetadata(string id, Action<SubscriptionIndexEntry> mutate) => Transact(idx => {
         if (idx.Subscriptions.FirstOrDefault(s => s.Id == id) is not { } e) return false;
-        mutate(e); e.AutoUpdateMinutes = Math.Clamp(e.AutoUpdateMinutes, 0, MaxAutoUpdateMins);
+        var (prevUrl, prevGen, prevMetaRev, prevSrcRev, prevContentRev) =
+            ((e.Url ?? "").Trim(), e.ObjectGeneration, e.MetadataRevision, e.SourceRevision, e.ContentRevision);
+        mutate(e);
+        e.Url = (e.Url ?? "").Trim();
+        e.AutoUpdateMinutes = Math.Clamp(e.AutoUpdateMinutes, 0, MaxAutoUpdateMins);
+        e.FallbackNodes = SanitizeFallbackNodes(e.FallbackNodes);
+        e.ObjectGeneration = prevGen; e.ContentRevision = prevContentRev;
+        e.MetadataRevision = prevMetaRev + 1;
+        e.SourceRevision = !Eq(prevUrl, e.Url) ? prevSrcRev + 1 : prevSrcRev;
         CommitIndexLocked(); if (_cachedProfile?.Id == id) _cachedProfile = null; return true;
     });
-    private bool TryCommitSubscriptionContent(
-        string id, Func<SubscriptionIndexEntry, HydratedSubscription> buildNext,
-        out HydratedSubscription? previous, out HydratedSubscription? saved) {
+    public bool TryBeginSubscriptionRefresh(string id, long attemptedAt, out SubscriptionRefreshTicket ticket) {
+        SubscriptionRefreshTicket tk = default;
+        var ok = !string.IsNullOrWhiteSpace(id) && Transact(idx => {
+            if (idx.Subscriptions.FirstOrDefault(s => s.Id == id) is not { } ex) return false;
+            if (attemptedAt > 0 && ex.AutoUpdateLastAttemptAt != attemptedAt) {
+                ex.AutoUpdateLastAttemptAt = attemptedAt; CommitIndexLocked();
+                if (_cachedProfile?.Id == id) _cachedProfile = null;
+            }
+            tk = new(ex.Id, (ex.Url ?? "").Trim(), ex.UpdateViaProxy, StoreEpoch,
+                ex.ObjectGeneration, ex.SourceRevision, ex.ContentRevision);
+            return true;
+        });
+        ticket = tk; return ok;
+    }
+    private bool TryCommitSubscriptionContentCore(
+        string id, long? expectedStoreEpoch, Func<SubscriptionIndexEntry, RefreshCommitStatus>? validate,
+        Func<SubscriptionIndexEntry, HydratedSubscription> buildNext,
+        out RefreshCommitStatus status, out HydratedSubscription? previous, out HydratedSubscription? saved) {
+        var st = RefreshCommitStatus.Deleted;
         HydratedSubscription? prevOut = null, savedOut = null;
         var ok = Transact(idx => {
-            if (idx.Subscriptions.FirstOrDefault(s => s.Id == id) is not { } ex) return false;
+            if (expectedStoreEpoch.HasValue && Volatile.Read(ref _storeEpoch) != expectedStoreEpoch.Value)
+                { st = RefreshCommitStatus.Replaced; return false; }
+            if (idx.Subscriptions.FirstOrDefault(s => s.Id == id) is not { } ex) { st = RefreshCommitStatus.Deleted; return false; }
+            if (validate != null && validate(ex) is var check && check != RefreshCommitStatus.Committed) { st = check; return false; }
             var prevRaw = ReadRawPayload(ProfilesDirectory, ex.RawFile) ?? "";
             var prevHydrated = HydrateEntry(ex, ReadNormalizedPayload(ex, prevRaw), prevRaw).Clone(true);
+            var (prevGen, prevMetaRev, prevSrcRev, prevContentRev) =
+                (ex.ObjectGeneration, ex.MetadataRevision, ex.SourceRevision, ex.ContentRevision);
             var next = buildNext(ex);
+            next.Nodes = [.. (next.Nodes ?? []).OfType<ProxyNode>()];
+            next.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(next.ClashProxyProviders);
+            EnforceSubscriptionTotalsLocked(idx, ex.Id, next.Nodes.Count, next.ClashProxyProviders.Count);
             next.ConfigHash = Fingerprints.ConfigFingerprint(next);
             var (oldData, oldRaw) = (ex.DataFile, ex.RawFile);
             var (payload, newData, newRaw) = StageSubscriptionPayload(next, oldData, oldRaw);
             try {
                 PopulateSubEntry(ex, next, newData, newRaw, next.FallbackNodes, true);
+                ex.ObjectGeneration = prevGen; ex.MetadataRevision = prevMetaRev;
+                ex.SourceRevision = prevSrcRev; ex.ContentRevision = prevContentRev + 1;
                 CommitIndexLocked();
             } catch {
-                CleanupStagedFile(ProfilesDirectory, oldData, newData);
-                CleanupStagedFile(ProfilesDirectory, oldRaw, newRaw);
+                var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
+                CleanupStagedFileLocked(ProfilesDirectory, oldData, newData, jp);
+                CleanupStagedFileLocked(ProfilesDirectory, oldRaw, newRaw, jp);
                 throw;
             }
-            RetirePayloadFile(ProfilesDirectory, oldData, newData);
-            RetirePayloadFile(ProfilesDirectory, oldRaw, newRaw);
+            TryPostCommit(() => {
+                var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
+                RetirePayloadFileLocked(ProfilesDirectory, oldData, newData, jp);
+                RetirePayloadFileLocked(ProfilesDirectory, oldRaw, newRaw, jp);
+            });
             var hydrated = HydrateEntry(ex, payload, next.Raw ?? "");
             _cachedProfile = (ex.Id, hydrated.Clone(false));
-            prevOut = prevHydrated; savedOut = hydrated.Clone(true); return true;
+            prevOut = prevHydrated; savedOut = hydrated.Clone(true); st = RefreshCommitStatus.Committed; return true;
         });
-        previous = prevOut; saved = savedOut; return ok;
+        status = st; previous = prevOut; saved = savedOut; return ok;
+    }
+    public bool TryCommitSubscriptionRefresh(
+        in SubscriptionRefreshTicket ticket, ParsedSubscriptionResult parsed, string raw, SubscriptionUserInfo? fetchedUserInfo,
+        long updatedAt, out RefreshCommitStatus status, out HydratedSubscription? previous, out HydratedSubscription? saved) {
+        var tk = ticket;
+        return TryCommitSubscriptionContentCore(tk.Id, tk.StoreEpoch, ex =>
+            ex.ObjectGeneration != tk.ObjectGeneration ? RefreshCommitStatus.Replaced
+            : ex.SourceRevision != tk.SourceRevision || !Eq((ex.Url ?? "").Trim(), (tk.Url ?? "").Trim()) ? RefreshCommitStatus.SourceChanged
+            : ex.ContentRevision != tk.ContentRevision ? RefreshCommitStatus.ContentSuperseded : RefreshCommitStatus.Committed,
+            ex => new() {
+                Id = ex.Id, Name = ex.Name, Url = ex.Url,
+                AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
+                UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
+                AutoUpdateLastAttemptAt = ex.AutoUpdateLastAttemptAt > 0 ? ex.AutoUpdateLastAttemptAt : (updatedAt > 0 ? updatedAt : NowMs),
+                UserInfo = fetchedUserInfo?.Clone() ?? ex.UserInfo?.Clone(),
+                Format = parsed.Format, Nodes = parsed.Nodes, PolicyGroups = parsed.PolicyGroups,
+                ClashRules = parsed.ClashRules, ClashRuleProviders = parsed.ClashRuleProviders,
+                ClashProxyProviders = parsed.ClashProxyProviders, ClashHosts = parsed.ClashHosts,
+                ClashDns = parsed.ClashDns, Raw = raw ?? "", UpdatedAt = updatedAt > 0 ? updatedAt : NowMs
+            }, out status, out previous, out saved);
     }
     public bool TryCommitSubscriptionRefresh(
         string id, ParsedSubscriptionResult parsed, string raw, SubscriptionUserInfo? fetchedUserInfo,
         long attemptedAt, long updatedAt, out HydratedSubscription? previous, out HydratedSubscription? saved) =>
-        TryCommitSubscriptionContent(id, ex => new() {
+        TryCommitSubscriptionContentCore(id, null, null, ex => new() {
             Id = ex.Id, Name = ex.Name, Url = ex.Url,
             AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
             UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
@@ -554,11 +749,11 @@ public sealed class AppStore {
             ClashRules = parsed.ClashRules, ClashRuleProviders = parsed.ClashRuleProviders,
             ClashProxyProviders = parsed.ClashProxyProviders, ClashHosts = parsed.ClashHosts,
             ClashDns = parsed.ClashDns, Raw = raw ?? "", UpdatedAt = updatedAt > 0 ? updatedAt : NowMs
-        }, out previous, out saved);
+        }, out _, out previous, out saved);
     public bool TryRestoreSubscriptionContent(
         string id, HydratedSubscription content, out HydratedSubscription? previous,
         out HydratedSubscription? saved, bool replaceUserInfo = true) =>
-        TryCommitSubscriptionContent(id, ex => new() {
+        TryCommitSubscriptionContentCore(id, null, null, ex => new() {
             Id = ex.Id, Name = ex.Name, Url = ex.Url,
             AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
             UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
@@ -570,13 +765,42 @@ public sealed class AppStore {
             ClashHosts = content.ClashHosts ?? new(SC.Ordinal), ClashDns = content.ClashDns?.Clone(),
             Raw = content.Raw ?? "",
             UpdatedAt = content.UpdatedAt > 0 ? content.UpdatedAt : (ex.UpdatedAt > 0 ? ex.UpdatedAt : NowMs)
-        }, out previous, out saved);
+        }, out _, out previous, out saved);
+    public bool TryRollbackSubscriptionContent(
+        string id, long expectedObjectGeneration, long expectedContentRevision,
+        HydratedSubscription rollbackContent, out HydratedSubscription? restored) {
+        ArgumentNullException.ThrowIfNull(rollbackContent);
+        return TryCommitSubscriptionContentCore(id, null, ex =>
+            ex.ObjectGeneration != expectedObjectGeneration ? RefreshCommitStatus.Replaced
+            : ex.ContentRevision != expectedContentRevision ? RefreshCommitStatus.ContentSuperseded : RefreshCommitStatus.Committed,
+            ex => new() {
+                Id = ex.Id, Name = ex.Name, Url = ex.Url,
+                AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
+                UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
+                AutoUpdateLastAttemptAt = ex.AutoUpdateLastAttemptAt,
+                UserInfo = rollbackContent.UserInfo?.Clone(),
+                Format = rollbackContent.Format, Nodes = rollbackContent.Nodes ?? [], PolicyGroups = rollbackContent.PolicyGroups ?? [],
+                ClashRules = rollbackContent.ClashRules ?? [], ClashRuleProviders = rollbackContent.ClashRuleProviders ?? new(SC.Ordinal),
+                ClashProxyProviders = rollbackContent.ClashProxyProviders ?? new(SC.Ordinal),
+                ClashHosts = rollbackContent.ClashHosts ?? new(SC.Ordinal), ClashDns = rollbackContent.ClashDns?.Clone(),
+                Raw = rollbackContent.Raw ?? "",
+                UpdatedAt = rollbackContent.UpdatedAt > 0 ? rollbackContent.UpdatedAt : (ex.UpdatedAt > 0 ? ex.UpdatedAt : NowMs)
+            }, out _, out _, out restored);
+    }
     public bool RemoveSubscription(string id) => Transact(idx => {
         if (idx.Subscriptions.FirstOrDefault(s => s.Id == id) is not { } e) return false;
-        idx.Subscriptions.Remove(e); if (idx.ActiveSub == id) idx.ActiveSub = idx.Subscriptions.FirstOrDefault()?.Id;
-        if (idx.ManagedNodeOverride?.ProfileId == id) idx.ManagedNodeOverride = null;
+        idx.Subscriptions.Remove(e);
+        var selChanged = false;
+        if (idx.ActiveSub == id) { idx.ActiveSub = idx.Subscriptions.FirstOrDefault()?.Id; selChanged = true; }
+        if (idx.ManagedNodeOverride?.ProfileId == id) { idx.ManagedNodeOverride = null; selChanged = true; }
+        if (selChanged) idx.SelectionRevision++;
         CommitIndexLocked(); if (_cachedProfile?.Id == id) _cachedProfile = null;
-        DeletePayload(ProfilesDirectory, e.DataFile); DeletePayload(ProfilesDirectory, e.RawFile); return true;
+        TryPostCommit(() => {
+            var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
+            DeletePayloadLocked(ProfilesDirectory, e.DataFile, jp);
+            DeletePayloadLocked(ProfilesDirectory, e.RawFile, jp);
+        });
+        return true;
     });
 
     // --- Custom Rule Sets & Local Rules ---
@@ -599,18 +823,105 @@ public sealed class AppStore {
         e.UpdatedAt = crs.UpdatedAt > 0 ? crs.UpdatedAt : NowMs; e.PayloadFile = payloadFile; return e;
     }
     private string StageCrs(HydratedCustomRuleSet c, string? old, bool uniq = false) =>
-        StageJson(RemoteRulesDirectory, c.Id, old, new CustomRuleSetPayload { Rules = c.Rules }, J.Compact.CustomRuleSetPayload, uniq);
+        StageJsonLocked(RemoteRulesDirectory, c.Id, old, new CustomRuleSetPayload { Rules = c.Rules }, J.Compact.CustomRuleSetPayload, uniq);
     public HydratedCustomRuleSet SaveCustomRuleSet(HydratedCustomRuleSet crs) => Transact(idx => {
-        if (string.IsNullOrWhiteSpace(crs.Id)) crs.Id = Guid.NewGuid().ToString(); crs.Rules ??= [];
-        var ex = idx.CustomRuleSets.FirstOrDefault(c => c.Id == crs.Id); var oldFile = ex?.PayloadFile;
+        crs.Id = string.IsNullOrWhiteSpace(crs.Id) ? Guid.NewGuid().ToString() : crs.Id.Trim();
+        Arg(crs.Id.Length > MaxIdLength, $"Custom rule-set ID exceeds maximum length ({MaxIdLength}).");
+        crs.Rules ??= [];
+        var ex = idx.CustomRuleSets.FirstOrDefault(c => c.Id == crs.Id);
+        if (ex == null && idx.CustomRuleSets.Count >= MaxCustomRuleSets)
+            throw new InvalidOperationException($"Custom rule-set limit reached ({MaxCustomRuleSets}).");
+        var isNew = ex == null; var oldFile = ex?.PayloadFile;
+        var (prevGen, prevMetaRev, prevSrcRev, prevContentRev) =
+            ex != null ? (ex.ObjectGeneration, ex.MetadataRevision, ex.SourceRevision, ex.ContentRevision) : (0L, 1L, 1L, 1L);
+        var (prevUrl, prevTarget) = ex != null ? ((ex.Url ?? "").Trim(), LocalRulesEngine.NormalizeTarget(ex.Target)) : ("", "");
         var newFile = StageCrs(crs, oldFile);
         try {
+            var allocatedGen = isNew ? AllocateObjectGeneration(idx) : prevGen;
             if (ex == null) idx.CustomRuleSets.Add(ex = new() { Id = crs.Id });
-            PopulateCrsEntry(ex, crs, newFile, true); CommitIndexLocked();
-        } catch { CleanupStagedFile(RemoteRulesDirectory, oldFile, newFile); throw; }
-        RetirePayloadFile(RemoteRulesDirectory, oldFile, newFile);
+            PopulateCrsEntry(ex, crs, newFile, true);
+            if (isNew) {
+                ex.ObjectGeneration = allocatedGen;
+                ex.MetadataRevision = 1; ex.SourceRevision = 1; ex.ContentRevision = 1;
+            } else {
+                ex.ObjectGeneration = prevGen;
+                ex.MetadataRevision = prevMetaRev + 1;
+                var srcChanged = !Eq(prevUrl, (ex.Url ?? "").Trim()) || !Eq(prevTarget, ex.Target);
+                ex.SourceRevision = srcChanged ? prevSrcRev + 1 : prevSrcRev;
+                ex.ContentRevision = !EqI(oldFile, newFile) ? prevContentRev + 1 : prevContentRev;
+            }
+            CommitIndexLocked();
+        } catch { CleanupStagedFileLocked(RemoteRulesDirectory, oldFile, newFile); throw; }
+        TryPostCommit(() => RetirePayloadFileLocked(RemoteRulesDirectory, oldFile, newFile));
         HydratedCustomRuleSet res = new() { Rules = [.. crs.Rules] }; ex.CopyMetadataTo(res); res.Count = crs.Rules.Count; return res;
     });
+    public bool TryUpdateCustomRuleSetMetadata(string id, Action<CustomRuleSetIndexEntry> mutate) => Transact(idx => {
+        if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } e) return false;
+        var (prevUrl, prevTarget) = ((e.Url ?? "").Trim(), LocalRulesEngine.NormalizeTarget(e.Target));
+        var (prevGen, prevMetaRev, prevSrcRev, prevContentRev) =
+            (e.ObjectGeneration, e.MetadataRevision, e.SourceRevision, e.ContentRevision);
+        mutate(e);
+        e.Name = string.IsNullOrWhiteSpace(e.Name) ? "Rule Set" : e.Name.Trim();
+        e.Url = (e.Url ?? "").Trim();
+        e.Target = LocalRulesEngine.NormalizeTarget(e.Target);
+        e.AutoUpdateMinutes = Math.Clamp(e.AutoUpdateMinutes, 0, MaxAutoUpdateMins);
+        e.ObjectGeneration = prevGen; e.ContentRevision = prevContentRev;
+        e.MetadataRevision = prevMetaRev + 1;
+        e.SourceRevision = !Eq(prevUrl, e.Url) || !Eq(prevTarget, e.Target) ? prevSrcRev + 1 : prevSrcRev;
+        CommitIndexLocked(); return true;
+    });
+    public bool TryBeginCustomRuleSetRefresh(string id, long attemptedAt, out CustomRuleSetRefreshTicket ticket) {
+        CustomRuleSetRefreshTicket tk = default;
+        var ok = !string.IsNullOrWhiteSpace(id) && Transact(idx => {
+            if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } ex) return false;
+            if (attemptedAt > 0 && ex.AutoUpdateLastAttemptAt != attemptedAt) {
+                ex.AutoUpdateLastAttemptAt = attemptedAt; CommitIndexLocked();
+            }
+            tk = new(ex.Id, (ex.Url ?? "").Trim(), LocalRulesEngine.NormalizeTarget(ex.Target), StoreEpoch,
+                ex.ObjectGeneration, ex.SourceRevision, ex.ContentRevision);
+            return true;
+        });
+        ticket = tk; return ok;
+    }
+    public bool TryCommitCustomRuleSetRefresh(
+        in CustomRuleSetRefreshTicket ticket, List<string>? rules, string? error, long updatedAt,
+        out RefreshCommitStatus status, out HydratedCustomRuleSet? previous, out HydratedCustomRuleSet? saved) {
+        var tk = ticket;
+        var st = RefreshCommitStatus.Deleted;
+        HydratedCustomRuleSet? prevOut = null, savedOut = null;
+        var ok = Transact(idx => {
+            if (Volatile.Read(ref _storeEpoch) != tk.StoreEpoch) { st = RefreshCommitStatus.Replaced; return false; }
+            if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == tk.Id) is not { } ex) { st = RefreshCommitStatus.Deleted; return false; }
+            if (ex.ObjectGeneration != tk.ObjectGeneration) { st = RefreshCommitStatus.Replaced; return false; }
+            if (ex.SourceRevision != tk.SourceRevision || !Eq((ex.Url ?? "").Trim(), (tk.Url ?? "").Trim()) ||
+                !Eq(LocalRulesEngine.NormalizeTarget(ex.Target), LocalRulesEngine.NormalizeTarget(tk.Target)))
+                { st = RefreshCommitStatus.SourceChanged; return false; }
+            if (ex.ContentRevision != tk.ContentRevision) { st = RefreshCommitStatus.ContentSuperseded; return false; }
+            var prevRules = ReadJsonPayload(RemoteRulesDirectory, ex.PayloadFile, J.Default.CustomRuleSetPayload)?.Rules ?? [];
+            HydratedCustomRuleSet prevHydrated = new() { Rules = [.. prevRules] };
+            ex.CopyMetadataTo(prevHydrated); prevHydrated.Count = prevRules.Count;
+            if (error == null && rules != null) {
+                var oldFile = ex.PayloadFile;
+                var newFile = StageJsonLocked(RemoteRulesDirectory, ex.Id, oldFile,
+                    new CustomRuleSetPayload { Rules = rules }, J.Compact.CustomRuleSetPayload);
+                try {
+                    ex.Error = null; ex.PayloadFile = newFile; ex.Count = rules.Count;
+                    ex.UpdatedAt = updatedAt > 0 ? updatedAt : NowMs; ex.ContentRevision++;
+                    CommitIndexLocked();
+                } catch { CleanupStagedFileLocked(RemoteRulesDirectory, oldFile, newFile); throw; }
+                TryPostCommit(() => RetirePayloadFileLocked(RemoteRulesDirectory, oldFile, newFile));
+                HydratedCustomRuleSet savedHydrated = new() { Rules = [.. rules] };
+                ex.CopyMetadataTo(savedHydrated); savedHydrated.Count = rules.Count;
+                prevOut = prevHydrated; savedOut = savedHydrated; st = RefreshCommitStatus.Committed; return true;
+            }
+            ex.Error = error; ex.MetadataRevision++;
+            CommitIndexLocked();
+            HydratedCustomRuleSet errHydrated = new() { Rules = [.. prevRules] };
+            ex.CopyMetadataTo(errHydrated); errHydrated.Count = prevRules.Count;
+            prevOut = prevHydrated; savedOut = errHydrated; st = RefreshCommitStatus.Committed; return true;
+        });
+        status = st; previous = prevOut; saved = savedOut; return ok;
+    }
     public bool TryCommitCustomRuleSetRefresh(
         string id, List<string>? rules, string? error, long attemptedAt, long updatedAt, out bool enabled) {
         var en = false;
@@ -619,32 +930,65 @@ public sealed class AppStore {
             ex.AutoUpdateLastAttemptAt = attemptedAt; ex.Error = error;
             if (error == null && rules != null) {
                 var oldFile = ex.PayloadFile;
-                var newFile = StageJson(RemoteRulesDirectory, ex.Id, oldFile,
+                var newFile = StageJsonLocked(RemoteRulesDirectory, ex.Id, oldFile,
                     new CustomRuleSetPayload { Rules = rules }, J.Compact.CustomRuleSetPayload);
                 try {
                     ex.PayloadFile = newFile; ex.Count = rules.Count; ex.UpdatedAt = updatedAt > 0 ? updatedAt : NowMs;
+                    ex.ContentRevision++;
                     CommitIndexLocked();
-                } catch { CleanupStagedFile(RemoteRulesDirectory, oldFile, newFile); throw; }
-                RetirePayloadFile(RemoteRulesDirectory, oldFile, newFile);
-            } else CommitIndexLocked();
+                } catch { CleanupStagedFileLocked(RemoteRulesDirectory, oldFile, newFile); throw; }
+                TryPostCommit(() => RetirePayloadFileLocked(RemoteRulesDirectory, oldFile, newFile));
+            } else { ex.MetadataRevision++; CommitIndexLocked(); }
             en = ex.Enabled; return true;
         });
         enabled = en; return ok;
     }
+    public bool TryRollbackCustomRuleSetContent(
+        string id, long expectedObjectGeneration, long expectedContentRevision,
+        HydratedCustomRuleSet rollbackContent, out HydratedCustomRuleSet? restored) {
+        ArgumentNullException.ThrowIfNull(rollbackContent);
+        HydratedCustomRuleSet? resOut = null;
+        var ok = Transact(idx => {
+            if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } ex) return false;
+            if (ex.ObjectGeneration != expectedObjectGeneration || ex.ContentRevision != expectedContentRevision) return false;
+            var rules = rollbackContent.Rules ?? [];
+            var oldFile = ex.PayloadFile;
+            var newFile = StageJsonLocked(RemoteRulesDirectory, ex.Id, oldFile,
+                new CustomRuleSetPayload { Rules = rules }, J.Compact.CustomRuleSetPayload);
+            try {
+                ex.PayloadFile = newFile; ex.Count = rules.Count; ex.Error = rollbackContent.Error;
+                ex.UpdatedAt = rollbackContent.UpdatedAt > 0 ? rollbackContent.UpdatedAt : (ex.UpdatedAt > 0 ? ex.UpdatedAt : NowMs);
+                ex.ContentRevision++;
+                CommitIndexLocked();
+            } catch { CleanupStagedFileLocked(RemoteRulesDirectory, oldFile, newFile); throw; }
+            TryPostCommit(() => RetirePayloadFileLocked(RemoteRulesDirectory, oldFile, newFile));
+            HydratedCustomRuleSet h = new() { Rules = [.. rules] }; ex.CopyMetadataTo(h); h.Count = rules.Count;
+            resOut = h; return true;
+        });
+        restored = resOut; return ok;
+    }
     public bool RemoveCustomRuleSet(string id) => Transact(idx => {
         if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } e) return false;
-        idx.CustomRuleSets.Remove(e); CommitIndexLocked(); DeletePayload(RemoteRulesDirectory, e.PayloadFile); return true;
+        idx.CustomRuleSets.Remove(e); CommitIndexLocked();
+        TryPostCommit(() => DeletePayloadLocked(RemoteRulesDirectory, e.PayloadFile)); return true;
     });
 
     public List<LocalRuleRecord> ListLocalRules() => WithLock(static i => i.LocalRules.Select(static r => r.Clone()).ToList());
-    public LocalRuleRecord SaveLocalRule(LocalRuleRecord input) => LocalRulesEngine.ValidateAndNormalize(input) is var norm
-        ? Transact(idx => {
+    public LocalRuleRecord SaveLocalRule(LocalRuleRecord input) {
+        var norm = LocalRulesEngine.ValidateAndNormalize(input);
+        Arg(norm.Id.Length > MaxIdLength, $"Local rule ID exceeds maximum length ({MaxIdLength}).");
+        return Transact(idx => {
             var i = idx.LocalRules.FindIndex(r => r.Id == norm.Id);
+            if (i < 0 && idx.LocalRules.Count >= MaxLocalRules)
+                throw new InvalidOperationException($"Local rule limit reached ({MaxLocalRules}).");
             if (i >= 0) idx.LocalRules[i] = norm; else idx.LocalRules.Add(norm);
-            CommitIndexLocked(); return norm.Clone();
-        }) : norm;
+            idx.LocalRulesRevision++; CommitIndexLocked(); return norm.Clone();
+        });
+    }
     public bool RemoveLocalRule(string id) => Transact(idx => {
-        var ok = idx.LocalRules.RemoveAll(r => r.Id == id) > 0; if (ok) CommitIndexLocked(); return ok;
+        var ok = idx.LocalRules.RemoveAll(r => r.Id == id) > 0;
+        if (ok) { idx.LocalRulesRevision++; CommitIndexLocked(); }
+        return ok;
     });
 
     // --- Standalone Custom Nodes ---
@@ -667,7 +1011,7 @@ public sealed class AppStore {
         if (dialer.Length == 0 || string.Equals(dialer, "DIRECT", StringComparison.OrdinalIgnoreCase)) dialer = "";
         Arg(dialer.Length > 0 && Eq(dialer, rawName), "Node cannot use itself as transit proxy.");
         var id = string.IsNullOrWhiteSpace(input.Id) ? Guid.NewGuid().ToString() : input.Id.Trim();
-        Arg(id.Length > 256, "Custom node ID is invalid.");
+        Arg(id.Length > MaxIdLength, "Custom node ID is invalid.");
         node.Type = normType; node.Name = rawName; node.CustomNodeId = id; node.DialerProxy = dialer.Length > 0 ? dialer : null;
         return new() { Id = id, Enabled = input.Enabled, Node = node, UpdatedAt = input.UpdatedAt > 0 ? input.UpdatedAt : NowMs };
     }
@@ -685,7 +1029,8 @@ public sealed class AppStore {
         var norm = ValidateAndNormalizeCustomNode(input); norm.UpdatedAt = NowMs;
         return Transact(idx => {
             var i = idx.CustomNodes.FindIndex(c => Eq(c.Id, norm.Id));
-            if (i < 0 && idx.CustomNodes.Count >= 2000) throw new InvalidOperationException("Custom node limit reached (2,000).");
+            if (i < 0 && idx.CustomNodes.Count >= MaxCustomNodes)
+                throw new InvalidOperationException($"Custom node limit reached ({MaxCustomNodes:N0}).");
             var (used, next) = BeginCustomNodeNamesLocked(norm.Id);
             if (used.Contains(norm.Node.Name)) norm.Node.Name = CB.AllocateUniqueNodeName(norm.Node.Name, used, next);
             Arg(norm.Node.DialerProxy != null && Eq(norm.Node.DialerProxy, norm.Node.Name),
@@ -698,8 +1043,8 @@ public sealed class AppStore {
         List<CustomNodeRecord> validated = [.. nodes.OfType<ProxyNode>().Select(n => ValidateAndNormalizeCustomNode(
             new() { Id = Guid.NewGuid().ToString(), Enabled = true, UpdatedAt = now, Node = n }))];
         return validated.Count == 0 ? [] : Transact<List<CustomNodeRecord>>(idx => {
-            if (idx.CustomNodes.Count + validated.Count > 2000)
-                throw new InvalidOperationException("Custom node limit reached (2,000).");
+            if (idx.CustomNodes.Count + validated.Count > MaxCustomNodes)
+                throw new InvalidOperationException($"Custom node limit reached ({MaxCustomNodes:N0}).");
             var (used, next) = BeginCustomNodeNamesLocked(extra: validated.Count);
             foreach (var r in validated) r.Node.Name = CB.AllocateUniqueNodeName(r.Node.Name, used, next);
             idx.CustomNodes.AddRange(validated); CommitCustomNodesLocked(); return [.. validated.Select(static r => r.Clone())];
@@ -715,41 +1060,75 @@ public sealed class AppStore {
         CustomRuleSets = [.. idx.CustomRuleSets.Select(c => GetCustomRuleSet(c.Id)).OfType<HydratedCustomRuleSet>()],
         LocalRules = ListLocalRules(), CustomNodes = ListCustomNodes() });
     public void ReplaceSnapshot(BackupData snapshot) => Transact(idx => {
+        Arg(snapshot == null, "Backup snapshot is missing.");
+        var subs = snapshot!.Subscriptions ?? []; var ruleSets = snapshot.CustomRuleSets ?? [];
+        var localRules = snapshot.LocalRules ?? []; var customNodes = snapshot.CustomNodes ?? [];
+        Arg(subs.Count > MaxSubscriptions, $"Subscription limit reached ({MaxSubscriptions}).");
+        Arg(ruleSets.Count > MaxCustomRuleSets, $"Custom rule-set limit reached ({MaxCustomRuleSets}).");
+        Arg(localRules.Count > MaxLocalRules, $"Local rule limit reached ({MaxLocalRules}).");
+        Arg(customNodes.Count > MaxCustomNodes, $"Custom node limit reached ({MaxCustomNodes}).");
         var prevProf = idx.Subscriptions.SelectMany(static s => new[] { s.DataFile, s.RawFile })
             .OfType<string>().Where(static f => f.Length > 0).ToHashSet(SC.OrdinalIgnoreCase);
         var prevRules = idx.CustomRuleSets.Select(static c => c.PayloadFile)
             .OfType<string>().Where(static f => f.Length > 0).ToHashSet(SC.OrdinalIgnoreCase);
         List<string> stagedProf = [], stagedRules = [];
         try {
-            var nextSettings = snapshot.Settings.Clone(); RepairSettings(nextSettings);
-            var nextLocal = snapshot.LocalRules.Select(LocalRulesEngine.ValidateAndNormalize).ToList();
-            var nextCustom = SanitizeCustomNodes(snapshot.CustomNodes);
-            List<SubscriptionIndexEntry> nextSubs = new(snapshot.Subscriptions.Count);
-            foreach (var sub in snapshot.Subscriptions) {
+            var nextSettings = (snapshot.Settings ?? new()).Clone(); RepairSettings(nextSettings);
+            var nextLocal = localRules.Select(LocalRulesEngine.ValidateAndNormalize).ToList();
+            foreach (var lr in nextLocal) Arg(lr.Id.Length > MaxIdLength, $"Local rule ID exceeds maximum length ({MaxIdLength}).");
+            var nextCustom = SanitizeCustomNodes(customNodes);
+            long totalNodes = 0, totalProvs = 0;
+            HashSet<string> seenSubIds = new(SC.Ordinal), seenCrsIds = new(SC.Ordinal);
+            List<SubscriptionIndexEntry> nextSubs = new(subs.Count);
+            foreach (var sub in subs) {
+                Arg(sub == null || string.IsNullOrWhiteSpace(sub.Id) || sub.Id.Length > MaxIdLength || !seenSubIds.Add(sub.Id),
+                    "Snapshot contains missing, oversized, or duplicate subscription ID.");
+                sub!.Nodes = [.. (sub.Nodes ?? []).OfType<ProxyNode>()];
+                sub.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders);
+                Arg((totalNodes += sub.Nodes.Count) > MaxTotalSubscriptionNodes,
+                    $"Total subscription proxy node limit reached ({MaxTotalSubscriptionNodes:N0}).");
+                Arg((totalProvs += sub.ClashProxyProviders.Count) > MaxTotalProxyProviders,
+                    $"Total proxy provider limit reached ({MaxTotalProxyProviders:N0}).");
                 var (_, dataFile, rawFile) = StageSubscriptionPayload(sub, null, null, true, prevProf);
                 if (!prevProf.Contains(dataFile)) stagedProf.Add(dataFile);
                 if (rawFile is { Length: > 0 } rf && !prevProf.Contains(rf)) stagedProf.Add(rf);
                 sub.ConfigHash = Fingerprints.ConfigFingerprint(sub);
-                nextSubs.Add(PopulateSubEntry(new(), sub, dataFile, rawFile, SanitizeFallbackNodes(sub.FallbackNodes), false));
+                var entry = PopulateSubEntry(new(), sub, dataFile, rawFile, SanitizeFallbackNodes(sub.FallbackNodes), false);
+                entry.ObjectGeneration = AllocateObjectGeneration(idx);
+                entry.MetadataRevision = Math.Max(1L, entry.MetadataRevision);
+                entry.SourceRevision = Math.Max(1L, entry.SourceRevision);
+                entry.ContentRevision = Math.Max(1L, entry.ContentRevision);
+                nextSubs.Add(entry);
             }
-            List<CustomRuleSetIndexEntry> nextCrs = new(snapshot.CustomRuleSets.Count);
-            foreach (var crs in snapshot.CustomRuleSets) {
+            List<CustomRuleSetIndexEntry> nextCrs = new(ruleSets.Count);
+            foreach (var crs in ruleSets) {
+                Arg(crs == null || string.IsNullOrWhiteSpace(crs.Id) || crs.Id.Length > MaxIdLength || !seenCrsIds.Add(crs.Id),
+                    "Snapshot contains missing, oversized, or duplicate custom rule-set ID.");
+                crs!.Rules ??= [];
                 var pf = StageCrs(crs, null, true);
                 if (!prevRules.Contains(pf)) stagedRules.Add(pf);
-                nextCrs.Add(PopulateCrsEntry(new(), crs, pf, false));
+                var entry = PopulateCrsEntry(new(), crs, pf, false);
+                entry.ObjectGeneration = AllocateObjectGeneration(idx);
+                entry.MetadataRevision = Math.Max(1L, entry.MetadataRevision);
+                entry.SourceRevision = Math.Max(1L, entry.SourceRevision);
+                entry.ContentRevision = Math.Max(1L, entry.ContentRevision);
+                nextCrs.Add(entry);
             }
             idx.Settings = nextSettings; idx.Subscriptions = nextSubs;
             idx.ActiveSub = snapshot.ActiveSub != null && nextSubs.Any(s => s.Id == snapshot.ActiveSub)
                 ? snapshot.ActiveSub : nextSubs.FirstOrDefault()?.Id;
             idx.Selected = snapshot.Selected; idx.CustomRuleSets = nextCrs; idx.CustomNodes = nextCustom;
             idx.LocalRules = nextLocal; idx.ManagedNodeOverride = null;
+            idx.SettingsRevision++; idx.SelectionRevision++; idx.LocalRulesRevision++;
             CommitIndexLocked();
-            SyncScalarSettingsLocked(); Interlocked.Increment(ref _customNodesVersion); _cachedProfile = null;
-            PruneOrphanPayloadsLocked();
         } catch {
-            foreach (var f in stagedProf) DeletePayload(ProfilesDirectory, f);
-            foreach (var f in stagedRules) DeletePayload(RemoteRulesDirectory, f);
+            var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
+            foreach (var f in stagedProf) DeletePayloadLocked(ProfilesDirectory, f, jp);
+            foreach (var f in stagedRules) DeletePayloadLocked(RemoteRulesDirectory, f, jp);
             throw;
         }
+        SyncScalarSettingsLocked(); Interlocked.Increment(ref _customNodesVersion);
+        Interlocked.Increment(ref _storeEpoch); _cachedProfile = null;
+        TryPostCommit(PruneOrphanPayloadsLocked);
     });
 }

@@ -18,6 +18,7 @@ namespace Dart.Core.Serialization;
 [JsonSerializable(typeof(AppStoreIndex)), JsonSerializable(typeof(SubscriptionPayload)), JsonSerializable(typeof(string))]
 [JsonSerializable(typeof(CustomRuleSetPayload)), JsonSerializable(typeof(ProfileHistoryEnvelope))]
 [JsonSerializable(typeof(BackupDocument)), JsonSerializable(typeof(ActiveSessionInfo)), JsonSerializable(typeof(ClashProxyState))]
+[JsonSerializable(typeof(PendingTransactionJournal))]
 [JsonSerializable(typeof(ConnectionsResponse)), JsonSerializable(typeof(ClashProxiesResponse))]
 [JsonSerializable(typeof(ClashDelayResponse)), JsonSerializable(typeof(ClashConfigsResponse))]
 [JsonSerializable(typeof(ClashRulesResponse)), JsonSerializable(typeof(ClashVersionResponse))]

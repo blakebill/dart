@@ -126,6 +126,13 @@ public static class FileUtils {
     }
 }
 
+public sealed class PreparedBackupRestore {
+    internal PreparedBackupRestore(string token, string filePath, string digest, BackupDocument document) =>
+        (Token, FilePath, Digest, Document) = (token, filePath, digest, document);
+    public string Token { get; } public string FilePath { get; } public string Digest { get; }
+    public BackupDocument Document { get; } internal bool Committed;
+}
+
 public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
     public const long MaxBackupBytes = 64L * 1024 * 1024;
     private sealed record StagedSelection(string Token, string FilePath, string Digest, DateTimeOffset ExpiresAt);
@@ -152,28 +159,52 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
             Providers = doc.Data.Subscriptions.Sum(static s => s.ClashProxyProviders.Count),
             RemoteRules = doc.Data.CustomRuleSets.Count, LocalRules = doc.Data.LocalRules.Count };
     }
-    public void RestoreSelectedBackup(string token) {
+    public PreparedBackupRestore PrepareRestore(string token) {
         StagedSelection sel;
         lock (_gate) {
             if (_selection == null || !string.Equals(_selection.Token, token, StringComparison.Ordinal))
                 throw new InvalidOperationException("Backup selection token is invalid.");
             if (DateTimeOffset.UtcNow > _selection.ExpiresAt)
                 { _selection = null; throw new InvalidOperationException("Backup selection expired. Please select the backup file again."); }
-            (sel, _selection) = (_selection, null);
+            sel = _selection;
         }
         var (doc, digest) = LoadAndValidateBackup(sel.FilePath);
-        if (!string.Equals(digest, sel.Digest, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(digest, sel.Digest, StringComparison.OrdinalIgnoreCase)) {
+            lock (_gate) if (_selection == sel) _selection = null;
             throw new InvalidOperationException("Backup file changed on disk after selection. Aborting restore.");
-        var before = store.ExportSnapshot(); var nextIds = doc.Data.Subscriptions.Select(static s => s.Id).ToHashSet(SC.Ordinal);
-        foreach (var ex in before.Subscriptions) if (nextIds.Contains(ex.Id)) history.Save(ex);
-        try { store.ReplaceSnapshot(doc.Data); } catch { store.ReplaceSnapshot(before); throw; }
+        }
+        return new(sel.Token, sel.FilePath, digest, doc);
     }
+    public void CommitPreparedRestore(PreparedBackupRestore prepared) {
+        ArgumentNullException.ThrowIfNull(prepared);
+        lock (_gate) {
+            if (prepared.Committed)
+                throw new InvalidOperationException("Prepared backup restore has already been committed.");
+            if (_selection == null || !string.Equals(_selection.Token, prepared.Token, StringComparison.Ordinal)
+                || !string.Equals(_selection.Digest, prepared.Digest, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Backup selection token is invalid.");
+            if (DateTimeOffset.UtcNow > _selection.ExpiresAt)
+                { _selection = null; throw new InvalidOperationException("Backup selection expired. Please select the backup file again."); }
+            _selection = null; prepared.Committed = true;
+        }
+        var before = store.ExportSnapshot();
+        var nextIds = prepared.Document.Data.Subscriptions.Select(static s => s.Id).ToHashSet(SC.Ordinal);
+        foreach (var ex in before.Subscriptions) if (nextIds.Contains(ex.Id)) history.Save(ex);
+        var mutVerBefore = store.StoreMutationVersion;
+        try { store.ReplaceSnapshot(prepared.Document.Data); }
+        catch {
+            if (store.StoreMutationVersion != mutVerBefore) { try { store.ReplaceSnapshot(before); } catch { } }
+            throw;
+        }
+    }
+    public void RestoreSelectedBackup(string token) => CommitPreparedRestore(PrepareRestore(token));
 
     public static (BackupDocument Document, string Digest) LoadAndValidateBackup(string filePath) {
         var info = new FileInfo(filePath);
         if (!info.Exists) throw new FileNotFoundException("Backup file does not exist.", filePath);
         Require(info.Length <= MaxBackupBytes, "Backup file exceeds maximum 64 MB size.");
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
+        Require(fs.Length <= MaxBackupBytes, "Backup file exceeds maximum 64 MB size.");
         var digest = Convert.ToHexStringLower(SHA256.HashData(fs)); fs.Position = 0;
         var doc = ValidateBackupDocument(JsonSerializer.Deserialize(fs, J.Default.BackupDocument));
         return (doc, digest);
@@ -184,10 +215,10 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
         Require(string.Equals(doc.Kind, "dart-network-control-backup", StringComparison.Ordinal) && doc.SchemaVersion == 1,
             "Unsupported backup document kind or schemaVersion.");
         var data = doc.Data ?? throw new InvalidDataException("Backup document is missing data section.");
-        ValidateList(data.Subscriptions, "subscription", 500, static s => s.Id);
-        ValidateList(data.CustomRuleSets, "custom rule-set", 2000, static c => c.Id);
-        ValidateList(data.LocalRules, "local rule", 10000, static r => r.Id);
-        data.CustomNodes = ValidateList(data.CustomNodes, "custom node", 2000, static c => c.Id, false);
+        ValidateList(data.Subscriptions, "subscription", AppStore.MaxSubscriptions, static s => s.Id);
+        ValidateList(data.CustomRuleSets, "custom rule-set", AppStore.MaxCustomRuleSets, static c => c.Id);
+        ValidateList(data.LocalRules, "local rule", AppStore.MaxLocalRules, static r => r.Id);
+        data.CustomNodes = ValidateList(data.CustomNodes, "custom node", AppStore.MaxCustomNodes, static c => c.Id, false);
         int totalNodes = 0, totalProvs = 0;
         foreach (var sub in data.Subscriptions) {
             (sub.Nodes, sub.PolicyGroups, sub.ClashRules) = (sub.Nodes ?? [], sub.PolicyGroups ?? [], sub.ClashRules ?? []);
@@ -195,13 +226,17 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
                 (sub.ClashRuleProviders ?? new(SC.Ordinal), sub.ClashProxyProviders ?? new(SC.Ordinal), sub.ClashHosts ?? new(SC.Ordinal));
             sub.FallbackNodes = AppStore.SanitizeFallbackNodes(sub.FallbackNodes);
             Require(!sub.Nodes.Any(static n => n == null), $"Backup subscription '{sub.Name}' contains null proxy nodes.");
-            Require((totalNodes += sub.Nodes.Count) <= 100_000, "Backup exceeds maximum total proxy nodes (100,000).");
-            Require((totalProvs += sub.ClashProxyProviders.Count) <= 10_000, "Backup exceeds maximum total proxy providers (10,000).");
-            Require(ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders).Count == sub.ClashProxyProviders.Count,
+            Require((totalNodes += sub.Nodes.Count) <= AppStore.MaxTotalSubscriptionNodes,
+                $"Backup exceeds maximum total proxy nodes ({AppStore.MaxTotalSubscriptionNodes:N0}).");
+            Require((totalProvs += sub.ClashProxyProviders.Count) <= AppStore.MaxTotalProxyProviders,
+                $"Backup exceeds maximum total proxy providers ({AppStore.MaxTotalProxyProviders:N0}).");
+            var normProvs = ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders);
+            Require(normProvs.Count == sub.ClashProxyProviders.Count,
                 $"Backup subscription '{sub.Name}' contains malformed proxy providers.");
+            sub.ClashProxyProviders = normProvs;
         }
         foreach (var crs in data.CustomRuleSets) crs.Rules ??= [];
-        foreach (var lr in data.LocalRules) LocalRulesEngine.ValidateAndNormalize(lr);
+        for (var i = 0; i < data.LocalRules.Count; i++) data.LocalRules[i] = LocalRulesEngine.ValidateAndNormalize(data.LocalRules[i]);
         data.CustomNodes = AppStore.SanitizeCustomNodes(data.CustomNodes);
         AppStore.ValidateSettingsCandidate(data.Settings ??= new());
         return doc;
@@ -237,8 +272,141 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
         Require(list.Count <= max, $"Backup exceeds maximum {label} count ({max}).");
         var seen = new HashSet<string>(SC.Ordinal);
         foreach (var item in list)
-            Require(idSel(item) is var id && !string.IsNullOrWhiteSpace(id) && id.Length <= 256 && seen.Add(id),
+            Require(idSel(item) is var id && !string.IsNullOrWhiteSpace(id) && id.Length <= AppStore.MaxIdLength && seen.Add(id),
                 $"Backup contains missing, oversized, or duplicate {label} ID.");
+        return list;
+    }
+}
+
+public sealed class TransactionJournal(string rootDirectory) {
+    public const int CurrentVersion = 1;
+    public const string JournalFileName = "pending-transactions.json";
+    private readonly Lock _gate = new();
+    public string RootDirectory { get; } = Path.GetFullPath(rootDirectory);
+    public string JournalPath => Path.Combine(RootDirectory, JournalFileName);
+
+    public PendingTransactionRecord Begin(
+        string operationType, string? resourceId = null, string? previousValue = null,
+        string? targetValue = null, string phase = "started",
+        IEnumerable<string>? protectedFiles = null, string? transactionId = null) {
+        var op = SanitizeToken(operationType, "");
+        if (op.Length == 0) throw new ArgumentException("Transaction operationType is required.", nameof(operationType));
+        var txId = SanitizeToken(transactionId, Guid.NewGuid().ToString("N"));
+        PendingTransactionRecord rec = new() {
+            TransactionId = txId, OperationType = op, ResourceId = SanitizeValue(resourceId),
+            PreviousValue = SanitizeValue(previousValue), TargetValue = SanitizeValue(targetValue),
+            Phase = SanitizeToken(phase, "started"), ProtectedFiles = SanitizeFiles(protectedFiles),
+            CreatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), RetryCount = 0
+        };
+        lock (_gate) {
+            var doc = ReadDocLocked();
+            doc.Records.RemoveAll(r => string.Equals(r.TransactionId, txId, StringComparison.Ordinal));
+            doc.Records.Add(rec);
+            WriteDocLocked(doc);
+        }
+        return rec.Clone();
+    }
+
+    public bool UpdatePhase(
+        string transactionId, string phase, IEnumerable<string>? protectedFiles = null, string? targetValue = null) {
+        if (string.IsNullOrWhiteSpace(transactionId)) return false;
+        lock (_gate) {
+            var doc = ReadDocLocked();
+            if (doc.Records.FirstOrDefault(r => string.Equals(r.TransactionId, transactionId, StringComparison.Ordinal)) is not { } rec)
+                return false;
+            rec.Phase = SanitizeToken(phase, rec.Phase);
+            if (protectedFiles != null) rec.ProtectedFiles = SanitizeFiles(protectedFiles);
+            if (targetValue != null) rec.TargetValue = SanitizeValue(targetValue);
+            WriteDocLocked(doc);
+            return true;
+        }
+    }
+
+    public bool Complete(string transactionId) {
+        if (string.IsNullOrWhiteSpace(transactionId)) return false;
+        lock (_gate) {
+            var doc = ReadDocLocked();
+            if (doc.Records.RemoveAll(r => string.Equals(r.TransactionId, transactionId, StringComparison.Ordinal)) == 0) return false;
+            WriteDocLocked(doc);
+            return true;
+        }
+    }
+
+    public List<PendingTransactionRecord> ListPending() {
+        lock (_gate) return [.. ReadDocLocked().Records.Select(static r => r.Clone())];
+    }
+
+    public bool TryIncrementRetry(string transactionId, int maxRetries = 2) {
+        if (string.IsNullOrWhiteSpace(transactionId) || maxRetries <= 0) return false;
+        lock (_gate) {
+            var doc = ReadDocLocked();
+            if (doc.Records.FirstOrDefault(r => string.Equals(r.TransactionId, transactionId, StringComparison.Ordinal)) is not { } rec)
+                return false;
+            if (rec.RetryCount >= maxRetries) return false;
+            rec.RetryCount++;
+            WriteDocLocked(doc);
+            return true;
+        }
+    }
+
+    public static HashSet<string> GetProtectedPayloadFiles(string rootDirectory) {
+        HashSet<string> files = new(SC.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(rootDirectory)) return files;
+        var path = Path.Combine(rootDirectory, JournalFileName);
+        if (!File.Exists(path)) return files;
+        try {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var doc = JsonSerializer.Deserialize(fs, J.Default.PendingTransactionJournal);
+            if (doc?.Records == null) return files;
+            foreach (var rec in doc.Records) {
+                if (rec?.ProtectedFiles == null) continue;
+                foreach (var f in rec.ProtectedFiles) if (SanitizeFileName(f) is { Length: > 0 } safe) files.Add(safe);
+            }
+        } catch { }
+        return files;
+    }
+
+    private PendingTransactionJournal ReadDocLocked() {
+        if (!File.Exists(JournalPath)) return new() { Version = CurrentVersion };
+        try {
+            using var fs = new FileStream(JournalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var doc = JsonSerializer.Deserialize(fs, J.Default.PendingTransactionJournal) ?? new();
+            doc.Version = CurrentVersion;
+            doc.Records = [.. (doc.Records ?? []).Where(static r => r != null && !string.IsNullOrWhiteSpace(r.TransactionId))];
+            foreach (var r in doc.Records) r.ProtectedFiles ??= [];
+            return doc;
+        } catch { return new() { Version = CurrentVersion }; }
+    }
+    private void WriteDocLocked(PendingTransactionJournal doc) {
+        doc.Version = CurrentVersion;
+        FileUtils.WriteTextAtomic(JournalPath, JsonSerializer.Serialize(doc, J.Default.PendingTransactionJournal));
+    }
+    private static bool ContainsSensitiveOrMultiline(string s) =>
+        s.IndexOfAny(['\r', '\n', '\0']) >= 0 || s.Contains("://", StringComparison.Ordinal) ||
+        s.Contains("password=", StringComparison.OrdinalIgnoreCase) || s.Contains("passwd=", StringComparison.OrdinalIgnoreCase) ||
+        s.Contains("secret=", StringComparison.OrdinalIgnoreCase) || s.Contains("token=", StringComparison.OrdinalIgnoreCase) ||
+        s.Contains("apikey=", StringComparison.OrdinalIgnoreCase) || s.Contains("api_key=", StringComparison.OrdinalIgnoreCase) ||
+        s.Contains("authorization", StringComparison.OrdinalIgnoreCase) || s.Contains("bearer ", StringComparison.OrdinalIgnoreCase);
+    private static string? SanitizeValue(string? raw) {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var t = raw.Trim();
+        return ContainsSensitiveOrMultiline(t) ? null : t.Length <= 256 ? t : t[..256];
+    }
+    private static string SanitizeToken(string? raw, string fallback) => SanitizeValue(raw) is { Length: > 0 } s ? s : fallback;
+    private static string? SanitizeFileName(string? raw) {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var t = raw.Trim();
+        if (ContainsSensitiveOrMultiline(t)) return null;
+        var leaf = Path.GetFileName(t);
+        return !string.IsNullOrWhiteSpace(leaf) && leaf is not ("." or "..") && leaf.Length <= 256 ? leaf : null;
+    }
+    private static List<string> SanitizeFiles(IEnumerable<string>? files) {
+        if (files == null) return [];
+        List<string> list = []; HashSet<string> seen = new(SC.OrdinalIgnoreCase);
+        foreach (var f in files) {
+            if (list.Count >= 512) break;
+            if (SanitizeFileName(f) is { Length: > 0 } safe && seen.Add(safe)) list.Add(safe);
+        }
         return list;
     }
 }

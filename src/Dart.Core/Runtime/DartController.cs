@@ -19,53 +19,50 @@ using static Dart.Core.Runtime.Rt;
 namespace Dart.Core.Runtime;
 
 public sealed class DartController : IDisposable {
-    public const string CoreLifecycleLane = "core-lifecycle", RoutingSelectionLane = "routing-selection";
-    public const string ProbeAndTestLane = "probe-and-test", CustomOnlyProfileId = "__custom__";
+    public const string CoreLifecycleLane = RuntimeService.CoreLifecycleLane;
+    public const string RoutingSelectionLane = RuntimeService.RoutingSelectionLane;
+    public const string ProbeAndTestLane = RuntimeService.ProbeAndTestLane, CustomOnlyProfileId = "__custom__";
     private const string GProxy = ProxyGroup, GAuto = AutoGroup, GSmart = SmartGroup, GFallback = FallbackGroup, GGlobal = GlobalGroup;
 
     private sealed record ActiveSweepNodesSnapshot(string ProfileId, List<ProxyNode> RoutableNodes, bool HasProxyProviders);
-    private sealed record RunningCoreTopology(int Mixed, int Api, bool Tun, string Stack, bool Strict, int Mtu, bool Ipv6,
-        bool AutoRoute, bool AutoDetect, bool DnsHijack, string TunDns, string BypassCidrsKey);
     private sealed class CallbackProgress<T>(Action<T> onReport) : IProgress<T> { public void Report(T v) => onReport(v); }
-    private sealed class RuntimeApplyUnknownException(string message, Exception? inner = null)
-        : InvalidOperationException(message, inner);
-
-    private sealed class ApplyAttemptRef { public long TargetCoreGen; }
 
     private readonly SemaphoreSlim _sweepLock = new(1, 1), _recoveryLock = new(1, 1);
-    private readonly Lock _crashLock = new(), _smartLock = new(), _wakeGate = new(), _liveGroupsGate = new();
+    private readonly Lock _crashLock = new(), _smartLock = new(), _wakeGate = new();
     private readonly Lock _subRefreshGate = new(), _crsRefreshGate = new();
     private readonly Dictionary<string, List<CancellationTokenSource>> _subRefreshTokens = new(ScOrd);
     private readonly Dictionary<string, List<CancellationTokenSource>> _crsRefreshTokens = new(ScOrd);
     private readonly Queue<long> _crashTimestamps = new(); private readonly AutoNodeSelector _autoSelector = new();
     private readonly RecoveryCoordinator _recovery;
     private readonly ConfigApplyTracker _applyTracker;
-    private readonly string? _customDataDir; private SmartSelectionEngine? _smart; private RunningCoreTopology? _runningTopology;
+    private readonly RuntimeService _runtime;
+    private readonly string? _customDataDir; private SmartSelectionEngine? _smart;
     private CancellationTokenSource? _runtimeLoopsCts, _bgTimersCts, _activeTrafficCts;
     private volatile ActiveSweepNodesSnapshot? _activeSweepNodes;
-    private volatile bool _isDeepSleep, _isDisplayOff, _isLowPower, _systemProxyOn, _intendedSysProxy, _coreIntended;
-    private volatile bool _shuttingDown, _netAddrSub, _fallbackDirty, _initReachDone, _lastHotReloadOutcomeUnknown;
-    private long _transientTrafficUntil, _lastSmartSweepTick, _coreGen, _coreStartedMs, _recoverySeq, _lastRecoveryMs;
+    private volatile bool _isDeepSleep, _isDisplayOff, _isLowPower, _netAddrSub, _initReachDone;
+    private long _transientTrafficUntil, _lastSmartSweepTick, _coreStartedMs, _recoverySeq, _lastRecoveryMs;
     private long _dialSeq, _lastCoreCheckTick = -1;
     private TaskCompletionSource _trafficWake = WakeTcs(), _sweepWake = WakeTcs();
     private string _lastPhysNetKey = "", _cachedBaseNodesKey = "", _cachedNodesKey = "";
-    private HashSet<string> _liveRoutedSelectGroups = new(ScOrd);
     private int _smartCursor, _overrideFailStreak, _coreCheckInFlight, _prewarmInFlight, _pendingPowerResume;
-    private int _runtimeState = (int)CoreRuntimeState.Stopped;
     private int _consistencyState = (int)RuntimeConsistencyState.Synced, _mirroredConsistencyState = (int)RuntimeConsistencyState.Synced;
     private volatile string? _lastConsistencyMessage, _mirroredConsistencyMessage;
-    private bool _dialSupported = true, _lastCoreCheckProxy, _lastCoreCheckOk, _coreCheckDelayed, _forceCoreRunningForTest;
+    private bool _dialSupported = true, _lastCoreCheckProxy, _lastCoreCheckOk, _coreCheckDelayed;
     private volatile string? _detectedCoreUpdate; private List<ProxyNode>? _cachedBaseNodes, _cachedNodes;
     private volatile IReadOnlyDictionary<string, ClashProxyState>? _lastProxyStates;
 
-    internal Func<HydratedSubscription, AppSettings, BuiltCoreConfig, CancellationToken, Task<bool>>? HotReloadTestHook { get; set; }
+    internal Func<HydratedSubscription, AppSettings, BuiltCoreConfig, CancellationToken, Task<bool>>? HotReloadTestHook {
+        get => _runtime.HotReloadTestHook; set => _runtime.HotReloadTestHook = value;
+    }
     internal Func<ConfigApplyTicket, CancellationToken, Task>? BeforeConfirmAppliedHookForTest { get; set; }
-    internal int VerifyReloadTimeoutMsForTest { get; set; } = 2500;
+    internal int VerifyReloadTimeoutMsForTest {
+        get => _runtime.VerifyReloadTimeoutMsForTest; set => _runtime.VerifyReloadTimeoutMsForTest = value;
+    }
     public CoreRuntimeStatus? LastRuntimeStatus { get; private set; }
     public DnsRecordsSnapshot? LastDnsSnapshot { get; set; }
     public CoreRuntimeState RuntimeState {
-        get => (CoreRuntimeState)Volatile.Read(ref _runtimeState);
-        private set => Volatile.Write(ref _runtimeState, (int)value);
+        get => _runtime.RuntimeState;
+        private set => _runtime.RuntimeState = value;
     }
     public RuntimeConsistencyState ConfigApplyState { get { PullReflectedTrackerState(); return _applyTracker.State; } }
     public string? LastConfigApplyMessage { get { PullReflectedTrackerState(); return _applyTracker.Message; } }
@@ -97,14 +94,14 @@ public sealed class DartController : IDisposable {
             return _applyTracker.CaptureSnapshot(CaptureCurrentDesiredSnapshot(), IsCoreRunning).HasUnappliedChanges;
         }
     }
-    public long CurrentCoreGeneration => Volatile.Read(ref _coreGen);
+    public long CurrentCoreGeneration => _runtime.CurrentCoreGeneration;
     public bool IsCustomDataDirectory => HasText(_customDataDir); public OperationCoordinator Operations { get; } = new();
     public AppStore Store { get; } public ProfileHistoryStore History { get; } public BackupService Backups { get; }
     public TransactionJournal Transactions { get; }
     public CoreManager Core { get; } public ClashApiClient Api { get; } = new(); public ConnectionSnapshotService Connections { get; }
     public SystemProxyService SystemProxy { get; } public UwpLoopbackService Uwp { get; } = new();
     public ProcessDiscoveryService Processes { get; } = new(); public UpdateService Updates { get; }
-    public ToolboxService Toolbox { get; }
+    public ToolboxService Toolbox { get; } public RuntimeService Runtime => _runtime;
     public bool IsBackgroundDeepSleep => _isDeepSleep; public bool IsDisplayOff => _isDisplayOff;
     public bool IsLowPowerState => _isLowPower; public SmartSelectionEngine Smart => Volatile.Read(ref _smart) ?? InitSmartEngine();
     public event Action? StateChanged; public event Action<TrafficSample>? TrafficUpdated;
@@ -120,29 +117,48 @@ public sealed class DartController : IDisposable {
         Transactions = new(Store.RootDirectory); _recovery = new(Transactions);
         Core = new(Store, bundledBinDirectory); Connections = new(Api); SystemProxy = new(Store, proxyBackend);
         Updates = new(Store, Core); Toolbox = new(Store, Core, Api, BuildCurrentConfigInternalAsync);
-        Core.LogAdded += entry => LogAdded?.Invoke(entry); Core.UnexpectedExit += OnCoreUnexpectedExit;
         _applyTracker = new(CaptureCurrentDesiredSnapshot(), MirrorTrackerState);
+        _runtime = new(Core, Api, SystemProxy, Connections, Operations, _applyTracker, new() {
+            GetCurrentMixedPort = () => Store.CurrentMixedPort,
+            SetLastRunning = v => { if (Store.LastRunning != v) Store.LastRunning = v; },
+            PullReflectedTrackerState = PullReflectedTrackerState,
+            CaptureCurrentDesiredSnapshot = CaptureCurrentDesiredSnapshot,
+            IsEnglish = () => IsEn,
+            ClearLastProxyStates = () => _lastProxyStates = null,
+            ResetLiveCaches = ResetLiveCaches,
+            StartRuntimeLoops = StartRuntimeLoops,
+            StopRuntimeLoops = StopRuntimeLoops,
+            ClearActiveSweepNodes = () => _activeSweepNodes = null,
+            FlushSmartEngine = () => Try(() => Volatile.Read(ref _smart)?.Flush()),
+            MarkSavedPendingStartIfStopped = MarkSavedPendingStartIfStopped,
+            TrimIfDeepSleep = () => TrimIfDeepSleep(false),
+            AfterHotReloadApplied = () => {
+                TrimIfDeepSleep(false);
+                if (!_isDeepSleep) {
+                    var lct = LoopCt; using (ExecutionContext.SuppressFlow()) _ = Task.Run(() => RunAutoSweepAsync(true, lct), lct);
+                }
+            },
+            RaiseStateChanged = RaiseStateChanged,
+            ApplyProfileContextAsync = ApplyRunningProfileContextAsync,
+            ConfirmAppliedTicketAsync = ConfirmAppliedTicketAsync,
+            RedactMessage = Toolbox.RedactForExport
+        });
+        Core.LogAdded += entry => LogAdded?.Invoke(entry); Core.UnexpectedExit += OnCoreUnexpectedExit;
     }
 
     private bool IsEn => Store.CurrentLanguage.Equals("en", IC); private string Msg(string en, string zh) => IsEn ? en : zh;
     private AppSettings Cfg => Store.GetSettings(); private AppSettings SetCfg(Action<AppSettings> fn) => Store.UpdateSettings(fn);
     private void Log(string msg) => Core.AppendGuiLog(msg);
     private int RunningProxyPort => Core.IsRunning ? Store.CurrentMixedPort : 0;
-    private bool IsCoreRunning => Core.IsRunning || _forceCoreRunningForTest;
-    private bool ActiveOrIntended => IsCoreRunning || _coreIntended; private bool HasSysProxy => _systemProxyOn || _intendedSysProxy;
+    private bool IsCoreRunning => _runtime.IsCoreRunning;
+    private bool ActiveOrIntended => _runtime.ActiveOrIntended; private bool HasSysProxy => _runtime.HasSystemProxy;
     private CancellationToken LoopCt => _runtimeLoopsCts?.Token ?? default;
     private string BaseNodesKey => $"{Store.ActiveSubId}|{Store.StoreMutationVersion}|{Store.CustomNodesVersion}";
     private string SessionPath => Path.Combine(Store.RootDirectory, "active-session.json");
     private string WhatsNewPath => Path.Combine(Store.RootDirectory, ReleaseNotesCatalog.PendingUpdateMarkerFileName);
     private static TaskCompletionSource WakeTcs() => new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private static string MapOut(string tok) => tok switch { "direct" => "DIRECT", "reject" => "REJECT", _ => tok };
-    private static string? ResolveOvOut(string mode, string? def) =>
-        (mode switch { "direct" => "DIRECT", "reject" => "REJECT", "proxy" => GProxy, _ => def }) is { } r ? MapOut(r) : null;
-    private static RunningCoreTopology CaptureTopo(AppSettings s) => new(s.MixedPort, s.ClashApiPort, s.EnableTun,
-        NormalizeTunStack(s.TunStack), s.TunStrictRoute, NormalizeTunMtu(s.TunMtu),
-        s.EnableIpv6 && !s.DnsStrategy.Equals("ipv4_only", IC), s.TunAutoRoute, s.TunAutoDetectInterface, s.TunDnsHijack,
-        NormalizeTunDnsMode(s.TunDnsMode), s.EnableTun && s.TunAutoRoute && s.TunBypassCidrs.Count > 0
-            ? string.Join(';', s.TunBypassCidrs) : "");
+    private static string MapOut(string tok) => RuntimeService.MapOutbound(tok);
+    private static string? ResolveOvOut(string mode, string? def) => RuntimeService.ResolveOverrideOutbound(mode, def);
     private static string? NewerTag(string? l, string? c) =>
         HasText(l) && HasText(c) && UpdateService.CompareVersionTags(l, c) > 0 ? l.Trim().TrimStart('v', 'V') : null;
     private static bool IsCompat(ProxyNode n) => Ccb.IsNodeSupported(n, out _);
@@ -151,14 +167,10 @@ public sealed class DartController : IDisposable {
     private void CancelTrafficStream() { if (Volatile.Read(ref _activeTrafficCts) is { } c) Try(c.Cancel); }
     private void ResetLiveCaches() { _initReachDone = false; Api.ClearDelayCaches(); _autoSelector.Reset(); Connections.Invalidate(); }
     private void WakeAll() { SignalWake(ref _trafficWake); SignalWake(ref _sweepWake); }
-    private Task RunLifecycleAsync(Func<CancellationToken, Task> fn, CancellationToken ct) =>
-        Operations.RunLatestAsync(CoreLifecycleLane, fn, ct);
-    private Task<T> RunLifecycleAsync<T>(Func<CancellationToken, Task<T>> fn, CancellationToken ct) =>
-        Operations.RunLatestAsync(CoreLifecycleLane, fn, ct);
-    private Task RunRoutingAsync(Func<CancellationToken, Task> fn, CancellationToken ct) =>
-        Operations.RunLatestAsync(RoutingSelectionLane, fn, ct);
-    private Task CancelAuxLanesAsync() =>
-        Task.WhenAll(Operations.CancelLaneAsync(ProbeAndTestLane), Operations.CancelLaneAsync(RoutingSelectionLane));
+    private Task RunLifecycleAsync(Func<CancellationToken, Task> fn, CancellationToken ct) => _runtime.RunLifecycleAsync(fn, ct);
+    private Task<T> RunLifecycleAsync<T>(Func<CancellationToken, Task<T>> fn, CancellationToken ct) => _runtime.RunLifecycleAsync(fn, ct);
+    private Task RunRoutingAsync(Func<CancellationToken, Task> fn, CancellationToken ct) => _runtime.RunRoutingAsync(fn, ct);
+    private Task CancelAuxLanesAsync() => _runtime.CancelAuxLanesAsync();
     private Task GetWakeTask(ref TaskCompletionSource w) { lock (_wakeGate) return w.Task.IsCompleted ? (w = WakeTcs()).Task : w.Task; }
     private void SignalWake(ref TaskCompletionSource w) {
         TaskCompletionSource prev; lock (_wakeGate) { prev = w; if (prev.Task.IsCompleted) w = WakeTcs(); } prev.TrySetResult();
@@ -212,8 +224,7 @@ public sealed class DartController : IDisposable {
         RecoveryHealthState.RecoveryRequired => "recovery-required",
         RecoveryHealthState.Unknown => "unknown", _ => "healthy"
     };
-    private bool IsSameRunningGeneration(long expectedGen) =>
-        !_shuttingDown && IsCoreRunning && Volatile.Read(ref _coreGen) == expectedGen;
+    private bool IsSameRunningGeneration(long expectedGen) => _runtime.IsSameRunningGeneration(expectedGen);
     private void MirrorTrackerState(RuntimeConsistencyState state, string? message) {
         Volatile.Write(ref _consistencyState, (int)state);
         Volatile.Write(ref _mirroredConsistencyState, (int)state);
@@ -264,11 +275,8 @@ public sealed class DartController : IDisposable {
             ReconcilePendingRecoveryOnApplySuccess();
         return confirmed;
     }
-    private bool ConfirmLivePatch(long expectedCoreGen, Func<ConfigInputSnapshot, ConfigInputSnapshot> mutateSingleField) {
-        PullReflectedTrackerState();
-        return _applyTracker.TryConfirmLivePatch(
-            expectedCoreGen, CurrentCoreGeneration, mutateSingleField, CaptureCurrentDesiredSnapshot(), IsEn, out _);
-    }
+    private bool ConfirmLivePatch(long expectedCoreGen, Func<ConfigInputSnapshot, ConfigInputSnapshot> mutateSingleField) =>
+        _runtime.ConfirmLivePatch(expectedCoreGen, mutateSingleField);
     internal bool TryRecordAppliedState(
         HydratedSubscription? prof, AppSettings s, string? selected, long reqSeq, string snapStamp, long snapVer,
         bool completePendingRecovery = true, long? targetCoreGen = null) {
@@ -381,13 +389,9 @@ public sealed class DartController : IDisposable {
             }
         } finally { Volatile.Write(ref _prewarmInFlight, 0); }
     }
-    private static async Task<TOut[]> RunBoundedAsync<TIn, TOut>(
-        IEnumerable<TIn> items, int max, CancellationToken ct, Func<TIn, Task<TOut>> fn) {
-        using var sem = new SemaphoreSlim(max, max);
-        return await CA(Task.WhenAll(items.Select(async x => {
-            await CA(sem.WaitAsync(ct)); try { return await CA(fn(x)); } finally { sem.Release(); }
-        })));
-    }
+    private static Task<TOut[]> RunBoundedAsync<TIn, TOut>(
+        IEnumerable<TIn> items, int max, CancellationToken ct, Func<TIn, Task<TOut>> fn) =>
+        RuntimeService.RunBoundedAsync(items, max, ct, fn);
     private async Task CommitMutationAsync(bool restart, CancellationToken ct, bool stopIfNoActive = false) {
         SyncDesiredConfigVersion();
         if (!ActiveOrIntended) { MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return; }
@@ -398,7 +402,7 @@ public sealed class DartController : IDisposable {
         try {
             await CA(RestartCoreIfRunningInternalAsync(ct, null, reqSeq, attempt));
         } catch (OperationSupersededException) { throw; }
-        catch (OperationCanceledException) when (_shuttingDown || ct.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) when (_runtime.ShuttingDown || ct.IsCancellationRequested) { throw; }
         catch (Exception ex) {
             var isUnknown = ex is RuntimeApplyUnknownException or TimeoutException;
             if (TryRecordApplyFailure(reqSeq, isUnknown, ex.Message, attempt.TargetCoreGen)) {
@@ -408,43 +412,10 @@ public sealed class DartController : IDisposable {
             RaiseStateChanged();
         }
     }
-    private async Task<bool> SelectProxySafeAsync(string group, string target, CancellationToken ct, bool swallow = false) {
-        try { await CA(Api.SelectProxyAsync(group, target, ct)); _lastProxyStates = null; return true; }
-        catch (OperationCanceledException) { throw; } catch when (swallow) { return false; }
-    }
-    private async Task ToggleSysProxyAsync(bool enable, int port, bool setIntended, CancellationToken ct) {
-        if (enable) {
-            if (!await CA(SystemProxy.EnableOwnedProxyAsync(port, ct))) return;
-            _systemProxyOn = true; if (setIntended) _intendedSysProxy = true;
-            SystemProxy.StartGuard(() => (_systemProxyOn && Core.IsRunning, Store.CurrentMixedPort)); return;
-        }
-        SystemProxy.StopGuard();
-        if (_systemProxyOn || setIntended) { await CA(SystemProxy.DisableOwnedProxyAsync()); _systemProxyOn = false; }
-        if (setIntended) _intendedSysProxy = false;
-    }
-    private async Task TeardownStoppedAsync(bool resetConns, bool keepSysProxy = false) {
-        (_runningTopology, _initReachDone) = (null, false); StopRuntimeLoops(); Api.ClearDelayCaches();
-        Api.ResetSessionTraffic();
-        if (resetConns) _activeSweepNodes = null;
-        if (!keepSysProxy) await CA(ToggleSysProxyAsync(false, 0, false, default));
-        if (resetConns) Connections.ResetSession(); else Connections.Invalidate(); Try(() => Volatile.Read(ref _smart)?.Flush());
-    }
-    private async Task<bool> PatchLiveOrRestartAsync(
-        bool canPatch, bool changed, Func<Task> patch, long expectedCoreGen,
-        Func<ConfigInputSnapshot, ConfigInputSnapshot> mutateApplied, CancellationToken ct) {
-        var hot = false;
-        if (canPatch) {
-            try { await CA(patch()); hot = true; ConfirmLivePatch(expectedCoreGen, mutateApplied); }
-            catch (OperationCanceledException) { throw; }
-            catch when (changed) { await CA(RestartCoreIfRunningAsync(ct)); return false; } catch { }
-        } else if (!ActiveOrIntended) MarkSavedPendingStartIfStopped();
-        RaiseStateChanged(); return hot;
-    }
-    private async Task RunRoutingOrRestartAsync(
-        Func<CancellationToken, Task<bool>> work, CancellationToken ct, bool raiseAfter = false) {
-        if (!await CA(Operations.RunLatestAsync(RoutingSelectionLane, work, ct))) return;
-        await CA(RestartCoreIfRunningAsync(ct)); if (raiseAfter) RaiseStateChanged();
-    }
+    private Task<bool> SelectProxySafeAsync(string group, string target, CancellationToken ct, bool swallow = false) =>
+        _runtime.SelectProxySafeAsync(group, target, ct, swallow);
+    private Task RunRoutingOrRestartAsync(Func<CancellationToken, Task<bool>> work, CancellationToken ct, bool raiseAfter = false) =>
+        _runtime.RunRoutingOrRestartAsync(work, t => RestartCoreIfRunningAsync(t), ct, raiseAfter);
     private Task<SmartProbeSample[]> ProbeDualBatchAsync(
         IEnumerable<string> names, string url, int conc, Action<string, int?>? onTested, CancellationToken ct) =>
         RunBoundedAsync(names, conc, ct, async name => {
@@ -530,9 +501,18 @@ public sealed class DartController : IDisposable {
             validateWithCore: validateWithCore, isPreCommitCandidate: true, ct: ct));
         return (prof, built);
     }
-    private Task<(HydratedSubscription Prof, BuiltCoreConfig Built, ConfigInputSnapshot InputSnapshot)>
-        BuildPreparedConfigAsync(CancellationToken ct) =>
-        BuildPreparedCandidateConfigAsync(Store.GetSubscription(Store.ActiveSubId), ct: ct);
+    private async Task<PreparedKernelApply> BuildPreparedApplyAsync(
+        HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
+        string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
+        bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
+        CancellationToken ct = default) {
+        var (prof, built, snap) = await CA(BuildPreparedCandidateConfigAsync(
+            candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride,
+            useExplicitPin, validateWithCore, isPreCommitCandidate, ct));
+        return new(prof, snap.SettingsSnapshot, built, snap, candidatePinOverride, useExplicitPin);
+    }
+    private Task<PreparedKernelApply> BuildPreparedConfigAsync(CancellationToken ct) =>
+        BuildPreparedApplyAsync(Store.GetSubscription(Store.ActiveSubId), ct: ct);
 
     public (int Reachable, int Total, bool Ready) GetAvailableNodesSummary(IReadOnlyList<ProxyNode> allNodes, bool running) {
         var total = allNodes.Count; if (!running || total == 0) return (0, total, false);
@@ -627,7 +607,7 @@ public sealed class DartController : IDisposable {
             prevGeoOk = File.Exists(Core.FletchPreviousGeoDataPath)
                 && Fu.IsValidFletchGeoFile(Core.FletchPreviousGeoDataPath);
         }
-        bool? appliedTun = !IsCoreRunning ? null : _applyTracker.AppliedEnableTun ?? _runningTopology?.Tun;
+        bool? appliedTun = !IsCoreRunning ? null : _applyTracker.AppliedEnableTun ?? _runtime.RunningTopology?.Tun;
         return new(
             ActiveInFlightTransactionIds: _recovery.SnapshotInFlight(),
             CurrentActiveSubId: activeId,
@@ -640,7 +620,7 @@ public sealed class DartController : IDisposable {
             AllProtectedFilesPresent: allProtected,
             MissingProtectedFile: missingProtected,
             CurrentEnableTun: Cfg.EnableTun,
-            SystemProxyOn: _systemProxyOn,
+            SystemProxyOn: _runtime.SystemProxyOn,
             SystemProxyHealedOk: proxyOk,
             HasUnrestoredSystemProxyOwnership: SystemProxy.HasPendingUnrestoredOwnership,
             CoreBinaryValid: coreBinOk,
@@ -707,7 +687,7 @@ public sealed class DartController : IDisposable {
         }
     }
     public Task<RecoveryStateSnapshot> ReconcilePendingRecoveryAsync(CancellationToken ct = default) =>
-        _shuttingDown ? Task.FromResult(RecoverySummary) : RunLifecycleAsync(async opCt => {
+        _runtime.ShuttingDown ? Task.FromResult(RecoverySummary) : RunLifecycleAsync(async opCt => {
             opCt.ThrowIfCancellationRequested();
             var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership
                 || await CA(SystemProxy.TryHealStaleProxyOnBootAsync());
@@ -738,7 +718,7 @@ public sealed class DartController : IDisposable {
         }, ct);
     public async Task<RecoveryStateSnapshot> RetryPendingRecoveryTransactionAsync(
         string? transactionId = null, CancellationToken ct = default) {
-        if (_shuttingDown) return RecoverySummary;
+        if (_runtime.ShuttingDown) return RecoverySummary;
         if (!Transactions.TryListPending(out var pending, out _))
             return await CA(ReconcilePendingRecoveryAsync(ct));
         var inFlight = _recovery.SnapshotInFlight();
@@ -824,7 +804,7 @@ public sealed class DartController : IDisposable {
             ? (IsEn ? (rec.MessageEn ?? rec.MessageZh ?? applySnap.Message) : (rec.MessageZh ?? rec.MessageEn ?? applySnap.Message))
             : applySnap.Message;
         return new() {
-            Running = running, SystemProxyOn = _systemProxyOn, TunOn = running && s.EnableTun, CoreInstalled = hasFletch,
+            Running = running, SystemProxyOn = _runtime.SystemProxyOn, TunOn = running && s.EnableTun, CoreInstalled = hasFletch,
             CoreVersion = ver, CoreBinaryPath = bin, KernelSmart = hasFletch, KernelSmartMode = hasFletch, GeodataBackend = geoBk,
             FgdGeositeCategories = fgdGs, FgdGeoipCategories = fgdGi, ClashMode = s.ClashMode, Selected = sel, ResolvedNode = resolved,
             AutoNow = autoNow, SmartNow = smartNow, FallbackNow = fbNow, NodeOverride = nodeOverride,
@@ -920,58 +900,9 @@ public sealed class DartController : IDisposable {
     public Task StartCoreAsync(CancellationToken ct = default) => RunLifecycleAsync(opCt => StartCoreUnlockedAsync(opCt), ct);
     private async Task StartCoreUnlockedAsync(
         CancellationToken ct, bool? preserveSysProxy = null, long? reqSeq = null, ApplyAttemptRef? attemptRef = null) {
-        if (_shuttingDown) return; ct.ThrowIfCancellationRequested();
-        var (prof, built, inputSnap) = await CA(BuildPreparedConfigAsync(ct));
-        await CA(StartCandidateCoreUnlockedAsync(
-            prof, inputSnap.SettingsSnapshot, built, inputSnap, ct, preserveSysProxy,
-            reqSeq: reqSeq, attemptRef: attemptRef));
-    }
-    private async Task<ConfigApplyTicket?> StartCandidateCoreUnlockedAsync(
-        HydratedSubscription prof, AppSettings s, BuiltCoreConfig built, ConfigInputSnapshot inputSnap, CancellationToken ct,
-        bool? preserveSysProxy = null, ManagedNodeOverride? candidatePinOverride = null, bool useExplicitPin = false,
-        long? reqSeq = null, bool completePendingRecovery = true, bool confirmApplied = true,
-        ApplyAttemptRef? attemptRef = null) {
-        if (_shuttingDown) return null; ct.ThrowIfCancellationRequested();
-        PullReflectedTrackerState();
-        var (prevIntended, prevConsistency) = (_coreIntended, _applyTracker.State);
-        _coreIntended = true;
-        if (RuntimeState is not (CoreRuntimeState.Restarting or CoreRuntimeState.Recovering))
-            RuntimeState = CoreRuntimeState.Starting;
-        _applyTracker.MarkApplying();
-        void RestorePendingConsistency() => _applyTracker.RestoreFromApplying(prevConsistency);
-        try {
-            Api.Configure(s.ClashApiPort, Core.ClashApiSecret); Api.ClearDelayCaches(); Connections.Invalidate();
-            var startGen = Interlocked.Increment(ref _coreGen);
-            if (attemptRef != null) attemptRef.TargetCoreGen = startGen;
-            await CA(Core.StartAsync(built.Yaml, s.MixedPort, s.ClashApiPort, s.EnableTun, Api, ct));
-            (_runningTopology, _fallbackDirty) = (CaptureTopo(s), false);
-            await CA(ApplyInitialPolicyGroupSelectionsAsync(prof, s, built, ct));
-            await CA(ApplyRunningProfileContextAsync(prof, s, ct, candidatePinOverride, useExplicitPin));
-            if (_shuttingDown || ct.IsCancellationRequested) {
-                await CA(Core.StopAsync());
-                if (_systemProxyOn) await CA(ToggleSysProxyAsync(false, 0, false, default));
-                (_runningTopology, _coreIntended) = (null, !_shuttingDown && prevIntended);
-                RuntimeState = CoreRuntimeState.Stopped; ClearAppliedState(); RestorePendingConsistency();
-                ct.ThrowIfCancellationRequested(); return null;
-            }
-            if (!Store.LastRunning) Store.LastRunning = true;
-            var wantSys = _intendedSysProxy = !s.EnableTun && (preserveSysProxy ?? s.AutoSetSystemProxy);
-            if (wantSys || _systemProxyOn) await CA(ToggleSysProxyAsync(wantSys, s.MixedPort, false, ct));
-            if (s.EnableTun) TunAdapterService.FlushDnsAndNotifyBrowsers(true);
-            RuntimeState = CoreRuntimeState.Running;
-            var ticket = _applyTracker.CreateTicket(inputSnap, prof, startGen, reqSeq);
-            if (confirmApplied) await CA(ConfirmAppliedTicketAsync(ticket, completePendingRecovery, ct));
-            TrimIfDeepSleep(false); StartRuntimeLoops(); RaiseStateChanged();
-            return ticket;
-        } catch {
-            if (!Core.IsRunning) {
-                _coreIntended = prevIntended;
-                RuntimeState = CoreRuntimeState.Stopped; ClearAppliedState();
-                if (_systemProxyOn) await CA(TryAsync(() => ToggleSysProxyAsync(false, 0, false, default)));
-            }
-            RestorePendingConsistency();
-            throw;
-        }
+        if (_runtime.ShuttingDown) return; ct.ThrowIfCancellationRequested();
+        var prepared = await CA(BuildPreparedConfigAsync(ct));
+        await CA(_runtime.StartCandidateUnlockedAsync(prepared, ct, preserveSysProxy, reqSeq: reqSeq, attemptRef: attemptRef));
     }
     private ActiveSweepNodesSnapshot BuildMinimalSweepSnapshot(HydratedSubscription prof, List<ProxyNode> compat) => new(prof.Id,
         [.. SelectRoutable(compat).Select(static n => new ProxyNode { Name = n.Name, Type = n.Type, Server = n.Server,
@@ -994,162 +925,37 @@ public sealed class DartController : IDisposable {
         }
         if (pin != null) await CA(SelectProxySafeAsync(pin.Group, pin.Name, ct, true));
     }
-    private static List<string> BuildVerificationProbeNames(HydratedSubscription prof) {
-        List<string> names = [GProxy];
-        foreach (var n in prof.Nodes) {
-            if (n != null && IsCompat(n) && HasText(n.Name) && !Ccb.ReservedNodeNamesIgnoreCase.Contains(n.Name)
-                && !names.Contains(n.Name, ScOrd)) {
-                names.Add(n.Name);
-                if (names.Count >= 4) break;
-            }
-        }
-        return names;
-    }
     internal async Task<bool> TryHotReloadCandidateUnlockedAsync(
         HydratedSubscription prof, AppSettings s, BuiltCoreConfig built, CancellationToken ct,
         bool closeConns = false, ManagedNodeOverride? candidatePinOverride = null, bool useExplicitPin = false,
-        long? reqSeq = null, bool completePendingRecovery = true) =>
-        (await CA(TryHotReloadCandidateCoreUnlockedAsync(
-            prof, s, built, null, ct, closeConns, candidatePinOverride, useExplicitPin, reqSeq,
-            completePendingRecovery, confirmApplied: true, attemptRef: null))).Reloaded;
-    private async Task<(bool Reloaded, ConfigApplyTicket? Ticket)> TryHotReloadCandidateCoreUnlockedAsync(
-        HydratedSubscription prof, AppSettings s, BuiltCoreConfig built, ConfigInputSnapshot? inputSnap, CancellationToken ct,
-        bool closeConns = false, ManagedNodeOverride? candidatePinOverride = null, bool useExplicitPin = false,
-        long? reqSeq = null, bool completePendingRecovery = true, bool confirmApplied = true,
-        ApplyAttemptRef? attemptRef = null) {
-        _lastHotReloadOutcomeUnknown = false;
-        if (_shuttingDown || !IsCoreRunning || _runningTopology == null) return (false, null);
-        if (_runningTopology != CaptureTopo(s)) return (false, null);
-        if (Core.IsRunningViaHelper && prof.ClashProxyProviders.Values.Any(static r =>
-            r != null && r.TryGetValue("type", out var t) && t.ValueKind == JsonValueKind.String && EqIc(t.GetString(), "file")))
-            return (false, null);
-        PullReflectedTrackerState();
-        var gen = CurrentCoreGeneration;
-        if (attemptRef != null) attemptRef.TargetCoreGen = gen;
-        var snap = inputSnap ?? CaptureInputSnapshot(prof, s, null, candidatePinOverride, useExplicitPin);
-        var ticket = _applyTracker.CreateTicket(snap, prof, gen, reqSeq);
-        var (prevRt, prevConsistency) = (RuntimeState, _applyTracker.State);
-        RuntimeState = CoreRuntimeState.Reloading;
-        _applyTracker.MarkApplying();
-        var committed = false;
-        try {
-            if (Core.IsRunningViaHelper) {
-                Try(() => Fu.WriteTextAtomic(Core.ConfigYamlPath, built.Yaml));
-                await CA(TryAsync(() => Core.SyncElevatedConfigAsync(ct)));
-            }
-            var reloaded = false;
-            try {
-                reloaded = HotReloadTestHook != null
-                    ? await CA(HotReloadTestHook(prof, s, built, ct))
-                    : await CA(Api.ReloadConfigsAsync(built.Yaml, ct));
-            } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
-                throw;
-            } catch (TimeoutException tex) {
-                Log($"Hot config reload timed out; verifying live kernel state ({Toolbox.RedactForExport(tex.Message)}).");
-                var probeNames = BuildVerificationProbeNames(prof);
-                var expectedKernelMode = EqIc(s.ClashMode, "block") ? "rule" : s.ClashMode;
-                var verified = await CA(Api.VerifyRuntimeConfigAsync(
-                    expectedKernelMode, probeNames, built.Rules.Count, VerifyReloadTimeoutMsForTest, ct));
-                if (verified && IsSameRunningGeneration(gen)) {
-                    Log("Hot config reload verified as applied after HTTP timeout.");
-                    reloaded = true;
-                } else {
-                    _lastHotReloadOutcomeUnknown = true;
-                    Log("Hot config reload could not be verified after HTTP timeout; falling back.");
-                    return (false, null);
-                }
-            } catch (Exception ex) {
-                Log($"Hot config reload fell back to restart: {Toolbox.RedactForExport(ex.Message)}");
-                return (false, null);
-            }
-            if (!reloaded || !IsSameRunningGeneration(gen)) return (false, null);
-            if (!Core.IsRunningViaHelper) Try(() => Fu.WriteTextAtomic(Core.ConfigYamlPath, built.Yaml));
-            ResetLiveCaches(); _fallbackDirty = false;
-            if (closeConns) await CA(TryAsync(() => Api.CloseAllConnectionsAsync(ct)));
-            await CA(ApplyInitialPolicyGroupSelectionsAsync(prof, s, built, ct));
-            await CA(ApplyRunningProfileContextAsync(prof, s, ct, candidatePinOverride, useExplicitPin));
-            RuntimeState = CoreRuntimeState.Running;
-            if (confirmApplied) await CA(ConfirmAppliedTicketAsync(ticket, completePendingRecovery, ct));
-            committed = true;
-            TrimIfDeepSleep(false);
-            if (!_isDeepSleep) { var lct = LoopCt; _ = Task.Run(() => RunAutoSweepAsync(true, lct), lct); }
-            RaiseStateChanged(); return (true, ticket);
-        } finally {
-            if (!committed) {
-                RuntimeState = IsCoreRunning ? prevRt : CoreRuntimeState.Stopped;
-                _applyTracker.RestoreFromApplying(
-                    prevConsistency == RuntimeConsistencyState.Applying ? RuntimeConsistencyState.Synced : prevConsistency);
-            }
-        }
-    }
-    private async Task<ConfigApplyTicket> ReloadOrRestartCandidateUnlockedAsync(
-        HydratedSubscription prof, AppSettings s, BuiltCoreConfig built, ConfigInputSnapshot inputSnap, CancellationToken opCt,
-        bool? preserveSysProxy = null, bool closeConns = false, ManagedNodeOverride? candidatePinOverride = null,
-        bool useExplicitPin = false, bool allowHotReloadWithPreserve = false,
-        long? reqSeq = null, bool completePendingRecovery = true, bool confirmApplied = true,
-        ApplyAttemptRef? attemptRef = null) {
-        if (preserveSysProxy == null || allowHotReloadWithPreserve) {
-            var (reloaded, hotTicket) = await CA(TryHotReloadCandidateCoreUnlockedAsync(
-                prof, s, built, inputSnap, opCt, closeConns, candidatePinOverride, useExplicitPin, reqSeq,
-                completePendingRecovery, confirmApplied, attemptRef));
-            if (reloaded && hotTicket != null) return hotTicket;
-        }
-        var reloadUnknown = _lastHotReloadOutcomeUnknown;
-        if ((_forceCoreRunningForTest && !Core.IsRunning) || Core.ResolveBinaryPath(true) == null) {
-            if (reloadUnknown)
-                throw new RuntimeApplyUnknownException("Hot config reload timed out and live kernel state could not be verified.");
-            throw new InvalidOperationException("Hot config reload failed and core binary is unavailable for restart.");
-        }
-        var wasSys = preserveSysProxy ?? HasSysProxy;
-        RuntimeState = CoreRuntimeState.Restarting;
-        await CA(StopCoreUnlockedAsync(false, keepSysProxyForHandover: s.EnableTun && _systemProxyOn));
-        opCt.ThrowIfCancellationRequested();
-        try {
-            return (await CA(StartCandidateCoreUnlockedAsync(
-                prof, s, built, inputSnap, opCt, wasSys, candidatePinOverride, useExplicitPin, reqSeq,
-                completePendingRecovery, confirmApplied, attemptRef)))
-                ?? _applyTracker.CreateTicket(inputSnap, prof, CurrentCoreGeneration, reqSeq);
-        } catch (Exception ex) when (reloadUnknown && IsCoreRunning) {
-            throw new RuntimeApplyUnknownException(ex.Message, ex);
-        }
+        long? reqSeq = null, bool completePendingRecovery = true) {
+        var snap = CaptureInputSnapshot(prof, s, null, candidatePinOverride, useExplicitPin);
+        return (await CA(_runtime.TryHotReloadCandidateUnlockedAsync(
+            new(prof, s, built, snap, candidatePinOverride, useExplicitPin), ct, closeConns,
+            reqSeq, completePendingRecovery, confirmApplied: true, attemptRef: null))).Reloaded;
     }
     private async Task ReloadOrRestartUnlockedAsync(
         CancellationToken opCt, bool? preserveSysProxy = null, bool closeConns = false,
         long? reqSeq = null, ApplyAttemptRef? attemptRef = null) {
-        var (prof, built, inputSnap) = await CA(BuildPreparedConfigAsync(opCt));
-        await CA(ReloadOrRestartCandidateUnlockedAsync(
-            prof, inputSnap.SettingsSnapshot, built, inputSnap, opCt, preserveSysProxy, closeConns,
-            reqSeq: reqSeq, attemptRef: attemptRef));
+        var prepared = await CA(BuildPreparedConfigAsync(opCt));
+        await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+            prepared, opCt, preserveSysProxy, closeConns, reqSeq: reqSeq, attemptRef: attemptRef));
     }
     public Task StopCoreAsync(bool rememberStopped = true, CancellationToken ct = default) =>
-        Operations.RunExclusiveAsync(CoreLifecycleLane, async _ => {
-            await CA(CancelAuxLanesAsync()); await CA(StopCoreUnlockedAsync(rememberStopped));
-        }, cancelInFlight: true, linkShutdown: false, ct: ct);
-    private async Task StopCoreUnlockedAsync(bool rememberStopped, bool keepSysProxyForHandover = false) {
-        if (rememberStopped) (_coreIntended, _intendedSysProxy) = (false, false);
-        if (RuntimeState is not (CoreRuntimeState.Restarting or CoreRuntimeState.Recovering))
-            RuntimeState = CoreRuntimeState.Stopping;
-        Interlocked.Increment(ref _coreGen);
-        await CA(TeardownStoppedAsync(true, !rememberStopped && keepSysProxyForHandover)); await CA(Core.StopAsync());
-        if (rememberStopped && Store.LastRunning) Store.LastRunning = false;
-        ClearAppliedState();
-        if (RuntimeState == CoreRuntimeState.Stopping) RuntimeState = CoreRuntimeState.Stopped;
-        _applyTracker.RestoreFromApplying(RuntimeConsistencyState.Synced);
-        RaiseStateChanged();
-    }
+        _runtime.RunExclusiveStopAsync(rememberStopped, ct);
     public Task RestartCoreIfRunningAsync(CancellationToken ct = default, bool? preserveSystemProxy = null) =>
         RestartCoreIfRunningInternalAsync(ct, preserveSystemProxy, null, null);
     private Task RestartCoreIfRunningInternalAsync(
         CancellationToken ct, bool? preserveSystemProxy, long? reqSeq, ApplyAttemptRef? attemptRef) =>
-        _shuttingDown ? Task.CompletedTask : RunLifecycleAsync(async opCt => {
-            if (_shuttingDown || !ActiveOrIntended) return;
-            await CA(Operations.CancelLaneAsync(ProbeAndTestLane));
+        _runtime.ShuttingDown ? Task.CompletedTask : RunLifecycleAsync(async opCt => {
+            if (_runtime.ShuttingDown || !ActiveOrIntended) return;
+            await CA(_runtime.CancelProbeLaneAsync());
             var seq = reqSeq ?? _applyTracker.NextRequestSeq();
             var attempt = attemptRef ?? new ApplyAttemptRef { TargetCoreGen = CurrentCoreGeneration };
             try {
                 await CA(ReloadOrRestartUnlockedAsync(opCt, preserveSystemProxy, reqSeq: seq, attemptRef: attempt));
             } catch (OperationSupersededException) { throw; }
-            catch (OperationCanceledException) when (_shuttingDown || opCt.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException) when (_runtime.ShuttingDown || opCt.IsCancellationRequested) { throw; }
             catch (Exception ex) {
                 var isUnknown = ex is RuntimeApplyUnknownException or TimeoutException;
                 TryRecordApplyFailure(seq, isUnknown, ex.Message, attempt.TargetCoreGen);
@@ -1160,11 +966,11 @@ public sealed class DartController : IDisposable {
     public Task ApplySavedSettingsAsync(bool restart = true, CancellationToken ct = default) =>
         CommitMutationAsync(restart, ct);
     public Task RetryApplyPendingConfigAsync(CancellationToken ct = default) =>
-        _shuttingDown ? Task.CompletedTask : RunLifecycleAsync(async opCt => {
-            if (_shuttingDown) return;
-            await CA(Operations.CancelLaneAsync(ProbeAndTestLane));
+        _runtime.ShuttingDown ? Task.CompletedTask : RunLifecycleAsync(async opCt => {
+            if (_runtime.ShuttingDown) return;
+            await CA(_runtime.CancelProbeLaneAsync());
             if (GetEffectiveActiveProfile() == null) {
-                if (IsCoreRunning) await CA(StopCoreUnlockedAsync(true));
+                if (IsCoreRunning) await CA(_runtime.StopUnlockedAsync(true));
                 else { SyncDesiredConfigVersion(); RaiseStateChanged(); }
                 return;
             }
@@ -1174,7 +980,7 @@ public sealed class DartController : IDisposable {
                 if (IsCoreRunning) await CA(ReloadOrRestartUnlockedAsync(opCt, reqSeq: seq, attemptRef: attempt));
                 else await CA(StartCoreUnlockedAsync(opCt, reqSeq: seq, attemptRef: attempt));
             } catch (OperationSupersededException) { throw; }
-            catch (OperationCanceledException) when (_shuttingDown || opCt.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException) when (_runtime.ShuttingDown || opCt.IsCancellationRequested) { throw; }
             catch (Exception ex) {
                 var isUnknown = ex is RuntimeApplyUnknownException or TimeoutException;
                 TryRecordApplyFailure(seq, isUnknown, ex.Message, attempt.TargetCoreGen);
@@ -1245,7 +1051,7 @@ public sealed class DartController : IDisposable {
         if (enable && !Core.IsRunning) throw new InvalidOperationException(Msg("Start the core first.", "请先启动内核。"));
         if (enable && s.EnableTun) throw new InvalidOperationException(
             Msg("Disable TUN mode before enabling System Proxy.", "TUN 模式开启时无需启用系统代理，请先关闭 TUN 模式。"));
-        await CA(ToggleSysProxyAsync(enable, s.MixedPort, true, opCt)); RaiseStateChanged();
+        await CA(_runtime.ToggleSysProxyAsync(enable, s.MixedPort, true, opCt)); RaiseStateChanged();
     }, ct);
 
     public Task SetSmartModeAsync(string mode, CancellationToken ct = default) {
@@ -1255,18 +1061,16 @@ public sealed class DartController : IDisposable {
     public Task SetLogLevelAsync(string rawLevel, CancellationToken ct = default) {
         var gen = CurrentCoreGeneration;
         var (norm, prev) = (NormalizeLogLevel(rawLevel), Cfg.LogLevel); SetCfg(s => s.LogLevel = norm);
-        return PatchLiveOrRestartAsync(IsCoreRunning, !EqIc(prev, norm), async () => {
-            await CA(Api.PatchLogLevelAsync(ToKernelLogLevel(norm), ct)); Log($"Core log level switched to {norm} (live).");
-        }, gen, snap => snap.WithMutatedFields(mutateSettings: s => { s.LogLevel = norm; return s; }), ct);
+        return _runtime.PatchLiveOrRestartAsync(IsCoreRunning, !EqIc(prev, norm),
+            () => _runtime.PatchLogLevelAsync(norm, ct), gen,
+            snap => snap.WithMutatedFields(mutateSettings: s => { s.LogLevel = norm; return s; }), t => RestartCoreIfRunningAsync(t), ct);
     }
     public Task<bool> SetTunMtuAsync(int rawMtu, CancellationToken ct = default) {
         var gen = CurrentCoreGeneration;
         var (norm, prev) = (NormalizeTunMtu(rawMtu), NormalizeTunMtu(Cfg.TunMtu)); var s = SetCfg(x => x.TunMtu = norm);
-        return PatchLiveOrRestartAsync(IsCoreRunning && s.EnableTun, prev != norm, async () => {
-            await CA(Api.PatchTunMtuAsync(norm, ct));
-            if (_runningTopology != null) _runningTopology = _runningTopology with { Mtu = norm };
-            Log($"TUN MTU switched to {norm} (live).");
-        }, gen, snap => snap.WithMutatedFields(mutateSettings: x => { x.TunMtu = norm; return x; }), ct);
+        return _runtime.PatchLiveOrRestartAsync(IsCoreRunning && s.EnableTun, prev != norm,
+            () => _runtime.PatchTunMtuAsync(norm, ct), gen,
+            snap => snap.WithMutatedFields(mutateSettings: x => { x.TunMtu = norm; return x; }), t => RestartCoreIfRunningAsync(t), ct);
     }
     public Task SetTunStackAsync(string rawStack, CancellationToken ct = default) {
         var (norm, prev) = (NormalizeTunStack(rawStack), NormalizeTunStack(Cfg.TunStack));
@@ -1274,7 +1078,7 @@ public sealed class DartController : IDisposable {
     }
     private async Task RecoverRunningCoreAfterRollbackAsync(Exception primaryEx, string label) {
         Exception? recEx = null;
-        if (!_shuttingDown && (_coreIntended || IsCoreRunning)) {
+        if (!_runtime.ShuttingDown && ActiveOrIntended) {
             using var recCts = CreateRecoveryCts(15_000);
             try {
                 if (IsCoreRunning) await CA(RestartCoreIfRunningAsync(recCts.Token));
@@ -1319,7 +1123,7 @@ public sealed class DartController : IDisposable {
         IDisposable? guard = null, txScope = null; PendingTransactionRecord? jRec = null;
         bool stopped = false, wasSys = HasSysProxy, hot = false;
         async Task AcquireAsync() {
-            guard ??= await CA(Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, true, ct: ct));
+            guard ??= await CA(_runtime.AcquireExclusiveLifecycleGuardAsync(true, ct: ct));
             if (jRec == null) {
                 var prevGeoSha = Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath)
                     ? Try(() => Fu.Sha256File(Core.FletchGeoDataPath)) : null;
@@ -1331,14 +1135,14 @@ public sealed class DartController : IDisposable {
         async Task StopForCommitAsync() {
             await CA(AcquireAsync());
             if (stopped) return;
-            wasSys = HasSysProxy; await CA(StopCoreUnlockedAsync(false)); stopped = true;
+            wasSys = HasSysProxy; await CA(_runtime.StopUnlockedAsync(false)); stopped = true;
         }
         try {
             await CA(Updates.UpdateGeoDataAsync(RunningProxyPort, progress, async () => {
                 await CA(AcquireAsync());
                 Updates.BackupCurrentGeoDataForRollback();
                 if (Core.IsRunning) hot = true;
-                else if (_coreIntended) await CA(StopForCommitAsync());
+                else if (_runtime.CoreIntended) await CA(StopForCommitAsync());
             }, ct));
             var staged = Path.Combine(Core.CoreDataDirectory, "fletch.fgd.stage");
             var newGeoSha = File.Exists(staged) && Fu.IsValidFletchGeoFile(staged)
@@ -1372,14 +1176,14 @@ public sealed class DartController : IDisposable {
                     }
                 } else CommitStaged();
             }
-            if (stopped && !_shuttingDown) {
+            if (stopped && !_runtime.ShuttingDown) {
                 try {
                     await CA(StartCoreUnlockedAsync(default, wasSys));
                 } catch (Exception startEx) {
                     if (jRec != null) Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
                     var restored = Try(() => RestorePreviousGeoDataFile(Core), false);
                     Exception? recEx = null;
-                    if (restored && !_shuttingDown) {
+                    if (restored && !_runtime.ShuttingDown) {
                         using var recCts = CreateRecoveryCts(15_000);
                         try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); }
                         catch (Exception ex) { recEx = ex; }
@@ -1417,7 +1221,7 @@ public sealed class DartController : IDisposable {
             RaiseStateChanged();
             EndTxLog(logTxId, "UpdateGeoData", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
         } catch (Exception ex) {
-            if (stopped && !Core.IsRunning && !_shuttingDown && ex is not OperationRecoveryException) {
+            if (stopped && !Core.IsRunning && !_runtime.ShuttingDown && ex is not OperationRecoveryException) {
                 using var recCts = CreateRecoveryCts(15_000);
                 Try(() => RestorePreviousGeoDataFile(Core));
                 await CA(TryAsync(() => StartCoreUnlockedAsync(recCts.Token, wasSys)));
@@ -1441,7 +1245,7 @@ public sealed class DartController : IDisposable {
         IDisposable? guard = null, txScope = null; PendingTransactionRecord? jRec = null;
         bool stopped = false, wasSys = HasSysProxy;
         async Task AcquireAsync() {
-            guard ??= await CA(Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, true, ct: ct));
+            guard ??= await CA(_runtime.AcquireExclusiveLifecycleGuardAsync(true, ct: ct));
             if (jRec == null) {
                 var prevVer = Core.GetCachedVersion();
                 var prevBin = Core.ResolveBinaryPath();
@@ -1455,7 +1259,7 @@ public sealed class DartController : IDisposable {
         async Task StopForCommitAsync() {
             await CA(AcquireAsync());
             if (stopped) return;
-            wasSys = HasSysProxy; await CA(StopCoreUnlockedAsync(false)); stopped = true;
+            wasSys = HasSysProxy; await CA(_runtime.StopUnlockedAsync(false)); stopped = true;
         }
         try {
             var ver = await CA(Updates.DownloadFletchCoreAsync(RunningProxyPort, progress, ct, async () => {
@@ -1469,14 +1273,14 @@ public sealed class DartController : IDisposable {
                 Try(() => Transactions.UpdatePhase(jRec.TransactionId, "CommittedIndex",
                     targetValue: ver, targetRevision: newSha ?? ver));
             await CA(Core.GetCoreVersionAsync(default));
-            if (stopped && !_shuttingDown) {
+            if (stopped && !_runtime.ShuttingDown) {
                 try {
                     await CA(StartCoreUnlockedAsync(default, wasSys));
                 } catch (Exception startEx) {
                     if (jRec != null) Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
                     var restored = Try(() => RestorePreviousBinaryFiles(Core), false);
                     Exception? recEx = null;
-                    if (restored && !_shuttingDown) {
+                    if (restored && !_runtime.ShuttingDown) {
                         using var recCts = CreateRecoveryCts(15_000);
                         try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); }
                         catch (Exception ex) { recEx = ex; }
@@ -1516,7 +1320,7 @@ public sealed class DartController : IDisposable {
             EndTxLog(logTxId, "UpdateCoreBinary", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds, $"v{ver}");
             return ver;
         } catch (Exception ex) {
-            if (stopped && !Core.IsRunning && !_shuttingDown && ex is not OperationRecoveryException) {
+            if (stopped && !Core.IsRunning && !_runtime.ShuttingDown && ex is not OperationRecoveryException) {
                 using var recCts = CreateRecoveryCts(15_000);
                 Try(() => RestorePreviousBinaryFiles(Core));
                 await CA(TryAsync(() => StartCoreUnlockedAsync(recCts.Token, wasSys)));
@@ -1542,7 +1346,7 @@ public sealed class DartController : IDisposable {
     }
     public async Task CheckCoreUpdateSilentlyAsync(
         bool skipInitialDelay = false, string? overrideReleaseApiUrl = null, CancellationToken ct = default) {
-        if (_shuttingDown || (_isDeepSleep && overrideReleaseApiUrl == null)) return;
+        if (_runtime.ShuttingDown || (_isDeepSleep && overrideReleaseApiUrl == null)) return;
         var (initProxy, now) = (RunningProxyPort > 0, Environment.TickCount64);
         if (overrideReleaseApiUrl == null && _lastCoreCheckTick >= 0
             && ((_lastCoreCheckOk && now - _lastCoreCheckTick < 30 * 60 * 1000L)
@@ -1550,7 +1354,7 @@ public sealed class DartController : IDisposable {
         if (Interlocked.CompareExchange(ref _coreCheckInFlight, 1, 0) != 0) return; var usedProxy = initProxy;
         try {
             if (!skipInitialDelay && !_coreCheckDelayed) { _coreCheckDelayed = true; await CA(Task.Delay(1500, ct)); }
-            if (_shuttingDown || (_isDeepSleep && overrideReleaseApiUrl == null)) return;
+            if (_runtime.ShuttingDown || (_isDeepSleep && overrideReleaseApiUrl == null)) return;
             var port = RunningProxyPort; usedProxy = port > 0;
             if (Core.ResolveBinaryPath() == null) { RecordDetectedCoreUpdate(null, null); return; }
             var curVer = Core.GetCachedVersion() ?? await CA(Core.GetCoreVersionAsync(ct)); if (Blank(curVer)) return;
@@ -1610,8 +1414,8 @@ public sealed class DartController : IDisposable {
         using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
         var s = SetCfg(x => x.EnableTun = enable);
         try {
-            await CA(Operations.CancelLaneAsync(ProbeAndTestLane));
-            await CA(StopCoreUnlockedAsync(false, keepSysProxyForHandover: enable && _systemProxyOn));
+            await CA(_runtime.CancelProbeLaneAsync());
+            await CA(_runtime.StopUnlockedAsync(false, keepSysProxyForHandover: enable && _runtime.SystemProxyOn));
             opCt.ThrowIfCancellationRequested();
             await CA(StartCoreUnlockedAsync(opCt, prevTun && !enable ? s.AutoSetSystemProxy : wasSys));
             Try(() => Transactions.Complete(jRec.TransactionId));
@@ -1623,11 +1427,11 @@ public sealed class DartController : IDisposable {
             EndTxLog(logTxId, "SwitchTunMode", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
             return true;
         } catch (Exception primaryEx) {
-            if (_shuttingDown) { Try(() => Transactions.Complete(jRec.TransactionId)); throw; }
+            if (_runtime.ShuttingDown) { Try(() => Transactions.Complete(jRec.TransactionId)); throw; }
             Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
             Exception? recEx = null;
             try { SetCfg(x => x.EnableTun = prevTun); } catch (Exception ex) { recEx = ex; }
-            if (recEx == null && !Core.IsRunning && !_shuttingDown) {
+            if (recEx == null && !Core.IsRunning && !_runtime.ShuttingDown) {
                 using var recCts = CreateRecoveryCts(15_000);
                 try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); }
                 catch (Exception ex) { recEx = ex; }
@@ -1668,22 +1472,21 @@ public sealed class DartController : IDisposable {
     public async Task SetClashModeAsync(string nextMode, CancellationToken ct = default) {
         void SetMode(string m) => SetCfg(s => s.ClashMode = m);
         if (!Store.CurrentClashMode.Equals("block", IC) && !nextMode.Equals("block", IC)) {
-            var escalate = await CA(Operations.RunLatestAsync(RoutingSelectionLane, async opCt => {
+            var escalate = await CA(_runtime.RunRoutingAsync(async opCt => {
                 var prev = Store.CurrentClashMode; if (prev.Equals(nextMode, IC)) return false;
                 if (prev.Equals("block", IC)) return true;
                 var wasRun = IsCoreRunning;
                 if (!wasRun) { SetMode(nextMode); MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return false; }
                 var (gen, revBefore) = (CurrentCoreGeneration, Store.SettingsRevision);
                 try {
-                    if (nextMode == "global") await CA(SelectProxySafeAsync(GGlobal, GProxy, opCt));
-                    await CA(Api.PatchModeAsync(nextMode, opCt));
+                    await CA(_runtime.PatchModeAsync(nextMode, opCt, selectGlobalProxy: true));
                     opCt.ThrowIfCancellationRequested();
                     if (!IsSameRunningGeneration(gen)) return false;
                     try { SetMode(nextMode); }
                     catch {
                         if (!opCt.IsCancellationRequested && Store.SettingsRevision == revBefore && IsSameRunningGeneration(gen)) {
                             using var recCts = CreateRecoveryCts(5_000);
-                            await CA(TryAsync(() => Api.PatchModeAsync(prev, recCts.Token)));
+                            await CA(TryAsync(() => _runtime.PatchModeAsync(prev, recCts.Token)));
                         }
                         throw;
                     }
@@ -1693,44 +1496,43 @@ public sealed class DartController : IDisposable {
             }, ct)); if (!escalate) return;
         }
         await CA(RunLifecycleAsync(async opCt => {
-            await CA(Operations.CancelLaneAsync(RoutingSelectionLane));
+            await CA(_runtime.CancelRoutingLaneAsync());
             var prev = Store.CurrentClashMode; if (prev.Equals(nextMode, IC)) return;
             var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy);
             if (!wasRun) { SetMode(nextMode); MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return; }
             var candS = Cfg; candS.ClashMode = nextMode;
-            var (prof, built, inputSnap) = await CA(BuildPreparedCandidateConfigAsync(
+            var prepCand = await CA(BuildPreparedApplyAsync(
                 Store.GetSubscription(Store.ActiveSubId), candS, isPreCommitCandidate: true, ct: opCt));
             var reqSeq = _applyTracker.NextRequestSeq();
             var kernelSwitched = false;
             try {
-                var appliedTicket = await CA(ReloadOrRestartCandidateUnlockedAsync(
-                    prof, candS, built, inputSnap, opCt, null, nextMode.Equals("block", IC),
-                    reqSeq: reqSeq, confirmApplied: false));
+                var appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                    prepCand, opCt, null, nextMode.Equals("block", IC), reqSeq: reqSeq, confirmApplied: false));
                 kernelSwitched = true;
                 opCt.ThrowIfCancellationRequested();
                 SetMode(nextMode);
                 await CA(ConfirmAppliedTicketAsync(appliedTicket, completePendingRecovery: true, opCt));
                 RaiseStateChanged();
             } catch (Exception primaryEx) {
-                if (_shuttingDown) throw;
+                if (_runtime.ShuttingDown) throw;
                 Exception? recEx = null;
                 if (!EqIc(Store.CurrentClashMode, prev)) {
                     try { SetMode(prev); } catch (Exception ex) { recEx = ex; }
                 }
                 var rolledKernel = false;
-                if (recEx == null && (kernelSwitched || Core.IsRunning || !EqIc(AppliedClashMode, prev) || _lastHotReloadOutcomeUnknown)) {
+                if (recEx == null && (kernelSwitched || Core.IsRunning || !EqIc(AppliedClashMode, prev)
+                    || _runtime.LastHotReloadOutcomeUnknown)) {
                     using var recCts = CreateRecoveryCts(15_000);
                     try {
                         var prevS = Cfg; prevS.ClashMode = prev;
-                        var (pPrev, bPrev, snapPrev) = await CA(BuildPreparedCandidateConfigAsync(
+                        var prepPrev = await CA(BuildPreparedApplyAsync(
                             Store.GetSubscription(Store.ActiveSubId), prevS, ct: recCts.Token));
                         if (IsCoreRunning)
-                            await CA(ReloadOrRestartCandidateUnlockedAsync(
-                                pPrev, prevS, bPrev, snapPrev, recCts.Token, wasSys,
-                                allowHotReloadWithPreserve: true, completePendingRecovery: false));
+                            await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                                prepPrev, recCts.Token, wasSys, allowHotReloadWithPreserve: true, completePendingRecovery: false));
                         else if (wasRun)
-                            await CA(StartCandidateCoreUnlockedAsync(
-                                pPrev, prevS, bPrev, snapPrev, recCts.Token, wasSys, completePendingRecovery: false));
+                            await CA(_runtime.StartCandidateUnlockedAsync(
+                                prepPrev, recCts.Token, wasSys, completePendingRecovery: false));
                         rolledKernel = true;
                     } catch (Exception ex) { recEx = ex; }
                 }
@@ -1760,12 +1562,12 @@ public sealed class DartController : IDisposable {
         if (!IsCoreRunning) {
             Store.CommitRoutingSelection(nodeOrGroupName, nextPin, updatePin);
             SignalWake(ref _sweepWake);
-            if (ActiveOrIntended && nodeOrGroupName == GFallback && _fallbackDirty) return true;
+            if (ActiveOrIntended && nodeOrGroupName == GFallback && _runtime.FallbackDirty) return true;
             MarkSavedPendingStartIfStopped();
             RaiseStateChanged();
             return false;
         }
-        if (ActiveOrIntended && nodeOrGroupName == GFallback && _fallbackDirty) {
+        if (ActiveOrIntended && nodeOrGroupName == GFallback && _runtime.FallbackDirty) {
             Store.CommitRoutingSelection(nodeOrGroupName, nextPin, updatePin);
             SignalWake(ref _sweepWake);
             return true;
@@ -1801,7 +1603,7 @@ public sealed class DartController : IDisposable {
         if (Blank(Store.ActiveSubId)) return false; Store.SetSubscriptionFallbackNodes(Store.ActiveSubId, entries);
         if (Core.IsRunning) {
             if (Eq(Store.SelectedNode, GFallback)) { await CA(RestartCoreIfRunningAsync(ct)); return true; }
-            _fallbackDirty = true;
+            _runtime.FallbackDirty = true;
         } else MarkSavedPendingStartIfStopped();
         RaiseStateChanged(); return false;
     }
@@ -1869,7 +1671,7 @@ public sealed class DartController : IDisposable {
     }, ct);
     public Task<Dictionary<string, int?>> TestAllNodesDelayAsync(
         Action<string, int?>? onNodeTested = null, CancellationToken ct = default) =>
-        Operations.RunLatestAsync(ProbeAndTestLane, async opCt => {
+        _runtime.RunProbeAsync(async opCt => {
             var res = new Dictionary<string, int?>(ScOrd); if (!IsCoreRunning) return res;
             var gen = CurrentCoreGeneration;
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(opCt, LoopCt); var tct = linked.Token;
@@ -1999,7 +1801,7 @@ public sealed class DartController : IDisposable {
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var cancelNow = false;
         lock (gate) {
-            if (_shuttingDown) cancelNow = true;
+            if (_runtime.ShuttingDown) cancelNow = true;
             else {
                 if (!map.TryGetValue(id, out var list)) map[id] = list = [];
                 list.Add(cts);
@@ -2059,13 +1861,13 @@ public sealed class DartController : IDisposable {
             if (Store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedObjectGeneration)
                 History.Save(rollback);
             throw;
-        } catch (OperationCanceledException) when (_shuttingDown) { throw; }
+        } catch (OperationCanceledException) when (_runtime.ShuttingDown) { throw; }
         catch (Exception primaryEx) {
             var rolledBack = Store.TryRollbackSubscriptionContent(
                 id, expectedObjectGeneration, expectedCommittedContentRevision, rollback, out _);
             if (!rolledBack) { RaiseStateChanged(); throw; }
             Exception? recEx = null;
-            if (!_shuttingDown && (_coreIntended || Core.IsRunning)) {
+            if (!_runtime.ShuttingDown && (_runtime.CoreIntended || Core.IsRunning)) {
                 using var recCts = CreateRecoveryCts(15_000);
                 try {
                     if (!Core.IsRunning) await CA(StartCoreAsync(recCts.Token));
@@ -2122,14 +1924,14 @@ public sealed class DartController : IDisposable {
                 requiresActiveProfile: expectedTargetActive != null);
             using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
             try {
-                if (wasRun) await CA(StopCoreUnlockedAsync(false));
+                if (wasRun) await CA(_runtime.StopUnlockedAsync(false));
                 try {
                     await CA(Task.Run(() => Backups.CommitPreparedRestore(prepared), CancellationToken.None));
                     Try(() => Transactions.UpdatePhase(jRec.TransactionId, "CommittedIndex"));
                 } catch (Exception commitEx) {
                     Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
                     Exception? recEx = null;
-                    if (wasRun && !Core.IsRunning && !_shuttingDown) {
+                    if (wasRun && !Core.IsRunning && !_runtime.ShuttingDown) {
                         using var recCts = CreateRecoveryCts(15_000);
                         try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); }
                         catch (Exception ex) { recEx = ex; }
@@ -2167,12 +1969,12 @@ public sealed class DartController : IDisposable {
                     if (GetEffectiveActiveProfile() != null) {
                         try { await CA(StartCoreUnlockedAsync(opCt, !r.EnableTun && r.AutoSetSystemProxy)); }
                         catch (Exception sx) {
-                            if (!Core.IsRunning) { _coreIntended = false; RuntimeState = CoreRuntimeState.Faulted; }
+                            if (!Core.IsRunning) { _runtime.CoreIntended = false; RuntimeState = CoreRuntimeState.Faulted; }
                             startErr = HasText(sx.Message) ? sx.Message : "Core failed to start after backup restore.";
                             _applyTracker.SetState(RuntimeConsistencyState.SavedNotApplied, startErr);
                         }
                     } else {
-                        _coreIntended = false;
+                        _runtime.CoreIntended = false;
                         if (Store.LastRunning) Store.LastRunning = false;
                         RuntimeState = CoreRuntimeState.Stopped;
                         _applyTracker.SetState(RuntimeConsistencyState.Synced, null);
@@ -2260,7 +2062,7 @@ public sealed class DartController : IDisposable {
             var targetSub = fallbackSub ?? (Store.ActiveSubId != null ? Store.GetSubscription(Store.ActiveSubId) : null);
             var enabledCustom = Store.ListCustomNodes().Where(static c => c.Enabled).ToList();
             if (BuildEffectiveProfile(targetSub, enabledCustom) == null) {
-                if (IsCoreRunning) await CA(StopCoreUnlockedAsync(true));
+                if (IsCoreRunning) await CA(_runtime.StopUnlockedAsync(true));
                 _applyTracker.MarkRolledBack(Msg("Change failed; core stopped because no active profile remains.",
                     "变更失败，因当前无有效配置已停止内核。"));
                 if (jTxId != null) Try(() => Transactions.Complete(jTxId));
@@ -2268,12 +2070,11 @@ public sealed class DartController : IDisposable {
                 RaiseStateChanged();
                 return;
             }
-            var (effPrev, builtPrev, snapPrev) = await CA(BuildPreparedCandidateConfigAsync(
+            var prepPrev = await CA(BuildPreparedApplyAsync(
                 targetSub, s, candidatePinOverride: pinOverride, useExplicitPin: useExplicitPin,
                 validateWithCore: false, ct: recCts.Token));
-            await CA(ReloadOrRestartCandidateUnlockedAsync(
-                effPrev, s, builtPrev, snapPrev, recCts.Token, wasSys, closeConns: true,
-                candidatePinOverride: pinOverride, useExplicitPin: useExplicitPin, allowHotReloadWithPreserve: true,
+            await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                prepPrev, recCts.Token, wasSys, closeConns: true, allowHotReloadWithPreserve: true,
                 completePendingRecovery: false));
             _applyTracker.MarkRolledBack(Msg("Change failed and was rolled back to the previous configuration.",
                 "变更应用失败，已回滚至原配置。"));
@@ -2333,7 +2134,7 @@ public sealed class DartController : IDisposable {
                         MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return s0!;
                     }
                     var s = Cfg;
-                    var (effCand, builtCand, inputSnap) = await CA(BuildPreparedCandidateConfigAsync(
+                    var prepCand = await CA(BuildPreparedApplyAsync(
                         cand, s, validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt));
                     var wasSys = HasSysProxy;
                     var reqSeq = _applyTracker.NextRequestSeq();
@@ -2345,11 +2146,10 @@ public sealed class DartController : IDisposable {
                         ConfigApplyTicket appliedTicket;
                         try {
                             await CA(CancelAuxLanesAsync());
-                            appliedTicket = await CA(ReloadOrRestartCandidateUnlockedAsync(
-                                effCand, s, builtCand, inputSnap, opCt, null, closeConns: false,
-                                reqSeq: reqSeq, confirmApplied: false));
+                            appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                                prepCand, opCt, null, closeConns: false, reqSeq: reqSeq, confirmApplied: false));
                         } catch (Exception applyEx) {
-                            if (!_shuttingDown) {
+                            if (!_runtime.ShuttingDown) {
                                 Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
                                 await CA(CompensateActiveKernelUnlockedAsync(
                                     null, Cfg, wasSys, applyEx, jRec.TransactionId, releaseInFlight: txScope.Dispose));
@@ -2377,7 +2177,7 @@ public sealed class DartController : IDisposable {
                             RaiseStateChanged();
                             return saved!;
                         } catch (Exception commitEx) {
-                            if (!_shuttingDown) {
+                            if (!_runtime.ShuttingDown) {
                                 Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
                                 await CA(CompensateActiveKernelUnlockedAsync(
                                     null, Cfg, wasSys, commitEx, jRec.TransactionId, releaseInFlight: txScope.Dispose));
@@ -2457,13 +2257,12 @@ public sealed class DartController : IDisposable {
                 EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
                 return;
             }
-            HydratedSubscription effB; BuiltCoreConfig builtB; ConfigInputSnapshot inputSnapB; AppSettings s;
+            PreparedKernelApply prepB;
             var pinForB = prevPin != null && HasText(prevPin.ProfileId) && Eq(prevPin.ProfileId, id) ? prevPin : null;
             try {
                 var subB = Store.GetSubscription(id) ?? throw new KeyNotFoundException("Subscription not found.");
-                s = Cfg;
-                (effB, builtB, inputSnapB) = await CA(BuildPreparedCandidateConfigAsync(
-                    subB, s, candidatePinOverride: pinForB, useExplicitPin: true,
+                prepB = await CA(BuildPreparedApplyAsync(
+                    subB, Cfg, candidatePinOverride: pinForB, useExplicitPin: true,
                     validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt));
             } catch (Exception ex) {
                 EndTxLog(txId, "ActivateProfile",
@@ -2474,14 +2273,13 @@ public sealed class DartController : IDisposable {
             var prevHash = prevId != null ? Store.GetSubscriptionMetadata(prevId)?.ConfigHash : null;
             var reqSeq = _applyTracker.NextRequestSeq();
             var jRec = Transactions.Begin("ActivateProfile", id, prevId, id, "ApplyingExternal",
-                previousRevision: prevHash, targetRevision: effB.ConfigHash, requiresActiveProfile: true);
+                previousRevision: prevHash, targetRevision: prepB.Profile.ConfigHash, requiresActiveProfile: true);
             using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
             var storeCommitted = false;
             try {
                 await CA(CancelAuxLanesAsync());
-                var appliedTicket = await CA(ReloadOrRestartCandidateUnlockedAsync(
-                    effB, s, builtB, inputSnapB, opCt, null, closeConns: true,
-                    candidatePinOverride: pinForB, useExplicitPin: true, reqSeq: reqSeq, confirmApplied: false));
+                var appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                    prepB, opCt, null, closeConns: true, reqSeq: reqSeq, confirmApplied: false));
                 opCt.ThrowIfCancellationRequested();
                 Store.CommitProfileActivation(id);
                 storeCommitted = true;
@@ -2493,7 +2291,7 @@ public sealed class DartController : IDisposable {
                 RaiseStateChanged();
                 EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
             } catch (Exception primaryEx) {
-                if (_shuttingDown) { Try(() => Transactions.Complete(jRec.TransactionId)); throw; }
+                if (_runtime.ShuttingDown) { Try(() => Transactions.Complete(jRec.TransactionId)); throw; }
                 Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
                 if (storeCommitted) {
                     Try(() => {
@@ -2557,24 +2355,6 @@ public sealed class DartController : IDisposable {
         }
         return items;
     }
-    private async Task ApplyInitialPolicyGroupSelectionsAsync(
-        HydratedSubscription prof, AppSettings s, BuiltCoreConfig built, CancellationToken ct) {
-        var liveSelect = new HashSet<string>(ScOrd);
-        if (!s.UseBuiltinRules && prof.PolicyGroups.Count > 0) {
-            List<(string Group, string Target)> pending = [];
-            foreach (var g in built.ExpandedGroups) {
-                if (g.Type != "select") continue;
-                var ov = built.EffectiveOverrides.GetValueOrDefault(g.Name, "source"); if (ov == "source") liveSelect.Add(g.Name);
-                var first = g.Members.FirstOrDefault();
-                var mapped = ResolveOvOut(ov, !string.IsNullOrEmpty(g.Default) ? g.Default : first);
-                if (!string.IsNullOrEmpty(mapped) && !Eq(mapped, first)) pending.Add((g.Name, mapped));
-            }
-            if (pending.Count > 0) await CA(RunBoundedAsync(pending, 8, ct,
-                async it => { await CA(SelectProxySafeAsync(it.Group, it.Target, ct, true)); return 0; }));
-        }
-        lock (_liveGroupsGate) _liveRoutedSelectGroups = liveSelect;
-    }
-
     public Task SetPolicyGroupOverrideAsync(string groupName, string mode, CancellationToken ct = default) =>
         RunRoutingOrRestartAsync(async opCt => {
             opCt.ThrowIfCancellationRequested();
@@ -2584,8 +2364,7 @@ public sealed class DartController : IDisposable {
                 SetCfg(x => x.RuleOverrides[groupName] = mode);
                 MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return false;
             }
-            bool isLive; lock (_liveGroupsGate) isLive = _liveRoutedSelectGroups.Contains(groupName);
-            if (IsCoreRunning && isLive) {
+            if (IsCoreRunning && _runtime.IsLiveRoutedSelectGroup(groupName)) {
                 var (gen, revBefore) = (CurrentCoreGeneration, Store.SettingsRevision);
                 var candS = prevS.Clone(); candS.RuleOverrides[groupName] = mode;
                 var target = ResolveOvOut(mode, null) ?? ResolveSavedOutboundForPolicyGroup(groupName, candS);
@@ -2623,7 +2402,7 @@ public sealed class DartController : IDisposable {
             var hadPrev = prevS.RuleGroupSelections.TryGetValue(groupName, out var prevOut);
             if (!IsCoreRunning) {
                 SetCfg(s => s.RuleGroupSelections[groupName] = outbound);
-                if (_coreIntended) return true;
+                if (_runtime.CoreIntended) return true;
                 MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return false;
             }
             var (gen, revBefore) = (CurrentCoreGeneration, Store.SettingsRevision);
@@ -2653,7 +2432,7 @@ public sealed class DartController : IDisposable {
         if (!ActiveOrIntended) { MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return saved; }
         try { await CA(RestartCoreIfRunningAsync(ct)); return saved; }
         catch (OperationSupersededException) { throw; }
-        catch (OperationCanceledException) when (_shuttingDown) { throw; }
+        catch (OperationCanceledException) when (_runtime.ShuttingDown) { throw; }
         catch (Exception primaryEx) {
             if (Store.StoreEpoch == epochAfter && Store.LocalRulesRevision == revAfter) {
                 Try(() => { if (prev != null) Store.SaveLocalRule(prev); else Store.RemoveLocalRule(saved.Id); });
@@ -2670,7 +2449,7 @@ public sealed class DartController : IDisposable {
         if (!ActiveOrIntended) { MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return true; }
         try { await CA(RestartCoreIfRunningAsync(ct)); return true; }
         catch (OperationSupersededException) { throw; }
-        catch (OperationCanceledException) when (_shuttingDown) { throw; }
+        catch (OperationCanceledException) when (_runtime.ShuttingDown) { throw; }
         catch (Exception primaryEx) {
             if (Store.StoreEpoch == epochAfter && Store.LocalRulesRevision == revAfter) {
                 Try(() => Store.SaveLocalRule(prev));
@@ -2691,7 +2470,7 @@ public sealed class DartController : IDisposable {
         if (!affectsRuntime) { RaiseStateChanged(); return saved; }
         try { await CA(RestartCoreIfRunningAsync(ct)); return saved; }
         catch (OperationSupersededException) { throw; }
-        catch (OperationCanceledException) when (_shuttingDown) { throw; }
+        catch (OperationCanceledException) when (_runtime.ShuttingDown) { throw; }
         catch (Exception primaryEx) {
             var cur = Store.ListCustomRuleSets().FirstOrDefault(c => Eq(c.Id, saved.Id));
             if (Store.StoreEpoch == epochAfter && cur != null && cur.ObjectGeneration == saved.ObjectGeneration
@@ -2713,7 +2492,7 @@ public sealed class DartController : IDisposable {
         if (prev?.Enabled != true) { RaiseStateChanged(); return true; }
         try { await CA(RestartCoreIfRunningAsync(ct)); return true; }
         catch (OperationSupersededException) { throw; }
-        catch (OperationCanceledException) when (_shuttingDown) { throw; }
+        catch (OperationCanceledException) when (_runtime.ShuttingDown) { throw; }
         catch (Exception primaryEx) {
             if (Store.StoreEpoch == epochAfter && Store.ListCustomRuleSets().All(c => !Eq(c.Id, id))) {
                 Try(() => Store.SaveCustomRuleSet(prev));
@@ -2763,7 +2542,7 @@ public sealed class DartController : IDisposable {
                 else {
                     try { await CA(RestartCoreIfRunningAsync(rct)); }
                     catch (OperationSupersededException) { throw; }
-                    catch (OperationCanceledException) when (_shuttingDown) { throw; }
+                    catch (OperationCanceledException) when (_runtime.ShuttingDown) { throw; }
                     catch (Exception primaryEx) {
                         var rolled = Store.TryRollbackCustomRuleSetContent(
                             id, saved.ObjectGeneration, saved.ContentRevision, prev!, out _);
@@ -2802,21 +2581,23 @@ public sealed class DartController : IDisposable {
         _lastPhysNetKey = SmartSelectionEngine.ComputeNetworkFingerprint();
         if (!_netAddrSub) Try(() => { NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged; _netAddrSub = true; });
         var firstAuto = true;
-        _ = Task.Run(() => RunTrafficLoopAsync(tok), tok);
-        _ = Task.Run(() => RunPeriodicSweepAsync(150, GAuto, async (deep, off, maxB, ct) => {
-            var full = firstAuto && !deep && !off; firstAuto = false;
-            return await RunAutoSweepAsync(full, ct, maxB, off ? 2_400_000L : deep ? 900_000L : AutoNodeSelector.DefaultSampleTtlMs);
-        }, run => !run ? 300_000 : _isDisplayOff ? 900_000 : _isDeepSleep ? (_isLowPower ? 300_000 : 180_000)
-            : Store.SelectedNode == GAuto ? (_isLowPower ? 120_000 : 60_000) : 240_000, tok), tok);
-        _ = Task.Run(() => RunPeriodicSweepAsync(300, GSmart, async (_, off, maxB, ct) => {
-            var fail = await PollDialFeedbackOnceAsync(ct); var last = Volatile.Read(ref _lastSmartSweepTick);
-            if (off && !fail && last != 0 && Environment.TickCount64 - last < 900_000) return false;
-            if (!await RunSmartSweepAsync(last == 0, ct, maxB, last == 0 || fail ? 15_000 : 0)) return false;
-            Volatile.Write(ref _lastSmartSweepTick, Environment.TickCount64); return true;
-        }, run => !run ? 300_000 : _isDisplayOff ? 180_000 : Store.SelectedNode != GSmart ? 240_000
-            : Smart.GetRecommendedSweepIntervalMs(Store.GetNodeOverride() != null) is var rec && _isDeepSleep
-                ? (rec <= 30_000 ? 30_000 : Math.Max(rec, _isLowPower ? 300_000 : 180_000))
-                : (_isLowPower && rec > 30_000 ? Math.Max(rec, 120_000) : rec), tok), tok);
+        using (ExecutionContext.SuppressFlow()) {
+            _ = Task.Run(() => RunTrafficLoopAsync(tok), tok);
+            _ = Task.Run(() => RunPeriodicSweepAsync(150, GAuto, async (deep, off, maxB, ct) => {
+                var full = firstAuto && !deep && !off; firstAuto = false;
+                return await RunAutoSweepAsync(full, ct, maxB, off ? 2_400_000L : deep ? 900_000L : AutoNodeSelector.DefaultSampleTtlMs);
+            }, run => !run ? 300_000 : _isDisplayOff ? 900_000 : _isDeepSleep ? (_isLowPower ? 300_000 : 180_000)
+                : Store.SelectedNode == GAuto ? (_isLowPower ? 120_000 : 60_000) : 240_000, tok), tok);
+            _ = Task.Run(() => RunPeriodicSweepAsync(300, GSmart, async (_, off, maxB, ct) => {
+                var fail = await PollDialFeedbackOnceAsync(ct); var last = Volatile.Read(ref _lastSmartSweepTick);
+                if (off && !fail && last != 0 && Environment.TickCount64 - last < 900_000) return false;
+                if (!await RunSmartSweepAsync(last == 0, ct, maxB, last == 0 || fail ? 15_000 : 0)) return false;
+                Volatile.Write(ref _lastSmartSweepTick, Environment.TickCount64); return true;
+            }, run => !run ? 300_000 : _isDisplayOff ? 180_000 : Store.SelectedNode != GSmart ? 240_000
+                : Smart.GetRecommendedSweepIntervalMs(Store.GetNodeOverride() != null) is var rec && _isDeepSleep
+                    ? (rec <= 30_000 ? 30_000 : Math.Max(rec, _isLowPower ? 300_000 : 180_000))
+                    : (_isLowPower && rec > 30_000 ? Math.Max(rec, 120_000) : rec), tok), tok);
+        }
     }
     private async Task RunPeriodicSweepAsync(int initMs, string group,
         Func<bool, bool, int?, CancellationToken, Task<bool>> sweep, Func<bool, int> delay, CancellationToken tok) =>
@@ -2862,22 +2643,19 @@ public sealed class DartController : IDisposable {
 
     internal bool HasPendingPowerResumeForTest => Volatile.Read(ref _pendingPowerResume) != 0;
     internal void AttachMockRunningCoreForTest(int apiPort, bool initTopology = false) {
-        Api.Configure(apiPort, ""); _forceCoreRunningForTest = true;
-        var gen = Interlocked.Increment(ref _coreGen);
+        var gen = _runtime.AttachMockRunningCoreForTest(apiPort, initTopology ? Cfg : null);
         Interlocked.Exchange(ref _runtimeLoopsCts, new CancellationTokenSource());
         _lastPhysNetKey = SmartSelectionEngine.ComputeNetworkFingerprint();
         Volatile.Write(ref _coreStartedMs, Environment.TickCount64 - 10_000);
-        RuntimeState = CoreRuntimeState.Running;
         var desired = CaptureCurrentDesiredSnapshot();
         var (stamped, _) = _applyTracker.SyncDesired(desired);
         var ticket = _applyTracker.CreateTicket(stamped, GetEffectiveActiveProfile(), gen);
         _applyTracker.TryConfirmApplied(ticket, gen, desired, IsEn, out _, out _);
-        if (initTopology) _runningTopology = CaptureTopo(Cfg);
     }
 
-    public void NotifySystemPowerResume() { if (!_shuttingDown && IsCoreRunning) ScheduleNetworkRecovery("system resume", true, 1800); }
+    public void NotifySystemPowerResume() { if (!_runtime.ShuttingDown && IsCoreRunning) ScheduleNetworkRecovery("system resume", true, 1800); }
     private void OnNetworkAddressChanged(object? _, EventArgs __)
-        { if (!_shuttingDown && IsCoreRunning) ScheduleNetworkRecovery("network change", false, 1500); }
+        { if (!_runtime.ShuttingDown && IsCoreRunning) ScheduleNetworkRecovery("network change", false, 1500); }
     internal static bool ShouldExecuteNetworkRecovery(
         bool isPowerResume, string previousPhysicalKey, string currentPhysicalKey,
         long nowMs, long coreStartedAtMs, long lastRecoveryCompletedAtMs) =>
@@ -2896,7 +2674,7 @@ public sealed class DartController : IDisposable {
             if (!IsSameRunningGeneration(gen) || Volatile.Read(ref _recoverySeq) != seq) return;
             await _recoveryLock.WaitAsync(lct);
             try {
-                if (!IsSameRunningGeneration(gen) || Operations.IsLaneBusy(CoreLifecycleLane)
+                if (!IsSameRunningGeneration(gen) || _runtime.IsLifecycleBusy
                     || Volatile.Read(ref _recoverySeq) != seq) return;
                 var (nowMs, curKey) = (Environment.TickCount64, SmartSelectionEngine.ComputeNetworkFingerprint());
                 var effResume = isPowerResume || Volatile.Read(ref _pendingPowerResume) != 0;
@@ -2949,7 +2727,7 @@ public sealed class DartController : IDisposable {
         Store.SetNodeOverride(null); _overrideFailStreak = 0; return false;
     }
     private async Task<bool> RunSweepGuardedAsync(CancellationToken ct, Func<List<ProxyNode>, long, Task> body, int waitMs = 0) {
-        if (!IsCoreRunning || _shuttingDown || !await CA(_sweepLock.WaitAsync(waitMs, ct))) return false;
+        if (!IsCoreRunning || _runtime.ShuttingDown || !await CA(_sweepLock.WaitAsync(waitMs, ct))) return false;
         var gen = CurrentCoreGeneration;
         try {
             if (!IsSameRunningGeneration(gen) || await CA(GetRoutableSweepNodesAsync(ct)) is not { Count: > 0 } nodes
@@ -3035,7 +2813,7 @@ public sealed class DartController : IDisposable {
             }
         }), tok);
         _ = Task.Run(() => TryAsync(async () => {
-            await Task.Delay(TimeSpan.FromSeconds(30), tok); if (_shuttingDown) return;
+            await Task.Delay(TimeSpan.FromSeconds(30), tok); if (_runtime.ShuttingDown) return;
             var ((geoUpd, geoAtt), now) = (Store.GetGeoTimestamps(), NowMs());
             if (geoUpd == 0 && Core.EnsureAndCheckGeoData()) Store.SetGeoTimestamps(updatedAt: geoUpd = now);
             if (now - geoUpd >= 7L * 86400 * 1000 && now - geoAtt >= 6L * 3600 * 1000)
@@ -3043,25 +2821,25 @@ public sealed class DartController : IDisposable {
         }), tok);
     }
     private void OnCoreUnexpectedExit(int code) {
-        var exitGen = Volatile.Read(ref _coreGen);
-        bool IsStale() => _shuttingDown || Volatile.Read(ref _coreGen) != exitGen || Core.IsRunning;
-        _ = Task.Run(async () => {
-            if (_shuttingDown) return;
+        var exitGen = CurrentCoreGeneration;
+        bool IsStale() => _runtime.ShuttingDown || CurrentCoreGeneration != exitGen || Core.IsRunning;
+        using (ExecutionContext.SuppressFlow()) _ = Task.Run(async () => {
+            if (_runtime.ShuttingDown) return;
             bool wasSys = false; var attempt = 0;
             try {
-                using (await Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, ct: Operations.ShutdownToken)) {
+                await _runtime.RunExclusiveLifecycleAsync(async _ => {
                     if (IsStale()) return;
                     RuntimeState = CoreRuntimeState.Faulted; ClearAppliedState();
-                    wasSys = HasSysProxy; await TeardownStoppedAsync(false); var now = NowMs();
+                    wasSys = HasSysProxy; await _runtime.TeardownStoppedUnlockedAsync(false); var now = NowMs();
                     lock (_crashLock) {
                         while (_crashTimestamps.Count > 0 && now - _crashTimestamps.Peek() > 120_000) _crashTimestamps.Dequeue();
                         if (_crashTimestamps.Count < 3) { _crashTimestamps.Enqueue(now); attempt = _crashTimestamps.Count; }
                     }
-                }
+                }, ct: Operations.ShutdownToken);
             } catch (OperationCanceledException) { return; }
             RaiseStateChanged();
             if (attempt <= 0) {
-                _coreIntended = false;
+                _runtime.CoreIntended = false;
                 RuntimeState = CoreRuntimeState.Faulted;
                 var msg = Msg($"Core stopped unexpectedly (code {code}); auto-restart paused after repeated crashes.",
                     $"内核意外停止（退出码 {code}），连续异常已暂停自动重启。");
@@ -3074,16 +2852,17 @@ public sealed class DartController : IDisposable {
             RaiseToast(Msg($"Core stopped unexpectedly (code {code}); recovering automatically ({attempt}/3)...",
                 $"内核意外停止（退出码 {code}），正在自动恢复（{attempt}/3）..."), true);
             try { await Task.Delay(backoff, Operations.ShutdownToken); } catch (OperationCanceledException) { return; }
-            if (_shuttingDown || Volatile.Read(ref _coreGen) != exitGen) return;
+            if (_runtime.ShuttingDown || CurrentCoreGeneration != exitGen) return;
             try {
-                using var guard = await Operations.AcquireCancellableGuardAsync(CoreLifecycleLane, ct: Operations.ShutdownToken);
-                if (IsStale()) return;
-                RuntimeState = CoreRuntimeState.Recovering;
-                await StartCoreUnlockedAsync(guard?.Token ?? Operations.ShutdownToken, wasSys);
-                Log($"Auto-recovery attempt {attempt}/3 succeeded.");
-                RaiseToast(Msg("Core recovered automatically.", "内核已自动恢复运行。"), false);
+                await _runtime.RunCancellableLifecycleAsync(async guardCt => {
+                    if (IsStale()) return;
+                    RuntimeState = CoreRuntimeState.Recovering;
+                    await StartCoreUnlockedAsync(guardCt, wasSys);
+                    Log($"Auto-recovery attempt {attempt}/3 succeeded.");
+                    RaiseToast(Msg("Core recovered automatically.", "内核已自动恢复运行。"), false);
+                }, ct: Operations.ShutdownToken);
             } catch (OperationCanceledException) { } catch (Exception ex) {
-                _coreIntended = false;
+                _runtime.CoreIntended = false;
                 RuntimeState = CoreRuntimeState.Faulted;
                 _applyTracker.SetState(RuntimeConsistencyState.RecoveryRequired, ex.Message);
                 Log($"Auto-recovery attempt {attempt}/3 failed: {Toolbox.RedactForExport(ex.Message)}");
@@ -3101,17 +2880,17 @@ public sealed class DartController : IDisposable {
         Fu.WriteTextAtomic(SessionPath, JsonSerializer.Serialize(s, Jc.Compact.ActiveSessionInfo));
     });
     public void EmergencySessionEnd(bool isCrash = true) {
-        _shuttingDown = true; SystemProxy.BeginShutdown(); SystemProxy.RestoreSyncIfOursEmergency(!isCrash);
+        _runtime.ShuttingDown = true; SystemProxy.BeginShutdown(); SystemProxy.RestoreSyncIfOursEmergency(!isCrash);
         Core.EmergencyKillSync(); Try(() => Volatile.Read(ref _smart)?.Flush()); if (!isCrash) Fu.TryDelete(SessionPath);
     }
     public async Task ShutdownAsync() {
-        (_shuttingDown, _coreIntended, _forceCoreRunningForTest) = (true, false, false);
+        _runtime.BeginShutdownState();
         CancelSubscriptionRefreshes();
         CancelCrsRefreshes();
         await CA(Operations.BeginShutdownAsync());
         if (Interlocked.Exchange(ref _bgTimersCts, null) is { } oldBg) { await CA(TryAsync(oldBg.CancelAsync)); oldBg.Dispose(); }
         StopRuntimeLoops(); SystemProxy.BeginShutdown();
-        using var guard = await CA(TryAsync(() => Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, true, 5000)));
+        using var guard = await CA(TryAsync(() => _runtime.AcquireExclusiveLifecycleGuardAsync(true, 5000)));
         var (owned, restore) = Store.GetSystemProxyOwnership();
         if (!string.IsNullOrEmpty(owned)) {
             var restored = false;
@@ -3128,7 +2907,7 @@ public sealed class DartController : IDisposable {
             }
         }
         await CA(Core.StopAsync()); await CA(Core.ShutdownHelperAsync());
-        RuntimeState = CoreRuntimeState.Stopped; ClearAppliedState();
+        _runtime.FinishShutdownState();
         Volatile.Read(ref _smart)?.Flush(); Fu.TryDelete(SessionPath);
     }
 

@@ -2256,4 +2256,407 @@ public sealed class ModernizationAndCoordinatorTests
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
+
+    private static HydratedSubscription CreateSimpleRuntimeSub(string id = "sub-rt", string nodeName = "HK-01") => new()
+    {
+        Id = id,
+        Name = "Runtime Test",
+        Format = "clash",
+        Nodes =
+        [
+            new ProxyNode
+            {
+                Name = nodeName,
+                Type = "trojan",
+                Server = "hk.example.com",
+                Port = 443,
+                Password = "pw"
+            }
+        ]
+    };
+
+    [Fact]
+    public async Task RuntimeService_SingleEntryLifecycleSerialization_SupersedesStaleAndBlocksReentrancy()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-rt-serial-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var proxyBackend = new MockSystemProxyBackend();
+            using var ctrl = new DartController(tempDir, bundledBinDirectory: tempDir, proxyBackend: proxyBackend);
+            var sub = CreateSimpleRuntimeSub();
+            ctrl.Store.SaveSubscription(sub, makeActiveIfNone: true);
+            ctrl.AttachMockRunningCoreForTest(apiPort: 29101, initTopology: true);
+
+            // 1. Nested re-entry into CoreLifecycleLane throws immediately (no deadlock) and preserves lane health
+            Assert.False(ctrl.Runtime.IsInLifecycleLane);
+            await ctrl.Runtime.RunLifecycleAsync(async _ =>
+            {
+                Assert.True(ctrl.Runtime.IsInLifecycleLane);
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    ctrl.Runtime.RunLifecycleAsync(_ => Task.CompletedTask));
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    ctrl.Runtime.RunExclusiveStopAsync(false));
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    ctrl.Runtime.AcquireExclusiveLifecycleGuardAsync());
+            });
+            Assert.Equal(3, ctrl.Runtime.ReentrancyViolationCount);
+            Assert.False(ctrl.Runtime.IsInLifecycleLane);
+            Assert.False(ctrl.Runtime.IsLifecycleBusy);
+
+            // 2. Concurrent RestartCoreIfRunningAsync: older superseded cleanly, newer executes once with zero nesting
+            var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var firstCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var activeReloads = 0;
+            var maxConcurrentReloads = 0;
+            var completedReloads = 0;
+            var callIndex = 0;
+            var entryBefore = ctrl.Runtime.LifecycleEntryCount;
+            var violationsBefore = ctrl.Runtime.ReentrancyViolationCount;
+
+            ctrl.HotReloadTestHook = async (_, _, _, ct) =>
+            {
+                Assert.True(ctrl.Runtime.IsInLifecycleLane);
+                var idx = Interlocked.Increment(ref callIndex);
+                var cur = Interlocked.Increment(ref activeReloads);
+                int prev;
+                do { prev = Volatile.Read(ref maxConcurrentReloads); }
+                while (cur > prev && Interlocked.CompareExchange(ref maxConcurrentReloads, cur, prev) != prev);
+                try
+                {
+                    if (idx == 1)
+                    {
+                        firstEntered.TrySetResult();
+                        try { await Task.Delay(TimeSpan.FromSeconds(10), ct); }
+                        catch (OperationCanceledException)
+                        {
+                            firstCancelled.TrySetResult();
+                            throw;
+                        }
+                    }
+                    Interlocked.Increment(ref completedReloads);
+                    return true;
+                }
+                finally { Interlocked.Decrement(ref activeReloads); }
+            };
+
+            var t1 = ctrl.RestartCoreIfRunningAsync();
+            await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(ctrl.Runtime.IsLifecycleBusy);
+
+            var t2 = ctrl.RestartCoreIfRunningAsync();
+            await firstCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<OperationSupersededException>(() => t1);
+            await t2;
+
+            Assert.Equal(1, maxConcurrentReloads);
+            Assert.Equal(1, completedReloads);
+            Assert.Equal(2, ctrl.Runtime.HotReloadCallCount);
+            Assert.Equal(0, ctrl.Runtime.StartCallCount);
+            Assert.Equal(entryBefore + 2, ctrl.Runtime.LifecycleEntryCount);
+            Assert.Equal(violationsBefore, ctrl.Runtime.ReentrancyViolationCount);
+            Assert.False(ctrl.Runtime.IsLifecycleBusy);
+
+            // 3. Direct RuntimeService.ApplyCandidateAsync with 3 overlapping starts: middle queued request never runs
+            ctrl.HotReloadTestHook = null;
+            ctrl.Runtime.ForceCoreRunningForTest = false;
+            ctrl.Runtime.RunningTopology = null;
+            var start1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var start1Canceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var startedTag = new List<string>();
+            var entryBeforeApply = ctrl.Runtime.LifecycleEntryCount;
+            var startBeforeApply = ctrl.Runtime.StartCallCount;
+
+            ctrl.Runtime.StartCoreTestHook = async (prep, ct) =>
+            {
+                Assert.True(ctrl.Runtime.IsInLifecycleLane);
+                var tag = prep.Profile.Name;
+                lock (startedTag) startedTag.Add(tag);
+                if (tag == "Req-1")
+                {
+                    start1Entered.TrySetResult();
+                    try { await Task.Delay(TimeSpan.FromSeconds(10), ct); }
+                    catch (OperationCanceledException)
+                    {
+                        start1Canceled.TrySetResult();
+                        throw;
+                    }
+                }
+                ctrl.Runtime.ForceCoreRunningForTest = true;
+            };
+
+            async Task<PreparedKernelApply> MakePreparedAsync(string name, CancellationToken ct)
+            {
+                var p = CreateSimpleRuntimeSub(sub.Id);
+                p.Name = name;
+                var (_, built, snap) = await ctrl.BuildPreparedCandidateConfigAsync(p, ct: ct);
+                return new(p, snap.SettingsSnapshot, built, snap);
+            }
+
+            var a1 = ctrl.Runtime.ApplyCandidateAsync(ct => MakePreparedAsync("Req-1", ct));
+            await start1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var a2 = ctrl.Runtime.ApplyCandidateAsync(ct => MakePreparedAsync("Req-2", ct));
+            var a3 = ctrl.Runtime.ApplyCandidateAsync(ct => MakePreparedAsync("Req-3", ct));
+
+            await start1Canceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<OperationSupersededException>(() => a1);
+            await Assert.ThrowsAsync<OperationSupersededException>(() => a2);
+            var ticket3 = await a3;
+
+            Assert.NotNull(ticket3);
+            Assert.Equal("Req-3", ticket3!.EffectiveProfile?.Name);
+            lock (startedTag) Assert.Equal(["Req-1", "Req-3"], startedTag);
+            Assert.Equal(startBeforeApply + 2, ctrl.Runtime.StartCallCount);
+            Assert.Equal(entryBeforeApply + 2, ctrl.Runtime.LifecycleEntryCount);
+            Assert.Equal(violationsBefore, ctrl.Runtime.ReentrancyViolationCount);
+            Assert.Equal(CoreRuntimeState.Running, ctrl.RuntimeState);
+            Assert.False(ctrl.Runtime.IsLifecycleBusy);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task RuntimeService_HotReloadFallbackToRestart_RunsUnlockedInSameGuardAndAdvancesGeneration()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-rt-fallback-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var proxyBackend = new MockSystemProxyBackend();
+            using var ctrl = new DartController(tempDir, bundledBinDirectory: tempDir, proxyBackend: proxyBackend);
+            ctrl.Store.UpdateSettings(s => s.AutoSetSystemProxy = false);
+            ctrl.Store.SaveSubscription(CreateSimpleRuntimeSub(), makeActiveIfNone: true);
+            ctrl.AttachMockRunningCoreForTest(apiPort: 29102, initTopology: true);
+
+            var genBefore = ctrl.CurrentCoreGeneration;
+            Assert.True(ctrl.Runtime.IsSameRunningGeneration(genBefore));
+
+            var steps = new List<string>();
+            long entryAtReload = -1, entryAtStop = -1, entryAtStart = -1;
+            var entry0 = ctrl.Runtime.LifecycleEntryCount;
+            var reload0 = ctrl.Runtime.HotReloadCallCount;
+            var stop0 = ctrl.Runtime.StopCallCount;
+            var start0 = ctrl.Runtime.StartCallCount;
+
+            ctrl.HotReloadTestHook = (_, _, _, _) =>
+            {
+                Assert.True(ctrl.Runtime.IsInLifecycleLane);
+                entryAtReload = ctrl.Runtime.LifecycleEntryCount;
+                steps.Add("hot-reload");
+                return Task.FromResult(false);
+            };
+            ctrl.Runtime.StopCoreTestHook = () =>
+            {
+                Assert.True(ctrl.Runtime.IsInLifecycleLane);
+                Assert.Equal(CoreRuntimeState.Restarting, ctrl.RuntimeState);
+                entryAtStop = ctrl.Runtime.LifecycleEntryCount;
+                steps.Add("stop");
+                ctrl.Runtime.ForceCoreRunningForTest = false;
+                return Task.CompletedTask;
+            };
+            ctrl.Runtime.StartCoreTestHook = (_, _) =>
+            {
+                Assert.True(ctrl.Runtime.IsInLifecycleLane);
+                Assert.Equal(CoreRuntimeState.Restarting, ctrl.RuntimeState);
+                entryAtStart = ctrl.Runtime.LifecycleEntryCount;
+                steps.Add("start");
+                ctrl.Runtime.ForceCoreRunningForTest = true;
+                return Task.CompletedTask;
+            };
+
+            await ctrl.RestartCoreIfRunningAsync();
+
+            var genAfter = ctrl.CurrentCoreGeneration;
+            Assert.Equal(["hot-reload", "stop", "start"], steps);
+            Assert.Equal(entry0 + 1, ctrl.Runtime.LifecycleEntryCount);
+            Assert.Equal(entry0 + 1, entryAtReload);
+            Assert.Equal(entry0 + 1, entryAtStop);
+            Assert.Equal(entry0 + 1, entryAtStart);
+            Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+            Assert.Equal(reload0 + 1, ctrl.Runtime.HotReloadCallCount);
+            Assert.Equal(stop0 + 1, ctrl.Runtime.StopCallCount);
+            Assert.Equal(start0 + 1, ctrl.Runtime.StartCallCount);
+            Assert.True(genAfter >= genBefore + 2, $"Expected generation to advance across stop+start: {genBefore} -> {genAfter}");
+            Assert.False(ctrl.Runtime.IsSameRunningGeneration(genBefore));
+            Assert.True(ctrl.Runtime.IsSameRunningGeneration(genAfter));
+            Assert.Equal(CoreRuntimeState.Running, ctrl.RuntimeState);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
+            Assert.False(ctrl.Runtime.IsLifecycleBusy);
+
+            // Stale ticket targeting pre-restart generation must be rejected
+            var staleTicket = ctrl.BeginApplyTicketForTest(targetCoreGen: genBefore);
+            Assert.False(ctrl.TryCommitAppliedTicketForTest(staleTicket));
+
+            // Topology change (MixedPort changed) skips hot-reload and restarts once inside a single outer lifecycle guard
+            steps.Clear();
+            var entryBeforeTopo = ctrl.Runtime.LifecycleEntryCount;
+            var reloadBeforeTopo = ctrl.Runtime.HotReloadCallCount;
+            var genBeforeTopo = ctrl.CurrentCoreGeneration;
+            ctrl.Store.UpdateSettings(s => s.MixedPort = 17899);
+
+            await ctrl.RestartCoreIfRunningAsync();
+
+            Assert.Equal(["stop", "start"], steps);
+            Assert.Equal(entryBeforeTopo + 1, ctrl.Runtime.LifecycleEntryCount);
+            Assert.Equal(reloadBeforeTopo, ctrl.Runtime.HotReloadCallCount);
+            Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+            Assert.Equal(17899, ctrl.Runtime.RunningTopology?.Mixed);
+            Assert.False(ctrl.Runtime.IsSameRunningGeneration(genBeforeTopo));
+            Assert.True(ctrl.Runtime.IsSameRunningGeneration(ctrl.CurrentCoreGeneration));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task RuntimeService_LiveRestPatchesAndCancellation_SkipLifecycleUnlessFallbackAndNeverLeakSemaphores()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-rt-livepatch-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var failNextPatch = 0;
+        var delayNextPatch = 0;
+        var patchDelayEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var patchDelayRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var patchCount = 0;
+        var selectCount = 0;
+        var reloadCount = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var firstLine = await ReadHttpRequestLineAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            if (firstLine.StartsWith("PATCH /configs ", StringComparison.Ordinal))
+                            {
+                                Interlocked.Increment(ref patchCount);
+                                if (Interlocked.Exchange(ref delayNextPatch, 0) == 1)
+                                {
+                                    patchDelayEntered.TrySetResult();
+                                    await patchDelayRelease.Task.WaitAsync(serverCts.Token);
+                                }
+                                if (Interlocked.Exchange(ref failNextPatch, 0) == 1)
+                                {
+                                    await WriteHttpResponseAsync(
+                                        client, stream, 500, "Internal Server Error", """{"message":"patch failed"}""", serverCts.Token);
+                                    return;
+                                }
+                            }
+                            else if (firstLine.StartsWith("PUT /proxies/", StringComparison.Ordinal))
+                            {
+                                Interlocked.Increment(ref selectCount);
+                            }
+                            else if (firstLine.StartsWith("PUT /configs?force=true ", StringComparison.Ordinal))
+                            {
+                                Interlocked.Increment(ref reloadCount);
+                            }
+
+                            await WriteHttpResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        try
+        {
+            var proxyBackend = new MockSystemProxyBackend();
+            using var ctrl = new DartController(tempDir, bundledBinDirectory: tempDir, proxyBackend: proxyBackend);
+            ctrl.Store.UpdateSettings(s => { s.EnableTun = true; s.ClashApiPort = port; });
+            ctrl.Store.SaveSubscription(CreateSimpleRuntimeSub(), makeActiveIfNone: true);
+            ctrl.AttachMockRunningCoreForTest(apiPort: port, initTopology: true);
+
+            var lifecycle0 = ctrl.Runtime.LifecycleEntryCount;
+            var livePatch0 = ctrl.Runtime.LivePatchCallCount;
+
+            // 1. All 4 live REST patches (SelectProxy, PatchMode, PatchLogLevel, PatchTunMtu) skip CoreLifecycleLane
+            await ctrl.SelectNodeAsync("HK-01");
+            await ctrl.SetClashModeAsync("direct");
+            await ctrl.SetClashModeAsync("global");
+            await ctrl.SetLogLevelAsync("debug");
+            var mtuHot = await ctrl.SetTunMtuAsync(1400);
+
+            Assert.True(mtuHot);
+            Assert.Equal(1400, ctrl.Runtime.RunningTopology?.Mtu);
+            Assert.Equal(lifecycle0, ctrl.Runtime.LifecycleEntryCount);
+            Assert.True(ctrl.Runtime.LivePatchCallCount - livePatch0 >= 6);
+            Assert.True(Volatile.Read(ref selectCount) >= 2);
+            Assert.True(Volatile.Read(ref patchCount) >= 4);
+            Assert.Equal(0, Volatile.Read(ref reloadCount));
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
+
+            // 2. Failing live patch escalates ONCE into CoreLifecycleLane fallback
+            Volatile.Write(ref failNextPatch, 1);
+            await ctrl.SetLogLevelAsync("warning");
+            Assert.Equal(lifecycle0 + 1, ctrl.Runtime.LifecycleEntryCount);
+            Assert.Equal(1, Volatile.Read(ref reloadCount));
+            Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+            Assert.False(ctrl.Runtime.IsLifecycleBusy);
+
+            // 3. Cancellation mid-flight on RoutingSelectionLane stops operation cleanly without leaking semaphore
+            Volatile.Write(ref delayNextPatch, 1);
+            using var routeCancelCts = new CancellationTokenSource();
+            var cancelledModeTask = ctrl.SetClashModeAsync("rule", routeCancelCts.Token);
+            await patchDelayEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            routeCancelCts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledModeTask);
+            patchDelayRelease.TrySetResult();
+
+            Assert.False(ctrl.Operations.IsLaneBusy(DartController.RoutingSelectionLane));
+            Assert.Equal("global", ctrl.Store.CurrentClashMode);
+            await ctrl.SetClashModeAsync("rule");
+            Assert.Equal("rule", ctrl.Store.CurrentClashMode);
+            Assert.False(ctrl.Operations.IsLaneBusy(DartController.RoutingSelectionLane));
+
+            // 4. Cancellation mid-flight on CoreLifecycleLane releases semaphore cleanly so next lifecycle op succeeds
+            var lifeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var lifeCancelCts = new CancellationTokenSource();
+            var cancelledLifeTask = ctrl.Runtime.RunLifecycleAsync(async ct =>
+            {
+                lifeEntered.TrySetResult();
+                await Task.Delay(TimeSpan.FromSeconds(10), ct);
+            }, lifeCancelCts.Token);
+            await lifeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(ctrl.Runtime.IsLifecycleBusy);
+            lifeCancelCts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledLifeTask);
+
+            Assert.False(ctrl.Runtime.IsLifecycleBusy);
+            Assert.False(ctrl.Runtime.IsInLifecycleLane);
+            var ranAfterCancel = false;
+            await ctrl.Runtime.RunLifecycleAsync(_ => { ranAfterCancel = true; return Task.CompletedTask; });
+            Assert.True(ranAfterCancel);
+            Assert.False(ctrl.Runtime.IsLifecycleBusy);
+        }
+        finally
+        {
+            patchDelayRelease.TrySetResult();
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }

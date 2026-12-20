@@ -2597,6 +2597,330 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Equal(["10.0.0.0/8"], Assert.Single(finalRules, r => r.Id == "ip-unrelated").Values);
     }
 
+    private sealed class NoopSystemProxyBackend : ISystemProxyBackend
+    {
+        private ProxyRegistrySnapshot _snap = new();
+        public ProxyRegistrySnapshot ReadSnapshot() => new()
+        {
+            OwnedServer = _snap.OwnedServer,
+            Enable = new() { Exists = _snap.Enable.Exists, Value = _snap.Enable.Value },
+            Server = new() { Exists = _snap.Server.Exists, Value = _snap.Server.Value },
+            Override = new() { Exists = _snap.Override.Exists, Value = _snap.Override.Value }
+        };
+        public void ApplyProxy(string server, string bypass) => _snap = new()
+        {
+            Enable = new() { Exists = true, Value = "1" },
+            Server = new() { Exists = true, Value = server },
+            Override = new() { Exists = true, Value = bypass }
+        };
+        public void RestoreSnapshot(ProxyRegistrySnapshot snapshot) => _snap = snapshot;
+        public void DisableIfServerMatches(string server)
+        {
+            if (string.Equals(_snap.Server.Value, server, StringComparison.OrdinalIgnoreCase))
+                _snap.Enable = new() { Exists = true, Value = "0" };
+        }
+    }
+
+    [Fact]
+    public async Task RuleService_QuickRuleMigration_LocalRuleRollback_AndRemoteSourceChangeCancellation()
+    {
+        var dir = Path.Combine(_tempDir, "rule-service-unit");
+        var store = new AppStore(dir);
+        var activeOrIntended = false;
+        var commitCount = 0;
+        var restartCalls = 0;
+        var failNextRestart = false;
+        Func<CancellationToken, Task>? customRestart = null;
+        var recoverLabels = new List<string>();
+        Func<string, string, int, CancellationToken, Task<List<string>>>? fetchRuleSet = null;
+
+        var svc = new RuleService(store, new()
+        {
+            IsEnglish = () => true,
+            IsActiveOrIntended = () => activeOrIntended,
+            IsShuttingDown = () => false,
+            CommitMutationAsync = (_, _) => { Interlocked.Increment(ref commitCount); return Task.CompletedTask; },
+            RestartCoreIfRunningAsync = async ct =>
+            {
+                Interlocked.Increment(ref restartCalls);
+                if (customRestart != null) { await customRestart(ct); return; }
+                if (failNextRestart) { failNextRestart = false; throw new InvalidOperationException("Simulated apply failure"); }
+            },
+            RecoverRunningCoreAfterRollbackAsync = (_, label) =>
+            {
+                lock (recoverLabels) recoverLabels.Add(label);
+                return Task.CompletedTask;
+            },
+            FetchRemoteRuleSetAsync = (url, tgt, port, ct) =>
+                fetchRuleSet != null ? fetchRuleSet(url, tgt, port, ct) : Task.FromResult(new List<string>())
+        });
+
+        // 1. Disabled group untouched by quick-add & cross-group migration commits in exactly 1 transaction
+        store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "quick-domain_suffix-direct", Name = "Paused Quick Direct", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["paused.example"], Enabled = false
+        });
+        store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "src-proxy", Name = "Source Proxy", Mode = "structured",
+            MatchType = "domain_suffix", Target = "proxy", Values = ["move.example", "stay.example"], Enabled = true
+        });
+
+        var rev0 = store.LocalRulesRevision;
+        var mut0 = store.StoreMutationVersion;
+        var summary = await svc.AddQuickLocalRuleAsync("domain_suffix", "MOVE.EXAMPLE.", "direct");
+        Assert.Equal("DOMAIN-SUFFIX, move.example → Direct", summary);
+        Assert.Equal(rev0 + 1, store.LocalRulesRevision);
+        Assert.Equal(mut0 + 1, store.StoreMutationVersion);
+        Assert.Equal(1, Volatile.Read(ref commitCount));
+
+        var rulesAfterQuick = store.ListLocalRules();
+        var disabledGrp = Assert.Single(rulesAfterQuick, r => r.Id == "quick-domain_suffix-direct");
+        Assert.False(disabledGrp.Enabled);
+        Assert.Equal(["paused.example"], disabledGrp.Values);
+        Assert.Equal(["stay.example"], Assert.Single(rulesAfterQuick, r => r.Id == "src-proxy").Values);
+        var activeQuick = Assert.Single(rulesAfterQuick, r => r.Id == "quick-domain_suffix-direct-2");
+        Assert.True(activeQuick.Enabled);
+        Assert.Equal(["move.example"], activeQuick.Values);
+
+        // Idempotent duplicate quick-add must not bump revision or trigger commit
+        await svc.AddQuickLocalRuleAsync("domain_suffix", "move.example", "direct");
+        Assert.Equal(rev0 + 1, store.LocalRulesRevision);
+        Assert.Equal(mut0 + 1, store.StoreMutationVersion);
+        Assert.Equal(1, Volatile.Read(ref commitCount));
+
+        // 2. Local rule apply failure rolls back cleanly without duplicate commit
+        activeOrIntended = true;
+        var revBeforeAddFail = store.LocalRulesRevision;
+        var mutBeforeAddFail = store.StoreMutationVersion;
+        failNextRestart = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => svc.SaveLocalRuleAsync(new LocalRuleRecord
+        {
+            Id = "transient-fail-rule", Name = "Should Rollback", Mode = "structured",
+            MatchType = "domain_suffix", Target = "reject", Values = ["rollback.example"], Enabled = true
+        }));
+        Assert.DoesNotContain(store.ListLocalRules(), r => r.Id == "transient-fail-rule");
+        // Exactly 1 save + 1 rollback removal = +2 revisions, zero duplicate commits
+        Assert.Equal(revBeforeAddFail + 2, store.LocalRulesRevision);
+        Assert.Equal(mutBeforeAddFail + 2, store.StoreMutationVersion);
+        lock (recoverLabels) Assert.Equal(["local rule change"], recoverLabels);
+
+        // Removal apply failure rolls back the deleted rule cleanly
+        var revBeforeRmFail = store.LocalRulesRevision;
+        failNextRestart = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => svc.RemoveLocalRuleAsync("src-proxy"));
+        Assert.Equal(["stay.example"], Assert.Single(store.ListLocalRules(), r => r.Id == "src-proxy").Values);
+        Assert.Equal(revBeforeRmFail + 2, store.LocalRulesRevision);
+        lock (recoverLabels) Assert.Equal(["local rule change", "local rule removal"], recoverLabels);
+
+        // Concurrent local-rule revision bump during failed apply must NOT be clobbered by stale rollback
+        var recoverCountBeforeConcurrent = recoverLabels.Count;
+        customRestart = _ =>
+        {
+            store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "concurrent-winner", Name = "Winner", Mode = "structured",
+                MatchType = "domain_suffix", Target = "direct", Values = ["winner.example"], Enabled = true
+            });
+            throw new InvalidOperationException("Apply failed after concurrent write");
+        };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => svc.SaveLocalRuleAsync(new LocalRuleRecord
+        {
+            Id = "interleaved-rule", Name = "Interleaved", Mode = "structured",
+            MatchType = "domain_suffix", Target = "reject", Values = ["interleaved.example"], Enabled = true
+        }));
+        customRestart = null;
+        Assert.Contains(store.ListLocalRules(), r => r.Id == "concurrent-winner");
+        Assert.Contains(store.ListLocalRules(), r => r.Id == "interleaved-rule");
+        Assert.Equal(recoverCountBeforeConcurrent, recoverLabels.Count);
+
+        // 3a. Remote rule-set source change via SaveRemoteRuleSetAsync cancels in-flight refresh token immediately
+        activeOrIntended = false;
+        var crs = store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-cancel-test", Name = "Remote A", Url = "https://a.example/rules.txt",
+            Target = "direct", Enabled = true, Rules = ["DOMAIN-SUFFIX,old.example,DIRECT"]
+        });
+        var fetch1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fetch1SawCancel = false;
+        fetchRuleSet = async (_, _, _, ct) =>
+        {
+            fetch1Entered.TrySetResult();
+            try { await Task.Delay(TimeSpan.FromSeconds(10), ct); }
+            catch (OperationCanceledException) { fetch1SawCancel = true; throw; }
+            return ["DOMAIN-SUFFIX,stale.example,DIRECT"];
+        };
+
+        var refreshTask1 = svc.RefreshRemoteRuleSetAsync(crs.Id);
+        await fetch1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var editedCrs = store.GetCustomRuleSet(crs.Id)!;
+        editedCrs.Url = "https://b.example/rules.txt";
+        await svc.SaveRemoteRuleSetAsync(editedCrs);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => refreshTask1);
+        Assert.True(fetch1SawCancel);
+        var afterCancel = store.GetCustomRuleSet(crs.Id)!;
+        Assert.Equal("https://b.example/rules.txt", afterCancel.Url);
+        Assert.Equal(["DOMAIN-SUFFIX,old.example,DIRECT"], afterCancel.Rules);
+
+        // 3b. Even if fetcher ignores cancellation, stale ticket with changed target/source throws OperationSupersededException
+        var fetch2Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFetch2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fetchRuleSet = async (_, _, _, _) =>
+        {
+            fetch2Entered.TrySetResult();
+            await releaseFetch2.Task;
+            return ["DOMAIN-SUFFIX,stale-ignored.example,DIRECT"];
+        };
+
+        var refreshTask2 = svc.RefreshRemoteRuleSetAsync(crs.Id);
+        await fetch2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(store.TryUpdateCustomRuleSetMetadata(crs.Id, e => e.Target = "reject"));
+        releaseFetch2.TrySetResult();
+
+        await Assert.ThrowsAsync<OperationSupersededException>(() => refreshTask2);
+        var afterSuperseded = store.GetCustomRuleSet(crs.Id)!;
+        Assert.Equal("reject", afterSuperseded.Target);
+        Assert.Equal(["DOMAIN-SUFFIX,old.example,DIRECT"], afterSuperseded.Rules);
+    }
+
+    [Fact]
+    public async Task SubscriptionNodeService_StaleRefreshTicket_RawVersionConflict_AndCustomNodeSavedNotApplied()
+    {
+        // Part A: Standalone SubscriptionNodeService stale refresh ticket rejection & source-change cancellation
+        var unitDir = Path.Combine(_tempDir, "subnode-unit");
+        var unitStore = new AppStore(unitDir);
+        var unitHistory = new ProfileHistoryStore(unitDir);
+        var unitTx = new TransactionJournal(unitDir);
+        var unitRecovery = new RecoveryCoordinator(unitTx);
+        using var unitOps = new OperationCoordinator();
+        using var unitApi = new ClashApiClient();
+        using var unitCore = new CoreManager(unitStore, unitDir);
+        using var unitSysProxy = new SystemProxyService(unitStore, new NoopSystemProxyBackend());
+        var unitConns = new ConnectionSnapshotService(unitApi);
+        var unitTracker = new ConfigApplyTracker(ConfigInputSnapshot.Create(
+            null, null, 0, 0, null, 0, 0, [], unitStore.GetSettings(), null, null));
+        var unitRuntime = new RuntimeService(unitCore, unitApi, unitSysProxy, unitConns, unitOps, unitTracker);
+
+        Func<string, int, CancellationToken, int, Task<FetchedSubscriptionResult>>? mockFetch = null;
+        var unitSvc = new SubscriptionNodeService(unitStore, unitHistory, unitTx, unitRecovery, unitRuntime, unitTracker, new()
+        {
+            IsEnglish = () => true,
+            GetEffectiveActiveProfileId = () => unitStore.ActiveSubId,
+            FetchSubscriptionAsync = (url, port, ct, fb) => mockFetch!(url, port, ct, fb)
+        });
+
+        var subUnit = unitStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-unit-1", Name = "Unit Sub", Url = "https://sub.example/v1", Format = "clash",
+            Nodes = [new ProxyNode { Name = "V1-Node", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+            Raw = "proxies:\n  - { name: V1-Node, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-128-gcm, password: pw }\n"
+        });
+
+        // 1a. Stale ticket rejected with OperationSupersededException when URL/source changed before commit
+        var staleEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStale = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        mockFetch = async (_, _, _, _) =>
+        {
+            staleEntered.TrySetResult();
+            await releaseStale.Task;
+            const string raw = "proxies:\n  - { name: Stale-Node, type: ss, server: 2.2.2.2, port: 8388, cipher: aes-128-gcm, password: pw }\n";
+            return new FetchedSubscriptionResult { Raw = raw, Parsed = SubscriptionService.ParseContent(raw) };
+        };
+
+        var staleRefreshTask = unitSvc.RefreshSubscriptionAsync(subUnit.Id);
+        await staleEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(unitStore.TryUpdateSubscriptionMetadata(subUnit.Id, e => e.Url = "https://sub.example/v2"));
+        releaseStale.TrySetResult();
+
+        await Assert.ThrowsAsync<OperationSupersededException>(() => staleRefreshTask);
+        Assert.Equal("V1-Node", Assert.Single(unitStore.GetSubscription(subUnit.Id)!.Nodes).Name);
+        Assert.False(unitHistory.Has(subUnit.Id));
+
+        // 1b. UpdateSubscriptionMetadataAsync URL change cancels in-flight refresh immediately
+        var cancelEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshSawCancel = false;
+        mockFetch = async (_, _, ct, _) =>
+        {
+            cancelEntered.TrySetResult();
+            try { await Task.Delay(TimeSpan.FromSeconds(10), ct); }
+            catch (OperationCanceledException) { refreshSawCancel = true; throw; }
+            return new FetchedSubscriptionResult();
+        };
+
+        var cancelRefreshTask = unitSvc.RefreshSubscriptionAsync(subUnit.Id);
+        await cancelEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await unitSvc.UpdateSubscriptionMetadataAsync(subUnit.Id, "Unit Sub Renamed", "https://sub.example/v3", 60, false);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelRefreshTask);
+        Assert.True(refreshSawCancel);
+        Assert.Equal("https://sub.example/v3", unitStore.GetSubscriptionMetadata(subUnit.Id)!.Url);
+        Assert.Equal("V1-Node", Assert.Single(unitStore.GetSubscription(subUnit.Id)!.Nodes).Name);
+
+        // Part B: DartController + SubscriptionNodeService integration for raw conflict & custom node save-first
+        var ctrlDir = Path.Combine(_tempDir, "subnode-ctrl");
+        using var ctrl = new DartController(ctrlDir, bundledBinDirectory: ctrlDir, proxyBackend: new NoopSystemProxyBackend());
+        const string yamlOrig = "proxies:\n  - { name: Orig-Node, type: trojan, server: orig.example.com, port: 443, password: pw }\n";
+        const string yamlBg = "proxies:\n  - { name: Bg-Node, type: trojan, server: bg.example.com, port: 443, password: pw }\n";
+        const string yamlDraft = "proxies:\n  - { name: Draft-Node, type: trojan, server: draft.example.com, port: 443, password: pw }\n";
+
+        var created = await ctrl.AddSubscriptionAsync("RawTest", yamlOrig);
+        var editorOpenedHash = created.ConfigHash;
+        Assert.False(string.IsNullOrWhiteSpace(editorOpenedHash));
+
+        ctrl.AttachMockRunningCoreForTest(apiPort: 29211, initTopology: true);
+        var allowReload = true;
+        ctrl.HotReloadTestHook = (_, _, _, _) => Task.FromResult(allowReload);
+
+        // Background update advances profile content & ConfigHash while editor is open
+        var bgSaved = await ctrl.SaveRawSubscriptionContentAsync(created.Id, yamlBg);
+        Assert.NotEqual(editorOpenedHash, bgSaved.ConfigHash);
+        var revAfterBg = bgSaved.ContentRevision;
+
+        // 2. Raw editor save detects background update (ProfileVersionConflictException) without mutating Store
+        var conflictEx = await Assert.ThrowsAsync<ProfileVersionConflictException>(() =>
+            ctrl.SaveRawSubscriptionContentAsync(created.Id, yamlDraft, expectedConfigHash: editorOpenedHash));
+        Assert.Equal(created.Id, conflictEx.ProfileId);
+        var afterConflict = ctrl.Store.GetSubscription(created.Id, includeRaw: true)!;
+        Assert.Equal("Bg-Node", Assert.Single(afterConflict.Nodes).Name);
+        Assert.Equal(revAfterBg, afterConflict.ContentRevision);
+        Assert.Equal(bgSaved.ConfigHash, afterConflict.ConfigHash);
+        Assert.Empty(ctrl.Transactions.ListPending());
+
+        // Retrying with refreshed ConfigHash applies draft cleanly in single lifecycle entry
+        var overwritten = await ctrl.SaveRawSubscriptionContentAsync(created.Id, yamlDraft, expectedConfigHash: bgSaved.ConfigHash);
+        Assert.Equal("Draft-Node", Assert.Single(overwritten.Nodes).Name);
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
+        Assert.False(ctrl.HasUnappliedChanges);
+        Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+
+        // 3. Custom node save-first preserves saved node as SavedNotApplied when runtime apply fails
+        allowReload = false;
+        var savedNode = await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+        {
+            Id = "custom-save-first",
+            Enabled = true,
+            Node = new ProxyNode { Name = "Custom-Safe", Type = "socks5", Server = "127.0.0.1", Port = 1089 }
+        });
+
+        Assert.Equal("Custom-Safe", savedNode.Node.Name);
+        Assert.NotNull(ctrl.Store.GetCustomNode(savedNode.Id));
+        Assert.NotNull(new AppStore(ctrlDir).GetCustomNode(savedNode.Id));
+        Assert.Equal(RuntimeConsistencyState.SavedNotApplied, ctrl.ConfigApplyState);
+        Assert.True(ctrl.HasUnappliedChanges);
+        Assert.True(ctrl.DesiredConfigVersion > ctrl.AppliedConfigVersion);
+        Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+
+        // Once runtime apply recovers, RetryApplyPendingConfigAsync brings state back to Synced
+        allowReload = true;
+        await ctrl.RetryApplyPendingConfigAsync();
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
+        Assert.False(ctrl.HasUnappliedChanges);
+        Assert.Equal(ctrl.DesiredConfigVersion, ctrl.AppliedConfigVersion);
+    }
+
     public void Dispose()
     {
         try

@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Dart.Core.Models;
+using Dart.Core.Storage;
 using static Dart.Core.Runtime.Rt;
 
 namespace Dart.Core.Runtime;
@@ -44,6 +45,9 @@ public sealed record OperationOutcome<T>(
 public enum StartupRecoveryDecisionKind {
     CleanTempAndComplete, CompleteVerified, ContinueRollbackToPrevious, KeepPendingApply, KeepRecoveryRequired
 }
+public enum RecoveryEntryPoint { Startup, RuntimeApplySuccess, ManualRetry }
+public enum ResourceReadState { NotApplicable, Readable, Missing, ReadError }
+public enum RecoveryHealthState { Healthy, RecoveryRequired, Unknown }
 public sealed record StartupRecoveryObservation(
     string? CurrentActiveSubId,
     bool ActiveProfilePayloadReadable,
@@ -59,6 +63,44 @@ public sealed record StartupRecoveryObservation(
     bool PreviousGeoDataAvailable,
     bool LastRunning,
     bool HasEffectiveProfile);
+public sealed record RecoveryObservation(
+    IReadOnlySet<string> ActiveInFlightTransactionIds,
+    string? CurrentActiveSubId,
+    ResourceReadState ActiveProfileReadState,
+    string? CurrentActiveConfigHash,
+    ResourceReadState TargetProfileReadState,
+    string? TargetProfileConfigHash,
+    ResourceReadState PreviousProfileReadState,
+    string? PreviousProfileConfigHash,
+    bool AllProtectedFilesPresent,
+    string? MissingProtectedFile,
+    bool CurrentEnableTun,
+    bool SystemProxyOn,
+    bool SystemProxyHealedOk,
+    bool HasUnrestoredSystemProxyOwnership,
+    bool CoreBinaryValid,
+    string? CoreBinaryVersion,
+    string? CoreBinarySha256,
+    bool PreviousCoreBinaryAvailable,
+    bool GeoDataValid,
+    string? GeoDataSha256,
+    bool PreviousGeoDataAvailable,
+    bool IsCoreRunning,
+    string? AppliedProfileId,
+    string? AppliedConfigHash,
+    bool? AppliedEnableTun,
+    bool LastRunning,
+    bool HasEffectiveProfile);
+public sealed record RecoveryStateSnapshot(
+    RecoveryHealthState State,
+    int PendingCount,
+    IReadOnlyList<PendingRecoveryItem> Items,
+    string? MessageEn,
+    string? MessageZh,
+    string? JournalError) {
+    public static readonly RecoveryStateSnapshot HealthySnapshot =
+        new(RecoveryHealthState.Healthy, 0, [], null, null, null);
+}
 public sealed record StartupRecoveryDecision(
     StartupRecoveryDecisionKind Kind,
     bool ShouldCleanTempFiles,
@@ -66,90 +108,146 @@ public sealed record StartupRecoveryDecision(
     string? RollbackTargetProfileId,
     string? UpdatedJournalPhase,
     string? DiagnosticMessageEn,
-    string? DiagnosticMessageZh);
+    string? DiagnosticMessageZh,
+    bool IsInFlight = false,
+    bool CanRetry = false);
 
-public static class StartupRecoveryEvaluator {
+public static class RecoveryEvaluator {
+    private static bool CanMutate(RecoveryEntryPoint ep) => ep is RecoveryEntryPoint.Startup or RecoveryEntryPoint.ManualRetry;
     private static bool SameOpt(string? a, string? b) => (Blank(a) && Blank(b)) || Eq(a, b);
-    private static string? PickRev(string? rev, string? fallback) => HasText(rev) ? rev : HasText(fallback) ? fallback : null;
-    private static bool TryParseTunValue(string? raw, out bool tun) {
+    private static string? PickRev(string? rev, string? fb) => HasText(rev) ? rev.Trim() : HasText(fb) ? fb.Trim() : null;
+    private static string? PickConcreteSpec(string? rev, string? val) {
+        foreach (var raw in (ReadOnlySpan<string?>)[rev, val]) {
+            var t = raw?.Trim();
+            if (HasText(t) && !EqIc(t, "updating")) return t;
+        }
+        return null;
+    }
+    private static string? StripShaPrefix(string? s) {
+        if (Blank(s)) return null;
+        var t = s.Trim();
+        if (t.StartsWith("sha256:", IC)) t = t[7..].Trim();
+        return t.Length > 0 ? t : null;
+    }
+    private static bool MatchesDigest(string? spec, string? actualSha256) {
+        var a = StripShaPrefix(spec); var b = StripShaPrefix(actualSha256);
+        return a != null && b != null && EqIc(a, b);
+    }
+    private static bool MatchesBinaryOrDigest(string? spec, string? actualVersion, string? actualSha256) {
+        if (Blank(spec)) return false;
+        if (MatchesDigest(spec, actualSha256)) return true;
+        if (spec.Trim().StartsWith("sha256:", IC) || Blank(actualVersion)) return false;
+        var ns = AppConstants.NormalizeVersionString(spec);
+        var na = AppConstants.NormalizeVersionString(actualVersion);
+        return ns != null && na != null && EqIc(ns, na);
+    }
+    internal static bool TryParseTunValue(string? raw, out bool tun) {
         var t = raw?.Trim();
         if (bool.TryParse(t, out tun)) return true;
         if (EqIc(t, "tun")) { tun = true; return true; }
         if (EqIc(t, "proxy")) { tun = false; return true; }
         tun = false; return false;
     }
-    private static StartupRecoveryDecision CleanTemp() =>
-        new(StartupRecoveryDecisionKind.CleanTempAndComplete, true, true, null, null, null, null);
-    private static StartupRecoveryDecision Verified() =>
-        new(StartupRecoveryDecisionKind.CompleteVerified, true, true, null, null, null, null);
-    private static StartupRecoveryDecision ContinueRollback(string? targetId, string op) =>
-        new(StartupRecoveryDecisionKind.ContinueRollbackToPrevious, true, false, targetId, "RollingBack",
-            $"Continuing interrupted rollback for '{op}'.", $"正在继续上次中断的「{op}」回滚。");
-    private static StartupRecoveryDecision RecoveryRequired(PendingTransactionRecord rec, string en, string zh) {
+    private static StartupRecoveryDecision InFlight() =>
+        new(StartupRecoveryDecisionKind.KeepPendingApply, false, false, null, null, null, null, IsInFlight: true);
+    private static StartupRecoveryDecision CleanTemp(RecoveryEntryPoint ep) =>
+        new(StartupRecoveryDecisionKind.CleanTempAndComplete, CanMutate(ep), true, null, null, null, null);
+    private static StartupRecoveryDecision Verified(RecoveryEntryPoint ep) =>
+        new(StartupRecoveryDecisionKind.CompleteVerified, CanMutate(ep), true, null, null, null, null);
+    private static StartupRecoveryDecision ContinueRollbackOrKeep(
+        PendingTransactionRecord rec, RecoveryEntryPoint ep, string? targetId, string op, bool canRetry = true) {
+        if (CanMutate(ep))
+            return new(StartupRecoveryDecisionKind.ContinueRollbackToPrevious, true, false, targetId, "RollingBack",
+                $"Continuing interrupted rollback for '{op}'.", $"正在继续上次中断的「{op}」回滚。", CanRetry: canRetry);
+        return KeepRecovery(rec,
+            $"Interrupted rollback for '{op}' has not completed and requires recovery.",
+            $"「{op}」的中断回滚尚未完成，需要恢复。", canRetry);
+    }
+    private static StartupRecoveryDecision KeepRecovery(
+        PendingTransactionRecord rec, string en, string zh, bool canRetry = false) {
         var reason = rec.FailureReason?.Trim();
         var msgEn = HasText(reason) ? $"{en} Reason: {reason}" : en;
         var msgZh = HasText(reason) ? $"{zh} 原因：{reason}" : zh;
-        return new(StartupRecoveryDecisionKind.KeepRecoveryRequired, false, false, null, "RecoveryRequired", msgEn, msgZh);
+        return new(StartupRecoveryDecisionKind.KeepRecoveryRequired, false, false, null, "RecoveryRequired",
+            msgEn, msgZh, CanRetry: canRetry);
     }
+    private static StartupRecoveryDecision ReadStateFailure(
+        PendingTransactionRecord rec, ResourceReadState state, string subjectEn, string subjectZh, string ctxEn, string ctxZh,
+        bool canRetry = false) =>
+        state == ResourceReadState.ReadError
+            ? KeepRecovery(rec, $"{subjectEn} read error while {ctxEn}.", $"{ctxZh}时{subjectZh}读取失败。", canRetry)
+            : KeepRecovery(rec, $"{subjectEn} is missing while {ctxEn}.", $"{ctxZh}时{subjectZh}缺失。", canRetry);
 
-    public static StartupRecoveryDecision Evaluate(PendingTransactionRecord rec, StartupRecoveryObservation obs) {
+    public static StartupRecoveryDecision Evaluate(
+        PendingTransactionRecord rec, RecoveryObservation obs, RecoveryEntryPoint entryPoint) {
         ArgumentNullException.ThrowIfNull(rec);
         ArgumentNullException.ThrowIfNull(obs);
+        if (obs.ActiveInFlightTransactionIds != null && HasText(rec.TransactionId)
+            && obs.ActiveInFlightTransactionIds.Contains(rec.TransactionId))
+            return InFlight();
+
         var phase = (rec.Phase ?? "").Trim();
         var op = (rec.OperationType ?? "").Trim();
         var opLabel = HasText(op) ? op : "Unknown";
-
-        if (EqIc(phase, "RecoveryRequired"))
-            return RecoveryRequired(rec,
-                $"Pending transaction '{opLabel}' is marked as requiring manual recovery.",
-                $"未完成事务「{opLabel}」已标记为需要人工恢复。");
+        if (!IsSupportedOp(op))
+            return KeepRecovery(rec,
+                $"Unknown transaction operation '{opLabel}' cannot be automatically recovered.",
+                $"未知事务类型「{opLabel}」无法自动恢复。", canRetry: false);
 
         if (EqIc(phase, "Preparing") || EqIc(phase, "Prepared") || EqIc(phase, "started"))
-            return EvaluatePreparing(rec, obs, op, opLabel);
-
-        if (EqIc(phase, "ApplyingExternal") || EqIc(phase, "CommittedIndex"))
-            return EvaluateApplyingOrCommitted(rec, obs, phase, op, opLabel);
-
+            return EvaluatePreparing(rec, obs, entryPoint, op, opLabel);
+        if (EqIc(phase, "ApplyingExternal") || EqIc(phase, "CommittedIndex") || EqIc(phase, "RecoveryRequired"))
+            return EvaluateApplyingCommittedOrRecovery(rec, obs, entryPoint, phase, op, opLabel);
         if (EqIc(phase, "RollingBack"))
-            return EvaluateRollingBack(rec, obs, op, opLabel);
+            return EvaluateRollingBack(rec, obs, entryPoint, op, opLabel);
 
         var phaseLabel = HasText(phase) ? phase : "empty";
-        return RecoveryRequired(rec,
+        return KeepRecovery(rec,
             $"Pending transaction '{opLabel}' has unrecognized phase '{phaseLabel}' and requires manual recovery.",
-            $"未完成事务「{opLabel}」处于未知阶段「{phaseLabel}」，需要人工恢复。");
+            $"未完成事务「{opLabel}」处于未知阶段「{phaseLabel}」，需要人工恢复。", canRetry: false);
     }
 
+    private static bool IsSupportedOp(string op) =>
+        EqIc(op, "ActivateProfile") || EqIc(op, "RestoreBackup") || EqIc(op, "SaveRawSubscription")
+        || EqIc(op, "SwitchTunMode") || EqIc(op, "UpdateCoreBinary") || EqIc(op, "UpdateGeoData");
+
     private static StartupRecoveryDecision EvaluatePreparing(
-        PendingTransactionRecord rec, StartupRecoveryObservation obs, string op, string opLabel) {
+        PendingTransactionRecord rec, RecoveryObservation obs, RecoveryEntryPoint ep, string op, string opLabel) {
         if (rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId))
-            return RecoveryRequired(rec,
+            return KeepRecovery(rec,
                 $"No active profile was found while recovering uncommitted '{opLabel}'.",
                 $"恢复未提交的「{opLabel}」时未检测到当前活动配置。");
-        if (HasText(obs.CurrentActiveSubId) && !obs.ActiveProfilePayloadReadable)
-            return RecoveryRequired(rec,
-                $"Active profile payload is unreadable while recovering uncommitted '{opLabel}'.",
-                $"恢复未提交的「{opLabel}」时检测到当前配置载荷不可读。");
+        if (obs.ActiveProfileReadState is ResourceReadState.ReadError or ResourceReadState.Missing)
+            return ReadStateFailure(rec, obs.ActiveProfileReadState, "Active profile payload", "当前配置载荷",
+                $"recovering uncommitted '{opLabel}'", $"恢复未提交的「{opLabel}」");
+        if (HasText(obs.CurrentActiveSubId) && obs.ActiveProfileReadState != ResourceReadState.Readable)
+            return ReadStateFailure(rec, ResourceReadState.ReadError, "Active profile payload", "当前配置载荷",
+                $"recovering uncommitted '{opLabel}'", $"恢复未提交的「{opLabel}」");
 
         if (EqIc(op, "ActivateProfile")) {
             var baselineOk = SameOpt(obs.CurrentActiveSubId, rec.PreviousValue)
                 && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision));
-            return baselineOk ? CleanTemp() : RecoveryRequired(rec,
+            return baselineOk ? CleanTemp(ep) : KeepRecovery(rec,
                 $"Active profile state diverged from expected baseline for uncommitted '{opLabel}'.",
-                $"未提交的「{opLabel}」基线状态与当前活动配置不一致。");
+                $"未提交的「{opLabel}」基线状态与当前活动配置不一致。", canRetry: HasText(rec.TargetValue));
         }
         if (EqIc(op, "SaveRawSubscription")) {
             var prevHash = PickRev(rec.PreviousRevision, rec.PreviousValue);
-            var baselineOk = HasText(rec.ResourceId) && Eq(obs.CurrentActiveSubId, rec.ResourceId)
-                && obs.ActiveProfilePayloadReadable && (Blank(prevHash) || Eq(obs.CurrentActiveConfigHash, prevHash));
-            return baselineOk ? CleanTemp() : RecoveryRequired(rec,
+            if (Blank(rec.ResourceId))
+                return KeepRecovery(rec, $"Missing target profile ID for uncommitted '{opLabel}'.",
+                    $"未提交的「{opLabel}」缺少目标配置 ID。");
+            if (obs.TargetProfileReadState != ResourceReadState.Readable)
+                return ReadStateFailure(rec, obs.TargetProfileReadState, "Target profile payload", "目标配置载荷",
+                    $"recovering uncommitted '{opLabel}'", $"恢复未提交的「{opLabel}」");
+            var baselineOk = Blank(prevHash) || Eq(obs.TargetProfileConfigHash, prevHash);
+            return baselineOk ? CleanTemp(ep) : KeepRecovery(rec,
                 $"Subscription payload hash diverged from baseline for uncommitted '{opLabel}'.",
                 $"未提交的「{opLabel}」配置版本哈希与基线不一致。");
         }
         if (EqIc(op, "RestoreBackup")) {
             var baselineOk = (Blank(rec.PreviousValue) || Eq(obs.CurrentActiveSubId, rec.PreviousValue))
-                && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision))
-                && obs.ActiveProfilePayloadReadable;
-            return baselineOk ? CleanTemp() : RecoveryRequired(rec,
+                && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision));
+            return baselineOk ? CleanTemp(ep) : KeepRecovery(rec,
                 $"Baseline state could not be verified for uncommitted '{opLabel}'.",
                 $"无法验证未提交的「{opLabel}」基线状态。");
         }
@@ -157,173 +255,571 @@ public static class StartupRecoveryEvaluator {
             var proxyOk = obs.SystemProxyHealedOk && !obs.HasUnrestoredSystemProxyOwnership;
             var tunOk = Blank(rec.PreviousValue)
                 || (TryParseTunValue(rec.PreviousValue, out var prevTun) && obs.CurrentEnableTun == prevTun);
-            return proxyOk && tunOk ? CleanTemp() : RecoveryRequired(rec,
+            return proxyOk && tunOk ? CleanTemp(ep) : KeepRecovery(rec,
                 $"System proxy or TUN baseline could not be verified for uncommitted '{opLabel}'.",
-                $"无法验证未提交的「{opLabel}」系统代理或 TUN 基线状态。");
+                $"无法验证未提交的「{opLabel}」系统代理或 TUN 基线状态。",
+                canRetry: TryParseTunValue(rec.TargetValue, out _));
         }
-        if (EqIc(op, "UpdateCoreBinary"))
-            return obs.CoreBinaryValid ? CleanTemp() : RecoveryRequired(rec,
+        if (EqIc(op, "UpdateCoreBinary")) {
+            var prevSpec = PickConcreteSpec(rec.PreviousRevision, rec.PreviousValue);
+            var ok = obs.CoreBinaryValid
+                && (prevSpec == null || MatchesBinaryOrDigest(prevSpec, obs.CoreBinaryVersion, obs.CoreBinarySha256));
+            return ok ? CleanTemp(ep) : KeepRecovery(rec,
                 $"Core binary failed integrity verification while recovering uncommitted '{opLabel}'.",
-                $"恢复未提交的「{opLabel}」时内核文件完整性校验失败。");
-        if (EqIc(op, "UpdateGeoData"))
-            return obs.GeoDataValid ? CleanTemp() : RecoveryRequired(rec,
-                $"GeoData file failed integrity verification while recovering uncommitted '{opLabel}'.",
-                $"恢复未提交的「{opLabel}」时 GeoData 文件完整性校验失败。");
-
-        return RecoveryRequired(rec,
-            $"Unknown transaction operation '{opLabel}' cannot be automatically recovered.",
-            $"未知事务类型「{opLabel}」无法自动恢复。");
+                $"恢复未提交的「{opLabel}」时内核文件完整性校验失败。", canRetry: true);
+        }
+        var prevGeoSpec = PickConcreteSpec(rec.PreviousRevision, rec.PreviousValue);
+        var geoOk = obs.GeoDataValid && (prevGeoSpec == null || MatchesDigest(prevGeoSpec, obs.GeoDataSha256));
+        return geoOk ? CleanTemp(ep) : KeepRecovery(rec,
+            $"GeoData file failed integrity verification while recovering uncommitted '{opLabel}'.",
+            $"恢复未提交的「{opLabel}」时 GeoData 文件完整性校验失败。", canRetry: true);
     }
 
-    private static StartupRecoveryDecision EvaluateApplyingOrCommitted(
-        PendingTransactionRecord rec, StartupRecoveryObservation obs, string phase, string op, string opLabel) {
+    private static StartupRecoveryDecision EvaluateApplyingCommittedOrRecovery(
+        PendingTransactionRecord rec, RecoveryObservation obs, RecoveryEntryPoint ep, string phase, string op, string opLabel) {
         if (!obs.SystemProxyHealedOk || obs.HasUnrestoredSystemProxyOwnership)
-            return RecoveryRequired(rec,
+            return KeepRecovery(rec,
                 $"System proxy ownership could not be healed while recovering '{opLabel}' ({phase}).",
                 $"恢复「{opLabel}」（{phase}）时系统代理归属未能自动修复。");
 
+        var isRecoveryReq = EqIc(phase, "RecoveryRequired");
         var isApplying = EqIc(phase, "ApplyingExternal");
 
         if (EqIc(op, "ActivateProfile")) {
             if ((rec.RequiresActiveProfile || HasText(rec.TargetValue)) && Blank(obs.CurrentActiveSubId))
-                return RecoveryRequired(rec,
+                return KeepRecovery(rec,
+                    $"No active profile was found while recovering '{opLabel}' ({phase}).",
+                    $"恢复「{opLabel}」（{phase}）时未检测到当前活动配置。", canRetry: HasText(rec.TargetValue));
+            if (obs.ActiveProfileReadState is ResourceReadState.ReadError or ResourceReadState.Missing)
+                return ReadStateFailure(rec, obs.ActiveProfileReadState, "Active profile payload", "当前配置载荷",
+                    $"recovering '{opLabel}' ({phase})", $"恢复「{opLabel}」（{phase}）", HasText(rec.TargetValue));
+            var revOk = isRecoveryReq
+                ? HasText(rec.TargetRevision) && Eq(obs.CurrentActiveConfigHash, rec.TargetRevision)
+                : Blank(rec.TargetRevision) || Eq(obs.CurrentActiveConfigHash, rec.TargetRevision);
+            var diskTargetOk = HasText(rec.TargetValue) && Eq(obs.CurrentActiveSubId, rec.TargetValue)
+                && obs.ActiveProfileReadState == ResourceReadState.Readable && revOk;
+            var needsRt = isRecoveryReq || obs.IsCoreRunning;
+            var rtOk = !needsRt || (obs.IsCoreRunning && Eq(obs.AppliedProfileId, rec.TargetValue)
+                && (Blank(rec.TargetRevision) || Eq(obs.AppliedConfigHash, rec.TargetRevision)));
+            if (diskTargetOk && rtOk) return Verified(ep);
+            if (isApplying && !obs.IsCoreRunning) {
+                var prevOk = SameOpt(obs.CurrentActiveSubId, rec.PreviousValue)
+                    && (Blank(rec.PreviousValue) || obs.ActiveProfileReadState == ResourceReadState.Readable)
+                    && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision));
+                if (prevOk) return CleanTemp(ep);
+            }
+            if (diskTargetOk && needsRt && !rtOk)
+                return KeepRecovery(rec,
+                    $"Target profile '{rec.TargetValue}' is saved on disk but not yet verified in the running core for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）的目标配置已保存，但尚未在运行内核中验证生效。", canRetry: true);
+            return KeepRecovery(rec,
+                $"Active profile ID or version did not match expected state for '{opLabel}' ({phase}).",
+                $"「{opLabel}」（{phase}）的当前活动配置或版本与预期不一致。", canRetry: HasText(rec.TargetValue));
+        }
+
+        if (EqIc(op, "RestoreBackup")) {
+            if (!obs.AllProtectedFilesPresent)
+                return KeepRecovery(rec,
+                    $"Protected backup file '{obs.MissingProtectedFile ?? "unknown"}' is missing for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）所需的受保护备份文件「{obs.MissingProtectedFile ?? "未知"}」缺失。");
+            if (rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId))
+                return KeepRecovery(rec,
                     $"No active profile was found while recovering '{opLabel}' ({phase}).",
                     $"恢复「{opLabel}」（{phase}）时未检测到当前活动配置。");
-            var targetOk = HasText(rec.TargetValue) && Eq(obs.CurrentActiveSubId, rec.TargetValue)
-                && obs.ActiveProfilePayloadReadable
-                && (Blank(rec.TargetRevision) || Eq(obs.CurrentActiveConfigHash, rec.TargetRevision));
-            if (targetOk) return Verified();
-            var prevOk = isApplying && SameOpt(obs.CurrentActiveSubId, rec.PreviousValue)
-                && (Blank(rec.PreviousValue) || obs.ActiveProfilePayloadReadable)
-                && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision));
-            return prevOk ? CleanTemp() : RecoveryRequired(rec,
-                $"Active profile ID or version did not match expected state for '{opLabel}' ({phase}).",
-                $"「{opLabel}」（{phase}）的当前活动配置或版本与预期不一致。");
+            if (obs.ActiveProfileReadState is ResourceReadState.ReadError or ResourceReadState.Missing)
+                return ReadStateFailure(rec, obs.ActiveProfileReadState, "Active profile payload", "当前配置载荷",
+                    $"recovering '{opLabel}' ({phase})", $"恢复「{opLabel}」（{phase}）");
+            var idOk = Blank(rec.TargetValue)
+                ? !rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId)
+                : Eq(obs.CurrentActiveSubId, rec.TargetValue);
+            var revOk = HasText(rec.TargetValue)
+                ? (isRecoveryReq
+                    ? HasText(rec.TargetRevision) && Eq(obs.CurrentActiveConfigHash, rec.TargetRevision)
+                    : Blank(rec.TargetRevision) || Eq(obs.CurrentActiveConfigHash, rec.TargetRevision))
+                : (isRecoveryReq
+                    ? HasText(rec.TargetRevision)
+                    : Blank(rec.TargetRevision) || EqIc(rec.TargetRevision, "empty-store"));
+            var diskTargetOk = idOk && revOk;
+            var needsRt = (isRecoveryReq || obs.IsCoreRunning) && (HasText(rec.TargetValue) || obs.HasEffectiveProfile);
+            var expectedAppliedId = HasText(rec.TargetValue) ? rec.TargetValue : DartController.CustomOnlyProfileId;
+            var rtOk = !needsRt || (obs.IsCoreRunning && Eq(obs.AppliedProfileId, expectedAppliedId)
+                && (!HasText(rec.TargetValue) || Blank(rec.TargetRevision) || Eq(obs.AppliedConfigHash, rec.TargetRevision)));
+            if (diskTargetOk && rtOk) return Verified(ep);
+            if (isApplying && !obs.IsCoreRunning) {
+                var prevIntact = (Blank(rec.PreviousValue) ? Blank(obs.CurrentActiveSubId) : Eq(obs.CurrentActiveSubId, rec.PreviousValue))
+                    && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision));
+                if (prevIntact) return CleanTemp(ep);
+            }
+            if (diskTargetOk && needsRt && !rtOk)
+                return KeepRecovery(rec,
+                    $"Restored backup is committed on disk but not yet verified in the running core for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）已提交到磁盘，但尚未在运行内核中验证生效。", canRetry: true);
+            return KeepRecovery(rec,
+                $"Restored profile ID or version hash did not match expected backup target for '{opLabel}' ({phase}).",
+                $"「{opLabel}」（{phase}）恢复后的配置 ID 或版本哈希与目标备份不一致。");
         }
+
         if (EqIc(op, "SaveRawSubscription")) {
-            if (Blank(obs.CurrentActiveSubId) && (rec.RequiresActiveProfile || HasText(rec.ResourceId)))
-                return RecoveryRequired(rec,
+            if (Blank(obs.CurrentActiveSubId) && rec.RequiresActiveProfile)
+                return KeepRecovery(rec,
                     $"No active profile was found while recovering '{opLabel}' ({phase}).",
                     $"恢复「{opLabel}」（{phase}）时未检测到当前活动配置。");
             var targetHash = PickRev(rec.TargetRevision, rec.TargetValue);
             var prevHash = PickRev(rec.PreviousRevision, rec.PreviousValue);
-            if (HasText(rec.ResourceId) && Eq(obs.CurrentActiveSubId, rec.ResourceId) && obs.ActiveProfilePayloadReadable) {
-                if (HasText(targetHash) && Eq(obs.CurrentActiveConfigHash, targetHash)) return Verified();
-                if (isApplying && HasText(prevHash) && Eq(obs.CurrentActiveConfigHash, prevHash)) return CleanTemp();
-            }
-            return RecoveryRequired(rec,
-                $"Active profile version hash did not match expected target or baseline for '{opLabel}' ({phase}).",
-                $"「{opLabel}」（{phase}）的当前配置版本哈希与目标或基线均不匹配。");
+            if (Blank(rec.ResourceId) || Blank(targetHash))
+                return KeepRecovery(rec,
+                    $"Missing target profile ID or expected revision hash for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）缺少目标配置 ID 或预期版本哈希。");
+            if (obs.TargetProfileReadState is ResourceReadState.ReadError or ResourceReadState.Missing)
+                return ReadStateFailure(rec, obs.TargetProfileReadState, "Target profile payload", "目标配置载荷",
+                    $"recovering '{opLabel}' ({phase})", $"恢复「{opLabel}」（{phase}）");
+            var diskTargetOk = obs.TargetProfileReadState == ResourceReadState.Readable
+                && Eq(obs.TargetProfileConfigHash, targetHash);
+            var isTargetActive = Eq(obs.CurrentActiveSubId, rec.ResourceId);
+            var needsRt = isTargetActive && (obs.IsCoreRunning || (isRecoveryReq && (obs.LastRunning || rec.RequiresActiveProfile)));
+            var rtOk = !needsRt || (obs.IsCoreRunning && Eq(obs.AppliedProfileId, rec.ResourceId)
+                && Eq(obs.AppliedConfigHash, targetHash));
+            if (diskTargetOk && rtOk) return Verified(ep);
+            if (isApplying && !obs.IsCoreRunning && obs.TargetProfileReadState == ResourceReadState.Readable
+                && HasText(prevHash) && Eq(obs.TargetProfileConfigHash, prevHash))
+                return CleanTemp(ep);
+            if (diskTargetOk && needsRt && !rtOk)
+                return KeepRecovery(rec,
+                    $"Saved profile '{rec.ResourceId}' matches disk but is not yet verified in the running core for '{opLabel}' ({phase}).",
+                    $"配置「{rec.ResourceId}」已保存，但尚未在运行内核中验证生效。", canRetry: true);
+            return KeepRecovery(rec,
+                $"Profile version hash did not match expected target or baseline for '{opLabel}' ({phase}).",
+                $"「{opLabel}」（{phase}）的配置版本哈希与目标或基线均不匹配。");
         }
-        if (EqIc(op, "RestoreBackup")) {
-            if (rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId))
-                return RecoveryRequired(rec,
-                    $"No active profile was found while recovering '{opLabel}' ({phase}).",
-                    $"恢复「{opLabel}」（{phase}）时未检测到当前活动配置。");
-            if (!obs.ActiveProfilePayloadReadable)
-                return RecoveryRequired(rec,
-                    $"Active profile payload is unreadable while recovering '{opLabel}' ({phase}).",
-                    $"恢复「{opLabel}」（{phase}）时检测到当前配置载荷不可读。");
-            var targetMatched = (Blank(rec.TargetValue) ? Blank(obs.CurrentActiveSubId) : Eq(obs.CurrentActiveSubId, rec.TargetValue))
-                && (Blank(rec.TargetRevision) || Eq(obs.CurrentActiveConfigHash, rec.TargetRevision));
-            if (targetMatched) return Verified();
-            if (isApplying) {
-                var prevIntact = (Blank(rec.PreviousValue) ? Blank(obs.CurrentActiveSubId) : Eq(obs.CurrentActiveSubId, rec.PreviousValue))
-                    && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision));
-                if (prevIntact) return CleanTemp();
-            }
-            return RecoveryRequired(rec,
-                $"Restored profile ID or version hash did not match expected backup target for '{opLabel}' ({phase}).",
-                $"「{opLabel}」（{phase}）恢复后的配置 ID 或版本哈希与目标备份不一致。");
-        }
+
         if (EqIc(op, "SwitchTunMode")) {
             if (rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId))
-                return RecoveryRequired(rec,
+                return KeepRecovery(rec,
                     $"No active profile was found while recovering '{opLabel}' ({phase}).",
                     $"恢复「{opLabel}」（{phase}）时未检测到当前活动配置。");
-            return Blank(obs.CurrentActiveSubId) || obs.ActiveProfilePayloadReadable ? CleanTemp() : RecoveryRequired(rec,
-                $"Active profile payload is unreadable while recovering '{opLabel}' ({phase}).",
-                $"恢复「{opLabel}」（{phase}）时检测到当前配置载荷不可读。");
+            if (obs.ActiveProfileReadState is ResourceReadState.ReadError or ResourceReadState.Missing)
+                return ReadStateFailure(rec, obs.ActiveProfileReadState, "Active profile payload", "当前配置载荷",
+                    $"recovering '{opLabel}' ({phase})", $"恢复「{opLabel}」（{phase}）");
+            if (isRecoveryReq || HasText(rec.TargetValue) || obs.IsCoreRunning) {
+                if (!TryParseTunValue(rec.TargetValue, out var targetTun))
+                    return KeepRecovery(rec,
+                        $"Target TUN mode value is missing or invalid for '{opLabel}' ({phase}).",
+                        $"「{opLabel}」（{phase}）缺少或无法解析目标 TUN 模式状态。", canRetry: false);
+                var diskTunOk = obs.CurrentEnableTun == targetTun && !(targetTun && obs.SystemProxyOn);
+                var needsRt = isRecoveryReq || obs.IsCoreRunning;
+                var rtTunOk = !needsRt || (obs.IsCoreRunning && obs.AppliedEnableTun == targetTun);
+                if (diskTunOk && rtTunOk) return Verified(ep);
+                if (isApplying && !obs.IsCoreRunning && TryParseTunValue(rec.PreviousValue, out var prevTun)
+                    && obs.CurrentEnableTun == prevTun && !(prevTun && obs.SystemProxyOn))
+                    return CleanTemp(ep);
+                return KeepRecovery(rec,
+                    $"TUN mode state did not match expected target '{targetTun}' for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）的 TUN 模式状态与预期目标不一致。", canRetry: true);
+            }
+            return Blank(obs.CurrentActiveSubId) || obs.ActiveProfileReadState == ResourceReadState.Readable
+                ? CleanTemp(ep)
+                : KeepRecovery(rec,
+                    $"Active profile payload is unreadable while recovering '{opLabel}' ({phase}).",
+                    $"恢复「{opLabel}」（{phase}）时检测到当前配置载荷不可读。");
         }
-        if (EqIc(op, "UpdateCoreBinary"))
-            return obs.CoreBinaryValid ? CleanTemp() : RecoveryRequired(rec,
-                $"Core binary is invalid after interrupted '{opLabel}' ({phase}).",
-                $"中断的「{opLabel}」（{phase}）后内核文件校验失败。");
-        if (EqIc(op, "UpdateGeoData"))
-            return obs.GeoDataValid ? CleanTemp() : RecoveryRequired(rec,
-                $"GeoData file is invalid after interrupted '{opLabel}' ({phase}).",
-                $"中断的「{opLabel}」（{phase}）后 GeoData 文件校验失败。");
 
-        return RecoveryRequired(rec,
-            $"Unknown transaction operation '{opLabel}' cannot be automatically recovered.",
-            $"未知事务类型「{opLabel}」无法自动恢复。");
+        if (EqIc(op, "UpdateCoreBinary")) {
+            var targetSpec = PickConcreteSpec(rec.TargetRevision, rec.TargetValue);
+            var prevSpec = PickConcreteSpec(rec.PreviousRevision, rec.PreviousValue);
+            if (isRecoveryReq || targetSpec != null || obs.IsCoreRunning) {
+                if (obs.CoreBinaryValid && targetSpec != null
+                    && MatchesBinaryOrDigest(targetSpec, obs.CoreBinaryVersion, obs.CoreBinarySha256))
+                    return Verified(ep);
+                if (isApplying && !obs.IsCoreRunning && obs.CoreBinaryValid && prevSpec != null
+                    && MatchesBinaryOrDigest(prevSpec, obs.CoreBinaryVersion, obs.CoreBinarySha256))
+                    return CleanTemp(ep);
+                return KeepRecovery(rec,
+                    $"Core binary did not reach expected target version/digest for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）的内核文件未达到预期版本或校验值。", canRetry: true);
+            }
+            return obs.CoreBinaryValid ? CleanTemp(ep) : KeepRecovery(rec,
+                $"Core binary is invalid after interrupted '{opLabel}' ({phase}).",
+                $"中断的「{opLabel}」（{phase}）后内核文件校验失败。", canRetry: true);
+        }
+
+        var geoTargetSpec = PickConcreteSpec(rec.TargetRevision, rec.TargetValue);
+        var geoPrevSpec = PickConcreteSpec(rec.PreviousRevision, rec.PreviousValue);
+        if (isRecoveryReq || geoTargetSpec != null || obs.IsCoreRunning) {
+            if (obs.GeoDataValid && geoTargetSpec != null && MatchesDigest(geoTargetSpec, obs.GeoDataSha256))
+                return Verified(ep);
+            if (isApplying && !obs.IsCoreRunning && obs.GeoDataValid && geoPrevSpec != null
+                && MatchesDigest(geoPrevSpec, obs.GeoDataSha256))
+                return CleanTemp(ep);
+            return KeepRecovery(rec,
+                $"GeoData file did not reach expected target digest for '{opLabel}' ({phase}).",
+                $"「{opLabel}」（{phase}）的 GeoData 文件未达到预期校验值。", canRetry: true);
+        }
+        return obs.GeoDataValid ? CleanTemp(ep) : KeepRecovery(rec,
+            $"GeoData file is invalid after interrupted '{opLabel}' ({phase}).",
+            $"中断的「{opLabel}」（{phase}）后 GeoData 文件校验失败。", canRetry: true);
     }
 
     private static StartupRecoveryDecision EvaluateRollingBack(
-        PendingTransactionRecord rec, StartupRecoveryObservation obs, string op, string opLabel) {
+        PendingTransactionRecord rec, RecoveryObservation obs, RecoveryEntryPoint ep, string op, string opLabel) {
         if (!obs.SystemProxyHealedOk || obs.HasUnrestoredSystemProxyOwnership)
-            return RecoveryRequired(rec,
+            return KeepRecovery(rec,
                 $"System proxy ownership could not be healed while finalizing rollback for '{opLabel}'.",
                 $"完成「{opLabel}」回滚时系统代理归属未能自动修复。");
 
         if (EqIc(op, "ActivateProfile")) {
             if (SameOpt(obs.CurrentActiveSubId, rec.PreviousValue)) {
-                var verified = Blank(rec.PreviousValue)
+                var diskOk = Blank(rec.PreviousValue)
                     ? !rec.RequiresActiveProfile
-                    : obs.ActiveProfilePayloadReadable
+                    : obs.ActiveProfileReadState == ResourceReadState.Readable
                         && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision));
-                return verified ? Verified() : RecoveryRequired(rec,
+                var rtOk = !obs.IsCoreRunning || SameOpt(obs.AppliedProfileId, rec.PreviousValue);
+                return diskOk && rtOk ? Verified(ep) : KeepRecovery(rec,
                     $"Rolled-back profile could not be verified for '{opLabel}'.",
-                    $"无法验证「{opLabel}」回滚后的目标配置。");
+                    $"无法验证「{opLabel}」回滚后的目标配置。", canRetry: diskOk && !rtOk);
             }
-            if (HasText(rec.PreviousValue) && obs.PreviousProfileExistsAndReadable
+            if (HasText(rec.PreviousValue) && obs.PreviousProfileReadState == ResourceReadState.Readable
                 && (Blank(rec.PreviousRevision) || Eq(obs.PreviousProfileConfigHash, rec.PreviousRevision)))
-                return ContinueRollback(rec.PreviousValue, opLabel);
-            return RecoveryRequired(rec,
-                $"Previous profile is unavailable or mismatched while continuing rollback for '{opLabel}'.",
-                $"继续「{opLabel}」回滚时原配置不可用或版本不匹配。");
+                return ContinueRollbackOrKeep(rec, ep, rec.PreviousValue, opLabel);
+            return obs.PreviousProfileReadState == ResourceReadState.ReadError
+                ? ReadStateFailure(rec, obs.PreviousProfileReadState, "Previous profile payload", "原配置载荷",
+                    $"continuing rollback for '{opLabel}'", $"继续「{opLabel}」回滚")
+                : KeepRecovery(rec,
+                    $"Previous profile is unavailable or mismatched while continuing rollback for '{opLabel}'.",
+                    $"继续「{opLabel}」回滚时原配置不可用或版本不匹配。");
         }
         if (EqIc(op, "SaveRawSubscription")) {
             var prevHash = PickRev(rec.PreviousRevision, rec.PreviousValue);
-            if (HasText(rec.ResourceId) && Eq(obs.CurrentActiveSubId, rec.ResourceId)
-                && obs.ActiveProfilePayloadReadable && HasText(prevHash) && Eq(obs.CurrentActiveConfigHash, prevHash))
-                return Verified();
-            if (HasText(rec.ResourceId) && obs.PreviousProfileExistsAndReadable
+            var diskPrevOk = HasText(rec.ResourceId) && obs.TargetProfileReadState == ResourceReadState.Readable
+                && HasText(prevHash) && Eq(obs.TargetProfileConfigHash, prevHash);
+            var rtPrevOk = !obs.IsCoreRunning || !Eq(obs.CurrentActiveSubId, rec.ResourceId)
+                || (Eq(obs.AppliedProfileId, rec.ResourceId) && Eq(obs.AppliedConfigHash, prevHash));
+            if (diskPrevOk && rtPrevOk) return Verified(ep);
+            if (!diskPrevOk && HasText(rec.ResourceId) && obs.PreviousProfileReadState == ResourceReadState.Readable
                 && (Blank(prevHash) || Eq(obs.PreviousProfileConfigHash, prevHash)))
-                return ContinueRollback(rec.ResourceId, opLabel);
-            return RecoveryRequired(rec,
+                return ContinueRollbackOrKeep(rec, ep, rec.ResourceId, opLabel);
+            return KeepRecovery(rec,
                 $"Previous profile snapshot is unavailable or mismatched while rolling back '{opLabel}'.",
-                $"回滚「{opLabel}」时原配置快照不可用或版本不匹配。");
+                $"回滚「{opLabel}」时原配置快照不可用或版本不匹配。", canRetry: diskPrevOk && !rtPrevOk);
         }
         if (EqIc(op, "RestoreBackup")) {
-            var verified = SameOpt(obs.CurrentActiveSubId, rec.PreviousValue)
+            var diskOk = SameOpt(obs.CurrentActiveSubId, rec.PreviousValue)
                 && (Blank(rec.PreviousValue)
                     ? !rec.RequiresActiveProfile
-                    : obs.ActiveProfilePayloadReadable
+                    : obs.ActiveProfileReadState == ResourceReadState.Readable
                         && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision)));
-            return verified ? Verified() : RecoveryRequired(rec,
+            var rtOk = !obs.IsCoreRunning || SameOpt(obs.AppliedProfileId, rec.PreviousValue);
+            return diskOk && rtOk ? Verified(ep) : KeepRecovery(rec,
                 $"Backup rollback for '{opLabel}' is incomplete and requires manual recovery.",
-                $"「{opLabel}」的备份回滚未完成，需要人工恢复。");
+                $"「{opLabel}」的备份回滚未完成，需要人工恢复。", canRetry: diskOk && !rtOk);
         }
         if (EqIc(op, "SwitchTunMode")) {
             if (!TryParseTunValue(rec.PreviousValue, out var prevTun))
-                return RecoveryRequired(rec,
+                return KeepRecovery(rec,
                     $"Previous TUN mode state is missing or invalid while rolling back '{opLabel}'.",
                     $"回滚「{opLabel}」时缺少或无法解析原 TUN 模式状态。");
-            return obs.CurrentEnableTun == prevTun ? Verified() : ContinueRollback(null, opLabel);
+            if (obs.CurrentEnableTun == prevTun)
+                return !obs.IsCoreRunning || obs.AppliedEnableTun == prevTun ? Verified(ep) : KeepRecovery(rec,
+                    $"Rolled-back TUN mode is saved but not yet applied to the running core for '{opLabel}'.",
+                    $"「{opLabel}」回滚后的 TUN 模式尚未在运行内核中生效。", canRetry: true);
+            return ContinueRollbackOrKeep(rec, ep, null, opLabel);
         }
-        if (EqIc(op, "UpdateCoreBinary"))
-            return obs.CoreBinaryValid ? Verified() : RecoveryRequired(rec,
-                $"Core binary is still invalid after rollback for '{opLabel}'.",
-                $"「{opLabel}」回滚后内核文件仍然无效。");
-        if (EqIc(op, "UpdateGeoData"))
-            return obs.GeoDataValid ? Verified() : RecoveryRequired(rec,
-                $"GeoData file is still invalid after rollback for '{opLabel}'.",
-                $"「{opLabel}」回滚后 GeoData 文件仍然无效。");
+        if (EqIc(op, "UpdateCoreBinary")) {
+            var prevSpec = PickConcreteSpec(rec.PreviousRevision, rec.PreviousValue);
+            var ok = obs.CoreBinaryValid
+                && (prevSpec == null || MatchesBinaryOrDigest(prevSpec, obs.CoreBinaryVersion, obs.CoreBinarySha256));
+            return ok ? Verified(ep) : KeepRecovery(rec,
+                $"Core binary is still invalid or mismatched after rollback for '{opLabel}'.",
+                $"「{opLabel}」回滚后内核文件仍然无效或版本不匹配。", canRetry: true);
+        }
+        var prevGeoSpec = PickConcreteSpec(rec.PreviousRevision, rec.PreviousValue);
+        var geoOk = obs.GeoDataValid && (prevGeoSpec == null || MatchesDigest(prevGeoSpec, obs.GeoDataSha256));
+        return geoOk ? Verified(ep) : KeepRecovery(rec,
+            $"GeoData file is still invalid or mismatched after rollback for '{opLabel}'.",
+            $"「{opLabel}」回滚后 GeoData 文件仍然无效或校验值不匹配。", canRetry: true);
+    }
+}
 
-        return RecoveryRequired(rec,
-            $"Unknown transaction operation '{opLabel}' cannot complete rollback automatically.",
-            $"未知事务类型「{opLabel}」无法自动完成回滚。");
+public static class StartupRecoveryEvaluator {
+    private static readonly HashSet<string> EmptyInFlight = new(ScOrd);
+
+    public static StartupRecoveryDecision Evaluate(PendingTransactionRecord rec, StartupRecoveryObservation obs) {
+        ArgumentNullException.ThrowIfNull(rec);
+        ArgumentNullException.ThrowIfNull(obs);
+        var activeRead = Blank(obs.CurrentActiveSubId)
+            ? (obs.ActiveProfilePayloadReadable ? ResourceReadState.NotApplicable : ResourceReadState.ReadError)
+            : (obs.ActiveProfilePayloadReadable ? ResourceReadState.Readable : ResourceReadState.ReadError);
+        var prevRead = obs.PreviousProfileExistsAndReadable ? ResourceReadState.Readable : ResourceReadState.Missing;
+        var hasTargetMatch = HasText(rec.ResourceId) && Eq(obs.CurrentActiveSubId, rec.ResourceId);
+        var targetRead = hasTargetMatch ? activeRead
+            : HasText(rec.ResourceId) ? ResourceReadState.Missing : ResourceReadState.NotApplicable;
+        return RecoveryEvaluator.Evaluate(rec, new RecoveryObservation(
+            ActiveInFlightTransactionIds: EmptyInFlight,
+            CurrentActiveSubId: obs.CurrentActiveSubId,
+            ActiveProfileReadState: activeRead,
+            CurrentActiveConfigHash: obs.CurrentActiveConfigHash,
+            TargetProfileReadState: targetRead,
+            TargetProfileConfigHash: hasTargetMatch ? obs.CurrentActiveConfigHash : null,
+            PreviousProfileReadState: prevRead,
+            PreviousProfileConfigHash: obs.PreviousProfileConfigHash,
+            AllProtectedFilesPresent: true,
+            MissingProtectedFile: null,
+            CurrentEnableTun: obs.CurrentEnableTun,
+            SystemProxyOn: false,
+            SystemProxyHealedOk: obs.SystemProxyHealedOk,
+            HasUnrestoredSystemProxyOwnership: obs.HasUnrestoredSystemProxyOwnership,
+            CoreBinaryValid: obs.CoreBinaryValid,
+            CoreBinaryVersion: null,
+            CoreBinarySha256: null,
+            PreviousCoreBinaryAvailable: obs.PreviousCoreBinaryAvailable,
+            GeoDataValid: obs.GeoDataValid,
+            GeoDataSha256: null,
+            PreviousGeoDataAvailable: obs.PreviousGeoDataAvailable,
+            IsCoreRunning: false,
+            AppliedProfileId: null,
+            AppliedConfigHash: null,
+            AppliedEnableTun: null,
+            LastRunning: obs.LastRunning,
+            HasEffectiveProfile: obs.HasEffectiveProfile), RecoveryEntryPoint.Startup);
+    }
+}
+
+public sealed class RecoveryCoordinator(TransactionJournal transactions) {
+    private sealed class InFlightScope(RecoveryCoordinator owner, string txId) : IDisposable {
+        private int _disposed;
+        public void Dispose() { if (Interlocked.Exchange(ref _disposed, 1) == 0) owner.ReleaseInFlight(txId); }
+    }
+    private static readonly HashSet<string> EmptySet = new(ScOrd);
+    private readonly Lock _inFlightGate = new();
+    private readonly Dictionary<string, int> _inFlight = new(ScOrd);
+    private volatile RecoveryStateSnapshot _summary = RecoveryStateSnapshot.HealthySnapshot;
+    public RecoveryStateSnapshot CurrentSummary => _summary;
+
+    public IDisposable TrackInFlight(string transactionId) {
+        if (Blank(transactionId)) return new InFlightScope(this, "");
+        lock (_inFlightGate) _inFlight[transactionId] = _inFlight.GetValueOrDefault(transactionId) + 1;
+        return new InFlightScope(this, transactionId);
+    }
+    private void ReleaseInFlight(string txId) {
+        if (Blank(txId)) return;
+        lock (_inFlightGate) {
+            if (!_inFlight.TryGetValue(txId, out var c)) return;
+            if (c <= 1) _inFlight.Remove(txId); else _inFlight[txId] = c - 1;
+        }
+    }
+    public IReadOnlySet<string> SnapshotInFlight() {
+        lock (_inFlightGate) return _inFlight.Count == 0 ? EmptySet : new HashSet<string>(_inFlight.Keys, ScOrd);
+    }
+
+    public RecoveryStateSnapshot RefreshSummary(
+        Func<PendingTransactionRecord, RecoveryObservation> observe, bool isEn,
+        string? externalIssueEn = null, string? externalIssueZh = null) {
+        if (!transactions.TryListPending(out var pending, out var readErr))
+            return SetReadErrorSummary(readErr, null, RecoveryEntryPoint.RuntimeApplySuccess);
+        return BuildAndPublishSummary(pending, null, observe, RecoveryEntryPoint.RuntimeApplySuccess,
+            isEn, null, externalIssueEn, externalIssueZh);
+    }
+
+    public RecoveryStateSnapshot Reconcile(
+        RecoveryEntryPoint entryPoint,
+        Func<PendingTransactionRecord, RecoveryObservation> observe,
+        Action<PendingTransactionRecord, StartupRecoveryDecision>? executeRollbackAction,
+        Action? cleanTempFiles,
+        Action? pruneOrphans,
+        Action<string>? log,
+        bool isEn,
+        string? externalIssueEn = null,
+        string? externalIssueZh = null) {
+        if (!transactions.TryListPending(out var initial, out var readErr))
+            return SetReadErrorSummary(readErr, log, entryPoint);
+
+        var canMutate = entryPoint is RecoveryEntryPoint.Startup or RecoveryEntryPoint.ManualRetry;
+        var completedAny = false;
+        string? ioErrSeen = null;
+        Dictionary<string, (StartupRecoveryDecision Decision, string? En, string? Zh)> evalMap = new(ScOrd);
+
+        void TryMarkRecReq(string txId, string? reason) {
+            try { transactions.MarkRecoveryRequired(txId, reason); }
+            catch (Exception ex) { ioErrSeen ??= TransactionJournal.SanitizeReason(ex.Message) ?? "Journal write failed."; }
+        }
+
+        foreach (var rec in initial) {
+            var obs = observe(rec);
+            if (obs.ActiveInFlightTransactionIds != null && obs.ActiveInFlightTransactionIds.Contains(rec.TransactionId)) continue;
+
+            if (canMutate && !EqIc(rec.Phase, "RecoveryRequired") && rec.RetryCount >= 2) {
+                var en = $"Startup recovery stopped retrying transaction '{rec.OperationType}' after reaching retry limit.";
+                var zh = $"事务「{rec.OperationType}」已达到启动恢复重试上限，需人工检查。";
+                TryMarkRecReq(rec.TransactionId, isEn ? en : zh);
+                var decCap = new StartupRecoveryDecision(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+                    false, false, null, "RecoveryRequired", en, zh, CanRetry: false);
+                evalMap[rec.TransactionId] = (decCap, en, zh);
+                log?.Invoke($"Recovery warning ({entryPoint}): {(isEn ? en : zh)}");
+                continue;
+            }
+
+            var decision = RecoveryEvaluator.Evaluate(rec, obs, entryPoint);
+            if (decision.IsInFlight) continue;
+
+            switch (decision.Kind) {
+                case StartupRecoveryDecisionKind.CleanTempAndComplete:
+                case StartupRecoveryDecisionKind.CompleteVerified:
+                    if (decision.ShouldCleanTempFiles) cleanTempFiles?.Invoke();
+                    if (transactions.TryCompleteVerified(rec.TransactionId, rec.Phase, rec.TargetValue, rec.TargetRevision,
+                        out var changed, out var ioErr)) {
+                        completedAny = true;
+                        log?.Invoke($"Recovery ({entryPoint}) reconciled {rec.OperationType} ({rec.Phase}) -> {decision.Kind}.");
+                    } else if (HasText(ioErr)) {
+                        ioErrSeen ??= ioErr;
+                        var en = $"Failed to persist completion for '{rec.OperationType}': {ioErr}";
+                        var zh = $"持久化完成「{rec.OperationType}」失败：{ioErr}";
+                        evalMap[rec.TransactionId] = (new(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+                            false, false, null, rec.Phase, en, zh, CanRetry: decision.CanRetry), en, zh);
+                        log?.Invoke($"Recovery journal write error ({entryPoint}): {en}");
+                    } else if (changed) {
+                        log?.Invoke($"Recovery ({entryPoint}) skipped '{rec.OperationType}' ({rec.TransactionId}): changed concurrently.");
+                    }
+                    break;
+                case StartupRecoveryDecisionKind.ContinueRollbackToPrevious: {
+                    var incOk = false;
+                    try { incOk = transactions.TryIncrementRetry(rec.TransactionId, 2); }
+                    catch (Exception ex) { ioErrSeen ??= TransactionJournal.SanitizeReason(ex.Message) ?? "Journal write failed."; }
+                    if (!incOk) {
+                        var en = HasText(ioErrSeen) ? $"Failed to update rollback retry counter: {ioErrSeen}"
+                            : "Startup rollback exceeded retry limit.";
+                        var zh = HasText(ioErrSeen) ? $"更新回滚重试计数失败：{ioErrSeen}" : "启动回滚超过重试上限，需人工检查。";
+                        if (ioErrSeen == null) TryMarkRecReq(rec.TransactionId, isEn ? en : zh);
+                        evalMap[rec.TransactionId] = (new(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+                            false, false, null, "RecoveryRequired", en, zh), en, zh);
+                        log?.Invoke($"Recovery warning ({entryPoint}): {(isEn ? en : zh)}");
+                        break;
+                    }
+                    Try(() => executeRollbackAction?.Invoke(rec, decision));
+                    var dec2 = RecoveryEvaluator.Evaluate(rec, observe(rec), entryPoint);
+                    if (dec2.ShouldCompleteJournal) {
+                        if (dec2.ShouldCleanTempFiles) cleanTempFiles?.Invoke();
+                        if (transactions.TryCompleteVerified(rec.TransactionId, rec.Phase, rec.TargetValue, rec.TargetRevision,
+                            out _, out var ioErr2)) {
+                            completedAny = true;
+                            log?.Invoke($"Recovery ({entryPoint}) completed rollback for {rec.OperationType}.");
+                        } else if (HasText(ioErr2)) {
+                            ioErrSeen ??= ioErr2;
+                            var en = $"Rollback verified but failed to update journal: {ioErr2}";
+                            var zh = $"回滚已验证但更新事务日志失败：{ioErr2}";
+                            evalMap[rec.TransactionId] = (new(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+                                false, false, null, rec.Phase, en, zh), en, zh);
+                        }
+                    } else {
+                        var rbEn = dec2.DiagnosticMessageEn ?? "Rollback verification failed.";
+                        var rbZh = dec2.DiagnosticMessageZh ?? "回滚后校验未通过。";
+                        TryMarkRecReq(rec.TransactionId, isEn ? rbEn : rbZh);
+                        evalMap[rec.TransactionId] = (dec2, rbEn, rbZh);
+                        log?.Invoke($"Recovery warning ({entryPoint}): {(isEn ? rbEn : rbZh)}");
+                    }
+                    break;
+                }
+                default: {
+                    var en = decision.DiagnosticMessageEn ?? $"Pending transaction '{rec.OperationType}' requires manual recovery.";
+                    var zh = decision.DiagnosticMessageZh ?? $"未完成事务「{rec.OperationType}」需要人工恢复。";
+                    if (canMutate && !EqIc(rec.Phase, "RecoveryRequired"))
+                        TryMarkRecReq(rec.TransactionId, HasText(rec.FailureReason) ? rec.FailureReason : (isEn ? en : zh));
+                    evalMap[rec.TransactionId] = (decision, en, zh);
+                    if (canMutate) log?.Invoke($"Recovery warning ({entryPoint}): {(isEn ? en : zh)}");
+                    break;
+                }
+            }
+        }
+
+        if (completedAny && ioErrSeen == null) pruneOrphans?.Invoke();
+        if (!transactions.TryListPending(out var remaining, out var postReadErr))
+            return SetReadErrorSummary(postReadErr ?? ioErrSeen, log, entryPoint);
+        return BuildAndPublishSummary(remaining, evalMap, observe, entryPoint, isEn, ioErrSeen, externalIssueEn, externalIssueZh);
+    }
+
+    public int CompleteSupersededForExplicitOperation(
+        string operationType, string? resourceId, string supersedingTxId, string reason, Action<string>? log) {
+        if (Blank(operationType)) return 0;
+        if (!transactions.TryListPending(out var pending, out var readErr)) {
+            if (HasText(readErr)) log?.Invoke($"Could not read journal while superseding '{operationType}': {readErr}");
+            return 0;
+        }
+        var inFlight = SnapshotInFlight();
+        var completed = 0;
+        foreach (var rec in pending) {
+            if (Eq(rec.TransactionId, supersedingTxId) || inFlight.Contains(rec.TransactionId)) continue;
+            if (!EqIc(rec.OperationType, operationType) || !EqIc(rec.Phase, "RecoveryRequired")) continue;
+            if (HasText(resourceId)) {
+                var recRes = HasText(rec.ResourceId) ? rec.ResourceId
+                    : EqIc(operationType, "ActivateProfile") ? rec.TargetValue : null;
+                if (EqIc(operationType, "ActivateProfile") || EqIc(operationType, "SaveRawSubscription")) {
+                    if (!Eq(recRes, resourceId)) continue;
+                } else if (HasText(recRes) && !EqIc(recRes, resourceId)) continue;
+            }
+            if (transactions.TryCompleteVerified(rec.TransactionId, rec.Phase, rec.TargetValue, rec.TargetRevision,
+                out _, out var ioErr, supersedingTxId, reason)) {
+                completed++;
+                log?.Invoke($"Superseded recovery '{rec.OperationType}' ({rec.TransactionId}) by '{supersedingTxId}': {reason}");
+            } else if (HasText(ioErr)) {
+                log?.Invoke($"Failed to supersede '{rec.OperationType}' ({rec.TransactionId}): {ioErr}");
+            }
+        }
+        return completed;
+    }
+
+    private RecoveryStateSnapshot SetReadErrorSummary(string? readErr, Action<string>? log, RecoveryEntryPoint ep) {
+        var errText = HasText(readErr) ? readErr : "Transaction journal could not be read.";
+        var snap = new RecoveryStateSnapshot(
+            RecoveryHealthState.Unknown, 0, [],
+            $"Unable to verify pending recovery transactions: {errText}",
+            $"无法读取待恢复事务日志：{errText}",
+            errText);
+        _summary = snap;
+        log?.Invoke($"Recovery reconcile journal read error ({ep}): {errText}");
+        return snap;
+    }
+
+    private RecoveryStateSnapshot BuildAndPublishSummary(
+        List<PendingTransactionRecord> remaining,
+        Dictionary<string, (StartupRecoveryDecision Decision, string? En, string? Zh)>? evalMap,
+        Func<PendingTransactionRecord, RecoveryObservation> observe,
+        RecoveryEntryPoint entryPoint, bool isEn, string? ioErrSeen, string? extEn, string? extZh) {
+        var inFlight = SnapshotInFlight();
+        List<PendingRecoveryItem> items = [];
+        List<string> msgsEn = [], msgsZh = [];
+        if (HasText(extEn)) msgsEn.Add(extEn);
+        if (HasText(extZh)) msgsZh.Add(extZh);
+        if (HasText(ioErrSeen)) {
+            msgsEn.Add($"Failed to update pending transaction journal: {ioErrSeen}");
+            msgsZh.Add($"更新待恢复事务日志失败：{ioErrSeen}");
+        }
+        foreach (var rec in remaining) {
+            if (inFlight.Contains(rec.TransactionId)) continue;
+            StartupRecoveryDecision dec; string? en, zh;
+            if (evalMap != null && evalMap.TryGetValue(rec.TransactionId, out var cached))
+                (dec, en, zh) = cached;
+            else {
+                dec = RecoveryEvaluator.Evaluate(rec, observe(rec), entryPoint);
+                if (dec.IsInFlight) continue;
+                (en, zh) = (dec.DiagnosticMessageEn, dec.DiagnosticMessageZh);
+            }
+            en ??= HasText(rec.FailureReason) ? rec.FailureReason : $"Pending transaction '{rec.OperationType}' requires recovery.";
+            zh ??= HasText(rec.FailureReason) ? rec.FailureReason : $"未完成事务「{rec.OperationType}」需要恢复。";
+            items.Add(new() {
+                TransactionId = rec.TransactionId, OperationType = rec.OperationType, Phase = rec.Phase,
+                ResourceId = rec.ResourceId, Reason = isEn ? en : zh, CanRetry = dec.CanRetry
+            });
+            msgsEn.Add(en); msgsZh.Add(zh);
+        }
+        var state = HasText(ioErrSeen) ? RecoveryHealthState.Unknown
+            : (items.Count > 0 || HasText(extEn) || HasText(extZh))
+                ? RecoveryHealthState.RecoveryRequired : RecoveryHealthState.Healthy;
+        var snap = state == RecoveryHealthState.Healthy
+            ? RecoveryStateSnapshot.HealthySnapshot
+            : new RecoveryStateSnapshot(state, items.Count, items,
+                msgsEn.Count > 0 ? string.Join(" ", msgsEn) : null,
+                msgsZh.Count > 0 ? string.Join(" ", msgsZh) : null,
+                ioErrSeen);
+        _summary = snap;
+        return snap;
     }
 }
 

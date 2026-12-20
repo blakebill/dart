@@ -283,6 +283,8 @@ public sealed partial class TransactionJournal(string rootDirectory) {
     public const int CurrentVersion = 1;
     public const string JournalFileName = "pending-transactions.json";
     private readonly Lock _gate = new();
+    internal Func<Exception>? SimulatedReadFaultForTest { get; set; }
+    internal Func<Exception>? SimulatedWriteFaultForTest { get; set; }
     public string RootDirectory { get; } = Path.GetFullPath(rootDirectory);
     public string JournalPath => Path.Combine(RootDirectory, JournalFileName);
 
@@ -360,8 +362,38 @@ public sealed partial class TransactionJournal(string rootDirectory) {
         }
     }
 
+    public bool TryCompleteVerified(
+        string transactionId, string expectedPhase, string? expectedTargetValue, string? expectedTargetRevision,
+        out bool notFoundOrChanged, out string? ioError, string? supersededByTxId = null, string? supersedeReason = null) {
+        notFoundOrChanged = false; ioError = null;
+        if (string.IsNullOrWhiteSpace(transactionId)) { notFoundOrChanged = true; return false; }
+        lock (_gate) {
+            if (!TryReadDocStrictLocked(out var doc, out ioError)) return false;
+            var rec = doc.Records.FirstOrDefault(r => string.Equals(r.TransactionId, transactionId, StringComparison.Ordinal));
+            if (rec == null
+                || !string.Equals(rec.Phase, expectedPhase, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(rec.TargetValue ?? "", expectedTargetValue ?? "", StringComparison.Ordinal)
+                || !string.Equals(rec.TargetRevision ?? "", expectedTargetRevision ?? "", StringComparison.Ordinal)) {
+                notFoundOrChanged = true; return false;
+            }
+            if (supersededByTxId != null) rec.SupersededByTransactionId = SanitizeValue(supersededByTxId);
+            if (supersedeReason != null) rec.SupersedeReason = SanitizeReason(supersedeReason);
+            doc.Records.Remove(rec);
+            try { WriteDocLocked(doc); return true; }
+            catch (Exception ex) { ioError = SanitizeReason(ex.Message) ?? "Failed to write transaction journal."; return false; }
+        }
+    }
+
     public List<PendingTransactionRecord> ListPending() {
         lock (_gate) return [.. ReadDocLocked().Records.Select(static r => r.Clone())];
+    }
+
+    public bool TryListPending(out List<PendingTransactionRecord> records, out string? error) {
+        lock (_gate) {
+            if (!TryReadDocStrictLocked(out var doc, out error)) { records = []; return false; }
+            records = [.. doc.Records.Select(static r => r.Clone())];
+            return true;
+        }
     }
 
     public bool TryIncrementRetry(string transactionId, int maxRetries = 2) {
@@ -377,35 +409,54 @@ public sealed partial class TransactionJournal(string rootDirectory) {
         }
     }
 
-    public static HashSet<string> GetProtectedPayloadFiles(string rootDirectory) {
-        HashSet<string> files = new(SC.OrdinalIgnoreCase);
-        if (string.IsNullOrWhiteSpace(rootDirectory)) return files;
+    public static bool TryGetProtectedPayloadFiles(string rootDirectory, out HashSet<string> files) {
+        files = new(SC.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(rootDirectory)) return true;
         var path = Path.Combine(rootDirectory, JournalFileName);
-        if (!File.Exists(path)) return files;
+        if (!File.Exists(path)) return true;
         try {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var doc = JsonSerializer.Deserialize(fs, J.Default.PendingTransactionJournal);
-            if (doc?.Records == null) return files;
+            if (doc == null) return false;
+            if (doc.Records == null) return true;
             foreach (var rec in doc.Records) {
                 if (rec?.ProtectedFiles == null) continue;
                 foreach (var f in rec.ProtectedFiles) if (SanitizeFileName(f) is { Length: > 0 } safe) files.Add(safe);
             }
-        } catch { }
-        return files;
+            return true;
+        } catch { files.Clear(); return false; }
     }
 
-    private PendingTransactionJournal ReadDocLocked() {
-        if (!File.Exists(JournalPath)) return new() { Version = CurrentVersion };
+    public static HashSet<string> GetProtectedPayloadFiles(string rootDirectory) =>
+        TryGetProtectedPayloadFiles(rootDirectory, out var files) ? files : new(SC.OrdinalIgnoreCase);
+
+    private bool TryReadDocStrictLocked(out PendingTransactionJournal doc, out string? error) {
+        if (SimulatedReadFaultForTest is { } rf) {
+            var ex = rf(); doc = new() { Version = CurrentVersion };
+            error = SanitizeReason(ex?.Message) ?? "Simulated transaction journal read fault.";
+            return false;
+        }
+        if (!File.Exists(JournalPath)) { doc = new() { Version = CurrentVersion }; error = null; return true; }
         try {
             using var fs = new FileStream(JournalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var doc = JsonSerializer.Deserialize(fs, J.Default.PendingTransactionJournal) ?? new();
-            doc.Version = CurrentVersion;
-            doc.Records = [.. (doc.Records ?? []).Where(static r => r != null && !string.IsNullOrWhiteSpace(r.TransactionId))];
-            foreach (var r in doc.Records) r.ProtectedFiles ??= [];
-            return doc;
-        } catch { return new() { Version = CurrentVersion }; }
+            var parsed = JsonSerializer.Deserialize(fs, J.Default.PendingTransactionJournal);
+            if (parsed == null) {
+                doc = new() { Version = CurrentVersion }; error = "Transaction journal document was empty or null."; return false;
+            }
+            parsed.Version = CurrentVersion;
+            parsed.Records = [.. (parsed.Records ?? []).Where(static r => r != null && !string.IsNullOrWhiteSpace(r.TransactionId))];
+            foreach (var r in parsed.Records) r.ProtectedFiles ??= [];
+            doc = parsed; error = null; return true;
+        } catch (Exception ex) {
+            doc = new() { Version = CurrentVersion };
+            error = SanitizeReason(ex.Message) ?? "Failed to read transaction journal.";
+            return false;
+        }
     }
+    private PendingTransactionJournal ReadDocLocked() =>
+        TryReadDocStrictLocked(out var doc, out _) ? doc : new() { Version = CurrentVersion };
     private void WriteDocLocked(PendingTransactionJournal doc) {
+        if (SimulatedWriteFaultForTest is { } wf) throw wf();
         doc.Version = CurrentVersion;
         FileUtils.WriteTextAtomic(JournalPath, JsonSerializer.Serialize(doc, J.Default.PendingTransactionJournal));
     }

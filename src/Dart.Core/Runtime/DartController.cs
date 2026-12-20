@@ -36,6 +36,7 @@ public sealed class DartController : IDisposable {
     private readonly Dictionary<string, List<CancellationTokenSource>> _subRefreshTokens = new(ScOrd);
     private readonly Dictionary<string, List<CancellationTokenSource>> _crsRefreshTokens = new(ScOrd);
     private readonly Queue<long> _crashTimestamps = new(); private readonly AutoNodeSelector _autoSelector = new();
+    private readonly RecoveryCoordinator _recovery;
     private readonly string? _customDataDir; private SmartSelectionEngine? _smart; private RunningCoreTopology? _runningTopology;
     private CancellationTokenSource? _runtimeLoopsCts, _bgTimersCts, _activeTrafficCts;
     private volatile ActiveSweepNodesSnapshot? _activeSweepNodes;
@@ -46,9 +47,9 @@ public sealed class DartController : IDisposable {
     private long _applyReqSeq, _lastConfirmedApplySeq;
     private TaskCompletionSource _trafficWake = WakeTcs(), _sweepWake = WakeTcs();
     private string _lastPhysNetKey = "", _cachedBaseNodesKey = "", _cachedNodesKey = "", _lastDesiredStamp = "";
-    private string? _appliedRuntimeStamp, _activeJournalTxId;
+    private string? _appliedRuntimeStamp;
     private HashSet<string> _liveRoutedSelectGroups = new(ScOrd);
-    private int _smartCursor, _overrideFailStreak, _coreCheckInFlight, _prewarmInFlight, _pendingPowerResume;
+    private int _smartCursor, _overrideFailStreak, _coreCheckInFlight, _prewarmInFlight, _pendingPowerResume, _appliedEnableTun = -1;
     private int _runtimeState = (int)CoreRuntimeState.Stopped, _consistencyState = (int)RuntimeConsistencyState.Synced;
     private volatile string? _appliedProfileId, _appliedConfigHash, _appliedClashMode, _appliedSelectedNode, _lastConsistencyMessage;
     private bool _dialSupported = true, _lastCoreCheckProxy, _lastCoreCheckOk, _coreCheckDelayed, _forceCoreRunningForTest;
@@ -63,21 +64,37 @@ public sealed class DartController : IDisposable {
         get => (CoreRuntimeState)Volatile.Read(ref _runtimeState);
         private set => Volatile.Write(ref _runtimeState, (int)value);
     }
-    public RuntimeConsistencyState ConsistencyState {
+    public RuntimeConsistencyState ConfigApplyState {
         get => (RuntimeConsistencyState)Volatile.Read(ref _consistencyState);
         private set => Volatile.Write(ref _consistencyState, (int)value);
     }
+    public string? LastConfigApplyMessage { get => _lastConsistencyMessage; private set => _lastConsistencyMessage = value; }
+    public RecoveryStateSnapshot RecoverySummary => _recovery.CurrentSummary;
+    public int PendingRecoveryCount => RecoverySummary.PendingCount;
+    public RuntimeConsistencyState ConsistencyState => RecoverySummary.State switch {
+        RecoveryHealthState.RecoveryRequired => RuntimeConsistencyState.RecoveryRequired,
+        RecoveryHealthState.Unknown => RuntimeConsistencyState.Unknown,
+        _ => ConfigApplyState
+    };
     public string? AppliedProfileId { get => _appliedProfileId; private set => _appliedProfileId = value; }
     public string? AppliedConfigHash { get => _appliedConfigHash; private set => _appliedConfigHash = value; }
     public string? AppliedClashMode { get => _appliedClashMode; private set => _appliedClashMode = value; }
     public string? AppliedSelectedNode { get => _appliedSelectedNode; private set => _appliedSelectedNode = value; }
-    public string? LastConsistencyMessage { get => _lastConsistencyMessage; private set => _lastConsistencyMessage = value; }
+    public string? LastConsistencyMessage {
+        get {
+            var rec = RecoverySummary;
+            if (rec.State != RecoveryHealthState.Healthy)
+                return IsEn ? (rec.MessageEn ?? rec.MessageZh ?? _lastConsistencyMessage)
+                    : (rec.MessageZh ?? rec.MessageEn ?? _lastConsistencyMessage);
+            return _lastConsistencyMessage;
+        }
+    }
     public long DesiredConfigVersion => SyncDesiredConfigVersion();
     public long AppliedConfigVersion => Volatile.Read(ref _appliedConfigVersion);
     public bool HasUnappliedChanges {
         get {
             var (curStamp, _) = SyncDesiredConfigState();
-            if (ConsistencyState is RuntimeConsistencyState.SavedNotApplied
+            if (ConfigApplyState is RuntimeConsistencyState.SavedNotApplied
                 or RuntimeConsistencyState.SavedPendingStart or RuntimeConsistencyState.Unknown) return true;
             if (!IsCoreRunning) return false;
             lock (_appliedStateGate) return !Eq(_appliedRuntimeStamp, curStamp);
@@ -103,7 +120,7 @@ public sealed class DartController : IDisposable {
     internal DartController(string? customDataDir, string? bundledBinDirectory, ISystemProxyBackend? proxyBackend) {
         _customDataDir = Blank(customDataDir) ? null : Path.GetFullPath(customDataDir);
         Store = new(_customDataDir); History = new(Store.RootDirectory); Backups = new(Store, History);
-        Transactions = new(Store.RootDirectory);
+        Transactions = new(Store.RootDirectory); _recovery = new(Transactions);
         Core = new(Store, bundledBinDirectory); Connections = new(Api); SystemProxy = new(Store, proxyBackend);
         Updates = new(Store, Core); Toolbox = new(Store, Core, Api, BuildCurrentConfigInternalAsync);
         Core.LogAdded += entry => LogAdded?.Invoke(entry); Core.UnexpectedExit += OnCoreUnexpectedExit;
@@ -194,6 +211,10 @@ public sealed class DartController : IDisposable {
         RuntimeConsistencyState.RolledBack => "rolled-back",
         RuntimeConsistencyState.RecoveryRequired => "recovery-required", _ => "unknown"
     };
+    internal static string FormatRecoveryHealthState(RecoveryHealthState state) => state switch {
+        RecoveryHealthState.RecoveryRequired => "recovery-required",
+        RecoveryHealthState.Unknown => "unknown", _ => "healthy"
+    };
     private bool IsSameRunningGeneration(long expectedGen) =>
         !_shuttingDown && IsCoreRunning && Volatile.Read(ref _coreGen) == expectedGen;
     private long NextApplyRequestSeq() => Interlocked.Increment(ref _applyReqSeq);
@@ -269,31 +290,32 @@ public sealed class DartController : IDisposable {
             AppliedConfigHash = prof?.ConfigHash;
             AppliedClashMode = s.ClashMode;
             AppliedSelectedNode = selected ?? Store.SelectedNode ?? GAuto;
+            Volatile.Write(ref _appliedEnableTun, s.EnableTun ? 1 : 0);
             Volatile.Write(ref _appliedConfigVersion, snapVer);
             matchesDesired = Eq(snapStamp, curDesired);
             if (matchesDesired) {
-                ConsistencyState = RuntimeConsistencyState.Synced;
-                LastConsistencyMessage = null;
-            } else if (ConsistencyState != RuntimeConsistencyState.RecoveryRequired) {
-                ConsistencyState = RuntimeConsistencyState.SavedNotApplied;
-                LastConsistencyMessage = Msg(
+                ConfigApplyState = RuntimeConsistencyState.Synced;
+                LastConfigApplyMessage = null;
+            } else if (ConfigApplyState != RuntimeConsistencyState.RecoveryRequired) {
+                ConfigApplyState = RuntimeConsistencyState.SavedNotApplied;
+                LastConfigApplyMessage = Msg(
                     "Saved, not yet applied: newer configuration changes are pending.",
                     "已保存，未生效：存在更新的配置变更待应用。");
             }
         }
         if (matchesDesired && completePendingRecovery)
-            CompleteVerifiedPendingTransactionsOnApplySuccess(prof, s);
+            ReconcilePendingRecoveryOnApplySuccess();
         return true;
     }
     internal bool TryRecordApplyFailure(long reqSeq, bool isUnknown, string errorMessage) {
         var (curStamp, _) = SyncDesiredConfigState();
         lock (_appliedStateGate) {
             if (reqSeq < _lastConfirmedApplySeq) return false;
-            if (ConsistencyState == RuntimeConsistencyState.RecoveryRequired) return false;
+            if (ConfigApplyState == RuntimeConsistencyState.RecoveryRequired) return false;
             if (IsCoreRunning && Eq(_appliedRuntimeStamp, curStamp) && !isUnknown) return false;
         }
-        ConsistencyState = isUnknown ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.SavedNotApplied;
-        LastConsistencyMessage = isUnknown
+        ConfigApplyState = isUnknown ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.SavedNotApplied;
+        LastConfigApplyMessage = isUnknown
             ? Msg($"Saved, runtime state unknown: {errorMessage}", $"已保存，运行状态未知：{errorMessage}")
             : Msg($"Saved, not yet applied: {errorMessage}", $"已保存，未生效：{errorMessage}");
         return true;
@@ -323,12 +345,12 @@ public sealed class DartController : IDisposable {
         lock (_appliedStateGate) {
             if (appliedClashMode != null) AppliedClashMode = appliedClashMode;
             if (appliedSelectedNode != null) AppliedSelectedNode = appliedSelectedNode;
-            if (Eq(_appliedRuntimeStamp, prevDesiredStamp) && ConsistencyState == RuntimeConsistencyState.Synced) {
+            if (Eq(_appliedRuntimeStamp, prevDesiredStamp) && ConfigApplyState == RuntimeConsistencyState.Synced) {
                 _lastConfirmedApplySeq = NextApplyRequestSeq();
                 _appliedRuntimeStamp = nextStamp;
                 Volatile.Write(ref _appliedConfigVersion, nextVer);
-                ConsistencyState = RuntimeConsistencyState.Synced;
-                LastConsistencyMessage = null;
+                ConfigApplyState = RuntimeConsistencyState.Synced;
+                LastConfigApplyMessage = null;
             }
         }
     }
@@ -336,45 +358,37 @@ public sealed class DartController : IDisposable {
         lock (_appliedStateGate) {
             _appliedRuntimeStamp = null;
             Volatile.Write(ref _appliedConfigVersion, 0);
+            Volatile.Write(ref _appliedEnableTun, -1);
         }
         (AppliedProfileId, AppliedConfigHash, AppliedClashMode, AppliedSelectedNode) = (null, null, null, null);
     }
     private void MarkSavedPendingStartIfStopped() {
         SyncDesiredConfigVersion();
-        if (!ActiveOrIntended && ConsistencyState != RuntimeConsistencyState.RecoveryRequired) {
-            ConsistencyState = RuntimeConsistencyState.SavedPendingStart;
-            LastConsistencyMessage = null;
+        if (!ActiveOrIntended && ConfigApplyState != RuntimeConsistencyState.RecoveryRequired) {
+            ConfigApplyState = RuntimeConsistencyState.SavedPendingStart;
+            LastConfigApplyMessage = null;
         }
     }
-    private void CompleteVerifiedPendingTransactionsOnApplySuccess(HydratedSubscription? prof, AppSettings s) {
-        if (!IsCoreRunning || prof == null || SystemProxy.HasPendingUnrestoredOwnership) return;
-        var activeId = Store.ActiveSubId;
-        if (!IsProfilePayloadReadable(activeId)) return;
-        var activeMeta = activeId is { Length: > 0 } ? Store.GetSubscriptionMetadata(activeId) : null;
-        var expectedEffId = activeMeta?.Id ?? (Store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null);
-        if (!Eq(prof.Id, expectedEffId)) return;
-        if (activeMeta != null && !Eq(prof.ConfigHash, activeMeta.ConfigHash)) return;
-        var activeTx = Volatile.Read(ref _activeJournalTxId);
-        var pending = Transactions.ListPending();
-        if (pending.Count == 0) return;
-        var completedAny = false;
-        foreach (var rec in pending) {
-            if (Eq(rec.TransactionId, activeTx)) continue;
-            var op = (rec.OperationType ?? "").Trim();
-            var ok = op switch {
-                "RestoreBackup" or "ActivateProfile" or "SaveRawSubscription" => !rec.RequiresActiveProfile || HasText(activeId),
-                "SwitchTunMode" => true,
-                "UpdateCoreBinary" => Core.ResolveBinaryPath() is { Length: > 0 } bp && Fu.IsValidPeExecutable(bp, 512 * 1024),
-                "UpdateGeoData" => Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath),
-                _ => EqIc(rec.Phase, "RecoveryRequired")
-            };
-            if (!ok) continue;
-            if (Try(() => Transactions.Complete(rec.TransactionId), false)) {
-                completedAny = true;
-                Log($"Verified runtime completed pending recovery transaction '{rec.OperationType}' ({rec.TransactionId}).");
-            }
-        }
-        if (completedAny) Try(Store.PruneOrphanPayloads);
+    private void ReconcilePendingRecoveryOnApplySuccess() {
+        var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership;
+        _recovery.Reconcile(
+            RecoveryEntryPoint.RuntimeApplySuccess,
+            rec => BuildRecoveryObservation(rec, proxyOk),
+            executeRollbackAction: null,
+            cleanTempFiles: null,
+            pruneOrphans: () => Try(Store.PruneOrphanPayloads),
+            log: Log,
+            isEn: IsEn,
+            externalIssueEn: proxyOk ? null : "Previous system proxy setting could not be restored automatically.",
+            externalIssueZh: proxyOk ? null : "上次异常退出残留的系统代理未能自动恢复。");
+    }
+    private void RefreshRecoverySummarySnapshot(string? externalIssueEn = null, string? externalIssueZh = null) {
+        var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership;
+        _recovery.RefreshSummary(
+            rec => BuildRecoveryObservation(rec, proxyOk),
+            IsEn,
+            externalIssueEn: externalIssueEn ?? (proxyOk ? null : "Previous system proxy setting could not be restored automatically."),
+            externalIssueZh: externalIssueZh ?? (proxyOk ? null : "上次异常退出残留的系统代理未能自动恢复。"));
     }
     internal long BeginTxLog(string op, string? resourceId = null) {
         var txId = TransactionIdGenerator.Next();
@@ -429,7 +443,7 @@ public sealed class DartController : IDisposable {
             var isUnknown = ex is RuntimeApplyUnknownException or TimeoutException;
             if (TryRecordApplyFailure(reqSeq, isUnknown, ex.Message)) {
                 Log($"Saved mutation not yet applied to runtime: {Toolbox.RedactForExport(ex.Message)}");
-                if (HasText(LastConsistencyMessage)) RaiseToast(LastConsistencyMessage, true);
+                if (HasText(LastConfigApplyMessage)) RaiseToast(LastConfigApplyMessage, true);
             }
             RaiseStateChanged();
         }
@@ -532,163 +546,240 @@ public sealed class DartController : IDisposable {
         var fgdStage = Path.Combine(Core.CoreDataDirectory, "fletch.fgd.stage");
         if (File.Exists(fgdStage) && Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath)) Fu.TryDelete(fgdStage);
     }
-    private bool IsProfilePayloadReadable(string? subId) {
-        if (subId is not { Length: > 0 }) return true;
-        if (Store.GetSubscriptionMetadata(subId) is not { } meta) return false;
-        var sub = Store.GetSubscription(subId);
-        if (sub == null) return false;
-        return (meta.NodeCount == 0 && meta.ProviderCount == 0)
+    private ResourceReadState ObserveProfileReadState(string? subId, out string? configHash) {
+        configHash = null;
+        if (Blank(subId)) return ResourceReadState.NotApplicable;
+        if (Store.GetSubscriptionMetadata(subId) is not { } meta) return ResourceReadState.Missing;
+        configHash = meta.ConfigHash;
+        HydratedSubscription? sub;
+        try { sub = Store.GetSubscription(subId); } catch { return ResourceReadState.ReadError; }
+        if (sub == null) return ResourceReadState.Missing;
+        var ok = (meta.NodeCount == 0 && meta.ProviderCount == 0)
             || sub.Nodes.Count > 0 || sub.ClashProxyProviders.Count > 0;
+        return ok ? ResourceReadState.Readable : ResourceReadState.ReadError;
     }
-    private bool IsActiveProfilePayloadReadable() => IsProfilePayloadReadable(Store.ActiveSubId);
-    private static bool TryParseTunJournalValue(string? raw, out bool tun) {
-        var t = raw?.Trim();
-        if (bool.TryParse(t, out tun)) return true;
-        if (EqIc(t, "tun")) { tun = true; return true; }
-        if (EqIc(t, "proxy")) { tun = false; return true; }
-        tun = false; return false;
-    }
-    private StartupRecoveryObservation BuildStartupRecoveryObservation(PendingTransactionRecord rec, bool proxyOk) {
-        var activeId = Store.ActiveSubId;
-        var activeHash = activeId is { Length: > 0 } ? Store.GetSubscriptionMetadata(activeId)?.ConfigHash : null;
-        bool prevReadable = false; string? prevHash = null;
+    private static bool TryParseTunJournalValue(string? raw, out bool tun) => RecoveryEvaluator.TryParseTunValue(raw, out tun);
+    private RecoveryObservation BuildRecoveryObservation(PendingTransactionRecord rec, bool proxyOk) {
         var op = (rec.OperationType ?? "").Trim();
-        if (EqIc(op, "ActivateProfile") || EqIc(op, "RestoreBackup")) {
-            if (HasText(rec.PreviousValue) && Store.GetSubscriptionMetadata(rec.PreviousValue) is { } pm) {
-                prevReadable = IsProfilePayloadReadable(rec.PreviousValue);
-                prevHash = pm.ConfigHash;
+        var activeId = Store.ActiveSubId;
+        var activeRead = ObserveProfileReadState(activeId, out var activeHash);
+        ResourceReadState targetRead = ResourceReadState.NotApplicable, prevRead = ResourceReadState.NotApplicable;
+        string? targetHash = null, prevHash = null;
+        if (EqIc(op, "SaveRawSubscription") && HasText(rec.ResourceId)) {
+            targetRead = Eq(rec.ResourceId, activeId) ? activeRead : ObserveProfileReadState(rec.ResourceId, out targetHash);
+            if (Eq(rec.ResourceId, activeId)) targetHash = activeHash;
+            if (History.Load(rec.ResourceId) is { } hist) {
+                var hOk = (hist.NodeCount == 0 && hist.ProviderCount == 0)
+                    || hist.Nodes.Count > 0 || hist.ClashProxyProviders.Count > 0;
+                prevRead = hOk ? ResourceReadState.Readable : ResourceReadState.ReadError;
+                prevHash = HasText(hist.ConfigHash) ? hist.ConfigHash : Fingerprints.ConfigFingerprint(hist);
+            } else prevRead = ResourceReadState.Missing;
+        } else if (EqIc(op, "ActivateProfile") || EqIc(op, "RestoreBackup")) {
+            if (HasText(rec.PreviousValue)) {
+                prevRead = Eq(rec.PreviousValue, activeId) ? activeRead : ObserveProfileReadState(rec.PreviousValue, out prevHash);
+                if (Eq(rec.PreviousValue, activeId)) prevHash = activeHash;
             }
-        } else if (EqIc(op, "SaveRawSubscription") && HasText(rec.ResourceId) && History.Load(rec.ResourceId) is { } hist) {
-            prevReadable = (hist.NodeCount == 0 && hist.ProviderCount == 0)
-                || hist.Nodes.Count > 0 || hist.ClashProxyProviders.Count > 0;
-            prevHash = HasText(hist.ConfigHash) ? hist.ConfigHash : Fingerprints.ConfigFingerprint(hist);
+            if (HasText(rec.TargetValue)) {
+                targetRead = Eq(rec.TargetValue, activeId) ? activeRead : ObserveProfileReadState(rec.TargetValue, out targetHash);
+                if (Eq(rec.TargetValue, activeId)) targetHash = activeHash;
+            }
         }
-        var coreBinOk = Core.ResolveBinaryPath() is { Length: > 0 } bp && Fu.IsValidPeExecutable(bp, 512 * 1024);
-        var prevCoreOk = File.Exists(Core.FletchPreviousBinaryPath)
-            && Fu.IsValidPeExecutable(Core.FletchPreviousBinaryPath, 512 * 1024);
-        var geoOk = Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath);
-        var prevGeoOk = File.Exists(Core.FletchPreviousGeoDataPath)
-            && Fu.IsValidFletchGeoFile(Core.FletchPreviousGeoDataPath);
+        var allProtected = true; string? missingProtected = null;
+        if (rec.ProtectedFiles is { Count: > 0 }) {
+            foreach (var f in rec.ProtectedFiles) {
+                if (Blank(f)) continue;
+                var found = File.Exists(Path.Combine(Store.ProfilesDirectory, f))
+                    || File.Exists(Path.Combine(Store.RemoteRulesDirectory, f))
+                    || File.Exists(Path.Combine(Core.CoreDataDirectory, f))
+                    || File.Exists(Path.Combine(Core.FletchDirectory, f))
+                    || File.Exists(Path.Combine(Store.RootDirectory, f));
+                if (!found) { allProtected = false; missingProtected = f; break; }
+            }
+        }
+        bool coreBinOk = false, prevCoreOk = false, geoOk = false, prevGeoOk = false;
+        string? coreBinVer = null, coreBinSha = null, geoSha = null;
+        if (EqIc(op, "UpdateCoreBinary")) {
+            var bp = Core.ResolveBinaryPath();
+            coreBinOk = bp is { Length: > 0 } && Fu.IsValidPeExecutable(bp, 512 * 1024);
+            if (coreBinOk && bp != null) {
+                coreBinVer = Core.GetCachedVersion()
+                    ?? (File.Exists(Core.FletchVersionMarkerPath)
+                        ? Try(() => File.ReadAllText(Core.FletchVersionMarkerPath).Trim()) : null);
+                coreBinSha = Try(() => Fu.Sha256File(bp));
+            }
+            prevCoreOk = File.Exists(Core.FletchPreviousBinaryPath)
+                && Fu.IsValidPeExecutable(Core.FletchPreviousBinaryPath, 512 * 1024);
+        } else if (EqIc(op, "UpdateGeoData")) {
+            geoOk = Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath);
+            if (geoOk) geoSha = Try(() => Fu.Sha256File(Core.FletchGeoDataPath));
+            prevGeoOk = File.Exists(Core.FletchPreviousGeoDataPath)
+                && Fu.IsValidFletchGeoFile(Core.FletchPreviousGeoDataPath);
+        }
+        var appliedTunRaw = Volatile.Read(ref _appliedEnableTun);
+        bool? appliedTun = !IsCoreRunning ? null
+            : appliedTunRaw >= 0 ? appliedTunRaw == 1 : _runningTopology?.Tun;
         return new(
+            ActiveInFlightTransactionIds: _recovery.SnapshotInFlight(),
             CurrentActiveSubId: activeId,
-            ActiveProfilePayloadReadable: IsActiveProfilePayloadReadable(),
+            ActiveProfileReadState: activeRead,
             CurrentActiveConfigHash: activeHash,
-            PreviousProfileExistsAndReadable: prevReadable,
+            TargetProfileReadState: targetRead,
+            TargetProfileConfigHash: targetHash,
+            PreviousProfileReadState: prevRead,
             PreviousProfileConfigHash: prevHash,
+            AllProtectedFilesPresent: allProtected,
+            MissingProtectedFile: missingProtected,
             CurrentEnableTun: Cfg.EnableTun,
+            SystemProxyOn: _systemProxyOn,
             SystemProxyHealedOk: proxyOk,
             HasUnrestoredSystemProxyOwnership: SystemProxy.HasPendingUnrestoredOwnership,
             CoreBinaryValid: coreBinOk,
+            CoreBinaryVersion: coreBinVer,
+            CoreBinarySha256: coreBinSha,
             PreviousCoreBinaryAvailable: prevCoreOk,
             GeoDataValid: geoOk,
+            GeoDataSha256: geoSha,
             PreviousGeoDataAvailable: prevGeoOk,
+            IsCoreRunning: IsCoreRunning,
+            AppliedProfileId: AppliedProfileId,
+            AppliedConfigHash: AppliedConfigHash,
+            AppliedEnableTun: appliedTun,
             LastRunning: Store.LastRunning,
             HasEffectiveProfile: GetEffectiveActiveProfileId() != null);
+    }
+    private void ExecuteStartupRollbackAction(PendingTransactionRecord rec, StartupRecoveryDecision decision) {
+        if (EqIc(rec.OperationType, "ActivateProfile")) {
+            var rbId = decision.RollbackTargetProfileId;
+            if (HasText(rbId) && Store.GetSubscriptionMetadata(rbId) != null)
+                Store.CommitProfileActivation(rbId, clearIncompatibleOverride: false);
+        } else if (EqIc(rec.OperationType, "SwitchTunMode")) {
+            if (TryParseTunJournalValue(rec.PreviousValue, out var prevTun) && Cfg.EnableTun != prevTun)
+                SetCfg(s => s.EnableTun = prevTun);
+        } else if (EqIc(rec.OperationType, "SaveRawSubscription")
+            && HasText(rec.ResourceId) && History.Load(rec.ResourceId) is { } hist) {
+            var expPrev = HasText(rec.PreviousRevision) ? rec.PreviousRevision : rec.PreviousValue;
+            var histHash = HasText(hist.ConfigHash) ? hist.ConfigHash : Fingerprints.ConfigFingerprint(hist);
+            if (Blank(expPrev) || Eq(histHash, expPrev))
+                Store.TryRestoreSubscriptionContent(rec.ResourceId, hist, out _, out _, replaceUserInfo: false);
+        }
     }
     internal async Task ReconcileStartupConsistencyAsync() {
         var txId = BeginTxLog("StartupReconcile"); var sw = Stopwatch.StartNew();
         var prevRt = RuntimeState;
         RuntimeState = CoreRuntimeState.Recovering;
-        List<string> issues = [];
-        var hasPendingApply = false;
-        string? pendingApplyMsg = null;
         var proxyOk = await CA(SystemProxy.TryHealStaleProxyOnBootAsync());
+        string? proxyErrEn = null, proxyErrZh = null;
         if (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership) {
-            var msg = Msg("Previous system proxy setting could not be restored automatically.",
-                "上次异常退出残留的系统代理未能自动恢复。");
-            issues.Add(msg);
-            Log($"Startup recovery warning: {msg}");
+            proxyErrEn = "Previous system proxy setting could not be restored automatically.";
+            proxyErrZh = "上次异常退出残留的系统代理未能自动恢复。";
+            Log($"Startup recovery warning: {Msg(proxyErrEn, proxyErrZh)}");
         }
         if (Core.RestorePreviousCoreBinaryIfBroken())
             Log("Startup recovery restored previous valid Fletch core binary.");
         if (Core.RestorePreviousGeoDataIfBroken())
             Log("Startup recovery restored previous valid Fletch GeoData (fletch.fgd).");
-        foreach (var rec in Transactions.ListPending()) {
-            if (!EqIc(rec.Phase, "RecoveryRequired") && rec.RetryCount >= 2) {
-                var msg = Msg($"Startup recovery stopped retrying transaction '{rec.OperationType}' after reaching retry limit.",
-                    $"事务「{rec.OperationType}」已达到启动恢复重试上限，需人工检查。");
-                Try(() => Transactions.MarkRecoveryRequired(rec.TransactionId, msg));
-                issues.Add(msg);
-                Log($"Startup recovery warning: {Toolbox.RedactForExport(msg)}");
-                continue;
-            }
-            var decision = StartupRecoveryEvaluator.Evaluate(rec, BuildStartupRecoveryObservation(rec, proxyOk));
-            switch (decision.Kind) {
-                case StartupRecoveryDecisionKind.CleanTempAndComplete:
-                case StartupRecoveryDecisionKind.CompleteVerified:
-                    if (decision.ShouldCleanTempFiles) CleanStagedTempFiles();
-                    Transactions.Complete(rec.TransactionId);
-                    Try(Store.PruneOrphanPayloads);
-                    Log($"Startup recovery reconciled {rec.OperationType} ({rec.Phase}) -> {decision.Kind}.");
-                    break;
-                case StartupRecoveryDecisionKind.ContinueRollbackToPrevious:
-                    if (!Transactions.TryIncrementRetry(rec.TransactionId, maxRetries: 2)) {
-                        var capMsg = Msg("Startup rollback exceeded retry limit.", "启动回滚超过重试上限，需人工检查。");
-                        Try(() => Transactions.MarkRecoveryRequired(rec.TransactionId, capMsg));
-                        issues.Add(capMsg);
-                        Log($"Startup recovery warning: {Toolbox.RedactForExport(capMsg)}");
-                        break;
-                    }
-                    Try(() => {
-                        if (EqIc(rec.OperationType, "ActivateProfile")) {
-                            var rbId = decision.RollbackTargetProfileId;
-                            if (HasText(rbId) && Store.GetSubscriptionMetadata(rbId) != null)
-                                Store.CommitProfileActivation(rbId, clearIncompatibleOverride: false);
-                        } else if (EqIc(rec.OperationType, "SwitchTunMode")) {
-                            if (TryParseTunJournalValue(rec.PreviousValue, out var prevTun) && Cfg.EnableTun != prevTun)
-                                SetCfg(s => s.EnableTun = prevTun);
-                        } else if (EqIc(rec.OperationType, "SaveRawSubscription")
-                            && HasText(rec.ResourceId) && History.Load(rec.ResourceId) is { } hist) {
-                            var expPrev = HasText(rec.PreviousRevision) ? rec.PreviousRevision : rec.PreviousValue;
-                            var histHash = HasText(hist.ConfigHash) ? hist.ConfigHash : Fingerprints.ConfigFingerprint(hist);
-                            if (Blank(expPrev) || Eq(histHash, expPrev))
-                                Store.TryRestoreSubscriptionContent(rec.ResourceId, hist, out _, out _, replaceUserInfo: false);
-                        }
-                    });
-                    var dec2 = StartupRecoveryEvaluator.Evaluate(rec, BuildStartupRecoveryObservation(rec, proxyOk));
-                    if (dec2.ShouldCompleteJournal) {
-                        if (dec2.ShouldCleanTempFiles) CleanStagedTempFiles();
-                        Transactions.Complete(rec.TransactionId);
-                        Try(Store.PruneOrphanPayloads);
-                        Log($"Startup recovery completed rollback for {rec.OperationType}.");
-                    } else {
-                        var rbMsg = Msg(dec2.DiagnosticMessageEn ?? "Rollback verification failed.",
-                            dec2.DiagnosticMessageZh ?? "回滚后校验未通过。");
-                        Try(() => Transactions.MarkRecoveryRequired(rec.TransactionId, rbMsg));
-                        issues.Add(rbMsg);
-                        Log($"Startup recovery warning: {Toolbox.RedactForExport(rbMsg)}");
-                    }
-                    break;
-                case StartupRecoveryDecisionKind.KeepPendingApply:
-                    hasPendingApply = true;
-                    var paMsg = Msg(decision.DiagnosticMessageEn ?? "", decision.DiagnosticMessageZh ?? "");
-                    if (HasText(paMsg)) pendingApplyMsg = paMsg;
-                    break;
-                default: {
-                    var diag = Msg(
-                        decision.DiagnosticMessageEn ?? $"Pending transaction '{rec.OperationType}' requires manual recovery.",
-                        decision.DiagnosticMessageZh ?? $"未完成事务「{rec.OperationType}」需要人工恢复。");
-                    if (!EqIc(rec.Phase, "RecoveryRequired"))
-                        Try(() => Transactions.MarkRecoveryRequired(rec.TransactionId,
-                            HasText(rec.FailureReason) ? rec.FailureReason : diag));
-                    issues.Add(diag);
-                    Log($"Startup recovery warning: {Toolbox.RedactForExport(diag)}");
-                    break;
-                }
-            }
-        }
+        var summary = _recovery.Reconcile(
+            RecoveryEntryPoint.Startup,
+            rec => BuildRecoveryObservation(rec, proxyOk),
+            ExecuteStartupRollbackAction,
+            CleanStagedTempFiles,
+            () => Try(Store.PruneOrphanPayloads),
+            Log,
+            IsEn,
+            proxyErrEn,
+            proxyErrZh);
         RuntimeState = IsCoreRunning ? (prevRt == CoreRuntimeState.Recovering ? CoreRuntimeState.Running : prevRt) : CoreRuntimeState.Stopped;
-        if (issues.Count > 0) {
-            ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-            LastConsistencyMessage = string.Join(" ", issues);
+        if (summary.State != RecoveryHealthState.Healthy) {
             EndTxLog(txId, "StartupReconcile", OperationResultStatus.FailedWithRecoveryRequired, sw.ElapsedMilliseconds, LastConsistencyMessage);
         } else {
             if (!IsCoreRunning) {
-                ConsistencyState = hasPendingApply ? RuntimeConsistencyState.SavedPendingStart : RuntimeConsistencyState.Synced;
-                LastConsistencyMessage = hasPendingApply ? pendingApplyMsg : null;
+                ConfigApplyState = RuntimeConsistencyState.Synced;
+                LastConfigApplyMessage = null;
             }
             EndTxLog(txId, "StartupReconcile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
         }
+    }
+    public Task<RecoveryStateSnapshot> ReconcilePendingRecoveryAsync(CancellationToken ct = default) =>
+        _shuttingDown ? Task.FromResult(RecoverySummary) : RunLifecycleAsync(async opCt => {
+            opCt.ThrowIfCancellationRequested();
+            var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership
+                || await CA(SystemProxy.TryHealStaleProxyOnBootAsync());
+            if (!IsCoreRunning) {
+                if (Core.RestorePreviousCoreBinaryIfBroken())
+                    Log("Manual recovery restored previous valid Fletch core binary.");
+                if (Core.RestorePreviousGeoDataIfBroken())
+                    Log("Manual recovery restored previous valid Fletch GeoData (fletch.fgd).");
+            }
+            var summary = _recovery.Reconcile(
+                RecoveryEntryPoint.ManualRetry,
+                rec => BuildRecoveryObservation(rec, proxyOk),
+                ExecuteStartupRollbackAction,
+                CleanStagedTempFiles,
+                () => Try(Store.PruneOrphanPayloads),
+                Log,
+                IsEn,
+                (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership)
+                    ? "Previous system proxy setting could not be restored automatically." : null,
+                (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership)
+                    ? "上次异常退出残留的系统代理未能自动恢复。" : null);
+            if (summary.State == RecoveryHealthState.Healthy && !IsCoreRunning
+                && ConfigApplyState == RuntimeConsistencyState.RecoveryRequired) {
+                ConfigApplyState = RuntimeConsistencyState.Synced;
+                LastConfigApplyMessage = null;
+            }
+            RaiseStateChanged();
+            return summary;
+        }, ct);
+    public async Task<RecoveryStateSnapshot> RetryPendingRecoveryTransactionAsync(
+        string? transactionId = null, CancellationToken ct = default) {
+        if (_shuttingDown) return RecoverySummary;
+        if (!Transactions.TryListPending(out var pending, out _))
+            return await CA(ReconcilePendingRecoveryAsync(ct));
+        var inFlight = _recovery.SnapshotInFlight();
+        PendingTransactionRecord? target = null;
+        if (HasText(transactionId)) {
+            target = pending.FirstOrDefault(r => Eq(r.TransactionId, transactionId) && !inFlight.Contains(r.TransactionId));
+        } else {
+            var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership;
+            foreach (var rec in pending) {
+                if (inFlight.Contains(rec.TransactionId)) continue;
+                var dec = RecoveryEvaluator.Evaluate(rec, BuildRecoveryObservation(rec, proxyOk), RecoveryEntryPoint.ManualRetry);
+                if (dec.CanRetry) { target = rec; break; }
+                target ??= rec;
+            }
+        }
+        if (target == null) return await CA(ReconcilePendingRecoveryAsync(ct));
+        var op = (target.OperationType ?? "").Trim();
+        if (EqIc(op, "UpdateGeoData")) {
+            await CA(UpdateGeoDataSafelyAsync(null, ct));
+        } else if (EqIc(op, "UpdateCoreBinary")) {
+            await CA(UpdateFletchCoreSafelyAsync(null, ct));
+        } else if (EqIc(op, "SwitchTunMode")) {
+            if (TryParseTunJournalValue(target.TargetValue, out var targetTun)) {
+                if (Cfg.EnableTun != targetTun) await CA(SetTunModeAsync(targetTun, ct));
+                else await CA(RetryApplyPendingConfigAsync(ct));
+            }
+        } else if (EqIc(op, "ActivateProfile")) {
+            if (HasText(target.TargetValue) && Store.GetSubscriptionMetadata(target.TargetValue) != null) {
+                if (!Eq(Store.ActiveSubId, target.TargetValue)) await CA(ActivateSubscriptionAsync(target.TargetValue, ct));
+                else await CA(RetryApplyPendingConfigAsync(ct));
+            }
+        } else if (EqIc(op, "SaveRawSubscription")) {
+            var expHash = HasText(target.TargetRevision) ? target.TargetRevision : target.TargetValue;
+            if (HasText(target.ResourceId) && Eq(Store.ActiveSubId, target.ResourceId)
+                && HasText(expHash) && Eq(Store.GetSubscriptionMetadata(target.ResourceId)?.ConfigHash, expHash))
+                await CA(RetryApplyPendingConfigAsync(ct));
+        } else if (EqIc(op, "RestoreBackup")) {
+            var obs = BuildRecoveryObservation(target, !SystemProxy.HasPendingUnrestoredOwnership);
+            var idOk = Blank(target.TargetValue)
+                ? !target.RequiresActiveProfile && Blank(obs.CurrentActiveSubId)
+                : Eq(obs.CurrentActiveSubId, target.TargetValue);
+            var hashOk = Blank(target.TargetValue) || Blank(target.TargetRevision)
+                || Eq(obs.CurrentActiveConfigHash, target.TargetRevision);
+            if (obs.AllProtectedFilesPresent && idOk && hashOk)
+                await CA(RetryApplyPendingConfigAsync(ct));
+        }
+        return await CA(ReconcilePendingRecoveryAsync(ct));
     }
 
     public async Task InitializeOnStartupAsync() {
@@ -746,6 +837,8 @@ public sealed class DartController : IDisposable {
         if (!running) ClearLiveViewCaches();
         else if (!queryAllGroups && LastRuntimeStatus is { Running: true } prev)
             (autoNow, smartNow, fbNow) = (autoNow ?? prev.AutoNow, smartNow ?? prev.SmartNow, fbNow ?? prev.FallbackNow);
+        var rec = RecoverySummary;
+        var recMsg = rec.State == RecoveryHealthState.Healthy ? null : (IsEn ? rec.MessageEn : rec.MessageZh);
         return LastRuntimeStatus = new() {
             Running = running, SystemProxyOn = _systemProxyOn, TunOn = running && s.EnableTun, CoreInstalled = hasFletch,
             CoreVersion = ver, CoreBinaryPath = bin, KernelSmart = hasFletch, KernelSmartMode = hasFletch, GeodataBackend = geoBk,
@@ -763,7 +856,16 @@ public sealed class DartController : IDisposable {
             ConsistencyMessage = LastConsistencyMessage,
             DesiredConfigVersion = DesiredConfigVersion,
             AppliedConfigVersion = AppliedConfigVersion,
-            HasUnappliedChanges = HasUnappliedChanges
+            HasUnappliedChanges = HasUnappliedChanges,
+            ConfigApplyState = FormatConsistencyState(ConfigApplyState),
+            ConfigApplyMessage = LastConfigApplyMessage,
+            RecoveryState = FormatRecoveryHealthState(rec.State),
+            PendingRecoveryCount = rec.PendingCount,
+            RecoveryMessage = recMsg,
+            PendingRecoveryItems = [.. rec.Items.Select(static i => new PendingRecoveryItem {
+                TransactionId = i.TransactionId, OperationType = i.OperationType, Phase = i.Phase,
+                ResourceId = i.ResourceId, Reason = i.Reason, CanRetry = i.CanRetry
+            })]
         };
     }
 
@@ -780,14 +882,14 @@ public sealed class DartController : IDisposable {
         long? reqSeq = null, bool completePendingRecovery = true) {
         if (_shuttingDown) return; ct.ThrowIfCancellationRequested();
         var (seq, snapStamp, snapVer) = CaptureApplySnapshot(prof, s, null, candidatePinOverride, useExplicitPin, reqSeq);
-        var (prevIntended, prevConsistency) = (_coreIntended, ConsistencyState);
+        var (prevIntended, prevConsistency) = (_coreIntended, ConfigApplyState);
         _coreIntended = true;
         if (RuntimeState is not (CoreRuntimeState.Restarting or CoreRuntimeState.Recovering))
             RuntimeState = CoreRuntimeState.Starting;
-        ConsistencyState = RuntimeConsistencyState.Applying;
+        ConfigApplyState = RuntimeConsistencyState.Applying;
         void RestorePendingConsistency() {
-            if (ConsistencyState == RuntimeConsistencyState.Applying)
-                ConsistencyState = prevConsistency == RuntimeConsistencyState.Applying
+            if (ConfigApplyState == RuntimeConsistencyState.Applying)
+                ConfigApplyState = prevConsistency == RuntimeConsistencyState.Applying
                     ? RuntimeConsistencyState.Unknown : prevConsistency;
         }
         try {
@@ -864,9 +966,9 @@ public sealed class DartController : IDisposable {
             r != null && r.TryGetValue("type", out var t) && t.ValueKind == JsonValueKind.String && EqIc(t.GetString(), "file")))
             return false;
         var (seq, snapStamp, snapVer) = CaptureApplySnapshot(prof, s, null, candidatePinOverride, useExplicitPin, reqSeq);
-        var (prevRt, prevConsistency) = (RuntimeState, ConsistencyState);
+        var (prevRt, prevConsistency) = (RuntimeState, ConfigApplyState);
         RuntimeState = CoreRuntimeState.Reloading;
-        ConsistencyState = RuntimeConsistencyState.Applying;
+        ConfigApplyState = RuntimeConsistencyState.Applying;
         var gen = CurrentCoreGeneration;
         var committed = false;
         try {
@@ -914,8 +1016,8 @@ public sealed class DartController : IDisposable {
         } finally {
             if (!committed) {
                 RuntimeState = IsCoreRunning ? prevRt : CoreRuntimeState.Stopped;
-                if (ConsistencyState == RuntimeConsistencyState.Applying)
-                    ConsistencyState = prevConsistency == RuntimeConsistencyState.Applying
+                if (ConfigApplyState == RuntimeConsistencyState.Applying)
+                    ConfigApplyState = prevConsistency == RuntimeConsistencyState.Applying
                         ? RuntimeConsistencyState.Synced : prevConsistency;
             }
         }
@@ -965,7 +1067,7 @@ public sealed class DartController : IDisposable {
         if (rememberStopped && Store.LastRunning) Store.LastRunning = false;
         ClearAppliedState();
         if (RuntimeState == CoreRuntimeState.Stopping) RuntimeState = CoreRuntimeState.Stopped;
-        if (ConsistencyState == RuntimeConsistencyState.Applying) ConsistencyState = RuntimeConsistencyState.Synced;
+        if (ConfigApplyState == RuntimeConsistencyState.Applying) ConfigApplyState = RuntimeConsistencyState.Synced;
         RaiseStateChanged();
     }
     public Task RestartCoreIfRunningAsync(CancellationToken ct = default, bool? preserveSystemProxy = null) =>
@@ -1108,15 +1210,15 @@ public sealed class DartController : IDisposable {
         }
         if (recEx != null) {
             RuntimeState = CoreRuntimeState.Faulted;
-            ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-            LastConsistencyMessage = Msg(
+            ConfigApplyState = RuntimeConsistencyState.RecoveryRequired;
+            LastConfigApplyMessage = Msg(
                 $"Failed to restore core after rolling back {label}: {recEx.Message}",
                 $"回滚{label}后恢复内核运行失败：{recEx.Message}");
             RaiseStateChanged();
             throw new OperationRecoveryException(
-                LastConsistencyMessage, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
+                LastConfigApplyMessage, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
         }
-        ConsistencyState = RuntimeConsistencyState.RolledBack;
+        ConfigApplyState = RuntimeConsistencyState.RolledBack;
         RaiseStateChanged();
     }
     private static bool RestorePreviousBinaryFiles(CoreManager core) {
@@ -1141,14 +1243,16 @@ public sealed class DartController : IDisposable {
     }
     public async Task UpdateGeoDataSafelyAsync(IProgress<double>? progress = null, CancellationToken ct = default) {
         var logTxId = BeginTxLog("UpdateGeoData", FletchGeoDataFileName); var sw = Stopwatch.StartNew();
-        IDisposable? guard = null; PendingTransactionRecord? jRec = null;
+        IDisposable? guard = null, txScope = null; PendingTransactionRecord? jRec = null;
         bool stopped = false, wasSys = HasSysProxy, hot = false;
         async Task AcquireAsync() {
             guard ??= await CA(Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, true, ct: ct));
             if (jRec == null) {
-                jRec = Transactions.Begin("UpdateGeoData", FletchGeoDataFileName, null, "updating", "ApplyingExternal",
-                    [FletchGeoDataFileName, FletchGeoDataFileName + ".prev"]);
-                Volatile.Write(ref _activeJournalTxId, jRec.TransactionId);
+                var prevGeoSha = Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath)
+                    ? Try(() => Fu.Sha256File(Core.FletchGeoDataPath)) : null;
+                jRec = Transactions.Begin("UpdateGeoData", FletchGeoDataFileName, prevGeoSha, "updating", "ApplyingExternal",
+                    [FletchGeoDataFileName, FletchGeoDataFileName + ".prev"], previousRevision: prevGeoSha);
+                txScope = _recovery.TrackInFlight(jRec.TransactionId);
             }
         }
         async Task StopForCommitAsync() {
@@ -1164,6 +1268,12 @@ public sealed class DartController : IDisposable {
                 else if (_coreIntended) await CA(StopForCommitAsync());
             }, ct));
             var staged = Path.Combine(Core.CoreDataDirectory, "fletch.fgd.stage");
+            var newGeoSha = File.Exists(staged) && Fu.IsValidFletchGeoFile(staged)
+                ? Try(() => Fu.Sha256File(staged))
+                : Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath) ? Try(() => Fu.Sha256File(Core.FletchGeoDataPath)) : null;
+            if (jRec != null && HasText(newGeoSha))
+                Try(() => Transactions.UpdatePhase(jRec.TransactionId, "CommittedIndex",
+                    targetValue: newGeoSha, targetRevision: newGeoSha));
             void CommitStaged() {
                 if (!File.Exists(staged)) return;
                 Updates.BackupCurrentGeoDataForRollback();
@@ -1204,23 +1314,31 @@ public sealed class DartController : IDisposable {
                     if (recEx != null) {
                         if (jRec != null) Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
                         RuntimeState = CoreRuntimeState.Faulted;
-                        ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-                        LastConsistencyMessage = Msg(
+                        ConfigApplyState = jRec != null ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.RecoveryRequired;
+                        LastConfigApplyMessage = Msg(
                             $"GeoData update failed and restoring the previous GeoData also failed: {recEx.Message}",
                             $"GeoData 更新失败，且回滚恢复旧 GeoData 也失败：{recEx.Message}");
+                        txScope?.Dispose(); txScope = null;
+                        RefreshRecoverySummarySnapshot();
                         RaiseStateChanged();
                         throw new OperationRecoveryException(
-                            LastConsistencyMessage, OperationResultStatus.FailedWithRecoveryRequired, startEx, recEx);
+                            LastConfigApplyMessage, OperationResultStatus.FailedWithRecoveryRequired, startEx, recEx);
                     }
-                    ConsistencyState = RuntimeConsistencyState.RolledBack;
+                    ConfigApplyState = RuntimeConsistencyState.RolledBack;
                     Log("Restored previous fletch.fgd after restart failure.");
                     if (jRec != null) Try(() => Transactions.Complete(jRec.TransactionId));
+                    txScope?.Dispose(); txScope = null;
+                    RefreshRecoverySummarySnapshot();
                     RaiseStateChanged();
                     throw;
                 }
             }
             Fu.TryDelete(Core.FletchPreviousGeoDataPath);
             if (jRec != null) Try(() => Transactions.Complete(jRec.TransactionId));
+            txScope?.Dispose(); txScope = null;
+            if (jRec != null) _recovery.CompleteSupersededForExplicitOperation(
+                "UpdateGeoData", FletchGeoDataFileName, jRec.TransactionId, "Superseded by verified GeoData update.", Log);
+            RefreshRecoverySummarySnapshot();
             if (!stopped && !ActiveOrIntended) MarkSavedPendingStartIfStopped();
             RaiseStateChanged();
             EndTxLog(logTxId, "UpdateGeoData", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
@@ -1231,27 +1349,33 @@ public sealed class DartController : IDisposable {
                 await CA(TryAsync(() => StartCoreUnlockedAsync(recCts.Token, wasSys)));
             }
             if (jRec != null && ex is not OperationRecoveryException) Try(() => Transactions.Complete(jRec.TransactionId));
+            txScope?.Dispose(); txScope = null;
+            RefreshRecoverySummarySnapshot();
             EndTxLog(logTxId, "UpdateGeoData",
                 ex is OperationRecoveryException ore ? ore.Status
                     : ex is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
                 sw.ElapsedMilliseconds, ex.Message);
             throw;
         } finally {
-            if (jRec != null) Interlocked.CompareExchange(ref _activeJournalTxId, null, jRec.TransactionId);
+            txScope?.Dispose();
             guard?.Dispose();
         }
     }
     public async Task<string> UpdateFletchCoreSafelyAsync(
         IProgress<double>? progress = null, CancellationToken ct = default, string? overrideReleaseApiUrl = null) {
         var logTxId = BeginTxLog("UpdateCoreBinary", FletchBinaryName); var sw = Stopwatch.StartNew();
-        IDisposable? guard = null; PendingTransactionRecord? jRec = null;
+        IDisposable? guard = null, txScope = null; PendingTransactionRecord? jRec = null;
         bool stopped = false, wasSys = HasSysProxy;
         async Task AcquireAsync() {
             guard ??= await CA(Operations.AcquireExclusiveGuardAsync(CoreLifecycleLane, true, ct: ct));
             if (jRec == null) {
-                jRec = Transactions.Begin("UpdateCoreBinary", FletchBinaryName, Core.GetCachedVersion(), "updating", "ApplyingExternal",
-                    [FletchBinaryName, FletchBinaryName + ".prev"]);
-                Volatile.Write(ref _activeJournalTxId, jRec.TransactionId);
+                var prevVer = Core.GetCachedVersion();
+                var prevBin = Core.ResolveBinaryPath();
+                var prevSha = prevBin != null && Fu.IsValidPeExecutable(prevBin, 512 * 1024)
+                    ? Try(() => Fu.Sha256File(prevBin)) : null;
+                jRec = Transactions.Begin("UpdateCoreBinary", FletchBinaryName, prevVer, "updating", "ApplyingExternal",
+                    [FletchBinaryName, FletchBinaryName + ".prev"], previousRevision: prevSha ?? prevVer);
+                txScope = _recovery.TrackInFlight(jRec.TransactionId);
             }
         }
         async Task StopForCommitAsync() {
@@ -1264,6 +1388,12 @@ public sealed class DartController : IDisposable {
                 await CA(AcquireAsync());
                 if (ActiveOrIntended) await CA(StopForCommitAsync());
             }, overrideReleaseApiUrl));
+            var newBin = Core.ResolveBinaryPath(true);
+            var newSha = newBin != null && Fu.IsValidPeExecutable(newBin, 512 * 1024)
+                ? Try(() => Fu.Sha256File(newBin)) : null;
+            if (jRec != null)
+                Try(() => Transactions.UpdatePhase(jRec.TransactionId, "CommittedIndex",
+                    targetValue: ver, targetRevision: newSha ?? ver));
             await CA(Core.GetCoreVersionAsync(default));
             if (stopped && !_shuttingDown) {
                 try {
@@ -1280,17 +1410,21 @@ public sealed class DartController : IDisposable {
                     if (recEx != null) {
                         if (jRec != null) Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
                         RuntimeState = CoreRuntimeState.Faulted;
-                        ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-                        LastConsistencyMessage = Msg(
+                        ConfigApplyState = jRec != null ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.RecoveryRequired;
+                        LastConfigApplyMessage = Msg(
                             $"Core update failed and rolling back to the previous core also failed: {recEx.Message}",
                             $"内核更新失败，且回滚至旧版内核也失败：{recEx.Message}");
+                        txScope?.Dispose(); txScope = null;
+                        RefreshRecoverySummarySnapshot();
                         RaiseStateChanged();
                         throw new OperationRecoveryException(
-                            LastConsistencyMessage, OperationResultStatus.FailedWithRecoveryRequired, startEx, recEx);
+                            LastConfigApplyMessage, OperationResultStatus.FailedWithRecoveryRequired, startEx, recEx);
                     }
-                    ConsistencyState = RuntimeConsistencyState.RolledBack;
+                    ConfigApplyState = RuntimeConsistencyState.RolledBack;
                     Log("Restored previous Fletch binary after new core failed to start.");
                     if (jRec != null) Try(() => Transactions.Complete(jRec.TransactionId));
+                    txScope?.Dispose(); txScope = null;
+                    RefreshRecoverySummarySnapshot();
                     RaiseStateChanged();
                     throw;
                 }
@@ -1298,6 +1432,10 @@ public sealed class DartController : IDisposable {
             Fu.TryDelete(Core.FletchPreviousBinaryPath);
             Fu.TryDelete(Core.FletchPreviousVersionMarkerPath);
             if (jRec != null) Try(() => Transactions.Complete(jRec.TransactionId));
+            txScope?.Dispose(); txScope = null;
+            if (jRec != null) _recovery.CompleteSupersededForExplicitOperation(
+                "UpdateCoreBinary", FletchBinaryName, jRec.TransactionId, $"Superseded by verified core update to v{ver}.", Log);
+            RefreshRecoverySummarySnapshot();
             Log($"[gui] Updated Fletch core to v{ver}.");
             RaiseStateChanged();
             EndTxLog(logTxId, "UpdateCoreBinary", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds, $"v{ver}");
@@ -1309,6 +1447,8 @@ public sealed class DartController : IDisposable {
                 await CA(TryAsync(() => StartCoreUnlockedAsync(recCts.Token, wasSys)));
             }
             if (jRec != null && ex is not OperationRecoveryException) Try(() => Transactions.Complete(jRec.TransactionId));
+            txScope?.Dispose(); txScope = null;
+            RefreshRecoverySummarySnapshot();
             RaiseStateChanged();
             EndTxLog(logTxId, "UpdateCoreBinary",
                 ex is OperationRecoveryException ore ? ore.Status
@@ -1316,7 +1456,7 @@ public sealed class DartController : IDisposable {
                 sw.ElapsedMilliseconds, ex.Message);
             throw;
         } finally {
-            if (jRec != null) Interlocked.CompareExchange(ref _activeJournalTxId, null, jRec.TransactionId);
+            txScope?.Dispose();
             guard?.Dispose();
         }
     }
@@ -1392,7 +1532,7 @@ public sealed class DartController : IDisposable {
         }
         var jRec = Transactions.Begin("SwitchTunMode", null, prevTun ? "true" : "false", enable ? "true" : "false",
             "ApplyingExternal");
-        Volatile.Write(ref _activeJournalTxId, jRec.TransactionId);
+        using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
         var s = SetCfg(x => x.EnableTun = enable);
         try {
             await CA(Operations.CancelLaneAsync(ProbeAndTestLane));
@@ -1400,6 +1540,10 @@ public sealed class DartController : IDisposable {
             opCt.ThrowIfCancellationRequested();
             await CA(StartCoreUnlockedAsync(opCt, prevTun && !enable ? s.AutoSetSystemProxy : wasSys));
             Try(() => Transactions.Complete(jRec.TransactionId));
+            txScope.Dispose();
+            _recovery.CompleteSupersededForExplicitOperation(
+                "SwitchTunMode", null, jRec.TransactionId, $"Superseded by verified TUN switch ({enable}).", Log);
+            RefreshRecoverySummarySnapshot();
             if (!IsCustomDataDirectory) _ = AutoLaunchService.ApplyAsync(s.AutoLaunch, s.SilentStart, false, false);
             EndTxLog(logTxId, "SwitchTunMode", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
             return true;
@@ -1416,23 +1560,27 @@ public sealed class DartController : IDisposable {
             if (recEx != null) {
                 Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
                 RuntimeState = CoreRuntimeState.Faulted;
-                ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-                LastConsistencyMessage = Msg(
+                ConfigApplyState = RuntimeConsistencyState.Unknown;
+                LastConfigApplyMessage = Msg(
                     $"TUN mode switch failed and rollback recovery also failed: {recEx.Message}",
                     $"TUN 模式切换失败，且回滚恢复也失败：{recEx.Message}");
+                txScope.Dispose();
+                RefreshRecoverySummarySnapshot();
                 RaiseStateChanged();
                 EndTxLog(logTxId, "SwitchTunMode", OperationResultStatus.FailedWithRecoveryRequired, sw.ElapsedMilliseconds, recEx.Message);
                 throw new OperationRecoveryException(
-                    LastConsistencyMessage, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
+                    LastConfigApplyMessage, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
             }
-            ConsistencyState = RuntimeConsistencyState.RolledBack;
+            ConfigApplyState = RuntimeConsistencyState.RolledBack;
             Try(() => Transactions.Complete(jRec.TransactionId));
+            txScope.Dispose();
+            RefreshRecoverySummarySnapshot();
             RaiseStateChanged();
             EndTxLog(logTxId, "SwitchTunMode",
                 primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
                 sw.ElapsedMilliseconds, primaryEx.Message);
             throw;
-        } finally { Interlocked.CompareExchange(ref _activeJournalTxId, null, jRec.TransactionId); }
+        }
     }, ct);
     public async Task<bool> RelaunchElevatedAndShutdownAsync(bool forTun, bool startCoreOnBoot = false) {
         var (prevTun, prevLast) = (Store.CurrentEnableTun, Store.LastRunning); if (forTun) SetCfg(s => s.EnableTun = true);
@@ -1506,15 +1654,16 @@ public sealed class DartController : IDisposable {
                 }
                 if (recEx != null) {
                     RuntimeState = CoreRuntimeState.Faulted;
-                    ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-                    LastConsistencyMessage = Msg($"Clash mode switch rollback failed: {recEx.Message}", $"模式切换回滚失败：{recEx.Message}");
+                    ConfigApplyState = RuntimeConsistencyState.RecoveryRequired;
+                    LastConfigApplyMessage = Msg($"Clash mode switch rollback failed: {recEx.Message}", $"模式切换回滚失败：{recEx.Message}");
                     RaiseStateChanged();
-                    throw new OperationRecoveryException(LastConsistencyMessage, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
+                    throw new OperationRecoveryException(
+                        LastConfigApplyMessage, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
                 }
                 if (rolledKernel) {
                     AppliedClashMode = prev;
-                    ConsistencyState = RuntimeConsistencyState.RolledBack;
-                    LastConsistencyMessage = Msg("Clash mode switch failed and was rolled back.", "代理模式切换失败，已自动回滚。");
+                    ConfigApplyState = RuntimeConsistencyState.RolledBack;
+                    LastConfigApplyMessage = Msg("Clash mode switch failed and was rolled back.", "代理模式切换失败，已自动回滚。");
                 }
                 RaiseStateChanged();
                 throw;
@@ -1847,16 +1996,16 @@ public sealed class DartController : IDisposable {
             }
             if (recEx != null) {
                 RuntimeState = CoreRuntimeState.Faulted;
-                ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-                LastConsistencyMessage = Msg(
+                ConfigApplyState = RuntimeConsistencyState.RecoveryRequired;
+                LastConfigApplyMessage = Msg(
                     $"Failed to restore core after rolling back profile change: {recEx.Message}",
                     $"回滚配置变更后恢复内核运行失败：{recEx.Message}");
                 RaiseStateChanged();
                 throw new OperationRecoveryException(
-                    LastConsistencyMessage, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
+                    LastConfigApplyMessage, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
             }
-            ConsistencyState = RuntimeConsistencyState.RolledBack;
-            LastConsistencyMessage = Msg("Profile change failed to apply and was rolled back.", "配置变更应用失败，已自动回滚。");
+            ConfigApplyState = RuntimeConsistencyState.RolledBack;
+            LastConfigApplyMessage = Msg("Profile change failed to apply and was rolled back.", "配置变更应用失败，已自动回滚。");
             RaiseStateChanged(); throw;
         }
     }
@@ -1887,12 +2036,13 @@ public sealed class DartController : IDisposable {
                 ? a : prepared.Document.Data.Subscriptions.FirstOrDefault()?.Id;
             var expectedTargetSub = expectedTargetActive != null
                 ? prepared.Document.Data.Subscriptions.FirstOrDefault(s => s?.Id == expectedTargetActive) : null;
-            var expectedTargetHash = expectedTargetSub != null ? Fingerprints.ConfigFingerprint(expectedTargetSub) : null;
+            var expectedTargetHash = expectedTargetSub != null ? Fingerprints.ConfigFingerprint(expectedTargetSub) : "empty-store";
             var prevHash = prevActive != null ? Store.GetSubscriptionMetadata(prevActive)?.ConfigHash : null;
+            var protectedFiles = Store.GetReferencedPayloadFiles();
             var jRec = Transactions.Begin("RestoreBackup", expectedTargetActive, prevActive, expectedTargetActive,
-                "ApplyingExternal", previousRevision: prevHash, targetRevision: expectedTargetHash,
+                "ApplyingExternal", protectedFiles: protectedFiles, previousRevision: prevHash, targetRevision: expectedTargetHash,
                 requiresActiveProfile: expectedTargetActive != null);
-            Volatile.Write(ref _activeJournalTxId, jRec.TransactionId);
+            using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
             try {
                 if (wasRun) await CA(StopCoreUnlockedAsync(false));
                 try {
@@ -1909,20 +2059,24 @@ public sealed class DartController : IDisposable {
                     if (recEx != null) {
                         Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
                         RuntimeState = CoreRuntimeState.Faulted;
-                        ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-                        LastConsistencyMessage = Msg(
+                        ConfigApplyState = RuntimeConsistencyState.Unknown;
+                        LastConfigApplyMessage = Msg(
                             $"Backup restore failed and restarting the previous core also failed: {recEx.Message}",
                             $"备份恢复失败，且重新启动原内核也失败：{recEx.Message}");
+                        txScope.Dispose();
+                        RefreshRecoverySummarySnapshot();
                         RaiseStateChanged();
                         EndTxLog(logTxId, "RestoreBackup", OperationResultStatus.FailedWithRecoveryRequired, sw.ElapsedMilliseconds, recEx.Message);
                         throw new OperationRecoveryException(
-                            LastConsistencyMessage, OperationResultStatus.FailedWithRecoveryRequired, commitEx, recEx);
+                            LastConfigApplyMessage, OperationResultStatus.FailedWithRecoveryRequired, commitEx, recEx);
                     }
                     if (wasRun) {
-                        ConsistencyState = RuntimeConsistencyState.RolledBack;
-                        LastConsistencyMessage = Msg("Backup restore failed; previous session restored.", "备份恢复失败，已恢复原运行状态。");
+                        ConfigApplyState = RuntimeConsistencyState.RolledBack;
+                        LastConfigApplyMessage = Msg("Backup restore failed; previous session restored.", "备份恢复失败，已恢复原运行状态。");
                     }
                     Try(() => Transactions.Complete(jRec.TransactionId));
+                    txScope.Dispose();
+                    RefreshRecoverySummarySnapshot();
                     RaiseStateChanged();
                     EndTxLog(logTxId, "RestoreBackup", OperationResultStatus.FailedAndRolledBack, sw.ElapsedMilliseconds, commitEx.Message);
                     throw;
@@ -1938,26 +2092,36 @@ public sealed class DartController : IDisposable {
                         try { await CA(StartCoreUnlockedAsync(opCt, !r.EnableTun && r.AutoSetSystemProxy)); }
                         catch (Exception sx) {
                             if (!Core.IsRunning) { _coreIntended = false; RuntimeState = CoreRuntimeState.Faulted; }
-                            ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
+                            ConfigApplyState = RuntimeConsistencyState.SavedNotApplied;
                             startErr = HasText(sx.Message) ? sx.Message : "Core failed to start after backup restore.";
-                            LastConsistencyMessage = startErr;
+                            LastConfigApplyMessage = startErr;
                         }
                     } else {
                         _coreIntended = false;
                         if (Store.LastRunning) Store.LastRunning = false;
                         RuntimeState = CoreRuntimeState.Stopped;
-                        ConsistencyState = RuntimeConsistencyState.Synced;
-                        LastConsistencyMessage = null;
+                        ConfigApplyState = RuntimeConsistencyState.Synced;
+                        LastConfigApplyMessage = null;
                     }
                 } else MarkSavedPendingStartIfStopped();
-                if (startErr != null) Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, startErr));
-                else Try(() => Transactions.Complete(jRec.TransactionId));
+                if (startErr != null) {
+                    Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, startErr));
+                    txScope.Dispose();
+                    RefreshRecoverySummarySnapshot();
+                } else {
+                    Try(() => Transactions.Complete(jRec.TransactionId));
+                    txScope.Dispose();
+                    _recovery.CompleteSupersededForExplicitOperation(
+                        "RestoreBackup", null, jRec.TransactionId, "Superseded by verified backup restore.", Log);
+                    Try(Store.PruneOrphanPayloads);
+                    RefreshRecoverySummarySnapshot();
+                }
                 RaiseStateChanged();
                 EndTxLog(logTxId, "RestoreBackup",
                     startErr == null ? OperationResultStatus.Succeeded : OperationResultStatus.FailedWithRecoveryRequired,
                     sw.ElapsedMilliseconds, startErr);
                 return startErr;
-            } finally { Interlocked.CompareExchange(ref _activeJournalTxId, null, jRec.TransactionId); }
+            } finally { txScope.Dispose(); }
         } catch (OperationRecoveryException) { throw; }
         catch (Exception ex) {
             EndTxLog(logTxId, "RestoreBackup",
@@ -2015,7 +2179,7 @@ public sealed class DartController : IDisposable {
     }
     private async Task CompensateActiveKernelUnlockedAsync(
         HydratedSubscription? fallbackSub, AppSettings s, bool wasSys, Exception primaryEx, string? jTxId,
-        ManagedNodeOverride? pinOverride = null, bool useExplicitPin = false) {
+        ManagedNodeOverride? pinOverride = null, bool useExplicitPin = false, Action? releaseInFlight = null) {
         Exception? recEx = null;
         using var recCts = CreateRecoveryCts(15_000);
         try {
@@ -2023,10 +2187,11 @@ public sealed class DartController : IDisposable {
             var enabledCustom = Store.ListCustomNodes().Where(static c => c.Enabled).ToList();
             if (BuildEffectiveProfile(targetSub, enabledCustom) == null) {
                 if (IsCoreRunning) await CA(StopCoreUnlockedAsync(true));
-                ConsistencyState = RuntimeConsistencyState.RolledBack;
-                LastConsistencyMessage = Msg("Change failed; core stopped because no active profile remains.",
+                ConfigApplyState = RuntimeConsistencyState.RolledBack;
+                LastConfigApplyMessage = Msg("Change failed; core stopped because no active profile remains.",
                     "变更失败，因当前无有效配置已停止内核。");
                 if (jTxId != null) Try(() => Transactions.Complete(jTxId));
+                releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
                 RaiseStateChanged();
                 return;
             }
@@ -2036,21 +2201,23 @@ public sealed class DartController : IDisposable {
                 candidatePinOverride: pinOverride, useExplicitPin: useExplicitPin, allowHotReloadWithPreserve: true,
                 completePendingRecovery: false));
             SetAppliedState(effPrev, s, completePendingRecovery: false);
-            ConsistencyState = RuntimeConsistencyState.RolledBack;
-            LastConsistencyMessage = Msg("Change failed and was rolled back to the previous configuration.",
+            ConfigApplyState = RuntimeConsistencyState.RolledBack;
+            LastConfigApplyMessage = Msg("Change failed and was rolled back to the previous configuration.",
                 "变更应用失败，已回滚至原配置。");
             if (jTxId != null) Try(() => Transactions.Complete(jTxId));
+            releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
         } catch (Exception ex) { recEx = ex; }
         if (recEx != null) {
             if (jTxId != null) Try(() => Transactions.MarkRecoveryRequired(jTxId, recEx.Message));
             RuntimeState = CoreRuntimeState.Faulted;
-            ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-            LastConsistencyMessage = Msg(
+            ConfigApplyState = jTxId != null ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.RecoveryRequired;
+            LastConfigApplyMessage = Msg(
                 $"Change failed and restoring the previous configuration also failed: {recEx.Message}",
                 $"变更失败，且恢复原配置时也失败：{recEx.Message}");
+            releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
             RaiseStateChanged();
             throw new OperationRecoveryException(
-                LastConsistencyMessage, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
+                LastConfigApplyMessage, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
         }
         RaiseStateChanged();
     }
@@ -2097,7 +2264,7 @@ public sealed class DartController : IDisposable {
                     var jRec = Transactions.Begin("SaveRawSubscription", id, liveMeta.ConfigHash, cand.ConfigHash,
                         "ApplyingExternal", previousRevision: liveMeta.ConfigHash, targetRevision: cand.ConfigHash,
                         requiresActiveProfile: true);
-                    Volatile.Write(ref _activeJournalTxId, jRec.TransactionId);
+                    using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
                     try {
                         try {
                             await CA(CancelAuxLanesAsync());
@@ -2105,7 +2272,8 @@ public sealed class DartController : IDisposable {
                         } catch (Exception applyEx) {
                             if (!_shuttingDown) {
                                 Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
-                                await CA(CompensateActiveKernelUnlockedAsync(null, Cfg, wasSys, applyEx, jRec.TransactionId));
+                                await CA(CompensateActiveKernelUnlockedAsync(
+                                    null, Cfg, wasSys, applyEx, jRec.TransactionId, releaseInFlight: txScope.Dispose));
                             } else Try(() => Transactions.Complete(jRec.TransactionId));
                             throw;
                         }
@@ -2118,19 +2286,23 @@ public sealed class DartController : IDisposable {
                                     "打开编辑器后配置已在后台更新。再次点击「保存」将以当前草稿覆盖，或关闭放弃。"));
                             if (!Store.TryRestoreSubscriptionContent(id, cand, out var prev, out var saved, replaceUserInfo: false))
                                 throw new KeyNotFoundException("Subscription not found.");
-                            SetAppliedState(effCand, s);
                             Try(() => Transactions.Complete(jRec.TransactionId));
+                            txScope.Dispose();
+                            _recovery.CompleteSupersededForExplicitOperation("SaveRawSubscription", id, jRec.TransactionId,
+                                $"Superseded by verified raw save of '{id}'.", Log);
+                            SetAppliedState(effCand, s);
                             if (prev != null) Try(() => History.Save(prev));
                             RaiseStateChanged();
                             return saved!;
                         } catch (Exception commitEx) {
                             if (!_shuttingDown) {
                                 Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
-                                await CA(CompensateActiveKernelUnlockedAsync(null, Cfg, wasSys, commitEx, jRec.TransactionId));
+                                await CA(CompensateActiveKernelUnlockedAsync(
+                                    null, Cfg, wasSys, commitEx, jRec.TransactionId, releaseInFlight: txScope.Dispose));
                             } else Try(() => Transactions.Complete(jRec.TransactionId));
                             throw;
                         }
-                    } finally { Interlocked.CompareExchange(ref _activeJournalTxId, null, jRec.TransactionId); }
+                    } finally { txScope.Dispose(); }
                 }, ct));
                 EndTxLog(txId, "SaveRawSubscription", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
                 return savedLive;
@@ -2218,7 +2390,7 @@ public sealed class DartController : IDisposable {
             var prevHash = prevId != null ? Store.GetSubscriptionMetadata(prevId)?.ConfigHash : null;
             var jRec = Transactions.Begin("ActivateProfile", id, prevId, id, "ApplyingExternal",
                 previousRevision: prevHash, targetRevision: effB.ConfigHash, requiresActiveProfile: true);
-            Volatile.Write(ref _activeJournalTxId, jRec.TransactionId);
+            using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
             var storeCommitted = false;
             try {
                 await CA(CancelAuxLanesAsync());
@@ -2228,8 +2400,11 @@ public sealed class DartController : IDisposable {
                 opCt.ThrowIfCancellationRequested();
                 Store.CommitProfileActivation(id);
                 storeCommitted = true;
-                SetAppliedState(effB, s);
                 Try(() => Transactions.Complete(jRec.TransactionId));
+                txScope.Dispose();
+                _recovery.CompleteSupersededForExplicitOperation("ActivateProfile", id, jRec.TransactionId,
+                    $"Superseded by verified activation of '{id}'.", Log);
+                SetAppliedState(effB, s);
                 RaiseStateChanged();
                 EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
             } catch (Exception primaryEx) {
@@ -2245,7 +2420,8 @@ public sealed class DartController : IDisposable {
                 var curA = prevId != null ? Store.GetSubscription(prevId) : null;
                 try {
                     await CA(CompensateActiveKernelUnlockedAsync(
-                        curA, Cfg, wasSys, primaryEx, jRec.TransactionId, pinOverride: prevPin, useExplicitPin: true));
+                        curA, Cfg, wasSys, primaryEx, jRec.TransactionId, pinOverride: prevPin, useExplicitPin: true,
+                        releaseInFlight: txScope.Dispose));
                 } catch (OperationRecoveryException ore) {
                     EndTxLog(txId, "ActivateProfile", ore.Status, sw.ElapsedMilliseconds, ore.Message);
                     throw;
@@ -2254,7 +2430,7 @@ public sealed class DartController : IDisposable {
                     primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
                     sw.ElapsedMilliseconds, primaryEx.Message);
                 throw;
-            } finally { Interlocked.CompareExchange(ref _activeJournalTxId, null, jRec.TransactionId); }
+            } finally { txScope.Dispose(); }
         }, ct));
     }
     private static (List<PolicyGroup> Prep, List<PolicyGroup> Exp) BuildPreparedGroups(HydratedSubscription sub, AppSettings s) {
@@ -2799,10 +2975,10 @@ public sealed class DartController : IDisposable {
             if (attempt <= 0) {
                 _coreIntended = false;
                 RuntimeState = CoreRuntimeState.Faulted;
-                ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-                LastConsistencyMessage = Msg($"Core stopped unexpectedly (code {code}); auto-restart paused after repeated crashes.",
+                ConfigApplyState = RuntimeConsistencyState.RecoveryRequired;
+                LastConfigApplyMessage = Msg($"Core stopped unexpectedly (code {code}); auto-restart paused after repeated crashes.",
                     $"内核意外停止（退出码 {code}），连续异常已暂停自动重启。");
-                RaiseToast(LastConsistencyMessage, true);
+                RaiseToast(LastConfigApplyMessage, true);
                 RaiseStateChanged(); return;
             }
             var backoff = attempt switch { 1 => 1500, 2 => 3000, _ => 6000 };
@@ -2821,8 +2997,8 @@ public sealed class DartController : IDisposable {
             } catch (OperationCanceledException) { } catch (Exception ex) {
                 _coreIntended = false;
                 RuntimeState = CoreRuntimeState.Faulted;
-                ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-                LastConsistencyMessage = ex.Message;
+                ConfigApplyState = RuntimeConsistencyState.RecoveryRequired;
+                LastConfigApplyMessage = ex.Message;
                 Log($"Auto-recovery attempt {attempt}/3 failed: {Toolbox.RedactForExport(ex.Message)}");
                 RaiseToast(Msg($"Core auto-recovery failed: {ex.Message}", $"内核自动恢复失败：{ex.Message}"), true); RaiseStateChanged();
             }
@@ -2859,8 +3035,8 @@ public sealed class DartController : IDisposable {
             }
             if (restored && SystemProxy.HasPendingUnrestoredOwnership) Store.SetSystemProxyOwnership(null, null);
             else if (!restored && SystemProxy.HasPendingUnrestoredOwnership) {
-                ConsistencyState = RuntimeConsistencyState.RecoveryRequired;
-                LastConsistencyMessage = Msg("Failed to restore Windows system proxy during shutdown.",
+                RefreshRecoverySummarySnapshot(
+                    "Failed to restore Windows system proxy during shutdown.",
                     "退出时未能恢复 Windows 系统代理设置。");
             }
         }

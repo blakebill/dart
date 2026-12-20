@@ -226,6 +226,7 @@ public sealed class AppStore {
     }
 
     public void PruneOrphanPayloads() { lock (_gate) PruneOrphanPayloadsLocked(); }
+    internal List<string> GetReferencedPayloadFiles() => WithLock<List<string>>(static i => [.. CollectReferencedPayloadFiles(i)]);
     public void TrimMemoryCache() { lock (_gate) _cachedProfile = null; }
 
     private bool RepairIndex(AppStoreIndex idx) {
@@ -407,15 +408,16 @@ public sealed class AppStore {
                 .Select(static x => x.Trim()).ToList() is { Count: > 0 } c) dst[k.Trim()] = c;
         return dst;
     }
-    private bool IsPayloadProtectedLocked(string? fileName, HashSet<string>? journalProtected = null) {
+    private bool IsPayloadProtectedLocked(string? fileName, HashSet<string>? journalProtected = null, bool journalReadable = true) {
         if (string.IsNullOrEmpty(fileName)) return false;
         if (_backupReferencedFiles.Contains(fileName)) return true;
-        var jp = journalProtected ?? TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
-        return jp.Contains(fileName);
+        if (!journalReadable) return true;
+        if (journalProtected != null) return journalProtected.Contains(fileName);
+        return !TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp) || jp.Contains(fileName);
     }
     private void PruneOrphanPayloadsLocked() {
         if (File.Exists(RecoveryMarkerPath)) return;
-        var journalProtected = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
+        if (!TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var journalProtected)) return;
         void Clean(string dir, IEnumerable<string?> active) {
             if (!Directory.Exists(dir)) return;
             var keep = active.Concat(_backupReferencedFiles).Concat(journalProtected)
@@ -459,17 +461,20 @@ public sealed class AppStore {
             throw;
         }
     }
-    private void DeletePayloadLocked(string dir, string? fileName, HashSet<string>? journalProtected = null) {
-        if (!IsValidPayloadFileName(fileName) || IsPayloadProtectedLocked(fileName, journalProtected)) return;
+    private void DeletePayloadLocked(
+        string dir, string? fileName, HashSet<string>? journalProtected = null, bool journalReadable = true) {
+        if (!IsValidPayloadFileName(fileName) || IsPayloadProtectedLocked(fileName, journalProtected, journalReadable)) return;
         var p = Path.Combine(dir, fileName!); FileUtils.TryDelete(p); FileUtils.TryDelete(p + ".bak");
     }
-    private void CleanupStagedFileLocked(string dir, string? oldFile, string? newFile, HashSet<string>? journalProtected = null) {
-        if (!string.IsNullOrEmpty(newFile) && !EqI(newFile, oldFile)) DeletePayloadLocked(dir, newFile, journalProtected);
+    private void CleanupStagedFileLocked(
+        string dir, string? oldFile, string? newFile, HashSet<string>? journalProtected = null, bool journalReadable = true) {
+        if (!string.IsNullOrEmpty(newFile) && !EqI(newFile, oldFile)) DeletePayloadLocked(dir, newFile, journalProtected, journalReadable);
     }
-    private void RetirePayloadFileLocked(string dir, string? oldFile, string? newFile, HashSet<string>? journalProtected = null) {
+    private void RetirePayloadFileLocked(
+        string dir, string? oldFile, string? newFile, HashSet<string>? journalProtected = null, bool journalReadable = true) {
         if (!IsValidPayloadFileName(oldFile) || EqI(oldFile, newFile) || Path.Combine(dir, oldFile!) is var op && !File.Exists(op)) return;
         if (IsValidPayloadFileName(newFile)) { try { File.Copy(op, Path.Combine(dir, newFile! + ".bak"), true); } catch { return; } }
-        DeletePayloadLocked(dir, oldFile, journalProtected);
+        DeletePayloadLocked(dir, oldFile, journalProtected, journalReadable);
     }
     private static T? ReadWithBackup<T>(string dir, string? fileName, string ext, Func<string, T?> reader) where T : class {
         if (!IsValidPayloadFileName(fileName, ext)) return null;
@@ -677,15 +682,15 @@ public sealed class AppStore {
             if (makeActiveIfNone && string.IsNullOrEmpty(idx.ActiveSub)) { idx.ActiveSub = ex.Id; idx.SelectionRevision++; }
             CommitIndexLocked();
         } catch {
-            var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
-            CleanupStagedFileLocked(ProfilesDirectory, oldData, newData, jp);
-            CleanupStagedFileLocked(ProfilesDirectory, oldRaw, newRaw, jp);
+            var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
+            CleanupStagedFileLocked(ProfilesDirectory, oldData, newData, jp, jOk);
+            CleanupStagedFileLocked(ProfilesDirectory, oldRaw, newRaw, jp, jOk);
             throw;
         }
         TryPostCommit(() => {
-            var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
-            RetirePayloadFileLocked(ProfilesDirectory, oldData, newData, jp);
-            if (sub.Raw != null) RetirePayloadFileLocked(ProfilesDirectory, oldRaw, newRaw, jp);
+            var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
+            RetirePayloadFileLocked(ProfilesDirectory, oldData, newData, jp, jOk);
+            if (sub.Raw != null) RetirePayloadFileLocked(ProfilesDirectory, oldRaw, newRaw, jp, jOk);
         });
         var saved = HydrateEntry(ex, payload, sub.Raw);
         _cachedProfile = (ex.Id, saved.Clone(false)); return saved.Clone(sub.Raw != null);
@@ -748,15 +753,15 @@ public sealed class AppStore {
                 ex.SourceRevision = prevSrcRev; ex.ContentRevision = prevContentRev + 1;
                 CommitIndexLocked();
             } catch {
-                var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
-                CleanupStagedFileLocked(ProfilesDirectory, oldData, newData, jp);
-                CleanupStagedFileLocked(ProfilesDirectory, oldRaw, newRaw, jp);
+                var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
+                CleanupStagedFileLocked(ProfilesDirectory, oldData, newData, jp, jOk);
+                CleanupStagedFileLocked(ProfilesDirectory, oldRaw, newRaw, jp, jOk);
                 throw;
             }
             TryPostCommit(() => {
-                var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
-                RetirePayloadFileLocked(ProfilesDirectory, oldData, newData, jp);
-                RetirePayloadFileLocked(ProfilesDirectory, oldRaw, newRaw, jp);
+                var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
+                RetirePayloadFileLocked(ProfilesDirectory, oldData, newData, jp, jOk);
+                RetirePayloadFileLocked(ProfilesDirectory, oldRaw, newRaw, jp, jOk);
             });
             var hydrated = HydrateEntry(ex, payload, next.Raw ?? "");
             _cachedProfile = (ex.Id, hydrated.Clone(false));
@@ -843,9 +848,9 @@ public sealed class AppStore {
         if (selChanged) idx.SelectionRevision++;
         CommitIndexLocked(); if (_cachedProfile?.Id == id) _cachedProfile = null;
         TryPostCommit(() => {
-            var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
-            DeletePayloadLocked(ProfilesDirectory, e.DataFile, jp);
-            DeletePayloadLocked(ProfilesDirectory, e.RawFile, jp);
+            var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
+            DeletePayloadLocked(ProfilesDirectory, e.DataFile, jp, jOk);
+            DeletePayloadLocked(ProfilesDirectory, e.RawFile, jp, jOk);
         });
         return true;
     });
@@ -1194,9 +1199,9 @@ public sealed class AppStore {
             idx.SettingsRevision++; idx.SelectionRevision++; idx.LocalRulesRevision++;
             CommitIndexLocked();
         } catch {
-            var jp = TransactionJournal.GetProtectedPayloadFiles(RootDirectory);
-            foreach (var f in stagedProf) DeletePayloadLocked(ProfilesDirectory, f, jp);
-            foreach (var f in stagedRules) DeletePayloadLocked(RemoteRulesDirectory, f, jp);
+            var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
+            foreach (var f in stagedProf) DeletePayloadLocked(ProfilesDirectory, f, jp, jOk);
+            foreach (var f in stagedRules) DeletePayloadLocked(RemoteRulesDirectory, f, jp, jOk);
             throw;
         }
         SyncScalarSettingsLocked(); Interlocked.Increment(ref _customNodesVersion);

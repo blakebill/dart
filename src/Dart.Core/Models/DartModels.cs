@@ -320,7 +320,15 @@ public sealed class CoreRuntimeStatus { public bool Running { get; set; } public
     public string? AppliedConfigHash { get; set; } public string? AppliedClashMode { get; set; }
     public string? AppliedSelectedNode { get; set; } public string? ConsistencyMessage { get; set; }
     public long DesiredConfigVersion { get; set; } public long AppliedConfigVersion { get; set; }
-    public bool HasUnappliedChanges { get; set; } }
+    public bool HasUnappliedChanges { get; set; }
+    public string ConfigApplyState { get; set; } = "synced"; public string? ConfigApplyMessage { get; set; }
+    public string RecoveryState { get; set; } = "healthy"; public int PendingRecoveryCount { get; set; }
+    public string? RecoveryMessage { get; set; } public List<PendingRecoveryItem> PendingRecoveryItems { get; set; } = []; }
+public sealed class PendingRecoveryItem {
+    public string TransactionId { get; set; } = ""; public string OperationType { get; set; } = "";
+    public string Phase { get; set; } = ""; public string? ResourceId { get; set; }
+    public string? Reason { get; set; } public bool CanRetry { get; set; }
+}
 public sealed class PendingTransactionRecord {
     public string TransactionId { get; set; } = ""; public string OperationType { get; set; } = "";
     public string? ResourceId { get; set; } public string? PreviousValue { get; set; }
@@ -329,6 +337,7 @@ public sealed class PendingTransactionRecord {
     public string? FailureReason { get; set; } public bool RequiresActiveProfile { get; set; }
     public List<string> ProtectedFiles { get; set; } = []; public long CreatedAtUnixMs { get; set; }
     public int RetryCount { get; set; }
+    public string? SupersededByTransactionId { get; set; } public string? SupersedeReason { get; set; }
     public PendingTransactionRecord Clone() {
         var c = (PendingTransactionRecord)MemberwiseClone();
         c.ProtectedFiles = [.. (ProtectedFiles ?? [])]; return c;

@@ -2759,4 +2759,461 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             await ctrl.ShutdownAsync();
         }
     }
+
+    private static byte[] CreateSyntheticFgdBytes(ulong buildUnixSec)
+    {
+        var data = new byte[64];
+        "FGD"u8.CopyTo(data.AsSpan(0, 3));
+        data[3] = 0x02;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(16, 8), 64);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(24, 8), 64);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(32, 8), (ulong)data.Length);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(40, 8), buildUnixSec);
+        return data;
+    }
+
+    [Fact]
+    public async Task R1_ApplySuccess_MustNotBlindlyCompleteUnrelatedUnverifiedPendingTransactions()
+    {
+        var dir = Path.Combine(_tempDir, "r1-apply-success-repro");
+        using var ctrl = new DartController(dir, bundledBinDirectory: Path.Combine(_tempDir, "no-bin-r1"));
+        ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+        var sample = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sample",
+            Name = "Sample",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Sample-1", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+        }, makeActiveIfNone: true);
+        Assert.Equal("sample", ctrl.Store.ActiveSubId);
+
+        ctrl.AttachMockRunningCoreForTest(19090, initTopology: true);
+
+        var protectedFilePath = Path.Combine(ctrl.Store.ProfilesDirectory, "other-protected.json");
+        File.WriteAllText(protectedFilePath, """{"protected":true}""");
+
+        var tx1 = ctrl.Transactions.Begin(
+            "ActivateProfile", resourceId: "other", previousValue: "sample", targetValue: "other",
+            phase: "RecoveryRequired", previousRevision: sample.ConfigHash, targetRevision: "hash-other-expected",
+            requiresActiveProfile: true, failureReason: "Switch to other failed");
+        var tx2 = ctrl.Transactions.Begin(
+            "RestoreBackup", resourceId: "other", previousValue: "sample", targetValue: "other",
+            phase: "RecoveryRequired", protectedFiles: ["other-protected.json"],
+            previousRevision: sample.ConfigHash, targetRevision: "hash-backup-other",
+            requiresActiveProfile: true, failureReason: "Backup restore failed");
+        var tx3 = ctrl.Transactions.Begin(
+            "SaveRawSubscription", resourceId: "other", previousValue: "hash-other-old", targetValue: "hash-other-new",
+            phase: "RecoveryRequired", previousRevision: "hash-other-old", targetRevision: "hash-other-new",
+            requiresActiveProfile: true, failureReason: "Save raw failed");
+        var tx4 = ctrl.Transactions.Begin(
+            "SwitchTunMode", resourceId: null, previousValue: "false", targetValue: "invalid-tun-val",
+            phase: "RecoveryRequired", failureReason: "TUN switch failed");
+        var tx5 = ctrl.Transactions.Begin(
+            "FutureOperation", resourceId: "future-res", previousValue: "v1", targetValue: "v2",
+            phase: "RecoveryRequired", failureReason: "Unsupported future op");
+
+        var reqSeq = ctrl.BeginApplyForTest(out var stamp, out var ver);
+        Assert.True(ctrl.TryRecordAppliedState(
+            ctrl.GetEffectiveActiveProfile(), ctrl.Store.GetSettings(), null, reqSeq, stamp, ver,
+            completePendingRecovery: true));
+
+        var pending = ctrl.Transactions.ListPending();
+        Assert.Equal(5, pending.Count);
+        Assert.Contains(pending, r => r.TransactionId == tx1.TransactionId);
+        Assert.Contains(pending, r => r.TransactionId == tx2.TransactionId);
+        Assert.Contains(pending, r => r.TransactionId == tx3.TransactionId);
+        Assert.Contains(pending, r => r.TransactionId == tx4.TransactionId);
+        Assert.Contains(pending, r => r.TransactionId == tx5.TransactionId);
+
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
+        Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+        Assert.Equal(5, ctrl.PendingRecoveryCount);
+        Assert.All(ctrl.RecoverySummary.Items, item => Assert.False(string.IsNullOrWhiteSpace(item.Reason)));
+        Assert.False(ctrl.RecoverySummary.Items.Single(i => i.TransactionId == tx4.TransactionId).CanRetry);
+        Assert.False(ctrl.RecoverySummary.Items.Single(i => i.TransactionId == tx5.TransactionId).CanRetry);
+
+        var status = await ctrl.GetRuntimeStatusAsync();
+        Assert.Equal("synced", status.ConfigApplyState);
+        Assert.Equal("recovery-required", status.RecoveryState);
+        Assert.Equal("recovery-required", status.ConsistencyState);
+        Assert.Equal(5, status.PendingRecoveryCount);
+        Assert.Equal(5, status.PendingRecoveryItems.Count);
+
+        ctrl.Store.PruneOrphanPayloads();
+        Assert.True(File.Exists(protectedFilePath), "Protected file referenced by pending RestoreBackup must survive PruneOrphanPayloads.");
+    }
+
+    [Fact]
+    public async Task R1_MixedVerifiedAndUnverified_EdgeCases_AndRepeatedStartupApplyIdempotence()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var (firstLine, _) = await ReadHttpRequestAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            await WriteHttpJsonResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        var dir = Path.Combine(_tempDir, "r1-mixed-idempotent");
+        var emptyBin = Path.Combine(_tempDir, "no-bin-r1-mixed");
+        try
+        {
+            string txVerifiedId, txSameIdWrongVerId, txDiffIdSameHashId, txTunMismatchId, txFutureId;
+            using (var ctrl = new DartController(dir, bundledBinDirectory: emptyBin))
+            {
+                ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+                var sample = ctrl.Store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "sample",
+                    Name = "Sample",
+                    Format = "clash",
+                    Nodes = [new ProxyNode { Name = "Shared-Node", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+                }, makeActiveIfNone: true);
+                var cloneSameHash = ctrl.Store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "other-same-hash",
+                    Name = "Other Same Hash",
+                    Format = "clash",
+                    Nodes = [new ProxyNode { Name = "Shared-Node", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+                }, makeActiveIfNone: false);
+                Assert.Equal(sample.ConfigHash, cloneSameHash.ConfigHash);
+
+                ctrl.AttachMockRunningCoreForTest(port, initTopology: true);
+
+                // 1 verified record + 4 distinct unverified edge-case records
+                txVerifiedId = ctrl.Transactions.Begin(
+                    "ActivateProfile", resourceId: "sample", previousValue: "other-same-hash", targetValue: "sample",
+                    phase: "RecoveryRequired", targetRevision: sample.ConfigHash, requiresActiveProfile: true).TransactionId;
+                txSameIdWrongVerId = ctrl.Transactions.Begin(
+                    "ActivateProfile", resourceId: "sample", previousValue: "other-same-hash", targetValue: "sample",
+                    phase: "RecoveryRequired", targetRevision: "stale-different-hash", requiresActiveProfile: true).TransactionId;
+                txDiffIdSameHashId = ctrl.Transactions.Begin(
+                    "ActivateProfile", resourceId: "other-same-hash", previousValue: "sample", targetValue: "other-same-hash",
+                    phase: "RecoveryRequired", targetRevision: cloneSameHash.ConfigHash, requiresActiveProfile: true).TransactionId;
+                txTunMismatchId = ctrl.Transactions.Begin(
+                    "SwitchTunMode", resourceId: null, previousValue: "false", targetValue: "true",
+                    phase: "RecoveryRequired").TransactionId;
+                txFutureId = ctrl.Transactions.Begin(
+                    "FutureOperation", resourceId: "future", targetValue: "sample", targetRevision: sample.ConfigHash,
+                    phase: "RecoveryRequired").TransactionId;
+
+                // First apply completes ONLY txVerifiedId; 4 unverified remain
+                var req1 = ctrl.BeginApplyForTest(out var stamp1, out var ver1);
+                Assert.True(ctrl.TryRecordAppliedState(ctrl.GetEffectiveActiveProfile(), ctrl.Store.GetSettings(), null, req1, stamp1, ver1, true));
+                var after1 = ctrl.Transactions.ListPending();
+                Assert.Equal(4, after1.Count);
+                Assert.DoesNotContain(after1, r => r.TransactionId == txVerifiedId);
+                Assert.Contains(after1, r => r.TransactionId == txSameIdWrongVerId);
+                Assert.Contains(after1, r => r.TransactionId == txDiffIdSameHashId);
+                Assert.Contains(after1, r => r.TransactionId == txTunMismatchId);
+                Assert.Contains(after1, r => r.TransactionId == txFutureId);
+
+                // Repeated apply + RetryApplyPendingConfigAsync are idempotent and never delete the 4 unverified records
+                var req2 = ctrl.BeginApplyForTest(out var stamp2, out var ver2);
+                Assert.True(ctrl.TryRecordAppliedState(ctrl.GetEffectiveActiveProfile(), ctrl.Store.GetSettings(), null, req2, stamp2, ver2, true));
+                await ctrl.RetryApplyPendingConfigAsync(serverCts.Token);
+                var afterRetry = ctrl.Transactions.ListPending();
+                Assert.Equal(4, afterRetry.Count);
+                Assert.All(afterRetry, static r => Assert.Equal(0, r.RetryCount));
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+                await ctrl.ShutdownAsync();
+            }
+
+            // Two consecutive startup reconciliations preserve all 4 unverified records & zero retry increments
+            for (var boot = 1; boot <= 2; boot++)
+            {
+                using var ctrlBoot = new DartController(dir, bundledBinDirectory: emptyBin);
+                await ctrlBoot.ReconcileStartupConsistencyAsync();
+                var pendingBoot = ctrlBoot.Transactions.ListPending();
+                Assert.Equal(4, pendingBoot.Count);
+                Assert.DoesNotContain(pendingBoot, r => r.TransactionId == txVerifiedId);
+                Assert.All(pendingBoot, static r => Assert.Equal(0, r.RetryCount));
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrlBoot.ConsistencyState);
+                Assert.Equal(4, ctrlBoot.PendingRecoveryCount);
+            }
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task R2_ApplySuccess_MustNotHidePendingUpdateGeoDataRecoveryBehindSynced()
+    {
+        var dir = Path.Combine(_tempDir, "r2-geodata-recovery-repro");
+        using var ctrl = new DartController(dir, bundledBinDirectory: Path.Combine(_tempDir, "no-bin-r2"));
+        ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sample",
+            Name = "Sample",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Sample-1", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+        }, makeActiveIfNone: true);
+
+        ctrl.AttachMockRunningCoreForTest(19091, initTopology: true);
+
+        FileUtils.TryDelete(ctrl.Core.FletchGeoDataPath);
+        var geoTx = ctrl.Transactions.Begin(
+            "UpdateGeoData", resourceId: AppConstants.FletchGeoDataFileName,
+            previousValue: null, targetValue: "sha256:expected-new-fgd-digest",
+            phase: "RecoveryRequired",
+            targetRevision: "sha256:expected-new-fgd-digest",
+            failureReason: "GeoData update failed and previous backup missing");
+
+        var reqSeq = ctrl.BeginApplyForTest(out var stamp, out var ver);
+        Assert.True(ctrl.TryRecordAppliedState(
+            ctrl.GetEffectiveActiveProfile(), ctrl.Store.GetSettings(), null, reqSeq, stamp, ver,
+            completePendingRecovery: true));
+
+        var pending = ctrl.Transactions.ListPending();
+        var kept = Assert.Single(pending);
+        Assert.Equal(geoTx.TransactionId, kept.TransactionId);
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
+        Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+        Assert.Equal(1, ctrl.PendingRecoveryCount);
+
+        var status = await ctrl.GetRuntimeStatusAsync();
+        Assert.Equal("synced", status.ConfigApplyState);
+        Assert.Equal("recovery-required", status.RecoveryState);
+        Assert.Equal("recovery-required", status.ConsistencyState);
+        Assert.Equal(1, status.PendingRecoveryCount);
+        Assert.False(status.HasUnappliedChanges);
+    }
+
+    [Fact]
+    public async Task R2_GeoDataRecovery_RestartPersistence_ConfigRetryIsolation_Completion_Faults_AndStoppedCoreGuard()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var (firstLine, _) = await ReadHttpRequestAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            await WriteHttpJsonResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        var dir = Path.Combine(_tempDir, "r2-full-lifecycle");
+        var emptyBin = Path.Combine(_tempDir, "no-bin-r2-full");
+        var oldFgd = CreateSyntheticFgdBytes(1_700_000_001);
+        var targetFgd = CreateSyntheticFgdBytes(1_700_000_999);
+        var targetSha = FileUtils.Sha256Hex(targetFgd);
+
+        try
+        {
+            string geoTxId;
+            using (var ctrl1 = new DartController(dir, bundledBinDirectory: emptyBin))
+            {
+                ctrl1.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+                ctrl1.Store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "sample",
+                    Name = "Sample",
+                    Format = "clash",
+                    Nodes = [new ProxyNode { Name = "Sample-1", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+                }, makeActiveIfNone: true);
+
+                // Even with a VALID old fletch.fgd on disk, digest mismatch must keep UpdateGeoData pending!
+                File.WriteAllBytes(ctrl1.Core.FletchGeoDataPath, oldFgd);
+                geoTxId = ctrl1.Transactions.Begin(
+                    "UpdateGeoData", resourceId: AppConstants.FletchGeoDataFileName,
+                    previousValue: FileUtils.Sha256Hex(oldFgd), targetValue: $"sha256:{targetSha}",
+                    phase: "RecoveryRequired", targetRevision: $"sha256:{targetSha}",
+                    failureReason: "Previous GeoData update did not reach target digest").TransactionId;
+
+                ctrl1.AttachMockRunningCoreForTest(port, initTopology: true);
+                var req = ctrl1.BeginApplyForTest(out var stamp, out var ver);
+                Assert.True(ctrl1.TryRecordAppliedState(ctrl1.GetEffectiveActiveProfile(), ctrl1.Store.GetSettings(), null, req, stamp, ver, true));
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConfigApplyState);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl1.ConsistencyState);
+                Assert.Equal(1, ctrl1.PendingRecoveryCount);
+
+                // RetryApplyPendingConfigAsync reloads config but MUST NOT clear UpdateGeoData!
+                await ctrl1.RetryApplyPendingConfigAsync(serverCts.Token);
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConfigApplyState);
+                Assert.False(ctrl1.HasUnappliedChanges);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl1.ConsistencyState);
+                Assert.Single(ctrl1.Transactions.ListPending());
+                await ctrl1.ShutdownAsync();
+            }
+
+            // Survives restart & reconciles fail-closed on read/write faults
+            using (var ctrl2 = new DartController(dir, bundledBinDirectory: emptyBin))
+            {
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
+                var kept = Assert.Single(ctrl2.Transactions.ListPending());
+                Assert.Equal(geoTxId, kept.TransactionId);
+                Assert.Equal(0, kept.RetryCount);
+
+                // SimulatedReadFaultForTest -> MUST report Unknown, NEVER Healthy
+                ctrl2.Transactions.SimulatedReadFaultForTest = () => new IOException("simulated read lock");
+                var readFaultSnap = await ctrl2.ReconcilePendingRecoveryAsync(serverCts.Token);
+                Assert.Equal(RecoveryHealthState.Unknown, readFaultSnap.State);
+                Assert.Equal(RuntimeConsistencyState.Unknown, ctrl2.ConsistencyState);
+                Assert.Equal("unknown", (await ctrl2.GetRuntimeStatusAsync(ct: serverCts.Token)).RecoveryState);
+                ctrl2.Transactions.SimulatedReadFaultForTest = null;
+
+                // Now place target fletch.fgd on disk, but inject SimulatedWriteFaultForTest -> MUST report Unknown & keep record!
+                File.WriteAllBytes(ctrl2.Core.FletchGeoDataPath, targetFgd);
+                ctrl2.Transactions.SimulatedWriteFaultForTest = () => new IOException("simulated write failure");
+                var writeFaultSnap = await ctrl2.ReconcilePendingRecoveryAsync(serverCts.Token);
+                Assert.Equal(RecoveryHealthState.Unknown, writeFaultSnap.State);
+                Assert.Equal(RuntimeConsistencyState.Unknown, ctrl2.ConsistencyState);
+                Assert.Equal(1, writeFaultSnap.PendingCount);
+                Assert.Single(ctrl2.Transactions.ListPending());
+                ctrl2.Transactions.SimulatedWriteFaultForTest = null;
+
+                // Clear fault -> completing UpdateGeoData verification clears recovery to Healthy & Synced!
+                var healthySnap = await ctrl2.ReconcilePendingRecoveryAsync(serverCts.Token);
+                Assert.Equal(RecoveryHealthState.Healthy, healthySnap.State);
+                Assert.Equal(0, healthySnap.PendingCount);
+                Assert.Empty(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+                var stHealthy = await ctrl2.GetRuntimeStatusAsync(ct: serverCts.Token);
+                Assert.Equal("healthy", stHealthy.RecoveryState);
+                Assert.Equal("synced", stHealthy.ConsistencyState);
+                Assert.Equal(0, stHealthy.PendingRecoveryCount);
+
+                // Stopped core MUST NEVER clear active-profile RecoveryRequired records!
+                var sampleHash = ctrl2.Store.GetSubscriptionMetadata("sample")!.ConfigHash;
+                ctrl2.Transactions.Begin("ActivateProfile", "sample", "prev", "sample", "RecoveryRequired",
+                    targetRevision: sampleHash, requiresActiveProfile: true);
+                ctrl2.Transactions.Begin("RestoreBackup", "sample", "prev", "sample", "RecoveryRequired",
+                    targetRevision: sampleHash, requiresActiveProfile: true);
+                ctrl2.Transactions.Begin("SaveRawSubscription", "sample", "prev-h", sampleHash, "RecoveryRequired",
+                    targetRevision: sampleHash, requiresActiveProfile: true);
+                ctrl2.Transactions.Begin("SwitchTunMode", null, "true", "false", "RecoveryRequired");
+
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                Assert.Equal(4, ctrl2.Transactions.ListPending().Count);
+                Assert.Equal(4, ctrl2.PendingRecoveryCount);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
+
+                var stoppedManual = await ctrl2.ReconcilePendingRecoveryAsync(serverCts.Token);
+                Assert.Equal(RecoveryHealthState.RecoveryRequired, stoppedManual.State);
+                Assert.Equal(4, stoppedManual.PendingCount);
+
+                // RetryPendingRecoveryTransactionAsync on unsupported FutureOperation never clears it
+                var futTx = ctrl2.Transactions.Begin("FutureOperation", "fut-1", "a", "b", "RecoveryRequired");
+                var futRetrySnap = await ctrl2.RetryPendingRecoveryTransactionAsync(futTx.TransactionId, serverCts.Token);
+                Assert.Equal(RecoveryHealthState.RecoveryRequired, futRetrySnap.State);
+                Assert.Contains(ctrl2.Transactions.ListPending(), r => r.TransactionId == futTx.TransactionId);
+
+                // With mock running core, RetryPendingRecoveryTransactionAsync on ActivateProfile recovers ONLY ActivateProfile (+ matching RestoreBackup/SaveRaw/SwitchTun) while keeping FutureOperation!
+                ctrl2.AttachMockRunningCoreForTest(port, initTopology: true);
+                var actTx = ctrl2.Transactions.ListPending().First(r => r.OperationType == "ActivateProfile");
+                var actRetrySnap = await ctrl2.RetryPendingRecoveryTransactionAsync(actTx.TransactionId, serverCts.Token);
+                Assert.Equal(RecoveryHealthState.RecoveryRequired, actRetrySnap.State);
+                var onlyFuture = Assert.Single(ctrl2.Transactions.ListPending());
+                Assert.Equal(futTx.TransactionId, onlyFuture.TransactionId);
+                Assert.Equal(1, actRetrySnap.PendingCount);
+                await ctrl2.ShutdownAsync();
+            }
+
+            // ShutdownAsync with unhealed proxy sets RecoveryState="recovery-required" without polluting ConfigApplyState,
+            // and subsequent stopped-core ReconcilePendingRecoveryAsync clears RecoveryRequired cleanly to Synced/healthy
+            var proxyDir = Path.Combine(_tempDir, "r2-shutdown-proxy-recovery");
+            var origProxy = new ProxyRegistrySnapshot
+            {
+                Enable = new() { Exists = true, Value = "1" },
+                Server = new() { Exists = true, Value = "corp-orig:8080" },
+                Override = new() { Exists = true, Value = "<local>" }
+            };
+            var proxyBackend = new MockSystemProxyBackend(new ProxyRegistrySnapshot
+            {
+                Enable = new() { Exists = true, Value = "1" },
+                Server = new() { Exists = true, Value = "127.0.0.1:7890" },
+                Override = new() { Exists = true, Value = AppConstants.DefaultProxyBypass }
+            })
+            {
+                FailRestore = true,
+                FailDisable = true
+            };
+            using (var ctrlShutdown = new DartController(proxyDir, bundledBinDirectory: emptyBin, proxyBackend: proxyBackend))
+            {
+                ctrlShutdown.Store.UpdateSettings(s => s.Language = "en");
+                ctrlShutdown.Store.SetSystemProxyOwnership("127.0.0.1:7890", origProxy);
+
+                await ctrlShutdown.ShutdownAsync();
+                Assert.True(ctrlShutdown.SystemProxy.HasPendingUnrestoredOwnership);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrlShutdown.ConsistencyState);
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrlShutdown.ConfigApplyState);
+                var stAfterShutdown = await ctrlShutdown.GetRuntimeStatusAsync();
+                Assert.Equal("recovery-required", stAfterShutdown.RecoveryState);
+                Assert.Equal("synced", stAfterShutdown.ConfigApplyState);
+                Assert.Equal("recovery-required", stAfterShutdown.ConsistencyState);
+            }
+            proxyBackend.FailRestore = false;
+            proxyBackend.FailDisable = false;
+            using (var ctrlHealed = new DartController(proxyDir, bundledBinDirectory: emptyBin, proxyBackend: proxyBackend))
+            {
+                ctrlHealed.Store.UpdateSettings(s => s.Language = "en");
+                var cf = typeof(DartController).GetField("_consistencyState",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                Assert.NotNull(cf);
+                cf!.SetValue(ctrlHealed, (int)RuntimeConsistencyState.RecoveryRequired);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrlHealed.ConfigApplyState);
+
+                var healedSnap = await ctrlHealed.ReconcilePendingRecoveryAsync(serverCts.Token);
+                Assert.Equal(RecoveryHealthState.Healthy, healedSnap.State);
+                Assert.False(ctrlHealed.SystemProxy.HasPendingUnrestoredOwnership);
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrlHealed.ConfigApplyState);
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrlHealed.ConsistencyState);
+                var stHealed = await ctrlHealed.GetRuntimeStatusAsync(ct: serverCts.Token);
+                Assert.Equal("healthy", stHealed.RecoveryState);
+                Assert.Equal("synced", stHealed.ConfigApplyState);
+                Assert.Equal("synced", stHealed.ConsistencyState);
+            }
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
 }

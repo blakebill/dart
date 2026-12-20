@@ -1940,4 +1940,320 @@ public sealed class ModernizationAndCoordinatorTests
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
+
+    private static RecoveryObservation MakeUnifiedObs(
+        IReadOnlySet<string>? inFlight = null,
+        string? currentActiveSubId = "sub-1",
+        ResourceReadState activeRead = ResourceReadState.Readable,
+        string? currentActiveConfigHash = "hash-v1",
+        ResourceReadState targetRead = ResourceReadState.Readable,
+        string? targetConfigHash = "hash-v1",
+        ResourceReadState prevRead = ResourceReadState.Readable,
+        string? prevConfigHash = "hash-prev",
+        bool allProtectedPresent = true,
+        string? missingProtected = null,
+        bool currentEnableTun = false,
+        bool systemProxyOn = false,
+        bool systemProxyHealedOk = true,
+        bool hasUnrestoredProxy = false,
+        bool coreBinaryValid = true,
+        string? coreBinaryVersion = "1.5.0",
+        string? coreBinarySha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        bool prevCoreAvail = false,
+        bool geoDataValid = true,
+        string? geoDataSha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        bool prevGeoAvail = false,
+        bool isCoreRunning = true,
+        string? appliedProfileId = "sub-1",
+        string? appliedConfigHash = "hash-v1",
+        bool? appliedEnableTun = false,
+        bool lastRunning = true,
+        bool hasEffectiveProfile = true) => new(
+            ActiveInFlightTransactionIds: inFlight ?? new HashSet<string>(StringComparer.Ordinal),
+            CurrentActiveSubId: currentActiveSubId,
+            ActiveProfileReadState: activeRead,
+            CurrentActiveConfigHash: currentActiveConfigHash,
+            TargetProfileReadState: targetRead,
+            TargetProfileConfigHash: targetConfigHash,
+            PreviousProfileReadState: prevRead,
+            PreviousProfileConfigHash: prevConfigHash,
+            AllProtectedFilesPresent: allProtectedPresent,
+            MissingProtectedFile: missingProtected,
+            CurrentEnableTun: currentEnableTun,
+            SystemProxyOn: systemProxyOn,
+            SystemProxyHealedOk: systemProxyHealedOk,
+            HasUnrestoredSystemProxyOwnership: hasUnrestoredProxy,
+            CoreBinaryValid: coreBinaryValid,
+            CoreBinaryVersion: coreBinaryVersion,
+            CoreBinarySha256: coreBinarySha256,
+            PreviousCoreBinaryAvailable: prevCoreAvail,
+            GeoDataValid: geoDataValid,
+            GeoDataSha256: geoDataSha256,
+            PreviousGeoDataAvailable: prevGeoAvail,
+            IsCoreRunning: isCoreRunning,
+            AppliedProfileId: appliedProfileId,
+            AppliedConfigHash: appliedConfigHash,
+            AppliedEnableTun: appliedEnableTun,
+            LastRunning: lastRunning,
+            HasEffectiveProfile: hasEffectiveProfile);
+
+    [Fact]
+    public void RecoveryEvaluator_AllThreeEntryPoints_ProduceIdenticalCompletionVerdicts_AndNeverMutateOnRuntimeApply()
+    {
+        const string binSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const string geoSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        var cases = new List<(string Name, PendingTransactionRecord Rec, RecoveryObservation Obs, bool ExpectedComplete, bool ExpectInFlight)>
+        {
+            ("InFlight_NeverCompletes",
+                new() { TransactionId = "tx-live", OperationType = "ActivateProfile", TargetValue = "sub-1", TargetRevision = "hash-v1", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(inFlight: new HashSet<string>(["tx-live"], StringComparer.Ordinal)),
+                false, true),
+
+            ("ActivateProfile_RecoveryRequired_VerifiedDiskAndRuntime",
+                new() { TransactionId = "tx-a1", OperationType = "ActivateProfile", TargetValue = "sub-1", TargetRevision = "hash-v1", Phase = "RecoveryRequired", RequiresActiveProfile = true },
+                MakeUnifiedObs(),
+                true, false),
+
+            ("ActivateProfile_RecoveryRequired_SameIdDifferentVersion",
+                new() { TransactionId = "tx-a2", OperationType = "ActivateProfile", TargetValue = "sub-1", TargetRevision = "hash-v2", Phase = "RecoveryRequired", RequiresActiveProfile = true },
+                MakeUnifiedObs(currentActiveConfigHash: "hash-v1", appliedConfigHash: "hash-v1"),
+                false, false),
+
+            ("ActivateProfile_RecoveryRequired_DifferentIdSameHash",
+                new() { TransactionId = "tx-a3", OperationType = "ActivateProfile", TargetValue = "sub-2", TargetRevision = "hash-v1", Phase = "RecoveryRequired", RequiresActiveProfile = true },
+                MakeUnifiedObs(currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-v1", appliedProfileId: "sub-1", appliedConfigHash: "hash-v1"),
+                false, false),
+
+            ("ActivateProfile_RecoveryRequired_CoreStopped",
+                new() { TransactionId = "tx-a4", OperationType = "ActivateProfile", TargetValue = "sub-1", TargetRevision = "hash-v1", Phase = "RecoveryRequired", RequiresActiveProfile = true },
+                MakeUnifiedObs(isCoreRunning: false, appliedProfileId: null, appliedConfigHash: null, appliedEnableTun: null),
+                false, false),
+
+            ("ActivateProfile_RollingBack_Incomplete",
+                new() { TransactionId = "tx-a5", OperationType = "ActivateProfile", PreviousValue = "sub-prev", PreviousRevision = "hash-prev", TargetValue = "sub-1", Phase = "RollingBack" },
+                MakeUnifiedObs(currentActiveSubId: "sub-1", prevRead: ResourceReadState.Readable, prevConfigHash: "hash-prev"),
+                false, false),
+
+            ("RestoreBackup_RecoveryRequired_MissingProtectedFile",
+                new() { TransactionId = "tx-b1", OperationType = "RestoreBackup", TargetValue = "sub-1", TargetRevision = "hash-v1", Phase = "RecoveryRequired", ProtectedFiles = ["missing.json"], RequiresActiveProfile = true },
+                MakeUnifiedObs(allProtectedPresent: false, missingProtected: "missing.json"),
+                false, false),
+
+            ("RestoreBackup_RecoveryRequired_EmptyStoreVerified",
+                new() { TransactionId = "tx-b2", OperationType = "RestoreBackup", TargetValue = null, TargetRevision = "empty-store", Phase = "RecoveryRequired", RequiresActiveProfile = false },
+                MakeUnifiedObs(currentActiveSubId: null, activeRead: ResourceReadState.NotApplicable, currentActiveConfigHash: null, isCoreRunning: false, appliedProfileId: null, appliedConfigHash: null, hasEffectiveProfile: false),
+                true, false),
+
+            ("SaveRawSubscription_NonActiveProfile_VerifiedWithoutRuntimeMatch",
+                new() { TransactionId = "tx-s1", OperationType = "SaveRawSubscription", ResourceId = "sub-other", TargetRevision = "hash-other", Phase = "RecoveryRequired", RequiresActiveProfile = false },
+                MakeUnifiedObs(currentActiveSubId: "sub-1", targetRead: ResourceReadState.Readable, targetConfigHash: "hash-other", appliedProfileId: "sub-1", appliedConfigHash: "hash-v1"),
+                true, false),
+
+            ("SaveRawSubscription_ActiveProfile_StoppedCore_StaysPending",
+                new() { TransactionId = "tx-s2", OperationType = "SaveRawSubscription", ResourceId = "sub-1", TargetRevision = "hash-v1", Phase = "RecoveryRequired", RequiresActiveProfile = true },
+                MakeUnifiedObs(currentActiveSubId: "sub-1", targetRead: ResourceReadState.Readable, targetConfigHash: "hash-v1", isCoreRunning: false, appliedProfileId: null, appliedConfigHash: null),
+                false, false),
+
+            ("SaveRawSubscription_ReadError_Distinguished",
+                new() { TransactionId = "tx-s3", OperationType = "SaveRawSubscription", ResourceId = "sub-other", TargetRevision = "hash-other", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(targetRead: ResourceReadState.ReadError, targetConfigHash: "hash-other"),
+                false, false),
+
+            ("SwitchTunMode_RecoveryRequired_VerifiedTrue",
+                new() { TransactionId = "tx-t1", OperationType = "SwitchTunMode", PreviousValue = "false", TargetValue = "true", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(currentEnableTun: true, systemProxyOn: false, appliedEnableTun: true),
+                true, false),
+
+            ("SwitchTunMode_RecoveryRequired_SystemProxyStillOn",
+                new() { TransactionId = "tx-t2", OperationType = "SwitchTunMode", PreviousValue = "false", TargetValue = "true", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(currentEnableTun: true, systemProxyOn: true, appliedEnableTun: true),
+                false, false),
+
+            ("SwitchTunMode_RecoveryRequired_InvalidTargetValue",
+                new() { TransactionId = "tx-t3", OperationType = "SwitchTunMode", PreviousValue = "false", TargetValue = "bogus", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(currentEnableTun: true, appliedEnableTun: true),
+                false, false),
+
+            ("UpdateCoreBinary_RecoveryRequired_MatchesVersion",
+                new() { TransactionId = "tx-c1", OperationType = "UpdateCoreBinary", TargetValue = "v1.5.0", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(coreBinaryValid: true, coreBinaryVersion: "1.5.0"),
+                true, false),
+
+            ("UpdateCoreBinary_RecoveryRequired_MatchesSha256",
+                new() { TransactionId = "tx-c2", OperationType = "UpdateCoreBinary", TargetRevision = $"sha256:{binSha}", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(coreBinaryValid: true, coreBinarySha256: binSha),
+                true, false),
+
+            ("UpdateCoreBinary_RecoveryRequired_UpdatingPlaceholderRejected",
+                new() { TransactionId = "tx-c3", OperationType = "UpdateCoreBinary", TargetValue = "updating", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(coreBinaryValid: true, coreBinaryVersion: "1.5.0"),
+                false, false),
+
+            ("UpdateGeoData_RecoveryRequired_MatchesSha256",
+                new() { TransactionId = "tx-g1", OperationType = "UpdateGeoData", TargetRevision = $"sha256:{geoSha}", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(geoDataValid: true, geoDataSha256: geoSha),
+                true, false),
+
+            ("UpdateGeoData_RecoveryRequired_WrongDigestRejected",
+                new() { TransactionId = "tx-g2", OperationType = "UpdateGeoData", TargetRevision = "sha256:expected-new-fgd-digest", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(geoDataValid: true, geoDataSha256: geoSha),
+                false, false),
+
+            ("FutureOperation_RecoveryRequired_AlwaysKeptAndNotRetryable",
+                new() { TransactionId = "tx-f1", OperationType = "FutureOperation", TargetValue = "sub-1", TargetRevision = "hash-v1", Phase = "RecoveryRequired" },
+                MakeUnifiedObs(),
+                false, false),
+        };
+
+        foreach (var (name, rec, obs, expectedComplete, expectInFlight) in cases)
+        {
+            var dStartup = RecoveryEvaluator.Evaluate(rec, obs, RecoveryEntryPoint.Startup);
+            var dRuntime = RecoveryEvaluator.Evaluate(rec, obs, RecoveryEntryPoint.RuntimeApplySuccess);
+            var dManual = RecoveryEvaluator.Evaluate(rec, obs, RecoveryEntryPoint.ManualRetry);
+
+            Assert.True(dStartup.ShouldCompleteJournal == expectedComplete, $"{name} (Startup) expected complete={expectedComplete}");
+            Assert.True(dRuntime.ShouldCompleteJournal == expectedComplete, $"{name} (RuntimeApplySuccess) expected complete={expectedComplete}");
+            Assert.True(dManual.ShouldCompleteJournal == expectedComplete, $"{name} (ManualRetry) expected complete={expectedComplete}");
+
+            Assert.Equal(expectInFlight, dStartup.IsInFlight);
+            Assert.Equal(expectInFlight, dRuntime.IsInFlight);
+            Assert.Equal(expectInFlight, dManual.IsInFlight);
+
+            // RuntimeApplySuccess is strictly verification-only: never cleans temp files or requests rollback mutation
+            Assert.False(dRuntime.ShouldCleanTempFiles);
+            Assert.NotEqual(StartupRecoveryDecisionKind.ContinueRollbackToPrevious, dRuntime.Kind);
+        }
+
+        // Verify ReadError diagnostic wording vs Missing wording
+        var readErrDec = RecoveryEvaluator.Evaluate(
+            new() { TransactionId = "tx-re", OperationType = "SaveRawSubscription", ResourceId = "sub-other", TargetRevision = "h1", Phase = "RecoveryRequired" },
+            MakeUnifiedObs(targetRead: ResourceReadState.ReadError), RecoveryEntryPoint.Startup);
+        Assert.Contains("read error", readErrDec.DiagnosticMessageEn ?? "", StringComparison.OrdinalIgnoreCase);
+
+        var missingDec = RecoveryEvaluator.Evaluate(
+            new() { TransactionId = "tx-mi", OperationType = "SaveRawSubscription", ResourceId = "sub-other", TargetRevision = "h1", Phase = "RecoveryRequired" },
+            MakeUnifiedObs(targetRead: ResourceReadState.Missing), RecoveryEntryPoint.Startup);
+        Assert.Contains("missing", missingDec.DiagnosticMessageEn ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // Verify FutureOperation & invalid SwitchTunMode report CanRetry == false
+        var futureDec = RecoveryEvaluator.Evaluate(
+            new() { TransactionId = "tx-fu", OperationType = "FutureOperation", Phase = "RecoveryRequired" },
+            MakeUnifiedObs(), RecoveryEntryPoint.ManualRetry);
+        Assert.False(futureDec.CanRetry);
+    }
+
+    [Fact]
+    public void TransactionJournal_FailClosedReadWriteCasAndProtectedFiles_NeverDropRecordsOrPruneOnFault()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-journal-failclosed-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppStore(tempDir);
+            var journal = new TransactionJournal(tempDir);
+
+            // 1. Missing journal file -> TryListPending succeeds with empty list
+            Assert.True(journal.TryListPending(out var emptyList, out var noErr));
+            Assert.Empty(emptyList);
+            Assert.Null(noErr);
+
+            // 2. Seed record & verify CAS mismatch does NOT delete
+            var rec = journal.Begin("ActivateProfile", "sub-2", "sub-1", "sub-2", "RecoveryRequired",
+                protectedFiles: ["keep-me.json"], previousRevision: "h1", targetRevision: "h2");
+            Assert.True(journal.TryListPending(out var seeded, out _));
+            Assert.Single(seeded);
+
+            Assert.False(journal.TryCompleteVerified(rec.TransactionId, "ApplyingExternal", "sub-2", "h2", out var ch1, out var io1));
+            Assert.True(ch1);
+            Assert.Null(io1);
+            Assert.False(journal.TryCompleteVerified(rec.TransactionId, "RecoveryRequired", "sub-wrong", "h2", out var ch2, out var io2));
+            Assert.True(ch2);
+            Assert.Null(io2);
+            Assert.False(journal.TryCompleteVerified(rec.TransactionId, "RecoveryRequired", "sub-2", "h-wrong", out var ch3, out var io3));
+            Assert.True(ch3);
+            Assert.Null(io3);
+            Assert.Single(journal.ListPending());
+
+            // 3. SimulatedReadFaultForTest -> TryListPending fails closed with sanitized error
+            journal.SimulatedReadFaultForTest = () => new IOException("Disk read lock token=secret999");
+            Assert.False(journal.TryListPending(out var faultedList, out var readErr));
+            Assert.Empty(faultedList);
+            Assert.NotNull(readErr);
+            Assert.DoesNotContain("secret999", readErr);
+            journal.SimulatedReadFaultForTest = null;
+
+            // 4. SimulatedWriteFaultForTest -> TryCompleteVerified fails closed with ioError and leaves record on disk
+            journal.SimulatedWriteFaultForTest = () => new IOException("Disk full during write");
+            Assert.False(journal.TryCompleteVerified(rec.TransactionId, "RecoveryRequired", "sub-2", "h2", out var chW, out var ioW));
+            Assert.False(chW);
+            Assert.Contains("Disk full", ioW ?? "");
+            Assert.Single(journal.ListPending());
+            journal.SimulatedWriteFaultForTest = null;
+
+            // 5. Exact CAS match completes cleanly (with optional superseding metadata)
+            Assert.True(journal.TryCompleteVerified(rec.TransactionId, "RecoveryRequired", "sub-2", "h2",
+                out var chOk, out var ioOk, supersededByTxId: "tx-newer", supersedeReason: "Replaced by newer op"));
+            Assert.False(chOk);
+            Assert.Null(ioOk);
+            Assert.Empty(journal.ListPending());
+
+            // 6. Corrupt journal JSON -> TryListPending & TryGetProtectedPayloadFiles fail closed AND PruneOrphanPayloads skips deletion
+            var orphanPath = Path.Combine(store.ProfilesDirectory, "must-survive-corrupt-journal.json");
+            File.WriteAllText(orphanPath, """{"safe":true}""");
+            File.WriteAllText(journal.JournalPath, "{corrupt-json");
+
+            Assert.False(journal.TryListPending(out _, out var corruptErr));
+            Assert.False(string.IsNullOrWhiteSpace(corruptErr));
+            Assert.False(TransactionJournal.TryGetProtectedPayloadFiles(tempDir, out _));
+
+            store.PruneOrphanPayloads();
+            Assert.True(File.Exists(orphanPath), "PruneOrphanPayloads must skip deletion when pending-transactions.json is unreadable.");
+
+            // 7. PendingTransactionRecord superseding metadata clones cleanly
+            var supRec = new PendingTransactionRecord
+            {
+                TransactionId = "tx-s",
+                OperationType = "UpdateGeoData",
+                Phase = "RecoveryRequired",
+                SupersededByTransactionId = "tx-next",
+                SupersedeReason = "Verified update"
+            };
+            var supClone = supRec.Clone();
+            Assert.Equal("tx-next", supClone.SupersededByTransactionId);
+            Assert.Equal("Verified update", supClone.SupersedeReason);
+
+            // 8. CompleteSupersededForExplicitOperation supersedes UpdateGeoData/UpdateCoreBinary even when ResourceId is null,
+            //    while ActivateProfile still matches TargetValue strictly
+            FileUtils.TryDelete(journal.JournalPath);
+            var coord = new RecoveryCoordinator(journal);
+            var geoNullRes = journal.Begin("UpdateGeoData", resourceId: null, previousValue: null,
+                targetValue: "sha256:old-unreached", phase: "RecoveryRequired", targetRevision: "sha256:old-unreached");
+            var coreNullRes = journal.Begin("UpdateCoreBinary", resourceId: null, previousValue: "1.0.0",
+                targetValue: "1.1.0", phase: "RecoveryRequired", targetRevision: "1.1.0");
+            var actNullRes = journal.Begin("ActivateProfile", resourceId: null, previousValue: "sub-1",
+                targetValue: "sub-other", phase: "RecoveryRequired", targetRevision: "h-other");
+
+            Assert.Equal(1, coord.CompleteSupersededForExplicitOperation(
+                "UpdateGeoData", AppConstants.FletchGeoDataFileName, "tx-geo-new", "Verified GeoData update", null));
+            Assert.Equal(1, coord.CompleteSupersededForExplicitOperation(
+                "UpdateCoreBinary", AppConstants.FletchBinaryName, "tx-core-new", "Verified Core update", null));
+            Assert.Equal(0, coord.CompleteSupersededForExplicitOperation(
+                "ActivateProfile", "sub-1", "tx-act-unrelated", "Different profile", null));
+
+            var remainingAfterSupersede = journal.ListPending();
+            var keptAct = Assert.Single(remainingAfterSupersede);
+            Assert.Equal(actNullRes.TransactionId, keptAct.TransactionId);
+            Assert.DoesNotContain(remainingAfterSupersede, r => r.TransactionId == geoNullRes.TransactionId);
+            Assert.DoesNotContain(remainingAfterSupersede, r => r.TransactionId == coreNullRes.TransactionId);
+
+            Assert.Equal(1, coord.CompleteSupersededForExplicitOperation(
+                "ActivateProfile", "sub-other", "tx-act-match", "Same profile", null));
+            Assert.Empty(journal.ListPending());
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }

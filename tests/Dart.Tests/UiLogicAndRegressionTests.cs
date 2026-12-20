@@ -1579,6 +1579,9 @@ public sealed class UiLogicAndRegressionTests
         Assert.Equal("recovery-required", DartController.FormatConsistencyState(RuntimeConsistencyState.RecoveryRequired));
         Assert.Equal("unknown", DartController.FormatConsistencyState(RuntimeConsistencyState.Unknown));
         Assert.Equal("unknown", DartController.FormatConsistencyState((RuntimeConsistencyState)999));
+        Assert.Equal("healthy", DartController.FormatRecoveryHealthState(RecoveryHealthState.Healthy));
+        Assert.Equal("recovery-required", DartController.FormatRecoveryHealthState(RecoveryHealthState.RecoveryRequired));
+        Assert.Equal("unknown", DartController.FormatRecoveryHealthState(RecoveryHealthState.Unknown));
     }
 
     [Fact]
@@ -1772,6 +1775,210 @@ public sealed class UiLogicAndRegressionTests
             var stNoRestart = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
             Assert.Equal("synced", stNoRestart.ConsistencyState);
             lock (toasts) Assert.Equal(errorToastsBefore, toasts.Count(static t => t.IsError));
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task UiConsistency_R2_DashboardDualStatusMatrix_SyncedHealthy_PendingGeoData_SimultaneousSavedNotApplied_AndJournalReadError()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var failReload = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var buf = new byte[4096];
+                            var total = 0;
+                            while (total < buf.Length)
+                            {
+                                var n = await stream.ReadAsync(buf.AsMemory(total), serverCts.Token);
+                                if (n <= 0) break;
+                                total += n;
+                                if (Encoding.ASCII.GetString(buf, 0, total).Contains("\r\n\r\n", StringComparison.Ordinal))
+                                    break;
+                            }
+                            if (total == 0) return;
+                            var reqText = Encoding.ASCII.GetString(buf, 0, total);
+                            var firstLine = reqText.Split("\r\n", 2, StringSplitOptions.None)[0];
+
+                            static async Task WriteRespAsync(TcpClient c, NetworkStream s, int code, string reason, string body, CancellationToken ct)
+                            {
+                                var bodyBytes = Encoding.UTF8.GetBytes(body);
+                                var hdr = $"HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                                await s.WriteAsync(Encoding.ASCII.GetBytes(hdr), ct);
+                                if (bodyBytes.Length > 0) await s.WriteAsync(bodyBytes, ct);
+                                await s.FlushAsync(ct);
+                                try { c.Client.Shutdown(SocketShutdown.Send); } catch { }
+                            }
+
+                            if (firstLine.StartsWith("PUT /configs?force=true ", StringComparison.Ordinal))
+                            {
+                                if (Volatile.Read(ref failReload) == 1)
+                                    await WriteRespAsync(client, stream, 500, "Internal Server Error", """{"message":"r2-mock-reload-500"}""", serverCts.Token);
+                                else
+                                    await WriteRespAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                                return;
+                            }
+                            if (firstLine.StartsWith("GET /configs ", StringComparison.Ordinal))
+                            {
+                                await WriteRespAsync(client, stream, 200, "OK", """{"mode":"rule"}""", serverCts.Token);
+                                return;
+                            }
+                            await WriteRespAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-r2-matrix-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+
+            const string yaml = """
+                proxies:
+                  - name: Matrix-Node
+                    type: socks5
+                    server: 127.0.0.1
+                    port: 1082
+                rules:
+                  - MATCH,DIRECT
+                """;
+            await ctrl.AddSubscriptionAsync("MatrixSub", yaml, ct: serverCts.Token);
+            ctrl.AttachMockRunningCoreForTest(port, initTopology: true);
+
+            // Row 1: Synced + Healthy -> both banners collapsed
+            var st1 = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("running", st1.RuntimeState);
+            Assert.Equal("synced", st1.ConfigApplyState);
+            Assert.Null(st1.ConfigApplyMessage);
+            Assert.False(st1.HasUnappliedChanges);
+            Assert.Equal("healthy", st1.RecoveryState);
+            Assert.Equal(0, st1.PendingRecoveryCount);
+            Assert.Null(st1.RecoveryMessage);
+            Assert.Empty(st1.PendingRecoveryItems);
+            Assert.Equal("synced", st1.ConsistencyState);
+
+            // Row 2: Synced + 1 Pending UpdateGeoData -> recovery banner only, config apply still synced
+            var geoTx = ctrl.Transactions.Begin(
+                "UpdateGeoData",
+                resourceId: "fletch.fgd",
+                previousValue: "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                targetValue: "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                phase: "RecoveryRequired",
+                targetRevision: "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                failureReason: "GeoData download interrupted");
+            var snapRow2 = await ctrl.ReconcilePendingRecoveryAsync(serverCts.Token);
+            Assert.Equal(RecoveryHealthState.RecoveryRequired, snapRow2.State);
+            Assert.Equal(1, snapRow2.PendingCount);
+
+            var st2 = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("synced", st2.ConfigApplyState);
+            Assert.Null(st2.ConfigApplyMessage);
+            Assert.False(st2.HasUnappliedChanges);
+            Assert.Equal("recovery-required", st2.RecoveryState);
+            Assert.Equal(1, st2.PendingRecoveryCount);
+            Assert.False(string.IsNullOrWhiteSpace(st2.RecoveryMessage));
+            var item2 = Assert.Single(st2.PendingRecoveryItems);
+            Assert.Equal(geoTx.TransactionId, item2.TransactionId);
+            Assert.Equal("UpdateGeoData", item2.OperationType);
+            Assert.Equal("fletch.fgd", item2.ResourceId);
+            Assert.True(item2.CanRetry);
+            Assert.False(string.IsNullOrWhiteSpace(item2.Reason));
+
+            // Row 3: SavedNotApplied + 1 Pending UpdateGeoData -> BOTH orthogonal states preserved on the SAME snapshot
+            Volatile.Write(ref failReload, 1);
+            ctrl.Store.UpdateSettings(s => s.DnsRemote = "https://9.9.9.9/dns-query");
+            await ctrl.ApplySavedSettingsAsync(true, serverCts.Token);
+
+            var st3 = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("saved-not-applied", st3.ConfigApplyState);
+            Assert.True(st3.HasUnappliedChanges);
+            Assert.True(st3.DesiredConfigVersion > st3.AppliedConfigVersion);
+            Assert.False(string.IsNullOrWhiteSpace(st3.ConfigApplyMessage));
+            Assert.Contains("Saved, not yet applied", st3.ConfigApplyMessage!, StringComparison.Ordinal);
+            Assert.Equal("recovery-required", st3.RecoveryState);
+            Assert.Equal(1, st3.PendingRecoveryCount);
+            Assert.False(string.IsNullOrWhiteSpace(st3.RecoveryMessage));
+            var item3 = Assert.Single(st3.PendingRecoveryItems);
+            Assert.Equal(geoTx.TransactionId, item3.TransactionId);
+            Assert.Equal("UpdateGeoData", item3.OperationType);
+            Assert.True(item3.CanRetry);
+
+            // Retrying config apply resolves ConfigApplyState -> synced WITHOUT clearing unrelated pending UpdateGeoData
+            Volatile.Write(ref failReload, 0);
+            await ctrl.RetryApplyPendingConfigAsync(serverCts.Token);
+            var st3AfterApply = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("synced", st3AfterApply.ConfigApplyState);
+            Assert.False(st3AfterApply.HasUnappliedChanges);
+            Assert.Null(st3AfterApply.ConfigApplyMessage);
+            Assert.Equal("recovery-required", st3AfterApply.RecoveryState);
+            Assert.Equal(1, st3AfterApply.PendingRecoveryCount);
+            Assert.Equal("UpdateGeoData", Assert.Single(st3AfterApply.PendingRecoveryItems).OperationType);
+
+            // Non-retryable pending item surfaces CanRetry=false cleanly (for Details-only UI action mode)
+            var unknownOpTx = ctrl.Transactions.Begin(
+                "FutureOperation", resourceId: "custom-res", targetValue: "v2", phase: "RecoveryRequired",
+                failureReason: "Unsupported operation");
+            ctrl.Transactions.Complete(geoTx.TransactionId);
+            await ctrl.ReconcilePendingRecoveryAsync(serverCts.Token);
+            var stNonRetry = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("recovery-required", stNonRetry.RecoveryState);
+            var nonRetryItem = Assert.Single(stNonRetry.PendingRecoveryItems);
+            Assert.Equal("FutureOperation", nonRetryItem.OperationType);
+            Assert.False(nonRetryItem.CanRetry);
+            ctrl.Transactions.Complete(unknownOpTx.TransactionId);
+
+            // Row 4: JournalReadError via SimulatedReadFaultForTest -> RecoveryState="unknown", recovers to "healthy" once cleared
+            ctrl.Transactions.SimulatedReadFaultForTest = () => new IOException("simulated journal read lock");
+            var unknownSnap = await ctrl.ReconcilePendingRecoveryAsync(serverCts.Token);
+            Assert.Equal(RecoveryHealthState.Unknown, unknownSnap.State);
+            Assert.False(string.IsNullOrWhiteSpace(unknownSnap.JournalError));
+
+            var st4 = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("synced", st4.ConfigApplyState);
+            Assert.Equal("unknown", st4.RecoveryState);
+            Assert.Equal(0, st4.PendingRecoveryCount);
+            Assert.Empty(st4.PendingRecoveryItems);
+            Assert.False(string.IsNullOrWhiteSpace(st4.RecoveryMessage));
+            Assert.Contains("simulated journal read lock", st4.RecoveryMessage!, StringComparison.OrdinalIgnoreCase);
+
+            ctrl.Transactions.SimulatedReadFaultForTest = null;
+            var healedSnap = await ctrl.ReconcilePendingRecoveryAsync(serverCts.Token);
+            Assert.Equal(RecoveryHealthState.Healthy, healedSnap.State);
+            Assert.Null(healedSnap.JournalError);
+
+            var stHealed = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("synced", stHealed.ConfigApplyState);
+            Assert.Equal("healthy", stHealed.RecoveryState);
+            Assert.Equal(0, stHealed.PendingRecoveryCount);
+            Assert.Null(stHealed.RecoveryMessage);
+            Assert.Empty(stHealed.PendingRecoveryItems);
         }
         finally
         {

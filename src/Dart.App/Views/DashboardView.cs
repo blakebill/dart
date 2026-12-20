@@ -24,6 +24,8 @@ namespace Dart.App.Views;
 
 [Bindable]
 public sealed partial class DashboardView : ShellPageBase {
+    private enum RecoveryActionKind { None, Recheck, RetryTx, RetryCore }
+
     private static readonly (string Key, string? Glyph)[] ModeSpecs =
         [("rule", "\uE8AB"), ("global", "\uE774"), ("direct", "\uE896"), ("block", "\uE733")];
 
@@ -37,8 +39,11 @@ public sealed partial class DashboardView : ShellPageBase {
     private readonly ProgressRing _heroPingRing = MakeProgressRing(12), _masterPowerRing = MakeProgressRing(14);
     private readonly FontIcon _masterPowerIcon = FluentIcon("\uE768", 12);
     private readonly InfoBar _missingCoreBar = MakeInfoBar(InfoBarSeverity.Warning),
+        _recoveryBar = MakeInfoBar(InfoBarSeverity.Warning),
         _consistencyBar = MakeInfoBar(InfoBarSeverity.Warning);
     private readonly Button _missingCoreActionBtn = MakeBtn(fontSize: 12),
+        _recoveryDetailsBtn = Id(MakeBtn(fontSize: 12), "DashboardRecoveryDetailsButton"),
+        _recoveryActionBtn = Id(MakeBtn(fontSize: 12), "DashboardRetryRecoveryButton"),
         _consistencyRetryBtn = Id(MakeBtn(fontSize: 12), "DashboardRetryApplyButton");
     private readonly ToggleSwitch _sysProxySwitch = Id(new ToggleSwitch(), "DashboardSystemProxySwitch"),
         _tunSwitch = Id(new ToggleSwitch(), "DashboardTunSwitch");
@@ -55,7 +60,8 @@ public sealed partial class DashboardView : ShellPageBase {
     private bool _isCompactWidth, _suppressSwitchEvents, _hasInitialSyncRender;
     private int _maxEventRows = 4, _lastActiveSubHash, _lastEventsHash;
     private string _lastStaticStringsKey = "", _lastSessionKey = "", _lastCoreUpdateTip = "";
-    private string? _lastResolvedNode; private TrafficSample? _deferredTrafficSample;
+    private string? _lastResolvedNode, _recoveryRetryTxId; private TrafficSample? _deferredTrafficSample;
+    private RecoveryActionKind _recoveryActionKind;
     private DispatcherQueueTimer? _entranceTrafficFlushTimer;
 
     public override string TabKey => "dashboard";
@@ -98,6 +104,21 @@ public sealed partial class DashboardView : ShellPageBase {
             Background = TransparentBrush, VerticalAlignment = VAlign.Center, Visibility = Collapsed, Content = _coreUpdateBadge };
         _coreUpdateBtn.Click += (_, _) => _ = OpenCoreManageAsync();
         _missingCoreActionBtn.Click += (_, _) => _ = OpenCoreManageAsync(); _missingCoreBar.ActionButton = _missingCoreActionBtn;
+        _recoveryDetailsBtn.Click += (_, _) => _ = RunSafe(async () => {
+            try { await AD.ShowPendingRecoveryDialogAsync(XamlRoot, Ctrl); }
+            finally { if (IsPageActive) await RefreshAsync(forceImmediate: true); }
+        }, _recoveryDetailsBtn);
+        _recoveryActionBtn.Click += (_, _) => _ = RunSafe(async () => {
+            try {
+                switch (_recoveryActionKind) {
+                    case RecoveryActionKind.Recheck: await Ctrl.ReconcilePendingRecoveryAsync(); break;
+                    case RecoveryActionKind.RetryTx: await Ctrl.RetryPendingRecoveryTransactionAsync(_recoveryRetryTxId); break;
+                    case RecoveryActionKind.RetryCore: await Ctrl.RetryApplyPendingConfigAsync(); break;
+                }
+            } finally { if (IsPageActive) await RefreshAsync(forceImmediate: true); }
+        }, _recoveryActionBtn);
+        var recActions = HStack(6, _recoveryDetailsBtn, _recoveryActionBtn); recActions.Margin = new(0, 2, 0, 10);
+        _recoveryBar.Content = recActions;
         _consistencyRetryBtn.Click += (_, _) => _ = RunSafe(async () => {
             await Ctrl.RetryApplyPendingConfigAsync(); await RefreshAsync(forceImmediate: true);
         }, _consistencyRetryBtn);
@@ -127,7 +148,7 @@ public sealed partial class DashboardView : ShellPageBase {
         OnLoc((lang, _) => (sysTitle.Text, tunTitle.Text) = (I18n.T("dash.sysProxy", lang), "Dart TUN"));
         AddTo(_controlsRow, _modePanel, _sysProxyCard, _tunCard);
         _heroContainer = MakePanel(
-            VStack(10, heroBanner, _missingCoreBar, _consistencyBar, _controlsRow), new(14, 10, 14, 10), layer: true);
+            VStack(10, heroBanner, _missingCoreBar, _recoveryBar, _consistencyBar, _controlsRow), new(14, 10, 14, 10), layer: true);
 
         var downCard = BuildSeriesCard("\uE896", StatusGreen, _downSpeedVal, _downTotalText,
             v => { _chart.ShowDownload = v; _chart.Redraw(); }, "Show download throughput curve", "显示下载流量曲线");
@@ -275,36 +296,66 @@ public sealed partial class DashboardView : ShellPageBase {
         var summary = en ? $"Real-time throughput: download {downStr}, upload {upStr}" : $"实时吞吐图表：下载 {downStr}，上传 {upStr}";
         if (!Eq(AutomationProperties.GetName(_chart), summary)) _chart.UpdateAccessibleSummary(summary);
     }
+    private static string FormatConsistency(RuntimeConsistencyState st) => st switch {
+        RuntimeConsistencyState.RecoveryRequired => "recovery-required",
+        RuntimeConsistencyState.SavedPendingStart => "saved-pending-start",
+        RuntimeConsistencyState.SavedNotApplied => "saved-not-applied",
+        RuntimeConsistencyState.RolledBack => "rolled-back",
+        RuntimeConsistencyState.Applying => "applying",
+        RuntimeConsistencyState.Unknown => "unknown",
+        _ => "synced"
+    };
+    private static string FormatRecoveryHealth(RecoveryHealthState st) => st switch {
+        RecoveryHealthState.RecoveryRequired => "recovery-required",
+        RecoveryHealthState.Unknown => "unknown",
+        _ => "healthy"
+    };
+    private static string FormatRecoveryRetryLabel(string op, bool en) => (op ?? "").Trim() switch {
+        var s when EqI(s, "UpdateGeoData") => en ? "Retry GeoData" : "重试规则数据更新",
+        var s when EqI(s, "UpdateCoreBinary") => en ? "Retry Core Update" : "重试内核更新",
+        _ => en ? "Retry Recovery" : "重试恢复"
+    };
     private void RenderDashboardInitialSync() {
         try {
-            var s = Ctrl.Store.GetSettings(); ApplyStaticStrings(s); var cached = Ctrl.LastRuntimeStatus;
-            var consistencyState = Ctrl.ConsistencyState switch {
-                RuntimeConsistencyState.RecoveryRequired => "recovery-required",
-                RuntimeConsistencyState.SavedPendingStart => "saved-pending-start",
-                RuntimeConsistencyState.SavedNotApplied => "saved-not-applied",
-                RuntimeConsistencyState.RolledBack => "rolled-back",
-                RuntimeConsistencyState.Applying => "applying",
-                RuntimeConsistencyState.Unknown => "unknown",
-                _ => "synced"
+            var s = Ctrl.Store.GetSettings(); ApplyStaticStrings(s); var en = EqI(s.Language, "en");
+            var cached = Ctrl.LastRuntimeStatus;
+            var rec = Ctrl.RecoverySummary;
+            var cfgApplyState = FormatConsistency(Ctrl.ConfigApplyState);
+            var cfgApplyMsg = Ctrl.LastConfigApplyMessage;
+            var recState = FormatRecoveryHealth(rec.State);
+            var recMsg = rec.State == RecoveryHealthState.Healthy ? null : (en ? rec.MessageEn : rec.MessageZh);
+            var consistencyState = rec.State switch {
+                RecoveryHealthState.RecoveryRequired => "recovery-required",
+                RecoveryHealthState.Unknown => "unknown",
+                _ => cfgApplyState
             };
+            var consistencyMsg = rec.State != RecoveryHealthState.Healthy
+                ? (en ? (rec.MessageEn ?? rec.MessageZh ?? cfgApplyMsg) : (rec.MessageZh ?? rec.MessageEn ?? cfgApplyMsg))
+                : cfgApplyMsg;
             var desiredVer = Ctrl.DesiredConfigVersion; var appliedVer = Ctrl.AppliedConfigVersion;
-            var st = cached != null && cached.Running == Ctrl.Core.IsRunning && EqI(cached.ConsistencyState, consistencyState)
-                && Eq(cached.ConsistencyMessage, Ctrl.LastConsistencyMessage)
+            var running = Ctrl.Core.IsRunning;
+            var st = cached != null && cached.Running == running
+                && EqI(cached.ConfigApplyState, cfgApplyState) && Eq(cached.ConfigApplyMessage, cfgApplyMsg)
+                && EqI(cached.RecoveryState, recState) && cached.PendingRecoveryCount == rec.PendingCount
+                && Eq(cached.RecoveryMessage, recMsg) && cached.PendingRecoveryItems.Count == rec.Items.Count
                 && cached.DesiredConfigVersion == desiredVer && cached.AppliedConfigVersion == appliedVer
                 ? cached : new CoreRuntimeStatus {
-                    Running = Ctrl.Core.IsRunning, CoreInstalled = Ctrl.Core.ResolveBinaryPath() != null,
+                    Running = running, CoreInstalled = Ctrl.Core.ResolveBinaryPath() != null,
                     CoreVersion = cached?.CoreVersion, GeodataBackend = cached?.GeodataBackend,
-                    SystemProxyOn = cached is { Running: true } && Ctrl.Core.IsRunning && cached.SystemProxyOn,
-                    ResolvedNode = cached is { Running: true } && Ctrl.Core.IsRunning ? cached.ResolvedNode : null,
-                    ClashMode = s.ClashMode, TunOn = Ctrl.Core.IsRunning && s.EnableTun, Selected = Ctrl.Store.SelectedNode,
+                    SystemProxyOn = cached is { Running: true } && running && cached.SystemProxyOn,
+                    ResolvedNode = cached is { Running: true } && running ? cached.ResolvedNode : null,
+                    ClashMode = s.ClashMode, TunOn = running && s.EnableTun, Selected = Ctrl.Store.SelectedNode,
                     ActiveProfileId = Ctrl.GetEffectiveActiveProfileId(),
                     RuntimeState = Ctrl.RuntimeState switch {
                         CoreRuntimeState.Running => "running", CoreRuntimeState.Faulted => "faulted",
                         CoreRuntimeState.Starting => "starting", CoreRuntimeState.Stopping => "stopping",
                         CoreRuntimeState.Reloading => "reloading", CoreRuntimeState.Restarting => "restarting",
-                        CoreRuntimeState.Recovering => "recovering", _ => Ctrl.Core.IsRunning ? "running" : "stopped"
+                        CoreRuntimeState.Recovering => "recovering", _ => running ? "running" : "stopped"
                     },
-                    ConsistencyState = consistencyState, ConsistencyMessage = Ctrl.LastConsistencyMessage,
+                    ConsistencyState = consistencyState, ConsistencyMessage = consistencyMsg,
+                    ConfigApplyState = cfgApplyState, ConfigApplyMessage = cfgApplyMsg,
+                    RecoveryState = recState, PendingRecoveryCount = rec.PendingCount, RecoveryMessage = recMsg,
+                    PendingRecoveryItems = new List<PendingRecoveryItem>(rec.Items),
                     DesiredConfigVersion = desiredVer, AppliedConfigVersion = appliedVer, HasUnappliedChanges = Ctrl.HasUnappliedChanges
                 };
             RenderDashboardBody(st, st.Running ? (Ctrl.Connections.LastSnapshot?.TotalConnections ?? 0) : 0,
@@ -348,13 +399,20 @@ public sealed partial class DashboardView : ShellPageBase {
         var sessionKey = st.Running ? $"{Ctrl.Core.ProcessId}|{st.ActiveProfileId}" : "stopped";
         if (!Eq(sessionKey, _lastSessionKey)) { _lastSessionKey = sessionKey; _chart.Reset(); }
         _chart.Redraw();
-        var needsRecovery = EqI(st.ConsistencyState, "recovery-required") || EqI(st.RuntimeState, "faulted");
-        var isSavedNotApplied = !needsRecovery && EqI(st.ConsistencyState, "saved-not-applied");
-        var isStateUnknown = !needsRecovery && EqI(st.ConsistencyState, "unknown");
-        var isPendingStart = !needsRecovery && !st.Running && EqI(st.ConsistencyState, "saved-pending-start");
-        var showConsistencyBar = st.CoreInstalled && (isSavedNotApplied || isStateUnknown || needsRecovery);
-        UpdateIconChip(_statusIconBox, needsRecovery ? "\uE7BA" : st.Running ? (st.TunOn ? "\uEA18" : "\uE73E") : "\uE950",
-            needsRecovery ? StatusYellow : !st.Running ? AccentBlue : st.TunOn ? AccentTeal : StatusGreen);
+        var isRecoveryUnknown = EqI(st.RecoveryState, "unknown");
+        var isRecoveryRequired = EqI(st.RecoveryState, "recovery-required");
+        var isFaulted = EqI(st.RuntimeState, "faulted");
+        var isConfigSavedNotApplied = EqI(st.ConfigApplyState, "saved-not-applied");
+        var isConfigUnknown = EqI(st.ConfigApplyState, "unknown");
+        var isConfigRecovery = EqI(st.ConfigApplyState, "recovery-required");
+        var isConfigSynced = EqI(st.ConfigApplyState, "synced");
+        var isPendingStart = !isFaulted && !st.Running && EqI(st.ConfigApplyState, "saved-pending-start");
+        var isFaultedOnly = isFaulted && !isRecoveryRequired && !isRecoveryUnknown;
+        var showRecoveryBar = isRecoveryUnknown || isRecoveryRequired || (isFaultedOnly && st.PendingRecoveryCount == 0);
+        var showConsistencyBar = st.CoreInstalled && (isConfigSavedNotApplied || isConfigUnknown || (isConfigRecovery && !isFaultedOnly));
+        var showWarnChip = isFaulted || (!st.Running && (isRecoveryRequired || isRecoveryUnknown));
+        UpdateIconChip(_statusIconBox, showWarnChip ? "\uE7BA" : st.Running ? (st.TunOn ? "\uEA18" : "\uE73E") : "\uE950",
+            showWarnChip ? StatusYellow : !st.Running ? AccentBlue : st.TunOn ? AccentTeal : StatusGreen);
 
         var pGlyph = st.Running ? "\uE71A" : "\uE768"; if (!Eq(_masterPowerIcon.Glyph, pGlyph)) _masterPowerIcon.Glyph = pGlyph;
         var pLbl = st.Running ? (en ? "Stop Core" : "停止内核") : (en ? "Start Core" : "启动内核");
@@ -363,21 +421,26 @@ public sealed partial class DashboardView : ShellPageBase {
 
         var coreLbl = string.IsNullOrEmpty(st.CoreVersion) ? "Fletch" : $"Fletch v{st.CoreVersion}";
         var fgdTag = EqI(st.GeodataBackend, "fgd-mmap") ? (en ? " · Fast Rules" : " · 规则加速") : "";
-        SetText(_heroHeadline, needsRecovery
+        SetText(_heroHeadline, isFaulted
             ? (en ? "Fletch Core Recovery Needed" : "Fletch 内核需要恢复")
             : st.Running ? (en ? "Fletch Core Running" : "Fletch 内核运行中") : (en ? "Fletch Core Stopped" : "Fletch 内核已停止"));
-        var (badgeText, badgeTone) = needsRecovery ? (en ? "Recovery Needed" : "需要恢复", "warn")
-            : isSavedNotApplied ? (en ? "Saved, Not Applied" : "已保存，未生效", "warn")
-            : isStateUnknown ? (en ? "State Unknown" : "状态未知", "warn")
+        var (badgeText, badgeTone) = isFaulted ? (en ? "Recovery Needed" : "需要恢复", "warn")
+            : isConfigSavedNotApplied ? (en ? "Saved, Not Applied" : "已保存，未生效", "warn")
+            : isConfigUnknown ? (en ? "State Unknown" : "状态未知", "warn")
+            : isConfigRecovery ? (en ? "Recovery Needed" : "需要恢复", "warn")
+            : !st.Running && isRecoveryRequired ? (en ? "Recovery Pending" : "待恢复", "warn")
+            : !st.Running && isRecoveryUnknown ? (en ? "Recovery Unknown" : "恢复状态未知", "warn")
             : isPendingStart ? (en ? "Pending Apply" : "待应用", "accent")
             : !st.Running ? (I18n.T("status.stopped", lang), "neutral")
             : st.TunOn ? ("Dart TUN", "teal")
             : st.SystemProxyOn ? (en ? "System Proxy" : "系统代理", "pass") : (en ? "Listening" : "本地监听", "pass");
         _heroStateBadge.Set(badgeText, badgeTone);
-        var recoveryMsg = !string.IsNullOrWhiteSpace(st.ConsistencyMessage) ? st.ConsistencyMessage
+        var faultMsg = !string.IsNullOrWhiteSpace(st.RecoveryMessage) ? st.RecoveryMessage
+            : !string.IsNullOrWhiteSpace(st.ConfigApplyMessage) ? st.ConfigApplyMessage
+            : !string.IsNullOrWhiteSpace(st.ConsistencyMessage) ? st.ConsistencyMessage
             : en ? $"{coreLbl} · Core or configuration recovery needed; check logs and retry."
                  : $"{coreLbl} · 内核或配置需要恢复，请检查日志后重试。";
-        SetText(_heroSubtitle, needsRecovery ? recoveryMsg
+        SetText(_heroSubtitle, isFaulted ? faultMsg
             : isPendingStart
                 ? (en ? $"{coreLbl} · Saved changes pending apply on next start · Port {s.MixedPort}"
                       : $"{coreLbl} · 配置已保存（待应用），下次启动内核后生效 · 代理端口 {s.MixedPort}")
@@ -386,7 +449,7 @@ public sealed partial class DashboardView : ShellPageBase {
                       : $"{coreLbl}{fgdTag} · 代理端口 {s.MixedPort} · 控制端口 {s.ClashApiPort}")
                 : (en ? $"{coreLbl} · Proxy port {s.MixedPort} · Click Start Core to enable service"
                       : $"{coreLbl} · 代理端口 {s.MixedPort} · 点击「启动内核」以启用服务"));
-        SetToolTipIfChanged(_heroSubtitle, needsRecovery ? recoveryMsg : null);
+        SetToolTipIfChanged(_heroSubtitle, isFaulted ? faultMsg : null);
 
         var availVer = st.CoreInstalled ? Ctrl.GetAvailableCoreUpdateVersion(st.CoreVersion) : null;
         if (!string.IsNullOrEmpty(availVer)) {
@@ -420,21 +483,24 @@ public sealed partial class DashboardView : ShellPageBase {
         (_missingCoreBar.Message, _missingCoreActionBtn.Content, _missingCoreBar.IsOpen) =
             (I18n.T("dash.missingFletch", lang), en ? "Manage Core" : "管理内核", !st.CoreInstalled);
         SetVis(_missingCoreBar, !st.CoreInstalled);
+        RenderRecoveryBar(st, en, isRecoveryUnknown, isRecoveryRequired, isFaulted, isConfigSynced, faultMsg, showRecoveryBar);
         if (showConsistencyBar) {
-            _consistencyBar.Severity = needsRecovery ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
-            _consistencyBar.Title = isSavedNotApplied ? (en ? "Saved, not yet applied" : "已保存，未生效")
-                : isStateUnknown ? (en ? "Runtime state unknown" : "运行状态未知") : (en ? "Recovery needed" : "需要恢复");
+            _consistencyBar.Severity = isConfigRecovery ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
+            _consistencyBar.Title = isConfigSavedNotApplied ? (en ? "Saved, not yet applied" : "已保存，未生效")
+                : isConfigUnknown ? (en ? "Runtime state unknown" : "运行状态未知")
+                : (en ? "Configuration recovery needed" : "配置需要恢复");
             var verNote = st.DesiredConfigVersion > st.AppliedConfigVersion && st.AppliedConfigVersion > 0
                 ? (en ? $" (Applied v{st.AppliedConfigVersion}, Saved v{st.DesiredConfigVersion})"
                       : $"（生效版本 v{st.AppliedConfigVersion}，已保存 v{st.DesiredConfigVersion}）") : "";
-            var fallbackMsg = isSavedNotApplied
+            var fallbackMsg = isConfigSavedNotApplied
                 ? (en ? "Changes were saved, but reloading the running configuration failed." : "配置已保存，但重新加载运行配置失败。")
-                : isStateUnknown
+                : isConfigUnknown
                     ? (en ? "Could not confirm whether the running core applied the latest configuration."
                           : "无法确认运行内核是否已应用最新配置，请重试同步。")
-                    : recoveryMsg;
-            _consistencyBar.Message = (!string.IsNullOrWhiteSpace(st.ConsistencyMessage) ? st.ConsistencyMessage : fallbackMsg) + verNote;
-            _consistencyRetryBtn.Content = isStateUnknown ? (en ? "Retry Sync" : "重试同步") : (en ? "Retry Apply" : "重试应用");
+                    : (en ? "Configuration apply failed and needs retry." : "配置应用失败，请重试应用。");
+            var cfgMsg = !string.IsNullOrWhiteSpace(st.ConfigApplyMessage) ? st.ConfigApplyMessage : fallbackMsg;
+            _consistencyBar.Message = cfgMsg + verNote;
+            _consistencyRetryBtn.Content = isConfigUnknown ? (en ? "Retry Sync" : "重试同步") : (en ? "Retry Apply" : "重试应用");
         }
         _consistencyBar.IsOpen = showConsistencyBar; SetVis(_consistencyBar, showConsistencyBar);
         if (!st.Running) ResetThroughputReadouts(lang, resetChart: true); else UpdatePeakBadge(en);
@@ -443,11 +509,64 @@ public sealed partial class DashboardView : ShellPageBase {
         _kpiConnsLink.Content = st.Running ? totalConns.ToString() : "0";
         var (reachable, total, ready) = Ctrl.GetAvailableNodesSummary(allNodes, st.Running);
         _kpiNodesLink.Content = ready ? $"{reachable} / {total}" : total.ToString();
-        _kpiQualityBadge.Set(needsRecovery ? (en ? "Recovery Needed" : "需要恢复")
+        _kpiQualityBadge.Set(isFaulted ? (en ? "Recovery Needed" : "需要恢复")
             : !st.Running ? I18n.T("status.stopped", lang)
             : cachedDelay is < 200 ? (en ? "Good" : "良好") : cachedDelay is < 500 ? (en ? "Fair" : "一般") : (en ? "Online" : "在线"),
-            needsRecovery ? "warn" : !st.Running ? "neutral" : cachedDelay is < 200 ? "pass" : cachedDelay is < 500 ? "warn" : "accent");
+            isFaulted ? "warn" : !st.Running ? "neutral" : cachedDelay is < 200 ? "pass" : cachedDelay is < 500 ? "warn" : "accent");
         RenderEventsList(lang);
+    }
+
+    private void RenderRecoveryBar(CoreRuntimeStatus st, bool en, bool isUnknown, bool isRequired,
+        bool isFaulted, bool isConfigSynced, string faultMsg, bool show) {
+        _recoveryActionKind = RecoveryActionKind.None; _recoveryRetryTxId = null;
+        if (show) {
+            var items = st.PendingRecoveryItems ?? [];
+            _recoveryDetailsBtn.Content = en ? "Details" : "查看详情";
+            if (isUnknown) {
+                _recoveryBar.Severity = InfoBarSeverity.Warning;
+                _recoveryBar.Title = en ? "Recovery state could not be confirmed" : "恢复状态无法确认";
+                _recoveryBar.Message = !string.IsNullOrWhiteSpace(st.RecoveryMessage) ? st.RecoveryMessage
+                    : en ? "Unable to verify pending recovery transactions." : "无法读取或确认待恢复事务日志。";
+                SetVis(_recoveryDetailsBtn, items.Count > 0);
+                _recoveryActionKind = RecoveryActionKind.Recheck;
+                _recoveryActionBtn.Content = en ? "Recheck" : "重新检查"; SetVis(_recoveryActionBtn, true);
+            } else if (isRequired) {
+                var n = st.PendingRecoveryCount > 0 ? st.PendingRecoveryCount : items.Count;
+                _recoveryBar.Severity = isFaulted ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
+                _recoveryBar.Title = n > 0
+                    ? (st.Running && isConfigSynced
+                        ? (en ? $"Current configuration applied · {n} recovery task(s) pending"
+                              : $"当前配置已生效，仍有 {n} 项恢复任务未完成")
+                        : (en ? $"{n} recovery task(s) pending" : $"仍有 {n} 项恢复任务未完成"))
+                    : (st.Running && isConfigSynced
+                        ? (en ? "Current configuration applied · Recovery required" : "当前配置已生效，仍有恢复项待处理")
+                        : (en ? "Recovery required" : "需要恢复处理"));
+                _recoveryBar.Message = !string.IsNullOrWhiteSpace(st.RecoveryMessage) ? st.RecoveryMessage
+                    : en ? "One or more previous operations did not complete cleanly. View details or retry."
+                         : "存在未完成的上次操作，请查看详情或重试恢复。";
+                SetVis(_recoveryDetailsBtn, true);
+                var firstRetryable = items.FirstOrDefault(static i => i.CanRetry);
+                if (firstRetryable != null) {
+                    _recoveryActionKind = RecoveryActionKind.RetryTx; _recoveryRetryTxId = firstRetryable.TransactionId;
+                    _recoveryActionBtn.Content = FormatRecoveryRetryLabel(firstRetryable.OperationType, en);
+                    SetVis(_recoveryActionBtn, true);
+                } else if (isFaulted && st.PendingRecoveryCount == 0) {
+                    _recoveryActionKind = RecoveryActionKind.RetryCore;
+                    _recoveryActionBtn.Content = en ? "Retry Apply" : "重试应用"; SetVis(_recoveryActionBtn, true);
+                } else if (n == 0) {
+                    _recoveryActionKind = RecoveryActionKind.Recheck;
+                    _recoveryActionBtn.Content = en ? "Recheck" : "重新检查"; SetVis(_recoveryActionBtn, true);
+                } else SetVis(_recoveryActionBtn, false);
+            } else {
+                _recoveryBar.Severity = InfoBarSeverity.Error;
+                _recoveryBar.Title = en ? "Fletch Core recovery needed" : "Fletch 内核需要恢复";
+                _recoveryBar.Message = faultMsg;
+                SetVis(_recoveryDetailsBtn, false);
+                _recoveryActionKind = RecoveryActionKind.RetryCore;
+                _recoveryActionBtn.Content = en ? "Retry Apply" : "重试应用"; SetVis(_recoveryActionBtn, true);
+            }
+        }
+        _recoveryBar.IsOpen = show; SetVis(_recoveryBar, show);
     }
 
     private void RenderActiveSubSummary(CoreRuntimeStatus st, bool en) {

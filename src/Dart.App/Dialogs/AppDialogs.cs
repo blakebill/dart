@@ -54,7 +54,7 @@ public static partial class AppDialogs {
     private static T Top<T>(T el) where T : FrameworkElement { el.VerticalAlignment = VAlign.Top; return el; }
     private static void SetVisAll(params (UIElement El, bool Vis)[] items) { foreach (var (el, v) in items) SetVis(el, v); }
     private static bool IsApplyPending(DartController c) =>
-        c.ConsistencyState is RuntimeConsistencyState.SavedNotApplied or RuntimeConsistencyState.Unknown;
+        c.ConfigApplyState is RuntimeConsistencyState.SavedNotApplied or RuntimeConsistencyState.Unknown;
 
     public static bool IsDialogOpen => _dialogActive || _currentDialog != null || RawProfileEditorWindow.HasActiveWindow;
     public static void DismissActiveDialog() { if (_currentDialog is { } d) TryIgnore(d.Hide); RawProfileEditorWindow.DismissActive(); }
@@ -542,7 +542,7 @@ public static partial class AppDialogs {
                     return L(en, $"Validation failed (not saved): {ex.Message}",
                         $"配置校验失败（未保存）：{ex.Message}");
                 } catch (Exception ex) {
-                    if (willApplyLive && ctrl.ConsistencyState == RuntimeConsistencyState.RolledBack)
+                    if (willApplyLive && ctrl.ConfigApplyState == RuntimeConsistencyState.RolledBack)
                         return L(en, $"Apply failed and rolled back to previous configuration: {ex.Message}",
                             $"应用失败，已自动回滚至原配置：{ex.Message}");
                     return L(en, $"Save failed: {ex.Message}", $"保存失败：{ex.Message}");
@@ -1449,5 +1449,112 @@ public static partial class AppDialogs {
             })));
         };
         await ShowDialogSerializedAsync(dlg);
+    }
+
+    // ==================== PENDING RECOVERY DETAILS ====================
+    private static string FormatRecoveryOpLabel(string op, bool en) => (op ?? "").Trim() switch {
+        var s when EqI(s, "UpdateGeoData") => L(en, "GeoData Update", "规则数据更新"),
+        var s when EqI(s, "UpdateCoreBinary") => L(en, "Fletch Core Update", "Fletch 内核更新"),
+        var s when EqI(s, "RestoreBackup") => L(en, "Backup Restore", "备份恢复"),
+        var s when EqI(s, "ActivateProfile") => L(en, "Profile Switch", "配置切换"),
+        var s when EqI(s, "SaveRawSubscription") => L(en, "Profile Save", "配置保存"),
+        var s when EqI(s, "SwitchTunMode") => L(en, "TUN Switch", "TUN 切换"),
+        var s when s.Length > 0 => s, _ => L(en, "Unknown Operation", "未知操作")
+    };
+
+    private static (string Label, string Tone) FormatRecoveryPhase(string phase, bool en) => (phase ?? "").Trim() switch {
+        var s when EqI(s, "RecoveryRequired") => (L(en, "Recovery Required", "需恢复"), "fail"),
+        var s when EqI(s, "RollingBack") => (L(en, "Rolling Back", "回滚中"), "warn"),
+        var s when EqI(s, "ApplyingExternal") => (L(en, "Applying", "应用中"), "warn"),
+        var s when EqI(s, "CommittedIndex") => (L(en, "Committed", "已提交"), "accent"),
+        var s when EqI(s, "Preparing") || EqI(s, "Prepared") || EqI(s, "started") => (L(en, "Preparing", "准备中"), "neutral"),
+        var s when s.Length > 0 => (s, "neutral"), _ => ("-", "neutral")
+    };
+
+    public static async Task ShowPendingRecoveryDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
+        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return;
+        string T(string e, string z) => en ? e : z;
+        var summaryText = Txt(size: 12.5, subtle: true, wrap: true);
+        var stateBadge = new BadgeSlot();
+        var journalBar = MakeInfoBar(InfoBarSeverity.Error);
+        var journalRecheckBtn = UiKit.MakeBtn(T("Recheck", "重新检查"), fontSize: 12);
+        journalBar.ActionButton = journalRecheckBtn;
+        var errBar = MakeErrorBar();
+        var list = new StackPanel { Spacing = 8, Padding = new(0, 0, 12, 0) };
+        List<Button> retryButtons = [];
+        using var scope = new DialogAsyncScope();
+        var dlg = BuildDlg(root, T("Pending Recovery Tasks", "待恢复任务详情"),
+            VStack(10, Cols("1*,Auto", 8, summaryText, stateBadge), journalBar, MakeDialogScroll(list, maxH: 360), errBar),
+            pri: T("Recheck", "重新检查"), close: T("Close", "关闭"), w: DlgW(root, 440, 560), maxW: 640,
+            def: ContentDialogButton.Close);
+        void SetBusy(bool busy) {
+            dlg.IsPrimaryButtonEnabled = journalRecheckBtn.IsEnabled = !busy;
+            foreach (var b in retryButtons) b.IsEnabled = !busy;
+        }
+        Action<RecoveryStateSnapshot> render = null!;
+        Task RunActionAsync(Func<CancellationToken, Task<RecoveryStateSnapshot>> work) => scope.RunExclusiveAsync(async ct => {
+            SetErrorBar(errBar, null);
+            var next = await work(ct);
+            if (!scope.Closed) render(next);
+        }, SetBusy, ex => { SetErrorBar(errBar, ex.Message); render(ctrl.RecoverySummary); });
+        render = snap => {
+            var hasJournalErr = !string.IsNullOrWhiteSpace(snap.JournalError);
+            if (snap.State == RecoveryHealthState.Healthy) {
+                stateBadge.Set(T("Healthy", "正常"), "pass");
+                summaryText.Text = T("All recovery tasks have been resolved.", "所有待恢复任务已处理完成。");
+            } else if (snap.State == RecoveryHealthState.Unknown) {
+                stateBadge.Set(T("Unconfirmed", "状态未知"), "warn");
+                summaryText.Text = T("Recovery state could not be confirmed. Review the journal error below and recheck.",
+                    "恢复状态无法确认，请查看下方事务日志错误并重新检查。");
+            } else {
+                stateBadge.Set(T("Recovery Pending", "待恢复"), "warn");
+                summaryText.Text = snap.PendingCount > 0
+                    ? T($"{snap.PendingCount} recovery task(s) pending verification or retry.",
+                        $"仍有 {snap.PendingCount} 项恢复任务待验证或重试。")
+                    : T("System recovery issue requires attention.", "检测到需要处理的系统恢复项。");
+            }
+            if (hasJournalErr)
+                (journalBar.Title, journalBar.Message) = (T("Recovery journal error", "恢复日志读写失败"), snap.JournalError!);
+            journalBar.IsOpen = hasJournalErr; SetVis(journalBar, hasJournalErr);
+            list.Children.Clear(); retryButtons.Clear();
+            if (snap.Items.Count == 0) {
+                if (snap.State == RecoveryHealthState.Healthy)
+                    list.Children.Add(MakeSubPanel(Txt(T("No pending recovery tasks.", "当前没有待恢复任务。"),
+                        12.5, subtle: true, wrap: true), new(12, 10, 12, 10)));
+                else if (!hasJournalErr) {
+                    var extMsg = (en ? snap.MessageEn : snap.MessageZh)
+                        ?? T("Recovery issue detected. Click Recheck to re-verify.", "检测到未完成的恢复项，请点击「重新检查」重新验证。");
+                    list.Children.Add(MakeSubPanel(MakeSelTxt(extMsg, 12.5, subtle: false), new(12, 10, 12, 10)));
+                }
+                return;
+            }
+            foreach (var item in snap.Items) {
+                var (phLbl, phTone) = FormatRecoveryPhase(item.Phase, en);
+                Button? retryBtn = null;
+                if (item.CanRetry) {
+                    var txId = item.TransactionId;
+                    retryBtn = UiKit.MakeBtn(T("Retry", "重试"), fontSize: 12, accent: true, minWidth: 68);
+                    retryBtn.IsEnabled = !scope.Busy;
+                    retryBtn.Click += async (_, _) => await RunActionAsync(ct => ctrl.RetryPendingRecoveryTransactionAsync(txId, ct));
+                    retryButtons.Add(retryBtn);
+                }
+                var card = VStack(6,
+                    Cols("1*,Auto", 8, HStack(8, Txt(FormatRecoveryOpLabel(item.OperationType, en), 13.5, semi: true),
+                        MakeBadge(phLbl, phTone)), retryBtn),
+                    !string.IsNullOrWhiteSpace(item.ResourceId)
+                        ? Txt(T($"Target: {item.ResourceId}", $"目标对象：{item.ResourceId}"), 11.5, subtle: true, mono: true, wrap: true)
+                        : null,
+                    !string.IsNullOrWhiteSpace(item.Reason) ? MakeSelTxt(item.Reason!, 12, subtle: true) : null,
+                    !item.CanRetry
+                        ? Txt(T("Not auto-retryable; inspect the cause and click Recheck.", "该项不支持自动重试，请排查原因后点击「重新检查」。"),
+                            11.5, subtle: true, wrap: true)
+                        : null);
+                list.Children.Add(MakePanel(card, new(12, 10, 12, 10), 8));
+            }
+        };
+        journalRecheckBtn.Click += async (_, _) => await RunActionAsync(ct => ctrl.ReconcilePendingRecoveryAsync(ct));
+        dlg.PrimaryButtonClick += async (_, e) => { e.Cancel = true; await RunActionAsync(ct => ctrl.ReconcilePendingRecoveryAsync(ct)); };
+        render(ctrl.RecoverySummary);
+        await scope.ShowAsync(dlg);
     }
 }

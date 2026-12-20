@@ -25,7 +25,8 @@ public static class ClashYamlParser {
     private const StringComparison Ord = StringComparison.Ordinal, Ci = StringComparison.OrdinalIgnoreCase;
     private static readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> AlwaysStringLookup = (
         "name server password uuid short-id public-key username auth auth-str obfs obfs-password sni servername " +
-        "cipher path host grpc-service-name flow network token private-key pre-shared-key fingerprint client-fingerprint")
+        "cipher path host grpc-service-name flow network udp-relay-mode udp_relay_mode token private-key pre-shared-key " +
+        "fingerprint client-fingerprint")
         .Split(' ').ToFrozenSet(SC.OrdinalIgnoreCase).GetAlternateLookup<ReadOnlySpan<char>>();
     private static readonly SearchValues<char> RuleSpecialChars = SearchValues.Create("\t:#"),
         FlowStopChars = SearchValues.Create(",}]"), BlockPlainBad = SearchValues.Create("\t&*!|>?%@`");
@@ -511,6 +512,7 @@ public static class ClashYamlParser {
                 n.Type = "halo"; n.Password = S("password");
                 n.Flow = NullIfEmpty(S("flow").Trim().ToLowerInvariant());
                 n.Network = NullIfEmpty(S("network").Trim().ToLowerInvariant());
+                n.UdpRelayMode = NullIfEmpty((N("udp-relay-mode") ?? S("udp_relay_mode")).Trim().ToLowerInvariant());
                 n.PortHopInterval = I("port-hop-interval") is >= 0 and var phi ? phi : null;
                 n.Obfs = N("obfs"); n.ObfsPassword = N("obfs-password");
                 Tls(true, false);

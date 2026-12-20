@@ -1720,9 +1720,9 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         var sub = new HydratedSubscription {
             Id = "halo-fletch-sub", Name = "HALO Fletch Check", Format = "custom",
             Nodes = [
-                new ProxyNode { Name = "HALO-Auto", Type = "halo", Server = "edge.example.com", Port = 443, Password = key, Network = "auto", Flow = "auto", Udp = true, PortHopInterval = 45 },
-                new ProxyNode { Name = "HALO-Splice-Obfs", Type = "halo", Server = "splice.example.com", Port = 443, Password = key, Network = "quic", Flow = "halo-splice", PortHopInterval = 0, Obfs = "salamander", ObfsPassword = "obfs-secret-password" },
-                new ProxyNode { Name = "HALO-CDN-Landing", Type = "halo", Server = "cdn.example.com", Port = 443, Password = key, Servername = "cdn.example.com", Network = "h2", Flow = "halo-cdn", H2Opts = new H2Options { Path = "/custom/halo", Host = ["cdn.example.com"] }, DialerProxy = "HALO-Auto" }
+                new ProxyNode { Name = "HALO-Auto", Type = "halo", Server = "edge.example.com", Port = 443, Password = key, Network = "auto", Flow = "auto", UdpRelayMode = "auto", Udp = true, PortHopInterval = 45 },
+                new ProxyNode { Name = "HALO-Splice-Obfs", Type = "halo", Server = "splice.example.com", Port = 443, Password = key, Network = "quic", Flow = "halo-splice", UdpRelayMode = "quic", PortHopInterval = 0, Obfs = "salamander", ObfsPassword = "obfs-secret-password" },
+                new ProxyNode { Name = "HALO-CDN-Landing", Type = "halo", Server = "cdn.example.com", Port = 443, Password = key, Servername = "cdn.example.com", Network = "h2", Flow = "halo-cdn", UdpRelayMode = "stream", H2Opts = new H2Options { Path = "/custom/halo", Host = ["cdn.example.com"] }, DialerProxy = "HALO-Auto" }
             ]
         };
         var built = CoreConfigBuilder.Build(sub, new CoreConfigBuildOptions {
@@ -1731,6 +1731,9 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         });
         Assert.Equal((3, 0), (built.GeneratedNodes, built.IncompatibleNodes));
         Assert.Contains($"password: \"{key}\"", built.Yaml);
+        Assert.Contains("udp-relay-mode: auto", built.Yaml);
+        Assert.Contains("udp-relay-mode: quic", built.Yaml);
+        Assert.Contains("udp-relay-mode: stream", built.Yaml);
         var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml, CancellationToken.None);
         Assert.True(ok, $"fletch.exe --check failed for HALO config:\n{output}");
     }

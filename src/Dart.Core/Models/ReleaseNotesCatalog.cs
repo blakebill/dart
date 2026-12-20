@@ -17,6 +17,18 @@ public static class ReleaseNotesCatalog {
         new(v, $"Dart Network Control v{v} 更新说明", $"What's New in Dart Network Control v{v}", subZh, subEn, sections);
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
+        Entry("3.1.1",
+            "新增原生 Windows ARM64 安装包与便携版支持，核心订阅解析、配置生成与路由诊断全面提速约 2.5 倍。",
+            "Adds native Windows ARM64 installers and portable builds with ~2.5x faster profile parsing and routing telemetry.",
+            Sec("\uE945", "原生 Windows ARM64 与核心性能提速", "Native Windows ARM64 & Core Speedup",
+                ("原生支持 Windows ARM64：同步提供 ARM64 与 x64 原生安装包及便携版，搭载原生 Fletch 专属内核，" +
+                 "骁龙 / Windows on ARM 设备无需转译全速运行。",
+                 "Native Windows ARM64 builds: ships native ARM64 and x64 installers and portable packages with " +
+                 "native Fletch Core — zero emulation overhead on Windows on ARM."),
+                ("大型订阅与实时面板更快：订阅解析最高提速 5 倍，配置生成、路由检查 CIDR 匹配、" +
+                 "日志脱敏与实时连接分析整体提速约 2.5 倍。",
+                 "Faster large profiles & live telemetry: up to 5x faster subscription parsing and ~2.5x faster " +
+                 "config generation, CIDR route checks, redaction, and live connection stats."))),
         Entry("3.1.0",
             "新增 Fletch 专属内核原生 HALO 协议全链路支持（双栈自适应传输、多态路径派生与一键生成密钥），并支持全协议节点分享链接一键导出。",
             "Adds full native HALO protocol support for Fletch Core (dual-stack transport, polymorphic paths, " +

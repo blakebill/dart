@@ -283,7 +283,10 @@ public sealed partial class NodesView : ShellPageBase {
     private void EnsurePrecomputedEntries(IReadOnlyList<ProxyNode> allNodes, SubscriptionMetadata? sub, AppSettings settings) {
         string first = allNodes.Count > 0 ? allNodes[0].Name : "", last = allNodes.Count > 0 ? allNodes[^1].Name : "";
         var dpHash = new HashCode();
-        foreach (var n in allNodes) if (n.DialerProxy != null) dpHash.Add(HashCode.Combine(n.Name, n.DialerProxy));
+        foreach (var n in allNodes) {
+            var hu = EqI(n.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(n) : null;
+            if (n.DialerProxy != null || hu is not (null or "auto")) dpHash.Add(HashCode.Combine(n.Name, n.DialerProxy, hu));
+        }
         var key = $"{sub?.Id}|{sub?.UpdatedAt}|{Ctrl.Store.CustomNodesVersion}|{settings.UseBuiltinRules}|"
             + $"{string.Join(',', settings.SmartRegions ?? [])}|{allNodes.Count}|{first}|{last}|{dpHash.ToHashCode()}";
         if (key == _cachedEntriesKey && _cachedNodeEntries.Count == allNodes.Count) return;
@@ -291,7 +294,7 @@ public sealed partial class NodesView : ShellPageBase {
         var invalidChained = CoreConfigBuilder.FindInvalidChainedNodeNames(allNodes,
             Ctrl.Store.GetSubscription(Ctrl.Store.ActiveSubId)?.PolicyGroups, (sub?.ProviderCount ?? 0) > 0,
             settings.SmartRegions, settings.UseBuiltinRules);
-        var entries = new List<PrecomputedNodeEntry>(allNodes.Count); var parts = new List<string>(5);
+        var entries = new List<PrecomputedNodeEntry>(allNodes.Count); var parts = new List<string>(6);
         foreach (var n in allNodes) {
             var supported = CoreConfigBuilder.IsNodeSupported(n, out var compatReason); parts.Clear();
             if (supported && invalidChained.Contains(n.Name)) (supported, compatReason) = (false, "dialer-proxy-invalid");
@@ -299,6 +302,8 @@ public sealed partial class NodesView : ShellPageBase {
             if (!string.IsNullOrEmpty(n.Network) && !(EqI(n.Type, "halo") && EqI(n.Network, "auto")))
                 parts.Add(n.Network.ToUpperInvariant());
             if (EqI(n.Type, "halo") && !string.IsNullOrEmpty(n.Flow) && !EqI(n.Flow, "auto")) parts.Add(n.Flow.ToLowerInvariant());
+            if (EqI(n.Type, "halo") && CoreConfigBuilder.ExtractHaloUdpRelayMode(n) is var hu && hu != "auto")
+                parts.Add($"UDP:{hu.ToUpperInvariant()}");
             if (n.Tls == true) parts.Add(n.Reality != null ? "Reality" : "TLS");
             if (!string.IsNullOrEmpty(n.CustomNodeId)) parts.Add($"{n.Server}:{n.Port}");
             else if (!string.IsNullOrEmpty(n.ProviderName)) parts.Add(n.ProviderName);

@@ -46,6 +46,7 @@ public static class CoreConfigBuilder {
         WordSet("direct reject reject-drop socks5 http ss trojan vless vmess anytls hysteria2 tuic halo", false);
     private static readonly FrozenSet<string> SupportedHaloNetworks = WordSet("auto quic h3 h2 tcp"),
         SupportedHaloFlows = WordSet("auto halo-splice splice halo-cdn cdn");
+    internal static readonly FrozenSet<string> SupportedHaloUdpRelayModes = WordSet("auto quic native stream h2 tcp");
     private static readonly FrozenSet<string> SupportedSsCiphers = WordSet(
         "aes-128-gcm aes-256-gcm chacha20-ietf-poly1305 chacha20-poly1305 " +
         "2022-blake3-aes-128-gcm 2022-blake3-aes-256-gcm 2022-blake3-chacha20-poly1305");
@@ -242,6 +243,10 @@ public static class CoreConfigBuilder {
     public static string NormalizeHaloNetwork(string? raw, string? flow = null) =>
         NormalizeHaloFlow(flow) == "halo-cdn" && (string.IsNullOrWhiteSpace(raw) || EqI(raw.Trim(), "auto")) ? "h2"
         : (raw ?? "").Trim().ToLowerInvariant() switch { "quic" or "h3" => "quic", "h2" => "h2", "tcp" => "tcp", _ => "auto" };
+    public static string NormalizeHaloUdpRelayMode(string? raw) => (raw ?? "").Trim().ToLowerInvariant() switch {
+        "quic" or "native" => "quic", "stream" or "h2" or "tcp" => "stream", _ => "auto" };
+    public static string ExtractHaloUdpRelayMode(ProxyNode n) =>
+        NormalizeHaloUdpRelayMode(ExtractNodeStr(n, "udp-relay-mode", n.UdpRelayMode));
     public static string GenerateHaloKey() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
 
     public static bool IsNodeSupported(ProxyNode node, out string? reason, bool supportsHalo = true) =>
@@ -258,6 +263,11 @@ public static class CoreConfigBuilder {
             var hn = ExtractNodeStr(n, "network", n.Network);
             if (!string.IsNullOrEmpty(hn) && !SupportedHaloNetworks.Contains(hn)) return $"halo-network:{hn.ToLowerInvariant()}";
             if (NormalizeHaloFlow(hf) == "halo-cdn" && !string.IsNullOrEmpty(hn) && !EqI(hn, "h2") && !EqI(hn, "auto"))
+                return "halo-cdn-transport";
+            var hu = ExtractNodeStr(n, "udp-relay-mode", n.UdpRelayMode);
+            if (!string.IsNullOrEmpty(hu) && !SupportedHaloUdpRelayModes.Contains(hu))
+                return $"halo-udp-relay-mode:{hu.ToLowerInvariant()}";
+            if (NormalizeHaloFlow(hf) == "halo-cdn" && !string.IsNullOrEmpty(hu) && NormalizeHaloUdpRelayMode(hu) == "quic")
                 return "halo-cdn-transport";
             var ho = ExtractNodeStr(n, "obfs", n.Obfs);
             if (!string.IsNullOrEmpty(ho) && (!EqI(ho, "salamander") ||
@@ -288,6 +298,7 @@ public static class CoreConfigBuilder {
         "dialer-proxy-invalid" => isEn ? "Transit proxy missing or cyclic" : "前置代理不存在或循环引用",
         _ when reason.StartsWith("halo-flow:", Ord) => $"HALO ({reason[10..]})",
         _ when reason.StartsWith("halo-network:", Ord) => $"HALO ({reason[13..]})",
+        _ when reason.StartsWith("halo-udp-relay-mode:", Ord) => $"HALO UDP ({reason[20..]})",
         _ when reason.StartsWith("vless-flow:", Ord) => $"VLESS {reason[11..]}",
         _ when reason.StartsWith("protocol:", Ord) => reason[9..].ToUpperInvariant(),
         _ when reason.StartsWith("ss-cipher:", Ord) => $"SS ({reason[10..]})", _ => reason };
@@ -596,7 +607,7 @@ public static class CoreConfigBuilder {
             var hasRel = t == "vless" && TryReadReality(n, out _, out _, out _);
             var forceTls = EqI(ExtractNodeStr(n, "type", n.Type), "https") || hasRel;
             p.Prop("type", t); p.Prop("server", n.Server); p.Prop("port", n.Port);
-            bool hasRelOpts = false, hasFp = false, hasIp = false;
+            bool hasRelOpts = false, hasFp = false, hasIp = false, hasHaloUdp = false;
             void EmitProp(YamlWriter pw, string k, JsonElement v) {
                 if (v.ValueKind is JK.Null or JK.Undefined || (v.ValueKind == JK.String && string.IsNullOrEmpty(v.GetString()))) return;
                 if (k.Length is 3 or 4 or 6 or 12 && (EqI(k, "name") || EqI(k, "type") || EqI(k, "server") || EqI(k, "port") ||
@@ -615,6 +626,9 @@ public static class CoreConfigBuilder {
                     if (EqI(k, "flow") && v.ValueKind == JK.String) { pw.Prop("flow", NormalizeHaloFlow(v.GetString())); return; }
                     if (EqI(k, "network") && v.ValueKind == JK.String) {
                         pw.Prop("network", NormalizeHaloNetwork(v.GetString(), ExtractNodeStr(n, "flow", n.Flow))); return; }
+                    if (EqI(k, "udp-relay-mode") && v.ValueKind == JK.String)
+                        { hasHaloUdp = true; pw.Prop("udp-relay-mode", NormalizeHaloUdpRelayMode(v.GetString())); return; }
+                    if (EqI(k, "udp_relay_mode")) return;
                     if (EqI(k, "h2-opts") && !(v.ValueKind == JK.Object && v.TryGetProperty("path", out var pe) &&
                         pe.ValueKind == JK.String && pe.GetString()?.Trim() is { Length: > 0 } rhp && rhp != "/")) return;
                 }
@@ -625,6 +639,8 @@ public static class CoreConfigBuilder {
             }
             if (!HasAnyUpperKey(n.RawProxy)) foreach (var (k, v) in n.RawProxy) EmitProp(p, k, v);
             else foreach (var (k, v) in DedupeJsonProps(n.RawProxy)) EmitProp(p, k, v);
+            if (t == "halo" && !hasHaloUdp && !string.IsNullOrWhiteSpace(n.UdpRelayMode))
+                p.Prop("udp-relay-mode", NormalizeHaloUdpRelayMode(n.UdpRelayMode));
             if (forceTls) p.Prop("tls", true); if (hasRelOpts && !hasFp) p.Prop("client-fingerprint", "chrome");
             if (!string.IsNullOrEmpty(outIpVer) && !hasIp) p.Prop("ip-version", outIpVer); return;
         }
@@ -651,6 +667,7 @@ public static class CoreConfigBuilder {
             case "halo":
                 var hf = NormalizeHaloFlow(n.Flow); p.OptQuoted("password", n.Password); p.Opt("sni", n.Servername);
                 p.Prop("network", NormalizeHaloNetwork(n.Network, hf)); p.Prop("flow", hf);
+                p.Prop("udp-relay-mode", NormalizeHaloUdpRelayMode(n.UdpRelayMode));
                 if (n.Alpn is { Count: > 0 }) p.Seq("alpn", n.Alpn);
                 p.Opt("udp", n.Udp); p.Opt("skip-cert-verify", n.SkipCertVerify);
                 if (n.PortHopInterval is >= 0 and var phi) p.Prop("port-hop-interval", phi);

@@ -229,7 +229,8 @@ public sealed partial class ProfilesView : ShellPageBase {
         var hc = new HashCode(); hc.Add(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, nodes.Count));
         foreach (var c in nodes)
             hc.Add(HashCode.Combine(c.Id, c.Enabled, c.UpdatedAt, c.Node.Name, c.Node.Type, c.Node.Server, c.Node.Port,
-                (c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow, c.Node.PortHopInterval)));
+                (c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow, c.Node.PortHopInterval,
+                    EqI(c.Node.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(c.Node) : c.Node.UdpRelayMode)));
         SyncStaticList(_localCardsStack, nodes, hc.ToHashCode(), ref _lastLocalHash,
             en ? "No local nodes yet. Click Add Node above to add manually or import links."
                : "暂无本地节点，点击右上角「添加节点」可手动填写或批量导入。", rec => BuildLocalNodeCard(rec, en));
@@ -237,10 +238,12 @@ public sealed partial class ProfilesView : ShellPageBase {
     private UIElement BuildLocalNodeCard(CustomNodeRecord rec, bool en) {
         var n = rec.Node; var chip = MakeIconChip("\uE774", rec.Enabled ? AccentIndigo : MutedGray, 32, 15, 6);
         var dp = CoreConfigBuilder.ExtractDialerProxy(n);
+        var haloUdp = EqI(n.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(n) : "auto";
         var titleRow = HStack(8, Txt(n.Name, 14, bold: true, ellipsis: true), MakeBadge(n.Type.ToUpperInvariant(), "indigo"),
             n.Tls == true ? MakeBadge(n.Reality != null ? "REALITY" : "TLS", "teal") : null,
             EqI(n.Type, "halo") && !string.IsNullOrWhiteSpace(n.Flow) && !EqI(n.Flow, "auto")
                 ? MakeBadge(n.Flow.ToUpperInvariant(), "teal") : null,
+            haloUdp != "auto" ? MakeBadge($"UDP {haloUdp.ToUpperInvariant()}", "teal") : null,
             dp != null ? MakeBadge(en ? $"Via {StripLeadingFlagRunes(dp)}" : $"前置: {StripLeadingFlagRunes(dp)}", "teal") : null,
             !rec.Enabled ? MakeBadge(en ? "Disabled" : "已停用") : null);
         var defNet = EqI(n.Type, "halo") ? "auto" : "tcp";

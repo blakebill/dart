@@ -1778,6 +1778,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             (minNode!.Type, minNode.Server, minNode.Port, minNode.Password, minNode.Network, minNode.Flow, minNode.Name));
         Assert.Null(minNode.H2Opts);
         Assert.Null(minNode.SkipCertVerify);
+        Assert.Null(minNode.UdpRelayMode);
         Assert.Equal("halo://k9_A-bc123@example.com:443#HALO%20Node", ShareLinkParser.BuildShareLink(minNode));
 
         // 3. Full query params, aliases (peer/net/insecure=yes), path+host, IPv6, port-hop-interval, dialer-proxy
@@ -1831,6 +1832,44 @@ public sealed class ParsersAndConverterTests : IDisposable
         var provStub = new ProxyNode { Name = "Provider-HALO", Type = "halo", Server = "prov", Port = 443, ProviderName = "prov" };
         Assert.True(CoreConfigBuilder.IsNodeSupported(provStub, out _));
         Assert.Null(ShareLinkParser.BuildShareLink(provStub));
+
+        // 6. udp-relay-mode share-link import/export, aliases, auto omission, and rejection
+        Assert.Equal(("auto", "quic", "quic", "stream", "stream", "stream", "auto"),
+            (CoreConfigBuilder.NormalizeHaloUdpRelayMode(null), CoreConfigBuilder.NormalizeHaloUdpRelayMode("quic"),
+             CoreConfigBuilder.NormalizeHaloUdpRelayMode("native"), CoreConfigBuilder.NormalizeHaloUdpRelayMode("stream"),
+             CoreConfigBuilder.NormalizeHaloUdpRelayMode("h2"), CoreConfigBuilder.NormalizeHaloUdpRelayMode("tcp"),
+             CoreConfigBuilder.NormalizeHaloUdpRelayMode("auto")));
+        var umStream = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=stream#UmStream");
+        Assert.Equal("stream", umStream!.UdpRelayMode);
+        var umStreamLink = ShareLinkParser.BuildShareLink(umStream);
+        Assert.Contains("udp-relay-mode=stream", umStreamLink!);
+        Assert.Equal("stream", ShareLinkParser.ParseSingleLink(umStreamLink!)!.UdpRelayMode);
+
+        var umQuic = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp_relay_mode=quic#UmQuic");
+        Assert.Equal("quic", umQuic!.UdpRelayMode);
+        var umQuicLink = ShareLinkParser.BuildShareLink(umQuic);
+        Assert.Contains("udp-relay-mode=quic", umQuicLink!);
+        Assert.Equal("quic", ShareLinkParser.ParseSingleLink(umQuicLink!)!.UdpRelayMode);
+
+        Assert.Equal("stream", ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=h2#UmH2")!.UdpRelayMode);
+        Assert.Equal("stream", ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp_relay_mode=tcp#UmTcp")!.UdpRelayMode);
+        Assert.Equal("quic", ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=native#UmNative")!.UdpRelayMode);
+
+        var umAuto = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=auto#UmAuto");
+        Assert.Equal("auto", umAuto!.UdpRelayMode);
+        Assert.DoesNotContain("udp-relay-mode", ShareLinkParser.BuildShareLink(umAuto)!);
+
+        var umBad = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=invalid-mode#UmBad");
+        Assert.Equal("invalid-mode", umBad!.UdpRelayMode);
+        Assert.False(CoreConfigBuilder.IsNodeSupported(umBad, out var umBadReason));
+        Assert.Equal("halo-udp-relay-mode:invalid-mode", umBadReason);
+        Assert.Equal("HALO UDP (invalid-mode)", CoreConfigBuilder.FormatCompatibilityReason(umBadReason, true));
+        Assert.Null(ShareLinkParser.BuildShareLink(umBad));
+
+        var umCdnQuic = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?flow=halo-cdn&udp-relay-mode=quic#UmCdnQuic");
+        Assert.False(CoreConfigBuilder.IsNodeSupported(umCdnQuic!, out var umCdnReason));
+        Assert.Equal("halo-cdn-transport", umCdnReason);
+        Assert.Null(ShareLinkParser.BuildShareLink(umCdnQuic));
     }
 
     [Fact]
@@ -1855,9 +1894,17 @@ public sealed class ParsersAndConverterTests : IDisposable
 
         var typedSplice = new ProxyNode {
             Name = "HALO-Typed-Splice", Type = "halo", Server = "splice.example.com", Port = 443,
-            Password = "plainKeyNoSpecials", Network = "auto", Flow = "halo-splice", Udp = true,
+            Password = "plainKeyNoSpecials", Network = "auto", Flow = "halo-splice", UdpRelayMode = "stream", Udp = true,
             PortHopInterval = 0, Obfs = "salamander", ObfsPassword = "obfsKeyValue"
         };
+        var badUdpMode = new ProxyNode { Name = "Bad-UdpMode", Type = "halo", Server = "a.com", Port = 443, Password = "p", UdpRelayMode = "invalid-mode" };
+        var badCdnUdp = new ProxyNode { Name = "Bad-CdnUdpQuic", Type = "halo", Server = "a.com", Port = 443, Password = "p", Flow = "halo-cdn", Network = "h2", UdpRelayMode = "quic" };
+        Assert.False(CoreConfigBuilder.IsNodeSupported(badUdpMode, out var badUdpReason));
+        Assert.Equal("halo-udp-relay-mode:invalid-mode", badUdpReason);
+        Assert.Equal("HALO UDP (invalid-mode)", CoreConfigBuilder.FormatCompatibilityReason(badUdpReason, false));
+        Assert.False(CoreConfigBuilder.IsNodeSupported(badCdnUdp, out var badCdnUdpReason));
+        Assert.Equal("halo-cdn-transport", badCdnUdpReason);
+
         var profile = new HydratedSubscription {
             Id = "halo-closed-loop", Name = "HALO Loop", Format = "clash",
             Nodes = [.. parsed.Nodes, typedSplice,
@@ -1866,14 +1913,15 @@ public sealed class ParsersAndConverterTests : IDisposable
                 new ProxyNode { Name = "Bad-Flow", Type = "halo", Server = "a.com", Port = 443, Password = "p", Flow = "unknown-flow" },
                 new ProxyNode { Name = "Bad-Net", Type = "halo", Server = "a.com", Port = 443, Password = "p", Network = "ws" },
                 new ProxyNode { Name = "Bad-CdnQuic", Type = "halo", Server = "a.com", Port = 443, Password = "p", Flow = "halo-cdn", Network = "quic" },
-                new ProxyNode { Name = "Bad-Obfs", Type = "halo", Server = "a.com", Port = 443, Password = "p", Obfs = "salamander" }],
+                new ProxyNode { Name = "Bad-Obfs", Type = "halo", Server = "a.com", Port = 443, Password = "p", Obfs = "salamander" },
+                badUdpMode, badCdnUdp],
             PolicyGroups = parsed.PolicyGroups, ClashRules = parsed.Rules
         };
         var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions { Settings = new AppSettings { BlockQuic = false }, HasGeoData = false });
-        Assert.Equal((5, 5), (built.GeneratedNodes, built.IncompatibleNodes));
-        foreach (var r in (string[])["halo-password-missing", "halo-flow:unknown-flow", "halo-network:ws", "halo-cdn-transport", "halo-obfs-invalid"])
+        Assert.Equal((5, 7), (built.GeneratedNodes, built.IncompatibleNodes));
+        foreach (var r in (string[])["halo-password-missing", "halo-flow:unknown-flow", "halo-network:ws", "halo-cdn-transport", "halo-udp-relay-mode:invalid-mode", "halo-obfs-invalid"])
             Assert.Contains(r, built.IncompatibleReasons);
-        foreach (var tok in (string[])["type: halo", "password: \"123456\"", "password: \"plainKeyNoSpecials\"", "obfs: salamander",
+        foreach (var tok in (string[])["type: halo", "password: \"123456\"", "password: \"plainKeyNoSpecials\"", "udp-relay-mode: stream", "obfs: salamander",
             "obfs-password: \"obfsKeyValue\"", "port-hop-interval: 0", "path: /custom/path",
             "name: HALO-Relay-Landing\n    type: relay", "name: Socks-Via-HALO\n    type: relay", "name: Explicit-HALO-Relay\n    type: relay"])
             Assert.Contains(tok, built.Yaml);
@@ -1903,8 +1951,10 @@ public sealed class ParsersAndConverterTests : IDisposable
         var store = new AppStore(storeDir);
         var saved = store.SaveCustomNode(new CustomNodeRecord { Node = typedSplice });
         var reloaded = new AppStore(storeDir).GetCustomNode(saved.Id);
-        Assert.Equal(("halo", "halo-splice", "auto", 0, "salamander", "obfsKeyValue"),
-            (reloaded!.Node.Type, reloaded.Node.Flow, reloaded.Node.Network, reloaded.Node.PortHopInterval, reloaded.Node.Obfs, reloaded.Node.ObfsPassword));
+        Assert.Equal(("halo", "halo-splice", "auto", "stream", 0, "salamander", "obfsKeyValue"),
+            (reloaded!.Node.Type, reloaded.Node.Flow, reloaded.Node.Network, reloaded.Node.UdpRelayMode, reloaded.Node.PortHopInterval, reloaded.Node.Obfs, reloaded.Node.ObfsPassword));
+        Assert.Throws<ArgumentException>(() => store.SaveCustomNode(new CustomNodeRecord { Node = badUdpMode }));
+        Assert.Throws<ArgumentException>(() => store.SaveCustomNode(new CustomNodeRecord { Node = badCdnUdp }));
         var bakPath = Path.Combine(_tempDir, "halo-bak.json");
         new BackupService(store, new ProfileHistoryStore(storeDir)).ExportBackup(bakPath);
         var restoreDir = Path.Combine(_tempDir, "halo-restore");
@@ -1912,7 +1962,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         var restoreSvc = new BackupService(restoreStore, new ProfileHistoryStore(restoreDir));
         restoreSvc.RestoreSelectedBackup(restoreSvc.SelectBackupFile(bakPath).Token);
         var restored = restoreStore.GetCustomNode(saved.Id);
-        Assert.Equal((0, "halo-splice"), (restored!.Node.PortHopInterval, restored.Node.Flow));
+        Assert.Equal((0, "halo-splice", "stream"), (restored!.Node.PortHopInterval, restored.Node.Flow, restored.Node.UdpRelayMode));
     }
 
     [Fact]
@@ -1983,6 +2033,79 @@ public sealed class ParsersAndConverterTests : IDisposable
         var mapNodes = ShareLinkParser.ParseCustomNodeBatchInput(bareMap);
         Assert.Single(mapNodes);
         Assert.Equal(("Bare-Map", "www.bing.com", "/api/v1"), (mapNodes[0].Name, mapNodes[0].Servername, mapNodes[0].H2Opts?.Path));
+
+        // 4. Clash YAML & bare YAML snippet udp-relay-mode import, alias normalization (h2/tcp -> stream, native -> quic), and YAML emission
+        const string umYaml = """
+            proxies:
+              - { name: UM-Stream, type: halo, server: u1.example.com, port: 443, password: "k1", udp-relay-mode: stream }
+              - { name: UM-H2, type: halo, server: u2.example.com, port: 443, password: "k2", udp-relay-mode: h2 }
+              - { name: UM-Native, type: halo, server: u3.example.com, port: 443, password: "k3", udp-relay-mode: native }
+              - { name: UM-Auto, type: halo, server: u4.example.com, port: 443, password: "k4", udp-relay-mode: auto }
+              - { name: UM-SnakeTcp, type: halo, server: u5.example.com, port: 443, password: "k5", udp_relay_mode: tcp }
+              - { name: UM-Bad, type: halo, server: u6.example.com, port: 443, password: "k6", udp-relay-mode: invalid-mode }
+              - { name: UM-CdnQuic, type: halo, server: u7.example.com, port: 443, password: "k7", flow: halo-cdn, udp-relay-mode: native }
+            """;
+        var umParsed = ClashYamlParser.Parse(umYaml);
+        Assert.Equal(7, umParsed.Nodes.Count);
+        Assert.Equal(new string?[] { "stream", "h2", "native", "auto", "tcp", "invalid-mode", "native" },
+            umParsed.Nodes.Select(n => n.UdpRelayMode).ToArray());
+        Assert.Equal(["stream", "stream", "quic", "auto", "stream"],
+            umParsed.Nodes.Take(5).Select(CoreConfigBuilder.ExtractHaloUdpRelayMode).ToList());
+        Assert.False(CoreConfigBuilder.IsNodeSupported(umParsed.Nodes[5], out var umInvalidR));
+        Assert.Equal("halo-udp-relay-mode:invalid-mode", umInvalidR);
+        Assert.False(CoreConfigBuilder.IsNodeSupported(umParsed.Nodes[6], out var umCdnR));
+        Assert.Equal("halo-cdn-transport", umCdnR);
+
+        var umBuilt = CoreConfigBuilder.Build(new HydratedSubscription { Id = "um-alias", Name = "UM", Format = "clash", Nodes = umParsed.Nodes },
+            new CoreConfigBuildOptions { Settings = new AppSettings { BlockQuic = false }, HasGeoData = false });
+        Assert.Equal((5, 2), (umBuilt.GeneratedNodes, umBuilt.IncompatibleNodes));
+        Assert.Contains("halo-udp-relay-mode:invalid-mode", umBuilt.IncompatibleReasons);
+        Assert.Contains("halo-cdn-transport", umBuilt.IncompatibleReasons);
+
+        var ys = new YamlDotNet.RepresentationModel.YamlStream(); ys.Load(new StringReader(umBuilt.Yaml));
+        var root = (YamlDotNet.RepresentationModel.YamlMappingNode)ys.Documents[0].RootNode;
+        static string? Scalar(YamlDotNet.RepresentationModel.YamlMappingNode m, string k) =>
+            m.Children.TryGetValue(new YamlDotNet.RepresentationModel.YamlScalarNode(k), out var v) && v is YamlDotNet.RepresentationModel.YamlScalarNode s ? s.Value : null;
+        var umProxies = ((YamlDotNet.RepresentationModel.YamlSequenceNode)root.Children[new YamlDotNet.RepresentationModel.YamlScalarNode("proxies")])
+            .Children.OfType<YamlDotNet.RepresentationModel.YamlMappingNode>()
+            .ToDictionary(m => Scalar(m, "name")!, StringComparer.Ordinal);
+        Assert.Equal("stream", Scalar(umProxies["UM-Stream"], "udp-relay-mode"));
+        Assert.Equal("stream", Scalar(umProxies["UM-H2"], "udp-relay-mode"));
+        Assert.Equal("quic", Scalar(umProxies["UM-Native"], "udp-relay-mode"));
+        Assert.Equal("auto", Scalar(umProxies["UM-Auto"], "udp-relay-mode"));
+        Assert.Equal("stream", Scalar(umProxies["UM-SnakeTcp"], "udp-relay-mode"));
+        Assert.Null(Scalar(umProxies["UM-SnakeTcp"], "udp_relay_mode"));
+
+        const string bareUmSnippet = """
+              - name: Bare-Stream
+                type: halo
+                server: 35.213.25.240
+                port: 443
+                password: "secret"
+                udp-relay-mode: stream
+              - name: Bare-H2
+                type: halo
+                server: 35.213.25.241
+                port: 443
+                password: "secret"
+                udp-relay-mode: h2
+              - name: Bare-Native
+                type: halo
+                server: 35.213.25.242
+                port: 443
+                password: "secret"
+                udp_relay_mode: native
+              - name: Bare-Auto
+                type: halo
+                server: 35.213.25.243
+                port: 443
+                password: "secret"
+                udp-relay-mode: auto
+            """;
+        var bareUmNodes = ShareLinkParser.ParseCustomNodeBatchInput(bareUmSnippet);
+        Assert.Equal(4, bareUmNodes.Count);
+        Assert.Equal(["stream", "stream", "quic", "auto"],
+            bareUmNodes.Select(CoreConfigBuilder.ExtractHaloUdpRelayMode).ToList());
     }
 
     [Fact]

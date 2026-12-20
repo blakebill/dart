@@ -155,6 +155,9 @@ public static class ShareLinkParser {
                     "splice" => "halo-splice", "cdn" => "halo-cdn", var f => f } ?? "auto";
                 n.Network = NullIfEmpty(((Q("type") ?? Q("net")) ?? "").Trim().ToLowerInvariant()) switch {
                     "h3" => "quic", var nt => nt } ?? (string.Equals(n.Flow, "halo-cdn", Ci) ? "h2" : "auto");
+                var rawUm = (Q("udp-relay-mode") ?? Q("udp_relay_mode") ?? "").Trim().ToLowerInvariant();
+                n.UdpRelayMode = rawUm.Length == 0 ? null : CoreConfigBuilder.SupportedHaloUdpRelayModes.Contains(rawUm)
+                    ? CoreConfigBuilder.NormalizeHaloUdpRelayMode(rawUm) : rawUm;
                 ApplyQueryTls(n, q, includeFp: false, includePeer: true);
                 if ((Q("path") ?? "").Trim() is { Length: > 0 } hPath && hPath != "/")
                     n.H2Opts = new() { Path = hPath, Host = SplitCsv(Q("host")) is { Count: > 0 } hh ? hh : null };
@@ -392,7 +395,9 @@ public static class ShareLinkParser {
             case "halo":
                 if (string.IsNullOrEmpty(n.Password)) return false; ui = Esc(n.Password);
                 var hf = CoreConfigBuilder.NormalizeHaloFlow(n.Flow); var hn = CoreConfigBuilder.NormalizeHaloNetwork(n.Network, hf);
+                var hu = CoreConfigBuilder.ExtractHaloUdpRelayMode(n);
                 Tls(false, true); if (hn != "auto") q.Add(("type", hn)); if (hf != "auto") q.Add(("flow", hf));
+                if (hu != "auto") q.Add(("udp-relay-mode", hu));
                 if (n.H2Opts?.Path?.Trim() is { Length: > 0 } hp && hp != "/") { q.Add(("path", hp)); Add("host", Csv(n.H2Opts.Host)); }
                 if (!string.IsNullOrWhiteSpace(n.Obfs) && !string.IsNullOrEmpty(n.ObfsPassword))
                     { q.Add(("obfs", n.Obfs.Trim().ToLowerInvariant())); q.Add(("obfs-password", n.ObfsPassword)); }

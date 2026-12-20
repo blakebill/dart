@@ -13,15 +13,15 @@ This guide covers environment setup, building, debugging, testing, packaging, an
 | VS 2022/2026 C++ Build Tools | MSVC `link.exe` + Windows SDK | Required for default NativeAOT release publishing (`-p:EnableNativeAot=true`; optional when using `-CoreClr`) |
 
 Core NuGet dependencies (managed in project files and monitored by `.github/dependabot.yml`):
-- `Dart.Core`: `YamlDotNet` (`18.1.0`); exposes internal APIs to `Dart.Tests` via `<InternalsVisibleTo Include="Dart.Tests" />`
+- `Dart.Core`: `YamlDotNet` (`18.1.1`); exposes internal APIs to `Dart.Tests` via `<InternalsVisibleTo Include="Dart.Tests" />`
 - `Dart.App`: `Microsoft.WindowsAppSDK.WinUI` (`2.7.0`), `Microsoft.Windows.SDK.BuildTools` (`10.0.26100.9457`), `Velopack` (`1.2.161`)
-- `Dart.Tests`: `Microsoft.NET.Test.Sdk` (`18.12.0`), `xunit.v3` (`4.0.3`), `xunit.runner.visualstudio` (`4.0.2`)
+- `Dart.Tests`: `Microsoft.NET.Test.Sdk` (`18.13.0`), `xunit.v3` (`4.0.4`), `xunit.runner.visualstudio` (`4.0.2`)
 
 ## 2. Solution Layout
 
 ```text
 Dart.sln
-├─ Directory.Build.props           Shared version (3.1.0), LangVersion=latest, Nullable, Deterministic
+├─ Directory.Build.props           Shared version (3.1.1), LangVersion=latest, Nullable, Deterministic
 ├─ global.json                     Pins .NET 11 SDK
 ├─ dotnet-tools.json               Pins local Velopack CLI (`vpk` 1.2.161)
 ├─ src/Dart.Core/                  AOT-compatible core library (zero UI dependencies)

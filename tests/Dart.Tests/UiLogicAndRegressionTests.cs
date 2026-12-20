@@ -525,15 +525,15 @@ public sealed class UiLogicAndRegressionTests
     [Fact]
     public void ReleaseNotesCatalog_BilingualWhatsNewAndFirstLaunchAfterUpdate()
     {
-        // 1. Current app version is 3.1.0; verify effective catalog resolution & bilingual zh/en content
+        // 1. Current app version is 3.1.1; verify effective catalog resolution & bilingual zh/en content
         var curVer = AppConstants.AppVersion;
-        Assert.Equal("3.1.0", curVer);
+        Assert.Equal("3.1.1", curVer);
         Assert.True(ReleaseNotesCatalog.TryGetForVersion(curVer, out var entry));
         Assert.NotNull(entry);
         Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion(curVer, out var effectiveEntry));
         Assert.Equal(curVer, effectiveEntry!.Version);
         Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion("3.1.9", out var minorPatchFallback));
-        Assert.Equal("3.1.0", minorPatchFallback!.Version);
+        Assert.Equal("3.1.1", minorPatchFallback!.Version);
         Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion("3.0.9", out var patchFallbackEntry));
         Assert.Equal("3.0.0", patchFallbackEntry!.Version);
         Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion("2.3.4", out var legacyPatchFallback));
@@ -552,9 +552,9 @@ public sealed class UiLogicAndRegressionTests
             Assert.Equal(sec.ItemsZh.Count, sec.ItemsEn.Count);
         }
 
-        // 1b. Recent releases list exposes prior 3.0.x & 2.3.x entries without legacy 1.x entries
+        // 1b. Recent releases list exposes prior 3.1.x, 3.0.x & 2.3.x entries without legacy 1.x entries
         var recent = ReleaseNotesCatalog.GetRecentEntries(curVer);
-        Assert.Equal(["3.0.0", "2.3.3", "2.3.2", "2.3.1", "2.3.0"], recent.Select(r => r.Version).ToList());
+        Assert.Equal(["3.1.0", "3.0.0", "2.3.3", "2.3.2", "2.3.1"], recent.Select(r => r.Version).ToList());
         foreach (var recentEntry in recent)
         {
             Assert.False(string.IsNullOrWhiteSpace(recentEntry.TitleZh));
@@ -572,17 +572,18 @@ public sealed class UiLogicAndRegressionTests
         }
         Assert.Empty(ReleaseNotesCatalog.GetRecentEntries("1.1.0"));
 
-        // 2. Pure decision matrix (including future patch fallback 3.1.9 -> 3.1.0 & 3.0.9 -> 3.0.0 vs cross-major 2.3.4 -> 3.0.9)
+        // 2. Pure decision matrix (including future patch fallback 3.1.9 -> 3.1.1 & 3.0.9 -> 3.0.0 vs cross-major 2.3.4 -> 3.0.9)
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "1.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.4", hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.0.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
+        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: false));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: true));
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("3.1.9", "3.1.0", hadExistingConfig: true, hasPendingUpdateMarker: true));
+        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("3.1.9", "3.1.1", hadExistingConfig: true, hasPendingUpdateMarker: true));
         Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("3.0.9", "3.0.0", hadExistingConfig: true, hasPendingUpdateMarker: true));
         Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew("3.0.9", "2.3.4", hadExistingConfig: true, hasPendingUpdateMarker: false));
 

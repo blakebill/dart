@@ -18,7 +18,7 @@
     <PropertyGroup>
       <_DartBuildInfoFile>$(IntermediateOutputPath)DartBuildInfo.g.cs</_DartBuildInfoFile>
       <_DartBuildVersion>$(Version)</_DartBuildVersion>
-      <_DartBuildVersion Condition="'$(_DartBuildVersion)' == ''">3.1.0</_DartBuildVersion>
+      <_DartBuildVersion Condition="'$(_DartBuildVersion)' == ''">3.1.1</_DartBuildVersion>
     </PropertyGroup>
     <ItemGroup>
       <_DartBuildInfoLines Include="// &lt;auto-generated /&gt;" />
@@ -36,7 +36,7 @@
   </Target>
 
   <ItemGroup>
-    <PackageReference Include="YamlDotNet" Version="18.1.0" />
+    <PackageReference Include="YamlDotNet" Version="18.1.1" />
     <InternalsVisibleTo Include="Dart.Tests" />
   </ItemGroup>
 </Project>

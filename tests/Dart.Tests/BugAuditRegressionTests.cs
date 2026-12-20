@@ -1,6 +1,9 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -11,6 +14,7 @@ using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Serialization;
 using Dart.Core.Storage;
+using Dart.Core.SystemIntegration;
 using Xunit;
 
 namespace Dart.Tests;
@@ -18,6 +22,7 @@ namespace Dart.Tests;
 public sealed class BugAuditRegressionTests : IDisposable
 {
     private readonly string _tempDir;
+    private readonly List<Process> _spawnedProcesses = [];
 
     public BugAuditRegressionTests()
     {
@@ -27,6 +32,16 @@ public sealed class BugAuditRegressionTests : IDisposable
 
     public void Dispose()
     {
+        foreach (var proc in _spawnedProcesses)
+        {
+            try
+            {
+                if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+            }
+            catch { }
+            try { proc.Dispose(); } catch { }
+        }
+        _spawnedProcesses.Clear();
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
 
@@ -1457,5 +1472,1176 @@ public sealed class BugAuditRegressionTests : IDisposable
         Assert.Equal("MATCH", resLocal80.MatchedType);
         Assert.Equal(AppConstants.ProxyGroup, resLocal80.FinalOutbound);
         Assert.Equal("exact", resLocal80.Confidence);
+    }
+
+    private sealed class FaultInjectableProxyBackend : ISystemProxyBackend
+    {
+        private ProxyRegistrySnapshot _state;
+        public bool FailApply { get; set; }
+        public bool FailRestore { get; set; }
+        public bool FailDisable { get; set; }
+        public int ApplyCount { get; private set; }
+        public int RestoreCount { get; private set; }
+        public int DisableCount { get; private set; }
+
+        public FaultInjectableProxyBackend(ProxyRegistrySnapshot? initial = null) =>
+            _state = CloneSnapshot(initial ?? new());
+
+        public ProxyRegistrySnapshot Current => CloneSnapshot(_state);
+
+        public ProxyRegistrySnapshot ReadSnapshot() => CloneSnapshot(_state);
+
+        public void ApplyProxy(string server, string bypass)
+        {
+            ApplyCount++;
+            if (FailApply) throw new UnauthorizedAccessException("Injected ApplyProxy registry failure.");
+            _state = new()
+            {
+                Enable = new() { Exists = true, Value = "1" },
+                Server = new() { Exists = true, Value = server },
+                Override = new() { Exists = true, Value = bypass }
+            };
+        }
+
+        public void RestoreSnapshot(ProxyRegistrySnapshot snapshot)
+        {
+            RestoreCount++;
+            if (FailRestore) throw new UnauthorizedAccessException("Injected RestoreSnapshot registry failure.");
+            _state = CloneSnapshot(snapshot);
+        }
+
+        public void DisableIfServerMatches(string server)
+        {
+            DisableCount++;
+            if (FailDisable) throw new UnauthorizedAccessException("Injected DisableIfServerMatches registry failure.");
+            if (_state.Server.Exists && string.Equals(_state.Server.Value?.Trim(), server.Trim(), StringComparison.OrdinalIgnoreCase))
+                _state.Enable = new() { Exists = true, Value = "0" };
+        }
+
+        private static ProxyRegistrySnapshot CloneSnapshot(ProxyRegistrySnapshot s) => new()
+        {
+            OwnedServer = s.OwnedServer,
+            Enable = new() { Exists = s.Enable.Exists, Value = s.Enable.Value },
+            Server = new() { Exists = s.Server.Exists, Value = s.Server.Value },
+            Override = new() { Exists = s.Override.Exists, Value = s.Override.Value }
+        };
+    }
+
+    private sealed class CountingWriteStream : Stream
+    {
+        private long _count;
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _count;
+        public override long Position { get => _count; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => _count += count;
+        public override void Write(ReadOnlySpan<byte> buffer) => _count += buffer.Length;
+        public override void WriteByte(byte value) => _count++;
+    }
+
+    private static Dictionary<string, string> SnapshotDirDigests(string directory) =>
+        Directory.Exists(directory)
+            ? Directory.EnumerateFiles(directory)
+                .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(static p => Path.GetFileName(p), FileUtils.Sha256File, StringComparer.OrdinalIgnoreCase)
+            : new(StringComparer.OrdinalIgnoreCase);
+
+    private static void CopyDirectoryRecursive(string sourceDir, string targetDir)
+    {
+        Directory.CreateDirectory(targetDir);
+        foreach (var file in Directory.EnumerateFiles(sourceDir))
+            File.Copy(file, Path.Combine(targetDir, Path.GetFileName(file)), overwrite: true);
+        foreach (var subDir in Directory.EnumerateDirectories(sourceDir))
+            CopyDirectoryRecursive(subDir, Path.Combine(targetDir, Path.GetFileName(subDir)));
+    }
+
+    private static string? FindBundledFletchFile(string fileName)
+    {
+        for (var cur = new DirectoryInfo(AppContext.BaseDirectory); cur != null; cur = cur.Parent)
+        {
+            var candidate = Path.Combine(cur.FullName, "bin", "fletch", fileName);
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
+
+    private static byte[] BuildMinimalValidPeBytes(byte markerByte, int size = 512 * 1024 + 64)
+    {
+        var bytes = new byte[size];
+        bytes[0] = (byte)'M';
+        bytes[1] = (byte)'Z';
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(0x3C, 4), 0x80);
+        "PE\0\0"u8.CopyTo(bytes.AsSpan(0x80, 4));
+        bytes[0x120] = markerByte;
+        return bytes;
+    }
+
+    private static byte[] BuildMinimalValidFgdBytes(ulong buildUnixSec)
+    {
+        var bytes = new byte[64];
+        "FGD"u8.CopyTo(bytes.AsSpan(0, 3));
+        bytes[3] = 0x02;
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(16, 8), 64);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(24, 8), 64);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(32, 8), (ulong)bytes.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(40, 8), buildUnixSec);
+        return bytes;
+    }
+
+    private static void ForceExpireBackupSelection(BackupService backups)
+    {
+        var selField = typeof(BackupService).GetField("_selection", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(selField);
+        var current = selField!.GetValue(backups);
+        Assert.NotNull(current);
+        var selType = current!.GetType();
+        var token = (string)selType.GetProperty("Token")!.GetValue(current)!;
+        var filePath = (string)selType.GetProperty("FilePath")!.GetValue(current)!;
+        var digest = (string)selType.GetProperty("Digest")!.GetValue(current)!;
+        var expired = Activator.CreateInstance(selType, token, filePath, digest, DateTimeOffset.UtcNow.AddMinutes(-1));
+        Assert.NotNull(expired);
+        selField.SetValue(backups, expired);
+    }
+
+    [Fact]
+    public void D01_LockedConfigWriteFailures_PreserveStateAcrossImmediateUnrelatedSaveAndRestart()
+    {
+        var dir = Path.Combine(_tempDir, "d01-three-read-matrix");
+        Directory.CreateDirectory(dir);
+        var store = new AppStore(dir);
+
+        // Seed full store state: 2 subscriptions, custom rule-set, local rule, custom node, settings, active sub, selected node, and node override
+        var sub1 = store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-primary",
+            Name = "Primary Airport",
+            Url = "https://sub.example.invalid/primary",
+            Format = "clash",
+            AutoUpdateMinutes = 90,
+            UpdateViaProxy = true,
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "ss", Server = "hk1.example.invalid", Port = 8388, Cipher = "aes-256-gcm", Password = "pw1" }],
+            ClashRules = ["DOMAIN-SUFFIX,alpha.test,DIRECT", $"MATCH,{AppConstants.ProxyGroup}"],
+            ClashHosts = new Dictionary<string, List<string>>(StringComparer.Ordinal) { ["corp.internal"] = ["10.1.2.3"] },
+            ClashDns = new ProfileDnsConfig { Nameserver = ["https://1.1.1.1/dns-query"] },
+            Raw = "proxies:\n  - { name: HK-01, type: ss, server: hk1.example.invalid, port: 8388, cipher: aes-256-gcm, password: pw1 }\n"
+        }, makeActiveIfNone: true);
+
+        var sub2 = store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-secondary",
+            Name = "Secondary Airport",
+            Url = "https://sub.example.invalid/secondary",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "JP-01", Type = "trojan", Server = "jp1.example.invalid", Port = 443, Password = "pw2" }],
+            Raw = "trojan://pw2@jp1.example.invalid:443#JP-01"
+        }, makeActiveIfNone: false);
+
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-1",
+            Name = "Direct Domains",
+            Url = "https://rules.example.invalid/direct.txt",
+            Target = "direct",
+            Enabled = true,
+            AutoUpdateMinutes = 120,
+            Rules = ["DOMAIN-SUFFIX,cn.example.test,DIRECT"]
+        });
+
+        store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "lr-1",
+            Name = "Local Direct",
+            Mode = "structured",
+            MatchType = "domain_suffix",
+            Values = ["local.example.test"],
+            Target = "direct",
+            Enabled = true
+        });
+
+        store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "cn-1",
+            Enabled = true,
+            Node = new ProxyNode
+            {
+                Name = "Custom-SG",
+                Type = "ss",
+                Server = "sg.example.invalid",
+                Port = 8388,
+                Cipher = "aes-256-gcm",
+                Password = "pwc"
+            }
+        });
+
+        store.UpdateSettings(s =>
+        {
+            s.Language = "en";
+            s.Theme = "light";
+            s.MixedPort = 7895;
+            s.EnableTun = false;
+            s.ClashMode = "rule";
+            s.LogLevel = "info";
+        });
+
+        store.CommitProfileActivation("sub-primary", clearIncompatibleOverride: true);
+        store.CommitRoutingSelection(
+            "HK-01",
+            new ManagedNodeOverride { Name = "HK-01", ProfileId = "sub-primary", Group = AppConstants.SmartGroup },
+            updateOverride: true);
+
+        // Warm _cachedProfile on sub-primary before locking config.json
+        var warmed = store.GetSubscription("sub-primary", includeRaw: false);
+        Assert.NotNull(warmed);
+        Assert.True(store.HasCachedProfile);
+
+        var origMutVer = store.StoreMutationVersion;
+        var origCustomVer = store.CustomNodesVersion;
+        var origSettingsRev = store.SettingsRevision;
+        var origSelectionRev = store.SelectionRevision;
+        var origLocalRulesRev = store.LocalRulesRevision;
+        var origProfileDigests = SnapshotDirDigests(store.ProfilesDirectory);
+        var origRuleDigests = SnapshotDirDigests(store.RemoteRulesDirectory);
+        var expectedSub1Raw = sub1.Raw;
+        var expectedSub2Raw = sub2.Raw;
+
+        static void AssertLockedFailure(Action act)
+        {
+            var ex = Assert.ThrowsAny<Exception>(act);
+            Assert.True(ex is IOException or UnauthorizedAccessException,
+                $"Expected IOException or UnauthorizedAccessException, got {ex.GetType().Name}: {ex.Message}");
+        }
+
+        // Lock config.json exclusively and execute the complete mutation matrix
+        using (new FileStream(store.ConfigPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            AssertLockedFailure(() => store.RemoveSubscription("sub-primary"));
+            AssertLockedFailure(() => store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-primary",
+                Name = "Corrupted Update",
+                Url = "https://sub.example.invalid/mutated",
+                Format = "links",
+                Nodes = [new ProxyNode { Name = "MUT-99", Type = "ss", Server = "9.9.9.9", Port = 8388, Cipher = "aes-128-gcm", Password = "bad" }],
+                Raw = "ss://mutated-raw"
+            }));
+            AssertLockedFailure(() => store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-ghost",
+                Name = "Ghost Sub",
+                Format = "links",
+                Nodes = [new ProxyNode { Name = "GHOST-01", Type = "ss", Server = "8.8.8.8", Port = 8388, Cipher = "aes-128-gcm", Password = "g" }],
+                Raw = "ss://ghost-raw"
+            }));
+            AssertLockedFailure(() => store.TryUpdateSubscriptionMetadata("sub-primary", e =>
+            {
+                e.Name = "Renamed While Locked";
+                e.Url = "https://sub.example.invalid/changed-url";
+                e.AutoUpdateMinutes = 999;
+                e.UpdateViaProxy = false;
+            }));
+            AssertLockedFailure(() => store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "crs-1",
+                Name = "Mutated CRS",
+                Url = "https://rules.example.invalid/mutated.txt",
+                Target = "reject",
+                Rules = ["DOMAIN-SUFFIX,mutated.test,REJECT"]
+            }));
+            AssertLockedFailure(() => store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "crs-ghost",
+                Name = "Ghost CRS",
+                Target = "proxy",
+                Rules = ["DOMAIN-SUFFIX,ghost.test,PROXY"]
+            }));
+            AssertLockedFailure(() => store.RemoveCustomRuleSet("crs-1"));
+            AssertLockedFailure(() => store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "lr-1",
+                Name = "Mutated LR",
+                Mode = "structured",
+                MatchType = "domain_suffix",
+                Values = ["mutated-lr.test"],
+                Target = "reject",
+                Enabled = false
+            }));
+            AssertLockedFailure(() => store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "lr-ghost",
+                Name = "Ghost LR",
+                Mode = "structured",
+                MatchType = "domain_suffix",
+                Values = ["ghost-lr.test"],
+                Target = "reject",
+                Enabled = true
+            }));
+            AssertLockedFailure(() => store.RemoveLocalRule("lr-1"));
+            AssertLockedFailure(() => store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = "cn-1",
+                Enabled = false,
+                Node = new ProxyNode { Name = "Mutated-Custom", Type = "ss", Server = "7.7.7.7", Port = 8388, Cipher = "aes-128-gcm", Password = "bad" }
+            }));
+            AssertLockedFailure(() => store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = "cn-ghost",
+                Enabled = true,
+                Node = new ProxyNode { Name = "Ghost-Custom", Type = "ss", Server = "6.6.6.6", Port = 8388, Cipher = "aes-128-gcm", Password = "g" }
+            }));
+            AssertLockedFailure(() => store.RemoveCustomNode("cn-1"));
+            AssertLockedFailure(() => store.UpdateSettings(s =>
+            {
+                s.Language = "zh";
+                s.Theme = "dark";
+                s.MixedPort = 17895;
+                s.EnableTun = true;
+                s.ClashMode = "global";
+                s.LogLevel = "debug";
+            }));
+            AssertLockedFailure(() => store.CommitProfileActivation("sub-secondary", clearIncompatibleOverride: true));
+            AssertLockedFailure(() => store.CommitRoutingSelection(
+                "JP-01",
+                new ManagedNodeOverride { Name = "JP-01", ProfileId = "sub-secondary", Group = AppConstants.AutoGroup },
+                updateOverride: true));
+
+            // READ 1: Immediate in-memory state, scalar settings, cached profile, revisions, and payload files unchanged
+            Assert.Equal(origMutVer, store.StoreMutationVersion);
+            Assert.Equal(origCustomVer, store.CustomNodesVersion);
+            Assert.Equal(origSettingsRev, store.SettingsRevision);
+            Assert.Equal(origSelectionRev, store.SelectionRevision);
+            Assert.Equal(origLocalRulesRev, store.LocalRulesRevision);
+            Assert.True(store.HasCachedProfile);
+
+            Assert.Equal("en", store.CurrentLanguage);
+            Assert.Equal("light", store.CurrentTheme);
+            Assert.Equal(7895, store.CurrentMixedPort);
+            Assert.False(store.CurrentEnableTun);
+            Assert.Equal("rule", store.CurrentClashMode);
+            var read1Settings = store.GetSettings();
+            Assert.Equal("info", read1Settings.LogLevel);
+            Assert.Equal("light", read1Settings.Theme);
+            Assert.Equal(7895, read1Settings.MixedPort);
+
+            Assert.Equal("sub-primary", store.ActiveSubId);
+            Assert.Equal("HK-01", store.SelectedNode);
+            var read1Override = store.GetNodeOverride();
+            Assert.NotNull(read1Override);
+            Assert.Equal("HK-01", read1Override!.Name);
+            Assert.Equal("sub-primary", read1Override.ProfileId);
+            Assert.Equal(AppConstants.SmartGroup, read1Override.Group);
+
+            var read1Subs = store.ListSubscriptions();
+            Assert.Equal(2, read1Subs.Count);
+            Assert.Equal("Primary Airport", read1Subs.Single(s => s.Id == "sub-primary").Name);
+            Assert.Equal("https://sub.example.invalid/primary", read1Subs.Single(s => s.Id == "sub-primary").Url);
+            Assert.Equal(90, read1Subs.Single(s => s.Id == "sub-primary").AutoUpdateMinutes);
+            Assert.True(read1Subs.Single(s => s.Id == "sub-primary").UpdateViaProxy);
+            Assert.Equal("Secondary Airport", read1Subs.Single(s => s.Id == "sub-secondary").Name);
+
+            var read1Cached = store.GetSubscription("sub-primary", includeRaw: false);
+            Assert.NotNull(read1Cached);
+            Assert.Equal("HK-01", Assert.Single(read1Cached!.Nodes).Name);
+            var read1Raw = store.GetSubscription("sub-primary", includeRaw: true);
+            Assert.NotNull(read1Raw);
+            Assert.Equal(expectedSub1Raw, read1Raw!.Raw);
+            Assert.Equal(expectedSub2Raw, store.GetSubscription("sub-secondary", includeRaw: true)!.Raw);
+
+            var read1Crs = Assert.Single(store.ListCustomRuleSets());
+            Assert.Equal("crs-1", read1Crs.Id);
+            Assert.Equal("Direct Domains", read1Crs.Name);
+            Assert.Equal(["DOMAIN-SUFFIX,cn.example.test,DIRECT"], store.GetCustomRuleSet("crs-1")!.Rules);
+
+            var read1Lr = Assert.Single(store.ListLocalRules());
+            Assert.Equal("lr-1", read1Lr.Id);
+            Assert.Equal("Local Direct", read1Lr.Name);
+            Assert.Equal(["local.example.test"], read1Lr.Values);
+            Assert.True(read1Lr.Enabled);
+
+            var read1Cn = Assert.Single(store.ListCustomNodes());
+            Assert.Equal("cn-1", read1Cn.Id);
+            Assert.Equal("Custom-SG", read1Cn.Node.Name);
+            Assert.True(read1Cn.Enabled);
+
+            Assert.Equal(origProfileDigests, SnapshotDirDigests(store.ProfilesDirectory));
+            Assert.Equal(origRuleDigests, SnapshotDirDigests(store.RemoteRulesDirectory));
+        }
+
+        // Release lock and execute an unrelated save
+        var updatedSettings = store.UpdateSettings(s => s.LogLevel = "warn");
+        Assert.Equal("warn", updatedSettings.LogLevel);
+        Assert.Equal(origMutVer + 1, store.StoreMutationVersion);
+        Assert.Equal(origSettingsRev + 1, store.SettingsRevision);
+
+        // READ 2: In-memory after unrelated save retains all original entities intact plus updated LogLevel
+        Assert.Equal("warn", store.GetSettings().LogLevel);
+        Assert.Equal("en", store.CurrentLanguage);
+        Assert.Equal("light", store.CurrentTheme);
+        Assert.Equal(7895, store.CurrentMixedPort);
+        Assert.Equal("sub-primary", store.ActiveSubId);
+        Assert.Equal("HK-01", store.SelectedNode);
+        Assert.Equal("HK-01", store.GetNodeOverride()?.Name);
+        Assert.Equal(2, store.ListSubscriptions().Count);
+        Assert.Equal("Primary Airport", store.GetSubscription("sub-primary", includeRaw: true)!.Name);
+        Assert.Equal(expectedSub1Raw, store.GetSubscription("sub-primary", includeRaw: true)!.Raw);
+        Assert.Equal(expectedSub2Raw, store.GetSubscription("sub-secondary", includeRaw: true)!.Raw);
+        Assert.Equal(["DOMAIN-SUFFIX,cn.example.test,DIRECT"], store.GetCustomRuleSet("crs-1")!.Rules);
+        Assert.Equal("lr-1", Assert.Single(store.ListLocalRules()).Id);
+        Assert.Equal("Custom-SG", Assert.Single(store.ListCustomNodes()).Node.Name);
+
+        // READ 3: Brand-new AppStore reload from disk verifies complete persisted state + updated LogLevel
+        var reloaded = new AppStore(dir);
+        var reloadedSettings = reloaded.GetSettings();
+        Assert.Equal("warn", reloadedSettings.LogLevel);
+        Assert.Equal("en", reloadedSettings.Language);
+        Assert.Equal("light", reloadedSettings.Theme);
+        Assert.Equal(7895, reloadedSettings.MixedPort);
+        Assert.False(reloadedSettings.EnableTun);
+        Assert.Equal("rule", reloadedSettings.ClashMode);
+        Assert.Equal("sub-primary", reloaded.ActiveSubId);
+        Assert.Equal("HK-01", reloaded.SelectedNode);
+        var reloadedOv = reloaded.GetNodeOverride();
+        Assert.NotNull(reloadedOv);
+        Assert.Equal("HK-01", reloadedOv!.Name);
+        Assert.Equal("sub-primary", reloadedOv.ProfileId);
+        Assert.Equal(AppConstants.SmartGroup, reloadedOv.Group);
+
+        var reloadedSubs = reloaded.ListSubscriptions();
+        Assert.Equal(2, reloadedSubs.Count);
+        var reloadedSub1 = reloaded.GetSubscription("sub-primary", includeRaw: true);
+        Assert.NotNull(reloadedSub1);
+        Assert.Equal("Primary Airport", reloadedSub1!.Name);
+        Assert.Equal("https://sub.example.invalid/primary", reloadedSub1.Url);
+        Assert.Equal(90, reloadedSub1.AutoUpdateMinutes);
+        Assert.True(reloadedSub1.UpdateViaProxy);
+        Assert.Equal("HK-01", Assert.Single(reloadedSub1.Nodes).Name);
+        Assert.Equal(["DOMAIN-SUFFIX,alpha.test,DIRECT", $"MATCH,{AppConstants.ProxyGroup}"], reloadedSub1.ClashRules);
+        Assert.Equal(expectedSub1Raw, reloadedSub1.Raw);
+        Assert.Equal(["10.1.2.3"], reloadedSub1.ClashHosts["corp.internal"]);
+        Assert.Contains("https://1.1.1.1/dns-query", reloadedSub1.ClashDns!.Nameserver);
+
+        var reloadedSub2 = reloaded.GetSubscription("sub-secondary", includeRaw: true);
+        Assert.NotNull(reloadedSub2);
+        Assert.Equal("JP-01", Assert.Single(reloadedSub2!.Nodes).Name);
+        Assert.Equal(expectedSub2Raw, reloadedSub2.Raw);
+
+        var reloadedCrs = reloaded.GetCustomRuleSet("crs-1");
+        Assert.NotNull(reloadedCrs);
+        Assert.Equal("Direct Domains", reloadedCrs!.Name);
+        Assert.Equal(["DOMAIN-SUFFIX,cn.example.test,DIRECT"], reloadedCrs.Rules);
+
+        var reloadedLr = Assert.Single(reloaded.ListLocalRules());
+        Assert.Equal("lr-1", reloadedLr.Id);
+        Assert.Equal("Local Direct", reloadedLr.Name);
+        Assert.Equal(["local.example.test"], reloadedLr.Values);
+
+        var reloadedCn = Assert.Single(reloaded.ListCustomNodes());
+        Assert.Equal("cn-1", reloadedCn.Id);
+        Assert.Equal("Custom-SG", reloadedCn.Node.Name);
+        Assert.Empty(Directory.GetFiles(dir, "*.tmp-*"));
+    }
+
+    [Fact]
+    public void AppStore_BackupWriteFailureAndLockedOldPayload_PreservesRecoverabilityAndRetriesCleanup()
+    {
+        // Part 1: Lock config.json.bak while updating sub-a AND removing sub-b -> primary succeeds,
+        // IsBackupDegraded == true, old payloads referenced by .bak survive PruneOrphanPayloads,
+        // and corrupting config.json recovers full pre-degradation subscriptions + readable payloads/raw.
+        var degradedDir = Path.Combine(_tempDir, "bak-degraded-matrix");
+        Directory.CreateDirectory(degradedDir);
+        var store = new AppStore(degradedDir);
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-a",
+            Name = "Sub A V1",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "HK-A-V1", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "p1" }],
+            Raw = "ss://sub-a-v1-raw"
+        }, makeActiveIfNone: true);
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-b",
+            Name = "Sub B V1",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "SG-B-V1", Type = "trojan", Server = "2.2.2.2", Port = 443, Password = "p2" }],
+            Raw = "trojan://p2@2.2.2.2:443#SG-B-V1"
+        }, makeActiveIfNone: false);
+        Assert.False(store.IsBackupDegraded);
+
+        var preDegradationFiles = SnapshotDirDigests(store.ProfilesDirectory);
+        Assert.Equal(4, preDegradationFiles.Count);
+
+        using (new FileStream(store.ConfigBackupPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var mutBefore = store.StoreMutationVersion;
+            store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-a",
+                Name = "Sub A V2",
+                Format = "links",
+                Nodes = [new ProxyNode { Name = "JP-A-V2", Type = "ss", Server = "3.3.3.3", Port = 8388, Cipher = "aes-256-gcm", Password = "p3" }],
+                Raw = "ss://sub-a-v2-raw"
+            });
+            Assert.True(store.IsBackupDegraded);
+            Assert.Equal(mutBefore + 1, store.StoreMutationVersion);
+
+            Assert.True(store.RemoveSubscription("sub-b"));
+            Assert.True(store.IsBackupDegraded);
+            Assert.Equal(mutBefore + 2, store.StoreMutationVersion);
+
+            // Live primary store reflects V2 of sub-a and removal of sub-b
+            Assert.Single(store.ListSubscriptions());
+            var liveV2 = store.GetSubscription("sub-a", includeRaw: true);
+            Assert.NotNull(liveV2);
+            Assert.Equal("JP-A-V2", Assert.Single(liveV2!.Nodes).Name);
+            Assert.Equal("ss://sub-a-v2-raw", liveV2.Raw);
+            Assert.Null(store.GetSubscription("sub-b", includeRaw: true));
+
+            // Old payload files referenced by config.json.bak MUST survive PruneOrphanPayloads()
+            store.PruneOrphanPayloads();
+            foreach (var (fileName, digest) in preDegradationFiles)
+            {
+                var fullPath = Path.Combine(store.ProfilesDirectory, fileName);
+                Assert.True(File.Exists(fullPath), $"Backup-referenced payload '{fileName}' must not be pruned while .bak is degraded.");
+                Assert.Equal(digest, FileUtils.Sha256File(fullPath));
+            }
+        }
+
+        // Corrupt primary config.json in a snapshot copy and verify full pre-degradation recovery from config.json.bak
+        var corruptRecoveryDir = Path.Combine(_tempDir, "bak-degraded-corrupt-recovery");
+        CopyDirectoryRecursive(degradedDir, corruptRecoveryDir);
+        File.WriteAllText(Path.Combine(corruptRecoveryDir, "config.json"), "{corrupt-primary-index!!!");
+
+        var recoveredStore = new AppStore(corruptRecoveryDir);
+        var recoveredSubs = recoveredStore.ListSubscriptions();
+        Assert.Equal(2, recoveredSubs.Count);
+
+        var recA = recoveredStore.GetSubscription("sub-a", includeRaw: true);
+        Assert.NotNull(recA);
+        Assert.Equal("Sub A V1", recA!.Name);
+        Assert.Equal("HK-A-V1", Assert.Single(recA.Nodes).Name);
+        Assert.Equal("ss://sub-a-v1-raw", recA.Raw);
+
+        var recB = recoveredStore.GetSubscription("sub-b", includeRaw: true);
+        Assert.NotNull(recB);
+        Assert.Equal("Sub B V1", recB!.Name);
+        Assert.Equal("SG-B-V1", Assert.Single(recB.Nodes).Name);
+        Assert.Equal("trojan://p2@2.2.2.2:443#SG-B-V1", recB.Raw);
+
+        // Once config.json.bak is unlocked, a subsequent commit heals IsBackupDegraded and allows orphan pruning
+        store.UpdateSettings(s => s.LogLevel = "warn");
+        Assert.False(store.IsBackupDegraded);
+        store.PruneOrphanPayloads();
+        foreach (var fileName in preDegradationFiles.Keys)
+            Assert.False(File.Exists(Path.Combine(store.ProfilesDirectory, fileName)));
+        var healedLive = store.GetSubscription("sub-a", includeRaw: true);
+        Assert.NotNull(healedLive);
+        Assert.Equal("JP-A-V2", Assert.Single(healedLive!.Nodes).Name);
+        Assert.Equal("ss://sub-a-v2-raw", healedLive.Raw);
+
+        // Part 2: Locking old payload files during SaveSubscription (simulating in-flight reader / cleanup delete failure)
+        var lockedPayloadDir = Path.Combine(_tempDir, "locked-old-payload-cleanup");
+        Directory.CreateDirectory(lockedPayloadDir);
+        var lockStore = new AppStore(lockedPayloadDir);
+
+        lockStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-lock",
+            Name = "Lock Test V1",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "V1-Node", Type = "ss", Server = "10.0.0.1", Port = 8388, Cipher = "aes-256-gcm", Password = "p1" }],
+            Raw = "ss://lock-v1"
+        }, makeActiveIfNone: true);
+
+        var oldFiles = Directory.GetFiles(lockStore.ProfilesDirectory);
+        var oldDataPath = Assert.Single(oldFiles, static f => f.EndsWith(".json", StringComparison.OrdinalIgnoreCase));
+        var oldRawPath = Assert.Single(oldFiles, static f => f.EndsWith(".raw", StringComparison.OrdinalIgnoreCase));
+
+        // Hold FileShare.Read (blocks delete, allows read/copy) on old data JSON and FileShare.None on old raw payload
+        using (new FileStream(oldDataPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (new FileStream(oldRawPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var mutBeforeSave = lockStore.StoreMutationVersion;
+            var savedV2 = lockStore.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-lock",
+                Name = "Lock Test V2",
+                Format = "links",
+                Nodes = [new ProxyNode { Name = "V2-Node", Type = "ss", Server = "10.0.0.2", Port = 8388, Cipher = "aes-256-gcm", Password = "p2" }],
+                Raw = "ss://lock-v2"
+            });
+
+            // Primary commit succeeds cleanly without throwing; new content is readable
+            Assert.Equal(mutBeforeSave + 1, lockStore.StoreMutationVersion);
+            Assert.False(lockStore.IsBackupDegraded);
+            Assert.Equal("V2-Node", Assert.Single(savedV2.Nodes).Name);
+            Assert.Equal("ss://lock-v2", savedV2.Raw);
+
+            var readV2 = lockStore.GetSubscription("sub-lock", includeRaw: true);
+            Assert.NotNull(readV2);
+            Assert.Equal("V2-Node", Assert.Single(readV2!.Nodes).Name);
+            Assert.Equal("ss://lock-v2", readV2.Raw);
+
+            // Pruning while still locked must not throw, and locked old orphans remain until released
+            lockStore.PruneOrphanPayloads();
+            Assert.True(File.Exists(oldDataPath));
+            Assert.True(File.Exists(oldRawPath));
+        }
+
+        // After releasing locks, PruneOrphanPayloads() cleanly deletes both old orphan files while keeping V2 readable
+        lockStore.PruneOrphanPayloads();
+        Assert.False(File.Exists(oldDataPath));
+        Assert.False(File.Exists(oldRawPath));
+
+        var reopenedLockStore = new AppStore(lockedPayloadDir);
+        var persistedV2 = reopenedLockStore.GetSubscription("sub-lock", includeRaw: true);
+        Assert.NotNull(persistedV2);
+        Assert.Equal("V2-Node", Assert.Single(persistedV2!.Nodes).Name);
+        Assert.Equal("ss://lock-v2", persistedV2.Raw);
+    }
+
+    [Fact]
+    public void D04_BackupService_Exact64MiB_PlusOneByte_ObjectCaps_AndRepeatRestore()
+    {
+        // 1. Exact 64 MiB (BackupService.MaxBackupBytes) export, select, restore, byte-exact raw verification, and 64 MiB + 1 rejection
+        var exactDir = Path.Combine(_tempDir, "d04-exact-64mib");
+        Directory.CreateDirectory(exactDir);
+        var store = new AppStore(exactDir);
+        var history = new ProfileHistoryStore(exactDir);
+        var backups = new BackupService(store, history);
+        const long fixedUpdatedAt = 1_700_000_000_000L;
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-64m",
+            Name = "Exact 64MiB",
+            Format = "links",
+            UpdatedAt = fixedUpdatedAt,
+            Nodes = [new ProxyNode { Name = "HK-64M", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }],
+            Raw = ""
+        }, makeActiveIfNone: true);
+
+        var probePath = Path.Combine(exactDir, "probe-64m.json");
+        backups.ExportBackup(probePath);
+        var baseLen = new FileInfo(probePath).Length;
+        File.Delete(probePath);
+
+        var padLen = (int)(BackupService.MaxBackupBytes - baseLen);
+        Assert.True(padLen > 64);
+        const string prefix = "D04-EXACT-64MIB-PREFIX-";
+        const string suffix = "-D04-EXACT-64MIB-SUFFIX";
+        var exactRaw = prefix + new string('A', padLen - prefix.Length - suffix.Length) + suffix;
+        Assert.Equal(padLen, exactRaw.Length);
+        var expectedRawDigest = FileUtils.Sha256Hex(exactRaw);
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-64m",
+            Name = "Exact 64MiB",
+            Format = "links",
+            UpdatedAt = fixedUpdatedAt,
+            Nodes = [new ProxyNode { Name = "HK-64M", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }],
+            Raw = exactRaw
+        });
+
+        var exactBackupPath = Path.Combine(exactDir, "exact-64mib-backup.json");
+        backups.ExportBackup(exactBackupPath);
+        Assert.Equal(BackupService.MaxBackupBytes, new FileInfo(exactBackupPath).Length);
+        var exactBackupDigest = FileUtils.Sha256File(exactBackupPath);
+        Assert.Empty(Directory.GetFiles(exactDir, "*.tmp-*"));
+
+        // Wipe store, select & restore exact 64 MiB backup, and verify byte-exact raw content
+        Assert.True(store.RemoveSubscription("sub-64m"));
+        Assert.Empty(store.ListSubscriptions());
+        var exactSummary = backups.SelectBackupFile(exactBackupPath);
+        Assert.Equal(1, exactSummary.Configs);
+        Assert.Equal(1, exactSummary.Nodes);
+        backups.RestoreSelectedBackup(exactSummary.Token);
+
+        var restored64m = store.GetSubscription("sub-64m", includeRaw: true);
+        Assert.NotNull(restored64m);
+        Assert.Equal(exactRaw.Length, restored64m!.Raw!.Length);
+        Assert.StartsWith(prefix, restored64m.Raw, StringComparison.Ordinal);
+        Assert.EndsWith(suffix, restored64m.Raw, StringComparison.Ordinal);
+        Assert.Equal(expectedRawDigest, FileUtils.Sha256Hex(restored64m.Raw));
+
+        // Add 1 single byte (MaxBackupBytes + 1) -> ExportBackup throws InvalidDataException, leaves existing valid target untouched byte-for-byte, zero .tmp-*
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-64m",
+            Name = "Exact 64MiB",
+            Format = "links",
+            UpdatedAt = fixedUpdatedAt,
+            Nodes = [new ProxyNode { Name = "HK-64M", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }],
+            Raw = exactRaw + "Z"
+        });
+        using (var counter = new CountingWriteStream())
+        {
+            JsonSerializer.Serialize(counter, new BackupDocument
+            {
+                Kind = "dart-network-control-backup",
+                SchemaVersion = 1,
+                AppVersion = AppConstants.AppVersion,
+                CreatedAt = DateTimeOffset.UtcNow.ToString("O"),
+                Data = store.ExportSnapshot()
+            }, DartJsonContext.Default.BackupDocument);
+            Assert.Equal(BackupService.MaxBackupBytes + 1, counter.Length);
+        }
+        var exOverExport = Assert.Throws<InvalidDataException>(() => backups.ExportBackup(exactBackupPath));
+        Assert.Contains("64 MB", exOverExport.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(BackupService.MaxBackupBytes, new FileInfo(exactBackupPath).Length);
+        Assert.Equal(exactBackupDigest, FileUtils.Sha256File(exactBackupPath));
+        Assert.Empty(Directory.GetFiles(exactDir, "*.tmp-*"));
+
+        // Synthetic 64 MiB + 1 file rejected by both LoadAndValidateBackup and SelectBackupFile
+        var syntheticOverPath = Path.Combine(exactDir, "synthetic-64mib-plus-1.json");
+        File.Copy(exactBackupPath, syntheticOverPath, overwrite: true);
+        using (var fs = new FileStream(syntheticOverPath, FileMode.Append, FileAccess.Write, FileShare.None))
+            fs.WriteByte((byte)' ');
+        Assert.Equal(BackupService.MaxBackupBytes + 1, new FileInfo(syntheticOverPath).Length);
+        Assert.Throws<InvalidDataException>(() => BackupService.LoadAndValidateBackup(syntheticOverPath));
+        Assert.Throws<InvalidDataException>(() => backups.SelectBackupFile(syntheticOverPath));
+
+        // Delete large 64 MiB temp files immediately to keep temp footprint small
+        FileUtils.TryDelete(syntheticOverPath);
+        FileUtils.TryDelete(exactBackupPath);
+
+        // 2. < 64 MiB data exceeding collection count cap (501 tiny subscriptions) rejected symmetrically on ExportBackup and import
+        var capDir = Path.Combine(_tempDir, "d04-cap-501");
+        Directory.CreateDirectory(capDir);
+        var oversizedIndex = new AppStoreIndex
+        {
+            SchemaVersion = AppStore.CurrentSchemaVersion,
+            Subscriptions = [.. Enumerable.Range(0, AppStore.MaxSubscriptions + 1).Select(i => new SubscriptionIndexEntry
+            {
+                Id = $"tiny-sub-{i:D3}",
+                Name = $"Tiny {i:D3}",
+                Format = "links",
+                UpdatedAt = fixedUpdatedAt,
+                ObjectGeneration = i + 1
+            })],
+            NextObjectGeneration = AppStore.MaxSubscriptions + 2
+        };
+        File.WriteAllText(
+            Path.Combine(capDir, "config.json"),
+            JsonSerializer.Serialize(oversizedIndex, DartJsonContext.Default.AppStoreIndex));
+
+        var capStore = new AppStore(capDir);
+        Assert.Equal(AppStore.MaxSubscriptions + 1, capStore.ListSubscriptions().Count);
+        var capBackups = new BackupService(capStore, new ProfileHistoryStore(capDir));
+
+        var preservedTarget = Path.Combine(capDir, "existing-valid-backup.json");
+        var preservedContent = """{"kind":"dart-network-control-backup","schemaVersion":1,"appVersion":"3.1.1","createdAt":"2026-01-01T00:00:00.0000000+00:00","data":{"settings":{},"subscriptions":[],"customRuleSets":[],"localRules":[],"customNodes":[]}}""";
+        File.WriteAllText(preservedTarget, preservedContent);
+        var preservedDigest = FileUtils.Sha256File(preservedTarget);
+
+        var capExportEx = Assert.Throws<InvalidDataException>(() => capBackups.ExportBackup(preservedTarget));
+        Assert.Contains("500", capExportEx.Message, StringComparison.Ordinal);
+        Assert.Equal(preservedDigest, FileUtils.Sha256File(preservedTarget));
+        Assert.Empty(Directory.GetFiles(capDir, "*.tmp-*"));
+
+        var capImportFile = Path.Combine(capDir, "cap-501-import.json");
+        var capImportDoc = new BackupDocument
+        {
+            Kind = "dart-network-control-backup",
+            SchemaVersion = 1,
+            AppVersion = AppConstants.AppVersion,
+            CreatedAt = DateTimeOffset.UtcNow.ToString("O"),
+            Data = new BackupData
+            {
+                Subscriptions = [.. Enumerable.Range(0, AppStore.MaxSubscriptions + 1).Select(i => new HydratedSubscription
+                {
+                    Id = $"tiny-sub-{i:D3}",
+                    Name = $"Tiny {i:D3}",
+                    Format = "links",
+                    Nodes = []
+                })]
+            }
+        };
+        File.WriteAllText(capImportFile, JsonSerializer.Serialize(capImportDoc, DartJsonContext.Compact.BackupDocument));
+        Assert.True(new FileInfo(capImportFile).Length < BackupService.MaxBackupBytes);
+        Assert.Throws<InvalidDataException>(() => BackupService.LoadAndValidateBackup(capImportFile));
+        Assert.Throws<InvalidDataException>(() => capBackups.SelectBackupFile(capImportFile));
+
+        // 3. Expired selection token, modified-after-selection digest mismatch, corrupt JSON, and repeated restore of the same valid backup file
+        var roundTripDir = Path.Combine(_tempDir, "d04-tamper-repeat");
+        Directory.CreateDirectory(roundTripDir);
+        var rtStore = new AppStore(roundTripDir);
+        var rtHistory = new ProfileHistoryStore(roundTripDir);
+        var rtBackups = new BackupService(rtStore, rtHistory);
+
+        rtStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-rt",
+            Name = "RoundTrip Sub",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "RT-HK", Type = "ss", Server = "1.2.3.4", Port = 8388, Cipher = "aes-256-gcm", Password = "pw-rt" }],
+            Raw = "ss://rt-raw-v1"
+        }, makeActiveIfNone: true);
+        rtStore.UpdateSettings(s => s.Theme = "dark");
+
+        var validBackupPath = Path.Combine(roundTripDir, "valid-rt-backup.json");
+        rtBackups.ExportBackup(validBackupPath);
+        var validBackupText = File.ReadAllText(validBackupPath);
+
+        // 3a. Expired selection token rejected on PrepareRestore AND CommitPreparedRestore
+        var expSel1 = rtBackups.SelectBackupFile(validBackupPath);
+        ForceExpireBackupSelection(rtBackups);
+        var expEx1 = Assert.Throws<InvalidOperationException>(() => rtBackups.PrepareRestore(expSel1.Token));
+        Assert.Contains("expired", expEx1.Message, StringComparison.OrdinalIgnoreCase);
+
+        var expSel2 = rtBackups.SelectBackupFile(validBackupPath);
+        var preparedBeforeExpiry = rtBackups.PrepareRestore(expSel2.Token);
+        ForceExpireBackupSelection(rtBackups);
+        var expEx2 = Assert.Throws<InvalidOperationException>(() => rtBackups.CommitPreparedRestore(preparedBeforeExpiry));
+        Assert.Contains("expired", expEx2.Message, StringComparison.OrdinalIgnoreCase);
+
+        // 3b. Modified-after-selection digest mismatch rejected and invalidates token
+        var tamperSel = rtBackups.SelectBackupFile(validBackupPath);
+        File.WriteAllText(validBackupPath, validBackupText + " ");
+        var tamperEx = Assert.Throws<InvalidOperationException>(() => rtBackups.RestoreSelectedBackup(tamperSel.Token));
+        Assert.Contains("changed on disk", tamperEx.Message, StringComparison.OrdinalIgnoreCase);
+        File.WriteAllText(validBackupPath, validBackupText);
+        Assert.Throws<InvalidOperationException>(() => rtBackups.RestoreSelectedBackup(tamperSel.Token));
+
+        // 3c. Corrupt JSON and wrong kind/schemaVersion rejected cleanly
+        var corruptJsonPath = Path.Combine(roundTripDir, "corrupt.json");
+        File.WriteAllText(corruptJsonPath, "{ \"kind\": \"dart-network-control-backup\", \"data\": ");
+        Assert.ThrowsAny<JsonException>(() => rtBackups.SelectBackupFile(corruptJsonPath));
+
+        var wrongKindPath = Path.Combine(roundTripDir, "wrong-kind.json");
+        File.WriteAllText(wrongKindPath, """{"kind":"wrong-kind","schemaVersion":1,"data":{"subscriptions":[],"customRuleSets":[],"localRules":[]}}""");
+        Assert.Throws<InvalidDataException>(() => rtBackups.SelectBackupFile(wrongKindPath));
+
+        var wrongSchemaPath = Path.Combine(roundTripDir, "wrong-schema.json");
+        File.WriteAllText(wrongSchemaPath, """{"kind":"dart-network-control-backup","schemaVersion":99,"data":{"subscriptions":[],"customRuleSets":[],"localRules":[]}}""");
+        Assert.Throws<InvalidDataException>(() => rtBackups.SelectBackupFile(wrongSchemaPath));
+
+        // 3d. Repeated restore of the same valid backup file (fresh selection each time) succeeds cleanly while reusing old token fails
+        rtStore.UpdateSettings(s => s.Theme = "light");
+        rtStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-rt",
+            Name = "Modified Before Restore 1",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "RT-TEMP", Type = "ss", Server = "5.5.5.5", Port = 8388, Cipher = "aes-256-gcm", Password = "pw-tmp" }],
+            Raw = "ss://rt-modified-1"
+        });
+
+        var selRepeat1 = rtBackups.SelectBackupFile(validBackupPath);
+        rtBackups.RestoreSelectedBackup(selRepeat1.Token);
+        Assert.Equal("dark", rtStore.GetSettings().Theme);
+        Assert.Equal("RT-HK", Assert.Single(rtStore.GetSubscription("sub-rt", includeRaw: true)!.Nodes).Name);
+        Assert.Equal("ss://rt-raw-v1", rtStore.GetSubscription("sub-rt", includeRaw: true)!.Raw);
+        Assert.True(rtHistory.Has("sub-rt"));
+        Assert.Equal("RT-TEMP", Assert.Single(rtHistory.Load("sub-rt")!.Nodes).Name);
+
+        // Single-use token cannot be replayed
+        Assert.Throws<InvalidOperationException>(() => rtBackups.RestoreSelectedBackup(selRepeat1.Token));
+
+        // Re-selecting the same valid backup file after mutating store restores cleanly a second time
+        Assert.True(rtStore.RemoveSubscription("sub-rt"));
+        rtStore.UpdateSettings(s => s.Theme = "system");
+        var selRepeat2 = rtBackups.SelectBackupFile(validBackupPath);
+        rtBackups.RestoreSelectedBackup(selRepeat2.Token);
+        Assert.Equal("dark", rtStore.GetSettings().Theme);
+        var restoredAgain = rtStore.GetSubscription("sub-rt", includeRaw: true);
+        Assert.NotNull(restoredAgain);
+        Assert.Equal("RT-HK", Assert.Single(restoredAgain!.Nodes).Name);
+        Assert.Equal("ss://rt-raw-v1", restoredAgain.Raw);
+    }
+
+    [Fact]
+    public async Task CrashRecovery_AbruptTerminationAcrossPhases_AndRepeatedInterruption_ConvergeCleanly()
+    {
+        // (a) Real child-process abrupt termination: child writes staged candidate payload + "Prepared" TransactionJournal
+        //     entry and is killed abruptly before config.json commit -> recovery preserves old index/payload and protects/cleans staged candidate safely.
+        var phaseADir = Path.Combine(_tempDir, "crash-phase-a");
+        Directory.CreateDirectory(phaseADir);
+        var initialStore = new AppStore(phaseADir);
+        initialStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-crash",
+            Name = "Stable V1",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "V1-Stable", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pw1" }],
+            Raw = "ss://stable-v1-raw"
+        }, makeActiveIfNone: true);
+        var configBeforeChildDigest = FileUtils.Sha256File(initialStore.ConfigPath);
+        var v1FilesBeforeChild = SnapshotDirDigests(initialStore.ProfilesDirectory);
+
+        const string candidateFileName = "sub-crash-stagedcandidate00112233.json";
+        var candidatePath = Path.Combine(initialStore.ProfilesDirectory, candidateFileName);
+        var candidatePayloadJson = JsonSerializer.Serialize(new SubscriptionPayload
+        {
+            Nodes = [new ProxyNode { Name = "V2-Uncommitted", Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-256-gcm", Password = "pw2" }]
+        }, DartJsonContext.Compact.SubscriptionPayload);
+
+        const string childTxId = "tx-abrupt-child-01";
+        var journalDocJson = JsonSerializer.Serialize(new PendingTransactionJournal
+        {
+            Version = TransactionJournal.CurrentVersion,
+            Records =
+            [
+                new PendingTransactionRecord
+                {
+                    TransactionId = childTxId,
+                    OperationType = "profile_refresh",
+                    ResourceId = "sub-crash",
+                    PreviousValue = "rev-1",
+                    TargetValue = "rev-2",
+                    Phase = "Prepared",
+                    ProtectedFiles = [candidateFileName],
+                    CreatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    RetryCount = 0
+                }
+            ]
+        }, DartJsonContext.Default.PendingTransactionJournal);
+
+        var childReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var childErrors = new StringBuilder();
+        var psi = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            WorkingDirectory = phaseADir,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        psi.ArgumentList.Add("-NoProfile");
+        psi.ArgumentList.Add("-NonInteractive");
+        psi.ArgumentList.Add("-Command");
+        psi.ArgumentList.Add(
+            "[System.IO.File]::WriteAllText($env:DART_CAND_PATH, $env:DART_CAND_JSON, [System.Text.UTF8Encoding]::new($false)); " +
+            "[System.IO.File]::WriteAllText($env:DART_JRN_PATH, $env:DART_JRN_JSON, [System.Text.UTF8Encoding]::new($false)); " +
+            "[Console]::Out.WriteLine('STAGED_READY'); [Console]::Out.Flush(); [void][Console]::In.ReadLine()");
+        psi.Environment["DART_CAND_PATH"] = candidatePath;
+        psi.Environment["DART_CAND_JSON"] = candidatePayloadJson;
+        psi.Environment["DART_JRN_PATH"] = Path.Combine(phaseADir, TransactionJournal.JournalFileName);
+        psi.Environment["DART_JRN_JSON"] = journalDocJson;
+
+        var child = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        _spawnedProcesses.Add(child);
+        child.OutputDataReceived += (_, e) =>
+        {
+            if (string.Equals(e.Data, "STAGED_READY", StringComparison.Ordinal))
+                childReady.TrySetResult(true);
+        };
+        child.ErrorDataReceived += (_, e) =>
+        {
+            if (!string.IsNullOrEmpty(e.Data))
+                lock (childErrors) childErrors.AppendLine(e.Data);
+        };
+        child.Exited += (_, _) => childReady.TrySetResult(false);
+
+        try
+        {
+            Assert.True(child.Start(), "Failed to start PowerShell child process for crash simulation.");
+            child.BeginOutputReadLine();
+            child.BeginErrorReadLine();
+
+            var reachedReady = await childReady.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.True(reachedReady, $"Child exited before staging completed. StdErr: {childErrors}");
+            Assert.False(child.HasExited);
+            Assert.True(File.Exists(candidatePath));
+            Assert.True(File.Exists(Path.Combine(phaseADir, TransactionJournal.JournalFileName)));
+
+            // Abruptly terminate child process before config.json index commit
+            child.Kill(entireProcessTree: true);
+            using var exitCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await child.WaitForExitAsync(exitCts.Token);
+            Assert.True(child.HasExited);
+        }
+        finally
+        {
+            try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch { }
+        }
+
+        // Recovery after abrupt child kill: old config.json and V1 payloads remain intact, and staged candidate is protected while journal entry is pending
+        var recoveredPhaseAStore = new AppStore(phaseADir);
+        Assert.Equal(configBeforeChildDigest, FileUtils.Sha256File(recoveredPhaseAStore.ConfigPath));
+        var recoveredSub = recoveredPhaseAStore.GetSubscription("sub-crash", includeRaw: true);
+        Assert.NotNull(recoveredSub);
+        Assert.Equal("V1-Stable", Assert.Single(recoveredSub!.Nodes).Name);
+        Assert.Equal("ss://stable-v1-raw", recoveredSub.Raw);
+
+        var recoveredJournal = new TransactionJournal(phaseADir);
+        var pendingTx = Assert.Single(recoveredJournal.ListPending());
+        Assert.Equal(childTxId, pendingTx.TransactionId);
+        Assert.Equal("Prepared", pendingTx.Phase);
+        Assert.Contains(candidateFileName, TransactionJournal.GetProtectedPayloadFiles(phaseADir));
+
+        recoveredPhaseAStore.PruneOrphanPayloads();
+        Assert.True(File.Exists(candidatePath), "Staged candidate protected by Prepared journal entry must survive pruning until transaction completes.");
+
+        // Completing transaction releases protection; pruning cleans staged candidate while preserving V1 index & payloads
+        Assert.True(recoveredJournal.Complete(childTxId));
+        Assert.False(recoveredJournal.Complete(childTxId)); // Idempotent repeat complete
+        Assert.Empty(recoveredJournal.ListPending());
+        recoveredPhaseAStore.PruneOrphanPayloads();
+        Assert.False(File.Exists(candidatePath));
+        Assert.Equal(v1FilesBeforeChild, SnapshotDirDigests(recoveredPhaseAStore.ProfilesDirectory));
+
+        // (b) UpdateCoreBinary interrupted with truncated/corrupt runtime\fletch\fletch.exe and valid PE fletch.exe.prev
+        var phaseBDir = Path.Combine(_tempDir, "crash-phase-b-core");
+        var emptyBundledDir = Path.Combine(_tempDir, "crash-empty-bundled");
+        Directory.CreateDirectory(phaseBDir);
+        Directory.CreateDirectory(emptyBundledDir);
+        var storeB = new AppStore(phaseBDir);
+        using var coreB = new CoreManager(storeB, bundledBinDirectory: emptyBundledDir);
+
+        var bundledExe = FindBundledFletchFile(AppConstants.FletchBinaryName);
+        var prevPeBytes = bundledExe != null ? await File.ReadAllBytesAsync(bundledExe) : BuildMinimalValidPeBytes(0x5A);
+        var expectedPeDigest = FileUtils.Sha256Hex(prevPeBytes);
+        var runtimeExe = Path.Combine(coreB.FletchDirectory, AppConstants.FletchBinaryName);
+
+        await File.WriteAllBytesAsync(runtimeExe, prevPeBytes.AsSpan(0, 64).ToArray()); // Truncated/corrupt PE
+        await File.WriteAllTextAsync(coreB.FletchVersionMarkerPath, "9.9.9-crashed");
+        await File.WriteAllBytesAsync(coreB.FletchPreviousBinaryPath, prevPeBytes);
+        await File.WriteAllTextAsync(coreB.FletchPreviousVersionMarkerPath, "1.8.0-good");
+
+        // Simulated interruption during first recovery attempt (locked target binary) leaves .prev intact for retry
+        using (new FileStream(runtimeExe, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.False(coreB.RestorePreviousCoreBinaryIfBroken());
+            Assert.True(File.Exists(coreB.FletchPreviousBinaryPath));
+            Assert.True(File.Exists(coreB.FletchPreviousVersionMarkerPath));
+        }
+
+        // Next recovery restores valid PE fletch.exe + version marker; repeated call is 100% idempotent
+        Assert.True(coreB.RestorePreviousCoreBinaryIfBroken());
+        Assert.True(FileUtils.IsValidPeExecutable(runtimeExe, 512 * 1024));
+        Assert.Equal(expectedPeDigest, FileUtils.Sha256File(runtimeExe));
+        Assert.Equal(runtimeExe, coreB.ResolveBinaryPath(bypassCache: true));
+        Assert.Equal("1.8.0-good", await File.ReadAllTextAsync(coreB.FletchVersionMarkerPath));
+        Assert.False(File.Exists(coreB.FletchPreviousBinaryPath));
+        Assert.False(File.Exists(coreB.FletchPreviousVersionMarkerPath));
+
+        Assert.False(coreB.RestorePreviousCoreBinaryIfBroken());
+        Assert.Equal(expectedPeDigest, FileUtils.Sha256File(runtimeExe));
+        Assert.Equal("1.8.0-good", await File.ReadAllTextAsync(coreB.FletchVersionMarkerPath));
+
+        // (c) UpdateGeoData interrupted with corrupt fletch.fgd and valid fletch.fgd.prev
+        var bundledFgd = FindBundledFletchFile(AppConstants.FletchGeoDataFileName);
+        var prevFgdBytes = bundledFgd != null && FileUtils.IsValidFletchGeoFile(bundledFgd)
+            ? await File.ReadAllBytesAsync(bundledFgd)
+            : BuildMinimalValidFgdBytes(1_735_689_600UL);
+        var expectedFgdDigest = FileUtils.Sha256Hex(prevFgdBytes);
+
+        await File.WriteAllTextAsync(coreB.FletchGeoDataPath, "FGD-corrupt-interrupted");
+        await File.WriteAllBytesAsync(coreB.FletchPreviousGeoDataPath, prevFgdBytes);
+
+        // Simulated interruption while locked preserves fletch.fgd.prev for subsequent boot retry
+        using (new FileStream(coreB.FletchGeoDataPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.False(coreB.RestorePreviousGeoDataIfBroken());
+            Assert.True(File.Exists(coreB.FletchPreviousGeoDataPath));
+        }
+
+        // Retry restores valid fletch.fgd; repeated call is 100% idempotent
+        Assert.True(coreB.RestorePreviousGeoDataIfBroken());
+        Assert.True(FileUtils.IsValidFletchGeoFile(coreB.FletchGeoDataPath));
+        Assert.Equal(expectedFgdDigest, FileUtils.Sha256File(coreB.FletchGeoDataPath));
+        Assert.False(File.Exists(coreB.FletchPreviousGeoDataPath));
+
+        Assert.False(coreB.RestorePreviousGeoDataIfBroken());
+        Assert.Equal(expectedFgdDigest, FileUtils.Sha256File(coreB.FletchGeoDataPath));
+
+        // (d) TransactionJournal retry cap (maxRetries: 2) stops infinite retry loops and preserves redaction
+        var phaseDDir = Path.Combine(_tempDir, "crash-phase-d-journal");
+        Directory.CreateDirectory(phaseDDir);
+        var journalD = new TransactionJournal(phaseDDir);
+        var redactedTx = journalD.Begin(
+            operationType: "crash_recovery_cap",
+            resourceId: "https://user:topsecret99@sub.example.invalid/feed?token=leakToken42",
+            previousValue: "password=superSecretPass",
+            targetValue: "Authorization: Bearer secretJwtValue\nmultiline-payload",
+            phase: "Prepared",
+            protectedFiles: ["safe-payload.json", "https://evil.invalid/path?secret=nope"]);
+
+        Assert.Equal(0, redactedTx.RetryCount);
+        Assert.Null(redactedTx.ResourceId);
+        Assert.Null(redactedTx.PreviousValue);
+        Assert.Null(redactedTx.TargetValue);
+        Assert.Equal(["safe-payload.json"], redactedTx.ProtectedFiles);
+
+        var persistedJournalRaw = await File.ReadAllTextAsync(journalD.JournalPath);
+        Assert.DoesNotContain("topsecret99", persistedJournalRaw, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("sub.example.invalid", persistedJournalRaw, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("leakToken42", persistedJournalRaw, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("superSecretPass", persistedJournalRaw, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("secretJwtValue", persistedJournalRaw, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("evil.invalid", persistedJournalRaw, StringComparison.OrdinalIgnoreCase);
+
+        Assert.True(journalD.TryIncrementRetry(redactedTx.TransactionId, maxRetries: 2));
+        Assert.True(new TransactionJournal(phaseDDir).TryIncrementRetry(redactedTx.TransactionId, maxRetries: 2));
+        Assert.False(new TransactionJournal(phaseDDir).TryIncrementRetry(redactedTx.TransactionId, maxRetries: 2));
+        Assert.False(new TransactionJournal(phaseDDir).TryIncrementRetry(redactedTx.TransactionId, maxRetries: 2));
+        Assert.Equal(2, Assert.Single(new TransactionJournal(phaseDDir).ListPending()).RetryCount);
+        Assert.True(new TransactionJournal(phaseDDir).Complete(redactedTx.TransactionId));
+        Assert.Empty(new TransactionJournal(phaseDDir).ListPending());
+
+        // (e) SystemProxyService crash-heal with mock ISystemProxyBackend across fault, recovery, and idempotent 3rd call
+        var phaseEDir = Path.Combine(_tempDir, "crash-phase-e-proxy");
+        Directory.CreateDirectory(phaseEDir);
+        var preDartSnapshot = new ProxyRegistrySnapshot
+        {
+            Enable = new ProxyRegistryValue { Exists = true, Value = "1" },
+            Server = new ProxyRegistryValue { Exists = true, Value = "corp-proxy.internal:8080" },
+            Override = new ProxyRegistryValue { Exists = true, Value = "*.corp.internal;<local>" }
+        };
+        var backend = new FaultInjectableProxyBackend(preDartSnapshot);
+
+        // Session 1 enables owned system proxy then "crashes" without disabling
+        var storeE1 = new AppStore(phaseEDir);
+        using (var svc1 = new SystemProxyService(storeE1, backend))
+        {
+            Assert.True(await svc1.EnableOwnedProxyAsync(7890));
+            Assert.Equal("127.0.0.1:7890", backend.Current.Server.Value);
+            Assert.Equal("1", backend.Current.Enable.Value);
+        }
+
+        // Session 2 boots from persisted AppStore with stale OwnedSystemProxyServer
+        var storeE2 = new AppStore(phaseEDir);
+        var (staleServer, staleRestore) = storeE2.GetSystemProxyOwnership();
+        Assert.Equal("127.0.0.1:7890", staleServer);
+        Assert.Equal("corp-proxy.internal:8080", staleRestore?.Server.Value);
+
+        using var svc2 = new SystemProxyService(storeE2, backend);
+        Assert.True(svc2.HasPendingUnrestoredOwnership);
+
+        // Boot heal #1: injected registry failure preserves persisted ownership for next retry
+        backend.FailRestore = true;
+        backend.FailDisable = true;
+        Assert.False(await svc2.TryHealStaleProxyOnBootAsync());
+        Assert.True(svc2.HasPendingUnrestoredOwnership);
+        Assert.Equal("127.0.0.1:7890", new AppStore(phaseEDir).GetSystemProxyOwnership().Server);
+
+        // Boot heal #2: fault clears -> restores original pre-Dart snapshot and clears ownership
+        backend.FailRestore = false;
+        backend.FailDisable = false;
+        Assert.True(await svc2.TryHealStaleProxyOnBootAsync());
+        Assert.False(svc2.HasPendingUnrestoredOwnership);
+        Assert.Null(storeE2.GetSystemProxyOwnership().Server);
+        Assert.Null(new AppStore(phaseEDir).GetSystemProxyOwnership().Server);
+        Assert.Equal("1", backend.Current.Enable.Value);
+        Assert.Equal("corp-proxy.internal:8080", backend.Current.Server.Value);
+        Assert.Equal("*.corp.internal;<local>", backend.Current.Override.Value);
+
+        // Boot heal #3: idempotent no-op (no extra registry writes)
+        var restoresAfterHeal = backend.RestoreCount;
+        var disablesAfterHeal = backend.DisableCount;
+        Assert.True(await svc2.TryHealStaleProxyOnBootAsync());
+        Assert.False(svc2.HasPendingUnrestoredOwnership);
+        Assert.Equal(restoresAfterHeal, backend.RestoreCount);
+        Assert.Equal(disablesAfterHeal, backend.DisableCount);
+        Assert.Equal("corp-proxy.internal:8080", backend.Current.Server.Value);
     }
 }

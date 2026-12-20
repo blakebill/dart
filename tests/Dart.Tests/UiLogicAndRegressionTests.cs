@@ -1563,4 +1563,218 @@ public sealed class UiLogicAndRegressionTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void UiConsistency_FormatConsistencyState_MapsAllEnumValuesForDashboard()
+    {
+        Assert.Equal("synced", DartController.FormatConsistencyState(RuntimeConsistencyState.Synced));
+        Assert.Equal("applying", DartController.FormatConsistencyState(RuntimeConsistencyState.Applying));
+        Assert.Equal("saved-pending-start", DartController.FormatConsistencyState(RuntimeConsistencyState.SavedPendingStart));
+        Assert.Equal("saved-not-applied", DartController.FormatConsistencyState(RuntimeConsistencyState.SavedNotApplied));
+        Assert.Equal("rolled-back", DartController.FormatConsistencyState(RuntimeConsistencyState.RolledBack));
+        Assert.Equal("recovery-required", DartController.FormatConsistencyState(RuntimeConsistencyState.RecoveryRequired));
+        Assert.Equal("unknown", DartController.FormatConsistencyState(RuntimeConsistencyState.Unknown));
+        Assert.Equal("unknown", DartController.FormatConsistencyState((RuntimeConsistencyState)999));
+    }
+
+    [Fact]
+    public async Task UiConsistency_DashboardStatusContract_SavedNotApplied_Unknown_AndSavedPendingStart_TransitionToSyncedOnRetry()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var failReload = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var buf = new byte[4096];
+                            var total = 0;
+                            while (total < buf.Length)
+                            {
+                                var n = await stream.ReadAsync(buf.AsMemory(total), serverCts.Token);
+                                if (n <= 0) break;
+                                total += n;
+                                if (Encoding.ASCII.GetString(buf, 0, total).Contains("\r\n\r\n", StringComparison.Ordinal))
+                                    break;
+                            }
+                            if (total == 0) return;
+                            var reqText = Encoding.ASCII.GetString(buf, 0, total);
+                            var firstLine = reqText.Split("\r\n", 2, StringSplitOptions.None)[0];
+
+                            static async Task WriteRespAsync(TcpClient c, NetworkStream s, int code, string reason, string body, CancellationToken ct)
+                            {
+                                var bodyBytes = Encoding.UTF8.GetBytes(body);
+                                var hdr = $"HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                                await s.WriteAsync(Encoding.ASCII.GetBytes(hdr), ct);
+                                if (bodyBytes.Length > 0) await s.WriteAsync(bodyBytes, ct);
+                                await s.FlushAsync(ct);
+                                try { c.Client.Shutdown(SocketShutdown.Send); } catch { }
+                            }
+
+                            if (firstLine.StartsWith("PUT /configs?force=true ", StringComparison.Ordinal))
+                            {
+                                if (Volatile.Read(ref failReload) == 1)
+                                    await WriteRespAsync(client, stream, 500, "Internal Server Error", """{"message":"mock-ui-reload-500"}""", serverCts.Token);
+                                else
+                                    await WriteRespAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                                return;
+                            }
+                            if (firstLine.StartsWith("GET /configs ", StringComparison.Ordinal))
+                            {
+                                await WriteRespAsync(client, stream, 200, "OK", """{"mode":"direct"}""", serverCts.Token);
+                                return;
+                            }
+                            await WriteRespAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-ui-retry-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+            var toasts = new List<(string Message, bool IsError)>();
+            var stateChanged = 0;
+            ctrl.ToastRequested += (m, err) => { lock (toasts) toasts.Add((m, err)); };
+            ctrl.StateChanged += () => Interlocked.Increment(ref stateChanged);
+
+            // 1. Stopped state: saved-pending-start -> synced transition with Desired/Applied version fields
+            var st0 = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.False(st0.Running);
+            Assert.Equal("synced", st0.ConsistencyState);
+            Assert.Equal(0, st0.AppliedConfigVersion);
+            Assert.True(st0.DesiredConfigVersion >= 1);
+            Assert.False(st0.HasUnappliedChanges);
+
+            const string yaml = """
+                proxies:
+                  - name: UI-Retry-Node
+                    type: socks5
+                    server: 127.0.0.1
+                    port: 1081
+                rules:
+                  - MATCH,DIRECT
+                """;
+            await ctrl.AddSubscriptionAsync("UiRetrySub", yaml, ct: serverCts.Token);
+            var stPending = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("saved-pending-start", stPending.ConsistencyState);
+            Assert.Equal(0, stPending.AppliedConfigVersion);
+            Assert.True(stPending.DesiredConfigVersion > st0.DesiredConfigVersion);
+            Assert.True(stPending.HasUnappliedChanges);
+
+            // ApplySavedSettingsAsync while stopped bumps DesiredConfigVersion and stays saved-pending-start
+            var verBeforeStoppedSettings = stPending.DesiredConfigVersion;
+            var scBefore = Volatile.Read(ref stateChanged);
+            ctrl.Store.UpdateSettings(s => s.DnsRemote = "https://8.8.8.8/dns-query");
+            await ctrl.ApplySavedSettingsAsync(true, serverCts.Token);
+            Assert.True(Volatile.Read(ref stateChanged) > scBefore);
+            var stPending2 = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("saved-pending-start", stPending2.ConsistencyState);
+            Assert.True(stPending2.DesiredConfigVersion > verBeforeStoppedSettings);
+            Assert.Equal(0, stPending2.AppliedConfigVersion);
+            Assert.True(stPending2.HasUnappliedChanges);
+
+            // Starting / attaching core reconciles saved-pending-start -> synced
+            ctrl.AttachMockRunningCoreForTest(port, initTopology: true);
+            var stSynced0 = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("running", stSynced0.RuntimeState);
+            Assert.Equal("synced", stSynced0.ConsistencyState);
+            Assert.True(stSynced0.AppliedConfigVersion > 0);
+            Assert.Equal(stSynced0.DesiredConfigVersion, stSynced0.AppliedConfigVersion);
+            Assert.False(stSynced0.HasUnappliedChanges);
+            Assert.Null(stSynced0.ConsistencyMessage);
+
+            // 2. Running state: failed reload via ApplySavedSettingsAsync(true) -> saved-not-applied -> RetryApply -> synced
+            Volatile.Write(ref failReload, 1);
+            ctrl.Store.UpdateSettings(s => { s.Language = "zh"; s.DnsRemote = "https://9.9.9.9/dns-query"; });
+            await ctrl.ApplySavedSettingsAsync(true, serverCts.Token);
+
+            Assert.Equal("https://9.9.9.9/dns-query", ctrl.Store.GetSettings().DnsRemote);
+            var stNotAppliedZh = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("saved-not-applied", stNotAppliedZh.ConsistencyState);
+            Assert.True(stNotAppliedZh.DesiredConfigVersion > stNotAppliedZh.AppliedConfigVersion);
+            Assert.True(stNotAppliedZh.AppliedConfigVersion > 0);
+            Assert.True(stNotAppliedZh.HasUnappliedChanges);
+            Assert.Contains("已保存，未生效", stNotAppliedZh.ConsistencyMessage ?? "", StringComparison.Ordinal);
+            lock (toasts) Assert.Contains(toasts, static t => t.IsError && t.Message.Contains("已保存，未生效", StringComparison.Ordinal));
+
+            // English path (e.g. ShowTunBypassDialogAsync with EnableTun=true -> ApplySavedSettingsAsync(true))
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.TunBypassDomains = ["corp.local"]; });
+            await ctrl.ApplySavedSettingsAsync(true, serverCts.Token);
+            var stNotAppliedEn = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("saved-not-applied", stNotAppliedEn.ConsistencyState);
+            Assert.True(stNotAppliedEn.DesiredConfigVersion > stNotAppliedEn.AppliedConfigVersion);
+            Assert.True(stNotAppliedEn.HasUnappliedChanges);
+            Assert.Contains("Saved, not yet applied", stNotAppliedEn.ConsistencyMessage ?? "", StringComparison.Ordinal);
+
+            // Failed retry preserves saved-not-applied and throws for UI error toast feedback
+            await Assert.ThrowsAnyAsync<Exception>(() => ctrl.RetryApplyPendingConfigAsync(serverCts.Token));
+            var stStillNotApplied = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("saved-not-applied", stStillNotApplied.ConsistencyState);
+            Assert.True(stStillNotApplied.HasUnappliedChanges);
+
+            // Successful retry reconciles saved-not-applied -> synced immediately
+            Volatile.Write(ref failReload, 0);
+            await ctrl.RetryApplyPendingConfigAsync(serverCts.Token);
+            var stRecovered1 = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("synced", stRecovered1.ConsistencyState);
+            Assert.Equal(stRecovered1.DesiredConfigVersion, stRecovered1.AppliedConfigVersion);
+            Assert.False(stRecovered1.HasUnappliedChanges);
+            Assert.Null(stRecovered1.ConsistencyMessage);
+
+            // 3. Running state: unconfirmed timeout -> unknown -> RetryApply ("Retry Sync") -> synced
+            ctrl.VerifyReloadTimeoutMsForTest = 150;
+            ctrl.HotReloadTestHook = (_, _, _, _) => throw new TimeoutException("simulated dashboard reload timeout");
+            ctrl.Store.UpdateSettings(s => s.SmartRegions = ["HK", "JP"]);
+            await ctrl.ApplySavedSettingsAsync(true, serverCts.Token);
+
+            Assert.Equal(["HK", "JP"], ctrl.Store.GetSettings().SmartRegions);
+            var stUnknown = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("unknown", stUnknown.ConsistencyState);
+            Assert.True(stUnknown.DesiredConfigVersion > stUnknown.AppliedConfigVersion);
+            Assert.True(stUnknown.HasUnappliedChanges);
+            Assert.Contains("Saved, runtime state unknown", stUnknown.ConsistencyMessage ?? "", StringComparison.Ordinal);
+
+            ctrl.HotReloadTestHook = null;
+            await ctrl.RetryApplyPendingConfigAsync(serverCts.Token);
+            var stRecovered2 = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("synced", stRecovered2.ConsistencyState);
+            Assert.Equal(stRecovered2.DesiredConfigVersion, stRecovered2.AppliedConfigVersion);
+            Assert.False(stRecovered2.HasUnappliedChanges);
+            Assert.Null(stRecovered2.ConsistencyMessage);
+
+            // 4. Non-restarting ApplySavedSettingsAsync(false) (e.g. TUN bypass saved while TUN disabled) stays synced with no error toast
+            int errorToastsBefore;
+            lock (toasts) errorToastsBefore = toasts.Count(static t => t.IsError);
+            ctrl.Store.UpdateSettings(s => s.TunBypassDomains = ["corp.local", "nas.local"]);
+            await ctrl.ApplySavedSettingsAsync(false, serverCts.Token);
+            var stNoRestart = await ctrl.GetRuntimeStatusAsync(ct: serverCts.Token);
+            Assert.Equal("synced", stNoRestart.ConsistencyState);
+            lock (toasts) Assert.Equal(errorToastsBefore, toasts.Count(static t => t.IsError));
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

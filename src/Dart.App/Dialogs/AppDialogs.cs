@@ -53,7 +53,8 @@ public static partial class AppDialogs {
     private static string Ep(string ip, string p) => string.IsNullOrEmpty(ip) ? "-" : string.IsNullOrEmpty(p) ? ip : $"{ip}:{p}";
     private static T Top<T>(T el) where T : FrameworkElement { el.VerticalAlignment = VAlign.Top; return el; }
     private static void SetVisAll(params (UIElement El, bool Vis)[] items) { foreach (var (el, v) in items) SetVis(el, v); }
-    private static async Task RestartAndNotifyAsync(DartController c) { await c.RestartCoreIfRunningAsync(); c.RaiseStateChanged(); }
+    private static bool IsApplyPending(DartController c) =>
+        c.ConsistencyState is RuntimeConsistencyState.SavedNotApplied or RuntimeConsistencyState.Unknown;
 
     public static bool IsDialogOpen => _dialogActive || _currentDialog != null || RawProfileEditorWindow.HasActiveWindow;
     public static void DismissActiveDialog() { if (_currentDialog is { } d) TryIgnore(d.Hide); RawProfileEditorWindow.DismissActive(); }
@@ -405,10 +406,12 @@ public static partial class AppDialogs {
             raw.Split(['\r', '\n', ',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         async Task CommitAsync(List<string> cidrs, List<string> procs, List<string> doms) {
             var u = ctrl.Store.UpdateSettings(s => (s.TunBypassCidrs, s.TunBypassProcesses, s.TunBypassDomains) = (cidrs, procs, doms));
-            saved = true; if (u.EnableTun) await ctrl.RestartCoreIfRunningAsync(); ctrl.RaiseStateChanged();
-            var tot = u.TunBypassCidrs.Count + u.TunBypassProcesses.Count + u.TunBypassDomains.Count;
-            ctrl.RaiseToast(tot == 0 ? T("Cleared custom TUN bypass lists.", "已清空自定义 TUN 绕过列表。")
-                : T($"Saved {tot} TUN bypass item(s).", $"已保存 {tot} 项自定义 TUN 绕过规则。"), false);
+            saved = true; await ctrl.ApplySavedSettingsAsync(u.EnableTun);
+            if (!IsApplyPending(ctrl)) {
+                var tot = u.TunBypassCidrs.Count + u.TunBypassProcesses.Count + u.TunBypassDomains.Count;
+                ctrl.RaiseToast(tot == 0 ? T("Cleared custom TUN bypass lists.", "已清空自定义 TUN 绕过列表。")
+                    : T($"Saved {tot} TUN bypass item(s).", $"已保存 {tot} 项自定义 TUN 绕过规则。"), false);
+            }
         }
         BindDeferredClick(dlg, true, async _ => {
             List<string> cidrs = [];
@@ -884,7 +887,9 @@ public static partial class AppDialogs {
                 var defProto = batchProtoCombo != null ? SelectedComboTag(batchProtoCombo, "socks5") : "socks5";
                 var batchDialer = batchDialerCombo != null ? TrimOrNull(SelectedComboTag(batchDialerCombo, "")) : null;
                 var imported = await ctrl.ImportCustomNodesAsync(batchBox?.Text ?? "", defProto, batchDialer); saved = true;
-                ctrl.RaiseToast(T($"Imported {imported.Count} local node(s).", $"已导入 {imported.Count} 个本地节点。"), false); return;
+                if (!IsApplyPending(ctrl))
+                    ctrl.RaiseToast(T($"Imported {imported.Count} local node(s).", $"已导入 {imported.Count} 个本地节点。"), false);
+                return;
             }
             string name = Req(nameBox, "Please enter a node name.", "请填写节点名称。"), p = SelectedComboTag(protoCombo, "socks5"),
                 server = Req(serverBox, "Please enter a server address.", "请填写服务器地址。");
@@ -940,8 +945,9 @@ public static partial class AppDialogs {
             var latestEnabled = existing != null ? ctrl.Store.GetCustomNode(existing.Id)?.Enabled ?? existing.Enabled : true;
             var res = await ctrl.SaveCustomNodeAsync(new() { Id = existing?.Id ?? "", Enabled = latestEnabled, Node = node });
             saved = true;
-            ctrl.RaiseToast(isEdit ? T($"Updated local node '{res.Node.Name}'.", $"已更新本地节点「{res.Node.Name}」。")
-                : T($"Added local node '{res.Node.Name}'.", $"已添加本地节点「{res.Node.Name}」。"), false);
+            if (!IsApplyPending(ctrl))
+                ctrl.RaiseToast(isEdit ? T($"Updated local node '{res.Node.Name}'.", $"已更新本地节点「{res.Node.Name}」。")
+                    : T($"Added local node '{res.Node.Name}'.", $"已添加本地节点「{res.Node.Name}」。"), false);
         }, errBar: errBar);
         await ShowDialogSerializedAsync(dlg); return saved;
     }
@@ -1047,7 +1053,7 @@ public static partial class AppDialogs {
             var picked = checks.Where(c => c.IsChecked == true).Select(c => (string)c.Tag).ToList();
             if (picked.Count == 0) throw new ArgumentException(L(en, "Select at least one region.", "请至少选择一个地区。"));
             ctrl.Store.UpdateSettings(x => x.SmartRegions = picked.Count == checks.Count ? [] : picked);
-            await RestartAndNotifyAsync(ctrl);
+            await ctrl.ApplySavedSettingsAsync(true);
         }, errBar: errBar);
         await ShowDialogSerializedAsync(dlg);
     }

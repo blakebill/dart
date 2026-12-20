@@ -59,6 +59,12 @@ public sealed partial class SettingsView : ShellPageBase {
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshAsync();
     protected override void OnViewReady() => SyncBuiltPaneState();
 
+    private void ToastSettingsSaved(string appliedEn, string appliedZh, string pendingEn, string pendingZh) {
+        if (Ctrl.ConsistencyState is RuntimeConsistencyState.SavedNotApplied or RuntimeConsistencyState.Unknown) return;
+        if (Ctrl.ConsistencyState == RuntimeConsistencyState.SavedPendingStart) Toast(pendingEn, pendingZh);
+        else Toast(appliedEn, appliedZh);
+    }
+
     private Button LocBtn(string en, string zh, bool accent = false, double minW = 0, string? autoId = null) {
         var btn = MakeBtn(accent: accent, minWidth: minW);
         if (autoId != null) Id(btn, autoId); _locUpdaters.Add((isEn, _) => btn.Content = isEn ? en : zh); return btn;
@@ -212,7 +218,9 @@ public sealed partial class SettingsView : ShellPageBase {
                 int cp = double.IsNaN(clashPortBox.Value) ? prev.ClashApiPort : (int)Round(clashPortBox.Value);
                 var updated = Ctrl.Store.UpdateSettings(s => { s.MixedPort = mp; s.ClashApiPort = cp; });
                 _portsSummaryBadge.Set($"Mixed {updated.MixedPort} · API {updated.ClashApiPort}", "accent");
-                await Ctrl.RestartCoreIfRunningAsync(); Toast("Ports updated.", "监听端口已应用。");
+                await Ctrl.ApplySavedSettingsAsync(true);
+                ToastSettingsSaved("Ports updated.", "监听端口已应用。",
+                    "Ports saved; applies on next start.", "监听端口已保存，下次启动内核后生效。");
             } catch (OperationSupersededException) {
                 var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
                 _portsSummaryBadge.Set($"Mixed {auth.MixedPort} · API {auth.ClashApiPort}", "accent"); UpdateTunSummaryBadge(auth);
@@ -333,7 +341,9 @@ public sealed partial class SettingsView : ShellPageBase {
             try {
                 var u = Ctrl.Store.UpdateSettings(s => { s.DnsRemote = dnsRemoteBox.Text.Trim(); s.DnsLocal = dnsLocalBox.Text.Trim(); });
                 (dnsRemoteBox.Text, dnsLocalBox.Text) = (u.DnsRemote, u.DnsLocal);
-                await Ctrl.RestartCoreIfRunningAsync(); Toast("DNS servers updated.", "DNS 服务器地址已应用。");
+                await Ctrl.ApplySavedSettingsAsync(true);
+                ToastSettingsSaved("DNS servers updated.", "DNS 服务器地址已应用。",
+                    "DNS servers saved; applies on next start.", "DNS 服务器地址已保存，下次启动内核后生效。");
             } catch (OperationSupersededException) { PopulateValues(Ctrl.Store.GetSettings()); }
             catch (Exception ex) {
                 var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);

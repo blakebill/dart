@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
@@ -12,9 +15,11 @@ namespace Dart.Tests;
 public sealed class StoreAndSmartEngineTests : IDisposable
 {
     private readonly string _tempDir;
+    private readonly ITestOutputHelper _output;
 
-    public StoreAndSmartEngineTests()
+    public StoreAndSmartEngineTests(ITestOutputHelper output)
     {
+        _output = output;
         _tempDir = Path.Combine(AppContext.BaseDirectory, "test-appdata-" + Guid.NewGuid().ToString("N")[..10]);
         Directory.CreateDirectory(_tempDir);
     }
@@ -2919,6 +2924,701 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
         Assert.False(ctrl.HasUnappliedChanges);
         Assert.Equal(ctrl.DesiredConfigVersion, ctrl.AppliedConfigVersion);
+    }
+
+    private sealed record ExpectedAtomicStoreState(
+        long StoreEpoch,
+        long CustomNodesVersion,
+        string? EnabledCustomNodeName,
+        long LocalRulesRevision,
+        string LocalRuleDomain,
+        bool CrsEnabled,
+        long CrsContentRevision,
+        string CrsTarget,
+        string CrsRuleLine,
+        long SettingsRevision,
+        int MixedPort,
+        long SelectionRevision,
+        string SelectedNode,
+        long SubContentRevision,
+        string SubNodeName);
+
+    [Fact]
+    public async Task AppStore_AtomicSnapshots_EliminateVersionContentMismatchesAndCrossCollectionTears()
+    {
+        var dir = Path.Combine(_tempDir, "atomic-snap-concurrency");
+        var store = new AppStore(dir);
+
+        // Seed coherent baseline across all collections
+        var sub0 = store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-sync", Name = "Sync Sub", Format = "clash",
+            Nodes = [new ProxyNode { Name = "SubNode-0", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+            Raw = "proxies:\n  - { name: SubNode-0, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-128-gcm, password: pw }\n"
+        });
+        store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "cn-sync", Enabled = true,
+            Node = new ProxyNode { Name = "CN-0", Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }
+        });
+        store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "lr-sync", Name = "Sync Local", Mode = "structured", MatchType = "domain_suffix",
+            Target = "direct", Values = ["lr-0.example.com"], Enabled = true
+        });
+        var crs0 = store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-sync", Name = "Sync CRS", Url = "https://example.com/crs.txt",
+            Target = "direct", Enabled = true, Rules = ["DOMAIN-SUFFIX,crs-0.example.com,DIRECT"]
+        });
+        store.UpdateSettings(s => s.MixedPort = 10000);
+        store.SelectedNode = "sel-0";
+
+        // Part A1: Deterministic BeforeSnapshotLockHookForTest sync-point with interleaved writes + rolled-back failure
+        using (var beforePaused = new ManualResetEventSlim(false))
+        using (var beforeResume = new ManualResetEventSlim(false))
+        {
+            store.BeforeSnapshotLockHookForTest = () =>
+            {
+                beforePaused.Set();
+                Assert.True(beforeResume.Wait(5000));
+            };
+            var readerTask = Task.Run(() => store.CaptureConfigBuildSnapshot());
+            Assert.True(beforePaused.Wait(5000));
+
+            // Writer commits multiple mutations + a failed rolled-back write while reader is paused before lock
+            store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = "cn-sync", Enabled = false,
+                Node = new ProxyNode { Name = "CN-Sync-Off", Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }
+            });
+            store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = "cn-sync", Enabled = true,
+                Node = new ProxyNode { Name = "CN-Sync-On", Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }
+            });
+            store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "lr-sync", Name = "Sync Local", Mode = "structured", MatchType = "domain_suffix",
+                Target = "direct", Values = ["lr-sync-ok.example.com"], Enabled = true
+            });
+            store.BeforePersistIndexHookForTest = () => throw new IOException("Injected persist fault");
+            try
+            {
+                Assert.Throws<IOException>(() => store.SaveLocalRule(new LocalRuleRecord
+                {
+                    Id = "lr-sync", Name = "Sync Local", Mode = "structured", MatchType = "domain_suffix",
+                    Target = "reject", Values = ["lr-rolled-back.example.com"], Enabled = true
+                }));
+            }
+            finally { store.BeforePersistIndexHookForTest = null; }
+
+            var expectedStampAfterSync = store.GetStateVersionStamp();
+            beforeResume.Set();
+            var snap = await readerTask.WaitAsync(TimeSpan.FromSeconds(5));
+            store.BeforeSnapshotLockHookForTest = null;
+
+            Assert.Equal(expectedStampAfterSync, snap.Stamp);
+            Assert.Equal("CN-Sync-On", Assert.Single(snap.EnabledCustomNodes).Node.Name);
+            Assert.Equal(["lr-sync-ok.example.com"], Assert.Single(snap.LocalRules).Values);
+            Assert.DoesNotContain(snap.LocalRules, r => r.Values.Contains("lr-rolled-back.example.com"));
+        }
+
+        // Part A2: Deterministic InsideSnapshotLockHookForTest proves writer cannot tear an in-lock snapshot
+        using (var insidePaused = new ManualResetEventSlim(false))
+        using (var insideResume = new ManualResetEventSlim(false))
+        {
+            store.InsideSnapshotLockHookForTest = () =>
+            {
+                insidePaused.Set();
+                Assert.True(insideResume.Wait(5000));
+            };
+            var desiredTask = Task.Run(() => store.CaptureDesiredStateInputs());
+            Assert.True(insidePaused.Wait(5000));
+
+            var blockedWriter = Task.Run(() => store.UpdateSettings(s => s.MixedPort = 10055));
+            Assert.NotSame(blockedWriter, await Task.WhenAny(blockedWriter, Task.Delay(50))); // Writer blocks until lock releases
+
+            insideResume.Set();
+            var desiredSnap = await desiredTask.WaitAsync(TimeSpan.FromSeconds(5));
+            await blockedWriter.WaitAsync(TimeSpan.FromSeconds(5));
+            store.InsideSnapshotLockHookForTest = null;
+
+            Assert.Equal(10000, desiredSnap.Settings.MixedPort);
+            Assert.Equal(10055, store.GetSettings().MixedPort);
+        }
+
+        // Part B: Continuous multi-thread concurrency stress (>= 36 rapid interleaved writes + injected rollbacks)
+        var curStamp = store.GetStateVersionStamp();
+        var curState = new ExpectedAtomicStoreState(
+            curStamp.StoreEpoch,
+            curStamp.CustomNodesVersion,
+            "CN-Sync-On",
+            store.LocalRulesRevision,
+            "lr-sync-ok.example.com",
+            true,
+            crs0.ContentRevision,
+            "direct",
+            "DOMAIN-SUFFIX,crs-0.example.com,DIRECT",
+            store.SettingsRevision,
+            10055,
+            store.SelectionRevision,
+            "sel-0",
+            sub0.ContentRevision,
+            "SubNode-0");
+
+        var curMutVer = curStamp.StoreMutationVersion;
+        var expectedByMutVer = new ConcurrentDictionary<long, ExpectedAtomicStoreState>();
+        expectedByMutVer[curMutVer] = curState;
+
+        var errors = new ConcurrentQueue<string>();
+        var stopReaders = 0;
+        var configSnapCount = 0;
+        var desiredSnapCount = 0;
+
+        void VerifyDesired(StoreDesiredInputsSnapshot d)
+        {
+            if (!expectedByMutVer.TryGetValue(d.Stamp.StoreMutationVersion, out var exp))
+            {
+                errors.Enqueue($"Desired: unknown StoreMutationVersion={d.Stamp.StoreMutationVersion}");
+                return;
+            }
+            if (d.Stamp.StoreEpoch != exp.StoreEpoch ||
+                d.Stamp.CustomNodesVersion != exp.CustomNodesVersion ||
+                d.HasEnabledCustomNodes != (exp.EnabledCustomNodeName != null) ||
+                d.LocalRulesRevision != exp.LocalRulesRevision ||
+                d.SettingsRevision != exp.SettingsRevision ||
+                d.Settings.MixedPort != exp.MixedPort ||
+                d.SelectionRevision != exp.SelectionRevision ||
+                d.SelectedNode != exp.SelectedNode ||
+                d.ActiveSubMetadata?.ContentRevision != exp.SubContentRevision)
+            {
+                errors.Enqueue($"Desired mismatch at mut={d.Stamp.StoreMutationVersion}: got port={d.Settings.MixedPort}/sel={d.SelectedNode}/cv={d.Stamp.CustomNodesVersion}/hasCn={d.HasEnabledCustomNodes}/lr={d.LocalRulesRevision}");
+                return;
+            }
+            if (exp.CrsEnabled)
+            {
+                if (d.EnabledRuleSetStamps.Count != 1 ||
+                    d.EnabledRuleSetStamps[0].ContentRevision != exp.CrsContentRevision ||
+                    d.EnabledRuleSetStamps[0].Target != exp.CrsTarget)
+                    errors.Enqueue($"Desired CRS stamp mismatch at mut={d.Stamp.StoreMutationVersion}");
+            }
+            else if (d.EnabledRuleSetStamps.Count != 0)
+            {
+                errors.Enqueue($"Desired expected disabled CRS at mut={d.Stamp.StoreMutationVersion}");
+            }
+        }
+
+        void VerifyConfig(StoreConfigBuildSnapshot s)
+        {
+            if (!expectedByMutVer.TryGetValue(s.Stamp.StoreMutationVersion, out var exp))
+            {
+                errors.Enqueue($"Config: unknown StoreMutationVersion={s.Stamp.StoreMutationVersion}");
+                return;
+            }
+            if (s.Stamp.StoreEpoch != exp.StoreEpoch ||
+                s.Stamp.CustomNodesVersion != exp.CustomNodesVersion ||
+                s.LocalRulesRevision != exp.LocalRulesRevision ||
+                s.SettingsRevision != exp.SettingsRevision ||
+                s.Settings.MixedPort != exp.MixedPort ||
+                s.SelectionRevision != exp.SelectionRevision ||
+                s.SelectedNode != exp.SelectedNode ||
+                s.ActiveSub?.ContentRevision != exp.SubContentRevision ||
+                s.ActiveSub?.Nodes.FirstOrDefault()?.Name != exp.SubNodeName)
+            {
+                errors.Enqueue($"Config cross-collection tear at mut={s.Stamp.StoreMutationVersion}");
+                return;
+            }
+            var gotCustomName = s.EnabledCustomNodes.Count == 1 ? s.EnabledCustomNodes[0].Node.Name : null;
+            if ((exp.EnabledCustomNodeName == null && s.EnabledCustomNodes.Count != 0) ||
+                (exp.EnabledCustomNodeName != null && gotCustomName != exp.EnabledCustomNodeName))
+                errors.Enqueue($"Config CustomNodes mismatch at mut={s.Stamp.StoreMutationVersion}: cv={s.Stamp.CustomNodesVersion}, expected={exp.EnabledCustomNodeName}, got={gotCustomName}");
+
+            var gotLocal = s.LocalRules.FirstOrDefault(r => r.Id == "lr-sync")?.Values.FirstOrDefault();
+            if (gotLocal != exp.LocalRuleDomain)
+                errors.Enqueue($"Config LocalRules mismatch at mut={s.Stamp.StoreMutationVersion}: rev={s.LocalRulesRevision}, expected={exp.LocalRuleDomain}, got={gotLocal}");
+
+            if (exp.CrsEnabled)
+            {
+                if (s.EnabledRuleSetStamps.Count != 1 || s.EnabledCustomRuleSets.Count != 1 ||
+                    s.EnabledRuleSetStamps[0].ContentRevision != exp.CrsContentRevision ||
+                    s.EnabledCustomRuleSets[0].ContentRevision != exp.CrsContentRevision ||
+                    s.EnabledCustomRuleSets[0].Target != exp.CrsTarget ||
+                    s.EnabledCustomRuleSets[0].Rules.FirstOrDefault() != exp.CrsRuleLine)
+                    errors.Enqueue($"Config CRS mismatch at mut={s.Stamp.StoreMutationVersion}: expected={exp.CrsRuleLine}, got={s.EnabledCustomRuleSets.FirstOrDefault()?.Rules.FirstOrDefault()}");
+            }
+            else if (s.EnabledRuleSetStamps.Count != 0 || s.EnabledCustomRuleSets.Count != 0)
+            {
+                errors.Enqueue($"Config expected disabled CRS at mut={s.Stamp.StoreMutationVersion}");
+            }
+        }
+
+        var readers = new Task[]
+        {
+            Task.Run(() =>
+            {
+                while (Volatile.Read(ref stopReaders) == 0)
+                {
+                    VerifyConfig(store.CaptureConfigBuildSnapshot());
+                    Interlocked.Increment(ref configSnapCount);
+                }
+            }),
+            Task.Run(() =>
+            {
+                while (Volatile.Read(ref stopReaders) == 0)
+                {
+                    VerifyConfig(store.CaptureConfigBuildSnapshot());
+                    Interlocked.Increment(ref configSnapCount);
+                }
+            }),
+            Task.Run(() =>
+            {
+                while (Volatile.Read(ref stopReaders) == 0)
+                {
+                    VerifyDesired(store.CaptureDesiredStateInputs());
+                    Interlocked.Increment(ref desiredSnapCount);
+                }
+            })
+        };
+
+        // 36 rapid interleaved writes across CustomNodes (enable/disable + rename), LocalRules, CustomRuleSets,
+        // Settings, SelectedNode, Subscription content, plus fault-injected save rollbacks
+        for (var step = 1; step <= 36; step++)
+        {
+            switch (step % 6)
+            {
+                case 0:
+                {
+                    var enable = (step / 6) % 2 == 1;
+                    var nodeName = $"CN-Step-{step}";
+                    var nextState = curState with
+                    {
+                        CustomNodesVersion = curState.CustomNodesVersion + 1,
+                        EnabledCustomNodeName = enable ? nodeName : null
+                    };
+                    expectedByMutVer[curMutVer + 1] = nextState;
+                    store.SaveCustomNode(new CustomNodeRecord
+                    {
+                        Id = "cn-sync", Enabled = enable,
+                        Node = new ProxyNode { Name = nodeName, Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }
+                    });
+                    curMutVer++;
+                    curState = nextState;
+                    break;
+                }
+                case 1:
+                {
+                    var dom = $"lr-step-{step}.example.com";
+                    var nextState = curState with
+                    {
+                        LocalRulesRevision = curState.LocalRulesRevision + 1,
+                        LocalRuleDomain = dom
+                    };
+                    expectedByMutVer[curMutVer + 1] = nextState;
+                    store.SaveLocalRule(new LocalRuleRecord
+                    {
+                        Id = "lr-sync", Name = "Sync Local", Mode = "structured", MatchType = "domain_suffix",
+                        Target = "direct", Values = [dom], Enabled = true
+                    });
+                    curMutVer++;
+                    curState = nextState;
+                    break;
+                }
+                case 2:
+                {
+                    var ruleLine = $"DOMAIN-SUFFIX,crs-step-{step}.example.com,DIRECT";
+                    var target = (step % 12 == 2) ? "proxy" : "direct";
+                    var nextState = curState with
+                    {
+                        CrsEnabled = true,
+                        CrsContentRevision = curState.CrsContentRevision + 1,
+                        CrsTarget = target,
+                        CrsRuleLine = ruleLine
+                    };
+                    expectedByMutVer[curMutVer + 1] = nextState;
+                    store.SaveCustomRuleSet(new HydratedCustomRuleSet
+                    {
+                        Id = "crs-sync", Name = "Sync CRS", Url = "https://example.com/crs.txt",
+                        Target = target, Enabled = true, Rules = [ruleLine]
+                    });
+                    curMutVer++;
+                    curState = nextState;
+                    break;
+                }
+                case 3:
+                {
+                    var port = 10100 + step;
+                    var nextState = curState with
+                    {
+                        SettingsRevision = curState.SettingsRevision + 1,
+                        MixedPort = port
+                    };
+                    expectedByMutVer[curMutVer + 1] = nextState;
+                    store.UpdateSettings(s => s.MixedPort = port);
+                    curMutVer++;
+                    curState = nextState;
+                    break;
+                }
+                case 4:
+                {
+                    var sel = $"sel-step-{step}";
+                    var nextState = curState with
+                    {
+                        SelectionRevision = curState.SelectionRevision + 1,
+                        SelectedNode = sel
+                    };
+                    expectedByMutVer[curMutVer + 1] = nextState;
+                    store.SelectedNode = sel;
+                    curMutVer++;
+                    curState = nextState;
+                    break;
+                }
+                default:
+                {
+                    // Inject a failed write (rollback) first — must NOT advance version or expose uncommitted data
+                    store.BeforePersistIndexHookForTest = () => throw new IOException($"Fault at step {step}");
+                    try
+                    {
+                        if (step % 12 == 5)
+                            Assert.Throws<IOException>(() => store.SaveCustomNode(new CustomNodeRecord
+                            {
+                                Id = "cn-sync", Enabled = true,
+                                Node = new ProxyNode { Name = $"CN-Ghost-{step}", Type = "ss", Server = "9.9.9.9", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }
+                            }));
+                        else
+                            Assert.Throws<IOException>(() => store.SaveLocalRule(new LocalRuleRecord
+                            {
+                                Id = "lr-sync", Name = "Ghost", Mode = "structured", MatchType = "domain_suffix",
+                                Target = "reject", Values = [$"ghost-{step}.example.com"], Enabled = true
+                            }));
+                    }
+                    finally { store.BeforePersistIndexHookForTest = null; }
+                    Assert.Equal(curMutVer, store.StoreMutationVersion);
+
+                    // Then commit a real subscription or CRS enabled toggle
+                    if (step % 12 == 5)
+                    {
+                        var subNode = $"SubNode-{step}";
+                        var nextState = curState with
+                        {
+                            SubContentRevision = curState.SubContentRevision + 1,
+                            SubNodeName = subNode
+                        };
+                        expectedByMutVer[curMutVer + 1] = nextState;
+                        store.SaveSubscription(new HydratedSubscription
+                        {
+                            Id = "sub-sync", Name = "Sync Sub", Format = "clash",
+                            Nodes = [new ProxyNode { Name = subNode, Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+                            Raw = $"proxies:\n  - {{ name: {subNode}, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-128-gcm, password: pw }}\n"
+                        });
+                        curMutVer++;
+                        curState = nextState;
+                    }
+                    else
+                    {
+                        var nextEnabled = !curState.CrsEnabled;
+                        var nextState = curState with { CrsEnabled = nextEnabled };
+                        expectedByMutVer[curMutVer + 1] = nextState;
+                        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-sync", e => e.Enabled = nextEnabled));
+                        curMutVer++;
+                        curState = nextState;
+                    }
+                    break;
+                }
+            }
+        }
+
+        Volatile.Write(ref stopReaders, 1);
+        await Task.WhenAll(readers).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Empty(errors);
+        Assert.True(Volatile.Read(ref configSnapCount) > 0);
+        Assert.True(Volatile.Read(ref desiredSnapCount) > 0);
+        Assert.Equal(0, store.PinnedSnapshotFileCount);
+        _output.WriteLine($"Atomic concurrency verified: 36 writes + 6 rolled-back faults, {configSnapCount} config snapshots, {desiredSnapCount} desired snapshots, 0 tears.");
+    }
+
+    [Fact]
+    public async Task AppStore_CaptureConfigBuildSnapshot_MvccPayloadPinningProtectsConcurrentRetireAndReplace()
+    {
+        var dir = Path.Combine(_tempDir, "mvcc-payload-pinning");
+        var store = new AppStore(dir);
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-pin", Name = "Pin Sub", Format = "clash",
+            Nodes = [new ProxyNode { Name = "PinSub-V1", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+            Raw = "proxies:\n  - { name: PinSub-V1, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-128-gcm, password: pw }\n"
+        });
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-pin", Name = "Pin CRS", Url = "https://example.com/pin.txt",
+            Target = "direct", Enabled = true, Rules = ["DOMAIN-SUFFIX,pin-v1.example.com,DIRECT"]
+        });
+
+        // Force disk hydration of ActiveSub (bypass memory cache)
+        store.TrimMemoryCache();
+        Assert.False(store.HasCachedProfile);
+
+        var v1SubDataPath = Assert.Single(Directory.GetFiles(store.ProfilesDirectory, "*.json"));
+        var v1CrsPath = Assert.Single(Directory.GetFiles(store.RemoteRulesDirectory, "*.json"));
+
+        // Part A: Pause snapshot between lock release and disk hydration while concurrent saves + prune retire v1 payloads
+        using (var paused = new ManualResetEventSlim(false))
+        using (var resume = new ManualResetEventSlim(false))
+        {
+            store.AfterSnapshotLockBeforeHydrateHookForTest = () =>
+            {
+                paused.Set();
+                Assert.True(resume.Wait(5000));
+            };
+
+            var snapTask = Task.Run(() => store.CaptureConfigBuildSnapshot());
+            Assert.True(paused.Wait(5000));
+            Assert.True(store.PinnedSnapshotFileCount >= 2);
+
+            // Advance both rule-set and subscription twice so backup references move to v3 and v1 is retired
+            for (var v = 2; v <= 3; v++)
+            {
+                store.SaveCustomRuleSet(new HydratedCustomRuleSet
+                {
+                    Id = "crs-pin", Name = "Pin CRS", Url = "https://example.com/pin.txt",
+                    Target = "direct", Enabled = true, Rules = [$"DOMAIN-SUFFIX,pin-v{v}.example.com,DIRECT"]
+                });
+                store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "sub-pin", Name = "Pin Sub", Format = "clash",
+                    Nodes = [new ProxyNode { Name = $"PinSub-V{v}", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+                    Raw = $"proxies:\n  - {{ name: PinSub-V{v}, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-128-gcm, password: pw }}\n"
+                });
+            }
+            store.PruneOrphanPayloads();
+
+            // Pinned v1 files MUST still exist on disk despite retirement + PruneOrphanPayloads
+            Assert.True(File.Exists(v1SubDataPath));
+            Assert.True(File.Exists(v1CrsPath));
+
+            resume.Set();
+            var v1Snap = await snapTask.WaitAsync(TimeSpan.FromSeconds(5));
+            store.AfterSnapshotLockBeforeHydrateHookForTest = null;
+
+            Assert.NotNull(v1Snap.ActiveSub);
+            Assert.Equal(1, v1Snap.ActiveSub!.ContentRevision);
+            Assert.Equal("PinSub-V1", Assert.Single(v1Snap.ActiveSub.Nodes).Name);
+            var v1Crs = Assert.Single(v1Snap.EnabledCustomRuleSets);
+            Assert.Equal(1, v1Crs.ContentRevision);
+            Assert.Equal(["DOMAIN-SUFFIX,pin-v1.example.com,DIRECT"], v1Crs.Rules);
+            Assert.Equal(1, Assert.Single(v1Snap.EnabledRuleSetStamps).ContentRevision);
+            Assert.Equal(0, store.PinnedSnapshotFileCount);
+
+            // Deferred cleanup removes retired v1 files once unpinned, while latest v3 remains readable
+            Assert.False(File.Exists(v1SubDataPath));
+            Assert.False(File.Exists(v1CrsPath));
+        }
+
+        // Part B: ReplaceSnapshot while another snapshot is paused between lock and hydrate
+        store.TrimMemoryCache();
+        var epochBeforeReplace = store.StoreEpoch;
+        using (var paused = new ManualResetEventSlim(false))
+        using (var resume = new ManualResetEventSlim(false))
+        {
+            store.AfterSnapshotLockBeforeHydrateHookForTest = () =>
+            {
+                paused.Set();
+                Assert.True(resume.Wait(5000));
+            };
+
+            var preReplaceTask = Task.Run(() => store.CaptureConfigBuildSnapshot());
+            Assert.True(paused.Wait(5000));
+
+            store.ReplaceSnapshot(new BackupData
+            {
+                ActiveSub = "sub-replaced",
+                Selected = AppConstants.SmartGroup,
+                Settings = new AppSettings { MixedPort = 18888 },
+                Subscriptions =
+                [
+                    new HydratedSubscription
+                    {
+                        Id = "sub-replaced", Name = "Replaced", Format = "clash",
+                        Nodes = [new ProxyNode { Name = "Replaced-Node", Type = "ss", Server = "8.8.8.8", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+                        Raw = "proxies:\n  - { name: Replaced-Node, type: ss, server: 8.8.8.8, port: 8388, cipher: aes-128-gcm, password: pw }\n"
+                    }
+                ],
+                CustomRuleSets =
+                [
+                    new HydratedCustomRuleSet
+                    {
+                        Id = "crs-replaced", Name = "Replaced CRS", Url = "https://example.com/rep.txt",
+                        Target = "reject", Enabled = true, Rules = ["DOMAIN-SUFFIX,replaced.example.com,REJECT"]
+                    }
+                ]
+            });
+            Assert.Equal(epochBeforeReplace + 1, store.StoreEpoch);
+
+            resume.Set();
+            var preReplaceSnap = await preReplaceTask.WaitAsync(TimeSpan.FromSeconds(5));
+            store.AfterSnapshotLockBeforeHydrateHookForTest = null;
+
+            Assert.Equal(epochBeforeReplace, preReplaceSnap.Stamp.StoreEpoch);
+            Assert.Equal("sub-pin", preReplaceSnap.ActiveSub!.Id);
+            Assert.Equal("PinSub-V3", Assert.Single(preReplaceSnap.ActiveSub.Nodes).Name);
+            Assert.Equal(["DOMAIN-SUFFIX,pin-v3.example.com,DIRECT"], Assert.Single(preReplaceSnap.EnabledCustomRuleSets).Rules);
+            Assert.Equal(0, store.PinnedSnapshotFileCount);
+        }
+
+        var postReplaceSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(epochBeforeReplace + 1, postReplaceSnap.Stamp.StoreEpoch);
+        Assert.Equal("sub-replaced", postReplaceSnap.ActiveSub!.Id);
+        Assert.Equal("Replaced-Node", Assert.Single(postReplaceSnap.ActiveSub.Nodes).Name);
+        Assert.Equal(["DOMAIN-SUFFIX,replaced.example.com,REJECT"], Assert.Single(postReplaceSnap.EnabledCustomRuleSets).Rules);
+
+        // Part C: Exception during hydrate hook must still unpin cleanly
+        store.TrimMemoryCache();
+        store.AfterSnapshotLockBeforeHydrateHookForTest = () => throw new InvalidOperationException("Simulated hydrate abort");
+        try
+        {
+            Assert.Throws<InvalidOperationException>(() => store.CaptureConfigBuildSnapshot());
+        }
+        finally { store.AfterSnapshotLockBeforeHydrateHookForTest = null; }
+        Assert.Equal(0, store.PinnedSnapshotFileCount);
+    }
+
+    [Fact]
+    public void AppStore_SingleLockSnapshot_ReducesLockHoldAndKeepsDiskHydrationOutsideLock()
+    {
+        var dir = Path.Combine(_tempDir, "snap-before-after-perf");
+        var store = new AppStore(dir);
+
+        var subNodes = Enumerable.Range(0, 100).Select(i => new ProxyNode
+        {
+            Name = $"SubNode-{i:D3}", Type = "ss", Server = $"s{i}.example.com", Port = 8388,
+            Cipher = "aes-256-gcm", Password = $"pw-{i:D3}"
+        }).ToList();
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "perf-sub", Name = "Perf Sub", Format = "clash", Nodes = subNodes, Raw = "proxies: []\n"
+        });
+        for (var i = 0; i < 50; i++)
+            store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = $"perf-cn-{i:D2}", Enabled = i % 5 != 0,
+                Node = new ProxyNode { Name = $"Custom-{i:D2}", Type = "ss", Server = $"c{i}.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }
+            });
+        for (var i = 0; i < 60; i++)
+            store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = $"perf-lr-{i:D2}", Name = $"Rule {i}", Mode = "structured", MatchType = "domain_suffix",
+                Target = i % 2 == 0 ? "direct" : "proxy", Values = [$"svc{i}-a.example.com", $"svc{i}-b.example.com"], Enabled = true
+            });
+        for (var i = 0; i < 5; i++)
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = $"perf-crs-{i}", Name = $"CRS {i}", Url = $"https://example.com/crs-{i}.txt",
+                Target = "direct", Enabled = true,
+                Rules = [.. Enumerable.Range(0, 200).Select(j => $"DOMAIN-SUFFIX,r{i}-{j}.example.com,DIRECT")]
+            });
+
+        AppStore.EnableTransactionTimingForTest = true;
+        try
+        {
+            // 1. Prove disk hydration / external work stays strictly OUTSIDE _gate
+            store.TrimMemoryCache();
+            store.AfterSnapshotLockBeforeHydrateHookForTest = () => Thread.Sleep(25);
+            double outsideTotalMs;
+            StoreConfigBuildSnapshot outsideSnap;
+            try
+            {
+                var t0 = Stopwatch.GetTimestamp();
+                outsideSnap = store.CaptureConfigBuildSnapshot();
+                outsideTotalMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            }
+            finally { store.AfterSnapshotLockBeforeHydrateHookForTest = null; }
+            Assert.True(outsideTotalMs >= 20.0);
+            Assert.True(outsideSnap.LockHoldMs < 10.0, $"Expected LockHoldMs < 10 ms, got {outsideSnap.LockHoldMs:0.000} ms");
+
+            // 2. Compare legacy multi-lock sequential read vs single-lock CaptureConfigBuildSnapshot (uncached & cached)
+            const int warmup = 3, runs = 15;
+            double legacyUncachedTotalMs = 0, singleUncachedLockHoldMs = 0, singleUncachedLockWaitMs = 0, singleUncachedTotalMs = 0;
+            long legacyUncachedAlloc = 0, singleUncachedAlloc = 0;
+            double desiredTotalMs = 0;
+            long desiredAlloc = 0;
+
+            void LegacyMultiLockRead()
+            {
+                var activeId = store.ActiveSubId;
+                _ = store.GetSubscription(activeId);
+                _ = store.CustomNodesVersion;
+                _ = store.ListCustomNodes().Where(static c => c.Enabled).ToList();
+                _ = store.LocalRulesRevision;
+                _ = store.ListLocalRules();
+                _ = store.GetAllHydratedCustomRuleSets(true);
+                _ = store.GetSettings();
+                _ = store.SelectedNode;
+                _ = store.GetNodeOverride();
+            }
+
+            for (var i = 0; i < warmup; i++)
+            {
+                store.TrimMemoryCache();
+                LegacyMultiLockRead();
+                store.TrimMemoryCache();
+                _ = store.CaptureConfigBuildSnapshot();
+                _ = store.CaptureDesiredStateInputs();
+            }
+
+            for (var i = 0; i < runs; i++)
+            {
+                store.TrimMemoryCache();
+                var a0 = GC.GetAllocatedBytesForCurrentThread();
+                var t0 = Stopwatch.GetTimestamp();
+                LegacyMultiLockRead();
+                legacyUncachedTotalMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                legacyUncachedAlloc += Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - a0);
+
+                store.TrimMemoryCache();
+                var a1 = GC.GetAllocatedBytesForCurrentThread();
+                var t1 = Stopwatch.GetTimestamp();
+                var snap = store.CaptureConfigBuildSnapshot();
+                singleUncachedTotalMs += Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
+                singleUncachedAlloc += Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - a1);
+                singleUncachedLockHoldMs += snap.LockHoldMs;
+                singleUncachedLockWaitMs += snap.LockWaitMs;
+
+                var a2 = GC.GetAllocatedBytesForCurrentThread();
+                var t2 = Stopwatch.GetTimestamp();
+                var desired = store.CaptureDesiredStateInputs();
+                desiredTotalMs += Stopwatch.GetElapsedTime(t2).TotalMilliseconds;
+                desiredAlloc += Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - a2);
+                Assert.Equal(5, desired.EnabledRuleSetStamps.Count);
+            }
+
+            var avgLegacyMs = legacyUncachedTotalMs / runs;
+            var avgSingleLockHoldMs = singleUncachedLockHoldMs / runs;
+            var avgSingleLockWaitMs = singleUncachedLockWaitMs / runs;
+            var avgSingleTotalMs = singleUncachedTotalMs / runs;
+            var avgLegacyKb = (legacyUncachedAlloc / (double)runs) / 1024.0;
+            var avgSingleKb = (singleUncachedAlloc / (double)runs) / 1024.0;
+            var avgDesiredMs = desiredTotalMs / runs;
+            var avgDesiredKb = (desiredAlloc / (double)runs) / 1024.0;
+
+            _output.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                "Before(MultiLock Uncached): Total={0:0.000}ms (all disk reads inside lock), Alloc={1:0.0}KB | " +
+                "After(SingleLock Uncached): LockWait={2:0.000}ms, LockHold={3:0.000}ms, Total={4:0.000}ms, Alloc={5:0.0}KB | " +
+                "DesiredInputs(ZeroIO): Total={6:0.000}ms, Alloc={7:0.0}KB",
+                avgLegacyMs, avgLegacyKb, avgSingleLockWaitMs, avgSingleLockHoldMs, avgSingleTotalMs, avgSingleKb,
+                avgDesiredMs, avgDesiredKb));
+
+            // Single-lock hold excludes disk hydration so LockHold << total hydration latency, and DesiredInputs allocates far less
+            Assert.True(avgSingleLockHoldMs < avgLegacyMs,
+                $"Expected single-lock LockHold ({avgSingleLockHoldMs:0.000}ms) < legacy multi-lock ({avgLegacyMs:0.000}ms)");
+            Assert.True(avgDesiredKb < avgSingleKb / 4.0,
+                $"Expected CaptureDesiredStateInputs alloc ({avgDesiredKb:0.1}KB) << full snapshot ({avgSingleKb:0.1}KB)");
+        }
+        finally
+        {
+            AppStore.EnableTransactionTimingForTest = false;
+        }
     }
 
     public void Dispose()

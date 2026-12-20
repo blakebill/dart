@@ -90,7 +90,10 @@ public sealed record RecoveryObservation(
     string? AppliedConfigHash,
     bool? AppliedEnableTun,
     bool LastRunning,
-    bool HasEffectiveProfile);
+    bool HasEffectiveProfile,
+    string? ActualBackupManifestToken = null,
+    bool IsStoreTrulyEmpty = false,
+    bool BackupPayloadFilesHealthy = true);
 public sealed record RecoveryStateSnapshot(
     RecoveryHealthState State,
     int PendingCount,
@@ -152,8 +155,8 @@ public static class RecoveryEvaluator {
         new(StartupRecoveryDecisionKind.KeepPendingApply, false, false, null, null, null, null, IsInFlight: true);
     private static StartupRecoveryDecision CleanTemp(RecoveryEntryPoint ep) =>
         new(StartupRecoveryDecisionKind.CleanTempAndComplete, CanMutate(ep), true, null, null, null, null);
-    private static StartupRecoveryDecision Verified(RecoveryEntryPoint ep) =>
-        new(StartupRecoveryDecisionKind.CompleteVerified, CanMutate(ep), true, null, null, null, null);
+    private static StartupRecoveryDecision Verified(RecoveryEntryPoint ep, string? noteEn = null, string? noteZh = null) =>
+        new(StartupRecoveryDecisionKind.CompleteVerified, CanMutate(ep), true, null, null, noteEn, noteZh);
     private static StartupRecoveryDecision ContinueRollbackOrKeep(
         PendingTransactionRecord rec, RecoveryEntryPoint ep, string? targetId, string op, bool canRetry = true) {
         if (CanMutate(ep))
@@ -245,8 +248,7 @@ public static class RecoveryEvaluator {
                 $"未提交的「{opLabel}」配置版本哈希与基线不一致。");
         }
         if (EqIc(op, "RestoreBackup")) {
-            var baselineOk = (Blank(rec.PreviousValue) || Eq(obs.CurrentActiveSubId, rec.PreviousValue))
-                && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision));
+            var baselineOk = IsRestoreBackupPreviousBaselineIntact(rec, obs, allowBlankPreviousValueMatchAny: true);
             return baselineOk ? CleanTemp(ep) : KeepRecovery(rec,
                 $"Baseline state could not be verified for uncommitted '{opLabel}'.",
                 $"无法验证未提交的「{opLabel}」基线状态。");
@@ -317,47 +319,8 @@ public static class RecoveryEvaluator {
                 $"「{opLabel}」（{phase}）的当前活动配置或版本与预期不一致。", canRetry: HasText(rec.TargetValue));
         }
 
-        if (EqIc(op, "RestoreBackup")) {
-            if (!obs.AllProtectedFilesPresent)
-                return KeepRecovery(rec,
-                    $"Protected backup file '{obs.MissingProtectedFile ?? "unknown"}' is missing for '{opLabel}' ({phase}).",
-                    $"「{opLabel}」（{phase}）所需的受保护备份文件「{obs.MissingProtectedFile ?? "未知"}」缺失。");
-            if (rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId))
-                return KeepRecovery(rec,
-                    $"No active profile was found while recovering '{opLabel}' ({phase}).",
-                    $"恢复「{opLabel}」（{phase}）时未检测到当前活动配置。");
-            if (obs.ActiveProfileReadState is ResourceReadState.ReadError or ResourceReadState.Missing)
-                return ReadStateFailure(rec, obs.ActiveProfileReadState, "Active profile payload", "当前配置载荷",
-                    $"recovering '{opLabel}' ({phase})", $"恢复「{opLabel}」（{phase}）");
-            var idOk = Blank(rec.TargetValue)
-                ? !rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId)
-                : Eq(obs.CurrentActiveSubId, rec.TargetValue);
-            var revOk = HasText(rec.TargetValue)
-                ? (isRecoveryReq
-                    ? HasText(rec.TargetRevision) && Eq(obs.CurrentActiveConfigHash, rec.TargetRevision)
-                    : Blank(rec.TargetRevision) || Eq(obs.CurrentActiveConfigHash, rec.TargetRevision))
-                : (isRecoveryReq
-                    ? HasText(rec.TargetRevision)
-                    : Blank(rec.TargetRevision) || EqIc(rec.TargetRevision, "empty-store"));
-            var diskTargetOk = idOk && revOk;
-            var needsRt = (isRecoveryReq || obs.IsCoreRunning) && (HasText(rec.TargetValue) || obs.HasEffectiveProfile);
-            var expectedAppliedId = HasText(rec.TargetValue) ? rec.TargetValue : DartController.CustomOnlyProfileId;
-            var rtOk = !needsRt || (obs.IsCoreRunning && Eq(obs.AppliedProfileId, expectedAppliedId)
-                && (!HasText(rec.TargetValue) || Blank(rec.TargetRevision) || Eq(obs.AppliedConfigHash, rec.TargetRevision)));
-            if (diskTargetOk && rtOk) return Verified(ep);
-            if (isApplying && !obs.IsCoreRunning) {
-                var prevIntact = (Blank(rec.PreviousValue) ? Blank(obs.CurrentActiveSubId) : Eq(obs.CurrentActiveSubId, rec.PreviousValue))
-                    && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision));
-                if (prevIntact) return CleanTemp(ep);
-            }
-            if (diskTargetOk && needsRt && !rtOk)
-                return KeepRecovery(rec,
-                    $"Restored backup is committed on disk but not yet verified in the running core for '{opLabel}' ({phase}).",
-                    $"「{opLabel}」（{phase}）已提交到磁盘，但尚未在运行内核中验证生效。", canRetry: true);
-            return KeepRecovery(rec,
-                $"Restored profile ID or version hash did not match expected backup target for '{opLabel}' ({phase}).",
-                $"「{opLabel}」（{phase}）恢复后的配置 ID 或版本哈希与目标备份不一致。");
-        }
+        if (EqIc(op, "RestoreBackup"))
+            return EvaluateRestoreBackupApplyingCommittedOrRecovery(rec, obs, ep, phase, opLabel, isRecoveryReq, isApplying);
 
         if (EqIc(op, "SaveRawSubscription")) {
             if (Blank(obs.CurrentActiveSubId) && rec.RequiresActiveProfile)
@@ -502,11 +465,14 @@ public static class RecoveryEvaluator {
                 $"回滚「{opLabel}」时原配置快照不可用或版本不匹配。", canRetry: diskPrevOk && !rtPrevOk);
         }
         if (EqIc(op, "RestoreBackup")) {
+            var prevHasManifest = BackupManifestVerifier.TryParse(rec.PreviousRevision, out _);
             var diskOk = SameOpt(obs.CurrentActiveSubId, rec.PreviousValue)
                 && (Blank(rec.PreviousValue)
-                    ? !rec.RequiresActiveProfile
+                    ? (prevHasManifest
+                        ? IsRestoreBackupPreviousBaselineIntact(rec, obs, allowBlankPreviousValueMatchAny: false)
+                        : !rec.RequiresActiveProfile && Blank(rec.PreviousRevision))
                     : obs.ActiveProfileReadState == ResourceReadState.Readable
-                        && (Blank(rec.PreviousRevision) || Eq(obs.CurrentActiveConfigHash, rec.PreviousRevision)));
+                        && IsRestoreBackupPreviousBaselineIntact(rec, obs, allowBlankPreviousValueMatchAny: false));
             var rtOk = !obs.IsCoreRunning || SameOpt(obs.AppliedProfileId, rec.PreviousValue);
             return diskOk && rtOk ? Verified(ep) : KeepRecovery(rec,
                 $"Backup rollback for '{opLabel}' is incomplete and requires manual recovery.",
@@ -536,6 +502,202 @@ public static class RecoveryEvaluator {
         return geoOk ? Verified(ep) : KeepRecovery(rec,
             $"GeoData file is still invalid or mismatched after rollback for '{opLabel}'.",
             $"「{opLabel}」回滚后 GeoData 文件仍然无效或校验值不匹配。", canRetry: true);
+    }
+
+    private enum RestoreBackupRevisionKind { Empty, ManifestV1, EmptyStore, LegacySha256, UnknownOrMalformed }
+
+    private static RestoreBackupRevisionKind ClassifyRestoreBackupRevision(
+        string? raw, out BackupManifest? manifest, out string? trimmed) {
+        manifest = null;
+        trimmed = raw?.Trim();
+        if (Blank(trimmed)) return RestoreBackupRevisionKind.Empty;
+        if (BackupManifestVerifier.TryParse(trimmed, out manifest)) return RestoreBackupRevisionKind.ManifestV1;
+        if (EqIc(trimmed, "empty-store")) return RestoreBackupRevisionKind.EmptyStore;
+        if (BackupManifestVerifier.IsExactHex(trimmed.AsSpan(), 64)) return RestoreBackupRevisionKind.LegacySha256;
+        return RestoreBackupRevisionKind.UnknownOrMalformed;
+    }
+
+    private static bool IsRestoreBackupPreviousBaselineIntact(
+        PendingTransactionRecord rec, RecoveryObservation obs, bool allowBlankPreviousValueMatchAny) {
+        var idOk = Blank(rec.PreviousValue)
+            ? (allowBlankPreviousValueMatchAny || Blank(obs.CurrentActiveSubId))
+            : Eq(obs.CurrentActiveSubId, rec.PreviousValue) && obs.ActiveProfileReadState == ResourceReadState.Readable;
+        if (!idOk) return false;
+        if (Blank(rec.PreviousRevision)) return true;
+        if (BackupManifestVerifier.TryParse(rec.PreviousRevision, out var expPrev))
+            return obs.BackupPayloadFilesHealthy
+                && BackupManifestVerifier.TryParse(obs.ActualBackupManifestToken, out var actPrev)
+                && expPrev == actPrev;
+        if (EqIc(rec.PreviousRevision.Trim(), "empty-store"))
+            return Blank(obs.CurrentActiveSubId) && !obs.HasEffectiveProfile
+                && obs.IsStoreTrulyEmpty && obs.BackupPayloadFilesHealthy;
+        return HasText(obs.CurrentActiveConfigHash) && EqIc(obs.CurrentActiveConfigHash, rec.PreviousRevision.Trim());
+    }
+
+    internal static bool CanRetryRestoreBackupApply(PendingTransactionRecord rec, RecoveryObservation obs) {
+        ArgumentNullException.ThrowIfNull(rec);
+        ArgumentNullException.ThrowIfNull(obs);
+        if (!obs.AllProtectedFilesPresent || !obs.BackupPayloadFilesHealthy) return false;
+        if (!HasText(rec.TargetValue) && !obs.HasEffectiveProfile) return false;
+        if (rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId)) return false;
+        if (obs.ActiveProfileReadState is ResourceReadState.ReadError or ResourceReadState.Missing) return false;
+        var kind = ClassifyRestoreBackupRevision(rec.TargetRevision, out var expectedManifest, out var rev);
+        var idOk = Blank(rec.TargetValue)
+            ? !rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId)
+            : Eq(obs.CurrentActiveSubId, rec.TargetValue) && obs.ActiveProfileReadState == ResourceReadState.Readable;
+        if (!idOk) return false;
+        if (kind == RestoreBackupRevisionKind.ManifestV1 && expectedManifest != null)
+            return BackupManifestVerifier.TryParse(obs.ActualBackupManifestToken, out var actualManifest)
+                && actualManifest != null
+                && BackupManifestVerifier.GetMismatchedSections(expectedManifest, actualManifest, obs.BackupPayloadFilesHealthy).Count == 0;
+        if (kind == RestoreBackupRevisionKind.LegacySha256 && HasText(rec.TargetValue) && rev != null)
+            return HasText(obs.CurrentActiveConfigHash) && EqIc(obs.CurrentActiveConfigHash, rev);
+        return false;
+    }
+
+    private static StartupRecoveryDecision EvaluateRestoreBackupApplyingCommittedOrRecovery(
+        PendingTransactionRecord rec, RecoveryObservation obs, RecoveryEntryPoint ep,
+        string phase, string opLabel, bool isRecoveryReq, bool isApplying) {
+        if (!obs.AllProtectedFilesPresent)
+            return KeepRecovery(rec,
+                $"Protected backup file '{obs.MissingProtectedFile ?? "unknown"}' is missing for '{opLabel}' ({phase}).",
+                $"「{opLabel}」（{phase}）所需的受保护备份文件「{obs.MissingProtectedFile ?? "未知"}」缺失。");
+
+        var kind = ClassifyRestoreBackupRevision(rec.TargetRevision, out var expectedManifest, out var rev);
+        if (kind == RestoreBackupRevisionKind.UnknownOrMalformed
+            || (kind == RestoreBackupRevisionKind.LegacySha256 && Blank(rec.TargetValue))) {
+            var badTok = HasText(rev) ? rev : "unknown";
+            return KeepRecovery(rec,
+                $"Unrecognized or invalid backup target revision '{badTok}' for '{opLabel}' ({phase}).",
+                $"「{opLabel}」（{phase}）的目标备份校验标记「{badTok}」无效或不受支持。", canRetry: false);
+        }
+
+        if (kind == RestoreBackupRevisionKind.Empty) {
+            if (isApplying && !obs.IsCoreRunning
+                && (HasText(rec.PreviousValue) || HasText(rec.PreviousRevision))
+                && IsRestoreBackupPreviousBaselineIntact(rec, obs, allowBlankPreviousValueMatchAny: false))
+                return CleanTemp(ep);
+            return KeepRecovery(rec,
+                $"Legacy backup restore record is missing target revision evidence for '{opLabel}' ({phase}).",
+                $"旧版「{opLabel}」（{phase}）记录缺少目标版本校验依据，无法自动确认已完成。", canRetry: false);
+        }
+
+        var canFallbackPrev = isApplying && !obs.IsCoreRunning
+            && (HasText(rec.PreviousValue) || HasText(rec.PreviousRevision))
+            && IsRestoreBackupPreviousBaselineIntact(rec, obs, allowBlankPreviousValueMatchAny: false);
+
+        if (obs.ActiveProfileReadState is ResourceReadState.ReadError or ResourceReadState.Missing)
+            return ReadStateFailure(rec, obs.ActiveProfileReadState, "Active profile payload", "当前配置载荷",
+                $"recovering '{opLabel}' ({phase})", $"恢复「{opLabel}」（{phase}）");
+
+        var proxyAndTunOk = obs.SystemProxyHealedOk && !obs.HasUnrestoredSystemProxyOwnership
+            && !(obs.CurrentEnableTun && obs.SystemProxyOn);
+
+        if (kind == RestoreBackupRevisionKind.EmptyStore) {
+            var emptyOk = Blank(rec.TargetValue) && !rec.RequiresActiveProfile
+                && Blank(obs.CurrentActiveSubId) && !obs.HasEffectiveProfile
+                && obs.IsStoreTrulyEmpty && obs.BackupPayloadFilesHealthy
+                && obs.AllProtectedFilesPresent && !obs.IsCoreRunning && proxyAndTunOk;
+            if (emptyOk) return Verified(ep);
+            if (canFallbackPrev) return CleanTemp(ep);
+            if (!obs.BackupPayloadFilesHealthy)
+                return KeepRecovery(rec,
+                    $"Backup payload files failed integrity verification (files) for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）的备份载荷文件完整性校验失败（files）。", canRetry: false);
+            if (!obs.IsStoreTrulyEmpty || HasText(obs.CurrentActiveSubId) || obs.HasEffectiveProfile)
+                return KeepRecovery(rec,
+                    $"Target backup expects an empty store, but store data still exists for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）预期为空库，但当前仍存在订阅、节点或规则数据。", canRetry: false);
+            if (obs.IsCoreRunning)
+                return KeepRecovery(rec,
+                    $"Target backup expects an empty store, but the core is still running for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）预期为空库，但内核仍在运行。", canRetry: false);
+            return KeepRecovery(rec,
+                $"Empty-store backup target verification failed for '{opLabel}' ({phase}).",
+                $"「{opLabel}」（{phase}）的空库目标状态校验未通过。", canRetry: false);
+        }
+
+        if (rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId)) {
+            if (canFallbackPrev) return CleanTemp(ep);
+            return KeepRecovery(rec,
+                $"No active profile was found while recovering '{opLabel}' ({phase}).",
+                $"恢复「{opLabel}」（{phase}）时未检测到当前活动配置。");
+        }
+
+        var idOk = Blank(rec.TargetValue)
+            ? !rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId)
+            : Eq(obs.CurrentActiveSubId, rec.TargetValue) && obs.ActiveProfileReadState == ResourceReadState.Readable;
+        var hasRunnableTarget = HasText(rec.TargetValue) || obs.HasEffectiveProfile;
+        var expectedAppliedId = HasText(rec.TargetValue) ? rec.TargetValue : DartController.CustomOnlyProfileId;
+        var tunRtOk = !obs.AppliedEnableTun.HasValue || obs.AppliedEnableTun.Value == obs.CurrentEnableTun;
+
+        if (kind == RestoreBackupRevisionKind.ManifestV1 && expectedManifest != null) {
+            if (!BackupManifestVerifier.TryParse(obs.ActualBackupManifestToken, out var actualManifest) || actualManifest == null) {
+                if (canFallbackPrev) return CleanTemp(ep);
+                return KeepRecovery(rec,
+                    $"Actual on-disk backup manifest could not be verified (files) for '{opLabel}' ({phase}).",
+                    $"无法核验「{opLabel}」（{phase}）的磁盘备份清单（files）。", canRetry: false);
+            }
+            var mismatched = BackupManifestVerifier.GetMismatchedSections(
+                expectedManifest, actualManifest, obs.BackupPayloadFilesHealthy);
+            if (!idOk || mismatched.Count > 0) {
+                if (canFallbackPrev) return CleanTemp(ep);
+                if (mismatched.Count > 0) {
+                    var sections = string.Join(", ", mismatched);
+                    return KeepRecovery(rec,
+                        $"Restored backup manifest mismatch in section(s): {sections} for '{opLabel}' ({phase}).",
+                        $"「{opLabel}」（{phase}）恢复后的备份清单校验不匹配，差异项：{sections}。", canRetry: false);
+                }
+                return KeepRecovery(rec,
+                    $"Restored active profile ID did not match expected backup target for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）恢复后的活动配置 ID 与目标备份不一致。", canRetry: false);
+            }
+            if (!proxyAndTunOk)
+                return KeepRecovery(rec,
+                    $"System proxy and TUN state conflict while verifying '{opLabel}' ({phase}).",
+                    $"验证「{opLabel}」（{phase}）时系统代理与 TUN 状态冲突。", canRetry: hasRunnableTarget);
+            if (!hasRunnableTarget)
+                return !obs.IsCoreRunning ? Verified(ep) : KeepRecovery(rec,
+                    $"Restored backup has no runnable profile, but core is still running for '{opLabel}' ({phase}).",
+                    $"「{opLabel}」（{phase}）恢复后无活动可运行配置，但内核仍在运行。", canRetry: false);
+            var needsRt = isRecoveryReq || obs.IsCoreRunning;
+            var hashRtOk = !HasText(rec.TargetValue)
+                || (HasText(obs.CurrentActiveConfigHash) && EqIc(obs.AppliedConfigHash, obs.CurrentActiveConfigHash));
+            var rtOk = !needsRt || (obs.IsCoreRunning && Eq(obs.AppliedProfileId, expectedAppliedId) && hashRtOk && tunRtOk);
+            if (rtOk) return Verified(ep);
+            return KeepRecovery(rec,
+                $"Restored backup is committed on disk but not yet verified in the running core for '{opLabel}' ({phase}).",
+                $"「{opLabel}」（{phase}）已提交到磁盘，但尚未在运行内核中验证生效。", canRetry: true);
+        }
+
+        // Legacy 64-hex active-subscription-only record (HasText(rec.TargetValue) guaranteed above)
+        var legacyDiskOk = idOk && obs.BackupPayloadFilesHealthy
+            && HasText(obs.CurrentActiveConfigHash) && EqIc(obs.CurrentActiveConfigHash, rev);
+        if (!legacyDiskOk) {
+            if (canFallbackPrev) return CleanTemp(ep);
+            if (!obs.BackupPayloadFilesHealthy)
+                return KeepRecovery(rec,
+                    $"Backup payload files failed integrity verification (files) for legacy '{opLabel}' ({phase}).",
+                    $"旧版「{opLabel}」（{phase}）的备份载荷文件完整性校验失败（files）。", canRetry: false);
+            return KeepRecovery(rec,
+                $"Restored profile ID or legacy active-profile hash did not match target for '{opLabel}' ({phase}).",
+                $"「{opLabel}」（{phase}）恢复后的活动配置 ID 或旧版配置哈希与目标不一致。", canRetry: false);
+        }
+        if (!proxyAndTunOk)
+            return KeepRecovery(rec,
+                $"System proxy and TUN state conflict while verifying legacy '{opLabel}' ({phase}).",
+                $"验证旧版「{opLabel}」（{phase}）时系统代理与 TUN 状态冲突。", canRetry: true);
+        var legacyNeedsRt = isRecoveryReq || obs.IsCoreRunning;
+        var legacyRtOk = !legacyNeedsRt
+            || (obs.IsCoreRunning && Eq(obs.AppliedProfileId, rec.TargetValue)
+                && EqIc(obs.AppliedConfigHash, rev) && tunRtOk);
+        if (legacyRtOk)
+            return Verified(ep,
+                "Legacy active-profile hash verified (active subscription only; non-active backup sections were not verified).",
+                "已按旧版活动配置哈希完成部分校验（仅核验活动订阅，未核验非活动备份数据）。");
+        return KeepRecovery(rec,
+            $"Legacy restored active profile is saved on disk but not yet verified in the running core for '{opLabel}' ({phase}).",
+            $"旧版「{opLabel}」（{phase}）的活动配置已落盘，但尚未在运行内核中验证生效。", canRetry: true);
     }
 }
 
@@ -667,7 +829,8 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
                     if (transactions.TryCompleteVerified(rec.TransactionId, rec.Phase, rec.TargetValue, rec.TargetRevision,
                         out var changed, out var ioErr)) {
                         completedAny = true;
-                        log?.Invoke($"Recovery ({entryPoint}) reconciled {rec.OperationType} ({rec.Phase}) -> {decision.Kind}.");
+                        var detail = HasText(decision.DiagnosticMessageEn) ? $" ({decision.DiagnosticMessageEn})" : "";
+                        log?.Invoke($"Recovery ({entryPoint}) reconciled {rec.OperationType} ({rec.Phase}) -> {decision.Kind}.{detail}");
                     } else if (HasText(ioErr)) {
                         ioErrSeen ??= ioErr;
                         var en = $"Failed to persist completion for '{rec.OperationType}': {ioErr}";

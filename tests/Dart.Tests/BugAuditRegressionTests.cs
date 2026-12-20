@@ -4237,7 +4237,8 @@ public sealed class BugAuditRegressionTests : IDisposable
                 Assert.Equal("RestoreBackup", rec.OperationType);
                 Assert.Equal("RecoveryRequired", rec.Phase);
                 Assert.Equal("b5-backup-target", rec.TargetValue);
-                Assert.Equal(expectedBackupHash, rec.TargetRevision);
+                Assert.StartsWith("bm1:", rec.TargetRevision, StringComparison.Ordinal);
+                Assert.Equal(BackupManifestVerifier.ComputeFromStore(ctrl.Store).ManifestToken, rec.TargetRevision);
                 Assert.True(rec.RequiresActiveProfile);
                 Assert.False(string.IsNullOrWhiteSpace(rec.FailureReason));
                 Assert.Equal(0, rec.RetryCount);
@@ -4303,6 +4304,470 @@ public sealed class BugAuditRegressionTests : IDisposable
                 Assert.Equal(RuntimeConsistencyState.Synced, ctrl3.ConsistencyState);
                 Assert.Equal("healthy", ctrl3.CaptureRuntimeStatusSnapshotSync().RecoveryState);
             }
+        }
+    }
+
+    [Fact]
+    public async Task RestoreBackup_Issue21_ConsecutiveStartups_PreserveJournalAndProtectedFiles_UntilLegitimateRecovery()
+    {
+        // A. "wrong-revision" and empty TargetRevision in RecoveryRequired / CommittedIndex with no active sub
+        // MUST preserve BOTH journal record AND ProtectedFiles across 2 consecutive startups + PruneOrphanPayloads.
+        foreach (var (caseName, targetRev, initialPhase) in new[]
+        {
+            ("wrong-rev-recreq", "wrong-revision", "RecoveryRequired"),
+            ("wrong-rev-committed", "wrong-revision", "CommittedIndex"),
+            ("empty-rev-committed", "", "CommittedIndex"),
+            ("empty-rev-recreq", "", "RecoveryRequired")
+        })
+        {
+            var dir = Path.Combine(_tempDir, $"i21-{caseName}");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var proxy = new FileBackedSystemProxyBackend(Path.Combine(_tempDir, $"i21-{caseName}-proxy.json"));
+            Directory.CreateDirectory(dir);
+            var protectedName = $"keep-{caseName}.json";
+            string protectedPath;
+            string txId;
+
+            using (var seed = new DartController(dir, emptyBin, proxy))
+            {
+                seed.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+                protectedPath = Path.Combine(seed.Store.ProfilesDirectory, protectedName);
+                File.WriteAllText(protectedPath, """{"protected":true}""");
+                txId = seed.Transactions.Begin(
+                    operationType: "RestoreBackup",
+                    resourceId: null,
+                    previousValue: null,
+                    targetValue: null,
+                    phase: initialPhase,
+                    protectedFiles: [protectedName],
+                    targetRevision: targetRev,
+                    requiresActiveProfile: false).TransactionId;
+            }
+
+            // 2 consecutive startups + PruneOrphanPayloads + manual reconcile + manual retry must keep journal & protected file
+            for (var boot = 1; boot <= 2; boot++)
+            {
+                using var ctrl = new DartController(dir, emptyBin, proxy);
+                await ctrl.ReconcileStartupConsistencyAsync();
+                ctrl.Store.PruneOrphanPayloads();
+                var kept = Assert.Single(ctrl.Transactions.ListPending());
+                Assert.Equal(txId, kept.TransactionId);
+                Assert.Equal("RecoveryRequired", kept.Phase);
+                Assert.Equal(0, kept.RetryCount);
+                Assert.True(File.Exists(protectedPath), $"Boot {boot}: Protected file must survive for {caseName}.");
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.RecoveryRequired, ctrl.RecoverySummary.State);
+
+                var manual = await ctrl.ReconcilePendingRecoveryAsync();
+                Assert.Equal(RecoveryHealthState.RecoveryRequired, manual.State);
+                Assert.Single(ctrl.Transactions.ListPending());
+
+                var retry = await ctrl.RetryPendingRecoveryTransactionAsync(txId);
+                Assert.Equal(RecoveryHealthState.RecoveryRequired, retry.State);
+                Assert.Single(ctrl.Transactions.ListPending());
+                Assert.True(File.Exists(protectedPath));
+            }
+        }
+
+        // B. "empty-store" MUST be rejected when custom nodes / local rules / custom rule-sets exist (no active sub),
+        // and complete cleanly only once the store is genuinely empty.
+        {
+            var dir = Path.Combine(_tempDir, "i21-empty-store-nonempty-data");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var proxy = new FileBackedSystemProxyBackend(Path.Combine(_tempDir, "i21-empty-store-proxy.json"));
+            Directory.CreateDirectory(dir);
+            string txRecReq, txCommitted;
+            using (var ctrl = new DartController(dir, emptyBin, proxy))
+            {
+                ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+                ctrl.Store.SaveLocalRule(new LocalRuleRecord
+                {
+                    Id = "lr-only", Name = "Only Local Rule", Mode = "structured",
+                    MatchType = "domain_suffix", Target = "direct", Values = ["only.example"], Enabled = true
+                });
+                txRecReq = ctrl.Transactions.Begin("RestoreBackup", null, null, null, "RecoveryRequired",
+                    targetRevision: "empty-store", requiresActiveProfile: false).TransactionId;
+                txCommitted = ctrl.Transactions.Begin("RestoreBackup", null, null, null, "CommittedIndex",
+                    targetRevision: "empty-store", requiresActiveProfile: false).TransactionId;
+
+                await ctrl.ReconcileStartupConsistencyAsync();
+                Assert.Equal(2, ctrl.Transactions.ListPending().Count);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+
+                // Remove local rule -> now truly empty -> reconcile completes both cleanly & stays healthy on repeat
+                Assert.True(ctrl.Store.RemoveLocalRule("lr-only"));
+                var healthy = await ctrl.ReconcilePendingRecoveryAsync();
+                Assert.Equal(RecoveryHealthState.Healthy, healthy.State);
+                Assert.Empty(ctrl.Transactions.ListPending());
+                var repeat = await ctrl.ReconcilePendingRecoveryAsync();
+                Assert.Equal(RecoveryHealthState.Healthy, repeat.State);
+            }
+        }
+
+        // C. Mismatched bm1 section preserves journal + ProtectedFiles across 2 consecutive startups,
+        // then legitimate backup restore + verified apply completes recovery cleanly and is idempotent.
+        {
+            var dir = Path.Combine(_tempDir, "i21-bm1-mismatch-then-recover");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var proxy = new FileBackedSystemProxyBackend(Path.Combine(_tempDir, "i21-bm1-recover-proxy.json"));
+            Directory.CreateDirectory(dir);
+            var backupAPath = Path.Combine(_tempDir, "i21-backup-a.json");
+            var backupBPath = Path.Combine(_tempDir, "i21-backup-b.json");
+            string protectedPath;
+            string expectedManifestB;
+
+            using (var prep = new DartController(dir, emptyBin, proxy))
+            {
+                prep.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; s.BlockQuic = false; });
+                prep.Store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "sub-shared", Name = "Shared Sub", Format = "clash",
+                    Nodes = [new ProxyNode { Name = "Shared-Node", Type = "socks5", Server = "127.0.0.1", Port = 1120 }],
+                    Raw = "proxies:\n  - { name: Shared-Node, type: socks5, server: 127.0.0.1, port: 1120 }\n"
+                }, makeActiveIfNone: true);
+                prep.Store.SaveLocalRule(new LocalRuleRecord
+                {
+                    Id = "lr-1", Name = "Rule A", Mode = "structured", MatchType = "domain_suffix",
+                    Target = "direct", Values = ["alpha.example"], Enabled = true
+                });
+                prep.Backups.ExportBackup(backupAPath);
+
+                prep.Store.SaveLocalRule(new LocalRuleRecord
+                {
+                    Id = "lr-1", Name = "Rule B", Mode = "structured", MatchType = "domain_suffix",
+                    Target = "reject", Values = ["beta.example"], Enabled = true
+                });
+                expectedManifestB = BackupManifestVerifier.ComputeFromStore(prep.Store).ManifestToken!;
+                prep.Backups.ExportBackup(backupBPath);
+
+                // Put Backup A on disk while journal expects Backup B's bm1 manifest
+                var selA = prep.Backups.SelectBackupFile(backupAPath);
+                prep.Backups.RestoreSelectedBackup(selA.Token);
+                var protectedName = "keep-bm1-mismatch.json";
+                protectedPath = Path.Combine(prep.Store.ProfilesDirectory, protectedName);
+                File.WriteAllText(protectedPath, """{"keep":true}""");
+                prep.Transactions.Begin("RestoreBackup", "sub-shared", "sub-shared", "sub-shared", "RecoveryRequired",
+                    protectedFiles: [protectedName], targetRevision: expectedManifestB, requiresActiveProfile: true);
+            }
+
+            // 2 consecutive startups preserve journal + protected file and explicitly name "localRules"
+            for (var boot = 1; boot <= 2; boot++)
+            {
+                using var ctrl = new DartController(dir, emptyBin, proxy);
+                await ctrl.ReconcileStartupConsistencyAsync();
+                ctrl.Store.PruneOrphanPayloads();
+                var kept = Assert.Single(ctrl.Transactions.ListPending());
+                Assert.Equal("RecoveryRequired", kept.Phase);
+                Assert.Equal(0, kept.RetryCount);
+                Assert.True(File.Exists(protectedPath));
+                Assert.Contains("localRules", ctrl.RecoverySummary.MessageEn ?? "", StringComparison.Ordinal);
+                Assert.Contains("localRules", ctrl.RecoverySummary.MessageZh ?? "", StringComparison.Ordinal);
+            }
+
+            // Now legitimately restore Backup B (with stopped core -> supersedes cleanly) and verify idempotence
+            await using var mockApi = new LoopbackMockClashApiServer();
+            using (var ctrl = new DartController(dir, emptyBin, proxy))
+            {
+                var selB = ctrl.Backups.SelectBackupFile(backupBPath);
+                ctrl.Backups.RestoreSelectedBackup(selB.Token);
+                AttachUnappliedMockRunningCore(ctrl, mockApi.Port);
+
+                using var retryCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var afterRetry = await ctrl.RetryPendingRecoveryTransactionAsync(ct: retryCts.Token);
+                Assert.Equal(RecoveryHealthState.Healthy, afterRetry.State);
+                Assert.Empty(ctrl.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+
+                // Repeat reconcile is idempotent
+                var afterRepeat = await ctrl.ReconcilePendingRecoveryAsync(retryCts.Token);
+                Assert.Equal(RecoveryHealthState.Healthy, afterRepeat.State);
+                Assert.Empty(ctrl.Transactions.ListPending());
+                await ctrl.ShutdownAsync();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RestoreBackup_Issue22_IdenticalActiveSub_SectionMismatches_FileCorruption_AndEdgeStoreTypes()
+    {
+        var baseDir = Path.Combine(_tempDir, "i22-sections");
+        Directory.CreateDirectory(baseDir);
+
+        static BackupData CreateBaseBackup() => new()
+        {
+            ActiveSub = "sub-active",
+            Selected = "Active-01",
+            Settings = new AppSettings
+            {
+                Language = "en", MixedPort = 17890, ClashApiPort = 19090, EnableTun = false,
+                AutoSetSystemProxy = false, BlockQuic = false, UseBuiltinRules = false,
+                EnableDnsOverride = true, DnsRemote = "https://1.1.1.1/dns-query", DnsLocal = "https://223.5.5.5/dns-query",
+                TunBypassDomains = ["corp.internal"]
+            },
+            Subscriptions =
+            [
+                new HydratedSubscription
+                {
+                    Id = "sub-active", Name = "Active Profile", Format = "clash",
+                    Nodes = [new ProxyNode { Name = "Active-01", Type = "socks5", Server = "127.0.0.1", Port = 1130 }],
+                    Raw = "proxies:\n  - { name: Active-01, type: socks5, server: 127.0.0.1, port: 1130 }\n"
+                },
+                new HydratedSubscription
+                {
+                    Id = "sub-secondary", Name = "Secondary A", Url = "https://example.test/sec-a", Format = "clash",
+                    AutoUpdateMinutes = 60,
+                    Nodes = [new ProxyNode { Name = "Sec-01", Type = "socks5", Server = "127.0.0.1", Port = 1131 }],
+                    Raw = "proxies:\n  - { name: Sec-01, type: socks5, server: 127.0.0.1, port: 1131 }\n"
+                }
+            ],
+            CustomNodes =
+            [
+                new CustomNodeRecord
+                {
+                    Id = "cn-1", Enabled = true,
+                    Node = new ProxyNode { Name = "Custom-A", Type = "socks5", Server = "127.0.0.1", Port = 1132 }
+                }
+            ],
+            LocalRules =
+            [
+                new LocalRuleRecord
+                {
+                    Id = "lr-1", Name = "Rule One", Mode = "structured", MatchType = "domain_suffix",
+                    Target = "direct", Values = ["first.example"], Enabled = true
+                },
+                new LocalRuleRecord
+                {
+                    Id = "lr-2", Name = "Rule Two", Mode = "structured", MatchType = "domain_suffix",
+                    Target = "reject", Values = ["second.example"], Enabled = true
+                }
+            ],
+            CustomRuleSets =
+            [
+                new HydratedCustomRuleSet
+                {
+                    Id = "crs-1", Name = "Remote Rules", Url = "https://example.test/crs.txt", Target = "proxy",
+                    Enabled = true, Rules = ["DOMAIN-SUFFIX,one.example,PROXY", "DOMAIN-SUFFIX,two.example,PROXY"]
+                }
+            ]
+        };
+
+        var backupA = CreateBaseBackup();
+        var activeHashA = Fingerprints.ConfigFingerprint(backupA.Subscriptions[0]);
+
+        // Helper: verify hybrid/partial state (disk has Backup A, journal expects Backup B with IDENTICAL active sub hash)
+        async Task AssertSectionMismatchAsync(string caseId, BackupData backupB, string expectedSection, Action<DartController>? corruptDisk = null)
+        {
+            Assert.Equal(activeHashA, Fingerprints.ConfigFingerprint(backupB.Subscriptions[0]));
+            var dir = Path.Combine(baseDir, caseId);
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var proxy = new FileBackedSystemProxyBackend(Path.Combine(baseDir, $"{caseId}-proxy.json"));
+            using var ctrl = new DartController(dir, emptyBin, proxy);
+            ctrl.Store.ReplaceSnapshot(backupA);
+            var targetManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(backupB).ToToken();
+            corruptDisk?.Invoke(ctrl);
+
+            var rec = ctrl.Transactions.Begin(
+                "RestoreBackup", "sub-active", "sub-active", "sub-active", "CommittedIndex",
+                targetRevision: targetManifest, requiresActiveProfile: true);
+            await ctrl.ReconcileStartupConsistencyAsync();
+
+            var kept = Assert.Single(ctrl.Transactions.ListPending());
+            Assert.Equal(rec.TransactionId, kept.TransactionId);
+            Assert.Equal("RecoveryRequired", kept.Phase);
+            Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+            Assert.Contains(expectedSection, ctrl.RecoverySummary.MessageEn ?? "", StringComparison.Ordinal);
+            Assert.Contains(expectedSection, ctrl.RecoverySummary.MessageZh ?? "", StringComparison.Ordinal);
+        }
+
+        // (a) Non-active subscription metadata & content difference -> reports "subscriptions"
+        var bSubMeta = CreateBaseBackup();
+        bSubMeta.Subscriptions[1].Name = "Secondary B";
+        bSubMeta.Subscriptions[1].AutoUpdateMinutes = 180;
+        await AssertSectionMismatchAsync("a-sub-meta", bSubMeta, "subscriptions");
+
+        var bSubNodes = CreateBaseBackup();
+        bSubNodes.Subscriptions[1].Nodes[0].Port = 1999;
+        await AssertSectionMismatchAsync("a-sub-nodes", bSubNodes, "subscriptions");
+
+        // (b) Custom nodes difference -> reports "customNodes"
+        var bCustom = CreateBaseBackup();
+        bCustom.CustomNodes[0].Enabled = false;
+        await AssertSectionMismatchAsync("b-custom-nodes", bCustom, "customNodes");
+
+        // (c) Local rules difference including exact rule order swap -> reports "localRules"
+        var bRulesSwap = CreateBaseBackup();
+        (bRulesSwap.LocalRules[0], bRulesSwap.LocalRules[1]) = (bRulesSwap.LocalRules[1], bRulesSwap.LocalRules[0]);
+        await AssertSectionMismatchAsync("c-local-rules-swap", bRulesSwap, "localRules");
+
+        // (d) Custom rule-set target and rules difference -> reports "customRuleSets"
+        var bCrsTarget = CreateBaseBackup();
+        bCrsTarget.CustomRuleSets[0].Target = "direct";
+        await AssertSectionMismatchAsync("d-crs-target", bCrsTarget, "customRuleSets");
+
+        var bCrsRules = CreateBaseBackup();
+        bCrsRules.CustomRuleSets[0].Rules = ["DOMAIN-SUFFIX,changed.example,PROXY"];
+        await AssertSectionMismatchAsync("d-crs-rules", bCrsRules, "customRuleSets");
+
+        // (e) DNS / port settings difference -> reports "settings"
+        var bSettings = CreateBaseBackup();
+        bSettings.Settings.MixedPort = 17899;
+        bSettings.Settings.DnsRemote = "https://8.8.8.8/dns-query";
+        await AssertSectionMismatchAsync("e-settings", bSettings, "settings");
+
+        // (f) Missing / corrupted payload files (DataFile, RawFile, CRS PayloadFile) -> reports "files"
+        await AssertSectionMismatchAsync("f-missing-datafile", CreateBaseBackup(), "files", ctrl =>
+        {
+            foreach (var f in Directory.GetFiles(ctrl.Store.ProfilesDirectory, "*.json")) File.Delete(f);
+        });
+        await AssertSectionMismatchAsync("f-corrupt-datafile", CreateBaseBackup(), "files", ctrl =>
+        {
+            var first = Directory.GetFiles(ctrl.Store.ProfilesDirectory, "*.json").First();
+            File.WriteAllText(first, "{corrupt-json");
+        });
+        await AssertSectionMismatchAsync("f-missing-rawfile", CreateBaseBackup(), "files", ctrl =>
+        {
+            foreach (var f in Directory.GetFiles(ctrl.Store.ProfilesDirectory, "*.raw")) File.Delete(f);
+        });
+        await AssertSectionMismatchAsync("f-missing-crsfile", CreateBaseBackup(), "files", ctrl =>
+        {
+            foreach (var f in Directory.GetFiles(ctrl.Store.RemoteRulesDirectory, "*.json")) File.Delete(f);
+        });
+
+        // Edge store types end-to-end via BackupRestoreService:
+        // 1. Truly empty store -> bm1:... emitted and verified cleanly
+        {
+            var dir = Path.Combine(baseDir, "edge-truly-empty");
+            var proxy = new FileBackedSystemProxyBackend(Path.Combine(baseDir, "edge-empty-proxy.json"));
+            var emptyBakPath = Path.Combine(baseDir, "edge-empty.json");
+            using var ctrl = new DartController(dir, Path.Combine(dir, "no-bin"), proxy);
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+            ctrl.Backups.ExportBackup(emptyBakPath);
+            var expectedTok = BackupManifestVerifier.ComputeFromStore(ctrl.Store).ManifestToken!;
+            Assert.StartsWith("bm1:", expectedTok, StringComparison.Ordinal);
+
+            ctrl.Transactions.Begin("RestoreBackup", null, null, null, "RecoveryRequired",
+                targetRevision: expectedTok, requiresActiveProfile: false);
+            await ctrl.ReconcileStartupConsistencyAsync();
+            Assert.Empty(ctrl.Transactions.ListPending());
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+        }
+
+        // 2. Custom-nodes-only backup (no active sub, HasEffectiveProfile=true) -> post-commit start failure preserves bm1:
+        //    then RetryPendingRecoveryTransactionAsync on running mock core completes cleanly & is idempotent
+        {
+            var dir = Path.Combine(baseDir, "edge-custom-only");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var proxy = new FileBackedSystemProxyBackend(Path.Combine(baseDir, "edge-custom-only-proxy.json"));
+            var customBakPath = Path.Combine(baseDir, "edge-custom-only.json");
+            string expectedTok;
+
+            using (var ctrl = new DartController(dir, emptyBin, proxy))
+            {
+                ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; s.BlockQuic = false; });
+                ctrl.Store.SaveCustomNode(new CustomNodeRecord
+                {
+                    Id = "cn-only-1", Enabled = true,
+                    Node = new ProxyNode { Name = "CustomOnly-Node", Type = "socks5", Server = "127.0.0.1", Port = 1140 }
+                });
+                expectedTok = BackupManifestVerifier.ComputeFromStore(ctrl.Store).ManifestToken!;
+                ctrl.Backups.ExportBackup(customBakPath);
+
+                // Seed a subscription so live core is running on a subscription before restore
+                ctrl.Store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "sub-before", Name = "Before", Format = "clash",
+                    Nodes = [new ProxyNode { Name = "Before-Node", Type = "socks5", Server = "127.0.0.1", Port = 1141 }]
+                }, makeActiveIfNone: true);
+                var (_, mockPort) = AllocateTwoFreePorts();
+                ctrl.AttachMockRunningCoreForTest(mockPort, initTopology: true);
+                ctrl.Runtime.StopCoreTestHook = () => { ctrl.Runtime.ForceCoreRunningForTest = false; return Task.CompletedTask; };
+                ctrl.Runtime.StartCoreTestHook = (_, _) => throw new InvalidOperationException("Simulated custom-only start fail");
+
+                var sel = ctrl.Backups.SelectBackupFile(customBakPath);
+                var err = await ctrl.RestoreSelectedBackupAsync(sel.Token);
+                Assert.Contains("Simulated custom-only start fail", err ?? "", StringComparison.Ordinal);
+
+                var pending = Assert.Single(ctrl.Transactions.ListPending());
+                Assert.Null(pending.TargetValue);
+                Assert.False(pending.RequiresActiveProfile);
+                Assert.Equal(expectedTok, pending.TargetRevision);
+                Assert.Equal("RecoveryRequired", pending.Phase);
+                await ctrl.ShutdownAsync();
+            }
+
+            // Survives startup while core is stopped, then RetryPendingRecoveryTransactionAsync completes once mock core reloads
+            await using var mockApi = new LoopbackMockClashApiServer();
+            using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                Assert.Single(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
+
+                AttachUnappliedMockRunningCore(ctrl2, mockApi.Port);
+                using var retryCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                var res = await ctrl2.RetryPendingRecoveryTransactionAsync(ct: retryCts.Token);
+                Assert.Equal(RecoveryHealthState.Healthy, res.State);
+                Assert.Empty(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+                await ctrl2.ShutdownAsync();
+            }
+        }
+
+        // 3. Local-rules-only backup (no active sub, no custom nodes) -> bm1: verifies while stopped, detects tampering
+        {
+            var dir = Path.Combine(baseDir, "edge-local-rules-only");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var proxy = new FileBackedSystemProxyBackend(Path.Combine(baseDir, "edge-lr-only-proxy.json"));
+            using var ctrl = new DartController(dir, emptyBin, proxy);
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+            ctrl.Store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "lr-only-a", Name = "Only Rule", Mode = "structured", MatchType = "domain_suffix",
+                Target = "direct", Values = ["rules-only.example"], Enabled = true
+            });
+            var tok = BackupManifestVerifier.ComputeFromStore(ctrl.Store).ManifestToken!;
+            ctrl.Transactions.Begin("RestoreBackup", null, null, null, "RecoveryRequired",
+                targetRevision: tok, requiresActiveProfile: false);
+            await ctrl.ReconcileStartupConsistencyAsync();
+            Assert.Empty(ctrl.Transactions.ListPending());
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+
+            // Tamper local rule while expecting original bm1 token -> keeps RecoveryRequired naming localRules
+            ctrl.Store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "lr-only-a", Name = "Only Rule", Mode = "structured", MatchType = "domain_suffix",
+                Target = "reject", Values = ["rules-only.example"], Enabled = true
+            });
+            ctrl.Transactions.Begin("RestoreBackup", null, null, null, "RecoveryRequired",
+                targetRevision: tok, requiresActiveProfile: false);
+            await ctrl.ReconcileStartupConsistencyAsync();
+            Assert.Single(ctrl.Transactions.ListPending());
+            Assert.Contains("localRules", ctrl.RecoverySummary.MessageEn ?? "", StringComparison.Ordinal);
+        }
+
+        // 4. Legacy 64-hex active-sub record completes cleanly with partial-scope semantics; empty-revision stays RecoveryRequired
+        {
+            var dir = Path.Combine(baseDir, "edge-legacy-and-empty-rev");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            var proxy = new FileBackedSystemProxyBackend(Path.Combine(baseDir, "edge-legacy-proxy.json"));
+            using var ctrl = new DartController(dir, emptyBin, proxy);
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+            var sub = ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-leg", Name = "Legacy", Format = "clash",
+                Nodes = [new ProxyNode { Name = "Leg-1", Type = "socks5", Server = "127.0.0.1", Port = 1142 }]
+            }, makeActiveIfNone: true);
+
+            ctrl.Transactions.Begin("RestoreBackup", "sub-leg", null, "sub-leg", "CommittedIndex",
+                targetRevision: sub.ConfigHash, requiresActiveProfile: true);
+            await ctrl.ReconcileStartupConsistencyAsync();
+            Assert.Empty(ctrl.Transactions.ListPending());
+
+            ctrl.Transactions.Begin("RestoreBackup", "sub-leg", null, "sub-leg", "CommittedIndex",
+                targetRevision: "", requiresActiveProfile: true);
+            await ctrl.ReconcileStartupConsistencyAsync();
+            Assert.Single(ctrl.Transactions.ListPending());
+            Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
         }
     }
 }

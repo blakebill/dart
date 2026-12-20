@@ -617,6 +617,15 @@ public sealed class DartController : IDisposable {
             prevGeoOk = File.Exists(Core.FletchPreviousGeoDataPath)
                 && Fu.IsValidFletchGeoFile(Core.FletchPreviousGeoDataPath);
         }
+        string? actualBackupManifest = null;
+        var isStoreTrulyEmpty = false;
+        var backupFilesHealthy = true;
+        if (EqIc(op, "RestoreBackup")) {
+            var bSnap = BackupManifestVerifier.ComputeFromStore(Store);
+            actualBackupManifest = bSnap.ManifestToken;
+            isStoreTrulyEmpty = bSnap.IsStoreTrulyEmpty;
+            backupFilesHealthy = bSnap.PayloadFilesHealthy;
+        }
         bool? appliedTun = !IsCoreRunning ? null : _applyTracker.AppliedEnableTun ?? _runtime.RunningTopology?.Tun;
         return new(
             ActiveInFlightTransactionIds: _recovery.SnapshotInFlight(),
@@ -645,7 +654,10 @@ public sealed class DartController : IDisposable {
             AppliedConfigHash: AppliedConfigHash,
             AppliedEnableTun: appliedTun,
             LastRunning: Store.LastRunning,
-            HasEffectiveProfile: GetEffectiveActiveProfileId() != null);
+            HasEffectiveProfile: GetEffectiveActiveProfileId() != null,
+            ActualBackupManifestToken: actualBackupManifest,
+            IsStoreTrulyEmpty: isStoreTrulyEmpty,
+            BackupPayloadFilesHealthy: backupFilesHealthy);
     }
     private void ExecuteStartupRollbackAction(PendingTransactionRecord rec, StartupRecoveryDecision decision) {
         if (EqIc(rec.OperationType, "ActivateProfile")) {
@@ -767,12 +779,7 @@ public sealed class DartController : IDisposable {
                 await CA(RetryApplyPendingConfigAsync(ct));
         } else if (EqIc(op, "RestoreBackup")) {
             var obs = BuildRecoveryObservation(target, !SystemProxy.HasPendingUnrestoredOwnership);
-            var idOk = Blank(target.TargetValue)
-                ? !target.RequiresActiveProfile && Blank(obs.CurrentActiveSubId)
-                : Eq(obs.CurrentActiveSubId, target.TargetValue);
-            var hashOk = Blank(target.TargetValue) || Blank(target.TargetRevision)
-                || Eq(obs.CurrentActiveConfigHash, target.TargetRevision);
-            if (obs.AllProtectedFilesPresent && idOk && hashOk)
+            if (RecoveryEvaluator.CanRetryRestoreBackupApply(target, obs))
                 await CA(RetryApplyPendingConfigAsync(ct));
         }
         return await CA(ReconcilePendingRecoveryAsync(ct));

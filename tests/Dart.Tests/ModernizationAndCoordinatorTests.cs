@@ -1289,50 +1289,63 @@ public sealed class ModernizationAndCoordinatorTests
     public void StartupRecoveryEvaluator_ReadableProfileWithWrongVersionHash_RequiresManualRecovery()
     {
         // 1. RestoreBackup in CommittedIndex with readable profile but wrong hash -> KeepRecoveryRequired
+        const string legacyHashOld = "1111111111111111111111111111111111111111111111111111111111111111";
+        const string legacyHashV2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        const string legacyHashStale = "3333333333333333333333333333333333333333333333333333333333333333";
         var backupRec = new PendingTransactionRecord
         {
             TransactionId = "tx-backup-hash",
             OperationType = "RestoreBackup",
             PreviousValue = "sub-old",
-            PreviousRevision = "hash-old",
+            PreviousRevision = legacyHashOld,
             TargetValue = "sub-backup",
-            TargetRevision = "hash-backup-v2",
+            TargetRevision = legacyHashV2,
             Phase = "CommittedIndex",
             RequiresActiveProfile = true
         };
         var backupWrongHash = StartupRecoveryEvaluator.Evaluate(
             backupRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-stale-v1"));
+            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashStale));
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupWrongHash.Kind);
         Assert.False(backupWrongHash.ShouldCompleteJournal);
         Assert.Equal("RecoveryRequired", backupWrongHash.UpdatedJournalPhase);
 
+        // RestoreBackup CommittedIndex with non-64-hex malformed TargetRevision is rejected even if strings match
+        var backupMalformed = backupRec.Clone();
+        backupMalformed.TargetRevision = "hash-backup-v2";
+        var backupMalformedDec = StartupRecoveryEvaluator.Evaluate(
+            backupMalformed,
+            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-backup-v2"));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupMalformedDec.Kind);
+        Assert.False(backupMalformedDec.ShouldCompleteJournal);
+
         // RestoreBackup CommittedIndex still pointing to old profile ID must also fail (not silently complete)
         var backupWrongId = StartupRecoveryEvaluator.Evaluate(
             backupRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-old", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-old"));
+            MakeRecoveryObs(currentActiveSubId: "sub-old", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashOld));
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupWrongId.Kind);
         Assert.False(backupWrongId.ShouldCompleteJournal);
 
-        // RestoreBackup CommittedIndex matching target ID and hash -> CompleteVerified
+        // RestoreBackup CommittedIndex matching target ID and valid legacy 64-hex hash -> CompleteVerified (with partial-scope note)
         var backupVerified = StartupRecoveryEvaluator.Evaluate(
             backupRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-backup-v2"));
+            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashV2));
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, backupVerified.Kind);
         Assert.True(backupVerified.ShouldCompleteJournal);
         Assert.True(backupVerified.ShouldCleanTempFiles);
+        Assert.Contains("Legacy active-profile hash", backupVerified.DiagnosticMessageEn ?? "", StringComparison.Ordinal);
 
         // RestoreBackup ApplyingExternal still on intact previous -> CleanTempAndComplete; unreadable -> KeepRecoveryRequired
         var backupApplying = backupRec.Clone();
         backupApplying.Phase = "ApplyingExternal";
         var backupPrevIntact = StartupRecoveryEvaluator.Evaluate(
             backupApplying,
-            MakeRecoveryObs(currentActiveSubId: "sub-old", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-old"));
+            MakeRecoveryObs(currentActiveSubId: "sub-old", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashOld));
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete, backupPrevIntact.Kind);
         Assert.True(backupPrevIntact.ShouldCompleteJournal);
         var backupUnreadable = StartupRecoveryEvaluator.Evaluate(
             backupApplying,
-            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: false, currentActiveConfigHash: "hash-backup-v2"));
+            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: false, currentActiveConfigHash: legacyHashV2));
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupUnreadable.Kind);
         Assert.False(backupUnreadable.ShouldCompleteJournal);
 
@@ -1968,7 +1981,10 @@ public sealed class ModernizationAndCoordinatorTests
         string? appliedConfigHash = "hash-v1",
         bool? appliedEnableTun = false,
         bool lastRunning = true,
-        bool hasEffectiveProfile = true) => new(
+        bool hasEffectiveProfile = true,
+        string? actualBackupManifestToken = null,
+        bool isStoreTrulyEmpty = false,
+        bool backupPayloadFilesHealthy = true) => new(
             ActiveInFlightTransactionIds: inFlight ?? new HashSet<string>(StringComparer.Ordinal),
             CurrentActiveSubId: currentActiveSubId,
             ActiveProfileReadState: activeRead,
@@ -1995,7 +2011,10 @@ public sealed class ModernizationAndCoordinatorTests
             AppliedConfigHash: appliedConfigHash,
             AppliedEnableTun: appliedEnableTun,
             LastRunning: lastRunning,
-            HasEffectiveProfile: hasEffectiveProfile);
+            HasEffectiveProfile: hasEffectiveProfile,
+            ActualBackupManifestToken: actualBackupManifestToken,
+            IsStoreTrulyEmpty: isStoreTrulyEmpty,
+            BackupPayloadFilesHealthy: backupPayloadFilesHealthy);
 
     [Fact]
     public void RecoveryEvaluator_AllThreeEntryPoints_ProduceIdenticalCompletionVerdicts_AndNeverMutateOnRuntimeApply()
@@ -2042,7 +2061,7 @@ public sealed class ModernizationAndCoordinatorTests
 
             ("RestoreBackup_RecoveryRequired_EmptyStoreVerified",
                 new() { TransactionId = "tx-b2", OperationType = "RestoreBackup", TargetValue = null, TargetRevision = "empty-store", Phase = "RecoveryRequired", RequiresActiveProfile = false },
-                MakeUnifiedObs(currentActiveSubId: null, activeRead: ResourceReadState.NotApplicable, currentActiveConfigHash: null, isCoreRunning: false, appliedProfileId: null, appliedConfigHash: null, hasEffectiveProfile: false),
+                MakeUnifiedObs(currentActiveSubId: null, activeRead: ResourceReadState.NotApplicable, currentActiveConfigHash: null, isCoreRunning: false, appliedProfileId: null, appliedConfigHash: null, hasEffectiveProfile: false, isStoreTrulyEmpty: true, backupPayloadFilesHealthy: true),
                 true, false),
 
             ("SaveRawSubscription_NonActiveProfile_VerifiedWithoutRuntimeMatch",
@@ -2656,6 +2675,402 @@ public sealed class ModernizationAndCoordinatorTests
             serverCts.Cancel();
             listener.Stop();
             try { await serverTask; } catch { }
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void RestoreBackup_Issue21_SixCellMatrix_EntryPointParity_EmptyStoreGuards_AndMalformedTokens()
+    {
+        var emptyHealthyObs = MakeUnifiedObs(
+            currentActiveSubId: null,
+            activeRead: ResourceReadState.NotApplicable,
+            currentActiveConfigHash: null,
+            allProtectedPresent: true,
+            isCoreRunning: false,
+            appliedProfileId: null,
+            appliedConfigHash: null,
+            appliedEnableTun: null,
+            hasEffectiveProfile: false,
+            isStoreTrulyEmpty: true,
+            backupPayloadFilesHealthy: true);
+
+        // 1. All 6 cells ({ "empty-store", "wrong-revision", "" } x { RecoveryRequired, CommittedIndex }) x all 3 entry points
+        var matrix = new (string? TargetRev, string Phase, StartupRecoveryDecisionKind ExpectedKind, bool ExpectedComplete)[]
+        {
+            ("empty-store", "RecoveryRequired", StartupRecoveryDecisionKind.CompleteVerified, true),
+            ("empty-store", "CommittedIndex", StartupRecoveryDecisionKind.CompleteVerified, true),
+            ("wrong-revision", "RecoveryRequired", StartupRecoveryDecisionKind.KeepRecoveryRequired, false),
+            ("wrong-revision", "CommittedIndex", StartupRecoveryDecisionKind.KeepRecoveryRequired, false),
+            ("", "RecoveryRequired", StartupRecoveryDecisionKind.KeepRecoveryRequired, false),
+            ("", "CommittedIndex", StartupRecoveryDecisionKind.KeepRecoveryRequired, false),
+            (null, "RecoveryRequired", StartupRecoveryDecisionKind.KeepRecoveryRequired, false),
+            (null, "CommittedIndex", StartupRecoveryDecisionKind.KeepRecoveryRequired, false),
+        };
+
+        var entryPoints = new[] { RecoveryEntryPoint.Startup, RecoveryEntryPoint.RuntimeApplySuccess, RecoveryEntryPoint.ManualRetry };
+        foreach (var (rev, phase, expectedKind, expectedComplete) in matrix)
+        {
+            var rec = new PendingTransactionRecord
+            {
+                TransactionId = $"tx-21-{phase}-{rev ?? "null"}",
+                OperationType = "RestoreBackup",
+                TargetValue = null,
+                TargetRevision = rev,
+                Phase = phase,
+                RequiresActiveProfile = false
+            };
+            var verdicts = entryPoints.Select(ep => RecoveryEvaluator.Evaluate(rec, emptyHealthyObs, ep)).ToArray();
+            foreach (var (ep, dec) in entryPoints.Zip(verdicts))
+            {
+                Assert.True(dec.Kind == expectedKind, $"rev='{rev ?? "<null>"}' phase={phase} ep={ep} expected {expectedKind} got {dec.Kind}");
+                Assert.Equal(expectedComplete, dec.ShouldCompleteJournal);
+                if (ep == RecoveryEntryPoint.RuntimeApplySuccess) Assert.False(dec.ShouldCleanTempFiles);
+                if (string.IsNullOrWhiteSpace(rev))
+                {
+                    Assert.Contains("missing target revision", dec.DiagnosticMessageEn ?? "", StringComparison.OrdinalIgnoreCase);
+                    Assert.Contains("缺少目标版本", dec.DiagnosticMessageZh ?? "", StringComparison.Ordinal);
+                }
+            }
+            // Identical completion verdicts across all 3 entry points
+            Assert.Equal(verdicts[0].Kind, verdicts[1].Kind);
+            Assert.Equal(verdicts[0].Kind, verdicts[2].Kind);
+            Assert.Equal(verdicts[0].ShouldCompleteJournal, verdicts[1].ShouldCompleteJournal);
+            Assert.Equal(verdicts[0].ShouldCompleteJournal, verdicts[2].ShouldCompleteJournal);
+        }
+
+        // 2. "empty-store" MUST be rejected when non-subscription data exists (IsStoreTrulyEmpty=false) or core/files/proxy/TUN fail
+        var emptyStoreBlockers = new (string Label, RecoveryObservation Obs)[]
+        {
+            ("NotTrulyEmpty_CustomNodesOrRulesPresent", emptyHealthyObs with { IsStoreTrulyEmpty = false }),
+            ("HasEffectiveProfile", emptyHealthyObs with { HasEffectiveProfile = true, IsStoreTrulyEmpty = false }),
+            ("PayloadFilesUnhealthy", emptyHealthyObs with { BackupPayloadFilesHealthy = false }),
+            ("MissingProtectedFile", emptyHealthyObs with { AllProtectedFilesPresent = false, MissingProtectedFile = "p.json" }),
+            ("CoreStillRunning", emptyHealthyObs with { IsCoreRunning = true }),
+            ("TunAndProxyConflict", emptyHealthyObs with { CurrentEnableTun = true, SystemProxyOn = true }),
+            ("UnhealedSystemProxy", emptyHealthyObs with { SystemProxyHealedOk = false }),
+            ("ActiveSubStillPresent", emptyHealthyObs with { CurrentActiveSubId = "sub-leftover", ActiveProfileReadState = ResourceReadState.Readable, IsStoreTrulyEmpty = false }),
+        };
+        foreach (var (label, badObs) in emptyStoreBlockers)
+        {
+            foreach (var phase in new[] { "RecoveryRequired", "CommittedIndex" })
+            {
+                var rec = new PendingTransactionRecord
+                {
+                    TransactionId = $"tx-empty-reject-{label}-{phase}",
+                    OperationType = "RestoreBackup",
+                    TargetValue = null,
+                    TargetRevision = "empty-store",
+                    Phase = phase,
+                    RequiresActiveProfile = false
+                };
+                foreach (var ep in entryPoints)
+                {
+                    var dec = RecoveryEvaluator.Evaluate(rec, badObs, ep);
+                    Assert.True(dec.Kind == StartupRecoveryDecisionKind.KeepRecoveryRequired,
+                        $"{label} ({phase}/{ep}) must keep recovery, got {dec.Kind}");
+                    Assert.False(dec.ShouldCompleteJournal);
+                }
+            }
+        }
+
+        // 3. Unknown / malformed non-empty TargetRevision ALWAYS KeepRecoveryRequired across ApplyingExternal, CommittedIndex, RecoveryRequired
+        const string validSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        var prevMatchObs = MakeUnifiedObs(
+            currentActiveSubId: "sub-prev",
+            activeRead: ResourceReadState.Readable,
+            currentActiveConfigHash: validSha,
+            isCoreRunning: false,
+            appliedProfileId: null,
+            appliedConfigHash: null,
+            appliedEnableTun: null,
+            hasEffectiveProfile: true);
+        var invalidTokens = new (string? TargetVal, string TargetRev)[]
+        {
+            (null, "wrong-revision"),
+            ("sub-target", "wrong-revision"),
+            (null, "bm2:s=0123456789abcdef0123;p=0123456789abcdef0123;n=0123456789abcdef0123;l=0123456789abcdef0123;r=0123456789abcdef0123;f=0123456789abcdef0123"),
+            ("sub-target", "bm1:s=0123456789abcdef0123;p=0123456789abcdef0123"), // truncated
+            ("sub-target", "bm1:s=zzzzzzzzzzzzzzzzzzzz;p=0123456789abcdef0123;n=0123456789abcdef0123;l=0123456789abcdef0123;r=0123456789abcdef0123;f=0123456789abcdef0123"),
+            (null, validSha), // legacy 64-hex MUST be rejected when TargetValue is blank
+        };
+        foreach (var (tVal, badRev) in invalidTokens)
+        {
+            foreach (var phase in new[] { "ApplyingExternal", "CommittedIndex", "RecoveryRequired" })
+            {
+                var rec = new PendingTransactionRecord
+                {
+                    TransactionId = $"tx-bad-{phase}",
+                    OperationType = "RestoreBackup",
+                    PreviousValue = "sub-prev",
+                    PreviousRevision = validSha,
+                    TargetValue = tVal,
+                    TargetRevision = badRev,
+                    Phase = phase,
+                    RequiresActiveProfile = tVal != null
+                };
+                foreach (var ep in entryPoints)
+                {
+                    var dec = RecoveryEvaluator.Evaluate(rec, prevMatchObs, ep);
+                    Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, dec.Kind);
+                    Assert.False(dec.ShouldCompleteJournal);
+                    Assert.False(dec.CanRetry);
+                }
+                Assert.False(RecoveryEvaluator.CanRetryRestoreBackupApply(rec, prevMatchObs));
+            }
+        }
+
+        // 4. ApplyingExternal with empty TargetRevision still honors intact PreviousValue + PreviousRevision baseline
+        var legacyApplyingEmpty = new PendingTransactionRecord
+        {
+            TransactionId = "tx-legacy-applying-empty",
+            OperationType = "RestoreBackup",
+            PreviousValue = "sub-prev",
+            PreviousRevision = validSha,
+            TargetValue = "sub-target",
+            TargetRevision = "",
+            Phase = "ApplyingExternal",
+            RequiresActiveProfile = true
+        };
+        Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
+            RecoveryEvaluator.Evaluate(legacyApplyingEmpty, prevMatchObs, RecoveryEntryPoint.Startup).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            RecoveryEvaluator.Evaluate(legacyApplyingEmpty, prevMatchObs with { CurrentActiveConfigHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }, RecoveryEntryPoint.Startup).Kind);
+
+        // 5. Legacy 64-hex active-sub record verifies with explicit partial-scope note and enforces proxy/TUN + runtime
+        var legacyActiveRec = new PendingTransactionRecord
+        {
+            TransactionId = "tx-legacy-64hex",
+            OperationType = "RestoreBackup",
+            TargetValue = "sub-1",
+            TargetRevision = validSha,
+            Phase = "RecoveryRequired",
+            RequiresActiveProfile = true
+        };
+        var legacyGoodObs = MakeUnifiedObs(
+            currentActiveSubId: "sub-1",
+            activeRead: ResourceReadState.Readable,
+            currentActiveConfigHash: validSha,
+            isCoreRunning: true,
+            appliedProfileId: "sub-1",
+            appliedConfigHash: validSha,
+            appliedEnableTun: false,
+            currentEnableTun: false,
+            systemProxyOn: false,
+            backupPayloadFilesHealthy: true);
+        foreach (var ep in entryPoints)
+        {
+            var dec = RecoveryEvaluator.Evaluate(legacyActiveRec, legacyGoodObs, ep);
+            Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, dec.Kind);
+            Assert.True(dec.ShouldCompleteJournal);
+            Assert.Contains("non-active backup sections were not verified", dec.DiagnosticMessageEn ?? "", StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("未核验非活动备份数据", dec.DiagnosticMessageZh ?? "", StringComparison.Ordinal);
+        }
+        Assert.True(RecoveryEvaluator.CanRetryRestoreBackupApply(legacyActiveRec, legacyGoodObs));
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            RecoveryEvaluator.Evaluate(legacyActiveRec, legacyGoodObs with { CurrentEnableTun = true, SystemProxyOn = true, AppliedEnableTun = true }, RecoveryEntryPoint.Startup).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            RecoveryEvaluator.Evaluate(legacyActiveRec, legacyGoodObs with { AppliedEnableTun = true }, RecoveryEntryPoint.Startup).Kind);
+        Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+            RecoveryEvaluator.Evaluate(legacyActiveRec, legacyGoodObs with { BackupPayloadFilesHealthy = false }, RecoveryEntryPoint.Startup).Kind);
+    }
+
+    [Fact]
+    public void BackupManifestVerifier_TokenFormat_CanonicalDeterminism_AndSectionDiagnostics()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-bm1-unit-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            // 1. Parser accepts exact 141-char bm1 token and rejects invalid/truncated/bm2 forms
+            var store = new AppStore(tempDir);
+            var emptySnap = BackupManifestVerifier.ComputeFromStore(store);
+            Assert.True(emptySnap.PayloadFilesHealthy);
+            Assert.True(emptySnap.IsStoreTrulyEmpty);
+            Assert.NotNull(emptySnap.Manifest);
+            var emptyTok = emptySnap.ManifestToken!;
+            Assert.Equal(BackupManifestVerifier.ManifestTokenLength, emptyTok.Length);
+            Assert.StartsWith("bm1:", emptyTok, StringComparison.Ordinal);
+            Assert.True(BackupManifestVerifier.TryParse(emptyTok, out var parsedEmpty));
+            Assert.Equal(emptySnap.Manifest, parsedEmpty);
+            Assert.Equal(emptySnap.Manifest, BackupManifestVerifier.ComputeExpectedForSnapshot(store.ExportSnapshot()));
+
+            // Journal SanitizeValue passes bm1 token completely untouched
+            var journal = new TransactionJournal(tempDir);
+            var jRec = journal.Begin("RestoreBackup", null, emptyTok, null, "ApplyingExternal",
+                previousRevision: emptyTok, targetRevision: emptyTok);
+            Assert.Equal(emptyTok, jRec.TargetRevision);
+            Assert.Equal(emptyTok, jRec.PreviousRevision);
+            journal.Complete(jRec.TransactionId);
+
+            Assert.False(BackupManifestVerifier.TryParse(null, out _));
+            Assert.False(BackupManifestVerifier.TryParse("", out _));
+            Assert.False(BackupManifestVerifier.TryParse("empty-store", out _));
+            Assert.False(BackupManifestVerifier.TryParse("bm2:" + emptyTok[4..], out _));
+            Assert.False(BackupManifestVerifier.TryParse(emptyTok[..^1], out _));
+            Assert.False(BackupManifestVerifier.TryParse(emptyTok + "0", out _));
+            Assert.False(BackupManifestVerifier.TryParse(emptyTok.Replace("s=", "x="), out _));
+            Assert.False(BackupManifestVerifier.TryParse(emptyTok[..6] + "g" + emptyTok[7..], out _));
+
+            // 2. Canonical determinism across transient timestamps, revisions, subscription order, dict insertion order, and ReplaceSnapshot re-staging
+            var snapA = new BackupData
+            {
+                ActiveSub = "sub-a",
+                Selected = "Node-A1",
+                Settings = new AppSettings
+                {
+                    MixedPort = 7891, ClashApiPort = 9091, EnableDnsOverride = true,
+                    DnsRemote = "https://8.8.8.8/dns-query", DnsLocal = "https://223.5.5.5/dns-query",
+                    SmartRegions = ["US", "JP", "SG"],
+                    TunBypassCidrs = ["10.0.0.1/24", "192.168.1.5/24"],
+                    TunBypassProcesses = ["steam.exe", "discord.exe"],
+                    TunBypassDomains = ["https://Example.COM/path", "corp.local."],
+                    RuleOverrides = new Dictionary<string, string>(StringComparer.Ordinal) { ["z"] = "direct", ["a"] = "proxy" },
+                    RuleGroupSelections = new Dictionary<string, string>(StringComparer.Ordinal) { ["g2"] = "HK", ["g1"] = "JP" }
+                },
+                Subscriptions =
+                [
+                    new HydratedSubscription
+                    {
+                        Id = "sub-b", Name = "Beta", Url = "https://example.test/b", Format = "clash",
+                        AutoUpdateMinutes = 120, UpdateViaProxy = true, UpdatedAt = 111111, AutoUpdateLastAttemptAt = 222222,
+                        ObjectGeneration = 5, MetadataRevision = 9, SourceRevision = 4, ContentRevision = 7,
+                        Nodes = [new ProxyNode { Name = "B-1", Type = "socks5", Server = "127.0.0.1", Port = 1082 }],
+                        FallbackNodes = [new FallbackNodeEntry { Name = "B-1", Fingerprint = "fp-b1" }],
+                        UserInfo = new SubscriptionUserInfo { Upload = 10, Download = 20, Total = 100, Expire = 9999 },
+                        Raw = "proxies:\n  - { name: B-1, type: socks5, server: 127.0.0.1, port: 1082 }\n"
+                    },
+                    new HydratedSubscription
+                    {
+                        Id = "sub-a", Name = "Alpha", Url = "https://example.test/a", Format = "clash",
+                        UpdatedAt = 333333, ObjectGeneration = 2,
+                        Nodes = [new ProxyNode { Name = "A-1", Type = "socks5", Server = "127.0.0.1", Port = 1081 }],
+                        Raw = "proxies:\n  - { name: A-1, type: socks5, server: 127.0.0.1, port: 1081 }\n"
+                    }
+                ],
+                CustomNodes =
+                [
+                    new CustomNodeRecord
+                    {
+                        Id = "cn-1", Enabled = true, UpdatedAt = 444444,
+                        Node = new ProxyNode { Name = "CN-1", Type = "socks5", Server = "127.0.0.1", Port = 2081 }
+                    }
+                ],
+                LocalRules =
+                [
+                    new LocalRuleRecord { Id = "lr-1", Name = "Rule 1", Mode = "structured", MatchType = "domain_suffix", Target = "direct", Values = ["example.org"], Enabled = true },
+                    new LocalRuleRecord { Id = "lr-2", Name = "Rule 2", Mode = "text", Rules = ["DOMAIN,api.test,PROXY"], Enabled = true }
+                ],
+                CustomRuleSets =
+                [
+                    new HydratedCustomRuleSet
+                    {
+                        Id = "crs-1", Name = "CRS 1", Url = "https://example.test/r.txt", Target = "reject",
+                        Enabled = true, AutoUpdateMinutes = 60, UpdatedAt = 555555, Error = "transient-err",
+                        ObjectGeneration = 8, ContentRevision = 3,
+                        Rules = ["DOMAIN-SUFFIX,ads.example,REJECT", "DOMAIN,tracker.example,REJECT"]
+                    }
+                ]
+            };
+
+            // Same logical data with reversed subscription order, reversed dict insertion order, different transient timestamps/revisions/errors
+            var snapAEquivalent = new BackupData
+            {
+                ActiveSub = "sub-a",
+                Selected = "Node-A1",
+                Settings = new AppSettings
+                {
+                    MixedPort = 7891, ClashApiPort = 9091, EnableDnsOverride = true,
+                    DnsRemote = "https://8.8.8.8/dns-query", DnsLocal = "https://223.5.5.5/dns-query",
+                    SmartRegions = ["sg", "us", "jp"],
+                    TunBypassCidrs = ["10.0.0.0/24", "192.168.1.0/24"],
+                    TunBypassProcesses = ["steam.exe", "discord.exe"],
+                    TunBypassDomains = ["example.com", "corp.local"],
+                    RuleOverrides = new Dictionary<string, string>(StringComparer.Ordinal) { ["a"] = "proxy", ["z"] = "direct" },
+                    RuleGroupSelections = new Dictionary<string, string>(StringComparer.Ordinal) { ["g1"] = "JP", ["g2"] = "HK" }
+                },
+                Subscriptions = [snapA.Subscriptions[1].Clone(true), snapA.Subscriptions[0].Clone(true)],
+                CustomNodes = [new CustomNodeRecord { Id = "cn-1", Enabled = true, UpdatedAt = 999999, Node = snapA.CustomNodes[0].Node.Clone() }],
+                LocalRules = [snapA.LocalRules[0].Clone(), snapA.LocalRules[1].Clone()],
+                CustomRuleSets =
+                [
+                    new HydratedCustomRuleSet
+                    {
+                        Id = "crs-1", Name = "CRS 1", Url = "https://example.test/r.txt", Target = "REJECT",
+                        Enabled = true, AutoUpdateMinutes = 60, UpdatedAt = 888888, Error = null,
+                        ObjectGeneration = 99, ContentRevision = 42,
+                        Rules = ["DOMAIN-SUFFIX,ads.example,REJECT", "DOMAIN,tracker.example,REJECT"]
+                    }
+                ]
+            };
+            snapAEquivalent.Subscriptions[0].UpdatedAt = 777777;
+            snapAEquivalent.Subscriptions[1].AutoUpdateLastAttemptAt = 888888;
+            snapAEquivalent.Subscriptions[1].ObjectGeneration = 55;
+
+            var expA = BackupManifestVerifier.ComputeExpectedForSnapshot(snapA);
+            var expAEquiv = BackupManifestVerifier.ComputeExpectedForSnapshot(snapAEquivalent);
+            Assert.Equal(expA, expAEquiv);
+
+            // ReplaceSnapshot stages fresh filenames/generations/timestamps; on-disk manifest MUST match expected bit-for-bit!
+            store.ReplaceSnapshot(snapA);
+            var diskSnap1 = BackupManifestVerifier.ComputeFromStore(store);
+            Assert.True(diskSnap1.PayloadFilesHealthy);
+            Assert.False(diskSnap1.IsStoreTrulyEmpty);
+            Assert.Equal(expA, diskSnap1.Manifest);
+
+            // Trigger lazy GetSubscription DnsChecked re-staging + second ReplaceSnapshot -> manifest remains 100% stable!
+            _ = store.GetSubscription("sub-a");
+            _ = store.GetSubscription("sub-b");
+            var diskSnapAfterHydrate = BackupManifestVerifier.ComputeFromStore(store);
+            Assert.True(diskSnapAfterHydrate.PayloadFilesHealthy);
+            Assert.Equal(expA, diskSnapAfterHydrate.Manifest);
+
+            store.ReplaceSnapshot(snapAEquivalent);
+            var diskSnap2 = BackupManifestVerifier.ComputeFromStore(store);
+            Assert.True(diskSnap2.PayloadFilesHealthy);
+            Assert.Equal(expA, diskSnap2.Manifest);
+
+            // 3. Local rules order swap changes ONLY localRules section!
+            var swappedRules = snapA.LocalRules.ToList();
+            (swappedRules[0], swappedRules[1]) = (swappedRules[1], swappedRules[0]);
+            var snapSwapped = new BackupData
+            {
+                ActiveSub = snapA.ActiveSub, Selected = snapA.Selected, Settings = snapA.Settings.Clone(),
+                Subscriptions = [.. snapA.Subscriptions.Select(s => s.Clone(true))],
+                CustomNodes = [.. snapA.CustomNodes.Select(c => c.Clone())],
+                LocalRules = swappedRules,
+                CustomRuleSets = snapA.CustomRuleSets
+            };
+            var expSwapped = BackupManifestVerifier.ComputeExpectedForSnapshot(snapSwapped);
+            Assert.Equal(["localRules"], BackupManifestVerifier.GetMismatchedSections(expA, expSwapped));
+
+            // 4. RecoveryEvaluator reports exact mismatched section names in both EN and ZH
+            var recManifest = new PendingTransactionRecord
+            {
+                TransactionId = "tx-bm1-mismatch",
+                OperationType = "RestoreBackup",
+                TargetValue = "sub-a",
+                TargetRevision = expA.ToToken(),
+                Phase = "RecoveryRequired",
+                RequiresActiveProfile = true
+            };
+            var mismatchedObs = MakeUnifiedObs(
+                currentActiveSubId: "sub-a",
+                activeRead: ResourceReadState.Readable,
+                currentActiveConfigHash: store.GetSubscriptionMetadata("sub-a")!.ConfigHash,
+                appliedProfileId: "sub-a",
+                appliedConfigHash: store.GetSubscriptionMetadata("sub-a")!.ConfigHash,
+                actualBackupManifestToken: expSwapped.ToToken(),
+                isStoreTrulyEmpty: false,
+                backupPayloadFilesHealthy: true);
+            var decMismatch = RecoveryEvaluator.Evaluate(recManifest, mismatchedObs, RecoveryEntryPoint.Startup);
+            Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, decMismatch.Kind);
+            Assert.Contains("localRules", decMismatch.DiagnosticMessageEn ?? "", StringComparison.Ordinal);
+            Assert.Contains("localRules", decMismatch.DiagnosticMessageZh ?? "", StringComparison.Ordinal);
+            Assert.False(RecoveryEvaluator.CanRetryRestoreBackupApply(recManifest, mismatchedObs));
+        }
+        finally
+        {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }

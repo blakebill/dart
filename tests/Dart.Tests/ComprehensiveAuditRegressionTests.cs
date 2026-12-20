@@ -2349,7 +2349,9 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                 Assert.Equal("RestoreBackup", rec.OperationType);
                 Assert.Equal("RecoveryRequired", rec.Phase);
                 Assert.Equal("sub-backup-target", rec.TargetValue);
-                Assert.Equal(expectedBackupHash, rec.TargetRevision);
+                Assert.Equal(expectedBackupHash, ctrl.Store.GetSubscriptionMetadata("sub-backup-target")?.ConfigHash);
+                Assert.StartsWith("bm1:", rec.TargetRevision, StringComparison.Ordinal);
+                Assert.Equal(BackupManifestVerifier.ComputeFromStore(ctrl.Store).ManifestToken, rec.TargetRevision);
                 Assert.True(rec.RequiresActiveProfile);
                 Assert.False(string.IsNullOrWhiteSpace(rec.FailureReason));
                 Assert.Equal(0, rec.RetryCount);

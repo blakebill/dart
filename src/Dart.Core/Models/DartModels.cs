@@ -306,6 +306,17 @@ public sealed class BackupSummary { public string Token { get; set; } = ""; publ
     public string FilePath { get; set; } = ""; public string AppVersion { get; set; } = ""; public string CreatedAt { get; set; } = "";
     public int Configs { get; set; } public int Nodes { get; set; } public int CustomNodes { get; set; }
     public int Providers { get; set; } public int RemoteRules { get; set; } public int LocalRules { get; set; } }
+public sealed record BackupManifest(
+    string Settings, string Subscriptions, string CustomNodes,
+    string LocalRules, string CustomRuleSets, string Files) {
+    public const string FormatVersion = "bm1";
+    public string ToToken() =>
+        $"{FormatVersion}:s={Settings};p={Subscriptions};n={CustomNodes};l={LocalRules};r={CustomRuleSets};f={Files}";
+}
+public sealed record BackupStoreVerificationSnapshot(
+    BackupManifest? Manifest, bool IsStoreTrulyEmpty, bool PayloadFilesHealthy, string? FilesFailureDetail = null) {
+    public string? ManifestToken => Manifest?.ToToken();
+}
 
 public sealed class CoreRuntimeStatus { public bool Running { get; set; } public bool SystemProxyOn { get; set; }
     public bool TunOn { get; set; } public bool CoreInstalled { get; set; } public string? CoreVersion { get; set; }

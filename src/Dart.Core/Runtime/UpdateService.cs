@@ -131,9 +131,35 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
                 throw new InvalidOperationException($"Downloaded {FletchBinaryName} failed version self-check.");
             if (beforeCommitAsync != null) await CA(beforeCommitAsync());
             Directory.CreateDirectory(coreManager.FletchDirectory);
-            Fu.ReplaceFile(exe, Combine(coreManager.FletchDirectory, FletchBinaryName));
-            Fu.WriteTextAtomic(coreManager.FletchVersionMarkerPath, ver); coreManager.InvalidateBinaryCache(); return ver;
+            var targetBin = Combine(coreManager.FletchDirectory, FletchBinaryName);
+            var backedUp = false;
+            if (File.Exists(targetBin) && Fu.IsValidPeExecutable(targetBin, 512 * 1024)) {
+                CopyFileAtomic(targetBin, coreManager.FletchPreviousBinaryPath);
+                if (File.Exists(coreManager.FletchVersionMarkerPath))
+                    Try(() => CopyFileAtomic(coreManager.FletchVersionMarkerPath, coreManager.FletchPreviousVersionMarkerPath));
+                else Fu.TryDelete(coreManager.FletchPreviousVersionMarkerPath);
+                backedUp = true;
+            }
+            try {
+                Fu.ReplaceFile(exe, targetBin);
+                Fu.WriteTextAtomic(coreManager.FletchVersionMarkerPath, ver); coreManager.InvalidateBinaryCache(); return ver;
+            } catch {
+                if (backedUp && File.Exists(coreManager.FletchPreviousBinaryPath)) Try(() => {
+                    Fu.ReplaceFile(coreManager.FletchPreviousBinaryPath, targetBin);
+                    if (File.Exists(coreManager.FletchPreviousVersionMarkerPath))
+                        Fu.ReplaceFile(coreManager.FletchPreviousVersionMarkerPath, coreManager.FletchVersionMarkerPath);
+                    coreManager.InvalidateBinaryCache();
+                });
+                throw;
+            }
         }));
+    }
+    public bool BackupCurrentGeoDataForRollback() {
+        var cur = coreManager.FletchGeoDataPath;
+        if (!File.Exists(cur) || !Fu.IsValidFletchGeoFile(cur)) return false;
+        Directory.CreateDirectory(coreManager.CoreDataDirectory);
+        CopyFileAtomic(cur, coreManager.FletchPreviousGeoDataPath);
+        return true;
     }
     public async Task UpdateGeoDataAsync(
         int proxyPort, IProgress<double>? progress, Func<Task>? beforeCommitAsync, CancellationToken ct = default) {
@@ -150,11 +176,24 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
             if (!Fu.IsValidFletchGeoFile(stagedFgd)) throw new InvalidDataException("Unpacked fletch.fgd failed binary header check.");
             progress?.Report(0.95); if (beforeCommitAsync != null) await CA(beforeCommitAsync());
             Directory.CreateDirectory(coreManager.CoreDataDirectory);
-            Fu.ReplaceFile(stagedFgd, coreManager.IsRunning
-                ? Combine(coreManager.CoreDataDirectory, "fletch.fgd.stage") : coreManager.FletchGeoDataPath);
+            if (coreManager.IsRunning) Fu.ReplaceFile(stagedFgd, Combine(coreManager.CoreDataDirectory, "fletch.fgd.stage"));
+            else {
+                var backedUp = BackupCurrentGeoDataForRollback();
+                try { Fu.ReplaceFile(stagedFgd, coreManager.FletchGeoDataPath); }
+                catch {
+                    if (backedUp && File.Exists(coreManager.FletchPreviousGeoDataPath))
+                        Try(() => Fu.ReplaceFile(coreManager.FletchPreviousGeoDataPath, coreManager.FletchGeoDataPath));
+                    throw;
+                }
+            }
             if (!coreManager.IsRunning || beforeCommitAsync == null) CommitFletchGeoDataTimestamp();
             progress?.Report(1.0); return 0;
         }));
+    }
+    private static void CopyFileAtomic(string sourcePath, string targetPath) {
+        var tmp = Fu.UniqueSibling(targetPath, "bak");
+        try { File.Copy(sourcePath, tmp, true); Fu.ReplaceFile(tmp, targetPath); }
+        finally { Fu.TryDelete(tmp); }
     }
     public void CommitFletchGeoDataTimestamp() { var ts = NowMs(); store.SetGeoTimestamps(updatedAt: ts, attemptedAt: ts); }
     private async Task<T> WithStageDirAsync<T>(string prefix, Func<string, Task<T>> action) {

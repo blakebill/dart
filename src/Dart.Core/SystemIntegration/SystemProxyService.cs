@@ -10,120 +10,212 @@ using W32 = Dart.Core.SystemIntegration.Win32Native;
 
 namespace Dart.Core.SystemIntegration;
 
-public sealed partial class SystemProxyService(AppStore store) : IDisposable {
+public interface ISystemProxyBackend {
+    ProxyRegistrySnapshot ReadSnapshot();
+    void ApplyProxy(string server, string bypass);
+    void RestoreSnapshot(ProxyRegistrySnapshot snapshot);
+    void DisableIfServerMatches(string server);
+}
+
+public sealed class Win32RegistryProxyBackend : ISystemProxyBackend {
     private const string SubKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    private sealed record LiveOwnership(string Server, ProxyRegistrySnapshot? Restore);
+    public static Win32RegistryProxyBackend Shared { get; } = new();
 
-    private readonly SemaphoreSlim _queue = new(1, 1); private readonly Lock _gate = new();
-    private volatile bool _shuttingDown; private volatile LiveOwnership? _live; private CancellationTokenSource? _guardCts;
-
-    [GeneratedRegex(@"^127\.0\.0\.1:\d{1,5}$")] private static partial Regex LoopbackServerRegex();
     private static RegistryKey? OpenKey(bool w, bool create = false) =>
         Registry.CurrentUser.OpenSubKey(SubKey, w) ?? (create ? Registry.CurrentUser.CreateSubKey(SubKey, true) : null);
     private static bool EqI(string? a, string? b) => string.Equals(a?.Trim(), b?.Trim(), IC);
     private static void SetDword(RegistryKey k, int v) => k.SetValue("ProxyEnable", v, Rvk.DWord);
     private static bool TryInt(ProxyRegistryValue v, out int n) =>
         (n = 0) == 0 && v.Exists && int.TryParse(v.Value, NumberStyles.Integer, Ci.InvariantCulture, out n);
-    private static bool IsEnabled(ProxyRegistryValue v) => TryInt(v, out var n) && n == 1;
-    private static bool ValEq(ProxyRegistryValue a, ProxyRegistryValue b) => a.Exists == b.Exists && (!a.Exists || EqI(a.Value, b.Value));
     private static ProxyRegistryValue ReadVal(RegistryKey k, string n) =>
         k.GetValue(n) is { } v ? new() { Exists = true, Value = Convert.ToString(v, Ci.InvariantCulture) } : new();
-    private void ClearOwnership() => store.SetSystemProxyOwnership(null, null);
+    private static void WriteRegistry(Action<RegistryKey> write, bool create = false) {
+        using var k = OpenKey(true, create)
+            ?? throw new UnauthorizedAccessException("Unable to open Windows Internet Settings registry key for writing.");
+        write(k); SystemProxyService.NotifyWinInetRefresh();
+    }
+
+    public ProxyRegistrySnapshot ReadSnapshot() {
+        var s = new ProxyRegistrySnapshot();
+        using var k = OpenKey(false);
+        if (k != null) (s.Enable, s.Server, s.Override) = (ReadVal(k, "ProxyEnable"), ReadVal(k, "ProxyServer"), ReadVal(k, "ProxyOverride"));
+        return s;
+    }
+    public void ApplyProxy(string server, string bypass) => WriteRegistry(k => {
+        SetDword(k, 0); k.SetValue("ProxyServer", server, Rvk.String);
+        k.SetValue("ProxyOverride", bypass, Rvk.String); SetDword(k, 1);
+    }, create: true);
+    public void RestoreSnapshot(ProxyRegistrySnapshot snapshot) => WriteRegistry(k => {
+        SetDword(k, 0);
+        static void Put(RegistryKey reg, string n, ProxyRegistryValue v)
+            { if (v.Exists && v.Value != null) reg.SetValue(n, v.Value, Rvk.String); else reg.DeleteValue(n, false); }
+        Put(k, "ProxyServer", snapshot.Server); Put(k, "ProxyOverride", snapshot.Override);
+        if (TryInt(snapshot.Enable, out var en)) SetDword(k, en); else k.DeleteValue("ProxyEnable", false);
+    });
+    public void DisableIfServerMatches(string server) {
+        if (string.IsNullOrWhiteSpace(server)) return;
+        WriteRegistry(k => { if (EqI(Convert.ToString(k.GetValue("ProxyServer"), Ci.InvariantCulture), server)) SetDword(k, 0); });
+    }
+}
+
+public sealed partial class SystemProxyService : IDisposable {
+    private sealed record LiveOwnership(string Server, ProxyRegistrySnapshot? Restore);
+
+    private readonly AppStore _store; private readonly ISystemProxyBackend _backend;
+    private readonly SemaphoreSlim _queue = new(1, 1); private readonly Lock _gate = new();
+    private volatile bool _shuttingDown; private volatile LiveOwnership? _live; private CancellationTokenSource? _guardCts;
+
+    public SystemProxyService(AppStore store) : this(store, null) { }
+    internal SystemProxyService(AppStore store, ISystemProxyBackend? backend)
+        { _store = store; _backend = backend ?? Win32RegistryProxyBackend.Shared; }
+
+    public bool HasPendingUnrestoredOwnership => !string.IsNullOrWhiteSpace(_store.GetSystemProxyOwnership().Server);
+    [GeneratedRegex(@"^127\.0\.0\.1:\d{1,5}$")] private static partial Regex LoopbackServerRegex();
+    private static bool EqI(string? a, string? b) => string.Equals(a?.Trim(), b?.Trim(), IC);
+    private static bool TryInt(ProxyRegistryValue v, out int n) =>
+        (n = 0) == 0 && v.Exists && int.TryParse(v.Value, NumberStyles.Integer, Ci.InvariantCulture, out n);
+    private static bool IsEnabled(ProxyRegistryValue v) => TryInt(v, out var n) && n == 1;
+    private static bool ValEq(ProxyRegistryValue a, ProxyRegistryValue b) => a.Exists == b.Exists && (!a.Exists || EqI(a.Value, b.Value));
+    private static bool IsProxyActiveForServer(ProxyRegistrySnapshot s, string server) =>
+        IsEnabled(s.Enable) && s.Server.Exists && EqI(s.Server.Value, server);
+    private static bool IsProxyActiveForSnapshot(ProxyRegistrySnapshot s, int port) => IsProxyActiveForServer(s, $"127.0.0.1:{port}");
+    private void ClearOwnership() => _store.SetSystemProxyOwnership(null, null);
     public void BeginShutdown() { lock (_gate) _shuttingDown = true; StopGuard(); }
     public void StopGuard() { if (Interlocked.Exchange(ref _guardCts, null) is { } o) { o.Cancel(); o.Dispose(); } }
     public void Dispose() { BeginShutdown(); _queue.Dispose(); }
-    public static bool IsProxyActiveFor(int port) =>
-        ReadSnapshot() is var s && IsEnabled(s.Enable) && s.Server.Exists && EqI(s.Server.Value, $"127.0.0.1:{port}");
+    public static bool IsProxyActiveFor(int port) => IsProxyActiveForSnapshot(ReadSnapshot(), port);
     private async Task<T> WithQueueAsync<T>(Func<T> body, CancellationToken ct = default)
         { await CA(_queue.WaitAsync(ct)); try { return body(); } finally { _queue.Release(); } }
 
-    public async Task HealStaleProxyOnBootAsync() {
-        var (owned, restore) = store.GetSystemProxyOwnership();
+    public Task HealStaleProxyOnBootAsync() => TryHealStaleProxyOnBootAsync();
+    public async Task<bool> TryHealStaleProxyOnBootAsync() {
+        var (owned, restore) = _store.GetSystemProxyOwnership();
         if (string.IsNullOrWhiteSpace(owned) || !LoopbackServerRegex().IsMatch(owned.Trim()))
-            { if (owned != null || restore != null) ClearOwnership(); return; }
-        try { await CA(DisableIfOursAsync(owned, restore, restoreInterrupted: true)); }
-        catch { DisableSyncIfOurs(owned); } finally { ClearOwnership(); }
+            { if (owned != null || restore != null) ClearOwnership(); return true; }
+        try { return await CA(DisableIfOursAsync(owned, restore, restoreInterrupted: true)); }
+        catch { Try(() => _backend.DisableIfServerMatches(owned)); return false; }
     }
     public Task<bool> EnableOwnedProxyAsync(int port, CancellationToken ct = default) =>
         _shuttingDown ? Task.FromResult(false) : WithQueueAsync(() => {
             if (_shuttingDown) return false;
-            var (server, snap) = ($"127.0.0.1:{port}", ReadSnapshot()); var (exOwned, exRestore) = store.GetSystemProxyOwnership();
+            var (server, snap) = ($"127.0.0.1:{port}", _backend.ReadSnapshot());
+            var (exOwned, exRestore) = _store.GetSystemProxyOwnership();
             var reuse = exRestore != null && !string.IsNullOrWhiteSpace(exOwned)
                 && ((snap.Server.Exists && EqI(snap.Server.Value, exOwned)) || EqI(exOwned, server));
             var restore = reuse ? exRestore! : snap; restore.OwnedServer = server;
-            if (!EqI(exOwned, server) || exRestore == null) store.SetSystemProxyOwnership(server, restore);
+            if (!EqI(exOwned, server) || exRestore == null) _store.SetSystemProxyOwnership(server, restore);
             try {
+                var aborted = false;
                 lock (_gate) {
-                    if (_shuttingDown) { _live = null; ClearOwnership(); return false; }
-                    _live = new(server, restore);
-                    WriteRegistry(k => {
-                        SetDword(k, 0); k.SetValue("ProxyServer", server, Rvk.String);
-                        k.SetValue("ProxyOverride", AppConstants.DefaultProxyBypass, Rvk.String); SetDword(k, 1);
-                    }, create: true);
+                    if (_shuttingDown) { _live = null; aborted = true; }
+                    else {
+                        _live = new(server, restore);
+                        _backend.ApplyProxy(server, AppConstants.DefaultProxyBypass);
+                        var after = _backend.ReadSnapshot();
+                        if (!IsProxyActiveForSnapshot(after, port))
+                            throw new InvalidOperationException($"System proxy verification failed for {server}.");
+                    }
                 }
+                if (aborted) { ReconcileOwnershipAfterEnableAbort(server, restore, exOwned, exRestore); return false; }
                 return true;
-            } catch { lock (_gate) { _live = null; Try(() => RestoreSnapshot(restore)); } Try(ClearOwnership); throw; }
+            } catch {
+                lock (_gate) { _live = null; Try(() => _backend.RestoreSnapshot(restore)); }
+                ReconcileOwnershipAfterEnableAbort(server, restore, exOwned, exRestore);
+                throw;
+            }
         }, ct);
+    private void ReconcileOwnershipAfterEnableAbort(
+        string server, ProxyRegistrySnapshot restore, string? exOwned, ProxyRegistrySnapshot? exRestore) => Try(() => {
+        var cur = _backend.ReadSnapshot();
+        if (IsProxyActiveForServer(cur, server)
+            || (cur.Server.Exists && EqI(cur.Server.Value, server) && !ValEq(cur.Server, restore.Server))) return;
+        if (!string.IsNullOrWhiteSpace(exOwned) && !EqI(exOwned, server) && (IsProxyActiveForServer(cur, exOwned)
+            || (cur.Server.Exists && EqI(cur.Server.Value, exOwned) && (exRestore == null || !ValEq(cur.Server, exRestore.Server))))) {
+            if (exRestore != null) exRestore.OwnedServer = exOwned;
+            _store.SetSystemProxyOwnership(exOwned, exRestore); return;
+        }
+        ClearOwnership();
+    });
     public Task DisableOwnedProxyAsync() => WithQueueAsync(() => {
-        var (owned, restore) = store.GetSystemProxyOwnership(); DisableLocked(owned, restore, false);
-        if (!string.IsNullOrWhiteSpace(owned)) ClearOwnership(); return 0;
+        var (owned, restore) = _store.GetSystemProxyOwnership();
+        if (string.IsNullOrWhiteSpace(owned)) { lock (_gate) _live = null; return 0; }
+        if (!DisableLocked(owned, restore, false))
+            throw new InvalidOperationException($"System proxy verification failed while disabling {owned}.");
+        ClearOwnership(); return 0;
+    });
+    public Task<bool> TryDisableOwnedProxyAsync() => WithQueueAsync(() => {
+        var (owned, restore) = _store.GetSystemProxyOwnership();
+        if (string.IsNullOrWhiteSpace(owned)) { lock (_gate) _live = null; return true; }
+        try { if (!DisableLocked(owned, restore, false)) return false; ClearOwnership(); return true; }
+        catch { return false; }
     });
     public Task<bool> DisableIfOursAsync(string server, ProxyRegistrySnapshot? restore, bool restoreInterrupted) =>
-        WithQueueAsync(() => DisableLocked(server, restore, restoreInterrupted));
-    private bool DisableLocked(string? server, ProxyRegistrySnapshot? restore, bool interrupted)
-        { lock (_gate) { _live = null; return !string.IsNullOrWhiteSpace(server) && DisableCore(server, restore, interrupted); } }
-    private static bool DisableCore(string server, ProxyRegistrySnapshot? restore, bool restoreInterrupted) {
-        var cur = ReadSnapshot();
-        var hit = (cur.Server.Exists && EqI(cur.Server.Value, server)) || (restoreInterrupted && restore != null
-            && !IsEnabled(cur.Enable) && ValEq(cur.Server, restore.Server) && ValEq(cur.Override, restore.Override));
-        if (!hit) return false;
-        if (restore != null) RestoreSnapshot(restore); else if (IsEnabled(cur.Enable)) WriteRegistry(static k => SetDword(k, 0));
-        return true;
+        WithQueueAsync(() => {
+            if (string.IsNullOrWhiteSpace(server)) return false;
+            var ok = DisableLocked(server, restore, restoreInterrupted);
+            if (ok && EqI(_store.GetSystemProxyOwnership().Server, server)) ClearOwnership();
+            return ok;
+        });
+    private bool DisableLocked(string? server, ProxyRegistrySnapshot? restore, bool interrupted) {
+        lock (_gate) {
+            if (string.IsNullOrWhiteSpace(server)) { _live = null; return true; }
+            var ok = DisableCore(server, restore, interrupted);
+            if (ok) _live = null;
+            return ok;
+        }
+    }
+    private bool DisableCore(string server, ProxyRegistrySnapshot? restore, bool restoreInterrupted) {
+        var cur = _backend.ReadSnapshot();
+        var isOurs = cur.Server.Exists && EqI(cur.Server.Value, server);
+        var interruptedMatch = restoreInterrupted && restore != null && !IsEnabled(cur.Enable)
+            && ValEq(cur.Server, restore.Server) && ValEq(cur.Override, restore.Override);
+        if (!isOurs && !interruptedMatch) return true;
+        if (interruptedMatch && !isOurs && ValEq(cur.Enable, restore!.Enable)) return !IsProxyActiveForServer(cur, server);
+        if (isOurs && !IsEnabled(cur.Enable) && !restoreInterrupted) {
+            if (restore != null) _backend.RestoreSnapshot(new ProxyRegistrySnapshot {
+                OwnedServer = restore.OwnedServer, Enable = new() { Exists = true, Value = "0" },
+                Server = new() { Exists = restore.Server.Exists, Value = restore.Server.Value },
+                Override = new() { Exists = restore.Override.Exists, Value = restore.Override.Value }
+            });
+        } else if (restore != null) _backend.RestoreSnapshot(restore);
+        else if (IsEnabled(cur.Enable)) _backend.DisableIfServerMatches(server);
+        var after = _backend.ReadSnapshot();
+        return !IsProxyActiveForServer(after, server);
     }
     public void RestoreSyncIfOursEmergency(bool clearStoreOwnership = false) {
-        LiveOwnership? live;
+        string? server; var verified = false;
         lock (_gate) {
-            _shuttingDown = true; live = Interlocked.Exchange(ref _live, null);
-            if (live != null && !string.IsNullOrWhiteSpace(live.Server))
-                try { DisableCore(live.Server, live.Restore, true); } catch { DisableSyncIfOurs(live.Server); }
+            _shuttingDown = true;
+            var live = _live; ProxyRegistrySnapshot? restore = live?.Restore; server = live?.Server;
+            if (string.IsNullOrWhiteSpace(server)) {
+                var persisted = Try(_store.GetSystemProxyOwnership); (server, restore) = (persisted.Server, persisted.Restore);
+            }
+            if (!string.IsNullOrWhiteSpace(server)) {
+                try { if (verified = DisableCore(server, restore, true)) _live = null; }
+                catch { Try(() => _backend.DisableIfServerMatches(server)); verified = false; }
+            }
         }
-        if (clearStoreOwnership && live != null) Try(ClearOwnership);
+        if (clearStoreOwnership && verified && !string.IsNullOrWhiteSpace(server)) Try(ClearOwnership);
     }
-    public static void DisableSyncIfOurs(string? server) {
-        if (!string.IsNullOrWhiteSpace(server)) Try(() => WriteRegistry(k => {
-            if (EqI(Convert.ToString(k.GetValue("ProxyServer"), Ci.InvariantCulture), server)) SetDword(k, 0);
-        }));
-    }
-    public static ProxyRegistrySnapshot ReadSnapshot() {
-        var s = new ProxyRegistrySnapshot();
-        Try(() => {
-            using var k = OpenKey(false);
-            if (k != null) (s.Enable, s.Server, s.Override) = (ReadVal(k, "ProxyEnable"), ReadVal(k, "ProxyServer"), ReadVal(k, "ProxyOverride"));
-        });
-        return s;
-    }
+    public static void DisableSyncIfOurs(string? server)
+        { if (!string.IsNullOrWhiteSpace(server)) Try(() => Win32RegistryProxyBackend.Shared.DisableIfServerMatches(server)); }
+    public static ProxyRegistrySnapshot ReadSnapshot() => Try(static () => Win32RegistryProxyBackend.Shared.ReadSnapshot(), new());
     public void StartGuard(Func<(bool ShouldGuard, int Port)> stateProvider) {
         StopGuard(); var tok = (_guardCts = new CancellationTokenSource()).Token;
         _ = Task.Run(async () => {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
             while (await timer.WaitForNextTickAsync(tok) && !_shuttingDown) {
-                var (shouldGuard, port) = stateProvider(); if (!shouldGuard || IsProxyActiveFor(port)) continue;
-                await TryAsync(async () =>
-                    { await EnableOwnedProxyAsync(port, tok); if (!stateProvider().ShouldGuard) await DisableOwnedProxyAsync(); });
+                var (shouldGuard, port) = stateProvider();
+                if (!shouldGuard || Try(() => IsProxyActiveForSnapshot(_backend.ReadSnapshot(), port), false)) continue;
+                await TryAsync(async () => {
+                    await CA(EnableOwnedProxyAsync(port, tok));
+                    if (!stateProvider().ShouldGuard) await CA(TryDisableOwnedProxyAsync());
+                });
             }
         }, tok);
     }
     public static void NotifyWinInetRefresh() => Try(static () => {
         W32.InternetSetOptionW(0, W32.INTERNET_OPTION_SETTINGS_CHANGED, 0, 0);
         W32.InternetSetOptionW(0, W32.INTERNET_OPTION_REFRESH, 0, 0);
-    });
-    private static void WriteRegistry(Action<RegistryKey> write, bool create = false)
-        { using var k = OpenKey(true, create); if (k == null) return; write(k); NotifyWinInetRefresh(); }
-    private static void RestoreSnapshot(ProxyRegistrySnapshot r) => WriteRegistry(k => {
-        SetDword(k, 0);
-        static void Put(RegistryKey reg, string n, ProxyRegistryValue v)
-            { if (v.Exists && v.Value != null) reg.SetValue(n, v.Value, Rvk.String); else reg.DeleteValue(n, false); }
-        Put(k, "ProxyServer", r.Server); Put(k, "ProxyOverride", r.Override);
-        if (TryInt(r.Enable, out var en)) SetDword(k, en); else k.DeleteValue("ProxyEnable", false);
     });
 }

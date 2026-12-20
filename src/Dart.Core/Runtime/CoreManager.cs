@@ -23,14 +23,18 @@ public sealed partial class CoreManager : IDisposable {
     private static readonly string[] RetFiles = ["country.mmdb", "ASN.mmdb", "ASN.mmdb.stage"];
     private readonly AppStore _store; private readonly Lock _logLock = new(), _procLock = new();
     private readonly LogEntry[] _logs = new LogEntry[MaxLogs]; private readonly ElevatedTunHelperClient _tunHelper = new();
-    private int _logHead, _logCount; private long _logSeq, _cachedBinaryAt;
+    private int _logHead, _logCount; private long _logSeq, _cachedBinaryAt, _activeInstanceId;
     private Process? _process; private nint _jobHandle; private volatile bool _runningViaHelper;
     private Action<string>? _helperLineHandler; private Action<int>? _helperExitHandler;
     private string? _cachedBinaryPath; private volatile CachedVersionEntry? _cachedVersion;
+    public long ActiveInstanceId => Volatile.Read(ref _activeInstanceId);
     public string RuntimeDirectory { get; } public bool IsRunningViaHelper => _runningViaHelper;
     public string CoreDataDirectory => Combine(RuntimeDirectory, "core"); public string FletchDirectory => Combine(RuntimeDirectory, "fletch");
     public string FletchVersionMarkerPath => Combine(FletchDirectory, "fletch-version.txt");
+    public string FletchPreviousBinaryPath => Combine(FletchDirectory, FletchBinaryName + ".prev");
+    public string FletchPreviousVersionMarkerPath => Combine(FletchDirectory, "fletch-version.txt.prev");
     public string FletchGeoDataPath => Combine(CoreDataDirectory, FletchGeoDataFileName);
+    public string FletchPreviousGeoDataPath => Combine(CoreDataDirectory, FletchGeoDataFileName + ".prev");
     public string ConfigYamlPath => Combine(CoreDataDirectory, "config.yaml");
     public string BundledBinDirectory { get; } public string ClashApiSecret { get; } public bool IsRunning => ProcessId.HasValue;
     public event Action<LogEntry>? LogAdded; public event Action<int>? UnexpectedExit;
@@ -150,9 +154,47 @@ public sealed partial class CoreManager : IDisposable {
     }
     private Task<(int Code, string Out, string Err)> RunFletchCliAsync(string bin, IReadOnlyList<string> args, int ms, CancellationToken ct) =>
         RunCapturedProcessAsync(bin, args, ms, ct, safePaths: BuildSafePaths(), jobHandle: _jobHandle, stripAnsi: true);
+    public bool RestorePreviousCoreBinaryIfBroken() {
+        var cur = Combine(FletchDirectory, FletchBinaryName);
+        var prev = FletchPreviousBinaryPath;
+        if (File.Exists(cur) && Fu.IsValidPeExecutable(cur, 512 * 1024)) {
+            if (File.Exists(prev)) Fu.TryDelete(prev);
+            if (File.Exists(FletchPreviousVersionMarkerPath)) Fu.TryDelete(FletchPreviousVersionMarkerPath);
+            return false;
+        }
+        if (!File.Exists(prev) || !Fu.IsValidPeExecutable(prev, 512 * 1024)) return false;
+        try {
+            Fu.ReplaceFile(prev, cur);
+            Try(() => {
+                if (File.Exists(FletchPreviousVersionMarkerPath)) Fu.ReplaceFile(FletchPreviousVersionMarkerPath, FletchVersionMarkerPath);
+                else Fu.TryDelete(FletchVersionMarkerPath);
+            });
+            InvalidateBinaryCache();
+            return true;
+        } catch { return false; }
+    }
+    public bool RestorePreviousGeoDataIfBroken() {
+        var cur = FletchGeoDataPath;
+        var prev = FletchPreviousGeoDataPath;
+        if (File.Exists(cur) && Fu.IsValidFletchGeoFile(cur)) {
+            if (File.Exists(prev)) Fu.TryDelete(prev);
+            return false;
+        }
+        foreach (var cand in (ReadOnlySpan<string>)[prev, Combine(CoreDataDirectory, "fletch.fgd.stage")]) {
+            if (!File.Exists(cand) || !Fu.IsValidFletchGeoFile(cand)) continue;
+            try {
+                Fu.ReplaceFile(cand, cur);
+                if (!EqIc(cand, prev)) Fu.TryDelete(prev);
+                return true;
+            } catch { }
+        }
+        return false;
+    }
     public bool EnsureAndCheckGeoData() {
         Directory.CreateDirectory(CoreDataDirectory); var dest = FletchGeoDataPath; long destSec = 0;
         var valid = File.Exists(dest) && Fu.TryReadFletchGeoHeader(dest, out _, out _, out destSec);
+        if (!valid && RestorePreviousGeoDataIfBroken())
+            valid = File.Exists(dest) && Fu.TryReadFletchGeoHeader(dest, out _, out _, out destSec);
         if (File.Exists(dest) && !valid) Fu.TryDelete(dest);
         var fullDest = GetFullPath(dest);
         foreach (var src in (ReadOnlySpan<string>)[Combine(BundledBinDirectory, "fletch", FletchGeoDataFileName),
@@ -253,6 +295,7 @@ public sealed partial class CoreManager : IDisposable {
                 throw new InvalidOperationException(isEn ? $"{en} {p} is already in use by another process."
                     : $"{zh} {p} 已被其他程序占用。");
         Fu.WriteTextAtomic(ConfigYamlPath, yamlContent);
+        Interlocked.Increment(ref _activeInstanceId);
         string? fatalErr = null, lastDiag = null; int tunLogReady = 0, tunRetrying = 0, startState = 0, earlyCode = 0;
         string EarlyErr() => Volatile.Read(ref fatalErr) ?? $"Core exited early (code {Volatile.Read(ref earlyCode)}).";
         bool TryEarly(int c) {
@@ -303,14 +346,22 @@ public sealed partial class CoreManager : IDisposable {
                     if (Volatile.Read(ref fatalErr) == null) await CA(Task.Delay(150, ct));
                     throw new InvalidOperationException(EarlyErr());
                 }
-                var portsOk = Win32Native.AreLoopbackTcpPortsListening(mixedPort, clashApiPort, ProcessId ?? 0)
+                var pid = ProcessId;
+                if (!pid.HasValue) {
+                    if (Volatile.Read(ref fatalErr) == null) await CA(Task.Delay(150, ct));
+                    throw new InvalidOperationException(EarlyErr());
+                }
+                var portsOk = Win32Native.AreLoopbackTcpPortsListening(mixedPort, clashApiPort, pid.Value)
                     ? (lastMixed = lastApi = true)
                     : (lastMixed = await CA(IsPortOpenAsync(mixedPort, 80))) && (lastApi = await CA(IsPortOpenAsync(clashApiPort, 80)));
                 var tunOk = !enableTun || Volatile.Read(ref tunLogReady) != 0;
                 if (!tunOk && portsOk && !(tunOk = TunAdapterService.HasActiveTunInterface()) && Volatile.Read(ref tunRetrying) == 0
                     && await CA(TryAsync(() => apiClient.GetConfigsAsync(1500, ct))) is { } cfg)
                     (apiOk, tunOk) = (true, cfg.Tun?.Enable == true);
-                if (portsOk && tunOk && (apiOk || (apiOk = await CA(TryAsync(() => apiClient.GetConfigsAsync(1500, ct))) != null))) {
+                ct.ThrowIfCancellationRequested();
+                if (portsOk && tunOk && ProcessId.HasValue
+                    && (apiOk || (apiOk = await CA(TryAsync(() => apiClient.GetConfigsAsync(1500, ct))) != null))
+                    && ProcessId.HasValue) {
                     if (Interlocked.CompareExchange(ref startState, 1, 0) != 0) throw new InvalidOperationException(EarlyErr());
                     if (enableTun) TunAdapterService.FlushDnsAndNotifyBrowsers(true);
                     AppendLog(enableTun ? "[gui] Dart TUN is ready." : "[gui] Core is ready."); return;
@@ -319,6 +370,7 @@ public sealed partial class CoreManager : IDisposable {
             }
             var suf = Volatile.Read(ref lastDiag) is var d && HasText(d) ? $" ({d})" : "";
             var det = !lastMixed || !lastApi ? (isEn ? "local proxy/API ports did not open" : "本地代理或控制端口未就绪")
+                : !apiOk ? (isEn ? "controller API did not pass identity check" : "控制接口未通过身份校验")
                 : (isEn ? "Dart TUN adapter did not become ready" : "Dart TUN 虚拟网卡未就绪");
             throw new TimeoutException(enableTun
                 ? (isEn ? $"Timed out waiting for Dart TUN ({det}){suf}" : $"等待 Dart TUN 就绪超时（{det}）{suf}")

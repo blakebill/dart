@@ -78,26 +78,34 @@ public sealed class ClashApiClient : IDisposable {
     private async Task<T?> SendJsonAsync<T>(Hm method, string path, JsonTypeInfo<T> ti, int ms = 6000, bool ensureOk = true,
         bool nullOnUnsup = false, string? errLabel = null, CancellationToken ct = default) {
         using var cts = TimeoutCts(ms, ct); using var req = CreateReq(method, path);
-        using var resp = await CA(_http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
-        if (nullOnUnsup && (int)resp.StatusCode is 404 or 405 or 501) return default;
-        if (errLabel != null) {
-            var body = await CA(resp.Content.ReadAsStringAsync(cts.Token));
-            if (!resp.IsSuccessStatusCode) throw new HttpRequestException(
-                ExtractApiErrorMessage(body) is var e && HasText(e) ? e : $"{errLabel} returned HTTP {(int)resp.StatusCode}.",
-                null, resp.StatusCode);
-            return JsonSerializer.Deserialize(body, ti) ?? throw new InvalidDataException($"{errLabel} returned an empty response.");
+        try {
+            using var resp = await CA(_http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
+            if (nullOnUnsup && (int)resp.StatusCode is 404 or 405 or 501) return default;
+            if (errLabel != null) {
+                var body = await CA(resp.Content.ReadAsStringAsync(cts.Token));
+                if (!resp.IsSuccessStatusCode) throw new HttpRequestException(
+                    ExtractApiErrorMessage(body) is var e && HasText(e) ? e : $"{errLabel} returned HTTP {(int)resp.StatusCode}.",
+                    null, resp.StatusCode);
+                return JsonSerializer.Deserialize(body, ti) ?? throw new InvalidDataException($"{errLabel} returned an empty response.");
+            }
+            if (ensureOk) resp.EnsureSuccessStatusCode(); else if (!resp.IsSuccessStatusCode) return default;
+            await using var s = await CA(resp.Content.ReadAsStreamAsync(cts.Token));
+            return await CA(JsonSerializer.DeserializeAsync(s, ti, cts.Token));
+        } catch (OperationCanceledException ex) when (!ct.IsCancellationRequested) {
+            throw new TimeoutException($"Controller API {method} {path} timed out after {ms}ms.", ex);
         }
-        if (ensureOk) resp.EnsureSuccessStatusCode(); else if (!resp.IsSuccessStatusCode) return default;
-        await using var s = await CA(resp.Content.ReadAsStreamAsync(cts.Token));
-        return await CA(JsonSerializer.DeserializeAsync(s, ti, cts.Token));
     }
-    private async Task<bool> SendStatusAsync(Hm method, string path, string? json = null, int ms = 6000, bool ensureOk = true,
+    internal async Task<bool> SendStatusAsync(Hm method, string path, string? json = null, int ms = 6000, bool ensureOk = true,
         bool falseOnUnsup = false, CancellationToken ct = default) {
         using var cts = TimeoutCts(ms, ct); using var req = CreateReq(method, path);
         if (json != null) req.Content = new StringContent(json, Utf8, "application/json");
-        using var resp = await CA(_http.SendAsync(req, cts.Token));
-        if (falseOnUnsup && (int)resp.StatusCode is 404 or 405 or 501) return false;
-        if (ensureOk) resp.EnsureSuccessStatusCode(); return resp.IsSuccessStatusCode;
+        try {
+            using var resp = await CA(_http.SendAsync(req, cts.Token));
+            if (falseOnUnsup && (int)resp.StatusCode is 404 or 405 or 501) return false;
+            if (ensureOk) resp.EnsureSuccessStatusCode(); return resp.IsSuccessStatusCode;
+        } catch (OperationCanceledException ex) when (!ct.IsCancellationRequested) {
+            throw new TimeoutException($"Controller API {method} {path} timed out after {ms}ms.", ex);
+        }
     }
     private Task<T?> GetAsync<T>(string path, JsonTypeInfo<T> ti, int ms = 6000, bool ok = true, bool unsup = false,
         CancellationToken ct = default) => SendJsonAsync(Hm.Get, path, ti, ms, ok, unsup, ct: ct);
@@ -114,6 +122,27 @@ public sealed class ClashApiClient : IDisposable {
         SendStatusAsync(Hm.Patch, "/configs", KvJson("log-level", logLevel), ct: ct);
     public Task<bool> ReloadConfigsAsync(string yamlPayload, CancellationToken ct = default) =>
         SendStatusAsync(Hm.Put, "/configs?force=true", KvJson("payload", yamlPayload), 10_000, false, ct: ct);
+    public async Task<bool> VerifyRuntimeConfigAsync(string expectedMode, IReadOnlyCollection<string>? expectedProxyNames = null,
+        int? expectedRuleCount = null, int timeoutMs = 2500, CancellationToken ct = default) {
+        var ms = Math.Max(1, timeoutMs);
+        try {
+            var cfg = await CA(GetConfigsAsync(ms, ct));
+            if (cfg == null || !EqIc(cfg.Mode, expectedMode)) return false;
+            if (expectedProxyNames is { Count: > 0 }) {
+                using var pCts = TimeoutCts(ms, ct);
+                var proxies = await CA(GetAllProxyStatesAsync(pCts.Token));
+                if (proxies == null) return false;
+                foreach (var name in expectedProxyNames) if (HasText(name) && !proxies.ContainsKey(name)) return false;
+            }
+            if (expectedRuleCount is > 0) {
+                using var rCts = TimeoutCts(ms, ct);
+                var rules = await CA(GetLiveRulesAsync(rCts.Token));
+                if (rules.Count != expectedRuleCount.Value) return false;
+            }
+            return true;
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { return false; }
+    }
     public Task PatchTunMtuAsync(int mtu, CancellationToken ct = default) =>
         SendStatusAsync(Hm.Patch, "/configs", $$"""{"tun-mtu":{{NormalizeTunMtu(mtu)}}}""", ct: ct);
     public Task<ClashProxyState?> GetProxyGroupAsync(string groupName, CancellationToken ct = default) =>
@@ -204,23 +233,27 @@ public sealed class ClashApiClient : IDisposable {
     }
     public async Task<List<ProxyNode>> GetProviderNodesAsync(CancellationToken ct = default) {
         using var cts = TimeoutCts(8000, ct); using var req = CreateReq(Hm.Get, "/providers/proxies");
-        using var resp = await CA(_http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
-        if (!resp.IsSuccessStatusCode) return [];
-        await using var stream = await CA(resp.Content.ReadAsStreamAsync(cts.Token));
-        using var doc = await CA(JsonDocument.ParseAsync(stream, cancellationToken: cts.Token));
-        if (!doc.RootElement.TryGetProperty("providers", out var provs) || provs.ValueKind != JsonValueKind.Object) return [];
-        List<ProxyNode> list = [];
-        foreach (var prov in provs.EnumerateObject()) {
-            if (prov.Name.Equals("default", IC)
-                || !prov.Value.TryGetProperty("proxies", out var arr) || arr.ValueKind != JsonValueKind.Array) continue;
-            foreach (var p in arr.EnumerateArray()) {
-                var name = p.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
-                var type = (p.TryGetProperty("type", out var t) ? t.GetString() ?? "" : "").ToLowerInvariant();
-                if (Blank(name) || Blank(type) || type is "direct" or "reject" or "selector" or "urltest" or "fallback") continue;
-                list.Add(new() { Name = name, Type = type, Server = prov.Name, Port = 443, ProviderName = prov.Name });
+        try {
+            using var resp = await CA(_http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
+            if (!resp.IsSuccessStatusCode) return [];
+            await using var stream = await CA(resp.Content.ReadAsStreamAsync(cts.Token));
+            using var doc = await CA(JsonDocument.ParseAsync(stream, cancellationToken: cts.Token));
+            if (!doc.RootElement.TryGetProperty("providers", out var provs) || provs.ValueKind != JsonValueKind.Object) return [];
+            List<ProxyNode> list = [];
+            foreach (var prov in provs.EnumerateObject()) {
+                if (prov.Name.Equals("default", IC)
+                    || !prov.Value.TryGetProperty("proxies", out var arr) || arr.ValueKind != JsonValueKind.Array) continue;
+                foreach (var p in arr.EnumerateArray()) {
+                    var name = p.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+                    var type = (p.TryGetProperty("type", out var t) ? t.GetString() ?? "" : "").ToLowerInvariant();
+                    if (Blank(name) || Blank(type) || type is "direct" or "reject" or "selector" or "urltest" or "fallback") continue;
+                    list.Add(new() { Name = name, Type = type, Server = prov.Name, Port = 443, ProviderName = prov.Name });
+                }
             }
+            return list;
+        } catch (OperationCanceledException ex) when (!ct.IsCancellationRequested) {
+            throw new TimeoutException("Controller API GET /providers/proxies timed out after 8000ms.", ex);
         }
-        return list;
     }
     private static string? ExtractApiErrorMessage(string? body) => Blank(body) ? null : Try(() => {
         using var doc = JsonDocument.Parse(body);

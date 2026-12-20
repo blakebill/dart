@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -5,6 +6,7 @@ using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
+using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Xunit;
 
@@ -681,5 +683,564 @@ public sealed class ModernizationAndCoordinatorTests
             listener.Stop();
             try { await serverTask; } catch { }
         }
+    }
+
+    private sealed class MockSystemProxyBackend : ISystemProxyBackend
+    {
+        private ProxyRegistrySnapshot _state;
+        public bool FailApply { get; set; }
+        public bool FailRestore { get; set; }
+        public bool FailDisable { get; set; }
+        public bool IgnoreApplyWrite { get; set; }
+        public int ApplyCount { get; private set; }
+        public int RestoreCount { get; private set; }
+        public int DisableCount { get; private set; }
+
+        public MockSystemProxyBackend(ProxyRegistrySnapshot? initial = null) => _state = CloneSnap(initial ?? new());
+
+        public ProxyRegistrySnapshot Current => CloneSnap(_state);
+
+        public void SetExternalState(bool enabled, string? server, string? bypass = null) => _state = new()
+        {
+            Enable = new() { Exists = true, Value = enabled ? "1" : "0" },
+            Server = new() { Exists = server != null, Value = server },
+            Override = new() { Exists = bypass != null, Value = bypass }
+        };
+
+        public ProxyRegistrySnapshot ReadSnapshot() => CloneSnap(_state);
+
+        public void ApplyProxy(string server, string bypass)
+        {
+            ApplyCount++;
+            if (FailApply) throw new UnauthorizedAccessException("Mock ApplyProxy failure.");
+            if (IgnoreApplyWrite) return;
+            _state = new()
+            {
+                Enable = new() { Exists = true, Value = "1" },
+                Server = new() { Exists = true, Value = server },
+                Override = new() { Exists = true, Value = bypass }
+            };
+        }
+
+        public void RestoreSnapshot(ProxyRegistrySnapshot snapshot)
+        {
+            RestoreCount++;
+            if (FailRestore) throw new UnauthorizedAccessException("Mock RestoreSnapshot failure.");
+            _state = CloneSnap(snapshot);
+        }
+
+        public void DisableIfServerMatches(string server)
+        {
+            DisableCount++;
+            if (FailDisable) throw new UnauthorizedAccessException("Mock DisableIfServerMatches failure.");
+            if (_state.Server.Exists && string.Equals(_state.Server.Value?.Trim(), server.Trim(), StringComparison.OrdinalIgnoreCase))
+                _state.Enable = new() { Exists = true, Value = "0" };
+        }
+
+        private static ProxyRegistrySnapshot CloneSnap(ProxyRegistrySnapshot s) => new()
+        {
+            OwnedServer = s.OwnedServer,
+            Enable = new() { Exists = s.Enable.Exists, Value = s.Enable.Value },
+            Server = new() { Exists = s.Server.Exists, Value = s.Server.Value },
+            Override = new() { Exists = s.Override.Exists, Value = s.Override.Value }
+        };
+    }
+
+    [Fact]
+    public async Task SystemProxyService_EnableVerifyDisable_RestoresOriginalSnapshotAndClearsOwnership()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-sysproxy-basic-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppStore(tempDir);
+            var backend = new MockSystemProxyBackend(new()
+            {
+                Enable = new() { Exists = true, Value = "1" },
+                Server = new() { Exists = true, Value = "corp.proxy.local:8080" },
+                Override = new() { Exists = true, Value = "*.corp.local" }
+            });
+            using var svc = new SystemProxyService(store, backend);
+
+            Assert.False(svc.HasPendingUnrestoredOwnership);
+            Assert.True(await svc.EnableOwnedProxyAsync(7890));
+            Assert.True(svc.HasPendingUnrestoredOwnership);
+            Assert.Equal("1", backend.Current.Enable.Value);
+            Assert.Equal("127.0.0.1:7890", backend.Current.Server.Value);
+            Assert.Equal(AppConstants.DefaultProxyBypass, backend.Current.Override.Value);
+
+            var (owned, restore) = store.GetSystemProxyOwnership();
+            Assert.Equal("127.0.0.1:7890", owned);
+            Assert.NotNull(restore);
+            Assert.Equal("corp.proxy.local:8080", restore!.Server.Value);
+
+            await svc.DisableOwnedProxyAsync();
+            Assert.False(svc.HasPendingUnrestoredOwnership);
+            Assert.Equal("1", backend.Current.Enable.Value);
+            Assert.Equal("corp.proxy.local:8080", backend.Current.Server.Value);
+            Assert.Equal("*.corp.local", backend.Current.Override.Value);
+
+            // Read-back verification failure during EnableOwnedProxyAsync must throw and roll back cleanly
+            backend.IgnoreApplyWrite = true;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => svc.EnableOwnedProxyAsync(7891));
+            Assert.False(svc.HasPendingUnrestoredOwnership);
+            Assert.Equal("corp.proxy.local:8080", backend.Current.Server.Value);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task SystemProxyService_ThirdPartyProxyChange_NeverOverwrittenOnDisableOrBootHeal()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-sysproxy-3p-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppStore(tempDir);
+            var backend = new MockSystemProxyBackend(new()
+            {
+                Enable = new() { Exists = true, Value = "0" },
+                Server = new() { Exists = false },
+                Override = new() { Exists = false }
+            });
+            using var svc = new SystemProxyService(store, backend);
+
+            Assert.True(await svc.EnableOwnedProxyAsync(7890));
+            // Third-party proxy client takes over ProxyServer
+            backend.SetExternalState(enabled: true, server: "127.0.0.1:10809", bypass: "localhost;<local>");
+            var restoresBefore = backend.RestoreCount;
+
+            await svc.DisableOwnedProxyAsync();
+            Assert.False(svc.HasPendingUnrestoredOwnership);
+            Assert.Equal(restoresBefore, backend.RestoreCount);
+            Assert.Equal("1", backend.Current.Enable.Value);
+            Assert.Equal("127.0.0.1:10809", backend.Current.Server.Value);
+            Assert.Equal("localhost;<local>", backend.Current.Override.Value);
+
+            // Re-enable and simulate crash + third-party takeover before next boot heal
+            backend.SetExternalState(enabled: false, server: null);
+            Assert.True(await svc.EnableOwnedProxyAsync(7890));
+            backend.SetExternalState(enabled: true, server: "127.0.0.1:10809", bypass: "*.example");
+            restoresBefore = backend.RestoreCount;
+
+            await svc.HealStaleProxyOnBootAsync();
+            Assert.False(svc.HasPendingUnrestoredOwnership);
+            Assert.Equal(restoresBefore, backend.RestoreCount);
+            Assert.Equal("1", backend.Current.Enable.Value);
+            Assert.Equal("127.0.0.1:10809", backend.Current.Server.Value);
+            Assert.Equal("*.example", backend.Current.Override.Value);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task SystemProxyService_UserManuallyDisabledProxy_RestoresServerWithoutReEnabling()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-sysproxy-manualoff-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppStore(tempDir);
+            var backend = new MockSystemProxyBackend(new()
+            {
+                Enable = new() { Exists = true, Value = "1" },
+                Server = new() { Exists = true, Value = "prev.proxy:3128" },
+                Override = new() { Exists = true, Value = "*.internal" }
+            });
+            using var svc = new SystemProxyService(store, backend);
+
+            Assert.True(await svc.EnableOwnedProxyAsync(7890));
+            // User manually turns ProxyEnable = 0 in Windows Settings while ProxyServer still points to Dart
+            backend.SetExternalState(enabled: false, server: "127.0.0.1:7890", bypass: AppConstants.DefaultProxyBypass);
+
+            await svc.DisableOwnedProxyAsync();
+            Assert.False(svc.HasPendingUnrestoredOwnership);
+            Assert.Equal("0", backend.Current.Enable.Value);
+            Assert.Equal("prev.proxy:3128", backend.Current.Server.Value);
+            Assert.Equal("*.internal", backend.Current.Override.Value);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task SystemProxyService_RegistryWriteFault_PreservesOwnershipAcrossDisableAndBootHealUntilRetrySucceeds()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-sysproxy-fault-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppStore(tempDir);
+            var backend = new MockSystemProxyBackend(new()
+            {
+                Enable = new() { Exists = true, Value = "0" },
+                Server = new() { Exists = true, Value = "orig.proxy:8888" },
+                Override = new() { Exists = true, Value = "intranet" }
+            });
+            using var svc = new SystemProxyService(store, backend);
+
+            Assert.True(await svc.EnableOwnedProxyAsync(7890));
+            Assert.True(svc.HasPendingUnrestoredOwnership);
+
+            // Inject UnauthorizedAccessException on registry write
+            backend.FailRestore = true;
+            backend.FailDisable = true;
+
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => svc.DisableOwnedProxyAsync());
+            Assert.True(svc.HasPendingUnrestoredOwnership);
+            var (owned1, restore1) = store.GetSystemProxyOwnership();
+            Assert.Equal("127.0.0.1:7890", owned1);
+            Assert.Equal("orig.proxy:8888", restore1?.Server.Value);
+
+            Assert.False(await svc.TryDisableOwnedProxyAsync());
+            Assert.True(svc.HasPendingUnrestoredOwnership);
+
+            // HealStaleProxyOnBootAsync must also keep ownership when restore throws
+            await svc.HealStaleProxyOnBootAsync();
+            Assert.True(svc.HasPendingUnrestoredOwnership);
+            Assert.False(await svc.TryHealStaleProxyOnBootAsync());
+            Assert.True(svc.HasPendingUnrestoredOwnership);
+            var (owned2, restore2) = store.GetSystemProxyOwnership();
+            Assert.Equal("127.0.0.1:7890", owned2);
+            Assert.Equal("orig.proxy:8888", restore2?.Server.Value);
+
+            // Once fault clears, retry restores original snapshot and clears ownership
+            backend.FailRestore = false;
+            backend.FailDisable = false;
+            Assert.True(await svc.TryHealStaleProxyOnBootAsync());
+            Assert.False(svc.HasPendingUnrestoredOwnership);
+            Assert.Equal("0", backend.Current.Enable.Value);
+            Assert.Equal("orig.proxy:8888", backend.Current.Server.Value);
+            Assert.Equal("intranet", backend.Current.Override.Value);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task SystemProxyService_FailedPortChange_ReconcilesPreviousOwnershipSoLaterDisableRestoresOriginal()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-sysproxy-portchg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppStore(tempDir);
+            var backend = new MockSystemProxyBackend(new()
+            {
+                Enable = new() { Exists = true, Value = "1" },
+                Server = new() { Exists = true, Value = "corp.orig:8080" },
+                Override = new() { Exists = true, Value = "*.corp" }
+            });
+            using var svc = new SystemProxyService(store, backend);
+
+            // 1. Enable on port 7890 succeeds
+            Assert.True(await svc.EnableOwnedProxyAsync(7890));
+            Assert.Equal("127.0.0.1:7890", backend.Current.Server.Value);
+
+            // 2. Port change to 7891 fails on both ApplyProxy and fallback RestoreSnapshot while registry still points at 7890
+            backend.FailApply = true;
+            backend.FailRestore = true;
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => svc.EnableOwnedProxyAsync(7891));
+
+            // Store ownership MUST be reconciled back to 127.0.0.1:7890 (with original restore snapshot), NOT left at 7891
+            Assert.True(svc.HasPendingUnrestoredOwnership);
+            var (ownedAfterFail, restoreAfterFail) = store.GetSystemProxyOwnership();
+            Assert.Equal("127.0.0.1:7890", ownedAfterFail);
+            Assert.NotNull(restoreAfterFail);
+            Assert.Equal("127.0.0.1:7890", restoreAfterFail!.OwnedServer);
+            Assert.Equal("corp.orig:8080", restoreAfterFail.Server.Value);
+            Assert.Equal("127.0.0.1:7890", backend.Current.Server.Value);
+
+            // 3. Once fault clears, DisableOwnedProxyAsync matches 7890, restores original snapshot, and clears ownership
+            backend.FailApply = false;
+            backend.FailRestore = false;
+            await svc.DisableOwnedProxyAsync();
+            Assert.False(svc.HasPendingUnrestoredOwnership);
+            Assert.Equal("1", backend.Current.Enable.Value);
+            Assert.Equal("corp.orig:8080", backend.Current.Server.Value);
+            Assert.Equal("*.corp", backend.Current.Override.Value);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ClashApiClient_InternalTimeoutThrowsTimeoutException_WhileCallerCancelThrowsOperationCanceled()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var releaseSlow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var firstLine = await ReadHttpRequestLineAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            await releaseSlow.Task.WaitAsync(serverCts.Token);
+                            await WriteHttpResponseAsync(client, stream, 200, "OK", """{"mode":"rule"}""", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        try
+        {
+            using var api = new ClashApiClient();
+            api.Configure(port, "test-secret");
+
+            // 1. SendJsonAsync internal timeout throws TimeoutException (NOT OperationCanceledException)
+            var jsonTimeoutEx = await Assert.ThrowsAsync<TimeoutException>(() => api.GetConfigsAsync(timeoutMs: 150));
+            Assert.Contains("timed out", jsonTimeoutEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            // 2. SendStatusAsync internal timeout throws TimeoutException (NOT OperationCanceledException)
+            var statusTimeoutEx = await Assert.ThrowsAsync<TimeoutException>(
+                () => api.SendStatusAsync(HttpMethod.Patch, "/configs", """{"mode":"rule"}""", ms: 150));
+            Assert.Contains("timed out", statusTimeoutEx.Message, StringComparison.OrdinalIgnoreCase);
+
+            // 3. Caller cancellation before internal timeout throws OperationCanceledException (NOT TimeoutException)
+            using var callerCts = new CancellationTokenSource(120);
+            var cancelEx = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => api.GetConfigsAsync(timeoutMs: 5000, ct: callerCts.Token));
+            Assert.IsNotType<TimeoutException>(cancelEx);
+        }
+        finally
+        {
+            releaseSlow.TrySetResult();
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ClashApiClient_VerifyRuntimeConfigAsync_ValidatesModeProxiesRulesAndHandlesMismatchOrTimeout()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var delayConfigsMs = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var firstLine = await ReadHttpRequestLineAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            var target = firstLine.Split(' ')[1];
+                            if (target == "/configs")
+                            {
+                                var d = Volatile.Read(ref delayConfigsMs);
+                                if (d > 0) await Task.Delay(d, serverCts.Token);
+                                await WriteHttpResponseAsync(client, stream, 200, "OK", """{"mode":"rule"}""", serverCts.Token);
+                            }
+                            else if (target == "/proxies")
+                            {
+                                var body = """{"proxies":{"HK-01":{"name":"HK-01","type":"Trojan"},"JP-01":{"name":"JP-01","type":"Trojan"}}}""";
+                                await WriteHttpResponseAsync(client, stream, 200, "OK", body, serverCts.Token);
+                            }
+                            else if (target == "/rules")
+                            {
+                                var body = """{"rules":[{"type":"DOMAIN","payload":"a.test","proxy":"HK-01"},"""
+                                    + """{"type":"MATCH","payload":"","proxy":"HK-01"}]}""";
+                                await WriteHttpResponseAsync(client, stream, 200, "OK", body, serverCts.Token);
+                            }
+                            else
+                            {
+                                await WriteHttpResponseAsync(client, stream, 404, "Not Found", "{}", serverCts.Token);
+                            }
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        try
+        {
+            using var api = new ClashApiClient();
+            api.Configure(port, "");
+
+            // Full match succeeds
+            Assert.True(await api.VerifyRuntimeConfigAsync("rule", ["HK-01", "JP-01"], expectedRuleCount: 2, timeoutMs: 2000));
+            // Mode mismatch fails
+            Assert.False(await api.VerifyRuntimeConfigAsync("global", ["HK-01"], expectedRuleCount: 2, timeoutMs: 2000));
+            // Missing proxy name fails
+            Assert.False(await api.VerifyRuntimeConfigAsync("rule", ["HK-01", "US-99"], expectedRuleCount: 2, timeoutMs: 2000));
+            // Rule count mismatch fails
+            Assert.False(await api.VerifyRuntimeConfigAsync("rule", ["HK-01"], expectedRuleCount: 5, timeoutMs: 2000));
+
+            // Timeout returns false when caller ct is not cancelled
+            Volatile.Write(ref delayConfigsMs, 1500);
+            Assert.False(await api.VerifyRuntimeConfigAsync("rule", ["HK-01"], expectedRuleCount: 2, timeoutMs: 120));
+
+            // Caller cancellation still propagates OperationCanceledException
+            using var callerCts = new CancellationTokenSource(80);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => api.VerifyRuntimeConfigAsync("rule", timeoutMs: 3000, ct: callerCts.Token));
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    private static byte[] CreateSyntheticPeBytes(byte tagByte, int size = 512 * 1024 + 64)
+    {
+        var data = new byte[size];
+        data[0] = (byte)'M';
+        data[1] = (byte)'Z';
+        BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(0x3C, 4), 0x80);
+        "PE\0\0"u8.CopyTo(data.AsSpan(0x80, 4));
+        data[0x100] = tagByte;
+        return data;
+    }
+
+    private static byte[] CreateSyntheticFgdBytes(ulong buildUnixSec)
+    {
+        var data = new byte[64];
+        "FGD"u8.CopyTo(data.AsSpan(0, 3));
+        data[3] = 0x02;
+        BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(16, 8), 64);
+        BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(24, 8), 64);
+        BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(32, 8), (ulong)data.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(40, 8), buildUnixSec);
+        return data;
+    }
+
+    [Fact]
+    public void CoreManager_RestorePreviousCoreBinaryAndGeoDataIfBroken_RestoresAndCleansBackups()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-core-restore-{Guid.NewGuid():N}");
+        var emptyBundled = Path.Combine(tempDir, "bundled");
+        Directory.CreateDirectory(emptyBundled);
+        try
+        {
+            var store = new AppStore(tempDir);
+            using var core = new CoreManager(store, emptyBundled);
+            var updates = new UpdateService(store, core);
+            var curBin = Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName);
+
+            // 1. Corrupt fletch.exe with valid .prev restores binary + version marker
+            var prevPe = CreateSyntheticPeBytes(0x41);
+            File.WriteAllText(curBin, "corrupt");
+            File.WriteAllText(core.FletchVersionMarkerPath, "9.9.9-bad");
+            File.WriteAllBytes(core.FletchPreviousBinaryPath, prevPe);
+            File.WriteAllText(core.FletchPreviousVersionMarkerPath, "1.2.3");
+
+            Assert.True(core.RestorePreviousCoreBinaryIfBroken());
+            Assert.True(FileUtils.IsValidPeExecutable(curBin, 512 * 1024));
+            Assert.Equal(0x41, File.ReadAllBytes(curBin)[0x100]);
+            Assert.Equal("1.2.3", File.ReadAllText(core.FletchVersionMarkerPath));
+            Assert.False(File.Exists(core.FletchPreviousBinaryPath));
+            Assert.False(File.Exists(core.FletchPreviousVersionMarkerPath));
+
+            // 2. Valid fletch.exe with stale .prev deletes stale .prev and returns false
+            File.WriteAllBytes(core.FletchPreviousBinaryPath, CreateSyntheticPeBytes(0x42));
+            File.WriteAllText(core.FletchPreviousVersionMarkerPath, "1.0.0");
+            Assert.False(core.RestorePreviousCoreBinaryIfBroken());
+            Assert.False(File.Exists(core.FletchPreviousBinaryPath));
+            Assert.False(File.Exists(core.FletchPreviousVersionMarkerPath));
+            Assert.Equal(0x41, File.ReadAllBytes(curBin)[0x100]);
+
+            // 3. BackupCurrentGeoDataForRollback + corrupt fletch.fgd restores from .prev
+            File.WriteAllBytes(core.FletchGeoDataPath, CreateSyntheticFgdBytes(1_700_000_100));
+            Assert.True(updates.BackupCurrentGeoDataForRollback());
+            Assert.True(File.Exists(core.FletchPreviousGeoDataPath));
+
+            File.WriteAllText(core.FletchGeoDataPath, "corrupt-fgd");
+            Assert.True(core.RestorePreviousGeoDataIfBroken());
+            Assert.True(FileUtils.TryReadFletchGeoHeader(core.FletchGeoDataPath, out _, out _, out var restoredTs));
+            Assert.Equal(1_700_000_100L, restoredTs);
+            Assert.False(File.Exists(core.FletchPreviousGeoDataPath));
+
+            // 4. Missing fletch.fgd with valid fletch.fgd.stage restores from .stage
+            File.Delete(core.FletchGeoDataPath);
+            var stagePath = Path.Combine(core.CoreDataDirectory, "fletch.fgd.stage");
+            File.WriteAllBytes(stagePath, CreateSyntheticFgdBytes(1_700_000_200));
+            Assert.True(core.RestorePreviousGeoDataIfBroken());
+            Assert.True(FileUtils.TryReadFletchGeoHeader(core.FletchGeoDataPath, out _, out _, out var stageTs));
+            Assert.Equal(1_700_000_200L, stageTs);
+            Assert.False(File.Exists(stagePath));
+
+            // 5. Valid fletch.fgd with stale .prev cleans up .prev and returns false
+            File.WriteAllBytes(core.FletchPreviousGeoDataPath, CreateSyntheticFgdBytes(1_700_000_050));
+            Assert.False(core.RestorePreviousGeoDataIfBroken());
+            Assert.False(File.Exists(core.FletchPreviousGeoDataPath));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void RuntimeTransactionPrimitives_GenerateMonotonicIdsAndIndependentRecoveryCts()
+    {
+        var id1 = TransactionIdGenerator.Next();
+        var id2 = TransactionIdGenerator.Next();
+        Assert.True(id2 > id1);
+
+        using var recoveryCts = Rt.CreateRecoveryCts(5000);
+        Assert.False(recoveryCts.IsCancellationRequested);
+
+        var outcome = new OperationOutcome<string>(id2, OperationResultStatus.FailedAndRolledBack, false, false,
+            OperationErrorCategory.KernelApi, "rollback ok", "fallback");
+        Assert.Equal(id2, outcome.TransactionId);
+        Assert.Equal(OperationResultStatus.FailedAndRolledBack, outcome.Status);
+        Assert.Equal(OperationErrorCategory.KernelApi, outcome.ErrorCategory);
+        Assert.Equal("fallback", outcome.Value);
+
+        var conflict = new ProfileVersionConflictException("sub-1", "stale ticket");
+        Assert.Equal("sub-1", conflict.ProfileId);
+
+        var primary = new TimeoutException("api timeout");
+        var secondary = new IOException("rollback failed");
+        var recoveryEx = new OperationRecoveryException("recovery needed",
+            OperationResultStatus.FailedWithRecoveryRequired, primary, secondary);
+        Assert.Equal(OperationResultStatus.FailedWithRecoveryRequired, recoveryEx.Status);
+        Assert.Same(primary, recoveryEx.InnerException);
+        Assert.Same(secondary, recoveryEx.RecoveryException);
     }
 }

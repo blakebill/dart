@@ -29,6 +29,30 @@ internal static class Rt {
     public static ConfiguredValueTaskAwaitable<T> CA<T>(ValueTask<T> t) => t.ConfigureAwait(false);
     public static CancellationTokenSource TimeoutCts(int ms, CancellationToken ct = default)
         { var c = CancellationTokenSource.CreateLinkedTokenSource(ct); c.CancelAfter(ms); return c; }
+    public static CancellationTokenSource CreateRecoveryCts(int timeoutMs = 15_000) => new(timeoutMs);
+}
+public enum CoreRuntimeState { Stopped, Starting, Running, Reloading, Restarting, Stopping, Recovering, Faulted }
+public enum RuntimeConsistencyState { Synced, Applying, SavedPendingStart, RolledBack, RecoveryRequired, Unknown }
+public enum OperationResultStatus { Succeeded, FailedWithoutChange, FailedAndRolledBack, FailedWithRecoveryRequired, Cancelled, Superseded }
+public enum OperationErrorCategory {
+    None, Validation, Storage, Permission, Network, KernelApi, Timeout, Cancelled, VersionConflict, RollbackFailed, RecoveryFailed
+}
+public sealed record OperationOutcome<T>(
+    long TransactionId, OperationResultStatus Status, bool Persisted, bool Applied,
+    OperationErrorCategory ErrorCategory = OperationErrorCategory.None, string? UserMessage = null,
+    T? Value = default, Exception? Error = null);
+public static class TransactionIdGenerator {
+    private static long _next;
+    public static long Next() => Interlocked.Increment(ref _next);
+}
+public sealed class ProfileVersionConflictException(string profileId, string message) : InvalidOperationException(message) {
+    public string ProfileId { get; } = profileId;
+}
+public sealed class OperationRecoveryException(
+    string message, OperationResultStatus status, Exception primaryException, Exception? recoveryException = null)
+    : InvalidOperationException(message, primaryException) {
+    public OperationResultStatus Status { get; } = status;
+    public Exception? RecoveryException { get; } = recoveryException;
 }
 public sealed class OperationSupersededException : OperationCanceledException {
     private static string Msg(string lane) => $"Operation on lane '{lane}' was superseded by a newer request.";

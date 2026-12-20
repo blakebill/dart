@@ -20,7 +20,8 @@ namespace Dart.Core.Runtime;
 public sealed class DartController : IDisposable {
     public const string CoreLifecycleLane = RuntimeService.CoreLifecycleLane;
     public const string RoutingSelectionLane = RuntimeService.RoutingSelectionLane;
-    public const string ProbeAndTestLane = RuntimeService.ProbeAndTestLane, CustomOnlyProfileId = "__custom__";
+    public const string ProbeAndTestLane = RuntimeService.ProbeAndTestLane;
+    public const string CustomOnlyProfileId = ProfileActivationService.CustomOnlyProfileId;
     private const string GProxy = ProxyGroup, GAuto = AutoGroup, GSmart = SmartGroup, GFallback = FallbackGroup, GGlobal = GlobalGroup;
 
     private sealed record ActiveSweepNodesSnapshot(string ProfileId, List<ProxyNode> RoutableNodes, bool HasProxyProviders);
@@ -33,7 +34,9 @@ public sealed class DartController : IDisposable {
     private readonly ConfigApplyTracker _applyTracker;
     private readonly RuntimeService _runtime;
     private readonly RuleService _rules;
+    private readonly ProfileActivationService _activation;
     private readonly SubscriptionNodeService _subNodes;
+    private readonly BackupRestoreService _backupRestore;
     private readonly string? _customDataDir; private SmartSelectionEngine? _smart;
     private CancellationTokenSource? _runtimeLoopsCts, _bgTimersCts, _activeTrafficCts;
     private volatile ActiveSweepNodesSnapshot? _activeSweepNodes;
@@ -101,6 +104,8 @@ public sealed class DartController : IDisposable {
     public ProcessDiscoveryService Processes { get; } = new(); public UpdateService Updates { get; }
     public ToolboxService Toolbox { get; } public RuntimeService Runtime => _runtime;
     public RuleService Rules => _rules; public SubscriptionNodeService SubscriptionNodes => _subNodes;
+    internal ProfileActivationService ProfileActivation => _activation;
+    internal BackupRestoreService BackupRestore => _backupRestore;
     public bool IsBackgroundDeepSleep => _isDeepSleep; public bool IsDisplayOff => _isDisplayOff;
     public bool IsLowPowerState => _isLowPower; public SmartSelectionEngine Smart => Volatile.Read(ref _smart) ?? InitSmartEngine();
     public event Action? StateChanged; public event Action<TrafficSample>? TrafficUpdated;
@@ -156,26 +161,53 @@ public sealed class DartController : IDisposable {
             BeginTxLog = BeginTxLog,
             EndTxLog = EndTxLog
         });
+        _activation = new(Store, Core, Transactions, _recovery, _runtime, _applyTracker, new() {
+            IsEnglish = () => IsEn,
+            CaptureCurrentDesiredSnapshot = CaptureCurrentDesiredSnapshot,
+            ConfirmAppliedTicketAsync = ConfirmAppliedTicketAsync,
+            MarkSavedPendingStartIfStopped = MarkSavedPendingStartIfStopped,
+            RefreshRecoverySummarySnapshot = () => RefreshRecoverySummarySnapshot(),
+            RaiseStateChanged = RaiseStateChanged,
+            Log = Log,
+            BeginTxLog = BeginTxLog,
+            EndTxLog = EndTxLog
+        });
         _subNodes = new(Store, History, Transactions, _recovery, _runtime, _applyTracker, new() {
             IsEnglish = () => IsEn,
             GetRunningProxyPort = () => RunningProxyPort,
             HasCoreBinary = () => Core.ResolveBinaryPath() != null,
             IsCoreProcessRunning = () => Core.IsRunning,
-            GetEffectiveActiveProfileId = GetEffectiveActiveProfileId,
+            GetEffectiveActiveProfileId = _activation.GetEffectiveActiveProfileId,
             CommitMutationAsync = CommitMutationAsync,
             StartCoreAsync = ct => StartCoreAsync(ct),
             RestartCoreIfRunningAsync = ct => RestartCoreIfRunningAsync(ct),
             StopCoreAsync = StopCoreAsync,
             BuildValidatedCandidateConfigAsync = (sub, s, val, ct) =>
-                BuildValidatedCandidateConfigAsync(sub, s, validateWithCore: val, ct: ct),
+                _activation.BuildValidatedCandidateConfigAsync(sub, s, validateWithCore: val, ct: ct),
             BuildPreparedApplyAsync = (sub, s, val, pre, ct) =>
-                BuildPreparedApplyAsync(sub, s, validateWithCore: val, isPreCommitCandidate: pre, ct: ct),
+                _activation.BuildPreparedApplyAsync(sub, s, validateWithCore: val, isPreCommitCandidate: pre, ct: ct),
             CompensateActiveKernelUnlockedAsync = (fb, s, wasSys, ex, jTxId, rel) =>
-                CompensateActiveKernelUnlockedAsync(fb, s, wasSys, ex, jTxId, releaseInFlight: rel),
+                _activation.CompensateActiveKernelUnlockedAsync(fb, s, wasSys, ex, jTxId, releaseInFlight: rel),
             ConfirmAppliedTicketAsync = ConfirmAppliedTicketAsync,
             MarkSavedPendingStartIfStopped = MarkSavedPendingStartIfStopped,
             RaiseStateChanged = RaiseStateChanged,
             TrimIfDeepSleep = TrimIfDeepSleep,
+            Log = Log,
+            BeginTxLog = BeginTxLog,
+            EndTxLog = EndTxLog
+        });
+        _backupRestore = new(Store, Backups, Transactions, _recovery, _runtime, _applyTracker, new() {
+            IsEnglish = () => IsEn,
+            IsCoreProcessRunning = () => Core.IsRunning,
+            HasEffectiveActiveProfile = () => _activation.GetEffectiveActiveProfile() != null,
+            CancelSubscriptionRefreshes = () => _subNodes.CancelSubscriptionRefreshes(),
+            CancelCrsRefreshes = () => _rules.CancelCrsRefreshes(),
+            StartCoreUnlockedAsync = (opCt, preserveSys) => StartCoreUnlockedAsync(opCt, preserveSys),
+            ResetCachesAfterRestore = () => { ClearLiveViewCaches(true); ResetLiveCaches(); _activeSweepNodes = null; },
+            SetSmartMode = mode => Smart.SetMode(mode),
+            MarkSavedPendingStartIfStopped = MarkSavedPendingStartIfStopped,
+            RefreshRecoverySummarySnapshot = () => RefreshRecoverySummarySnapshot(),
+            RaiseStateChanged = RaiseStateChanged,
             Log = Log,
             BeginTxLog = BeginTxLog,
             EndTxLog = EndTxLog
@@ -207,7 +239,6 @@ public sealed class DartController : IDisposable {
     private Task RunLifecycleAsync(Func<CancellationToken, Task> fn, CancellationToken ct) => _runtime.RunLifecycleAsync(fn, ct);
     private Task<T> RunLifecycleAsync<T>(Func<CancellationToken, Task<T>> fn, CancellationToken ct) => _runtime.RunLifecycleAsync(fn, ct);
     private Task RunRoutingAsync(Func<CancellationToken, Task> fn, CancellationToken ct) => _runtime.RunRoutingAsync(fn, ct);
-    private Task CancelAuxLanesAsync() => _runtime.CancelAuxLanesAsync();
     private Task GetWakeTask(ref TaskCompletionSource w) { lock (_wakeGate) return w.Task.IsCompleted ? (w = WakeTcs()).Task : w.Task; }
     private void SignalWake(ref TaskCompletionSource w) {
         TaskCompletionSource prev; lock (_wakeGate) { prev = w; if (prev.Task.IsCompleted) w = WakeTcs(); } prev.TrySetResult();
@@ -468,88 +499,30 @@ public sealed class DartController : IDisposable {
                 if (seen.Add(pn.Name) && (!routableOnly || IsTransitRoutable(pn))) list.Add(pn);
         })); return list;
     }
-    private (long CustomNodesVersion, List<CustomNodeRecord> EnabledCustom) CaptureEnabledCustomNodesSnapshot() {
-        for (var i = 0; i < 3; i++) {
-            var v1 = Store.CustomNodesVersion;
-            var enabled = Store.ListCustomNodes().Where(static c => c.Enabled).ToList();
-            if (Store.CustomNodesVersion == v1) return (v1, enabled);
-        }
-        return (Store.CustomNodesVersion, Store.ListCustomNodes().Where(static c => c.Enabled).ToList());
-    }
-    private (long LocalRulesRevision, List<LocalRuleRecord> LocalRules) CaptureLocalRulesSnapshot() {
-        for (var i = 0; i < 3; i++) {
-            var r1 = Store.LocalRulesRevision;
-            var rules = Store.ListLocalRules();
-            if (Store.LocalRulesRevision == r1) return (r1, rules);
-        }
-        return (Store.LocalRulesRevision, Store.ListLocalRules());
-    }
-    internal async Task<(HydratedSubscription Prof, BuiltCoreConfig Built, ConfigInputSnapshot InputSnapshot)>
+    internal Task<(HydratedSubscription Prof, BuiltCoreConfig Built, ConfigInputSnapshot InputSnapshot)>
         BuildPreparedCandidateConfigAsync(
             HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
             string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
             bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
-            CancellationToken ct = default) {
-        var (customNodesVer, enabledCustom) = CaptureEnabledCustomNodesSnapshot();
-        var prof = BuildEffectiveProfile(candidateActiveSub, enabledCustom)
-            ?? throw new InvalidOperationException(Msg(
-                "Please import a subscription profile or add a custom node first.", "请先导入订阅配置或添加自定义节点。"));
-        ct.ThrowIfCancellationRequested();
-        var miss = ProxyProviderValidator.FindUnavailableProviderFiles(prof.ClashProxyProviders, Core.CoreDataDirectory);
-        if (miss.Count > 0)
-            throw new FileNotFoundException($"Profile references missing local proxy-provider file(s): {string.Join(", ", miss)}");
-        var s = (candidateSettings ?? Cfg).Clone();
-        var sel = candidateSelectedNode ?? Store.SelectedNode ?? GAuto;
-        var pin = useExplicitPin ? candidatePinOverride?.Clone() : Store.GetNodeOverride();
-        var (localRulesRev, localRules) = CaptureLocalRulesSnapshot();
-        var hydratedRuleSets = Store.GetAllHydratedCustomRuleSets(true);
-        List<EnabledRuleSetStamp> enabledCrsStamps = [];
-        foreach (var crs in hydratedRuleSets)
-            if (crs.Enabled) enabledCrsStamps.Add(new(crs.Id, crs.ObjectGeneration, crs.ContentRevision, crs.Target));
-        var built = BuildConfigCore(prof, s, sel, localRules, hydratedRuleSets);
-        var rawSnap = ConfigInputSnapshot.Create(
-            prof.Id, prof.ConfigHash, prof.ObjectGeneration, prof.ContentRevision,
-            prof.FallbackNodes, customNodesVer, localRulesRev, enabledCrsStamps, s, sel, pin);
-        var currentDesired = CaptureCurrentDesiredSnapshot();
-        ConfigInputSnapshot inputSnap;
-        if (isPreCommitCandidate) {
-            var (_, baseVer) = _applyTracker.SyncDesired(currentDesired);
-            inputSnap = rawSnap with { SourceDesiredVersion = baseVer };
-        } else if (Eq(rawSnap.Fingerprint, currentDesired.Fingerprint)) {
-            (inputSnap, _) = _applyTracker.SyncDesired(rawSnap);
-        } else {
-            var (_, latestVer) = _applyTracker.SyncDesired(currentDesired);
-            inputSnap = rawSnap with { SourceDesiredVersion = latestVer > 1 ? latestVer - 1 : 0 };
-        }
-        ct.ThrowIfCancellationRequested();
-        if (validateWithCore && Core.ResolveBinaryPath() != null) {
-            var (ok, output) = await CA(Core.ValidateConfigYamlAsync(built.Yaml, ct));
-            if (!ok) throw new InvalidDataException(HasText(output)
-                ? $"Core configuration validation failed: {output}"
-                : "Core configuration validation failed.");
-        }
-        return (prof, built, inputSnap);
-    }
-    internal async Task<(HydratedSubscription Prof, BuiltCoreConfig Built)> BuildValidatedCandidateConfigAsync(
+            CancellationToken ct = default) =>
+        _activation.BuildPreparedCandidateConfigAsync(
+            candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride,
+            useExplicitPin, validateWithCore, isPreCommitCandidate, ct);
+    internal Task<(HydratedSubscription Prof, BuiltCoreConfig Built)> BuildValidatedCandidateConfigAsync(
         HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
-        string? candidateSelectedNode = null, bool validateWithCore = false, CancellationToken ct = default) {
-        var (prof, built, _) = await CA(BuildPreparedCandidateConfigAsync(
-            candidateActiveSub, candidateSettings, candidateSelectedNode,
-            validateWithCore: validateWithCore, isPreCommitCandidate: true, ct: ct));
-        return (prof, built);
-    }
-    private async Task<PreparedKernelApply> BuildPreparedApplyAsync(
+        string? candidateSelectedNode = null, bool validateWithCore = false, CancellationToken ct = default) =>
+        _activation.BuildValidatedCandidateConfigAsync(
+            candidateActiveSub, candidateSettings, candidateSelectedNode, validateWithCore, ct);
+    private Task<PreparedKernelApply> BuildPreparedApplyAsync(
         HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
         string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
         bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
-        CancellationToken ct = default) {
-        var (prof, built, snap) = await CA(BuildPreparedCandidateConfigAsync(
+        CancellationToken ct = default) =>
+        _activation.BuildPreparedApplyAsync(
             candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride,
-            useExplicitPin, validateWithCore, isPreCommitCandidate, ct));
-        return new(prof, snap.SettingsSnapshot, built, snap, candidatePinOverride, useExplicitPin);
-    }
+            useExplicitPin, validateWithCore, isPreCommitCandidate, ct);
     private Task<PreparedKernelApply> BuildPreparedConfigAsync(CancellationToken ct) =>
-        BuildPreparedApplyAsync(Store.GetSubscription(Store.ActiveSubId), ct: ct);
+        _activation.BuildPreparedConfigAsync(ct);
 
     public (int Reachable, int Total, bool Ready) GetAvailableNodesSummary(IReadOnlyList<ProxyNode> allNodes, bool running) {
         var total = allNodes.Count; if (!running || total == 0) return (0, total, false);
@@ -1025,63 +998,13 @@ public sealed class DartController : IDisposable {
                 throw;
             }
         }, ct);
-    public string? GetEffectiveActiveProfileId() => Store.ActiveSubId ?? (Store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null);
-
+    public string? GetEffectiveActiveProfileId() => _activation.GetEffectiveActiveProfileId();
     internal HydratedSubscription? BuildEffectiveProfile(
-        HydratedSubscription? baseSub, IReadOnlyList<CustomNodeRecord> enabledCustom) {
-        if (enabledCustom.Count == 0) return baseSub;
-        var cap = enabledCustom.Count + (baseSub?.Nodes.Count ?? 0);
-        HashSet<string> used = new(cap, ScOrd); Dictionary<string, int> nextSfx = new(ScOrd);
-        List<ProxyNode>? subNodes = null;
-        if (baseSub != null) {
-            subNodes = new List<ProxyNode>(baseSub.Nodes.Count);
-            foreach (var n in baseSub.Nodes) {
-                if (n == null) continue; var bn = Blank(n.Name) ? "node" : n.Name;
-                if (used.Contains(bn) || Ccb.ReservedNodeNamesIgnoreCase.Contains(bn)) {
-                    var ren = n.Clone(); ren.Name = Ccb.AllocateUniqueNodeName(bn, used, nextSfx); subNodes.Add(ren);
-                } else { used.Add(bn); nextSfx.TryAdd(bn, 2); subNodes.Add(n); }
-            }
-        }
-        var customNodes = new List<ProxyNode>(enabledCustom.Count);
-        foreach (var rec in enabledCustom) {
-            var cn = rec.Node.Clone(); cn.CustomNodeId = rec.Id; var fb = $"{cn.Type.ToUpperInvariant()} {cn.Server}:{cn.Port}";
-            cn.Name = Ccb.AllocateUniqueNodeName(Blank(cn.Name) ? fb : cn.Name, used, nextSfx); customNodes.Add(cn);
-        }
-        if (baseSub == null) return new() {
-            Id = CustomOnlyProfileId, Name = Msg("Custom Nodes", "自定义节点"), Format = "custom",
-            UpdatedAt = enabledCustom.Max(static c => c.UpdatedAt), Nodes = customNodes
-        };
-        List<ProxyNode> nodes = [.. customNodes, .. subNodes!];
-        var merged = new HydratedSubscription {
-            Nodes = nodes, PolicyGroups = baseSub.PolicyGroups, ClashRules = baseSub.ClashRules,
-            ClashRuleProviders = baseSub.ClashRuleProviders, ClashProxyProviders = baseSub.ClashProxyProviders,
-            ClashHosts = baseSub.ClashHosts, ClashDns = baseSub.ClashDns, Raw = baseSub.Raw
-        }; baseSub.CopyMetadataTo(merged); return merged;
-    }
-    public HydratedSubscription? GetEffectiveActiveProfile() =>
-        BuildEffectiveProfile(Store.GetSubscription(Store.ActiveSubId), Store.ListCustomNodes().Where(static c => c.Enabled).ToList());
-
-    private BuiltCoreConfig BuildConfigCore(
-        HydratedSubscription prof, AppSettings s, string? selectedNode,
-        IReadOnlyList<LocalRuleRecord> localRules, IReadOnlyList<HydratedCustomRuleSet> enabledRuleSets) {
-        var hasGeo = Core.EnsureAndCheckGeoData();
-        if (s.BlockQuic && !hasGeo) Log("BlockQuic skipped because GeoData (fletch.fgd) is missing.");
-        var extra = new List<string>(LocalRulesEngine.BuildRuleLines(localRules));
-        foreach (var crs in enabledRuleSets) if (crs.Enabled && crs.Rules.Count > 0) extra.AddRange(crs.Rules);
-        var built = Ccb.Build(prof, new() {
-            Settings = s, Selected = selectedNode, ClashApiSecret = Core.ClashApiSecret,
-            KernelSmart = true, KernelSmartMode = true, HasGeoData = hasGeo, ExtraRules = extra
-        });
-        if (built.IncompatibleNodes > 0) Log($"Fletch compatibility filter skipped {built.IncompatibleNodes} unsupported node(s) "
-            + $"({Ccb.FormatCompatibilityReasonSummary(built.IncompatibleReasons, true)}).");
-        return built;
-    }
-    public Task<(HydratedSubscription Profile, BuiltCoreConfig Built)> BuildCurrentConfigInternalAsync() {
-        var prof = GetEffectiveActiveProfile() ?? throw new InvalidOperationException(Msg(
-            "Please import a subscription profile or add a custom node first.", "请先导入订阅配置或添加自定义节点。"));
-        return Task.FromResult((prof, BuildConfigCore(
-            prof, Cfg, Store.SelectedNode, Store.ListLocalRules(), Store.GetAllHydratedCustomRuleSets(true))));
-    }
+        HydratedSubscription? baseSub, IReadOnlyList<CustomNodeRecord> enabledCustom) =>
+        _activation.BuildEffectiveProfile(baseSub, enabledCustom);
+    public HydratedSubscription? GetEffectiveActiveProfile() => _activation.GetEffectiveActiveProfile();
+    public Task<(HydratedSubscription Profile, BuiltCoreConfig Built)> BuildCurrentConfigInternalAsync() =>
+        _activation.BuildCurrentConfigInternalAsync();
 
     public Task SetSystemProxyAsync(bool enable, CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
         var s = Cfg;
@@ -1775,230 +1698,15 @@ public sealed class DartController : IDisposable {
     public Task RollbackSubscriptionAsync(string id, CancellationToken ct = default) =>
         _subNodes.RollbackSubscriptionAsync(id, ct);
 
-    public Task<string?> RestoreSelectedBackupAsync(string token, CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
-        var logTxId = BeginTxLog("RestoreBackup"); var sw = Stopwatch.StartNew();
-        try {
-            var prepared = await CA(Task.Run(() => Backups.PrepareRestore(token), opCt));
-            var (wasRun, wasSys, prevActive) = (ActiveOrIntended, HasSysProxy, Store.ActiveSubId);
-            _subNodes.CancelSubscriptionRefreshes();
-            _rules.CancelCrsRefreshes();
-            await CA(CancelAuxLanesAsync());
-            var expectedTargetActive = prepared.Document.Data.ActiveSub is { Length: > 0 } a
-                && prepared.Document.Data.Subscriptions.Any(s => s?.Id == a)
-                ? a : prepared.Document.Data.Subscriptions.FirstOrDefault()?.Id;
-            var expectedTargetSub = expectedTargetActive != null
-                ? prepared.Document.Data.Subscriptions.FirstOrDefault(s => s?.Id == expectedTargetActive) : null;
-            var expectedTargetHash = expectedTargetSub != null ? Fingerprints.ConfigFingerprint(expectedTargetSub) : "empty-store";
-            var prevHash = prevActive != null ? Store.GetSubscriptionMetadata(prevActive)?.ConfigHash : null;
-            var protectedFiles = Store.GetReferencedPayloadFiles();
-            var jRec = Transactions.Begin("RestoreBackup", expectedTargetActive, prevActive, expectedTargetActive,
-                "ApplyingExternal", protectedFiles: protectedFiles, previousRevision: prevHash, targetRevision: expectedTargetHash,
-                requiresActiveProfile: expectedTargetActive != null);
-            using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
-            try {
-                if (wasRun) await CA(_runtime.StopUnlockedAsync(false));
-                try {
-                    await CA(Task.Run(() => Backups.CommitPreparedRestore(prepared), CancellationToken.None));
-                    Try(() => Transactions.UpdatePhase(jRec.TransactionId, "CommittedIndex"));
-                } catch (Exception commitEx) {
-                    Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
-                    Exception? recEx = null;
-                    if (wasRun && !Core.IsRunning && !_runtime.ShuttingDown) {
-                        using var recCts = CreateRecoveryCts(15_000);
-                        try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); }
-                        catch (Exception ex) { recEx = ex; }
-                    }
-                    if (recEx != null) {
-                        Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
-                        RuntimeState = CoreRuntimeState.Faulted;
-                        var errMsg = Msg(
-                            $"Backup restore failed and restarting the previous core also failed: {recEx.Message}",
-                            $"备份恢复失败，且重新启动原内核也失败：{recEx.Message}");
-                        _applyTracker.SetState(RuntimeConsistencyState.Unknown, errMsg);
-                        txScope.Dispose();
-                        RefreshRecoverySummarySnapshot();
-                        RaiseStateChanged();
-                        EndTxLog(logTxId, "RestoreBackup", OperationResultStatus.FailedWithRecoveryRequired, sw.ElapsedMilliseconds, recEx.Message);
-                        throw new OperationRecoveryException(
-                            errMsg, OperationResultStatus.FailedWithRecoveryRequired, commitEx, recEx);
-                    }
-                    if (wasRun)
-                        _applyTracker.MarkRolledBack(Msg("Backup restore failed; previous session restored.", "备份恢复失败，已恢复原运行状态。"));
-                    Try(() => Transactions.Complete(jRec.TransactionId));
-                    txScope.Dispose();
-                    RefreshRecoverySummarySnapshot();
-                    RaiseStateChanged();
-                    EndTxLog(logTxId, "RestoreBackup", OperationResultStatus.FailedAndRolledBack, sw.ElapsedMilliseconds, commitEx.Message);
-                    throw;
-                }
-                ClearLiveViewCaches(true);
-                ResetLiveCaches();
-                _activeSweepNodes = null;
-                var r = Cfg;
-                Smart.SetMode(r.SmartMode);
-                string? startErr = null;
-                if (wasRun) {
-                    if (GetEffectiveActiveProfile() != null) {
-                        try { await CA(StartCoreUnlockedAsync(opCt, !r.EnableTun && r.AutoSetSystemProxy)); }
-                        catch (Exception sx) {
-                            if (!Core.IsRunning) { _runtime.CoreIntended = false; RuntimeState = CoreRuntimeState.Faulted; }
-                            startErr = HasText(sx.Message) ? sx.Message : "Core failed to start after backup restore.";
-                            _applyTracker.SetState(RuntimeConsistencyState.SavedNotApplied, startErr);
-                        }
-                    } else {
-                        _runtime.CoreIntended = false;
-                        if (Store.LastRunning) Store.LastRunning = false;
-                        RuntimeState = CoreRuntimeState.Stopped;
-                        _applyTracker.SetState(RuntimeConsistencyState.Synced, null);
-                    }
-                } else MarkSavedPendingStartIfStopped();
-                if (startErr != null) {
-                    Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, startErr));
-                    txScope.Dispose();
-                    RefreshRecoverySummarySnapshot();
-                } else {
-                    Try(() => Transactions.Complete(jRec.TransactionId));
-                    txScope.Dispose();
-                    _recovery.CompleteSupersededForExplicitOperation(
-                        "RestoreBackup", null, jRec.TransactionId, "Superseded by verified backup restore.", Log);
-                    Try(Store.PruneOrphanPayloads);
-                    RefreshRecoverySummarySnapshot();
-                }
-                RaiseStateChanged();
-                EndTxLog(logTxId, "RestoreBackup",
-                    startErr == null ? OperationResultStatus.Succeeded : OperationResultStatus.FailedWithRecoveryRequired,
-                    sw.ElapsedMilliseconds, startErr);
-                return startErr;
-            } finally { txScope.Dispose(); }
-        } catch (OperationRecoveryException) { throw; }
-        catch (Exception ex) {
-            EndTxLog(logTxId, "RestoreBackup",
-                ex is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedWithoutChange,
-                sw.ElapsedMilliseconds, ex.Message);
-            throw;
-        }
-    }, ct);
-
-    private async Task CompensateActiveKernelUnlockedAsync(
+    public Task<string?> RestoreSelectedBackupAsync(string token, CancellationToken ct = default) =>
+        _backupRestore.RestoreSelectedBackupAsync(token, ct);
+    internal Task CompensateActiveKernelUnlockedAsync(
         HydratedSubscription? fallbackSub, AppSettings s, bool wasSys, Exception primaryEx, string? jTxId,
-        ManagedNodeOverride? pinOverride = null, bool useExplicitPin = false, Action? releaseInFlight = null) {
-        Exception? recEx = null;
-        using var recCts = CreateRecoveryCts(15_000);
-        try {
-            var targetSub = fallbackSub ?? (Store.ActiveSubId != null ? Store.GetSubscription(Store.ActiveSubId) : null);
-            var enabledCustom = Store.ListCustomNodes().Where(static c => c.Enabled).ToList();
-            if (BuildEffectiveProfile(targetSub, enabledCustom) == null) {
-                if (IsCoreRunning) await CA(_runtime.StopUnlockedAsync(true));
-                _applyTracker.MarkRolledBack(Msg("Change failed; core stopped because no active profile remains.",
-                    "变更失败，因当前无有效配置已停止内核。"));
-                if (jTxId != null) Try(() => Transactions.Complete(jTxId));
-                releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
-                RaiseStateChanged();
-                return;
-            }
-            var prepPrev = await CA(BuildPreparedApplyAsync(
-                targetSub, s, candidatePinOverride: pinOverride, useExplicitPin: useExplicitPin,
-                validateWithCore: false, ct: recCts.Token));
-            await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
-                prepPrev, recCts.Token, wasSys, closeConns: true, allowHotReloadWithPreserve: true,
-                completePendingRecovery: false));
-            _applyTracker.MarkRolledBack(Msg("Change failed and was rolled back to the previous configuration.",
-                "变更应用失败，已回滚至原配置。"));
-            if (jTxId != null) Try(() => Transactions.Complete(jTxId));
-            releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
-        } catch (Exception ex) { recEx = ex; }
-        if (recEx != null) {
-            if (jTxId != null) Try(() => Transactions.MarkRecoveryRequired(jTxId, recEx.Message));
-            RuntimeState = CoreRuntimeState.Faulted;
-            var errMsg = Msg(
-                $"Change failed and restoring the previous configuration also failed: {recEx.Message}",
-                $"变更失败，且恢复原配置时也失败：{recEx.Message}");
-            _applyTracker.SetState(
-                jTxId != null ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.RecoveryRequired, errMsg);
-            releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
-            RaiseStateChanged();
-            throw new OperationRecoveryException(
-                errMsg, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
-        }
-        RaiseStateChanged();
-    }
-    public async Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) {
-        _ = Store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
-        await CA(RunLifecycleAsync(async opCt => {
-            var txId = BeginTxLog("ActivateProfile", id); var sw = Stopwatch.StartNew();
-            _ = Store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
-            var (prevId, prevPin, wasRun, wasSys) = (Store.ActiveSubId, Store.GetNodeOverride(), ActiveOrIntended, HasSysProxy);
-            if (Eq(prevId, id)) {
-                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
-                return;
-            }
-            if (!wasRun) {
-                Store.CommitProfileActivation(id);
-                await CA(CancelAuxLanesAsync());
-                MarkSavedPendingStartIfStopped();
-                RaiseStateChanged();
-                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
-                return;
-            }
-            PreparedKernelApply prepB;
-            var pinForB = prevPin != null && HasText(prevPin.ProfileId) && Eq(prevPin.ProfileId, id) ? prevPin : null;
-            try {
-                var subB = Store.GetSubscription(id) ?? throw new KeyNotFoundException("Subscription not found.");
-                prepB = await CA(BuildPreparedApplyAsync(
-                    subB, Cfg, candidatePinOverride: pinForB, useExplicitPin: true,
-                    validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt));
-            } catch (Exception ex) {
-                EndTxLog(txId, "ActivateProfile",
-                    ex is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedWithoutChange,
-                    sw.ElapsedMilliseconds, ex.Message);
-                throw;
-            }
-            var prevHash = prevId != null ? Store.GetSubscriptionMetadata(prevId)?.ConfigHash : null;
-            var reqSeq = _applyTracker.NextRequestSeq();
-            var jRec = Transactions.Begin("ActivateProfile", id, prevId, id, "ApplyingExternal",
-                previousRevision: prevHash, targetRevision: prepB.Profile.ConfigHash, requiresActiveProfile: true);
-            using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
-            var storeCommitted = false;
-            try {
-                await CA(CancelAuxLanesAsync());
-                var appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
-                    prepB, opCt, null, closeConns: true, reqSeq: reqSeq, confirmApplied: false));
-                opCt.ThrowIfCancellationRequested();
-                Store.CommitProfileActivation(id);
-                storeCommitted = true;
-                Try(() => Transactions.Complete(jRec.TransactionId));
-                txScope.Dispose();
-                _recovery.CompleteSupersededForExplicitOperation("ActivateProfile", id, jRec.TransactionId,
-                    $"Superseded by verified activation of '{id}'.", Log);
-                await CA(ConfirmAppliedTicketAsync(appliedTicket, completePendingRecovery: true, opCt));
-                RaiseStateChanged();
-                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
-            } catch (Exception primaryEx) {
-                if (_runtime.ShuttingDown) { Try(() => Transactions.Complete(jRec.TransactionId)); throw; }
-                Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
-                if (storeCommitted) {
-                    Try(() => {
-                        if (prevId == null || Store.GetSubscriptionMetadata(prevId) != null)
-                            Store.CommitProfileActivation(prevId, clearIncompatibleOverride: false);
-                        Store.SetNodeOverride(prevPin);
-                    });
-                }
-                var curA = prevId != null ? Store.GetSubscription(prevId) : null;
-                try {
-                    await CA(CompensateActiveKernelUnlockedAsync(
-                        curA, Cfg, wasSys, primaryEx, jRec.TransactionId, pinOverride: prevPin, useExplicitPin: true,
-                        releaseInFlight: txScope.Dispose));
-                } catch (OperationRecoveryException ore) {
-                    EndTxLog(txId, "ActivateProfile", ore.Status, sw.ElapsedMilliseconds, ore.Message);
-                    throw;
-                }
-                EndTxLog(txId, "ActivateProfile",
-                    primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
-                    sw.ElapsedMilliseconds, primaryEx.Message);
-                throw;
-            } finally { txScope.Dispose(); }
-        }, ct));
-    }
+        ManagedNodeOverride? pinOverride = null, bool useExplicitPin = false, Action? releaseInFlight = null) =>
+        _activation.CompensateActiveKernelUnlockedAsync(
+            fallbackSub, s, wasSys, primaryEx, jTxId, pinOverride, useExplicitPin, releaseInFlight);
+    public Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) =>
+        _activation.ActivateSubscriptionAsync(id, ct);
     private static (List<PolicyGroup> Prep, List<PolicyGroup> Exp) BuildPreparedGroups(HydratedSubscription sub, AppSettings s) {
         var names = sub.Nodes.Where(IsCompat).Select(static n => n.Name).ToList();
         var prep = Pgn.PrepareSourcePolicyGroups(sub.PolicyGroups, names, [.. sub.ClashProxyProviders.Keys]);

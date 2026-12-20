@@ -4012,4 +4012,297 @@ public sealed class BugAuditRegressionTests : IDisposable
             $"{sR1} -> {sR2}",
             $"PASS (sub-a restored, SelRev={selRevAfterR1} stable)"));
     }
+
+    [Fact]
+    public async Task ProfileActivationService_And_BackupRestoreService_DirectExtraction_PreservesRollbackRecoveryAndRestartSafety()
+    {
+        // Part 1: ProfileActivationService direct extraction, candidate snapshot, rollback without re-entry,
+        // and compensation failure leaving RecoveryRequired intact across restart.
+        {
+            var dir = Path.Combine(_tempDir, "batch5-activation");
+            var proxyFile = Path.Combine(_tempDir, "batch5-activation-proxy.json");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            Directory.CreateDirectory(dir);
+            var proxy = new FileBackedSystemProxyBackend(proxyFile);
+
+            string subAId, subBId, subBHash;
+            using (var ctrl = new DartController(dir, emptyBin, proxy))
+            {
+                Assert.NotNull(ctrl.ProfileActivation);
+                Assert.NotNull(ctrl.BackupRestore);
+                ctrl.Store.UpdateSettings(s =>
+                {
+                    s.Language = "en";
+                    s.EnableTun = false;
+                    s.AutoSetSystemProxy = false;
+                    s.BlockQuic = false;
+                    s.UseBuiltinRules = false;
+                });
+
+                var subA = ctrl.Store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "b5-sub-a",
+                    Name = "Batch5 Profile A",
+                    Format = "clash",
+                    Nodes = [new ProxyNode { Name = "B5-Node-A", Type = "socks5", Server = "127.0.0.1", Port = 1101 }],
+                    Raw = "proxies:\n  - { name: B5-Node-A, type: socks5, server: 127.0.0.1, port: 1101 }\n"
+                }, makeActiveIfNone: true);
+                var subB = ctrl.Store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "b5-sub-b",
+                    Name = "Batch5 Profile B",
+                    Format = "clash",
+                    Nodes = [new ProxyNode { Name = "B5-Node-B", Type = "socks5", Server = "127.0.0.1", Port = 1102 }],
+                    Raw = "proxies:\n  - { name: B5-Node-B, type: socks5, server: 127.0.0.1, port: 1102 }\n"
+                }, makeActiveIfNone: false);
+                subAId = subA.Id;
+                subBId = subB.Id;
+                subBHash = subB.ConfigHash;
+
+                // Verify extracted effective profile & frozen candidate config building
+                Assert.Equal(subAId, ctrl.ProfileActivation.GetEffectiveActiveProfileId());
+                Assert.Equal(ctrl.ProfileActivation.GetEffectiveActiveProfileId(), ctrl.GetEffectiveActiveProfileId());
+                var eff = ctrl.ProfileActivation.GetEffectiveActiveProfile();
+                Assert.NotNull(eff);
+                Assert.Equal(subAId, eff!.Id);
+
+                var (prepProf, prepBuilt, prepSnap) = await ctrl.ProfileActivation.BuildPreparedCandidateConfigAsync(
+                    subB, isPreCommitCandidate: true);
+                Assert.Equal(subBId, prepProf.Id);
+                Assert.Contains("B5-Node-B", prepBuilt.Yaml);
+                Assert.Equal(subBId, prepSnap.EffectiveProfileId);
+                Assert.Equal(subBHash, prepSnap.ProfileConfigHash);
+
+                var (valProf, valBuilt) = await ctrl.ProfileActivation.BuildValidatedCandidateConfigAsync(subB);
+                Assert.Equal(subBId, valProf.Id);
+                Assert.Contains("B5-Node-B", valBuilt.Yaml);
+
+                // Attach mock running core: candidate reload for subB fails while rollback reload for subA succeeds
+                var (_, mockApiPort) = AllocateTwoFreePorts();
+                ctrl.AttachMockRunningCoreForTest(mockApiPort, initTopology: true);
+                var reloadedIds = new List<string>();
+                var failRollback = false;
+                ctrl.HotReloadTestHook = (prof, _, _, _) =>
+                {
+                    lock (reloadedIds) reloadedIds.Add(prof.Id);
+                    if (string.Equals(prof.Id, subBId, StringComparison.Ordinal)) return Task.FromResult(false);
+                    return Task.FromResult(!failRollback);
+                };
+
+                // 1a: Activation failure triggers rollback via CompensateActiveKernelUnlockedAsync without re-entering CoreLifecycleLane
+                await Assert.ThrowsAsync<InvalidOperationException>(() => ctrl.ActivateSubscriptionAsync(subBId));
+                Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+                Assert.Equal(subAId, ctrl.Store.ActiveSubId);
+                Assert.Equal(subAId, ctrl.AppliedProfileId);
+                Assert.Equal(RuntimeConsistencyState.RolledBack, ctrl.ConfigApplyState);
+                Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+                Assert.Empty(ctrl.Transactions.ListPending());
+                Assert.Equal([subBId, subAId], reloadedIds);
+
+                // 1b: Compensation failure throws OperationRecoveryException and preserves ActivateProfile in RecoveryRequired
+                reloadedIds.Clear();
+                failRollback = true;
+                var recEx = await Assert.ThrowsAsync<OperationRecoveryException>(() =>
+                    ctrl.ProfileActivation.ActivateSubscriptionAsync(subBId));
+                Assert.Equal(OperationResultStatus.FailedWithRecoveryRequired, recEx.Status);
+                Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+                Assert.Equal(CoreRuntimeState.Faulted, ctrl.RuntimeState);
+                Assert.Equal(subAId, ctrl.Store.ActiveSubId);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.RecoveryRequired, ctrl.RecoverySummary.State);
+                Assert.Equal("recovery-required", ctrl.CaptureRuntimeStatusSnapshotSync().RecoveryState);
+                Assert.Equal([subBId, subAId], reloadedIds);
+
+                var pendingAct = Assert.Single(ctrl.Transactions.ListPending());
+                Assert.Equal("ActivateProfile", pendingAct.OperationType);
+                Assert.Equal("RecoveryRequired", pendingAct.Phase);
+                Assert.Equal(subAId, pendingAct.PreviousValue);
+                Assert.Equal(subBId, pendingAct.TargetValue);
+                Assert.Equal(subBHash, pendingAct.TargetRevision);
+                Assert.False(string.IsNullOrWhiteSpace(pendingAct.FailureReason));
+
+                await ctrl.ShutdownAsync();
+            }
+
+            // Restart after failed compensation: RecoveryRequired journal MUST survive restart until verified activation succeeds
+            using (var ctrlRestart = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrlRestart.ReconcileStartupConsistencyAsync();
+                Assert.Equal(subAId, ctrlRestart.Store.ActiveSubId);
+                var recRestart = Assert.Single(ctrlRestart.Transactions.ListPending());
+                Assert.Equal("ActivateProfile", recRestart.OperationType);
+                Assert.Equal("RecoveryRequired", recRestart.Phase);
+                Assert.Equal(0, recRestart.RetryCount);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrlRestart.ConsistencyState);
+                Assert.Equal("recovery-required", ctrlRestart.CaptureRuntimeStatusSnapshotSync().RecoveryState);
+
+                // Verified activation clears the superseded RecoveryRequired journal cleanly with zero re-entry violations
+                var (_, mockApiPort2) = AllocateTwoFreePorts();
+                ctrlRestart.AttachMockRunningCoreForTest(mockApiPort2, initTopology: true);
+                ctrlRestart.HotReloadTestHook = (_, _, _, _) => Task.FromResult(true);
+
+                await ctrlRestart.ActivateSubscriptionAsync(subBId);
+                Assert.Equal(0, ctrlRestart.Runtime.ReentrancyViolationCount);
+                Assert.Equal(subBId, ctrlRestart.Store.ActiveSubId);
+                Assert.Equal(subBId, ctrlRestart.AppliedProfileId);
+                Assert.Empty(ctrlRestart.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrlRestart.ConfigApplyState);
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrlRestart.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.Healthy, ctrlRestart.RecoverySummary.State);
+                Assert.Equal("healthy", ctrlRestart.CaptureRuntimeStatusSnapshotSync().RecoveryState);
+                await ctrlRestart.ShutdownAsync();
+            }
+        }
+
+        // Part 2: BackupRestoreService direct extraction — post-commit core start failure preserves RestoreBackup
+        // in RecoveryRequired (ConfigApplyState=SavedNotApplied, RecoveryState="recovery-required") across 2 startups
+        // and clears ONLY when verified recovery succeeds.
+        {
+            var dir = Path.Combine(_tempDir, "batch5-backup");
+            var proxyFile = Path.Combine(_tempDir, "batch5-backup-proxy.json");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            Directory.CreateDirectory(dir);
+            var proxy = new FileBackedSystemProxyBackend(proxyFile);
+            var backupPath = Path.Combine(_tempDir, "batch5-backup.json");
+            string expectedBackupHash;
+
+            using (var ctrl = new DartController(dir, emptyBin, proxy))
+            {
+                ctrl.Store.UpdateSettings(s =>
+                {
+                    s.Language = "en";
+                    s.EnableTun = false;
+                    s.AutoSetSystemProxy = false;
+                    s.BlockQuic = false;
+                    s.UseBuiltinRules = false;
+                });
+                var backupSub = ctrl.Store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "b5-backup-target",
+                    Name = "Batch5 Backup Target",
+                    Format = "clash",
+                    Nodes = [new ProxyNode { Name = "B5-Backup-Node", Type = "socks5", Server = "127.0.0.1", Port = 1103 }],
+                    Raw = "proxies:\n  - { name: B5-Backup-Node, type: socks5, server: 127.0.0.1, port: 1103 }\n"
+                }, makeActiveIfNone: true);
+                expectedBackupHash = backupSub.ConfigHash;
+                ctrl.Backups.ExportBackup(backupPath);
+
+                // Switch live store to a different profile and attach mock running core
+                ctrl.Store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "b5-live-orig",
+                    Name = "Batch5 Live Orig",
+                    Format = "clash",
+                    Nodes = [new ProxyNode { Name = "B5-Live-Node", Type = "socks5", Server = "127.0.0.1", Port = 1104 }],
+                    Raw = "proxies:\n  - { name: B5-Live-Node, type: socks5, server: 127.0.0.1, port: 1104 }\n"
+                }, makeActiveIfNone: false);
+                ctrl.Store.ActiveSubId = "b5-live-orig";
+
+                var (_, mockApiPort) = AllocateTwoFreePorts();
+                ctrl.AttachMockRunningCoreForTest(mockApiPort, initTopology: true);
+                ctrl.Runtime.StopCoreTestHook = () =>
+                {
+                    ctrl.Runtime.ForceCoreRunningForTest = false;
+                    return Task.CompletedTask;
+                };
+                ctrl.Runtime.StartCoreTestHook = (_, _) =>
+                    throw new InvalidOperationException("Simulated post-restore core start failure");
+
+                // Preflight invalid token rejects cleanly before stopping core
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    ctrl.BackupRestore.RestoreSelectedBackupAsync("bad-token"));
+                Assert.True(ctrl.Runtime.IsCoreRunning);
+                Assert.Equal("b5-live-orig", ctrl.Store.ActiveSubId);
+                Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+
+                // Valid backup commits to store, then post-commit core start fails -> RecoveryRequired + SavedNotApplied
+                var summary = ctrl.Backups.SelectBackupFile(backupPath);
+                var startErr = await ctrl.RestoreSelectedBackupAsync(summary.Token);
+                Assert.False(string.IsNullOrWhiteSpace(startErr));
+                Assert.Contains("Simulated post-restore core start failure", startErr);
+                Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+                Assert.False(ctrl.Runtime.IsCoreRunning);
+                Assert.Equal(CoreRuntimeState.Faulted, ctrl.RuntimeState);
+                Assert.Equal("b5-backup-target", ctrl.Store.ActiveSubId);
+                Assert.Equal(RuntimeConsistencyState.SavedNotApplied, ctrl.ConfigApplyState);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.RecoveryRequired, ctrl.RecoverySummary.State);
+
+                var statusSnap = ctrl.CaptureRuntimeStatusSnapshotSync();
+                Assert.Equal("saved-not-applied", statusSnap.ConfigApplyState);
+                Assert.Equal("recovery-required", statusSnap.RecoveryState);
+                Assert.Equal("recovery-required", statusSnap.ConsistencyState);
+
+                var rec = Assert.Single(ctrl.Transactions.ListPending());
+                Assert.Equal("RestoreBackup", rec.OperationType);
+                Assert.Equal("RecoveryRequired", rec.Phase);
+                Assert.Equal("b5-backup-target", rec.TargetValue);
+                Assert.Equal(expectedBackupHash, rec.TargetRevision);
+                Assert.True(rec.RequiresActiveProfile);
+                Assert.False(string.IsNullOrWhiteSpace(rec.FailureReason));
+                Assert.Equal(0, rec.RetryCount);
+
+                await ctrl.ShutdownAsync();
+            }
+
+            // Startup #1: RestoreBackup RecoveryRequired MUST survive startup & manual reconcile while core is stopped
+            using (var ctrl1 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl1.ReconcileStartupConsistencyAsync();
+                Assert.Equal("b5-backup-target", ctrl1.Store.ActiveSubId);
+                Assert.Equal(expectedBackupHash, ctrl1.Store.GetSubscriptionMetadata("b5-backup-target")?.ConfigHash);
+                var rec1 = Assert.Single(ctrl1.Transactions.ListPending());
+                Assert.Equal("RestoreBackup", rec1.OperationType);
+                Assert.Equal("RecoveryRequired", rec1.Phase);
+                Assert.Equal(0, rec1.RetryCount);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl1.ConsistencyState);
+                Assert.Equal("recovery-required", ctrl1.CaptureRuntimeStatusSnapshotSync().RecoveryState);
+
+                var manualSnap = await ctrl1.ReconcilePendingRecoveryAsync();
+                Assert.Equal(RecoveryHealthState.RecoveryRequired, manualSnap.State);
+                Assert.Single(ctrl1.Transactions.ListPending());
+            }
+
+            // Startup #2: RestoreBackup RecoveryRequired STILL preserved -> verified apply clears journal to Synced/healthy
+            await using var mockApi = new LoopbackMockClashApiServer();
+            using (var ctrl2 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl2.ReconcileStartupConsistencyAsync();
+                Assert.Equal("b5-backup-target", ctrl2.Store.ActiveSubId);
+                var rec2 = Assert.Single(ctrl2.Transactions.ListPending());
+                Assert.Equal("RestoreBackup", rec2.OperationType);
+                Assert.Equal("RecoveryRequired", rec2.Phase);
+                Assert.Equal(0, rec2.RetryCount);
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
+                Assert.Equal("recovery-required", ctrl2.CaptureRuntimeStatusSnapshotSync().RecoveryState);
+
+                AttachUnappliedMockRunningCore(ctrl2, mockApi.Port);
+                Assert.Single(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
+
+                using var retryCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await ctrl2.RetryApplyPendingConfigAsync(retryCts.Token);
+                Assert.True(mockApi.ReloadCount >= 1);
+                Assert.Equal(0, ctrl2.Runtime.ReentrancyViolationCount);
+                Assert.Empty(ctrl2.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConfigApplyState);
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl2.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.Healthy, ctrl2.RecoverySummary.State);
+                Assert.Equal("healthy", ctrl2.CaptureRuntimeStatusSnapshotSync().RecoveryState);
+                Assert.Equal(ctrl2.DesiredConfigVersion, ctrl2.AppliedConfigVersion);
+                Assert.False(ctrl2.HasUnappliedChanges);
+                await ctrl2.ShutdownAsync();
+            }
+
+            // Startup #3: Verified recovery remains cleanly cleared
+            using (var ctrl3 = new DartController(dir, emptyBin, proxy))
+            {
+                await ctrl3.ReconcileStartupConsistencyAsync();
+                Assert.Equal("b5-backup-target", ctrl3.Store.ActiveSubId);
+                Assert.Empty(ctrl3.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl3.ConsistencyState);
+                Assert.Equal("healthy", ctrl3.CaptureRuntimeStatusSnapshotSync().RecoveryState);
+            }
+        }
+    }
 }

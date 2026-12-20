@@ -9,6 +9,7 @@ using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
+using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using SC = System.StringComparer;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Runtime.Rt;
@@ -678,5 +679,335 @@ public sealed class SubscriptionNodeService(
                 sw.ElapsedMilliseconds, ex.Message);
             throw;
         }
+    }
+}
+
+public sealed class ProfileActivationServiceHooks {
+    public Func<bool> IsEnglish { get; init; } = static () => true;
+    public Func<ConfigInputSnapshot>? CaptureCurrentDesiredSnapshot { get; init; }
+    public Func<HydratedSubscription, AppSettings, string?, IReadOnlyList<LocalRuleRecord>,
+        IReadOnlyList<HydratedCustomRuleSet>, BuiltCoreConfig>? BuildConfigCore { get; init; }
+    public Func<ConfigApplyTicket, bool, CancellationToken, Task<bool>>? ConfirmAppliedTicketAsync { get; init; }
+    public Action? MarkSavedPendingStartIfStopped { get; init; }
+    public Action? RefreshRecoverySummarySnapshot { get; init; }
+    public Action? RaiseStateChanged { get; init; }
+    public Action<string>? Log { get; init; }
+    public Func<string, string?, long>? BeginTxLog { get; init; }
+    public Action<long, string, OperationResultStatus, long, string?>? EndTxLog { get; init; }
+}
+
+public sealed class ProfileActivationService(
+    AppStore store, CoreManager core, TransactionJournal transactions,
+    RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker,
+    ProfileActivationServiceHooks? hooks = null) {
+    public const string CustomOnlyProfileId = "__custom__";
+    private readonly AppStore _store = store ?? throw new ArgumentNullException(nameof(store));
+    private readonly CoreManager _core = core ?? throw new ArgumentNullException(nameof(core));
+    private readonly TransactionJournal _transactions = transactions ?? throw new ArgumentNullException(nameof(transactions));
+    private readonly RecoveryCoordinator _recovery = recovery ?? throw new ArgumentNullException(nameof(recovery));
+    private readonly RuntimeService _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
+    private readonly ConfigApplyTracker _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
+    private readonly ProfileActivationServiceHooks _hooks = hooks ?? new();
+
+    private bool IsEn => _hooks.IsEnglish();
+    private string Msg(string en, string zh) => IsEn ? en : zh;
+    private AppSettings Cfg => _store.GetSettings();
+    private void Log(string msg) => _hooks.Log?.Invoke(msg);
+    private void MarkSavedPendingStartIfStopped() => _hooks.MarkSavedPendingStartIfStopped?.Invoke();
+    private void RefreshRecoverySummarySnapshot() => _hooks.RefreshRecoverySummarySnapshot?.Invoke();
+    private void RaiseStateChanged() => _hooks.RaiseStateChanged?.Invoke();
+    private long BeginTxLog(string op, string? resourceId = null) => _hooks.BeginTxLog?.Invoke(op, resourceId) ?? 0;
+    private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
+        _hooks.EndTxLog?.Invoke(txId, op, status, elapsedMs, detail);
+
+    public string? GetEffectiveActiveProfileId() =>
+        _store.ActiveSubId ?? (_store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null);
+
+    public HydratedSubscription? BuildEffectiveProfile(
+        HydratedSubscription? baseSub, IReadOnlyList<CustomNodeRecord> enabledCustom) {
+        if (enabledCustom.Count == 0) return baseSub;
+        var cap = enabledCustom.Count + (baseSub?.Nodes.Count ?? 0);
+        HashSet<string> used = new(cap, ScOrd); Dictionary<string, int> nextSfx = new(ScOrd);
+        List<ProxyNode>? subNodes = null;
+        if (baseSub != null) {
+            subNodes = new List<ProxyNode>(baseSub.Nodes.Count);
+            foreach (var n in baseSub.Nodes) {
+                if (n == null) continue; var bn = Blank(n.Name) ? "node" : n.Name;
+                if (used.Contains(bn) || Ccb.ReservedNodeNamesIgnoreCase.Contains(bn)) {
+                    var ren = n.Clone(); ren.Name = Ccb.AllocateUniqueNodeName(bn, used, nextSfx); subNodes.Add(ren);
+                } else { used.Add(bn); nextSfx.TryAdd(bn, 2); subNodes.Add(n); }
+            }
+        }
+        var customNodes = new List<ProxyNode>(enabledCustom.Count);
+        foreach (var rec in enabledCustom) {
+            var cn = rec.Node.Clone(); cn.CustomNodeId = rec.Id; var fb = $"{cn.Type.ToUpperInvariant()} {cn.Server}:{cn.Port}";
+            cn.Name = Ccb.AllocateUniqueNodeName(Blank(cn.Name) ? fb : cn.Name, used, nextSfx); customNodes.Add(cn);
+        }
+        if (baseSub == null) return new() {
+            Id = CustomOnlyProfileId, Name = Msg("Custom Nodes", "自定义节点"), Format = "custom",
+            UpdatedAt = enabledCustom.Max(static c => c.UpdatedAt), Nodes = customNodes
+        };
+        List<ProxyNode> nodes = [.. customNodes, .. subNodes!];
+        var merged = new HydratedSubscription {
+            Nodes = nodes, PolicyGroups = baseSub.PolicyGroups, ClashRules = baseSub.ClashRules,
+            ClashRuleProviders = baseSub.ClashRuleProviders, ClashProxyProviders = baseSub.ClashProxyProviders,
+            ClashHosts = baseSub.ClashHosts, ClashDns = baseSub.ClashDns, Raw = baseSub.Raw
+        }; baseSub.CopyMetadataTo(merged); return merged;
+    }
+
+    public HydratedSubscription? GetEffectiveActiveProfile() =>
+        BuildEffectiveProfile(_store.GetSubscription(_store.ActiveSubId), _store.ListCustomNodes().Where(static c => c.Enabled).ToList());
+
+    public BuiltCoreConfig BuildConfigCore(
+        HydratedSubscription prof, AppSettings s, string? selectedNode,
+        IReadOnlyList<LocalRuleRecord> localRules, IReadOnlyList<HydratedCustomRuleSet> enabledRuleSets) {
+        if (_hooks.BuildConfigCore is { } customBuilder)
+            return customBuilder(prof, s, selectedNode, localRules, enabledRuleSets);
+        var hasGeo = _core.EnsureAndCheckGeoData();
+        if (s.BlockQuic && !hasGeo) Log("BlockQuic skipped because GeoData (fletch.fgd) is missing.");
+        var extra = new List<string>(LocalRulesEngine.BuildRuleLines(localRules));
+        foreach (var crs in enabledRuleSets) if (crs.Enabled && crs.Rules.Count > 0) extra.AddRange(crs.Rules);
+        var built = Ccb.Build(prof, new() {
+            Settings = s, Selected = selectedNode, ClashApiSecret = _core.ClashApiSecret,
+            KernelSmart = true, KernelSmartMode = true, HasGeoData = hasGeo, ExtraRules = extra
+        });
+        if (built.IncompatibleNodes > 0) Log($"Fletch compatibility filter skipped {built.IncompatibleNodes} unsupported node(s) "
+            + $"({Ccb.FormatCompatibilityReasonSummary(built.IncompatibleReasons, true)}).");
+        return built;
+    }
+
+    public Task<(HydratedSubscription Profile, BuiltCoreConfig Built)> BuildCurrentConfigInternalAsync() {
+        var prof = GetEffectiveActiveProfile() ?? throw new InvalidOperationException(Msg(
+            "Please import a subscription profile or add a custom node first.", "请先导入订阅配置或添加自定义节点。"));
+        return Task.FromResult((prof, BuildConfigCore(
+            prof, Cfg, _store.SelectedNode, _store.ListLocalRules(), _store.GetAllHydratedCustomRuleSets(true))));
+    }
+
+    private (long CustomNodesVersion, List<CustomNodeRecord> EnabledCustom) CaptureEnabledCustomNodesSnapshot() {
+        for (var i = 0; i < 3; i++) {
+            var v1 = _store.CustomNodesVersion;
+            var enabled = _store.ListCustomNodes().Where(static c => c.Enabled).ToList();
+            if (_store.CustomNodesVersion == v1) return (v1, enabled);
+        }
+        return (_store.CustomNodesVersion, _store.ListCustomNodes().Where(static c => c.Enabled).ToList());
+    }
+    private (long LocalRulesRevision, List<LocalRuleRecord> LocalRules) CaptureLocalRulesSnapshot() {
+        for (var i = 0; i < 3; i++) {
+            var r1 = _store.LocalRulesRevision;
+            var rules = _store.ListLocalRules();
+            if (_store.LocalRulesRevision == r1) return (r1, rules);
+        }
+        return (_store.LocalRulesRevision, _store.ListLocalRules());
+    }
+    private ConfigInputSnapshot CaptureCurrentDesiredSnapshot() {
+        if (_hooks.CaptureCurrentDesiredSnapshot is { } fn) return fn();
+        var activeId = _store.ActiveSubId;
+        var meta = HasText(activeId) ? _store.GetSubscriptionMetadata(activeId) : null;
+        var customVer = _store.CustomNodesVersion;
+        var effId = meta?.Id ?? (_store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null);
+        List<EnabledRuleSetStamp> stamps = [];
+        foreach (var c in _store.ListCustomRuleSets())
+            if (c.Enabled) stamps.Add(new(c.Id, c.ObjectGeneration, c.ContentRevision, c.Target));
+        return ConfigInputSnapshot.Create(
+            effId, meta?.ConfigHash, meta?.ObjectGeneration ?? 0, meta?.ContentRevision ?? 0,
+            meta?.FallbackNodes, customVer, _store.LocalRulesRevision, stamps,
+            Cfg, _store.SelectedNode, _store.GetNodeOverride());
+    }
+    private Task<bool> ConfirmAppliedTicketAsync(ConfigApplyTicket ticket, bool completePendingRecovery, CancellationToken ct) =>
+        _hooks.ConfirmAppliedTicketAsync is { } fn ? fn(ticket, completePendingRecovery, ct)
+            : Task.FromResult(_applyTracker.TryConfirmApplied(
+                ticket, _runtime.CurrentCoreGeneration, CaptureCurrentDesiredSnapshot(), IsEn, out _, out _));
+
+    public async Task<(HydratedSubscription Prof, BuiltCoreConfig Built, ConfigInputSnapshot InputSnapshot)>
+        BuildPreparedCandidateConfigAsync(
+            HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
+            string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
+            bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
+            CancellationToken ct = default) {
+        var (customNodesVer, enabledCustom) = CaptureEnabledCustomNodesSnapshot();
+        var prof = BuildEffectiveProfile(candidateActiveSub, enabledCustom)
+            ?? throw new InvalidOperationException(Msg(
+                "Please import a subscription profile or add a custom node first.", "请先导入订阅配置或添加自定义节点。"));
+        ct.ThrowIfCancellationRequested();
+        var miss = ProxyProviderValidator.FindUnavailableProviderFiles(prof.ClashProxyProviders, _core.CoreDataDirectory);
+        if (miss.Count > 0)
+            throw new FileNotFoundException($"Profile references missing local proxy-provider file(s): {string.Join(", ", miss)}");
+        var s = (candidateSettings ?? Cfg).Clone();
+        var sel = candidateSelectedNode ?? _store.SelectedNode ?? AutoGroup;
+        var pin = useExplicitPin ? candidatePinOverride?.Clone() : _store.GetNodeOverride();
+        var (localRulesRev, localRules) = CaptureLocalRulesSnapshot();
+        var hydratedRuleSets = _store.GetAllHydratedCustomRuleSets(true);
+        List<EnabledRuleSetStamp> enabledCrsStamps = [];
+        foreach (var crs in hydratedRuleSets)
+            if (crs.Enabled) enabledCrsStamps.Add(new(crs.Id, crs.ObjectGeneration, crs.ContentRevision, crs.Target));
+        var built = BuildConfigCore(prof, s, sel, localRules, hydratedRuleSets);
+        var rawSnap = ConfigInputSnapshot.Create(
+            prof.Id, prof.ConfigHash, prof.ObjectGeneration, prof.ContentRevision,
+            prof.FallbackNodes, customNodesVer, localRulesRev, enabledCrsStamps, s, sel, pin);
+        var currentDesired = CaptureCurrentDesiredSnapshot();
+        ConfigInputSnapshot inputSnap;
+        if (isPreCommitCandidate) {
+            var (_, baseVer) = _applyTracker.SyncDesired(currentDesired);
+            inputSnap = rawSnap with { SourceDesiredVersion = baseVer };
+        } else if (Eq(rawSnap.Fingerprint, currentDesired.Fingerprint)) {
+            (inputSnap, _) = _applyTracker.SyncDesired(rawSnap);
+        } else {
+            var (_, latestVer) = _applyTracker.SyncDesired(currentDesired);
+            inputSnap = rawSnap with { SourceDesiredVersion = latestVer > 1 ? latestVer - 1 : 0 };
+        }
+        ct.ThrowIfCancellationRequested();
+        if (validateWithCore && _core.ResolveBinaryPath() != null) {
+            var (ok, output) = await CA(_core.ValidateConfigYamlAsync(built.Yaml, ct));
+            if (!ok) throw new InvalidDataException(HasText(output)
+                ? $"Core configuration validation failed: {output}"
+                : "Core configuration validation failed.");
+        }
+        return (prof, built, inputSnap);
+    }
+
+    public async Task<(HydratedSubscription Prof, BuiltCoreConfig Built)> BuildValidatedCandidateConfigAsync(
+        HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
+        string? candidateSelectedNode = null, bool validateWithCore = false, CancellationToken ct = default) {
+        var (prof, built, _) = await CA(BuildPreparedCandidateConfigAsync(
+            candidateActiveSub, candidateSettings, candidateSelectedNode,
+            validateWithCore: validateWithCore, isPreCommitCandidate: true, ct: ct));
+        return (prof, built);
+    }
+
+    public async Task<PreparedKernelApply> BuildPreparedApplyAsync(
+        HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
+        string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
+        bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
+        CancellationToken ct = default) {
+        var (prof, built, snap) = await CA(BuildPreparedCandidateConfigAsync(
+            candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride,
+            useExplicitPin, validateWithCore, isPreCommitCandidate, ct));
+        return new(prof, snap.SettingsSnapshot, built, snap, candidatePinOverride, useExplicitPin);
+    }
+
+    public Task<PreparedKernelApply> BuildPreparedConfigAsync(CancellationToken ct = default) =>
+        BuildPreparedApplyAsync(_store.GetSubscription(_store.ActiveSubId), ct: ct);
+
+    public async Task CompensateActiveKernelUnlockedAsync(
+        HydratedSubscription? fallbackSub, AppSettings s, bool wasSys, Exception primaryEx, string? jTxId,
+        ManagedNodeOverride? pinOverride = null, bool useExplicitPin = false, Action? releaseInFlight = null) {
+        Exception? recEx = null;
+        using var recCts = CreateRecoveryCts(15_000);
+        try {
+            var targetSub = fallbackSub ?? (_store.ActiveSubId != null ? _store.GetSubscription(_store.ActiveSubId) : null);
+            var enabledCustom = _store.ListCustomNodes().Where(static c => c.Enabled).ToList();
+            if (BuildEffectiveProfile(targetSub, enabledCustom) == null) {
+                if (_runtime.IsCoreRunning) await CA(_runtime.StopUnlockedAsync(true));
+                _applyTracker.MarkRolledBack(Msg("Change failed; core stopped because no active profile remains.",
+                    "变更失败，因当前无有效配置已停止内核。"));
+                if (jTxId != null) Try(() => _transactions.Complete(jTxId));
+                releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
+                RaiseStateChanged();
+                return;
+            }
+            var prepPrev = await CA(BuildPreparedApplyAsync(
+                targetSub, s, candidatePinOverride: pinOverride, useExplicitPin: useExplicitPin,
+                validateWithCore: false, ct: recCts.Token));
+            await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                prepPrev, recCts.Token, wasSys, closeConns: true, allowHotReloadWithPreserve: true,
+                completePendingRecovery: false));
+            _applyTracker.MarkRolledBack(Msg("Change failed and was rolled back to the previous configuration.",
+                "变更应用失败，已回滚至原配置。"));
+            if (jTxId != null) Try(() => _transactions.Complete(jTxId));
+            releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
+        } catch (Exception ex) { recEx = ex; }
+        if (recEx != null) {
+            if (jTxId != null) Try(() => _transactions.MarkRecoveryRequired(jTxId, recEx.Message));
+            _runtime.RuntimeState = CoreRuntimeState.Faulted;
+            var errMsg = Msg(
+                $"Change failed and restoring the previous configuration also failed: {recEx.Message}",
+                $"变更失败，且恢复原配置时也失败：{recEx.Message}");
+            _applyTracker.SetState(
+                jTxId != null ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.RecoveryRequired, errMsg);
+            releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
+            RaiseStateChanged();
+            throw new OperationRecoveryException(
+                errMsg, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
+        }
+        RaiseStateChanged();
+    }
+
+    public async Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) {
+        _ = _store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
+        await CA(_runtime.RunLifecycleAsync(async opCt => {
+            var txId = BeginTxLog("ActivateProfile", id); var sw = Stopwatch.StartNew();
+            _ = _store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
+            var (prevId, prevPin, wasRun, wasSys) = (
+                _store.ActiveSubId, _store.GetNodeOverride(), _runtime.ActiveOrIntended, _runtime.HasSystemProxy);
+            if (Eq(prevId, id)) {
+                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
+                return;
+            }
+            if (!wasRun) {
+                _store.CommitProfileActivation(id);
+                await CA(_runtime.CancelAuxLanesAsync());
+                MarkSavedPendingStartIfStopped();
+                RaiseStateChanged();
+                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
+                return;
+            }
+            PreparedKernelApply prepB;
+            var pinForB = prevPin != null && HasText(prevPin.ProfileId) && Eq(prevPin.ProfileId, id) ? prevPin : null;
+            try {
+                var subB = _store.GetSubscription(id) ?? throw new KeyNotFoundException("Subscription not found.");
+                prepB = await CA(BuildPreparedApplyAsync(
+                    subB, Cfg, candidatePinOverride: pinForB, useExplicitPin: true,
+                    validateWithCore: _core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt));
+            } catch (Exception ex) {
+                EndTxLog(txId, "ActivateProfile",
+                    ex is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedWithoutChange,
+                    sw.ElapsedMilliseconds, ex.Message);
+                throw;
+            }
+            var prevHash = prevId != null ? _store.GetSubscriptionMetadata(prevId)?.ConfigHash : null;
+            var reqSeq = _applyTracker.NextRequestSeq();
+            var jRec = _transactions.Begin("ActivateProfile", id, prevId, id, "ApplyingExternal",
+                previousRevision: prevHash, targetRevision: prepB.Profile.ConfigHash, requiresActiveProfile: true);
+            using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
+            var storeCommitted = false;
+            try {
+                await CA(_runtime.CancelAuxLanesAsync());
+                var appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                    prepB, opCt, null, closeConns: true, reqSeq: reqSeq, confirmApplied: false));
+                opCt.ThrowIfCancellationRequested();
+                _store.CommitProfileActivation(id);
+                storeCommitted = true;
+                Try(() => _transactions.Complete(jRec.TransactionId));
+                txScope.Dispose();
+                _recovery.CompleteSupersededForExplicitOperation("ActivateProfile", id, jRec.TransactionId,
+                    $"Superseded by verified activation of '{id}'.", Log);
+                await CA(ConfirmAppliedTicketAsync(appliedTicket, completePendingRecovery: true, opCt));
+                RaiseStateChanged();
+                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
+            } catch (Exception primaryEx) {
+                if (_runtime.ShuttingDown) { Try(() => _transactions.Complete(jRec.TransactionId)); throw; }
+                Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
+                if (storeCommitted) {
+                    Try(() => {
+                        if (prevId == null || _store.GetSubscriptionMetadata(prevId) != null)
+                            _store.CommitProfileActivation(prevId, clearIncompatibleOverride: false);
+                        _store.SetNodeOverride(prevPin);
+                    });
+                }
+                var curA = prevId != null ? _store.GetSubscription(prevId) : null;
+                try {
+                    await CA(CompensateActiveKernelUnlockedAsync(
+                        curA, Cfg, wasSys, primaryEx, jRec.TransactionId, pinOverride: prevPin, useExplicitPin: true,
+                        releaseInFlight: txScope.Dispose));
+                } catch (OperationRecoveryException ore) {
+                    EndTxLog(txId, "ActivateProfile", ore.Status, sw.ElapsedMilliseconds, ore.Message);
+                    throw;
+                }
+                EndTxLog(txId, "ActivateProfile",
+                    primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
+                    sw.ElapsedMilliseconds, primaryEx.Message);
+                throw;
+            } finally { txScope.Dispose(); }
+        }, ct));
     }
 }

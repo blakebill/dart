@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Buffers.Text;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
@@ -9,9 +10,11 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
+using Dart.Core.Runtime;
 using Dart.Core.Serialization;
 using J = Dart.Core.Serialization.DartJsonContext;
 using SC = System.StringComparer;
+using static Dart.Core.Runtime.Rt;
 
 namespace Dart.Core.Storage;
 
@@ -277,6 +280,156 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
                 $"Backup contains missing, oversized, or duplicate {label} ID.");
         return list;
     }
+}
+
+public sealed class BackupRestoreServiceHooks {
+    public Func<bool> IsEnglish { get; init; } = static () => true;
+    public Func<bool>? IsCoreProcessRunning { get; init; }
+    public Func<bool>? HasEffectiveActiveProfile { get; init; }
+    public Action? CancelSubscriptionRefreshes { get; init; }
+    public Action? CancelCrsRefreshes { get; init; }
+    public Func<CancellationToken, bool?, Task> StartCoreUnlockedAsync { get; init; } = static (_, _) => Task.CompletedTask;
+    public Action? ResetCachesAfterRestore { get; init; }
+    public Action<string>? SetSmartMode { get; init; }
+    public Action? MarkSavedPendingStartIfStopped { get; init; }
+    public Action? RefreshRecoverySummarySnapshot { get; init; }
+    public Action? RaiseStateChanged { get; init; }
+    public Action<string>? Log { get; init; }
+    public Func<string, string?, long>? BeginTxLog { get; init; }
+    public Action<long, string, OperationResultStatus, long, string?>? EndTxLog { get; init; }
+}
+
+public sealed class BackupRestoreService(
+    AppStore store, BackupService backups, TransactionJournal transactions,
+    RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker,
+    BackupRestoreServiceHooks? hooks = null) {
+    private readonly AppStore _store = store ?? throw new ArgumentNullException(nameof(store));
+    private readonly BackupService _backups = backups ?? throw new ArgumentNullException(nameof(backups));
+    private readonly TransactionJournal _transactions = transactions ?? throw new ArgumentNullException(nameof(transactions));
+    private readonly RecoveryCoordinator _recovery = recovery ?? throw new ArgumentNullException(nameof(recovery));
+    private readonly RuntimeService _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
+    private readonly ConfigApplyTracker _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
+    private readonly BackupRestoreServiceHooks _hooks = hooks ?? new();
+
+    private bool IsEn => _hooks.IsEnglish();
+    private string Msg(string en, string zh) => IsEn ? en : zh;
+    private bool IsCoreProcessRunning => _hooks.IsCoreProcessRunning?.Invoke() ?? _runtime.IsCoreRunning;
+    private bool HasEffectiveActiveProfile =>
+        _hooks.HasEffectiveActiveProfile?.Invoke() ?? (_store.ActiveSubId != null || _store.HasEnabledCustomNodes());
+    private void Log(string msg) => _hooks.Log?.Invoke(msg);
+    private void MarkSavedPendingStartIfStopped() => _hooks.MarkSavedPendingStartIfStopped?.Invoke();
+    private void RefreshRecoverySummarySnapshot() => _hooks.RefreshRecoverySummarySnapshot?.Invoke();
+    private void RaiseStateChanged() => _hooks.RaiseStateChanged?.Invoke();
+    private long BeginTxLog(string op, string? resourceId = null) => _hooks.BeginTxLog?.Invoke(op, resourceId) ?? 0;
+    private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
+        _hooks.EndTxLog?.Invoke(txId, op, status, elapsedMs, detail);
+
+    public Task<string?> RestoreSelectedBackupAsync(string token, CancellationToken ct = default) => _runtime.RunLifecycleAsync(async opCt => {
+        var logTxId = BeginTxLog("RestoreBackup"); var sw = Stopwatch.StartNew(); var txLogged = false;
+        try {
+            var prepared = await CA(Task.Run(() => _backups.PrepareRestore(token), opCt));
+            var (wasRun, wasSys, prevActive) = (_runtime.ActiveOrIntended, _runtime.HasSystemProxy, _store.ActiveSubId);
+            _hooks.CancelSubscriptionRefreshes?.Invoke();
+            _hooks.CancelCrsRefreshes?.Invoke();
+            await CA(_runtime.CancelAuxLanesAsync());
+            var expectedTargetActive = prepared.Document.Data.ActiveSub is { Length: > 0 } a
+                && prepared.Document.Data.Subscriptions.Any(s => s?.Id == a)
+                ? a : prepared.Document.Data.Subscriptions.FirstOrDefault()?.Id;
+            var expectedTargetSub = expectedTargetActive != null
+                ? prepared.Document.Data.Subscriptions.FirstOrDefault(s => s?.Id == expectedTargetActive) : null;
+            var expectedTargetHash = expectedTargetSub != null ? Fingerprints.ConfigFingerprint(expectedTargetSub) : "empty-store";
+            var prevHash = prevActive != null ? _store.GetSubscriptionMetadata(prevActive)?.ConfigHash : null;
+            var protectedFiles = _store.GetReferencedPayloadFiles();
+            var jRec = _transactions.Begin("RestoreBackup", expectedTargetActive, prevActive, expectedTargetActive,
+                "ApplyingExternal", protectedFiles: protectedFiles, previousRevision: prevHash, targetRevision: expectedTargetHash,
+                requiresActiveProfile: expectedTargetActive != null);
+            using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
+            try {
+                if (wasRun) await CA(_runtime.StopUnlockedAsync(false));
+                try {
+                    await CA(Task.Run(() => _backups.CommitPreparedRestore(prepared), CancellationToken.None));
+                    Try(() => _transactions.UpdatePhase(jRec.TransactionId, "CommittedIndex"));
+                } catch (Exception commitEx) {
+                    Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
+                    Exception? recEx = null;
+                    if (wasRun && !IsCoreProcessRunning && !_runtime.ShuttingDown) {
+                        using var recCts = CreateRecoveryCts(15_000);
+                        try { await CA(_hooks.StartCoreUnlockedAsync(recCts.Token, wasSys)); }
+                        catch (Exception ex) { recEx = ex; }
+                    }
+                    if (recEx != null) {
+                        Try(() => _transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
+                        _runtime.RuntimeState = CoreRuntimeState.Faulted;
+                        var errMsg = Msg(
+                            $"Backup restore failed and restarting the previous core also failed: {recEx.Message}",
+                            $"备份恢复失败，且重新启动原内核也失败：{recEx.Message}");
+                        _applyTracker.SetState(RuntimeConsistencyState.Unknown, errMsg);
+                        txScope.Dispose();
+                        RefreshRecoverySummarySnapshot();
+                        RaiseStateChanged();
+                        EndTxLog(logTxId, "RestoreBackup",
+                            OperationResultStatus.FailedWithRecoveryRequired, sw.ElapsedMilliseconds, recEx.Message);
+                        txLogged = true;
+                        throw new OperationRecoveryException(
+                            errMsg, OperationResultStatus.FailedWithRecoveryRequired, commitEx, recEx);
+                    }
+                    if (wasRun)
+                        _applyTracker.MarkRolledBack(Msg("Backup restore failed; previous session restored.", "备份恢复失败，已恢复原运行状态。"));
+                    Try(() => _transactions.Complete(jRec.TransactionId));
+                    txScope.Dispose();
+                    RefreshRecoverySummarySnapshot();
+                    RaiseStateChanged();
+                    EndTxLog(logTxId, "RestoreBackup",
+                        OperationResultStatus.FailedAndRolledBack, sw.ElapsedMilliseconds, commitEx.Message);
+                    txLogged = true;
+                    throw;
+                }
+                _hooks.ResetCachesAfterRestore?.Invoke();
+                var r = _store.GetSettings();
+                _hooks.SetSmartMode?.Invoke(r.SmartMode);
+                string? startErr = null;
+                if (wasRun) {
+                    if (HasEffectiveActiveProfile) {
+                        try { await CA(_hooks.StartCoreUnlockedAsync(opCt, !r.EnableTun && r.AutoSetSystemProxy)); }
+                        catch (Exception sx) {
+                            if (!IsCoreProcessRunning) { _runtime.CoreIntended = false; _runtime.RuntimeState = CoreRuntimeState.Faulted; }
+                            startErr = HasText(sx.Message) ? sx.Message : "Core failed to start after backup restore.";
+                            _applyTracker.SetState(RuntimeConsistencyState.SavedNotApplied, startErr);
+                        }
+                    } else {
+                        _runtime.CoreIntended = false;
+                        if (_store.LastRunning) _store.LastRunning = false;
+                        _runtime.RuntimeState = CoreRuntimeState.Stopped;
+                        _applyTracker.SetState(RuntimeConsistencyState.Synced, null);
+                    }
+                } else MarkSavedPendingStartIfStopped();
+                if (startErr != null) {
+                    Try(() => _transactions.MarkRecoveryRequired(jRec.TransactionId, startErr));
+                    txScope.Dispose();
+                    RefreshRecoverySummarySnapshot();
+                } else {
+                    Try(() => _transactions.Complete(jRec.TransactionId));
+                    txScope.Dispose();
+                    _recovery.CompleteSupersededForExplicitOperation(
+                        "RestoreBackup", null, jRec.TransactionId, "Superseded by verified backup restore.", Log);
+                    Try(_store.PruneOrphanPayloads);
+                    RefreshRecoverySummarySnapshot();
+                }
+                RaiseStateChanged();
+                EndTxLog(logTxId, "RestoreBackup",
+                    startErr == null ? OperationResultStatus.Succeeded : OperationResultStatus.FailedWithRecoveryRequired,
+                    sw.ElapsedMilliseconds, startErr);
+                txLogged = true;
+                return startErr;
+            } finally { txScope.Dispose(); }
+        } catch (OperationRecoveryException) { throw; }
+        catch (Exception ex) {
+            if (!txLogged) EndTxLog(logTxId, "RestoreBackup",
+                ex is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedWithoutChange,
+                sw.ElapsedMilliseconds, ex.Message);
+            throw;
+        }
+    }, ct);
 }
 
 public sealed partial class TransactionJournal(string rootDirectory) {

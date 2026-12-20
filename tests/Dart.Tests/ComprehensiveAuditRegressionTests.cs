@@ -7,6 +7,7 @@ using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
+using Dart.Core.SystemIntegration;
 using Xunit;
 
 namespace Dart.Tests;
@@ -711,98 +712,227 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                 port: 1082
             """;
 
-        var dir = Path.Combine(_tempDir, "bug3-meta-preserve");
-        await using var server = new DelayedLoopbackHttpServer(updatedYaml);
-        using var ctrl = new DartController(dir);
-
-        var sub = ctrl.Store.SaveSubscription(new HydratedSubscription
+        // Sub-case A: editing Name, AutoUpdateMinutes, UpdateViaProxy (without changing Url) merges new nodes with edited metadata
+        var dirA = Path.Combine(_tempDir, "d03-meta-merge");
+        await using (var serverA = new DelayedLoopbackHttpServer(updatedYaml))
+        using (var ctrlA = new DartController(dirA))
         {
-            Id = "sub-edit-race",
-            Name = "Original Name",
-            Url = $"http://127.0.0.1:{server.Port}/sub-v1",
-            AutoUpdateMinutes = 0,
-            UpdateViaProxy = false,
-            FallbackNodes = [new FallbackNodeEntry { Name = "Updated-HK-01" }],
-            Format = "clash",
-            Nodes = [new ProxyNode { Name = "Old-Node-01", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
-        }, makeActiveIfNone: true);
+            var urlA = $"http://127.0.0.1:{serverA.Port}/sub-v1";
+            var subA = ctrlA.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-edit-merge",
+                Name = "Original Name",
+                Url = urlA,
+                AutoUpdateMinutes = 0,
+                UpdateViaProxy = false,
+                FallbackNodes = [new FallbackNodeEntry { Name = "Updated-HK-01" }],
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Old-Node-01", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
 
-        var refreshTask = ctrl.RefreshSubscriptionAsync(sub.Id);
-        await server.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var refreshTask = ctrlA.RefreshSubscriptionAsync(subA.Id);
+            await serverA.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        var newUrl = $"http://127.0.0.1:{server.Port}/sub-v2";
-        ctrl.Store.UpdateSubscriptionMetadata(sub.Id, e =>
+            await ctrlA.UpdateSubscriptionMetadataAsync(subA.Id, "Renamed", urlA, 240, true);
+
+            serverA.ReleaseResponse.TrySetResult();
+            var summary = await refreshTask;
+
+            Assert.True(summary.Changed);
+            Assert.Equal(2, summary.NodesAfter);
+
+            var live = ctrlA.Store.GetSubscription(subA.Id, includeRaw: true);
+            Assert.NotNull(live);
+            Assert.Equal(["Updated-HK-01", "Updated-JP-02"], live!.Nodes.Select(static n => n.Name).ToList());
+            Assert.Equal("Renamed", live.Name);
+            Assert.Equal(urlA, live.Url);
+            Assert.Equal(240, live.AutoUpdateMinutes);
+            Assert.True(live.UpdateViaProxy);
+            Assert.Equal("Updated-HK-01", Assert.Single(live.FallbackNodes!).Name);
+
+            var reloaded = new AppStore(dirA).GetSubscription(subA.Id, includeRaw: true);
+            Assert.NotNull(reloaded);
+            Assert.Equal(["Updated-HK-01", "Updated-JP-02"], reloaded!.Nodes.Select(static n => n.Name).ToList());
+            Assert.Equal("Renamed", reloaded.Name);
+            Assert.Equal(urlA, reloaded.Url);
+            Assert.Equal(240, reloaded.AutoUpdateMinutes);
+            Assert.True(reloaded.UpdateViaProxy);
+        }
+
+        // Sub-case B1: changing Url via UpdateSubscriptionMetadataAsync during refresh cancels & rejects old URL's nodes
+        var dirB1 = Path.Combine(_tempDir, "d03-url-change-ctrl");
+        await using (var serverB1 = new DelayedLoopbackHttpServer(updatedYaml))
+        using (var ctrlB1 = new DartController(dirB1))
         {
-            e.Name = "Renamed";
-            e.Url = newUrl;
-            e.AutoUpdateMinutes = 240;
-            e.UpdateViaProxy = true;
-        });
+            var oldUrl = $"http://127.0.0.1:{serverB1.Port}/sub-old";
+            var newUrl = $"http://127.0.0.1:{serverB1.Port}/sub-new";
+            var subB1 = ctrlB1.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-url-race-ctrl",
+                Name = "Orig Ctrl",
+                Url = oldUrl,
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Keep-Orig-01", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
 
-        server.ReleaseResponse.TrySetResult();
-        var summary = await refreshTask;
+            var refreshTask = ctrlB1.RefreshSubscriptionAsync(subB1.Id);
+            await serverB1.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.True(summary.Changed);
-        Assert.Equal(2, summary.NodesAfter);
+            await ctrlB1.UpdateSubscriptionMetadataAsync(subB1.Id, "Renamed NewUrl", newUrl, 60, true);
+            serverB1.ReleaseResponse.TrySetResult();
 
-        var live = ctrl.Store.GetSubscription(sub.Id, includeRaw: true);
-        Assert.NotNull(live);
-        Assert.Equal(["Updated-HK-01", "Updated-JP-02"], live!.Nodes.Select(static n => n.Name).ToList());
-        Assert.Equal("Renamed", live.Name);
-        Assert.Equal(newUrl, live.Url);
-        Assert.Equal(240, live.AutoUpdateMinutes);
-        Assert.True(live.UpdateViaProxy);
-        Assert.Equal("Updated-HK-01", Assert.Single(live.FallbackNodes!).Name);
+            var ex = await Assert.ThrowsAnyAsync<Exception>(() => refreshTask);
+            Assert.True(ex is OperationCanceledException or OperationSupersededException, $"Unexpected exception: {ex}");
 
-        var reloaded = new AppStore(dir).GetSubscription(sub.Id, includeRaw: true);
-        Assert.NotNull(reloaded);
-        Assert.Equal(["Updated-HK-01", "Updated-JP-02"], reloaded!.Nodes.Select(static n => n.Name).ToList());
-        Assert.Equal("Renamed", reloaded.Name);
-        Assert.Equal(newUrl, reloaded.Url);
-        Assert.Equal(240, reloaded.AutoUpdateMinutes);
-        Assert.True(reloaded.UpdateViaProxy);
+            var live = ctrlB1.Store.GetSubscription(subB1.Id, includeRaw: true);
+            Assert.NotNull(live);
+            Assert.Equal("Renamed NewUrl", live!.Name);
+            Assert.Equal(newUrl, live.Url);
+            Assert.Equal(["Keep-Orig-01"], live.Nodes.Select(static n => n.Name).ToList());
 
-        // Concurrent remote rule-set metadata edits also survive RefreshRemoteRuleSetAsync
-        await using var ruleServer = new DelayedLoopbackHttpServer("example.com\nopenai.com\n", "text/plain; charset=utf-8");
-        var crs = ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            var reloaded = new AppStore(dirB1).GetSubscription(subB1.Id, includeRaw: true);
+            Assert.Equal(newUrl, reloaded!.Url);
+            Assert.Equal(["Keep-Orig-01"], reloaded.Nodes.Select(static n => n.Name).ToList());
+        }
+
+        // Sub-case B2: changing Url via direct Store.TryUpdateSubscriptionMetadata rejects old URL's nodes with OperationSupersededException
+        var dirB2 = Path.Combine(_tempDir, "d03-url-change-store");
+        await using (var serverB2 = new DelayedLoopbackHttpServer(updatedYaml))
+        using (var ctrlB2 = new DartController(dirB2))
         {
-            Id = "crs-edit-race",
-            Name = "Original Rule",
-            Url = $"http://127.0.0.1:{ruleServer.Port}/rules.list",
-            Target = "proxy",
-            Enabled = true,
-            Rules = [$"DOMAIN-SUFFIX,old.example,{AppConstants.ProxyGroup}"]
-        });
+            var oldUrl = $"http://127.0.0.1:{serverB2.Port}/sub-old";
+            var newUrl = $"http://127.0.0.1:{serverB2.Port}/sub-new";
+            var subB2 = ctrlB2.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-url-race-store",
+                Name = "Orig Store",
+                Url = oldUrl,
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Keep-Orig-02", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
 
-        var ruleRefresh = ctrl.RefreshRemoteRuleSetAsync(crs.Id);
-        await ruleServer.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var editedCrs = ctrl.Store.GetCustomRuleSet(crs.Id)!;
-        editedCrs.Name = "Renamed Rule";
-        editedCrs.Enabled = false;
-        ctrl.Store.SaveCustomRuleSet(editedCrs);
+            var refreshTask = ctrlB2.RefreshSubscriptionAsync(subB2.Id);
+            await serverB2.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        ruleServer.ReleaseResponse.TrySetResult();
-        await ruleRefresh;
+            Assert.True(ctrlB2.Store.TryUpdateSubscriptionMetadata(subB2.Id, e =>
+            {
+                e.Name = "Store Changed Url";
+                e.Url = newUrl;
+            }));
+            serverB2.ReleaseResponse.TrySetResult();
 
-        var crsAfter = ctrl.Store.GetCustomRuleSet(crs.Id);
-        Assert.NotNull(crsAfter);
-        Assert.Equal("Renamed Rule", crsAfter!.Name);
-        Assert.False(crsAfter.Enabled);
-        Assert.Contains($"DOMAIN-SUFFIX,example.com,{AppConstants.ProxyGroup}", crsAfter.Rules);
-        Assert.Contains($"DOMAIN-SUFFIX,openai.com,{AppConstants.ProxyGroup}", crsAfter.Rules);
+            await Assert.ThrowsAsync<OperationSupersededException>(() => refreshTask);
+
+            var live = ctrlB2.Store.GetSubscription(subB2.Id, includeRaw: true);
+            Assert.NotNull(live);
+            Assert.Equal("Store Changed Url", live!.Name);
+            Assert.Equal(newUrl, live.Url);
+            Assert.Equal(["Keep-Orig-02"], live.Nodes.Select(static n => n.Name).ToList());
+        }
+
+        // Sub-case C: remote rule-set Name/Enabled merges cleanly; changing Url or Target rejects old downloaded rules
+        var dirC = Path.Combine(_tempDir, "d03-crs-race");
+        await using (var ruleServer = new DelayedLoopbackHttpServer("example.com\nopenai.com\n", "text/plain; charset=utf-8"))
+        using (var ctrlC = new DartController(dirC))
+        {
+            var crs = ctrlC.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "crs-edit-merge",
+                Name = "Original Rule",
+                Url = $"http://127.0.0.1:{ruleServer.Port}/rules.list",
+                Target = "proxy",
+                Enabled = true,
+                Rules = [$"DOMAIN-SUFFIX,old.example,{AppConstants.ProxyGroup}"]
+            });
+
+            var ruleRefresh = ctrlC.RefreshRemoteRuleSetAsync(crs.Id);
+            await ruleServer.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var editedCrs = ctrlC.Store.GetCustomRuleSet(crs.Id)!;
+            editedCrs.Name = "Renamed Rule";
+            editedCrs.Enabled = false;
+            ctrlC.Store.SaveCustomRuleSet(editedCrs);
+
+            ruleServer.ReleaseResponse.TrySetResult();
+            await ruleRefresh;
+
+            var crsAfter = ctrlC.Store.GetCustomRuleSet(crs.Id);
+            Assert.NotNull(crsAfter);
+            Assert.Equal("Renamed Rule", crsAfter!.Name);
+            Assert.False(crsAfter.Enabled);
+            Assert.Contains($"DOMAIN-SUFFIX,example.com,{AppConstants.ProxyGroup}", crsAfter.Rules);
+            Assert.Contains($"DOMAIN-SUFFIX,openai.com,{AppConstants.ProxyGroup}", crsAfter.Rules);
+        }
+
+        // Sub-case C2: changing remote rule-set Url via SaveRemoteRuleSetAsync rejects old downloaded rules
+        await using (var ruleServerUrl = new DelayedLoopbackHttpServer("stale.example\n", "text/plain; charset=utf-8"))
+        using (var ctrlC2 = new DartController(Path.Combine(_tempDir, "d03-crs-url-change")))
+        {
+            var newCrsUrl = $"http://127.0.0.1:{ruleServerUrl.Port}/rules-v2.list";
+            var crsUrl = ctrlC2.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "crs-url-change",
+                Name = "CRS Url",
+                Url = $"http://127.0.0.1:{ruleServerUrl.Port}/rules-v1.list",
+                Target = "proxy",
+                Enabled = true,
+                Rules = [$"DOMAIN-SUFFIX,keep.example,{AppConstants.ProxyGroup}"]
+            });
+
+            var refreshTask = ctrlC2.RefreshRemoteRuleSetAsync(crsUrl.Id);
+            await ruleServerUrl.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var edit = ctrlC2.Store.GetCustomRuleSet(crsUrl.Id)!;
+            edit.Url = newCrsUrl;
+            await ctrlC2.SaveRemoteRuleSetAsync(edit);
+            ruleServerUrl.ReleaseResponse.TrySetResult();
+
+            var ex = await Assert.ThrowsAnyAsync<Exception>(() => refreshTask);
+            Assert.True(ex is OperationCanceledException or OperationSupersededException, $"Unexpected exception: {ex}");
+
+            var after = ctrlC2.Store.GetCustomRuleSet(crsUrl.Id)!;
+            Assert.Equal(newCrsUrl, after.Url);
+            Assert.Equal([$"DOMAIN-SUFFIX,keep.example,{AppConstants.ProxyGroup}"], after.Rules);
+        }
+
+        // Sub-case C3: changing remote rule-set Target via direct Store metadata update rejects old rules with OperationSupersededException
+        await using (var ruleServerTarget = new DelayedLoopbackHttpServer("stale-target.example\n", "text/plain; charset=utf-8"))
+        using (var ctrlC3 = new DartController(Path.Combine(_tempDir, "d03-crs-target-change")))
+        {
+            var crsTgt = ctrlC3.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "crs-target-change",
+                Name = "CRS Target",
+                Url = $"http://127.0.0.1:{ruleServerTarget.Port}/rules.list",
+                Target = "proxy",
+                Enabled = true,
+                Rules = [$"DOMAIN-SUFFIX,keep-target.example,{AppConstants.ProxyGroup}"]
+            });
+
+            var refreshTask = ctrlC3.RefreshRemoteRuleSetAsync(crsTgt.Id);
+            await ruleServerTarget.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(ctrlC3.Store.TryUpdateCustomRuleSetMetadata(crsTgt.Id, e => e.Target = "direct"));
+            ruleServerTarget.ReleaseResponse.TrySetResult();
+
+            await Assert.ThrowsAsync<OperationSupersededException>(() => refreshTask);
+
+            var after = ctrlC3.Store.GetCustomRuleSet(crsTgt.Id)!;
+            Assert.Equal("direct", after.Target);
+            Assert.Equal([$"DOMAIN-SUFFIX,keep-target.example,{AppConstants.ProxyGroup}"], after.Rules);
+        }
     }
 
     [Fact]
     public async Task RestoreSelectedBackupAsync_TamperedBackupThrows_AndRecoversRunningCore()
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var ctrl = CreateIsolatedController("bug5-backup-recover", out var dummyPort);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var ctrl = CreateIsolatedController("d05-backup-recover", out var dummyPort);
         var bin = ctrl.Core.ResolveBinaryPath();
         Assert.True(!string.IsNullOrEmpty(bin) && File.Exists(bin), "Built fletch.exe not found.");
 
         ctrl.Store.SaveSubscription(new HydratedSubscription
         {
-            Id = "bug5-good-sub",
+            Id = "d05-good-sub",
             Name = "Backup Good Sub",
             Format = "clash",
             Nodes = [new ProxyNode { Name = "Socks-1", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }]
@@ -813,19 +943,53 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             await ctrl.StartCoreAsync(cts.Token);
             Assert.True(ctrl.Core.IsRunning);
             var pidBefore = ctrl.Core.ProcessId;
+            Assert.NotNull(pidBefore);
 
-            var backupPath = Path.Combine(_tempDir, "bug5-tampered-backup.json");
+            // 1. Invalid token throws BEFORE stopping running core (zero downtime!)
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => ctrl.RestoreSelectedBackupAsync("invalid-or-expired-token", cts.Token));
+            Assert.True(ctrl.Core.IsRunning);
+            Assert.Equal(pidBefore, ctrl.Core.ProcessId);
+
+            // 2. Tampered backup file throws BEFORE stopping running core (zero downtime!)
+            var backupPath = Path.Combine(_tempDir, "d05-tampered-backup.json");
             ctrl.Backups.ExportBackup(backupPath);
             var summary = ctrl.Backups.SelectBackupFile(backupPath);
-
-            // Tamper the backup file on disk after selection so digest validation fails during restore
             File.AppendAllText(backupPath, "\n ");
 
             await Assert.ThrowsAsync<InvalidOperationException>(
                 () => ctrl.RestoreSelectedBackupAsync(summary.Token, cts.Token));
             Assert.True(ctrl.Core.IsRunning);
+            Assert.Equal(pidBefore, ctrl.Core.ProcessId);
+
+            // 3. Post-stop commit failure (locked config.json) restarts original core and recovers cleanly
+            var validBackupPath = Path.Combine(_tempDir, "d05-valid-backup.json");
+            ctrl.Backups.ExportBackup(validBackupPath);
+            var validSummary = ctrl.Backups.SelectBackupFile(validBackupPath);
+
+            using (new FileStream(ctrl.Store.ConfigPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var commitEx = await Assert.ThrowsAnyAsync<Exception>(
+                    () => ctrl.RestoreSelectedBackupAsync(validSummary.Token, cts.Token));
+                Assert.True(commitEx is IOException or UnauthorizedAccessException, $"Unexpected exception: {commitEx}");
+            }
+
+            Assert.True(ctrl.Core.IsRunning);
             Assert.NotNull(ctrl.Core.ProcessId);
             Assert.NotEqual(pidBefore, ctrl.Core.ProcessId);
+            Assert.Equal("d05-good-sub", ctrl.Store.ActiveSubId);
+            Assert.Equal(RuntimeConsistencyState.RolledBack, ctrl.ConsistencyState);
+
+            // 4. Stopped core restoring a valid backup MUST stay stopped (never auto-starts)
+            await ctrl.StopCoreAsync(true, cts.Token);
+            Assert.False(ctrl.Core.IsRunning);
+
+            var stoppedSummary = ctrl.Backups.SelectBackupFile(validBackupPath);
+            var startErr = await ctrl.RestoreSelectedBackupAsync(stoppedSummary.Token, cts.Token);
+            Assert.Null(startErr);
+            Assert.False(ctrl.Core.IsRunning);
+            Assert.Equal(CoreRuntimeState.Stopped, ctrl.RuntimeState);
+            Assert.Equal(RuntimeConsistencyState.SavedPendingStart, ctrl.ConsistencyState);
         }
         finally
         {
@@ -1033,6 +1197,981 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
         finally
         {
             await ctrl.ShutdownAsync();
+        }
+    }
+
+    private sealed class MockSystemProxyBackend : ISystemProxyBackend
+    {
+        private ProxyRegistrySnapshot _state;
+        public bool FailRestore { get; set; }
+        public bool FailDisable { get; set; }
+        public MockSystemProxyBackend(ProxyRegistrySnapshot? initial = null) => _state = CloneSnap(initial ?? new());
+        public ProxyRegistrySnapshot State => CloneSnap(_state);
+        public ProxyRegistrySnapshot ReadSnapshot() => CloneSnap(_state);
+        public void ApplyProxy(string server, string bypass) => _state = new ProxyRegistrySnapshot
+        {
+            Enable = new() { Exists = true, Value = "1" },
+            Server = new() { Exists = true, Value = server },
+            Override = new() { Exists = true, Value = bypass }
+        };
+        public void RestoreSnapshot(ProxyRegistrySnapshot snapshot)
+        {
+            if (FailRestore) throw new UnauthorizedAccessException("Injected registry restore failure.");
+            _state = CloneSnap(snapshot);
+        }
+        public void DisableIfServerMatches(string server)
+        {
+            if (FailDisable) throw new UnauthorizedAccessException("Injected registry disable failure.");
+            if (_state.Server.Exists && string.Equals(_state.Server.Value, server, StringComparison.OrdinalIgnoreCase))
+                _state.Enable = new() { Exists = true, Value = "0" };
+        }
+        private static ProxyRegistrySnapshot CloneSnap(ProxyRegistrySnapshot s) => new()
+        {
+            OwnedServer = s.OwnedServer,
+            Enable = new() { Exists = s.Enable.Exists, Value = s.Enable.Value },
+            Server = new() { Exists = s.Server.Exists, Value = s.Server.Value },
+            Override = new() { Exists = s.Override.Exists, Value = s.Override.Value }
+        };
+    }
+
+    private static async Task<(string? RequestLine, string Body)> ReadHttpRequestAsync(NetworkStream stream, CancellationToken ct)
+    {
+        var buf = new byte[4096];
+        using var ms = new MemoryStream();
+        var headerEnd = -1;
+        while (headerEnd < 0)
+        {
+            var n = await stream.ReadAsync(buf, ct);
+            if (n <= 0) return (null, "");
+            ms.Write(buf, 0, n);
+            headerEnd = ms.GetBuffer().AsSpan(0, (int)ms.Length).IndexOf("\r\n\r\n"u8);
+            if (ms.Length > 2 * 1024 * 1024) return (null, "");
+        }
+        var headerText = Encoding.ASCII.GetString(ms.GetBuffer(), 0, headerEnd);
+        var contentLen = 0;
+        foreach (var line in headerText.Split("\r\n"))
+        {
+            if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(line.AsSpan(15).Trim(), out var parsed) && parsed > 0)
+            {
+                contentLen = parsed;
+                break;
+            }
+        }
+        var bodyStart = headerEnd + 4;
+        while ((int)ms.Length - bodyStart < contentLen)
+        {
+            var n = await stream.ReadAsync(buf, ct);
+            if (n <= 0) break;
+            ms.Write(buf, 0, n);
+        }
+        var bodyLen = Math.Min(contentLen, Math.Max(0, (int)ms.Length - bodyStart));
+        var body = bodyLen > 0 ? Encoding.UTF8.GetString(ms.GetBuffer(), bodyStart, bodyLen) : "";
+        return (headerText.Split("\r\n")[0], body);
+    }
+
+    private static async Task WriteHttpJsonResponseAsync(
+        TcpClient client, NetworkStream stream, int statusCode, string reason, string body, CancellationToken ct)
+    {
+        var bodyBytes = statusCode == 204 ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(body);
+        var bodyHeaders = statusCode == 204
+            ? ""
+            : $"Content-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\n";
+        var header = $"HTTP/1.1 {statusCode} {reason}\r\n{bodyHeaders}Connection: close\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(header), ct);
+        if (bodyBytes.Length > 0) await stream.WriteAsync(bodyBytes, ct);
+        await stream.FlushAsync(ct);
+        try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+        var drain = new byte[512];
+        using var drainCts = new CancellationTokenSource(150);
+        try { while (await stream.ReadAsync(drain, drainCts.Token) > 0) { } } catch { }
+    }
+
+    [Fact]
+    public async Task RefreshAsync_SameIdDeleteAndRecreate_NeverOverwritesRecreatedSubscriptionOrRuleSet()
+    {
+        const string staleYaml = """
+            proxies:
+              - name: Stale-Old-Node
+                type: socks5
+                server: 127.0.0.1
+                port: 1080
+            """;
+
+        // 1. Subscription same-ID delete + recreate during in-flight refresh
+        var dirSub = Path.Combine(_tempDir, "same-id-recreate-sub");
+        await using (var server = new DelayedLoopbackHttpServer(staleYaml))
+        using (var ctrl = new DartController(dirSub))
+        {
+            var url = $"http://127.0.0.1:{server.Port}/sub";
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "recreate-sub-id",
+                Name = "Original Gen1",
+                Url = url,
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Gen1-Node", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
+
+            var refreshTask = ctrl.RefreshSubscriptionAsync("recreate-sub-id");
+            await server.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(ctrl.Store.RemoveSubscription("recreate-sub-id"));
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "recreate-sub-id",
+                Name = "Recreated Gen2",
+                Url = url,
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Gen2-Fresh-Node", Type = "socks5", Server = "127.0.0.1", Port = 1082 }]
+            }, makeActiveIfNone: true);
+
+            server.ReleaseResponse.TrySetResult();
+
+            await Assert.ThrowsAsync<KeyNotFoundException>(() => refreshTask);
+
+            var live = ctrl.Store.GetSubscription("recreate-sub-id", includeRaw: true);
+            Assert.NotNull(live);
+            Assert.Equal("Recreated Gen2", live!.Name);
+            Assert.Equal(["Gen2-Fresh-Node"], live.Nodes.Select(static n => n.Name).ToList());
+            Assert.False(ctrl.History.Has("recreate-sub-id"));
+        }
+
+        // 2. Remote rule-set same-ID delete + recreate during in-flight refresh
+        var dirCrs = Path.Combine(_tempDir, "same-id-recreate-crs");
+        await using (var crsServer = new DelayedLoopbackHttpServer("stale.example\n", "text/plain; charset=utf-8"))
+        using (var ctrl = new DartController(dirCrs))
+        {
+            var url = $"http://127.0.0.1:{crsServer.Port}/rules.list";
+            ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "recreate-crs-id",
+                Name = "CRS Gen1",
+                Url = url,
+                Target = "proxy",
+                Enabled = true,
+                Rules = [$"DOMAIN-SUFFIX,gen1.example,{AppConstants.ProxyGroup}"]
+            });
+
+            var refreshTask = ctrl.RefreshRemoteRuleSetAsync("recreate-crs-id");
+            await crsServer.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(ctrl.Store.RemoveCustomRuleSet("recreate-crs-id"));
+            ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "recreate-crs-id",
+                Name = "CRS Gen2",
+                Url = url,
+                Target = "proxy",
+                Enabled = true,
+                Rules = [$"DOMAIN-SUFFIX,gen2.example,{AppConstants.ProxyGroup}"]
+            });
+
+            crsServer.ReleaseResponse.TrySetResult();
+
+            await Assert.ThrowsAsync<KeyNotFoundException>(() => refreshTask);
+
+            var live = ctrl.Store.GetCustomRuleSet("recreate-crs-id");
+            Assert.NotNull(live);
+            Assert.Equal("CRS Gen2", live!.Name);
+            Assert.Equal([$"DOMAIN-SUFFIX,gen2.example,{AppConstants.ProxyGroup}"], live.Rules);
+            Assert.Null(live.Error);
+        }
+    }
+
+    [Fact]
+    public async Task RefreshAndRawEdit_ConcurrentContentSupersede_AndStaleRollbackNeverClobbersNewerCommit()
+    {
+        const string staleRefreshYaml = """
+            proxies:
+              - name: Stale-Refresh-Node
+                type: socks5
+                server: 127.0.0.1
+                port: 1080
+            """;
+        const string newerRawYaml = """
+            proxies:
+              - name: Raw-Edited-Node
+                type: socks5
+                server: 127.0.0.1
+                port: 1085
+            """;
+
+        var dir = Path.Combine(_tempDir, "concurrent-content-supersede");
+        await using var server = new DelayedLoopbackHttpServer(staleRefreshYaml);
+        using var ctrl = new DartController(dir, bundledBinDirectory: ResolveBundledBinDirectory());
+        var initial = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-content-race",
+            Name = "Content Race Sub",
+            Url = $"http://127.0.0.1:{server.Port}/sub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Initial-Node", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+        }, makeActiveIfNone: true);
+
+        // 1. Refresh starts; while in-flight, user saves raw edit -> ContentRevision advances -> refresh rejected
+        var refreshTask = ctrl.RefreshSubscriptionAsync(initial.Id);
+        await server.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var rawSaved = await ctrl.SaveRawSubscriptionContentAsync(initial.Id, newerRawYaml);
+        Assert.True(rawSaved.ContentRevision > initial.ContentRevision);
+        Assert.Equal(["Raw-Edited-Node"], rawSaved.Nodes.Select(static n => n.Name).ToList());
+
+        server.ReleaseResponse.TrySetResult();
+        await Assert.ThrowsAsync<OperationSupersededException>(() => refreshTask);
+
+        var afterRefreshReject = ctrl.Store.GetSubscription(initial.Id, includeRaw: true)!;
+        Assert.Equal(["Raw-Edited-Node"], afterRefreshReject.Nodes.Select(static n => n.Name).ToList());
+
+        // 2. Stale rollback using an older ContentRevision must return false and NEVER clobber newer commit
+        var newerCommit = await ctrl.SaveRawSubscriptionContentAsync(initial.Id, """
+            proxies:
+              - name: Newest-Node
+                type: socks5
+                server: 127.0.0.1
+                port: 1086
+            """);
+        Assert.True(newerCommit.ContentRevision > rawSaved.ContentRevision);
+
+        var staleRollbackApplied = ctrl.Store.TryRollbackSubscriptionContent(
+            initial.Id, rawSaved.ObjectGeneration, rawSaved.ContentRevision, initial, out var rolled);
+        Assert.False(staleRollbackApplied);
+        Assert.Null(rolled);
+
+        var finalSub = ctrl.Store.GetSubscription(initial.Id, includeRaw: true)!;
+        Assert.Equal(["Newest-Node"], finalSub.Nodes.Select(static n => n.Name).ToList());
+    }
+
+    [Fact]
+    public async Task ActivateSubscriptionAsync_D06_PreValidatesWithoutMutation_AndMidApplyFailureRestoresPreviousProfile()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var ctrl = CreateIsolatedController("d06-activate-tx", out var dummyPort);
+        var bin = ctrl.Core.ResolveBinaryPath();
+        Assert.True(!string.IsNullOrEmpty(bin) && File.Exists(bin), "Built fletch.exe not found.");
+
+        var subA = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "d06-sub-a",
+            Name = "Profile A",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Node-A-1", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }]
+        }, makeActiveIfNone: true);
+
+        var badProviderSub = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "d06-sub-bad",
+            Name = "Profile Bad Provider",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Node-Bad-1", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }],
+            ClashProxyProviders = new Dictionary<string, Dictionary<string, JsonElement>>(StringComparer.Ordinal)
+            {
+                ["missing"] = new(StringComparer.Ordinal)
+                {
+                    ["type"] = JsonSerializer.SerializeToElement("file"),
+                    ["path"] = JsonSerializer.SerializeToElement("providers/no-such-file.yaml")
+                }
+            }
+        }, makeActiveIfNone: false);
+
+        var subB = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "d06-sub-b",
+            Name = "Profile B",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Node-B-1", Type = "socks5", Server = "127.0.0.1", Port = dummyPort }]
+        }, makeActiveIfNone: false);
+
+        try
+        {
+            await ctrl.StartCoreAsync(cts.Token);
+            Assert.True(ctrl.Core.IsRunning);
+            var pidBefore = ctrl.Core.ProcessId;
+
+            var pinA = new ManagedNodeOverride
+            {
+                Name = "Node-A-1",
+                Group = AppConstants.SmartGroup,
+                ProfileId = subA.Id
+            };
+            ctrl.Store.SetNodeOverride(pinA);
+            var mutVerBefore = ctrl.Store.StoreMutationVersion;
+
+            // 1. Invalid/missing-provider B fails pre-validation WITHOUT mutating Store or ManagedNodeOverride even briefly
+            await Assert.ThrowsAsync<FileNotFoundException>(() => ctrl.ActivateSubscriptionAsync(badProviderSub.Id, cts.Token));
+            Assert.Equal(mutVerBefore, ctrl.Store.StoreMutationVersion);
+            Assert.Equal(subA.Id, ctrl.Store.ActiveSubId);
+            Assert.Equal(pinA.Name, ctrl.Store.GetNodeOverride()?.Name);
+            Assert.Equal(pidBefore, ctrl.Core.ProcessId);
+
+            // 2. Mid-activation Store commit failure (config.json locked) applies B to live kernel, then restores A across kernel + Store + override
+            using (new FileStream(ctrl.Store.ConfigPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var commitEx = await Assert.ThrowsAnyAsync<Exception>(() => ctrl.ActivateSubscriptionAsync(subB.Id, cts.Token));
+                Assert.True(commitEx is IOException or UnauthorizedAccessException, $"Unexpected exception: {commitEx}");
+            }
+
+            Assert.Equal(subA.Id, ctrl.Store.ActiveSubId);
+            var pinAfter = ctrl.Store.GetNodeOverride();
+            Assert.NotNull(pinAfter);
+            Assert.Equal(pinA.Name, pinAfter!.Name);
+            Assert.Equal(pinA.ProfileId, pinAfter.ProfileId);
+            Assert.True(ctrl.Core.IsRunning);
+            Assert.Equal(RuntimeConsistencyState.RolledBack, ctrl.ConsistencyState);
+
+            var liveProxies = await ctrl.Api.GetAllProxyStatesAsync(cts.Token);
+            Assert.NotNull(liveProxies);
+            Assert.True(liveProxies!.ContainsKey("Node-A-1"), "Live kernel must be compensated back to Profile A.");
+            Assert.False(liveProxies.ContainsKey("Node-B-1"), "Live kernel must not remain on Profile B after rollback.");
+            Assert.Equal("Node-A-1", liveProxies[AppConstants.SmartGroup].Now);
+
+            // 3. Stopped-core activation commits atomically, clears incompatible override, sets SavedPendingStart, and never starts core
+            await ctrl.StopCoreAsync(true, cts.Token);
+            await ctrl.ActivateSubscriptionAsync(subB.Id, cts.Token);
+            Assert.Equal(subB.Id, ctrl.Store.ActiveSubId);
+            Assert.Null(ctrl.Store.GetNodeOverride());
+            Assert.False(ctrl.Core.IsRunning);
+            Assert.Equal(RuntimeConsistencyState.SavedPendingStart, ctrl.ConsistencyState);
+        }
+        finally
+        {
+            await ctrl.ShutdownAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SaveRawSubscriptionContentAsync_D07_VersionConflict_SyntaxValidation_StoppedPendingStart_AndRedactedTxLogs()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var ctrl = CreateIsolatedController("d07-raw-edit", out var dummyPort);
+        var bin = ctrl.Core.ResolveBinaryPath();
+        Assert.True(!string.IsNullOrEmpty(bin) && File.Exists(bin), "Built fletch.exe not found.");
+
+        var txLogs = new List<string>();
+        ctrl.LogAdded += entry => { lock (txLogs) txLogs.Add(entry.Line); };
+
+        var secretPass = "SuperSecretRawEditPass9876";
+        var secretUrl = "https://sub.secret.example/private-token-abcdef123456?token=topsecret999";
+        var origRaw = $"""
+            proxies:
+              - name: Orig-Vless-1
+                type: socks5
+                server: 127.0.0.1
+                port: {dummyPort}
+                password: {secretPass}
+            """;
+        var parsedOrig = SubscriptionService.ParseContent(origRaw);
+        var sub = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "d07-sub",
+            Name = "D07 Raw Sub",
+            Url = secretUrl,
+            Format = parsedOrig.Format,
+            Nodes = parsedOrig.Nodes,
+            Raw = origRaw
+        }, makeActiveIfNone: true);
+        var editorOpenedHash = sub.ConfigHash;
+
+        try
+        {
+            await ctrl.StartCoreAsync(cts.Token);
+            var pidBefore = ctrl.Core.ProcessId;
+
+            // 1. Invalid Fletch syntax (unclosed DOMAIN-REGEX) rejected BEFORE touching Store, History, or running core
+            var invalidSyntaxRaw = $"""
+                proxies:
+                  - name: Bad-Syntax-Node
+                    type: socks5
+                    server: 127.0.0.1
+                    port: {dummyPort}
+                rules:
+                  - DOMAIN-REGEX,[unclosed,DIRECT
+                  - MATCH,DIRECT
+                """;
+            var verBeforeSyntax = ctrl.Store.StoreMutationVersion;
+            await Assert.ThrowsAsync<InvalidDataException>(
+                () => ctrl.SaveRawSubscriptionContentAsync(sub.Id, invalidSyntaxRaw, cts.Token, expectedConfigHash: editorOpenedHash));
+            Assert.Equal(verBeforeSyntax, ctrl.Store.StoreMutationVersion);
+            Assert.False(ctrl.History.Has(sub.Id));
+            Assert.Equal(pidBefore, ctrl.Core.ProcessId);
+            Assert.Equal(["Orig-Vless-1"], ctrl.Store.GetSubscription(sub.Id)!.Nodes.Select(static n => n.Name).ToList());
+
+            // 2. Background refresh updates ConfigHash -> editor save with stale expectedConfigHash throws ProfileVersionConflictException
+            var bgRaw = $"""
+                proxies:
+                  - name: Background-Refreshed-Node
+                    type: socks5
+                    server: 127.0.0.1
+                    port: {dummyPort}
+                """;
+            var bgParsed = SubscriptionService.ParseContent(bgRaw);
+            Assert.True(ctrl.Store.TryCommitSubscriptionRefresh(
+                sub.Id, bgParsed, bgRaw, null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out _, out var bgSaved));
+            Assert.NotEqual(editorOpenedHash, bgSaved!.ConfigHash);
+
+            var userDraftRaw = $"""
+                proxies:
+                  - name: User-Draft-Node
+                    type: socks5
+                    server: 127.0.0.1
+                    port: {dummyPort}
+                """;
+            var conflict = await Assert.ThrowsAsync<ProfileVersionConflictException>(
+                () => ctrl.SaveRawSubscriptionContentAsync(sub.Id, userDraftRaw, cts.Token, expectedConfigHash: editorOpenedHash));
+            Assert.Equal(sub.Id, conflict.ProfileId);
+            Assert.Equal(["Background-Refreshed-Node"], ctrl.Store.GetSubscription(sub.Id)!.Nodes.Select(static n => n.Name).ToList());
+
+            // 3. Stopped-core save succeeds without starting core and sets ConsistencyState == "saved-pending-start"
+            await ctrl.StopCoreAsync(true, cts.Token);
+            Assert.False(ctrl.Core.IsRunning);
+
+            var savedStopped = await ctrl.SaveRawSubscriptionContentAsync(
+                sub.Id, userDraftRaw, cts.Token, expectedConfigHash: bgSaved.ConfigHash);
+            Assert.Equal(["User-Draft-Node"], savedStopped.Nodes.Select(static n => n.Name).ToList());
+            Assert.False(ctrl.Core.IsRunning);
+            var status = await ctrl.GetRuntimeStatusAsync(ct: cts.Token);
+            Assert.Equal("stopped", status.RuntimeState);
+            Assert.Equal("saved-pending-start", status.ConsistencyState);
+
+            // 4. Redacted Tx logging never leaks secrets, passwords, tokens, URLs, or API secret
+            var leakTxId = ctrl.BeginTxLog("LeakCheck", secretUrl);
+            ctrl.EndTxLog(leakTxId, "LeakCheck", OperationResultStatus.FailedWithoutChange, 12,
+                $"failed url={secretUrl} password={secretPass} secret={ctrl.Core.ClashApiSecret}");
+            lock (txLogs)
+            {
+                Assert.Contains(txLogs, l => l.Contains($"[Tx:{leakTxId}]", StringComparison.Ordinal));
+                Assert.DoesNotContain(txLogs, l => l.Contains(secretPass, StringComparison.Ordinal)
+                    || l.Contains("topsecret999", StringComparison.Ordinal)
+                    || l.Contains("private-token-abcdef123456", StringComparison.Ordinal)
+                    || l.Contains(ctrl.Core.ClashApiSecret, StringComparison.Ordinal));
+            }
+        }
+        finally
+        {
+            await ctrl.ShutdownAsync();
+        }
+    }
+
+    [Fact]
+    public async Task SelectNodeAsync_RapidSelectionABC_AndStoreWriteFailureRevert_KeepKernelAndStoreConsistent()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var nodeAEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNodeA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var kernelSelectionGate = new Lock();
+        string? kernelSelected = "Initial";
+        var selectionHistory = new List<string>();
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var (firstLine, body) = await ReadHttpRequestAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            if (firstLine.StartsWith("PUT /proxies/", StringComparison.Ordinal))
+                            {
+                                using var doc = JsonDocument.Parse(body);
+                                var target = doc.RootElement.GetProperty("name").GetString() ?? "";
+                                if (target == "Node-A")
+                                {
+                                    nodeAEntered.TrySetResult();
+                                    await releaseNodeA.Task.WaitAsync(serverCts.Token);
+                                    await WriteHttpJsonResponseAsync(client, stream, 500, "Internal Server Error", """{"message":"late-fail"}""", serverCts.Token);
+                                    return;
+                                }
+                                lock (kernelSelectionGate)
+                                {
+                                    kernelSelected = target;
+                                    selectionHistory.Add(target);
+                                }
+                            }
+                            await WriteHttpJsonResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        var dir = Path.Combine(_tempDir, "rapid-select-abc");
+        try
+        {
+            using var ctrl = new DartController(dir);
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "rapid-sub",
+                Name = "Rapid Sub",
+                Format = "clash",
+                Nodes =
+                [
+                    new ProxyNode { Name = "Node-A", Type = "socks5", Server = "127.0.0.1", Port = 1081 },
+                    new ProxyNode { Name = "Node-B", Type = "socks5", Server = "127.0.0.1", Port = 1082 },
+                    new ProxyNode { Name = "Node-C", Type = "socks5", Server = "127.0.0.1", Port = 1083 }
+                ]
+            }, makeActiveIfNone: true);
+            ctrl.AttachMockRunningCoreForTest(port, initTopology: true);
+
+            // 1. Rapid A -> B -> C where A is delayed and fails last -> both mock kernel and Store converge at C
+            var taskA = ctrl.SelectNodeAsync("Node-A");
+            await nodeAEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var taskB = ctrl.SelectNodeAsync("Node-B");
+            var taskC = ctrl.SelectNodeAsync("Node-C");
+
+            await taskC;
+            releaseNodeA.TrySetResult();
+
+            await Assert.ThrowsAsync<OperationSupersededException>(() => taskA);
+            await Assert.ThrowsAsync<OperationSupersededException>(() => taskB);
+
+            lock (kernelSelectionGate) Assert.Equal("Node-C", kernelSelected);
+            Assert.Equal("Node-C", ctrl.Store.SelectedNode);
+            Assert.Equal("Node-C", ctrl.AppliedSelectedNode);
+
+            // 2. Store write failure during SelectNodeAsync("Node-B") reverts mock kernel back to "Node-C"
+            using (new FileStream(ctrl.Store.ConfigPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var storeEx = await Assert.ThrowsAnyAsync<Exception>(() => ctrl.SelectNodeAsync("Node-B"));
+                Assert.True(storeEx is IOException or UnauthorizedAccessException, $"Unexpected exception: {storeEx}");
+            }
+
+            lock (kernelSelectionGate)
+            {
+                Assert.Equal("Node-C", kernelSelected);
+                Assert.Equal("Node-C", selectionHistory[^1]);
+            }
+            Assert.Equal("Node-C", ctrl.Store.SelectedNode);
+            Assert.Equal("Node-C", ctrl.AppliedSelectedNode);
+        }
+        finally
+        {
+            releaseNodeA.TrySetResult();
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task KernelInstanceIsolation_CoreGen_DiscardsStaleSweepFromPreviousInstance()
+    {
+        using var listener1 = new TcpListener(IPAddress.Loopback, 0);
+        using var listener2 = new TcpListener(IPAddress.Loopback, 0);
+        listener1.Start();
+        listener2.Start();
+        var port1 = ((IPEndPoint)listener1.LocalEndpoint).Port;
+        var port2 = ((IPEndPoint)listener2.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var probe1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProbe1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server2PutCount = 0;
+
+        var server1Task = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener1.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var (firstLine, _) = await ReadHttpRequestAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            if (firstLine.Contains("/delay?", StringComparison.Ordinal))
+                            {
+                                probe1Entered.TrySetResult();
+                                await releaseProbe1.Task.WaitAsync(serverCts.Token);
+                                await WriteHttpJsonResponseAsync(client, stream, 200, "OK", """{"delay":15}""", serverCts.Token);
+                                return;
+                            }
+                            await WriteHttpJsonResponseAsync(client, stream, 200, "OK", """{"now":"JP-Slow"}""", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        var server2Task = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener2.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var (firstLine, _) = await ReadHttpRequestAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            if (firstLine.StartsWith("PUT /proxies/", StringComparison.Ordinal))
+                                Interlocked.Increment(ref server2PutCount);
+                            await WriteHttpJsonResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        var dir = Path.Combine(_tempDir, "core-gen-isolation");
+        try
+        {
+            using var ctrl = new DartController(dir);
+            var nodes = new List<ProxyNode>
+            {
+                new() { Name = "HK-Fast", Type = "socks5", Server = "127.0.0.1", Port = 1081 },
+                new() { Name = "JP-Slow", Type = "socks5", Server = "127.0.0.1", Port = 1082 }
+            };
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "gen-sub",
+                Name = "Gen Sub",
+                Format = "clash",
+                Nodes = nodes
+            }, makeActiveIfNone: true);
+
+            // Instance 1 starts and launches a delay sweep
+            ctrl.AttachMockRunningCoreForTest(port1, initTopology: true);
+            var gen1 = ctrl.CurrentCoreGeneration;
+            var testedCallbacks = 0;
+            var sweep1 = ctrl.TestAllNodesDelayAsync((_, _) => Interlocked.Increment(ref testedCallbacks));
+            await probe1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            // Instance 2 starts (new _coreGen) with fresh Smart context while Instance 1's sweep is still in flight
+            ctrl.AttachMockRunningCoreForTest(port2, initTopology: true);
+            var gen2 = ctrl.CurrentCoreGeneration;
+            Assert.True(gen2 > gen1);
+            ctrl.Smart.ActivateContext("gen2-fresh", ctrl.Store.GetSettings().TestUrl, nodes);
+
+            // Release Instance 1's probes -> stale results must be completely discarded
+            releaseProbe1.TrySetResult();
+            var res = await sweep1;
+
+            Assert.Empty(res);
+            Assert.Equal(0, Volatile.Read(ref testedCallbacks));
+            Assert.Equal(0, Volatile.Read(ref server2PutCount));
+            var qualities = ctrl.PeekNodeQualities();
+            Assert.True(qualities == null || qualities.Values.All(static q => !q.DisplayDelay.HasValue),
+                "Instance 1 stale delay results must not pollute Instance 2 Smart state.");
+        }
+        finally
+        {
+            releaseProbe1.TrySetResult();
+            serverCts.Cancel();
+            listener1.Stop();
+            listener2.Stop();
+            try { await Task.WhenAll(server1Task, server2Task); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task HotReloadTimeout_VerifyRuntimeConfigConfirmsApplied_SucceedsWithoutRestart()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+
+        var dir = Path.Combine(_tempDir, "hot-reload-timeout-verify");
+        using var ctrl = new DartController(dir);
+        var logs = new List<string>();
+        ctrl.LogAdded += entry => { lock (logs) logs.Add(entry.Line); };
+        var sub = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "timeout-verify-sub",
+            Name = "Timeout Verify",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Timeout-Verified-Node-1", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+        }, makeActiveIfNone: true);
+        var settings = ctrl.Store.GetSettings();
+        var (prof, built) = await ctrl.BuildValidatedCandidateConfigAsync(sub, settings, validateWithCore: false);
+
+        var applied = 0;
+        var verifyConfigsHits = 0;
+        var verifyProxiesHits = 0;
+        var verifyRulesHits = 0;
+        var rulesJson = JsonSerializer.Serialize(new ClashRulesResponse
+        {
+            Rules = Enumerable.Range(0, built.Rules.Count)
+                .Select(static i => new ClashRuleItem { Type = "MATCH", Payload = "", Proxy = "DIRECT" }).ToList()
+        }, Dart.Core.Serialization.DartJsonContext.Default.ClashRulesResponse);
+        var proxiesJson = JsonSerializer.Serialize(new ClashProxiesResponse
+        {
+            Proxies = new Dictionary<string, ClashProxyState>(StringComparer.Ordinal)
+            {
+                [AppConstants.ProxyGroup] = new() { Name = AppConstants.ProxyGroup, Type = "Selector", Now = "Timeout-Verified-Node-1" },
+                ["Timeout-Verified-Node-1"] = new() { Name = "Timeout-Verified-Node-1", Type = "Socks5" }
+            }
+        }, Dart.Core.Serialization.DartJsonContext.Default.ClashProxiesResponse);
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var (firstLine, _) = await ReadHttpRequestAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            if (firstLine.StartsWith("PUT /configs?force=true ", StringComparison.Ordinal))
+                            {
+                                // Kernel applies new config immediately, then stalls HTTP response past ClashApiClient's 10s timeout
+                                Volatile.Write(ref applied, 1);
+                                await Task.Delay(Timeout.Infinite, serverCts.Token);
+                                return;
+                            }
+                            if (firstLine.StartsWith("GET /configs ", StringComparison.Ordinal))
+                            {
+                                Interlocked.Increment(ref verifyConfigsHits);
+                                var mode = Volatile.Read(ref applied) == 1 ? settings.ClashMode : "direct";
+                                await WriteHttpJsonResponseAsync(client, stream, 200, "OK", $$"""{"mode":"{{mode}}"}""", serverCts.Token);
+                                return;
+                            }
+                            if (firstLine.StartsWith("GET /proxies ", StringComparison.Ordinal))
+                            {
+                                Interlocked.Increment(ref verifyProxiesHits);
+                                var body = Volatile.Read(ref applied) == 1 ? proxiesJson : """{"proxies":{}}""";
+                                await WriteHttpJsonResponseAsync(client, stream, 200, "OK", body, serverCts.Token);
+                                return;
+                            }
+                            if (firstLine.StartsWith("GET /rules ", StringComparison.Ordinal))
+                            {
+                                Interlocked.Increment(ref verifyRulesHits);
+                                await WriteHttpJsonResponseAsync(client, stream, 200, "OK",
+                                    Volatile.Read(ref applied) == 1 ? rulesJson : """{"rules":[]}""", serverCts.Token);
+                                return;
+                            }
+                            await WriteHttpJsonResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        try
+        {
+            ctrl.AttachMockRunningCoreForTest(port, initTopology: true);
+            var genBefore = ctrl.CurrentCoreGeneration;
+
+            var reloaded = await ctrl.TryHotReloadCandidateUnlockedAsync(prof, settings, built, serverCts.Token);
+
+            Assert.True(reloaded);
+            Assert.Equal(genBefore, ctrl.CurrentCoreGeneration);
+            Assert.True(Volatile.Read(ref verifyConfigsHits) >= 1);
+            Assert.True(Volatile.Read(ref verifyProxiesHits) >= 1);
+            Assert.True(Volatile.Read(ref verifyRulesHits) >= 1);
+            Assert.Equal(prof.Id, ctrl.AppliedProfileId);
+            Assert.Equal(prof.ConfigHash, ctrl.AppliedConfigHash);
+            Assert.Equal(CoreRuntimeState.Running, ctrl.RuntimeState);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+            lock (logs)
+            {
+                Assert.Contains(logs, static l => l.Contains("Hot config reload verified as applied after HTTP timeout", StringComparison.Ordinal));
+            }
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task StartupReconcile_AndShutdownProxyOwnership_HandleCrashRecoveryAndRegistryFailure()
+    {
+        var dir = Path.Combine(_tempDir, "startup-reconcile-shutdown");
+        var origSnap = new ProxyRegistrySnapshot
+        {
+            Enable = new() { Exists = true, Value = "0" },
+            Server = new() { Exists = true, Value = "corp-proxy:8080" },
+            Override = new() { Exists = true, Value = "<local>" }
+        };
+        var backend = new MockSystemProxyBackend(origSnap);
+        backend.ApplyProxy("127.0.0.1:7890", AppConstants.DefaultProxyBypass);
+        backend.FailRestore = true;
+        backend.FailDisable = true;
+
+        using var ctrl = new DartController(dir, bundledBinDirectory: null, proxyBackend: backend);
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "rec-sub",
+            Name = "Recovery Sub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Rec-Node", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+        }, makeActiveIfNone: true);
+        ctrl.Store.SetSystemProxyOwnership("127.0.0.1:7890", origSnap);
+
+        // 1. Registry failure during boot heal preserves ownership and sets RecoveryRequired
+        await ctrl.ReconcileStartupConsistencyAsync();
+        Assert.True(ctrl.SystemProxy.HasPendingUnrestoredOwnership);
+        Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+        Assert.Equal("recovery-required", (await ctrl.GetRuntimeStatusAsync()).ConsistencyState);
+
+        // 2. Once registry fault clears, startup reconcile heals proxy, cleans temp file, and completes Prepared transaction
+        backend.FailRestore = false;
+        backend.FailDisable = false;
+        var orphanTemp = Path.Combine(ctrl.Store.ProfilesDirectory, "staged.json.tmp-999-abcd");
+        File.WriteAllText(orphanTemp, "{}");
+        var preparedTx = ctrl.Transactions.Begin("ActivateProfile", "rec-sub", "rec-sub", "other", "Prepared");
+
+        await ctrl.ReconcileStartupConsistencyAsync();
+        Assert.False(ctrl.SystemProxy.HasPendingUnrestoredOwnership);
+        Assert.Equal("corp-proxy:8080", backend.State.Server.Value);
+        Assert.False(File.Exists(orphanTemp));
+        Assert.Empty(ctrl.Transactions.ListPending());
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+
+        // 3. Transaction retry cap (maxRetries: 2) prevents infinite boot retry loops
+        var cappedTx = ctrl.Transactions.Begin("RestoreBackup", null, "rec-sub", "other", "Prepared");
+        Assert.True(ctrl.Transactions.TryIncrementRetry(cappedTx.TransactionId, 2));
+        Assert.True(ctrl.Transactions.TryIncrementRetry(cappedTx.TransactionId, 2));
+        Assert.False(ctrl.Transactions.TryIncrementRetry(cappedTx.TransactionId, 2));
+
+        await ctrl.ReconcileStartupConsistencyAsync();
+        Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+        Assert.Single(ctrl.Transactions.ListPending());
+
+        // 4. ShutdownAsync must NOT clear SystemProxyOwnership when registry restoration fails
+        backend.ApplyProxy("127.0.0.1:7890", AppConstants.DefaultProxyBypass);
+        ctrl.Store.SetSystemProxyOwnership("127.0.0.1:7890", origSnap);
+        backend.FailRestore = true;
+        backend.FailDisable = true;
+
+        await ctrl.ShutdownAsync();
+        Assert.True(ctrl.SystemProxy.HasPendingUnrestoredOwnership);
+        Assert.Equal("127.0.0.1:7890", ctrl.Store.GetSystemProxyOwnership().Server);
+        Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+    }
+
+    [Fact]
+    public async Task SetClashModeBlock_LockedConfigRollsBackKernel_AndFailedReloadOrStartRestoresConsistencyState()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var modeHistory = new List<string>();
+        var modeGate = new Lock();
+        var failNextReload = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var (firstLine, body) = await ReadHttpRequestAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            if (firstLine.StartsWith("PUT /configs?force=true ", StringComparison.Ordinal))
+                            {
+                                if (Interlocked.Exchange(ref failNextReload, 0) == 1)
+                                {
+                                    await WriteHttpJsonResponseAsync(client, stream, 500, "Internal Server Error", """{"message":"reload-rejected"}""", serverCts.Token);
+                                    return;
+                                }
+                                using var doc = JsonDocument.Parse(body);
+                                var yaml = doc.RootElement.GetProperty("payload").GetString() ?? "";
+                                var appliedMode = yaml.Contains("MATCH,REJECT", StringComparison.Ordinal) ? "block" : "rule";
+                                lock (modeGate) modeHistory.Add(appliedMode);
+                            }
+                            await WriteHttpJsonResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        var dir = Path.Combine(_tempDir, "block-mode-rollback-and-consistency");
+        try
+        {
+            using var ctrl = new DartController(dir, bundledBinDirectory: Path.Combine(_tempDir, "no-bin-dir"));
+            var sub = ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "mode-rollback-sub",
+                Name = "Mode Rollback Sub",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "Mode-Node-1", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
+
+            // 1. Failed StartCoreAsync (missing binary) must NOT leave ConsistencyState stuck at Applying
+            ctrl.Store.UpdateSettings(s => s.LogLevel = "warn");
+            await Assert.ThrowsAnyAsync<Exception>(() => ctrl.StartCoreAsync(serverCts.Token));
+            Assert.Equal(CoreRuntimeState.Stopped, ctrl.RuntimeState);
+            Assert.NotEqual(RuntimeConsistencyState.Applying, ctrl.ConsistencyState);
+
+            // 2. Failed TryHotReloadCandidateUnlockedAsync (HTTP 500) must NOT leave ConsistencyState stuck at Applying
+            ctrl.AttachMockRunningCoreForTest(port, initTopology: true);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+            var settings = ctrl.Store.GetSettings();
+            var (prof, built) = await ctrl.BuildValidatedCandidateConfigAsync(sub, settings, validateWithCore: false);
+            Volatile.Write(ref failNextReload, 1);
+
+            var reloadOk = await ctrl.TryHotReloadCandidateUnlockedAsync(prof, settings, built, serverCts.Token);
+            Assert.False(reloadOk);
+            Assert.Equal(CoreRuntimeState.Running, ctrl.RuntimeState);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+
+            // 3. SetClashModeAsync("block") with locked config.json applies "block" to kernel, fails Store commit, and rolls kernel back to "rule"
+            using (new FileStream(ctrl.Store.ConfigPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var ex = await Assert.ThrowsAnyAsync<Exception>(() => ctrl.SetClashModeAsync("block", serverCts.Token));
+                Assert.True(ex is IOException or UnauthorizedAccessException, $"Unexpected exception: {ex}");
+            }
+
+            Assert.Equal("rule", ctrl.Store.CurrentClashMode);
+            Assert.Equal("rule", ctrl.AppliedClashMode);
+            Assert.Equal(RuntimeConsistencyState.RolledBack, ctrl.ConsistencyState);
+            lock (modeGate)
+            {
+                Assert.Equal(["block", "rule"], modeHistory);
+            }
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
         }
     }
 }

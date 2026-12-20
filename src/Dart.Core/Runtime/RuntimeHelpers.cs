@@ -823,6 +823,334 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
     }
 }
 
+public sealed record EnabledRuleSetStamp(string Id, long ObjectGeneration, long ContentRevision, string Target);
+public sealed record ConfigInputSnapshot(
+    string? EffectiveProfileId,
+    string? ProfileConfigHash,
+    long ProfileObjectGeneration,
+    long ProfileContentRevision,
+    IReadOnlyList<FallbackNodeEntry> FallbackNodes,
+    long CustomNodesVersion,
+    long LocalRulesRevision,
+    IReadOnlyList<EnabledRuleSetStamp> EnabledRuleSets,
+    AppSettings SettingsSnapshot,
+    string SelectedNode,
+    ManagedNodeOverride? NodeOverride,
+    string Fingerprint,
+    long SourceDesiredVersion = 0) {
+    public static ConfigInputSnapshot Create(
+        string? effectiveProfileId,
+        string? profileConfigHash,
+        long profileObjectGeneration,
+        long profileContentRevision,
+        IReadOnlyList<FallbackNodeEntry>? fallbackNodes,
+        long customNodesVersion,
+        long localRulesRevision,
+        IReadOnlyList<EnabledRuleSetStamp>? enabledRuleSets,
+        AppSettings settingsSnapshot,
+        string? selectedNode,
+        ManagedNodeOverride? nodeOverride,
+        long sourceDesiredVersion = 0) {
+        var s = (settingsSnapshot ?? new AppSettings()).Clone();
+        var pin = nodeOverride?.Clone();
+        var sel = selectedNode ?? AppConstants.AutoGroup;
+        FallbackNodeEntry[] fb = fallbackNodes is { Count: > 0 }
+            ? [.. fallbackNodes.Where(static f => f != null && HasText(f.Name)).Select(static f => f.Clone())] : [];
+        EnabledRuleSetStamp[] crs = enabledRuleSets is { Count: > 0 }
+            ? [.. enabledRuleSets.Where(static c => c != null)] : [];
+        var fp = ComputeFingerprint(
+            effectiveProfileId, profileConfigHash, fb, customNodesVersion, localRulesRevision, crs, s, sel, pin);
+        return new(
+            effectiveProfileId, profileConfigHash, profileObjectGeneration, profileContentRevision,
+            fb, customNodesVersion, localRulesRevision, crs, s, sel, pin, fp, sourceDesiredVersion);
+    }
+
+    public ConfigInputSnapshot WithMutatedFields(
+        Func<AppSettings, AppSettings>? mutateSettings = null,
+        string? selectedNode = null,
+        ManagedNodeOverride? nodeOverride = null,
+        bool replaceNodeOverride = false) {
+        var s0 = SettingsSnapshot.Clone();
+        var nextSettings = mutateSettings != null ? (mutateSettings(s0) ?? s0) : s0;
+        var nextSel = selectedNode ?? SelectedNode;
+        var nextPin = replaceNodeOverride ? nodeOverride : NodeOverride;
+        return Create(
+            EffectiveProfileId, ProfileConfigHash, ProfileObjectGeneration, ProfileContentRevision,
+            FallbackNodes, CustomNodesVersion, LocalRulesRevision, EnabledRuleSets,
+            nextSettings, nextSel, nextPin, SourceDesiredVersion);
+    }
+
+    private static string ComputeFingerprint(
+        string? effProfId, string? effProfHash, IReadOnlyList<FallbackNodeEntry> fallbackNodes,
+        long customNodesVersion, long localRulesRevision, IReadOnlyList<EnabledRuleSetStamp> enabledRuleSets,
+        AppSettings s, string selectedNode, ManagedNodeOverride? pin) {
+        var sb = new StringBuilder(512);
+        sb.Append(effProfId ?? "").Append('|').Append(effProfHash ?? "").Append('|');
+        foreach (var f in fallbackNodes) sb.Append(f.Name).Append(',');
+        sb.Append('|').Append(customNodesVersion).Append('|').Append(localRulesRevision).Append('|');
+        foreach (var c in enabledRuleSets)
+            sb.Append(c.Id).Append(':').Append(c.ObjectGeneration).Append(':')
+                .Append(c.ContentRevision).Append(':').Append(c.Target).Append(';');
+        sb.Append('|').Append(selectedNode).Append('|')
+            .Append(pin?.ProfileId ?? "").Append(':').Append(pin?.Group ?? "").Append(':').Append(pin?.Name ?? "");
+        sb.Append('|').Append(s.MixedPort).Append('|').Append(s.ClashApiPort).Append('|').Append(s.EnableTun)
+            .Append('|').Append(AppConstants.NormalizeTunStack(s.TunStack))
+            .Append('|').Append(AppConstants.NormalizeTunMtu(s.TunMtu))
+            .Append('|').Append(s.TunStrictRoute).Append('|').Append(s.TunAutoRoute)
+            .Append('|').Append(s.TunAutoDetectInterface).Append('|').Append(s.TunDnsHijack)
+            .Append('|').Append(AppConstants.NormalizeTunDnsMode(s.TunDnsMode)).Append('|').Append(s.TunBypassLan)
+            .Append('|').Append(string.Join(',', s.TunBypassCidrs))
+            .Append('|').Append(string.Join(',', s.TunBypassProcesses))
+            .Append('|').Append(string.Join(',', s.TunBypassDomains))
+            .Append('|').Append(s.UseProfileDns).Append('|').Append(s.EnableDnsOverride)
+            .Append('|').Append(s.DnsRemote).Append('|').Append(s.DnsLocal).Append('|').Append(s.DnsStrategy)
+            .Append('|').Append(s.BlockQuic).Append('|').Append(s.EnableIpv6)
+            .Append('|').Append(AppConstants.NormalizeLogLevel(s.LogLevel)).Append('|').Append(s.ClashMode)
+            .Append('|').Append(s.UseBuiltinRules).Append('|').Append(s.SmartMode)
+            .Append('|').Append(string.Join(',', s.SmartRegions)).Append('|').Append(s.TestUrl).Append('|');
+        foreach (var kv in s.RuleOverrides.OrderBy(static k => k.Key, ScOrd))
+            sb.Append(kv.Key).Append('=').Append(kv.Value).Append(';');
+        sb.Append('|');
+        foreach (var kv in s.RuleGroupSelections.OrderBy(static k => k.Key, ScOrd))
+            sb.Append(kv.Key).Append('=').Append(kv.Value).Append(';');
+        return FileUtils.Sha256Hex(sb.ToString());
+    }
+}
+public sealed record ConfigApplyTicket(
+    long RequestSeq, long TargetCoreGeneration, ConfigInputSnapshot InputSnapshot, HydratedSubscription? EffectiveProfile);
+public sealed record ConfigApplyStatusSnapshot(
+    RuntimeConsistencyState State,
+    string? Message,
+    long DesiredVersion,
+    long AppliedVersion,
+    bool HasUnappliedChanges,
+    string? AppliedProfileId,
+    string? AppliedConfigHash,
+    string? AppliedClashMode,
+    string? AppliedSelectedNode,
+    bool? AppliedEnableTun);
+
+public sealed class ConfigApplyTracker {
+    private const string PendingChangesEn = "Saved, not yet applied: newer configuration changes are pending.";
+    private const string PendingChangesZh = "已保存，未生效：存在更新的配置变更待应用。";
+
+    private readonly Lock _gate = new();
+    private readonly Action<RuntimeConsistencyState, string?>? _onStateUpdated;
+    private string _lastDesiredFingerprint;
+    private long _desiredConfigVersion = 1;
+    private ConfigInputSnapshot? _appliedSnapshot;
+    private long _appliedConfigVersion;
+    private long _applyReqSeq;
+    private long _lastConfirmedApplySeq;
+    private RuntimeConsistencyState _state = RuntimeConsistencyState.Synced;
+    private string? _message;
+    private string? _appliedProfileId, _appliedConfigHash, _appliedClashMode, _appliedSelectedNode;
+    private bool? _appliedEnableTun;
+
+    public ConfigApplyTracker(ConfigInputSnapshot initialDesired) : this(initialDesired, null) { }
+    internal ConfigApplyTracker(ConfigInputSnapshot initialDesired, Action<RuntimeConsistencyState, string?>? onStateUpdated) {
+        ArgumentNullException.ThrowIfNull(initialDesired);
+        _lastDesiredFingerprint = initialDesired.Fingerprint;
+        _onStateUpdated = onStateUpdated;
+    }
+
+    public RuntimeConsistencyState State { get { lock (_gate) return _state; } }
+    public string? Message { get { lock (_gate) return _message; } }
+    public long DesiredConfigVersion { get { lock (_gate) return _desiredConfigVersion; } }
+    public long AppliedConfigVersion { get { lock (_gate) return _appliedConfigVersion; } }
+    public long LastConfirmedApplySeq { get { lock (_gate) return _lastConfirmedApplySeq; } }
+    public ConfigInputSnapshot? AppliedSnapshot { get { lock (_gate) return _appliedSnapshot; } }
+    public string? AppliedProfileId { get { lock (_gate) return _appliedProfileId; } }
+    public string? AppliedConfigHash { get { lock (_gate) return _appliedConfigHash; } }
+    public string? AppliedClashMode { get { lock (_gate) return _appliedClashMode; } }
+    public string? AppliedSelectedNode { get { lock (_gate) return _appliedSelectedNode; } }
+    public bool? AppliedEnableTun { get { lock (_gate) return _appliedEnableTun; } }
+
+    public long NextRequestSeq() => Interlocked.Increment(ref _applyReqSeq);
+
+    public (ConfigInputSnapshot Snapshot, long Version) SyncDesired(ConfigInputSnapshot currentDesired) {
+        ArgumentNullException.ThrowIfNull(currentDesired);
+        lock (_gate) {
+            var ver = SyncDesiredLocked(currentDesired.Fingerprint);
+            return (currentDesired with { SourceDesiredVersion = ver }, ver);
+        }
+    }
+
+    public ConfigApplyTicket CreateTicket(
+        ConfigInputSnapshot builtInput, HydratedSubscription? effProf, long targetCoreGen, long? existingReqSeq = null) {
+        ArgumentNullException.ThrowIfNull(builtInput);
+        ConfigInputSnapshot stamped;
+        lock (_gate) {
+            var ver = builtInput.SourceDesiredVersion > 0
+                ? builtInput.SourceDesiredVersion
+                : SyncDesiredLocked(builtInput.Fingerprint);
+            stamped = builtInput.SourceDesiredVersion == ver ? builtInput : builtInput with { SourceDesiredVersion = ver };
+        }
+        return new(existingReqSeq ?? NextRequestSeq(), targetCoreGen, stamped, effProf);
+    }
+
+    public bool TryConfirmApplied(
+        ConfigApplyTicket ticket, long currentCoreGen, ConfigInputSnapshot latestStoreDesired,
+        bool isEn, out ConfigApplyStatusSnapshot status, out bool matchesDesired) {
+        ArgumentNullException.ThrowIfNull(ticket);
+        ArgumentNullException.ThrowIfNull(latestStoreDesired);
+        lock (_gate) {
+            if (ticket.TargetCoreGeneration > 0 && ticket.TargetCoreGeneration != currentCoreGen) {
+                matchesDesired = false;
+                status = CaptureSnapshotLocked(latestStoreDesired, currentCoreGen > 0);
+                return false;
+            }
+            if (ticket.RequestSeq < _lastConfirmedApplySeq) {
+                matchesDesired = false;
+                status = CaptureSnapshotLocked(latestStoreDesired, currentCoreGen > 0);
+                return false;
+            }
+            _lastConfirmedApplySeq = ticket.RequestSeq;
+            var latestVer = SyncDesiredLocked(latestStoreDesired.Fingerprint);
+            var snap = ticket.InputSnapshot;
+            _appliedProfileId = snap.EffectiveProfileId;
+            _appliedConfigHash = snap.ProfileConfigHash;
+            _appliedClashMode = snap.SettingsSnapshot.ClashMode;
+            _appliedSelectedNode = snap.SelectedNode;
+            _appliedEnableTun = snap.SettingsSnapshot.EnableTun;
+            matchesDesired = Eq(snap.Fingerprint, latestStoreDesired.Fingerprint);
+            if (matchesDesired) {
+                _appliedSnapshot = snap with { SourceDesiredVersion = latestVer };
+                _appliedConfigVersion = latestVer;
+                SetStateLocked(RuntimeConsistencyState.Synced, null);
+            } else {
+                var appliedVer = snap.SourceDesiredVersion;
+                if (appliedVer <= 0 || appliedVer >= latestVer) appliedVer = latestVer > 1 ? latestVer - 1 : 0;
+                _appliedSnapshot = snap with { SourceDesiredVersion = appliedVer };
+                _appliedConfigVersion = appliedVer;
+                if (_state != RuntimeConsistencyState.RecoveryRequired)
+                    SetStateLocked(RuntimeConsistencyState.SavedNotApplied, isEn ? PendingChangesEn : PendingChangesZh);
+            }
+            status = CaptureSnapshotLocked(latestStoreDesired, isCoreRunning: true);
+            return true;
+        }
+    }
+
+    public bool TryConfirmLivePatch(
+        long expectedCoreGen, long currentCoreGen, Func<ConfigInputSnapshot, ConfigInputSnapshot> mutateSingleField,
+        ConfigInputSnapshot latestStoreDesired, bool isEn, out ConfigApplyStatusSnapshot status) {
+        ArgumentNullException.ThrowIfNull(mutateSingleField);
+        ArgumentNullException.ThrowIfNull(latestStoreDesired);
+        lock (_gate) {
+            if (expectedCoreGen != currentCoreGen || _appliedSnapshot == null) {
+                status = CaptureSnapshotLocked(latestStoreDesired, currentCoreGen > 0);
+                return false;
+            }
+            var latestVer = SyncDesiredLocked(latestStoreDesired.Fingerprint);
+            var patched = mutateSingleField(_appliedSnapshot);
+            _appliedClashMode = patched.SettingsSnapshot.ClashMode;
+            _appliedSelectedNode = patched.SelectedNode;
+            _appliedEnableTun = patched.SettingsSnapshot.EnableTun;
+            if (Eq(patched.Fingerprint, latestStoreDesired.Fingerprint)) {
+                _lastConfirmedApplySeq = NextRequestSeq();
+                _appliedSnapshot = patched with { SourceDesiredVersion = latestVer };
+                _appliedConfigVersion = latestVer;
+                SetStateLocked(RuntimeConsistencyState.Synced, null);
+            } else {
+                _appliedSnapshot = patched;
+                if (_state != RuntimeConsistencyState.RecoveryRequired && _state != RuntimeConsistencyState.Unknown) {
+                    var msg = _state == RuntimeConsistencyState.SavedNotApplied && HasText(_message)
+                        ? _message : (isEn ? PendingChangesEn : PendingChangesZh);
+                    SetStateLocked(RuntimeConsistencyState.SavedNotApplied, msg);
+                }
+            }
+            status = CaptureSnapshotLocked(latestStoreDesired, isCoreRunning: true);
+            return true;
+        }
+    }
+
+    public bool TryRecordFailure(
+        long reqSeq, long expectedCoreGen, long currentCoreGen, bool isCoreRunning, bool isUnknown,
+        string errorMessage, ConfigInputSnapshot latestStoreDesired, bool isEn) {
+        ArgumentNullException.ThrowIfNull(latestStoreDesired);
+        lock (_gate) {
+            SyncDesiredLocked(latestStoreDesired.Fingerprint);
+            if (reqSeq < _lastConfirmedApplySeq) return false;
+            if (expectedCoreGen > 0 && currentCoreGen != expectedCoreGen && currentCoreGen > expectedCoreGen) return false;
+            if (_state == RuntimeConsistencyState.RecoveryRequired) return false;
+            if (isCoreRunning && _appliedSnapshot != null && Eq(_appliedSnapshot.Fingerprint, latestStoreDesired.Fingerprint)
+                && !isUnknown)
+                return false;
+            var msg = isUnknown
+                ? (isEn ? $"Saved, runtime state unknown: {errorMessage}" : $"已保存，运行状态未知：{errorMessage}")
+                : (isEn ? $"Saved, not yet applied: {errorMessage}" : $"已保存，未生效：{errorMessage}");
+            SetStateLocked(isUnknown ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.SavedNotApplied, msg);
+            return true;
+        }
+    }
+
+    public void ClearApplied() {
+        lock (_gate) {
+            _appliedSnapshot = null;
+            _appliedConfigVersion = 0;
+            _appliedProfileId = _appliedConfigHash = _appliedClashMode = _appliedSelectedNode = null;
+            _appliedEnableTun = null;
+        }
+    }
+
+    public void MarkApplying() { lock (_gate) SetStateLocked(RuntimeConsistencyState.Applying, _message); }
+
+    public void RestoreFromApplying(RuntimeConsistencyState prev) {
+        lock (_gate) {
+            if (_state != RuntimeConsistencyState.Applying) return;
+            SetStateLocked(prev == RuntimeConsistencyState.Applying ? RuntimeConsistencyState.Unknown : prev, _message);
+        }
+    }
+
+    public void MarkSavedPendingStart(ConfigInputSnapshot latestStoreDesired) {
+        ArgumentNullException.ThrowIfNull(latestStoreDesired);
+        lock (_gate) {
+            SyncDesiredLocked(latestStoreDesired.Fingerprint);
+            if (_state != RuntimeConsistencyState.RecoveryRequired)
+                SetStateLocked(RuntimeConsistencyState.SavedPendingStart, null);
+        }
+    }
+
+    public void MarkRolledBack(string? msg) { lock (_gate) SetStateLocked(RuntimeConsistencyState.RolledBack, msg); }
+    public void SetState(RuntimeConsistencyState state, string? msg) { lock (_gate) SetStateLocked(state, msg); }
+
+    public ConfigApplyStatusSnapshot CaptureSnapshot(ConfigInputSnapshot latestStoreDesired, bool isCoreRunning) {
+        ArgumentNullException.ThrowIfNull(latestStoreDesired);
+        lock (_gate) return CaptureSnapshotLocked(latestStoreDesired, isCoreRunning);
+    }
+
+    internal void ReconcileExternalOverride(Func<(bool Changed, RuntimeConsistencyState State, string? Message)> check) {
+        lock (_gate) {
+            var (changed, st, msg) = check();
+            if (changed) SetStateLocked(st, msg);
+        }
+    }
+
+    private long SyncDesiredLocked(string fingerprint) {
+        if (!Eq(_lastDesiredFingerprint, fingerprint)) {
+            _lastDesiredFingerprint = fingerprint;
+            _desiredConfigVersion++;
+        }
+        return _desiredConfigVersion;
+    }
+
+    private void SetStateLocked(RuntimeConsistencyState state, string? msg) {
+        _state = state;
+        _message = msg;
+        _onStateUpdated?.Invoke(state, msg);
+    }
+
+    private ConfigApplyStatusSnapshot CaptureSnapshotLocked(ConfigInputSnapshot latestStoreDesired, bool isCoreRunning) {
+        var desiredVer = SyncDesiredLocked(latestStoreDesired.Fingerprint);
+        var hasUnapplied = _state is RuntimeConsistencyState.SavedNotApplied
+            or RuntimeConsistencyState.SavedPendingStart or RuntimeConsistencyState.Unknown
+            || (isCoreRunning && (_appliedSnapshot == null || !Eq(_appliedSnapshot.Fingerprint, latestStoreDesired.Fingerprint)));
+        return new(
+            _state, _message, desiredVer, _appliedConfigVersion, hasUnapplied,
+            _appliedProfileId, _appliedConfigHash, _appliedClashMode, _appliedSelectedNode, _appliedEnableTun);
+    }
+}
+
 public static class TransactionIdGenerator {
     private static long _next;
     public static long Next() => Interlocked.Increment(ref _next);

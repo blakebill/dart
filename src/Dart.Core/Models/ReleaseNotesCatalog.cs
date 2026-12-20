@@ -17,6 +17,28 @@ public static class ReleaseNotesCatalog {
         new(v, $"Dart Network Control v{v} 更新说明", $"What's New in Dart Network Control v{v}", subZh, subEn, sections);
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
+        Entry("3.2.0",
+            "全面升级配置事务一致性与异常退出自愈能力，新增「已保存，未生效」运行状态核对与一键重试，分流规则编辑与多处并发操作更稳固。",
+            "Upgrades transactional config consistency and crash recovery, with live Saved-vs-Applied status checks, " +
+            "one-click Retry Apply, and safer rule editing.",
+            Sec("\uE9D9", "配置事务一致性与异常退出自愈", "Transactional Consistency & Crash Recovery",
+                ("快捷分流规则原子提交并保护已禁用组：快捷添加或跨组迁移分流规则合并为单次原子保存，" +
+                 "绝不会意外重新启用已禁用的旧规则组。",
+                 "Atomic quick rules that respect disabled groups: adding or moving quick rules commits in one atomic " +
+                 "step and never re-enables previously disabled rule groups."),
+                ("按阶段校验的启动恢复与系统代理保护：即使进程或内核意外退出，下次启动也会按操作阶段核对配置与备份完整性，" +
+                 "且仅还原由 Dart 接管的系统代理，不覆盖其他软件设置。",
+                 "Phase-verified startup recovery & safe proxy restore: after an abrupt exit, startup verifies profile " +
+                 "and backup integrity by phase and restores only Dart-owned system proxy settings.")),
+            Sec("\uE968", "运行生效状态透明可见与并发防冲突", "Clear Applied Status & Conflict Protection",
+                ("区分「已保存」与「已生效」并支持一键重试：当修改已保存但运行配置重载失败时，控制台会清晰提示失败原因" +
+                 "并提供「重试应用」按钮，内核未启动时则标记为「待应用」。",
+                 "Clear Saved-vs-Applied status with one-click retry: when saved edits fail to reload into the running " +
+                 "core, Dashboard highlights the reason with a Retry Apply button (or Pending Apply while stopped)."),
+                ("原文本编辑器后台更新防覆盖与界面实时对账：编辑配置期间若后台自动刷新会明确提醒冲突而不丢失草稿，" +
+                 "各页面开关失败时自动回退至真实存储状态。",
+                 "Conflict-aware raw editor & authoritative UI sync: warns without losing your draft if a profile " +
+                 "updates in the background while editing, and reverts toggles cleanly if an operation fails."))),
         Entry("3.1.1",
             "新增原生 Windows ARM64 安装包与便携版支持，核心订阅解析、配置生成与路由诊断全面提速约 2.5 倍。",
             "Adds native Windows ARM64 installers and portable builds with ~2.5x faster profile parsing and routing telemetry.",

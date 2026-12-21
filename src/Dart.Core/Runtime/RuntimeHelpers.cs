@@ -41,6 +41,7 @@ internal static class Rt {
 internal interface IMutationServiceHost {
     bool IsEnglish { get; }
     void MarkSavedPendingStartIfStopped();
+    void RefreshRecoverySummary();
     void RaiseStateChanged();
     void Log(string message);
     long BeginTxLog(string operation, string? resourceId = null);

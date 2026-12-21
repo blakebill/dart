@@ -259,28 +259,18 @@ public static class SubscriptionService {
 
 /// <summary>
 /// Host callbacks for <see cref="SubscriptionNodeService"/> (configured by DartController or standalone tests).
-/// Invoked outside AppStore._gate; BuildValidatedCandidateConfigAsync, CommitMutationAsync, StartCoreAsync,
-/// RestartCoreIfRunningAsync, and StopCoreAsync run outside CoreLifecycleLane, whereas BuildPreparedApplyAsync,
-/// CompensateActiveKernelUnlockedAsync, and ConfirmAppliedTicketAsync run inside CoreLifecycleLane (no re-entry).
+/// Invoked outside AppStore._gate; CommitMutationAsync, StartCoreAsync, RestartCoreIfRunningAsync, and StopCoreAsync
+/// run outside CoreLifecycleLane, whereas ConfirmAppliedTicketAsync runs inside CoreLifecycleLane (no re-entry).
 /// Caller CancellationTokens (linked with per-subscription refresh CTS) propagate to fetch/apply hooks; apply or
 /// commit failures execute single rollback/compensation before rethrowing to the caller.
 /// </summary>
 public sealed class SubscriptionNodeServiceHooks {
     internal IMutationServiceHost? Host { get; init; }
-    public Func<bool>? IsEnglish { get; init; }
     public Func<int> GetRunningProxyPort { get; init; } = static () => 0;
-    public Func<bool> HasCoreBinary { get; init; } = static () => false;
-    public Func<bool>? IsCoreProcessRunning { get; init; }
-    public Func<string?> GetEffectiveActiveProfileId { get; init; } = static () => null;
     public Func<bool, CancellationToken, bool, Task> CommitMutationAsync { get; init; } = static (_, _, _) => Task.CompletedTask;
     public Func<CancellationToken, Task> StartCoreAsync { get; init; } = static _ => Task.CompletedTask;
     public Func<CancellationToken, Task> RestartCoreIfRunningAsync { get; init; } = static _ => Task.CompletedTask;
     public Func<bool, CancellationToken, Task> StopCoreAsync { get; init; } = static (_, _) => Task.CompletedTask;
-    public Func<HydratedSubscription?, AppSettings?, bool, CancellationToken, Task> BuildValidatedCandidateConfigAsync { get; init; }
-        = static (_, _, _, _) => Task.CompletedTask;
-    public Func<HydratedSubscription?, AppSettings?, bool, bool, CancellationToken, Task<PreparedKernelApply>>? BuildPreparedApplyAsync { get; init; }
-    public Func<HydratedSubscription?, AppSettings, bool, Exception, string?, Action?, Task> CompensateActiveKernelUnlockedAsync { get; init; }
-        = static (_, _, _, _, _, _) => Task.CompletedTask;
     public Func<ConfigApplyTicket, bool, CancellationToken, Task<bool>>? ConfirmAppliedTicketAsync { get; init; }
     public Action<bool>? TrimIfDeepSleep { get; init; }
     public Func<string, int, CancellationToken, int, Task<FetchedSubscriptionResult>>? FetchSubscriptionAsync { get; init; }
@@ -289,7 +279,8 @@ public sealed class SubscriptionNodeServiceHooks {
 public sealed class SubscriptionNodeService(
     AppStore store, ProfileHistoryStore history, TransactionJournal transactions,
     RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker,
-    SubscriptionNodeServiceHooks? hooks = null) {
+    SubscriptionNodeServiceHooks? hooks = null, CoreManager? core = null,
+    ProfileActivationService? activation = null) {
     private readonly AppStore _store = store ?? throw new ArgumentNullException(nameof(store));
     private readonly ProfileHistoryStore _history = history ?? throw new ArgumentNullException(nameof(history));
     private readonly TransactionJournal _transactions = transactions ?? throw new ArgumentNullException(nameof(transactions));
@@ -297,14 +288,17 @@ public sealed class SubscriptionNodeService(
     private readonly RuntimeService _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
     private readonly ConfigApplyTracker _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
     private readonly SubscriptionNodeServiceHooks _hooks = hooks ?? new();
+    private readonly CoreManager? _core = core;
+    private readonly ProfileActivationService? _activation = activation;
     private readonly KeyedRefreshCancellationRegistry _subRefreshes = new();
 
-    private bool IsEn => _hooks.IsEnglish?.Invoke() ?? _hooks.Host?.IsEnglish ?? true;
+    private bool IsEn => _hooks.Host?.IsEnglish ?? true;
     private string Msg(string en, string zh) => IsEn ? en : zh;
     private AppSettings Cfg => _store.GetSettings();
     private int RunningProxyPort => _hooks.GetRunningProxyPort();
-    private bool HasCoreBinary => _hooks.HasCoreBinary();
-    private bool IsCoreProcessRunning => _hooks.IsCoreProcessRunning?.Invoke() ?? _runtime.IsCoreRunning;
+    private bool HasCoreBinary => _core?.ResolveBinaryPath() != null;
+    private bool IsCoreProcessRunning => _core?.IsRunning ?? _runtime.IsCoreRunning;
+    private string? EffectiveActiveProfileId => _activation?.GetEffectiveActiveProfileId() ?? _store.ActiveSubId;
     private void Log(string msg) => _hooks.Host?.Log(msg);
     private void MarkSavedPendingStartIfStopped() => _hooks.Host?.MarkSavedPendingStartIfStopped();
     private void RaiseStateChanged() => _hooks.Host?.RaiseStateChanged();
@@ -469,7 +463,7 @@ public sealed class SubscriptionNodeService(
         _history.Remove(id);
         if (!removed) return false;
         if (wasActive && _runtime.ActiveOrIntended) {
-            if (_hooks.GetEffectiveActiveProfileId() != null) await CA(_hooks.RestartCoreIfRunningAsync(ct));
+            if (EffectiveActiveProfileId != null) await CA(_hooks.RestartCoreIfRunningAsync(ct));
             else await CA(_hooks.StopCoreAsync(true, ct));
         } else { MarkSavedPendingStartIfStopped(); RaiseStateChanged(); }
         return true;
@@ -547,17 +541,17 @@ public sealed class SubscriptionNodeService(
                         throw NewVersionConflict(id);
                     var cand = BuildCandidate(liveMeta);
                     if (!Eq(_store.ActiveSubId, id) || !_runtime.ActiveOrIntended) {
-                        if (Eq(_store.ActiveSubId, id))
-                            await CA(_hooks.BuildValidatedCandidateConfigAsync(cand, Cfg, HasCoreBinary, opCt));
+                        if (Eq(_store.ActiveSubId, id) && _activation != null)
+                            await CA(_activation.BuildValidatedCandidateConfigAsync(cand, Cfg, validateWithCore: HasCoreBinary, ct: opCt));
                         if (!_store.TryRestoreSubscriptionContent(id, cand, out var p0, out var s0, replaceUserInfo: false))
                             throw new KeyNotFoundException("Subscription not found.");
                         if (p0 != null) Try(() => _history.Save(p0));
                         MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return s0!;
                     }
                     var s = Cfg;
-                    var buildPrepared = _hooks.BuildPreparedApplyAsync
-                        ?? throw new InvalidOperationException("BuildPreparedApplyAsync hook is not configured.");
-                    var prepCand = await CA(buildPrepared(cand, s, HasCoreBinary, true, opCt));
+                    var act = _activation ?? throw new InvalidOperationException("ProfileActivationService is not configured.");
+                    var prepCand = await CA(act.BuildPreparedApplyAsync(
+                        cand, s, validateWithCore: HasCoreBinary, isPreCommitCandidate: true, ct: opCt));
                     var wasSys = _runtime.HasSystemProxy;
                     var reqSeq = _applyTracker.NextRequestSeq();
                     var jRec = _transactions.Begin("SaveRawSubscription", id, liveMeta.ConfigHash, cand.ConfigHash,
@@ -573,8 +567,8 @@ public sealed class SubscriptionNodeService(
                         } catch (Exception applyEx) {
                             if (!_runtime.ShuttingDown) {
                                 Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
-                                await CA(_hooks.CompensateActiveKernelUnlockedAsync(
-                                    null, Cfg, wasSys, applyEx, jRec.TransactionId, txScope.Dispose));
+                                await CA(act.CompensateActiveKernelUnlockedAsync(
+                                    null, Cfg, wasSys, applyEx, jRec.TransactionId, releaseInFlight: txScope.Dispose));
                             } else Try(() => _transactions.Complete(jRec.TransactionId));
                             throw;
                         }
@@ -595,8 +589,8 @@ public sealed class SubscriptionNodeService(
                         } catch (Exception commitEx) {
                             if (!_runtime.ShuttingDown) {
                                 Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
-                                await CA(_hooks.CompensateActiveKernelUnlockedAsync(
-                                    null, Cfg, wasSys, commitEx, jRec.TransactionId, txScope.Dispose));
+                                await CA(act.CompensateActiveKernelUnlockedAsync(
+                                    null, Cfg, wasSys, commitEx, jRec.TransactionId, releaseInFlight: txScope.Dispose));
                             } else Try(() => _transactions.Complete(jRec.TransactionId));
                             throw;
                         }
@@ -606,8 +600,8 @@ public sealed class SubscriptionNodeService(
                 return savedLive;
             }
             var next = BuildCandidate(meta);
-            if (Eq(_store.ActiveSubId, id))
-                await CA(_hooks.BuildValidatedCandidateConfigAsync(next, Cfg, HasCoreBinary, ct));
+            if (Eq(_store.ActiveSubId, id) && _activation != null)
+                await CA(_activation.BuildValidatedCandidateConfigAsync(next, Cfg, validateWithCore: HasCoreBinary, ct: ct));
             if (expectedConfigHash != null && _store.GetSubscriptionMetadata(id) is { } checkMeta
                 && !Eq(checkMeta.ConfigHash, expectedConfigHash))
                 throw NewVersionConflict(id);
@@ -638,7 +632,8 @@ public sealed class SubscriptionNodeService(
                 cand.ClashRules = prev.ClashRules; cand.ClashRuleProviders = prev.ClashRuleProviders;
                 cand.ClashProxyProviders = prev.ClashProxyProviders; cand.ClashHosts = prev.ClashHosts;
                 cand.ClashDns = prev.ClashDns; cand.Raw = prev.Raw;
-                await CA(_hooks.BuildValidatedCandidateConfigAsync(cand, Cfg, HasCoreBinary, ct));
+                if (_activation != null)
+                    await CA(_activation.BuildValidatedCandidateConfigAsync(cand, Cfg, validateWithCore: HasCoreBinary, ct: ct));
             }
             if (!_store.TryRestoreSubscriptionContent(id, prev, out var cur, out var saved))
                 throw new KeyNotFoundException("Subscription not found.");
@@ -657,19 +652,15 @@ public sealed class SubscriptionNodeService(
 
 /// <summary>
 /// Host callbacks for <see cref="ProfileActivationService"/> (configured by DartController or standalone tests).
-/// All hooks run strictly outside AppStore._gate; BuildConfigCore and CaptureCurrentDesiredSnapshot may run inside
-/// or outside CoreLifecycleLane, whereas ConfirmAppliedTicketAsync runs inside CoreLifecycleLane (no re-entry).
+/// All hooks run strictly outside AppStore._gate; CaptureCurrentDesiredSnapshot may run inside or outside
+/// CoreLifecycleLane, whereas ConfirmAppliedTicketAsync runs inside CoreLifecycleLane (no re-entry).
 /// Caller CancellationTokens propagate to validation and confirmation hooks; pre-apply validation errors fail cleanly
 /// without store mutation, while activation failures execute single rollback and kernel compensation before rethrowing.
 /// </summary>
 public sealed class ProfileActivationServiceHooks {
     internal IMutationServiceHost? Host { get; init; }
-    public Func<bool>? IsEnglish { get; init; }
     public Func<ConfigInputSnapshot>? CaptureCurrentDesiredSnapshot { get; init; }
-    public Func<HydratedSubscription, AppSettings, string?, IReadOnlyList<LocalRuleRecord>,
-        IReadOnlyList<HydratedCustomRuleSet>, BuiltCoreConfig>? BuildConfigCore { get; init; }
     public Func<ConfigApplyTicket, bool, CancellationToken, Task<bool>>? ConfirmAppliedTicketAsync { get; init; }
-    public Action? RefreshRecoverySummarySnapshot { get; init; }
 }
 
 public sealed class ProfileActivationService(
@@ -685,12 +676,12 @@ public sealed class ProfileActivationService(
     private readonly ConfigApplyTracker _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
     private readonly ProfileActivationServiceHooks _hooks = hooks ?? new();
 
-    private bool IsEn => _hooks.IsEnglish?.Invoke() ?? _hooks.Host?.IsEnglish ?? true;
+    private bool IsEn => _hooks.Host?.IsEnglish ?? true;
     private string Msg(string en, string zh) => IsEn ? en : zh;
     private AppSettings Cfg => _store.GetSettings();
     private void Log(string msg) => _hooks.Host?.Log(msg);
     private void MarkSavedPendingStartIfStopped() => _hooks.Host?.MarkSavedPendingStartIfStopped();
-    private void RefreshRecoverySummarySnapshot() => _hooks.RefreshRecoverySummarySnapshot?.Invoke();
+    private void RefreshRecoverySummarySnapshot() => _hooks.Host?.RefreshRecoverySummary();
     private void RaiseStateChanged() => _hooks.Host?.RaiseStateChanged();
     private long BeginTxLog(string op, string? resourceId = null) => _hooks.Host?.BeginTxLog(op, resourceId) ?? 0;
     private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
@@ -739,8 +730,6 @@ public sealed class ProfileActivationService(
     public BuiltCoreConfig BuildConfigCore(
         HydratedSubscription prof, AppSettings s, string? selectedNode,
         IReadOnlyList<LocalRuleRecord> localRules, IReadOnlyList<HydratedCustomRuleSet> enabledRuleSets) {
-        if (_hooks.BuildConfigCore is { } customBuilder)
-            return customBuilder(prof, s, selectedNode, localRules, enabledRuleSets);
         var hasGeo = _core.EnsureAndCheckGeoData();
         if (s.BlockQuic && !hasGeo) Log("BlockQuic skipped because GeoData (fletch.fgd) is missing.");
         var extra = new List<string>(LocalRulesEngine.BuildRuleLines(localRules));

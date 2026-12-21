@@ -538,6 +538,7 @@ public sealed class RuntimeService {
         get => Volatile.Read(ref _runningTopology);
         internal set => Volatile.Write(ref _runningTopology, value);
     }
+    public bool IsCoreProcessRunning => _core.IsRunning;
     public bool IsCoreRunning => _core.IsRunning || _forceCoreRunningForTest;
     public bool CoreIntended { get => _coreIntended; internal set => _coreIntended = value; }
     public bool ActiveOrIntended => IsCoreRunning || _coreIntended;

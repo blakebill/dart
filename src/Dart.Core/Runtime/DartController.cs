@@ -30,6 +30,7 @@ public sealed class DartController : IDisposable {
     private sealed class MutationServiceHost(DartController owner) : IMutationServiceHost {
         public bool IsEnglish => owner.IsEn;
         public void MarkSavedPendingStartIfStopped() => owner.MarkSavedPendingStartIfStopped();
+        public void RefreshRecoverySummary() => owner.RefreshRecoverySummarySnapshot();
         public void RaiseStateChanged() => owner.RaiseStateChanged();
         public void Log(string message) => owner.Log(message);
         public long BeginTxLog(string operation, string? resourceId = null) => owner.BeginTxLog(operation, resourceId);
@@ -171,39 +172,25 @@ public sealed class DartController : IDisposable {
         _activation = new(Store, Core, Transactions, _recovery, _runtime, _applyTracker, new() {
             Host = host,
             CaptureCurrentDesiredSnapshot = CaptureCurrentDesiredSnapshot,
-            ConfirmAppliedTicketAsync = ConfirmAppliedTicketAsync,
-            RefreshRecoverySummarySnapshot = () => RefreshRecoverySummarySnapshot()
+            ConfirmAppliedTicketAsync = ConfirmAppliedTicketAsync
         });
         _subNodes = new(Store, History, Transactions, _recovery, _runtime, _applyTracker, new() {
             Host = host,
             GetRunningProxyPort = () => RunningProxyPort,
-            HasCoreBinary = () => Core.ResolveBinaryPath() != null,
-            IsCoreProcessRunning = () => Core.IsRunning,
-            GetEffectiveActiveProfileId = _activation.GetEffectiveActiveProfileId,
             CommitMutationAsync = CommitMutationAsync,
             StartCoreAsync = ct => StartCoreAsync(ct),
             RestartCoreIfRunningAsync = ct => RestartCoreIfRunningAsync(ct),
             StopCoreAsync = StopCoreAsync,
-            BuildValidatedCandidateConfigAsync = (sub, s, val, ct) =>
-                _activation.BuildValidatedCandidateConfigAsync(sub, s, validateWithCore: val, ct: ct),
-            BuildPreparedApplyAsync = (sub, s, val, pre, ct) =>
-                _activation.BuildPreparedApplyAsync(sub, s, validateWithCore: val, isPreCommitCandidate: pre, ct: ct),
-            CompensateActiveKernelUnlockedAsync = (fb, s, wasSys, ex, jTxId, rel) =>
-                _activation.CompensateActiveKernelUnlockedAsync(fb, s, wasSys, ex, jTxId, releaseInFlight: rel),
             ConfirmAppliedTicketAsync = ConfirmAppliedTicketAsync,
             TrimIfDeepSleep = TrimIfDeepSleep
-        });
-        _backupRestore = new(Store, Backups, Transactions, _recovery, _runtime, _applyTracker, new() {
-            Host = host,
-            IsCoreProcessRunning = () => Core.IsRunning,
-            HasEffectiveActiveProfile = () => _activation.GetEffectiveActiveProfileId() != null,
-            CancelSubscriptionRefreshes = () => _subNodes.CancelSubscriptionRefreshes(),
-            CancelCrsRefreshes = () => _rules.CancelCrsRefreshes(),
-            StartCoreUnlockedAsync = (opCt, preserveSys) => StartCoreUnlockedAsync(opCt, preserveSys),
-            ResetCachesAfterRestore = () => { ClearLiveViewCaches(true); ResetLiveCaches(); _activeSweepNodes = null; },
-            SetSmartMode = mode => Smart.SetMode(mode),
-            RefreshRecoverySummarySnapshot = () => RefreshRecoverySummarySnapshot()
-        });
+        }, Core, _activation);
+        _backupRestore = new(Store, Backups, Transactions, _recovery, _runtime, _applyTracker,
+            _activation, _subNodes, _rules, new() {
+                Host = host,
+                StartCoreUnlockedAsync = (opCt, preserveSys) => StartCoreUnlockedAsync(opCt, preserveSys),
+                ResetCachesAfterRestore = () => { ClearLiveViewCaches(true); ResetLiveCaches(); _activeSweepNodes = null; },
+                SetSmartMode = mode => Smart.SetMode(mode)
+            });
         Core.LogAdded += entry => LogAdded?.Invoke(entry); Core.UnexpectedExit += OnCoreUnexpectedExit;
     }
 

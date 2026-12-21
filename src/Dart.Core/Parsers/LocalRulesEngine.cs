@@ -307,7 +307,6 @@ public static class LocalRulesEngine {
 /// </summary>
 public sealed class RuleServiceHooks {
     internal IMutationServiceHost? Host { get; init; }
-    public Func<bool>? IsEnglish { get; init; }
     public Func<bool> IsActiveOrIntended { get; init; } = static () => false;
     public Func<bool> IsShuttingDown { get; init; } = static () => false;
     public Func<int> GetRunningProxyPort { get; init; } = static () => 0;
@@ -323,7 +322,7 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
     private readonly RuleServiceHooks _hooks = hooks ?? new();
     private readonly KeyedRefreshCancellationRegistry _crsRefreshes = new();
 
-    private bool IsEn => _hooks.IsEnglish?.Invoke() ?? _hooks.Host?.IsEnglish ?? true;
+    private bool IsEn => _hooks.Host?.IsEnglish ?? true;
     private bool ActiveOrIntended => _hooks.IsActiveOrIntended();
     private bool ShuttingDown => _hooks.IsShuttingDown();
     private int RunningProxyPort => _hooks.GetRunningProxyPort();

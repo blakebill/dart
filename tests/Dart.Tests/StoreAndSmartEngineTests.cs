@@ -2639,7 +2639,6 @@ public sealed class StoreAndSmartEngineTests : IDisposable
 
         var svc = new RuleService(store, new()
         {
-            IsEnglish = () => true,
             IsActiveOrIntended = () => activeOrIntended,
             IsShuttingDown = () => false,
             CommitMutationAsync = (_, _) => { Interlocked.Increment(ref commitCount); return Task.CompletedTask; },
@@ -2810,10 +2809,8 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Func<string, int, CancellationToken, int, Task<FetchedSubscriptionResult>>? mockFetch = null;
         var unitSvc = new SubscriptionNodeService(unitStore, unitHistory, unitTx, unitRecovery, unitRuntime, unitTracker, new()
         {
-            IsEnglish = () => true,
-            GetEffectiveActiveProfileId = () => unitStore.ActiveSubId,
             FetchSubscriptionAsync = (url, port, ct, fb) => mockFetch!(url, port, ct, fb)
-        });
+        }, unitCore);
 
         var subUnit = unitStore.SaveSubscription(new HydratedSubscription
         {

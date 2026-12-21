@@ -288,20 +288,15 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history, T
 /// </summary>
 public sealed class BackupRestoreServiceHooks {
     internal IMutationServiceHost? Host { get; init; }
-    public Func<bool>? IsEnglish { get; init; }
-    public Func<bool>? IsCoreProcessRunning { get; init; }
-    public Func<bool>? HasEffectiveActiveProfile { get; init; }
-    public Action? CancelSubscriptionRefreshes { get; init; }
-    public Action? CancelCrsRefreshes { get; init; }
     public Func<CancellationToken, bool?, Task> StartCoreUnlockedAsync { get; init; } = static (_, _) => Task.CompletedTask;
     public Action? ResetCachesAfterRestore { get; init; }
     public Action<string>? SetSmartMode { get; init; }
-    public Action? RefreshRecoverySummarySnapshot { get; init; }
 }
 
 public sealed class BackupRestoreService(
     AppStore store, BackupService backups, TransactionJournal transactions,
     RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker,
+    ProfileActivationService activation, SubscriptionNodeService subNodes, RuleService rules,
     BackupRestoreServiceHooks? hooks = null) {
     private readonly AppStore _store = store ?? throw new ArgumentNullException(nameof(store));
     private readonly BackupService _backups = backups ?? throw new ArgumentNullException(nameof(backups));
@@ -309,16 +304,18 @@ public sealed class BackupRestoreService(
     private readonly RecoveryCoordinator _recovery = recovery ?? throw new ArgumentNullException(nameof(recovery));
     private readonly RuntimeService _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
     private readonly ConfigApplyTracker _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
+    private readonly ProfileActivationService _activation = activation ?? throw new ArgumentNullException(nameof(activation));
+    private readonly SubscriptionNodeService _subNodes = subNodes ?? throw new ArgumentNullException(nameof(subNodes));
+    private readonly RuleService _rules = rules ?? throw new ArgumentNullException(nameof(rules));
     private readonly BackupRestoreServiceHooks _hooks = hooks ?? new();
 
-    private bool IsEn => _hooks.IsEnglish?.Invoke() ?? _hooks.Host?.IsEnglish ?? true;
+    private bool IsEn => _hooks.Host?.IsEnglish ?? true;
     private string Msg(string en, string zh) => IsEn ? en : zh;
-    private bool IsCoreProcessRunning => _hooks.IsCoreProcessRunning?.Invoke() ?? _runtime.IsCoreRunning;
-    private bool HasEffectiveActiveProfile =>
-        _hooks.HasEffectiveActiveProfile?.Invoke() ?? (_store.ActiveSubId != null || _store.HasEnabledCustomNodes());
+    private bool IsCoreProcessRunning => _runtime.IsCoreProcessRunning;
+    private bool HasEffectiveActiveProfile => _activation.GetEffectiveActiveProfileId() != null;
     private void Log(string msg) => _hooks.Host?.Log(msg);
     private void MarkSavedPendingStartIfStopped() => _hooks.Host?.MarkSavedPendingStartIfStopped();
-    private void RefreshRecoverySummarySnapshot() => _hooks.RefreshRecoverySummarySnapshot?.Invoke();
+    private void RefreshRecoverySummarySnapshot() => _hooks.Host?.RefreshRecoverySummary();
     private void RaiseStateChanged() => _hooks.Host?.RaiseStateChanged();
     private long BeginTxLog(string op, string? resourceId = null) => _hooks.Host?.BeginTxLog(op, resourceId) ?? 0;
     private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
@@ -329,8 +326,8 @@ public sealed class BackupRestoreService(
         try {
             var prepared = await CA(Task.Run(() => _backups.PrepareRestore(token), opCt));
             var (wasRun, wasSys, prevActive) = (_runtime.ActiveOrIntended, _runtime.HasSystemProxy, _store.ActiveSubId);
-            _hooks.CancelSubscriptionRefreshes?.Invoke();
-            _hooks.CancelCrsRefreshes?.Invoke();
+            _subNodes.CancelSubscriptionRefreshes();
+            _rules.CancelCrsRefreshes();
             await CA(_runtime.CancelAuxLanesAsync());
             var expectedTargetActive = prepared.Document.Data.ActiveSub is { Length: > 0 } a
                 && prepared.Document.Data.Subscriptions.Any(s => s?.Id == a)

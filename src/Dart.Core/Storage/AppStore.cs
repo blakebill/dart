@@ -585,7 +585,7 @@ public sealed class AppStore {
     public StoreConfigBuildSnapshot CaptureConfigBuildSnapshot(
         HydratedSubscription? candidateActiveSub = null, AppSettings? candidateSettings = null,
         string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
-        bool useExplicitPin = false) {
+        bool useExplicitPin = false, bool clearActiveSub = false) {
         var timed = EnableTransactionTimingForTest;
         double lockWaitMs = 0, lockHoldMs = 0;
         StoreStateStamp stamp = default;
@@ -615,11 +615,12 @@ public sealed class AppStore {
                     localRulesRev = idx.LocalRulesRevision;
                     settingsRev = idx.SettingsRevision;
                     selectionRev = idx.SelectionRevision;
-                    activeSubId = idx.ActiveSub;
+                    activeSubId = clearActiveSub ? null : idx.ActiveSub;
                     var activeEntry = !string.IsNullOrWhiteSpace(activeSubId)
                         ? idx.Subscriptions.FirstOrDefault(s => s.Id == activeSubId) : null;
                     activeSubMeta = activeEntry != null ? ToMetadataCopy(activeEntry) : null;
-                    if (candidateActiveSub == null && activeEntry != null) {
+                    if (clearActiveSub) activeSub = null;
+                    else if (candidateActiveSub == null && activeEntry != null) {
                         if (_cachedProfile?.Id == activeEntry.Id) activeSub = _cachedProfile.Value.Sub.Clone(false);
                         else {
                             activeSubToHydrate = CloneSubEntry(activeEntry);

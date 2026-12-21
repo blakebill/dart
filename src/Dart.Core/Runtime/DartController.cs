@@ -714,6 +714,9 @@ public sealed class DartController : IDisposable {
             if (HasText(target.TargetValue) && Store.GetSubscriptionMetadata(target.TargetValue) != null) {
                 if (!Eq(Store.ActiveSubId, target.TargetValue)) await CA(ActivateSubscriptionAsync(target.TargetValue, ct));
                 else await CA(RetryApplyPendingConfigAsync(ct));
+            } else if (!target.RequiresActiveProfile && Blank(target.TargetValue) && Store.HasEnabledCustomNodes()) {
+                if (HasText(Store.ActiveSubId)) await CA(DeactivateSubscriptionAsync(ct));
+                else await CA(RetryApplyPendingConfigAsync(ct));
             }
         } else if (EqIc(op, "SaveRawSubscription")) {
             var expHash = HasText(target.TargetRevision) ? target.TargetRevision : target.TargetValue;
@@ -1432,6 +1435,12 @@ public sealed class DartController : IDisposable {
         }, ct));
     }
 
+    private static bool IsCustomNodeSelection(HydratedSubscription? prof, string? sel) =>
+        HasText(sel) && prof?.Nodes.Any(n => n != null && HasText(n.CustomNodeId) && Eq(n.Name, sel)) == true;
+    public bool IsLocalNodeTakeoverActive() =>
+        HasText(Store.ActiveSubId) && !Cfg.UseBuiltinRules
+        && GetEffectiveActiveProfile() is { ClashRules.Count: > 0 } p && IsCustomNodeSelection(p, Store.SelectedNode);
+
     public Task SelectNodeAsync(string nodeOrGroupName, CancellationToken ct = default) => RunRoutingOrRestartAsync(async opCt => {
         opCt.ThrowIfCancellationRequested();
         var prevPin = Store.GetNodeOverride();
@@ -1439,15 +1448,18 @@ public sealed class DartController : IDisposable {
             ? new ManagedNodeOverride { Name = prevPin.Name, Group = nodeOrGroupName, ProfileId = prevPin.ProfileId }
             : prevPin;
         var updatePin = !ReferenceEquals(nextPin, prevPin);
+        var prof = HasText(Store.ActiveSubId) && !Cfg.UseBuiltinRules ? GetEffectiveActiveProfile() : null;
+        var takeoverChanged = prof is { ClashRules.Count: > 0 }
+            && IsCustomNodeSelection(prof, Store.SelectedNode) != IsCustomNodeSelection(prof, nodeOrGroupName);
         if (!IsCoreRunning) {
             Store.CommitRoutingSelection(nodeOrGroupName, nextPin, updatePin);
             SignalWake(ref _sweepWake);
-            if (ActiveOrIntended && nodeOrGroupName == GFallback && _runtime.FallbackDirty) return true;
+            if (ActiveOrIntended && ((nodeOrGroupName == GFallback && _runtime.FallbackDirty) || takeoverChanged)) return true;
             MarkSavedPendingStartIfStopped();
             RaiseStateChanged();
             return false;
         }
-        if (ActiveOrIntended && nodeOrGroupName == GFallback && _runtime.FallbackDirty) {
+        if ((ActiveOrIntended && nodeOrGroupName == GFallback && _runtime.FallbackDirty) || takeoverChanged) {
             Store.CommitRoutingSelection(nodeOrGroupName, nextPin, updatePin);
             SignalWake(ref _sweepWake);
             return true;
@@ -1504,24 +1516,31 @@ public sealed class DartController : IDisposable {
         (l, fp) => { if (!l.Any(e => MatchesFb(e, node, fp))) l.Add(new() { Name = node.Name, Fingerprint = fp }); }, ct);
     public Task<bool> RemoveFallbackNodeAsync(ProxyNode node, CancellationToken ct = default) =>
         MutateFallbackAsync(node, (l, fp) => l.RemoveAll(e => MatchesFb(e, node, fp)), ct);
-    public Task SetNodeOverrideAsync(string nodeName, CancellationToken ct = default) => RunRoutingAsync(async opCt => {
+    public Task SetNodeOverrideAsync(string nodeName, CancellationToken ct = default) => RunRoutingOrRestartAsync(async opCt => {
         opCt.ThrowIfCancellationRequested();
         var (outer, prevPin) = (Store.SelectedNode, Store.GetNodeOverride());
         var grp = outer == GAuto ? GAuto : GSmart;
         var nextPin = new ManagedNodeOverride { Name = nodeName, Group = grp, ProfileId = GetEffectiveActiveProfileId() ?? "" };
+        var changedOuter = outer is not (GAuto or GSmart);
+        var prof = changedOuter && HasText(Store.ActiveSubId) && !Cfg.UseBuiltinRules ? GetEffectiveActiveProfile() : null;
+        var leavingLocal = prof is { ClashRules.Count: > 0 } && IsCustomNodeSelection(prof, outer);
         if (!IsCoreRunning) {
             Store.SetNodeOverride(nextPin);
             _overrideFailStreak = 0;
             MarkSavedPendingStartIfStopped();
             RaiseStateChanged();
-            return;
+            return false;
+        }
+        if (leavingLocal) {
+            Store.CommitRoutingSelection(grp, nextPin, updateOverride: true);
+            _overrideFailStreak = 0;
+            return true;
         }
         var (gen, revBefore) = (CurrentCoreGeneration, Store.SelectionRevision);
-        var changedOuter = outer is not (GAuto or GSmart);
         if (changedOuter) await CA(SelectProxySafeAsync(GProxy, grp, opCt));
         await CA(SelectProxySafeAsync(grp, nodeName, opCt));
         opCt.ThrowIfCancellationRequested();
-        if (!IsSameRunningGeneration(gen)) return;
+        if (!IsSameRunningGeneration(gen)) return false;
         try {
             Store.CommitRoutingSelection(changedOuter ? grp : outer, nextPin, updateOverride: true);
         } catch {
@@ -1538,6 +1557,7 @@ public sealed class DartController : IDisposable {
         ConfirmLivePatch(gen, snap => snap.WithMutatedFields(
             selectedNode: changedOuter ? grp : null, nodeOverride: nextPin, replaceNodeOverride: true));
         RaiseStateChanged();
+        return false;
     }, ct);
     public Task ClearNodeOverrideAsync(CancellationToken ct = default) => RunRoutingAsync(async opCt => {
         opCt.ThrowIfCancellationRequested();
@@ -1614,21 +1634,24 @@ public sealed class DartController : IDisposable {
         _backupRestore.RestoreSelectedBackupAsync(token, ct);
     public Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) =>
         _activation.ActivateSubscriptionAsync(id, ct);
+    public Task DeactivateSubscriptionAsync(CancellationToken ct = default) =>
+        _activation.DeactivateSubscriptionAsync(ct);
     private static (List<PolicyGroup> Prep, List<PolicyGroup> Exp) BuildPreparedGroups(HydratedSubscription sub, AppSettings s) {
         var names = sub.Nodes.Where(IsCompat).Select(static n => n.Name).ToList();
         var prep = Pgn.PrepareSourcePolicyGroups(sub.PolicyGroups, names, [.. sub.ClashProxyProviders.Keys]);
-        return (prep, Pgn.ApplySourceGroupSelections(prep, names, s.RuleGroupSelections));
+        var inf = Pgn.InferRuleGroupModes(prep, sub.ClashRules, sub.Name);
+        return (prep, Pgn.ApplySourceGroupSelections(prep, names, s.RuleGroupSelections, inferredModes: inf));
     }
     public List<PolicyGroupViewItem> GetCachedPolicyGroupsView() =>
         GetEffectiveActiveProfile() is { } sub && Cfg is { UseBuiltinRules: false } s
-            ? BuildPolicyGroupsViewCore(s, BuildPreparedGroups(sub, s), Core.IsRunning ? _lastProxyStates : null) : [];
+            ? BuildPolicyGroupsViewCore(sub, s, BuildPreparedGroups(sub, s), Core.IsRunning ? _lastProxyStates : null) : [];
     public async Task<List<PolicyGroupViewItem>> GetPolicyGroupsViewAsync(CancellationToken ct = default) {
         if (GetEffectiveActiveProfile() is not { } sub || Cfg is not { UseBuiltinRules: false } s) return [];
         var grp = BuildPreparedGroups(sub, s); IReadOnlyDictionary<string, ClashProxyState>? all = null;
         if (Core.IsRunning && grp.Exp.Count > 0) {
             if (await CA(Api.GetAllProxyStatesAsync(ct)) is { } fetched) all = _lastProxyStates = fetched;
             else {
-                var eff = Ccb.BuildEffectiveOverrides(grp.Prep, s.RuleOverrides);
+                var eff = Ccb.BuildEffectiveOverrides(grp.Prep, s.RuleOverrides, sub.ClashRules, sub.Name);
                 var map = new Dictionary<string, ClashProxyState>(grp.Exp.Count, ScOrd);
                 foreach (var g in grp.Exp)
                     if (eff.GetValueOrDefault(g.Name, "source") == "source"
@@ -1636,11 +1659,14 @@ public sealed class DartController : IDisposable {
                 all = map;
             }
         }
-        return BuildPolicyGroupsViewCore(s, grp, all);
+        return BuildPolicyGroupsViewCore(sub, s, grp, all);
     }
     private List<PolicyGroupViewItem> BuildPolicyGroupsViewCore(
-        AppSettings s, (List<PolicyGroup> Prep, List<PolicyGroup> Exp) grp, IReadOnlyDictionary<string, ClashProxyState>? all) {
-        var eff = Ccb.BuildEffectiveOverrides(grp.Prep, s.RuleOverrides); var items = new List<PolicyGroupViewItem>(grp.Exp.Count);
+        HydratedSubscription sub, AppSettings s, (List<PolicyGroup> Prep, List<PolicyGroup> Exp) grp,
+        IReadOnlyDictionary<string, ClashProxyState>? all) {
+        var eff = Ccb.BuildEffectiveOverrides(grp.Prep, s.RuleOverrides, sub.ClashRules, sub.Name);
+        var localTakeover = sub.ClashRules.Count > 0 && IsCustomNodeSelection(sub, Store.SelectedNode);
+        var items = new List<PolicyGroupViewItem>(grp.Exp.Count);
         foreach (var g in grp.Exp) {
             var ov = eff.GetValueOrDefault(g.Name, "source");
             var defOut = g.Type == "relay" && g.Members.Count > 0 ? string.Join(" → ", g.Members)
@@ -1648,6 +1674,7 @@ public sealed class DartController : IDisposable {
             var curOut = ResolveOvOut(ov, defOut)!;
             if (Core.IsRunning && ov == "source" && g.Type != "relay" && all != null && all.TryGetValue(g.Name, out var live)
                 && !string.IsNullOrEmpty(live.Now)) curOut = live.Now;
+            if (localTakeover && curOut is not ("DIRECT" or "REJECT")) curOut = GProxy;
             items.Add(new() { Name = g.Name, Type = g.Type, OverrideMode = ov,
                 Selectable = g.Type == "select", CurrentOutbound = curOut, Choices = g.Members });
         }

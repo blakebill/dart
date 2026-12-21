@@ -239,16 +239,19 @@ public static class RecoveryEvaluator {
                 return KeepRecovery(rec,
                     $"No active profile was found while recovering '{opLabel}' ({phase}).",
                     $"恢复「{opLabel}」（{phase}）时未检测到当前活动配置。", canRetry: HasText(rec.TargetValue));
-            if (obs.ActiveProfileReadState is ResourceReadState.ReadError or ResourceReadState.Missing)
+            if (HasText(rec.TargetValue) && obs.ActiveProfileReadState is ResourceReadState.ReadError or ResourceReadState.Missing)
                 return ReadStateFailure(rec, obs.ActiveProfileReadState, "Active profile payload", "当前配置载荷",
                     $"recovering '{opLabel}' ({phase})", $"恢复「{opLabel}」（{phase}）", HasText(rec.TargetValue));
             var revOk = isRecoveryReq
                 ? HasText(rec.TargetRevision) && Eq(obs.CurrentActiveConfigHash, rec.TargetRevision)
                 : Blank(rec.TargetRevision) || Eq(obs.CurrentActiveConfigHash, rec.TargetRevision);
-            var diskTargetOk = HasText(rec.TargetValue) && Eq(obs.CurrentActiveSubId, rec.TargetValue)
-                && obs.ActiveProfileReadState == ResourceReadState.Readable && revOk;
+            var diskTargetOk = HasText(rec.TargetValue)
+                ? Eq(obs.CurrentActiveSubId, rec.TargetValue)
+                    && obs.ActiveProfileReadState == ResourceReadState.Readable && revOk
+                : !rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId);
             var needsRt = isRecoveryReq || obs.IsCoreRunning;
-            var rtOk = !needsRt || (obs.IsCoreRunning && Eq(obs.AppliedProfileId, rec.TargetValue)
+            var expectedApplied = HasText(rec.TargetValue) ? rec.TargetValue : AppConstants.CustomOnlyProfileId;
+            var rtOk = !needsRt || (obs.IsCoreRunning && Eq(obs.AppliedProfileId, expectedApplied)
                 && (Blank(rec.TargetRevision) || Eq(obs.AppliedConfigHash, rec.TargetRevision)));
             if (diskTargetOk && rtOk) return Verified(ep);
             if (isApplying && !obs.IsCoreRunning) {

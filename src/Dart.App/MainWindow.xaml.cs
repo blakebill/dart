@@ -357,7 +357,13 @@ public sealed partial class MainWindow : Window {
 
     private void SyncHeaderProfileMenu(string? activeId, string lang) {
         var en = IsEn(lang); var subs = _ctrl.Store.ListSubscriptions();
-        var next = subs.Count == 0 ? (en ? "No Profile" : "未添加配置") : (subs.FirstOrDefault(s => s.Id == activeId) ?? subs[0]).Name;
+        var hasCustom = _ctrl.Store.HasEnabledCustomNodes();
+        var matched = !string.IsNullOrEmpty(activeId) && activeId != AppConstants.CustomOnlyProfileId
+            ? subs.FirstOrDefault(s => s.Id == activeId) : null;
+        var next = matched != null ? matched.Name
+            : hasCustom ? (en ? "Local Nodes" : "本地节点")
+            : subs.Count > 0 ? (en ? "Subscription Disabled" : "订阅已停用")
+            : (en ? "No Profile" : "未添加配置");
         var key = (activeId, subs.Count, next, lang);
         if (key != _profileMenuCache) {
             (_profileMenuCache, _activeProfileLabel) = (key, next); SetText(HeaderProfileText, next);
@@ -373,6 +379,18 @@ public sealed partial class MainWindow : Window {
 
     private void PopulateProfileFlyout(MenuFlyout flyout) {
         flyout.Items.Clear(); var subs = _ctrl.Store.ListSubscriptions(); var activeId = _ctrl.Store.ActiveSubId;
+        var en = IsEn(_ctrl.Store.CurrentLanguage); var customCount = _ctrl.Store.ListCustomNodes().Count(static c => c.Enabled);
+        if (customCount > 0) {
+            var localRadio = new RadioMenuFlyoutItem {
+                Text = en ? $"Local Nodes Only ({customCount})" : $"仅本地节点 ({customCount})",
+                GroupName = "ActiveProfileGroup", IsChecked = string.IsNullOrEmpty(activeId) };
+            localRadio.Click += async (_, _) => {
+                if (string.IsNullOrEmpty(_ctrl.Store.ActiveSubId)) return;
+                try { await _ctrl.DeactivateSubscriptionAsync(); await RefreshShellAndActiveTabAsync(true); }
+                catch (OperationSupersededException) { } catch (Exception ex) { ShowToast(ex.Message, true); }
+            };
+            flyout.Items.Add(localRadio);
+        }
         foreach (var s in subs) {
             var subId = s.Id;
             var radio = new RadioMenuFlyoutItem {
@@ -384,8 +402,8 @@ public sealed partial class MainWindow : Window {
             };
             flyout.Items.Add(radio);
         }
-        if (subs.Count > 0) flyout.Items.Add(new MenuFlyoutSeparator());
-        flyout.Items.Add(MakeMenuItem(IsEn(_ctrl.Store.CurrentLanguage) ? "Node Management..." : "节点管理...", "\uE8B7", () => NavigateToTab("subs")));
+        if (flyout.Items.Count > 0) flyout.Items.Add(new MenuFlyoutSeparator());
+        flyout.Items.Add(MakeMenuItem(en ? "Node Management..." : "节点管理...", "\uE8B7", () => NavigateToTab("subs")));
     }
 
     // ==================== SHELL LIFECYCLE, DEEP SLEEP & TELEMETRY ====================

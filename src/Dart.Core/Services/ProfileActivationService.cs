@@ -130,9 +130,9 @@ public sealed class ProfileActivationService(
             HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
             string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
             bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
-            CancellationToken ct = default) {
+            CancellationToken ct = default, bool clearActiveSub = false) {
         var buildSnap = _store.CaptureConfigBuildSnapshot(
-            candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride, useExplicitPin);
+            candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride, useExplicitPin, clearActiveSub);
         var prof = BuildEffectiveProfile(buildSnap.ActiveSub, buildSnap.EnabledCustomNodes)
             ?? throw new InvalidOperationException(Msg(
                 "Please import a subscription profile or add a custom node first.", "请先导入订阅配置或添加自定义节点。"));
@@ -147,7 +147,7 @@ public sealed class ProfileActivationService(
         var rawSnap = ConfigInputSnapshot.Create(
             prof.Id, prof.ConfigHash, prof.FallbackNodes, buildSnap.Stamp.CustomNodesVersion, buildSnap.LocalRulesRevision,
             buildSnap.EnabledRuleSetStamps, s, sel, pin);
-        var noOverrides = !isPreCommitCandidate && candidateActiveSub == null && candidateSettings == null
+        var noOverrides = !isPreCommitCandidate && !clearActiveSub && candidateActiveSub == null && candidateSettings == null
             && candidateSelectedNode == null && !useExplicitPin;
         ConfigInputSnapshot inputSnap;
         if (noOverrides && _store.GetStateVersionStamp() == buildSnap.Stamp) {
@@ -187,10 +187,10 @@ public sealed class ProfileActivationService(
         HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
         string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
         bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
-        CancellationToken ct = default) {
+        CancellationToken ct = default, bool clearActiveSub = false) {
         var (prof, built, snap) = await CA(BuildPreparedCandidateConfigAsync(
             candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride,
-            useExplicitPin, validateWithCore, isPreCommitCandidate, ct));
+            useExplicitPin, validateWithCore, isPreCommitCandidate, ct, clearActiveSub));
         return new(prof, snap.SettingsSnapshot, built, snap, candidatePinOverride, useExplicitPin);
     }
 
@@ -304,6 +304,101 @@ public sealed class ProfileActivationService(
                     });
                 }
                 var curA = prevId != null ? _store.GetSubscription(prevId) : null;
+                try {
+                    await CA(CompensateActiveKernelUnlockedAsync(
+                        curA, Cfg, wasSys, primaryEx, jRec.TransactionId, pinOverride: prevPin, useExplicitPin: true,
+                        releaseInFlight: txScope.Dispose));
+                } catch (OperationRecoveryException ore) {
+                    EndTxLog(txId, "ActivateProfile", ore.Status, sw.ElapsedMilliseconds, ore.Message);
+                    throw;
+                }
+                EndTxLog(txId, "ActivateProfile",
+                    primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
+                    sw.ElapsedMilliseconds, primaryEx.Message);
+                throw;
+            } finally { txScope.Dispose(); }
+        }, ct));
+    }
+
+    public async Task DeactivateSubscriptionAsync(CancellationToken ct = default) {
+        await CA(_runtime.RunLifecycleAsync(async opCt => {
+            var txId = BeginTxLog("ActivateProfile", CustomOnlyProfileId); var sw = Stopwatch.StartNew();
+            var (prevId, prevSel, prevPin, wasRun, wasSys) = (
+                _store.ActiveSubId, _store.SelectedNode, _store.GetNodeOverride(), _runtime.ActiveOrIntended, _runtime.HasSystemProxy);
+            if (Blank(prevId)) {
+                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
+                return;
+            }
+            string? SanitizeSelForCustomNodes() {
+                if (Blank(prevSel) || prevSel is AutoGroup or SmartGroup or FallbackGroup || EqIc(prevSel, "direct")) return prevSel;
+                var enabled = _store.ListCustomNodes().Where(static c => c.Enabled).ToList();
+                var customProf = enabled.Count > 0 ? BuildEffectiveProfile(null, enabled) : null;
+                return customProf?.Nodes.Any(n => Eq(n.Name, prevSel)) == true ? prevSel : AutoGroup;
+            }
+            var hasCustom = _store.HasEnabledCustomNodes();
+            var nextSel = hasCustom ? SanitizeSelForCustomNodes() : AutoGroup;
+            var pinForCustom = hasCustom && prevPin != null && Eq(prevPin.ProfileId, CustomOnlyProfileId) ? prevPin : null;
+            if (!wasRun) {
+                _store.CommitProfileActivation(null);
+                if (!Eq(nextSel, _store.SelectedNode)) _store.CommitRoutingSelection(nextSel, pinForCustom, updateOverride: true);
+                await CA(_runtime.CancelAuxLanesAsync());
+                if (hasCustom) MarkSavedPendingStartIfStopped(); else _applyTracker.ClearApplied();
+                RaiseStateChanged();
+                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
+                return;
+            }
+            if (!hasCustom) {
+                await CA(_runtime.CancelAuxLanesAsync());
+                await CA(_runtime.StopUnlockedAsync(true));
+                _store.CommitProfileActivation(null);
+                _applyTracker.ClearApplied();
+                RaiseStateChanged();
+                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
+                return;
+            }
+            PreparedKernelApply prepCustom;
+            try {
+                prepCustom = await CA(BuildPreparedApplyAsync(
+                    null, Cfg, candidateSelectedNode: nextSel, candidatePinOverride: pinForCustom, useExplicitPin: true,
+                    validateWithCore: _core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt, clearActiveSub: true));
+            } catch (Exception ex) {
+                EndTxLog(txId, "ActivateProfile",
+                    ex is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedWithoutChange,
+                    sw.ElapsedMilliseconds, ex.Message);
+                throw;
+            }
+            var prevHash = _store.GetSubscriptionMetadata(prevId)?.ConfigHash;
+            var reqSeq = _applyTracker.NextRequestSeq();
+            var jRec = _transactions.Begin("ActivateProfile", CustomOnlyProfileId, prevId, null, "ApplyingExternal",
+                previousRevision: prevHash, targetRevision: null, requiresActiveProfile: false);
+            using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
+            var storeCommitted = false;
+            try {
+                await CA(_runtime.CancelAuxLanesAsync());
+                var appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                    prepCustom, opCt, null, closeConns: true, reqSeq: reqSeq, confirmApplied: false));
+                opCt.ThrowIfCancellationRequested();
+                _store.CommitProfileActivation(null);
+                if (!Eq(nextSel, _store.SelectedNode)) _store.CommitRoutingSelection(nextSel, pinForCustom, updateOverride: true);
+                storeCommitted = true;
+                Try(() => _transactions.Complete(jRec.TransactionId));
+                txScope.Dispose();
+                _recovery.CompleteSupersededForExplicitOperation("ActivateProfile", CustomOnlyProfileId, jRec.TransactionId,
+                    "Superseded by verified deactivation to local nodes.", Log);
+                await CA(ConfirmAppliedTicketAsync(appliedTicket, completePendingRecovery: true, opCt));
+                RaiseStateChanged();
+                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
+            } catch (Exception primaryEx) {
+                if (_runtime.ShuttingDown) { Try(() => _transactions.Complete(jRec.TransactionId)); throw; }
+                Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
+                if (storeCommitted) {
+                    Try(() => {
+                        if (_store.GetSubscriptionMetadata(prevId) != null)
+                            _store.CommitProfileActivation(prevId, clearIncompatibleOverride: false);
+                        _store.CommitRoutingSelection(prevSel, prevPin, updateOverride: true);
+                    });
+                }
+                var curA = _store.GetSubscription(prevId);
                 try {
                     await CA(CompensateActiveKernelUnlockedAsync(
                         curA, Cfg, wasSys, primaryEx, jRec.TransactionId, pinOverride: prevPin, useExplicitPin: true,

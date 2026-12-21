@@ -518,11 +518,12 @@ public sealed partial class DashboardView : ShellPageBase {
 
     private void RenderActiveSubSummary(CoreRuntimeStatus st, bool en) {
         var subs = Ctrl.Store.ListSubscriptions();
-        var activeSub = subs.FirstOrDefault(s => s.Id == st.ActiveProfileId) ?? subs.FirstOrDefault();
+        var activeSub = !string.IsNullOrEmpty(st.ActiveProfileId) && st.ActiveProfileId != AppConstants.CustomOnlyProfileId
+            ? subs.FirstOrDefault(s => s.Id == st.ActiveProfileId) : null;
         var customCount = Ctrl.Store.ListCustomNodes().Count(static n => n.Enabled);
         long subUsed = (activeSub?.UserInfo?.Upload ?? 0) + (activeSub?.UserInfo?.Download ?? 0), subTotal = activeSub?.UserInfo?.Total ?? 0;
-        var hash = HashCode.Combine(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, customCount, activeSub?.Id, activeSub?.Name),
-            activeSub?.NodeCount, subUsed, subTotal, activeSub?.UserInfo?.Expire, activeSub?.UpdatedAt);
+        var hash = HashCode.Combine(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, customCount, subs.Count, activeSub?.Id),
+            activeSub?.Name, activeSub?.NodeCount, subUsed, subTotal, activeSub?.UserInfo?.Expire, activeSub?.UpdatedAt);
         if (hash == _lastActiveSubHash && _activeSubBox.Children.Count > 0) return;
         _lastActiveSubHash = hash; _activeSubBox.Children.Clear();
         if (activeSub == null && customCount > 0) {
@@ -532,8 +533,11 @@ public sealed partial class DashboardView : ShellPageBase {
         }
         if (activeSub == null) {
             _activeSubBox.Children.Add(MakeEmptyActionPanel(null,
-                en ? "No nodes configured yet. Add local nodes or import a remote subscription."
-                   : "尚未添加节点，请前往「节点管理」添加本地节点或导入远程订阅。",
+                subs.Count > 0
+                    ? (en ? "Remote subscription is disabled. Enable a subscription or add local nodes."
+                          : "远程订阅已停用，请前往「节点管理」重新启用订阅或添加本地节点。")
+                    : (en ? "No nodes configured yet. Add local nodes or import a remote subscription."
+                          : "尚未添加节点，请前往「节点管理」添加本地节点或导入远程订阅。"),
                 en ? "Open Node Management" : "前往节点管理", () => Shell.NavigateToTab("subs"), framed: false)); return;
         }
         _activeSubBox.Children.Add(Cols("*,Auto", 8, Txt(activeSub.Name, 14, semi: true, ellipsis: true),

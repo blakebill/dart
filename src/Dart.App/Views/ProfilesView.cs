@@ -177,11 +177,18 @@ public sealed partial class ProfilesView : ShellPageBase {
                 d < 0 ? "fail" : d <= 7 ? "warn" : "neutral") : null);
         var quota = total > 0 ? $"  ·  {I18n.FormatBytes(used)} / {I18n.FormatBytes(total)}" : "";
         var mid = VCenter(4, titleRow, Txt($"{(en ? "Updated " : "更新于 ")}{FormatUnixLocal(sub.UpdatedAt)}{quota}", 12, subtle: true), track);
-        Button? enableBtn = null;
-        if (!isActive) {
-            enableBtn = MakeBtn(I18n.T("subs.enable", lang), 13, accent: true, minWidth: 76, padding: new(14, 0, 14, 0));
-            enableBtn.Click += async (_, _) => await RunSafe(async () => { await Ctrl.ActivateSubscriptionAsync(subId); Refresh(); });
-        }
+        Button actionBtn = isActive
+            ? MakeBtn(I18n.T("subs.disable", lang), 13, minWidth: 76, padding: new(14, 0, 14, 0))
+            : MakeBtn(I18n.T("subs.enable", lang), 13, accent: true, minWidth: 76, padding: new(14, 0, 14, 0));
+        actionBtn.Click += async (_, _) => await RunSafe(async () => {
+            if (!isActive) { await Ctrl.ActivateSubscriptionAsync(subId); Refresh(); return; }
+            var hadLocal = Ctrl.Store.HasEnabledCustomNodes();
+            await Ctrl.DeactivateSubscriptionAsync(); Refresh();
+            Toast(hadLocal ? "Subscription disabled; now using local nodes with built-in rules."
+                           : "Subscription disabled and core stopped.",
+                  hadLocal ? "已停用远程订阅，当前仅使用本地节点与内置规则。"
+                           : "已停用远程订阅（当前无启用的本地节点，已停止内核）。");
+        });
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight,
             MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl, async () => {
                 var latest = Ctrl.Store.GetSubscriptionMetadata(subId);
@@ -220,7 +227,7 @@ public sealed partial class ProfilesView : ShellPageBase {
             IsEnabled = !updating, Flyout = menu, Content = HStack(6, updRing, updIcon, Txt(splitLbl, 13)) };
         SetName(splitBtn, $"{splitLbl} {sub.Name}");
         splitBtn.Click += async (_, _) => await OnSubscriptionPrimaryActionAsync(subId, splitBtn, updRing, updIcon);
-        var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(8, enableBtn, splitBtn)), new(12, 8, 12, 8));
+        var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(8, actionBtn, splitBtn)), new(12, 8, 12, 8));
         if (isActive) { (card.Background, card.BorderBrush) = (SelectedSurfaceBrush(), SelectedBorderBrush());
             if (IsHighContrast) card.BorderThickness = new(2); }
         return card;

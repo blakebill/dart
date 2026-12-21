@@ -498,11 +498,16 @@ public sealed partial class NodesView : ShellPageBase {
 
     private void RenderPolicyGroupsBody(IReadOnlyList<PolicyGroupViewItem> groups, bool en) {
         EnsureGroupsPaneBuilt();
-        _groupsInfoBar!.Message = en ? "Policy groups apply in Rule mode only. Expand a group to switch its outbound."
-                                     : "以下策略组仅在「规则」模式下生效，展开即可切换出站节点。";
+        var localTakeover = Ctrl.IsLocalNodeTakeoverActive();
+        var selNode = Ctrl.Store.SelectedNode;
+        _groupsInfoBar!.Message = localTakeover
+            ? (en ? $"Local node '{selNode}' is active: all non-Direct/Reject proxy traffic is routed through it."
+                  : $"当前已选本地节点「{selNode}」：所有非直连/非拦截代理流量已统一走该节点。")
+            : (en ? "Policy groups apply in Rule mode only. Expand a group to switch its outbound."
+                  : "以下策略组仅在「规则」模式下生效，展开即可切换出站节点。");
         _countBadge.Set(en ? $"{groups.Count} groups" : $"{groups.Count} 个策略组", groups.Count > 0 ? "teal" : "neutral");
 
-        var hc = new HashCode(); hc.Add(HashCode.Combine(en, ThemeKey, groups.Count));
+        var hc = new HashCode(); hc.Add(HashCode.Combine(en, ThemeKey, groups.Count, localTakeover, selNode));
         foreach (var g in groups) {
             hc.Add(HashCode.Combine(g.Name, g.Type, g.OverrideMode, g.Selectable, _expandedPolicyGroups.Contains(g.Name), g.Choices.Count));
             foreach (var ch in g.Choices) hc.Add(ch);

@@ -29,7 +29,8 @@ public sealed class BuiltCoreConfig {
     public int IncompatibleNodes { get; init; } public int GeneratedRules { get; init; }
     public IReadOnlyList<string> IncompatibleReasons { get; init; } = []; public IReadOnlyList<string> Rules { get; init; } = [];
     public IReadOnlyList<PolicyGroup> ExpandedGroups { get; init; } = [];
-    public IReadOnlyDictionary<string, string> EffectiveOverrides { get; init; } = new Dictionary<string, string>(SC.Ordinal); }
+    public IReadOnlyDictionary<string, string> EffectiveOverrides { get; init; } = new Dictionary<string, string>(SC.Ordinal);
+    public bool LocalNodeTakeover { get; init; } }
 
 public static class CoreConfigBuilder {
     private const StringComparison Ord = StringComparison.Ordinal, Ci = StringComparison.OrdinalIgnoreCase;
@@ -357,17 +358,19 @@ public static class CoreConfigBuilder {
     // --- Build Orchestration ---
     private sealed record RoutingContext(
         List<PolicyGroup> PreparedGroups, Dictionary<string, string> EffectiveOverrides, HashSet<string> AvailableTargets,
-        Dictionary<string, RuleProviderDef> RuleProviders, HashSet<string> AvailableRuleProviders);
+        Dictionary<string, RuleProviderDef> RuleProviders, HashSet<string> AvailableRuleProviders,
+        bool ForceProxy = false, Dictionary<string, string>? SourceTerm = null);
     private static RoutingContext PrepareRoutingContext(
         HydratedSubscription prof, AppSettings s, IReadOnlyList<string> proxyNames, IReadOnlyList<string> provNames,
-        List<PolicyGroup>? prePrep = null, Dictionary<string, string>? preOv = null) {
+        List<PolicyGroup>? prePrep = null, Dictionary<string, string>? preOv = null,
+        bool forceProxy = false, Dictionary<string, string>? sourceTerm = null) {
         var prep = prePrep ?? PolicyGroupNormalizer.PrepareSourcePolicyGroups(s.UseBuiltinRules ? [] : prof.PolicyGroups, proxyNames, provNames);
-        var ov = preOv ?? BuildEffectiveOverrides(prep, s.RuleOverrides);
+        var ov = preOv ?? BuildEffectiveOverrides(prep, s.RuleOverrides, s.UseBuiltinRules ? null : prof.ClashRules, prof.Name);
         HashSet<string> tgts = new(proxyNames.Count + prep.Count + 4, OrdCmp) {
             AppConstants.AutoGroup, AppConstants.SmartGroup, AppConstants.FallbackGroup };
         tgts.UnionWith(proxyNames); foreach (var g in prep) tgts.Add(g.Name);
-        var rp = s.UseBuiltinRules ? new(OrdCmp) : NormalizeRuleProviders(prof.ClashRuleProviders, ov, tgts);
-        return new(prep, ov, tgts, rp, rp.Keys.ToHashSet(OrdCmp));
+        var rp = s.UseBuiltinRules ? new(OrdCmp) : NormalizeRuleProviders(prof.ClashRuleProviders, ov, tgts, forceProxy, sourceTerm);
+        return new(prep, ov, tgts, rp, rp.Keys.ToHashSet(OrdCmp), forceProxy, sourceTerm);
     }
 
     private sealed record ChainResolution(
@@ -476,7 +479,8 @@ public static class CoreConfigBuilder {
         var allCandNames = cands.Select(static c => c.EffectiveName).ToList();
         var prePrep = PolicyGroupNormalizer.PrepareSourcePolicyGroups(
             s.UseBuiltinRules ? [] : profile.PolicyGroups, allCandNames, providerNames);
-        var preOv = BuildEffectiveOverrides(prePrep, s.RuleOverrides);
+        var activeRules = s.UseBuiltinRules ? null : profile.ClashRules;
+        var preOv = BuildEffectiveOverrides(prePrep, s.RuleOverrides, activeRules, profile.Name);
         var chainRes = ResolveChainedCandidates(cands, prePrep, preOv, hasTransitPool, hasSmartPool,
             hasTransitPool || profile.FallbackNodes is { Count: > 0 });
         List<(ProxyNode Node, string EffectiveName)> fbEligible = [.. directEntries];
@@ -503,6 +507,12 @@ public static class CoreConfigBuilder {
                 : isEn ? $"All {incompat} node(s) in this profile use unsupported protocols, ciphers, or transit proxies ({sum})."
                 : $"当前配置中的全部 {incompat} 个节点使用了暂不支持的协议、加密方式或无效前置代理（{sum}）。");
         }
+        List<string> pm = [AC.AutoGroup, AC.SmartGroup, AC.FallbackGroup, .. proxyNames, "DIRECT"];
+        var defProxy = options.Selected is { Length: > 0 } sel && (pm.Contains(sel, OrdCmp) || EqI(sel, "direct"))
+            ? (EqI(sel, "direct") ? "DIRECT" : sel) : AC.AutoGroup;
+        var localTakeover = !s.UseBuiltinRules && profile.ClashRules.Count > 0
+            && defProxy is not (AC.AutoGroup or AC.SmartGroup or AC.FallbackGroup or "DIRECT")
+            && entries.Any(e => !string.IsNullOrEmpty(e.Node.CustomNodeId) && Eq(e.EffectiveName, defProxy));
         List<string> publicRoutableNames;
         if (validChainedSet.Count == 0) publicRoutableNames = routableNames;
         else {
@@ -511,11 +521,17 @@ public static class CoreConfigBuilder {
             publicRoutableNames = [.. publicRout.Select(static e => e.EffectiveName)];
         }
         var (fbNames, fbProviders) = customFb.Count > 0 ? (customFb, (IReadOnlyList<string>)[]) : (routableNames, providerNames);
-        var routing = entries.Count == cands.Count
-            ? PrepareRoutingContext(profile, s, proxyNames, providerNames, prePrep, preOv)
-            : PrepareRoutingContext(profile, s, proxyNames, providerNames);
+        var prepGroups = entries.Count == cands.Count ? prePrep
+            : PolicyGroupNormalizer.PrepareSourcePolicyGroups(s.UseBuiltinRules ? [] : profile.PolicyGroups, proxyNames, providerNames);
+        var inferredModes = PolicyGroupNormalizer.InferRuleGroupModes(prepGroups, activeRules, profile.Name);
+        var effOv = entries.Count == cands.Count ? preOv : BuildEffectiveOverrides(prepGroups, s.RuleOverrides, activeRules, profile.Name);
         var sourceGroups = PolicyGroupNormalizer.ApplySourceGroupSelections(
-            routing.PreparedGroups, proxyNames, s.RuleGroupSelections, chainRes.TransitGroups, validChainedSet);
+            prepGroups, proxyNames, s.RuleGroupSelections, chainRes.TransitGroups, validChainedSet, inferredModes);
+        Dictionary<string, string>? sourceTerm = null;
+        if (localTakeover) foreach (var sg in sourceGroups)
+            if (sg.Type == "select" && sg.Default is "direct" or "reject")
+                (sourceTerm ??= new(OrdCmp))[sg.Name] = sg.Default == "direct" ? "DIRECT" : "REJECT";
+        var routing = PrepareRoutingContext(profile, s, proxyNames, providerNames, prepGroups, effOv, localTakeover, sourceTerm);
         Dictionary<string, string> rawDialNames = new(validChainedSet.Count, OrdCmp);
         foreach (var e in entries)
             if (validChainedSet.Contains(e.EffectiveName))
@@ -530,11 +546,8 @@ public static class CoreConfigBuilder {
             synthRelays.Add((e.EffectiveName, hops));
         }
         var latencyUrl = string.IsNullOrWhiteSpace(s.TestUrl) ? AC.DefaultTestUrl : s.TestUrl.Trim();
-        List<string> pm = [AC.AutoGroup, AC.SmartGroup, AC.FallbackGroup, .. proxyNames, "DIRECT"];
-        var defProxy = options.Selected is { Length: > 0 } sel && (pm.Contains(sel, OrdCmp) || EqI(sel, "direct"))
-            ? (EqI(sel, "direct") ? "DIRECT" : sel) : AC.AutoGroup;
         var (rules, hasProc) = AssembleRules(s, options.HasGeoData, options.ExtraRules, s.UseBuiltinRules ? [] : profile.ClashRules,
-            routing.EffectiveOverrides, routing.AvailableRuleProviders, routing.AvailableTargets);
+            routing.EffectiveOverrides, routing.AvailableRuleProviders, routing.AvailableTargets, localTakeover, sourceTerm);
         var ipv6 = s.EnableIpv6 && !EqI(s.DnsStrategy, "ipv4_only");
         var (tunInet4, fakeIpRange) = s.EnableTun ? SystemIntegration.TunAdapterService.ResolveAvailableTunSubnet()
             : ("198.18.0.1/30", "198.18.0.1/16");
@@ -576,7 +589,8 @@ public static class CoreConfigBuilder {
             if (rules.Count == 0) w.Raw("rules: []\n"); else w.WriteRulesBatch(rules);
             return new() { Yaml = new string(buf.WrittenSpan), GeneratedNodes = entries.Count, DroppedNodes = dropped,
                 IncompatibleNodes = incompat, IncompatibleReasons = [.. incompatReasons.OrderBy(static r => r, OrdCmp)],
-                GeneratedRules = rules.Count, Rules = rules, ExpandedGroups = sourceGroups, EffectiveOverrides = routing.EffectiveOverrides };
+                GeneratedRules = rules.Count, Rules = rules, ExpandedGroups = sourceGroups,
+                EffectiveOverrides = routing.EffectiveOverrides, LocalNodeTakeover = localTakeover };
         } finally { if (buf.Capacity > 4 * 1024 * 1024) t_yamlBuf = null; }
     }
 
@@ -817,7 +831,8 @@ public static class CoreConfigBuilder {
             (!t.StartsWith("rule-set:", Ci) || routing.AvailableRuleProviders.Contains(t[9..].Trim()));
         List<string> SanList(IEnumerable<string>? raw) => !useProf || raw == null ? [] : DistinctTrim(raw.Select(x =>
             CleanToken(x, 1024) is { } e && NormDnsScheme(e) is { Length: > 0 } sch && !(s.EnableTun && EqI(sch, "system")) &&
-            !IsSelfDns(sch, listenPort) ? NormDnsFragment(sch, detour, routing.EffectiveOverrides, routing.AvailableTargets) : null));
+            !IsSelfDns(sch, listenPort) ? NormDnsFragment(sch, detour, routing.EffectiveOverrides, routing.AvailableTargets,
+                routing.ForceProxy, routing.SourceTerm) : null));
         PolicyTable SanPol(IReadOnlyDictionary<string, List<string>>? raw, Func<IEnumerable<string>, List<string>>? tx = null) {
             PolicyTable dst = new(); if (!useProf || raw == null) return dst;
             foreach (var (rk, rs) in raw) if (!string.IsNullOrWhiteSpace(rk) &&
@@ -1070,11 +1085,13 @@ public static class CoreConfigBuilder {
             else if (star >= 0 && d[match] != '.') { pi = star + 1; di = ++match; } else return false;
         while (pi < p.Length && p[pi] == '*') pi++; return pi == p.Length;
     }
-    private static string NormDnsFragment(string entry, bool detour, Dictionary<string, string> ov, HashSet<string> tgts) {
+    private static string NormDnsFragment(
+        string entry, bool detour, Dictionary<string, string> ov, HashSet<string> tgts,
+        bool forceProxy = false, Dictionary<string, string>? sourceTerm = null) {
         var (bp, frag) = SplitDnsFrag(entry); if (frag == null) return entry; if (string.IsNullOrEmpty(bp)) return "";
         var parts = SplitTrim(frag, '&'); if (parts.Length == 0) return bp;
         if (parts[0].Contains('=')) return $"{bp}#{string.Join('&', parts)}";
-        var mapped = MapRuleTargetSpan(parts[0].AsSpan(), ov, tgts);
+        var mapped = MapRuleTargetSpan(parts[0].AsSpan(), ov, tgts, forceProxy, sourceTerm);
         if (mapped == AC.ProxyGroup) mapped = detour ? AC.GlobalGroup : "DIRECT";
         var keep = mapped is "DIRECT" or "REJECT" or AC.GlobalGroup ||
             (tgts.Contains(mapped) && mapped.All(static c => c > 0x20 && c < 0x7F));
@@ -1118,7 +1135,8 @@ public static class CoreConfigBuilder {
 
     private static (List<string> Rules, bool HasProcessRules) AssembleRules(
         AppSettings s, bool hasGeoData, IReadOnlyList<string> extraRules, IReadOnlyList<string> clashRules,
-        Dictionary<string, string> overrides, HashSet<string> ruleProviders, HashSet<string> targets) {
+        Dictionary<string, string> overrides, HashSet<string> ruleProviders, HashSet<string> targets,
+        bool forceProxy = false, Dictionary<string, string>? sourceTerm = null) {
         if (s.ClashMode == "block") return (["MATCH,REJECT"], false);
         var baseLan = !s.EnableTun || s.TunBypassLan ? AC.PrivateLanRules : AC.LoopbackAndLinkLocalRules;
         var rules = new List<string>(baseLan.Length + extraRules.Count + clashRules.Count + 16);
@@ -1134,8 +1152,8 @@ public static class CoreConfigBuilder {
                     else if (dom.TrimStart(".*+") is { Length: > 0 } clean) rules.Add($"DOMAIN-SUFFIX,{clean},DIRECT");
             }
         Dictionary<string, string> resolvedTargets = new(targets.Count + overrides.Count + 4, CiCmp);
-        foreach (var t in targets) resolvedTargets[t] = MapRuleTargetSpan(t.AsSpan(), overrides, targets);
-        foreach (var k in overrides.Keys) resolvedTargets[k] = MapRuleTargetSpan(k.AsSpan(), overrides, targets);
+        foreach (var t in targets) resolvedTargets[t] = MapRuleTargetSpan(t.AsSpan(), overrides, targets, forceProxy, sourceTerm);
+        foreach (var k in overrides.Keys) resolvedTargets[k] = MapRuleTargetSpan(k.AsSpan(), overrides, targets, forceProxy, sourceTerm);
         resolvedTargets["DIRECT"] = "DIRECT"; resolvedTargets["REJECT"] = "REJECT";
         resolvedTargets["REJECT-DROP"] = "REJECT"; resolvedTargets["BLOCK"] = "REJECT";
         var provs = ruleProviders.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -1296,21 +1314,32 @@ public static class CoreConfigBuilder {
         hasProc |= type.StartsWith("PROCESS-", Ord); return FormatClashRule(type, payload, resolved, extras);
     }
 
-    private static string MapRuleTargetSpan(ReadOnlySpan<char> rawTarget, Dictionary<string, string> ov, HashSet<string> tgts) {
+    private static string MapRuleTargetSpan(
+        ReadOnlySpan<char> rawTarget, Dictionary<string, string> ov, HashSet<string> tgts,
+        bool forceProxy = false, Dictionary<string, string>? sourceTerm = null) {
         var t = rawTarget.Trim(); if (t.Equals("DIRECT", Ci)) return "DIRECT";
         if (t.Equals("REJECT", Ci) || t.Equals("REJECT-DROP", Ci) || t.Equals("BLOCK", Ci)) return "REJECT";
         var tl = tgts.GetAlternateLookup<ReadOnlySpan<char>>();
-        if (ov.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(t, out var mode))
-            return mode switch { "direct" => "DIRECT", "reject" => "REJECT", "proxy" => AC.ProxyGroup,
-                _ => tl.TryGetValue(t, out var kept) ? kept : AC.ProxyGroup };
+        if (ov.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(t, out var mode)) {
+            if (mode == "direct") return "DIRECT";
+            if (mode == "reject") return "REJECT";
+            if (mode == "proxy") return AC.ProxyGroup;
+            if (forceProxy) return sourceTerm != null && sourceTerm.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(t, out var st)
+                ? st : AC.ProxyGroup;
+            return tl.TryGetValue(t, out var kept) ? kept : AC.ProxyGroup;
+        }
+        if (forceProxy) return sourceTerm != null && sourceTerm.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(t, out var st)
+            ? st : AC.ProxyGroup;
         return tl.TryGetValue(t, out var matched) ? matched : AC.ProxyGroup;
     }
 
     public static Dictionary<string, string> BuildEffectiveOverrides(
-        IReadOnlyList<PolicyGroup> preparedGroups, IReadOnlyDictionary<string, string>? overrides) {
+        IReadOnlyList<PolicyGroup> preparedGroups, IReadOnlyDictionary<string, string>? overrides,
+        IReadOnlyList<string>? clashRules = null, string? profileName = null) {
+        var inferred = PolicyGroupNormalizer.InferRuleGroupModes(preparedGroups, clashRules, profileName);
         Dictionary<string, string> dict = new(OrdCmp);
         foreach (var g in preparedGroups) {
-            if (PolicyGroupNormalizer.InferRuleGroupMode(g) is var inf && inf != "source") dict[g.Name] = inf;
+            if (inferred.TryGetValue(g.Name, out var inf) && inf != "source") dict[g.Name] = inf;
             if (overrides != null && overrides.TryGetValue(g.Name, out var m) && m is "source" or "proxy" or "direct" or "reject")
                 dict[g.Name] = m;
         }
@@ -1318,7 +1347,8 @@ public static class CoreConfigBuilder {
     }
 
     private static Dictionary<string, RuleProviderDef> NormalizeRuleProviders(
-        IReadOnlyDictionary<string, RuleProviderDef> input, Dictionary<string, string> overrides, HashSet<string> targets) {
+        IReadOnlyDictionary<string, RuleProviderDef> input, Dictionary<string, string> overrides, HashSet<string> targets,
+        bool forceProxy = false, Dictionary<string, string>? sourceTerm = null) {
         Dictionary<string, RuleProviderDef> outMap = new(OrdCmp);
         foreach (var (name, p) in input) {
             if (p == null || string.IsNullOrWhiteSpace(name) || name.Length > 256 || name.IndexOfAny(['\r', '\n', ',']) >= 0 ||
@@ -1330,7 +1360,7 @@ public static class CoreConfigBuilder {
                 u.Scheme is not ("http" or "https")) continue;
             outMap[name] = new() { Type = "http", Behavior = beh, Url = url, Format = fmt,
                 Interval = p.Interval is > 0 ? p.Interval : null, Path = ProxyProviderValidator.SafeProviderPath(p.Path),
-                Proxy = string.IsNullOrWhiteSpace(p.Proxy) ? null : MapRuleTargetSpan(p.Proxy.AsSpan(), overrides, targets) };
+                Proxy = string.IsNullOrWhiteSpace(p.Proxy) ? null : MapRuleTargetSpan(p.Proxy.AsSpan(), overrides, targets, forceProxy, sourceTerm) };
         }
         return outMap;
     }

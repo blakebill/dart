@@ -17,7 +17,7 @@ public static class I18n {
         "dash.events|运行事件|Runtime Events;dash.noEvents|暂无重要事件|No important events yet;" +
         "dash.viewLogs|查看日志|View Logs;subs.namePlaceholder|名称（留空随机生成）|Name (random if empty);" +
         "subs.urlPlaceholder|配置链接或分享链接|Profile URL or share links;subs.addBtn|添加|Add;" +
-        "subs.fetching|拉取中...|Fetching...;subs.enable|启用|Enable;subs.active|已启用|Active;" +
+        "subs.fetching|拉取中...|Fetching...;subs.enable|启用|Enable;subs.disable|停用|Disable;subs.active|已启用|Active;" +
         "subs.update|更新|Update;subs.edit|编辑|Edit;subs.editRaw|编辑内容|Edit Content;" +
         "subs.rollback|恢复上一版本|Restore Previous;subs.delete|删除|Remove;subs.viaProxy|通过代理更新|Update via proxy;" +
         "nodes.searchPlaceholder|搜索节点...|Search nodes...;nodes.test|测速|Test;nodes.timeout|超时|Timeout;" +

@@ -4819,4 +4819,242 @@ public sealed class BugAuditRegressionTests : IDisposable
         Assert.Equal("corp.orig:8080", proxy.ReadSnapshot().Server.Value);
         Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
     }
+
+    [Fact]
+    public void AirportProfile_BrandNamedHubAndLocalNodeTakeover_RoutesAllProxyTrafficToSelectedLocalNode()
+    {
+        const string airportYaml = """
+            proxies:
+              - { name: "🇭🇰 HK-01", type: ss, server: hk.airport.test, port: 443, cipher: aes-128-gcm, password: p1 }
+              - { name: "🇺🇸 US-01", type: ss, server: us.airport.test, port: 443, cipher: aes-128-gcm, password: p2 }
+            proxy-groups:
+              - { name: "🌺 FlowerCloud", type: select, proxies: ["♻️ 自动选择", "🇭🇰 HK-01", "🇺🇸 US-01"] }
+              - { name: "♻️ 自动选择", type: url-test, proxies: ["🇭🇰 HK-01", "🇺🇸 US-01"] }
+              - { name: "🇺🇸 美国自动", type: url-test, proxies: ["🇺🇸 US-01"] }
+              - { name: "📹 YouTube", type: select, proxies: ["🌺 FlowerCloud", "🇭🇰 HK-01"] }
+              - { name: "🤖 OpenAI", type: select, proxies: ["🇺🇸 美国自动", "🇺🇸 US-01"] }
+              - { name: "🎯 全球直连", type: select, proxies: ["DIRECT", "🌺 FlowerCloud"] }
+              - { name: "🛑 广告拦截", type: select, proxies: ["REJECT", "DIRECT"] }
+              - { name: "🐟 漏网之鱼", type: select, proxies: ["🌺 FlowerCloud", "DIRECT"] }
+            rule-providers:
+              custom_gfw:
+                type: http
+                behavior: domain
+                url: https://rules.example.com/gfw.yaml
+                format: yaml
+                proxy: "🌺 FlowerCloud"
+            rules:
+              - DOMAIN-SUFFIX,youtube.com,📹 YouTube
+              - DOMAIN-SUFFIX,openai.com,🤖 OpenAI
+              - DOMAIN,direct-exit.test,🇭🇰 HK-01
+              - DOMAIN-SUFFIX,cn-site.test,🎯 全球直连
+              - DOMAIN-SUFFIX,ad-site.test,🛑 广告拦截
+              - RULE-SET,custom_gfw,🌺 FlowerCloud
+              - MATCH,🐟 漏网之鱼
+            """;
+
+        var parsed = SubscriptionService.ParseContent(airportYaml);
+        var localNode = new ProxyNode
+        {
+            Name = "GCP-Tokyo HYBRID",
+            CustomNodeId = "local-halo-1",
+            Type = "halo",
+            Server = "35.213.25.240",
+            Port = 443,
+            Password = "local-secret-password",
+            Network = "auto",
+            UdpRelayMode = "stream"
+        };
+        var profile = new HydratedSubscription
+        {
+            Id = "sub-airport",
+            Name = "MySub",
+            Format = "clash",
+            Nodes = [localNode, .. parsed.Nodes],
+            PolicyGroups = parsed.PolicyGroups,
+            ClashRules = parsed.ClashRules,
+            ClashRuleProviders = parsed.ClashRuleProviders
+        };
+
+        // 1. Under Smart routing (non-local): brand hub 🌺 FlowerCloud, transitive 📹 YouTube & 🐟 漏网之鱼 map to 🚀 Proxy;
+        //    service group 🤖 OpenAI keeps its airport region group; Direct/Reject stay DIRECT/REJECT.
+        var builtSmart = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { UseBuiltinRules = false, BlockQuic = false },
+            Selected = AppConstants.SmartGroup,
+            HasGeoData = true
+        });
+        Assert.False(builtSmart.LocalNodeTakeover);
+        Assert.Equal("proxy", builtSmart.EffectiveOverrides["🌺 FlowerCloud"]);
+        Assert.Equal("proxy", builtSmart.EffectiveOverrides["📹 YouTube"]);
+        Assert.Equal("proxy", builtSmart.EffectiveOverrides["🐟 漏网之鱼"]);
+        Assert.Equal("direct", builtSmart.EffectiveOverrides["🎯 全球直连"]);
+        Assert.Equal("reject", builtSmart.EffectiveOverrides["🛑 广告拦截"]);
+        Assert.Contains($"DOMAIN-SUFFIX,youtube.com,{AppConstants.ProxyGroup}", builtSmart.Rules);
+        Assert.Contains($"RULE-SET,custom_gfw,{AppConstants.ProxyGroup}", builtSmart.Rules);
+        Assert.Contains($"MATCH,{AppConstants.ProxyGroup}", builtSmart.Rules);
+        Assert.Contains("DOMAIN-SUFFIX,openai.com,🤖 OpenAI", builtSmart.Rules);
+        Assert.Contains("DOMAIN-SUFFIX,cn-site.test,DIRECT", builtSmart.Rules);
+        Assert.Contains("DOMAIN-SUFFIX,ad-site.test,REJECT", builtSmart.Rules);
+
+        // 2. Under Local Node selection: LocalNodeTakeover routes EVERY non-DIRECT/REJECT rule & provider proxy via 🚀 Proxy
+        var builtLocal = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { UseBuiltinRules = false, BlockQuic = false },
+            Selected = "GCP-Tokyo HYBRID",
+            HasGeoData = true
+        });
+        Assert.True(builtLocal.LocalNodeTakeover);
+        Assert.Contains($"DOMAIN-SUFFIX,youtube.com,{AppConstants.ProxyGroup}", builtLocal.Rules);
+        Assert.Contains($"DOMAIN-SUFFIX,openai.com,{AppConstants.ProxyGroup}", builtLocal.Rules);
+        Assert.Contains($"DOMAIN,direct-exit.test,{AppConstants.ProxyGroup}", builtLocal.Rules);
+        Assert.Contains($"RULE-SET,custom_gfw,{AppConstants.ProxyGroup}", builtLocal.Rules);
+        Assert.Contains($"MATCH,{AppConstants.ProxyGroup}", builtLocal.Rules);
+        Assert.Contains("DOMAIN-SUFFIX,cn-site.test,DIRECT", builtLocal.Rules);
+        Assert.Contains("DOMAIN-SUFFIX,ad-site.test,REJECT", builtLocal.Rules);
+        Assert.Contains($"proxy: {AppConstants.ProxyGroup}", builtLocal.Yaml);
+
+        // 3. Minimalist airport config whose MATCH directly targets a url-test group (no select hub) also maps MATCH -> 🚀 Proxy
+        var urlTestOnly = new HydratedSubscription
+        {
+            Id = "sub-ut",
+            Name = "AutoOnly",
+            Format = "clash",
+            Nodes = parsed.Nodes,
+            PolicyGroups = [new PolicyGroup { Name = "♻️ 自动选择", Type = "url-test", Members = ["🇭🇰 HK-01", "🇺🇸 US-01"] }],
+            ClashRules = ["GEOIP,CN,DIRECT", "MATCH,♻️ 自动选择"]
+        };
+        var builtUt = CoreConfigBuilder.Build(urlTestOnly, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { UseBuiltinRules = false, BlockQuic = false },
+            Selected = "🇺🇸 US-01",
+            HasGeoData = true
+        });
+        Assert.Contains($"MATCH,{AppConstants.ProxyGroup}", builtUt.Rules);
+    }
+
+    [Fact]
+    public async Task SelectLocalNode_HotReloadsIntoTakeover_AndDeactivateSubscription_SwitchesToPureLocalNodes()
+    {
+        var dir = Path.Combine(_tempDir, "local-takeover-deactivate");
+        var proxyFile = Path.Combine(_tempDir, "local-takeover-proxy.json");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        await using var apiServer = new LoopbackMockClashApiServer();
+        using var ctrl = new DartController(dir, emptyBin, new FileBackedSystemProxyBackend(proxyFile));
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "zh";
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.UseBuiltinRules = false;
+            s.BlockQuic = false;
+            s.MixedPort = 17896;
+            s.ClashApiPort = apiServer.Port;
+        });
+
+        var subYaml = """
+            proxies:
+              - { name: "🇭🇰 HK-01", type: socks5, server: 127.0.0.1, port: 1081 }
+              - { name: "🇺🇸 US-01", type: socks5, server: 127.0.0.1, port: 1082 }
+            proxy-groups:
+              - { name: "🌺 FlowerCloud", type: select, proxies: ["♻️ 自动选择", "🇭🇰 HK-01", "🇺🇸 US-01"] }
+              - { name: "♻️ 自动选择", type: url-test, proxies: ["🇭🇰 HK-01", "🇺🇸 US-01"] }
+              - { name: "🇺🇸 美国自动", type: url-test, proxies: ["🇺🇸 US-01"] }
+              - { name: "🤖 OpenAI", type: select, proxies: ["🇺🇸 美国自动", "🇺🇸 US-01"] }
+              - { name: "🎯 全球直连", type: select, proxies: ["DIRECT", "🌺 FlowerCloud"] }
+            rules:
+              - DOMAIN-SUFFIX,openai.com,🤖 OpenAI
+              - DOMAIN-SUFFIX,cn-site.test,🎯 全球直连
+              - MATCH,🌺 FlowerCloud
+            """;
+        var sub = await ctrl.AddSubscriptionAsync("FlowerCloud", subYaml);
+        var local1 = await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+        {
+            Enabled = true,
+            Node = new ProxyNode { Name = "GCP-Tokyo HYBRID", Type = "socks5", Server = "127.0.0.1", Port = 2081 }
+        });
+        var local2 = await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+        {
+            Enabled = true,
+            Node = new ProxyNode { Name = "GCP-Osaka H2", Type = "socks5", Server = "127.0.0.1", Port = 2082 }
+        });
+        await ctrl.SelectNodeAsync(AppConstants.SmartGroup);
+
+        BuiltCoreConfig? lastBuilt = null;
+        var hotReloads = 0;
+        ctrl.Runtime.StartCoreTestHook = (prep, _) =>
+        {
+            lastBuilt = prep.Built;
+            ctrl.Runtime.ForceCoreRunningForTest = true;
+            return Task.CompletedTask;
+        };
+        ctrl.Runtime.StopCoreTestHook = () =>
+        {
+            ctrl.Runtime.ForceCoreRunningForTest = false;
+            return Task.CompletedTask;
+        };
+        ctrl.HotReloadTestHook = (_, _, built, _) =>
+        {
+            hotReloads++;
+            lastBuilt = built;
+            return Task.FromResult(true);
+        };
+
+        // 1. Start on Smart: no takeover yet, OpenAI uses 🤖 OpenAI
+        await ctrl.StartCoreAsync();
+        Assert.NotNull(lastBuilt);
+        Assert.False(lastBuilt!.LocalNodeTakeover);
+        Assert.False(ctrl.IsLocalNodeTakeoverActive());
+        Assert.Contains("DOMAIN-SUFFIX,openai.com,🤖 OpenAI", lastBuilt.Rules);
+        Assert.Equal(0, hotReloads);
+
+        // 2. Switching to Local Node triggers zero-drop hot reload into LocalNodeTakeover
+        await ctrl.SelectNodeAsync("GCP-Tokyo HYBRID");
+        Assert.Equal(1, hotReloads);
+        Assert.True(lastBuilt.LocalNodeTakeover);
+        Assert.True(ctrl.IsLocalNodeTakeoverActive());
+        Assert.Contains($"DOMAIN-SUFFIX,openai.com,{AppConstants.ProxyGroup}", lastBuilt.Rules);
+        Assert.Contains("DOMAIN-SUFFIX,cn-site.test,DIRECT", lastBuilt.Rules);
+
+        var groupsUnderLocal = await ctrl.GetPolicyGroupsViewAsync();
+        Assert.Equal(AppConstants.ProxyGroup, groupsUnderLocal.Single(g => g.Name == "🤖 OpenAI").CurrentOutbound);
+        Assert.Equal("DIRECT", groupsUnderLocal.Single(g => g.Name == "🎯 全球直连").CurrentOutbound);
+
+        // 3. Switching from one Local Node to another Local Node stays on fast live PUT without redundant hot reload
+        await ctrl.SelectNodeAsync("GCP-Osaka H2");
+        Assert.Equal(1, hotReloads);
+        Assert.True(ctrl.IsLocalNodeTakeoverActive());
+        Assert.Equal("GCP-Osaka H2", ctrl.Store.SelectedNode);
+
+        // 4. Switching back to Smart hot-reloads out of takeover, restoring airport sub-group routing
+        await ctrl.SelectNodeAsync(AppConstants.SmartGroup);
+        Assert.Equal(2, hotReloads);
+        Assert.False(lastBuilt.LocalNodeTakeover);
+        Assert.False(ctrl.IsLocalNodeTakeoverActive());
+        Assert.Contains("DOMAIN-SUFFIX,openai.com,🤖 OpenAI", lastBuilt.Rules);
+
+        // 5. Deactivating active remote subscription switches live core to pure local nodes + built-in rules
+        await ctrl.DeactivateSubscriptionAsync();
+        Assert.Null(ctrl.Store.ActiveSubId);
+        Assert.Equal(AppConstants.CustomOnlyProfileId, ctrl.GetEffectiveActiveProfileId());
+        Assert.Equal(3, hotReloads);
+        Assert.DoesNotContain("🇭🇰 HK-01", lastBuilt.Yaml);
+        Assert.DoesNotContain("🌺 FlowerCloud", lastBuilt.Yaml);
+        Assert.Contains("GCP-Tokyo HYBRID", lastBuilt.Yaml);
+        Assert.Contains("GCP-Osaka H2", lastBuilt.Yaml);
+        Assert.Contains($"MATCH,{AppConstants.ProxyGroup}", lastBuilt.Rules);
+        Assert.True(ctrl.Runtime.IsCoreRunning);
+
+        // 6. Re-activating subscription, disabling all local nodes, then deactivating subscription stops core cleanly
+        await ctrl.ActivateSubscriptionAsync(sub.Id);
+        Assert.Equal(sub.Id, ctrl.Store.ActiveSubId);
+        local1.Enabled = false;
+        local2.Enabled = false;
+        await ctrl.SaveCustomNodeAsync(local1);
+        await ctrl.SaveCustomNodeAsync(local2);
+        await ctrl.DeactivateSubscriptionAsync();
+        Assert.Null(ctrl.Store.ActiveSubId);
+        Assert.Null(ctrl.GetEffectiveActiveProfileId());
+        Assert.False(ctrl.Runtime.IsCoreRunning);
+    }
 }

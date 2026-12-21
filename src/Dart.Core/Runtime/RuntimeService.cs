@@ -297,7 +297,7 @@ public sealed class RuntimeService {
             foreach (var g in built.ExpandedGroups) {
                 if (g.Type != "select") continue;
                 var ov = built.EffectiveOverrides.GetValueOrDefault(g.Name, "source");
-                if (ov == "source") liveSelect.Add(g.Name);
+                if (!built.LocalNodeTakeover && ov == "source") liveSelect.Add(g.Name);
                 var first = g.Members.FirstOrDefault();
                 var mapped = ResolveOverrideOutbound(ov, !string.IsNullOrEmpty(g.Default) ? g.Default : first);
                 if (!string.IsNullOrEmpty(mapped) && !Eq(mapped, first)) pending.Add((g.Name, mapped));

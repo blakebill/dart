@@ -16,10 +16,15 @@ public static class ReleaseNotesCatalog {
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
         Entry("3.2.1",
-            "修复「系统代理」模式启动误报残留提示的问题，统一规范 HALO 节点标签与表单防呆联动，并加固应用内更新中断后的自动恢复。",
-            "Fixes a false startup proxy warning in System Proxy mode, standardizes HALO node tags and form linkage, " +
-            "and hardens recovery after interrupted updates.",
-            Sec("\uE9D9", "系统代理修复与 HALO 节点规范化", "System Proxy Fix & HALO Polish",
+            "修复切换到本地节点仍走订阅出口与系统代理启动误报的问题，支持一键停用远程订阅，并统一规范 HALO 节点展示与表单联动。",
+            "Fixes local-node traffic leaking to subscription exits and false startup proxy warnings, adds one-click " +
+            "subscription disable, and standardizes HALO labels and form linkage.",
+            Sec("\uE9D9", "本地节点出口、系统代理与 HALO 改进", "Local-Node Routing, System Proxy & HALO Polish",
+                ("切到本地节点不再串走订阅出口：自动识别各类自定义名称的订阅主出口与兜底策略组；" +
+                 "在节点列表选中本地节点时，所有非直连/非拦截流量统一走该本地节点；远程订阅卡片和顶栏菜单也支持一键停用，纯用本地节点运行。",
+                 "No egress leak when switching to local nodes: automatically detects brand-named subscription main groups, " +
+                 "routes all non-Direct/Reject proxy traffic through your selected local node, and lets you disable " +
+                 "active subscriptions in one click."),
                 ("消除系统代理启动误报：修复开启「系统代理」启动时，控制台误弹「上次异常退出残留的系统代理未能自动恢复」黄色提示的问题，" +
                  "点「重新检查」也不会再误关正在使用的系统代理。",
                  "No false proxy warning on startup: starting in System Proxy mode no longer shows a false leftover-proxy banner, " +

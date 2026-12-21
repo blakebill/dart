@@ -4726,4 +4726,97 @@ public sealed class BugAuditRegressionTests : IDisposable
             Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
         }
     }
+
+    [Fact]
+    public async Task StartCore_WithSystemProxyEnabled_DoesNotShowFalseStaleProxyRecoveryBanner_AndRecheckPreservesLiveProxy()
+    {
+        var dir = Path.Combine(_tempDir, "live-sysproxy-no-false-banner");
+        var proxyFile = Path.Combine(_tempDir, "live-sysproxy-state.json");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        var proxy = new FileBackedSystemProxyBackend(proxyFile);
+        proxy.RestoreSnapshot(new ProxyRegistrySnapshot
+        {
+            Enable = new() { Exists = true, Value = "0" },
+            Server = new() { Exists = true, Value = "corp.orig:8080" },
+            Override = new() { Exists = true, Value = "*.corp" }
+        });
+
+        await using var apiServer = new LoopbackMockClashApiServer();
+        using var ctrl = new DartController(dir, emptyBin, proxy);
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "zh";
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = true;
+            s.MixedPort = 17895;
+            s.ClashApiPort = apiServer.Port;
+        });
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-sysproxy",
+            Name = "SysProxy Sub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "socks5", Server = "127.0.0.1", Port = 1080 }]
+        }, makeActiveIfNone: true);
+
+        ctrl.Runtime.StartCoreTestHook = (_, _) =>
+        {
+            ctrl.Runtime.ForceCoreRunningForTest = true;
+            return Task.CompletedTask;
+        };
+        ctrl.Runtime.StopCoreTestHook = () =>
+        {
+            ctrl.Runtime.ForceCoreRunningForTest = false;
+            return Task.CompletedTask;
+        };
+        ctrl.HotReloadTestHook = (_, _, _, _) => Task.FromResult(true);
+
+        // 1. Starting core with AutoSetSystemProxy enabled must NOT flag active proxy ownership as stale crash state
+        await ctrl.ReconcileStartupConsistencyAsync();
+        await ctrl.StartCoreAsync();
+
+        Assert.True(ctrl.Runtime.SystemProxyOn);
+        Assert.True(ctrl.SystemProxy.HasPendingUnrestoredOwnership);
+        Assert.True(ctrl.SystemProxy.HasActiveLiveOwnership);
+        Assert.Equal("1", proxy.ReadSnapshot().Enable.Value);
+        Assert.Equal("127.0.0.1:17895", proxy.ReadSnapshot().Server.Value);
+        Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+
+        var st = await ctrl.GetRuntimeStatusAsync();
+        Assert.Equal("healthy", st.RecoveryState);
+        Assert.Equal("synced", st.ConsistencyState);
+        Assert.Null(st.RecoveryMessage);
+
+        // 2. Saving a rule while running with System Proxy ON must stay Healthy (no false banner from RefreshRecoverySummary)
+        await ctrl.SaveLocalRuleAsync(new LocalRuleRecord
+        {
+            Id = "lr-live-proxy",
+            Name = "Live Rule",
+            Mode = "structured",
+            MatchType = "domain_suffix",
+            Target = "direct",
+            Values = ["example.org"],
+            Enabled = true
+        });
+        Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+        Assert.Equal("127.0.0.1:17895", proxy.ReadSnapshot().Server.Value);
+
+        // 3. Clicking Recheck (ReconcilePendingRecoveryAsync) while System Proxy is ON must keep live proxy enabled
+        var rechecked = await ctrl.ReconcilePendingRecoveryAsync();
+        Assert.Equal(RecoveryHealthState.Healthy, rechecked.State);
+        Assert.True(ctrl.Runtime.SystemProxyOn);
+        Assert.True(ctrl.SystemProxy.HasActiveLiveOwnership);
+        Assert.Equal("1", proxy.ReadSnapshot().Enable.Value);
+        Assert.Equal("127.0.0.1:17895", proxy.ReadSnapshot().Server.Value);
+
+        // 4. Stopping core restores original proxy snapshot and clears store ownership
+        await ctrl.StopCoreAsync();
+        Assert.False(ctrl.Runtime.SystemProxyOn);
+        Assert.False(ctrl.SystemProxy.HasPendingUnrestoredOwnership);
+        Assert.False(ctrl.SystemProxy.HasActiveLiveOwnership);
+        Assert.Equal("0", proxy.ReadSnapshot().Enable.Value);
+        Assert.Equal("corp.orig:8080", proxy.ReadSnapshot().Server.Value);
+        Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+    }
 }

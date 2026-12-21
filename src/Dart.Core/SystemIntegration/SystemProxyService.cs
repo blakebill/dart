@@ -70,6 +70,8 @@ public sealed partial class SystemProxyService : IDisposable {
         { _store = store; _backend = backend ?? Win32RegistryProxyBackend.Shared; }
 
     public bool HasPendingUnrestoredOwnership => !string.IsNullOrWhiteSpace(_store.GetSystemProxyOwnership().Server);
+    public bool HasActiveLiveOwnership =>
+        !_shuttingDown && _live is { } lv && EqI(lv.Server, _store.GetSystemProxyOwnership().Server);
     [GeneratedRegex(@"^127\.0\.0\.1:\d{1,5}$")] private static partial Regex LoopbackServerRegex();
     private static bool EqI(string? a, string? b) => string.Equals(a?.Trim(), b?.Trim(), IC);
     private static bool TryInt(ProxyRegistryValue v, out int n) =>
@@ -159,9 +161,8 @@ public sealed partial class SystemProxyService : IDisposable {
     private bool DisableLocked(string? server, ProxyRegistrySnapshot? restore, bool interrupted) {
         lock (_gate) {
             if (string.IsNullOrWhiteSpace(server)) { _live = null; return true; }
-            var ok = DisableCore(server, restore, interrupted);
-            if (ok) _live = null;
-            return ok;
+            _live = null;
+            return DisableCore(server, restore, interrupted);
         }
     }
     private bool DisableCore(string server, ProxyRegistrySnapshot? restore, bool restoreInterrupted) {

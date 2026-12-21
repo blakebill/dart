@@ -201,6 +201,11 @@ public sealed class DartController : IDisposable {
     private int RunningProxyPort => Core.IsRunning ? Store.CurrentMixedPort : 0;
     private bool IsCoreRunning => _runtime.IsCoreRunning;
     private bool ActiveOrIntended => _runtime.ActiveOrIntended; private bool HasSysProxy => _runtime.HasSystemProxy;
+    private bool IsLiveSystemProxyOwnershipExpected =>
+        !_runtime.ShuttingDown && IsCoreRunning && _runtime.SystemProxyOn
+        && _runtime.RunningTopology?.Tun != true && SystemProxy.HasActiveLiveOwnership;
+    private bool HasStaleUnrestoredSystemProxy =>
+        SystemProxy.HasPendingUnrestoredOwnership && !IsLiveSystemProxyOwnershipExpected;
     private CancellationToken LoopCt => _runtimeLoopsCts?.Token ?? default;
     private const string StaleProxyIssueEn = "Previous system proxy setting could not be restored automatically.";
     private const string StaleProxyIssueZh = "上次异常退出残留的系统代理未能自动恢复。";
@@ -332,7 +337,7 @@ public sealed class DartController : IDisposable {
         else _applyTracker.SyncDesired(desired);
     }
     private void ReconcilePendingRecoveryOnApplySuccess() {
-        var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership;
+        var proxyOk = !HasStaleUnrestoredSystemProxy;
         _recovery.Reconcile(
             RecoveryEntryPoint.RuntimeApplySuccess,
             rec => BuildRecoveryObservation(rec, proxyOk),
@@ -345,7 +350,7 @@ public sealed class DartController : IDisposable {
             externalIssueZh: proxyOk ? null : StaleProxyIssueZh);
     }
     private void RefreshRecoverySummarySnapshot(string? externalIssueEn = null, string? externalIssueZh = null) {
-        var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership;
+        var proxyOk = !HasStaleUnrestoredSystemProxy;
         _recovery.RefreshSummary(
             rec => BuildRecoveryObservation(rec, proxyOk),
             IsEn,
@@ -582,7 +587,7 @@ public sealed class DartController : IDisposable {
             CurrentEnableTun: Cfg.EnableTun,
             SystemProxyOn: _runtime.SystemProxyOn,
             SystemProxyHealedOk: proxyOk,
-            HasUnrestoredSystemProxyOwnership: SystemProxy.HasPendingUnrestoredOwnership,
+            HasUnrestoredSystemProxyOwnership: HasStaleUnrestoredSystemProxy,
             CoreBinaryValid: coreBinOk,
             CoreBinaryVersion: coreBinVer,
             CoreBinarySha256: coreBinSha,
@@ -622,7 +627,7 @@ public sealed class DartController : IDisposable {
         RuntimeState = CoreRuntimeState.Recovering;
         var proxyOk = await CA(SystemProxy.TryHealStaleProxyOnBootAsync());
         string? proxyErrEn = null, proxyErrZh = null;
-        if (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership) {
+        if (!proxyOk || HasStaleUnrestoredSystemProxy) {
             proxyErrEn = StaleProxyIssueEn;
             proxyErrZh = StaleProxyIssueZh;
             Log($"Startup recovery warning: {Msg(proxyErrEn, proxyErrZh)}");
@@ -652,7 +657,7 @@ public sealed class DartController : IDisposable {
     public Task<RecoveryStateSnapshot> ReconcilePendingRecoveryAsync(CancellationToken ct = default) =>
         _runtime.ShuttingDown ? Task.FromResult(RecoverySummary) : RunLifecycleAsync(async opCt => {
             opCt.ThrowIfCancellationRequested();
-            var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership
+            var proxyOk = !HasStaleUnrestoredSystemProxy
                 || await CA(SystemProxy.TryHealStaleProxyOnBootAsync());
             if (!IsCoreRunning) {
                 if (Core.RestorePreviousCoreBinaryIfBroken())
@@ -668,8 +673,8 @@ public sealed class DartController : IDisposable {
                 () => Try(Store.PruneOrphanPayloads),
                 Log,
                 IsEn,
-                (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership) ? StaleProxyIssueEn : null,
-                (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership) ? StaleProxyIssueZh : null);
+                (!proxyOk || HasStaleUnrestoredSystemProxy) ? StaleProxyIssueEn : null,
+                (!proxyOk || HasStaleUnrestoredSystemProxy) ? StaleProxyIssueZh : null);
             if (summary.State == RecoveryHealthState.Healthy && !IsCoreRunning
                 && _applyTracker.State == RuntimeConsistencyState.RecoveryRequired)
                 _applyTracker.SetState(RuntimeConsistencyState.Synced, null);
@@ -686,7 +691,7 @@ public sealed class DartController : IDisposable {
         if (HasText(transactionId)) {
             target = pending.FirstOrDefault(r => Eq(r.TransactionId, transactionId) && !inFlight.Contains(r.TransactionId));
         } else {
-            var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership;
+            var proxyOk = !HasStaleUnrestoredSystemProxy;
             foreach (var rec in pending) {
                 if (inFlight.Contains(rec.TransactionId)) continue;
                 var dec = RecoveryEvaluator.Evaluate(rec, BuildRecoveryObservation(rec, proxyOk), RecoveryEntryPoint.ManualRetry);
@@ -716,7 +721,7 @@ public sealed class DartController : IDisposable {
                 && HasText(expHash) && Eq(Store.GetSubscriptionMetadata(target.ResourceId)?.ConfigHash, expHash))
                 await CA(RetryApplyPendingConfigAsync(ct));
         } else if (EqIc(op, "RestoreBackup")) {
-            var obs = BuildRecoveryObservation(target, !SystemProxy.HasPendingUnrestoredOwnership);
+            var obs = BuildRecoveryObservation(target, !HasStaleUnrestoredSystemProxy);
             if (RecoveryEvaluator.CanRetryRestoreBackupApply(target, obs))
                 await CA(RetryApplyPendingConfigAsync(ct));
         }
@@ -956,7 +961,8 @@ public sealed class DartController : IDisposable {
         if (enable && !Core.IsRunning) throw new InvalidOperationException(Msg("Start the core first.", "请先启动内核。"));
         if (enable && s.EnableTun) throw new InvalidOperationException(
             Msg("Disable TUN mode before enabling System Proxy.", "TUN 模式开启时无需启用系统代理，请先关闭 TUN 模式。"));
-        await CA(_runtime.ToggleSysProxyAsync(enable, s.MixedPort, true, opCt)); RaiseStateChanged();
+        await CA(_runtime.ToggleSysProxyAsync(enable, s.MixedPort, true, opCt));
+        RefreshRecoverySummarySnapshot(); RaiseStateChanged();
     }, ct);
 
     public Task SetSmartModeAsync(string mode, CancellationToken ct = default) {

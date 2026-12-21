@@ -284,8 +284,10 @@ public sealed partial class NodesView : ShellPageBase {
         string first = allNodes.Count > 0 ? allNodes[0].Name : "", last = allNodes.Count > 0 ? allNodes[^1].Name : "";
         var dpHash = new HashCode();
         foreach (var n in allNodes) {
-            var hu = EqI(n.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(n) : null;
-            if (n.DialerProxy != null || hu is not (null or "auto")) dpHash.Add(HashCode.Combine(n.Name, n.DialerProxy, hu));
+            if (EqI(n.Type, "halo")) {
+                var hu = CoreConfigBuilder.ExtractHaloUdpRelayMode(n);
+                dpHash.Add(HashCode.Combine(n.Name, n.DialerProxy, n.Network, n.Flow, n.Udp, hu));
+            } else if (n.DialerProxy != null) dpHash.Add(HashCode.Combine(n.Name, n.DialerProxy));
         }
         var key = $"{sub?.Id}|{sub?.UpdatedAt}|{Ctrl.Store.CustomNodesVersion}|{settings.UseBuiltinRules}|"
             + $"{string.Join(',', settings.SmartRegions ?? [])}|{allNodes.Count}|{first}|{last}|{dpHash.ToHashCode()}";
@@ -299,12 +301,12 @@ public sealed partial class NodesView : ShellPageBase {
             var supported = CoreConfigBuilder.IsNodeSupported(n, out var compatReason); parts.Clear();
             if (supported && invalidChained.Contains(n.Name)) (supported, compatReason) = (false, "dialer-proxy-invalid");
             if (CoreConfigBuilder.ExtractDialerProxy(n) is { } dp) parts.Add($"🔗 {StripLeadingFlagRunes(dp)}");
-            if (!string.IsNullOrEmpty(n.Network) && !(EqI(n.Type, "halo") && EqI(n.Network, "auto")))
-                parts.Add(n.Network.ToUpperInvariant());
-            if (EqI(n.Type, "halo") && !string.IsNullOrEmpty(n.Flow) && !EqI(n.Flow, "auto")) parts.Add(n.Flow.ToLowerInvariant());
-            if (EqI(n.Type, "halo") && CoreConfigBuilder.ExtractHaloUdpRelayMode(n) is var hu && hu != "auto")
-                parts.Add($"UDP:{hu.ToUpperInvariant()}");
-            if (n.Tls == true) parts.Add(n.Reality != null ? "Reality" : "TLS");
+            if (EqI(n.Type, "halo")) {
+                foreach (var tag in CoreConfigBuilder.GetHaloFeatureTags(n)) parts.Add(tag);
+            } else {
+                if (!string.IsNullOrEmpty(n.Network)) parts.Add(n.Network.ToUpperInvariant());
+                if (n.Tls == true) parts.Add(n.Reality != null ? "Reality" : "TLS");
+            }
             if (!string.IsNullOrEmpty(n.CustomNodeId)) parts.Add($"{n.Server}:{n.Port}");
             else if (!string.IsNullOrEmpty(n.ProviderName)) parts.Add(n.ProviderName);
             entries.Add(new(n, StripLeadingFlagRunes(n.Name), NodeRegionDetector.DetectRegion(n), supported, compatReason,

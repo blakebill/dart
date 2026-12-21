@@ -711,16 +711,19 @@ public static partial class AppDialogs {
             dialerCombo = MakeTagCombo(T("Transit / Dialer Proxy (Chained, optional)", "前置代理 / 链式跳板（可选，用于落地机 / 住宅 IP）"),
                 BuildDialerOptions(existing?.Node.DialerProxy), ""),
             cipherCombo = MakeTagCombo(T("Encryption Cipher", "加密方式"), SsCipherOptions, "aes-256-gcm", editable: true),
-            haloFlowCombo = MakeTagCombo(T("Flow Mode", "流模式 (Flow)"), [("auto", T("Auto (Default)", "自动 (auto)")),
-                ("halo-splice", T("TLS 1.3 Splice (halo-splice)", "内层 TLS 1.3 裸拼接 (halo-splice)")),
-                ("halo-cdn", T("Over CDN (halo-cdn)", "过 CDN 模式 (halo-cdn)"))], "auto"),
-            haloNetCombo = MakeTagCombo(T("Transport Mode", "传输模式 (Network)"), [
-                ("auto", T("Auto (QUIC + TCP/H2)", "自动 (QUIC 优先 + TCP/H2 兜底)")),
-                ("quic", "QUIC"), ("h2", "HTTP/2 (h2)"), ("tcp", "TCP")], "auto"),
-            haloUdpModeCombo = MakeTagCombo(T("UDP Relay Mode", "UDP 转发模式 (UDP Relay)"), [
-                ("auto", T("Auto (Follow Transport)", "自动 (跟随传输模式)")),
-                ("stream", T("Stream (UDP over H2/TCP, 0% Loss)", "可靠流 (stream · H2/TCP 零丢包)")),
-                ("quic", T("QUIC (UDP over QUIC)", "QUIC 原生 (quic)"))], "auto"),
+            haloFlowCombo = MakeTagCombo(T("Flow Policy (flow)", "流策略 (flow)"), [
+                ("auto", T("Auto (Default)", "自动默认 (auto)")),
+                ("halo-splice", T("SPLICE — TCP Splice Fallback (halo-splice)", "SPLICE · TCP 裸拼接兜底 (halo-splice)")),
+                ("halo-cdn", T("CDN — Over CDN (halo-cdn)", "CDN · 过 CDN 模式 (halo-cdn)"))], "auto"),
+            haloNetCombo = MakeTagCombo(T("Transport Mode (network)", "传输模式 (network)"), [
+                ("auto", T("AUTO — Dual-Stack (QUIC + Fallback)", "AUTO · 自动双栈 (auto)")),
+                ("quic", T("QUIC — QUIC / H3 Only (quic)", "QUIC · 纯 QUIC (quic)")),
+                ("h2", T("H2 — HTTP/2 (h2)", "H2 · HTTP/2 (h2)")),
+                ("tcp", T("TCP — TLS 1.3 Splice (tcp)", "TCP · 纯 TCP 裸拼接 (tcp)"))], "auto"),
+            haloUdpModeCombo = MakeTagCombo(T("UDP Relay Mode (udp-relay-mode)", "UDP 转发模式 (udp-relay-mode)"), [
+                ("auto", T("Auto (Follow Transport)", "自动默认 (auto · 跟随传输模式)")),
+                ("stream", T("UDP-STREAM — Stream over H2/TCP (stream)", "UDP-STREAM · 可靠流 (stream)")),
+                ("quic", T("UDP-QUIC — Raw QUIC Datagram (quic)", "UDP-QUIC · 原生数据报 (quic)"))], "auto"),
             netCombo = MakeTagCombo(T("Transport", "传输协议"), NetOptions, "tcp"),
             packetEncCombo = MakeTagCombo(T("UDP Packet Encoding", "UDP 包编码（可选）"),
                 [("default", T("Default", "默认")), ("xudp", "XUDP (xudp)"), ("none", T("None (none)", "不编码 (none)"))], "default"),
@@ -729,16 +732,18 @@ public static partial class AppDialogs {
         ToggleSwitch tlsSwitch = MakeLabeledSwitch(T("Enable TLS / HTTPS", "启用 TLS / HTTPS"), false, en),
             skipCertSwitch = MakeLabeledSwitch(T("Skip Cert Verify", "跳过证书验证"), false, en, "Yes", "No", "跳过", "严格"),
             udpSwitch = MakeLabeledSwitch(T("UDP Relay", "允许 UDP 转发"), true, en);
-        Grid sniAlpnGrid = Cols("1.5*,1*", 8, sniBox, alpnBox), haloModeGrid = Cols("1*,1*", 8, haloFlowCombo, haloNetCombo),
+        Grid sniAlpnGrid = Cols("1.5*,1*", 8, sniBox, alpnBox), haloModeGrid = Cols("1*,1*", 8, haloNetCombo, haloFlowCombo),
             haloH2Grid = Cols("1.35*,1*", 8, haloPathBox, haloHostBox), quicObfsGrid = Cols("1*,1.15*", 8, portHopBox, obfsPassBox),
             transportGrid = Cols("1*,1.4*", 8, netCombo, pathBox), vlessFlowGrid = Cols("1.35*,1*", 8, flowBox, packetEncCombo),
             realityGrid = Cols("1.6*,1*", 8, realityPkBox, realitySidBox);
-        string savedHaloNet = "auto", savedHaloUdp = "auto";
-        bool syncingHaloNet = false, syncingHaloUdp = false, wasHaloCdn = false, populating = false;
-        void SetHaloNet(string tag, bool enabled)
-            { (syncingHaloNet, haloNetCombo.IsEnabled) = (true, enabled); SelectComboTag(haloNetCombo, tag); syncingHaloNet = false; }
-        void SetHaloUdp(string tag, bool enabled)
-            { (syncingHaloUdp, haloUdpModeCombo.IsEnabled) = (true, enabled); SelectComboTag(haloUdpModeCombo, tag); syncingHaloUdp = false; }
+        string savedHaloNet = "auto", savedHaloFlow = "auto", savedHaloUdp = "auto";
+        bool syncingHalo = false, wasHaloCdn = false, wasNetLockedFlow = false, wasStreamLockedUdp = false, populating = false;
+        void SetHaloCombo(ComboBox cb, string tag, bool enabled)
+            { var prev = syncingHalo; syncingHalo = true; cb.IsEnabled = enabled; SelectComboTag(cb, tag); syncingHalo = prev; }
+        void SetHaloSpliceAllowed(bool ok) {
+            foreach (var it in haloFlowCombo.Items.OfType<ComboBoxItem>())
+                if (Eq(it.Tag as string, "halo-splice")) it.IsEnabled = ok;
+        }
         void SyncHaloHostEnabled() => haloHostBox.IsEnabled = haloPathBox.Text.Trim() is { Length: > 0 } hp && hp != "/";
         void UpdateVis() {
             if (populating) return;
@@ -747,20 +752,41 @@ public static partial class AppDialogs {
                 hasTr = p is "vless" or "vmess" or "trojan", hasOptTls = p is "http" or "vless" or "vmess",
                 showTls = p is "trojan" or "halo" or "hysteria2" or "anytls" or "tuic"
                     || (hasOptTls && tlsSwitch.IsOn) || (isVless && !string.IsNullOrWhiteSpace(realityPkBox.Text));
-            var isHaloCdn = isHalo && SelectedComboTag(haloFlowCombo, "auto") == "halo-cdn";
-            if (isHaloCdn) {
-                if (haloNetCombo.IsEnabled) savedHaloNet = SelectedComboTag(haloNetCombo, "auto");
-                SetHaloNet("h2", false);
-                if (!wasHaloCdn) savedHaloUdp = SelectedComboTag(haloUdpModeCombo, "auto");
-                SetHaloUdp("auto", false);
-                wasHaloCdn = true;
-            } else if (isHalo) {
-                if (!haloNetCombo.IsEnabled) SetHaloNet(savedHaloNet, true);
-                if (wasHaloCdn) SetHaloUdp(savedHaloUdp, udpSwitch.IsOn);
-                else haloUdpModeCombo.IsEnabled = udpSwitch.IsOn;
-                wasHaloCdn = false;
+            string curFlow = "auto", curNet = "auto";
+            if (isHalo) {
+                curFlow = SelectedComboTag(haloFlowCombo, "auto"); curNet = SelectedComboTag(haloNetCombo, "auto");
+                if (curFlow == "halo-cdn") {
+                    if (!wasHaloCdn) { if (haloNetCombo.IsEnabled) savedHaloNet = curNet; wasHaloCdn = true; }
+                    SetHaloSpliceAllowed(true); wasNetLockedFlow = false; haloFlowCombo.IsEnabled = true;
+                    SetHaloCombo(haloNetCombo, "h2", false); curNet = "h2";
+                } else {
+                    if (wasHaloCdn) { wasHaloCdn = false; curNet = savedHaloNet; SetHaloCombo(haloNetCombo, curNet, true); }
+                    else haloNetCombo.IsEnabled = true;
+                    if (curNet is "quic" or "tcp") {
+                        if (!wasNetLockedFlow) { if (haloFlowCombo.IsEnabled) savedHaloFlow = curFlow; wasNetLockedFlow = true; }
+                        SetHaloSpliceAllowed(true); SetHaloCombo(haloFlowCombo, "auto", false); curFlow = "auto";
+                    } else if (curNet == "h2") {
+                        wasNetLockedFlow = false; SetHaloSpliceAllowed(false);
+                        if (curFlow == "halo-splice") curFlow = "auto";
+                        SetHaloCombo(haloFlowCombo, curFlow, true);
+                    } else {
+                        SetHaloSpliceAllowed(true);
+                        if (wasNetLockedFlow) { wasNetLockedFlow = false; curFlow = savedHaloFlow; SetHaloCombo(haloFlowCombo, curFlow, true); }
+                        else haloFlowCombo.IsEnabled = true;
+                    }
+                }
+                var lockUdp = curFlow == "halo-cdn" || curNet is "h2" or "tcp";
+                if (lockUdp) {
+                    if (!wasStreamLockedUdp) {
+                        if (haloUdpModeCombo.IsEnabled) savedHaloUdp = SelectedComboTag(haloUdpModeCombo, "auto");
+                        wasStreamLockedUdp = true;
+                    }
+                    SetHaloCombo(haloUdpModeCombo, "auto", false);
+                } else if (wasStreamLockedUdp) {
+                    wasStreamLockedUdp = false; SetHaloCombo(haloUdpModeCombo, savedHaloUdp, udpSwitch.IsOn);
+                } else haloUdpModeCombo.IsEnabled = udpSwitch.IsOn;
             }
-            bool haloQuic = isHalo && !isHaloCdn && (SelectedComboTag(haloNetCombo, "auto") is not ("h2" or "tcp")
+            bool haloQuic = isHalo && curFlow != "halo-cdn" && (curNet is not ("h2" or "tcp")
                     || (udpSwitch.IsOn && SelectedComboTag(haloUdpModeCombo, "auto") == "quic")),
                 showQuicObfs = p == "hysteria2" || haloQuic, showAlpn = showTls && p != "http";
             (portBox.PlaceholderText, sniBox.PlaceholderText, alpnBox.PlaceholderText) = (isSH ? "1080" : "443",
@@ -794,9 +820,15 @@ public static partial class AppDialogs {
                 var hf = CoreConfigBuilder.NormalizeHaloFlow(n.Flow); var hn = CoreConfigBuilder.NormalizeHaloNetwork(n.Network, hf);
                 var hu = np == "halo" ? CoreConfigBuilder.ExtractHaloUdpRelayMode(n) : "auto";
                 var isCdn = np == "halo" && hf == "halo-cdn";
-                savedHaloNet = isCdn ? "auto" : hn; savedHaloUdp = isCdn ? "auto" : hu; wasHaloCdn = isCdn;
-                SelectComboTag(haloFlowCombo, hf); SetHaloNet(hn, !isCdn);
-                SetHaloUdp(isCdn ? "auto" : hu, !isCdn && (n.Udp ?? true));
+                var netLocksFlow = np == "halo" && !isCdn && hn is "quic" or "tcp";
+                var effFlow = netLocksFlow || (hn == "h2" && hf == "halo-splice") ? "auto" : hf;
+                var locksUdp = np == "halo" && (isCdn || hn is "h2" or "tcp");
+                savedHaloNet = isCdn ? "auto" : hn; savedHaloFlow = effFlow == "halo-cdn" ? "auto" : effFlow;
+                savedHaloUdp = locksUdp ? "auto" : hu;
+                (wasHaloCdn, wasNetLockedFlow, wasStreamLockedUdp) = (isCdn, netLocksFlow, locksUdp);
+                SetHaloSpliceAllowed(hn != "h2" || isCdn); SetHaloCombo(haloNetCombo, hn, !isCdn);
+                SetHaloCombo(haloFlowCombo, effFlow, !netLocksFlow);
+                SetHaloCombo(haloUdpModeCombo, locksUdp ? "auto" : hu, !locksUdp && (n.Udp ?? true));
                 var hp = np == "halo" && n.H2Opts?.Path?.Trim() is { Length: > 0 } p0 && p0 != "/" ? p0 : "";
                 (haloPathBox.Text, haloHostBox.Text, portHopBox.Text) = (hp,
                     hp.Length > 0 && n.H2Opts?.Host is { Count: > 0 } hh ? string.Join(", ", hh) : "",
@@ -822,11 +854,16 @@ public static partial class AppDialogs {
                 portBox.Text = SelectedComboTag(protoCombo, "socks5") is "socks5" or "http" ? "1080" : "443";
             UpdateVis();
         };
-        netCombo.SelectionChanged += (_, _) => UpdateVis(); haloFlowCombo.SelectionChanged += (_, _) => UpdateVis();
+        netCombo.SelectionChanged += (_, _) => UpdateVis();
+        haloFlowCombo.SelectionChanged += (_, _) => {
+            if (syncingHalo) return;
+            if (haloFlowCombo.IsEnabled && SelectedComboTag(haloFlowCombo, "auto") is var f && f != "halo-cdn") savedHaloFlow = f;
+            UpdateVis();
+        };
         haloNetCombo.SelectionChanged += (_, _) =>
-            { if (!syncingHaloNet) { if (haloNetCombo.IsEnabled) savedHaloNet = SelectedComboTag(haloNetCombo, "auto"); UpdateVis(); } };
+            { if (!syncingHalo) { if (haloNetCombo.IsEnabled) savedHaloNet = SelectedComboTag(haloNetCombo, "auto"); UpdateVis(); } };
         haloUdpModeCombo.SelectionChanged += (_, _) =>
-            { if (!syncingHaloUdp) { if (haloUdpModeCombo.IsEnabled) savedHaloUdp = SelectedComboTag(haloUdpModeCombo, "auto"); UpdateVis(); } };
+            { if (!syncingHalo) { if (haloUdpModeCombo.IsEnabled) savedHaloUdp = SelectedComboTag(haloUdpModeCombo, "auto"); UpdateVis(); } };
         haloPathBox.TextChanged += (_, _) => SyncHaloHostEnabled();
         tlsSwitch.Toggled += (_, _) => UpdateVis(); udpSwitch.Toggled += (_, _) => UpdateVis();
         realityPkBox.TextChanged += (_, _) => UpdateVis();
@@ -896,7 +933,8 @@ public static partial class AppDialogs {
             bool isHalo = p == "halo", hasTr = p is "vless" or "vmess" or "trojan";
             string? hFlow = isHalo ? SelectedComboTag(haloFlowCombo, "auto") : null,
                 hNet = isHalo ? (hFlow == "halo-cdn" ? "h2" : SelectedComboTag(haloNetCombo, "auto")) : null,
-                hUdp = isHalo ? (hFlow == "halo-cdn" ? "auto" : SelectedComboTag(haloUdpModeCombo, "auto")) : null;
+                hUdp = isHalo ? (hFlow == "halo-cdn" || hNet is "h2" or "tcp" ? "auto" : SelectedComboTag(haloUdpModeCombo, "auto")) : null;
+            if (isHalo && (hNet is "quic" or "tcp" || (hNet == "h2" && hFlow == "halo-splice"))) hFlow = "auto";
             var haloQuic = isHalo && (hNet is not ("h2" or "tcp") || (udpSwitch.IsOn && hUdp == "quic"));
             int? portHop = null;
             if (haloQuic && TrimOrNull(portHopBox.Text) is { } phiRaw)

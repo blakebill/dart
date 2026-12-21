@@ -257,7 +257,7 @@ public sealed partial class ProfilesView : ShellPageBase {
         foreach (var c in nodes) {
             hc.Add(HashCode.Combine(c.Id, c.Enabled, c.UpdatedAt, c.Node.Name, c.Node.Type, c.Node.Server, c.Node.Port,
                 Fingerprints.NodeFingerprint(c.Node)));
-            hc.Add(HashCode.Combine(c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow,
+            hc.Add(HashCode.Combine(c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow, c.Node.Udp,
                 c.Node.PortHopInterval, EqI(c.Node.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(c.Node) : c.Node.UdpRelayMode));
         }
         SyncStaticList(_localCardsStack, nodes, hc.ToHashCode(), ref _lastLocalHash,
@@ -267,18 +267,21 @@ public sealed partial class ProfilesView : ShellPageBase {
     private UIElement BuildLocalNodeCard(CustomNodeRecord rec, bool en) {
         var recId = rec.Id; var n = rec.Node; var chip = MakeIconChip("\uE774", rec.Enabled ? AccentIndigo : MutedGray, 32, 15, 6);
         var dp = CoreConfigBuilder.ExtractDialerProxy(n);
-        var haloUdp = EqI(n.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(n) : "auto";
-        var titleRow = HStack(8, Txt(n.Name, 14, bold: true, ellipsis: true), MakeBadge(n.Type.ToUpperInvariant(), "indigo"),
-            n.Tls == true ? MakeBadge(n.Reality != null ? "REALITY" : "TLS", "teal") : null,
-            EqI(n.Type, "halo") && !string.IsNullOrWhiteSpace(n.Flow) && !EqI(n.Flow, "auto")
-                ? MakeBadge(n.Flow.ToUpperInvariant(), "teal") : null,
-            haloUdp != "auto" ? MakeBadge($"UDP {haloUdp.ToUpperInvariant()}", "teal") : null,
-            dp != null ? MakeBadge(en ? $"Via {StripLeadingFlagRunes(dp)}" : $"前置: {StripLeadingFlagRunes(dp)}", "teal") : null,
-            !rec.Enabled ? MakeBadge(en ? "Disabled" : "已停用") : null);
-        var defNet = EqI(n.Type, "halo") ? "auto" : "tcp";
-        var net = !string.IsNullOrWhiteSpace(n.Network) && !EqI(n.Network, defNet) ? $"  ·  {n.Network}" : "";
+        var isHalo = EqI(n.Type, "halo");
+        var haloTags = isHalo ? CoreConfigBuilder.GetHaloFeatureTags(n) : [];
+        var titleKids = new List<UIElement?>(haloTags.Length + 5) {
+            Txt(n.Name, 14, bold: true, ellipsis: true),
+            MakeBadge(n.Type.ToUpperInvariant(), "indigo"),
+            !isHalo && n.Tls == true ? MakeBadge(n.Reality != null ? "REALITY" : "TLS", "teal") : null
+        };
+        foreach (var ht in haloTags) titleKids.Add(MakeBadge(ht, "teal"));
+        if (dp != null) titleKids.Add(MakeBadge(en ? $"Via {StripLeadingFlagRunes(dp)}" : $"前置: {StripLeadingFlagRunes(dp)}", "teal"));
+        if (!rec.Enabled) titleKids.Add(MakeBadge(en ? "Disabled" : "已停用"));
+        var titleRow = HStack(8, titleKids.ToArray());
+        var feat = isHalo ? $"  ·  {string.Join(" · ", haloTags)}"
+            : !string.IsNullOrWhiteSpace(n.Network) && !EqI(n.Network, "tcp") ? $"  ·  {n.Network}" : "";
         var sni = !string.IsNullOrWhiteSpace(n.Servername) ? $"  ·  {n.Servername}" : "";
-        var mid = VCenter(3, titleRow, Txt($"{n.Server}:{n.Port}{net}{sni}", 12, subtle: true, mono: true, ellipsis: true));
+        var mid = VCenter(3, titleRow, Txt($"{n.Server}:{n.Port}{feat}{sni}", 12, subtle: true, mono: true, ellipsis: true));
         var suppressToggle = false;
         var toggle = MakeToggleSwitch(rec.Enabled, en ? $"Enable {n.Name}" : $"启用 {n.Name}");
         toggle.Toggled += async (_, _) => {

@@ -27,7 +27,11 @@ public static class ReleaseNotesCatalog {
                 ("更新中断自动兜底、说明更通俗：应用内更新内核或规则库时就算中途意外打断，重开也会自动恢复到可用版本；" +
                  "同时把更新日志改写成一眼看懂的大白话。",
                  "Clean recovery for interrupted updates & clearer notes: automatically restores a working core or rule index " +
-                 "if an in-app update is interrupted, with plain, jargon-free release notes."))),
+                 "if an in-app update is interrupted, with plain, jargon-free release notes."),
+                ("HALO 节点展示与表单更整齐：本地节点卡片、地址行与代理列表统一采用 AUTO / QUIC / H2 / TCP / CDN / " +
+                 "SPLICE / UDP-STREAM / UDP-QUIC 标签，表单按传输模式自动联动防误配，并兼容 ?network= 分享链接写法。",
+                 "Cleaner HALO labels & form linkage: unifies AUTO / QUIC / H2 / TCP / CDN / SPLICE / UDP-STREAM / UDP-QUIC " +
+                 "tags across node cards, address lines, and proxy lists, locks conflicting form combos, and accepts ?network= links."))),
         Entry("3.2.0",
             "修改设置有没有真正生效一眼看清，电脑断电或程序意外关闭后也能自动恢复上网设置，改规则与日常切换更省心。",
             "See at a glance whether your changes are live, recover cleanly after unexpected exits, " +

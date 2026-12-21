@@ -247,6 +247,17 @@ public static class CoreConfigBuilder {
         "quic" or "native" => "quic", "stream" or "h2" or "tcp" => "stream", _ => "auto" };
     public static string ExtractHaloUdpRelayMode(ProxyNode n) =>
         NormalizeHaloUdpRelayMode(ExtractNodeStr(n, "udp-relay-mode", n.UdpRelayMode));
+    public static string[] GetHaloFeatureTags(ProxyNode n) {
+        var hf = NormalizeHaloFlow(ExtractNodeStr(n, "flow", n.Flow));
+        var hn = NormalizeHaloNetwork(ExtractNodeStr(n, "network", n.Network), hf);
+        var hu = ExtractNodeBool(n, "udp", n.Udp ?? true) ? ExtractHaloUdpRelayMode(n) : "auto";
+        List<string> tags = [hn.ToUpperInvariant()];
+        if (hf == "halo-cdn") tags.Add("CDN");
+        else if (hf == "halo-splice" && hn != "tcp") tags.Add("SPLICE");
+        if (hu == "quic") tags.Add("UDP-QUIC");
+        else if (hu == "stream" && hn is not ("h2" or "tcp")) tags.Add("UDP-STREAM");
+        return [.. tags];
+    }
     public static string GenerateHaloKey() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
 
     public static bool IsNodeSupported(ProxyNode node, out string? reason, bool supportsHalo = true) =>

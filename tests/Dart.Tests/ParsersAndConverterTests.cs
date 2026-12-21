@@ -1870,6 +1870,35 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.False(CoreConfigBuilder.IsNodeSupported(umCdnQuic!, out var umCdnReason));
         Assert.Equal("halo-cdn-transport", umCdnReason);
         Assert.Null(ShareLinkParser.BuildShareLink(umCdnQuic));
+
+        // 7. ?network= & ?udp-mode= / ?udp_mode= share-link aliases, redundant export omission, and unified display feature tags
+        var netH2 = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?network=h2&udp-mode=stream#NetH2");
+        var netTcp = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?network=tcp&flow=halo-splice&udp_mode=stream#NetTcp");
+        var netH3 = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?network=h3&udp_mode=quic#NetH3");
+        Assert.Equal(("h2", "stream"), (netH2!.Network, netH2.UdpRelayMode));
+        Assert.Equal(("tcp", "halo-splice", "stream"), (netTcp!.Network, netTcp.Flow, netTcp.UdpRelayMode));
+        Assert.Equal(("quic", "quic"), (netH3!.Network, netH3.UdpRelayMode));
+        Assert.Equal("halo://secret@edge.test:443?type=h2#NetH2", ShareLinkParser.BuildShareLink(netH2));
+        Assert.Equal("halo://secret@edge.test:443?type=tcp#NetTcp", ShareLinkParser.BuildShareLink(netTcp));
+        Assert.Equal("halo://secret@edge.test:443?type=quic&udp-relay-mode=quic#NetH3", ShareLinkParser.BuildShareLink(netH3));
+
+        Assert.Equal(["AUTO"], CoreConfigBuilder.GetHaloFeatureTags(minNode));
+        Assert.Equal(["AUTO", "UDP-STREAM"], CoreConfigBuilder.GetHaloFeatureTags(umStream));
+        Assert.Equal(["AUTO", "UDP-QUIC"], CoreConfigBuilder.GetHaloFeatureTags(umQuic));
+        Assert.Equal(["AUTO", "SPLICE"], CoreConfigBuilder.GetHaloFeatureTags(
+            new ProxyNode { Type = "halo", Password = "p", Server = "1.2.3.4", Port = 443, Network = "auto", Flow = "halo-splice" }));
+        Assert.Equal(["QUIC"], CoreConfigBuilder.GetHaloFeatureTags(
+            new ProxyNode { Type = "halo", Password = "p", Server = "1.2.3.4", Port = 443, Network = "quic" }));
+        Assert.Equal(["QUIC", "UDP-QUIC"], CoreConfigBuilder.GetHaloFeatureTags(netH3));
+        Assert.Equal(["QUIC", "UDP-STREAM"], CoreConfigBuilder.GetHaloFeatureTags(
+            new ProxyNode { Type = "halo", Password = "p", Server = "1.2.3.4", Port = 443, Network = "quic", UdpRelayMode = "stream" }));
+        Assert.Equal(["H2"], CoreConfigBuilder.GetHaloFeatureTags(netH2));
+        Assert.Equal(["H2", "CDN"], CoreConfigBuilder.GetHaloFeatureTags(cdnAuto));
+        Assert.Equal(["TCP"], CoreConfigBuilder.GetHaloFeatureTags(netTcp));
+        Assert.Equal(["AUTO"], CoreConfigBuilder.GetHaloFeatureTags(
+            new ProxyNode { Type = "halo", Password = "p", Server = "1.2.3.4", Port = 443, Network = "auto", UdpRelayMode = "stream", Udp = false }));
+        var rawYamlHalo = ClashYamlParser.Parse("proxies:\n  - { name: Y, type: halo, server: 1.2.3.4, port: 443, password: p, flow: cdn }\n").Nodes[0];
+        Assert.Equal(["H2", "CDN"], CoreConfigBuilder.GetHaloFeatureTags(rawYamlHalo));
     }
 
     [Fact]

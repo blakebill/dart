@@ -53,6 +53,9 @@ jobs:
             fletch_arch: arm64
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
     outputs:
       release_tag: ${{ steps.publish_step.outputs.release_tag }}
     permissions:
@@ -86,7 +89,6 @@ jobs:
             fletch-bin-${{ matrix.fletch_arch }}-
 
       - name: Sync Fletch core (${{ matrix.fletch_arch }}) and GeoData for packaging
-        shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FLETCH_VERSION: ${{ inputs.fletch_version }}
@@ -98,7 +100,6 @@ jobs:
 
       - name: Publish NativeAOT WinUI 3 ${{ matrix.arch }} Portable & Velopack Installer
         id: publish_step
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FLETCH_VERSION: ${{ inputs.fletch_version }}
@@ -133,7 +134,6 @@ jobs:
           ./scripts/build-installer.ps1 @installerArgs
 
       - name: Verify NativeAOT release binary (UI self-test)
-        shell: pwsh
         run: ./scripts/run-ui-selftest.ps1 -ExePath publish/Dart/Dart.exe
 
       - name: Upload build artifacts (${{ matrix.arch }})

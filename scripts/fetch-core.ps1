@@ -1,21 +1,20 @@
+#Requires -Version 7.0
 param(
     [string]$FletchVersion = $env:FLETCH_VERSION,
-    [string]$FletchRepo = $(if ($env:FLETCH_REPO) { $env:FLETCH_REPO } else { "blakebill/fletch" }),
-    [string]$FletchRulesRepo = $(if ($env:FLETCH_RULES_REPO) { $env:FLETCH_RULES_REPO } else { "blakebill/fletch-rules" }),
+    [string]$FletchRepo = ($env:FLETCH_REPO ? $env:FLETCH_REPO : "blakebill/fletch"),
+    [string]$FletchRulesRepo = ($env:FLETCH_RULES_REPO ? $env:FLETCH_RULES_REPO : "blakebill/fletch-rules"),
     [string]$Arch = $env:CORE_ARCH,
     [string]$GitHubToken = "",
     [switch]$AllowMissingFgd
 )
 
 $ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $false
 $ProgressPreference = "SilentlyContinue"
-try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-} catch { }
 
 $hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -ieq "ARM64")
-$hostArch = if ($hostIsArm64) { "arm64" } else { "x64" }
-$rawArch = if (-not [string]::IsNullOrWhiteSpace($Arch)) { $Arch.Trim().ToLowerInvariant() } else { $hostArch }
+$hostArch = $hostIsArm64 ? "arm64" : "x64"
+$rawArch = -not [string]::IsNullOrWhiteSpace($Arch) ? $Arch.Trim().ToLowerInvariant() : $hostArch
 switch ($rawArch) {
     { $_ -in @("x64", "amd64", "x86_64", "win-x64") } {
         $archNorm = "x64"
@@ -37,7 +36,7 @@ $BinDir = Join-Path $RepoRoot "bin"
 $FletchDir = Join-Path $BinDir "fletch"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
-$effectiveToken = if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) { $GitHubToken } else { $env:GITHUB_TOKEN }
+$effectiveToken = -not [string]::IsNullOrWhiteSpace($GitHubToken) ? $GitHubToken : $env:GITHUB_TOKEN
 $Headers = @{ "User-Agent" = "dart-build" }
 if (-not [string]::IsNullOrWhiteSpace($effectiveToken)) { $Headers["Authorization"] = "Bearer $effectiveToken" }
 
@@ -46,7 +45,7 @@ function Get-Sha256FromSumsAsset($release, $assetName) {
     $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" -or $_.name -eq "SHA256SUMS" } | Select-Object -First 1
     if (-not $sumsAsset) { return $null }
     try {
-        $resp = Invoke-WebRequest -Uri $sumsAsset.browser_download_url -UseBasicParsing -Headers @{ "User-Agent" = "dart-build" }
+        $resp = Invoke-WebRequest -Uri $sumsAsset.browser_download_url -Headers @{ "User-Agent" = "dart-build" }
         foreach ($line in ([string]$resp.Content -split "`r?`n")) {
             $trimmed = $line.Trim()
             if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
@@ -82,7 +81,7 @@ function Assert-PeMachine([string]$Path, [uint16]$ExpectedMachine, [string]$Labe
     $fs = [System.IO.File]::OpenRead($Path)
     try {
         if ($fs.Length -lt 64) { throw "$Label is too small to be a valid PE executable." }
-        $hdr = New-Object byte[] 64
+        $hdr = [byte[]]::new(64)
         $read = $fs.Read($hdr, 0, 64)
         if ($read -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
             throw "$Label does not have a valid MZ executable header."
@@ -92,7 +91,7 @@ function Assert-PeMachine([string]$Path, [uint16]$ExpectedMachine, [string]$Labe
             throw "$Label has an invalid PE header offset ($peOff)."
         }
         [void]$fs.Seek($peOff, [System.IO.SeekOrigin]::Begin)
-        $pe = New-Object byte[] 6
+        $pe = [byte[]]::new(6)
         $peRead = $fs.Read($pe, 0, 6)
         if ($peRead -lt 6 -or $pe[0] -ne 0x50 -or $pe[1] -ne 0x45 -or $pe[2] -ne 0 -or $pe[3] -ne 0) {
             throw "$Label does not have a valid PE signature."
@@ -111,7 +110,7 @@ function Test-FgdHeaderHasAsn([string]$Path) {
     $fs = [System.IO.File]::OpenRead($Path)
     try {
         if ($fs.Length -lt 64) { return $false }
-        $h = New-Object byte[] 64
+        $h = [byte[]]::new(64)
         if ($fs.Read($h, 0, 64) -lt 64) { return $false }
         if ($h[0] -ne 0x46 -or $h[1] -ne 0x47 -or $h[2] -ne 0x44) { return $false }
         if ($h[3] -lt 2) { return $false }
@@ -154,7 +153,6 @@ function Invoke-GitHubJson([string]$Uri) {
     }
 }
 
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 $stageDir = Join-Path $BinDir ".stage-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
@@ -238,11 +236,8 @@ try {
                     try {
                         Assert-PeMachine -Path $fletchTarget -ExpectedMachine $expectedPeMachine -Label "Cached fletch.exe ($fletchArch)"
                         if ($canExecTarget) {
-                            $prevEap = $ErrorActionPreference
-                            $ErrorActionPreference = "Continue"
                             $fletchVerOut = @(& $fletchTarget --version 2>&1)
                             $fletchVerCode = $LASTEXITCODE
-                            $ErrorActionPreference = $prevEap
                             $fletchVerLine = [string]($fletchVerOut | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
                             if ($fletchVerCode -eq 0 -and (-not [string]::IsNullOrWhiteSpace($fletchVerLine))) {
                                 $fletchExeSha = $candExeSha
@@ -281,11 +276,8 @@ try {
         Assert-PeMachine -Path $fletchTarget -ExpectedMachine $expectedPeMachine -Label "Extracted fletch.exe ($fletchArch)"
 
         if ($canExecTarget) {
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
             $fletchVerOut = @(& $fletchTarget --version 2>&1)
             $fletchVerCode = $LASTEXITCODE
-            $ErrorActionPreference = $prevEap
             $fletchVerLine = [string]($fletchVerOut | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
             if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($fletchVerLine)) {
                 throw "Extracted fletch.exe failed self-check (--version exit code $fletchVerCode)."
@@ -334,11 +326,8 @@ try {
                     $candFgdSha = (Get-FileHash -Path $fgdOut -Algorithm SHA256).Hash.ToLowerInvariant()
                     if ($candFgdSha -ieq [string]$prevFgdFile.sha256) {
                         if ($canExecTarget) {
-                            $prevEap = $ErrorActionPreference
-                            $ErrorActionPreference = "Continue"
                             $cachedInspectLines = @(& $fletchExecForGeo geodata inspect $fgdOut 2>&1)
                             $cachedInspectCode = $LASTEXITCODE
-                            $ErrorActionPreference = $prevEap
                             $cachedInspectText = ($cachedInspectLines | ForEach-Object { [string]$_ }) -join "`n"
                             if ($cachedInspectCode -eq 0 -and ($cachedInspectText -match '"has_asn"\s*:\s*true')) {
                                 $fgdFileSha = $candFgdSha
@@ -385,19 +374,13 @@ try {
             Write-Host "Downloading fletch.fgd.zst ($($rulesRel.tag_name))..."
             Invoke-WebRequest -Uri $zstAsset.browser_download_url -OutFile $zstPath -Headers @{ "User-Agent" = "dart-build" }
             Assert-Sha256 $zstPath $zstSha
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
             $unpackLines = @(& $fletchExecForGeo geodata unpack $zstPath -o $fgdOut 2>&1)
             $unpackCode = $LASTEXITCODE
-            $ErrorActionPreference = $prevEap
             if ($unpackLines) { Write-Host ($unpackLines -join "`n") }
             if ($unpackCode -ne 0) { throw "fletch geodata unpack failed (exit code $unpackCode)." }
 
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
             $inspectLines = @(& $fletchExecForGeo geodata inspect $fgdOut 2>&1)
             $inspectCode = $LASTEXITCODE
-            $ErrorActionPreference = $prevEap
             $inspectText = ($inspectLines | ForEach-Object { [string]$_ }) -join "`n"
             if ($inspectCode -ne 0 -or ($inspectText -notmatch '"has_asn"\s*:\s*true')) {
                 throw "Unpacked fletch.fgd failed geodata inspect verification (exit code $inspectCode, requires has_asn=true)."

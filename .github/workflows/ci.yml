@@ -45,6 +45,9 @@ jobs:
             fletch_arch: arm64
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
     permissions:
       contents: read
     steps:
@@ -75,7 +78,6 @@ jobs:
             fletch-bin-${{ matrix.fletch_arch }}-
 
       - name: Sync bundled Fletch (${{ matrix.fletch_arch }}) and GeoData
-        shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-core.ps1 -Arch ${{ matrix.fletch_arch }}
@@ -87,5 +89,4 @@ jobs:
         run: dotnet publish src/Dart.App/Dart.App.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:Platform=${{ matrix.platform }} -p:EnableNativeAot=true -o publish/aot
 
       - name: Run WinUI 3 UI self-test (NativeAOT binary)
-        shell: pwsh
         run: ./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe

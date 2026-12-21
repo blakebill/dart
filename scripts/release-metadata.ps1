@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 param(
     [string]$ReleaseDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "release"),
     [string]$Version = "3.2.0",
@@ -47,7 +48,7 @@ if ((-not $NoBundleCore) -and (Test-Path $manifestPath)) {
     }
 }
 
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $metaComponent = [ordered]@{
     type = "application"
     name = "dart"

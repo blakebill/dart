@@ -1,19 +1,18 @@
+#Requires -Version 7.0
 param(
     [string]$SourceDir = "",
     [string]$OutputPath = "",
-    [string]$RulesRepo = $(if ($env:FLETCH_RULES_REPO) { $env:FLETCH_RULES_REPO } else { "blakebill/fletch-rules" }),
+    [string]$RulesRepo = ($env:FLETCH_RULES_REPO ? $env:FLETCH_RULES_REPO : "blakebill/fletch-rules"),
     [string]$GitHubToken = "",
     [string]$FletchExePath = "",
     [switch]$Download
 )
 
 $ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $false
 $ProgressPreference = "SilentlyContinue"
-try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-} catch { }
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$FletchExe = if (-not [string]::IsNullOrWhiteSpace($FletchExePath)) { $FletchExePath } else { Join-Path $RepoRoot "bin\fletch\fletch.exe" }
+$FletchExe = -not [string]::IsNullOrWhiteSpace($FletchExePath) ? $FletchExePath : (Join-Path $RepoRoot "bin\fletch\fletch.exe")
 
 if (-not (Test-Path $FletchExe)) {
     throw "Fletch core binary not found: $FletchExe"
@@ -39,7 +38,7 @@ function Get-Sha256FromSumsAsset($release, $assetName) {
     $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" -or $_.name -eq "SHA256SUMS" } | Select-Object -First 1
     if (-not $sumsAsset) { return $null }
     try {
-        $resp = Invoke-WebRequest -Uri $sumsAsset.browser_download_url -UseBasicParsing -Headers @{ "User-Agent" = "dart-build" }
+        $resp = Invoke-WebRequest -Uri $sumsAsset.browser_download_url -Headers @{ "User-Agent" = "dart-build" }
         foreach ($line in ([string]$resp.Content -split "`r?`n")) {
             $trimmed = $line.Trim()
             if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
@@ -65,12 +64,8 @@ function Assert-Sha256($path, $expected) {
 
 function Invoke-FletchNative {
     param([string[]]$FletchArgs)
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
     $lines = @(& $FletchExe @FletchArgs 2>&1)
-    $code = $LASTEXITCODE
-    $ErrorActionPreference = $prevEap
-    return [pscustomobject]@{ ExitCode = $code; Output = $lines }
+    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $lines }
 }
 
 $hasLocalGeoIp = $false

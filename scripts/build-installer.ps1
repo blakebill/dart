@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 param(
     [string]$Version = "",
     [string]$Arch = "",
@@ -17,12 +18,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $false
 $ProgressPreference = "SilentlyContinue"
 $useNativeAot = -not $CoreClr
 
 $hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -ieq "ARM64")
-$hostArch = if ($hostIsArm64) { "arm64" } else { "x64" }
-$rawArch = if (-not [string]::IsNullOrWhiteSpace($Arch)) { $Arch.Trim().ToLowerInvariant() } else { $hostArch }
+$hostArch = $hostIsArm64 ? "arm64" : "x64"
+$rawArch = -not [string]::IsNullOrWhiteSpace($Arch) ? $Arch.Trim().ToLowerInvariant() : $hostArch
 switch ($rawArch) {
     { $_ -in @("x64", "amd64", "x86_64", "win-x64") } {
         $archNorm = "x64"
@@ -62,7 +64,7 @@ function Assert-PeMachine {
     $fs = [System.IO.File]::OpenRead($Path)
     try {
         if ($fs.Length -lt 64) { throw "$Label is too small to be a valid PE executable." }
-        $hdr = New-Object byte[] 64
+        $hdr = [byte[]]::new(64)
         $read = $fs.Read($hdr, 0, 64)
         if ($read -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
             throw "$Label does not have a valid MZ executable header."
@@ -72,7 +74,7 @@ function Assert-PeMachine {
             throw "$Label has an invalid PE header offset ($peOff)."
         }
         [void]$fs.Seek($peOff, [System.IO.SeekOrigin]::Begin)
-        $pe = New-Object byte[] 6
+        $pe = [byte[]]::new(6)
         $peRead = $fs.Read($pe, 0, 6)
         if ($peRead -lt 6 -or $pe[0] -ne 0x50 -or $pe[1] -ne 0x45 -or $pe[2] -ne 0 -or $pe[3] -ne 0) {
             throw "$Label does not have a valid PE signature."
@@ -92,7 +94,7 @@ function Test-FgdHeaderHasAsn {
     $fs = [System.IO.File]::OpenRead($Path)
     try {
         if ($fs.Length -lt 64) { return $false }
-        $h = New-Object byte[] 64
+        $h = [byte[]]::new(64)
         if ($fs.Read($h, 0, 64) -lt 64) { return $false }
         if ($h[0] -ne 0x46 -or $h[1] -ne 0x47 -or $h[2] -ne 0x44) { return $false }
         if ($h[3] -lt 2) { return $false }
@@ -239,11 +241,8 @@ if ($BuildFletch) {
         $localGitRev = ""
         $gitCmd = Get-Command "git" -ErrorAction SilentlyContinue
         if ($gitCmd) {
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
             $revLines = @(& git rev-parse --short HEAD 2>$null)
             $revCode = $LASTEXITCODE
-            $ErrorActionPreference = $prevEap
             $revOut = [string]($revLines | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
             if ($revCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($revOut)) {
                 $localGitRev = $revOut.Trim()
@@ -290,11 +289,8 @@ if (-not (Test-Path $FletchExe)) {
 Assert-PeMachine -Path $FletchExe -ExpectedMachine $expectedPeMachine -Label "Bundled fletch.exe ($fletchArch)"
 
 if ($canExecTarget) {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
     $fletchVerLines = @(& $FletchExe --version 2>&1)
     $fletchVerCode = $LASTEXITCODE
-    $ErrorActionPreference = $prevEap
     $fletchVerRaw = [string]($fletchVerLines | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
     if ($fletchVerCode -ne 0 -or [string]::IsNullOrWhiteSpace($fletchVerRaw)) {
         throw "Bundled fletch.exe failed self-check (--version exit code $fletchVerCode)."
@@ -369,11 +365,8 @@ if ($fetchedViaScript -and (-not $needBuildFgd)) {
     $fgdVerified = $true
 } elseif (-not $needBuildFgd) {
     if ($canExecTarget) {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
         $inspectLines = @(& $FletchExe geodata inspect $FletchFgd 2>&1)
         $inspectCode = $LASTEXITCODE
-        $ErrorActionPreference = $prevEap
         $inspectText = ($inspectLines | ForEach-Object { [string]$_ }) -join "`n"
         if ($inspectCode -ne 0) {
             $needBuildFgd = $true
@@ -418,11 +411,8 @@ if (-not (Test-Path $FletchFgd)) {
 }
 if (-not $fgdVerified) {
     if ($canExecTarget) {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
         $finalInspectLines = @(& $FletchExe geodata inspect $FletchFgd 2>&1)
         $finalInspectCode = $LASTEXITCODE
-        $ErrorActionPreference = $prevEap
         $finalInspectText = ($finalInspectLines | ForEach-Object { [string]$_ }) -join "`n"
         if ($finalInspectCode -ne 0 -or ($finalInspectText -notmatch '"has_asn"\s*:\s*true')) {
             throw "Bundled fletch.fgd failed integrity check (exit=$finalInspectCode, requires has_asn=true). Run scripts/build-fgd.ps1 -Download to refresh."
@@ -478,85 +468,12 @@ Write-Host "[4/6] Creating portable archives ($rid, no-core & bundled)..." -Fore
 if (Test-Path $ReleaseDir) { Remove-Item -Recurse -Force $ReleaseDir }
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
-# Use .NET ZipFile directly instead of Compress-Archive (avoids Microsoft.PowerShell.Archive's
-# module-scoped Write-Progress IndexOutOfRangeException crash and is faster)
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-function New-ZipArchive {
-    param([string]$SourceDir, [string]$DestinationPath)
-    if (Test-Path $DestinationPath) { Remove-Item -Force $DestinationPath }
-    [System.IO.Compression.ZipFile]::CreateFromDirectory(
-        $SourceDir,
-        $DestinationPath,
-        [System.IO.Compression.CompressionLevel]::Optimal,
-        $false
-    )
-}
-
-# 4a. Clean portable archive without pre-bundled Fletch core or GeoData
-$portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid-nocore.zip"
-New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableNoCoreZip
-
-# 4b. Bundle bin/ (Fletch core + pre-compiled unified 4-in-1 fletch.fgd; pass -NoBundleCore to omit bundled core)
-if ((-not $NoBundleCore) -and (Test-Path $BinDir)) {
-    $destBin = Join-Path $PublishDir "bin"
-    New-Item -ItemType Directory -Force -Path $destBin | Out-Null
-
-    $manifestSrc = Join-Path $BinDir "manifest.json"
-    if (Test-Path $manifestSrc) {
-        $manifestDest = Join-Path $destBin "manifest.json"
-        try {
-            $parsedManifest = Get-Content -Path $manifestSrc -Raw -Encoding UTF8 | ConvertFrom-Json
-            $filteredComponents = @()
-            foreach ($comp in @($parsedManifest.components)) {
-                if (-not $comp) { continue }
-                $isMihomoComp = ($comp.name -eq "mihomo") -or
-                                ($comp.name -like "meta-rules-dat*") -or
-                                ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
-                if (-not $isMihomoComp) {
-                    $filteredComponents += $comp
-                }
-            }
-            $filteredFiles = @()
-            foreach ($fe in @($parsedManifest.files)) {
-                if (-not $fe) { continue }
-                if (-not ([string]$fe.path).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase)) {
-                    $filteredFiles += $fe
-                }
-            }
-            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-            $filteredJson = (([ordered]@{
-                schemaVersion = 1
-                components = $filteredComponents
-                files = $filteredFiles
-            } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
-            [System.IO.File]::WriteAllText($manifestDest, $filteredJson, $utf8NoBom)
-        } catch {
-            Copy-Item -Path $manifestSrc -Destination $manifestDest -Force
-        }
-    }
-
-    if ((Test-Path $FletchExe) -or (Test-Path $FletchFgd)) {
-        $destFletch = Join-Path $destBin "fletch"
-        New-Item -ItemType Directory -Force -Path $destFletch | Out-Null
-        if (Test-Path $FletchExe) {
-            Copy-Item -Path $FletchExe -Destination (Join-Path $destFletch "fletch.exe") -Force
-        }
-        if (Test-Path $FletchFgd) {
-            Copy-Item -Path $FletchFgd -Destination (Join-Path $destFletch "fletch.fgd") -Force
-        }
-    }
-}
-
-# 4c. Full portable archive (with bundled core unless -NoBundleCore was specified)
-if (-not $NoBundleCore) {
-    $portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid.zip"
-    New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableZip
-}
-
+# Resolve Velopack CLI early and prefetch previous release in parallel with portable ZIP compression
+$useLocalTool = $false
+$globalVpk = $null
+$deltaJob = $null
+$deltaStageDir = Join-Path $ReleaseDir ".delta-stage"
 if (-not $PortableOnly) {
-    Write-Host "[5/6] Building Velopack installer and delta packages (channel=$velopackChannel, runtime=$rid)..." -ForegroundColor Yellow
-
-    $useLocalTool = $false
     $globalVpk = Get-Command "vpk" -ErrorAction SilentlyContinue
     if (Test-Path (Join-Path $RepoRoot "dotnet-tools.json")) {
         Push-Location $RepoRoot
@@ -572,77 +489,210 @@ if (-not $PortableOnly) {
     if (-not $useLocalTool -and -not $globalVpk) {
         throw "Velopack CLI (vpk) not found. Run 'dotnet tool restore' or 'dotnet tool install -g vpk'."
     }
-
-    function Invoke-Vpk {
-        param([string[]]$VpkArgs)
-        if ($useLocalTool) {
-            Push-Location $RepoRoot
-            try {
-                & dotnet tool run vpk -- @VpkArgs
-            } finally {
-                Pop-Location
-            }
-        } else {
-            & $globalVpk.Source @VpkArgs
-        }
-    }
-
-    # Download previous Velopack release (if one exists) so vpk pack can compute delta patches
-    $preExistingNupkgs = @()
     if (-not $SkipDeltaDownload -and -not [string]::IsNullOrWhiteSpace($PreviousReleaseRepo)) {
-        Write-Host "  Checking previous Velopack release from $PreviousReleaseRepo (channel=$velopackChannel) for delta generation..." -ForegroundColor DarkGray
-        $dlArgs = @("download", "github", "--repoUrl", $PreviousReleaseRepo, "--channel", $velopackChannel, "--outputDir", $ReleaseDir)
+        New-Item -ItemType Directory -Force -Path $deltaStageDir | Out-Null
+        $dlArgs = @("download", "github", "--repoUrl", $PreviousReleaseRepo, "--channel", $velopackChannel, "--outputDir", $deltaStageDir)
         if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) {
             $dlArgs += @("--token", $GitHubToken)
         }
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        Invoke-Vpk -VpkArgs $dlArgs
-        $dlCode = $LASTEXITCODE
-        $ErrorActionPreference = $prevEap
-
-        if ($dlCode -eq 0) {
-            $preExistingNupkgs = @(Get-ChildItem -Path $ReleaseDir -Filter "*.nupkg" -File | Select-Object -ExpandProperty Name)
-            Write-Host ("  Fetched prior release packages ({0} file(s)); delta patch will be generated." -f $preExistingNupkgs.Count) -ForegroundColor DarkGray
-        } else {
-            Write-Host "  No prior Velopack release found (expected for first Velopack release); building full package only." -ForegroundColor DarkGray
-        }
+        Write-Host "  Prefetching previous Velopack release from $PreviousReleaseRepo (channel=$velopackChannel) in parallel..." -ForegroundColor DarkGray
+        $vpkSource = $globalVpk ? $globalVpk.Source : ""
+        $deltaJob = Start-ThreadJob -ScriptBlock {
+            param([bool]$UseLocal, [string]$VpkExe, [string]$RootDir, [string[]]$ArgsList)
+            $ErrorActionPreference = "Continue"
+            $PSNativeCommandUseErrorActionPreference = $false
+            if ($UseLocal) {
+                Push-Location $RootDir
+                try {
+                    $out = @(& dotnet tool run vpk -- @ArgsList 2>&1)
+                    $code = $LASTEXITCODE
+                } finally {
+                    Pop-Location
+                }
+            } else {
+                $out = @(& $VpkExe @ArgsList 2>&1)
+                $code = $LASTEXITCODE
+            }
+            return [pscustomobject]@{ ExitCode = $code; Output = $out }
+        } -ArgumentList @($useLocalTool, $vpkSource, $RepoRoot, $dlArgs)
     }
+}
 
-    $packArgs = @(
-        "pack",
-        "--packId", "Dart",
-        "--packVersion", $Version,
-        "--packDir", $PublishDir,
-        "--packTitle", "Dart Network Control",
-        "--packAuthors", "blakebill",
-        "--mainExe", "Dart.exe",
-        "--icon", $IconPath,
-        "--channel", $velopackChannel,
-        "--runtime", $rid,
-        "--shortcuts", "Desktop,StartMenuRoot",
-        "--noPortable",
-        "--outputDir", $ReleaseDir
+# Use .NET ZipFile directly instead of Compress-Archive (avoids Microsoft.PowerShell.Archive's
+# module-scoped Write-Progress IndexOutOfRangeException crash and is faster)
+function New-ZipArchive {
+    param([string]$SourceDir, [string]$DestinationPath)
+    if (Test-Path $DestinationPath) { Remove-Item -Force $DestinationPath }
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $SourceDir,
+        $DestinationPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
     )
-    Invoke-Vpk -VpkArgs $packArgs
-    if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE." }
+}
 
-    # Remove downloaded prior-version .nupkg files so release/ only contains artifacts for $Version
-    foreach ($oldPkg in $preExistingNupkgs) {
-        if ($oldPkg -notlike "Dart-$Version-*.nupkg") {
-            $oldPath = Join-Path $ReleaseDir $oldPkg
-            if (Test-Path $oldPath) {
-                Remove-Item -Force $oldPath
+function Add-DirectoryToZipArchive {
+    param([string]$ZipPath, [string]$BaseDir, [string]$SubDir)
+    if (-not (Test-Path $SubDir)) { return }
+    $zip = [System.IO.Compression.ZipFile]::Open($ZipPath, [System.IO.Compression.ZipArchiveMode]::Update)
+    try {
+        foreach ($file in (Get-ChildItem -Path $SubDir -Recurse -File | Sort-Object FullName)) {
+            $entryName = [System.IO.Path]::GetRelativePath($BaseDir, $file.FullName) -replace '\\', '/'
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip,
+                $file.FullName,
+                $entryName,
+                [System.IO.Compression.CompressionLevel]::Optimal
+            )
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+try {
+    # 4a. Clean portable archive without pre-bundled Fletch core or GeoData
+    $portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid-nocore.zip"
+    New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableNoCoreZip
+
+    # 4b. Bundle bin/ (Fletch core + pre-compiled unified 4-in-1 fletch.fgd; pass -NoBundleCore to omit bundled core)
+    if ((-not $NoBundleCore) -and (Test-Path $BinDir)) {
+        $destBin = Join-Path $PublishDir "bin"
+        New-Item -ItemType Directory -Force -Path $destBin | Out-Null
+
+        $manifestSrc = Join-Path $BinDir "manifest.json"
+        if (Test-Path $manifestSrc) {
+            $manifestDest = Join-Path $destBin "manifest.json"
+            try {
+                $parsedManifest = Get-Content -Path $manifestSrc -Raw -Encoding UTF8 | ConvertFrom-Json
+                $filteredComponents = @()
+                foreach ($comp in @($parsedManifest.components)) {
+                    if (-not $comp) { continue }
+                    $isMihomoComp = ($comp.name -eq "mihomo") -or
+                                    ($comp.name -like "meta-rules-dat*") -or
+                                    ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
+                    if (-not $isMihomoComp) {
+                        $filteredComponents += $comp
+                    }
+                }
+                $filteredFiles = @()
+                foreach ($fe in @($parsedManifest.files)) {
+                    if (-not $fe) { continue }
+                    if (-not ([string]$fe.path).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase)) {
+                        $filteredFiles += $fe
+                    }
+                }
+                $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+                $filteredJson = (([ordered]@{
+                    schemaVersion = 1
+                    components = $filteredComponents
+                    files = $filteredFiles
+                } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
+                [System.IO.File]::WriteAllText($manifestDest, $filteredJson, $utf8NoBom)
+            } catch {
+                Copy-Item -Path $manifestSrc -Destination $manifestDest -Force
+            }
+        }
+
+        if ((Test-Path $FletchExe) -or (Test-Path $FletchFgd)) {
+            $destFletch = Join-Path $destBin "fletch"
+            New-Item -ItemType Directory -Force -Path $destFletch | Out-Null
+            if (Test-Path $FletchExe) {
+                Copy-Item -Path $FletchExe -Destination (Join-Path $destFletch "fletch.exe") -Force
+            }
+            if (Test-Path $FletchFgd) {
+                Copy-Item -Path $FletchFgd -Destination (Join-Path $destFletch "fletch.fgd") -Force
             }
         }
     }
 
-    # Remove Velopack's duplicate portable zip and internal CLI upload state file
-    foreach ($extraFile in @("Dart-$velopackChannel-Portable.zip", "assets.$velopackChannel.json")) {
-        $extraPath = Join-Path $ReleaseDir $extraFile
-        if (Test-Path $extraPath) {
-            Remove-Item -Force $extraPath
+    # 4c. Full portable archive (copy nocore.zip and append bin/* incrementally to avoid re-compressing WinAppSDK)
+    if (-not $NoBundleCore) {
+        $portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid.zip"
+        Copy-Item -Path $portableNoCoreZip -Destination $portableZip -Force
+        Add-DirectoryToZipArchive -ZipPath $portableZip -BaseDir $PublishDir -SubDir (Join-Path $PublishDir "bin")
+    }
+
+    if (-not $PortableOnly) {
+        Write-Host "[5/6] Building Velopack installer and delta packages (channel=$velopackChannel, runtime=$rid)..." -ForegroundColor Yellow
+
+        function Invoke-Vpk {
+            param([string[]]$VpkArgs)
+            if ($useLocalTool) {
+                Push-Location $RepoRoot
+                try {
+                    & dotnet tool run vpk -- @VpkArgs
+                } finally {
+                    Pop-Location
+                }
+            } else {
+                & $globalVpk.Source @VpkArgs
+            }
         }
+
+        # Collect parallel Velopack prior-release prefetch result for delta patch generation
+        $preExistingNupkgs = @()
+        if ($deltaJob) {
+            $dlResult = Receive-Job -Job $deltaJob -Wait -AutoRemoveJob
+            $deltaJob = $null
+            if ($dlResult -and $dlResult.Output) {
+                $dlResult.Output | ForEach-Object { Write-Host $_ }
+            }
+            if ($dlResult -and $dlResult.ExitCode -eq 0 -and (Test-Path $deltaStageDir)) {
+                $preExistingNupkgs = @(Get-ChildItem -Path $deltaStageDir -Filter "*.nupkg" -File | Select-Object -ExpandProperty Name)
+                foreach ($stagedItem in (Get-ChildItem -Path $deltaStageDir -File)) {
+                    Move-Item -Path $stagedItem.FullName -Destination (Join-Path $ReleaseDir $stagedItem.Name) -Force
+                }
+                Write-Host ("  Fetched prior release packages ({0} file(s)); delta patch will be generated." -f $preExistingNupkgs.Count) -ForegroundColor DarkGray
+            } else {
+                Write-Host "  No prior Velopack release found (expected for first Velopack release); building full package only." -ForegroundColor DarkGray
+            }
+            if (Test-Path $deltaStageDir) { Remove-Item -Recurse -Force $deltaStageDir -ErrorAction SilentlyContinue }
+        }
+
+        $packArgs = @(
+            "pack",
+            "--packId", "Dart",
+            "--packVersion", $Version,
+            "--packDir", $PublishDir,
+            "--packTitle", "Dart Network Control",
+            "--packAuthors", "blakebill",
+            "--mainExe", "Dart.exe",
+            "--icon", $IconPath,
+            "--channel", $velopackChannel,
+            "--runtime", $rid,
+            "--shortcuts", "Desktop,StartMenuRoot",
+            "--noPortable",
+            "--outputDir", $ReleaseDir
+        )
+        Invoke-Vpk -VpkArgs $packArgs
+        if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE." }
+
+        # Remove downloaded prior-version .nupkg files so release/ only contains artifacts for $Version
+        foreach ($oldPkg in $preExistingNupkgs) {
+            if ($oldPkg -notlike "Dart-$Version-*.nupkg") {
+                $oldPath = Join-Path $ReleaseDir $oldPkg
+                if (Test-Path $oldPath) {
+                    Remove-Item -Force $oldPath
+                }
+            }
+        }
+
+        # Remove Velopack's duplicate portable zip and internal CLI upload state file
+        foreach ($extraFile in @("Dart-$velopackChannel-Portable.zip", "assets.$velopackChannel.json")) {
+            $extraPath = Join-Path $ReleaseDir $extraFile
+            if (Test-Path $extraPath) {
+                Remove-Item -Force $extraPath
+            }
+        }
+    }
+} finally {
+    if ($deltaJob) {
+        Stop-Job -Job $deltaJob -ErrorAction SilentlyContinue
+        Remove-Job -Job $deltaJob -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $deltaStageDir) {
+        Remove-Item -Recurse -Force $deltaStageDir -ErrorAction SilentlyContinue
     }
 }
 

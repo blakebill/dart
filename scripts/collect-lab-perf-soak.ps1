@@ -1,9 +1,10 @@
+#Requires -Version 7.0
 <#
 .SYNOPSIS
     Opt-in, strictly read-only lab performance and soak telemetry collector for Dart Network Control (Sections 5.2 & 5.3).
 
 .DESCRIPTION
-    Supports two lab modes compatible with Windows PowerShell 5.1:
+    Supports two lab modes on PowerShell 7+ (pwsh):
       - SoakTelemetry    : Periodically samples Dart (GUI) and fletch (kernel) process CPU, WorkingSet,
                            PrivateBytes, Handles, Threads, and optional read-only Clash API connection counts
                            over a 24-72h soak window, outputting CSV and a Markdown summary.
@@ -16,10 +17,10 @@
       - NEVER reads from or writes to %APPDATA%\Dart\.
 
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\collect-lab-perf-soak.ps1 -Mode SoakTelemetry -DurationHours 24 -IntervalSeconds 30 -OutputDir C:\Temp\dart-soak
+    pwsh -NoProfile -File scripts\collect-lab-perf-soak.ps1 -Mode SoakTelemetry -DurationHours 24 -IntervalSeconds 30 -OutputDir C:\Temp\dart-soak
 
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\collect-lab-perf-soak.ps1 -Mode DataPlaneSummary -OutputDir C:\Temp\dart-dataplane
+    pwsh -NoProfile -File scripts\collect-lab-perf-soak.ps1 -Mode DataPlaneSummary -OutputDir C:\Temp\dart-dataplane
 #>
 param(
     [ValidateSet("SoakTelemetry", "DataPlaneSummary")]
@@ -47,7 +48,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 function Write-Info {
     param([string]$Message)
@@ -233,8 +234,8 @@ function Invoke-SoakTelemetryMode {
 
     $prevCpuByPid = @{}
     $roleSeries = @{
-        "gui"    = New-Object System.Collections.ArrayList
-        "kernel" = New-Object System.Collections.ArrayList
+        "gui"    = [System.Collections.Generic.List[object]]::new()
+        "kernel" = [System.Collections.Generic.List[object]]::new()
     }
     $targets = @(
         @{ Role = "gui"; Name = "Dart" },
@@ -249,7 +250,7 @@ function Invoke-SoakTelemetryMode {
         $nowUtc = [DateTimeOffset]::UtcNow.ToString("O")
         $elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 3)
         $apiSnap = Read-ClashApiConnectionsSnapshot -Port $ClashApiPort -Secret $ClashApiSecret
-        $lines = New-Object System.Collections.Generic.List[string]
+        $lines = [System.Collections.Generic.List[string]]::new()
 
         foreach ($t in $targets) {
             $role = $t.Role
@@ -331,7 +332,7 @@ function Invoke-SoakTelemetryMode {
         }
     }
 
-    $md = New-Object System.Text.StringBuilder
+    $md = [System.Text.StringBuilder]::new()
     [void]$md.AppendLine("# Dart Section 5.3 Soak Telemetry Summary")
     [void]$md.AppendLine("")
     [void]$md.AppendLine(("- **OS**: {0}" -f $envObj.osVersion))
@@ -381,7 +382,7 @@ function Invoke-DataPlaneSummaryMode {
                   "ThroughputDownMbps,ThroughputUpMbps,ConnectLatencyMs,TtfbMs,DnsQueryMs," +
                   "UdpLossPct,UdpJitterMs,FailureCount,TotalOps,DropoutMs,InterruptedConns," +
                   "KernelCpuPct,KernelMemMB,KernelHandles,GuiRespMs,Notes"
-        $sb = New-Object System.Text.StringBuilder
+        $sb = [System.Text.StringBuilder]::new()
         [void]$sb.AppendLine($header)
 
         $matrix = @(
@@ -432,7 +433,7 @@ function Invoke-DataPlaneSummaryMode {
     }
 
     $groups = $rows | Group-Object -Property { "{0}|{1}|{2}" -f $_.Topology, $_.ProxyMode, $_.Scenario } | Sort-Object Name
-    $md = New-Object System.Text.StringBuilder
+    $md = [System.Text.StringBuilder]::new()
     [void]$md.AppendLine("# Dart Section 5.2 Isolated LAN Data-Plane Summary")
     [void]$md.AppendLine("")
     [void]$md.AppendLine(("- **Source CSV**: ``{0}`` ({1} total rows, 0 rows dropped)" -f (Resolve-Path -LiteralPath $InputCsvPath).Path, $rows.Count))
@@ -448,12 +449,12 @@ function Invoke-DataPlaneSummaryMode {
         $pmode = $parts[1]
         $scen = $parts[2]
 
-        $downList = New-Object System.Collections.Generic.List[double]
-        $ttfbList = New-Object System.Collections.Generic.List[double]
-        $dnsList = New-Object System.Collections.Generic.List[double]
-        $lossList = New-Object System.Collections.Generic.List[double]
-        $cpuList = New-Object System.Collections.Generic.List[double]
-        $memList = New-Object System.Collections.Generic.List[double]
+        $downList = [System.Collections.Generic.List[double]]::new()
+        $ttfbList = [System.Collections.Generic.List[double]]::new()
+        $dnsList = [System.Collections.Generic.List[double]]::new()
+        $lossList = [System.Collections.Generic.List[double]]::new()
+        $cpuList = [System.Collections.Generic.List[double]]::new()
+        $memList = [System.Collections.Generic.List[double]]::new()
 
         $failOps = 0L
         $totalOps = 0L

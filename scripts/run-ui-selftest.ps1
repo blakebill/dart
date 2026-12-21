@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 param(
     [string]$ExePath = "",
     [string]$Arch = "",
@@ -6,11 +7,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $false
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 $hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -ieq "ARM64")
-$hostArch = if ($hostIsArm64) { "arm64" } else { "x64" }
-$rawArch = if (-not [string]::IsNullOrWhiteSpace($Arch)) { $Arch.Trim().ToLowerInvariant() } else { $hostArch }
+$hostArch = $hostIsArm64 ? "arm64" : "x64"
+$rawArch = -not [string]::IsNullOrWhiteSpace($Arch) ? $Arch.Trim().ToLowerInvariant() : $hostArch
 switch ($rawArch) {
     { $_ -in @("x64", "amd64", "x86_64", "win-x64") } {
         $msbuildPlatform = "x64"
@@ -58,10 +60,7 @@ try {
     $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
     if (-not $exited) {
         try {
-            $prevEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
             & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-Null
-            $ErrorActionPreference = $prevEap
         } catch { }
         try {
             if (-not $proc.HasExited) { $proc.Kill() }

@@ -9,6 +9,9 @@ permissions:
 jobs:
   verify-fgd:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - name: Checkout Dart repository
         uses: actions/checkout@v7
@@ -16,13 +19,11 @@ jobs:
           persist-credentials: false
 
       - name: Download Fletch binary and prebuilt fletch.fgd
-        shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-core.ps1
 
       - name: Verify fletch.fgd integrity (fallback download from blakebill/fletch-rules)
-        shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

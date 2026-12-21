@@ -3149,33 +3149,41 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             }
         }
 
+        using var readersReady = new CountdownEvent(3);
         var readers = new Task[]
         {
-            Task.Run(() =>
+            Task.Factory.StartNew(() =>
             {
-                while (Volatile.Read(ref stopReaders) == 0)
+                readersReady.Signal();
+                while (Volatile.Read(ref stopReaders) == 0 || Volatile.Read(ref configSnapCount) < 16)
                 {
                     VerifyConfig(store.CaptureConfigBuildSnapshot());
                     Interlocked.Increment(ref configSnapCount);
+                    Thread.Yield();
                 }
-            }),
-            Task.Run(() =>
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default),
+            Task.Factory.StartNew(() =>
             {
-                while (Volatile.Read(ref stopReaders) == 0)
+                readersReady.Signal();
+                while (Volatile.Read(ref stopReaders) == 0 || Volatile.Read(ref configSnapCount) < 16)
                 {
                     VerifyConfig(store.CaptureConfigBuildSnapshot());
                     Interlocked.Increment(ref configSnapCount);
+                    Thread.Yield();
                 }
-            }),
-            Task.Run(() =>
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default),
+            Task.Factory.StartNew(() =>
             {
-                while (Volatile.Read(ref stopReaders) == 0)
+                readersReady.Signal();
+                while (Volatile.Read(ref stopReaders) == 0 || Volatile.Read(ref desiredSnapCount) < 16)
                 {
                     VerifyDesired(store.CaptureDesiredStateInputs());
                     Interlocked.Increment(ref desiredSnapCount);
+                    Thread.Yield();
                 }
-            })
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)
         };
+        Assert.True(readersReady.Wait(TimeSpan.FromSeconds(10)), "Timed out waiting for concurrent snapshot reader threads to start.");
 
         // 36 rapid interleaved writes across CustomNodes (enable/disable + rename), LocalRules, CustomRuleSets,
         // Settings, SelectedNode, Subscription content, plus fault-injected save rollbacks

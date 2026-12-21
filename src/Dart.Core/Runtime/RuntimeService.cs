@@ -6,7 +6,7 @@ using Dart.Core.SystemIntegration;
 using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using Fu = Dart.Core.Storage.FileUtils;
 using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 

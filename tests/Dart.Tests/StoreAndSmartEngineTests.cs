@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
+using Dart.Core.Services;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
@@ -521,7 +522,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         File.WriteAllText(evilBin, "stub");
         File.WriteAllText(outsideCfg, "mixed-port: 7890");
 
-        Assert.True(Dart.Core.Runtime.ElevatedTunHelperServer.ValidateStartRequest(new Dart.Core.Runtime.TunHelperStartRequest
+        Assert.True(Dart.Core.Runtime.ElevatedTunHelperServer.ValidateStartRequest(new Dart.Core.Models.TunHelperStartRequest
         {
             BinPath = validBin,
             ConfigYamlPath = validCfg,
@@ -530,7 +531,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             EnableTun = true
         }, out _));
 
-        Assert.False(Dart.Core.Runtime.ElevatedTunHelperServer.ValidateStartRequest(new Dart.Core.Runtime.TunHelperStartRequest
+        Assert.False(Dart.Core.Runtime.ElevatedTunHelperServer.ValidateStartRequest(new Dart.Core.Models.TunHelperStartRequest
         {
             BinPath = retiredBin,
             ConfigYamlPath = validCfg,
@@ -539,7 +540,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             EnableTun = true
         }, out _));
 
-        Assert.False(Dart.Core.Runtime.ElevatedTunHelperServer.ValidateStartRequest(new Dart.Core.Runtime.TunHelperStartRequest
+        Assert.False(Dart.Core.Runtime.ElevatedTunHelperServer.ValidateStartRequest(new Dart.Core.Models.TunHelperStartRequest
         {
             BinPath = evilBin,
             ConfigYamlPath = validCfg,
@@ -548,7 +549,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             EnableTun = true
         }, out _));
 
-        Assert.False(Dart.Core.Runtime.ElevatedTunHelperServer.ValidateStartRequest(new Dart.Core.Runtime.TunHelperStartRequest
+        Assert.False(Dart.Core.Runtime.ElevatedTunHelperServer.ValidateStartRequest(new Dart.Core.Models.TunHelperStartRequest
         {
             BinPath = validBin,
             ConfigYamlPath = outsideCfg,
@@ -676,7 +677,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
 
         static string EncodeReq(string bin, string cfg, string cDir, string rDir) =>
             Convert.ToBase64String(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
-                new Dart.Core.Runtime.TunHelperStartRequest
+                new Dart.Core.Models.TunHelperStartRequest
                 {
                     BinPath = bin, ConfigYamlPath = cfg, CoreDataDirectory = cDir, RuntimeDirectory = rDir, EnableTun = true
                 },

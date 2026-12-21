@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 using Dart.Core.Models;
 using Dart.Core.Storage;
 using Microsoft.Win32;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 using Ci = System.Globalization.CultureInfo;
 using Rvk = Microsoft.Win32.RegistryValueKind;
 using W32 = Dart.Core.SystemIntegration.Win32Native;

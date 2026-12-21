@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Collections.Frozen;
-using System.Globalization;
 using System.Text;
 using Dart.Core.Models;
 using SC = System.StringComparer;
@@ -36,19 +35,7 @@ public static class PolicyGroupNormalizer {
         return false;
     }
 
-    public static int? ParseDurationSeconds(string? raw) {
-        if (string.IsNullOrWhiteSpace(raw)) return null;
-        var s = raw.AsSpan().Trim(); var i = 0; while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
-        if (i == 0) return null;
-        if (i < s.Length && s[i] == '.') {
-            var fs = ++i; while (i < s.Length && char.IsAsciiDigit(s[i])) i++; if (i == fs) return null;
-        }
-        if (!double.TryParse(s[..i], NumberStyles.Float, CultureInfo.InvariantCulture, out var val) || val <= 0) return null;
-        var u = s[i..].TrimStart();
-        var scale = u.IsEmpty || u.Equals("s", Ci) ? 1.0 : u.Equals("ms", Ci) ? 0.001
-            : u.Equals("m", Ci) ? 60.0 : u.Equals("h", Ci) ? 3600.0 : u.Equals("d", Ci) ? 86400.0 : -1.0;
-        return scale < 0 ? null : (int)Math.Min(int.MaxValue, Math.Max(1.0, Math.Round(val * scale)));
-    }
+    public static int? ParseDurationSeconds(string? raw) => AppConstants.ParseDurationSeconds(raw);
 
     public static List<PolicyGroup> NormalizePolicyGroups(
         IEnumerable<PolicyGroup> rawGroups, IReadOnlyCollection<string> inlineNodeNames, IReadOnlyCollection<string> providerNames) {

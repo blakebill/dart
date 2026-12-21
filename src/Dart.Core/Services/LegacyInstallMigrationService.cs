@@ -1,15 +1,16 @@
 using System.Diagnostics;
 using System.Text;
 using Dart.Core.Storage;
+using Dart.Core.SystemIntegration;
 using Microsoft.Win32;
 using Adm = Dart.Core.SystemIntegration.AdminService;
 using Eth = Dart.Core.Runtime.ElevatedTunHelperServer;
 using Fu = Dart.Core.Storage.FileUtils;
 using static System.IO.Path;
 using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
-namespace Dart.Core.SystemIntegration;
+namespace Dart.Core.Services;
 
 public sealed record LegacyCleanupResult(int UninstalledCount, List<string> Notes);
 

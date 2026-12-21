@@ -3,7 +3,6 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Dart.Core.Models;
-using Dart.Core.Parsers;
 using Dart.Core.Smart;
 
 namespace Dart.Core.Serialization;
@@ -26,7 +25,7 @@ namespace Dart.Core.Serialization;
 [JsonSerializable(typeof(DnsRecordsSnapshot)), JsonSerializable(typeof(FletchGeodataInspectResult))]
 [JsonSerializable(typeof(DialFeedbackResponse)), JsonSerializable(typeof(NetworkDiagResult))]
 [JsonSerializable(typeof(GitHubReleaseDto)), JsonSerializable(typeof(IpifyResponseDto)), JsonSerializable(typeof(SmartStoreDocument))]
-[JsonSerializable(typeof(UiSelfTestReport)), JsonSerializable(typeof(Dart.Core.Runtime.TunHelperStartRequest))]
+[JsonSerializable(typeof(UiSelfTestReport)), JsonSerializable(typeof(TunHelperStartRequest))]
 [JsonSerializable(typeof(Dictionary<string, string>)), JsonSerializable(typeof(Dictionary<string, Dictionary<string, long>>))]
 public partial class DartJsonContext : JsonSerializerContext {
     private static DartJsonContext? _compact;
@@ -60,7 +59,7 @@ internal static class FlexibleReadCore {
         if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sl)) return sl;
         if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var sd) && double.IsFinite(sd))
             return ClampDoubleToInt64(sd);
-        return allowDuration ? PolicyGroupNormalizer.ParseDurationSeconds(s) : null;
+        return allowDuration ? AppConstants.ParseDurationSeconds(s) : null;
     }
     public static bool? ReadBool(ref Utf8JsonReader r) => r.TokenType switch {
         JsonTokenType.Null => null, JsonTokenType.True => true, JsonTokenType.False => false,

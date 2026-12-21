@@ -4,7 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using static System.Runtime.InteropServices.StringMarshalling;
 using static System.Runtime.InteropServices.UnmanagedType;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.SystemIntegration;
 

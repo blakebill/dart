@@ -13,7 +13,6 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using Dart.Core.Models;
-using Dart.Core.Runtime;
 using Dart.Core.Storage;
 using Microsoft.Win32;
 using Nic = System.Net.NetworkInformation.NetworkInterface;
@@ -21,7 +20,7 @@ using Sid = System.Security.Principal.SecurityIdentifier;
 using W32 = Dart.Core.SystemIntegration.Win32Native;
 using static System.IO.Path;
 using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.SystemIntegration;
 
@@ -103,8 +102,19 @@ public static partial class TunAdapterService {
         var guid = "{" + ComputeDeterministicWintunGuid(TunDeviceName).ToString().ToUpperInvariant() + "}";
         var id = $@"SWD\Wintun\{guid}";
         using var k = !active.Contains(guid) ? Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\{id}", false) : null;
-        if (k != null) await CA(CoreManager.RunCapturedProcessAsync("pnputil.exe", ["/remove-device", id], 5000));
+        if (k != null) await CA(RunHiddenToolAsync("pnputil.exe", ["/remove-device", id], 5000));
     });
+    private static async Task RunHiddenToolAsync(string fileName, IReadOnlyList<string> args, int timeoutMs) {
+        using var cts = TimeoutCts(timeoutMs);
+        var psi = new ProcessStartInfo { FileName = fileName, CreateNoWindow = true, UseShellExecute = false,
+            RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var proc = Process.Start(psi); if (proc == null) return;
+        try {
+            await CA(Task.WhenAll(proc.StandardOutput.ReadToEndAsync(cts.Token),
+                proc.StandardError.ReadToEndAsync(cts.Token), proc.WaitForExitAsync(cts.Token)));
+        } catch (OperationCanceledException) { Try(() => { if (!proc.HasExited) proc.Kill(true); }); }
+    }
 
     internal static unsafe bool PrefixMatches(in W32.IP_ADDRESS_PREFIX pfx, ReadOnlySpan<byte> target, ushort af) {
         if (pfx.Prefix.Family != af) return false;

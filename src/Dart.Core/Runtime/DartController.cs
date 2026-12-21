@@ -5,6 +5,7 @@ using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
+using Dart.Core.Services;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
@@ -13,7 +14,7 @@ using Fu = Dart.Core.Storage.FileUtils;
 using Jc = Dart.Core.Serialization.DartJsonContext;
 using Pgn = Dart.Core.Parsers.PolicyGroupNormalizer;
 using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
@@ -21,7 +22,7 @@ public sealed class DartController : IDisposable {
     public const string CoreLifecycleLane = RuntimeService.CoreLifecycleLane;
     public const string RoutingSelectionLane = RuntimeService.RoutingSelectionLane;
     public const string ProbeAndTestLane = RuntimeService.ProbeAndTestLane;
-    public const string CustomOnlyProfileId = ProfileActivationService.CustomOnlyProfileId;
+    public const string CustomOnlyProfileId = AppConstants.CustomOnlyProfileId;
     private const string GProxy = ProxyGroup, GAuto = AutoGroup, GSmart = SmartGroup, GFallback = FallbackGroup, GGlobal = GlobalGroup;
 
     private sealed record ActiveSweepNodesSnapshot(string ProfileId, List<ProxyNode> RoutableNodes, bool HasProxyProviders);

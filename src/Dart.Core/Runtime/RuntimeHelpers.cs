@@ -1,36 +1,12 @@
 using System.Collections.Concurrent;
-using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 using Dart.Core.Models;
-using static Dart.Core.Runtime.Rt;
+using Dart.Core.Parsers;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
-
-internal static class Rt {
-    public const StringComparison IC = StringComparison.OrdinalIgnoreCase, Ord = StringComparison.Ordinal;
-    public static readonly StringComparer ScIc = StringComparer.OrdinalIgnoreCase, ScOrd = StringComparer.Ordinal;
-    public static readonly UTF8Encoding Utf8NoBom = new(false); public static readonly Encoding Utf8 = Encoding.UTF8;
-    public static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-    public static bool HasText([NotNullWhen(true)] string? s) => !string.IsNullOrWhiteSpace(s);
-    public static bool Blank([NotNullWhen(false)] string? s) => string.IsNullOrWhiteSpace(s);
-    public static bool EqIc(string? a, string? b) => string.Equals(a, b, IC);
-    public static bool Eq(string? a, string? b) => string.Equals(a, b, Ord);
-    public static void Try(Action a) { try { a(); } catch { } }
-    public static T Try<T>(Func<T> a, T fb = default!) { try { return a(); } catch { return fb; } }
-    public static async Task TryAsync(Func<Task> a) { try { await CA(a()); } catch { } }
-    public static async Task<T?> TryAsync<T>(Func<Task<T>> a) { try { return await CA(a()); } catch { return default; } }
-    public static ConfiguredTaskAwaitable CA(Task t) => t.ConfigureAwait(false);
-    public static ConfiguredTaskAwaitable<T> CA<T>(Task<T> t) => t.ConfigureAwait(false);
-    public static ConfiguredValueTaskAwaitable CA(ValueTask t) => t.ConfigureAwait(false);
-    public static ConfiguredValueTaskAwaitable<T> CA<T>(ValueTask<T> t) => t.ConfigureAwait(false);
-    public static CancellationTokenSource TimeoutCts(int ms, CancellationToken ct = default)
-        { var c = CancellationTokenSource.CreateLinkedTokenSource(ct); c.CancelAfter(ms); return c; }
-    public static CancellationTokenSource CreateRecoveryCts(int timeoutMs = 15_000) => new(timeoutMs);
-}
 
 /// <summary>
 /// Shared cross-cutting host operations used by extracted mutation services
@@ -307,14 +283,10 @@ public static class ConnectionAnalytics {
         foreach (var ch in CollectionsMarshal.AsSpan(c.Chains)) if (HasText(ch)) return c.CachedOutbound = ch.Trim();
         return c.CachedOutbound = ClassifyRoute(c) switch { "direct" => "DIRECT", "reject" => "REJECT", _ => "-" };
     }
-    public static bool IsDomainHost(string? host, out string normalizedDomain) {
-        var t = (host ?? "").AsSpan().Trim().Trim("[]").Trim('.');
-        normalizedDomain = t.IsEmpty || IPAddress.TryParse(t, out _) ? "" : t.ToString(); return normalizedDomain.Length > 0;
-    }
-    public static bool TryNormalizeIp(string? rawIp, out IPAddress? parsed) {
-        var c = (rawIp ?? "").AsSpan().Trim().Trim("[]"); if (c.IndexOf('%') is > 0 and var z) c = c[..z];
-        return IPAddress.TryParse(c, out parsed);
-    }
+    public static bool IsDomainHost(string? host, out string normalizedDomain) =>
+        LocalRulesEngine.IsDomainHost(host, out normalizedDomain);
+    public static bool TryNormalizeIp(string? rawIp, out IPAddress? parsed) =>
+        LocalRulesEngine.TryNormalizeIp(rawIp, out parsed);
     public static bool MatchesFilters(
         ConnectionItem c, string query, string netFilter, string routeFilter, string outboundFilter) {
         var m = c.Metadata;

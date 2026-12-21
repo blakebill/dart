@@ -4,6 +4,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using Dart.App.Services;
 using Dart.Core.Models;
+using Dart.Core.Services;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Microsoft.UI.Dispatching;

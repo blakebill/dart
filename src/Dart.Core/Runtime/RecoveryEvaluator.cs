@@ -1,6 +1,6 @@
 using Dart.Core.Models;
 using Dart.Core.Storage;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
@@ -575,7 +575,7 @@ public static class RecoveryEvaluator {
             ? !rec.RequiresActiveProfile && Blank(obs.CurrentActiveSubId)
             : Eq(obs.CurrentActiveSubId, rec.TargetValue) && obs.ActiveProfileReadState == ResourceReadState.Readable;
         var hasRunnableTarget = HasText(rec.TargetValue) || obs.HasEffectiveProfile;
-        var expectedAppliedId = HasText(rec.TargetValue) ? rec.TargetValue : DartController.CustomOnlyProfileId;
+        var expectedAppliedId = HasText(rec.TargetValue) ? rec.TargetValue : AppConstants.CustomOnlyProfileId;
         var tunRtOk = !obs.AppliedEnableTun.HasValue || obs.AppliedEnableTun.Value == obs.CurrentEnableTun;
 
         if (kind == RestoreBackupRevisionKind.ManifestV1 && expectedManifest != null) {

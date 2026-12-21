@@ -7,7 +7,6 @@ using System.Text.Json.Serialization.Metadata;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
-using Dart.Core.Runtime;
 using Dart.Core.Serialization;
 using Dart.Core.SystemIntegration;
 using AC = Dart.Core.Models.AppConstants;
@@ -390,10 +389,8 @@ public sealed class AppStore {
         return t.Length is > 0 and <= 253 && t.IndexOfAny([' ', '\t', '\r', '\n', ',', ':']) < 0 && !t.Any(char.IsControl) ? t : null;
     });
 
-    public static List<string> NormalizeSmartRegions(IEnumerable<string>? regions) => regions == null ? [] :
-        [.. regions.Where(static r => !string.IsNullOrWhiteSpace(r)).Select(static r => r.Trim().ToUpperInvariant())
-            .Where(static r => r.Length == 2 && char.IsAsciiLetterUpper(r[0]) && char.IsAsciiLetterUpper(r[1]))
-            .Distinct(SC.Ordinal).OrderBy(static r => r, SC.Ordinal).Take(64)];
+    public static List<string> NormalizeSmartRegions(IEnumerable<string>? regions) =>
+        NodeRegionDetector.NormalizeSmartRegions(regions);
 
     public static void ValidateSettingsCandidate(AppSettings s) {
         Arg(s.MixedPort is < 1 or > 65535, "Mixed proxy port must be between 1 and 65535.");

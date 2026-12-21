@@ -5,7 +5,6 @@ using System.Net;
 using System.Net.Sockets;
 using Dart.Core.Converter;
 using Dart.Core.Models;
-using Dart.Core.Runtime;
 using SC = System.StringComparer;
 
 namespace Dart.Core.Parsers;
@@ -42,13 +41,22 @@ public static class LocalRulesEngine {
     public static string ToCoreRuleTarget(string? target) => NormalizeTarget(target) switch {
         "direct" => "DIRECT", "reject" => "REJECT", _ => AppConstants.ProxyGroup };
 
+    public static bool IsDomainHost(string? host, out string normalizedDomain) {
+        var t = (host ?? "").AsSpan().Trim().Trim("[]").Trim('.');
+        normalizedDomain = t.IsEmpty || IPAddress.TryParse(t, out _) ? "" : t.ToString(); return normalizedDomain.Length > 0;
+    }
+    public static bool TryNormalizeIp(string? rawIp, out IPAddress? parsed) {
+        var c = (rawIp ?? "").AsSpan().Trim().Trim("[]"); if (c.IndexOf('%') is > 0 and var z) c = c[..z];
+        return IPAddress.TryParse(c, out parsed);
+    }
+
     public static string NormalizeQuickRuleValue(string matchType, string rawValue) {
         var nm = NormalizeMatchType(matchType);
         return nm switch {
-            "domain_suffix" => ConnectionAnalytics.IsDomainHost(rawValue, out var d)
+            "domain_suffix" => IsDomainHost(rawValue, out var d)
                 ? d.ToLowerInvariant() : throw new ArgumentException("Invalid domain name for quick rule."),
             "ip_cidr" => (rawValue ?? "").Trim() is var tip && tip.Contains('/') ? tip
-                : ConnectionAnalytics.TryNormalizeIp(tip, out var ip) && ip != null
+                : TryNormalizeIp(tip, out var ip) && ip != null
                     ? $"{ip}/{(ip.AddressFamily == AddressFamily.InterNetworkV6 ? 128 : 32)}"
                     : throw new ArgumentException("Invalid IP address for quick rule."),
             "process_name" => Path.GetFileName((rawValue ?? "").Trim()) is { Length: > 0 } proc

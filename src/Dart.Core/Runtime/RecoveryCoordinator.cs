@@ -1,6 +1,6 @@
 using Dart.Core.Models;
 using Dart.Core.Storage;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 

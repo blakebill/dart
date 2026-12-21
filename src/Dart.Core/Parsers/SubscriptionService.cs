@@ -6,7 +6,7 @@ using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using SC = System.StringComparer;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Parsers;
 

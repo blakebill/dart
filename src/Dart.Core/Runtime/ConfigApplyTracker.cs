@@ -1,11 +1,10 @@
 using System.Text;
 using Dart.Core.Models;
 using Dart.Core.Storage;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
-public sealed record EnabledRuleSetStamp(string Id, long ObjectGeneration, long ContentRevision, string Target);
 public sealed record ConfigInputSnapshot(
     string? EffectiveProfileId,
     string? ProfileConfigHash,

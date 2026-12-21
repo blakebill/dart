@@ -1,13 +1,14 @@
 using System.Diagnostics;
 using Dart.Core.Converter;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
 using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
-namespace Dart.Core.Parsers;
+namespace Dart.Core.Services;
 
 /// <summary>
 /// Host callbacks for <see cref="ProfileActivationService"/> (configured by DartController or standalone tests).
@@ -26,7 +27,7 @@ public sealed class ProfileActivationService(
     AppStore store, CoreManager core, TransactionJournal transactions,
     RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker,
     ProfileActivationServiceHooks? hooks = null) {
-    public const string CustomOnlyProfileId = "__custom__";
+    public const string CustomOnlyProfileId = AppConstants.CustomOnlyProfileId;
     private readonly AppStore _store = store ?? throw new ArgumentNullException(nameof(store));
     private readonly CoreManager _core = core ?? throw new ArgumentNullException(nameof(core));
     private readonly TransactionJournal _transactions = transactions ?? throw new ArgumentNullException(nameof(transactions));

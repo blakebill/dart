@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
@@ -3143,5 +3144,219 @@ public sealed class ModernizationAndCoordinatorTests
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void DartCore_DirectoryAndNamespaceLayering_EnforcesStrictOneWayAcyclicDependencies()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? coreDir = null;
+        while (dir != null)
+        {
+            var candidate = Path.Combine(dir.FullName, "src", "Dart.Core");
+            if (File.Exists(Path.Combine(dir.FullName, "Dart.sln")) && Directory.Exists(candidate))
+            {
+                coreDir = candidate;
+                break;
+            }
+            dir = dir.Parent;
+        }
+        Assert.NotNull(coreDir);
+
+        var allowedByDir = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+        {
+            ["Localization"] = new(StringComparer.Ordinal),
+            ["Models"] = new(["Models", "Serialization"], StringComparer.Ordinal),
+            ["Parsers"] = new(["Models", "Serialization", "Converter", "Parsers"], StringComparer.Ordinal),
+            ["Converter"] = new(["Models", "Parsers", "Storage", "Converter"], StringComparer.Ordinal),
+            ["Serialization"] = new(["Models", "Smart", "Serialization"], StringComparer.Ordinal),
+            ["SystemIntegration"] = new(["Models", "Storage", "SystemIntegration"], StringComparer.Ordinal),
+            ["Storage"] = new(["Models", "Serialization", "Parsers", "Converter", "SystemIntegration", "Storage"], StringComparer.Ordinal),
+            ["Smart"] = new(["Models", "Serialization", "Storage", "Smart"], StringComparer.Ordinal),
+        };
+        var usingRefRegex = new Regex(
+            @"(?m)^\s*(?:global\s+)?using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?Dart\.Core\.([A-Za-z_][A-Za-z0-9_]*)\b",
+            RegexOptions.CultureInvariant);
+        var inlineRefRegex = new Regex(
+            @"(?<!namespace\s+)(?<![A-Za-z0-9_])Dart\.Core\.([A-Za-z_][A-Za-z0-9_]*)\.",
+            RegexOptions.CultureInvariant);
+        var controllerRefRegex = new Regex(@"\bDartController\.", RegexOptions.CultureInvariant);
+
+        var csFiles = Directory.EnumerateFiles(coreDir!, "*.cs", SearchOption.AllDirectories)
+            .Where(p =>
+            {
+                var rel = Path.GetRelativePath(coreDir!, p);
+                var segs = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                return !segs.Any(s => s.Equals("bin", StringComparison.OrdinalIgnoreCase)
+                    || s.Equals("obj", StringComparison.OrdinalIgnoreCase));
+            })
+            .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        Assert.NotEmpty(csFiles);
+
+        List<string> violations = [];
+        List<string> nonServicesReferencingServices = [];
+        var controllerRel = Path.Combine("Runtime", "DartController.cs");
+        var foundController = false;
+
+        foreach (var file in csFiles)
+        {
+            var rel = Path.GetRelativePath(coreDir!, file);
+            var segs = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var stripped = StripCSharpComments(File.ReadAllText(file));
+
+            HashSet<string> refs = new(StringComparer.Ordinal);
+            foreach (Match m in usingRefRegex.Matches(stripped)) refs.Add(m.Groups[1].Value);
+            foreach (Match m in inlineRefRegex.Matches(stripped)) refs.Add(m.Groups[1].Value);
+
+            if (segs.Length == 1)
+            {
+                if (!segs[0].Equals("AssemblyInfo.cs", StringComparison.OrdinalIgnoreCase))
+                    violations.Add($"{rel}: unexpected root-level source file outside a layered directory.");
+                if (refs.Contains("Services"))
+                    nonServicesReferencingServices.Add(rel);
+                continue;
+            }
+
+            var subDir = segs[0];
+            var expectedNs = new Regex(
+                $@"(?m)^\s*namespace\s+Dart\.Core\.{Regex.Escape(subDir)}\s*;",
+                RegexOptions.CultureInvariant);
+            if (!expectedNs.IsMatch(stripped))
+                violations.Add($"{rel}: missing expected 'namespace Dart.Core.{subDir};' declaration.");
+
+            if (!subDir.Equals("Services", StringComparison.Ordinal) && refs.Contains("Services"))
+                nonServicesReferencingServices.Add(rel);
+
+            if (allowedByDir.TryGetValue(subDir, out var allowed))
+            {
+                foreach (var target in refs.OrderBy(static r => r, StringComparer.Ordinal))
+                    if (!allowed.Contains(target))
+                        violations.Add($"{rel}: forbidden reference to Dart.Core.{target} from {subDir}.");
+            }
+            else if (subDir.Equals("Runtime", StringComparison.Ordinal))
+            {
+                if (rel.Equals(controllerRel, StringComparison.OrdinalIgnoreCase))
+                {
+                    foundController = true;
+                }
+                else
+                {
+                    if (refs.Contains("Services"))
+                        violations.Add($"{rel}: Runtime engine file must not reference Dart.Core.Services.");
+                    if (controllerRefRegex.IsMatch(stripped))
+                        violations.Add($"{rel}: Runtime engine file must not reference DartController.");
+                }
+            }
+            else if (subDir.Equals("Services", StringComparison.Ordinal))
+            {
+                if (controllerRefRegex.IsMatch(stripped))
+                    violations.Add($"{rel}: Services file must not reference DartController.");
+            }
+            else
+            {
+                violations.Add($"{rel}: unrecognized Dart.Core subdirectory '{subDir}'.");
+            }
+        }
+
+        Assert.True(foundController, "Expected Runtime\\DartController.cs to exist.");
+        Assert.Equal([controllerRel], nonServicesReferencingServices);
+        Assert.True(violations.Count == 0, string.Join(Environment.NewLine, violations));
+    }
+
+    private static string StripCSharpComments(string src)
+    {
+        var sb = new StringBuilder(src.Length);
+        var i = 0;
+        while (i < src.Length)
+        {
+            var c = src[i];
+            if (c == '/' && i + 1 < src.Length && src[i + 1] == '/')
+            {
+                i += 2;
+                while (i < src.Length && src[i] != '\n' && src[i] != '\r') i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < src.Length && src[i + 1] == '*')
+            {
+                i += 2;
+                sb.Append(' ');
+                while (i + 1 < src.Length && !(src[i] == '*' && src[i + 1] == '/'))
+                {
+                    if (src[i] == '\n') sb.Append('\n');
+                    i++;
+                }
+                i = Math.Min(src.Length, i + 2);
+                continue;
+            }
+            if ((c == '@' && i + 1 < src.Length && src[i + 1] == '"')
+                || (c == '@' && i + 2 < src.Length && src[i + 1] == '$' && src[i + 2] == '"')
+                || (c == '$' && i + 2 < src.Length && src[i + 1] == '@' && src[i + 2] == '"'))
+            {
+                var qIdx = src.IndexOf('"', i);
+                sb.Append(src, i, qIdx - i + 1);
+                i = qIdx + 1;
+                while (i < src.Length)
+                {
+                    sb.Append(src[i]);
+                    if (src[i] == '"')
+                    {
+                        if (i + 1 < src.Length && src[i + 1] == '"') { sb.Append('"'); i += 2; continue; }
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (c == '"')
+            {
+                var quoteCount = 0;
+                while (i + quoteCount < src.Length && src[i + quoteCount] == '"') quoteCount++;
+                if (quoteCount >= 3)
+                {
+                    sb.Append(src, i, quoteCount);
+                    i += quoteCount;
+                    while (i < src.Length)
+                    {
+                        if (src[i] == '"')
+                        {
+                            var run = 0;
+                            while (i + run < src.Length && src[i + run] == '"') run++;
+                            sb.Append(src, i, run);
+                            i += run;
+                            if (run >= quoteCount) break;
+                            continue;
+                        }
+                        sb.Append(src[i++]);
+                    }
+                    continue;
+                }
+                sb.Append(src[i++]);
+                while (i < src.Length)
+                {
+                    var ch = src[i++];
+                    sb.Append(ch);
+                    if (ch == '\\' && i < src.Length) sb.Append(src[i++]);
+                    else if (ch == '"') break;
+                }
+                continue;
+            }
+            if (c == '\'')
+            {
+                sb.Append(src[i++]);
+                while (i < src.Length)
+                {
+                    var ch = src[i++];
+                    sb.Append(ch);
+                    if (ch == '\\' && i < src.Length) sb.Append(src[i++]);
+                    else if (ch == '\'') break;
+                }
+                continue;
+            }
+            sb.Append(c);
+            i++;
+        }
+        return sb.ToString();
     }
 }

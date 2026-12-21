@@ -1,5 +1,5 @@
 using System.Text;
-using Dart.Core.SystemIntegration;
+using Dart.Core.Services;
 using Xunit;
 
 namespace Dart.Tests;

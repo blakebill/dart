@@ -1,4 +1,9 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AC = Dart.Core.Models.AppConstants;
 using FS = Dart.Core.Serialization.FlexibleStringConverter;
 using SL = Dart.Core.Serialization.StringListLenientConverter;
@@ -10,7 +15,7 @@ using SC = System.StringComparer;
 
 namespace Dart.Core.Models;
 
-public static class AppConstants {
+public static partial class AppConstants {
     public const string AppName = "Dart Network Control", ShortName = "Dart", GitHubRepo = "blakebill/dart",
         HomepageUrl = "https://github.com/blakebill/dart", FletchCoreRepo = "blakebill/fletch", CoreTypeFletch = "fletch",
         FletchBinaryName = "fletch.exe", FletchGeoDataFileName = "fletch.fgd", FletchGeoDataArchiveName = "fletch.fgd.zst",
@@ -24,6 +29,7 @@ public static class AppConstants {
         DefaultProxyBypass = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;" +
             "172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;169.254.*;<local>";
     public const int DefaultTunMtu = 1500;
+    public const string CustomOnlyProfileId = "__custom__";
     public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.2.0";
     public static readonly string[] ReservedGroupNames =
         [ProxyGroup, AutoGroup, SmartGroup, FallbackGroup, "direct", "DIRECT", "REJECT", "REJECT-DROP", GlobalGroup],
@@ -51,6 +57,59 @@ public static class AppConstants {
     public static string NormalizeTunDnsMode(string? raw) =>
         string.Equals(raw?.Trim(), "redir-host", StringComparison.OrdinalIgnoreCase) ? "redir-host" : "fake-ip";
     public static int NormalizeTunMtu(int raw) => raw is >= 1280 and <= 9000 ? raw : DefaultTunMtu;
+    [GeneratedRegex(@"^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")] private static partial Regex SemverTagRegex();
+    [GeneratedRegex(@"^dart\.(\d+)$", RegexOptions.IgnoreCase)] private static partial Regex DartSuffixRegex();
+    internal static (int Maj, int Min, int Pat, int Rank, int Rev, string Suf)? ParseTag(string? raw) {
+        if (Rt.Blank(raw) || SemverTagRegex().Match(raw.Trim()) is not { Success: true } m
+            || !int.TryParse(m.Groups[1].Value, out var a) || !int.TryParse(m.Groups[2].Value, out var b)
+            || !int.TryParse(m.Groups[3].Value, out var c)) return null;
+        var suf = m.Groups[4].Value;
+        return suf.Length == 0 ? (a, b, c, 1, 0, "")
+            : DartSuffixRegex().Match(suf) is { Success: true } dm && int.TryParse(dm.Groups[1].Value, out var rev)
+                ? (a, b, c, 2, rev, suf) : (a, b, c, 0, 0, suf);
+    }
+    public static int CompareVersionTags(string? leftRaw, string? rightRaw) {
+        var (l, r) = (ParseTag(leftRaw), ParseTag(rightRaw));
+        if (l == null || r == null) return Rt.ScIc.Compare(leftRaw ?? "", rightRaw ?? "");
+        return (l.Value.Maj, l.Value.Min, l.Value.Pat, l.Value.Rank, l.Value.Rev)
+            .CompareTo((r.Value.Maj, r.Value.Min, r.Value.Pat, r.Value.Rank, r.Value.Rev)) is not 0 and var c
+            ? c : Rt.ScIc.Compare(l.Value.Suf, r.Value.Suf);
+    }
+    public static int? ParseDurationSeconds(string? raw) {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var s = raw.AsSpan().Trim(); var i = 0; while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+        if (i == 0) return null;
+        if (i < s.Length && s[i] == '.') {
+            var fs = ++i; while (i < s.Length && char.IsAsciiDigit(s[i])) i++; if (i == fs) return null;
+        }
+        if (!double.TryParse(s[..i], NumberStyles.Float, CultureInfo.InvariantCulture, out var val) || val <= 0) return null;
+        var u = s[i..].TrimStart();
+        var scale = u.IsEmpty || u.Equals("s", Rt.IC) ? 1.0 : u.Equals("ms", Rt.IC) ? 0.001
+            : u.Equals("m", Rt.IC) ? 60.0 : u.Equals("h", Rt.IC) ? 3600.0 : u.Equals("d", Rt.IC) ? 86400.0 : -1.0;
+        return scale < 0 ? null : (int)Math.Min(int.MaxValue, Math.Max(1.0, Math.Round(val * scale)));
+    }
+}
+
+internal static class Rt {
+    public const StringComparison IC = StringComparison.OrdinalIgnoreCase, Ord = StringComparison.Ordinal;
+    public static readonly StringComparer ScIc = StringComparer.OrdinalIgnoreCase, ScOrd = StringComparer.Ordinal;
+    public static readonly UTF8Encoding Utf8NoBom = new(false); public static readonly Encoding Utf8 = Encoding.UTF8;
+    public static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    public static bool HasText([NotNullWhen(true)] string? s) => !string.IsNullOrWhiteSpace(s);
+    public static bool Blank([NotNullWhen(false)] string? s) => string.IsNullOrWhiteSpace(s);
+    public static bool EqIc(string? a, string? b) => string.Equals(a, b, IC);
+    public static bool Eq(string? a, string? b) => string.Equals(a, b, Ord);
+    public static void Try(Action a) { try { a(); } catch { } }
+    public static T Try<T>(Func<T> a, T fb = default!) { try { return a(); } catch { return fb; } }
+    public static async Task TryAsync(Func<Task> a) { try { await CA(a()); } catch { } }
+    public static async Task<T?> TryAsync<T>(Func<Task<T>> a) { try { return await CA(a()); } catch { return default; } }
+    public static ConfiguredTaskAwaitable CA(Task t) => t.ConfigureAwait(false);
+    public static ConfiguredTaskAwaitable<T> CA<T>(Task<T> t) => t.ConfigureAwait(false);
+    public static ConfiguredValueTaskAwaitable CA(ValueTask t) => t.ConfigureAwait(false);
+    public static ConfiguredValueTaskAwaitable<T> CA<T>(ValueTask<T> t) => t.ConfigureAwait(false);
+    public static CancellationTokenSource TimeoutCts(int ms, CancellationToken ct = default)
+        { var c = CancellationTokenSource.CreateLinkedTokenSource(ct); c.CancelAfter(ms); return c; }
+    public static CancellationTokenSource CreateRecoveryCts(int timeoutMs = 15_000) => new(timeoutMs);
 }
 
 internal static class ModelCloneHelpers {
@@ -283,6 +342,7 @@ public class CustomRuleSetMetadata {
 public sealed class CustomRuleSetIndexEntry : CustomRuleSetMetadata { public string? PayloadFile { get; set; } }
 public sealed class CustomRuleSetPayload { [JC(typeof(SL))] public List<string> Rules { get; set; } = []; }
 public sealed class HydratedCustomRuleSet : CustomRuleSetMetadata { [JC(typeof(SL))] public List<string> Rules { get; set; } = []; }
+public sealed record EnabledRuleSetStamp(string Id, long ObjectGeneration, long ContentRevision, string Target);
 
 public sealed class LocalRuleRecord { public string Id { get; set; } = ""; public string Name { get; set; } = "";
     public string Mode { get; set; } = "structured"; public string MatchType { get; set; } = "domain_suffix";
@@ -482,3 +542,8 @@ public sealed class UiSelfTestReport { public bool Passed { get; set; } public s
     public double TotalDurationMs { get; set; } public int UnhandledExceptionCount { get; set; }
     public List<string> UnhandledExceptions { get; set; } = []; public Dictionary<string, double> MetricsMs { get; set; } = [];
     public List<UiSelfTestCheckResult> Checks { get; set; } = []; }
+public sealed class TunHelperStartRequest {
+    public string BinPath { get; set; } = ""; public string ConfigYamlPath { get; set; } = "";
+    public string CoreDataDirectory { get; set; } = ""; public string RuntimeDirectory { get; set; } = "";
+    public bool EnableTun { get; set; } = true; public List<string> BypassCidrs { get; set; } = [];
+}

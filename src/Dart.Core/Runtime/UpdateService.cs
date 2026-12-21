@@ -5,18 +5,17 @@ using System.Net.Security;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Dart.Core.Models;
 using Dart.Core.Storage;
 using Fu = Dart.Core.Storage.FileUtils;
 using Jc = Dart.Core.Serialization.DartJsonContext;
 using static System.IO.Path;
 using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
-public sealed partial class UpdateService(AppStore store, CoreManager coreManager) {
+public sealed class UpdateService(AppStore store, CoreManager coreManager) {
     internal static string? LoopbackTestPinnedCertSha256 { get; set; }
     private static readonly HttpClient DirectMeta = CreateClient(0, false), DirectDl = CreateClient(0, true);
     private static readonly Lock ProxyLock = new(); private static (int Port, HttpClient Meta, HttpClient Dl)? _proxyClients;
@@ -24,8 +23,6 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
     internal static (string Primary, string? Legacy) GetAppInstallerAssetNames(Architecture arch, string cleanVersion) =>
         arch == Architecture.Arm64 ? ("Dart-win-arm64-Setup.exe", null) : ("Dart-win-Setup.exe", $"Dart.Setup.{cleanVersion}.exe");
     private static string FletchArch => GetFletchArch(RuntimeInformation.OSArchitecture);
-    [GeneratedRegex(@"^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")] private static partial Regex SemverTagRegex();
-    [GeneratedRegex(@"^dart\.(\d+)$", RegexOptions.IgnoreCase)] private static partial Regex DartSuffixRegex();
     internal static HttpClient GetHttpClient(int proxyPort, bool isDownload) {
         if (proxyPort <= 0) return isDownload ? DirectDl : DirectMeta;
         lock (ProxyLock) {
@@ -48,22 +45,8 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
         var c = new HttpClient(h) { Timeout = TimeSpan.FromSeconds(dl ? 300 : 20) };
         c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "dart"); return c;
     }
-    public static int CompareVersionTags(string? leftRaw, string? rightRaw) {
-        var (l, r) = (ParseTag(leftRaw), ParseTag(rightRaw));
-        if (l == null || r == null) return ScIc.Compare(leftRaw ?? "", rightRaw ?? "");
-        return (l.Value.Maj, l.Value.Min, l.Value.Pat, l.Value.Rank, l.Value.Rev)
-            .CompareTo((r.Value.Maj, r.Value.Min, r.Value.Pat, r.Value.Rank, r.Value.Rev)) is not 0 and var c
-            ? c : ScIc.Compare(l.Value.Suf, r.Value.Suf);
-    }
-    private static (int Maj, int Min, int Pat, int Rank, int Rev, string Suf)? ParseTag(string? raw) {
-        if (Blank(raw) || SemverTagRegex().Match(raw.Trim()) is not { Success: true } m
-            || !int.TryParse(m.Groups[1].Value, out var a) || !int.TryParse(m.Groups[2].Value, out var b)
-            || !int.TryParse(m.Groups[3].Value, out var c)) return null;
-        var suf = m.Groups[4].Value;
-        return suf.Length == 0 ? (a, b, c, 1, 0, "")
-            : DartSuffixRegex().Match(suf) is { Success: true } dm && int.TryParse(dm.Groups[1].Value, out var rev)
-                ? (a, b, c, 2, rev, suf) : (a, b, c, 0, 0, suf);
-    }
+    public static int CompareVersionTags(string? leftRaw, string? rightRaw) =>
+        AppConstants.CompareVersionTags(leftRaw, rightRaw);
     private static UpdateCheckInfo MakeInfo(bool hasUp, string cur, string latest, string? url, string? sha, long? sz,
         string? html, string repo) => new() { HasUpdate = hasUp, CurrentVersion = cur, LatestVersion = latest,
         DownloadUrl = url, Sha256 = sha, AssetSize = sz, ReleasePageUrl = html ?? $"https://github.com/{repo}/releases/latest" };

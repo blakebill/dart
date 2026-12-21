@@ -1,5 +1,3 @@
-using Dart.Core.Runtime;
-
 namespace Dart.Core.Models;
 
 public sealed record ReleaseNoteSection(
@@ -152,8 +150,8 @@ public static class ReleaseNotesCatalog {
     }.ToDictionary(static e => e.Version, StringComparer.OrdinalIgnoreCase);
 
     private static IEnumerable<ReleaseNotesEntry> QueryPrior(string norm, Func<int, bool> majorMatch) => Entries.Values
-        .Where(e => TryParseMajor(e.Version, out var m) && majorMatch(m) && UpdateService.CompareVersionTags(norm, e.Version) > 0)
-        .OrderByDescending(static e => e.Version, Comparer<string>.Create(UpdateService.CompareVersionTags));
+        .Where(e => TryParseMajor(e.Version, out var m) && majorMatch(m) && AppConstants.CompareVersionTags(norm, e.Version) > 0)
+        .OrderByDescending(static e => e.Version, Comparer<string>.Create(AppConstants.CompareVersionTags));
 
     public static bool TryGetForVersion(string? version, out ReleaseNotesEntry? entry) {
         entry = AppConstants.NormalizeVersionString(version) is { } norm && Entries.TryGetValue(norm, out var found) ? found : null;
@@ -188,7 +186,7 @@ public static class ReleaseNotesCatalog {
         var cur = AppConstants.NormalizeVersionString(currentVersion);
         if (string.IsNullOrEmpty(cur) || !TryGetEffectiveForVersion(cur, out var cand) || cand == null) return false;
         var seen = AppConstants.NormalizeVersionString(lastSeenVersion);
-        var unseen = string.IsNullOrEmpty(seen) || UpdateService.CompareVersionTags(cand.Version, seen) > 0;
+        var unseen = string.IsNullOrEmpty(seen) || AppConstants.CompareVersionTags(cand.Version, seen) > 0;
         if (!unseen || (!hasPendingUpdateMarker && !hadExistingConfig)) return false;
         entry = cand;
         return true;

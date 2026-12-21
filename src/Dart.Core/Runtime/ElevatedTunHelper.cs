@@ -10,6 +10,7 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
+using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.SystemIntegration;
 using Microsoft.Win32.SafeHandles;
@@ -23,17 +24,11 @@ using Wks = System.Security.Principal.WellKnownSidType;
 using static System.IO.Path;
 using static System.Runtime.InteropServices.UnmanagedType;
 using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Runtime.Rt;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
 public sealed class TunElevationCanceledException(string message) : OperationCanceledException(message);
-
-public sealed class TunHelperStartRequest {
-    public string BinPath { get; set; } = ""; public string ConfigYamlPath { get; set; } = "";
-    public string CoreDataDirectory { get; set; } = ""; public string RuntimeDirectory { get; set; } = "";
-    public bool EnableTun { get; set; } = true; public List<string> BypassCidrs { get; set; } = [];
-}
 
 public static partial class ElevatedTunHelperServer {
     public const string ServiceName = "DartTunService", ServiceDisplayName = "Dart TUN Helper Service";

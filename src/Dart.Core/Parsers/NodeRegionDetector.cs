@@ -1,7 +1,6 @@
 using System.Collections.Frozen;
 using System.Text;
 using Dart.Core.Models;
-using Dart.Core.Storage;
 using SC = System.StringComparer;
 
 namespace Dart.Core.Parsers;
@@ -202,9 +201,14 @@ public static class NodeRegionDetector {
         return lastNonCn ?? (sawCn ? "CN" : null);
     }
 
+    public static List<string> NormalizeSmartRegions(IEnumerable<string>? regions) => regions == null ? [] :
+        [.. regions.Where(static r => !string.IsNullOrWhiteSpace(r)).Select(static r => r.Trim().ToUpperInvariant())
+            .Where(static r => r.Length == 2 && char.IsAsciiLetterUpper(r[0]) && char.IsAsciiLetterUpper(r[1]))
+            .Distinct(SC.Ordinal).OrderBy(static r => r, SC.Ordinal).Take(64)];
+
     public static List<string> FilterSmartRegionMembers(
         IReadOnlyList<ProxyNode> nodes, IReadOnlyList<string> proxyNames, IEnumerable<string>? selectedRegions) {
-        if (AppStore.NormalizeSmartRegions(selectedRegions) is not { Count: > 0 } norm) return [.. proxyNames];
+        if (NormalizeSmartRegions(selectedRegions) is not { Count: > 0 } norm) return [.. proxyNames];
         var allowed = norm.ToHashSet(SC.Ordinal); List<string> filtered = [];
         for (int i = 0, n = Math.Min(nodes.Count, proxyNames.Count); i < n; i++)
             if (allowed.Contains(DetectRegion(nodes[i]))) filtered.Add(proxyNames[i]);

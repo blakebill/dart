@@ -16,22 +16,22 @@ public static class ReleaseNotesCatalog {
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
         Entry("3.2.1",
-            "修复「系统代理」模式下启动误报残留提示的问题，加固应用内更新中断后的自动恢复，状态提示与更新说明更通俗易懂。",
-            "Fixes a false startup proxy warning in System Proxy mode, improves recovery after interrupted updates, " +
-            "and simplifies release notes.",
-            Sec("\uE9D9", "系统代理状态更准，提示说明更直白", "Accurate Proxy Status & Plain-Language Tips",
+            "修复「系统代理」模式启动误报残留提示的问题，统一规范 HALO 节点标签与表单防呆联动，并加固应用内更新中断后的自动恢复。",
+            "Fixes a false startup proxy warning in System Proxy mode, standardizes HALO node tags and form linkage, " +
+            "and hardens recovery after interrupted updates.",
+            Sec("\uE9D9", "系统代理修复与 HALO 节点规范化", "System Proxy Fix & HALO Polish",
                 ("消除系统代理启动误报：修复开启「系统代理」启动时，控制台误弹「上次异常退出残留的系统代理未能自动恢复」黄色提示的问题，" +
                  "点「重新检查」也不会再误关正在使用的系统代理。",
                  "No false proxy warning on startup: starting in System Proxy mode no longer shows a false leftover-proxy banner, " +
                  "and clicking Check Again preserves your active Windows proxy."),
-                ("更新中断自动兜底、说明更通俗：应用内更新内核或规则库时就算中途意外打断，重开也会自动恢复到可用版本；" +
-                 "同时把更新日志改写成一眼看懂的大白话。",
-                 "Clean recovery for interrupted updates & clearer notes: automatically restores a working core or rule index " +
-                 "if an in-app update is interrupted, with plain, jargon-free release notes."),
                 ("HALO 节点展示与表单更整齐：本地节点卡片、地址行与代理列表统一采用 AUTO / QUIC / H2 / TCP / CDN / " +
-                 "SPLICE / UDP-STREAM / UDP-QUIC 标签，表单按传输模式自动联动防误配，并兼容 ?network= 分享链接写法。",
-                 "Cleaner HALO labels & form linkage: unifies AUTO / QUIC / H2 / TCP / CDN / SPLICE / UDP-STREAM / UDP-QUIC " +
-                 "tags across node cards, address lines, and proxy lists, locks conflicting form combos, and accepts ?network= links."))),
+                 "SPLICE / UDP-STREAM / UDP-QUIC 标签，添加与编辑表单按传输模式自动联动防误配，并兼容 ?network= 分享链接写法。",
+                 "Unified HALO labels & form linkage: standardizes AUTO / QUIC / H2 / TCP / CDN / SPLICE / " +
+                 "UDP-STREAM / UDP-QUIC tags across node cards, address lines, and proxy lists, prevents conflicting " +
+                 "form selections, and accepts ?network= links."),
+                ("应用内更新中断自动恢复：更新内核或规则库时就算中途意外打断，重开也会自动回退到可用版本，不影响正常联网。",
+                 "Safe recovery for interrupted updates: automatically falls back to a working core or rule index " +
+                 "if an in-app update is interrupted mid-flight."))),
         Entry("3.2.0",
             "修改设置有没有真正生效一眼看清，电脑断电或程序意外关闭后也能自动恢复上网设置，改规则与日常切换更省心。",
             "See at a glance whether your changes are live, recover cleanly after unexpected exits, " +

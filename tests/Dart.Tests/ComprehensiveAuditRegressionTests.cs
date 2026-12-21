@@ -4635,4 +4635,208 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
 
         ctrl.Runtime.ForceCoreRunningForTest = false;
     }
+
+    private static byte[] CreateSyntheticPeBytes(byte versionTag)
+    {
+        var bytes = new byte[600 * 1024];
+        bytes[0] = (byte)'M';
+        bytes[1] = (byte)'Z';
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(0x3C, 4), 128);
+        "PE\0\0"u8.CopyTo(bytes.AsSpan(128, 4));
+        bytes[200] = versionTag;
+        return bytes;
+    }
+
+    [Fact]
+    public async Task UpdateGeoDataAndCore_CommitOrRestartFailureWithFailedRollback_PreservesRecoveryRequiredJournal()
+    {
+        // --- Part 1: UpdateGeoDataSafelyAsync commit failure after StopForCommitAsync + failed rollback restart ---
+        {
+            var dir = Path.Combine(_tempDir, "p1-geodata-commit-fail");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            Directory.CreateDirectory(dir);
+            using var ctrl = new DartController(dir, bundledBinDirectory: emptyBin, proxyBackend: new MockSystemProxyBackend());
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-geo",
+                Name = "Geo Sub",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "G1", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
+
+            Directory.CreateDirectory(ctrl.Core.CoreDataDirectory);
+            var oldFgd = CreateSyntheticFgdBytes(1_700_001_000);
+            File.WriteAllBytes(ctrl.Core.FletchGeoDataPath, oldFgd);
+
+            var failStart = false;
+            ctrl.Runtime.StartCoreTestHook = (_, _) =>
+            {
+                if (failStart) throw new InvalidOperationException("Simulated GeoData rollback restart failure");
+                ctrl.Runtime.ForceCoreRunningForTest = true;
+                return Task.CompletedTask;
+            };
+            ctrl.Runtime.StopCoreTestHook = () =>
+            {
+                ctrl.Runtime.ForceCoreRunningForTest = false;
+                return Task.CompletedTask;
+            };
+            await ctrl.StartCoreAsync();
+
+            var stateChangedCount = 0;
+            ctrl.StateChanged += () => Interlocked.Increment(ref stateChangedCount);
+            failStart = true;
+            ctrl.Updates.UpdateGeoDataTestHook = async (beforeCommitAsync, _) =>
+            {
+                await beforeCommitAsync!();
+                throw new IOException("Simulated staged GeoData commit failure");
+            };
+
+            var ex = await Assert.ThrowsAsync<OperationRecoveryException>(() => ctrl.UpdateGeoDataSafelyAsync());
+            Assert.Equal(OperationResultStatus.FailedWithRecoveryRequired, ex.Status);
+            Assert.IsType<IOException>(ex.InnerException);
+            Assert.IsType<InvalidOperationException>(ex.RecoveryException);
+            Assert.Equal(CoreRuntimeState.Faulted, ctrl.RuntimeState);
+            Assert.Equal(RuntimeConsistencyState.Unknown, ctrl.ConfigApplyState);
+            Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+            Assert.Equal(1, ctrl.PendingRecoveryCount);
+            Assert.True(Volatile.Read(ref stateChangedCount) >= 1);
+
+            var pending = Assert.Single(ctrl.Transactions.ListPending());
+            Assert.Equal("UpdateGeoData", pending.OperationType);
+            Assert.Equal("RecoveryRequired", pending.Phase);
+            Assert.Contains("Simulated GeoData rollback restart failure", pending.FailureReason ?? "", StringComparison.Ordinal);
+
+            // Persisted on disk for fresh journal reader (must NOT have been completed/erased!)
+            var persisted = Assert.Single(new TransactionJournal(dir).ListPending());
+            Assert.Equal(pending.TransactionId, persisted.TransactionId);
+            Assert.Equal("RecoveryRequired", persisted.Phase);
+            Assert.Equal(oldFgd, File.ReadAllBytes(ctrl.Core.FletchGeoDataPath));
+        }
+
+        // --- Part 2: UpdateFletchCoreSafelyAsync commit failure after StopForCommitAsync + failed rollback restart ---
+        {
+            var dir = Path.Combine(_tempDir, "p1-core-commit-fail");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            Directory.CreateDirectory(dir);
+            using var ctrl = new DartController(dir, bundledBinDirectory: emptyBin, proxyBackend: new MockSystemProxyBackend());
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-core",
+                Name = "Core Sub",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "C1", Type = "socks5", Server = "127.0.0.1", Port = 1082 }]
+            }, makeActiveIfNone: true);
+
+            Directory.CreateDirectory(ctrl.Core.FletchDirectory);
+            var targetBin = Path.Combine(ctrl.Core.FletchDirectory, AppConstants.FletchBinaryName);
+            var oldPe = CreateSyntheticPeBytes(0x11);
+            File.WriteAllBytes(targetBin, oldPe);
+
+            var failStart = false;
+            ctrl.Runtime.StartCoreTestHook = (_, _) =>
+            {
+                if (failStart) throw new InvalidOperationException("Simulated Core rollback restart failure");
+                ctrl.Runtime.ForceCoreRunningForTest = true;
+                return Task.CompletedTask;
+            };
+            ctrl.Runtime.StopCoreTestHook = () =>
+            {
+                ctrl.Runtime.ForceCoreRunningForTest = false;
+                return Task.CompletedTask;
+            };
+            await ctrl.StartCoreAsync();
+
+            var stateChangedCount = 0;
+            ctrl.StateChanged += () => Interlocked.Increment(ref stateChangedCount);
+            failStart = true;
+            ctrl.Updates.DownloadFletchCoreTestHook = async (beforeCommitAsync, _) =>
+            {
+                await beforeCommitAsync!();
+                File.Copy(targetBin, ctrl.Core.FletchPreviousBinaryPath, overwrite: true);
+                File.WriteAllBytes(targetBin, CreateSyntheticPeBytes(0x22));
+                throw new IOException("Simulated core binary commit failure");
+            };
+
+            var ex = await Assert.ThrowsAsync<OperationRecoveryException>(() => ctrl.UpdateFletchCoreSafelyAsync());
+            Assert.Equal(OperationResultStatus.FailedWithRecoveryRequired, ex.Status);
+            Assert.IsType<IOException>(ex.InnerException);
+            Assert.IsType<InvalidOperationException>(ex.RecoveryException);
+            Assert.Equal(CoreRuntimeState.Faulted, ctrl.RuntimeState);
+            Assert.Equal(RuntimeConsistencyState.Unknown, ctrl.ConfigApplyState);
+            Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConsistencyState);
+            Assert.Equal(1, ctrl.PendingRecoveryCount);
+            Assert.True(Volatile.Read(ref stateChangedCount) >= 1);
+
+            var pending = Assert.Single(ctrl.Transactions.ListPending());
+            Assert.Equal("UpdateCoreBinary", pending.OperationType);
+            Assert.Equal("RecoveryRequired", pending.Phase);
+            Assert.Contains("Simulated Core rollback restart failure", pending.FailureReason ?? "", StringComparison.Ordinal);
+
+            // Persisted on disk AND previous valid binary bytes were force-restored from .prev
+            var persisted = Assert.Single(new TransactionJournal(dir).ListPending());
+            Assert.Equal(pending.TransactionId, persisted.TransactionId);
+            Assert.Equal("RecoveryRequired", persisted.Phase);
+            Assert.Equal(oldPe, File.ReadAllBytes(targetBin));
+        }
+
+        // --- Part 3: Post-commit restart failure with successful rollback restores .prev and completes journal cleanly ---
+        {
+            var dir = Path.Combine(_tempDir, "p1-core-rollback-ok");
+            var emptyBin = Path.Combine(dir, "no-bin");
+            Directory.CreateDirectory(dir);
+            using var ctrl = new DartController(dir, bundledBinDirectory: emptyBin, proxyBackend: new MockSystemProxyBackend());
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-rb",
+                Name = "Rollback Sub",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "R1", Type = "socks5", Server = "127.0.0.1", Port = 1083 }]
+            }, makeActiveIfNone: true);
+
+            Directory.CreateDirectory(ctrl.Core.FletchDirectory);
+            var targetBin = Path.Combine(ctrl.Core.FletchDirectory, AppConstants.FletchBinaryName);
+            var oldPe = CreateSyntheticPeBytes(0x31);
+            var newPe = CreateSyntheticPeBytes(0x32);
+            File.WriteAllBytes(targetBin, oldPe);
+
+            var startCalls = 0;
+            ctrl.Runtime.StartCoreTestHook = (_, _) =>
+            {
+                var call = Interlocked.Increment(ref startCalls);
+                if (call == 2) throw new InvalidOperationException("New core binary crashed on start");
+                ctrl.Runtime.ForceCoreRunningForTest = true;
+                return Task.CompletedTask;
+            };
+            ctrl.Runtime.StopCoreTestHook = () =>
+            {
+                ctrl.Runtime.ForceCoreRunningForTest = false;
+                return Task.CompletedTask;
+            };
+            await ctrl.StartCoreAsync();
+
+            var stateChangedCount = 0;
+            ctrl.StateChanged += () => Interlocked.Increment(ref stateChangedCount);
+            ctrl.Updates.DownloadFletchCoreTestHook = async (beforeCommitAsync, _) =>
+            {
+                await beforeCommitAsync!();
+                File.Copy(targetBin, ctrl.Core.FletchPreviousBinaryPath, overwrite: true);
+                File.WriteAllBytes(targetBin, newPe);
+                ctrl.Core.InvalidateBinaryCache();
+                return "9.9.9";
+            };
+
+            var startEx = await Assert.ThrowsAsync<InvalidOperationException>(() => ctrl.UpdateFletchCoreSafelyAsync());
+            Assert.Contains("New core binary crashed on start", startEx.Message, StringComparison.Ordinal);
+            Assert.Equal(3, Volatile.Read(ref startCalls)); // initial start + failed new start + successful rollback start
+            Assert.Equal(oldPe, File.ReadAllBytes(targetBin)); // .prev force-restored despite valid PE header on newPe!
+            Assert.Empty(ctrl.Transactions.ListPending());
+            Assert.Equal(RuntimeConsistencyState.RolledBack, ctrl.ConfigApplyState);
+            Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+            Assert.True(Volatile.Read(ref stateChangedCount) >= 1);
+            ctrl.Runtime.ForceCoreRunningForTest = false;
+        }
+    }
 }

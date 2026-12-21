@@ -1002,37 +1002,34 @@ public sealed class DartController : IDisposable {
         _applyTracker.MarkRolledBack(null);
         RaiseStateChanged();
     }
-    private static bool RestorePreviousBinaryFiles(CoreManager core) {
-        if (core.RestorePreviousCoreBinaryIfBroken()) return true;
-        if (!File.Exists(core.FletchPreviousBinaryPath) || !Fu.IsValidPeExecutable(core.FletchPreviousBinaryPath, 512 * 1024))
-            return false;
-        Fu.ReplaceFile(core.FletchPreviousBinaryPath, Path.Combine(core.FletchDirectory, FletchBinaryName));
-        Try(() => {
-            if (File.Exists(core.FletchPreviousVersionMarkerPath))
-                Fu.ReplaceFile(core.FletchPreviousVersionMarkerPath, core.FletchVersionMarkerPath);
-            else Fu.TryDelete(core.FletchVersionMarkerPath);
-        });
-        core.InvalidateBinaryCache();
-        return true;
-    }
-    private static bool RestorePreviousGeoDataFile(CoreManager core) {
-        if (core.RestorePreviousGeoDataIfBroken()) return true;
-        if (!File.Exists(core.FletchPreviousGeoDataPath) || !Fu.IsValidFletchGeoFile(core.FletchPreviousGeoDataPath))
-            return false;
-        Fu.ReplaceFile(core.FletchPreviousGeoDataPath, core.FletchGeoDataPath);
-        return true;
-    }
-    public async Task UpdateGeoDataSafelyAsync(IProgress<double>? progress = null, CancellationToken ct = default) {
-        var logTxId = BeginTxLog("UpdateGeoData", FletchGeoDataFileName); var sw = Stopwatch.StartNew();
+    private sealed record StagedAssetUpdateSpec<T>(
+        string OperationType,
+        string ResourceId,
+        string[] ProtectedFiles,
+        Func<(string? PrevValue, string? PrevRevision)> CapturePrevious,
+        Func<Func<Task>, Func<Task>, Action<string?, string?>, Task<T>> StageAndCommitAsync,
+        Func<bool> RestorePrevious,
+        Func<bool> IsCurrentAssetValid,
+        Action CleanupPrevious,
+        Func<T, string> FormatSupersededReason,
+        Func<T, string?> FormatSuccessLogDetail,
+        Action<T, bool>? OnSucceededAfterComplete,
+        string BackupMissingError,
+        string RollbackRestoredLog,
+        Func<string, string> FormatRecoveryErrorEn,
+        Func<string, string> FormatRecoveryErrorZh);
+
+    private async Task<T> ExecuteStagedAssetUpdateAsync<T>(StagedAssetUpdateSpec<T> spec, CancellationToken ct) {
+        var logTxId = BeginTxLog(spec.OperationType, spec.ResourceId); var sw = Stopwatch.StartNew();
         IDisposable? guard = null, txScope = null; PendingTransactionRecord? jRec = null;
-        bool stopped = false, wasSys = HasSysProxy, hot = false;
+        bool stopped = false, committed = false, hadPrevious = false, wasSys = HasSysProxy;
         async Task AcquireAsync() {
             guard ??= await CA(_runtime.AcquireExclusiveLifecycleGuardAsync(true, ct: ct));
             if (jRec == null) {
-                var prevGeoSha = Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath)
-                    ? Try(() => Fu.Sha256File(Core.FletchGeoDataPath)) : null;
-                jRec = Transactions.Begin("UpdateGeoData", FletchGeoDataFileName, prevGeoSha, "updating", "ApplyingExternal",
-                    [FletchGeoDataFileName, FletchGeoDataFileName + ".prev"], previousRevision: prevGeoSha);
+                var (prevVal, prevRev) = spec.CapturePrevious();
+                hadPrevious = HasText(prevRev);
+                jRec = Transactions.Begin(spec.OperationType, spec.ResourceId, prevVal, "updating", "ApplyingExternal",
+                    spec.ProtectedFiles, previousRevision: prevRev);
                 txScope = _recovery.TrackInFlight(jRec.TransactionId);
             }
         }
@@ -1041,208 +1038,182 @@ public sealed class DartController : IDisposable {
             if (stopped) return;
             wasSys = HasSysProxy; await CA(_runtime.StopUnlockedAsync(false)); stopped = true;
         }
-        try {
-            await CA(Updates.UpdateGeoDataAsync(RunningProxyPort, progress, async () => {
-                await CA(AcquireAsync());
-                Updates.BackupCurrentGeoDataForRollback();
-                if (Core.IsRunning) hot = true;
-                else if (_runtime.CoreIntended) await CA(StopForCommitAsync());
-            }, ct));
-            var staged = Path.Combine(Core.CoreDataDirectory, "fletch.fgd.stage");
-            var newGeoSha = File.Exists(staged) && Fu.IsValidFletchGeoFile(staged)
-                ? Try(() => Fu.Sha256File(staged))
-                : Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath) ? Try(() => Fu.Sha256File(Core.FletchGeoDataPath)) : null;
-            if (jRec != null && HasText(newGeoSha))
+        void MarkCommitted(string? targetVal, string? targetRev) {
+            if (jRec != null && (HasText(targetVal) || HasText(targetRev)))
                 Try(() => Transactions.UpdatePhase(jRec.TransactionId, "CommittedIndex",
-                    targetValue: newGeoSha, targetRevision: newGeoSha));
-            void CommitStaged() {
-                if (!File.Exists(staged)) return;
-                Updates.BackupCurrentGeoDataForRollback();
-                Fu.ReplaceFile(staged, Core.FletchGeoDataPath);
-                Updates.CommitFletchGeoDataTimestamp();
-            }
-            if (File.Exists(staged)) {
-                if (hot && Core.IsRunning) {
-                    try {
-                        await CA(Core.SyncElevatedGeoDataAsync(ct));
-                        var r = await CA(Api.ReloadFletchGeoDataAsync(ct));
-                        Updates.BackupCurrentGeoDataForRollback();
-                        if (File.Exists(staged)) try { Fu.ReplaceFile(staged, Core.FletchGeoDataPath); } catch { Fu.TryDelete(staged); }
-                        Updates.CommitFletchGeoDataTimestamp();
-                        var asn = r.HasAsn ? $" / {r.AsnRanges} ASN" : "";
-                        Log($"Hot-reloaded {FletchGeoDataFileName} from {FletchGeoDataRepo}: "
-                            + $"{r.GeositeCategories} GeoSite / {r.GeoipCategories} GeoIP{asn} ({r.FileSize} B).");
-                    } catch (OperationCanceledException) { throw; }
-                    catch (Exception ex) {
-                        Log($"Hot .fgd reload via /fletch/geodata/reload failed ({Toolbox.RedactForExport(ex.Message)}); stopping core to commit.");
-                        await CA(StopForCommitAsync());
-                        CommitStaged();
-                    }
-                } else CommitStaged();
-            }
-            if (stopped && !_runtime.ShuttingDown) {
-                try {
-                    await CA(StartCoreUnlockedAsync(default, wasSys));
-                } catch (Exception startEx) {
-                    if (jRec != null) Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
-                    var restored = Try(() => RestorePreviousGeoDataFile(Core), false);
-                    Exception? recEx = null;
-                    if (restored && !_runtime.ShuttingDown) {
-                        using var recCts = CreateRecoveryCts(15_000);
-                        try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); }
-                        catch (Exception ex) { recEx = ex; }
-                    } else if (!restored) recEx = new InvalidOperationException("Previous fletch.fgd backup unavailable.");
-                    if (recEx != null) {
-                        if (jRec != null) Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
-                        RuntimeState = CoreRuntimeState.Faulted;
-                        var errMsg = Msg(
-                            $"GeoData update failed and restoring the previous GeoData also failed: {recEx.Message}",
-                            $"GeoData 更新失败，且回滚恢复旧 GeoData 也失败：{recEx.Message}");
-                        _applyTracker.SetState(
-                            jRec != null ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.RecoveryRequired, errMsg);
-                        txScope?.Dispose(); txScope = null;
-                        RefreshRecoverySummarySnapshot();
-                        RaiseStateChanged();
-                        throw new OperationRecoveryException(
-                            errMsg, OperationResultStatus.FailedWithRecoveryRequired, startEx, recEx);
-                    }
-                    _applyTracker.MarkRolledBack(null);
-                    Log("Restored previous fletch.fgd after restart failure.");
-                    if (jRec != null) Try(() => Transactions.Complete(jRec.TransactionId));
-                    txScope?.Dispose(); txScope = null;
-                    RefreshRecoverySummarySnapshot();
-                    RaiseStateChanged();
-                    throw;
-                }
-            }
-            Fu.TryDelete(Core.FletchPreviousGeoDataPath);
+                    targetValue: targetVal, targetRevision: targetRev));
+        }
+        try {
+            var result = await CA(spec.StageAndCommitAsync(AcquireAsync, StopForCommitAsync, MarkCommitted));
+            committed = true;
+            if (stopped && !_runtime.ShuttingDown)
+                await CA(StartCoreUnlockedAsync(default, wasSys));
+            spec.CleanupPrevious();
             if (jRec != null) Try(() => Transactions.Complete(jRec.TransactionId));
             txScope?.Dispose(); txScope = null;
             if (jRec != null) _recovery.CompleteSupersededForExplicitOperation(
-                "UpdateGeoData", FletchGeoDataFileName, jRec.TransactionId, "Superseded by verified GeoData update.", Log);
+                spec.OperationType, spec.ResourceId, jRec.TransactionId, spec.FormatSupersededReason(result), Log);
             RefreshRecoverySummarySnapshot();
-            if (!stopped && !ActiveOrIntended) MarkSavedPendingStartIfStopped();
+            spec.OnSucceededAfterComplete?.Invoke(result, stopped);
             RaiseStateChanged();
-            EndTxLog(logTxId, "UpdateGeoData", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
-        } catch (Exception ex) {
-            if (stopped && !Core.IsRunning && !_runtime.ShuttingDown && ex is not OperationRecoveryException) {
-                using var recCts = CreateRecoveryCts(15_000);
-                Try(() => RestorePreviousGeoDataFile(Core));
-                await CA(TryAsync(() => StartCoreUnlockedAsync(recCts.Token, wasSys)));
+            EndTxLog(logTxId, spec.OperationType, OperationResultStatus.Succeeded, sw.ElapsedMilliseconds,
+                spec.FormatSuccessLogDetail(result));
+            return result;
+        } catch (Exception primaryEx) {
+            if (stopped && !_runtime.ShuttingDown) {
+                if (jRec != null) Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
+                var restored = Try(spec.RestorePrevious, false);
+                Exception? recEx = null;
+                if (restored || (!committed && spec.IsCurrentAssetValid())) {
+                    using var recCts = CreateRecoveryCts(15_000);
+                    try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); }
+                    catch (Exception ex) { recEx = ex; }
+                } else recEx = new InvalidOperationException(spec.BackupMissingError);
+                if (recEx != null) {
+                    if (jRec != null) Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
+                    RuntimeState = CoreRuntimeState.Faulted;
+                    var errMsg = Msg(spec.FormatRecoveryErrorEn(recEx.Message), spec.FormatRecoveryErrorZh(recEx.Message));
+                    _applyTracker.SetState(
+                        jRec != null ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.RecoveryRequired, errMsg);
+                    txScope?.Dispose(); txScope = null;
+                    RefreshRecoverySummarySnapshot();
+                    RaiseStateChanged();
+                    EndTxLog(logTxId, spec.OperationType, OperationResultStatus.FailedWithRecoveryRequired,
+                        sw.ElapsedMilliseconds, recEx.Message);
+                    throw new OperationRecoveryException(
+                        errMsg, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
+                }
+                _applyTracker.MarkRolledBack(null);
+                Log(spec.RollbackRestoredLog);
+                if (jRec != null) Try(() => Transactions.Complete(jRec.TransactionId));
+                txScope?.Dispose(); txScope = null;
+                RefreshRecoverySummarySnapshot();
+                RaiseStateChanged();
+                EndTxLog(logTxId, spec.OperationType,
+                    primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled
+                        : OperationResultStatus.FailedAndRolledBack,
+                    sw.ElapsedMilliseconds, primaryEx.Message);
+                throw;
             }
-            if (jRec != null && ex is not OperationRecoveryException) Try(() => Transactions.Complete(jRec.TransactionId));
+            if (jRec != null) {
+                if (hadPrevious && !spec.IsCurrentAssetValid() && !(Try(spec.RestorePrevious, false) && spec.IsCurrentAssetValid()))
+                    Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, primaryEx.Message));
+                else Try(() => Transactions.Complete(jRec.TransactionId));
+            }
             txScope?.Dispose(); txScope = null;
             RefreshRecoverySummarySnapshot();
-            EndTxLog(logTxId, "UpdateGeoData",
-                ex is OperationRecoveryException ore ? ore.Status
-                    : ex is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
-                sw.ElapsedMilliseconds, ex.Message);
+            RaiseStateChanged();
+            EndTxLog(logTxId, spec.OperationType,
+                primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled
+                    : OperationResultStatus.FailedWithoutChange,
+                sw.ElapsedMilliseconds, primaryEx.Message);
             throw;
         } finally {
             txScope?.Dispose();
             guard?.Dispose();
         }
     }
-    public async Task<string> UpdateFletchCoreSafelyAsync(
-        IProgress<double>? progress = null, CancellationToken ct = default, string? overrideReleaseApiUrl = null) {
-        var logTxId = BeginTxLog("UpdateCoreBinary", FletchBinaryName); var sw = Stopwatch.StartNew();
-        IDisposable? guard = null, txScope = null; PendingTransactionRecord? jRec = null;
-        bool stopped = false, wasSys = HasSysProxy;
-        async Task AcquireAsync() {
-            guard ??= await CA(_runtime.AcquireExclusiveLifecycleGuardAsync(true, ct: ct));
-            if (jRec == null) {
+
+    public Task UpdateGeoDataSafelyAsync(IProgress<double>? progress = null, CancellationToken ct = default) =>
+        ExecuteStagedAssetUpdateAsync(new StagedAssetUpdateSpec<int>(
+            OperationType: "UpdateGeoData",
+            ResourceId: FletchGeoDataFileName,
+            ProtectedFiles: [FletchGeoDataFileName, FletchGeoDataFileName + ".prev"],
+            CapturePrevious: () => {
+                var sha = Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath)
+                    ? Try(() => Fu.Sha256File(Core.FletchGeoDataPath)) : null;
+                return (sha, sha);
+            },
+            StageAndCommitAsync: async (acquireAsync, stopForCommitAsync, markCommitted) => {
+                var hot = false;
+                await CA(Updates.UpdateGeoDataAsync(RunningProxyPort, progress, async () => {
+                    await CA(acquireAsync());
+                    Updates.BackupCurrentGeoDataForRollback();
+                    if (Core.IsRunning) hot = true;
+                    else if (ActiveOrIntended) await CA(stopForCommitAsync());
+                }, ct));
+                var staged = Path.Combine(Core.CoreDataDirectory, "fletch.fgd.stage");
+                var newGeoSha = File.Exists(staged) && Fu.IsValidFletchGeoFile(staged)
+                    ? Try(() => Fu.Sha256File(staged))
+                    : Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath) ? Try(() => Fu.Sha256File(Core.FletchGeoDataPath)) : null;
+                if (HasText(newGeoSha)) markCommitted(newGeoSha, newGeoSha);
+                void CommitStaged() {
+                    if (!File.Exists(staged)) return;
+                    Updates.BackupCurrentGeoDataForRollback();
+                    Fu.ReplaceFile(staged, Core.FletchGeoDataPath);
+                    Updates.CommitFletchGeoDataTimestamp();
+                }
+                if (File.Exists(staged)) {
+                    if (hot && Core.IsRunning) {
+                        try {
+                            await CA(Core.SyncElevatedGeoDataAsync(ct));
+                            var r = await CA(Api.ReloadFletchGeoDataAsync(ct));
+                            Updates.BackupCurrentGeoDataForRollback();
+                            if (File.Exists(staged)) try { Fu.ReplaceFile(staged, Core.FletchGeoDataPath); } catch { Fu.TryDelete(staged); }
+                            Updates.CommitFletchGeoDataTimestamp();
+                            var asn = r.HasAsn ? $" / {r.AsnRanges} ASN" : "";
+                            Log($"Hot-reloaded {FletchGeoDataFileName} from {FletchGeoDataRepo}: "
+                                + $"{r.GeositeCategories} GeoSite / {r.GeoipCategories} GeoIP{asn} ({r.FileSize} B).");
+                        } catch (OperationCanceledException) { throw; }
+                        catch (Exception ex) {
+                            Log($"Hot .fgd reload via /fletch/geodata/reload failed ({Toolbox.RedactForExport(ex.Message)}); "
+                                + "stopping core to commit.");
+                            await CA(stopForCommitAsync());
+                            CommitStaged();
+                        }
+                    } else CommitStaged();
+                }
+                return 0;
+            },
+            RestorePrevious: () => Core.RestorePreviousGeoData(force: true),
+            IsCurrentAssetValid: () => Fu.IsValidFletchGeoFile(Core.FletchGeoDataPath),
+            CleanupPrevious: () => Fu.TryDelete(Core.FletchPreviousGeoDataPath),
+            FormatSupersededReason: static _ => "Superseded by verified GeoData update.",
+            FormatSuccessLogDetail: static _ => null,
+            OnSucceededAfterComplete: (_, stopped) => { if (!stopped && !ActiveOrIntended) MarkSavedPendingStartIfStopped(); },
+            BackupMissingError: "Previous fletch.fgd backup unavailable.",
+            RollbackRestoredLog: "Restored previous fletch.fgd after restart failure.",
+            FormatRecoveryErrorEn: static m => $"GeoData update failed and restoring the previous GeoData also failed: {m}",
+            FormatRecoveryErrorZh: static m => $"GeoData 更新失败，且回滚恢复旧 GeoData 也失败：{m}"), ct);
+
+    public Task<string> UpdateFletchCoreSafelyAsync(
+        IProgress<double>? progress = null, CancellationToken ct = default, string? overrideReleaseApiUrl = null) =>
+        ExecuteStagedAssetUpdateAsync(new StagedAssetUpdateSpec<string>(
+            OperationType: "UpdateCoreBinary",
+            ResourceId: FletchBinaryName,
+            ProtectedFiles: [FletchBinaryName, FletchBinaryName + ".prev"],
+            CapturePrevious: () => {
                 var prevVer = Core.GetCachedVersion();
                 var prevBin = Core.ResolveBinaryPath();
                 var prevSha = prevBin != null && Fu.IsValidPeExecutable(prevBin, 512 * 1024)
                     ? Try(() => Fu.Sha256File(prevBin)) : null;
-                jRec = Transactions.Begin("UpdateCoreBinary", FletchBinaryName, prevVer, "updating", "ApplyingExternal",
-                    [FletchBinaryName, FletchBinaryName + ".prev"], previousRevision: prevSha ?? prevVer);
-                txScope = _recovery.TrackInFlight(jRec.TransactionId);
-            }
-        }
-        async Task StopForCommitAsync() {
-            await CA(AcquireAsync());
-            if (stopped) return;
-            wasSys = HasSysProxy; await CA(_runtime.StopUnlockedAsync(false)); stopped = true;
-        }
-        try {
-            var ver = await CA(Updates.DownloadFletchCoreAsync(RunningProxyPort, progress, ct, async () => {
-                await CA(AcquireAsync());
-                if (ActiveOrIntended) await CA(StopForCommitAsync());
-            }, overrideReleaseApiUrl));
-            var newBin = Core.ResolveBinaryPath(true);
-            var newSha = newBin != null && Fu.IsValidPeExecutable(newBin, 512 * 1024)
-                ? Try(() => Fu.Sha256File(newBin)) : null;
-            if (jRec != null)
-                Try(() => Transactions.UpdatePhase(jRec.TransactionId, "CommittedIndex",
-                    targetValue: ver, targetRevision: newSha ?? ver));
-            await CA(Core.GetCoreVersionAsync(default));
-            if (stopped && !_runtime.ShuttingDown) {
-                try {
-                    await CA(StartCoreUnlockedAsync(default, wasSys));
-                } catch (Exception startEx) {
-                    if (jRec != null) Try(() => Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
-                    var restored = Try(() => RestorePreviousBinaryFiles(Core), false);
-                    Exception? recEx = null;
-                    if (restored && !_runtime.ShuttingDown) {
-                        using var recCts = CreateRecoveryCts(15_000);
-                        try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); }
-                        catch (Exception ex) { recEx = ex; }
-                    } else if (!restored) recEx = new InvalidOperationException("Previous Fletch binary backup unavailable.");
-                    if (recEx != null) {
-                        if (jRec != null) Try(() => Transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
-                        RuntimeState = CoreRuntimeState.Faulted;
-                        var errMsg = Msg(
-                            $"Core update failed and rolling back to the previous core also failed: {recEx.Message}",
-                            $"内核更新失败，且回滚至旧版内核也失败：{recEx.Message}");
-                        _applyTracker.SetState(
-                            jRec != null ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.RecoveryRequired, errMsg);
-                        txScope?.Dispose(); txScope = null;
-                        RefreshRecoverySummarySnapshot();
-                        RaiseStateChanged();
-                        throw new OperationRecoveryException(
-                            errMsg, OperationResultStatus.FailedWithRecoveryRequired, startEx, recEx);
-                    }
-                    _applyTracker.MarkRolledBack(null);
-                    Log("Restored previous Fletch binary after new core failed to start.");
-                    if (jRec != null) Try(() => Transactions.Complete(jRec.TransactionId));
-                    txScope?.Dispose(); txScope = null;
-                    RefreshRecoverySummarySnapshot();
-                    RaiseStateChanged();
-                    throw;
-                }
-            }
-            Fu.TryDelete(Core.FletchPreviousBinaryPath);
-            Fu.TryDelete(Core.FletchPreviousVersionMarkerPath);
-            if (jRec != null) Try(() => Transactions.Complete(jRec.TransactionId));
-            txScope?.Dispose(); txScope = null;
-            if (jRec != null) _recovery.CompleteSupersededForExplicitOperation(
-                "UpdateCoreBinary", FletchBinaryName, jRec.TransactionId, $"Superseded by verified core update to v{ver}.", Log);
-            RefreshRecoverySummarySnapshot();
-            Log($"[gui] Updated Fletch core to v{ver}.");
-            RaiseStateChanged();
-            EndTxLog(logTxId, "UpdateCoreBinary", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds, $"v{ver}");
-            return ver;
-        } catch (Exception ex) {
-            if (stopped && !Core.IsRunning && !_runtime.ShuttingDown && ex is not OperationRecoveryException) {
-                using var recCts = CreateRecoveryCts(15_000);
-                Try(() => RestorePreviousBinaryFiles(Core));
-                await CA(TryAsync(() => StartCoreUnlockedAsync(recCts.Token, wasSys)));
-            }
-            if (jRec != null && ex is not OperationRecoveryException) Try(() => Transactions.Complete(jRec.TransactionId));
-            txScope?.Dispose(); txScope = null;
-            RefreshRecoverySummarySnapshot();
-            RaiseStateChanged();
-            EndTxLog(logTxId, "UpdateCoreBinary",
-                ex is OperationRecoveryException ore ? ore.Status
-                    : ex is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
-                sw.ElapsedMilliseconds, ex.Message);
-            throw;
-        } finally {
-            txScope?.Dispose();
-            guard?.Dispose();
-        }
-    }
+                return (prevVer, prevSha ?? prevVer);
+            },
+            StageAndCommitAsync: async (acquireAsync, stopForCommitAsync, markCommitted) => {
+                var ver = await CA(Updates.DownloadFletchCoreAsync(RunningProxyPort, progress, ct, async () => {
+                    await CA(acquireAsync());
+                    if (ActiveOrIntended) await CA(stopForCommitAsync());
+                }, overrideReleaseApiUrl));
+                var newBin = Core.ResolveBinaryPath(true);
+                var newSha = newBin != null && Fu.IsValidPeExecutable(newBin, 512 * 1024)
+                    ? Try(() => Fu.Sha256File(newBin)) : null;
+                markCommitted(ver, newSha ?? ver);
+                await CA(Core.GetCoreVersionAsync(default));
+                return ver;
+            },
+            RestorePrevious: () => Core.RestorePreviousCoreBinary(force: true),
+            IsCurrentAssetValid: () => Core.ResolveBinaryPath(true) is { } p && Fu.IsValidPeExecutable(p, 512 * 1024),
+            CleanupPrevious: () => {
+                Fu.TryDelete(Core.FletchPreviousBinaryPath);
+                Fu.TryDelete(Core.FletchPreviousVersionMarkerPath);
+            },
+            FormatSupersededReason: static ver => $"Superseded by verified core update to v{ver}.",
+            FormatSuccessLogDetail: static ver => $"v{ver}",
+            OnSucceededAfterComplete: (ver, _) => Log($"[gui] Updated Fletch core to v{ver}."),
+            BackupMissingError: "Previous Fletch binary backup unavailable.",
+            RollbackRestoredLog: "Restored previous Fletch binary after new core failed to start.",
+            FormatRecoveryErrorEn: static m => $"Core update failed and rolling back to the previous core also failed: {m}",
+            FormatRecoveryErrorZh: static m => $"内核更新失败，且回滚至旧版内核也失败：{m}"), ct);
     public string? GetAvailableCoreUpdateVersion(string? currentVersion) =>
         NewerTag(_detectedCoreUpdate, currentVersion) != null ? _detectedCoreUpdate : null;
     public void RecordDetectedCoreUpdate(string? latestVersion, string? currentVersion) {

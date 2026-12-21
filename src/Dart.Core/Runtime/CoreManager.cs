@@ -155,10 +155,11 @@ public sealed partial class CoreManager : IDisposable {
     }
     private Task<(int Code, string Out, string Err)> RunFletchCliAsync(string bin, IReadOnlyList<string> args, int ms, CancellationToken ct) =>
         RunCapturedProcessAsync(bin, args, ms, ct, safePaths: BuildSafePaths(), jobHandle: _jobHandle, stripAnsi: true);
-    public bool RestorePreviousCoreBinaryIfBroken() {
+    public bool RestorePreviousCoreBinaryIfBroken() => RestorePreviousCoreBinary(force: false);
+    public bool RestorePreviousCoreBinary(bool force = false) {
         var cur = Combine(FletchDirectory, FletchBinaryName);
         var prev = FletchPreviousBinaryPath;
-        if (File.Exists(cur) && Fu.IsValidPeExecutable(cur, 512 * 1024)) {
+        if (!force && File.Exists(cur) && Fu.IsValidPeExecutable(cur, 512 * 1024)) {
             if (File.Exists(prev)) Fu.TryDelete(prev);
             if (File.Exists(FletchPreviousVersionMarkerPath)) Fu.TryDelete(FletchPreviousVersionMarkerPath);
             return false;
@@ -174,14 +175,17 @@ public sealed partial class CoreManager : IDisposable {
             return true;
         } catch { return false; }
     }
-    public bool RestorePreviousGeoDataIfBroken() {
+    public bool RestorePreviousGeoDataIfBroken() => RestorePreviousGeoData(force: false);
+    public bool RestorePreviousGeoData(bool force = false) {
         var cur = FletchGeoDataPath;
         var prev = FletchPreviousGeoDataPath;
-        if (File.Exists(cur) && Fu.IsValidFletchGeoFile(cur)) {
+        if (!force && File.Exists(cur) && Fu.IsValidFletchGeoFile(cur)) {
             if (File.Exists(prev)) Fu.TryDelete(prev);
             return false;
         }
-        foreach (var cand in (ReadOnlySpan<string>)[prev, Combine(CoreDataDirectory, "fletch.fgd.stage")]) {
+        foreach (var cand in force
+            ? (ReadOnlySpan<string>)[prev]
+            : (ReadOnlySpan<string>)[prev, Combine(CoreDataDirectory, "fletch.fgd.stage")]) {
             if (!File.Exists(cand) || !Fu.IsValidFletchGeoFile(cand)) continue;
             try {
                 Fu.ReplaceFile(cand, cur);

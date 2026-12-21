@@ -109,8 +109,12 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
         return MakeInfo(Blank(cur) || CompareVersionTags(latest, cur) > 0,
             cur, latest, a?.BrowserDownloadUrl, sha, a?.Size, rel?.HtmlUrl, FletchCoreRepo);
     }
+    internal Func<Func<Task>?, CancellationToken, Task>? UpdateGeoDataTestHook { get; set; }
+    internal Func<Func<Task>?, CancellationToken, Task<string>>? DownloadFletchCoreTestHook { get; set; }
+
     public async Task<string> DownloadFletchCoreAsync(int proxyPort, IProgress<double>? progress = null,
         CancellationToken ct = default, Func<Task>? beforeCommitAsync = null, string? overrideReleaseApiUrl = null) {
+        if (DownloadFletchCoreTestHook is { } testHook) return await CA(testHook(beforeCommitAsync, ct));
         var (tag, rel) = await CA(ResolveLatestReleaseAsync(FletchCoreRepo, proxyPort, ct, overrideReleaseApiUrl));
         var (arch, ver) = (FletchArch, NormalizeVersionString(tag) ?? tag.TrimStart('v', 'V'));
         var canonical = $"fletch-windows-{arch}-v{ver}.zip";
@@ -163,6 +167,7 @@ public sealed partial class UpdateService(AppStore store, CoreManager coreManage
     }
     public async Task UpdateGeoDataAsync(
         int proxyPort, IProgress<double>? progress, Func<Task>? beforeCommitAsync, CancellationToken ct = default) {
+        if (UpdateGeoDataTestHook is { } testHook) { await CA(testHook(beforeCommitAsync, ct)); return; }
         store.SetGeoTimestamps(attemptedAt: NowMs());
         var (tag, rel) = await CA(ResolveLatestReleaseAsync(FletchGeoDataRepo, proxyPort, ct));
         var (zst, digest) = await CA(RequireAssetAsync(FletchGeoDataRepo, tag, rel,

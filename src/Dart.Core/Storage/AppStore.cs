@@ -59,7 +59,15 @@ public sealed class AppStore {
     private readonly HashSet<string> _deferredRuleDeletes = new(SC.OrdinalIgnoreCase);
     private volatile ScalarSettings _scalars = new("zh", "system", 7890, false, "rule");
     private long _customNodesVersion = 1, _storeMutationVersion = 1, _storeEpoch = 1;
-    internal static volatile bool EnableTransactionTimingForTest;
+    private static int _txTimingRefCount;
+    internal static bool EnableTransactionTimingForTest {
+        get => Volatile.Read(ref _txTimingRefCount) > 0;
+        set {
+            if (value) { Interlocked.Increment(ref _txTimingRefCount); return; }
+            for (int c = Volatile.Read(ref _txTimingRefCount); c > 0; c = Volatile.Read(ref _txTimingRefCount))
+                if (Interlocked.CompareExchange(ref _txTimingRefCount, c - 1, c) == c) break;
+        }
+    }
     [ThreadStatic] internal static TransactionTimingBreakdown LastTransactionTimingForTest;
     [ThreadStatic] private static double t_lastSerializeMs;
     [ThreadStatic] private static double t_lastDiskWriteMs;

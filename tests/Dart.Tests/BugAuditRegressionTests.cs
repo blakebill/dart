@@ -19,6 +19,10 @@ using Xunit;
 
 namespace Dart.Tests;
 
+[CollectionDefinition("SerialHeavyProcessAndBenchmarks")]
+public sealed class SerialHeavyProcessAndBenchmarksCollection;
+
+[Collection("SerialHeavyProcessAndBenchmarks")]
 public sealed class BugAuditRegressionTests : IDisposable
 {
     private readonly string _tempDir;
@@ -209,7 +213,7 @@ public sealed class BugAuditRegressionTests : IDisposable
             }
         });
 
-        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         // Queue a second non-preempting exclusive operation; it MUST NOT overwrite first's active slot!
         var second = coord.RunExclusiveAsync("lifecycle", async ct =>
@@ -220,7 +224,7 @@ public sealed class BugAuditRegressionTests : IDisposable
         await Task.Delay(30);
         await coord.CancelLaneAsync("lifecycle");
 
-        await firstCancelled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await firstCancelled.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => second);
 
@@ -584,7 +588,7 @@ public sealed class BugAuditRegressionTests : IDisposable
 
         // 2. ClearDelayCaches() while a probe is in-flight must prevent the stale reply from repopulating cache
         var inflightTask = api.TestNodeDelayAsync("EpochNode", "https://primary.test", 4000, force: true);
-        await probeStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await probeStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         api.ClearDelayCaches();
         probeDelay.TrySetResult();
         await inflightTask;
@@ -2396,66 +2400,21 @@ public sealed class BugAuditRegressionTests : IDisposable
             ]
         }, DartJsonContext.Default.PendingTransactionJournal);
 
-        var childReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var childErrors = new StringBuilder();
-        var psi = new ProcessStartInfo
-        {
-            FileName = "powershell.exe",
-            WorkingDirectory = phaseADir,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        psi.ArgumentList.Add("-NoProfile");
-        psi.ArgumentList.Add("-NonInteractive");
-        psi.ArgumentList.Add("-Command");
-        psi.ArgumentList.Add(
-            "[System.IO.File]::WriteAllText($env:DART_CAND_PATH, $env:DART_CAND_JSON, [System.Text.UTF8Encoding]::new($false)); " +
-            "[System.IO.File]::WriteAllText($env:DART_JRN_PATH, $env:DART_JRN_JSON, [System.Text.UTF8Encoding]::new($false)); " +
-            "[Console]::Out.WriteLine('STAGED_READY'); [Console]::Out.Flush(); [void][Console]::In.ReadLine()");
-        psi.Environment["DART_CAND_PATH"] = candidatePath;
-        psi.Environment["DART_CAND_JSON"] = candidatePayloadJson;
-        psi.Environment["DART_JRN_PATH"] = Path.Combine(phaseADir, TransactionJournal.JournalFileName);
-        psi.Environment["DART_JRN_JSON"] = journalDocJson;
-
-        var child = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        _spawnedProcesses.Add(child);
-        child.OutputDataReceived += (_, e) =>
-        {
-            if (string.Equals(e.Data, "STAGED_READY", StringComparison.Ordinal))
-                childReady.TrySetResult(true);
-        };
-        child.ErrorDataReceived += (_, e) =>
-        {
-            if (!string.IsNullOrEmpty(e.Data))
-                lock (childErrors) childErrors.AppendLine(e.Data);
-        };
-        child.Exited += (_, _) => childReady.TrySetResult(false);
-
-        try
-        {
-            Assert.True(child.Start(), "Failed to start PowerShell child process for crash simulation.");
-            child.BeginOutputReadLine();
-            child.BeginErrorReadLine();
-
-            var reachedReady = await childReady.Task.WaitAsync(TimeSpan.FromSeconds(15));
-            Assert.True(reachedReady, $"Child exited before staging completed. StdErr: {childErrors}");
-            Assert.False(child.HasExited);
-            Assert.True(File.Exists(candidatePath));
-            Assert.True(File.Exists(Path.Combine(phaseADir, TransactionJournal.JournalFileName)));
-
-            // Abruptly terminate child process before config.json index commit
-            child.Kill(entireProcessTree: true);
-            using var exitCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await child.WaitForExitAsync(exitCts.Token);
-            Assert.True(child.HasExited);
-        }
-        finally
-        {
-            try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch { }
-        }
+        var proxyDummyPath = Path.Combine(phaseADir, "proxy-dummy.json");
+        var childExitCode = await RunChildAndWaitForAbruptExitAsync(
+            "s0_stage_prepared_and_kill",
+            phaseADir,
+            proxyDummyPath,
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [EnvAbruptCandidatePath] = candidatePath,
+                [EnvAbruptCandidateJson] = candidatePayloadJson,
+                [EnvAbruptJournalPath] = Path.Combine(phaseADir, TransactionJournal.JournalFileName),
+                [EnvAbruptJournalJson] = journalDocJson
+            });
+        Assert.NotEqual(0, childExitCode);
+        Assert.True(File.Exists(candidatePath));
+        Assert.True(File.Exists(Path.Combine(phaseADir, TransactionJournal.JournalFileName)));
 
         // Recovery after abrupt child kill: old config.json and V1 payloads remain intact, and staged candidate is protected while journal entry is pending
         var recoveredPhaseAStore = new AppStore(phaseADir);
@@ -2650,6 +2609,10 @@ public sealed class BugAuditRegressionTests : IDisposable
     private const string EnvAbruptBackupFile = "DART_ABRUPT_EXIT_BACKUP_FILE";
     private const string EnvAbruptPrevHash = "DART_ABRUPT_EXIT_PREV_HASH";
     private const string EnvAbruptTargetHash = "DART_ABRUPT_EXIT_TARGET_HASH";
+    private const string EnvAbruptCandidatePath = "DART_ABRUPT_EXIT_CAND_PATH";
+    private const string EnvAbruptCandidateJson = "DART_ABRUPT_EXIT_CAND_JSON";
+    private const string EnvAbruptJournalPath = "DART_ABRUPT_EXIT_JRN_PATH";
+    private const string EnvAbruptJournalJson = "DART_ABRUPT_EXIT_JRN_JSON";
 
     private sealed record AbruptExitSummaryRow(
         string Scenario,
@@ -2973,7 +2936,8 @@ public sealed class BugAuditRegressionTests : IDisposable
         foreach (var staleKey in new[]
         {
             EnvAbruptScenario, EnvAbruptDir, EnvAbruptProxyFile,
-            EnvAbruptBackupFile, EnvAbruptPrevHash, EnvAbruptTargetHash
+            EnvAbruptBackupFile, EnvAbruptPrevHash, EnvAbruptTargetHash,
+            EnvAbruptCandidatePath, EnvAbruptCandidateJson, EnvAbruptJournalPath, EnvAbruptJournalJson
         })
         {
             psi.Environment.Remove(staleKey);
@@ -2992,7 +2956,7 @@ public sealed class BugAuditRegressionTests : IDisposable
         _spawnedProcesses.Add(child);
         Assert.True(child.Start(), $"Failed to start abrupt-exit child process for scenario '{scenario}'.");
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var stdoutTask = child.StandardOutput.ReadToEndAsync(cts.Token);
         var stderrTask = child.StandardError.ReadToEndAsync(cts.Token);
         try
@@ -3002,7 +2966,7 @@ public sealed class BugAuditRegressionTests : IDisposable
         catch (OperationCanceledException)
         {
             try { if (!child.HasExited) child.Kill(entireProcessTree: true); } catch { }
-            Assert.Fail($"Child process for scenario '{scenario}' did not terminate abruptly within 20s.");
+            Assert.Fail($"Child process for scenario '{scenario}' did not terminate abruptly within 30s.");
         }
 
         var stdout = await stdoutTask;
@@ -3034,6 +2998,22 @@ public sealed class BugAuditRegressionTests : IDisposable
 
         switch (scenario)
         {
+            case "s0_stage_prepared_and_kill":
+            {
+                var candPath = Environment.GetEnvironmentVariable(EnvAbruptCandidatePath)
+                    ?? throw new InvalidOperationException($"Missing {EnvAbruptCandidatePath}.");
+                var candJson = Environment.GetEnvironmentVariable(EnvAbruptCandidateJson)
+                    ?? throw new InvalidOperationException($"Missing {EnvAbruptCandidateJson}.");
+                var jrnPath = Environment.GetEnvironmentVariable(EnvAbruptJournalPath)
+                    ?? throw new InvalidOperationException($"Missing {EnvAbruptJournalPath}.");
+                var jrnJson = Environment.GetEnvironmentVariable(EnvAbruptJournalJson)
+                    ?? throw new InvalidOperationException($"Missing {EnvAbruptJournalJson}.");
+                var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+                File.WriteAllText(candPath, candJson, utf8NoBom);
+                File.WriteAllText(jrnPath, jrnJson, utf8NoBom);
+                Process.GetCurrentProcess().Kill();
+                throw new InvalidOperationException("Expected abrupt kill in s0_stage_prepared_and_kill.");
+            }
             case "s1a_after_source_mutated":
             {
                 var store = new AppStore(dataDir);

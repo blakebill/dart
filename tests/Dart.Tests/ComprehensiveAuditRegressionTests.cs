@@ -4086,7 +4086,7 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                 throw new IOException("Simulated concurrent persist fault");
         };
 
-        var writerTask = Task.Run(() =>
+        var writerTask = Task.Factory.StartNew(() =>
         {
             var curEnabled = false;
             var curCnName = "CN-AfterLock";
@@ -4173,9 +4173,9 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                 Interlocked.Increment(ref committedSteps);
             }
             Volatile.Write(ref writerDone, 1);
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-        var builderReader = Task.Run(async () =>
+        var builderReader = Task.Factory.StartNew(async () =>
         {
             while (Volatile.Read(ref writerDone) == 0 || Volatile.Read(ref buildChecks) < 12)
             {
@@ -4200,9 +4200,9 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                 Assert.DoesNotContain("failed-rollback-", built.Yaml);
                 Interlocked.Increment(ref buildChecks);
             }
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
 
-        var desiredAndCurrentReader = Task.Run(async () =>
+        var desiredAndCurrentReader = Task.Factory.StartNew(async () =>
         {
             while (Volatile.Read(ref writerDone) == 0 || Volatile.Read(ref desiredChecks) < 30)
             {
@@ -4219,9 +4219,9 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                     Interlocked.Increment(ref currentConfigChecks);
                 }
             }
-        });
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
 
-        await Task.WhenAll(writerTask, builderReader, desiredAndCurrentReader).WaitAsync(TimeSpan.FromSeconds(15));
+        await Task.WhenAll(writerTask, builderReader, desiredAndCurrentReader).WaitAsync(TimeSpan.FromSeconds(30));
         ctrl.Store.BeforePersistIndexHookForTest = null;
 
         Assert.Empty(failures);

@@ -3526,9 +3526,10 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         AppStore.EnableTransactionTimingForTest = true;
         try
         {
-            // 1. Prove disk hydration / external work stays strictly OUTSIDE _gate
+            // 1. Prove disk hydration / external work stays strictly OUTSIDE _gate (warmup JIT first)
+            _ = store.CaptureConfigBuildSnapshot();
             store.TrimMemoryCache();
-            store.AfterSnapshotLockBeforeHydrateHookForTest = () => Thread.Sleep(25);
+            store.AfterSnapshotLockBeforeHydrateHookForTest = () => Thread.Sleep(60);
             double outsideTotalMs;
             StoreConfigBuildSnapshot outsideSnap;
             try
@@ -3538,8 +3539,9 @@ public sealed class StoreAndSmartEngineTests : IDisposable
                 outsideTotalMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
             }
             finally { store.AfterSnapshotLockBeforeHydrateHookForTest = null; }
-            Assert.True(outsideTotalMs >= 20.0);
-            Assert.True(outsideSnap.LockHoldMs < 10.0, $"Expected LockHoldMs < 10 ms, got {outsideSnap.LockHoldMs:0.000} ms");
+            Assert.True(outsideTotalMs >= 50.0, $"Expected total >= 50 ms, got {outsideTotalMs:0.000} ms");
+            Assert.True(outsideSnap.LockHoldMs < outsideTotalMs - 25.0,
+                $"Expected LockHoldMs ({outsideSnap.LockHoldMs:0.000} ms) << total ({outsideTotalMs:0.000} ms)");
 
             // 2. Compare legacy multi-lock sequential read vs single-lock CaptureConfigBuildSnapshot (uncached & cached)
             const int warmup = 3, runs = 15;

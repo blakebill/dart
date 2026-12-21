@@ -14,6 +14,7 @@ using Xunit;
 
 namespace Dart.Tests;
 
+[Collection("SerialHeavyProcessAndBenchmarks")]
 public sealed class HotPathBenchmarkTests : IDisposable
 {
     private readonly string _tempDir;

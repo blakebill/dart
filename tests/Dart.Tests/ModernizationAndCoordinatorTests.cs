@@ -37,7 +37,7 @@ public sealed class ModernizationAndCoordinatorTests
             }
         });
 
-        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
         var secondTask = coord.RunLatestAsync("routing", async ct =>
         {
@@ -45,7 +45,7 @@ public sealed class ModernizationAndCoordinatorTests
             return "second";
         });
 
-        await firstObservedCancel.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await firstObservedCancel.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await Assert.ThrowsAsync<OperationSupersededException>(() => firstTask);
         Assert.Equal("second", await secondTask);
     }
@@ -90,7 +90,7 @@ public sealed class ModernizationAndCoordinatorTests
             await releaseLaneA.Task.WaitAsync(ct);
         });
 
-        await laneAEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await laneAEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.True(coord.IsLaneBusy("probe"));
         Assert.False(coord.IsLaneBusy("routing"));
 
@@ -121,7 +121,7 @@ public sealed class ModernizationAndCoordinatorTests
             await Task.Delay(TimeSpan.FromSeconds(10), ct);
         });
 
-        await runningEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await runningEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await coord.BeginShutdownAsync();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runningTask);

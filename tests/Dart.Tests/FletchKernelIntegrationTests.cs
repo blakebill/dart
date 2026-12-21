@@ -15,6 +15,7 @@ using Xunit;
 
 namespace Dart.Tests;
 
+[Collection("SerialHeavyProcessAndBenchmarks")]
 public sealed class FletchKernelIntegrationTests : IDisposable
 {
     private const string ValidRealityPublicKey = "cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM";

@@ -321,8 +321,7 @@ public sealed class RuleServiceHooks {
 public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) {
     private readonly AppStore _store = store ?? throw new ArgumentNullException(nameof(store));
     private readonly RuleServiceHooks _hooks = hooks ?? new();
-    private readonly Lock _crsRefreshGate = new();
-    private readonly Dictionary<string, List<CancellationTokenSource>> _crsRefreshTokens = new(ScOrd);
+    private readonly KeyedRefreshCancellationRegistry _crsRefreshes = new();
 
     private bool IsEn => _hooks.IsEnglish?.Invoke() ?? _hooks.Host?.IsEnglish ?? true;
     private bool ActiveOrIntended => _hooks.IsActiveOrIntended();
@@ -335,37 +334,10 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
     private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
         _hooks.Host?.EndTxLog(txId, op, status, elapsedMs, detail);
 
-    private CancellationTokenSource RegisterCrsRefresh(string id, CancellationToken ct) {
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var cancelNow = false;
-        lock (_crsRefreshGate) {
-            if (ShuttingDown) cancelNow = true;
-            else {
-                if (!_crsRefreshTokens.TryGetValue(id, out var list)) _crsRefreshTokens[id] = list = [];
-                list.Add(cts);
-            }
-        }
-        if (cancelNow) Try(cts.Cancel);
-        return cts;
-    }
-    private void UnregisterCrsRefresh(string id, CancellationTokenSource cts) {
-        lock (_crsRefreshGate)
-            if (_crsRefreshTokens.TryGetValue(id, out var list) && list.Remove(cts) && list.Count == 0)
-                _crsRefreshTokens.Remove(id);
-    }
-    public void CancelCrsRefreshes(string? id = null) {
-        List<CancellationTokenSource>? toCancel = null;
-        lock (_crsRefreshGate) {
-            if (id != null) {
-                if (_crsRefreshTokens.Remove(id, out var list)) toCancel = list;
-            } else if (_crsRefreshTokens.Count > 0) {
-                toCancel = [];
-                foreach (var list in _crsRefreshTokens.Values) toCancel.AddRange(list);
-                _crsRefreshTokens.Clear();
-            }
-        }
-        if (toCancel != null) foreach (var cts in toCancel) Try(cts.Cancel);
-    }
+    private CancellationTokenSource RegisterCrsRefresh(string id, CancellationToken ct) =>
+        _crsRefreshes.Register(id, () => ShuttingDown, ct);
+    private void UnregisterCrsRefresh(string id, CancellationTokenSource cts) => _crsRefreshes.Unregister(id, cts);
+    public void CancelCrsRefreshes(string? id = null) => _crsRefreshes.Cancel(id);
 
     public async Task<LocalRuleRecord> SaveLocalRuleAsync(LocalRuleRecord record, CancellationToken ct = default) {
         var prev = HasText(record.Id) ? _store.ListLocalRules().FirstOrDefault(r => Eq(r.Id, record.Id)) : null;

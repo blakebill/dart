@@ -297,8 +297,7 @@ public sealed class SubscriptionNodeService(
     private readonly RuntimeService _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
     private readonly ConfigApplyTracker _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
     private readonly SubscriptionNodeServiceHooks _hooks = hooks ?? new();
-    private readonly Lock _subRefreshGate = new();
-    private readonly Dictionary<string, List<CancellationTokenSource>> _subRefreshTokens = new(ScOrd);
+    private readonly KeyedRefreshCancellationRegistry _subRefreshes = new();
 
     private bool IsEn => _hooks.IsEnglish?.Invoke() ?? _hooks.Host?.IsEnglish ?? true;
     private string Msg(string en, string zh) => IsEn ? en : zh;
@@ -365,37 +364,10 @@ public sealed class SubscriptionNodeService(
         await CA(_hooks.CommitMutationAsync(true, ct, true)); return true;
     }
 
-    private CancellationTokenSource RegisterSubscriptionRefresh(string id, CancellationToken ct) {
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var cancelNow = false;
-        lock (_subRefreshGate) {
-            if (_runtime.ShuttingDown) cancelNow = true;
-            else {
-                if (!_subRefreshTokens.TryGetValue(id, out var list)) _subRefreshTokens[id] = list = [];
-                list.Add(cts);
-            }
-        }
-        if (cancelNow) Try(cts.Cancel);
-        return cts;
-    }
-    private void UnregisterSubscriptionRefresh(string id, CancellationTokenSource cts) {
-        lock (_subRefreshGate)
-            if (_subRefreshTokens.TryGetValue(id, out var list) && list.Remove(cts) && list.Count == 0)
-                _subRefreshTokens.Remove(id);
-    }
-    public void CancelSubscriptionRefreshes(string? id = null) {
-        List<CancellationTokenSource>? toCancel = null;
-        lock (_subRefreshGate) {
-            if (id != null) {
-                if (_subRefreshTokens.Remove(id, out var list)) toCancel = list;
-            } else if (_subRefreshTokens.Count > 0) {
-                toCancel = [];
-                foreach (var list in _subRefreshTokens.Values) toCancel.AddRange(list);
-                _subRefreshTokens.Clear();
-            }
-        }
-        if (toCancel != null) foreach (var cts in toCancel) Try(cts.Cancel);
-    }
+    private CancellationTokenSource RegisterSubscriptionRefresh(string id, CancellationToken ct) =>
+        _subRefreshes.Register(id, () => _runtime.ShuttingDown, ct);
+    private void UnregisterSubscriptionRefresh(string id, CancellationTokenSource cts) => _subRefreshes.Unregister(id, cts);
+    public void CancelSubscriptionRefreshes(string? id = null) => _subRefreshes.Cancel(id);
 
     public async Task<HydratedSubscription> AddSubscriptionAsync(
         string? customName, string inputUrlOrText, CancellationToken ct = default) {

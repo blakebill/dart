@@ -221,7 +221,9 @@ public sealed class DartController : IDisposable {
     private bool IsCoreRunning => _runtime.IsCoreRunning;
     private bool ActiveOrIntended => _runtime.ActiveOrIntended; private bool HasSysProxy => _runtime.HasSystemProxy;
     private CancellationToken LoopCt => _runtimeLoopsCts?.Token ?? default;
-    private string BaseNodesKey => $"{Store.ActiveSubId}|{Store.StoreMutationVersion}|{Store.CustomNodesVersion}";
+    private const string StaleProxyIssueEn = "Previous system proxy setting could not be restored automatically.";
+    private const string StaleProxyIssueZh = "上次异常退出残留的系统代理未能自动恢复。";
+    private string BaseNodesKey => $"{Store.StoreEpoch}|{Store.StoreMutationVersion}|{Store.CustomNodesVersion}";
     private string SessionPath => Path.Combine(Store.RootDirectory, "active-session.json");
     private string WhatsNewPath => Path.Combine(Store.RootDirectory, ReleaseNotesCatalog.PendingUpdateMarkerFileName);
     private static TaskCompletionSource WakeTcs() => new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -377,16 +379,16 @@ public sealed class DartController : IDisposable {
             pruneOrphans: () => Try(Store.PruneOrphanPayloads),
             log: Log,
             isEn: IsEn,
-            externalIssueEn: proxyOk ? null : "Previous system proxy setting could not be restored automatically.",
-            externalIssueZh: proxyOk ? null : "上次异常退出残留的系统代理未能自动恢复。");
+            externalIssueEn: proxyOk ? null : StaleProxyIssueEn,
+            externalIssueZh: proxyOk ? null : StaleProxyIssueZh);
     }
     private void RefreshRecoverySummarySnapshot(string? externalIssueEn = null, string? externalIssueZh = null) {
         var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership;
         _recovery.RefreshSummary(
             rec => BuildRecoveryObservation(rec, proxyOk),
             IsEn,
-            externalIssueEn: externalIssueEn ?? (proxyOk ? null : "Previous system proxy setting could not be restored automatically."),
-            externalIssueZh: externalIssueZh ?? (proxyOk ? null : "上次异常退出残留的系统代理未能自动恢复。"));
+            externalIssueEn: externalIssueEn ?? (proxyOk ? null : StaleProxyIssueEn),
+            externalIssueZh: externalIssueZh ?? (proxyOk ? null : StaleProxyIssueZh));
     }
     internal long BeginTxLog(string op, string? resourceId = null) {
         var txId = TransactionIdGenerator.Next();
@@ -399,21 +401,35 @@ public sealed class DartController : IDisposable {
         Log($"[Tx:{txId}] {op} {status} ({Math.Max(0, elapsedMs)}ms){det}");
     }
 
+    private async Task<List<ProxyNode>> LoadDisplayNodesCoreAsync(
+        long? requiredGen, bool swallowMergeError, CancellationToken ct) {
+        var running = Core.IsRunning;
+        var gen = requiredGen ?? (running ? CurrentCoreGeneration : 0);
+        var (fullKey, baseNodes) = ($"{BaseNodesKey}|{running}", GetOrBuildBaseNodes());
+        bool CanWriteCache() => requiredGen.HasValue
+            ? IsSameRunningGeneration(requiredGen.Value)
+            : (!running || IsSameRunningGeneration(gen));
+        if (baseNodes.Count == 0 && Store.ActiveSubId == null) {
+            if (CanWriteCache()) (_cachedNodes, _cachedNodesKey) = ([], fullKey);
+            return [];
+        }
+        if (running && Store.GetSubscriptionMetadata(Store.ActiveSubId) is { ProviderCount: > 0 }) {
+            if (!CanWriteCache()) return baseNodes;
+            var merged = swallowMergeError
+                ? await CA(TryAsync(() => MergeProviderNodesAsync(baseNodes, false, ct)))
+                : await CA(MergeProviderNodesAsync(baseNodes, false, ct));
+            if (merged != null && CanWriteCache()) (_cachedNodes, _cachedNodesKey) = (merged, fullKey);
+            return merged ?? baseNodes;
+        }
+        if (CanWriteCache() && (_cachedNodes == null || _cachedNodesKey != fullKey))
+            (_cachedNodes, _cachedNodesKey) = (baseNodes, fullKey);
+        return baseNodes;
+    }
     public async Task PrewarmLiveViewCachesAsync(CancellationToken ct = default) {
         if (!IsCoreRunning || Interlocked.CompareExchange(ref _prewarmInFlight, 1, 0) != 0) return;
         var gen = CurrentCoreGeneration;
         try {
-            if (_cachedNodes == null) {
-                var fullKey = $"{BaseNodesKey}|{Core.IsRunning}";
-                var baseNodes = GetOrBuildBaseNodes();
-                if (IsSameRunningGeneration(gen)) {
-                    if (baseNodes.Count == 0 && Store.ActiveSubId == null) (_cachedNodes, _cachedNodesKey) = ([], fullKey);
-                    else if (Core.IsRunning && Store.GetSubscriptionMetadata(Store.ActiveSubId) is { ProviderCount: > 0 }) {
-                        var merged = await CA(TryAsync(() => MergeProviderNodesAsync(baseNodes, false, ct)));
-                        if (merged != null && IsSameRunningGeneration(gen)) (_cachedNodes, _cachedNodesKey) = (merged, fullKey);
-                    } else (_cachedNodes, _cachedNodesKey) = (baseNodes, fullKey);
-                }
-            }
+            if (_cachedNodes == null) await CA(LoadDisplayNodesCoreAsync(gen, swallowMergeError: true, ct));
             if (IsSameRunningGeneration(gen) && LastDnsSnapshot == null) {
                 var dns = await CA(TryAsync(() => Api.GetDnsRecordsAsync(ct)));
                 if (dns != null && IsSameRunningGeneration(gen)) LastDnsSnapshot = dns;
@@ -645,8 +661,8 @@ public sealed class DartController : IDisposable {
         var proxyOk = await CA(SystemProxy.TryHealStaleProxyOnBootAsync());
         string? proxyErrEn = null, proxyErrZh = null;
         if (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership) {
-            proxyErrEn = "Previous system proxy setting could not be restored automatically.";
-            proxyErrZh = "上次异常退出残留的系统代理未能自动恢复。";
+            proxyErrEn = StaleProxyIssueEn;
+            proxyErrZh = StaleProxyIssueZh;
             Log($"Startup recovery warning: {Msg(proxyErrEn, proxyErrZh)}");
         }
         if (Core.RestorePreviousCoreBinaryIfBroken())
@@ -690,10 +706,8 @@ public sealed class DartController : IDisposable {
                 () => Try(Store.PruneOrphanPayloads),
                 Log,
                 IsEn,
-                (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership)
-                    ? "Previous system proxy setting could not be restored automatically." : null,
-                (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership)
-                    ? "上次异常退出残留的系统代理未能自动恢复。" : null);
+                (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership) ? StaleProxyIssueEn : null,
+                (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership) ? StaleProxyIssueZh : null);
             PullReflectedTrackerState();
             if (summary.State == RecoveryHealthState.Healthy && !IsCoreRunning
                 && _applyTracker.State == RuntimeConsistencyState.RecoveryRequired)
@@ -821,11 +835,13 @@ public sealed class DartController : IDisposable {
         var coreGen = CurrentCoreGeneration;
         var rtState = RuntimeState;
         var bin = Core.ResolveBinaryPath();
-        var ver = bin != null ? Core.GetCachedVersion() : null;
-        var prev = running ? LastRuntimeStatus : null;
+        var last = LastRuntimeStatus;
+        var ver = (bin != null ? Core.GetCachedVersion() : null) ?? last?.CoreVersion;
+        var prev = running ? last : null;
         return BuildRuntimeStatusSnapshot(
             running, desired.SettingsSnapshot, bin, ver, bin != null,
-            prev?.GeodataBackend, prev?.FgdGeositeCategories ?? 0, prev?.FgdGeoipCategories ?? 0,
+            prev?.GeodataBackend ?? last?.GeodataBackend,
+            prev?.FgdGeositeCategories ?? 0, prev?.FgdGeoipCategories ?? 0,
             prev?.Selected ?? desired.SelectedNode, prev?.ResolvedNode,
             prev?.AutoNow, prev?.SmartNow, prev?.FallbackNow,
             applySnap, rec, coreGen, rtState, desired.EffectiveProfileId, desired.NodeOverride);
@@ -1629,16 +1645,8 @@ public sealed class DartController : IDisposable {
             if (!IsSameRunningGeneration(gen)) return res;
             _initReachDone = true; RaiseStateChanged(); return res;
         }, ct);
-    public async Task<List<ProxyNode>> GetAllDisplayNodesAsync(CancellationToken ct = default) {
-        var (fullKey, baseNodes) = ($"{BaseNodesKey}|{Core.IsRunning}", GetOrBuildBaseNodes());
-        if (baseNodes.Count == 0 && Store.ActiveSubId == null) { (_cachedNodes, _cachedNodesKey) = ([], fullKey); return []; }
-        if (Core.IsRunning && Store.GetSubscriptionMetadata(Store.ActiveSubId) is { ProviderCount: > 0 }) {
-            var merged = await CA(MergeProviderNodesAsync(baseNodes, false, ct));
-            (_cachedNodes, _cachedNodesKey) = (merged, fullKey); return merged;
-        }
-        if (_cachedNodes == null || _cachedNodesKey != fullKey) (_cachedNodes, _cachedNodesKey) = (baseNodes, fullKey);
-        return _cachedNodes;
-    }
+    public Task<List<ProxyNode>> GetAllDisplayNodesAsync(CancellationToken ct = default) =>
+        LoadDisplayNodesCoreAsync(null, swallowMergeError: false, ct);
     public Task<CustomNodeRecord> SaveCustomNodeAsync(CustomNodeRecord record, CancellationToken ct = default) =>
         _subNodes.SaveCustomNodeAsync(record, ct);
     public Task<List<CustomNodeRecord>> ImportCustomNodesAsync(

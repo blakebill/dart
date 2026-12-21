@@ -1263,6 +1263,45 @@ public static class TransactionIdGenerator {
     private static long _next;
     public static long Next() => Interlocked.Increment(ref _next);
 }
+
+internal sealed class KeyedRefreshCancellationRegistry {
+    private readonly Lock _gate = new();
+    private readonly Dictionary<string, List<CancellationTokenSource>> _tokens = new(ScOrd);
+
+    public CancellationTokenSource Register(string id, Func<bool> isShuttingDown, CancellationToken ct) {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var cancelNow = false;
+        lock (_gate) {
+            if (isShuttingDown()) cancelNow = true;
+            else {
+                if (!_tokens.TryGetValue(id, out var list)) _tokens[id] = list = [];
+                list.Add(cts);
+            }
+        }
+        if (cancelNow) Try(cts.Cancel);
+        return cts;
+    }
+
+    public void Unregister(string id, CancellationTokenSource cts) {
+        lock (_gate)
+            if (_tokens.TryGetValue(id, out var list) && list.Remove(cts) && list.Count == 0)
+                _tokens.Remove(id);
+    }
+
+    public void Cancel(string? id = null) {
+        List<CancellationTokenSource>? toCancel = null;
+        lock (_gate) {
+            if (id != null) {
+                if (_tokens.Remove(id, out var list)) toCancel = list;
+            } else if (_tokens.Count > 0) {
+                toCancel = [];
+                foreach (var list in _tokens.Values) toCancel.AddRange(list);
+                _tokens.Clear();
+            }
+        }
+        if (toCancel != null) foreach (var cts in toCancel) Try(cts.Cancel);
+    }
+}
 public sealed class ProfileVersionConflictException(string profileId, string message) : InvalidOperationException(message) {
     public string ProfileId { get; } = profileId;
 }

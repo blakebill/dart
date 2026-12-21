@@ -794,7 +794,6 @@ public sealed class RuntimeService {
             _hooks.SetLastRunning?.Invoke(true);
             var wantSys = _intendedSysProxy = !s.EnableTun && (preserveSysProxy ?? s.AutoSetSystemProxy);
             if (wantSys || _systemProxyOn) await CA(ToggleSysProxyAsync(wantSys, s.MixedPort, false, ct));
-            if (s.EnableTun && StartCoreTestHook == null) TunAdapterService.FlushDnsAndNotifyBrowsers(true);
             RuntimeState = CoreRuntimeState.Running;
             var ticket = _tracker.CreateTicket(inputSnap, prof, startGen, reqSeq);
             if (confirmApplied) await CA(ConfirmTicketAsync(ticket, completePendingRecovery, ct));

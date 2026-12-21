@@ -192,15 +192,10 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history, T
                 { _selection = null; throw new InvalidOperationException("Backup selection expired. Please select the backup file again."); }
             _selection = null; prepared.Committed = true;
         }
-        var before = store.ExportSnapshot();
         var nextIds = prepared.Document.Data.Subscriptions.Select(static s => s.Id).ToHashSet(SC.Ordinal);
-        foreach (var ex in before.Subscriptions) if (nextIds.Contains(ex.Id)) history.Save(ex);
-        var mutVerBefore = store.StoreMutationVersion;
-        try { store.ReplaceSnapshot(prepared.Document.Data); }
-        catch {
-            if (store.StoreMutationVersion != mutVerBefore) { try { store.ReplaceSnapshot(before); } catch { } }
-            throw;
-        }
+        foreach (var id in nextIds)
+            if (store.GetSubscription(id, includeRaw: true) is { } ex) history.Save(ex);
+        store.ReplaceSnapshot(prepared.Document.Data);
     }
     public void RestoreSelectedBackup(string token) => CommitPreparedRestore(PrepareRestore(token));
 

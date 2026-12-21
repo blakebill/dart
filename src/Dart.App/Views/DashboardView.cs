@@ -296,20 +296,6 @@ public sealed partial class DashboardView : ShellPageBase {
         var summary = en ? $"Real-time throughput: download {downStr}, upload {upStr}" : $"实时吞吐图表：下载 {downStr}，上传 {upStr}";
         if (!Eq(AutomationProperties.GetName(_chart), summary)) _chart.UpdateAccessibleSummary(summary);
     }
-    private static string FormatConsistency(RuntimeConsistencyState st) => st switch {
-        RuntimeConsistencyState.RecoveryRequired => "recovery-required",
-        RuntimeConsistencyState.SavedPendingStart => "saved-pending-start",
-        RuntimeConsistencyState.SavedNotApplied => "saved-not-applied",
-        RuntimeConsistencyState.RolledBack => "rolled-back",
-        RuntimeConsistencyState.Applying => "applying",
-        RuntimeConsistencyState.Unknown => "unknown",
-        _ => "synced"
-    };
-    private static string FormatRecoveryHealth(RecoveryHealthState st) => st switch {
-        RecoveryHealthState.RecoveryRequired => "recovery-required",
-        RecoveryHealthState.Unknown => "unknown",
-        _ => "healthy"
-    };
     private static string FormatRecoveryRetryLabel(string op, bool en) => (op ?? "").Trim() switch {
         var s when EqI(s, "UpdateGeoData") => en ? "Retry GeoData" : "重试规则数据更新",
         var s when EqI(s, "UpdateCoreBinary") => en ? "Retry Core Update" : "重试内核更新",
@@ -317,47 +303,8 @@ public sealed partial class DashboardView : ShellPageBase {
     };
     private void RenderDashboardInitialSync() {
         try {
-            var s = Ctrl.Store.GetSettings(); ApplyStaticStrings(s); var en = EqI(s.Language, "en");
-            var cached = Ctrl.LastRuntimeStatus;
-            var rec = Ctrl.RecoverySummary;
-            var cfgApplyState = FormatConsistency(Ctrl.ConfigApplyState);
-            var cfgApplyMsg = Ctrl.LastConfigApplyMessage;
-            var recState = FormatRecoveryHealth(rec.State);
-            var recMsg = rec.State == RecoveryHealthState.Healthy ? null : (en ? rec.MessageEn : rec.MessageZh);
-            var consistencyState = rec.State switch {
-                RecoveryHealthState.RecoveryRequired => "recovery-required",
-                RecoveryHealthState.Unknown => "unknown",
-                _ => cfgApplyState
-            };
-            var consistencyMsg = rec.State != RecoveryHealthState.Healthy
-                ? (en ? (rec.MessageEn ?? rec.MessageZh ?? cfgApplyMsg) : (rec.MessageZh ?? rec.MessageEn ?? cfgApplyMsg))
-                : cfgApplyMsg;
-            var desiredVer = Ctrl.DesiredConfigVersion; var appliedVer = Ctrl.AppliedConfigVersion;
-            var running = Ctrl.Core.IsRunning;
-            var st = cached != null && cached.Running == running
-                && EqI(cached.ConfigApplyState, cfgApplyState) && Eq(cached.ConfigApplyMessage, cfgApplyMsg)
-                && EqI(cached.RecoveryState, recState) && cached.PendingRecoveryCount == rec.PendingCount
-                && Eq(cached.RecoveryMessage, recMsg) && cached.PendingRecoveryItems.Count == rec.Items.Count
-                && cached.DesiredConfigVersion == desiredVer && cached.AppliedConfigVersion == appliedVer
-                ? cached : new CoreRuntimeStatus {
-                    Running = running, CoreInstalled = Ctrl.Core.ResolveBinaryPath() != null,
-                    CoreVersion = cached?.CoreVersion, GeodataBackend = cached?.GeodataBackend,
-                    SystemProxyOn = cached is { Running: true } && running && cached.SystemProxyOn,
-                    ResolvedNode = cached is { Running: true } && running ? cached.ResolvedNode : null,
-                    ClashMode = s.ClashMode, TunOn = running && s.EnableTun, Selected = Ctrl.Store.SelectedNode,
-                    ActiveProfileId = Ctrl.GetEffectiveActiveProfileId(),
-                    RuntimeState = Ctrl.RuntimeState switch {
-                        CoreRuntimeState.Running => "running", CoreRuntimeState.Faulted => "faulted",
-                        CoreRuntimeState.Starting => "starting", CoreRuntimeState.Stopping => "stopping",
-                        CoreRuntimeState.Reloading => "reloading", CoreRuntimeState.Restarting => "restarting",
-                        CoreRuntimeState.Recovering => "recovering", _ => running ? "running" : "stopped"
-                    },
-                    ConsistencyState = consistencyState, ConsistencyMessage = consistencyMsg,
-                    ConfigApplyState = cfgApplyState, ConfigApplyMessage = cfgApplyMsg,
-                    RecoveryState = recState, PendingRecoveryCount = rec.PendingCount, RecoveryMessage = recMsg,
-                    PendingRecoveryItems = new List<PendingRecoveryItem>(rec.Items),
-                    DesiredConfigVersion = desiredVer, AppliedConfigVersion = appliedVer, HasUnappliedChanges = Ctrl.HasUnappliedChanges
-                };
+            var s = Ctrl.Store.GetSettings(); ApplyStaticStrings(s);
+            var st = Ctrl.CaptureRuntimeStatusSnapshotSync();
             RenderDashboardBody(st, st.Running ? (Ctrl.Connections.LastSnapshot?.TotalConnections ?? 0) : 0,
                 Ctrl.GetCachedDisplayNodes(), s, false);
             if (st.Running) {

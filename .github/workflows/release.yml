@@ -110,7 +110,7 @@ jobs:
         run: |
           $propsXml = [xml](Get-Content Directory.Build.props)
           $defaultVer = ([string]$propsXml.Project.PropertyGroup.Version).Trim()
-          if ([string]::IsNullOrWhiteSpace($defaultVer)) { $defaultVer = "3.2.0" }
+          if ([string]::IsNullOrWhiteSpace($defaultVer)) { $defaultVer = "3.2.1" }
           if ($env:EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
             $tag = $env:INPUT_TAG.Trim()
           } elseif ($env:REF_NAME -like "v*") {

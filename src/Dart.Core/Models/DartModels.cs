@@ -30,7 +30,7 @@ public static partial class AppConstants {
             "172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;169.254.*;<local>";
     public const int DefaultTunMtu = 1500;
     public const string CustomOnlyProfileId = "__custom__";
-    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.2.0";
+    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.2.1";
     public static readonly string[] ReservedGroupNames =
         [ProxyGroup, AutoGroup, SmartGroup, FallbackGroup, "direct", "DIRECT", "REJECT", "REJECT-DROP", GlobalGroup],
         ReservedNodeNames = [.. ReservedGroupNames, "PASS", "COMPATIBLE"],

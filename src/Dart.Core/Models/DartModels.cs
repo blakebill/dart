@@ -372,8 +372,7 @@ public sealed class ConnectionItem { public string Id { get; set; } = ""; public
     public string RulePayload { get; set; } = ""; public List<string> Chains { get; set; } = [];
     public ConnectionMetadata Metadata { get; set; } = new();
     [JI] public long UploadRate { get; set; } [JI] public long DownloadRate { get; set; } [JI] public long ClosedAtUnixMs { get; set; }
-    [JI] public long StartTicks { get; set; } = long.MinValue; [JI] public string? CachedRouteClass { get; set; }
-    [JI] public string? CachedPrimaryOutbound { get; set; } [JI] internal string? CachedProcessName;
+    [JI] public long StartTicks { get; set; } = long.MinValue; [JI] internal string? CachedProcessName;
     [JI] internal string? CachedHostOrIp; [JI] internal string? CachedRoute; [JI] internal string? CachedOutbound; }
 public sealed class ConnectionsResponse { public long UploadTotal { get; set; } public long DownloadTotal { get; set; }
     public List<ConnectionItem>? Connections { get; set; } }
@@ -397,8 +396,6 @@ public sealed class ClashConfigsResponse { public string? Mode { get; set; }
     [JPN("log-level")] public string? LogLevel { get; set; } public ClashTunState? Tun { get; set; } }
 public sealed class ClashRuleItem { public string Type { get; set; } = ""; public string Payload { get; set; } = "";
     public string Proxy { get; set; } = ""; }
-public sealed class FletchLogEnvelope { public long Ts { get; set; } public string? Level { get; set; }
-    public string? Component { get; set; } public string? Event { get; set; } public string? Msg { get; set; } }
 public sealed class FletchInfoResponse { public string? Engine { get; set; } public string? Version { get; set; }
     public bool Smart { get; set; } public int TunMtu { get; set; } public bool Mrs { get; set; } public bool Fgd { get; set; }
     public string? GeodataBackend { get; set; } public int FgdGeositeCategories { get; set; }

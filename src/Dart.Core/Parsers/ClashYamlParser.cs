@@ -606,10 +606,6 @@ public static class ClashYamlParser {
             ProxyServerNameserverPolicy = ParseStringListMap(d, "proxy-server-nameserver-policy", 2048, 32)
         } is { HasAnyEffectiveEntries: true } cfg ? cfg : null;
 
-    public static Dictionary<string, JsonElement> YamlMappingToJsonDictionary(YamlMappingNode map, int depth) {
-        if (depth > 24 || map.Children.Count == 0) return new(SC.Ordinal);
-        using var doc = YamlSubsetToJsonDoc(map, null, depth); return ToDict(doc.RootElement.Clone());
-    }
     private static JsonDocument YamlSubsetToJsonDoc(YamlMappingNode map, Func<string, bool>? filter, int depth = 0) {
         var buf = t_jsonBuffer ??= new ArrayBufferWriter<byte>(4096); buf.ResetWrittenCount();
         try {

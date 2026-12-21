@@ -1593,19 +1593,11 @@ public sealed class BugAuditRegressionTests : IDisposable
         return bytes;
     }
 
-    private static void ForceExpireBackupSelection(BackupService backups)
+    private sealed class MutableTimeProvider(DateTimeOffset start) : TimeProvider
     {
-        var selField = typeof(BackupService).GetField("_selection", BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(selField);
-        var current = selField!.GetValue(backups);
-        Assert.NotNull(current);
-        var selType = current!.GetType();
-        var token = (string)selType.GetProperty("Token")!.GetValue(current)!;
-        var filePath = (string)selType.GetProperty("FilePath")!.GetValue(current)!;
-        var digest = (string)selType.GetProperty("Digest")!.GetValue(current)!;
-        var expired = Activator.CreateInstance(selType, token, filePath, digest, DateTimeOffset.UtcNow.AddMinutes(-1));
-        Assert.NotNull(expired);
-        selField.SetValue(backups, expired);
+        private DateTimeOffset _now = start;
+        public void Advance(TimeSpan delta) => _now += delta;
+        public override DateTimeOffset GetUtcNow() => _now;
     }
 
     [Fact]
@@ -2273,7 +2265,8 @@ public sealed class BugAuditRegressionTests : IDisposable
         Directory.CreateDirectory(roundTripDir);
         var rtStore = new AppStore(roundTripDir);
         var rtHistory = new ProfileHistoryStore(roundTripDir);
-        var rtBackups = new BackupService(rtStore, rtHistory);
+        var rtClock = new MutableTimeProvider(DateTimeOffset.UtcNow);
+        var rtBackups = new BackupService(rtStore, rtHistory, rtClock);
 
         rtStore.SaveSubscription(new HydratedSubscription
         {
@@ -2291,13 +2284,13 @@ public sealed class BugAuditRegressionTests : IDisposable
 
         // 3a. Expired selection token rejected on PrepareRestore AND CommitPreparedRestore
         var expSel1 = rtBackups.SelectBackupFile(validBackupPath);
-        ForceExpireBackupSelection(rtBackups);
+        rtClock.Advance(TimeSpan.FromMinutes(11));
         var expEx1 = Assert.Throws<InvalidOperationException>(() => rtBackups.PrepareRestore(expSel1.Token));
         Assert.Contains("expired", expEx1.Message, StringComparison.OrdinalIgnoreCase);
 
         var expSel2 = rtBackups.SelectBackupFile(validBackupPath);
         var preparedBeforeExpiry = rtBackups.PrepareRestore(expSel2.Token);
-        ForceExpireBackupSelection(rtBackups);
+        rtClock.Advance(TimeSpan.FromMinutes(11));
         var expEx2 = Assert.Throws<InvalidOperationException>(() => rtBackups.CommitPreparedRestore(preparedBeforeExpiry));
         Assert.Contains("expired", expEx2.Message, StringComparison.OrdinalIgnoreCase);
 
@@ -2476,7 +2469,8 @@ public sealed class BugAuditRegressionTests : IDisposable
         var pendingTx = Assert.Single(recoveredJournal.ListPending());
         Assert.Equal(childTxId, pendingTx.TransactionId);
         Assert.Equal("Prepared", pendingTx.Phase);
-        Assert.Contains(candidateFileName, TransactionJournal.GetProtectedPayloadFiles(phaseADir));
+        Assert.True(TransactionJournal.TryGetProtectedPayloadFiles(phaseADir, out var protectedPhaseA));
+        Assert.Contains(candidateFileName, protectedPhaseA);
 
         recoveredPhaseAStore.PruneOrphanPayloads();
         Assert.True(File.Exists(candidatePath), "Staged candidate protected by Prepared journal entry must survive pruning until transaction completes.");

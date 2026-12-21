@@ -616,9 +616,6 @@ public sealed class SubscriptionNodeService(
                             txScope.Dispose();
                             _recovery.CompleteSupersededForExplicitOperation("SaveRawSubscription", id, jRec.TransactionId,
                                 $"Superseded by verified raw save of '{id}'.", Log);
-                            appliedTicket = appliedTicket with {
-                                InputSnapshot = appliedTicket.InputSnapshot with { ProfileContentRevision = saved!.ContentRevision }
-                            };
                             await CA(ConfirmAppliedTicketAsync(appliedTicket, true, opCt));
                             if (prev != null) Try(() => _history.Save(prev));
                             RaiseStateChanged();
@@ -796,8 +793,7 @@ public sealed class ProfileActivationService(
         var d = _store.CaptureDesiredStateInputs();
         var effId = d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? CustomOnlyProfileId : null);
         return ConfigInputSnapshot.Create(
-            effId, d.ActiveSubMetadata?.ConfigHash, d.ActiveSubMetadata?.ObjectGeneration ?? 0,
-            d.ActiveSubMetadata?.ContentRevision ?? 0, d.ActiveSubMetadata?.FallbackNodes,
+            effId, d.ActiveSubMetadata?.ConfigHash, d.ActiveSubMetadata?.FallbackNodes,
             d.Stamp.CustomNodesVersion, d.LocalRulesRevision, d.EnabledRuleSetStamps,
             d.Settings, d.SelectedNode, d.NodeOverride);
     }
@@ -826,8 +822,7 @@ public sealed class ProfileActivationService(
         var pin = buildSnap.NodeOverride;
         var built = BuildConfigCore(prof, s, sel, buildSnap.LocalRules, buildSnap.EnabledCustomRuleSets);
         var rawSnap = ConfigInputSnapshot.Create(
-            prof.Id, prof.ConfigHash, prof.ObjectGeneration, prof.ContentRevision,
-            prof.FallbackNodes, buildSnap.Stamp.CustomNodesVersion, buildSnap.LocalRulesRevision,
+            prof.Id, prof.ConfigHash, prof.FallbackNodes, buildSnap.Stamp.CustomNodesVersion, buildSnap.LocalRulesRevision,
             buildSnap.EnabledRuleSetStamps, s, sel, pin);
         var currentDesired = CaptureCurrentDesiredSnapshot();
         ConfigInputSnapshot inputSnap;

@@ -197,8 +197,6 @@ public sealed partial class SystemProxyService : IDisposable {
         }
         if (clearStoreOwnership && verified && !string.IsNullOrWhiteSpace(server)) Try(ClearOwnership);
     }
-    public static void DisableSyncIfOurs(string? server)
-        { if (!string.IsNullOrWhiteSpace(server)) Try(() => Win32RegistryProxyBackend.Shared.DisableIfServerMatches(server)); }
     public static ProxyRegistrySnapshot ReadSnapshot() => Try(static () => Win32RegistryProxyBackend.Shared.ReadSnapshot(), new());
     public void StartGuard(Func<(bool ShouldGuard, int Port)> stateProvider) {
         StopGuard(); var tok = (_guardCts = new CancellationTokenSource()).Token;

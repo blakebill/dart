@@ -22,7 +22,7 @@ namespace Dart.Core.Serialization;
 [JsonSerializable(typeof(ConnectionsResponse)), JsonSerializable(typeof(ClashProxiesResponse))]
 [JsonSerializable(typeof(ClashDelayResponse)), JsonSerializable(typeof(ClashConfigsResponse))]
 [JsonSerializable(typeof(ClashRulesResponse)), JsonSerializable(typeof(ClashVersionResponse))]
-[JsonSerializable(typeof(FletchLogEnvelope)), JsonSerializable(typeof(FletchInfoResponse))]
+[JsonSerializable(typeof(FletchInfoResponse))]
 [JsonSerializable(typeof(DnsRecordsSnapshot)), JsonSerializable(typeof(FletchGeodataInspectResult))]
 [JsonSerializable(typeof(DialFeedbackResponse)), JsonSerializable(typeof(NetworkDiagResult))]
 [JsonSerializable(typeof(GitHubReleaseDto)), JsonSerializable(typeof(IpifyResponseDto)), JsonSerializable(typeof(SmartStoreDocument))]

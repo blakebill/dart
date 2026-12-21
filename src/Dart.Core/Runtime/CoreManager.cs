@@ -25,11 +25,10 @@ public sealed partial class CoreManager : IDisposable {
     private static readonly string[] RetFiles = ["country.mmdb", "ASN.mmdb", "ASN.mmdb.stage"];
     private readonly AppStore _store; private readonly Lock _logLock = new(), _procLock = new();
     private readonly LogEntry[] _logs = new LogEntry[MaxLogs]; private readonly ElevatedTunHelperClient _tunHelper = new();
-    private int _logHead, _logCount; private long _logSeq, _cachedBinaryAt, _activeInstanceId;
+    private int _logHead, _logCount; private long _logSeq, _cachedBinaryAt;
     private Process? _process; private nint _jobHandle; private volatile bool _runningViaHelper;
     private Action<string>? _helperLineHandler; private Action<int>? _helperExitHandler;
     private string? _cachedBinaryPath; private volatile CachedVersionEntry? _cachedVersion;
-    public long ActiveInstanceId => Volatile.Read(ref _activeInstanceId);
     public string RuntimeDirectory { get; } public bool IsRunningViaHelper => _runningViaHelper;
     public string CoreDataDirectory => Combine(RuntimeDirectory, "core"); public string FletchDirectory => Combine(RuntimeDirectory, "fletch");
     public string FletchVersionMarkerPath => Combine(FletchDirectory, "fletch-version.txt");
@@ -297,7 +296,6 @@ public sealed partial class CoreManager : IDisposable {
                 throw new InvalidOperationException(isEn ? $"{en} {p} is already in use by another process."
                     : $"{zh} {p} 已被其他程序占用。");
         Fu.WriteTextAtomic(ConfigYamlPath, yamlContent);
-        Interlocked.Increment(ref _activeInstanceId);
         string? fatalErr = null, lastDiag = null; int tunLogReady = 0, tunRetrying = 0, startState = 0, earlyCode = 0;
         string EarlyErr() => Volatile.Read(ref fatalErr) ?? $"Core exited early (code {Volatile.Read(ref earlyCode)}).";
         bool TryEarly(int c) {
@@ -660,22 +658,6 @@ public sealed class RuntimeService {
     public Task CancelRoutingLaneAsync() => _ops.CancelLaneAsync(RoutingSelectionLane);
     public Task CancelAuxLanesAsync() =>
         Task.WhenAll(_ops.CancelLaneAsync(ProbeAndTestLane), _ops.CancelLaneAsync(RoutingSelectionLane));
-
-    public Task<ConfigApplyTicket?> ApplyCandidateAsync(
-        Func<CancellationToken, Task<PreparedKernelApply>> prepareAsync, CancellationToken ct = default,
-        bool? preserveSysProxy = null, bool closeConns = false, long? reqSeq = null,
-        bool completePendingRecovery = true, bool confirmApplied = true, ApplyAttemptRef? attemptRef = null) =>
-        _shuttingDown ? Task.FromResult<ConfigApplyTicket?>(null) : RunLifecycleAsync(async opCt => {
-            if (_shuttingDown) return null;
-            await CA(CancelProbeLaneAsync());
-            var prepared = await CA(prepareAsync(opCt));
-            return IsCoreRunning
-                ? await CA(ReloadOrRestartCandidateUnlockedAsync(
-                    prepared, opCt, preserveSysProxy, closeConns, reqSeq: reqSeq,
-                    completePendingRecovery: completePendingRecovery, confirmApplied: confirmApplied, attemptRef: attemptRef))
-                : await CA(StartCandidateUnlockedAsync(
-                    prepared, opCt, preserveSysProxy, reqSeq, completePendingRecovery, confirmApplied, attemptRef));
-        }, ct);
 
     public async Task<bool> SelectProxySafeAsync(string group, string target, CancellationToken ct, bool swallow = false) {
         try {

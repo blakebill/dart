@@ -50,34 +50,12 @@ internal interface IMutationServiceHost {
 public enum CoreRuntimeState { Stopped, Starting, Running, Reloading, Restarting, Stopping, Recovering, Faulted }
 public enum RuntimeConsistencyState { Synced, Applying, SavedPendingStart, SavedNotApplied, RolledBack, RecoveryRequired, Unknown }
 public enum OperationResultStatus { Succeeded, FailedWithoutChange, FailedAndRolledBack, FailedWithRecoveryRequired, Cancelled, Superseded }
-public enum OperationErrorCategory {
-    None, Validation, Storage, Permission, Network, KernelApi, Timeout, Cancelled, VersionConflict, RollbackFailed, RecoveryFailed
-}
-public sealed record OperationOutcome<T>(
-    long TransactionId, OperationResultStatus Status, bool Persisted, bool Applied,
-    OperationErrorCategory ErrorCategory = OperationErrorCategory.None, string? UserMessage = null,
-    T? Value = default, Exception? Error = null);
 public enum StartupRecoveryDecisionKind {
     CleanTempAndComplete, CompleteVerified, ContinueRollbackToPrevious, KeepPendingApply, KeepRecoveryRequired
 }
 public enum RecoveryEntryPoint { Startup, RuntimeApplySuccess, ManualRetry }
 public enum ResourceReadState { NotApplicable, Readable, Missing, ReadError }
 public enum RecoveryHealthState { Healthy, RecoveryRequired, Unknown }
-public sealed record StartupRecoveryObservation(
-    string? CurrentActiveSubId,
-    bool ActiveProfilePayloadReadable,
-    string? CurrentActiveConfigHash,
-    bool PreviousProfileExistsAndReadable,
-    string? PreviousProfileConfigHash,
-    bool CurrentEnableTun,
-    bool SystemProxyHealedOk,
-    bool HasUnrestoredSystemProxyOwnership,
-    bool CoreBinaryValid,
-    bool PreviousCoreBinaryAvailable,
-    bool GeoDataValid,
-    bool PreviousGeoDataAvailable,
-    bool LastRunning,
-    bool HasEffectiveProfile);
 public sealed record RecoveryObservation(
     IReadOnlySet<string> ActiveInFlightTransactionIds,
     string? CurrentActiveSubId,
@@ -716,50 +694,6 @@ public static class RecoveryEvaluator {
     }
 }
 
-public static class StartupRecoveryEvaluator {
-    private static readonly HashSet<string> EmptyInFlight = new(ScOrd);
-
-    public static StartupRecoveryDecision Evaluate(PendingTransactionRecord rec, StartupRecoveryObservation obs) {
-        ArgumentNullException.ThrowIfNull(rec);
-        ArgumentNullException.ThrowIfNull(obs);
-        var activeRead = Blank(obs.CurrentActiveSubId)
-            ? (obs.ActiveProfilePayloadReadable ? ResourceReadState.NotApplicable : ResourceReadState.ReadError)
-            : (obs.ActiveProfilePayloadReadable ? ResourceReadState.Readable : ResourceReadState.ReadError);
-        var prevRead = obs.PreviousProfileExistsAndReadable ? ResourceReadState.Readable : ResourceReadState.Missing;
-        var hasTargetMatch = HasText(rec.ResourceId) && Eq(obs.CurrentActiveSubId, rec.ResourceId);
-        var targetRead = hasTargetMatch ? activeRead
-            : HasText(rec.ResourceId) ? ResourceReadState.Missing : ResourceReadState.NotApplicable;
-        return RecoveryEvaluator.Evaluate(rec, new RecoveryObservation(
-            ActiveInFlightTransactionIds: EmptyInFlight,
-            CurrentActiveSubId: obs.CurrentActiveSubId,
-            ActiveProfileReadState: activeRead,
-            CurrentActiveConfigHash: obs.CurrentActiveConfigHash,
-            TargetProfileReadState: targetRead,
-            TargetProfileConfigHash: hasTargetMatch ? obs.CurrentActiveConfigHash : null,
-            PreviousProfileReadState: prevRead,
-            PreviousProfileConfigHash: obs.PreviousProfileConfigHash,
-            AllProtectedFilesPresent: true,
-            MissingProtectedFile: null,
-            CurrentEnableTun: obs.CurrentEnableTun,
-            SystemProxyOn: false,
-            SystemProxyHealedOk: obs.SystemProxyHealedOk,
-            HasUnrestoredSystemProxyOwnership: obs.HasUnrestoredSystemProxyOwnership,
-            CoreBinaryValid: obs.CoreBinaryValid,
-            CoreBinaryVersion: null,
-            CoreBinarySha256: null,
-            PreviousCoreBinaryAvailable: obs.PreviousCoreBinaryAvailable,
-            GeoDataValid: obs.GeoDataValid,
-            GeoDataSha256: null,
-            PreviousGeoDataAvailable: obs.PreviousGeoDataAvailable,
-            IsCoreRunning: false,
-            AppliedProfileId: null,
-            AppliedConfigHash: null,
-            AppliedEnableTun: null,
-            LastRunning: obs.LastRunning,
-            HasEffectiveProfile: obs.HasEffectiveProfile), RecoveryEntryPoint.Startup);
-    }
-}
-
 public sealed class RecoveryCoordinator(TransactionJournal transactions) {
     private sealed class InFlightScope(RecoveryCoordinator owner, string txId) : IDisposable {
         private int _disposed;
@@ -1005,8 +939,6 @@ public sealed record EnabledRuleSetStamp(string Id, long ObjectGeneration, long 
 public sealed record ConfigInputSnapshot(
     string? EffectiveProfileId,
     string? ProfileConfigHash,
-    long ProfileObjectGeneration,
-    long ProfileContentRevision,
     IReadOnlyList<FallbackNodeEntry> FallbackNodes,
     long CustomNodesVersion,
     long LocalRulesRevision,
@@ -1019,8 +951,6 @@ public sealed record ConfigInputSnapshot(
     public static ConfigInputSnapshot Create(
         string? effectiveProfileId,
         string? profileConfigHash,
-        long profileObjectGeneration,
-        long profileContentRevision,
         IReadOnlyList<FallbackNodeEntry>? fallbackNodes,
         long customNodesVersion,
         long localRulesRevision,
@@ -1039,7 +969,7 @@ public sealed record ConfigInputSnapshot(
         var fp = ComputeFingerprint(
             effectiveProfileId, profileConfigHash, fb, customNodesVersion, localRulesRevision, crs, s, sel, pin);
         return new(
-            effectiveProfileId, profileConfigHash, profileObjectGeneration, profileContentRevision,
+            effectiveProfileId, profileConfigHash,
             fb, customNodesVersion, localRulesRevision, crs, s, sel, pin, fp, sourceDesiredVersion);
     }
 
@@ -1053,7 +983,7 @@ public sealed record ConfigInputSnapshot(
         var nextSel = selectedNode ?? SelectedNode;
         var nextPin = replaceNodeOverride ? nodeOverride : NodeOverride;
         return Create(
-            EffectiveProfileId, ProfileConfigHash, ProfileObjectGeneration, ProfileContentRevision,
+            EffectiveProfileId, ProfileConfigHash,
             FallbackNodes, CustomNodesVersion, LocalRulesRevision, EnabledRuleSets,
             nextSettings, nextSel, nextPin, SourceDesiredVersion);
     }

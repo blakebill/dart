@@ -138,8 +138,6 @@ public static partial class AppDialogs {
         return tb;
     }
 
-    internal static ToggleSwitch MakeSwitch(string label, bool isOn) =>
-        new() { Header = label, IsOn = isOn, OnContent = null, OffContent = null, MinWidth = 0 };
     private static ToggleSwitch MakeLabeledSwitch(
         string hdr, bool isOn, bool en, string onEn = "On", string offEn = "Off", string onZh = "开启", string offZh = "关闭") =>
         new() { Header = hdr, IsOn = isOn, OnContent = L(en, onEn, onZh), OffContent = L(en, offEn, offZh), MinWidth = 0 };

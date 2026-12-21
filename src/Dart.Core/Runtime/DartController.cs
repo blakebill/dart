@@ -122,6 +122,7 @@ public sealed class DartController : IDisposable {
     public RuleService Rules => _rules; public SubscriptionNodeService SubscriptionNodes => _subNodes;
     internal ProfileActivationService ProfileActivation => _activation;
     internal BackupRestoreService BackupRestore => _backupRestore;
+    internal ConfigApplyTracker ApplyTracker => _applyTracker;
     public bool IsBackgroundDeepSleep => _isDeepSleep; public bool IsDisplayOff => _isDisplayOff;
     public bool IsLowPowerState => _isLowPower; public SmartSelectionEngine Smart => Volatile.Read(ref _smart) ?? InitSmartEngine();
     public event Action? StateChanged; public event Action<TrafficSample>? TrafficUpdated;
@@ -312,8 +313,7 @@ public sealed class DartController : IDisposable {
     private static ConfigInputSnapshot BuildDesiredSnapshotFromStore(StoreDesiredInputsSnapshot d) {
         var effId = d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? CustomOnlyProfileId : null);
         return ConfigInputSnapshot.Create(
-            effId, d.ActiveSubMetadata?.ConfigHash, d.ActiveSubMetadata?.ObjectGeneration ?? 0,
-            d.ActiveSubMetadata?.ContentRevision ?? 0, d.ActiveSubMetadata?.FallbackNodes,
+            effId, d.ActiveSubMetadata?.ConfigHash, d.ActiveSubMetadata?.FallbackNodes,
             d.Stamp.CustomNodesVersion, d.LocalRulesRevision, d.EnabledRuleSetStamps,
             d.Settings, d.SelectedNode, d.NodeOverride);
     }
@@ -336,8 +336,7 @@ public sealed class DartController : IDisposable {
         var d = Store.CaptureDesiredStateInputs();
         var effId = effProf?.Id ?? d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? CustomOnlyProfileId : null);
         return ConfigInputSnapshot.Create(
-            effId, effProf?.ConfigHash, effProf?.ObjectGeneration ?? 0, effProf?.ContentRevision ?? 0,
-            effProf?.FallbackNodes, d.Stamp.CustomNodesVersion, d.LocalRulesRevision,
+            effId, effProf?.ConfigHash, effProf?.FallbackNodes, d.Stamp.CustomNodesVersion, d.LocalRulesRevision,
             d.EnabledRuleSetStamps, s, selectedNode ?? d.SelectedNode,
             useExplicitPin ? pinOverride : d.NodeOverride);
     }
@@ -354,57 +353,12 @@ public sealed class DartController : IDisposable {
     }
     private bool ConfirmLivePatch(long expectedCoreGen, Func<ConfigInputSnapshot, ConfigInputSnapshot> mutateSingleField) =>
         _runtime.ConfirmLivePatch(expectedCoreGen, mutateSingleField);
-    internal bool TryRecordAppliedState(
-        HydratedSubscription? prof, AppSettings s, string? selected, long reqSeq, string snapStamp, long snapVer,
-        bool completePendingRecovery = true, long? targetCoreGen = null) {
-        PullReflectedTrackerState();
-        var desired = CaptureCurrentDesiredSnapshot();
-        var snap = ConfigInputSnapshot.Create(
-            prof?.Id ?? desired.EffectiveProfileId, prof?.ConfigHash,
-            prof?.ObjectGeneration ?? 0, prof?.ContentRevision ?? 0, prof?.FallbackNodes,
-            desired.CustomNodesVersion, desired.LocalRulesRevision, desired.EnabledRuleSets,
-            s, selected ?? desired.SelectedNode, desired.NodeOverride, sourceDesiredVersion: snapVer) with {
-                Fingerprint = snapStamp
-            };
-        var ticket = new ConfigApplyTicket(reqSeq, targetCoreGen ?? CurrentCoreGeneration, snap, prof);
-        var ok = _applyTracker.TryConfirmApplied(ticket, CurrentCoreGeneration, desired, IsEn, out _, out var matchesDesired);
-        if (ok && matchesDesired && completePendingRecovery)
-            ReconcilePendingRecoveryOnApplySuccess();
-        return ok;
-    }
     internal bool TryRecordApplyFailure(long reqSeq, bool isUnknown, string errorMessage, long expectedCoreGen = 0) {
         PullReflectedTrackerState();
         return _applyTracker.TryRecordFailure(
             reqSeq, expectedCoreGen, CurrentCoreGeneration, IsCoreRunning, isUnknown, errorMessage,
             CaptureCurrentDesiredSnapshot(), IsEn);
     }
-    internal long BeginApplyForTest(out string snapStamp, out long snapVer) {
-        var (snap, ver) = _applyTracker.SyncDesired(CaptureCurrentDesiredSnapshot());
-        snapStamp = snap.Fingerprint;
-        snapVer = ver;
-        return _applyTracker.NextRequestSeq();
-    }
-    internal ConfigApplyTicket BeginApplyTicketForTest(long? targetCoreGen = null) {
-        var (snap, _) = _applyTracker.SyncDesired(CaptureCurrentDesiredSnapshot());
-        return _applyTracker.CreateTicket(snap, GetEffectiveActiveProfile(), targetCoreGen ?? CurrentCoreGeneration);
-    }
-    internal bool TryCommitAppliedTicketForTest(ConfigApplyTicket ticket, bool completePendingRecovery = false) {
-        PullReflectedTrackerState();
-        var ok = _applyTracker.TryConfirmApplied(
-            ticket, CurrentCoreGeneration, CaptureCurrentDesiredSnapshot(), IsEn, out _, out var matchesDesired);
-        if (ok && matchesDesired && completePendingRecovery) ReconcilePendingRecoveryOnApplySuccess();
-        return ok;
-    }
-    internal bool TryCommitAppliedStateForTest(
-        HydratedSubscription? prof, AppSettings s, string? selected, long reqSeq,
-        string? snapStamp = null, long? snapVer = null, long? targetCoreGen = null) {
-        var (curSnap, curVer) = _applyTracker.SyncDesired(CaptureCurrentDesiredSnapshot());
-        var st = snapStamp ?? CaptureInputSnapshot(prof, s, selected ?? Store.SelectedNode).Fingerprint;
-        var ver = snapVer ?? (Eq(st, curSnap.Fingerprint) ? curVer : Math.Max(1L, curVer - 1));
-        return TryRecordAppliedState(prof, s, selected, reqSeq, st, ver, completePendingRecovery: false, targetCoreGen);
-    }
-    internal bool TryRecordApplyFailureForTest(long reqSeq, bool isUnknown, string errorMessage, long expectedCoreGen = 0) =>
-        TryRecordApplyFailure(reqSeq, isUnknown, errorMessage, expectedCoreGen);
     private void ClearAppliedState() => _applyTracker.ClearApplied();
     private void MarkSavedPendingStartIfStopped() {
         var desired = CaptureCurrentDesiredSnapshot();
@@ -1714,11 +1668,6 @@ public sealed class DartController : IDisposable {
 
     public Task<string?> RestoreSelectedBackupAsync(string token, CancellationToken ct = default) =>
         _backupRestore.RestoreSelectedBackupAsync(token, ct);
-    internal Task CompensateActiveKernelUnlockedAsync(
-        HydratedSubscription? fallbackSub, AppSettings s, bool wasSys, Exception primaryEx, string? jTxId,
-        ManagedNodeOverride? pinOverride = null, bool useExplicitPin = false, Action? releaseInFlight = null) =>
-        _activation.CompensateActiveKernelUnlockedAsync(
-            fallbackSub, s, wasSys, primaryEx, jTxId, pinOverride, useExplicitPin, releaseInFlight);
     public Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) =>
         _activation.ActivateSubscriptionAsync(id, ct);
     private static (List<PolicyGroup> Prep, List<PolicyGroup> Exp) BuildPreparedGroups(HydratedSubscription sub, AppSettings s) {

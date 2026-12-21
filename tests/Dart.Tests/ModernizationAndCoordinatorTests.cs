@@ -1225,13 +1225,6 @@ public sealed class ModernizationAndCoordinatorTests
         using var recoveryCts = Rt.CreateRecoveryCts(5000);
         Assert.False(recoveryCts.IsCancellationRequested);
 
-        var outcome = new OperationOutcome<string>(id2, OperationResultStatus.FailedAndRolledBack, false, false,
-            OperationErrorCategory.KernelApi, "rollback ok", "fallback");
-        Assert.Equal(id2, outcome.TransactionId);
-        Assert.Equal(OperationResultStatus.FailedAndRolledBack, outcome.Status);
-        Assert.Equal(OperationErrorCategory.KernelApi, outcome.ErrorCategory);
-        Assert.Equal("fallback", outcome.Value);
-
         var conflict = new ProfileVersionConflictException("sub-1", "stale ticket");
         Assert.Equal("sub-1", conflict.ProfileId);
 
@@ -1255,7 +1248,8 @@ public sealed class ModernizationAndCoordinatorTests
         Assert.True(runtimeStatus.HasUnappliedChanges);
     }
 
-    private static StartupRecoveryObservation MakeRecoveryObs(
+    private static RecoveryObservation MakeStartupObs(
+        PendingTransactionRecord rec,
         string? currentActiveSubId = "sub-1",
         bool activeProfilePayloadReadable = true,
         string? currentActiveConfigHash = "hash-v1",
@@ -1269,21 +1263,45 @@ public sealed class ModernizationAndCoordinatorTests
         bool geoDataValid = true,
         bool previousGeoDataAvailable = false,
         bool lastRunning = false,
-        bool hasEffectiveProfile = true) => new(
+        bool hasEffectiveProfile = true)
+    {
+        var activeRead = string.IsNullOrWhiteSpace(currentActiveSubId)
+            ? (activeProfilePayloadReadable ? ResourceReadState.NotApplicable : ResourceReadState.ReadError)
+            : (activeProfilePayloadReadable ? ResourceReadState.Readable : ResourceReadState.ReadError);
+        var prevRead = previousProfileExistsAndReadable ? ResourceReadState.Readable : ResourceReadState.Missing;
+        var hasTargetMatch = !string.IsNullOrWhiteSpace(rec.ResourceId)
+            && string.Equals(currentActiveSubId, rec.ResourceId, StringComparison.Ordinal);
+        var targetRead = hasTargetMatch ? activeRead
+            : !string.IsNullOrWhiteSpace(rec.ResourceId) ? ResourceReadState.Missing : ResourceReadState.NotApplicable;
+        return new RecoveryObservation(
+            ActiveInFlightTransactionIds: new HashSet<string>(StringComparer.Ordinal),
             CurrentActiveSubId: currentActiveSubId,
-            ActiveProfilePayloadReadable: activeProfilePayloadReadable,
+            ActiveProfileReadState: activeRead,
             CurrentActiveConfigHash: currentActiveConfigHash,
-            PreviousProfileExistsAndReadable: previousProfileExistsAndReadable,
+            TargetProfileReadState: targetRead,
+            TargetProfileConfigHash: hasTargetMatch ? currentActiveConfigHash : null,
+            PreviousProfileReadState: prevRead,
             PreviousProfileConfigHash: previousProfileConfigHash,
+            AllProtectedFilesPresent: true,
+            MissingProtectedFile: null,
             CurrentEnableTun: currentEnableTun,
+            SystemProxyOn: false,
             SystemProxyHealedOk: systemProxyHealedOk,
             HasUnrestoredSystemProxyOwnership: hasUnrestoredSystemProxyOwnership,
             CoreBinaryValid: coreBinaryValid,
+            CoreBinaryVersion: null,
+            CoreBinarySha256: null,
             PreviousCoreBinaryAvailable: previousCoreBinaryAvailable,
             GeoDataValid: geoDataValid,
+            GeoDataSha256: null,
             PreviousGeoDataAvailable: previousGeoDataAvailable,
+            IsCoreRunning: false,
+            AppliedProfileId: null,
+            AppliedConfigHash: null,
+            AppliedEnableTun: null,
             LastRunning: lastRunning,
             HasEffectiveProfile: hasEffectiveProfile);
+    }
 
     [Fact]
     public void StartupRecoveryEvaluator_ReadableProfileWithWrongVersionHash_RequiresManualRecovery()
@@ -1303,9 +1321,10 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = "CommittedIndex",
             RequiresActiveProfile = true
         };
-        var backupWrongHash = StartupRecoveryEvaluator.Evaluate(
+        var backupWrongHash = RecoveryEvaluator.Evaluate(
             backupRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashStale));
+            MakeStartupObs(backupRec, currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashStale),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupWrongHash.Kind);
         Assert.False(backupWrongHash.ShouldCompleteJournal);
         Assert.Equal("RecoveryRequired", backupWrongHash.UpdatedJournalPhase);
@@ -1313,23 +1332,26 @@ public sealed class ModernizationAndCoordinatorTests
         // RestoreBackup CommittedIndex with non-64-hex malformed TargetRevision is rejected even if strings match
         var backupMalformed = backupRec.Clone();
         backupMalformed.TargetRevision = "hash-backup-v2";
-        var backupMalformedDec = StartupRecoveryEvaluator.Evaluate(
+        var backupMalformedDec = RecoveryEvaluator.Evaluate(
             backupMalformed,
-            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-backup-v2"));
+            MakeStartupObs(backupMalformed, currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-backup-v2"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupMalformedDec.Kind);
         Assert.False(backupMalformedDec.ShouldCompleteJournal);
 
         // RestoreBackup CommittedIndex still pointing to old profile ID must also fail (not silently complete)
-        var backupWrongId = StartupRecoveryEvaluator.Evaluate(
+        var backupWrongId = RecoveryEvaluator.Evaluate(
             backupRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-old", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashOld));
+            MakeStartupObs(backupRec, currentActiveSubId: "sub-old", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashOld),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupWrongId.Kind);
         Assert.False(backupWrongId.ShouldCompleteJournal);
 
         // RestoreBackup CommittedIndex matching target ID and valid legacy 64-hex hash -> CompleteVerified (with partial-scope note)
-        var backupVerified = StartupRecoveryEvaluator.Evaluate(
+        var backupVerified = RecoveryEvaluator.Evaluate(
             backupRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashV2));
+            MakeStartupObs(backupRec, currentActiveSubId: "sub-backup", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashV2),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, backupVerified.Kind);
         Assert.True(backupVerified.ShouldCompleteJournal);
         Assert.True(backupVerified.ShouldCleanTempFiles);
@@ -1338,14 +1360,16 @@ public sealed class ModernizationAndCoordinatorTests
         // RestoreBackup ApplyingExternal still on intact previous -> CleanTempAndComplete; unreadable -> KeepRecoveryRequired
         var backupApplying = backupRec.Clone();
         backupApplying.Phase = "ApplyingExternal";
-        var backupPrevIntact = StartupRecoveryEvaluator.Evaluate(
+        var backupPrevIntact = RecoveryEvaluator.Evaluate(
             backupApplying,
-            MakeRecoveryObs(currentActiveSubId: "sub-old", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashOld));
+            MakeStartupObs(backupApplying, currentActiveSubId: "sub-old", activeProfilePayloadReadable: true, currentActiveConfigHash: legacyHashOld),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete, backupPrevIntact.Kind);
         Assert.True(backupPrevIntact.ShouldCompleteJournal);
-        var backupUnreadable = StartupRecoveryEvaluator.Evaluate(
+        var backupUnreadable = RecoveryEvaluator.Evaluate(
             backupApplying,
-            MakeRecoveryObs(currentActiveSubId: "sub-backup", activeProfilePayloadReadable: false, currentActiveConfigHash: legacyHashV2));
+            MakeStartupObs(backupApplying, currentActiveSubId: "sub-backup", activeProfilePayloadReadable: false, currentActiveConfigHash: legacyHashV2),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupUnreadable.Kind);
         Assert.False(backupUnreadable.ShouldCompleteJournal);
 
@@ -1362,33 +1386,37 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = "CommittedIndex",
             RequiresActiveProfile = true
         };
-        var rawWrongHash = StartupRecoveryEvaluator.Evaluate(
+        var rawWrongHash = RecoveryEvaluator.Evaluate(
             rawRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-corrupt-v3"));
+            MakeStartupObs(rawRec, currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-corrupt-v3"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, rawWrongHash.Kind);
         Assert.False(rawWrongHash.ShouldCompleteJournal);
 
         // SaveRawSubscription in CommittedIndex still on previous hash must NOT complete
-        var rawStalePrevInCommitted = StartupRecoveryEvaluator.Evaluate(
+        var rawStalePrevInCommitted = RecoveryEvaluator.Evaluate(
             rawRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-v1"));
+            MakeStartupObs(rawRec, currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-v1"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, rawStalePrevInCommitted.Kind);
         Assert.False(rawStalePrevInCommitted.ShouldCompleteJournal);
 
         // SaveRawSubscription in ApplyingExternal still untouched on previous hash -> CleanTempAndComplete
         var rawApplying = rawRec.Clone();
         rawApplying.Phase = "ApplyingExternal";
-        var rawUntouchedPrev = StartupRecoveryEvaluator.Evaluate(
+        var rawUntouchedPrev = RecoveryEvaluator.Evaluate(
             rawApplying,
-            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-v1"));
+            MakeStartupObs(rawApplying, currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-v1"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete, rawUntouchedPrev.Kind);
         Assert.True(rawUntouchedPrev.ShouldCompleteJournal);
         Assert.True(rawUntouchedPrev.ShouldCleanTempFiles);
 
         // SaveRawSubscription matching target hash -> CompleteVerified
-        var rawTargetOk = StartupRecoveryEvaluator.Evaluate(
+        var rawTargetOk = RecoveryEvaluator.Evaluate(
             rawRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-v2"));
+            MakeStartupObs(rawRec, currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-v2"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, rawTargetOk.Kind);
         Assert.True(rawTargetOk.ShouldCompleteJournal);
 
@@ -1405,32 +1433,36 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = "ApplyingExternal",
             RequiresActiveProfile = true
         };
-        var actWrongRev = StartupRecoveryEvaluator.Evaluate(
+        var actWrongRev = RecoveryEvaluator.Evaluate(
             actRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-2", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-unexpected"));
+            MakeStartupObs(actRec, currentActiveSubId: "sub-2", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-unexpected"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, actWrongRev.Kind);
         Assert.False(actWrongRev.ShouldCompleteJournal);
 
         // ActivateProfile in ApplyingExternal untouched on previous -> CleanTempAndComplete
-        var actPrevIntact = StartupRecoveryEvaluator.Evaluate(
+        var actPrevIntact = RecoveryEvaluator.Evaluate(
             actRec,
-            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-1"));
+            MakeStartupObs(actRec, currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-1"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete, actPrevIntact.Kind);
         Assert.True(actPrevIntact.ShouldCompleteJournal);
 
         // ActivateProfile in CommittedIndex still on previous -> KeepRecoveryRequired
         var actCommitted = actRec.Clone();
         actCommitted.Phase = "CommittedIndex";
-        var actCommittedPrev = StartupRecoveryEvaluator.Evaluate(
+        var actCommittedPrev = RecoveryEvaluator.Evaluate(
             actCommitted,
-            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-1"));
+            MakeStartupObs(actCommitted, currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-1"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, actCommittedPrev.Kind);
         Assert.False(actCommittedPrev.ShouldCompleteJournal);
 
         // ActivateProfile matching target ID and hash -> CompleteVerified
-        var actVerified = StartupRecoveryEvaluator.Evaluate(
+        var actVerified = RecoveryEvaluator.Evaluate(
             actCommitted,
-            MakeRecoveryObs(currentActiveSubId: "sub-2", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-2"));
+            MakeStartupObs(actCommitted, currentActiveSubId: "sub-2", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-2"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, actVerified.Kind);
         Assert.True(actVerified.ShouldCompleteJournal);
     }
@@ -1438,8 +1470,6 @@ public sealed class ModernizationAndCoordinatorTests
     [Fact]
     public void StartupRecoveryEvaluator_NoActiveProfileWhenRequiredOrTargeted_RequiresManualRecovery()
     {
-        var noActiveObs = MakeRecoveryObs(currentActiveSubId: null, activeProfilePayloadReadable: true, currentActiveConfigHash: null);
-
         // ActivateProfile with TargetValue non-empty and RequiresActiveProfile = false still fails when no active profile exists
         var actTargeted = new PendingTransactionRecord
         {
@@ -1450,7 +1480,10 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = "ApplyingExternal",
             RequiresActiveProfile = false
         };
-        var actDec = StartupRecoveryEvaluator.Evaluate(actTargeted, noActiveObs);
+        var actDec = RecoveryEvaluator.Evaluate(
+            actTargeted,
+            MakeStartupObs(actTargeted, currentActiveSubId: null, activeProfilePayloadReadable: true, currentActiveConfigHash: null),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, actDec.Kind);
         Assert.False(actDec.ShouldCompleteJournal);
 
@@ -1464,7 +1497,10 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = "CommittedIndex",
             RequiresActiveProfile = true
         };
-        var backupDec = StartupRecoveryEvaluator.Evaluate(backupReq, noActiveObs);
+        var backupDec = RecoveryEvaluator.Evaluate(
+            backupReq,
+            MakeStartupObs(backupReq, currentActiveSubId: null, activeProfilePayloadReadable: true, currentActiveConfigHash: null),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupDec.Kind);
         Assert.False(backupDec.ShouldCompleteJournal);
 
@@ -1479,7 +1515,10 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = "ApplyingExternal",
             RequiresActiveProfile = true
         };
-        var rawDec = StartupRecoveryEvaluator.Evaluate(rawReq, noActiveObs);
+        var rawDec = RecoveryEvaluator.Evaluate(
+            rawReq,
+            MakeStartupObs(rawReq, currentActiveSubId: null, activeProfilePayloadReadable: true, currentActiveConfigHash: null),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, rawDec.Kind);
         Assert.False(rawDec.ShouldCompleteJournal);
 
@@ -1491,7 +1530,10 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = "Preparing",
             RequiresActiveProfile = true
         };
-        var prepDec = StartupRecoveryEvaluator.Evaluate(prepReq, noActiveObs);
+        var prepDec = RecoveryEvaluator.Evaluate(
+            prepReq,
+            MakeStartupObs(prepReq, currentActiveSubId: null, activeProfilePayloadReadable: true, currentActiveConfigHash: null),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, prepDec.Kind);
         Assert.False(prepDec.ShouldCompleteJournal);
     }
@@ -1513,44 +1555,51 @@ public sealed class ModernizationAndCoordinatorTests
         };
 
         // Incomplete rollback (still on TargetValue) with readable matching previous -> ContinueRollbackToPrevious
-        var contDec = StartupRecoveryEvaluator.Evaluate(
+        var contDec = RecoveryEvaluator.Evaluate(
             actRollback,
-            MakeRecoveryObs(
+            MakeStartupObs(
+                actRollback,
                 currentActiveSubId: "sub-target",
                 currentActiveConfigHash: "hash-target",
                 previousProfileExistsAndReadable: true,
-                previousProfileConfigHash: "hash-prev"));
+                previousProfileConfigHash: "hash-prev"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.ContinueRollbackToPrevious, contDec.Kind);
         Assert.False(contDec.ShouldCompleteJournal);
         Assert.Equal("sub-prev", contDec.RollbackTargetProfileId);
         Assert.Equal("RollingBack", contDec.UpdatedJournalPhase);
 
         // Incomplete rollback when previous profile is unavailable -> KeepRecoveryRequired
-        var missingPrevDec = StartupRecoveryEvaluator.Evaluate(
+        var missingPrevDec = RecoveryEvaluator.Evaluate(
             actRollback,
-            MakeRecoveryObs(
+            MakeStartupObs(
+                actRollback,
                 currentActiveSubId: "sub-target",
                 currentActiveConfigHash: "hash-target",
                 previousProfileExistsAndReadable: false,
-                previousProfileConfigHash: null));
+                previousProfileConfigHash: null),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, missingPrevDec.Kind);
         Assert.False(missingPrevDec.ShouldCompleteJournal);
 
         // Incomplete rollback when previous profile hash mismatches PreviousRevision -> KeepRecoveryRequired
-        var wrongPrevHashDec = StartupRecoveryEvaluator.Evaluate(
+        var wrongPrevHashDec = RecoveryEvaluator.Evaluate(
             actRollback,
-            MakeRecoveryObs(
+            MakeStartupObs(
+                actRollback,
                 currentActiveSubId: "sub-target",
                 currentActiveConfigHash: "hash-target",
                 previousProfileExistsAndReadable: true,
-                previousProfileConfigHash: "hash-other"));
+                previousProfileConfigHash: "hash-other"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, wrongPrevHashDec.Kind);
         Assert.False(wrongPrevHashDec.ShouldCompleteJournal);
 
         // Verified rollback (already back on PreviousValue + PreviousRevision) -> CompleteVerified
-        var verifiedDec = StartupRecoveryEvaluator.Evaluate(
+        var verifiedDec = RecoveryEvaluator.Evaluate(
             actRollback,
-            MakeRecoveryObs(currentActiveSubId: "sub-prev", currentActiveConfigHash: "hash-prev"));
+            MakeStartupObs(actRollback, currentActiveSubId: "sub-prev", currentActiveConfigHash: "hash-prev"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, verifiedDec.Kind);
         Assert.True(verifiedDec.ShouldCompleteJournal);
         Assert.True(verifiedDec.ShouldCleanTempFiles);
@@ -1566,30 +1615,35 @@ public sealed class ModernizationAndCoordinatorTests
             TargetValue = "hash-target",
             Phase = "RollingBack"
         };
-        var rawCont = StartupRecoveryEvaluator.Evaluate(
+        var rawCont = RecoveryEvaluator.Evaluate(
             rawRollback,
-            MakeRecoveryObs(
+            MakeStartupObs(
+                rawRollback,
                 currentActiveSubId: "sub-1",
                 currentActiveConfigHash: "hash-target",
                 previousProfileExistsAndReadable: true,
-                previousProfileConfigHash: "hash-prev"));
+                previousProfileConfigHash: "hash-prev"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.ContinueRollbackToPrevious, rawCont.Kind);
         Assert.False(rawCont.ShouldCompleteJournal);
         Assert.Equal("sub-1", rawCont.RollbackTargetProfileId);
 
-        var rawDone = StartupRecoveryEvaluator.Evaluate(
+        var rawDone = RecoveryEvaluator.Evaluate(
             rawRollback,
-            MakeRecoveryObs(currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-prev"));
+            MakeStartupObs(rawRollback, currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-prev"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, rawDone.Kind);
         Assert.True(rawDone.ShouldCompleteJournal);
 
-        var rawNoHistory = StartupRecoveryEvaluator.Evaluate(
+        var rawNoHistory = RecoveryEvaluator.Evaluate(
             rawRollback,
-            MakeRecoveryObs(
+            MakeStartupObs(
+                rawRollback,
                 currentActiveSubId: "sub-1",
                 currentActiveConfigHash: "hash-target",
                 previousProfileExistsAndReadable: false,
-                previousProfileConfigHash: null));
+                previousProfileConfigHash: null),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, rawNoHistory.Kind);
         Assert.False(rawNoHistory.ShouldCompleteJournal);
 
@@ -1603,22 +1657,25 @@ public sealed class ModernizationAndCoordinatorTests
             TargetValue = "sub-backup",
             Phase = "RollingBack"
         };
-        var backupIncomplete = StartupRecoveryEvaluator.Evaluate(
+        var backupIncomplete = RecoveryEvaluator.Evaluate(
             backupRollback,
-            MakeRecoveryObs(currentActiveSubId: "sub-backup", currentActiveConfigHash: "hash-backup"));
+            MakeStartupObs(backupRollback, currentActiveSubId: "sub-backup", currentActiveConfigHash: "hash-backup"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, backupIncomplete.Kind);
         Assert.False(backupIncomplete.ShouldCompleteJournal);
 
-        var backupDone = StartupRecoveryEvaluator.Evaluate(
+        var backupDone = RecoveryEvaluator.Evaluate(
             backupRollback,
-            MakeRecoveryObs(currentActiveSubId: "sub-prev", currentActiveConfigHash: "hash-prev"));
+            MakeStartupObs(backupRollback, currentActiveSubId: "sub-prev", currentActiveConfigHash: "hash-prev"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, backupDone.Kind);
         Assert.True(backupDone.ShouldCompleteJournal);
 
         // Unhealed system proxy during RollingBack -> KeepRecoveryRequired
-        var proxyFail = StartupRecoveryEvaluator.Evaluate(
+        var proxyFail = RecoveryEvaluator.Evaluate(
             actRollback,
-            MakeRecoveryObs(currentActiveSubId: "sub-prev", currentActiveConfigHash: "hash-prev", systemProxyHealedOk: false));
+            MakeStartupObs(actRollback, currentActiveSubId: "sub-prev", currentActiveConfigHash: "hash-prev", systemProxyHealedOk: false),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, proxyFail.Kind);
         Assert.False(proxyFail.ShouldCompleteJournal);
     }
@@ -1641,39 +1698,42 @@ public sealed class ModernizationAndCoordinatorTests
         };
 
         // Clean uncommitted baseline -> CleanTempAndComplete
-        var clean = StartupRecoveryEvaluator.Evaluate(
+        var clean = RecoveryEvaluator.Evaluate(
             actPrep,
-            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-1"));
+            MakeStartupObs(actPrep, currentActiveSubId: "sub-1", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-1"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete, clean.Kind);
         Assert.True(clean.ShouldCleanTempFiles);
         Assert.True(clean.ShouldCompleteJournal);
 
         // Unexpected mutation to target profile before commit -> KeepRecoveryRequired
-        var mutated = StartupRecoveryEvaluator.Evaluate(
+        var mutated = RecoveryEvaluator.Evaluate(
             actPrep,
-            MakeRecoveryObs(currentActiveSubId: "sub-2", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-2"));
+            MakeStartupObs(actPrep, currentActiveSubId: "sub-2", activeProfilePayloadReadable: true, currentActiveConfigHash: "hash-2"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, mutated.Kind);
         Assert.False(mutated.ShouldCompleteJournal);
 
         // Corrupt/unreadable payload -> KeepRecoveryRequired
-        var corrupt = StartupRecoveryEvaluator.Evaluate(
+        var corrupt = RecoveryEvaluator.Evaluate(
             actPrep,
-            MakeRecoveryObs(currentActiveSubId: "sub-1", activeProfilePayloadReadable: false, currentActiveConfigHash: "hash-1"));
+            MakeStartupObs(actPrep, currentActiveSubId: "sub-1", activeProfilePayloadReadable: false, currentActiveConfigHash: "hash-1"),
+            RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, corrupt.Kind);
         Assert.False(corrupt.ShouldCompleteJournal);
 
         // UpdateCoreBinary / UpdateGeoData / SwitchTunMode baseline checks
         var corePrep = new PendingTransactionRecord { TransactionId = "tx-p-core", OperationType = "UpdateCoreBinary", Phase = phase };
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
-            StartupRecoveryEvaluator.Evaluate(corePrep, MakeRecoveryObs(coreBinaryValid: true)).Kind);
+            RecoveryEvaluator.Evaluate(corePrep, MakeStartupObs(corePrep, coreBinaryValid: true), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(corePrep, MakeRecoveryObs(coreBinaryValid: false)).Kind);
+            RecoveryEvaluator.Evaluate(corePrep, MakeStartupObs(corePrep, coreBinaryValid: false), RecoveryEntryPoint.Startup).Kind);
 
         var geoPrep = new PendingTransactionRecord { TransactionId = "tx-p-geo", OperationType = "UpdateGeoData", Phase = phase };
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
-            StartupRecoveryEvaluator.Evaluate(geoPrep, MakeRecoveryObs(geoDataValid: true)).Kind);
+            RecoveryEvaluator.Evaluate(geoPrep, MakeStartupObs(geoPrep, geoDataValid: true), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(geoPrep, MakeRecoveryObs(geoDataValid: false)).Kind);
+            RecoveryEvaluator.Evaluate(geoPrep, MakeStartupObs(geoPrep, geoDataValid: false), RecoveryEntryPoint.Startup).Kind);
 
         var rawPrep = new PendingTransactionRecord
         {
@@ -1684,9 +1744,9 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = phase
         };
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
-            StartupRecoveryEvaluator.Evaluate(rawPrep, MakeRecoveryObs(currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-1")).Kind);
+            RecoveryEvaluator.Evaluate(rawPrep, MakeStartupObs(rawPrep, currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-1"), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(rawPrep, MakeRecoveryObs(currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-mutated")).Kind);
+            RecoveryEvaluator.Evaluate(rawPrep, MakeStartupObs(rawPrep, currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-mutated"), RecoveryEntryPoint.Startup).Kind);
 
         var backupPrep = new PendingTransactionRecord
         {
@@ -1697,9 +1757,9 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = phase
         };
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
-            StartupRecoveryEvaluator.Evaluate(backupPrep, MakeRecoveryObs(currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-1")).Kind);
+            RecoveryEvaluator.Evaluate(backupPrep, MakeStartupObs(backupPrep, currentActiveSubId: "sub-1", currentActiveConfigHash: "hash-1"), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(backupPrep, MakeRecoveryObs(currentActiveSubId: "sub-2", currentActiveConfigHash: "hash-2")).Kind);
+            RecoveryEvaluator.Evaluate(backupPrep, MakeStartupObs(backupPrep, currentActiveSubId: "sub-2", currentActiveConfigHash: "hash-2"), RecoveryEntryPoint.Startup).Kind);
 
         var tunPrep = new PendingTransactionRecord
         {
@@ -1710,11 +1770,11 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = phase
         };
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
-            StartupRecoveryEvaluator.Evaluate(tunPrep, MakeRecoveryObs(currentEnableTun: false, systemProxyHealedOk: true)).Kind);
+            RecoveryEvaluator.Evaluate(tunPrep, MakeStartupObs(tunPrep, currentEnableTun: false, systemProxyHealedOk: true), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(tunPrep, MakeRecoveryObs(currentEnableTun: true, systemProxyHealedOk: true)).Kind);
+            RecoveryEvaluator.Evaluate(tunPrep, MakeStartupObs(tunPrep, currentEnableTun: true, systemProxyHealedOk: true), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(tunPrep, MakeRecoveryObs(currentEnableTun: false, hasUnrestoredSystemProxyOwnership: true)).Kind);
+            RecoveryEvaluator.Evaluate(tunPrep, MakeStartupObs(tunPrep, currentEnableTun: false, hasUnrestoredSystemProxyOwnership: true), RecoveryEntryPoint.Startup).Kind);
     }
 
     [Fact]
@@ -1730,13 +1790,15 @@ public sealed class ModernizationAndCoordinatorTests
         };
 
         // CurrentEnableTun != PreviousValue -> ContinueRollbackToPrevious
-        var incomplete = StartupRecoveryEvaluator.Evaluate(tunRollbackFalse, MakeRecoveryObs(currentEnableTun: true));
+        var incomplete = RecoveryEvaluator.Evaluate(
+            tunRollbackFalse, MakeStartupObs(tunRollbackFalse, currentEnableTun: true), RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.ContinueRollbackToPrevious, incomplete.Kind);
         Assert.False(incomplete.ShouldCompleteJournal);
         Assert.Null(incomplete.RollbackTargetProfileId);
 
         // CurrentEnableTun == PreviousValue -> CompleteVerified
-        var verified = StartupRecoveryEvaluator.Evaluate(tunRollbackFalse, MakeRecoveryObs(currentEnableTun: false));
+        var verified = RecoveryEvaluator.Evaluate(
+            tunRollbackFalse, MakeStartupObs(tunRollbackFalse, currentEnableTun: false), RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified, verified.Kind);
         Assert.True(verified.ShouldCompleteJournal);
 
@@ -1750,9 +1812,9 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = "RollingBack"
         };
         Assert.Equal(StartupRecoveryDecisionKind.ContinueRollbackToPrevious,
-            StartupRecoveryEvaluator.Evaluate(tunLegacy, MakeRecoveryObs(currentEnableTun: false)).Kind);
+            RecoveryEvaluator.Evaluate(tunLegacy, MakeStartupObs(tunLegacy, currentEnableTun: false), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified,
-            StartupRecoveryEvaluator.Evaluate(tunLegacy, MakeRecoveryObs(currentEnableTun: true)).Kind);
+            RecoveryEvaluator.Evaluate(tunLegacy, MakeStartupObs(tunLegacy, currentEnableTun: true), RecoveryEntryPoint.Startup).Kind);
 
         // Invalid/missing PreviousValue -> KeepRecoveryRequired
         var tunInvalid = new PendingTransactionRecord
@@ -1762,47 +1824,46 @@ public sealed class ModernizationAndCoordinatorTests
             PreviousValue = "not-a-bool",
             Phase = "RollingBack"
         };
-        var invalidDec = StartupRecoveryEvaluator.Evaluate(tunInvalid, MakeRecoveryObs(currentEnableTun: false));
+        var invalidDec = RecoveryEvaluator.Evaluate(
+            tunInvalid, MakeStartupObs(tunInvalid, currentEnableTun: false), RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, invalidDec.Kind);
         Assert.False(invalidDec.ShouldCompleteJournal);
 
         // ApplyingExternal/CommittedIndex & RollingBack checks for SwitchTunMode, UpdateCoreBinary, UpdateGeoData
         var tunApplying = new PendingTransactionRecord { TransactionId = "tx-tun-ap", OperationType = "SwitchTunMode", Phase = "ApplyingExternal" };
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
-            StartupRecoveryEvaluator.Evaluate(tunApplying, MakeRecoveryObs(activeProfilePayloadReadable: true, systemProxyHealedOk: true)).Kind);
+            RecoveryEvaluator.Evaluate(tunApplying, MakeStartupObs(tunApplying, activeProfilePayloadReadable: true, systemProxyHealedOk: true), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(tunApplying, MakeRecoveryObs(activeProfilePayloadReadable: false, systemProxyHealedOk: true)).Kind);
+            RecoveryEvaluator.Evaluate(tunApplying, MakeStartupObs(tunApplying, activeProfilePayloadReadable: false, systemProxyHealedOk: true), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(tunApplying, MakeRecoveryObs(activeProfilePayloadReadable: true, systemProxyHealedOk: false)).Kind);
+            RecoveryEvaluator.Evaluate(tunApplying, MakeStartupObs(tunApplying, activeProfilePayloadReadable: true, systemProxyHealedOk: false), RecoveryEntryPoint.Startup).Kind);
 
         var coreApply = new PendingTransactionRecord { TransactionId = "tx-core-ap", OperationType = "UpdateCoreBinary", Phase = "ApplyingExternal" };
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
-            StartupRecoveryEvaluator.Evaluate(coreApply, MakeRecoveryObs(coreBinaryValid: true)).Kind);
+            RecoveryEvaluator.Evaluate(coreApply, MakeStartupObs(coreApply, coreBinaryValid: true), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(coreApply, MakeRecoveryObs(coreBinaryValid: false)).Kind);
+            RecoveryEvaluator.Evaluate(coreApply, MakeStartupObs(coreApply, coreBinaryValid: false), RecoveryEntryPoint.Startup).Kind);
         var coreRb = new PendingTransactionRecord { TransactionId = "tx-core-rb", OperationType = "UpdateCoreBinary", Phase = "RollingBack" };
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified,
-            StartupRecoveryEvaluator.Evaluate(coreRb, MakeRecoveryObs(coreBinaryValid: true)).Kind);
+            RecoveryEvaluator.Evaluate(coreRb, MakeStartupObs(coreRb, coreBinaryValid: true), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(coreRb, MakeRecoveryObs(coreBinaryValid: false)).Kind);
+            RecoveryEvaluator.Evaluate(coreRb, MakeStartupObs(coreRb, coreBinaryValid: false), RecoveryEntryPoint.Startup).Kind);
 
         var geoApply = new PendingTransactionRecord { TransactionId = "tx-geo-ap", OperationType = "UpdateGeoData", Phase = "CommittedIndex" };
         Assert.Equal(StartupRecoveryDecisionKind.CleanTempAndComplete,
-            StartupRecoveryEvaluator.Evaluate(geoApply, MakeRecoveryObs(geoDataValid: true)).Kind);
+            RecoveryEvaluator.Evaluate(geoApply, MakeStartupObs(geoApply, geoDataValid: true), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(geoApply, MakeRecoveryObs(geoDataValid: false)).Kind);
+            RecoveryEvaluator.Evaluate(geoApply, MakeStartupObs(geoApply, geoDataValid: false), RecoveryEntryPoint.Startup).Kind);
         var geoRb = new PendingTransactionRecord { TransactionId = "tx-geo-rb", OperationType = "UpdateGeoData", Phase = "RollingBack" };
         Assert.Equal(StartupRecoveryDecisionKind.CompleteVerified,
-            StartupRecoveryEvaluator.Evaluate(geoRb, MakeRecoveryObs(geoDataValid: true)).Kind);
+            RecoveryEvaluator.Evaluate(geoRb, MakeStartupObs(geoRb, geoDataValid: true), RecoveryEntryPoint.Startup).Kind);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-            StartupRecoveryEvaluator.Evaluate(geoRb, MakeRecoveryObs(geoDataValid: false)).Kind);
+            RecoveryEvaluator.Evaluate(geoRb, MakeStartupObs(geoRb, geoDataValid: false), RecoveryEntryPoint.Startup).Kind);
     }
 
     [Fact]
     public void StartupRecoveryEvaluator_RecoveryRequiredUnknownPhaseAndUnknownOperation_AlwaysKeepRecoveryWithFailureReason()
     {
-        var obs = MakeRecoveryObs();
-
         // 1. RecoveryRequired phase preserves FailureReason in EN/ZH diagnostic messages
         var recReq = new PendingTransactionRecord
         {
@@ -1811,7 +1872,7 @@ public sealed class ModernizationAndCoordinatorTests
             Phase = "RecoveryRequired",
             FailureReason = "Core start failed on [redacted]"
         };
-        var decReq = StartupRecoveryEvaluator.Evaluate(recReq, obs);
+        var decReq = RecoveryEvaluator.Evaluate(recReq, MakeStartupObs(recReq), RecoveryEntryPoint.Startup);
         Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, decReq.Kind);
         Assert.False(decReq.ShouldCompleteJournal);
         Assert.False(decReq.ShouldCleanTempFiles);
@@ -1829,7 +1890,7 @@ public sealed class ModernizationAndCoordinatorTests
                 Phase = badPhase,
                 FailureReason = "Prior crash during phase switch"
             };
-            var decBad = StartupRecoveryEvaluator.Evaluate(recBadPhase, obs);
+            var decBad = RecoveryEvaluator.Evaluate(recBadPhase, MakeStartupObs(recBadPhase), RecoveryEntryPoint.Startup);
             Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, decBad.Kind);
             Assert.False(decBad.ShouldCompleteJournal);
             Assert.Equal("RecoveryRequired", decBad.UpdatedJournalPhase);
@@ -1847,7 +1908,7 @@ public sealed class ModernizationAndCoordinatorTests
                 Phase = phase,
                 FailureReason = "Unsupported op detail"
             };
-            var decOp = StartupRecoveryEvaluator.Evaluate(recUnknownOp, obs);
+            var decOp = RecoveryEvaluator.Evaluate(recUnknownOp, MakeStartupObs(recUnknownOp), RecoveryEntryPoint.Startup);
             Assert.Equal(StartupRecoveryDecisionKind.KeepRecoveryRequired, decOp.Kind);
             Assert.False(decOp.ShouldCompleteJournal);
             Assert.Equal("RecoveryRequired", decOp.UpdatedJournalPhase);
@@ -2376,7 +2437,7 @@ public sealed class ModernizationAndCoordinatorTests
             Assert.Equal(violationsBefore, ctrl.Runtime.ReentrancyViolationCount);
             Assert.False(ctrl.Runtime.IsLifecycleBusy);
 
-            // 3. Direct RuntimeService.ApplyCandidateAsync with 3 overlapping starts: middle queued request never runs
+            // 3. Direct RuntimeService.RunLifecycleAsync + StartCandidateUnlockedAsync with 3 overlapping starts: middle queued request never runs
             ctrl.HotReloadTestHook = null;
             ctrl.Runtime.ForceCoreRunningForTest = false;
             ctrl.Runtime.RunningTopology = null;
@@ -2412,11 +2473,18 @@ public sealed class ModernizationAndCoordinatorTests
                 return new(p, snap.SettingsSnapshot, built, snap);
             }
 
-            var a1 = ctrl.Runtime.ApplyCandidateAsync(ct => MakePreparedAsync("Req-1", ct));
+            Task<ConfigApplyTicket?> RunStartCandidateAsync(string name) => ctrl.Runtime.RunLifecycleAsync(async opCt =>
+            {
+                await ctrl.Runtime.CancelProbeLaneAsync();
+                var prepared = await MakePreparedAsync(name, opCt);
+                return await ctrl.Runtime.StartCandidateUnlockedAsync(prepared, opCt);
+            });
+
+            var a1 = RunStartCandidateAsync("Req-1");
             await start1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            var a2 = ctrl.Runtime.ApplyCandidateAsync(ct => MakePreparedAsync("Req-2", ct));
-            var a3 = ctrl.Runtime.ApplyCandidateAsync(ct => MakePreparedAsync("Req-3", ct));
+            var a2 = RunStartCandidateAsync("Req-2");
+            var a3 = RunStartCandidateAsync("Req-3");
 
             await start1Canceled.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await Assert.ThrowsAsync<OperationSupersededException>(() => a1);
@@ -2507,8 +2575,10 @@ public sealed class ModernizationAndCoordinatorTests
             Assert.False(ctrl.Runtime.IsLifecycleBusy);
 
             // Stale ticket targeting pre-restart generation must be rejected
-            var staleTicket = ctrl.BeginApplyTicketForTest(targetCoreGen: genBefore);
-            Assert.False(ctrl.TryCommitAppliedTicketForTest(staleTicket));
+            var (curSnap, _) = ctrl.ApplyTracker.SyncDesired(ctrl.CaptureCurrentDesiredSnapshot());
+            var staleTicket = ctrl.ApplyTracker.CreateTicket(curSnap, ctrl.GetEffectiveActiveProfile(), genBefore);
+            Assert.False(ctrl.ApplyTracker.TryConfirmApplied(
+                staleTicket, ctrl.CurrentCoreGeneration, ctrl.CaptureCurrentDesiredSnapshot(), isEn: true, out _, out _));
 
             // Topology change (MixedPort changed) skips hot-reload and restarts once inside a single outer lifecycle guard
             steps.Clear();

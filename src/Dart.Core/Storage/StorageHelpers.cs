@@ -137,16 +137,17 @@ public sealed class PreparedBackupRestore {
     public BackupDocument Document { get; } internal bool Committed;
 }
 
-public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
+public sealed class BackupService(AppStore store, ProfileHistoryStore history, TimeProvider? timeProvider = null) {
     public const long MaxBackupBytes = 64L * 1024 * 1024;
     private sealed record StagedSelection(string Token, string FilePath, string Digest, DateTimeOffset ExpiresAt);
+    private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
     private readonly Lock _gate = new(); private StagedSelection? _selection;
     private static void Require(bool ok, string msg) { if (!ok) throw new InvalidDataException(msg); }
 
     public string ExportBackup(string destinationPath) {
         var doc = ValidateBackupDocument(new BackupDocument {
             Kind = "dart-network-control-backup", SchemaVersion = 1, AppVersion = AppConstants.AppVersion,
-            CreatedAt = DateTimeOffset.UtcNow.ToString("O"), Data = store.ExportSnapshot() });
+            CreatedAt = _clock.GetUtcNow().ToString("O"), Data = store.ExportSnapshot() });
         FileUtils.WriteStreamAtomic(destinationPath, fs => {
             using var bw = new BoundedWriteStream(fs, MaxBackupBytes);
             JsonSerializer.Serialize(bw, doc, J.Default.BackupDocument);
@@ -155,7 +156,7 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
     }
     public BackupSummary SelectBackupFile(string filePath) {
         var (doc, digest) = LoadAndValidateBackup(filePath); var token = Guid.NewGuid().ToString("N");
-        lock (_gate) _selection = new(token, filePath, digest, DateTimeOffset.UtcNow.AddMinutes(10));
+        lock (_gate) _selection = new(token, filePath, digest, _clock.GetUtcNow().AddMinutes(10));
         var customCount = doc.Data.CustomNodes?.Count ?? 0;
         return new() { Token = token, FileName = Path.GetFileName(filePath), FilePath = filePath, AppVersion = doc.AppVersion,
             CreatedAt = doc.CreatedAt, Configs = doc.Data.Subscriptions.Count, CustomNodes = customCount,
@@ -168,7 +169,7 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
         lock (_gate) {
             if (_selection == null || !string.Equals(_selection.Token, token, StringComparison.Ordinal))
                 throw new InvalidOperationException("Backup selection token is invalid.");
-            if (DateTimeOffset.UtcNow > _selection.ExpiresAt)
+            if (_clock.GetUtcNow() > _selection.ExpiresAt)
                 { _selection = null; throw new InvalidOperationException("Backup selection expired. Please select the backup file again."); }
             sel = _selection;
         }
@@ -187,7 +188,7 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
             if (_selection == null || !string.Equals(_selection.Token, prepared.Token, StringComparison.Ordinal)
                 || !string.Equals(_selection.Digest, prepared.Digest, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Backup selection token is invalid.");
-            if (DateTimeOffset.UtcNow > _selection.ExpiresAt)
+            if (_clock.GetUtcNow() > _selection.ExpiresAt)
                 { _selection = null; throw new InvalidOperationException("Backup selection expired. Please select the backup file again."); }
             _selection = null; prepared.Committed = true;
         }
@@ -581,9 +582,6 @@ public sealed partial class TransactionJournal(string rootDirectory) {
             return true;
         } catch { files.Clear(); return false; }
     }
-
-    public static HashSet<string> GetProtectedPayloadFiles(string rootDirectory) =>
-        TryGetProtectedPayloadFiles(rootDirectory, out var files) ? files : new(SC.OrdinalIgnoreCase);
 
     private bool TryReadDocStrictLocked(out PendingTransactionJournal doc, out string? error) {
         if (SimulatedReadFaultForTest is { } rf) {

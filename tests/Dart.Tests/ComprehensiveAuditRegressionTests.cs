@@ -1605,9 +1605,10 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                     port: {dummyPort}
                 """;
             var bgParsed = SubscriptionService.ParseContent(bgRaw);
+            var bgNow = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            Assert.True(ctrl.Store.TryBeginSubscriptionRefresh(sub.Id, bgNow, out var bgTicket));
             Assert.True(ctrl.Store.TryCommitSubscriptionRefresh(
-                sub.Id, bgParsed, bgRaw, null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out _, out var bgSaved));
+                in bgTicket, bgParsed, bgRaw, null, bgNow, out _, out _, out var bgSaved));
             Assert.NotEqual(editorOpenedHash, bgSaved!.ConfigHash);
 
             var userDraftRaw = $"""
@@ -2660,8 +2661,8 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                 Enabled = true,
                 Node = new ProxyNode { Name = "Order-1", Type = "socks5", Server = "127.0.0.1", Port = 1091 }
             });
-            var seq1 = ctrl.BeginApplyForTest(out var stamp1, out var ver1);
-            var prof1 = ctrl.GetEffectiveActiveProfile();
+            var (snap1, ver1) = ctrl.ApplyTracker.SyncDesired(ctrl.CaptureCurrentDesiredSnapshot());
+            var ticket1 = ctrl.ApplyTracker.CreateTicket(snap1, ctrl.GetEffectiveActiveProfile(), ctrl.CurrentCoreGeneration);
 
             ctrl.Store.SaveCustomNode(new CustomNodeRecord
             {
@@ -2669,38 +2670,43 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                 Enabled = true,
                 Node = new ProxyNode { Name = "Order-2", Type = "socks5", Server = "127.0.0.1", Port = 1092 }
             });
-            var seq2 = ctrl.BeginApplyForTest(out var stamp2, out var ver2);
-            var prof2 = ctrl.GetEffectiveActiveProfile();
-            Assert.True(seq2 > seq1 && ver2 > ver1);
+            var (snap2, ver2) = ctrl.ApplyTracker.SyncDesired(ctrl.CaptureCurrentDesiredSnapshot());
+            var ticket2 = ctrl.ApplyTracker.CreateTicket(snap2, ctrl.GetEffectiveActiveProfile(), ctrl.CurrentCoreGeneration);
+            Assert.True(ticket2.RequestSeq > ticket1.RequestSeq && ver2 > ver1);
 
-            // Newer request seq2 confirms first
-            Assert.True(ctrl.TryCommitAppliedStateForTest(prof2, ctrl.Store.GetSettings(), null, seq2, stamp2, ver2));
+            // Newer request ticket2 confirms first
+            Assert.True(ctrl.ApplyTracker.TryConfirmApplied(
+                ticket2, ctrl.CurrentCoreGeneration, ctrl.CaptureCurrentDesiredSnapshot(), isEn: true, out _, out _));
             Assert.Equal(ver2, ctrl.AppliedConfigVersion);
             Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
             Assert.False(ctrl.HasUnappliedChanges);
 
-            // Late older seq1 success is ignored
-            Assert.False(ctrl.TryCommitAppliedStateForTest(prof1, ctrl.Store.GetSettings(), null, seq1, stamp1, ver1));
+            // Late older ticket1 success is ignored
+            Assert.False(ctrl.ApplyTracker.TryConfirmApplied(
+                ticket1, ctrl.CurrentCoreGeneration, ctrl.CaptureCurrentDesiredSnapshot(), isEn: true, out _, out _));
             Assert.Equal(ver2, ctrl.AppliedConfigVersion);
             Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
             Assert.False(ctrl.HasUnappliedChanges);
 
-            // Late older seq1 failure is ignored
-            Assert.False(ctrl.TryRecordApplyFailureForTest(seq1, isUnknown: true, "late stale timeout"));
+            // Late older ticket1 failure is ignored
+            Assert.False(ctrl.ApplyTracker.TryRecordFailure(
+                ticket1.RequestSeq, 0, ctrl.CurrentCoreGeneration, ctrl.Runtime.IsCoreRunning,
+                isUnknown: true, "late stale timeout", ctrl.CaptureCurrentDesiredSnapshot(), isEn: true));
             Assert.Equal(ver2, ctrl.AppliedConfigVersion);
             Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
             Assert.Null(ctrl.LastConsistencyMessage);
 
             // Concurrent edit during in-flight apply: committing older snapshot leaves SavedNotApplied
-            var seq3 = ctrl.BeginApplyForTest(out var stamp3, out var ver3);
-            var prof3 = ctrl.GetEffectiveActiveProfile();
+            var (snap3, ver3) = ctrl.ApplyTracker.SyncDesired(ctrl.CaptureCurrentDesiredSnapshot());
+            var ticket3 = ctrl.ApplyTracker.CreateTicket(snap3, ctrl.GetEffectiveActiveProfile(), ctrl.CurrentCoreGeneration);
             ctrl.Store.SaveCustomNode(new CustomNodeRecord
             {
                 Id = "concurrent-edit-during-apply",
                 Enabled = true,
                 Node = new ProxyNode { Name = "Concurrent-After", Type = "socks5", Server = "127.0.0.1", Port = 1093 }
             });
-            Assert.True(ctrl.TryCommitAppliedStateForTest(prof3, ctrl.Store.GetSettings(), null, seq3, stamp3, ver3));
+            Assert.True(ctrl.ApplyTracker.TryConfirmApplied(
+                ticket3, ctrl.CurrentCoreGeneration, ctrl.CaptureCurrentDesiredSnapshot(), isEn: true, out _, out _));
             Assert.Equal(ver3, ctrl.AppliedConfigVersion);
             Assert.True(ctrl.DesiredConfigVersion > ver3);
             Assert.Equal(RuntimeConsistencyState.SavedNotApplied, ctrl.ConsistencyState);
@@ -2814,10 +2820,9 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             "FutureOperation", resourceId: "future-res", previousValue: "v1", targetValue: "v2",
             phase: "RecoveryRequired", failureReason: "Unsupported future op");
 
-        var reqSeq = ctrl.BeginApplyForTest(out var stamp, out var ver);
-        Assert.True(ctrl.TryRecordAppliedState(
-            ctrl.GetEffectiveActiveProfile(), ctrl.Store.GetSettings(), null, reqSeq, stamp, ver,
-            completePendingRecovery: true));
+        ctrl.HotReloadTestHook = (_, _, _, _) => Task.FromResult(true);
+        await ctrl.RetryApplyPendingConfigAsync();
+        ctrl.HotReloadTestHook = null;
 
         var pending = ctrl.Transactions.ListPending();
         Assert.Equal(5, pending.Count);
@@ -2920,8 +2925,7 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                     phase: "RecoveryRequired").TransactionId;
 
                 // First apply completes ONLY txVerifiedId; 4 unverified remain
-                var req1 = ctrl.BeginApplyForTest(out var stamp1, out var ver1);
-                Assert.True(ctrl.TryRecordAppliedState(ctrl.GetEffectiveActiveProfile(), ctrl.Store.GetSettings(), null, req1, stamp1, ver1, true));
+                await ctrl.RetryApplyPendingConfigAsync(serverCts.Token);
                 var after1 = ctrl.Transactions.ListPending();
                 Assert.Equal(4, after1.Count);
                 Assert.DoesNotContain(after1, r => r.TransactionId == txVerifiedId);
@@ -2931,8 +2935,7 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                 Assert.Contains(after1, r => r.TransactionId == txFutureId);
 
                 // Repeated apply + RetryApplyPendingConfigAsync are idempotent and never delete the 4 unverified records
-                var req2 = ctrl.BeginApplyForTest(out var stamp2, out var ver2);
-                Assert.True(ctrl.TryRecordAppliedState(ctrl.GetEffectiveActiveProfile(), ctrl.Store.GetSettings(), null, req2, stamp2, ver2, true));
+                await ctrl.RetryApplyPendingConfigAsync(serverCts.Token);
                 await ctrl.RetryApplyPendingConfigAsync(serverCts.Token);
                 var afterRetry = ctrl.Transactions.ListPending();
                 Assert.Equal(4, afterRetry.Count);
@@ -2987,10 +2990,9 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             targetRevision: "sha256:expected-new-fgd-digest",
             failureReason: "GeoData update failed and previous backup missing");
 
-        var reqSeq = ctrl.BeginApplyForTest(out var stamp, out var ver);
-        Assert.True(ctrl.TryRecordAppliedState(
-            ctrl.GetEffectiveActiveProfile(), ctrl.Store.GetSettings(), null, reqSeq, stamp, ver,
-            completePendingRecovery: true));
+        ctrl.HotReloadTestHook = (_, _, _, _) => Task.FromResult(true);
+        await ctrl.RetryApplyPendingConfigAsync();
+        ctrl.HotReloadTestHook = null;
 
         var pending = ctrl.Transactions.ListPending();
         var kept = Assert.Single(pending);
@@ -3067,8 +3069,7 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                     failureReason: "Previous GeoData update did not reach target digest").TransactionId;
 
                 ctrl1.AttachMockRunningCoreForTest(port, initTopology: true);
-                var req = ctrl1.BeginApplyForTest(out var stamp, out var ver);
-                Assert.True(ctrl1.TryRecordAppliedState(ctrl1.GetEffectiveActiveProfile(), ctrl1.Store.GetSettings(), null, req, stamp, ver, true));
+                await ctrl1.RetryApplyPendingConfigAsync(serverCts.Token);
                 Assert.Equal(RuntimeConsistencyState.Synced, ctrl1.ConfigApplyState);
                 Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl1.ConsistencyState);
                 Assert.Equal(1, ctrl1.PendingRecoveryCount);
@@ -3228,7 +3229,7 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
         var srcRuleSets = new List<EnabledRuleSetStamp> { new("crs-1", 1, 1, "proxy") };
 
         var snap1 = ConfigInputSnapshot.Create(
-            "prof-a", "hash-a", 1, 1, srcFallback, customNodesVersion: 1, localRulesRevision: 1,
+            "prof-a", "hash-a", srcFallback, customNodesVersion: 1, localRulesRevision: 1,
             srcRuleSets, srcSettings, "Node-1", srcPin);
 
         // 1. Snapshot immutability: mutating caller inputs MUST NOT alter frozen snapshot or fingerprint
@@ -3258,14 +3259,14 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
 
         // 3. v10 vs v11 interleaving: confirming v10 ticket when Store is already at v11 -> SavedNotApplied (Applied=v10, Desired=v11)
         var snapV10 = ConfigInputSnapshot.Create(
-            "prof-a", "hash-a", 1, 1, snap1.FallbackNodes, customNodesVersion: 1, localRulesRevision: 2,
+            "prof-a", "hash-a", snap1.FallbackNodes, customNodesVersion: 1, localRulesRevision: 2,
             snap1.EnabledRuleSets, snap1.SettingsSnapshot, "Node-1", snap1.NodeOverride);
         var (stampedV10, v10) = tracker.SyncDesired(snapV10);
         Assert.Equal(2L, v10);
         var ticketV10 = tracker.CreateTicket(stampedV10, null, targetCoreGen: 1);
 
         var snapV11 = ConfigInputSnapshot.Create(
-            "prof-b", "hash-b", 2, 1, snap1.FallbackNodes, customNodesVersion: 2, localRulesRevision: 3,
+            "prof-b", "hash-b", snap1.FallbackNodes, customNodesVersion: 2, localRulesRevision: 3,
             snap1.EnabledRuleSets, new AppSettings { ClashMode = "global", EnableTun = true }, "Node-2", null);
         var (stampedV11, v11) = tracker.SyncDesired(snapV11);
         Assert.Equal(3L, v11);
@@ -3746,9 +3747,13 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             Assert.False(ctrl.HasUnappliedChanges);
 
             // Explicit G1 ticket & G1 failure & out-of-order seq rejection
-            var staleGen1Ticket = ctrl.BeginApplyTicketForTest(targetCoreGen: gen1);
-            Assert.False(ctrl.TryCommitAppliedTicketForTest(staleGen1Ticket));
-            Assert.False(ctrl.TryRecordApplyFailureForTest(staleGen1Ticket.RequestSeq, isUnknown: true, "late G1 fail", expectedCoreGen: gen1));
+            var (curSnap, _) = ctrl.ApplyTracker.SyncDesired(ctrl.CaptureCurrentDesiredSnapshot());
+            var staleGen1Ticket = ctrl.ApplyTracker.CreateTicket(curSnap, ctrl.GetEffectiveActiveProfile(), gen1);
+            Assert.False(ctrl.ApplyTracker.TryConfirmApplied(
+                staleGen1Ticket, ctrl.CurrentCoreGeneration, ctrl.CaptureCurrentDesiredSnapshot(), isEn: true, out _, out _));
+            Assert.False(ctrl.ApplyTracker.TryRecordFailure(
+                staleGen1Ticket.RequestSeq, gen1, ctrl.CurrentCoreGeneration, ctrl.Runtime.IsCoreRunning,
+                isUnknown: true, "late G1 fail", ctrl.CaptureCurrentDesiredSnapshot(), isEn: true));
             Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
             Assert.Null(ctrl.LastConfigApplyMessage);
             Assert.Equal(subA.Id, ctrl.Store.ListSubscriptions().First(s => s.Id == subA.Id).Id);
@@ -4061,8 +4066,9 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
         // Confirming detSnap against mock running core marks SavedNotApplied (never falsely Synced!)
         ctrl.AttachMockRunningCoreForTest(apiPort: 29451, initTopology: true);
         var staleTicket = new ConfigApplyTicket(
-            ctrl.BeginApplyForTest(out _, out _) + 100, ctrl.CurrentCoreGeneration, detSnap, null);
-        Assert.True(ctrl.TryCommitAppliedTicketForTest(staleTicket));
+            ctrl.ApplyTracker.NextRequestSeq() + 100, ctrl.CurrentCoreGeneration, detSnap, null);
+        Assert.True(ctrl.ApplyTracker.TryConfirmApplied(
+            staleTicket, ctrl.CurrentCoreGeneration, ctrl.CaptureCurrentDesiredSnapshot(), isEn: true, out _, out _));
         Assert.Equal(RuntimeConsistencyState.SavedNotApplied, ctrl.ConfigApplyState);
         Assert.True(ctrl.HasUnappliedChanges);
 
@@ -4329,15 +4335,7 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
                 in subTicket, parsedRef1, refYaml1, null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 out _, out prevSub, out savedSub)));
 
-        // 6. TryCommitSubscriptionRefresh (id overload)
-        const string refYaml2 = "proxies:\n  - { name: S1-Refresh-2, type: socks5, server: 127.0.0.1, port: 3013 }\n";
-        var parsedRef2 = SubscriptionService.ParseContent(refYaml2);
-        AssertInvalidates("TryCommitSubscriptionRefresh(id)", () =>
-            Assert.True(ctrl.Store.TryCommitSubscriptionRefresh(
-                sub1.Id, parsedRef2, refYaml2, null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out prevSub, out savedSub)));
-
-        // 7. TryRestoreSubscriptionContent
+        // 6. TryRestoreSubscriptionContent
         var restoreCand = prevSub!.Clone(true);
         restoreCand.Nodes = [new ProxyNode { Name = "S1-Restored", Type = "socks5", Server = "127.0.0.1", Port = 3014 }];
         restoreCand.Raw = "proxies:\n  - { name: S1-Restored, type: socks5, server: 127.0.0.1, port: 3014 }\n";
@@ -4385,7 +4383,7 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             Assert.True(ctrl.Store.ApplyQuickLocalRule("domain_suffix", "quick-cache.example", "reject").Plan.Changed));
         AssertInvalidates("RemoveLocalRule", () => Assert.True(ctrl.Store.RemoveLocalRule("cache-lr-1")));
 
-        // 12. SaveCustomRuleSet, TryUpdateCustomRuleSetMetadata, TryCommitCustomRuleSetRefresh (both), TryRollback, Remove
+        // 12. SaveCustomRuleSet, TryUpdateCustomRuleSetMetadata, TryCommitCustomRuleSetRefresh, TryRollback, Remove
         AssertInvalidates("SaveCustomRuleSet", () => ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
         {
             Id = "cache-crs-1",
@@ -4404,10 +4402,6 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             Assert.True(ctrl.Store.TryCommitCustomRuleSetRefresh(
                 in crsTicket, ["DOMAIN-SUFFIX,crs-b.example,REJECT"], null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 out _, out prevCrs, out savedCrs)));
-        AssertInvalidates("TryCommitCustomRuleSetRefresh(id)", () =>
-            Assert.True(ctrl.Store.TryCommitCustomRuleSetRefresh(
-                "cache-crs-1", ["DOMAIN-SUFFIX,crs-c.example,REJECT"], null,
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out _)));
         var crsLatest = ctrl.Store.GetCustomRuleSet("cache-crs-1")!;
         AssertInvalidates("TryRollbackCustomRuleSetContent", () =>
             Assert.True(ctrl.Store.TryRollbackCustomRuleSetContent(

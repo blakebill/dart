@@ -995,19 +995,6 @@ public sealed class AppStore {
                 ClashDns = parsed.ClashDns, Raw = raw ?? "", UpdatedAt = updatedAt > 0 ? updatedAt : NowMs
             }, out status, out previous, out saved);
     }
-    public bool TryCommitSubscriptionRefresh(
-        string id, ParsedSubscriptionResult parsed, string raw, SubscriptionUserInfo? fetchedUserInfo,
-        long attemptedAt, long updatedAt, out HydratedSubscription? previous, out HydratedSubscription? saved) =>
-        TryCommitSubscriptionContentCore(id, null, null, ex => new() {
-            Id = ex.Id, Name = ex.Name, Url = ex.Url,
-            AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
-            UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
-            AutoUpdateLastAttemptAt = attemptedAt, UserInfo = fetchedUserInfo?.Clone() ?? ex.UserInfo?.Clone(),
-            Format = parsed.Format, Nodes = parsed.Nodes, PolicyGroups = parsed.PolicyGroups,
-            ClashRules = parsed.ClashRules, ClashRuleProviders = parsed.ClashRuleProviders,
-            ClashProxyProviders = parsed.ClashProxyProviders, ClashHosts = parsed.ClashHosts,
-            ClashDns = parsed.ClashDns, Raw = raw ?? "", UpdatedAt = updatedAt > 0 ? updatedAt : NowMs
-        }, out _, out previous, out saved);
     public bool TryRestoreSubscriptionContent(
         string id, HydratedSubscription content, out HydratedSubscription? previous,
         out HydratedSubscription? saved, bool replaceUserInfo = true) =>
@@ -1179,27 +1166,6 @@ public sealed class AppStore {
             prevOut = prevHydrated; savedOut = errHydrated; st = RefreshCommitStatus.Committed; return true;
         });
         status = st; previous = prevOut; saved = savedOut; return ok;
-    }
-    public bool TryCommitCustomRuleSetRefresh(
-        string id, List<string>? rules, string? error, long attemptedAt, long updatedAt, out bool enabled) {
-        var en = false;
-        var ok = Transact(idx => {
-            if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } ex) return false;
-            ex.AutoUpdateLastAttemptAt = attemptedAt; ex.Error = error;
-            if (error == null && rules != null) {
-                var oldFile = ex.PayloadFile;
-                var newFile = StageJsonLocked(RemoteRulesDirectory, ex.Id, oldFile,
-                    new CustomRuleSetPayload { Rules = rules }, J.Compact.CustomRuleSetPayload);
-                try {
-                    ex.PayloadFile = newFile; ex.Count = rules.Count; ex.UpdatedAt = updatedAt > 0 ? updatedAt : NowMs;
-                    ex.ContentRevision++;
-                    CommitIndexLocked();
-                } catch { CleanupStagedFileLocked(RemoteRulesDirectory, oldFile, newFile); throw; }
-                TryPostCommit(() => RetirePayloadFileLocked(RemoteRulesDirectory, oldFile, newFile));
-            } else { ex.MetadataRevision++; CommitIndexLocked(); }
-            en = ex.Enabled; return true;
-        });
-        enabled = en; return ok;
     }
     public bool TryRollbackCustomRuleSetContent(
         string id, long expectedObjectGeneration, long expectedContentRevision,

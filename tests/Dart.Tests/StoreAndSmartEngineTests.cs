@@ -1413,8 +1413,6 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Null(delPrev);
         Assert.Null(delSaved);
         Assert.Empty(store.ListSubscriptions());
-        // Legacy overload also never resurrects deleted subscription
-        Assert.False(store.TryCommitSubscriptionRefresh("sub-live", parsedV2, "ss://v3", null, 1202, 1202, out _, out _));
 
         var recreated = store.SaveSubscription(new HydratedSubscription
         {
@@ -1519,8 +1517,6 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.False(store.TryCommitCustomRuleSetRefresh(
             in crsTicketDel, null, "deleted err", 4302, out var crsDelErrSt, out _, out _));
         Assert.Equal(RefreshCommitStatus.Deleted, crsDelErrSt);
-        Assert.False(store.TryCommitCustomRuleSetRefresh("crs-live", ["DOMAIN-SUFFIX,z.com,DIRECT"], null, 5001, 5002, out var enDel));
-        Assert.False(enDel);
         Assert.Empty(store.ListCustomRuleSets());
 
         var crsRecreated = store.SaveCustomRuleSet(new HydratedCustomRuleSet
@@ -1995,7 +1991,8 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         var journal = new TransactionJournal(dir);
 
         Assert.Empty(journal.ListPending());
-        Assert.Empty(TransactionJournal.GetProtectedPayloadFiles(dir));
+        Assert.True(TransactionJournal.TryGetProtectedPayloadFiles(dir, out var initProtected));
+        Assert.Empty(initProtected);
 
         store.SaveSubscription(new HydratedSubscription
         {
@@ -2031,7 +2028,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Equal(tx.TransactionId, pending.TransactionId);
         Assert.Equal("applying", pending.Phase);
         Assert.Equal(2, pending.RetryCount);
-        var protectedSet = TransactionJournal.GetProtectedPayloadFiles(dir);
+        Assert.True(TransactionJournal.TryGetProtectedPayloadFiles(dir, out var protectedSet));
         foreach (var f in v1Files) Assert.Contains(f, protectedSet);
 
         // Sensitive URLs, credentials, and multi-line raw YAML must never be persisted to pending-transactions.json
@@ -2079,7 +2076,8 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.True(journal.Complete(tx.TransactionId));
         Assert.False(journal.Complete(tx.TransactionId));
         Assert.Empty(journal.ListPending());
-        Assert.Empty(TransactionJournal.GetProtectedPayloadFiles(dir));
+        Assert.True(TransactionJournal.TryGetProtectedPayloadFiles(dir, out var finalProtected));
+        Assert.Empty(finalProtected);
         store.PruneOrphanPayloads();
         foreach (var f in v1Files) Assert.False(File.Exists(Path.Combine(store.ProfilesDirectory, f)));
     }
@@ -2806,7 +2804,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         using var unitSysProxy = new SystemProxyService(unitStore, new NoopSystemProxyBackend());
         var unitConns = new ConnectionSnapshotService(unitApi);
         var unitTracker = new ConfigApplyTracker(ConfigInputSnapshot.Create(
-            null, null, 0, 0, null, 0, 0, [], unitStore.GetSettings(), null, null));
+            null, null, null, 0, 0, [], unitStore.GetSettings(), null, null));
         var unitRuntime = new RuntimeService(unitCore, unitApi, unitSysProxy, unitConns, unitOps, unitTracker);
 
         Func<string, int, CancellationToken, int, Task<FetchedSubscriptionResult>>? mockFetch = null;

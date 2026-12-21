@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -2938,24 +2937,6 @@ public sealed class BugAuditRegressionTests : IDisposable
         }
     }
 
-    private static void AttachUnappliedMockRunningCore(DartController ctrl, int apiPort)
-    {
-        var prevConsistency = ctrl.ConsistencyState;
-        var prevMessage = ctrl.LastConsistencyMessage;
-        ctrl.AttachMockRunningCoreForTest(apiPort, initTopology: true);
-
-        var clearApplied = typeof(DartController).GetMethod("ClearAppliedState", BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(clearApplied);
-        clearApplied!.Invoke(ctrl, null);
-
-        var consistencyField = typeof(DartController).GetField("_consistencyState", BindingFlags.Instance | BindingFlags.NonPublic);
-        var msgField = typeof(DartController).GetField("_lastConsistencyMessage", BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(consistencyField);
-        Assert.NotNull(msgField);
-        consistencyField!.SetValue(ctrl, (int)prevConsistency);
-        msgField!.SetValue(ctrl, prevMessage);
-    }
-
     private async Task<int> RunChildAndWaitForAbruptExitAsync(
         string scenario,
         string dataDir,
@@ -3545,7 +3526,7 @@ public sealed class BugAuditRegressionTests : IDisposable
                 sR2 = ctrl2.ConsistencyState.ToString();
 
                 // Verify recovery against loopback mock Clash API -> journal completes & ConsistencyState becomes Synced
-                AttachUnappliedMockRunningCore(ctrl2, mockApi.Port);
+                ctrl2.AttachMockRunningCoreForTest(mockApi.Port, initTopology: true, markApplied: false);
                 Assert.Single(ctrl2.Transactions.ListPending());
                 Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
 
@@ -3657,7 +3638,7 @@ public sealed class BugAuditRegressionTests : IDisposable
                 {
                     applyMode = "mock-api";
                     await using var mockApi = new LoopbackMockClashApiServer();
-                    AttachUnappliedMockRunningCore(ctrl1, mockApi.Port);
+                    ctrl1.AttachMockRunningCoreForTest(mockApi.Port, initTopology: true, markApplied: false);
                     Assert.Equal(0, ctrl1.AppliedConfigVersion);
                     await ctrl1.RetryApplyPendingConfigAsync(applyCts.Token);
                     Assert.True(mockApi.ReloadCount >= 1);
@@ -4271,7 +4252,7 @@ public sealed class BugAuditRegressionTests : IDisposable
                 Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
                 Assert.Equal("recovery-required", ctrl2.CaptureRuntimeStatusSnapshotSync().RecoveryState);
 
-                AttachUnappliedMockRunningCore(ctrl2, mockApi.Port);
+                ctrl2.AttachMockRunningCoreForTest(mockApi.Port, initTopology: true, markApplied: false);
                 Assert.Single(ctrl2.Transactions.ListPending());
                 Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
 
@@ -4464,7 +4445,7 @@ public sealed class BugAuditRegressionTests : IDisposable
             {
                 var selB = ctrl.Backups.SelectBackupFile(backupBPath);
                 ctrl.Backups.RestoreSelectedBackup(selB.Token);
-                AttachUnappliedMockRunningCore(ctrl, mockApi.Port);
+                ctrl.AttachMockRunningCoreForTest(mockApi.Port, initTopology: true, markApplied: false);
 
                 using var retryCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 var afterRetry = await ctrl.RetryPendingRecoveryTransactionAsync(ct: retryCts.Token);
@@ -4697,7 +4678,7 @@ public sealed class BugAuditRegressionTests : IDisposable
                 Assert.Single(ctrl2.Transactions.ListPending());
                 Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl2.ConsistencyState);
 
-                AttachUnappliedMockRunningCore(ctrl2, mockApi.Port);
+                ctrl2.AttachMockRunningCoreForTest(mockApi.Port, initTopology: true, markApplied: false);
                 using var retryCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 var res = await ctrl2.RetryPendingRecoveryTransactionAsync(ct: retryCts.Token);
                 Assert.Equal(RecoveryHealthState.Healthy, res.State);

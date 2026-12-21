@@ -1043,7 +1043,6 @@ public sealed class ConfigApplyTracker {
     private const string PendingChangesZh = "已保存，未生效：存在更新的配置变更待应用。";
 
     private readonly Lock _gate = new();
-    private readonly Action<RuntimeConsistencyState, string?>? _onStateUpdated;
     private string _lastDesiredFingerprint;
     private long _desiredConfigVersion = 1;
     private ConfigInputSnapshot? _appliedSnapshot;
@@ -1052,14 +1051,10 @@ public sealed class ConfigApplyTracker {
     private long _lastConfirmedApplySeq;
     private RuntimeConsistencyState _state = RuntimeConsistencyState.Synced;
     private string? _message;
-    private string? _appliedProfileId, _appliedConfigHash, _appliedClashMode, _appliedSelectedNode;
-    private bool? _appliedEnableTun;
 
-    public ConfigApplyTracker(ConfigInputSnapshot initialDesired) : this(initialDesired, null) { }
-    internal ConfigApplyTracker(ConfigInputSnapshot initialDesired, Action<RuntimeConsistencyState, string?>? onStateUpdated) {
+    public ConfigApplyTracker(ConfigInputSnapshot initialDesired) {
         ArgumentNullException.ThrowIfNull(initialDesired);
         _lastDesiredFingerprint = initialDesired.Fingerprint;
-        _onStateUpdated = onStateUpdated;
     }
 
     public RuntimeConsistencyState State { get { lock (_gate) return _state; } }
@@ -1068,11 +1063,11 @@ public sealed class ConfigApplyTracker {
     public long AppliedConfigVersion { get { lock (_gate) return _appliedConfigVersion; } }
     public long LastConfirmedApplySeq { get { lock (_gate) return _lastConfirmedApplySeq; } }
     public ConfigInputSnapshot? AppliedSnapshot { get { lock (_gate) return _appliedSnapshot; } }
-    public string? AppliedProfileId { get { lock (_gate) return _appliedProfileId; } }
-    public string? AppliedConfigHash { get { lock (_gate) return _appliedConfigHash; } }
-    public string? AppliedClashMode { get { lock (_gate) return _appliedClashMode; } }
-    public string? AppliedSelectedNode { get { lock (_gate) return _appliedSelectedNode; } }
-    public bool? AppliedEnableTun { get { lock (_gate) return _appliedEnableTun; } }
+    public string? AppliedProfileId { get { lock (_gate) return _appliedSnapshot?.EffectiveProfileId; } }
+    public string? AppliedConfigHash { get { lock (_gate) return _appliedSnapshot?.ProfileConfigHash; } }
+    public string? AppliedClashMode { get { lock (_gate) return _appliedSnapshot?.SettingsSnapshot.ClashMode; } }
+    public string? AppliedSelectedNode { get { lock (_gate) return _appliedSnapshot?.SelectedNode; } }
+    public bool? AppliedEnableTun { get { lock (_gate) return _appliedSnapshot?.SettingsSnapshot.EnableTun; } }
 
     public long NextRequestSeq() => Interlocked.Increment(ref _applyReqSeq);
 
@@ -1116,11 +1111,6 @@ public sealed class ConfigApplyTracker {
             _lastConfirmedApplySeq = ticket.RequestSeq;
             var latestVer = SyncDesiredLocked(latestStoreDesired.Fingerprint);
             var snap = ticket.InputSnapshot;
-            _appliedProfileId = snap.EffectiveProfileId;
-            _appliedConfigHash = snap.ProfileConfigHash;
-            _appliedClashMode = snap.SettingsSnapshot.ClashMode;
-            _appliedSelectedNode = snap.SelectedNode;
-            _appliedEnableTun = snap.SettingsSnapshot.EnableTun;
             matchesDesired = Eq(snap.Fingerprint, latestStoreDesired.Fingerprint);
             if (matchesDesired) {
                 _appliedSnapshot = snap with { SourceDesiredVersion = latestVer };
@@ -1151,9 +1141,6 @@ public sealed class ConfigApplyTracker {
             }
             var latestVer = SyncDesiredLocked(latestStoreDesired.Fingerprint);
             var patched = mutateSingleField(_appliedSnapshot);
-            _appliedClashMode = patched.SettingsSnapshot.ClashMode;
-            _appliedSelectedNode = patched.SelectedNode;
-            _appliedEnableTun = patched.SettingsSnapshot.EnableTun;
             if (Eq(patched.Fingerprint, latestStoreDesired.Fingerprint)) {
                 _lastConfirmedApplySeq = NextRequestSeq();
                 _appliedSnapshot = patched with { SourceDesiredVersion = latestVer };
@@ -1196,8 +1183,6 @@ public sealed class ConfigApplyTracker {
         lock (_gate) {
             _appliedSnapshot = null;
             _appliedConfigVersion = 0;
-            _appliedProfileId = _appliedConfigHash = _appliedClashMode = _appliedSelectedNode = null;
-            _appliedEnableTun = null;
         }
     }
 
@@ -1227,13 +1212,6 @@ public sealed class ConfigApplyTracker {
         lock (_gate) return CaptureSnapshotLocked(latestStoreDesired, isCoreRunning);
     }
 
-    internal void ReconcileExternalOverride(Func<(bool Changed, RuntimeConsistencyState State, string? Message)> check) {
-        lock (_gate) {
-            var (changed, st, msg) = check();
-            if (changed) SetStateLocked(st, msg);
-        }
-    }
-
     private long SyncDesiredLocked(string fingerprint) {
         if (!Eq(_lastDesiredFingerprint, fingerprint)) {
             _lastDesiredFingerprint = fingerprint;
@@ -1242,11 +1220,7 @@ public sealed class ConfigApplyTracker {
         return _desiredConfigVersion;
     }
 
-    private void SetStateLocked(RuntimeConsistencyState state, string? msg) {
-        _state = state;
-        _message = msg;
-        _onStateUpdated?.Invoke(state, msg);
-    }
+    private void SetStateLocked(RuntimeConsistencyState state, string? msg) => (_state, _message) = (state, msg);
 
     private ConfigApplyStatusSnapshot CaptureSnapshotLocked(ConfigInputSnapshot latestStoreDesired, bool isCoreRunning) {
         var desiredVer = SyncDesiredLocked(latestStoreDesired.Fingerprint);
@@ -1255,7 +1229,9 @@ public sealed class ConfigApplyTracker {
             || (isCoreRunning && (_appliedSnapshot == null || !Eq(_appliedSnapshot.Fingerprint, latestStoreDesired.Fingerprint)));
         return new(
             _state, _message, desiredVer, _appliedConfigVersion, hasUnapplied,
-            _appliedProfileId, _appliedConfigHash, _appliedClashMode, _appliedSelectedNode, _appliedEnableTun);
+            _appliedSnapshot?.EffectiveProfileId, _appliedSnapshot?.ProfileConfigHash,
+            _appliedSnapshot?.SettingsSnapshot.ClashMode, _appliedSnapshot?.SelectedNode,
+            _appliedSnapshot?.SettingsSnapshot.EnableTun);
     }
 }
 

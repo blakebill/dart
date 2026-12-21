@@ -731,8 +731,10 @@ public sealed class ProfileActivationService(
         }; baseSub.CopyMetadataTo(merged); return merged;
     }
 
-    public HydratedSubscription? GetEffectiveActiveProfile() =>
-        BuildEffectiveProfile(_store.GetSubscription(_store.ActiveSubId), _store.ListCustomNodes().Where(static c => c.Enabled).ToList());
+    public HydratedSubscription? GetEffectiveActiveProfile() {
+        var snap = _store.CaptureConfigBuildSnapshot();
+        return BuildEffectiveProfile(snap.ActiveSub, snap.EnabledCustomNodes);
+    }
 
     public BuiltCoreConfig BuildConfigCore(
         HydratedSubscription prof, AppSettings s, string? selectedNode,
@@ -796,16 +798,22 @@ public sealed class ProfileActivationService(
         var rawSnap = ConfigInputSnapshot.Create(
             prof.Id, prof.ConfigHash, prof.FallbackNodes, buildSnap.Stamp.CustomNodesVersion, buildSnap.LocalRulesRevision,
             buildSnap.EnabledRuleSetStamps, s, sel, pin);
-        var currentDesired = CaptureCurrentDesiredSnapshot();
+        var noOverrides = !isPreCommitCandidate && candidateActiveSub == null && candidateSettings == null
+            && candidateSelectedNode == null && !useExplicitPin;
         ConfigInputSnapshot inputSnap;
-        if (isPreCommitCandidate) {
-            var (_, baseVer) = _applyTracker.SyncDesired(currentDesired);
-            inputSnap = rawSnap with { SourceDesiredVersion = baseVer };
-        } else if (Eq(rawSnap.Fingerprint, currentDesired.Fingerprint)) {
+        if (noOverrides && _store.GetStateVersionStamp() == buildSnap.Stamp) {
             (inputSnap, _) = _applyTracker.SyncDesired(rawSnap);
         } else {
-            var (_, latestVer) = _applyTracker.SyncDesired(currentDesired);
-            inputSnap = rawSnap with { SourceDesiredVersion = latestVer > 1 ? latestVer - 1 : 0 };
+            var currentDesired = CaptureCurrentDesiredSnapshot();
+            if (isPreCommitCandidate) {
+                var (_, baseVer) = _applyTracker.SyncDesired(currentDesired);
+                inputSnap = rawSnap with { SourceDesiredVersion = baseVer };
+            } else if (Eq(rawSnap.Fingerprint, currentDesired.Fingerprint)) {
+                (inputSnap, _) = _applyTracker.SyncDesired(rawSnap);
+            } else {
+                var (_, latestVer) = _applyTracker.SyncDesired(currentDesired);
+                inputSnap = rawSnap with { SourceDesiredVersion = latestVer > 1 ? latestVer - 1 : 0 };
+            }
         }
         ct.ThrowIfCancellationRequested();
         if (validateWithCore && _core.ResolveBinaryPath() != null) {

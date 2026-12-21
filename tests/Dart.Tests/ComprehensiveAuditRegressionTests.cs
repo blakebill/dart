@@ -3195,10 +3195,7 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             using (var ctrlHealed = new DartController(proxyDir, bundledBinDirectory: emptyBin, proxyBackend: proxyBackend))
             {
                 ctrlHealed.Store.UpdateSettings(s => s.Language = "en");
-                var cf = typeof(DartController).GetField("_consistencyState",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-                Assert.NotNull(cf);
-                cf!.SetValue(ctrlHealed, (int)RuntimeConsistencyState.RecoveryRequired);
+                ctrlHealed.ApplyTracker.SetState(RuntimeConsistencyState.RecoveryRequired, null);
                 Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrlHealed.ConfigApplyState);
 
                 var healedSnap = await ctrlHealed.ReconcilePendingRecoveryAsync(serverCts.Token);

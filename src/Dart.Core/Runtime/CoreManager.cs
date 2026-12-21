@@ -471,7 +471,6 @@ public sealed record PreparedKernelApply(
 public sealed class RuntimeServiceHooks {
     public Func<int> GetCurrentMixedPort { get; init; } = static () => 0;
     public Action<bool>? SetLastRunning { get; init; }
-    public Action? PullReflectedTrackerState { get; init; }
     public Func<ConfigInputSnapshot>? CaptureCurrentDesiredSnapshot { get; init; }
     public Func<bool> IsEnglish { get; init; } = static () => true;
     public Action? ClearLastProxyStates { get; init; }
@@ -686,7 +685,6 @@ public sealed class RuntimeService {
         _core.AppendGuiLog($"TUN MTU switched to {norm} (live).");
     }
     public bool ConfirmLivePatch(long expectedCoreGen, Func<ConfigInputSnapshot, ConfigInputSnapshot> mutateSingleField) {
-        _hooks.PullReflectedTrackerState?.Invoke();
         var desired = _hooks.CaptureCurrentDesiredSnapshot?.Invoke();
         return desired != null && _tracker.TryConfirmLivePatch(
             expectedCoreGen, CurrentCoreGeneration, mutateSingleField, desired, _hooks.IsEnglish(), out _);
@@ -766,7 +764,6 @@ public sealed class RuntimeService {
         ApplyAttemptRef? attemptRef = null) {
         if (_shuttingDown) return null; ct.ThrowIfCancellationRequested();
         var (prof, s, built, inputSnap) = (prepared.Profile, prepared.Settings, prepared.Built, prepared.InputSnapshot);
-        _hooks.PullReflectedTrackerState?.Invoke();
         var (prevIntended, prevConsistency) = (_coreIntended, _tracker.State);
         _coreIntended = true;
         if (RuntimeState is not (CoreRuntimeState.Restarting or CoreRuntimeState.Recovering))
@@ -822,7 +819,6 @@ public sealed class RuntimeService {
         if (_core.IsRunningViaHelper && prof.ClashProxyProviders.Values.Any(static r =>
             r != null && r.TryGetValue("type", out var t) && t.ValueKind == JsonValueKind.String && EqIc(t.GetString(), "file")))
             return (false, null);
-        _hooks.PullReflectedTrackerState?.Invoke();
         var gen = CurrentCoreGeneration;
         if (attemptRef != null) attemptRef.TargetCoreGen = gen;
         var ticket = _tracker.CreateTicket(inputSnap, prof, gen, reqSeq);

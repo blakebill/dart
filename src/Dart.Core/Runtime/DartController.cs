@@ -56,8 +56,6 @@ public sealed class DartController : IDisposable {
     private TaskCompletionSource _trafficWake = WakeTcs(), _sweepWake = WakeTcs();
     private string _lastPhysNetKey = "", _cachedBaseNodesKey = "", _cachedNodesKey = "";
     private int _smartCursor, _overrideFailStreak, _coreCheckInFlight, _prewarmInFlight, _pendingPowerResume;
-    private int _consistencyState = (int)RuntimeConsistencyState.Synced, _mirroredConsistencyState = (int)RuntimeConsistencyState.Synced;
-    private volatile string? _lastConsistencyMessage, _mirroredConsistencyMessage;
     private bool _dialSupported = true, _lastCoreCheckProxy, _lastCoreCheckOk, _coreCheckDelayed;
     private volatile string? _detectedCoreUpdate; private List<ProxyNode>? _cachedBaseNodes, _cachedNodes;
     private volatile IReadOnlyDictionary<string, ClashProxyState>? _lastProxyStates;
@@ -81,8 +79,8 @@ public sealed class DartController : IDisposable {
         get => _runtime.RuntimeState;
         private set => _runtime.RuntimeState = value;
     }
-    public RuntimeConsistencyState ConfigApplyState { get { PullReflectedTrackerState(); return _applyTracker.State; } }
-    public string? LastConfigApplyMessage { get { PullReflectedTrackerState(); return _applyTracker.Message; } }
+    public RuntimeConsistencyState ConfigApplyState => _applyTracker.State;
+    public string? LastConfigApplyMessage => _applyTracker.Message;
     public RecoveryStateSnapshot RecoverySummary => _recovery.CurrentSummary;
     public int PendingRecoveryCount => RecoverySummary.PendingCount;
     public RuntimeConsistencyState ConsistencyState => RecoverySummary.State switch {
@@ -105,12 +103,8 @@ public sealed class DartController : IDisposable {
     }
     public long DesiredConfigVersion => _applyTracker.SyncDesired(CaptureCurrentDesiredSnapshot()).Version;
     public long AppliedConfigVersion => _applyTracker.AppliedConfigVersion;
-    public bool HasUnappliedChanges {
-        get {
-            PullReflectedTrackerState();
-            return _applyTracker.CaptureSnapshot(CaptureCurrentDesiredSnapshot(), IsCoreRunning).HasUnappliedChanges;
-        }
-    }
+    public bool HasUnappliedChanges =>
+        _applyTracker.CaptureSnapshot(CaptureCurrentDesiredSnapshot(), IsCoreRunning).HasUnappliedChanges;
     public long CurrentCoreGeneration => _runtime.CurrentCoreGeneration;
     public bool IsCustomDataDirectory => HasText(_customDataDir); public OperationCoordinator Operations { get; } = new();
     public AppStore Store { get; } public ProfileHistoryStore History { get; } public BackupService Backups { get; }
@@ -138,11 +132,10 @@ public sealed class DartController : IDisposable {
         Transactions = new(Store.RootDirectory); _recovery = new(Transactions);
         Core = new(Store, bundledBinDirectory); Connections = new(Api); SystemProxy = new(Store, proxyBackend);
         Updates = new(Store, Core); Toolbox = new(Store, Core, Api, BuildCurrentConfigInternalAsync);
-        _applyTracker = new(CaptureCurrentDesiredSnapshot(), MirrorTrackerState);
+        _applyTracker = new(CaptureCurrentDesiredSnapshot());
         _runtime = new(Core, Api, SystemProxy, Connections, Operations, _applyTracker, new() {
             GetCurrentMixedPort = () => Store.CurrentMixedPort,
             SetLastRunning = v => { if (Store.LastRunning != v) Store.LastRunning = v; },
-            PullReflectedTrackerState = PullReflectedTrackerState,
             CaptureCurrentDesiredSnapshot = CaptureCurrentDesiredSnapshot,
             IsEnglish = () => IsEn,
             ClearLastProxyStates = () => _lastProxyStates = null,
@@ -203,7 +196,7 @@ public sealed class DartController : IDisposable {
         _backupRestore = new(Store, Backups, Transactions, _recovery, _runtime, _applyTracker, new() {
             Host = host,
             IsCoreProcessRunning = () => Core.IsRunning,
-            HasEffectiveActiveProfile = () => _activation.GetEffectiveActiveProfile() != null,
+            HasEffectiveActiveProfile = () => _activation.GetEffectiveActiveProfileId() != null,
             CancelSubscriptionRefreshes = () => _subNodes.CancelSubscriptionRefreshes(),
             CancelCrsRefreshes = () => _rules.CancelCrsRefreshes(),
             StartCoreUnlockedAsync = (opCt, preserveSys) => StartCoreUnlockedAsync(opCt, preserveSys),
@@ -294,20 +287,6 @@ public sealed class DartController : IDisposable {
         RecoveryHealthState.Unknown => "unknown", _ => "healthy"
     };
     private bool IsSameRunningGeneration(long expectedGen) => _runtime.IsSameRunningGeneration(expectedGen);
-    private void MirrorTrackerState(RuntimeConsistencyState state, string? message) {
-        Volatile.Write(ref _consistencyState, (int)state);
-        Volatile.Write(ref _mirroredConsistencyState, (int)state);
-        _lastConsistencyMessage = message;
-        _mirroredConsistencyMessage = message;
-    }
-    private void PullReflectedTrackerState() => _applyTracker.ReconcileExternalOverride(() => {
-        var curSt = Volatile.Read(ref _consistencyState);
-        var mirSt = Volatile.Read(ref _mirroredConsistencyState);
-        var curMsg = _lastConsistencyMessage;
-        var mirMsg = _mirroredConsistencyMessage;
-        var changed = curSt != mirSt || !ReferenceEquals(curMsg, mirMsg);
-        return (changed, (RuntimeConsistencyState)curSt, curMsg);
-    });
     private static bool IsStampNewerOrEqual(StoreStateStamp a, StoreStateStamp b) =>
         a.StoreEpoch != b.StoreEpoch ? a.StoreEpoch > b.StoreEpoch
         : a.StoreMutationVersion != b.StoreMutationVersion ? a.StoreMutationVersion > b.StoreMutationVersion
@@ -346,7 +325,6 @@ public sealed class DartController : IDisposable {
     private async Task<bool> ConfirmAppliedTicketAsync(
         ConfigApplyTicket ticket, bool completePendingRecovery, CancellationToken ct) {
         if (BeforeConfirmAppliedHookForTest is { } hook) await CA(hook(ticket, ct));
-        PullReflectedTrackerState();
         var confirmed = _applyTracker.TryConfirmApplied(
             ticket, CurrentCoreGeneration, CaptureCurrentDesiredSnapshot(), IsEn, out _, out var matchesDesired);
         if (confirmed && matchesDesired && completePendingRecovery)
@@ -355,19 +333,15 @@ public sealed class DartController : IDisposable {
     }
     private bool ConfirmLivePatch(long expectedCoreGen, Func<ConfigInputSnapshot, ConfigInputSnapshot> mutateSingleField) =>
         _runtime.ConfirmLivePatch(expectedCoreGen, mutateSingleField);
-    internal bool TryRecordApplyFailure(long reqSeq, bool isUnknown, string errorMessage, long expectedCoreGen = 0) {
-        PullReflectedTrackerState();
-        return _applyTracker.TryRecordFailure(
+    internal bool TryRecordApplyFailure(long reqSeq, bool isUnknown, string errorMessage, long expectedCoreGen = 0) =>
+        _applyTracker.TryRecordFailure(
             reqSeq, expectedCoreGen, CurrentCoreGeneration, IsCoreRunning, isUnknown, errorMessage,
             CaptureCurrentDesiredSnapshot(), IsEn);
-    }
     private void ClearAppliedState() => _applyTracker.ClearApplied();
     private void MarkSavedPendingStartIfStopped() {
         var desired = CaptureCurrentDesiredSnapshot();
-        if (!ActiveOrIntended) {
-            PullReflectedTrackerState();
-            _applyTracker.MarkSavedPendingStart(desired);
-        } else _applyTracker.SyncDesired(desired);
+        if (!ActiveOrIntended) _applyTracker.MarkSavedPendingStart(desired);
+        else _applyTracker.SyncDesired(desired);
     }
     private void ReconcilePendingRecoveryOnApplySuccess() {
         var proxyOk = !SystemProxy.HasPendingUnrestoredOwnership;
@@ -443,7 +417,7 @@ public sealed class DartController : IDisposable {
         SyncDesiredConfigVersion();
         if (!ActiveOrIntended) { MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return; }
         if (!restart) { RaiseStateChanged(); return; }
-        if (stopIfNoActive && GetEffectiveActiveProfile() == null) { await CA(StopCoreAsync(true, ct)); return; }
+        if (stopIfNoActive && GetEffectiveActiveProfileId() == null) { await CA(StopCoreAsync(true, ct)); return; }
         var reqSeq = _applyTracker.NextRequestSeq();
         var attempt = new ApplyAttemptRef { TargetCoreGen = CurrentCoreGeneration };
         try {
@@ -708,7 +682,6 @@ public sealed class DartController : IDisposable {
                 IsEn,
                 (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership) ? StaleProxyIssueEn : null,
                 (!proxyOk || SystemProxy.HasPendingUnrestoredOwnership) ? StaleProxyIssueZh : null);
-            PullReflectedTrackerState();
             if (summary.State == RecoveryHealthState.Healthy && !IsCoreRunning
                 && _applyTracker.State == RuntimeConsistencyState.RecoveryRequired)
                 _applyTracker.SetState(RuntimeConsistencyState.Synced, null);
@@ -827,7 +800,6 @@ public sealed class DartController : IDisposable {
     }
 
     public CoreRuntimeStatus CaptureRuntimeStatusSnapshotSync() {
-        PullReflectedTrackerState();
         var desired = CaptureCurrentDesiredSnapshot();
         var running = Core.IsRunning;
         var applySnap = _applyTracker.CaptureSnapshot(desired, IsCoreRunning);
@@ -882,7 +854,6 @@ public sealed class DartController : IDisposable {
         if (!running) ClearLiveViewCaches();
         else if (!queryAllGroups && LastRuntimeStatus is { Running: true } prev)
             (autoNow, smartNow, fbNow) = (autoNow ?? prev.AutoNow, smartNow ?? prev.SmartNow, fbNow ?? prev.FallbackNow);
-        PullReflectedTrackerState();
         var desired = CaptureCurrentDesiredSnapshot();
         var applySnap = _applyTracker.CaptureSnapshot(desired, IsCoreRunning);
         var rec = _recovery.CurrentSummary;
@@ -965,7 +936,7 @@ public sealed class DartController : IDisposable {
         _runtime.ShuttingDown ? Task.CompletedTask : RunLifecycleAsync(async opCt => {
             if (_runtime.ShuttingDown) return;
             await CA(_runtime.CancelProbeLaneAsync());
-            if (GetEffectiveActiveProfile() == null) {
+            if (GetEffectiveActiveProfileId() == null) {
                 if (IsCoreRunning) await CA(_runtime.StopUnlockedAsync(true));
                 else { SyncDesiredConfigVersion(); RaiseStateChanged(); }
                 return;
@@ -1872,13 +1843,14 @@ public sealed class DartController : IDisposable {
     }
 
     internal bool HasPendingPowerResumeForTest => Volatile.Read(ref _pendingPowerResume) != 0;
-    internal void AttachMockRunningCoreForTest(int apiPort, bool initTopology = false) {
+    internal void AttachMockRunningCoreForTest(int apiPort, bool initTopology = false, bool markApplied = true) {
         var gen = _runtime.AttachMockRunningCoreForTest(apiPort, initTopology ? Cfg : null);
         Interlocked.Exchange(ref _runtimeLoopsCts, new CancellationTokenSource());
         _lastPhysNetKey = SmartSelectionEngine.ComputeNetworkFingerprint();
         Volatile.Write(ref _coreStartedMs, Environment.TickCount64 - 10_000);
         var desired = CaptureCurrentDesiredSnapshot();
         var (stamped, _) = _applyTracker.SyncDesired(desired);
+        if (!markApplied) return;
         var ticket = _applyTracker.CreateTicket(stamped, GetEffectiveActiveProfile(), gen);
         _applyTracker.TryConfirmApplied(ticket, gen, desired, IsEn, out _, out _);
     }

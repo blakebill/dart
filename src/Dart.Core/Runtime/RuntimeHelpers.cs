@@ -32,6 +32,21 @@ internal static class Rt {
         { var c = CancellationTokenSource.CreateLinkedTokenSource(ct); c.CancelAfter(ms); return c; }
     public static CancellationTokenSource CreateRecoveryCts(int timeoutMs = 15_000) => new(timeoutMs);
 }
+
+/// <summary>
+/// Shared cross-cutting host operations used by extracted mutation services
+/// (RuleService, SubscriptionNodeService, ProfileActivationService, BackupRestoreService).
+/// All members are invoked strictly outside AppStore._gate and must not re-enter CoreLifecycleLane.
+/// </summary>
+internal interface IMutationServiceHost {
+    bool IsEnglish { get; }
+    void MarkSavedPendingStartIfStopped();
+    void RaiseStateChanged();
+    void Log(string message);
+    long BeginTxLog(string operation, string? resourceId = null);
+    void EndTxLog(long txId, string operation, OperationResultStatus status, long elapsedMs, string? detail = null);
+}
+
 public enum CoreRuntimeState { Stopped, Starting, Running, Reloading, Restarting, Stopping, Recovering, Faulted }
 public enum RuntimeConsistencyState { Synced, Applying, SavedPendingStart, SavedNotApplied, RolledBack, RecoveryRequired, Unknown }
 public enum OperationResultStatus { Succeeded, FailedWithoutChange, FailedAndRolledBack, FailedWithRecoveryRequired, Cancelled, Superseded }

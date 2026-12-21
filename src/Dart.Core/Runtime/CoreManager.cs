@@ -464,6 +464,12 @@ public sealed record PreparedKernelApply(
     HydratedSubscription Profile, AppSettings Settings, BuiltCoreConfig Built, ConfigInputSnapshot InputSnapshot,
     ManagedNodeOverride? CandidatePinOverride = null, bool UseExplicitPin = false);
 
+/// <summary>
+/// Host callbacks for <see cref="RuntimeService"/> (configured by DartController or standalone tests).
+/// Lifecycle callbacks run inside CoreLifecycleLane (must not re-enter it) and outside AppStore._gate.
+/// Active lane CancellationTokens propagate into async hooks; async hook exceptions trigger rollback/cleanup,
+/// while synchronous notification hooks are expected to remain non-throwing.
+/// </summary>
 public sealed class RuntimeServiceHooks {
     public Func<int> GetCurrentMixedPort { get; init; } = static () => 0;
     public Action<bool>? SetLastRunning { get; init; }

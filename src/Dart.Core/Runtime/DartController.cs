@@ -25,7 +25,17 @@ public sealed class DartController : IDisposable {
     private const string GProxy = ProxyGroup, GAuto = AutoGroup, GSmart = SmartGroup, GFallback = FallbackGroup, GGlobal = GlobalGroup;
 
     private sealed record ActiveSweepNodesSnapshot(string ProfileId, List<ProxyNode> RoutableNodes, bool HasProxyProviders);
+    private sealed record DesiredSnapshotCacheEntry(StoreStateStamp Stamp, ConfigInputSnapshot Snapshot);
     private sealed class CallbackProgress<T>(Action<T> onReport) : IProgress<T> { public void Report(T v) => onReport(v); }
+    private sealed class MutationServiceHost(DartController owner) : IMutationServiceHost {
+        public bool IsEnglish => owner.IsEn;
+        public void MarkSavedPendingStartIfStopped() => owner.MarkSavedPendingStartIfStopped();
+        public void RaiseStateChanged() => owner.RaiseStateChanged();
+        public void Log(string message) => owner.Log(message);
+        public long BeginTxLog(string operation, string? resourceId = null) => owner.BeginTxLog(operation, resourceId);
+        public void EndTxLog(long txId, string operation, OperationResultStatus status, long elapsedMs, string? detail = null) =>
+            owner.EndTxLog(txId, operation, status, elapsedMs, detail);
+    }
 
     private readonly SemaphoreSlim _sweepLock = new(1, 1), _recoveryLock = new(1, 1);
     private readonly Lock _crashLock = new(), _smartLock = new(), _wakeGate = new();
@@ -51,6 +61,12 @@ public sealed class DartController : IDisposable {
     private bool _dialSupported = true, _lastCoreCheckProxy, _lastCoreCheckOk, _coreCheckDelayed;
     private volatile string? _detectedCoreUpdate; private List<ProxyNode>? _cachedBaseNodes, _cachedNodes;
     private volatile IReadOnlyDictionary<string, ClashProxyState>? _lastProxyStates;
+    private DesiredSnapshotCacheEntry? _desiredSnapshotCache;
+    private volatile bool _bypassDesiredSnapshotCacheForTest;
+
+    internal bool BypassDesiredSnapshotCacheForTest {
+        get => _bypassDesiredSnapshotCacheForTest; set => _bypassDesiredSnapshotCacheForTest = value;
+    }
 
     internal Func<HydratedSubscription, AppSettings, BuiltCoreConfig, CancellationToken, Task<bool>>? HotReloadTestHook {
         get => _runtime.HotReloadTestHook; set => _runtime.HotReloadTestHook = value;
@@ -147,33 +163,25 @@ public sealed class DartController : IDisposable {
             ConfirmAppliedTicketAsync = ConfirmAppliedTicketAsync,
             RedactMessage = Toolbox.RedactForExport
         });
+        var host = new MutationServiceHost(this);
         _rules = new(Store, new() {
-            IsEnglish = () => IsEn,
+            Host = host,
             IsActiveOrIntended = () => ActiveOrIntended,
             IsShuttingDown = () => _runtime.ShuttingDown,
             GetRunningProxyPort = () => RunningProxyPort,
             RestartCoreIfRunningAsync = ct => RestartCoreIfRunningAsync(ct),
             CommitMutationAsync = (restart, ct) => CommitMutationAsync(restart, ct),
             RecoverRunningCoreAfterRollbackAsync = RecoverRunningCoreAfterRollbackAsync,
-            MarkSavedPendingStartIfStopped = MarkSavedPendingStartIfStopped,
-            RaiseStateChanged = RaiseStateChanged,
-            TrimIfDeepSleep = TrimIfDeepSleep,
-            BeginTxLog = BeginTxLog,
-            EndTxLog = EndTxLog
+            TrimIfDeepSleep = TrimIfDeepSleep
         });
         _activation = new(Store, Core, Transactions, _recovery, _runtime, _applyTracker, new() {
-            IsEnglish = () => IsEn,
+            Host = host,
             CaptureCurrentDesiredSnapshot = CaptureCurrentDesiredSnapshot,
             ConfirmAppliedTicketAsync = ConfirmAppliedTicketAsync,
-            MarkSavedPendingStartIfStopped = MarkSavedPendingStartIfStopped,
-            RefreshRecoverySummarySnapshot = () => RefreshRecoverySummarySnapshot(),
-            RaiseStateChanged = RaiseStateChanged,
-            Log = Log,
-            BeginTxLog = BeginTxLog,
-            EndTxLog = EndTxLog
+            RefreshRecoverySummarySnapshot = () => RefreshRecoverySummarySnapshot()
         });
         _subNodes = new(Store, History, Transactions, _recovery, _runtime, _applyTracker, new() {
-            IsEnglish = () => IsEn,
+            Host = host,
             GetRunningProxyPort = () => RunningProxyPort,
             HasCoreBinary = () => Core.ResolveBinaryPath() != null,
             IsCoreProcessRunning = () => Core.IsRunning,
@@ -189,15 +197,10 @@ public sealed class DartController : IDisposable {
             CompensateActiveKernelUnlockedAsync = (fb, s, wasSys, ex, jTxId, rel) =>
                 _activation.CompensateActiveKernelUnlockedAsync(fb, s, wasSys, ex, jTxId, releaseInFlight: rel),
             ConfirmAppliedTicketAsync = ConfirmAppliedTicketAsync,
-            MarkSavedPendingStartIfStopped = MarkSavedPendingStartIfStopped,
-            RaiseStateChanged = RaiseStateChanged,
-            TrimIfDeepSleep = TrimIfDeepSleep,
-            Log = Log,
-            BeginTxLog = BeginTxLog,
-            EndTxLog = EndTxLog
+            TrimIfDeepSleep = TrimIfDeepSleep
         });
         _backupRestore = new(Store, Backups, Transactions, _recovery, _runtime, _applyTracker, new() {
-            IsEnglish = () => IsEn,
+            Host = host,
             IsCoreProcessRunning = () => Core.IsRunning,
             HasEffectiveActiveProfile = () => _activation.GetEffectiveActiveProfile() != null,
             CancelSubscriptionRefreshes = () => _subNodes.CancelSubscriptionRefreshes(),
@@ -205,12 +208,7 @@ public sealed class DartController : IDisposable {
             StartCoreUnlockedAsync = (opCt, preserveSys) => StartCoreUnlockedAsync(opCt, preserveSys),
             ResetCachesAfterRestore = () => { ClearLiveViewCaches(true); ResetLiveCaches(); _activeSweepNodes = null; },
             SetSmartMode = mode => Smart.SetMode(mode),
-            MarkSavedPendingStartIfStopped = MarkSavedPendingStartIfStopped,
-            RefreshRecoverySummarySnapshot = () => RefreshRecoverySummarySnapshot(),
-            RaiseStateChanged = RaiseStateChanged,
-            Log = Log,
-            BeginTxLog = BeginTxLog,
-            EndTxLog = EndTxLog
+            RefreshRecoverySummarySnapshot = () => RefreshRecoverySummarySnapshot()
         });
         Core.LogAdded += entry => LogAdded?.Invoke(entry); Core.UnexpectedExit += OnCoreUnexpectedExit;
     }
@@ -307,31 +305,42 @@ public sealed class DartController : IDisposable {
         var changed = curSt != mirSt || !ReferenceEquals(curMsg, mirMsg);
         return (changed, (RuntimeConsistencyState)curSt, curMsg);
     });
-    private List<EnabledRuleSetStamp> CaptureEnabledRuleSetStamps() {
-        List<EnabledRuleSetStamp> stamps = [];
-        foreach (var c in Store.ListCustomRuleSets())
-            if (c.Enabled) stamps.Add(new(c.Id, c.ObjectGeneration, c.ContentRevision, c.Target));
-        return stamps;
-    }
-    internal ConfigInputSnapshot CaptureCurrentDesiredSnapshot() {
-        var activeId = Store.ActiveSubId;
-        var meta = HasText(activeId) ? Store.GetSubscriptionMetadata(activeId) : null;
-        var customVer = Store.CustomNodesVersion;
-        var hasCustom = Store.HasEnabledCustomNodes();
-        var effId = meta?.Id ?? (hasCustom ? CustomOnlyProfileId : null);
+    private static bool IsStampNewerOrEqual(StoreStateStamp a, StoreStateStamp b) =>
+        a.StoreEpoch != b.StoreEpoch ? a.StoreEpoch > b.StoreEpoch
+        : a.StoreMutationVersion != b.StoreMutationVersion ? a.StoreMutationVersion > b.StoreMutationVersion
+        : a.CustomNodesVersion >= b.CustomNodesVersion;
+    private static ConfigInputSnapshot BuildDesiredSnapshotFromStore(StoreDesiredInputsSnapshot d) {
+        var effId = d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? CustomOnlyProfileId : null);
         return ConfigInputSnapshot.Create(
-            effId, meta?.ConfigHash, meta?.ObjectGeneration ?? 0, meta?.ContentRevision ?? 0,
-            meta?.FallbackNodes, customVer, Store.LocalRulesRevision, CaptureEnabledRuleSetStamps(),
-            Cfg, Store.SelectedNode, Store.GetNodeOverride());
+            effId, d.ActiveSubMetadata?.ConfigHash, d.ActiveSubMetadata?.ObjectGeneration ?? 0,
+            d.ActiveSubMetadata?.ContentRevision ?? 0, d.ActiveSubMetadata?.FallbackNodes,
+            d.Stamp.CustomNodesVersion, d.LocalRulesRevision, d.EnabledRuleSetStamps,
+            d.Settings, d.SelectedNode, d.NodeOverride);
+    }
+    internal ConfigInputSnapshot CaptureCurrentDesiredSnapshotUncached() =>
+        BuildDesiredSnapshotFromStore(Store.CaptureDesiredStateInputs());
+    internal ConfigInputSnapshot CaptureCurrentDesiredSnapshot() {
+        if (_bypassDesiredSnapshotCacheForTest) return CaptureCurrentDesiredSnapshotUncached();
+        var stamp = Store.GetStateVersionStamp();
+        var cached = Volatile.Read(ref _desiredSnapshotCache);
+        if (cached != null && cached.Stamp == stamp) return cached.Snapshot;
+        var d = Store.CaptureDesiredStateInputs();
+        var snap = BuildDesiredSnapshotFromStore(d);
+        if (cached == null || IsStampNewerOrEqual(d.Stamp, cached.Stamp))
+            Volatile.Write(ref _desiredSnapshotCache, new(d.Stamp, snap));
+        return snap;
     }
     private ConfigInputSnapshot CaptureInputSnapshot(
         HydratedSubscription? effProf, AppSettings s, string? selectedNode = null,
-        ManagedNodeOverride? pinOverride = null, bool useExplicitPin = false) =>
-        ConfigInputSnapshot.Create(
-            effProf?.Id ?? GetEffectiveActiveProfileId(), effProf?.ConfigHash,
-            effProf?.ObjectGeneration ?? 0, effProf?.ContentRevision ?? 0, effProf?.FallbackNodes,
-            Store.CustomNodesVersion, Store.LocalRulesRevision, CaptureEnabledRuleSetStamps(),
-            s, selectedNode ?? Store.SelectedNode, useExplicitPin ? pinOverride : Store.GetNodeOverride());
+        ManagedNodeOverride? pinOverride = null, bool useExplicitPin = false) {
+        var d = Store.CaptureDesiredStateInputs();
+        var effId = effProf?.Id ?? d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? CustomOnlyProfileId : null);
+        return ConfigInputSnapshot.Create(
+            effId, effProf?.ConfigHash, effProf?.ObjectGeneration ?? 0, effProf?.ContentRevision ?? 0,
+            effProf?.FallbackNodes, d.Stamp.CustomNodesVersion, d.LocalRulesRevision,
+            d.EnabledRuleSetStamps, s, selectedNode ?? d.SelectedNode,
+            useExplicitPin ? pinOverride : d.NodeOverride);
+    }
     private long SyncDesiredConfigVersion() => _applyTracker.SyncDesired(CaptureCurrentDesiredSnapshot()).Version;
     private async Task<bool> ConfirmAppliedTicketAsync(
         ConfigApplyTicket ticket, bool completePendingRecovery, CancellationToken ct) {
@@ -351,10 +360,10 @@ public sealed class DartController : IDisposable {
         PullReflectedTrackerState();
         var desired = CaptureCurrentDesiredSnapshot();
         var snap = ConfigInputSnapshot.Create(
-            prof?.Id ?? GetEffectiveActiveProfileId(), prof?.ConfigHash,
+            prof?.Id ?? desired.EffectiveProfileId, prof?.ConfigHash,
             prof?.ObjectGeneration ?? 0, prof?.ContentRevision ?? 0, prof?.FallbackNodes,
             desired.CustomNodesVersion, desired.LocalRulesRevision, desired.EnabledRuleSets,
-            s, selected ?? Store.SelectedNode, Store.GetNodeOverride(), sourceDesiredVersion: snapVer) with {
+            s, selected ?? desired.SelectedNode, desired.NodeOverride, sourceDesiredVersion: snapVer) with {
                 Fingerprint = snapStamp
             };
         var ticket = new ConfigApplyTicket(reqSeq, targetCoreGen ?? CurrentCoreGeneration, snap, prof);
@@ -824,7 +833,7 @@ public sealed class DartController : IDisposable {
             Running = running, SystemProxyOn = _runtime.SystemProxyOn, TunOn = running && s.EnableTun, CoreInstalled = hasFletch,
             CoreVersion = ver, CoreBinaryPath = bin, KernelSmart = hasFletch, KernelSmartMode = hasFletch, GeodataBackend = geoBk,
             FgdGeositeCategories = fgdGs, FgdGeoipCategories = fgdGi, ClashMode = s.ClashMode, Selected = sel, ResolvedNode = resolved,
-            AutoNow = autoNow, SmartNow = smartNow, FallbackNow = fbNow, NodeOverride = nodeOverride,
+            AutoNow = autoNow, SmartNow = smartNow, FallbackNow = fbNow, NodeOverride = nodeOverride?.Clone(),
             ActiveProfileId = activeProfileId,
             RuntimeState = FormatRuntimeState(rtState),
             ConsistencyState = FormatConsistencyState(combinedState),
@@ -1468,8 +1477,7 @@ public sealed class DartController : IDisposable {
             var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy);
             if (!wasRun) { SetMode(nextMode); MarkSavedPendingStartIfStopped(); RaiseStateChanged(); return; }
             var candS = Cfg; candS.ClashMode = nextMode;
-            var prepCand = await CA(BuildPreparedApplyAsync(
-                Store.GetSubscription(Store.ActiveSubId), candS, isPreCommitCandidate: true, ct: opCt));
+            var prepCand = await CA(BuildPreparedApplyAsync(null, candS, isPreCommitCandidate: true, ct: opCt));
             var reqSeq = _applyTracker.NextRequestSeq();
             var kernelSwitched = false;
             try {
@@ -1492,8 +1500,7 @@ public sealed class DartController : IDisposable {
                     using var recCts = CreateRecoveryCts(15_000);
                     try {
                         var prevS = Cfg; prevS.ClashMode = prev;
-                        var prepPrev = await CA(BuildPreparedApplyAsync(
-                            Store.GetSubscription(Store.ActiveSubId), prevS, ct: recCts.Token));
+                        var prepPrev = await CA(BuildPreparedApplyAsync(null, prevS, ct: recCts.Token));
                         if (IsCoreRunning)
                             await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
                                 prepPrev, recCts.Token, wasSys, allowHotReloadWithPreserve: true, completePendingRecovery: false));

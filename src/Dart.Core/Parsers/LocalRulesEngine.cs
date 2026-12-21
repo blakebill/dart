@@ -298,19 +298,23 @@ public static class LocalRulesEngine {
         uint.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n >= 1;
 }
 
+/// <summary>
+/// Host callbacks for <see cref="RuleService"/> (configured by DartController or standalone tests).
+/// Invoked outside AppStore._gate and outside CoreLifecycleLane; RestartCoreIfRunningAsync and CommitMutationAsync
+/// acquire CoreLifecycleLane internally, while RecoverRunningCoreAfterRollbackAsync uses a bounded recovery timeout.
+/// Caller CancellationTokens (linked with per-ruleset refresh CTS) propagate to fetch/apply hooks; apply failures
+/// trigger one store rollback and recovery entry before rethrowing (superseded/shutdown cancellations skip rollback).
+/// </summary>
 public sealed class RuleServiceHooks {
-    public Func<bool> IsEnglish { get; init; } = static () => true;
+    internal IMutationServiceHost? Host { get; init; }
+    public Func<bool>? IsEnglish { get; init; }
     public Func<bool> IsActiveOrIntended { get; init; } = static () => false;
     public Func<bool> IsShuttingDown { get; init; } = static () => false;
     public Func<int> GetRunningProxyPort { get; init; } = static () => 0;
     public Func<CancellationToken, Task> RestartCoreIfRunningAsync { get; init; } = static _ => Task.CompletedTask;
     public Func<bool, CancellationToken, Task> CommitMutationAsync { get; init; } = static (_, _) => Task.CompletedTask;
     public Func<Exception, string, Task> RecoverRunningCoreAfterRollbackAsync { get; init; } = static (_, _) => Task.CompletedTask;
-    public Action? MarkSavedPendingStartIfStopped { get; init; }
-    public Action? RaiseStateChanged { get; init; }
     public Action<bool>? TrimIfDeepSleep { get; init; }
-    public Func<string, string?, long>? BeginTxLog { get; init; }
-    public Action<long, string, OperationResultStatus, long, string?>? EndTxLog { get; init; }
     public Func<string, string, int, CancellationToken, Task<List<string>>>? FetchRemoteRuleSetAsync { get; init; }
 }
 
@@ -320,16 +324,16 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
     private readonly Lock _crsRefreshGate = new();
     private readonly Dictionary<string, List<CancellationTokenSource>> _crsRefreshTokens = new(ScOrd);
 
-    private bool IsEn => _hooks.IsEnglish();
+    private bool IsEn => _hooks.IsEnglish?.Invoke() ?? _hooks.Host?.IsEnglish ?? true;
     private bool ActiveOrIntended => _hooks.IsActiveOrIntended();
     private bool ShuttingDown => _hooks.IsShuttingDown();
     private int RunningProxyPort => _hooks.GetRunningProxyPort();
-    private void MarkSavedPendingStartIfStopped() => _hooks.MarkSavedPendingStartIfStopped?.Invoke();
-    private void RaiseStateChanged() => _hooks.RaiseStateChanged?.Invoke();
+    private void MarkSavedPendingStartIfStopped() => _hooks.Host?.MarkSavedPendingStartIfStopped();
+    private void RaiseStateChanged() => _hooks.Host?.RaiseStateChanged();
     private void TrimIfDeepSleep(bool compact) => _hooks.TrimIfDeepSleep?.Invoke(compact);
-    private long BeginTxLog(string op, string? resourceId = null) => _hooks.BeginTxLog?.Invoke(op, resourceId) ?? 0;
+    private long BeginTxLog(string op, string? resourceId = null) => _hooks.Host?.BeginTxLog(op, resourceId) ?? 0;
     private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
-        _hooks.EndTxLog?.Invoke(txId, op, status, elapsedMs, detail);
+        _hooks.Host?.EndTxLog(txId, op, status, elapsedMs, detail);
 
     private CancellationTokenSource RegisterCrsRefresh(string id, CancellationToken ct) {
         var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);

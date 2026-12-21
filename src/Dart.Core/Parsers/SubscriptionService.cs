@@ -257,8 +257,17 @@ public static class SubscriptionService {
     }
 }
 
+/// <summary>
+/// Host callbacks for <see cref="SubscriptionNodeService"/> (configured by DartController or standalone tests).
+/// Invoked outside AppStore._gate; BuildValidatedCandidateConfigAsync, CommitMutationAsync, StartCoreAsync,
+/// RestartCoreIfRunningAsync, and StopCoreAsync run outside CoreLifecycleLane, whereas BuildPreparedApplyAsync,
+/// CompensateActiveKernelUnlockedAsync, and ConfirmAppliedTicketAsync run inside CoreLifecycleLane (no re-entry).
+/// Caller CancellationTokens (linked with per-subscription refresh CTS) propagate to fetch/apply hooks; apply or
+/// commit failures execute single rollback/compensation before rethrowing to the caller.
+/// </summary>
 public sealed class SubscriptionNodeServiceHooks {
-    public Func<bool> IsEnglish { get; init; } = static () => true;
+    internal IMutationServiceHost? Host { get; init; }
+    public Func<bool>? IsEnglish { get; init; }
     public Func<int> GetRunningProxyPort { get; init; } = static () => 0;
     public Func<bool> HasCoreBinary { get; init; } = static () => false;
     public Func<bool>? IsCoreProcessRunning { get; init; }
@@ -273,12 +282,7 @@ public sealed class SubscriptionNodeServiceHooks {
     public Func<HydratedSubscription?, AppSettings, bool, Exception, string?, Action?, Task> CompensateActiveKernelUnlockedAsync { get; init; }
         = static (_, _, _, _, _, _) => Task.CompletedTask;
     public Func<ConfigApplyTicket, bool, CancellationToken, Task<bool>>? ConfirmAppliedTicketAsync { get; init; }
-    public Action? MarkSavedPendingStartIfStopped { get; init; }
-    public Action? RaiseStateChanged { get; init; }
     public Action<bool>? TrimIfDeepSleep { get; init; }
-    public Action<string>? Log { get; init; }
-    public Func<string, string?, long>? BeginTxLog { get; init; }
-    public Action<long, string, OperationResultStatus, long, string?>? EndTxLog { get; init; }
     public Func<string, int, CancellationToken, int, Task<FetchedSubscriptionResult>>? FetchSubscriptionAsync { get; init; }
 }
 
@@ -296,19 +300,19 @@ public sealed class SubscriptionNodeService(
     private readonly Lock _subRefreshGate = new();
     private readonly Dictionary<string, List<CancellationTokenSource>> _subRefreshTokens = new(ScOrd);
 
-    private bool IsEn => _hooks.IsEnglish();
+    private bool IsEn => _hooks.IsEnglish?.Invoke() ?? _hooks.Host?.IsEnglish ?? true;
     private string Msg(string en, string zh) => IsEn ? en : zh;
     private AppSettings Cfg => _store.GetSettings();
     private int RunningProxyPort => _hooks.GetRunningProxyPort();
     private bool HasCoreBinary => _hooks.HasCoreBinary();
     private bool IsCoreProcessRunning => _hooks.IsCoreProcessRunning?.Invoke() ?? _runtime.IsCoreRunning;
-    private void Log(string msg) => _hooks.Log?.Invoke(msg);
-    private void MarkSavedPendingStartIfStopped() => _hooks.MarkSavedPendingStartIfStopped?.Invoke();
-    private void RaiseStateChanged() => _hooks.RaiseStateChanged?.Invoke();
+    private void Log(string msg) => _hooks.Host?.Log(msg);
+    private void MarkSavedPendingStartIfStopped() => _hooks.Host?.MarkSavedPendingStartIfStopped();
+    private void RaiseStateChanged() => _hooks.Host?.RaiseStateChanged();
     private void TrimIfDeepSleep(bool compact) => _hooks.TrimIfDeepSleep?.Invoke(compact);
-    private long BeginTxLog(string op, string? resourceId = null) => _hooks.BeginTxLog?.Invoke(op, resourceId) ?? 0;
+    private long BeginTxLog(string op, string? resourceId = null) => _hooks.Host?.BeginTxLog(op, resourceId) ?? 0;
     private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
-        _hooks.EndTxLog?.Invoke(txId, op, status, elapsedMs, detail);
+        _hooks.Host?.EndTxLog(txId, op, status, elapsedMs, detail);
 
     private ProfileVersionConflictException NewVersionConflict(string id) => new(id, Msg(
         "Profile was updated in the background since you opened the editor. Click Save again to overwrite with your draft.",
@@ -682,18 +686,21 @@ public sealed class SubscriptionNodeService(
     }
 }
 
+/// <summary>
+/// Host callbacks for <see cref="ProfileActivationService"/> (configured by DartController or standalone tests).
+/// All hooks run strictly outside AppStore._gate; BuildConfigCore and CaptureCurrentDesiredSnapshot may run inside
+/// or outside CoreLifecycleLane, whereas ConfirmAppliedTicketAsync runs inside CoreLifecycleLane (no re-entry).
+/// Caller CancellationTokens propagate to validation and confirmation hooks; pre-apply validation errors fail cleanly
+/// without store mutation, while activation failures execute single rollback and kernel compensation before rethrowing.
+/// </summary>
 public sealed class ProfileActivationServiceHooks {
-    public Func<bool> IsEnglish { get; init; } = static () => true;
+    internal IMutationServiceHost? Host { get; init; }
+    public Func<bool>? IsEnglish { get; init; }
     public Func<ConfigInputSnapshot>? CaptureCurrentDesiredSnapshot { get; init; }
     public Func<HydratedSubscription, AppSettings, string?, IReadOnlyList<LocalRuleRecord>,
         IReadOnlyList<HydratedCustomRuleSet>, BuiltCoreConfig>? BuildConfigCore { get; init; }
     public Func<ConfigApplyTicket, bool, CancellationToken, Task<bool>>? ConfirmAppliedTicketAsync { get; init; }
-    public Action? MarkSavedPendingStartIfStopped { get; init; }
     public Action? RefreshRecoverySummarySnapshot { get; init; }
-    public Action? RaiseStateChanged { get; init; }
-    public Action<string>? Log { get; init; }
-    public Func<string, string?, long>? BeginTxLog { get; init; }
-    public Action<long, string, OperationResultStatus, long, string?>? EndTxLog { get; init; }
 }
 
 public sealed class ProfileActivationService(
@@ -709,16 +716,16 @@ public sealed class ProfileActivationService(
     private readonly ConfigApplyTracker _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
     private readonly ProfileActivationServiceHooks _hooks = hooks ?? new();
 
-    private bool IsEn => _hooks.IsEnglish();
+    private bool IsEn => _hooks.IsEnglish?.Invoke() ?? _hooks.Host?.IsEnglish ?? true;
     private string Msg(string en, string zh) => IsEn ? en : zh;
     private AppSettings Cfg => _store.GetSettings();
-    private void Log(string msg) => _hooks.Log?.Invoke(msg);
-    private void MarkSavedPendingStartIfStopped() => _hooks.MarkSavedPendingStartIfStopped?.Invoke();
+    private void Log(string msg) => _hooks.Host?.Log(msg);
+    private void MarkSavedPendingStartIfStopped() => _hooks.Host?.MarkSavedPendingStartIfStopped();
     private void RefreshRecoverySummarySnapshot() => _hooks.RefreshRecoverySummarySnapshot?.Invoke();
-    private void RaiseStateChanged() => _hooks.RaiseStateChanged?.Invoke();
-    private long BeginTxLog(string op, string? resourceId = null) => _hooks.BeginTxLog?.Invoke(op, resourceId) ?? 0;
+    private void RaiseStateChanged() => _hooks.Host?.RaiseStateChanged();
+    private long BeginTxLog(string op, string? resourceId = null) => _hooks.Host?.BeginTxLog(op, resourceId) ?? 0;
     private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
-        _hooks.EndTxLog?.Invoke(txId, op, status, elapsedMs, detail);
+        _hooks.Host?.EndTxLog(txId, op, status, elapsedMs, detail);
 
     public string? GetEffectiveActiveProfileId() =>
         _store.ActiveSubId ?? (_store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null);
@@ -777,41 +784,22 @@ public sealed class ProfileActivationService(
     }
 
     public Task<(HydratedSubscription Profile, BuiltCoreConfig Built)> BuildCurrentConfigInternalAsync() {
-        var prof = GetEffectiveActiveProfile() ?? throw new InvalidOperationException(Msg(
+        var snap = _store.CaptureConfigBuildSnapshot();
+        var prof = BuildEffectiveProfile(snap.ActiveSub, snap.EnabledCustomNodes) ?? throw new InvalidOperationException(Msg(
             "Please import a subscription profile or add a custom node first.", "请先导入订阅配置或添加自定义节点。"));
         return Task.FromResult((prof, BuildConfigCore(
-            prof, Cfg, _store.SelectedNode, _store.ListLocalRules(), _store.GetAllHydratedCustomRuleSets(true))));
+            prof, snap.Settings, snap.SelectedNode, snap.LocalRules, snap.EnabledCustomRuleSets)));
     }
 
-    private (long CustomNodesVersion, List<CustomNodeRecord> EnabledCustom) CaptureEnabledCustomNodesSnapshot() {
-        for (var i = 0; i < 3; i++) {
-            var v1 = _store.CustomNodesVersion;
-            var enabled = _store.ListCustomNodes().Where(static c => c.Enabled).ToList();
-            if (_store.CustomNodesVersion == v1) return (v1, enabled);
-        }
-        return (_store.CustomNodesVersion, _store.ListCustomNodes().Where(static c => c.Enabled).ToList());
-    }
-    private (long LocalRulesRevision, List<LocalRuleRecord> LocalRules) CaptureLocalRulesSnapshot() {
-        for (var i = 0; i < 3; i++) {
-            var r1 = _store.LocalRulesRevision;
-            var rules = _store.ListLocalRules();
-            if (_store.LocalRulesRevision == r1) return (r1, rules);
-        }
-        return (_store.LocalRulesRevision, _store.ListLocalRules());
-    }
     private ConfigInputSnapshot CaptureCurrentDesiredSnapshot() {
         if (_hooks.CaptureCurrentDesiredSnapshot is { } fn) return fn();
-        var activeId = _store.ActiveSubId;
-        var meta = HasText(activeId) ? _store.GetSubscriptionMetadata(activeId) : null;
-        var customVer = _store.CustomNodesVersion;
-        var effId = meta?.Id ?? (_store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null);
-        List<EnabledRuleSetStamp> stamps = [];
-        foreach (var c in _store.ListCustomRuleSets())
-            if (c.Enabled) stamps.Add(new(c.Id, c.ObjectGeneration, c.ContentRevision, c.Target));
+        var d = _store.CaptureDesiredStateInputs();
+        var effId = d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? CustomOnlyProfileId : null);
         return ConfigInputSnapshot.Create(
-            effId, meta?.ConfigHash, meta?.ObjectGeneration ?? 0, meta?.ContentRevision ?? 0,
-            meta?.FallbackNodes, customVer, _store.LocalRulesRevision, stamps,
-            Cfg, _store.SelectedNode, _store.GetNodeOverride());
+            effId, d.ActiveSubMetadata?.ConfigHash, d.ActiveSubMetadata?.ObjectGeneration ?? 0,
+            d.ActiveSubMetadata?.ContentRevision ?? 0, d.ActiveSubMetadata?.FallbackNodes,
+            d.Stamp.CustomNodesVersion, d.LocalRulesRevision, d.EnabledRuleSetStamps,
+            d.Settings, d.SelectedNode, d.NodeOverride);
     }
     private Task<bool> ConfirmAppliedTicketAsync(ConfigApplyTicket ticket, bool completePendingRecovery, CancellationToken ct) =>
         _hooks.ConfirmAppliedTicketAsync is { } fn ? fn(ticket, completePendingRecovery, ct)
@@ -824,26 +812,23 @@ public sealed class ProfileActivationService(
             string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
             bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
             CancellationToken ct = default) {
-        var (customNodesVer, enabledCustom) = CaptureEnabledCustomNodesSnapshot();
-        var prof = BuildEffectiveProfile(candidateActiveSub, enabledCustom)
+        var buildSnap = _store.CaptureConfigBuildSnapshot(
+            candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride, useExplicitPin);
+        var prof = BuildEffectiveProfile(buildSnap.ActiveSub, buildSnap.EnabledCustomNodes)
             ?? throw new InvalidOperationException(Msg(
                 "Please import a subscription profile or add a custom node first.", "请先导入订阅配置或添加自定义节点。"));
         ct.ThrowIfCancellationRequested();
         var miss = ProxyProviderValidator.FindUnavailableProviderFiles(prof.ClashProxyProviders, _core.CoreDataDirectory);
         if (miss.Count > 0)
             throw new FileNotFoundException($"Profile references missing local proxy-provider file(s): {string.Join(", ", miss)}");
-        var s = (candidateSettings ?? Cfg).Clone();
-        var sel = candidateSelectedNode ?? _store.SelectedNode ?? AutoGroup;
-        var pin = useExplicitPin ? candidatePinOverride?.Clone() : _store.GetNodeOverride();
-        var (localRulesRev, localRules) = CaptureLocalRulesSnapshot();
-        var hydratedRuleSets = _store.GetAllHydratedCustomRuleSets(true);
-        List<EnabledRuleSetStamp> enabledCrsStamps = [];
-        foreach (var crs in hydratedRuleSets)
-            if (crs.Enabled) enabledCrsStamps.Add(new(crs.Id, crs.ObjectGeneration, crs.ContentRevision, crs.Target));
-        var built = BuildConfigCore(prof, s, sel, localRules, hydratedRuleSets);
+        var s = buildSnap.Settings;
+        var sel = buildSnap.SelectedNode ?? AutoGroup;
+        var pin = buildSnap.NodeOverride;
+        var built = BuildConfigCore(prof, s, sel, buildSnap.LocalRules, buildSnap.EnabledCustomRuleSets);
         var rawSnap = ConfigInputSnapshot.Create(
             prof.Id, prof.ConfigHash, prof.ObjectGeneration, prof.ContentRevision,
-            prof.FallbackNodes, customNodesVer, localRulesRev, enabledCrsStamps, s, sel, pin);
+            prof.FallbackNodes, buildSnap.Stamp.CustomNodesVersion, buildSnap.LocalRulesRevision,
+            buildSnap.EnabledRuleSetStamps, s, sel, pin);
         var currentDesired = CaptureCurrentDesiredSnapshot();
         ConfigInputSnapshot inputSnap;
         if (isPreCommitCandidate) {
@@ -886,7 +871,7 @@ public sealed class ProfileActivationService(
     }
 
     public Task<PreparedKernelApply> BuildPreparedConfigAsync(CancellationToken ct = default) =>
-        BuildPreparedApplyAsync(_store.GetSubscription(_store.ActiveSubId), ct: ct);
+        BuildPreparedApplyAsync(null, ct: ct);
 
     public async Task CompensateActiveKernelUnlockedAsync(
         HydratedSubscription? fallbackSub, AppSettings s, bool wasSys, Exception primaryEx, string? jTxId,
@@ -894,9 +879,9 @@ public sealed class ProfileActivationService(
         Exception? recEx = null;
         using var recCts = CreateRecoveryCts(15_000);
         try {
-            var targetSub = fallbackSub ?? (_store.ActiveSubId != null ? _store.GetSubscription(_store.ActiveSubId) : null);
-            var enabledCustom = _store.ListCustomNodes().Where(static c => c.Enabled).ToList();
-            if (BuildEffectiveProfile(targetSub, enabledCustom) == null) {
+            var hasEffective = fallbackSub != null
+                || (_store.CaptureDesiredStateInputs() is var d && (d.ActiveSubMetadata != null || d.HasEnabledCustomNodes));
+            if (!hasEffective) {
                 if (_runtime.IsCoreRunning) await CA(_runtime.StopUnlockedAsync(true));
                 _applyTracker.MarkRolledBack(Msg("Change failed; core stopped because no active profile remains.",
                     "变更失败，因当前无有效配置已停止内核。"));
@@ -906,7 +891,7 @@ public sealed class ProfileActivationService(
                 return;
             }
             var prepPrev = await CA(BuildPreparedApplyAsync(
-                targetSub, s, candidatePinOverride: pinOverride, useExplicitPin: useExplicitPin,
+                fallbackSub, s, candidatePinOverride: pinOverride, useExplicitPin: useExplicitPin,
                 validateWithCore: false, ct: recCts.Token));
             await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
                 prepPrev, recCts.Token, wasSys, closeConns: true, allowHotReloadWithPreserve: true,

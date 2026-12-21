@@ -3924,4 +3924,724 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             try { await serverTask; } catch { }
         }
     }
+
+    private sealed class Wave2NoopProxyBackend : ISystemProxyBackend
+    {
+        public ProxyRegistrySnapshot ReadSnapshot() => new();
+        public void ApplyProxy(string server, string bypass) { }
+        public void RestoreSnapshot(ProxyRegistrySnapshot snapshot) { }
+        public void DisableIfServerMatches(string server) { }
+    }
+
+    private sealed record Wave2CommittedState(
+        bool CustomEnabled,
+        string CustomNodeName,
+        string LocalDomain,
+        string CrsTarget,
+        string CrsDomain);
+
+    [Fact]
+    public async Task Issue23_EndToEnd_BuildPreparedConfig_And_DesiredSnapshot_RemainVersionConsistentUnderContinuousWritesAndRollback()
+    {
+        var dir = Path.Combine(_tempDir, "issue23-e2e-concurrency");
+        var noBin = Path.Combine(_tempDir, "issue23-no-bin");
+        Directory.CreateDirectory(noBin);
+        using var ctrl = new DartController(dir, bundledBinDirectory: noBin, proxyBackend: new Wave2NoopProxyBackend());
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "en";
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.UseBuiltinRules = false;
+            s.BlockQuic = false;
+        });
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "i23-sub",
+            Name = "Issue23 Base",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Base-Node", Type = "socks5", Server = "127.0.0.1", Port = 1081 }],
+            Raw = "proxies:\n  - { name: Base-Node, type: socks5, server: 127.0.0.1, port: 1081 }\n"
+        }, makeActiveIfNone: true);
+
+        var stateGate = new Lock();
+        var byVersions = new Dictionary<(long CustomVer, long LocalRev, long CrsRev), Wave2CommittedState>();
+
+        void RecordCurrentState(bool customEnabled, string customName, string localDomain, string crsTarget, string crsDomain)
+        {
+            var stamp = ctrl.Store.GetStateVersionStamp();
+            var localRev = ctrl.Store.LocalRulesRevision;
+            var crsMeta = Assert.Single(ctrl.Store.ListCustomRuleSets(), static c => c.Id == "i23-crs");
+            lock (stateGate)
+            {
+                byVersions[(stamp.CustomNodesVersion, localRev, crsMeta.ContentRevision)] =
+                    new(customEnabled, customName, localDomain, crsTarget, crsDomain);
+            }
+        }
+
+        // Seed v0 across custom node, local rule, and enabled custom rule-set
+        ctrl.Store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "i23-cn",
+            Enabled = true,
+            Node = new ProxyNode { Name = "CN-Step-0", Type = "socks5", Server = "127.0.0.1", Port = 2000 }
+        });
+        ctrl.Store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "i23-lr",
+            Name = "I23 Local",
+            Mode = "structured",
+            MatchType = "domain_suffix",
+            Target = "direct",
+            Values = ["lr-step-0.example"],
+            Enabled = true
+        });
+        ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "i23-crs",
+            Name = "I23 CRS",
+            Url = "https://rules.example/i23.list",
+            Target = "direct",
+            Enabled = true,
+            Rules = ["DOMAIN-SUFFIX,crs-step-0.example,DIRECT"]
+        });
+        RecordCurrentState(true, "CN-Step-0", "lr-step-0.example", "direct", "crs-step-0.example");
+
+        // Part 1: Deterministic sync-point proof — concurrent mutations landing AFTER AppStore lock release
+        // (before payload hydration and during YAML building) MUST NOT tear the snapshot's YAML vs InputSnapshot!
+        var hookFired = 0;
+        var postSnapLocalRev = 0L;
+        ctrl.Store.AfterSnapshotLockBeforeHydrateHookForTest = () =>
+        {
+            if (Interlocked.Exchange(ref hookFired, 1) != 0) return;
+            ctrl.Store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = "i23-cn",
+                Enabled = false,
+                Node = new ProxyNode { Name = "CN-AfterLock", Type = "socks5", Server = "127.0.0.1", Port = 2001 }
+            });
+            ctrl.Store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "i23-lr",
+                Name = "I23 Local",
+                Mode = "structured",
+                MatchType = "domain_suffix",
+                Target = "reject",
+                Values = ["lr-after-lock.example"],
+                Enabled = true
+            });
+            ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "i23-crs",
+                Name = "I23 CRS",
+                Url = "https://rules.example/i23.list",
+                Target = "reject",
+                Enabled = true,
+                Rules = ["DOMAIN-SUFFIX,crs-after-lock.example,REJECT"]
+            });
+            postSnapLocalRev = ctrl.Store.LocalRulesRevision;
+            RecordCurrentState(false, "CN-AfterLock", "lr-after-lock.example", "reject", "crs-after-lock.example");
+        };
+
+        var (_, detBuilt, detSnap) = await ctrl.BuildPreparedCandidateConfigAsync(null);
+        ctrl.Store.AfterSnapshotLockBeforeHydrateHookForTest = null;
+
+        Assert.Equal(1, Volatile.Read(ref hookFired));
+        // Built YAML and detSnap MUST reflect the pre-mutation atomic v0 snapshot (zero tear!)
+        Assert.Contains("CN-Step-0", detBuilt.Yaml);
+        Assert.DoesNotContain("CN-AfterLock", detBuilt.Yaml);
+        Assert.Contains("lr-step-0.example", detBuilt.Yaml);
+        Assert.DoesNotContain("lr-after-lock.example", detBuilt.Yaml);
+        Assert.Contains("crs-step-0.example", detBuilt.Yaml);
+        Assert.DoesNotContain("crs-after-lock.example", detBuilt.Yaml);
+        Assert.True(detSnap.LocalRulesRevision < postSnapLocalRev);
+        // Because newer state landed during build, detSnap is stamped strictly behind DesiredConfigVersion
+        Assert.True(detSnap.SourceDesiredVersion < ctrl.DesiredConfigVersion);
+
+        // Confirming detSnap against mock running core marks SavedNotApplied (never falsely Synced!)
+        ctrl.AttachMockRunningCoreForTest(apiPort: 29451, initTopology: true);
+        var staleTicket = new ConfigApplyTicket(
+            ctrl.BeginApplyForTest(out _, out _) + 100, ctrl.CurrentCoreGeneration, detSnap, null);
+        Assert.True(ctrl.TryCommitAppliedTicketForTest(staleTicket));
+        Assert.Equal(RuntimeConsistencyState.SavedNotApplied, ctrl.ConfigApplyState);
+        Assert.True(ctrl.HasUnappliedChanges);
+
+        // Part 2: Continuous concurrent writes (custom node toggle + local rule + rule-set + injected save failures/rollbacks)
+        // alongside continuous BuildPreparedCandidateConfigAsync, BuildCurrentConfigInternalAsync, and CaptureCurrentDesiredSnapshot
+        var writerDone = 0;
+        var committedSteps = 0;
+        var rolledBackFaults = 0;
+        var buildChecks = 0;
+        var desiredChecks = 0;
+        var currentConfigChecks = 0;
+        var failures = new List<string>();
+        var failNextPersist = 0;
+
+        ctrl.Store.BeforePersistIndexHookForTest = () =>
+        {
+            if (Interlocked.Exchange(ref failNextPersist, 0) == 1)
+                throw new IOException("Simulated concurrent persist fault");
+        };
+
+        var writerTask = Task.Run(() =>
+        {
+            var curEnabled = false;
+            var curCnName = "CN-AfterLock";
+            var curLrDomain = "lr-after-lock.example";
+            var curCrsTarget = "reject";
+            var curCrsDomain = "crs-after-lock.example";
+
+            for (var step = 1; step <= 24; step++)
+            {
+                if (step % 4 == 0)
+                {
+                    var stampBefore = ctrl.Store.GetStateVersionStamp();
+                    var desiredBefore = ctrl.DesiredConfigVersion;
+                    var snapBefore = ctrl.CaptureCurrentDesiredSnapshot();
+                    Interlocked.Exchange(ref failNextPersist, 1);
+                    try
+                    {
+                        ctrl.Store.SaveLocalRule(new LocalRuleRecord
+                        {
+                            Id = "i23-lr",
+                            Name = "Should Rollback",
+                            Mode = "structured",
+                            MatchType = "domain_suffix",
+                            Target = "direct",
+                            Values = [$"failed-rollback-{step}.example"],
+                            Enabled = true
+                        });
+                        lock (failures) failures.Add($"Expected IOException on fault step {step}");
+                    }
+                    catch (IOException)
+                    {
+                        Interlocked.Increment(ref rolledBackFaults);
+                        if (ctrl.Store.GetStateVersionStamp() != stampBefore)
+                            lock (failures) failures.Add($"Stamp mutated on rolled-back write at step {step}");
+                        if (ctrl.DesiredConfigVersion != desiredBefore)
+                            lock (failures) failures.Add($"DesiredConfigVersion mutated on rolled-back write at step {step}");
+                        if (ctrl.CaptureCurrentDesiredSnapshot().Fingerprint != snapBefore.Fingerprint)
+                            lock (failures) failures.Add($"Desired snapshot changed on rolled-back write at step {step}");
+                    }
+                    continue;
+                }
+
+                switch (step % 3)
+                {
+                    case 0:
+                        curEnabled = !curEnabled;
+                        curCnName = $"CN-Step-{step}";
+                        ctrl.Store.SaveCustomNode(new CustomNodeRecord
+                        {
+                            Id = "i23-cn",
+                            Enabled = curEnabled,
+                            Node = new ProxyNode { Name = curCnName, Type = "socks5", Server = "127.0.0.1", Port = 2100 + step }
+                        });
+                        break;
+                    case 1:
+                        curLrDomain = $"lr-step-{step}.example";
+                        ctrl.Store.SaveLocalRule(new LocalRuleRecord
+                        {
+                            Id = "i23-lr",
+                            Name = "I23 Local",
+                            Mode = "structured",
+                            MatchType = "domain_suffix",
+                            Target = step % 2 == 0 ? "direct" : "reject",
+                            Values = [curLrDomain],
+                            Enabled = true
+                        });
+                        break;
+                    default:
+                        curCrsTarget = step % 2 == 0 ? "direct" : "reject";
+                        curCrsDomain = $"crs-step-{step}.example";
+                        var ruleTarget = curCrsTarget == "direct" ? "DIRECT" : "REJECT";
+                        ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+                        {
+                            Id = "i23-crs",
+                            Name = "I23 CRS",
+                            Url = "https://rules.example/i23.list",
+                            Target = curCrsTarget,
+                            Enabled = true,
+                            Rules = [$"DOMAIN-SUFFIX,{curCrsDomain},{ruleTarget}"]
+                        });
+                        break;
+                }
+                RecordCurrentState(curEnabled, curCnName, curLrDomain, curCrsTarget, curCrsDomain);
+                Interlocked.Increment(ref committedSteps);
+            }
+            Volatile.Write(ref writerDone, 1);
+        });
+
+        var builderReader = Task.Run(async () =>
+        {
+            while (Volatile.Read(ref writerDone) == 0 || Volatile.Read(ref buildChecks) < 12)
+            {
+                var (_, built, snap) = await ctrl.BuildPreparedCandidateConfigAsync(null);
+                var crsStamp = Assert.Single(snap.EnabledRuleSets, static c => c.Id == "i23-crs");
+                Wave2CommittedState? expected;
+                lock (stateGate)
+                    byVersions.TryGetValue((snap.CustomNodesVersion, snap.LocalRulesRevision, crsStamp.ContentRevision), out expected);
+                if (expected != null)
+                {
+                    if (expected.CustomEnabled && !built.Yaml.Contains(expected.CustomNodeName, StringComparison.Ordinal))
+                        lock (failures) failures.Add($"Missing enabled custom node {expected.CustomNodeName} for v={snap.CustomNodesVersion}");
+                    if (!expected.CustomEnabled && built.Yaml.Contains("CN-Step-", StringComparison.Ordinal))
+                        lock (failures) failures.Add($"Disabled custom node leaked into YAML for v={snap.CustomNodesVersion}");
+                    if (!built.Yaml.Contains(expected.LocalDomain, StringComparison.Ordinal))
+                        lock (failures) failures.Add($"Local rule mismatch: expected {expected.LocalDomain} for rev={snap.LocalRulesRevision}");
+                    if (!built.Yaml.Contains(expected.CrsDomain, StringComparison.Ordinal))
+                        lock (failures) failures.Add($"CRS rule mismatch: expected {expected.CrsDomain} for rev={crsStamp.ContentRevision}");
+                    if (!string.Equals(crsStamp.Target, expected.CrsTarget, StringComparison.Ordinal))
+                        lock (failures) failures.Add($"CRS target mismatch: expected {expected.CrsTarget}, got {crsStamp.Target}");
+                }
+                Assert.DoesNotContain("failed-rollback-", built.Yaml);
+                Interlocked.Increment(ref buildChecks);
+            }
+        });
+
+        var desiredAndCurrentReader = Task.Run(async () =>
+        {
+            while (Volatile.Read(ref writerDone) == 0 || Volatile.Read(ref desiredChecks) < 30)
+            {
+                var dSnap = ctrl.CaptureCurrentDesiredSnapshot();
+                Assert.Equal("i23-sub", dSnap.EffectiveProfileId);
+                Assert.Single(dSnap.EnabledRuleSets);
+                Interlocked.Increment(ref desiredChecks);
+
+                if (Volatile.Read(ref desiredChecks) % 5 == 0)
+                {
+                    var (_, curBuilt) = await ctrl.BuildCurrentConfigInternalAsync();
+                    Assert.DoesNotContain("failed-rollback-", curBuilt.Yaml);
+                    Assert.Contains("Base-Node", curBuilt.Yaml);
+                    Interlocked.Increment(ref currentConfigChecks);
+                }
+            }
+        });
+
+        await Task.WhenAll(writerTask, builderReader, desiredAndCurrentReader).WaitAsync(TimeSpan.FromSeconds(15));
+        ctrl.Store.BeforePersistIndexHookForTest = null;
+
+        Assert.Empty(failures);
+        Assert.Equal(18, committedSteps);
+        Assert.Equal(6, rolledBackFaults);
+        Assert.True(buildChecks >= 12);
+        Assert.True(desiredChecks >= 30);
+        Assert.True(currentConfigChecks >= 4);
+        Assert.Equal(ctrl.CaptureCurrentDesiredSnapshotUncached().Fingerprint, ctrl.CaptureCurrentDesiredSnapshot().Fingerprint);
+    }
+
+    [Fact]
+    public async Task DesiredSnapshotCache_StoreStateStampKey_InvalidatesImmediatelyOnEveryAppStoreMutationPath()
+    {
+        var dir = Path.Combine(_tempDir, "desired-cache-exhaustive");
+        var noBin = Path.Combine(_tempDir, "desired-cache-no-bin");
+        Directory.CreateDirectory(noBin);
+        using var ctrl = new DartController(dir, bundledBinDirectory: noBin, proxyBackend: new Wave2NoopProxyBackend());
+        ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+
+        var sub1 = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "cache-sub-1",
+            Name = "Cache Sub 1",
+            Url = "https://sub1.example/clash.yaml",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "S1-Node-A", Type = "socks5", Server = "127.0.0.1", Port = 3001 }],
+            Raw = "proxies:\n  - { name: S1-Node-A, type: socks5, server: 127.0.0.1, port: 3001 }\n"
+        }, makeActiveIfNone: true);
+        var sub2 = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "cache-sub-2",
+            Name = "Cache Sub 2",
+            Url = "https://sub2.example/clash.yaml",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "S2-Node-A", Type = "socks5", Server = "127.0.0.1", Port = 3002 }],
+            Raw = "proxies:\n  - { name: S2-Node-A, type: socks5, server: 127.0.0.1, port: 3002 }\n"
+        }, makeActiveIfNone: false);
+
+        // Cache hit identity on unchanged store + isolation from returned CoreRuntimeStatus.NodeOverride mutation
+        ctrl.Store.SetNodeOverride(new ManagedNodeOverride { ProfileId = sub1.Id, Group = AppConstants.SmartGroup, Name = "S1-Node-A" });
+        var hit1 = ctrl.CaptureCurrentDesiredSnapshot();
+        var hit2 = ctrl.CaptureCurrentDesiredSnapshot();
+        var uncached0 = ctrl.CaptureCurrentDesiredSnapshotUncached();
+        Assert.Same(hit1, hit2);
+        Assert.Equal(uncached0.Fingerprint, hit1.Fingerprint);
+        var rtStatus = ctrl.CaptureRuntimeStatusSnapshotSync();
+        Assert.NotNull(rtStatus.NodeOverride);
+        rtStatus.NodeOverride!.Name = "TAMPERED";
+        Assert.Equal("S1-Node-A", ctrl.CaptureCurrentDesiredSnapshot().NodeOverride!.Name);
+
+        void AssertInvalidates(string label, Action mutate, bool expectFingerprintAdvance = true)
+        {
+            var beforeSnap = ctrl.CaptureCurrentDesiredSnapshot();
+            var beforeStamp = ctrl.Store.GetStateVersionStamp();
+            var beforeVer = ctrl.DesiredConfigVersion;
+            Assert.Same(beforeSnap, ctrl.CaptureCurrentDesiredSnapshot());
+
+            mutate();
+
+            var afterStamp = ctrl.Store.GetStateVersionStamp();
+            var afterSnap = ctrl.CaptureCurrentDesiredSnapshot();
+            var afterUncached = ctrl.CaptureCurrentDesiredSnapshotUncached();
+            var afterVer = ctrl.DesiredConfigVersion;
+
+            Assert.True(afterStamp != beforeStamp, $"{label}: StoreStateStamp did not advance");
+            Assert.False(ReferenceEquals(beforeSnap, afterSnap), $"{label}: cached ConfigInputSnapshot was not invalidated");
+            Assert.Equal(afterUncached.Fingerprint, afterSnap.Fingerprint);
+            Assert.Same(afterSnap, ctrl.CaptureCurrentDesiredSnapshot());
+            if (expectFingerprintAdvance)
+            {
+                Assert.NotEqual(beforeSnap.Fingerprint, afterSnap.Fingerprint);
+                Assert.Equal(beforeVer + 1, afterVer);
+            }
+        }
+
+        // 1. UpdateSettings (settings mutation)
+        AssertInvalidates("UpdateSettings(MixedPort)", () => ctrl.Store.UpdateSettings(s => s.MixedPort = 7895));
+        AssertInvalidates("UpdateSettings(DnsRemote)", () => ctrl.Store.UpdateSettings(s => s.DnsRemote = "1.1.1.1"));
+
+        // 2. ActiveSubId setter & CommitProfileActivation
+        AssertInvalidates("ActiveSubId setter", () => ctrl.Store.ActiveSubId = sub2.Id);
+        AssertInvalidates("CommitProfileActivation", () => ctrl.Store.CommitProfileActivation(sub1.Id));
+
+        // 3. SaveSubscription (content change on active sub)
+        AssertInvalidates("SaveSubscription", () => ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = sub1.Id,
+            Name = "Cache Sub 1 Updated",
+            Url = sub1.Url,
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "S1-Node-B", Type = "socks5", Server = "127.0.0.1", Port = 3011 }],
+            Raw = "proxies:\n  - { name: S1-Node-B, type: socks5, server: 127.0.0.1, port: 3011 }\n"
+        }));
+
+        // 4. SetSubscriptionFallbackNodes
+        AssertInvalidates("SetSubscriptionFallbackNodes", () =>
+            ctrl.Store.SetSubscriptionFallbackNodes(sub1.Id, [new FallbackNodeEntry { Name = "S1-Node-B", Fingerprint = "fp-b" }]));
+
+        // 5. TryCommitSubscriptionRefresh (ticket overload)
+        Assert.True(ctrl.Store.TryBeginSubscriptionRefresh(sub1.Id, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out var subTicket));
+        const string refYaml1 = "proxies:\n  - { name: S1-Refresh-1, type: socks5, server: 127.0.0.1, port: 3012 }\n";
+        var parsedRef1 = SubscriptionService.ParseContent(refYaml1);
+        HydratedSubscription? prevSub = null;
+        HydratedSubscription? savedSub = null;
+        AssertInvalidates("TryCommitSubscriptionRefresh(ticket)", () =>
+            Assert.True(ctrl.Store.TryCommitSubscriptionRefresh(
+                in subTicket, parsedRef1, refYaml1, null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                out _, out prevSub, out savedSub)));
+
+        // 6. TryCommitSubscriptionRefresh (id overload)
+        const string refYaml2 = "proxies:\n  - { name: S1-Refresh-2, type: socks5, server: 127.0.0.1, port: 3013 }\n";
+        var parsedRef2 = SubscriptionService.ParseContent(refYaml2);
+        AssertInvalidates("TryCommitSubscriptionRefresh(id)", () =>
+            Assert.True(ctrl.Store.TryCommitSubscriptionRefresh(
+                sub1.Id, parsedRef2, refYaml2, null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out prevSub, out savedSub)));
+
+        // 7. TryRestoreSubscriptionContent
+        var restoreCand = prevSub!.Clone(true);
+        restoreCand.Nodes = [new ProxyNode { Name = "S1-Restored", Type = "socks5", Server = "127.0.0.1", Port = 3014 }];
+        restoreCand.Raw = "proxies:\n  - { name: S1-Restored, type: socks5, server: 127.0.0.1, port: 3014 }\n";
+        AssertInvalidates("TryRestoreSubscriptionContent", () =>
+            Assert.True(ctrl.Store.TryRestoreSubscriptionContent(sub1.Id, restoreCand, out prevSub, out savedSub)));
+
+        // 8. TryRollbackSubscriptionContent
+        AssertInvalidates("TryRollbackSubscriptionContent", () =>
+            Assert.True(ctrl.Store.TryRollbackSubscriptionContent(
+                sub1.Id, savedSub!.ObjectGeneration, savedSub.ContentRevision, prevSub!, out _)));
+
+        // 9. RemoveSubscription (removing active sub1 switches ActiveSub to sub2)
+        AssertInvalidates("RemoveSubscription", () => Assert.True(ctrl.Store.RemoveSubscription(sub1.Id)));
+        Assert.Equal(sub2.Id, ctrl.CaptureCurrentDesiredSnapshot().EffectiveProfileId);
+
+        // 10. SaveCustomNode, toggle Enabled (SetCustomNodeEnabled), SaveCustomNodesBatch, RemoveCustomNode
+        AssertInvalidates("SaveCustomNode(add)", () => ctrl.Store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "cache-cn-1",
+            Enabled = true,
+            Node = new ProxyNode { Name = "Cache-CN-1", Type = "socks5", Server = "127.0.0.1", Port = 3021 }
+        }));
+        AssertInvalidates("SetCustomNodeEnabled(false)", () =>
+        {
+            var cn = ctrl.Store.GetCustomNode("cache-cn-1")!;
+            cn.Enabled = false;
+            ctrl.Store.SaveCustomNode(cn);
+        });
+        AssertInvalidates("SaveCustomNodesBatch", () => ctrl.Store.SaveCustomNodesBatch(
+            [new ProxyNode { Name = "Cache-CN-Batch", Type = "socks5", Server = "127.0.0.1", Port = 3022 }]));
+        AssertInvalidates("RemoveCustomNode", () => Assert.True(ctrl.Store.RemoveCustomNode("cache-cn-1")));
+
+        // 11. SaveLocalRule, ApplyQuickLocalRule, RemoveLocalRule
+        AssertInvalidates("SaveLocalRule", () => ctrl.Store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "cache-lr-1",
+            Name = "Cache Local Rule",
+            Mode = "structured",
+            MatchType = "domain_suffix",
+            Target = "direct",
+            Values = ["cache-lr.example"],
+            Enabled = true
+        }));
+        AssertInvalidates("ApplyQuickLocalRule", () =>
+            Assert.True(ctrl.Store.ApplyQuickLocalRule("domain_suffix", "quick-cache.example", "reject").Plan.Changed));
+        AssertInvalidates("RemoveLocalRule", () => Assert.True(ctrl.Store.RemoveLocalRule("cache-lr-1")));
+
+        // 12. SaveCustomRuleSet, TryUpdateCustomRuleSetMetadata, TryCommitCustomRuleSetRefresh (both), TryRollback, Remove
+        AssertInvalidates("SaveCustomRuleSet", () => ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "cache-crs-1",
+            Name = "Cache CRS",
+            Url = "https://rules.example/cache.list",
+            Target = "direct",
+            Enabled = true,
+            Rules = ["DOMAIN-SUFFIX,crs-a.example,DIRECT"]
+        }));
+        AssertInvalidates("TryUpdateCustomRuleSetMetadata(Target)", () =>
+            Assert.True(ctrl.Store.TryUpdateCustomRuleSetMetadata("cache-crs-1", e => e.Target = "reject")));
+        Assert.True(ctrl.Store.TryBeginCustomRuleSetRefresh("cache-crs-1", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out var crsTicket));
+        HydratedCustomRuleSet? prevCrs = null;
+        HydratedCustomRuleSet? savedCrs = null;
+        AssertInvalidates("TryCommitCustomRuleSetRefresh(ticket)", () =>
+            Assert.True(ctrl.Store.TryCommitCustomRuleSetRefresh(
+                in crsTicket, ["DOMAIN-SUFFIX,crs-b.example,REJECT"], null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                out _, out prevCrs, out savedCrs)));
+        AssertInvalidates("TryCommitCustomRuleSetRefresh(id)", () =>
+            Assert.True(ctrl.Store.TryCommitCustomRuleSetRefresh(
+                "cache-crs-1", ["DOMAIN-SUFFIX,crs-c.example,REJECT"], null,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out _)));
+        var crsLatest = ctrl.Store.GetCustomRuleSet("cache-crs-1")!;
+        AssertInvalidates("TryRollbackCustomRuleSetContent", () =>
+            Assert.True(ctrl.Store.TryRollbackCustomRuleSetContent(
+                "cache-crs-1", crsLatest.ObjectGeneration, crsLatest.ContentRevision, prevCrs!, out _)));
+        AssertInvalidates("RemoveCustomRuleSet", () => Assert.True(ctrl.Store.RemoveCustomRuleSet("cache-crs-1")));
+
+        // 13. SelectedNode setter, CommitRoutingSelection, SetNodeOverride (set + clear)
+        AssertInvalidates("SelectedNode setter", () => ctrl.Store.SelectedNode = AppConstants.FallbackGroup);
+        AssertInvalidates("CommitRoutingSelection", () => ctrl.Store.CommitRoutingSelection(
+            AppConstants.SmartGroup,
+            new ManagedNodeOverride { ProfileId = sub2.Id, Group = AppConstants.SmartGroup, Name = "S2-Node-A" },
+            updateOverride: true));
+        AssertInvalidates("SetNodeOverride(clear)", () => ctrl.Store.SetNodeOverride(null));
+
+        // 14. ReplaceSnapshot (advances StoreEpoch + StoreMutationVersion + CustomNodesVersion)
+        var exported = ctrl.Store.ExportSnapshot();
+        exported.Settings.MixedPort = 7912;
+        var epochBefore = ctrl.Store.StoreEpoch;
+        AssertInvalidates("ReplaceSnapshot", () => ctrl.Store.ReplaceSnapshot(exported));
+        Assert.Equal(epochBefore + 1, ctrl.Store.StoreEpoch);
+
+        // 15. Controller async mutation path also invalidates cache cleanly
+        var snapBeforeAsync = ctrl.CaptureCurrentDesiredSnapshot();
+        await ctrl.SetClashModeAsync("global");
+        var snapAfterAsync = ctrl.CaptureCurrentDesiredSnapshot();
+        Assert.False(ReferenceEquals(snapBeforeAsync, snapAfterAsync));
+        Assert.Equal("global", snapAfterAsync.SettingsSnapshot.ClashMode);
+        Assert.Equal(ctrl.CaptureCurrentDesiredSnapshotUncached().Fingerprint, snapAfterAsync.Fingerprint);
+    }
+
+    [Fact]
+    public async Task ServiceHooks_Contract_SingleLifecycleEntryGate_SinglePersistenceCommit_And_NonDuplicatedCompensation()
+    {
+        var dir = Path.Combine(_tempDir, "hooks-contract");
+        var noBin = Path.Combine(_tempDir, "hooks-contract-no-bin");
+        Directory.CreateDirectory(noBin);
+        using var ctrl = new DartController(dir, bundledBinDirectory: noBin, proxyBackend: new Wave2NoopProxyBackend());
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "en";
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.UseBuiltinRules = false;
+            s.BlockQuic = false;
+        });
+
+        var subA = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "hc-sub-a",
+            Name = "HC Sub A",
+            Url = "https://hc-a.example/sub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HC-A-1", Type = "socks5", Server = "127.0.0.1", Port = 4001 }],
+            Raw = "proxies:\n  - { name: HC-A-1, type: socks5, server: 127.0.0.1, port: 4001 }\n"
+        }, makeActiveIfNone: true);
+        var subB = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "hc-sub-b",
+            Name = "HC Sub B",
+            Url = "https://hc-b.example/sub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HC-B-1", Type = "socks5", Server = "127.0.0.1", Port = 4002 }],
+            Raw = "proxies:\n  - { name: HC-B-1, type: socks5, server: 127.0.0.1, port: 4002 }\n"
+        }, makeActiveIfNone: false);
+        // Complete one-time lazy DNS schema backfill before asserting single-commit mutation deltas
+        _ = ctrl.Store.GetSubscription(subA.Id);
+        _ = ctrl.Store.GetSubscription(subB.Id);
+
+        var stateChangedCount = 0;
+        var txLogs = new List<string>();
+        ctrl.StateChanged += () => Interlocked.Increment(ref stateChangedCount);
+        ctrl.LogAdded += entry => { lock (txLogs) txLogs.Add(entry.Line); };
+
+        // --- Contract 2: Single AppStore persistence commit per single-entity business mutation (stopped) ---
+        async Task AssertSingleCommitAsync(string label, Func<Task> op)
+        {
+            var mv0 = ctrl.Store.StoreMutationVersion;
+            await op();
+            Assert.True(ctrl.Store.StoreMutationVersion == mv0 + 1,
+                $"{label}: expected exactly 1 AppStore commit, saw {ctrl.Store.StoreMutationVersion - mv0}");
+        }
+
+        await AssertSingleCommitAsync("SaveLocalRuleAsync", () => ctrl.SaveLocalRuleAsync(new LocalRuleRecord
+        {
+            Id = "hc-lr-1",
+            Name = "HC Rule",
+            Mode = "structured",
+            MatchType = "domain_suffix",
+            Target = "direct",
+            Values = ["hc-rule.example"],
+            Enabled = true
+        }));
+        await AssertSingleCommitAsync("AddQuickLocalRuleAsync", () =>
+            ctrl.AddQuickLocalRuleAsync("domain_suffix", "hc-quick.example", "reject"));
+        await AssertSingleCommitAsync("RemoveLocalRuleAsync", () => ctrl.RemoveLocalRuleAsync("hc-lr-1"));
+        await AssertSingleCommitAsync("SaveCustomNodeAsync", () => ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+        {
+            Id = "hc-cn-1",
+            Enabled = true,
+            Node = new ProxyNode { Name = "HC-CN-1", Type = "socks5", Server = "127.0.0.1", Port = 4010 }
+        }));
+        await AssertSingleCommitAsync("RemoveCustomNodeAsync", () => ctrl.RemoveCustomNodeAsync("hc-cn-1"));
+        await AssertSingleCommitAsync("SaveRemoteRuleSetAsync", () => ctrl.SaveRemoteRuleSetAsync(new HydratedCustomRuleSet
+        {
+            Id = "hc-crs-1",
+            Name = "HC CRS",
+            Url = "https://hc.example/rules.list",
+            Target = "direct",
+            Enabled = true,
+            Rules = ["DOMAIN-SUFFIX,hc-crs.example,DIRECT"]
+        }));
+        await AssertSingleCommitAsync("RemoveRemoteRuleSetAsync", () => ctrl.RemoveRemoteRuleSetAsync("hc-crs-1"));
+        await AssertSingleCommitAsync("SetSmartModeAsync", () => ctrl.SetSmartModeAsync("latency"));
+        await AssertSingleCommitAsync("SetLogLevelAsync", () => ctrl.SetLogLevelAsync("debug"));
+        await AssertSingleCommitAsync("UpdateSubscriptionMetadataAsync", () =>
+            ctrl.UpdateSubscriptionMetadataAsync(subA.Id, "HC Sub A Renamed", subA.Url, 120, false));
+        await AssertSingleCommitAsync("ActivateSubscriptionAsync(stopped)", () => ctrl.ActivateSubscriptionAsync(subB.Id));
+        await AssertSingleCommitAsync("ActivateSubscriptionAsync(back to A)", () => ctrl.ActivateSubscriptionAsync(subA.Id));
+
+        Assert.Equal(RuntimeConsistencyState.SavedPendingStart, ctrl.ConfigApplyState);
+        Assert.True(Volatile.Read(ref stateChangedCount) >= 10);
+        lock (txLogs)
+        {
+            Assert.Contains(txLogs, static l => l.Contains("UpdateSubscriptionMetadata", StringComparison.Ordinal));
+            Assert.Contains(txLogs, static l => l.Contains("ActivateProfile", StringComparison.Ordinal));
+        }
+
+        // --- Contract 1: Single core lifecycle scheduling entry gate (Operations / CoreLifecycleLane) across Start/Restart/Stop ---
+        var startInLane = false;
+        var stopInLane = false;
+        var reloadInLane = false;
+        ctrl.Runtime.StartCoreTestHook = (_, _) =>
+        {
+            startInLane = ctrl.Runtime.IsInLifecycleLane;
+            ctrl.Runtime.ForceCoreRunningForTest = true;
+            return Task.CompletedTask;
+        };
+        ctrl.Runtime.StopCoreTestHook = () =>
+        {
+            stopInLane = ctrl.Runtime.IsInLifecycleLane;
+            ctrl.Runtime.ForceCoreRunningForTest = false;
+            return Task.CompletedTask;
+        };
+        ctrl.HotReloadTestHook = (_, _, _, _) =>
+        {
+            reloadInLane = ctrl.Runtime.IsInLifecycleLane;
+            return Task.FromResult(true);
+        };
+
+        var entry0 = ctrl.Runtime.LifecycleEntryCount;
+        await ctrl.StartCoreAsync();
+        Assert.True(startInLane);
+        Assert.Equal(entry0 + 1, ctrl.Runtime.LifecycleEntryCount);
+        Assert.Equal(1, ctrl.Runtime.StartCallCount);
+        Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+
+        await ctrl.RestartCoreIfRunningAsync();
+        Assert.True(reloadInLane);
+        Assert.Equal(entry0 + 2, ctrl.Runtime.LifecycleEntryCount);
+        Assert.Equal(1, ctrl.Runtime.HotReloadCallCount);
+        Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+
+        await ctrl.StopCoreAsync();
+        Assert.True(stopInLane);
+        Assert.Equal(entry0 + 3, ctrl.Runtime.LifecycleEntryCount);
+        Assert.Equal(1, ctrl.Runtime.StopCallCount);
+        Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+
+        // --- Contract 3: Non-duplicated failure compensation (single rollback/recovery entry on failed mutation) ---
+        await ctrl.StartCoreAsync();
+        ctrl.Runtime.StartCoreTestHook = null;
+        ctrl.Runtime.StopCoreTestHook = null;
+
+        // 3a. Failed SaveLocalRuleAsync: exactly 1 save + 1 rollback commit, exactly 1 recovery reload (not 2)
+        var reloadedYamls = new List<string>();
+        ctrl.HotReloadTestHook = (_, _, built, _) =>
+        {
+            lock (reloadedYamls) reloadedYamls.Add(built.Yaml);
+            return Task.FromResult(!built.Yaml.Contains("fail-single-comp.example", StringComparison.Ordinal));
+        };
+        var mvBeforeRuleFail = ctrl.Store.StoreMutationVersion;
+        var entryBeforeRuleFail = ctrl.Runtime.LifecycleEntryCount;
+        await Assert.ThrowsAnyAsync<Exception>(() => ctrl.SaveLocalRuleAsync(new LocalRuleRecord
+        {
+            Id = "hc-fail-lr",
+            Name = "Fail Once",
+            Mode = "structured",
+            MatchType = "domain_suffix",
+            Target = "reject",
+            Values = ["fail-single-comp.example"],
+            Enabled = true
+        }));
+        Assert.Equal(mvBeforeRuleFail + 2, ctrl.Store.StoreMutationVersion); // 1 save + 1 rollback
+        Assert.Equal(entryBeforeRuleFail + 2, ctrl.Runtime.LifecycleEntryCount); // 1 apply + 1 recovery
+        Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+        lock (reloadedYamls) Assert.Equal(2, reloadedYamls.Count); // 1 failed apply + 1 single rollback reload
+        Assert.Equal(RuntimeConsistencyState.RolledBack, ctrl.ConfigApplyState);
+
+        // 3b. Failed ActivateSubscriptionAsync: 0 store commits, single in-lane compensation reload, 0 reentrancy
+        var reloadedProfiles = new List<string>();
+        ctrl.HotReloadTestHook = (prof, _, _, _) =>
+        {
+            lock (reloadedProfiles) reloadedProfiles.Add(prof.Id);
+            return Task.FromResult(prof.Id != subB.Id);
+        };
+        var mvBeforeActFail = ctrl.Store.StoreMutationVersion;
+        var entryBeforeActFail = ctrl.Runtime.LifecycleEntryCount;
+        await Assert.ThrowsAnyAsync<Exception>(() => ctrl.ActivateSubscriptionAsync(subB.Id));
+        Assert.Equal(mvBeforeActFail, ctrl.Store.StoreMutationVersion); // pre-commit failure -> 0 store commits
+        Assert.Equal(entryBeforeActFail + 1, ctrl.Runtime.LifecycleEntryCount); // single CoreLifecycleLane entry!
+        Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+        lock (reloadedProfiles) Assert.Equal([subB.Id, subA.Id], reloadedProfiles); // 1 failed apply + 1 compensation
+        Assert.Equal(subA.Id, ctrl.Store.ActiveSubId);
+        Assert.Equal(RuntimeConsistencyState.RolledBack, ctrl.ConfigApplyState);
+        Assert.Empty(ctrl.Transactions.ListPending());
+
+        // 3c. Failed SaveRawSubscriptionContentAsync: 0 store commits, single in-lane compensation reload
+        reloadedYamls.Clear();
+        ctrl.HotReloadTestHook = (_, _, built, _) =>
+        {
+            lock (reloadedYamls) reloadedYamls.Add(built.Yaml);
+            return Task.FromResult(!built.Yaml.Contains("Raw-Fail-Node", StringComparison.Ordinal));
+        };
+        var mvBeforeRawFail = ctrl.Store.StoreMutationVersion;
+        var entryBeforeRawFail = ctrl.Runtime.LifecycleEntryCount;
+        const string badRaw = "proxies:\n  - { name: Raw-Fail-Node, type: socks5, server: 127.0.0.1, port: 4099 }\n";
+        await Assert.ThrowsAnyAsync<Exception>(() => ctrl.SaveRawSubscriptionContentAsync(subA.Id, badRaw));
+        Assert.Equal(mvBeforeRawFail, ctrl.Store.StoreMutationVersion);
+        Assert.Equal(entryBeforeRawFail + 1, ctrl.Runtime.LifecycleEntryCount);
+        Assert.Equal(0, ctrl.Runtime.ReentrancyViolationCount);
+        lock (reloadedYamls) Assert.Equal(2, reloadedYamls.Count); // 1 failed apply + 1 compensation
+        Assert.Equal(RuntimeConsistencyState.RolledBack, ctrl.ConfigApplyState);
+        Assert.Empty(ctrl.Transactions.ListPending());
+
+        ctrl.Runtime.ForceCoreRunningForTest = false;
+    }
 }

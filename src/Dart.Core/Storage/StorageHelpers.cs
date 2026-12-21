@@ -282,8 +282,17 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history) {
     }
 }
 
+/// <summary>
+/// Host callbacks for <see cref="BackupRestoreService"/> (configured by DartController or standalone tests).
+/// Invoked strictly inside CoreLifecycleLane (acquired once by RestoreSelectedBackupAsync) and outside AppStore._gate;
+/// StartCoreUnlockedAsync must run unlocked without re-entering CoreLifecycleLane.
+/// Caller CancellationTokens propagate to preparation and post-commit core start, while store commit runs uncancelled
+/// and rollback restart uses a bounded recovery CTS. Pre-commit exceptions rethrow without store mutation; post-commit
+/// start failures mark RecoveryRequired and return the diagnostic message without duplicate compensation.
+/// </summary>
 public sealed class BackupRestoreServiceHooks {
-    public Func<bool> IsEnglish { get; init; } = static () => true;
+    internal IMutationServiceHost? Host { get; init; }
+    public Func<bool>? IsEnglish { get; init; }
     public Func<bool>? IsCoreProcessRunning { get; init; }
     public Func<bool>? HasEffectiveActiveProfile { get; init; }
     public Action? CancelSubscriptionRefreshes { get; init; }
@@ -291,12 +300,7 @@ public sealed class BackupRestoreServiceHooks {
     public Func<CancellationToken, bool?, Task> StartCoreUnlockedAsync { get; init; } = static (_, _) => Task.CompletedTask;
     public Action? ResetCachesAfterRestore { get; init; }
     public Action<string>? SetSmartMode { get; init; }
-    public Action? MarkSavedPendingStartIfStopped { get; init; }
     public Action? RefreshRecoverySummarySnapshot { get; init; }
-    public Action? RaiseStateChanged { get; init; }
-    public Action<string>? Log { get; init; }
-    public Func<string, string?, long>? BeginTxLog { get; init; }
-    public Action<long, string, OperationResultStatus, long, string?>? EndTxLog { get; init; }
 }
 
 public sealed class BackupRestoreService(
@@ -311,18 +315,18 @@ public sealed class BackupRestoreService(
     private readonly ConfigApplyTracker _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
     private readonly BackupRestoreServiceHooks _hooks = hooks ?? new();
 
-    private bool IsEn => _hooks.IsEnglish();
+    private bool IsEn => _hooks.IsEnglish?.Invoke() ?? _hooks.Host?.IsEnglish ?? true;
     private string Msg(string en, string zh) => IsEn ? en : zh;
     private bool IsCoreProcessRunning => _hooks.IsCoreProcessRunning?.Invoke() ?? _runtime.IsCoreRunning;
     private bool HasEffectiveActiveProfile =>
         _hooks.HasEffectiveActiveProfile?.Invoke() ?? (_store.ActiveSubId != null || _store.HasEnabledCustomNodes());
-    private void Log(string msg) => _hooks.Log?.Invoke(msg);
-    private void MarkSavedPendingStartIfStopped() => _hooks.MarkSavedPendingStartIfStopped?.Invoke();
+    private void Log(string msg) => _hooks.Host?.Log(msg);
+    private void MarkSavedPendingStartIfStopped() => _hooks.Host?.MarkSavedPendingStartIfStopped();
     private void RefreshRecoverySummarySnapshot() => _hooks.RefreshRecoverySummarySnapshot?.Invoke();
-    private void RaiseStateChanged() => _hooks.RaiseStateChanged?.Invoke();
-    private long BeginTxLog(string op, string? resourceId = null) => _hooks.BeginTxLog?.Invoke(op, resourceId) ?? 0;
+    private void RaiseStateChanged() => _hooks.Host?.RaiseStateChanged();
+    private long BeginTxLog(string op, string? resourceId = null) => _hooks.Host?.BeginTxLog(op, resourceId) ?? 0;
     private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
-        _hooks.EndTxLog?.Invoke(txId, op, status, elapsedMs, detail);
+        _hooks.Host?.EndTxLog(txId, op, status, elapsedMs, detail);
 
     public Task<string?> RestoreSelectedBackupAsync(string token, CancellationToken ct = default) => _runtime.RunLifecycleAsync(async opCt => {
         var logTxId = BeginTxLog("RestoreBackup"); var sw = Stopwatch.StartNew(); var txLogged = false;

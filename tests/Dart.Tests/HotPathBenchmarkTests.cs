@@ -719,4 +719,490 @@ public sealed class HotPathBenchmarkTests : IDisposable
         }
         _output.WriteLine(md.ToString());
     }
+
+    private sealed record MgmtBenchRow(
+        string Scenario, int N, int Failures, string Unit,
+        double P50, double P95, double P99, double Min, double Max,
+        double CpuMs, double WorkingSetMb, double ManagedHeapMb, double GcPauseMs, double AllocP50Kb,
+        string Note = "");
+
+    private static MgmtBenchRow MeasureMgmtScenario(
+        string scenario, int warmup, int runs, Action<int> op, bool inMicroseconds = false, string note = "")
+    {
+        for (var w = 0; w < warmup; w++) op(w);
+        var samples = new double[runs];
+        var allocsKb = new double[runs];
+        var failures = 0;
+        var proc = Process.GetCurrentProcess();
+        var cpu0 = proc.TotalProcessorTime;
+        var gcPause0 = GC.GetTotalPauseDuration();
+        var scale = inMicroseconds ? 1_000.0 : 1.0;
+
+        for (var i = 0; i < runs; i++)
+        {
+            var alloc0 = GC.GetAllocatedBytesForCurrentThread();
+            var t0 = Stopwatch.GetTimestamp();
+            try { op(warmup + i); }
+            catch { failures++; }
+            samples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds * scale;
+            allocsKb[i] = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - alloc0) / 1024.0;
+        }
+
+        var cpuMs = Math.Round((proc.TotalProcessorTime - cpu0).TotalMilliseconds, 2);
+        var gcPauseMs = Math.Round((GC.GetTotalPauseDuration() - gcPause0).TotalMilliseconds, 3);
+        proc.Refresh();
+        var wsMb = Math.Round(proc.WorkingSet64 / (1024.0 * 1024.0), 1);
+        var heapMb = Math.Round(GC.GetTotalMemory(false) / (1024.0 * 1024.0), 1);
+        var (p50, p95, p99, min, max) = Summarize(samples);
+        var allocP50 = Math.Round(Percentile(allocsKb, 0.5), 2);
+        var row = new MgmtBenchRow(
+            scenario, runs, failures, inMicroseconds ? "us" : "ms",
+            p50, p95, p99, min, max, cpuMs, wsMb, heapMb, gcPauseMs, allocP50, note);
+
+        Assert.Equal(0, row.Failures);
+        Assert.True(row.Min <= row.P50);
+        Assert.True(row.P50 <= row.P95);
+        Assert.True(row.P95 <= row.P99);
+        Assert.True(row.P99 <= row.Max);
+        return row;
+    }
+
+    private static List<ConnectionItem> BuildSyntheticConnections(int count, DateTimeOffset nowUtc)
+    {
+        var raw = new List<ConnectionItem>(count);
+        for (var i = 0; i < count; i++)
+        {
+            raw.Add(new ConnectionItem
+            {
+                Id = $"mconn-{i}",
+                Start = nowUtc.AddSeconds(-(i % 900)).ToString("O"),
+                Upload = 512L * (i + 1),
+                Download = 4096L * (i + 1),
+                Rule = i % 3 == 0 ? "DOMAIN-SUFFIX" : "IP-CIDR",
+                RulePayload = $"svc{i % 200}.example.com",
+                Chains = i % 3 == 0 ? ["DIRECT"] : [$"Node-{i % 32:D2}", "Main"],
+                Metadata = new ConnectionMetadata
+                {
+                    Network = i % 5 == 0 ? "udp" : "tcp",
+                    Host = $"host{i % 400}.example.com",
+                    DestinationIp = $"198.51.100.{i % 250}",
+                    DestinationPort = "443",
+                    ProcessPath = $@"C:\Apps\app{i % 40}\worker{i % 40}.exe"
+                }
+            });
+        }
+        return raw;
+    }
+
+    [Fact]
+    public async Task ManagementPlane_FullReproducibleBaseline_v320()
+    {
+        const int warmup = 5;
+        const int runs = 30;
+        const int statusTicks = 1_000;
+        const int tenKNodeCount = 10_000;
+        const int bgSeedRules = 200;
+        const int bgSeedCustomNodes = 40;
+        const int bgSeedSubs = 10;
+        const string buildConfig =
+#if DEBUG
+            "Debug";
+#else
+            "Release";
+#endif
+        var noBinDir = Path.Combine(_tempDir, "mgmt-no-bin");
+        Directory.CreateDirectory(noBinDir);
+        var rows = new List<MgmtBenchRow>(16);
+
+        // --- Scenario 1: Cold AppStore load + DartController init vs Warm CaptureRuntimeStatusSnapshotSync (N = 30) ---
+        var coldDir = Path.Combine(_tempDir, "mgmt-cold-store");
+        var seededCold = SeedSyntheticAppStore(coldDir, localRuleCount: 250, customNodeCount: 40, subCount: 10);
+        seededCold.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-0000",
+            Name = "Cold Active Profile",
+            Format = "clash",
+            Nodes = Enumerable.Range(0, 200).Select(static i => new ProxyNode
+            {
+                Name = $"HK-Cold-{i:D3}", Type = "ss", Server = $"hk{i}.edge.example",
+                Port = 8388, Cipher = "aes-256-gcm", Password = $"pw-{i}"
+            }).ToList()
+        }, makeActiveIfNone: true);
+
+        // Place a placeholder fletch.exe in a dedicated temp bin dir (never launched) so warm status reads hit CoreManager's real-world cached binary path
+        var benchBinDir = Path.Combine(_tempDir, "mgmt-bench-bin");
+        Directory.CreateDirectory(benchBinDir);
+        File.WriteAllText(Path.Combine(benchBinDir, AppConstants.FletchBinaryName), "bench-placeholder");
+
+        rows.Add(MeasureMgmtScenario("1a. Cold AppStore Load + DartController Init + FirstStatus", warmup, runs, _ =>
+        {
+            using var ctrl = new DartController(coldDir, bundledBinDirectory: benchBinDir);
+            var st = ctrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Equal("sub-0000", st.ActiveProfileId);
+        }));
+
+        using var warmCtrl = new DartController(coldDir, bundledBinDirectory: benchBinDir);
+        rows.Add(MeasureMgmtScenario("1b. Warm CaptureRuntimeStatusSnapshotSync (cached)", warmup, runs, _ =>
+        {
+            var st = warmCtrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Equal("sub-0000", st.ActiveProfileId);
+        }, inMicroseconds: true));
+
+        // --- Scenario 2: Idle vs Continuous Status Refresh (1,000 ticks) BEFORE (uncached) vs AFTER (StoreStateStamp-cached) ---
+        warmCtrl.Store.UpdateSettings(s =>
+        {
+            s.TunBypassCidrs = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"];
+            s.TunBypassProcesses = ["code.exe", "pwsh.exe", "wt.exe", "git.exe"];
+            s.TunBypassDomains = ["corp.internal", "intranet.local", "dev.example"];
+            s.SmartRegions = ["HK", "JP", "SG", "US"];
+            for (var i = 0; i < 16; i++)
+            {
+                s.RuleOverrides[$"Group-{i:D2}"] = i % 2 == 0 ? "proxy" : "direct";
+                s.RuleGroupSelections[$"Select-{i:D2}"] = $"HK-Cold-{i:D3}";
+            }
+        });
+        for (var i = 0; i < 8; i++)
+        {
+            warmCtrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = $"bench-crs-{i:D2}", Name = $"Bench CRS {i:D2}", Url = $"https://rules.example/r{i}.list",
+                Target = i % 2 == 0 ? "direct" : "proxy", Enabled = true,
+                Rules = [$"DOMAIN-SUFFIX,crs{i}.example,DIRECT"]
+            });
+        }
+
+        // Verify deterministic equivalence + allocation delta between uncached and cached desired snapshot
+        var snapUncached0 = warmCtrl.CaptureCurrentDesiredSnapshotUncached();
+        var snapCached0 = warmCtrl.CaptureCurrentDesiredSnapshot();
+        Assert.Equal(snapUncached0.Fingerprint, snapCached0.Fingerprint);
+
+        long allocUncachedSingle, allocCachedSingle;
+        {
+            _ = warmCtrl.CaptureCurrentDesiredSnapshotUncached();
+            var a0 = GC.GetAllocatedBytesForCurrentThread();
+            _ = warmCtrl.CaptureCurrentDesiredSnapshotUncached();
+            allocUncachedSingle = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - a0);
+
+            _ = warmCtrl.CaptureCurrentDesiredSnapshot();
+            var a1 = GC.GetAllocatedBytesForCurrentThread();
+            _ = warmCtrl.CaptureCurrentDesiredSnapshot();
+            allocCachedSingle = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - a1);
+        }
+        Assert.True(allocUncachedSingle > 0);
+        Assert.True(allocCachedSingle < allocUncachedSingle,
+            $"Expected cached desired snapshot alloc ({allocCachedSingle}B) < uncached ({allocUncachedSingle}B).");
+
+        MgmtBenchRow MeasureStatusTicks(string label, bool bypassCache, bool isolatedDesiredOnly, out double totalWallMs, out double freqPerSec, out double totalAllocKb)
+        {
+            warmCtrl.BypassDesiredSnapshotCacheForTest = bypassCache;
+            try
+            {
+                for (var w = 0; w < 20; w++)
+                {
+                    if (isolatedDesiredOnly) _ = warmCtrl.CaptureCurrentDesiredSnapshot();
+                    else
+                    {
+                        _ = warmCtrl.CaptureRuntimeStatusSnapshotSync();
+                        _ = warmCtrl.DesiredConfigVersion;
+                        _ = warmCtrl.HasUnappliedChanges;
+                    }
+                }
+                var tickUs = new double[statusTicks];
+                var allocKb = new double[statusTicks];
+                var failures = 0;
+                var proc = Process.GetCurrentProcess();
+                var cpu0 = proc.TotalProcessorTime;
+                var gc0 = GC.GetTotalPauseDuration();
+                var wallT0 = Stopwatch.GetTimestamp();
+                long sumAllocBytes = 0;
+
+                var expectedFp = snapUncached0.Fingerprint;
+                for (var t = 0; t < statusTicks; t++)
+                {
+                    var a0 = GC.GetAllocatedBytesForCurrentThread();
+                    var t0 = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        if (isolatedDesiredOnly)
+                        {
+                            var snap = warmCtrl.CaptureCurrentDesiredSnapshot();
+                            if (!string.Equals(expectedFp, snap.Fingerprint, StringComparison.Ordinal)) failures++;
+                        }
+                        else
+                        {
+                            var st = warmCtrl.CaptureRuntimeStatusSnapshotSync();
+                            var dv = warmCtrl.DesiredConfigVersion;
+                            var hu = warmCtrl.HasUnappliedChanges;
+                            if (dv != st.DesiredConfigVersion || hu != st.HasUnappliedChanges) failures++;
+                        }
+                    }
+                    catch { failures++; }
+                    tickUs[t] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds * 1_000.0;
+                    var deltaA = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - a0);
+                    sumAllocBytes += deltaA;
+                    allocKb[t] = deltaA / 1024.0;
+                }
+
+                totalWallMs = Math.Round(Stopwatch.GetElapsedTime(wallT0).TotalMilliseconds, 2);
+                var callsCount = isolatedDesiredOnly ? statusTicks : statusTicks * 3;
+                freqPerSec = totalWallMs > 0 ? Math.Round(callsCount / (totalWallMs / 1000.0), 0) : 0;
+                totalAllocKb = Math.Round(sumAllocBytes / 1024.0, 1);
+                var cpuMs = Math.Round((proc.TotalProcessorTime - cpu0).TotalMilliseconds, 2);
+                var gcMs = Math.Round((GC.GetTotalPauseDuration() - gc0).TotalMilliseconds, 3);
+                proc.Refresh();
+                var wsMb = Math.Round(proc.WorkingSet64 / (1024.0 * 1024.0), 1);
+                var heapMb = Math.Round(GC.GetTotalMemory(false) / (1024.0 * 1024.0), 1);
+                var (p50, p95, p99, min, max) = Summarize(tickUs);
+                var row = new MgmtBenchRow(
+                    label, statusTicks, failures, "us", p50, p95, p99, min, max,
+                    cpuMs, wsMb, heapMb, gcMs, Math.Round(Percentile(allocKb, 0.5), 2),
+                    $"Wall={totalWallMs:0.00}ms, Freq={freqPerSec:N0} calls/s, TotalAlloc={totalAllocKb:0.0}KB");
+                Assert.Equal(0, row.Failures);
+                Assert.True(row.Min <= row.P50 && row.P50 <= row.P95 && row.P95 <= row.P99 && row.P99 <= row.Max);
+                return row;
+            }
+            finally
+            {
+                warmCtrl.BypassDesiredSnapshotCacheForTest = false;
+            }
+        }
+
+        rows.Add(MeasureMgmtScenario("2a. Idle Status Check (N=30, cached)", warmup, runs, _ =>
+        {
+            var st = warmCtrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Equal(warmCtrl.DesiredConfigVersion, st.DesiredConfigVersion);
+        }, inMicroseconds: true));
+
+        var beforeIso = MeasureStatusTicks("2b. DesiredSnapshot x1000 BEFORE (uncached)", true, true, out var isoBeforeWall, out var isoBeforeFreq, out var isoBeforeAllocKb);
+        var afterIso = MeasureStatusTicks("2c. DesiredSnapshot x1000 AFTER (StoreStateStamp cache)", false, true, out var isoAfterWall, out var isoAfterFreq, out var isoAfterAllocKb);
+        var beforeCont = MeasureStatusTicks("2d. Continuous Status Trio x1000 BEFORE (uncached)", true, false, out var contBeforeWall, out var contBeforeFreq, out var contBeforeAllocKb);
+        var afterCont = MeasureStatusTicks("2e. Continuous Status Trio x1000 AFTER (cached)", false, false, out var contAfterWall, out var contAfterFreq, out var contAfterAllocKb);
+        rows.AddRange([beforeIso, afterIso, beforeCont, afterCont]);
+        Assert.True(isoAfterAllocKb < isoBeforeAllocKb);
+        Assert.True(contAfterAllocKb < contBeforeAllocKb);
+
+        // --- Scenario 3: 10,000-node subscription load + CoreConfigBuilder.Build + UI node filter/region search (N = 30) ---
+        var tenKDir = Path.Combine(_tempDir, "mgmt-10k-nodes");
+        var tenKStore = new AppStore(tenKDir);
+        var regions10k = new[] { "🇭🇰 香港", "🇯🇵 Tokyo", "🇺🇸 US-West", "🇸🇬 SG", "🇬🇧 London", "🇩🇪 Frankfurt", "🇹🇼 Taipei", "🇰🇷 Seoul" };
+        var tenKNodes = new List<ProxyNode>(tenKNodeCount);
+        for (var i = 0; i < tenKNodeCount; i++)
+        {
+            tenKNodes.Add(new ProxyNode
+            {
+                Name = $"{regions10k[i % regions10k.Length]} Edge-{i:D5}",
+                Type = (i % 3) switch { 0 => "ss", 1 => "trojan", _ => "vless" },
+                Server = $"n{i}.edge.example.com",
+                Port = 443,
+                Cipher = "aes-256-gcm",
+                Password = $"pw-{i:D5}",
+                Uuid = "00000000-0000-0000-0000-000000000001",
+                Tls = true,
+                Servername = "edge.example.com"
+            });
+        }
+        var tenKSub = tenKStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-10k",
+            Name = "10K Synthetic Profile",
+            Format = "clash",
+            Nodes = tenKNodes
+        }, makeActiveIfNone: true);
+        var tenKBuildOpts = new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { UseBuiltinRules = true, EnableTun = false, ClashMode = "rule" },
+            HasGeoData = false
+        };
+
+        rows.Add(MeasureMgmtScenario("3a. 10,000-Node Subscription Disk Load (cold cache)", warmup, runs, _ =>
+        {
+            tenKStore.TrimMemoryCache();
+            var loaded = tenKStore.GetSubscription("sub-10k");
+            Assert.NotNull(loaded);
+            Assert.Equal(tenKNodeCount, loaded!.Nodes.Count);
+        }));
+
+        rows.Add(MeasureMgmtScenario("3b. 10,000-Node CoreConfigBuilder.Build", warmup, runs, _ =>
+        {
+            var built = CoreConfigBuilder.Build(tenKSub, tenKBuildOpts);
+            Assert.Equal(tenKNodeCount, built.GeneratedNodes);
+        }));
+
+        var tenKNames = tenKSub.Nodes.Select(static n => n.Name).ToList();
+        var smartRegionsFilter = new List<string> { "HK", "JP", "SG" };
+        rows.Add(MeasureMgmtScenario("3c. 10,000-Node UI Filter + Region Search", warmup, runs, iter =>
+        {
+            var query = iter % 2 == 0 ? "Tokyo" : "香港";
+            var matched = 0;
+            foreach (var n in tenKSub.Nodes)
+            {
+                if (NodeRegionDetector.DetectRegion(n) is "JP" or "HK" &&
+                    n.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    matched++;
+            }
+            var smartMembers = NodeRegionDetector.FilterSmartRegionMembers(tenKSub.Nodes, tenKNames, smartRegionsFilter);
+            Assert.True(matched >= 1_250);
+            Assert.True(smartMembers.Count >= 3_750);
+        }));
+
+        // --- Scenario 4: Background sub/ruleset refresh concurrent with foreground local-rule / setting edits (N = 30) ---
+        var concDir = Path.Combine(_tempDir, "mgmt-bg-fg-conc");
+        var concStore = SeedSyntheticAppStore(concDir, bgSeedRules, bgSeedCustomNodes, bgSeedSubs);
+        concStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-0000",
+            Name = "BG Refresh Sub",
+            Url = "https://bg.example/sub.yaml",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "BG-Node-0", Type = "socks5", Server = "127.0.0.1", Port = 5000 }],
+            Raw = "proxies:\n  - { name: BG-Node-0, type: socks5, server: 127.0.0.1, port: 5000 }\n"
+        }, makeActiveIfNone: true);
+        concStore.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "bg-crs-0",
+            Name = "BG CRS",
+            Url = "https://bg.example/rules.list",
+            Target = "direct",
+            Enabled = true,
+            Rules = ["DOMAIN-SUFFIX,bg0.example,DIRECT"]
+        });
+        using var concCtrl = new DartController(concDir, bundledBinDirectory: noBinDir);
+
+        var stopBg = 0;
+        var bgSubCommits = 0;
+        var bgCrsCommits = 0;
+        var bgFailures = 0;
+        using var bgStarted = new ManualResetEventSlim(false);
+        var bgTask = Task.Run(() =>
+        {
+            var iter = 0;
+            bgStarted.Set();
+            while (Volatile.Read(ref stopBg) == 0)
+            {
+                iter++;
+                try
+                {
+                    if (iter % 2 == 0)
+                    {
+                        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        if (concCtrl.Store.TryBeginSubscriptionRefresh("sub-0000", now, out var tk))
+                        {
+                            var raw = $"proxies:\n  - {{ name: BG-Node-{iter}, type: socks5, server: 127.0.0.1, port: {5000 + (iter % 1000)} }}\n";
+                            var parsed = SubscriptionService.ParseContent(raw);
+                            if (concCtrl.Store.TryCommitSubscriptionRefresh(in tk, parsed, raw, null, now, out _, out _, out _))
+                                Interlocked.Increment(ref bgSubCommits);
+                        }
+                    }
+                    else
+                    {
+                        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        if (concCtrl.Store.TryBeginCustomRuleSetRefresh("bg-crs-0", now, out var tk))
+                        {
+                            if (concCtrl.Store.TryCommitCustomRuleSetRefresh(
+                                in tk, [$"DOMAIN-SUFFIX,bg{iter}.example,DIRECT"], null, now, out _, out _, out _))
+                                Interlocked.Increment(ref bgCrsCommits);
+                        }
+                    }
+                }
+                catch { Interlocked.Increment(ref bgFailures); }
+                Thread.Yield();
+            }
+        });
+        bgStarted.Wait(3_000);
+
+        var fgLockWaits = new double[runs];
+        AppStore.EnableTransactionTimingForTest = true;
+        try
+        {
+            var fgRow = MeasureMgmtScenario("4. Foreground Rule/Setting Edits Under Concurrent BG Refresh", warmup, runs, iter =>
+            {
+                if (iter % 2 == 0)
+                    concCtrl.Store.UpdateSettings(s => s.MixedPort = 7900 + (iter % 80));
+                else
+                    Assert.True(concCtrl.Store.ApplyQuickLocalRule(
+                        "domain_suffix", "fg-bg-conc.example", iter % 4 == 1 ? "reject" : "direct").Plan.Changed);
+                var snap = concCtrl.CaptureCurrentDesiredSnapshot();
+                Assert.Equal("sub-0000", snap.EffectiveProfileId);
+                if (iter >= warmup) fgLockWaits[iter - warmup] = AppStore.LastTransactionTimingForTest.LockWaitMs;
+            });
+            Volatile.Write(ref stopBg, 1);
+            await bgTask.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(0, Volatile.Read(ref bgFailures));
+            var (lwP50, lwP95, _, _, lwMax) = Summarize(fgLockWaits);
+            rows.Add(fgRow with
+            {
+                Note = $"BgCommits={bgSubCommits}sub+{bgCrsCommits}crs, LockWait P50/P95/Max={lwP50:0.000}/{lwP95:0.000}/{lwMax:0.000}ms"
+            });
+        }
+        finally
+        {
+            Volatile.Write(ref stopBg, 1);
+            AppStore.EnableTransactionTimingForTest = false;
+        }
+        // Verify zero corruption on clean reload from disk
+        var reloadedConc = new AppStore(concDir);
+        Assert.Equal("sub-0000", reloadedConc.ActiveSubId);
+        Assert.NotNull(reloadedConc.GetSubscription("sub-0000"));
+        Assert.NotNull(reloadedConc.GetCustomRuleSet("bg-crs-0"));
+
+        // --- Scenario 5: High active connection count (1,500 and 5,000 connections) filter + sort + aggregate (N = 30) ---
+        using var connApi = new ClashApiClient();
+        var connNow = new DateTimeOffset(2026, 12, 20, 12, 0, 0, TimeSpan.Zero);
+        var connNowMs = connNow.ToUnixTimeMilliseconds();
+        foreach (var connCount in new[] { 1_500, 5_000 })
+        {
+            var rawConns = BuildSyntheticConnections(connCount, connNow);
+            var snapSvc = new ConnectionSnapshotService(connApi);
+            rows.Add(MeasureMgmtScenario($"5. Connections Snapshot+Filter+Sort+Agg ({connCount:N0} active)", warmup, runs, iter =>
+            {
+                var snap = snapSvc.ProcessRawResponse(new ConnectionsResponse
+                {
+                    DownloadTotal = 50_000_000L + iter * 250_000L,
+                    UploadTotal = 10_000_000L + iter * 50_000L,
+                    Connections = rawConns
+                }, connNowMs + iter * 1000L);
+                Assert.Equal(connCount, snap.TotalConnections);
+                var filtered = new List<ConnectionItem>(snap.Rows.Count);
+                foreach (var r in snap.Rows)
+                    if (ConnectionAnalytics.MatchesFilters(r, "example", "", "", "")) filtered.Add(r);
+                var sorted = ConnectionAnalytics.SortConnections(filtered, "downTotal", true, connNow);
+                var agg = ConnectionAnalytics.AggregateWithCounts(sorted, snap.ClosedRows, true, "process", "", "", "", "");
+                Assert.Equal(snap.Rows.Count, filtered.Count);
+                Assert.True(agg.Groups.Count > 0);
+                var fullFiltered = new List<ConnectionItem>(rawConns.Count);
+                foreach (var r in rawConns)
+                    if (ConnectionAnalytics.MatchesFilters(r, "example", "", "", "")) fullFiltered.Add(r);
+                var fullSorted = ConnectionAnalytics.SortConnections(fullFiltered, "downTotal", true, connNow);
+                var fullAgg = ConnectionAnalytics.AggregateWithCounts(fullSorted, [], false, "process", "", "", "", "");
+                Assert.Equal(connCount, fullFiltered.Count);
+                Assert.True(fullAgg.Groups.Count > 0);
+            }));
+        }
+
+        // --- Structured Environment Header & Summary Output ---
+        var md = new StringBuilder();
+        md.AppendLine("=== Dart Management-Plane Full Reproducible Baseline (Section 5.1, v3.2.0) ===");
+        md.AppendLine($"OS: {RuntimeInformation.OSDescription}");
+        md.AppendLine($"Runtime: {RuntimeInformation.FrameworkDescription} | Arch: {RuntimeInformation.ProcessArchitecture} | Build: {buildConfig}/{RuntimeInformation.ProcessArchitecture}");
+        md.AppendLine($"CPU: {Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") ?? "unknown"} | LogicalCores: {Environment.ProcessorCount}");
+        md.AppendLine($"AppVersion: {AppConstants.AppVersion} | LogLevel: {new AppSettings().LogLevel} | FletchCore: offline-harness (management-plane only)");
+        md.AppendLine($"SyntheticDataset: Warmup={warmup}, FormalN={runs}, StatusTicks={statusTicks}, ColdStore=250LR/40CN/10Sub(200n), LargeSub={tenKNodeCount}n, BgConc={bgSeedRules}LR/{bgSeedCustomNodes}CN/{bgSeedSubs}Sub, Conns=1500&5000");
+        md.AppendLine("GuiPollingConstants: ConnectionsView=1.0s, DnsView=2.5s, LogCoalesce=150ms, DeepSleepIdle=20s, AutoUpdateCheck=60s, SystemProxyGuard=30s");
+        md.AppendLine($"DesiredSnapshot Single-Call Alloc: BEFORE(uncached)={allocUncachedSingle}B -> AFTER(StoreStateStamp-cached)={allocCachedSingle}B");
+        md.AppendLine($"1000-Tick Status Trio Summary: BEFORE Wall={contBeforeWall:0.00}ms ({contBeforeFreq:N0} calls/s, {contBeforeAllocKb:0.0}KB) -> AFTER Wall={contAfterWall:0.00}ms ({contAfterFreq:N0} calls/s, {contAfterAllocKb:0.0}KB)");
+        md.AppendLine($"1000-Tick DesiredSnapshot Isolated: BEFORE Wall={isoBeforeWall:0.00}ms ({isoBeforeFreq:N0} calls/s, {isoBeforeAllocKb:0.0}KB) -> AFTER Wall={isoAfterWall:0.00}ms ({isoAfterFreq:N0} calls/s, {isoAfterAllocKb:0.0}KB)");
+        md.AppendLine();
+        md.AppendLine("| Scenario | N | Failures | Unit | P50 / P95 / P99 / [Min..Max] | CPU (ms) | WorkingSet (MB) | ManagedHeap (MB) | GC Pause (ms) | Alloc P50 (KB) | Notes |");
+        md.AppendLine("|---|---:|---:|---|---|---:|---:|---:|---:|---:|---|");
+        foreach (var r in rows)
+        {
+            md.AppendFormat(CultureInfo.InvariantCulture,
+                "| {0} | {1} | {2}/{1} | {3} | {4:0.000} / {5:0.000} / {6:0.000} / [{7:0.000}..{8:0.000}] | {9:0.00} | {10:0.0} | {11:0.0} | {12:0.000} | {13:0.00} | {14} |",
+                r.Scenario, r.N, r.Failures, r.Unit,
+                r.P50, r.P95, r.P99, r.Min, r.Max,
+                r.CpuMs, r.WorkingSetMb, r.ManagedHeapMb, r.GcPauseMs, r.AllocP50Kb, r.Note);
+            md.AppendLine();
+        }
+        _output.WriteLine(md.ToString());
+    }
 }

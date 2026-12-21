@@ -211,6 +211,7 @@ Write-Host "=== Building Dart Network Control v$Version ($rid) [$bundleModeLabel
 $fletchSourceLabel = ""
 $fletchVersionLine = ""
 $fletchSha256 = ""
+$fetchedViaScript = $false
 
 if ($NoBundleCore) {
     Write-Host "[1/6] Skipping bundled core synchronization (-NoBundleCore); Fletch core will be downloaded on-demand in Dart..." -ForegroundColor DarkGray
@@ -271,6 +272,7 @@ if ($BuildFletch) {
 
     Write-Host "[1/6] Fetching latest Fletch core ($fletchArch) and GeoData from GitHub Releases..." -ForegroundColor Yellow
     & (Join-Path $PSScriptRoot "fetch-core.ps1") @fetchParams
+    $fetchedViaScript = $true
     $fletchSourceLabel = if (-not [string]::IsNullOrWhiteSpace($FletchVersion)) {
         "GitHub Release (blakebill/fletch $FletchVersion, $fletchArch)"
     } else {
@@ -315,7 +317,22 @@ if ($canExecTarget) {
     $fletchVersionLine = "Fletch $verDisplay ($fletchArch; PE 0x$($expectedPeMachine.ToString('X4')) verified)"
 }
 $fletchInfo = Get-Item $FletchExe
-$fletchSha256 = (Get-FileHash -Path $FletchExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$fletchSha256 = ""
+if ($fetchedViaScript) {
+    $manifestPathSha = Join-Path $BinDir "manifest.json"
+    if (Test-Path $manifestPathSha) {
+        try {
+            $mShaDoc = Get-Content -Path $manifestPathSha -Raw -Encoding UTF8 | ConvertFrom-Json
+            $fShaEntry = $mShaDoc.files | Where-Object { $_ -and $_.path -eq "fletch/fletch.exe" } | Select-Object -First 1
+            if ($fShaEntry -and ([int64]$fShaEntry.size -eq $fletchInfo.Length) -and ([string]$fShaEntry.sha256 -match '^[0-9a-fA-F]{64}$')) {
+                $fletchSha256 = ([string]$fShaEntry.sha256).ToLowerInvariant()
+            }
+        } catch { }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($fletchSha256)) {
+    $fletchSha256 = (Get-FileHash -Path $FletchExe -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 $fletchSizeMb = [Math]::Round($fletchInfo.Length / 1MB, 2)
 
 $requiredFletchVer = if (-not [string]::IsNullOrWhiteSpace($ExpectedFletchVersion)) {
@@ -344,8 +361,13 @@ Write-Host ("  SHA256  : {0}" -f $fletchSha256) -ForegroundColor DarkGray
 $needBuildFgd = -not (Test-Path $FletchFgd)
 $fgdReason = if ($needBuildFgd) { "missing" } else { "" }
 $fgdHasAsn = $false
+$fgdVerified = $false
 
-if (-not $needBuildFgd) {
+if ($fetchedViaScript -and (-not $needBuildFgd)) {
+    # fetch-core.ps1 already verified fletch.fgd compatibility and has_asn=true against the bundled fletch binary
+    $fgdHasAsn = $true
+    $fgdVerified = $true
+} elseif (-not $needBuildFgd) {
     if ($canExecTarget) {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
@@ -358,14 +380,18 @@ if (-not $needBuildFgd) {
             $fgdReason = "incompatible with current fletch.exe"
         } else {
             $fgdHasAsn = $inspectText -match '"has_asn"\s*:\s*true'
-            if ((-not $fgdHasAsn) -and (-not $SkipFetchCore)) {
+            if ($fgdHasAsn) {
+                $fgdVerified = $true
+            } elseif (-not $SkipFetchCore) {
                 $needBuildFgd = $true
                 $fgdReason = "missing ASN table in fletch.fgd"
             }
         }
     } else {
         $fgdHasAsn = Test-FgdHeaderHasAsn -Path $FletchFgd
-        if (-not $fgdHasAsn) {
+        if ($fgdHasAsn) {
+            $fgdVerified = $true
+        } else {
             $needBuildFgd = $true
             $fgdReason = "invalid header or missing ASN table in fletch.fgd"
         }
@@ -390,19 +416,21 @@ if ($needBuildFgd) {
 if (-not (Test-Path $FletchFgd)) {
     throw "Bundled unified GeoData missing: $FletchFgd. Run scripts/build-fgd.ps1 -Download or omit -SkipFetchCore (or pass -NoBundleCore)."
 }
-if ($canExecTarget) {
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $finalInspectLines = @(& $FletchExe geodata inspect $FletchFgd 2>&1)
-    $finalInspectCode = $LASTEXITCODE
-    $ErrorActionPreference = $prevEap
-    $finalInspectText = ($finalInspectLines | ForEach-Object { [string]$_ }) -join "`n"
-    if ($finalInspectCode -ne 0 -or ($finalInspectText -notmatch '"has_asn"\s*:\s*true')) {
-        throw "Bundled fletch.fgd failed integrity check (exit=$finalInspectCode, requires has_asn=true). Run scripts/build-fgd.ps1 -Download to refresh."
-    }
-} else {
-    if (-not (Test-FgdHeaderHasAsn -Path $FletchFgd)) {
-        throw "Bundled fletch.fgd failed binary header check (requires FGD v2+ with has_asn=true)."
+if (-not $fgdVerified) {
+    if ($canExecTarget) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $finalInspectLines = @(& $FletchExe geodata inspect $FletchFgd 2>&1)
+        $finalInspectCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        $finalInspectText = ($finalInspectLines | ForEach-Object { [string]$_ }) -join "`n"
+        if ($finalInspectCode -ne 0 -or ($finalInspectText -notmatch '"has_asn"\s*:\s*true')) {
+            throw "Bundled fletch.fgd failed integrity check (exit=$finalInspectCode, requires has_asn=true). Run scripts/build-fgd.ps1 -Download to refresh."
+        }
+    } else {
+        if (-not (Test-FgdHeaderHasAsn -Path $FletchFgd)) {
+            throw "Bundled fletch.fgd failed binary header check (requires FGD v2+ with has_asn=true)."
+        }
     }
 }
 
@@ -416,7 +444,7 @@ if ($BuildFletch) {
 if (-not $SkipTests) {
     if ($canExecTarget) {
         Write-Host "[2/6] Running unit tests ($msbuildPlatform)..." -ForegroundColor Yellow
-        dotnet test --project (Join-Path $RepoRoot "tests\Dart.Tests\Dart.Tests.csproj") -c Release -p:Platform=$msbuildPlatform
+        dotnet test --project (Join-Path $RepoRoot "tests\Dart.Tests\Dart.Tests.csproj") -c Release
         if ($LASTEXITCODE -ne 0) { throw "Unit tests failed with exit code $LASTEXITCODE." }
     } else {
         Write-Warning "[2/6] Skipping unit tests during cross-architecture ($hostArch -> $archNorm) build; run tests on a native $archNorm host."

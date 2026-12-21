@@ -23,8 +23,17 @@ on:
         description: 'Create a GitHub Release (uncheck to build artifacts only)'
         type: boolean
         default: true
+      run_tests:
+        description: 'Run unit test suite before packaging (default: false; covered by CI)'
+        type: boolean
+        default: false
 
 permissions: {}
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
 
 jobs:
   build-windows:
@@ -60,22 +69,32 @@ jobs:
         with:
           dotnet-version: '11.0.x'
 
-      - name: Download Fletch core (${{ matrix.fletch_arch }}) and GeoData for test & packaging
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ matrix.rid }}-${{ hashFiles('Directory.Build.props', '**/*.csproj', 'dotnet-tools.json') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-${{ matrix.rid }}-
+
+      - name: Cache bundled Fletch and GeoData
+        uses: actions/cache@v6
+        with:
+          path: bin
+          key: fletch-bin-${{ matrix.fletch_arch }}-${{ hashFiles('Directory.Build.props', 'scripts/fetch-core.ps1', 'scripts/build-fgd.ps1') }}
+          restore-keys: |
+            fletch-bin-${{ matrix.fletch_arch }}-
+
+      - name: Sync Fletch core (${{ matrix.fletch_arch }}) and GeoData for packaging
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FLETCH_VERSION: ${{ inputs.fletch_version }}
         run: ./scripts/fetch-core.ps1 -Arch ${{ matrix.fletch_arch }}
 
-      - name: Restore, Build & Test (${{ matrix.rid }})
-        run: |
-          dotnet restore Dart.sln -r ${{ matrix.rid }}
-          dotnet build Dart.sln -c Release -p:Platform=${{ matrix.platform }}
-          dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release --no-build
-
-      - name: Restore Velopack CLI (vpk)
-        shell: pwsh
-        run: dotnet tool restore
+      - name: Run unit tests (${{ matrix.arch }})
+        if: inputs.run_tests == true
+        run: dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release
 
       - name: Publish NativeAOT WinUI 3 ${{ matrix.arch }} Portable & Velopack Installer
         id: publish_step

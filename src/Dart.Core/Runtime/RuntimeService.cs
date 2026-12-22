@@ -56,7 +56,8 @@ public sealed class RuntimeServiceHooks {
 }
 
 public sealed class RuntimeService {
-    public const string CoreLifecycleLane = "core-lifecycle", RoutingSelectionLane = "routing-selection";
+    public const string CoreLifecycleLane = "core-lifecycle";
+    public const string RoutingSelectionLane = "routing-selection";
     public const string ProbeAndTestLane = "probe-and-test";
 
     private readonly CoreManager _core;
@@ -135,19 +136,24 @@ public sealed class RuntimeService {
         IEnumerable<TIn> items, int max, CancellationToken ct, Func<TIn, Task<TOut>> fn) {
         using var sem = new SemaphoreSlim(max, max);
         return await CA(Task.WhenAll(items.Select(async x => {
-            await CA(sem.WaitAsync(ct)); try { return await CA(fn(x)); } finally { sem.Release(); }
+            await CA(sem.WaitAsync(ct));
+            try { return await CA(fn(x)); } finally { sem.Release(); }
         })));
     }
 
     internal long AttachMockRunningCoreForTest(int apiPort, AppSettings? topologySettings = null) {
-        _api.Configure(apiPort, ""); _forceCoreRunningForTest = true;
+        _api.Configure(apiPort, "");
+        _forceCoreRunningForTest = true;
         var gen = AdvanceCoreGeneration();
         RuntimeState = CoreRuntimeState.Running;
         if (topologySettings != null) RunningTopology = RunningCoreTopology.Capture(topologySettings);
         return gen;
     }
     internal void BeginShutdownState() => (_shuttingDown, _coreIntended, _forceCoreRunningForTest) = (true, false, false);
-    internal void FinishShutdownState() { RuntimeState = CoreRuntimeState.Stopped; _tracker.ClearApplied(); }
+    internal void FinishShutdownState() {
+        RuntimeState = CoreRuntimeState.Stopped;
+        _tracker.ClearApplied();
+    }
 
     private string Redact(string msg) => _hooks.RedactMessage?.Invoke(msg) ?? msg;
     private Task StopCoreBackendAsync() => StopCoreTestHook != null ? StopCoreTestHook() : _core.StopAsync();
@@ -159,8 +165,7 @@ public sealed class RuntimeService {
     private async Task<T> ExecuteInLifecycleScopeAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct) {
         Interlocked.Increment(ref _lifecycleEntryCount);
         var token = new object();
-        _activeLifecycleToken = token;
-        _lifecycleScope.Value = token;
+        (_activeLifecycleToken, _lifecycleScope.Value) = (token, token);
         try { return await CA(work(ct)); }
         finally {
             _lifecycleScope.Value = null;
@@ -171,7 +176,8 @@ public sealed class RuntimeService {
     public Task RunLifecycleAsync(Func<CancellationToken, Task> work, CancellationToken ct = default) {
         EnsureNotReentrantLifecycle();
         return _ops.RunLatestAsync(CoreLifecycleLane, opCt => ExecuteInLifecycleScopeAsync<int>(async t => {
-            await CA(work(t)); return 0;
+            await CA(work(t));
+            return 0;
         }, opCt), ct);
     }
     public Task<T> RunLifecycleAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct = default) {
@@ -190,7 +196,8 @@ public sealed class RuntimeService {
         Func<CancellationToken, Task> work, bool cancelInFlight = false, bool linkShutdown = true, CancellationToken ct = default) {
         EnsureNotReentrantLifecycle();
         return _ops.RunExclusiveAsync(CoreLifecycleLane, opCt => ExecuteInLifecycleScopeAsync<int>(async t => {
-            await CA(work(t)); return 0;
+            await CA(work(t));
+            return 0;
         }, opCt), cancelInFlight, linkShutdown, ct);
     }
     public async Task RunCancellableLifecycleAsync(
@@ -199,7 +206,10 @@ public sealed class RuntimeService {
         EnsureNotReentrantLifecycle();
         using var guard = await CA(_ops.AcquireCancellableGuardAsync(CoreLifecycleLane, cancelInFlight, timeoutMs, ct));
         if (guard == null) return;
-        await CA(ExecuteInLifecycleScopeAsync<int>(async t => { await CA(work(t)); return 0; }, guard.Token));
+        await CA(ExecuteInLifecycleScopeAsync<int>(async t => {
+            await CA(work(t));
+            return 0;
+        }, guard.Token));
     }
     public async Task<IDisposable?> AcquireExclusiveLifecycleGuardAsync(
         bool cancelInFlight = false, int timeoutMs = Timeout.Infinite, CancellationToken ct = default) {
@@ -263,8 +273,11 @@ public sealed class RuntimeService {
         Func<CancellationToken, Task> restartFallbackAsync, CancellationToken ct = default) {
         var hot = false;
         if (canPatch) {
-            try { await CA(patch()); hot = true; ConfirmLivePatch(expectedCoreGen, mutateApplied); }
-            catch (OperationCanceledException) { throw; }
+            try {
+                await CA(patch());
+                hot = true;
+                ConfirmLivePatch(expectedCoreGen, mutateApplied);
+            } catch (OperationCanceledException) { throw; }
             catch when (changed) { await CA(restartFallbackAsync(ct)); return false; }
             catch { }
         } else if (!ActiveOrIntended) _hooks.MarkSavedPendingStartIfStopped?.Invoke();
@@ -275,18 +288,27 @@ public sealed class RuntimeService {
     public async Task ToggleSysProxyAsync(bool enable, int port, bool setIntended, CancellationToken ct = default) {
         if (enable) {
             if (!await CA(_sysProxy.EnableOwnedProxyAsync(port, ct))) return;
-            _systemProxyOn = true; if (setIntended) _intendedSysProxy = true;
-            _sysProxy.StartGuard(() => (_systemProxyOn && _core.IsRunning, _hooks.GetCurrentMixedPort())); return;
+            _systemProxyOn = true;
+            if (setIntended) _intendedSysProxy = true;
+            _sysProxy.StartGuard(() => (_systemProxyOn && _core.IsRunning, _hooks.GetCurrentMixedPort()));
+            return;
         }
         _sysProxy.StopGuard();
-        if (_systemProxyOn || setIntended) { await CA(_sysProxy.DisableOwnedProxyAsync()); _systemProxyOn = false; }
+        if (_systemProxyOn || setIntended) {
+            await CA(_sysProxy.DisableOwnedProxyAsync());
+            _systemProxyOn = false;
+        }
         if (setIntended) _intendedSysProxy = false;
     }
     public async Task TeardownStoppedUnlockedAsync(bool resetConns, bool keepSysProxy = false) {
-        RunningTopology = null; _hooks.StopRuntimeLoops?.Invoke(); _api.ClearDelayCaches(); _api.ResetSessionTraffic();
+        RunningTopology = null;
+        _hooks.StopRuntimeLoops?.Invoke();
+        _api.ClearDelayCaches();
+        _api.ResetSessionTraffic();
         if (resetConns) _hooks.ClearActiveSweepNodes?.Invoke();
         if (!keepSysProxy) await CA(ToggleSysProxyAsync(false, 0, false, default));
-        if (resetConns) _conns.ResetSession(); else _conns.Invalidate();
+        if (resetConns) _conns.ResetSession();
+        else _conns.Invalidate();
         _hooks.FlushSmartEngine?.Invoke();
     }
     public async Task ApplyInitialPolicyGroupSelectionsAsync(
@@ -302,8 +324,10 @@ public sealed class RuntimeService {
                 var mapped = ResolveOverrideOutbound(ov, !string.IsNullOrEmpty(g.Default) ? g.Default : first);
                 if (!string.IsNullOrEmpty(mapped) && !Eq(mapped, first)) pending.Add((g.Name, mapped));
             }
-            if (pending.Count > 0) await CA(RunBoundedAsync(pending, 8, ct,
-                async it => { await CA(SelectProxySafeAsync(it.Group, it.Target, ct, true)); return 0; }));
+            if (pending.Count > 0) await CA(RunBoundedAsync(pending, 8, ct, async it => {
+                await CA(SelectProxySafeAsync(it.Group, it.Target, ct, true));
+                return 0;
+            }));
         }
         lock (_liveGroupsGate) _liveRoutedSelectGroups = liveSelect;
     }
@@ -330,7 +354,8 @@ public sealed class RuntimeService {
         PreparedKernelApply prepared, CancellationToken ct, bool? preserveSysProxy = null,
         long? reqSeq = null, bool completePendingRecovery = true, bool confirmApplied = true,
         ApplyAttemptRef? attemptRef = null) {
-        if (_shuttingDown) return null; ct.ThrowIfCancellationRequested();
+        if (_shuttingDown) return null;
+        ct.ThrowIfCancellationRequested();
         var (prof, s, built, inputSnap) = (prepared.Profile, prepared.Settings, prepared.Built, prepared.InputSnapshot);
         var (prevIntended, prevConsistency) = (_coreIntended, _tracker.State);
         _coreIntended = true;
@@ -340,7 +365,9 @@ public sealed class RuntimeService {
         void RestorePendingConsistency() => _tracker.RestoreFromApplying(prevConsistency);
         try {
             Interlocked.Increment(ref _startCallCount);
-            _api.Configure(s.ClashApiPort, _core.ClashApiSecret); _api.ClearDelayCaches(); _conns.Invalidate();
+            _api.Configure(s.ClashApiPort, _core.ClashApiSecret);
+            _api.ClearDelayCaches();
+            _conns.Invalidate();
             var startGen = AdvanceCoreGeneration();
             if (attemptRef != null) attemptRef.TargetCoreGen = startGen;
             if (StartCoreTestHook != null) await CA(StartCoreTestHook(prepared, ct));
@@ -353,8 +380,11 @@ public sealed class RuntimeService {
                 await CA(StopCoreBackendAsync());
                 if (_systemProxyOn) await CA(ToggleSysProxyAsync(false, 0, false, default));
                 (RunningTopology, _coreIntended) = (null, !_shuttingDown && prevIntended);
-                RuntimeState = CoreRuntimeState.Stopped; _tracker.ClearApplied(); RestorePendingConsistency();
-                ct.ThrowIfCancellationRequested(); return null;
+                RuntimeState = CoreRuntimeState.Stopped;
+                _tracker.ClearApplied();
+                RestorePendingConsistency();
+                ct.ThrowIfCancellationRequested();
+                return null;
             }
             _hooks.SetLastRunning?.Invoke(true);
             var wantSys = _intendedSysProxy = !s.EnableTun && (preserveSysProxy ?? s.AutoSetSystemProxy);
@@ -362,13 +392,16 @@ public sealed class RuntimeService {
             RuntimeState = CoreRuntimeState.Running;
             var ticket = _tracker.CreateTicket(inputSnap, prof, startGen, reqSeq);
             if (confirmApplied) await CA(ConfirmTicketAsync(ticket, completePendingRecovery, ct));
-            _hooks.TrimIfDeepSleep?.Invoke(); _hooks.StartRuntimeLoops?.Invoke(); _hooks.RaiseStateChanged?.Invoke();
+            _hooks.TrimIfDeepSleep?.Invoke();
+            _hooks.StartRuntimeLoops?.Invoke();
+            _hooks.RaiseStateChanged?.Invoke();
             return ticket;
         } catch {
             var alive = StartCoreTestHook != null ? IsCoreRunning : _core.IsRunning;
             if (!alive) {
                 _coreIntended = prevIntended;
-                RuntimeState = CoreRuntimeState.Stopped; _tracker.ClearApplied();
+                RuntimeState = CoreRuntimeState.Stopped;
+                _tracker.ClearApplied();
                 if (_systemProxyOn) await CA(TryAsync(() => ToggleSysProxyAsync(false, 0, false, default)));
             }
             RestorePendingConsistency();
@@ -405,9 +438,8 @@ public sealed class RuntimeService {
                 reloaded = HotReloadTestHook != null
                     ? await CA(HotReloadTestHook(prof, s, built, ct))
                     : await CA(_api.ReloadConfigsAsync(built.Yaml, ct));
-            } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
-                throw;
-            } catch (TimeoutException tex) {
+            } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (TimeoutException tex) {
                 _core.AppendGuiLog($"Hot config reload timed out; verifying live kernel state ({Redact(tex.Message)}).");
                 var probeNames = BuildVerificationProbeNames(prof);
                 var expectedKernelMode = EqIc(s.ClashMode, "block") ? "rule" : s.ClashMode;
@@ -427,7 +459,8 @@ public sealed class RuntimeService {
             }
             if (!reloaded || !IsSameRunningGeneration(gen)) return (false, null);
             if (!_core.IsRunningViaHelper) Try(() => Fu.WriteTextAtomic(_core.ConfigYamlPath, built.Yaml));
-            _hooks.ResetLiveCaches?.Invoke(); _fallbackDirty = false;
+            _hooks.ResetLiveCaches?.Invoke();
+            _fallbackDirty = false;
             if (closeConns) await CA(TryAsync(() => _api.CloseAllConnectionsAsync(ct)));
             await CA(ApplyInitialPolicyGroupSelectionsAsync(prof, s, built, ct));
             if (_hooks.ApplyProfileContextAsync is { } applyCtx)
@@ -436,7 +469,8 @@ public sealed class RuntimeService {
             if (confirmApplied) await CA(ConfirmTicketAsync(ticket, completePendingRecovery, ct));
             committed = true;
             _hooks.AfterHotReloadApplied?.Invoke();
-            _hooks.RaiseStateChanged?.Invoke(); return (true, ticket);
+            _hooks.RaiseStateChanged?.Invoke();
+            return (true, ticket);
         } finally {
             if (!committed) {
                 RuntimeState = IsCoreRunning ? prevRt : CoreRuntimeState.Stopped;

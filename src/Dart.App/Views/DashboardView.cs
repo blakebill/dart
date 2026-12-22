@@ -25,7 +25,6 @@ namespace Dart.App.Views;
 [Bindable]
 public sealed partial class DashboardView : ShellPageBase {
     private enum RecoveryActionKind { None, Recheck, RetryTx, RetryCore }
-
     private static readonly (string Key, string? Glyph)[] ModeSpecs =
         [("rule", "\uE8AB"), ("global", "\uE774"), ("direct", "\uE896"), ("block", "\uE733")];
 
@@ -39,8 +38,7 @@ public sealed partial class DashboardView : ShellPageBase {
     private readonly ProgressRing _heroPingRing = MakeProgressRing(12), _masterPowerRing = MakeProgressRing(14);
     private readonly FontIcon _masterPowerIcon = FluentIcon("\uE768", 12);
     private readonly InfoBar _missingCoreBar = MakeInfoBar(InfoBarSeverity.Warning),
-        _recoveryBar = MakeInfoBar(InfoBarSeverity.Warning),
-        _consistencyBar = MakeInfoBar(InfoBarSeverity.Warning);
+        _recoveryBar = MakeInfoBar(InfoBarSeverity.Warning), _consistencyBar = MakeInfoBar(InfoBarSeverity.Warning);
     private readonly Button _missingCoreActionBtn = MakeBtn(fontSize: 12),
         _recoveryDetailsBtn = Id(MakeBtn(fontSize: 12), "DashboardRecoveryDetailsButton"),
         _recoveryActionBtn = Id(MakeBtn(fontSize: 12), "DashboardRetryRecoveryButton"),
@@ -60,7 +58,8 @@ public sealed partial class DashboardView : ShellPageBase {
     private bool _isCompactWidth, _suppressSwitchEvents, _hasInitialSyncRender;
     private int _maxEventRows = 4, _lastActiveSubHash, _lastEventsHash;
     private string _lastStaticStringsKey = "", _lastSessionKey = "", _lastCoreUpdateTip = "";
-    private string? _lastResolvedNode, _recoveryRetryTxId; private TrafficSample? _deferredTrafficSample;
+    private string? _lastResolvedNode, _recoveryRetryTxId;
+    private TrafficSample? _deferredTrafficSample;
     private RecoveryActionKind _recoveryActionKind;
     private DispatcherQueueTimer? _entranceTrafficFlushTimer;
 
@@ -74,41 +73,50 @@ public sealed partial class DashboardView : ShellPageBase {
             _chart.SuppressScrollbarJitterUntilTick = EnteredTick + EntranceSettleWindowMs;
         if (wasInit) RenderDashboardInitialSync();
     }
-    protected override void OnPageLeft()
-        { _entranceTrafficFlushTimer?.Stop(); _deferredTrafficSample = null; _chart.SuppressScrollbarJitterUntilTick = 0; }
+    protected override void OnPageLeft() {
+        _entranceTrafficFlushTimer?.Stop();
+        (_deferredTrafficSample, _chart.SuppressScrollbarJitterUntilTick) = (null, 0);
+    }
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshAsync(s, f);
-    protected override void OnViewReady()
-        { var s = Ctrl.Store.GetSettings(); ResetThroughputReadouts(s.Language); ApplyStaticStrings(s); RenderDashboardInitialSync(); }
+    protected override void OnViewReady() {
+        var s = Ctrl.Store.GetSettings();
+        ResetThroughputReadouts(s.Language); ApplyStaticStrings(s);
+        RenderDashboardInitialSync();
+    }
     private TextBlock LocTxt(string? key, string en = "", string zh = "", bool header = false) {
         var tb = header ? MakeSectionHeader("") : Txt(size: 11.5, subtle: true);
         OnLoc((l, isEn) => tb.Text = key != null ? I18n.T(key, l) : (isEn ? en : zh)); return tb;
     }
     private HyperlinkButton NavLink(string tab, double fs, Thickness pad, bool semi = false) {
         var b = new HyperlinkButton { Padding = pad, FontSize = fs, VerticalAlignment = VAlign.Center };
-        if (semi) b.FontWeight = FontWeights.SemiBold; b.Click += (_, _) => Shell.NavigateToTab(tab); return b;
+        if (semi) b.FontWeight = FontWeights.SemiBold;
+        b.Click += (_, _) => Shell.NavigateToTab(tab); return b;
     }
-    private HyperlinkButton LocLink(string tab, string? key, string en = "", string zh = "")
-        { var b = NavLink(tab, 11.5, new(6, 1, 6, 1)); OnLoc((l, isEn) => b.Content = key != null ? I18n.T(key, l) : (isEn ? en : zh)); return b; }
+    private HyperlinkButton LocLink(string tab, string? key, string en = "", string zh = "") {
+        var b = NavLink(tab, 11.5, new(6, 1, 6, 1));
+        OnLoc((l, isEn) => b.Content = key != null ? I18n.T(key, l) : (isEn ? en : zh)); return b;
+    }
 
     protected override void BuildView() {
         AutomationProperties.SetHeadingLevel(_heroHeadline, AutomationHeadingLevel.Level2);
         _masterPowerBtn = Id(new Button { MinWidth = 112, Height = 34, CornerRadius = new(6), VerticalAlignment = VAlign.Center,
             AccessKey = "K", Content = Align(HStack(8, _masterPowerRing, _masterPowerIcon, _masterPowerLabel), HAlign.Center)
         }, "DashboardMasterPowerButton");
-        _masterPowerBtn.Click += async (_, _) => await Shell.ToggleCoreWithUiAsync(); AttachHoverSpringScale(_masterPowerBtn, 1.045f);
+        _masterPowerBtn.Click += async (_, _) => await Shell.ToggleCoreWithUiAsync();
+        AttachHoverSpringScale(_masterPowerBtn, 1.045f);
         _routeLinkBtn = NavLink("nodes", 12, new(4, 1, 4, 1));
         _heroPingBtn = new() { Padding = new(10, 3, 10, 3), CornerRadius = new(6), FontSize = 11.5,
             VerticalAlignment = VAlign.Center, Content = HStack(6, _heroPingRing, _heroPingText) };
-        _heroPingBtn.Click += (_, _) => _ = RunSafe(ProbeResolvedNodeAsync, _heroPingBtn, _heroPingRing);
+        OnClickSafe(_heroPingBtn, ProbeResolvedNodeAsync, disableSelf: true, ring: _heroPingRing);
         _coreUpdateBtn = new() { Padding = new(0), MinWidth = 0, MinHeight = 0, BorderThickness = new(0), CornerRadius = new(4),
             Background = TransparentBrush, VerticalAlignment = VAlign.Center, Visibility = Collapsed, Content = _coreUpdateBadge };
-        _coreUpdateBtn.Click += (_, _) => _ = OpenCoreManageAsync();
-        _missingCoreActionBtn.Click += (_, _) => _ = OpenCoreManageAsync(); _missingCoreBar.ActionButton = _missingCoreActionBtn;
-        _recoveryDetailsBtn.Click += (_, _) => _ = RunSafe(async () => {
+        _coreUpdateBtn.Click += (_, _) => _ = OpenCoreManageAsync(); _missingCoreActionBtn.Click += (_, _) => _ = OpenCoreManageAsync();
+        _missingCoreBar.ActionButton = _missingCoreActionBtn;
+        OnClickSafe(_recoveryDetailsBtn, async () => {
             try { await AD.ShowPendingRecoveryDialogAsync(XamlRoot, Ctrl); }
             finally { if (IsPageActive) await RefreshAsync(forceImmediate: true); }
-        }, _recoveryDetailsBtn);
-        _recoveryActionBtn.Click += (_, _) => _ = RunSafe(async () => {
+        }, disableSelf: true);
+        OnClickSafe(_recoveryActionBtn, async () => {
             try {
                 switch (_recoveryActionKind) {
                     case RecoveryActionKind.Recheck: await Ctrl.ReconcilePendingRecoveryAsync(); break;
@@ -116,12 +124,12 @@ public sealed partial class DashboardView : ShellPageBase {
                     case RecoveryActionKind.RetryCore: await Ctrl.RetryApplyPendingConfigAsync(); break;
                 }
             } finally { if (IsPageActive) await RefreshAsync(forceImmediate: true); }
-        }, _recoveryActionBtn);
-        var recActions = HStack(6, _recoveryDetailsBtn, _recoveryActionBtn); recActions.Margin = new(0, 2, 0, 10);
-        _recoveryBar.Content = recActions;
-        _consistencyRetryBtn.Click += (_, _) => _ = RunSafe(async () => {
+        }, disableSelf: true);
+        var recActions = HStack(6, _recoveryDetailsBtn, _recoveryActionBtn);
+        (recActions.Margin, _recoveryBar.Content) = (new(0, 2, 0, 10), recActions);
+        OnClickSafe(_consistencyRetryBtn, async () => {
             await Ctrl.RetryApplyPendingConfigAsync(); await RefreshAsync(forceImmediate: true);
-        }, _consistencyRetryBtn);
+        }, disableSelf: true);
         _consistencyBar.ActionButton = _consistencyRetryBtn;
 
         var heroBanner = Cols("Auto,1*,Auto", 12, _statusIconBox, VCenter(2,
@@ -133,7 +141,8 @@ public sealed partial class DashboardView : ShellPageBase {
             catch (OperationSupersededException) { }
             catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); if (IsPageActive) await RefreshAsync(forceImmediate: true); }
         }, modeBar));
-        Id(modeBar, "DashboardModeSelectorBar"); modeBar.HorizontalAlignment = HAlign.Center; modeBar.Margin = new(0);
+        Id(modeBar, "DashboardModeSelectorBar");
+        (modeBar.HorizontalAlignment, modeBar.Margin) = (HAlign.Center, new(0));
         OnLoc((_, en) => SetName(modeBar, en ? "Routing Mode" : "代理路由模式"));
         _sysProxySwitch.Toggled += async (_, _) => await RunToggleAsync(_sysProxySwitch,
             async want => { await Ctrl.SetSystemProxyAsync(want); return true; },
@@ -156,7 +165,7 @@ public sealed partial class DashboardView : ShellPageBase {
             v => { _chart.ShowUpload = v; _chart.Redraw(); }, "Show upload throughput curve", "显示上传流量曲线");
         var leftT2 = MakePanel(VStack(8, Cols("1*,Auto", 0, LocTxt(null, "Real-Time Throughput", "实时吞吐流量", true), _peakBadge),
             Cols("1*,1*", 8, downCard, upCard), MakeSubPanel(_chart, new(10, 6, 10, 6))));
-        _kpiConnsLink = NavLink("conns", 16, new(0), true); _kpiNodesLink = NavLink("nodes", 16, new(0), true);
+        (_kpiConnsLink, _kpiNodesLink) = (NavLink("conns", 16, new(0), true), NavLink("nodes", 16, new(0), true));
         TextBlock connsLbl = LocTxt("dash.activeConns"), nodesLbl = LocTxt(null, "Available Nodes", "可用节点");
         AutomationProperties.SetLabeledBy(_kpiConnsLink, connsLbl); AutomationProperties.SetLabeledBy(_kpiNodesLink, nodesLbl);
         static Border KpiBox(UIElement lbl, UIElement val) => MakeSubPanel(VStack(2, lbl, val), new(10, 6, 10, 6));
@@ -193,15 +202,16 @@ public sealed partial class DashboardView : ShellPageBase {
             ("\uE9D2", StatusGreen, false, "dash.diagnostics", "Check proxy connectivity", "检测代理与网络状态",
                 (_, _) => _ = RunSafe(() => AD.ShowNetworkDiagnosticsDialogAsync(XamlRoot, Shell, Ctrl))),
             ("\uE816", AccentIndigo, false, "dash.routeCheck", "Inspect matched rule & outbound", "查询域名命中规则与出站",
-                (_, _) => _ = RunSafe(() => AD.ShowRouteInspectorDialogAsync(XamlRoot, Ctrl)))
-        ];
+                (_, _) => _ = RunSafe(() => AD.ShowRouteInspectorDialogAsync(XamlRoot, Ctrl)))];
         var g = CreateStarGrid(2, specs.Length, 8);
         for (var i = 0; i < specs.Length; i++) {
-            var s = specs[i]; TextBlock lbl = Txt(size: 13.5, bold: true), desc = Txt(size: 11.5, subtle: true, wrap: true);
+            var s = specs[i];
+            TextBlock lbl = Txt(size: 13.5, bold: true), desc = Txt(size: 11.5, subtle: true, wrap: true);
             OnLoc((lang, en) => (lbl.Text, desc.Text) = (I18n.T(s.Key, lang), en ? s.En : s.Zh));
             var ring = s.Spin ? MakeProgressRing(16) : null;
             var btn = MakeActionCardButton(s.Glyph, s.Accent, lbl, desc, !s.Spin, ring);
-            btn.Click += (_, _) => s.Click(btn, ring); SetPos(btn, i / 2, i % 2); g.Children.Add(btn);
+            btn.Click += (_, _) => s.Click(btn, ring);
+            SetPos(btn, i / 2, i % 2); g.Children.Add(btn);
         }
         return g;
     }
@@ -209,14 +219,16 @@ public sealed partial class DashboardView : ShellPageBase {
     private Task OpenCoreManageAsync() =>
         RunSafe(async () => { await AD.ShowCoreManageDialogAsync(XamlRoot, Ctrl); await RefreshAsync(forceImmediate: true); });
     private async Task ProbeResolvedNodeAsync() {
-        var st = await Ctrl.GetRuntimeStatusAsync(); if (!IsPageActive) return;
+        var st = await Ctrl.GetRuntimeStatusAsync();
+        if (!IsPageActive) return;
         if (!st.Running || string.IsNullOrEmpty(st.ResolvedNode)) { Shell.NavigateToTab("nodes"); return; }
         var d = await Ctrl.Api.TestNodeDelayAsync(st.ResolvedNode, Ctrl.Store.GetSettings().TestUrl, 8000, force: true);
         if (IsPageActive && Eq(_lastResolvedNode, st.ResolvedNode))
             (_heroPingText.Text, _heroPingText.Foreground) = (d.HasValue ? $"{d.Value} ms" : T("nodes.timeout"), BrushOf(DelayColor(d)));
     }
     private async Task RunToggleAsync(ToggleSwitch sw, Func<bool, Task<bool>> applyAsync, Func<bool> computeEnabled) {
-        if (_suppressSwitchEvents) return; var want = sw.IsOn; sw.IsEnabled = false;
+        if (_suppressSwitchEvents) return;
+        var want = sw.IsOn; sw.IsEnabled = false;
         try { if (!await applyAsync(want)) SetSwitchSuppressed(sw, !want); }
         catch (OperationSupersededException) { }
         catch (TunElevationCanceledException ex) { SetSwitchSuppressed(sw, !want); Ctrl.RaiseToast(ex.Message, false); }
@@ -246,64 +258,74 @@ public sealed partial class DashboardView : ShellPageBase {
         }
         if (force) _chart.Redraw();
     }
-    public void SetPowerBusy(bool busy)
-        { if (Initialized) { _masterPowerBtn.IsEnabled = !busy; SetVis(_masterPowerIcon, !busy); SetRingActive(_masterPowerRing, busy); } }
-    private void SetSwitchSuppressed(ToggleSwitch sw, bool isOn)
-        { _suppressSwitchEvents = true; try { sw.IsOn = isOn; } finally { _suppressSwitchEvents = false; } }
+    public void SetPowerBusy(bool busy) {
+        if (!Initialized) return;
+        _masterPowerBtn.IsEnabled = !busy;
+        SetVis(_masterPowerIcon, !busy); SetRingActive(_masterPowerRing, busy);
+    }
+    private void SetSwitchSuppressed(ToggleSwitch sw, bool isOn) {
+        _suppressSwitchEvents = true;
+        try { sw.IsOn = isOn; } finally { _suppressSwitchEvents = false; }
+    }
     private void UpdatePeakBadge(bool en) => _peakBadge.Set(
         $"{(en ? "Peak" : "峰值")} {I18n.FormatRate((long)_chart.PeakBytesPerSec)}", _chart.PeakBytesPerSec > 1024 ? "accent" : "neutral");
     private void ResetThroughputReadouts(string lang, bool resetChart = false) {
-        if (resetChart) _chart.Reset(); SetText(_downSpeedVal, "↓ 0 B/s"); SetText(_upSpeedVal, "↑ 0 B/s");
-        ApplySessionTotalsOnly(0, 0, lang); _peakBadge.Set(lang == "en" ? "Peak 0 B/s" : "峰值 0 B/s");
+        if (resetChart) _chart.Reset();
+        SetText(_downSpeedVal, "↓ 0 B/s"); SetText(_upSpeedVal, "↑ 0 B/s");
+        ApplySessionTotalsOnly(0, 0, lang);
+        _peakBadge.Set(lang == "en" ? "Peak 0 B/s" : "峰值 0 B/s");
     }
     private void ApplyStaticStrings(AppSettings settings) {
-        var lang = settings.Language; var key = $"{lang}|{ThemeKey}";
+        var (lang, key) = (settings.Language, $"{settings.Language}|{ThemeKey}");
         if (Eq(key, _lastStaticStringsKey)) { _syncModeBar(null, settings.ClashMode); return; }
         _lastStaticStringsKey = key;
         _syncModeBar(Array.ConvertAll(ModeSpecs, s => I18n.T("mode." + s.Key, lang)), settings.ClashMode);
         (_downSpeedVal.Foreground, _upSpeedVal.Foreground) = (BrushOf(AccessibleSuccessColor()), BrushOf(AccessibleAccentColor()));
         ApplyLoc(lang);
     }
-
     public void PushTraffic(TrafficSample sample, string lang) {
         if (!Initialized) return;
         var rem = EntranceSettleWindowMs - (Environment.TickCount64 - EnteredTick);
         if (IsPageActive && !App.CurrentApp.IsUiSelfTestMode && AreAnimationsEnabled() && rem > 0) {
-            _chart.PushSample(sample.Up, sample.Down, redraw: false); _deferredTrafficSample = sample;
+            _chart.PushSample(sample.Up, sample.Down, redraw: false);
+            _deferredTrafficSample = sample;
             if (_entranceTrafficFlushTimer == null) {
-                _entranceTrafficFlushTimer = DispatcherQueue.CreateTimer(); _entranceTrafficFlushTimer.IsRepeating = false;
+                (_entranceTrafficFlushTimer = DispatcherQueue.CreateTimer()).IsRepeating = false;
                 _entranceTrafficFlushTimer.Tick += (_, _) => {
                     if (!IsPageActive || _deferredTrafficSample is not { } p) return;
-                    _deferredTrafficSample = null; _chart.Redraw(); ApplyTrafficReadouts(p, Lang);
+                    _deferredTrafficSample = null;
+                    _chart.Redraw(); ApplyTrafficReadouts(p, Lang);
                 };
             }
             if (!_entranceTrafficFlushTimer.IsRunning) {
-                _entranceTrafficFlushTimer.Interval = TimeSpan.FromMilliseconds(rem + 15); _entranceTrafficFlushTimer.Start();
+                _entranceTrafficFlushTimer.Interval = TimeSpan.FromMilliseconds(rem + 15);
+                _entranceTrafficFlushTimer.Start();
             }
             return;
         }
-        _deferredTrafficSample = null; _chart.PushSample(sample.Up, sample.Down, redraw: true); ApplyTrafficReadouts(sample, lang);
+        _deferredTrafficSample = null;
+        _chart.PushSample(sample.Up, sample.Down, redraw: true);
+        ApplyTrafficReadouts(sample, lang);
     }
     private void ApplySessionTotalsOnly(long totalUp, long totalDown, string lang) {
         SetText(_downTotalText, $"{I18n.T("dash.sessionDown", lang)} {I18n.FormatBytes(totalDown)}");
         SetText(_upTotalText, $"{I18n.T("dash.sessionUp", lang)} {I18n.FormatBytes(totalUp)}");
     }
     private void ApplyTrafficReadouts(TrafficSample sample, string lang) {
-        var en = lang == "en"; string downStr = I18n.FormatRate(sample.Down), upStr = I18n.FormatRate(sample.Up);
+        var (en, downStr, upStr) = (lang == "en", I18n.FormatRate(sample.Down), I18n.FormatRate(sample.Up));
         SetText(_downSpeedVal, $"↓ {downStr}"); SetText(_upSpeedVal, $"↑ {upStr}");
-        ApplySessionTotalsOnly(sample.TotalUp, sample.TotalDown, lang);
-        UpdatePeakBadge(en);
+        ApplySessionTotalsOnly(sample.TotalUp, sample.TotalDown, lang); UpdatePeakBadge(en);
         var summary = en ? $"Real-time throughput: download {downStr}, upload {upStr}" : $"实时吞吐图表：下载 {downStr}，上传 {upStr}";
         if (!Eq(AutomationProperties.GetName(_chart), summary)) _chart.UpdateAccessibleSummary(summary);
     }
     private static string FormatRecoveryRetryLabel(string op, bool en) => (op ?? "").Trim() switch {
         var s when EqI(s, "UpdateGeoData") => en ? "Retry GeoData" : "重试规则数据更新",
         var s when EqI(s, "UpdateCoreBinary") => en ? "Retry Core Update" : "重试内核更新",
-        _ => en ? "Retry Recovery" : "重试恢复"
-    };
+        _ => en ? "Retry Recovery" : "重试恢复" };
     private void RenderDashboardInitialSync() {
         try {
-            var s = Ctrl.Store.GetSettings(); ApplyStaticStrings(s);
+            var s = Ctrl.Store.GetSettings();
+            ApplyStaticStrings(s);
             var st = Ctrl.CaptureRuntimeStatusSnapshotSync();
             RenderDashboardBody(st, st.Running ? (Ctrl.Connections.LastSnapshot?.TotalConnections ?? 0) : 0,
                 Ctrl.GetCachedDisplayNodes(), s, false);
@@ -316,20 +338,22 @@ public sealed partial class DashboardView : ShellPageBase {
             _hasInitialSyncRender = true;
         } catch { }
     }
-
     private async Task RefreshAsync(CoreRuntimeStatus? preloadedStatus = null, bool forceImmediate = false) {
         if (!Initialized || !IsPageActive) return;
-        var seq = ++RefreshSeq; var defer = !forceImmediate && _hasInitialSyncRender && IsInEntranceSettle;
+        var (seq, defer) = (++RefreshSeq, !forceImmediate && _hasInitialSyncRender && IsInEntranceSettle);
         if (!await WaitEntranceSettleAsync(seq, skip: !defer)) return;
         if (defer) preloadedStatus = null;
-        SyncWidthIfChanged(); var s = Ctrl.Store.GetSettings(); ApplyStaticStrings(s);
-        CoreRuntimeStatus st; try { st = preloadedStatus ?? await Ctrl.GetRuntimeStatusAsync(); } catch { return; }
+        SyncWidthIfChanged();
+        var s = Ctrl.Store.GetSettings(); ApplyStaticStrings(s);
+        CoreRuntimeStatus st;
+        try { st = preloadedStatus ?? await Ctrl.GetRuntimeStatusAsync(); } catch { return; }
         if (seq != RefreshSeq || !IsPageActive) return;
         ConnectionSnapshotView? connSnap = null;
         if (st.Running) try { connSnap = await Ctrl.Connections.GetSnapshotAsync(); } catch { }
         var allNodes = await Ctrl.GetAllDisplayNodesAsync();
         if (seq != RefreshSeq || !IsPageActive) return;
-        _entranceTrafficFlushTimer?.Stop(); var pending = _deferredTrafficSample; _deferredTrafficSample = null;
+        _entranceTrafficFlushTimer?.Stop();
+        var pending = _deferredTrafficSample; _deferredTrafficSample = null;
         RenderDashboardBody(st, connSnap?.TotalConnections ?? 0, allNodes, s, true);
         if (st.Running) {
             var (tu, td) = Ctrl.Api.SessionTrafficTotals;
@@ -342,41 +366,36 @@ public sealed partial class DashboardView : ShellPageBase {
 
     private void RenderDashboardBody(CoreRuntimeStatus st, int totalConns, IReadOnlyList<ProxyNode> allNodes,
         AppSettings s, bool triggerSilentCoreCheck) {
-        var lang = s.Language; var en = lang == "en"; _lastResolvedNode = st.ResolvedNode;
+        var (lang, en) = (s.Language, s.Language == "en"); _lastResolvedNode = st.ResolvedNode;
         var sessionKey = st.Running ? $"{Ctrl.Core.ProcessId}|{st.ActiveProfileId}" : "stopped";
         if (!Eq(sessionKey, _lastSessionKey)) { _lastSessionKey = sessionKey; _chart.Reset(); }
         _chart.Redraw();
-        var isRecoveryUnknown = EqI(st.RecoveryState, "unknown");
-        var isRecoveryRequired = EqI(st.RecoveryState, "recovery-required");
-        var isFaulted = EqI(st.RuntimeState, "faulted");
-        var isConfigSavedNotApplied = EqI(st.ConfigApplyState, "saved-not-applied");
-        var isConfigUnknown = EqI(st.ConfigApplyState, "unknown");
-        var isConfigRecovery = EqI(st.ConfigApplyState, "recovery-required");
-        var isConfigSynced = EqI(st.ConfigApplyState, "synced");
+        bool isRecUnk = EqI(st.RecoveryState, "unknown"), isRecReq = EqI(st.RecoveryState, "recovery-required");
+        bool isFaulted = EqI(st.RuntimeState, "faulted"), isCfgNotApp = EqI(st.ConfigApplyState, "saved-not-applied");
+        bool isCfgUnk = EqI(st.ConfigApplyState, "unknown"), isCfgRec = EqI(st.ConfigApplyState, "recovery-required");
+        bool isCfgSync = EqI(st.ConfigApplyState, "synced"), isFaultedOnly = isFaulted && !isRecReq && !isRecUnk;
         var isPendingStart = !isFaulted && !st.Running && EqI(st.ConfigApplyState, "saved-pending-start");
-        var isFaultedOnly = isFaulted && !isRecoveryRequired && !isRecoveryUnknown;
-        var showRecoveryBar = isRecoveryUnknown || isRecoveryRequired || (isFaultedOnly && st.PendingRecoveryCount == 0);
-        var showConsistencyBar = st.CoreInstalled && (isConfigSavedNotApplied || isConfigUnknown || (isConfigRecovery && !isFaultedOnly));
-        var showWarnChip = isFaulted || (!st.Running && (isRecoveryRequired || isRecoveryUnknown));
+        var showRecoveryBar = isRecUnk || isRecReq || (isFaultedOnly && st.PendingRecoveryCount == 0);
+        var showConsistencyBar = st.CoreInstalled && (isCfgNotApp || isCfgUnk || (isCfgRec && !isFaultedOnly));
+        var showWarnChip = isFaulted || (!st.Running && (isRecReq || isRecUnk));
         UpdateIconChip(_statusIconBox, showWarnChip ? "\uE7BA" : st.Running ? (st.TunOn ? "\uEA18" : "\uE73E") : "\uE950",
             showWarnChip ? StatusYellow : !st.Running ? AccentBlue : st.TunOn ? AccentTeal : StatusGreen);
 
-        var pGlyph = st.Running ? "\uE71A" : "\uE768"; if (!Eq(_masterPowerIcon.Glyph, pGlyph)) _masterPowerIcon.Glyph = pGlyph;
-        var pLbl = st.Running ? (en ? "Stop Core" : "停止内核") : (en ? "Start Core" : "启动内核");
+        var (pGlyph, pLbl) = (st.Running ? "\uE71A" : "\uE768", st.Running ? (en ? "Stop Core" : "停止内核") : (en ? "Start Core" : "启动内核"));
+        if (!Eq(_masterPowerIcon.Glyph, pGlyph)) _masterPowerIcon.Glyph = pGlyph;
         SetText(_masterPowerLabel, pLbl); SetStyle(_masterPowerBtn, st.Running ? null : TryGetStyle("AccentButtonStyle"));
         SetToolTipIfChanged(_masterPowerBtn, $"{pLbl} (Alt+K)"); SetName(_masterPowerBtn, pLbl);
 
         var coreLbl = string.IsNullOrEmpty(st.CoreVersion) ? "Fletch" : $"Fletch v{st.CoreVersion}";
         var fgdTag = EqI(st.GeodataBackend, "fgd-mmap") ? (en ? " · Fast Rules" : " · 规则加速") : "";
-        SetText(_heroHeadline, isFaulted
-            ? (en ? "Fletch Core Recovery Needed" : "Fletch 内核需要恢复")
+        SetText(_heroHeadline, isFaulted ? (en ? "Fletch Core Recovery Needed" : "Fletch 内核需要恢复")
             : st.Running ? (en ? "Fletch Core Running" : "Fletch 内核运行中") : (en ? "Fletch Core Stopped" : "Fletch 内核已停止"));
         var (badgeText, badgeTone) = isFaulted ? (en ? "Recovery Needed" : "需要恢复", "warn")
-            : isConfigSavedNotApplied ? (en ? "Saved, Not Applied" : "已保存，未生效", "warn")
-            : isConfigUnknown ? (en ? "State Unknown" : "状态未知", "warn")
-            : isConfigRecovery ? (en ? "Recovery Needed" : "需要恢复", "warn")
-            : !st.Running && isRecoveryRequired ? (en ? "Recovery Pending" : "待恢复", "warn")
-            : !st.Running && isRecoveryUnknown ? (en ? "Recovery Unknown" : "恢复状态未知", "warn")
+            : isCfgNotApp ? (en ? "Saved, Not Applied" : "已保存，未生效", "warn")
+            : isCfgUnk ? (en ? "State Unknown" : "状态未知", "warn")
+            : isCfgRec ? (en ? "Recovery Needed" : "需要恢复", "warn")
+            : !st.Running && isRecReq ? (en ? "Recovery Pending" : "待恢复", "warn")
+            : !st.Running && isRecUnk ? (en ? "Recovery Unknown" : "恢复状态未知", "warn")
             : isPendingStart ? (en ? "Pending Apply" : "待应用", "accent")
             : !st.Running ? (I18n.T("status.stopped", lang), "neutral")
             : st.TunOn ? ("Dart TUN", "teal")
@@ -417,7 +436,8 @@ public sealed partial class DashboardView : ShellPageBase {
             _heroPingText.Foreground = cachedDelay.HasValue ? BrushOf(DelayColor(cachedDelay)) : PrimaryTextBrush();
             SetName(_heroPingBtn, en ? "Probe outbound latency" : "探测当前节点延迟");
         }
-        _syncModeBar(null, st.ClashMode); SetSwitchSuppressed(_sysProxySwitch, st.SystemProxyOn);
+        _syncModeBar(null, st.ClashMode);
+        SetSwitchSuppressed(_sysProxySwitch, st.SystemProxyOn);
         _sysProxySwitch.IsEnabled = (st.Running && !s.EnableTun) || st.SystemProxyOn;
         SetToolTipIfChanged(_sysProxyCard, s.EnableTun ? (en ? "Not required while TUN mode is active" : "启用 TUN 模式时无需开启系统代理")
             : st.SystemProxyOn ? $"127.0.0.1:{s.MixedPort}"
@@ -430,31 +450,30 @@ public sealed partial class DashboardView : ShellPageBase {
         (_missingCoreBar.Message, _missingCoreActionBtn.Content, _missingCoreBar.IsOpen) =
             (I18n.T("dash.missingFletch", lang), en ? "Manage Core" : "管理内核", !st.CoreInstalled);
         SetVis(_missingCoreBar, !st.CoreInstalled);
-        RenderRecoveryBar(st, en, isRecoveryUnknown, isRecoveryRequired, isFaulted, isConfigSynced, faultMsg, showRecoveryBar);
+        RenderRecoveryBar(st, en, isRecUnk, isRecReq, isFaulted, isCfgSync, faultMsg, showRecoveryBar);
         if (showConsistencyBar) {
-            _consistencyBar.Severity = isConfigRecovery ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
-            _consistencyBar.Title = isConfigSavedNotApplied ? (en ? "Saved, not yet applied" : "已保存，未生效")
-                : isConfigUnknown ? (en ? "Runtime state unknown" : "运行状态未知")
-                : (en ? "Configuration recovery needed" : "配置需要恢复");
+            _consistencyBar.Severity = isCfgRec ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
+            _consistencyBar.Title = isCfgNotApp ? (en ? "Saved, not yet applied" : "已保存，未生效")
+                : isCfgUnk ? (en ? "Runtime state unknown" : "运行状态未知") : (en ? "Configuration recovery needed" : "配置需要恢复");
             var verNote = st.DesiredConfigVersion > st.AppliedConfigVersion && st.AppliedConfigVersion > 0
                 ? (en ? $" (Applied v{st.AppliedConfigVersion}, Saved v{st.DesiredConfigVersion})"
                       : $"（生效版本 v{st.AppliedConfigVersion}，已保存 v{st.DesiredConfigVersion}）") : "";
-            var fallbackMsg = isConfigSavedNotApplied
+            var fallbackMsg = isCfgNotApp
                 ? (en ? "Changes were saved, but reloading the running configuration failed." : "配置已保存，但重新加载运行配置失败。")
-                : isConfigUnknown
+                : isCfgUnk
                     ? (en ? "Could not confirm whether the running core applied the latest configuration."
                           : "无法确认运行内核是否已应用最新配置，请重试同步。")
                     : (en ? "Configuration apply failed and needs retry." : "配置应用失败，请重试应用。");
             var cfgMsg = !string.IsNullOrWhiteSpace(st.ConfigApplyMessage) ? st.ConfigApplyMessage : fallbackMsg;
-            _consistencyBar.Message = cfgMsg + verNote;
-            _consistencyRetryBtn.Content = isConfigUnknown ? (en ? "Retry Sync" : "重试同步") : (en ? "Retry Apply" : "重试应用");
+            (_consistencyBar.Message, _consistencyRetryBtn.Content) = (cfgMsg + verNote,
+                isCfgUnk ? (en ? "Retry Sync" : "重试同步") : (en ? "Retry Apply" : "重试应用"));
         }
         _consistencyBar.IsOpen = showConsistencyBar; SetVis(_consistencyBar, showConsistencyBar);
         if (!st.Running) ResetThroughputReadouts(lang, resetChart: true); else UpdatePeakBadge(en);
 
         RenderActiveSubSummary(st, en);
-        _kpiConnsLink.Content = st.Running ? totalConns.ToString() : "0";
         var (reachable, total, ready) = Ctrl.GetAvailableNodesSummary(allNodes, st.Running);
+        _kpiConnsLink.Content = st.Running ? totalConns.ToString() : "0";
         _kpiNodesLink.Content = ready ? $"{reachable} / {total}" : total.ToString();
         _kpiQualityBadge.Set(isFaulted ? (en ? "Recovery Needed" : "需要恢复")
             : !st.Running ? I18n.T("status.stopped", lang)
@@ -465,18 +484,20 @@ public sealed partial class DashboardView : ShellPageBase {
 
     private void RenderRecoveryBar(CoreRuntimeStatus st, bool en, bool isUnknown, bool isRequired,
         bool isFaulted, bool isConfigSynced, string faultMsg, bool show) {
-        _recoveryActionKind = RecoveryActionKind.None; _recoveryRetryTxId = null;
+        (_recoveryActionKind, _recoveryRetryTxId) = (RecoveryActionKind.None, null);
+        void SetRecoveryAction(RecoveryActionKind kind, string label) {
+            (_recoveryActionKind, _recoveryActionBtn.Content) = (kind, label); SetVis(_recoveryActionBtn, true);
+        }
         if (show) {
             var items = st.PendingRecoveryItems ?? [];
             _recoveryDetailsBtn.Content = en ? "Details" : "查看详情";
             if (isUnknown) {
-                _recoveryBar.Severity = InfoBarSeverity.Warning;
-                _recoveryBar.Title = en ? "Recovery state could not be confirmed" : "恢复状态无法确认";
+                (_recoveryBar.Severity, _recoveryBar.Title) =
+                    (InfoBarSeverity.Warning, en ? "Recovery state could not be confirmed" : "恢复状态无法确认");
                 _recoveryBar.Message = !string.IsNullOrWhiteSpace(st.RecoveryMessage) ? st.RecoveryMessage
                     : en ? "Unable to verify pending recovery transactions." : "无法读取或确认待恢复事务日志。";
                 SetVis(_recoveryDetailsBtn, items.Count > 0);
-                _recoveryActionKind = RecoveryActionKind.Recheck;
-                _recoveryActionBtn.Content = en ? "Recheck" : "重新检查"; SetVis(_recoveryActionBtn, true);
+                SetRecoveryAction(RecoveryActionKind.Recheck, en ? "Recheck" : "重新检查");
             } else if (isRequired) {
                 var n = st.PendingRecoveryCount > 0 ? st.PendingRecoveryCount : items.Count;
                 _recoveryBar.Severity = isFaulted ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
@@ -494,23 +515,17 @@ public sealed partial class DashboardView : ShellPageBase {
                 SetVis(_recoveryDetailsBtn, true);
                 var firstRetryable = items.FirstOrDefault(static i => i.CanRetry);
                 if (firstRetryable != null) {
-                    _recoveryActionKind = RecoveryActionKind.RetryTx; _recoveryRetryTxId = firstRetryable.TransactionId;
-                    _recoveryActionBtn.Content = FormatRecoveryRetryLabel(firstRetryable.OperationType, en);
-                    SetVis(_recoveryActionBtn, true);
-                } else if (isFaulted && st.PendingRecoveryCount == 0) {
-                    _recoveryActionKind = RecoveryActionKind.RetryCore;
-                    _recoveryActionBtn.Content = en ? "Retry Apply" : "重试应用"; SetVis(_recoveryActionBtn, true);
-                } else if (n == 0) {
-                    _recoveryActionKind = RecoveryActionKind.Recheck;
-                    _recoveryActionBtn.Content = en ? "Recheck" : "重新检查"; SetVis(_recoveryActionBtn, true);
-                } else SetVis(_recoveryActionBtn, false);
+                    _recoveryRetryTxId = firstRetryable.TransactionId;
+                    SetRecoveryAction(RecoveryActionKind.RetryTx, FormatRecoveryRetryLabel(firstRetryable.OperationType, en));
+                } else if (isFaulted && st.PendingRecoveryCount == 0)
+                    SetRecoveryAction(RecoveryActionKind.RetryCore, en ? "Retry Apply" : "重试应用");
+                else if (n == 0) SetRecoveryAction(RecoveryActionKind.Recheck, en ? "Recheck" : "重新检查");
+                else SetVis(_recoveryActionBtn, false);
             } else {
-                _recoveryBar.Severity = InfoBarSeverity.Error;
-                _recoveryBar.Title = en ? "Fletch Core recovery needed" : "Fletch 内核需要恢复";
-                _recoveryBar.Message = faultMsg;
+                (_recoveryBar.Severity, _recoveryBar.Title, _recoveryBar.Message) =
+                    (InfoBarSeverity.Error, en ? "Fletch Core recovery needed" : "Fletch 内核需要恢复", faultMsg);
                 SetVis(_recoveryDetailsBtn, false);
-                _recoveryActionKind = RecoveryActionKind.RetryCore;
-                _recoveryActionBtn.Content = en ? "Retry Apply" : "重试应用"; SetVis(_recoveryActionBtn, true);
+                SetRecoveryAction(RecoveryActionKind.RetryCore, en ? "Retry Apply" : "重试应用");
             }
         }
         _recoveryBar.IsOpen = show; SetVis(_recoveryBar, show);
@@ -529,7 +544,8 @@ public sealed partial class DashboardView : ShellPageBase {
         if (activeSub == null && customCount > 0) {
             AddTo(_activeSubBox, Cols("*,Auto", 8, Txt(en ? "Local Nodes" : "本地节点", 14, semi: true, ellipsis: true),
                 MakeBadge(en ? $"{customCount} nodes" : $"{customCount} 节点", "indigo")),
-                Txt(en ? "Running with local nodes" : "当前使用本地节点运行", 12, subtle: true, wrap: true)); return;
+                Txt(en ? "Running with local nodes" : "当前使用本地节点运行", 12, subtle: true, wrap: true));
+            return;
         }
         if (activeSub == null) {
             _activeSubBox.Children.Add(MakeEmptyActionPanel(null,
@@ -538,7 +554,8 @@ public sealed partial class DashboardView : ShellPageBase {
                           : "远程订阅已停用，请前往「节点管理」重新启用订阅或添加本地节点。")
                     : (en ? "No nodes configured yet. Add local nodes or import a remote subscription."
                           : "尚未添加节点，请前往「节点管理」添加本地节点或导入远程订阅。"),
-                en ? "Open Node Management" : "前往节点管理", () => Shell.NavigateToTab("subs"), framed: false)); return;
+                en ? "Open Node Management" : "前往节点管理", () => Shell.NavigateToTab("subs"), framed: false));
+            return;
         }
         _activeSubBox.Children.Add(Cols("*,Auto", 8, Txt(activeSub.Name, 14, semi: true, ellipsis: true),
             HStack(6, MakeBadge(en ? $"{activeSub.NodeCount} nodes" : $"{activeSub.NodeCount} 节点", "accent"),
@@ -552,9 +569,8 @@ public sealed partial class DashboardView : ShellPageBase {
             : (en ? $"Last synced: {synced}" : $"上次更新：{synced}") + exp;
         AddTo(_activeSubBox, track, Txt(detail, 12, subtle: true));
     }
-
     private void RenderEventsList(string lang) {
-        var allLogs = Ctrl.Core.GetRecentLogs(); var events = new List<LogEntry>(_maxEventRows);
+        var (allLogs, events) = (Ctrl.Core.GetRecentLogs(), new List<LogEntry>(_maxEventRows));
         for (var i = allLogs.Count - 1; i >= 0 && events.Count < _maxEventRows; i--)
             if (allLogs[i] is var l && (l.Line.StartsWith("[gui]", StringComparison.Ordinal) || l.Level is "warning" or "error")) events.Add(l);
         var hash = HashCode.Combine(lang, ThemeKey, _maxEventRows, events.Count,
@@ -562,7 +578,8 @@ public sealed partial class DashboardView : ShellPageBase {
         if (hash == _lastEventsHash && _eventsList.Children.Count > 0) return;
         _lastEventsHash = hash; _eventsList.Children.Clear();
         if (events.Count == 0) {
-            _eventsList.Children.Add(MakeSubPanel(Txt(I18n.T("dash.noEvents", lang), 12, subtle: true), new(12, 8, 12, 8))); return;
+            _eventsList.Children.Add(MakeSubPanel(Txt(I18n.T("dash.noEvents", lang), 12, subtle: true), new(12, 8, 12, 8)));
+            return;
         }
         foreach (var ev in events) {
             var c = ev.Level == "error" ? AccessibleDangerColor() : ev.Level == "warning" ? AccessibleWarningColor() : AccessibleAccentColor();

@@ -19,18 +19,28 @@ using SC = System.StringComparer;
 namespace Dart.Core.Converter;
 
 public sealed class CoreConfigBuildOptions {
-    public AppSettings Settings { get; init; } = new(); public string? Selected { get; init; }
-    public string ClashApiSecret { get; init; } = ""; public bool KernelSmart { get; init; }
-    public bool KernelSmartMode { get; init; } public bool HasGeoData { get; init; } = true;
-    public bool SupportsHalo { get; init; } = true; public IReadOnlyList<string> ExtraRules { get; init; } = []; }
+    public AppSettings Settings { get; init; } = new();
+    public string? Selected { get; init; }
+    public string ClashApiSecret { get; init; } = "";
+    public bool KernelSmart { get; init; }
+    public bool KernelSmartMode { get; init; }
+    public bool HasGeoData { get; init; } = true;
+    public bool SupportsHalo { get; init; } = true;
+    public IReadOnlyList<string> ExtraRules { get; init; } = [];
+}
 
 public sealed class BuiltCoreConfig {
-    public string Yaml { get; init; } = ""; public int GeneratedNodes { get; init; } public int DroppedNodes { get; init; }
-    public int IncompatibleNodes { get; init; } public int GeneratedRules { get; init; }
-    public IReadOnlyList<string> IncompatibleReasons { get; init; } = []; public IReadOnlyList<string> Rules { get; init; } = [];
+    public string Yaml { get; init; } = "";
+    public int GeneratedNodes { get; init; }
+    public int DroppedNodes { get; init; }
+    public int IncompatibleNodes { get; init; }
+    public int GeneratedRules { get; init; }
+    public IReadOnlyList<string> IncompatibleReasons { get; init; } = [];
+    public IReadOnlyList<string> Rules { get; init; } = [];
     public IReadOnlyList<PolicyGroup> ExpandedGroups { get; init; } = [];
     public IReadOnlyDictionary<string, string> EffectiveOverrides { get; init; } = new Dictionary<string, string>(SC.Ordinal);
-    public bool LocalNodeTakeover { get; init; } }
+    public bool LocalNodeTakeover { get; init; }
+}
 
 public static class CoreConfigBuilder {
     private const StringComparison Ord = StringComparison.Ordinal, Ci = StringComparison.OrdinalIgnoreCase;
@@ -45,8 +55,8 @@ public static class CoreConfigBuilder {
 
     internal static readonly FrozenSet<string> SupportedProxyTypes =
         WordSet("direct reject reject-drop socks5 http ss trojan vless vmess anytls hysteria2 tuic halo", false);
-    private static readonly FrozenSet<string> SupportedHaloNetworks = WordSet("auto quic h3 h2 tcp"),
-        SupportedHaloFlows = WordSet("auto halo-splice splice halo-cdn cdn");
+    private static readonly FrozenSet<string> SupportedHaloNetworks = WordSet("auto quic h3 h2 tcp");
+    private static readonly FrozenSet<string> SupportedHaloFlows = WordSet("auto halo-splice splice halo-cdn cdn");
     internal static readonly FrozenSet<string> SupportedHaloUdpRelayModes = WordSet("auto quic native stream h2 tcp");
     private static readonly FrozenSet<string> SupportedSsCiphers = WordSet(
         "aes-128-gcm aes-256-gcm chacha20-ietf-poly1305 chacha20-poly1305 " +
@@ -68,10 +78,13 @@ public static class CoreConfigBuilder {
         "*.lan *.local localhost localhost.* time.*.com ntp.*.com +.msftconnecttest.com +.msftncsi.com " +
         "+.stun.*.* +.stun.*.*.* +.stun.*.*.*.* +.market.xiaomi.com").Split(' ');
     private static readonly SearchValues<char> CtrlChars = SearchValues.Create(
-        [.. Enumerable.Range(0, 32).Select(static i => (char)i), '\x7f', '\u0085', '\u2028', '\u2029']),
-        QuoteStarts = SearchValues.Create("*&![]{}%@`|>'\"?,-+.<="), RuleStarts = SearchValues.Create("'\"&*!|>%@`[]{},?-:#<="),
-        ColonOrHash = SearchValues.Create(":#"), HexChars = SearchValues.Create("0123456789abcdefABCDEF"),
-        PlainRuleBodyChars = SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-,/+()=~^$");
+        [.. Enumerable.Range(0, 32).Select(static i => (char)i), '\x7f', '\u0085', '\u2028', '\u2029']);
+    private static readonly SearchValues<char> QuoteStarts = SearchValues.Create("*&![]{}%@`|>'\"?,-+.<=");
+    private static readonly SearchValues<char> RuleStarts = SearchValues.Create("'\"&*!|>%@`[]{},?-:#<=");
+    private static readonly SearchValues<char> ColonOrHash = SearchValues.Create(":#");
+    private static readonly SearchValues<char> HexChars = SearchValues.Create("0123456789abcdefABCDEF");
+    private static readonly SearchValues<char> PlainRuleBodyChars =
+        SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-,/+()=~^$");
     [ThreadStatic] private static ArrayBufferWriter<char>? t_yamlBuf;
 
     private const string StaticCoreDefaultsYaml =
@@ -85,23 +98,44 @@ public static class CoreConfigBuilder {
     private const string StaticProfileAndSnifferYaml = StaticProfileAndSnifferHeadYaml +
         "  skip-dst-address:\n    - '127.0.0.0/8'\n    - '10.0.0.0/8'\n    - '172.16.0.0/12'\n    - '192.168.0.0/16'\n" +
         "    - '169.254.0.0/16'\n    - '100.64.0.0/10'\n    - '224.0.0.0/4'\n    - 'fc00::/7'\n    - 'fe80::/10'\n    - 'ff00::/8'\n";
-    private static readonly string[] LoopbackSkipCidrs = ["127.0.0.0/8", "169.254.0.0/16", "fe80::/10", "::1/128"],
-        FullSkipCidrs = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-            "100.64.0.0/10", "224.0.0.0/4", "fc00::/7", "fe80::/10", "ff00::/8", "::1/128"];
+    private static readonly string[] LoopbackSkipCidrs = ["127.0.0.0/8", "169.254.0.0/16", "fe80::/10", "::1/128"];
+    private static readonly string[] FullSkipCidrs = [
+        "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+        "100.64.0.0/10", "224.0.0.0/4", "fc00::/7", "fe80::/10", "ff00::/8", "::1/128"
+    ];
 
     // --- Fluent ArrayBufferWriter<char> YAML Writer ---
     private readonly ref struct YamlWriter(ArrayBufferWriter<char> buf, int indent = 0) {
         public YamlWriter Indented(int d = 2) => new(buf, indent + d);
-        public void Raw(ReadOnlySpan<char> t) { var d = buf.GetSpan(t.Length); t.CopyTo(d); buf.Advance(t.Length); }
+        public void Raw(ReadOnlySpan<char> t) { t.CopyTo(buf.GetSpan(t.Length)); buf.Advance(t.Length); }
         private void Ch(char c) { buf.GetSpan(1)[0] = c; buf.Advance(1); }
-        private void Pad(int x = 0) { var n = indent + x; if (n <= 0) return; buf.GetSpan(n)[..n].Fill(' '); buf.Advance(n); }
-        private void Key(string k, string tail = ":\n", bool inline = false) { if (!inline) Pad(); WriteScalar(k); Raw(tail); }
+        private void Pad(int x = 0) {
+            var n = indent + x;
+            if (n <= 0) return;
+            buf.GetSpan(n)[..n].Fill(' '); buf.Advance(n);
+        }
+        private void Key(string k, string tail = ":\n", bool inline = false) {
+            if (!inline) Pad();
+            WriteScalar(k); Raw(tail);
+        }
         public YamlWriter Sub(string k) { Key(k); return Indented(); }
-        public YamlWriter SeqObj(string k, string v) { Pad(); Raw("- "); Prop(k, v, true); return Indented(); }
-        public void Prop(string k, string v, bool inline = false) { Key(k, ": ", inline); WriteScalar(v); Ch('\n'); }
-        public void PropQuoted(string k, string v) { Key(k, ": "); WriteDoubleQuoted(v); Ch('\n'); }
+        public YamlWriter SeqObj(string k, string v) {
+            Pad(); Raw("- ");
+            Prop(k, v, true); return Indented();
+        }
+        public void Prop(string k, string v, bool inline = false) {
+            Key(k, ": ", inline);
+            WriteScalar(v); Ch('\n');
+        }
+        public void PropQuoted(string k, string v) {
+            Key(k, ": ");
+            WriteDoubleQuoted(v); Ch('\n');
+        }
         public void Prop(string k, int v) {
-            Key(k, ": "); var d = buf.GetSpan(13); v.TryFormat(d, out var n, default, Inv); d[n] = '\n'; buf.Advance(n + 1);
+            Key(k, ": ");
+            var d = buf.GetSpan(13);
+            v.TryFormat(d, out var n, default, Inv);
+            d[n] = '\n'; buf.Advance(n + 1);
         }
         public void Prop(string k, bool v) { Key(k, ": "); Raw(v ? "true\n" : "false\n"); }
         public void Opt(string k, string? v) { if (!string.IsNullOrEmpty(v)) Prop(k, v); }
@@ -111,108 +145,162 @@ public static class CoreConfigBuilder {
         public void Opts(params ReadOnlySpan<(string K, string? V)> ps) { foreach (var (k, v) in ps) Opt(k, v); }
         public void Seq(string k, IEnumerable<string> items) {
             var any = false;
-            foreach (var x in items) { if (!any) { Key(k); any = true; } Pad(2); Raw("- "); WriteScalar(x); Ch('\n'); }
+            foreach (var x in items) {
+                if (!any) { Key(k); any = true; }
+                Pad(2); Raw("- ");
+                WriteScalar(x); Ch('\n');
+            }
             if (!any) Key(k, ": []\n");
         }
-        public void SeqMap(string k, PolicyTable t)
-            { if (t.Entries.Count == 0) return; var sub = Sub(k); foreach (var (ek, _, v) in t.Entries) sub.Seq(ek, v); }
+        public void SeqMap(string k, PolicyTable t) {
+            if (t.Entries.Count == 0) return;
+            var sub = Sub(k);
+            foreach (var (ek, _, v) in t.Entries) sub.Seq(ek, v);
+        }
         public void WriteRulesBatch(List<string> rules) {
-            Raw("rules:\n"); var span = CollectionsMarshal.AsSpan(rules);
-            int est = 0; foreach (var r in span) est += r.Length + 5;
-            var dst = buf.GetSpan(est); int pos = 0;
+            Raw("rules:\n");
+            var span = CollectionsMarshal.AsSpan(rules);
+            int est = 0, pos = 0;
+            foreach (var r in span) est += r.Length + 5;
+            var dst = buf.GetSpan(est);
             foreach (var r in span) {
                 var s = r.AsSpan();
                 if (s.Length > 0 && char.IsAsciiLetterUpper(s[0]) && s.IndexOfAnyExcept(PlainRuleBodyChars) < 0) {
                     int need = s.Length + 5;
-                    if (pos + need > dst.Length) { buf.Advance(pos); pos = 0; dst = buf.GetSpan(Math.Max(need, 65536)); }
-                    dst[pos] = ' '; dst[pos + 1] = ' '; dst[pos + 2] = '-'; dst[pos + 3] = ' ';
-                    s.CopyTo(dst[(pos + 4)..]); dst[pos + need - 1] = '\n'; pos += need;
+                    if (pos + need > dst.Length) {
+                        buf.Advance(pos); pos = 0;
+                        dst = buf.GetSpan(Math.Max(need, 65536));
+                    }
+                    (dst[pos], dst[pos + 1], dst[pos + 2], dst[pos + 3]) = (' ', ' ', '-', ' ');
+                    s.CopyTo(dst[(pos + 4)..]);
+                    dst[pos + need - 1] = '\n'; pos += need;
                 } else {
                     if (pos > 0) { buf.Advance(pos); pos = 0; }
-                    Raw("  - "); WriteScalar(r, true); Ch('\n'); dst = buf.GetSpan(65536);
+                    Raw("  - "); WriteScalar(r, true);
+                    Ch('\n'); dst = buf.GetSpan(65536);
                 }
             }
             if (pos > 0) buf.Advance(pos);
         }
         public void WriteScalar(string v, bool isRule = false) {
-            var s = v.AsSpan(); if (s.IsEmpty) { Raw("''"); return; }
+            var s = v.AsSpan();
+            if (s.IsEmpty) { Raw("''"); return; }
             if (NeedsDoubleQuote(s)) { WriteDoubleQuoted(s); return; }
             var q = char.IsWhiteSpace(s[0]) || char.IsWhiteSpace(s[^1]) || (isRule
                 ? s[^1] == ':' || RuleStarts.Contains(s[0]) || s.Contains(": ", Ord) || s.Contains(" #", Ord)
                 : YamlScalars.Contains(v) || char.IsDigit(s[0]) || QuoteStarts.Contains(s[0]) || s.ContainsAny(ColonOrHash));
             if (!q) { Raw(s); return; }
-            Ch('\''); if (s.IndexOf('\'') < 0) Raw(s); else foreach (var c in s) if (c == '\'') Raw("''"); else Ch(c);
+            Ch('\'');
+            if (s.IndexOf('\'') < 0) Raw(s);
+            else foreach (var c in s) { if (c == '\'') Raw("''"); else Ch(c); }
             Ch('\'');
         }
         private void WriteDoubleQuoted(ReadOnlySpan<char> s) {
             Ch('"');
             for (var i = 0; i < s.Length; i++) {
                 var c = s[i];
-                var esc = c switch { '\\' => "\\\\", '"' => "\\\"", '\r' => "\\r", '\n' => "\\n", '\t' => "\\t", '\0' => "\\0",
-                    '\x7f' => "\\x7f", '\u0085' => "\\u0085", '\u2028' => "\\u2028", '\u2029' => "\\u2029", _ => null };
-                if (esc != null) Raw(esc); else if (c < 0x20) Raw(string.Create(Inv, $"\\x{(int)c:x2}"));
+                var esc = c switch {
+                    '\\' => "\\\\", '"' => "\\\"", '\r' => "\\r", '\n' => "\\n", '\t' => "\\t", '\0' => "\\0",
+                    '\x7f' => "\\x7f", '\u0085' => "\\u0085", '\u2028' => "\\u2028", '\u2029' => "\\u2029", _ => null
+                };
+                if (esc != null) Raw(esc);
+                else if (c < 0x20) Raw(string.Create(Inv, $"\\x{(int)c:x2}"));
                 else if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) { Ch(c); Ch(s[++i]); }
-                else if (char.IsSurrogate(c)) Raw(string.Create(Inv, $"\\u{(int)c:x4}")); else Ch(c);
+                else if (char.IsSurrogate(c)) Raw(string.Create(Inv, $"\\u{(int)c:x4}"));
+                else Ch(c);
             }
             Ch('"');
         }
         public void JsonProp(string k, JsonElement el, bool inline = false) { Key(k, ":", inline); JsonVal(el); }
         public void JsonDict(IReadOnlyDictionary<string, JsonElement> d) {
-            if (!HasAnyUpperKey(d)) { foreach (var (k, v) in d) if (v.ValueKind is not (JK.Null or JK.Undefined)) JsonProp(k, v); return; }
+            if (!HasAnyUpperKey(d)) {
+                foreach (var (k, v) in d) if (v.ValueKind is not (JK.Null or JK.Undefined)) JsonProp(k, v);
+                return;
+            }
             JsonProps(DedupeJsonProps(d), false);
         }
         private void JsonVal(JsonElement el, bool item = false) {
-            if (item) Pad(); var pfx = item ? "-" : "";
+            if (item) Pad();
+            var pfx = item ? "-" : "";
             switch (el.ValueKind) {
-                case JK.String: Raw(pfx); Ch(' '); WriteScalar(el.GetString() ?? ""); Ch('\n'); break;
-                case JK.Number: Raw(pfx); Ch(' '); Raw(el.GetRawText()); Ch('\n'); break;
+                case JK.String:
+                    Raw(pfx); Ch(' ');
+                    WriteScalar(el.GetString() ?? ""); Ch('\n');
+                    break;
+                case JK.Number:
+                    Raw(pfx); Ch(' ');
+                    Raw(el.GetRawText()); Ch('\n');
+                    break;
                 case JK.Array when el.GetArrayLength() > 0:
-                    Raw(pfx); Ch('\n'); foreach (var x in el.EnumerateArray()) Indented().JsonVal(x, true); break;
+                    Raw(pfx); Ch('\n');
+                    foreach (var x in el.EnumerateArray()) Indented().JsonVal(x, true);
+                    break;
                 case JK.Object when DedupeJsonProps(el) is { Count: > 0 } p:
-                    Raw(item ? "- " : "\n"); Indented().JsonProps(p, item); break;
-                default: Raw(pfx); Raw(el.ValueKind switch { JK.Array => " []\n", JK.Object => " {}\n",
-                    JK.True => " true\n", JK.False => " false\n", _ => " null\n" }); break;
+                    Raw(item ? "- " : "\n"); Indented().JsonProps(p, item);
+                    break;
+                default:
+                    Raw(pfx);
+                    Raw(el.ValueKind switch {
+                        JK.Array => " []\n", JK.Object => " {}\n", JK.True => " true\n", JK.False => " false\n", _ => " null\n"
+                    });
+                    break;
             }
         }
-        private void JsonProps(List<(string Key, JsonElement Val)> props, bool firstInline)
-            { for (var n = 0; n < props.Count; n++) JsonProp(props[n].Key, props[n].Val, firstInline && n == 0); }
+        private void JsonProps(List<(string Key, JsonElement Val)> props, bool firstInline) {
+            for (var n = 0; n < props.Count; n++) JsonProp(props[n].Key, props[n].Val, firstInline && n == 0);
+        }
     }
 
     private static bool NeedsDoubleQuote(ReadOnlySpan<char> s) {
-        if (s.ContainsAny(CtrlChars)) return true; if (!s.ContainsAnyInRange('\uD800', '\uDFFF')) return false;
-        for (var i = 0; i < s.Length; i++) if (char.IsHighSurrogate(s[i]))
-            { if (++i >= s.Length || !char.IsLowSurrogate(s[i])) return true; } else if (char.IsLowSurrogate(s[i])) return true;
+        if (s.ContainsAny(CtrlChars)) return true;
+        if (!s.ContainsAnyInRange('\uD800', '\uDFFF')) return false;
+        for (var i = 0; i < s.Length; i++)
+            if (char.IsHighSurrogate(s[i])) { if (++i >= s.Length || !char.IsLowSurrogate(s[i])) return true; }
+            else if (char.IsLowSurrogate(s[i])) return true;
         return false;
     }
+
     private static bool HasAnyUpperKey(IReadOnlyDictionary<string, JsonElement> d) {
         foreach (var k in d.Keys) if (k.AsSpan().ContainsAnyInRange('A', 'Z')) return true;
         return false;
     }
+
     private static List<(string Key, JsonElement Val)> DedupeJsonProps(IReadOnlyDictionary<string, JsonElement> d) {
-        List<(string Key, JsonElement Val)> list = new(d.Count); Dictionary<string, int> idx = new(d.Count, CiCmp);
+        List<(string Key, JsonElement Val)> list = new(d.Count);
+        Dictionary<string, int> idx = new(d.Count, CiCmp);
         foreach (var (k, v) in d) if (v.ValueKind is not (JK.Null or JK.Undefined)) UpsertIndexed(list, idx, k, v);
         return list;
     }
+
     private static List<(string Key, JsonElement Val)> DedupeJsonProps(JsonElement obj) {
-        List<(string Key, JsonElement Val)> list = []; Dictionary<string, int>? idx = null;
+        List<(string Key, JsonElement Val)> list = [];
+        Dictionary<string, int>? idx = null;
         foreach (var m in obj.EnumerateObject()) {
             if (m.Value.ValueKind is JK.Null or JK.Undefined) continue;
             if (idx == null && list.Count < 8) {
                 var hit = -1;
-                for (var i = 0; i < list.Count; i++) if (EqI(list[i].Key, m.Name)) { hit = i; break; }
+                for (var i = 0; i < list.Count; i++)
+                    if (EqI(list[i].Key, m.Name)) { hit = i; break; }
                 if (hit >= 0) list[hit] = (m.Name, m.Value); else list.Add((m.Name, m.Value));
             } else {
-                if (idx == null) { idx = new(list.Count + 4, CiCmp); for (var i = 0; i < list.Count; i++) idx[list[i].Key] = i; }
+                if (idx == null) {
+                    idx = new(list.Count + 4, CiCmp);
+                    for (var i = 0; i < list.Count; i++) idx[list[i].Key] = i;
+                }
                 UpsertIndexed(list, idx, m.Name, m.Value);
             }
         }
         return list;
     }
-    private static void UpsertIndexed<T>(List<(string Key, T Val)> list, Dictionary<string, int> idx, string k, T v)
-        { if (idx.TryGetValue(k, out var ex)) list[ex] = (k, v); else { idx[k] = list.Count; list.Add((k, v)); } }
+
+    private static void UpsertIndexed<T>(List<(string Key, T Val)> list, Dictionary<string, int> idx, string k, T v) {
+        if (idx.TryGetValue(k, out var ex)) list[ex] = (k, v);
+        else { idx[k] = list.Count; list.Add((k, v)); }
+    }
 
     // --- Node Compatibility & Normalization ---
     public const string InternalDialPrefix = "__dart_dial__";
+
     public static string? ExtractDialerProxy(ProxyNode n) {
         var raw = ExtractNodeStr(n, "dialer-proxy", null) ?? ExtractNodeStr(n, "detour", n.DialerProxy);
         if (string.IsNullOrWhiteSpace(raw)) return null;
@@ -236,18 +324,23 @@ public static class CoreConfigBuilder {
                 or "http" or "socks5" or "direct" or "reject" or "reject-drop" => raw,
             "shadowsocks" => "ss", "hy2" => "hysteria2", "socks" => "socks5", "https" => "http",
             _ => raw.ToLowerInvariant() switch {
-                "shadowsocks" => "ss", "hy2" => "hysteria2", "socks" => "socks5", "https" => "http", var t => t }
+                "shadowsocks" => "ss", "hy2" => "hysteria2", "socks" => "socks5", "https" => "http", var t => t
+            }
         };
     }
+
     public static string NormalizeHaloFlow(string? raw) => (raw ?? "").Trim().ToLowerInvariant() switch {
-        "halo-splice" or "splice" => "halo-splice", "halo-cdn" or "cdn" => "halo-cdn", _ => "auto" };
+        "halo-splice" or "splice" => "halo-splice", "halo-cdn" or "cdn" => "halo-cdn", _ => "auto"
+    };
     public static string NormalizeHaloNetwork(string? raw, string? flow = null) =>
         NormalizeHaloFlow(flow) == "halo-cdn" && (string.IsNullOrWhiteSpace(raw) || EqI(raw.Trim(), "auto")) ? "h2"
         : (raw ?? "").Trim().ToLowerInvariant() switch { "quic" or "h3" => "quic", "h2" => "h2", "tcp" => "tcp", _ => "auto" };
     public static string NormalizeHaloUdpRelayMode(string? raw) => (raw ?? "").Trim().ToLowerInvariant() switch {
-        "quic" or "native" => "quic", "stream" or "h2" or "tcp" => "stream", _ => "auto" };
+        "quic" or "native" => "quic", "stream" or "h2" or "tcp" => "stream", _ => "auto"
+    };
     public static string ExtractHaloUdpRelayMode(ProxyNode n) =>
         NormalizeHaloUdpRelayMode(ExtractNodeStr(n, "udp-relay-mode", n.UdpRelayMode));
+
     public static string[] GetHaloFeatureTags(ProxyNode n) {
         var hf = NormalizeHaloFlow(ExtractNodeStr(n, "flow", n.Flow));
         var hn = NormalizeHaloNetwork(ExtractNodeStr(n, "network", n.Network), hf);
@@ -263,6 +356,10 @@ public static class CoreConfigBuilder {
 
     public static bool IsNodeSupported(ProxyNode node, out string? reason, bool supportsHalo = true) =>
         (reason = GetUnsupportedReason(node, supportsHalo)) == null;
+
+    private static string? ValidateAllowedOption(string? value, FrozenSet<string> allowed, string prefix) =>
+        !string.IsNullOrEmpty(value) && !allowed.Contains(value) ? $"{prefix}:{value.ToLowerInvariant()}" : null;
+
     private static string? GetUnsupportedReason(ProxyNode n, bool supportsHalo) {
         var t = NormalizeProxyType(n);
         if (!SupportedProxyTypes.Contains(t)) return t.Length == 0 ? "protocol:unknown" : $"protocol:{t}";
@@ -271,34 +368,35 @@ public static class CoreConfigBuilder {
             if (string.IsNullOrEmpty(n.ProviderName) && string.IsNullOrEmpty(ExtractNodeStr(n, "password", n.Password)))
                 return "halo-password-missing";
             var hf = ExtractNodeStr(n, "flow", n.Flow);
-            if (!string.IsNullOrEmpty(hf) && !SupportedHaloFlows.Contains(hf)) return $"halo-flow:{hf.ToLowerInvariant()}";
+            if (ValidateAllowedOption(hf, SupportedHaloFlows, "halo-flow") is { } flowErr) return flowErr;
             var hn = ExtractNodeStr(n, "network", n.Network);
-            if (!string.IsNullOrEmpty(hn) && !SupportedHaloNetworks.Contains(hn)) return $"halo-network:{hn.ToLowerInvariant()}";
-            if (NormalizeHaloFlow(hf) == "halo-cdn" && !string.IsNullOrEmpty(hn) && !EqI(hn, "h2") && !EqI(hn, "auto"))
-                return "halo-cdn-transport";
+            if (ValidateAllowedOption(hn, SupportedHaloNetworks, "halo-network") is { } netErr) return netErr;
+            var isCdn = NormalizeHaloFlow(hf) == "halo-cdn";
+            if (isCdn && !string.IsNullOrEmpty(hn) && !EqI(hn, "h2") && !EqI(hn, "auto")) return "halo-cdn-transport";
             var hu = ExtractNodeStr(n, "udp-relay-mode", n.UdpRelayMode);
-            if (!string.IsNullOrEmpty(hu) && !SupportedHaloUdpRelayModes.Contains(hu))
-                return $"halo-udp-relay-mode:{hu.ToLowerInvariant()}";
-            if (NormalizeHaloFlow(hf) == "halo-cdn" && !string.IsNullOrEmpty(hu) && NormalizeHaloUdpRelayMode(hu) == "quic")
-                return "halo-cdn-transport";
+            if (ValidateAllowedOption(hu, SupportedHaloUdpRelayModes, "halo-udp-relay-mode") is { } udpErr) return udpErr;
+            if (isCdn && !string.IsNullOrEmpty(hu) && NormalizeHaloUdpRelayMode(hu) == "quic") return "halo-cdn-transport";
             var ho = ExtractNodeStr(n, "obfs", n.Obfs);
-            if (!string.IsNullOrEmpty(ho) && (!EqI(ho, "salamander") ||
-                string.IsNullOrEmpty(ExtractNodeStr(n, "obfs-password", n.ObfsPassword)))) return "halo-obfs-invalid";
+            if (!string.IsNullOrEmpty(ho) && (!EqI(ho, "salamander")
+                || string.IsNullOrEmpty(ExtractNodeStr(n, "obfs-password", n.ObfsPassword))))
+                return "halo-obfs-invalid";
         }
-        if (t == "ss" && ExtractNodeStr(n, "cipher", n.Cipher) is { Length: > 0 } c && !SupportedSsCiphers.Contains(c))
-            return $"ss-cipher:{c.ToLowerInvariant()}";
+        if (t == "ss" && ValidateAllowedOption(ExtractNodeStr(n, "cipher", n.Cipher), SupportedSsCiphers, "ss-cipher") is { } cErr)
+            return cErr;
         if (t == "vless") {
             var flow = ExtractNodeStr(n, "flow", n.Flow);
             var isVis = EqI(flow, "xtls-rprx-vision") || EqI(flow, "xtls-rprx-vision-udp443");
             if (!string.IsNullOrEmpty(flow) && !isVis) return $"vless-flow:{flow.ToLowerInvariant()}";
             var hasRel = TryReadReality(n, out var pk, out var sid, out var bad);
-            if (isVis && ((ExtractNodeStr(n, "network", n.Network) is { } net && !EqI(net, "tcp")) ||
-                !(ExtractNodeBool(n, "tls", n.Tls) || hasRel))) return "vless-vision-transport";
+            if (isVis && ((ExtractNodeStr(n, "network", n.Network) is { } net && !EqI(net, "tcp"))
+                || !(ExtractNodeBool(n, "tls", n.Tls) || hasRel)))
+                return "vless-vision-transport";
             if (hasRel && (bad || !IsValidRealityPublicKey(pk) || !IsValidRealityShortId(sid))) return "vless-reality-invalid";
         }
         return ExtractDialerProxy(n) is { } dp && !string.IsNullOrWhiteSpace(n.Name) && Eq(dp, n.Name.Trim())
             ? "dialer-proxy-invalid" : null;
     }
+
     public static string FormatCompatibilityReason(string? reason, bool isEn) => reason switch {
         _ when string.IsNullOrWhiteSpace(reason) => isEn ? "Unsupported" : "暂不支持",
         "halo-core-unsupported" => isEn ? "HALO requires Fletch Core" : "HALO 仅支持 Fletch 内核",
@@ -313,53 +411,66 @@ public static class CoreConfigBuilder {
         _ when reason.StartsWith("halo-udp-relay-mode:", Ord) => $"HALO UDP ({reason[20..]})",
         _ when reason.StartsWith("vless-flow:", Ord) => $"VLESS {reason[11..]}",
         _ when reason.StartsWith("protocol:", Ord) => reason[9..].ToUpperInvariant(),
-        _ when reason.StartsWith("ss-cipher:", Ord) => $"SS ({reason[10..]})", _ => reason };
+        _ when reason.StartsWith("ss-cipher:", Ord) => $"SS ({reason[10..]})", _ => reason
+    };
+
     public static string FormatCompatibilityReasonSummary(IEnumerable<string> reasons, bool isEn) =>
         reasons.Where(static r => !string.IsNullOrWhiteSpace(r))
             .Select(r => FormatCompatibilityReason(r, isEn)).Distinct(CiCmp).ToList() is { Count: > 0 } l
                 ? string.Join(isEn ? ", " : "、", l) : (isEn ? "unsupported protocol" : "暂不支持的协议");
 
     private static bool TryReadReality(ProxyNode n, out string? pk, out string? sid, out bool bad) {
-        pk = n.Reality?.PublicKey?.Trim(); sid = n.Reality?.ShortId?.Trim(); bad = false;
+        (pk, sid, bad) = (n.Reality?.PublicKey?.Trim(), n.Reality?.ShortId?.Trim(), false);
         if (n.RawProxy?.TryGetValue("reality-opts", out var el) == true && el.ValueKind == JK.Object) {
             pk = sid = null;
-            if (el.TryGetProperty("public-key", out var p) && p.ValueKind is not (JK.Null or JK.Undefined))
-                if (p.ValueKind != JK.String) return bad = true; else pk = p.GetString()?.Trim();
+            if (el.TryGetProperty("public-key", out var p) && p.ValueKind is not (JK.Null or JK.Undefined)) {
+                if (p.ValueKind != JK.String) return bad = true;
+                pk = p.GetString()?.Trim();
+            }
             if (el.TryGetProperty("short-id", out var s) && s.ValueKind is not (JK.Null or JK.Undefined))
                 if ((sid = s.ValueKind is JK.String or JK.Number ? ClashYamlParser.ScalarStr(s)?.Trim() : null) == null)
                     return bad = true;
         }
         return !string.IsNullOrWhiteSpace(pk) || !string.IsNullOrWhiteSpace(sid);
     }
+
     private static bool IsValidRealityPublicKey(string? raw) {
         if (string.IsNullOrWhiteSpace(raw) || raw.AsSpan().Trim() is not { Length: >= 43 and <= 44 } t) return false;
-        Span<char> norm = stackalloc char[44]; Span<byte> dec = stackalloc byte[32]; bool std = false, url = false; int len = 0;
+        Span<char> norm = stackalloc char[44];
+        Span<byte> dec = stackalloc byte[32];
+        bool std = false, url = false;
+        int len = 0;
         for (var i = 0; i < t.Length; i++) {
             var c = t[i];
             if (char.IsAsciiLetterOrDigit(c) || (c == '=' && i == 43)) norm[len++] = c;
             else if (c is '+' or '/') { std = true; norm[len++] = c; }
-            else if (c is '-' or '_') { url = true; norm[len++] = c == '-' ? '+' : '/'; } else return false;
+            else if (c is '-' or '_') { url = true; norm[len++] = c == '-' ? '+' : '/'; }
+            else return false;
         }
-        if (std && url) return false; if (len == 43) norm[len++] = '=';
+        if (std && url) return false;
+        if (len == 43) norm[len++] = '=';
         return len == 44 && norm[43] == '=' && Convert.TryFromBase64Chars(norm, dec, out var w) && w == 32;
     }
+
     private static bool IsValidRealityShortId(string? raw) =>
         string.IsNullOrEmpty(raw) || (raw.Length <= 16 && !raw.AsSpan().ContainsAnyExcept(HexChars));
     private static bool ExtractNodeBool(ProxyNode n, string k, bool? fb) => n.RawProxy?.TryGetValue(k, out var el) == true
-        ? el.ValueKind switch { JK.True => true, JK.False => false,
-            JK.String when bool.TryParse(el.GetString(), out var b) => b, _ => fb == true } : fb == true;
+        ? el.ValueKind switch {
+            JK.True => true, JK.False => false, JK.String when bool.TryParse(el.GetString(), out var b) => b, _ => fb == true
+        } : fb == true;
     private static string? ExtractNodeStr(ProxyNode n, string k, string? fb) =>
         n.RawProxy?.TryGetValue(k, out var el) == true && el.ValueKind == JK.String && el.GetString()?.Trim() is { Length: > 0 } s
             ? s : string.IsNullOrWhiteSpace(fb) ? null : fb.Trim();
     private static bool CanEmitNode(ProxyNode n) =>
-        !string.IsNullOrWhiteSpace(n.Server) && n.Port is >= 1 and <= 65535 && NormalizeProxyType(n) is var t &&
-        SupportedProxyTypes.Contains(t) && (n.RawProxy is { Count: > 0 } || t is not ("direct" or "reject" or "reject-drop"));
+        !string.IsNullOrWhiteSpace(n.Server) && n.Port is >= 1 and <= 65535 && NormalizeProxyType(n) is var t
+        && SupportedProxyTypes.Contains(t) && (n.RawProxy is { Count: > 0 } || t is not ("direct" or "reject" or "reject-drop"));
 
     // --- Build Orchestration ---
     private sealed record RoutingContext(
         List<PolicyGroup> PreparedGroups, Dictionary<string, string> EffectiveOverrides, HashSet<string> AvailableTargets,
         Dictionary<string, RuleProviderDef> RuleProviders, HashSet<string> AvailableRuleProviders,
         bool ForceProxy = false, Dictionary<string, string>? SourceTerm = null);
+
     private static RoutingContext PrepareRoutingContext(
         HydratedSubscription prof, AppSettings s, IReadOnlyList<string> proxyNames, IReadOnlyList<string> provNames,
         List<PolicyGroup>? prePrep = null, Dictionary<string, string>? preOv = null,
@@ -367,8 +478,10 @@ public static class CoreConfigBuilder {
         var prep = prePrep ?? PolicyGroupNormalizer.PrepareSourcePolicyGroups(s.UseBuiltinRules ? [] : prof.PolicyGroups, proxyNames, provNames);
         var ov = preOv ?? BuildEffectiveOverrides(prep, s.RuleOverrides, s.UseBuiltinRules ? null : prof.ClashRules, prof.Name);
         HashSet<string> tgts = new(proxyNames.Count + prep.Count + 4, OrdCmp) {
-            AppConstants.AutoGroup, AppConstants.SmartGroup, AppConstants.FallbackGroup };
-        tgts.UnionWith(proxyNames); foreach (var g in prep) tgts.Add(g.Name);
+            AppConstants.AutoGroup, AppConstants.SmartGroup, AppConstants.FallbackGroup
+        };
+        tgts.UnionWith(proxyNames);
+        foreach (var g in prep) tgts.Add(g.Name);
         var rp = s.UseBuiltinRules ? new(OrdCmp) : NormalizeRuleProviders(prof.ClashRuleProviders, ov, tgts, forceProxy, sourceTerm);
         return new(prep, ov, tgts, rp, rp.Keys.ToHashSet(OrdCmp), forceProxy, sourceTerm);
     }
@@ -382,7 +495,10 @@ public static class CoreConfigBuilder {
         bool hasTransitPool, bool hasSmartPool, bool hasFallbackPool) {
         HashSet<string> directSet = new(OrdCmp), usesFb = new(OrdCmp), transitGroups = new(OrdCmp);
         Dictionary<string, string> chainedDialers = new(OrdCmp);
-        foreach (var (_, eff, dp) in candidates) if (dp == null) directSet.Add(eff); else chainedDialers[eff] = dp;
+        foreach (var (_, eff, dp) in candidates) {
+            if (dp == null) directSet.Add(eff);
+            else chainedDialers[eff] = dp;
+        }
         if (chainedDialers.Count == 0) return new(new(OrdCmp), usesFb, transitGroups);
         var groupMap = prepGroups.ToDictionary(static g => g.Name, OrdCmp);
         Dictionary<string, List<string>> validPrefixes = new(OrdCmp);
@@ -400,14 +516,19 @@ public static class CoreConfigBuilder {
                 bool hasTerm = g.Providers is { Count: > 0 }
                     || ((g.IncludeAll == true || g.IncludeAllProxies == true || g.IncludeAllProviders == true) && hasTransitPool);
                 foreach (var m in g.Members) {
-                    if (Eq(m, forbiddenNode) || chainedDialers.ContainsKey(m) || Eq(m, AC.ProxyGroup) || Eq(m, AC.GlobalGroup))
-                        { if (g.Type != "select") return Leave(false); continue; }
-                    if (directSet.Contains(m) || (hasTransitPool && m is AC.AutoGroup or AC.SmartGroup or AC.FallbackGroup))
-                        { hasTerm = true; continue; }
+                    if (Eq(m, forbiddenNode) || chainedDialers.ContainsKey(m) || Eq(m, AC.ProxyGroup) || Eq(m, AC.GlobalGroup)) {
+                        if (g.Type != "select") return Leave(false);
+                        continue;
+                    }
+                    if (directSet.Contains(m) || (hasTransitPool && m is AC.AutoGroup or AC.SmartGroup or AC.FallbackGroup)) {
+                        hasTerm = true; continue;
+                    }
                     if (groupMap.TryGetValue(m, out var ch) && (visited.Contains(ch.Name) || Dfs(ch))) hasTerm = true;
                     else if (g.Type == "relay") return Leave(false);
                 }
-                if (!Leave(hasTerm)) return false; visited.Add(g.Name); collected.Add(g.Name); return true;
+                if (!Leave(hasTerm)) return false;
+                visited.Add(g.Name); collected.Add(g.Name);
+                return true;
             }
             return Dfs(root);
         }
@@ -416,20 +537,26 @@ public static class CoreConfigBuilder {
             if (state.TryGetValue(name, out var st)) return st == 2;
             state[name] = 1;
             var target = NormalizeDialerTargetToken(chainedDialers[name]);
-            List<string>? prefix = null; bool fb = false; HashSet<string>? grpDeps = null;
+            List<string>? prefix = null;
+            bool fb = false;
+            HashSet<string>? grpDeps = null;
             if (Eq(target, AC.AutoGroup)) { if (hasTransitPool) prefix = [AC.AutoGroup]; }
             else if (Eq(target, AC.SmartGroup)) { if (hasSmartPool) prefix = [AC.SmartGroup]; }
-            else if (Eq(target, AC.FallbackGroup)) { if (hasFallbackPool) { prefix = [AC.FallbackGroup]; fb = true; } }
+            else if (Eq(target, AC.FallbackGroup)) { if (hasFallbackPool) (prefix, fb) = ([AC.FallbackGroup], true); }
             else if (directSet.Contains(target)) prefix = [target];
             else if (chainedDialers.ContainsKey(target)) {
                 if (ResolveNode(target) && validPrefixes.TryGetValue(target, out var sub) && sub.Count < 7)
-                    { prefix = [.. sub, target]; fb = usesFb.Contains(target); }
-            } else if (groupMap.ContainsKey(target))
-                { grpDeps = new(OrdCmp); if (ValidateTransitGroup(target, name, grpDeps)) prefix = [target]; }
+                    (prefix, fb) = ([.. sub, target], usesFb.Contains(target));
+            } else if (groupMap.ContainsKey(target)) {
+                grpDeps = new(OrdCmp);
+                if (ValidateTransitGroup(target, name, grpDeps)) prefix = [target];
+            }
             if (prefix == null) { state[name] = -1; return false; }
-            validPrefixes[name] = prefix; if (fb) usesFb.Add(name);
+            validPrefixes[name] = prefix;
+            if (fb) usesFb.Add(name);
             if (grpDeps != null) transitGroups.UnionWith(grpDeps);
-            state[name] = 2; return true;
+            state[name] = 2;
+            return true;
         }
         foreach (var name in chainedDialers.Keys) ResolveNode(name);
         return new(validPrefixes, usesFb, transitGroups);
@@ -450,28 +577,43 @@ public static class CoreConfigBuilder {
         HashSet<string> invalid = new(OrdCmp);
         if (nodes.Count == 0 || !nodes.Any(HasDialerProxy)) return invalid;
         List<(ProxyNode Node, string EffectiveName, string? Dialer)> cands = new(nodes.Count);
-        HashSet<string> used = new(nodes.Count, OrdCmp); Dictionary<string, int> nextSfx = new(nodes.Count, OrdCmp);
-        foreach (var n in nodes)
-            if (IsNodeSupported(n, out _) && CanEmitNode(n))
-                cands.Add((n, AllocateUniqueNodeName(string.IsNullOrWhiteSpace(n.Name) ? "node" : n.Name, used, nextSfx), ExtractDialerProxy(n)));
+        HashSet<string> used = new(nodes.Count, OrdCmp);
+        Dictionary<string, int> nextSfx = new(nodes.Count, OrdCmp);
+        foreach (var n in nodes) {
+            if (IsNodeSupported(n, out _) && CanEmitNode(n)) {
+                var effName = AllocateUniqueNodeName(string.IsNullOrWhiteSpace(n.Name) ? "node" : n.Name, used, nextSfx);
+                cands.Add((n, effName, ExtractDialerProxy(n)));
+            }
+        }
         var (_, rNames, sNames) = ExtractDirectPools(cands, smartRegions);
         var prep = PolicyGroupNormalizer.PrepareSourcePolicyGroups(useBuiltinRules || policyGroups == null ? [] : policyGroups,
             [.. cands.Select(static c => c.EffectiveName)], hasProxyProviders ? ["__prov__"] : []);
         var res = ResolveChainedCandidates(cands, prep, null,
             rNames.Count > 0 || hasProxyProviders, sNames.Count > 0 || hasProxyProviders, rNames.Count > 0 || hasProxyProviders);
-        foreach (var (node, eff, dp) in cands)
-            if (dp != null && !res.ValidPrefixes.ContainsKey(eff)) { invalid.Add(eff); if (!string.IsNullOrEmpty(node.Name)) invalid.Add(node.Name); }
+        foreach (var (node, eff, dp) in cands) {
+            if (dp == null || res.ValidPrefixes.ContainsKey(eff)) continue;
+            invalid.Add(eff);
+            if (!string.IsNullOrEmpty(node.Name)) invalid.Add(node.Name);
+        }
         return invalid;
     }
 
     public static BuiltCoreConfig Build(HydratedSubscription profile, CoreConfigBuildOptions options) {
-        var s = options.Settings; var cands = new List<(ProxyNode Node, string EffectiveName, string? Dialer)>(profile.Nodes.Count);
-        int dropped = 0, incompat = 0; HashSet<string> incompatReasons = new(OrdCmp), used = new(profile.Nodes.Count, OrdCmp);
+        var s = options.Settings;
+        var cands = new List<(ProxyNode Node, string EffectiveName, string? Dialer)>(profile.Nodes.Count);
+        int dropped = 0, incompat = 0;
+        HashSet<string> incompatReasons = new(OrdCmp), used = new(profile.Nodes.Count, OrdCmp);
         Dictionary<string, int> nextSfx = new(profile.Nodes.Count, OrdCmp);
-        foreach (var n in profile.Nodes)
-            if (!IsNodeSupported(n, out var r, options.SupportsHalo)) { dropped++; incompat++; if (!string.IsNullOrEmpty(r)) incompatReasons.Add(r); }
-            else if (!CanEmitNode(n)) dropped++;
-            else cands.Add((n, AllocateUniqueNodeName(string.IsNullOrWhiteSpace(n.Name) ? "node" : n.Name, used, nextSfx), ExtractDialerProxy(n)));
+        foreach (var n in profile.Nodes) {
+            if (!IsNodeSupported(n, out var r, options.SupportsHalo)) {
+                dropped++; incompat++;
+                if (!string.IsNullOrEmpty(r)) incompatReasons.Add(r);
+            } else if (!CanEmitNode(n)) dropped++;
+            else {
+                var effName = AllocateUniqueNodeName(string.IsNullOrWhiteSpace(n.Name) ? "node" : n.Name, used, nextSfx);
+                cands.Add((n, effName, ExtractDialerProxy(n)));
+            }
+        }
         var proxyProviders = ProxyProviderValidator.NormalizeProxyProviders(profile.ClashProxyProviders);
         var providerNames = proxyProviders.Keys.ToList();
         var (directEntries, routableNames, smartNames) = ExtractDirectPools(cands, s.SmartRegions);
@@ -493,11 +635,15 @@ public static class CoreConfigBuilder {
 
         var entries = new List<(ProxyNode Node, string EffectiveName)>(cands.Count);
         HashSet<string> validChainedSet = new(OrdCmp);
-        foreach (var c in cands)
+        foreach (var c in cands) {
             if (c.Dialer == null) entries.Add((c.Node, c.EffectiveName));
-            else if (chainRes.ValidPrefixes.ContainsKey(c.EffectiveName))
-                { entries.Add((c.Node, c.EffectiveName)); validChainedSet.Add(c.EffectiveName); }
-            else { dropped++; incompat++; incompatReasons.Add("dialer-proxy-invalid"); }
+            else if (chainRes.ValidPrefixes.ContainsKey(c.EffectiveName)) {
+                entries.Add((c.Node, c.EffectiveName)); validChainedSet.Add(c.EffectiveName);
+            } else {
+                dropped++; incompat++;
+                incompatReasons.Add("dialer-proxy-invalid");
+            }
+        }
         var proxyNames = entries.Select(static e => e.EffectiveName).ToList();
         if (proxyNames.Count == 0 && providerNames.Count == 0) {
             var isEn = EqI(s.Language, "en");
@@ -514,8 +660,9 @@ public static class CoreConfigBuilder {
             && defProxy is not (AC.AutoGroup or AC.SmartGroup or AC.FallbackGroup or "DIRECT")
             && entries.Any(e => !string.IsNullOrEmpty(e.Node.CustomNodeId) && Eq(e.EffectiveName, defProxy));
         List<string> publicRoutableNames;
-        if (validChainedSet.Count == 0) publicRoutableNames = routableNames;
-        else {
+        if (validChainedSet.Count == 0) {
+            publicRoutableNames = routableNames;
+        } else {
             var publicRout = entries.Where(static e => !PolicyGroupNormalizer.IsInfoPseudoNodeName(e.EffectiveName)).ToList();
             if (publicRout.Count == 0) publicRout = entries;
             publicRoutableNames = [.. publicRout.Select(static e => e.EffectiveName)];
@@ -528,9 +675,10 @@ public static class CoreConfigBuilder {
         var sourceGroups = PolicyGroupNormalizer.ApplySourceGroupSelections(
             prepGroups, proxyNames, s.RuleGroupSelections, chainRes.TransitGroups, validChainedSet, inferredModes);
         Dictionary<string, string>? sourceTerm = null;
-        if (localTakeover) foreach (var sg in sourceGroups)
-            if (sg.Type == "select" && sg.Default is "direct" or "reject")
-                (sourceTerm ??= new(OrdCmp))[sg.Name] = sg.Default == "direct" ? "DIRECT" : "REJECT";
+        if (localTakeover)
+            foreach (var sg in sourceGroups)
+                if (sg.Type == "select" && sg.Default is "direct" or "reject")
+                    (sourceTerm ??= new(OrdCmp))[sg.Name] = sg.Default == "direct" ? "DIRECT" : "REJECT";
         var routing = PrepareRoutingContext(profile, s, proxyNames, providerNames, prepGroups, effOv, localTakeover, sourceTerm);
         Dictionary<string, string> rawDialNames = new(validChainedSet.Count, OrdCmp);
         foreach (var e in entries)
@@ -552,29 +700,38 @@ public static class CoreConfigBuilder {
         var (tunInet4, fakeIpRange) = s.EnableTun ? SystemIntegration.TunAdapterService.ResolveAvailableTunSubnet()
             : ("198.18.0.1/30", "198.18.0.1/16");
         var outIpVer = EqI(s.DnsStrategy, "ipv4_only") ? "ipv4" : !ipv6 ? null : s.DnsStrategy.ToLowerInvariant() switch {
-            "prefer_ipv6" => "ipv6-prefer", "ipv6_only" => "ipv6", "prefer_ipv4" => "ipv4-prefer", _ => null };
+            "prefer_ipv6" => "ipv6-prefer", "ipv6_only" => "ipv6", "prefer_ipv4" => "ipv4-prefer", _ => null
+        };
 
         var estCap = 8192 + entries.Count * 240 + rules.Count * 50;
-        var buf = t_yamlBuf ??= new ArrayBufferWriter<char>(estCap); buf.ResetWrittenCount();
+        var buf = t_yamlBuf ??= new ArrayBufferWriter<char>(estCap);
+        buf.ResetWrittenCount();
         if (buf.FreeCapacity < estCap) buf.GetSpan(estCap);
         try {
             var w = new YamlWriter(buf);
             var mode = s.ClashMode is "global" or "direct" ? s.ClashMode : "rule";
-            w.Raw(string.Create(Inv, $"mixed-port: {s.MixedPort}\nallow-lan: false\nmode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
+            w.Raw(string.Create(Inv,
+                $"mixed-port: {s.MixedPort}\nallow-lan: false\nmode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
                 $"ipv6: {(ipv6 ? "true" : "false")}\nfind-process-mode: {(hasProc ? "strict" : "'off'")}\n{StaticCoreDefaultsYaml}"));
-            w.Prop("external-controller", $"127.0.0.1:{s.ClashApiPort}"); w.Opt("secret", options.ClashApiSecret);
+            w.Prop("external-controller", $"127.0.0.1:{s.ClashApiPort}");
+            w.Opt("secret", options.ClashApiSecret);
             WriteProfileAndSnifferSection(w, s);
             if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s);
             var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
             if (profileHosts is { Count: > 0 }) WriteHostsSection(w, profileHosts);
             BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
                 profileHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
-            if (entries.Count == 0) w.Raw("proxies: []\n");
-            else { var pw = w.Sub("proxies");
+            if (entries.Count == 0) {
+                w.Raw("proxies: []\n");
+            } else {
+                var pw = w.Sub("proxies");
                 foreach (var (node, eff) in entries)
-                    WriteProxyEntry(pw, node, rawDialNames.TryGetValue(eff, out var rawName) ? rawName : eff, outIpVer); }
-            if (proxyProviders.Count > 0)
-                { var pp = w.Sub("proxy-providers"); foreach (var (name, def) in proxyProviders) pp.Sub(name).JsonDict(def); }
+                    WriteProxyEntry(pw, node, rawDialNames.TryGetValue(eff, out var rawName) ? rawName : eff, outIpVer);
+            }
+            if (proxyProviders.Count > 0) {
+                var pp = w.Sub("proxy-providers");
+                foreach (var (name, def) in proxyProviders) pp.Sub(name).JsonDict(def);
+            }
             WriteProxyGroupsSection(w.Sub("proxy-groups"), [defProxy, .. pm.Where(m => !Eq(m, defProxy))], routableNames, smartNames,
                 fbNames, providerNames, fbProviders, sourceGroups, synthRelays, publicRoutableNames, chainRes.TransitGroups,
                 validChainedSet, latencyUrl, s.SmartMode, options.KernelSmart, options.KernelSmartMode);
@@ -583,42 +740,63 @@ public static class CoreConfigBuilder {
                 foreach (var (name, rp) in routing.RuleProviders) {
                     var e = rpw.Sub(name);
                     e.Opts(("type", rp.Type), ("behavior", rp.Behavior), ("url", rp.Url), ("format", rp.Format), ("path", rp.Path));
-                    e.Opt("interval", rp.Interval); e.Opt("proxy", rp.Proxy);
+                    e.Opt("interval", rp.Interval);
+                    e.Opt("proxy", rp.Proxy);
                 }
             }
-            if (rules.Count == 0) w.Raw("rules: []\n"); else w.WriteRulesBatch(rules);
-            return new() { Yaml = new string(buf.WrittenSpan), GeneratedNodes = entries.Count, DroppedNodes = dropped,
+            if (rules.Count == 0) w.Raw("rules: []\n");
+            else w.WriteRulesBatch(rules);
+            return new() {
+                Yaml = new string(buf.WrittenSpan), GeneratedNodes = entries.Count, DroppedNodes = dropped,
                 IncompatibleNodes = incompat, IncompatibleReasons = [.. incompatReasons.OrderBy(static r => r, OrdCmp)],
                 GeneratedRules = rules.Count, Rules = rules, ExpandedGroups = sourceGroups,
-                EffectiveOverrides = routing.EffectiveOverrides, LocalNodeTakeover = localTakeover };
-        } finally { if (buf.Capacity > 4 * 1024 * 1024) t_yamlBuf = null; }
+                EffectiveOverrides = routing.EffectiveOverrides, LocalNodeTakeover = localTakeover
+            };
+        } finally {
+            if (buf.Capacity > 4 * 1024 * 1024) t_yamlBuf = null;
+        }
     }
 
     // --- Section Emitters ---
     private static void WriteHostsSection(YamlWriter w, IReadOnlyDictionary<string, List<string>> hosts) {
-        List<(string Key, List<string> Values)> deduped = []; Dictionary<string, int> idx = new(CiCmp);
-        foreach (var (rk, rv) in hosts) if (deduped.Count < 4096 && CleanToken(rk, 512) is { } k && rv is { Count: > 0 } &&
-            DistinctTrim(rv.Select(static v => CleanToken(v))) is { Count: > 0 } c) UpsertIndexed(deduped, idx, k, c);
+        List<(string Key, List<string> Values)> deduped = [];
+        Dictionary<string, int> idx = new(CiCmp);
+        foreach (var (rk, rv) in hosts)
+            if (deduped.Count < 4096 && CleanToken(rk, 512) is { } k && rv is { Count: > 0 }
+                && DistinctTrim(rv.Select(static v => CleanToken(v))) is { Count: > 0 } c)
+                UpsertIndexed(deduped, idx, k, c);
         if (deduped.Count == 0) return;
-        var hw = w.Sub("hosts"); foreach (var (k, v) in deduped) if (v.Count == 1) hw.Prop(k, v[0]); else hw.Seq(k, v);
+        var hw = w.Sub("hosts");
+        foreach (var (k, v) in deduped) {
+            if (v.Count == 1) hw.Prop(k, v[0]);
+            else hw.Seq(k, v);
+        }
     }
+
     private static string ToFakeIpFilterToken(string d) =>
-        d.StartsWith("+.", Ord) || d.StartsWith("*.", Ord) || d.Contains('*') ? d
-        : d.StartsWith('.') ? $"+{d}" : $"+.{d}";
+        d.StartsWith("+.", Ord) || d.StartsWith("*.", Ord) || d.Contains('*') ? d : d.StartsWith('.') ? $"+{d}" : $"+.{d}";
+
     private static void WriteProfileAndSnifferSection(YamlWriter w, AppSettings s) {
-        if (!s.EnableTun || (s.TunBypassLan && s.TunBypassCidrs.Count == 0 && s.TunBypassDomains.Count == 0))
-            { w.Raw(StaticProfileAndSnifferYaml); return; }
+        if (!s.EnableTun || (s.TunBypassLan && s.TunBypassCidrs.Count == 0 && s.TunBypassDomains.Count == 0)) {
+            w.Raw(StaticProfileAndSnifferYaml);
+            return;
+        }
         w.Raw(StaticProfileAndSnifferHeadYaml);
-        foreach (var d in AppStore.NormalizeTunBypassDomains(s.TunBypassDomains))
-            { w.Raw("    - "); w.WriteScalar(ToFakeIpFilterToken(d)); w.Raw("\n"); }
+        foreach (var d in AppStore.NormalizeTunBypassDomains(s.TunBypassDomains)) {
+            w.Raw("    - ");
+            w.WriteScalar(ToFakeIpFilterToken(d));
+            w.Raw("\n");
+        }
         var skipBase = s.TunBypassLan ? FullSkipCidrs : LoopbackSkipCidrs;
         w.Indented().Seq("skip-dst-address", DistinctTrim(skipBase.Concat(AppStore.NormalizeTunBypassCidrs(s.TunBypassCidrs))));
     }
+
     private static void WriteTunSection(YamlWriter w, string inet4, bool ipv6, AppSettings s) {
         var tw = w.Sub("tun");
         tw.Raw(string.Create(Inv, $"  enable: true\n  device: {AC.TunDeviceName}\n  stack: {AC.NormalizeTunStack(s.TunStack)}\n" +
             $"  mtu: {AC.NormalizeTunMtu(s.TunMtu)}\n"));
-        tw.Seq("inet4-address", [inet4]); if (ipv6) tw.Seq("inet6-address", ["fdfe:dcba:9876::1/126"]);
+        tw.Seq("inet4-address", [inet4]);
+        if (ipv6) tw.Seq("inet6-address", ["fdfe:dcba:9876::1/126"]);
         tw.Raw($"  auto-route: {(s.TunAutoRoute ? "true" : "false")}\n" +
                $"  strict-route: {(s.TunStrictRoute ? "true" : "false")}\n" +
                $"  auto-detect-interface: {(s.TunAutoDetectInterface ? "true" : "false")}\n" +
@@ -627,35 +805,46 @@ public static class CoreConfigBuilder {
 
     private static void WriteProxyEntry(YamlWriter proxiesW, ProxyNode n, string effectiveName, string? outIpVer) {
         static int? Dur(string? s) => PolicyGroupNormalizer.ParseDurationSeconds(s);
-        var t = NormalizeProxyType(n); var p = proxiesW.SeqObj("name", effectiveName);
+        var t = NormalizeProxyType(n);
+        var p = proxiesW.SeqObj("name", effectiveName);
         if (n.RawProxy is { Count: > 0 }) {
             var hasRel = t == "vless" && TryReadReality(n, out _, out _, out _);
             var forceTls = EqI(ExtractNodeStr(n, "type", n.Type), "https") || hasRel;
-            p.Prop("type", t); p.Prop("server", n.Server); p.Prop("port", n.Port);
+            p.Prop("type", t); p.Prop("server", n.Server);
+            p.Prop("port", n.Port);
             bool hasRelOpts = false, hasFp = false, hasIp = false, hasHaloUdp = false;
             void EmitProp(YamlWriter pw, string k, JsonElement v) {
                 if (v.ValueKind is JK.Null or JK.Undefined || (v.ValueKind == JK.String && string.IsNullOrEmpty(v.GetString()))) return;
-                if (k.Length is 3 or 4 or 6 or 12 && (EqI(k, "name") || EqI(k, "type") || EqI(k, "server") || EqI(k, "port") ||
-                    EqI(k, "dialer-proxy") || EqI(k, "detour") || (forceTls && EqI(k, "tls")))) return;
+                if (k.Length is 3 or 4 or 6 or 12 && (EqI(k, "name") || EqI(k, "type") || EqI(k, "server") || EqI(k, "port")
+                    || EqI(k, "dialer-proxy") || EqI(k, "detour") || (forceTls && EqI(k, "tls"))))
+                    return;
                 if (t == "vless" && !hasRel && k.Length == 12 && EqI(k, "reality-opts")) return;
-                if (k.Length == 15 && EqI(k, "packet-encoding"))
-                    { if (v.ValueKind == JK.String) pw.Opt("packet-encoding", NormalizePacketEncodingValue(v.GetString())); return; }
-                if (t == "anytls" && k.Length is 27 or 20 &&
-                    (EqI(k, "idle-session-check-interval") || EqI(k, "idle-session-timeout"))) {
+                if (k.Length == 15 && EqI(k, "packet-encoding")) {
+                    if (v.ValueKind == JK.String) pw.Opt("packet-encoding", NormalizePacketEncodingValue(v.GetString()));
+                    return;
+                }
+                if (t == "anytls" && k.Length is 27 or 20 && (EqI(k, "idle-session-check-interval") || EqI(k, "idle-session-timeout"))) {
                     if (v.ValueKind is JK.String or JK.Number && Dur(ClashYamlParser.ScalarStr(v)) is > 0 and var sv)
                         pw.Prop(k.Length == 27 ? "idle-session-check-interval" : "idle-session-timeout", sv);
-                    return; }
+                    return;
+                }
                 if (t == "halo") {
                     if (EqI(k, "password") || EqI(k, "obfs-password")) {
-                        if (ClashYamlParser.ScalarStr(v) is { Length: > 0 } qv) pw.PropQuoted(k, qv); return; }
+                        if (ClashYamlParser.ScalarStr(v) is { Length: > 0 } qv) pw.PropQuoted(k, qv);
+                        return;
+                    }
                     if (EqI(k, "flow") && v.ValueKind == JK.String) { pw.Prop("flow", NormalizeHaloFlow(v.GetString())); return; }
                     if (EqI(k, "network") && v.ValueKind == JK.String) {
-                        pw.Prop("network", NormalizeHaloNetwork(v.GetString(), ExtractNodeStr(n, "flow", n.Flow))); return; }
-                    if (EqI(k, "udp-relay-mode") && v.ValueKind == JK.String)
-                        { hasHaloUdp = true; pw.Prop("udp-relay-mode", NormalizeHaloUdpRelayMode(v.GetString())); return; }
+                        pw.Prop("network", NormalizeHaloNetwork(v.GetString(), ExtractNodeStr(n, "flow", n.Flow))); return;
+                    }
+                    if (EqI(k, "udp-relay-mode") && v.ValueKind == JK.String) {
+                        hasHaloUdp = true;
+                        pw.Prop("udp-relay-mode", NormalizeHaloUdpRelayMode(v.GetString())); return;
+                    }
                     if (EqI(k, "udp_relay_mode")) return;
-                    if (EqI(k, "h2-opts") && !(v.ValueKind == JK.Object && v.TryGetProperty("path", out var pe) &&
-                        pe.ValueKind == JK.String && pe.GetString()?.Trim() is { Length: > 0 } rhp && rhp != "/")) return;
+                    if (EqI(k, "h2-opts") && !(v.ValueKind == JK.Object && v.TryGetProperty("path", out var pe)
+                        && pe.ValueKind == JK.String && pe.GetString()?.Trim() is { Length: > 0 } rhp && rhp != "/"))
+                        return;
                 }
                 if (k.Length == 12 && EqI(k, "reality-opts")) hasRelOpts = true;
                 else if (k.Length == 18 && EqI(k, "client-fingerprint")) hasFp = true;
@@ -666,61 +855,114 @@ public static class CoreConfigBuilder {
             else foreach (var (k, v) in DedupeJsonProps(n.RawProxy)) EmitProp(p, k, v);
             if (t == "halo" && !hasHaloUdp && !string.IsNullOrWhiteSpace(n.UdpRelayMode))
                 p.Prop("udp-relay-mode", NormalizeHaloUdpRelayMode(n.UdpRelayMode));
-            if (forceTls) p.Prop("tls", true); if (hasRelOpts && !hasFp) p.Prop("client-fingerprint", "chrome");
-            if (!string.IsNullOrEmpty(outIpVer) && !hasIp) p.Prop("ip-version", outIpVer); return;
+            if (forceTls) p.Prop("tls", true);
+            if (hasRelOpts && !hasFp) p.Prop("client-fingerprint", "chrome");
+            if (!string.IsNullOrEmpty(outIpVer) && !hasIp) p.Prop("ip-version", outIpVer);
+            return;
         }
-        p.Prop("server", n.Server); p.Prop("port", n.Port); p.Prop("type", t); var needFp = false;
+        p.Prop("server", n.Server); p.Prop("port", n.Port);
+        p.Prop("type", t);
+        var needFp = false;
         switch (t) {
-            case "ss": p.Opts(("cipher", n.Cipher), ("password", n.Password), ("plugin", n.Plugin));
-                if (n.PluginOpts is { Count: > 0 }) p.Sub("plugin-opts").JsonDict(n.PluginOpts); p.Opt("udp", n.Udp); break;
-            case "vmess": p.Opt("uuid", n.Uuid); p.Prop("alterId", n.AlterId ?? 0); p.Prop("cipher", Or(n.Cipher, "auto"));
-                WriteTls(p, n, "servername", true, true, n.Tls == true); break;
-            case "vless": var rel = !string.IsNullOrWhiteSpace(n.Reality?.PublicKey);
+            case "ss":
+                p.Opts(("cipher", n.Cipher), ("password", n.Password), ("plugin", n.Plugin));
+                if (n.PluginOpts is { Count: > 0 }) p.Sub("plugin-opts").JsonDict(n.PluginOpts);
+                p.Opt("udp", n.Udp);
+                break;
+            case "vmess":
+                p.Opt("uuid", n.Uuid); p.Prop("alterId", n.AlterId ?? 0);
+                p.Prop("cipher", Or(n.Cipher, "auto")); WriteTls(p, n, "servername", true, true, n.Tls == true);
+                break;
+            case "vless": {
+                var rel = !string.IsNullOrWhiteSpace(n.Reality?.PublicKey);
                 p.Opts(("uuid", n.Uuid), ("flow", n.Flow), ("packet-encoding", NormalizePacketEncodingValue(n.PacketEncoding)));
                 WriteTls(p, n, "servername", true, false, n.Tls == true || rel);
-                if (rel) { p.Sub("reality-opts").Opts(("public-key", n.Reality!.PublicKey!.Trim()),
-                    ("short-id", n.Reality.ShortId?.Trim())); needFp = string.IsNullOrEmpty(n.ClientFingerprint); }
-                WriteTransport(p, n); break;
-            case "trojan": p.Opt("password", n.Password); WriteTls(p, n, "sni", true, true); break;
-            case "hysteria2": p.Opts(("password", n.Password), ("obfs", n.Obfs), ("obfs-password", n.ObfsPassword));
-                WriteTls(p, n, "sni", false, false); p.Opts(("up", n.Up), ("down", n.Down)); break;
-            case "anytls": p.Opt("password", n.Password); WriteTls(p, n, "sni", true, false);
+                if (rel) {
+                    p.Sub("reality-opts").Opts(("public-key", n.Reality!.PublicKey!.Trim()), ("short-id", n.Reality.ShortId?.Trim()));
+                    needFp = string.IsNullOrEmpty(n.ClientFingerprint);
+                }
+                WriteTransport(p, n);
+                break;
+            }
+            case "trojan":
+                p.Opt("password", n.Password); WriteTls(p, n, "sni", true, true);
+                break;
+            case "hysteria2":
+                p.Opts(("password", n.Password), ("obfs", n.Obfs), ("obfs-password", n.ObfsPassword));
+                WriteTls(p, n, "sni", false, false);
+                p.Opts(("up", n.Up), ("down", n.Down));
+                break;
+            case "anytls":
+                p.Opt("password", n.Password); WriteTls(p, n, "sni", true, false);
                 p.Opt("idle-session-check-interval", Dur(n.IdleCheck)); p.Opt("idle-session-timeout", Dur(n.IdleTimeout));
-                p.Opt("min-idle-session", n.MinIdleSession); p.Opt("udp", n.Udp); break;
-            case "tuic": p.Opts(("uuid", n.Uuid), ("password", n.Password), ("congestion-controller", Or(n.CongestionControl, "bbr")),
-                    ("udp-relay-mode", Or(n.UdpRelayMode, "native"))); WriteTls(p, n, "sni", false, false); break;
-            case "halo":
-                var hf = NormalizeHaloFlow(n.Flow); p.OptQuoted("password", n.Password); p.Opt("sni", n.Servername);
+                p.Opt("min-idle-session", n.MinIdleSession); p.Opt("udp", n.Udp);
+                break;
+            case "tuic":
+                p.Opts(("uuid", n.Uuid), ("password", n.Password), ("congestion-controller", Or(n.CongestionControl, "bbr")),
+                    ("udp-relay-mode", Or(n.UdpRelayMode, "native")));
+                WriteTls(p, n, "sni", false, false);
+                break;
+            case "halo": {
+                var hf = NormalizeHaloFlow(n.Flow);
+                p.OptQuoted("password", n.Password); p.Opt("sni", n.Servername);
                 p.Prop("network", NormalizeHaloNetwork(n.Network, hf)); p.Prop("flow", hf);
                 p.Prop("udp-relay-mode", NormalizeHaloUdpRelayMode(n.UdpRelayMode));
                 if (n.Alpn is { Count: > 0 }) p.Seq("alpn", n.Alpn);
                 p.Opt("udp", n.Udp); p.Opt("skip-cert-verify", n.SkipCertVerify);
                 if (n.PortHopInterval is >= 0 and var phi) p.Prop("port-hop-interval", phi);
-                if (n.H2Opts?.Path?.Trim() is { Length: > 0 } hp && hp != "/")
-                    { var h2 = p.Sub("h2-opts"); h2.Prop("path", hp); if (n.H2Opts.Host is { Count: > 0 } hh) h2.Seq("host", hh); }
-                if (!string.IsNullOrWhiteSpace(n.Obfs) && !string.IsNullOrWhiteSpace(n.ObfsPassword))
-                    { p.Prop("obfs", n.Obfs.Trim().ToLowerInvariant()); p.PropQuoted("obfs-password", n.ObfsPassword); }
+                if (n.H2Opts?.Path?.Trim() is { Length: > 0 } hp && hp != "/") {
+                    var h2 = p.Sub("h2-opts");
+                    h2.Prop("path", hp);
+                    if (n.H2Opts.Host is { Count: > 0 } hh) h2.Seq("host", hh);
+                }
+                if (!string.IsNullOrWhiteSpace(n.Obfs) && !string.IsNullOrWhiteSpace(n.ObfsPassword)) {
+                    p.Prop("obfs", n.Obfs.Trim().ToLowerInvariant()); p.PropQuoted("obfs-password", n.ObfsPassword);
+                }
                 break;
-            case "socks5" or "http": p.Opts(("username", n.Username), ("password", n.Password));
+            }
+            case "socks5" or "http":
+                p.Opts(("username", n.Username), ("password", n.Password));
                 if (t == "socks5") p.Opt("udp", n.Udp);
-                else { p.Opt("tls", EqI(n.Type, "https") || n.Tls == true ? true : n.Tls); p.Opt("sni", n.Servername);
-                    p.Opt("skip-cert-verify", n.SkipCertVerify); } break;
+                else {
+                    p.Opt("tls", EqI(n.Type, "https") || n.Tls == true ? true : n.Tls);
+                    p.Opt("sni", n.Servername); p.Opt("skip-cert-verify", n.SkipCertVerify);
+                }
+                break;
         }
-        if (needFp) p.Prop("client-fingerprint", "chrome"); p.Opt("ip-version", outIpVer);
+        if (needFp) p.Prop("client-fingerprint", "chrome");
+        p.Opt("ip-version", outIpVer);
     }
 
     private static void WriteTls(YamlWriter p, ProxyNode n, string sniKey, bool fp, bool transport, bool? tls = null) {
-        p.Opt("tls", tls); p.Opt(sniKey, n.Servername); if (n.Alpn is { Count: > 0 }) p.Seq("alpn", n.Alpn);
-        if (fp) p.Opt("client-fingerprint", n.ClientFingerprint); p.Opt("skip-cert-verify", n.SkipCertVerify);
+        p.Opt("tls", tls);
+        p.Opt(sniKey, n.Servername);
+        if (n.Alpn is { Count: > 0 }) p.Seq("alpn", n.Alpn);
+        if (fp) p.Opt("client-fingerprint", n.ClientFingerprint);
+        p.Opt("skip-cert-verify", n.SkipCertVerify);
         if (transport) WriteTransport(p, n);
     }
+
     private static void WriteTransport(YamlWriter p, ProxyNode n) {
         p.Prop("network", Or(n.Network, "tcp"));
-        if (n.WsOpts != null) { var ws = p.Sub("ws-opts"); ws.Prop("path", Or(n.WsOpts.Path, "/"));
-            if (n.WsOpts.Headers is { Count: > 0 } hs) { var hw = ws.Sub("headers"); foreach (var (k, v) in hs) hw.Prop(k, v); } }
-        if (n.H2Opts != null) { var path = Or(n.H2Opts.Path, "/"); var isHttp = EqI(n.Network, "http");
-            var sub = p.Sub(isHttp ? "http-opts" : "h2-opts"); if (isHttp) sub.Seq("path", [path]); else sub.Prop("path", path);
-            if (n.H2Opts.Host is { Count: > 0 } h) { if (isHttp) sub.Sub("headers").Seq("Host", h); else sub.Seq("host", h); } }
+        if (n.WsOpts != null) {
+            var ws = p.Sub("ws-opts");
+            ws.Prop("path", Or(n.WsOpts.Path, "/"));
+            if (n.WsOpts.Headers is { Count: > 0 } hs) {
+                var hw = ws.Sub("headers");
+                foreach (var (k, v) in hs) hw.Prop(k, v);
+            }
+        }
+        if (n.H2Opts != null) {
+            var path = Or(n.H2Opts.Path, "/");
+            var isHttp = EqI(n.Network, "http");
+            var sub = p.Sub(isHttp ? "http-opts" : "h2-opts");
+            if (isHttp) sub.Seq("path", [path]);
+            else sub.Prop("path", path);
+            if (n.H2Opts.Host is { Count: > 0 } h) {
+                if (isHttp) sub.Sub("headers").Seq("Host", h);
+                else sub.Seq("host", h);
+            }
+        }
         if (n.GrpcOpts is { ServiceName.Length: > 0 }) p.Sub("grpc-opts").Prop("grpc-service-name", n.GrpcOpts.ServiceName);
         p.Opt("udp", n.Udp);
     }
@@ -733,24 +975,33 @@ public static class CoreConfigBuilder {
         string latencyUrl, string smartMode, bool kernelSmart, bool kernelSmartMode) {
         static YamlWriter Head(YamlWriter pg, string name, string type, IReadOnlyList<string>? proxies, IReadOnlyList<string>? prov) {
             var g = pg.SeqObj("name", name); g.Prop("type", type);
-            if (proxies is { Count: > 0 }) g.Seq("proxies", proxies); if (prov is { Count: > 0 }) g.Seq("use", prov); return g;
+            if (proxies is { Count: > 0 }) g.Seq("proxies", proxies);
+            if (prov is { Count: > 0 }) g.Seq("use", prov);
+            return g;
         }
-        static void Health(YamlWriter g, string url, int iv = 60, int to = 5000, bool lazy = true, int? maxFail = null)
-            { g.Prop("url", url); g.Prop("interval", iv); g.Prop("timeout", to); g.Prop("lazy", lazy);
-              g.Opt("max-failed-times", maxFail); }
-        static (bool Ok, bool Exp, Regex? Rx) PrepRx(string? p) { if (string.IsNullOrEmpty(p)) return (false, false, null);
+        static void Health(YamlWriter g, string url, int iv = 60, int to = 5000, bool lazy = true, int? maxFail = null) {
+            g.Prop("url", url); g.Prop("interval", iv);
+            g.Prop("timeout", to); g.Prop("lazy", lazy);
+            g.Opt("max-failed-times", maxFail);
+        }
+        static (bool Ok, bool Exp, Regex? Rx) PrepRx(string? p) {
+            if (string.IsNullOrEmpty(p)) return (false, false, null);
             try { return (true, HasUnsupportedRustRegexSyntax(p), new(p, RegexOptions.CultureInvariant, RxTimeout)); }
-            catch { return (false, true, null); } }
+            catch { return (false, true, null); }
+        }
         Head(pg, AC.ProxyGroup, "select", manualProxies, providerNames);
-        Head(pg, AC.GlobalGroup, "select", [AC.ProxyGroup], null); Head(pg, AC.AutoGroup, "select", proxyNames, providerNames);
+        Head(pg, AC.GlobalGroup, "select", [AC.ProxyGroup], null);
+        Head(pg, AC.AutoGroup, "select", proxyNames, providerNames);
         var sm = Head(pg, AC.SmartGroup, kernelSmart ? "smart" : "select", smartNames, providerNames);
         if (kernelSmart) { Health(sm, latencyUrl); if (kernelSmartMode) sm.Prop("mode", smartMode); }
         Health(Head(pg, AC.FallbackGroup, "fallback", fallbackNames, fallbackProviders), latencyUrl, maxFail: 2);
         foreach (var (rName, rHops) in synthRelays) Head(pg, rName, "relay", rHops, null);
         var srcGrpSet = transitGroups.Count > 0 ? sourceGroups.Select(static s => s.Name).ToHashSet(OrdCmp) : null;
         foreach (var sg in sourceGroups) {
-            var (fOk, fExp, fRx) = PrepRx(sg.Filter); var (eOk, eExp, eRx) = PrepRx(sg.ExcludeFilter);
-            var isTr = transitGroups.Contains(sg.Name); var hasIncAll = sg.IncludeAll == true || sg.IncludeAllProxies == true;
+            var (fOk, fExp, fRx) = PrepRx(sg.Filter);
+            var (eOk, eExp, eRx) = PrepRx(sg.ExcludeFilter);
+            var isTr = transitGroups.Contains(sg.Name);
+            var hasIncAll = sg.IncludeAll == true || sg.IncludeAllProxies == true;
             var needExp = fExp || eExp || (synthRelays.Count > 0 && hasIncAll);
             List<string> mapped = [.. sg.Members.Select(static m => m == "direct" ? "DIRECT" : m == "reject" ? "REJECT" : m)
                 .Where(m => !isTr || (!Eq(m, AC.ProxyGroup) && !chainedNames.Contains(m)
@@ -760,7 +1011,8 @@ public static class CoreConfigBuilder {
                 var pool = isTr ? proxyNames : publicRoutableNames;
                 mapped = [.. (incAllExp ? mapped.Concat(pool).Distinct(OrdCmp) : mapped).Where(c => {
                     try { return (fRx == null || fRx.IsMatch(c)) && (eRx == null || !eRx.IsMatch(c)); }
-                    catch (RegexMatchTimeoutException) { return true; } })];
+                    catch (RegexMatchTimeoutException) { return true; }
+                })];
                 if (mapped.Count == 0 && !(sg.Providers?.Count > 0) && sg.IncludeAllProviders != true) mapped.Add(AC.AutoGroup);
             }
             if (sg.Type == "select")
@@ -768,14 +1020,17 @@ public static class CoreConfigBuilder {
                     : (ReadOnlySpan<string>)[AC.ProxyGroup, "DIRECT", "REJECT"])
                     if (!mapped.Contains(st, OrdCmp)) mapped.Add(st);
             var g = Head(pg, sg.Name, sg.Type, mapped, sg.Providers);
-            if (!incAllExp) { g.Opt("include-all", sg.IncludeAll == true ? true : null);
-                g.Opt("include-all-proxies", sg.IncludeAllProxies == true ? true : null); }
+            if (!incAllExp) {
+                g.Opt("include-all", sg.IncludeAll == true ? true : null);
+                g.Opt("include-all-proxies", sg.IncludeAllProxies == true ? true : null);
+            }
             if ((incAllExp && sg.IncludeAll == true && providerNames.Count > 0) || sg.IncludeAllProviders == true)
                 g.Prop("include-all-providers", true);
             g.Opts(("filter", !fExp && fOk ? sg.Filter : null), ("exclude-filter", !eExp && eOk ? sg.ExcludeFilter : null),
                 ("exclude-type", sg.ExcludeType), ("expected-status", sg.ExpectedStatus),
                 ("empty-fallback", sg.EmptyFallback), ("icon", sg.Icon));
-            if (sg.DisableUdp == true) g.Prop("disable-udp", true); if (sg.Hidden == true) g.Prop("hidden", true);
+            if (sg.DisableUdp == true) g.Prop("disable-udp", true);
+            if (sg.Hidden == true) g.Prop("hidden", true);
             if (sg.Type is "select" or "relay") continue;
             Health(g, Or(sg.Url, latencyUrl), sg.Interval ?? 60, sg.Timeout ?? 5000, sg.Lazy ?? true, sg.MaxFailedTimes);
             if (sg.Type == "url-test") g.Opt("tolerance", sg.Tolerance);
@@ -794,12 +1049,17 @@ public static class CoreConfigBuilder {
         public bool MatchesAnyDomain(string domain) => Entries.Any(e => MatchSpecificity(e.Parts, domain) > 0);
         public (bool Matched, bool AllSelf) InspectBootstrap(string host, HashSet<string> selfSet) {
             bool m = false, ns = false;
-            foreach (var (_, parts, srvs) in Entries) if (MatchSpecificity(parts, host) > 0)
-                { m = true; ns |= srvs.Any(s => ParseDnsEndpoint(s).Host is { Length: > 0 } h && !selfSet.Contains(h)); }
+            foreach (var (_, parts, srvs) in Entries) {
+                if (MatchSpecificity(parts, host) <= 0) continue;
+                m = true;
+                ns |= srvs.Any(s => ParseDnsEndpoint(s).Host is { Length: > 0 } h && !selfSet.Contains(h));
+            }
             return (m, m && !ns);
         }
         public List<string>? FindBestMatch(string primary, string canonical) {
-            List<string>? best = null; int bestSc = 0; var chk = !EqI(canonical, primary);
+            List<string>? best = null;
+            int bestSc = 0;
+            var chk = !EqI(canonical, primary);
             foreach (var (_, parts, srvs) in Entries)
                 if (Math.Max(MatchSpecificity(parts, primary), chk ? MatchSpecificity(parts, canonical) : 0) is var sc && sc > bestSc)
                     (bestSc, best) = (sc, srvs);
@@ -827,18 +1087,21 @@ public static class CoreConfigBuilder {
             s.EnableTun ? tun : DistinctTrim(hp ? [.. b, "system"] : ["system", .. b]);
         var useProf = s.UseProfileDns && profileDns is { HasAnyEffectiveEntries: true };
         var listenPort = useProf && !string.IsNullOrWhiteSpace(profileDns!.Listen) ? ParseDnsEndpoint(profileDns.Listen).Port : null;
-        bool UsableTok(string t) => (hasGeoData || !t.StartsWith("geosite:", Ci)) &&
-            (!t.StartsWith("rule-set:", Ci) || routing.AvailableRuleProviders.Contains(t[9..].Trim()));
+        bool UsableTok(string t) => (hasGeoData || !t.StartsWith("geosite:", Ci))
+            && (!t.StartsWith("rule-set:", Ci) || routing.AvailableRuleProviders.Contains(t[9..].Trim()));
         List<string> SanList(IEnumerable<string>? raw) => !useProf || raw == null ? [] : DistinctTrim(raw.Select(x =>
-            CleanToken(x, 1024) is { } e && NormDnsScheme(e) is { Length: > 0 } sch && !(s.EnableTun && EqI(sch, "system")) &&
-            !IsSelfDns(sch, listenPort) ? NormDnsFragment(sch, detour, routing.EffectiveOverrides, routing.AvailableTargets,
+            CleanToken(x, 1024) is { } e && NormDnsScheme(e) is { Length: > 0 } sch && !(s.EnableTun && EqI(sch, "system"))
+            && !IsSelfDns(sch, listenPort) ? NormDnsFragment(sch, detour, routing.EffectiveOverrides, routing.AvailableTargets,
                 routing.ForceProxy, routing.SourceTerm) : null));
         PolicyTable SanPol(IReadOnlyDictionary<string, List<string>>? raw, Func<IEnumerable<string>, List<string>>? tx = null) {
-            PolicyTable dst = new(); if (!useProf || raw == null) return dst;
-            foreach (var (rk, rs) in raw) if (!string.IsNullOrWhiteSpace(rk) &&
-                SplitTrim(rk, ',').Where(t => UsableTok(t) && IsExplicitPolicy(t)).ToArray() is { Length: > 0 } u &&
-                (tx != null ? tx(SanList(rs)) : SanList(rs)) is { Count: > 0 } srvs) dst.Set(string.Join(',', u), srvs, preSplit: u);
-            return dst; }
+            PolicyTable dst = new();
+            if (!useProf || raw == null) return dst;
+            foreach (var (rk, rs) in raw)
+                if (!string.IsNullOrWhiteSpace(rk) && SplitTrim(rk, ',').Where(t => UsableTok(t) && IsExplicitPolicy(t)).ToArray()
+                    is { Length: > 0 } u && (tx != null ? tx(SanList(rs)) : SanList(rs)) is { Count: > 0 } srvs)
+                    dst.Set(string.Join(',', u), srvs, preSplit: u);
+            return dst;
+        }
         var profDef = SanList(profileDns?.DefaultNameserver);
         var profFake = useProf && profileDns!.FakeIpFilter != null ? DistinctTrim(
             profileDns.FakeIpFilter.Select(static t => CleanToken(t, 512)).Where(t => t != null && UsableTok(t))) : [];
@@ -854,13 +1117,21 @@ public static class CoreConfigBuilder {
                 if (unm && !unmappedTgts.Contains(seed, CiCmp)) unmappedTgts.Add(seed);
                 return;
             }
-            var (canon, chain, ips) = TraceHostChain(seed, hosts); var grp = self ? new HashSet<string>(chain, CiCmp) : null;
-            foreach (var d in chain) { if (set.Add(d)) list.Add(d); if (stat && ips != null) staticIpDoms.Add(d);
-                if (grp != null) if (selfGroups.TryGetValue(d, out var ex)) ex.UnionWith(grp); else selfGroups[d] = new(grp, CiCmp); }
+            var (canon, chain, ips) = TraceHostChain(seed, hosts);
+            var grp = self ? new HashSet<string>(chain, CiCmp) : null;
+            foreach (var d in chain) {
+                if (set.Add(d)) list.Add(d);
+                if (stat && ips != null) staticIpDoms.Add(d);
+                if (grp != null) {
+                    if (selfGroups.TryGetValue(d, out var ex)) ex.UnionWith(grp);
+                    else selfGroups[d] = new(grp, CiCmp);
+                }
+            }
             if (unm && ips == null && !unmappedTgts.Contains(canon, CiCmp)) unmappedTgts.Add(canon);
         }
         foreach (var seed in activeNodes.Where(static n => string.IsNullOrEmpty(n.CustomNodeId))
-            .Select(static n => NormDomain(n.Server)).OfType<string>().Distinct(CiCmp)) RecordChain(seed, nodeSet, nodeDoms, true);
+            .Select(static n => NormDomain(n.Server)).OfType<string>().Distinct(CiCmp))
+            RecordChain(seed, nodeSet, nodeDoms, true);
         foreach (var seed in hosts.Exact.Values.Concat(hosts.Wild.Select(static a => a.Target)).Distinct(CiCmp))
             RecordChain(seed, aliasSet, aliasDoms, false, unm: true);
 
@@ -868,33 +1139,39 @@ public static class CoreConfigBuilder {
         if (useProf && !s.EnableDnsOverride) {
             static bool IsDirectPriv(string srv) => !IsPublicDns(srv) && !IsProxyDetouredDnsServer(srv);
             string NormTgt(string srv) => NormPolicySrv(srv, detour, s.ClashMode);
-            void TrackHost(string srv)
-                { if (NormDomain(ParseDnsEndpoint(srv).Host) is { } h) RecordChain(h, privHostSet, privResHosts, true, self: true); }
+            void TrackHost(string srv) {
+                if (NormDomain(ParseDnsEndpoint(srv).Host) is { } h) RecordChain(h, privHostSet, privResHosts, true, self: true);
+            }
             var profProxy = SanList(profileDns!.ProxyServerNameserver);
             var privSrc = profProxy.Any(IsDirectPriv) ? profProxy
                 : SanList(profileDns.Nameserver).Concat(SanList(profileDns.DirectNameserver)).Concat(profDef);
             privNodeRes = DistinctTrim(privSrc.Where(IsDirectPriv).Select(static r => SetDnsDetour(r, "DIRECT", true)));
             foreach (var srv in privNodeRes) TrackHost(srv);
             foreach (var (k, parts, srvs) in SanPol(profileDns.ProxyServerNameserverPolicy, PreferPrivateDns).Entries) {
-                psPol.Set(k, srvs, preSplit: parts); tmPol.Set(k, srvs, preSplit: parts);
-                privFilterDoms.AddRange(parts); foreach (var srv in srvs) TrackHost(srv); }
+                psPol.Set(k, srvs, preSplit: parts);
+                tmPol.Set(k, srvs, preSplit: parts);
+                privFilterDoms.AddRange(parts);
+                foreach (var srv in srvs) TrackHost(srv);
+            }
             foreach (var (k, parts, srvs) in SanPol(profileDns.NameserverPolicy).Entries) {
                 var matchesNode = nodeDoms.Any(d => MatchSpecificity(parts, d) > 0);
                 if (srvs.Any(static srv => !IsPublicDns(srv))) privFilterDoms.AddRange(parts);
                 if (matchesNode || srvs.Any(IsDirectPriv)) {
                     foreach (var srv in srvs) TrackHost(srv);
-                    var dirSrvs = PreferPrivateDns(srvs); psPol.Set(k, dirSrvs, false, parts);
+                    var dirSrvs = PreferPrivateDns(srvs);
+                    psPol.Set(k, dirSrvs, false, parts);
                     tmPol.Set(k, matchesNode ? dirSrvs
                         : DistinctTrim(srvs.Where(static r => !IsPublicDns(r)).Select(NormTgt)), preSplit: parts);
+                } else if (DistinctTrim(srvs.Select(NormTgt)) is { Count: > 0 } norm) {
+                    tmPol.Set(k, norm, preSplit: parts);
                 }
-                else if (DistinctTrim(srvs.Select(NormTgt)) is { Count: > 0 } norm) tmPol.Set(k, norm, preSplit: parts);
             }
             if (privHostSet.Count > 0) nodeDoms.RemoveAll(privHostSet.Contains);
             if (privNodeRes.Count > 0) {
                 List<string> unm = [.. nodeDoms.Where(d => !staticIpDoms.Contains(d) && !psPol.MatchesAnyDomain(d))];
-                AddChunked(psPol, unm, privNodeRes); AddChunked(tmPol, unm, privNodeRes);
-                AddChunked(tmPol, [.. unmappedTgts.Where(d => !privHostSet.Contains(d) && !tmPol.MatchesAnyDomain(d))],
-                    privNodeRes, false);
+                AddChunked(psPol, unm, privNodeRes);
+                AddChunked(tmPol, unm, privNodeRes);
+                AddChunked(tmPol, [.. unmappedTgts.Where(d => !privHostSet.Contains(d) && !tmPol.MatchesAnyDomain(d))], privNodeRes, false);
             }
             if (privResHosts.Count > 0) {
                 var boot = DistinctTrim(profDef.Where(IsPureIpDns).Select(static r => SetDnsDetour(r, "DIRECT", true))
@@ -902,8 +1179,7 @@ public static class CoreConfigBuilder {
                 foreach (var ph in privResHosts) {
                     if (staticIpDoms.Contains(ph) || hosts.Ips.Any(e => WildcardMatch(e.Pattern, ph))) continue;
                     var selfSet = selfGroups.TryGetValue(ph, out var g) ? g : new HashSet<string>(CiCmp) { ph };
-                    if (tmPol.InspectBootstrap(ph, selfSet) is { Matched: false } or { AllSelf: true })
-                        tmPol.Set(ph, boot, preSplit: [ph]);
+                    if (tmPol.InspectBootstrap(ph, selfSet) is { Matched: false } or { AllSelf: true }) tmPol.Set(ph, boot, preSplit: [ph]);
                     if (psPol.InspectBootstrap(ph, selfSet).AllSelf) psPol.Set(ph, boot, preSplit: [ph]);
                 }
             }
@@ -924,24 +1200,40 @@ public static class CoreConfigBuilder {
             if (!s.EnableDnsOverride) extra = extra.Concat(privFilterDoms).Concat(privResHosts);
             dw.Seq("fake-ip-filter", DistinctTrim(extra.Concat(
                 hasGeoData ? [.. BaseFakeIpFilters, "geosite:private", "geosite:cn"] : BaseFakeIpFilters)));
+        } else {
+            dw.Prop("enhanced-mode", "redir-host");
         }
-        else dw.Prop("enhanced-mode", "redir-host");
-        if (s.EnableDnsOverride) { dw.Seq("default-nameserver", baseDom); dw.Seq("proxy-server-nameserver", fastDom);
-            dw.Seq("direct-nameserver", fastDom); if (hasGeoData) dw.Sub("nameserver-policy").Seq("geosite:cn,private", domTagged);
-            dw.Seq("nameserver", remRes); return (psPol, tmPol); }
+        if (s.EnableDnsOverride) {
+            dw.Seq("default-nameserver", baseDom);
+            dw.Seq("proxy-server-nameserver", fastDom);
+            dw.Seq("direct-nameserver", fastDom);
+            if (hasGeoData) dw.Sub("nameserver-policy").Seq("geosite:cn,private", domTagged);
+            dw.Seq("nameserver", remRes);
+            return (psPol, tmPol);
+        }
         var hasPriv = privNodeRes.Count > 0 || privFilterDoms.Count > 0;
-        var localPol = WithSys(domTagged, baseDir, hasPriv); HashSet<string> remNodes = new(nodeDoms, CiCmp);
+        var localPol = WithSys(domTagged, baseDir, hasPriv);
+        HashSet<string> remNodes = new(nodeDoms, CiCmp);
         List<string> customDoms = [.. activeNodes.Where(static n => !string.IsNullOrEmpty(n.CustomNodeId))
             .Select(static n => NormDomain(n.Server)).OfType<string>()
             .Where(d => !remNodes.Contains(d) && !staticIpDoms.Contains(d) && !privHostSet.Contains(d)).Distinct(CiCmp)];
         dw.Seq("default-nameserver", DistinctTrim(profDef.Where(IsPureIpDns).Concat(baseDom)));
-        var privPs = hasProxyProviders && privNodeRes.Count > 0; dw.Seq("proxy-server-nameserver", privPs ? privNodeRes : fastDom);
+        var privPs = hasProxyProviders && privNodeRes.Count > 0;
+        dw.Seq("proxy-server-nameserver", privPs ? privNodeRes : fastDom);
         if (privPs && customDoms.Count > 0) AddChunked(psPol, customDoms, domTagged, false);
-        dw.SeqMap("proxy-server-nameserver-policy", psPol); dw.Seq("direct-nameserver", WithSys(fastDom, baseDom, hasPriv));
-        if (hasGeoData) { tmPol.Set("geosite:cn,private", localPol, false); tmPol.Set("geosite:gfw,geolocation-!cn", remRes, false); }
-        dw.SeqMap("nameserver-policy", tmPol); dw.Seq("nameserver", localPol); dw.Seq("fallback", remRes);
-        var ff = dw.Sub("fallback-filter"); ff.Prop("geoip", hasGeoData);
-        if (hasGeoData) ff.Prop("geoip-code", "CN"); ff.Seq("ipcidr", ["240.0.0.0/4", "0.0.0.0/32"]);
+        dw.SeqMap("proxy-server-nameserver-policy", psPol);
+        dw.Seq("direct-nameserver", WithSys(fastDom, baseDom, hasPriv));
+        if (hasGeoData) {
+            tmPol.Set("geosite:cn,private", localPol, false);
+            tmPol.Set("geosite:gfw,geolocation-!cn", remRes, false);
+        }
+        dw.SeqMap("nameserver-policy", tmPol);
+        dw.Seq("nameserver", localPol);
+        dw.Seq("fallback", remRes);
+        var ff = dw.Sub("fallback-filter");
+        ff.Prop("geoip", hasGeoData);
+        if (hasGeoData) ff.Prop("geoip-code", "CN");
+        ff.Seq("ipcidr", ["240.0.0.0/4", "0.0.0.0/32"]);
         return (psPol, tmPol);
     }
 
@@ -951,11 +1243,12 @@ public static class CoreConfigBuilder {
         var def = (finalOutbound == "DIRECT" ? (s.EnableTun || s.EnableDnsOverride ? local : $"system, {local}") : remote,
             finalOutbound != "DIRECT" ? AC.ProxyGroup : "DIRECT", (string?)null);
         if (profile == null || !s.UseProfileDns || NormDomain(host) is not { } normHost) return def;
-        var hosts = ParseHostTable(profile.ClashHosts); var (canon, _, staticIps) = TraceHostChain(normHost, hosts);
+        var hosts = ParseHostTable(profile.ClashHosts);
+        var (canon, _, staticIps) = TraceHostChain(normHost, hosts);
         if (staticIps is { Count: > 0 }) return ($"hosts ({string.Join(", ", staticIps)})", "HOSTS", null);
         if (s.EnableDnsOverride || profile.ClashDns is not { HasAnyEffectiveEntries: true }) return def;
-        List<string> pNames = [.. profile.Nodes.Where(static n => n != null && IsNodeSupported(n, out _)).Select(static n => n.Name)],
-            prNames = [.. ProxyProviderValidator.NormalizeProxyProviders(profile.ClashProxyProviders).Keys];
+        List<string> pNames = [.. profile.Nodes.Where(static n => n != null && IsNodeSupported(n, out _)).Select(static n => n.Name)];
+        List<string> prNames = [.. ProxyProviderValidator.NormalizeProxyProviders(profile.ClashProxyProviders).Keys];
         var (psPol, tmPol) = BuildDnsSection(null, s, false, "", true, profile.ClashDns, profile.ClashHosts, profile.Nodes, false,
             PrepareRoutingContext(profile, s, pNames, prNames), hosts);
         return (psPol.FindBestMatch(normHost, canon) ?? tmPol.FindBestMatch(normHost, canon)) is { Count: > 0 } m
@@ -968,19 +1261,20 @@ public static class CoreConfigBuilder {
     private static string? CleanToken(string? raw, int max = int.MaxValue) =>
         !string.IsNullOrWhiteSpace(raw) && raw.Trim() is var t && t.Length <= max && t.IndexOfAny(['\r', '\n']) < 0 ? t : null;
     private static string[] SplitTrim(string s, char sep) => s.Split(sep, TrimSplit);
-    private static void AddChunked(PolicyTable t, IReadOnlyList<string> doms, List<string> srvs, bool overwrite = true)
-        { foreach (var ch in doms.Chunk(16)) t.Set(string.Join(',', ch), srvs, overwrite, ch); }
+    private static void AddChunked(PolicyTable t, IReadOnlyList<string> doms, List<string> srvs, bool overwrite = true) {
+        foreach (var ch in doms.Chunk(16)) t.Set(string.Join(',', ch), srvs, overwrite, ch);
+    }
     private static string? NormDomain(string? raw) =>
-        !string.IsNullOrWhiteSpace(raw) && raw.Trim().TrimEnd('.').ToLowerInvariant() is { Length: > 0 and <= 253 } s &&
-        s.IndexOfAny([' ', '\t', '\r', '\n', '/', ':']) < 0 && !IPAddress.TryParse(s.Trim('[', ']'), out _) ? s : null;
+        !string.IsNullOrWhiteSpace(raw) && raw.Trim().TrimEnd('.').ToLowerInvariant() is { Length: > 0 and <= 253 } s
+        && s.IndexOfAny([' ', '\t', '\r', '\n', '/', ':']) < 0 && !IPAddress.TryParse(s.Trim('[', ']'), out _) ? s : null;
     private static bool IsSysOrDhcp(string s) => EqI(s, "system") || s.StartsWith("dhcp://", Ci);
     private static (string BasePart, string? Fragment) SplitDnsFrag(string entry) =>
         entry.Trim() is var t && t.IndexOf('#') is >= 0 and var i ? (t[..i].Trim(), t[(i + 1)..].Trim()) : (t, null);
     private static bool IsPureIpDns(string s) => ParseDnsEndpoint(s).Host is { Length: > 0 } h && IPAddress.TryParse(h, out _);
-    private static bool IsPublicDns(string s) => ParseDnsEndpoint(s).Host is var h &&
-        (h.Length == 0 || IsSysOrDhcp(h) || WellKnownDomesticDnsHosts.Contains(h) || WellKnownForeignPublicDnsHosts.Contains(h));
-    private static string? GetDnsDetourToken(string s) => SplitDnsFrag(s).Fragment is { Length: > 0 } f &&
-        SplitTrim(f, '&').FirstOrDefault() is { Length: > 0 } t && !t.Contains('=') ? t : null;
+    private static bool IsPublicDns(string s) => ParseDnsEndpoint(s).Host is var h
+        && (h.Length == 0 || IsSysOrDhcp(h) || WellKnownDomesticDnsHosts.Contains(h) || WellKnownForeignPublicDnsHosts.Contains(h));
+    private static string? GetDnsDetourToken(string s) => SplitDnsFrag(s).Fragment is { Length: > 0 } f
+        && SplitTrim(f, '&').FirstOrDefault() is { Length: > 0 } t && !t.Contains('=') ? t : null;
     internal static bool IsProxyDetouredDnsServer(string server) => GetDnsDetourToken(server) is { } d && !EqI(d, "DIRECT");
     private static bool IsExplicitPolicy(ReadOnlySpan<char> part) {
         var p = part.Trim();
@@ -988,71 +1282,98 @@ public static class CoreConfigBuilder {
             && !p.SequenceEqual("*") && !p.SequenceEqual("+*") && !p.SequenceEqual(".*") && !p.SequenceEqual("+.*");
     }
     private static List<string> PreferPrivateDns(IEnumerable<string> srvs) =>
-        DistinctTrim(srvs.Select(static s => SetDnsDetour(s, "DIRECT", true))) is var all &&
-        all.Where(static s => !IsPublicDns(s)).ToList() is { Count: > 0 } priv ? priv : all;
+        DistinctTrim(srvs.Select(static s => SetDnsDetour(s, "DIRECT", true))) is var all
+        && all.Where(static s => !IsPublicDns(s)).ToList() is { Count: > 0 } priv ? priv : all;
     private static List<string> DistinctTrim(IEnumerable<string?> items) =>
         [.. items.Where(static r => !string.IsNullOrWhiteSpace(r)).Select(static r => r!.Trim()).Distinct(CiCmp)];
-    private static bool IsSelfDns(string srv, int? listenPort) => ParseDnsEndpoint(srv) is var (h, port) &&
-        (h.StartsWith("198.18.", Ord) || h.StartsWith("198.19.", Ord) || h.StartsWith("100.127.", Ord) ||
-            ((EqI(h, "localhost") || Eq(h, "::1") || h.StartsWith("127.", Ord)) &&
-                (port is null or 53 || (listenPort.HasValue && port.Value == listenPort.Value))));
+    private static bool IsSelfDns(string srv, int? listenPort) => ParseDnsEndpoint(srv) is var (h, port)
+        && (h.StartsWith("198.18.", Ord) || h.StartsWith("198.19.", Ord) || h.StartsWith("100.127.", Ord)
+            || ((EqI(h, "localhost") || Eq(h, "::1") || h.StartsWith("127.", Ord))
+                && (port is null or 53 || (listenPort.HasValue && port.Value == listenPort.Value))));
 
     private static HostTable ParseHostTable(IReadOnlyDictionary<string, List<string>>? profileHosts) {
-        List<(string, List<string>)> ips = []; Dictionary<string, string> exact = new(CiCmp); List<(string, string)> wild = [];
+        List<(string, List<string>)> ips = [];
+        Dictionary<string, string> exact = new(CiCmp);
+        List<(string, string)> wild = [];
         if (profileHosts is not { Count: > 0 }) return new(ips, exact, wild);
         foreach (var (rk, rv) in profileHosts) {
             if (CleanToken(rk)?.TrimEnd('.').ToLowerInvariant() is not { Length: > 0 } k || rv is not { Count: > 0 }) continue;
             List<string> parsed = [.. rv.Select(static v => v?.Trim().Trim('[', ']'))
                 .Where(static v => !string.IsNullOrEmpty(v) && IPAddress.TryParse(v, out _)).OfType<string>().Distinct(CiCmp)];
             if (parsed.Count > 0) ips.Add((k, parsed));
-            else if (rv.Select(NormDomain).FirstOrDefault(static t => t != null) is { } tgt && !EqI(tgt, k))
-                if (k.Contains('*') || k.StartsWith("+.", Ord) || k[0] == '.') wild.Add((k, tgt)); else exact.TryAdd(k, tgt);
+            else if (rv.Select(NormDomain).FirstOrDefault(static t => t != null) is { } tgt && !EqI(tgt, k)) {
+                if (k.Contains('*') || k.StartsWith("+.", Ord) || k[0] == '.') wild.Add((k, tgt));
+                else exact.TryAdd(k, tgt);
+            }
         }
         return new(ips, exact, wild);
     }
+
     private static (string Canonical, List<string> Chain, List<string>? StaticIps) TraceHostChain(string seed, HostTable h) {
-        var cur = seed; List<string> chain = []; HashSet<string> visited = new(CiCmp);
-        for (var hop = 0; hop < 6 && visited.Add(cur); hop++) { chain.Add(cur);
+        var cur = seed;
+        List<string> chain = [];
+        HashSet<string> visited = new(CiCmp);
+        for (var hop = 0; hop < 6 && visited.Add(cur); hop++) {
+            chain.Add(cur);
             if (h.Ips.FirstOrDefault(e => WildcardMatch(e.Pattern, cur)).Ips is { } ips) return (cur, chain, ips);
             var next = h.Exact.TryGetValue(cur, out var ex) ? ex : h.Wild.FirstOrDefault(a => WildcardMatch(a.Pattern, cur)).Target;
-            if (string.IsNullOrEmpty(next) || EqI(next, cur)) break; cur = next; }
+            if (string.IsNullOrEmpty(next) || EqI(next, cur)) break;
+            cur = next;
+        }
         return (cur, chain, null);
     }
+
     private static (string Host, int? Port) ParseDnsEndpoint(string server) {
         if (string.IsNullOrWhiteSpace(server)) return ("", null);
-        var (bp, _) = SplitDnsFrag(server); if (IsSysOrDhcp(bp)) return (bp.ToLowerInvariant(), null);
+        var (bp, _) = SplitDnsFrag(server);
+        if (IsSysOrDhcp(bp)) return (bp.ToLowerInvariant(), null);
         static int? Port(ReadOnlySpan<char> s) => int.TryParse(s, NumberStyles.None, Inv, out var p) ? p : null;
-        string host = bp; int? port = null;
-        if (bp.Contains("://", Ord))
-            { if (Uri.TryCreate(bp, UriKind.Absolute, out var u)) (host, port) = (u.Host, u.Port > 0 ? u.Port : null); }
-        else if (bp.StartsWith('[') && bp.IndexOf(']') is > 1 and var cl)
-            { host = bp[1..cl]; if (cl + 2 < bp.Length && bp[cl + 1] == ':') port = Port(bp.AsSpan(cl + 2)); }
-        else if (bp.AsSpan().Count(':') == 1 && bp.IndexOf(':') is var c) { host = bp[..c]; port = Port(bp.AsSpan(c + 1)); }
+        string host = bp;
+        int? port = null;
+        if (bp.Contains("://", Ord)) {
+            if (Uri.TryCreate(bp, UriKind.Absolute, out var u)) (host, port) = (u.Host, u.Port > 0 ? u.Port : null);
+        } else if (bp.StartsWith('[') && bp.IndexOf(']') is > 1 and var cl) {
+            host = bp[1..cl];
+            if (cl + 2 < bp.Length && bp[cl + 1] == ':') port = Port(bp.AsSpan(cl + 2));
+        } else if (bp.AsSpan().Count(':') == 1 && bp.IndexOf(':') is var c) {
+            host = bp[..c];
+            port = Port(bp.AsSpan(c + 1));
+        }
         return (host.Trim().Trim('[', ']').TrimEnd('.').ToLowerInvariant(), port);
     }
+
     private static bool IsPrivateOrLoopbackIp(string host) {
         if (!IPAddress.TryParse(host, out var ip)) return false;
-        if (IPAddress.IsLoopback(ip)) return true; var b = ip.GetAddressBytes();
-        return ip.AddressFamily == AddressFamily.InterNetwork ? b[0] == 10 || (b[0] == 172 && b[1] is >= 16 and <= 31) ||
-            (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || (b[0] == 100 && b[1] is >= 64 and <= 127)
+        if (IPAddress.IsLoopback(ip)) return true;
+        var b = ip.GetAddressBytes();
+        return ip.AddressFamily == AddressFamily.InterNetwork ? b[0] == 10 || (b[0] == 172 && b[1] is >= 16 and <= 31)
+            || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || (b[0] == 100 && b[1] is >= 64 and <= 127)
             : ip.AddressFamily == AddressFamily.InterNetworkV6 && ((b[0] & 0xFE) == 0xFC || (b[0] == 0xFE && (b[1] & 0xC0) == 0x80));
     }
+
     private static string SetDnsDetour(string srv, string detour, bool force) {
-        if (string.IsNullOrWhiteSpace(srv)) return srv; var (bp, frag) = SplitDnsFrag(srv);
-        if (IsSysOrDhcp(bp)) return force ? srv.Trim() : srv; if (!force && GetDnsDetourToken(srv) != null) return srv;
+        if (string.IsNullOrWhiteSpace(srv)) return srv;
+        var (bp, frag) = SplitDnsFrag(srv);
+        if (IsSysOrDhcp(bp)) return force ? srv.Trim() : srv;
+        if (!force && GetDnsDetourToken(srv) != null) return srv;
         var fmt = !bp.Contains("://", Ord) && !bp.StartsWith('[') && bp.AsSpan().Count(':') > 1 ? $"[{bp}]" : bp;
         var tail = string.IsNullOrEmpty(frag) ? null
             : force ? string.Join('&', SplitTrim(frag, '&').Where(static p => p.Contains('='))) : frag;
         return string.IsNullOrEmpty(tail) ? $"{fmt}#{detour}" : $"{fmt}#{detour}&{tail}";
     }
+
     private static string NormPolicySrv(string srv, bool detour, string clashMode) {
-        if (string.IsNullOrWhiteSpace(srv)) return srv; var (bp, _) = SplitDnsFrag(srv);
-        if (GetDnsDetourToken(srv) != null || IsSysOrDhcp(bp)) return srv; var host = ParseDnsEndpoint(bp).Host;
+        if (string.IsNullOrWhiteSpace(srv)) return srv;
+        var (bp, _) = SplitDnsFrag(srv);
+        if (GetDnsDetourToken(srv) != null || IsSysOrDhcp(bp)) return srv;
+        var host = ParseDnsEndpoint(bp).Host;
         return WellKnownForeignPublicDnsHosts.Contains(host) ? (detour ? SetDnsDetour(srv, AC.GlobalGroup, false) : srv)
             : IsPrivateOrLoopbackIp(host) && !EqI(clashMode, "global") ? srv : SetDnsDetour(srv, "DIRECT", false);
     }
+
     private static string? NormDnsScheme(string entry) {
-        var (bp, frag) = SplitDnsFrag(entry); if (string.IsNullOrEmpty(bp)) return null;
+        var (bp, frag) = SplitDnsFrag(entry);
+        if (string.IsNullOrEmpty(bp)) return null;
         if (EqI(bp, "system")) bp = "system";
         else if (bp.IndexOf("://", Ord) is > 0 and var sep) {
             var (sch, rest) = (bp[..sep].ToLowerInvariant(), bp[(sep + 3)..]);
@@ -1062,39 +1383,51 @@ public static class CoreConfigBuilder {
         }
         return frag != null ? $"{bp}#{frag}" : bp;
     }
+
     private static int MatchSpecificity(string[] parts, string domain) {
         var best = 0;
-        foreach (var raw in parts) if (IsExplicitPolicy(raw) && WildcardMatch(raw, domain)) {
+        foreach (var raw in parts) {
+            if (!IsExplicitPolicy(raw) || !WildcardMatch(raw, domain)) continue;
             var p = raw.AsSpan().Trim().TrimEnd('.');
             var exact = !p.StartsWith("+.") && !p.StartsWith("*.") && p[0] != '.' && !p.Contains('*');
             best = Math.Max(best, exact ? 10_000 + p.Length : 1_000 + p.TrimStart(".*+").Length);
         }
         return best;
     }
+
     private static bool WildcardMatch(string pattern, string domain) {
         static bool EndsDot(ReadOnlySpan<char> d, ReadOnlySpan<char> s) =>
             d.Length > s.Length && d.EndsWith(s, Ci) && d[d.Length - s.Length - 1] == '.';
         ReadOnlySpan<char> p = pattern.AsSpan().Trim().TrimEnd('.'), d = domain.AsSpan().Trim().TrimEnd('.');
-        if (p.IsEmpty || d.IsEmpty) return false; if (p.Equals(d, Ci)) return true;
+        if (p.IsEmpty || d.IsEmpty) return false;
+        if (p.Equals(d, Ci)) return true;
         if (p.StartsWith("+.") || p.StartsWith("*.")) return (p[0] == '+' && d.Equals(p[2..], Ci)) || EndsDot(d, p[2..]);
-        if (p[0] == '.') return EndsDot(d, p[1..]); if (!p.Contains('*')) return false;
+        if (p[0] == '.') return EndsDot(d, p[1..]);
+        if (!p.Contains('*')) return false;
         int pi = 0, di = 0, star = -1, match = 0;
-        while (di < d.Length)
+        while (di < d.Length) {
             if (pi < p.Length && char.ToUpperInvariant(p[pi]) == char.ToUpperInvariant(d[di])) { pi++; di++; }
-            else if (pi < p.Length && p[pi] == '*') { star = pi++; match = di; }
-            else if (star >= 0 && d[match] != '.') { pi = star + 1; di = ++match; } else return false;
-        while (pi < p.Length && p[pi] == '*') pi++; return pi == p.Length;
+            else if (pi < p.Length && p[pi] == '*') (star, match) = (pi++, di);
+            else if (star >= 0 && d[match] != '.') (pi, di) = (star + 1, ++match);
+            else return false;
+        }
+        while (pi < p.Length && p[pi] == '*') pi++;
+        return pi == p.Length;
     }
+
     private static string NormDnsFragment(
         string entry, bool detour, Dictionary<string, string> ov, HashSet<string> tgts,
         bool forceProxy = false, Dictionary<string, string>? sourceTerm = null) {
-        var (bp, frag) = SplitDnsFrag(entry); if (frag == null) return entry; if (string.IsNullOrEmpty(bp)) return "";
-        var parts = SplitTrim(frag, '&'); if (parts.Length == 0) return bp;
+        var (bp, frag) = SplitDnsFrag(entry);
+        if (frag == null) return entry;
+        if (string.IsNullOrEmpty(bp)) return "";
+        var parts = SplitTrim(frag, '&');
+        if (parts.Length == 0) return bp;
         if (parts[0].Contains('=')) return $"{bp}#{string.Join('&', parts)}";
         var mapped = MapRuleTargetSpan(parts[0].AsSpan(), ov, tgts, forceProxy, sourceTerm);
         if (mapped == AC.ProxyGroup) mapped = detour ? AC.GlobalGroup : "DIRECT";
-        var keep = mapped is "DIRECT" or "REJECT" or AC.GlobalGroup ||
-            (tgts.Contains(mapped) && mapped.All(static c => c > 0x20 && c < 0x7F));
+        var keep = mapped is "DIRECT" or "REJECT" or AC.GlobalGroup
+            || (tgts.Contains(mapped) && mapped.All(static c => c > 0x20 && c < 0x7F));
         var rest = parts.Length > 1 ? string.Join('&', parts[1..]) : null;
         return keep ? (rest != null ? $"{bp}#{mapped}&{rest}" : $"{bp}#{mapped}") : (rest != null ? $"{bp}#{rest}" : bp);
     }
@@ -1102,6 +1435,7 @@ public static class CoreConfigBuilder {
     // --- Fallback, Regex, Rules & Name Allocation ---
     public static List<string> ResolveCustomFallbackNames(HydratedSubscription? profile) =>
         profile == null ? [] : ResolveCustomFallbackNames(profile.FallbackNodes, profile.Nodes);
+
     public static List<string> ResolveCustomFallbackNames(
         IReadOnlyList<FallbackNodeEntry>? configured, IReadOnlyList<ProxyNode>? nodes) =>
         configured is not { Count: > 0 } || nodes is not { Count: > 0 } ? [] : ResolveCustomFallbackMembers(configured,
@@ -1114,7 +1448,9 @@ public static class CoreConfigBuilder {
         Dictionary<string, string> byName = new(entries.Count * 2, OrdCmp);
         foreach (var (_, eff) in entries) if (!string.IsNullOrWhiteSpace(eff)) byName.TryAdd(eff, eff);
         foreach (var (node, eff) in entries) if (!string.IsNullOrWhiteSpace(node.Name)) byName.TryAdd(node.Name, eff);
-        Dictionary<string, string>? byFp = null; List<string> res = new(configured.Count); HashSet<string> seen = new(OrdCmp);
+        Dictionary<string, string>? byFp = null;
+        List<string> res = new(configured.Count);
+        HashSet<string> seen = new(OrdCmp);
         foreach (var e in configured.Where(static x => x != null && !string.IsNullOrWhiteSpace(x.Name))) {
             if (!byName.TryGetValue(e.Name, out var m) && !string.IsNullOrWhiteSpace(e.Fingerprint))
                 (byFp ??= entries.Select(static x => (Fp: Fingerprints.NodeFingerprint(x.Node), x.EffectiveName))
@@ -1128,8 +1464,11 @@ public static class CoreConfigBuilder {
     private static bool HasUnsupportedRustRegexSyntax(string? p) {
         if (string.IsNullOrEmpty(p)) return false;
         if (p.Contains("(?=", Ord) || p.Contains("(?!", Ord) || p.Contains("(?<=", Ord) || p.Contains("(?<!", Ord)) return true;
-        for (var i = 0; i < p.Length - 1; i++)
-            if (p[i] == '\\') { if (p[i + 1] == '\\') i++; else if (p[i + 1] is >= '1' and <= '9') return true; }
+        for (var i = 0; i < p.Length - 1; i++) {
+            if (p[i] != '\\') continue;
+            if (p[i + 1] == '\\') i++;
+            else if (p[i + 1] is >= '1' and <= '9') return true;
+        }
         return false;
     }
 
@@ -1140,95 +1479,134 @@ public static class CoreConfigBuilder {
         if (s.ClashMode == "block") return (["MATCH,REJECT"], false);
         var baseLan = !s.EnableTun || s.TunBypassLan ? AC.PrivateLanRules : AC.LoopbackAndLinkLocalRules;
         var rules = new List<string>(baseLan.Length + extraRules.Count + clashRules.Count + 16);
-        rules.AddRange(baseLan); var hasProc = false;
-            if (s.EnableTun) {
+        rules.AddRange(baseLan);
+        var hasProc = false;
+        if (s.EnableTun) {
             foreach (var cidr in AppStore.NormalizeTunBypassCidrs(s.TunBypassCidrs))
-                if ($"{(cidr.Contains(':') ? "IP-CIDR6" : "IP-CIDR")},{cidr},DIRECT,no-resolve" is var r
-                    && !rules.Contains(r, CiCmp)) rules.Add(r);
-                foreach (var proc in AppStore.NormalizeTunBypassProcesses(s.TunBypassProcesses))
-                    { hasProc = true; rules.Add($"{(proc.Contains('\\') || proc.Contains('/') ? "PROCESS-PATH" : "PROCESS-NAME")},{proc},DIRECT"); }
-                foreach (var dom in AppStore.NormalizeTunBypassDomains(s.TunBypassDomains))
-                    if (dom.Contains('*') && !(dom.StartsWith("*.", Ord) && !dom.AsSpan(2).Contains('*'))) rules.Add($"DOMAIN-WILDCARD,{dom},DIRECT");
-                    else if (dom.TrimStart(".*+") is { Length: > 0 } clean) rules.Add($"DOMAIN-SUFFIX,{clean},DIRECT");
+                if ($"{(cidr.Contains(':') ? "IP-CIDR6" : "IP-CIDR")},{cidr},DIRECT,no-resolve" is var r && !rules.Contains(r, CiCmp))
+                    rules.Add(r);
+            foreach (var proc in AppStore.NormalizeTunBypassProcesses(s.TunBypassProcesses)) {
+                hasProc = true;
+                rules.Add($"{(proc.Contains('\\') || proc.Contains('/') ? "PROCESS-PATH" : "PROCESS-NAME")},{proc},DIRECT");
             }
+            foreach (var dom in AppStore.NormalizeTunBypassDomains(s.TunBypassDomains))
+                if (dom.Contains('*') && !(dom.StartsWith("*.", Ord) && !dom.AsSpan(2).Contains('*')))
+                    rules.Add($"DOMAIN-WILDCARD,{dom},DIRECT");
+                else if (dom.TrimStart(".*+") is { Length: > 0 } clean)
+                    rules.Add($"DOMAIN-SUFFIX,{clean},DIRECT");
+        }
         Dictionary<string, string> resolvedTargets = new(targets.Count + overrides.Count + 4, CiCmp);
         foreach (var t in targets) resolvedTargets[t] = MapRuleTargetSpan(t.AsSpan(), overrides, targets, forceProxy, sourceTerm);
         foreach (var k in overrides.Keys) resolvedTargets[k] = MapRuleTargetSpan(k.AsSpan(), overrides, targets, forceProxy, sourceTerm);
-        resolvedTargets["DIRECT"] = "DIRECT"; resolvedTargets["REJECT"] = "REJECT";
-        resolvedTargets["REJECT-DROP"] = "REJECT"; resolvedTargets["BLOCK"] = "REJECT";
+        resolvedTargets["DIRECT"] = "DIRECT";
+        resolvedTargets["REJECT"] = "REJECT";
+        resolvedTargets["REJECT-DROP"] = "REJECT";
+        resolvedTargets["BLOCK"] = "REJECT";
         var provs = ruleProviders.GetAlternateLookup<ReadOnlySpan<char>>();
         var tgts = resolvedTargets.GetAlternateLookup<ReadOnlySpan<char>>();
         string lastR1 = "", lastM1 = "", lastR2 = "", lastM2 = "";
         string? extraFinalRule = null;
-        foreach (var raw in extraRules)
-            if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is { } c)
-                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) extraFinalRule ??= c; else rules.Add(c);
-        if (s.BlockQuic && hasGeoData && "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn)))),REJECT" is var quic &&
-            !rules.Contains(quic, CiCmp)) rules.Add(quic);
+        foreach (var raw in extraRules) {
+            if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is not { } c)
+                continue;
+            if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) extraFinalRule ??= c;
+            else rules.Add(c);
+        }
+        if (s.BlockQuic && hasGeoData && "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn)))),REJECT" is var quic
+            && !rules.Contains(quic, CiCmp))
+            rules.Add(quic);
         var finalRule = extraFinalRule ?? $"MATCH,{AC.ProxyGroup}";
-        if (s.UseBuiltinRules || clashRules.Count == 0)
-            { if (hasGeoData) rules.AddRange(["GEOSITE,category-ads-all,REJECT", "GEOSITE,cn,DIRECT", "GEOIP,CN,DIRECT"]); }
-        else if (clashRules is List<string> cl) {
-            foreach (var raw in CollectionsMarshal.AsSpan(cl))
-                if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is { } c) {
-                    if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
-                    else rules.Add(c);
-                }
-        } else foreach (var raw in clashRules)
-            if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is { } c) {
+        if (s.UseBuiltinRules || clashRules.Count == 0) {
+            if (hasGeoData) rules.AddRange(["GEOSITE,category-ads-all,REJECT", "GEOSITE,cn,DIRECT", "GEOIP,CN,DIRECT"]);
+        } else if (clashRules is List<string> cl) {
+            foreach (var raw in CollectionsMarshal.AsSpan(cl)) {
+                if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is not { } c)
+                    continue;
                 if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
                 else rules.Add(c);
             }
-        rules.Add(finalRule); return (rules, hasProc);
+        } else {
+            foreach (var raw in clashRules) {
+                if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is not { } c)
+                    continue;
+                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
+                else rules.Add(c);
+            }
+        }
+        rules.Add(finalRule);
+        return (rules, hasProc);
     }
 
     public static bool TrySplitClashRule(string raw, out string type, out string payload, out string target, out string[] extras) {
         if (!string.IsNullOrWhiteSpace(raw)) return TrySplitClashRule(raw.AsSpan(), out type, out payload, out target, out extras);
-        type = payload = target = ""; extras = []; return false;
+        (type, payload, target, extras) = ("", "", "", []);
+        return false;
     }
+
     internal static bool TrySplitClashRule(
         ReadOnlySpan<char> raw, out string type, out string payload, out string target, out string[] extras) {
-        type = payload = target = ""; extras = [];
-        var text = raw.Trim(); var fc = text.IndexOf(',');
+        (type, payload, target, extras) = ("", "", "", []);
+        var text = raw.Trim();
+        var fc = text.IndexOf(',');
         if (fc <= 0 || text[..fc].Trim() is not { IsEmpty: false } typeSpan) return false;
-        type = NormalizeKnownRuleType(typeSpan); var rest = text[(fc + 1)..].Trim();
+        type = NormalizeKnownRuleType(typeSpan);
+        var rest = text[(fc + 1)..].Trim();
         if (type is "MATCH" or "FINAL") return TrySplitTargetAndExtras(rest, out target, out extras);
         if (type is "AND" or "OR" or "NOT") {
             if (FindMatchingParen(rest, 0) is not (> 0 and var close)) return false;
             var tail = rest[(close + 1)..].TrimStart();
             if (tail.IsEmpty || tail[0] != ',' || !TrySplitTargetAndExtras(tail[1..], out target, out extras)) return false;
-            payload = rest[..(close + 1)].Trim().ToString(); return true;
+            payload = rest[..(close + 1)].Trim().ToString();
+            return true;
         }
         if (type.EndsWith("-REGEX", Ord)) {
-            var w = rest; List<string>? trailing = null;
+            var w = rest;
+            List<string>? trailing = null;
             while (w.LastIndexOf(',') is > 0 and var lc) {
                 var tok = w[(lc + 1)..].Trim();
-                if (tok.Equals("no-resolve", Ci) || tok.Equals("src", Ci) || tok.Equals("pre-matching", Ci))
-                    { (trailing ??= new(2)).Add(tok.ToString()); w = w[..lc].TrimEnd(); continue; }
-                var rp = w[..lc].Trim(); if (tok.IsEmpty || rp.IsEmpty) return false;
-                payload = rp.ToString(); target = tok.ToString();
-                if (trailing != null) { trailing.Reverse(); extras = [.. trailing]; } return true;
+                if (tok.Equals("no-resolve", Ci) || tok.Equals("src", Ci) || tok.Equals("pre-matching", Ci)) {
+                    (trailing ??= new(2)).Add(tok.ToString());
+                    w = w[..lc].TrimEnd();
+                    continue;
+                }
+                var rp = w[..lc].Trim();
+                if (tok.IsEmpty || rp.IsEmpty) return false;
+                (payload, target) = (rp.ToString(), tok.ToString());
+                if (trailing != null) {
+                    trailing.Reverse();
+                    extras = [.. trailing];
+                }
+                return true;
             }
             return false;
         }
         var sc = rest.IndexOf(',');
-        if (sc <= 0 || rest[..sc].Trim() is not { IsEmpty: false } ps ||
-            !TrySplitTargetAndExtras(rest[(sc + 1)..], out target, out extras)) return false;
-        payload = ps.ToString(); return true;
+        if (sc <= 0 || rest[..sc].Trim() is not { IsEmpty: false } ps
+            || !TrySplitTargetAndExtras(rest[(sc + 1)..], out target, out extras))
+            return false;
+        payload = ps.ToString();
+        return true;
     }
 
     private static int FindMatchingParen(ReadOnlySpan<char> s, int openIdx) {
         if (openIdx >= s.Length || s[openIdx] != '(') return -1;
-        for (int d = 0, i = openIdx; i < s.Length; i++) if (s[i] == '(') d++; else if (s[i] == ')' && --d == 0) return i;
+        for (int d = 0, i = openIdx; i < s.Length; i++)
+            if (s[i] == '(') d++;
+            else if (s[i] == ')' && --d == 0) return i;
         return -1;
     }
+
     private static bool TrySplitTargetAndExtras(ReadOnlySpan<char> span, out string target, out string[] extras) {
-        var c = span.IndexOf(','); var ts = (c >= 0 ? span[..c] : span).Trim();
-        if (ts.IsEmpty) { target = ""; extras = []; return false; }
-        target = ts.ToString(); extras = c >= 0 ? ParseExtraTokens(span[(c + 1)..]) : []; return true;
+        var c = span.IndexOf(',');
+        var ts = (c >= 0 ? span[..c] : span).Trim();
+        if (ts.IsEmpty) { (target, extras) = ("", []); return false; }
+        (target, extras) = (ts.ToString(), c >= 0 ? ParseExtraTokens(span[(c + 1)..]) : []);
+        return true;
     }
+
     private static bool IsGeoRuleType(string t) => t is "GEOIP" or "GEOSITE" or "SRC-GEOIP" or "IP-ASN" or "SRC-IP-ASN";
     private static string NormalizeKnownRuleType(ReadOnlySpan<char> s) => NormalizeKnownRuleType(s, out _);
+
     private static string NormalizeKnownRuleType(ReadOnlySpan<char> s, out bool exact) {
         exact = true;
         switch (s.Length) {
@@ -1240,15 +1618,21 @@ public static class CoreConfigBuilder {
             case 7 when s.SequenceEqual("GEOSITE"): return "GEOSITE";
             case 5 when s.SequenceEqual("GEOIP"): return "GEOIP";
             case 5 when s.SequenceEqual("MATCH"): return "MATCH";
-            default: exact = false; return KnownRuleTypeLookup.TryGetValue(s, out var c) ? c : s.ToString().ToUpperInvariant();
+            default:
+                exact = false;
+                return KnownRuleTypeLookup.TryGetValue(s, out var c) ? c : s.ToString().ToUpperInvariant();
         }
     }
+
     private static ReadOnlySpan<char> TrimFast(ReadOnlySpan<char> s) =>
         s.Length > 0 && !char.IsWhiteSpace(s[0]) && !char.IsWhiteSpace(s[^1]) ? s : s.Trim();
     internal static string FormatClashRule(string type, ReadOnlySpan<char> payload, string target, IReadOnlyList<string>? ex = null) =>
         ex is { Count: > 0 } ? $"{type},{payload},{target},{string.Join(',', ex)}" : $"{type},{payload},{target}";
+
     private static string[] ParseExtraTokens(ReadOnlySpan<char> tail) {
-        var t = tail.Trim(); if (t.IsEmpty) return []; if (t.IndexOf(',') < 0) return [t.ToString()];
+        var t = tail.Trim();
+        if (t.IsEmpty) return [];
+        if (t.IndexOf(',') < 0) return [t.ToString()];
         List<string>? list = null;
         foreach (var r in t.Split(',')) if (t[r].Trim() is { IsEmpty: false } tok) (list ??= new(2)).Add(tok.ToString());
         return list == null ? [] : [.. list];
@@ -1258,19 +1642,24 @@ public static class CoreConfigBuilder {
         string kind, ReadOnlySpan<char> payload, HashSet<string>.AlternateLookup<ReadOnlySpan<char>> provs,
         bool hasGeo, int depth = 0) {
         if (depth > 8 || payload.Length < 2 || payload[0] != '(' || payload[^1] != ')') return false;
-        var inner = payload[1..^1].Trim(); int count = 0, i = 0;
+        var inner = payload[1..^1].Trim();
+        int count = 0, i = 0;
         while (i < inner.Length) {
             while (i < inner.Length && (inner[i] == ',' || char.IsWhiteSpace(inner[i]))) i++;
             if (i >= inner.Length) break;
-            var close = FindMatchingParen(inner, i); if (close < 0) return false;
+            var close = FindMatchingParen(inner, i);
+            if (close < 0) return false;
             var child = inner[(i + 1)..close].Trim();
             if (child.IsEmpty || (++count > 1 && kind == "NOT") || child.IndexOf(',') is not (> 0 and var c)) return false;
             ReadOnlySpan<char> stSpan = child[..c].Trim(), sRest = child[(c + 1)..].Trim();
             if (stSpan.IsEmpty || sRest.IsEmpty) return false;
             var sub = NormalizeKnownRuleType(stSpan);
-            if (sub is "AND" or "OR" or "NOT") { if (!ValidateLogicalPayload(sub, sRest, provs, hasGeo, depth + 1)) return false; }
-            else if ((sRest.IndexOf(',') is >= 0 and var sc ? sRest[..sc] : sRest).Trim() is var sp &&
-                (sp.IsEmpty || (!hasGeo && IsGeoRuleType(sub)) || (sub == "RULE-SET" && !provs.Contains(sp)))) return false;
+            if (sub is "AND" or "OR" or "NOT") {
+                if (!ValidateLogicalPayload(sub, sRest, provs, hasGeo, depth + 1)) return false;
+            } else if ((sRest.IndexOf(',') is >= 0 and var sc ? sRest[..sc] : sRest).Trim() is var sp
+                && (sp.IsEmpty || (!hasGeo && IsGeoRuleType(sub)) || (sub == "RULE-SET" && !provs.Contains(sp)))) {
+                return false;
+            }
             i = close + 1;
         }
         return count > 0 && (kind != "NOT" || count == 1);
@@ -1281,26 +1670,34 @@ public static class CoreConfigBuilder {
         HashSet<string>.AlternateLookup<ReadOnlySpan<char>> provs, bool hasGeo, ref bool hasProc,
         ref string lastR1, ref string lastM1, ref string lastR2, ref string lastM2) {
         if (string.IsNullOrEmpty(raw)) return null;
-        var text = TrimFast(raw.AsSpan()); if (text.IsEmpty) return null;
-        var fc = text.IndexOf(','); if (fc <= 0 || TrimFast(text[..fc]) is not { IsEmpty: false } typeSpan) return null;
-        var type = NormalizeKnownRuleType(typeSpan, out var exactType); if (!hasGeo && IsGeoRuleType(type)) return null;
+        var text = TrimFast(raw.AsSpan());
+        if (text.IsEmpty) return null;
+        var fc = text.IndexOf(',');
+        if (fc <= 0 || TrimFast(text[..fc]) is not { IsEmpty: false } typeSpan) return null;
+        var type = NormalizeKnownRuleType(typeSpan, out var exactType);
+        if (!hasGeo && IsGeoRuleType(type)) return null;
         if (type is not ("MATCH" or "FINAL" or "AND" or "OR" or "NOT") && !type.EndsWith("-REGEX", Ord)) {
-            var rest = text[(fc + 1)..]; var sc = rest.IndexOf(',');
+            var rest = text[(fc + 1)..];
+            var sc = rest.IndexOf(',');
             if (sc <= 0 || TrimFast(rest[..sc]) is not { IsEmpty: false } ps || (type == "RULE-SET" && !provs.Contains(ps))) return null;
             hasProc |= type[0] == 'P' && type.StartsWith("PROCESS-", Ord);
-            var after = rest[(sc + 1)..]; var tc = after.IndexOf(',');
-            var rawTgt = TrimFast(tc >= 0 ? after[..tc] : after); if (rawTgt.IsEmpty) return null;
+            var after = rest[(sc + 1)..];
+            var tc = after.IndexOf(',');
+            var rawTgt = TrimFast(tc >= 0 ? after[..tc] : after);
+            if (rawTgt.IsEmpty) return null;
             string mapped;
             if (lastR1.Length > 0 && rawTgt.SequenceEqual(lastR1)) mapped = lastM1;
             else if (lastR2.Length > 0 && rawTgt.SequenceEqual(lastR2)) mapped = lastM2;
             else {
                 mapped = tgts.TryGetValue(rawTgt, out var res) ? res : AC.ProxyGroup;
                 (lastR2, lastM2) = (lastR1, lastM1);
-                lastR1 = rawTgt.SequenceEqual(mapped) ? mapped : rawTgt.ToString(); lastM1 = mapped;
+                lastR1 = rawTgt.SequenceEqual(mapped) ? mapped : rawTgt.ToString();
+                lastM1 = mapped;
             }
-            if (text.Length == raw.Length && typeSpan.Length == fc && (exactType || typeSpan.SequenceEqual(type)) && ps.Length == sc &&
-                rawTgt.SequenceEqual(mapped) && (tc < 0 ? rawTgt.Length == after.Length
-                    : rawTgt.Length == tc && after[(tc + 1)..] is { Length: > 0 } ex && !ex.ContainsAny(',', ' ', '\t'))) return raw;
+            if (text.Length == raw.Length && typeSpan.Length == fc && (exactType || typeSpan.SequenceEqual(type)) && ps.Length == sc
+                && rawTgt.SequenceEqual(mapped) && (tc < 0 ? rawTgt.Length == after.Length
+                    : rawTgt.Length == tc && after[(tc + 1)..] is { Length: > 0 } ex && !ex.ContainsAny(',', ' ', '\t')))
+                return raw;
             return FormatClashRule(type, ps, mapped, tc < 0 ? null : ParseExtraTokens(after[(tc + 1)..]));
         }
         if (!TrySplitClashRule(text, out type, out var payload, out var rawTarget, out var extras)) return null;
@@ -1311,25 +1708,25 @@ public static class CoreConfigBuilder {
             hasProc |= payload.Contains("PROCESS-NAME", Ci) || payload.Contains("PROCESS-PATH", Ci);
             return $"{type},{payload},{resolved}";
         }
-        hasProc |= type.StartsWith("PROCESS-", Ord); return FormatClashRule(type, payload, resolved, extras);
+        hasProc |= type.StartsWith("PROCESS-", Ord);
+        return FormatClashRule(type, payload, resolved, extras);
     }
 
     private static string MapRuleTargetSpan(
         ReadOnlySpan<char> rawTarget, Dictionary<string, string> ov, HashSet<string> tgts,
         bool forceProxy = false, Dictionary<string, string>? sourceTerm = null) {
-        var t = rawTarget.Trim(); if (t.Equals("DIRECT", Ci)) return "DIRECT";
+        var t = rawTarget.Trim();
+        if (t.Equals("DIRECT", Ci)) return "DIRECT";
         if (t.Equals("REJECT", Ci) || t.Equals("REJECT-DROP", Ci) || t.Equals("BLOCK", Ci)) return "REJECT";
         var tl = tgts.GetAlternateLookup<ReadOnlySpan<char>>();
         if (ov.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(t, out var mode)) {
             if (mode == "direct") return "DIRECT";
             if (mode == "reject") return "REJECT";
             if (mode == "proxy") return AC.ProxyGroup;
-            if (forceProxy) return sourceTerm != null && sourceTerm.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(t, out var st)
-                ? st : AC.ProxyGroup;
-            return tl.TryGetValue(t, out var kept) ? kept : AC.ProxyGroup;
         }
-        if (forceProxy) return sourceTerm != null && sourceTerm.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(t, out var st)
-            ? st : AC.ProxyGroup;
+        if (forceProxy)
+            return sourceTerm != null && sourceTerm.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(t, out var st)
+                ? st : AC.ProxyGroup;
         return tl.TryGetValue(t, out var matched) ? matched : AC.ProxyGroup;
     }
 
@@ -1351,29 +1748,40 @@ public static class CoreConfigBuilder {
         bool forceProxy = false, Dictionary<string, string>? sourceTerm = null) {
         Dictionary<string, RuleProviderDef> outMap = new(OrdCmp);
         foreach (var (name, p) in input) {
-            if (p == null || string.IsNullOrWhiteSpace(name) || name.Length > 256 || name.IndexOfAny(['\r', '\n', ',']) >= 0 ||
-                !EqI(p.Type, "http")) continue;
+            if (p == null || string.IsNullOrWhiteSpace(name) || name.Length > 256 || name.IndexOfAny(['\r', '\n', ',']) >= 0
+                || !EqI(p.Type, "http"))
+                continue;
             var beh = (p.Behavior ?? "").Trim().ToLowerInvariant();
-            var fmt = (p.Format ?? "").Trim().ToLowerInvariant(); var url = (p.Url ?? "").Trim();
-            if (beh is not ("domain" or "ipcidr" or "classical") || fmt is not ("yaml" or "text" or "mrs") ||
-                (fmt == "mrs" && beh == "classical") || !Uri.TryCreate(url, UriKind.Absolute, out var u) ||
-                u.Scheme is not ("http" or "https")) continue;
-            outMap[name] = new() { Type = "http", Behavior = beh, Url = url, Format = fmt,
+            var fmt = (p.Format ?? "").Trim().ToLowerInvariant();
+            var url = (p.Url ?? "").Trim();
+            if (beh is not ("domain" or "ipcidr" or "classical") || fmt is not ("yaml" or "text" or "mrs")
+                || (fmt == "mrs" && beh == "classical") || !Uri.TryCreate(url, UriKind.Absolute, out var u)
+                || u.Scheme is not ("http" or "https"))
+                continue;
+            outMap[name] = new() {
+                Type = "http", Behavior = beh, Url = url, Format = fmt,
                 Interval = p.Interval is > 0 ? p.Interval : null, Path = ProxyProviderValidator.SafeProviderPath(p.Path),
-                Proxy = string.IsNullOrWhiteSpace(p.Proxy) ? null : MapRuleTargetSpan(p.Proxy.AsSpan(), overrides, targets, forceProxy, sourceTerm) };
+                Proxy = string.IsNullOrWhiteSpace(p.Proxy) ? null
+                    : MapRuleTargetSpan(p.Proxy.AsSpan(), overrides, targets, forceProxy, sourceTerm)
+            };
         }
         return outMap;
     }
 
     public static string? NormalizePacketEncodingValue(string? raw) => (raw ?? "").Trim() switch {
-        "" => null, var pe when EqI(pe, "xudp") || EqI(pe, "packetaddr") => "xudp", var pe when EqI(pe, "none") => "none", _ => null };
+        "" => null, var pe when EqI(pe, "xudp") || EqI(pe, "packetaddr") => "xudp", var pe when EqI(pe, "none") => "none", _ => null
+    };
 
     internal static string AllocateUniqueNodeName(string baseName, HashSet<string> used, Dictionary<string, int> nextSuffix) {
         var name = baseName;
-        if (!ReservedNodeNamesIgnoreCase.Contains(name) && !used.Contains(name)) nextSuffix[baseName] = 2;
-        else { var sfx = nextSuffix.GetValueOrDefault(baseName, 2);
+        if (!ReservedNodeNamesIgnoreCase.Contains(name) && !used.Contains(name)) {
+            nextSuffix[baseName] = 2;
+        } else {
+            var sfx = nextSuffix.GetValueOrDefault(baseName, 2);
             while (ReservedNodeNamesIgnoreCase.Contains(name = $"{baseName} {sfx}") || used.Contains(name)) sfx++;
-            nextSuffix[baseName] = sfx + 1; }
-        used.Add(name); return name;
+            nextSuffix[baseName] = sfx + 1;
+        }
+        used.Add(name);
+        return name;
     }
 }

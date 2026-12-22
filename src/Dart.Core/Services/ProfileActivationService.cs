@@ -26,7 +26,7 @@ public sealed class ProfileActivationServiceHooks {
 public sealed class ProfileActivationService(
     AppStore store, CoreManager core, TransactionJournal transactions,
     RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker,
-    ProfileActivationServiceHooks? hooks = null) {
+    ProfileActivationServiceHooks? hooks = null) : MutationServiceBase(hooks?.Host) {
     public const string CustomOnlyProfileId = AppConstants.CustomOnlyProfileId;
     private readonly AppStore _store = store ?? throw new ArgumentNullException(nameof(store));
     private readonly CoreManager _core = core ?? throw new ArgumentNullException(nameof(core));
@@ -36,16 +36,7 @@ public sealed class ProfileActivationService(
     private readonly ConfigApplyTracker _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
     private readonly ProfileActivationServiceHooks _hooks = hooks ?? new();
 
-    private bool IsEn => _hooks.Host?.IsEnglish ?? true;
-    private string Msg(string en, string zh) => IsEn ? en : zh;
     private AppSettings Cfg => _store.GetSettings();
-    private void Log(string msg) => _hooks.Host?.Log(msg);
-    private void MarkSavedPendingStartIfStopped() => _hooks.Host?.MarkSavedPendingStartIfStopped();
-    private void RefreshRecoverySummarySnapshot() => _hooks.Host?.RefreshRecoverySummary();
-    private void RaiseStateChanged() => _hooks.Host?.RaiseStateChanged();
-    private long BeginTxLog(string op, string? resourceId = null) => _hooks.Host?.BeginTxLog(op, resourceId) ?? 0;
-    private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
-        _hooks.Host?.EndTxLog(txId, op, status, elapsedMs, detail);
 
     public string? GetEffectiveActiveProfileId() =>
         _store.ActiveSubId ?? (_store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null);
@@ -54,21 +45,32 @@ public sealed class ProfileActivationService(
         HydratedSubscription? baseSub, IReadOnlyList<CustomNodeRecord> enabledCustom) {
         if (enabledCustom.Count == 0) return baseSub;
         var cap = enabledCustom.Count + (baseSub?.Nodes.Count ?? 0);
-        HashSet<string> used = new(cap, ScOrd); Dictionary<string, int> nextSfx = new(ScOrd);
+        HashSet<string> used = new(cap, ScOrd);
+        Dictionary<string, int> nextSfx = new(ScOrd);
         List<ProxyNode>? subNodes = null;
         if (baseSub != null) {
             subNodes = new List<ProxyNode>(baseSub.Nodes.Count);
             foreach (var n in baseSub.Nodes) {
-                if (n == null) continue; var bn = Blank(n.Name) ? "node" : n.Name;
+                if (n == null) continue;
+                var bn = Blank(n.Name) ? "node" : n.Name;
                 if (used.Contains(bn) || Ccb.ReservedNodeNamesIgnoreCase.Contains(bn)) {
-                    var ren = n.Clone(); ren.Name = Ccb.AllocateUniqueNodeName(bn, used, nextSfx); subNodes.Add(ren);
-                } else { used.Add(bn); nextSfx.TryAdd(bn, 2); subNodes.Add(n); }
+                    var ren = n.Clone();
+                    ren.Name = Ccb.AllocateUniqueNodeName(bn, used, nextSfx);
+                    subNodes.Add(ren);
+                } else {
+                    used.Add(bn);
+                    nextSfx.TryAdd(bn, 2);
+                    subNodes.Add(n);
+                }
             }
         }
         var customNodes = new List<ProxyNode>(enabledCustom.Count);
         foreach (var rec in enabledCustom) {
-            var cn = rec.Node.Clone(); cn.CustomNodeId = rec.Id; var fb = $"{cn.Type.ToUpperInvariant()} {cn.Server}:{cn.Port}";
-            cn.Name = Ccb.AllocateUniqueNodeName(Blank(cn.Name) ? fb : cn.Name, used, nextSfx); customNodes.Add(cn);
+            var cn = rec.Node.Clone();
+            cn.CustomNodeId = rec.Id;
+            var fb = $"{cn.Type.ToUpperInvariant()} {cn.Server}:{cn.Port}";
+            cn.Name = Ccb.AllocateUniqueNodeName(Blank(cn.Name) ? fb : cn.Name, used, nextSfx);
+            customNodes.Add(cn);
         }
         if (baseSub == null) return new() {
             Id = CustomOnlyProfileId, Name = Msg("Custom Nodes", "自定义节点"), Format = "custom",
@@ -79,7 +81,9 @@ public sealed class ProfileActivationService(
             Nodes = nodes, PolicyGroups = baseSub.PolicyGroups, ClashRules = baseSub.ClashRules,
             ClashRuleProviders = baseSub.ClashRuleProviders, ClashProxyProviders = baseSub.ClashProxyProviders,
             ClashHosts = baseSub.ClashHosts, ClashDns = baseSub.ClashDns, Raw = baseSub.Raw
-        }; baseSub.CopyMetadataTo(merged); return merged;
+        };
+        baseSub.CopyMetadataTo(merged);
+        return merged;
     }
 
     public HydratedSubscription? GetEffectiveActiveProfile() {
@@ -140,9 +144,7 @@ public sealed class ProfileActivationService(
         var miss = ProxyProviderValidator.FindUnavailableProviderFiles(prof.ClashProxyProviders, _core.CoreDataDirectory);
         if (miss.Count > 0)
             throw new FileNotFoundException($"Profile references missing local proxy-provider file(s): {string.Join(", ", miss)}");
-        var s = buildSnap.Settings;
-        var sel = buildSnap.SelectedNode ?? AutoGroup;
-        var pin = buildSnap.NodeOverride;
+        var (s, sel, pin) = (buildSnap.Settings, buildSnap.SelectedNode ?? AutoGroup, buildSnap.NodeOverride);
         var built = BuildConfigCore(prof, s, sel, buildSnap.LocalRules, buildSnap.EnabledCustomRuleSets);
         var rawSnap = ConfigInputSnapshot.Create(
             prof.Id, prof.ConfigHash, prof.FallbackNodes, buildSnap.Stamp.CustomNodesVersion, buildSnap.LocalRulesRevision,
@@ -168,8 +170,7 @@ public sealed class ProfileActivationService(
         if (validateWithCore && _core.ResolveBinaryPath() != null) {
             var (ok, output) = await CA(_core.ValidateConfigYamlAsync(built.Yaml, ct));
             if (!ok) throw new InvalidDataException(HasText(output)
-                ? $"Core configuration validation failed: {output}"
-                : "Core configuration validation failed.");
+                ? $"Core configuration validation failed: {output}" : "Core configuration validation failed.");
         }
         return (prof, built, inputSnap);
     }
@@ -210,7 +211,8 @@ public sealed class ProfileActivationService(
                 _applyTracker.MarkRolledBack(Msg("Change failed; core stopped because no active profile remains.",
                     "变更失败，因当前无有效配置已停止内核。"));
                 if (jTxId != null) Try(() => _transactions.Complete(jTxId));
-                releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
+                releaseInFlight?.Invoke();
+                RefreshRecoverySummarySnapshot();
                 RaiseStateChanged();
                 return;
             }
@@ -223,7 +225,8 @@ public sealed class ProfileActivationService(
             _applyTracker.MarkRolledBack(Msg("Change failed and was rolled back to the previous configuration.",
                 "变更应用失败，已回滚至原配置。"));
             if (jTxId != null) Try(() => _transactions.Complete(jTxId));
-            releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
+            releaseInFlight?.Invoke();
+            RefreshRecoverySummarySnapshot();
         } catch (Exception ex) { recEx = ex; }
         if (recEx != null) {
             if (jTxId != null) Try(() => _transactions.MarkRecoveryRequired(jTxId, recEx.Message));
@@ -233,10 +236,10 @@ public sealed class ProfileActivationService(
                 $"变更失败，且恢复原配置时也失败：{recEx.Message}");
             _applyTracker.SetState(
                 jTxId != null ? RuntimeConsistencyState.Unknown : RuntimeConsistencyState.RecoveryRequired, errMsg);
-            releaseInFlight?.Invoke(); RefreshRecoverySummarySnapshot();
+            releaseInFlight?.Invoke();
+            RefreshRecoverySummarySnapshot();
             RaiseStateChanged();
-            throw new OperationRecoveryException(
-                errMsg, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
+            throw new OperationRecoveryException(errMsg, OperationResultStatus.FailedWithRecoveryRequired, primaryEx, recEx);
         }
         RaiseStateChanged();
     }
@@ -244,7 +247,7 @@ public sealed class ProfileActivationService(
     public async Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) {
         _ = _store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
         await CA(_runtime.RunLifecycleAsync(async opCt => {
-            var txId = BeginTxLog("ActivateProfile", id); var sw = Stopwatch.StartNew();
+            var (txId, sw) = (BeginTxLog("ActivateProfile", id), Stopwatch.StartNew());
             _ = _store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
             var (prevId, prevPin, wasRun, wasSys) = (
                 _store.ActiveSubId, _store.GetNodeOverride(), _runtime.ActiveOrIntended, _runtime.HasSystemProxy);
@@ -322,7 +325,7 @@ public sealed class ProfileActivationService(
 
     public async Task DeactivateSubscriptionAsync(CancellationToken ct = default) {
         await CA(_runtime.RunLifecycleAsync(async opCt => {
-            var txId = BeginTxLog("ActivateProfile", CustomOnlyProfileId); var sw = Stopwatch.StartNew();
+            var (txId, sw) = (BeginTxLog("ActivateProfile", CustomOnlyProfileId), Stopwatch.StartNew());
             var (prevId, prevSel, prevPin, wasRun, wasSys) = (
                 _store.ActiveSubId, _store.SelectedNode, _store.GetNodeOverride(), _runtime.ActiveOrIntended, _runtime.HasSystemProxy);
             if (Blank(prevId)) {
@@ -342,7 +345,8 @@ public sealed class ProfileActivationService(
                 _store.CommitProfileActivation(null);
                 if (!Eq(nextSel, _store.SelectedNode)) _store.CommitRoutingSelection(nextSel, pinForCustom, updateOverride: true);
                 await CA(_runtime.CancelAuxLanesAsync());
-                if (hasCustom) MarkSavedPendingStartIfStopped(); else _applyTracker.ClearApplied();
+                if (hasCustom) MarkSavedPendingStartIfStopped();
+                else _applyTracker.ClearApplied();
                 RaiseStateChanged();
                 EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
                 return;

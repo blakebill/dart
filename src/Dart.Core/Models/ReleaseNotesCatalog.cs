@@ -15,6 +15,20 @@ public static class ReleaseNotesCatalog {
         new(v, $"Dart Network Control v{v} 更新说明", $"What's New in Dart Network Control v{v}", subZh, subEn, sections);
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
+        Entry("3.2.2",
+            "修复覆盖安装升级偶发提示“请先关闭程序”以及恢复备份后重新启用已停用订阅的问题，进一步提升长期运行稳定性。",
+            "Fixes installer upgrades falsely prompting to close the app and backup restores re-enabling disabled " +
+            "subscriptions, with steadier long-running reliability.",
+            Sec("\uE9D9", "覆盖升级与备份恢复体验修复", "Smoother Installer Upgrades & Backup Restore",
+                ("覆盖安装不再误报程序未关闭：修复退出软件或从应用内打开目录后，安装目录仍被工作目录占用导致升级安装包提示“请先关闭程序”的问题，直接覆盖升级一步到位。",
+                 "No false close-app prompt during upgrades: unpins working-directory handles from the install folder " +
+                 "so in-place installer updates finish cleanly right after Dart exits."),
+                ("恢复备份完整保留「停用订阅」状态：在停用远程订阅、纯用本地节点时导出备份，恢复或重启后不再自动重新启用第一个订阅，同时完整兼容旧版备份导入。",
+                 "Backup restore preserves disabled subscriptions: backups exported in pure local-node mode stay " +
+                 "disabled across restore and restarts while remaining compatible with older backups."),
+                ("后台长驻与切换更稳健：收敛精简底层配置与恢复协调逻辑，长时间挂托盘与多场景切换更省心。",
+                 "Steadier all-day tray operation: streamlined internal runtime and recovery coordination for cleaner " +
+                 "profile switches and long-running stability."))),
         Entry("3.2.1",
             "修复切换到本地节点仍走订阅出口与系统代理启动误报的问题，支持一键停用远程订阅，并统一规范 HALO 节点展示与表单联动。",
             "Fixes local-node traffic leaking to subscription exits and false startup proxy warnings, adds one-click " +

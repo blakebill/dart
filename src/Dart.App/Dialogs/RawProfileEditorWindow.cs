@@ -32,8 +32,11 @@ internal sealed partial class RawProfileEditorWindow : Window {
     private readonly record struct UndoPatch(int At, int NewCount, string[] OldLines, (int Line, int Char) Cursor, int MaxCols);
 
     private sealed class RowSlot(TextBlock g, Border s, TextBlock c) {
-        public readonly TextBlock Gutter = g, Code = c; public readonly Border Sel = s;
-        public string? LineRef; public int AnchorCol = -1, Start, End; public string Text = "";
+        public readonly TextBlock Gutter = g, Code = c;
+        public readonly Border Sel = s;
+        public string? LineRef;
+        public int AnchorCol = -1, Start, End;
+        public string Text = "";
         public void SetSlice(string? r, int a, int st, int en, string t) {
             if (!string.Equals(Text, t, StringComparison.Ordinal)) Code.Text = t;
             (LineRef, AnchorCol, Start, End, Text) = (r, a, st, en, t);
@@ -42,23 +45,29 @@ internal sealed partial class RawProfileEditorWindow : Window {
     private sealed partial class CodeSurfaceGrid : Grid
         { public CodeSurfaceGrid() => ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.IBeam); }
 
-    private readonly nint _ownerHwnd; private readonly bool _isEn;
+    private readonly nint _ownerHwnd;
+    private readonly bool _isEn;
     private readonly Func<string, Task<string?>> _onSaveAsync;
     private readonly TaskCompletionSource<bool> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly Grid _rootGrid; private readonly TitleBar _titleBar; private readonly Button _saveBtn;
-    private readonly TextBox _searchBox, _imeProxy; private readonly TextBlock _statusMeta, _measureTb;
+    private readonly Grid _rootGrid;
+    private readonly TitleBar _titleBar;
+    private readonly Button _saveBtn;
+    private readonly TextBox _searchBox, _imeProxy;
+    private readonly TextBlock _statusMeta, _measureTb;
     private readonly Canvas _gutterCanvas = new() { Width = 54, IsHitTestVisible = false }, _codeCanvas;
     private readonly SolidColorBrush _editorBg = new(), _gutterBg = new(), _selBrush = new(), _fgBrush = new(), _subtleBrush = new();
-    private readonly Border _caretBar, _pointerOverlay; private readonly ScrollBar _vBar, _hBar;
-    private readonly RectangleGeometry _gutterClip = new() { Rect = new(0, 0, 56, 480) };
-    private readonly RectangleGeometry _codeClip = new() { Rect = new(0, 0, 780, 480) };
+    private readonly Border _caretBar, _pointerOverlay;
+    private readonly ScrollBar _vBar, _hBar;
+    private readonly RectangleGeometry _gutterClip = new() { Rect = new(0, 0, 56, 480) }, _codeClip = new() { Rect = new(0, 0, 780, 480) };
     private readonly TranslateTransform _codeTranslate = new();
     private readonly InfoBar _errorBar = new() { Severity = InfoBarSeverity.Error, Visibility = Collapsed };
-    private readonly List<RowSlot> _slots = new(32); private readonly List<int> _clusterBounds = new(192);
+    private readonly List<RowSlot> _slots = new(32);
+    private readonly List<int> _clusterBounds = new(192);
     private readonly List<UndoPatch> _undo = new(MaxUndoDepth), _redo = new(MaxUndoDepth);
     private readonly List<string> _lines;
 
-    private nint _hwnd; private Microsoft.UI.Dispatching.DispatcherQueueTimer? _caretTimer;
+    private nint _hwnd;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _caretTimer;
     private bool _ownerDisabled, _closing, _saving, _suppressBars, _suppressProxyText;
     private bool _imeComposing, _editorFocused, _windowActive = true, _caretBlinkOn = true, _dragging, _hadSelection, _xamlRootSub;
     private int _topLine, _leftCol, _maxCols, _docVersion = 1, _visRows = 24, _visCols = 96, _sliceCols = 300;
@@ -80,7 +89,8 @@ internal sealed partial class RawProfileEditorWindow : Window {
         InputKeyboardSource.GetKeyStateForCurrentThread(k).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
     private static void DispatchUi(RawProfileEditorWindow w, Action act)
         { if (w.DispatcherQueue.HasThreadAccess) act(); else w.DispatcherQueue.TryEnqueue(() => act()); }
-    private static void ForEachActive(Action<RawProfileEditorWindow> act) { foreach (var w in ActiveWindows.Values) DispatchUi(w, () => act(w)); }
+    private static void ForEachActive(Action<RawProfileEditorWindow> act)
+        { foreach (var w in ActiveWindows.Values) DispatchUi(w, () => act(w)); }
     public static void DismissActive() => ForEachActive(w => w.BeginClose(false, force: true));
     internal static void SyncActiveThemes(bool isDark) => ForEachActive(w => w.ApplyEditorTheme(isDark));
     public static bool TryActivateActive() {
@@ -99,7 +109,8 @@ internal sealed partial class RawProfileEditorWindow : Window {
         var win = new RawProfileEditorWindow(ownerHwnd, title, initialRaw, isDark, isEn, onSaveAsync, saveButtonText, footerHint);
         if (win._hwnd != 0) ActiveWindows[win._hwnd] = win;
         if (ownerHwnd != 0) { W32.EnableWindow(ownerHwnd, false); win._ownerDisabled = true; }
-        try { win.Activate(); } catch { win.BeginClose(false, force: true); throw; }
+        try { win.Activate(); }
+        catch { win.BeginClose(false, force: true); throw; }
         onCreatedForTest?.Invoke(win); return win._tcs.Task;
     }
 
@@ -122,8 +133,11 @@ internal sealed partial class RawProfileEditorWindow : Window {
         (_searchBox.PlaceholderText, _searchBox.IsSpellCheckEnabled, _searchBox.IsTextPredictionEnabled) =
             (T("Search full profile (Enter / F3)...", "搜索全文（回车 / F3 下一处）..."), false, false);
         AutomationProperties.SetName(_searchBox, T("Search profile content", "搜索配置原文"));
-        _searchBox.KeyDown += (_, e) =>
-            { if (e.Key is VK.Enter or VK.Escape) { e.Handled = true; if (e.Key == VK.Enter) FindNext(); else FocusEditor(); } };
+        _searchBox.KeyDown += (_, e) => {
+            if (e.Key is not (VK.Enter or VK.Escape)) return;
+            e.Handled = true;
+            if (e.Key == VK.Enter) FindNext(); else FocusEditor();
+        };
         var findBtn = CreateActionButton("\uE721", T("Find", "查找"), out _, out _, out _); findBtn.Click += (_, _) => FindNext();
         (_statusMeta = Txt("", 12, subtle: true)).Margin = new(4, 0, 0, 0); UpdateCursorStatus();
         var searchRow = Cols("1*,Auto,Auto", 8, _searchBox, findBtn, _statusMeta); searchRow.Margin = new(16, 4, 16, 10);
@@ -138,33 +152,31 @@ internal sealed partial class RawProfileEditorWindow : Window {
             HorizontalAlignment = HAlign.Left, VerticalAlignment = VAlign.Top };
         AutomationProperties.SetName(_imeProxy, T("Profile content editor", "配置原文编辑区"));
         _imeProxy.TextCompositionStarted += (_, _) => _imeComposing = true;
-        _imeProxy.TextCompositionEnded += (_, _) => { _imeComposing = false; FlushImeProxyText(); };
+        _imeProxy.TextCompositionEnded += OnImeCompositionEnded;
         _imeProxy.TextChanged += (_, _) => { if (!_suppressProxyText && !_imeComposing) FlushImeProxyText(); };
         _imeProxy.PreviewKeyDown += OnEditorPreviewKeyDown;
-        _imeProxy.Paste += (_, e) => { e.Handled = true; _ = PasteFromClipboardAsync(); };
-        _imeProxy.GotFocus += (_, _) => { _editorFocused = true; ShowCaret(); };
-        _imeProxy.LostFocus += (_, _) => { _editorFocused = _imeComposing = false; HideCaret(); };
+        _imeProxy.Paste += OnImePaste;
+        _imeProxy.GotFocus += (_, _) => SetEditorFocus(true); _imeProxy.LostFocus += (_, _) => SetEditorFocus(false);
         var ctxMenu = BuildContextMenu(); _pointerOverlay = new() { Background = BrushOf(Color.FromArgb(1, 0, 0, 0)) };
         _pointerOverlay.PointerPressed += OnCodePointerPressed; _pointerOverlay.PointerMoved += OnCodePointerMoved;
-        _pointerOverlay.PointerReleased += (_, e) => { if (_dragging) { _dragging = false; _pointerOverlay.ReleasePointerCapture(e.Pointer); } };
+        _pointerOverlay.PointerReleased += OnCodePointerReleased;
         _pointerOverlay.PointerCaptureLost += (_, _) => _dragging = false; _pointerOverlay.DoubleTapped += OnCodeDoubleTapped;
-        _pointerOverlay.ContextRequested += (_, a) => { FocusEditor(); ShowContextFlyoutAt(ctxMenu, _pointerOverlay, a); };
+        _pointerOverlay.ContextRequested += (_, a) => OnContextRequested(ctxMenu, a);
         var codeHost = new CodeSurfaceGrid { Background = _editorBg, Clip = _codeClip,
             Children = { _imeProxy, _codeCanvas, _caretBar, _pointerOverlay } };
         codeHost.SizeChanged += OnCodeHostSizeChanged;
-        _vBar = MakeScrollBar(Orientation.Vertical, 3, _visRows, _visRows, v => { _wheelAccV = 0; _topLine = v; RenderViewport(); });
-        _hBar = MakeScrollBar(Orientation.Horizontal, 8, 40, _visCols, v => { _wheelAccH = 0; _leftCol = v; RenderViewport(); });
+        _vBar = MakeScrollBar(Orientation.Vertical, 3, _visRows, _visRows, v => OnBarScroll(false, v));
+        _hBar = MakeScrollBar(Orientation.Horizontal, 8, 40, _visCols, v => OnBarScroll(true, v));
         var editorShell = new Grid { Background = _editorBg, RowDefinitions = { Row(star), Row(auto) } };
         InitCols(editorShell, "54,1*,Auto", 0, gutterBorder, codeHost, _vBar);
-        SetPos(_hBar, 1, 0, 2); editorShell.Children.Add(_hBar); editorShell.PointerWheelChanged += OnEditorWheelChanged;
+        SetPos(_hBar, 1, 0, 2); editorShell.Children.Add(_hBar);
+        editorShell.PointerWheelChanged += OnEditorWheelChanged;
         var editorCard = MakeSubPanel(editorShell, new(0), 8); editorCard.Margin = new(16, 0, 16, 10);
         _errorBar.Closed += (_, _) => _errorBar.Visibility = Collapsed;
-        var hintText = !string.IsNullOrWhiteSpace(footerHint)
-            ? footerHint
+        var hintText = !string.IsNullOrWhiteSpace(footerHint) ? footerHint
             : T("Applied on save · Ctrl+F Find · F3 Next · Ctrl+Z Undo · Ctrl+S Save",
                 "保存后立即应用 · Ctrl+F 搜索 · F3 下一处 · Ctrl+Z 撤销 · Ctrl+S 保存");
-        var hint = Txt(hintText, 12, subtle: true, ellipsis: true);
-        SetTip(hint, hintText);
+        var hint = Txt(hintText, 12, subtle: true, ellipsis: true); SetTip(hint, hintText);
         var saveLbl = !string.IsNullOrWhiteSpace(saveButtonText) ? saveButtonText : T("Save", "保存");
         _saveBtn = CreateActionButton(null, saveLbl, out _, out _, out _, accent: true);
         var closeBtn = CreateActionButton(null, T("Close", "关闭"), out _, out _, out _);
@@ -175,15 +187,30 @@ internal sealed partial class RawProfileEditorWindow : Window {
             RequestedTheme = IsHighContrast ? ElementTheme.Default : (isDark ? ElementTheme.Dark : ElementTheme.Light),
             RowDefinitions = { Row(auto), Row(auto), Row(star), Row(auto) }, Children = { _titleBar, searchRow, editorCard, footer }
         };
-        Grid.SetRow(searchRow, 1); Grid.SetRow(editorCard, 2); Grid.SetRow(footer, 3);
+        Grid.SetRow(searchRow, 1); Grid.SetRow(editorCard, 2);
+        Grid.SetRow(footer, 3);
         _rootGrid.ActualThemeChanged += (_, _) => ApplyEditorTheme(_rootGrid.ActualTheme == ElementTheme.Dark);
         _rootGrid.Loaded += OnRootLoaded; _rootGrid.PreviewKeyDown += OnRootPreviewKeyDown;
         Content = _rootGrid; SetTitleBar(_titleBar);
-        Activated += (_, e) => { _windowActive = e.WindowActivationState != WindowActivationState.Deactivated;
-            if (!_windowActive) HideCaret(); else if (_editorFocused) ShowCaret(); };
+        Activated += (_, e) => OnWindowActivated(e.WindowActivationState != WindowActivationState.Deactivated);
         ConfigureWindowChromeAndBounds(title, isDark); ApplyEditorTheme(isDark);
     }
-
+    private void OnImeCompositionEnded(object s, TextCompositionEndedEventArgs e) { _imeComposing = false; FlushImeProxyText(); }
+    private void OnImePaste(object s, TextControlPasteEventArgs e) { e.Handled = true; _ = PasteFromClipboardAsync(); }
+    private void OnCodePointerReleased(object s, PointerRoutedEventArgs e)
+        { if (_dragging) { _dragging = false; _pointerOverlay.ReleasePointerCapture(e.Pointer); } }
+    private void OnContextRequested(MenuFlyout menu, ContextRequestedEventArgs a)
+        { FocusEditor(); ShowContextFlyoutAt(menu, _pointerOverlay, a); }
+    private void OnBarScroll(bool horiz, int v) {
+        if (horiz) (_wheelAccH, _leftCol) = (0, v); else (_wheelAccV, _topLine) = (0, v);
+        RenderViewport();
+    }
+    private void SetEditorFocus(bool focused) {
+        if (_editorFocused = focused) ShowCaret();
+        else { _imeComposing = false; HideCaret(); }
+    }
+    private void OnWindowActivated(bool active)
+        { if (!(_windowActive = active)) HideCaret(); else if (_editorFocused) ShowCaret(); }
     private void HideCaret() { _caretTimer?.Stop(); _caretBar.Visibility = Collapsed; }
     private void ShowCaret() { ResetCaretBlink(); UpdateCaretAndImeVisual(); }
     private void MeasureCharPx() { if (MeasurePrefixPx("MMMMMMMMMM", 10) is > 20 and var w) _charPx = w / 10.0; }
@@ -198,36 +225,44 @@ internal sealed partial class RawProfileEditorWindow : Window {
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e) {
         if (_imeComposing) return;
         var ctrl = IsKeyDown(VK.Control) && !IsKeyDown(VK.Menu);
-        if (ctrl && e.Key == VK.F) { e.Handled = true; _searchBox.Focus(FocusState.Programmatic); _searchBox.SelectAll(); }
+        if (ctrl && e.Key == VK.F) { e.Handled = true; FocusSearchBox(); }
         else if (ctrl && e.Key == VK.S) { e.Handled = true; _ = SaveAsync(); }
         else if (e.Key == VK.F3) { e.Handled = true; FindNext(); }
     }
+    private void FocusSearchBox() { _searchBox.Focus(FocusState.Programmatic); _searchBox.SelectAll(); }
     private static TextBlock MakeEditorTb(double size, Brush fg, double left, double top, bool gutter = false) {
         var tb = new TextBlock { FontFamily = EditorFont, FontSize = size, Foreground = fg,
             IsColorFontEnabled = false, IsHitTestVisible = false };
         if (gutter) (tb.Width, tb.TextAlignment) = (44, TextAlignment.Right);
-        Canvas.SetLeft(tb, left); Canvas.SetTop(tb, top); return tb;
+        Canvas.SetLeft(tb, left); Canvas.SetTop(tb, top);
+        return tb;
     }
     private ScrollBar MakeScrollBar(Orientation o, double small, double large, double vp, Action<int> onChanged) {
         var bar = new ScrollBar { Orientation = o, IndicatorMode = ScrollingIndicatorMode.MouseIndicator, SmallChange = small,
             LargeChange = large, ViewportSize = vp, HorizontalAlignment = o == Orientation.Vertical ? HAlign.Right : HAlign.Stretch,
             VerticalAlignment = o == Orientation.Horizontal ? VAlign.Bottom : VAlign.Stretch };
-        bar.ValueChanged += (_, e) => { if (!_suppressBars) onChanged((int)Round(e.NewValue)); }; return bar;
+        bar.ValueChanged += (_, e) => { if (!_suppressBars) onChanged((int)Round(e.NewValue)); };
+        return bar;
     }
     private MenuFlyout BuildContextMenu() {
         var menu = new MenuFlyout();
-        MenuFlyoutItem Add(string zh, string en, string g, Action a) { var it = MakeMenuItem(T(en, zh), g, a); menu.Items.Add(it); return it; }
+        MenuFlyoutItem Add(string zh, string en, string g, Action a) {
+            var it = MakeMenuItem(T(en, zh), g, a);
+            menu.Items.Add(it); return it;
+        }
         MenuFlyoutItem undo = Add("撤销", "Undo", "\uE7A7", () => UndoOrRedo(false)), redo = Add("重做", "Redo", "\uE7A6", () => UndoOrRedo(true));
         menu.Items.Add(new MenuFlyoutSeparator());
-        MenuFlyoutItem cut = Add("剪切", "Cut", "\uE8C6", () => CopySelection(true)), copy = Add("复制", "Copy", "\uE8C8", () => CopySelection(false));
+        var cut = Add("剪切", "Cut", "\uE8C6", () => CopySelection(true));
+        var copy = Add("复制", "Copy", "\uE8C8", () => CopySelection(false));
         Add("粘贴", "Paste", "\uE77F", () => _ = PasteFromClipboardAsync());
         var del = Add("删除", "Delete", "\uE74D", () => { if (HasSelection) HandleBackspaceOrDelete(true); });
         menu.Items.Add(new MenuFlyoutSeparator()); Add("全选", "Select All", "\uE8B3", SelectAll);
-        menu.Opening += (_, _) => { (undo.IsEnabled, redo.IsEnabled) = (_undo.Count > 0, _redo.Count > 0);
-            cut.IsEnabled = copy.IsEnabled = del.IsEnabled = HasSelection; };
+        menu.Opening += (_, _) => {
+            (undo.IsEnabled, redo.IsEnabled) = (_undo.Count > 0, _redo.Count > 0);
+            cut.IsEnabled = copy.IsEnabled = del.IsEnabled = HasSelection;
+        };
         menu.Closed += (_, _) => FocusEditor(); return menu;
     }
-
     private void ApplyEditorTheme(bool isDark) {
         if (_closing) return;
         var hc = IsHighContrast;
@@ -246,9 +281,9 @@ internal sealed partial class RawProfileEditorWindow : Window {
     private void OnEditorXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) {
         if (_closing || Abs(sender.RasterizationScale - _lastRasterScale) <= 0.005) return;
         _lastRasterScale = sender.RasterizationScale; TryIgnore(() => SetTitleBar(_titleBar));
-        (_lastMeasuredText, _caretCache) = ("", (-1, -1, -1, -1, -1)); MeasureCharPx(); RenderViewport(force: true);
+        (_lastMeasuredText, _caretCache) = ("", (-1, -1, -1, -1, -1));
+        MeasureCharPx(); RenderViewport(force: true);
     }
-
     private void ConfigureWindowChromeAndBounds(string title, bool isDark) => TryIgnore(() => {
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this); AppWindow.Title = title;
         if (Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico") is var ico && File.Exists(ico)) AppWindow.SetIcon(ico);
@@ -270,14 +305,14 @@ internal sealed partial class RawProfileEditorWindow : Window {
         }
         Center(scale); if (_hwnd != 0 && ScaleOf(_hwnd) is var actual && Abs(actual - scale) > 0.01) Center(actual);
         if (_hwnd != 0 && _ownerHwnd != 0) W32.SetWindowLongPtrW(_hwnd, W32.GWLP_HWNDPARENT, _ownerHwnd);
-        AppWindow.Closing += (_, e) => { if (_saving) e.Cancel = true; else StopAndRestoreOwner(); };
+        AppWindow.Closing += OnAppWindowClosing;
         Closed += (_, _) => {
             StopAndRestoreOwner(); _tcs.TrySetResult(false);
             if (_xamlRootSub && _rootGrid.XamlRoot is { } xr) TryIgnore(() => xr.Changed -= OnEditorXamlRootChanged);
             _xamlRootSub = false; if (_hwnd != 0) ActiveWindows.TryRemove(_hwnd, out _);
         };
     });
-
+    private void OnAppWindowClosing(AppWindow s, AppWindowClosingEventArgs e) { if (_saving) e.Cancel = true; else StopAndRestoreOwner(); }
     private void StopAndRestoreOwner() {
         (_closing, _imeComposing) = (true, false); _caretTimer?.Stop();
         if (!_ownerDisabled || _ownerHwnd == 0) return;
@@ -287,7 +322,8 @@ internal sealed partial class RawProfileEditorWindow : Window {
     private void BeginClose(bool saved, bool force = false) {
         if (_closing || (_saving && !saved && !force)) return;
         if (force) _saving = false;
-        _tcs.TrySetResult(saved); StopAndRestoreOwner(); TryIgnore(Close);
+        _tcs.TrySetResult(saved);
+        StopAndRestoreOwner(); TryIgnore(Close);
     }
     private void FocusEditor() { if (!_closing) _imeProxy.Focus(FocusState.Programmatic); }
     private void CommitCursorVisual() { UpdateCursorStatus(); RenderViewport(); }
@@ -309,7 +345,6 @@ internal sealed partial class RawProfileEditorWindow : Window {
         var col = SubSvc.CharOffsetToVisualCol(_lines[_cursor.Line], _cursor.Char) + 1;
         _statusMeta.Text = T($"Ln {_cursor.Line + 1:N0}, Col {col:N0}", $"行 {_cursor.Line + 1:N0}, 列 {col:N0}");
     }
-
     private void EnsureRealizedRows(int count) {
         for (var r = _slots.Count; r < count; r++) {
             var g = MakeEditorTb(11.5, _subtleBrush, 2, r * RowHeight + 2, gutter: true);
@@ -317,7 +352,8 @@ internal sealed partial class RawProfileEditorWindow : Window {
                 Visibility = Collapsed, IsHitTestVisible = false };
             Canvas.SetTop(sr, r * RowHeight);
             var c = MakeEditorTb(12.5, _fgBrush, TextPadX, r * RowHeight + 1);
-            _gutterCanvas.Children.Add(g); _codeCanvas.Children.Add(sr); _codeCanvas.Children.Add(c); _slots.Add(new(g, sr, c));
+            _gutterCanvas.Children.Add(g); _codeCanvas.Children.Add(sr);
+            _codeCanvas.Children.Add(c); _slots.Add(new(g, sr, c));
         }
     }
     private void OnCodeHostSizeChanged(object sender, SizeChangedEventArgs e) {
@@ -327,7 +363,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
         EnsureRealizedRows(nextVis);
         for (var r = 0; r < _slots.Count; r++) {
             var s = _slots[r]; s.Gutter.Visibility = s.Code.Visibility = r < nextVis ? Visibility.Visible : Collapsed;
-            if (r >= nextVis) { s.Sel.Visibility = Collapsed; s.LineRef = null; s.AnchorCol = -1; }
+            if (r >= nextVis) (s.Sel.Visibility, s.LineRef, s.AnchorCol) = (Collapsed, null, -1);
         }
         (_visRows, _visCols) = (nextVis, Max(16, (int)((_codeHostW - TextPadX) / _charPx)));
         _sliceCols = (int)Ceiling(_codeHostW / Max(4.5, _charPx * 0.85)) + HChunkStride + 12;
@@ -350,7 +386,6 @@ internal sealed partial class RawProfileEditorWindow : Window {
         if (pos != st.Pos) (bar.Value, st.Pos) = (pos, pos);
         _suppressBars = false;
     }
-
     private void RenderViewport(bool force = false) {
         EnsureRealizedRows(_visRows);
         int maxTop = Max(0, _lines.Count - _visRows), maxLeft = Max(0, _maxCols - _visCols + 8);
@@ -361,7 +396,8 @@ internal sealed partial class RawProfileEditorWindow : Window {
         bool docCh = _docVersion != _rendered.DocVer, topCh = force || docCh || _topLine != _rendered.Top,
             colsCh = _sliceCols != _rendered.SliceCols, sliceCh = topCh || anchorCol != _rendered.Anchor || colsCh;
         if (docCh) _titleBar.Subtitle = FormatDocSummary();
-        if (topCh) for (var r = 0; r < _visRows; r++) _slots[r].Gutter.Text = _topLine + r < _lines.Count ? $"{_topLine + r + 1}" : "";
+        if (topCh)
+            for (var r = 0; r < _visRows; r++) _slots[r].Gutter.Text = _topLine + r < _lines.Count ? $"{_topLine + r + 1}" : "";
         if (sliceCh) {
             string? prevLine = null; (int S, int E, string T) prevRes = default;
             for (var r = 0; r < _visRows; r++) {
@@ -379,7 +415,6 @@ internal sealed partial class RawProfileEditorWindow : Window {
         if (HasSelection || _hadSelection) RenderSelection(anchorCol, sliceCh);
         _rendered = (_topLine, anchorCol, _docVersion, _sliceCols); UpdateCaretAndImeVisual();
     }
-
     private void RenderSelection(int anchorCol, bool sliceChanged) {
         if (!HasSelection) {
             for (var r = 0; r < _visRows; r++) _slots[r].Sel.Visibility = Collapsed;
@@ -399,7 +434,6 @@ internal sealed partial class RawProfileEditorWindow : Window {
         }
         (_renderedSelA, _renderedSelB) = (_anchor, _cursor);
     }
-
     private double MeasurePrefixPx(string disp, int count) {
         if (count <= 0 || string.IsNullOrEmpty(disp)) return 0;
         var c = Min(count, disp.Length); var text = c == disp.Length ? disp : disp[..c];
@@ -407,7 +441,6 @@ internal sealed partial class RawProfileEditorWindow : Window {
         _measureTb.Text = text; _measureTb.Measure(new(double.PositiveInfinity, double.PositiveInfinity));
         _lastMeasuredText = text; return _lastMeasuredWidth = _measureTb.DesiredSize.Width;
     }
-
     private void UpdateCaretAndImeVisual() {
         var r = _cursor.Line - _topLine;
         if (r < 0 || r >= _visRows) { _caretBar.Visibility = Collapsed; return; }
@@ -441,7 +474,6 @@ internal sealed partial class RawProfileEditorWindow : Window {
         }
         _caretTimer.Stop(); _caretTimer.Start();
     }
-
     private (int Line, int Char) HitTest(double x, double y) {
         var line = Clamp(_topLine + Max(0, (int)Floor(y / RowHeight)), 0, _lines.Count - 1);
         var anchorCol = AnchorColOf(_leftCol); var (start, _, text) = SliceLine(_lines[line], anchorCol, _sliceCols);
@@ -452,25 +484,27 @@ internal sealed partial class RawProfileEditorWindow : Window {
         for (var pos = 0; pos < text.Length;) _clusterBounds.Add(pos = SubSvc.NextClusterEnd(text, pos));
         double Px(int idx) => MeasurePrefixPx(text, _clusterBounds[idx]);
         int lo = 0, hi = _clusterBounds.Count - 1;
-        while (lo < hi) { var mid = (lo + hi + 1) >> 1; if (Px(mid) <= targetPx) lo = mid; else hi = mid - 1; }
+        while (lo < hi) { var mid = (lo + hi + 1) >> 1; (lo, hi) = Px(mid) <= targetPx ? (mid, hi) : (lo, mid - 1); }
         var chosen = lo + 1 < _clusterBounds.Count && targetPx - Px(lo) > Px(lo + 1) - targetPx
             ? _clusterBounds[lo + 1] : _clusterBounds[lo];
         return (line, Clamp(start + chosen, 0, _lines[line].Length));
     }
-
     private void OnCodePointerPressed(object sender, PointerRoutedEventArgs e) {
         var pt = e.GetCurrentPoint(_pointerOverlay); if (!pt.Properties.IsLeftButtonPressed) return;
-        e.Handled = true; FocusEditor(); _cursor = HitTest(pt.Position.X, pt.Position.Y);
+        e.Handled = true; FocusEditor();
+        _cursor = HitTest(pt.Position.X, pt.Position.Y);
         if (!IsKeyDown(VK.Shift)) _anchor = _cursor;
-        _dragging = true; _pointerOverlay.CapturePointer(e.Pointer); ResetCaretBlink(); CommitCursorVisual();
+        _dragging = true; _pointerOverlay.CapturePointer(e.Pointer);
+        ResetCaretBlink(); CommitCursorVisual();
     }
     private void OnCodePointerMoved(object sender, PointerRoutedEventArgs e) {
         if (!_dragging) return;
-        var pt = e.GetCurrentPoint(_pointerOverlay); if (!pt.Properties.IsLeftButtonPressed) { _dragging = false; return; }
+        var pt = e.GetCurrentPoint(_pointerOverlay);
+        if (!pt.Properties.IsLeftButtonPressed) { _dragging = false; return; }
         e.Handled = true; var pos = pt.Position;
         int dy = pos.Y < 0 && _topLine > 0 ? -1 : pos.Y > _codeHostH ? 1 : 0,
             dx = pos.X < 0 && _leftCol > 0 ? -4 : pos.X > _codeHostW ? 4 : 0;
-        _topLine += dy; _leftCol = Max(0, _leftCol + dx);
+        (_topLine, _leftCol) = (_topLine + dy, Max(0, _leftCol + dx));
         var hit = HitTest(Clamp(pos.X, 0, _codeHostW), Clamp(pos.Y, 0, _codeHostH));
         if (hit != _cursor || dy != 0 || dx != 0) { _cursor = hit; CommitCursorVisual(); }
     }
@@ -479,7 +513,8 @@ internal sealed partial class RawProfileEditorWindow : Window {
         var (l, c) = HitTest(e.GetPosition(_pointerOverlay).X, e.GetPosition(_pointerOverlay).Y);
         var s = _lines[l]; int a = Clamp(c, 0, s.Length), b = a;
         static bool IsWord(char ch) => char.IsLetterOrDigit(ch) || ch is '_' or '-';
-        while (a > 0 && IsWord(s[a - 1])) a--; while (b < s.Length && IsWord(s[b])) b++;
+        while (a > 0 && IsWord(s[a - 1])) a--;
+        while (b < s.Length && IsWord(s[b])) b++;
         if (a == b && b < s.Length) b = SubSvc.NextClusterEnd(s, b);
         (_anchor, _cursor) = ((l, a), (l, b)); CommitCursorVisual();
     }
@@ -490,7 +525,9 @@ internal sealed partial class RawProfileEditorWindow : Window {
         ref var acc = ref (horiz ? ref _wheelAccH : ref _wheelAccV);
         acc += horiz ? (p.IsHorizontalMouseWheel ? p.MouseWheelDelta : -p.MouseWheelDelta) / 12.0 : -p.MouseWheelDelta / 40.0;
         var step = (int)Truncate(acc); if (step == 0) return;
-        acc -= step; if (horiz) _leftCol += step; else _topLine += step; RenderViewport();
+        acc -= step;
+        if (horiz) _leftCol += step; else _topLine += step;
+        RenderViewport();
     }
     private void FlushImeProxyText() {
         if (_closing || _saving || _suppressProxyText || string.IsNullOrEmpty(_imeProxy.Text)) return;
@@ -515,7 +552,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
             case (true, VK.Z or VK.Y): UndoOrRedo(e.Key == VK.Y || shift); break;
             case (true, VK.Home): MoveCursor((0, 0), shift); break;
             case (true, VK.End): MoveCursor((_lines.Count - 1, _lines[^1].Length), shift); break;
-            case (false, VK.Escape): if (HasSelection) { _anchor = _cursor; RenderViewport(); } else BeginClose(false); break;
+            case (false, VK.Escape): HandleEscape(); break;
             case (false, VK.Enter): InsertText("\n"); break;
             case (false, VK.Tab): InsertText("  "); break;
             case (false, VK.Back or VK.Delete): HandleBackspaceOrDelete(e.Key == VK.Back); break;
@@ -531,9 +568,14 @@ internal sealed partial class RawProfileEditorWindow : Window {
         }
         if (handled) e.Handled = true;
     }
-
-    private void MoveCursor((int Line, int Char) target, bool extend)
-        { _cursor = target; if (!extend) _anchor = target; ResetCaretBlink(); EnsureCursorVisible(); }
+    private void HandleEscape() {
+        if (HasSelection) { _anchor = _cursor; RenderViewport(); }
+        else BeginClose(false);
+    }
+    private void MoveCursor((int Line, int Char) target, bool extend) {
+        (_cursor, _anchor) = (target, extend ? _anchor : target);
+        ResetCaretBlink(); EnsureCursorVisible();
+    }
     private void MoveVertical(int delta, bool extend) {
         var nl = Clamp(_cursor.Line + delta, 0, _lines.Count - 1);
         var col = SubSvc.CharOffsetToVisualCol(_lines[_cursor.Line], _cursor.Char);
@@ -543,7 +585,8 @@ internal sealed partial class RawProfileEditorWindow : Window {
         _anchor.Line < _cursor.Line || (_anchor.Line == _cursor.Line && _anchor.Char <= _cursor.Char)
             ? (_anchor, _cursor) : (_cursor, _anchor);
     private void ApplyLinesPatch(int at, int rem, string[] rep) {
-        if (rem == rep.Length) for (var i = 0; i < rep.Length; i++) _lines[at + i] = rep[i];
+        if (rem == rep.Length)
+            for (var i = 0; i < rep.Length; i++) _lines[at + i] = rep[i];
         else { _lines.RemoveRange(at, rem); _lines.InsertRange(at, rep); }
     }
     private static void PushPatch(List<UndoPatch> s, UndoPatch p) { if (s.Count >= MaxUndoDepth) s.RemoveAt(0); s.Add(p); }
@@ -572,15 +615,17 @@ internal sealed partial class RawProfileEditorWindow : Window {
         parts[^1] += _lines[s1.Line][s1.Char..]; _cursor = _anchor = (s0.Line + parts.Length - 1, cursorChar);
         PushPatch(_undo, new(s0.Line, parts.Length, oldLines, prevCursor, _maxCols));
         _redo.Clear(); ApplyLinesPatch(s0.Line, oldCount, parts);
-        var addedMax = 0; for (var i = 0; i < parts.Length; i++) addedMax = Max(addedMax, MeasureColsFast(parts[i]));
+        var addedMax = 0;
+        for (var i = 0; i < parts.Length; i++) addedMax = Max(addedMax, MeasureColsFast(parts[i]));
         if (addedMax >= _maxCols) _maxCols = addedMax; else if (mayShrink) RecomputeMaxCols();
-        _docVersion++; ResetCaretBlink(); EnsureCursorVisible();
+        _docVersion++; ResetCaretBlink();
+        EnsureCursorVisible();
     }
 
     private void InsertText(string text) { var (s0, s1) = OrderedSelection(); ReplaceRange(s0, s1, text); }
     private void SelectAll() { (_anchor, _cursor) = ((0, 0), (_lines.Count - 1, _lines[^1].Length)); CommitCursorVisual(); }
     private void HandleBackspaceOrDelete(bool bs) {
-        if (HasSelection) { var (s0, s1) = OrderedSelection(); ReplaceRange(s0, s1, ""); return; }
+        if (HasSelection) { InsertText(""); return; }
         if (StepCursor(_cursor, !bs) is var t && t != _cursor) ReplaceRange(bs ? t : _cursor, bs ? _cursor : t, "");
     }
     private void CopySelection(bool cut) {
@@ -604,13 +649,15 @@ internal sealed partial class RawProfileEditorWindow : Window {
     }
 
     private bool FindNext(string? overrideQuery = null) {
-        var q = overrideQuery ?? _searchBox.Text; if (string.IsNullOrEmpty(q)) { UpdateCursorStatus(); return false; }
+        var q = overrideQuery ?? _searchBox.Text;
+        if (string.IsNullOrEmpty(q)) { UpdateCursorStatus(); return false; }
         var same = string.Equals(q, _lastQuery, StringComparison.OrdinalIgnoreCase);
         var (_, selEnd) = OrderedSelection();
         int startL = same ? selEnd.Line : _topLine, startC = same ? selEnd.Char : 0, hitL = -1, hitC = -1;
         _lastQuery = q; var qSpan = q.AsSpan();
         for (var step = 0; step <= _lines.Count && hitL < 0; step++) {
-            var l = (startL + step) % _lines.Count; var line = _lines[l]; var st = step == 0 ? Min(startC, line.Length) : 0;
+            var l = (startL + step) % _lines.Count; var line = _lines[l];
+            var st = step == 0 ? Min(startC, line.Length) : 0;
             if (line.Length - st >= qSpan.Length
                 && line.AsSpan(st).IndexOf(qSpan, StringComparison.OrdinalIgnoreCase) is >= 0 and var rel
                 && (step < _lines.Count || st + rel < startC)) (hitL, hitC) = (l, st + rel);
@@ -620,9 +667,9 @@ internal sealed partial class RawProfileEditorWindow : Window {
         _topLine = Clamp(hitL - _visRows / 2, 0, Max(0, _lines.Count - _visRows));
         var hitCol = SubSvc.CharOffsetToVisualCol(_lines[hitL], hitC);
         if (hitCol < _leftCol || hitCol + MeasureColsFast(q) > _leftCol + _visCols) _leftCol = Max(0, hitCol - 10);
-        _statusMeta.Text = T($"Line {hitL + 1:N0}", $"第 {hitL + 1:N0} 行"); RenderViewport(); return true;
+        _statusMeta.Text = T($"Line {hitL + 1:N0}", $"第 {hitL + 1:N0} 行");
+        RenderViewport(); return true;
     }
-
     private async Task SaveAsync() {
         if (_saving || _closing) return;
         (_saving, _saveBtn.IsEnabled, _errorBar.IsOpen, _errorBar.Visibility) = (true, false, false, Collapsed);
@@ -633,17 +680,21 @@ internal sealed partial class RawProfileEditorWindow : Window {
         if (string.IsNullOrEmpty(err)) BeginClose(true);
         else (_saveBtn.IsEnabled, _errorBar.Message, _errorBar.Visibility, _errorBar.IsOpen) = (true, err, Visibility.Visible, true);
     }
-
     public void SetTopLineForTest(int topLine) { _topLine = topLine; RenderViewport(); }
     public void SetLeftColForTest(int leftCol) { _leftCol = leftCol; RenderViewport(); }
     public bool FindNextForTest(string query) => FindNext(query);
     public bool VerifyCaretMovesForTest() {
-        var (pf, pa) = (_editorFocused, _windowActive); _editorFocused = _windowActive = true; UpdateCaretAndImeVisual();
+        var (pf, pa) = (_editorFocused, _windowActive);
+        (_editorFocused, _windowActive) = (true, true); UpdateCaretAndImeVisual();
         (_editorFocused, _windowActive) = (pf, pa); return _caretBar.Margin.Left > 0 || _caretBar.Margin.Top > 0;
     }
-    public void InsertTextForTest(string text) => InsertText(text); public void SelectAllForTest() => SelectAll();
-    public void DeleteSelectionForTest() => HandleBackspaceOrDelete(true); public void UndoForTest() => UndoOrRedo(false);
-    public int MaxColsForTest => _maxCols; public Color EditorBgColorForTest => _editorBg.Color;
-    public void ApplyThemeForTest(bool isDark) => ApplyEditorTheme(isDark); public void CloseForTest() => BeginClose(false, force: true);
+    public void InsertTextForTest(string text) => InsertText(text);
+    public void SelectAllForTest() => SelectAll();
+    public void DeleteSelectionForTest() => HandleBackspaceOrDelete(true);
+    public void UndoForTest() => UndoOrRedo(false);
+    public int MaxColsForTest => _maxCols;
+    public Color EditorBgColorForTest => _editorBg.Color;
+    public void ApplyThemeForTest(bool isDark) => ApplyEditorTheme(isDark);
+    public void CloseForTest() => BeginClose(false, force: true);
     public string ReadNormalizedText() => string.Join('\n', _lines);
 }

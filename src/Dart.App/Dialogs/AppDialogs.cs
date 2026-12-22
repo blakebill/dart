@@ -43,7 +43,8 @@ public static partial class AppDialogs {
         ("edge", "Edge"), ("random", "Random"), ("randomized", "Randomized")
     ];
 
-    private static bool IsEn(DartController c) => string.Equals(c.Store.CurrentLanguage, "en", StringComparison.OrdinalIgnoreCase);
+    private static bool IsEnLang(string? lang) => string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
+    private static bool IsEn(DartController c) => IsEnLang(c.Store.CurrentLanguage);
     private static string L(bool en, string e, string z) => en ? e : z;
     private static double DlgW(XamlRoot r, double min = 440, double max = 560) => Clamp(r.Size.Width - 120, min, max);
     private static int ParseIntTag(ComboBox cb, int fb = 0) => int.TryParse(SelectedComboTag(cb, fb.ToString()), out var v) ? v : fb;
@@ -51,15 +52,23 @@ public static partial class AppDialogs {
     private static string? TrimOrNull(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
     private static string AppendLine(string cur, string line) => string.IsNullOrWhiteSpace(cur) ? line : $"{cur.TrimEnd()}\n{line}";
     private static string Ep(string ip, string p) => string.IsNullOrEmpty(ip) ? "-" : string.IsNullOrEmpty(p) ? ip : $"{ip}:{p}";
+    private static bool IsFgdMmapActive(CoreRuntimeStatus? live) => live is { Running: true } && EqI(live.GeodataBackend, "fgd-mmap");
     private static T Top<T>(T el) where T : FrameworkElement { el.VerticalAlignment = VAlign.Top; return el; }
     private static void SetVisAll(params (UIElement El, bool Vis)[] items) { foreach (var (el, v) in items) SetVis(el, v); }
+    private static string[] SplitTrimmed(string? raw, char[] seps) => string.IsNullOrWhiteSpace(raw) ? []
+        : raw.Split(seps, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    private static List<string>? SplitCsvList(string? raw) => SplitTrimmed(raw, [',']) is { Length: > 0 } l ? [.. l] : null;
+    private static string RequireTrimmed(TextBox b, bool en, string e, string z) =>
+        b.Text.Trim() is { Length: > 0 } v ? v : throw new ArgumentException(L(en, e, z));
     private static bool IsApplyPending(DartController c) =>
         c.ConfigApplyState is RuntimeConsistencyState.SavedNotApplied or RuntimeConsistencyState.Unknown;
 
     public static bool IsDialogOpen => _dialogActive || _currentDialog != null || RawProfileEditorWindow.HasActiveWindow;
     public static void DismissActiveDialog() { if (_currentDialog is { } d) TryIgnore(d.Hide); RawProfileEditorWindow.DismissActive(); }
-
-    private readonly struct DialogGuard(bool ok) : IDisposable { public bool Ok => ok; public void Dispose() { if (ok) _dialogActive = false; } }
+    private readonly struct DialogGuard(bool ok) : IDisposable {
+        public bool Ok => ok;
+        public void Dispose() { if (ok) _dialogActive = false; }
+    }
     private static DialogGuard Enter(XamlRoot? c, out XamlRoot root) =>
         (root = (c ?? App.CurrentApp.MainShell?.Content?.XamlRoot)!) != null && !_dialogActive ? new(_dialogActive = true) : default;
     private static DialogGuard Enter(XamlRoot? c, DartController ctrl, out XamlRoot root, out bool en)
@@ -74,7 +83,6 @@ public static partial class AppDialogs {
     }
     private static async Task<ContentDialogResult> ShowDialogSerializedAsync(ContentDialog dlg) =>
         (await ShowDialogSerializedWithStatusAsync(dlg)).Result;
-
     private static ContentDialog BuildDlg(
         XamlRoot root, string title, UIElement body, string? pri = null, string? close = null, string? sec = null,
         double minW = 0, double w = 0, double maxW = 0, ContentDialogButton def = ContentDialogButton.None) {
@@ -85,12 +93,14 @@ public static partial class AppDialogs {
         dlg.DefaultButton = def == ContentDialogButton.None && pri != null ? ContentDialogButton.Primary : def;
         return dlg;
     }
-
     private sealed partial class DialogAsyncScope : IDisposable {
         private readonly CancellationTokenSource _cts = new();
         private readonly List<Task> _ops = [];
-        public CancellationToken Token => _cts.Token; public bool Closed { get; private set; } public bool Busy { get; private set; }
-        public void Track(Task op) => _ops.Add(op); public void Dispose() => _cts.Dispose();
+        public CancellationToken Token => _cts.Token;
+        public bool Closed { get; private set; }
+        public bool Busy { get; private set; }
+        public void Track(Task op) => _ops.Add(op);
+        public void Dispose() => _cts.Dispose();
         public async Task RunExclusiveAsync(
             Func<CancellationToken, Task> action, Action<bool>? onBusy = null, Action<Exception>? onError = null) {
             if (Busy || Closed) return;
@@ -98,10 +108,16 @@ public static partial class AppDialogs {
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); _ops.Add(tcs.Task);
             try { await action(Token); }
             catch (OperationCanceledException) { } catch (Exception ex) { if (!Closed) onError?.Invoke(ex); }
-            finally { Busy = false; tcs.TrySetResult(); if (!Closed) onBusy?.Invoke(false); }
+            finally {
+                Busy = false; tcs.TrySetResult();
+                if (!Closed) onBusy?.Invoke(false);
+            }
         }
         public async Task<ContentDialogResult> ShowAsync(ContentDialog dlg, Action? onClosed = null) {
-            dlg.Closed += (_, _) => { Closed = true; onClosed?.Invoke(); TryIgnore(_cts.Cancel); };
+            dlg.Closed += (_, _) => {
+                Closed = true; onClosed?.Invoke();
+                TryIgnore(_cts.Cancel);
+            };
             try { return await ShowDialogSerializedAsync(dlg); }
             finally { TryIgnore(_cts.Cancel); try { await Task.WhenAll(_ops); } catch { } }
         }
@@ -121,7 +137,6 @@ public static partial class AppDialogs {
         }
         if (primary) dlg.PrimaryButtonClick += Handler; else dlg.SecondaryButtonClick += Handler;
     }
-
     internal static TextBox MakeBox(string? header, string? val = null, string? ph = null, bool multiline = false) => new() {
         Header = string.IsNullOrEmpty(header) ? null : header, PlaceholderText = ph ?? "", AcceptsReturn = multiline,
         Text = val ?? "", IsSpellCheckEnabled = false, IsTextPredictionEnabled = false, HorizontalAlignment = HAlign.Stretch
@@ -146,6 +161,8 @@ public static partial class AppDialogs {
     private static InfoBar MakeErrorBar() => new() { Severity = InfoBarSeverity.Error, IsClosable = false, Visibility = Collapsed };
     private static Border MakeRowCard(UIElement c, bool sub = false) =>
         sub ? MakeSubPanel(c, new(12, 8, 12, 8), 8) : MakePanel(c, new(12, 8, 12, 8), 8);
+    private static Border MakeBadgeRowCard(FrameworkElement left, string badgeText, string badgeTone, bool sub = false, double gap = 8) =>
+        MakeRowCard(Cols("1*,Auto", gap, left, MakeBadge(badgeText, badgeTone)), sub);
     private static Button MakeBtn(string text, Action? onClick = null, bool accent = false, double minW = 0) {
         var b = UiKit.MakeBtn(text, fontSize: 14, accent: accent, minWidth: minW);
         if (onClick != null) b.Click += (_, _) => onClick(); return b;
@@ -153,18 +170,36 @@ public static partial class AppDialogs {
     private static Button MakeSmallIconBtn(string glyph, string tip, bool enabled, Action onClick) {
         var b = MakeIconButton(glyph, out _, iconSize: 11, boxSize: 26);
         (b.Width, b.CornerRadius, b.IsEnabled) = (28, new(4), enabled);
-        ToolTipService.SetToolTip(b, tip); b.Click += (_, _) => onClick(); return b;
+        ToolTipService.SetToolTip(b, tip); b.Click += (_, _) => onClick();
+        return b;
     }
     private static Button MakeClipBtn(string label, Func<Task> onClick) {
         var b = CreateActionButton("\uE77F", label, out _, out _, out _, fontSize: 12);
-        b.HorizontalAlignment = HAlign.Left; b.Click += async (_, _) => await onClick(); return b;
+        b.HorizontalAlignment = HAlign.Left; b.Click += async (_, _) => await onClick();
+        return b;
     }
     private static TextBlock MakeErrText(string msg) =>
         new() { Text = msg, FontSize = 14, TextWrapping = TextWrapping.Wrap, Foreground = BrushOf(AccessibleDangerColor()) };
-    private static TextBlock MakeSelTxt(string text = "", double size = 12, bool subtle = true)
-        { var tb = Txt(text, size, subtle: subtle, wrap: true); tb.IsTextSelectionEnabled = true; return tb; }
-    private static TextBlock MakeTipTxt(string text, double size = 12, bool subtle = false, bool semi = false)
-        { var tb = Txt(text, size, semi: semi, subtle: subtle, ellipsis: true); ToolTipService.SetToolTip(tb, text); return tb; }
+    private static void ShowPanelError(Panel panel, string msg) { panel.Children.Clear(); panel.Children.Add(MakeErrText(msg)); }
+    private static TextBlock MakeSelTxt(string text = "", double size = 12, bool subtle = true) {
+        var tb = Txt(text, size, subtle: subtle, wrap: true);
+        tb.IsTextSelectionEnabled = true; return tb;
+    }
+    private static TextBlock MakeTipTxt(string text, double size = 12, bool subtle = false, bool semi = false) {
+        var tb = Txt(text, size, semi: semi, subtle: subtle, ellipsis: true);
+        ToolTipService.SetToolTip(tb, text); return tb;
+    }
+    private static void SetSpinnerActive(ProgressRing ring, bool active) =>
+        (ring.IsActive, ring.Visibility) = (active, active ? Visible : Collapsed);
+    private static void SetInfoBar(InfoBar bar, bool show, string? title = null, string? message = null) {
+        if (show) (bar.Title, bar.Message) = (title ?? "", message ?? "");
+        bar.IsOpen = show; SetVis(bar, show);
+    }
+    private static IProgress<double> MakeDialogProgress(DialogAsyncScope scope, ProgressBar bar) =>
+        new Progress<double>(p => { if (!scope.Closed) bar.Value = Clamp(p * 100, 0, 100); });
+    private static Action MakeDialogCleanup(ProgressRing ring, Action trim) => () => {
+        ring.IsActive = false; trim();
+    };
 
     internal static ComboBox MakeTagCombo(
         string? header, ReadOnlySpan<(string Tag, string Label)> opts, string? initTag, bool editable = false) {
@@ -180,8 +215,9 @@ public static partial class AppDialogs {
     internal static void SelectComboTag(ComboBox cb, string? tag) {
         if (string.IsNullOrEmpty(tag)) return;
         foreach (var obj in cb.Items)
-            if (obj is ComboBoxItem { Tag: string t } it && string.Equals(t, tag, StringComparison.OrdinalIgnoreCase))
-                { cb.SelectedItem = it; return; }
+            if (obj is ComboBoxItem { Tag: string t } it && string.Equals(t, tag, StringComparison.OrdinalIgnoreCase)) {
+                cb.SelectedItem = it; return;
+            }
         if (cb.IsEditable && !string.IsNullOrWhiteSpace(tag)) cb.Text = tag;
     }
 
@@ -202,7 +238,8 @@ public static partial class AppDialogs {
     private static ScrollViewer MakeDialogScroll(UIElement content, double maxH = 0, double h = 0, double w = 0) {
         var sv = new ScrollViewer { Content = content, HorizontalScrollMode = ScrollMode.Disabled,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        if (maxH > 0) sv.MaxHeight = maxH; if (h > 0) sv.Height = h; if (w > 0) sv.Width = w; return sv;
+        if (maxH > 0) sv.MaxHeight = maxH; if (h > 0) sv.Height = h;
+        if (w > 0) sv.Width = w; return sv;
     }
     private static void SetErrorBar(InfoBar bar, string? msg) {
         bar.IsOpen = false;
@@ -219,7 +256,8 @@ public static partial class AppDialogs {
             IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed, IsSettingsVisible = false,
             IsPaneToggleButtonVisible = false, AlwaysShowHeader = false, IsTitleBarAutoPaddingEnabled = false,
             VerticalAlignment = VAlign.Top, Margin = new(-4, -6, -4, 0) };
-        var items = new NavigationViewItem[tabs.Length]; int active = initialIndex; var suppress = true;
+        var items = new NavigationViewItem[tabs.Length]; int active = initialIndex;
+        var suppress = true;
         for (var i = 0; i < tabs.Length; i++)
             nav.MenuItems.Add(items[i] = new() { Content = tabs[i].Text, Icon = FluentIcon(tabs[i].Glyph, 14), Tag = i });
         if ((uint)initialIndex < (uint)items.Length) nav.SelectedItem = items[initialIndex];
@@ -230,9 +268,10 @@ public static partial class AppDialogs {
         suppress = false;
         return (nav, items, () => active, i => { if ((uint)i < (uint)items.Length && i != active) nav.SelectedItem = items[i]; });
     }
-    private static void BindRootHeightSync(ContentDialog dlg, XamlRoot root, Action sync) {
-        sync();
-        Windows.Foundation.TypedEventHandler<XamlRoot, XamlRootChangedEventArgs> onRoot = (_, _) => sync();
+    private static void BindRootHeightSync(ContentDialog dlg, XamlRoot root, Action<double> sync) {
+        void Apply() { dlg.Resources["ContentDialogMaxHeight"] = Max(756.0, root.Size.Height - 32.0); sync(root.Size.Height); }
+        Apply();
+        Windows.Foundation.TypedEventHandler<XamlRoot, XamlRootChangedEventArgs> onRoot = (_, _) => Apply();
         root.Changed += onRoot; dlg.Closed += (_, _) => root.Changed -= onRoot;
     }
     private static void AddTabbedFrame(
@@ -245,8 +284,11 @@ public static partial class AppDialogs {
         string startMsg, Func<CancellationToken, Task> work, bool lockSecondary = false, Action? onClick = null) =>
         dlg.PrimaryButtonClick += async (_, e) => {
             e.Cancel = true; onClick?.Invoke();
-            await scope.RunExclusiveAsync(ct => { bar.Value = 0; msg.Text = startMsg; return work(ct); }, busy => {
-                dlg.IsPrimaryButtonEnabled = !busy; if (lockSecondary) dlg.IsSecondaryButtonEnabled = !busy; SetVis(bar, busy);
+            await scope.RunExclusiveAsync(ct => {
+                (bar.Value, msg.Text) = (0, startMsg); return work(ct);
+            }, busy => {
+                dlg.IsPrimaryButtonEnabled = !busy;
+                if (lockSecondary) dlg.IsSecondaryButtonEnabled = !busy; SetVis(bar, busy);
             }, ex => msg.Text = ex.Message);
         };
 
@@ -260,9 +302,10 @@ public static partial class AppDialogs {
         UIElement host = useScroll ? MakeDialogScroll(output, maxH: 360) : output;
         if (useScroll && !autoRun) host.Visibility = Collapsed;
         using var scope = new DialogAsyncScope();
-        Task Run() => scope.RunExclusiveAsync(
-            ct => { output.Children.Clear(); host.Visibility = Visible; return runAsync(input.Text, output, ct); },
-            busy => runBtn.IsEnabled = !busy, ex => output.Children.Add(MakeErrText(ex.Message)));
+        Task Run() => scope.RunExclusiveAsync(ct => {
+            output.Children.Clear(); host.Visibility = Visible;
+            return runAsync(input.Text, output, ct);
+        }, busy => runBtn.IsEnabled = !busy, ex => output.Children.Add(MakeErrText(ex.Message)));
         runBtn.Click += async (_, _) => await Run(); if (autoRun) _ = Run();
         await scope.ShowAsync(BuildDlg(root, title, VStack(12, Cols("1*,Auto", 8, input, runBtn), host),
             close: L(en, "Close", "关闭"), minW: useScroll ? 0 : 460, w: useScroll ? DlgW(root) : 0, maxW: useScroll ? 640 : 0));
@@ -278,9 +321,8 @@ public static partial class AppDialogs {
 
     public static async Task<bool> ShowWhatsNewAsync(XamlRoot? xamlRoot, ReleaseNotesEntry entry, string lang) {
         using var g = Enter(xamlRoot, out var root); if (!g.Ok) return false;
-        var en = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase);
-        var recent = ReleaseNotesCatalog.GetRecentEntries(entry.Version); var activeVer = entry.Version;
-        var body = new StackPanel { Spacing = 10 };
+        var en = IsEnLang(lang); var recent = ReleaseNotesCatalog.GetRecentEntries(entry.Version);
+        var activeVer = entry.Version; var body = new StackPanel { Spacing = 10 };
         var dlg = BuildDlg(root, en ? entry.TitleEn : entry.TitleZh, body, pri: L(en, "Got it", "知道了"),
             sec: L(en, "Full Release Notes", "完整发行说明"), w: DlgW(root, 420, 540), maxW: 620);
         (StackPanel Pane, ScrollViewer Scroll, bool Single) BuildPane(IReadOnlyList<ReleaseNotesEntry> items, string tone) {
@@ -289,7 +331,10 @@ public static partial class AppDialogs {
                 Txt(en ? e.SubtitleEn : e.SubtitleZh, 12.5, subtle: true, wrap: true));
             var single = items.Count == 1;
             foreach (var r in items) {
-                if (!single) { var h = Head(r); if (host.Children.Count > 0) h.Margin = new(0, 6, 0, 0); host.Children.Add(h); }
+                if (!single) {
+                    var h = Head(r);
+                    if (host.Children.Count > 0) h.Margin = new(0, 6, 0, 0); host.Children.Add(h);
+                }
                 foreach (var sec in r.Sections) {
                     var icon = FluentIcon(sec.Glyph, 14); icon.Foreground = BrushOf(AccessibleAccentColor());
                     var card = VStack(8, HStack(8, icon, Txt(en ? sec.HeadingEn : sec.HeadingZh, 13.5, semi: true)));
@@ -302,19 +347,19 @@ public static partial class AppDialogs {
             }
             var sv = MakeDialogScroll(host); return (single ? VStack(10, Head(items[0]), sv) : VStack(0, sv), sv, single);
         }
-        var thisPane = BuildPane(new[] { entry }, "accent"); (StackPanel Pane, ScrollViewer Scroll, bool Single)? recentPane = null;
-        void SyncHeight() {
-            dlg.Resources["ContentDialogMaxHeight"] = Max(756.0, root.Size.Height - 32.0);
-            thisPane.Scroll.MaxHeight = Clamp(root.Size.Height - 372.0, 160.0, 640.0);
-            if (recentPane is { } rp) rp.Scroll.MaxHeight = Clamp(root.Size.Height - (rp.Single ? 372.0 : 300.0), 160.0, 640.0);
+        var thisPane = BuildPane(new[] { entry }, "accent");
+        (StackPanel Pane, ScrollViewer Scroll, bool Single)? recentPane = null;
+        void SyncScrollHeights(double rootH) {
+            thisPane.Scroll.MaxHeight = Clamp(rootH - 372.0, 160.0, 640.0);
+            if (recentPane is { } rp) rp.Scroll.MaxHeight = Clamp(rootH - (rp.Single ? 372.0 : 300.0), 160.0, 640.0);
         }
-        BindRootHeightSync(dlg, root, SyncHeight);
+        BindRootHeightSync(dlg, root, SyncScrollHeights);
         if (recent.Count > 0) AddTabbedFrame(body, [
             (L(en, $"This Release (v{entry.Version})", $"本次更新 (v{entry.Version})"), "\uE946"),
             (L(en, "Recent Updates", "近期更新"), "\uE81C")
         ], thisPane.Pane, (idx, nav) => {
             activeVer = idx == 1 ? recent[0].Version : entry.Version;
-            if (idx == 1 && recentPane == null) { recentPane = BuildPane(recent, "teal"); SyncHeight(); }
+            if (idx == 1 && recentPane == null) { recentPane = BuildPane(recent, "teal"); SyncScrollHeights(root.Size.Height); }
             var t = idx == 1 ? recentPane!.Value : thisPane;
             t.Scroll.ChangeView(null, 0, null, disableAnimation: true); nav(t.Pane, idx, false);
         });
@@ -329,7 +374,8 @@ public static partial class AppDialogs {
     private sealed partial class FallbackAvailRowControl : Button {
         private readonly BadgeSlot _region = new("", "neutral"), _proto = new("", "indigo");
         private readonly TextBlock _name = Txt(size: 12.5, ellipsis: true);
-        private FallbackItem _entry; private bool _hasEntry;
+        private FallbackItem _entry;
+        private bool _hasEntry;
         public FallbackAvailRowControl(Action<FallbackItem> onAdd) {
             HorizontalAlignment = HorizontalContentAlignment = HAlign.Stretch;
             (Padding, CornerRadius, BorderThickness) = (new(8, 5, 8, 5), new(6), new(0));
@@ -383,7 +429,8 @@ public static partial class AppDialogs {
             string.Join('\n', cur.TunBypassProcesses), "WeChat.exe\nsteam.exe\nC:\\Games\\Game.exe", h: 170, wrap: true);
         var domBox = MakeMonoBox(T("Bypass Domains / Fake-IP Exemptions (one per line)", "绕过域名 / Fake-IP 豁免（每行一条）"),
             string.Join('\n', cur.TunBypassDomains), "+.corp.local\nnas.example.com\n*.stun.*.*", h: 210, wrap: true);
-        var procRow = BuildRunningProcessPicker(ctrl, en, exe => procBox.Text = AppendLine(procBox.Text, exe), out var loadProcs, out var hasProcs);
+        var procRow = BuildRunningProcessPicker(ctrl, en,
+            exe => procBox.Text = AppendLine(procBox.Text, exe), out var loadProcs, out var hasProcs);
         StackPanel Pane(string e, string z, params UIElement[] els) => VStack(8, [Txt(T(e, z), 12, subtle: true, wrap: true), .. els]);
         var cidrPane = Pane("Excludes subnets via Windows OS routes & direct rules (beats TUN even in Global mode; prefix >= /2).",
             "同时注入 Windows 系统路由与最高优先级直连规则（全局模式下也生效，掩码须 >= /2）。", cidrBox);
@@ -400,8 +447,7 @@ public static partial class AppDialogs {
         body.Children.Add(errBar); var saved = false;
         var dlg = BuildDlg(root, T("Custom TUN Bypass", "自定义 TUN 绕过"), body, pri: T("Save", "保存"),
             sec: T("Clear All", "清空全部"), close: T("Cancel", "取消"), w: DlgW(root, 400, 500), maxW: 560);
-        static string[] SplitEntries(string raw) =>
-            raw.Split(['\r', '\n', ',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        char[] entrySeps = ['\r', '\n', ',', ';'];
         async Task CommitAsync(List<string> cidrs, List<string> procs, List<string> doms) {
             var u = ctrl.Store.UpdateSettings(s => (s.TunBypassCidrs, s.TunBypassProcesses, s.TunBypassDomains) = (cidrs, procs, doms));
             saved = true; await ctrl.ApplySavedSettingsAsync(u.EnableTun);
@@ -413,15 +459,15 @@ public static partial class AppDialogs {
         }
         BindDeferredClick(dlg, true, async _ => {
             List<string> cidrs = [];
-            foreach (var raw in SplitEntries(cidrBox.Text)) {
+            foreach (var raw in SplitTrimmed(cidrBox.Text, entrySeps)) {
                 if (!AppStore.TryNormalizeTunBypassCidr(raw, out var norm))
                     throw new ArgumentException(T($"Invalid IP or CIDR: '{raw}' (prefix must be >= /2).",
                         $"无效的 IP 或 CIDR 网段：「{raw}」（前缀掩码须 >= /2）。"));
                 cidrs.Add(norm);
             }
             await CommitAsync(AppStore.NormalizeTunBypassCidrs(cidrs),
-                AppStore.NormalizeTunBypassProcesses(SplitEntries(procBox.Text)),
-                AppStore.NormalizeTunBypassDomains(SplitEntries(domBox.Text)));
+                AppStore.NormalizeTunBypassProcesses(SplitTrimmed(procBox.Text, entrySeps)),
+                AppStore.NormalizeTunBypassDomains(SplitTrimmed(domBox.Text, entrySeps)));
         }, errBar: errBar);
         BindDeferredClick(dlg, false, _ => CommitAsync([], [], []), errBar: errBar);
         await ShowDialogSerializedAsync(dlg); return saved;
@@ -455,16 +501,15 @@ public static partial class AppDialogs {
             SetVisAll((structuredPanel, !isText), (textRulesBox, isText), (procRow, isProc));
             if (isProc && !hasProcs()) loadProcs(false);
         }
-        modeRadios.SelectionChanged += (_, _) => SyncPane(); typeCombo.SelectionChanged += (_, _) => SyncPane(); SyncPane();
+        modeRadios.SelectionChanged += (_, _) => SyncPane();
+        typeCombo.SelectionChanged += (_, _) => SyncPane(); SyncPane();
         var errBar = MakeErrorBar();
         var body = VStack(12, nameBox, modeRadios, structuredPanel, textRulesBox, errBar); body.MinWidth = 460;
         var dlg = BuildDlg(root, initial == null ? T("Add Local Rule", "添加本地规则") : T("Edit Local Rule", "编辑本地规则"),
             MakeDialogScroll(body, maxH: 520), pri: T("Save", "保存"), close: T("Close", "关闭"));
         BindDeferredClick(dlg, true, async _ => {
-            var vals = valuesBox.Text.Split(['\r', '\n', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            var enabled = initial != null
-                ? (ctrl.Store.ListLocalRules().FirstOrDefault(x => Eq(x.Id, initial.Id))?.Enabled ?? initial.Enabled)
-                : true;
+            var vals = SplitTrimmed(valuesBox.Text, ['\r', '\n', ',']);
+            var enabled = initial == null || (ctrl.Store.ListLocalRules().FirstOrDefault(x => Eq(x.Id, initial.Id))?.Enabled ?? initial.Enabled);
             await ctrl.SaveLocalRuleAsync(new() { Id = initial?.Id ?? Guid.NewGuid().ToString(), Name = nameBox.Text,
                 Mode = (modeRadios.SelectedItem as RadioButton)?.Tag as string ?? "structured",
                 MatchType = SelectedComboTag(typeCombo, "domain_suffix"), Target = SelectedComboTag(targetCombo, "proxy"),
@@ -493,7 +538,9 @@ public static partial class AppDialogs {
             await ctrl.SaveRemoteRuleSetAsync(latest);
         }
         BindDeferredClick(dlg, true, _ => SaveEditsAsync(), errBar: errBar);
-        BindDeferredClick(dlg, false, async _ => { await SaveEditsAsync(); await ctrl.RefreshRemoteRuleSetAsync(crsId); }, errBar: errBar);
+        BindDeferredClick(dlg, false, async _ => {
+            await SaveEditsAsync(); await ctrl.RefreshRemoteRuleSetAsync(crsId);
+        }, errBar: errBar);
         await ShowDialogSerializedAsync(dlg);
     }
 
@@ -502,8 +549,7 @@ public static partial class AppDialogs {
         var loaded = await Task.Run(() => (Raw: ctrl.Store.GetSubscriptionNameAndRaw(profileId),
             Meta: ctrl.Store.GetSubscriptionMetadata(profileId)));
         if (loaded.Raw == null || loaded.Meta == null || App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
-        var (subName, raw) = loaded.Raw.Value;
-        var expectedHash = loaded.Meta.ConfigHash;
+        var (subName, raw) = loaded.Raw.Value; var expectedHash = loaded.Meta.ConfigHash;
         var isActiveAndRunning = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
         var saveText = isActiveAndRunning ? L(en, "Save & Apply", "保存并应用") : L(en, "Save", "保存");
         var hint = isActiveAndRunning
@@ -517,28 +563,24 @@ public static partial class AppDialogs {
                 var willApplyLive = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
                 try {
                     var upd = await ctrl.SaveRawSubscriptionContentAsync(profileId, edited, expectedConfigHash: expectedHash);
-                    if (willApplyLive)
-                        ctrl.RaiseToast(L(en, $"Saved and applied to running core ({upd.NodeCount} nodes)",
-                            $"已保存并应用到运行中的内核（{upd.NodeCount} 个节点）"), false);
-                    else if (!ctrl.Core.IsRunning)
-                        ctrl.RaiseToast(L(en, $"Configuration saved ({upd.NodeCount} nodes); core is stopped, takes effect on next start.",
-                            $"配置已保存（{upd.NodeCount} 个节点），内核停止中，下次启动后生效。"), false);
-                    else
-                        ctrl.RaiseToast(L(en, $"Configuration saved ({upd.NodeCount} nodes); takes effect when this profile is activated.",
-                            $"配置已保存（{upd.NodeCount} 个节点），启用该配置后生效。"), false);
+                    ctrl.RaiseToast(willApplyLive
+                        ? L(en, $"Saved and applied to running core ({upd.NodeCount} nodes)",
+                            $"已保存并应用到运行中的内核（{upd.NodeCount} 个节点）")
+                        : !ctrl.Core.IsRunning
+                            ? L(en, $"Configuration saved ({upd.NodeCount} nodes); core is stopped, takes effect on next start.",
+                                $"配置已保存（{upd.NodeCount} 个节点），内核停止中，下次启动后生效。")
+                            : L(en, $"Configuration saved ({upd.NodeCount} nodes); takes effect when this profile is activated.",
+                                $"配置已保存（{upd.NodeCount} 个节点），启用该配置后生效。"), false);
                     return null;
                 } catch (ProfileVersionConflictException ex) {
-                    expectedHash = ctrl.Store.GetSubscriptionMetadata(profileId)?.ConfigHash;
-                    return ex.Message;
+                    expectedHash = ctrl.Store.GetSubscriptionMetadata(profileId)?.ConfigHash; return ex.Message;
                 } catch (OperationSupersededException) {
                     return L(en, "Save was interrupted by another operation. Click Save to try again.",
                         "保存被其他操作中断，请再次点击「保存」重试。");
                 } catch (OperationRecoveryException ex) {
-                    return L(en, $"Apply failed and recovery is required: {ex.Message}",
-                        $"应用配置失败且需要恢复：{ex.Message}");
+                    return L(en, $"Apply failed and recovery is required: {ex.Message}", $"应用配置失败且需要恢复：{ex.Message}");
                 } catch (InvalidDataException ex) {
-                    return L(en, $"Validation failed (not saved): {ex.Message}",
-                        $"配置校验失败（未保存）：{ex.Message}");
+                    return L(en, $"Validation failed (not saved): {ex.Message}", $"配置校验失败（未保存）：{ex.Message}");
                 } catch (Exception ex) {
                     if (willApplyLive && ctrl.ConfigApplyState == RuntimeConsistencyState.RolledBack)
                         return L(en, $"Apply failed and rolled back to previous configuration: {ex.Message}",
@@ -572,10 +614,11 @@ public static partial class AppDialogs {
 
     public static async Task<bool> ShowFallbackConfigDialogAsync(XamlRoot? xamlRoot, DartController ctrl, string lang) {
         using var g = Enter(xamlRoot, out var root); if (!g.Ok) return false;
-        var en = string.Equals(lang, "en", StringComparison.OrdinalIgnoreCase); string T(string e, string z) => en ? e : z;
+        var en = IsEnLang(lang); string T(string e, string z) => en ? e : z;
         var profile = ctrl.GetEffectiveActiveProfile();
-        if (profile == null || string.IsNullOrWhiteSpace(ctrl.Store.ActiveSubId))
-            { ctrl.RaiseToast(T("Add and select a subscription profile first.", "请先导入并启用一个订阅配置。"), true); return false; }
+        if (profile == null || string.IsNullOrWhiteSpace(ctrl.Store.ActiveSubId)) {
+            ctrl.RaiseToast(T("Add and select a subscription profile first.", "请先导入并启用一个订阅配置。"), true); return false;
+        }
         var byName = new Dictionary<string, FallbackItem>(StringComparer.Ordinal);
         List<FallbackItem> candidates = [], selectedNodes = [], filtered = [];
         foreach (var n in profile.Nodes) {
@@ -594,7 +637,8 @@ public static partial class AppDialogs {
         var boundCount = -1; Action? renderSelRef = null, renderAvailRef = null;
         var (availRepeater, availFactory) = CreatePooledRepeater(() => new FallbackAvailRowControl(cand => {
             if (selectedNodes.Count >= 64 || !selectedSet.Add(cand.Node.Name)) return;
-            selectedNodes.Add(cand); renderSelRef?.Invoke(); renderAvailRef?.Invoke();
+            selectedNodes.Add(cand);
+            renderSelRef?.Invoke(); renderAvailRef?.Invoke();
         }), (r, i) => { if ((uint)i < (uint)filtered.Count) r.Bind(filtered[i], en); }, r => r.Clear(), spacing: 2, maxPool: 16);
         var errBar = MakeErrorBar();
         var availHeader = Cols("Auto,1*", 8, Txt(T("Add Nodes", "添加主备节点"), 13, semi: true), searchBox);
@@ -626,7 +670,8 @@ public static partial class AppDialogs {
             if (selectedNodes.Count == 0) {
                 var em = Txt(T("Default mode: all available nodes in subscription order. Click any node below to customize.",
                     "当前为默认模式（按订阅顺序包含全部可用节点），点击下方节点即可开始定制主备顺序。"), 12, subtle: true, wrap: true);
-                em.Margin = new(6, 10, 6, 10); selectedStack.Children.Add(em); return;
+                em.Margin = new(6, 10, 6, 10);
+                selectedStack.Children.Add(em); return;
             }
             void Swap(int a, int b) { (selectedNodes[a], selectedNodes[b]) = (selectedNodes[b], selectedNodes[a]); RenderSelected(); }
             for (var i = 0; i < selectedNodes.Count; i++) {
@@ -649,10 +694,12 @@ public static partial class AppDialogs {
             }
         }
         (renderSelRef, renderAvailRef) = (RenderSelected, RenderAvailable);
-        searchBox.TextChanged += (_, _) => RenderAvailable(); RenderSelected(); RenderAvailable();
+        searchBox.TextChanged += (_, _) => RenderAvailable();
+        RenderSelected(); RenderAvailable();
         var saved = false;
         async Task CommitAsync(List<FallbackNodeEntry>? entries) {
-            var live = await ctrl.SetActiveProfileFallbackNodesAsync(entries); saved = true; var n = entries?.Count ?? 0;
+            var live = await ctrl.SetActiveProfileFallbackNodesAsync(entries);
+            saved = true; var n = entries?.Count ?? 0;
             ctrl.RaiseToast(n == 0 ? T("Reset Fallback to default (all available nodes).", "已恢复 Fallback 默认策略（全部可用节点）。")
                 : live ? T($"Saved {n} Fallback node(s) and applied.", $"已保存 Fallback 主备顺序（{n} 个节点）并立即生效。")
                        : T($"Saved {n} Fallback node(s); applies when Fallback is active.",
@@ -664,12 +711,34 @@ public static partial class AppDialogs {
         await ShowDialogSerializedAsync(dlg); return saved;
     }
 
+    private static (string Tag, string Label)[] BuildCustomNodeDialerOptions(
+        DartController ctrl, CustomNodeRecord? existing, bool en, string? preserveTag) {
+        string T(string e, string z) => en ? e : z;
+        List<(string Tag, string Label)> opts = [
+            ("", T("None — Connect Directly", "无（直连连接该节点）")),
+            (AppConstants.SmartGroup, T($"Smart Routing ({AppConstants.SmartGroup})", $"智能选路（{AppConstants.SmartGroup}）")),
+            (AppConstants.AutoGroup, T($"Auto Fastest ({AppConstants.AutoGroup})", $"自动测速（{AppConstants.AutoGroup}）")),
+            (AppConstants.FallbackGroup, T($"Fallback ({AppConstants.FallbackGroup})", $"故障转移（{AppConstants.FallbackGroup}）"))];
+        HashSet<string> seen = new(opts.Select(static o => o.Tag), StringComparer.Ordinal);
+        void Add(string tag, string lbl) { if (seen.Add(tag)) opts.Add((tag, lbl)); }
+        if (ctrl.Store.GetSubscription(ctrl.Store.ActiveSubId)?.PolicyGroups is { Count: > 0 } pgs)
+            foreach (var pg in pgs) if (!string.IsNullOrWhiteSpace(pg.Name) && !PolicyGroupNormalizer.IsExcludedSourcePick(pg.Name))
+                Add(pg.Name, T($"Group · {StripLeadingFlagRunes(pg.Name)}", $"策略组 · {StripLeadingFlagRunes(pg.Name)}"));
+        foreach (var nd in ctrl.GetCachedDisplayNodes())
+            if (!string.IsNullOrWhiteSpace(nd.Name) && !PolicyGroupNormalizer.IsInfoPseudoNodeName(nd.Name)
+                && CoreConfigBuilder.IsNodeSupported(nd, out _) && (existing == null
+                    || (!Eq(nd.CustomNodeId, existing.Id) && !Eq(nd.Name, existing.Node.Name))))
+                Add(nd.Name, T($"Node · {StripLeadingFlagRunes(nd.Name)}", $"节点 · {StripLeadingFlagRunes(nd.Name)}"));
+        if (TrimOrNull(preserveTag) is { } keep && CoreConfigBuilder.NormalizeDialerTargetToken(keep) is var nk)
+            Add(nk, T($"Saved · {nk}", $"已保存 · {nk}"));
+        return [.. opts];
+    }
+
     public static async Task<bool> ShowCustomNodeDialogAsync(
         XamlRoot? xamlRoot, DartController ctrl, CustomNodeRecord? existing = null) {
         using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;
         bool isEdit = existing != null, saved = false; string T(string e, string z) => en ? e : z;
         TextBox Box(string e, string z, string? ph = null, string? v = null) => MakeBox(T(e, z), v, ph);
-        string Req(TextBox b, string e, string z) => b.Text.Trim() is { Length: > 0 } v ? v : throw new ArgumentException(T(e, z));
         TextBox nameBox = Box("Node Name", "节点名称"),
             serverBox = Box("Server Address", "服务器地址（IP 或域名）", "1.2.3.4 / node.example.com"),
             portBox = Box("Port", "端口", "1080", "1080"), userBox = Box("Username (optional)", "用户名（可选）"),
@@ -687,29 +756,9 @@ public static partial class AppDialogs {
         var genKeyBtn = MakeBtn(T("Generate Key", "随机生成密钥"), () => passBox.Text = CoreConfigBuilder.GenerateHaloKey());
         (genKeyBtn.Margin, genKeyBtn.VerticalAlignment) = (new(8, 0, 0, 0), VAlign.Bottom);
         var passRow = Cols("1*,Auto", 0, passBox, genKeyBtn);
-        (string Tag, string Label)[] BuildDialerOptions(string? preserveTag) {
-            List<(string Tag, string Label)> opts = [
-                ("", T("None — Connect Directly", "无（直连连接该节点）")),
-                (AppConstants.SmartGroup, T($"Smart Routing ({AppConstants.SmartGroup})", $"智能选路（{AppConstants.SmartGroup}）")),
-                (AppConstants.AutoGroup, T($"Auto Fastest ({AppConstants.AutoGroup})", $"自动测速（{AppConstants.AutoGroup}）")),
-                (AppConstants.FallbackGroup, T($"Fallback ({AppConstants.FallbackGroup})", $"故障转移（{AppConstants.FallbackGroup}）"))];
-            HashSet<string> seen = new(opts.Select(static o => o.Tag), StringComparer.Ordinal);
-            void Add(string tag, string lbl) { if (seen.Add(tag)) opts.Add((tag, lbl)); }
-            if (ctrl.Store.GetSubscription(ctrl.Store.ActiveSubId)?.PolicyGroups is { Count: > 0 } pgs)
-                foreach (var pg in pgs) if (!string.IsNullOrWhiteSpace(pg.Name) && !PolicyGroupNormalizer.IsExcludedSourcePick(pg.Name))
-                    Add(pg.Name, T($"Group · {StripLeadingFlagRunes(pg.Name)}", $"策略组 · {StripLeadingFlagRunes(pg.Name)}"));
-            foreach (var nd in ctrl.GetCachedDisplayNodes())
-                if (!string.IsNullOrWhiteSpace(nd.Name) && !PolicyGroupNormalizer.IsInfoPseudoNodeName(nd.Name)
-                    && CoreConfigBuilder.IsNodeSupported(nd, out _) && (existing == null
-                        || (!Eq(nd.CustomNodeId, existing.Id) && !Eq(nd.Name, existing.Node.Name))))
-                    Add(nd.Name, T($"Node · {StripLeadingFlagRunes(nd.Name)}", $"节点 · {StripLeadingFlagRunes(nd.Name)}"));
-            if (TrimOrNull(preserveTag) is { } keep && CoreConfigBuilder.NormalizeDialerTargetToken(keep) is var nk)
-                Add(nk, T($"Saved · {nk}", $"已保存 · {nk}"));
-            return [.. opts];
-        }
         ComboBox protoCombo = MakeTagCombo(T("Protocol", "代理协议"), ProtoOptions, "socks5"),
             dialerCombo = MakeTagCombo(T("Transit / Dialer Proxy (Chained, optional)", "前置代理 / 链式跳板（可选，用于落地机 / 住宅 IP）"),
-                BuildDialerOptions(existing?.Node.DialerProxy), ""),
+                BuildCustomNodeDialerOptions(ctrl, existing, en, existing?.Node.DialerProxy), ""),
             cipherCombo = MakeTagCombo(T("Encryption Cipher", "加密方式"), SsCipherOptions, "aes-256-gcm", editable: true),
             haloFlowCombo = MakeTagCombo(T("Flow Policy (flow)", "流策略 (flow)"), [
                 ("auto", T("Auto (Default)", "自动默认 (auto)")),
@@ -738,8 +787,10 @@ public static partial class AppDialogs {
             realityGrid = Cols("1.6*,1*", 8, realityPkBox, realitySidBox);
         string savedHaloNet = "auto", savedHaloFlow = "auto", savedHaloUdp = "auto";
         bool syncingHalo = false, wasHaloCdn = false, wasNetLockedFlow = false, wasStreamLockedUdp = false, populating = false;
-        void SetHaloCombo(ComboBox cb, string tag, bool enabled)
-            { var prev = syncingHalo; syncingHalo = true; cb.IsEnabled = enabled; SelectComboTag(cb, tag); syncingHalo = prev; }
+        void SetHaloCombo(ComboBox cb, string tag, bool enabled) {
+            var prev = syncingHalo; (syncingHalo, cb.IsEnabled) = (true, enabled);
+            SelectComboTag(cb, tag); syncingHalo = prev;
+        }
         void SetHaloSpliceAllowed(bool ok) {
             foreach (var it in haloFlowCombo.Items.OfType<ComboBoxItem>())
                 if (Eq(it.Tag as string, "halo-splice")) it.IsEnabled = ok;
@@ -754,25 +805,27 @@ public static partial class AppDialogs {
                     || (hasOptTls && tlsSwitch.IsOn) || (isVless && !string.IsNullOrWhiteSpace(realityPkBox.Text));
             string curFlow = "auto", curNet = "auto";
             if (isHalo) {
-                curFlow = SelectedComboTag(haloFlowCombo, "auto"); curNet = SelectedComboTag(haloNetCombo, "auto");
+                (curFlow, curNet) = (SelectedComboTag(haloFlowCombo, "auto"), SelectedComboTag(haloNetCombo, "auto"));
                 if (curFlow == "halo-cdn") {
                     if (!wasHaloCdn) { if (haloNetCombo.IsEnabled) savedHaloNet = curNet; wasHaloCdn = true; }
-                    SetHaloSpliceAllowed(true); wasNetLockedFlow = false; haloFlowCombo.IsEnabled = true;
+                    SetHaloSpliceAllowed(true); (wasNetLockedFlow, haloFlowCombo.IsEnabled) = (false, true);
                     SetHaloCombo(haloNetCombo, "h2", false); curNet = "h2";
                 } else {
-                    if (wasHaloCdn) { wasHaloCdn = false; curNet = savedHaloNet; SetHaloCombo(haloNetCombo, curNet, true); }
+                    if (wasHaloCdn) { (wasHaloCdn, curNet) = (false, savedHaloNet); SetHaloCombo(haloNetCombo, curNet, true); }
                     else haloNetCombo.IsEnabled = true;
                     if (curNet is "quic" or "tcp") {
                         if (!wasNetLockedFlow) { if (haloFlowCombo.IsEnabled) savedHaloFlow = curFlow; wasNetLockedFlow = true; }
-                        SetHaloSpliceAllowed(true); SetHaloCombo(haloFlowCombo, "auto", false); curFlow = "auto";
+                        SetHaloSpliceAllowed(true);
+                        SetHaloCombo(haloFlowCombo, "auto", false); curFlow = "auto";
                     } else if (curNet == "h2") {
                         wasNetLockedFlow = false; SetHaloSpliceAllowed(false);
                         if (curFlow == "halo-splice") curFlow = "auto";
                         SetHaloCombo(haloFlowCombo, curFlow, true);
                     } else {
                         SetHaloSpliceAllowed(true);
-                        if (wasNetLockedFlow) { wasNetLockedFlow = false; curFlow = savedHaloFlow; SetHaloCombo(haloFlowCombo, curFlow, true); }
-                        else haloFlowCombo.IsEnabled = true;
+                        if (wasNetLockedFlow) {
+                            (wasNetLockedFlow, curFlow) = (false, savedHaloFlow); SetHaloCombo(haloFlowCombo, curFlow, true);
+                        } else haloFlowCombo.IsEnabled = true;
                     }
                 }
                 var lockUdp = curFlow == "halo-cdn" || curNet is "h2" or "tcp";
@@ -823,8 +876,8 @@ public static partial class AppDialogs {
                 var netLocksFlow = np == "halo" && !isCdn && hn is "quic" or "tcp";
                 var effFlow = netLocksFlow || (hn == "h2" && hf == "halo-splice") ? "auto" : hf;
                 var locksUdp = np == "halo" && (isCdn || hn is "h2" or "tcp");
-                savedHaloNet = isCdn ? "auto" : hn; savedHaloFlow = effFlow == "halo-cdn" ? "auto" : effFlow;
-                savedHaloUdp = locksUdp ? "auto" : hu;
+                (savedHaloNet, savedHaloFlow, savedHaloUdp) =
+                    (isCdn ? "auto" : hn, effFlow == "halo-cdn" ? "auto" : effFlow, locksUdp ? "auto" : hu);
                 (wasHaloCdn, wasNetLockedFlow, wasStreamLockedUdp) = (isCdn, netLocksFlow, locksUdp);
                 SetHaloSpliceAllowed(hn != "h2" || isCdn); SetHaloCombo(haloNetCombo, hn, !isCdn);
                 SetHaloCombo(haloFlowCombo, effFlow, !netLocksFlow);
@@ -847,7 +900,8 @@ public static partial class AppDialogs {
                         dialerCombo.Items.Add(new ComboBoxItem { Content = T($"Link · {normDp}", $"链接指定 · {normDp}"), Tag = normDp });
                     SelectComboTag(dialerCombo, normDp);
                 } else SelectComboTag(dialerCombo, "");
-            } finally { populating = false; } UpdateVis();
+            } finally { populating = false; }
+            UpdateVis();
         }
         protoCombo.SelectionChanged += (_, _) => {
             if (!populating && !isEdit && portBox.Text.Trim() is "" or "1080" or "443")
@@ -855,15 +909,13 @@ public static partial class AppDialogs {
             UpdateVis();
         };
         netCombo.SelectionChanged += (_, _) => UpdateVis();
-        haloFlowCombo.SelectionChanged += (_, _) => {
+        void BindHaloSel(ComboBox cb, Action<string> save) => cb.SelectionChanged += (_, _) => {
             if (syncingHalo) return;
-            if (haloFlowCombo.IsEnabled && SelectedComboTag(haloFlowCombo, "auto") is var f && f != "halo-cdn") savedHaloFlow = f;
-            UpdateVis();
+            if (cb.IsEnabled) save(SelectedComboTag(cb, "auto")); UpdateVis();
         };
-        haloNetCombo.SelectionChanged += (_, _) =>
-            { if (!syncingHalo) { if (haloNetCombo.IsEnabled) savedHaloNet = SelectedComboTag(haloNetCombo, "auto"); UpdateVis(); } };
-        haloUdpModeCombo.SelectionChanged += (_, _) =>
-            { if (!syncingHalo) { if (haloUdpModeCombo.IsEnabled) savedHaloUdp = SelectedComboTag(haloUdpModeCombo, "auto"); UpdateVis(); } };
+        BindHaloSel(haloFlowCombo, f => { if (f != "halo-cdn") savedHaloFlow = f; });
+        BindHaloSel(haloNetCombo, n => savedHaloNet = n);
+        BindHaloSel(haloUdpModeCombo, u => savedHaloUdp = u);
         haloPathBox.TextChanged += (_, _) => SyncHaloHostEnabled();
         tlsSwitch.Toggled += (_, _) => UpdateVis(); udpSwitch.Toggled += (_, _) => UpdateVis();
         realityPkBox.TextChanged += (_, _) => UpdateVis();
@@ -880,43 +932,38 @@ public static partial class AppDialogs {
             realityGrid, dialerCombo, HStack(16, tlsSwitch, skipCertSwitch, udpSwitch), fpCombo);
         formStack.Padding = new(0, 0, 10, 0); var formScroll = MakeDialogScroll(formStack);
         if (existing?.Node is { } existingNode) PopulateFromNode(existingNode, true); else UpdateVis();
-        ComboBox? batchProtoCombo = null, batchDialerCombo = null; TextBox? batchBox = null; Grid? batchPane = null; var isBatchMode = false;
-        var body = new StackPanel { Spacing = 10 };
+        ComboBox? batchProtoCombo = null, batchDialerCombo = null;
+        TextBox? batchBox = null; Grid? batchPane = null;
+        var isBatchMode = false; var body = new StackPanel { Spacing = 10 };
         var dlg = BuildDlg(root, isEdit ? T("Edit Local Node", "编辑本地节点") : T("Add Local Node", "添加本地节点"), body,
             pri: isEdit ? T("Save", "保存") : T("Add", "添加"), close: T("Cancel", "取消"), w: DlgW(root, 380, 500), maxW: 560);
-        void SyncHeight() {
-            dlg.Resources["ContentDialogMaxHeight"] = Max(756.0, root.Size.Height - 32.0);
-            var maxH = formScroll.MaxHeight = Clamp(root.Size.Height - (isEdit ? 216.0 : 272.0), 220.0, 560.0);
+        void SyncFormHeights(double rootH) {
+            var maxH = formScroll.MaxHeight = Clamp(rootH - (isEdit ? 216.0 : 272.0), 220.0, 560.0);
             if (batchPane != null) batchPane.Height = Clamp(maxH, 260.0, 440.0);
         }
-        BindRootHeightSync(dlg, root, SyncHeight);
+        BindRootHeightSync(dlg, root, SyncFormHeights);
         Grid EnsureBatchPane() {
             if (batchPane != null) return batchPane;
             batchProtoCombo = MakeTagCombo(T("Default protocol for bare host:port lines", "纯 host:port 格式默认协议"),
                 [("socks5", "SOCKS5"), ("http", "HTTP")], "socks5");
             batchDialerCombo = MakeTagCombo(T("Transit Proxy for Imported Nodes (optional)", "统一挂载前置代理（可选）"),
-                BuildDialerOptions(null), "");
+                BuildCustomNodeDialerOptions(ctrl, existing, en, null), "");
             batchBox = MakeMonoBox(T("Share Links, Proxy Strings, or YAML proxies:", "分享链接、代理串或 YAML 节点列表（支持省略 proxies:）"),
                 null, "halo://...\nvless://...\nss://...\n- name: HALO\n  type: halo\n  server: 1.2.3.4\n  port: 443", autoScroll: true);
             var pasteBtn = MakeClipBtn(T("Paste from Clipboard", "粘贴剪贴板"), async () =>
                 { if (await ReadClipboardTextAsync() is { Length: > 0 } clip) batchBox.Text = AppendLine(batchBox.Text, clip.Trim()); });
             batchPane = new Grid { RowSpacing = 10, Children = { Cols("1*,1.15*", 8, batchProtoCombo, batchDialerCombo), pasteBtn, batchBox },
                 RowDefinitions = { new() { Height = GridLength.Auto }, new() { Height = GridLength.Auto }, new() { Height = Star() } } };
-            Grid.SetRow(pasteBtn, 1); Grid.SetRow(batchBox, 2); return batchPane;
+            Grid.SetRow(pasteBtn, 1); Grid.SetRow(batchBox, 2);
+            SyncFormHeights(root.Size.Height); return batchPane;
         }
-        if (!isEdit)
-            AddTabbedFrame(body, [(T("Manual Form", "手动填写"), "\uE70F"), (T("Link / Batch Import", "链接 / 批量导入"), "\uE71B")],
-                formScroll, (idx, nav) => {
-                    isBatchMode = idx == 1;
-                    if (isBatchMode) { var pane = EnsureBatchPane(); SyncHeight(); nav(pane, idx, false); }
-                    else nav(formScroll, idx, false);
-                    dlg.PrimaryButtonText = isBatchMode ? T("Import", "导入") : T("Add", "添加"); SetErrorBar(errBar, null);
-                });
+        if (!isEdit) AddTabbedFrame(body, [(T("Manual Form", "手动填写"), "\uE70F"), (T("Link / Batch Import", "链接 / 批量导入"), "\uE71B")],
+            formScroll, (idx, nav) => {
+                isBatchMode = idx == 1; nav(isBatchMode ? EnsureBatchPane() : formScroll, idx, false);
+                dlg.PrimaryButtonText = isBatchMode ? T("Import", "导入") : T("Add", "添加"); SetErrorBar(errBar, null);
+            });
         else body.Children.Add(formScroll);
         body.Children.Add(errBar);
-        static List<string>? CsvList(string? raw) => string.IsNullOrWhiteSpace(raw) ? null
-            : raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList() is { Count: > 0 } l
-                ? l : null;
         BindDeferredClick(dlg, true, async _ => {
             if (isBatchMode) {
                 var defProto = batchProtoCombo != null ? SelectedComboTag(batchProtoCombo, "socks5") : "socks5";
@@ -926,8 +973,9 @@ public static partial class AppDialogs {
                     ctrl.RaiseToast(T($"Imported {imported.Count} local node(s).", $"已导入 {imported.Count} 个本地节点。"), false);
                 return;
             }
-            string name = Req(nameBox, "Please enter a node name.", "请填写节点名称。"), p = SelectedComboTag(protoCombo, "socks5"),
-                server = Req(serverBox, "Please enter a server address.", "请填写服务器地址。");
+            string name = RequireTrimmed(nameBox, en, "Please enter a node name.", "请填写节点名称。"),
+                p = SelectedComboTag(protoCombo, "socks5"),
+                server = RequireTrimmed(serverBox, en, "Please enter a server address.", "请填写服务器地址。");
             if (!int.TryParse(portBox.Text.Trim(), out var port) || port is < 1 or > 65535)
                 throw new ArgumentException(T("Port must be between 1 and 65535.", "端口必须在 1 到 65535 之间。"));
             bool isHalo = p == "halo", hasTr = p is "vless" or "vmess" or "trojan";
@@ -952,12 +1000,12 @@ public static partial class AppDialogs {
             var sameEx = existing?.Node is { } ex && CoreConfigBuilder.NormalizeProxyType(ex) == p ? ex : null;
             var node = new ProxyNode {
                 Name = name, Type = p, Server = server, Port = port, RawProxy = null,
-                Uuid = p is "vless" or "vmess" or "tuic" ? Req(uuidBox, "Please enter a UUID.", "请填写 UUID。") : null,
+                Uuid = p is "vless" or "vmess" or "tuic" ? RequireTrimmed(uuidBox, en, "Please enter a UUID.", "请填写 UUID。") : null,
                 Username = p is "socks5" or "http" ? TrimOrNull(userBox.Text) : null,
                 Password = p switch {
                     "socks5" or "http" => string.IsNullOrWhiteSpace(passBox.Text) ? null : passBox.Text,
-                    "ss" => Req(passBox, "Please enter the Shadowsocks password.", "请填写 Shadowsocks 密码。"),
-                    "trojan" or "halo" or "hysteria2" or "anytls" => Req(passBox, "Please enter a password.", "请填写密码。"),
+                    "ss" => RequireTrimmed(passBox, en, "Please enter the Shadowsocks password.", "请填写 Shadowsocks 密码。"),
+                    "trojan" or "halo" or "hysteria2" or "anytls" => RequireTrimmed(passBox, en, "Please enter a password.", "请填写密码。"),
                     "tuic" => passBox.Text.Trim(), _ => null },
                 Cipher = p == "ss" ? SelectedComboTag(cipherCombo, "aes-256-gcm") : p == "vmess" ? "auto" : null,
                 AlterId = p == "vmess" ? 0 : null, Flow = isHalo ? hFlow : p == "vless" ? TrimOrNull(flowBox.Text) : null,
@@ -971,9 +1019,9 @@ public static partial class AppDialogs {
                 Tls = tls, Udp = p != "http" ? udpSwitch.IsOn : null, Network = net,
                 WsOpts = net == "ws" ? new() { Path = path.Length == 0 ? "/" : path, Headers = sameEx?.WsOpts?.Headers } : null,
                 GrpcOpts = net == "grpc" && path.Length > 0 ? new() { ServiceName = path } : null,
-                H2Opts = isHalo ? (hPath != null ? new() { Path = hPath, Host = CsvList(haloHostBox.Text) } : null)
+                H2Opts = isHalo ? (hPath != null ? new() { Path = hPath, Host = SplitCsvList(haloHostBox.Text) } : null)
                     : net == "h2" ? new() { Path = path.Length == 0 ? "/" : path, Host = sameEx?.H2Opts?.Host } : null,
-                Alpn = hasTlsOpts && p != "http" ? CsvList(alpnBox.Text) : null, Servername = hasTlsOpts ? TrimOrNull(sniBox.Text) : null,
+                Alpn = hasTlsOpts && p != "http" ? SplitCsvList(alpnBox.Text) : null, Servername = hasTlsOpts ? TrimOrNull(sniBox.Text) : null,
                 SkipCertVerify = hasTlsOpts && skipCertSwitch.IsOn ? true : null,
                 ClientFingerprint = tls == true && p is "vless" or "vmess" or "trojan" or "anytls" ? OptTag(fpCombo) : null,
                 DialerProxy = TrimOrNull(SelectedComboTag(dialerCombo, ""))
@@ -1004,12 +1052,14 @@ public static partial class AppDialogs {
         var dlg = BuildDlg(root, T("Manage Fletch Core", "管理 Fletch 内核"),
             VStack(12, pathText, openDirBtn, HStack(8, Txt("Kernel Smart:", 14), smartBadge),
                 HStack(8, Txt(T("GeoData Engine:", "GeoData 加速:"), 14), geoBadge), progress, msg),
-            pri: T("Download / Update Fletch", "下载 / 更新 Fletch"), sec: T("Restart Core", "重启内核"), close: T("Close", "关闭"), minW: 440);
+            pri: T("Download / Update Fletch", "下载 / 更新 Fletch"), sec: T("Restart Core", "重启内核"),
+            close: T("Close", "关闭"), minW: 440);
         using var scope = new DialogAsyncScope(); var checkSeq = 0;
         async Task CheckUpdateAsync(string? curVer) {
             var seq = ++checkSeq;
             try {
-                var info = await ctrl.Updates.CheckFletchCoreUpdateAsync(curVer, ctrl.Core.IsRunning ? ctrl.Store.CurrentMixedPort : 0, scope.Token);
+                var info = await ctrl.Updates.CheckFletchCoreUpdateAsync(
+                    curVer, ctrl.Core.IsRunning ? ctrl.Store.CurrentMixedPort : 0, scope.Token);
                 ctrl.RecordDetectedCoreUpdate(info.HasUpdate ? info.LatestVersion : null, curVer);
                 if (scope.Closed || scope.Busy || seq != checkSeq) return;
                 if (info.HasUpdate && !string.IsNullOrWhiteSpace(info.LatestVersion)) {
@@ -1027,8 +1077,8 @@ public static partial class AppDialogs {
             pathText.Text = $"{(ver != null ? $"Fletch v{ver}" : T("Not installed", "未安装"))}\n{bin ?? ctrl.Core.FletchDirectory}";
             smartBadge.Set(pending ? T("Not installed", "尚未安装") : kSmart ? T("Supported", "支持") : T("App-managed", "客户端接管"),
                 pending || !kSmart ? "neutral" : "pass");
-            var (gTxt, gTone) = live is { Running: true, GeodataBackend: "fgd-mmap" }
-                ? (T($"Fast Index · {FgdCats(live.FgdGeositeCategories, live.FgdGeoipCategories)}",
+            var (gTxt, gTone) = IsFgdMmapActive(live)
+                ? (T($"Fast Index · {FgdCats(live!.FgdGeositeCategories, live.FgdGeoipCategories)}",
                      $"规则加速已启用 · {FgdCats(live.FgdGeositeCategories, live.FgdGeoipCategories)}"), "teal")
                 : live is { Running: true } && !string.IsNullOrEmpty(live.GeodataBackend) ? (T("Standard Mode", "常规模式"), "warn")
                 : FileUtils.IsValidFletchGeoFile(ctrl.Core.FletchGeoDataPath) ? (T("fletch.fgd ready", "fletch.fgd 已就绪"), "pass")
@@ -1045,9 +1095,9 @@ public static partial class AppDialogs {
         else ApplyUi(verStr, st.CoreBinaryPath, st.KernelSmart, st, check: true);
         BindProgressPrimary(dlg, scope, progress, msg, T("Downloading and verifying SHA-256...", "正在下载并校验 SHA-256..."), async ct => {
             var fresh = ctrl.Core.ResolveBinaryPath() == null;
-            void SetPct(double p) { if (!scope.Closed) progress.Value = Clamp(p * 100, 0, 100); }
-            var ver = fresh ? (await ctrl.InstallFletchCoreAsync((p, s) => { SetPct(p); if (!scope.Closed) msg.Text = s; }, ct)).Version
-                : await ctrl.UpdateFletchCoreSafelyAsync(new Progress<double>(SetPct), ct);
+            var ver = fresh ? (await ctrl.InstallFletchCoreAsync((p, s) =>
+                { if (!scope.Closed) (progress.Value, msg.Text) = (Clamp(p * 100, 0, 100), s); }, ct)).Version
+                : await ctrl.UpdateFletchCoreSafelyAsync(MakeDialogProgress(scope, progress), ct);
             if (!scope.Closed) {
                 var (nextBin, nextSt) = (ctrl.Core.ResolveBinaryPath(bypassCache: true), await ctrl.GetRuntimeStatusAsync(ct: ct));
                 msg.Text = fresh ? T($"Downloaded and installed Fletch Core v{ver}.", $"已下载安装 Fletch 内核 v{ver}。")
@@ -1068,7 +1118,7 @@ public static partial class AppDialogs {
 
     public static async Task ShowSmartRegionsDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
         using var g = Enter(xamlRoot, out var root); if (!g.Ok) return;
-        var s = ctrl.Store.GetSettings(); var en = s.Language == "en";
+        var s = ctrl.Store.GetSettings(); var en = IsEnLang(s.Language);
         var regions = NodeRegionDetector.SummarizeRegions(await ctrl.GetAllDisplayNodesAsync(), s.Language);
         var selected = s.SmartRegions.ToHashSet(StringComparer.Ordinal);
         List<CheckBox> checks = []; var list = new StackPanel { Spacing = 8 };
@@ -1076,7 +1126,8 @@ public static partial class AppDialogs {
             list.Children.Add(Txt(L(en, "No nodes available to classify by region.", "当前配置暂无可识别地区的节点。"), 12, subtle: true));
         foreach (var r in regions) {
             var cb = MakeCheck($"{r.Label} ({r.Count})", selected.Count == 0 || selected.Contains(r.Code));
-            cb.Tag = r.Code; checks.Add(cb); list.Children.Add(cb);
+            cb.Tag = r.Code; checks.Add(cb);
+            list.Children.Add(cb);
         }
         var errBar = MakeErrorBar();
         var dlg = BuildDlg(root, L(en, "Smart Candidate Regions", "Smart 候选地区范围"),
@@ -1101,14 +1152,14 @@ public static partial class AppDialogs {
         var progress = MakeProgress(); var status = Txt(size: 12, subtle: true, wrap: true);
         void Render(List<GeoDataFileInfo> items, CoreRuntimeStatus? live) {
             SetVis(banner, live is { Running: true });
-            var mmap = live is { Running: true } && EqI(live.GeodataBackend, "fgd-mmap");
+            var mmap = IsFgdMmapActive(live);
             if (live is { Running: true }) {
                 var cats = $"{live.FgdGeositeCategories} GeoSite · {live.FgdGeoipCategories} GeoIP";
                 var title = mmap ? T($"Fletch fast rule index active · {cats}", $"Fletch 快速规则索引已启用 · {cats}")
                     : T("Fletch is in standard rule mode; update fletch.fgd to enable fast rule index",
                         "Fletch 当前为常规规则读取模式，更新 fletch.fgd 即可启用规则加速");
-                banner.Child = MakeRowCard(Cols("1*,Auto", 8, Txt(title, 12, semi: true, wrap: true),
-                    MakeBadge(mmap ? T("Fast Index", "规则加速") : T("Standard", "常规模式"), mmap ? "teal" : "warn")), sub: true);
+                banner.Child = MakeBadgeRowCard(Txt(title, 12, semi: true, wrap: true),
+                    mmap ? T("Fast Index", "规则加速") : T("Standard", "常规模式"), mmap ? "teal" : "warn", sub: true);
             }
             list.Children.Clear();
             foreach (var it in items) {
@@ -1117,7 +1168,7 @@ public static partial class AppDialogs {
                 var (bText, bTone) = it.Status == "compiled" && mmap ? (T("Fast Index", "规则加速"), "teal")
                     : it.Status switch { "compiled" => (T("Ready", "已就绪"), "teal"), "corrupt" => (T("Corrupt", "已损坏"), "fail"),
                         _ => (T("Missing", "未就绪"), "fail") };
-                list.Children.Add(MakeRowCard(Cols("1*,Auto", 8, Txt($"{it.Name}  ({meta})", 14, ellipsis: true), MakeBadge(bText, bTone))));
+                list.Children.Add(MakeBadgeRowCard(Txt($"{it.Name}  ({meta})", 14, ellipsis: true), bText, bTone));
             }
         }
         using var scope = new DialogAsyncScope();
@@ -1130,7 +1181,7 @@ public static partial class AppDialogs {
         scope.Track(RefreshAsync());
         BindProgressPrimary(dlg, scope, progress, status,
             T("Downloading & verifying fletch.fgd.zst...", "正在下载并校验 fletch.fgd.zst..."), async ct => {
-                await ctrl.UpdateGeoDataSafelyAsync(new Progress<double>(p => { if (!scope.Closed) progress.Value = p * 100; }), ct);
+                await ctrl.UpdateGeoDataSafelyAsync(MakeDialogProgress(scope, progress), ct);
                 await RefreshAsync();
                 if (!scope.Closed) status.Text = T("fletch.fgd updated successfully.", "fletch.fgd 规则索引更新完成。");
             });
@@ -1138,7 +1189,8 @@ public static partial class AppDialogs {
     }
 
     private sealed partial class UwpCheckRowControl : CheckBox {
-        private string _sid = ""; private bool _suppress;
+        private string _sid = "";
+        private bool _suppress;
         public UwpCheckRowControl(Action<string, bool> onToggled) {
             HorizontalAlignment = HAlign.Stretch;
             Checked += (_, _) => { if (!_suppress && _sid.Length > 0) onToggled(_sid, true); };
@@ -1185,9 +1237,10 @@ public static partial class AppDialogs {
             try {
                 allApps = await Task.Run(() => ctrl.Uwp.ListAppsAsync()); if (scope.Closed) return;
                 foreach (var a in allApps) if (a.Exempt) { initSids.Add(a.Sid); selSids.Add(a.Sid); }
-                (ring.IsActive, ring.Visibility, dlg.IsPrimaryButtonEnabled) = (false, Collapsed, true); RenderFiltered();
+                SetSpinnerActive(ring, false);
+                dlg.IsPrimaryButtonEnabled = true; RenderFiltered();
             } catch (Exception ex) {
-                if (!scope.Closed) (ring.IsActive, ring.Visibility, empty.Text, empty.Visibility) = (false, Collapsed, ex.Message, Visible);
+                if (!scope.Closed) { SetSpinnerActive(ring, false); (empty.Text, empty.Visibility) = (ex.Message, Visible); }
             }
         }
         scope.Track(LoadAsync());
@@ -1195,14 +1248,16 @@ public static partial class AppDialogs {
         BindDeferredClick(dlg, true, async e => {
             var picked = selSids.ToList();
             if (initSids.SetEquals(picked)) { ctrl.RaiseToast(T("No UWP loopback changes to apply.", "UWP 回环豁免无变动。"), false); return; }
-            if (AdminService.IsAdministrator())
-                { await ctrl.Uwp.ApplyExemptionsAsync(picked); ctrl.RaiseToast(T("UWP loopback updated.", "UWP 回环豁免已更新。"), false); return; }
+            if (AdminService.IsAdministrator()) {
+                await ctrl.Uwp.ApplyExemptionsAsync(picked);
+                ctrl.RaiseToast(T("UWP loopback updated.", "UWP 回环豁免已更新。"), false); return;
+            }
             ctrl.Store.SetPendingUwpSids(picked);
             if (await ctrl.RelaunchElevatedAndShutdownAsync(forTun: false)) { exitForElevation = true; return; }
             ctrl.Store.SetPendingUwpSids(null);
             throw new InvalidOperationException(T("Administrator authorization was canceled.", "已取消管理员授权，未应用更改。"));
         }, errBar: errBar);
-        await scope.ShowAsync(dlg, () => { ring.IsActive = false; factory.TrimPool(); });
+        await scope.ShowAsync(dlg, MakeDialogCleanup(ring, factory.TrimPool));
         if (exitForElevation) App.CurrentApp.ExitAfterControllerShutdown();
     }
 
@@ -1244,8 +1299,8 @@ public static partial class AppDialogs {
             MakeSubPanel(MakeDialogScroll(yamlRepeater, h: Clamp(root.Size.Height - 420, 150, 260)), new(0), 6)),
             close: T("Close", "关闭"), w: DlgW(root, 440, 620), maxW: 700);
         void FinishVal(string badge, string tone, string text, bool danger) {
-            (spinner.IsActive, spinner.Visibility, valMsg.Text) = (false, Collapsed, text);
-            statusBadge.Set(badge, tone); valMsg.Foreground = danger ? BrushOf(AccessibleDangerColor()) : PrimaryTextBrush();
+            SetSpinnerActive(spinner, false); statusBadge.Set(badge, tone);
+            (valMsg.Text, valMsg.Foreground) = (text, danger ? BrushOf(AccessibleDangerColor()) : PrimaryTextBrush());
         }
         async Task RunCheckAsync() {
             try {
@@ -1254,7 +1309,8 @@ public static partial class AppDialogs {
                     var all = b.Yaml.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
                     var tail = T($"# ... ({all.Length - 1500} additional lines omitted; click Copy Full YAML for full content)",
                         $"# ... 其余 {all.Length - 1500} 行已省略，请点击「复制完整 YAML」获取完整内容");
-                    return (p, b, System.Text.Encoding.UTF8.GetByteCount(b.Yaml), all.Length, all.Length <= 1500 ? all : [.. all.Take(1500), tail]);
+                    return (p, b, System.Text.Encoding.UTF8.GetByteCount(b.Yaml), all.Length,
+                        all.Length <= 1500 ? all : [.. all.Take(1500), tail]);
                 }, scope.Token);
                 if (scope.Closed) return;
                 var tun = ctrl.Store.CurrentEnableTun;
@@ -1268,13 +1324,10 @@ public static partial class AppDialogs {
                     ("DNS / TUN", $"{(tun ? "fake-ip" : "redir-host")} · TUN {(tun ? T("ON", "开") : T("OFF", "关"))}"),
                     (T("Size", "文件大小"), $"{I18n.FormatBytes(bytes)} · {totalLines} {T("lines", "行")}")], compact: true);
                 var hasIncompat = built.IncompatibleNodes > 0;
-                if (hasIncompat) {
-                    var reason = CoreConfigBuilder.FormatCompatibilityReasonSummary(built.IncompatibleReasons, en);
-                    (compatBar.Title, compatBar.Message) = (T("Protocol Compatibility Filter", "协议兼容过滤"),
-                        T($"Skipped {built.IncompatibleNodes} unsupported node(s) ({reason}).",
-                          $"已跳过 {built.IncompatibleNodes} 个暂不支持的节点（{reason}），不影响其余节点正常使用。"));
-                }
-                compatBar.IsOpen = hasIncompat; SetVis(compatBar, hasIncompat);
+                var reason = hasIncompat ? CoreConfigBuilder.FormatCompatibilityReasonSummary(built.IncompatibleReasons, en) : null;
+                SetInfoBar(compatBar, hasIncompat, T("Protocol Compatibility Filter", "协议兼容过滤"), hasIncompat
+                    ? T($"Skipped {built.IncompatibleNodes} unsupported node(s) ({reason}).",
+                        $"已跳过 {built.IncompatibleNodes} 个暂不支持的节点（{reason}），不影响其余节点正常使用。") : null);
                 previewLines = capped; yamlRepeater.ItemsSource = AotItemsVector.FromCount(previewLines.Length);
                 if (ctrl.Core.ResolveBinaryPath() == null)
                     { FinishVal(T("Missing Core", "缺少内核"), "missing", T("Fletch Core is not installed.", "尚未安装 Fletch 专属内核。"), false); return; }
@@ -1288,7 +1341,7 @@ public static partial class AppDialogs {
             catch (Exception ex) { if (!scope.Closed) FinishVal(T("Error", "异常"), "fail", ex.Message, true); }
         }
         scope.Track(RunCheckAsync());
-        await scope.ShowAsync(dlg, () => { spinner.IsActive = false; lineFactory.TrimPool(); });
+        await scope.ShowAsync(dlg, MakeDialogCleanup(spinner, lineFactory.TrimPool));
     }
 
     public static async Task ShowBackupRestoreDialogAsync(XamlRoot? xamlRoot, Window ownerWindow, DartController ctrl) {
@@ -1296,12 +1349,15 @@ public static partial class AppDialogs {
         string T(string e, string z) => en ? e : z;
         Button exportBtn = MakeBtn(T("Export Backup", "导出备份"), accent: true, minW: 120),
             selectBtn = MakeBtn(T("Select Backup File...", "选择备份文件..."));
-        var summaryPanel = new StackPanel { Spacing = 8 }; BackupSummary? selectedSummary = null; var pickerBusy = false;
+        var summaryPanel = new StackPanel { Spacing = 8 }; BackupSummary? selectedSummary = null;
+        var pickerBusy = false;
         var dlg = BuildDlg(root, I18n.T("tools.backup", ctrl.Store.CurrentLanguage),
             VStack(12, HStack(8, exportBtn, selectBtn), summaryPanel), close: T("Close", "关闭"), minW: 460);
         async Task RunPickerAsync(Func<Task> action) {
-            if (pickerBusy) return; pickerBusy = true; exportBtn.IsEnabled = selectBtn.IsEnabled = false;
-            try { await action(); } finally { pickerBusy = false; exportBtn.IsEnabled = selectBtn.IsEnabled = true; }
+            if (pickerBusy) return;
+            pickerBusy = true; exportBtn.IsEnabled = selectBtn.IsEnabled = false;
+            try { await action(); }
+            finally { pickerBusy = false; exportBtn.IsEnabled = selectBtn.IsEnabled = true; }
         }
         exportBtn.Click += async (_, _) => await RunPickerAsync(() => RunSafeAsync(ctrl, async () => {
             var path = await PickSaveFileAsync(ownerWindow, $"Dart-backup-{DateTime.Now:yyyyMMdd}.json", ".json", "Dart Backup");
@@ -1319,8 +1375,7 @@ public static partial class AppDialogs {
                 ]);
                 dlg.PrimaryButtonText = T("Restore Backup", "确认恢复");
             } catch (Exception ex) {
-                (selectedSummary, dlg.PrimaryButtonText) = (null, "");
-                summaryPanel.Children.Clear(); summaryPanel.Children.Add(MakeErrText(ex.Message));
+                (selectedSummary, dlg.PrimaryButtonText) = (null, ""); ShowPanelError(summaryPanel, ex.Message);
             }
         });
         BindDeferredClick(dlg, true, async e => {
@@ -1329,22 +1384,17 @@ public static partial class AppDialogs {
             try {
                 var startErr = await ctrl.RestoreSelectedBackupAsync(token);
                 (restoredOk, selectedSummary, dlg.PrimaryButtonText) = (true, null, "");
-                var r = ctrl.Store.GetSettings();
-                var rEn = string.Equals(r.Language, "en", StringComparison.OrdinalIgnoreCase);
+                var r = ctrl.Store.GetSettings(); var rEn = IsEnLang(r.Language);
                 if (!ctrl.IsCustomDataDirectory) await AutoLaunchService.ApplyAsync(r.AutoLaunch, r.SilentStart, false, false);
                 if (App.CurrentApp.MainShell is { } sh) { sh.ApplyConfiguredTheme(); sh.ApplyLanguageImmediately(r.Language); }
-                if (startErr != null)
-                    ctrl.RaiseToast(rEn
-                        ? $"Backup data restored, but core did not start. Check port conflicts and retry. ({startErr})"
-                        : $"备份数据已恢复，但内核未启动。请检查端口占用后重试。（{startErr}）", true);
-                else if (ctrl.Core.IsRunning)
-                    ctrl.RaiseToast(rEn
-                        ? "Backup restored and applied to running core."
-                        : "备份数据已恢复并已重新启动内核。", false);
-                else
-                    ctrl.RaiseToast(rEn
-                        ? "Backup data restored (core is stopped; takes effect on next start)."
-                        : "备份数据已恢复（内核停止中，下次启动后生效）。", false);
+                var (toastMsg, toastErr) = startErr != null
+                    ? (rEn ? $"Backup data restored, but core did not start. Check port conflicts and retry. ({startErr})"
+                           : $"备份数据已恢复，但内核未启动。请检查端口占用后重试。（{startErr}）", true)
+                    : ctrl.Core.IsRunning
+                        ? (rEn ? "Backup restored and applied to running core." : "备份数据已恢复并已重新启动内核。", false)
+                        : (rEn ? "Backup data restored (core is stopped; takes effect on next start)."
+                               : "备份数据已恢复（内核停止中，下次启动后生效）。", false);
+                ctrl.RaiseToast(toastMsg, toastErr);
             } catch when (!restoredOk) { e.Cancel = true; throw; }
         }, toastCtrl: ctrl, cancelOnError: false);
         await ShowDialogSerializedAsync(dlg);
@@ -1374,33 +1424,41 @@ public static partial class AppDialogs {
     public static async Task ShowNetworkDiagnosticsDialogAsync(XamlRoot? xamlRoot, Window ownerWindow, DartController ctrl) {
         using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return;
         Button runBtn = MakeBtn(L(en, "Run Diagnostics", "开始诊断"), accent: true, minW: 120),
-            exportBtn = MakeBtn(L(en, "Export Report", "导出报告")); exportBtn.Visibility = Collapsed;
+            exportBtn = MakeBtn(L(en, "Export Report", "导出报告"));
+        exportBtn.Visibility = Collapsed;
         var list = new StackPanel { Spacing = 8 }; NetworkDiagResult? last = null;
-        var spinner = new ProgressRing { IsActive = false, Margin = new(0, 16, 0, 16) }; using var scope = new DialogAsyncScope();
+        var spinner = new ProgressRing { IsActive = false, Margin = new(0, 16, 0, 16) };
+        using var scope = new DialogAsyncScope();
         Task RunDiagAsync() => scope.RunExclusiveAsync(async ct => {
-            list.Children.Clear(); spinner.IsActive = true; list.Children.Add(spinner);
+            list.Children.Clear();
+            spinner.IsActive = true; list.Children.Add(spinner);
             var st = await ctrl.GetRuntimeStatusAsync(ct: ct);
             last = await ctrl.Toolbox.RunNetworkDiagnosticsAsync(st.SystemProxyOn, ct); if (scope.Closed) return;
             spinner.IsActive = false; list.Children.Clear();
             var summary = L(en, $"{last.PassCount} pass · {last.WarnCount} warn · {last.FailCount} fail",
                 $"{last.PassCount} 通过 · {last.WarnCount} 警告 · {last.FailCount} 失败");
             var tone = last.FailCount > 0 ? "fail" : (last.WarnCount > 0 ? "warn" : "pass");
-            list.Children.Add(MakeRowCard(Cols("1*,Auto", 8,
-                Txt(L(en, "Engine: Fletch Core", "当前内核：Fletch 专属内核"), 14, semi: true), MakeBadge(summary, tone)), sub: true));
+            list.Children.Add(MakeBadgeRowCard(Txt(L(en, "Engine: Fletch Core", "当前内核：Fletch 专属内核"), 14, semi: true),
+                summary, tone, sub: true));
             foreach (var c in last.Checks)
                 list.Children.Add(MakeRowCard(Cols("142,1*,Auto", 8, Txt(FormatDiagLabel(c.Id, en), 14, semi: true),
                     MakeTipTxt(c.Detail, subtle: true),
                     MakeBadge(c.DurationMs > 0 ? $"{c.Status} · {c.DurationMs}ms" : c.Status, c.Status))));
             exportBtn.Visibility = Visible;
-        }, busy => { runBtn.IsEnabled = !busy; if (!busy) spinner.IsActive = false; },
-           ex => { list.Children.Clear(); list.Children.Add(MakeErrText(ex.Message)); });
+        }, busy => {
+            runBtn.IsEnabled = !busy; if (!busy) spinner.IsActive = false;
+        }, ex => ShowPanelError(list, ex.Message));
         runBtn.Click += async (_, _) => await RunDiagAsync();
-        exportBtn.Click += async (_, _) => { if (last != null) await RunSafeAsync(ctrl, async () => {
-            var path = await PickSaveFileAsync(ownerWindow, $"dart-network-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.json", ".json", "JSON Report");
-            if (string.IsNullOrEmpty(path)) return;
-            FileUtils.WriteTextAtomic(path, ctrl.Toolbox.RedactForExport(JsonSerializer.Serialize(last, DartJsonContext.Default.NetworkDiagResult)));
-            ctrl.RaiseToast(path, false);
-        }, exportBtn); };
+        exportBtn.Click += async (_, _) => {
+            if (last == null) return;
+            await RunSafeAsync(ctrl, async () => {
+                var path = await PickSaveFileAsync(ownerWindow,
+                    $"dart-network-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.json", ".json", "JSON Report");
+                if (string.IsNullOrEmpty(path)) return;
+                var json = JsonSerializer.Serialize(last, DartJsonContext.Default.NetworkDiagResult);
+                FileUtils.WriteTextAtomic(path, ctrl.Toolbox.RedactForExport(json)); ctrl.RaiseToast(path, false);
+            }, exportBtn);
+        };
         _ = RunDiagAsync();
         await scope.ShowAsync(BuildDlg(root, I18n.T("tools.diag", ctrl.Store.CurrentLanguage),
             VStack(10, HStack(8, runBtn, exportBtn), MakeDialogScroll(list, h: 360)),
@@ -1417,15 +1475,14 @@ public static partial class AppDialogs {
     };
 
     public static Task ShowPortInspectorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
-        var s = ctrl.Store.GetSettings(); var en = s.Language == "en";
+        var s = ctrl.Store.GetSettings(); var en = IsEnLang(s.Language);
         return ShowInputToolDialogAsync(xamlRoot, I18n.T("tools.port", s.Language), $"{s.MixedPort}, {s.ClashApiPort}", "",
             L(en, "Ports to inspect", "要检查的端口号"), L(en, "Inspect", "检查"), autoRun: true, en, async (portsText, list, ct) => {
                 foreach (var r in await ctrl.Toolbox.InspectPortsAsync(portsText, ct)) {
                     if (ct.IsCancellationRequested) return;
                     var owner = !r.Listening ? L(en, "Available", "空闲可用")
                         : r.OwnerName != null ? $"{r.OwnerName} (PID {r.OwnerPid})" : L(en, "Listening", "正在监听");
-                    list.Children.Add(MakeRowCard(Cols("1*,Auto", 0,
-                        Txt($":{r.Port} ({r.Role}) — {owner}", 14), MakeBadge(r.Status, r.Status))));
+                    list.Children.Add(MakeBadgeRowCard(Txt($":{r.Port} ({r.Role}) — {owner}", 14), r.Status, r.Status, gap: 0));
                 }
             }, useScroll: false);
     }
@@ -1447,7 +1504,8 @@ public static partial class AppDialogs {
 
     public static async Task ShowConnectionDetailsDialogAsync(XamlRoot? xamlRoot, ConnectionItem conn, bool isEn) {
         using var g = Enter(xamlRoot, out var root); if (!g.Ok) return;
-        var isClosed = conn.ClosedAtUnixMs > 0; var lang = isEn ? "en" : "zh"; var m = conn.Metadata;
+        var isClosed = conn.ClosedAtUnixMs > 0; var lang = isEn ? "en" : "zh";
+        var m = conn.Metadata;
         string procName = ConnectionAnalytics.GetProcessName(conn),
             down = I18n.FormatBytes(conn.Download), up = I18n.FormatBytes(conn.Upload),
             netProto = m.Network.ToUpperInvariant(),
@@ -1510,15 +1568,12 @@ public static partial class AppDialogs {
     public static async Task ShowPendingRecoveryDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
         using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return;
         string T(string e, string z) => en ? e : z;
-        var summaryText = Txt(size: 12.5, subtle: true, wrap: true);
-        var stateBadge = new BadgeSlot();
+        var summaryText = Txt(size: 12.5, subtle: true, wrap: true); var stateBadge = new BadgeSlot();
         var journalBar = MakeInfoBar(InfoBarSeverity.Error);
         var journalRecheckBtn = UiKit.MakeBtn(T("Recheck", "重新检查"), fontSize: 12);
         journalBar.ActionButton = journalRecheckBtn;
-        var errBar = MakeErrorBar();
-        var list = new StackPanel { Spacing = 8, Padding = new(0, 0, 12, 0) };
-        List<Button> retryButtons = [];
-        using var scope = new DialogAsyncScope();
+        var errBar = MakeErrorBar(); var list = new StackPanel { Spacing = 8, Padding = new(0, 0, 12, 0) };
+        List<Button> retryButtons = []; using var scope = new DialogAsyncScope();
         var dlg = BuildDlg(root, T("Pending Recovery Tasks", "待恢复任务详情"),
             VStack(10, Cols("1*,Auto", 8, summaryText, stateBadge), journalBar, MakeDialogScroll(list, maxH: 360), errBar),
             pri: T("Recheck", "重新检查"), close: T("Close", "关闭"), w: DlgW(root, 440, 560), maxW: 640,
@@ -1530,28 +1585,25 @@ public static partial class AppDialogs {
         Action<RecoveryStateSnapshot> render = null!;
         Task RunActionAsync(Func<CancellationToken, Task<RecoveryStateSnapshot>> work) => scope.RunExclusiveAsync(async ct => {
             SetErrorBar(errBar, null);
-            var next = await work(ct);
-            if (!scope.Closed) render(next);
-        }, SetBusy, ex => { SetErrorBar(errBar, ex.Message); render(ctrl.RecoverySummary); });
+            var next = await work(ct); if (!scope.Closed) render(next);
+        }, SetBusy, ex => {
+            SetErrorBar(errBar, ex.Message); render(ctrl.RecoverySummary);
+        });
         render = snap => {
             var hasJournalErr = !string.IsNullOrWhiteSpace(snap.JournalError);
-            if (snap.State == RecoveryHealthState.Healthy) {
-                stateBadge.Set(T("Healthy", "正常"), "pass");
-                summaryText.Text = T("All recovery tasks have been resolved.", "所有待恢复任务已处理完成。");
-            } else if (snap.State == RecoveryHealthState.Unknown) {
-                stateBadge.Set(T("Unconfirmed", "状态未知"), "warn");
-                summaryText.Text = T("Recovery state could not be confirmed. Review the journal error below and recheck.",
-                    "恢复状态无法确认，请查看下方事务日志错误并重新检查。");
-            } else {
-                stateBadge.Set(T("Recovery Pending", "待恢复"), "warn");
-                summaryText.Text = snap.PendingCount > 0
+            var (badgeTxt, badgeTone, sumTxt) = snap.State switch {
+                RecoveryHealthState.Healthy => (T("Healthy", "正常"), "pass",
+                    T("All recovery tasks have been resolved.", "所有待恢复任务已处理完成。")),
+                RecoveryHealthState.Unknown => (T("Unconfirmed", "状态未知"), "warn",
+                    T("Recovery state could not be confirmed. Review the journal error below and recheck.",
+                      "恢复状态无法确认，请查看下方事务日志错误并重新检查。")),
+                _ => (T("Recovery Pending", "待恢复"), "warn", snap.PendingCount > 0
                     ? T($"{snap.PendingCount} recovery task(s) pending verification or retry.",
                         $"仍有 {snap.PendingCount} 项恢复任务待验证或重试。")
-                    : T("System recovery issue requires attention.", "检测到需要处理的系统恢复项。");
-            }
-            if (hasJournalErr)
-                (journalBar.Title, journalBar.Message) = (T("Recovery journal error", "恢复日志读写失败"), snap.JournalError!);
-            journalBar.IsOpen = hasJournalErr; SetVis(journalBar, hasJournalErr);
+                    : T("System recovery issue requires attention.", "检测到需要处理的系统恢复项。"))
+            };
+            stateBadge.Set(badgeTxt, badgeTone); summaryText.Text = sumTxt;
+            SetInfoBar(journalBar, hasJournalErr, T("Recovery journal error", "恢复日志读写失败"), snap.JournalError);
             list.Children.Clear(); retryButtons.Clear();
             if (snap.Items.Count == 0) {
                 if (snap.State == RecoveryHealthState.Healthy)
@@ -1577,19 +1629,19 @@ public static partial class AppDialogs {
                 var card = VStack(6,
                     Cols("1*,Auto", 8, HStack(8, Txt(FormatRecoveryOpLabel(item.OperationType, en), 13.5, semi: true),
                         MakeBadge(phLbl, phTone)), retryBtn),
-                    !string.IsNullOrWhiteSpace(item.ResourceId)
-                        ? Txt(T($"Target: {item.ResourceId}", $"目标对象：{item.ResourceId}"), 11.5, subtle: true, mono: true, wrap: true)
-                        : null,
+                    !string.IsNullOrWhiteSpace(item.ResourceId) ? Txt(T($"Target: {item.ResourceId}",
+                        $"目标对象：{item.ResourceId}"), 11.5, subtle: true, mono: true, wrap: true) : null,
                     !string.IsNullOrWhiteSpace(item.Reason) ? MakeSelTxt(item.Reason!, 12, subtle: true) : null,
-                    !item.CanRetry
-                        ? Txt(T("Not auto-retryable; inspect the cause and click Recheck.", "该项不支持自动重试，请排查原因后点击「重新检查」。"),
-                            11.5, subtle: true, wrap: true)
-                        : null);
+                    !item.CanRetry ? Txt(T("Not auto-retryable; inspect the cause and click Recheck.",
+                        "该项不支持自动重试，请排查原因后点击「重新检查」。"), 11.5, subtle: true, wrap: true) : null);
                 list.Children.Add(MakePanel(card, new(12, 10, 12, 10), 8));
             }
         };
-        journalRecheckBtn.Click += async (_, _) => await RunActionAsync(ct => ctrl.ReconcilePendingRecoveryAsync(ct));
-        dlg.PrimaryButtonClick += async (_, e) => { e.Cancel = true; await RunActionAsync(ct => ctrl.ReconcilePendingRecoveryAsync(ct)); };
+        Task ReconcileAsync() => RunActionAsync(ct => ctrl.ReconcilePendingRecoveryAsync(ct));
+        journalRecheckBtn.Click += async (_, _) => await ReconcileAsync();
+        dlg.PrimaryButtonClick += async (_, e) => {
+            e.Cancel = true; await ReconcileAsync();
+        };
         render(ctrl.RecoverySummary);
         await scope.ShowAsync(dlg);
     }

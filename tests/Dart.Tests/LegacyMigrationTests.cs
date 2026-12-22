@@ -1,5 +1,6 @@
 using System.Text;
 using Dart.Core.Services;
+using Dart.Core.Storage;
 using Xunit;
 
 namespace Dart.Tests;
@@ -7,8 +8,14 @@ namespace Dart.Tests;
 public sealed class LegacyMigrationTests
 {
     [Theory]
-    [InlineData("\"C:\\Users\\alice\\AppData\\Local\\Programs\\Dart\\Uninstall Dart.exe\" /currentuser", "C:\\Users\\alice\\AppData\\Local\\Programs\\Dart\\Uninstall Dart.exe", "/currentuser")]
-    [InlineData("C:\\Program Files\\Dart\\unins000.exe /SILENT", "C:\\Program Files\\Dart\\unins000.exe", "/SILENT")]
+    [InlineData(
+        "\"C:\\Users\\alice\\AppData\\Local\\Programs\\Dart\\Uninstall Dart.exe\" /currentuser",
+        "C:\\Users\\alice\\AppData\\Local\\Programs\\Dart\\Uninstall Dart.exe",
+        "/currentuser")]
+    [InlineData(
+        "C:\\Program Files\\Dart\\unins000.exe /SILENT",
+        "C:\\Program Files\\Dart\\unins000.exe",
+        "/SILENT")]
     [InlineData("\"C:\\Apps\\Dart\\unins001.exe\"", "C:\\Apps\\Dart\\unins001.exe", "")]
     [InlineData("", "", "")]
     public void SplitCommandLine_ParsesQuotedAndUnquotedUninstallCommands(string raw, string expectedExe, string expectedArgs)
@@ -123,7 +130,8 @@ public sealed class LegacyMigrationTests
             Assert.False(LegacyInstallMigrationService.IsSafeLegacyInstallDirectory(velopackDir, velopackDir, appDataDir));
             Assert.False(LegacyInstallMigrationService.IsSafeLegacyInstallDirectory(appDataDir, velopackDir, appDataDir));
             Assert.False(LegacyInstallMigrationService.IsSafeLegacyInstallDirectory(unrelatedDir, velopackDir, appDataDir));
-            Assert.False(LegacyInstallMigrationService.IsSafeLegacyInstallDirectory(Path.Combine(tempRoot, "Programs"), velopackDir, appDataDir));
+            Assert.False(LegacyInstallMigrationService.IsSafeLegacyInstallDirectory(
+                Path.Combine(tempRoot, "Programs"), velopackDir, appDataDir));
         }
         finally
         {
@@ -142,5 +150,190 @@ public sealed class LegacyMigrationTests
 
         Assert.True(LegacyInstallMigrationService.ShortcutBytesPointToLegacyDir(legacyLnk, legacyDir, velopackDir));
         Assert.False(LegacyInstallMigrationService.ShortcutBytesPointToLegacyDir(velopackLnk, legacyDir, velopackDir));
+    }
+
+    [Fact]
+    public void IsPathInsideInstallRoot_VelopackLayout_MatchesInstallTreeAndRejectsSiblingsAndExternal()
+    {
+        var token = Guid.NewGuid().ToString("N");
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-velopack-root-{token}");
+        var siblingDir = tempRoot + "-other";
+        var externalDir = Path.Combine(Path.GetTempPath(), $"dart-external-{token}");
+        try
+        {
+            var currentDir = Path.Combine(tempRoot, "current");
+            var packagesDir = Path.Combine(tempRoot, "packages");
+            Directory.CreateDirectory(currentDir);
+            Directory.CreateDirectory(packagesDir);
+            Directory.CreateDirectory(siblingDir);
+            Directory.CreateDirectory(externalDir);
+            File.WriteAllText(Path.Combine(tempRoot, "Update.exe"), "stub");
+
+            Assert.True(FileUtils.IsPathInsideInstallRoot(tempRoot, currentDir));
+            Assert.True(FileUtils.IsPathInsideInstallRoot(tempRoot + Path.DirectorySeparatorChar, currentDir));
+            Assert.True(FileUtils.IsPathInsideInstallRoot(currentDir, currentDir));
+            Assert.True(FileUtils.IsPathInsideInstallRoot($"\"{currentDir}\"", currentDir));
+            Assert.True(FileUtils.IsPathInsideInstallRoot(Path.Combine(packagesDir, "foo.exe"), currentDir));
+
+            Assert.False(FileUtils.IsPathInsideInstallRoot(siblingDir, currentDir));
+            Assert.False(FileUtils.IsPathInsideInstallRoot(Path.Combine(siblingDir, "current"), currentDir));
+            Assert.False(FileUtils.IsPathInsideInstallRoot(externalDir, currentDir));
+            Assert.False(FileUtils.IsPathInsideInstallRoot("https://github.com/blakebill/dart", currentDir));
+            Assert.False(FileUtils.IsPathInsideInstallRoot(null, currentDir));
+            Assert.False(FileUtils.IsPathInsideInstallRoot("   ", currentDir));
+        }
+        finally
+        {
+            TryDeleteDir(tempRoot);
+            TryDeleteDir(siblingDir);
+            TryDeleteDir(externalDir);
+        }
+    }
+
+    [Fact]
+    public void IsPathInsideInstallRoot_StandaloneLayout_MatchesOnlyAppDirAndChildren()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-standalone-{Guid.NewGuid():N}");
+        try
+        {
+            var appDir = Path.Combine(tempRoot, "app");
+            var siblingDir = Path.Combine(tempRoot, "app-other");
+            Directory.CreateDirectory(appDir);
+            Directory.CreateDirectory(siblingDir);
+
+            Assert.True(FileUtils.IsPathInsideInstallRoot(appDir, appDir));
+            Assert.True(FileUtils.IsPathInsideInstallRoot(Path.Combine(appDir, "bin", "fletch.exe"), appDir));
+
+            Assert.False(FileUtils.IsPathInsideInstallRoot(tempRoot, appDir));
+            Assert.False(FileUtils.IsPathInsideInstallRoot(siblingDir, appDir));
+            Assert.False(FileUtils.IsPathInsideInstallRoot(Path.Combine(siblingDir, "Dart.exe"), appDir));
+        }
+        finally
+        {
+            TryDeleteDir(tempRoot);
+        }
+    }
+
+    [Fact]
+    public void ResolveSafeExternalWorkingDirectory_HandlesUrlsExternalAndInternalTargetsAndBlank()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-safe-cwd-{Guid.NewGuid():N}");
+        var externalDir = Path.Combine(Path.GetTempPath(), $"dart-safe-ext-{Guid.NewGuid():N}");
+        try
+        {
+            var currentDir = Path.Combine(tempRoot, "current");
+            var packagesDir = Path.Combine(tempRoot, "packages");
+            Directory.CreateDirectory(currentDir);
+            Directory.CreateDirectory(packagesDir);
+            Directory.CreateDirectory(externalDir);
+            File.WriteAllText(Path.Combine(tempRoot, "Update.exe"), "stub");
+
+            var internalExe = Path.Combine(currentDir, "Dart.exe");
+            var internalPkgExe = Path.Combine(packagesDir, "setup.exe");
+            var externalExe = Path.Combine(externalDir, "Dart-win-Setup.exe");
+            File.WriteAllText(internalExe, "stub");
+            File.WriteAllText(internalPkgExe, "stub");
+            File.WriteAllText(externalExe, "stub");
+
+            var expectedFallback = Path.TrimEndingDirectorySeparator(Environment.SystemDirectory);
+            var expectedExternal = Path.TrimEndingDirectorySeparator(externalDir);
+
+            // URLs must resolve to safe system/temp fallback, never inside install root
+            foreach (var url in new[] { "https://github.com/blakebill/dart", "http://example.com/", "mailto:test@example.com" })
+            {
+                var resolved = FileUtils.ResolveSafeExternalWorkingDirectory(url, currentDir);
+                Assert.Equal(expectedFallback, resolved, ignoreCase: true);
+                Assert.False(FileUtils.IsPathInsideInstallRoot(resolved, currentDir));
+            }
+
+            // External .exe / directory returns the external directory
+            Assert.Equal(
+                expectedExternal,
+                FileUtils.ResolveSafeExternalWorkingDirectory(externalExe, currentDir),
+                ignoreCase: true);
+            Assert.Equal(
+                expectedExternal,
+                FileUtils.ResolveSafeExternalWorkingDirectory($"\"{externalExe}\"", currentDir),
+                ignoreCase: true);
+            Assert.Equal(
+                expectedExternal,
+                FileUtils.ResolveSafeExternalWorkingDirectory(externalDir + Path.DirectorySeparatorChar, currentDir),
+                ignoreCase: true);
+
+            // .exe inside install root must NOT return install root or current\
+            var fromInternal = FileUtils.ResolveSafeExternalWorkingDirectory(internalExe, currentDir);
+            Assert.Equal(expectedFallback, fromInternal, ignoreCase: true);
+            Assert.False(FileUtils.IsPathInsideInstallRoot(fromInternal, currentDir));
+
+            var fromPackages = FileUtils.ResolveSafeExternalWorkingDirectory(internalPkgExe, currentDir);
+            Assert.Equal(expectedFallback, fromPackages, ignoreCase: true);
+            Assert.False(FileUtils.IsPathInsideInstallRoot(fromPackages, currentDir));
+
+            // Null, blank, and unqualified names return safe fallback
+            foreach (var emptyOrUnqualified in new string?[] { null, "", "   ", "schtasks.exe" })
+            {
+                var resolved = FileUtils.ResolveSafeExternalWorkingDirectory(emptyOrUnqualified, currentDir);
+                Assert.Equal(expectedFallback, resolved, ignoreCase: true);
+                Assert.False(FileUtils.IsPathInsideInstallRoot(resolved, currentDir));
+            }
+        }
+        finally
+        {
+            TryDeleteDir(tempRoot);
+            TryDeleteDir(externalDir);
+        }
+    }
+
+    [Fact]
+    public void UnpinProcessWorkingDirectoryFromInstallRoot_MovesCurrentDirectoryOutOfVelopackCurrentDir()
+    {
+        var originalCwd = Environment.CurrentDirectory;
+        var token = Guid.NewGuid().ToString("N");
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-unpin-{token}");
+        var movedRoot = tempRoot + "-moved";
+        var externalDir = Path.Combine(Path.GetTempPath(), $"dart-unpin-ext-{token}");
+        try
+        {
+            var currentDir = Path.Combine(tempRoot, "current");
+            Directory.CreateDirectory(currentDir);
+            Directory.CreateDirectory(externalDir);
+            File.WriteAllText(Path.Combine(tempRoot, "Update.exe"), "stub");
+
+            Environment.CurrentDirectory = currentDir;
+            FileUtils.UnpinProcessWorkingDirectoryFromInstallRoot(currentDir);
+
+            var afterUnpin = Path.TrimEndingDirectorySeparator(Environment.CurrentDirectory);
+            var expectedFallback = FileUtils.ResolveSafeExternalWorkingDirectory(null, currentDir);
+            Assert.False(FileUtils.IsPathInsideInstallRoot(afterUnpin, currentDir));
+            Assert.Equal(expectedFallback, afterUnpin, ignoreCase: true);
+
+            // Verifies the kernel PEB->CurrentDirectory handle on tempRoot\current was released so Move succeeds
+            Directory.Move(tempRoot, movedRoot);
+            Assert.True(Directory.Exists(movedRoot));
+
+            // Calling when CWD is already external must leave CWD unchanged
+            Environment.CurrentDirectory = externalDir;
+            FileUtils.UnpinProcessWorkingDirectoryFromInstallRoot(currentDir);
+            Assert.Equal(
+                Path.TrimEndingDirectorySeparator(externalDir),
+                Path.TrimEndingDirectorySeparator(Environment.CurrentDirectory),
+                ignoreCase: true);
+        }
+        finally
+        {
+            Environment.CurrentDirectory = originalCwd;
+            TryDeleteDir(tempRoot);
+            TryDeleteDir(movedRoot);
+            TryDeleteDir(externalDir);
+        }
+    }
+
+    private static void TryDeleteDir(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+        }
+        catch { }
     }
 }

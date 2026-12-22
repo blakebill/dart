@@ -2,9 +2,11 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
+using Dart.Core.Serialization;
 using Dart.Core.Services;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
@@ -3624,6 +3626,331 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         finally
         {
             AppStore.EnableTransactionTimingForTest = false;
+        }
+    }
+
+    [Fact]
+    public void BackupData_JsonDeserialization_TracksActiveSubSpecifiedAcrossNullAndOmitted()
+    {
+        const string explicitNullJson = """
+            {"kind":"dart-network-control-backup","schemaVersion":1,"appVersion":"3.1.1","createdAt":"2026-01-01T00:00:00Z","data":{"settings":{},"activeSub":null,"subscriptions":[],"customRuleSets":[],"localRules":[],"customNodes":[]}}
+            """;
+        var explicitNullDoc = JsonSerializer.Deserialize(explicitNullJson, DartJsonContext.Default.BackupDocument);
+        Assert.NotNull(explicitNullDoc);
+        Assert.Equal("3.1.1", explicitNullDoc!.AppVersion);
+        Assert.Null(explicitNullDoc.Data.ActiveSub);
+        Assert.True(explicitNullDoc.Data.ActiveSubSpecified);
+
+        const string explicitValueJson = """
+            {"kind":"dart-network-control-backup","schemaVersion":1,"appVersion":"3.2.1","createdAt":"2026-01-01T00:00:00Z","data":{"settings":{},"activeSub":"sub-b","subscriptions":[],"customRuleSets":[],"localRules":[],"customNodes":[]}}
+            """;
+        var explicitValueDoc = JsonSerializer.Deserialize(explicitValueJson, DartJsonContext.Default.BackupDocument);
+        Assert.NotNull(explicitValueDoc);
+        Assert.Equal("sub-b", explicitValueDoc!.Data.ActiveSub);
+        Assert.True(explicitValueDoc.Data.ActiveSubSpecified);
+
+        const string omittedBothJson = """
+            {"kind":"dart-network-control-backup","schemaVersion":1,"createdAt":"2026-01-01T00:00:00Z","data":{"settings":{},"subscriptions":[],"customRuleSets":[],"localRules":[],"customNodes":[]}}
+            """;
+        var omittedDoc = JsonSerializer.Deserialize(omittedBothJson, DartJsonContext.Default.BackupDocument);
+        Assert.NotNull(omittedDoc);
+        Assert.Equal("", omittedDoc!.AppVersion);
+        Assert.Null(omittedDoc.Data.ActiveSub);
+        Assert.False(omittedDoc.Data.ActiveSubSpecified);
+
+        var outDoc = new BackupDocument
+        {
+            AppVersion = AppConstants.AppVersion,
+            CreatedAt = "2026-01-01T00:00:00Z",
+            Data = new BackupData { ActiveSub = null }
+        };
+        foreach (var ctx in new[] { DartJsonContext.Default, DartJsonContext.Compact })
+        {
+            var json = JsonSerializer.Serialize(outDoc, ctx.BackupDocument);
+            using var parsed = JsonDocument.Parse(json);
+            var dataEl = parsed.RootElement.GetProperty("data");
+            Assert.True(dataEl.TryGetProperty("activeSub", out var activeSubEl));
+            Assert.Equal(JsonValueKind.Null, activeSubEl.ValueKind);
+        }
+    }
+
+    [Fact]
+    public void AppStore_DeactivatedSubscription_AuditRepro_PreservesNullAcrossExportRestoreAndReload()
+    {
+        var dir = Path.Combine(_tempDir, "deactivated-audit-repro");
+        var store = new AppStore(dir);
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "demo",
+            Name = "Demo",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "Demo-01", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+            Raw = "ss://demo"
+        });
+        Assert.Equal("demo", store.ActiveSubId);
+
+        store.CommitProfileActivation(null);
+        Assert.Null(store.ActiveSubId);
+
+        var snapshot = store.ExportSnapshot();
+        Assert.Null(snapshot.ActiveSub);
+        Assert.True(snapshot.ActiveSubSpecified);
+
+        var reloadedAfterDeactivate = new AppStore(dir);
+        Assert.Null(reloadedAfterDeactivate.ActiveSubId);
+
+        reloadedAfterDeactivate.CommitProfileActivation("demo");
+        Assert.Equal("demo", reloadedAfterDeactivate.ActiveSubId);
+
+        var expectedManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(snapshot);
+        reloadedAfterDeactivate.ReplaceSnapshot(snapshot);
+        Assert.Null(reloadedAfterDeactivate.ActiveSubId);
+        var diskSnap = BackupManifestVerifier.ComputeFromStore(reloadedAfterDeactivate);
+        Assert.True(diskSnap.PayloadFilesHealthy);
+        Assert.Equal(expectedManifest, diskSnap.Manifest);
+
+        var reloadedAfterRestore = new AppStore(dir);
+        Assert.Null(reloadedAfterRestore.ActiveSubId);
+
+        // RepairIndex: dangling ID repairs to first subscription, whereas whitespace repairs to null
+        var rawConfig = File.ReadAllText(reloadedAfterRestore.ConfigPath);
+        using (var doc = JsonDocument.Parse(rawConfig))
+        {
+            Assert.False(doc.RootElement.TryGetProperty("activeSub", out _));
+        }
+
+        var idxWithDangling = JsonSerializer.Deserialize(rawConfig, DartJsonContext.Default.AppStoreIndex)!;
+        idxWithDangling.ActiveSub = "missing-demo";
+        File.WriteAllText(reloadedAfterRestore.ConfigPath, JsonSerializer.Serialize(idxWithDangling, DartJsonContext.Default.AppStoreIndex));
+        var repairedDangling = new AppStore(dir);
+        Assert.Equal("demo", repairedDangling.ActiveSubId);
+
+        var idxWithBlank = JsonSerializer.Deserialize(File.ReadAllText(reloadedAfterRestore.ConfigPath), DartJsonContext.Default.AppStoreIndex)!;
+        idxWithBlank.ActiveSub = "   ";
+        File.WriteAllText(reloadedAfterRestore.ConfigPath, JsonSerializer.Serialize(idxWithBlank, DartJsonContext.Default.AppStoreIndex));
+        var repairedBlank = new AppStore(dir);
+        Assert.Null(repairedBlank.ActiveSubId);
+    }
+
+    [Fact]
+    public void BackupActiveSubResolution_CoversAllFiveSemanticCasesAndLegacyVersionCompatibility()
+    {
+        static HydratedSubscription MakeSub(string id, string name, int port) => new()
+        {
+            Id = id,
+            Name = name,
+            Format = "links",
+            Nodes = [new ProxyNode { Name = $"{name}-01", Type = "ss", Server = "1.1.1.1", Port = port, Cipher = "aes-128-gcm", Password = "pw" }],
+            Raw = $"ss://{id}"
+        };
+
+        static CustomNodeRecord MakeLocalNode(string id, string name, int port) => new()
+        {
+            Id = id,
+            Enabled = true,
+            Node = new ProxyNode { Name = name, Type = "ss", Server = "2.2.2.2", Port = port, Cipher = "aes-128-gcm", Password = "pw" }
+        };
+
+        static string BuildRawBackupJson(string? appVersion, bool includeActiveSub, string? activeSubValue, List<HydratedSubscription> subs)
+        {
+            var probeJson = JsonSerializer.Serialize(
+                new BackupDocument { Data = new BackupData { Subscriptions = subs } },
+                DartJsonContext.Compact.BackupDocument);
+            using var probeDoc = JsonDocument.Parse(probeJson);
+            var subsJson = probeDoc.RootElement.GetProperty("data").GetProperty("subscriptions").GetRawText();
+            var versionPart = appVersion == null ? "" : $"\"appVersion\":{JsonSerializer.Serialize(appVersion, DartJsonContext.Compact.String)},";
+            var activePart = !includeActiveSub ? "" : $"\"activeSub\":{(activeSubValue == null ? "null" : JsonSerializer.Serialize(activeSubValue, DartJsonContext.Compact.String))},";
+            return "{\"kind\":\"dart-network-control-backup\",\"schemaVersion\":1," + versionPart
+                + "\"createdAt\":\"2026-01-01T00:00:00Z\",\"data\":{\"settings\":{}," + activePart
+                + "\"subscriptions\":" + subsJson
+                + ",\"customRuleSets\":[],\"localRules\":[],\"customNodes\":[]}}";
+        }
+
+        // 0. Direct ResolveRestoredActiveSubId semantics
+        var sampleSubs = new List<HydratedSubscription> { MakeSub("sub-a", "Alpha", 8381), MakeSub("sub-b", "Beta", 8382) };
+        Assert.Null(AppStore.ResolveRestoredActiveSubId(null, sampleSubs, static s => s.Id));
+        Assert.Null(AppStore.ResolveRestoredActiveSubId("", sampleSubs, static s => s.Id));
+        Assert.Null(AppStore.ResolveRestoredActiveSubId("   ", sampleSubs, static s => s.Id));
+        Assert.Equal("sub-b", AppStore.ResolveRestoredActiveSubId("sub-b", sampleSubs, static s => s.Id));
+        Assert.Equal("sub-a", AppStore.ResolveRestoredActiveSubId("missing-id", sampleSubs, static s => s.Id));
+        Assert.Equal("sub-a", AppStore.ResolveRestoredActiveSubId(null, sampleSubs, static s => s.Id, legacyMissingActiveSubFallback: true));
+        Assert.Null(AppStore.ResolveRestoredActiveSubId("missing-id", Array.Empty<HydratedSubscription>(), static s => s.Id));
+        Assert.Null(AppStore.ResolveRestoredActiveSubId(null, Array.Empty<HydratedSubscription>(), static s => s.Id, legacyMissingActiveSubFallback: true));
+
+        var explicitNullSnap = new BackupData { Subscriptions = sampleSubs, ActiveSub = null };
+        var unspecifiedSnap = new BackupData { Subscriptions = sampleSubs };
+        Assert.True(explicitNullSnap.ActiveSubSpecified);
+        Assert.False(unspecifiedSnap.ActiveSubSpecified);
+        Assert.Null(AppStore.ResolveRestoredActiveSubId(explicitNullSnap, legacyMissingActiveSubFallback: true));
+        Assert.Equal("sub-a", AppStore.ResolveRestoredActiveSubId(unspecifiedSnap, legacyMissingActiveSubFallback: true));
+        Assert.Null(AppStore.ResolveRestoredActiveSubId(unspecifiedSnap, legacyMissingActiveSubFallback: false));
+
+        // 1. Multiple subscriptions + deactivated (null) WITH local nodes AND WITHOUT local nodes
+        foreach (var withLocalNodes in new[] { false, true })
+        {
+            var caseDir = Path.Combine(_tempDir, withLocalNodes ? "case-deact-with-local" : "case-deact-no-local");
+            var store = new AppStore(caseDir);
+            var backups = new BackupService(store, new ProfileHistoryStore(caseDir));
+            store.SaveSubscription(MakeSub("sub-a", "Alpha", 8381));
+            store.SaveSubscription(MakeSub("sub-b", "Beta", 8382));
+            if (withLocalNodes) store.SaveCustomNode(MakeLocalNode("cn-1", "Local-A", 9001));
+            store.CommitProfileActivation(null);
+            Assert.Null(store.ActiveSubId);
+
+            var backupPath = Path.Combine(caseDir, "deactivated.json");
+            backups.ExportBackup(backupPath);
+            using (var exportedJson = JsonDocument.Parse(File.ReadAllText(backupPath)))
+            {
+                var dataEl = exportedJson.RootElement.GetProperty("data");
+                Assert.True(dataEl.TryGetProperty("activeSub", out var activeEl));
+                Assert.Equal(JsonValueKind.Null, activeEl.ValueKind);
+            }
+
+            // Mutate live state before restore to prove restore actually clears ActiveSubId
+            store.CommitProfileActivation("sub-a");
+            Assert.Equal("sub-a", store.ActiveSubId);
+
+            var (loadedDoc, _) = BackupService.LoadAndValidateBackup(backupPath);
+            Assert.Null(loadedDoc.Data.ActiveSub);
+            var expectedManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(loadedDoc.Data);
+
+            var summary = backups.SelectBackupFile(backupPath);
+            backups.RestoreSelectedBackup(summary.Token);
+            Assert.Null(store.ActiveSubId);
+            Assert.Equal(withLocalNodes ? 1 : 0, store.ListCustomNodes().Count);
+
+            var actualSnap = BackupManifestVerifier.ComputeFromStore(store);
+            Assert.True(actualSnap.PayloadFilesHealthy);
+            Assert.Equal(expectedManifest, actualSnap.Manifest);
+
+            var reloaded = new AppStore(caseDir);
+            Assert.Null(reloaded.ActiveSubId);
+        }
+
+        // 2. Valid ActiveSub ("sub-b")
+        {
+            var caseDir = Path.Combine(_tempDir, "case-valid-sub-b");
+            var store = new AppStore(caseDir);
+            var backups = new BackupService(store, new ProfileHistoryStore(caseDir));
+            store.SaveSubscription(MakeSub("sub-a", "Alpha", 8381));
+            store.SaveSubscription(MakeSub("sub-b", "Beta", 8382));
+            store.CommitProfileActivation("sub-b");
+
+            var backupPath = Path.Combine(caseDir, "valid-sub-b.json");
+            backups.ExportBackup(backupPath);
+            store.CommitProfileActivation("sub-a");
+
+            var (loadedDoc, _) = BackupService.LoadAndValidateBackup(backupPath);
+            Assert.Equal("sub-b", loadedDoc.Data.ActiveSub);
+            var expectedManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(loadedDoc.Data);
+
+            var summary = backups.SelectBackupFile(backupPath);
+            backups.RestoreSelectedBackup(summary.Token);
+            Assert.Equal("sub-b", store.ActiveSubId);
+            var actualSnap = BackupManifestVerifier.ComputeFromStore(store);
+            Assert.True(actualSnap.PayloadFilesHealthy);
+            Assert.Equal(expectedManifest, actualSnap.Manifest);
+            Assert.Equal("sub-b", new AppStore(caseDir).ActiveSubId);
+        }
+
+        // 3. Non-existent ActiveSub ("missing-id") -> consistent fallback to first subscription across all components
+        {
+            var caseDir = Path.Combine(_tempDir, "case-dangling-active");
+            var store = new AppStore(caseDir);
+            var backups = new BackupService(store, new ProfileHistoryStore(caseDir));
+            var rawSnap = new BackupData
+            {
+                ActiveSub = "missing-id",
+                Subscriptions = [MakeSub("sub-a", "Alpha", 8381), MakeSub("sub-b", "Beta", 8382)]
+            };
+            var rawExpectedManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(rawSnap);
+
+            var backupPath = Path.Combine(caseDir, "dangling.json");
+            File.WriteAllText(backupPath, BuildRawBackupJson("3.2.1", includeActiveSub: true, "missing-id", rawSnap.Subscriptions));
+            var (loadedDoc, _) = BackupService.LoadAndValidateBackup(backupPath);
+            Assert.Equal("sub-a", loadedDoc.Data.ActiveSub);
+            Assert.Equal(rawExpectedManifest, BackupManifestVerifier.ComputeExpectedForSnapshot(loadedDoc.Data));
+
+            // Direct ReplaceSnapshot with dangling snapshot agrees with BackupService restore
+            store.ReplaceSnapshot(rawSnap);
+            Assert.Equal("sub-a", store.ActiveSubId);
+            Assert.Equal(rawExpectedManifest, BackupManifestVerifier.ComputeFromStore(store).Manifest);
+
+            store.CommitProfileActivation("sub-b");
+            var summary = backups.SelectBackupFile(backupPath);
+            backups.RestoreSelectedBackup(summary.Token);
+            Assert.Equal("sub-a", store.ActiveSubId);
+            var actualSnap = BackupManifestVerifier.ComputeFromStore(store);
+            Assert.True(actualSnap.PayloadFilesHealthy);
+            Assert.Equal(rawExpectedManifest, actualSnap.Manifest);
+            Assert.Equal("sub-a", new AppStore(caseDir).ActiveSubId);
+        }
+
+        // 4. Zero subscriptions ([]) -> null regardless of ActiveSub or legacy version
+        {
+            var caseDir = Path.Combine(_tempDir, "case-zero-subs");
+            var store = new AppStore(caseDir);
+            var backups = new BackupService(store, new ProfileHistoryStore(caseDir));
+            store.SaveSubscription(MakeSub("sub-existing", "Existing", 8381));
+
+            foreach (var (name, json) in new[]
+            {
+                ("zero-dangling", BuildRawBackupJson("3.2.1", includeActiveSub: true, "missing-id", [])),
+                ("zero-legacy-omitted", BuildRawBackupJson("3.1.1", includeActiveSub: false, null, []))
+            })
+            {
+                var backupPath = Path.Combine(caseDir, $"{name}.json");
+                File.WriteAllText(backupPath, json);
+                var (loadedDoc, _) = BackupService.LoadAndValidateBackup(backupPath);
+                Assert.Null(loadedDoc.Data.ActiveSub);
+                var expectedManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(loadedDoc.Data);
+
+                var summary = backups.SelectBackupFile(backupPath);
+                backups.RestoreSelectedBackup(summary.Token);
+                Assert.Null(store.ActiveSubId);
+                Assert.Empty(store.ListSubscriptions());
+                var actualSnap = BackupManifestVerifier.ComputeFromStore(store);
+                Assert.True(actualSnap.PayloadFilesHealthy);
+                Assert.Equal(expectedManifest, actualSnap.Manifest);
+                Assert.Null(new AppStore(caseDir).ActiveSubId);
+            }
+        }
+
+        // 5. Version-gated missing ActiveSub: unpatched 3.2.1 vs legacy < 3.2.1 (explicit & omitted appVersion) vs legacy explicit null
+        var versionCases = new (string Name, string? AppVersion, bool IncludeActiveSub, string? ActiveSubVal, string? ExpectedActive)[]
+        {
+            ("unpatched-321-omitted", "3.2.1", false, null, null),
+            ("legacy-311-omitted", "3.1.1", false, null, "sub-a"),
+            ("legacy-no-version-omitted", null, false, null, "sub-a"),
+            ("legacy-311-explicit-null", "3.1.1", true, null, null)
+        };
+        foreach (var (name, appVersion, includeActiveSub, activeSubVal, expectedActive) in versionCases)
+        {
+            var caseDir = Path.Combine(_tempDir, $"case-{name}");
+            var store = new AppStore(caseDir);
+            var backups = new BackupService(store, new ProfileHistoryStore(caseDir));
+            // Pre-populate store with sub-b active so any failure to update ActiveSub is caught
+            store.SaveSubscription(MakeSub("sub-a", "Alpha", 8381));
+            store.SaveSubscription(MakeSub("sub-b", "Beta", 8382));
+            store.CommitProfileActivation("sub-b");
+
+            var backupPath = Path.Combine(caseDir, $"{name}.json");
+            var subs = new List<HydratedSubscription> { MakeSub("sub-a", "Alpha", 8381), MakeSub("sub-b", "Beta", 8382) };
+            File.WriteAllText(backupPath, BuildRawBackupJson(appVersion, includeActiveSub, activeSubVal, subs));
+
+            var (loadedDoc, _) = BackupService.LoadAndValidateBackup(backupPath);
+            Assert.Equal(appVersion ?? "", loadedDoc.AppVersion);
+            Assert.Equal(expectedActive, loadedDoc.Data.ActiveSub);
+            var expectedManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(loadedDoc.Data);
+
+            var summary = backups.SelectBackupFile(backupPath);
+            backups.RestoreSelectedBackup(summary.Token);
+            Assert.Equal(expectedActive, store.ActiveSubId);
+
+            var actualSnap = BackupManifestVerifier.ComputeFromStore(store);
+            Assert.True(actualSnap.PayloadFilesHealthy);
+            Assert.Equal(expectedManifest, actualSnap.Manifest);
+            Assert.Equal(expectedActive, new AppStore(caseDir).ActiveSubId);
         }
     }
 

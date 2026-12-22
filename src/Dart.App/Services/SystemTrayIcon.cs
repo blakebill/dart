@@ -24,12 +24,16 @@ public sealed partial class SystemTrayIcon : IDisposable {
     private static readonly ConcurrentDictionary<nint, SystemTrayIcon> ActiveInstances = new();
     [ThreadStatic] private static SystemTrayIcon? _creatingInstance;
 
-    private readonly DartController _controller; private readonly DispatcherQueue _dispatcher;
+    private readonly DartController _controller;
+    private readonly DispatcherQueue _dispatcher;
     private readonly Action _showWindow, _stateChangedHandler;
     private readonly Func<Task> _toggleCoreWithUiAsync, _quitAsync;
     private readonly nint[] _icons = new nint[4];
-    private nint _hwnd, _suspendResumeHandle; private string? _windowClassName;
-    private uint _wmTaskbarCreated; private bool _added, _menuOpen; private volatile bool _isDeepSleeping;
+    private nint _hwnd, _suspendResumeHandle;
+    private string? _windowClassName;
+    private uint _wmTaskbarCreated;
+    private bool _added, _menuOpen;
+    private volatile bool _isDeepSleeping;
     private int _lastVisualMode = -1, _loadedIconSize, _loadedIconHeight, _iconLoadMask;
     private string _currentTip = AppConstants.AppName;
     private long _lastTipTick, _lastShowClickAt, _lastHoverTick, _prevUp, _prevDown, _latestUp, _latestDown;
@@ -69,12 +73,16 @@ public sealed partial class SystemTrayIcon : IDisposable {
         ReloadIconsForCurrentDpi(force: true); _lastVisualMode = CurrentVisualMode();
         var nid = CreateNotifyData(AppConstants.AppName, ActiveIconHandle()); _added = W32.Shell_NotifyIconW(W32.NIM_ADD, ref nid);
     }
-    public void ApplyTheme(bool isDark) => TryIgnore(() => { W32.SetPreferredAppMode(isDark ? 2 : 3); W32.FlushMenuThemes(); });
+    public void ApplyTheme(bool isDark) => TryIgnore(() => {
+        W32.SetPreferredAppMode(isDark ? 2 : 3); W32.FlushMenuThemes();
+    });
     private static int GetSmIcon(int m, uint dpi) {
         try { return Clamp(W32.GetSystemMetricsForDpi(m, dpi), 16, 64); } catch { return Clamp(W32.GetSystemMetrics(m), 16, 64); }
     }
-    private void DestroyIcons()
-        { for (var i = 0; i < _icons.Length; i++) if (_icons[i] != 0) { W32.DestroyIcon(_icons[i]); _icons[i] = 0; } }
+    private void DestroyIcons() {
+        for (var i = 0; i < _icons.Length; i++)
+            if (_icons[i] != 0) { W32.DestroyIcon(_icons[i]); _icons[i] = 0; }
+    }
     private void ReloadIconsForCurrentDpi(bool force = false) {
         uint dpi = 96; TryIgnore(() => dpi = Max(96u, W32.GetDpiForSystem()));
         int cx = GetSmIcon(W32.SM_CXSMICON, dpi), cy = GetSmIcon(W32.SM_CYSMICON, dpi);
@@ -82,7 +90,8 @@ public sealed partial class SystemTrayIcon : IDisposable {
         (_loadedIconSize, _loadedIconHeight, _iconLoadMask) = (cx, cy, 0); DestroyIcons();
     }
     private nint EnsureIcon(int slot) {
-        var bit = 1 << slot; if ((_iconLoadMask & bit) != 0) return _icons[slot]; _iconLoadMask |= bit;
+        var bit = 1 << slot; if ((_iconLoadMask & bit) != 0) return _icons[slot];
+        _iconLoadMask |= bit;
         int cx = _loadedIconSize > 0 ? _loadedIconSize : 16, cy = _loadedIconHeight > 0 ? _loadedIconHeight : cx;
         var path = Path.Combine(AppContext.BaseDirectory, "Assets", SlotFiles[slot]);
         try {
@@ -109,14 +118,16 @@ public sealed partial class SystemTrayIcon : IDisposable {
     }
     public void RefreshStatus() {
         if (!_added) return;
-        var mode = CurrentVisualMode(); var changed = _lastVisualMode != mode; _lastVisualMode = mode;
+        var mode = CurrentVisualMode(); var changed = _lastVisualMode != mode;
+        _lastVisualMode = mode;
         if (mode == 0) { _prevUp = _prevDown = 0; ApplyTip(AppConstants.AppName, force: true); }
         else if (changed) ApplyTip(_currentTip, force: true);
     }
     public void SetDeepSleepMode(bool active) {
         _isDeepSleeping = active;
         if (active) {
-            Volatile.Write(ref _lastHoverTick, 0); Volatile.Write(ref _latestUp, 0); Volatile.Write(ref _latestDown, 0);
+            Volatile.Write(ref _lastHoverTick, 0);
+            Volatile.Write(ref _latestUp, 0); Volatile.Write(ref _latestDown, 0);
             _prevUp = _prevDown = 0;
             if (_added && !string.Equals(_currentTip, AppConstants.AppName, StringComparison.Ordinal)) {
                 void Reset() { if (_isDeepSleeping) ApplyTip(AppConstants.AppName); }
@@ -144,7 +155,8 @@ public sealed partial class SystemTrayIcon : IDisposable {
     private unsafe W32.NOTIFYICONDATAW CreateNotifyData(string tooltip, nint hIcon) {
         var nid = new W32.NOTIFYICONDATAW { cbSize = (uint)Unsafe.SizeOf<W32.NOTIFYICONDATAW>(), hWnd = _hwnd, uID = TrayUid,
             uCallbackMessage = W32.WM_TRAYICON, hIcon = hIcon, uFlags = W32.NIF_MESSAGE | W32.NIF_TIP | (hIcon != 0 ? W32.NIF_ICON : 0) };
-        var max = Min(tooltip.Length, 127); for (var i = 0; i < max; i++) nid.szTip[i] = tooltip[i];
+        var max = Min(tooltip.Length, 127);
+        for (var i = 0; i < max; i++) nid.szTip[i] = tooltip[i];
         nid.szTip[max] = 0; return nid;
     }
     private void PulseDeepSleepHoverTooltip(bool throttle) {
@@ -158,7 +170,8 @@ public sealed partial class SystemTrayIcon : IDisposable {
     private nint WndProc(nint hWnd, uint msg, nuint wParam, nint lParam) {
         try {
             if (_wmTaskbarCreated != 0 && msg == _wmTaskbarCreated) {
-                _added = false; ReloadIconsForCurrentDpi(true); ApplyTip(_currentTip, true); return 0;
+                _added = false; ReloadIconsForCurrentDpi(true);
+                ApplyTip(_currentTip, true); return 0;
             }
             switch (msg) {
                 case W32.WM_DISPLAYCHANGE or W32.WM_SETTINGCHANGE or W32.WM_DPICHANGED:
@@ -173,9 +186,11 @@ public sealed partial class SystemTrayIcon : IDisposable {
                         case W32.WM_MOUSEMOVE: PulseDeepSleepHoverTooltip(true); return 0;
                         case W32.WM_LBUTTONUP or W32.WM_LBUTTONDBLCLK:
                             var now = Environment.TickCount64;
-                            if (now - _lastShowClickAt >= 350) { _lastShowClickAt = now; _showWindow(); } return 0;
+                            if (now - _lastShowClickAt >= 350) { _lastShowClickAt = now; _showWindow(); }
+                            return 0;
                         case W32.WM_RBUTTONUP or W32.WM_CONTEXTMENU:
-                            PulseDeepSleepHoverTooltip(false); ShowContextMenu(); return 0;
+                            PulseDeepSleepHoverTooltip(false); ShowContextMenu();
+                            return 0;
                     }
                     break;
             }
@@ -189,30 +204,34 @@ public sealed partial class SystemTrayIcon : IDisposable {
         var lang = _controller.Store.CurrentLanguage; var running = _controller.Core.IsRunning;
         var sysProxyOn = running && SystemProxyService.IsProxyActiveFor(_controller.Store.CurrentMixedPort);
         var mode = _controller.Store.CurrentClashMode;
-        var hMenu = W32.CreatePopupMenu(); if (hMenu == 0) { _menuOpen = false; return; }
+        var hMenu = W32.CreatePopupMenu();
+        if (hMenu == 0) { _menuOpen = false; return; }
         var hSub = W32.CreatePopupMenu(); var subAttached = false;
-        static void Add(nint m, uint f, nuint id = 0, string? t = null) => W32.AppendMenuW(m, f, id, t);
+        static void AddItem(nint m, nuint id, string text, bool isChecked = false, bool disabled = false) =>
+            W32.AppendMenuW(m, W32.MF_STRING | (isChecked ? W32.MF_CHECKED : 0u) | (disabled ? W32.MF_GRAYED : 0u), id, text);
+        static void AddSep(nint m) => W32.AppendMenuW(m, W32.MF_SEPARATOR, 0, null);
         try {
-            const uint mfGray = W32.MF_STRING | W32.MF_GRAYED;
-            Add(hMenu, mfGray, 0, AppConstants.AppName); Add(hMenu, W32.MF_SEPARATOR);
-            Add(hMenu, mfGray, 0, I18n.T(running ? "tray.running" : "tray.stopped", lang));
-            Add(hMenu, W32.MF_STRING, CmdToggleCore, I18n.T(running ? "power.stop" : "power.start", lang));
+            AddItem(hMenu, 0, AppConstants.AppName, disabled: true); AddSep(hMenu);
+            AddItem(hMenu, 0, I18n.T(running ? "tray.running" : "tray.stopped", lang), disabled: true);
+            AddItem(hMenu, CmdToggleCore, I18n.T(running ? "power.stop" : "power.start", lang));
             var spDis = (!running || _controller.Store.CurrentEnableTun) && !sysProxyOn;
-            Add(hMenu, W32.MF_STRING | (sysProxyOn ? W32.MF_CHECKED : 0) | (spDis ? W32.MF_GRAYED : 0),
-                CmdToggleSysProxy, I18n.T("dash.sysProxy", lang));
-            Add(hMenu, W32.MF_SEPARATOR);
+            AddItem(hMenu, CmdToggleSysProxy, I18n.T("dash.sysProxy", lang), isChecked: sysProxyOn, disabled: spDis);
+            AddSep(hMenu);
             if (hSub != 0) {
-                foreach (var m in ClashModes)
-                    Add(hSub, W32.MF_STRING | (mode == m.Mode ? W32.MF_CHECKED : 0), m.Cmd, I18n.T(m.Key, lang));
+                foreach (var m in ClashModes) AddItem(hSub, m.Cmd, I18n.T(m.Key, lang), isChecked: mode == m.Mode);
                 subAttached = W32.AppendMenuW(hMenu, W32.MF_POPUP, (nuint)hSub, I18n.T("tray.proxyMode", lang));
             }
-            Add(hMenu, W32.MF_SEPARATOR); Add(hMenu, W32.MF_STRING, CmdShowWindow, I18n.T("tray.showWindow", lang));
-            Add(hMenu, W32.MF_STRING, CmdQuit, I18n.T("tray.quit", lang));
-            ApplyTheme(UiKit.IsDarkTheme); W32.GetCursorPos(out var pt); W32.SetForegroundWindow(_hwnd);
+            AddSep(hMenu); AddItem(hMenu, CmdShowWindow, I18n.T("tray.showWindow", lang));
+            AddItem(hMenu, CmdQuit, I18n.T("tray.quit", lang));
+            ApplyTheme(UiKit.IsDarkTheme); W32.GetCursorPos(out var pt);
+            W32.SetForegroundWindow(_hwnd);
             const uint tpm = W32.TPM_RIGHTBUTTON | W32.TPM_RETURNCMD | W32.TPM_BOTTOMALIGN;
             var cmd = (nuint)W32.TrackPopupMenuEx(hMenu, tpm, pt.X, pt.Y, _hwnd, 0);
             W32.PostMessageW(_hwnd, 0, 0, 0); if (cmd != 0) _ = ExecuteMenuCommandAsync(cmd, sysProxyOn);
-        } finally { _menuOpen = false; if (hSub != 0 && !subAttached) W32.DestroyMenu(hSub); W32.DestroyMenu(hMenu); }
+        } finally {
+            _menuOpen = false;
+            if (hSub != 0 && !subAttached) W32.DestroyMenu(hSub); W32.DestroyMenu(hMenu);
+        }
     }
 
     private async Task ExecuteMenuCommandAsync(nuint cmd, bool menuSysProxyOn) {
@@ -244,10 +263,15 @@ public sealed partial class SystemTrayIcon : IDisposable {
             W32.Shell_NotifyIconW(W32.NIM_DELETE, ref nid); _added = false;
         }
         DestroyIcons();
-        if (_suspendResumeHandle != 0)
-            { TryIgnore(() => W32.UnregisterSuspendResumeNotification(_suspendResumeHandle)); _suspendResumeHandle = 0; }
-        if (_hwnd != 0) { ActiveInstances.TryRemove(_hwnd, out _); W32.DestroyWindow(_hwnd); _hwnd = 0; }
-        if (!string.IsNullOrEmpty(_windowClassName))
-            { TryIgnore(() => W32.UnregisterClassW(_windowClassName, W32.GetModuleHandleW(null))); _windowClassName = null; }
+        if (_suspendResumeHandle != 0) {
+            TryIgnore(() => W32.UnregisterSuspendResumeNotification(_suspendResumeHandle)); _suspendResumeHandle = 0;
+        }
+        if (_hwnd != 0) {
+            ActiveInstances.TryRemove(_hwnd, out _);
+            W32.DestroyWindow(_hwnd); _hwnd = 0;
+        }
+        if (!string.IsNullOrEmpty(_windowClassName)) {
+            TryIgnore(() => W32.UnregisterClassW(_windowClassName, W32.GetModuleHandleW(null))); _windowClassName = null;
+        }
     }
 }

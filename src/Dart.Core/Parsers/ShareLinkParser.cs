@@ -18,19 +18,21 @@ public static class ShareLinkParser {
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_-");
     private static readonly SearchValues<char> Base64AnyChars =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_=-");
-    private static readonly SearchValues<string> ShareSchemes = SearchValues.Create(
-        ["vmess://", "vless://", "trojan://", "ss://", "ssr://", "hysteria://", "hysteria2://",
-         "tuic://", "hy2://", "anytls://", "halo://", "socks://", "socks5://", "socks5h://", "socksh://"], Ci);
+    private static readonly SearchValues<string> ShareSchemes = SearchValues.Create([
+        "vmess://", "vless://", "trojan://", "ss://", "ssr://", "hysteria://", "hysteria2://",
+        "tuic://", "hy2://", "anytls://", "halo://", "socks://", "socks5://", "socks5h://", "socksh://"
+    ], Ci);
     private static readonly JsonElement JsonTrueElement = JsonDocument.Parse("true").RootElement.Clone();
 
     public static string Base64DecodeUtf8(string input) =>
         TryBase64DecodeCore(input.AsSpan(), 0, false, false, out var dec) ? dec : throw new FormatException("Invalid Base64 string.");
     internal static bool TryDecodeCompactBase64(string text, int minLength, out string decoded, bool strictPadding = false) =>
         (decoded = "") != null && !string.IsNullOrWhiteSpace(text)
-            && TryBase64DecodeCore(text.AsSpan().TrimStart('\uFEFF'), minLength, strictPadding, true, out decoded);
+        && TryBase64DecodeCore(text.AsSpan().TrimStart('\uFEFF'), minLength, strictPadding, true, out decoded);
 
     private static bool TryBase64DecodeCore(ReadOnlySpan<char> src, int minLen, bool strictPad, bool validate, out string decoded) {
-        decoded = ""; int maxC = src.Length + 4, len = 0;
+        decoded = "";
+        int maxC = src.Length + 4, len = 0;
         char[]? rentC = maxC > 512 ? ArrayPool<char>.Shared.Rent(maxC) : null;
         Span<char> chars = rentC != null ? rentC.AsSpan(0, maxC) : stackalloc char[maxC];
         try {
@@ -39,10 +41,10 @@ public static class ShareLinkParser {
             if (validate) {
                 var check = chars[..len];
                 if (strictPad) {
-                    var body = len; while (body > 0 && len - body < 2 && check[body - 1] == '=') body--;
+                    var body = len;
+                    while (body > 0 && len - body < 2 && check[body - 1] == '=') body--;
                     if (body == 0 || check[..body].ContainsAnyExcept(Base64BodyChars)) return false;
-                }
-                else if (check.ContainsAnyExcept(Base64AnyChars)) return false;
+                } else if (check.ContainsAnyExcept(Base64AnyChars)) return false;
             }
             while (len % 4 != 0) chars[len++] = '=';
             var maxB = (len / 4) * 3;
@@ -50,14 +52,16 @@ public static class ShareLinkParser {
             Span<byte> bytes = rentB != null ? rentB.AsSpan(0, maxB) : stackalloc byte[maxB];
             try {
                 if (!Convert.TryFromBase64Chars(chars[..len], bytes, out var w)) return false;
-                decoded = Encoding.UTF8.GetString(bytes[..w]); return true;
+                decoded = Encoding.UTF8.GetString(bytes[..w]);
+                return true;
             } finally { if (rentB != null) ArrayPool<byte>.Shared.Return(rentB); }
         } finally { if (rentC != null) ArrayPool<char>.Shared.Return(rentC); }
     }
 
     public static bool TryProbablyBase64Decode(string text, out string decoded) {
         if (TryDecodeCompactBase64(text, 8, out var cand) && cand.AsSpan().ContainsAny(ShareSchemes)) { decoded = cand; return true; }
-        decoded = ""; return false;
+        decoded = "";
+        return false;
     }
 
     public static List<ProxyNode> ParseSubscriptionLinks(string rawText, bool alreadyDecoded = false) {
@@ -66,33 +70,41 @@ public static class ShareLinkParser {
         var src = (!alreadyDecoded && TryProbablyBase64Decode(clean, out var dec) ? dec : clean).TrimStart('\uFEFF');
         List<ProxyNode> nodes = [];
         foreach (var raw in src.AsSpan().EnumerateLines())
-            if (raw.Trim().TrimStart('\uFEFF') is { IsEmpty: false } l && l[0] != '#' && !l.StartsWith("//", Ord) &&
-                ParseSingleLink(l.ToString()) is { } n) nodes.Add(n);
+            if (raw.Trim().TrimStart('\uFEFF') is { IsEmpty: false } l && l[0] != '#' && !l.StartsWith("//", Ord)
+                && ParseSingleLink(l.ToString()) is { } n) nodes.Add(n);
         return nodes;
+    }
+
+    private static bool TryNormalizeHostAndPort(ProxyNode node) {
+        node.Server = StripBrackets(node.Server.Trim());
+        return !string.IsNullOrEmpty(node.Server) && node.Port is >= 1 and <= 65535;
     }
 
     public static ProxyNode? ParseSingleLink(string rawLink) {
         if (string.IsNullOrWhiteSpace(rawLink)) return null;
-        var link = rawLink.Trim().TrimStart('\uFEFF'); var sep = link.IndexOf("://", Ord); if (sep <= 0) return null;
-        var scheme = link[..sep].ToLowerInvariant(); var norm = scheme + link[sep..];
+        var link = rawLink.Trim().TrimStart('\uFEFF');
+        var sep = link.IndexOf("://", Ord);
+        if (sep <= 0) return null;
+        var scheme = link[..sep].ToLowerInvariant();
+        var norm = scheme + link[sep..];
         try {
             var node = scheme switch {
                 "vmess" => ParseVmess(norm[8..]), "ss" => ParseShadowsocks(norm[5..]),
                 "vless" or "trojan" or "hysteria2" or "hy2" or "tuic" or "anytls" or "halo" => ParseUriNode(scheme, norm, sep),
                 "socks5" or "socks" or "socks5h" => ParseSocksOrHttpUri(norm, "socks5"), _ => null
             };
-            if (node == null) return null;
-            node.Server = StripBrackets(node.Server.Trim());
-            return !string.IsNullOrEmpty(node.Server) && node.Port is >= 1 and <= 65535 ? node : null;
+            return node != null && TryNormalizeHostAndPort(node) ? node : null;
         } catch { return null; }
     }
 
     private static ProxyNode? ParseVmess(string body) {
         var (rawPayload, remFb) = SplitFragment(body);
-        using var doc = JsonDocument.Parse(Base64DecodeUtf8(rawPayload)); var r = doc.RootElement;
+        using var doc = JsonDocument.Parse(Base64DecodeUtf8(rawPayload));
+        var r = doc.RootElement;
         if (r.ValueKind != JsonValueKind.Object) return null;
         string add = JStr(r, "add"), net = NonEmptyOr(JStr(r, "net"), "tcp"), host = JStr(r, "host");
-        var port = JInt(r, "port") ?? 0; if (string.IsNullOrWhiteSpace(add) || port is < 1 or > 65535) return null;
+        var port = JInt(r, "port") ?? 0;
+        if (string.IsNullOrWhiteSpace(add) || port is < 1 or > 65535) return null;
         var isTls = JStr(r, "tls").Equals("tls", Ci) || (r.TryGetProperty("tls", out var te) && te.ValueKind == JsonValueKind.True);
         var n = new ProxyNode {
             Type = "vmess", Server = add, Port = port, Uuid = JStr(r, "id"), AlterId = JInt(r, "aid") ?? 0,
@@ -101,10 +113,11 @@ public static class ShareLinkParser {
             Name = NonEmptyOr(JStr(r, "ps"), NonEmptyOr(JStr(r, "remark"), NonEmptyOr(remFb, $"{add}:{port}")))
         };
         if (isTls) {
-            n.Tls = true; n.Servername = NonEmptyOr(JStr(r, "sni"), host);
+            (n.Tls, n.Servername) = (true, NonEmptyOr(JStr(r, "sni"), host));
             if (SplitCsv(JStr(r, "alpn")) is { Count: > 0 } alpn) n.Alpn = alpn;
         }
-        ApplyTransport(n, net, host, JStr(r, "path"), JStr(r, "serviceName")); return n;
+        ApplyTransport(n, net, host, JStr(r, "path"), JStr(r, "serviceName"));
+        return n;
     }
 
     private static ProxyNode? ParseUriNode(string scheme, string norm, int sep) {
@@ -114,58 +127,71 @@ public static class ShareLinkParser {
         if (!Uri.TryCreate(noHash, UriKind.Absolute, out var uri) || (uri.Port <= 0 && defPort <= 0)) return null;
         var q = string.IsNullOrEmpty(uri.Query) ? new(SC.OrdinalIgnoreCase) : ParseQuery(uri.Query.AsSpan().TrimStart('?'));
         string? Q(string k) => q.GetValueOrDefault(k);
-        var server = StripBrackets(uri.Host.Trim()); var port = uri.Port > 0 ? uri.Port : defPort;
-        var n = new ProxyNode { Type = type, Name = NonEmptyOr(frag, $"{server}:{port}"), Server = server, Port = port,
-            DialerProxy = CleanQueryDialer(q) };
+        var server = StripBrackets(uri.Host.Trim());
+        var port = uri.Port > 0 ? uri.Port : defPort;
+        var n = new ProxyNode {
+            Type = type, Name = NonEmptyOr(frag, $"{server}:{port}"), Server = server, Port = port, DialerProxy = CleanQueryDialer(q)
+        };
         switch (type) {
             case "vless": {
                 string net = NonEmptyOr(Q("type"), "tcp"), host = Q("host") ?? "";
                 var sec = NonEmptyOr(Q("security"), "none").ToLowerInvariant();
-                n.Uuid = SafeUnescape(uri.UserInfo.Split(':')[0]); n.Network = net; n.Flow = NullIfEmpty(Q("flow"));
+                (n.Uuid, n.Network, n.Flow) = (SafeUnescape(uri.UserInfo.Split(':')[0]), net, NullIfEmpty(Q("flow")));
                 n.PacketEncoding = CoreConfigBuilder.NormalizePacketEncodingValue(
-                    Q("packetEncoding") ?? Q("packet-encoding") ?? Q("packet_encoding"));
+                    FirstQuery(q, "packetEncoding", "packet-encoding", "packet_encoding"));
                 if (sec is "tls" or "xtls" or "reality") {
-                    n.Tls = true; ApplyQueryTls(n, q, host, true);
+                    n.Tls = true;
+                    ApplyQueryTls(n, q, host, true);
                     if (sec == "reality") {
-                        var pbk = (Q("pbk") ?? "").Trim(); if (string.IsNullOrEmpty(pbk)) return null;
+                        var pbk = (Q("pbk") ?? "").Trim();
+                        if (string.IsNullOrEmpty(pbk)) return null;
                         n.Reality = new() { PublicKey = pbk, ShortId = (Q("sid") ?? "").Trim() };
                     }
                 }
-                ApplyTransport(n, net, host, Q("path") ?? "", Q("serviceName")); break;
+                ApplyTransport(n, net, host, Q("path") ?? "", Q("serviceName"));
+                break;
             }
             case "trojan": {
-                var net = NonEmptyOr(Q("type"), "tcp"); n.Password = SafeUnescape(uri.UserInfo); n.Tls = true; n.Network = net;
+                var net = NonEmptyOr(Q("type"), "tcp");
+                (n.Password, n.Tls, n.Network) = (SafeUnescape(uri.UserInfo), true, net);
                 ApplyQueryTls(n, q, IPAddress.TryParse(server, out _) ? null : server, true);
-                ApplyTransport(n, net, Q("host") ?? "", Q("path") ?? "", Q("serviceName")); break;
+                ApplyTransport(n, net, Q("host") ?? "", Q("path") ?? "", Q("serviceName"));
+                break;
             }
             case "hysteria2":
-                n.Password = NonEmptyOr(SafeUnescape(uri.UserInfo), Q("password") ?? "");
-                n.Obfs = NullIfEmpty(Q("obfs")); n.ObfsPassword = NullIfEmpty(Q("obfs-password"));
-                ApplyQueryTls(n, q, includePeer: false); break;
+                (n.Password, n.Obfs, n.ObfsPassword) =
+                    (NonEmptyOr(SafeUnescape(uri.UserInfo), Q("password") ?? ""), NullIfEmpty(Q("obfs")), NullIfEmpty(Q("obfs-password")));
+                ApplyQueryTls(n, q, includePeer: false);
+                break;
             case "tuic":
-                (n.Uuid, n.Password) = SplitUserPass(uri.UserInfo, true); n.Uuid ??= ""; n.Password ??= "";
-                n.CongestionControl = NonEmptyOr(Q("congestion_control"), "bbr");
-                n.UdpRelayMode = NonEmptyOr(Q("udp_relay_mode"), "native"); ApplyQueryTls(n, q, includePeer: false); break;
+                (n.Uuid, n.Password) = SplitUserPass(uri.UserInfo, true);
+                (n.Uuid, n.Password) = (n.Uuid ?? "", n.Password ?? "");
+                (n.CongestionControl, n.UdpRelayMode) = (NonEmptyOr(Q("congestion_control"), "bbr"), NonEmptyOr(Q("udp_relay_mode"), "native"));
+                ApplyQueryTls(n, q, includePeer: false);
+                break;
             case "anytls":
-                n.Password = NonEmptyOr(SafeUnescape(uri.UserInfo), Q("password") ?? ""); ApplyQueryTls(n, q, includeFp: true); break;
+                n.Password = NonEmptyOr(SafeUnescape(uri.UserInfo), Q("password") ?? "");
+                ApplyQueryTls(n, q, includeFp: true);
+                break;
             case "halo": {
                 n.Password = NonEmptyOr(SafeUnescape(uri.UserInfo), Q("password") ?? "");
                 if (string.IsNullOrEmpty(n.Password)) return null;
                 n.Flow = NullIfEmpty((Q("flow") ?? "").Trim().ToLowerInvariant()) switch {
-                    "splice" => "halo-splice", "cdn" => "halo-cdn", var f => f } ?? "auto";
-                n.Network = NullIfEmpty(((Q("network") ?? Q("type") ?? Q("net")) ?? "").Trim().ToLowerInvariant()) switch {
-                    "h3" => "quic", var nt => nt } ?? (string.Equals(n.Flow, "halo-cdn", Ci) ? "h2" : "auto");
-                var rawUm = (Q("udp-relay-mode") ?? Q("udp_relay_mode") ?? Q("udp-mode") ?? Q("udp_mode") ?? "")
-                    .Trim().ToLowerInvariant();
+                    "splice" => "halo-splice", "cdn" => "halo-cdn", var f => f
+                } ?? "auto";
+                n.Network = NullIfEmpty((FirstQuery(q, "network", "type", "net") ?? "").Trim().ToLowerInvariant()) switch {
+                    "h3" => "quic", var nt => nt
+                } ?? (string.Equals(n.Flow, "halo-cdn", Ci) ? "h2" : "auto");
+                var rawUm = (FirstQuery(q, "udp-relay-mode", "udp_relay_mode", "udp-mode", "udp_mode") ?? "").Trim().ToLowerInvariant();
                 n.UdpRelayMode = rawUm.Length == 0 ? null : CoreConfigBuilder.SupportedHaloUdpRelayModes.Contains(rawUm)
                     ? CoreConfigBuilder.NormalizeHaloUdpRelayMode(rawUm) : rawUm;
                 ApplyQueryTls(n, q, includeFp: false, includePeer: true);
                 if ((Q("path") ?? "").Trim() is { Length: > 0 } hPath && hPath != "/")
                     n.H2Opts = new() { Path = hPath, Host = SplitCsv(Q("host")) is { Count: > 0 } hh ? hh : null };
-                n.Obfs = NullIfEmpty((Q("obfs") ?? "").Trim().ToLowerInvariant());
-                n.ObfsPassword = NullIfEmpty(Q("obfs-password") ?? Q("obfs_password"));
-                if (int.TryParse(Q("port-hop-interval") ?? Q("port_hop_interval"),
-                        NumberStyles.Integer, CultureInfo.InvariantCulture, out var phi) && phi >= 0) n.PortHopInterval = phi;
+                (n.Obfs, n.ObfsPassword) = (NullIfEmpty((Q("obfs") ?? "").Trim().ToLowerInvariant()),
+                    NullIfEmpty(FirstQuery(q, "obfs-password", "obfs_password")));
+                if (int.TryParse(FirstQuery(q, "port-hop-interval", "port_hop_interval"),
+                    NumberStyles.Integer, CultureInfo.InvariantCulture, out var phi) && phi >= 0) n.PortHopInterval = phi;
                 break;
             }
         }
@@ -173,15 +199,20 @@ public static class ShareLinkParser {
     }
 
     private static ProxyNode? ParseShadowsocks(string restInput) {
-        var (beforeHash, name) = SplitFragment(restInput); var (rest, query) = SplitQuery(beforeHash);
+        var (beforeHash, name) = SplitFragment(restInput);
+        var (rest, query) = SplitQuery(beforeHash);
         string cred, hostPart;
         if (rest.LastIndexOf('@') is > 0 and var atIdx) {
             var plain = SafeUnescape(rest[..atIdx]);
-            cred = plain.Contains(':') ? plain : Base64DecodeUtf8(plain); hostPart = rest[(atIdx + 1)..].TrimEnd('/');
+            (cred, hostPart) = (plain.Contains(':') ? plain : Base64DecodeUtf8(plain), rest[(atIdx + 1)..].TrimEnd('/'));
         } else {
-            var dec = Base64DecodeUtf8(rest.TrimEnd('/')); var decAt = dec.LastIndexOf('@'); if (decAt <= 0) return null;
-            cred = dec[..decAt]; var (decHost, decQuery) = SplitQuery(dec[(decAt + 1)..]);
-            if (query.Count == 0) query = decQuery; hostPart = decHost;
+            var dec = Base64DecodeUtf8(rest.TrimEnd('/'));
+            var decAt = dec.LastIndexOf('@');
+            if (decAt <= 0) return null;
+            cred = dec[..decAt];
+            var (decHost, decQuery) = SplitQuery(dec[(decAt + 1)..]);
+            if (query.Count == 0) query = decQuery;
+            hostPart = decHost;
         }
         var colon = cred.IndexOf(':');
         if (colon <= 0 || !TrySplitHostPort(hostPart, out var server, out var port)) return null;
@@ -189,36 +220,55 @@ public static class ShareLinkParser {
             Type = "ss", Name = NonEmptyOr(name, $"{server}:{port}"), Server = server, Port = port,
             Cipher = cred[..colon], Password = cred[(colon + 1)..], DialerProxy = CleanQueryDialer(query)
         };
-        if (query.TryGetValue("plugin", out var pRaw) && !string.IsNullOrWhiteSpace(pRaw) &&
-            pRaw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is { Length: > 0 } parts) {
+        if (query.TryGetValue("plugin", out var pRaw) && !string.IsNullOrWhiteSpace(pRaw)
+            && pRaw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) is { Length: > 0 } parts) {
             static JsonElement JStrEl(string v) => JsonSerializer.SerializeToElement(v, DartJsonContext.Compact.String);
-            Dictionary<string, string> rawOpts = new(SC.OrdinalIgnoreCase); HashSet<string> flags = new(SC.OrdinalIgnoreCase);
+            Dictionary<string, string> rawOpts = new(SC.OrdinalIgnoreCase);
+            HashSet<string> flags = new(SC.OrdinalIgnoreCase);
             for (var i = 1; i < parts.Length; i++) {
-                var eq = parts[i].IndexOf('='); if (eq == 0) continue;
-                if (eq > 0) { var k = parts[i][..eq]; rawOpts[k] = parts[i][(eq + 1)..]; flags.Remove(k); }
-                else { rawOpts[parts[i]] = "true"; flags.Add(parts[i]); }
+                var eq = parts[i].IndexOf('=');
+                if (eq == 0) continue;
+                if (eq > 0) {
+                    var k = parts[i][..eq];
+                    rawOpts[k] = parts[i][(eq + 1)..];
+                    flags.Remove(k);
+                } else {
+                    rawOpts[parts[i]] = "true";
+                    flags.Add(parts[i]);
+                }
             }
             if (parts[0].Equals("obfs", Ci) || parts[0].Equals("simple-obfs", Ci) || parts[0].Equals("obfs-local", Ci)) {
-                node.Plugin = "obfs"; var norm = new Dictionary<string, JsonElement>(SC.Ordinal);
+                node.Plugin = "obfs";
+                var norm = new Dictionary<string, JsonElement>(SC.Ordinal);
                 if (NonEmptyOr(rawOpts.GetValueOrDefault("obfs"), rawOpts.GetValueOrDefault("mode") ?? "") is { Length: > 0 } om)
                     norm["mode"] = JStrEl(om);
                 if (NonEmptyOr(rawOpts.GetValueOrDefault("obfs-host"), rawOpts.GetValueOrDefault("host") ?? "") is { Length: > 0 } oh)
                     norm["host"] = JStrEl(oh);
                 node.PluginOpts = norm;
+            } else {
+                (node.Plugin, node.PluginOpts) = (parts[0], rawOpts.ToDictionary(
+                    static kv => kv.Key, kv => flags.Contains(kv.Key) ? JsonTrueElement : JStrEl(kv.Value), SC.Ordinal));
             }
-            else (node.Plugin, node.PluginOpts) = (parts[0], rawOpts.ToDictionary(static kv => kv.Key,
-                kv => flags.Contains(kv.Key) ? JsonTrueElement : JStrEl(kv.Value), SC.Ordinal));
         }
         return node;
     }
 
+    private static string? FirstQuery(Dictionary<string, string> q, params ReadOnlySpan<string> keys) {
+        foreach (var k in keys) if (q.TryGetValue(k, out var val) && val != null) return val;
+        return null;
+    }
+    private static bool HasTruthyQuery(Dictionary<string, string> q, params ReadOnlySpan<string> keys) {
+        foreach (var k in keys) if (IsTruthy(q.GetValueOrDefault(k))) return true;
+        return false;
+    }
+
     private static void ApplyQueryTls(
         ProxyNode n, Dictionary<string, string> q, string? fbSni = null, bool includeFp = false, bool includePeer = true) {
-        var sni = q.GetValueOrDefault("sni"); if (string.IsNullOrWhiteSpace(sni) && includePeer) sni = q.GetValueOrDefault("peer");
+        var sni = q.GetValueOrDefault("sni");
+        if (string.IsNullOrWhiteSpace(sni) && includePeer) sni = q.GetValueOrDefault("peer");
         n.Servername = NullIfEmpty(StripBrackets((string.IsNullOrWhiteSpace(sni) ? fbSni ?? "" : sni).Trim()));
         if (includeFp) n.ClientFingerprint = NullIfEmpty(q.GetValueOrDefault("fp"));
-        if (IsTruthy(q.GetValueOrDefault("allowInsecure")) || IsTruthy(q.GetValueOrDefault("insecure")) ||
-            IsTruthy(q.GetValueOrDefault("allow_insecure"))) n.SkipCertVerify = true;
+        if (HasTruthyQuery(q, "allowInsecure", "insecure", "allow_insecure")) n.SkipCertVerify = true;
         if (SplitCsv(q.GetValueOrDefault("alpn")) is { Count: > 0 } alpn) n.Alpn = alpn;
     }
 
@@ -227,56 +277,72 @@ public static class ShareLinkParser {
         switch (net.ToLowerInvariant()) {
             case "ws":
                 var hdrs = string.IsNullOrEmpty(host) ? null : new Dictionary<string, string>(SC.Ordinal) { ["Host"] = host };
-                n.WsOpts = new() { Path = p, Headers = hdrs }; break;
+                n.WsOpts = new() { Path = p, Headers = hdrs };
+                break;
             case "h2" or "http": n.H2Opts = new() { Path = p, Host = string.IsNullOrEmpty(host) ? null : [host] }; break;
             case "grpc": n.GrpcOpts = new() { ServiceName = NonEmptyOr(svc, path) }; break;
         }
     }
     private static Dictionary<string, string> ParseQuery(ReadOnlySpan<char> q) {
         var map = new Dictionary<string, string>(SC.OrdinalIgnoreCase);
-        foreach (var r in q.Split('&'))
-            if (q[r] is { IsEmpty: false } p) {
-                var eq = p.IndexOf('=');
-                map[SafeUnescape((eq >= 0 ? p[..eq] : p).ToString())] = eq >= 0 ? SafeUnescape(p[(eq + 1)..].ToString()) : "";
-            }
+        foreach (var r in q.Split('&')) {
+            if (q[r] is not { IsEmpty: false } p) continue;
+            var eq = p.IndexOf('=');
+            map[SafeUnescape((eq >= 0 ? p[..eq] : p).ToString())] = eq >= 0 ? SafeUnescape(p[(eq + 1)..].ToString()) : "";
+        }
         return map;
     }
     private static bool TrySplitHostPort(string input, out string host, out int port) {
-        host = ""; port = 0; var s = input.AsSpan().Trim().TrimEnd('/'); if (s.IsEmpty) return false;
+        (host, port) = ("", 0);
+        var s = input.AsSpan().Trim().TrimEnd('/');
+        if (s.IsEmpty) return false;
         if (s[0] == '[') {
-            var cl = s.IndexOf(']'); if (cl <= 1 || cl + 2 > s.Length || s[cl + 1] != ':') return false;
-            host = s[1..cl].ToString(); return int.TryParse(s[(cl + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out port);
+            var cl = s.IndexOf(']');
+            if (cl <= 1 || cl + 2 > s.Length || s[cl + 1] != ':') return false;
+            host = s[1..cl].ToString();
+            return int.TryParse(s[(cl + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out port);
         }
-        var c = s.LastIndexOf(':'); if (c <= 0) return false;
-        host = s[..c].ToString(); return int.TryParse(s[(c + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out port);
+        var c = s.LastIndexOf(':');
+        if (c <= 0) return false;
+        host = s[..c].ToString();
+        return int.TryParse(s[(c + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out port);
     }
     private static string StripBrackets(string h) => h.Length > 2 && h[0] == '[' && h[^1] == ']' ? h[1..^1] : h;
     private static (string Body, string Frag) SplitFragment(string s) =>
         s.IndexOf('#') is >= 0 and var i ? (s[..i], SafeUnescape(s[(i + 1)..])) : (s, "");
     private static (string Head, Dictionary<string, string> Query) SplitQuery(string s) =>
         s.IndexOf('?') is >= 0 and var i ? (s[..i], ParseQuery(s.AsSpan(i + 1))) : (s, new(SC.OrdinalIgnoreCase));
-    private static string SafeUnescape(string? s)
-        { if (string.IsNullOrEmpty(s)) return ""; try { return Uri.UnescapeDataString(s); } catch { return s; } }
+    private static string SafeUnescape(string? s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        try { return Uri.UnescapeDataString(s); }
+        catch { return s; }
+    }
     private static string? CleanDialer(string? s) => s?.Trim() is { Length: > 0 } t && !t.Equals("direct", Ci) ? t : null;
     private static string? CleanQueryDialer(Dictionary<string, string> q) =>
-        CleanDialer(q.GetValueOrDefault("dialer-proxy") ?? q.GetValueOrDefault("dialer_proxy") ?? q.GetValueOrDefault("detour"));
+        CleanDialer(FirstQuery(q, "dialer-proxy", "dialer_proxy", "detour"));
     private static bool IsTruthy(string? s) =>
         string.Equals(s, "1", Ord) || string.Equals(s, "true", Ci) || string.Equals(s, "yes", Ci);
     private static List<string> SplitCsv(string? s) => string.IsNullOrWhiteSpace(s) ? []
         : [.. s.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
 
     private static List<ProxyNode>? TryParseYamlBatch(string rawText, string trimmed) {
-        static List<ProxyNode>? TryParse(string y)
-            { try { return ClashYamlParser.Parse(y) is { Nodes.Count: > 0 } d ? d.Nodes : null; } catch { return null; } }
+        static List<ProxyNode>? TryParse(string y) {
+            try { return ClashYamlParser.Parse(y) is { Nodes.Count: > 0 } d ? d.Nodes : null; }
+            catch { return null; }
+        }
         if (trimmed.Contains("proxies:", Ci) && TryParse(trimmed) is { } full) return full;
         if (!trimmed.Contains("type:", Ci) || !trimmed.Contains("server:", Ci)) return null;
         var lines = rawText.TrimStart('\uFEFF', '\r', '\n').TrimEnd().Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
-        if (lines.Length == 0) return null; var first = lines[0].TrimStart();
+        if (lines.Length == 0) return null;
+        var first = lines[0].TrimStart();
         if (first.StartsWith('-')) return TryParse("proxies:\n" + string.Join('\n', lines.Select(static l => "  " + l)));
         if (first.StartsWith('{')) return TryParse("proxies:\n  - " + trimmed);
-        var ind = lines[0].Length - first.Length; var sb = new StringBuilder(rawText.Length + 32).Append("proxies:\n");
+        var ind = lines[0].Length - first.Length;
+        var sb = new StringBuilder(rawText.Length + 32).Append("proxies:\n");
         for (var i = 0; i < lines.Length; i++) {
-            var l = lines[i]; var cut = 0; while (cut < ind && cut < l.Length && l[cut] == ' ') cut++;
+            var l = lines[i];
+            var cut = 0;
+            while (cut < ind && cut < l.Length && l[cut] == ' ') cut++;
             sb.Append(i == 0 ? "  - " : "    ").Append(l, cut, l.Length - cut).Append('\n');
         }
         return TryParse(sb.ToString());
@@ -295,9 +361,7 @@ public static class ShareLinkParser {
             var node = ParseSingleLink(line) ?? (line.StartsWith("http://", Ci) || line.StartsWith("https://", Ci)
                 ? ParseSocksOrHttpUri(line, line.StartsWith("https://", Ci) ? "https" : "http") : null)
                 ?? ParseHostPortShorthand(line, defProto);
-            if (node == null) continue;
-            node.Server = StripBrackets(node.Server.Trim());
-            if (!string.IsNullOrEmpty(node.Server) && node.Port is >= 1 and <= 65535) nodes.Add(node);
+            if (node != null && TryNormalizeHostAndPort(node)) nodes.Add(node);
         }
         return nodes;
     }
@@ -308,12 +372,17 @@ public static class ShareLinkParser {
             : (unescape ? SafeUnescape(raw) : raw, null);
 
     private static ProxyNode? ParseSocksOrHttpUri(string rawUri, string normType) {
-        var sep = rawUri.IndexOf("://", Ord); if (sep <= 0) return null;
-        var (beforeHash, remark) = SplitFragment(rawUri[(sep + 3)..]); var (head, q) = SplitQuery(beforeHash);
-        var auth = head.TrimEnd('/'); if (string.IsNullOrEmpty(auth)) return null;
-        string? user = null, pass = null; var hostPort = auth;
+        var sep = rawUri.IndexOf("://", Ord);
+        if (sep <= 0) return null;
+        var (beforeHash, remark) = SplitFragment(rawUri[(sep + 3)..]);
+        var (head, q) = SplitQuery(beforeHash);
+        var auth = head.TrimEnd('/');
+        if (string.IsNullOrEmpty(auth)) return null;
+        string? user = null, pass = null;
+        var hostPort = auth;
         if (auth.LastIndexOf('@') is >= 0 and var atIdx) {
-            var ui = auth[..atIdx]; hostPort = auth[(atIdx + 1)..];
+            var ui = auth[..atIdx];
+            hostPort = auth[(atIdx + 1)..];
             if (ui.Contains(':')) (user, pass) = SplitUserPass(ui, true);
             else if (!string.IsNullOrEmpty(ui))
                 (user, pass) = TryBase64DecodeCore(ui.AsSpan(), 0, false, false, out var dec) && dec.Contains(':')
@@ -323,45 +392,52 @@ public static class ShareLinkParser {
             return null;
         var isHttps = normType.Equals("https", Ci) || IsTruthy(q.GetValueOrDefault("tls"));
         var finalType = normType is "http" or "https" ? "http" : "socks5";
-        var skip = IsTruthy(q.GetValueOrDefault("allowInsecure")) || IsTruthy(q.GetValueOrDefault("insecure"));
+        var skip = HasTruthyQuery(q, "allowInsecure", "insecure");
         return new() {
             Name = NonEmptyOr(remark.Trim(), $"{(isHttps ? "HTTPS" : finalType.ToUpperInvariant())} {host}:{port}"),
             Type = finalType, Server = StripBrackets(host), Port = port, Username = NullIfEmpty(user), Password = NullIfEmpty(pass),
             Tls = finalType == "http" && isHttps ? true : null, Servername = NullIfEmpty(q.GetValueOrDefault("sni")),
-            SkipCertVerify = skip ? true : null, Udp = finalType == "socks5" ? true : null,
-            DialerProxy = CleanQueryDialer(q) };
+            SkipCertVerify = skip ? true : null, Udp = finalType == "socks5" ? true : null, DialerProxy = CleanQueryDialer(q)
+        };
     }
+
     private static ProxyNode? ParseHostPortShorthand(string line, string defProto) {
         if (line.Contains("://", Ord) || line.Any(char.IsControl)) return null;
-        var (rawBody, remark) = SplitFragment(line); var body = rawBody.Trim();
+        var (rawBody, remark) = SplitFragment(line);
+        var body = rawBody.Trim();
         if (string.IsNullOrEmpty(body) || body.Any(char.IsWhiteSpace)) return null;
-        string host; int port; string? user = null, pass = null;
+        string host;
+        int port;
+        string? user = null, pass = null;
         if (body.LastIndexOf('@') is > 0 and var atIdx) {
             if (!TrySplitHostPort(body[(atIdx + 1)..], out host, out port)) return null;
             (user, pass) = SplitUserPass(body[..atIdx]);
-        }
-        else if (body[0] == '[') {
-            var cl = body.IndexOf(']'); if (cl <= 1 || cl + 2 > body.Length || body[cl + 1] != ':') return null;
-            host = body[1..cl]; var p = body[(cl + 2)..].Split(':', 3);
+        } else if (body[0] == '[') {
+            var cl = body.IndexOf(']');
+            if (cl <= 1 || cl + 2 > body.Length || body[cl + 1] != ':') return null;
+            host = body[1..cl];
+            var p = body[(cl + 2)..].Split(':', 3);
             if (!int.TryParse(p[0], NumberStyles.None, CultureInfo.InvariantCulture, out port)) return null;
-            if (p.Length >= 2) user = p[1]; if (p.Length >= 3) pass = p[2];
-        }
-        else {
+            if (p.Length >= 2) user = p[1];
+            if (p.Length >= 3) pass = p[2];
+        } else {
             if (IPAddress.TryParse(body, out _)) return null;
             var p = body.Split(':', 4);
             if (p.Length < 2 || !int.TryParse(p[1], NumberStyles.None, CultureInfo.InvariantCulture, out port)) return null;
-            host = p[0]; if (p.Length >= 3) user = p[2]; if (p.Length >= 4) pass = p[3];
+            host = p[0];
+            if (p.Length >= 3) user = p[2];
+            if (p.Length >= 4) pass = p[3];
         }
-        if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535 ||
-            (!host.Contains('.') && !host.Contains(':') && host.All(char.IsAsciiDigit))) return null;
+        if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535
+            || (!host.Contains('.') && !host.Contains(':') && host.All(char.IsAsciiDigit))) return null;
         var type = defProto.Equals("http", Ci) ? "http" : "socks5";
         return new() {
             Name = NonEmptyOr(remark.Trim(), $"{type.ToUpperInvariant()} {host}:{port}"), Type = type, Server = host.Trim(),
-            Port = port, Username = NullIfEmpty(user), Password = NullIfEmpty(pass), Udp = type == "socks5" ? true : null };
+            Port = port, Username = NullIfEmpty(user), Password = NullIfEmpty(pass), Udp = type == "socks5" ? true : null
+        };
     }
 
     // --- Share Link Export ---
-
     public static string? BuildShareLink(ProxyNode? node) => TryBuildShareLink(node, out var link) ? link : null;
 
     public static bool TryBuildShareLink(ProxyNode? n, out string link) {
@@ -370,7 +446,8 @@ public static class ShareLinkParser {
         var srv = StripBrackets((n.Server ?? "").Trim());
         if (srv.Length == 0 || n.Port is < 1 or > 65535 || !CoreConfigBuilder.IsNodeSupported(n, out _)) return false;
         string t = CoreConfigBuilder.NormalizeProxyType(n), net = (n.Network ?? "tcp").Trim().ToLowerInvariant();
-        var dp = CoreConfigBuilder.ExtractDialerProxy(n); List<(string K, string V)> q = [];
+        var dp = CoreConfigBuilder.ExtractDialerProxy(n);
+        List<(string K, string V)> q = [];
         static string Esc(string v) => Uri.EscapeDataString(v);
         static string? Csv(List<string>? l) =>
             l?.Where(static s => !string.IsNullOrWhiteSpace(s)).Select(static s => s.Trim()).ToList() is { Count: > 0 } c
@@ -378,72 +455,120 @@ public static class ShareLinkParser {
         void Add(string k, string? v) { if (!string.IsNullOrWhiteSpace(v)) q.Add((k, v.Trim())); }
         void Tls(bool fp = false, bool omitSameSni = true) {
             if (!string.IsNullOrWhiteSpace(n.Servername) && (!omitSameSni || !n.Servername.Trim().Equals(srv, Ci))) Add("sni", n.Servername);
-            if (fp) Add("fp", n.ClientFingerprint); Add("alpn", Csv(n.Alpn));
+            if (fp) Add("fp", n.ClientFingerprint);
+            Add("alpn", Csv(n.Alpn));
             if (n.SkipCertVerify == true) q.Add(("insecure", "1"));
         }
         void Tr() {
             if (net == "ws") {
                 if (n.WsOpts?.Path is { Length: > 0 } wp && wp != "/") Add("path", wp);
-                if (n.WsOpts?.Headers != null) foreach (var (hk, hv) in n.WsOpts.Headers)
-                    if (hk.Equals("Host", Ci)) { Add("host", hv); break; }
-            } else if (net == "grpc") Add("serviceName", n.GrpcOpts?.ServiceName);
-            else if (net is "h2" or "http" && n.H2Opts != null) {
-                if (n.H2Opts.Path is { Length: > 0 } hp && hp != "/") Add("path", hp); Add("host", Csv(n.H2Opts.Host));
+                if (n.WsOpts?.Headers != null)
+                    foreach (var (hk, hv) in n.WsOpts.Headers)
+                        if (hk.Equals("Host", Ci)) { Add("host", hv); break; }
+            } else if (net == "grpc") {
+                Add("serviceName", n.GrpcOpts?.ServiceName);
+            } else if (net is "h2" or "http" && n.H2Opts != null) {
+                if (n.H2Opts.Path is { Length: > 0 } hp && hp != "/") Add("path", hp);
+                Add("host", Csv(n.H2Opts.Host));
             }
         }
-        string scheme = t; string? ui = null;
+        string scheme = t;
+        string? ui = null;
         switch (t) {
-            case "halo":
-                if (string.IsNullOrEmpty(n.Password)) return false; ui = Esc(n.Password);
-                var hf = CoreConfigBuilder.NormalizeHaloFlow(n.Flow); var hn = CoreConfigBuilder.NormalizeHaloNetwork(n.Network, hf);
+            case "halo": {
+                if (string.IsNullOrEmpty(n.Password)) return false;
+                ui = Esc(n.Password);
+                var hf = CoreConfigBuilder.NormalizeHaloFlow(n.Flow);
+                var hn = CoreConfigBuilder.NormalizeHaloNetwork(n.Network, hf);
                 var hu = CoreConfigBuilder.ExtractHaloUdpRelayMode(n);
-                Tls(false, true); if (hn != "auto") q.Add(("type", hn));
+                Tls(false, true);
+                if (hn != "auto") q.Add(("type", hn));
                 if (hf != "auto" && !(hf == "halo-splice" && hn == "tcp")) q.Add(("flow", hf));
                 if (hu != "auto" && !(hu == "stream" && hn is "h2" or "tcp")) q.Add(("udp-relay-mode", hu));
                 if (n.H2Opts?.Path?.Trim() is { Length: > 0 } hp && hp != "/") { q.Add(("path", hp)); Add("host", Csv(n.H2Opts.Host)); }
-                if (!string.IsNullOrWhiteSpace(n.Obfs) && !string.IsNullOrEmpty(n.ObfsPassword))
-                    { q.Add(("obfs", n.Obfs.Trim().ToLowerInvariant())); q.Add(("obfs-password", n.ObfsPassword)); }
+                if (!string.IsNullOrWhiteSpace(n.Obfs) && !string.IsNullOrEmpty(n.ObfsPassword)) {
+                    q.Add(("obfs", n.Obfs.Trim().ToLowerInvariant()));
+                    q.Add(("obfs-password", n.ObfsPassword));
+                }
                 if (n.PortHopInterval is >= 0 and not 45 and var phi) q.Add(("port-hop-interval", phi.ToString(CultureInfo.InvariantCulture)));
                 break;
-            case "vless":
-                if (string.IsNullOrWhiteSpace(n.Uuid)) return false; ui = Esc(n.Uuid.Trim());
-                var rel = !string.IsNullOrWhiteSpace(n.Reality?.PublicKey); var vTls = rel || n.Tls == true;
-                q.Add(("type", net)); q.Add(("security", rel ? "reality" : vTls ? "tls" : "none"));
-                Add("flow", n.Flow); Add("packetEncoding", CoreConfigBuilder.NormalizePacketEncodingValue(n.PacketEncoding));
-                if (vTls) { Tls(true, false); if (rel) { Add("pbk", n.Reality!.PublicKey); Add("sid", n.Reality.ShortId); } }
-                Tr(); break;
+            }
+            case "vless": {
+                if (string.IsNullOrWhiteSpace(n.Uuid)) return false;
+                ui = Esc(n.Uuid.Trim());
+                var rel = !string.IsNullOrWhiteSpace(n.Reality?.PublicKey);
+                var vTls = rel || n.Tls == true;
+                q.Add(("type", net));
+                q.Add(("security", rel ? "reality" : vTls ? "tls" : "none"));
+                Add("flow", n.Flow);
+                Add("packetEncoding", CoreConfigBuilder.NormalizePacketEncodingValue(n.PacketEncoding));
+                if (vTls) {
+                    Tls(true, false);
+                    if (rel) { Add("pbk", n.Reality!.PublicKey); Add("sid", n.Reality.ShortId); }
+                }
+                Tr();
+                break;
+            }
             case "trojan":
-                if (string.IsNullOrEmpty(n.Password)) return false; ui = Esc(n.Password);
-                if (net != "tcp") q.Add(("type", net)); Tls(true); Tr(); break;
+                if (string.IsNullOrEmpty(n.Password)) return false;
+                ui = Esc(n.Password);
+                if (net != "tcp") q.Add(("type", net));
+                Tls(true);
+                Tr();
+                break;
             case "hysteria2" or "anytls":
-                if (string.IsNullOrEmpty(n.Password)) return false; ui = Esc(n.Password); Tls(t == "anytls");
-                if (t == "hysteria2" && !string.IsNullOrWhiteSpace(n.Obfs))
-                    { Add("obfs", n.Obfs); if (!string.IsNullOrEmpty(n.ObfsPassword)) q.Add(("obfs-password", n.ObfsPassword)); }
+                if (string.IsNullOrEmpty(n.Password)) return false;
+                ui = Esc(n.Password);
+                Tls(t == "anytls");
+                if (t == "hysteria2" && !string.IsNullOrWhiteSpace(n.Obfs)) {
+                    Add("obfs", n.Obfs);
+                    if (!string.IsNullOrEmpty(n.ObfsPassword)) q.Add(("obfs-password", n.ObfsPassword));
+                }
                 break;
             case "tuic":
-                if (string.IsNullOrWhiteSpace(n.Uuid)) return false; ui = $"{Esc(n.Uuid.Trim())}:{Esc(n.Password ?? "")}";
-                Add("congestion_control", n.CongestionControl); Add("udp_relay_mode", n.UdpRelayMode); Tls(); break;
+                if (string.IsNullOrWhiteSpace(n.Uuid)) return false;
+                ui = $"{Esc(n.Uuid.Trim())}:{Esc(n.Password ?? "")}";
+                Add("congestion_control", n.CongestionControl);
+                Add("udp_relay_mode", n.UdpRelayMode);
+                Tls();
+                break;
             case "ss":
                 if (string.IsNullOrWhiteSpace(n.Cipher) || string.IsNullOrEmpty(n.Password)) return false;
-                ui = Base64Url.EncodeToString(Encoding.UTF8.GetBytes($"{n.Cipher.Trim()}:{n.Password}")); break;
-            case "vmess":
+                ui = Base64Url.EncodeToString(Encoding.UTF8.GetBytes($"{n.Cipher.Trim()}:{n.Password}"));
+                break;
+            case "vmess": {
                 if (string.IsNullOrWhiteSpace(n.Uuid)) return false;
                 var buf = new ArrayBufferWriter<byte>(256);
                 using (var w = new Utf8JsonWriter(buf)) {
-                    w.WriteStartObject(); w.WriteString("v", "2"); w.WriteString("ps", n.Name ?? "");
-                    w.WriteString("add", srv); w.WriteNumber("port", n.Port); w.WriteString("id", n.Uuid.Trim());
-                    w.WriteNumber("aid", n.AlterId ?? 0); w.WriteString("scy", NonEmptyOr(n.Cipher, "auto")); w.WriteString("net", net);
-                    if (n.Tls == true) { w.WriteString("tls", "tls");
+                    w.WriteStartObject();
+                    w.WriteString("v", "2");
+                    w.WriteString("ps", n.Name ?? "");
+                    w.WriteString("add", srv);
+                    w.WriteNumber("port", n.Port);
+                    w.WriteString("id", n.Uuid.Trim());
+                    w.WriteNumber("aid", n.AlterId ?? 0);
+                    w.WriteString("scy", NonEmptyOr(n.Cipher, "auto"));
+                    w.WriteString("net", net);
+                    if (n.Tls == true) {
+                        w.WriteString("tls", "tls");
                         if (!string.IsNullOrWhiteSpace(n.Servername)) w.WriteString("sni", n.Servername.Trim());
-                        if (Csv(n.Alpn) is { } a) w.WriteString("alpn", a); }
-                    if (net == "ws" && n.WsOpts != null) { w.WriteString("path", n.WsOpts.Path);
-                        if (n.WsOpts.Headers?.GetValueOrDefault("Host") is { Length: > 0 } wh) w.WriteString("host", wh); }
-                    else if (net == "grpc" && !string.IsNullOrEmpty(n.GrpcOpts?.ServiceName)) w.WriteString("serviceName", n.GrpcOpts.ServiceName);
-                    else if (net is "h2" or "http" && n.H2Opts != null) {
-                        w.WriteString("path", n.H2Opts.Path); if (Csv(n.H2Opts.Host) is { } hh) w.WriteString("host", hh); }
-                    if (dp != null) w.WriteString("dialer-proxy", dp); w.WriteEndObject();
+                        if (Csv(n.Alpn) is { } a) w.WriteString("alpn", a);
+                    }
+                    if (net == "ws" && n.WsOpts != null) {
+                        w.WriteString("path", n.WsOpts.Path);
+                        if (n.WsOpts.Headers?.GetValueOrDefault("Host") is { Length: > 0 } wh) w.WriteString("host", wh);
+                    } else if (net == "grpc" && !string.IsNullOrEmpty(n.GrpcOpts?.ServiceName)) {
+                        w.WriteString("serviceName", n.GrpcOpts.ServiceName);
+                    } else if (net is "h2" or "http" && n.H2Opts != null) {
+                        w.WriteString("path", n.H2Opts.Path);
+                        if (Csv(n.H2Opts.Host) is { } hh) w.WriteString("host", hh);
+                    }
+                    if (dp != null) w.WriteString("dialer-proxy", dp);
+                    w.WriteEndObject();
                 }
-                link = "vmess://" + Convert.ToBase64String(buf.WrittenSpan); return true;
+                link = "vmess://" + Convert.ToBase64String(buf.WrittenSpan);
+                return true;
+            }
             case "socks5" or "http":
                 if (!string.IsNullOrEmpty(n.Username))
                     ui = !string.IsNullOrEmpty(n.Password) ? $"{Esc(n.Username)}:{Esc(n.Password)}" : Esc(n.Username);
@@ -454,10 +579,12 @@ public static class ShareLinkParser {
         Add("dialer-proxy", dp);
         var sb = new StringBuilder(128).Append(scheme).Append("://");
         if (!string.IsNullOrEmpty(ui)) sb.Append(ui).Append('@');
-        if (srv.Contains(':')) sb.Append('[').Append(srv).Append(']'); else sb.Append(srv);
+        if (srv.Contains(':')) sb.Append('[').Append(srv).Append(']');
+        else sb.Append(srv);
         sb.Append(':').Append(n.Port.ToString(CultureInfo.InvariantCulture));
         for (var i = 0; i < q.Count; i++) sb.Append(i == 0 ? '?' : '&').Append(Esc(q[i].K)).Append('=').Append(Esc(q[i].V));
         if (!string.IsNullOrWhiteSpace(n.Name)) sb.Append('#').Append(Esc(n.Name.Trim()));
-        link = sb.ToString(); return true;
+        link = sb.ToString();
+        return true;
     }
 }

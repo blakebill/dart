@@ -4,6 +4,7 @@ using Dart.App.Services;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
+using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -29,88 +30,88 @@ public sealed partial class SettingsView : ShellPageBase {
         [("balanced", "均衡选路", "Balanced"), ("latency", "低延迟优先", "Low Latency"), ("stable", "稳定性优先", "Stability First")];
     private static readonly (string Key, string Zh, string En)[] LogLevelOpts = [
         ("silent", "静默 (silent)", "Silent"), ("error", "错误 (error)", "Error"), ("warn", "警告 (warn)", "Warning"),
-        ("info", "信息 (info)", "Info"), ("debug", "调试 (debug)", "Debug"), ("trace", "追踪 (trace)", "Trace")
-    ];
+        ("info", "信息 (info)", "Info"), ("debug", "调试 (debug)", "Debug"), ("trace", "追踪 (trace)", "Trace")];
     private static readonly (string Key, string Zh, string En)[] TunStackOpts =
         [(AppConstants.DefaultTunStack, "用户态（推荐）", "Userspace (Safe)"), ("system", "系统内核（实验性）", "System (Experimental)")];
     private static readonly (string Key, string Zh, string En)[] TunMtuOpts = [
         ("1280", "1280（隧道/校园网）", "1280 (Tunnel Safe)"), ("1400", "1400（二次封装）", "1400 (VPN Encap)"),
         ("1492", "1492（PPPoE 宽带）", "1492 (PPPoE)"), ("1500", "1500（标准兼容）", "1500 (Standard)"),
-        ("4064", "4064（中型帧）", "4064 (Medium)"), ("9000", "9000（巨型帧高速）", "9000 (Jumbo Fast)")
-    ];
+        ("4064", "4064（中型帧）", "4064 (Medium)"), ("9000", "9000（巨型帧高速）", "9000 (Jumbo Fast)")];
     private static readonly (string Key, string Zh, string En)[] TunDnsModeOpts =
         [("fake-ip", "Fake-IP（极速推荐）", "Fake-IP (Fastest)"), ("redir-host", "Redir-Host（真实 IP）", "Redir-Host (Real IP)")];
     private static readonly (string Key, string Zh, string En)[] DnsStrategies = [
         ("prefer_ipv4", "IPv4 优先", "Prefer IPv4"), ("prefer_ipv6", "IPv6 优先", "Prefer IPv6"),
-        ("ipv4_only", "仅 IPv4", "IPv4 Only"), ("ipv6_only", "仅 IPv6", "IPv6 Only")
-    ];
+        ("ipv4_only", "仅 IPv4", "IPv4 Only"), ("ipv6_only", "仅 IPv6", "IPv6 Only")];
 
-    private AppUpdaterService? _appUpdater; private bool _isUpdatingApp, _loading; private string _activeCat = "general";
-    private Action<string[]?, string?> _syncCatBar = null!; private Action<UIElement, int, bool> _navigateCatPane = null!;
-    private readonly StackPanel _paneGeneral = new() { Spacing = 6 }; private StackPanel? _paneNetwork, _paneRouting, _paneAbout;
+    private AppUpdaterService? _appUpdater;
+    private bool _isUpdatingApp, _loading;
+    private string _activeCat = "general";
+    private Action<string[]?, string?> _syncCatBar = null!;
+    private Action<UIElement, int, bool> _navigateCatPane = null!;
+    private readonly StackPanel _paneGeneral = new() { Spacing = 6 };
+    private StackPanel? _paneNetwork, _paneRouting, _paneAbout;
     private SettingsExpanderCard _startupExpander = null!, _dnsExpander = null!;
     private readonly ToggleSwitch _autoLaunchSwitch = new(), _silentStartSwitch = new();
-    private BadgeSlot _portsSummaryBadge = null!, _tunSummaryBadge = null!; private TextBlock _coreVerText = null!;
-    private Button _checkUpdateBtn = null!, _installUpdateBtn = null!; private ProgressRing _checkUpdateRing = null!;
-    private InfoBar _updateInfoBar = null!; private ProgressBar _updateProgressBar = null!;
-    private readonly List<Action<bool, AppSettings>> _locUpdaters = []; private readonly List<Action<AppSettings>> _syncValues = [];
+    private BadgeSlot _portsSummaryBadge = null!, _tunSummaryBadge = null!;
+    private TextBlock _coreVerText = null!;
+    private Button _checkUpdateBtn = null!, _installUpdateBtn = null!;
+    private ProgressRing _checkUpdateRing = null!;
+    private InfoBar _updateInfoBar = null!;
+    private ProgressBar _updateProgressBar = null!;
+    private readonly List<Action<bool, AppSettings>> _locUpdaters = [];
+    private readonly List<Action<AppSettings>> _syncValues = [];
 
     public override string TabKey => "settings";
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshAsync();
     protected override void OnViewReady() => SyncBuiltPaneState();
-
+    private void ToastSaveFailed(Exception ex) => Toast(
+        $"Save failed; original configuration unchanged ({ex.Message}).", $"保存失败，原配置未改变（{ex.Message}）。", true);
     private void ToastSettingsSaved(string appliedEn, string appliedZh, string pendingEn, string pendingZh) {
         if (Ctrl.ConsistencyState is RuntimeConsistencyState.SavedNotApplied or RuntimeConsistencyState.Unknown) return;
         if (Ctrl.ConsistencyState == RuntimeConsistencyState.SavedPendingStart) Toast(pendingEn, pendingZh);
         else Toast(appliedEn, appliedZh);
     }
-
     private Button LocBtn(string en, string zh, bool accent = false, double minW = 0, string? autoId = null) {
-        var btn = MakeBtn(accent: accent, minWidth: minW);
-        if (autoId != null) Id(btn, autoId); _locUpdaters.Add((isEn, _) => btn.Content = isEn ? en : zh); return btn;
+        var btn = MakeBtn(accent: accent, minWidth: minW); if (autoId != null) Id(btn, autoId);
+        _locUpdaters.Add((isEn, _) => btn.Content = isEn ? en : zh); return btn;
     }
     private NumberBox BindPortBox(Func<AppSettings, int> get) {
         var nb = new NumberBox { Width = 160, FontSize = 13, Minimum = 1, Maximum = 65535,
             SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
         OnWidth(w => nb.Width = w < 700 ? 116 : 160);
-        _syncValues.Add(s => { if (nb.FocusState == FocusState.Unfocused) nb.Value = get(s); }); return nb;
+        _syncValues.Add(s => { if (nb.FocusState == FocusState.Unfocused) nb.Value = get(s); });
+        return nb;
     }
     private TextBox BindTextBox(Func<AppSettings, string> get) {
         var tb = new TextBox { MinWidth = 220, MaxWidth = 300, FontSize = 13 };
         OnWidth(w => (tb.MinWidth, tb.MaxWidth) = w < 700 ? (130, 200) : (210, 300));
-        _syncValues.Add(s => { if (tb.FocusState == FocusState.Unfocused) tb.Text = get(s); }); return tb;
+        _syncValues.Add(s => { if (tb.FocusState == FocusState.Unfocused) tb.Text = get(s); });
+        return tb;
     }
     private ToggleSwitch MakeToggle(Func<AppSettings, bool> get, Action<AppSettings, bool> set,
         bool restartCore = false, Func<AppSettings, bool>? shouldRestart = null, Action<bool>? onToggled = null) {
-        var sw = new ToggleSwitch(); _syncValues.Add(s => sw.IsOn = get(s));
-        void SyncAuthoritative() { var auth = Ctrl.Store.GetSettings(); PopulateValues(auth); onToggled?.Invoke(get(auth)); }
+        var sw = new ToggleSwitch();
+        _syncValues.Add(s => sw.IsOn = get(s));
+        void SyncAuthoritative() {
+            var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
+            onToggled?.Invoke(get(auth));
+        }
         sw.Toggled += async (_, _) => {
             if (_loading) return;
-            var on = sw.IsOn; var prev = get(Ctrl.Store.GetSettings());
-            onToggled?.Invoke(on);
+            var (on, prev) = (sw.IsOn, get(Ctrl.Store.GetSettings())); onToggled?.Invoke(on);
             if (!restartCore) {
                 try { Ctrl.Store.UpdateSettings(s => set(s, on)); }
-                catch (Exception ex) {
-                    SyncAuthoritative();
-                    Toast($"Save failed; original configuration unchanged ({ex.Message}).",
-                        $"保存失败，原配置未改变（{ex.Message}）。", true);
-                }
+                catch (Exception ex) { SyncAuthoritative(); ToastSaveFailed(ex); }
                 return;
             }
-            sw.IsEnabled = false;
-            var persisted = false;
+            (sw.IsEnabled, var persisted) = (false, false);
             try {
-                var u = Ctrl.Store.UpdateSettings(s => set(s, on));
-                persisted = true;
+                var u = Ctrl.Store.UpdateSettings(s => set(s, on)); persisted = true;
                 if (shouldRestart == null || shouldRestart(u)) await Ctrl.RestartCoreIfRunningAsync();
             } catch (OperationSupersededException) { SyncAuthoritative(); }
             catch (Exception ex) {
                 if (persisted) try { Ctrl.Store.UpdateSettings(s => set(s, prev)); } catch { }
-                SyncAuthoritative();
-                if (!persisted)
-                    Toast($"Save failed; original configuration unchanged ({ex.Message}).",
-                        $"保存失败，原配置未改变（{ex.Message}）。", true);
-                else Ctrl.RaiseToast(ex.Message, true);
+                SyncAuthoritative(); if (!persisted) ToastSaveFailed(ex); else Ctrl.RaiseToast(ex.Message, true);
             } finally { sw.IsEnabled = true; }
         };
         return sw;
@@ -143,13 +144,16 @@ public sealed partial class SettingsView : ShellPageBase {
         AppSettings Save(bool v) => Ctrl.Store.UpdateSettings(s => { if (isAuto) s.AutoLaunch = v; else s.SilentStart = v; });
         void Revert(bool prev) {
             try { Save(prev); } catch { }
-            var auth = Ctrl.Store.GetSettings();
-            var val = isAuto ? auth.AutoLaunch : auth.SilentStart;
+            var auth = Ctrl.Store.GetSettings(); var val = isAuto ? auth.AutoLaunch : auth.SilentStart;
             _loading = true;
-            try { sw.IsOn = val; if (isAuto) _silentStartSwitch.IsEnabled = val; } finally { _loading = false; }
+            try {
+                sw.IsOn = val;
+                if (isAuto) _silentStartSwitch.IsEnabled = val;
+            } finally { _loading = false; }
         }
         sw.Toggled += async (_, _) => {
-            if (_loading) return; var on = sw.IsOn; sw.IsEnabled = false;
+            if (_loading) return;
+            var on = sw.IsOn; sw.IsEnabled = false;
             if (isAuto) { _silentStartSwitch.IsEnabled = on; if (on) _startupExpander.IsExpanded = true; }
             try {
                 var next = Save(on);
@@ -161,22 +165,23 @@ public sealed partial class SettingsView : ShellPageBase {
             finally { sw.IsEnabled = isAuto || _autoLaunchSwitch.IsOn; }
         };
     }
-
     protected override void BuildView() {
         var (catBar, _, syncCatBar) = CreateSelectorBar(CatSpecs, "general", (cat, idx) => {
             _activeCat = cat;
-            var pane = cat switch {
+            _navigateCatPane(cat switch {
                 "network" => EnsureNetworkPaneBuilt(), "routing" => EnsureRoutingPaneBuilt(),
-                "about" => EnsureAboutPaneBuilt(), _ => _paneGeneral
-            };
-            _navigateCatPane(pane, idx, false); if (cat == "about") _ = RefreshCoreVersionAsync(++RefreshSeq);
+                "about" => EnsureAboutPaneBuilt(), _ => _paneGeneral }, idx, false);
+            if (cat == "about") _ = RefreshCoreVersionAsync(++RefreshSeq);
         });
         _syncCatBar = syncCatBar; Id(catBar, "SettingsCategoryBar");
         var langCombo = BindCombo(LangOpts, "zh", s => s.Language, code => {
-            ApplyLocalizedLabels(Ctrl.Store.UpdateSettings(s => s.Language = code)); Shell.ApplyLanguageImmediately(code);
+            ApplyLocalizedLabels(Ctrl.Store.UpdateSettings(s => s.Language = code));
+            Shell.ApplyLanguageImmediately(code);
         }, autoId: "SettingsLanguageCombo");
         var themeCombo = BindCombo(ThemeOpts, "system", s => s.Theme, k => {
-            Ctrl.Store.UpdateSettings(s => s.Theme = k); Shell.ApplyConfiguredTheme(); _ = Shell.RefreshShellAndActiveTabAsync();
+            Ctrl.Store.UpdateSettings(s => s.Theme = k);
+            Shell.ApplyConfiguredTheme();
+            _ = Shell.RefreshShellAndActiveTabAsync();
         }, autoId: "SettingsThemeCombo");
         BindAutoLaunchToggle(_autoLaunchSwitch, true, "Failed to update Windows auto-start setting.", "更新开机自启设置失败，已恢复原状态。");
         BindAutoLaunchToggle(_silentStartSwitch, false, "Failed to update silent start setting.", "更新静默启动设置失败，已恢复原状态。");
@@ -186,7 +191,6 @@ public sealed partial class SettingsView : ShellPageBase {
             "Automatically launch Dart when signing in to Windows", _autoLaunchSwitch,
             RegRow("\uEC46", "开机静默启动", "Silent Start at Login", "随系统启动时隐藏至托盘，手动启动正常显示",
                 "Minimize to tray at login; manual launch opens the window", _silentStartSwitch), true);
-
         AddTo(_paneGeneral,
             RegCard("\uF2B7", "界面显示语言", "Display Language", "选择应用程序界面显示语言", "Choose application display language", langCombo),
             RegCard("\uE793", "窗口外观主题", "App Theme", "选择浅色、深色或跟随系统主题", "Choose Light, Dark, or Windows default theme", themeCombo),
@@ -198,58 +202,56 @@ public sealed partial class SettingsView : ShellPageBase {
         var (subTabFrame, navCatPane) = CreateSubTabFrame(_paneGeneral, 0); _navigateCatPane = navCatPane;
         Content = Align(VStack(8, MakePanel(catBar, new(6, 2, 6, 2)), subTabFrame), HAlign.Stretch);
     }
-
     private void SyncBuiltPaneState() {
-        var s = Ctrl.Store.GetSettings(); OnHostMetricsChanged(LastViewportWidth, 0); ApplyLocalizedLabels(s); PopulateValues(s);
+        var s = Ctrl.Store.GetSettings(); OnHostMetricsChanged(LastViewportWidth, 0);
+        ApplyLocalizedLabels(s); PopulateValues(s);
     }
-
     private StackPanel EnsureNetworkPaneBuilt() {
         if (_paneNetwork != null) return _paneNetwork;
         (_portsSummaryBadge, _tunSummaryBadge) = (new(), new());
         NumberBox mixedPortBox = BindPortBox(s => s.MixedPort), clashPortBox = BindPortBox(s => s.ClashApiPort);
+        void SyncPortsBadge(AppSettings s) => _portsSummaryBadge.Set($"Mixed {s.MixedPort} · API {s.ClashApiPort}", "accent");
+        void RevertPorts(bool resetBoxes) {
+            var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
+            if (resetBoxes) (mixedPortBox.Value, clashPortBox.Value) = (auth.MixedPort, auth.ClashApiPort);
+            SyncPortsBadge(auth); UpdateTunSummaryBadge(auth);
+        }
         _syncValues.Add(UpdateTunSummaryBadge);
-        _locUpdaters.Add((_, s) => { _portsSummaryBadge.Set($"Mixed {s.MixedPort} · API {s.ClashApiPort}", "accent"); UpdateTunSummaryBadge(s); });
+        _locUpdaters.Add((_, s) => { SyncPortsBadge(s); UpdateTunSummaryBadge(s); });
         var applyPortsBtn = LocBtn("Apply", "应用端口", accent: true, minW: 100);
         applyPortsBtn.Click += async (_, _) => {
             applyPortsBtn.IsEnabled = false;
             try {
                 var prev = Ctrl.Store.GetSettings();
-                int mp = double.IsNaN(mixedPortBox.Value) ? prev.MixedPort : (int)Round(mixedPortBox.Value);
-                int cp = double.IsNaN(clashPortBox.Value) ? prev.ClashApiPort : (int)Round(clashPortBox.Value);
-                var updated = Ctrl.Store.UpdateSettings(s => { s.MixedPort = mp; s.ClashApiPort = cp; });
-                _portsSummaryBadge.Set($"Mixed {updated.MixedPort} · API {updated.ClashApiPort}", "accent");
+                int mp = double.IsNaN(mixedPortBox.Value) ? prev.MixedPort : (int)Round(mixedPortBox.Value),
+                    cp = double.IsNaN(clashPortBox.Value) ? prev.ClashApiPort : (int)Round(clashPortBox.Value);
+                SyncPortsBadge(Ctrl.Store.UpdateSettings(s => { s.MixedPort = mp; s.ClashApiPort = cp; }));
                 await Ctrl.ApplySavedSettingsAsync(true);
                 ToastSettingsSaved("Ports updated.", "监听端口已应用。",
                     "Ports saved; applies on next start.", "监听端口已保存，下次启动内核后生效。");
-            } catch (OperationSupersededException) {
-                var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
-                _portsSummaryBadge.Set($"Mixed {auth.MixedPort} · API {auth.ClashApiPort}", "accent"); UpdateTunSummaryBadge(auth);
-            } catch (Exception ex) {
-                var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
-                (mixedPortBox.Value, clashPortBox.Value) = (auth.MixedPort, auth.ClashApiPort);
-                _portsSummaryBadge.Set($"Mixed {auth.MixedPort} · API {auth.ClashApiPort}", "accent"); UpdateTunSummaryBadge(auth);
-                Ctrl.RaiseToast(ex.Message, true);
-            } finally { applyPortsBtn.IsEnabled = true; }
+            } catch (OperationSupersededException) { RevertPorts(false); }
+            catch (Exception ex) { RevertPorts(true); Ctrl.RaiseToast(ex.Message, true); }
+            finally { applyPortsBtn.IsEnabled = true; }
         };
         var tunStackCombo = BindCombo(TunStackOpts, AppConstants.DefaultTunStack, s => AppConstants.NormalizeTunStack(s.TunStack),
             onAsync: async st => { await Ctrl.SetTunStackAsync(st); UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); });
         var tunMtuCombo = BindCombo(TunMtuOpts, AppConstants.DefaultTunMtu.ToString(), s => AppConstants.NormalizeTunMtu(s.TunMtu).ToString(),
             onAsync: async key => {
                 var mtu = int.TryParse(key, out var p) ? AppConstants.NormalizeTunMtu(p) : AppConstants.DefaultTunMtu;
-                var hot = await Ctrl.SetTunMtuAsync(mtu); UpdateTunSummaryBadge(Ctrl.Store.GetSettings());
+                var hot = await Ctrl.SetTunMtuAsync(mtu);
+                UpdateTunSummaryBadge(Ctrl.Store.GetSettings());
                 if (hot) Toast($"Switched TUN MTU to {mtu} (live, no restart).", $"已实时切换 TUN MTU 为 {mtu}（无需重启）。");
             });
         var tunDnsModeCombo = BindCombo(TunDnsModeOpts, "fake-ip", s => AppConstants.NormalizeTunDnsMode(s.TunDnsMode),
             onAsync: async mode => {
                 var prev = AppConstants.NormalizeTunDnsMode(Ctrl.Store.GetSettings().TunDnsMode);
                 var u = Ctrl.Store.UpdateSettings(s => s.TunDnsMode = mode);
-                try {
-                    if (u.EnableTun) await Ctrl.RestartCoreIfRunningAsync();
-                    UpdateTunSummaryBadge(Ctrl.Store.GetSettings());
-                } catch (OperationSupersededException) { UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); throw; }
+                try { if (u.EnableTun) await Ctrl.RestartCoreIfRunningAsync(); UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); }
+                catch (OperationSupersededException) { UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); throw; }
                 catch {
                     try { Ctrl.Store.UpdateSettings(s => s.TunDnsMode = prev); } catch { }
-                    UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); throw;
+                    UpdateTunSummaryBadge(Ctrl.Store.GetSettings());
+                    throw;
                 }
             });
         var tunBypassBtn = MakeBtn();
@@ -257,7 +259,7 @@ public sealed partial class SettingsView : ShellPageBase {
             var cnt = s.TunBypassCidrs.Count + s.TunBypassProcesses.Count + s.TunBypassDomains.Count;
             tunBypassBtn.Content = cnt == 0 ? (en ? "Configure..." : "配置绕过...") : (en ? $"{cnt} item(s) · Edit" : $"已设 {cnt} 项 · 编辑");
         });
-        tunBypassBtn.Click += (_, _) => _ = RunSafe(async () => { if (await AD.ShowTunBypassDialogAsync(XamlRoot, Ctrl)) await RefreshAsync(); });
+        OnClickSafe(tunBypassBtn, async () => { if (await AD.ShowTunBypassDialogAsync(XamlRoot, Ctrl)) await RefreshAsync(); });
         var logCombo = BindCombo(LogLevelOpts, "info", s => AppConstants.NormalizeLogLevel(s.LogLevel),
             onAsync: lvl => Ctrl.SetLogLevelAsync(lvl), numSized: true);
         ToggleSwitch TunToggle(Func<AppSettings, bool> g, Action<AppSettings, bool> a) => MakeToggle(g, a, true, static s => s.EnableTun);
@@ -265,7 +267,8 @@ public sealed partial class SettingsView : ShellPageBase {
         _paneNetwork = VStack(6,
             RegExpander("\uE968", "本地监听端口", "Listening Ports", "配置本地代理与控制接口监听端口",
                 "Configure local proxy and controller API ports", _portsSummaryBadge, VStackDivided(6,
-                    RegRow("\uE968", "混合代理端口", "Mixed Proxy Port", "本地 HTTP / SOCKS5 代理端口", "Local HTTP & SOCKS5 proxy port", mixedPortBox),
+                    RegRow("\uE968", "混合代理端口", "Mixed Proxy Port", "本地 HTTP / SOCKS5 代理端口",
+                        "Local HTTP & SOCKS5 proxy port", mixedPortBox),
                     RegRow("\uE943", "Clash 控制接口端口", "Clash API Port", "本地控制接口监听端口",
                         "Local controller API listening port", HStack(8, clashPortBox, applyPortsBtn))), true),
             BindToggleCard("\uE839", "启用 IPv6 转发", "Enable IPv6", "允许通过代理转发 IPv6（TUN 下自动配置双栈 Fake-IPv6）",
@@ -278,7 +281,8 @@ public sealed partial class SettingsView : ShellPageBase {
                 "Configure TUN stack, MTU, routing, DNS hijack, and bypass lists", _tunSummaryBadge, VStackDivided(6,
                     RegRow("\uE950", "TUN 协议栈", "TUN Stack",
                         "默认纯用户态 (4 分片 smoltcp) 规避 Win11 24H2 WFP 蓝屏；系统内核栈属实验性",
-                        "Pure userspace (4-shard smoltcp) prevents Win11 24H2 WFP BSODs; system stack may conflict with WFP drivers", tunStackCombo),
+                        "Pure userspace (4-shard smoltcp) prevents Win11 24H2 WFP BSODs; system stack may conflict with WFP drivers",
+                        tunStackCombo),
                     RegRow("\uEC4A", "TUN 网卡 MTU", "TUN Interface MTU",
                         "1500 标准兼容；1280/1400/1492 适合隧道与 PPPoE；9000 巨型帧高速（免重启热切换）",
                         "1500 standard; 1280/1400/1492 for tunnels/PPPoE; 9000 jumbo frames (live switch)", tunMtuCombo),
@@ -314,7 +318,6 @@ public sealed partial class SettingsView : ShellPageBase {
                 "Switch core log verbosity live (no restart; near-zero overhead on warn/silent)", logCombo));
         SyncBuiltPaneState(); return _paneNetwork;
     }
-
     private StackPanel EnsureRoutingPaneBuilt() {
         if (_paneRouting != null) return _paneRouting;
         var smartRegionsBtn = MakeBtn();
@@ -324,7 +327,8 @@ public sealed partial class SettingsView : ShellPageBase {
         _locUpdaters.Add((en, s) => smartRegionsBtn.Content = s.SmartRegions.Count == 0
             ? I18n.T("nodes.allRegions", s.Language) : (en ? $"{s.SmartRegions.Count} regions" : $"已选 {s.SmartRegions.Count} 个地区"));
         var dnsOverrideSwitch = MakeToggle(s => s.EnableDnsOverride, (s, on) => s.EnableDnsOverride = on, true, onToggled: on => {
-            dnsRemoteBox.IsEnabled = dnsLocalBox.IsEnabled = applyDnsBtn.IsEnabled = on; if (on) _dnsExpander.IsExpanded = true;
+            dnsRemoteBox.IsEnabled = dnsLocalBox.IsEnabled = applyDnsBtn.IsEnabled = on;
+            if (on) _dnsExpander.IsExpanded = true;
         });
         _syncValues.Add(s => dnsRemoteBox.IsEnabled = dnsLocalBox.IsEnabled = applyDnsBtn.IsEnabled = s.EnableDnsOverride);
         applyTestUrlBtn.Click += (_, _) => {
@@ -332,7 +336,8 @@ public sealed partial class SettingsView : ShellPageBase {
                 testUrlBox.Text = Ctrl.Store.UpdateSettings(s => s.TestUrl = testUrlBox.Text.Trim()).TestUrl;
                 Toast("Probe URL saved.", "测速探测地址已保存。");
             } catch (Exception ex) {
-                var auth = Ctrl.Store.GetSettings(); PopulateValues(auth); testUrlBox.Text = auth.TestUrl;
+                var auth = Ctrl.Store.GetSettings();
+                PopulateValues(auth); testUrlBox.Text = auth.TestUrl;
                 Ctrl.RaiseToast(ex.Message, true);
             }
         };
@@ -346,12 +351,12 @@ public sealed partial class SettingsView : ShellPageBase {
                     "DNS servers saved; applies on next start.", "DNS 服务器地址已保存，下次启动内核后生效。");
             } catch (OperationSupersededException) { PopulateValues(Ctrl.Store.GetSettings()); }
             catch (Exception ex) {
-                var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
-                (dnsRemoteBox.Text, dnsLocalBox.Text) = (auth.DnsRemote, auth.DnsLocal);
+                var auth = Ctrl.Store.GetSettings();
+                PopulateValues(auth); (dnsRemoteBox.Text, dnsLocalBox.Text) = (auth.DnsRemote, auth.DnsLocal);
                 Ctrl.RaiseToast(ex.Message, true);
             } finally { applyDnsBtn.IsEnabled = Ctrl.Store.GetSettings().EnableDnsOverride; }
         };
-        smartRegionsBtn.Click += (_, _) => _ = RunSafe(async () => { await AD.ShowSmartRegionsDialogAsync(XamlRoot, Ctrl); await RefreshAsync(); });
+        OnClickSafe(smartRegionsBtn, async () => { await AD.ShowSmartRegionsDialogAsync(XamlRoot, Ctrl); await RefreshAsync(); });
         var dnsStratCombo = BindCombo(DnsStrategies, "prefer_ipv4", s => s.DnsStrategy, onAsync: async st => {
             var prev = Ctrl.Store.GetSettings().DnsStrategy;
             Ctrl.Store.UpdateSettings(s => s.DnsStrategy = st);
@@ -360,7 +365,6 @@ public sealed partial class SettingsView : ShellPageBase {
             catch { try { Ctrl.Store.UpdateSettings(s => s.DnsStrategy = prev); } catch { } throw; }
         });
         var smartModeCombo = BindCombo(SmartModes, "balanced", s => s.SmartMode, onAsync: mode => Ctrl.SetSmartModeAsync(mode));
-
         _dnsExpander = RegExpander("\uE713", "覆写订阅 DNS 配置", "Override Subscription DNS", "使用自定义防污染 DNS（TUN 模式下自动启用 Fake-IP）",
             "Use custom anti-hijack DNS (auto Fake-IP in TUN mode)", dnsOverrideSwitch, VStackDivided(6,
                 RegRow("\uE753", "远程加密 DNS", "Remote Encrypted DNS", "用于代理域名的远程加密 DNS 服务器",
@@ -382,32 +386,32 @@ public sealed partial class SettingsView : ShellPageBase {
                 s => s.UseProfileDns, (s, on) => s.UseProfileDns = on, true), _dnsExpander);
         SyncBuiltPaneState(); return _paneRouting;
     }
-
     private StackPanel EnsureAboutPaneBuilt() {
         if (_paneAbout != null) return _paneAbout;
-        _appUpdater ??= new(Ctrl.Updates); _coreVerText = Txt(size: 12.5, subtle: true);
+        (_appUpdater, _coreVerText) = (_appUpdater ?? new(Ctrl.Updates), Txt(size: 12.5, subtle: true));
         Button coreManageBtn = LocBtn("Manage Core", "管理内核", autoId: "SettingsCoreManageButton"),
                geoManageBtn = LocBtn("Manage Data", "管理数据", autoId: "SettingsGeoManageButton"),
                whatsNewBtn = LocBtn("What's New", "更新日志");
-        var checkUpdateLbl = new TextBlock { FontSize = 12.5 }; _checkUpdateRing = MakeProgressRing(14);
-        _checkUpdateBtn = Id(MakeBtn(), "SettingsCheckUpdateButton"); _checkUpdateBtn.Content = HStack(6, _checkUpdateRing, checkUpdateLbl);
-        _installUpdateBtn = MakeBtn(accent: true); _installUpdateBtn.Visibility = Collapsed;
-        var homepageLink = new HyperlinkButton { Content = "GitHub Repository", FontSize = 12.5, NavigateUri = new Uri(AppConstants.HomepageUrl) };
+        var checkUpdateLbl = new TextBlock { FontSize = 12.5 };
+        (_checkUpdateRing, _checkUpdateBtn) = (MakeProgressRing(14), Id(MakeBtn(), "SettingsCheckUpdateButton"));
+        _checkUpdateBtn.Content = HStack(6, _checkUpdateRing, checkUpdateLbl);
+        (_installUpdateBtn = MakeBtn(accent: true)).Visibility = Collapsed;
+        var homepageLink = new HyperlinkButton { Content = "GitHub Repository", FontSize = 12.5 };
+        homepageLink.Click += (_, _) => TryOpenShellTarget(AppConstants.HomepageUrl);
         _updateInfoBar = MakeInfoBar(closable: true);
         _updateProgressBar = new() { Minimum = 0, Maximum = 100, Value = 0, Visibility = Collapsed, Margin = new(0, 2, 0, 8) };
         _locUpdaters.Add((en, _) => {
-            checkUpdateLbl.Text = en ? "Check Updates" : "检查更新"; UpdateInstallButtonLabel(en);
-            homepageLink.Content = en ? "Open GitHub" : "访问 GitHub";
+            (checkUpdateLbl.Text, homepageLink.Content) = (en ? "Check Updates" : "检查更新", en ? "Open GitHub" : "访问 GitHub");
+            UpdateInstallButtonLabel(en);
             if (_coreVerText.Text is "未安装" or "Not installed") _coreVerText.Text = en ? "Not installed" : "未安装";
         });
-        coreManageBtn.Click += (_, _) => _ = RunSafe(async () => { await AD.ShowCoreManageDialogAsync(XamlRoot, Ctrl); await RefreshAsync(); });
-        geoManageBtn.Click += (_, _) => _ = RunSafe(() => AD.ShowGeoDataDialogAsync(XamlRoot, Ctrl));
+        OnClickSafe(coreManageBtn, async () => { await AD.ShowCoreManageDialogAsync(XamlRoot, Ctrl); await RefreshAsync(); });
+        OnClickSafe(geoManageBtn, () => AD.ShowGeoDataDialogAsync(XamlRoot, Ctrl));
         whatsNewBtn.Click += async (_, _) => {
             if (ReleaseNotesCatalog.TryGetEffectiveForVersion(AppConstants.AppVersion, out var entry) && entry != null)
                 await AD.ShowWhatsNewAsync(XamlRoot, entry, Lang);
         };
         _checkUpdateBtn.Click += OnCheckUpdateClick; _installUpdateBtn.Click += OnInstallUpdateClick;
-
         var verRow = HStack(8, Txt($"v{AppConstants.AppVersion}", 12.5, subtle: true), whatsNewBtn, _checkUpdateBtn, _installUpdateBtn);
         _paneAbout = VStack(6,
             RegCard("\uE950", "内核版本与管理", "Core Version & Management", "查看当前 Fletch 内核版本与状态，或独立在线更新内核",
@@ -421,19 +425,20 @@ public sealed partial class SettingsView : ShellPageBase {
                 "Visit GitHub for source code and release notes", homepageLink));
         SyncBuiltPaneState(); return _paneAbout;
     }
-
     private static bool CanRunFallback(AppUpdateCheckResult? r) =>
         r != null && (r.IsInstalledApp || IsLegacyUninstallerPresent) && r.FallbackInfo is { DownloadUrl: not null, Sha256: not null };
-    private static void OpenRelease(AppUpdateCheckResult r)
-        { if (!string.IsNullOrWhiteSpace(r.ReleasePageUrl)) TryOpenShellTarget(r.ReleasePageUrl); }
+    private static void OpenRelease(AppUpdateCheckResult r) {
+        if (!string.IsNullOrWhiteSpace(r.ReleasePageUrl)) TryOpenShellTarget(r.ReleasePageUrl);
+    }
     private void ShowUpdateBar(InfoBarSeverity sev, string msg, bool closable = true) {
         (_updateInfoBar.IsOpen, _updateInfoBar.IsClosable, _updateInfoBar.Severity, _updateInfoBar.Message, _updateInfoBar.Visibility) =
             (false, closable, sev, msg, Visible);
         _updateInfoBar.IsOpen = true;
     }
     private void SetUpdateBusy(bool busy) {
-        _isUpdatingApp = busy; _installUpdateBtn.IsEnabled = _checkUpdateBtn.IsEnabled = _updateInfoBar.IsClosable = !busy;
-        _updateProgressBar.IsIndeterminate = false; if (busy) _updateProgressBar.Value = 0; SetVis(_updateProgressBar, busy);
+        (_isUpdatingApp, _updateProgressBar.IsIndeterminate) = (busy, false);
+        _installUpdateBtn.IsEnabled = _checkUpdateBtn.IsEnabled = _updateInfoBar.IsClosable = !busy;
+        if (busy) _updateProgressBar.Value = 0; SetVis(_updateProgressBar, busy);
     }
     private static string FormatUpdateMessage(AppUpdateCheckResult r, bool en) {
         var (nEn, nZh) = r.IsSeamlessVelopack
@@ -447,16 +452,17 @@ public sealed partial class SettingsView : ShellPageBase {
                                              : ("portable build — open GitHub Releases", "当前为便携版，点击前往 GitHub 下载");
         return en ? $"Update available: v{r.LatestVersion} ({nEn})" : $"发现新版本：v{r.LatestVersion}（{nZh}）";
     }
-
     private async void OnCheckUpdateClick(object sender, RoutedEventArgs e) {
         if (_isUpdatingApp) return;
-        _checkUpdateBtn.IsEnabled = false; SetRingActive(_checkUpdateRing, true); var en = IsEn;
+        _checkUpdateBtn.IsEnabled = false; SetRingActive(_checkUpdateRing, true);
+        var en = IsEn;
         try {
             var r = await _appUpdater!.CheckForUpdatesAsync(Ctrl.Core.IsRunning ? Ctrl.Store.CurrentMixedPort : 0);
             _updateProgressBar.Visibility = Collapsed;
             if (!r.HasUpdate) {
                 ShowUpdateBar(InfoBarSeverity.Success, en ? "You are on the latest version." : "当前已是最新版本。");
-                _installUpdateBtn.Visibility = Collapsed; return;
+                _installUpdateBtn.Visibility = Collapsed;
+                return;
             }
             if (!r.IsSeamlessVelopack && !string.IsNullOrWhiteSpace(r.VelopackFailureReason))
                 Ctrl.Core.AppendGuiLog($"Velopack update feed unavailable: {r.VelopackFailureReason}");
@@ -465,7 +471,6 @@ public sealed partial class SettingsView : ShellPageBase {
         } catch (Exception ex) { ShowUpdateBar(InfoBarSeverity.Error, ex.Message); }
         finally { SetRingActive(_checkUpdateRing, false); _checkUpdateBtn.IsEnabled = !_isUpdatingApp; }
     }
-
     private async void OnInstallUpdateClick(object sender, RoutedEventArgs e) {
         if (_isUpdatingApp || _installUpdateBtn.Tag is not AppUpdateCheckResult r) return;
         if (!r.IsSeamlessVelopack && !CanRunFallback(r)) { OpenRelease(r); return; }
@@ -482,40 +487,50 @@ public sealed partial class SettingsView : ShellPageBase {
             } else {
                 var exe = await Ctrl.Updates.DownloadVerifiedAppInstallerAsync(r.FallbackInfo!, port,
                     new Progress<double>(p => onPct((int)Clamp(Round(p * 100), 0, 100))));
-                apply = () => Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true });
+                apply = () => Process.Start(new ProcessStartInfo(exe) {
+                    UseShellExecute = true, WorkingDirectory = FileUtils.ResolveSafeExternalWorkingDirectory(exe) });
             }
             (_updateProgressBar.IsIndeterminate, _updateInfoBar.Message) = (true, r.IsSeamlessVelopack
                 ? (en ? "Applying update and restarting..." : "正在应用更新并自动重启...")
                 : (en ? "Preparing update and closing..." : "正在停止服务并启动安装程序..."));
             if (!await App.CurrentApp.PrepareForUpdateExitAsync()) return;
-            try { apply(); } catch { OpenRelease(r); } finally { App.CurrentApp.FinishExitAfterUpdatePrepared(); }
+            try { apply(); }
+            catch { OpenRelease(r); }
+            finally { App.CurrentApp.FinishExitAfterUpdatePrepared(); }
         } catch (Exception ex) {
-            SetUpdateBusy(false); ShowUpdateBar(InfoBarSeverity.Error, ex.Message); Ctrl.RaiseToast(ex.Message, true);
+            SetUpdateBusy(false); ShowUpdateBar(InfoBarSeverity.Error, ex.Message);
+            Ctrl.RaiseToast(ex.Message, true);
             if (!r.IsSeamlessVelopack) OpenRelease(r);
         }
     }
-
     private void TrackRow(string tZh, string tEn, string dZh, string dEn, TextBlock tLbl, TextBlock dLbl, FrameworkElement? ctrl) =>
         _locUpdaters.Add((en, _) => {
-            tLbl.Text = en ? tEn : tZh; var desc = en ? dEn : dZh; dLbl.Text = desc; if (desc.Length == 0) return;
+            var desc = en ? dEn : dZh;
+            (tLbl.Text, dLbl.Text) = (en ? tEn : tZh, desc);
+            if (desc.Length == 0) return;
             if (ctrl is Control c) AutomationProperties.SetHelpText(c, desc);
             else if (ctrl is Panel p) foreach (var ch in p.Children) if (ch is Control cc) AutomationProperties.SetHelpText(cc, desc);
         });
-    private Border RegCard(string g, string tZh, string tEn, string dZh, string dEn, FrameworkElement right)
-        { var c = MakeSettingsCard(g, tZh, dZh, right, out var t, out var d); TrackRow(tZh, tEn, dZh, dEn, t, d, right); return c; }
+    private Border RegCard(string g, string tZh, string tEn, string dZh, string dEn, FrameworkElement right) {
+        var c = MakeSettingsCard(g, tZh, dZh, right, out var t, out var d);
+        TrackRow(tZh, tEn, dZh, dEn, t, d, right); return c;
+    }
     private SettingsExpanderCard RegExpander(string g, string tZh, string tEn, string dZh, string dEn,
         FrameworkElement? right, UIElement body, bool exp) {
         var c = new SettingsExpanderCard(g, tZh, dZh, right, body, out var t, out var d, exp);
         TrackRow(tZh, tEn, dZh, dEn, t, d, right); return c;
     }
     private Grid RegRow(string g, string tZh, string tEn, string dZh, string dEn, FrameworkElement right) {
-        var r = BuildSettingsHeader(g, tZh, dZh, right, out var t, out var d); r.Padding = new(0, 2, 0, 2);
+        var r = BuildSettingsHeader(g, tZh, dZh, right, out var t, out var d);
+        r.Padding = new(0, 2, 0, 2);
         TrackRow(tZh, tEn, dZh, dEn, t, d, right); return r;
     }
     internal (int CardCount, int LegacyExpanderCount, bool ToggleWorked) ExerciseAllCategoriesForTest() {
-        EnsureBuilt(); EnsureNetworkPaneBuilt(); EnsureRoutingPaneBuilt(); EnsureAboutPaneBuilt();
+        EnsureBuilt(); EnsureNetworkPaneBuilt();
+        EnsureRoutingPaneBuilt(); EnsureAboutPaneBuilt();
         var init = _startupExpander.IsExpanded; _startupExpander.IsExpanded = !init;
-        var toggled = _startupExpander.IsExpanded; _startupExpander.IsExpanded = init; int cards = 0, legacy = 0;
+        var toggled = _startupExpander.IsExpanded; _startupExpander.IsExpanded = init;
+        int cards = 0, legacy = 0;
         foreach (var p in (StackPanel?[])[_paneGeneral, _paneNetwork, _paneRouting, _paneAbout])
             if (p != null) CountExpanders(p, ref cards, ref legacy);
         return (cards, legacy, toggled != init && _startupExpander.IsExpanded == init);
@@ -534,7 +549,7 @@ public sealed partial class SettingsView : ShellPageBase {
     }
     private void UpdateTunSummaryBadge(AppSettings s) {
         if (_paneNetwork == null) return;
-        var en = s.Language == "en"; var stack = AppConstants.NormalizeTunStack(s.TunStack);
+        var (en, stack) = (s.Language == "en", AppConstants.NormalizeTunStack(s.TunStack));
         var sLbl = stack == "system" ? (en ? "System" : "系统内核") : (en ? "Userspace" : "用户态");
         var cnt = s.TunBypassCidrs.Count + s.TunBypassProcesses.Count + s.TunBypassDomains.Count;
         var bSfx = cnt > 0 ? (en ? $" · {cnt} bypass" : $" · 绕过 {cnt}") : "";
@@ -546,16 +561,21 @@ public sealed partial class SettingsView : ShellPageBase {
         _installUpdateBtn.Content = r is { IsSeamlessVelopack: true } ? (en ? "Update & Restart" : "立即更新并重启")
             : CanRunFallback(r) ? (en ? "Download & Upgrade" : "下载并升级") : (en ? "Open Releases" : "前往下载");
     }
-    private void PopulateValues(AppSettings s) { _loading = true; try { foreach (var fn in _syncValues) fn(s); } finally { _loading = false; } }
+    private void PopulateValues(AppSettings s) {
+        _loading = true;
+        try { foreach (var fn in _syncValues) fn(s); } finally { _loading = false; }
+    }
     private async Task RefreshAsync() {
-        if (!Initialized || !IsPageActive) return; var seq = ++RefreshSeq;
-        var s = Ctrl.Store.GetSettings(); ApplyLocalizedLabels(s); PopulateValues(s);
+        if (!Initialized || !IsPageActive) return;
+        var (seq, s) = (++RefreshSeq, Ctrl.Store.GetSettings());
+        ApplyLocalizedLabels(s); PopulateValues(s);
         if (_paneAbout != null) await RefreshCoreVersionAsync(seq);
     }
     private async Task RefreshCoreVersionAsync(int seq) {
         if (_paneAbout == null) return;
-        string? ver = null; try { ver = await Ctrl.Core.GetCoreVersionAsync(); } catch { }
-        CoreRuntimeStatus? live = null; if (Ctrl.Core.IsRunning) try { live = await Ctrl.GetRuntimeStatusAsync(); } catch { }
+        string? ver = null; CoreRuntimeStatus? live = null;
+        try { ver = await Ctrl.Core.GetCoreVersionAsync(); } catch { }
+        if (Ctrl.Core.IsRunning) try { live = await Ctrl.GetRuntimeStatusAsync(); } catch { }
         if (seq != RefreshSeq || !IsPageActive || _paneAbout == null) return;
         var accel = EqI(live?.GeodataBackend, "fgd-mmap") ? L(" · Fast Index", " · 规则加速") : "";
         _coreVerText.Text = ver != null ? $"Fletch v{ver}{accel}" : L("Not installed", "未安装");

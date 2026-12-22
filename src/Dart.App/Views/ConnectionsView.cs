@@ -26,12 +26,10 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         [("", "全部路由", "All Routes"), ("proxy", "代理", "Proxy"), ("direct", "直连", "Direct"), ("reject", "拒绝", "Reject")];
     private static readonly (string Key, string Zh, string En)[] SortOpts = [
         ("time", "最新时间", "Newest"), ("downRate", "下载速率", "Download Speed"), ("upRate", "上传速率", "Upload Speed"),
-        ("downTotal", "累计下载", "Total Download"), ("upTotal", "累计上传", "Total Upload"), ("duration", "连接时长", "Duration")
-    ];
+        ("downTotal", "累计下载", "Total Download"), ("upTotal", "累计上传", "Total Upload"), ("duration", "连接时长", "Duration")];
     private static readonly (string Key, string Zh, string En)[] StatsDimOpts = [
         ("outbound", "按出站节点", "By Outbound"), ("host", "按目标主机", "By Host"),
-        ("rule", "按命中规则", "By Rule"), ("process", "按来源进程", "By Process")
-    ];
+        ("rule", "按命中规则", "By Rule"), ("process", "按来源进程", "By Process")];
     private static readonly (string Key, string Zh, string En)[] StatsScopeOpts =
         [("all", "全部会话", "All Session"), ("active", "仅活动连接", "Active Only")];
 
@@ -44,13 +42,18 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         _closeAllCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Delete), "X", id: "ConnectionsCloseAllButton");
     private readonly AppBarSeparator _closeAllSep = new();
     private readonly MenuFlyout _outboundMenu = new() { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
-    private readonly StackPanel _livePane = new(); private readonly Border _liveEmptyHost = new() { Visibility = Collapsed };
+    private readonly StackPanel _livePane = new();
+    private readonly Border _liveEmptyHost = new() { Visibility = Collapsed };
     private readonly List<ConnectionItem> _filterScratch = [];
-    private Action<string[]?, string?> _syncViewModeBar = null!; private Action<UIElement, int, bool> _navigateModePane = null!;
-    private StackPanel _sortControls = null!, _rightControls = null!; private StackPanel? _statsControls, _closedPane, _statsPane;
+    private Action<string[]?, string?> _syncViewModeBar = null!;
+    private Action<UIElement, int, bool> _navigateModePane = null!;
+    private StackPanel _sortControls = null!, _rightControls = null!;
+    private StackPanel? _statsControls, _closedPane, _statsPane;
     private Border? _closedEmptyHost, _statsEmptyHost;
-    private ItemsRepeater _liveRepeater = null!; private ItemsRepeater? _closedRepeater, _statsRepeater;
-    private PooledElementFactory _rowFactory = null!; private PooledElementFactory? _closedRowFactory, _statsFactory;
+    private ItemsRepeater _liveRepeater = null!;
+    private ItemsRepeater? _closedRepeater, _statsRepeater;
+    private PooledElementFactory _rowFactory = null!;
+    private PooledElementFactory? _closedRowFactory, _statsFactory;
     private ConnectionRowContextMenu _ctxMenu = null!;
     private List<ConnectionItem> _currentLiveFiltered = [], _currentClosedFiltered = [];
     private List<ConnectionGroupStat> _currentStats = [];
@@ -58,8 +61,8 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         _sortBy = "time", _statsGroupBy = "outbound", _lastLabelsKey = "";
     private bool _sortDesc = true, _statsIncludeClosed = true, _hasRenderedSig;
     private int _boundLiveCount, _boundClosedCount, _boundStatsCount, _lastFilterSigHash;
-    private DateTimeOffset _lastRenderUtc = DateTimeOffset.UtcNow; private ConnectionSnapshotView? _lastRenderedSnap;
-
+    private DateTimeOffset _lastRenderUtc = DateTimeOffset.UtcNow;
+    private ConnectionSnapshotView? _lastRenderedSnap;
     public override string TabKey => "conns";
     protected override TimeSpan BasePollInterval => TimeSpan.FromSeconds(1.0);
     protected override void OnPollingStopped(bool clearCache) { if (clearCache) Ctrl.Connections.TrimForBackground(); ClearListsAndPools(); }
@@ -69,20 +72,22 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         CreatePooledRepeater(
             () => new ConnectionRowControl(_ctxMenu.FilterText, _ctxMenu.ShowDetails, _ctxMenu.CloseConn, _ctxMenu.Show),
             (row, idx) => { var l = rows(); if (idx >= 0 && idx < l.Count) row.Bind(l[idx], IsEn, _lastRenderUtc); }, r => r.Clear(), 4, 16);
-    private Task CloseAndRefreshAsync(Func<Task> apiCall, Control btn) =>
-        RunSafe(async () => { await apiCall(); Ctrl.Connections.Invalidate(); await RefreshLiveAsync(true); }, btn);
-
+    private Task CloseAndRefreshAsync(Func<Task> apiCall, Control btn) => RunSafe(async () => {
+        await apiCall(); Ctrl.Connections.Invalidate();
+        await RefreshLiveAsync(true);
+    }, btn);
     protected override void BuildView() {
         _kpiDownSub.Margin = _kpiUpSub.Margin = new(0, 0, 0, 1);
         InitPollingScaffolding(T("conns.searchPlaceholder"), 220, ReapplyCurrentSnapshot,
             () => _netFilter = _routeFilter = _outboundFilter = "",
             [null!, null!, HStack(6, _kpiDownVal, _kpiDownSub), HStack(6, _kpiUpVal, _kpiUpSub)]);
         KpiValues[1].Text = "0 / 0";
-        var (viewModeBar, _, syncViewModeBar) = CreateSelectorBar(ViewModeSpecs, "live",
-            (next, _) => { if (!SuppressFilterEvents && next != _viewMode) { SetViewModeVisual(next, false); ReapplyCurrentSnapshot(); } });
-        _syncViewModeBar = syncViewModeBar;
-        Id(viewModeBar, "ConnectionsModeBar"); Id(PauseCmd, "ConnectionsPauseButton"); Id(SearchBox, "ConnectionsSearchBox");
-
+        var (viewModeBar, _, syncViewModeBar) = CreateSelectorBar(ViewModeSpecs, "live", (next, _) => {
+            if (SuppressFilterEvents || next == _viewMode) return;
+            SetViewModeVisual(next, false); ReapplyCurrentSnapshot();
+        });
+        _syncViewModeBar = syncViewModeBar; Id(viewModeBar, "ConnectionsModeBar");
+        Id(PauseCmd, "ConnectionsPauseButton"); Id(SearchBox, "ConnectionsSearchBox");
         _closeFilteredCmd.Click += async (_, _) => {
             var ids = _currentLiveFiltered.Where(static c => !string.IsNullOrEmpty(c.Id)).Select(static c => c.Id).ToList();
             if (ids.Count > 0) await CloseAndRefreshAsync(() => Ctrl.Api.CloseConnectionsManyAsync(ids), _closeFilteredCmd);
@@ -92,7 +97,6 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             if (Ctrl.Connections.LastSnapshot is { } updated) ApplySnapshotToUi(updated, IsEn); else ReapplyCurrentSnapshot();
         };
         _closeAllCmd.Click += async (_, _) => await CloseAndRefreshAsync(() => Ctrl.Api.CloseAllConnectionsAsync(), _closeAllCmd);
-
         var (modeHeaderGrid, applyModeW) = CreateReflowHeaderBar(viewModeBar,
             CreateCommandBar(PauseCmd, ResetCmd, _closeFilteredCmd, _clearClosedCmd, _closeAllSep, _closeAllCmd), 640, 8, 4);
         OnWidth(applyModeW);
@@ -108,7 +112,8 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         _outboundMenu.Opening += (_, _) => PopulateOutboundFilterFlyout();
         var sortDirBtn = MakeIconButton("\uE74B", out var sortDirIcon);
         sortDirBtn.Click += (_, _) => { _sortDesc = !_sortDesc; ReapplyCurrentSnapshot(); };
-        _sortControls = HStack(6, sortDrop, sortDirBtn); _rightControls = Align(HStack(6, _sortControls), HAlign.Right);
+        (_sortControls, _rightControls) = (HStack(6, sortDrop, sortDirBtn), Align(HStack(6), HAlign.Right));
+        _rightControls.Children.Add(_sortControls);
         var (filterGrid, applyFilterW) = CreateReflowHeaderBar(
             HStack(6, SearchBox, netDrop, routeDrop, outboundDrop), _rightControls, 700, 8, 8);
         OnWidth(applyFilterW);
@@ -120,15 +125,23 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             syncSort(en, _sortBy); sortDirIcon.Glyph = _sortDesc ? "\uE74B" : "\uE74A";
             SetA11y(sortDirBtn, _sortDesc ? (en ? "Descending" : "降序排列") : (en ? "Ascending" : "升序排列"));
         });
-
+        void SwitchFromStats() { if (_viewMode == "stats") SetViewModeVisual("live", false); ReapplyCurrentSnapshot(); }
         _ctxMenu = new(
-            text => { SearchBox.Text = text; if (_viewMode == "stats") SetViewModeVisual("live", false); ReapplyCurrentSnapshot(); },
-            ob => { _outboundFilter = ob; if (_viewMode == "stats") SetViewModeVisual("live", false); ReapplyCurrentSnapshot(); },
+            text => { SearchBox.Text = text; SwitchFromStats(); },
+            ob => { _outboundFilter = ob; SwitchFromStats(); },
             conn => RunSafe(() => AD.ShowConnectionDetailsDialogAsync(XamlRoot, conn, IsEn)),
-            (m, v, t) => RunSafe(async () => { var s = await Ctrl.AddQuickLocalRuleAsync(m, v, t); Toast($"Rule added: {s}", $"已添加本地规则：{s}"); }),
+            (m, v, t) => RunSafe(async () => {
+                var s = await Ctrl.AddQuickLocalRuleAsync(m, v, t); Toast($"Rule added: {s}", $"已添加本地规则：{s}");
+            }),
             (text, label) => CopyTextWithToast(text, Ctrl, L($"Copied {label}", $"已复制{label}")),
-            async id => { try { await Ctrl.Api.CloseConnectionAsync(id); Ctrl.Connections.Invalidate(); await RefreshLiveAsync(true); } catch { } });
-        (_liveRepeater, _rowFactory) = MakeConnRepeater(() => _currentLiveFiltered); AddTo(_livePane, _liveEmptyHost, _liveRepeater);
+            async id => {
+                try {
+                    await Ctrl.Api.CloseConnectionAsync(id); Ctrl.Connections.Invalidate();
+                    await RefreshLiveAsync(true);
+                } catch { }
+            });
+        (_liveRepeater, _rowFactory) = MakeConnRepeater(() => _currentLiveFiltered);
+        AddTo(_livePane, _liveEmptyHost, _liveRepeater);
         var (subTabFrame, navModePane) = CreateSubTabFrame(_livePane, 0); _navigateModePane = navModePane;
         Content = VStack(8, KpiGrid, MakePanel(VStackDivided(4, modeHeaderGrid, filterGrid), new(10, 2, 8, 6)), subTabFrame);
     }
@@ -148,7 +161,8 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             v => { _statsGroupBy = v; ReapplyCurrentSnapshot(); });
         var (sDrop, sScope) = CreateLocalizedRadioDropDown("ConnStatsScope", StatsScopeOpts, "all",
             v => { _statsIncludeClosed = v == "all"; ReapplyCurrentSnapshot(); });
-        _statsControls = HStack(6, gDrop, sDrop); _statsControls.Visibility = Collapsed; _rightControls.Children.Add(_statsControls);
+        (_statsControls = HStack(6, gDrop, sDrop)).Visibility = Collapsed;
+        _rightControls.Children.Add(_statsControls);
         OnLoc((_, en) => {
             sDim(en, _statsGroupBy); sScope(en, _statsIncludeClosed ? "all" : "active");
             SetVis(_statsControls, _viewMode == "stats");
@@ -171,68 +185,67 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         SuppressFilterEvents = true;
         if (_statsGroupBy == "outbound") { if (!string.IsNullOrEmpty(stat.Key) && stat.Key != "-") _outboundFilter = stat.Key; }
         else if (!string.IsNullOrEmpty(stat.Key)) SearchBox.Text = stat.Key;
-        SuppressFilterEvents = false; SetViewModeVisual(stat.ActiveCount > 0 ? "live" : "closed", false); ReapplyCurrentSnapshot();
+        SuppressFilterEvents = false;
+        SetViewModeVisual(stat.ActiveCount > 0 ? "live" : "closed", false); ReapplyCurrentSnapshot();
     }
-
     private void PopulateOutboundFilterFlyout() {
-        var lang = Lang; var en = lang == "en"; _outboundMenu.Items.Clear();
+        var (lang, en) = (Lang, IsEn); _outboundMenu.Items.Clear();
         void AddItem(string text, string key, bool sel) {
             var it = new RadioMenuFlyoutItem { GroupName = "ConnOutboundGroup", Text = text, IsChecked = sel };
-            it.Click += (_, _) => { _outboundFilter = key; ReapplyCurrentSnapshot(); }; _outboundMenu.Items.Add(it);
+            it.Click += (_, _) => { _outboundFilter = key; ReapplyCurrentSnapshot(); };
+            _outboundMenu.Items.Add(it);
         }
         AddItem(en ? "All outbounds" : "全部出站节点", "", _outboundFilter.Length == 0);
         var snap = _lastRenderedSnap ?? Ctrl.Connections.LastSnapshot;
         IEnumerable<ConnectionItem> pool = snap == null ? []
             : (_viewMode == "closed" ? snap.ClosedRows : snap.Rows.Concat(snap.ClosedRows));
-        var outbounds = ConnectionAnalytics.CollectDistinctOutbounds(pool); var hasSel = _outboundFilter.Length == 0;
+        var (outbounds, hasSel) = (ConnectionAnalytics.CollectDistinctOutbounds(pool), _outboundFilter.Length == 0);
         if (outbounds.Count > 0) _outboundMenu.Items.Add(new MenuFlyoutSeparator());
         for (var i = 0; i < Min(32, outbounds.Count); i++) {
-            var (name, count) = outbounds[i]; var m = EqI(name, _outboundFilter); if (m) hasSel = true;
-            AddItem($"{CleanStrategyName(name, lang)} ({count})", name, m);
+            var (name, count) = outbounds[i]; var m = EqI(name, _outboundFilter);
+            if (m) hasSel = true; AddItem($"{CleanStrategyName(name, lang)} ({count})", name, m);
         }
         if (!hasSel && _outboundFilter.Length > 0) AddItem($"{CleanStrategyName(_outboundFilter, lang)} (0)", _outboundFilter, true);
     }
     private void ReapplyCurrentSnapshot() {
-        var lang = Lang; var en = lang == "en"; ApplyStaticLabels(lang);
+        var (lang, en) = (Lang, IsEn); ApplyStaticLabels(lang);
         if (!Ctrl.Core.IsRunning) ApplyStoppedState(en);
         else if ((_lastRenderedSnap ?? Ctrl.Connections.LastSnapshot) is { } snap) ApplySnapshotToUi(snap, en);
     }
-
     protected override void ApplyStaticLabels(string lang) {
         int active = _lastRenderedSnap?.TotalConnections ?? 0, closed = _lastRenderedSnap?.ClosedRows.Count ?? 0;
         var paused = PauseCmd.IsChecked == true;
         var key = $"{lang}|{ThemeKey}|{_viewMode}|{_netFilter}|{_routeFilter}|{_outboundFilter}|{_sortBy}|"
                 + $"{_sortDesc}|{_statsGroupBy}|{_statsIncludeClosed}|{paused}|{active}|{closed}";
         if (Eq(key, _lastLabelsKey)) return;
-        _lastLabelsKey = key; var en = lang == "en";
+        (_lastLabelsKey, var en) = (key, lang == "en");
         _syncViewModeBar([en ? $"Active ({active})" : $"活动连接 ({active})",
             en ? $"Closed ({closed})" : $"已关闭 ({closed})", en ? "Statistics" : "统计排行"], null);
         KpiLabels[0].Text = _viewMode switch {
             "closed" => en ? "Filtered / Closed" : "筛选 / 已关闭",
-            "stats" => en ? "Groups / Matched" : "分组数 / 匹配连接", _ => en ? "Filtered / Active" : "筛选 / 活动连接"
-        };
+            "stats" => en ? "Groups / Matched" : "分组数 / 匹配连接", _ => en ? "Filtered / Active" : "筛选 / 活动连接" };
         (KpiLabels[1].Text, KpiLabels[2].Text, KpiLabels[3].Text) = (en ? "TCP / UDP" : "TCP / UDP 会话",
             en ? "Download Speed / Total" : "实时 / 累计下载", en ? "Upload Speed / Total" : "实时 / 累计上传");
         (_kpiDownVal.Foreground, _kpiUpVal.Foreground) = (BrushOf(AccessibleSuccessColor()), BrushOf(AccessibleAccentColor()));
         SetSearchPlaceholder(SearchBox, I18n.T("conns.searchPlaceholder", lang));
         if (_viewMode == "stats") EnsureStatsUiBuilt();
         SetVis(_sortControls, _viewMode != "stats"); ApplyLoc(lang);
-        PauseCmd.Label = paused ? (en ? "Paused" : "已暂停") : (en ? "Pause" : "暂停");
+        SyncPauseCommandLabel(en);
         (ResetCmd.Label, _closeFilteredCmd.Label, _clearClosedCmd.Label, _closeAllCmd.Label) = (
             I18n.T("conns.reset", lang), I18n.T("conns.closeMatches", lang),
             en ? "Clear History" : "清空历史", I18n.T("conns.closeAll", lang));
         SetTip(_closeFilteredCmd, en ? "Disconnect only connections matching current filters" : "仅断开当前筛选出的匹配连接（不影响其他连接）");
         SetTip(_closeAllCmd, en ? "Disconnect all active connections (Alt+X)" : "断开当前全部活动连接 (Alt+X)");
     }
-
     private void ClearListsAndPools(bool trimPool = true) {
-        _currentLiveFiltered = []; _currentClosedFiltered = []; _currentStats = []; _filterScratch.Clear();
-        _lastRenderedSnap = null; _hasRenderedSig = false; _boundLiveCount = _boundClosedCount = _boundStatsCount = 0;
+        (_currentLiveFiltered, _currentClosedFiltered, _currentStats, _lastRenderedSnap, _hasRenderedSig) = ([], [], [], null, false);
+        _filterScratch.Clear(); _boundLiveCount = _boundClosedCount = _boundStatsCount = 0;
         if (!Initialized) return;
-        _liveRepeater.ItemsSource = null;
-        if (_closedRepeater != null) _closedRepeater.ItemsSource = null;
+        _liveRepeater.ItemsSource = null; if (_closedRepeater != null) _closedRepeater.ItemsSource = null;
         if (_statsRepeater != null) _statsRepeater.ItemsSource = null;
-        if (trimPool) { _rowFactory.TrimPool(); _closedRowFactory?.TrimPool(); _statsFactory?.TrimPool(); }
+        if (!trimPool) return;
+        _rowFactory.TrimPool(); _closedRowFactory?.TrimPool();
+        _statsFactory?.TrimPool();
     }
     internal async Task ExerciseSubTabRecyclingForTestAsync(Func<Task> settleAsync) {
         EnsureBuilt();
@@ -247,13 +260,15 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         var shrunk = MakeSnap(102, 2, 512, 2048);
         ApplySnapshotToUi(MakeSnap(101, 10, 1024, 4096), false); await settleAsync();
         ApplySnapshotToUi(shrunk, false); await settleAsync();
-        foreach (var m in (string[])["closed", "stats"]) { SetViewModeVisual(m, true); ApplySnapshotToUi(shrunk, false); await settleAsync(); }
-        SetViewModeVisual("live", true); ApplyStoppedState(false); await settleAsync();
+        foreach (var m in (string[])["closed", "stats"]) {
+            SetViewModeVisual(m, true); ApplySnapshotToUi(shrunk, false);
+            await settleAsync();
+        }
+        SetViewModeVisual("live", true); ApplyStoppedState(false);
+        await settleAsync();
     }
-
-    private static void ShowEmpty(Border host, ItemsRepeater rep, string msg) {
-        rep.MinHeight = 0; rep.Visibility = Collapsed; host.Child = MakeEmptyPanel(msg); host.Visibility = Visible;
-    }
+    private static void ShowEmpty(Border host, ItemsRepeater rep, string msg) =>
+        (rep.MinHeight, rep.Visibility, host.Child, host.Visibility) = (0, Collapsed, MakeEmptyPanel(msg), Visible);
     protected override void RenderInitialStateSync(string lang) {
         var en = lang == "en";
         if (!Ctrl.Core.IsRunning) ApplyStoppedState(en);
@@ -263,7 +278,8 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     }
     protected override void ApplyStoppedState(bool en) {
         SetText(KpiValues[0], "0"); SetText(KpiValues[1], "0 / 0");
-        SetText(_kpiDownVal, "↓ 0 B/s"); SetText(_kpiDownSub, "· 0 B"); SetText(_kpiUpVal, "↑ 0 B/s"); SetText(_kpiUpSub, "· 0 B");
+        SetText(_kpiDownVal, "↓ 0 B/s"); SetText(_kpiDownSub, "· 0 B");
+        SetText(_kpiUpVal, "↑ 0 B/s"); SetText(_kpiUpSub, "· 0 B");
         ClearListsAndPools();
         _closeAllSep.Visibility = _closeAllCmd.Visibility = _closeFilteredCmd.Visibility = _clearClosedCmd.Visibility = Collapsed;
         _closeAllCmd.IsEnabled = false;
@@ -271,7 +287,6 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         ShowEmpty(host, rep, en ? "Core is not running. Start it to inspect active connections." : "内核尚未运行，启动后可实时查看活动网络连接。");
         ApplyStaticLabels(en ? "en" : "zh");
     }
-
     private void ApplySnapshotToUi(ConnectionSnapshotView snap, bool en) {
         var q = SearchBox.Text.Trim();
         var sigHash = HashCode.Combine(HashCode.Combine(snap.Sequence, en, ThemeKey, _viewMode, q, _netFilter),
@@ -279,30 +294,30 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         if (_hasRenderedSig && ReferenceEquals(snap, _lastRenderedSnap) && sigHash == _lastFilterSigHash) return;
         (_hasRenderedSig, _lastRenderedSnap, _lastFilterSigHash, _lastRenderUtc) = (true, snap, sigHash, DateTimeOffset.UtcNow);
         ApplyStaticLabels(en ? "en" : "zh");
-
         var hasFilter = q.Length > 0 || _netFilter.Length > 0 || _routeFilter.Length > 0 || _outboundFilter.Length > 0;
-        SetVis(ResetCmd, hasFilter); SetVis(_closeAllSep, _viewMode == "live"); SetVis(_closeAllCmd, _viewMode == "live");
+        SetVis(ResetCmd, hasFilter); SetVis(_viewMode == "live", _closeAllSep, _closeAllCmd);
         _closeAllCmd.IsEnabled = true; SetVis(_clearClosedCmd, _viewMode == "closed" && snap.ClosedRows.Count > 0);
         SetText(_kpiDownVal, $"↓ {I18n.FormatRate(snap.TotalDownRate)}"); SetText(_kpiDownSub, $"· {I18n.FormatBytes(snap.Down)}");
         SetText(_kpiUpVal, $"↑ {I18n.FormatRate(snap.TotalUpRate)}"); SetText(_kpiUpSub, $"· {I18n.FormatBytes(snap.Up)}");
         var maxH = Max(160.0, LastViewportHeight - 210.0);
-
         if (_viewMode == "stats") {
             EnsureStatsUiBuilt(); _closeFilteredCmd.Visibility = Collapsed;
             var (groups, matched, tcp, udp) = ConnectionAnalytics.AggregateWithCounts(
                 snap.Rows, snap.ClosedRows, _statsIncludeClosed, _statsGroupBy, q, _netFilter, _routeFilter, _outboundFilter);
-            _currentStats = groups; SetText(KpiValues[0], $"{groups.Count} / {matched}"); SetText(KpiValues[1], $"{tcp} / {udp}");
-            var lang = en ? "en" : "zh";
+            (_currentStats, var lang) = (groups, en ? "en" : "zh");
+            SetText(KpiValues[0], $"{groups.Count} / {matched}"); SetText(KpiValues[1], $"{tcp} / {udp}");
             SyncRepeaterWithEmpty(_statsRepeater!, _statsEmptyHost!, groups.Count, ref _boundStatsCount, Min(groups.Count * 54.0, maxH),
-                en ? "No connections available to aggregate." : "暂无可供统计汇总的连接记录。",
-                (el, idx) => { if (el is StatsRowControl r && idx < _currentStats.Count) r.Bind(idx + 1, _currentStats[idx], _statsGroupBy, lang); });
+                en ? "No connections available to aggregate." : "暂无可供统计汇总的连接记录。", (el, idx) => {
+                    if (el is StatsRowControl r && idx < _currentStats.Count) r.Bind(idx + 1, _currentStats[idx], _statsGroupBy, lang);
+                });
             return;
         }
         var isClosed = _viewMode == "closed"; if (isClosed) EnsureClosedUiBuilt();
         var src = isClosed ? snap.ClosedRows : snap.Rows; IReadOnlyList<ConnectionItem> filtered = src;
         if (hasFilter) {
             _filterScratch.Clear();
-            foreach (var r in src) if (ConnectionAnalytics.MatchesFilters(r, q, _netFilter, _routeFilter, _outboundFilter)) _filterScratch.Add(r);
+            foreach (var r in src)
+                if (ConnectionAnalytics.MatchesFilters(r, q, _netFilter, _routeFilter, _outboundFilter)) _filterScratch.Add(r);
             filtered = _filterScratch;
         }
         var effSort = isClosed && _sortBy is "downRate" or "upRate" ? (_sortBy == "downRate" ? "downTotal" : "upTotal") : _sortBy;
@@ -320,21 +335,25 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             (el, idx) => { if (el is ConnectionRowControl r && idx < sorted.Count) r.Bind(sorted[idx], en, _lastRenderUtc); });
     }
     protected override async Task FetchAndApplyLiveAsync(int seq, bool en) {
-        ConnectionSnapshotView snap; try { snap = await Ctrl.Connections.GetSnapshotAsync(); } catch { return; }
+        ConnectionSnapshotView snap;
+        try { snap = await Ctrl.Connections.GetSnapshotAsync(); } catch { return; }
         if (seq != RefreshSeq || !IsPageActive) return;
         AdjustPollInterval(snap.TotalConnections > ConnectionSnapshotService.MaxUiConnections ? 2.0 : 1.0);
         ApplySnapshotToUi(snap, en);
     }
 
     private sealed class ConnectionRowContextMenu {
-        public readonly Action<string> FilterText; public readonly Func<ConnectionItem, Task> ShowDetails;
-        public readonly Func<string, Task> CloseConn; private readonly MenuFlyout _flyout;
+        public readonly Action<string> FilterText;
+        public readonly Func<ConnectionItem, Task> ShowDetails;
+        public readonly Func<string, Task> CloseConn;
+        private readonly MenuFlyout _flyout;
         private readonly (MenuFlyoutItem Item, Func<bool, string> Lbl, Func<bool> Vis)[] _entries;
         private readonly MenuFlyoutItem[] _hostRules = new MenuFlyoutItem[3], _procRules = new MenuFlyoutItem[3];
-        private readonly MenuFlyoutSubItem _ruleSub = new(); private readonly MenuFlyoutSeparator _ruleProcSep = new(), _closeSep = new();
-        private ConnectionItem? _conn; private bool _en, _canClose;
+        private readonly MenuFlyoutSubItem _ruleSub = new();
+        private readonly MenuFlyoutSeparator _ruleProcSep = new(), _closeSep = new();
+        private ConnectionItem? _conn;
+        private bool _en, _canClose;
         private string _host = "", _ep = "", _out = "", _co = "", _proc = "", _mType = "", _mVal = "";
-
         public ConnectionRowContextMenu(Action<string> onFilter, Action<string> onOut, Func<ConnectionItem, Task> onDetails,
             Func<string, string, string, Task> onRule, Action<string, string> onCopy, Func<string, Task> onClose) {
             (FilterText, ShowDetails, CloseConn) = (onFilter, onDetails, onClose);
@@ -354,8 +373,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
                 E(en => en ? $"Filter by Process ({_proc})" : $"仅看此进程 ({_proc})",
                     () => { if (_proc.Length > 0) onFilter(_proc); }, () => _proc.Length > 0),
                 E(en => en ? "Close Connection" : "断开此连接",
-                    () => { if (_conn is { ClosedAtUnixMs: 0, Id.Length: > 0 } c) _ = onClose(c.Id); }, () => _canClose)
-            ];
+                    () => { if (_conn is { ClosedAtUnixMs: 0, Id.Length: > 0 } c) _ = onClose(c.Id); }, () => _canClose)];
             string[] targets = ["proxy", "direct", "reject"];
             for (var i = 0; i < 3; i++) {
                 var t = targets[i];
@@ -363,21 +381,21 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
                 _procRules[i] = MakeMenuItem("", null, () => { if (_proc.Length > 0) _ = onRule("process_name", _proc, t); });
                 _ruleSub.Items.Add(_hostRules[i]);
             }
-            _ruleSub.Items.Add(_ruleProcSep); foreach (var p in _procRules) _ruleSub.Items.Add(p);
+            _ruleSub.Items.Add(_ruleProcSep);
+            foreach (var p in _procRules) _ruleSub.Items.Add(p);
             var it = Array.ConvertAll(_entries, static x => x.Item);
             _flyout = MakeFlyout(FlyoutPlacementMode.Bottom, it[0], new MenuFlyoutSeparator(), it[1], it[2], it[3], it[4],
                 new MenuFlyoutSeparator(), it[5], it[6], it[7], new MenuFlyoutSeparator(), _ruleSub, _closeSep, it[8]);
         }
         public void Show(ConnectionRowControl row, FrameworkElement target, ContextRequestedEventArgs args) {
             if (row.BoundConn is not { } conn) return;
-            var en = row.BoundIsEn; (_conn, _en) = (conn, en);
+            (_conn, _en) = (conn, row.BoundIsEn); var en = _en;
             (_host, _out, _proc) = (ConnectionAnalytics.GetHostOrIp(conn),
                 ConnectionAnalytics.GetPrimaryOutbound(conn), ConnectionAnalytics.GetProcessName(conn));
-            _ep = string.IsNullOrEmpty(conn.Metadata.DestinationPort) ? _host : $"{_host}:{conn.Metadata.DestinationPort}";
-            _co = CleanStrategyName(_out, en ? "en" : "zh"); _canClose = conn.ClosedAtUnixMs == 0 && !string.IsNullOrEmpty(conn.Id);
+            (_ep, _co, _canClose) = (string.IsNullOrEmpty(conn.Metadata.DestinationPort) ? _host : $"{_host}:{conn.Metadata.DestinationPort}",
+                CleanStrategyName(_out, en ? "en" : "zh"), conn.ClosedAtUnixMs == 0 && !string.IsNullOrEmpty(conn.Id));
             foreach (var (item, lbl, vis) in _entries) { item.Text = lbl(en); SetVis(item, vis()); }
-            _ruleSub.Text = en ? "Add Local Routing Rule" : "添加本地分流规则";
-            var kind = "";
+            (_ruleSub.Text, var kind) = (en ? "Add Local Routing Rule" : "添加本地分流规则", "");
             if (ConnectionAnalytics.IsDomainHost(conn.Metadata.Host, out var dom))
                 (_mType, _mVal, kind) = ("domain_suffix", dom, en ? "Domain" : "域名后缀");
             else if (ConnectionAnalytics.TryNormalizeIp(conn.Metadata.DestinationIp, out var ip) && ip != null)
@@ -387,11 +405,10 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             bool hasHost = _mVal.Length > 0, hasProc = _proc.Length > 0;
             for (var i = 0; i < 3; i++) {
                 _hostRules[i].Text = hasHost ? $"{kind} → {tLbl[i]} ({_mVal})" : ""; SetVis(_hostRules[i], hasHost);
-                _procRules[i].Text = hasProc ? $"{(en ? "Process" : "进程规则")} → {tLbl[i]} ({_proc})" : "";
-                SetVis(_procRules[i], hasProc);
+                _procRules[i].Text = hasProc ? $"{(en ? "Process" : "进程规则")} → {tLbl[i]} ({_proc})" : ""; SetVis(_procRules[i], hasProc);
             }
-            SetVis(_ruleProcSep, hasHost && hasProc); SetVis(_ruleSub, hasHost || hasProc); SetVis(_closeSep, _canClose);
-            ShowContextFlyoutAt(_flyout, target, args);
+            SetVis(_ruleProcSep, hasHost && hasProc); SetVis(_ruleSub, hasHost || hasProc);
+            SetVis(_closeSep, _canClose); ShowContextFlyoutAt(_flyout, target, args);
         }
     }
 
@@ -402,12 +419,15 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             _ruleText = Txt(size: 11.5, subtle: true, ellipsis: true),
             _chainText = Align(Txt(size: 12, ellipsis: true), HAlign.Right),
             _trafficText = Align(Txt(size: 11, subtle: true, mono: true), HAlign.Right);
-        private readonly Button _actionBtn; private readonly FontIcon _actionIcon = FluentIcon("\uE711", 10);
-        private ConnectionItem? _boundConn; private string _boundHost = "";
+        private readonly Button _actionBtn;
+        private readonly FontIcon _actionIcon = FluentIcon("\uE711", 10);
+        private ConnectionItem? _boundConn;
+        private string _boundHost = "";
         private (string Id, bool Closed, bool En, int Theme) _boundKey = ("", false, false, -1);
-        private long _lastDurSec = -1; private (long D, long U, long Dr, long Ur, long C) _lastTraffic = (-1, -1, -1, -1, -1);
-        internal ConnectionItem? BoundConn => _boundConn; internal bool BoundIsEn => _boundKey.En;
-
+        private long _lastDurSec = -1;
+        private (long D, long U, long Dr, long Ur, long C) _lastTraffic = (-1, -1, -1, -1, -1);
+        internal ConnectionItem? BoundConn => _boundConn;
+        internal bool BoundIsEn => _boundKey.En;
         public ConnectionRowControl(Action<string> onFilter, Func<ConnectionItem, Task> onDetails, Func<string, Task> onClose,
             Action<ConnectionRowControl, FrameworkElement, ContextRequestedEventArgs> onCtx) {
             StyleCardPanel(this, new(10, 6, 10, 6), 6);
@@ -416,7 +436,8 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             _actionBtn.Click += async (_, _) => {
                 if (_boundKey.Closed) { if (_boundConn is { } c) await onDetails(c); return; }
                 if (_boundKey.Id.Length == 0) return;
-                _actionBtn.IsEnabled = false; try { await onClose(_boundKey.Id); } finally { _actionBtn.IsEnabled = true; }
+                _actionBtn.IsEnabled = false;
+                try { await onClose(_boundKey.Id); } finally { _actionBtn.IsEnabled = true; }
             };
             InitCols(this, "1.35*,1*,Auto", 12,
                 VStack(2, HStack(6, _routeBadge, _netBadge, _closedBadge, _hostBtn, _durationText), _ruleText),
@@ -427,13 +448,12 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             var isClosed = conn.ClosedAtUnixMs > 0; var key = (conn.Id, isClosed, en, ThemeKey);
             var staticChanged = _boundKey != key; (_boundConn, _boundKey) = (conn, key);
             if (staticChanged) {
-                _lastDurSec = -1; _lastTraffic = (-1, -1, -1, -1, -1);
-                var lang = en ? "en" : "zh"; _boundHost = ConnectionAnalytics.GetHostOrIp(conn);
+                (_lastDurSec, _lastTraffic, _boundHost) = (-1, (-1, -1, -1, -1, -1), ConnectionAnalytics.GetHostOrIp(conn));
+                var lang = en ? "en" : "zh";
                 var (rLbl, rTone) = ConnectionAnalytics.ClassifyRoute(conn) switch {
-                    "direct" => ("DIRECT", "pass"), "reject" => ("REJECT", "fail"), _ => ("PROXY", "accent")
-                };
-                _routeBadge.Set(rLbl, rTone);
-                var net = conn.Metadata.Network.ToUpperInvariant(); _netBadge.Set(net, Eq(net, "UDP") ? "warn" : "indigo");
+                    "direct" => ("DIRECT", "pass"), "reject" => ("REJECT", "fail"), _ => ("PROXY", "accent") };
+                _routeBadge.Set(rLbl, rTone); var net = conn.Metadata.Network.ToUpperInvariant();
+                _netBadge.Set(net, Eq(net, "UDP") ? "warn" : "indigo");
                 if (isClosed) _closedBadge.Set(en ? "CLOSED" : "已关闭", "neutral"); _closedBadge.SetVisible(isClosed);
                 var ep = string.IsNullOrEmpty(conn.Metadata.DestinationPort) ? _boundHost : $"{_boundHost}:{conn.Metadata.DestinationPort}";
                 (_hostBtn.Content, _actionIcon.Glyph) = (ep, isClosed ? "\uE946" : "\uE711");
@@ -451,7 +471,8 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             var durSec = ConnectionAnalytics.GetDurationSeconds(conn, nowUtc);
             if (durSec != _lastDurSec) { _lastDurSec = durSec; SetText(_durationText, ConnectionAnalytics.FormatDuration(durSec)); }
             var cur = (conn.Download, conn.Upload, conn.DownloadRate, conn.UploadRate, conn.ClosedAtUnixMs);
-            if (cur == _lastTraffic) return; _lastTraffic = cur;
+            if (cur == _lastTraffic) return;
+            _lastTraffic = cur;
             string dStr = I18n.FormatBytes(conn.Download), uStr = I18n.FormatBytes(conn.Upload);
             var closedAt = isClosed ? DateTimeOffset.FromUnixTimeMilliseconds(conn.ClosedAtUnixMs).ToLocalTime().ToString("HH:mm:ss") : "";
             var downPart = conn.DownloadRate > 0 ? $"↓ {I18n.FormatRate(conn.DownloadRate)} ({dStr})" : $"↓ {dStr}";
@@ -460,8 +481,8 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
                 : conn.DownloadRate > 0 || conn.UploadRate > 0 ? $"{downPart} · {upPart}" : $"↓ {dStr} · ↑ {uStr}");
         }
         public void Clear() {
-            _boundConn = null; _boundHost = ""; _boundKey = ("", false, false, -1);
-            _lastDurSec = -1; _lastTraffic = (-1, -1, -1, -1, -1); _actionBtn.IsEnabled = true;
+            (_boundConn, _boundHost, _boundKey) = (null, "", ("", false, false, -1));
+            (_lastDurSec, _lastTraffic, _actionBtn.IsEnabled) = (-1, (-1, -1, -1, -1, -1), true);
         }
     }
 
@@ -473,7 +494,6 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         private readonly ColumnDefinition _shareFillCol, _shareEmptyCol;
         private readonly Border _shareFill;
         private ConnectionGroupStat? _boundStat;
-
         public StatsRowControl(Action<ConnectionGroupStat> onDrillDown) {
             (HorizontalAlignment, HorizontalContentAlignment, Padding, CornerRadius) =
                 (HAlign.Stretch, HAlign.Stretch, new(12, 8, 12, 8), new(8));
@@ -485,7 +505,8 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
                 Align(HStack(10, _speedText, _bytesText, _pctText), HAlign.Right)), _shareTrack);
         }
         public void Bind(int rank, ConnectionGroupStat stat, string groupBy, string lang) {
-            var en = lang == "en"; _boundStat = stat; _rankBadge.Set($"#{rank}", rank <= 3 ? "accent" : "neutral");
+            (_boundStat, var en) = (stat, lang == "en");
+            _rankBadge.Set($"#{rank}", rank <= 3 ? "accent" : "neutral");
             var label = string.IsNullOrWhiteSpace(stat.DisplayName) ? groupBy switch {
                 "process" => en ? "(Unknown Process)" : "(未知进程)", "rule" => en ? "(Unmatched)" : "(无规则)",
                 _ => en ? "(Unknown)" : "(未知)" } : (groupBy == "outbound" ? CleanStrategyName(stat.DisplayName, lang) : stat.DisplayName);
@@ -499,8 +520,9 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
                 SetText(_speedText, $"↓ {I18n.FormatRate(stat.DownloadRate)} · ↑ {I18n.FormatRate(stat.UploadRate)}");
                 _speedText.Foreground = BrushOf(AccessibleSuccessColor());
             }
-            var bytesStr = $"↓ {I18n.FormatBytes(stat.Download)} · ↑ {I18n.FormatBytes(stat.Upload)}"; SetText(_bytesText, bytesStr);
-            var ratio = Clamp(stat.TrafficShare, 0.0, 1.0); SetText(_pctText, $"{ratio * 100.0:0.0}%");
+            var bytesStr = $"↓ {I18n.FormatBytes(stat.Download)} · ↑ {I18n.FormatBytes(stat.Upload)}";
+            var ratio = Clamp(stat.TrafficShare, 0.0, 1.0);
+            SetText(_bytesText, bytesStr); SetText(_pctText, $"{ratio * 100.0:0.0}%");
             (_shareTrack.Background, _shareFill.Background) = (DividerBrush(), BrushOf(AccessibleAccentColor()));
             SetVis(_shareFill, ratio > 0.0005); SetProportionalTrack(_shareFillCol, _shareEmptyCol, ratio);
             SetTip(this, en ? $"Click to filter connections for {label}" : $"点击下钻查看「{label}」的连接明细");

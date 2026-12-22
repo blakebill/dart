@@ -26,8 +26,10 @@ public sealed partial class RulesView : ShellPageBase {
     private static readonly (string Key, string Zh, string En)[] RuleTargetOptions =
         [("proxy", "代理", "Proxy"), ("direct", "直连", "Direct"), ("reject", "拒绝", "Reject")];
 
-    private SelectorBar _tabBar = null!; private SelectorBarItem[] _tabItems = null!;
-    private Action<string[]?, string?> _syncTabBar = null!; private Action<UIElement, int, bool> _navigateSubTab = null!;
+    private SelectorBar _tabBar = null!;
+    private SelectorBarItem[] _tabItems = null!;
+    private Action<string[]?, string?> _syncTabBar = null!;
+    private Action<UIElement, int, bool> _navigateSubTab = null!;
     private string _activeSubTab = "local", _crsTargetValue = "proxy", _liveTargetFilter = "", _lastFilterQuery = "", _cachedRulesDataKey = "";
     private readonly BadgeSlot _summaryBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly AppBarButton _addLocalCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Add), "N", id: "RulesAddLocalButton"),
@@ -42,10 +44,15 @@ public sealed partial class RulesView : ShellPageBase {
     private readonly HashSet<string> _togglingLocalRuleIds = new(StringComparer.Ordinal);
     private bool _isCompactWidth, _hasAuthoritativeLiveRules;
     private StackPanel? _remotePane, _remoteList, _livePane, _liveListStack;
-    private Button? _loadMoreRulesBtn; private AutoSuggestBox? _ruleSearch; private TextBlock? _loadMoreRulesLbl; private Border? _liveEmptyHost;
-    private List<RuleDisplayItem> _cachedRules = []; private IReadOnlyList<RuleDisplayItem> _filteredRules = [];
+    private Button? _loadMoreRulesBtn;
+    private AutoSuggestBox? _ruleSearch;
+    private TextBlock? _loadMoreRulesLbl;
+    private Border? _liveEmptyHost;
+    private List<RuleDisplayItem> _cachedRules = [];
+    private IReadOnlyList<RuleDisplayItem> _filteredRules = [];
     private int _cachedRulesVer, _lastFilterVer = -1, _lastLocalHash, _lastRemoteHash, _visibleLiveLimit = InitialLiveRuleWindow;
-    private byte _liveTargetCatId = 255, _lastFilterCatId = 255; private int? _authoritativeTotalRuleCount;
+    private byte _liveTargetCatId = 255, _lastFilterCatId = 255;
+    private int? _authoritativeTotalRuleCount;
 
     public override string TabKey => "rules";
     protected override bool UseHostScrollHook => true;
@@ -75,20 +82,17 @@ public sealed partial class RulesView : ShellPageBase {
         (_tabBar, _tabItems, _syncTabBar) = CreateSelectorBar([("local", "\uE8A5"), ("remote", "\uE753"), ("live", "\uE721")],
             "local", (k, idx) => ActivateSubTab(k, idx, false, false));
         Id(_tabBar, "RulesSubTabBar");
-        _addLocalCmd.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
-        _addLocalCmd.KeyboardAccelerators.Add(new() { Key = VirtualKey.N, Modifiers = VirtualKeyModifiers.Control });
-        _addLocalCmd.Click += async (_, _) => await RunSafe(async () => {
-            await AD.ShowLocalRuleDialogAsync(XamlRoot, Ctrl, null); await ReloadAfterMutationAsync();
-        });
-        _routeTestCmd.Click += async (_, _) => await RunSafe(() => AD.ShowRouteInspectorDialogAsync(XamlRoot, Ctrl));
-        _refreshCmd.Click += async (_, _) => await RunSafe(() => RefreshAsync(true));
+        AddHiddenAccelerator(_addLocalCmd, VirtualKey.N, VirtualKeyModifiers.Control);
+        OnClickSafe(_addLocalCmd, async () => { await AD.ShowLocalRuleDialogAsync(XamlRoot, Ctrl, null); await ReloadAfterMutationAsync(); });
+        OnClickSafe(_routeTestCmd, () => AD.ShowRouteInspectorDialogAsync(XamlRoot, Ctrl));
+        OnClickSafe(_refreshCmd, () => RefreshAsync(true));
         var (topHeaderGrid, applyHeaderW) = CreateReflowCommandHeader(_tabBar, _summaryBadge,
             CreateCommandBar(_addLocalCmd, _addLocalSep, _routeTestCmd, _refreshCmd), 680);
-        OnWidth(applyHeaderW); AddTo(_localPane, _localInfoBar, _localList);
+        OnWidth(applyHeaderW);
+        AddTo(_localPane, _localInfoBar, _localList);
         var (subTabFrame, navSubTab) = CreateSubTabFrame(_localPane, 0); _navigateSubTab = navSubTab;
         Content = VStack(8, MakePanel(topHeaderGrid, new(10, 2, 6, 2)), subTabFrame);
     }
-
     private void PrepareActiveSubTabSync(bool resetLiveWindow) {
         if (_activeSubTab == "remote") EnsureRemotePaneBuilt();
         else if (_activeSubTab == "live") { EnsureLivePaneBuilt(); EnsureLiveRulesSeededSync(); }
@@ -96,60 +100,73 @@ public sealed partial class RulesView : ShellPageBase {
         if (_activeSubTab == "live") FilterLiveRules(resetLiveWindow);
     }
     private void ActivateSubTab(string key, int idx, bool suppressAnim, bool forceLiveFetch) {
-        _activeSubTab = key; if (suppressAnim) _syncTabBar(null, key);
-        SetVis(_addLocalCmd, key == "local"); SetVis(_addLocalSep, key == "local");
-        PrepareActiveSubTabSync(suppressAnim || _activeLiveRows.Count == 0); SubTransitionTick = Environment.TickCount64;
+        _activeSubTab = key;
+        if (suppressAnim) _syncTabBar(null, key);
+        SetVis(key == "local", _addLocalCmd, _addLocalSep);
+        PrepareActiveSubTabSync(suppressAnim || _activeLiveRows.Count == 0);
+        SubTransitionTick = Environment.TickCount64;
         _navigateSubTab(key switch { "remote" => _remotePane!, "live" => _livePane!, _ => _localPane }, idx, suppressAnim);
         if (key == "live" && !_hasAuthoritativeLiveRules) _ = RunSafe(() => RefreshAsync(forceLiveFetch));
     }
     private Task ReloadAfterMutationAsync() {
-        SetCachedRules([]); _cachedRulesDataKey = ""; _hasAuthoritativeLiveRules = false; _authoritativeTotalRuleCount = null;
+        SetCachedRules([]);
+        (_cachedRulesDataKey, _hasAuthoritativeLiveRules, _authoritativeTotalRuleCount) = ("", false, null);
         return RefreshAsync(true);
     }
     private async Task ConfirmDeleteAndReloadAsync(bool en, string tEn, string tZh, string mEn, string mZh, Func<Task> removeAsync) {
         if (!await ConfirmDeleteAsync(XamlRoot, en, tEn, tZh, mEn, mZh)) return;
         await removeAsync(); await ReloadAfterMutationAsync();
     }
+    private LocalRuleRecord? FindLocalRule(string id) => Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == id);
+    private CustomRuleSetMetadata? FindRemoteRuleSet(string id) => Ctrl.Store.ListCustomRuleSets().FirstOrDefault(x => x.Id == id);
+
     private void EnsureRemotePaneBuilt() {
         if (_remotePane != null) return;
         TextBox crsName = CreateCompactTextBox(160), crsUrl = CreateCompactTextBox();
         var (crsTarget, syncCrsTarget) = CreateLocalizedComboBox(RuleTargetOptions, _crsTargetValue, v => _crsTargetValue = v, 120);
         var crsAddBtn = MakeBtn(fontSize: 13, accent: true, minWidth: 92, padding: new(14, 0, 14, 0));
-        crsAddBtn.Click += async (_, _) => await RunSafe(async () => {
+        OnClickSafe(crsAddBtn, async () => {
             await Ctrl.AddRemoteRuleSetAsync(crsName.Text, crsUrl.Text, _crsTargetValue);
             crsName.Text = crsUrl.Text = ""; await ReloadAfterMutationAsync();
-        }, crsAddBtn);
+        }, disableSelf: true);
         var crsForm = new Grid { ColumnSpacing = 8, RowSpacing = 8, Children = { crsName, crsUrl, crsTarget, crsAddBtn } };
         void ApplyLayout(double w) {
-            var c = w < 680; SetCols(crsForm, c ? "1*,Auto" : "176,1*,Auto,Auto", c ? 2 : 0);
-            SetPos(crsName, 0, 0); SetPos(crsUrl, c ? 1 : 0, c ? 0 : 1); SetPos(crsTarget, 0, c ? 1 : 2); SetPos(crsAddBtn, c ? 1 : 0, c ? 1 : 3);
+            var c = w < 680;
+            SetCols(crsForm, c ? "1*,Auto" : "176,1*,Auto,Auto", c ? 2 : 0);
+            SetPos(crsName, 0, 0); SetPos(crsUrl, c ? 1 : 0, c ? 0 : 1);
+            SetPos(crsTarget, 0, c ? 1 : 2); SetPos(crsAddBtn, c ? 1 : 0, c ? 1 : 3);
         }
-        OnWidth(w => { var c = w < 680; if (c != _isCompactWidth) { _isCompactWidth = c; ApplyLayout(w); } });
+        OnWidth(w => { if ((w < 680) is var c && c != _isCompactWidth) { _isCompactWidth = c; ApplyLayout(w); } });
         OnLoc((lang, en) => {
-            crsName.PlaceholderText = I18n.T("subs.namePlaceholder", lang); SetName(crsName, crsName.PlaceholderText);
-            crsUrl.PlaceholderText = en ? "Remote rule-set URL..." : "远程规则集 URL..."; SetName(crsUrl, crsUrl.PlaceholderText);
-            SetName(crsTarget, en ? "Target action" : "目标策略"); syncCrsTarget(en, null); crsAddBtn.Content = I18n.T("subs.addBtn", lang);
+            SetPlaceholder(crsName, I18n.T("subs.namePlaceholder", lang));
+            SetPlaceholder(crsUrl, en ? "Remote rule-set URL..." : "远程规则集 URL...");
+            SetName(crsTarget, en ? "Target action" : "目标策略");
+            syncCrsTarget(en, null); crsAddBtn.Content = I18n.T("subs.addBtn", lang);
         });
-        _remoteList = new() { Spacing = 6 }; _remotePane = VStack(8, MakePanel(crsForm, new(12, 8, 12, 8), layer: true), _remoteList);
-        _isCompactWidth = LastViewportWidth < 680; ApplyLayout(LastViewportWidth); ApplyStaticLabels(Lang);
+        (_remoteList, _isCompactWidth) = (new() { Spacing = 6 }, LastViewportWidth < 680);
+        _remotePane = VStack(8, MakePanel(crsForm, new(12, 8, 12, 8), layer: true), _remoteList);
+        ApplyLayout(LastViewportWidth); ApplyStaticLabels(Lang);
     }
     private void EnsureLivePaneBuilt() {
         if (_livePane != null) return;
         _ruleSearch = Id(CreateSearchBox("搜索域名、CIDR、规则类型或出站..."), "RulesLiveSearchBox");
-        _ruleSearch.TextChanged += (_, _) => FilterLiveRules(true); _ruleSearch.QuerySubmitted += (_, _) => FilterLiveRules(true);
+        _ruleSearch.TextChanged += (_, _) => FilterLiveRules(true);
+        _ruleSearch.QuerySubmitted += (_, _) => FilterLiveRules(true);
         var (liveTargetBar, _, syncLiveBar) = CreateSelectorBar([("", null), ("proxy", null), ("direct", null), ("reject", null)],
             _liveTargetFilter, (key, _) => {
                 (_liveTargetFilter, _liveTargetCatId) = (key, key switch { "proxy" => 0, "direct" => 1, "reject" => 2, _ => (byte)255 });
                 FilterLiveRules(true);
             });
-        var (liveToolbar, applyLiveW) = CreateReflowHeaderBar(_ruleSearch, liveTargetBar, 680, 10, 6); OnWidth(applyLiveW);
+        var (liveToolbar, applyLiveW) = CreateReflowHeaderBar(_ruleSearch, liveTargetBar, 680, 10, 6);
+        OnWidth(applyLiveW);
         OnLoc((_, en) => {
             SetSearchPlaceholder(_ruleSearch, en ? "Search domain, process, or rule..." : "搜索域名、进程名或规则...");
             syncLiveBar([en ? "All" : "全部", en ? "Proxy" : "代理", en ? "Direct" : "直连", en ? "Reject" : "拒绝"], null);
         });
         _liveListStack = new() { Spacing = 4 };
-        _loadMoreRulesBtn = Align(MakeCompactIconLabelButton<Button>("\uE74B", null, out _loadMoreRulesLbl), HAlign.Center);
-        _loadMoreRulesBtn.Visibility = Collapsed; _loadMoreRulesBtn.Click += (_, _) => ExpandLiveRulesWindow();
+        (_loadMoreRulesBtn = Align(MakeCompactIconLabelButton<Button>("\uE74B", null, out _loadMoreRulesLbl), HAlign.Center))
+            .Visibility = Collapsed;
+        _loadMoreRulesBtn.Click += (_, _) => ExpandLiveRulesWindow();
         _liveEmptyHost = new() { Visibility = Collapsed, MinHeight = Clamp(LastViewportHeight - 180, 96, 360) };
         _livePane = VStack(8, MakePanel(liveToolbar, new(10, 4, 10, 4)), _liveEmptyHost, _liveListStack, _loadMoreRulesBtn);
         applyLiveW(LastViewportWidth); ApplyStaticLabels(Lang);
@@ -162,62 +179,79 @@ public sealed partial class RulesView : ShellPageBase {
         SetTip(_addLocalCmd, en ? "New Local Rule (Ctrl+N)" : "新建本地分流规则 (Ctrl+N)");
         _localInfoBar.Message = en ? "Custom rules take highest priority for routing specific apps, domains, or IPs."
                                    : "自定义规则具有最高优先级，可为指定应用、域名或 IP 配置分流策略。";
-        ApplyLoc(lang); SetVis(_addLocalCmd, _activeSubTab == "local"); SetVis(_addLocalSep, _activeSubTab == "local");
+        ApplyLoc(lang);
+        SetVis(_activeSubTab == "local", _addLocalCmd, _addLocalSep);
     }
 
     private string ComputeLiveRulesDataKey(AppSettings s) =>
         $"{Ctrl.Store.ActiveSubId}|{Ctrl.Store.StoreMutationVersion}|{Ctrl.Core.IsRunning}|{s.UseBuiltinRules}|{s.BlockQuic}|{s.ClashMode}";
     private void SetCachedRules(List<RuleDisplayItem> items) { _cachedRules = items; _cachedRulesVer++; }
     private void EnsureLiveRulesSeededSync() {
-        var s = Ctrl.Store.GetSettings(); var dataKey = ComputeLiveRulesDataKey(s);
+        var s = Ctrl.Store.GetSettings();
+        var dataKey = ComputeLiveRulesDataKey(s);
         if (_cachedRules.Count > 0 && Eq(_cachedRulesDataKey, dataKey)) return;
         (_cachedRulesDataKey, _hasAuthoritativeLiveRules, _authoritativeTotalRuleCount) = (dataKey, false, null);
-        const int cap = 80; var seed = new List<RuleDisplayItem>(cap);
+        const int cap = 80;
+        var seed = new List<RuleDisplayItem>(cap);
         void AddRaw(string raw) { if (seed.Count < cap && !string.IsNullOrWhiteSpace(raw)) seed.Add(ParseRawRuleLine(seed.Count + 1, raw)); }
-        if (s.ClashMode == "block") { AddRaw("MATCH,REJECT"); SetCachedRules(seed); return; }
+        if (s.ClashMode == "block") {
+            AddRaw("MATCH,REJECT"); SetCachedRules(seed);
+            return;
+        }
         foreach (var lan in AppConstants.PrivateLanRules) AddRaw(lan);
-        foreach (var line in LocalRulesEngine.BuildRuleLines(Ctrl.Store.ListLocalRules())) { if (seed.Count >= cap) break; AddRaw(line); }
+        foreach (var line in LocalRulesEngine.BuildRuleLines(Ctrl.Store.ListLocalRules())) {
+            if (seed.Count >= cap) break;
+            AddRaw(line);
+        }
         foreach (var crs in Ctrl.Store.GetAllHydratedCustomRuleSets(enabledOnly: true))
             for (var i = 0; i < crs.Rules.Count && seed.Count < cap; i++) AddRaw(crs.Rules[i]);
         var hasGeo = FileUtils.IsValidFletchGeoFile(Ctrl.Core.FletchGeoDataPath);
         if (s.BlockQuic && hasGeo) AddRaw("AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn)))),REJECT");
         var subRules = Ctrl.Store.GetSubscription(Ctrl.Store.ActiveSubId)?.ClashRules;
         if (s.UseBuiltinRules || subRules is not { Count: > 0 }) {
-            if (hasGeo) { AddRaw("GEOSITE,category-ads-all,REJECT"); AddRaw("GEOSITE,cn,DIRECT"); AddRaw("GEOIP,CN,DIRECT"); }
+            if (hasGeo) foreach (var r in (string[])["GEOSITE,category-ads-all,REJECT", "GEOSITE,cn,DIRECT", "GEOIP,CN,DIRECT"]) AddRaw(r);
             AddRaw($"MATCH,{AppConstants.ProxyGroup}");
         } else {
             var finalRule = $"MATCH,{AppConstants.ProxyGroup}";
             for (var i = 0; i < subRules.Count && seed.Count < cap; i++) {
-                var raw = subRules[i]; if (string.IsNullOrWhiteSpace(raw)) continue;
-                if (raw.TrimStart().StartsWith("MATCH,", StringComparison.OrdinalIgnoreCase)) finalRule = raw.Trim(); else AddRaw(raw);
+                var raw = subRules[i];
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                if (raw.TrimStart().StartsWith("MATCH,", StringComparison.OrdinalIgnoreCase)) finalRule = raw.Trim();
+                else AddRaw(raw);
             }
             AddRaw(finalRule);
         }
         SetCachedRules(seed);
     }
     private async Task<(List<RuleDisplayItem> Items, bool IsLive)> LoadAuthoritativeLiveRulesAsync() {
-        var items = new List<RuleDisplayItem>(); var live = Ctrl.Core.IsRunning;
+        var (items, live) = (new List<RuleDisplayItem>(), Ctrl.Core.IsRunning);
         if (live) try {
             var liveRules = await Ctrl.Api.GetLiveRulesAsync();
             if (liveRules.Count > 0) items = [.. liveRules.Select((r, i) => new RuleDisplayItem(i + 1, r.Type, r.Payload, r.Proxy))];
         } catch { }
         if (items.Count == 0) try {
             var (_, built) = await Ctrl.BuildCurrentConfigInternalAsync();
-            items = [.. built.Rules.Select((r, i) => ParseRawRuleLine(i + 1, r))]; live = false;
+            (items, live) = ([.. built.Rules.Select((r, i) => ParseRawRuleLine(i + 1, r))], false);
         } catch { }
         return (items, live);
     }
     private void CommitAuthoritativeRules(List<RuleDisplayItem> items, string dataKey, string lang, bool live) {
-        SetCachedRules(items); (_cachedRulesDataKey, _hasAuthoritativeLiveRules, _authoritativeTotalRuleCount) = (dataKey, true, items.Count);
+        SetCachedRules(items);
+        (_cachedRulesDataKey, _hasAuthoritativeLiveRules, _authoritativeTotalRuleCount) = (dataKey, true, items.Count);
         RenderStoreRulesSync(lang, items.Count, live);
     }
     private async Task RefreshAsync(bool forceImmediate = false) {
-        if (!Initialized || !IsPageActive) return; var seq = ++RefreshSeq;
+        if (!Initialized || !IsPageActive) return;
+        var seq = ++RefreshSeq;
         if (!await WaitEntranceSettleAsync(seq, skip: forceImmediate || !IsInEntranceSettle)) return;
-        var s = Ctrl.Store.GetSettings(); string lang = s.Language, dataKey = ComputeLiveRulesDataKey(s); ApplyStaticLabels(lang);
+        var s = Ctrl.Store.GetSettings();
+        string lang = s.Language, dataKey = ComputeLiveRulesDataKey(s);
+        ApplyStaticLabels(lang);
         if (_activeSubTab == "live") {
-            var (items, live) = await LoadAuthoritativeLiveRulesAsync(); if (seq != RefreshSeq || !IsPageActive) return;
-            CommitAuthoritativeRules(items, dataKey, lang, live); FilterLiveRules(false); return;
+            var (items, live) = await LoadAuthoritativeLiveRulesAsync();
+            if (seq != RefreshSeq || !IsPageActive) return;
+            CommitAuthoritativeRules(items, dataKey, lang, live); FilterLiveRules(false);
+            return;
         }
         RenderStoreRulesSync(lang, _authoritativeTotalRuleCount, Ctrl.Core.IsRunning);
         if ((!_hasAuthoritativeLiveRules || !Eq(_cachedRulesDataKey, dataKey)) && !App.CurrentApp.IsUiSelfTestMode) {
@@ -226,22 +260,26 @@ public sealed partial class RulesView : ShellPageBase {
         }
     }
     private void RenderStoreRulesSync(string lang, int? totalOverride, bool isLive) {
-        var en = lang == "en"; var localRules = Ctrl.Store.ListLocalRules(); var remoteSets = Ctrl.Store.ListCustomRuleSets();
+        var (en, localRules, remoteSets) = (lang == "en", Ctrl.Store.ListLocalRules(), Ctrl.Store.ListCustomRuleSets());
         var total = totalOverride ?? (Ctrl.Store.GetSubscription(Ctrl.Store.ActiveSubId)?.ClashRules.Count ?? 0);
         var unit = isLive && _activeSubTab == "live" ? "live" : "rules";
         _summaryBadge.Set(en ? $"{localRules.Count} local · {remoteSets.Count} sets · {total} {unit}"
                              : $"本地 {localRules.Count} 组 · 远程集 {remoteSets.Count} 个 · {total} 条规则", isLive ? "pass" : "accent");
         if (_activeSubTab == "local") {
-            var hc = new HashCode(); hc.Add(HashCode.Combine(lang, ThemeKey, localRules.Count));
+            var hc = new HashCode();
+            hc.Add(HashCode.Combine(lang, ThemeKey, localRules.Count));
             foreach (var r in localRules) {
                 hc.Add(HashCode.Combine(r.Id, r.Name, r.Enabled, r.Mode, r.MatchType, r.Target));
-                foreach (var x in r.Rules) hc.Add(x); foreach (var x in r.Values) hc.Add(x);
+                foreach (var x in r.Rules) hc.Add(x);
+                foreach (var x in r.Values) hc.Add(x);
             }
             SyncStaticList(_localList, localRules, hc.ToHashCode(), ref _lastLocalHash,
                 en ? "No custom rules yet. Click New Rule above to create one." : "暂无自定义规则，点击右上角「新建规则」即可创建。",
                 lr => BuildLocalRuleCard(lr, lang, en));
         } else if (_activeSubTab == "remote") {
-            EnsureRemotePaneBuilt(); var hc = new HashCode(); hc.Add(HashCode.Combine(lang, ThemeKey, remoteSets.Count));
+            EnsureRemotePaneBuilt();
+            var hc = new HashCode();
+            hc.Add(HashCode.Combine(lang, ThemeKey, remoteSets.Count));
             foreach (var r in remoteSets) {
                 hc.Add(HashCode.Combine(r.Id, r.Name, r.Enabled, r.AutoUpdateMinutes, r.Target, r.Count, r.Url, r.Error));
                 hc.Add(HashCode.Combine(r.MetadataRevision, r.ContentRevision, r.UpdatedAt));
@@ -252,61 +290,30 @@ public sealed partial class RulesView : ShellPageBase {
         }
     }
 
-    private SplitButton MakeRuleSplit(string label, string name, MenuFlyout menu, Func<Control, Task> onClick) {
-        var b = new SplitButton { Content = label, Flyout = menu }; SetName(b, $"{label} {name}");
-        b.Click += async (_, _) => await onClick(b); return b;
+    private static SplitButton MakeRuleSplit(string label, string name, MenuFlyout menu, Func<Control, Task> onClick) {
+        var b = new SplitButton { Content = label, Flyout = menu };
+        SetName(b, $"{label} {name}"); b.Click += async (_, _) => await onClick(b);
+        return b;
     }
     private UIElement BuildLocalRuleCard(LocalRuleRecord lr, string lang, bool en) {
-        var count = lr.Mode == "text" ? lr.Rules.Count : lr.Values.Count; var ruleId = lr.Id;
-        var suppressToggle = false;
-        var sw = MakeToggleSwitch(lr.Enabled, en ? $"Enable {lr.Name}" : $"启用 {lr.Name}");
-        sw.Toggled += async (_, _) => {
-            if (suppressToggle) return;
-            var want = sw.IsOn;
-            if (!_togglingLocalRuleIds.Add(ruleId)) {
-                suppressToggle = true;
-                try { sw.IsOn = Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId)?.Enabled ?? !want; }
-                finally { suppressToggle = false; }
-                return;
-            }
-            sw.IsEnabled = false;
-            try {
-                if (Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId) is not { } cur) {
-                    await ReloadAfterMutationAsync(); return;
-                }
+        var (count, ruleId) = (lr.Mode == "text" ? lr.Rules.Count : lr.Values.Count, lr.Id);
+        var sw = CreateGuardedToggle(lr.Enabled, en ? $"Enable {lr.Name}" : $"启用 {lr.Name}", _togglingLocalRuleIds, ruleId,
+            () => FindLocalRule(ruleId)?.Enabled, async want => {
+                if (FindLocalRule(ruleId) is not { } cur) { await ReloadAfterMutationAsync(); return; }
                 if (cur.Enabled == want) return;
                 cur.Enabled = want;
-                await Ctrl.SaveLocalRuleAsync(cur);
-                await ReloadAfterMutationAsync();
-            } catch (OperationSupersededException) {
-                var auth = Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId);
-                suppressToggle = true;
-                try { if (auth != null) sw.IsOn = auth.Enabled; } finally { suppressToggle = false; }
-            } catch (Exception ex) {
-                var auth = Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId);
-                suppressToggle = true;
-                try { sw.IsOn = auth?.Enabled ?? !want; } finally { suppressToggle = false; }
-                Ctrl.RaiseToast(ex.Message, true);
-            } finally {
-                _togglingLocalRuleIds.Remove(ruleId);
-                sw.IsEnabled = true;
-            }
-        };
+                await Ctrl.SaveLocalRuleAsync(cur); await ReloadAfterMutationAsync();
+            }, Ctrl);
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight, MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl,
             async () => {
-                if (Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId) is not { } cur) {
-                    await ReloadAfterMutationAsync(); return;
-                }
+                if (FindLocalRule(ruleId) is not { } cur) { await ReloadAfterMutationAsync(); return; }
                 var curCount = cur.Mode == "text" ? cur.Rules.Count : cur.Values.Count;
                 await ConfirmDeleteAndReloadAsync(en, "Delete Custom Rule", "删除自定义规则",
                     $"Delete custom rule '{cur.Name}' ({curCount} entries)?",
-                    $"确定要删除自定义规则「{cur.Name}」（共 {curCount} 条）吗？",
-                    () => Ctrl.RemoveLocalRuleAsync(ruleId));
+                    $"确定要删除自定义规则「{cur.Name}」（共 {curCount} 条）吗？", () => Ctrl.RemoveLocalRuleAsync(ruleId));
             }, danger: true));
         var splitEdit = MakeRuleSplit(I18n.T("subs.edit", lang), lr.Name, menu, _ => RunSafe(async () => {
-            if (Ctrl.Store.ListLocalRules().FirstOrDefault(x => x.Id == ruleId) is not { } cur) {
-                await ReloadAfterMutationAsync(); return;
-            }
+            if (FindLocalRule(ruleId) is not { } cur) { await ReloadAfterMutationAsync(); return; }
             await AD.ShowLocalRuleDialogAsync(XamlRoot, Ctrl, cur); await ReloadAfterMutationAsync();
         }));
         var preview = lr.Mode == "text" ? string.Join(" · ", lr.Rules.Take(3)) : string.Join(" · ", lr.Values.Take(4));
@@ -317,15 +324,11 @@ public sealed partial class RulesView : ShellPageBase {
         var crsId = crs.Id;
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight,
             MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl, async () => {
-                if (Ctrl.Store.ListCustomRuleSets().FirstOrDefault(x => x.Id == crsId) is not { } cur) {
-                    await ReloadAfterMutationAsync(); return;
-                }
+                if (FindRemoteRuleSet(crsId) is not { } cur) { await ReloadAfterMutationAsync(); return; }
                 await AD.ShowRemoteRuleDialogAsync(XamlRoot, Ctrl, cur); await ReloadAfterMutationAsync();
             }), new MenuFlyoutSeparator(),
             MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl, async () => {
-                if (Ctrl.Store.ListCustomRuleSets().FirstOrDefault(x => x.Id == crsId) is not { } cur) {
-                    await ReloadAfterMutationAsync(); return;
-                }
+                if (FindRemoteRuleSet(crsId) is not { } cur) { await ReloadAfterMutationAsync(); return; }
                 await ConfirmDeleteAndReloadAsync(en, "Delete Remote Rule-Set", "删除远程规则集",
                     $"Delete remote rule-set '{cur.Name}'?", $"确定要删除远程规则集「{cur.Name}」吗？",
                     () => Ctrl.RemoveRemoteRuleSetAsync(crsId));
@@ -350,8 +353,10 @@ public sealed partial class RulesView : ShellPageBase {
         r.Payload.Contains(q, StringComparison.OrdinalIgnoreCase) ||
         r.TypeUpper.Contains(q, StringComparison.OrdinalIgnoreCase) || r.Target.Contains(q, StringComparison.OrdinalIgnoreCase);
     private void FilterLiveRules(bool resetWindow = false) {
-        EnsureLivePaneBuilt(); if (resetWindow) _visibleLiveLimit = InitialLiveRuleWindow;
-        var q = _ruleSearch!.Text.Trim(); var catId = _liveTargetCatId; bool hasCat = catId != 255, hasQ = q.Length > 0;
+        EnsureLivePaneBuilt();
+        if (resetWindow) _visibleLiveLimit = InitialLiveRuleWindow;
+        var (q, catId) = (_ruleSearch!.Text.Trim(), _liveTargetCatId);
+        bool hasCat = catId != 255, hasQ = q.Length > 0;
         if (!hasCat && !hasQ) _filteredRules = _cachedRules;
         else if (_cachedRulesVer == _lastFilterVer && catId == _lastFilterCatId && hasQ &&
                  _lastFilterQuery.Length > 0 && q.StartsWith(_lastFilterQuery, StringComparison.OrdinalIgnoreCase)) {
@@ -365,31 +370,37 @@ public sealed partial class RulesView : ShellPageBase {
             foreach (var r in _cachedRules) if ((!hasCat || r.CategoryId == catId) && (!hasQ || MatchesQuery(r, q))) _filteredScratch.Add(r);
             _filteredRules = _filteredScratch;
         }
-        (_lastFilterVer, _lastFilterCatId, _lastFilterQuery) = (_cachedRulesVer, catId, q); RenderLiveRulesWindow();
+        (_lastFilterVer, _lastFilterCatId, _lastFilterQuery) = (_cachedRulesVer, catId, q);
+        RenderLiveRulesWindow();
     }
     private void ExpandLiveRulesWindow() {
         if (_livePane == null || _visibleLiveLimit >= _filteredRules.Count) return;
-        _visibleLiveLimit = Min(_filteredRules.Count, _visibleLiveLimit + LiveRuleExpandStep); RenderLiveRulesWindow();
+        _visibleLiveLimit = Min(_filteredRules.Count, _visibleLiveLimit + LiveRuleExpandStep);
+        RenderLiveRulesWindow();
     }
     private void ReleaseLiveRowsToPool() {
         _liveListStack?.Children.Clear();
         foreach (var row in _activeLiveRows) { row.ResetForPool(); if (_liveRowPool.Count < MaxLiveRowPool) _liveRowPool.Push(row); }
-        _activeLiveRows.Clear(); if (_loadMoreRulesBtn != null) _loadMoreRulesBtn.Visibility = Collapsed;
+        _activeLiveRows.Clear();
+        if (_loadMoreRulesBtn != null) _loadMoreRulesBtn.Visibility = Collapsed;
     }
     private void RenderLiveRulesWindow() {
-        if (_livePane == null || _liveListStack == null || _liveEmptyHost == null || _loadMoreRulesBtn == null || _loadMoreRulesLbl == null) return;
-        var lang = Lang; var en = lang == "en";
+        if (_livePane == null || _liveListStack == null || _liveEmptyHost == null
+            || _loadMoreRulesBtn == null || _loadMoreRulesLbl == null) return;
+        var (lang, en) = (Lang, IsEn);
         if (_filteredRules.Count == 0) {
-            ReleaseLiveRowsToPool(); _liveListStack.Visibility = Collapsed;
-            _liveEmptyHost.Child = MakeEmptyPanel(en ? "No matching rules found." : "未找到匹配当前筛选条件的规则。");
-            _liveEmptyHost.Visibility = Visible; return;
+            ReleaseLiveRowsToPool();
+            (_liveListStack.Visibility, _liveEmptyHost.Child, _liveEmptyHost.Visibility) =
+                (Collapsed, MakeEmptyPanel(en ? "No matching rules found." : "未找到匹配当前筛选条件的规则。"), Visible);
+            return;
         }
-        _liveEmptyHost.Visibility = Collapsed; _liveListStack.Visibility = Visible;
+        (_liveEmptyHost.Visibility, _liveListStack.Visibility) = (Collapsed, Visible);
         int target = Min(_filteredRules.Count, _visibleLiveLimit), shared = Min(target, _activeLiveRows.Count);
         for (var i = 0; i < shared; i++) _activeLiveRows[i].Bind(_filteredRules[i], lang);
         for (var i = _activeLiveRows.Count; i < target; i++) {
             var row = _liveRowPool.Count > 0 ? _liveRowPool.Pop() : new LiveRuleRowControl();
-            row.Bind(_filteredRules[i], lang); _activeLiveRows.Add(row); _liveListStack.Children.Add(row);
+            row.Bind(_filteredRules[i], lang);
+            _activeLiveRows.Add(row); _liveListStack.Children.Add(row);
         }
         while (_activeLiveRows.Count > target) {
             var last = _activeLiveRows.Count - 1; var row = _activeLiveRows[last];
@@ -403,12 +414,13 @@ public sealed partial class RulesView : ShellPageBase {
     }
 
     private sealed class RuleDisplayItem(int index, string type, string payload, string target) {
-        public int Index { get; } = index; public string TypeUpper { get; } = type.ToUpperInvariant();
-        public string Payload { get; } = payload; public string Target { get; } = target;
+        public int Index { get; } = index;
+        public string TypeUpper { get; } = type.ToUpperInvariant();
+        public string Payload { get; } = payload;
+        public string Target { get; } = target;
         public byte CategoryId { get; } = target.Trim().ToLowerInvariant() switch
             { "direct" => 1, "reject" or "reject-drop" or "block" => 2, _ => 0 };
     }
-
     private sealed partial class LiveRuleRowControl : Grid {
         private readonly TextBlock _idxText = Txt(size: 11, subtle: true, mono: true),
             _payloadText = Txt(size: 12.5, mono: true, ellipsis: true);

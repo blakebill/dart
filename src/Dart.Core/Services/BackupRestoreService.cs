@@ -24,7 +24,7 @@ public sealed class BackupRestoreService(
     AppStore store, BackupService backups, TransactionJournal transactions,
     RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker,
     ProfileActivationService activation, SubscriptionNodeService subNodes, RuleService rules,
-    BackupRestoreServiceHooks? hooks = null) {
+    BackupRestoreServiceHooks? hooks = null) : MutationServiceBase(hooks?.Host) {
     private readonly AppStore _store = store ?? throw new ArgumentNullException(nameof(store));
     private readonly BackupService _backups = backups ?? throw new ArgumentNullException(nameof(backups));
     private readonly TransactionJournal _transactions = transactions ?? throw new ArgumentNullException(nameof(transactions));
@@ -36,29 +36,18 @@ public sealed class BackupRestoreService(
     private readonly RuleService _rules = rules ?? throw new ArgumentNullException(nameof(rules));
     private readonly BackupRestoreServiceHooks _hooks = hooks ?? new();
 
-    private bool IsEn => _hooks.Host?.IsEnglish ?? true;
-    private string Msg(string en, string zh) => IsEn ? en : zh;
     private bool IsCoreProcessRunning => _runtime.IsCoreProcessRunning;
     private bool HasEffectiveActiveProfile => _activation.GetEffectiveActiveProfileId() != null;
-    private void Log(string msg) => _hooks.Host?.Log(msg);
-    private void MarkSavedPendingStartIfStopped() => _hooks.Host?.MarkSavedPendingStartIfStopped();
-    private void RefreshRecoverySummarySnapshot() => _hooks.Host?.RefreshRecoverySummary();
-    private void RaiseStateChanged() => _hooks.Host?.RaiseStateChanged();
-    private long BeginTxLog(string op, string? resourceId = null) => _hooks.Host?.BeginTxLog(op, resourceId) ?? 0;
-    private void EndTxLog(long txId, string op, OperationResultStatus status, long elapsedMs, string? detail = null) =>
-        _hooks.Host?.EndTxLog(txId, op, status, elapsedMs, detail);
 
     public Task<string?> RestoreSelectedBackupAsync(string token, CancellationToken ct = default) => _runtime.RunLifecycleAsync(async opCt => {
-        var logTxId = BeginTxLog("RestoreBackup"); var sw = Stopwatch.StartNew(); var txLogged = false;
+        var (logTxId, sw, txLogged) = (BeginTxLog("RestoreBackup"), Stopwatch.StartNew(), false);
         try {
             var prepared = await CA(Task.Run(() => _backups.PrepareRestore(token), opCt));
             var (wasRun, wasSys, prevActive) = (_runtime.ActiveOrIntended, _runtime.HasSystemProxy, _store.ActiveSubId);
             _subNodes.CancelSubscriptionRefreshes();
             _rules.CancelCrsRefreshes();
             await CA(_runtime.CancelAuxLanesAsync());
-            var expectedTargetActive = prepared.Document.Data.ActiveSub is { Length: > 0 } a
-                && prepared.Document.Data.Subscriptions.Any(s => s?.Id == a)
-                ? a : prepared.Document.Data.Subscriptions.FirstOrDefault()?.Id;
+            var expectedTargetActive = AppStore.ResolveRestoredActiveSubId(prepared.Document.Data);
             var expectedTargetManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(prepared.Document.Data).ToToken();
             var prevManifest = BackupManifestVerifier.ComputeFromStore(_store).ManifestToken;
             var protectedFiles = _store.GetReferencedPayloadFiles();
@@ -82,8 +71,7 @@ public sealed class BackupRestoreService(
                     if (recEx != null) {
                         Try(() => _transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
                         _runtime.RuntimeState = CoreRuntimeState.Faulted;
-                        var errMsg = Msg(
-                            $"Backup restore failed and restarting the previous core also failed: {recEx.Message}",
+                        var errMsg = Msg($"Backup restore failed and restarting the previous core also failed: {recEx.Message}",
                             $"备份恢复失败，且重新启动原内核也失败：{recEx.Message}");
                         _applyTracker.SetState(RuntimeConsistencyState.Unknown, errMsg);
                         txScope.Dispose();
@@ -92,17 +80,15 @@ public sealed class BackupRestoreService(
                         EndTxLog(logTxId, "RestoreBackup",
                             OperationResultStatus.FailedWithRecoveryRequired, sw.ElapsedMilliseconds, recEx.Message);
                         txLogged = true;
-                        throw new OperationRecoveryException(
-                            errMsg, OperationResultStatus.FailedWithRecoveryRequired, commitEx, recEx);
+                        throw new OperationRecoveryException(errMsg, OperationResultStatus.FailedWithRecoveryRequired, commitEx, recEx);
                     }
-                    if (wasRun)
-                        _applyTracker.MarkRolledBack(Msg("Backup restore failed; previous session restored.", "备份恢复失败，已恢复原运行状态。"));
+                    if (wasRun) _applyTracker.MarkRolledBack(
+                        Msg("Backup restore failed; previous session restored.", "备份恢复失败，已恢复原运行状态。"));
                     Try(() => _transactions.Complete(jRec.TransactionId));
                     txScope.Dispose();
                     RefreshRecoverySummarySnapshot();
                     RaiseStateChanged();
-                    EndTxLog(logTxId, "RestoreBackup",
-                        OperationResultStatus.FailedAndRolledBack, sw.ElapsedMilliseconds, commitEx.Message);
+                    EndTxLog(logTxId, "RestoreBackup", OperationResultStatus.FailedAndRolledBack, sw.ElapsedMilliseconds, commitEx.Message);
                     txLogged = true;
                     throw;
                 }
@@ -114,7 +100,10 @@ public sealed class BackupRestoreService(
                     if (HasEffectiveActiveProfile) {
                         try { await CA(_hooks.StartCoreUnlockedAsync(opCt, !r.EnableTun && r.AutoSetSystemProxy)); }
                         catch (Exception sx) {
-                            if (!IsCoreProcessRunning) { _runtime.CoreIntended = false; _runtime.RuntimeState = CoreRuntimeState.Faulted; }
+                            if (!IsCoreProcessRunning) {
+                                _runtime.CoreIntended = false;
+                                _runtime.RuntimeState = CoreRuntimeState.Faulted;
+                            }
                             startErr = HasText(sx.Message) ? sx.Message : "Core failed to start after backup restore.";
                             _applyTracker.SetState(RuntimeConsistencyState.SavedNotApplied, startErr);
                         }

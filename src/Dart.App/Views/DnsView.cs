@@ -16,20 +16,21 @@ namespace Dart.App.Views;
 public sealed partial class DnsView : LivePollingPageBase {
     private static readonly (string Key, string Zh, string En)[] SrcOpts = [
         ("", "全部来源", "All Sources"), ("fake-ip", "Fake-IP", "Fake-IP"), ("cache", "缓存命中", "Cache Hit"),
-        ("upstream", "上游解析", "Upstream"), ("hosts", "Hosts", "Hosts"), ("error", "解析失败", "Error")
-    ];
+        ("upstream", "上游解析", "Upstream"), ("hosts", "Hosts", "Hosts"), ("error", "解析失败", "Error")];
     private static readonly (string Key, string Zh, string En)[] TypeOpts = [
-        ("", "全部类型", "All Types"), ("A", "A", "A"), ("AAAA", "AAAA", "AAAA"), ("HTTPS", "HTTPS", "HTTPS"), ("HOST", "HOST", "HOST")
-    ];
+        ("", "全部类型", "All Types"), ("A", "A", "A"), ("AAAA", "AAAA", "AAAA"), ("HTTPS", "HTTPS", "HTTPS"), ("HOST", "HOST", "HOST")];
 
     private readonly AppBarButton _clearListCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Clear), "L"),
         _clearCacheCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Refresh), "D", id: "DnsClearCacheButton");
     private readonly Border _emptyHost = new() { Visibility = Collapsed };
     private readonly List<DnsRecordItem> _filterScratch = [];
-    private ItemsRepeater _rowsRepeater = null!; private PooledElementFactory _rowFactory = null!;
+    private ItemsRepeater _rowsRepeater = null!;
+    private PooledElementFactory _rowFactory = null!;
     private IReadOnlyList<DnsRecordItem> _filtered = [];
     private string _srcFilter = "", _typeFilter = "", _lastLabelsKey = "";
-    private int _boundCount, _lastSigHash; private bool _hasSig; private DnsRecordsSnapshot? _lastSnap;
+    private int _boundCount, _lastSigHash;
+    private bool _hasSig;
+    private DnsRecordsSnapshot? _lastSnap;
 
     public override string TabKey => "dns";
     protected override TimeSpan BasePollInterval => TimeSpan.FromSeconds(2.5);
@@ -47,10 +48,11 @@ public sealed partial class DnsView : LivePollingPageBase {
             v => { _srcFilter = v; ApplyFilterOrRefresh(); }, accessKey: "S");
         var (typeDrop, syncType) = CreateLocalizedRadioDropDown("DnsTypeGroup", TypeOpts, "",
             v => { _typeFilter = v; ApplyFilterOrRefresh(); }, accessKey: "T");
-
         _clearListCmd.Click += async (_, _) => {
             await RunSafe(async () => {
-                await Ctrl.Api.ClearDnsRecordsAsync(); Ctrl.LastDnsSnapshot = null; await RefreshLiveAsync(true);
+                await Ctrl.Api.ClearDnsRecordsAsync();
+                Ctrl.LastDnsSnapshot = null;
+                await RefreshLiveAsync(true);
             }, _clearListCmd);
             _clearListCmd.IsEnabled = Ctrl.Core.IsRunning && (_lastSnap?.Supported ?? true);
         };
@@ -68,13 +70,13 @@ public sealed partial class DnsView : LivePollingPageBase {
             CreateCommandBar(PauseCmd, ResetCmd, _clearListCmd, _clearCacheCmd), 680, 8, 8);
         OnWidth(applyW);
         (_rowsRepeater, _rowFactory) = CreatePooledRepeater(
-            () => new DnsRowControl(d => SearchBox.Text = d, t => CopyTextWithToast(t, Ctrl, "Copied DNS record.", "已复制 DNS 记录。")),
+            () => new DnsRowControl(d => SearchBox.Text = d, t => CopyWithToast(t, "Copied DNS record.", "已复制 DNS 记录。")),
             (row, idx) => { if (idx >= 0 && idx < _filtered.Count) row.Bind(_filtered[idx], IsEn); }, r => r.Clear(), 4, 16);
         Content = VStack(8, KpiGrid, MakePanel(toolbar, new(10, 2, 6, 2)), _emptyHost, _rowsRepeater);
     }
-
     private void ResetViewState() {
-        _filtered = []; _filterScratch.Clear(); _lastSnap = null; _hasSig = false; _boundCount = 0;
+        (_filtered, _lastSnap, _hasSig, _boundCount) = ([], null, false, 0);
+        _filterScratch.Clear();
         if (Initialized) { _rowsRepeater.ItemsSource = null; _rowFactory?.TrimPool(); }
     }
     protected override void RenderInitialStateSync(string lang) {
@@ -86,23 +88,28 @@ public sealed partial class DnsView : LivePollingPageBase {
     }
     private async Task FlushAsync(Func<Task<bool>> fn, string okEn, string okZh, string failEn, string failZh) {
         await RunSafe(async () => {
-            var ok = await fn(); Toast(ok ? okEn : failEn, ok ? okZh : failZh, !ok); await RefreshLiveAsync(true);
+            var ok = await fn();
+            Toast(ok ? okEn : failEn, ok ? okZh : failZh, !ok);
+            await RefreshLiveAsync(true);
         }, _clearCacheCmd);
         _clearCacheCmd.IsEnabled = Ctrl.Core.IsRunning;
     }
     private void ApplyFilterOrRefresh() {
-        if (!Initialized || !IsPageActive) return; ApplyStaticLabels(Lang);
-        if (_lastSnap != null && Ctrl.Core.IsRunning) ApplySnapshotToUi(_lastSnap, IsEn); else _ = RefreshLiveAsync(false);
+        if (!Initialized || !IsPageActive) return;
+        ApplyStaticLabels(Lang);
+        if (_lastSnap != null && Ctrl.Core.IsRunning) ApplySnapshotToUi(_lastSnap, IsEn);
+        else _ = RefreshLiveAsync(false);
     }
     protected override void ApplyStaticLabels(string lang) {
-        var paused = PauseCmd.IsChecked == true; var key = $"{lang}|{ThemeKey}|{_srcFilter}|{_typeFilter}|{paused}";
-        if (Eq(key, _lastLabelsKey)) return; _lastLabelsKey = key; var en = lang == "en";
+        var key = $"{lang}|{ThemeKey}|{_srcFilter}|{_typeFilter}|{PauseCmd.IsChecked == true}";
+        if (Eq(key, _lastLabelsKey)) return;
+        (_lastLabelsKey, var en) = (key, lang == "en");
         string[] kpi = en ? ["Filtered / Records", "DNS Cache", "Fake-IP Pool", "Queries / Cache Rate"]
                           : ["筛选 / 记录数", "DNS 缓存条目", "Fake-IP 映射池", "累计解析 / 缓存命中"];
         for (var i = 0; i < 4; i++) KpiLabels[i].Text = kpi[i];
         (KpiValues[1].Foreground, KpiValues[2].Foreground) = (BrushOf(AccessibleSuccessColor()), BrushOf(AccessibleAccentColor()));
         SetSearchPlaceholder(SearchBox, T("dns.searchPlaceholder")); ApplyLoc(lang);
-        PauseCmd.Label = paused ? (en ? "Paused" : "已暂停") : (en ? "Pause" : "暂停");
+        SyncPauseCommandLabel(en);
         (ResetCmd.Label, _clearListCmd.Label, _clearCacheCmd.Label) = (T("dns.reset"), T("dns.clearList"), T("dns.clearCache"));
         SetTip(PauseCmd, en ? "Pause / resume live refresh" : "暂停 / 恢复实时刷新");
         SetTip(_clearListCmd, en ? "Clear displayed DNS query history" : "清空当前显示的 DNS 查询记录");
@@ -110,22 +117,25 @@ public sealed partial class DnsView : LivePollingPageBase {
     }
     protected override void ApplyStoppedState(bool en) {
         for (var i = 0; i < 4; i++) SetText(KpiValues[i], "0");
-        _clearCacheCmd.IsEnabled = _clearListCmd.IsEnabled = false; ResetViewState();
+        _clearCacheCmd.IsEnabled = _clearListCmd.IsEnabled = false;
+        ResetViewState();
         ShowEmpty(en ? "Core is not running. Start it to inspect live DNS queries and flush caches."
                      : "内核尚未运行，启动后可查看实时 DNS 解析记录并手动刷新 DNS / Fake-IP 缓存。");
     }
     private void ApplySnapshotToUi(DnsRecordsSnapshot snap, bool en) {
-        _clearCacheCmd.IsEnabled = true; _clearListCmd.IsEnabled = snap.Supported;
+        (_clearCacheCmd.IsEnabled, _clearListCmd.IsEnabled) = (true, snap.Supported);
         if (!snap.Supported) {
-            _hasSig = false; _lastSnap = snap; ResetCmd.Visibility = Collapsed; _filtered = [];
+            (_hasSig, _lastSnap, ResetCmd.Visibility, _filtered) = (false, snap, Collapsed, []);
             for (var i = 0; i < 4; i++) SetText(KpiValues[i], "—");
-            ShowEmpty(en ? "Live DNS history requires a newer Fletch Core version." : "当前内核版本暂不支持导出实时 DNS 记录，请更新 Fletch 内核。"); return;
+            ShowEmpty(en ? "Live DNS history requires a newer Fletch Core version." : "当前内核版本暂不支持导出实时 DNS 记录，请更新 Fletch 内核。");
+            return;
         }
         var q = SearchBox.Text.Trim();
         var hash = HashCode.Combine(HashCode.Combine(en, ThemeKey, q, _srcFilter, _typeFilter, snap.Records.Count),
             snap.Records.Count > 0 ? snap.Records[0].Id : 0L, snap.CacheCount, snap.FakeIpCount,
             snap.TotalQueries, snap.CacheHits, snap.FakeIpEnabled, snap.FakeIpHits);
-        if (_hasSig && hash == _lastSigHash) return; (_hasSig, _lastSigHash, _lastSnap) = (true, hash, snap);
+        if (_hasSig && hash == _lastSigHash) return;
+        (_hasSig, _lastSigHash, _lastSnap) = (true, hash, snap);
         var hasFilter = q.Length > 0 || _srcFilter.Length > 0 || _typeFilter.Length > 0;
         if (!hasFilter) _filtered = snap.Records;
         else {
@@ -145,8 +155,10 @@ public sealed partial class DnsView : LivePollingPageBase {
             (el, idx) => { if (el is DnsRowControl row && idx < _filtered.Count) row.Bind(_filtered[idx], en); });
     }
     protected override async Task FetchAndApplyLiveAsync(int seq, bool en) {
-        DnsRecordsSnapshot snap; try { snap = await Ctrl.Api.GetDnsRecordsAsync(); } catch { return; }
-        Ctrl.LastDnsSnapshot = snap; if (seq != RefreshSeq || !IsPageActive) return;
+        DnsRecordsSnapshot snap;
+        try { snap = await Ctrl.Api.GetDnsRecordsAsync(); } catch { return; }
+        Ctrl.LastDnsSnapshot = snap;
+        if (seq != RefreshSeq || !IsPageActive) return;
         AdjustPollInterval(2.5); ApplySnapshotToUi(snap, en);
     }
 
@@ -157,7 +169,8 @@ public sealed partial class DnsView : LivePollingPageBase {
             _answer = Align(Txt(size: 12, mono: true, ellipsis: true), HAlign.Right),
             _latency = Align(Txt(size: 11, subtle: true, mono: true), HAlign.Right);
         private readonly Button _copyBtn = MakeIconButton("\uE8C8", out _, 11, 28);
-        private DnsRecordItem? _item; private (long Id, bool En, int Theme) _boundKey = (-1, false, -1);
+        private DnsRecordItem? _item;
+        private (long Id, bool En, int Theme) _boundKey = (-1, false, -1);
         private static string FmtAns(IReadOnlyList<string> a, bool en) => a.Count > 0 ? string.Join(", ", a) : (en ? "(empty)" : "无记录");
 
         public DnsRowControl(Action<string> onFilterDomain, Action<string> onCopy) {
@@ -168,21 +181,20 @@ public sealed partial class DnsView : LivePollingPageBase {
                 Align(VCenter(2, _answer, _latency), HAlign.Right), _copyBtn);
         }
         public void Bind(DnsRecordItem item, bool en) {
-            var key = (item.Id, en, ThemeKey); if (_boundKey == key && ReferenceEquals(_item, item)) return;
+            var key = (item.Id, en, ThemeKey);
+            if (_boundKey == key && ReferenceEquals(_item, item)) return;
             (_item, _boundKey) = (item, key);
             var (lbl, tone) = item.Source.Trim().ToLowerInvariant() switch {
                 "fake-ip" or "fakeip" => ("FAKE-IP", "teal"), "suppressed" => (en ? "SKIP" : "已拦截", "neutral"),
                 "cache" => ("CACHE", "pass"), "hosts" => ("HOSTS", "indigo"), "direct" => ("DIRECT", "pass"),
                 "proxy-server" or "proxy-policy" => ("NODE", "accent"), "policy" => ("POLICY", "accent"),
-                "fallback" => ("FALLBACK", "warn"), "system" => ("SYSTEM", "neutral"), "error" => ("ERROR", "fail"), _ => ("DNS", "accent")
-            };
+                "fallback" => ("FALLBACK", "warn"), "system" => ("SYSTEM", "neutral"), "error" => ("ERROR", "fail"), _ => ("DNS", "accent") };
             _srcBadge.Set(lbl, tone);
             var qt = string.IsNullOrWhiteSpace(item.Qtype) ? "A" : item.Qtype.ToUpperInvariant();
             _typeBadge.Set(qt, qt switch { "AAAA" => "teal", "HTTPS" or "SVCB" => "warn", "HOST" => "neutral", _ => "indigo" });
             _domainBtn.Content = item.Domain;
             var t = DateTimeOffset.TryParse(item.Time, out var dto) ? dto.ToLocalTime().ToString("HH:mm:ss") : item.Time;
-            SetText(_meta, string.IsNullOrEmpty(item.Upstream) ? t : $"{t} · {item.Upstream}");
-            SetText(_answer, FmtAns(item.Answers, en));
+            SetText(_meta, string.IsNullOrEmpty(item.Upstream) ? t : $"{t} · {item.Upstream}"); SetText(_answer, FmtAns(item.Answers, en));
             var lat = item.LatencyMs <= 0 ? "< 1 ms" : $"{item.LatencyMs} ms";
             SetText(_latency, item.Cached ? (en ? $"{lat} · Cached" : $"{lat} · 缓存") : lat);
             SetA11y(_copyBtn, en ? $"Copy {item.Domain}" : $"复制 {item.Domain} 解析记录");

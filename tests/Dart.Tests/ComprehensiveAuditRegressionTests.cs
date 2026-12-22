@@ -2,10 +2,12 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
+using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Xunit;
@@ -4837,6 +4839,906 @@ public sealed class ComprehensiveAuditRegressionTests : IDisposable
             Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
             Assert.True(Volatile.Read(ref stateChangedCount) >= 1);
             ctrl.Runtime.ForceCoreRunningForTest = false;
+        }
+    }
+
+    private sealed class LoopbackMockClashApiServer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts;
+        private readonly Task _loopTask;
+
+        public int Port { get; }
+
+        public LoopbackMockClashApiServer()
+        {
+            _listener = new TcpListener(IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            _loopTask = Task.Run(RunLoopAsync);
+        }
+
+        private async Task RunLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await _listener.AcceptTcpClientAsync(_cts.Token); }
+                catch { break; }
+                _ = Task.Run(() => HandleClientAsync(client), CancellationToken.None);
+            }
+        }
+
+        private async Task HandleClientAsync(TcpClient client)
+        {
+            using (client)
+            await using (var stream = client.GetStream())
+            {
+                try
+                {
+                    var (requestLine, _) = await ReadHttpRequestAsync(stream, _cts.Token);
+                    if (string.IsNullOrEmpty(requestLine)) return;
+
+                    var parts = requestLine.Split(' ');
+                    var method = parts.Length > 0 ? parts[0] : "GET";
+                    var path = parts.Length > 1 ? parts[1] : "/";
+
+                    int statusCode;
+                    string statusText;
+                    string responseBody;
+
+                    if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                        path.StartsWith("/traffic", StringComparison.Ordinal))
+                    {
+                        await Task.Delay(250, _cts.Token);
+                        (statusCode, statusText, responseBody) = (200, "OK", "{\"up\":0,\"down\":0}\n");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.StartsWith("/connections", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"uploadTotal":0,"downloadTotal":0,"connections":[]}""");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.StartsWith("/configs", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"mode":"rule"}""");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.Contains("/delay?", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"delay":25}""");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.Equals("/proxies", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"proxies":{"DIRECT":{"name":"DIRECT","type":"Direct"}}}""");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.StartsWith("/proxies/", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"name":"Proxy","type":"Selector","now":"DIRECT","all":["DIRECT"]}""");
+                    }
+                    else if (method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                             path.StartsWith("/rules", StringComparison.Ordinal))
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", """{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}""");
+                    }
+                    else if (method.Equals("PUT", StringComparison.OrdinalIgnoreCase) ||
+                             method.Equals("PATCH", StringComparison.OrdinalIgnoreCase) ||
+                             method.Equals("DELETE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        (statusCode, statusText, responseBody) = (204, "No Content", "");
+                    }
+                    else
+                    {
+                        (statusCode, statusText, responseBody) = (200, "OK", "{}");
+                    }
+
+                    var bodyBytes = Encoding.UTF8.GetBytes(responseBody);
+                    var headerBytes = Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 {statusCode} {statusText}\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(headerBytes, _cts.Token);
+                    if (bodyBytes.Length > 0) await stream.WriteAsync(bodyBytes, _cts.Token);
+                    await stream.FlushAsync(_cts.Token);
+                    try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    var drainBuf = new byte[512];
+                    using var drainCts = new CancellationTokenSource(100);
+                    try { while (await stream.ReadAsync(drainBuf, drainCts.Token) > 0) { } } catch { }
+                }
+                catch { }
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            try { _listener.Stop(); } catch { }
+            try { await _loopTask; } catch { }
+            _cts.Dispose();
+        }
+    }
+
+    private static HydratedSubscription CreateParsedTestSub(string id, string name, string yaml, string url = "", int autoUpdateMinutes = 0, long updatedAt = 0)
+    {
+        var parsed = SubscriptionService.ParseContent(yaml);
+        return new HydratedSubscription
+        {
+            Id = id,
+            Name = name,
+            Url = url,
+            AutoUpdateMinutes = autoUpdateMinutes,
+            UpdatedAt = updatedAt,
+            Format = parsed.Format,
+            Nodes = parsed.Nodes,
+            PolicyGroups = parsed.PolicyGroups,
+            ClashRules = parsed.ClashRules,
+            ClashRuleProviders = parsed.ClashRuleProviders,
+            ClashProxyProviders = parsed.ClashProxyProviders,
+            ClashHosts = parsed.ClashHosts,
+            ClashDns = parsed.ClashDns,
+            Raw = yaml
+        };
+    }
+
+    [Fact]
+    public async Task DeactivatedSubscriptions_BackupExportRestoreAndControllerRestart_FullMatrix()
+    {
+        const string subAYaml = """
+            proxies:
+              - { name: "SubA-HK-01", type: socks5, server: 127.0.0.1, port: 2101 }
+            proxy-groups:
+              - { name: "✈️ AirportA", type: select, proxies: ["SubA-HK-01"] }
+            rules:
+              - DOMAIN-SUFFIX,suba.example,✈️ AirportA
+              - MATCH,✈️ AirportA
+            """;
+        const string subBYaml = """
+            proxies:
+              - { name: "SubB-JP-01", type: socks5, server: 127.0.0.1, port: 2102 }
+            proxy-groups:
+              - { name: "✈️ AirportB", type: select, proxies: ["SubB-JP-01"] }
+            rules:
+              - DOMAIN-SUFFIX,subb.example,✈️ AirportB
+              - MATCH,✈️ AirportB
+            """;
+
+        // --- Scenario A: Multiple subscriptions + enabled local nodes, running core ---
+        {
+            var dirA = Path.Combine(_tempDir, "xfeat-deact-bak-a");
+            var emptyBinA = Path.Combine(dirA, "no-bin");
+            var backupPathA = Path.Combine(_tempDir, "xfeat-deact-bak-a.json");
+            var proxyA = new MockSystemProxyBackend();
+            await using var apiA = new LoopbackMockClashApiServer();
+            var (mixedA, _) = AllocateTwoFreePorts();
+
+            using (var ctrl = new DartController(dirA, emptyBinA, proxyA))
+            {
+                ctrl.Store.UpdateSettings(s =>
+                {
+                    s.Language = "en";
+                    s.EnableTun = false;
+                    s.AutoSetSystemProxy = false;
+                    s.UseBuiltinRules = false;
+                    s.BlockQuic = false;
+                    s.MixedPort = mixedA;
+                    s.ClashApiPort = apiA.Port;
+                });
+
+                var subA = ctrl.Store.SaveSubscription(CreateParsedTestSub("sub-a", "Sub A", subAYaml), makeActiveIfNone: true);
+                _ = ctrl.Store.SaveSubscription(CreateParsedTestSub("sub-b", "Sub B", subBYaml), makeActiveIfNone: false);
+                await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+                {
+                    Id = "local-a",
+                    Enabled = true,
+                    Node = new ProxyNode { Name = "Local-A", Type = "socks5", Server = "127.0.0.1", Port = 2111 }
+                });
+                var localB = await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+                {
+                    Id = "local-b",
+                    Enabled = true,
+                    Node = new ProxyNode { Name = "Local-B", Type = "socks5", Server = "127.0.0.1", Port = 2112 }
+                });
+
+                BuiltCoreConfig? lastBuilt = null;
+                ctrl.Runtime.StartCoreTestHook = (prep, _) =>
+                {
+                    lastBuilt = prep.Built;
+                    ctrl.Runtime.ForceCoreRunningForTest = true;
+                    return Task.CompletedTask;
+                };
+                ctrl.Runtime.StopCoreTestHook = () =>
+                {
+                    ctrl.Runtime.ForceCoreRunningForTest = false;
+                    return Task.CompletedTask;
+                };
+                ctrl.HotReloadTestHook = (_, _, built, _) =>
+                {
+                    lastBuilt = built;
+                    return Task.FromResult(true);
+                };
+
+                await ctrl.StartCoreAsync();
+                Assert.True(ctrl.Runtime.IsCoreRunning);
+                Assert.Equal(subA.Id, ctrl.Store.ActiveSubId);
+
+                // Deactivate subscriptions -> switches running core to pure local nodes
+                await ctrl.DeactivateSubscriptionAsync();
+                Assert.Null(ctrl.Store.ActiveSubId);
+                Assert.Equal(AppConstants.CustomOnlyProfileId, ctrl.GetEffectiveActiveProfileId());
+                Assert.True(ctrl.Runtime.IsCoreRunning);
+                Assert.NotNull(lastBuilt);
+                Assert.Contains("Local-A", lastBuilt!.Yaml, StringComparison.Ordinal);
+                Assert.Contains("Local-B", lastBuilt.Yaml, StringComparison.Ordinal);
+                Assert.DoesNotContain("SubA-HK-01", lastBuilt.Yaml, StringComparison.Ordinal);
+                Assert.DoesNotContain("✈️ AirportA", lastBuilt.Yaml, StringComparison.Ordinal);
+
+                // Export backup while deactivated
+                ctrl.Backups.ExportBackup(backupPathA);
+                using (var exportedDoc = JsonDocument.Parse(File.ReadAllText(backupPathA)))
+                {
+                    Assert.True(exportedDoc.RootElement.GetProperty("data").TryGetProperty("activeSub", out var activeEl));
+                    Assert.Equal(JsonValueKind.Null, activeEl.ValueKind);
+                }
+
+                // Mutate live state: activate sub-a and remove Local-B
+                await ctrl.ActivateSubscriptionAsync(subA.Id);
+                Assert.True(await ctrl.RemoveCustomNodeAsync(localB.Id));
+                Assert.Equal(subA.Id, ctrl.Store.ActiveSubId);
+                Assert.Null(ctrl.Store.GetCustomNode(localB.Id));
+                Assert.True(ctrl.Runtime.IsCoreRunning);
+                Assert.Contains("SubA-HK-01", lastBuilt.Yaml, StringComparison.Ordinal);
+
+                // Restore backup while core is running
+                var sel = ctrl.Backups.SelectBackupFile(backupPathA);
+                var startErr = await ctrl.RestoreSelectedBackupAsync(sel.Token);
+                Assert.Null(startErr);
+                Assert.Null(ctrl.Store.ActiveSubId);
+                Assert.Equal(AppConstants.CustomOnlyProfileId, ctrl.GetEffectiveActiveProfileId());
+                Assert.True(ctrl.Runtime.IsCoreRunning);
+                Assert.Contains("Local-A", lastBuilt.Yaml, StringComparison.Ordinal);
+                Assert.Contains("Local-B", lastBuilt.Yaml, StringComparison.Ordinal);
+                Assert.DoesNotContain("SubA-HK-01", lastBuilt.Yaml, StringComparison.Ordinal);
+                Assert.DoesNotContain("SubB-JP-01", lastBuilt.Yaml, StringComparison.Ordinal);
+                Assert.DoesNotContain("✈️ AirportA", lastBuilt.Yaml, StringComparison.Ordinal);
+                Assert.DoesNotContain("✈️ AirportB", lastBuilt.Yaml, StringComparison.Ordinal);
+                Assert.Empty(ctrl.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+
+                await ctrl.ShutdownAsync();
+            }
+
+            // Fresh controller restart + ReconcileStartupConsistencyAsync preserves deactivated state
+            using (var ctrlRestart = new DartController(dirA, emptyBinA, proxyA))
+            {
+                await ctrlRestart.ReconcileStartupConsistencyAsync();
+                Assert.Null(ctrlRestart.Store.ActiveSubId);
+                Assert.Equal(AppConstants.CustomOnlyProfileId, ctrlRestart.GetEffectiveActiveProfileId());
+                Assert.Empty(ctrlRestart.Transactions.ListPending());
+                Assert.Equal(RecoveryHealthState.Healthy, ctrlRestart.RecoverySummary.State);
+                await ctrlRestart.ShutdownAsync();
+            }
+        }
+
+        // --- Scenario B: Multiple subscriptions + NO enabled local nodes, running core stops cleanly ---
+        {
+            var dirB = Path.Combine(_tempDir, "xfeat-deact-bak-b");
+            var emptyBinB = Path.Combine(dirB, "no-bin");
+            var backupPathB = Path.Combine(_tempDir, "xfeat-deact-bak-b.json");
+            var proxyB = new MockSystemProxyBackend();
+            await using var apiB = new LoopbackMockClashApiServer();
+            var (mixedB, _) = AllocateTwoFreePorts();
+
+            using (var ctrl = new DartController(dirB, emptyBinB, proxyB))
+            {
+                ctrl.Store.UpdateSettings(s =>
+                {
+                    s.Language = "en";
+                    s.EnableTun = false;
+                    s.AutoSetSystemProxy = false;
+                    s.UseBuiltinRules = false;
+                    s.BlockQuic = false;
+                    s.MixedPort = mixedB;
+                    s.ClashApiPort = apiB.Port;
+                });
+
+                var subA = ctrl.Store.SaveSubscription(CreateParsedTestSub("sub-a", "Sub A", subAYaml), makeActiveIfNone: true);
+                _ = ctrl.Store.SaveSubscription(CreateParsedTestSub("sub-b", "Sub B", subBYaml), makeActiveIfNone: false);
+
+                ctrl.Runtime.StartCoreTestHook = (_, _) =>
+                {
+                    ctrl.Runtime.ForceCoreRunningForTest = true;
+                    return Task.CompletedTask;
+                };
+                ctrl.Runtime.StopCoreTestHook = () =>
+                {
+                    ctrl.Runtime.ForceCoreRunningForTest = false;
+                    return Task.CompletedTask;
+                };
+                ctrl.HotReloadTestHook = (_, _, _, _) => Task.FromResult(true);
+
+                await ctrl.DeactivateSubscriptionAsync();
+                Assert.Null(ctrl.Store.ActiveSubId);
+                Assert.Null(ctrl.GetEffectiveActiveProfileId());
+                ctrl.Backups.ExportBackup(backupPathB);
+
+                // Activate sub-a and start mock core
+                await ctrl.ActivateSubscriptionAsync(subA.Id);
+                await ctrl.StartCoreAsync();
+                Assert.True(ctrl.Runtime.IsCoreRunning);
+                Assert.True(ctrl.Store.LastRunning);
+
+                // Restore deactivated no-local-node backup -> core stops cleanly
+                var sel = ctrl.Backups.SelectBackupFile(backupPathB);
+                var startErr = await ctrl.RestoreSelectedBackupAsync(sel.Token);
+                Assert.Null(startErr);
+                Assert.False(ctrl.Runtime.IsCoreRunning);
+                Assert.False(ctrl.Store.LastRunning);
+                Assert.Null(ctrl.Store.ActiveSubId);
+                Assert.Null(ctrl.GetEffectiveActiveProfileId());
+                Assert.Empty(ctrl.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+
+                await ctrl.ShutdownAsync();
+            }
+
+            using (var ctrlRestart = new DartController(dirB, emptyBinB, proxyB))
+            {
+                await ctrlRestart.ReconcileStartupConsistencyAsync();
+                Assert.Null(ctrlRestart.Store.ActiveSubId);
+                Assert.Null(ctrlRestart.GetEffectiveActiveProfileId());
+                Assert.False(ctrlRestart.Store.LastRunning);
+                Assert.Empty(ctrlRestart.Transactions.ListPending());
+                Assert.Equal(RecoveryHealthState.Healthy, ctrlRestart.RecoverySummary.State);
+                await ctrlRestart.ShutdownAsync();
+            }
+        }
+
+        // --- Scenario C: Valid ActiveSub, Dangling ActiveSub, and Legacy pre-3.2.1 vs 3.2.1 JSON ---
+        {
+            var dirC = Path.Combine(_tempDir, "xfeat-deact-bak-c");
+            var emptyBinC = Path.Combine(dirC, "no-bin");
+            var baseBackupC = Path.Combine(_tempDir, "xfeat-deact-bak-c-base.json");
+            var proxyC = new MockSystemProxyBackend();
+            await using var apiC = new LoopbackMockClashApiServer();
+            var (mixedC, _) = AllocateTwoFreePorts();
+
+            string WriteMutatedBackup(string fileName, Action<JsonObject, JsonObject> mutate)
+            {
+                var root = JsonNode.Parse(File.ReadAllText(baseBackupC))!.AsObject();
+                var data = root["data"]!.AsObject();
+                mutate(root, data);
+                var outPath = Path.Combine(_tempDir, fileName);
+                File.WriteAllText(outPath, root.ToJsonString());
+                return outPath;
+            }
+
+            using (var ctrl = new DartController(dirC, emptyBinC, proxyC))
+            {
+                ctrl.Store.UpdateSettings(s =>
+                {
+                    s.Language = "en";
+                    s.EnableTun = false;
+                    s.AutoSetSystemProxy = false;
+                    s.UseBuiltinRules = false;
+                    s.BlockQuic = false;
+                    s.MixedPort = mixedC;
+                    s.ClashApiPort = apiC.Port;
+                });
+
+                _ = ctrl.Store.SaveSubscription(CreateParsedTestSub("sub-a", "Sub A", subAYaml), makeActiveIfNone: true);
+                _ = ctrl.Store.SaveSubscription(CreateParsedTestSub("sub-b", "Sub B", subBYaml), makeActiveIfNone: false);
+
+                BuiltCoreConfig? lastBuilt = null;
+                ctrl.Runtime.StartCoreTestHook = (prep, _) =>
+                {
+                    lastBuilt = prep.Built;
+                    ctrl.Runtime.ForceCoreRunningForTest = true;
+                    return Task.CompletedTask;
+                };
+                ctrl.Runtime.StopCoreTestHook = () =>
+                {
+                    ctrl.Runtime.ForceCoreRunningForTest = false;
+                    return Task.CompletedTask;
+                };
+                ctrl.HotReloadTestHook = (_, _, built, _) =>
+                {
+                    lastBuilt = built;
+                    return Task.FromResult(true);
+                };
+
+                await ctrl.StartCoreAsync();
+                ctrl.Backups.ExportBackup(baseBackupC);
+
+                // C1. Valid "activeSub": "sub-b"
+                var validPath = WriteMutatedBackup("xfeat-c1-valid.json", (_, data) => data["activeSub"] = "sub-b");
+                var sel1 = ctrl.Backups.SelectBackupFile(validPath);
+                Assert.Null(await ctrl.RestoreSelectedBackupAsync(sel1.Token));
+                Assert.Equal("sub-b", ctrl.Store.ActiveSubId);
+                Assert.True(ctrl.Runtime.IsCoreRunning);
+                Assert.Contains("SubB-JP-01", lastBuilt!.Yaml, StringComparison.Ordinal);
+                Assert.Empty(ctrl.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+
+                // C2. Dangling "activeSub": "deleted-sub" -> consistent fallback to first subscription ("sub-a")
+                var danglingPath = WriteMutatedBackup("xfeat-c2-dangling.json", (_, data) => data["activeSub"] = "deleted-sub");
+                var rawDanglingDoc = JsonSerializer.Deserialize(File.ReadAllText(danglingPath), DartJsonContext.Default.BackupDocument)!;
+                Assert.Equal("deleted-sub", rawDanglingDoc.Data.ActiveSub);
+                var expectedDanglingToken = BackupManifestVerifier.ComputeExpectedForSnapshot(rawDanglingDoc.Data).ToToken();
+                var (validatedDangling, _) = BackupService.LoadAndValidateBackup(danglingPath);
+                Assert.Equal("sub-a", validatedDangling.Data.ActiveSub);
+
+                var sel2 = ctrl.Backups.SelectBackupFile(danglingPath);
+                Assert.Null(await ctrl.RestoreSelectedBackupAsync(sel2.Token));
+                Assert.Equal("sub-a", ctrl.Store.ActiveSubId);
+                Assert.Equal("sub-a", new AppStore(dirC).ActiveSubId);
+                Assert.True(ctrl.Runtime.IsCoreRunning);
+                Assert.Contains("SubA-HK-01", lastBuilt.Yaml, StringComparison.Ordinal);
+                Assert.Equal(expectedDanglingToken, BackupManifestVerifier.ComputeFromStore(ctrl.Store).ManifestToken);
+                Assert.Empty(ctrl.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+
+                // C3. Legacy "appVersion": "3.1.1" omitting "activeSub" -> falls back to "sub-a"
+                await ctrl.ActivateSubscriptionAsync("sub-b");
+                Assert.Equal("sub-b", ctrl.Store.ActiveSubId);
+                var legacy311Path = WriteMutatedBackup("xfeat-c3-legacy311.json", (root, data) =>
+                {
+                    root["appVersion"] = "3.1.1";
+                    data.Remove("activeSub");
+                });
+                var (validated311, _) = BackupService.LoadAndValidateBackup(legacy311Path);
+                Assert.Equal("sub-a", validated311.Data.ActiveSub);
+
+                var sel3 = ctrl.Backups.SelectBackupFile(legacy311Path);
+                Assert.Null(await ctrl.RestoreSelectedBackupAsync(sel3.Token));
+                Assert.Equal("sub-a", ctrl.Store.ActiveSubId);
+                Assert.Equal("sub-a", new AppStore(dirC).ActiveSubId);
+                Assert.True(ctrl.Runtime.IsCoreRunning);
+                Assert.Contains("SubA-HK-01", lastBuilt.Yaml, StringComparison.Ordinal);
+                Assert.Equal(
+                    BackupManifestVerifier.ComputeExpectedForSnapshot(validated311.Data).ToToken(),
+                    BackupManifestVerifier.ComputeFromStore(ctrl.Store).ManifestToken);
+                Assert.Empty(ctrl.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+
+                // C4. Unpatched "appVersion": "3.2.1" omitting "activeSub" -> preserves ActiveSubId == null
+                var unpatched321Path = WriteMutatedBackup("xfeat-c4-unpatched321.json", (root, data) =>
+                {
+                    root["appVersion"] = "3.2.1";
+                    data.Remove("activeSub");
+                });
+                var (validated321, _) = BackupService.LoadAndValidateBackup(unpatched321Path);
+                Assert.Null(validated321.Data.ActiveSub);
+
+                var sel4 = ctrl.Backups.SelectBackupFile(unpatched321Path);
+                Assert.Null(await ctrl.RestoreSelectedBackupAsync(sel4.Token));
+                Assert.Null(ctrl.Store.ActiveSubId);
+                Assert.Null(ctrl.GetEffectiveActiveProfileId());
+                Assert.False(ctrl.Runtime.IsCoreRunning);
+                Assert.False(ctrl.Store.LastRunning);
+                Assert.Equal(
+                    BackupManifestVerifier.ComputeExpectedForSnapshot(validated321.Data).ToToken(),
+                    BackupManifestVerifier.ComputeFromStore(ctrl.Store).ManifestToken);
+                Assert.Empty(ctrl.Transactions.ListPending());
+                Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+                Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+
+                await ctrl.ShutdownAsync();
+            }
+
+            using (var ctrlRestart = new DartController(dirC, emptyBinC, proxyC))
+            {
+                await ctrlRestart.ReconcileStartupConsistencyAsync();
+                Assert.Null(ctrlRestart.Store.ActiveSubId);
+                Assert.Empty(ctrlRestart.Transactions.ListPending());
+                Assert.Equal(RecoveryHealthState.Healthy, ctrlRestart.RecoverySummary.State);
+                await ctrlRestart.ShutdownAsync();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task DeactivatedSubscriptions_DueAutoRefreshRawEditAndDelete_KeepInactiveAndCoreUndisturbed()
+    {
+        const string initialYamlA = """
+            proxies:
+              - { name: "SubA-Initial", type: socks5, server: 127.0.0.1, port: 2201 }
+            """;
+        const string refreshedYamlA = """
+            proxies:
+              - { name: "SubA-Refreshed-1", type: socks5, server: 127.0.0.1, port: 2211 }
+              - { name: "SubA-Refreshed-2", type: socks5, server: 127.0.0.1, port: 2212 }
+            """;
+        const string initialYamlB = """
+            proxies:
+              - { name: "SubB-Initial", type: socks5, server: 127.0.0.1, port: 2202 }
+            """;
+        const string editedYamlB = """
+            proxies:
+              - { name: "SubB-Edited-01", type: socks5, server: 127.0.0.1, port: 2222 }
+            """;
+
+        var dir = Path.Combine(_tempDir, "xfeat-deact-refresh-raw-del");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        var proxy = new MockSystemProxyBackend();
+        await using var apiServer = new LoopbackMockClashApiServer();
+        await using var subServer = new DelayedLoopbackHttpServer(refreshedYamlA);
+        subServer.ReleaseResponse.TrySetResult();
+
+        var (mixedPort, _) = AllocateTwoFreePorts();
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var staleUpdatedAt = nowMs - 45 * 60_000L;
+
+        using var ctrl = new DartController(dir, emptyBin, proxy);
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "en";
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.UseBuiltinRules = false;
+            s.BlockQuic = false;
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiServer.Port;
+        });
+
+        var subA = ctrl.Store.SaveSubscription(CreateParsedTestSub(
+            "sub-a", "Sub A", initialYamlA,
+            url: $"http://127.0.0.1:{subServer.Port}/sub-a",
+            autoUpdateMinutes: 30,
+            updatedAt: staleUpdatedAt), makeActiveIfNone: true);
+        var subB = ctrl.Store.SaveSubscription(CreateParsedTestSub(
+            "sub-b", "Sub B", initialYamlB,
+            updatedAt: nowMs), makeActiveIfNone: false);
+        await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+        {
+            Id = "local-only",
+            Enabled = true,
+            Node = new ProxyNode { Name = "Local-Only", Type = "socks5", Server = "127.0.0.1", Port = 2299 }
+        });
+
+        await ctrl.DeactivateSubscriptionAsync();
+        Assert.Null(ctrl.Store.ActiveSubId);
+        Assert.Equal(AppConstants.CustomOnlyProfileId, ctrl.GetEffectiveActiveProfileId());
+
+        var startCount = 0;
+        var stopCount = 0;
+        var hotReloadCount = 0;
+        BuiltCoreConfig? lastBuilt = null;
+        ctrl.Runtime.StartCoreTestHook = (prep, _) =>
+        {
+            Interlocked.Increment(ref startCount);
+            lastBuilt = prep.Built;
+            ctrl.Runtime.ForceCoreRunningForTest = true;
+            return Task.CompletedTask;
+        };
+        ctrl.Runtime.StopCoreTestHook = () =>
+        {
+            Interlocked.Increment(ref stopCount);
+            ctrl.Runtime.ForceCoreRunningForTest = false;
+            return Task.CompletedTask;
+        };
+        ctrl.HotReloadTestHook = (_, _, built, _) =>
+        {
+            Interlocked.Increment(ref hotReloadCount);
+            lastBuilt = built;
+            return Task.FromResult(true);
+        };
+
+        // Start mock core on pure local nodes
+        await ctrl.StartCoreAsync();
+        Assert.True(ctrl.Runtime.IsCoreRunning);
+        Assert.Equal(1, Volatile.Read(ref startCount));
+        Assert.Equal(0, Volatile.Read(ref hotReloadCount));
+        Assert.Equal(0, Volatile.Read(ref stopCount));
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+        Assert.NotNull(lastBuilt);
+        Assert.Contains("Local-Only", lastBuilt!.Yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("SubA-Initial", lastBuilt.Yaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("SubB-Initial", lastBuilt.Yaml, StringComparison.Ordinal);
+
+        // 1. Due auto-update detection + RefreshSubscriptionAsync updates sub-a on disk without activating or reloading core
+        var (dueSubs, dueCrs) = ctrl.Store.GetDueAutoUpdateTargets(nowMs);
+        Assert.Equal("sub-a", Assert.Single(dueSubs).Id);
+        Assert.Empty(dueCrs);
+
+        var summary = await ctrl.RefreshSubscriptionAsync(subA.Id);
+        Assert.True(subServer.RequestReceived.Task.IsCompleted);
+        Assert.True(summary.Changed);
+        Assert.Equal(2, summary.NodesAfter);
+        Assert.Null(ctrl.Store.ActiveSubId);
+        Assert.Equal(AppConstants.CustomOnlyProfileId, ctrl.GetEffectiveActiveProfileId());
+        Assert.Equal(1, Volatile.Read(ref startCount));
+        Assert.Equal(0, Volatile.Read(ref hotReloadCount));
+        Assert.Equal(0, Volatile.Read(ref stopCount));
+        Assert.Equal(1, ctrl.Runtime.StartCallCount);
+        Assert.Equal(0, ctrl.Runtime.HotReloadCallCount);
+        Assert.Equal(0, ctrl.Runtime.StopCallCount);
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+        Assert.False(ctrl.HasUnappliedChanges);
+
+        var diskSubA = new AppStore(dir).GetSubscription(subA.Id, includeRaw: true);
+        Assert.NotNull(diskSubA);
+        Assert.Equal(["SubA-Refreshed-1", "SubA-Refreshed-2"], diskSubA!.Nodes.Select(static n => n.Name).ToList());
+        Assert.Contains("SubA-Refreshed-1", diskSubA.Raw ?? "", StringComparison.Ordinal);
+        Assert.Empty(ctrl.Store.GetDueAutoUpdateTargets(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).Subscriptions);
+
+        // 2. SaveRawSubscriptionContentAsync on inactive sub-b persists without activating or restarting core
+        var savedB = await ctrl.SaveRawSubscriptionContentAsync(subB.Id, editedYamlB);
+        Assert.Equal(["SubB-Edited-01"], savedB.Nodes.Select(static n => n.Name).ToList());
+        Assert.Null(ctrl.Store.ActiveSubId);
+        Assert.Equal(AppConstants.CustomOnlyProfileId, ctrl.GetEffectiveActiveProfileId());
+        Assert.Equal(1, Volatile.Read(ref startCount));
+        Assert.Equal(0, Volatile.Read(ref hotReloadCount));
+        Assert.Equal(0, Volatile.Read(ref stopCount));
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+        Assert.False(ctrl.HasUnappliedChanges);
+
+        var diskSubB = new AppStore(dir).GetSubscription(subB.Id, includeRaw: true);
+        Assert.NotNull(diskSubB);
+        Assert.Equal(["SubB-Edited-01"], diskSubB!.Nodes.Select(static n => n.Name).ToList());
+        Assert.Contains("SubB-Edited-01", diskSubB.Raw ?? "", StringComparison.Ordinal);
+
+        // 3. RemoveSubscriptionAsync(sub-a) removes sub-a without activating sub-b or disrupting running local-node core
+        Assert.True(await ctrl.RemoveSubscriptionAsync(subA.Id));
+        Assert.Null(ctrl.Store.ActiveSubId);
+        Assert.Equal(AppConstants.CustomOnlyProfileId, ctrl.GetEffectiveActiveProfileId());
+        Assert.Null(ctrl.Store.GetSubscriptionMetadata(subA.Id));
+        Assert.Equal(subB.Id, Assert.Single(ctrl.Store.ListSubscriptions()).Id);
+        Assert.True(ctrl.Runtime.IsCoreRunning);
+        Assert.Equal(1, Volatile.Read(ref startCount));
+        Assert.Equal(0, Volatile.Read(ref hotReloadCount));
+        Assert.Equal(0, Volatile.Read(ref stopCount));
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+        Assert.Equal(RecoveryHealthState.Healthy, ctrl.RecoverySummary.State);
+
+        var diskAfterDel = new AppStore(dir);
+        Assert.Null(diskAfterDel.ActiveSubId);
+        Assert.Equal(subB.Id, Assert.Single(diskAfterDel.ListSubscriptions()).Id);
+
+        await ctrl.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task LocalNodeTakeover_SubscriptionSwitchAndRoutingRules_PersistAcrossCoreRestart()
+    {
+        const string subAYaml = """
+            proxies:
+              - { name: "SubA-HK-01", type: socks5, server: 127.0.0.1, port: 3101 }
+              - { name: "SubA-US-01", type: socks5, server: 127.0.0.1, port: 3102 }
+            proxy-groups:
+              - { name: "✈️ AirportA", type: select, proxies: ["SubA-HK-01", "SubA-US-01"] }
+              - { name: "🤖 AI-A", type: select, proxies: ["SubA-US-01"] }
+              - { name: "🎯 DirectA", type: select, proxies: ["DIRECT", "✈️ AirportA"] }
+              - { name: "🛑 RejectA", type: select, proxies: ["REJECT", "DIRECT"] }
+            rules:
+              - DOMAIN-SUFFIX,direct-a.example,DIRECT
+              - DOMAIN-SUFFIX,direct-group-a.example,🎯 DirectA
+              - DOMAIN-SUFFIX,reject-a.example,REJECT
+              - DOMAIN-SUFFIX,reject-group-a.example,🛑 RejectA
+              - DOMAIN-SUFFIX,ai-a.example,🤖 AI-A
+              - MATCH,✈️ AirportA
+            """;
+        const string subBYaml = """
+            proxies:
+              - { name: "SubB-JP-01", type: socks5, server: 127.0.0.1, port: 3201 }
+              - { name: "SubB-SG-01", type: socks5, server: 127.0.0.1, port: 3202 }
+            proxy-groups:
+              - { name: "✈️ AirportB", type: select, proxies: ["SubB-JP-01", "SubB-SG-01"] }
+              - { name: "🎬 Media-B", type: select, proxies: ["SubB-SG-01"] }
+              - { name: "🎯 DirectB", type: select, proxies: ["DIRECT", "✈️ AirportB"] }
+              - { name: "🛑 RejectB", type: select, proxies: ["REJECT", "DIRECT"] }
+            rules:
+              - DOMAIN-SUFFIX,direct-b.example,DIRECT
+              - DOMAIN-SUFFIX,direct-group-b.example,🎯 DirectB
+              - DOMAIN-SUFFIX,reject-b.example,REJECT
+              - DOMAIN-SUFFIX,reject-group-b.example,🛑 RejectB
+              - DOMAIN-SUFFIX,media-b.example,🎬 Media-B
+              - MATCH,✈️ AirportB
+            """;
+
+        var dir = Path.Combine(_tempDir, "xfeat-takeover-switch-restart");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        var proxy = new MockSystemProxyBackend();
+        await using var apiServer = new LoopbackMockClashApiServer();
+        var (mixedPort, _) = AllocateTwoFreePorts();
+
+        static void AssertProxyGroupStartsWith(string yaml, string expectedFirstMember)
+        {
+            var inProxyGroup = false;
+            var inProxies = false;
+            foreach (var rawLine in yaml.Split('\n'))
+            {
+                var line = rawLine.TrimEnd('\r');
+                var trimmed = line.Trim();
+                if (!inProxyGroup)
+                {
+                    if (trimmed.StartsWith("- name:", StringComparison.Ordinal) &&
+                        trimmed.Contains(AppConstants.ProxyGroup, StringComparison.Ordinal))
+                        inProxyGroup = true;
+                    continue;
+                }
+                if (trimmed.StartsWith("- name:", StringComparison.Ordinal)) break;
+                if (!inProxies)
+                {
+                    if (trimmed == "proxies:") inProxies = true;
+                    continue;
+                }
+                if (trimmed.StartsWith("- ", StringComparison.Ordinal))
+                {
+                    var first = trimmed[2..].Trim().Trim('\'', '"');
+                    Assert.Equal(expectedFirstMember, first);
+                    return;
+                }
+            }
+            Assert.Fail($"Proxy group '{AppConstants.ProxyGroup}' proxies list not found in generated YAML.");
+        }
+
+        string subAId;
+        string subBId;
+        using (var ctrl = new DartController(dir, emptyBin, proxy))
+        {
+            ctrl.Store.UpdateSettings(s =>
+            {
+                s.Language = "en";
+                s.EnableTun = false;
+                s.AutoSetSystemProxy = false;
+                s.UseBuiltinRules = false;
+                s.BlockQuic = false;
+                s.MixedPort = mixedPort;
+                s.ClashApiPort = apiServer.Port;
+            });
+
+            var subA = ctrl.Store.SaveSubscription(CreateParsedTestSub("sub-a", "Airport A", subAYaml), makeActiveIfNone: true);
+            var subB = ctrl.Store.SaveSubscription(CreateParsedTestSub("sub-b", "Airport B", subBYaml), makeActiveIfNone: false);
+            (subAId, subBId) = (subA.Id, subB.Id);
+
+            await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+            {
+                Id = "local-exit",
+                Enabled = true,
+                Node = new ProxyNode { Name = "Local-Exit", Type = "socks5", Server = "127.0.0.1", Port = 3301 }
+            });
+            await ctrl.SaveLocalRuleAsync(new LocalRuleRecord
+            {
+                Id = "lr-direct",
+                Name = "Local Direct",
+                Mode = "structured",
+                MatchType = "domain_suffix",
+                Target = "direct",
+                Values = ["local-direct.example"],
+                Enabled = true
+            });
+            await ctrl.SaveLocalRuleAsync(new LocalRuleRecord
+            {
+                Id = "lr-reject",
+                Name = "Local Reject",
+                Mode = "structured",
+                MatchType = "domain_suffix",
+                Target = "reject",
+                Values = ["local-reject.example"],
+                Enabled = true
+            });
+            await ctrl.SelectNodeAsync(AppConstants.SmartGroup);
+
+            BuiltCoreConfig? lastBuilt = null;
+            var hotReloads = 0;
+            ctrl.Runtime.StartCoreTestHook = (prep, _) =>
+            {
+                lastBuilt = prep.Built;
+                ctrl.Runtime.ForceCoreRunningForTest = true;
+                return Task.CompletedTask;
+            };
+            ctrl.Runtime.StopCoreTestHook = () =>
+            {
+                ctrl.Runtime.ForceCoreRunningForTest = false;
+                return Task.CompletedTask;
+            };
+            ctrl.HotReloadTestHook = (_, _, built, _) =>
+            {
+                hotReloads++;
+                lastBuilt = built;
+                return Task.FromResult(true);
+            };
+
+            // 1. Start on sub-a with Smart: no takeover yet, airport policy groups route directly
+            await ctrl.StartCoreAsync();
+            Assert.Equal(subAId, ctrl.Store.ActiveSubId);
+            Assert.NotNull(lastBuilt);
+            Assert.False(lastBuilt!.LocalNodeTakeover);
+            Assert.False(ctrl.IsLocalNodeTakeoverActive());
+            Assert.Contains("DOMAIN-SUFFIX,ai-a.example,🤖 AI-A", lastBuilt.Rules);
+            Assert.Contains("MATCH,✈️ AirportA", lastBuilt.Rules);
+            Assert.Equal(0, hotReloads);
+
+            // 2. Select "Local-Exit" -> LocalNodeTakeover activates while preserving DIRECT & REJECT rules
+            await ctrl.SelectNodeAsync("Local-Exit");
+            Assert.Equal(1, hotReloads);
+            Assert.Equal("Local-Exit", ctrl.Store.SelectedNode);
+            Assert.True(ctrl.IsLocalNodeTakeoverActive());
+            Assert.True(lastBuilt.LocalNodeTakeover);
+            AssertProxyGroupStartsWith(lastBuilt.Yaml, "Local-Exit");
+            Assert.Contains("DOMAIN-SUFFIX,local-direct.example,DIRECT", lastBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,local-reject.example,REJECT", lastBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,direct-a.example,DIRECT", lastBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,direct-group-a.example,DIRECT", lastBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,reject-a.example,REJECT", lastBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,reject-group-a.example,REJECT", lastBuilt.Rules);
+            Assert.Contains($"DOMAIN-SUFFIX,ai-a.example,{AppConstants.ProxyGroup}", lastBuilt.Rules);
+            Assert.Contains($"MATCH,{AppConstants.ProxyGroup}", lastBuilt.Rules);
+
+            // 3. Switch active subscription to sub-b -> preserves Local-Exit takeover & applies sub-b routing rules
+            await ctrl.ActivateSubscriptionAsync(subBId);
+            Assert.Equal(2, hotReloads);
+            Assert.Equal(subBId, ctrl.Store.ActiveSubId);
+            Assert.Equal("Local-Exit", ctrl.Store.SelectedNode);
+            Assert.True(ctrl.IsLocalNodeTakeoverActive());
+            Assert.True(lastBuilt.LocalNodeTakeover);
+            Assert.Empty(ctrl.Transactions.ListPending());
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+            AssertProxyGroupStartsWith(lastBuilt.Yaml, "Local-Exit");
+            Assert.Contains("DOMAIN-SUFFIX,local-direct.example,DIRECT", lastBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,local-reject.example,REJECT", lastBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,direct-b.example,DIRECT", lastBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,direct-group-b.example,DIRECT", lastBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,reject-b.example,REJECT", lastBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,reject-group-b.example,REJECT", lastBuilt.Rules);
+            Assert.Contains($"DOMAIN-SUFFIX,media-b.example,{AppConstants.ProxyGroup}", lastBuilt.Rules);
+            Assert.Contains($"MATCH,{AppConstants.ProxyGroup}", lastBuilt.Rules);
+            Assert.DoesNotContain("ai-a.example", lastBuilt.Yaml, StringComparison.Ordinal);
+            Assert.DoesNotContain("SubA-HK-01", lastBuilt.Yaml, StringComparison.Ordinal);
+            Assert.Contains("SubB-JP-01", lastBuilt.Yaml, StringComparison.Ordinal);
+
+            await ctrl.ShutdownAsync();
+        }
+
+        // 4. Fresh controller restart + ReconcileStartupConsistencyAsync + StartCoreAsync preserves takeover & sub-b routing
+        using (var ctrlRestart = new DartController(dir, emptyBin, proxy))
+        {
+            await ctrlRestart.ReconcileStartupConsistencyAsync();
+            Assert.Equal(subBId, ctrlRestart.Store.ActiveSubId);
+            Assert.Equal("Local-Exit", ctrlRestart.Store.SelectedNode);
+            Assert.True(ctrlRestart.IsLocalNodeTakeoverActive());
+            Assert.Equal(RecoveryHealthState.Healthy, ctrlRestart.RecoverySummary.State);
+
+            BuiltCoreConfig? restartedBuilt = null;
+            ctrlRestart.Runtime.StartCoreTestHook = (prep, _) =>
+            {
+                restartedBuilt = prep.Built;
+                ctrlRestart.Runtime.ForceCoreRunningForTest = true;
+                return Task.CompletedTask;
+            };
+            ctrlRestart.Runtime.StopCoreTestHook = () =>
+            {
+                ctrlRestart.Runtime.ForceCoreRunningForTest = false;
+                return Task.CompletedTask;
+            };
+
+            await ctrlRestart.StartCoreAsync();
+            Assert.True(ctrlRestart.Runtime.IsCoreRunning);
+            Assert.Equal(subBId, ctrlRestart.Store.ActiveSubId);
+            Assert.Equal("Local-Exit", ctrlRestart.Store.SelectedNode);
+            Assert.True(ctrlRestart.IsLocalNodeTakeoverActive());
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrlRestart.ConsistencyState);
+            Assert.Equal(RecoveryHealthState.Healthy, ctrlRestart.RecoverySummary.State);
+            Assert.NotNull(restartedBuilt);
+            Assert.True(restartedBuilt!.LocalNodeTakeover);
+            AssertProxyGroupStartsWith(restartedBuilt.Yaml, "Local-Exit");
+            Assert.Contains("DOMAIN-SUFFIX,local-direct.example,DIRECT", restartedBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,local-reject.example,REJECT", restartedBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,direct-b.example,DIRECT", restartedBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,direct-group-b.example,DIRECT", restartedBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,reject-b.example,REJECT", restartedBuilt.Rules);
+            Assert.Contains("DOMAIN-SUFFIX,reject-group-b.example,REJECT", restartedBuilt.Rules);
+            Assert.Contains($"DOMAIN-SUFFIX,media-b.example,{AppConstants.ProxyGroup}", restartedBuilt.Rules);
+            Assert.Contains($"MATCH,{AppConstants.ProxyGroup}", restartedBuilt.Rules);
+            Assert.DoesNotContain("ai-a.example", restartedBuilt.Yaml, StringComparison.Ordinal);
+
+            await ctrlRestart.ShutdownAsync();
         }
     }
 }

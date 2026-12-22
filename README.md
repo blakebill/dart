@@ -126,7 +126,7 @@ Dart.sln
 
 | Component | Purpose | License |
 | --- | --- | --- |
-| [Fletch Core](https://github.com/blakebill/fletch) | Proxy & userspace TUN runtime with native HALO & VLESS Reality support | — |
+| [Fletch Core](https://github.com/blakebill/fletch) | Proxy & userspace TUN runtime with native HALO & VLESS Reality support | GPL-3.0-only |
 | [Fletch Rules](https://github.com/blakebill/fletch-rules) | Unified 4-in-1 `fletch.fgd` GeoSite, GeoIP, Country & ASN index | GPL-3.0-only |
 
 The Dart application source is licensed under the [GNU General Public License v3.0](LICENSE).

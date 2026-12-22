@@ -93,17 +93,19 @@ Dart.sln
 ├─ src/Dart.Core/                  AOT-compatible core library (zero UI dependencies)
 │  ├─ Models/                      Strongly-typed settings, profile, release notes, dynamic version & runtime models
 │  ├─ Serialization/               System.Text.Json source-generated AOT context
-│  ├─ Storage/                     Split payload config.json v4 store, GZip history & backups
+│  ├─ Storage/                     Split payload config.json v4 store, atomic snapshots, bm1 backup verifier & GZip history
 │  ├─ Parsers/                     Clash YAML span parser, share-link parser, region & rule engines
 │  ├─ Converter/                   Fletch YAML configuration builder (CoreConfigBuilder)
 │  ├─ Smart/                       Adaptive Smart selection model & persistence
-│  ├─ SystemIntegration/           Win32 P/Invoke, AOT-safe native COM (TaskScheduler, Shell dialogs), proxy, TUN, UWP loopback & legacy install migration
-│  ├─ Runtime/                     CoreManager, on-demand DartTunService, Fletch REST API HTTP/1.1 client, independent core & app updaters, Toolbox & Controller
+│  ├─ SystemIntegration/           Win32 P/Invoke, AOT-safe native COM (TaskScheduler, Shell dialogs), proxy, TUN & UWP loopback
+│  ├─ Runtime/                     DartController composition root, CoreManager, RuntimeService, RecoveryEvaluator/Coordinator, DartTunService, ClashApiClient, UpdateService & Toolbox
+│  ├─ Services/                    Profile activation, subscription/custom-node lifecycle, rule management, backup/restore & legacy install migration
 │  └─ Localization/                Live zh-CN / en-US localization catalog
 ├─ src/Dart.App/                   WinUI 3 desktop application
+│  ├─ Helpers/                     UiKit Fluent layout builders, AotItemsVector, PooledElementFactory & live theme/contrast palette
 │  ├─ Controls/                    Native XAML vector traffic area & sparkline charts
 │  ├─ Views/                       9 Fluent workspace views (Dashboard, Nodes, Profiles, Rules, Connections, DNS Records, Logs, Tools, Settings)
-│  ├─ Dialogs/                     Native ContentDialogs for editors, core/GeoData management, release notes & diagnostics
+│  ├─ Dialogs/                     Native ContentDialogs & standalone 2D-virtualized Mica RawProfileEditorWindow
 │  └─ Services/                    Win32 Shell_NotifyIconW tray, unpackaged AppNotifications, Velopack lifecycle & delta updater
 └─ tests/Dart.Tests/               xUnit test suite for parsers, config builder, store, Fletch integration, TUN service & Smart engine
 ```

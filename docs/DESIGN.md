@@ -1,6 +1,6 @@
 # Dart WinUI 3 Design Contract
 
-This document defines the visual, interaction, accessibility, and lifecycle conventions for `Dart.App` (WinUI 3 / Windows App SDK 1.7).
+This document defines the visual, interaction, accessibility, and lifecycle conventions for `Dart.App` (WinUI 3 / `Microsoft.WindowsAppSDK.WinUI 2.7`).
 
 ## 1. Shell, Backdrop & Windowing
 
@@ -11,7 +11,7 @@ This document defines the visual, interaction, accessibility, and lifecycle conv
   - Minimum logical size: `640×480`
   - Window bounds are restored per nearest monitor DPI and saved with debounced persistence to `AppSettings`.
   - Win32 subclassing (`DpiSubclassId`) handles `WM_GETMINMAXINFO`, `WM_ENTERSIZEMOVE`/`WM_EXITSIZEMOVE`, `WM_DISPLAYCHANGE`, `SPI_SETWORKAREA`, and non-reentrant `WM_DPICHANGED` (reconciling logical size asynchronously via `AppWindow.MoveAndResize` rather than calling `SetWindowPos` re-entrantly).
-  - Cross-monitor DPI transitions run a coalesced 120 ms two-stage reflow (`ScheduleCrossMonitorReflow` + `ResyncXamlContentSiteAfterDpiChange`) to work around the Windows App SDK 1.7 `DesktopWindowXamlSource` cross-DPI ContentSite scale stall.
+  - Cross-monitor DPI transitions run a coalesced 120 ms two-stage reflow (`ScheduleCrossMonitorReflow` + `ResyncXamlContentSiteAfterDpiChange`) to work around the Windows App SDK `DesktopWindowXamlSource` cross-DPI ContentSite scale stall.
 - **Adaptive Navigation**:
   - Uses `<NavigationView PaneDisplayMode="Auto">` with `ExpandedModeThresholdWidth="1008"`, `OpenPaneLength="204"`, and `CompactPaneLength="48"`.
   - Sidebar footer hosts a compact **Profile & Power Capsule** (profile switcher dropdown/icon, live core status dot, compact down/up speed indicator, and core start/stop toggle) plus Settings and Theme switcher items.
@@ -21,7 +21,7 @@ This document defines the visual, interaction, accessibility, and lifecycle conv
 - **Lazy Code-Only Page Hosting**: `MainWindow` hosts **9** top-level `[Bindable]` code-only `IShellPage` views (inheriting `ShellPageBase` / `LivePollingPageBase`, zero `.xaml` stubs) inside a scrollable `<Frame CacheSize="3" MaxWidth="1280">`:
   1. `dashboard` (`DashboardView`) — Core status, quick mode/proxy/TUN toggles, live throughput chart, active node & summary cards
   2. `nodes` (`NodesView`) — Node list & `groups` policy-group sub-tab, search/filter, region/group switching, delay tests, Smart overrides
-  3. `subs` (`ProfilesView`) — Subscription & local profile management, import, refresh, raw editor, history rollback
+  3. `subs` (`ProfilesView`) — Subscription & local profile management, one-click subscription disable (pure local-node mode), import, refresh, raw editor, history rollback
   4. `rules` (`RulesView`) — Policy groups overview, local rules & remote rule-sets
   5. `conns` (`ConnectionsView`) — Live active & closed connections inspector with search, sort, and close actions
   6. `dns` (`DnsView`) — Live DNS record inspector, query filtering, and DNS / Fake-IP cache flush actions

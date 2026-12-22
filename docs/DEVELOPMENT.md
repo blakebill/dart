@@ -8,7 +8,7 @@ This guide covers environment setup, building, debugging, testing, packaging, an
 | --- | --- | --- |
 | Windows | Windows 10 (19041+) or Windows 11 (`x64` / `ARM64`) | Required for WinUI 3 / Windows App SDK & Win32 P/Invoke |
 | .NET SDK | `.NET 11` (`11.0.100+`, pinned in `global.json` with `rollForward: latestFeature`) | Compiling `Dart.Core`, `Dart.App`, and `Dart.Tests` |
-| PowerShell | Windows PowerShell 5.1+ or PowerShell 7 (`pwsh`) | Running `scripts/*.ps1` |
+| PowerShell 7 | PowerShell 7.0+ (`pwsh`) | Required by `#Requires -Version 7.0` across all `scripts/*.ps1` |
 | Velopack CLI (`vpk`) | Pinned in `dotnet-tools.json` (`1.2.161`, restored via `dotnet tool restore`) | Installer & delta patch packaging (`Dart-win-Setup.exe`, `.nupkg`, `releases.win.json`) |
 | VS 2022/2026 C++ Build Tools | MSVC `link.exe` + Windows SDK | Required for default NativeAOT release publishing (`-p:EnableNativeAot=true`; optional when using `-CoreClr`) |
 
@@ -21,7 +21,7 @@ Core NuGet dependencies (managed in project files and monitored by `.github/depe
 
 ```text
 Dart.sln
-├─ Directory.Build.props           Shared version (3.2.1), LangVersion=latest, Nullable, Deterministic
+├─ Directory.Build.props           Shared version (3.2.2), LangVersion=latest, Nullable, Deterministic
 ├─ global.json                     Pins .NET 11 SDK
 ├─ dotnet-tools.json               Pins local Velopack CLI (`vpk` 1.2.161)
 ├─ src/Dart.Core/                  AOT-compatible core library (zero UI dependencies)
@@ -94,12 +94,13 @@ dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release -p:Platform=
 
 Test suites in `tests/Dart.Tests/`:
 - **`AppVersionTests.cs`**: Dynamic assembly version resolution (`AppConstants.AppVersion`) and `NormalizeVersionString` stripping of `+sha` metadata, `v` prefixes, and trailing `.0` revisions.
-- **`LegacyMigrationTests.cs`**: `LegacyInstallMigrationService` command-line parsing, Inno vs. NSIS detection, registry uninstall matching (excluding Velopack's own entry, Google Dart SDK, and `msiexec`), and silent uninstall argument formatting.
-- **`UiLogicAndRegressionTests.cs`**: `LogWindowPlanner` tail-windowing & O(shift) ring-buffer rotation plans, `CoreManager` 400-log cap/throughput bounds, `I18n` zh/en catalog completeness & formatters, and AOT JSON round-trip for `UiSelfTestReport`.
-- **`ParsersAndConverterTests.cs`**: Share-link parsing (`vmess`, `vless` including Reality, `trojan`, `ss`, `hysteria2`/`hy2`, `tuic`, `anytls`), region detection, policy group cycle-breaking/normalization, proxy-provider security validation, local rules engine, YAML scalar/schema edge cases, and **real `fletch.exe --check` + live API validation** across TUN / DNS / routing-mode permutations.
-- **`StoreAndSmartEngineTests.cs`**: `AppStore` v4 split-payload persistence, backup/double-corrupt recovery & null sanitization, legacy Electron config & schema v0 migration, `ProfileHistoryStore` & `BackupService` round-trips, `SmartSelectionEngine` hysteresis / outage suppression / persistence, update tag comparison & secret redaction, `ElevatedTunHelper` / `DartTunService` (CLI switch detection, DACL SDDL, protected directory ACL & binary pinning, request path validation, deterministic Wintun GUIDs, Named Pipe identity verification), native `UwpLoopback` SID marshalling & `FirewallAPI` query, `TaskSchedulerCom` round-trips, `ShellFileDialogCom` probes, stalled-body timeout & empty Clash rule-set handling, and crash/TUN diagnostics.
+- **`LegacyMigrationTests.cs`**: `LegacyInstallMigrationService` command-line parsing, Inno vs. NSIS detection, registry uninstall matching (excluding Velopack's own entry, Google Dart SDK, and `msiexec`), silent uninstall argument formatting, and Velopack install-root CWD unpinning (`FileUtils.IsPathInsideInstallRoot` / `UnpinProcessWorkingDirectoryFromInstallRoot`).
+- **`UiLogicAndRegressionTests.cs`**: `LogWindowPlanner` tail-windowing & O(shift) ring-buffer rotation plans, `CoreManager` 400-log cap/throughput bounds, bilingual `ReleaseNotesCatalog` What's New resolution, `I18n` zh/en catalog completeness & formatters, and AOT JSON round-trip for `UiSelfTestReport`.
+- **`ParsersAndConverterTests.cs`**: Share-link import/export (`halo`, `vmess`, `vless` including Reality, `trojan`, `ss`, `hysteria2`/`hy2`, `tuic`, `anytls`, `socks5`, `http`/`https`), region detection, policy group cycle-breaking/normalization, proxy-provider security validation, local rules engine, YAML scalar/schema edge cases, and **real `fletch.exe --check` + live API validation** across TUN / DNS / routing-mode permutations.
+- **`StoreAndSmartEngineTests.cs`**: `AppStore` v4 transactional rollback & split-payload persistence, atomic snapshot payload protection, unified `ResolveRestoredActiveSubId` deactivated-subscription & legacy backup semantics, backup/double-corrupt recovery & null sanitization, legacy Electron config & schema v0 migration, `ProfileHistoryStore` & `BackupService` 64 MB symmetrical round-trips, `SmartSelectionEngine` hysteresis / outage suppression / persistence, update tag comparison & secret redaction, `ElevatedTunHelper` / `DartTunService` (CLI switch detection, DACL SDDL, protected directory ACL & binary pinning, request path validation, deterministic Wintun GUIDs, Named Pipe identity verification), native `UwpLoopback` SID marshalling & `FirewallAPI` query, `TaskSchedulerCom` round-trips, `ShellFileDialogCom` probes, stalled-body timeout & empty Clash rule-set handling, and crash/TUN diagnostics.
+- **`ModernizationAndCoordinatorTests.cs`**: Strict one-way acyclic `Dart.Core` directory/namespace layering enforcement (`DartCore_DirectoryAndNamespaceLayering_EnforcesStrictOneWayAcyclicDependencies`), `OperationCoordinator` lane cancellation/supersession, `BackupManifestVerifier` (`bm1`) canonical determinism, and `RecoveryEvaluator` decision matrices.
 - **`FletchKernelIntegrationTests.cs`**: End-to-end live `fletch.exe` kernel lifecycle, native JSON logs, Smart failover & dial feedback, staged hot reload, split-horizon private DNS, and independent SHA-256 core updater verification.
-- **`BugAuditRegressionTests.cs` & `ComprehensiveAuditRegressionTests.cs`**: Targeted regression coverage for Named Pipe ACLs, YAML escaping & merge-key safety, DNS `MatchSpecificity` precedence, loopback HTTP 403 UA/route recovery, delay cache epoch isolation, and AOT serialization boundaries.
+- **`BugAuditRegressionTests.cs` & `ComprehensiveAuditRegressionTests.cs`**: Targeted regression and cross-feature end-to-end coverage for Named Pipe ACLs, YAML escaping & merge-key safety, DNS `MatchSpecificity` precedence, local-node takeover & brand-named hub detection, deactivated-subscription backup/restore/refresh/restart matrices, startup/runtime recovery reconciliation, loopback HTTP 403 UA/route recovery, delay cache epoch isolation, and AOT serialization boundaries.
 - **`HotPathBenchmarkTests.cs`**: Deterministic 7-workload hot-path benchmark covering 50k-rule Clash YAML parsing, `CoreConfigBuilder.Build`, 40k region/pseudo-node evaluations, 20k local rules & share links, 128 KB secret redaction, 50k-rule route inspection, and 1,500-connection analytics + Smart selection (`DART_BENCH_OUT` JSON export).
 
 > **Note**: Tests that invoke `fletch.exe --check` require `bin/fletch/fletch.exe` and `bin/fletch/fletch.fgd` to be present (fetched by `./scripts/fetch-core.ps1`). When running tests in a clean checkout without bundled binaries, run `./scripts/fetch-core.ps1` beforehand.
@@ -122,8 +123,8 @@ Test suites in `tests/Dart.Tests/`:
 # Fallback CoreCLR build (when MSVC C++ Desktop Build Tools are unavailable)
 ./scripts/build-installer.ps1 -CoreClr
 
-# Override version, pass GitHub token for delta fetch, and skip redundant tests/core fetch
-./scripts/build-installer.ps1 -Version 1.1.0 -SkipTests -SkipFetchCore -GitHubToken $env:GITHUB_TOKEN
+# Override version, pass GitHub token for delta fetch, and skip redundant tests/core fetch (run in PowerShell 7 / pwsh)
+./scripts/build-installer.ps1 -Version 3.2.2 -SkipTests -SkipFetchCore -GitHubToken $env:GITHUB_TOKEN
 ```
 
 Outputs generated in `release/` (ignored by Git):

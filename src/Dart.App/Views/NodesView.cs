@@ -4,6 +4,7 @@ using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
+using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -38,15 +39,17 @@ public sealed partial class NodesView : ShellPageBase {
     private static readonly (string Key, string? Glyph)[] SubTabSpecs = [("nodes", "\uE774"), ("groups", "\uE8AB")];
     private static readonly (string Key, string? Glyph)[] PolicyModeSpecs =
         [("source", null), ("proxy", null), ("direct", null), ("reject", null)];
-    private static readonly (string Key, string Zh, string En)[] SortOptions =
-        [("default", "默认顺序", "Default Order"), ("latency", "延迟从低到高", "Lowest Latency"), ("name", "按名称排序", "Name A-Z")];
+    private static readonly (string Key, string Zh, string En)[] SortOptions = [
+        ("default", "默认顺序", "Default Order"), ("score", "Smart 评分最高", "Highest Smart Score"),
+        ("latency", "延迟从低到高", "Lowest Latency"), ("name", "按名称排序", "Name A-Z")
+    ];
     private static readonly Comparer<NodeRenderState> NameOrderComparer = Comparer<NodeRenderState>.Create(
         static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Entry.CleanName, b.Entry.CleanName));
 
     private SelectorBar _viewModeBar = null!;
     private Action<string[]?, string?> _syncViewModeBar = null!;
     private Action<UIElement, int, bool> _navigateSubTab = null!;
-    private Action<CoreRuntimeStatus, List<string>, bool, bool>? _updateStrategies;
+    private Action<CoreRuntimeStatus, List<string>, string, bool, bool>? _updateStrategies;
     private readonly BadgeSlot _countBadge = Align(new BadgeSlot(), HAlign.Left);
     private StackPanel _nodeToolsCluster = null!;
     private AutoSuggestBox _searchBox = null!;
@@ -255,7 +258,8 @@ public sealed partial class NodesView : ShellPageBase {
         hc.Add(HashCode.Combine(_lastLang, ThemeKey, _isCompactWidth, isCapped, _cachedEntriesKey, _filteredCount));
         for (var i = 0; i < _filteredCount; i++) {
             ref readonly var s = ref _filteredStates[i];
-            hc.Add(HashCode.Combine(s.Entry.Node.Name, s.EffectiveDelay, s.Tested, s.FbRank, s.Flags, s.Quality?.Level));
+            hc.Add(HashCode.Combine(s.Entry.Node.Name, s.EffectiveDelay, s.Tested, s.FbRank, s.Flags,
+                s.Quality?.Level, s.Quality?.Score));
         }
         var renderHash = hc.ToHashCode();
         if (_hasPairsRenderHash && renderHash == _lastPairsRenderHash && _filteredCount > 0 && _nodesRepeater.ItemsSource != null) return;
@@ -368,7 +372,7 @@ public sealed partial class NodesView : ShellPageBase {
         var customFb = CoreConfigBuilder.ResolveCustomFallbackNames(sub?.FallbackNodes, allNodes);
         _lastFallbackRanks = new(customFb.Count, StringComparer.Ordinal);
         for (var i = 0; i < customFb.Count; i++) _lastFallbackRanks[customFb[i]] = i + 1;
-        RenderStrategyCards(st, customFb, allNodes.Count > 0, lang, en);
+        RenderStrategyCards(st, customFb, allNodes.Count > 0, settings.SmartMode, lang, en);
         if (allNodes.Count == 0) {
             (_filteredCount, _boundPairsCount, _hasPairsRenderHash, _lastRegionBarKey) = (0, 0, false, "");
             (_regionBarCard.Visibility, _nodesRepeater.Visibility, _nodesRepeater.ItemsSource) = (Collapsed, Collapsed, null);
@@ -417,13 +421,14 @@ public sealed partial class NodesView : ShellPageBase {
         }
         ApplyFilterAndSort();
     }
-    private void RenderStrategyCards(CoreRuntimeStatus st, List<string> customFb, bool hasNodes, string lang, bool en) {
-        int? DelayOf(string? n) => n != null ? Ctrl.Api.GetCachedDelay(n) : null;
+    private void RenderStrategyCards(CoreRuntimeStatus st, List<string> customFb, bool hasNodes,
+        string smartMode, string lang, bool en) {
+        int? DelayOf(string? n) => n != null ? Ctrl.GetEffectiveNodeDelay(n) : null;
         var smart = st.Running ? Ctrl.PeekSmartInspect() : null;
-        var smartLastSeq = smart?.Decisions is { Count: > 0 } decs ? decs[^1].Sequence : 0L;
+        var smartLastSeq = SmartSelectionEngine.GetLatestDecision(smart?.Decisions)?.Sequence ?? 0L;
         var key = $"{lang}|{ThemeKey}|{hasNodes}|{st.Running}|{st.Selected}|{st.AutoNow}:{DelayOf(st.AutoNow)}|"
                 + $"{st.SmartNow}:{DelayOf(st.SmartNow)}|{st.FallbackNow}:{DelayOf(st.FallbackNow)}|{string.Join(',', customFb)}|"
-                + $"{smart?.Mode}|{smart?.Preferred}|{smart?.Buckets.Count ?? 0}|{smartLastSeq}";
+                + $"{smartMode}|{smart?.Mode}|{smart?.Preferred}|{smart?.Buckets.Count ?? 0}|{smartLastSeq}";
         if (_updateStrategies != null && key == _lastStrategyKey) return;
         _lastStrategyKey = key;
         if (_updateStrategies == null) {
@@ -432,13 +437,15 @@ public sealed partial class NodesView : ShellPageBase {
                 (AppConstants.AutoGroup, "Auto", "\uEC4A", StatusGreen),
                 (AppConstants.SmartGroup, "Smart", "\uE945", AccentBlue),
                 (AppConstants.FallbackGroup, "Fallback", "\uEA18", StatusYellow)];
-            Action<CoreRuntimeStatus, List<string>, bool, bool>? updaters = null;
+            Action<CoreRuntimeStatus, List<string>, string, bool, bool>? updaters = null;
             for (var i = 0; i < 3; i++) {
                 var (d, idx) = (defs[i], i);
                 TextBlock titleTxt = Txt(d.Title, 14, bold: true), descTxt = Txt(size: 12, subtle: true, ellipsis: true),
                           nowTxt = Txt(size: 12, ellipsis: true);
                 BadgeSlot activeBadge = new() { Visibility = Collapsed }, delayBadge = new() { Visibility = Collapsed };
-                var hdr = Cols("Auto,1*,Auto", 8, MakeIconChip(d.Glyph, d.Accent, 28, 13, 6), titleTxt, activeBadge);
+                BadgeSlot? modeBadge = idx == 1 ? new() : null;
+                FrameworkElement titleSlot = modeBadge != null ? HStack(6, titleTxt, modeBadge) : titleTxt;
+                var hdr = Cols("Auto,1*,Auto", 8, MakeIconChip(d.Glyph, d.Accent, 28, 13, 6), titleSlot, activeBadge);
                 if (idx == 2) hdr.Margin = new(0, 0, 30, 0);
                 var btn = new Button { HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
                     VerticalContentAlignment = VAlign.Stretch, Padding = new(12, 8, 12, 8), CornerRadius = new(8),
@@ -455,27 +462,16 @@ public sealed partial class NodesView : ShellPageBase {
                     slotEl = new Grid { Children = { btn, editBtn } };
                 }
                 _strategyElements[i] = slotEl; _strategyGrid.Children.Add(slotEl);
-                updaters += (curSt, fb, anyNodes, isEn) => {
+                updaters += (curSt, fb, cfgSmartMode, anyNodes, isEn) => {
                     var curSmart = curSt.Running ? Ctrl.PeekSmartInspect() : null;
-                    string smartDesc;
-                    if (curSmart != null) {
-                        var bCnt = curSmart.Buckets.Count;
-                        if (!string.IsNullOrEmpty(curSmart.Preferred))
-                            smartDesc = isEn ? $"Smart v2 · Pinned ({bCnt} buckets)" : $"Smart v2 · 已手动固定（{bCnt} 分桶）";
-                        else if (curSmart.Decisions is { Count: > 0 } ds) {
-                            var lastD = ds[^1];
-                            smartDesc = isEn ? $"Smart v2 ({curSmart.Mode}) · {bCnt} buckets · {lastD.Reason}"
-                                             : $"Smart v2（{curSmart.Mode}）· {bCnt} 分桶 · {lastD.Reason}";
-                        } else {
-                            smartDesc = isEn ? $"Smart v2 ({curSmart.Mode}) · {bCnt} active buckets"
-                                             : $"Smart v2（{curSmart.Mode}）· {bCnt} 个活跃分桶";
-                        }
-                    } else {
-                        smartDesc = isEn ? "Fletch Smart v2 kernel routing engine" : "Fletch Smart v2 内核自学习选路引擎";
+                    if (modeBadge != null) {
+                        var effMode = !string.IsNullOrEmpty(curSmart?.Mode) ? curSmart.Mode : cfgSmartMode;
+                        modeBadge.Set(SmartSelectionEngine.FormatModeLabel(effMode, isEn), "neutral");
                     }
+                    var smartDesc = SmartSelectionEngine.FormatStrategyCardSubtitle(curSmart, isEn);
                     var smartNow = !string.IsNullOrEmpty(curSt.SmartNow) ? curSt.SmartNow
                         : !string.IsNullOrEmpty(curSmart?.Preferred) ? curSmart.Preferred
-                        : curSmart?.Decisions is { Count: > 0 } sds ? sds[^1].Selected : null;
+                        : SmartSelectionEngine.GetLatestRouteDecision(curSmart?.Decisions)?.Selected;
                     var (desc, now) = idx switch {
                         0 => (isEn ? "Periodic concurrent probing for lowest-latency routing" : "周期性并发探测，动态优选最低时延", curSt.AutoNow),
                         1 => (smartDesc, smartNow),
@@ -491,6 +487,8 @@ public sealed partial class NodesView : ShellPageBase {
                     SetStyle(btn, sel ? TryGetStyle("SelectedCardButtonStyle") : null);
                     btn.BorderThickness = new(sel ? (IsHighContrast ? 2 : 1.5) : 1);
                     AutomationProperties.SetHelpText(btn, desc);
+                    if (idx == 1)
+                        SetToolTipIfChanged(btn, curSmart != null ? SmartSelectionEngine.FormatDashboardSmartSummary(curSmart, isEn) : null);
                     if (editBtn == null) return;
                     editBtn.IsEnabled = anyNodes; if (editIcon != null) editIcon.Foreground = SubtleTextBrush();
                     SetA11y(editBtn, isEn ? "Configure primary & backup order" : "配置主备节点顺序");
@@ -498,7 +496,7 @@ public sealed partial class NodesView : ShellPageBase {
             }
             _updateStrategies = updaters; ReflowGrid(_strategyGrid, _isCompactWidth, [1.0, 1.0, 1.0], _strategyElements);
         }
-        _updateStrategies!(st, customFb, hasNodes, en);
+        _updateStrategies!(st, customFb, smartMode, hasNodes, en);
     }
     private void ApplyFilterAndSort() {
         if (!Initialized || _cachedNodeEntries.Count == 0) return;
@@ -527,7 +525,15 @@ public sealed partial class NodesView : ShellPageBase {
             if (isSmartSel && !CoreConfigBuilder.HasDialerProxy(e.Node) && !_lastSmartMembers.Contains(name)) flags |= FlagSmartExcluded;
             _filteredStates[count++] = new(e, delay, delay > 0 ? delay : int.MaxValue, tested, fbRank, flags, qInfo);
         }
-        if (_sortMode == "latency" && count > 1) {
+        if (_sortMode == "score" && count > 1) {
+            if (_sortKeys.Length < count) _sortKeys = new long[count];
+            for (var i = 0; i < count; i++) {
+                var sc = _filteredStates[i].Quality?.Score;
+                long scoreKey = sc.HasValue ? 1000 - Clamp(sc.Value, 0, 1000) : 1001;
+                _sortKeys[i] = (scoreKey << 51) | ((long)_filteredStates[i].SortDelayKey << 20) | (uint)i;
+            }
+            Array.Sort(_sortKeys, _filteredStates, 0, count);
+        } else if (_sortMode == "latency" && count > 1) {
             if (_sortKeys.Length < count) _sortKeys = new long[count];
             for (var i = 0; i < count; i++) _sortKeys[i] = ((long)_filteredStates[i].SortDelayKey << 20) | (uint)i;
             Array.Sort(_sortKeys, _filteredStates, 0, count);
@@ -786,7 +792,7 @@ public sealed partial class NodesView : ShellPageBase {
             }
         }
         private static async Task RefreshSmartTelemetrySafeAsync(DartController ctrl) {
-            try { await ctrl.GetSmartInspectAsync(32); } catch { }
+            try { await ctrl.GetSmartInspectAsync(32, forceRefresh: true); } catch { }
         }
         private void ApplyDelayVisuals(int delay, bool tested) {
             var txt = delay > 0 ? $"{delay} ms" : tested ? (_boundLang == "en" ? "Timeout" : "超时") : I18n.T("nodes.test", _boundLang);
@@ -828,16 +834,12 @@ public sealed partial class NodesView : ShellPageBase {
             (Container.Opacity, _selectBtn.IsEnabled) = (sup ? 1.0 : 0.62, sup);
             if (_pingRing?.IsActive != true) _pingBtn.IsEnabled = sup;
             _protoBadge.Set(entry.ProtoUpper, "indigo"); SetText(_metaText, entry.MetaStr);
-            var showQ = sup && state.Quality is { Level: not "unknown" };
+            var showQ = sup && state.Quality is { Level: not ("unknown" or "") };
             if (showQ) {
                 var q = state.Quality!;
-                _qualityBadge.Set(I18n.T("quality." + q.Level, lang), q.Level);
-                var qParts = new List<string>(4);
-                if (q.Ewma is > 0) qParts.Add($"RTT {q.Ewma.Value:0}ms");
-                if (q.JitterMs > 0) qParts.Add($"Jitter {q.JitterMs:0}ms");
-                if (q.ThroughputKbps > 0) qParts.Add($"{q.ThroughputKbps / 1000.0:0.0} Mbps");
-                if (q.FailureRate > 0) qParts.Add($"Fail {q.FailureRate * 100:0.#}%");
-                SetToolTipIfChanged(_qualityBadge, qParts.Count > 0 ? $"Smart v2 · {string.Join(" · ", qParts)}" : null);
+                _qualityBadge.Set(SmartSelectionEngine.FormatQualityBadgeText(q, en), q.Level);
+                var qTip = SmartSelectionEngine.FormatQualityTooltip(q, en);
+                SetToolTipIfChanged(_qualityBadge, string.IsNullOrEmpty(qTip) ? null : qTip);
             } else {
                 SetToolTipIfChanged(_qualityBadge, null);
             }

@@ -1,28 +1,20 @@
-using System.Globalization;
-using System.Text.Json;
 using Dart.App.Helpers;
 using Dart.Core.Converter;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
-using Dart.Core.Serialization;
 using Dart.Core.Storage;
-using Dart.Core.SystemIntegration;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using static System.Math;
 using static Dart.App.Helpers.UiKit;
-using static Dart.App.Services.VelopackLifecycle;
 using static Microsoft.UI.Xaml.Visibility;
 using HAlign = Microsoft.UI.Xaml.HorizontalAlignment;
-using VAlign = Microsoft.UI.Xaml.VerticalAlignment;
 
 namespace Dart.App.Dialogs;
 
 public static partial class AppDialogs {
-    // ==================== RULES, PROFILES, FALLBACK & CUSTOM NODES ====================
+    // ==================== PROFILES, MAIN CONFIG, FALLBACK & SMART REGIONS ====================
     private sealed partial class FallbackAvailRowControl : Button {
         private readonly BadgeSlot _region = new("", "neutral"), _proto = new("", "indigo");
         private readonly TextBlock _name = Txt(size: 12.5, ellipsis: true);
@@ -89,6 +81,73 @@ public static partial class AppDialogs {
                     return L(en, $"Save failed: {ex.Message}", $"保存失败：{ex.Message}");
                 }
             }, saveButtonText: saveText, footerHint: hint);
+    }
+
+    public static async Task<bool> ShowMainConfigEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
+        using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
+        var initialYaml = await Task.Run(ctrl.GetMainConfigEditorContent);
+        if (App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
+        var isRunning = ctrl.Core.IsRunning;
+        var saveText = isRunning ? L(en, "Save & Apply", "保存并应用") : L(en, "Save", "保存");
+        var hint = isRunning
+            ? L(en, "Applied on save · Ctrl+F Find · F3 Next · Ctrl+Z Undo · Ctrl+S Save",
+                "保存后立即应用 · Ctrl+F 搜索 · F3 下一处 · Ctrl+Z 撤销 · Ctrl+S 保存")
+            : L(en, "Saved to disk; takes effect on next core start · Ctrl+F Find · Ctrl+Z Undo · Ctrl+S Save",
+                "已保存到本地，下次启动内核后生效 · Ctrl+F 搜索 · Ctrl+Z 撤销 · Ctrl+S 保存");
+        var ownerHwnd = App.CurrentApp.MainShell is { } sh ? WinRT.Interop.WindowNative.GetWindowHandle(sh) : 0;
+        return await RawProfileEditorWindow.ShowModalAsync(ownerHwnd,
+            L(en, "Edit Main Configuration · config.yaml", "编辑主配置文件 · config.yaml"),
+            initialYaml, IsDarkTheme, en, async edited => {
+                var willApplyLive = ctrl.Core.IsRunning;
+                try {
+                    await ctrl.SaveMainConfigYamlAsync(edited);
+                    ctrl.RaiseToast(willApplyLive
+                        ? L(en, "Main configuration saved and applied to running core.",
+                            "主配置文件已保存并应用到运行中的内核。")
+                        : L(en, "Main configuration saved; takes effect on next core start.",
+                            "主配置文件已保存，下次启动内核后生效。"), false);
+                    return null;
+                } catch (OperationSupersededException) {
+                    return L(en, "Save was interrupted by another operation. Click Save to try again.",
+                        "保存被其他操作中断，请再次点击「保存」重试。");
+                } catch (OperationRecoveryException ex) {
+                    return L(en, $"Apply failed and recovery is required: {ex.Message}",
+                        $"应用配置失败且需要恢复：{ex.Message}");
+                } catch (InvalidDataException ex) {
+                    return L(en, $"Validation failed (not saved): {ex.Message}",
+                        $"配置校验失败（未保存）：{ex.Message}");
+                } catch (Exception ex) {
+                    if (willApplyLive && ctrl.ConfigApplyState == RuntimeConsistencyState.RolledBack)
+                        return L(en, $"Apply failed and rolled back to previous configuration: {ex.Message}",
+                            $"应用失败，已自动回滚至原配置：{ex.Message}");
+                    return L(en, $"Save failed: {ex.Message}", $"保存失败：{ex.Message}");
+                }
+            }, saveButtonText: saveText, footerHint: hint);
+    }
+
+    public static async Task<bool> ShowResetMainConfigConfirmDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
+        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;
+        var errBar = MakeErrorBar();
+        var msg = L(en,
+            "Reset the main configuration to Dart's default generated config? Custom YAML overrides will be cleared, "
+            + "while existing ports, TUN, DNS, and routing mode settings are preserved.",
+            "确定要恢复主配置文件为默认生成配置吗？这将清除自定义 YAML 覆写，并保留当前的端口、TUN、DNS 与路由模式设置。");
+        var dlg = BuildDlg(root, L(en, "Reset Main Configuration", "恢复默认主配置"),
+            VStack(10, Txt(msg, 13.5, wrap: true), errBar),
+            pri: L(en, "Reset Default", "恢复默认"), close: L(en, "Cancel", "取消"),
+            minW: 400, maxW: 520, def: ContentDialogButton.Close);
+        var reset = false;
+        BindDeferredClick(dlg, true, async _ => {
+            var willApplyLive = ctrl.Core.IsRunning;
+            await ctrl.ResetMainConfigYamlAsync();
+            reset = true;
+            ctrl.RaiseToast(willApplyLive
+                ? L(en, "Restored default main configuration and applied.", "已恢复默认主配置并立即生效。")
+                : L(en, "Restored default main configuration; takes effect on next core start.",
+                    "已恢复默认主配置，下次启动内核后生效。"), false);
+        }, errBar: errBar);
+        await ShowDialogSerializedAsync(dlg);
+        return reset;
     }
 
     public static async Task<bool> ShowProfileMetadataDialogAsync(XamlRoot? xamlRoot, DartController ctrl, SubscriptionMetadata sub) {

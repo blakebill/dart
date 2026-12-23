@@ -6,7 +6,6 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dart.Core.Models;
@@ -43,7 +42,7 @@ public sealed class BuiltCoreConfig {
     public bool LocalNodeTakeover { get; init; }
 }
 
-public static class CoreConfigBuilder {
+public static partial class CoreConfigBuilder {
     private const StringComparison Ord = StringComparison.Ordinal, Ci = StringComparison.OrdinalIgnoreCase;
     private const StringSplitOptions TrimSplit = StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries;
     private static readonly SC OrdCmp = SC.Ordinal, CiCmp = SC.OrdinalIgnoreCase;
@@ -80,14 +79,16 @@ public static class CoreConfigBuilder {
     private const string StaticCoreDefaultsYaml =
         "tcp-concurrent: true\nunified-delay: true\nkeep-alive-idle: 15\nkeep-alive-interval: 15\n" +
         "geodata-mode: true\ngeodata-loader: memconservative\ngeo-auto-update: false\n";
-    private const string StaticProfileAndSnifferHeadYaml =
-        "profile:\n  store-selected: false\n  store-fake-ip: true\nsniffer:\n  enable: true\n  force-dns-mapping: true\n" +
-        "  parse-pure-ip: true\n  override-destination: true\n  sniff:\n    HTTP:\n      ports:\n        - 80\n" +
-        "        - '8080-8880'\n      override-destination: true\n    TLS:\n      ports:\n        - 443\n        - 8443\n" +
-        "    QUIC:\n      ports:\n        - 443\n        - 8443\n  skip-domain:\n    - Mijia Cloud\n    - '+.push.apple.com'\n";
-    private const string StaticProfileAndSnifferYaml = StaticProfileAndSnifferHeadYaml +
+    private const string StaticProfileYaml = "profile:\n  store-selected: false\n  store-fake-ip: true\n";
+    private const string StaticSnifferHeadYaml =
+        "sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: true\n" +
+        "  sniff:\n    HTTP:\n      ports:\n        - 80\n        - '8080-8880'\n      override-destination: true\n" +
+        "    TLS:\n      ports:\n        - 443\n        - 8443\n    QUIC:\n      ports:\n        - 443\n        - 8443\n" +
+        "  skip-domain:\n    - Mijia Cloud\n    - '+.push.apple.com'\n";
+    private const string StaticSnifferYaml = StaticSnifferHeadYaml +
         "  skip-dst-address:\n    - '127.0.0.0/8'\n    - '10.0.0.0/8'\n    - '172.16.0.0/12'\n    - '192.168.0.0/16'\n" +
         "    - '169.254.0.0/16'\n    - '100.64.0.0/10'\n    - '224.0.0.0/4'\n    - 'fc00::/7'\n    - 'fe80::/10'\n    - 'ff00::/8'\n";
+    private const string StaticProfileAndSnifferYaml = StaticProfileYaml + StaticSnifferYaml;
     private static readonly string[] LoopbackSkipCidrs = ["127.0.0.0/8", "169.254.0.0/16", "fe80::/10", "::1/128"];
     private static readonly string[] FullSkipCidrs = [
         "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
@@ -576,9 +577,11 @@ public static class CoreConfigBuilder {
             hops.Add(rawDialNames[e.EffectiveName]);
             synthRelays.Add((e.EffectiveName, hops));
         }
+        using var mainOverlay = string.IsNullOrWhiteSpace(s.MainConfigYaml) ? null : TryParseMainConfigOverlay(s.MainConfigYaml);
         var latencyUrl = string.IsNullOrWhiteSpace(s.TestUrl) ? AC.DefaultTestUrl : s.TestUrl.Trim();
         var (rules, hasProc) = AssembleRules(s, options.HasGeoData, options.ExtraRules, s.UseBuiltinRules ? [] : profile.ClashRules,
-            routing.EffectiveOverrides, routing.AvailableRuleProviders, routing.AvailableTargets, localTakeover, sourceTerm);
+            routing.EffectiveOverrides, routing.AvailableRuleProviders, routing.AvailableTargets, localTakeover, sourceTerm,
+            mainOverlay?.PrependRules, mainOverlay?.AppendRules);
         var ipv6 = s.EnableIpv6 && !EqI(s.DnsStrategy, "ipv4_only");
         var tunInet4 = !string.IsNullOrWhiteSpace(options.TunInet4Cidr) ? options.TunInet4Cidr.Trim() : "198.18.0.1/30";
         var fakeIpRange = !string.IsNullOrWhiteSpace(options.FakeIpRange) ? options.FakeIpRange.Trim() : "198.18.0.1/16";
@@ -593,17 +596,32 @@ public static class CoreConfigBuilder {
         try {
             var w = new YamlWriter(buf);
             var mode = s.ClashMode is "global" or "direct" ? s.ClashMode : "rule";
-            w.Raw(string.Create(Inv,
-                $"mixed-port: {s.MixedPort}\nallow-lan: false\nmode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
-                $"ipv6: {(ipv6 ? "true" : "false")}\nfind-process-mode: {(hasProc ? "strict" : "'off'")}\n{StaticCoreDefaultsYaml}"));
-            w.Prop("external-controller", $"127.0.0.1:{s.ClashApiPort}");
-            w.Opt("secret", options.ClashApiSecret);
-            WriteProfileAndSnifferSection(w, s);
-            if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s);
-            var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
-            if (profileHosts is { Count: > 0 }) WriteHostsSection(w, profileHosts);
-            BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
-                profileHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
+            if (mainOverlay == null) {
+                w.Raw(string.Create(Inv,
+                    $"mixed-port: {s.MixedPort}\nallow-lan: false\nmode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
+                    $"ipv6: {(ipv6 ? "true" : "false")}\nfind-process-mode: {(hasProc ? "strict" : "'off'")}\n{StaticCoreDefaultsYaml}"));
+                w.Prop("external-controller", $"127.0.0.1:{s.ClashApiPort}");
+                w.Opt("secret", options.ClashApiSecret);
+                WriteProfileAndSnifferSection(w, s);
+                if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s);
+                var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
+                if (profileHosts is { Count: > 0 }) WriteHostsSection(w, profileHosts);
+                BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
+                    profileHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
+            } else {
+                WriteMainConfigHeaderAndCustomKeys(w, s, mode, ipv6, hasProc, options.ClashApiSecret, mainOverlay);
+                if (mainOverlay.Profile is { ValueKind: JK.Object } profEl) w.JsonProp("profile", profEl);
+                else w.Raw(StaticProfileYaml);
+                if (mainOverlay.Sniffer is { ValueKind: JK.Object } sniffEl) w.JsonProp("sniffer", sniffEl);
+                else WriteDefaultSnifferSection(w, s);
+                if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s, mainOverlay.CustomDnsHijack, mainOverlay.ExtraTunProps);
+                var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
+                var effectiveHosts = MergeMainConfigHosts(profileHosts, mainOverlay.Hosts);
+                if (effectiveHosts is { Count: > 0 }) WriteHostsSection(w, effectiveHosts);
+                if (mainOverlay.Dns is { ValueKind: JK.Object } dnsEl) w.JsonProp("dns", dnsEl);
+                else BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
+                    effectiveHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
+            }
             if (entries.Count == 0) {
                 w.Raw("proxies: []\n");
             } else {
@@ -664,7 +682,16 @@ public static class CoreConfigBuilder {
             w.Raw(StaticProfileAndSnifferYaml);
             return;
         }
-        w.Raw(StaticProfileAndSnifferHeadYaml);
+        w.Raw(StaticProfileYaml);
+        WriteDefaultSnifferSection(w, s);
+    }
+
+    private static void WriteDefaultSnifferSection(YamlWriter w, AppSettings s) {
+        if (!s.EnableTun || (s.TunBypassLan && s.TunBypassCidrs.Count == 0 && s.TunBypassDomains.Count == 0)) {
+            w.Raw(StaticSnifferYaml);
+            return;
+        }
+        w.Raw(StaticSnifferHeadYaml);
         foreach (var d in ModelNormalizers.NormalizeTunBypassDomains(s.TunBypassDomains)) {
             w.Raw("    - ");
             w.WriteScalar(ToFakeIpFilterToken(d));
@@ -674,7 +701,9 @@ public static class CoreConfigBuilder {
         w.Indented().Seq("skip-dst-address", DistinctTrim(skipBase.Concat(ModelNormalizers.NormalizeTunBypassCidrs(s.TunBypassCidrs))));
     }
 
-    private static void WriteTunSection(YamlWriter w, string inet4, bool ipv6, AppSettings s) {
+    private static void WriteTunSection(
+        YamlWriter w, string inet4, bool ipv6, AppSettings s,
+        IReadOnlyList<string>? customDnsHijack = null, IReadOnlyList<(string Key, JsonElement Val)>? extraTunProps = null) {
         var tw = w.Sub("tun");
         tw.Raw(string.Create(Inv, $"  enable: true\n  device: {AC.TunDeviceName}\n  stack: {AC.NormalizeTunStack(s.TunStack)}\n" +
             $"  mtu: {AC.NormalizeTunMtu(s.TunMtu)}\n"));
@@ -682,8 +711,12 @@ public static class CoreConfigBuilder {
         if (ipv6) tw.Seq("inet6-address", ["fdfe:dcba:9876::1/126"]);
         tw.Raw($"  auto-route: {(s.TunAutoRoute ? "true" : "false")}\n" +
                $"  strict-route: {(s.TunStrictRoute ? "true" : "false")}\n" +
-               $"  auto-detect-interface: {(s.TunAutoDetectInterface ? "true" : "false")}\n" +
-               (s.TunDnsHijack ? "  dns-hijack:\n    - 'any:53'\n    - 'tcp://any:53'\n" : "  dns-hijack: []\n"));
+               $"  auto-detect-interface: {(s.TunAutoDetectInterface ? "true" : "false")}\n");
+        if (!s.TunDnsHijack) tw.Raw("  dns-hijack: []\n");
+        else if (customDnsHijack is { Count: > 0 }) tw.Seq("dns-hijack", customDnsHijack);
+        else tw.Raw("  dns-hijack:\n    - 'any:53'\n    - 'tcp://any:53'\n");
+        if (extraTunProps is { Count: > 0 })
+            foreach (var (k, v) in extraTunProps) tw.JsonProp(k, v);
     }
 
     private static void WriteProxyEntry(YamlWriter proxiesW, ProxyNode n, string effectiveName, string? outIpVer) {
@@ -1125,14 +1158,31 @@ public static class CoreConfigBuilder {
         var (local, remote) = ResolveDnsDefaults(s);
         var def = (finalOutbound == "DIRECT" ? (s.EnableTun || s.EnableDnsOverride ? local : $"system, {local}") : remote,
             finalOutbound != "DIRECT" ? AC.ProxyGroup : "DIRECT", (string?)null);
-        if (profile == null || !s.UseProfileDns || NormDomain(host) is not { } normHost) return def;
-        var hosts = ParseHostTable(profile.ClashHosts);
+        if (NormDomain(host) is not { } normHost) return def;
+        using var mainOverlay = string.IsNullOrWhiteSpace(s.MainConfigYaml) ? null : TryParseMainConfigOverlay(s.MainConfigYaml);
+        var effectiveHosts = MergeMainConfigHosts(s.UseProfileDns ? profile?.ClashHosts : null, mainOverlay?.Hosts);
+        var hosts = ParseHostTable(effectiveHosts);
         var (canon, _, staticIps) = TraceHostChain(normHost, hosts);
         if (staticIps is { Count: > 0 }) return ($"hosts ({string.Join(", ", staticIps)})", "HOSTS", null);
-        if (s.EnableDnsOverride || profile.ClashDns is not { HasAnyEffectiveEntries: true }) return def;
+        if (mainOverlay?.Dns is { ValueKind: JK.Object } customDns) {
+            Dictionary<string, JsonElement> dm = new(CiCmp);
+            foreach (var (dk, dv) in DedupeJsonProps(customDns)) dm[dk.Trim()] = dv;
+            List<string> ReadDns(string key) =>
+                !TryGetNonNull(dm, key, out var el) ? []
+                : el.ValueKind == JK.Array ? ExtractNonEmptyStringList(el)
+                : el.ValueKind == JK.String && CleanToken(el.GetString(), 1024) is { } sv ? [sv] : [];
+            var srvs = finalOutbound == "DIRECT"
+                ? (ReadDns("direct-nameserver") is { Count: > 0 } ds ? ds : ReadDns("nameserver"))
+                : (ReadDns("fallback") is { Count: > 0 } fs ? fs : ReadDns("nameserver"));
+            return srvs is { Count: > 0 }
+                ? (srvs.Count > 1 ? $"{srvs[0]} (+{srvs.Count - 1})" : srvs[0], GetDnsDetourToken(srvs[0]) ?? def.Item2, null)
+                : def;
+        }
+        if (profile == null || !s.UseProfileDns || s.EnableDnsOverride || profile.ClashDns is not { HasAnyEffectiveEntries: true })
+            return def;
         List<string> pNames = [.. profile.Nodes.Where(static n => n != null && IsNodeSupported(n, out _)).Select(static n => n.Name)];
         List<string> prNames = [.. ProxyProviderValidator.NormalizeProxyProviders(profile.ClashProxyProviders).Keys];
-        var (psPol, tmPol) = BuildDnsSection(null, s, false, "", true, profile.ClashDns, profile.ClashHosts, profile.Nodes, false,
+        var (psPol, tmPol) = BuildDnsSection(null, s, false, "", true, profile.ClashDns, effectiveHosts, profile.Nodes, false,
             PrepareRoutingContext(profile, s, pNames, prNames), hosts);
         return (psPol.FindBestMatch(normHost, canon) ?? tmPol.FindBestMatch(normHost, canon)) is { Count: > 0 } m
             ? (m.Count > 1 ? $"{m[0]} (+{m.Count - 1})" : m[0], GetDnsDetourToken(m[0]) ?? def.Item2, m[0]) : def;
@@ -1358,10 +1408,12 @@ public static class CoreConfigBuilder {
     private static (List<string> Rules, bool HasProcessRules) AssembleRules(
         AppSettings s, bool hasGeoData, IReadOnlyList<string> extraRules, IReadOnlyList<string> clashRules,
         Dictionary<string, string> overrides, HashSet<string> ruleProviders, HashSet<string> targets,
-        bool forceProxy = false, Dictionary<string, string>? sourceTerm = null) {
+        bool forceProxy = false, Dictionary<string, string>? sourceTerm = null,
+        IReadOnlyList<string>? mainPrependRules = null, IReadOnlyList<string>? mainAppendRules = null) {
         if (s.ClashMode == "block") return (["MATCH,REJECT"], false);
         var baseLan = !s.EnableTun || s.TunBypassLan ? AC.PrivateLanRules : AC.LoopbackAndLinkLocalRules;
-        var rules = new List<string>(baseLan.Length + extraRules.Count + clashRules.Count + 16);
+        var extraCap = (mainPrependRules?.Count ?? 0) + (mainAppendRules?.Count ?? 0);
+        var rules = new List<string>(baseLan.Length + extraRules.Count + clashRules.Count + extraCap + 16);
         rules.AddRange(baseLan);
         var hasProc = false;
         if (s.EnableTun) {
@@ -1378,9 +1430,10 @@ public static class CoreConfigBuilder {
                 else if (dom.TrimStart(".*+") is { Length: > 0 } clean)
                     rules.Add($"DOMAIN-SUFFIX,{clean},DIRECT");
         }
-        Dictionary<string, string> resolvedTargets = new(targets.Count + overrides.Count + 4, CiCmp);
+        Dictionary<string, string> resolvedTargets = new(targets.Count + overrides.Count + 5, CiCmp);
         foreach (var t in targets) resolvedTargets[t] = MapRuleTargetSpan(t.AsSpan(), overrides, targets, forceProxy, sourceTerm);
         foreach (var k in overrides.Keys) resolvedTargets[k] = MapRuleTargetSpan(k.AsSpan(), overrides, targets, forceProxy, sourceTerm);
+        resolvedTargets[AC.ProxyGroup] = AC.ProxyGroup;
         resolvedTargets["DIRECT"] = "DIRECT";
         resolvedTargets["REJECT"] = "REJECT";
         resolvedTargets["REJECT-DROP"] = "REJECT";
@@ -1394,6 +1447,16 @@ public static class CoreConfigBuilder {
                 continue;
             if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) extraFinalRule ??= c;
             else rules.Add(c);
+        }
+        if (mainPrependRules is { Count: > 0 }) {
+            foreach (var raw in mainPrependRules) {
+                var norm = NormalizeMainConfigRuleLine(raw);
+                if (ConvertClashRuleLine(norm, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2)
+                    is not { } c)
+                    continue;
+                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) extraFinalRule ??= c;
+                else rules.Add(c);
+            }
         }
         if (s.BlockQuic && hasGeoData && "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOSITE,cn)))),REJECT" is var quic
             && !rules.Contains(quic, CiCmp))
@@ -1411,6 +1474,16 @@ public static class CoreConfigBuilder {
         } else {
             foreach (var raw in clashRules) {
                 if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is not { } c)
+                    continue;
+                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
+                else rules.Add(c);
+            }
+        }
+        if (mainAppendRules is { Count: > 0 }) {
+            foreach (var raw in mainAppendRules) {
+                var norm = NormalizeMainConfigRuleLine(raw);
+                if (ConvertClashRuleLine(norm, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2)
+                    is not { } c)
                     continue;
                 if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
                 else rules.Add(c);

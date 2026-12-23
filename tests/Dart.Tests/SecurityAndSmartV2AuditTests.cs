@@ -5,6 +5,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Dart.Core.Converter;
+using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
@@ -339,12 +340,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
                             ("200 OK", """{"quicDial":{"count":7,"p50Ms":32.5,"p95Ms":64.0,"p99Ms":81.0},"quicZeroRttAccepted":4}"""),
                         _ => ("404 Not Found", "{}"),
                     };
-                    var bodyBytes = Encoding.UTF8.GetBytes(respBody);
-                    var resp = $"HTTP/1.1 {statusLine}\r\nContent-Type: application/json\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
-                    var headBytes = Encoding.ASCII.GetBytes(resp);
-                    await ns.WriteAsync(headBytes, serverCts.Token);
-                    if (bodyBytes.Length > 0) await ns.WriteAsync(bodyBytes, serverCts.Token);
-                    await ns.FlushAsync(serverCts.Token);
+                    await WriteHttpResponseAndDrainAsync(client, ns, statusLine, respBody, serverCts.Token);
                 }
             }
         });
@@ -470,5 +466,1028 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.Single(snap.Subscriptions);
         Assert.Equal(200, snap.LocalRules.Count);
         Assert.Equal(0, store.PinnedSnapshotFileCount);
+    }
+
+    private sealed class NoOpSystemProxyBackend : ISystemProxyBackend
+    {
+        public ProxyRegistrySnapshot ReadSnapshot() => new();
+        public void ApplyProxy(string server, string bypass) { }
+        public void RestoreSnapshot(ProxyRegistrySnapshot snapshot) { }
+        public void DisableIfServerMatches(string server) { }
+    }
+
+    private static string ResolveRepoBinDirectory()
+    {
+        for (var cur = new DirectoryInfo(AppContext.BaseDirectory); cur != null; cur = cur.Parent)
+        {
+            if (File.Exists(Path.Combine(cur.FullName, "Dart.sln")))
+            {
+                var bin = Path.Combine(cur.FullName, "bin");
+                if (Directory.Exists(bin)) return bin;
+            }
+        }
+        throw new DirectoryNotFoundException("Could not locate repository bin directory containing fletch\\fletch.exe.");
+    }
+
+    private static async Task<(string Method, string Path, string Body)?> ReadHttpRequestAsync(
+        NetworkStream ns, CancellationToken ct)
+    {
+        var buf = new byte[16384];
+        var total = 0;
+        var headerEnd = -1;
+        while (total < buf.Length)
+        {
+            var n = await ns.ReadAsync(buf.AsMemory(total), ct);
+            if (n <= 0) break;
+            total += n;
+            var cur = Encoding.UTF8.GetString(buf, 0, total);
+            headerEnd = cur.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+            if (headerEnd >= 0) break;
+        }
+        if (headerEnd < 0) return null;
+        var rawReq = Encoding.UTF8.GetString(buf, 0, total);
+        var headerPart = rawReq[..headerEnd];
+        var reqLines = headerPart.Split("\r\n");
+        var parts = reqLines[0].Split(' ');
+        if (parts.Length < 2) return null;
+        var contentLen = 0;
+        foreach (var line in reqLines.Skip(1))
+        {
+            if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(line[15..].Trim(), out var cl))
+                contentLen = cl;
+        }
+        var bodyStartByte = Encoding.UTF8.GetByteCount(headerPart) + 4;
+        while (total - bodyStartByte < contentLen && total < buf.Length)
+        {
+            var n = await ns.ReadAsync(buf.AsMemory(total), ct);
+            if (n <= 0) break;
+            total += n;
+        }
+        var body = contentLen > 0 && total >= bodyStartByte + contentLen
+            ? Encoding.UTF8.GetString(buf, bodyStartByte, contentLen)
+            : "";
+        return (parts[0], parts[1], body);
+    }
+
+    private static async Task WriteHttpResponseAndDrainAsync(
+        TcpClient client, NetworkStream ns, string statusLine, string respBody, CancellationToken ct)
+    {
+        var bodyBytes = Encoding.UTF8.GetBytes(respBody);
+        var resp = $"HTTP/1.1 {statusLine}\r\nContent-Type: application/json\r\n" +
+                   $"Content-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+        await ns.WriteAsync(Encoding.ASCII.GetBytes(resp), ct);
+        if (bodyBytes.Length > 0) await ns.WriteAsync(bodyBytes, ct);
+        await ns.FlushAsync(ct);
+        try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+        try
+        {
+            using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            drainCts.CancelAfter(1000);
+            var drain = new byte[256];
+            while (await ns.ReadAsync(drain, drainCts.Token) > 0) { }
+        }
+        catch { }
+    }
+
+    [Fact]
+    public void SmartSelectionEngine_MapMemberQuality_MonotonyTiersAndFormatting_ZhAndEn()
+    {
+        // 1. Score monotony with increasing RTT and strict score-to-tier consistency
+        double[] rtts = [20, 40, 80, 120, 180, 260, 380, 520, 800, 1200];
+        var prevScore = 101;
+        HashSet<string> seenTiers = new(StringComparer.Ordinal);
+        foreach (var rtt in rtts)
+        {
+            var q = SmartSelectionEngine.MapMemberQuality(new SmartMemberTelemetry
+            {
+                Tag = $"N-{rtt}",
+                Alive = true,
+                EwmaRttMs = rtt,
+                Samples = 10,
+                JitterMs = 5,
+                FailureRate = 0,
+                ThroughputKbps = 0
+            });
+            Assert.NotNull(q.Score);
+            var sc = q.Score!.Value;
+            Assert.InRange(sc, 5, 100);
+            Assert.True(sc <= prevScore, $"Score should be monotonically non-increasing as RTT grows ({rtt}ms: {sc} > {prevScore}).");
+            prevScore = sc;
+
+            var expectedTier = sc >= 85 ? "excellent" : sc >= 70 ? "good" : sc >= 50 ? "fair" : "poor";
+            Assert.Equal(expectedTier, q.Level);
+            Assert.Equal((int)Math.Round(rtt), q.DisplayDelay);
+            seenTiers.Add(q.Level);
+        }
+        Assert.Equal(["excellent", "fair", "good", "poor"], seenTiers.OrderBy(static x => x, StringComparer.Ordinal).ToArray());
+
+        // 2. Monotony across failure rate, jitter, and throughput bonus
+        double[] failRates = [0.0, 0.1, 0.3, 0.6, 1.0];
+        prevScore = 101;
+        foreach (var fr in failRates)
+        {
+            var q = SmartSelectionEngine.MapMemberQuality(new SmartMemberTelemetry
+            {
+                Tag = "FR", Alive = true, EwmaRttMs = 60, Samples = 10, FailureRate = fr
+            });
+            Assert.True(q.Score!.Value <= prevScore);
+            prevScore = q.Score.Value;
+        }
+
+        double[] jitters = [0, 15, 40, 90, 200];
+        prevScore = 101;
+        foreach (var j in jitters)
+        {
+            var q = SmartSelectionEngine.MapMemberQuality(new SmartMemberTelemetry
+            {
+                Tag = "JT", Alive = true, EwmaRttMs = 60, Samples = 10, JitterMs = j
+            });
+            Assert.True(q.Score!.Value <= prevScore);
+            prevScore = q.Score.Value;
+        }
+
+        double[] throughputs = [0, 5_000, 50_000, 500_000];
+        var minTpScore = 0;
+        foreach (var tp in throughputs)
+        {
+            var q = SmartSelectionEngine.MapMemberQuality(new SmartMemberTelemetry
+            {
+                Tag = "TP", Alive = true, EwmaRttMs = 100, Samples = 10, ThroughputKbps = tp
+            });
+            Assert.True(q.Score!.Value >= minTpScore);
+            minTpScore = q.Score.Value;
+        }
+
+        // 3. Offline, unprobed, UrlTestLatencyMs fallback, ConsecutiveFails >= 2 cap, and NaN safety
+        var offline = SmartSelectionEngine.MapMemberQuality(new SmartMemberTelemetry
+        {
+            Tag = "OFF", Alive = false, EwmaRttMs = 25, Samples = 12, ConsecutiveFails = 3
+        });
+        Assert.Equal("offline", offline.Level);
+        Assert.Equal(0, offline.Score);
+        Assert.False(offline.Alive);
+
+        var unprobed = SmartSelectionEngine.MapMemberQuality(new SmartMemberTelemetry
+        {
+            Tag = "NEW", Alive = true, Samples = 0, UrlTestLatencyMs = 0
+        });
+        Assert.Equal("unknown", unprobed.Level);
+        Assert.Null(unprobed.Score);
+        Assert.Null(unprobed.DisplayDelay);
+
+        var urlTestOnly = SmartSelectionEngine.MapMemberQuality(new SmartMemberTelemetry
+        {
+            Tag = "UT", Alive = true, Samples = 0, UrlTestLatencyMs = 85
+        });
+        Assert.Equal(85, urlTestOnly.DisplayDelay);
+        Assert.NotNull(urlTestOnly.Score);
+        Assert.Equal("excellent", urlTestOnly.Level);
+
+        var capped = SmartSelectionEngine.MapMemberQuality(new SmartMemberTelemetry
+        {
+            Tag = "FLAKY", Alive = true, EwmaRttMs = 20, Samples = 15, ThroughputKbps = 100_000, ConsecutiveFails = 2
+        });
+        Assert.NotNull(capped.Score);
+        Assert.True(capped.Score!.Value <= 44, $"Expected ConsecutiveFails>=2 cap <= 44, got {capped.Score}.");
+        Assert.Equal("poor", capped.Level);
+
+        var nonFinite = SmartSelectionEngine.MapMemberQuality(new SmartMemberTelemetry
+        {
+            Tag = "NAN", Alive = true, Samples = 5, EwmaRttMs = double.NaN, UrlTestLatencyMs = 110,
+            FailureRate = double.NaN, JitterMs = double.PositiveInfinity, ThroughputKbps = double.NaN, Cost = double.NaN
+        });
+        Assert.NotNull(nonFinite.Score);
+        Assert.InRange(nonFinite.Score!.Value, 5, 100);
+        Assert.Equal(0.0, nonFinite.FailureRate);
+        Assert.Equal(0.0, nonFinite.JitterMs);
+        Assert.Equal(0.0, nonFinite.ThroughputKbps);
+        Assert.Equal(0.0, nonFinite.Cost);
+
+        // 4. FormatQualityBadgeText (zh & en)
+        Assert.Equal("", SmartSelectionEngine.FormatQualityBadgeText(null, isEn: false));
+        Assert.Equal("", SmartSelectionEngine.FormatQualityBadgeText(unprobed, isEn: true));
+        Assert.Equal("离线", SmartSelectionEngine.FormatQualityBadgeText(offline, isEn: false));
+        Assert.Equal("Offline", SmartSelectionEngine.FormatQualityBadgeText(offline, isEn: true));
+        Assert.Equal("95分 · 极佳", SmartSelectionEngine.FormatQualityBadgeText(
+            new SmartNodeQuality { Level = "excellent", Score = 95, Alive = true }, isEn: false));
+        Assert.Equal("95 · Excellent", SmartSelectionEngine.FormatQualityBadgeText(
+            new SmartNodeQuality { Level = "excellent", Score = 95, Alive = true }, isEn: true));
+        Assert.Equal("78分 · 良好", SmartSelectionEngine.FormatQualityBadgeText(
+            new SmartNodeQuality { Level = "good", Score = 78, Alive = true }, isEn: false));
+        Assert.Equal("78 · Good", SmartSelectionEngine.FormatQualityBadgeText(
+            new SmartNodeQuality { Level = "good", Score = 78, Alive = true }, isEn: true));
+        Assert.Equal("60分 · 一般", SmartSelectionEngine.FormatQualityBadgeText(
+            new SmartNodeQuality { Level = "fair", Score = 60, Alive = true }, isEn: false));
+        Assert.Equal("60 · Fair", SmartSelectionEngine.FormatQualityBadgeText(
+            new SmartNodeQuality { Level = "fair", Score = 60, Alive = true }, isEn: true));
+        Assert.Equal("32分 · 较差", SmartSelectionEngine.FormatQualityBadgeText(
+            new SmartNodeQuality { Level = "poor", Score = 32, Alive = true }, isEn: false));
+        Assert.Equal("32 · Poor", SmartSelectionEngine.FormatQualityBadgeText(
+            new SmartNodeQuality { Level = "poor", Score = 32, Alive = true }, isEn: true));
+        Assert.Equal("良好", SmartSelectionEngine.FormatQualityBadgeText(
+            new SmartNodeQuality { Level = "good", Score = null, Alive = true }, isEn: false));
+        Assert.Equal("Good", SmartSelectionEngine.FormatQualityBadgeText(
+            new SmartNodeQuality { Level = "good", Score = null, Alive = true }, isEn: true));
+
+        // 5. FormatQualityTooltip (zh & en)
+        Assert.Null(SmartSelectionEngine.FormatQualityTooltip(null, isEn: false));
+        Assert.Null(SmartSelectionEngine.FormatQualityTooltip(unprobed, isEn: true));
+
+        var offTipZh = SmartSelectionEngine.FormatQualityTooltip(offline, isEn: false)!;
+        var offTipEn = SmartSelectionEngine.FormatQualityTooltip(offline, isEn: true)!;
+        Assert.Contains("节点当前不可达", offTipZh);
+        Assert.Contains("连续失败 3 次", offTipZh);
+        Assert.Contains("Node unreachable", offTipEn);
+        Assert.Contains("3 consecutive failures", offTipEn);
+
+        var richQuality = new SmartNodeQuality
+        {
+            Level = "excellent",
+            Score = 92,
+            Alive = true,
+            Ewma = 42.4,
+            JitterMs = 6.2,
+            ThroughputKbps = 88_500,
+            Samples = 10,
+            FailureRate = 0.1
+        };
+        var richZh = SmartSelectionEngine.FormatQualityTooltip(richQuality, isEn: false)!;
+        var richEn = SmartSelectionEngine.FormatQualityTooltip(richQuality, isEn: true)!;
+        Assert.Contains("综合评分 92/100（极佳）", richZh);
+        Assert.Contains("平滑延迟 42 ms", richZh);
+        Assert.Contains("抖动 6 ms", richZh);
+        Assert.Contains("测得带宽 88.5 Mbps", richZh);
+        Assert.Contains("成功率 90%（10 次采样）", richZh);
+
+        Assert.Contains("Smart Score 92/100 (Excellent)", richEn);
+        Assert.Contains("Smooth RTT 42 ms", richEn);
+        Assert.Contains("Jitter 6 ms", richEn);
+        Assert.Contains("Bandwidth 88.5 Mbps", richEn);
+        Assert.Contains("Success 90% (10 samples)", richEn);
+    }
+
+    [Fact]
+    public void SmartSelectionEngine_NewestFirstDecisions_AdminUnpinFilterAndSummaries_ZhAndEn()
+    {
+        // Fletch 0.22.1 emits newest-first (Sequence descending) decisions
+        List<SmartDecisionEntry> newestFirst =
+        [
+            new() { Sequence = 5, Bucket = "github.com", RawHost = "github.com", Selected = "🇭🇰 HK-01", Reason = "hedged_win" },
+            new() { Sequence = 3, Bucket = "google.com", RawHost = "google.com", Selected = "🇯🇵 JP-01", Reason = "periodic" },
+            new() { Sequence = 1, Bucket = "example.com", RawHost = "example.com", Selected = "🇺🇸 US-01", Reason = "initial" },
+        ];
+        Assert.Equal(5, SmartSelectionEngine.GetLatestDecision(newestFirst)!.Sequence);
+        Assert.Equal(5, SmartSelectionEngine.GetLatestRouteDecision(newestFirst)!.Sequence);
+
+        // Administrative * / manual_unpin at higher sequence must NOT mask real route decision
+        List<SmartDecisionEntry> withAdminUnpin =
+        [
+            new() { Sequence = 6, Bucket = "*", RawHost = "*", Selected = "", Reason = "manual_unpin" },
+            new() { Sequence = 5, Bucket = "github.com", RawHost = "github.com", Selected = "🇭🇰 HK-01", Reason = "hedged_win" },
+            new() { Sequence = 1, Bucket = "old.example", RawHost = "old.example", Selected = "🇺🇸 US-01", Reason = "initial" },
+        ];
+        Assert.Equal(6, SmartSelectionEngine.GetLatestDecision(withAdminUnpin)!.Sequence);
+        var route = SmartSelectionEngine.GetLatestRouteDecision(withAdminUnpin);
+        Assert.NotNull(route);
+        Assert.Equal(5, route!.Sequence);
+        Assert.Equal("🇭🇰 HK-01", route.Selected);
+
+        // Even if Selected is populated (e.g. "*"), wildcard manual_unpin is filtered out
+        List<SmartDecisionEntry> onlyAdminUnpin =
+        [
+            new() { Sequence = 7, Bucket = "*", RawHost = "*", Selected = "*", Reason = "manual_unpin" },
+            new() { Sequence = 6, Bucket = "*", RawHost = "*", Selected = "", Reason = "manual-unpin" },
+        ];
+        Assert.Equal(7, SmartSelectionEngine.GetLatestDecision(onlyAdminUnpin)!.Sequence);
+        Assert.Null(SmartSelectionEngine.GetLatestRouteDecision(onlyAdminUnpin));
+
+        // Null inspect formatting (classic Smart introduction restored)
+        Assert.Equal("启发式流量学习引擎，毫秒级无感调度", SmartSelectionEngine.FormatStrategyCardSubtitle(null, isEn: false));
+        Assert.Equal("Heuristic traffic-learning engine with seamless dispatch", SmartSelectionEngine.FormatStrategyCardSubtitle(null, isEn: true));
+        Assert.Equal("", SmartSelectionEngine.FormatDashboardSmartSummary(null, isEn: false));
+        Assert.Equal("", SmartSelectionEngine.FormatDashboardSmartSummary(null, isEn: true));
+
+        // Pinned state (flag prefix stripped in dashboard summary; card keeps classic intro)
+        var pinnedInspect = new SmartInspectResponse
+        {
+            Group = AppConstants.SmartGroup,
+            Mode = "balanced",
+            Preferred = "🇯🇵 JP-01",
+            Decisions = withAdminUnpin
+        };
+        Assert.Equal("启发式流量学习引擎，毫秒级无感调度", SmartSelectionEngine.FormatStrategyCardSubtitle(pinnedInspect, isEn: false));
+        Assert.Equal("Heuristic traffic-learning engine with seamless dispatch", SmartSelectionEngine.FormatStrategyCardSubtitle(pinnedInspect, isEn: true));
+        Assert.Equal("智能选路：已手动固定 → JP-01", SmartSelectionEngine.FormatDashboardSmartSummary(pinnedInspect, isEn: false));
+        Assert.Equal("Smart Routing: Pinned → JP-01", SmartSelectionEngine.FormatDashboardSmartSummary(pinnedInspect, isEn: true));
+
+        // Active route state with newest-first decisions + leading admin unpin
+        var activeInspect = new SmartInspectResponse
+        {
+            Group = AppConstants.SmartGroup,
+            Mode = "latency",
+            Preferred = "",
+            Members = [new() { Tag = "🇭🇰 HK-01" }, new() { Tag = "🇯🇵 JP-01" }],
+            Buckets =
+            [
+                new() { Bucket = "github.com", Selected = "🇭🇰 HK-01" },
+                new() { Bucket = "google.com", Selected = "🇯🇵 JP-01" },
+                new() { Bucket = "openai.com", Selected = "🇯🇵 JP-01" }
+            ],
+            Decisions = withAdminUnpin
+        };
+        Assert.Equal("启发式流量学习引擎，毫秒级无感调度",
+            SmartSelectionEngine.FormatStrategyCardSubtitle(activeInspect, isEn: false));
+        Assert.Equal("Heuristic traffic-learning engine with seamless dispatch",
+            SmartSelectionEngine.FormatStrategyCardSubtitle(activeInspect, isEn: true));
+
+        var activeSumZh = SmartSelectionEngine.FormatDashboardSmartSummary(activeInspect, isEn: false);
+        var activeSumEn = SmartSelectionEngine.FormatDashboardSmartSummary(activeInspect, isEn: true);
+        Assert.Equal("智能选路（低延迟优先）· 已分流 3 个站点 · 最近：github.com → HK-01（并发竞速胜出）", activeSumZh);
+        Assert.Equal("Smart Routing (Low Latency) · 3 sites · Latest: github.com → HK-01 (Parallel race winner)", activeSumEn);
+        Assert.DoesNotContain("* →", activeSumZh);
+        Assert.DoesNotContain("manual_unpin", activeSumZh);
+        Assert.DoesNotContain("* →", activeSumEn);
+        Assert.DoesNotContain("manual_unpin", activeSumEn);
+
+        // Idle state with ONLY admin unpin events (must never render "* → (manual_unpin)")
+        var idleInspect = new SmartInspectResponse
+        {
+            Group = AppConstants.SmartGroup,
+            Mode = "stable",
+            Preferred = "",
+            Members = [new() { Tag = "N1" }, new() { Tag = "N2" }, new() { Tag = "N3" }, new() { Tag = "N4" }],
+            Buckets = [],
+            Decisions = onlyAdminUnpin
+        };
+        Assert.Equal("启发式流量学习引擎，毫秒级无感调度",
+            SmartSelectionEngine.FormatStrategyCardSubtitle(idleInspect, isEn: false));
+        Assert.Equal("Heuristic traffic-learning engine with seamless dispatch",
+            SmartSelectionEngine.FormatStrategyCardSubtitle(idleInspect, isEn: true));
+
+        var idleSumZh = SmartSelectionEngine.FormatDashboardSmartSummary(idleInspect, isEn: false);
+        var idleSumEn = SmartSelectionEngine.FormatDashboardSmartSummary(idleInspect, isEn: true);
+        Assert.Equal("智能选路（稳定性优先）· 监控 4 个节点，按站点自动择优", idleSumZh);
+        Assert.Equal("Smart Routing (Stability First) · Monitoring 4 nodes", idleSumEn);
+        Assert.DoesNotContain("* →", idleSumZh);
+        Assert.DoesNotContain("manual_unpin", idleSumZh);
+        Assert.DoesNotContain("* →", idleSumEn);
+        Assert.DoesNotContain("manual_unpin", idleSumEn);
+    }
+
+    [Fact]
+    public void SmartSelectionEngine_ReasonModeTranslations_AndI18nCompleteness()
+    {
+        (string? Token, string ExpectedZh, string ExpectedEn)[] reasonCases =
+        [
+            (null, "智能调度", "Auto-routed"),
+            ("", "智能调度", "Auto-routed"),
+            ("initial", "初始选路", "Initial route"),
+            ("cold_start", "初始选路", "Initial route"),
+            ("periodic", "自动择优", "Auto-optimized"),
+            ("better_cost", "自动择优", "Auto-optimized"),
+            ("hedged_win", "并发竞速胜出", "Parallel race winner"),
+            ("fast_fallback", "并发竞速胜出", "Parallel race winner"),
+            ("soft_fail_latency", "高延迟自动切换", "High-latency switch"),
+            ("hard_fail", "故障自动切换", "Failover on error"),
+            ("relay_retry", "重试自动切换", "Retry failover"),
+            ("ecmp-reroll", "负载均衡分流", "Load balanced"),
+            ("ecmp_reroll", "负载均衡分流", "Load balanced"),
+            ("manual_pin", "手动固定", "Manually pinned"),
+            ("manual_unpin", "已恢复自动选路", "Auto-routing resumed"),
+            ("probe-recovered", "节点恢复回切", "Node recovered"),
+            ("probe_recovered", "节点恢复回切", "Node recovered"),
+            ("ttl_expired", "路由刷新", "Route refreshed"),
+            ("experimental_future_reason", "智能调度", "experimental future reason"),
+        ];
+
+        foreach (var (token, expectedZh, expectedEn) in reasonCases)
+        {
+            var zh = SmartSelectionEngine.FormatDecisionReason(token, isEn: false);
+            var en = SmartSelectionEngine.FormatDecisionReason(token, isEn: true);
+            Assert.Equal(expectedZh, zh);
+            Assert.Equal(expectedEn, en);
+            Assert.DoesNotContain('_', zh);
+            Assert.DoesNotContain('_', en);
+        }
+
+        Assert.Equal("低延迟优先", SmartSelectionEngine.FormatModeLabel("latency", isEn: false));
+        Assert.Equal("Low Latency", SmartSelectionEngine.FormatModeLabel("latency", isEn: true));
+        Assert.Equal("稳定性优先", SmartSelectionEngine.FormatModeLabel("stable", isEn: false));
+        Assert.Equal("Stability First", SmartSelectionEngine.FormatModeLabel("stable", isEn: true));
+        Assert.Equal("均衡选路", SmartSelectionEngine.FormatModeLabel("balanced", isEn: false));
+        Assert.Equal("Balanced", SmartSelectionEngine.FormatModeLabel("balanced", isEn: true));
+        Assert.Equal("均衡选路", SmartSelectionEngine.FormatModeLabel(null, isEn: false));
+        Assert.Equal("Balanced", SmartSelectionEngine.FormatModeLabel("unknown", isEn: true));
+
+        (string Key, string ExpectedZh, string ExpectedEn)[] requiredI18n =
+        [
+            ("quality.excellent", "极佳", "Excellent"),
+            ("quality.good", "稳定", "Stable"),
+            ("quality.fair", "一般", "Fair"),
+            ("quality.poor", "较差", "Poor"),
+            ("quality.offline", "离线", "Offline"),
+            ("tools.mainConfig", "主配置编辑器", "Main Config Editor"),
+        ];
+        foreach (var (key, expectedZh, expectedEn) in requiredI18n)
+        {
+            var zh = I18n.T(key, "zh");
+            var en = I18n.T(key, "en");
+            Assert.NotEqual(key, zh);
+            Assert.NotEqual(key, en);
+            Assert.Equal(expectedZh, zh);
+            Assert.Equal(expectedEn, en);
+        }
+    }
+
+    [Fact]
+    public void HaloLatencyBucketStats_DartJsonContext_DeserializesSamplesAndLegacyCount()
+    {
+        const string payload = """
+            {
+              "quicDial": {
+                "samples": 42,
+                "avgMs": 12.1,
+                "maxMs": 28.5,
+                "p50Ms": 11.4,
+                "p95Ms": 21.0,
+                "p99Ms": 25.0,
+                "p999Ms": 28.5
+              },
+              "h2Dial": {
+                "count": 17,
+                "p50Ms": 18.0,
+                "p95Ms": 30.0,
+                "p99Ms": 45.0
+              },
+              "tcpSpliceDial": {
+                "samples": 9,
+                "count": 3,
+                "p50Ms": 5.2
+              },
+              "serverAuth": {},
+              "quicZeroRttAccepted": 11
+            }
+            """;
+
+        var perf = JsonSerializer.Deserialize(payload, DartJsonContext.Default.HaloPerformanceResponse);
+        Assert.NotNull(perf);
+        Assert.Equal(11, perf!.QuicZeroRttAccepted);
+
+        Assert.NotNull(perf.QuicDial);
+        Assert.Equal(42, perf.QuicDial!.Samples);
+        Assert.Equal(0, perf.QuicDial.Count);
+        Assert.Equal(42, perf.QuicDial.EffectiveCount);
+        Assert.Equal(12.1, perf.QuicDial.AvgMs, 3);
+        Assert.Equal(28.5, perf.QuicDial.MaxMs, 3);
+        Assert.Equal(11.4, perf.QuicDial.P50Ms, 3);
+        Assert.Equal(21.0, perf.QuicDial.P95Ms, 3);
+        Assert.Equal(25.0, perf.QuicDial.P99Ms, 3);
+        Assert.Equal(28.5, perf.QuicDial.P999Ms, 3);
+
+        Assert.NotNull(perf.H2Dial);
+        Assert.Equal(0, perf.H2Dial!.Samples);
+        Assert.Equal(17, perf.H2Dial.Count);
+        Assert.Equal(17, perf.H2Dial.EffectiveCount);
+
+        Assert.NotNull(perf.TcpSpliceDial);
+        Assert.Equal(9, perf.TcpSpliceDial!.EffectiveCount);
+
+        Assert.NotNull(perf.ServerAuth);
+        Assert.Equal(0, perf.ServerAuth!.EffectiveCount);
+    }
+
+    [Fact]
+    public async Task DartController_SmartV2StartupHotReloadUnpinGuard_AndTelemetryFallbacks()
+    {
+        var requests = new List<(string Method, string Path, string Body)>();
+        var mockPreferred = "";
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(15_000);
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                using (client)
+                using (var ns = client.GetStream())
+                {
+                    var req = await ReadHttpRequestAsync(ns, serverCts.Token);
+                    if (req == null) continue;
+                    var (method, path, body) = req.Value;
+                    lock (requests) requests.Add((method, path, body));
+
+                    string statusLine;
+                    string respBody;
+                    if (method == "GET" && path.Contains("/smart?limit=", StringComparison.Ordinal))
+                    {
+                        var pref = Volatile.Read(ref mockPreferred);
+                        statusLine = "200 OK";
+                        respBody =
+                            $$"""{"group":"🧠 Smart","mode":"balanced","preferred":"{{pref}}","egressGeneration":2,""" +
+                            """ "members":[{"tag":"HK-01","alive":true,"ewmaRttMs":44.6,"samples":8}],"buckets":[],"decisions":[]}""";
+                    }
+                    else if (method == "DELETE" && path.EndsWith("/smart/pin", StringComparison.Ordinal))
+                    {
+                        Volatile.Write(ref mockPreferred, "");
+                        statusLine = "204 No Content";
+                        respBody = "";
+                    }
+                    else if (method == "PUT" && path.StartsWith("/proxies/", StringComparison.Ordinal))
+                    {
+                        statusLine = "204 No Content";
+                        respBody = "";
+                    }
+                    else
+                    {
+                        statusLine = "404 Not Found";
+                        respBody = "{}";
+                    }
+                    await WriteHttpResponseAndDrainAsync(client, ns, statusLine, respBody, serverCts.Token);
+                }
+            }
+        });
+
+        try
+        {
+            var dir = Path.Combine(_tempDir, "ctrl-smart-unpin");
+            var noBin = Path.Combine(_tempDir, "no-bin-smart");
+            Directory.CreateDirectory(noBin);
+
+            using var ctrl = new DartController(dir, bundledBinDirectory: noBin, proxyBackend: new NoOpSystemProxyBackend());
+            ctrl.Store.UpdateSettings(s =>
+            {
+                s.ClashApiPort = port;
+                s.AutoSetSystemProxy = false;
+            });
+            List<ProxyNode> nodes =
+            [
+                new() { Name = "HK-01", Type = "socks5", Server = "127.0.0.1", Port = 1081 },
+                new() { Name = "JP-01", Type = "socks5", Server = "127.0.0.1", Port = 1082 },
+                new() { Name = "SG-01", Type = "socks5", Server = "127.0.0.1", Port = 1083 },
+            ];
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-smart",
+                Name = "SmartSub",
+                Format = "clash",
+                Nodes = nodes
+            }, makeActiveIfNone: true);
+            ctrl.Store.SelectedNode = AppConstants.SmartGroup;
+            ctrl.Store.SetNodeOverride(null);
+            ctrl.SetBackgroundDeepSleep(true);
+            ctrl.Runtime.StartCoreTestHook = (_, _) =>
+            {
+                ctrl.Runtime.ForceCoreRunningForTest = true;
+                return Task.CompletedTask;
+            };
+            ctrl.Runtime.StopCoreTestHook = () =>
+            {
+                ctrl.Runtime.ForceCoreRunningForTest = false;
+                return Task.CompletedTask;
+            };
+            ctrl.HotReloadTestHook = (_, _, _, _) => Task.FromResult(true);
+
+            // 1. Startup with pin == null and Preferred == "": DELETE .../smart/pin MUST NOT be called
+            Volatile.Write(ref mockPreferred, "");
+            await ctrl.StartCoreAsync();
+            lock (requests)
+            {
+                Assert.Contains(requests, r => r.Method == "GET" && r.Path.Contains("/smart?limit=", StringComparison.Ordinal));
+                Assert.DoesNotContain(requests, r => r.Method == "DELETE" && r.Path.EndsWith("/smart/pin", StringComparison.Ordinal));
+                Assert.DoesNotContain(requests, r => r.Method == "PUT" && r.Body.Contains("\"name\":\"\"", StringComparison.Ordinal));
+                requests.Clear();
+            }
+
+            // 2. Hot-reload with pin == null and Preferred == "": DELETE .../smart/pin MUST NOT be called
+            await ctrl.RestartCoreIfRunningAsync();
+            lock (requests)
+            {
+                Assert.Contains(requests, r => r.Method == "GET" && r.Path.Contains("/smart?limit=", StringComparison.Ordinal));
+                Assert.DoesNotContain(requests, r => r.Method == "DELETE" && r.Path.EndsWith("/smart/pin", StringComparison.Ordinal));
+                requests.Clear();
+            }
+
+            // 3. Hot-reload with pin == null and stale kernel Preferred == "HK-01": DELETE .../smart/pin MUST be called
+            Volatile.Write(ref mockPreferred, "HK-01");
+            await ctrl.RestartCoreIfRunningAsync();
+            lock (requests)
+            {
+                Assert.Equal(1, requests.Count(r => r.Method == "DELETE" && r.Path.EndsWith("/smart/pin", StringComparison.Ordinal)));
+                requests.Clear();
+            }
+            Assert.Equal("", ctrl.Smart.LatestInspect?.Preferred);
+
+            // 4. Startup with pin == null and stale kernel Preferred == "HK-01": DELETE .../smart/pin MUST be called
+            await ctrl.StopCoreAsync(rememberStopped: false);
+            Volatile.Write(ref mockPreferred, "HK-01");
+            await ctrl.StartCoreAsync();
+            lock (requests)
+            {
+                Assert.Equal(1, requests.Count(r => r.Method == "DELETE" && r.Path.EndsWith("/smart/pin", StringComparison.Ordinal)));
+                requests.Clear();
+            }
+            Assert.Equal("", ctrl.Smart.LatestInspect?.Preferred);
+
+            // 5. GetEffectiveNodeDelay & GetAvailableNodesSummary fallback to Smart v2 telemetry
+            ctrl.Api.ClearDelayCaches();
+            ctrl.Smart.Reset();
+            Assert.Null(ctrl.GetEffectiveNodeDelay("HK-01"));
+            Assert.Equal((0, 3, false), ctrl.GetAvailableNodesSummary(nodes, running: true));
+
+            ctrl.Smart.UpdateFromKernelInspect(new SmartInspectResponse
+            {
+                Group = AppConstants.SmartGroup,
+                Mode = "balanced",
+                Members =
+                [
+                    new() { Tag = "HK-01", Alive = true, EwmaRttMs = 44.6, Samples = 8 },
+                    new() { Tag = "JP-01", Alive = true, Samples = 0, UrlTestLatencyMs = 82 },
+                    new() { Tag = "SG-01", Alive = false, ConsecutiveFails = 3 }
+                ]
+            });
+
+            Assert.False(ctrl.Api.TryGetSessionDelay("HK-01", out _));
+            Assert.False(ctrl.Api.TryGetSessionDelay("JP-01", out _));
+            Assert.False(ctrl.Api.TryGetSessionDelay("SG-01", out _));
+
+            Assert.Equal(45, ctrl.GetEffectiveNodeDelay("HK-01"));
+            Assert.Equal(82, ctrl.GetEffectiveNodeDelay("JP-01"));
+            Assert.Null(ctrl.GetEffectiveNodeDelay("SG-01"));
+            Assert.Null(ctrl.GetEffectiveNodeDelay(null));
+
+            Assert.Equal((2, 3, true), ctrl.GetAvailableNodesSummary(nodes, running: true));
+            Assert.Equal((0, 3, false), ctrl.GetAvailableNodesSummary(nodes, running: false));
+
+            ctrl.Api.RecordSessionDelayForTest("SG-01", 120);
+            Assert.Equal((3, 3, true), ctrl.GetAvailableNodesSummary(nodes, running: true));
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public void MainConfig_TemplateAndEditorText_RoundTripAndGuiSettingSync()
+    {
+        var zhTpl = CoreConfigBuilder.BuildMainConfigTemplate(new AppSettings { Language = "zh" });
+        var enTpl = CoreConfigBuilder.BuildMainConfigTemplate(new AppSettings { Language = "en" });
+        Assert.Contains("mixed-port: 7890", zhTpl);
+        Assert.Contains("mixed-port: 7890", enTpl);
+
+        var defaultSettings = new AppSettings { Language = "en" };
+        Assert.Equal(enTpl, CoreConfigBuilder.BuildMainConfigEditorText(defaultSettings));
+
+        const string customYaml = """
+            # Custom top comment preserved
+            mixed-port: 7890 # inline port comment
+            allow-lan: true
+            socks-port: 7891
+            mode: rule
+            log-level: info
+            ipv6: false
+
+            # Custom hosts section preserved
+            hosts:
+              custom.local: 10.0.0.9
+
+            tun:
+              enable: false
+              device: Dart TUN
+              stack: smoltcp
+              mtu: 1500
+              auto-route: true
+              strict-route: true
+              auto-detect-interface: true
+              dns-hijack:
+                - 'any:53'
+
+            prepend-rules:
+              - DOMAIN-SUFFIX,preserved.example,DIRECT
+            """;
+
+        var settings = new AppSettings { Language = "en" };
+        CoreConfigBuilder.ValidateAndApplyMainConfigToSettings(customYaml, settings, isEn: true);
+        Assert.Equal(7890, settings.MixedPort);
+        Assert.Equal("rule", settings.ClashMode);
+        Assert.Equal("info", settings.LogLevel);
+        Assert.False(settings.EnableIpv6);
+        Assert.False(settings.EnableTun);
+        Assert.Equal(1500, settings.TunMtu);
+        Assert.Equal("smoltcp", settings.TunStack);
+
+        // Mutate GUI settings and verify BuildMainConfigEditorText syncs scalars in-place while preserving comments & custom sections
+        settings.MixedPort = 17890;
+        settings.ClashMode = "global";
+        settings.LogLevel = "warn";
+        settings.EnableIpv6 = true;
+        settings.EnableTun = true;
+        settings.TunMtu = 1400;
+        settings.TunStack = "system";
+
+        var synced = CoreConfigBuilder.BuildMainConfigEditorText(settings);
+        Assert.Contains("# Custom top comment preserved", synced);
+        Assert.Contains("mixed-port: 17890 # inline port comment", synced);
+        Assert.Contains("allow-lan: true", synced);
+        Assert.Contains("socks-port: 7891", synced);
+        Assert.Contains("mode: global", synced);
+        Assert.Contains("log-level: warning", synced);
+        Assert.Contains("ipv6: true", synced);
+        Assert.Contains("# Custom hosts section preserved", synced);
+        Assert.Contains("custom.local: 10.0.0.9", synced);
+        Assert.Contains("  enable: true", synced);
+        Assert.Contains("  stack: system", synced);
+        Assert.Contains("  mtu: 1400", synced);
+        Assert.Contains("DOMAIN-SUFFIX,preserved.example,DIRECT", synced);
+
+        var roundTripped = new AppSettings { Language = "en" };
+        CoreConfigBuilder.ValidateAndApplyMainConfigToSettings(synced, roundTripped, isEn: true);
+        Assert.Equal(17890, roundTripped.MixedPort);
+        Assert.Equal("global", roundTripped.ClashMode);
+        Assert.Equal("warn", roundTripped.LogLevel);
+        Assert.True(roundTripped.EnableIpv6);
+        Assert.True(roundTripped.EnableTun);
+        Assert.Equal(1400, roundTripped.TunMtu);
+        Assert.Equal("system", roundTripped.TunStack);
+    }
+
+    [Fact]
+    public async Task MainConfig_BuildOverlayMerge_SafetyValidationAndLiveFletchCheck()
+    {
+        const string overlayYaml = """
+            mixed-port: 7890
+            allow-lan: true
+            socks-port: 7891
+            mode: rule
+            log-level: info
+            ipv6: false
+            external-controller: 127.0.0.1:19999
+            secret: user-supplied-secret-must-be-ignored
+            sniffer:
+              enable: true
+              force-dns-mapping: true
+              parse-pure-ip: true
+              override-destination: false
+              sniff:
+                TLS:
+                  ports:
+                    - 443
+            hosts:
+              app.internal: 10.20.30.40
+              override.internal: 10.99.0.1
+            dns:
+              enable: true
+              ipv6: false
+              enhanced-mode: fake-ip
+              fake-ip-range: 198.18.0.1/16
+              nameserver:
+                - 223.5.5.5
+              fallback:
+                - 1.1.1.1
+            prepend-rules:
+              - DOMAIN-SUFFIX,prepend-smart.example,Smart
+              - DOMAIN-SUFFIX,prepend-proxy.example,PROXY
+            append-rules:
+              - DOMAIN-SUFFIX,append-direct.example,DIRECT
+            """;
+
+        var settings = new AppSettings
+        {
+            MixedPort = 7890,
+            ClashApiPort = 9090,
+            UseProfileDns = true,
+            UseBuiltinRules = false,
+            Language = "en"
+        };
+        CoreConfigBuilder.ValidateAndApplyMainConfigToSettings(overlayYaml, settings, isEn: true);
+
+        var profile = new HydratedSubscription
+        {
+            Id = "sub-overlay",
+            Name = "OverlaySub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "socks5", Server = "127.0.0.1", Port = 1080 }],
+            ClashHosts = new Dictionary<string, List<string>>(StringComparer.Ordinal)
+            {
+                ["profile-only.internal"] = ["10.1.1.1"],
+                ["override.internal"] = ["10.1.1.2"]
+            },
+            ClashRules =
+            [
+                "DOMAIN-SUFFIX,profile-mid.example,PROXY",
+                "MATCH,PROXY"
+            ]
+        };
+
+        const string managedSecret = "dart-managed-secret-0123456789ab";
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = settings,
+            ClashApiSecret = managedSecret,
+            HasGeoData = true,
+            KernelSmart = true,
+            KernelSmartMode = true
+        });
+
+        Assert.Contains("allow-lan: true", built.Yaml);
+        Assert.Contains("socks-port: 7891", built.Yaml);
+        Assert.Contains("external-controller: '127.0.0.1:9090'", built.Yaml);
+        Assert.DoesNotContain("127.0.0.1:19999", built.Yaml);
+        Assert.Contains($"secret: {managedSecret}", built.Yaml);
+        Assert.DoesNotContain("user-supplied-secret-must-be-ignored", built.Yaml);
+        Assert.Contains("override-destination: false", built.Yaml);
+        Assert.Contains("app.internal: '10.20.30.40'", built.Yaml);
+        Assert.Contains("override.internal: '10.99.0.1'", built.Yaml);
+        Assert.Contains("profile-only.internal: '10.1.1.1'", built.Yaml);
+        Assert.DoesNotContain("10.1.1.2", built.Yaml);
+        Assert.Contains("223.5.5.5", built.Yaml);
+        Assert.Contains("1.1.1.1", built.Yaml);
+
+        var idxPrepSmart = built.Rules.ToList().IndexOf($"DOMAIN-SUFFIX,prepend-smart.example,{AppConstants.SmartGroup}");
+        var idxPrepProxy = built.Rules.ToList().IndexOf($"DOMAIN-SUFFIX,prepend-proxy.example,{AppConstants.ProxyGroup}");
+        var idxProfileMid = built.Rules.ToList().IndexOf($"DOMAIN-SUFFIX,profile-mid.example,{AppConstants.ProxyGroup}");
+        var idxAppend = built.Rules.ToList().IndexOf("DOMAIN-SUFFIX,append-direct.example,DIRECT");
+        var idxMatch = built.Rules.Count - 1;
+        Assert.True(idxPrepSmart >= 0 && idxPrepProxy > idxPrepSmart);
+        Assert.True(idxProfileMid > idxPrepProxy);
+        Assert.True(idxAppend > idxProfileMid && idxAppend < idxMatch);
+        Assert.StartsWith("MATCH,", built.Rules[idxMatch], StringComparison.Ordinal);
+
+        Assert.True(ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(built.Yaml, out _, out var svcErr), svcErr);
+
+        var binDir = ResolveRepoBinDirectory();
+        var fletchExe = Path.Combine(binDir, "fletch", AppConstants.FletchBinaryName);
+        Assert.True(File.Exists(fletchExe), $"Expected bundled fletch binary at {fletchExe}");
+
+        var checkDir = Path.Combine(_tempDir, "fletch-overlay-check");
+        var store = new AppStore(checkDir);
+        using var core = new CoreManager(store, bundledBinDirectory: binDir);
+        var (ok, output) = await core.ValidateConfigYamlAsync(built.Yaml);
+        Assert.True(ok, $"fletch.exe --check failed on merged MainConfig YAML: {output}");
+    }
+
+    [Fact]
+    public async Task MainConfig_RejectsUnsafeAndManagedKeys_WithoutMutatingAppStore()
+    {
+        var dir = Path.Combine(_tempDir, "main-cfg-reject");
+        var noBin = Path.Combine(_tempDir, "no-bin-reject");
+        Directory.CreateDirectory(noBin);
+
+        using var ctrl = new DartController(dir, bundledBinDirectory: noBin, proxyBackend: new NoOpSystemProxyBackend());
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.MixedPort = 7895;
+            s.MainConfigYaml = null;
+        });
+        var initialVersion = ctrl.Store.StoreMutationVersion;
+
+        string[] invalidConfigs =
+        [
+            "mixed-port: 7890\nlisteners:\n  - name: bad\n    type: mixed\n    port: 8888\n",
+            "mixed-port: 7890\nexternal-ui: ./ui\n",
+            "mixed-port: 7890\nexternal-controller-tls: 127.0.0.1:9443\n",
+            "mixed-port: 7890\nhosts:\n  a.local: &a 10.0.0.1\n",
+            "mixed-port: 7890\nhosts:\n  a.local: 10.0.0.1\n  b.local: *a\n",
+            "mixed-port: 7890\nhosts:\n  <<: {}\n",
+            "mixed-port: 7890\nexternal-controller: 0.0.0.0:9090\n",
+            "mixed-port: 7890\nproxies:\n  - name: p1\n    type: socks5\n    server: 1.2.3.4\n    port: 1080\n",
+        ];
+
+        foreach (var badYaml in invalidConfigs)
+        {
+            var probeSettings = ctrl.Store.GetSettings();
+            Assert.Throws<InvalidDataException>(() =>
+                CoreConfigBuilder.ValidateAndApplyMainConfigToSettings(badYaml, probeSettings, isEn: true));
+            Assert.Null(probeSettings.MainConfigYaml);
+            Assert.Equal(7895, probeSettings.MixedPort);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveMainConfigYamlAsync(badYaml));
+            var after = ctrl.Store.GetSettings();
+            Assert.Null(after.MainConfigYaml);
+            Assert.Equal(7895, after.MixedPort);
+            Assert.Equal(initialVersion, ctrl.Store.StoreMutationVersion);
+        }
+    }
+
+    [Fact]
+    public async Task MainConfig_SaveResetLifecycle_AndBackupManifestVerifierRoundTrip()
+    {
+        var dir = Path.Combine(_tempDir, "main-cfg-lifecycle");
+        var binDir = ResolveRepoBinDirectory();
+
+        using var ctrl = new DartController(dir, bundledBinDirectory: binDir, proxyBackend: new NoOpSystemProxyBackend());
+        Assert.Null(ctrl.GetEffectiveActiveProfileId());
+        Assert.False(ctrl.HasCustomMainConfig);
+
+        // 1. SaveMainConfigYamlAsync with 0 nodes (synthetic fallback profile + live fletch.exe --check)
+        const string zeroNodeYaml = """
+            mixed-port: 17892
+            allow-lan: true
+            mode: direct
+            log-level: debug
+            """;
+        await ctrl.SaveMainConfigYamlAsync(zeroNodeYaml);
+        Assert.True(ctrl.HasCustomMainConfig);
+        var sAfterZero = ctrl.Store.GetSettings();
+        Assert.Equal(17892, sAfterZero.MixedPort);
+        Assert.Equal("direct", sAfterZero.ClashMode);
+        Assert.Equal("debug", sAfterZero.LogLevel);
+        Assert.Contains("allow-lan: true", sAfterZero.MainConfigYaml);
+        Assert.Contains("mixed-port: 17892", ctrl.GetMainConfigEditorContent());
+
+        // 2. SaveMainConfigYamlAsync with an active profile
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-main-cfg",
+            Name = "MainCfgSub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Node-A", Type = "socks5", Server = "127.0.0.1", Port = 1080 }]
+        }, makeActiveIfNone: true);
+
+        const string activeProfYaml = """
+            mixed-port: 17893
+            allow-lan: true
+            socks-port: 17894
+            mode: global
+            log-level: info
+            prepend-rules:
+              - DOMAIN-SUFFIX,saved-active.example,DIRECT
+            """;
+        await ctrl.SaveMainConfigYamlAsync(activeProfYaml);
+        Assert.True(ctrl.HasCustomMainConfig);
+        Assert.Equal(17893, ctrl.Store.GetSettings().MixedPort);
+        Assert.Equal("global", ctrl.Store.GetSettings().ClashMode);
+
+        var (_, builtWithCustom) = await ctrl.BuildCurrentConfigInternalAsync();
+        Assert.Contains("mixed-port: 17893", builtWithCustom.Yaml);
+        Assert.Contains("socks-port: 17894", builtWithCustom.Yaml);
+        Assert.Contains("DOMAIN-SUFFIX,saved-active.example,DIRECT", builtWithCustom.Rules);
+
+        // 3. ResetMainConfigYamlAsync restores default template while preserving synced port/mode settings
+        await ctrl.ResetMainConfigYamlAsync();
+        Assert.False(ctrl.HasCustomMainConfig);
+        var sAfterReset = ctrl.Store.GetSettings();
+        Assert.Null(sAfterReset.MainConfigYaml);
+        Assert.Equal(17893, sAfterReset.MixedPort);
+        Assert.Equal("global", sAfterReset.ClashMode);
+
+        var resetEditorText = ctrl.GetMainConfigEditorContent();
+        Assert.Contains("mixed-port: 17893", resetEditorText);
+        Assert.Contains("mode: global", resetEditorText);
+        Assert.DoesNotContain("socks-port: 17894", resetEditorText);
+        Assert.DoesNotContain("saved-active.example", resetEditorText);
+
+        // 4. BackupManifestVerifier bm1 hash verification round-trip with and without MainConfigYaml
+        var snapNull = ctrl.Store.ExportSnapshot();
+        Assert.Null(snapNull.Settings.MainConfigYaml);
+        var expectedNull = BackupManifestVerifier.ComputeExpectedForSnapshot(snapNull);
+        var fromStoreNull = BackupManifestVerifier.ComputeFromStore(ctrl.Store);
+        Assert.True(fromStoreNull.PayloadFilesHealthy, fromStoreNull.FilesFailureDetail);
+        Assert.NotNull(fromStoreNull.Manifest);
+        Assert.Empty(BackupManifestVerifier.GetMismatchedSections(expectedNull, fromStoreNull.Manifest!, fromStoreNull.PayloadFilesHealthy));
+        Assert.True(BackupManifestVerifier.TryParse(expectedNull.ToToken(), out var parsedNull));
+        Assert.Equal(expectedNull, parsedNull);
+
+        // Whitespace-only MainConfigYaml must produce identical bm1 hash to null
+        var snapBlank = ctrl.Store.ExportSnapshot();
+        snapBlank.Settings.MainConfigYaml = "   \n\t  ";
+        var expectedBlank = BackupManifestVerifier.ComputeExpectedForSnapshot(snapBlank);
+        Assert.Equal(expectedNull.ToToken(), expectedBlank.ToToken());
+
+        // Set MainConfigYaml and verify distinct bm1 hash + full backup/restore round-trip
+        await ctrl.SaveMainConfigYamlAsync(activeProfYaml);
+        var snapWithMain = ctrl.Store.ExportSnapshot();
+        var expectedWithMain = BackupManifestVerifier.ComputeExpectedForSnapshot(snapWithMain);
+        var fromStoreWithMain = BackupManifestVerifier.ComputeFromStore(ctrl.Store);
+        Assert.True(fromStoreWithMain.PayloadFilesHealthy, fromStoreWithMain.FilesFailureDetail);
+        Assert.NotNull(fromStoreWithMain.Manifest);
+        Assert.Empty(BackupManifestVerifier.GetMismatchedSections(
+            expectedWithMain, fromStoreWithMain.Manifest!, fromStoreWithMain.PayloadFilesHealthy));
+        Assert.NotEqual(expectedNull.Settings, expectedWithMain.Settings);
+        Assert.NotEqual(expectedNull.ToToken(), expectedWithMain.ToToken());
+
+        var backupPath = Path.Combine(_tempDir, "main-cfg-backup.json");
+        ctrl.Backups.ExportBackup(backupPath);
+
+        await ctrl.ResetMainConfigYamlAsync();
+        Assert.False(ctrl.HasCustomMainConfig);
+        var afterResetManifest = BackupManifestVerifier.ComputeFromStore(ctrl.Store);
+        Assert.Equal(expectedNull.ToToken(), afterResetManifest.Manifest!.ToToken());
+
+        var summary = ctrl.Backups.SelectBackupFile(backupPath);
+        ctrl.Backups.RestoreSelectedBackup(summary.Token);
+        var afterRestoreManifest = BackupManifestVerifier.ComputeFromStore(ctrl.Store);
+        Assert.True(afterRestoreManifest.PayloadFilesHealthy, afterRestoreManifest.FilesFailureDetail);
+        Assert.Equal(expectedWithMain.ToToken(), afterRestoreManifest.Manifest!.ToToken());
+        Assert.Equal(snapWithMain.Settings.MainConfigYaml, ctrl.Store.GetSettings().MainConfigYaml);
     }
 }

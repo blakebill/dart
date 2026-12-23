@@ -7,6 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $false
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path $ReleaseDir)) {
     throw "Release directory does not exist: $ReleaseDir"

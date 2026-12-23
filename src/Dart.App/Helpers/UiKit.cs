@@ -1,6 +1,5 @@
 using System.Collections;
 using System.Globalization;
-using System.Text;
 using Dart.App.Dialogs;
 using Dart.Core.Localization;
 using Dart.Core.Models;
@@ -254,15 +253,15 @@ public static class UiKit {
         ApplyIconChipColors(chip); chip.ActualThemeChanged += (_, _) => ApplyIconChipColors(chip);
         chip.Loaded += (_, _) => ApplyIconChipColors(chip); return chip;
     }
-    internal static (Color Fg, Color Bg) GetBadgeColors(string status) {
+    internal static (Color Fg, Color Bg) GetBadgeColors(string? status) {
         Color C(uint d, uint l) => ColorOf(IsDarkTheme ? d : l);
         return IsHighContrast ? (Pal[6].Color, Pal[1].Color) : status switch {
-            "pass" or "good" or "active" or "updated" or "bundled" => (AccessibleSuccessColor(), C(0x246CCB5Fu, 0x180E700Eu)),
-            "warn" or "mid" => (AccessibleWarningColor(), C(0x24FACC15u, 0x20EAB308u)),
+            "pass" or "excellent" or "active" or "updated" or "bundled" => (AccessibleSuccessColor(), C(0x246CCB5Fu, 0x180E700Eu)),
+            "warn" or "fair" or "mid" => (AccessibleWarningColor(), C(0x24FACC15u, 0x20EAB308u)),
             "bad" => (C(0xFFFB923Cu, 0xFFC2410Cu), C(0x26FB923Cu, 0x1EF97316u)),
-            "fail" or "unavailable" or "missing" => (AccessibleDangerColor(), C(0x26F43F5Eu, 0x1AE11D48u)),
+            "fail" or "poor" or "offline" or "unavailable" or "missing" => (AccessibleDangerColor(), C(0x26F43F5Eu, 0x1AE11D48u)),
             "accent" => (AccessibleAccentColor(), C(0x2460CDFFu, 0x180F6CBDu)),
-            "teal" => (C(0xFF5EEAD4u, 0xFF0F766Eu), C(0x225EEAD4u, 0x180F766Eu)),
+            "teal" or "good" => (C(0xFF5EEAD4u, 0xFF0F766Eu), C(0x225EEAD4u, 0x180F766Eu)),
             "indigo" => (C(0xFFA5B4FCu, 0xFF4338CAu), C(0x22A5B4FCu, 0x184338CAu)),
             _ => (C(0xFFCBD5E1u, 0xFF475569u), C(0x2094A3B8u, 0x1864748Bu)) };
     }
@@ -276,9 +275,11 @@ public static class UiKit {
     public static string StripLeadingFlagRunes(string? raw) {
         if (string.IsNullOrWhiteSpace(raw)) return "";
         var off = 0;
-        foreach (var r in raw.EnumerateRunes())
-            if (r.Value is (>= 0x1F1E6 and <= 0x1F1FF) or 0xFE0F or 0x200D || Rune.IsWhiteSpace(r)) off += r.Utf16SequenceLength;
+        while (off < raw.Length) {
+            if (raw[off] == '\uD83C' && off + 1 < raw.Length && raw[off + 1] is >= '\uDDE6' and <= '\uDDFF') off += 2;
+            else if (raw[off] is '\uFE0F' or '\u200D' || char.IsWhiteSpace(raw[off])) off++;
             else break;
+        }
         var s = raw.AsSpan(off).Trim();
         return s.IsEmpty ? raw.Trim() : (off == 0 && s.Length == raw.Length ? raw : s.ToString());
     }

@@ -1,23 +1,11 @@
-using System.Globalization;
-using System.Text.Json;
-using Dart.App.Helpers;
-using Dart.Core.Converter;
-using Dart.Core.Localization;
 using Dart.Core.Models;
-using Dart.Core.Parsers;
 using Dart.Core.Runtime;
-using Dart.Core.Serialization;
 using Dart.Core.Storage;
-using Dart.Core.SystemIntegration;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using static System.Math;
 using static Dart.App.Helpers.UiKit;
-using static Dart.App.Services.VelopackLifecycle;
-using static Microsoft.UI.Xaml.Visibility;
 using HAlign = Microsoft.UI.Xaml.HorizontalAlignment;
-using VAlign = Microsoft.UI.Xaml.VerticalAlignment;
 
 namespace Dart.App.Dialogs;
 

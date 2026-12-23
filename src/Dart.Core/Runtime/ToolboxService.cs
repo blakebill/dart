@@ -660,10 +660,12 @@ public sealed partial class ToolboxService(
             if (!Uri.TryCreate(uRaw.Trim(), UriKind.Absolute, out var u)) return;
             AddAll(true, u.UserInfo, u.Query.TrimStart('?'));
             foreach (var seg in u.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
-                if (seg.Length >= 8 && !EqIc(seg, "download") && !EqIc(seg, "subscribe")) AddAll(true, seg);
+                if (seg.Length >= 8 && !EqIc(seg, "download") && !EqIc(seg, "subscribe") && !EqIc(seg, "dns-query"))
+                    AddAll(true, seg);
         }
         AddAll(true, core.ClashApiSecret, store.RootDirectory,
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.UserName);
+        Ccb.HarvestMainConfigSecrets(store.GetSettings().MainConfigYaml, v => AddAll(true, v), AddUrl);
         foreach (var crs in store.ListCustomRuleSets()) AddUrl(crs.Url);
         List<HydratedSubscription> loaded = [];
         foreach (var meta in store.ListSubscriptions()) {

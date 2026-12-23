@@ -12,7 +12,8 @@ using static Dart.Core.Models.Rt;
 namespace Dart.Core.SystemIntegration;
 
 public static partial class Win32Native {
-    private const string K32 = "kernel32.dll", U32 = "user32.dll", Adv = "advapi32.dll", Fw = "FirewallAPI.dll", Ole = "ole32.dll", Cc = "comctl32.dll";
+    private const string K32 = "kernel32.dll", U32 = "user32.dll", Adv = "advapi32.dll",
+        Fw = "FirewallAPI.dll", Ole = "ole32.dll", Cc = "comctl32.dll";
     public const int INTERNET_OPTION_REFRESH = 37, INTERNET_OPTION_SETTINGS_CHANGED = 39, AF_UNSPEC = 0, AF_INET = 2, AF_INET6 = 23;
     public const int MIB_IPPROTO_NETMGMT = 3, ERROR_OBJECT_ALREADY_EXISTS = 5010;
     public const int TCP_TABLE_OWNER_PID_LISTENER = 3, JobObjectExtendedLimitInformation = 9, MDT_EFFECTIVE_DPI = 0;

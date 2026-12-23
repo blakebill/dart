@@ -114,7 +114,10 @@ public sealed partial class CoreManager : IDisposable {
     }
     internal static Process? SpawnCoreProcess(string binPath, string cfgPath, string workDir, string safePaths, nint jobHandle,
         Action<string?> onLine, Action<Process, int> onExit, bool disableHttpReload = false) {
-        var proc = new Process { StartInfo = CreateCoreProcessStartInfo(binPath, cfgPath, workDir, safePaths, disableHttpReload), EnableRaisingEvents = true };
+        var proc = new Process {
+            StartInfo = CreateCoreProcessStartInfo(binPath, cfgPath, workDir, safePaths, disableHttpReload),
+            EnableRaisingEvents = true
+        };
         proc.OutputDataReceived += (_, e) => onLine(e.Data); proc.ErrorDataReceived += (_, e) => onLine(e.Data);
         proc.Exited += (_, _) => { var code = 0; Try(() => code = proc.ExitCode); onExit(proc, code); };
         if (!proc.Start()) { proc.Dispose(); return null; }

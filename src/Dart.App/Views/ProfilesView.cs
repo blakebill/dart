@@ -32,8 +32,8 @@ public sealed partial class ProfilesView : ShellPageBase {
     private readonly BadgeSlot _listCountBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly StackPanel _localCardsStack = new() { Spacing = 6 }, _cardsStack = new() { Spacing = 6 };
     private readonly StackPanel _remotePane = new() { Spacing = 8, AllowDrop = true, Background = TransparentBrush };
-    private Button _addLocalBtn = null!;
-    private TextBlock _addLocalLabel = null!, _addLabel = null!;
+    private Button _addLocalBtn = null!, _mainCfgBtn = null!;
+    private TextBlock _addLocalLabel = null!, _mainCfgLabel = null!, _addLabel = null!;
     private TextBox _nameInput = null!, _urlInput = null!;
     private Grid _addForm = null!;
     private StackPanel _formButtonsRow = null!;
@@ -66,9 +66,12 @@ public sealed partial class ProfilesView : ShellPageBase {
         var pad = new Thickness(12, 0, 12, 0);
         Button Act(string g, string ak, out TextBlock lbl, bool accent = false) =>
             CreateActionButton(g, "", out lbl, out _, out _, accent: accent, accessKey: ak, bold: accent, fontSize: 13, padding: pad);
+        _mainCfgBtn = Id(Act("\uE943", "M", out _mainCfgLabel), "ProfilesMainConfigButton");
+        OnClickSafe(_mainCfgBtn, async () => { await AD.ShowMainConfigEditorDialogAsync(XamlRoot, Ctrl); Refresh(); });
         _addLocalBtn = Id(Act("\uE710", "N", out _addLocalLabel, true), "ProfilesAddLocalNodeButton");
         OnClickSafe(_addLocalBtn, async () => { if (await AD.ShowCustomNodeDialogAsync(XamlRoot, Ctrl)) Refresh(); });
-        var (topHeader, applyHeaderW) = CreateReflowCommandHeader(tabBar, _listCountBadge, _addLocalBtn, 680);
+        var (topHeader, applyHeaderW) = CreateReflowCommandHeader(
+            tabBar, _listCountBadge, HStack(8, _mainCfgBtn, _addLocalBtn), 680);
         OnWidth(applyHeaderW);
         TextBlock addTitle = MakeSectionHeader(""), addDesc = Txt(size: 12, subtle: true, wrap: true);
         var heroTop = Cols("Auto,*", 10, MakeIconChip("\uE8B7", AccentBlue, 32, 15, 6), VStack(2, addTitle, addDesc));
@@ -92,6 +95,9 @@ public sealed partial class ProfilesView : ShellPageBase {
             (_isAdding, _addLabel.Text) = (false, T("subs.addBtn"));
         };
         OnLoc((_, en) => {
+            _mainCfgLabel.Text = en ? "Main Config" : "主配置";
+            SetA11y(_mainCfgBtn, _mainCfgLabel.Text,
+                en ? "Edit Main Config YAML (Alt+M)" : "编辑主配置文件 config.yaml (Alt+M)");
             _addLocalLabel.Text = en ? "Add Node" : "添加节点";
             SetA11y(_addLocalBtn, _addLocalLabel.Text, en ? "Add local node (Alt+N)" : "添加本地节点 (Alt+N)");
             addTitle.Text = en ? "Import Remote Subscription" : "导入远程订阅";

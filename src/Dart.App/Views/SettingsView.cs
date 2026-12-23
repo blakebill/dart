@@ -262,6 +262,23 @@ public sealed partial class SettingsView : ShellPageBase {
         OnClickSafe(tunBypassBtn, async () => { if (await AD.ShowTunBypassDialogAsync(XamlRoot, Ctrl)) await RefreshAsync(); });
         var logCombo = BindCombo(LogLevelOpts, "info", s => AppConstants.NormalizeLogLevel(s.LogLevel),
             onAsync: lvl => Ctrl.SetLogLevelAsync(lvl), numSized: true);
+        var mainCfgBadge = new BadgeSlot();
+        Button resetMainCfgBtn = LocBtn("Reset", "恢复默认", autoId: "SettingsResetMainConfigButton"),
+               editMainCfgBtn = LocBtn("Edit Main Config", "编辑主配置", autoId: "SettingsEditMainConfigButton");
+        void SyncMainCfgUi(bool en, AppSettings s) {
+            var hasCustom = !string.IsNullOrWhiteSpace(s.MainConfigYaml);
+            mainCfgBadge.Set(hasCustom ? (en ? "Customized" : "已自定义") : (en ? "Default" : "默认"),
+                hasCustom ? "accent" : "neutral");
+            SetVis(resetMainCfgBtn, hasCustom);
+        }
+        _syncValues.Add(s => SyncMainCfgUi(s.Language == "en", s));
+        _locUpdaters.Add(SyncMainCfgUi);
+        OnClickSafe(editMainCfgBtn, async () => {
+            await AD.ShowMainConfigEditorDialogAsync(XamlRoot, Ctrl); await RefreshAsync();
+        });
+        OnClickSafe(resetMainCfgBtn, async () => {
+            if (await AD.ShowResetMainConfigConfirmDialogAsync(XamlRoot, Ctrl)) await RefreshAsync();
+        });
         ToggleSwitch TunToggle(Func<AppSettings, bool> g, Action<AppSettings, bool> a) => MakeToggle(g, a, true, static s => s.EnableTun);
 
         _paneNetwork = VStack(6,
@@ -315,7 +332,11 @@ public sealed partial class SettingsView : ShellPageBase {
             BindToggleCard("\uE8A5", "使用精简内置分流规则", "Built-in Rules", "启用内置精简分流规则（国内直连与广告拦截）",
                 "Use built-in China-direct and ad-blocking rules", s => s.UseBuiltinRules, (s, on) => s.UseBuiltinRules = on, true),
             RegCard("\uE9D5", "内核日志级别", "Core Log Level", "实时切换内核日志级别（无需重启；警告/静默几乎零开销）",
-                "Switch core log verbosity live (no restart; near-zero overhead on warn/silent)", logCombo));
+                "Switch core log verbosity live (no restart; near-zero overhead on warn/silent)", logCombo),
+            RegCard("\uE943", "主配置文件 (YAML)", "Main Configuration (YAML)",
+                "编辑全局参数、嗅探、TUN、自定义 DNS 与前置规则（保存后持久化并自动合并）",
+                "Edit global params, sniffer, TUN, custom DNS, and extra rules (persisted & merged automatically)",
+                HStack(8, mainCfgBadge, resetMainCfgBtn, editMainCfgBtn)));
         SyncBuiltPaneState(); return _paneNetwork;
     }
     private StackPanel EnsureRoutingPaneBuilt() {

@@ -305,6 +305,7 @@ public static class BackupManifestVerifier {
         } else {
             w.Bool(false);
         }
+        if (HasText(s.MainConfigYaml)) w.Str(s.MainConfigYaml!);
         return w.Finish20();
     }
 

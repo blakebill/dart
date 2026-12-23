@@ -20,7 +20,8 @@ public static class ReleaseNotesCatalog {
             "Hardens LocalSystem TUN service privilege boundaries, unifies automatic routing under Fletch Smart v2 " +
             "with live Smart/Halo telemetry, and fixes key concurrency, parser, and recovery edge cases.",
             Sec("\uE72E", "安全边界与权限加固", "Security & Privilege Boundary Hardening",
-                ("收紧 Dart TUN 服务目录权限并采用受检命名管道重载：移除 workdir 的普通用户读取权限，禁用 LocalSystem 内核的 HTTP PUT /configs 路径并改经受验管道转发，同步启用无重解析点文件句柄复制与 System32 DLL 搜索白名单。",
+                ("收紧 Dart TUN 服务目录权限并采用受检命名管道重载：移除 workdir 的普通用户读取权限，" +
+                 "禁用 LocalSystem 内核的 HTTP PUT /configs 路径并改经受验管道转发，同步启用无重解析点文件句柄复制与 System32 DLL 搜索白名单。",
                  "Tighter Dart TUN service isolation: removes BuiltinUsers read access from service workdir, disables " +
                  "HTTP config reload on LocalSystem Fletch in favor of authenticated pipe reload, enforces no-reparse " +
                  "handle copies, and pins System32 DLL search paths."),

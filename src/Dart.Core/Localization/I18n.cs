@@ -24,6 +24,7 @@ public static class I18n {
         "nodes.allRegions|全部地区|All regions;nodes.forcePin|强制覆盖当前策略组|Force override active group;" +
         "nodes.clearPin|取消强制覆盖|Clear force override;quality.probing|采样中|Sampling;quality.good|稳定|Stable;" +
         "quality.mid|中等|Moderate;quality.bad|较差|Degraded;quality.unavailable|不可用|Unavailable;" +
+        "quality.excellent|极佳|Excellent;quality.fair|一般|Fair;quality.poor|较差|Poor;quality.offline|离线|Offline;" +
         "conns.searchPlaceholder|搜索域名、IP、规则或节点...|Search host, IP, rule, or node...;" +
         "conns.closeMatches|断开匹配连接|Close Matches;conns.closeAll|断开全部|Close All;conns.reset|重置|Reset;" +
         "dns.searchPlaceholder|搜索域名、IP 或上游...|Search domain, IP, or upstream...;" +
@@ -33,8 +34,8 @@ public static class I18n {
         "tools.groupDiag|常用诊断|Quick Diagnostics;tools.groupConfig|配置维护|Config Maintenance;" +
         "tools.groupSys|系统工具|System Tools;tools.diag|一键网络诊断|Network Diagnostics;" +
         "tools.route|路由检查器|Route Inspector;tools.dns|DNS 对比|DNS Comparison;tools.config|配置检查器|Config Checker;" +
-        "tools.backup|备份与恢复|Backup & Restore;tools.bundle|导出诊断包|Diagnostic Bundle;" +
-        "tools.port|端口检查|Port Inspector;tools.geodata|GeoData 规则库|GeoData & Index;" +
+        "tools.mainConfig|主配置编辑器|Main Config Editor;tools.backup|备份与恢复|Backup & Restore;" +
+        "tools.bundle|导出诊断包|Diagnostic Bundle;tools.port|端口检查|Port Inspector;tools.geodata|GeoData 规则库|GeoData & Index;" +
         "tools.uwp|UWP 回环豁免|UWP Loopback;logs.all|全部|All;logs.debug|调试|Debug;logs.info|信息|Info;" +
         "logs.warn|警告|Warning;logs.error|错误|Error;logs.autoScroll|自动滚动|Auto-scroll;logs.clear|清空|Clear;" +
         "tray.running|● 运行中|● Running;tray.stopped|○ 已停止|○ Stopped;tray.proxyMode|代理模式|Proxy mode;" +

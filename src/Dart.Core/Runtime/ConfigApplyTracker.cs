@@ -90,6 +90,7 @@ public sealed record ConfigInputSnapshot(
         sb.Append('|');
         foreach (var kv in s.RuleGroupSelections.OrderBy(static k => k.Key, ScOrd))
             sb.Append(kv.Key).Append('=').Append(kv.Value).Append(';');
+        sb.Append('|').Append(s.MainConfigYaml ?? "");
         return FileUtils.Sha256Hex(sb.ToString());
     }
 }

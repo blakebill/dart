@@ -191,6 +191,7 @@ public sealed class AppSettings {
     public List<string> SmartRegions { get; set; } = [];
     public Dictionary<string, string> RuleOverrides { get; set; } = new(SC.Ordinal);
     public Dictionary<string, string> RuleGroupSelections { get; set; } = new(SC.Ordinal);
+    [JI(Condition = JIC.WhenWritingNull)] public string? MainConfigYaml { get; set; }
     public AppSettings Clone() {
         var c = (AppSettings)MemberwiseClone();
         (c.TunStack, c.TunMtu, c.TunDnsMode) =
@@ -841,6 +842,7 @@ public sealed class NodeRegionSummary {
 }
 public sealed class SmartNodeQuality {
     public string Level { get; set; } = "unknown";
+    public int? Score { get; set; }
     public int? DisplayDelay { get; set; }
     public double? Ewma { get; set; }
     public double FailureRate { get; set; }
@@ -966,9 +968,14 @@ public sealed class HaloCarriersResponse {
 }
 public sealed class HaloLatencyBucketStats {
     public long Count { get; set; }
+    public long Samples { get; set; }
+    public double AvgMs { get; set; }
     public double P50Ms { get; set; }
     public double P95Ms { get; set; }
     public double P99Ms { get; set; }
+    public double P999Ms { get; set; }
+    public double MaxMs { get; set; }
+    [JI] public long EffectiveCount => Samples > 0 ? Samples : Count;
 }
 public sealed class HaloPerformanceResponse {
     public HaloLatencyBucketStats? QuicDial { get; set; }

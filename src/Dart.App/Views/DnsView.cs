@@ -127,7 +127,7 @@ public sealed partial class DnsView : LivePollingPageBase {
         if (!snap.Supported) {
             (_hasSig, _lastSnap, ResetCmd.Visibility, _filtered) = (false, snap, Collapsed, []);
             for (var i = 0; i < 4; i++) SetText(KpiValues[i], "—");
-            ShowEmpty(en ? "Live DNS history requires a newer Fletch Core version." : "当前内核版本暂不支持导出实时 DNS 记录，请更新 Fletch 内核。");
+            ShowEmpty(en ? "Live DNS history requires a newer core version." : "当前内核版本暂不支持导出实时 DNS 记录，请更新内核。");
             return;
         }
         var q = SearchBox.Text.Trim();

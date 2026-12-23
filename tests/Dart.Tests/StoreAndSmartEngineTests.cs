@@ -129,7 +129,8 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Equal(120_000, qualities["HK-01"].ThroughputKbps);
         Assert.Equal("good", qualities["JP-01"].Level);
         Assert.Equal("fair", qualities["SG-01"].Level);
-        Assert.Equal("poor", qualities["US-01"].Level);
+        Assert.Equal("offline", qualities["US-01"].Level);
+        Assert.Equal(0, qualities["US-01"].Score);
         Assert.False(qualities["US-01"].Alive);
         Assert.Same(inspect, engine.LatestInspect);
 

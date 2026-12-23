@@ -1,28 +1,23 @@
-using System.Globalization;
 using System.Text.Json;
 using Dart.App.Helpers;
 using Dart.Core.Converter;
 using Dart.Core.Localization;
 using Dart.Core.Models;
-using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Serialization;
+using Dart.Core.Smart;
 using Dart.Core.Storage;
-using Dart.Core.SystemIntegration;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using static System.Math;
 using static Dart.App.Helpers.UiKit;
-using static Dart.App.Services.VelopackLifecycle;
 using static Microsoft.UI.Xaml.Visibility;
-using HAlign = Microsoft.UI.Xaml.HorizontalAlignment;
 using VAlign = Microsoft.UI.Xaml.VerticalAlignment;
 
 namespace Dart.App.Dialogs;
 
 public static partial class AppDialogs {
-    // ==================== CONFIG CHECKER & BACKUP/RESTORE ====================
+    // ==================== CONFIG CHECKER ====================
     private sealed partial class YamlPreviewLineControl : Grid {
         private readonly TextBlock _ln = new() {
             Width = 34, FontSize = 11, FontFamily = MonoFontFamily, Foreground = SubtleTextBrush(),
@@ -37,72 +32,92 @@ public static partial class AppDialogs {
     }
 
     public static async Task ShowConfigCheckerDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
-        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return;
-        string T(string e, string z) => en ? e : z;
-        TextBlock sourceTitle = Txt(T("Preparing configuration...", "正在生成配置..."), 13.5, semi: true, ellipsis: true),
-            valMsg = MakeSelTxt(T("Validating configuration syntax...", "正在校验配置语法..."));
-        var spinner = MakeProgressRing(14, active: true); var statusBadge = new BadgeSlot(T("Checking...", "检查中..."), "accent");
-        var metaPanel = new StackPanel { Spacing = 4 }; var compatBar = MakeInfoBar(InfoBarSeverity.Warning);
-        var summaryBox = MakeSubPanel(VStack(6, metaPanel, Cols("108,1*", 10, Top(Txt(T("Check Result", "检查结果"), 12, subtle: true)),
-            MakeDialogScroll(new Border { Padding = new(0, 0, 14, 0), Child = valMsg }, maxH: 64)), compatBar), new(12, 8, 12, 8), 6);
-        string fullYaml = ""; string[] previewLines = [];
-        var copyYamlBtn = CreateActionButton("\uE8C8", T("Copy Full YAML", "复制完整 YAML"), out _, out _, out _);
-        (copyYamlBtn.HorizontalAlignment, copyYamlBtn.IsEnabled) = (HAlign.Right, false);
-        copyYamlBtn.Click += (_, _) =>
-            { if (fullYaml.Length > 0) CopyTextWithToast(fullYaml, ctrl, "Copied full YAML to clipboard.", "已复制完整 YAML 到剪贴板。"); };
-        var (yamlRepeater, lineFactory) = CreatePooledRepeater(() => new YamlPreviewLineControl(),
-            (row, i) => { if ((uint)i < (uint)previewLines.Length) row.Bind(i + 1, previewLines[i]); }, spacing: 2, maxPool: 32);
-        yamlRepeater.Margin = new(8, 6, 18, 10);
-        using var scope = new DialogAsyncScope();
-        var dlg = BuildDlg(root, I18n.T("tools.config", ctrl.Store.CurrentLanguage), VStack(10,
-            Cols("1*,Auto,Auto", 8, sourceTitle, spinner, statusBadge), summaryBox,
-            Cols("1*,Auto", 8, Txt(T("Config Preview (YAML)", "配置预览（YAML）"), 12.5, semi: true), copyYamlBtn),
-            MakeSubPanel(MakeDialogScroll(yamlRepeater, h: Clamp(root.Size.Height - 420, 150, 260)), new(0), 6)),
-            close: T("Close", "关闭"), w: DlgW(root, 440, 620), maxW: 700);
-        void FinishVal(string badge, string tone, string text, bool danger) {
-            SetSpinnerActive(spinner, false); statusBadge.Set(badge, tone);
-            (valMsg.Text, valMsg.Foreground) = (text, danger ? BrushOf(AccessibleDangerColor()) : PrimaryTextBrush());
+        var openMainEditor = false;
+        using (var g = Enter(xamlRoot, ctrl, out var root, out var en)) {
+            if (!g.Ok) return;
+            string T(string e, string z) => en ? e : z;
+            TextBlock sourceTitle = Txt(T("Preparing configuration...", "正在生成配置..."), 13.5, semi: true, ellipsis: true),
+                valMsg = MakeSelTxt(T("Validating configuration syntax...", "正在校验配置语法..."));
+            var spinner = MakeProgressRing(14, active: true);
+            var statusBadge = new BadgeSlot(T("Checking...", "检查中..."), "accent");
+            var metaPanel = new StackPanel { Spacing = 4 };
+            var compatBar = MakeInfoBar(InfoBarSeverity.Warning);
+            var summaryBox = MakeSubPanel(VStack(6, metaPanel, Cols("108,1*", 10,
+                Top(Txt(T("Check Result", "检查结果"), 12, subtle: true)),
+                MakeDialogScroll(new Border { Padding = new(0, 0, 14, 0), Child = valMsg }, maxH: 64)), compatBar),
+                new(12, 8, 12, 8), 6);
+            string fullYaml = ""; string[] previewLines = [];
+            var editMainBtn = CreateActionButton("\uE70F", T("Edit Main Config", "编辑主配置"), out _, out _, out _);
+            var copyYamlBtn = CreateActionButton("\uE8C8", T("Copy Full YAML", "复制完整 YAML"), out _, out _, out _);
+            copyYamlBtn.IsEnabled = false;
+            copyYamlBtn.Click += (_, _) => {
+                if (fullYaml.Length > 0)
+                    CopyTextWithToast(fullYaml, ctrl, "Copied full YAML to clipboard.", "已复制完整 YAML 到剪贴板。");
+            };
+            var (yamlRepeater, lineFactory) = CreatePooledRepeater(() => new YamlPreviewLineControl(),
+                (row, i) => { if ((uint)i < (uint)previewLines.Length) row.Bind(i + 1, previewLines[i]); },
+                spacing: 2, maxPool: 32);
+            yamlRepeater.Margin = new(8, 6, 18, 10);
+            using var scope = new DialogAsyncScope();
+            var dlg = BuildDlg(root, I18n.T("tools.config", ctrl.Store.CurrentLanguage), VStack(10,
+                Cols("1*,Auto,Auto", 8, sourceTitle, spinner, statusBadge), summaryBox,
+                Cols("1*,Auto", 8, Txt(T("Config Preview (YAML)", "配置预览（YAML）"), 12.5, semi: true),
+                    HStack(8, editMainBtn, copyYamlBtn)),
+                MakeSubPanel(MakeDialogScroll(yamlRepeater, h: Clamp(root.Size.Height - 420, 150, 260)), new(0), 6)),
+                close: T("Close", "关闭"), w: DlgW(root, 440, 620), maxW: 700);
+            editMainBtn.Click += (_, _) => { openMainEditor = true; dlg.Hide(); };
+            void FinishVal(string badge, string tone, string text, bool danger) {
+                SetSpinnerActive(spinner, false); statusBadge.Set(badge, tone);
+                (valMsg.Text, valMsg.Foreground) =
+                    (text, danger ? BrushOf(AccessibleDangerColor()) : PrimaryTextBrush());
+            }
+            async Task RunCheckAsync() {
+                try {
+                    var (profile, built, bytes, totalLines, capped) = await Task.Run(async () => {
+                        var (p, b) = await ctrl.BuildCurrentConfigInternalAsync();
+                        var all = b.Yaml.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+                        var tail = T(
+                            $"# ... ({all.Length - 1500} additional lines omitted; click Copy Full YAML for full content)",
+                            $"# ... 其余 {all.Length - 1500} 行已省略，请点击「复制完整 YAML」获取完整内容");
+                        return (p, b, System.Text.Encoding.UTF8.GetByteCount(b.Yaml), all.Length,
+                            all.Length <= 1500 ? all : [.. all.Take(1500), tail]);
+                    }, scope.Token);
+                    if (scope.Closed) return;
+                    var tun = ctrl.Store.CurrentEnableTun;
+                    (fullYaml, copyYamlBtn.IsEnabled, sourceTitle.Text) = (built.Yaml, true, $"{profile.Name} ({profile.Format})");
+                    metaPanel.Children.Clear();
+                    AddKvRows(metaPanel, [
+                        (T("Core", "运行内核"), T("Fletch Core", "Fletch 专属内核")),
+                        (T("Nodes", "节点数量"), T($"{built.GeneratedNodes} / {profile.Nodes.Count} (Dropped: {built.DroppedNodes})",
+                            $"可用 {built.GeneratedNodes} / 共 {profile.Nodes.Count}（忽略 {built.DroppedNodes}）")),
+                        (T("Rules", "规则条数"), built.GeneratedRules.ToString()),
+                        ("DNS / TUN", $"{(tun ? "fake-ip" : "redir-host")} · TUN {(tun ? T("ON", "开") : T("OFF", "关"))}"),
+                        (T("Size", "文件大小"), $"{I18n.FormatBytes(bytes)} · {totalLines} {T("lines", "行")}")], compact: true);
+                    var hasIncompat = built.IncompatibleNodes > 0;
+                    var reason = hasIncompat
+                        ? CoreConfigBuilder.FormatCompatibilityReasonSummary(built.IncompatibleReasons, en) : null;
+                    SetInfoBar(compatBar, hasIncompat, T("Protocol Compatibility Filter", "协议兼容过滤"), hasIncompat
+                        ? T($"Skipped {built.IncompatibleNodes} unsupported node(s) ({reason}).",
+                            $"已跳过 {built.IncompatibleNodes} 个暂不支持的节点（{reason}），不影响其余节点正常使用。") : null);
+                    previewLines = capped; yamlRepeater.ItemsSource = AotItemsVector.FromCount(previewLines.Length);
+                    if (ctrl.Core.ResolveBinaryPath() == null) {
+                        FinishVal(T("Missing Core", "缺少内核"), "missing",
+                            T("Fletch Core is not installed.", "尚未安装 Fletch 专属内核。"), false);
+                        return;
+                    }
+                    var (ok, output) = await Task.Run(() => ctrl.Core.ValidateConfigYamlAsync(built.Yaml, scope.Token), scope.Token);
+                    if (scope.Closed) return;
+                    FinishVal(ok ? T("Passed", "通过") : T("Failed", "未通过"), ok ? "pass" : "fail",
+                        !string.IsNullOrWhiteSpace(output) ? output.Trim()
+                            : ok ? T("Configuration syntax validation passed.", "配置语法校验通过。")
+                                 : T("Configuration syntax validation failed.", "配置语法校验未通过。"), !ok);
+                } catch (OperationCanceledException) { }
+                catch (Exception ex) { if (!scope.Closed) FinishVal(T("Error", "异常"), "fail", ex.Message, true); }
+            }
+            scope.Track(RunCheckAsync());
+            await scope.ShowAsync(dlg, MakeDialogCleanup(spinner, lineFactory.TrimPool));
         }
-        async Task RunCheckAsync() {
-            try {
-                var (profile, built, bytes, totalLines, capped) = await Task.Run(async () => {
-                    var (p, b) = await ctrl.BuildCurrentConfigInternalAsync();
-                    var all = b.Yaml.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
-                    var tail = T($"# ... ({all.Length - 1500} additional lines omitted; click Copy Full YAML for full content)",
-                        $"# ... 其余 {all.Length - 1500} 行已省略，请点击「复制完整 YAML」获取完整内容");
-                    return (p, b, System.Text.Encoding.UTF8.GetByteCount(b.Yaml), all.Length,
-                        all.Length <= 1500 ? all : [.. all.Take(1500), tail]);
-                }, scope.Token);
-                if (scope.Closed) return;
-                var tun = ctrl.Store.CurrentEnableTun;
-                (fullYaml, copyYamlBtn.IsEnabled, sourceTitle.Text) = (built.Yaml, true, $"{profile.Name} ({profile.Format})");
-                metaPanel.Children.Clear();
-                AddKvRows(metaPanel, [
-                    (T("Core", "运行内核"), T("Fletch Core", "Fletch 专属内核")),
-                    (T("Nodes", "节点数量"), T($"{built.GeneratedNodes} / {profile.Nodes.Count} (Dropped: {built.DroppedNodes})",
-                        $"可用 {built.GeneratedNodes} / 共 {profile.Nodes.Count}（忽略 {built.DroppedNodes}）")),
-                    (T("Rules", "规则条数"), built.GeneratedRules.ToString()),
-                    ("DNS / TUN", $"{(tun ? "fake-ip" : "redir-host")} · TUN {(tun ? T("ON", "开") : T("OFF", "关"))}"),
-                    (T("Size", "文件大小"), $"{I18n.FormatBytes(bytes)} · {totalLines} {T("lines", "行")}")], compact: true);
-                var hasIncompat = built.IncompatibleNodes > 0;
-                var reason = hasIncompat ? CoreConfigBuilder.FormatCompatibilityReasonSummary(built.IncompatibleReasons, en) : null;
-                SetInfoBar(compatBar, hasIncompat, T("Protocol Compatibility Filter", "协议兼容过滤"), hasIncompat
-                    ? T($"Skipped {built.IncompatibleNodes} unsupported node(s) ({reason}).",
-                        $"已跳过 {built.IncompatibleNodes} 个暂不支持的节点（{reason}），不影响其余节点正常使用。") : null);
-                previewLines = capped; yamlRepeater.ItemsSource = AotItemsVector.FromCount(previewLines.Length);
-                if (ctrl.Core.ResolveBinaryPath() == null)
-                    { FinishVal(T("Missing Core", "缺少内核"), "missing", T("Fletch Core is not installed.", "尚未安装 Fletch 专属内核。"), false); return; }
-                var (ok, output) = await Task.Run(() => ctrl.Core.ValidateConfigYamlAsync(built.Yaml, scope.Token), scope.Token);
-                if (scope.Closed) return;
-                FinishVal(ok ? T("Passed", "通过") : T("Failed", "未通过"), ok ? "pass" : "fail",
-                    !string.IsNullOrWhiteSpace(output) ? output.Trim()
-                        : ok ? T("Configuration syntax validation passed.", "配置语法校验通过。")
-                             : T("Configuration syntax validation failed.", "配置语法校验未通过。"), !ok);
-            } catch (OperationCanceledException) { }
-            catch (Exception ex) { if (!scope.Closed) FinishVal(T("Error", "异常"), "fail", ex.Message, true); }
-        }
-        scope.Track(RunCheckAsync());
-        await scope.ShowAsync(dlg, MakeDialogCleanup(spinner, lineFactory.TrimPool));
+        if (openMainEditor) await ShowMainConfigEditorDialogAsync(xamlRoot, ctrl);
     }
 
     // ==================== DIAGNOSTICS & CONNECTION DETAILS ====================
@@ -145,9 +160,12 @@ public static partial class AppDialogs {
             HaloPerformanceResponse? haloPerf = null;
             if (st.Running) {
                 try { smartSnap = await ctrl.GetSmartInspectAsync(16, ct); } catch { }
-                try { haloHealth = await ctrl.GetHaloHealthAsync(ct); } catch { }
-                try { haloStats = await ctrl.GetHaloStatsAsync(ct); } catch { }
-                try { haloPerf = await ctrl.GetHaloPerformanceAsync(ct); } catch { }
+                var hasHalo = ctrl.GetCachedDisplayNodes().Any(static n => EqI(n.Type, "halo"));
+                if (hasHalo) {
+                    try { haloHealth = await ctrl.GetHaloHealthAsync(ct); } catch { }
+                    try { haloStats = await ctrl.GetHaloStatsAsync(ct); } catch { }
+                    try { haloPerf = await ctrl.GetHaloPerformanceAsync(ct); } catch { }
+                }
                 if (scope.Closed) return;
             }
             spinner.IsActive = false; list.Children.Clear();
@@ -161,17 +179,10 @@ public static partial class AppDialogs {
                     MakeTipTxt(c.Detail, subtle: true),
                     MakeBadge(c.DurationMs > 0 ? $"{c.Status} · {c.DurationMs}ms" : c.Status, c.Status))));
             if (smartSnap != null) {
-                var lastDec = smartSnap.Decisions is { Count: > 0 } ds ? ds[^1] : null;
-                var smartDetail = !string.IsNullOrEmpty(smartSnap.Preferred)
-                    ? L(en, $"Mode: {smartSnap.Mode} · Pinned → {StripLeadingFlagRunes(smartSnap.Preferred)} · {smartSnap.Buckets.Count} buckets",
-                        $"模式：{smartSnap.Mode} · 手动固定 → {StripLeadingFlagRunes(smartSnap.Preferred)} · {smartSnap.Buckets.Count} 分桶")
-                    : lastDec != null
-                        ? L(en, $"Mode: {smartSnap.Mode} · {smartSnap.Buckets.Count} buckets · {lastDec.Bucket} → {StripLeadingFlagRunes(lastDec.Selected)} ({lastDec.Reason})",
-                            $"模式：{smartSnap.Mode} · {smartSnap.Buckets.Count} 分桶 · {lastDec.Bucket} → {StripLeadingFlagRunes(lastDec.Selected)}（{lastDec.Reason}）")
-                        : L(en, $"Mode: {smartSnap.Mode} · {smartSnap.Members.Count} nodes · {smartSnap.Buckets.Count} buckets",
-                            $"模式：{smartSnap.Mode} · {smartSnap.Members.Count} 节点 · {smartSnap.Buckets.Count} 分桶");
-                list.Children.Add(MakeRowCard(Cols("142,1*,Auto", 8, Txt("Smart v2", 14, semi: true),
-                    MakeTipTxt(smartDetail, subtle: true), MakeBadge("active", "pass"))));
+                var smartDetail = SmartSelectionEngine.FormatDashboardSmartSummary(smartSnap, en);
+                if (!string.IsNullOrEmpty(smartDetail))
+                    list.Children.Add(MakeRowCard(Cols("142,1*,Auto", 8, Txt("Smart v2", 14, semi: true),
+                        MakeTipTxt(smartDetail, subtle: true), MakeBadge(L(en, "Active", "运行中"), "pass"))));
             }
             if (haloHealth != null) {
                 var zeroRtt = haloPerf?.QuicZeroRttAccepted ?? 0;

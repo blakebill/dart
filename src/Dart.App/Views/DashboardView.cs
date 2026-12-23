@@ -3,6 +3,7 @@ using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
+using Dart.Core.Smart;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -358,13 +359,14 @@ public sealed partial class DashboardView : ShellPageBase {
         HaloHealthResponse? haloHealth = null;
         HaloPerformanceResponse? haloPerf = null;
         if (st.Running) {
-            static async Task<T?> SafeGet<T>(Func<Task<T?>> fn) where T : class {
+            static async Task<T?> SafeGet<T>(Func<Task<T>> fn) where T : class? {
                 try { return await fn(); } catch { return null; }
             }
+            var hasHalo = Ctrl.GetCachedDisplayNodes().Any(static n => EqI(n.Type, "halo"));
             var connTask = SafeGet(() => Ctrl.Connections.GetSnapshotAsync());
             var smartTask = SafeGet(() => Ctrl.GetSmartInspectAsync(16));
-            var healthTask = SafeGet(() => Ctrl.GetHaloHealthAsync());
-            var perfTask = SafeGet(() => Ctrl.GetHaloPerformanceAsync());
+            var healthTask = hasHalo ? SafeGet(() => Ctrl.GetHaloHealthAsync()) : Task.FromResult<HaloHealthResponse?>(null);
+            var perfTask = hasHalo ? SafeGet(() => Ctrl.GetHaloPerformanceAsync()) : Task.FromResult<HaloPerformanceResponse?>(null);
             await Task.WhenAll(connTask, smartTask, healthTask, perfTask);
             connSnap = connTask.Result;
             smartSnap = smartTask.Result ?? Ctrl.PeekSmartInspect();
@@ -450,7 +452,7 @@ public sealed partial class DashboardView : ShellPageBase {
         if (triggerSilentCoreCheck && !App.CurrentApp.IsUiSelfTestMode && !Ctrl.IsCustomDataDirectory && st.CoreInstalled)
             _ = Ctrl.CheckCoreUpdateSilentlyAsync();
 
-        var cachedDelay = st.ResolvedNode != null ? Ctrl.Api.GetCachedDelay(st.ResolvedNode) : null;
+        var cachedDelay = st.ResolvedNode != null ? Ctrl.GetEffectiveNodeDelay(st.ResolvedNode) : null;
         _routeLinkBtn.Content = CleanStrategyName(st.Running ? st.ResolvedNode : st.Selected, lang);
         SetVis(_heroPingBtn, st.Running && !string.IsNullOrEmpty(st.ResolvedNode));
         if (st.Running) {
@@ -497,10 +499,21 @@ public sealed partial class DashboardView : ShellPageBase {
         var (reachable, total, ready) = Ctrl.GetAvailableNodesSummary(allNodes, st.Running);
         _kpiConnsLink.Content = st.Running ? totalConns.ToString() : "0";
         _kpiNodesLink.Content = ready ? $"{reachable} / {total}" : total.ToString();
-        _kpiQualityBadge.Set(isFaulted ? (en ? "Recovery Needed" : "需要恢复")
-            : !st.Running ? I18n.T("status.stopped", lang)
-            : cachedDelay is < 200 ? (en ? "Good" : "良好") : cachedDelay is < 500 ? (en ? "Fair" : "一般") : (en ? "Online" : "在线"),
-            isFaulted ? "warn" : !st.Running ? "neutral" : cachedDelay is < 200 ? "pass" : cachedDelay is < 500 ? "warn" : "accent");
+        if (st.Running && !isFaulted && st.ResolvedNode != null
+            && Ctrl.PeekNodeQualities()?.TryGetValue(st.ResolvedNode, out var rq) == true
+            && rq.Level is not ("unknown" or "")) {
+            _kpiQualityBadge.Set(SmartSelectionEngine.FormatQualityBadgeText(rq, en), rq.Level);
+            var qTip = SmartSelectionEngine.FormatQualityTooltip(rq, en);
+            SetToolTipIfChanged(_kpiQualityBadge, string.IsNullOrEmpty(qTip) ? null : qTip);
+        } else {
+            _kpiQualityBadge.Set(isFaulted ? (en ? "Recovery Needed" : "需要恢复")
+                : !st.Running ? I18n.T("status.stopped", lang)
+                : cachedDelay is < 200 ? (en ? "Good" : "良好")
+                : cachedDelay is < 500 ? (en ? "Fair" : "一般") : (en ? "Online" : "在线"),
+                isFaulted ? "warn" : !st.Running ? "neutral"
+                : cachedDelay is < 200 ? "pass" : cachedDelay is < 500 ? "warn" : "accent");
+            SetToolTipIfChanged(_kpiQualityBadge, null);
+        }
         RenderEventsList(lang);
     }
 
@@ -562,7 +575,7 @@ public sealed partial class DashboardView : ShellPageBase {
         var si = st.Running ? _smartInspect : null;
         var hh = st.Running ? _haloHealth : null;
         var hp = st.Running ? _haloPerf : null;
-        var lastDecSeq = si?.Decisions is { Count: > 0 } sd ? sd[^1].Sequence : 0L;
+        var lastDecSeq = SmartSelectionEngine.GetLatestDecision(si?.Decisions)?.Sequence ?? 0L;
         var telemetryHash = HashCode.Combine(st.Running, si?.Mode, si?.Preferred, si?.Buckets.Count ?? 0, lastDecSeq,
             hh?.Status, hh != null ? hh.ActiveQuicStreams + hh.ActiveH2Streams + hh.ActiveUdpSessions : 0L,
             hp?.QuicZeroRttAccepted ?? 0L);
@@ -601,31 +614,20 @@ public sealed partial class DashboardView : ShellPageBase {
         AppendKernelTelemetrySummary(si, hh, hp, en);
     }
     private void AppendKernelTelemetrySummary(SmartInspectResponse? si, HaloHealthResponse? hh, HaloPerformanceResponse? hp, bool en) {
-        if (si != null) {
-            string smartLine;
-            if (!string.IsNullOrEmpty(si.Preferred))
-                smartLine = en ? $"Smart v2 · Pinned → {StripLeadingFlagRunes(si.Preferred)} ({si.Buckets.Count} buckets)"
-                               : $"Smart v2 · 手动固定 → {StripLeadingFlagRunes(si.Preferred)}（{si.Buckets.Count} 分桶）";
-            else if (si.Decisions is { Count: > 0 } ds) {
-                var d = ds[^1];
-                var b = string.IsNullOrEmpty(d.Bucket) ? d.RawHost : d.Bucket;
-                smartLine = en ? $"Smart v2 ({si.Mode}) · {si.Buckets.Count} buckets · {b} → {StripLeadingFlagRunes(d.Selected)} ({d.Reason})"
-                               : $"Smart v2（{si.Mode}）· {si.Buckets.Count} 分桶 · {b} → {StripLeadingFlagRunes(d.Selected)}（{d.Reason}）";
-            } else {
-                smartLine = en ? $"Smart v2 ({si.Mode}) · {si.Members.Count} nodes · {si.Buckets.Count} buckets"
-                               : $"Smart v2（{si.Mode}）· {si.Members.Count} 节点 · {si.Buckets.Count} 分桶";
-            }
+        var smartLine = SmartSelectionEngine.FormatDashboardSmartSummary(si, en);
+        if (!string.IsNullOrEmpty(smartLine)) {
             var tb = Txt(smartLine, 11.5, subtle: true, ellipsis: true);
             SetToolTipIfChanged(tb, smartLine);
             _activeSubBox.Children.Add(tb);
         }
         if (hh != null && (hh.ActiveQuicStreams + hh.ActiveH2Streams + hh.ActiveUdpSessions > 0
             || (hp?.QuicZeroRttAccepted ?? 0) > 0 || hh.UdpQueueDrops > 0 || !EqI(hh.Status, "ok"))) {
-            var p50 = hp?.QuicDial is { Count: > 0 } qd ? qd.P50Ms
-                : hp?.H2Dial is { Count: > 0 } h2d ? h2d.P50Ms
-                : hp?.TcpSpliceDial is { Count: > 0 } td ? td.P50Ms : 0.0;
+            var p50 = hp?.QuicDial is { EffectiveCount: > 0 } qd ? qd.P50Ms
+                : hp?.H2Dial is { EffectiveCount: > 0 } h2d ? h2d.P50Ms
+                : hp?.TcpSpliceDial is { EffectiveCount: > 0 } td ? td.P50Ms : 0.0;
             var zeroRtt = hp?.QuicZeroRttAccepted ?? 0;
-            var haloLine = $"Halo {hh.Status.ToUpperInvariant()} · QUIC {hh.ActiveQuicStreams} / H2 {hh.ActiveH2Streams} / UDP {hh.ActiveUdpSessions}"
+            var haloLine = $"Halo {hh.Status.ToUpperInvariant()} · QUIC {hh.ActiveQuicStreams}"
+                + $" / H2 {hh.ActiveH2Streams} / UDP {hh.ActiveUdpSessions}"
                 + (zeroRtt > 0 ? $" · 0-RTT {zeroRtt}" : "")
                 + (p50 > 0 ? $" · p50 {p50:0}ms" : "")
                 + (hh.UdpQueueDrops > 0 ? $" · drops {hh.UdpQueueDrops}" : "");

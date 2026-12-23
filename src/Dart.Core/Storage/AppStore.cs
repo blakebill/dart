@@ -403,6 +403,12 @@ public sealed class AppStore {
         FixList(s.TunBypassCidrs, NormalizeTunBypassCidrs(s.TunBypassCidrs), v => s.TunBypassCidrs = v);
         FixList(s.TunBypassProcesses, NormalizeTunBypassProcesses(s.TunBypassProcesses), v => s.TunBypassProcesses = v);
         FixList(s.TunBypassDomains, NormalizeTunBypassDomains(s.TunBypassDomains), v => s.TunBypassDomains = v);
+        string? normMain = null;
+        if (!string.IsNullOrWhiteSpace(s.MainConfigYaml)) {
+            var trimmed = s.MainConfigYaml.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+            if (trimmed.Length > 0 && trimmed.Length <= CB.MaxMainConfigYamlChars) normMain = trimmed;
+        }
+        s.MainConfigYaml = Norm(s.MainConfigYaml, normMain);
         return ch;
     }
 
@@ -424,6 +430,7 @@ public sealed class AppStore {
         Arg(!IsValidDnsAddress(s.DnsRemote), "Invalid remote DNS server address.");
         Arg(!IsValidDnsAddress(s.DnsLocal), "Invalid local DNS server address.");
         Arg(!IsHttpUrl(s.TestUrl), "Latency test URL must be an http:// or https:// URL.");
+        Arg(s.MainConfigYaml is { Length: > CB.MaxMainConfigYamlChars }, "Main configuration YAML exceeds 512 KB size limit.");
         RepairSettings(s);
     }
 
@@ -814,7 +821,11 @@ public sealed class AppStore {
         var (prevSrv, prevRest, prevMut) = (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore, Volatile.Read(ref _storeMutationVersion));
         (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore) = (server, CloneProxySnapshot(restore));
         try { CommitIndexLocked(); }
-        catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore) = (prevSrv, prevRest); throw; }
+        catch {
+            if (Volatile.Read(ref _storeMutationVersion) == prevMut)
+                (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore) = (prevSrv, prevRest);
+            throw;
+        }
     });
     public List<string>? GetPendingUwpSids() => WithLock(static i => i.PendingUwpLoopbackSids?.ToList());
     public void SetPendingUwpSids(List<string>? sids) => TransactFast(i => {
@@ -848,7 +859,8 @@ public sealed class AppStore {
     });
     public void CommitRoutingSelection(string? selectedNode, ManagedNodeOverride? nodeOverride, bool updateOverride = false) =>
         TransactFast(i => {
-            var (prevSel, prevOv, prevRev, prevMut) = (i.Selected, i.ManagedNodeOverride, i.SelectionRevision, Volatile.Read(ref _storeMutationVersion));
+            var (prevSel, prevOv, prevRev, prevMut) =
+                (i.Selected, i.ManagedNodeOverride, i.SelectionRevision, Volatile.Read(ref _storeMutationVersion));
             i.Selected = selectedNode;
             if (updateOverride) i.ManagedNodeOverride = nodeOverride?.Clone();
             i.SelectionRevision = prevRev + 1;

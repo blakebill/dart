@@ -410,8 +410,8 @@ public static class AutoLaunchService {
         }
     }
 
-    private static bool RunSchtasks(string args) =>
-        Try(() => AdminService.TryRunElevatedProcess(Combine(Environment.SystemDirectory, "schtasks.exe"), args, out var c, out _, waitTimeoutMs: 10_000) && c == 0);
+    private static bool RunSchtasks(string args) => Try(() => AdminService.TryRunElevatedProcess(
+        Combine(Environment.SystemDirectory, "schtasks.exe"), args, out var c, out _, waitTimeoutMs: 10_000) && c == 0);
 
     private static bool EditRunKey(string? value) => Try(() => {
         using var k = Registry.CurrentUser.OpenSubKey(RunSubKey, true)

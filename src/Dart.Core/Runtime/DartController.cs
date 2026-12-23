@@ -57,10 +57,10 @@ public sealed class DartController : IDisposable {
     private CancellationToken _runtimeLoopsToken;
     private volatile ActiveSweepNodesSnapshot? _activeSweepNodes;
     private volatile bool _isDeepSleep, _isDisplayOff, _isLowPower, _netAddrSub, _initReachDone;
-    private long _transientTrafficUntil, _coreStartedMs, _recoverySeq, _lastRecoveryMs;
+    private long _transientTrafficUntil, _coreStartedMs, _recoverySeq, _lastRecoveryMs, _lastSmartInspectMs;
     private TaskCompletionSource _trafficWake = WakeTcs(), _sweepWake = WakeTcs();
     private string _lastPhysNetKey = "", _cachedBaseNodesKey = "", _cachedNodesKey = "";
-    private int _overrideFailStreak, _prewarmInFlight, _pendingPowerResume;
+    private int _overrideFailStreak, _prewarmInFlight, _pendingPowerResume, _lastSmartInspectLimit;
     private List<ProxyNode>? _cachedBaseNodes, _cachedNodes;
     private volatile IReadOnlyDictionary<string, ClashProxyState>? _lastProxyStates;
     private DesiredSnapshotCacheEntry? _desiredSnapshotCache;
@@ -241,6 +241,8 @@ public sealed class DartController : IDisposable {
     private void CancelTrafficStream() { if (Volatile.Read(ref _activeTrafficCts) is { } c) Try(c.Cancel); }
     private void ResetLiveCaches() {
         _initReachDone = false;
+        Volatile.Write(ref _lastSmartInspectMs, 0);
+        Volatile.Write(ref _lastSmartInspectLimit, 0);
         Api.ClearDelayCaches();
         _autoSelector.Reset();
         Volatile.Read(ref _smart)?.Reset();
@@ -552,13 +554,28 @@ public sealed class DartController : IDisposable {
     private Task<PreparedKernelApply> BuildPreparedConfigAsync(CancellationToken ct) =>
         _activation.BuildPreparedConfigAsync(ct);
 
+    public int? GetEffectiveNodeDelay(string? nodeName) =>
+        Blank(nodeName) ? null : Api.GetCachedDelay(nodeName)
+            ?? (PeekNodeQualities()?.TryGetValue(nodeName, out var q) == true ? q.DisplayDelay : null);
+
     public (int Reachable, int Total, bool Ready) GetAvailableNodesSummary(IReadOnlyList<ProxyNode> allNodes, bool running) {
         var total = allNodes.Count;
         if (!running || total == 0) return (0, total, false);
+        var qualities = PeekNodeQualities();
         int routable = 0, probed = 0, reachable = 0;
         foreach (var n in allNodes) {
-            var has = Api.TryGetSessionDelay(n.Name, out var d);
-            if (has && d is > 0) reachable++;
+            bool has, ok;
+            if (Api.TryGetSessionDelay(n.Name, out var d)) {
+                has = true;
+                ok = d is > 0;
+            } else if (qualities?.TryGetValue(n.Name, out var q) == true
+                && (!q.Alive || q.Samples > 0 || q.DisplayDelay is > 0)) {
+                has = true;
+                ok = q.Alive && (q.DisplayDelay is > 0 || q.Samples > 0);
+            } else {
+                has = ok = false;
+            }
+            if (ok) reachable++;
             if (IsRoutable(n)) {
                 routable++;
                 if (has) probed++;
@@ -705,13 +722,31 @@ public sealed class DartController : IDisposable {
         _activeSweepNodes = BuildMinimalSweepSnapshot(prof, active);
         var pin = useExplicitPin ? pinOverride : Store.GetNodeOverride();
         if (pin != null && !Eq(pin.ProfileId, prof.Id)) pin = null;
-        if (pin != null) await CA(SelectProxySafeAsync(pin.Group, pin.Name, ct, true));
-        else await CA(TryAsync(() => Api.UnpinSmartGroupAsync(GSmart, ct)));
+        if (pin != null) {
+            await CA(SelectProxySafeAsync(pin.Group, pin.Name, ct, true));
+            await CA(TryAsync(() => GetSmartInspectAsync(32, ct, forceRefresh: true)));
+        } else {
+            var snap = await CA(TryAsync(() => GetSmartInspectAsync(32, ct, forceRefresh: true)));
+            if (!Blank(snap?.Preferred)) {
+                await CA(TryAsync(() => Api.UnpinSmartGroupAsync(GSmart, ct)));
+                await CA(TryAsync(() => GetSmartInspectAsync(32, ct, forceRefresh: true)));
+            }
+        }
     }
-    public async Task<SmartInspectResponse?> GetSmartInspectAsync(int limit = 64, CancellationToken ct = default) {
+    public async Task<SmartInspectResponse?> GetSmartInspectAsync(
+        int limit = 64, CancellationToken ct = default, bool forceRefresh = false) {
         if (!IsCoreRunning) return null;
+        var lastMs = Volatile.Read(ref _lastSmartInspectMs);
+        if (!forceRefresh && limit <= Volatile.Read(ref _lastSmartInspectLimit)
+            && lastMs > 0 && Environment.TickCount64 - lastMs < 1_000L
+            && PeekSmartInspect() is { } cached)
+            return cached;
         var snap = await CA(Api.GetSmartInspectAsync(GSmart, limit, ct));
-        if (snap != null) Smart.UpdateFromKernelInspect(snap);
+        if (snap != null) {
+            Smart.UpdateFromKernelInspect(snap);
+            Volatile.Write(ref _lastSmartInspectLimit, limit);
+            Volatile.Write(ref _lastSmartInspectMs, Environment.TickCount64);
+        }
         return snap;
     }
     public Task<SmartDecisionsResponse?> GetSmartDecisionsAsync(int limit = 64, string? groupName = null, CancellationToken ct = default) =>
@@ -825,6 +860,145 @@ public sealed class DartController : IDisposable {
     public Task SetTunStackAsync(string rawStack, CancellationToken ct = default) {
         var (norm, prev) = (NormalizeTunStack(rawStack), NormalizeTunStack(Cfg.TunStack));
         return CommitMutationAsync(SetCfg(x => x.TunStack = norm).EnableTun && !EqIc(prev, norm), ct);
+    }
+
+    public bool HasCustomMainConfig => HasText(Cfg.MainConfigYaml);
+    public string GetMainConfigEditorContent() => Ccb.BuildMainConfigEditorText(Cfg);
+
+    private static void CopyMainConfigSettings(AppSettings src, AppSettings dst) {
+        dst.MainConfigYaml = src.MainConfigYaml;
+        dst.MixedPort = src.MixedPort;
+        dst.ClashMode = src.ClashMode;
+        dst.LogLevel = src.LogLevel;
+        dst.EnableIpv6 = src.EnableIpv6;
+        dst.EnableTun = src.EnableTun;
+        dst.TunStack = src.TunStack;
+        dst.TunMtu = src.TunMtu;
+        dst.TunAutoRoute = src.TunAutoRoute;
+        dst.TunStrictRoute = src.TunStrictRoute;
+        dst.TunAutoDetectInterface = src.TunAutoDetectInterface;
+        dst.TunDnsHijack = src.TunDnsHijack;
+    }
+
+    private static HydratedSubscription CreateSyntheticMainConfigValidationProfile() => new() {
+        Id = "__main_config_validate__", Name = "MainConfigValidation", Format = "clash",
+        Nodes = [new ProxyNode { Name = "validate-node", Type = "socks5", Server = "127.0.0.1", Port = 1080 }]
+    };
+
+    public Task SaveMainConfigYamlAsync(string rawYaml, CancellationToken ct = default) {
+        var preCheck = Cfg.Clone();
+        Ccb.ValidateAndApplyMainConfigToSettings(rawYaml, preCheck, IsEn);
+        try { AppStore.ValidateSettingsCandidate(preCheck); }
+        catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+        return RunLifecycleAsync(async opCt => {
+            var prevS = Cfg;
+            var candSettings = prevS.Clone();
+            Ccb.ValidateAndApplyMainConfigToSettings(rawYaml, candSettings, IsEn);
+            try { AppStore.ValidateSettingsCandidate(candSettings); }
+            catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+            if (ActiveOrIntended) await CA(_runtime.CancelAuxLanesAsync());
+            PreparedKernelApply? prepCand = null;
+            string candidateYaml;
+            if (GetEffectiveActiveProfileId() != null) {
+                prepCand = await CA(BuildPreparedApplyAsync(
+                    null, candSettings, validateWithCore: false, isPreCommitCandidate: true, ct: opCt));
+                candidateYaml = prepCand.Built.Yaml;
+            } else {
+                candidateYaml = _activation.BuildConfigCore(
+                    CreateSyntheticMainConfigValidationProfile(), candSettings, null, [], []).Yaml;
+            }
+            if (!ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(candidateYaml, out _, out var svcErr))
+                throw new InvalidDataException(Msg(
+                    $"Main configuration safety check failed: {svcErr}",
+                    $"主配置安全校验失败：{svcErr}"));
+            if (Core.ResolveBinaryPath() != null) {
+                var (ok, output) = await CA(Core.ValidateConfigYamlAsync(candidateYaml, opCt));
+                if (!ok) {
+                    var det = HasText(output) ? output.Trim() : Msg("Core rejected configuration.", "内核拒绝了该配置。");
+                    throw new InvalidDataException(Msg(
+                        $"Core configuration validation failed: {det}",
+                        $"内核配置校验失败：{det}"));
+                }
+            }
+            await CA(CommitAndApplyMainConfigUnlockedAsync(prevS, candSettings, prepCand, copyAllMainFields: true, opCt));
+        }, ct);
+    }
+
+    public Task ResetMainConfigYamlAsync(CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
+        var prevS = Cfg;
+        if (Blank(prevS.MainConfigYaml)) return;
+        var candSettings = prevS.Clone();
+        candSettings.MainConfigYaml = null;
+        if (ActiveOrIntended) await CA(_runtime.CancelAuxLanesAsync());
+        PreparedKernelApply? prepCand = ActiveOrIntended && GetEffectiveActiveProfileId() != null
+            ? await CA(BuildPreparedApplyAsync(null, candSettings, validateWithCore: false, isPreCommitCandidate: true, ct: opCt))
+            : null;
+        await CA(CommitAndApplyMainConfigUnlockedAsync(prevS, candSettings, prepCand, copyAllMainFields: false, opCt));
+    }, ct);
+
+    private async Task CommitAndApplyMainConfigUnlockedAsync(
+        AppSettings prevS, AppSettings candSettings, PreparedKernelApply? prepCand,
+        bool copyAllMainFields, CancellationToken opCt) {
+        void ApplyStore(AppSettings src) => Store.UpdateSettings(x => {
+            if (copyAllMainFields) CopyMainConfigSettings(src, x);
+            else x.MainConfigYaml = src.MainConfigYaml;
+        });
+        if (!ActiveOrIntended || prepCand == null) {
+            ApplyStore(candSettings);
+            NotifySavedPendingStart();
+            return;
+        }
+        var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy);
+        if (candSettings.EnableTun && !prevS.EnableTun) {
+            await CA(Core.EnsureElevatedTunHelperAsync(candSettings.Language, opCt));
+            opCt.ThrowIfCancellationRequested();
+        }
+        bool? preserveSys = prevS.EnableTun && !candSettings.EnableTun ? candSettings.AutoSetSystemProxy : null;
+        var reqSeq = _applyTracker.NextRequestSeq();
+        var (kernelSwitched, storeUpdated) = (false, false);
+        try {
+            var appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                prepCand, opCt, preserveSys, closeConns: false, reqSeq: reqSeq, confirmApplied: false));
+            kernelSwitched = true;
+            opCt.ThrowIfCancellationRequested();
+            ApplyStore(candSettings);
+            storeUpdated = true;
+            await CA(ConfirmAppliedTicketAsync(appliedTicket, completePendingRecovery: true, opCt));
+            RaiseStateChanged();
+        } catch (Exception primaryEx) {
+            if (_runtime.ShuttingDown) throw;
+            Exception? recEx = null;
+            if (storeUpdated) {
+                try { ApplyStore(prevS); } catch (Exception ex) { recEx = ex; }
+            }
+            var rolledKernel = false;
+            if (recEx == null && (kernelSwitched || IsCoreRunning || wasRun || _runtime.LastHotReloadOutcomeUnknown)) {
+                using var recCts = CreateRecoveryCts(15_000);
+                try {
+                    var prepPrev = await CA(BuildPreparedApplyAsync(null, prevS, ct: recCts.Token));
+                    if (IsCoreRunning) {
+                        await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                            prepPrev, recCts.Token, wasSys, allowHotReloadWithPreserve: true, completePendingRecovery: false));
+                    } else if (wasRun) {
+                        await CA(_runtime.StartCandidateUnlockedAsync(
+                            prepPrev, recCts.Token, wasSys, completePendingRecovery: false));
+                    }
+                    rolledKernel = true;
+                } catch (Exception ex) { recEx = ex; }
+            }
+            if (recEx != null) {
+                var errMsg = Msg(
+                    $"Main configuration rollback failed: {recEx.Message}",
+                    $"主配置回滚失败：{recEx.Message}");
+                throw FailWithRecoveryRequired(RuntimeConsistencyState.RecoveryRequired, errMsg, primaryEx, recEx);
+            }
+            if (rolledKernel)
+                _applyTracker.MarkRolledBack(Msg(
+                    "Main configuration apply failed and was rolled back.",
+                    "主配置应用失败，已自动回滚。"));
+            RaiseStateChanged();
+            throw;
+        }
     }
     private async Task RecoverRunningCoreAfterRollbackAsync(Exception primaryEx, string label) {
         Exception? recEx = null;
@@ -1178,7 +1352,13 @@ public sealed class DartController : IDisposable {
             },
             snap => snap.WithMutatedFields(selectedNode: changedOuter ? grp : null, nodeOverride: nextPin, replaceNodeOverride: true),
             opCt,
-            afterConfirm: () => _overrideFailStreak = 0));
+            afterConfirm: () => {
+                _overrideFailStreak = 0;
+                if (grp == GSmart) {
+                    var lct = LoopCt;
+                    _ = Task.Run(() => TryAsync(() => GetSmartInspectAsync(32, lct, forceRefresh: true)), lct);
+                }
+            }));
         return false;
     }, ct);
     public Task ClearNodeOverrideAsync(CancellationToken ct = default) => RunRoutingAsync(async opCt => {
@@ -1192,7 +1372,7 @@ public sealed class DartController : IDisposable {
             if (prev.Group == GAuto) await CA(RunAutoSweepAsync(true, opCt));
             else {
                 await CA(TryAsync(() => Api.UnpinSmartGroupAsync(GSmart, opCt)));
-                await CA(TryAsync(() => GetSmartInspectAsync(32, opCt)));
+                await CA(TryAsync(() => GetSmartInspectAsync(32, opCt, forceRefresh: true)));
             }
         }
         ConfirmLivePatch(gen, static snap => snap.WithMutatedFields(nodeOverride: null, replaceNodeOverride: true));
@@ -1226,7 +1406,7 @@ public sealed class DartController : IDisposable {
             }
             // Fletch Smart v2 ingests /proxies/{name}/delay probes natively and picks per-bucket winners;
             // refresh read-only Smart telemetry instead of issuing a manual PUT override.
-            if (IsSameRunningGeneration(gen)) await CA(TryAsync(() => GetSmartInspectAsync(32, tct)));
+            if (IsSameRunningGeneration(gen)) await CA(TryAsync(() => GetSmartInspectAsync(32, tct, forceRefresh: true)));
             if (!IsSameRunningGeneration(gen)) return res;
             _initReachDone = true;
             RaiseStateChanged();

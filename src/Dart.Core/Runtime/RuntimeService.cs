@@ -12,12 +12,14 @@ namespace Dart.Core.Runtime;
 
 public sealed record RunningCoreTopology(
     int Mixed, int Api, bool Tun, string Stack, bool Strict, int Mtu, bool Ipv6,
-    bool AutoRoute, bool AutoDetect, bool DnsHijack, string TunDns, string BypassCidrsKey) {
+    bool AutoRoute, bool AutoDetect, bool DnsHijack, string TunDns, string BypassCidrsKey,
+    string MainTopologyKey = "") {
     public static RunningCoreTopology Capture(AppSettings s) => new(
         s.MixedPort, s.ClashApiPort, s.EnableTun, NormalizeTunStack(s.TunStack), s.TunStrictRoute, NormalizeTunMtu(s.TunMtu),
         s.EnableIpv6 && !s.DnsStrategy.Equals("ipv4_only", IC), s.TunAutoRoute, s.TunAutoDetectInterface, s.TunDnsHijack,
         NormalizeTunDnsMode(s.TunDnsMode),
-        s.EnableTun && s.TunAutoRoute && s.TunBypassCidrs.Count > 0 ? string.Join(';', s.TunBypassCidrs) : "");
+        s.EnableTun && s.TunAutoRoute && s.TunBypassCidrs.Count > 0 ? string.Join(';', s.TunBypassCidrs) : "",
+        Ccb.ComputeMainConfigTopologyKey(s.MainConfigYaml));
 }
 
 public sealed class RuntimeApplyUnknownException(string message, Exception? inner = null)

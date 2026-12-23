@@ -15,6 +15,29 @@ public static class ReleaseNotesCatalog {
         new(v, $"Dart Network Control v{v} 更新说明", $"What's New in Dart Network Control v{v}", subZh, subEn, sections);
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
+        Entry("3.2.3",
+            "全面加固 LocalSystem TUN 服务权限边界，统一由 Fletch Smart v2 接管智能选路并呈现 Smart/Halo 实时遥测，同步修复多项并发、解析与恢复可靠性问题。",
+            "Hardens LocalSystem TUN service privilege boundaries, unifies automatic routing under Fletch Smart v2 " +
+            "with live Smart/Halo telemetry, and fixes key concurrency, parser, and recovery edge cases.",
+            Sec("\uE72E", "安全边界与权限加固", "Security & Privilege Boundary Hardening",
+                ("收紧 Dart TUN 服务目录权限并采用受检命名管道重载：移除 workdir 的普通用户读取权限，禁用 LocalSystem 内核的 HTTP PUT /configs 路径并改经受验管道转发，同步启用无重解析点文件句柄复制与 System32 DLL 搜索白名单。",
+                 "Tighter Dart TUN service isolation: removes BuiltinUsers read access from service workdir, disables " +
+                 "HTTP config reload on LocalSystem Fletch in favor of authenticated pipe reload, enforces no-reparse " +
+                 "handle copies, and pins System32 DLL search paths."),
+                ("补强诊断脱敏与 YAML 解析防护：导出诊断包逐行脱敏避免跨行误伤并覆盖 Reality 与 RawProxy 凭据，同时为非 merge YAML 别名展开增加全局节点预算。",
+                 "Stronger redaction & parser limits: redacts diagnostic logs per line including Reality and RawProxy " +
+                 "secrets, and enforces a global node budget against YAML alias bombs.")),
+            Sec("\uE945", "Smart v2 单一事实源与可观测性", "Unified Fletch Smart v2 & Telemetry",
+                ("由 Fletch Smart v2 全权接管自动选路与探测：移除客户端重复评分与周期性 PUT 覆盖（仅手动固定节点时下发固定，取消固定即交还内核），大幅降低客户端后台开销。",
+                 "Single source of truth in Fletch Smart v2: removes redundant client-side scoring and periodic PUT " +
+                 "overrides (only explicit manual pin writes to the kernel), eliminating routing conflicts."),
+                ("实时呈现 Smart v2 与 Halo 遥测：控制台、节点页与网络诊断直接展示 Smart v2 分桶与最新切换原因，以及 Halo QUIC/H2/UDP 活跃流与 0-RTT 状态。",
+                 "Live Smart v2 & Halo telemetry: Dashboard, Nodes, and Network Diagnostics surface live Smart v2 " +
+                 "buckets/decisions alongside Halo QUIC/H2/UDP and 0-RTT metrics.")),
+            Sec("\uE9D9", "可靠性与架构维护", "Reliability & Architecture Improvements",
+                ("修复恢复协调顺序、TUN 子网缓存并发安全与 AppStore 写放大，消除 Dart.Core 命名空间循环依赖，并拆分对话框与测试模块。",
+                 "Fixes startup recovery ordering, TUN subnet cache thread safety, and AppStore write amplification, " +
+                 "establishes a strict acyclic Dart.Core layer graph, and modularizes dialog and test suites."))),
         Entry("3.2.2",
             "修复覆盖安装升级偶发提示“请先关闭程序”以及恢复备份后重新启用已停用订阅的问题，进一步提升长期运行稳定性。",
             "Fixes installer upgrades falsely prompting to close the app and backup restores re-enabling disabled " +

@@ -60,6 +60,9 @@ public sealed partial class DashboardView : ShellPageBase {
     private string _lastStaticStringsKey = "", _lastSessionKey = "", _lastCoreUpdateTip = "";
     private string? _lastResolvedNode, _recoveryRetryTxId;
     private TrafficSample? _deferredTrafficSample;
+    private SmartInspectResponse? _smartInspect;
+    private HaloHealthResponse? _haloHealth;
+    private HaloPerformanceResponse? _haloPerf;
     private RecoveryActionKind _recoveryActionKind;
     private DispatcherQueueTimer? _entranceTrafficFlushTimer;
 
@@ -327,6 +330,8 @@ public sealed partial class DashboardView : ShellPageBase {
             var s = Ctrl.Store.GetSettings();
             ApplyStaticStrings(s);
             var st = Ctrl.CaptureRuntimeStatusSnapshotSync();
+            _smartInspect = st.Running ? Ctrl.PeekSmartInspect() : null;
+            if (!st.Running) (_haloHealth, _haloPerf) = (null, null);
             RenderDashboardBody(st, st.Running ? (Ctrl.Connections.LastSnapshot?.TotalConnections ?? 0) : 0,
                 Ctrl.GetCachedDisplayNodes(), s, false);
             if (st.Running) {
@@ -349,9 +354,26 @@ public sealed partial class DashboardView : ShellPageBase {
         try { st = preloadedStatus ?? await Ctrl.GetRuntimeStatusAsync(); } catch { return; }
         if (seq != RefreshSeq || !IsPageActive) return;
         ConnectionSnapshotView? connSnap = null;
-        if (st.Running) try { connSnap = await Ctrl.Connections.GetSnapshotAsync(); } catch { }
+        SmartInspectResponse? smartSnap = null;
+        HaloHealthResponse? haloHealth = null;
+        HaloPerformanceResponse? haloPerf = null;
+        if (st.Running) {
+            static async Task<T?> SafeGet<T>(Func<Task<T?>> fn) where T : class {
+                try { return await fn(); } catch { return null; }
+            }
+            var connTask = SafeGet(() => Ctrl.Connections.GetSnapshotAsync());
+            var smartTask = SafeGet(() => Ctrl.GetSmartInspectAsync(16));
+            var healthTask = SafeGet(() => Ctrl.GetHaloHealthAsync());
+            var perfTask = SafeGet(() => Ctrl.GetHaloPerformanceAsync());
+            await Task.WhenAll(connTask, smartTask, healthTask, perfTask);
+            connSnap = connTask.Result;
+            smartSnap = smartTask.Result ?? Ctrl.PeekSmartInspect();
+            haloHealth = healthTask.Result;
+            haloPerf = perfTask.Result;
+        }
         var allNodes = await Ctrl.GetAllDisplayNodesAsync();
         if (seq != RefreshSeq || !IsPageActive) return;
+        (_smartInspect, _haloHealth, _haloPerf) = st.Running ? (smartSnap, haloHealth, haloPerf) : (null, null, null);
         _entranceTrafficFlushTimer?.Stop();
         var pending = _deferredTrafficSample; _deferredTrafficSample = null;
         RenderDashboardBody(st, connSnap?.TotalConnections ?? 0, allNodes, s, true);
@@ -537,14 +559,22 @@ public sealed partial class DashboardView : ShellPageBase {
             ? subs.FirstOrDefault(s => s.Id == st.ActiveProfileId) : null;
         var customCount = Ctrl.Store.ListCustomNodes().Count(static n => n.Enabled);
         long subUsed = (activeSub?.UserInfo?.Upload ?? 0) + (activeSub?.UserInfo?.Download ?? 0), subTotal = activeSub?.UserInfo?.Total ?? 0;
+        var si = st.Running ? _smartInspect : null;
+        var hh = st.Running ? _haloHealth : null;
+        var hp = st.Running ? _haloPerf : null;
+        var lastDecSeq = si?.Decisions is { Count: > 0 } sd ? sd[^1].Sequence : 0L;
+        var telemetryHash = HashCode.Combine(st.Running, si?.Mode, si?.Preferred, si?.Buckets.Count ?? 0, lastDecSeq,
+            hh?.Status, hh != null ? hh.ActiveQuicStreams + hh.ActiveH2Streams + hh.ActiveUdpSessions : 0L,
+            hp?.QuicZeroRttAccepted ?? 0L);
         var hash = HashCode.Combine(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, customCount, subs.Count, activeSub?.Id),
-            activeSub?.Name, activeSub?.NodeCount, subUsed, subTotal, activeSub?.UserInfo?.Expire, activeSub?.UpdatedAt);
+            activeSub?.Name, activeSub?.NodeCount, subUsed, subTotal, activeSub?.UserInfo?.Expire, activeSub?.UpdatedAt, telemetryHash);
         if (hash == _lastActiveSubHash && _activeSubBox.Children.Count > 0) return;
         _lastActiveSubHash = hash; _activeSubBox.Children.Clear();
         if (activeSub == null && customCount > 0) {
             AddTo(_activeSubBox, Cols("*,Auto", 8, Txt(en ? "Local Nodes" : "本地节点", 14, semi: true, ellipsis: true),
                 MakeBadge(en ? $"{customCount} nodes" : $"{customCount} 节点", "indigo")),
                 Txt(en ? "Running with local nodes" : "当前使用本地节点运行", 12, subtle: true, wrap: true));
+            AppendKernelTelemetrySummary(si, hh, hp, en);
             return;
         }
         if (activeSub == null) {
@@ -568,6 +598,41 @@ public sealed partial class DashboardView : ShellPageBase {
         var detail = track != null ? $"{I18n.FormatBytes(subUsed)} / {I18n.FormatBytes(subTotal)} ({pct:0}%){exp}"
             : (en ? $"Last synced: {synced}" : $"上次更新：{synced}") + exp;
         AddTo(_activeSubBox, track, Txt(detail, 12, subtle: true));
+        AppendKernelTelemetrySummary(si, hh, hp, en);
+    }
+    private void AppendKernelTelemetrySummary(SmartInspectResponse? si, HaloHealthResponse? hh, HaloPerformanceResponse? hp, bool en) {
+        if (si != null) {
+            string smartLine;
+            if (!string.IsNullOrEmpty(si.Preferred))
+                smartLine = en ? $"Smart v2 · Pinned → {StripLeadingFlagRunes(si.Preferred)} ({si.Buckets.Count} buckets)"
+                               : $"Smart v2 · 手动固定 → {StripLeadingFlagRunes(si.Preferred)}（{si.Buckets.Count} 分桶）";
+            else if (si.Decisions is { Count: > 0 } ds) {
+                var d = ds[^1];
+                var b = string.IsNullOrEmpty(d.Bucket) ? d.RawHost : d.Bucket;
+                smartLine = en ? $"Smart v2 ({si.Mode}) · {si.Buckets.Count} buckets · {b} → {StripLeadingFlagRunes(d.Selected)} ({d.Reason})"
+                               : $"Smart v2（{si.Mode}）· {si.Buckets.Count} 分桶 · {b} → {StripLeadingFlagRunes(d.Selected)}（{d.Reason}）";
+            } else {
+                smartLine = en ? $"Smart v2 ({si.Mode}) · {si.Members.Count} nodes · {si.Buckets.Count} buckets"
+                               : $"Smart v2（{si.Mode}）· {si.Members.Count} 节点 · {si.Buckets.Count} 分桶";
+            }
+            var tb = Txt(smartLine, 11.5, subtle: true, ellipsis: true);
+            SetToolTipIfChanged(tb, smartLine);
+            _activeSubBox.Children.Add(tb);
+        }
+        if (hh != null && (hh.ActiveQuicStreams + hh.ActiveH2Streams + hh.ActiveUdpSessions > 0
+            || (hp?.QuicZeroRttAccepted ?? 0) > 0 || hh.UdpQueueDrops > 0 || !EqI(hh.Status, "ok"))) {
+            var p50 = hp?.QuicDial is { Count: > 0 } qd ? qd.P50Ms
+                : hp?.H2Dial is { Count: > 0 } h2d ? h2d.P50Ms
+                : hp?.TcpSpliceDial is { Count: > 0 } td ? td.P50Ms : 0.0;
+            var zeroRtt = hp?.QuicZeroRttAccepted ?? 0;
+            var haloLine = $"Halo {hh.Status.ToUpperInvariant()} · QUIC {hh.ActiveQuicStreams} / H2 {hh.ActiveH2Streams} / UDP {hh.ActiveUdpSessions}"
+                + (zeroRtt > 0 ? $" · 0-RTT {zeroRtt}" : "")
+                + (p50 > 0 ? $" · p50 {p50:0}ms" : "")
+                + (hh.UdpQueueDrops > 0 ? $" · drops {hh.UdpQueueDrops}" : "");
+            var tb = Txt(haloLine, 11.5, subtle: true, ellipsis: true);
+            SetToolTipIfChanged(tb, haloLine);
+            _activeSubBox.Children.Add(tb);
+        }
     }
     private void RenderEventsList(string lang) {
         var (allLogs, events) = (Ctrl.Core.GetRecentLogs(), new List<LogEntry>(_maxEventRows));

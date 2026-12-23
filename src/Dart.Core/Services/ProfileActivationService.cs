@@ -4,6 +4,7 @@ using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
+using Dart.Core.SystemIntegration;
 using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
@@ -98,9 +99,11 @@ public sealed class ProfileActivationService(
         if (s.BlockQuic && !hasGeo) Log("BlockQuic skipped because GeoData (fletch.fgd) is missing.");
         var extra = new List<string>(LocalRulesEngine.BuildRuleLines(localRules));
         foreach (var crs in enabledRuleSets) if (crs.Enabled && crs.Rules.Count > 0) extra.AddRange(crs.Rules);
+        var (tunInet4, fakeIpRange) = s.EnableTun ? TunAdapterService.ResolveAvailableTunSubnet() : ((string?)null, (string?)null);
         var built = Ccb.Build(prof, new() {
             Settings = s, Selected = selectedNode, ClashApiSecret = _core.ClashApiSecret,
-            KernelSmart = true, KernelSmartMode = true, HasGeoData = hasGeo, ExtraRules = extra
+            KernelSmart = true, KernelSmartMode = true, HasGeoData = hasGeo, ExtraRules = extra,
+            TunInet4Cidr = tunInet4, FakeIpRange = fakeIpRange
         });
         if (built.IncompatibleNodes > 0) Log($"Fletch compatibility filter skipped {built.IncompatibleNodes} unsupported node(s) "
             + $"({Ccb.FormatCompatibilityReasonSummary(built.IncompatibleReasons, true)}).");

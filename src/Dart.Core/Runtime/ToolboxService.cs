@@ -579,8 +579,8 @@ public sealed partial class ToolboxService(
         var fi = core.IsRunning ? await CA(TryAsync(() => api.GetFletchInfoAsync(ct))) : null;
         foreach (var ch in diag.Checks) ch.Detail = RedactWithMatcher(ch.Detail, matcher);
         var logs = core.GetRecentLogs();
-        var redLogs = logs.Count > 0
-            ? RedactWithMatcher(string.Join('\u001E', logs.Select(static l => l.Line)), matcher).Split('\u001E') : [];
+        var redLogs = new string[logs.Count];
+        for (var i = 0; i < logs.Count; i++) redLogs[i] = RedactWithMatcher(logs[i].Line, matcher);
         using var ms = new MemoryStream();
         await using (var w = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true })) {
             void Ws(params ReadOnlySpan<(string K, string V)> ps) { foreach (var (k, v) in ps) w.WriteString(k, v); }
@@ -611,7 +611,7 @@ public sealed partial class ToolboxService(
                 w.WritePropertyName("network"); JsonSerializer.Serialize(w, diag, Jc.Default.NetworkDiagResult);
                 w.WriteStartArray("logs");
                 for (var i = 0; i < logs.Count; i++)
-                    Obj(null, () => { Wn(("sequence", logs[i].Sequence)); Ws(("line", i < redLogs.Length ? redLogs[i] : "")); });
+                    Obj(null, () => { Wn(("sequence", logs[i].Sequence)); Ws(("line", redLogs[i])); });
                 w.WriteEndArray();
                 Obj("privacy", () => Wb(("subscriptionUrlsRemoved", true), ("credentialsRemoved", true),
                     ("generatedProxyDefinitionsIncluded", false)));
@@ -627,6 +627,28 @@ public sealed partial class ToolboxService(
         lock (_secretCacheLock)
             if (_secretCache is { } c && c.StoreVer == sv && c.CustomVer == cv && Eq(c.ApiSecret, sec)) return c.Matcher;
         var m = SecretMatcher.Build(HarvestSecrets()); lock (_secretCacheLock) _secretCache = (sv, cv, sec, m); return m;
+    }
+    private static readonly string[] RawProxySensitiveKeys = [
+        "password", "uuid", "token", "auth", "auth-str", "username", "secret",
+        "obfs-password", "private-key", "public-key", "short-id", "psk", "server"
+    ];
+    private static void HarvestRawProxySecrets(Dictionary<string, JsonElement>? raw, Action<string?> add) {
+        if (raw is not { Count: > 0 }) return;
+        static bool IsSensitive(string key) {
+            foreach (var k in RawProxySensitiveKeys) if (EqIc(key, k)) return true;
+            return false;
+        }
+        void Visit(JsonElement el, int depth) {
+            if (depth > 4 || el.ValueKind != JsonValueKind.Object) return;
+            foreach (var p in el.EnumerateObject()) {
+                if (p.Value.ValueKind == JsonValueKind.String && IsSensitive(p.Name)) add(p.Value.GetString());
+                else if (p.Value.ValueKind == JsonValueKind.Object) Visit(p.Value, depth + 1);
+            }
+        }
+        foreach (var (k, v) in raw) {
+            if (v.ValueKind == JsonValueKind.String && IsSensitive(k)) add(v.GetString());
+            else if (v.ValueKind == JsonValueKind.Object) Visit(v, 1);
+        }
     }
     internal List<string> HarvestSecrets() {
         var set = new HashSet<string>(ScOrd);
@@ -651,7 +673,11 @@ public sealed partial class ToolboxService(
         }
         foreach (var n in store.ListCustomNodes().Select(static r => r.Node).Concat(loaded.SelectMany(static f => f.Nodes))) {
             if (set.Count >= 4000) break;
-            if (n != null) AddAll(false, n.Password, n.Uuid, n.AuthStr, n.Username, n.ObfsPassword, n.Server);
+            if (n != null) {
+                AddAll(false, n.Password, n.Uuid, n.AuthStr, n.Username, n.ObfsPassword, n.Server,
+                    n.Reality?.PublicKey, n.Reality?.ShortId);
+                HarvestRawProxySecrets(n.RawProxy, v => AddAll(false, v));
+            }
         }
         return [.. set.OrderByDescending(static s => s.Length)];
     }

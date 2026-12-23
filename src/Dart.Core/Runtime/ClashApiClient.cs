@@ -151,6 +151,30 @@ public sealed class ClashApiClient : IDisposable {
         (await CA(GetAsync("/proxies", Jc.Default.ClashProxiesResponse, ok: false, ct: ct)))?.Proxies;
     public Task SelectProxyAsync(string groupName, string targetName, CancellationToken ct = default) =>
         SendStatusAsync(Hm.Put, $"/proxies/{Uri.EscapeDataString(groupName)}", KvJson("name", targetName), ct: ct);
+    public async Task<bool> UnpinSmartGroupAsync(string groupName = SmartGroup, CancellationToken ct = default) {
+        var enc = Uri.EscapeDataString(groupName);
+        if (await CA(SendStatusAsync(Hm.Delete, $"/proxies/{enc}/smart/pin", ms: 4000, ensureOk: false, falseOnUnsup: true, ct: ct)))
+            return true;
+        return await CA(SendStatusAsync(Hm.Put, $"/proxies/{enc}", KvJson("name", ""), ms: 4000, ensureOk: false, falseOnUnsup: true, ct: ct));
+    }
+    public Task<SmartInspectResponse?> GetSmartInspectAsync(
+        string groupName = SmartGroup, int limit = 64, CancellationToken ct = default) =>
+        GetAsync($"/proxies/{Uri.EscapeDataString(groupName)}/smart?limit={Math.Clamp(limit, 1, 256)}",
+            Jc.Default.SmartInspectResponse, 4000, ok: false, unsup: true, ct: ct);
+    public Task<SmartDecisionsResponse?> GetSmartDecisionsAsync(
+        int limit = 64, string? groupName = null, CancellationToken ct = default) {
+        var q = $"/smart/decisions?limit={Math.Clamp(limit, 1, 512)}";
+        if (HasText(groupName)) q += $"&group={Uri.EscapeDataString(groupName.Trim())}";
+        return GetAsync(q, Jc.Default.SmartDecisionsResponse, 4000, ok: false, unsup: true, ct: ct);
+    }
+    public Task<HaloHealthResponse?> GetHaloHealthAsync(CancellationToken ct = default) =>
+        GetAsync("/halo/health", Jc.Default.HaloHealthResponse, 4000, ok: false, unsup: true, ct: ct);
+    public Task<HaloStatsResponse?> GetHaloStatsAsync(CancellationToken ct = default) =>
+        GetAsync("/halo/stats", Jc.Default.HaloStatsResponse, 4000, ok: false, unsup: true, ct: ct);
+    public Task<HaloCarriersResponse?> GetHaloCarriersAsync(CancellationToken ct = default) =>
+        GetAsync("/halo/carriers", Jc.Default.HaloCarriersResponse, 4000, ok: false, unsup: true, ct: ct);
+    public Task<HaloPerformanceResponse?> GetHaloPerformanceAsync(CancellationToken ct = default) =>
+        GetAsync("/halo/performance", Jc.Default.HaloPerformanceResponse, 4000, ok: false, unsup: true, ct: ct);
     public Task<ConnectionsResponse?> GetConnectionsRawAsync(CancellationToken ct = default) =>
         GetAsync("/connections", Jc.Default.ConnectionsResponse, ok: false, ct: ct);
     public Task CloseConnectionAsync(string id, CancellationToken ct = default) {

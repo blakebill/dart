@@ -1299,25 +1299,18 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.True(ctrl.IsLowPowerState);
         Assert.True(ctrl.ShouldStreamTrafficNow(Environment.TickCount64));
 
-        // 2. Smart & Auto background batch caps across 108 nodes always include the active node
+        // 2. Auto background batch caps across 108 nodes always include the active node
         var manyNodes = Enumerable.Range(1, 108)
             .Select(i => new ProxyNode { Name = $"Node-{i:D3}", Type = "anytls", Server = $"s{i}.example.com", Port = 443 })
             .ToList();
         var manyNames = manyNodes.Select(n => n.Name).ToList();
         var smart = new SmartSelectionEngine(Path.Combine(_tempDir, "smart-batch-cap"));
-        var cursor = 0;
-
-        var fullSmartBatch = smart.SelectProbeBatch(manyNodes, "Node-042", force: false, ref cursor);
-        Assert.True(fullSmartBatch.Count >= 16);
-        Assert.Contains("Node-042", fullSmartBatch);
-
-        var deepSleepSmartBatch = smart.SelectProbeBatch(manyNodes, "Node-042", force: false, ref cursor, maxBatchOverride: 5);
-        Assert.Equal(5, deepSleepSmartBatch.Count);
-        Assert.Contains("Node-042", deepSleepSmartBatch);
-
-        var displayOffSmartBatch = smart.SelectProbeBatch(manyNodes, "Node-042", force: false, ref cursor, maxBatchOverride: 3);
-        Assert.Equal(3, displayOffSmartBatch.Count);
-        Assert.Contains("Node-042", displayOffSmartBatch);
+        smart.UpdateFromKernelInspect(new SmartInspectResponse
+        {
+            Group = AppConstants.SmartGroup,
+            Members = [new SmartMemberTelemetry { Tag = "Node-042", Alive = true, EwmaRttMs = 64, Samples = 4 }]
+        });
+        Assert.Equal("excellent", smart.GetNodeQualities()["Node-042"].Level);
 
         var auto = new AutoNodeSelector();
         var deepSleepAutoBatch = auto.BuildProbeBatch(manyNames, currentNode: "Node-077", pinnedNode: null, forceAll: false, maxBatchOverride: 5);

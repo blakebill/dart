@@ -4,7 +4,6 @@ using System.Globalization;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
-using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Serialization;
 using YamlDotNet.Core;
@@ -625,7 +624,7 @@ public static class ClashYamlParser {
                 break;
             case "vless":
                 (n.Type, n.Uuid, n.Flow) = ("vless", S("uuid"), N("flow"));
-                n.PacketEncoding = CoreConfigBuilder.NormalizePacketEncodingValue(S("packet-encoding"));
+                n.PacketEncoding = ProxyProtocolCatalog.NormalizePacketEncodingValue(S("packet-encoding"));
                 if (Obj("reality-opts") is { } ro) n.Reality = new() { PublicKey = JStr(ro, "public-key"), ShortId = JStr(ro, "short-id") };
                 n.Tls = B("tls") == true || !string.IsNullOrEmpty(n.Reality?.PublicKey);
                 Tls(false, true); Transport();
@@ -760,28 +759,33 @@ public static class ClashYamlParser {
             ProxyServerNameserverPolicy = ParseStringListMap(d, "proxy-server-nameserver-policy", 2048, 32)
         } is { HasAnyEffectiveEntries: true } cfg ? cfg : null;
 
+    private const int MaxJsonNodes = 2_000_000;
+
     private static JsonDocument YamlSubsetToJsonDoc(YamlMappingNode map, Func<string, bool>? filter, int depth = 0) {
         var buf = t_jsonBuffer ??= new ArrayBufferWriter<byte>(4096);
         buf.ResetWrittenCount();
+        var budget = MaxJsonNodes;
         try {
-            using (var w = new Utf8JsonWriter(buf)) WriteYamlMap(w, map, depth, false, filter);
+            using (var w = new Utf8JsonWriter(buf)) WriteYamlMap(w, map, depth, false, ref budget, filter);
             return JsonDocument.Parse(buf.WrittenMemory);
         } finally { if (buf.Capacity > MaxPooledBufferBytes) t_jsonBuffer = null; }
     }
 
     private static void WriteYamlMap(
-        Utf8JsonWriter w, YamlMappingNode map, int depth, bool forceStr, Func<string, bool>? filter = null) {
+        Utf8JsonWriter w, YamlMappingNode map, int depth, bool forceStr, ref int budget, Func<string, bool>? filter = null) {
+        if (--budget < 0) throw new InvalidDataException("YAML document exceeds maximum expanded node budget.");
         w.WriteStartObject();
         foreach (var (kn, vn) in map.Children)
             if (kn is YamlScalarNode k && !string.IsNullOrEmpty(k.Value)
                 && k.Value is not ("__proto__" or "prototype" or "constructor") && (filter == null || filter(k.Value))) {
                 w.WritePropertyName(k.Value);
-                WriteYamlToJson(w, vn, depth + 1, k.Value, forceStr);
+                WriteYamlToJson(w, vn, depth + 1, ref budget, k.Value, forceStr);
             }
         w.WriteEndObject();
     }
 
-    private static void WriteYamlToJson(Utf8JsonWriter w, YamlNode node, int depth, string? prop = null, bool forceStr = false) {
+    private static void WriteYamlToJson(Utf8JsonWriter w, YamlNode node, int depth, ref int budget, string? prop = null, bool forceStr = false) {
+        if (--budget < 0) throw new InvalidDataException("YAML document exceeds maximum expanded node budget.");
         if (depth > 24) { w.WriteNullValue(); return; }
         switch (node) {
             case YamlScalarNode s:
@@ -790,10 +794,10 @@ public static class ClashYamlParser {
             case YamlSequenceNode seq:
                 w.WriteStartArray();
                 int max = depth <= 1 ? 500_000 : 100_000, n = 0;
-                foreach (var c in seq.Children) { if (n++ >= max) break; WriteYamlToJson(w, c, depth + 1, forceStr: forceStr); }
+                foreach (var c in seq.Children) { if (n++ >= max) break; WriteYamlToJson(w, c, depth + 1, ref budget, forceStr: forceStr); }
                 w.WriteEndArray();
                 break;
-            case YamlMappingNode map: WriteYamlMap(w, map, depth, forceStr || string.Equals(prop, "headers", Ci)); break;
+            case YamlMappingNode map: WriteYamlMap(w, map, depth, forceStr || string.Equals(prop, "headers", Ci), ref budget); break;
             default: w.WriteNullValue(); break;
         }
     }

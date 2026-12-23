@@ -62,6 +62,15 @@ public sealed partial class CoreManager : IDisposable {
         _runningViaHelper && ResolveBinaryPath() is { Length: > 0 } bin ? _tunHelper.SyncConfigAsync(new() {
             BinPath = bin, ConfigYamlPath = ConfigYamlPath, CoreDataDirectory = CoreDataDirectory,
             RuntimeDirectory = RuntimeDirectory, EnableTun = true }, ct) : Task.CompletedTask;
+    public Task<bool> ReloadElevatedConfigAsync(CancellationToken ct = default) {
+        if (!_runningViaHelper || ResolveBinaryPath() is not { Length: > 0 } bin) return Task.FromResult(false);
+        var st = _store.GetSettings();
+        return _tunHelper.ReloadConfigAsync(new() {
+            BinPath = bin, ConfigYamlPath = ConfigYamlPath, CoreDataDirectory = CoreDataDirectory,
+            RuntimeDirectory = RuntimeDirectory, EnableTun = true,
+            BypassCidrs = st.TunAutoRoute ? st.TunBypassCidrs : []
+        }, ct);
+    }
     public Task ShutdownHelperAsync() => _tunHelper.DisconnectGracefullyAsync();
     public void InvalidateBinaryCache() { _cachedBinaryPath = null; _cachedVersion = null; }
     public string? GetCachedVersion() => _cachedVersion?.Version;
@@ -97,11 +106,15 @@ public sealed partial class CoreManager : IDisposable {
         if (safePaths != null) psi.Environment["SAFE_PATHS"] = safePaths;
         if (args != null) foreach (var a in args) psi.ArgumentList.Add(a); return psi;
     }
-    internal static ProcessStartInfo CreateCoreProcessStartInfo(string binPath, string configPath, string workDir, string safePaths) =>
-        MakePsi(binPath, workDir, safePaths, true, ["--config", configPath, "--workdir", workDir, "--log-format", "json", "--graceful-stdin"]);
+    internal static ProcessStartInfo CreateCoreProcessStartInfo(
+        string binPath, string configPath, string workDir, string safePaths, bool disableHttpReload = false) {
+        List<string> args = ["--config", configPath, "--workdir", workDir, "--log-format", "json", "--graceful-stdin"];
+        if (disableHttpReload) args.Add("--disable-http-config-reload");
+        return MakePsi(binPath, workDir, safePaths, true, args);
+    }
     internal static Process? SpawnCoreProcess(string binPath, string cfgPath, string workDir, string safePaths, nint jobHandle,
-        Action<string?> onLine, Action<Process, int> onExit) {
-        var proc = new Process { StartInfo = CreateCoreProcessStartInfo(binPath, cfgPath, workDir, safePaths), EnableRaisingEvents = true };
+        Action<string?> onLine, Action<Process, int> onExit, bool disableHttpReload = false) {
+        var proc = new Process { StartInfo = CreateCoreProcessStartInfo(binPath, cfgPath, workDir, safePaths, disableHttpReload), EnableRaisingEvents = true };
         proc.OutputDataReceived += (_, e) => onLine(e.Data); proc.ErrorDataReceived += (_, e) => onLine(e.Data);
         proc.Exited += (_, _) => { var code = 0; Try(() => code = proc.ExitCode); onExit(proc, code); };
         if (!proc.Start()) { proc.Dispose(); return null; }

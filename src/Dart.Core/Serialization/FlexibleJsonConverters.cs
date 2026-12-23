@@ -3,7 +3,6 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Dart.Core.Models;
-using Dart.Core.Smart;
 
 namespace Dart.Core.Serialization;
 
@@ -24,7 +23,10 @@ namespace Dart.Core.Serialization;
 [JsonSerializable(typeof(FletchInfoResponse))]
 [JsonSerializable(typeof(DnsRecordsSnapshot)), JsonSerializable(typeof(FletchGeodataInspectResult))]
 [JsonSerializable(typeof(DialFeedbackResponse)), JsonSerializable(typeof(NetworkDiagResult))]
-[JsonSerializable(typeof(GitHubReleaseDto)), JsonSerializable(typeof(IpifyResponseDto)), JsonSerializable(typeof(SmartStoreDocument))]
+[JsonSerializable(typeof(SmartInspectResponse)), JsonSerializable(typeof(SmartDecisionsResponse))]
+[JsonSerializable(typeof(HaloHealthResponse)), JsonSerializable(typeof(HaloStatsResponse))]
+[JsonSerializable(typeof(HaloCarriersResponse)), JsonSerializable(typeof(HaloPerformanceResponse))]
+[JsonSerializable(typeof(GitHubReleaseDto)), JsonSerializable(typeof(IpifyResponseDto))]
 [JsonSerializable(typeof(UiSelfTestReport)), JsonSerializable(typeof(TunHelperStartRequest))]
 [JsonSerializable(typeof(Dictionary<string, string>)), JsonSerializable(typeof(Dictionary<string, Dictionary<string, long>>))]
 public partial class DartJsonContext : JsonSerializerContext {
@@ -76,24 +78,10 @@ internal static class FlexibleReadCore {
         return string.IsNullOrEmpty(s) ? null : bool.TryParse(s, out var b) ? b : s == "1" ? true : s == "0" ? false : null;
     }
 
-    public static string? ReadNumberAsString(ref Utf8JsonReader r) =>
-        r.TryGetInt64(out var l) ? l.ToString(CultureInfo.InvariantCulture)
-        : r.TryGetDouble(out var d) ? d.ToString(CultureInfo.InvariantCulture) : null;
     internal static T? SkipVal<T>(ref Utf8JsonReader r) where T : struct { r.Skip(); return null; }
     internal static void WriteOpt(Utf8JsonWriter w, int? v) { if (v.HasValue) w.WriteNumberValue(v.Value); else w.WriteNullValue(); }
     internal static void WriteOpt(Utf8JsonWriter w, long? v) { if (v.HasValue) w.WriteNumberValue(v.Value); else w.WriteNullValue(); }
     internal static void WriteOpt(Utf8JsonWriter w, bool? v) { if (v.HasValue) w.WriteBooleanValue(v.Value); else w.WriteNullValue(); }
-    internal static void WriteOpt(Utf8JsonWriter w, string? v) { if (v == null) w.WriteNullValue(); else w.WriteStringValue(v); }
-}
-
-public sealed class FlexibleStringConverter : JsonConverter<string?> {
-    public override string? Read(ref Utf8JsonReader r, Type t, JsonSerializerOptions o) => r.TokenType switch {
-        JsonTokenType.Null => null, JsonTokenType.String => r.GetString(),
-        JsonTokenType.Number => FlexibleReadCore.ReadNumberAsString(ref r),
-        JsonTokenType.True => "true", JsonTokenType.False => "false", _ => Skip(ref r)
-    };
-    private static string? Skip(ref Utf8JsonReader r) { r.Skip(); return null; }
-    public override void Write(Utf8JsonWriter w, string? v, JsonSerializerOptions o) => FlexibleReadCore.WriteOpt(w, v);
 }
 
 public sealed class FlexibleInt32Converter : JsonConverter<int> {
@@ -114,18 +102,3 @@ public sealed class FlexibleBoolConverter : JsonConverter<bool> {
 public sealed class FlexibleNullableBoolConverter : JsonConverter<bool?> {
     public override bool? Read(ref Utf8JsonReader r, Type t, JsonSerializerOptions o) => FlexibleReadCore.ReadBool(ref r);
     public override void Write(Utf8JsonWriter w, bool? v, JsonSerializerOptions o) => FlexibleReadCore.WriteOpt(w, v); }
-
-public sealed class StringListLenientConverter : JsonConverter<List<string>> {
-    public override List<string> Read(ref Utf8JsonReader r, Type t, JsonSerializerOptions o) {
-        List<string> list = [];
-        if (r.TokenType != JsonTokenType.StartArray) { r.Skip(); return list; }
-        while (r.Read() && r.TokenType != JsonTokenType.EndArray) {
-            if (r.TokenType == JsonTokenType.String && r.GetString() is { } s && !string.IsNullOrWhiteSpace(s)) list.Add(s);
-            else if (r.TokenType == JsonTokenType.Number && FlexibleReadCore.ReadNumberAsString(ref r) is { } n) list.Add(n);
-            else if (r.TokenType is not (JsonTokenType.String or JsonTokenType.Number)) r.Skip();
-        }
-        return list;
-    }
-    public override void Write(Utf8JsonWriter w, List<string> v, JsonSerializerOptions o)
-        { w.WriteStartArray(); foreach (var item in v) w.WriteStringValue(item); w.WriteEndArray(); }
-}

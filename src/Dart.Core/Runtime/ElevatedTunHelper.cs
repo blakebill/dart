@@ -181,8 +181,10 @@ public static partial class ElevatedTunHelperServer {
         }
     }
 
-    private static readonly HashSet<string> ProhibitedConfigKeys =
-        new(ScIc) { "external-ui", "external-ui-url", "external-ui-name", "external-doh-server" };
+    private static readonly HashSet<string> ProhibitedConfigKeys = new(ScIc) {
+        "external-ui", "external-ui-url", "external-ui-name", "external-doh-server",
+        "listeners", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "geox-url",
+    };
     private static readonly ConcurrentDictionary<string, (long L, long T, byte[] H)> FileSha256Cache = new(ScIc);
     private static readonly string[] AllowedGeoDataSyncFiles = [FletchGeoDataFileName, "fletch.fgd.stage"];
 
@@ -283,6 +285,22 @@ public static partial class ElevatedTunHelperServer {
         && p[2] is '\\' or '/'
         && IsPathFullyQualified(p);
 
+    private static bool IsLoopbackControllerAddress(string? raw) {
+        if (Blank(raw)) return true;
+        var s = raw.Trim();
+        var host = s;
+        if (s.StartsWith('[')) {
+            var close = s.IndexOf(']');
+            if (close <= 1) return false;
+            host = s[1..close];
+        } else {
+            var colon = s.LastIndexOf(':');
+            if (colon <= 0) return false;
+            host = s[..colon];
+        }
+        return EqIc(host, "127.0.0.1") || EqIc(host, "::1") || EqIc(host, "localhost");
+    }
+
     public static bool ValidateStartRequest(TunHelperStartRequest? req, string? pinnedCorePath, out string error) {
         error = "";
         if (req == null
@@ -352,6 +370,8 @@ public static partial class ElevatedTunHelperServer {
             }
             if (!Is<StreamStart>() || !Is<DocumentStart>() || !Is<MappingStart>())
                 return Fail(out error, "Core config.yaml must be a valid YAML mapping.");
+            string? externalController = null;
+            string? controllerSecret = null;
             Next();
             while (p.Current is not MappingEnd) {
                 if (p.Current is not Scalar ks) {
@@ -365,7 +385,15 @@ public static partial class ElevatedTunHelperServer {
                 Next();
                 if (key.Length > 0 && ProhibitedConfigKeys.Contains(key))
                     return Fail(out error, $"Prohibited config key '{key}' is not allowed in TUN service mode.");
-                if ((EqIc(key, "rule-providers") || EqIc(key, "proxy-providers")) && p.Current is MappingStart) {
+                if (EqIc(key, "external-controller")) {
+                    externalController = (p.Current as Scalar)?.Value?.Trim();
+                    Skip();
+                    if (HasText(externalController) && !IsLoopbackControllerAddress(externalController))
+                        return Fail(out error, "external-controller must bind to a loopback address in TUN service mode.");
+                } else if (EqIc(key, "secret")) {
+                    controllerSecret = (p.Current as Scalar)?.Value?.Trim();
+                    Skip();
+                } else if ((EqIc(key, "rule-providers") || EqIc(key, "proxy-providers")) && p.Current is MappingStart) {
                     Next();
                     while (p.Current is not MappingEnd) {
                         Skip();
@@ -398,6 +426,8 @@ public static partial class ElevatedTunHelperServer {
                     Skip();
                 }
             }
+            if (HasText(externalController) && Blank(controllerSecret))
+                return Fail(out error, "Non-empty controller secret is required when external-controller is enabled in TUN service mode.");
             if (!Is<DocumentEnd>()) return Fail(out error, "Invalid config.yaml structure.");
             return Is<StreamEnd>() || Fail(out error, "Multiple YAML documents are not permitted in config.yaml.");
         } catch (Exception ex) {
@@ -568,6 +598,99 @@ public static partial class ElevatedTunHelperServer {
         return cands.FirstOrDefault(static c => c != null && File.Exists(c) && !Reparse(c));
     }
 
+    private static readonly HashSet<string> AllowedExactStagedServiceFiles = new(ScIc) {
+        "Dart.exe", "Dart.dll", "Dart.Core.dll", "Dart.deps.json", "Dart.runtimeconfig.json",
+        "WinRT.Runtime.dll", "CoreMessagingXP.dll", "dcompi.dll", "dwmcorei.dll", "marshal.dll", "MRM.dll",
+        "PushNotificationsLongRunningTask.ProxyStub.dll", "Velopack.dll", "NuGet.Versioning.dll",
+        "YamlDotNet.dll", "System.Security.AccessControl.dll", "System.Security.Principal.Windows.dll",
+        "Microsoft.Win32.Registry.dll",
+    };
+
+    internal static bool IsAllowedStagedServiceFile(string? fileName) {
+        if (Blank(fileName)) return false;
+        var n = GetFileName(fileName.Trim());
+        if (!Eq(n, fileName.Trim())) return false;
+        if (AllowedExactStagedServiceFiles.Contains(n)) return true;
+        if (!n.EndsWith(".dll", IC)) return false;
+        return n.StartsWith("Microsoft.WindowsAppRuntime", IC)
+            || n.StartsWith("Microsoft.UI.", IC)
+            || n.StartsWith("Microsoft.Windows.", IC)
+            || n.StartsWith("Microsoft.Graphics.", IC)
+            || n.StartsWith("Microsoft.DirectManipulation", IC)
+            || n.StartsWith("Microsoft.InputStateManager", IC)
+            || n.StartsWith("Microsoft.Internal.", IC)
+            || n.StartsWith("vcruntime140", IC)
+            || n.StartsWith("msvcp140", IC)
+            || n.StartsWith("concrt140", IC)
+            || n.StartsWith("ucrtbase", IC);
+    }
+
+    internal static async Task<(string? Text, string? Error)> ReadValidatedRegularFileTextAsync(
+        string path, long maxBytes, CancellationToken ct) {
+        if (OperatingSystem.IsWindows()) {
+            if (!Win32Native.TryOpenRegularFileNoReparse(path, out var sfh, out _, out var len, out _, out var openErr) || sfh == null)
+                return (null, openErr);
+            using (sfh) {
+                if (len <= 0 || len > maxBytes) return (null, "Core config.yaml is empty or exceeds size limit.");
+                using var fs = new FileStream(sfh, FileAccess.Read, 4096, isAsync: false);
+                using var sr = new StreamReader(fs, Utf8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
+                var text = await CA(sr.ReadToEndAsync(ct));
+                return (text, null);
+            }
+        }
+        var ci = new FileInfo(path);
+        if (!ci.Exists || ci.Length <= 0 || ci.Length > maxBytes || Reparse(path))
+            return (null, "Core config.yaml not found or invalid.");
+        return (await CA(File.ReadAllTextAsync(path, Utf8, ct)), null);
+    }
+
+    internal static bool CopyRegularFileNoReparseAtomic(
+        string src, string dst, bool preserveMtime = false, bool skipIfSameSizeAndMtime = false, long maxBytes = 256L * 1024 * 1024) {
+        if (Reparse(dst)) return false;
+        if (OperatingSystem.IsWindows()) {
+            if (!Win32Native.TryOpenRegularFileNoReparse(src, out var sfh, out _, out var len, out var mtimeUtc, out _) || sfh == null)
+                return false;
+            using (sfh) {
+                if (len < 0 || len > maxBytes) return false;
+                if (skipIfSameSizeAndMtime && File.Exists(dst)
+                    && new FileInfo(dst) is var di
+                    && di.Length == len
+                    && Math.Abs((di.LastWriteTimeUtc - mtimeUtc).TotalSeconds) < 1.0)
+                    return true;
+                var tmp = Fu.UniqueSibling(dst, "sync");
+                try {
+                    using (var srcStream = new FileStream(sfh, FileAccess.Read, 65536, isAsync: false))
+                    using (var dstStream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
+                        srcStream.CopyTo(dstStream, 65536);
+                        dstStream.Flush(true);
+                    }
+                    if (preserveMtime) File.SetLastWriteTimeUtc(tmp, mtimeUtc);
+                    Fu.ReplaceFile(tmp, dst);
+                    return true;
+                } finally {
+                    Fu.TryDelete(tmp);
+                }
+            }
+        }
+        if (!File.Exists(src) || Reparse(src)) return false;
+        var si = new FileInfo(src);
+        if (si.Length > maxBytes) return false;
+        if (skipIfSameSizeAndMtime && File.Exists(dst)
+            && new FileInfo(dst) is var di2
+            && di2.Length == si.Length
+            && Math.Abs((di2.LastWriteTimeUtc - si.LastWriteTimeUtc).TotalSeconds) < 1.0)
+            return true;
+        var tmp2 = Fu.UniqueSibling(dst, "sync");
+        try {
+            File.Copy(src, tmp2, true);
+            if (preserveMtime) File.SetLastWriteTimeUtc(tmp2, si.LastWriteTimeUtc);
+            Fu.ReplaceFile(tmp2, dst);
+            return true;
+        } finally {
+            Fu.TryDelete(tmp2);
+        }
+    }
+
     private static void EnsureSafeDir(string dir, string label) {
         if (Directory.Exists(dir) && Reparse(dir))
             throw new InvalidOperationException($"{label} cannot be a symlink or junction.");
@@ -577,8 +700,14 @@ public static partial class ElevatedTunHelperServer {
     private static void ApplyProtectedDirectoryAcl(string dir) =>
         new DirectoryInfo(dir).SetAccessControl(BuildProtectedDirectorySecurity());
 
+    private static void ApplyProtectedWorkDirectoryAcl(string dir) =>
+        new DirectoryInfo(dir).SetAccessControl(BuildProtectedWorkDirectorySecurity());
+
     private static void StageProtectedServiceBinaries(string srcDartExe, string srcFletchExe) {
         var srcDir = GetDirectoryName(Full(srcDartExe)) ?? throw new InvalidOperationException("Cannot resolve Dart directory.");
+        if (!Fu.IsValidPeExecutable(srcFletchExe, 512 * 1024))
+            throw new InvalidOperationException("Source fletch.exe failed PE integrity validation.");
+        var expectedFletchSha = Fu.Sha256File(srcFletchExe);
         var dst = ProtectedServiceDirectory;
         EnsureSafeDir(dst, "Protected service directory");
         ApplyProtectedDirectoryAcl(dst);
@@ -590,18 +719,25 @@ public static partial class ElevatedTunHelperServer {
                 if (!keepFletch || !EqIc(Full(f), fullFletch)) Try(() => File.Delete(f));
             }
             foreach (var f in Directory.EnumerateFiles(srcDir)) {
-                if (GetExtension(f) is var ext && (EqIc(ext, ".dll") || EqIc(ext, ".json")))
-                    File.Copy(f, Combine(dst, GetFileName(f)), true);
+                var name = GetFileName(f);
+                if (!IsAllowedStagedServiceFile(name) || EqIc(name, "Dart.exe")) continue;
+                CopyRegularFileNoReparseAtomic(f, Combine(dst, name));
             }
-            File.Copy(srcDartExe, ProtectedServiceExePath, true);
+            if (!CopyRegularFileNoReparseAtomic(srcDartExe, ProtectedServiceExePath))
+                throw new InvalidOperationException("Failed to stage Dart.exe safely into protected service directory.");
         }
-        if (!keepFletch && File.Exists(srcFletchExe)) File.Copy(srcFletchExe, ProtectedServiceFletchPath, true);
+        if (!keepFletch && File.Exists(srcFletchExe)) {
+            if (!CopyRegularFileNoReparseAtomic(srcFletchExe, ProtectedServiceFletchPath))
+                throw new InvalidOperationException("Failed to stage fletch.exe safely into protected service directory.");
+            if (!EqIc(Fu.Sha256File(ProtectedServiceFletchPath), expectedFletchSha))
+                throw new InvalidOperationException("Staged fletch.exe SHA-256 verification mismatch.");
+        }
         var workDir = ProtectedServiceWorkDirectory;
         EnsureSafeDir(workDir, "Protected service workdir");
         ReadOnlySpan<string> retiredGeoFiles = ["geoip.dat", "geosite.dat", "country.mmdb", "ASN.mmdb", "ASN.mmdb.stage"];
         foreach (var ret in retiredGeoFiles) Fu.TryDelete(Combine(workDir, ret));
-        ApplyProtectedDirectoryAcl(workDir);
         ApplyProtectedDirectoryAcl(fullDst);
+        ApplyProtectedWorkDirectoryAcl(workDir);
     }
 
     internal static DirectorySecurity BuildProtectedDirectorySecurity() {
@@ -612,6 +748,21 @@ public static partial class ElevatedTunHelperServer {
             (Wks.LocalSystemSid, FileSystemRights.FullControl),
             (Wks.BuiltinAdministratorsSid, FileSystemRights.FullControl),
             (Wks.BuiltinUsersSid, FileSystemRights.ReadAndExecute),
+        ];
+        foreach (var (sid, r) in rules)
+            sec.AddAccessRule(new(new Sid(sid, null), r, inh, PropagationFlags.None, AccessControlType.Allow));
+        return sec;
+    }
+
+    internal static DirectorySecurity BuildProtectedWorkDirectorySecurity() {
+        var sec = new DirectorySecurity();
+        sec.SetAccessRuleProtection(true, false);
+        const InheritanceFlags inh = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        // workdir contains config.yaml (controller secret + proxy credentials) and runtime cache;
+        // deny BuiltinUsers read access by granting ONLY LocalSystem and Administrators.
+        ReadOnlySpan<(Wks Sid, FileSystemRights Rights)> rules = [
+            (Wks.LocalSystemSid, FileSystemRights.FullControl),
+            (Wks.BuiltinAdministratorsSid, FileSystemRights.FullControl),
         ];
         foreach (var (sid, r) in rules)
             sec.AddAccessRule(new(new Sid(sid, null), r, inh, PropagationFlags.None, AccessControlType.Allow));
@@ -696,7 +847,8 @@ public static partial class ElevatedTunHelperServer {
     }
 
     private static void ReportServiceStatus(uint state, uint exit = 0, uint cp = 0, uint hint = 0) {
-        if (Volatile.Read(ref _serviceStatusHandle) is not (> 0 and var h)) return;
+        var h = Volatile.Read(ref _serviceStatusHandle);
+        if (h == 0) return;
         var st = new SERVICE_STATUS {
             dwServiceType = SVC_OWN,
             dwCurrentState = state,
@@ -785,16 +937,21 @@ public static partial class ElevatedTunHelperServer {
         var pipeName = BuildServicePipeName(ownerSid);
         await using var slot = new ManagedCoreSlot();
         var servedAny = false;
+        var bindFailures = 0;
         while (!stopCt.IsCancellationRequested) {
             try {
                 var (quit, auth) = await CA(RunPipeSessionAsync(
                     pipeName, ownerSid, servedAny ? 4 : 20, 0, null, ownerSid, slot,
                     ProtectedServiceFletchPath, stopCt, onBound));
+                bindFailures = 0;
                 onBound = null;
                 if (auth) servedAny = true;
                 if (quit) break;
             } catch (OperationCanceledException) {
                 break;
+            } catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) {
+                if (++bindFailures >= 12) break;
+                await CA(TryAsync(() => Task.Delay(Math.Min(2000, 250 * bindFailures), stopCt)));
             }
         }
         ReportServiceStatus(ST_STOP_P, 0, 1, 5000);
@@ -846,23 +1003,8 @@ public static partial class ElevatedTunHelperServer {
         foreach (var fn in AllowedGeoDataSyncFiles) {
             var src = Combine(srcDir, fn);
             var dst = Combine(dstDir, fn);
-            if (!File.Exists(src) || Reparse(src) || Reparse(dst)) continue;
-            Try(() => {
-                var si = new FileInfo(src);
-                if (File.Exists(dst)
-                    && new FileInfo(dst) is var di
-                    && di.Length == si.Length
-                    && Math.Abs((di.LastWriteTimeUtc - si.LastWriteTimeUtc).TotalSeconds) < 1.0)
-                    return;
-                var tmp = Fu.UniqueSibling(dst, "sync");
-                try {
-                    File.Copy(src, tmp, true);
-                    File.SetLastWriteTimeUtc(tmp, si.LastWriteTimeUtc);
-                    Fu.ReplaceFile(tmp, dst);
-                } finally {
-                    Fu.TryDelete(tmp);
-                }
-            });
+            if (!File.Exists(src) || Reparse(dst)) continue;
+            Try(() => CopyRegularFileNoReparseAtomic(src, dst, preserveMtime: true, skipIfSameSizeAndMtime: true));
         }
     }
 
@@ -873,7 +1015,7 @@ public static partial class ElevatedTunHelperServer {
             ?? throw new InvalidOperationException("Cannot resolve service dir.");
         execWorkDir = Combine(pinnedDir, "workdir");
         EnsureSafeDir(execWorkDir, "Protected service workdir");
-        if (EqIc(FullTrim(pinnedDir), FullTrim(ProtectedServiceDirectory))) ApplyProtectedDirectoryAcl(execWorkDir);
+        if (EqIc(FullTrim(pinnedDir), FullTrim(ProtectedServiceDirectory))) ApplyProtectedWorkDirectoryAcl(execWorkDir);
         execConfigPath = Combine(execWorkDir, "config.yaml");
         Fu.WriteTextAtomic(execConfigPath, yamlContent);
         SyncGeoDataFiles(req.CoreDataDirectory, execWorkDir);
@@ -883,10 +1025,13 @@ public static partial class ElevatedTunHelperServer {
             var safe = rel.Replace('/', DirectorySeparatorChar);
             var sp = Full(Combine(req.CoreDataDirectory, safe));
             var dp = Full(Combine(execWorkDir, safe));
-            if (!sp.StartsWith(srcRoot, IC) || !dp.StartsWith(dstRoot, IC) || !File.Exists(sp) || Reparse(sp) || Reparse(dp))
+            if (!sp.StartsWith(srcRoot, IC) || !dp.StartsWith(dstRoot, IC) || !File.Exists(sp) || Reparse(dp))
                 continue;
-            if (GetDirectoryName(dp) is { Length: > 0 } p) Directory.CreateDirectory(p);
-            File.Copy(sp, dp, true);
+            if (GetDirectoryName(dp) is { Length: > 0 } p) {
+                if (Directory.Exists(p) && Reparse(p)) continue;
+                Directory.CreateDirectory(p);
+            }
+            CopyRegularFileNoReparseAtomic(sp, dp, preserveMtime: false, skipIfSameSizeAndMtime: false, maxBytes: 64L * 1024 * 1024);
         }
     }
 
@@ -917,23 +1062,18 @@ public static partial class ElevatedTunHelperServer {
 
         void ForwardLog(string? raw) {
             if (string.IsNullOrEmpty(raw) || Volatile.Read(ref closed)) return;
-            var rented = ArrayPool<byte>.Shared.Rent(6 + Base64.GetMaxEncodedToUtf8Length(Utf8.GetMaxByteCount(raw.Length)));
+            var b64 = Convert.ToBase64String(Utf8.GetBytes(raw));
+            var locked = false;
             try {
-                "LOG "u8.CopyTo(rented);
-                var len = Utf8.GetBytes(raw.AsSpan(), rented.AsSpan(4));
-                if (Base64.EncodeToUtf8InPlace(rented.AsSpan(4), len, out var b64) != OperationStatus.Done) return;
-                (rented[4 + b64], rented[5 + b64]) = ((byte)'\r', (byte)'\n');
-                var locked = false;
-                try {
-                    writeGate.Wait(ct);
-                    locked = true;
-                    if (!Volatile.Read(ref closed) && server.IsConnected) server.Write(rented, 0, 6 + b64);
-                } catch {
-                } finally {
-                    if (locked) Try(() => writeGate.Release());
+                writeGate.Wait(ct);
+                locked = true;
+                if (!Volatile.Read(ref closed) && server.IsConnected) {
+                    writer.Write("LOG ");
+                    writer.WriteLine(b64);
                 }
+            } catch {
             } finally {
-                ArrayPool<byte>.Shared.Return(rented);
+                if (locked) Try(() => writeGate.Release());
             }
         }
 
@@ -1003,6 +1143,16 @@ public static partial class ElevatedTunHelperServer {
                     } catch (Exception ex) {
                         await CA(Send(ErrLine(ex)));
                     }
+                } else if (cmd.StartsWith("RELOAD ", Ord)) {
+                    try {
+                        if (await CA(TryReloadCoreAsync(
+                            cmd[7..].Trim(), pinnedCorePath, procGate, getActiveCore, applyBypassRoutes, ct)) is { } err)
+                            await CA(Send("ERR " + err));
+                        else
+                            await CA(Send("OK"));
+                    } catch (Exception ex) {
+                        await CA(Send(ErrLine(ex)));
+                    }
                 } else if (cmd.StartsWith("START ", Ord)) {
                     try {
                         if (await CA(TryStartCoreAsync(
@@ -1025,13 +1175,29 @@ public static partial class ElevatedTunHelperServer {
     private static async Task<(string? Yaml, List<string>? LocalFiles, string? Error)> LoadValidatedConfigAsync(
         TunHelperStartRequest? req, string? pinnedCorePath, CancellationToken ct) {
         if (!ValidateStartRequest(req, pinnedCorePath, out var err)) return (null, null, err);
-        var ci = new FileInfo(req!.ConfigYamlPath);
-        if (!ci.Exists || ci.Length > 64 * 1024 * 1024 || Reparse(req.ConfigYamlPath))
-            return (null, null, "Core config.yaml not found or invalid.");
-        var yaml = await CA(File.ReadAllTextAsync(req.ConfigYamlPath, Utf8, ct));
+        var (yaml, readErr) = await CA(ReadValidatedRegularFileTextAsync(req!.ConfigYamlPath, 64L * 1024 * 1024, ct));
+        if (readErr != null || yaml == null) return (null, null, readErr ?? "Core config.yaml not found or invalid.");
         return ValidateSafeServiceConfigYaml(yaml, out var localFiles, out var cfgErr)
             ? (yaml, localFiles, null)
             : (null, null, cfgErr);
+    }
+
+    private static async Task<string?> TryReloadCoreAsync(
+        string b64, string? pinnedCorePath, Lock procGate, Func<Process?> getCore,
+        Action<IReadOnlyList<string>>? applyBypassRoutes, CancellationToken ct) {
+        var req = JsonSerializer.Deserialize(Convert.FromBase64String(b64), Jc.Default.TunHelperStartRequest);
+        var (yaml, localFiles, cfgErr) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, ct));
+        if (cfgErr != null || req == null) return cfgErr ?? "Invalid reload request.";
+        if (HasText(pinnedCorePath))
+            SyncProtectedWorkDirectory(pinnedCorePath, req, yaml!, localFiles!, out _, out _);
+        Process? proc;
+        lock (procGate) proc = getCore();
+        if (proc == null || proc.HasExited || !proc.StartInfo.RedirectStandardInput)
+            return "Core process is not running.";
+        await CA(proc.StandardInput.WriteLineAsync("RELOAD".AsMemory(), ct));
+        await CA(proc.StandardInput.FlushAsync(ct));
+        if (req.EnableTun) Try(() => applyBypassRoutes?.Invoke(req.BypassCidrs));
+        return null;
     }
 
     private static async Task<string?> TryStartCoreAsync(
@@ -1065,7 +1231,7 @@ public static partial class ElevatedTunHelperServer {
                     try { await startedSent.Task; } catch { }
                     await sendLine($"EXITED {code}");
                 });
-            });
+            }, disableHttpReload: HasText(pinnedCorePath));
         if (proc == null) return "Failed to spawn core process.";
         var immExit = false;
         var immCode = 0;
@@ -1126,6 +1292,7 @@ public static partial class ElevatedTunHelperServer {
 internal sealed class ElevatedTunHelperClient : IDisposable {
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly Lock _disconnectLock = new();
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
     private CancellationTokenSource? _readerCts;
@@ -1186,10 +1353,18 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
                     ? $"Timed out connecting to Dart TUN service ({lastErr?.Message ?? "no response"})."
                     : $"连接 Dart TUN 系统服务超时（{lastErr?.Message ?? "无响应"}）。");
             }
-            _pipe = client;
-            _writer = new(client, Utf8NoBom, 4096, true) { AutoFlush = true };
-            _readerCts = new();
-            StartReaderLoop(client, _readerCts.Token);
+            if (OperatingSystem.IsWindows() && !Win32Native.TryVerifyNamedPipeServerIsPrivileged(client.SafePipeHandle, out _)) {
+                client.Dispose();
+                throw new UnauthorizedAccessException(lang == "en"
+                    ? "Refused Dart TUN service pipe owned by an unprivileged process."
+                    : "拒绝连接非特权进程创建的 Dart TUN 服务管道。");
+            }
+            lock (_disconnectLock) {
+                _pipe = client;
+                _writer = new(client, Utf8NoBom, 4096, true) { AutoFlush = true };
+                _readerCts = new();
+                StartReaderLoop(client, _readerCts.Token);
+            }
             if (!Eq(await CA(SendCommandAsync("PING", 5000, ct)), "PONG")) {
                 DisconnectInternal();
                 throw new IOException("Unexpected Dart TUN service handshake response.");
@@ -1268,6 +1443,13 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
         if (!Eq(reply, "OK")) throw new IOException(ExtractErr(reply, "Dart TUN service failed to sync config.yaml."));
     }
 
+    public async Task<bool> ReloadConfigAsync(TunHelperStartRequest request, CancellationToken ct) {
+        if (!IsConnected) return false;
+        var reply = await CA(SendCommandAsync("RELOAD " + SerializeRequestBase64(request), 12_000, ct));
+        if (Eq(reply, "OK")) return true;
+        throw new IOException(ExtractErr(reply, "Dart TUN service failed to reload config.yaml."));
+    }
+
     public void ShutdownSync() {
         _remoteCorePid = 0;
         var locked = false;
@@ -1331,12 +1513,18 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
     }, token);
 
     private void DisconnectInternal() {
-        _remoteCorePid = 0;
-        Try(() => _readerCts?.Cancel());
-        Try(() => _readerCts?.Dispose());
-        Try(() => _writer?.Dispose());
-        Try(() => _pipe?.Dispose());
-        (_readerCts, _writer, _pipe) = (null, null, null);
+        CancellationTokenSource? cts;
+        StreamWriter? writer;
+        NamedPipeClientStream? pipe;
+        lock (_disconnectLock) {
+            _remoteCorePid = 0;
+            (cts, writer, pipe) = (_readerCts, _writer, _pipe);
+            (_readerCts, _writer, _pipe) = (null, null, null);
+        }
+        Try(() => cts?.Cancel());
+        Try(() => cts?.Dispose());
+        Try(() => writer?.Dispose());
+        Try(() => pipe?.Dispose());
     }
 
     public void Dispose() {

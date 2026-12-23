@@ -89,7 +89,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
     }
 
     [Fact]
-    public void SmartSelectionEngine_AppliesHysteresisOutageSuppressionAndPersistence()
+    public void SmartSelectionEngine_ProjectsKernelSmartV2TelemetryAndResetsOnContextSwitch()
     {
         var nodes = new List<ProxyNode>
         {
@@ -100,53 +100,47 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         };
 
         var engine = new SmartSelectionEngine(_tempDir);
+        engine.SetMode("latency");
+        Assert.Equal("latency", engine.CurrentMode);
         engine.SetMode("balanced");
         engine.ActivateContext("p1", AppConstants.DefaultTestUrl, nodes);
 
-        var t0 = 1_700_000_000_000L;
-        engine.RecordSweep([
-            new SmartProbeSample("HK-01", 45, 50),
-            new SmartProbeSample("JP-01", 95, 100),
-            new SmartProbeSample("SG-01", 120, 125),
-            new SmartProbeSample("US-01", 180, 190)
-        ], nowOverride: t0);
-
-        var names = nodes.Select(n => n.Name).ToList();
-        var pick1 = engine.ChooseBestNode(names, null, null, nowOverride: t0);
-        Assert.Equal("HK-01", pick1);
-
-        // Within minimum dwell (30s < 120s), slightly faster JP-01 must NOT steal selection
-        engine.RecordSweep([
-            new SmartProbeSample("HK-01", 55, 60),
-            new SmartProbeSample("JP-01", 35, 38)
-        ], nowOverride: t0 + 30_000);
-        var pickDwell = engine.ChooseBestNode(names, "HK-01", ["HK-01", "JP-01"], nowOverride: t0 + 30_000);
-        Assert.Equal("HK-01", pickDwell);
-
-        // Correlated cohort outage (4/4 fail simultaneously) should not mark healthy HK-01 unavailable
-        engine.RecordSweep([
-            new SmartProbeSample("HK-01", null, null),
-            new SmartProbeSample("JP-01", null, null),
-            new SmartProbeSample("SG-01", null, null),
-            new SmartProbeSample("US-01", null, null)
-        ], nowOverride: t0 + 40_000);
+        var inspect = new SmartInspectResponse
+        {
+            Group = AppConstants.SmartGroup,
+            Mode = "balanced",
+            Preferred = "",
+            EgressGeneration = 3,
+            Members =
+            [
+                new SmartMemberTelemetry { Tag = "HK-01", Alive = true, EwmaRttMs = 48, JitterMs = 10, ThroughputKbps = 120_000, FailureRate = 0.0, Samples = 12, Cost = 0.18 },
+                new SmartMemberTelemetry { Tag = "JP-01", Alive = true, EwmaRttMs = 190, JitterMs = 25, ThroughputKbps = 45_000, FailureRate = 0.05, Samples = 8, Cost = 0.42 },
+                new SmartMemberTelemetry { Tag = "SG-01", Alive = true, EwmaRttMs = 340, JitterMs = 60, ThroughputKbps = 15_000, FailureRate = 0.22, Samples = 5, Cost = 0.71 },
+                new SmartMemberTelemetry { Tag = "US-01", Alive = false, EwmaRttMs = 0, UrlTestLatencyMs = 0, FailureRate = 1.0, ConsecutiveFails = 3, Samples = 3, Cost = 9.9 },
+            ],
+            Buckets = [new SmartBucketBinding { Network = "tcp", Bucket = "example.com", Selected = "HK-01", TtlRemainingMs = 540_000 }],
+            Decisions = [new SmartDecisionEntry { Sequence = 1, Timestamp = 1_700_000_000, Group = AppConstants.SmartGroup, Bucket = "example.com", Selected = "HK-01", Reason = "initial" }]
+        };
+        engine.UpdateFromKernelInspect(inspect);
 
         var qualities = engine.GetNodeQualities();
-        Assert.NotEqual("unavailable", qualities["HK-01"].Level);
+        Assert.Equal("excellent", qualities["HK-01"].Level);
+        Assert.Equal(48, qualities["HK-01"].DisplayDelay);
+        Assert.Equal(120_000, qualities["HK-01"].ThroughputKbps);
+        Assert.Equal("good", qualities["JP-01"].Level);
+        Assert.Equal("fair", qualities["SG-01"].Level);
+        Assert.Equal("poor", qualities["US-01"].Level);
+        Assert.False(qualities["US-01"].Alive);
+        Assert.Same(inspect, engine.LatestInspect);
 
+        // Switching profile clears stale telemetry from the prior profile
+        engine.ActivateContext("p2", AppConstants.DefaultTestUrl, nodes);
+        Assert.Null(engine.LatestInspect);
+        Assert.Empty(engine.GetNodeQualities());
+
+        // Never writes legacy client-side smart-model-state.json
         engine.Flush();
-        Assert.True(File.Exists(Path.Combine(_tempDir, "smart-model-state.json")));
-
-        // Verify legacy/incompatible smart-model-state.json (e.g. array contexts) resets cleanly on disk
-        var legacyDir = Path.Combine(_tempDir, "legacy-smart");
-        Directory.CreateDirectory(legacyDir);
-        var legacyStatePath = Path.Combine(legacyDir, "smart-model-state.json");
-        File.WriteAllText(legacyStatePath, """{"version":1,"contexts":[]}""");
-        var legacyEngine = new SmartSelectionEngine(legacyDir);
-        Assert.True(File.Exists(legacyStatePath + ".legacy.bak"));
-        using var repairedDoc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(legacyStatePath));
-        Assert.Equal(System.Text.Json.JsonValueKind.Object, repairedDoc.RootElement.GetProperty("contexts").ValueKind);
-        Assert.Empty(legacyEngine.GetNodeQualities());
+        Assert.False(File.Exists(Path.Combine(_tempDir, "smart-model-state.json")));
     }
 
     [Fact]
@@ -406,7 +400,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         var (_, snap2) = reloaded.GetSystemProxyOwnership();
         Assert.Equal("10.0.0.1:8080", snap2!.Server.Value);
 
-        // 3. SmartSelectionEngine sanitizes null nested objects in smart-model-state.json
+        // 3. SmartSelectionEngine safely ignores legacy smart-model-state.json and maps kernel inspect snapshots
         var smartDir = Path.Combine(_tempDir, "smart-null-sub");
         Directory.CreateDirectory(smartDir);
         File.WriteAllText(Path.Combine(smartDir, "smart-model-state.json"), """
@@ -427,7 +421,11 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             """);
         var engine = new SmartSelectionEngine(smartDir);
         engine.ActivateContext("sub1", AppConstants.DefaultTestUrl, [new ProxyNode { Name = "N1", Type = "ss", Server = "1.1.1.1", Port = 8388 }]);
-        engine.RecordSweep([new SmartProbeSample("N1", 42, 48, IsFresh: true)]);
+        engine.UpdateFromKernelInspect(new SmartInspectResponse
+        {
+            Group = AppConstants.SmartGroup,
+            Members = [new SmartMemberTelemetry { Tag = "N1", Alive = true, EwmaRttMs = 42, Samples = 4 }]
+        });
         Assert.NotEmpty(engine.GetNodeQualities());
 
         // 4. AutoLaunchService produces valid XML and quotes executable paths containing spaces
@@ -1067,53 +1065,41 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.DoesNotContain("geoUpdatedAt_mihomo", reserializedIndex);
         Assert.DoesNotContain("geoAttemptedAt_mihomo", reserializedIndex);
 
-        // 3. SmartSelectionEngine migrates legacy "mihomo:{subId}:{testUrl}" context hash to "dart:{subId}:{testUrl}" in-place
+        // 3. SmartSelectionEngine deserializes Fletch Smart v2 /proxies/{name}/smart JSON via AOT context without client-side state files
         var smartDir = Path.Combine(_tempDir, "smart-legacy-hash");
         Directory.CreateDirectory(smartDir);
         const string subId = "sub-compat-1";
         const string testUrl = "https://www.gstatic.com/generate_204";
-        var legacyHash = FileUtils.Sha256Hex($"mihomo:{subId}:{testUrl}")[..32];
-        var newHash = FileUtils.Sha256Hex($"dart:{subId}:{testUrl}")[..32];
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var legacySmartDoc = new SmartStoreDocument
-        {
-            Version = 1,
-            Contexts = new Dictionary<string, SmartContextEntry>(StringComparer.Ordinal)
+        var inspectJson = """
             {
-                [legacyHash] = new SmartContextEntry
-                {
-                    SavedAt = nowMs,
-                    Selected = "HK-01",
-                    SelectedAt = nowMs,
-                    Nodes = new Dictionary<string, SmartNodeState>(StringComparer.Ordinal)
-                    {
-                        ["HK-01"] = new SmartNodeState
-                        {
-                            Attempts = 8,
-                            EffectiveAttempts = 8,
-                            Samples = 8,
-                            EffectiveSamples = 8,
-                            Ewma = 42.0,
-                            PrimaryEwma = 42.0,
-                            LastSeen = nowMs,
-                            LastDecay = nowMs
-                        }
-                    }
-                }
+              "group": "🧠 Smart",
+              "mode": "balanced",
+              "preferred": "",
+              "egressGeneration": 2,
+              "members": [
+                { "tag": "HK-01", "alive": true, "ewmaRttMs": 42.0, "jitterMs": 6.5, "throughputKbps": 95000, "failureRate": 0.0, "samples": 8, "cost": 0.2 }
+              ],
+              "buckets": [
+                { "network": "tcp", "bucket": "example.com", "selected": "HK-01", "ttlRemainingMs": 480000 }
+              ],
+              "decisions": [
+                { "sequence": 7, "timestamp": 1700000100, "group": "🧠 Smart", "bucket": "example.com", "rawHost": "example.com", "network": "tcp", "selected": "HK-01", "reason": "initial" }
+              ]
             }
-        };
-        var stateFile = Path.Combine(smartDir, "smart-model-state.json");
-        File.WriteAllText(stateFile, System.Text.Json.JsonSerializer.Serialize(legacySmartDoc, Dart.Core.Serialization.DartJsonContext.Default.SmartStoreDocument));
+            """;
+        var parsedInspect = System.Text.Json.JsonSerializer.Deserialize(inspectJson, Dart.Core.Serialization.DartJsonContext.Default.SmartInspectResponse);
+        Assert.NotNull(parsedInspect);
 
         var engine = new SmartSelectionEngine(smartDir);
         engine.ActivateContext(subId, testUrl, [new ProxyNode { Name = "HK-01", Type = "ss", Server = "hk.example.com", Port = 8388 }]);
+        engine.UpdateFromKernelInspect(parsedInspect);
         var qualities = engine.GetNodeQualities();
         Assert.True(qualities.ContainsKey("HK-01"));
+        Assert.Equal("excellent", qualities["HK-01"].Level);
         Assert.True(qualities["HK-01"].Ewma > 0);
+        Assert.Equal(95000, qualities["HK-01"].ThroughputKbps);
         engine.Flush();
-        var persistedState = File.ReadAllText(stateFile);
-        Assert.Contains(newHash, persistedState);
-        Assert.DoesNotContain(legacyHash, persistedState);
+        Assert.False(File.Exists(Path.Combine(smartDir, "smart-model-state.json")));
 
         // 4. CoreManager .retired-core-cleanup-v2 deletes legacy runtime\mihomo\ and retired runtime\core\ Mihomo/MMDB artifacts
         var cleanupRoot = Path.Combine(_tempDir, "core-retired-cleanup");

@@ -3,7 +3,6 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
-using Dart.Core.Converter;
 using Dart.Core.Models;
 using SC = System.StringComparer;
 using static Dart.Core.Models.Rt;
@@ -53,7 +52,7 @@ public static class SubscriptionService {
         for (var i = 0; i < nodes.Count; i++) {
             var n = string.IsNullOrWhiteSpace(nodes[i].Name)
                 ? $"{(string.IsNullOrWhiteSpace(nodes[i].Type) ? "node" : nodes[i].Type)} {i + 1}" : nodes[i].Name.Trim();
-            nodes[i].Name = CoreConfigBuilder.AllocateUniqueNodeName(n, used, next);
+            nodes[i].Name = ProxyProtocolCatalog.AllocateUniqueNodeName(n, used, next);
         }
     }
     public static async Task<ParsedSubscriptionResult> ParseContentAsync(string rawText, CancellationToken ct = default) =>

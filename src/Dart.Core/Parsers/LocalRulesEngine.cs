@@ -3,7 +3,6 @@ using System.Collections.Frozen;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
-using Dart.Core.Converter;
 using Dart.Core.Models;
 using SC = System.StringComparer;
 
@@ -167,7 +166,7 @@ public static class LocalRulesEngine {
             if (line.IsEmpty || line[0] is '#' or ';' || line.StartsWith("//", Ord)) continue;
             if (line.StartsWith("- ", Ord) || line.StartsWith("+ ", Ord)) line = line[2..].Trim();
             Arg(line.Length > 1024, "Rule line exceeds 1024 characters.");
-            if (!CoreConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var rawTgt, out var rawExtras))
+            if (!ProxyProtocolCatalog.TrySplitClashRule(line, out var type, out var payload, out var rawTgt, out var rawExtras))
                 throw new ArgumentException($"Malformed rule line: {line.ToString()}");
             Arg(!SupportedTextRuleTypes.Contains(type), $"Unsupported rule type: {type}");
             string assembled;
@@ -186,7 +185,7 @@ public static class LocalRulesEngine {
                         $"Unsupported option '{rawOpt}' on {type} rule.");
                     (extras ??= new(2)).Add(opt);
                 }
-                assembled = CoreConfigBuilder.FormatClashRule(type, payload, NormalizeRuleTokenTarget(rawTgt), extras);
+                assembled = ProxyProtocolCatalog.FormatClashRule(type, payload, NormalizeRuleTokenTarget(rawTgt), extras);
             }
             if (seen.Add(assembled)) normalized.Add(assembled);
             Arg(normalized.Count > MaxRuleLines, $"Rule count exceeds {MaxRuleLines}.");
@@ -198,9 +197,9 @@ public static class LocalRulesEngine {
         foreach (var rule in localRules.Where(static r => r.Enabled)) {
             if (string.Equals(rule.Mode, "text", Ci)) {
                 foreach (var line in rule.Rules)
-                    if (CoreConfigBuilder.TrySplitClashRule(line, out var type, out var payload, out var rawTgt, out var extras)) {
+                    if (ProxyProtocolCatalog.TrySplitClashRule(line, out var type, out var payload, out var rawTgt, out var extras)) {
                         var tgt = rawTgt.Equals("PROXY", Ci) ? AppConstants.ProxyGroup : rawTgt;
-                        output.Add(type == "MATCH" ? $"MATCH,{tgt}" : CoreConfigBuilder.FormatClashRule(type, payload, tgt, extras));
+                        output.Add(type == "MATCH" ? $"MATCH,{tgt}" : ProxyProtocolCatalog.FormatClashRule(type, payload, tgt, extras));
                     }
             }
             else if (StructuredMatchTypes.TryGetValue(rule.MatchType, out var ct)) {

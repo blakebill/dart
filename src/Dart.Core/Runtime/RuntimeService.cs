@@ -430,14 +430,15 @@ public sealed class RuntimeService {
         try {
             Interlocked.Increment(ref _hotReloadCallCount);
             if (_core.IsRunningViaHelper) {
-                Try(() => Fu.WriteTextAtomic(_core.ConfigYamlPath, built.Yaml));
-                await CA(TryAsync(() => _core.SyncElevatedConfigAsync(ct)));
+                Fu.WriteTextAtomic(_core.ConfigYamlPath, built.Yaml);
             }
             var reloaded = false;
             try {
                 reloaded = HotReloadTestHook != null
                     ? await CA(HotReloadTestHook(prof, s, built, ct))
-                    : await CA(_api.ReloadConfigsAsync(built.Yaml, ct));
+                    : _core.IsRunningViaHelper
+                        ? await CA(_core.ReloadElevatedConfigAsync(ct))
+                        : await CA(_api.ReloadConfigsAsync(built.Yaml, ct));
             } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (TimeoutException tex) {
                 _core.AppendGuiLog($"Hot config reload timed out; verifying live kernel state ({Redact(tex.Message)}).");

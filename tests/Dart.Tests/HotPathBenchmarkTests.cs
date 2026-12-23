@@ -268,9 +268,23 @@ public sealed class HotPathBenchmarkTests : IDisposable
         var smartNames = smartNodes.Select(static n => n.Name).ToList();
         smart.ActivateContext("bench-sub", "https://cp.cloudflare.com/generate_204", smartNodes);
         var baseNow = nowUtc.ToUnixTimeMilliseconds();
-        smart.RecordSweep(smartNames.Select((n, i) => new SmartProbeSample(n, 40 + (i % 180), 60 + (i % 200), true)).ToArray(), baseNow);
+        var smartInspect = new SmartInspectResponse
+        {
+            Group = AppConstants.SmartGroup,
+            Mode = "balanced",
+            Members = smartNames.Select((n, i) => new SmartMemberTelemetry
+            {
+                Tag = n,
+                Alive = true,
+                EwmaRttMs = 40 + (i % 180),
+                JitterMs = 5 + (i % 30),
+                ThroughputKbps = 50_000 + (i % 50) * 1000,
+                Samples = 10,
+                Cost = 0.2 + (i % 100) * 0.01
+            }).ToList()
+        };
 
-        string? smartPick = null;
+        int smartQualityCount = 0;
         int aggGroups = 0;
         results["ConnAnalyticsAndSmart_1500Conns_400Nodes"] = MeasureMedianMs(() =>
         {
@@ -289,9 +303,12 @@ public sealed class HotPathBenchmarkTests : IDisposable
                 aggGroups = ConnectionAnalytics.AggregateWithCounts(sorted, snap.ClosedRows, true, "process", "", "", "", "").Groups.Count;
             }
             for (var s = 0; s < 50; s++)
-                smartPick = smart.ChooseBestNode(smartNames, smartNames[0], nowOverride: baseNow + 25_000 + s * 100);
+            {
+                smart.UpdateFromKernelInspect(smartInspect);
+                smartQualityCount = smart.GetNodeQualities().Count;
+            }
         }, warmup: 1, runs: 3);
-        Assert.NotNull(smartPick);
+        Assert.Equal(smartNames.Count, smartQualityCount);
         Assert.True(aggGroups > 0);
 
         var outPath = Environment.GetEnvironmentVariable("DART_BENCH_OUT");

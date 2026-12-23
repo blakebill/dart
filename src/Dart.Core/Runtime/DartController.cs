@@ -39,7 +39,7 @@ public sealed class DartController : IDisposable {
     }
 
     private readonly SemaphoreSlim _sweepLock = new(1, 1), _recoveryLock = new(1, 1);
-    private readonly Lock _crashLock = new(), _smartLock = new(), _wakeGate = new();
+    private readonly Lock _crashLock = new(), _smartLock = new(), _wakeGate = new(), _loopCtsLock = new(), _nodeCacheLock = new();
     private readonly Queue<long> _crashTimestamps = new();
     private readonly AutoNodeSelector _autoSelector = new();
     private readonly RecoveryCoordinator _recovery;
@@ -54,13 +54,13 @@ public sealed class DartController : IDisposable {
     private readonly string? _customDataDir;
     private SmartSelectionEngine? _smart;
     private CancellationTokenSource? _runtimeLoopsCts, _bgTimersCts, _activeTrafficCts;
+    private CancellationToken _runtimeLoopsToken;
     private volatile ActiveSweepNodesSnapshot? _activeSweepNodes;
     private volatile bool _isDeepSleep, _isDisplayOff, _isLowPower, _netAddrSub, _initReachDone;
-    private long _transientTrafficUntil, _lastSmartSweepTick, _coreStartedMs, _recoverySeq, _lastRecoveryMs, _dialSeq;
+    private long _transientTrafficUntil, _coreStartedMs, _recoverySeq, _lastRecoveryMs;
     private TaskCompletionSource _trafficWake = WakeTcs(), _sweepWake = WakeTcs();
     private string _lastPhysNetKey = "", _cachedBaseNodesKey = "", _cachedNodesKey = "";
-    private int _smartCursor, _overrideFailStreak, _prewarmInFlight, _pendingPowerResume;
-    private bool _dialSupported = true;
+    private int _overrideFailStreak, _prewarmInFlight, _pendingPowerResume;
     private List<ProxyNode>? _cachedBaseNodes, _cachedNodes;
     private volatile IReadOnlyDictionary<string, ClashProxyState>? _lastProxyStates;
     private DesiredSnapshotCacheEntry? _desiredSnapshotCache;
@@ -228,7 +228,7 @@ public sealed class DartController : IDisposable {
         && _runtime.RunningTopology?.Tun != true && SystemProxy.HasActiveLiveOwnership;
     private bool HasStaleUnrestoredSystemProxy =>
         SystemProxy.HasPendingUnrestoredOwnership && !IsLiveSystemProxyOwnershipExpected;
-    private CancellationToken LoopCt => _runtimeLoopsCts?.Token ?? default;
+    private CancellationToken LoopCt { get { lock (_loopCtsLock) return _runtimeLoopsToken; } }
     private string BaseNodesKey => $"{Store.StoreEpoch}|{Store.StoreMutationVersion}|{Store.CustomNodesVersion}";
     private string SessionPath => Path.Combine(Store.RootDirectory, "active-session.json");
     private string WhatsNewPath => Path.Combine(Store.RootDirectory, ReleaseNotesCatalog.PendingUpdateMarkerFileName);
@@ -243,6 +243,7 @@ public sealed class DartController : IDisposable {
         _initReachDone = false;
         Api.ClearDelayCaches();
         _autoSelector.Reset();
+        Volatile.Read(ref _smart)?.Reset();
         Connections.Invalidate();
     }
     private void WakeAll() {
@@ -270,14 +271,33 @@ public sealed class DartController : IDisposable {
             return _smart;
         }
     }
-    private List<ProxyNode> GetOrBuildBaseNodes() => _cachedBaseNodes != null && _cachedBaseNodesKey == BaseNodesKey
-        ? _cachedBaseNodes : (_cachedBaseNodes = GetEffectiveActiveProfile()?.Nodes ?? [], _cachedBaseNodesKey = BaseNodesKey).Item1;
+    private List<ProxyNode> GetOrBuildBaseNodes() {
+        var key = BaseNodesKey;
+        lock (_nodeCacheLock) {
+            if (_cachedBaseNodes != null && _cachedBaseNodesKey == key) return _cachedBaseNodes;
+        }
+        var built = GetEffectiveActiveProfile()?.Nodes ?? [];
+        lock (_nodeCacheLock) {
+            _cachedBaseNodes = built;
+            _cachedBaseNodesKey = key;
+            return built;
+        }
+    }
     public Dictionary<string, SmartNodeQuality>? PeekNodeQualities() => Volatile.Read(ref _smart)?.GetNodeQualities();
-    public IReadOnlyList<ProxyNode> GetCachedDisplayNodes() =>
-        _cachedNodes != null && _cachedNodesKey == $"{BaseNodesKey}|{Core.IsRunning}" ? _cachedNodes : GetOrBuildBaseNodes();
+    public SmartInspectResponse? PeekSmartInspect() => Volatile.Read(ref _smart)?.LatestInspect;
+    public IReadOnlyList<ProxyNode> GetCachedDisplayNodes() {
+        var fullKey = $"{BaseNodesKey}|{Core.IsRunning}";
+        lock (_nodeCacheLock) {
+            if (_cachedNodes != null && _cachedNodesKey == fullKey) return _cachedNodes;
+        }
+        return GetOrBuildBaseNodes();
+    }
     public void ClearLiveViewCaches(bool clearBaseNodes = false) {
-        (LastDnsSnapshot, _lastProxyStates, _cachedNodes, _cachedNodesKey) = (null, null, null, "");
-        if (clearBaseNodes) (_cachedBaseNodes, _cachedBaseNodesKey) = (null, "");
+        (LastDnsSnapshot, _lastProxyStates) = (null, null);
+        lock (_nodeCacheLock) {
+            (_cachedNodes, _cachedNodesKey) = (null, "");
+            if (clearBaseNodes) (_cachedBaseNodes, _cachedBaseNodesKey) = (null, "");
+        }
     }
     internal bool ShouldStreamTrafficNow(long nowTick) =>
         !_isDisplayOff && (!_isDeepSleep || nowTick < Volatile.Read(ref _transientTrafficUntil));
@@ -427,8 +447,11 @@ public sealed class DartController : IDisposable {
         var (fullKey, baseNodes) = ($"{BaseNodesKey}|{running}", GetOrBuildBaseNodes());
         bool CanWriteCache() => requiredGen.HasValue
             ? IsSameRunningGeneration(requiredGen.Value) : (!running || IsSameRunningGeneration(gen));
+        void WriteCachedNodes(List<ProxyNode> list) {
+            lock (_nodeCacheLock) (_cachedNodes, _cachedNodesKey) = (list, fullKey);
+        }
         if (baseNodes.Count == 0 && Store.ActiveSubId == null) {
-            if (CanWriteCache()) (_cachedNodes, _cachedNodesKey) = ([], fullKey);
+            if (CanWriteCache()) WriteCachedNodes([]);
             return [];
         }
         if (running && Store.GetSubscriptionMetadata(Store.ActiveSubId) is { ProviderCount: > 0 }) {
@@ -436,22 +459,28 @@ public sealed class DartController : IDisposable {
             var merged = swallowMergeError
                 ? await CA(TryAsync(() => MergeProviderNodesAsync(baseNodes, false, ct)))
                 : await CA(MergeProviderNodesAsync(baseNodes, false, ct));
-            if (merged != null && CanWriteCache()) (_cachedNodes, _cachedNodesKey) = (merged, fullKey);
+            if (merged != null && CanWriteCache()) WriteCachedNodes(merged);
             return merged ?? baseNodes;
         }
-        if (CanWriteCache() && (_cachedNodes == null || _cachedNodesKey != fullKey))
-            (_cachedNodes, _cachedNodesKey) = (baseNodes, fullKey);
+        lock (_nodeCacheLock) {
+            if (CanWriteCache() && (_cachedNodes == null || _cachedNodesKey != fullKey))
+                (_cachedNodes, _cachedNodesKey) = (baseNodes, fullKey);
+        }
         return baseNodes;
     }
     public async Task PrewarmLiveViewCachesAsync(CancellationToken ct = default) {
         if (!IsCoreRunning || Interlocked.CompareExchange(ref _prewarmInFlight, 1, 0) != 0) return;
         var gen = CurrentCoreGeneration;
         try {
-            if (_cachedNodes == null) await CA(LoadDisplayNodesCoreAsync(gen, swallowMergeError: true, ct));
+            bool needNodes;
+            lock (_nodeCacheLock) needNodes = _cachedNodes == null;
+            if (needNodes) await CA(LoadDisplayNodesCoreAsync(gen, swallowMergeError: true, ct));
             if (IsSameRunningGeneration(gen) && LastDnsSnapshot == null) {
                 var dns = await CA(TryAsync(() => Api.GetDnsRecordsAsync(ct)));
                 if (dns != null && IsSameRunningGeneration(gen)) LastDnsSnapshot = dns;
             }
+            if (IsSameRunningGeneration(gen))
+                await CA(TryAsync(() => GetSmartInspectAsync(32, ct)));
         } finally { Volatile.Write(ref _prewarmInFlight, 0); }
     }
     private static Task<TOut[]> RunBoundedAsync<TIn, TOut>(
@@ -481,12 +510,12 @@ public sealed class DartController : IDisposable {
         _runtime.SelectProxySafeAsync(group, target, ct, swallow);
     private Task RunRoutingOrRestartAsync(Func<CancellationToken, Task<bool>> work, CancellationToken ct, bool raiseAfter = false) =>
         _runtime.RunRoutingOrRestartAsync(work, t => RestartCoreIfRunningAsync(t), ct, raiseAfter);
-    private Task<SmartProbeSample[]> ProbeDualBatchAsync(
+    private Task<(string Name, int? PrimaryDelayMs, int? SecondaryDelayMs)[]> ProbeDualBatchAsync(
         IEnumerable<string> names, string url, int conc, Action<string, int?>? onTested, CancellationToken ct) =>
         RunBoundedAsync(names, conc, ct, async name => {
             var (p, s) = await CA(Api.TestNodeDelayDualAsync(name, url, true, ct));
             onTested?.Invoke(name, p ?? s);
-            return new SmartProbeSample(name, p, s, true);
+            return (name, p, s);
         });
     private async Task<List<ProxyNode>> MergeProviderNodesAsync(
         IReadOnlyList<ProxyNode> baseNodes, bool routableOnly, CancellationToken ct) {
@@ -673,21 +702,28 @@ public sealed class DartController : IDisposable {
         Smart.SetMode(s.SmartMode);
         var active = prof.Nodes.Where(IsCompat).ToList();
         Smart.ActivateContext(prof.Id, s.TestUrl, active);
-        var snap = _activeSweepNodes = BuildMinimalSweepSnapshot(prof, active);
-        var min = snap.RoutableNodes;
+        _activeSweepNodes = BuildMinimalSweepSnapshot(prof, active);
         var pin = useExplicitPin ? pinOverride : Store.GetNodeOverride();
         if (pin != null && !Eq(pin.ProfileId, prof.Id)) pin = null;
-        if (min.Count > 1) {
-            var rNames = min.Select(static n => n.Name).ToList();
-            if (pin?.Group != GAuto && Smart.ChooseBestNode(rNames, null) is { Length: > 0 } wAuto && !Eq(wAuto, rNames[0]))
-                await CA(SelectProxySafeAsync(GAuto, wAuto, ct, true));
-            var sNames = NodeRegionDetector.FilterSmartRegionMembers(min, rNames, s.SmartRegions);
-            if (pin?.Group != GSmart && sNames.Count > 1
-                && Smart.ChooseBestNode(sNames, null) is { Length: > 0 } wSmart && !Eq(wSmart, sNames[0]))
-                await CA(SelectProxySafeAsync(GSmart, wSmart, ct, true));
-        }
         if (pin != null) await CA(SelectProxySafeAsync(pin.Group, pin.Name, ct, true));
+        else await CA(TryAsync(() => Api.UnpinSmartGroupAsync(GSmart, ct)));
     }
+    public async Task<SmartInspectResponse?> GetSmartInspectAsync(int limit = 64, CancellationToken ct = default) {
+        if (!IsCoreRunning) return null;
+        var snap = await CA(Api.GetSmartInspectAsync(GSmart, limit, ct));
+        if (snap != null) Smart.UpdateFromKernelInspect(snap);
+        return snap;
+    }
+    public Task<SmartDecisionsResponse?> GetSmartDecisionsAsync(int limit = 64, string? groupName = null, CancellationToken ct = default) =>
+        !IsCoreRunning ? Task.FromResult<SmartDecisionsResponse?>(null) : Api.GetSmartDecisionsAsync(limit, groupName, ct);
+    public Task<HaloHealthResponse?> GetHaloHealthAsync(CancellationToken ct = default) =>
+        !IsCoreRunning ? Task.FromResult<HaloHealthResponse?>(null) : Api.GetHaloHealthAsync(ct);
+    public Task<HaloStatsResponse?> GetHaloStatsAsync(CancellationToken ct = default) =>
+        !IsCoreRunning ? Task.FromResult<HaloStatsResponse?>(null) : Api.GetHaloStatsAsync(ct);
+    public Task<HaloCarriersResponse?> GetHaloCarriersAsync(CancellationToken ct = default) =>
+        !IsCoreRunning ? Task.FromResult<HaloCarriersResponse?>(null) : Api.GetHaloCarriersAsync(ct);
+    public Task<HaloPerformanceResponse?> GetHaloPerformanceAsync(CancellationToken ct = default) =>
+        !IsCoreRunning ? Task.FromResult<HaloPerformanceResponse?>(null) : Api.GetHaloPerformanceAsync(ct);
     internal async Task<bool> TryHotReloadCandidateUnlockedAsync(
         HydratedSubscription prof, AppSettings s, BuiltCoreConfig built, CancellationToken ct,
         bool closeConns = false, ManagedNodeOverride? candidatePinOverride = null, bool useExplicitPin = false,
@@ -1065,7 +1101,7 @@ public sealed class DartController : IDisposable {
                 SignalWake(ref _sweepWake);
                 var lct = LoopCt;
                 if (nodeOrGroupName == GAuto) _ = Task.Run(() => RunAutoSweepAsync(false, lct), lct);
-                else if (nodeOrGroupName == GSmart) _ = Task.Run(() => RunSmartSweepAsync(false, lct), lct);
+                else if (nodeOrGroupName == GSmart) _ = Task.Run(() => TryAsync(() => GetSmartInspectAsync(32, lct)), lct);
             }));
         return false;
     }, ct, true);
@@ -1138,6 +1174,7 @@ public sealed class DartController : IDisposable {
             async t => {
                 if (changedOuter && HasText(outer)) await CA(TryAsync(() => SelectProxySafeAsync(GProxy, outer, t, true)));
                 if (prevPin != null) await CA(TryAsync(() => SelectProxySafeAsync(prevPin.Group, prevPin.Name, t, true)));
+                else if (grp == GSmart) await CA(TryAsync(() => Api.UnpinSmartGroupAsync(GSmart, t)));
             },
             snap => snap.WithMutatedFields(selectedNode: changedOuter ? grp : null, nodeOverride: nextPin, replaceNodeOverride: true),
             opCt,
@@ -1151,8 +1188,13 @@ public sealed class DartController : IDisposable {
         Store.SetNodeOverride(null);
         _overrideFailStreak = 0;
         if (!IsCoreRunning) { NotifySavedPendingStart(); return; }
-        if (prev != null)
-            await CA(prev.Group == GAuto ? RunAutoSweepAsync(true, opCt) : RunSmartSweepAsync(true, opCt));
+        if (prev != null) {
+            if (prev.Group == GAuto) await CA(RunAutoSweepAsync(true, opCt));
+            else {
+                await CA(TryAsync(() => Api.UnpinSmartGroupAsync(GSmart, opCt)));
+                await CA(TryAsync(() => GetSmartInspectAsync(32, opCt)));
+            }
+        }
         ConfirmLivePatch(gen, static snap => snap.WithMutatedFields(nodeOverride: null, replaceNodeOverride: true));
         RaiseStateChanged();
     }, ct);
@@ -1175,22 +1217,16 @@ public sealed class DartController : IDisposable {
             }, tct));
             tct.ThrowIfCancellationRequested();
             if (!IsSameRunningGeneration(gen)) return res;
-            Smart.RecordSweep(samples);
             if (Store.GetNodeOverride() == null) {
                 var chainedSet = nodes.Where(Ccb.HasDialerProxy).Select(static n => n.Name).ToHashSet(ScOrd);
                 var bestAuto = samples.Where(x => x.PrimaryDelayMs is > 0 && !Pgn.IsInfoPseudoNodeName(x.Name)
                     && !chainedSet.Contains(x.Name)).OrderBy(static x => x.PrimaryDelayMs!.Value).FirstOrDefault();
                 if (!string.IsNullOrEmpty(bestAuto.Name) && IsSameRunningGeneration(gen))
                     await CA(SelectProxySafeAsync(GAuto, bestAuto.Name, tct, true));
-                var rout = SelectRoutable(nodes);
-                var names = NodeRegionDetector.FilterSmartRegionMembers(rout, [.. rout.Select(static n => n.Name)], s.SmartRegions);
-                if (!IsSameRunningGeneration(gen)) return res;
-                var smartNow = (await CA(Api.GetProxyGroupAsync(GSmart, tct)))?.Now;
-                if (!IsSameRunningGeneration(gen)) return res;
-                var tested = samples.Select(static x => x.Name).ToHashSet(ScOrd);
-                if (Smart.ChooseBestNode(names, smartNow, tested) is { Length: > 0 } bs && IsSameRunningGeneration(gen))
-                    await CA(SelectProxySafeAsync(GSmart, bs, tct, true));
             }
+            // Fletch Smart v2 ingests /proxies/{name}/delay probes natively and picks per-bucket winners;
+            // refresh read-only Smart telemetry instead of issuing a manual PUT override.
+            if (IsSameRunningGeneration(gen)) await CA(TryAsync(() => GetSmartInspectAsync(32, tct)));
             if (!IsSameRunningGeneration(gen)) return res;
             _initReachDone = true;
             RaiseStateChanged();
@@ -1360,9 +1396,12 @@ public sealed class DartController : IDisposable {
     private void StartRuntimeLoops() {
         StopRuntimeLoops();
         Api.ResetSessionTraffic();
-        var tok = (_runtimeLoopsCts = new CancellationTokenSource()).Token;
-        (_dialSeq, _dialSupported) = (0, true);
-        Volatile.Write(ref _lastSmartSweepTick, 0);
+        CancellationToken tok;
+        lock (_loopCtsLock) {
+            var next = new CancellationTokenSource();
+            _runtimeLoopsCts = next;
+            tok = _runtimeLoopsToken = next.Token;
+        }
         Volatile.Write(ref _coreStartedMs, Environment.TickCount64);
         _lastPhysNetKey = SmartSelectionEngine.ComputeNetworkFingerprint();
         if (!_netAddrSub) {
@@ -1380,17 +1419,15 @@ public sealed class DartController : IDisposable {
                 return await RunAutoSweepAsync(full, ct, maxB, off ? 2_400_000L : deep ? 900_000L : AutoNodeSelector.DefaultSampleTtlMs);
             }, run => !run ? 300_000 : _isDisplayOff ? 900_000 : _isDeepSleep ? (_isLowPower ? 300_000 : 180_000)
                 : Store.SelectedNode == GAuto ? (_isLowPower ? 120_000 : 60_000) : 240_000, tok), tok);
-            _ = Task.Run(() => RunPeriodicSweepAsync(300, GSmart, async (_, off, maxB, ct) => {
-                var fail = await PollDialFeedbackOnceAsync(ct);
-                var last = Volatile.Read(ref _lastSmartSweepTick);
-                if (off && !fail && last != 0 && Environment.TickCount64 - last < 900_000) return false;
-                if (!await RunSmartSweepAsync(last == 0, ct, maxB, last == 0 || fail ? 15_000 : 0)) return false;
-                Volatile.Write(ref _lastSmartSweepTick, Environment.TickCount64);
+            // Fletch Smart v2 owns automatic routing & probing inside the kernel;
+            // only refresh read-only Smart telemetry when UI is awake (never PUT /proxies/Smart).
+            _ = Task.Run(() => RunPeriodicSweepAsync(1_200, GSmart, async (deep, off, _, ct) => {
+                if (deep || off) return false;
+                var snap = await CA(TryAsync(() => GetSmartInspectAsync(32, ct)));
+                if (snap == null) return false;
+                RaiseStateChanged();
                 return true;
-            }, run => !run ? 300_000 : _isDisplayOff ? 180_000 : Store.SelectedNode != GSmart ? 240_000
-                : Smart.GetRecommendedSweepIntervalMs(Store.GetNodeOverride() != null) is var rec && _isDeepSleep
-                    ? (rec <= 30_000 ? 30_000 : Math.Max(rec, _isLowPower ? 300_000 : 180_000))
-                    : (_isLowPower && rec > 30_000 ? Math.Max(rec, 120_000) : rec), tok), tok);
+            }, run => !run || _isDeepSleep || _isDisplayOff ? 300_000 : _isLowPower ? 60_000 : 20_000, tok), tok);
         }
     }
     private async Task RunPeriodicSweepAsync(
@@ -1441,13 +1478,26 @@ public sealed class DartController : IDisposable {
             Try(() => NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged);
         }
         CancelTrafficStream();
-        if (Interlocked.Exchange(ref _runtimeLoopsCts, null) is { } old) { old.Cancel(); old.Dispose(); }
+        CancellationTokenSource? old;
+        lock (_loopCtsLock) {
+            old = _runtimeLoopsCts;
+            _runtimeLoopsCts = null;
+            _runtimeLoopsToken = default;
+        }
+        if (old != null) { old.Cancel(); old.Dispose(); }
         _autoSelector.Reset();
     }
 
     internal void AttachMockRunningCoreForTest(int apiPort, bool initTopology = false, bool markApplied = true) {
         var gen = _runtime.AttachMockRunningCoreForTest(apiPort, initTopology ? Cfg : null);
-        Interlocked.Exchange(ref _runtimeLoopsCts, new CancellationTokenSource());
+        CancellationTokenSource? prev;
+        lock (_loopCtsLock) {
+            prev = _runtimeLoopsCts;
+            var next = new CancellationTokenSource();
+            _runtimeLoopsCts = next;
+            _runtimeLoopsToken = next.Token;
+        }
+        Try(() => prev?.Dispose());
         _lastPhysNetKey = SmartSelectionEngine.ComputeNetworkFingerprint();
         Volatile.Write(ref _coreStartedMs, Environment.TickCount64 - 10_000);
         var desired = CaptureCurrentDesiredSnapshot();
@@ -1508,7 +1558,7 @@ public sealed class DartController : IDisposable {
                 Log($"Recovered after {label}: closed stale connections{(dnsFlushed ? " and flushed DNS cache" : "")}.");
                 var (sel, maxB) = (Store.SelectedNode, _isDeepSleep ? 5 : (int?)null);
                 if (!_isDeepSleep || sel == GAuto) _ = Task.Run(() => RunAutoSweepAsync(!_isDeepSleep, lct, maxB), lct);
-                if (sel == GSmart) _ = Task.Run(() => RunSmartSweepAsync(false, lct, maxB), lct);
+                if (sel == GSmart && !_isDeepSleep) _ = Task.Run(() => TryAsync(() => GetSmartInspectAsync(32, lct)), lct);
                 if (!_isDeepSleep && !_isDisplayOff) RaiseStateChanged();
             } finally { _recoveryLock.Release(); }
         }), lct);
@@ -1581,47 +1631,6 @@ public sealed class DartController : IDisposable {
                 if (!_isDeepSleep && !_isDisplayOff) RaiseStateChanged();
             } else if (force) RaiseStateChanged();
         }, force ? 15_000 : 0);
-    internal Task<bool> RunSmartSweepAsync(bool force, CancellationToken ct, int? maxBatch = null, int waitMs = 0) =>
-        RunSweepGuardedAsync(ct, async (nodes, gen) => {
-            var s = Cfg;
-            var smartNames = NodeRegionDetector.FilterSmartRegionMembers(nodes, [.. nodes.Select(static n => n.Name)], s.SmartRegions);
-            var smartSet = smartNames.ToHashSet(ScOrd);
-            var smartNodes = nodes.Where(n => smartSet.Contains(n.Name)).ToList();
-            if (smartNodes.Count == 0) return;
-            var grpNow = (await CA(Api.GetProxyGroupAsync(GSmart, ct)))?.Now;
-            if (!IsSameRunningGeneration(gen)) return;
-            var batch = Smart.SelectProbeBatch(smartNodes, grpNow, force, ref _smartCursor, maxBatch);
-            var pin = ValidateActiveNodeOverride(GSmart, smartSet);
-            if (pin != null && !batch.Contains(pin.Name)) batch.Add(pin.Name);
-            var samples = await CA(ProbeDualBatchAsync(batch, s.TestUrl, 6, null, ct));
-            if (!IsSameRunningGeneration(gen)) return;
-            Smart.RecordSweep(samples);
-            if (pin != null && samples.FirstOrDefault(x => x.Name == pin.Name) is var ps) {
-                var failed = !string.IsNullOrEmpty(ps.Name) && ps.PrimaryDelayMs == null && ps.SecondaryDelayMs == null;
-                if (HoldOrReleaseOverride(failed)) return;
-            }
-            var chosen = Smart.ChooseBestNode(smartNames, grpNow, batch.ToHashSet(ScOrd));
-            var switched = !string.IsNullOrEmpty(chosen) && !Eq(chosen, grpNow) && IsSameRunningGeneration(gen)
-                && await CA(SelectProxySafeAsync(GSmart, chosen, ct));
-            if (switched || force || (!_isDeepSleep && !_isDisplayOff)) RaiseStateChanged();
-        }, force ? 15_000 : waitMs);
-    internal async Task<bool> PollDialFeedbackOnceAsync(CancellationToken ct) {
-        if (!_dialSupported || !IsCoreRunning) return false;
-        var (gen, sawFail) = (CurrentCoreGeneration, false);
-        await CA(TryAsync(async () => {
-            var resp = await CA(Api.GetDialFeedbackAsync(_dialSeq, ct));
-            if (!IsSameRunningGeneration(gen)) return;
-            if (resp == null) { _dialSupported = false; return; }
-            _dialSeq = Math.Max(0, resp.Sequence);
-            foreach (var ev in resp.Events ?? []) {
-                if (ev.Group != GSmart || EqIc(ev.ErrorClass, "canceled")) continue;
-                if (!ev.Success) sawFail = true;
-                var kind = ev.Success ? "dialSuccess" : ev.ErrorClass == "soft-fail" ? "softFail" : "dialFailure";
-                Smart.RecordHealthSignal(ev.Proxy, ev.Phase, kind, durationMs: ev.DurationMs);
-            }
-        }));
-        return sawFail;
-    }
 
     private void StartBackgroundSchedulers() {
         if (Interlocked.Exchange(ref _bgTimersCts, null) is { } old) { old.Cancel(); old.Dispose(); }

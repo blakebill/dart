@@ -14,13 +14,31 @@ param(
     [switch]$PortableOnly,
     [switch]$SkipDeltaDownload,
     [string]$PreviousReleaseRepo = "https://github.com/blakebill/dart",
-    [string]$GitHubToken = ""
+    [string]$GitHubToken = "",
+    [string]$SignCertBase64 = "",
+    [string]$SignCertPassword = "",
+    [string]$SignTimestampUrl = "",
+    [switch]$RequireSigning
 )
 
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 $ProgressPreference = "SilentlyContinue"
 $useNativeAot = -not $CoreClr
+
+if ([string]::IsNullOrWhiteSpace($SignCertBase64) -and -not [string]::IsNullOrWhiteSpace($env:SIGN_CERT_BASE64)) {
+    $SignCertBase64 = $env:SIGN_CERT_BASE64
+}
+if ([string]::IsNullOrWhiteSpace($SignCertPassword) -and -not [string]::IsNullOrWhiteSpace($env:SIGN_CERT_PASSWORD)) {
+    $SignCertPassword = $env:SIGN_CERT_PASSWORD
+}
+if ([string]::IsNullOrWhiteSpace($SignTimestampUrl)) {
+    $SignTimestampUrl = if (-not [string]::IsNullOrWhiteSpace($env:SIGN_TIMESTAMP_URL)) {
+        $env:SIGN_TIMESTAMP_URL.Trim()
+    } else {
+        "http://timestamp.digicert.com"
+    }
+}
 
 $hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -ieq "ARM64")
 $hostArch = $hostIsArm64 ? "arm64" : "x64"
@@ -550,8 +568,63 @@ function Add-DirectoryToZipArchive {
     }
 }
 
+function Resolve-SignToolPath {
+    $cmd = Get-Command "signtool.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $kitRoot = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+    if (-not (Test-Path $kitRoot)) { return $null }
+    $archOrder = if ($hostArch -eq "arm64") { @("arm64", "x64", "x86") } else { @("x64", "x86", "arm64") }
+    $verDirs = Get-ChildItem -Path $kitRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+    foreach ($vd in $verDirs) {
+        foreach ($a in $archOrder) {
+            $cand = Join-Path $vd.FullName "$a\signtool.exe"
+            if (Test-Path $cand) { return $cand }
+        }
+    }
+    return $null
+}
+
+$signingEnabled = -not [string]::IsNullOrWhiteSpace($SignCertBase64)
+$signToolPath = $null
+$tempSignPfx = $null
+if ($signingEnabled) {
+    $signToolPath = Resolve-SignToolPath
+    if (-not $signToolPath) {
+        throw "SIGN_CERT_BASE64 was provided, but signtool.exe could not be found in PATH or Windows 10/11 SDK."
+    }
+    $tempSignPfx = Join-Path ([System.IO.Path]::GetTempPath()) ("dart-sign-" + [Guid]::NewGuid().ToString("N") + ".pfx")
+    [System.IO.File]::WriteAllBytes($tempSignPfx, [Convert]::FromBase64String($SignCertBase64.Trim()))
+    Write-Host "  Authenticode signing enabled via $signToolPath (RFC 3161 timestamp: $SignTimestampUrl)" -ForegroundColor Cyan
+} elseif ($RequireSigning) {
+    throw "Code signing is required (-RequireSigning), but SIGN_CERT_BASE64 is not configured."
+} else {
+    Write-Warning "Authenticode signing skipped (SIGN_CERT_BASE64 secret not set). Set SIGN_CERT_BASE64 and SIGN_CERT_PASSWORD for signed releases."
+}
+
+function Invoke-AuthenticodeSign {
+    param([string]$TargetPath, [string]$Label)
+    if (-not $signingEnabled -or -not (Test-Path $TargetPath)) { return $false }
+    Write-Host "  Signing $Label ($TargetPath)..." -ForegroundColor DarkCyan
+    $signArgs = @("sign", "/fd", "SHA256", "/tr", $SignTimestampUrl, "/td", "SHA256", "/f", $tempSignPfx)
+    if (-not [string]::IsNullOrEmpty($SignCertPassword)) {
+        $signArgs += @("/p", $SignCertPassword)
+    }
+    $signArgs += $TargetPath
+    & $signToolPath @signArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "signtool sign failed for $Label ($TargetPath) with exit code $LASTEXITCODE."
+    }
+    & $signToolPath verify /pa /q $TargetPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "signtool verify failed for $Label ($TargetPath) with exit code $LASTEXITCODE."
+    }
+    return $true
+}
+
 try {
-    # 4a. Clean portable archive without pre-bundled Fletch core or GeoData
+    # 4a. Sign main executable before creating clean no-core portable archive
+    $publishedDartExe = Join-Path $PublishDir "Dart.exe"
+    [void](Invoke-AuthenticodeSign -TargetPath $publishedDartExe -Label "Dart.exe")
     $portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid-nocore.zip"
     New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableNoCoreZip
 
@@ -559,6 +632,22 @@ try {
     if ((-not $NoBundleCore) -and (Test-Path $BinDir)) {
         $destBin = Join-Path $PublishDir "bin"
         New-Item -ItemType Directory -Force -Path $destBin | Out-Null
+
+        $bundledFletchDest = $null
+        if ((Test-Path $FletchExe) -or (Test-Path $FletchFgd)) {
+            $destFletch = Join-Path $destBin "fletch"
+            New-Item -ItemType Directory -Force -Path $destFletch | Out-Null
+            if (Test-Path $FletchExe) {
+                $bundledFletchDest = Join-Path $destFletch "fletch.exe"
+                Copy-Item -Path $FletchExe -Destination $bundledFletchDest -Force
+                if (Invoke-AuthenticodeSign -TargetPath $bundledFletchDest -Label "bundled fletch.exe") {
+                    $fletchSha256 = (Get-FileHash -Path $bundledFletchDest -Algorithm SHA256).Hash.ToLowerInvariant()
+                }
+            }
+            if (Test-Path $FletchFgd) {
+                Copy-Item -Path $FletchFgd -Destination (Join-Path $destFletch "fletch.fgd") -Force
+            }
+        }
 
         $manifestSrc = Join-Path $BinDir "manifest.json"
         if (Test-Path $manifestSrc) {
@@ -572,6 +661,9 @@ try {
                                     ($comp.name -like "meta-rules-dat*") -or
                                     ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
                     if (-not $isMihomoComp) {
+                        if ($signingEnabled -and $comp.name -eq "fletch" -and -not [string]::IsNullOrWhiteSpace($fletchSha256)) {
+                            $comp.assetSha256 = $fletchSha256
+                        }
                         $filteredComponents += $comp
                     }
                 }
@@ -579,6 +671,10 @@ try {
                 foreach ($fe in @($parsedManifest.files)) {
                     if (-not $fe) { continue }
                     if (-not ([string]$fe.path).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase)) {
+                        if ($signingEnabled -and ([string]$fe.path) -ieq "fletch/fletch.exe" -and $bundledFletchDest -and (Test-Path $bundledFletchDest)) {
+                            $fe.size = (Get-Item -Path $bundledFletchDest).Length
+                            $fe.sha256 = $fletchSha256
+                        }
                         $filteredFiles += $fe
                     }
                 }
@@ -591,17 +687,6 @@ try {
                 [System.IO.File]::WriteAllText($manifestDest, $filteredJson, $utf8NoBom)
             } catch {
                 Copy-Item -Path $manifestSrc -Destination $manifestDest -Force
-            }
-        }
-
-        if ((Test-Path $FletchExe) -or (Test-Path $FletchFgd)) {
-            $destFletch = Join-Path $destBin "fletch"
-            New-Item -ItemType Directory -Force -Path $destFletch | Out-Null
-            if (Test-Path $FletchExe) {
-                Copy-Item -Path $FletchExe -Destination (Join-Path $destFletch "fletch.exe") -Force
-            }
-            if (Test-Path $FletchFgd) {
-                Copy-Item -Path $FletchFgd -Destination (Join-Path $destFletch "fletch.fgd") -Force
             }
         }
     }
@@ -685,8 +770,18 @@ try {
                 Remove-Item -Force $extraPath
             }
         }
+
+        # Sign generated Velopack Setup.exe installers before SHA256SUMS.txt generation
+        if ($signingEnabled) {
+            foreach ($setupExe in (Get-ChildItem -Path $ReleaseDir -Filter "*Setup.exe" -File -ErrorAction SilentlyContinue)) {
+                [void](Invoke-AuthenticodeSign -TargetPath $setupExe.FullName -Label $setupExe.Name)
+            }
+        }
     }
 } finally {
+    if ($tempSignPfx -and (Test-Path $tempSignPfx)) {
+        Remove-Item -Force $tempSignPfx -ErrorAction SilentlyContinue
+    }
     if ($deltaJob) {
         Stop-Job -Job $deltaJob -ErrorAction SilentlyContinue
         Remove-Job -Job $deltaJob -Force -ErrorAction SilentlyContinue

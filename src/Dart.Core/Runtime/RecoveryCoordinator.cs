@@ -347,6 +347,12 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
             var histHash = HasText(hist.ConfigHash) ? hist.ConfigHash : Fingerprints.ConfigFingerprint(hist);
             if (Blank(expPrev) || Eq(histHash, expPrev))
                 host.Store.TryRestoreSubscriptionContent(rec.ResourceId, hist, out _, out _, replaceUserInfo: false);
+        } else if (EqIc(rec.OperationType, "UpdateCoreBinary")) {
+            if (!host.Runtime.IsCoreRunning && host.Core.RestorePreviousCoreBinary(force: true))
+                host.Host.Log("Startup recovery rolled back Fletch core binary from transaction journal.");
+        } else if (EqIc(rec.OperationType, "UpdateGeoData")) {
+            if (!host.Runtime.IsCoreRunning && host.Core.RestorePreviousGeoData(force: true))
+                host.Host.Log("Startup recovery rolled back Fletch GeoData (fletch.fgd) from transaction journal.");
         }
     }
 
@@ -380,10 +386,8 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
             (proxyErrEn, proxyErrZh) = (StaleProxyIssueEn, StaleProxyIssueZh);
             host.Host.Log($"Startup recovery warning: {(host.Host.IsEnglish ? proxyErrEn : proxyErrZh)}");
         }
-        if (host.Core.RestorePreviousCoreBinaryIfBroken())
-            host.Host.Log("Startup recovery restored previous valid Fletch core binary.");
-        if (host.Core.RestorePreviousGeoDataIfBroken())
-            host.Host.Log("Startup recovery restored previous valid Fletch GeoData (fletch.fgd).");
+        // Reconcile the TransactionJournal FIRST so pending UpdateCoreBinary/UpdateGeoData rollbacks
+        // can observe and restore .prev files before unjournaled broken-file healing prunes stale .prev backups.
         var summary = Reconcile(
             RecoveryEntryPoint.Startup,
             rec => ObserveTransactionForRecovery(rec, proxyOk, host),
@@ -391,6 +395,10 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
             () => CleanStagedTempFiles(host),
             () => Try(host.Store.PruneOrphanPayloads),
             host.Host.Log, host.Host.IsEnglish, proxyErrEn, proxyErrZh);
+        if (host.Core.RestorePreviousCoreBinaryIfBroken())
+            host.Host.Log("Startup recovery restored previous valid Fletch core binary.");
+        if (host.Core.RestorePreviousGeoDataIfBroken())
+            host.Host.Log("Startup recovery restored previous valid Fletch GeoData (fletch.fgd).");
         host.Runtime.RuntimeState = host.Runtime.IsCoreRunning
             ? (prevRt == CoreRuntimeState.Recovering ? CoreRuntimeState.Running : prevRt) : CoreRuntimeState.Stopped;
         if (summary.State != RecoveryHealthState.Healthy) {
@@ -407,12 +415,6 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
         host.Runtime.ShuttingDown ? Task.FromResult(CurrentSummary) : host.Runtime.RunLifecycleAsync(async opCt => {
             opCt.ThrowIfCancellationRequested();
             var proxyOk = !host.HasStaleUnrestoredSystemProxy() || await CA(host.SystemProxy.TryHealStaleProxyOnBootAsync());
-            if (!host.Runtime.IsCoreRunning) {
-                if (host.Core.RestorePreviousCoreBinaryIfBroken())
-                    host.Host.Log("Manual recovery restored previous valid Fletch core binary.");
-                if (host.Core.RestorePreviousGeoDataIfBroken())
-                    host.Host.Log("Manual recovery restored previous valid Fletch GeoData (fletch.fgd).");
-            }
             var hasStaleProxy = !proxyOk || host.HasStaleUnrestoredSystemProxy();
             var summary = Reconcile(
                 RecoveryEntryPoint.ManualRetry,
@@ -422,6 +424,12 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
                 () => Try(host.Store.PruneOrphanPayloads),
                 host.Host.Log, host.Host.IsEnglish,
                 hasStaleProxy ? StaleProxyIssueEn : null, hasStaleProxy ? StaleProxyIssueZh : null);
+            if (!host.Runtime.IsCoreRunning) {
+                if (host.Core.RestorePreviousCoreBinaryIfBroken())
+                    host.Host.Log("Manual recovery restored previous valid Fletch core binary.");
+                if (host.Core.RestorePreviousGeoDataIfBroken())
+                    host.Host.Log("Manual recovery restored previous valid Fletch GeoData (fletch.fgd).");
+            }
             if (summary.State == RecoveryHealthState.Healthy && !host.Runtime.IsCoreRunning
                 && host.ApplyTracker.State == RuntimeConsistencyState.RecoveryRequired)
                 host.ApplyTracker.SetState(RuntimeConsistencyState.Synced, null);

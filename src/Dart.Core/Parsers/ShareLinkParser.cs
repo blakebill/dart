@@ -4,7 +4,6 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
-using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Serialization;
 using static Dart.Core.Parsers.ClashYamlParser;
@@ -137,7 +136,7 @@ public static class ShareLinkParser {
                 string net = NonEmptyOr(Q("type"), "tcp"), host = Q("host") ?? "";
                 var sec = NonEmptyOr(Q("security"), "none").ToLowerInvariant();
                 (n.Uuid, n.Network, n.Flow) = (SafeUnescape(uri.UserInfo.Split(':')[0]), net, NullIfEmpty(Q("flow")));
-                n.PacketEncoding = CoreConfigBuilder.NormalizePacketEncodingValue(
+                n.PacketEncoding = ProxyProtocolCatalog.NormalizePacketEncodingValue(
                     FirstQuery(q, "packetEncoding", "packet-encoding", "packet_encoding"));
                 if (sec is "tls" or "xtls" or "reality") {
                     n.Tls = true;
@@ -183,8 +182,8 @@ public static class ShareLinkParser {
                     "h3" => "quic", var nt => nt
                 } ?? (string.Equals(n.Flow, "halo-cdn", Ci) ? "h2" : "auto");
                 var rawUm = (FirstQuery(q, "udp-relay-mode", "udp_relay_mode", "udp-mode", "udp_mode") ?? "").Trim().ToLowerInvariant();
-                n.UdpRelayMode = rawUm.Length == 0 ? null : CoreConfigBuilder.SupportedHaloUdpRelayModes.Contains(rawUm)
-                    ? CoreConfigBuilder.NormalizeHaloUdpRelayMode(rawUm) : rawUm;
+                n.UdpRelayMode = rawUm.Length == 0 ? null : ProxyProtocolCatalog.SupportedHaloUdpRelayModes.Contains(rawUm)
+                    ? ProxyProtocolCatalog.NormalizeHaloUdpRelayMode(rawUm) : rawUm;
                 ApplyQueryTls(n, q, includeFp: false, includePeer: true);
                 if ((Q("path") ?? "").Trim() is { Length: > 0 } hPath && hPath != "/")
                     n.H2Opts = new() { Path = hPath, Host = SplitCsv(Q("host")) is { Count: > 0 } hh ? hh : null };
@@ -444,9 +443,9 @@ public static class ShareLinkParser {
         link = "";
         if (n == null || !string.IsNullOrEmpty(n.ProviderName)) return false;
         var srv = StripBrackets((n.Server ?? "").Trim());
-        if (srv.Length == 0 || n.Port is < 1 or > 65535 || !CoreConfigBuilder.IsNodeSupported(n, out _)) return false;
-        string t = CoreConfigBuilder.NormalizeProxyType(n), net = (n.Network ?? "tcp").Trim().ToLowerInvariant();
-        var dp = CoreConfigBuilder.ExtractDialerProxy(n);
+        if (srv.Length == 0 || n.Port is < 1 or > 65535 || !ProxyProtocolCatalog.IsNodeSupported(n, out _)) return false;
+        string t = ProxyProtocolCatalog.NormalizeProxyType(n), net = (n.Network ?? "tcp").Trim().ToLowerInvariant();
+        var dp = ProxyProtocolCatalog.ExtractDialerProxy(n);
         List<(string K, string V)> q = [];
         static string Esc(string v) => Uri.EscapeDataString(v);
         static string? Csv(List<string>? l) =>
@@ -478,9 +477,9 @@ public static class ShareLinkParser {
             case "halo": {
                 if (string.IsNullOrEmpty(n.Password)) return false;
                 ui = Esc(n.Password);
-                var hf = CoreConfigBuilder.NormalizeHaloFlow(n.Flow);
-                var hn = CoreConfigBuilder.NormalizeHaloNetwork(n.Network, hf);
-                var hu = CoreConfigBuilder.ExtractHaloUdpRelayMode(n);
+                var hf = ProxyProtocolCatalog.NormalizeHaloFlow(n.Flow);
+                var hn = ProxyProtocolCatalog.NormalizeHaloNetwork(n.Network, hf);
+                var hu = ProxyProtocolCatalog.ExtractHaloUdpRelayMode(n);
                 Tls(false, true);
                 if (hn != "auto") q.Add(("type", hn));
                 if (hf != "auto" && !(hf == "halo-splice" && hn == "tcp")) q.Add(("flow", hf));
@@ -501,7 +500,7 @@ public static class ShareLinkParser {
                 q.Add(("type", net));
                 q.Add(("security", rel ? "reality" : vTls ? "tls" : "none"));
                 Add("flow", n.Flow);
-                Add("packetEncoding", CoreConfigBuilder.NormalizePacketEncodingValue(n.PacketEncoding));
+                Add("packetEncoding", ProxyProtocolCatalog.NormalizePacketEncodingValue(n.PacketEncoding));
                 if (vTls) {
                     Tls(true, false);
                     if (rel) { Add("pbk", n.Reality!.PublicKey); Add("sid", n.Reality.ShortId); }

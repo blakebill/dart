@@ -1,7 +1,10 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.IO.Pipes;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 using static System.Runtime.InteropServices.StringMarshalling;
 using static System.Runtime.InteropServices.UnmanagedType;
 using static Dart.Core.Models.Rt;
@@ -9,7 +12,7 @@ using static Dart.Core.Models.Rt;
 namespace Dart.Core.SystemIntegration;
 
 public static partial class Win32Native {
-    private const string K32 = "kernel32.dll", U32 = "user32.dll", Fw = "FirewallAPI.dll", Ole = "ole32.dll", Cc = "comctl32.dll";
+    private const string K32 = "kernel32.dll", U32 = "user32.dll", Adv = "advapi32.dll", Fw = "FirewallAPI.dll", Ole = "ole32.dll", Cc = "comctl32.dll";
     public const int INTERNET_OPTION_REFRESH = 37, INTERNET_OPTION_SETTINGS_CHANGED = 39, AF_UNSPEC = 0, AF_INET = 2, AF_INET6 = 23;
     public const int MIB_IPPROTO_NETMGMT = 3, ERROR_OBJECT_ALREADY_EXISTS = 5010;
     public const int TCP_TABLE_OWNER_PID_LISTENER = 3, JobObjectExtendedLimitInformation = 9, MDT_EFFECTIVE_DPI = 0;
@@ -19,6 +22,10 @@ public static partial class Win32Native {
     public const int HRESULT_PATH_NOT_FOUND = unchecked((int)0x80070003), E_ACCESSDENIED = unchecked((int)0x80070005);
     public const int HRESULT_CANCELLED = unchecked((int)0x800704C7);
     public const uint MIB_TCP_STATE_LISTEN = 2, ERROR_INSUFFICIENT_BUFFER = 122, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+    public const uint GENERIC_READ = 0x80000000, FILE_SHARE_READ = 0x1, FILE_SHARE_WRITE = 0x2, OPEN_EXISTING = 3;
+    public const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400, FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+    public const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    public const uint FILE_NAME_NORMALIZED = 0x0, PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, TOKEN_QUERY = 0x0008;
     public const uint CLSCTX_INPROC_SERVER = 0x1, COINIT_MULTITHREADED = 0x0, COINIT_APARTMENTTHREADED = 0x2;
     public const uint COINIT_DISABLE_OLE1DDE = 0x4, NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2;
     public const uint NIF_MESSAGE = 0x1, NIF_ICON = 0x2, NIF_TIP = 0x4, WM_SIZE = 0x0005, WM_CLOSE = 0x0010;
@@ -37,6 +44,12 @@ public static partial class Win32Native {
 
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct FILETIME { public uint dwLowDateTime, dwHighDateTime; }
+    [StructLayout(LayoutKind.Sequential)] public struct BY_HANDLE_FILE_INFORMATION {
+        public uint dwFileAttributes;
+        public FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+        public uint dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow;
+    }
     [StructLayout(LayoutKind.Sequential)] public struct SID_AND_ATTRIBUTES { public nint Sid; public uint Attributes; }
     [StructLayout(LayoutKind.Sequential)] public struct INET_FIREWALL_AC_CAPABILITIES { public uint count; public nint capabilities; }
     [StructLayout(LayoutKind.Sequential)] public struct INET_FIREWALL_AC_BINARIES { public uint count; public nint binaries; }
@@ -115,6 +128,18 @@ public static partial class Win32Native {
     public static partial bool SetInformationJobObject(nint j, int cls, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, uint len);
     [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool AssignProcessToJobObject(nint j, nint p);
     [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool CloseHandle(nint h);
+    [LibraryImport(K32, StringMarshalling = Utf16, SetLastError = true)]
+    public static partial nint CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, nint lpSecurityAttributes,
+        uint dwCreationDisposition, uint dwFlagsAndAttributes, nint hTemplateFile);
+    [LibraryImport(K32, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+    [LibraryImport(K32, SetLastError = true)]
+    public static unsafe partial uint GetFinalPathNameByHandleW(SafeFileHandle hFile, char* lpszFilePath, uint cchFilePath, uint dwFlags);
+    [LibraryImport(K32, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
+    [LibraryImport(K32, SetLastError = true)] public static partial nint OpenProcess(uint desiredAccess, [MarshalAs(Bool)] bool inherit, uint pid);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
     [LibraryImport(K32)] public static partial nint CreateToolhelp32Snapshot(uint f, uint pid);
     [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool Process32FirstW(nint s, ref PROCESSENTRY32W p);
     [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool Process32NextW(nint s, ref PROCESSENTRY32W p);
@@ -218,7 +243,7 @@ public static partial class Win32Native {
                     fixed (byte* p = buf) {
                         var res = GetExtendedTcpTable((nint)p, ref size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0);
                         if (res == ERROR_INSUFFICIENT_BUFFER && size > 0) continue;
-                        if (res == 0 && !DispatchTcpRows(p, af, onRow)) return;
+                        if (res == 0 && !DispatchTcpRows(p, Math.Min(size, buf.Length), af, onRow)) return;
                         break;
                     }
                 }
@@ -226,9 +251,14 @@ public static partial class Win32Native {
         } finally { ArrayPool<byte>.Shared.Return(buf); }
     }
 
-    private static unsafe bool DispatchTcpRows(byte* buf, int af, Func<int, int, bool, bool, bool> onRow) {
-        var count = Unsafe.ReadUnaligned<int>(buf); var ptr = buf + 4;
+    private static unsafe bool DispatchTcpRows(byte* buf, int bufLen, int af, Func<int, int, bool, bool, bool> onRow) {
+        if (bufLen < 4) return true;
+        var count = Unsafe.ReadUnaligned<int>(buf);
+        if (count <= 0) return true;
+        var ptr = buf + 4;
         var stride = af == AF_INET ? Unsafe.SizeOf<MIB_TCPROW_OWNER_PID>() : Unsafe.SizeOf<MIB_TCP6ROW_OWNER_PID>();
+        var maxRows = (bufLen - 4) / stride;
+        if (count > maxRows) count = maxRows;
         for (var i = 0; i < count; i++) {
             uint state, port, pid; bool ov, lb;
             if (af == AF_INET) {
@@ -245,6 +275,101 @@ public static partial class Win32Native {
                 return false;
         }
         return true;
+    }
+
+    private static string StripExtendedPathPrefix(string raw) =>
+        raw.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) ? @"\\" + raw[8..]
+        : raw.StartsWith(@"\\?\", StringComparison.Ordinal) ? raw[4..] : raw;
+
+    public static unsafe bool TryOpenRegularFileNoReparse(
+        string path, out SafeFileHandle? handle, out string finalPath, out long length, out DateTime lastWriteUtc, out string error) {
+        (handle, finalPath, length, lastWriteUtc, error) = (null, "", 0, default, "");
+        if (string.IsNullOrWhiteSpace(path)) { error = "Empty file path."; return false; }
+        var expectedFull = Path.GetFullPath(path);
+        var raw = CreateFileW(
+            expectedFull, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0);
+        if (raw == 0 || raw == INVALID_HANDLE_VALUE) {
+            error = $"Failed to open file (Win32 error {Marshal.GetLastWin32Error()}).";
+            return false;
+        }
+        var sfh = new SafeFileHandle(raw, ownsHandle: true);
+        try {
+            if (!GetFileInformationByHandle(sfh, out var info)) {
+                error = $"Failed to query file metadata (Win32 error {Marshal.GetLastWin32Error()}).";
+                sfh.Dispose();
+                return false;
+            }
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                error = "File cannot be a symlink or reparse point.";
+                sfh.Dispose();
+                return false;
+            }
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                error = "Expected a regular file, not a directory.";
+                sfh.Dispose();
+                return false;
+            }
+            var needed = GetFinalPathNameByHandleW(sfh, null, 0, FILE_NAME_NORMALIZED);
+            if (needed == 0 || needed > 32768) {
+                error = "Failed to resolve canonical file path.";
+                sfh.Dispose();
+                return false;
+            }
+            var chars = ArrayPool<char>.Shared.Rent((int)needed + 1);
+            try {
+                fixed (char* cp = chars) {
+                    var written = GetFinalPathNameByHandleW(sfh, cp, needed + 1, FILE_NAME_NORMALIZED);
+                    if (written == 0 || written > needed) {
+                        error = "Failed to read canonical file path.";
+                        sfh.Dispose();
+                        return false;
+                    }
+                    finalPath = StripExtendedPathPrefix(new string(cp, 0, (int)written));
+                }
+            } finally {
+                ArrayPool<char>.Shared.Return(chars);
+            }
+            if (!string.Equals(Path.GetFullPath(finalPath), expectedFull, StringComparison.OrdinalIgnoreCase)) {
+                error = "File path traverses a symlink, junction, or mount point.";
+                sfh.Dispose();
+                return false;
+            }
+            length = ((long)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+            var ft = ((long)info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime;
+            lastWriteUtc = DateTime.FromFileTimeUtc(ft);
+            handle = sfh;
+            return true;
+        } catch (Exception ex) {
+            sfh.Dispose();
+            error = ex.Message;
+            return false;
+        }
+    }
+
+    public static bool TryVerifyNamedPipeServerIsPrivileged(SafePipeHandle pipe, out uint serverPid) {
+        serverPid = 0;
+        if (!GetNamedPipeServerProcessId(pipe, out serverPid) || serverPid == 0) return false;
+        var hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, serverPid);
+        if (hProc == 0) {
+            // Non-admin clients commonly receive ERROR_ACCESS_DENIED (5) when opening a LocalSystem
+            // service process, whereas a same-user pipe squatter process is openable!
+            return Marshal.GetLastWin32Error() == 5;
+        }
+        try {
+            if (!OpenProcessToken(hProc, TOKEN_QUERY, out var hTok) || hTok == 0)
+                return Marshal.GetLastWin32Error() == 5;
+            try {
+                using var id = new WindowsIdentity(hTok);
+                var userSid = id.User;
+                return userSid != null && (userSid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+                    || new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator));
+            } finally {
+                CloseHandle(hTok);
+            }
+        } finally {
+            CloseHandle(hProc);
+        }
     }
 
     public static void GetInvisibleFrameMargins(nint hwnd, out int left, out int top, out int right, out int bottom) {

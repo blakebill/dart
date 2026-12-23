@@ -24,9 +24,9 @@ on:
         type: boolean
         default: true
       run_tests:
-        description: 'Run unit test suite before packaging (default: false; covered by CI)'
+        description: 'Run unit test suite before packaging (default: true)'
         type: boolean
-        default: false
+        default: true
 
 permissions: {}
 
@@ -95,7 +95,7 @@ jobs:
         run: ./scripts/fetch-core.ps1 -Arch ${{ matrix.fletch_arch }}
 
       - name: Run unit tests (${{ matrix.arch }})
-        if: inputs.run_tests == true
+        if: inputs.run_tests != false
         run: dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release
 
       - name: Publish NativeAOT WinUI 3 ${{ matrix.arch }} Portable & Velopack Installer
@@ -107,10 +107,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          SIGN_CERT_BASE64: ${{ secrets.SIGN_CERT_BASE64 }}
+          SIGN_CERT_PASSWORD: ${{ secrets.SIGN_CERT_PASSWORD }}
+          SIGN_TIMESTAMP_URL: ${{ secrets.SIGN_TIMESTAMP_URL }}
         run: |
           $propsXml = [xml](Get-Content Directory.Build.props)
           $defaultVer = ([string]$propsXml.Project.PropertyGroup.Version).Trim()
-          if ([string]::IsNullOrWhiteSpace($defaultVer)) { $defaultVer = "3.2.2" }
+          if ([string]::IsNullOrWhiteSpace($defaultVer)) { $defaultVer = "3.2.3" }
           if ($env:EVENT_NAME -eq "workflow_dispatch" -and -not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
             $tag = $env:INPUT_TAG.Trim()
           } elseif ($env:REF_NAME -like "v*") {

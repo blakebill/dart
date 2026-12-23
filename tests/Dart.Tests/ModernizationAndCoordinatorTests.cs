@@ -3165,20 +3165,47 @@ public sealed class ModernizationAndCoordinatorTests
 
         var allowedByDir = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
         {
-            ["Localization"] = new(StringComparer.Ordinal),
-            ["Models"] = new(["Models", "Serialization"], StringComparer.Ordinal),
-            ["Parsers"] = new(["Models", "Serialization", "Converter", "Parsers"], StringComparer.Ordinal),
-            ["Converter"] = new(["Models", "Parsers", "Storage", "Converter"], StringComparer.Ordinal),
-            ["Serialization"] = new(["Models", "Smart", "Serialization"], StringComparer.Ordinal),
+            ["Localization"] = new(["Localization"], StringComparer.Ordinal),
+            ["Models"] = new(["Models"], StringComparer.Ordinal),
+            ["Serialization"] = new(["Models", "Serialization"], StringComparer.Ordinal),
+            ["Parsers"] = new(["Models", "Serialization", "Parsers"], StringComparer.Ordinal),
+            ["Converter"] = new(["Models", "Serialization", "Parsers", "Converter"], StringComparer.Ordinal),
+            ["Storage"] = new(["Models", "Serialization", "Parsers", "Converter", "Storage"], StringComparer.Ordinal),
             ["SystemIntegration"] = new(["Models", "Storage", "SystemIntegration"], StringComparer.Ordinal),
-            ["Storage"] = new(["Models", "Serialization", "Parsers", "Converter", "SystemIntegration", "Storage"], StringComparer.Ordinal),
-            ["Smart"] = new(["Models", "Serialization", "Storage", "Smart"], StringComparer.Ordinal),
+            ["Smart"] = new(["Models", "Smart"], StringComparer.Ordinal),
         };
+        // Mathematically prove allowedByDir itself is a strict DAG (zero cycles via Kahn's topological sort).
+        var indegree = allowedByDir.Keys.ToDictionary(static k => k, static _ => 0, StringComparer.Ordinal);
+        var adj = allowedByDir.Keys.ToDictionary(static k => k, static _ => new List<string>(), StringComparer.Ordinal);
+        foreach (var (node, deps) in allowedByDir)
+        {
+            foreach (var dep in deps)
+            {
+                if (dep.Equals(node, StringComparison.Ordinal)) continue;
+                Assert.True(allowedByDir.ContainsKey(dep), $"Layer '{node}' references unknown lower layer '{dep}'.");
+                adj[dep].Add(node);
+                indegree[node]++;
+            }
+        }
+        var topoQ = new Queue<string>(indegree.Where(static kv => kv.Value == 0).Select(static kv => kv.Key));
+        var visitedCount = 0;
+        while (topoQ.Count > 0)
+        {
+            var cur = topoQ.Dequeue();
+            visitedCount++;
+            foreach (var next in adj[cur])
+                if (--indegree[next] == 0) topoQ.Enqueue(next);
+        }
+        Assert.Equal(allowedByDir.Count, visitedCount);
+
         var usingRefRegex = new Regex(
             @"(?m)^\s*(?:global\s+)?using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?Dart\.Core\.([A-Za-z_][A-Za-z0-9_]*)\b",
             RegexOptions.CultureInvariant);
         var inlineRefRegex = new Regex(
             @"(?<!namespace\s+)(?<![A-Za-z0-9_])Dart\.Core\.([A-Za-z_][A-Za-z0-9_]*)\.",
+            RegexOptions.CultureInvariant);
+        var relativeSiblingRefRegex = new Regex(
+            @"(?<!namespace\s+)(?<![A-Za-z0-9_.])(Localization|Models|Serialization|Parsers|Converter|Storage|SystemIntegration|Smart|Runtime|Services)\.[A-Z][A-Za-z0-9_]*",
             RegexOptions.CultureInvariant);
         var controllerRefRegex = new Regex(@"\bDartController\.", RegexOptions.CultureInvariant);
 
@@ -3208,6 +3235,7 @@ public sealed class ModernizationAndCoordinatorTests
             HashSet<string> refs = new(StringComparer.Ordinal);
             foreach (Match m in usingRefRegex.Matches(stripped)) refs.Add(m.Groups[1].Value);
             foreach (Match m in inlineRefRegex.Matches(stripped)) refs.Add(m.Groups[1].Value);
+            foreach (Match m in relativeSiblingRefRegex.Matches(stripped)) refs.Add(m.Groups[1].Value);
 
             if (segs.Length == 1)
             {

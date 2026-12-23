@@ -86,10 +86,11 @@ public static partial class TunAdapterService {
     [GeneratedRegex(@"fletch|sing-tun|wintun|mihomo|clash|meta|dart", RegexOptions.IgnoreCase)]
     private static partial Regex VirtualAdapterRegex();
 
-    private static (string Tun, string Fake, long At) _subnetCache;
+    private sealed record SubnetCacheEntry(string Tun, string Fake, long At);
+    private static SubnetCacheEntry? _subnetCache;
 
     static TunAdapterService() => Try(static () =>
-        NetworkChange.NetworkAddressChanged += static (_, _) => _subnetCache = default);
+        NetworkChange.NetworkAddressChanged += static (_, _) => Volatile.Write(ref _subnetCache, null));
 
     private static bool Matches(string n, string t) => n.Equals(t, IC) || n.StartsWith(t + " ", IC);
 
@@ -104,7 +105,7 @@ public static partial class TunAdapterService {
         new(MD5.HashData(Utf8.GetBytes("wintun" + deviceName)));
 
     public static void FlushDnsAndNotifyBrowsers(bool notifyWinInet = true) {
-        _subnetCache = default;
+        Volatile.Write(ref _subnetCache, null);
         Try(static () => W32.DnsFlushResolverCache());
         if (notifyWinInet) SystemProxyService.NotifyWinInetRefresh();
     }
@@ -120,8 +121,9 @@ public static partial class TunAdapterService {
         : ("198.19.192.1/30", "198.19.192.1/18");
 
     public static (string TunInet4Cidr, string FakeIpRange) ResolveAvailableTunSubnet() {
-        var (now, cached) = (Environment.TickCount64, _subnetCache);
-        if (cached.Tun != null && now - cached.At < 2_000) return (cached.Tun, cached.Fake);
+        var now = Environment.TickCount64;
+        var cached = Volatile.Read(ref _subnetCache);
+        if (cached != null && now - cached.At < 2_000) return (cached.Tun, cached.Fake);
         bool u18 = false, u19 = false, u100_127 = false;
         var u19QuadMask = 0;
         Try(() => {
@@ -146,7 +148,7 @@ public static partial class TunAdapterService {
             }
         });
         var res = ChooseTunSubnet(u18, u19, u19QuadMask, u100_127);
-        _subnetCache = (res.Tun, res.Fake, now);
+        Volatile.Write(ref _subnetCache, new SubnetCacheEntry(res.Tun, res.Fake, now));
         return res;
     }
 
@@ -163,7 +165,7 @@ public static partial class TunAdapterService {
                 using var k = !active.Contains(guid)
                     ? Registry.LocalMachine.OpenSubKey($@"SYSTEM\CurrentControlSet\Enum\{id}", false)
                     : null;
-                if (k != null) await CA(RunHiddenToolAsync("pnputil.exe", ["/remove-device", id], 5000));
+                if (k != null) await CA(RunHiddenToolAsync(Combine(Environment.SystemDirectory, "pnputil.exe"), ["/remove-device", id], 5000));
             });
 
     private static async Task RunHiddenToolAsync(string fileName, IReadOnlyList<string> args, int timeoutMs) {
@@ -409,7 +411,7 @@ public static class AutoLaunchService {
     }
 
     private static bool RunSchtasks(string args) =>
-        Try(() => AdminService.TryRunElevatedProcess("schtasks.exe", args, out var c, out _, waitTimeoutMs: 10_000) && c == 0);
+        Try(() => AdminService.TryRunElevatedProcess(Combine(Environment.SystemDirectory, "schtasks.exe"), args, out var c, out _, waitTimeoutMs: 10_000) && c == 0);
 
     private static bool EditRunKey(string? value) => Try(() => {
         using var k = Registry.CurrentUser.OpenSubKey(RunSubKey, true)
@@ -428,8 +430,7 @@ public sealed partial class UwpLoopbackService {
     private List<UwpAppItem>? _cached;
     private long _cachedAt;
 
-    [GeneratedRegex(@"^S-1-15-2-[0-9-]+$", RegexOptions.IgnoreCase)]
-    internal static partial Regex ValidSidRegex();
+    internal static Regex ValidSidRegex() => ModelNormalizers.ValidAppContainerSidRegex();
 
     public void TrimCache() {
         if (!_gate.Wait(0)) return;

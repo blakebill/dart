@@ -5,8 +5,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AC = Dart.Core.Models.AppConstants;
-using FS = Dart.Core.Serialization.FlexibleStringConverter;
-using SL = Dart.Core.Serialization.StringListLenientConverter;
+using FS = Dart.Core.Models.FlexibleStringConverter;
+using SL = Dart.Core.Models.StringListLenientConverter;
 using JC = System.Text.Json.Serialization.JsonConverterAttribute;
 using JPN = System.Text.Json.Serialization.JsonPropertyNameAttribute;
 using JI = System.Text.Json.Serialization.JsonIgnoreAttribute;
@@ -47,7 +47,7 @@ public static partial class AppConstants {
     public const int DefaultTunMtu = 1500;
     public const string CustomOnlyProfileId = "__custom__";
 
-    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.2.2";
+    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.2.3";
     public static readonly string[] ReservedGroupNames =
         [ProxyGroup, AutoGroup, SmartGroup, FallbackGroup, "direct", "DIRECT", "REJECT", "REJECT-DROP", GlobalGroup];
     public static readonly string[] ReservedNodeNames = [.. ReservedGroupNames, "PASS", "COMPATIBLE"];
@@ -844,6 +844,138 @@ public sealed class SmartNodeQuality {
     public int? DisplayDelay { get; set; }
     public double? Ewma { get; set; }
     public double FailureRate { get; set; }
+    public double ThroughputKbps { get; set; }
+    public double JitterMs { get; set; }
+    public bool Alive { get; set; } = true;
+    public int Samples { get; set; }
+    public int ConsecutiveFails { get; set; }
+    public double Cost { get; set; }
+}
+public sealed class SmartMemberTelemetry {
+    public string Tag { get; set; } = "";
+    public bool Alive { get; set; } = true;
+    public double EwmaRttMs { get; set; }
+    public double FirstByteMs { get; set; }
+    public double ThroughputKbps { get; set; }
+    public double PeakKbps { get; set; }
+    public double JitterMs { get; set; }
+    public double FailureRate { get; set; }
+    public int ConsecutiveFails { get; set; }
+    public double Penalty { get; set; }
+    public double Cost { get; set; }
+    public int Samples { get; set; }
+    public int ThroughputSamples { get; set; }
+    public int UrlTestLatencyMs { get; set; }
+    public double UdpEwmaRttMs { get; set; }
+    public bool UdpAlive { get; set; } = true;
+}
+public sealed class SmartBucketBinding {
+    public string Network { get; set; } = "tcp";
+    public string Bucket { get; set; } = "";
+    public string Selected { get; set; } = "";
+    public long TtlRemainingMs { get; set; }
+}
+public sealed class SmartDecisionEntry {
+    public long Sequence { get; set; }
+    public long Timestamp { get; set; }
+    public string Group { get; set; } = "";
+    public string Bucket { get; set; } = "";
+    public string RawHost { get; set; } = "";
+    public string Network { get; set; } = "tcp";
+    public string Selected { get; set; } = "";
+    public string? Previous { get; set; }
+    public string Reason { get; set; } = "";
+    public double? SelectedCost { get; set; }
+    public double? PreviousCost { get; set; }
+    public double? RttMs { get; set; }
+    public double? ThroughputKbps { get; set; }
+}
+public sealed class SmartInspectResponse {
+    public string Group { get; set; } = "";
+    public string Mode { get; set; } = "balanced";
+    public string Preferred { get; set; } = "";
+    public long EgressGeneration { get; set; }
+    public List<SmartMemberTelemetry> Members { get; set; } = [];
+    public List<SmartBucketBinding> Buckets { get; set; } = [];
+    public List<SmartDecisionEntry> Decisions { get; set; } = [];
+}
+public sealed class SmartGroupSummary {
+    public string Name { get; set; } = "";
+    public string Now { get; set; } = "";
+}
+public sealed class SmartDecisionsResponse {
+    public List<SmartGroupSummary> Groups { get; set; } = [];
+    public List<SmartDecisionEntry> Decisions { get; set; } = [];
+}
+public sealed class HaloHealthResponse {
+    public string Status { get; set; } = "ok";
+    public long ConfigGeneration { get; set; }
+    public long EgressGeneration { get; set; }
+    public bool TunActive { get; set; }
+    public long ActiveQuicStreams { get; set; }
+    public long ActiveH2Streams { get; set; }
+    public long ActiveUdpSessions { get; set; }
+    public long UdpQueueDrops { get; set; }
+    public long ReplayMaxShardEntries { get; set; }
+    public long ReplayShardCap { get; set; }
+    public long HsOverloadRejects { get; set; }
+}
+public sealed class HaloStreamsMetrics {
+    public long Framed { get; set; }
+    public long PassthroughSwitches { get; set; }
+    public long RawSpliceSwitches { get; set; }
+    public long FastStreams { get; set; }
+    public long IllegalFrameRejects { get; set; }
+}
+public sealed class HaloBytesMetrics {
+    public long Framed { get; set; }
+    public long Passthrough { get; set; }
+    public long RawSplice { get; set; }
+    public long FastStream { get; set; }
+    public long WireOverhead { get; set; }
+    public double WireToPayloadRatio { get; set; } = 1.0;
+}
+public sealed class HaloAuthMetrics {
+    public long OkEkm { get; set; }
+    public long OkCdn { get; set; }
+    public long FailMalformed { get; set; }
+    public long FailMac { get; set; }
+    public long FailSkew { get; set; }
+    public long FailReplay { get; set; }
+    public long FailCapacity { get; set; }
+    public long ActiveTasks { get; set; }
+    public long DecoyResponses { get; set; }
+    public long HsOverloadRejects { get; set; }
+}
+public sealed class HaloStatsResponse {
+    public string Protocol { get; set; } = "halo-v1";
+    public HaloStreamsMetrics? Streams { get; set; }
+    public HaloBytesMetrics? Bytes { get; set; }
+    public HaloAuthMetrics? Auth { get; set; }
+}
+public sealed class HaloCarrierTelemetry {
+    public string Carrier { get; set; } = "";
+    public long Dials { get; set; }
+    public long Ok { get; set; }
+    public long PoolHits { get; set; }
+    public long ActiveStreams { get; set; }
+}
+public sealed class HaloCarriersResponse {
+    public long TotalDials { get; set; }
+    public List<HaloCarrierTelemetry> Carriers { get; set; } = [];
+}
+public sealed class HaloLatencyBucketStats {
+    public long Count { get; set; }
+    public double P50Ms { get; set; }
+    public double P95Ms { get; set; }
+    public double P99Ms { get; set; }
+}
+public sealed class HaloPerformanceResponse {
+    public HaloLatencyBucketStats? QuicDial { get; set; }
+    public HaloLatencyBucketStats? H2Dial { get; set; }
+    public HaloLatencyBucketStats? TcpSpliceDial { get; set; }
+    public HaloLatencyBucketStats? ServerAuth { get; set; }
+    public long QuicZeroRttAccepted { get; set; }
 }
 public sealed class PolicyGroupViewItem {
     public string Name { get; set; } = "";

@@ -630,7 +630,8 @@ public sealed partial class ToolboxService(
     }
     private static readonly string[] RawProxySensitiveKeys = [
         "password", "uuid", "token", "auth", "auth-str", "username", "secret",
-        "obfs-password", "private-key", "public-key", "short-id", "psk", "server"
+        "obfs-password", "private-key", "public-key", "short-id", "psk", "server",
+        "authorization", "proxy-authorization", "cookie", "x-api-key", "api-key"
     ];
     private static void HarvestRawProxySecrets(Dictionary<string, JsonElement>? raw, Action<string?> add) {
         if (raw is not { Count: > 0 }) return;

@@ -554,9 +554,9 @@ public sealed class UiLogicAndRegressionTests
             Assert.Equal(sec.ItemsZh.Count, sec.ItemsEn.Count);
         }
 
-        // 1b. Recent releases list exposes prior 3.2.x, 3.1.x & 3.0.x entries without legacy 1.x entries
+        // 1b. Recent releases list exposes the latest 5 prior 3.x entries without legacy 1.x entries
         var recent = ReleaseNotesCatalog.GetRecentEntries(curVer);
-        Assert.Equal(["3.2.2", "3.2.1", "3.2.0", "3.1.1", "3.1.0", "3.0.0"], recent.Select(r => r.Version).ToList());
+        Assert.Equal(["3.2.2", "3.2.1", "3.2.0", "3.1.1", "3.1.0"], recent.Select(r => r.Version).ToList());
         foreach (var recentEntry in recent)
         {
             Assert.False(string.IsNullOrWhiteSpace(recentEntry.TitleZh));

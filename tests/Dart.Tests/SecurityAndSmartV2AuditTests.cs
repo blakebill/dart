@@ -1,4 +1,3 @@
-using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.AccessControl;
@@ -55,7 +54,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             """;
 
         var ex = Assert.Throws<InvalidDataException>(() => ClashYamlParser.Parse(yamlBomb));
-        Assert.Contains("node limit", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("node budget", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -194,16 +193,30 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         // Diagnostic bundle must redact logs line-by-line so a URL query on line 1 never swallows line 2
         core.AppendGuiLog("fetch https://sub.example.com/api?token=abc12345&flag=1");
         core.AppendGuiLog("normal-second-line-must-survive");
-        var bundlePath = Path.Combine(_tempDir, "diag-bundle.zip");
+        var bundlePath = Path.Combine(_tempDir, "diag-bundle.json");
         await toolbox.ExportDiagnosticBundleAsync(bundlePath, systemProxyOn: false);
 
-        using var zip = ZipFile.OpenRead(bundlePath);
-        var logsEntry = zip.GetEntry("logs.txt");
-        Assert.NotNull(logsEntry);
-        using var reader = new StreamReader(logsEntry!.Open(), Encoding.UTF8);
-        var exportedLogs = await reader.ReadToEndAsync();
-        Assert.DoesNotContain("token=abc12345", exportedLogs);
-        Assert.Contains("normal-second-line-must-survive", exportedLogs);
+        using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(bundlePath));
+        var exportedLines = doc.RootElement.GetProperty("logs").EnumerateArray()
+            .Select(e => e.GetProperty("line").GetString() ?? "")
+            .ToList();
+        Assert.Contains(exportedLines, l => l.Contains("https://sub.example.com/api?<redacted>", StringComparison.Ordinal));
+        Assert.DoesNotContain(exportedLines, l => l.Contains("token=abc12345", StringComparison.Ordinal));
+        Assert.Contains(exportedLines, l => l.Contains("normal-second-line-must-survive", StringComparison.Ordinal));
+    }
+
+    private static byte[] BuildValidPeStub(byte marker)
+    {
+        var pe = new byte[512 * 1024];
+        pe[0] = (byte)'M';
+        pe[1] = (byte)'Z';
+        pe[0x3C] = 0x80; // e_lfanew = 0x80 (little-endian)
+        pe[0x80] = (byte)'P';
+        pe[0x81] = (byte)'E';
+        pe[0x82] = 0x00;
+        pe[0x83] = 0x00;
+        pe[0x100] = marker;
+        return pe;
     }
 
     [Fact]
@@ -216,24 +229,34 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         using var ctrl = new DartController(dir, bundledBinDirectory: noBin);
         Directory.CreateDirectory(ctrl.Core.FletchDirectory);
 
-        // Create a valid MZ stub as .prev and a broken 2-byte file as active fletch.exe
-        var goodBinary = new byte[128];
-        goodBinary[0] = (byte)'M';
-        goodBinary[1] = (byte)'Z';
-        goodBinary[64] = 0x42;
+        // Both active fletch.exe (new) and fletch.exe.prev (good previous) are valid 512 KiB PEs.
+        // If unjournaled .prev cleanup ran BEFORE TransactionJournal rollback, RestorePreviousCoreBinaryIfBroken()
+        // would see a valid active PE and DELETE fletch.exe.prev, breaking the pending UpdateCoreBinary rollback.
+        var goodBinary = BuildValidPeStub(0x42);
+        var newBinary = BuildValidPeStub(0x99);
+        var goodSha = FileUtils.Sha256Hex(goodBinary);
         var activeFletchPath = Path.Combine(ctrl.Core.FletchDirectory, AppConstants.FletchBinaryName);
         await File.WriteAllBytesAsync(ctrl.Core.FletchPreviousBinaryPath, goodBinary);
-        await File.WriteAllBytesAsync(activeFletchPath, [0x00, 0x01]);
+        await File.WriteAllTextAsync(ctrl.Core.FletchPreviousVersionMarkerPath, "0.22.0");
+        await File.WriteAllBytesAsync(activeFletchPath, newBinary);
+        await File.WriteAllTextAsync(ctrl.Core.FletchVersionMarkerPath, "0.22.1");
 
-        // Record a pending UpdateCoreBinary journal entry whose rollback must execute BEFORE .prev cleanup
+        // Record a pending UpdateCoreBinary RollingBack journal entry targeting the previous binary digest
         var journal = new TransactionJournal(dir);
-        var tx = journal.Begin("UpdateCoreBinary", "fletch", "0.22.0", "0.22.1", phase: "Committed");
-        journal.UpdatePhase(tx.TransactionId, "Committed", failureReason: "core-update-interrupted");
+        journal.Begin(
+            operationType: "UpdateCoreBinary",
+            resourceId: AppConstants.FletchBinaryName,
+            previousValue: "0.22.0",
+            targetValue: "0.22.1",
+            phase: "RollingBack",
+            previousRevision: $"sha256:{goodSha}",
+            failureReason: "core-update-interrupted");
 
         await ctrl.ReconcileStartupConsistencyAsync();
 
         var restored = await File.ReadAllBytesAsync(activeFletchPath);
         Assert.Equal(goodBinary, restored);
+        Assert.Equal("0.22.0", (await File.ReadAllTextAsync(ctrl.Core.FletchVersionMarkerPath)).Trim());
         Assert.Empty(journal.ListPending());
     }
 

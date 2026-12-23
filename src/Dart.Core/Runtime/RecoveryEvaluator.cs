@@ -443,13 +443,19 @@ public static class RecoveryEvaluator {
             var prevSpec = PickConcreteSpec(rec.PreviousRevision, rec.PreviousValue);
             var ok = obs.CoreBinaryValid
                 && (prevSpec == null || MatchesBinaryOrDigest(prevSpec, obs.CoreBinaryVersion, obs.CoreBinarySha256));
-            return ok ? Verified(ep) : KeepRecovery(rec,
+            if (ok) return Verified(ep);
+            if (!obs.IsCoreRunning && obs.PreviousCoreBinaryAvailable)
+                return ContinueRollbackOrKeep(rec, ep, null, opLabel);
+            return KeepRecovery(rec,
                 $"Core binary is still invalid or mismatched after rollback for '{opLabel}'.",
                 $"「{opLabel}」回滚后内核文件仍然无效或版本不匹配。", canRetry: true);
         }
         var prevGeoSpec = PickConcreteSpec(rec.PreviousRevision, rec.PreviousValue);
         var geoOk = obs.GeoDataValid && (prevGeoSpec == null || MatchesDigest(prevGeoSpec, obs.GeoDataSha256));
-        return geoOk ? Verified(ep) : KeepRecovery(rec,
+        if (geoOk) return Verified(ep);
+        if (!obs.IsCoreRunning && obs.PreviousGeoDataAvailable)
+            return ContinueRollbackOrKeep(rec, ep, null, opLabel);
+        return KeepRecovery(rec,
             $"GeoData file is still invalid or mismatched after rollback for '{opLabel}'.",
             $"「{opLabel}」回滚后 GeoData 文件仍然无效或校验值不匹配。", canRetry: true);
     }

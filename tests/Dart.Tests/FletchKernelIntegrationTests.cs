@@ -203,7 +203,28 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         var liveSocksPort = ((IPEndPoint)liveSocks.LocalEndpoint).Port;
         _ = RunMinimalSocks5ForwarderAsync(liveSocks, httpTargetPort, cts.Token);
 
-        var deadPort = AllocateFreePort();
+        // Use an active listener that rejects SOCKS5 auth immediately ([0x05, 0xFF]) instead of an unbound port:
+        // on Windows, connecting to an unbound loopback port takes ~2s (SYN retries), which causes Fletch Smart v2
+        // 2-way hedged failover (~200ms) to win on Live-Socks and cancel Dead-Socks before it records a dial failure.
+        using var deadSocks = new TcpListener(IPAddress.Loopback, 0);
+        deadSocks.Start();
+        var deadPort = ((IPEndPoint)deadSocks.LocalEndpoint).Port;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    using var client = await deadSocks.AcceptTcpClientAsync(cts.Token).ConfigureAwait(false);
+                    await using var s = client.GetStream();
+                    var buf = new byte[16];
+                    var n = await s.ReadAsync(buf, cts.Token).ConfigureAwait(false);
+                    if (n > 0)
+                        await s.WriteAsync(new byte[] { 0x05, 0xFF }, cts.Token).ConfigureAwait(false);
+                }
+            }
+            catch { }
+        }, cts.Token);
         var mixedPort = AllocateFreePort();
         var apiPort = AllocateFreePort();
 

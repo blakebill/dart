@@ -58,14 +58,18 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     private List<ConnectionItem> _currentLiveFiltered = [], _currentClosedFiltered = [];
     private List<ConnectionGroupStat> _currentStats = [];
     private string _viewMode = "live", _netFilter = "", _routeFilter = "", _outboundFilter = "",
-        _sortBy = "time", _statsGroupBy = "outbound", _lastLabelsKey = "";
+        _sortBy = "time", _statsGroupBy = "outbound", _lastLabelsKey = "", _stoppedRenderKey = "";
     private bool _sortDesc = true, _statsIncludeClosed = true, _hasRenderedSig;
     private int _boundLiveCount, _boundClosedCount, _boundStatsCount, _lastFilterSigHash;
     private DateTimeOffset _lastRenderUtc = DateTimeOffset.UtcNow;
     private ConnectionSnapshotView? _lastRenderedSnap;
     public override string TabKey => "conns";
     protected override TimeSpan BasePollInterval => TimeSpan.FromSeconds(1.0);
-    protected override void OnPollingStopped(bool clearCache) { if (clearCache) Ctrl.Connections.TrimForBackground(); ClearListsAndPools(); }
+    protected override void OnPollingStopped(bool clearCache) {
+        _stoppedRenderKey = "";
+        if (clearCache) Ctrl.Connections.TrimForBackground();
+        ClearListsAndPools();
+    }
     protected override void ReapplyCachedSnapshot(bool en) { if (_lastRenderedSnap != null) ApplySnapshotToUi(_lastRenderedSnap, en); }
     protected override void OnResponsiveWidthChanged(double w, bool force) => SearchBox.Width = w < 700 ? 220 : w < 920 ? 235 : 280;
     private (ItemsRepeater Rep, PooledElementFactory Fac) MakeConnRepeater(Func<List<ConnectionItem>> rows) =>
@@ -183,9 +187,10 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     }
     private void OnStatCardClicked(ConnectionGroupStat stat) {
         SuppressFilterEvents = true;
-        if (_statsGroupBy == "outbound") { if (!string.IsNullOrEmpty(stat.Key) && stat.Key != "-") _outboundFilter = stat.Key; }
-        else if (!string.IsNullOrEmpty(stat.Key)) SearchBox.Text = stat.Key;
-        SuppressFilterEvents = false;
+        try {
+            if (_statsGroupBy == "outbound") { if (!string.IsNullOrEmpty(stat.Key) && stat.Key != "-") _outboundFilter = stat.Key; }
+            else if (!string.IsNullOrEmpty(stat.Key)) SearchBox.Text = stat.Key;
+        } finally { SuppressFilterEvents = false; }
         SetViewModeVisual(stat.ActiveCount > 0 ? "live" : "closed", false); ReapplyCurrentSnapshot();
     }
     private void PopulateOutboundFilterFlyout() {
@@ -267,16 +272,24 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         SetViewModeVisual("live", true); ApplyStoppedState(false);
         await settleAsync();
     }
-    private static void ShowEmpty(Border host, ItemsRepeater rep, string msg) =>
-        (rep.MinHeight, rep.Visibility, host.Child, host.Visibility) = (0, Collapsed, MakeEmptyPanel(msg), Visible);
+    private static void ShowEmpty(Border host, ItemsRepeater rep, string msg) {
+        (rep.MinHeight, rep.Visibility) = (0, Collapsed); SetEmptyHostPanel(host, msg);
+    }
     protected override void RenderInitialStateSync(string lang) {
         var en = lang == "en";
         if (!Ctrl.Core.IsRunning) ApplyStoppedState(en);
         else if (Ctrl.Connections.LastSnapshot is { } cached) ApplySnapshotToUi(cached, en);
-        else { var (_, host, rep) = EnsureActiveModePane(); ShowEmpty(host, rep, en ? "Loading active connections..." : "正在读取实时活动连接..."); }
+        else {
+            _stoppedRenderKey = "";
+            var (_, host, rep) = EnsureActiveModePane();
+            ShowEmpty(host, rep, en ? "Loading active connections..." : "正在读取实时活动连接...");
+        }
         HasInitialRender = true;
     }
     protected override void ApplyStoppedState(bool en) {
+        var stoppedKey = $"{en}|{ThemeKey}|{_viewMode}";
+        if (Eq(_stoppedRenderKey, stoppedKey)) return;
+        _stoppedRenderKey = stoppedKey;
         SetText(KpiValues[0], "0"); SetText(KpiValues[1], "0 / 0");
         SetText(_kpiDownVal, "↓ 0 B/s"); SetText(_kpiDownSub, "· 0 B");
         SetText(_kpiUpVal, "↑ 0 B/s"); SetText(_kpiUpSub, "· 0 B");
@@ -288,6 +301,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         ApplyStaticLabels(en ? "en" : "zh");
     }
     private void ApplySnapshotToUi(ConnectionSnapshotView snap, bool en) {
+        _stoppedRenderKey = "";
         var q = SearchBox.Text.Trim();
         var sigHash = HashCode.Combine(HashCode.Combine(snap.Sequence, en, ThemeKey, _viewMode, q, _netFilter),
             _routeFilter, _outboundFilter, _sortBy, _sortDesc, _statsGroupBy, _statsIncludeClosed);

@@ -1467,9 +1467,10 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
         await CA(_writeLock.WaitAsync(ct));
         try {
             if (_writer == null || !IsConnected) throw new IOException("Dart TUN service pipe is not connected.");
-            _pendingReply = tcs;
-            await CA(_writer.WriteLineAsync(cmd));
             using var tc = TimeoutCts(timeoutMs, ct);
+            _pendingReply = tcs;
+            await CA(_writer.WriteLineAsync(cmd.AsMemory(), tc.Token));
+            await CA(_writer.FlushAsync(tc.Token));
             return await CA(tcs.Task.WaitAsync(tc.Token));
         } catch {
             DisconnectInternal();

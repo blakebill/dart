@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Buffers.Text;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -14,9 +13,6 @@ namespace Dart.Core.Serialization;
 /// hosted in the Serialization layer so both Converter and Storage can share them acyclically.
 /// </summary>
 public static class ModelFingerprints {
-    [ThreadStatic]
-    private static ArrayBufferWriter<byte>? t_buf;
-
     public static string NodeFingerprint(ProxyNode node) =>
         HashElement(JsonSerializer.SerializeToElement(node, DartJsonContext.Compact.ProxyNode), "name");
 
@@ -56,17 +52,12 @@ public static class ModelFingerprints {
     }
 
     private static string HashElement(JsonElement el, string? skip) {
-        var buf = t_buf ??= new ArrayBufferWriter<byte>(4096);
-        buf.ResetWrittenCount();
-        try {
-            WriteToken(buf, el, skip);
-            return Convert.ToHexStringLower(SHA256.HashData(buf.WrittenSpan));
-        } finally {
-            if (buf.Capacity > 1024 * 1024) t_buf = null;
-        }
+        using var buf = new PooledBufferWriter<byte>(4096);
+        WriteToken(buf, el, skip);
+        return Convert.ToHexStringLower(SHA256.HashData(buf.WrittenSpan));
     }
 
-    private static void WritePrefixed(ArrayBufferWriter<byte> buf, byte pre, int val, byte sfx) {
+    private static void WritePrefixed(PooledBufferWriter<byte> buf, byte pre, int val, byte sfx) {
         var sp = buf.GetSpan(16);
         sp[0] = pre;
         Utf8Formatter.TryFormat(val, sp[1..], out var w);
@@ -74,7 +65,7 @@ public static class ModelFingerprints {
         buf.Advance(w + 2);
     }
 
-    private static void WriteStr(ArrayBufferWriter<byte> buf, string s) {
+    private static void WriteStr(PooledBufferWriter<byte> buf, string s) {
         var len = Encoding.UTF8.GetByteCount(s);
         WritePrefixed(buf, (byte)'s', len, (byte)':');
         if (len > 0) {
@@ -83,7 +74,7 @@ public static class ModelFingerprints {
         }
     }
 
-    private static void WriteDouble(ArrayBufferWriter<byte> buf, double d) {
+    private static void WriteDouble(PooledBufferWriter<byte> buf, double d) {
         Span<char> ch = stackalloc char[48];
         if (!d.TryFormat(ch, out var n, "G17", CultureInfo.InvariantCulture)) {
             buf.Write("nnull;"u8);
@@ -96,7 +87,7 @@ public static class ModelFingerprints {
         buf.Advance(n + 2);
     }
 
-    private static void WriteToken(ArrayBufferWriter<byte> buf, JsonElement el, string? skip) {
+    private static void WriteToken(PooledBufferWriter<byte> buf, JsonElement el, string? skip) {
         switch (el.ValueKind) {
             case JsonValueKind.Null or JsonValueKind.Undefined:
                 buf.Write("null;"u8);

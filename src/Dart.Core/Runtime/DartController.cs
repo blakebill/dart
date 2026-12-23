@@ -1018,8 +1018,9 @@ public sealed class DartController : IDisposable {
         RaiseStateChanged();
     }
 
-    public Task UpdateGeoDataSafelyAsync(IProgress<double>? progress = null, CancellationToken ct = default) =>
-        Updates.UpdateGeoDataSafelyAsync(_assetUpdateHost, progress, ct);
+    public Task UpdateGeoDataSafelyAsync(
+        IProgress<double>? progress = null, CancellationToken ct = default, bool cancelInFlight = true) =>
+        Updates.UpdateGeoDataSafelyAsync(_assetUpdateHost, progress, ct, cancelInFlight);
     public Task<string> UpdateFletchCoreSafelyAsync(
         IProgress<double>? progress = null, CancellationToken ct = default, string? overrideReleaseApiUrl = null) =>
         Updates.UpdateFletchCoreSafelyAsync(_assetUpdateHost, progress, ct, overrideReleaseApiUrl);
@@ -1834,7 +1835,7 @@ public sealed class DartController : IDisposable {
             var ((geoUpd, geoAtt), now) = (Store.GetGeoTimestamps(), NowMs());
             if (geoUpd == 0 && Core.EnsureAndCheckGeoData()) Store.SetGeoTimestamps(updatedAt: geoUpd = now);
             if (now - geoUpd >= 7L * 86400 * 1000 && now - geoAtt >= 6L * 3600 * 1000) {
-                await UpdateGeoDataSafelyAsync(null, tok);
+                await UpdateGeoDataSafelyAsync(null, tok, cancelInFlight: false);
                 TrimIfDeepSleep(true);
             }
         }), tok);

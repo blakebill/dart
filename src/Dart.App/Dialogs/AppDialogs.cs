@@ -70,7 +70,12 @@ public static partial class AppDialogs {
         if (App.CurrentApp.MainShell is { IsHiddenInTray: true }) return (ContentDialogResult.None, false);
         _currentDialog = dlg;
         try { return (await dlg.ShowAsync(), true); }
-        catch (System.Runtime.InteropServices.COMException) { return (ContentDialogResult.None, false); }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException
+            or InvalidOperationException or ArgumentException) {
+            App.CurrentApp.Controller.Core.AppendGuiLog(
+                $"Dialog show skipped ({ex.GetType().Name} 0x{unchecked((uint)ex.HResult):X8}): {ex.Message}");
+            return (ContentDialogResult.None, false);
+        }
         finally { if (ReferenceEquals(_currentDialog, dlg)) _currentDialog = null; }
     }
     private static async Task<ContentDialogResult> ShowDialogSerializedAsync(ContentDialog dlg) =>
@@ -88,11 +93,14 @@ public static partial class AppDialogs {
     private sealed partial class DialogAsyncScope : IDisposable {
         private readonly CancellationTokenSource _cts = new();
         private readonly List<Task> _ops = [];
+        private int _ctsDisposed;
+        private bool _deferCtsDispose;
         public CancellationToken Token => _cts.Token;
         public bool Closed { get; private set; }
         public bool Busy { get; private set; }
         public void Track(Task op) => _ops.Add(op);
-        public void Dispose() => _cts.Dispose();
+        private void DisposeCtsOnce() { if (Interlocked.Exchange(ref _ctsDisposed, 1) == 0) TryIgnore(_cts.Dispose); }
+        public void Dispose() { if (!_deferCtsDispose) DisposeCtsOnce(); }
         public async Task RunExclusiveAsync(
             Func<CancellationToken, Task> action, Action<bool>? onBusy = null, Action<Exception>? onError = null) {
             if (Busy || Closed) return;
@@ -111,7 +119,20 @@ public static partial class AppDialogs {
                 TryIgnore(_cts.Cancel);
             };
             try { return await ShowDialogSerializedAsync(dlg); }
-            finally { TryIgnore(_cts.Cancel); try { await Task.WhenAll(_ops); } catch { } }
+            finally {
+                Closed = true; TryIgnore(_cts.Cancel);
+                if (_ops.Count > 0) {
+                    var allOps = Task.WhenAll(_ops);
+                    if (!allOps.IsCompleted) await Task.WhenAny(allOps, Task.Delay(1500));
+                    if (allOps.IsCompleted) { _ = allOps.Exception; }
+                    else {
+                        _deferCtsDispose = true;
+                        _ = allOps.ContinueWith(static (t, state) => {
+                            _ = t.Exception; ((DialogAsyncScope)state!).DisposeCtsOnce();
+                        }, this, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    }
+                }
+            }
         }
     }
 
@@ -261,11 +282,19 @@ public static partial class AppDialogs {
         suppress = false;
         return (nav, items, () => active, i => { if ((uint)i < (uint)items.Length && i != active) nav.SelectedItem = items[i]; });
     }
-    private static void BindRootHeightSync(ContentDialog dlg, XamlRoot root, Action<double> sync) {
+    private sealed partial class RootHeightSyncLease(
+        XamlRoot root, Windows.Foundation.TypedEventHandler<XamlRoot, XamlRootChangedEventArgs> handler) : IDisposable {
+        private int _disposed;
+        public void Dispose() { if (Interlocked.Exchange(ref _disposed, 1) == 0) TryIgnore(() => root.Changed -= handler); }
+    }
+    private static IDisposable BindRootHeightSync(ContentDialog dlg, XamlRoot root, Action<double> sync) {
         void Apply() { dlg.Resources["ContentDialogMaxHeight"] = Max(756.0, root.Size.Height - 32.0); sync(root.Size.Height); }
         Apply();
         Windows.Foundation.TypedEventHandler<XamlRoot, XamlRootChangedEventArgs> onRoot = (_, _) => Apply();
-        root.Changed += onRoot; dlg.Closed += (_, _) => root.Changed -= onRoot;
+        root.Changed += onRoot;
+        var lease = new RootHeightSyncLease(root, onRoot);
+        dlg.Closed += (_, _) => lease.Dispose();
+        return lease;
     }
     private static void AddTabbedFrame(
         Panel body, (string Text, string Glyph)[] tabs, UIElement first, Action<int, Action<UIElement, int, bool>> onSwitch) {
@@ -346,7 +375,7 @@ public static partial class AppDialogs {
             thisPane.Scroll.MaxHeight = Clamp(rootH - 372.0, 160.0, 640.0);
             if (recentPane is { } rp) rp.Scroll.MaxHeight = Clamp(rootH - (rp.Single ? 372.0 : 300.0), 160.0, 640.0);
         }
-        BindRootHeightSync(dlg, root, SyncScrollHeights);
+        using var heightSync = BindRootHeightSync(dlg, root, SyncScrollHeights);
         if (recent.Count > 0) AddTabbedFrame(body, [
             (L(en, $"This Release (v{entry.Version})", $"本次更新 (v{entry.Version})"), "\uE946"),
             (L(en, "Recent Updates", "近期更新"), "\uE81C")

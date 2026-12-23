@@ -89,8 +89,8 @@ public static partial class AppDialogs {
         string savedHaloNet = "auto", savedHaloFlow = "auto", savedHaloUdp = "auto";
         bool syncingHalo = false, wasHaloCdn = false, wasNetLockedFlow = false, wasStreamLockedUdp = false, populating = false;
         void SetHaloCombo(ComboBox cb, string tag, bool enabled) {
-            var prev = syncingHalo; (syncingHalo, cb.IsEnabled) = (true, enabled);
-            SelectComboTag(cb, tag); syncingHalo = prev;
+            var prev = syncingHalo; syncingHalo = true;
+            try { cb.IsEnabled = enabled; SelectComboTag(cb, tag); } finally { syncingHalo = prev; }
         }
         void SetHaloSpliceAllowed(bool ok) {
             foreach (var it in haloFlowCombo.Items.OfType<ComboBoxItem>())
@@ -242,7 +242,7 @@ public static partial class AppDialogs {
             var maxH = formScroll.MaxHeight = Clamp(rootH - (isEdit ? 216.0 : 272.0), 220.0, 560.0);
             if (batchPane != null) batchPane.Height = Clamp(maxH, 260.0, 440.0);
         }
-        BindRootHeightSync(dlg, root, SyncFormHeights);
+        using var heightSync = BindRootHeightSync(dlg, root, SyncFormHeights);
         Grid EnsureBatchPane() {
             if (batchPane != null) return batchPane;
             batchProtoCombo = MakeTagCombo(T("Default protocol for bare host:port lines", "纯 host:port 格式默认协议"),

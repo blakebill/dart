@@ -1,6 +1,8 @@
+using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -112,4 +114,107 @@ public static partial class ModelNormalizers {
         t = t.Trim().TrimEnd('.').ToLowerInvariant();
         return t.Length is > 0 and <= 253 && t.IndexOfAny([' ', '\t', '\r', '\n', ',', ':']) < 0 && !t.Any(char.IsControl) ? t : null;
     });
+}
+
+internal sealed class PooledBufferWriter<T> : IBufferWriter<T>, IDisposable where T : struct {
+    internal const int MaxPooledElements = 4 * 1024 * 1024;
+    private T[]? _buffer;
+    private int _index;
+    private bool _pooled;
+
+    public PooledBufferWriter(int initialCapacity = 4096) {
+        var cap = Math.Max(initialCapacity, 256);
+        if (cap <= MaxPooledElements) {
+            _buffer = ArrayPool<T>.Shared.Rent(cap);
+            _pooled = true;
+        } else {
+            _buffer = new T[cap];
+        }
+    }
+
+    private T[] Buf => _buffer ?? throw new ObjectDisposedException(nameof(PooledBufferWriter<T>));
+    internal T[]? UnsafeBufferForTest => _buffer;
+    public int WrittenCount => _index;
+    public int Capacity => _buffer?.Length ?? 0;
+    public int FreeCapacity => (_buffer?.Length ?? 0) - _index;
+    public ReadOnlySpan<T> WrittenSpan => Buf.AsSpan(0, _index);
+    public ReadOnlyMemory<T> WrittenMemory => Buf.AsMemory(0, _index);
+
+    public void ResetWrittenCount() => _index = 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Advance(int count) {
+        var buf = Buf;
+        if ((uint)count > (uint)(buf.Length - _index))
+            throw new InvalidOperationException("Cannot advance past the end of the buffer.");
+        _index += count;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Memory<T> GetMemory(int sizeHint = 0) {
+        CheckAndResizeBuffer(sizeHint);
+        return _buffer!.AsMemory(_index);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Span<T> GetSpan(int sizeHint = 0) {
+        CheckAndResizeBuffer(sizeHint);
+        return _buffer!.AsSpan(_index);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Write(ReadOnlySpan<T> value) {
+        if (value.IsEmpty) return;
+        value.CopyTo(GetSpan(value.Length));
+        _index += value.Length;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void CheckAndResizeBuffer(int sizeHint) {
+        var buf = Buf;
+        ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
+        if (sizeHint == 0) sizeHint = 1;
+        if (sizeHint > buf.Length - _index) Grow(buf, sizeHint);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Grow(T[] buf, int sizeHint) {
+        var newSize = Math.Max((long)buf.Length * 2, (long)_index + sizeHint);
+        if (newSize > Array.MaxLength) {
+            var minNeeded = (long)_index + sizeHint;
+            if (minNeeded > Array.MaxLength) throw new OutOfMemoryException();
+            newSize = Array.MaxLength;
+        }
+        var cap = (int)newSize;
+        T[] next;
+        bool nextPooled;
+        if (cap <= MaxPooledElements) {
+            next = ArrayPool<T>.Shared.Rent(cap);
+            nextPooled = true;
+        } else {
+            next = new T[cap];
+            nextPooled = false;
+        }
+        buf.AsSpan(0, _index).CopyTo(next);
+        ReturnCurrent(buf, _index, _pooled);
+        _buffer = next;
+        _pooled = nextPooled;
+    }
+
+    private static void ReturnCurrent(T[] buf, int written, bool pooled) {
+        if (!pooled) return;
+        if (written > 0) buf.AsSpan(0, written).Clear();
+        ArrayPool<T>.Shared.Return(buf);
+    }
+
+    public void Dispose() {
+        var buf = _buffer;
+        if (buf == null) return;
+        var written = _index;
+        var pooled = _pooled;
+        _buffer = null;
+        _index = 0;
+        _pooled = false;
+        ReturnCurrent(buf, written, pooled);
+    }
 }

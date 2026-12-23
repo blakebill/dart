@@ -649,7 +649,7 @@ public static partial class CoreConfigBuilder {
                 throw new InvalidDataException(Err(
                     "Main configuration root must be a YAML mapping (key: value).",
                     "主配置根节点必须是 YAML 键值映射（key: value）。"));
-            var buf = new ArrayBufferWriter<byte>(Math.Clamp(yaml.Length, 512, 65536));
+            using var buf = new PooledBufferWriter<byte>(Math.Clamp(yaml.Length, 512, 65536));
             using (var w = new Utf8JsonWriter(buf)) WriteVal(w, 0);
             if (!Next(false) || p.Current is not DocumentEnd)
                 throw new InvalidDataException(Err("Invalid YAML document structure.", "无效的 YAML 文档结构。"));
@@ -657,7 +657,7 @@ public static partial class CoreConfigBuilder {
                 throw new InvalidDataException(Err(
                     "Multiple YAML documents (---) are not permitted in main configuration.",
                     "主配置文件不允许包含多个 YAML 文档（---）。"));
-            return JsonDocument.Parse(buf.WrittenMemory);
+            return JsonDocument.Parse(buf.WrittenSpan.ToArray());
         } catch (InvalidDataException) { throw; }
         catch (YamlException ex) {
             throw new InvalidDataException(Err($"YAML syntax error: {ex.Message}", $"YAML 语法错误：{ex.Message}"), ex);

@@ -1,5 +1,7 @@
+using System.Buffers;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -1489,5 +1491,364 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.True(afterRestoreManifest.PayloadFilesHealthy, afterRestoreManifest.FilesFailureDetail);
         Assert.Equal(expectedWithMain.ToToken(), afterRestoreManifest.Manifest!.ToToken());
         Assert.Equal(snapWithMain.Settings.MainConfigYaml, ctrl.Store.GetSettings().MainConfigYaml);
+    }
+
+    [Fact]
+    public void PooledBufferWriter_EliminatesThreadStaticBuffers_ZeroesSecretsOnDispose_AndIsThreadSafe()
+    {
+        // 1. Reflection audit: zero [ThreadStatic] ArrayBufferWriter/PooledBufferWriter/array buffers remain in Dart.Core
+        const BindingFlags StaticFlags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        foreach (var type in typeof(CoreConfigBuilder).Assembly.GetTypes())
+        {
+            foreach (var field in type.GetFields(StaticFlags))
+            {
+                if (field.GetCustomAttribute<ThreadStaticAttribute>() is null) continue;
+                var ft = field.FieldType;
+                var genericDef = ft.IsGenericType ? ft.GetGenericTypeDefinition() : null;
+                Assert.False(
+                    genericDef == typeof(ArrayBufferWriter<>) || genericDef == typeof(PooledBufferWriter<>) || ft.IsArray,
+                    $"Unexpected [ThreadStatic] buffer field {type.FullName}.{field.Name} ({ft.Name}).");
+            }
+        }
+
+        // 2. Direct PooledBufferWriter<T> behavior: secret zeroing, multi-step growth, disposal, and oversize fallback
+        const string secret = "secret: my-api-secret-token-9876543210";
+        char[]? rentedBacking;
+        var writer = new PooledBufferWriter<char>(256);
+        writer.Write(secret.AsSpan());
+        Assert.Equal(secret, new string(writer.WrittenSpan));
+        rentedBacking = writer.UnsafeBufferForTest;
+        Assert.NotNull(rentedBacking);
+        writer.Dispose();
+        Assert.Equal(0, writer.Capacity);
+        Assert.True(rentedBacking!.AsSpan(0, secret.Length).IndexOfAnyExcept('\0') < 0,
+            "Written prefix must be cleared before returning pooled buffer to ArrayPool.");
+        Assert.Throws<ObjectDisposedException>(() => _ = writer.WrittenSpan.Length);
+        Assert.Throws<ObjectDisposedException>(() => _ = writer.GetSpan(1));
+        Assert.Throws<ObjectDisposedException>(() => writer.Advance(0));
+
+        using (var growWriter = new PooledBufferWriter<char>(256))
+        {
+            var expected = new StringBuilder();
+            for (var i = 0; i < 64; i++)
+            {
+                var chunk = $"line-{i:D3}-abcdefghijklmnopqrstuvwxyz0123456789\n";
+                if (i % 2 == 0)
+                {
+                    growWriter.Write(chunk.AsSpan());
+                }
+                else
+                {
+                    var dst = growWriter.GetSpan(chunk.Length);
+                    chunk.AsSpan().CopyTo(dst);
+                    growWriter.Advance(chunk.Length);
+                }
+                expected.Append(chunk);
+            }
+            Assert.Equal(expected.ToString(), new string(growWriter.WrittenSpan));
+            Assert.Throws<InvalidOperationException>(() => growWriter.Advance(-1));
+            Assert.Throws<InvalidOperationException>(() => growWriter.Advance(growWriter.FreeCapacity + 1));
+            growWriter.ResetWrittenCount();
+            Assert.Equal(0, growWriter.WrittenCount);
+        }
+
+        using (var largeWriter = new PooledBufferWriter<byte>(PooledBufferWriter<byte>.MaxPooledElements + 16))
+        {
+            largeWriter.Write("oversize-ok"u8);
+            Assert.Equal("oversize-ok", Encoding.UTF8.GetString(largeWriter.WrittenSpan));
+        }
+
+        // 3. Multi-threaded concurrency across ClashYamlParser, CoreConfigBuilder (incl. MainConfig), and ModelFingerprints
+        const string clashYaml = """
+            mixed-port: 7890
+            hosts:
+              corp.internal: 10.10.0.5
+            dns:
+              enable: true
+              nameserver: [223.5.5.5, https://1.1.1.1/dns-query]
+            proxies:
+              - { name: "HK-VLESS", type: vless, server: hk.example.com, port: 443, uuid: 00000000-0000-0000-0000-000000000001, tls: true, servername: hk.example.com }
+              - { name: "JP-Trojan", type: trojan, server: jp.example.com, port: 443, password: pw-secret, sni: jp.example.com }
+              - { name: "SG-SS", type: ss, server: sg.example.com, port: 8388, cipher: aes-256-gcm, password: ss-secret }
+            proxy-groups:
+              - name: Main
+                type: select
+                proxies: [HK-VLESS, JP-Trojan, SG-SS, DIRECT]
+            rules:
+              - DOMAIN-SUFFIX,corp.internal,DIRECT
+              - IP-CIDR,198.51.100.0/24,Main,no-resolve
+              - MATCH,Main
+            """;
+        const string mainCfg = """
+            mixed-port: 17890
+            mode: rule
+            log-level: info
+            ipv6: false
+            prepend-rules:
+              - DOMAIN,priority.example,DIRECT
+            """;
+
+        const int ThreadCount = 8;
+        var outputs = new (string Yaml, int Nodes, int Rules, string Hash)[ThreadCount];
+        var errors = new Exception?[ThreadCount];
+        using var startGate = new ManualResetEventSlim(false);
+        var threads = new Thread[ThreadCount];
+        for (var t = 0; t < ThreadCount; t++)
+        {
+            var idx = t;
+            threads[t] = new Thread(() =>
+            {
+                try
+                {
+                    startGate.Wait();
+                    (string Yaml, int Nodes, int Rules, string Hash) last = default;
+                    for (var iter = 0; iter < 5; iter++)
+                    {
+                        var parsed = ClashYamlParser.Parse(clashYaml);
+                        var sub = new HydratedSubscription
+                        {
+                            Id = "mt-sub",
+                            Name = "MT",
+                            Format = "clash",
+                            Nodes = parsed.Nodes,
+                            PolicyGroups = parsed.PolicyGroups,
+                            ClashRules = parsed.Rules,
+                            ClashHosts = parsed.Hosts,
+                            ClashDns = parsed.Dns
+                        };
+                        var hash = ModelFingerprints.ConfigFingerprint(sub);
+                        var built = CoreConfigBuilder.Build(sub, new CoreConfigBuildOptions
+                        {
+                            Settings = new AppSettings
+                            {
+                                UseBuiltinRules = false,
+                                UseProfileDns = true,
+                                MainConfigYaml = mainCfg
+                            },
+                            ClashApiSecret = "mt-api-secret"
+                        });
+                        last = (built.Yaml, parsed.Nodes.Count, built.GeneratedRules, hash);
+                    }
+                    outputs[idx] = last;
+                }
+                catch (Exception ex)
+                {
+                    errors[idx] = ex;
+                }
+            }) { IsBackground = true };
+            threads[t].Start();
+        }
+        startGate.Set();
+        foreach (var thread in threads) Assert.True(thread.Join(TimeSpan.FromSeconds(15)));
+
+        for (var t = 0; t < ThreadCount; t++)
+        {
+            Assert.Null(errors[t]);
+            Assert.Equal(3, outputs[t].Nodes);
+            Assert.True(outputs[t].Rules >= 4);
+            Assert.Equal(outputs[0].Yaml, outputs[t].Yaml);
+            Assert.Equal(outputs[0].Hash, outputs[t].Hash);
+            Assert.Contains("DOMAIN,priority.example,DIRECT", outputs[t].Yaml);
+            Assert.Contains("secret: mt-api-secret", outputs[t].Yaml);
+        }
+    }
+
+    [Fact]
+    public async Task OperationCoordinator_ThrowingCancellationCallback_IsolatesFaultCancelsAllSlotsAndRunsLatest()
+    {
+        using var ops = new OperationCoordinator();
+        const string lane = "test-cancel-isolation";
+        var op1Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var op1CallbackRan = false;
+        var op2BodyRan = false;
+
+        var op1Task = ops.RunExclusiveAsync(lane, async ct =>
+        {
+            using var reg = ct.Register(() =>
+            {
+                op1CallbackRan = true;
+                throw new InvalidOperationException("Simulated cancellation callback fault");
+            });
+            op1Entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+        }, cancelInFlight: false);
+
+        await op1Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Enqueue a second slot with cancelInFlight: false so ActiveSlots holds [slot1, slot2].
+        var op2Task = ops.RunExclusiveAsync(lane, _ =>
+        {
+            op2BodyRan = true;
+            return Task.CompletedTask;
+        }, cancelInFlight: false);
+
+        // Superseding request must isolate slot1's throwing callback, still cancel slot2, and complete cleanly.
+        var latestResult = await ops.RunLatestAsync(lane, _ => Task.FromResult("latest-ok"))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("latest-ok", latestResult);
+        Assert.True(op1CallbackRan);
+        Assert.False(op2BodyRan);
+        await Assert.ThrowsAsync<OperationSupersededException>(() => op1Task);
+        await Assert.ThrowsAsync<OperationSupersededException>(() => op2Task);
+        Assert.False(ops.IsLaneBusy(lane));
+    }
+
+    [Fact]
+    public void Win32Native_WtsAndSessionConstants_MatchWin32Abi()
+    {
+        Assert.Equal(0x02B1u, Win32Native.WM_WTSSESSION_CHANGE);
+        Assert.Equal(0x0215u, Win32Native.WM_CAPTURECHANGED);
+        Assert.Equal(0x1000, Win32Native.SM_REMOTESESSION);
+        Assert.Equal(0u, Win32Native.NOTIFY_FOR_THIS_SESSION);
+        Assert.Equal((nuint)0x1, Win32Native.WTS_CONSOLE_CONNECT);
+        Assert.Equal((nuint)0x2, Win32Native.WTS_CONSOLE_DISCONNECT);
+        Assert.Equal((nuint)0x3, Win32Native.WTS_REMOTE_CONNECT);
+        Assert.Equal((nuint)0x4, Win32Native.WTS_REMOTE_DISCONNECT);
+        Assert.Equal((nuint)0x7, Win32Native.WTS_SESSION_LOCK);
+        Assert.Equal((nuint)0x8, Win32Native.WTS_SESSION_UNLOCK);
+
+        const BindingFlags PubStatic = BindingFlags.Public | BindingFlags.Static;
+        Assert.NotNull(typeof(Win32Native).GetMethod(nameof(Win32Native.WTSRegisterSessionNotification), PubStatic));
+        Assert.NotNull(typeof(Win32Native).GetMethod(nameof(Win32Native.WTSUnRegisterSessionNotification), PubStatic));
+        Assert.NotNull(typeof(Win32Native).GetMethod(nameof(Win32Native.GetSystemMetrics), PubStatic));
+    }
+
+    private static byte[] BuildValidFgdStub(ulong buildUnixSec = 1_700_001_000UL)
+    {
+        var bytes = new byte[64];
+        "FGD\x01"u8.CopyTo(bytes);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(32, 8), (ulong)bytes.Length);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(40, 8), buildUnixSec);
+        return bytes;
+    }
+
+    [Fact]
+    public async Task UpdateService_BackgroundGeoUpdate_CancelInFlightFalse_DoesNotSupersedeActiveLifecycleOperation()
+    {
+        var dir = Path.Combine(_tempDir, "bg-geo-no-supersede");
+        var noBin = Path.Combine(dir, "no-bin");
+        Directory.CreateDirectory(noBin);
+
+        using var ctrl = new DartController(dir, bundledBinDirectory: noBin, proxyBackend: new NoOpSystemProxyBackend());
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "en";
+            s.ClashApiPort = 49151;
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+        });
+        ctrl.SetBackgroundDeepSleep(true);
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-bg-geo",
+            Name = "BgGeoSub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "G1", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+        }, makeActiveIfNone: true);
+        Directory.CreateDirectory(ctrl.Core.CoreDataDirectory);
+        File.WriteAllBytes(ctrl.Core.FletchGeoDataPath, BuildValidFgdStub());
+
+        // Part 1: Background geo update (cancelInFlight: false) must wait politely without cancelling active lifecycle work.
+        var activeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseActive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activeWasCancelled = false;
+
+        var activeTask = ctrl.Runtime.RunLifecycleAsync(async opCt =>
+        {
+            using var _ = opCt.Register(() => Volatile.Write(ref activeWasCancelled, true));
+            activeEntered.TrySetResult();
+            await releaseActive.Task;
+            opCt.ThrowIfCancellationRequested();
+        });
+        await activeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var geoHookEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var geoEnteredLane = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var geoSawInLane = false;
+
+        ctrl.Updates.UpdateGeoDataTestHook = async (beforeCommitAsync, _) =>
+        {
+            geoHookEntered.TrySetResult();
+            Assert.False(ctrl.Runtime.IsInLifecycleLane);
+            await beforeCommitAsync!();
+            geoSawInLane = ctrl.Runtime.IsInLifecycleLane;
+            geoEnteredLane.TrySetResult();
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                ctrl.Runtime.RunLifecycleAsync(_ => Task.CompletedTask));
+        };
+
+        var bgGeoTask = ctrl.UpdateGeoDataSafelyAsync(progress: null, ct: default, cancelInFlight: false);
+        await geoHookEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(50);
+
+        Assert.False(Volatile.Read(ref activeWasCancelled));
+        Assert.False(geoEnteredLane.Task.IsCompleted);
+
+        releaseActive.TrySetResult();
+        await activeTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await bgGeoTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(geoEnteredLane.Task.IsCompletedSuccessfully);
+        Assert.True(geoSawInLane);
+        Assert.Equal(1, ctrl.Runtime.ReentrancyViolationCount);
+        Assert.False(ctrl.Runtime.IsInLifecycleLane);
+        Assert.False(ctrl.Runtime.IsLifecycleBusy);
+
+        // Part 2: Guard token propagates into StartCoreUnlockedAsync so a user lifecycle click cancels it promptly.
+        var startCount = 0;
+        var restartEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var restartSawInLane = false;
+        var restartWasCancelled = false;
+
+        ctrl.Runtime.StartCoreTestHook = async (_, startCt) =>
+        {
+            if (Interlocked.Increment(ref startCount) == 1)
+            {
+                ctrl.Runtime.ForceCoreRunningForTest = true;
+                return;
+            }
+            restartSawInLane = ctrl.Runtime.IsInLifecycleLane;
+            restartEntered.TrySetResult();
+            try { await Task.Delay(Timeout.Infinite, startCt); }
+            catch (OperationCanceledException)
+            {
+                Volatile.Write(ref restartWasCancelled, true);
+                throw;
+            }
+        };
+        ctrl.Runtime.StopCoreTestHook = () =>
+        {
+            ctrl.Runtime.ForceCoreRunningForTest = false;
+            return Task.CompletedTask;
+        };
+
+        await ctrl.StartCoreAsync();
+
+        ctrl.Updates.UpdateGeoDataTestHook = async (beforeCommitAsync, _) =>
+        {
+            await beforeCommitAsync!();
+        };
+
+        var geoWithRestartTask = ctrl.UpdateGeoDataSafelyAsync(progress: null, ct: default, cancelInFlight: false);
+        await restartEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var userOpRan = false;
+        var userOpTask = ctrl.Runtime.RunLifecycleAsync(_ =>
+        {
+            userOpRan = true;
+            return Task.CompletedTask;
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            geoWithRestartTask.WaitAsync(TimeSpan.FromSeconds(5)));
+        await userOpTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(restartSawInLane);
+        Assert.True(Volatile.Read(ref restartWasCancelled));
+        Assert.True(userOpRan);
+        Assert.False(ctrl.Runtime.IsInLifecycleLane);
+        Assert.False(ctrl.Runtime.IsLifecycleBusy);
+        ctrl.Runtime.ForceCoreRunningForTest = false;
     }
 }

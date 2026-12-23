@@ -161,7 +161,7 @@ public static class UiKit {
                 (anim.Target, anim.DampingRatio, anim.Period, anim.FinalValue) =
                     ("Scale", 0.65f, TimeSpan.FromMilliseconds(50), new(s, s, 1f));
                 target.StartAnimation(anim);
-            } catch { }
+            } catch { anim = null; }
         }
         void Ptr(RoutedEvent ev, Action fn) => target.AddHandler(ev, new PointerEventHandler((_, _) => fn()), true);
         PointerEventHandler leave = (_, _) => { hovered = false; Anim(1f); };
@@ -499,10 +499,23 @@ public static class UiKit {
     }
     internal static ProgressRing MakeProgressRing(double size = 14, bool active = false) =>
         new() { Width = size, Height = size, IsActive = active, Visibility = active ? Visible : Collapsed, VerticalAlignment = VAlign.Center };
+    private static readonly string[] EmptyPanelTags = [
+        "__empty_0_0", "__empty_0_1", "__empty_0_2", "__empty_0_3",
+        "__empty_1_0", "__empty_1_1", "__empty_1_2", "__empty_1_3"
+    ];
+    private static string EmptyPanelTag(bool center) => EmptyPanelTags[(center ? 4 : 0) | (ThemeKey & 3)];
     public static Border MakeEmptyPanel(string text, bool center = false) {
         var tb = Txt(text, 12.5, subtle: true, wrap: true);
         if (center) (tb.TextAlignment, tb.HorizontalAlignment) = (TextAlignment.Center, HAlign.Center);
-        return MakePanel(tb, new(center ? 16 : 12, center ? 22 : 12, center ? 16 : 12, center ? 22 : 12));
+        var panel = MakePanel(tb, new(center ? 16 : 12, center ? 22 : 12, center ? 16 : 12, center ? 22 : 12));
+        panel.Tag = EmptyPanelTag(center);
+        return panel;
+    }
+    public static void SetEmptyHostPanel(Border emptyHost, string text, bool center = false) {
+        var wantTag = EmptyPanelTag(center);
+        if (emptyHost.Child is Border { Child: TextBlock tb, Tag: string tag } && Eq(tag, wantTag)) SetText(tb, text);
+        else emptyHost.Child = MakeEmptyPanel(text, center);
+        SetVis(emptyHost, true);
     }
     public static UIElement MakeEmptyActionPanel(string? title, string sub, string btnText, Action onClick, bool framed = true) {
         var btn = MakeBtn(btnText, 14, accent: true, minWidth: 120); btn.Click += (_, _) => onClick();
@@ -713,7 +726,7 @@ public static class UiKit {
         double minHeight, string emptyMsg, Action<UIElement, int> bind) {
         if (count == 0) {
             (boundCount, rep.ItemsSource, rep.MinHeight, rep.Visibility) = (0, null, 0, Collapsed);
-            (emptyHost.Child, emptyHost.Visibility) = (MakeEmptyPanel(emptyMsg), Visible); return;
+            SetEmptyHostPanel(emptyHost, emptyMsg); return;
         }
         (emptyHost.Visibility, rep.MinHeight, rep.Visibility) = (Collapsed, minHeight, Visible);
         SyncRepeater(rep, count, ref boundCount, bind);

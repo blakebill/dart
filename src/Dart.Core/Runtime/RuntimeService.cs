@@ -62,6 +62,49 @@ public sealed class RuntimeService {
     public const string RoutingSelectionLane = "routing-selection";
     public const string ProbeAndTestLane = "probe-and-test";
 
+    internal sealed class LifecycleScopeBox {
+        private object? _token;
+        public object? Token { get => Volatile.Read(ref _token); set => Volatile.Write(ref _token, value); }
+        public void Clear(object expected) => Interlocked.CompareExchange(ref _token, null, expected);
+        public void ClearAll() => Volatile.Write(ref _token, null);
+    }
+
+    internal sealed class DeferredLifecycleScope : IDisposable {
+        internal readonly LifecycleScopeBox Box = new();
+        private readonly RuntimeService _owner;
+        private readonly LifecycleScopeBox? _prev;
+        private int _disposed;
+        internal DeferredLifecycleScope(RuntimeService owner) {
+            _owner = owner;
+            _prev = owner._lifecycleScope.Value;
+            owner._lifecycleScope.Value = Box;
+        }
+        public void Dispose() {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            Box.ClearAll();
+            _owner._lifecycleScope.Value = _prev;
+        }
+    }
+
+    public sealed class LifecycleGuard : IDisposable {
+        private readonly RuntimeService _owner;
+        private readonly OperationCoordinator.ExclusiveLaneGuard _inner;
+        private readonly LifecycleScopeBox _box;
+        private readonly object _token;
+        private int _disposed;
+        internal LifecycleGuard(
+            RuntimeService owner, OperationCoordinator.ExclusiveLaneGuard inner, LifecycleScopeBox box, object token) =>
+            (_owner, _inner, _box, _token) = (owner, inner, box, token);
+        public CancellationToken Token => _inner.Token;
+        internal bool IsSlotCancelled => _inner.Slot.IsCancellationRequested;
+        public void Dispose() {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            _box.Clear(_token);
+            Interlocked.CompareExchange(ref _owner._activeLifecycleToken, null, _token);
+            _inner.Dispose();
+        }
+    }
+
     private readonly CoreManager _core;
     private readonly ClashApiClient _api;
     private readonly SystemProxyService _sysProxy;
@@ -69,7 +112,7 @@ public sealed class RuntimeService {
     private readonly OperationCoordinator _ops;
     private readonly ConfigApplyTracker _tracker;
     private readonly RuntimeServiceHooks _hooks;
-    private readonly AsyncLocal<object?> _lifecycleScope = new();
+    private readonly AsyncLocal<LifecycleScopeBox?> _lifecycleScope = new();
     private readonly Lock _liveGroupsGate = new();
     private volatile object? _activeLifecycleToken;
     private HashSet<string> _liveRoutedSelectGroups = new(ScOrd);
@@ -118,7 +161,8 @@ public sealed class RuntimeService {
     public bool ShuttingDown { get => _shuttingDown; internal set => _shuttingDown = value; }
     public bool FallbackDirty { get => _fallbackDirty; internal set => _fallbackDirty = value; }
     public bool LastHotReloadOutcomeUnknown => _lastHotReloadOutcomeUnknown;
-    public bool IsInLifecycleLane => _lifecycleScope.Value is { } tok && ReferenceEquals(tok, _activeLifecycleToken);
+    public bool IsInLifecycleLane =>
+        _lifecycleScope.Value?.Token is { } tok && ReferenceEquals(tok, _activeLifecycleToken);
     public bool IsLifecycleBusy => _ops.IsLaneBusy(CoreLifecycleLane);
     public long LifecycleEntryCount => Volatile.Read(ref _lifecycleEntryCount);
     public long ReentrancyViolationCount => Volatile.Read(ref _reentrancyViolationCount);
@@ -167,10 +211,13 @@ public sealed class RuntimeService {
     private async Task<T> ExecuteInLifecycleScopeAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct) {
         Interlocked.Increment(ref _lifecycleEntryCount);
         var token = new object();
-        (_activeLifecycleToken, _lifecycleScope.Value) = (token, token);
+        var prev = _lifecycleScope.Value;
+        var box = new LifecycleScopeBox { Token = token };
+        (_activeLifecycleToken, _lifecycleScope.Value) = (token, box);
         try { return await CA(work(ct)); }
         finally {
-            _lifecycleScope.Value = null;
+            box.Clear(token);
+            _lifecycleScope.Value = prev;
             Interlocked.CompareExchange(ref _activeLifecycleToken, null, token);
         }
     }
@@ -213,13 +260,36 @@ public sealed class RuntimeService {
             return 0;
         }, guard.Token));
     }
-    public async Task<IDisposable?> AcquireExclusiveLifecycleGuardAsync(
+    internal DeferredLifecycleScope EnterDeferredLifecycleScope() {
+        EnsureNotReentrantLifecycle();
+        return new(this);
+    }
+    public Task<LifecycleGuard?> AcquireCancellableLifecycleGuardAsync(
         bool cancelInFlight = false, int timeoutMs = Timeout.Infinite, CancellationToken ct = default) {
         EnsureNotReentrantLifecycle();
-        var guard = await CA(_ops.AcquireExclusiveGuardAsync(CoreLifecycleLane, cancelInFlight, timeoutMs, ct));
-        if (guard != null) Interlocked.Increment(ref _lifecycleEntryCount);
-        return guard;
+        var box = new LifecycleScopeBox();
+        _lifecycleScope.Value = box;
+        return AcquireLifecycleGuardCoreAsync(box, cancelInFlight, timeoutMs, ct);
     }
+    internal Task<LifecycleGuard?> AcquireCancellableLifecycleGuardAsync(
+        DeferredLifecycleScope scope, bool cancelInFlight = false, int timeoutMs = Timeout.Infinite,
+        CancellationToken ct = default) {
+        EnsureNotReentrantLifecycle();
+        return AcquireLifecycleGuardCoreAsync(scope.Box, cancelInFlight, timeoutMs, ct);
+    }
+    private async Task<LifecycleGuard?> AcquireLifecycleGuardCoreAsync(
+        LifecycleScopeBox box, bool cancelInFlight, int timeoutMs, CancellationToken ct) {
+        var inner = await CA(_ops.AcquireCancellableGuardAsync(CoreLifecycleLane, cancelInFlight, timeoutMs, ct));
+        if (inner == null) return null;
+        Interlocked.Increment(ref _lifecycleEntryCount);
+        var token = new object();
+        (_activeLifecycleToken, box.Token) = (token, token);
+        return new LifecycleGuard(this, inner, box, token);
+    }
+    public Task<IDisposable?> AcquireExclusiveLifecycleGuardAsync(
+        bool cancelInFlight = false, int timeoutMs = Timeout.Infinite, CancellationToken ct = default) =>
+        AsDisposableAsync(AcquireCancellableLifecycleGuardAsync(cancelInFlight, timeoutMs, ct));
+    private static async Task<IDisposable?> AsDisposableAsync(Task<LifecycleGuard?> task) => await CA(task);
     public Task RunRoutingAsync(Func<CancellationToken, Task> work, CancellationToken ct = default) =>
         _ops.RunLatestAsync(RoutingSelectionLane, work, ct);
     public Task<T> RunRoutingAsync<T>(Func<CancellationToken, Task<T>> work, CancellationToken ct = default) =>

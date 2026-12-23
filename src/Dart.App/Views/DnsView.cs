@@ -27,7 +27,7 @@ public sealed partial class DnsView : LivePollingPageBase {
     private ItemsRepeater _rowsRepeater = null!;
     private PooledElementFactory _rowFactory = null!;
     private IReadOnlyList<DnsRecordItem> _filtered = [];
-    private string _srcFilter = "", _typeFilter = "", _lastLabelsKey = "";
+    private string _srcFilter = "", _typeFilter = "", _lastLabelsKey = "", _stoppedRenderKey = "";
     private int _boundCount, _lastSigHash;
     private bool _hasSig;
     private DnsRecordsSnapshot? _lastSnap;
@@ -36,7 +36,7 @@ public sealed partial class DnsView : LivePollingPageBase {
     protected override TimeSpan BasePollInterval => TimeSpan.FromSeconds(2.5);
     protected override void OnViewportHeightChanged(double h) => _emptyHost.MinHeight = Clamp(h - 170, 96, 360);
     protected override void OnResponsiveWidthChanged(double w, bool force) => SearchBox.Width = w < 680 ? 220 : w < 920 ? 245 : 290;
-    protected override void OnPollingStopped(bool clearCache) => ResetViewState();
+    protected override void OnPollingStopped(bool clearCache) { _stoppedRenderKey = ""; ResetViewState(); }
     protected override void ReapplyCachedSnapshot(bool en) { if (_lastSnap != null) ApplySnapshotToUi(_lastSnap, en); }
     private void ShowEmpty(string msg) =>
         SyncRepeaterWithEmpty(_rowsRepeater, _emptyHost, 0, ref _boundCount, 0, msg, static (_, _) => { });
@@ -83,7 +83,7 @@ public sealed partial class DnsView : LivePollingPageBase {
         var en = lang == "en";
         if (!Ctrl.Core.IsRunning) ApplyStoppedState(en);
         else if (Ctrl.LastDnsSnapshot is { } c) ApplySnapshotToUi(c, en);
-        else ShowEmpty(en ? "Loading live DNS query records..." : "正在读取实时 DNS 解析记录...");
+        else { _stoppedRenderKey = ""; ShowEmpty(en ? "Loading live DNS query records..." : "正在读取实时 DNS 解析记录..."); }
         HasInitialRender = true;
     }
     private async Task FlushAsync(Func<Task<bool>> fn, string okEn, string okZh, string failEn, string failZh) {
@@ -116,6 +116,9 @@ public sealed partial class DnsView : LivePollingPageBase {
         SetTip(_clearCacheCmd, en ? "Flush DNS cache or Fake-IP mapping pool" : "刷新 DNS 缓存或清空 Fake-IP 映射池");
     }
     protected override void ApplyStoppedState(bool en) {
+        var stoppedKey = $"{en}|{ThemeKey}";
+        if (Eq(_stoppedRenderKey, stoppedKey)) return;
+        _stoppedRenderKey = stoppedKey;
         for (var i = 0; i < 4; i++) SetText(KpiValues[i], "0");
         _clearCacheCmd.IsEnabled = _clearListCmd.IsEnabled = false;
         ResetViewState();
@@ -123,6 +126,7 @@ public sealed partial class DnsView : LivePollingPageBase {
                      : "内核尚未运行，启动后可查看实时 DNS 解析记录并手动刷新 DNS / Fake-IP 缓存。");
     }
     private void ApplySnapshotToUi(DnsRecordsSnapshot snap, bool en) {
+        _stoppedRenderKey = "";
         (_clearCacheCmd.IsEnabled, _clearListCmd.IsEnabled) = (true, snap.Supported);
         if (!snap.Supported) {
             (_hasSig, _lastSnap, ResetCmd.Visibility, _filtered) = (false, snap, Collapsed, []);

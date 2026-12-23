@@ -26,7 +26,6 @@ public sealed class ParsedClashDocument {
 
 public static class ClashYamlParser {
     public const int MaxMergedYamlParsingEvents = 4_000_000;
-    private const int MaxPooledBufferBytes = 2 * 1024 * 1024;
     private const StringComparison Ord = StringComparison.Ordinal, Ci = StringComparison.OrdinalIgnoreCase;
     private static readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> AlwaysStringLookup = (
         "name server password uuid short-id public-key username auth auth-str obfs obfs-password sni servername " +
@@ -38,7 +37,6 @@ public static class ClashYamlParser {
     private static readonly SearchValues<char> BlockPlainBad = SearchValues.Create("\t&*!|>?%@`");
     private static readonly JsonElement EmptyJsonObj = CreateEmptyJsonObj();
     private static JsonElement CreateEmptyJsonObj() { using var d = JsonDocument.Parse("{}"); return d.RootElement.Clone(); }
-    [ThreadStatic] private static ArrayBufferWriter<byte>? t_jsonBuffer, t_metaBuffer, t_proxyBuffer;
     private struct BlockFrame {
         public int Indent;
         public bool IsArray, ForceStr;
@@ -119,10 +117,8 @@ public static class ClashYamlParser {
         out JsonElement retained, out JsonDocument? metaDoc) {
         (retained, metaDoc) = (default, null);
         if (HasPotentialYamlMergeKey(yaml)) return false;
-        var rBuf = t_jsonBuffer ??= new ArrayBufferWriter<byte>(8192);
-        rBuf.ResetWrittenCount();
-        var mBuf = t_metaBuffer ??= new ArrayBufferWriter<byte>(8192);
-        mBuf.ResetWrittenCount();
+        using var rBuf = new PooledBufferWriter<byte>(8192);
+        using var mBuf = new PooledBufferWriter<byte>(8192);
         try {
             using (var wr = new Utf8JsonWriter(rBuf))
             using (var wm = new Utf8JsonWriter(mBuf)) {
@@ -134,14 +130,11 @@ public static class ClashYamlParser {
                 wr.WriteEndObject(); wm.WriteEndObject();
             }
             using (var rd = JsonDocument.Parse(rBuf.WrittenMemory)) retained = rd.RootElement.Clone();
-            metaDoc = JsonDocument.Parse(mBuf.WrittenMemory);
+            metaDoc = JsonDocument.Parse(mBuf.WrittenSpan.ToArray());
             return true;
         } catch {
             metaDoc?.Dispose(); metaDoc = null;
             return false;
-        } finally {
-            if (rBuf.Capacity > MaxPooledBufferBytes) t_jsonBuffer = null;
-            if (mBuf.Capacity > MaxPooledBufferBytes) t_metaBuffer = null;
         }
     }
 
@@ -150,8 +143,7 @@ public static class ClashYamlParser {
         (proxiesEl, strippedYaml) = (default, "");
         var span = yamlText.AsSpan();
         int pos = 0, len = span.Length, blockStart = -1, blockEnd = -1, itemInd = -1, sp = 0, count = 0, pendInd = -1;
-        var pBuf = t_proxyBuffer ??= new ArrayBufferWriter<byte>(16384);
-        pBuf.ResetWrittenCount();
+        using var pBuf = new PooledBufferWriter<byte>(16384);
         Span<BlockFrame> frames = stackalloc BlockFrame[12];
         ReadOnlySpan<char> pendKey = default;
         var pendForce = false;
@@ -245,7 +237,6 @@ public static class ClashYamlParser {
             strippedYaml = string.Concat(span[..blockStart], span[blockEnd..]);
             return true;
         } catch { return false; }
-        finally { if (pBuf.Capacity > MaxPooledBufferBytes) t_proxyBuffer = null; }
     }
 
     private static void SkipSp(ReadOnlySpan<char> s, ref int i) { while (i < s.Length && s[i] == ' ') i++; }
@@ -395,18 +386,16 @@ public static class ClashYamlParser {
     private static bool TryStreamSubsetToJsonDoc(string yaml, Func<string, bool> filter, out JsonDocument doc) {
         doc = null!;
         if (HasPotentialYamlMergeKey(yaml)) return false;
-        var buf = t_metaBuffer ??= new ArrayBufferWriter<byte>(4096);
-        buf.ResetWrittenCount();
+        using var buf = new PooledBufferWriter<byte>(4096);
         try {
             using (var w = new Utf8JsonWriter(buf)) {
                 w.WriteStartObject();
                 if (!StreamRootMapping(yaml, k => filter(k) ? w : null)) return false;
                 w.WriteEndObject();
             }
-            doc = JsonDocument.Parse(buf.WrittenMemory);
+            doc = JsonDocument.Parse(buf.WrittenSpan.ToArray());
             return true;
         } catch { return false; }
-        finally { if (buf.Capacity > MaxPooledBufferBytes) t_metaBuffer = null; }
     }
 
     private static bool StreamRootMapping(string yaml, Func<string, Utf8JsonWriter?> selectWriter) {
@@ -762,13 +751,10 @@ public static class ClashYamlParser {
     private const int MaxJsonNodes = 2_000_000;
 
     private static JsonDocument YamlSubsetToJsonDoc(YamlMappingNode map, Func<string, bool>? filter, int depth = 0) {
-        var buf = t_jsonBuffer ??= new ArrayBufferWriter<byte>(4096);
-        buf.ResetWrittenCount();
+        using var buf = new PooledBufferWriter<byte>(4096);
         var budget = MaxJsonNodes;
-        try {
-            using (var w = new Utf8JsonWriter(buf)) WriteYamlMap(w, map, depth, false, ref budget, filter);
-            return JsonDocument.Parse(buf.WrittenMemory);
-        } finally { if (buf.Capacity > MaxPooledBufferBytes) t_jsonBuffer = null; }
+        using (var w = new Utf8JsonWriter(buf)) WriteYamlMap(w, map, depth, false, ref budget, filter);
+        return JsonDocument.Parse(buf.WrittenSpan.ToArray());
     }
 
     private static void WriteYamlMap(

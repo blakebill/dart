@@ -74,7 +74,6 @@ public static partial class CoreConfigBuilder {
     private static readonly SearchValues<char> ColonOrHash = SearchValues.Create(":#");
     private static readonly SearchValues<char> PlainRuleBodyChars =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-,/+()=~^$");
-    [ThreadStatic] private static ArrayBufferWriter<char>? t_yamlBuf;
 
     private const string StaticCoreDefaultsYaml =
         "tcp-concurrent: true\nunified-delay: true\nkeep-alive-idle: 15\nkeep-alive-interval: 15\n" +
@@ -95,8 +94,8 @@ public static partial class CoreConfigBuilder {
         "100.64.0.0/10", "224.0.0.0/4", "fc00::/7", "fe80::/10", "ff00::/8", "::1/128"
     ];
 
-    // --- Fluent ArrayBufferWriter<char> YAML Writer ---
-    private readonly ref struct YamlWriter(ArrayBufferWriter<char> buf, int indent = 0) {
+    // --- Fluent PooledBufferWriter<char> YAML Writer ---
+    private readonly ref struct YamlWriter(PooledBufferWriter<char> buf, int indent = 0) {
         public YamlWriter Indented(int d = 2) => new(buf, indent + d);
         public void Raw(ReadOnlySpan<char> t) { t.CopyTo(buf.GetSpan(t.Length)); buf.Advance(t.Length); }
         private void Ch(char c) { buf.GetSpan(1)[0] = c; buf.Advance(1); }
@@ -590,72 +589,66 @@ public static partial class CoreConfigBuilder {
         };
 
         var estCap = 8192 + entries.Count * 240 + rules.Count * 50;
-        var buf = t_yamlBuf ??= new ArrayBufferWriter<char>(estCap);
-        buf.ResetWrittenCount();
-        if (buf.FreeCapacity < estCap) buf.GetSpan(estCap);
-        try {
-            var w = new YamlWriter(buf);
-            var mode = s.ClashMode is "global" or "direct" ? s.ClashMode : "rule";
-            if (mainOverlay == null) {
-                w.Raw(string.Create(Inv,
-                    $"mixed-port: {s.MixedPort}\nallow-lan: false\nmode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
-                    $"ipv6: {(ipv6 ? "true" : "false")}\nfind-process-mode: {(hasProc ? "strict" : "'off'")}\n{StaticCoreDefaultsYaml}"));
-                w.Prop("external-controller", $"127.0.0.1:{s.ClashApiPort}");
-                w.Opt("secret", options.ClashApiSecret);
-                WriteProfileAndSnifferSection(w, s);
-                if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s);
-                var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
-                if (profileHosts is { Count: > 0 }) WriteHostsSection(w, profileHosts);
-                BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
-                    profileHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
-            } else {
-                WriteMainConfigHeaderAndCustomKeys(w, s, mode, ipv6, hasProc, options.ClashApiSecret, mainOverlay);
-                if (mainOverlay.Profile is { ValueKind: JK.Object } profEl) w.JsonProp("profile", profEl);
-                else w.Raw(StaticProfileYaml);
-                if (mainOverlay.Sniffer is { ValueKind: JK.Object } sniffEl) w.JsonProp("sniffer", sniffEl);
-                else WriteDefaultSnifferSection(w, s);
-                if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s, mainOverlay.CustomDnsHijack, mainOverlay.ExtraTunProps);
-                var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
-                var effectiveHosts = MergeMainConfigHosts(profileHosts, mainOverlay.Hosts);
-                if (effectiveHosts is { Count: > 0 }) WriteHostsSection(w, effectiveHosts);
-                if (mainOverlay.Dns is { ValueKind: JK.Object } dnsEl) w.JsonProp("dns", dnsEl);
-                else BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
-                    effectiveHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
-            }
-            if (entries.Count == 0) {
-                w.Raw("proxies: []\n");
-            } else {
-                var pw = w.Sub("proxies");
-                foreach (var (node, eff) in entries)
-                    WriteProxyEntry(pw, node, rawDialNames.TryGetValue(eff, out var rawName) ? rawName : eff, outIpVer);
-            }
-            if (proxyProviders.Count > 0) {
-                var pp = w.Sub("proxy-providers");
-                foreach (var (name, def) in proxyProviders) pp.Sub(name).JsonDict(def);
-            }
-            WriteProxyGroupsSection(w.Sub("proxy-groups"), [defProxy, .. pm.Where(m => !Eq(m, defProxy))], routableNames, smartNames,
-                fbNames, providerNames, fbProviders, sourceGroups, synthRelays, publicRoutableNames, chainRes.TransitGroups,
-                validChainedSet, latencyUrl, s.SmartMode, options.KernelSmart, options.KernelSmartMode);
-            if (routing.RuleProviders.Count > 0) {
-                var rpw = w.Sub("rule-providers");
-                foreach (var (name, rp) in routing.RuleProviders) {
-                    var e = rpw.Sub(name);
-                    e.Opts(("type", rp.Type), ("behavior", rp.Behavior), ("url", rp.Url), ("format", rp.Format), ("path", rp.Path));
-                    e.Opt("interval", rp.Interval);
-                    e.Opt("proxy", rp.Proxy);
-                }
-            }
-            if (rules.Count == 0) w.Raw("rules: []\n");
-            else w.WriteRulesBatch(rules);
-            return new() {
-                Yaml = new string(buf.WrittenSpan), GeneratedNodes = entries.Count, DroppedNodes = dropped,
-                IncompatibleNodes = incompat, IncompatibleReasons = [.. incompatReasons.OrderBy(static r => r, OrdCmp)],
-                GeneratedRules = rules.Count, Rules = rules, ExpandedGroups = sourceGroups,
-                EffectiveOverrides = routing.EffectiveOverrides, LocalNodeTakeover = localTakeover
-            };
-        } finally {
-            if (buf.Capacity > 4 * 1024 * 1024) t_yamlBuf = null;
+        using var buf = new PooledBufferWriter<char>(estCap);
+        var w = new YamlWriter(buf);
+        var mode = s.ClashMode is "global" or "direct" ? s.ClashMode : "rule";
+        if (mainOverlay == null) {
+            w.Raw(string.Create(Inv,
+                $"mixed-port: {s.MixedPort}\nallow-lan: false\nmode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
+                $"ipv6: {(ipv6 ? "true" : "false")}\nfind-process-mode: {(hasProc ? "strict" : "'off'")}\n{StaticCoreDefaultsYaml}"));
+            w.Prop("external-controller", $"127.0.0.1:{s.ClashApiPort}");
+            w.Opt("secret", options.ClashApiSecret);
+            WriteProfileAndSnifferSection(w, s);
+            if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s);
+            var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
+            if (profileHosts is { Count: > 0 }) WriteHostsSection(w, profileHosts);
+            BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
+                profileHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
+        } else {
+            WriteMainConfigHeaderAndCustomKeys(w, s, mode, ipv6, hasProc, options.ClashApiSecret, mainOverlay);
+            if (mainOverlay.Profile is { ValueKind: JK.Object } profEl) w.JsonProp("profile", profEl);
+            else w.Raw(StaticProfileYaml);
+            if (mainOverlay.Sniffer is { ValueKind: JK.Object } sniffEl) w.JsonProp("sniffer", sniffEl);
+            else WriteDefaultSnifferSection(w, s);
+            if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s, mainOverlay.CustomDnsHijack, mainOverlay.ExtraTunProps);
+            var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
+            var effectiveHosts = MergeMainConfigHosts(profileHosts, mainOverlay.Hosts);
+            if (effectiveHosts is { Count: > 0 }) WriteHostsSection(w, effectiveHosts);
+            if (mainOverlay.Dns is { ValueKind: JK.Object } dnsEl) w.JsonProp("dns", dnsEl);
+            else BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
+                effectiveHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
         }
+        if (entries.Count == 0) {
+            w.Raw("proxies: []\n");
+        } else {
+            var pw = w.Sub("proxies");
+            foreach (var (node, eff) in entries)
+                WriteProxyEntry(pw, node, rawDialNames.TryGetValue(eff, out var rawName) ? rawName : eff, outIpVer);
+        }
+        if (proxyProviders.Count > 0) {
+            var pp = w.Sub("proxy-providers");
+            foreach (var (name, def) in proxyProviders) pp.Sub(name).JsonDict(def);
+        }
+        WriteProxyGroupsSection(w.Sub("proxy-groups"), [defProxy, .. pm.Where(m => !Eq(m, defProxy))], routableNames, smartNames,
+            fbNames, providerNames, fbProviders, sourceGroups, synthRelays, publicRoutableNames, chainRes.TransitGroups,
+            validChainedSet, latencyUrl, s.SmartMode, options.KernelSmart, options.KernelSmartMode);
+        if (routing.RuleProviders.Count > 0) {
+            var rpw = w.Sub("rule-providers");
+            foreach (var (name, rp) in routing.RuleProviders) {
+                var e = rpw.Sub(name);
+                e.Opts(("type", rp.Type), ("behavior", rp.Behavior), ("url", rp.Url), ("format", rp.Format), ("path", rp.Path));
+                e.Opt("interval", rp.Interval);
+                e.Opt("proxy", rp.Proxy);
+            }
+        }
+        if (rules.Count == 0) w.Raw("rules: []\n");
+        else w.WriteRulesBatch(rules);
+        return new() {
+            Yaml = new string(buf.WrittenSpan), GeneratedNodes = entries.Count, DroppedNodes = dropped,
+            IncompatibleNodes = incompat, IncompatibleReasons = [.. incompatReasons.OrderBy(static r => r, OrdCmp)],
+            GeneratedRules = rules.Count, Rules = rules, ExpandedGroups = sourceGroups,
+            EffectiveOverrides = routing.EffectiveOverrides, LocalNodeTakeover = localTakeover
+        };
     }
 
     // --- Section Emitters ---
@@ -987,7 +980,7 @@ public static partial class CoreConfigBuilder {
         (NormDnsScheme(s.DnsLocal ?? "") ?? AC.DefaultDnsLocal, NormDnsScheme(s.DnsRemote ?? "") ?? AC.DefaultDnsRemote);
 
     private static (PolicyTable ProxyPol, PolicyTable MergedPol) BuildDnsSection(
-        ArrayBufferWriter<char>? sb, AppSettings s, bool ipv6, string fakeIpRange, bool hasGeoData, ProfileDnsConfig? profileDns,
+        PooledBufferWriter<char>? sb, AppSettings s, bool ipv6, string fakeIpRange, bool hasGeoData, ProfileDnsConfig? profileDns,
         IReadOnlyDictionary<string, List<string>>? profileHosts, IReadOnlyList<ProxyNode> activeNodes,
         bool hasProxyProviders, RoutingContext routing, HostTable? preParsedHosts = null) {
         string[] baseDom = ["223.5.5.5", "119.29.29.29"], baseDir = ["223.5.5.5#DIRECT", "119.29.29.29#DIRECT"];

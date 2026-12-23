@@ -35,7 +35,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
     private sealed record StagedAssetUpdateSpec<T>(
         string OperationType, string ResourceId, string[] ProtectedFiles,
         Func<(string? PrevValue, string? PrevRevision)> CapturePrevious,
-        Func<Func<Task>, Func<Task>, Action<string?, string?>, Task<T>> StageAndCommitAsync,
+        Func<Func<Task>, Func<Task>, Action<string?, string?>, Func<CancellationToken>, Task<T>> StageAndCommitAsync,
         Func<bool> RestorePrevious, Func<bool> IsCurrentAssetValid, Action CleanupPrevious,
         Func<T, string> FormatSupersededReason, Func<T, string?> FormatSuccessLogDetail,
         Action<T, bool>? OnSucceededAfterComplete, string BackupMissingError, string RollbackRestoredLog,
@@ -231,14 +231,20 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
     }
 
     private async Task<T> ExecuteStagedAssetUpdateAsync<T>(
-        StagedAssetUpdateSpec<T> spec, StagedAssetUpdateHost host, CancellationToken ct) {
+        StagedAssetUpdateSpec<T> spec, StagedAssetUpdateHost host, CancellationToken ct, bool cancelInFlight = true) {
         var (logTxId, sw) = (host.Host.BeginTxLog(spec.OperationType, spec.ResourceId), Stopwatch.StartNew());
-        IDisposable? guard = null, txScope = null;
+        using var deferredScope = host.Runtime.EnterDeferredLifecycleScope();
+        RuntimeService.LifecycleGuard? guard = null;
+        IDisposable? txScope = null;
         PendingTransactionRecord? jRec = null;
         bool stopped = false, committed = false, hadPrevious = false, wasSys = host.Runtime.HasSystemProxy;
+        CancellationToken OpCt() => guard?.Token ?? ct;
 
         async Task AcquireAsync() {
-            guard ??= await CA(host.Runtime.AcquireExclusiveLifecycleGuardAsync(true, ct: ct));
+            guard ??= await CA(host.Runtime.AcquireCancellableLifecycleGuardAsync(
+                deferredScope, cancelInFlight, ct: ct))
+                ?? throw new OperationCanceledException(ct);
+            guard.Token.ThrowIfCancellationRequested();
             if (jRec == null) {
                 var (prevVal, prevRev) = spec.CapturePrevious();
                 hadPrevious = HasText(prevRev);
@@ -261,9 +267,9 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         }
 
         try {
-            var result = await CA(spec.StageAndCommitAsync(AcquireAsync, StopForCommitAsync, MarkCommitted));
+            var result = await CA(spec.StageAndCommitAsync(AcquireAsync, StopForCommitAsync, MarkCommitted, OpCt));
             committed = true;
-            if (stopped && !host.Runtime.ShuttingDown) await CA(host.StartCoreUnlockedAsync(default, wasSys));
+            if (stopped && !host.Runtime.ShuttingDown) await CA(host.StartCoreUnlockedAsync(OpCt(), wasSys));
             spec.CleanupPrevious();
             if (jRec != null) Try(() => host.Transactions.Complete(jRec.TransactionId));
             txScope?.Dispose();
@@ -277,7 +283,11 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                 spec.FormatSuccessLogDetail(result));
             return result;
         } catch (Exception primaryEx) {
-            if (stopped && !host.Runtime.ShuttingDown) {
+            var superseded = primaryEx is OperationCanceledException
+                && guard is { IsSlotCancelled: true }
+                && !ct.IsCancellationRequested
+                && !host.Runtime.ShuttingDown;
+            if (stopped && !host.Runtime.ShuttingDown && !superseded) {
                 if (jRec != null) Try(() => host.Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
                 var restored = Try(spec.RestorePrevious, false);
                 Exception? recEx = null;
@@ -323,7 +333,8 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
             host.Host.RefreshRecoverySummary();
             host.Host.RaiseStateChanged();
             host.Host.EndTxLog(logTxId, spec.OperationType,
-                primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled
+                superseded ? OperationResultStatus.Superseded
+                    : primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled
                     : OperationResultStatus.FailedWithoutChange, sw.ElapsedMilliseconds, primaryEx.Message);
             throw;
         } finally {
@@ -333,7 +344,8 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
     }
 
     internal Task UpdateGeoDataSafelyAsync(
-        StagedAssetUpdateHost host, IProgress<double>? progress = null, CancellationToken ct = default) =>
+        StagedAssetUpdateHost host, IProgress<double>? progress = null, CancellationToken ct = default,
+        bool cancelInFlight = true) =>
         ExecuteStagedAssetUpdateAsync(new StagedAssetUpdateSpec<int>(
             OperationType: "UpdateGeoData",
             ResourceId: FletchGeoDataFileName,
@@ -343,7 +355,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                     ? Try(() => Fu.Sha256File(coreManager.FletchGeoDataPath)) : null;
                 return (sha, sha);
             },
-            StageAndCommitAsync: async (acquireAsync, stopForCommitAsync, markCommitted) => {
+            StageAndCommitAsync: async (acquireAsync, stopForCommitAsync, markCommitted, getOpToken) => {
                 var hot = false;
                 await CA(UpdateGeoDataAsync(host.GetRunningProxyPort(), progress, async () => {
                     await CA(acquireAsync());
@@ -366,8 +378,9 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                 if (File.Exists(staged)) {
                     if (hot && coreManager.IsRunning) {
                         try {
-                            await CA(coreManager.SyncElevatedGeoDataAsync(ct));
-                            var r = await CA(host.Api.ReloadFletchGeoDataAsync(ct));
+                            var opCt = getOpToken();
+                            await CA(coreManager.SyncElevatedGeoDataAsync(opCt));
+                            var r = await CA(host.Api.ReloadFletchGeoDataAsync(opCt));
                             BackupCurrentGeoDataForRollback();
                             if (File.Exists(staged)) {
                                 try { Fu.ReplaceFile(staged, coreManager.FletchGeoDataPath); }
@@ -399,7 +412,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
             BackupMissingError: "Previous fletch.fgd backup unavailable.",
             RollbackRestoredLog: "Restored previous fletch.fgd after restart failure.",
             FormatRecoveryErrorEn: static m => $"GeoData update failed and restoring the previous GeoData also failed: {m}",
-            FormatRecoveryErrorZh: static m => $"GeoData 更新失败，且回滚恢复旧 GeoData 也失败：{m}"), host, ct);
+            FormatRecoveryErrorZh: static m => $"GeoData 更新失败，且回滚恢复旧 GeoData 也失败：{m}"), host, ct, cancelInFlight);
 
     internal Task<string> UpdateFletchCoreSafelyAsync(
         StagedAssetUpdateHost host, IProgress<double>? progress = null, CancellationToken ct = default,
@@ -414,7 +427,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                     ? Try(() => Fu.Sha256File(prevBin)) : null;
                 return (prevVer, prevSha ?? prevVer);
             },
-            StageAndCommitAsync: async (acquireAsync, stopForCommitAsync, markCommitted) => {
+            StageAndCommitAsync: async (acquireAsync, stopForCommitAsync, markCommitted, getOpToken) => {
                 var ver = await CA(DownloadFletchCoreAsync(host.GetRunningProxyPort(), progress, ct, async () => {
                     await CA(acquireAsync());
                     if (host.Runtime.ActiveOrIntended) await CA(stopForCommitAsync());
@@ -423,7 +436,9 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                 var newSha = newBin != null && Fu.IsValidPeExecutable(newBin, 512 * 1024)
                     ? Try(() => Fu.Sha256File(newBin)) : null;
                 markCommitted(ver, newSha ?? ver);
-                await CA(coreManager.GetCoreVersionAsync(default));
+                var opCt = getOpToken();
+                await CA(coreManager.GetCoreVersionAsync(opCt));
+                opCt.ThrowIfCancellationRequested();
                 return ver;
             },
             RestorePrevious: () => coreManager.RestorePreviousCoreBinary(force: true),

@@ -18,7 +18,7 @@ public static partial class Win32Native {
     public const int MIB_IPPROTO_NETMGMT = 3, ERROR_OBJECT_ALREADY_EXISTS = 5010;
     public const int TCP_TABLE_OWNER_PID_LISTENER = 3, JobObjectExtendedLimitInformation = 9, MDT_EFFECTIVE_DPI = 0;
     public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9, GWLP_HWNDPARENT = -8, IMAGE_ICON = 1, SM_CXSMICON = 49, SM_CYSMICON = 50;
-    public const int SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOWMAXIMIZED = 3, SW_SHOW = 5, SW_RESTORE = 9;
+    public const int SW_HIDE = 0, SW_SHOWNORMAL = 1, SW_SHOWMAXIMIZED = 3, SW_SHOW = 5, SW_RESTORE = 9, SM_REMOTESESSION = 0x1000;
     public const int RPC_E_CHANGED_MODE = unchecked((int)0x80010106), HRESULT_FILE_NOT_FOUND = unchecked((int)0x80070002);
     public const int HRESULT_PATH_NOT_FOUND = unchecked((int)0x80070003), E_ACCESSDENIED = unchecked((int)0x80070005);
     public const int HRESULT_CANCELLED = unchecked((int)0x800704C7);
@@ -35,12 +35,15 @@ public static partial class Win32Native {
     public const uint WM_NCMOUSEMOVE = 0x00A0, WM_MOUSEMOVE = 0x0200, WM_LBUTTONUP = 0x0202, WM_LBUTTONDBLCLK = 0x0203;
     public const uint WM_RBUTTONUP = 0x0205, WM_POWERBROADCAST = 0x0218, WM_ENTERSIZEMOVE = 0x0231, WM_EXITSIZEMOVE = 0x0232;
     public const uint WM_NCMOUSELEAVE = 0x02A2, WM_MOUSELEAVE = 0x02A3, WM_DPICHANGED = 0x02E0, WM_USER = 0x0400;
+    public const uint WM_CAPTURECHANGED = 0x0215, WM_WTSSESSION_CHANGE = 0x02B1, NOTIFY_FOR_THIS_SESSION = 0;
     public const uint WM_TRAYICON = WM_USER + 0x155, DEVICE_NOTIFY_WINDOW_HANDLE = 0, RDW_INVALIDATE = 0x1, RDW_FRAME = 0x400;
     public const uint SPI_SETWORKAREA = 0x002F, SWP_NOSIZE = 0x01, SWP_NOMOVE = 0x02, SWP_NOZORDER = 0x04;
     public const uint SWP_NOACTIVATE = 0x10, SWP_FRAMECHANGED = 0x20, MONITOR_DEFAULTTONEAREST = 0x2, LR_LOADFROMFILE = 0x10;
     public const uint TH32CS_SNAPPROCESS = 0x2, MF_STRING = 0, MF_GRAYED = 0x1, MF_CHECKED = 0x8, MF_POPUP = 0x10;
     public const uint MF_SEPARATOR = 0x800, TPM_RIGHTBUTTON = 0x2, TPM_BOTTOMALIGN = 0x20, TPM_RETURNCMD = 0x100;
     public const nuint PBT_APMRESUMESUSPEND = 0x7, PBT_APMRESUMEAUTOMATIC = 0x12, HTNOWHERE = 0, SIZE_RESTORED = 0, SIZE_MAXIMIZED = 2;
+    public const nuint WTS_CONSOLE_CONNECT = 0x1, WTS_CONSOLE_DISCONNECT = 0x2, WTS_REMOTE_CONNECT = 0x3;
+    public const nuint WTS_REMOTE_DISCONNECT = 0x4, WTS_SESSION_LOCK = 0x7, WTS_SESSION_UNLOCK = 0x8;
     public static readonly nint INVALID_HANDLE_VALUE = new(-1);
 
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
@@ -206,6 +209,10 @@ public static partial class Win32Native {
     [LibraryImport(U32)] [return: MarshalAs(Bool)]
     public static unsafe partial bool EnumThreadWindows(uint tid, delegate* unmanaged[Stdcall]<nint, nint, int> fn, nint lp);
     [LibraryImport(U32)] public static partial nint SetWindowLongPtrW(nint h, int idx, nint val);
+    [LibraryImport("wtsapi32.dll", SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool WTSRegisterSessionNotification(nint hWnd, uint dwFlags);
+    [LibraryImport("wtsapi32.dll", SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool WTSUnRegisterSessionNotification(nint hWnd);
 
     public static bool TryIsWindowArranged(nint hwnd) => Try(() => hwnd != 0 && IsWindowArranged(hwnd));
 

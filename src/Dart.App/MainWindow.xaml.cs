@@ -7,6 +7,7 @@ using Dart.Core.Models;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -70,20 +71,23 @@ public sealed partial class MainWindow : Window {
     private bool _pendingMonitorClampAfterDrag, _pendingDisplayReconcileOnRestore, _xamlRootSubscribed, _subclassInstalled;
     private bool _pendingForceReflow, _pendingClampReflow, _needsBridgeSizeResync, _suppressNavEvent;
     private bool _highContrastSubscribed, _sidebarCollapsed, _wasMaximizedBeforeHide, _wasArrangedBeforeHide;
-    private bool _isDeepSleeping, _isPowerTransitioning, _whatsNewChecked;
+    private bool _isDeepSleeping, _isPowerTransitioning, _whatsNewChecked, _wtsRegistered, _pendingSessionReflowOnReconnect;
     private bool? _lastShortWindow;
-    private volatile bool _allowRealDestroy, _isHiddenInTray;
+    private volatile bool _allowRealDestroy, _isHiddenInTray, _isSessionDisconnectedOrLocked, _isWindowActivated;
     private int _logCoalescePending, _refreshVersion;
     private long _lastNavTick;
     private string _activeProfileLabel = "", _activeTab = "dashboard";
     private string? _savedNodesSubTab, _lastLabelsLang, _lastLabelsTab;
     private (string? ActiveId, int Count, string Name, string Lang) _profileMenuCache;
     private DispatcherQueueTimer? _toastTimer, _logCoalesceTimer, _boundsSaveTimer, _reflowTimer, _snapBridgeSyncTimer;
+    private DispatcherQueueTimer? _sessionReconnectTimer;
     private MenuFlyout? _themeFlyout;
 
     internal WeakReference<NodesView>? CachedNodesViewRef;
     internal TrafficSample? LastTrafficSample { get; set; }
     public bool IsHiddenInTray => _isHiddenInTray;
+    internal bool IsSessionDisconnectedOrLocked => _isSessionDisconnectedOrLocked;
+    internal bool IsWindowActivated => _isWindowActivated;
     internal ScrollViewer HostScrollViewer => WorkspaceScroll;
     internal string ActiveTabKey => _activeTab;
     internal IShellPage? CurrentShellPage => ContentFrame.Content as IShellPage;
@@ -111,8 +115,17 @@ public sealed partial class MainWindow : Window {
     public MainWindow(DartController ctrl, Action onCloseToTrayRequested, string? initialTab = null) {
         (_ctrl, _onCloseToTrayRequested, _dispatcher) = (ctrl, onCloseToTrayRequested, DispatcherQueue);
         App.CurrentApp.RegisterActiveMainWindow(this); InitializeComponent();
+        ApplySafeSystemBackdrop();
         ExtendsContentIntoTitleBar = true; SetTitleBar(AppTitleBar);
         AppTitleBar.Subtitle = $"v{AppConstants.AppVersion}";
+        Activated += (_, e) => {
+            var active = e.WindowActivationState != WindowActivationState.Deactivated;
+            _isWindowActivated = active;
+            if (active && IsLive) {
+                _isSessionDisconnectedOrLocked = false;
+                App.CurrentApp.ReevaluateDisplayState(sessionActive: true);
+            }
+        };
         for (var i = 0; i < 9; i++) {
             var tab = i < 8 ? Tabs[i].Key : "settings";
             var acc = new KeyboardAccelerator { Key = i < 8 ? VK.Number1 + i : (VK)188, Modifiers = VKM.Control };
@@ -268,10 +281,11 @@ public sealed partial class MainWindow : Window {
     private void OnContentFrameNavigated(object sender, NavigationEventArgs e) {
         _activeTab = (e.Content as IShellPage)?.TabKey ?? "dashboard";
         AppTitleBar.IsBackButtonEnabled = ContentFrame.CanGoBack; _suppressNavEvent = true;
-        if (FindTabIndex(_activeTab) is >= 0 and var navIdx && !ReferenceEquals(MainNav.SelectedItem, _navItems[navIdx]))
-            MainNav.SelectedItem = _navItems[navIdx];
-        _suppressNavEvent = false; ResetScrollTop();
-        ApplyStaticLabels(_ctrl.Store.CurrentLanguage);
+        try {
+            if (FindTabIndex(_activeTab) is >= 0 and var navIdx && !ReferenceEquals(MainNav.SelectedItem, _navItems[navIdx]))
+                MainNav.SelectedItem = _navItems[navIdx];
+        } finally { _suppressNavEvent = false; }
+        ResetScrollTop(); ApplyStaticLabels(_ctrl.Store.CurrentLanguage);
         DispatcherQueue.TryEnqueue(() => { if (IsLive) _ = RefreshShellAndActiveTabAsync(); });
     }
     private void OnContentFrameNavigationFailed(object s, NavigationFailedEventArgs e) {
@@ -439,8 +453,9 @@ public sealed partial class MainWindow : Window {
     }
     private void StopShellTimers() {
         _boundsSaveTimer?.Stop(); _reflowTimer?.Stop();
-        _snapBridgeSyncTimer?.Stop(); _logCoalesceTimer?.Stop();
-        _toastTimer?.Stop(); Volatile.Write(ref _logCoalescePending, 0);
+        _snapBridgeSyncTimer?.Stop(); _sessionReconnectTimer?.Stop();
+        _logCoalesceTimer?.Stop(); _toastTimer?.Stop();
+        Volatile.Write(ref _logCoalescePending, 0);
     }
     private void ClearContentFrame(bool restoreCacheSize) {
         var prev = ContentFrame.CacheSize; (ContentFrame.CacheSize, ContentFrame.Content) = (0, null);
@@ -528,10 +543,13 @@ public sealed partial class MainWindow : Window {
     }
     public void ActivateInitial() { _isHiddenInTray = false; ActivateInitialOrRestoreCommon(EnsureHwnd(), W32.SW_SHOWNORMAL); }
     public void HideToTray() {
-        _isHiddenInTray = true; SuspendForegroundUiForBackground(focusRoot: true);
+        _isHiddenInTray = true; _isWindowActivated = false;
+        (_inSizeMove, _pendingMonitorClampAfterDrag) = (false, false);
+        SuspendForegroundUiForBackground(focusRoot: true);
         var h = EnsureHwnd();
         (_wasMaximizedBeforeHide, _wasArrangedBeforeHide) = (h != 0 && W32.IsZoomed(h), h != 0 && W32.TryIsWindowArranged(h));
-        _snapBridgeSyncTimer?.Stop(); ResetCaptionButtonHoverState(h, false);
+        _snapBridgeSyncTimer?.Stop(); _sessionReconnectTimer?.Stop();
+        ResetCaptionButtonHoverState(h, false);
         W32.ShowWindow(h, W32.SW_HIDE);
     }
     private static void ResetCaptionButtonHoverState(nint hwnd, bool repaintFrame) {
@@ -562,12 +580,14 @@ public sealed partial class MainWindow : Window {
     }
     public void RestoreAndActivate(string? requestedTab = null) {
         bool wasDeep = _isDeepSleeping || ContentFrame.Content == null, needsReconcile = _pendingDisplayReconcileOnRestore;
-        _pendingDisplayReconcileOnRestore = _isDeepSleeping = _isHiddenInTray = false;
+        _pendingDisplayReconcileOnRestore = _isDeepSleeping = _isHiddenInTray = _isSessionDisconnectedOrLocked = false;
         var hwnd = EnsureHwnd(); bool wasMax = _wasMaximizedBeforeHide, wasArr = _wasArrangedBeforeHide;
         _wasMaximizedBeforeHide = _wasArrangedBeforeHide = false;
+        ApplySafeSystemBackdrop();
         var skipClamp = wasMax || wasArr || W32.IsZoomed(hwnd) || W32.TryIsWindowArranged(hwnd);
         if (!skipClamp) ReconcileRestoredWindowBounds(clampPosition: needsReconcile);
         ActivateInitialOrRestoreCommon(hwnd, W32.IsIconic(hwnd) ? W32.SW_RESTORE : (wasMax ? W32.SW_SHOWMAXIMIZED : W32.SW_SHOW));
+        App.CurrentApp.ReevaluateDisplayState(sessionActive: true);
         RawProfileEditorWindow.TryActivateActive();
         if (!string.IsNullOrWhiteSpace(requestedTab) && !AppDialogs.IsDialogOpen) NavigateToTab(requestedTab, isInitial: wasDeep);
         else if (wasDeep) {
@@ -596,6 +616,9 @@ public sealed partial class MainWindow : Window {
         if (_highContrastSubscribed) TryIgnore(() => _a11ySettings.HighContrastChanged -= OnHighContrastChanged);
         if (_xamlRootSubscribed && RootGrid.XamlRoot is { } xr) TryIgnore(() => xr.Changed -= OnXamlRootChanged);
         _highContrastSubscribed = _xamlRootSubscribed = false;
+        if (_wtsRegistered && _hwnd != 0) {
+            _wtsRegistered = false; TryIgnore(() => W32.WTSUnRegisterSessionNotification(_hwnd));
+        }
         if (_subclassInstalled && _hwnd != 0) {
             SubclassedWindows.TryRemove(_hwnd, out _); _subclassInstalled = false;
             TryIgnore(() => { unsafe { W32.RemoveWindowSubclass(_hwnd, &NativeWindowSubclassProc, DpiSubclassId); } });
@@ -618,16 +641,30 @@ public sealed partial class MainWindow : Window {
         _hwnd != 0 && !(checkPreHide && (_wasMaximizedBeforeHide || _wasArrangedBeforeHide)) &&
         !W32.IsZoomed(_hwnd) && !W32.IsIconic(_hwnd) && !W32.TryIsWindowArranged(_hwnd) &&
         AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored };
-    private bool SyncRasterizationScaleAndTitleBar(XamlRoot? xamlRoot) {
+    private void ApplySafeSystemBackdrop() {
+        try {
+            var useMica = MicaController.IsSupported() && W32.GetSystemMetrics(W32.SM_REMOTESESSION) == 0;
+            if (useMica) {
+                if (SystemBackdrop is not MicaBackdrop) SystemBackdrop = new MicaBackdrop { Kind = MicaKind.Base };
+            } else if (SystemBackdrop != null) SystemBackdrop = null;
+        } catch (Exception ex) {
+            SystemBackdrop = null; _ctrl.Core.AppendGuiLog($"SystemBackdrop update skipped: {ex.Message}");
+        }
+    }
+    private bool SyncRasterizationScale(XamlRoot? xamlRoot) {
         if (xamlRoot == null || Abs(xamlRoot.RasterizationScale - _lastRasterizationScale) <= 0.005) return false;
-        _lastRasterizationScale = xamlRoot.RasterizationScale;
-        TryIgnore(() => SetTitleBar(AppTitleBar)); return true;
+        _lastRasterizationScale = xamlRoot.RasterizationScale; return true;
     }
 
     [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static unsafe nint NativeWindowSubclassProc(nint hWnd, uint uMsg, nuint wParam, nint lParam, nuint uId, nuint refData) {
         if (uMsg == W32.WM_NCDESTROY) {
-            if (SubclassedWindows.TryRemove(hWnd, out var closing)) closing._subclassInstalled = false;
+            if (SubclassedWindows.TryRemove(hWnd, out var closing)) {
+                closing._subclassInstalled = false;
+                if (closing._wtsRegistered) {
+                    closing._wtsRegistered = false; W32.WTSUnRegisterSessionNotification(hWnd);
+                }
+            }
             W32.RemoveWindowSubclass(hWnd, &NativeWindowSubclassProc, uId);
             return W32.DefSubclassProc(hWnd, uMsg, wParam, lParam);
         }
@@ -642,6 +679,8 @@ public sealed partial class MainWindow : Window {
             unsafe { _subclassInstalled = W32.SetWindowSubclass(_hwnd, &NativeWindowSubclassProc, DpiSubclassId, 0); }
             if (!_subclassInstalled) SubclassedWindows.TryRemove(_hwnd, out _);
         }
+        if (_hwnd != 0 && !_wtsRegistered)
+            _wtsRegistered = W32.WTSRegisterSessionNotification(_hwnd, W32.NOTIFY_FOR_THIS_SESSION);
         AppWindow.Title = AppConstants.AppName;
         if (Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico") is var ico && File.Exists(ico)) AppWindow.SetIcon(ico);
         if (!_ctrl.IsCustomDataDirectory && TryLoadWindowBounds(out var sx, out var sy, out var sLw, out var sLh) &&
@@ -700,13 +739,36 @@ public sealed partial class MainWindow : Window {
                     var clamp = _pendingMonitorClampAfterDrag; (_inSizeMove, _pendingMonitorClampAfterDrag) = (false, false);
                     var resExit = Def();
                     _dispatcher.TryEnqueue(() => FinishExitSizeMove(clamp)); return resExit;
+                case W32.WM_CANCELMODE:
+                case W32.WM_CAPTURECHANGED:
+                    (_inSizeMove, _pendingMonitorClampAfterDrag) = (false, false); break;
+                case W32.WM_WTSSESSION_CHANGE:
+                    if (wParam is W32.WTS_REMOTE_DISCONNECT or W32.WTS_CONSOLE_DISCONNECT or W32.WTS_SESSION_LOCK) {
+                        _isSessionDisconnectedOrLocked = true; _pendingSessionReflowOnReconnect = true;
+                        (_inSizeMove, _pendingMonitorClampAfterDrag) = (false, false);
+                        _dispatcher.TryEnqueue(() => {
+                            _reflowTimer?.Stop(); _snapBridgeSyncTimer?.Stop();
+                            _boundsSaveTimer?.Stop(); _sessionReconnectTimer?.Stop();
+                            App.CurrentApp.ReevaluateDisplayState(sessionActive: false);
+                        });
+                    } else if (wParam is W32.WTS_REMOTE_CONNECT or W32.WTS_CONSOLE_CONNECT or W32.WTS_SESSION_UNLOCK) {
+                        _isSessionDisconnectedOrLocked = false;
+                        (_inSizeMove, _pendingMonitorClampAfterDrag) = (false, false);
+                        _dispatcher.TryEnqueue(HandleSessionReconnectOrUnlock);
+                    }
+                    break;
                 case W32.WM_DISPLAYCHANGE:
                 case W32.WM_SETTINGCHANGE when wParam == W32.SPI_SETWORKAREA:
                     var resDisp = Def();
-                    if (_isHiddenInTray) _pendingDisplayReconcileOnRestore = true;
-                    else _dispatcher.TryEnqueue(() => ScheduleCrossMonitorReflow(true, true, true));
+                    if (_isSessionDisconnectedOrLocked) _pendingSessionReflowOnReconnect = true;
+                    else if (_isHiddenInTray) _pendingDisplayReconcileOnRestore = true;
+                    else _dispatcher.TryEnqueue(() => {
+                        if (uMsg == W32.WM_DISPLAYCHANGE) App.CurrentApp.ReevaluateDisplayState(sessionActive: false);
+                        ScheduleCrossMonitorReflow(true, true, true);
+                    });
                     return resDisp;
                 case W32.WM_DPICHANGED when lParam != 0:
+                    if (_isSessionDisconnectedOrLocked) { _pendingSessionReflowOnReconnect = true; break; }
                     var newDpi = (uint)(wParam & 0xFFFF); W32.RECT sug;
                     unsafe { sug = *(W32.RECT*)lParam; }
                     var hasW = TryGetMonitorWorkRect(W32.MonitorFromRect(ref sug, W32.MONITOR_DEFAULTTONEAREST), out var tw);
@@ -720,9 +782,32 @@ public sealed partial class MainWindow : Window {
         return Def();
     }
 
+    private void HandleSessionReconnectOrUnlock() {
+        if (_allowRealDestroy) return;
+        ApplySafeSystemBackdrop(); App.CurrentApp.ReevaluateDisplayState(sessionActive: true);
+        if (_isHiddenInTray) {
+            if (_pendingSessionReflowOnReconnect) _pendingDisplayReconcileOnRestore = true;
+            return;
+        }
+        RestartOneShotTimer(ref _sessionReconnectTimer, TimeSpan.FromMilliseconds(250), () => {
+            if (!IsLive || _isSessionDisconnectedOrLocked) return;
+            _pendingSessionReflowOnReconnect = false;
+            ApplySafeSystemBackdrop(); App.CurrentApp.ReevaluateDisplayState(sessionActive: true);
+            if (_hwnd != 0 && !W32.IsIconic(_hwnd)) {
+                TryIgnore(() => {
+                    W32.SetWindowPos(_hwnd, 0, 0, 0, 0, 0, SwpFrameChanged);
+                    W32.RedrawWindow(_hwnd, 0, 0, W32.RDW_FRAME | W32.RDW_INVALIDATE);
+                });
+            }
+            if (!_inSizeMove) ReconcileRestoredWindowBounds(clampPosition: true);
+            ApplyFullLayoutReflow(forcePageRelayout: true);
+            _ = RefreshShellAndActiveTabAsync(forceImmediate: true);
+        });
+    }
     private void FinishExitSizeMove(bool clamp) { ScheduleCrossMonitorReflow(clamp, false, clamp); EnsureXamlBridgeMatchesClientRect(false); }
     private void ReconcileAfterDpiChanged(uint newDpi, RectInt32? fallbackWork) {
         if (_allowRealDestroy || _hwnd == 0) return;
+        if (_isSessionDisconnectedOrLocked) { _pendingSessionReflowOnReconnect = true; return; }
         TryIgnore(() => {
             var eff = W32.GetDpiForWindow(_hwnd); _lastWindowDpi = eff > 0 ? eff : (newDpi > 0 ? newDpi : 96u);
             if (!IsHiddenInTray) ReconcileRestoredWindowBounds(!_inSizeMove, fallbackWork, useLogicalDpiSize: true);
@@ -731,11 +816,15 @@ public sealed partial class MainWindow : Window {
         ScheduleCrossMonitorReflow(false, false, forcePageRelayout: true, resyncBridge: true);
     }
     private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) {
-        if (SyncRasterizationScaleAndTitleBar(sender)) ScheduleCrossMonitorReflow(!_inSizeMove, !_inSizeMove, true, true);
+        if (_isSessionDisconnectedOrLocked) { _pendingSessionReflowOnReconnect = true; return; }
+        if (SyncRasterizationScale(sender)) ScheduleCrossMonitorReflow(!_inSizeMove, !_inSizeMove, true, true);
         else { ApplyResponsiveShellMetrics(sender.Size.Width, sender.Size.Height); NotifyActivePageViewport(); }
     }
     private void ScheduleCrossMonitorReflow(bool clampWork, bool clampPos, bool forcePageRelayout, bool resyncBridge = false) {
-        if (!IsLive) return;
+        if (!IsLive || _isSessionDisconnectedOrLocked) {
+            if (_isSessionDisconnectedOrLocked) _pendingSessionReflowOnReconnect = true;
+            return;
+        }
         if (resyncBridge) _needsBridgeSizeResync = true;
         if (clampWork && !_inSizeMove) ReconcileRestoredWindowBounds(clampPos);
         ApplyFullLayoutReflow(forcePageRelayout);
@@ -743,38 +832,32 @@ public sealed partial class MainWindow : Window {
         RestartOneShotTimer(ref _reflowTimer, TimeSpan.FromMilliseconds(120), () => {
             bool doForce = _pendingForceReflow, doClamp = _pendingClampReflow, doResync = _needsBridgeSizeResync;
             _pendingForceReflow = _pendingClampReflow = _needsBridgeSizeResync = false;
-            if (!IsLive) return;
+            if (!IsLive || _isSessionDisconnectedOrLocked) return;
             if (doClamp && !_inSizeMove) ReconcileRestoredWindowBounds(false);
-            if (doResync && !_inSizeMove) {
-                if (_hwnd != 0 && W32.IsZoomed(_hwnd)) TryIgnore(() => W32.SetWindowPos(_hwnd, 0, 0, 0, 0, 0, SwpFrameChanged));
-                EnsureXamlBridgeMatchesClientRect(forceWmSize: true);
-            } else ApplyFullLayoutReflow(doForce);
+            if (doResync && !_inSizeMove) EnsureXamlBridgeMatchesClientRect(forceResync: true);
+            else ApplyFullLayoutReflow(doForce);
         });
     }
 
-    private void EnsureXamlBridgeMatchesClientRect(bool forceWmSize) {
-        if (!IsLive || _hwnd == 0 || W32.IsIconic(_hwnd)) return;
-        TryIgnore(() => {
+    private void EnsureXamlBridgeMatchesClientRect(bool forceResync) {
+        if (!IsLive || _isSessionDisconnectedOrLocked || _hwnd == 0 || W32.IsIconic(_hwnd)) return;
+        try {
             if (!W32.GetClientRect(_hwnd, out var cr) || cr.Right <= 0 || cr.Bottom <= 0) return;
             var s = RootGrid.XamlRoot?.RasterizationScale is > 0 ? RootGrid.XamlRoot.RasterizationScale : DpiScale();
             var bridge = W32.FindWindowExW(_hwnd, 0, "Microsoft.UI.Content.DesktopChildSiteBridge", null);
             var brOff = bridge != 0 && W32.GetClientRect(bridge, out var br)
                 && (Abs(br.Right - cr.Right) > 2 || Abs(br.Bottom - cr.Bottom) > 2);
-            if (!forceWmSize && !brOff && Abs(RootGrid.ActualWidth * s - cr.Right) <= 2.5
+            if (!forceResync && !brOff && Abs(RootGrid.ActualWidth * s - cr.Right) <= 2.5
                 && Abs(RootGrid.ActualHeight * s - cr.Bottom) <= 2.5) return;
-            const uint swp = W32.SWP_NOZORDER | W32.SWP_NOACTIVATE;
-            if (bridge != 0) W32.SetWindowPos(bridge, 0, 0, 0, cr.Right, cr.Bottom, swp);
-            if (W32.FindWindowExW(_hwnd, 0, "InputNonClientPointerSource", null) is not 0 and var nc)
-                W32.SetWindowPos(nc, 0, 0, 0, cr.Right, cr.Bottom, swp);
-            W32.SendMessageW(_hwnd, W32.WM_SIZE, W32.IsZoomed(_hwnd) ? W32.SIZE_MAXIMIZED : W32.SIZE_RESTORED,
-                (nint)(((cr.Bottom & 0xFFFF) << 16) | (cr.Right & 0xFFFF)));
-            TryIgnore(() => SetTitleBar(AppTitleBar)); ApplyFullLayoutReflow(forcePageRelayout: true);
-        });
+            W32.SetWindowPos(_hwnd, 0, 0, 0, 0, 0, SwpFrameChanged);
+            W32.RedrawWindow(_hwnd, 0, 0, W32.RDW_FRAME | W32.RDW_INVALIDATE);
+            ApplyFullLayoutReflow(forcePageRelayout: true);
+        } catch (Exception ex) { _ctrl.Core.AppendGuiLog($"Window layout resync error: {ex.Message}"); }
     }
     private void ApplyFullLayoutReflow(bool forcePageRelayout) {
-        if (!IsLive) return;
-        TryIgnore(() => {
-            SyncRasterizationScaleAndTitleBar(RootGrid.XamlRoot);
+        if (!IsLive || _isSessionDisconnectedOrLocked) return;
+        try {
+            SyncRasterizationScale(RootGrid.XamlRoot);
             double lw = RootGrid.ActualWidth > 0 ? RootGrid.ActualWidth : (RootGrid.XamlRoot?.Size.Width ?? 0),
                 lh = RootGrid.ActualHeight > 0 ? RootGrid.ActualHeight : (RootGrid.XamlRoot?.Size.Height ?? 0);
             if (lw <= 0 && _hwnd != 0) { var s = DpiScale(); (lw, lh) = (AppWindow.Size.Width / s, AppWindow.Size.Height / s); }
@@ -787,7 +870,7 @@ public sealed partial class MainWindow : Window {
             foreach (FrameworkElement el in (FrameworkElement[])[AppTitleBar, WorkspaceScroll, ContentFrame, RootGrid])
                 el.InvalidateMeasure();
             RootGrid.UpdateLayout(); NotifyActivePageViewport(forceRelayout: forcePageRelayout);
-        });
+        } catch (Exception ex) { _ctrl.Core.AppendGuiLog($"Layout reflow error: {ex.Message}"); }
     }
     private void ReconcileRestoredWindowBounds(bool clampPosition, RectInt32? fallbackWork = null, bool useLogicalDpiSize = false) {
         if (_allowRealDestroy || !IsNormalRestoredState()) return;
@@ -826,6 +909,7 @@ public sealed partial class MainWindow : Window {
     }
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args) {
         if (!IsLive || (!args.DidSizeChange && !args.DidPositionChange)) return;
+        if (_isSessionDisconnectedOrLocked) { _pendingSessionReflowOnReconnect = true; return; }
         var curDpi = CurrentDpi(); var dpiChanged = curDpi != _lastWindowDpi;
         TryIgnore(() => {
             if (DisplayArea.GetFromWindowId(sender.Id, DisplayAreaFallback.Primary) is not { } area) return;
@@ -865,7 +949,7 @@ public sealed partial class MainWindow : Window {
         } catch { return false; }
     }
     private void SaveWindowBoundsNow() {
-        if (_ctrl.IsCustomDataDirectory || !IsNormalRestoredState(checkPreHide: true)) return;
+        if (_ctrl.IsCustomDataDirectory || _isSessionDisconnectedOrLocked || !IsNormalRestoredState(checkPreHide: true)) return;
         TryIgnore(() => {
             var (pos, sz, dpi) = (AppWindow.Position, AppWindow.Size, (int)CurrentDpi());
             int ew = (int)Round(sz.Width / (dpi / 96.0)), eh = (int)Round(sz.Height / (dpi / 96.0));

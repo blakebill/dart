@@ -145,7 +145,10 @@ public static partial class AppDialogs {
             Checked += (_, _) => { if (!_suppress && _sid.Length > 0) onToggled(_sid, true); };
             Unchecked += (_, _) => { if (!_suppress && _sid.Length > 0) onToggled(_sid, false); };
         }
-        public void Bind(UwpAppItem it, bool on) { (_suppress, _sid, Content, IsChecked) = (true, it.Sid, it.Name, on); _suppress = false; }
+        public void Bind(UwpAppItem it, bool on) {
+            _suppress = true;
+            try { (_sid, Content, IsChecked) = (it.Sid, it.Name, on); } finally { _suppress = false; }
+        }
     }
 
     public static async Task ShowUwpLoopbackDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {

@@ -17,8 +17,9 @@ public partial class App : Application {
     private readonly bool _cliHidden, _uiSelfTestMode;
     private readonly EventWaitHandle? _showWindowEvent;
     private readonly string? _initialTab, _uiSelfTestReportPath;
-    private readonly Lock _unhandledLock = new();
+    private readonly Lock _unhandledLock = new(), _powerLock = new();
     private readonly List<string> _recordedUnhandledExceptions = [];
+    private readonly Queue<long> _xamlExceptionTicks = new();
     private DispatcherQueue? _dispatcher;
     private SystemTrayIcon? _tray;
     private MainWindow? _mainWindow;
@@ -50,6 +51,12 @@ public partial class App : Application {
             Path.Combine(Controller.Store.RootDirectory, "ui-crash.log"), $"[{DateTimeOffset.Now:O}] [{source}] {detail}\n"));
     }
 
+    private static bool HasFatalGraphicsOrWinUiError(Exception? ex) {
+        for (var cur = ex; cur != null; cur = cur.InnerException)
+            if (unchecked((uint)cur.HResult) is 0x887A0005u or 0x887A0006u or 0x887A0007u or 0x80000013u) return true;
+        return false;
+    }
+
     public App(bool cliHidden, EventWaitHandle? showWindowEvent, string? customDataDir = null,
         string? initialTab = null, bool uiSelfTestMode = false, string? uiSelfTestReportPath = null) {
         (_cliHidden, _showWindowEvent, _initialTab, _uiSelfTestMode, _uiSelfTestReportPath) =
@@ -58,9 +65,30 @@ public partial class App : Application {
         Controller = new DartController(customDataDir);
         InitializeComponent();
         UnhandledException += (_, e) => {
-            var detail = e.Exception?.ToString() ?? e.Message; RecordUnhandled("Xaml", detail, writeLog: true);
+            var ex = e.Exception;
+            var hrHex = $"0x{unchecked((uint)(ex?.HResult ?? 0)):X8}";
+            var detail = ex != null ? $"HRESULT={hrHex} {ex}" : $"HRESULT={hrHex} {e.Message}";
+            RecordUnhandled("Xaml", detail, writeLog: true);
             Debug.WriteLine($"[Dart UI Exception] {detail}"); Console.Error.WriteLine($"[Dart UI Exception] {detail}");
-            Controller.Core.AppendGuiLog($"Unhandled UI exception: {e.Message}"); e.Handled = true;
+            Controller.Core.AppendGuiLog($"Unhandled UI exception ({hrHex}): {e.Message}");
+            bool isStorm;
+            var now = Environment.TickCount64;
+            lock (_unhandledLock) {
+                _xamlExceptionTicks.Enqueue(now);
+                while (_xamlExceptionTicks.Count > 0 && now - _xamlExceptionTicks.Peek() > 10_000)
+                    _xamlExceptionTicks.Dequeue();
+                isStorm = _xamlExceptionTicks.Count >= 5;
+            }
+            var fatalHr = HasFatalGraphicsOrWinUiError(ex);
+            if ((fatalHr || isStorm) && !_uiSelfTestMode) {
+                var reason = fatalHr ? $"fatal WinUI/DXGI error ({hrHex})" : "unhandled UI exception storm (>=5 in 10s)";
+                RecordUnhandled("XamlFatal", $"Terminating due to {reason}", writeLog: true);
+                Controller.Core.AppendGuiLog($"Fatal UI failure ({reason}); ending session cleanly.");
+                Controller.EmergencySessionEnd(isCrash: false);
+                e.Handled = false;
+                return;
+            }
+            e.Handled = true;
         };
         AppDomain.CurrentDomain.UnhandledException += (_, e) => {
             if (e.ExceptionObject is Exception ex) RecordUnhandled("AppDomain", ex.ToString(), writeLog: true);
@@ -218,17 +246,32 @@ public partial class App : Application {
         Volatile.Write(ref _lastCompactedManagedBytes, GC.GetTotalMemory(false));
         if (emptyWorkingSet) Win32Native.SetProcessWorkingSetSize(Win32Native.GetCurrentProcess(), -1, -1);
     });
-    private void EvaluatePowerWorkloads() => TryIgnore(() => {
-        var displayOff = PowerManager.DisplayStatus == DisplayStatus.Off;
-        var lowPower = PowerManager.EnergySaverStatus == EnergySaverStatus.On
-            || (PowerManager.PowerSourceKind == PowerSourceKind.DC
-                && PowerManager.BatteryStatus == BatteryStatus.Discharging && PowerManager.RemainingChargePercent < 25);
-        var wasOff = _isDisplayOff; Controller.SetPowerSavingState(displayOff, lowPower);
-        if (displayOff != _isDisplayOff || lowPower != _isLowPowerState) {
-            (_isDisplayOff, _isLowPowerState) = (displayOff, lowPower);
-            _dispatcher?.TryEnqueue(() => PowerStateChanged?.Invoke());
+    public void ReevaluateDisplayState(bool sessionActive = false) => EvaluatePowerWorkloads(sessionActive);
+    private void EvaluatePowerWorkloads(bool sessionActive = false) => TryIgnore(() => {
+        bool displayOff = false, lowPower = false;
+        TryIgnore(() => {
+            displayOff = PowerManager.DisplayStatus == DisplayStatus.Off;
+            lowPower = PowerManager.EnergySaverStatus == EnergySaverStatus.On
+                || (PowerManager.PowerSourceKind == PowerSourceKind.DC
+                    && PowerManager.BatteryStatus == BatteryStatus.Discharging
+                    && PowerManager.RemainingChargePercent < 25);
+        });
+        var win = _mainWindow;
+        var isRemote = Win32Native.GetSystemMetrics(Win32Native.SM_REMOTESESSION) != 0;
+        var connected = win == null ? sessionActive : !win.IsSessionDisconnectedOrLocked;
+        var windowVisible = win is { IsHiddenInTray: false };
+        if (displayOff && windowVisible && connected && (sessionActive || isRemote || win!.IsWindowActivated))
+            displayOff = false;
+        bool changed, compactNow;
+        lock (_powerLock) {
+            var wasOff = _isDisplayOff;
+            Controller.SetPowerSavingState(displayOff, lowPower);
+            changed = displayOff != _isDisplayOff || lowPower != _isLowPowerState;
+            if (changed) (_isDisplayOff, _isLowPowerState) = (displayOff, lowPower);
+            compactNow = displayOff && !wasOff && !IsQuitting && IsHiddenOrSleeping;
         }
-        if (displayOff && !wasOff && !IsQuitting && IsHiddenOrSleeping) ScheduleDebouncedBackgroundCompaction(2500);
+        if (changed) _dispatcher?.TryEnqueue(() => PowerStateChanged?.Invoke());
+        if (compactNow) ScheduleDebouncedBackgroundCompaction(2500);
     });
     private async Task<bool> TryBeginShutdownAsync(string logPrefix, bool disposeTrayEarly) {
         if (Interlocked.Exchange(ref _isQuitting, 1) != 0) return false;

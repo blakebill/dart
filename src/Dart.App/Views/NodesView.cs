@@ -397,14 +397,16 @@ public sealed partial class NodesView : ShellPageBase {
         var regKey = $"{lang}|{allNodes.Count}|{_activeRegionFilter}|{string.Join(';', regions.Select(static r => $"{r.Code}:{r.Count}"))}";
         if (regKey != _lastRegionBarKey || _regionSelectorBar.Items.Count == 0) {
             (_lastRegionBarKey, _suppressRegionEvent) = (regKey, true);
-            _regionSelectorBar.Items.Clear();
-            var sel = new SelectorBarItem { Text = en ? $"All ({allNodes.Count})" : $"全部 ({allNodes.Count})", Tag = "ALL", FontSize = 14 };
-            _regionSelectorBar.Items.Add(sel);
-            foreach (var reg in regions) {
-                var rItem = new SelectorBarItem { Text = $"{reg.Label} ({reg.Count})", Tag = reg.Code, FontSize = 14 };
-                if (_activeRegionFilter == reg.Code) sel = rItem; _regionSelectorBar.Items.Add(rItem);
-            }
-            (_regionSelectorBar.SelectedItem, _suppressRegionEvent) = (sel, false);
+            try {
+                _regionSelectorBar.Items.Clear();
+                var sel = new SelectorBarItem { Text = en ? $"All ({allNodes.Count})" : $"全部 ({allNodes.Count})", Tag = "ALL", FontSize = 14 };
+                _regionSelectorBar.Items.Add(sel);
+                foreach (var reg in regions) {
+                    var rItem = new SelectorBarItem { Text = $"{reg.Label} ({reg.Count})", Tag = reg.Code, FontSize = 14 };
+                    if (_activeRegionFilter == reg.Code) sel = rItem; _regionSelectorBar.Items.Add(rItem);
+                }
+                _regionSelectorBar.SelectedItem = sel;
+            } finally { _suppressRegionEvent = false; }
         }
         SetVis(_regionBarCard, regions.Count > 1); (_lastStatus, _lastLang) = (st, lang);
         var smartRegions = AppStore.NormalizeSmartRegions(settings.SmartRegions);

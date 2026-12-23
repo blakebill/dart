@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -118,7 +119,10 @@ internal sealed partial class RawProfileEditorWindow : Window {
         nint ownerHwnd, string title, string initialRaw, bool isDark, bool isEn, Func<string, Task<string?>> onSaveAsync,
         string? saveButtonText = null, string? footerHint = null) {
         (_ownerHwnd, _isEn, _onSaveAsync) = (ownerHwnd, isEn, onSaveAsync);
-        SystemBackdrop = new MicaBackdrop { Kind = Microsoft.UI.Composition.SystemBackdrops.MicaKind.Base };
+        TryIgnore(() => {
+            if (MicaController.IsSupported() && W32.GetSystemMetrics(W32.SM_REMOTESESSION) == 0)
+                SystemBackdrop = new MicaBackdrop { Kind = MicaKind.Base };
+        });
         (Title, ExtendsContentIntoTitleBar) = (title, true);
         _lines = [.. SubSvc.NormalizeEditorLineEndings(initialRaw).Split('\n')];
         if (_lines.Count == 0) _lines.Add("");
@@ -280,38 +284,41 @@ internal sealed partial class RawProfileEditorWindow : Window {
     }
     private void OnEditorXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) {
         if (_closing || Abs(sender.RasterizationScale - _lastRasterScale) <= 0.005) return;
-        _lastRasterScale = sender.RasterizationScale; TryIgnore(() => SetTitleBar(_titleBar));
+        _lastRasterScale = sender.RasterizationScale;
         (_lastMeasuredText, _caretCache) = ("", (-1, -1, -1, -1, -1));
         MeasureCharPx(); RenderViewport(force: true);
     }
-    private void ConfigureWindowChromeAndBounds(string title, bool isDark) => TryIgnore(() => {
-        _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this); AppWindow.Title = title;
-        if (Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico") is var ico && File.Exists(ico)) AppWindow.SetIcon(ico);
-        if (AppWindow.Presenter is OverlappedPresenter p) (p.IsResizable, p.IsMaximizable, p.IsMinimizable) = (true, true, false);
-        ApplyTitleBarButtonColors(AppWindow, isDark);
-        static double ScaleOf(nint h) => Max(96u, h != 0 ? W32.GetDpiForWindow(h) : W32.GetDpiForSystem()) / 96.0;
-        var scale = ScaleOf(_ownerHwnd); W32.RECT ow = default;
-        var hasOwner = _ownerHwnd != 0 && W32.GetWindowRect(_ownerHwnd, out ow);
-        var owR = new RectInt32(ow.Left, ow.Top, Max(1, ow.Right - ow.Left), Max(1, ow.Bottom - ow.Top));
-        var work = (hasOwner ? DisplayArea.GetFromRect(owR, DisplayAreaFallback.Primary)
-            : DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary))?.WorkArea ?? new RectInt32(0, 0, 1920, 1080);
-        var anchor = hasOwner ? owR : work;
-        void Center(double s) {
-            int pad = (int)Round(40 * s), w = Min((int)Round(880 * s), Max((int)Round(560 * s), work.Width - pad)),
-                h = Min((int)Round(640 * s), Max((int)Round(420 * s), work.Height - pad));
-            AppWindow.MoveAndResize(new(
-                Clamp(anchor.X + (anchor.Width - w) / 2, work.X, Max(work.X, work.X + work.Width - w)),
-                Clamp(anchor.Y + (anchor.Height - h) / 2, work.Y, Max(work.Y, work.Y + work.Height - h)), w, h));
-        }
-        Center(scale); if (_hwnd != 0 && ScaleOf(_hwnd) is var actual && Abs(actual - scale) > 0.01) Center(actual);
-        if (_hwnd != 0 && _ownerHwnd != 0) W32.SetWindowLongPtrW(_hwnd, W32.GWLP_HWNDPARENT, _ownerHwnd);
-        AppWindow.Closing += OnAppWindowClosing;
+    private void ConfigureWindowChromeAndBounds(string title, bool isDark) {
         Closed += (_, _) => {
             StopAndRestoreOwner(); _tcs.TrySetResult(false);
             if (_xamlRootSub && _rootGrid.XamlRoot is { } xr) TryIgnore(() => xr.Changed -= OnEditorXamlRootChanged);
             _xamlRootSub = false; if (_hwnd != 0) ActiveWindows.TryRemove(_hwnd, out _);
         };
-    });
+        _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        AppWindow.Closing += OnAppWindowClosing;
+        TryIgnore(() => {
+            AppWindow.Title = title;
+            if (Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico") is var ico && File.Exists(ico)) AppWindow.SetIcon(ico);
+            if (AppWindow.Presenter is OverlappedPresenter p) (p.IsResizable, p.IsMaximizable, p.IsMinimizable) = (true, true, false);
+            ApplyTitleBarButtonColors(AppWindow, isDark);
+            static double ScaleOf(nint h) => Max(96u, h != 0 ? W32.GetDpiForWindow(h) : W32.GetDpiForSystem()) / 96.0;
+            var scale = ScaleOf(_ownerHwnd); W32.RECT ow = default;
+            var hasOwner = _ownerHwnd != 0 && W32.GetWindowRect(_ownerHwnd, out ow);
+            var owR = new RectInt32(ow.Left, ow.Top, Max(1, ow.Right - ow.Left), Max(1, ow.Bottom - ow.Top));
+            var work = (hasOwner ? DisplayArea.GetFromRect(owR, DisplayAreaFallback.Primary)
+                : DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary))?.WorkArea ?? new RectInt32(0, 0, 1920, 1080);
+            var anchor = hasOwner ? owR : work;
+            void Center(double s) {
+                int pad = (int)Round(40 * s), w = Min((int)Round(880 * s), Max((int)Round(560 * s), work.Width - pad)),
+                    h = Min((int)Round(640 * s), Max((int)Round(420 * s), work.Height - pad));
+                AppWindow.MoveAndResize(new(
+                    Clamp(anchor.X + (anchor.Width - w) / 2, work.X, Max(work.X, work.X + work.Width - w)),
+                    Clamp(anchor.Y + (anchor.Height - h) / 2, work.Y, Max(work.Y, work.Y + work.Height - h)), w, h));
+            }
+            Center(scale); if (_hwnd != 0 && ScaleOf(_hwnd) is var actual && Abs(actual - scale) > 0.01) Center(actual);
+            if (_hwnd != 0 && _ownerHwnd != 0) W32.SetWindowLongPtrW(_hwnd, W32.GWLP_HWNDPARENT, _ownerHwnd);
+        });
+    }
     private void OnAppWindowClosing(AppWindow s, AppWindowClosingEventArgs e) { if (_saving) e.Cancel = true; else StopAndRestoreOwner(); }
     private void StopAndRestoreOwner() {
         (_closing, _imeComposing) = (true, false); _caretTimer?.Stop();
@@ -381,10 +388,11 @@ internal sealed partial class RawProfileEditorWindow : Window {
     }
     private void SyncBar(ScrollBar bar, ref (int Max, int Pos, int Page) st, int max, int pos, int page, int large) {
         _suppressBars = true;
-        if (max != st.Max || page != st.Page)
-            { (bar.Maximum, bar.ViewportSize, bar.LargeChange, st.Max, st.Page) = (max, page, large, max, page); SetVis(bar, max > 0); }
-        if (pos != st.Pos) (bar.Value, st.Pos) = (pos, pos);
-        _suppressBars = false;
+        try {
+            if (max != st.Max || page != st.Page)
+                { (bar.Maximum, bar.ViewportSize, bar.LargeChange, st.Max, st.Page) = (max, page, large, max, page); SetVis(bar, max > 0); }
+            if (pos != st.Pos) (bar.Value, st.Pos) = (pos, pos);
+        } finally { _suppressBars = false; }
     }
     private void RenderViewport(bool force = false) {
         EnsureRealizedRows(_visRows);

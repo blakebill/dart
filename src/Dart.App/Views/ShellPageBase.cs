@@ -39,11 +39,14 @@ public abstract partial class ShellPageBase : Page, IShellPage {
     protected void CopyWithToast(string text, string en, string zh) => UiKit.CopyTextWithToast(text, Ctrl, en, zh);
     protected bool IsInEntranceSettle => !App.CurrentApp.IsUiSelfTestMode && UiKit.AreAnimationsEnabled()
         && Environment.TickCount64 - Max(EnteredTick, SubTransitionTick) < UiKit.EntranceSettleWindowMs;
-    protected ShellPageBase() => SizeChanged += (_, e) => {
-        if (!Initialized || e.NewSize.Width <= 0) return;
-        if (LastViewportWidth > 0 && IsInEntranceSettle && Abs(e.NewSize.Width - LastViewportWidth) <= 20) return;
-        LastViewportWidth = e.NewSize.Width; DispatchWidth(e.NewSize.Width, false);
-    };
+    protected ShellPageBase() {
+        SizeChanged += (_, e) => {
+            if (!Initialized || e.NewSize.Width <= 0) return;
+            if (LastViewportWidth > 0 && IsInEntranceSettle && Abs(e.NewSize.Width - LastViewportWidth) <= 20) return;
+            LastViewportWidth = e.NewSize.Width; DispatchWidth(e.NewSize.Width, false);
+        };
+        Unloaded += (_, _) => DetachHostScroll();
+    }
     private void DispatchWidth(double width, bool force) { _widthHooks?.Invoke(width); OnResponsiveWidthChanged(width, force); }
     protected override void OnNavigatedTo(NavigationEventArgs e) {
         base.OnNavigatedTo(e);
@@ -65,7 +68,11 @@ public abstract partial class ShellPageBase : Page, IShellPage {
         if (w > 0) { LastViewportWidth = w; DispatchWidth(w, forceRelayout); }
         if (h > 0) { LastViewportHeight = h; OnViewportHeightChanged(h); }
     }
-    protected void SyncWidthIfChanged() { if (ActualWidth > 0 && Abs(ActualWidth - LastViewportWidth) > 0.5) DispatchWidth(ActualWidth, false); }
+    protected void SyncWidthIfChanged() {
+        if (ActualWidth > 0 && Abs(ActualWidth - LastViewportWidth) > 0.5) {
+            LastViewportWidth = ActualWidth; DispatchWidth(ActualWidth, false);
+        }
+    }
     protected void EnsureBuilt() {
         if (Initialized) return;
         (Ctrl, Shell, Initialized) = (Ctrl ?? App.CurrentApp.Controller, Shell ?? App.CurrentApp.MainShell!, true);
@@ -120,7 +127,9 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
     public void SetPollingActive(bool active, bool clearCache = false) {
         if (!Initialized || PollTimer == null) return;
         if (active) {
-            PauseCmd.IsChecked = false; PollTimer.Start();
+            PauseCmd.IsChecked = false;
+            if (Ctrl.Core.IsRunning && !Shell.IsHiddenInTray) PollTimer.Start();
+            else PollTimer.Stop();
             return;
         }
         RefreshSeq++; PollTimer.Stop();
@@ -142,8 +151,9 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
             if (PauseCmd.IsChecked != true) await RunSafe(() => RefreshLiveAsync(true));
         };
         ResetCmd.Click += (_, _) => {
-            (SuppressFilterEvents, SearchBox.Text) = (true, ""); onReset();
-            SuppressFilterEvents = false; onFilter();
+            SuppressFilterEvents = true;
+            try { SearchBox.Text = ""; onReset(); } finally { SuppressFilterEvents = false; }
+            onFilter();
         };
     }
     protected async Task RefreshLiveAsync(bool forceLive) {
@@ -151,7 +161,8 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
         var seq = ++RefreshSeq;
         if (!await WaitEntranceSettleAsync(seq, skip: forceLive || !HasInitialRender)) return;
         var lang = Lang; ApplyStaticLabels(lang);
-        if (!Ctrl.Core.IsRunning) { ApplyStoppedState(lang == "en"); return; }
+        if (!Ctrl.Core.IsRunning) { PollTimer?.Stop(); ApplyStoppedState(lang == "en"); return; }
+        if (PollTimer != null && !PollTimer.IsRunning && !Shell.IsHiddenInTray && PauseCmd.IsChecked != true) PollTimer.Start();
         if (PauseCmd.IsChecked == true && !forceLive) { ReapplyCachedSnapshot(lang == "en"); return; }
         await FetchAndApplyLiveAsync(seq, lang == "en");
     }

@@ -2417,6 +2417,15 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.NotNull(cliExe);
         Assert.True(File.Exists(cliExe!), $"Expected built dartctl.exe at {cliExe}");
 
+        var slnDir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (slnDir != null && !File.Exists(Path.Combine(slnDir.FullName, "Dart.sln"))) slnDir = slnDir.Parent;
+        Assert.NotNull(slnDir);
+        var deepAppDir = Path.Combine(slnDir!.FullName, "src", "Dart.App", "bin", "x64", "Release",
+            "net11.0-windows10.0.19041.0", "win-x64");
+        var deepCliExe = CliEnvironmentService.ResolveSourceCliExePath(deepAppDir);
+        Assert.NotNull(deepCliExe);
+        Assert.True(File.Exists(deepCliExe!), $"Expected built dartctl.exe from deep path, got {deepCliExe}");
+
         static async Task<(int Code, string Stdout)> RunCliAsync(string exe, string args, string? stdinPayload = null)
         {
             using var p = new System.Diagnostics.Process

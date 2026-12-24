@@ -8,8 +8,21 @@
     <NoWarn>$(NoWarn);xUnit1051</NoWarn>
   </PropertyGroup>
 
+  <PropertyGroup>
+    <_TestHostCliPlatform Condition="'$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">ARM64</_TestHostCliPlatform>
+    <_TestHostCliPlatform Condition="'$(_TestHostCliPlatform)' == ''">x64</_TestHostCliPlatform>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\..\src\Dart.Core\Dart.Core.csproj" />
+    <ProjectReference Include="..\..\src\Dart.Cli\Dart.Cli.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <Private>false</Private>
+      <CopyLocalSatelliteAssemblies>false</CopyLocalSatelliteAssemblies>
+      <ExcludeAssets>all</ExcludeAssets>
+      <SkipGetTargetFrameworkProperties>true</SkipGetTargetFrameworkProperties>
+      <SetPlatform Condition="'$(BuildingSolutionFile)' != 'true'">Platform=$(_TestHostCliPlatform)</SetPlatform>
+    </ProjectReference>
   </ItemGroup>
 
   <ItemGroup>

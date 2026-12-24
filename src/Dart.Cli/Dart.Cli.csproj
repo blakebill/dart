@@ -4,7 +4,7 @@
     <TargetFramework>net11.0</TargetFramework>
     <AssemblyName>dartctl</AssemblyName>
     <RootNamespace>Dart.Cli</RootNamespace>
-    <Platforms>x64;ARM64</Platforms>
+    <Platforms>AnyCPU;x64;ARM64</Platforms>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsAotCompatible>true</IsAotCompatible>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>

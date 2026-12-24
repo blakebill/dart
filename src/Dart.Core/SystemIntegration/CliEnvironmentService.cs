@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Dart.Core.Models;
@@ -21,15 +22,27 @@ public static class CliEnvironmentService {
         var root = Blank(baseDir) ? AppContext.BaseDirectory : baseDir.Trim();
         var direct = Combine(root, ControlConstants.CliBinaryName);
         if (File.Exists(direct) && !FileUtils.HasReparsePointInPath(direct)) return GetFullPath(direct);
+        var isArm = RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+        var (priArch, secArch) = isArm ? ("ARM64", "x64") : ("x64", "ARM64");
+        var (priRid, secRid) = isArm ? ("win-arm64", "win-x64") : ("win-x64", "win-arm64");
         var dir = new DirectoryInfo(root);
-        for (var i = 0; i < 6 && dir != null; i++, dir = dir.Parent) {
+        for (var i = 0; i < 10 && dir != null; i++, dir = dir.Parent) {
             if (!File.Exists(Combine(dir.FullName, "Dart.sln"))) continue;
+            var cliBin = Combine(dir.FullName, "src", "Dart.Cli", "bin");
             string[] devCands = [
-                Combine(dir.FullName, "src", "Dart.Cli", "bin", "x64", "Release", "net11.0", ControlConstants.CliBinaryName),
-                Combine(dir.FullName, "src", "Dart.Cli", "bin", "ARM64", "Release", "net11.0", ControlConstants.CliBinaryName),
-                Combine(dir.FullName, "src", "Dart.Cli", "bin", "Release", "net11.0", ControlConstants.CliBinaryName),
-                Combine(dir.FullName, "src", "Dart.Cli", "bin", "x64", "Debug", "net11.0", ControlConstants.CliBinaryName),
-                Combine(dir.FullName, "src", "Dart.Cli", "bin", "Debug", "net11.0", ControlConstants.CliBinaryName),
+                Combine(cliBin, priArch, "Release", "net11.0", priRid, ControlConstants.CliBinaryName),
+                Combine(cliBin, priArch, "Release", "net11.0", ControlConstants.CliBinaryName),
+                Combine(cliBin, "Release", "net11.0", priRid, ControlConstants.CliBinaryName),
+                Combine(cliBin, "Release", "net11.0", ControlConstants.CliBinaryName),
+                Combine(cliBin, priArch, "Debug", "net11.0", priRid, ControlConstants.CliBinaryName),
+                Combine(cliBin, priArch, "Debug", "net11.0", ControlConstants.CliBinaryName),
+                Combine(cliBin, "Debug", "net11.0", priRid, ControlConstants.CliBinaryName),
+                Combine(cliBin, "Debug", "net11.0", ControlConstants.CliBinaryName),
+                Combine(cliBin, secArch, "Release", "net11.0", secRid, ControlConstants.CliBinaryName),
+                Combine(cliBin, secArch, "Release", "net11.0", ControlConstants.CliBinaryName),
+                Combine(cliBin, secArch, "Debug", "net11.0", secRid, ControlConstants.CliBinaryName),
+                Combine(cliBin, secArch, "Debug", "net11.0", ControlConstants.CliBinaryName),
+                Combine(dir.FullName, "publish", "cli", ControlConstants.CliBinaryName),
             ];
             foreach (var c in devCands)
                 if (File.Exists(c) && !FileUtils.HasReparsePointInPath(c)) return GetFullPath(c);

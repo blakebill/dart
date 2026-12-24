@@ -397,6 +397,16 @@ public static partial class Win32Native {
         }
     }
 
+    public static string? TryGetCurrentUserSid() => Try(static () => {
+        using var id = WindowsIdentity.GetCurrent();
+        return id.User?.Value;
+    });
+
+    public static SecurityIdentifier? TryGetCurrentUserSecurityIdentifier() => Try(static () => {
+        using var id = WindowsIdentity.GetCurrent();
+        return id.User;
+    });
+
     public static void GetInvisibleFrameMargins(nint hwnd, out int left, out int top, out int right, out int bottom) {
         left = top = right = bottom = 0; if (hwnd == 0) return;
         try {

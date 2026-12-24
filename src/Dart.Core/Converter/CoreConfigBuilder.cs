@@ -86,7 +86,8 @@ public static partial class CoreConfigBuilder {
         "  skip-domain:\n    - Mijia Cloud\n    - '+.push.apple.com'\n";
     private const string StaticSnifferYaml = StaticSnifferHeadYaml +
         "  skip-dst-address:\n    - '127.0.0.0/8'\n    - '10.0.0.0/8'\n    - '172.16.0.0/12'\n    - '192.168.0.0/16'\n" +
-        "    - '169.254.0.0/16'\n    - '100.64.0.0/10'\n    - '224.0.0.0/4'\n    - 'fc00::/7'\n    - 'fe80::/10'\n    - 'ff00::/8'\n";
+        "    - '169.254.0.0/16'\n    - '100.64.0.0/10'\n    - '224.0.0.0/4'\n    - 'fc00::/7'\n    - 'fe80::/10'\n    - 'ff00::/8'\n" +
+        "    - '::1/128'\n";
     private const string StaticProfileAndSnifferYaml = StaticProfileYaml + StaticSnifferYaml;
     private static readonly string[] LoopbackSkipCidrs = ["127.0.0.0/8", "169.254.0.0/16", "fe80::/10", "::1/128"];
     private static readonly string[] FullSkipCidrs = [
@@ -1321,7 +1322,7 @@ public static partial class CoreConfigBuilder {
         return best;
     }
 
-    private static bool WildcardMatch(string pattern, string domain) {
+    internal static bool WildcardMatch(string pattern, string domain) {
         static bool EndsDot(ReadOnlySpan<char> d, ReadOnlySpan<char> s) =>
             d.Length > s.Length && d.EndsWith(s, Ci) && d[d.Length - s.Length - 1] == '.';
         ReadOnlySpan<char> p = pattern.AsSpan().Trim().TrimEnd('.'), d = domain.AsSpan().Trim().TrimEnd('.');

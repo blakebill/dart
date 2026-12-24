@@ -1294,15 +1294,51 @@ public sealed class AppStore {
         c.CopyMetadataTo(m); return m;
     }).ToList());
 
-    public HydratedCustomRuleSet? GetCustomRuleSet(string id) => WithLock(idx => {
-        if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } e) return null;
-        var rules = ReadJsonPayload(RemoteRulesDirectory, e.PayloadFile, J.Default.CustomRuleSetPayload)?.Rules ?? [];
-        return HydrateCrsEntry(e, rules);
-    });
+    public HydratedCustomRuleSet? GetCustomRuleSet(string id) {
+        if (string.IsNullOrWhiteSpace(id)) return null;
+        CustomRuleSetIndexEntry entry;
+        List<string> pinnedFiles;
+        lock (_gate) {
+            if (_index.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } e) return null;
+            entry = new();
+            e.CopyMetadataTo(entry);
+            entry.PayloadFile = e.PayloadFile;
+            pinnedFiles = new List<string>(1);
+            PinSnapshotFileLocked(e.PayloadFile, pinnedFiles);
+        }
+        try {
+            var rules = ReadJsonPayload(RemoteRulesDirectory, entry.PayloadFile, J.Default.CustomRuleSetPayload)?.Rules ?? [];
+            return HydrateCrsEntry(entry, rules);
+        } finally {
+            if (pinnedFiles.Count > 0) lock (_gate) UnpinSnapshotFilesLocked(pinnedFiles);
+        }
+    }
 
-    public List<HydratedCustomRuleSet> GetAllHydratedCustomRuleSets(bool enabledOnly = false) =>
-        [.. WithLock(i => i.CustomRuleSets.Where(c => !enabledOnly || c.Enabled).Select(static c => c.Id).ToList())
-            .Select(GetCustomRuleSet).OfType<HydratedCustomRuleSet>()];
+    public List<HydratedCustomRuleSet> GetAllHydratedCustomRuleSets(bool enabledOnly = false) {
+        List<CustomRuleSetIndexEntry> entries;
+        List<string> pinnedFiles;
+        lock (_gate) {
+            entries = [];
+            pinnedFiles = [];
+            foreach (var e in _index.CustomRuleSets) {
+                if (enabledOnly && !e.Enabled) continue;
+                var c = new CustomRuleSetIndexEntry { PayloadFile = e.PayloadFile };
+                e.CopyMetadataTo(c);
+                entries.Add(c);
+                PinSnapshotFileLocked(e.PayloadFile, pinnedFiles);
+            }
+        }
+        try {
+            List<HydratedCustomRuleSet> list = new(entries.Count);
+            foreach (var entry in entries) {
+                var rules = ReadJsonPayload(RemoteRulesDirectory, entry.PayloadFile, J.Default.CustomRuleSetPayload)?.Rules ?? [];
+                list.Add(HydrateCrsEntry(entry, rules));
+            }
+            return list;
+        } finally {
+            if (pinnedFiles.Count > 0) lock (_gate) UnpinSnapshotFilesLocked(pinnedFiles);
+        }
+    }
 
     private static CustomRuleSetIndexEntry PopulateCrsEntry(
         CustomRuleSetIndexEntry e, HydratedCustomRuleSet crs, string payloadFile, bool norm) {

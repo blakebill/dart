@@ -6,6 +6,141 @@ using Dart.Core.Models;
 namespace Dart.Cli;
 
 internal static class Program {
+    internal sealed class ParsedCliArgs {
+        public bool ShowHelp { get; set; }
+        public bool ShowVersion { get; set; }
+        public bool JsonMode { get; set; }
+        public bool DryRun { get; set; }
+        public bool Pin { get; set; }
+        public bool NoDns { get; set; }
+        public string? DataDir { get; set; }
+        public int? TimeoutMs { get; set; }
+        public string? Query { get; set; }
+        public string? Region { get; set; }
+        public int? Limit { get; set; }
+        public string? Group { get; set; }
+        public string? Network { get; set; }
+        public string? ProcessName { get; set; }
+        public int? Port { get; set; }
+        public string? Node { get; set; }
+        public List<string> Positionals { get; } = [];
+    }
+
+    internal static bool TryParseCliArgs(string[] args, out ParsedCliArgs parsed, out string? error) {
+        parsed = new();
+        error = null;
+        var afterDoubleDash = false;
+
+        bool TryReadValue(int i, string? inlineVal, string flagName, out string value, out int nextIndex) {
+            nextIndex = i;
+            if (inlineVal != null) { value = inlineVal; return true; }
+            if (i + 1 >= args.Length) {
+                value = "";
+                return false;
+            }
+            nextIndex = i + 1;
+            value = args[nextIndex];
+            return true;
+        }
+        bool TryReadInt(int i, string? inlineVal, string flagName, out int intVal, out int nextIndex, out string? err) {
+            intVal = 0; err = null;
+            if (!TryReadValue(i, inlineVal, flagName, out var raw, out nextIndex)) {
+                err = $"Option '{flagName}' requires an integer value.";
+                return false;
+            }
+            if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out intVal)) {
+                err = $"Option '{flagName}' expects an integer, got '{raw}'.";
+                return false;
+            }
+            return true;
+        }
+
+        for (var i = 0; i < args.Length; i++) {
+            var tok = args[i];
+            if (afterDoubleDash || !tok.StartsWith('-') || tok == "-") {
+                parsed.Positionals.Add(tok);
+                continue;
+            }
+            if (tok == "--") { afterDoubleDash = true; continue; }
+            var eq = tok.IndexOf('=');
+            var key = (eq >= 0 ? tok[..eq] : tok).ToLowerInvariant();
+            var inlineVal = eq >= 0 ? tok[(eq + 1)..] : null;
+            switch (key) {
+                case "-h" or "--help" when inlineVal == null: parsed.ShowHelp = true; break;
+                case "-v" or "--version" when inlineVal == null: parsed.ShowVersion = true; break;
+                case "--json" when inlineVal == null: parsed.JsonMode = true; break;
+                case "--dry-run" when inlineVal == null: parsed.DryRun = true; break;
+                case "--pin" when inlineVal == null: parsed.Pin = true; break;
+                case "--no-dns" when inlineVal == null: parsed.NoDns = true; break;
+                case "--data-dir":
+                    if (!TryReadValue(i, inlineVal, key, out var dd, out i) || string.IsNullOrWhiteSpace(dd)) {
+                        error = "Option '--data-dir' requires a non-empty directory path.";
+                        return false;
+                    }
+                    parsed.DataDir = dd;
+                    break;
+                case "--timeout-ms":
+                    if (!TryReadInt(i, inlineVal, key, out var tm, out i, out error)) return false;
+                    parsed.TimeoutMs = tm;
+                    break;
+                case "--query" or "-q":
+                    if (!TryReadValue(i, inlineVal, key, out var qv, out i)) {
+                        error = $"Option '{key}' requires a value.";
+                        return false;
+                    }
+                    parsed.Query = qv;
+                    break;
+                case "--region" or "-r":
+                    if (!TryReadValue(i, inlineVal, key, out var rv, out i)) {
+                        error = $"Option '{key}' requires a value.";
+                        return false;
+                    }
+                    parsed.Region = rv;
+                    break;
+                case "--limit" or "-n":
+                    if (!TryReadInt(i, inlineVal, key, out var lv, out i, out error)) return false;
+                    parsed.Limit = lv;
+                    break;
+                case "--group" or "-g":
+                    if (!TryReadValue(i, inlineVal, key, out var gv, out i)) {
+                        error = $"Option '{key}' requires a value.";
+                        return false;
+                    }
+                    parsed.Group = gv;
+                    break;
+                case "--network":
+                    if (!TryReadValue(i, inlineVal, key, out var nv, out i)) {
+                        error = "Option '--network' requires a value.";
+                        return false;
+                    }
+                    parsed.Network = nv;
+                    break;
+                case "--process":
+                    if (!TryReadValue(i, inlineVal, key, out var pv, out i)) {
+                        error = "Option '--process' requires a value.";
+                        return false;
+                    }
+                    parsed.ProcessName = pv;
+                    break;
+                case "--port":
+                    if (!TryReadInt(i, inlineVal, key, out var portVal, out i, out error)) return false;
+                    parsed.Port = portVal;
+                    break;
+                case "--node":
+                    if (!TryReadValue(i, inlineVal, key, out var nodeVal, out i)) {
+                        error = "Option '--node' requires a value.";
+                        return false;
+                    }
+                    parsed.Node = nodeVal;
+                    break;
+                default:
+                    error = $"Unknown option '{tok}'. Run 'dartctl --help' for usage.";
+                    return false;
+            }
+        }
+        return true;
+    }
+
     public static async Task<int> Main(string[] args) {
         try {
             var utf8 = new UTF8Encoding(false);
@@ -13,20 +148,24 @@ internal static class Program {
             Console.OutputEncoding = utf8;
         } catch { }
 
-        if (args.Length == 0 || HasFlag(args, "-h", "--help") || EqI(args[0], "help")) {
+        if (args.Length == 0) {
             PrintUsage();
             return 0;
         }
-        if (HasFlag(args, "-v", "--version") || EqI(args[0], "version")) {
+        if (!TryParseCliArgs(args, out var parsed, out var parseErr)) {
+            Console.Error.WriteLine(parseErr);
+            return 2;
+        }
+        if (parsed.ShowHelp || (parsed.Positionals.Count > 0 && EqI(parsed.Positionals[0], "help"))) {
+            PrintUsage();
+            return 0;
+        }
+        if (parsed.ShowVersion || (parsed.Positionals.Count > 0 && EqI(parsed.Positionals[0], "version"))) {
             Console.WriteLine($"dartctl {DartCliBuildInfo.Version}");
             return 0;
         }
 
-        var customDataDir = ReadOption(args, "--data-dir");
-        var rpcTimeoutMs = ReadIntOption(args, "--timeout-ms");
-        var jsonMode = HasFlag(args, "--json");
-        var dryRun = HasFlag(args, "--dry-run");
-        var pos = ExtractPositionals(args);
+        var pos = parsed.Positionals;
         if (pos.Count == 0) {
             PrintUsage();
             return 0;
@@ -40,19 +179,19 @@ internal static class Program {
             return await McpStdioServer.RunAsync(
                 Console.OpenStandardInput(),
                 Console.OpenStandardOutput(),
-                (rpcReq, ct) => ControlPipeClient.SendAsync(rpcReq, customDataDir, 2000, rpcTimeoutMs, ct),
+                (rpcReq, ct) => ControlPipeClient.SendAsync(rpcReq, parsed.DataDir, 2000, parsed.TimeoutMs, ct),
                 DartCliBuildInfo.Version,
                 cts.Token).ConfigureAwait(false);
         }
 
-        var rpc = BuildCliRequest(cmd, pos, args, dryRun, out var usageErr);
+        var rpc = BuildCliRequest(cmd, pos, parsed, out var usageErr);
         if (rpc == null) {
             Console.Error.WriteLine(usageErr ?? "Invalid command. Run 'dartctl --help' for usage.");
             return 2;
         }
 
-        var resp = await ControlPipeClient.SendAsync(rpc, customDataDir, 2000, rpcTimeoutMs, cts.Token).ConfigureAwait(false);
-        if (jsonMode) {
+        var resp = await ControlPipeClient.SendAsync(rpc, parsed.DataDir, 2000, parsed.TimeoutMs, cts.Token).ConfigureAwait(false);
+        if (parsed.JsonMode) {
             Console.WriteLine(JsonSerializer.Serialize(resp, CliJsonContext.Default.ControlRpcResponse));
             return resp.Ok ? 0 : 1;
         }
@@ -65,18 +204,18 @@ internal static class Program {
     }
 
     private static ControlRpcRequest? BuildCliRequest(
-        string cmd, List<string> pos, string[] args, bool dryRun, out string? error) {
+        string cmd, List<string> pos, ParsedCliArgs parsed, out string? error) {
         error = null;
         var p = new ControlRpcParams {
-            Query = ReadOption(args, "--query") ?? ReadOption(args, "-q"),
-            Region = ReadOption(args, "--region") ?? ReadOption(args, "-r"),
-            Limit = ReadIntOption(args, "--limit") ?? ReadIntOption(args, "-n"),
-            Group = ReadOption(args, "--group") ?? ReadOption(args, "-g"),
-            Network = ReadOption(args, "--network"),
-            ProcessName = ReadOption(args, "--process"),
-            Port = ReadIntOption(args, "--port"),
-            ResolveDns = HasFlag(args, "--no-dns") ? false : null,
-            DryRun = dryRun ? true : null
+            Query = parsed.Query,
+            Region = parsed.Region,
+            Limit = parsed.Limit,
+            Group = parsed.Group,
+            Network = parsed.Network,
+            ProcessName = parsed.ProcessName,
+            Port = parsed.Port,
+            ResolveDns = parsed.NoDns ? false : null,
+            DryRun = parsed.DryRun ? true : null
         };
         ControlRpcRequest Req(string m) => new() { Id = "cli-1", Method = m, Params = p };
         switch (cmd) {
@@ -90,11 +229,11 @@ internal static class Program {
                 var sub = pos[1].ToLowerInvariant();
                 if (sub is "list" or "ls") return Req("list_nodes");
                 if (sub == "unpin") { p.Pin = false; return Req("select_node"); }
-                if (sub == "test") { p.Node = ReadOption(args, "--node") ?? (pos.Count >= 3 ? pos[2] : null); return Req("test_nodes"); }
+                if (sub == "test") { p.Node = parsed.Node ?? (pos.Count >= 3 ? pos[2] : null); return Req("test_nodes"); }
                 if (sub == "select") {
                     if (pos.Count < 3) { error = "Usage: dartctl node select <node-or-group> [--group <g>] [--pin] [--dry-run]"; return null; }
                     p.Node = pos[2];
-                    if (HasFlag(args, "--pin")) p.Pin = true;
+                    if (parsed.Pin) p.Pin = true;
                     return Req("select_node");
                 }
                 error = $"Unknown node subcommand '{pos[1]}'.";
@@ -137,7 +276,11 @@ internal static class Program {
                 error = $"Unknown rule subcommand '{pos[1]}'.";
                 return null;
             }
-            case "conn": return Req("list_connections");
+            case "conn":
+                if (pos.Count == 1 || (pos.Count == 2 && pos[1].ToLowerInvariant() is "list" or "ls"))
+                    return Req("list_connections");
+                error = $"Unknown conn subcommand '{pos[1]}'. Usage: dartctl conn [list]";
+                return null;
             case "dns" when pos.Count >= 2: {
                 var sub = pos[1].ToLowerInvariant();
                 if (sub == "records") return Req("list_dns_records");
@@ -242,27 +385,6 @@ internal static class Program {
     private static bool? ParseOnOff(string s) => s.Trim().ToLowerInvariant() switch {
         "on" or "true" or "1" or "enable" => true, "off" or "false" or "0" or "disable" => false, _ => null
     };
-    private static bool HasFlag(string[] args, params string[] flags) =>
-        args.Any(a => flags.Any(f => EqI(a, f)));
-    private static string? ReadOption(string[] args, string flag) {
-        for (var i = 0; i < args.Length - 1; i++) if (EqI(args[i], flag)) return args[i + 1];
-        return null;
-    }
-    private static int? ReadIntOption(string[] args, string flag) =>
-        ReadOption(args, flag) is { } s && int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : null;
-    private static List<string> ExtractPositionals(string[] args) {
-        HashSet<string> withVal = new(StringComparer.OrdinalIgnoreCase) {
-            "--data-dir", "--timeout-ms", "--query", "-q", "--region", "-r", "--limit", "-n", "--group", "-g",
-            "--network", "--process", "--port", "--node"
-        };
-        List<string> list = [];
-        for (var i = 0; i < args.Length; i++) {
-            if (withVal.Contains(args[i])) { i++; continue; }
-            if (args[i].StartsWith('-')) continue;
-            list.Add(args[i]);
-        }
-        return list;
-    }
 
     private static void PrintUsage() => Console.WriteLine("""
         dartctl - Dart Network Control CLI & MCP Server

@@ -224,6 +224,7 @@ public sealed class DartController : IDisposable {
         GetActiveProfileName = () => Store.GetSubscriptionMetadata(Store.ActiveSubId)?.Name
             ?? (GetEffectiveActiveProfileId() == CustomOnlyProfileId ? "Local Nodes" : null),
         GetDisplayNodesAsync = ct => GetAllDisplayNodesAsync(ct),
+        GetAvailableNodesSummary = GetAvailableNodesSummary,
         GetEffectiveNodeDelay = GetEffectiveNodeDelay,
         PeekNodeQualities = PeekNodeQualities,
         GetNodeOverride = () => Store.GetNodeOverride(),

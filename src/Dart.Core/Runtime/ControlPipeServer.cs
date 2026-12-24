@@ -7,6 +7,7 @@ using System.Text.Json;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Smart;
+using Dart.Core.SystemIntegration;
 using Jc = Dart.Core.Serialization.DartJsonContext;
 using Sid = System.Security.Principal.SecurityIdentifier;
 using Wks = System.Security.Principal.WellKnownSidType;
@@ -22,6 +23,7 @@ internal sealed class ControlPipeHost {
     public required Func<AppSettings> GetSettings { get; init; }
     public required Func<string?> GetActiveProfileName { get; init; }
     public required Func<CancellationToken, Task<List<ProxyNode>>> GetDisplayNodesAsync { get; init; }
+    public required Func<IReadOnlyList<ProxyNode>, bool, (int Reachable, int Total, bool Ready)> GetAvailableNodesSummary { get; init; }
     public required Func<string?, int?> GetEffectiveNodeDelay { get; init; }
     public required Func<Dictionary<string, SmartNodeQuality>?> PeekNodeQualities { get; init; }
     public required Func<ManagedNodeOverride?> GetNodeOverride { get; init; }
@@ -72,7 +74,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
     private readonly Lock _gate = new();
     private readonly SemaphoreSlim _sessionCap = new(4, 4);
     private readonly ConcurrentDictionary<long, NamedPipeServerStream> _activePipes = new();
-    private readonly string? _ownerSid = Try(static () => WindowsIdentity.GetCurrent().User?.Value);
+    private readonly string? _ownerSid = Win32Native.TryGetCurrentUserSid();
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
     private long _pipeSeq;
@@ -89,7 +91,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         Sid? owner = null;
         void Add(IdentityReference s, PipeAccessRights r) => sec.AddAccessRule(new(s, r, AccessControlType.Allow));
         if (HasText(ownerSidStr)) Try(() => Add(owner = new(ownerSidStr.Trim()), rw));
-        if (WindowsIdentity.GetCurrent().User is { } cur && (owner == null || !cur.Equals(owner))) Add(cur, fc);
+        if (Win32Native.TryGetCurrentUserSecurityIdentifier() is { } cur && (owner == null || !cur.Equals(owner))) Add(cur, fc);
         Add(new Sid(Wks.LocalSystemSid, null), fc);
         Add(new Sid(Wks.BuiltinAdministratorsSid, null), fc);
         return sec;
@@ -195,6 +197,9 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                 }
             }
         } finally {
+            lock (_gate) {
+                if (ReferenceEquals(_loopCts, loopCts)) (_loopCts, _loopTask) = (null, null);
+            }
             Try(loopCts.Dispose);
         }
     }
@@ -239,7 +244,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                     await CA(WriteResponseAsync(stream, Fail(req?.Id ?? "", "invalid_request", "Missing RPC method."), ct));
                     continue;
                 }
-                using var reqCts = TimeoutCts(30_000, ct);
+                using var reqCts = TimeoutCts(Math.Max(35_000, GetDefaultRpcTimeoutMs(req.Method) + 5_000), ct);
                 var resp = await CA(DispatchRequestAsync(req, reqCts.Token));
                 if (_shuttingDown) resp.ShuttingDown = true;
                 await CA(WriteResponseAsync(stream, resp, ct));
@@ -270,12 +275,13 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         if (_shuttingDown) return new() { Id = id, Ok = false, ShuttingDown = true, ErrorCode = "shutting_down", Error = "Dart is shutting down." };
         var mode = NormalizeMode(host.GetControlMode());
         if (mode == ModeOff) return Fail(id, "control_disabled", "CLI/MCP control interface is disabled in Dart.");
-        var isReadOnly = ReadOnlyMethods.Contains(method);
+        var p = req.Params ?? new ControlRpcParams();
+        var isReadOnly = ReadOnlyMethods.Contains(method)
+            || (method == "manage_rule" && EqIc(p.Action?.Trim(), "list"));
         if (!isReadOnly && mode != ModeReadWrite) {
             return Fail(id, "permission_denied",
                 "Write control is disabled. Enable 'Read & Routing Control' in Dart -> Tools -> CLI & MCP.");
         }
-        var p = req.Params ?? new ControlRpcParams();
         try {
             return method switch {
                 "ping" => Ok(id, new() { Message = "pong" }),
@@ -318,14 +324,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         var st = await CA(host.GetRuntimeStatusAsync(ct));
         var s = host.GetSettings();
         var nodes = await CA(host.GetDisplayNodesAsync(ct));
-        var qualities = host.PeekNodeQualities();
-        var reachable = 0;
-        if (st.Running) {
-            foreach (var n in nodes) {
-                var d = host.GetEffectiveNodeDelay(n.Name);
-                if (d is > 0 || (qualities?.TryGetValue(n.Name, out var q) == true && q.Alive && q.Samples > 0)) reachable++;
-            }
-        }
+        var (reachable, total, _) = host.GetAvailableNodesSummary(nodes, st.Running);
         var (up, down) = host.GetSessionTrafficTotals();
         var activeConns = 0;
         if (st.Running) {
@@ -339,7 +338,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                 TunReadyWithoutUac = host.CanToggleTunWithoutElevation(), ActiveProfileId = st.ActiveProfileId,
                 ActiveProfileName = host.GetActiveProfileName(), Selected = st.Selected ?? "", ResolvedNode = st.ResolvedNode,
                 AutoNow = st.AutoNow, SmartNow = st.SmartNow, SmartMode = s.SmartMode, MixedPort = s.MixedPort,
-                ControlMode = NormalizeMode(s.ControlMode), ReachableNodes = reachable, TotalNodes = nodes.Count,
+                ControlMode = NormalizeMode(s.ControlMode), ReachableNodes = reachable, TotalNodes = total,
                 ActiveConnections = activeConns, SessionUploadBytes = up, SessionDownloadBytes = down,
                 ConsistencyState = st.ConsistencyState
             }
@@ -520,11 +519,12 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         return Ok(id, new() { TrafficContext = ctx });
     }
 
+    private static bool IsTextRuleMode(string? mode) => EqIc(mode, "text") || EqIc(mode, "raw");
     private static string FormatLocalRuleValue(LocalRuleRecord r) =>
-        EqIc(r.Mode, "raw") ? string.Join("; ", r.Rules.Take(3)) : string.Join(", ", r.Values.Take(5));
+        IsTextRuleMode(r.Mode) ? string.Join("; ", r.Rules.Take(3)) : string.Join(", ", r.Values.Take(5));
 
     private static string FormatLocalRuleType(LocalRuleRecord r) =>
-        EqIc(r.Mode, "raw") ? "RAW" : (LocalRulesEngine.StructuredMatchTypes.GetValueOrDefault(r.MatchType) ?? r.MatchType);
+        IsTextRuleMode(r.Mode) ? "RAW" : (LocalRulesEngine.StructuredMatchTypes.GetValueOrDefault(r.MatchType) ?? r.MatchType);
 
     private async Task<ControlRpcResponse> HandleListRulesAsync(string id, ControlRpcParams p, CancellationToken ct) {
         var q = p.Query?.Trim() ?? "";
@@ -685,6 +685,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
 
     private async Task<ControlRpcResponse> HandleManageRuleAsync(string id, ControlRpcParams p, CancellationToken ct) {
         var action = (p.Action ?? "").Trim().ToLowerInvariant();
+        if (action == "list") return await CA(HandleListRulesAsync(id, p, ct));
         var dry = p.DryRun == true;
         if (action == "remove") {
             var ruleId = p.RuleId?.Trim();
@@ -704,7 +705,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                 }
             });
         }
-        if (action != "add") throw new ArgumentException("Action must be 'add' or 'remove'.");
+        if (action != "add") throw new ArgumentException("Action must be 'list', 'add', or 'remove'.");
         var rType = (p.RuleType ?? "").Trim().ToUpperInvariant();
         if (!AllowedRuleTypes.Contains(rType))
             throw new ArgumentException("RuleType must be DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, IP-CIDR, IP-CIDR6, PROCESS-NAME, or DST-PORT.");
@@ -723,6 +724,8 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         var ruleLine = $"{rType},{val},{target}";
         if (!dry) {
             var quickType = rType switch {
+                "DOMAIN" => "domain",
+                "DOMAIN-KEYWORD" => "domain_keyword",
                 "DOMAIN-SUFFIX" => "domain_suffix",
                 "IP-CIDR" or "IP-CIDR6" => "ip_cidr",
                 "PROCESS-NAME" => "process_name",
@@ -733,7 +736,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                 await CA(host.AddQuickLocalRuleAsync(quickType, val, quickTarget, ct));
             else
                 await CA(host.SaveLocalRuleAsync(new LocalRuleRecord {
-                    Id = Guid.NewGuid().ToString(), Name = $"Control · {rType} {val}", Mode = "raw",
+                    Id = Guid.NewGuid().ToString(), Name = $"Control · {rType} {val}", Mode = "text",
                     Target = quickTarget, Rules = [ruleLine], Enabled = true
                 }, ct));
             host.LogAudit($"[Control] Added local rule {ruleLine}.");

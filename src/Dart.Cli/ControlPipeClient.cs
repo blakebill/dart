@@ -65,12 +65,7 @@ internal static partial class ControlPipeClient {
         }
     }
 
-    public static int GetDefaultRpcTimeoutMs(string? method) => (method?.Trim().ToLowerInvariant()) switch {
-        "diagnose_network" or "dns_check" or "test_nodes" or "refresh_subscription" => 35_000,
-        "toggle_tun" or "select_node" or "manage_rule" => 20_000,
-        "route_explain" => 15_000,
-        _ => 10_000
-    };
+    public static int GetDefaultRpcTimeoutMs(string? method) => ControlConstants.GetDefaultRpcTimeoutMs(method);
 
     public static async Task<ControlRpcResponse> SendAsync(
         ControlRpcRequest request, string? customDataDir = null, int connectTimeoutMs = 1500,

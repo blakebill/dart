@@ -200,17 +200,24 @@ public sealed partial class SystemProxyService : IDisposable {
     }
     public static ProxyRegistrySnapshot ReadSnapshot() => Try(static () => Win32RegistryProxyBackend.Shared.ReadSnapshot(), new());
     public void StartGuard(Func<(bool ShouldGuard, int Port)> stateProvider) {
-        StopGuard(); var tok = (_guardCts = new CancellationTokenSource()).Token;
+        CancellationToken tok;
+        lock (_gate) {
+            if (_shuttingDown) return;
+            StopGuard();
+            tok = (_guardCts = new CancellationTokenSource()).Token;
+        }
         _ = Task.Run(async () => {
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
-            while (await timer.WaitForNextTickAsync(tok) && !_shuttingDown) {
-                var (shouldGuard, port) = stateProvider();
-                if (!shouldGuard || Try(() => IsProxyActiveForSnapshot(_backend.ReadSnapshot(), port), false)) continue;
-                await TryAsync(async () => {
-                    await CA(EnableOwnedProxyAsync(port, tok));
-                    if (!stateProvider().ShouldGuard) await CA(TryDisableOwnedProxyAsync());
-                });
-            }
+            try {
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+                while (await timer.WaitForNextTickAsync(tok) && !_shuttingDown) {
+                    var (shouldGuard, port) = stateProvider();
+                    if (!shouldGuard || Try(() => IsProxyActiveForSnapshot(_backend.ReadSnapshot(), port), false)) continue;
+                    await TryAsync(async () => {
+                        await CA(EnableOwnedProxyAsync(port, tok));
+                        if (!stateProvider().ShouldGuard) await CA(TryDisableOwnedProxyAsync());
+                    });
+                }
+            } catch (OperationCanceledException) { }
         }, tok);
     }
     public static void NotifyWinInetRefresh() => Try(static () => {

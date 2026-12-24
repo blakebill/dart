@@ -52,6 +52,11 @@ public static class LocalRulesEngine {
     public static string NormalizeQuickRuleValue(string matchType, string rawValue) {
         var nm = NormalizeMatchType(matchType);
         return nm switch {
+            "domain" => IsDomainHost(rawValue, out var ed)
+                ? ed.ToLowerInvariant() : throw new ArgumentException("Invalid domain name for quick rule."),
+            "domain_keyword" => (rawValue ?? "").Trim() is { Length: > 0 and <= 256 } kw
+                && kw.IndexOfAny(['\r', '\n', '\0', ',']) < 0
+                ? kw : throw new ArgumentException("Invalid domain keyword for quick rule."),
             "domain_suffix" => IsDomainHost(rawValue, out var d)
                 ? d.ToLowerInvariant() : throw new ArgumentException("Invalid domain name for quick rule."),
             "ip_cidr" => (rawValue ?? "").Trim() is var tip && tip.Contains('/') ? tip
@@ -66,7 +71,13 @@ public static class LocalRulesEngine {
     public static string BuildQuickRuleGroupName(string nm, string nt, bool isEn) {
         var (m, t) = (NormalizeMatchType(nm), NormalizeTarget(nt));
         var tLbl = t switch { "direct" => isEn ? "Direct" : "直连", "reject" => isEn ? "Reject" : "拒绝", _ => isEn ? "Proxy" : "代理" };
-        var mLbl = m switch { "domain_suffix" => isEn ? "Domain" : "域名", "ip_cidr" => "IP", _ => isEn ? "Process" : "进程" };
+        var mLbl = m switch {
+            "domain" => isEn ? "Exact Domain" : "精确域名",
+            "domain_keyword" => isEn ? "Keyword" : "关键词",
+            "domain_suffix" => isEn ? "Domain" : "域名",
+            "ip_cidr" => "IP",
+            _ => isEn ? "Process" : "进程"
+        };
         return isEn ? $"Quick Rules · {mLbl} {tLbl}" : $"快捷规则 · {mLbl}{(m == "ip_cidr" ? " " : "")}{tLbl}";
     }
     public static string FormatQuickRuleSummary(string nm, string nv, string nt, bool isEn) {
@@ -134,7 +145,7 @@ public static class LocalRulesEngine {
     public static LocalRuleRecord ValidateAndNormalize(LocalRuleRecord input) {
         var id = string.IsNullOrWhiteSpace(input.Id) ? Guid.NewGuid().ToString() : input.Id.Trim();
         var name = string.IsNullOrWhiteSpace(input.Name) ? "Local Rule" : input.Name.Trim();
-        if (string.Equals(input.Mode, "text", Ci)) {
+        if (string.Equals(input.Mode, "text", Ci) || string.Equals(input.Mode, "raw", Ci)) {
             var rules = NormalizeTextRules(string.Join('\n', input.Rules ?? []));
             Arg(rules.Count == 0, "At least one valid rule line is required.");
             return new() { Id = id, Name = name, Mode = "text", Rules = rules, Enabled = input.Enabled };
@@ -293,11 +304,17 @@ public static class LocalRulesEngine {
         }
         return parts == 4;
     }
-    private static string NormalizeRuleTokenTarget(string rawTarget) => rawTarget.Trim() switch {
-        var t when t.Equals("DIRECT", Ci) => "DIRECT",
-        var t when t.Equals("REJECT", Ci) || t.Equals("REJECT-DROP", Ci) || t.Equals("BLOCK", Ci) => "REJECT",
-        var t when t.Equals("PROXY", Ci) || t.Equals(AppConstants.ProxyGroup, Ci) => "PROXY",
-        _ => throw new ArgumentException($"Unsupported rule target '{rawTarget}'. Use PROXY, DIRECT, or REJECT.") };
+    private static string NormalizeRuleTokenTarget(string rawTarget) {
+        var t = (rawTarget ?? "").Trim();
+        if (t.Equals("DIRECT", Ci)) return "DIRECT";
+        if (t.Equals("REJECT", Ci) || t.Equals("REJECT-DROP", Ci) || t.Equals("BLOCK", Ci)) return "REJECT";
+        if (t.Equals("PROXY", Ci) || t.Equals(AppConstants.ProxyGroup, Ci)) return "PROXY";
+        if (t.Equals("Auto", Ci) || t.Equals(AppConstants.AutoGroup, Ci)) return AppConstants.AutoGroup;
+        if (t.Equals("Smart", Ci) || t.Equals(AppConstants.SmartGroup, Ci)) return AppConstants.SmartGroup;
+        if (t.Equals("Fallback", Ci) || t.Equals(AppConstants.FallbackGroup, Ci)) return AppConstants.FallbackGroup;
+        if (t.Length is >= 1 and <= 128 && t.IndexOfAny([',', '\r', '\n', '\0']) < 0) return t;
+        throw new ArgumentException($"Unsupported rule target '{rawTarget}'. Use PROXY, DIRECT, REJECT, or a policy group.");
+    }
     private static bool IsValidAsn(ReadOnlySpan<char> s) => s.Length is >= 1 and <= 10 && !s.ContainsAnyExceptInRange('0', '9') &&
         uint.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n >= 1;
 }

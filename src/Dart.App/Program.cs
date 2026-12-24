@@ -138,7 +138,7 @@ public static partial class Program {
     }
 
     private static SecurityIdentifier[] OwnerSids() =>
-        WindowsIdentity.GetCurrent().User is { } cur ? [cur, BuiltinAdminsSid] : [BuiltinAdminsSid];
+        Win32Native.TryGetCurrentUserSecurityIdentifier() is { } cur ? [cur, BuiltinAdminsSid] : [BuiltinAdminsSid];
 
     private static EventWaitHandle? CreateOrOpenCrossElevationEvent(string name) {
         try {

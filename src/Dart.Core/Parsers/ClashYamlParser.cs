@@ -665,7 +665,7 @@ public static class ClashYamlParser {
                     n.H2Opts = new() { Path = hp, Host = h2Obj is { } h2h ? JStrList(h2h, "host") : null };
                 break;
             case "socks5" or "socks":
-                (n.Type, n.Username, n.Password) = ("socks", N("username"), N("password"));
+                (n.Type, n.Username, n.Password) = ("socks5", N("username"), N("password"));
                 break;
             case "http" or "https":
                 (n.Type, n.Username, n.Password, n.Servername) = ("http", N("username"), N("password"), N("sni"));

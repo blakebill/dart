@@ -192,7 +192,7 @@ internal static class McpStdioServer {
         return method == null ? null : new() { Id = id, Method = method, Params = p };
     }
 
-    private static async Task<(bool Eof, bool TooLarge, bool ContentLengthFramed, byte[] Payload)> ReadFrameAsync(
+    internal static async Task<(bool Eof, bool TooLarge, bool ContentLengthFramed, byte[] Payload)> ReadFrameAsync(
         BoundedByteStreamReader reader, CancellationToken ct) {
         var (eof, tooLarge, line) = await reader.ReadLineAsync(MaxMcpFrameBytes, ct, drainOversized: true).ConfigureAwait(false);
         if (tooLarge) return (eof, true, false, []);
@@ -201,21 +201,30 @@ internal static class McpStdioServer {
         if (trimmed.Length == 0) return (false, false, false, []);
         if (trimmed[0] == (byte)'{') return (false, false, false, trimmed);
 
-        var header = Encoding.ASCII.GetString(trimmed);
-        if (!header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
-            return (false, false, false, trimmed);
-        if (!int.TryParse(header["Content-Length:".Length..].Trim(), NumberStyles.Integer,
-            CultureInfo.InvariantCulture, out var contentLen) || contentLen < 0)
-            return (true, false, true, []);
-        if (contentLen > MaxMcpFrameBytes)
-            return (true, true, true, []);
+        var firstHeader = Encoding.ASCII.GetString(trimmed);
+        var colon = firstHeader.IndexOf(':');
+        if (colon <= 0) return (false, false, false, trimmed);
+
+        int? contentLen = null;
+        void CaptureHeader(string hdrLine) {
+            if (hdrLine.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(hdrLine["Content-Length:".Length..].Trim(), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out var parsedLen)) {
+                contentLen = parsedLen;
+            }
+        }
+        CaptureHeader(firstHeader);
         while (true) {
             var (hEof, hTooLarge, hLine) = await reader.ReadLineAsync(8192, ct, drainOversized: false).ConfigureAwait(false);
             if (hTooLarge) return (true, true, true, []);
             if (hEof) return (true, false, true, []);
-            if (TrimAscii(hLine).Length == 0) break;
+            var hTrim = TrimAscii(hLine);
+            if (hTrim.Length == 0) break;
+            CaptureHeader(Encoding.ASCII.GetString(hTrim));
         }
-        var body = await reader.ReadExactAsync(contentLen, ct).ConfigureAwait(false);
+        if (contentLen is not { } cl || cl < 0) return (true, false, true, []);
+        if (cl > MaxMcpFrameBytes) return (true, true, true, []);
+        var body = await reader.ReadExactAsync(cl, ct).ConfigureAwait(false);
         return body == null ? (true, false, true, []) : (false, false, true, body);
     }
 
@@ -272,9 +281,10 @@ internal static class McpStdioServer {
         await stdout.FlushAsync(ct).ConfigureAwait(false);
     }
 
-    private static McpToolDefinition Tool(string name, string desc, string schemaJson) => new() {
-        Name = name, Description = desc, InputSchema = JsonDocument.Parse(schemaJson).RootElement.Clone()
-    };
+    private static McpToolDefinition Tool(string name, string desc, string schemaJson) {
+        using var doc = JsonDocument.Parse(schemaJson);
+        return new() { Name = name, Description = desc, InputSchema = doc.RootElement.Clone() };
+    }
 
     private static McpToolsListResult BuildToolCatalog() => new() {
         Tools = [
@@ -348,10 +358,12 @@ internal static class McpStdioServer {
                 },"required":["mode"],"additionalProperties":false}
                 """),
             Tool("dart_manage_rule",
-                "Add or remove a local rule to Proxy/DIRECT/REJECT/policy group. Supports dry_run.",
+                "List, add, or remove local routing rules (Proxy/DIRECT/REJECT/policy group). Supports dry_run.",
                 """
                 {"type":"object","properties":{
-                  "action":{"type":"string","enum":["add","remove"]},
+                  "action":{"type":"string","enum":["list","add","remove"]},
+                  "query":{"type":"string","description":"Optional filter for list."},
+                  "limit":{"type":"integer","minimum":1,"maximum":500,"description":"Max items for list."},
                   "rule_type":{"type":"string","enum":["DOMAIN","DOMAIN-SUFFIX","DOMAIN-KEYWORD",
                     "IP-CIDR","IP-CIDR6","PROCESS-NAME","DST-PORT"]},
                   "value":{"type":"string","description":"Domain, CIDR, process name, or port."},

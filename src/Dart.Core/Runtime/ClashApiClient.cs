@@ -269,9 +269,10 @@ public sealed class ClashApiClient : IDisposable {
         for (var i = 0; i < ids.Count && distinct.Count < 300; i++)
             if (HasText(ids[i]) && seen.Add(ids[i])) { ValidateConnectionId(ids[i]); distinct.Add(ids[i]); }
         var closed = 0; List<Exception> errors = [];
-        var po = new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = CancellationToken.None };
-        await CA(Parallel.ForEachAsync(distinct, po, async (id, _) => {
-            try { await CA(CloseConnectionAsync(id, ct)); Interlocked.Increment(ref closed); }
+        var po = new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct };
+        await CA(Parallel.ForEachAsync(distinct, po, async (id, token) => {
+            try { await CA(CloseConnectionAsync(id, token)); Interlocked.Increment(ref closed); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
             catch (Exception ex) { lock (errors) errors.Add(ex); }
         }));
         if (errors.Count > 0)

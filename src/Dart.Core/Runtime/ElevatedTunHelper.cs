@@ -511,7 +511,7 @@ public static partial class ElevatedTunHelperServer {
 
     internal static bool CanStartInstalledServiceWithoutElevation(string? currentCoreBin = null) => Try(() => {
         var exe = Environment.ProcessPath;
-        var sid = WindowsIdentity.GetCurrent().User?.Value;
+        var sid = Win32Native.TryGetCurrentUserSid();
         return HasText(exe) && HasText(sid) && IsServiceInstalledAndMatching(exe, currentCoreBin, sid, out _);
     });
 
@@ -986,7 +986,7 @@ public static partial class ElevatedTunHelperServer {
         Sid? owner = null;
         void Add(IdentityReference s, PipeAccessRights r) => sec.AddAccessRule(new(s, r, AccessControlType.Allow));
         if (HasText(ownerSidStr)) Try(() => Add(owner = new(ownerSidStr.Trim()), rw));
-        if (WindowsIdentity.GetCurrent().User is { } cur && (owner == null || !cur.Equals(owner))) Add(cur, fc);
+        if (Win32Native.TryGetCurrentUserSecurityIdentifier() is { } cur && (owner == null || !cur.Equals(owner))) Add(cur, fc);
         Add(new Sid(Wks.LocalSystemSid, null), fc);
         Add(new Sid(Wks.BuiltinAdministratorsSid, null), fc);
         return sec;
@@ -1317,7 +1317,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
             var exe = Environment.ProcessPath;
             if (Blank(exe) || !File.Exists(exe))
                 throw new InvalidOperationException("Cannot locate Dart.exe to start Dart TUN service.");
-            var sid = WindowsIdentity.GetCurrent().User?.Value
+            var sid = Win32Native.TryGetCurrentUserSid()
                 ?? throw new InvalidOperationException("Cannot resolve current Windows user SID.");
             var matching = Srv.IsServiceInstalledAndMatching(exe, coreBinPath, sid, out _);
             if (IsConnected && matching) return;
@@ -1450,10 +1450,16 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
         throw new IOException(ExtractErr(reply, "Dart TUN service failed to reload config.yaml."));
     }
 
-    public void ShutdownSync() {
+    internal void AttachPipeForTest(NamedPipeClientStream pipe, StreamWriter writer) {
+        lock (_disconnectLock) (_pipe, _writer) = (pipe, writer);
+    }
+
+    public void ShutdownSync() => ShutdownSyncCore(allowDisposing: false);
+
+    private void ShutdownSyncCore(bool allowDisposing) {
         _remoteCorePid = 0;
         var locked = false;
-        Try(() => { if (Volatile.Read(ref _disposed) == 0) locked = _writeLock.Wait(200); });
+        Try(() => { if (allowDisposing || Volatile.Read(ref _disposed) == 0) locked = _writeLock.Wait(200); });
         try {
             if (locked && _writer != null && IsConnected) Try(() => _writer.WriteLine("QUIT"));
             DisconnectInternal();
@@ -1530,7 +1536,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
 
     public void Dispose() {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        ShutdownSync();
+        ShutdownSyncCore(allowDisposing: true);
         Try(_lifecycleLock.Dispose);
         Try(_writeLock.Dispose);
     }

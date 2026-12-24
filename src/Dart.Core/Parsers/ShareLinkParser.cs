@@ -21,7 +21,11 @@ public static class ShareLinkParser {
         "vmess://", "vless://", "trojan://", "ss://", "ssr://", "hysteria://", "hysteria2://",
         "tuic://", "hy2://", "anytls://", "halo://", "socks://", "socks5://", "socks5h://", "socksh://"
     ], Ci);
-    private static readonly JsonElement JsonTrueElement = JsonDocument.Parse("true").RootElement.Clone();
+    private static readonly JsonElement JsonTrueElement = CreateJsonTrueElement();
+    private static JsonElement CreateJsonTrueElement() {
+        using var doc = JsonDocument.Parse("true");
+        return doc.RootElement.Clone();
+    }
 
     public static string Base64DecodeUtf8(string input) =>
         TryBase64DecodeCore(input.AsSpan(), 0, false, false, out var dec) ? dec : throw new FormatException("Invalid Base64 string.");
@@ -90,7 +94,7 @@ public static class ShareLinkParser {
             var node = scheme switch {
                 "vmess" => ParseVmess(norm[8..]), "ss" => ParseShadowsocks(norm[5..]),
                 "vless" or "trojan" or "hysteria2" or "hy2" or "tuic" or "anytls" or "halo" => ParseUriNode(scheme, norm, sep),
-                "socks5" or "socks" or "socks5h" => ParseSocksOrHttpUri(norm, "socks5"), _ => null
+                "socks5" or "socks" or "socks5h" or "socksh" => ParseSocksOrHttpUri(norm, "socks5"), _ => null
             };
             return node != null && TryNormalizeHostAndPort(node) ? node : null;
         } catch { return null; }

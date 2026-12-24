@@ -2878,6 +2878,164 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task AuditFixes_Commit1_RulesCliMcpMainConfigFakeIpWildcardAndDisposeQuit()
+    {
+        // 1. ClashYamlParser hydrates socks5 as "socks5" (not "socks")
+        var parsedSocks = ClashYamlParser.Parse("""
+            proxies:
+              - name: LocalSocks
+                type: socks5
+                server: 127.0.0.1
+                port: 1080
+            """);
+        Assert.Equal("socks5", Assert.Single(parsedSocks.Nodes).Type);
+
+        // 2. MainConfig accepts log-level: trace and rejects tun.mtu > 9000
+        var s = new AppSettings();
+        CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("log-level: trace\ntun:\n  mtu: 1500\n", s, true);
+        Assert.Equal("trace", s.LogLevel);
+        Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("tun:\n  mtu: 16384\n", new AppSettings(), true));
+
+        // 3. ToolboxService Fake-IP covers 100.127.0.0/16 & fc00::/18 without falsely matching fc01::1,
+        //    and offline InspectRouteAsync resolves DOMAIN-WILDCARD with exact confidence
+        Assert.True(ToolboxService.IsFakeIpAddress(IPAddress.Parse("100.127.0.5")));
+        Assert.True(ToolboxService.IsFakeIpAddress(IPAddress.Parse("fc00::1234")));
+        Assert.False(ToolboxService.IsFakeIpAddress(IPAddress.Parse("fc01::1")));
+
+        var tbDir = Path.Combine(_tempDir, "tb-wildcard");
+        var tbStore = new AppStore(tbDir);
+        var tbCore = new CoreManager(tbStore);
+        using var tbApi = new ClashApiClient();
+        var wcBuilt = new BuiltCoreConfig { Rules = ["DOMAIN-WILDCARD,*.corp.example,DIRECT", "MATCH,DIRECT"] };
+        var tb = new ToolboxService(tbStore, tbCore, tbApi,
+            () => Task.FromResult((new HydratedSubscription(), wcBuilt)));
+        var wcRes = await tb.InspectRouteAsync("git.corp.example", resolveDns: false);
+        Assert.Equal("DOMAIN-WILDCARD", wcRes.MatchedType);
+        Assert.Equal("DIRECT", wcRes.FinalOutbound);
+        Assert.Equal("exact", wcRes.Confidence);
+
+        // 4. ControlPipeServer manage_rule supports DOMAIN, DOMAIN-KEYWORD, DST-PORT, policy-group outbound,
+        //    and action=list under readonly mode; list_rules handles Mode="text"
+        var ctrlDir = Path.Combine(_tempDir, "pipe-rules");
+        var noBin = Path.Combine(_tempDir, "no-bin-pipe");
+        Directory.CreateDirectory(noBin);
+        using var ctrl = new DartController(ctrlDir, noBin);
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-grp",
+            Name = "GrpSub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-1", Type = "ss", Server = "1.2.3.4", Port = 443, Cipher = "aes-128-gcm", Password = "pw" }],
+            PolicyGroups = [new PolicyGroup { Name = "Streaming", Type = "select", Members = ["HK-1", "DIRECT"] }]
+        });
+        ctrl.Store.CommitProfileActivation("sub-grp");
+        ctrl.Store.UpdateSettings(x => { x.ControlMode = ControlConstants.ModeReadWrite; x.UseBuiltinRules = false; });
+
+        var rDom = await ctrl.ControlServer.DispatchRequestAsync(new()
+        {
+            Id = "1", Method = "manage_rule",
+            Params = new() { Action = "add", RuleType = "DOMAIN", Value = "exact.example.com", Outbound = "DIRECT" }
+        }, CancellationToken.None);
+        Assert.True(rDom.Ok, rDom.Error);
+
+        var rKw = await ctrl.ControlServer.DispatchRequestAsync(new()
+        {
+            Id = "2", Method = "manage_rule",
+            Params = new() { Action = "add", RuleType = "DOMAIN-KEYWORD", Value = "mykw", Outbound = "REJECT" }
+        }, CancellationToken.None);
+        Assert.True(rKw.Ok, rKw.Error);
+
+        var rPort = await ctrl.ControlServer.DispatchRequestAsync(new()
+        {
+            Id = "3", Method = "manage_rule",
+            Params = new() { Action = "add", RuleType = "DST-PORT", Value = "8443", Outbound = "Streaming" }
+        }, CancellationToken.None);
+        Assert.True(rPort.Ok, rPort.Error);
+
+        ctrl.Store.UpdateSettings(x => x.ControlMode = ControlConstants.ModeReadOnly);
+        var rList = await ctrl.ControlServer.DispatchRequestAsync(new()
+        {
+            Id = "4", Method = "manage_rule", Params = new() { Action = "list" }
+        }, CancellationToken.None);
+        Assert.True(rList.Ok, rList.Error);
+        Assert.Contains(rList.Data!.Rules!.LocalRules, r => r.Type == "RAW" && r.Value.Contains("8443"));
+        Assert.Contains(rList.Data!.Rules!.LocalRules, r => r.Type == "DOMAIN" && r.Value.Contains("exact.example.com"));
+        Assert.Contains(rList.Data!.Rules!.LocalRules, r => r.Type == "DOMAIN-KEYWORD" && r.Value.Contains("mykw"));
+
+        // 5. Compiled dartctl.exe rejects unknown flags & bad ints with exit 2 and parses Content-Type before Content-Length
+        var cliExe = CliEnvironmentService.ResolveSourceCliExePath();
+        Assert.NotNull(cliExe);
+        static async Task<(int Code, string Stdout, string Stderr)> RunCliAsync(string exe, string args, string? stdin = null)
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(exe, args)
+            {
+                RedirectStandardInput = stdin != null,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var p = System.Diagnostics.Process.Start(psi)!;
+            if (stdin != null)
+            {
+                await p.StandardInput.WriteAsync(stdin);
+                p.StandardInput.Close();
+            }
+            var oTask = p.StandardOutput.ReadToEndAsync();
+            var eTask = p.StandardError.ReadToEndAsync();
+            await p.WaitForExitAsync(new CancellationTokenSource(10_000).Token);
+            return (p.ExitCode, await oTask, await eTask);
+        }
+
+        var badFlag = await RunCliAsync(cliExe!, "proxy off --datadir D:\\Nope");
+        Assert.Equal(2, badFlag.Code);
+        var badInt = await RunCliAsync(cliExe!, "node list --limit abc");
+        Assert.Equal(2, badInt.Code);
+        var badConn = await RunCliAsync(cliExe!, "conn bogus");
+        Assert.Equal(2, badConn.Code);
+
+        var pingJson = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}";
+        var framed = $"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {Encoding.UTF8.GetByteCount(pingJson)}\r\n\r\n{pingJson}";
+        var mcpOut = await RunCliAsync(cliExe!, "mcp", framed);
+        Assert.Equal(0, mcpOut.Code);
+        Assert.Contains("\"id\":7", mcpOut.Stdout);
+        Assert.Contains("\"result\":{}", mcpOut.Stdout);
+
+        // 6. Codex MCP add command trims trailing separator from data-dir
+        var codexCmd = CliEnvironmentService.BuildCodexMcpAddCommand(@"C:\Tools\dartctl.exe", @"D:\DartData\");
+        Assert.DoesNotContain("\\\"", codexCmd);
+
+        // 7. ElevatedTunHelperClient.Dispose() sends QUIT before releasing write lock
+        var pipeName = $"dart-quit-test-{Guid.NewGuid():N}";
+        var sawQuit = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var srv = new System.IO.Pipes.NamedPipeServerStream(
+            pipeName, System.IO.Pipes.PipeDirection.InOut, 1,
+            System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+        var srvTask = Task.Run(async () =>
+        {
+            await srv.WaitForConnectionAsync();
+            using var sr = new StreamReader(srv, Encoding.UTF8, false, 1024, true);
+            using var sw = new StreamWriter(srv, Encoding.UTF8, 1024, true) { AutoFlush = true };
+            while (await sr.ReadLineAsync() is { } line)
+            {
+                if (line == "QUIT") { sawQuit.TrySetResult(true); await sw.WriteLineAsync("BYE"); break; }
+            }
+        });
+        var cliPipe = new System.IO.Pipes.NamedPipeClientStream(
+            ".", pipeName, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+        await cliPipe.ConnectAsync(3000);
+        using (var helperClient = new ElevatedTunHelperClient())
+        {
+            helperClient.AttachPipeForTest(cliPipe,
+                new StreamWriter(cliPipe, Encoding.UTF8, 1024, true) { AutoFlush = true });
+        }
+        var quitDone = await Task.WhenAny(sawQuit.Task, Task.Delay(3000)) == sawQuit.Task;
+        Assert.True(quitDone, "Expected ElevatedTunHelperClient.Dispose() to send QUIT.");
+        await Task.WhenAny(srvTask, Task.Delay(1000));
+    }
+
     private sealed class ChunkedReadTestStream(byte[] data, int chunkSize) : Stream
     {
         private int _offset;

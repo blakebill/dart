@@ -27,7 +27,7 @@ public static partial class CoreConfigBuilder {
         "enable device stack mtu inet4-address inet6-address auto-route strict-route " +
         "auto-detect-interface dns-hijack");
     private static readonly FrozenSet<string> AllowedMainModes = WordSet("rule global direct block");
-    private static readonly FrozenSet<string> AllowedMainLogLevels = WordSet("silent error warning warn info debug");
+    private static readonly FrozenSet<string> AllowedMainLogLevels = WordSet("silent error warning warn info debug trace");
     private static readonly FrozenSet<string> AllowedMainTunStacks = WordSet("system gvisor mixed smoltcp");
     private static readonly FrozenSet<string> MainConfigDnsUrlListKeys = WordSet(
         "nameserver fallback default-nameserver direct-nameserver proxy-server-nameserver");
@@ -220,8 +220,8 @@ public static partial class CoreConfigBuilder {
         if (TryGetNonNull(rootMap, "log-level", out var logEl)) {
             if (logEl.ValueKind != JK.String || logEl.GetString()?.Trim() is not { Length: > 0 } lv
                 || !AllowedMainLogLevels.Contains(lv))
-                throw new InvalidDataException(Err("log-level must be one of: silent, error, warning, warn, info, debug.",
-                    "log-level 必须为 silent、error、warning、warn、info 或 debug。"));
+                throw new InvalidDataException(Err("log-level must be one of: silent, error, warning, warn, info, debug, trace.",
+                    "log-level 必须为 silent、error、warning、warn、info、debug 或 trace。"));
             nextLog = AC.NormalizeLogLevel(lv);
         }
         if (TryGetNonNull(rootMap, "ipv6", out var v6El)) {
@@ -247,9 +247,9 @@ public static partial class CoreConfigBuilder {
                 nextTunStack = AC.NormalizeTunStack(sv);
             }
             if (TryGetNonNull(tm, "mtu", out var tmtu)) {
-                if (!TryGetStrictInt(tmtu, out var mv) || mv is < 1280 or > 65535)
-                    throw new InvalidDataException(Err("tun.mtu must be an integer between 1280 and 65535.",
-                        "tun.mtu 必须为 1280–65535 之间的整数。"));
+                if (!TryGetStrictInt(tmtu, out var mv) || mv is < 1280 or > 9000)
+                    throw new InvalidDataException(Err("tun.mtu must be an integer between 1280 and 9000.",
+                        "tun.mtu 必须为 1280–9000 之间的整数。"));
                 nextTunMtu = mv;
             }
             if (TryGetNonNull(tm, "auto-route", out var tar)) {

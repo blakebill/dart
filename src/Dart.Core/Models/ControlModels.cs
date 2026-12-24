@@ -19,6 +19,14 @@ public static class ControlConstants {
         _ => ModeReadOnly
     };
 
+    public static int GetDefaultRpcTimeoutMs(string? method) => (method?.Trim().ToLowerInvariant()) switch {
+        "toggle_tun" => 40_000,
+        "diagnose_network" or "dns_check" or "test_nodes" or "refresh_subscription" => 35_000,
+        "select_node" or "manage_rule" => 20_000,
+        "route_explain" => 15_000,
+        _ => 10_000
+    };
+
     public static string BuildPipeName(string userSid, string? customDataDir = null) {
         var normSid = (userSid ?? "").Trim().ToUpperInvariant();
         var input = string.IsNullOrWhiteSpace(customDataDir)

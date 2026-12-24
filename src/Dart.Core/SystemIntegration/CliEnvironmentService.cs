@@ -84,17 +84,20 @@ public static class CliEnvironmentService {
                     return (true, dstFull, false, null);
                 }
             }
-            var tmp = $"{dstFull}.tmp.{Environment.ProcessId}.{Guid.NewGuid():N}";
-            File.Copy(srcFull, tmp, overwrite: true);
+            var tmp = FileUtils.UniqueSibling(dstFull);
             try {
-                File.Move(tmp, dstFull, overwrite: true);
-                FileUtils.TryDelete(dstFull + ".new");
-                return (true, dstFull, false, null);
-            } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
-                var pending = dstFull + ".new";
-                Try(() => File.Move(tmp, pending, overwrite: true));
+                File.Copy(srcFull, tmp, overwrite: true);
+                try {
+                    File.Move(tmp, dstFull, overwrite: true);
+                    FileUtils.TryDelete(dstFull + ".new");
+                    return (true, dstFull, false, null);
+                } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+                    var pending = dstFull + ".new";
+                    Try(() => File.Move(tmp, pending, overwrite: true));
+                    return (File.Exists(dstFull), dstFull, true, null);
+                }
+            } finally {
                 FileUtils.TryDelete(tmp);
-                return (File.Exists(dstFull), dstFull, true, null);
             }
         } catch (Exception ex) {
             return (File.Exists(dst), dst, false, ex.Message);
@@ -209,7 +212,8 @@ public static class CliEnvironmentService {
 
     public static string BuildCodexMcpAddCommand(string? cliExePath = null, string? customDataDir = null) {
         var cmd = ResolveEffectiveCliCommandPath(cliExePath);
-        var tail = HasText(customDataDir) ? $" --data-dir \"{GetFullPath(customDataDir)}\"" : "";
+        var tail = HasText(customDataDir)
+            ? $" --data-dir \"{Path.TrimEndingDirectorySeparator(GetFullPath(customDataDir))}\"" : "";
         return $"codex mcp add dart_network -- \"{cmd}\" mcp{tail}";
     }
 

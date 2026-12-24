@@ -67,8 +67,11 @@ public sealed partial class ToolboxService(
     internal static bool IsFakeIpAddress(IPAddress ip) {
         Span<byte> b = stackalloc byte[16];
         if (!ip.TryWriteBytes(b, out var w)) return false;
-        if (w == 4) return b[0] == 198 && (b[1] & 0xFE) == 18;
-        return w == 16 && b[0] == 0xFC && (b[1] & 0xC0) == 0;
+        return ip.AddressFamily switch {
+            AddressFamily.InterNetwork when w == 4 => (b[0] == 198 && b[1] is 18 or 19) || (b[0] == 100 && b[1] == 127),
+            AddressFamily.InterNetworkV6 when w == 16 => b[0] == 0xFC && b[1] == 0x00 && (b[2] & 0xC0) == 0x00,
+            _ => false
+        };
     }
 
     public async Task<RouteInspectResult> InspectRouteAsync(
@@ -218,7 +221,7 @@ public sealed partial class ToolboxService(
                     if (firstCidr == int.MaxValue) firstCidr = i;
                     if (TryParseCidrV4(p, out var n4, out _, out var pre4)) { m4 |= 1UL << pre4; c4.TryAdd(((ulong)pre4 << 32) | n4, h); }
                     else if (TryParseCidrV6(p, out var n6, out var m6)) c6.Add((n6, m6, h));
-                } else flb.Add((h, t is "DOMAIN-KEYWORD" or "DOMAINKEYWORD"));
+                } else flb.Add((h, t is "DOMAIN-KEYWORD" or "DOMAINKEYWORD" or "DOMAIN-WILDCARD" or "DOMAINWILDCARD"));
             }
             return new(rules, ex, sf, c4, m4, [.. c6], [.. flb], firstCidr);
         }
@@ -266,6 +269,7 @@ public sealed partial class ToolboxService(
             return payload.TrimStart(".+") is var s && (host.Equals(s, IC)
                 || (host.Length > s.Length && host[host.Length - s.Length - 1] == '.' && host[^s.Length..].Equals(s, IC)));
         if (Is(type, "DOMAIN-KEYWORD") || Is(type, "DOMAINKEYWORD")) return host.Contains(payload, IC);
+        if (Is(type, "DOMAIN-WILDCARD") || Is(type, "DOMAINWILDCARD")) return Ccb.WildcardMatch(payload.ToString(), host.ToString());
         if (Is(type, "DST-PORT") || Is(type, "DSTPORT")) return port.HasValue ? MatchesPortSpec(payload, port.Value) : null;
         if (Is(type, "PROCESS-NAME") || Is(type, "PROCESSNAME")) return procSpan.IsEmpty ? null : procSpan.Equals(payload, IC);
         if (Is(type, "PROCESS-PATH") || Is(type, "PROCESSPATH"))
@@ -547,15 +551,7 @@ public sealed partial class ToolboxService(
     }
     private static bool IsTunFakeItem(DnsProbeItem it) => EqIc(it.Id, "system") && it.Answers.Count > 0
         && it.Answers.All(static a => IPAddress.TryParse(a, out var ip) && IsTunFakeIp(ip));
-    internal static bool IsTunFakeIp(IPAddress ip) {
-        Span<byte> b = stackalloc byte[16];
-        if (!ip.TryWriteBytes(b, out var w)) return false;
-        return ip.AddressFamily switch {
-            AddressFamily.InterNetwork when w == 4 => (b[0] == 198 && b[1] is 18 or 19) || (b[0] == 100 && b[1] == 127),
-            AddressFamily.InterNetworkV6 when w == 16 => b[0] == 0xFC && b[1] == 0x00 && (b[2] & 0xC0) == 0x00,
-            _ => false
-        };
-    }
+    internal static bool IsTunFakeIp(IPAddress ip) => IsFakeIpAddress(ip);
     private static bool IsPrivateIp(IPAddress ip) {
         if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.IsIPv6LinkLocal) return true;
         Span<byte> b = stackalloc byte[16];

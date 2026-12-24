@@ -12,19 +12,15 @@ namespace Dart.Core.Services;
 
 /// <summary>
 /// Host callbacks for <see cref="SubscriptionNodeService"/> (configured by DartController or standalone tests).
-/// Invoked outside AppStore._gate; CommitMutationAsync, StartCoreAsync, RestartCoreIfRunningAsync, and StopCoreAsync
-/// run outside CoreLifecycleLane, whereas ConfirmAppliedTicketAsync runs inside CoreLifecycleLane (no re-entry).
-/// Caller CancellationTokens (linked with per-subscription refresh CTS) propagate to fetch/apply hooks; apply or
-/// commit failures execute single rollback/compensation before rethrowing to the caller.
+/// Invoked outside AppStore._gate; CommitMutationAsync, StartCoreAsync, and RestartCoreIfRunningAsync
+/// run outside CoreLifecycleLane. Caller CancellationTokens (linked with per-subscription refresh CTS) propagate
+/// to fetch/apply hooks; apply or commit failures execute single rollback/compensation before rethrowing.
 /// </summary>
 public sealed class SubscriptionNodeServiceHooks {
     internal IMutationServiceHost? Host { get; init; }
-    public Func<int> GetRunningProxyPort { get; init; } = static () => 0;
     public Func<bool, CancellationToken, bool, Task> CommitMutationAsync { get; init; } = static (_, _, _) => Task.CompletedTask;
     public Func<CancellationToken, Task> StartCoreAsync { get; init; } = static _ => Task.CompletedTask;
     public Func<CancellationToken, Task> RestartCoreIfRunningAsync { get; init; } = static _ => Task.CompletedTask;
-    public Func<bool, CancellationToken, Task> StopCoreAsync { get; init; } = static (_, _) => Task.CompletedTask;
-    public Func<ConfigApplyTicket, bool, CancellationToken, Task<bool>>? ConfirmAppliedTicketAsync { get; init; }
     public Action<bool>? TrimIfDeepSleep { get; init; }
     public Func<string, int, CancellationToken, int, Task<FetchedSubscriptionResult>>? FetchSubscriptionAsync { get; init; }
 }
@@ -46,7 +42,7 @@ public sealed class SubscriptionNodeService(
     private readonly KeyedRefreshCancellationRegistry _subRefreshes = new();
 
     private AppSettings Cfg => _store.GetSettings();
-    private int RunningProxyPort => _hooks.GetRunningProxyPort();
+    private int RunningProxyPort => _core?.IsRunning == true ? _store.CurrentMixedPort : 0;
     private bool HasCoreBinary => _core?.ResolveBinaryPath() != null;
     private bool IsCoreProcessRunning => _core?.IsRunning ?? _runtime.IsCoreRunning;
     private string? EffectiveActiveProfileId => _activation?.GetEffectiveActiveProfileId() ?? _store.ActiveSubId;
@@ -55,9 +51,7 @@ public sealed class SubscriptionNodeService(
         "Profile was updated in the background since you opened the editor. Click Save again to overwrite with your draft.",
         "打开编辑器后配置已在后台更新。再次点击「保存」将以当前草稿覆盖，或关闭放弃。"));
     private Task<bool> ConfirmAppliedTicketAsync(ConfigApplyTicket ticket, bool completePendingRecovery, CancellationToken ct) =>
-        _hooks.ConfirmAppliedTicketAsync is { } fn ? fn(ticket, completePendingRecovery, ct)
-            : Task.FromResult(_applyTracker.TryConfirmApplied(
-                ticket, _runtime.CurrentCoreGeneration, ticket.InputSnapshot, IsEn, out _, out _));
+        _runtime.ConfirmAppliedTicketAsync(ticket, completePendingRecovery, ct);
 
     public static string GenerateRandomProfileName(IReadOnlyCollection<string>? existingNames = null) {
         const string alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -215,7 +209,7 @@ public sealed class SubscriptionNodeService(
         if (!removed) return false;
         if (wasActive && _runtime.ActiveOrIntended) {
             if (EffectiveActiveProfileId != null) await CA(_hooks.RestartCoreIfRunningAsync(ct));
-            else await CA(_hooks.StopCoreAsync(true, ct));
+            else await CA(_runtime.RunExclusiveStopAsync(true, ct));
         } else {
             MarkSavedPendingStartIfStopped();
             RaiseStateChanged();

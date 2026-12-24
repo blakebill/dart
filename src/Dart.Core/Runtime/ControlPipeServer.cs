@@ -1,66 +1,50 @@
 using System.Collections.Concurrent;
 using System.IO.Pipes;
 using System.Security.AccessControl;
-using System.Security.Principal;
-using System.Text;
 using System.Text.Json;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Smart;
+using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Jc = Dart.Core.Serialization.DartJsonContext;
-using Sid = System.Security.Principal.SecurityIdentifier;
-using Wks = System.Security.Principal.WellKnownSidType;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.ControlConstants;
 using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
-internal sealed class ControlPipeHost {
-    public required Func<string> GetControlMode { get; init; }
-    public required Func<CancellationToken, Task<CoreRuntimeStatus>> GetRuntimeStatusAsync { get; init; }
-    public required Func<AppSettings> GetSettings { get; init; }
-    public required Func<string?> GetActiveProfileName { get; init; }
-    public required Func<CancellationToken, Task<List<ProxyNode>>> GetDisplayNodesAsync { get; init; }
-    public required Func<IReadOnlyList<ProxyNode>, bool, (int Reachable, int Total, bool Ready)> GetAvailableNodesSummary { get; init; }
-    public required Func<string?, int?> GetEffectiveNodeDelay { get; init; }
-    public required Func<Dictionary<string, SmartNodeQuality>?> PeekNodeQualities { get; init; }
-    public required Func<ManagedNodeOverride?> GetNodeOverride { get; init; }
-    public required Func<CancellationToken, Task<List<PolicyGroupViewItem>>> GetPolicyGroupsAsync { get; init; }
-    public required Func<List<PolicyGroupViewItem>> GetCachedPolicyGroups { get; init; }
-    public required Func<string, string?, string?, bool, CancellationToken, Task<RouteInspectResult>> ExplainRouteAsync { get; init; }
-    public required Func<bool, CancellationToken, Task<NetworkDiagResult>> RunNetworkDiagnosticsAsync { get; init; }
-    public required Func<string, CancellationToken, Task<DnsCompareResult>> CompareDnsAsync { get; init; }
-    public required Func<int, CancellationToken, Task<SmartInspectResponse?>> GetSmartInspectAsync { get; init; }
-    public required Func<CancellationToken, Task<ConnectionSnapshotView>> GetConnectionsSnapshotAsync { get; init; }
-    public required Func<CancellationToken, Task<DnsRecordsSnapshot>> GetDnsRecordsAsync { get; init; }
-    public required Func<List<LogEntry>> GetRecentLogs { get; init; }
-    public required Func<List<LocalRuleRecord>> GetLocalRules { get; init; }
-    public required Func<CancellationToken, Task<int>> GetActiveRuleCountAsync { get; init; }
-    public required Func<(long Up, long Down)> GetSessionTrafficTotals { get; init; }
-    public required Func<string, CancellationToken, Task> SelectNodeAsync { get; init; }
-    public required Func<string, string, CancellationToken, Task> SelectGroupOutboundAsync { get; init; }
-    public required Func<string, CancellationToken, Task> SetNodeOverrideAsync { get; init; }
-    public required Func<CancellationToken, Task> ClearNodeOverrideAsync { get; init; }
-    public required Func<string, CancellationToken, Task> SetClashModeAsync { get; init; }
-    public required Func<bool, CancellationToken, Task> SetSystemProxyAsync { get; init; }
-    public required Func<bool> CanToggleTunWithoutElevation { get; init; }
-    public required Func<bool, CancellationToken, Task<bool>> SetTunModeAsync { get; init; }
-    public required Func<string, string, string, CancellationToken, Task<string>> AddQuickLocalRuleAsync { get; init; }
-    public required Func<LocalRuleRecord, CancellationToken, Task<LocalRuleRecord>> SaveLocalRuleAsync { get; init; }
-    public required Func<string, CancellationToken, Task<bool>> RemoveLocalRuleAsync { get; init; }
-    public required Func<string, int, CancellationToken, Task<int?>> TestSingleNodeDelayAsync { get; init; }
-    public required Func<CancellationToken, Task<bool>> FlushDnsCacheAsync { get; init; }
-    public required Func<CancellationToken, Task<bool>> FlushFakeIpCacheAsync { get; init; }
-    public required Func<CancellationToken, Task> CloseAllConnectionsAsync { get; init; }
-    public required Func<IReadOnlyList<string>, CancellationToken, Task<int>> CloseConnectionsManyAsync { get; init; }
-    public required Func<string, string> RedactText { get; init; }
-    public required Action<string> LogAudit { get; init; }
-    public required Action<bool> TrimIfDeepSleep { get; init; }
+internal interface IControlPipeHost {
+    Task<CoreRuntimeStatus> GetRuntimeStatusAsync(CancellationToken ct);
+    string? GetActiveProfileName();
+    Task<List<ProxyNode>> GetDisplayNodesAsync(CancellationToken ct);
+    (int Reachable, int Total, bool Ready) GetAvailableNodesSummary(IReadOnlyList<ProxyNode> allNodes, bool running);
+    int? GetEffectiveNodeDelay(string? nodeName);
+    Dictionary<string, SmartNodeQuality>? PeekNodeQualities();
+    Task<List<PolicyGroupViewItem>> GetPolicyGroupsAsync(CancellationToken ct);
+    List<PolicyGroupViewItem> GetCachedPolicyGroups();
+    Task<RouteInspectResult> ExplainRouteAsync(string rawTarget, string? network, string? processName, bool resolveDns, CancellationToken ct);
+    Task<SmartInspectResponse?> GetSmartInspectAsync(int limit, CancellationToken ct);
+    Task<int> GetActiveRuleCountAsync(CancellationToken ct);
+    Task SelectNodeAsync(string nodeOrGroupName, CancellationToken ct);
+    Task SelectGroupOutboundAsync(string groupName, string outbound, CancellationToken ct);
+    Task SetNodeOverrideAsync(string nodeName, CancellationToken ct);
+    Task ClearNodeOverrideAsync(CancellationToken ct);
+    Task SetClashModeAsync(string nextMode, CancellationToken ct);
+    Task SetSystemProxyAsync(bool enable, CancellationToken ct);
+    bool CanToggleTunWithoutElevation();
+    Task<bool> SetTunModeAsync(bool enable, CancellationToken ct);
+    Task<string> AddQuickLocalRuleAsync(string matchType, string rawValue, string target, CancellationToken ct);
+    Task<LocalRuleRecord> SaveLocalRuleAsync(LocalRuleRecord record, CancellationToken ct);
+    Task<bool> RemoveLocalRuleAsync(string id, CancellationToken ct);
+    Task<int?> TestSingleNodeDelayAsync(string nodeName, int timeoutMs, CancellationToken ct);
+    void LogAudit(string message);
+    void TrimIfDeepSleep(bool compact);
 }
 
-internal sealed class ControlPipeServer(ControlPipeHost host, string? customDataDir = null) {
+internal sealed class ControlPipeServer(
+    AppStore store, CoreManager core, ClashApiClient api, ConnectionSnapshotService connections,
+    ToolboxService toolbox, IControlPipeHost host, string? customDataDir = null) {
     private static readonly HashSet<string> AllowedRuleTypes = new(ScIc) {
         "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6", "PROCESS-NAME", "DST-PORT"
     };
@@ -229,6 +213,15 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
 
     private static ControlRpcResponse Ok(string id, ControlRpcResultData data) =>
         new() { Id = id, Ok = true, Data = data };
+    private static ControlRpcResponse MutationOk(
+        string id, string op, bool dry, string summary, string? before = null, string? after = null) =>
+        Ok(id, new() { Mutation = new() { Applied = !dry, DryRun = dry, Operation = op, Summary = summary, Before = before, After = after } });
+    private static bool MatchesRegionFilter(ProxyNode node, string? region) {
+        if (!HasText(region)) return true;
+        var rc = NodeRegionDetector.DetectRegion(node);
+        return EqIc(rc, region) || NodeRegionDetector.GetRegionLabel(rc, "en").Contains(region, IC)
+            || NodeRegionDetector.GetRegionLabel(rc, "zh").Contains(region, IC);
+    }
     private static ControlRpcResponse Fail(string id, string code, string message, ControlRpcResultData? data = null) =>
         new() { Id = id, Ok = false, ErrorCode = code, Error = message, Data = data };
 
@@ -236,7 +229,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         var id = req.Id ?? "";
         var method = (req.Method ?? "").Trim().ToLowerInvariant();
         if (_shuttingDown) return new() { Id = id, Ok = false, ShuttingDown = true, ErrorCode = "shutting_down", Error = "Dart is shutting down." };
-        var mode = NormalizeMode(host.GetControlMode());
+        var mode = NormalizeMode(store.GetSettings().ControlMode);
         if (mode == ModeOff) return Fail(id, "control_disabled", "CLI/MCP control interface is disabled in Dart.");
         var p = req.Params ?? new ControlRpcParams();
         var isReadOnly = ReadOnlyMethods.Contains(method)
@@ -270,27 +263,27 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                 _ => Fail(id, "unknown_method", $"Unknown control method '{req.Method}'.")
             };
         } catch (ArgumentException ex) {
-            return Fail(id, "invalid_params", host.RedactText(ex.Message));
+            return Fail(id, "invalid_params", toolbox.RedactForExport(ex.Message));
         } catch (InvalidOperationException ex) {
-            return Fail(id, "invalid_state", host.RedactText(ex.Message));
+            return Fail(id, "invalid_state", toolbox.RedactForExport(ex.Message));
         } catch (KeyNotFoundException ex) {
-            return Fail(id, "not_found", host.RedactText(ex.Message));
+            return Fail(id, "not_found", toolbox.RedactForExport(ex.Message));
         } catch (OperationCanceledException) {
             return Fail(id, "cancelled", "Operation timed out or was cancelled.");
         } catch (Exception ex) {
-            return Fail(id, "internal_error", host.RedactText(ex.Message));
+            return Fail(id, "internal_error", toolbox.RedactForExport(ex.Message));
         }
     }
 
     private async Task<ControlRpcResponse> HandleGetStatusAsync(string id, CancellationToken ct) {
         var st = await CA(host.GetRuntimeStatusAsync(ct));
-        var s = host.GetSettings();
+        var s = store.GetSettings();
         var nodes = await CA(host.GetDisplayNodesAsync(ct));
         var (reachable, total, _) = host.GetAvailableNodesSummary(nodes, st.Running);
-        var (up, down) = host.GetSessionTrafficTotals();
+        var (up, down) = api.SessionTrafficTotals;
         var activeConns = 0;
         if (st.Running) {
-            var snap = await CA(TryAsync(() => host.GetConnectionsSnapshotAsync(ct)));
+            var snap = await CA(TryAsync(() => connections.GetSnapshotAsync(ct)));
             activeConns = snap?.TotalConnections ?? 0;
         }
         return Ok(id, new() {
@@ -311,17 +304,14 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         var st = await CA(host.GetRuntimeStatusAsync(ct));
         var nodes = await CA(host.GetDisplayNodesAsync(ct));
         var qualities = host.PeekNodeQualities();
-        var pin = host.GetNodeOverride();
+        var pin = store.GetNodeOverride();
         var q = p.Query?.Trim();
         var reg = p.Region?.Trim();
         var limit = Math.Clamp(p.Limit ?? 100, 1, 500);
         List<ControlNodeItemDto> items = [];
         foreach (var n in nodes) {
             var rCode = NodeRegionDetector.DetectRegion(n);
-            if (HasText(reg) && !EqIc(rCode, reg)
-                && !NodeRegionDetector.GetRegionLabel(rCode, "en").Contains(reg, IC)
-                && !NodeRegionDetector.GetRegionLabel(rCode, "zh").Contains(reg, IC))
-                continue;
+            if (!MatchesRegionFilter(n, reg)) continue;
             if (HasText(q) && !n.Name.Contains(q, IC) && !n.Type.Contains(q, IC)) continue;
             SmartNodeQuality? sq = null;
             qualities?.TryGetValue(n.Name, out sq);
@@ -364,7 +354,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
             Route = new() {
                 Input = r.Input, Host = r.Host, Port = r.Port, Network = net, ProcessName = p.ProcessName?.Trim(),
                 ResolvedIps = [.. r.Addresses], FakeIpFiltered = r.FakeIpFiltered,
-                DnsError = r.DnsError != null ? host.RedactText(r.DnsError) : null,
+                DnsError = r.DnsError != null ? toolbox.RedactForExport(r.DnsError) : null,
                 Source = r.Source, MatchedType = r.MatchedType, MatchedPayload = r.MatchedPayload,
                 MatchedRuleText = ruleText, Chain = [.. r.Chain], FinalOutbound = r.FinalOutbound,
                 DnsResolver = r.DnsResolver, DnsDetour = r.DnsDetour, DnsSkipped = r.DnsSkipped,
@@ -377,12 +367,12 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
 
     private async Task<ControlRpcResponse> HandleDiagnoseAsync(string id, CancellationToken ct) {
         var st = await CA(host.GetRuntimeStatusAsync(ct));
-        var d = await CA(host.RunNetworkDiagnosticsAsync(st.SystemProxyOn, ct));
+        var d = await CA(toolbox.RunNetworkDiagnosticsAsync(st.SystemProxyOn, ct));
         return Ok(id, new() {
             Diagnostics = new() {
                 GeneratedAt = d.GeneratedAt, PassCount = d.PassCount, WarnCount = d.WarnCount, FailCount = d.FailCount,
                 Checks = [.. d.Checks.Select(c => new ControlDiagCheckDto {
-                    Id = c.Id, Status = c.Status, Detail = host.RedactText(c.Detail), DurationMs = c.DurationMs
+                    Id = c.Id, Status = c.Status, Detail = toolbox.RedactForExport(c.Detail), DurationMs = c.DurationMs
                 })]
             }
         });
@@ -390,13 +380,13 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
 
     private async Task<ControlRpcResponse> HandleDnsCheckAsync(string id, ControlRpcParams p, CancellationToken ct) {
         if (Blank(p.Target)) throw new ArgumentException("Target domain is required.");
-        var r = await CA(host.CompareDnsAsync(p.Target.Trim(), ct));
+        var r = await CA(toolbox.CompareDnsAsync(p.Target.Trim(), ct));
         return Ok(id, new() {
             DnsCompare = new() {
                 Host = r.Host, AssessmentStatus = r.AssessmentStatus, AssessmentResult = r.AssessmentResult,
                 Probes = [.. r.Results.Select(x => new ControlDnsProbeDto {
                     Id = x.Id, Address = x.Address, Via = x.Via, Status = x.Status, Answers = [.. x.Answers],
-                    DurationMs = x.DurationMs, Error = x.Error != null ? host.RedactText(x.Error) : null
+                    DurationMs = x.DurationMs, Error = x.Error != null ? toolbox.RedactForExport(x.Error) : null
                 })]
             }
         });
@@ -405,7 +395,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
     private async Task<ControlRpcResponse> HandleSmartTelemetryAsync(string id, ControlRpcParams p, CancellationToken ct) {
         var limit = Math.Clamp(p.Limit ?? 24, 1, 64);
         var snap = await CA(host.GetSmartInspectAsync(limit, ct));
-        var s = host.GetSettings();
+        var s = store.GetSettings();
         if (snap == null) {
             return Ok(id, new() {
                 Smart = new() { Mode = s.SmartMode, Summary = "Smart telemetry unavailable (core stopped or not yet sampled)." }
@@ -432,7 +422,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         var q = p.Query?.Trim() ?? "";
         var ctx = new ControlTrafficContextDto();
         if (incConns) {
-            var snap = await CA(TryAsync(() => host.GetConnectionsSnapshotAsync(ct)));
+            var snap = await CA(TryAsync(() => connections.GetSnapshotAsync(ct)));
             if (snap != null) {
                 (ctx.ActiveConnections, ctx.UploadTotal, ctx.DownloadTotal, ctx.UploadRate, ctx.DownloadRate) =
                     (snap.TotalConnections, snap.Up, snap.Down, snap.TotalUpRate, snap.TotalDownRate);
@@ -454,7 +444,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
             }
         }
         if (incDns) {
-            var dns = await CA(TryAsync(() => host.GetDnsRecordsAsync(ct)));
+            var dns = await CA(TryAsync(() => api.GetDnsRecordsAsync(ct)));
             if (dns?.Records is { Count: > 0 } recs) {
                 for (var i = recs.Count - 1; i >= 0 && ctx.DnsRecords.Count < limit; i--) {
                     var r = recs[i];
@@ -467,10 +457,10 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
             }
         }
         if (incLogs) {
-            var logs = host.GetRecentLogs();
+            var logs = core.GetRecentLogs();
             for (var i = logs.Count - 1; i >= 0 && ctx.Logs.Count < limit; i--) {
                 var l = logs[i];
-                var redacted = host.RedactText(l.Line);
+                var redacted = toolbox.RedactForExport(l.Line);
                 if (HasText(q) && !redacted.Contains(q, IC) && !l.Level.Contains(q, IC)) continue;
                 ctx.Logs.Add(new() {
                     Time = l.Timestamp.ToLocalTime().ToString("HH:mm:ss"),
@@ -493,7 +483,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         var limit = Math.Clamp(p.Limit ?? 100, 1, 500);
         var activeCount = await CA(host.GetActiveRuleCountAsync(ct));
         List<ControlLocalRuleDto> list = [];
-        foreach (var r in host.GetLocalRules()) {
+        foreach (var r in store.ListLocalRules()) {
             var (rType, rVal) = (FormatLocalRuleType(r), FormatLocalRuleValue(r));
             if (HasText(q) && !rVal.Contains(q, IC) && !rType.Contains(q, IC) && !r.Target.Contains(q, IC) && !r.Name.Contains(q, IC))
                 continue;
@@ -507,19 +497,14 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         var dry = p.DryRun == true;
         var st = await CA(host.GetRuntimeStatusAsync(ct));
         if (p.Pin == false && Blank(p.Node)) {
-            var curPin = host.GetNodeOverride();
+            var curPin = store.GetNodeOverride();
             var before = curPin != null ? $"{curPin.Group} -> {curPin.Name}" : "none";
             if (!dry) {
                 await CA(host.ClearNodeOverrideAsync(ct));
                 host.LogAudit("[Control] Cleared force node pin.");
             }
-            return Ok(id, new() {
-                Mutation = new() {
-                    Applied = !dry, DryRun = dry, Operation = "unpin_node",
-                    Summary = dry ? $"Would clear node pin ({before})." : "Cleared node pin.",
-                    Before = before, After = "none"
-                }
-            });
+            return MutationOk(id, "unpin_node", dry,
+                dry ? $"Would clear node pin ({before})." : "Cleared node pin.", before, "none");
         }
         var target = p.Node?.Trim();
         if (Blank(target)) throw new ArgumentException("Target node or group name is required.");
@@ -539,13 +524,9 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                 await CA(host.SelectGroupOutboundAsync(grpName, canonical, ct));
                 host.LogAudit($"[Control] Group '{grpName}' -> '{canonical}'.");
             }
-            return Ok(id, new() {
-                Mutation = new() {
-                    Applied = !dry, DryRun = dry, Operation = "select_group_outbound",
-                    Summary = dry ? $"Would set group '{grpName}' to '{canonical}'." : $"Set group '{grpName}' to '{canonical}'.",
-                    Before = grp.CurrentOutbound, After = canonical
-                }
-            });
+            return MutationOk(id, "select_group_outbound", dry,
+                dry ? $"Would set group '{grpName}' to '{canonical}'." : $"Set group '{grpName}' to '{canonical}'.",
+                grp.CurrentOutbound, canonical);
         }
         var nodes = await CA(host.GetDisplayNodesAsync(ct));
         var isBuiltIn = canonical is AutoGroup or SmartGroup or FallbackGroup or "DIRECT" or "REJECT";
@@ -557,44 +538,31 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                 await CA(host.SetNodeOverrideAsync(canonical, ct));
                 host.LogAudit($"[Control] Pinned Smart/Auto node to '{canonical}'.");
             }
-            return Ok(id, new() {
-                Mutation = new() {
-                    Applied = !dry, DryRun = dry, Operation = "pin_node",
-                    Summary = dry ? $"Would pin active strategy group to '{canonical}'." : $"Pinned active strategy group to '{canonical}'.",
-                    Before = host.GetNodeOverride()?.Name ?? st.ResolvedNode, After = canonical
-                }
-            });
+            return MutationOk(id, "pin_node", dry,
+                dry ? $"Would pin active strategy group to '{canonical}'." : $"Pinned active strategy group to '{canonical}'.",
+                store.GetNodeOverride()?.Name ?? st.ResolvedNode, canonical);
         }
         if (!dry) {
             await CA(host.SelectNodeAsync(canonical, ct));
             host.LogAudit($"[Control] Selected outbound '{canonical}'.");
         }
-        return Ok(id, new() {
-            Mutation = new() {
-                Applied = !dry, DryRun = dry, Operation = "select_node",
-                Summary = dry ? $"Would select '{canonical}' on {ProxyGroup}." : $"Selected '{canonical}' on {ProxyGroup}.",
-                Before = st.Selected, After = canonical
-            }
-        });
+        return MutationOk(id, "select_node", dry,
+            dry ? $"Would select '{canonical}' on {ProxyGroup}." : $"Selected '{canonical}' on {ProxyGroup}.",
+            st.Selected, canonical);
     }
 
     private async Task<ControlRpcResponse> HandleSwitchModeAsync(string id, ControlRpcParams p, CancellationToken ct) {
         var next = (p.Mode ?? "").Trim().ToLowerInvariant();
         if (next is not ("rule" or "global" or "direct" or "block"))
             throw new ArgumentException("Mode must be one of: rule, global, direct, block.");
-        var prev = host.GetSettings().ClashMode;
+        var prev = store.GetSettings().ClashMode;
         var dry = p.DryRun == true;
         if (!dry) {
             await CA(host.SetClashModeAsync(next, ct));
             host.LogAudit($"[Control] Mode switched: {prev} -> {next}.");
         }
-        return Ok(id, new() {
-            Mutation = new() {
-                Applied = !dry, DryRun = dry, Operation = "switch_mode",
-                Summary = dry ? $"Would switch mode from '{prev}' to '{next}'." : $"Switched mode from '{prev}' to '{next}'.",
-                Before = prev, After = next
-            }
-        });
+        return MutationOk(id, "switch_mode", dry,
+            dry ? $"Would switch mode from '{prev}' to '{next}'." : $"Switched mode from '{prev}' to '{next}'.", prev, next);
     }
 
     private async Task<ControlRpcResponse> HandleSetSystemProxyAsync(string id, ControlRpcParams p, CancellationToken ct) {
@@ -608,19 +576,15 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
             await CA(host.SetSystemProxyAsync(enable, ct));
             host.LogAudit($"[Control] System proxy -> {(enable ? "on" : "off")}.");
         }
-        return Ok(id, new() {
-            Mutation = new() {
-                Applied = !dry, DryRun = dry, Operation = "set_system_proxy",
-                Summary = dry ? $"Would turn System Proxy {(enable ? "on" : "off")}." : $"System Proxy turned {(enable ? "on" : "off")}.",
-                Before = st.SystemProxyOn ? "on" : "off", After = enable ? "on" : "off"
-            }
-        });
+        return MutationOk(id, "set_system_proxy", dry,
+            dry ? $"Would turn System Proxy {(enable ? "on" : "off")}." : $"System Proxy turned {(enable ? "on" : "off")}.",
+            st.SystemProxyOn ? "on" : "off", enable ? "on" : "off");
     }
 
     private async Task<ControlRpcResponse> HandleToggleTunAsync(string id, ControlRpcParams p, CancellationToken ct) {
         if (!p.Enable.HasValue) throw new ArgumentException("Parameter 'enable' (true/false) is required.");
         var enable = p.Enable.Value;
-        var prev = host.GetSettings().EnableTun;
+        var prev = store.GetSettings().EnableTun;
         var dry = p.DryRun == true;
         if (enable && !host.CanToggleTunWithoutElevation()) {
             return Fail(id, "elevation_required",
@@ -636,13 +600,9 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
             await CA(host.SetTunModeAsync(enable, ct));
             host.LogAudit($"[Control] TUN mode -> {(enable ? "on" : "off")}.");
         }
-        return Ok(id, new() {
-            Mutation = new() {
-                Applied = !dry, DryRun = dry, Operation = "toggle_tun",
-                Summary = dry ? $"Would turn TUN {(enable ? "on" : "off")}." : $"TUN mode turned {(enable ? "on" : "off")}.",
-                Before = prev ? "on" : "off", After = enable ? "on" : "off"
-            }
-        });
+        return MutationOk(id, "toggle_tun", dry,
+            dry ? $"Would turn TUN {(enable ? "on" : "off")}." : $"TUN mode turned {(enable ? "on" : "off")}.",
+            prev ? "on" : "off", enable ? "on" : "off");
     }
 
     private async Task<ControlRpcResponse> HandleManageRuleAsync(string id, ControlRpcParams p, CancellationToken ct) {
@@ -652,20 +612,15 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         if (action == "remove") {
             var ruleId = p.RuleId?.Trim();
             if (Blank(ruleId)) throw new ArgumentException("Parameter 'ruleId' is required for remove.");
-            var existing = host.GetLocalRules().FirstOrDefault(r => Eq(r.Id, ruleId))
+            var existing = store.ListLocalRules().FirstOrDefault(r => Eq(r.Id, ruleId))
                 ?? throw new KeyNotFoundException($"Local rule '{ruleId}' not found.");
             var desc = $"{FormatLocalRuleType(existing)},{FormatLocalRuleValue(existing)},{existing.Target}";
             if (!dry) {
                 await CA(host.RemoveLocalRuleAsync(ruleId, ct));
                 host.LogAudit($"[Control] Removed local rule {desc}.");
             }
-            return Ok(id, new() {
-                Mutation = new() {
-                    Applied = !dry, DryRun = dry, Operation = "remove_rule",
-                    Summary = dry ? $"Would remove local rule '{desc}'." : $"Removed local rule '{desc}'.",
-                    Before = desc, After = null
-                }
-            });
+            return MutationOk(id, "remove_rule", dry,
+                dry ? $"Would remove local rule '{desc}'." : $"Removed local rule '{desc}'.", desc);
         }
         if (action != "add") throw new ArgumentException("Action must be 'list', 'add', or 'remove'.");
         var rType = (p.RuleType ?? "").Trim().ToUpperInvariant();
@@ -703,13 +658,8 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                 }, ct));
             host.LogAudit($"[Control] Added local rule {ruleLine}.");
         }
-        return Ok(id, new() {
-            Mutation = new() {
-                Applied = !dry, DryRun = dry, Operation = "add_rule",
-                Summary = dry ? $"Would add local rule '{ruleLine}'." : $"Added local rule '{ruleLine}'.",
-                After = ruleLine
-            }
-        });
+        return MutationOk(id, "add_rule", dry,
+            dry ? $"Would add local rule '{ruleLine}'." : $"Added local rule '{ruleLine}'.", after: ruleLine);
     }
 
     private async Task<ControlRpcResponse> HandleTestNodesAsync(string id, ControlRpcParams p, CancellationToken ct) {
@@ -726,12 +676,7 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
             var reg = p.Region?.Trim();
             foreach (var n in nodes) {
                 if (PolicyGroupNormalizer.IsInfoPseudoNodeName(n.Name)) continue;
-                if (HasText(reg)) {
-                    var rc = NodeRegionDetector.DetectRegion(n);
-                    if (!EqIc(rc, reg)
-                        && !NodeRegionDetector.GetRegionLabel(rc, "en").Contains(reg, IC)
-                        && !NodeRegionDetector.GetRegionLabel(rc, "zh").Contains(reg, IC)) continue;
-                }
+                if (!MatchesRegionFilter(n, reg)) continue;
                 candidates.Add(n.Name);
                 if (candidates.Count >= limit) break;
             }
@@ -758,28 +703,28 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         var q = p.Query?.Trim() ?? "";
         List<string> done = [];
         if (action is "dns" or "all") {
-            if (!dry) await CA(host.FlushDnsCacheAsync(ct));
+            if (!dry) await CA(api.FlushDnsCacheAsync(ct));
             done.Add("dns");
         }
         if (action is "fakeip" or "all") {
-            if (!dry) await CA(host.FlushFakeIpCacheAsync(ct));
+            if (!dry) await CA(api.FlushFakeIpCacheAsync(ct));
             done.Add("fakeip");
         }
         if (action is "connections" or "all") {
             if (HasText(q)) {
-                var snap = await CA(host.GetConnectionsSnapshotAsync(ct));
+                var snap = await CA(connections.GetSnapshotAsync(ct));
                 var ids = snap.Rows.Where(c =>
                     c.Metadata.Host.Contains(q, IC) || c.Metadata.DestinationIp.Contains(q, IC)
                     || (c.Metadata.Process?.Contains(q, IC) == true)).Select(static c => c.Id).ToList();
-                if (!dry && ids.Count > 0) await CA(host.CloseConnectionsManyAsync(ids, ct));
+                if (!dry && ids.Count > 0) await CA(api.CloseConnectionsManyAsync(ids, ct));
                 done.Add($"connections({ids.Count} matched)");
             } else {
-                if (!dry) await CA(host.CloseAllConnectionsAsync(ct));
+                if (!dry) await CA(api.CloseAllConnectionsAsync(ct));
                 done.Add("connections(all)");
             }
         }
         var summary = (dry ? "Would flush: " : "Flushed: ") + string.Join(", ", done);
         if (!dry) host.LogAudit($"[Control] {summary}.");
-        return Ok(id, new() { Mutation = new() { Applied = !dry, DryRun = dry, Operation = "flush_runtime", Summary = summary } });
+        return MutationOk(id, "flush_runtime", dry, summary);
     }
 }

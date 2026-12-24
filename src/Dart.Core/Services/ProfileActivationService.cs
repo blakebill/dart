@@ -11,31 +11,31 @@ using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Services;
 
-/// <summary>
-/// Host callbacks for <see cref="ProfileActivationService"/> (configured by DartController or standalone tests).
-/// All hooks run strictly outside AppStore._gate; CaptureCurrentDesiredSnapshot may run inside or outside
-/// CoreLifecycleLane, whereas ConfirmAppliedTicketAsync runs inside CoreLifecycleLane (no re-entry).
-/// Caller CancellationTokens propagate to validation and confirmation hooks; pre-apply validation errors fail cleanly
-/// without store mutation, while activation failures execute single rollback and kernel compensation before rethrowing.
-/// </summary>
-public sealed class ProfileActivationServiceHooks {
-    internal IMutationServiceHost? Host { get; init; }
-    public Func<ConfigInputSnapshot>? CaptureCurrentDesiredSnapshot { get; init; }
-    public Func<ConfigApplyTicket, bool, CancellationToken, Task<bool>>? ConfirmAppliedTicketAsync { get; init; }
-}
-
-public sealed class ProfileActivationService(
-    AppStore store, CoreManager core, TransactionJournal transactions,
-    RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker,
-    ProfileActivationServiceHooks? hooks = null) : MutationServiceBase(hooks?.Host) {
+public sealed class ProfileActivationService : MutationServiceBase {
     public const string CustomOnlyProfileId = AppConstants.CustomOnlyProfileId;
-    private readonly AppStore _store = store ?? throw new ArgumentNullException(nameof(store));
-    private readonly CoreManager _core = core ?? throw new ArgumentNullException(nameof(core));
-    private readonly TransactionJournal _transactions = transactions ?? throw new ArgumentNullException(nameof(transactions));
-    private readonly RecoveryCoordinator _recovery = recovery ?? throw new ArgumentNullException(nameof(recovery));
-    private readonly RuntimeService _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
-    private readonly ConfigApplyTracker _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
-    private readonly ProfileActivationServiceHooks _hooks = hooks ?? new();
+    private readonly AppStore _store;
+    private readonly CoreManager _core;
+    private readonly TransactionJournal _transactions;
+    private readonly RecoveryCoordinator _recovery;
+    private readonly RuntimeService _runtime;
+    private readonly ConfigApplyTracker _applyTracker;
+
+    public ProfileActivationService(
+        AppStore store, CoreManager core, TransactionJournal transactions,
+        RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker)
+        : this(store, core, transactions, recovery, runtime, applyTracker, null) { }
+
+    internal ProfileActivationService(
+        AppStore store, CoreManager core, TransactionJournal transactions,
+        RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker,
+        IMutationServiceHost? host) : base(host) {
+        _store = store ?? throw new ArgumentNullException(nameof(store));
+        _core = core ?? throw new ArgumentNullException(nameof(core));
+        _transactions = transactions ?? throw new ArgumentNullException(nameof(transactions));
+        _recovery = recovery ?? throw new ArgumentNullException(nameof(recovery));
+        _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
+        _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
+    }
 
     private AppSettings Cfg => _store.GetSettings();
 
@@ -118,19 +118,9 @@ public sealed class ProfileActivationService(
             prof, snap.Settings, snap.SelectedNode, snap.LocalRules, snap.EnabledCustomRuleSets)));
     }
 
-    private ConfigInputSnapshot CaptureCurrentDesiredSnapshot() {
-        if (_hooks.CaptureCurrentDesiredSnapshot is { } fn) return fn();
-        var d = _store.CaptureDesiredStateInputs();
-        var effId = d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? CustomOnlyProfileId : null);
-        return ConfigInputSnapshot.Create(
-            effId, d.ActiveSubMetadata?.ConfigHash, d.ActiveSubMetadata?.FallbackNodes,
-            d.Stamp.CustomNodesVersion, d.LocalRulesRevision, d.EnabledRuleSetStamps,
-            d.Settings, d.SelectedNode, d.NodeOverride);
-    }
+    private ConfigInputSnapshot CaptureCurrentDesiredSnapshot() => _applyTracker.CaptureDesiredSnapshot(_store);
     private Task<bool> ConfirmAppliedTicketAsync(ConfigApplyTicket ticket, bool completePendingRecovery, CancellationToken ct) =>
-        _hooks.ConfirmAppliedTicketAsync is { } fn ? fn(ticket, completePendingRecovery, ct)
-            : Task.FromResult(_applyTracker.TryConfirmApplied(
-                ticket, _runtime.CurrentCoreGeneration, CaptureCurrentDesiredSnapshot(), IsEn, out _, out _));
+        _runtime.ConfirmAppliedTicketAsync(ticket, completePendingRecovery, ct);
 
     public async Task<(HydratedSubscription Prof, BuiltCoreConfig Built, ConfigInputSnapshot InputSnapshot)>
         BuildPreparedCandidateConfigAsync(
@@ -247,6 +237,49 @@ public sealed class ProfileActivationService(
         RaiseStateChanged();
     }
 
+    private async Task ExecuteActivationTransactionUnlockedAsync(
+        long txId, Stopwatch sw, string resourceId, string? prevId, string? nextId, string? prevHash, string? targetHash,
+        bool requiresActiveProfile, ManagedNodeOverride? prevPin, bool wasSys, PreparedKernelApply prep,
+        string supersedeReason, Action commitStore, Action rollbackStore, CancellationToken opCt) {
+        var reqSeq = _applyTracker.NextRequestSeq();
+        var jRec = _transactions.Begin("ActivateProfile", resourceId, prevId, nextId, "ApplyingExternal",
+            previousRevision: prevHash, targetRevision: targetHash, requiresActiveProfile: requiresActiveProfile);
+        using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
+        var storeCommitted = false;
+        try {
+            await CA(_runtime.CancelAuxLanesAsync());
+            var appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                prep, opCt, null, closeConns: true, reqSeq: reqSeq, confirmApplied: false));
+            opCt.ThrowIfCancellationRequested();
+            commitStore();
+            storeCommitted = true;
+            Try(() => _transactions.Complete(jRec.TransactionId));
+            txScope.Dispose();
+            _recovery.CompleteSupersededForExplicitOperation("ActivateProfile", resourceId, jRec.TransactionId,
+                supersedeReason, Log);
+            await CA(ConfirmAppliedTicketAsync(appliedTicket, completePendingRecovery: true, opCt));
+            RaiseStateChanged();
+            EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
+        } catch (Exception primaryEx) {
+            if (_runtime.ShuttingDown) { Try(() => _transactions.Complete(jRec.TransactionId)); throw; }
+            Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
+            if (storeCommitted) Try(rollbackStore);
+            var curA = prevId != null ? _store.GetSubscription(prevId) : null;
+            try {
+                await CA(CompensateActiveKernelUnlockedAsync(
+                    curA, Cfg, wasSys, primaryEx, jRec.TransactionId, pinOverride: prevPin, useExplicitPin: true,
+                    releaseInFlight: txScope.Dispose));
+            } catch (OperationRecoveryException ore) {
+                EndTxLog(txId, "ActivateProfile", ore.Status, sw.ElapsedMilliseconds, ore.Message);
+                throw;
+            }
+            EndTxLog(txId, "ActivateProfile",
+                primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
+                sw.ElapsedMilliseconds, primaryEx.Message);
+            throw;
+        } finally { txScope.Dispose(); }
+    }
+
     public async Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) {
         _ = _store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
         await CA(_runtime.RunLifecycleAsync(async opCt => {
@@ -280,49 +313,16 @@ public sealed class ProfileActivationService(
                 throw;
             }
             var prevHash = prevId != null ? _store.GetSubscriptionMetadata(prevId)?.ConfigHash : null;
-            var reqSeq = _applyTracker.NextRequestSeq();
-            var jRec = _transactions.Begin("ActivateProfile", id, prevId, id, "ApplyingExternal",
-                previousRevision: prevHash, targetRevision: prepB.Profile.ConfigHash, requiresActiveProfile: true);
-            using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
-            var storeCommitted = false;
-            try {
-                await CA(_runtime.CancelAuxLanesAsync());
-                var appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
-                    prepB, opCt, null, closeConns: true, reqSeq: reqSeq, confirmApplied: false));
-                opCt.ThrowIfCancellationRequested();
-                _store.CommitProfileActivation(id);
-                storeCommitted = true;
-                Try(() => _transactions.Complete(jRec.TransactionId));
-                txScope.Dispose();
-                _recovery.CompleteSupersededForExplicitOperation("ActivateProfile", id, jRec.TransactionId,
-                    $"Superseded by verified activation of '{id}'.", Log);
-                await CA(ConfirmAppliedTicketAsync(appliedTicket, completePendingRecovery: true, opCt));
-                RaiseStateChanged();
-                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
-            } catch (Exception primaryEx) {
-                if (_runtime.ShuttingDown) { Try(() => _transactions.Complete(jRec.TransactionId)); throw; }
-                Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
-                if (storeCommitted) {
-                    Try(() => {
-                        if (prevId == null || _store.GetSubscriptionMetadata(prevId) != null)
-                            _store.CommitProfileActivation(prevId, clearIncompatibleOverride: false);
-                        _store.SetNodeOverride(prevPin);
-                    });
-                }
-                var curA = prevId != null ? _store.GetSubscription(prevId) : null;
-                try {
-                    await CA(CompensateActiveKernelUnlockedAsync(
-                        curA, Cfg, wasSys, primaryEx, jRec.TransactionId, pinOverride: prevPin, useExplicitPin: true,
-                        releaseInFlight: txScope.Dispose));
-                } catch (OperationRecoveryException ore) {
-                    EndTxLog(txId, "ActivateProfile", ore.Status, sw.ElapsedMilliseconds, ore.Message);
-                    throw;
-                }
-                EndTxLog(txId, "ActivateProfile",
-                    primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
-                    sw.ElapsedMilliseconds, primaryEx.Message);
-                throw;
-            } finally { txScope.Dispose(); }
+            await CA(ExecuteActivationTransactionUnlockedAsync(
+                txId, sw, id, prevId, id, prevHash, prepB.Profile.ConfigHash, true, prevPin, wasSys, prepB,
+                $"Superseded by verified activation of '{id}'.",
+                () => _store.CommitProfileActivation(id),
+                () => {
+                    if (prevId == null || _store.GetSubscriptionMetadata(prevId) != null)
+                        _store.CommitProfileActivation(prevId, clearIncompatibleOverride: false);
+                    _store.SetNodeOverride(prevPin);
+                },
+                opCt));
         }, ct));
     }
 
@@ -375,50 +375,19 @@ public sealed class ProfileActivationService(
                 throw;
             }
             var prevHash = _store.GetSubscriptionMetadata(prevId)?.ConfigHash;
-            var reqSeq = _applyTracker.NextRequestSeq();
-            var jRec = _transactions.Begin("ActivateProfile", CustomOnlyProfileId, prevId, null, "ApplyingExternal",
-                previousRevision: prevHash, targetRevision: null, requiresActiveProfile: false);
-            using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
-            var storeCommitted = false;
-            try {
-                await CA(_runtime.CancelAuxLanesAsync());
-                var appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
-                    prepCustom, opCt, null, closeConns: true, reqSeq: reqSeq, confirmApplied: false));
-                opCt.ThrowIfCancellationRequested();
-                _store.CommitProfileActivation(null);
-                if (!Eq(nextSel, _store.SelectedNode)) _store.CommitRoutingSelection(nextSel, pinForCustom, updateOverride: true);
-                storeCommitted = true;
-                Try(() => _transactions.Complete(jRec.TransactionId));
-                txScope.Dispose();
-                _recovery.CompleteSupersededForExplicitOperation("ActivateProfile", CustomOnlyProfileId, jRec.TransactionId,
-                    "Superseded by verified deactivation to local nodes.", Log);
-                await CA(ConfirmAppliedTicketAsync(appliedTicket, completePendingRecovery: true, opCt));
-                RaiseStateChanged();
-                EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
-            } catch (Exception primaryEx) {
-                if (_runtime.ShuttingDown) { Try(() => _transactions.Complete(jRec.TransactionId)); throw; }
-                Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
-                if (storeCommitted) {
-                    Try(() => {
-                        if (_store.GetSubscriptionMetadata(prevId) != null)
-                            _store.CommitProfileActivation(prevId, clearIncompatibleOverride: false);
-                        _store.CommitRoutingSelection(prevSel, prevPin, updateOverride: true);
-                    });
-                }
-                var curA = _store.GetSubscription(prevId);
-                try {
-                    await CA(CompensateActiveKernelUnlockedAsync(
-                        curA, Cfg, wasSys, primaryEx, jRec.TransactionId, pinOverride: prevPin, useExplicitPin: true,
-                        releaseInFlight: txScope.Dispose));
-                } catch (OperationRecoveryException ore) {
-                    EndTxLog(txId, "ActivateProfile", ore.Status, sw.ElapsedMilliseconds, ore.Message);
-                    throw;
-                }
-                EndTxLog(txId, "ActivateProfile",
-                    primaryEx is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedAndRolledBack,
-                    sw.ElapsedMilliseconds, primaryEx.Message);
-                throw;
-            } finally { txScope.Dispose(); }
+            await CA(ExecuteActivationTransactionUnlockedAsync(
+                txId, sw, CustomOnlyProfileId, prevId, null, prevHash, null, false, prevPin, wasSys, prepCustom,
+                "Superseded by verified deactivation to local nodes.",
+                () => {
+                    _store.CommitProfileActivation(null);
+                    if (!Eq(nextSel, _store.SelectedNode)) _store.CommitRoutingSelection(nextSel, pinForCustom, updateOverride: true);
+                },
+                () => {
+                    if (_store.GetSubscriptionMetadata(prevId) != null)
+                        _store.CommitProfileActivation(prevId, clearIncompatibleOverride: false);
+                    _store.CommitRoutingSelection(prevSel, prevPin, updateOverride: true);
+                },
+                opCt));
         }, ct));
     }
 }

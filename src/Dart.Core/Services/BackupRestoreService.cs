@@ -5,17 +5,8 @@ using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Services;
 
-/// <summary>
-/// Host callbacks for <see cref="BackupRestoreService"/> (configured by DartController or standalone tests).
-/// Invoked strictly inside CoreLifecycleLane (acquired once by RestoreSelectedBackupAsync) and outside AppStore._gate;
-/// StartCoreUnlockedAsync must run unlocked without re-entering CoreLifecycleLane.
-/// Caller CancellationTokens propagate to preparation and post-commit core start, while store commit runs uncancelled
-/// and rollback restart uses a bounded recovery CTS. Pre-commit exceptions rethrow without store mutation; post-commit
-/// start failures mark RecoveryRequired and return the diagnostic message without duplicate compensation.
-/// </summary>
 public sealed class BackupRestoreServiceHooks {
     internal IMutationServiceHost? Host { get; init; }
-    public Func<CancellationToken, bool?, Task> StartCoreUnlockedAsync { get; init; } = static (_, _) => Task.CompletedTask;
     public Action? ResetCachesAfterRestore { get; init; }
 }
 
@@ -37,6 +28,12 @@ public sealed class BackupRestoreService(
 
     private bool IsCoreProcessRunning => _runtime.IsCoreProcessRunning;
     private bool HasEffectiveActiveProfile => _activation.GetEffectiveActiveProfileId() != null;
+    private async Task StartCoreUnlockedAsync(CancellationToken ct, bool? preserveSysProxy) {
+        if (_runtime.ShuttingDown) return;
+        ct.ThrowIfCancellationRequested();
+        var prepared = await CA(_activation.BuildPreparedConfigAsync(ct));
+        await CA(_runtime.StartCandidateUnlockedAsync(prepared, ct, preserveSysProxy));
+    }
 
     public Task<string?> RestoreSelectedBackupAsync(string token, CancellationToken ct = default) => _runtime.RunLifecycleAsync(async opCt => {
         var (logTxId, sw, txLogged) = (BeginTxLog("RestoreBackup"), Stopwatch.StartNew(), false);
@@ -64,7 +61,7 @@ public sealed class BackupRestoreService(
                     Exception? recEx = null;
                     if (wasRun && !IsCoreProcessRunning && !_runtime.ShuttingDown) {
                         using var recCts = CreateRecoveryCts(15_000);
-                        try { await CA(_hooks.StartCoreUnlockedAsync(recCts.Token, wasSys)); }
+                        try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); }
                         catch (Exception ex) { recEx = ex; }
                     }
                     if (recEx != null) {
@@ -96,7 +93,7 @@ public sealed class BackupRestoreService(
                 string? startErr = null;
                 if (wasRun) {
                     if (HasEffectiveActiveProfile) {
-                        try { await CA(_hooks.StartCoreUnlockedAsync(opCt, !r.EnableTun && r.AutoSetSystemProxy)); }
+                        try { await CA(StartCoreUnlockedAsync(opCt, !r.EnableTun && r.AutoSetSystemProxy)); }
                         catch (Exception sx) {
                             if (!IsCoreProcessRunning) {
                                 _runtime.CoreIntended = false;

@@ -40,7 +40,6 @@ public sealed record PreparedKernelApply(
 public sealed class RuntimeServiceHooks {
     public Func<int> GetCurrentMixedPort { get; init; } = static () => 0;
     public Action<bool>? SetLastRunning { get; init; }
-    public Func<ConfigInputSnapshot>? CaptureCurrentDesiredSnapshot { get; init; }
     public Func<bool> IsEnglish { get; init; } = static () => true;
     public Action? ClearLastProxyStates { get; init; }
     public Action? ResetLiveCaches { get; init; }
@@ -51,8 +50,8 @@ public sealed class RuntimeServiceHooks {
     public Action? TrimIfDeepSleep { get; init; }
     public Action? AfterHotReloadApplied { get; init; }
     public Action? RaiseStateChanged { get; init; }
+    public Action? ReconcilePendingRecoveryOnApplySuccess { get; init; }
     public Func<HydratedSubscription, AppSettings, CancellationToken, ManagedNodeOverride?, bool, Task>? ApplyProfileContextAsync { get; init; }
-    public Func<ConfigApplyTicket, bool, CancellationToken, Task<bool>>? ConfirmAppliedTicketAsync { get; init; }
     public Func<string, string>? RedactMessage { get; init; }
 }
 
@@ -111,6 +110,7 @@ public sealed class RuntimeService {
     private readonly OperationCoordinator _ops;
     private readonly ConfigApplyTracker _tracker;
     private readonly RuntimeServiceHooks _hooks;
+    private readonly AppStore? _store;
     private readonly AsyncLocal<LifecycleScopeBox?> _lifecycleScope = new();
     private readonly Lock _liveGroupsGate = new();
     private volatile object? _activeLifecycleToken;
@@ -124,7 +124,8 @@ public sealed class RuntimeService {
 
     public RuntimeService(
         CoreManager core, ClashApiClient api, SystemProxyService systemProxy, ConnectionSnapshotService connections,
-        OperationCoordinator operations, ConfigApplyTracker applyTracker, RuntimeServiceHooks? hooks = null) {
+        OperationCoordinator operations, ConfigApplyTracker applyTracker, RuntimeServiceHooks? hooks = null,
+        AppStore? store = null) {
         _core = core ?? throw new ArgumentNullException(nameof(core));
         _api = api ?? throw new ArgumentNullException(nameof(api));
         _sysProxy = systemProxy ?? throw new ArgumentNullException(nameof(systemProxy));
@@ -132,9 +133,11 @@ public sealed class RuntimeService {
         _ops = operations ?? throw new ArgumentNullException(nameof(operations));
         _tracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
         _hooks = hooks ?? new();
+        _store = store;
     }
 
     internal Func<HydratedSubscription, AppSettings, BuiltCoreConfig, CancellationToken, Task<bool>>? HotReloadTestHook { get; set; }
+    internal Func<ConfigApplyTicket, CancellationToken, Task>? BeforeConfirmAppliedHookForTest { get; set; }
     internal int VerifyReloadTimeoutMsForTest { get; set; } = 2500;
     internal Func<PreparedKernelApply, CancellationToken, Task>? StartCoreTestHook { get; set; }
     internal Func<Task>? StopCoreTestHook { get; set; }
@@ -334,8 +337,9 @@ public sealed class RuntimeService {
         _core.AppendGuiLog($"TUN MTU switched to {norm} (live).");
     }
     public bool ConfirmLivePatch(long expectedCoreGen, Func<ConfigInputSnapshot, ConfigInputSnapshot> mutateSingleField) {
-        var desired = _hooks.CaptureCurrentDesiredSnapshot?.Invoke();
-        return desired != null && _tracker.TryConfirmLivePatch(
+        if (_store == null) return false;
+        var desired = _tracker.CaptureDesiredSnapshot(_store);
+        return _tracker.TryConfirmLivePatch(
             expectedCoreGen, CurrentCoreGeneration, mutateSingleField, desired, _hooks.IsEnglish(), out _);
     }
     public async Task<bool> PatchLiveOrRestartAsync(
@@ -402,11 +406,15 @@ public sealed class RuntimeService {
         lock (_liveGroupsGate) _liveRoutedSelectGroups = liveSelect;
     }
 
-    private Task<bool> ConfirmTicketAsync(ConfigApplyTicket ticket, bool completePendingRecovery, CancellationToken ct) {
-        if (_hooks.ConfirmAppliedTicketAsync is { } fn) return fn(ticket, completePendingRecovery, ct);
-        var desired = _hooks.CaptureCurrentDesiredSnapshot?.Invoke() ?? ticket.InputSnapshot;
-        return Task.FromResult(_tracker.TryConfirmApplied(
-            ticket, CurrentCoreGeneration, desired, _hooks.IsEnglish(), out _, out _));
+    public async Task<bool> ConfirmAppliedTicketAsync(
+        ConfigApplyTicket ticket, bool completePendingRecovery, CancellationToken ct) {
+        if (BeforeConfirmAppliedHookForTest is { } hook) await CA(hook(ticket, ct));
+        var desired = _store != null ? _tracker.CaptureDesiredSnapshot(_store) : ticket.InputSnapshot;
+        var confirmed = _tracker.TryConfirmApplied(
+            ticket, CurrentCoreGeneration, desired, _hooks.IsEnglish(), out _, out var matchesDesired);
+        if (confirmed && matchesDesired && completePendingRecovery)
+            _hooks.ReconcilePendingRecoveryOnApplySuccess?.Invoke();
+        return confirmed;
     }
     private static List<string> BuildVerificationProbeNames(HydratedSubscription prof) {
         List<string> names = [ProxyGroup];
@@ -461,7 +469,7 @@ public sealed class RuntimeService {
             if (wantSys || _systemProxyOn) await CA(ToggleSysProxyAsync(wantSys, s.MixedPort, false, ct));
             RuntimeState = CoreRuntimeState.Running;
             var ticket = _tracker.CreateTicket(inputSnap, prof, startGen, reqSeq);
-            if (confirmApplied) await CA(ConfirmTicketAsync(ticket, completePendingRecovery, ct));
+            if (confirmApplied) await CA(ConfirmAppliedTicketAsync(ticket, completePendingRecovery, ct));
             _hooks.TrimIfDeepSleep?.Invoke();
             _hooks.StartRuntimeLoops?.Invoke();
             _hooks.RaiseStateChanged?.Invoke();
@@ -537,7 +545,7 @@ public sealed class RuntimeService {
             if (_hooks.ApplyProfileContextAsync is { } applyCtx)
                 await CA(applyCtx(prof, s, ct, prepared.CandidatePinOverride, prepared.UseExplicitPin));
             RuntimeState = CoreRuntimeState.Running;
-            if (confirmApplied) await CA(ConfirmTicketAsync(ticket, completePendingRecovery, ct));
+            if (confirmApplied) await CA(ConfirmAppliedTicketAsync(ticket, completePendingRecovery, ct));
             committed = true;
             _hooks.AfterHotReloadApplied?.Invoke();
             _hooks.RaiseStateChanged?.Invoke();

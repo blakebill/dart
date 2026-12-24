@@ -109,6 +109,7 @@ public sealed record ConfigApplyStatusSnapshot(
     bool? AppliedEnableTun);
 
 public sealed class ConfigApplyTracker {
+    private sealed record DesiredSnapshotCacheEntry(StoreStateStamp Stamp, ConfigInputSnapshot Snapshot);
     private const string PendingChangesEn = "Saved, not yet applied: newer configuration changes are pending.";
     private const string PendingChangesZh = "已保存，未生效：存在更新的配置变更待应用。";
 
@@ -119,8 +120,46 @@ public sealed class ConfigApplyTracker {
     private long _appliedConfigVersion;
     private long _applyReqSeq;
     private long _lastConfirmedApplySeq;
+    private DesiredSnapshotCacheEntry? _desiredSnapshotCache;
+    private volatile bool _bypassDesiredSnapshotCacheForTest;
     private RuntimeConsistencyState _state = RuntimeConsistencyState.Synced;
     private string? _message;
+
+    internal bool BypassDesiredSnapshotCacheForTest {
+        get => _bypassDesiredSnapshotCacheForTest;
+        set => _bypassDesiredSnapshotCacheForTest = value;
+    }
+
+    private static bool IsStampNewerOrEqual(StoreStateStamp a, StoreStateStamp b) =>
+        a.StoreEpoch != b.StoreEpoch ? a.StoreEpoch > b.StoreEpoch
+        : a.StoreMutationVersion != b.StoreMutationVersion ? a.StoreMutationVersion > b.StoreMutationVersion
+        : a.CustomNodesVersion >= b.CustomNodesVersion;
+
+    private static ConfigInputSnapshot BuildDesiredSnapshotFromStore(StoreDesiredInputsSnapshot d) {
+        var effId = d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? AppConstants.CustomOnlyProfileId : null);
+        return ConfigInputSnapshot.Create(
+            effId, d.ActiveSubMetadata?.ConfigHash, d.ActiveSubMetadata?.FallbackNodes,
+            d.Stamp.CustomNodesVersion, d.LocalRulesRevision, d.EnabledRuleSetStamps,
+            d.Settings, d.SelectedNode, d.NodeOverride);
+    }
+
+    internal static ConfigInputSnapshot CaptureInitialDesiredSnapshot(AppStore store) =>
+        BuildDesiredSnapshotFromStore(store.CaptureDesiredStateInputs());
+
+    internal ConfigInputSnapshot CaptureDesiredSnapshotUncached(AppStore store) =>
+        BuildDesiredSnapshotFromStore(store.CaptureDesiredStateInputs());
+
+    internal ConfigInputSnapshot CaptureDesiredSnapshot(AppStore store) {
+        if (_bypassDesiredSnapshotCacheForTest) return CaptureDesiredSnapshotUncached(store);
+        var stamp = store.GetStateVersionStamp();
+        var cached = Volatile.Read(ref _desiredSnapshotCache);
+        if (cached != null && cached.Stamp == stamp) return cached.Snapshot;
+        var d = store.CaptureDesiredStateInputs();
+        var snap = BuildDesiredSnapshotFromStore(d);
+        if (cached == null || IsStampNewerOrEqual(d.Stamp, cached.Stamp))
+            Volatile.Write(ref _desiredSnapshotCache, new(d.Stamp, snap));
+        return snap;
+    }
 
     public ConfigApplyTracker(ConfigInputSnapshot initialDesired) {
         ArgumentNullException.ThrowIfNull(initialDesired);

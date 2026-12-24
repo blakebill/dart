@@ -3209,8 +3209,17 @@ public sealed class ModernizationAndCoordinatorTests
         Assert.NotEmpty(csFiles);
 
         List<string> violations = [];
-        List<string> nonServicesReferencingServices = [];
+        HashSet<string> nonServicesReferencingServices = new(StringComparer.Ordinal);
         var controllerRel = Path.Combine("Runtime", "DartController.cs");
+        static bool IsControllerSlice(string relPath)
+        {
+            var fileName = Path.GetFileName(relPath);
+            var dirName = Path.GetDirectoryName(relPath);
+            return string.Equals(dirName, "Runtime", StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(fileName, "DartController.cs", StringComparison.OrdinalIgnoreCase)
+                    || (fileName.StartsWith("DartController.", StringComparison.OrdinalIgnoreCase)
+                        && fileName.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)));
+        }
         var foundController = false;
 
         foreach (var file in csFiles)
@@ -3240,7 +3249,7 @@ public sealed class ModernizationAndCoordinatorTests
             if (!expectedNs.IsMatch(stripped))
                 violations.Add($"{rel}: missing expected 'namespace Dart.Core.{subDir};' declaration.");
 
-            if (!subDir.Equals("Services", StringComparison.Ordinal) && refs.Contains("Services"))
+            if (!subDir.Equals("Services", StringComparison.Ordinal) && refs.Contains("Services") && !IsControllerSlice(rel))
                 nonServicesReferencingServices.Add(rel);
 
             if (allowedByDir.TryGetValue(subDir, out var allowed))
@@ -3251,9 +3260,9 @@ public sealed class ModernizationAndCoordinatorTests
             }
             else if (subDir.Equals("Runtime", StringComparison.Ordinal))
             {
-                if (rel.Equals(controllerRel, StringComparison.OrdinalIgnoreCase))
+                if (IsControllerSlice(rel))
                 {
-                    foundController = true;
+                    if (rel.Equals(controllerRel, StringComparison.OrdinalIgnoreCase)) foundController = true;
                 }
                 else
                 {
@@ -3275,8 +3284,13 @@ public sealed class ModernizationAndCoordinatorTests
         }
 
         Assert.True(foundController, "Expected Runtime\\DartController.cs to exist.");
-        Assert.Equal([controllerRel], nonServicesReferencingServices);
+        Assert.Empty(nonServicesReferencingServices);
         Assert.True(violations.Count == 0, string.Join(Environment.NewLine, violations));
+
+        var repoRoot = Path.GetFullPath(Path.Combine(coreDir!, "..", ".."));
+        var cliCsproj = Path.Combine(repoRoot, "src", "Dart.Cli", "Dart.Cli.csproj");
+        Assert.True(File.Exists(cliCsproj), $"Expected {cliCsproj} to exist.");
+        Assert.DoesNotContain("<ProjectReference", File.ReadAllText(cliCsproj), StringComparison.OrdinalIgnoreCase);
     }
 
     private static string StripCSharpComments(string src)

@@ -11,6 +11,7 @@ public static class ControlConstants {
     public const string DefaultMode = ModeReadOnly;
     public const string CliBinaryName = "dartctl.exe";
     public const int MaxPipeFrameBytes = 64 * 1024;
+    public const int MaxPipeResponseBytes = 4 * 1024 * 1024;
 
     public static string NormalizeMode(string? raw) => (raw?.Trim().ToLowerInvariant()) switch {
         "off" or "disabled" or "none" => ModeOff,
@@ -25,6 +26,91 @@ public static class ControlConstants {
             : $"{normSid}|{Path.GetFullPath(customDataDir).TrimEnd('\\').ToUpperInvariant()}";
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(input)));
         return "dart-control-" + hash[..16];
+    }
+}
+
+internal sealed class BoundedByteStreamReader(Stream stream, int bufferSize = 4096) {
+    private readonly byte[] _buf = new byte[Math.Max(64, bufferSize)];
+    private int _pos, _len;
+
+    public async Task<(bool Eof, bool TooLarge, byte[] Line)> ReadLineAsync(
+        int maxBytes, CancellationToken ct, bool drainOversized = true) {
+        MemoryStream? spill = null;
+        var total = 0L;
+        var tooLarge = false;
+        try {
+            while (true) {
+                if (_pos >= _len) {
+                    _pos = 0;
+                    _len = await stream.ReadAsync(_buf.AsMemory(), ct).ConfigureAwait(false);
+                    if (_len == 0) {
+                        if (tooLarge) return (true, true, []);
+                        if (spill == null || spill.Length == 0) return (true, false, []);
+                        return (false, false, ExtractLine(spill));
+                    }
+                }
+                var avail = _buf.AsSpan(_pos, _len - _pos);
+                var nl = avail.IndexOf((byte)'\n');
+                if (nl >= 0) {
+                    _pos += nl + 1;
+                    if (tooLarge) return (false, true, []);
+                    if (spill == null) {
+                        if (nl > maxBytes) return (false, true, []);
+                        var end = nl > 0 && avail[nl - 1] == (byte)'\r' ? nl - 1 : nl;
+                        return (false, false, end > 0 ? avail[..end].ToArray() : []);
+                    }
+                    if (total + nl > maxBytes) return (false, true, []);
+                    if (nl > 0) spill.Write(avail[..nl]);
+                    return (false, false, ExtractLine(spill));
+                }
+                total += avail.Length;
+                if (!tooLarge) {
+                    if (total > maxBytes) {
+                        if (!drainOversized) {
+                            _pos = _len;
+                            return (false, true, []);
+                        }
+                        tooLarge = true;
+                        spill?.Dispose();
+                        spill = null;
+                    } else {
+                        spill ??= new MemoryStream(Math.Min(maxBytes, Math.Max(256, avail.Length * 2)));
+                        spill.Write(avail);
+                    }
+                } else if (total > (long)maxBytes * 4) {
+                    _pos = _len;
+                    return (true, true, []);
+                }
+                _pos = _len;
+            }
+        } finally {
+            spill?.Dispose();
+        }
+    }
+
+    public async Task<byte[]?> ReadExactAsync(int count, CancellationToken ct) {
+        if (count == 0) return [];
+        var dst = new byte[count];
+        var offset = 0;
+        if (_pos < _len) {
+            var copy = Math.Min(_len - _pos, count);
+            Buffer.BlockCopy(_buf, _pos, dst, 0, copy);
+            _pos += copy;
+            offset = copy;
+        }
+        while (offset < count) {
+            var n = await stream.ReadAsync(dst.AsMemory(offset, count - offset), ct).ConfigureAwait(false);
+            if (n == 0) return null;
+            offset += n;
+        }
+        return dst;
+    }
+
+    private static byte[] ExtractLine(MemoryStream ms) {
+        if (!ms.TryGetBuffer(out var seg) || seg.Count == 0) return [];
+        var len = seg.Count;
+        if (seg.Array![seg.Offset + len - 1] == (byte)'\r') len--;
+        return len > 0 ? seg.Array.AsSpan(seg.Offset, len).ToArray() : [];
     }
 }
 

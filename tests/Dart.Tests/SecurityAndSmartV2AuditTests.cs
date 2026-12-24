@@ -2646,6 +2646,259 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task McpAndCli_PerRpcTimeouts_ProtocolNegotiation_AndBufferedFraming()
+    {
+        // 1. BoundedByteStreamReader unit checks: trickle chunks, split CRLF, pipelined Content-Length+NDJSON, oversized drain
+        var clPayload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+        var clBytes = Encoding.UTF8.GetBytes($"Content-Length: {Encoding.UTF8.GetByteCount(clPayload)}\r\nX-Test: ok\r\n\r\n{clPayload}");
+        var ndjsonTail = Encoding.UTF8.GetBytes("{\"id\":2}\r\n");
+        var combined = new byte[clBytes.Length + ndjsonTail.Length];
+        clBytes.CopyTo(combined, 0);
+        ndjsonTail.CopyTo(combined, clBytes.Length);
+
+        using (var trickle = new ChunkedReadTestStream(combined, chunkSize: 7))
+        {
+            var r = new BoundedByteStreamReader(trickle, bufferSize: 64);
+            var h1 = await r.ReadLineAsync(1024, default);
+            Assert.False(h1.Eof || h1.TooLarge);
+            Assert.Equal($"Content-Length: {Encoding.UTF8.GetByteCount(clPayload)}", Encoding.ASCII.GetString(h1.Line));
+            var h2 = await r.ReadLineAsync(1024, default);
+            Assert.Equal("X-Test: ok", Encoding.ASCII.GetString(h2.Line));
+            var hEnd = await r.ReadLineAsync(1024, default);
+            Assert.Empty(hEnd.Line);
+            var body = await r.ReadExactAsync(Encoding.UTF8.GetByteCount(clPayload), default);
+            Assert.NotNull(body);
+            Assert.Equal(clPayload, Encoding.UTF8.GetString(body!));
+            var next = await r.ReadLineAsync(1024, default);
+            Assert.False(next.Eof || next.TooLarge);
+            Assert.Equal("{\"id\":2}", Encoding.UTF8.GetString(next.Line));
+            var eof = await r.ReadLineAsync(1024, default);
+            Assert.True(eof.Eof);
+        }
+
+        // Oversized line with drainOversized: true reports TooLarge and stays synchronized for the next frame
+        var oversizedData = Encoding.ASCII.GetBytes(new string('X', 200) + "\r\n{\"ok\":true}\n");
+        using (var overStream = new ChunkedReadTestStream(oversizedData, chunkSize: 19))
+        {
+            var r = new BoundedByteStreamReader(overStream, bufferSize: 64);
+            var first = await r.ReadLineAsync(64, default, drainOversized: true);
+            Assert.False(first.Eof);
+            Assert.True(first.TooLarge);
+            var second = await r.ReadLineAsync(64, default, drainOversized: true);
+            Assert.False(second.Eof || second.TooLarge);
+            Assert.Equal("{\"ok\":true}", Encoding.ASCII.GetString(second.Line));
+        }
+
+        // Runaway oversized line exceeding maxBytes * 4 aborts draining with Eof=true, TooLarge=true
+        var runawayData = Encoding.ASCII.GetBytes(new string('Y', 400));
+        using (var runawayStream = new ChunkedReadTestStream(runawayData, chunkSize: 32))
+        {
+            var r = new BoundedByteStreamReader(runawayStream, bufferSize: 64);
+            var res = await r.ReadLineAsync(64, default, drainOversized: true);
+            Assert.True(res.Eof);
+            Assert.True(res.TooLarge);
+        }
+
+        // 2. Compiled dartctl.exe: MCP protocolVersion negotiation + pipelined >4 KB Content-Length + ping
+        var cliExe = CliEnvironmentService.ResolveSourceCliExePath();
+        Assert.NotNull(cliExe);
+        Assert.True(File.Exists(cliExe!), $"Expected built dartctl.exe at {cliExe}");
+
+        static async Task<(int Code, string Stdout, string Stderr, long ElapsedMs)> RunCliTimedAsync(
+            string exe, string args, string? stdinPayload = null)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var p = new System.Diagnostics.Process
+            {
+                StartInfo = new System.Diagnostics.ProcessStartInfo(exe, args)
+                {
+                    UseShellExecute = false,
+                    RedirectStandardInput = stdinPayload != null,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                    CreateNoWindow = true
+                }
+            };
+            p.Start();
+            if (stdinPayload != null)
+            {
+                await p.StandardInput.WriteAsync(stdinPayload);
+                await p.StandardInput.FlushAsync();
+                p.StandardInput.Close();
+            }
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            return (p.ExitCode, await outTask, await errTask, sw.ElapsedMilliseconds);
+        }
+
+        const string versionSession =
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n" +
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n" +
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n" +
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}\n";
+        var (verCode, verOut, _, _) = await RunCliTimedAsync(cliExe!, "mcp", versionSession);
+        Assert.Equal(0, verCode);
+        var verLines = verOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Assert.Equal(4, verLines.Length);
+        Assert.Contains("\"protocolVersion\":\"2024-11-05\"", verLines[0]);
+        Assert.Contains("\"protocolVersion\":\"2025-06-18\"", verLines[1]);
+        Assert.Contains("\"protocolVersion\":\"2025-11-25\"", verLines[2]);
+        Assert.Contains("\"protocolVersion\":\"2025-11-25\"", verLines[3]);
+        Assert.DoesNotContain("2099-01-01", verLines[3]);
+
+        // Pipelined >5 KB Content-Length frame followed immediately by another Content-Length ping
+        var bigArg = new string('a', 5200);
+        var bigReq =
+            $"{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\"," +
+            $"\"params\":{{\"name\":\"nonexistent_tool\",\"arguments\":{{\"pad\":\"{bigArg}\"}}}}}}";
+        var pingReq = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"}";
+        var pipelinedCl =
+            $"Content-Length: {Encoding.UTF8.GetByteCount(bigReq)}\r\n\r\n{bigReq}" +
+            $"Content-Length: {Encoding.UTF8.GetByteCount(pingReq)}\r\n\r\n{pingReq}";
+        var (pipeClCode, pipeClOut, _, _) = await RunCliTimedAsync(cliExe!, "mcp", pipelinedCl);
+        Assert.Equal(0, pipeClCode);
+        Assert.Contains("\"id\":10", pipeClOut);
+        Assert.Contains("Unknown tool", pipeClOut);
+        Assert.Contains("\"id\":11", pipeClOut);
+
+        // 3. Per-RPC timeout (rpc_timeout) and non-blocking MCP recovery over an isolated Named Pipe
+        var noServerDir = Path.Combine(_tempDir, "no-pipe-srv");
+        var (nrCode, nrOut, _, _) = await RunCliTimedAsync(
+            cliExe!, $"status --json --data-dir \"{noServerDir}\" --timeout-ms 250");
+        Assert.Equal(1, nrCode);
+        Assert.Contains("\"not_running\"", nrOut);
+
+        if (!OperatingSystem.IsWindows()) return;
+        var stallDir = Path.Combine(_tempDir, "stall-pipe-srv");
+        Directory.CreateDirectory(stallDir);
+        var pipeName = ControlConstants.BuildPipeName(WindowsIdentity.GetCurrent().User!.Value, stallDir);
+        using var srvCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var connCount = 0;
+
+        var pipeServerTask = Task.Run(async () =>
+        {
+            while (!srvCts.IsCancellationRequested)
+            {
+                var srv = new System.IO.Pipes.NamedPipeServerStream(
+                    pipeName, System.IO.Pipes.PipeDirection.InOut, 4,
+                    System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+                try
+                {
+                    await srv.WaitForConnectionAsync(srvCts.Token);
+                }
+                catch
+                {
+                    srv.Dispose();
+                    break;
+                }
+                var seq = Interlocked.Increment(ref connCount);
+                _ = Task.Run(async () =>
+                {
+                    using (srv)
+                    {
+                        try
+                        {
+                            var br = new BoundedByteStreamReader(srv);
+                            var (eof, _, line) = await br.ReadLineAsync(ControlConstants.MaxPipeFrameBytes, srvCts.Token);
+                            if (eof) return;
+                            if (seq is 1 or 2)
+                            {
+                                await Task.Delay(Timeout.Infinite, srvCts.Token);
+                                return;
+                            }
+                            using var doc = JsonDocument.Parse(line);
+                            var id = doc.RootElement.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
+                            var reply = JsonSerializer.SerializeToUtf8Bytes(new ControlRpcResponse
+                            {
+                                Id = id,
+                                Ok = true,
+                                Data = new()
+                                {
+                                    Status = new() { AppVersion = "3.3.0", Running = true, RuntimeState = "running" }
+                                }
+                            }, DartJsonContext.Compact.ControlRpcResponse);
+                            var framed = new byte[reply.Length + 1];
+                            reply.CopyTo(framed, 0);
+                            framed[^1] = (byte)'\n';
+                            await srv.WriteAsync(framed, srvCts.Token);
+                            await srv.FlushAsync(srvCts.Token);
+                        }
+                        catch { }
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            // Give the listener a brief moment to bind the first instance
+            await Task.Delay(50);
+
+            // One-shot CLI hits connection #1 (stalls) -> exits quickly with rpc_timeout
+            var (toCode, toOut, _, toMs) = await RunCliTimedAsync(
+                cliExe!, $"status --json --data-dir \"{stallDir}\" --timeout-ms 250");
+            Assert.Equal(1, toCode);
+            Assert.Contains("\"rpc_timeout\"", toOut);
+            Assert.True(toMs < 3000, $"Expected fast rpc_timeout (<3000ms), got {toMs}ms");
+
+            // MCP hits connection #2 (stalls -> rpc_timeout), then ping succeeds, then connection #3 returns OK status
+            const string mcpRecoverySession =
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"dart_get_status\",\"arguments\":{}}}\n" +
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n" +
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"dart_get_status\",\"arguments\":{}}}\n";
+            var (recCode, recOut, _, recMs) = await RunCliTimedAsync(
+                cliExe!, $"mcp --data-dir \"{stallDir}\" --timeout-ms 250", mcpRecoverySession);
+            Assert.Equal(0, recCode);
+            Assert.True(recMs < 5000, $"Expected non-blocking MCP recovery (<5000ms), got {recMs}ms");
+            var recLines = recOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            Assert.Equal(3, recLines.Length);
+            Assert.Contains("\"isError\":true", recLines[0]);
+            Assert.Contains("rpc_timeout", recLines[0]);
+            Assert.Contains("\"id\":2", recLines[1]);
+            Assert.Contains("\"isError\":false", recLines[2]);
+            Assert.Contains("3.3.0", recLines[2]);
+        }
+        finally
+        {
+            srvCts.Cancel();
+            await Task.WhenAny(pipeServerTask, Task.Delay(1000));
+        }
+    }
+
+    private sealed class ChunkedReadTestStream(byte[] data, int chunkSize) : Stream
+    {
+        private int _offset;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var n = Math.Min(Math.Min(count, chunkSize), data.Length - _offset);
+            if (n <= 0) return 0;
+            Buffer.BlockCopy(data, _offset, buffer, offset, n);
+            _offset += n;
+            return n;
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            var n = Math.Min(Math.Min(buffer.Length, chunkSize), data.Length - _offset);
+            if (n <= 0) return ValueTask.FromResult(0);
+            data.AsSpan(_offset, n).CopyTo(buffer.Span);
+            _offset += n;
+            return ValueTask.FromResult(n);
+        }
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+
     private sealed class DuplexTestStream(Stream input, Stream output) : Stream
     {
         public override bool CanRead => true;

@@ -10,97 +10,121 @@ internal static class McpStdioServer {
     private const int MaxMcpFrameBytes = 1024 * 1024;
     private static readonly McpToolsListResult ToolCatalog = BuildToolCatalog();
 
+    internal const string DefaultProtocolVersion = "2024-11-05";
+    internal const string LatestProtocolVersion = "2025-11-25";
+    internal static readonly string[] SupportedProtocolVersions = [
+        "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"
+    ];
+
+    internal static string NegotiateProtocolVersion(string? requested) {
+        if (string.IsNullOrWhiteSpace(requested)) return DefaultProtocolVersion;
+        var req = requested.Trim();
+        foreach (var supported in SupportedProtocolVersions) {
+            if (string.Equals(supported, req, StringComparison.Ordinal)) return supported;
+        }
+        return LatestProtocolVersion;
+    }
+
     public static async Task<int> RunAsync(
         Stream stdin, Stream stdout,
         Func<ControlRpcRequest, CancellationToken, Task<ControlRpcResponse>> dispatchAsync,
         string serverVersion, CancellationToken ct = default) {
         var reqSeq = 0;
-        while (!ct.IsCancellationRequested) {
-            var (eof, useContentLength, payload) = await ReadFrameAsync(stdin, ct).ConfigureAwait(false);
-            if (eof) break;
-            if (payload.Length == 0) continue;
-
-            using var doc = TryParseJson(payload);
-            if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object) {
-                await WriteJsonRpcErrorAsync(stdout, null, -32700, "Parse error", useContentLength, ct).ConfigureAwait(false);
-                continue;
-            }
-            var root = doc.RootElement;
-            var hasId = root.TryGetProperty("id", out var idEl) && idEl.ValueKind != JsonValueKind.Undefined;
-            var method = root.TryGetProperty("method", out var mEl) && mEl.ValueKind == JsonValueKind.String
-                ? mEl.GetString() ?? "" : "";
-
-            if (!hasId) {
-                if (method == "notifications/exit") break;
-                continue;
-            }
-
-            if (method == "initialize") {
-                var proto = "2024-11-05";
-                if (root.TryGetProperty("params", out var pEl) && pEl.ValueKind == JsonValueKind.Object
-                    && pEl.TryGetProperty("protocolVersion", out var pv) && pv.ValueKind == JsonValueKind.String
-                    && !string.IsNullOrWhiteSpace(pv.GetString()))
-                    proto = pv.GetString()!;
-                var res = new McpInitializeResult {
-                    ProtocolVersion = proto,
-                    ServerInfo = new() { Name = "dart-network-control", Version = serverVersion }
-                };
-                await WriteJsonRpcResultAsync(stdout, idEl,
-                    JsonSerializer.SerializeToUtf8Bytes(res, CliJsonContext.Compact.McpInitializeResult),
-                    useContentLength, ct).ConfigureAwait(false);
-                continue;
-            }
-
-            if (method == "ping") {
-                await WriteJsonRpcResultAsync(stdout, idEl, "{}"u8.ToArray(), useContentLength, ct).ConfigureAwait(false);
-                continue;
-            }
-            if (method is "resources/list" or "resources/templates/list" or "prompts/list") {
-                var emptyCatalog = method switch {
-                    "resources/list" => "{\"resources\":[]}"u8.ToArray(),
-                    "resources/templates/list" => "{\"resourceTemplates\":[]}"u8.ToArray(),
-                    _ => "{\"prompts\":[]}"u8.ToArray()
-                };
-                await WriteJsonRpcResultAsync(stdout, idEl, emptyCatalog, useContentLength, ct).ConfigureAwait(false);
-                continue;
-            }
-
-            if (method == "tools/list") {
-                var resBytes = JsonSerializer.SerializeToUtf8Bytes(ToolCatalog, CliJsonContext.Compact.McpToolsListResult);
-                await WriteJsonRpcResultAsync(stdout, idEl, resBytes, useContentLength, ct).ConfigureAwait(false);
-                continue;
-            }
-
-            if (method == "tools/call") {
-                if (!root.TryGetProperty("params", out var pEl) || pEl.ValueKind != JsonValueKind.Object
-                    || !pEl.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String) {
-                    await WriteJsonRpcErrorAsync(stdout, idEl, -32602, "Missing tool name.", useContentLength, ct).ConfigureAwait(false);
-                    continue;
-                }
-                var toolName = nameEl.GetString() ?? "";
-                var argsEl = pEl.TryGetProperty("arguments", out var aEl) && aEl.ValueKind == JsonValueKind.Object
-                    ? aEl : default;
-                var rpcReq = MapToolCallToRpc($"mcp-{++reqSeq}", toolName, argsEl);
-                if (rpcReq == null) {
-                    await WriteJsonRpcErrorAsync(stdout, idEl, -32602, $"Unknown tool '{toolName}'.", useContentLength, ct)
+        var reader = new BoundedByteStreamReader(stdin);
+        try {
+            while (!ct.IsCancellationRequested) {
+                var (eof, tooLarge, useContentLength, payload) = await ReadFrameAsync(reader, ct).ConfigureAwait(false);
+                if (tooLarge) {
+                    await WriteJsonRpcErrorAsync(
+                        stdout, null, -32600, "Invalid Request: frame exceeds 1 MB limit.", useContentLength, ct)
                         .ConfigureAwait(false);
+                    if (eof) break;
                     continue;
                 }
-                var rpcResp = await dispatchAsync(rpcReq, ct).ConfigureAwait(false);
-                var text = FormatToolResultText(rpcResp);
-                var callRes = new McpCallToolResult {
-                    Content = [new() { Type = "text", Text = text }],
-                    IsError = !rpcResp.Ok
-                };
-                var resBytes = JsonSerializer.SerializeToUtf8Bytes(callRes, CliJsonContext.Compact.McpCallToolResult);
-                await WriteJsonRpcResultAsync(stdout, idEl, resBytes, useContentLength, ct).ConfigureAwait(false);
-                if (rpcResp.ShuttingDown) break;
-                continue;
-            }
+                if (eof) break;
+                if (payload.Length == 0) continue;
 
-            await WriteJsonRpcErrorAsync(stdout, idEl, -32601, $"Method not found: {method}", useContentLength, ct)
-                .ConfigureAwait(false);
-        }
+                using var doc = TryParseJson(payload);
+                if (doc == null || doc.RootElement.ValueKind != JsonValueKind.Object) {
+                    await WriteJsonRpcErrorAsync(stdout, null, -32700, "Parse error", useContentLength, ct).ConfigureAwait(false);
+                    continue;
+                }
+                var root = doc.RootElement;
+                var hasId = root.TryGetProperty("id", out var idEl) && idEl.ValueKind != JsonValueKind.Undefined;
+                var method = root.TryGetProperty("method", out var mEl) && mEl.ValueKind == JsonValueKind.String
+                    ? mEl.GetString() ?? "" : "";
+
+                if (!hasId) {
+                    if (method == "notifications/exit") break;
+                    continue;
+                }
+
+                if (method == "initialize") {
+                    string? requested = null;
+                    if (root.TryGetProperty("params", out var pEl) && pEl.ValueKind == JsonValueKind.Object
+                        && pEl.TryGetProperty("protocolVersion", out var pv) && pv.ValueKind == JsonValueKind.String)
+                        requested = pv.GetString();
+                    var res = new McpInitializeResult {
+                        ProtocolVersion = NegotiateProtocolVersion(requested),
+                        ServerInfo = new() { Name = "dart-network-control", Version = serverVersion }
+                    };
+                    await WriteJsonRpcResultAsync(stdout, idEl,
+                        JsonSerializer.SerializeToUtf8Bytes(res, CliJsonContext.Compact.McpInitializeResult),
+                        useContentLength, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (method == "ping") {
+                    await WriteJsonRpcResultAsync(stdout, idEl, "{}"u8.ToArray(), useContentLength, ct).ConfigureAwait(false);
+                    continue;
+                }
+                if (method is "resources/list" or "resources/templates/list" or "prompts/list") {
+                    var emptyCatalog = method switch {
+                        "resources/list" => "{\"resources\":[]}"u8.ToArray(),
+                        "resources/templates/list" => "{\"resourceTemplates\":[]}"u8.ToArray(),
+                        _ => "{\"prompts\":[]}"u8.ToArray()
+                    };
+                    await WriteJsonRpcResultAsync(stdout, idEl, emptyCatalog, useContentLength, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (method == "tools/list") {
+                    var resBytes = JsonSerializer.SerializeToUtf8Bytes(ToolCatalog, CliJsonContext.Compact.McpToolsListResult);
+                    await WriteJsonRpcResultAsync(stdout, idEl, resBytes, useContentLength, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (method == "tools/call") {
+                    if (!root.TryGetProperty("params", out var pEl) || pEl.ValueKind != JsonValueKind.Object
+                        || !pEl.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String) {
+                        await WriteJsonRpcErrorAsync(stdout, idEl, -32602, "Missing tool name.", useContentLength, ct)
+                            .ConfigureAwait(false);
+                        continue;
+                    }
+                    var toolName = nameEl.GetString() ?? "";
+                    var argsEl = pEl.TryGetProperty("arguments", out var aEl) && aEl.ValueKind == JsonValueKind.Object
+                        ? aEl : default;
+                    var rpcReq = MapToolCallToRpc($"mcp-{++reqSeq}", toolName, argsEl);
+                    if (rpcReq == null) {
+                        await WriteJsonRpcErrorAsync(stdout, idEl, -32602, $"Unknown tool '{toolName}'.", useContentLength, ct)
+                            .ConfigureAwait(false);
+                        continue;
+                    }
+                    var rpcResp = await dispatchAsync(rpcReq, ct).ConfigureAwait(false);
+                    var text = FormatToolResultText(rpcResp);
+                    var callRes = new McpCallToolResult {
+                        Content = [new() { Type = "text", Text = text }],
+                        IsError = !rpcResp.Ok
+                    };
+                    var resBytes = JsonSerializer.SerializeToUtf8Bytes(callRes, CliJsonContext.Compact.McpCallToolResult);
+                    await WriteJsonRpcResultAsync(stdout, idEl, resBytes, useContentLength, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                await WriteJsonRpcErrorAsync(stdout, idEl, -32601, $"Method not found: {method}", useContentLength, ct)
+                    .ConfigureAwait(false);
+            }
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         return 0;
     }
 
@@ -168,44 +192,31 @@ internal static class McpStdioServer {
         return method == null ? null : new() { Id = id, Method = method, Params = p };
     }
 
-    private static async Task<(bool Eof, bool ContentLengthFramed, byte[] Payload)> ReadFrameAsync(
-        Stream stdin, CancellationToken ct) {
-        var (eof, line) = await ReadLineBytesAsync(stdin, MaxMcpFrameBytes, ct).ConfigureAwait(false);
-        if (eof) return (true, false, []);
+    private static async Task<(bool Eof, bool TooLarge, bool ContentLengthFramed, byte[] Payload)> ReadFrameAsync(
+        BoundedByteStreamReader reader, CancellationToken ct) {
+        var (eof, tooLarge, line) = await reader.ReadLineAsync(MaxMcpFrameBytes, ct, drainOversized: true).ConfigureAwait(false);
+        if (tooLarge) return (eof, true, false, []);
+        if (eof) return (true, false, false, []);
         var trimmed = TrimAscii(line);
-        if (trimmed.Length == 0) return (false, false, []);
-        if (trimmed[0] == (byte)'{') return (false, false, trimmed);
+        if (trimmed.Length == 0) return (false, false, false, []);
+        if (trimmed[0] == (byte)'{') return (false, false, false, trimmed);
 
         var header = Encoding.ASCII.GetString(trimmed);
         if (!header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
-            return (false, false, trimmed);
+            return (false, false, false, trimmed);
         if (!int.TryParse(header["Content-Length:".Length..].Trim(), NumberStyles.Integer,
-            CultureInfo.InvariantCulture, out var contentLen) || contentLen < 0 || contentLen > MaxMcpFrameBytes)
-            return (true, true, []);
+            CultureInfo.InvariantCulture, out var contentLen) || contentLen < 0)
+            return (true, false, true, []);
+        if (contentLen > MaxMcpFrameBytes)
+            return (true, true, true, []);
         while (true) {
-            var (hEof, hLine) = await ReadLineBytesAsync(stdin, 8192, ct).ConfigureAwait(false);
-            if (hEof) return (true, true, []);
+            var (hEof, hTooLarge, hLine) = await reader.ReadLineAsync(8192, ct, drainOversized: false).ConfigureAwait(false);
+            if (hTooLarge) return (true, true, true, []);
+            if (hEof) return (true, false, true, []);
             if (TrimAscii(hLine).Length == 0) break;
         }
-        var body = new byte[contentLen];
-        var read = 0;
-        while (read < contentLen) {
-            var n = await stdin.ReadAsync(body.AsMemory(read, contentLen - read), ct).ConfigureAwait(false);
-            if (n == 0) return (true, true, []);
-            read += n;
-        }
-        return (false, true, body);
-    }
-
-    private static async Task<(bool Eof, byte[] Line)> ReadLineBytesAsync(Stream s, int maxBytes, CancellationToken ct) {
-        using var ms = new MemoryStream(256);
-        var b = new byte[1];
-        while (true) {
-            var n = await s.ReadAsync(b.AsMemory(0, 1), ct).ConfigureAwait(false);
-            if (n == 0) return ms.Length == 0 ? (true, []) : (false, ms.ToArray());
-            if (b[0] == (byte)'\n') return (false, ms.ToArray());
-            if (ms.Length < maxBytes) ms.WriteByte(b[0]);
-        }
+        var body = await reader.ReadExactAsync(contentLen, ct).ConfigureAwait(false);
+        return body == null ? (true, false, true, []) : (false, false, true, body);
     }
 
     private static byte[] TrimAscii(byte[] raw) {

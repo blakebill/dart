@@ -65,9 +65,26 @@ internal static partial class ControlPipeClient {
         }
     }
 
+    public static int GetDefaultRpcTimeoutMs(string? method) => (method?.Trim().ToLowerInvariant()) switch {
+        "diagnose_network" or "dns_check" or "test_nodes" or "refresh_subscription" => 35_000,
+        "toggle_tun" or "select_node" or "manage_rule" => 20_000,
+        "route_explain" => 15_000,
+        _ => 10_000
+    };
+
     public static async Task<ControlRpcResponse> SendAsync(
-        ControlRpcRequest request, string? customDataDir = null, int connectTimeoutMs = 1500, CancellationToken ct = default) {
-        var pipeName = ControlConstants.BuildPipeName(ResolveCurrentUserSid(), customDataDir);
+        ControlRpcRequest request, string? customDataDir = null, int connectTimeoutMs = 1500,
+        int? rpcTimeoutMs = null, CancellationToken ct = default) {
+        string userSid;
+        try {
+            userSid = ResolveCurrentUserSid();
+        } catch (Exception ex) {
+            return new() {
+                Id = request.Id, Ok = false, ErrorCode = "sid_error",
+                Error = $"Failed to resolve current user SID: {ex.Message}"
+            };
+        }
+        var pipeName = ControlConstants.BuildPipeName(userSid, customDataDir);
         using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
         try {
             await pipe.ConnectAsync(connectTimeoutMs, ct).ConfigureAwait(false);
@@ -76,6 +93,11 @@ internal static partial class ControlPipeClient {
                 Id = request.Id, Ok = false, ErrorCode = "not_running",
                 Error = "Dart Network Control is not running or its CLI/MCP control interface is disabled in Tools -> CLI & MCP."
             };
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            return new() {
+                Id = request.Id, Ok = false, ErrorCode = "cancelled",
+                Error = "Request was cancelled."
+            };
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
             return new() {
                 Id = request.Id, Ok = false, ErrorCode = "connect_failed",
@@ -83,22 +105,62 @@ internal static partial class ControlPipeClient {
             };
         }
 
+        var effectiveTimeoutMs = rpcTimeoutMs is > 0 ? rpcTimeoutMs.Value : GetDefaultRpcTimeoutMs(request.Method);
+        using var execCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        execCts.CancelAfter(effectiveTimeoutMs);
+        var execCt = execCts.Token;
+
         var payload = JsonSerializer.SerializeToUtf8Bytes(request, CliJsonContext.Compact.ControlRpcRequest);
         var framed = new byte[payload.Length + 1];
         payload.CopyTo(framed, 0);
         framed[^1] = (byte)'\n';
-        await pipe.WriteAsync(framed, ct).ConfigureAwait(false);
-        await pipe.FlushAsync(ct).ConfigureAwait(false);
 
-        using var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, leaveOpen: true);
-        var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(line)) {
+        byte[] lineBytes;
+        try {
+            await pipe.WriteAsync(framed, execCt).ConfigureAwait(false);
+            await pipe.FlushAsync(execCt).ConfigureAwait(false);
+
+            var reader = new BoundedByteStreamReader(pipe);
+            var (eof, tooLarge, line) = await reader.ReadLineAsync(
+                ControlConstants.MaxPipeResponseBytes, execCt, drainOversized: false).ConfigureAwait(false);
+            if (tooLarge) {
+                return new() {
+                    Id = request.Id, Ok = false, ErrorCode = "response_too_large",
+                    Error = $"Control pipe response exceeded {ControlConstants.MaxPipeResponseBytes} byte limit."
+                };
+            }
+            if (eof || line.Length == 0) {
+                return new() {
+                    Id = request.Id, Ok = false, ShuttingDown = true, ErrorCode = "pipe_closed",
+                    Error = "Dart control pipe closed unexpectedly."
+                };
+            }
+            lineBytes = line;
+        } catch (OperationCanceledException) when (!ct.IsCancellationRequested) {
             return new() {
-                Id = request.Id, Ok = false, ShuttingDown = true, ErrorCode = "pipe_closed",
-                Error = "Dart control pipe closed unexpectedly."
+                Id = request.Id, Ok = false, ErrorCode = "rpc_timeout",
+                Error = $"Timed out after {effectiveTimeoutMs}ms waiting for Dart control pipe response to '{request.Method}'."
+            };
+        } catch (OperationCanceledException) {
+            return new() {
+                Id = request.Id, Ok = false, ErrorCode = "cancelled",
+                Error = "Request was cancelled."
+            };
+        } catch (IOException ex) {
+            return new() {
+                Id = request.Id, Ok = false, ErrorCode = "pipe_io_error",
+                Error = $"Control pipe I/O failed during '{request.Method}': {ex.Message}"
             };
         }
-        return JsonSerializer.Deserialize(line, CliJsonContext.Default.ControlRpcResponse)
-            ?? new() { Id = request.Id, Ok = false, ErrorCode = "invalid_response", Error = "Empty response from Dart." };
+
+        try {
+            return JsonSerializer.Deserialize(lineBytes, CliJsonContext.Default.ControlRpcResponse)
+                ?? new() { Id = request.Id, Ok = false, ErrorCode = "invalid_response", Error = "Empty response from Dart." };
+        } catch (JsonException ex) {
+            return new() {
+                Id = request.Id, Ok = false, ErrorCode = "invalid_response",
+                Error = $"Malformed response from Dart: {ex.Message}"
+            };
+        }
     }
 }

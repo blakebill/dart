@@ -23,6 +23,7 @@ internal static class Program {
         }
 
         var customDataDir = ReadOption(args, "--data-dir");
+        var rpcTimeoutMs = ReadIntOption(args, "--timeout-ms");
         var jsonMode = HasFlag(args, "--json");
         var dryRun = HasFlag(args, "--dry-run");
         var pos = ExtractPositionals(args);
@@ -31,14 +32,15 @@ internal static class Program {
             return 0;
         }
 
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+
         var cmd = pos[0].ToLowerInvariant();
         if (cmd == "mcp") {
-            using var cts = new CancellationTokenSource();
-            Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
             return await McpStdioServer.RunAsync(
                 Console.OpenStandardInput(),
                 Console.OpenStandardOutput(),
-                (rpcReq, ct) => ControlPipeClient.SendAsync(rpcReq, customDataDir, 2000, ct),
+                (rpcReq, ct) => ControlPipeClient.SendAsync(rpcReq, customDataDir, 2000, rpcTimeoutMs, ct),
                 DartCliBuildInfo.Version,
                 cts.Token).ConfigureAwait(false);
         }
@@ -49,7 +51,7 @@ internal static class Program {
             return 2;
         }
 
-        var resp = await ControlPipeClient.SendAsync(rpc, customDataDir, 2000).ConfigureAwait(false);
+        var resp = await ControlPipeClient.SendAsync(rpc, customDataDir, 2000, rpcTimeoutMs, cts.Token).ConfigureAwait(false);
         if (jsonMode) {
             Console.WriteLine(JsonSerializer.Serialize(resp, CliJsonContext.Default.ControlRpcResponse));
             return resp.Ok ? 0 : 1;
@@ -250,7 +252,7 @@ internal static class Program {
         ReadOption(args, flag) is { } s && int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : null;
     private static List<string> ExtractPositionals(string[] args) {
         HashSet<string> withVal = new(StringComparer.OrdinalIgnoreCase) {
-            "--data-dir", "--query", "-q", "--region", "-r", "--limit", "-n", "--group", "-g",
+            "--data-dir", "--timeout-ms", "--query", "-q", "--region", "-r", "--limit", "-n", "--group", "-g",
             "--network", "--process", "--port", "--node"
         };
         List<string> list = [];
@@ -266,7 +268,7 @@ internal static class Program {
         dartctl - Dart Network Control CLI & MCP Server
 
         Usage:
-          dartctl mcp [--data-dir <dir>]
+          dartctl mcp [--data-dir <dir>] [--timeout-ms <ms>]
           dartctl status [--json]
           dartctl route explain <host[:port]> [--network tcp|udp] [--process <exe>] [--no-dns] [--json]
           dartctl node list [--region <code>] [--query <q>] [--limit <n>] [--json]

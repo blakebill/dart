@@ -212,9 +212,10 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
 
     internal async Task ServeStreamAsync(Stream stream, Func<bool>? verifyCaller, CancellationToken ct) {
         var verified = verifyCaller == null;
+        var reader = new BoundedByteStreamReader(stream);
         try {
             while (!ct.IsCancellationRequested && !_shuttingDown) {
-                var (eof, tooLarge, lineBytes) = await CA(ReadLineBoundedAsync(stream, MaxPipeFrameBytes, ct));
+                var (eof, tooLarge, lineBytes) = await CA(reader.ReadLineAsync(MaxPipeFrameBytes, ct, drainOversized: false));
                 if (eof) break;
                 if (tooLarge) {
                     await CA(WriteResponseAsync(stream, Fail("", "frame_too_large", "Request exceeds 64 KB limit."), ct));
@@ -248,21 +249,6 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         catch (IOException) { }
         finally { host.TrimIfDeepSleep(true); }
     }
-
-    private static async Task<(bool Eof, bool TooLarge, byte[] Line)> ReadLineBoundedAsync(
-        Stream stream, int maxBytes, CancellationToken ct) {
-        using var ms = new MemoryStream(256);
-        var buf = new byte[1];
-        while (true) {
-            var n = await CA(stream.ReadAsync(buf.AsMemory(0, 1), ct));
-            if (n == 0) return ms.Length == 0 ? (true, false, []) : (false, false, TrimCr(ms.ToArray()));
-            if (buf[0] == (byte)'\n') return (false, false, TrimCr(ms.ToArray()));
-            if (ms.Length >= maxBytes) return (false, true, []);
-            ms.WriteByte(buf[0]);
-        }
-    }
-
-    private static byte[] TrimCr(byte[] b) => b.Length > 0 && b[^1] == (byte)'\r' ? b[..^1] : b;
 
     private static async Task WriteResponseAsync(Stream stream, ControlRpcResponse resp, CancellationToken ct) {
         var json = JsonSerializer.SerializeToUtf8Bytes(resp, Jc.Compact.ControlRpcResponse);

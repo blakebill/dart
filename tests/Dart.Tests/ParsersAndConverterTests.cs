@@ -6,6 +6,7 @@ using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
+using Dart.Core.Serialization;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Xunit;
@@ -1416,8 +1417,8 @@ public sealed class ParsersAndConverterTests : IDisposable
             Nodes = [hk, jp, sg, reality, wireguard],
             FallbackNodes =
             [
-                new FallbackNodeEntry { Name = jp.Name, Fingerprint = Fingerprints.NodeFingerprint(jp) },
-                new FallbackNodeEntry { Name = hk.Name, Fingerprint = Fingerprints.NodeFingerprint(hk) }
+                new FallbackNodeEntry { Name = jp.Name, Fingerprint = ModelFingerprints.NodeFingerprint(jp) },
+                new FallbackNodeEntry { Name = hk.Name, Fingerprint = ModelFingerprints.NodeFingerprint(hk) }
             ]
         };
 
@@ -1442,7 +1443,7 @@ public sealed class ParsersAndConverterTests : IDisposable
 
         // 3a. Valid VLESS Reality node is natively supported and preserved when selected as custom fallback
         var realityFallback = profile.Clone(includeRaw: false);
-        realityFallback.FallbackNodes = [new FallbackNodeEntry { Name = reality.Name, Fingerprint = Fingerprints.NodeFingerprint(reality) }];
+        realityFallback.FallbackNodes = [new FallbackNodeEntry { Name = reality.Name, Fingerprint = ModelFingerprints.NodeFingerprint(reality) }];
         var builtRealityFallback = CoreConfigBuilder.Build(realityFallback, new CoreConfigBuildOptions
         {
             Settings = new AppSettings { BlockQuic = false },
@@ -1452,7 +1453,7 @@ public sealed class ParsersAndConverterTests : IDisposable
 
         // 3b. When all custom fallback nodes are unsupported on Fletch (e.g. WireGuard), gracefully falls back to all supported nodes
         var onlyIncompatFallback = profile.Clone(includeRaw: false);
-        onlyIncompatFallback.FallbackNodes = [new FallbackNodeEntry { Name = wireguard.Name, Fingerprint = Fingerprints.NodeFingerprint(wireguard) }];
+        onlyIncompatFallback.FallbackNodes = [new FallbackNodeEntry { Name = wireguard.Name, Fingerprint = ModelFingerprints.NodeFingerprint(wireguard) }];
         var builtFallbackDefault = CoreConfigBuilder.Build(onlyIncompatFallback, new CoreConfigBuildOptions
         {
             Settings = new AppSettings { BlockQuic = false },

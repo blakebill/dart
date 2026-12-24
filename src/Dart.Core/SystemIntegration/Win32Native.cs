@@ -1,6 +1,9 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using Dart.Core.Models;
+using Dart.Core.Storage;
 using System.IO.Pipes;
+using System.Security.AccessControl;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -140,6 +143,8 @@ public static partial class Win32Native {
     public static unsafe partial uint GetFinalPathNameByHandleW(SafeFileHandle hFile, char* lpszFilePath, uint cchFilePath, uint dwFlags);
     [LibraryImport(K32, SetLastError = true)] [return: MarshalAs(Bool)]
     public static partial bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
+    [LibraryImport(K32, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
     [LibraryImport(K32, SetLastError = true)] public static partial nint OpenProcess(uint desiredAccess, [MarshalAs(Bool)] bool inherit, uint pid);
     [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
     public static partial bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
@@ -405,6 +410,86 @@ public static partial class Win32Native {
         using var id = WindowsIdentity.GetCurrent();
         return id.User;
     });
+
+    public const uint SC_MGR_CONN = 0x1, SVC_QST = 0x4, SVC_START = 0x10, SVC_STOP = 0x20, DELETE = 0x10000;
+    public const uint SVC_OWN = 0x10, ST_STOPPED = 0x1, ST_START_P = 0x2, ST_STOP_P = 0x3, ST_RUNNING = 0x4;
+    public const int ERR_INSUFF = 122, ERR_RUNNING = 1056, ERR_NO_SVC = 1060, ERR_NOT_ACT = 1062, ERR_MARK_DEL = 1072;
+
+    [StructLayout(LayoutKind.Sequential)] public struct SERVICE_TABLE_ENTRYW { public nint lpServiceName, lpServiceProc; }
+    [StructLayout(LayoutKind.Sequential)] public struct SERVICE_STATUS {
+        public uint dwServiceType, dwCurrentState, dwControlsAccepted, dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode, dwCheckPoint, dwWaitHint;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct QUERY_SERVICE_CONFIGW {
+        public uint dwServiceType, dwStartType, dwErrorControl;
+        public nint lpBinaryPathName, lpLoadOrderGroup;
+        public uint dwTagId;
+        public nint lpDependencies, lpServiceStartName, lpDisplayName;
+    }
+    internal readonly struct ScHandle(nint v) : IDisposable {
+        public readonly nint V = v;
+        public bool Ok => V != 0;
+        public void Dispose() { if (V != 0) CloseServiceHandle(V); }
+    }
+
+    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
+    public static partial nint OpenSCManagerW(string? m, string? db, uint a);
+    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
+    public static partial nint CreateServiceW(
+        nint scm, string n, string d, uint a, uint t, uint s, uint e,
+        string b, string? g, nint tg, string? dep, string? ac, string? p);
+    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
+    public static partial nint OpenServiceW(nint scm, string n, uint a);
+    [LibraryImport(Adv)] [return: MarshalAs(Bool)]
+    public static partial bool CloseServiceHandle(nint h);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool StartServiceW(nint s, uint c, nint v);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool ControlService(nint s, uint c, out SERVICE_STATUS st);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool DeleteService(nint s);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool QueryServiceStatus(nint s, out SERVICE_STATUS st);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool QueryServiceConfigW(nint s, nint c, uint cb, out uint n);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool SetServiceObjectSecurity(nint s, uint i, nint sd);
+    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string sddl, uint rev, out nint sd, out uint sz);
+    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    public static partial bool StartServiceCtrlDispatcherW(nint t);
+    [LibraryImport(Adv, StringMarshalling = Utf16)]
+    public static unsafe partial nint RegisterServiceCtrlHandlerExW(
+        string name, delegate* unmanaged[Stdcall]<uint, uint, nint, nint, uint> handler, nint ctx);
+    [LibraryImport(Adv)] [return: MarshalAs(Bool)]
+    public static partial bool SetServiceStatus(nint h, ref SERVICE_STATUS st);
+    [LibraryImport(K32)]
+    public static partial nint LocalFree(nint hMem);
+
+    public static PipeSecurity BuildOwnerRestrictedPipeSecurity(string? ownerSidStr) {
+        const PipeAccessRights rw = PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize;
+        const PipeAccessRights fc = PipeAccessRights.FullControl;
+        var sec = new PipeSecurity();
+        SecurityIdentifier? owner = null;
+        void Add(IdentityReference s, PipeAccessRights r) => sec.AddAccessRule(new(s, r, AccessControlType.Allow));
+        if (HasText(ownerSidStr)) Try(() => Add(owner = new(ownerSidStr.Trim()), rw));
+        if (TryGetCurrentUserSecurityIdentifier() is { } cur && (owner == null || !cur.Equals(owner))) Add(cur, fc);
+        Add(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), fc);
+        Add(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), fc);
+        return sec;
+    }
+
+    public static bool VerifyNamedPipeClientOwnerOrAdmin(NamedPipeServerStream pipe, string? ownerSidStr) {
+        if (Blank(ownerSidStr)) return false;
+        var ok = false;
+        Try(() => pipe.RunAsClient(() => {
+            using var id = WindowsIdentity.GetCurrent();
+            ok = EqIc(id.User?.Value, ownerSidStr)
+                || new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+        }));
+        return ok;
+    }
 
     public static void GetInvisibleFrameMargins(nint hwnd, out int left, out int top, out int right, out int bottom) {
         left = top = right = bottom = 0; if (hwnd == 0) return;

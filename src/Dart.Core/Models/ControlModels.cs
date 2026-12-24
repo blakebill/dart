@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Dart.Core.Models;
 
@@ -106,12 +108,19 @@ internal sealed class BoundedByteStreamReader(Stream stream, int bufferSize = 40
             _pos += copy;
             offset = copy;
         }
-        while (offset < count) {
-            var n = await stream.ReadAsync(dst.AsMemory(offset, count - offset), ct).ConfigureAwait(false);
-            if (n == 0) return null;
-            offset += n;
-        }
-        return dst;
+        var got = await stream.ReadAtLeastAsync(
+            dst.AsMemory(offset, count - offset), count - offset, throwOnEndOfStream: false, ct).ConfigureAwait(false);
+        return offset + got == count ? dst : null;
+    }
+
+    public static async Task WriteNdjsonLineAsync<T>(
+        Stream stream, T value, JsonTypeInfo<T> typeInfo, CancellationToken ct) {
+        using var ms = new MemoryStream(512);
+        JsonSerializer.Serialize(ms, value, typeInfo);
+        ms.WriteByte((byte)'\n');
+        var seg = ms.TryGetBuffer(out var buf) ? buf : new ArraySegment<byte>(ms.ToArray());
+        await stream.WriteAsync(seg.AsMemory(), ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
     private static byte[] ExtractLine(MemoryStream ms) {

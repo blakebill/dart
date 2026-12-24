@@ -75,16 +75,48 @@ public static class ModelFingerprints {
     }
 
     private static void WriteDouble(PooledBufferWriter<byte> buf, double d) {
-        Span<char> ch = stackalloc char[48];
-        if (!d.TryFormat(ch, out var n, "G17", CultureInfo.InvariantCulture)) {
+        var dst = buf.GetSpan(48);
+        if (!d.TryFormat(dst[1..], out var n, "G17", CultureInfo.InvariantCulture)) {
             buf.Write("nnull;"u8);
             return;
         }
-        var dst = buf.GetSpan(n + 2);
         dst[0] = (byte)'n';
-        for (var i = 0; i < n; i++) dst[1 + i] = (byte)ch[i];
         dst[1 + n] = (byte)';';
         buf.Advance(n + 2);
+    }
+
+    public static void AppendCanonicalJson(StringBuilder sb, JsonElement el) {
+        switch (el.ValueKind) {
+            case JsonValueKind.String:
+                sb.Append(JsonSerializer.Serialize(el.GetString() ?? "", DartJsonContext.Compact.String));
+                break;
+            case JsonValueKind.Number: sb.Append(el.GetRawText()); break;
+            case JsonValueKind.True: sb.Append("true"); break;
+            case JsonValueKind.False: sb.Append("false"); break;
+            case JsonValueKind.Array:
+                sb.Append('[');
+                var first = true;
+                foreach (var x in el.EnumerateArray()) {
+                    if (!first) sb.Append(',');
+                    first = false;
+                    AppendCanonicalJson(sb, x);
+                }
+                sb.Append(']');
+                break;
+            case JsonValueKind.Object:
+                sb.Append('{');
+                Dictionary<string, JsonElement> dedup = new(SC.OrdinalIgnoreCase);
+                foreach (var p in el.EnumerateObject()) dedup[p.Name] = p.Value;
+                var keys = dedup.Keys.OrderBy(static k => k, SC.OrdinalIgnoreCase).ToList();
+                for (var i = 0; i < keys.Count; i++) {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(keys[i].ToLowerInvariant()).Append(':');
+                    AppendCanonicalJson(sb, dedup[keys[i]]);
+                }
+                sb.Append('}');
+                break;
+            default: sb.Append("null"); break;
+        }
     }
 
     private static void WriteToken(PooledBufferWriter<byte> buf, JsonElement el, string? skip) {

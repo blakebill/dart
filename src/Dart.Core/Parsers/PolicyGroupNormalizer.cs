@@ -53,13 +53,12 @@ public static class PolicyGroupNormalizer {
                 "select" or "selector" => "select", "url-test" or "urltest" => "url-test",
                 "fallback" => "fallback", "load-balance" => "load-balance", "relay" => "relay", _ => null };
             if (type == null) { seen.Remove(name); continue; }
-            List<string> members;
+            var rawCnt = raw.Members.Count;
+            var members = raw.Members.Select(CleanName).OfType<string>().Distinct(SC.Ordinal).Take(10000).ToList();
             if (type == "relay") {
-                var rawCnt = raw.Members.Count;
-                members = raw.Members.Select(CleanName).OfType<string>().Distinct(SC.Ordinal).Take(10000).ToList();
                 if (rawCnt == 0 || members.Count != rawCnt) { seen.Remove(name); continue; }
                 (relayExpected ??= new(SC.Ordinal))[name] = members.Count;
-            } else members = raw.Members.Select(CleanName).OfType<string>().Distinct(SC.Ordinal).Take(10000).ToList();
+            }
             groups.Add(new() {
                 Name = name, Type = type, Members = members,
                 Providers = raw.Providers?.Select(CleanName).OfType<string>().Where(provSet.Contains).Distinct(SC.Ordinal).ToList(),

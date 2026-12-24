@@ -182,28 +182,11 @@ public static class SubscriptionService {
     public static string NormalizeEditorLineEndings(string? raw) =>
         string.IsNullOrEmpty(raw) ? "" : !raw.Contains('\r') ? raw : raw.Replace("\r\n", "\n").Replace('\r', '\n');
     private static bool IsAsciiPrint(ReadOnlySpan<char> s) => s.IndexOfAnyExceptInRange('\u0020', '\u007E') < 0;
-    private static bool IsRegInd(ReadOnlySpan<char> s, int i) =>
-        i + 1 < s.Length && s[i] == '\uD83C' && s[i + 1] is >= '\uDDE6' and <= '\uDDFF';
-    private static bool IsComb(char c) =>
-        c >= 0x0300 && CharUnicodeInfo.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark;
     private static void AdvanceVisualCluster(ReadOnlySpan<char> s, ref int i, ref int col) {
-        var c = s[i];
-        if (c <= 0x7F) {
-            col++; var keycap = false;
-            while (++i < s.Length) if (s[i] == '\u20E3') keycap = true;
-                else if (s[i] is not ('\uFE0E' or '\uFE0F') && !IsComb(s[i])) break;
-            if (keycap) col++; return;
-        }
-        i += IsRegInd(s, i) ? (IsRegInd(s, i + 2) ? 4 : 2)
-            : (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]) ? 2 : 1);
-        col += 2;
-        while (i < s.Length)
-            if (s[i] is '\uFE0E' or '\uFE0F' or '\u20E3' || IsComb(s[i])) i++;
-            else if (i + 1 < s.Length && ((s[i] == '\uD83C' && s[i + 1] is >= '\uDFFB' and <= '\uDFFF') ||
-                                          (s[i] == '\uDB40' && s[i + 1] is >= '\uDC20' and <= '\uDC7F'))) i += 2;
-            else if (s[i] == '\u200D' && i + 1 < s.Length)
-                { i++; i += i + 1 < s.Length && char.IsHighSurrogate(s[i]) && char.IsLowSurrogate(s[i + 1]) ? 2 : 1; }
-            else break;
+        var n = StringInfo.GetNextTextElementLength(s[i..]);
+        var cl = s.Slice(i, n);
+        i += n;
+        col += cl[0] <= 0x7F && !cl.Contains('\u20E3') ? 1 : 2;
     }
     private static (int Idx, int Prev, int Col) StepVisual(ReadOnlySpan<char> s, int maxIdx, long maxCol) {
         int i = 0, prev = 0, col = 0;

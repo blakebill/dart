@@ -209,9 +209,7 @@ public static class LegacyInstallMigrationService {
         NormalizeDir(b) is { Length: > 0 } n && (IsPathInsideDirectory(a, n) || IsPathInsideDirectory(n, a));
     private static string? NormalizeDir(string? d) => Blank(d) ? null
         : Try(() => GetFullPath(d.Trim().Trim('"')).TrimEnd('\\'), d.Trim().Trim('"').TrimEnd('\\'));
-    internal static bool IsPathInsideDirectory(string filePath, string normalizedDir) => Try(() => {
-        var full = GetFullPath(filePath.Trim().Trim('"'));
-        return full.StartsWith(normalizedDir.EndsWith('\\') ? normalizedDir : normalizedDir + "\\", IC)
-            || EqIc(full.TrimEnd('\\'), normalizedDir);
-    });
+    internal static bool IsPathInsideDirectory(string filePath, string normalizedDir) =>
+        FileUtils.IsPathUnderDirectory(filePath, normalizedDir)
+        || Try(() => EqIc(GetFullPath(filePath.Trim().Trim('"')).TrimEnd('\\'), normalizedDir));
 }

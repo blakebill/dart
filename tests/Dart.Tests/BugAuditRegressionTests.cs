@@ -4508,12 +4508,12 @@ public sealed class BugAuditRegressionTests : IDisposable
         };
 
         var backupA = CreateBaseBackup();
-        var activeHashA = Fingerprints.ConfigFingerprint(backupA.Subscriptions[0]);
+        var activeHashA = ModelFingerprints.ConfigFingerprint(backupA.Subscriptions[0]);
 
         // Helper: verify hybrid/partial state (disk has Backup A, journal expects Backup B with IDENTICAL active sub hash)
         async Task AssertSectionMismatchAsync(string caseId, BackupData backupB, string expectedSection, Action<DartController>? corruptDisk = null)
         {
-            Assert.Equal(activeHashA, Fingerprints.ConfigFingerprint(backupB.Subscriptions[0]));
+            Assert.Equal(activeHashA, ModelFingerprints.ConfigFingerprint(backupB.Subscriptions[0]));
             var dir = Path.Combine(baseDir, caseId);
             var emptyBin = Path.Combine(dir, "no-bin");
             var proxy = new FileBackedSystemProxyBackend(Path.Combine(baseDir, $"{caseId}-proxy.json"));

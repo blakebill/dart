@@ -12,6 +12,7 @@ using AC = Dart.Core.Models.AppConstants;
 using CB = Dart.Core.Converter.CoreConfigBuilder;
 using J = Dart.Core.Serialization.DartJsonContext;
 using SC = System.StringComparer;
+using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Storage;
 
@@ -49,7 +50,6 @@ public sealed class AppStore {
     public const int MaxTotalSubscriptionNodes = 100_000;
     public const int MaxTotalProxyProviders = 10_000;
     private const int MaxAutoUpdateMins = 365 * 24 * 60;
-    private const StringComparison Ord = StringComparison.Ordinal, Ci = StringComparison.OrdinalIgnoreCase;
     private static readonly SearchValues<char> SafeIdChars = SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_-");
     private static readonly SearchValues<char> PayloadStemChars =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
@@ -112,7 +112,7 @@ public sealed class AppStore {
 
     private static long NowMs => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private static bool Eq(string? a, string? b) => string.Equals(a, b, Ord);
-    private static bool EqI(string? a, string? b) => string.Equals(a, b, Ci);
+    private static bool EqI(string? a, string? b) => string.Equals(a, b, IC);
     private static void Arg(bool bad, string msg) { if (bad) throw new ArgumentException(msg); }
     private static bool IsHttpUrl(string? s) => !string.IsNullOrWhiteSpace(s)
         && Uri.TryCreate(s.Trim(), UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
@@ -181,7 +181,21 @@ public sealed class AppStore {
     private void Transact(Action<AppStoreIndex> fn) => Transact(idx => {
         fn(idx); return 0;
     });
-    private static void TryPostCommit(Action action) { try { action(); } catch { } }
+    private static void TryPostCommit(Action action) => Try(action);
+
+    private void CommitFast<TState>(
+        Func<AppStoreIndex, (bool Changed, TState Prev)> mutate, Action<AppStoreIndex, TState> restore,
+        bool skipBackupMirror = false) => TransactFast(i => {
+        var prevMut = Volatile.Read(ref _storeMutationVersion);
+        var (changed, prev) = mutate(i);
+        if (!changed) return;
+        try {
+            CommitIndexLocked(skipBackupMirror: skipBackupMirror);
+        } catch {
+            if (Volatile.Read(ref _storeMutationVersion) == prevMut) restore(i, prev);
+            throw;
+        }
+    });
 
     private static long AllocateObjectGeneration(AppStoreIndex idx) {
         long next = Math.Max(1L, idx.NextObjectGeneration);
@@ -238,7 +252,7 @@ public sealed class AppStore {
         (string.IsNullOrEmpty(id) ? "item" : id) is var raw && raw.Length <= 128 && !raw.AsSpan().ContainsAnyExcept(SafeIdChars)
             ? raw : FileUtils.Sha256Hex(raw)[..32];
 
-    private static bool IsValidPayloadFileName(string? name, string? expectedExt = null) {
+    internal static bool IsValidPayloadFileName(string? name, string? expectedExt = null) {
         var dot = name?.LastIndexOf('.') ?? -1;
         if (dot is < 1 or > 180) return false;
         var ext = name!.AsSpan(dot + 1);
@@ -402,7 +416,7 @@ public sealed class AppStore {
         FixList(s.TunBypassDomains, NormalizeTunBypassDomains(s.TunBypassDomains), v => s.TunBypassDomains = v);
         string? normMain = null;
         if (!string.IsNullOrWhiteSpace(s.MainConfigYaml)) {
-            var trimmed = s.MainConfigYaml.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+            var trimmed = SubscriptionService.NormalizeEditorLineEndings(s.MainConfigYaml).Trim();
             if (trimmed.Length > 0 && trimmed.Length <= CB.MaxMainConfigYamlChars) normMain = trimmed;
         }
         s.MainConfigYaml = Norm(s.MainConfigYaml, normMain);
@@ -471,6 +485,17 @@ public sealed class AppStore {
         return dst;
     }
 
+    internal static SubscriptionPayload NormalizePayloadFields(SubscriptionPayload? payload) {
+        payload ??= new();
+        payload.Nodes = [.. (payload.Nodes ?? []).OfType<ProxyNode>()];
+        payload.PolicyGroups = [.. (payload.PolicyGroups ?? []).OfType<PolicyGroup>()];
+        payload.ClashRules = [.. (payload.ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r))];
+        payload.ClashRuleProviders = ModelCloneHelpers.CloneDict(payload.ClashRuleProviders, static v => v);
+        payload.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(payload.ClashProxyProviders);
+        payload.ClashHosts = SanitizeHosts(payload.ClashHosts);
+        return payload;
+    }
+
     private bool IsPayloadProtectedLocked(string? fileName, HashSet<string>? journalProtected = null, bool journalReadable = true) {
         if (string.IsNullOrEmpty(fileName)) return false;
         if (_pinnedSnapshotFiles.ContainsKey(fileName) || _backupReferencedFiles.Contains(fileName) || !journalReadable) return true;
@@ -513,7 +538,7 @@ public sealed class AppStore {
                 var fn = Path.GetFileName(p);
                 if (keep.Contains(fn)) continue;
                 if (_pinnedSnapshotFiles.ContainsKey(fn)) { deferred.Add(fn); continue; }
-                if (fn.EndsWith(".bak", Ci) && _pinnedSnapshotFiles.ContainsKey(fn[..^4])) continue;
+                if (fn.EndsWith(".bak", IC) && _pinnedSnapshotFiles.ContainsKey(fn[..^4])) continue;
                 FileUtils.TryDelete(p);
             }
         }
@@ -786,107 +811,93 @@ public sealed class AppStore {
     });
     public string? ActiveSubId {
         get => WithLock(static i => i.ActiveSub);
-        internal set => TransactFast(i => {
-            var (prevVal, prevRev, prevMut) = (i.ActiveSub, i.SelectionRevision, Volatile.Read(ref _storeMutationVersion));
-            (i.ActiveSub, i.SelectionRevision) = (value, prevRev + 1);
-            try { CommitIndexLocked(); }
-            catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) (i.ActiveSub, i.SelectionRevision) = (prevVal, prevRev); throw; }
-        });
+        internal set => CommitFast(
+            i => {
+                var p = (i.ActiveSub, i.SelectionRevision);
+                (i.ActiveSub, i.SelectionRevision) = (value, p.SelectionRevision + 1);
+                return (true, p);
+            },
+            static (i, p) => (i.ActiveSub, i.SelectionRevision) = p);
     }
     public string? SelectedNode {
         get => WithLock(static i => i.Selected);
-        set => TransactFast(i => {
-            var (prevVal, prevRev, prevMut) = (i.Selected, i.SelectionRevision, Volatile.Read(ref _storeMutationVersion));
-            (i.Selected, i.SelectionRevision) = (value, prevRev + 1);
-            try { CommitIndexLocked(); }
-            catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) (i.Selected, i.SelectionRevision) = (prevVal, prevRev); throw; }
-        });
+        set => CommitFast(
+            i => {
+                var p = (i.Selected, i.SelectionRevision);
+                (i.Selected, i.SelectionRevision) = (value, p.SelectionRevision + 1);
+                return (true, p);
+            },
+            static (i, p) => (i.Selected, i.SelectionRevision) = p);
     }
     public bool LastRunning {
         get => WithLock(static i => i.LastRunning);
-        set => TransactFast(i => {
-            if (i.LastRunning == value) return;
-            var (prevVal, prevMut) = (i.LastRunning, Volatile.Read(ref _storeMutationVersion));
-            i.LastRunning = value;
-            try { CommitIndexLocked(skipBackupMirror: true); }
-            catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) i.LastRunning = prevVal; throw; }
-        });
+        set => CommitFast(
+            i => { var prev = i.LastRunning; if (prev == value) return (false, prev); i.LastRunning = value; return (true, prev); },
+            static (i, prev) => i.LastRunning = prev, skipBackupMirror: true);
     }
     public (string? Server, ProxyRegistrySnapshot? Restore) GetSystemProxyOwnership() =>
         WithLock(static i => (i.OwnedSystemProxyServer, CloneProxySnapshot(i.OwnedSystemProxyRestore)));
-    public void SetSystemProxyOwnership(string? server, ProxyRegistrySnapshot? restore) => TransactFast(i => {
-        var (prevSrv, prevRest, prevMut) = (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore, Volatile.Read(ref _storeMutationVersion));
-        (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore) = (server, CloneProxySnapshot(restore));
-        try { CommitIndexLocked(); }
-        catch {
-            if (Volatile.Read(ref _storeMutationVersion) == prevMut)
-                (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore) = (prevSrv, prevRest);
-            throw;
-        }
-    });
+    public void SetSystemProxyOwnership(string? server, ProxyRegistrySnapshot? restore) => CommitFast(
+        i => {
+            var p = (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore);
+            (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore) = (server, CloneProxySnapshot(restore));
+            return (true, p);
+        },
+        static (i, p) => (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore) = p);
     public List<string>? GetPendingUwpSids() => WithLock(static i => i.PendingUwpLoopbackSids?.ToList());
-    public void SetPendingUwpSids(List<string>? sids) => TransactFast(i => {
-        var (prev, prevMut) = (i.PendingUwpLoopbackSids, Volatile.Read(ref _storeMutationVersion));
-        i.PendingUwpLoopbackSids = sids?.ToList();
-        try { CommitIndexLocked(); }
-        catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) i.PendingUwpLoopbackSids = prev; throw; }
-    });
+    public void SetPendingUwpSids(List<string>? sids) => CommitFast(
+        i => { var prev = i.PendingUwpLoopbackSids; i.PendingUwpLoopbackSids = sids?.ToList(); return (true, prev); },
+        static (i, prev) => i.PendingUwpLoopbackSids = prev);
     public ManagedNodeOverride? GetNodeOverride() => WithLock(static i => i.ManagedNodeOverride?.Clone());
-    public void SetNodeOverride(ManagedNodeOverride? value) => TransactFast(i => {
-        var (prevOv, prevRev, prevMut) = (i.ManagedNodeOverride, i.SelectionRevision, Volatile.Read(ref _storeMutationVersion));
-        (i.ManagedNodeOverride, i.SelectionRevision) = (value?.Clone(), prevRev + 1);
-        try { CommitIndexLocked(); }
-        catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) (i.ManagedNodeOverride, i.SelectionRevision) = (prevOv, prevRev); throw; }
-    });
-    public void CommitProfileActivation(string? activeSubId, bool clearIncompatibleOverride = true) => TransactFast(i => {
-        if (activeSubId != null && i.Subscriptions.All(s => s.Id != activeSubId))
-            throw new KeyNotFoundException($"Profile '{activeSubId}' not found.");
-        var (prevSub, prevOv, prevRev, prevMut) = (i.ActiveSub, i.ManagedNodeOverride, i.SelectionRevision, Volatile.Read(ref _storeMutationVersion));
-        i.ActiveSub = activeSubId;
-        if (clearIncompatibleOverride && i.ManagedNodeOverride is { } ov
-            && (string.IsNullOrEmpty(activeSubId) || string.IsNullOrEmpty(ov.ProfileId) || !Eq(ov.ProfileId, activeSubId)))
-            i.ManagedNodeOverride = null;
-        i.SelectionRevision = prevRev + 1;
-        try { CommitIndexLocked(); }
-        catch {
-            if (Volatile.Read(ref _storeMutationVersion) == prevMut)
-                (i.ActiveSub, i.ManagedNodeOverride, i.SelectionRevision) = (prevSub, prevOv, prevRev);
-            throw;
-        }
-    });
-    public void CommitRoutingSelection(string? selectedNode, ManagedNodeOverride? nodeOverride, bool updateOverride = false) =>
-        TransactFast(i => {
-            var (prevSel, prevOv, prevRev, prevMut) =
-                (i.Selected, i.ManagedNodeOverride, i.SelectionRevision, Volatile.Read(ref _storeMutationVersion));
+    public void SetNodeOverride(ManagedNodeOverride? value) => CommitFast(
+        i => {
+            var p = (i.ManagedNodeOverride, i.SelectionRevision);
+            (i.ManagedNodeOverride, i.SelectionRevision) = (value?.Clone(), p.SelectionRevision + 1);
+            return (true, p);
+        },
+        static (i, p) => (i.ManagedNodeOverride, i.SelectionRevision) = p);
+    public void CommitProfileActivation(string? activeSubId, bool clearIncompatibleOverride = true) => CommitFast(
+        i => {
+            if (activeSubId != null && i.Subscriptions.All(s => s.Id != activeSubId))
+                throw new KeyNotFoundException($"Profile '{activeSubId}' not found.");
+            var p = (i.ActiveSub, i.ManagedNodeOverride, i.SelectionRevision);
+            i.ActiveSub = activeSubId;
+            if (clearIncompatibleOverride && i.ManagedNodeOverride is { } ov
+                && (string.IsNullOrEmpty(activeSubId) || string.IsNullOrEmpty(ov.ProfileId) || !Eq(ov.ProfileId, activeSubId)))
+                i.ManagedNodeOverride = null;
+            i.SelectionRevision = p.SelectionRevision + 1;
+            return (true, p);
+        },
+        static (i, p) => (i.ActiveSub, i.ManagedNodeOverride, i.SelectionRevision) = p);
+    public void CommitRoutingSelection(string? selectedNode, ManagedNodeOverride? nodeOverride, bool updateOverride = false) => CommitFast(
+        i => {
+            var p = (i.Selected, i.ManagedNodeOverride, i.SelectionRevision);
             i.Selected = selectedNode;
             if (updateOverride) i.ManagedNodeOverride = nodeOverride?.Clone();
-            i.SelectionRevision = prevRev + 1;
-            try { CommitIndexLocked(); }
-            catch {
-                if (Volatile.Read(ref _storeMutationVersion) == prevMut)
-                    (i.Selected, i.ManagedNodeOverride, i.SelectionRevision) = (prevSel, prevOv, prevRev);
-                throw;
-            }
-        });
+            i.SelectionRevision = p.SelectionRevision + 1;
+            return (true, p);
+        },
+        static (i, p) => (i.Selected, i.ManagedNodeOverride, i.SelectionRevision) = p);
     public (long UpdatedAt, long AttemptedAt) GetGeoTimestamps() => WithLock(static i => (i.GeoUpdatedAt, i.GeoAttemptedAt));
-    public void SetGeoTimestamps(long? updatedAt = null, long? attemptedAt = null) => TransactFast(i => {
-        var nextUpd = updatedAt ?? i.GeoUpdatedAt;
-        var nextAtt = attemptedAt ?? i.GeoAttemptedAt;
-        if (nextUpd == i.GeoUpdatedAt && nextAtt == i.GeoAttemptedAt) return;
-        var (prevUpd, prevAtt, prevMut) = (i.GeoUpdatedAt, i.GeoAttemptedAt, Volatile.Read(ref _storeMutationVersion));
-        (i.GeoUpdatedAt, i.GeoAttemptedAt) = (nextUpd, nextAtt);
-        try { CommitIndexLocked(skipBackupMirror: true); }
-        catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) (i.GeoUpdatedAt, i.GeoAttemptedAt) = (prevUpd, prevAtt); throw; }
-    });
+    public void SetGeoTimestamps(long? updatedAt = null, long? attemptedAt = null) => CommitFast(
+        i => {
+            var p = (i.GeoUpdatedAt, i.GeoAttemptedAt);
+            var (nu, na) = (updatedAt ?? p.GeoUpdatedAt, attemptedAt ?? p.GeoAttemptedAt);
+            if (nu == p.GeoUpdatedAt && na == p.GeoAttemptedAt) return (false, p);
+            (i.GeoUpdatedAt, i.GeoAttemptedAt) = (nu, na);
+            return (true, p);
+        },
+        static (i, p) => (i.GeoUpdatedAt, i.GeoAttemptedAt) = p, skipBackupMirror: true);
     public string? GetLastSeenAppVersion() => WithLock(static i => i.LastSeenAppVersion);
-    public void SetLastSeenAppVersion(string? version) => TransactFast(i => {
-        var n = AC.NormalizeVersionString(version);
-        if (Eq(i.LastSeenAppVersion, n)) return;
-        var (prev, prevMut) = (i.LastSeenAppVersion, Volatile.Read(ref _storeMutationVersion));
-        i.LastSeenAppVersion = n;
-        try { CommitIndexLocked(skipBackupMirror: true); }
-        catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) i.LastSeenAppVersion = prev; throw; }
-    });
+    public void SetLastSeenAppVersion(string? version) => CommitFast(
+        i => {
+            var n = AC.NormalizeVersionString(version);
+            var prev = i.LastSeenAppVersion;
+            if (Eq(prev, n)) return (false, prev);
+            i.LastSeenAppVersion = n;
+            return (true, prev);
+        },
+        static (i, prev) => i.LastSeenAppVersion = prev, skipBackupMirror: true);
     private static ProxyRegistrySnapshot? CloneProxySnapshot(ProxyRegistrySnapshot? s) => s == null ? null : new() {
         OwnedServer = s.OwnedServer,
         Enable = new() { Exists = s.Enable?.Exists ?? false, Value = s.Enable?.Value },
@@ -990,14 +1001,7 @@ public sealed class AppStore {
                 };
             } catch { }
         }
-        payload ??= new();
-        payload.Nodes = [.. (payload.Nodes ?? []).OfType<ProxyNode>()];
-        payload.PolicyGroups = [.. (payload.PolicyGroups ?? []).OfType<PolicyGroup>()];
-        payload.ClashRules = [.. (payload.ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r))];
-        payload.ClashRuleProviders = ModelCloneHelpers.CloneDict(payload.ClashRuleProviders, static v => v);
-        payload.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(payload.ClashProxyProviders);
-        payload.ClashHosts = SanitizeHosts(payload.ClashHosts);
-        return payload;
+        return NormalizePayloadFields(payload);
     }
 
     public HydratedSubscription? GetSubscription(string? id, bool includeRaw = false) {
@@ -1067,7 +1071,7 @@ public sealed class AppStore {
         sub.CopyMetadataTo(e);
         if (normNameUrl) (e.Name, e.Url) = (string.IsNullOrWhiteSpace(sub.Name) ? "Profile" : sub.Name.Trim(), sub.Url?.Trim() ?? "");
         (e.UpdatedAt, e.ConfigHash) = (sub.UpdatedAt > 0 ? sub.UpdatedAt : NowMs,
-            !string.IsNullOrEmpty(sub.ConfigHash) ? sub.ConfigHash : Fingerprints.ConfigFingerprint(sub));
+            !string.IsNullOrEmpty(sub.ConfigHash) ? sub.ConfigHash : ModelFingerprints.ConfigFingerprint(sub));
         (e.NodeCount, e.ProviderCount, e.FallbackNodes, e.DataFile, e.RawFile) =
             (sub.Nodes.Count, sub.ClashProxyProviders.Count, fb, dataFile, rawFile);
         return e;
@@ -1091,7 +1095,7 @@ public sealed class AppStore {
         sub.AutoUpdateMinutes = Math.Clamp(sub.AutoUpdateMinutes, 0, MaxAutoUpdateMins);
         sub.Nodes = [.. (sub.Nodes ?? []).OfType<ProxyNode>()];
         sub.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders);
-        sub.ConfigHash = Fingerprints.ConfigFingerprint(sub);
+        sub.ConfigHash = ModelFingerprints.ConfigFingerprint(sub);
         if (sub.UpdatedAt <= 0) sub.UpdatedAt = NowMs;
         var ex = idx.Subscriptions.FirstOrDefault(s => s.Id == sub.Id);
         if (ex == null && idx.Subscriptions.Count >= MaxSubscriptions)
@@ -1184,7 +1188,7 @@ public sealed class AppStore {
             next.Nodes = [.. (next.Nodes ?? []).OfType<ProxyNode>()];
             next.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(next.ClashProxyProviders);
             EnforceSubscriptionTotalsLocked(idx, ex.Id, next.Nodes.Count, next.ClashProxyProviders.Count);
-            next.ConfigHash = Fingerprints.ConfigFingerprint(next);
+            next.ConfigHash = ModelFingerprints.ConfigFingerprint(next);
             var (oldData, oldRaw) = (ex.DataFile, ex.RawFile);
             var (payload, newData, newRaw) = StageSubscriptionPayload(next, oldData, oldRaw);
             try {
@@ -1731,7 +1735,7 @@ public sealed class AppStore {
                 var (_, dataFile, rawFile) = StageSubscriptionPayload(sub, null, null, true, prevProf);
                 if (!prevProf.Contains(dataFile)) stagedProf.Add(dataFile);
                 if (rawFile is { Length: > 0 } rf && !prevProf.Contains(rf)) stagedProf.Add(rf);
-                sub.ConfigHash = Fingerprints.ConfigFingerprint(sub);
+                sub.ConfigHash = ModelFingerprints.ConfigFingerprint(sub);
                 var entry = PopulateSubEntry(new(), sub, dataFile, rawFile, SanitizeFallbackNodes(sub.FallbackNodes), false);
                 (entry.ObjectGeneration, entry.MetadataRevision, entry.SourceRevision, entry.ContentRevision) =
                     (AllocateObjectGeneration(idx), Math.Max(1L, entry.MetadataRevision),

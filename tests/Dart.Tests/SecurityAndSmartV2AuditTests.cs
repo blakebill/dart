@@ -2985,7 +2985,9 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             }
             var oTask = p.StandardOutput.ReadToEndAsync();
             var eTask = p.StandardError.ReadToEndAsync();
-            await p.WaitForExitAsync(new CancellationTokenSource(10_000).Token);
+            using var cliCts = new CancellationTokenSource(10_000);
+            try { await p.WaitForExitAsync(cliCts.Token); }
+            catch (OperationCanceledException) { try { if (!p.HasExited) p.Kill(true); } catch { } throw; }
             return (p.ExitCode, await oTask, await eTask);
         }
 
@@ -3009,31 +3011,23 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
 
         // 7. ElevatedTunHelperClient.Dispose() sends QUIT before releasing write lock
         var pipeName = $"dart-quit-test-{Guid.NewGuid():N}";
-        var sawQuit = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var pipeCts = new CancellationTokenSource(5_000);
         using var srv = new System.IO.Pipes.NamedPipeServerStream(
             pipeName, System.IO.Pipes.PipeDirection.InOut, 1,
             System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
-        var srvTask = Task.Run(async () =>
-        {
-            await srv.WaitForConnectionAsync();
-            using var sr = new StreamReader(srv, Encoding.UTF8, false, 1024, true);
-            using var sw = new StreamWriter(srv, Encoding.UTF8, 1024, true) { AutoFlush = true };
-            while (await sr.ReadLineAsync() is { } line)
-            {
-                if (line == "QUIT") { sawQuit.TrySetResult(true); await sw.WriteLineAsync("BYE"); break; }
-            }
-        });
+        var acceptTask = srv.WaitForConnectionAsync(pipeCts.Token);
         var cliPipe = new System.IO.Pipes.NamedPipeClientStream(
             ".", pipeName, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
-        await cliPipe.ConnectAsync(3000);
+        await cliPipe.ConnectAsync(3_000, pipeCts.Token);
+        await acceptTask;
+        using var sr = new StreamReader(srv, Encoding.UTF8, false, 1024, leaveOpen: true);
+        var readQuitTask = sr.ReadLineAsync(pipeCts.Token);
         using (var helperClient = new ElevatedTunHelperClient())
         {
             helperClient.AttachPipeForTest(cliPipe,
                 new StreamWriter(cliPipe, Encoding.UTF8, 1024, true) { AutoFlush = true });
         }
-        var quitDone = await Task.WhenAny(sawQuit.Task, Task.Delay(3000)) == sawQuit.Task;
-        Assert.True(quitDone, "Expected ElevatedTunHelperClient.Dispose() to send QUIT.");
-        await Task.WhenAny(srvTask, Task.Delay(1000));
+        Assert.Equal("QUIT", await readQuitTask.AsTask().WaitAsync(pipeCts.Token));
     }
 
     private sealed class ChunkedReadTestStream(byte[] data, int chunkSize) : Stream

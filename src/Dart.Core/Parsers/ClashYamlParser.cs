@@ -788,7 +788,8 @@ public static class ClashYamlParser {
         }
     }
 
-    private static void WriteScalarSpan(Utf8JsonWriter w, ReadOnlySpan<char> v, ScalarStyle style, ReadOnlySpan<char> prop, bool forceStr) {
+    internal static void WriteScalarSpan(
+        Utf8JsonWriter w, ReadOnlySpan<char> v, ScalarStyle style, ReadOnlySpan<char> prop = default, bool forceStr = false) {
         if (style is ScalarStyle.SingleQuoted or ScalarStyle.DoubleQuoted or ScalarStyle.Literal or ScalarStyle.Folded
             || forceStr || (!prop.IsEmpty && AlwaysStringLookup.Contains(prop))) {
             w.WriteStringValue(v); return;

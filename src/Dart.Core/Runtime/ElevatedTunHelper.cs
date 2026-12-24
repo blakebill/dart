@@ -9,6 +9,7 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
+using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.SystemIntegration;
@@ -21,9 +22,9 @@ using Sid = System.Security.Principal.SecurityIdentifier;
 using Srv = Dart.Core.Runtime.ElevatedTunHelperServer;
 using Wks = System.Security.Principal.WellKnownSidType;
 using static System.IO.Path;
-using static System.Runtime.InteropServices.UnmanagedType;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
+using static Dart.Core.SystemIntegration.Win32Native;
 
 namespace Dart.Core.Runtime;
 
@@ -36,114 +37,6 @@ public static partial class ElevatedTunHelperServer {
     public const string InstallServiceSwitchArg = "--install-tun-service";
     public const string UninstallServiceSwitchArg = "--uninstall-tun-service";
     public const string SwitchArg = "--tun-helper";
-
-    private const string Adv = "advapi32.dll";
-    private const uint SC_MGR_CONN = 0x1, SVC_QST = 0x4, SVC_START = 0x10, SVC_STOP = 0x20, DELETE = 0x10000;
-    private const uint SVC_OWN = 0x10, ST_STOPPED = 0x1, ST_START_P = 0x2, ST_STOP_P = 0x3, ST_RUNNING = 0x4;
-    private const int ERR_INSUFF = 122, ERR_RUNNING = 1056, ERR_NO_SVC = 1060, ERR_NOT_ACT = 1062, ERR_MARK_DEL = 1072;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SERVICE_TABLE_ENTRYW {
-        public nint lpServiceName;
-        public nint lpServiceProc;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct SERVICE_STATUS {
-        public uint dwServiceType;
-        public uint dwCurrentState;
-        public uint dwControlsAccepted;
-        public uint dwWin32ExitCode;
-        public uint dwServiceSpecificExitCode;
-        public uint dwCheckPoint;
-        public uint dwWaitHint;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct QUERY_SERVICE_CONFIGW {
-        public uint dwServiceType;
-        public uint dwStartType;
-        public uint dwErrorControl;
-        public nint lpBinaryPathName;
-        public nint lpLoadOrderGroup;
-        public uint dwTagId;
-        public nint lpDependencies;
-        public nint lpServiceStartName;
-        public nint lpDisplayName;
-    }
-
-    private const StringMarshalling Utf16 = StringMarshalling.Utf16;
-
-    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
-    private static partial nint OpenSCManagerW(string? m, string? db, uint a);
-
-    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
-    private static partial nint CreateServiceW(
-        nint scm, string n, string d, uint a, uint t, uint s, uint e,
-        string b, string? g, nint tg, string? dep, string? ac, string? p);
-
-    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
-    private static partial nint OpenServiceW(nint scm, string n, uint a);
-
-    [LibraryImport(Adv)]
-    [return: MarshalAs(Bool)]
-    private static partial bool CloseServiceHandle(nint h);
-
-    [LibraryImport(Adv, SetLastError = true)]
-    [return: MarshalAs(Bool)]
-    private static partial bool StartServiceW(nint s, uint c, nint v);
-
-    [LibraryImport(Adv, SetLastError = true)]
-    [return: MarshalAs(Bool)]
-    private static partial bool ControlService(nint s, uint c, out SERVICE_STATUS st);
-
-    [LibraryImport(Adv, SetLastError = true)]
-    [return: MarshalAs(Bool)]
-    private static partial bool DeleteService(nint s);
-
-    [LibraryImport(Adv, SetLastError = true)]
-    [return: MarshalAs(Bool)]
-    private static partial bool QueryServiceStatus(nint s, out SERVICE_STATUS st);
-
-    [LibraryImport(Adv, SetLastError = true)]
-    [return: MarshalAs(Bool)]
-    private static partial bool QueryServiceConfigW(nint s, nint c, uint cb, out uint n);
-
-    [LibraryImport(Adv, SetLastError = true)]
-    [return: MarshalAs(Bool)]
-    private static partial bool SetServiceObjectSecurity(nint s, uint i, nint sd);
-
-    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
-    [return: MarshalAs(Bool)]
-    private static partial bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        string sddl, uint rev, out nint sd, out uint sz);
-
-    [LibraryImport(Adv, SetLastError = true)]
-    [return: MarshalAs(Bool)]
-    private static partial bool StartServiceCtrlDispatcherW(nint t);
-
-    [LibraryImport(Adv, StringMarshalling = Utf16)]
-    private static unsafe partial nint RegisterServiceCtrlHandlerExW(
-        string name, delegate* unmanaged[Stdcall]<uint, uint, nint, nint, uint> handler, nint ctx);
-
-    [LibraryImport(Adv)]
-    [return: MarshalAs(Bool)]
-    private static partial bool SetServiceStatus(nint h, ref SERVICE_STATUS st);
-
-    [LibraryImport("kernel32.dll")]
-    private static partial nint LocalFree(nint hMem);
-
-    [LibraryImport("kernel32.dll")]
-    [return: MarshalAs(Bool)]
-    private static partial bool GetNamedPipeClientProcessId(SafePipeHandle p, out uint pid);
-
-    private readonly struct ScHandle(nint v) : IDisposable {
-        public readonly nint V = v;
-        public bool Ok => V != 0;
-        public void Dispose() {
-            if (V != 0) CloseServiceHandle(V);
-        }
-    }
 
     private sealed class ManagedCoreSlot : IAsyncDisposable {
         public readonly nint Job = Win32Native.CreateKillOnCloseJobObject();
@@ -180,10 +73,6 @@ public static partial class ElevatedTunHelperServer {
         }
     }
 
-    private static readonly HashSet<string> ProhibitedConfigKeys = new(ScIc) {
-        "external-ui", "external-ui-url", "external-ui-name", "external-doh-server",
-        "listeners", "external-controller-tls", "external-controller-unix", "external-controller-pipe", "geox-url",
-    };
     private static readonly ConcurrentDictionary<string, (long L, long T, byte[] H)> FileSha256Cache = new(ScIc);
     private static readonly string[] AllowedGeoDataSyncFiles = [FletchGeoDataFileName, "fletch.fgd.stage"];
 
@@ -225,7 +114,7 @@ public static partial class ElevatedTunHelperServer {
     private static Win32Exception Win32Err(string msg, int? err = null) => new(err ?? LastErr(), msg);
     private static string Full(string p) => GetFullPath(p);
     private static string FullTrim(string p) => GetFullPath(p).TrimEnd('\\');
-    private static bool IsUnderDir(string f, string d) => f.StartsWith(d.EndsWith('\\') ? d : d + "\\", IC);
+    private static bool IsUnderDir(string f, string d) => Fu.IsPathUnderDirectory(f, d);
     private static bool HasArg(string[] args, string flag) => args.Any(a => a.Equals(flag, IC));
 
     private static bool Fail(out string error, string msg) {
@@ -283,22 +172,6 @@ public static partial class ElevatedTunHelperServer {
         && p[1] == ':'
         && p[2] is '\\' or '/'
         && IsPathFullyQualified(p);
-
-    private static bool IsLoopbackControllerAddress(string? raw) {
-        if (Blank(raw)) return true;
-        var s = raw.Trim();
-        var host = s;
-        if (s.StartsWith('[')) {
-            var close = s.IndexOf(']');
-            if (close <= 1) return false;
-            host = s[1..close];
-        } else {
-            var colon = s.LastIndexOf(':');
-            if (colon <= 0) return false;
-            host = s[..colon];
-        }
-        return EqIc(host, "127.0.0.1") || EqIc(host, "::1") || EqIc(host, "localhost");
-    }
 
     public static bool ValidateStartRequest(TunHelperStartRequest? req, string? pinnedCorePath, out string error) {
         error = "";
@@ -382,12 +255,12 @@ public static partial class ElevatedTunHelperServer {
                     return Fail(out error, "YAML merge keys are not permitted in service config.yaml.");
                 var key = ks.Value.Trim();
                 Next();
-                if (key.Length > 0 && ProhibitedConfigKeys.Contains(key))
+                if (key.Length > 0 && CoreConfigBuilder.ProhibitedMainConfigKeys.Contains(key))
                     return Fail(out error, $"Prohibited config key '{key}' is not allowed in TUN service mode.");
                 if (EqIc(key, "external-controller")) {
                     externalController = (p.Current as Scalar)?.Value?.Trim();
                     Skip();
-                    if (HasText(externalController) && !IsLoopbackControllerAddress(externalController))
+                    if (HasText(externalController) && !CoreConfigBuilder.IsLoopbackControllerAddress(externalController))
                         return Fail(out error, "external-controller must bind to a loopback address in TUN service mode.");
                 } else if (EqIc(key, "secret")) {
                     controllerSecret = (p.Current as Scalar)?.Value?.Trim();
@@ -894,7 +767,7 @@ public static partial class ElevatedTunHelperServer {
             await CA(srv.WaitForConnectionAsync(c.Token));
         if (watchPid <= 0) {
             var pid = 0u;
-            Try(() => GetNamedPipeClientProcessId(srv.SafePipeHandle, out pid));
+            Try(() => Win32Native.GetNamedPipeClientProcessId(srv.SafePipeHandle, out pid));
             Watch((int)pid);
         }
         var res = await CA(ServeConnectedClientAsync(
@@ -953,18 +826,8 @@ public static partial class ElevatedTunHelperServer {
         }).GetAwaiter().GetResult(), 1);
     }
 
-    internal static PipeSecurity BuildRestrictedPipeSecurity(string? ownerSidStr) {
-        const PipeAccessRights rw = PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize;
-        const PipeAccessRights fc = PipeAccessRights.FullControl;
-        var sec = new PipeSecurity();
-        Sid? owner = null;
-        void Add(IdentityReference s, PipeAccessRights r) => sec.AddAccessRule(new(s, r, AccessControlType.Allow));
-        if (HasText(ownerSidStr)) Try(() => Add(owner = new(ownerSidStr.Trim()), rw));
-        if (Win32Native.TryGetCurrentUserSecurityIdentifier() is { } cur && (owner == null || !cur.Equals(owner))) Add(cur, fc);
-        Add(new Sid(Wks.LocalSystemSid, null), fc);
-        Add(new Sid(Wks.BuiltinAdministratorsSid, null), fc);
-        return sec;
-    }
+    internal static PipeSecurity BuildRestrictedPipeSecurity(string? ownerSidStr) =>
+        Win32Native.BuildOwnerRestrictedPipeSecurity(ownerSidStr);
 
     private static NamedPipeServerStream CreateRestrictedPipeServer(string pipeName, string? ownerSidStr) =>
         NamedPipeServerStreamAcl.Create(
@@ -1068,11 +931,7 @@ public static partial class ElevatedTunHelperServer {
             while (!ct.IsCancellationRequested && server.IsConnected) {
                 if (await CA(TryAsync(async () => await CA(reader.ReadLineAsync(ct)))) is not { } cmd) break;
                 if (!peerOk) {
-                    Try(() => server.RunAsClient(() => {
-                        using var id = WindowsIdentity.GetCurrent();
-                        peerOk = EqIc(id.User?.Value, verifyOwnerSid)
-                            || new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
-                    }));
+                    peerOk = Win32Native.VerifyNamedPipeClientOwnerOrAdmin(server, verifyOwnerSid);
                     if (!peerOk) {
                         await CA(Send("ERR Unauthorized"));
                         return (false, false);
@@ -1356,26 +1215,19 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
             + (HasText(rtDir) ? $" --runtime-dir \"{rtDir}\"" : "")
             + $" --error-file \"{errFile}\"";
         try {
-            var psi = new ProcessStartInfo(exe, args) {
-                Verb = "runas",
-                UseShellExecute = true,
-                WindowStyle = ProcessWindowStyle.Hidden,
-                WorkingDirectory = Fu.ResolveSafeExternalWorkingDirectory(),
-            };
-            using var proc = Process.Start(psi)
-                ?? throw new InvalidOperationException("Failed to launch Dart TUN service installer.");
-            using var tc = TimeoutCts(25_000, ct);
-            await CA(proc.WaitForExitAsync(tc.Token));
-            if (proc.ExitCode == 0) return;
+            var (started, exitCode, declined) = await CA(AdminService.RunElevatedProcessAsync(exe, args, 25_000, ct));
+            if (declined) {
+                throw new TunElevationCanceledException(lang == "en"
+                    ? "Administrator authorization was canceled."
+                    : "已取消管理员授权，未启用 Dart TUN。");
+            }
+            if (!started) throw new InvalidOperationException("Failed to launch Dart TUN service installer.");
+            if (exitCode == 0) return;
             var det = Try(() => File.Exists(errFile) ? File.ReadAllText(errFile, Utf8).Trim() : "", "");
             var prefix = lang == "en"
-                ? $"Failed to install or start Dart TUN service (exit code {proc.ExitCode})"
-                : $"安装或启动 Dart TUN 系统服务失败（错误码 {proc.ExitCode}）";
+                ? $"Failed to install or start Dart TUN service (exit code {exitCode})"
+                : $"安装或启动 Dart TUN 系统服务失败（错误码 {exitCode}）";
             throw new InvalidOperationException(HasText(det) ? $"{prefix}: {det}" : prefix);
-        } catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) {
-            throw new TunElevationCanceledException(lang == "en"
-                ? "Administrator authorization was canceled."
-                : "已取消管理员授权，未启用 Dart TUN。");
         } finally {
             Fu.TryDelete(errFile);
         }

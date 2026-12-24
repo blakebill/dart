@@ -19,12 +19,30 @@ namespace Dart.Core.Storage;
 public static class FileUtils {
     private const StringComparison Ord = StringComparison.Ordinal;
     private const StringComparison Ci = StringComparison.OrdinalIgnoreCase;
-    private static readonly UTF8Encoding Utf8NoBom = new(false);
     private static readonly SearchValues<char> HexChars = SearchValues.Create("0123456789abcdefABCDEF");
     private delegate void AtomicWriter<in T>(FileStream fs, T state) where T : allows ref struct;
 
     public static string UniqueSibling(string filePath, string suffix = "tmp") =>
         $"{filePath}.{suffix}-{Environment.ProcessId}-{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}";
+
+    public static void CopyFileAtomic(string sourcePath, string targetPath, string suffix = "bak") {
+        var tmp = UniqueSibling(targetPath, suffix);
+        try { File.Copy(sourcePath, tmp, true); ReplaceFile(tmp, targetPath); }
+        finally { TryDelete(tmp); }
+    }
+
+    public static bool IsPathUnderDirectory(string candidatePath, string parentDir) {
+        if (Blank(candidatePath) || Blank(parentDir)) return false;
+        try {
+            var cand = Path.GetFullPath(candidatePath);
+            var parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(parentDir));
+            var prefix = parent.EndsWith(Path.DirectorySeparatorChar) ? parent : parent + Path.DirectorySeparatorChar;
+            return cand.StartsWith(prefix, Ci);
+        } catch { return false; }
+    }
+
+    public static bool IsExactHex(ReadOnlySpan<char> value, int expectedLength) =>
+        value.Length == expectedLength && !value.ContainsAnyExcept(HexChars);
 
     public static void ReplaceFile(string sourcePath, string targetPath) {
         if (Path.GetDirectoryName(targetPath) is { Length: > 0 } dir) Directory.CreateDirectory(dir);
@@ -850,12 +868,4 @@ public sealed class ProfileHistoryStore {
             if ((cum += info.Length) > MaxTotalBytes) FileUtils.TryDelete(info.FullName);
         }
     }
-}
-
-public static class Fingerprints {
-    public static string NodeFingerprint(ProxyNode node) => ModelFingerprints.NodeFingerprint(node);
-    public static string ConfigFingerprint(HydratedSubscription sub) => ModelFingerprints.ConfigFingerprint(sub);
-    internal static string ConfigPayloadFingerprint(SubscriptionPayload payload) => ModelFingerprints.ConfigPayloadFingerprint(payload);
-    public static ProfileUpdateSummary ComputeUpdateSummary(HydratedSubscription current, HydratedSubscription next) =>
-        ModelFingerprints.ComputeUpdateSummary(current, next);
 }

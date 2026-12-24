@@ -335,7 +335,7 @@ public static class ShareLinkParser {
         }
         if (trimmed.Contains("proxies:", Ci) && TryParse(trimmed) is { } full) return full;
         if (!trimmed.Contains("type:", Ci) || !trimmed.Contains("server:", Ci)) return null;
-        var lines = rawText.TrimStart('\uFEFF', '\r', '\n').TrimEnd().Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        var lines = SubscriptionService.NormalizeEditorLineEndings(rawText.TrimStart('\uFEFF', '\r', '\n').TrimEnd()).Split('\n');
         if (lines.Length == 0) return null;
         var first = lines[0].TrimStart();
         if (first.StartsWith('-')) return TryParse("proxies:\n" + string.Join('\n', lines.Select(static l => "  " + l)));
@@ -541,7 +541,7 @@ public static class ShareLinkParser {
                 break;
             case "vmess": {
                 if (string.IsNullOrWhiteSpace(n.Uuid)) return false;
-                var buf = new ArrayBufferWriter<byte>(256);
+                using var buf = new PooledBufferWriter<byte>(256);
                 using (var w = new Utf8JsonWriter(buf)) {
                     w.WriteStartObject();
                     w.WriteString("v", "2");

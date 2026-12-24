@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
+using Dart.Core.Serialization;
 using J = Dart.Core.Serialization.DartJsonContext;
 using SC = System.StringComparer;
 using static Dart.Core.Models.Rt;
@@ -16,13 +17,9 @@ public static class BackupManifestVerifier {
     public const int SectionDigestHexLength = 20;
     public const int ManifestTokenLength = 141;
     private const int MaxAutoUpdateMins = 365 * 24 * 60;
-    private static readonly SearchValues<char> HexChars = SearchValues.Create("0123456789abcdefABCDEF");
-    private static readonly SearchValues<char> PayloadStemChars =
-        SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
     private static readonly UTF8Encoding StrictUtf8 = new(false, throwOnInvalidBytes: true);
 
-    public static bool IsExactHex(ReadOnlySpan<char> span, int length) =>
-        span.Length == length && !span.ContainsAnyExcept(HexChars);
+    public static bool IsExactHex(ReadOnlySpan<char> span, int length) => FileUtils.IsExactHex(span, length);
 
     public static bool TryParse(string? token, out BackupManifest? manifest) {
         manifest = null;
@@ -76,10 +73,10 @@ public static class BackupManifestVerifier {
             var norm = NormalizeSubscriptionPayload(
                 sub.Nodes, sub.PolicyGroups, sub.ClashRules,
                 sub.ClashRuleProviders, sub.ClashProxyProviders, sub.ClashHosts, sub.ClashDns);
-            subInfos.Add((sub, Fingerprints.ConfigPayloadFingerprint(norm), norm.Nodes.Count, norm.ClashProxyProviders.Count));
+            subInfos.Add((sub, ModelFingerprints.ConfigPayloadFingerprint(norm), norm.Nodes.Count, norm.ClashProxyProviders.Count));
         }
 
-        var wp = new CanonicalWriter("p");
+        using var wp = new CanonicalWriter("p");
         wp.Str(effectiveActiveSub);
         wp.Int32(subInfos.Count);
         foreach (var (sub, hash, nCount, pCount) in subInfos) WriteSubscriptionMetadata(wp, sub, hash, nCount, pCount);
@@ -94,14 +91,14 @@ public static class BackupManifestVerifier {
             var normRules = (crs.Rules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r)).ToList();
             crsInfos.Add((crs, normRules.Count, HashRuleList(normRules)));
         }
-        var wr = new CanonicalWriter("r");
+        using var wr = new CanonicalWriter("r");
         wr.Int32(crsInfos.Count);
         foreach (var (crs, count, rSha) in crsInfos)
             WriteCustomRuleSetEntry(wr, crs.Id, crs.Name, crs.Url, "clash", crs.Target,
                 crs.Enabled, "inline", crs.AutoUpdateMinutes, count, rSha);
         var secR = wr.Finish20();
 
-        var wf = new CanonicalWriter("f");
+        using var wf = new CanonicalWriter("f");
         wf.Int32(subInfos.Count);
         foreach (var (sub, hash, _, _) in subInfos) {
             var hasRaw = !string.IsNullOrEmpty(sub.Raw);
@@ -130,7 +127,7 @@ public static class BackupManifestVerifier {
         var secS = HashSettings(idx.Settings, idx.Selected, idx.ManagedNodeOverride);
 
         var orderedSubs = subs.OrderBy(static s => s.Id ?? "", SC.Ordinal).ToList();
-        var wp = new CanonicalWriter("p");
+        using var wp = new CanonicalWriter("p");
         wp.Str(idx.ActiveSub);
         wp.Int32(orderedSubs.Count);
         foreach (var sub in orderedSubs)
@@ -144,7 +141,7 @@ public static class BackupManifestVerifier {
         string? filesFailDetail = null;
         void MarkUnhealthy(string detail) { filesHealthy = false; filesFailDetail ??= detail; }
 
-        var wf = new CanonicalWriter("f");
+        using var wf = new CanonicalWriter("f");
         wf.Int32(orderedSubs.Count);
         foreach (var sub in orderedSubs) {
             var sid = sub.Id ?? "";
@@ -157,7 +154,7 @@ public static class BackupManifestVerifier {
             var norm = NormalizeSubscriptionPayload(
                 payload!.Nodes, payload.PolicyGroups, payload.ClashRules,
                 payload.ClashRuleProviders, payload.ClashProxyProviders, payload.ClashHosts, payload.ClashDns);
-            var diskHash = Fingerprints.ConfigPayloadFingerprint(norm);
+            var diskHash = ModelFingerprints.ConfigPayloadFingerprint(norm);
             var metaOk = norm.Nodes.Count == sub.NodeCount && norm.ClashProxyProviders.Count == sub.ProviderCount
                 && EqIc(diskHash, (sub.ConfigHash ?? "").Trim());
             if (!metaOk) {
@@ -179,7 +176,7 @@ public static class BackupManifestVerifier {
         }
 
         Dictionary<string, (bool Ok, int Count, string RulesSha, string? Err)> crsDisk = new(crsList.Count, SC.Ordinal);
-        var wr = new CanonicalWriter("r");
+        using var wr = new CanonicalWriter("r");
         wr.Int32(crsList.Count);
         foreach (var crs in crsList) {
             var cid = crs.Id ?? "";
@@ -218,18 +215,11 @@ public static class BackupManifestVerifier {
         return new(manifest, isTrulyEmpty, filesHealthy, filesFailDetail);
     }
 
-    private static bool IsValidPayloadFileName(string? name, string expectedExt) {
-        var dot = name?.LastIndexOf('.') ?? -1;
-        if (dot is < 1 or > 180) return false;
-        return name!.AsSpan(dot + 1).Equals(expectedExt, StringComparison.Ordinal)
-            && !name.AsSpan(0, dot).ContainsAnyExcept(PayloadStemChars);
-    }
-
     private static bool TryReadStrictJsonPayload<T>(
         string dir, string? fileName, string label, JsonTypeInfo<T> typeInfo, out T? payload, out string? error)
         where T : class {
         (payload, error) = (null, null);
-        if (!IsValidPayloadFileName(fileName, "json")) { error = $"invalid or missing {label} name"; return false; }
+        if (!AppStore.IsValidPayloadFileName(fileName, "json")) { error = $"invalid or missing {label} name"; return false; }
         var path = Path.Combine(dir, fileName!);
         if (!File.Exists(path)) { error = $"{label} missing on disk"; return false; }
         try {
@@ -242,7 +232,7 @@ public static class BackupManifestVerifier {
 
     private static bool TryReadStrictRawFile(string dir, string? fileName, out string sha256, out string? error) {
         (sha256, error) = ("", null);
-        if (!IsValidPayloadFileName(fileName, "raw")) { error = "invalid RawFile name"; return false; }
+        if (!AppStore.IsValidPayloadFileName(fileName, "raw")) { error = "invalid RawFile name"; return false; }
         var path = Path.Combine(dir, fileName!);
         if (!File.Exists(path)) { error = "RawFile missing on disk"; return false; }
         try {
@@ -257,27 +247,17 @@ public static class BackupManifestVerifier {
     private static SubscriptionPayload NormalizeSubscriptionPayload(
         List<ProxyNode>? nodes, List<PolicyGroup>? groups, List<string>? rules,
         Dictionary<string, RuleProviderDef>? ruleProvs, Dictionary<string, Dictionary<string, JsonElement>>? proxyProvs,
-        Dictionary<string, List<string>>? hosts, ProfileDnsConfig? dns) {
-        Dictionary<string, List<string>> cleanHosts = new(SC.Ordinal);
-        if (hosts != null)
-            foreach (var (k, v) in hosts)
-                if (!string.IsNullOrWhiteSpace(k) && v?.Where(static x => !string.IsNullOrWhiteSpace(x))
-                    .Select(static x => x.Trim()).ToList() is { Count: > 0 } c)
-                    cleanHosts[k.Trim()] = c;
-        return new() {
-            Nodes = [.. (nodes ?? []).OfType<ProxyNode>()],
-            PolicyGroups = [.. (groups ?? []).OfType<PolicyGroup>()],
-            ClashRules = [.. (rules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r))],
-            ClashRuleProviders = ModelCloneHelpers.CloneDict(ruleProvs, static v => v),
-            ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(proxyProvs),
-            ClashHosts = cleanHosts, ClashDns = dns, DnsChecked = false, DnsSchemaVersion = 0
-        };
-    }
+        Dictionary<string, List<string>>? hosts, ProfileDnsConfig? dns) => AppStore.NormalizePayloadFields(new() {
+            Nodes = nodes ?? [], PolicyGroups = groups ?? [], ClashRules = rules ?? [],
+            ClashRuleProviders = ruleProvs ?? new(SC.Ordinal),
+            ClashProxyProviders = proxyProvs ?? new(SC.Ordinal),
+            ClashHosts = hosts ?? new(SC.Ordinal), ClashDns = dns, DnsChecked = false, DnsSchemaVersion = 0
+        });
 
     private static string HashSettings(AppSettings? rawSettings, string? selectedNode, ManagedNodeOverride? nodeOverride) {
         var s = (rawSettings ?? new AppSettings()).Clone();
         AppStore.RepairSettings(s);
-        var w = new CanonicalWriter("s");
+        using var w = new CanonicalWriter("s");
         w.Int32(s.MixedPort);
         w.Int32(s.ClashApiPort);
         w.Bools(s.EnableTun, s.TunStrictRoute, s.TunAutoRoute, s.TunAutoDetectInterface, s.TunDnsHijack);
@@ -347,11 +327,11 @@ public static class BackupManifestVerifier {
     private static void WriteCustomNodeEntry(CanonicalWriter w, CustomNodeRecord c) {
         w.Str(c.Id);
         w.Bool(c.Enabled);
-        w.Strs(c.Node.Name, Fingerprints.NodeFingerprint(c.Node));
+        w.Strs(c.Node.Name, ModelFingerprints.NodeFingerprint(c.Node));
     }
 
     private static string HashCustomNodes(IEnumerable<CustomNodeRecord>? rawNodes, bool allowDropInvalid) {
-        var w = new CanonicalWriter("n");
+        using var w = new CanonicalWriter("n");
         if (allowDropInvalid) {
             var norm = AppStore.SanitizeCustomNodes(rawNodes);
             w.Int32(norm.Count);
@@ -374,7 +354,7 @@ public static class BackupManifestVerifier {
 
     private static string HashLocalRules(IEnumerable<LocalRuleRecord>? rawRules) {
         var items = (rawRules ?? []).Where(static r => r != null).ToList();
-        var w = new CanonicalWriter("l");
+        using var w = new CanonicalWriter("l");
         w.Int32(items.Count);
         foreach (var item in items) {
             try {
@@ -405,14 +385,15 @@ public static class BackupManifestVerifier {
     }
 
     private static string HashRuleList(IReadOnlyList<string> rules) {
-        var w = new CanonicalWriter("rules");
+        using var w = new CanonicalWriter("rules");
         w.StrList(rules);
         return w.Finish64();
     }
 
-    private sealed class CanonicalWriter {
-        private readonly ArrayBufferWriter<byte> _buf = new(512);
+    private sealed class CanonicalWriter : IDisposable {
+        private readonly PooledBufferWriter<byte> _buf = new(512);
         public CanonicalWriter(string tag) => Strs(BackupManifest.FormatVersion, tag);
+        public void Dispose() => _buf.Dispose();
         public void Bool(bool v) => _buf.Write(v ? "B1;"u8 : "B0;"u8);
         public void Bools(params ReadOnlySpan<bool> values) { foreach (var v in values) Bool(v); }
         public void Strs(params ReadOnlySpan<string?> values) { foreach (var v in values) Str(v); }

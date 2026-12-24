@@ -58,7 +58,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         : (preferNoCore ? ("Dart-win-x64-nocore-Setup.exe", "Dart-win-x64-Setup.exe") : ("Dart-win-x64-Setup.exe", "Dart-win-Setup.exe"));
     private static string FletchArch => GetFletchArch(RuntimeInformation.OSArchitecture);
     private static string? NewerTag(string? latest, string? current) =>
-        HasText(latest) && HasText(current) && CompareVersionTags(latest, current) > 0
+        HasText(latest) && HasText(current) && AppConstants.CompareVersionTags(latest, current) > 0
             ? latest.Trim().TrimStart('v', 'V') : null;
 
     internal static HttpClient GetHttpClient(int proxyPort, bool isDownload) {
@@ -84,8 +84,6 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "dart");
         return c;
     }
-    public static int CompareVersionTags(string? leftRaw, string? rightRaw) =>
-        AppConstants.CompareVersionTags(leftRaw, rightRaw);
     private static UpdateCheckInfo MakeInfo(
         bool hasUp, string cur, string latest, string? url, string? sha, long? sz, string? html, string repo) => new() {
         HasUpdate = hasUp, CurrentVersion = cur, LatestVersion = latest, DownloadUrl = url, Sha256 = sha,
@@ -112,7 +110,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
             foreach (var nm in (ReadOnlySpan<string>)[vName, legName ?? "", oldName ?? ""])
                 if (nm.Length > 0 && ExtractChecksum(sums, nm) is { } s) { (sha, url) = (s, $"{bUrl}/{nm}"); break; }
         }));
-        return MakeInfo(CompareVersionTags(clean, AppVersion) > 0, AppVersion, clean, url, sha, size, rel?.HtmlUrl, GitHubRepo);
+        return MakeInfo(AppConstants.CompareVersionTags(clean, AppVersion) > 0, AppVersion, clean, url, sha, size, rel?.HtmlUrl, GitHubRepo);
     }
     public async Task<string> DownloadVerifiedAppInstallerAsync(
         UpdateCheckInfo info, int proxyPort, IProgress<double>? progress = null, CancellationToken ct = default) {
@@ -139,7 +137,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         var (arch, canonical) = (FletchArch, $"fletch-windows-{FletchArch}-v{latest}.zip");
         var a = rel?.Assets != null ? FindFletchZip(rel.Assets, arch, canonical) : null;
         var sha = a != null ? await CA(ResolveShaAsync(rel!.Assets!, a, canonical, proxyPort, ct)) : null;
-        return MakeInfo(Blank(cur) || CompareVersionTags(latest, cur) > 0,
+        return MakeInfo(Blank(cur) || AppConstants.CompareVersionTags(latest, cur) > 0,
             cur, latest, a?.BrowserDownloadUrl, sha, a?.Size, rel?.HtmlUrl, FletchCoreRepo);
     }
 
@@ -521,11 +519,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         return (ver, wasRunning && coreManager.IsRunning);
     }
 
-    private static void CopyFileAtomic(string sourcePath, string targetPath) {
-        var tmp = Fu.UniqueSibling(targetPath, "bak");
-        try { File.Copy(sourcePath, tmp, true); Fu.ReplaceFile(tmp, targetPath); }
-        finally { Fu.TryDelete(tmp); }
-    }
+    private static void CopyFileAtomic(string sourcePath, string targetPath) => Fu.CopyFileAtomic(sourcePath, targetPath);
     public void CommitFletchGeoDataTimestamp() {
         var ts = NowMs();
         store.SetGeoTimestamps(updatedAt: ts, attemptedAt: ts);

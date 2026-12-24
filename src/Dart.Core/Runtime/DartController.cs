@@ -4,6 +4,7 @@ using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
+using Dart.Core.Serialization;
 using Dart.Core.Services;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
@@ -1377,11 +1378,11 @@ public sealed class DartController : IDisposable {
             foreach (var n in prof.Nodes) byName.TryAdd(n.Name, n);
             foreach (var name in Ccb.ResolveCustomFallbackNames(prof)) {
                 list.Add(new() {
-                    Name = name, Fingerprint = byName.TryGetValue(name, out var m) ? Fingerprints.NodeFingerprint(m) : null
+                    Name = name, Fingerprint = byName.TryGetValue(name, out var m) ? ModelFingerprints.NodeFingerprint(m) : null
                 });
             }
         }
-        mutate(list, Fingerprints.NodeFingerprint(node));
+        mutate(list, ModelFingerprints.NodeFingerprint(node));
         return SetActiveProfileFallbackNodesAsync(list, ct);
     }
     private static bool MatchesFb(FallbackNodeEntry e, ProxyNode n, string fp) =>
@@ -1689,17 +1690,11 @@ public sealed class DartController : IDisposable {
             }, run => !run || _isDeepSleep || _isDisplayOff ? 300_000 : _isLowPower ? 60_000 : 20_000, tok));
         }
     }
-    private static async Task<bool> WaitTimerAsync(TimeSpan period, CancellationToken tok) {
-        if (tok.IsCancellationRequested) return false;
-        using var t = new PeriodicTimer(period <= TimeSpan.Zero ? TimeSpan.FromMilliseconds(1) : period);
-        using var reg = tok.Register(static s => Try(((PeriodicTimer)s!).Dispose), t);
-        return await CA(t.WaitForNextTickAsync()) && !tok.IsCancellationRequested;
-    }
     private async Task RunPeriodicSweepAsync(
         int initMs, string group, Func<bool, bool, int?, CancellationToken, Task<bool>> sweep,
         Func<bool, int> delay, CancellationToken tok) =>
         await CA(TryAsync(async () => {
-            if (initMs > 0 && !await CA(WaitTimerAsync(TimeSpan.FromMilliseconds(initMs), tok))) return;
+            if (initMs > 0 && !await CA(DelaySafeAsync(initMs, tok))) return;
             while (!tok.IsCancellationRequested) {
                 var (wake, deep, off) = (GetWakeTask(ref _sweepWake), _isDeepSleep, _isDisplayOff);
                 var run = ShouldRunBackgroundSweep(deep, Store.SelectedNode, group);
@@ -1710,10 +1705,9 @@ public sealed class DartController : IDisposable {
                     } catch (OperationCanceledException) when (tok.IsCancellationRequested) { break; } catch { }
                 }
                 if (tok.IsCancellationRequested) break;
-                using var waitT = new PeriodicTimer(TimeSpan.FromMilliseconds(Math.Max(1, delay(run))));
-                using var reg = tok.Register(static s => Try(((PeriodicTimer)s!).Dispose), waitT);
-                var dl = waitT.WaitForNextTickAsync().AsTask();
-                if (await CA(Task.WhenAny(wake, dl)) != dl) Try(waitT.Dispose);
+                using var sleepCts = CancellationTokenSource.CreateLinkedTokenSource(tok);
+                var dl = DelaySafeAsync(delay(run), sleepCts.Token);
+                if (await CA(Task.WhenAny(wake, dl)) != dl) Try(sleepCts.Cancel);
                 if (tok.IsCancellationRequested) break;
             }
         }));
@@ -1804,7 +1798,7 @@ public sealed class DartController : IDisposable {
         if (isPowerResume) Interlocked.Exchange(ref _pendingPowerResume, 1);
         var seq = Interlocked.Increment(ref _recoverySeq);
         return Task.Run(() => TryAsync(async () => {
-            if (delayMs > 0 && !await CA(WaitTimerAsync(TimeSpan.FromMilliseconds(delayMs), lct))) return;
+            if (delayMs > 0 && !await CA(DelaySafeAsync(delayMs, lct))) return;
             if (!IsSameRunningGeneration(gen) || Volatile.Read(ref _recoverySeq) != seq) return;
             await _recoveryLock.WaitAsync(lct);
             try {
@@ -1929,7 +1923,7 @@ public sealed class DartController : IDisposable {
             }
         }));
         _ = Task.Run(() => TryAsync(async () => {
-            if (!await CA(WaitTimerAsync(TimeSpan.FromSeconds(30), tok)) || _runtime.ShuttingDown) return;
+            if (!await CA(DelaySafeAsync(30_000, tok)) || _runtime.ShuttingDown) return;
             try {
                 var ((geoUpd, geoAtt), now) = (Store.GetGeoTimestamps(), NowMs());
                 if (geoUpd == 0 && Core.EnsureAndCheckGeoData()) Store.SetGeoTimestamps(updatedAt: geoUpd = now);
@@ -2055,7 +2049,7 @@ public sealed class DartController : IDisposable {
     public void AcknowledgeWhatsNew(string? version = null) {
         Fu.TryDelete(WhatsNewPath);
         var cur = AppVersion;
-        Store.SetLastSeenAppVersion(Blank(version) || UpdateService.CompareVersionTags(cur, version) > 0 ? cur : version);
+        Store.SetLastSeenAppVersion(Blank(version) || AppConstants.CompareVersionTags(cur, version) > 0 ? cur : version);
     }
     public void Dispose() {
         ShutdownAsync().GetAwaiter().GetResult();

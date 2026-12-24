@@ -142,6 +142,11 @@ internal static class Rt {
         return c;
     }
     public static CancellationTokenSource CreateRecoveryCts(int timeoutMs = 15_000) => new(timeoutMs);
+    public static async Task<bool> DelaySafeAsync(int ms, CancellationToken ct) {
+        if (ct.IsCancellationRequested) return false;
+        await Task.Delay(Math.Max(1, ms), ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        return !ct.IsCancellationRequested;
+    }
 }
 
 internal static class ModelCloneHelpers {

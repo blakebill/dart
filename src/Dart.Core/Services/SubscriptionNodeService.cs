@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
+using Dart.Core.Serialization;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
 using static Dart.Core.Models.AppConstants;
@@ -246,7 +247,7 @@ public sealed class SubscriptionNodeService(
                     _ => new InvalidOperationException($"Subscription refresh commit failed ({status}).")
                 };
             }
-            var summary = Fingerprints.ComputeUpdateSummary(prev!, saved!);
+            var summary = ModelFingerprints.ComputeUpdateSummary(prev!, saved!);
             var wasRun = Eq(_store.ActiveSubId, id) && _runtime.ActiveOrIntended;
             await CA(ApplySubMutationOrRollbackAsync(id, saved!.ObjectGeneration, saved.ContentRevision, prev!, wasRun, rct));
             EndTxLog(txId, "RefreshSubscription", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
@@ -282,7 +283,7 @@ public sealed class SubscriptionNodeService(
                 m.CopyMetadataTo(c);
                 ApplyParsed(c, parsed, norm, NowMs());
                 c.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(c.ClashProxyProviders);
-                c.ConfigHash = Fingerprints.ConfigFingerprint(c);
+                c.ConfigHash = ModelFingerprints.ConfigFingerprint(c);
                 return c;
             }
             if (Eq(_store.ActiveSubId, id) && _runtime.ActiveOrIntended && applyToRuntime) {

@@ -23,10 +23,9 @@ public sealed class Win32RegistryProxyBackend : ISystemProxyBackend {
 
     private static RegistryKey? OpenKey(bool w, bool create = false) =>
         Registry.CurrentUser.OpenSubKey(SubKey, w) ?? (create ? Registry.CurrentUser.CreateSubKey(SubKey, true) : null);
-    private static bool EqI(string? a, string? b) => string.Equals(a?.Trim(), b?.Trim(), IC);
+    private static bool EqI(string? a, string? b) => SystemProxyService.EqTrimI(a, b);
     private static void SetDword(RegistryKey k, int v) => k.SetValue("ProxyEnable", v, Rvk.DWord);
-    private static bool TryInt(ProxyRegistryValue v, out int n) =>
-        (n = 0) == 0 && v.Exists && int.TryParse(v.Value, NumberStyles.Integer, Ci.InvariantCulture, out n);
+    private static bool TryInt(ProxyRegistryValue v, out int n) => SystemProxyService.TryParseInt(v, out n);
     private static ProxyRegistryValue ReadVal(RegistryKey k, string n) =>
         k.GetValue(n) is { } v ? new() { Exists = true, Value = Convert.ToString(v, Ci.InvariantCulture) } : new();
     private static void WriteRegistry(Action<RegistryKey> write, bool create = false) {
@@ -71,15 +70,15 @@ public sealed partial class SystemProxyService : IDisposable {
 
     public bool HasPendingUnrestoredOwnership => !string.IsNullOrWhiteSpace(_store.GetSystemProxyOwnership().Server);
     public bool HasActiveLiveOwnership =>
-        !_shuttingDown && _live is { } lv && EqI(lv.Server, _store.GetSystemProxyOwnership().Server);
+        !_shuttingDown && _live is { } lv && EqTrimI(lv.Server, _store.GetSystemProxyOwnership().Server);
     [GeneratedRegex(@"^127\.0\.0\.1:\d{1,5}$")] private static partial Regex LoopbackServerRegex();
-    private static bool EqI(string? a, string? b) => string.Equals(a?.Trim(), b?.Trim(), IC);
-    private static bool TryInt(ProxyRegistryValue v, out int n) =>
+    internal static bool EqTrimI(string? a, string? b) => string.Equals(a?.Trim(), b?.Trim(), IC);
+    internal static bool TryParseInt(ProxyRegistryValue v, out int n) =>
         (n = 0) == 0 && v.Exists && int.TryParse(v.Value, NumberStyles.Integer, Ci.InvariantCulture, out n);
-    private static bool IsEnabled(ProxyRegistryValue v) => TryInt(v, out var n) && n == 1;
-    private static bool ValEq(ProxyRegistryValue a, ProxyRegistryValue b) => a.Exists == b.Exists && (!a.Exists || EqI(a.Value, b.Value));
+    private static bool IsEnabled(ProxyRegistryValue v) => TryParseInt(v, out var n) && n == 1;
+    private static bool ValEq(ProxyRegistryValue a, ProxyRegistryValue b) => a.Exists == b.Exists && (!a.Exists || EqTrimI(a.Value, b.Value));
     private static bool IsProxyActiveForServer(ProxyRegistrySnapshot s, string server) =>
-        IsEnabled(s.Enable) && s.Server.Exists && EqI(s.Server.Value, server);
+        IsEnabled(s.Enable) && s.Server.Exists && EqTrimI(s.Server.Value, server);
     private static bool IsProxyActiveForSnapshot(ProxyRegistrySnapshot s, int port) => IsProxyActiveForServer(s, $"127.0.0.1:{port}");
     private void ClearOwnership() => _store.SetSystemProxyOwnership(null, null);
     public void BeginShutdown() { lock (_gate) _shuttingDown = true; StopGuard(); }
@@ -103,9 +102,9 @@ public sealed partial class SystemProxyService : IDisposable {
             var (server, snap) = ($"127.0.0.1:{port}", _backend.ReadSnapshot());
             var (exOwned, exRestore) = _store.GetSystemProxyOwnership();
             var reuse = exRestore != null && !string.IsNullOrWhiteSpace(exOwned)
-                && ((snap.Server.Exists && EqI(snap.Server.Value, exOwned)) || EqI(exOwned, server));
+                && ((snap.Server.Exists && EqTrimI(snap.Server.Value, exOwned)) || EqTrimI(exOwned, server));
             var restore = reuse ? exRestore! : snap; restore.OwnedServer = server;
-            if (!EqI(exOwned, server) || exRestore == null) _store.SetSystemProxyOwnership(server, restore);
+            if (!EqTrimI(exOwned, server) || exRestore == null) _store.SetSystemProxyOwnership(server, restore);
             try {
                 var aborted = false;
                 lock (_gate) {
@@ -130,9 +129,9 @@ public sealed partial class SystemProxyService : IDisposable {
         string server, ProxyRegistrySnapshot restore, string? exOwned, ProxyRegistrySnapshot? exRestore) => Try(() => {
         var cur = _backend.ReadSnapshot();
         if (IsProxyActiveForServer(cur, server)
-            || (cur.Server.Exists && EqI(cur.Server.Value, server) && !ValEq(cur.Server, restore.Server))) return;
-        if (!string.IsNullOrWhiteSpace(exOwned) && !EqI(exOwned, server) && (IsProxyActiveForServer(cur, exOwned)
-            || (cur.Server.Exists && EqI(cur.Server.Value, exOwned) && (exRestore == null || !ValEq(cur.Server, exRestore.Server))))) {
+            || (cur.Server.Exists && EqTrimI(cur.Server.Value, server) && !ValEq(cur.Server, restore.Server))) return;
+        if (!string.IsNullOrWhiteSpace(exOwned) && !EqTrimI(exOwned, server) && (IsProxyActiveForServer(cur, exOwned)
+            || (cur.Server.Exists && EqTrimI(cur.Server.Value, exOwned) && (exRestore == null || !ValEq(cur.Server, exRestore.Server))))) {
             if (exRestore != null) exRestore.OwnedServer = exOwned;
             _store.SetSystemProxyOwnership(exOwned, exRestore); return;
         }
@@ -145,17 +144,15 @@ public sealed partial class SystemProxyService : IDisposable {
             throw new InvalidOperationException($"System proxy verification failed while disabling {owned}.");
         ClearOwnership(); return 0;
     });
-    public Task<bool> TryDisableOwnedProxyAsync() => WithQueueAsync(() => {
-        var (owned, restore) = _store.GetSystemProxyOwnership();
-        if (string.IsNullOrWhiteSpace(owned)) { lock (_gate) _live = null; return true; }
-        try { if (!DisableLocked(owned, restore, false)) return false; ClearOwnership(); return true; }
+    public async Task<bool> TryDisableOwnedProxyAsync() {
+        try { await CA(DisableOwnedProxyAsync()); return true; }
         catch { return false; }
-    });
+    }
     public Task<bool> DisableIfOursAsync(string server, ProxyRegistrySnapshot? restore, bool restoreInterrupted) =>
         WithQueueAsync(() => {
             if (string.IsNullOrWhiteSpace(server)) return false;
             var ok = DisableLocked(server, restore, restoreInterrupted);
-            if (ok && EqI(_store.GetSystemProxyOwnership().Server, server)) ClearOwnership();
+            if (ok && EqTrimI(_store.GetSystemProxyOwnership().Server, server)) ClearOwnership();
             return ok;
         });
     private bool DisableLocked(string? server, ProxyRegistrySnapshot? restore, bool interrupted) {
@@ -167,7 +164,7 @@ public sealed partial class SystemProxyService : IDisposable {
     }
     private bool DisableCore(string server, ProxyRegistrySnapshot? restore, bool restoreInterrupted) {
         var cur = _backend.ReadSnapshot();
-        var isOurs = cur.Server.Exists && EqI(cur.Server.Value, server);
+        var isOurs = cur.Server.Exists && EqTrimI(cur.Server.Value, server);
         var interruptedMatch = restoreInterrupted && restore != null && !IsEnabled(cur.Enable)
             && ValEq(cur.Server, restore.Server) && ValEq(cur.Override, restore.Override);
         if (!isOurs && !interruptedMatch) return true;

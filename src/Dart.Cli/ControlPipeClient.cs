@@ -105,15 +105,10 @@ internal static partial class ControlPipeClient {
         execCts.CancelAfter(effectiveTimeoutMs);
         var execCt = execCts.Token;
 
-        var payload = JsonSerializer.SerializeToUtf8Bytes(request, CliJsonContext.Compact.ControlRpcRequest);
-        var framed = new byte[payload.Length + 1];
-        payload.CopyTo(framed, 0);
-        framed[^1] = (byte)'\n';
-
         byte[] lineBytes;
         try {
-            await pipe.WriteAsync(framed, execCt).ConfigureAwait(false);
-            await pipe.FlushAsync(execCt).ConfigureAwait(false);
+            await BoundedByteStreamReader.WriteNdjsonLineAsync(
+                pipe, request, CliJsonContext.Compact.ControlRpcRequest, execCt).ConfigureAwait(false);
 
             var reader = new BoundedByteStreamReader(pipe);
             var (eof, tooLarge, line) = await reader.ReadLineAsync(

@@ -75,14 +75,14 @@ internal static class McpStdioServer {
                 }
 
                 if (method == "ping") {
-                    await WriteJsonRpcResultAsync(stdout, idEl, "{}"u8.ToArray(), useContentLength, ct).ConfigureAwait(false);
+                    await WriteJsonRpcResultAsync(stdout, idEl, "{}"u8, useContentLength, ct).ConfigureAwait(false);
                     continue;
                 }
                 if (method is "resources/list" or "resources/templates/list" or "prompts/list") {
-                    var emptyCatalog = method switch {
-                        "resources/list" => "{\"resources\":[]}"u8.ToArray(),
-                        "resources/templates/list" => "{\"resourceTemplates\":[]}"u8.ToArray(),
-                        _ => "{\"prompts\":[]}"u8.ToArray()
+                    ReadOnlySpan<byte> emptyCatalog = method switch {
+                        "resources/list" => "{\"resources\":[]}"u8,
+                        "resources/templates/list" => "{\"resourceTemplates\":[]}"u8,
+                        _ => "{\"prompts\":[]}"u8
                     };
                     await WriteJsonRpcResultAsync(stdout, idEl, emptyCatalog, useContentLength, ct).ConfigureAwait(false);
                     continue;
@@ -231,9 +231,9 @@ internal static class McpStdioServer {
         return a <= b ? raw[a..(b + 1)] : [];
     }
 
-    private static async Task WriteJsonRpcResultAsync(
-        Stream stdout, JsonElement idEl, byte[] resultJson, bool contentLengthFramed, CancellationToken ct) {
-        using var ms = new MemoryStream(resultJson.Length + 64);
+    private static Task WriteJsonRpcResultAsync(
+        Stream stdout, JsonElement idEl, ReadOnlySpan<byte> resultJson, bool contentLengthFramed, CancellationToken ct) {
+        var ms = new MemoryStream(resultJson.Length + 64);
         using (var w = new Utf8JsonWriter(ms)) {
             w.WriteStartObject();
             w.WriteString("jsonrpc", "2.0");
@@ -243,12 +243,12 @@ internal static class McpStdioServer {
             w.WriteRawValue(resultJson, skipInputValidation: true);
             w.WriteEndObject();
         }
-        await WriteFrameAsync(stdout, ms.ToArray(), contentLengthFramed, ct).ConfigureAwait(false);
+        return WriteFrameAsync(stdout, ms, contentLengthFramed, ct);
     }
 
-    private static async Task WriteJsonRpcErrorAsync(
+    private static Task WriteJsonRpcErrorAsync(
         Stream stdout, JsonElement? idEl, int code, string message, bool contentLengthFramed, CancellationToken ct) {
-        using var ms = new MemoryStream(128);
+        var ms = new MemoryStream(128);
         using (var w = new Utf8JsonWriter(ms)) {
             w.WriteStartObject();
             w.WriteString("jsonrpc", "2.0");
@@ -260,21 +260,21 @@ internal static class McpStdioServer {
             w.WriteEndObject();
             w.WriteEndObject();
         }
-        await WriteFrameAsync(stdout, ms.ToArray(), contentLengthFramed, ct).ConfigureAwait(false);
+        return WriteFrameAsync(stdout, ms, contentLengthFramed, ct);
     }
 
-    private static async Task WriteFrameAsync(Stream stdout, byte[] body, bool contentLengthFramed, CancellationToken ct) {
-        if (contentLengthFramed) {
-            var hdr = Utf8NoBom.GetBytes($"Content-Length: {body.Length}\r\n\r\n");
-            await stdout.WriteAsync(hdr, ct).ConfigureAwait(false);
-            await stdout.WriteAsync(body, ct).ConfigureAwait(false);
-        } else {
-            var framed = new byte[body.Length + 1];
-            body.CopyTo(framed, 0);
-            framed[^1] = (byte)'\n';
-            await stdout.WriteAsync(framed, ct).ConfigureAwait(false);
+    private static async Task WriteFrameAsync(Stream stdout, MemoryStream ms, bool contentLengthFramed, CancellationToken ct) {
+        using (ms) {
+            if (contentLengthFramed) {
+                var hdr = Utf8NoBom.GetBytes($"Content-Length: {ms.Length}\r\n\r\n");
+                await stdout.WriteAsync(hdr, ct).ConfigureAwait(false);
+            } else {
+                ms.WriteByte((byte)'\n');
+            }
+            var seg = ms.TryGetBuffer(out var buf) ? buf : new ArraySegment<byte>(ms.ToArray());
+            await stdout.WriteAsync(seg.AsMemory(), ct).ConfigureAwait(false);
+            await stdout.FlushAsync(ct).ConfigureAwait(false);
         }
-        await stdout.FlushAsync(ct).ConfigureAwait(false);
     }
 
     private static McpToolDefinition Tool(string name, string desc, string schemaJson) {

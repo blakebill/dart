@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Serialization;
 using YamlDotNet.Core;
 using YamlDotNet.Core.Events;
@@ -14,7 +15,7 @@ namespace Dart.Core.Converter;
 
 public static partial class CoreConfigBuilder {
     public const int MaxMainConfigYamlChars = 512 * 1024;
-    private static readonly FrozenSet<string> ProhibitedMainConfigKeys = WordSet(
+    internal static readonly FrozenSet<string> ProhibitedMainConfigKeys = WordSet(
         "external-ui external-ui-url external-ui-name external-doh-server listeners " +
         "external-controller-tls external-controller-unix external-controller-pipe geox-url");
     private static readonly FrozenSet<string> ManagedMainConfigSections = WordSet(
@@ -88,7 +89,7 @@ public static partial class CoreConfigBuilder {
     public static string BuildMainConfigEditorText(AppSettings s) {
         ArgumentNullException.ThrowIfNull(s);
         if (string.IsNullOrWhiteSpace(s.MainConfigYaml)) return BuildMainConfigTemplate(s);
-        var normalized = s.MainConfigYaml.Replace("\r\n", "\n").Replace('\r', '\n');
+        var normalized = SubscriptionService.NormalizeEditorLineEndings(s.MainConfigYaml);
         var mode = s.ClashMode is "global" or "direct" or "block" ? s.ClashMode : "rule";
         var logLevel = AC.ToKernelLogLevel(s.LogLevel);
         var stack = AC.NormalizeTunStack(s.TunStack);
@@ -155,7 +156,7 @@ public static partial class CoreConfigBuilder {
     public static string ValidateAndApplyMainConfigToSettings(string rawYaml, AppSettings targetSettings, bool isEn) {
         ArgumentNullException.ThrowIfNull(targetSettings);
         string Err(string en, string zh) => isEn ? en : zh;
-        var normalized = (rawYaml ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+        var normalized = SubscriptionService.NormalizeEditorLineEndings(rawYaml).Trim();
         if (normalized.Length == 0)
             throw new InvalidDataException(Err("Main configuration YAML cannot be empty.", "主配置文件内容不能为空。"));
         if (normalized.Length > MaxMainConfigYamlChars)
@@ -339,15 +340,15 @@ public static partial class CoreConfigBuilder {
 
     public static string ComputeMainConfigTopologyKey(string? mainConfigYaml) {
         if (string.IsNullOrWhiteSpace(mainConfigYaml)) return "";
-        using var doc = TryParseMainConfigToJsonDoc(mainConfigYaml);
-        if (doc == null) return "";
-        Dictionary<string, JsonElement> map = new(CiCmp);
-        foreach (var p in doc.RootElement.EnumerateObject()) map[p.Name.Trim()] = p.Value;
+        return GetOrParseMainConfigCache(mainConfigYaml)?.TopologyKey ?? "";
+    }
+
+    private static string ComputeMainConfigTopologyKeyCore(Dictionary<string, JsonElement> map) {
         var sb = new StringBuilder(128);
         if (TryGetNonNull(map, "allow-lan", out var al) && al.ValueKind == JK.True) sb.Append("allow-lan=true;");
         if (TryGetNonNull(map, "bind-address", out var ba) && ba.ValueKind == JK.String
             && !string.IsNullOrWhiteSpace(ba.GetString())) {
-            sb.Append("bind-address="); AppendCanonicalJson(sb, ba); sb.Append(';');
+            sb.Append("bind-address="); ModelFingerprints.AppendCanonicalJson(sb, ba); sb.Append(';');
         }
         foreach (var pk in ExtraPortKeys) {
             if (TryGetNonNull(map, pk, out var pe) && TryGetStrictInt(pe, out var pv) && pv > 0)
@@ -355,19 +356,19 @@ public static partial class CoreConfigBuilder {
         }
         if (TryGetNonNull(map, "interface-name", out var iface) && iface.ValueKind == JK.String
             && !string.IsNullOrWhiteSpace(iface.GetString())) {
-            sb.Append("interface-name="); AppendCanonicalJson(sb, iface); sb.Append(';');
+            sb.Append("interface-name="); ModelFingerprints.AppendCanonicalJson(sb, iface); sb.Append(';');
         }
         if (TryGetNonNull(map, "routing-mark", out var rm)
             && !(rm.ValueKind == JK.Number && rm.TryGetInt32(out var rmi) && rmi == 0)
             && !(rm.ValueKind == JK.String && string.IsNullOrWhiteSpace(rm.GetString()))) {
-            sb.Append("routing-mark="); AppendCanonicalJson(sb, rm); sb.Append(';');
+            sb.Append("routing-mark="); ModelFingerprints.AppendCanonicalJson(sb, rm); sb.Append(';');
         }
         if (TryGetNonNull(map, "dns", out var dnsEl) && dnsEl.ValueKind == JK.Object) {
             JsonElement? listenEl = null;
             foreach (var dp in dnsEl.EnumerateObject())
                 if (EqI(dp.Name.Trim(), "listen")) listenEl = dp.Value;
             if (listenEl is { ValueKind: JK.String } le && !string.IsNullOrWhiteSpace(le.GetString())) {
-                sb.Append("dns.listen="); AppendCanonicalJson(sb, le); sb.Append(';');
+                sb.Append("dns.listen="); ModelFingerprints.AppendCanonicalJson(sb, le); sb.Append(';');
             }
         }
         if (TryGetNonNull(map, "tun", out var tunEl) && tunEl.ValueKind == JK.Object) {
@@ -376,7 +377,7 @@ public static partial class CoreConfigBuilder {
             if (TryGetNonNull(tm, "dns-hijack", out var dh) && dh.ValueKind == JK.Array
                 && ExtractNonEmptyStringList(dh) is { Count: > 0 } dhList
                 && !dhList.SequenceEqual(DefaultDnsHijackEntries, OrdCmp)) {
-                sb.Append("tun.dns-hijack="); AppendCanonicalJson(sb, dh); sb.Append(';');
+                sb.Append("tun.dns-hijack="); ModelFingerprints.AppendCanonicalJson(sb, dh); sb.Append(';');
             }
             List<(string Key, JsonElement Val)> extras = [];
             foreach (var (tk, tv) in tm)
@@ -384,7 +385,7 @@ public static partial class CoreConfigBuilder {
                     extras.Add((tk.ToLowerInvariant(), tv));
             extras.Sort(static (a, b) => string.CompareOrdinal(a.Key, b.Key));
             foreach (var (tk, tv) in extras) {
-                sb.Append("tun.").Append(tk).Append('='); AppendCanonicalJson(sb, tv); sb.Append(';');
+                sb.Append("tun.").Append(tk).Append('='); ModelFingerprints.AppendCanonicalJson(sb, tv); sb.Append(';');
             }
         }
         return sb.ToString();
@@ -457,8 +458,12 @@ public static partial class CoreConfigBuilder {
     }
 
     // --- Main Config Parsing & Merge Internals ---
+    private sealed record ParsedMainConfigCache(string RawYaml, MainConfigOverlay Overlay, string TopologyKey);
+    private static ParsedMainConfigCache? _cachedMainConfig;
+
     private sealed class MainConfigOverlay(
-        JsonDocument doc, Dictionary<string, JsonElement> topMap, List<(string Key, JsonElement Val)> topOrdered) : IDisposable {
+        JsonDocument doc, Dictionary<string, JsonElement> topMap, List<(string Key, JsonElement Val)> topOrdered) {
+        public JsonElement Root => doc.RootElement;
         public Dictionary<string, JsonElement> TopLevel { get; } = topMap;
         public List<(string Key, JsonElement Val)> TopLevelOrdered { get; } = topOrdered;
         public JsonElement? Profile { get; init; }
@@ -469,10 +474,11 @@ public static partial class CoreConfigBuilder {
         public Dictionary<string, List<string>>? Hosts { get; init; }
         public List<string>? PrependRules { get; init; }
         public List<string>? AppendRules { get; init; }
-        public void Dispose() => doc.Dispose();
     }
 
-    private static MainConfigOverlay? TryParseMainConfigOverlay(string yaml) {
+    private static ParsedMainConfigCache? GetOrParseMainConfigCache(string yaml) {
+        var cached = Volatile.Read(ref _cachedMainConfig);
+        if (cached != null && Eq(cached.RawYaml, yaml)) return cached;
         var doc = TryParseMainConfigToJsonDoc(yaml);
         if (doc == null) return null;
         try {
@@ -511,16 +517,23 @@ public static partial class CoreConfigBuilder {
             }
             if (TryGetNonNull(map, "append-rules", out var apEl) && apEl.ValueKind == JK.Array)
                 app = ExtractNonEmptyStringList(apEl);
-            return new(doc, map, ordered) {
+            var overlay = new MainConfigOverlay(doc, map, ordered) {
                 Profile = profile, Sniffer = sniffer, Dns = dns, CustomDnsHijack = customHijack,
                 ExtraTunProps = extraTun, Hosts = hosts is { Count: > 0 } ? hosts : null,
                 PrependRules = prep is { Count: > 0 } ? prep : null, AppendRules = app is { Count: > 0 } ? app : null
             };
+            var topoKey = ComputeMainConfigTopologyKeyCore(map);
+            var entry = new ParsedMainConfigCache(yaml, overlay, topoKey);
+            Volatile.Write(ref _cachedMainConfig, entry);
+            return entry;
         } catch {
             doc.Dispose();
             return null;
         }
     }
+
+    private static MainConfigOverlay? TryParseMainConfigOverlay(string yaml) =>
+        GetOrParseMainConfigCache(yaml)?.Overlay;
 
     private static void WriteMainConfigHeaderAndCustomKeys(
         YamlWriter w, AppSettings s, string mode, bool ipv6, bool hasProc, string apiSecret, MainConfigOverlay ov) {
@@ -566,23 +579,6 @@ public static partial class CoreConfigBuilder {
         return merged;
     }
 
-    private static string NormalizeMainConfigRuleLine(string raw) {
-        if (!TrySplitClashRule(raw, out var type, out var payload, out var rawTarget, out var extras)) return raw;
-        var normTgt = rawTarget.Trim() switch {
-            var t when EqI(t, "PROXY") => AC.ProxyGroup,
-            var t when EqI(t, "Auto") => AC.AutoGroup,
-            var t when EqI(t, "Smart") => AC.SmartGroup,
-            var t when EqI(t, "Fallback") => AC.FallbackGroup,
-            var t when EqI(t, "DIRECT") => "DIRECT",
-            var t when EqI(t, "REJECT") || EqI(t, "REJECT-DROP") || EqI(t, "BLOCK") => "REJECT",
-            var t => t
-        };
-        if (Eq(normTgt, rawTarget)) return raw;
-        return type is "MATCH" or "FINAL" ? $"MATCH,{normTgt}"
-            : type is "AND" or "OR" or "NOT" ? $"{type},{payload},{normTgt}"
-            : FormatClashRule(type, payload, normTgt, extras);
-    }
-
     private static JsonDocument? TryParseMainConfigToJsonDoc(string yaml) {
         try { return ParseMainConfigToJsonDoc(yaml, true); } catch { return null; }
     }
@@ -613,7 +609,7 @@ public static partial class CoreConfigBuilder {
             if (depth > 24) throw new InvalidDataException(Err("YAML nesting exceeds maximum depth.", "YAML 嵌套层级过深。"));
             switch (p.Current) {
                 case Scalar s:
-                    WriteMainConfigScalar(w, s.Value.AsSpan(), s.Style);
+                    ClashYamlParser.WriteScalarSpan(w, s.Value.AsSpan(), s.Style);
                     break;
                 case SequenceStart:
                     w.WriteStartArray();
@@ -664,34 +660,24 @@ public static partial class CoreConfigBuilder {
         }
     }
 
-    private static void WriteMainConfigScalar(Utf8JsonWriter w, ReadOnlySpan<char> v, ScalarStyle style) {
-        if (style is ScalarStyle.SingleQuoted or ScalarStyle.DoubleQuoted or ScalarStyle.Literal or ScalarStyle.Folded) {
-            w.WriteStringValue(v); return;
-        }
-        if (v.IsEmpty || v.Equals("null", Ci) || v.SequenceEqual("~")) { w.WriteNullValue(); return; }
-        if (v.Equals("true", Ci) || v.Equals("false", Ci)) { w.WriteBooleanValue(v.Equals("true", Ci)); return; }
-        var ok = !(v.Length > 1 && v[0] == '0' && v[1] != '.');
-        if (ok && long.TryParse(v, NumberStyles.Integer, Inv, out var l)) { w.WriteNumberValue(l); return; }
-        if (ok && v.IndexOf('.') >= 0 && double.TryParse(v, NumberStyles.Float, Inv, out var d) && double.IsFinite(d)) {
-            w.WriteNumberValue(d); return;
-        }
-        w.WriteStringValue(v);
-    }
-
-    private static bool IsLoopbackControllerAddress(string? raw) {
+    internal static bool IsLoopbackControllerAddress(string? raw) {
         if (string.IsNullOrWhiteSpace(raw)) return true;
         var s = raw.Trim();
         string host;
+        ReadOnlySpan<char> portSpan;
         if (s.StartsWith('[')) {
             var close = s.IndexOf(']');
-            if (close <= 1) return false;
+            if (close <= 1 || close + 2 >= s.Length || s[close + 1] != ':') return false;
             host = s[1..close];
+            portSpan = s.AsSpan(close + 2);
         } else {
             var colon = s.LastIndexOf(':');
-            if (colon <= 0) return false;
+            if (colon <= 0 || colon + 1 >= s.Length) return false;
             host = s[..colon];
+            portSpan = s.AsSpan(colon + 1);
         }
-        return EqI(host, "127.0.0.1") || EqI(host, "::1") || EqI(host, "localhost");
+        return int.TryParse(portSpan, NumberStyles.None, Inv, out var port) && port is >= 1 and <= 65535
+            && (EqI(host, "127.0.0.1") || EqI(host, "::1") || EqI(host, "localhost"));
     }
 
     private static bool TryGetNonNull(Dictionary<string, JsonElement> map, string key, out JsonElement el) =>
@@ -712,39 +698,6 @@ public static partial class CoreConfigBuilder {
         foreach (var item in arr.EnumerateArray())
             if (item.ValueKind == JK.String && CleanToken(item.GetString(), 1024) is { } s) list.Add(s);
         return list;
-    }
-
-    private static void AppendCanonicalJson(StringBuilder sb, JsonElement el) {
-        switch (el.ValueKind) {
-            case JK.String:
-                sb.Append(JsonSerializer.Serialize(el.GetString() ?? "", DartJsonContext.Compact.String));
-                break;
-            case JK.Number: sb.Append(el.GetRawText()); break;
-            case JK.True: sb.Append("true"); break;
-            case JK.False: sb.Append("false"); break;
-            case JK.Array:
-                sb.Append('[');
-                var first = true;
-                foreach (var x in el.EnumerateArray()) {
-                    if (!first) sb.Append(',');
-                    first = false;
-                    AppendCanonicalJson(sb, x);
-                }
-                sb.Append(']');
-                break;
-            case JK.Object:
-                sb.Append('{');
-                var props = DedupeJsonProps(el);
-                props.Sort(static (a, b) => string.Compare(a.Key, b.Key, Ci));
-                for (var i = 0; i < props.Count; i++) {
-                    if (i > 0) sb.Append(',');
-                    sb.Append(props[i].Key.ToLowerInvariant()).Append(':');
-                    AppendCanonicalJson(sb, props[i].Val);
-                }
-                sb.Append('}');
-                break;
-            default: sb.Append("null"); break;
-        }
     }
 
     private static bool TryParseYamlKeyLine(ReadOnlySpan<char> body, out ReadOnlySpan<char> key, out ReadOnlySpan<char> afterColon) {

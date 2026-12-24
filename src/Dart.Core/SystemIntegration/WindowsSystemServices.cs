@@ -61,6 +61,25 @@ public static class AdminService {
         }
     }
 
+    internal static async Task<(bool Started, int? ExitCode, bool UserDeclinedUac)> RunElevatedProcessAsync(
+        string fileName, string arguments, int timeoutMs, CancellationToken ct = default) {
+        try {
+            var psi = new ProcessStartInfo(fileName, arguments) {
+                Verb = "runas",
+                UseShellExecute = true,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                WorkingDirectory = FileUtils.ResolveSafeExternalWorkingDirectory(fileName),
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null) return (false, null, false);
+            using var tc = TimeoutCts(timeoutMs, ct);
+            await CA(proc.WaitForExitAsync(tc.Token));
+            return (true, proc.ExitCode, false);
+        } catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) {
+            return (false, null, true);
+        }
+    }
+
     public static bool LaunchElevatedHandoff(bool hidden, string? customDataDir = null) {
         if (Environment.ProcessPath is not { Length: > 0 } exe || !File.Exists(exe)) return false;
         var args = $"--wait-pid {Environment.ProcessId}{(hidden ? " --hidden" : "")}";
@@ -169,25 +188,37 @@ public static partial class TunAdapterService {
             });
 
     private static async Task RunHiddenToolAsync(string fileName, IReadOnlyList<string> args, int timeoutMs) {
-        using var cts = TimeoutCts(timeoutMs);
-        var psi = new ProcessStartInfo {
-            FileName = fileName,
-            WorkingDirectory = FileUtils.ResolveSafeExternalWorkingDirectory(),
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        using var proc = Process.Start(psi);
-        if (proc == null) return;
+        try { await CA(RunCapturedProcessAsync(fileName, args, timeoutMs)); }
+        catch (OperationCanceledException) { }
+    }
+
+    internal static async Task<(int ExitCode, string StdOut, string StdErr)> RunCapturedProcessAsync(
+        string fileName, IReadOnlyList<string> args, int timeoutMs, CancellationToken ct = default,
+        string? workingDirectory = null, nint jobHandle = 0, ProcessStartInfo? customPsi = null) {
+        using var cts = TimeoutCts(timeoutMs, ct);
+        ProcessStartInfo psi;
+        if (customPsi != null) {
+            psi = customPsi;
+        } else {
+            psi = new ProcessStartInfo {
+                FileName = fileName,
+                WorkingDirectory = workingDirectory ?? FileUtils.ResolveSafeExternalWorkingDirectory(),
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            foreach (var a in args) psi.ArgumentList.Add(a);
+        }
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {GetFileName(fileName)}.");
+        if (jobHandle != 0) Try(() => Win32Native.AssignProcessToJobObject(jobHandle, proc.Handle));
         try {
-            await CA(Task.WhenAll(
-                proc.StandardOutput.ReadToEndAsync(cts.Token),
-                proc.StandardError.ReadToEndAsync(cts.Token),
-                proc.WaitForExitAsync(cts.Token)));
+            var (oT, eT) = (proc.StandardOutput.ReadToEndAsync(cts.Token), proc.StandardError.ReadToEndAsync(cts.Token));
+            await CA(Task.WhenAll(oT, eT, proc.WaitForExitAsync(cts.Token)));
+            return (proc.ExitCode, oT.Result, eT.Result);
         } catch (OperationCanceledException) {
             Try(() => { if (!proc.HasExited) proc.Kill(true); });
+            throw;
         }
     }
 

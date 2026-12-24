@@ -4,7 +4,7 @@ using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
-using Dart.Core.Storage;
+using Dart.Core.Serialization;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using static Dart.App.Helpers.UiKit;
@@ -266,7 +266,7 @@ public static partial class AppDialogs {
                            $"已保存 Fallback 主备顺序（{n} 个节点），切换至 Fallback 时生效。"), false);
         }
         BindDeferredClick(dlg, true, _ => CommitAsync([.. selectedNodes.Select(static n =>
-            new FallbackNodeEntry { Name = n.Node.Name, Fingerprint = Fingerprints.NodeFingerprint(n.Node) })]), errBar: errBar);
+            new FallbackNodeEntry { Name = n.Node.Name, Fingerprint = ModelFingerprints.NodeFingerprint(n.Node) })]), errBar: errBar);
         BindDeferredClick(dlg, false, _ => CommitAsync(null), errBar: errBar);
         await ShowDialogSerializedAsync(dlg); return saved;
     }

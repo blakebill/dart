@@ -13,7 +13,7 @@ public sealed class AppVersionTests
         Assert.DoesNotContain('+', AppConstants.AppVersion);
         Assert.False(AppConstants.AppVersion.StartsWith('v'));
         Assert.False(AppConstants.AppVersion.StartsWith('V'));
-        Assert.Equal(0, UpdateService.CompareVersionTags(AppConstants.AppVersion, AppConstants.AppVersion));
+        Assert.Equal(0, AppConstants.CompareVersionTags(AppConstants.AppVersion, AppConstants.AppVersion));
     }
 
     [Theory]

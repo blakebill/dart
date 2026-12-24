@@ -90,7 +90,7 @@ public sealed partial class CoreManager : IDisposable {
         foreach (var c in comps.EnumerateArray())
             if (c.ValueKind == JsonValueKind.Object && c.TryGetProperty("name", out var n) && EqIc(n.GetString(), "fletch")
                 && c.TryGetProperty("version", out var v) && NormalizeVersionString(v.GetString()) is { Length: > 0 } bv
-                && UpdateService.CompareVersionTags(CleanLocal(bv), CleanLocal(rtVer)) is var cmp
+                && AppConstants.CompareVersionTags(CleanLocal(bv), CleanLocal(rtVer)) is var cmp
                 && (cmp > 0 || (cmp == 0 && bv.EndsWith("-local", IC) && File.GetLastWriteTimeUtc(bun) > File.GetLastWriteTimeUtc(rt)))) {
                 Fu.TryDelete(rt); if (!File.Exists(rt)) Fu.TryDelete(FletchVersionMarkerPath); break;
             }
@@ -433,17 +433,15 @@ public sealed partial class CoreManager : IDisposable {
     internal static async Task<(int ExitCode, string StdOut, string StdErr)> RunCapturedProcessAsync(
         string fileName, IReadOnlyList<string> args, int timeoutMs, CancellationToken ct = default,
         string? workingDirectory = null, string? safePaths = null, nint jobHandle = 0, bool stripAnsi = false) {
-        using var cts = TimeoutCts(timeoutMs, ct);
         var psi = MakePsi(fileName, workingDirectory ?? GetDirectoryName(fileName) ?? "", safePaths, false, args);
-        using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {GetFileName(fileName)}.");
-        if (jobHandle != 0) Try(() => Win32Native.AssignProcessToJobObject(jobHandle, proc.Handle));
-        try {
-            var (oT, eT) = (proc.StandardOutput.ReadToEndAsync(cts.Token), proc.StandardError.ReadToEndAsync(cts.Token));
-            await CA(Task.WhenAll(oT, eT, proc.WaitForExitAsync(cts.Token)));
-            string Clean(string s) => (stripAnsi ? StripAnsi(s) : s).Trim();
-            return (proc.ExitCode, Clean(oT.Result), Clean(eT.Result));
-        } catch (OperationCanceledException) { Try(() => { if (!proc.HasExited) proc.Kill(true); }); throw; }
+        var (code, stdOut, stdErr) = await CA(
+            WindowsSystemServicesRunCaptured(fileName, args, timeoutMs, ct, jobHandle, psi));
+        string Clean(string s) => (stripAnsi ? StripAnsi(s) : s).Trim();
+        return (code, Clean(stdOut), Clean(stdErr));
     }
+    private static Task<(int ExitCode, string StdOut, string StdErr)> WindowsSystemServicesRunCaptured(
+        string fileName, IReadOnlyList<string> args, int timeoutMs, CancellationToken ct, nint jobHandle, ProcessStartInfo psi) =>
+        TunAdapterService.RunCapturedProcessAsync(fileName, args, timeoutMs, ct, jobHandle: jobHandle, customPsi: psi);
     private void CleanupRetiredCoresOnce() {
         var marker = Combine(RuntimeDirectory, ".retired-core-cleanup-v2"); if (File.Exists(marker)) return;
         Try(() => {

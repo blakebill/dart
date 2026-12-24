@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Dart.Core.Models;
+using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Fu = Dart.Core.Storage.FileUtils;
@@ -256,7 +257,7 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
                 var hOk = (hist.NodeCount == 0 && hist.ProviderCount == 0)
                     || hist.Nodes.Count > 0 || hist.ClashProxyProviders.Count > 0;
                 prevRead = hOk ? ResourceReadState.Readable : ResourceReadState.ReadError;
-                prevHash = HasText(hist.ConfigHash) ? hist.ConfigHash : Fingerprints.ConfigFingerprint(hist);
+                prevHash = HasText(hist.ConfigHash) ? hist.ConfigHash : ModelFingerprints.ConfigFingerprint(hist);
             } else prevRead = ResourceReadState.Missing;
         } else if (EqIc(op, "ActivateProfile") || EqIc(op, "RestoreBackup")) {
             if (HasText(rec.PreviousValue)) {
@@ -344,7 +345,7 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
         } else if (EqIc(rec.OperationType, "SaveRawSubscription")
             && HasText(rec.ResourceId) && host.History.Load(rec.ResourceId) is { } hist) {
             var expPrev = HasText(rec.PreviousRevision) ? rec.PreviousRevision : rec.PreviousValue;
-            var histHash = HasText(hist.ConfigHash) ? hist.ConfigHash : Fingerprints.ConfigFingerprint(hist);
+            var histHash = HasText(hist.ConfigHash) ? hist.ConfigHash : ModelFingerprints.ConfigFingerprint(hist);
             if (Blank(expPrev) || Eq(histHash, expPrev))
                 host.Store.TryRestoreSubscriptionContent(rec.ResourceId, hist, out _, out _, replaceUserInfo: false);
         } else if (EqIc(rec.OperationType, "UpdateCoreBinary")) {

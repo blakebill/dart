@@ -1419,16 +1419,16 @@ public sealed class UiLogicAndRegressionTests
                 Network = net,
                 WsOpts = net == "ws" ? new WsOptions { Path = wsPath } : null
             };
-            var fpBase = Fingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", true, "ws", "/v1"));
-            var fpUuid = Fingerprints.NodeFingerprint(MakeVless("22222222-2222-2222-2222-222222222222", "a.example.com", true, "ws", "/v1"));
-            var fpSni = Fingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "b.example.com", true, "ws", "/v1"));
-            var fpTls = Fingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", false, "ws", "/v1"));
-            var fpNet = Fingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", true, "tcp", "/v1"));
-            var fpPath = Fingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", true, "ws", "/v2"));
+            var fpBase = ModelFingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", true, "ws", "/v1"));
+            var fpUuid = ModelFingerprints.NodeFingerprint(MakeVless("22222222-2222-2222-2222-222222222222", "a.example.com", true, "ws", "/v1"));
+            var fpSni = ModelFingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "b.example.com", true, "ws", "/v1"));
+            var fpTls = ModelFingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", false, "ws", "/v1"));
+            var fpNet = ModelFingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", true, "tcp", "/v1"));
+            var fpPath = ModelFingerprints.NodeFingerprint(MakeVless("11111111-1111-1111-1111-111111111111", "a.example.com", true, "ws", "/v2"));
             Assert.Equal(6, new HashSet<string>(StringComparer.Ordinal) { fpBase, fpUuid, fpSni, fpTls, fpNet, fpPath }.Count);
 
-            var ss1 = Fingerprints.NodeFingerprint(new ProxyNode { Name = "SS", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "secret-a" });
-            var ss2 = Fingerprints.NodeFingerprint(new ProxyNode { Name = "SS", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "secret-b" });
+            var ss1 = ModelFingerprints.NodeFingerprint(new ProxyNode { Name = "SS", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "secret-a" });
+            var ss2 = ModelFingerprints.NodeFingerprint(new ProxyNode { Name = "SS", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "secret-b" });
             Assert.NotEqual(ss1, ss2);
         }
         finally

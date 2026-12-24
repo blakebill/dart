@@ -81,18 +81,8 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
 
     public string PipeName => BuildPipeName(_ownerSid ?? "", customDataDir);
 
-    internal static PipeSecurity BuildControlPipeSecurity(string? ownerSidStr) {
-        const PipeAccessRights rw = PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize;
-        const PipeAccessRights fc = PipeAccessRights.FullControl;
-        var sec = new PipeSecurity();
-        Sid? owner = null;
-        void Add(IdentityReference s, PipeAccessRights r) => sec.AddAccessRule(new(s, r, AccessControlType.Allow));
-        if (HasText(ownerSidStr)) Try(() => Add(owner = new(ownerSidStr.Trim()), rw));
-        if (Win32Native.TryGetCurrentUserSecurityIdentifier() is { } cur && (owner == null || !cur.Equals(owner))) Add(cur, fc);
-        Add(new Sid(Wks.LocalSystemSid, null), fc);
-        Add(new Sid(Wks.BuiltinAdministratorsSid, null), fc);
-        return sec;
-    }
+    internal static PipeSecurity BuildControlPipeSecurity(string? ownerSidStr) =>
+        Win32Native.BuildOwnerRestrictedPipeSecurity(ownerSidStr);
 
     public void Reconfigure(string? rawMode) {
         var next = NormalizeMode(rawMode);
@@ -138,12 +128,8 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
             if (_activePipes.TryRemove(kv.Key, out var p)) Try(p.Dispose);
     }
 
-    private static async Task<bool> WaitBackoffAsync(int delayMs, CancellationToken ct) {
-        if (ct.IsCancellationRequested) return false;
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(Math.Max(1, delayMs)));
-        using var reg = ct.Register(static s => Try(((PeriodicTimer)s!).Dispose), timer);
-        return await CA(timer.WaitForNextTickAsync()) && !ct.IsCancellationRequested;
-    }
+    private bool VerifyPipeClientSid(NamedPipeServerStream pipe) =>
+        Win32Native.VerifyNamedPipeClientOwnerOrAdmin(pipe, _ownerSid);
 
     private async Task AcceptLoopAsync(CancellationTokenSource loopCts) {
         var ct = loopCts.Token;
@@ -183,11 +169,11 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                     Try(() => server?.Dispose());
                     _sessionCap.Release();
                     if (++bindFailures >= 10) break;
-                    if (!await CA(WaitBackoffAsync(Math.Min(2000, 200 * bindFailures), ct))) break;
+                    if (!await CA(DelaySafeAsync(Math.Min(2000, 200 * bindFailures), ct))) break;
                 } catch {
                     Try(() => server?.Dispose());
                     _sessionCap.Release();
-                    if (!await CA(WaitBackoffAsync(500, ct))) break;
+                    if (!await CA(DelaySafeAsync(500, ct))) break;
                 }
             }
         } finally {
@@ -196,17 +182,6 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
             }
             Try(loopCts.Dispose);
         }
-    }
-
-    private bool VerifyPipeClientSid(NamedPipeServerStream pipe) {
-        if (Blank(_ownerSid)) return false;
-        var ok = false;
-        Try(() => pipe.RunAsClient(() => {
-            using var id = WindowsIdentity.GetCurrent();
-            ok = EqIc(id.User?.Value, _ownerSid)
-                || new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
-        }));
-        return ok;
     }
 
     internal async Task ServeStreamAsync(Stream stream, Func<bool>? verifyCaller, CancellationToken ct) {
@@ -249,14 +224,8 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         finally { host.TrimIfDeepSleep(true); }
     }
 
-    private static async Task WriteResponseAsync(Stream stream, ControlRpcResponse resp, CancellationToken ct) {
-        var json = JsonSerializer.SerializeToUtf8Bytes(resp, Jc.Compact.ControlRpcResponse);
-        var framed = new byte[json.Length + 1];
-        json.CopyTo(framed, 0);
-        framed[^1] = (byte)'\n';
-        await CA(stream.WriteAsync(framed, ct));
-        await CA(stream.FlushAsync(ct));
-    }
+    private static Task WriteResponseAsync(Stream stream, ControlRpcResponse resp, CancellationToken ct) =>
+        BoundedByteStreamReader.WriteNdjsonLineAsync(stream, resp, Jc.Compact.ControlRpcResponse, ct);
 
     private static ControlRpcResponse Ok(string id, ControlRpcResultData data) =>
         new() { Id = id, Ok = true, Data = data };

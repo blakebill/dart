@@ -4,6 +4,7 @@ using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
+using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -289,7 +290,7 @@ public sealed partial class ProfilesView : ShellPageBase {
         hc.Add(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, nodes.Count));
         foreach (var c in nodes) {
             hc.Add(HashCode.Combine(c.Id, c.Enabled, c.UpdatedAt, c.Node.Name, c.Node.Type, c.Node.Server, c.Node.Port,
-                Fingerprints.NodeFingerprint(c.Node)));
+                ModelFingerprints.NodeFingerprint(c.Node)));
             hc.Add(HashCode.Combine(c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow, c.Node.Udp,
                 c.Node.PortHopInterval, EqI(c.Node.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(c.Node) : c.Node.UdpRelayMode));
         }

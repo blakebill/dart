@@ -418,7 +418,7 @@ public sealed partial class ToolboxService(
         if (Blank(spec)) throw new ArgumentException("DNS server specification is empty.");
         if (spec.StartsWith("https://", IC) || spec.StartsWith("h3://", IC) || spec.StartsWith("http3://", IC)) {
             var https = "https://" + spec[(spec.IndexOf("://", Ord) + 3)..];
-            var b64 = Convert.ToBase64String(wireQuery).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            var b64 = System.Buffers.Text.Base64Url.EncodeToString(wireQuery);
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{https}{(https.Contains('?') ? '&' : '?')}dns={b64}");
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/dns-message"));
             using var resp = await CA(UpdateService.GetHttpClient(proxyPort, false).SendAsync(req, ct));

@@ -141,9 +141,9 @@ public sealed class StoreAndSmartEngineTests : IDisposable
     [Fact]
     public void UpdateTagComparator_AndRedaction_WorkAsSpecified()
     {
-        Assert.True(UpdateService.CompareVersionTags("1.19.29-dart.18", "1.19.29") > 0);
-        Assert.True(UpdateService.CompareVersionTags("1.19.29", "1.19.29-alpha.1") > 0);
-        Assert.True(UpdateService.CompareVersionTags("1.19.29-dart.18", "1.19.29-dart.4") > 0);
+        Assert.True(AppConstants.CompareVersionTags("1.19.29-dart.18", "1.19.29") > 0);
+        Assert.True(AppConstants.CompareVersionTags("1.19.29", "1.19.29-alpha.1") > 0);
+        Assert.True(AppConstants.CompareVersionTags("1.19.29-dart.18", "1.19.29-dart.4") > 0);
 
         Assert.Equal("amd64", UpdateService.GetFletchArch(Architecture.X64));
         Assert.Equal("arm64", UpdateService.GetFletchArch(Architecture.Arm64));
@@ -357,7 +357,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
                 cipher: aes-256-gcm
                 password: secret
             """);
-        Assert.Equal(Fingerprints.NodeFingerprint(parsedA.Nodes[0]), Fingerprints.NodeFingerprint(parsedB.Nodes[0]));
+        Assert.Equal(ModelFingerprints.NodeFingerprint(parsedA.Nodes[0]), ModelFingerprints.NodeFingerprint(parsedB.Nodes[0]));
     }
 
     [Fact]

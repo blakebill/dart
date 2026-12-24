@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
+using static Dart.Core.Parsers.ProxyProtocolCatalog;
 using AC = Dart.Core.Models.AppConstants;
 using JK = System.Text.Json.JsonValueKind;
 using SC = System.StringComparer;
@@ -341,10 +342,6 @@ public static partial class CoreConfigBuilder {
             .Select(r => FormatCompatibilityReason(r, isEn)).Distinct(CiCmp).ToList() is { Count: > 0 } l
                 ? string.Join(isEn ? ", " : "、", l) : (isEn ? "unsupported protocol" : "暂不支持的协议");
 
-    private static bool TryReadReality(ProxyNode n, out string? pk, out string? sid, out bool bad) =>
-        ProxyProtocolCatalog.TryReadReality(n, out pk, out sid, out bad);
-    private static bool ExtractNodeBool(ProxyNode n, string k, bool? fb) => ProxyProtocolCatalog.ExtractNodeBool(n, k, fb);
-    private static string? ExtractNodeStr(ProxyNode n, string k, string? fb) => ProxyProtocolCatalog.ExtractNodeStr(n, k, fb);
     private static bool CanEmitNode(ProxyNode n) =>
         !string.IsNullOrWhiteSpace(n.Server) && n.Port is >= 1 and <= 65535 && NormalizeProxyType(n) is var t
         && SupportedProxyTypes.Contains(t) && (n.RawProxy is { Count: > 0 } || t is not ("direct" or "reject" or "reject-drop"));
@@ -577,7 +574,7 @@ public static partial class CoreConfigBuilder {
             hops.Add(rawDialNames[e.EffectiveName]);
             synthRelays.Add((e.EffectiveName, hops));
         }
-        using var mainOverlay = string.IsNullOrWhiteSpace(s.MainConfigYaml) ? null : TryParseMainConfigOverlay(s.MainConfigYaml);
+        var mainOverlay = string.IsNullOrWhiteSpace(s.MainConfigYaml) ? null : TryParseMainConfigOverlay(s.MainConfigYaml);
         var latencyUrl = string.IsNullOrWhiteSpace(s.TestUrl) ? AC.DefaultTestUrl : s.TestUrl.Trim();
         var (rules, hasProc) = AssembleRules(s, options.HasGeoData, options.ExtraRules, s.UseBuiltinRules ? [] : profile.ClashRules,
             routing.EffectiveOverrides, routing.AvailableRuleProviders, routing.AvailableTargets, localTakeover, sourceTerm,
@@ -1153,7 +1150,7 @@ public static partial class CoreConfigBuilder {
         var def = (finalOutbound == "DIRECT" ? (s.EnableTun || s.EnableDnsOverride ? local : $"system, {local}") : remote,
             finalOutbound != "DIRECT" ? AC.ProxyGroup : "DIRECT", (string?)null);
         if (NormDomain(host) is not { } normHost) return def;
-        using var mainOverlay = string.IsNullOrWhiteSpace(s.MainConfigYaml) ? null : TryParseMainConfigOverlay(s.MainConfigYaml);
+        var mainOverlay = string.IsNullOrWhiteSpace(s.MainConfigYaml) ? null : TryParseMainConfigOverlay(s.MainConfigYaml);
         var effectiveHosts = MergeMainConfigHosts(s.UseProfileDns ? profile?.ClashHosts : null, mainOverlay?.Hosts);
         var hosts = ParseHostTable(effectiveHosts);
         var (canon, _, staticIps) = TraceHostChain(normHost, hosts);
@@ -1428,6 +1425,9 @@ public static partial class CoreConfigBuilder {
         foreach (var t in targets) resolvedTargets[t] = MapRuleTargetSpan(t.AsSpan(), overrides, targets, forceProxy, sourceTerm);
         foreach (var k in overrides.Keys) resolvedTargets[k] = MapRuleTargetSpan(k.AsSpan(), overrides, targets, forceProxy, sourceTerm);
         resolvedTargets[AC.ProxyGroup] = AC.ProxyGroup;
+        resolvedTargets.TryAdd("Auto", AC.AutoGroup);
+        resolvedTargets.TryAdd("Smart", AC.SmartGroup);
+        resolvedTargets.TryAdd("Fallback", AC.FallbackGroup);
         resolvedTargets["DIRECT"] = "DIRECT";
         resolvedTargets["REJECT"] = "REJECT";
         resolvedTargets["REJECT-DROP"] = "REJECT";
@@ -1444,8 +1444,7 @@ public static partial class CoreConfigBuilder {
         }
         if (mainPrependRules is { Count: > 0 }) {
             foreach (var raw in mainPrependRules) {
-                var norm = NormalizeMainConfigRuleLine(raw);
-                if (ConvertClashRuleLine(norm, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2)
+                if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2)
                     is not { } c)
                     continue;
                 if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) extraFinalRule ??= c;
@@ -1475,8 +1474,7 @@ public static partial class CoreConfigBuilder {
         }
         if (mainAppendRules is { Count: > 0 }) {
             foreach (var raw in mainAppendRules) {
-                var norm = NormalizeMainConfigRuleLine(raw);
-                if (ConvertClashRuleLine(norm, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2)
+                if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2)
                     is not { } c)
                     continue;
                 if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
@@ -1492,16 +1490,9 @@ public static partial class CoreConfigBuilder {
     internal static bool TrySplitClashRule(
         ReadOnlySpan<char> raw, out string type, out string payload, out string target, out string[] extras) =>
         ProxyProtocolCatalog.TrySplitClashRule(raw, out type, out payload, out target, out extras);
-    private static int FindMatchingParen(ReadOnlySpan<char> s, int openIdx) => ProxyProtocolCatalog.FindMatchingParen(s, openIdx);
     private static bool IsGeoRuleType(string t) => t is "GEOIP" or "GEOSITE" or "SRC-GEOIP" or "IP-ASN" or "SRC-IP-ASN";
-    private static string NormalizeKnownRuleType(ReadOnlySpan<char> s) => ProxyProtocolCatalog.NormalizeKnownRuleType(s);
-    private static string NormalizeKnownRuleType(ReadOnlySpan<char> s, out bool exact) =>
-        ProxyProtocolCatalog.NormalizeKnownRuleType(s, out exact);
     private static ReadOnlySpan<char> TrimFast(ReadOnlySpan<char> s) =>
         s.Length > 0 && !char.IsWhiteSpace(s[0]) && !char.IsWhiteSpace(s[^1]) ? s : s.Trim();
-    internal static string FormatClashRule(string type, ReadOnlySpan<char> payload, string target, IReadOnlyList<string>? ex = null) =>
-        ProxyProtocolCatalog.FormatClashRule(type, payload, target, ex);
-    private static string[] ParseExtraTokens(ReadOnlySpan<char> tail) => ProxyProtocolCatalog.ParseExtraTokens(tail);
 
     private static bool ValidateLogicalPayload(
         string kind, ReadOnlySpan<char> payload, HashSet<string>.AlternateLookup<ReadOnlySpan<char>> provs,

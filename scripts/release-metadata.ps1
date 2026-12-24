@@ -8,6 +8,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
+. (Join-Path $PSScriptRoot "_common.ps1")
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path $ReleaseDir)) {
     throw "Release directory does not exist: $ReleaseDir"
@@ -15,11 +16,7 @@ if (-not (Test-Path $ReleaseDir)) {
 
 $archNorm = ""
 if (-not [string]::IsNullOrWhiteSpace($Arch)) {
-    switch ($Arch.Trim().ToLowerInvariant()) {
-        { $_ -in @("x64", "amd64", "x86_64", "win-x64") } { $archNorm = "x64" }
-        { $_ -in @("arm64", "aarch64", "win-arm64") } { $archNorm = "arm64" }
-        default { throw "Unsupported architecture '$Arch'. Supported values: x64 or arm64." }
-    }
+    $archNorm = (Resolve-DartTargetArch -Arch $Arch).Arch
 }
 $sbomFileName = if (-not [string]::IsNullOrWhiteSpace($archNorm)) { "sbom.win-$archNorm.cdx.json" } else { "sbom.cdx.json" }
 
@@ -28,11 +25,7 @@ $manifestPath = Join-Path $RepoRoot "bin\manifest.json"
 if ((-not $NoBundleCore) -and (Test-Path $manifestPath)) {
     $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
     foreach ($comp in $manifest.components) {
-        if (-not $comp) { continue }
-        $isMihomoComp = ($comp.name -eq "mihomo") -or
-                        ($comp.name -like "meta-rules-dat*") -or
-                        ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
-        if ($isMihomoComp) {
+        if (Test-IsRetiredDartComponent $comp) {
             continue
         }
         $entry = @{

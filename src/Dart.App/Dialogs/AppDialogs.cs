@@ -253,9 +253,9 @@ public static partial class AppDialogs {
     }
 
     private static ComboBox CreateRuleTargetCombo(bool en, string current, bool paren) => MakeTagCombo(L(en, "Target", "目标策略"), [
-        ("proxy", L(en, "Proxy", paren ? "代理 (Proxy)" : "代理")),
-        ("direct", L(en, paren ? "Direct (DIRECT)" : "Direct", paren ? "直连 (DIRECT)" : "直连")),
-        ("reject", L(en, paren ? "Reject (REJECT)" : "Reject", paren ? "拒绝 (REJECT)" : "拒绝"))
+        ("proxy", L(en, RuleTargetOptions[0].En, paren ? "代理 (Proxy)" : RuleTargetOptions[0].Zh)),
+        ("direct", L(en, paren ? "Direct (DIRECT)" : RuleTargetOptions[1].En, paren ? "直连 (DIRECT)" : RuleTargetOptions[1].Zh)),
+        ("reject", L(en, paren ? "Reject (REJECT)" : RuleTargetOptions[2].En, paren ? "拒绝 (REJECT)" : RuleTargetOptions[2].Zh))
     ], current);
     private static ComboBox MakeAutoUpdateCombo(bool en, string hdr, int mins, bool sub) {
         (int M, string En, string Zh)[] defs = sub

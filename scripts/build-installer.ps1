@@ -2,7 +2,6 @@
 param(
     [string]$Version = "",
     [string]$Arch = "",
-    [switch]$NativeAot,
     [switch]$CoreClr,
     [switch]$SkipTests,
     [switch]$SkipFetchCore,
@@ -24,6 +23,7 @@ param(
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 $ProgressPreference = "SilentlyContinue"
+. (Join-Path $PSScriptRoot "_common.ps1")
 $useNativeAot = -not $CoreClr
 
 if ([string]::IsNullOrWhiteSpace($SignCertBase64) -and -not [string]::IsNullOrWhiteSpace($env:SIGN_CERT_BASE64)) {
@@ -40,35 +40,17 @@ if ([string]::IsNullOrWhiteSpace($SignTimestampUrl)) {
     }
 }
 
-$hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -ieq "ARM64")
-$hostArch = $hostIsArm64 ? "arm64" : "x64"
-$rawArch = -not [string]::IsNullOrWhiteSpace($Arch) ? $Arch.Trim().ToLowerInvariant() : $hostArch
-switch ($rawArch) {
-    { $_ -in @("x64", "amd64", "x86_64", "win-x64") } {
-        $archNorm = "x64"
-        $fletchArch = "amd64"
-        $rid = "win-x64"
-        $msbuildPlatform = "x64"
-        $rustTarget = "x86_64-pc-windows-msvc"
-        $velopackChannel = "win-x64"
-        $velopackNoCoreChannel = "win-x64-nocore"
-        $expectedPeMachine = [uint16]0x8664
-    }
-    { $_ -in @("arm64", "aarch64", "win-arm64") } {
-        $archNorm = "arm64"
-        $fletchArch = "arm64"
-        $rid = "win-arm64"
-        $msbuildPlatform = "ARM64"
-        $rustTarget = "aarch64-pc-windows-msvc"
-        $velopackChannel = "win-arm64"
-        $velopackNoCoreChannel = "win-arm64-nocore"
-        $expectedPeMachine = [uint16]0xAA64
-    }
-    default {
-        throw "Unsupported architecture '$Arch'. Supported values: x64 (amd64) or arm64 (aarch64)."
-    }
-}
-$canExecTarget = ($archNorm -eq $hostArch) -or ($hostArch -eq "arm64")
+$archInfo = Resolve-DartTargetArch -Arch $Arch
+$hostArch = $archInfo.HostArch
+$archNorm = $archInfo.Arch
+$fletchArch = $archInfo.FletchArch
+$rid = $archInfo.Rid
+$msbuildPlatform = $archInfo.MsbuildPlatform
+$rustTarget = $archInfo.RustTarget
+$velopackChannel = $archInfo.VelopackChannel
+$velopackNoCoreChannel = $archInfo.VelopackNoCoreChannel
+$expectedPeMachine = $archInfo.ExpectedPeMachine
+$canExecTarget = $archInfo.CanExecTarget
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PublishDir = Join-Path $RepoRoot "publish\Dart"
@@ -78,57 +60,6 @@ $FletchDir = Join-Path $BinDir "fletch"
 $FletchExe = Join-Path $FletchDir "fletch.exe"
 $FletchFgd = Join-Path $FletchDir "fletch.fgd"
 $IconPath = Join-Path $RepoRoot "build\icon.ico"
-
-function Assert-PeMachine {
-    param([string]$Path, [uint16]$ExpectedMachine, [string]$Label)
-    $fs = [System.IO.File]::OpenRead($Path)
-    try {
-        if ($fs.Length -lt 64) { throw "$Label is too small to be a valid PE executable." }
-        $hdr = [byte[]]::new(64)
-        $read = $fs.Read($hdr, 0, 64)
-        if ($read -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
-            throw "$Label does not have a valid MZ executable header."
-        }
-        $peOff = [BitConverter]::ToInt32($hdr, 0x3C)
-        if ($peOff -lt 64 -or $peOff -gt ($fs.Length - 6)) {
-            throw "$Label has an invalid PE header offset ($peOff)."
-        }
-        [void]$fs.Seek($peOff, [System.IO.SeekOrigin]::Begin)
-        $pe = [byte[]]::new(6)
-        $peRead = $fs.Read($pe, 0, 6)
-        if ($peRead -lt 6 -or $pe[0] -ne 0x50 -or $pe[1] -ne 0x45 -or $pe[2] -ne 0 -or $pe[3] -ne 0) {
-            throw "$Label does not have a valid PE signature."
-        }
-        $machine = [BitConverter]::ToUInt16($pe, 4)
-        if ($machine -ne $ExpectedMachine) {
-            throw ("{0} architecture mismatch: expected PE machine 0x{1:X4}, got 0x{2:X4}." -f $Label, $ExpectedMachine, $machine)
-        }
-    } finally {
-        $fs.Dispose()
-    }
-}
-
-function Test-FgdHeaderHasAsn {
-    param([string]$Path)
-    if (-not (Test-Path $Path)) { return $false }
-    $fs = [System.IO.File]::OpenRead($Path)
-    try {
-        if ($fs.Length -lt 64) { return $false }
-        $h = [byte[]]::new(64)
-        if ($fs.Read($h, 0, 64) -lt 64) { return $false }
-        if ($h[0] -ne 0x46 -or $h[1] -ne 0x47 -or $h[2] -ne 0x44) { return $false }
-        if ($h[3] -lt 2) { return $false }
-        $flags = [BitConverter]::ToUInt32($h, 4)
-        $decl = [BitConverter]::ToUInt64($h, 32)
-        $asnOff = [BitConverter]::ToUInt64($h, 52)
-        $asnLen = [BitConverter]::ToUInt32($h, 60)
-        if ($decl -ne [uint64]$fs.Length) { return $false }
-        if (($flags -band [uint32]1) -eq 0) { return $false }
-        return ($asnOff -ge 64) -and ($asnLen -ge 32) -and ($asnOff -le $decl) -and ($asnLen -le ($decl - $asnOff))
-    } finally {
-        $fs.Dispose()
-    }
-}
 
 function Resolve-LocalFletchSourceDir {
     param([string]$ExplicitDir)
@@ -163,7 +94,6 @@ function Update-BinManifestFletchEntry {
         [string]$FletchSha256,
         [string]$SourceLabel
     )
-    $manifestPath = Join-Path $BinDir "manifest.json"
     $fletchComp = [ordered]@{
         type = "application"
         name = "fletch"
@@ -174,52 +104,12 @@ function Update-BinManifestFletchEntry {
         assetSha256 = $FletchSha256
         binaryPath = "fletch/fletch.exe"
     }
-
-    $mergedComponents = @($fletchComp)
-    if (Test-Path $manifestPath) {
-        try {
-            $existing = Get-Content -Path $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($oldComp in @($existing.components)) {
-                if (-not $oldComp -or -not $oldComp.name -or $oldComp.name -eq "fletch") { continue }
-                $isLegacyMihomo = ($oldComp.name -eq "mihomo") -or
-                                  ($oldComp.name -like "meta-rules-dat*") -or
-                                  ($oldComp.PSObject.Properties["binaryPath"] -and ([string]$oldComp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
-                if ($isLegacyMihomo) { continue }
-                $relBin = if ($oldComp.PSObject.Properties["binaryPath"]) { [string]$oldComp.binaryPath } else { "" }
-                if (-not [string]::IsNullOrWhiteSpace($relBin)) {
-                    $absBin = Join-Path $BinDir ($relBin -replace '/', '\')
-                    if (-not (Test-Path $absBin)) { continue }
-                }
-                $mergedComponents += $oldComp
-            }
-        } catch { }
-    }
-
-    $fileEntries = @()
-    if (Test-Path $FletchDir) {
-        Get-ChildItem -Path $FletchDir -File | Sort-Object Name | ForEach-Object {
-            $fileEntries += [ordered]@{
-                path = "fletch/$($_.Name)"
-                size = $_.Length
-                sha256 = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            }
-        }
-    }
-
-    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-    $manifestJson = (([ordered]@{
-        schemaVersion = 1
-        components = $mergedComponents
-        files = $fileEntries
-    } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
-    [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
+    Update-DartBinManifest -BinDir $BinDir -NewComponents @($fletchComp) -KnownFileShas @{ "fletch/fletch.exe" = $FletchSha256 }
 }
 
 # Resolve version from Directory.Build.props when not explicitly provided
 if ([string]::IsNullOrWhiteSpace($Version)) {
-    $propsPath = Join-Path $RepoRoot "Directory.Build.props"
-    [xml]$propsXml = Get-Content -Path $propsPath -Raw -Encoding UTF8
-    $Version = $propsXml.Project.PropertyGroup.Version.Trim()
+    $Version = Get-DartRepoVersion -RepoRoot $RepoRoot
 }
 $Version = $Version.TrimStart('v')
 if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -306,7 +196,7 @@ if ($BuildFletch) {
 if (-not (Test-Path $FletchExe)) {
     throw "Bundled Fletch core not found: $FletchExe. Omit -SkipFetchCore to download latest GitHub Release, or pass -BuildFletch to compile locally."
 }
-Assert-PeMachine -Path $FletchExe -ExpectedMachine $expectedPeMachine -Label "Bundled fletch.exe ($fletchArch)"
+Assert-DartPeMachine -Path $FletchExe -ExpectedMachine $expectedPeMachine -Label "Bundled fletch.exe ($fletchArch)"
 
 if ($canExecTarget) {
     $fletchVerLines = @(& $FletchExe --version 2>&1)
@@ -401,7 +291,7 @@ if ($fetchedViaScript -and (-not $needBuildFgd)) {
             }
         }
     } else {
-        $fgdHasAsn = Test-FgdHeaderHasAsn -Path $FletchFgd
+        $fgdHasAsn = Test-DartFgdHeaderHasAsn -Path $FletchFgd
         if ($fgdHasAsn) {
             $fgdVerified = $true
         } else {
@@ -438,7 +328,7 @@ if (-not $fgdVerified) {
             throw "Bundled fletch.fgd failed integrity check (exit=$finalInspectCode, requires has_asn=true). Run scripts/build-fgd.ps1 -Download to refresh."
         }
     } else {
-        if (-not (Test-FgdHeaderHasAsn -Path $FletchFgd)) {
+        if (-not (Test-DartFgdHeaderHasAsn -Path $FletchFgd)) {
             throw "Bundled fletch.fgd failed binary header check (requires FGD v2+ with has_asn=true)."
         }
     }
@@ -785,11 +675,7 @@ try {
                 $parsedManifest = Get-Content -Path $manifestSrc -Raw -Encoding UTF8 | ConvertFrom-Json
                 $filteredComponents = @()
                 foreach ($comp in @($parsedManifest.components)) {
-                    if (-not $comp) { continue }
-                    $isMihomoComp = ($comp.name -eq "mihomo") -or
-                                    ($comp.name -like "meta-rules-dat*") -or
-                                    ($comp.PSObject.Properties["binaryPath"] -and ([string]$comp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
-                    if (-not $isMihomoComp) {
+                    if (-not (Test-IsRetiredDartComponent $comp)) {
                         if ($signingEnabled -and $comp.name -eq "fletch" -and -not [string]::IsNullOrWhiteSpace($fletchSha256)) {
                             $comp.assetSha256 = $fletchSha256
                         }

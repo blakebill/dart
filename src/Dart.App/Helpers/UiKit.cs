@@ -7,6 +7,7 @@ using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -265,13 +266,30 @@ public static class UiKit {
             "indigo" => (C(0xFFA5B4FCu, 0xFF4338CAu), C(0x22A5B4FCu, 0x184338CAu)),
             _ => (C(0xFFCBD5E1u, 0xFF475569u), C(0x2094A3B8u, 0x1864748Bu)) };
     }
-    public static Border MakeBadge(string text, string status = "neutral") {
-        var (fg, bg) = GetBadgeColors(status);
-        return new() { CornerRadius = new(4), Padding = new(6, 1.5, 6, 1.5), VerticalAlignment = VAlign.Center,
-            Background = BrushOf(bg), BorderBrush = IsHighContrast ? Pal[3] : null, BorderThickness = new(IsHighContrast ? 1 : 0),
-            Child = new TextBlock { Text = text, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = BrushOf(fg),
-                TextTrimming = TextTrimming.CharacterEllipsis } };
+    internal static readonly (string Key, string Zh, string En)[] RuleTargetOptions =
+        [("proxy", "代理", "Proxy"), ("direct", "直连", "Direct"), ("reject", "拒绝", "Reject")];
+    internal static bool TryApplyMicaBackdrop(Window window, Action<Exception>? onError = null) {
+        try {
+            var useMica = MicaController.IsSupported()
+                && Win32Native.GetSystemMetrics(Win32Native.SM_REMOTESESSION) == 0;
+            if (useMica) {
+                if (window.SystemBackdrop is not MicaBackdrop)
+                    window.SystemBackdrop = new MicaBackdrop { Kind = MicaKind.Base };
+                return true;
+            }
+            if (window.SystemBackdrop != null) window.SystemBackdrop = null;
+        } catch (Exception ex) {
+            window.SystemBackdrop = null;
+            onError?.Invoke(ex);
+        }
+        return false;
     }
+    internal static void TryApplyWindowIcon(AppWindow? appWindow) {
+        if (appWindow == null) return;
+        var ico = Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico");
+        if (File.Exists(ico)) appWindow.SetIcon(ico);
+    }
+    public static FrameworkElement MakeBadge(string text, string status = "neutral") => new BadgeSlot(text, status);
     public static FontIcon FluentIcon(string glyph, double size = 16) => new() { Glyph = glyph, FontSize = size, FontFamily = IconFontFamily };
     public static string StripLeadingFlagRunes(string? raw) {
         if (string.IsNullOrWhiteSpace(raw)) return "";

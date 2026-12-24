@@ -13,7 +13,7 @@
     </Grid.KeyboardAccelerators>
     <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
 
-    <TitleBar x:Name="AppTitleBar" AutomationProperties.AutomationId="AppTitleBar" Title="Dart Network Control" Subtitle="v3.0.0"
+    <TitleBar x:Name="AppTitleBar" AutomationProperties.AutomationId="AppTitleBar" Title="Dart Network Control" Subtitle="v3.3.0"
       IsBackButtonVisible="True" IsBackButtonEnabled="False" BackRequested="OnTitleBarBackRequested"
       IsPaneToggleButtonVisible="True" PaneToggleRequested="OnTitleBarPaneToggleRequested">
       <TitleBar.IconSource><ImageIconSource ImageSource="ms-appx:///Assets/app-icon.png" /></TitleBar.IconSource>

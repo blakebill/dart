@@ -11,26 +11,13 @@ param(
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 $ProgressPreference = "SilentlyContinue"
+. (Join-Path $PSScriptRoot "_common.ps1")
 
-$hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -ieq "ARM64")
-$hostArch = $hostIsArm64 ? "arm64" : "x64"
-$rawArch = -not [string]::IsNullOrWhiteSpace($Arch) ? $Arch.Trim().ToLowerInvariant() : $hostArch
-switch ($rawArch) {
-    { $_ -in @("x64", "amd64", "x86_64", "win-x64") } {
-        $archNorm = "x64"
-        $fletchArch = "amd64"
-        $expectedPeMachine = [uint16]0x8664
-    }
-    { $_ -in @("arm64", "aarch64", "win-arm64") } {
-        $archNorm = "arm64"
-        $fletchArch = "arm64"
-        $expectedPeMachine = [uint16]0xAA64
-    }
-    default {
-        throw "Unsupported architecture '$Arch'. Supported values: x64 (amd64) or arm64 (aarch64)."
-    }
-}
-$canExecTarget = ($archNorm -eq $hostArch) -or ($hostArch -eq "arm64")
+$archInfo = Resolve-DartTargetArch -Arch $Arch
+$hostArch = $archInfo.HostArch
+$fletchArch = $archInfo.FletchArch
+$expectedPeMachine = $archInfo.ExpectedPeMachine
+$canExecTarget = $archInfo.CanExecTarget
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $BinDir = Join-Path $RepoRoot "bin"
 $FletchDir = Join-Path $BinDir "fletch"
@@ -40,92 +27,6 @@ $effectiveToken = -not [string]::IsNullOrWhiteSpace($GitHubToken) ? $GitHubToken
 $Headers = @{ "User-Agent" = "dart-build" }
 if (-not [string]::IsNullOrWhiteSpace($effectiveToken)) { $Headers["Authorization"] = "Bearer $effectiveToken" }
 
-function Get-Sha256FromSumsAsset($release, $assetName) {
-    if (-not $release -or -not $release.assets) { return $null }
-    $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" -or $_.name -eq "SHA256SUMS" } | Select-Object -First 1
-    if (-not $sumsAsset) { return $null }
-    try {
-        $resp = Invoke-WebRequest -Uri $sumsAsset.browser_download_url -Headers @{ "User-Agent" = "dart-build" }
-        foreach ($line in ([string]$resp.Content -split "`r?`n")) {
-            $trimmed = $line.Trim()
-            if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
-                $name = $Matches[2].Trim()
-                if ($name -eq $assetName -or (Split-Path -Leaf $name) -eq $assetName) {
-                    return $Matches[1].ToLowerInvariant()
-                }
-            }
-        }
-    } catch { }
-    return $null
-}
-
-function Get-AssetSha256($asset, $release = $null) {
-    if ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
-        return $Matches[1].ToLowerInvariant()
-    }
-    $fromSums = Get-Sha256FromSumsAsset $release $asset.name
-    if (-not [string]::IsNullOrWhiteSpace($fromSums)) {
-        return $fromSums
-    }
-    throw "Release asset $($asset.name) has no trusted SHA-256 digest."
-}
-
-function Assert-Sha256($path, $expected) {
-    $actual = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $expected.ToLowerInvariant()) {
-        throw "SHA-256 mismatch for $(Split-Path -Leaf $path): expected $expected, got $actual"
-    }
-}
-
-function Assert-PeMachine([string]$Path, [uint16]$ExpectedMachine, [string]$Label) {
-    $fs = [System.IO.File]::OpenRead($Path)
-    try {
-        if ($fs.Length -lt 64) { throw "$Label is too small to be a valid PE executable." }
-        $hdr = [byte[]]::new(64)
-        $read = $fs.Read($hdr, 0, 64)
-        if ($read -lt 64 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
-            throw "$Label does not have a valid MZ executable header."
-        }
-        $peOff = [BitConverter]::ToInt32($hdr, 0x3C)
-        if ($peOff -lt 64 -or $peOff -gt ($fs.Length - 6)) {
-            throw "$Label has an invalid PE header offset ($peOff)."
-        }
-        [void]$fs.Seek($peOff, [System.IO.SeekOrigin]::Begin)
-        $pe = [byte[]]::new(6)
-        $peRead = $fs.Read($pe, 0, 6)
-        if ($peRead -lt 6 -or $pe[0] -ne 0x50 -or $pe[1] -ne 0x45 -or $pe[2] -ne 0 -or $pe[3] -ne 0) {
-            throw "$Label does not have a valid PE signature."
-        }
-        $machine = [BitConverter]::ToUInt16($pe, 4)
-        if ($machine -ne $ExpectedMachine) {
-            throw ("{0} architecture mismatch: expected PE machine 0x{1:X4}, got 0x{2:X4}." -f $Label, $ExpectedMachine, $machine)
-        }
-    } finally {
-        $fs.Dispose()
-    }
-}
-
-function Test-FgdHeaderHasAsn([string]$Path) {
-    if (-not (Test-Path $Path)) { return $false }
-    $fs = [System.IO.File]::OpenRead($Path)
-    try {
-        if ($fs.Length -lt 64) { return $false }
-        $h = [byte[]]::new(64)
-        if ($fs.Read($h, 0, 64) -lt 64) { return $false }
-        if ($h[0] -ne 0x46 -or $h[1] -ne 0x47 -or $h[2] -ne 0x44) { return $false }
-        if ($h[3] -lt 2) { return $false }
-        $flags = [BitConverter]::ToUInt32($h, 4)
-        $decl = [BitConverter]::ToUInt64($h, 32)
-        $asnOff = [BitConverter]::ToUInt64($h, 52)
-        $asnLen = [BitConverter]::ToUInt32($h, 60)
-        if ($decl -ne [uint64]$fs.Length) { return $false }
-        if (($flags -band [uint32]1) -eq 0) { return $false }
-        return ($asnOff -ge 64) -and ($asnLen -ge 32) -and ($asnOff -le $decl) -and ($asnLen -le ($decl - $asnOff))
-    } finally {
-        $fs.Dispose()
-    }
-}
-
 function Get-ManifestComponent($manifest, [string]$Name) {
     if (-not $manifest -or -not $manifest.components) { return $null }
     return ($manifest.components | Where-Object { $_ -and $_.name -eq $Name } | Select-Object -First 1)
@@ -134,23 +35,6 @@ function Get-ManifestComponent($manifest, [string]$Name) {
 function Get-ManifestFileEntry($manifest, [string]$RelPath) {
     if (-not $manifest -or -not $manifest.files) { return $null }
     return ($manifest.files | Where-Object { $_ -and $_.path -eq $RelPath } | Select-Object -First 1)
-}
-
-function Invoke-GitHubJson([string]$Uri) {
-    try {
-        return Invoke-RestMethod -Uri $Uri -Headers $Headers
-    } catch {
-        $statusCode = $null
-        if ($_.Exception.Response) {
-            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { }
-        }
-        $isAuthScopeErr = ($statusCode -in @(401, 403, 404)) -or ($_.Exception.Message -match '\b(401|403|404)\b')
-        if ($Headers.ContainsKey("Authorization") -and $isAuthScopeErr) {
-            Write-Warning "Authenticated GitHub API call to $Uri returned HTTP $statusCode; retrying unauthenticated for public repository..."
-            return Invoke-RestMethod -Uri $Uri -Headers @{ "User-Agent" = "dart-build" }
-        }
-        throw
-    }
 }
 
 $stageDir = Join-Path $BinDir ".stage-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
@@ -176,7 +60,7 @@ try {
     $selectedFletch = $null
     if ([string]::IsNullOrWhiteSpace($reqFletch)) {
         try {
-            $latestRel = Invoke-GitHubJson "https://api.github.com/repos/$FletchRepo/releases/latest"
+            $latestRel = Invoke-DartGitHubJson -Uri "https://api.github.com/repos/$FletchRepo/releases/latest" -Headers $Headers
             if ($latestRel -and (-not $latestRel.draft) -and (-not $latestRel.prerelease) -and ($latestRel.tag_name -match '^v?\d+\.\d+\.\d+$')) {
                 $candVer = $latestRel.tag_name.TrimStart('v')
                 $candZip = "fletch-windows-$fletchArch-v$candVer.zip"
@@ -190,7 +74,7 @@ try {
         }
     }
     if (-not $selectedFletch) {
-        $fletchReleases = Invoke-GitHubJson "https://api.github.com/repos/$FletchRepo/releases?per_page=50"
+        $fletchReleases = Invoke-DartGitHubJson -Uri "https://api.github.com/repos/$FletchRepo/releases?per_page=50" -Headers $Headers
         $selectedFletch = $fletchReleases | Where-Object {
             if ($_.draft -or $_.prerelease -or ($_.tag_name -notmatch '^v?\d+\.\d+\.\d+$')) { return $false }
             if ([string]::IsNullOrWhiteSpace($reqFletch)) { return $true }
@@ -212,7 +96,7 @@ try {
         throw "Asset $fletchZipName not found in $FletchRepo release $($selectedFletch.tag_name)."
     }
 
-    $fletchSha = Get-AssetSha256 $fletchZipAsset $selectedFletch
+    $fletchSha = Get-DartReleaseAssetSha256 -Asset $fletchZipAsset -Release $selectedFletch
     $fletchStage = Join-Path $stageDir "fletch"
     $fletchTarget = Join-Path $FletchDir "fletch.exe"
     $fletchExecForGeo = $fletchTarget
@@ -234,7 +118,7 @@ try {
                 $candExeSha = (Get-FileHash -Path $fletchTarget -Algorithm SHA256).Hash.ToLowerInvariant()
                 if ($candExeSha -ieq [string]$prevFletchFile.sha256) {
                     try {
-                        Assert-PeMachine -Path $fletchTarget -ExpectedMachine $expectedPeMachine -Label "Cached fletch.exe ($fletchArch)"
+                        Assert-DartPeMachine -Path $fletchTarget -ExpectedMachine $expectedPeMachine -Label "Cached fletch.exe ($fletchArch)"
                         if ($canExecTarget) {
                             $fletchVerOut = @(& $fletchTarget --version 2>&1)
                             $fletchVerCode = $LASTEXITCODE
@@ -264,7 +148,7 @@ try {
 
         Write-Host "Downloading $fletchZipName..."
         Invoke-WebRequest -Uri $fletchZipAsset.browser_download_url -OutFile $fletchZipPath -Headers @{ "User-Agent" = "dart-build" }
-        Assert-Sha256 $fletchZipPath $fletchSha
+        Assert-DartFileSha256 -Path $fletchZipPath -Expected $fletchSha
 
         [System.IO.Compression.ZipFile]::ExtractToDirectory($fletchZipPath, $fletchStage)
         $fletchExeFile = Get-ChildItem -Path $fletchStage -Filter "fletch*.exe" -Recurse | Select-Object -First 1
@@ -273,7 +157,7 @@ try {
         }
 
         Copy-Item $fletchExeFile.FullName $fletchTarget -Force
-        Assert-PeMachine -Path $fletchTarget -ExpectedMachine $expectedPeMachine -Label "Extracted fletch.exe ($fletchArch)"
+        Assert-DartPeMachine -Path $fletchTarget -ExpectedMachine $expectedPeMachine -Label "Extracted fletch.exe ($fletchArch)"
 
         if ($canExecTarget) {
             $fletchVerOut = @(& $fletchTarget --version 2>&1)
@@ -304,12 +188,12 @@ try {
     # Fetch prebuilt unified 4-in-1 fletch.fgd.zst from blakebill/fletch-rules
     try {
         Write-Host "Resolving $FletchRulesRepo release for Fletch GeoData..."
-        $rulesRel = Invoke-GitHubJson "https://api.github.com/repos/$FletchRulesRepo/releases/latest"
+        $rulesRel = Invoke-DartGitHubJson -Uri "https://api.github.com/repos/$FletchRulesRepo/releases/latest" -Headers $Headers
         $zstAsset = $rulesRel.assets | Where-Object { $_.name -eq "fletch.fgd.zst" } | Select-Object -First 1
         if (-not $zstAsset) {
             throw "Release $($rulesRel.tag_name) in $FletchRulesRepo is missing fletch.fgd.zst."
         }
-        $zstSha = Get-AssetSha256 $zstAsset $rulesRel
+        $zstSha = Get-DartReleaseAssetSha256 -Asset $zstAsset -Release $rulesRel
         $fgdOut = Join-Path $FletchDir "fletch.fgd"
         $fgdFileSha = ""
         $fgdCacheHit = $false
@@ -334,7 +218,7 @@ try {
                                 $fgdCacheHit = $true
                             }
                         } else {
-                            if (Test-FgdHeaderHasAsn -Path $fgdOut) {
+                            if (Test-DartFgdHeaderHasAsn -Path $fgdOut) {
                                 $fgdFileSha = $candFgdSha
                                 $fgdCacheHit = $true
                             }
@@ -355,17 +239,17 @@ try {
                 if (-not $hostZipAsset) {
                     throw "Host helper asset $hostZipName not found in $FletchRepo release $($selectedFletch.tag_name) for cross-arch fletch.fgd unpack."
                 }
-                $hostSha = Get-AssetSha256 $hostZipAsset $selectedFletch
+                $hostSha = Get-DartReleaseAssetSha256 -Asset $hostZipAsset -Release $selectedFletch
                 $hostStage = Join-Path $stageDir "host-fletch"
                 New-Item -ItemType Directory -Force -Path $hostStage | Out-Null
                 $hostZipPath = Join-Path $hostStage $hostZipName
                 Write-Host "Downloading host helper $hostZipName for cross-arch GeoData unpack..."
                 Invoke-WebRequest -Uri $hostZipAsset.browser_download_url -OutFile $hostZipPath -Headers @{ "User-Agent" = "dart-build" }
-                Assert-Sha256 $hostZipPath $hostSha
+                Assert-DartFileSha256 -Path $hostZipPath -Expected $hostSha
                 [System.IO.Compression.ZipFile]::ExtractToDirectory($hostZipPath, $hostStage)
                 $hostExeFile = Get-ChildItem -Path $hostStage -Filter "fletch*.exe" -Recurse | Select-Object -First 1
                 if (-not $hostExeFile) { throw "Host helper fletch.exe not found inside $hostZipName." }
-                Assert-PeMachine -Path $hostExeFile.FullName -ExpectedMachine $hostPeMachine -Label "Host helper fletch.exe"
+                Assert-DartPeMachine -Path $hostExeFile.FullName -ExpectedMachine $hostPeMachine -Label "Host helper fletch.exe"
                 $fletchExecForGeo = $hostExeFile.FullName
             }
 
@@ -373,7 +257,7 @@ try {
             $zstPath = Join-Path $fletchStage "fletch.fgd.zst"
             Write-Host "Downloading fletch.fgd.zst ($($rulesRel.tag_name))..."
             Invoke-WebRequest -Uri $zstAsset.browser_download_url -OutFile $zstPath -Headers @{ "User-Agent" = "dart-build" }
-            Assert-Sha256 $zstPath $zstSha
+            Assert-DartFileSha256 -Path $zstPath -Expected $zstSha
             $unpackLines = @(& $fletchExecForGeo geodata unpack $zstPath -o $fgdOut 2>&1)
             $unpackCode = $LASTEXITCODE
             if ($unpackLines) { Write-Host ($unpackLines -join "`n") }
@@ -407,64 +291,7 @@ try {
     }
 
     if ($components.Count -gt 0) {
-        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-        $updatedNames = @{}
-        foreach ($c in $components) {
-            $updatedNames[$c.name] = $true
-        }
-
-        $mergedComponents = @()
-        foreach ($c in $components) {
-            $mergedComponents += $c
-        }
-
-        if ($existingManifest) {
-            try {
-                foreach ($oldComp in @($existingManifest.components)) {
-                    if (-not $oldComp -or -not $oldComp.name -or $updatedNames.ContainsKey($oldComp.name)) {
-                        continue
-                    }
-                    $isLegacyMihomo = ($oldComp.name -eq "mihomo") -or
-                                      ($oldComp.name -like "meta-rules-dat*") -or
-                                      ($oldComp.PSObject.Properties["binaryPath"] -and ([string]$oldComp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
-                    if ($isLegacyMihomo) {
-                        continue
-                    }
-                    $relBin = if ($oldComp.PSObject.Properties["binaryPath"]) { [string]$oldComp.binaryPath } else { "" }
-                    if (-not [string]::IsNullOrWhiteSpace($relBin)) {
-                        $absBin = Join-Path $BinDir ($relBin -replace '/', '\')
-                        if (-not (Test-Path $absBin)) { continue }
-                    }
-                    $mergedComponents += $oldComp
-                }
-            } catch {
-                Write-Warning "Failed to merge existing manifest.json; regenerating fresh manifest."
-            }
-        }
-
-        $fileEntries = @()
-        if (Test-Path $FletchDir) {
-            Get-ChildItem -Path $FletchDir -File | Sort-Object Name | ForEach-Object {
-                $relPath = "fletch/$($_.Name)"
-                $entrySha = if ($knownFileShas.ContainsKey($relPath) -and (-not [string]::IsNullOrWhiteSpace($knownFileShas[$relPath]))) {
-                    $knownFileShas[$relPath]
-                } else {
-                    (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-                }
-                $fileEntries += [ordered]@{
-                    path = $relPath
-                    size = $_.Length
-                    sha256 = $entrySha
-                }
-            }
-        }
-
-        $manifestJson = (([ordered]@{
-            schemaVersion = 1
-            components = $mergedComponents
-            files = $fileEntries
-        } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
-        [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
+        Update-DartBinManifest -BinDir $BinDir -NewComponents $components -KnownFileShas $knownFileShas -ExistingManifest $existingManifest
     }
 } finally {
     if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue }

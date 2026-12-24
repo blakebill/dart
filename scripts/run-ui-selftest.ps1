@@ -8,24 +8,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
+. (Join-Path $PSScriptRoot "_common.ps1")
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
-$hostIsArm64 = ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") -or ($env:PROCESSOR_ARCHITEW6432 -ieq "ARM64")
-$hostArch = $hostIsArm64 ? "arm64" : "x64"
-$rawArch = -not [string]::IsNullOrWhiteSpace($Arch) ? $Arch.Trim().ToLowerInvariant() : $hostArch
-switch ($rawArch) {
-    { $_ -in @("x64", "amd64", "x86_64", "win-x64") } {
-        $msbuildPlatform = "x64"
-        $rid = "win-x64"
-    }
-    { $_ -in @("arm64", "aarch64", "win-arm64") } {
-        $msbuildPlatform = "ARM64"
-        $rid = "win-arm64"
-    }
-    default {
-        throw "Unsupported architecture '$Arch'. Supported values: x64 or arm64."
-    }
-}
+$archInfo = Resolve-DartTargetArch -Arch $Arch
+$msbuildPlatform = $archInfo.MsbuildPlatform
+$rid = $archInfo.Rid
 
 if ([string]::IsNullOrWhiteSpace($ExePath)) {
     if (-not $NoBuild) {

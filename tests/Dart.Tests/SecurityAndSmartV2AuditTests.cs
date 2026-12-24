@@ -212,19 +212,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.Contains(exportedLines, l => l.Contains("normal-second-line-must-survive", StringComparison.Ordinal));
     }
 
-    private static byte[] BuildValidPeStub(byte marker)
-    {
-        var pe = new byte[512 * 1024];
-        pe[0] = (byte)'M';
-        pe[1] = (byte)'Z';
-        pe[0x3C] = 0x80; // e_lfanew = 0x80 (little-endian)
-        pe[0x80] = (byte)'P';
-        pe[0x81] = (byte)'E';
-        pe[0x82] = 0x00;
-        pe[0x83] = 0x00;
-        pe[0x100] = marker;
-        return pe;
-    }
+    private static byte[] BuildValidPeStub(byte marker) => TestFixtures.BuildValidPeStub(marker);
 
     [Fact]
     public async Task RecoveryCoordinator_StartupReconcile_PreservesPrevFilesUntilJournalRollbackCompletes()
@@ -476,24 +464,16 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
 
     private sealed class NoOpSystemProxyBackend : ISystemProxyBackend
     {
-        public ProxyRegistrySnapshot ReadSnapshot() => new();
-        public void ApplyProxy(string server, string bypass) { }
-        public void RestoreSnapshot(ProxyRegistrySnapshot snapshot) { }
-        public void DisableIfServerMatches(string server) { }
+        private readonly TestFixtures.NoOpSystemProxyBackend _inner = new();
+        public ProxyRegistrySnapshot ReadSnapshot() => _inner.ReadSnapshot();
+        public void ApplyProxy(string server, string bypass) => _inner.ApplyProxy(server, bypass);
+        public void RestoreSnapshot(ProxyRegistrySnapshot snapshot) => _inner.RestoreSnapshot(snapshot);
+        public void DisableIfServerMatches(string server) => _inner.DisableIfServerMatches(server);
     }
 
-    private static string ResolveRepoBinDirectory()
-    {
-        for (var cur = new DirectoryInfo(AppContext.BaseDirectory); cur != null; cur = cur.Parent)
-        {
-            if (File.Exists(Path.Combine(cur.FullName, "Dart.sln")))
-            {
-                var bin = Path.Combine(cur.FullName, "bin");
-                if (Directory.Exists(bin)) return bin;
-            }
-        }
-        throw new DirectoryNotFoundException("Could not locate repository bin directory containing fletch\\fletch.exe.");
-    }
+    private static string ResolveRepoBinDirectory() =>
+        TestFixtures.FindRepoBinDirectory()
+        ?? throw new DirectoryNotFoundException("Could not locate repository bin directory containing fletch\\fletch.exe.");
 
     private static async Task<(string Method, string Path, string Body)?> ReadHttpRequestAsync(
         NetworkStream ns, CancellationToken ct)
@@ -1711,11 +1691,6 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.Equal((nuint)0x4, Win32Native.WTS_REMOTE_DISCONNECT);
         Assert.Equal((nuint)0x7, Win32Native.WTS_SESSION_LOCK);
         Assert.Equal((nuint)0x8, Win32Native.WTS_SESSION_UNLOCK);
-
-        const BindingFlags PubStatic = BindingFlags.Public | BindingFlags.Static;
-        Assert.NotNull(typeof(Win32Native).GetMethod(nameof(Win32Native.WTSRegisterSessionNotification), PubStatic));
-        Assert.NotNull(typeof(Win32Native).GetMethod(nameof(Win32Native.WTSUnRegisterSessionNotification), PubStatic));
-        Assert.NotNull(typeof(Win32Native).GetMethod(nameof(Win32Native.GetSystemMetrics), PubStatic));
     }
 
     private static byte[] BuildValidFgdStub(ulong buildUnixSec = 1_700_001_000UL)

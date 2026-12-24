@@ -1,0 +1,23 @@
+<Project>
+  <Target Name="GenerateDartBuildInfo" BeforeTargets="CoreCompile"
+          Condition="'$(DartBuildInfoNamespace)' != '' and '$(DartBuildInfoClass)' != ''">
+    <PropertyGroup>
+      <_DartBuildInfoFile>$(IntermediateOutputPath)$(DartBuildInfoClass).g.cs</_DartBuildInfoFile>
+      <_DartBuildVersion>$(Version)</_DartBuildVersion>
+      <_DartBuildVersion Condition="'$(_DartBuildVersion)' == ''">3.3.0</_DartBuildVersion>
+    </PropertyGroup>
+    <ItemGroup>
+      <_DartBuildInfoLines Include="// &lt;auto-generated /&gt;" />
+      <_DartBuildInfoLines Include="namespace $(DartBuildInfoNamespace)%3B" />
+      <_DartBuildInfoLines Include="internal static class $(DartBuildInfoClass)" />
+      <_DartBuildInfoLines Include="{" />
+      <_DartBuildInfoLines Include="    public const string Version = &quot;$(_DartBuildVersion)&quot;%3B" />
+      <_DartBuildInfoLines Include="}" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_DartBuildInfoFile)" Lines="@(_DartBuildInfoLines)" Overwrite="true" WriteOnlyWhenDifferent="true" Encoding="UTF-8" />
+    <ItemGroup>
+      <Compile Include="$(_DartBuildInfoFile)" />
+      <FileWrites Include="$(_DartBuildInfoFile)" />
+    </ItemGroup>
+  </Target>
+</Project>

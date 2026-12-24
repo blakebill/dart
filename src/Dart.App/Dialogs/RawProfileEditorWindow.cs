@@ -119,10 +119,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
         nint ownerHwnd, string title, string initialRaw, bool isDark, bool isEn, Func<string, Task<string?>> onSaveAsync,
         string? saveButtonText = null, string? footerHint = null) {
         (_ownerHwnd, _isEn, _onSaveAsync) = (ownerHwnd, isEn, onSaveAsync);
-        TryIgnore(() => {
-            if (MicaController.IsSupported() && W32.GetSystemMetrics(W32.SM_REMOTESESSION) == 0)
-                SystemBackdrop = new MicaBackdrop { Kind = MicaKind.Base };
-        });
+        TryIgnore(() => TryApplyMicaBackdrop(this));
         (Title, ExtendsContentIntoTitleBar) = (title, true);
         _lines = [.. SubSvc.NormalizeEditorLineEndings(initialRaw).Split('\n')];
         if (_lines.Count == 0) _lines.Add("");
@@ -298,7 +295,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
         AppWindow.Closing += OnAppWindowClosing;
         TryIgnore(() => {
             AppWindow.Title = title;
-            if (Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico") is var ico && File.Exists(ico)) AppWindow.SetIcon(ico);
+            TryApplyWindowIcon(AppWindow);
             if (AppWindow.Presenter is OverlappedPresenter p) (p.IsResizable, p.IsMaximizable, p.IsMinimizable) = (true, true, false);
             ApplyTitleBarButtonColors(AppWindow, isDark);
             static double ScaleOf(nint h) => Max(96u, h != 0 ? W32.GetDpiForWindow(h) : W32.GetDpiForSystem()) / 96.0;

@@ -73,7 +73,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: bin
-          key: fletch-bin-${{ matrix.fletch_arch }}-${{ hashFiles('Directory.Build.props', 'scripts/fetch-core.ps1', 'scripts/build-fgd.ps1') }}
+          key: fletch-bin-${{ matrix.fletch_arch }}-${{ hashFiles('Directory.Build.props', 'scripts/_common.ps1', 'scripts/fetch-core.ps1', 'scripts/build-fgd.ps1') }}
           restore-keys: |
             fletch-bin-${{ matrix.fletch_arch }}-
 

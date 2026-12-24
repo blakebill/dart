@@ -1,4 +1,4 @@
-name: Verify Fletch GeoData (.fgd.zst) from Raw Sources
+name: Verify Fletch GeoData (fletch.fgd)
 
 on:
   workflow_dispatch:

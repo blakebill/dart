@@ -647,16 +647,8 @@ public sealed partial class MainWindow : Window {
         _hwnd != 0 && !(checkPreHide && (_wasMaximizedBeforeHide || _wasArrangedBeforeHide)) &&
         !W32.IsZoomed(_hwnd) && !W32.IsIconic(_hwnd) && !W32.TryIsWindowArranged(_hwnd) &&
         AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored };
-    private void ApplySafeSystemBackdrop() {
-        try {
-            var useMica = MicaController.IsSupported() && W32.GetSystemMetrics(W32.SM_REMOTESESSION) == 0;
-            if (useMica) {
-                if (SystemBackdrop is not MicaBackdrop) SystemBackdrop = new MicaBackdrop { Kind = MicaKind.Base };
-            } else if (SystemBackdrop != null) SystemBackdrop = null;
-        } catch (Exception ex) {
-            SystemBackdrop = null; _ctrl.Core.AppendGuiLog($"SystemBackdrop update skipped: {ex.Message}");
-        }
-    }
+    private void ApplySafeSystemBackdrop() =>
+        UiKit.TryApplyMicaBackdrop(this, ex => _ctrl.Core.AppendGuiLog($"SystemBackdrop update skipped: {ex.Message}"));
     private bool SyncRasterizationScale(XamlRoot? xamlRoot) {
         if (xamlRoot == null || Abs(xamlRoot.RasterizationScale - _lastRasterizationScale) <= 0.005) return false;
         _lastRasterizationScale = xamlRoot.RasterizationScale; return true;
@@ -688,7 +680,7 @@ public sealed partial class MainWindow : Window {
         if (_hwnd != 0 && !_wtsRegistered)
             _wtsRegistered = W32.WTSRegisterSessionNotification(_hwnd, W32.NOTIFY_FOR_THIS_SESSION);
         AppWindow.Title = AppConstants.AppName;
-        if (Path.Combine(AppContext.BaseDirectory, "Assets", "icon.ico") is var ico && File.Exists(ico)) AppWindow.SetIcon(ico);
+        UiKit.TryApplyWindowIcon(AppWindow);
         if (!_ctrl.IsCustomDataDirectory && TryLoadWindowBounds(out var sx, out var sy, out var sLw, out var sLh) &&
             DisplayArea.GetFromRect(new(sx, sy, 100, 100), DisplayAreaFallback.Primary) is { } nearest) {
             var work = nearest.WorkArea;

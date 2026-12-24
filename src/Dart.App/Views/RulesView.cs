@@ -23,8 +23,6 @@ namespace Dart.App.Views;
 [Bindable]
 public sealed partial class RulesView : ShellPageBase {
     private const int InitialLiveRuleWindow = 28, LiveRuleExpandStep = 60, MaxLiveRowPool = 28;
-    private static readonly (string Key, string Zh, string En)[] RuleTargetOptions =
-        [("proxy", "代理", "Proxy"), ("direct", "直连", "Direct"), ("reject", "拒绝", "Reject")];
 
     private SelectorBar _tabBar = null!;
     private SelectorBarItem[] _tabItems = null!;

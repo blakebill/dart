@@ -11,6 +11,7 @@ param(
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 $ProgressPreference = "SilentlyContinue"
+. (Join-Path $PSScriptRoot "_common.ps1")
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $FletchExe = -not [string]::IsNullOrWhiteSpace($FletchExePath) ? $FletchExePath : (Join-Path $RepoRoot "bin\fletch\fletch.exe")
 
@@ -25,41 +26,6 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
 $outputDir = Split-Path -Parent $OutputPath
 if (-not [string]::IsNullOrWhiteSpace($outputDir)) {
     New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
-}
-
-function Get-AssetSha256($asset) {
-    if ($asset.digest -and $asset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
-        return $Matches[1].ToLowerInvariant()
-    }
-    return $null
-}
-
-function Get-Sha256FromSumsAsset($release, $assetName) {
-    $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" -or $_.name -eq "SHA256SUMS" } | Select-Object -First 1
-    if (-not $sumsAsset) { return $null }
-    try {
-        $resp = Invoke-WebRequest -Uri $sumsAsset.browser_download_url -Headers @{ "User-Agent" = "dart-build" }
-        foreach ($line in ([string]$resp.Content -split "`r?`n")) {
-            $trimmed = $line.Trim()
-            if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
-                $name = $Matches[2].Trim()
-                if ($name -eq $assetName -or (Split-Path -Leaf $name) -eq $assetName) {
-                    return $Matches[1].ToLowerInvariant()
-                }
-            }
-        }
-    } catch { }
-    return $null
-}
-
-function Assert-Sha256($path, $expected) {
-    if ([string]::IsNullOrWhiteSpace($expected)) {
-        throw "Missing trusted SHA-256 digest for $(Split-Path -Leaf $path)."
-    }
-    $actual = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $expected.ToLowerInvariant()) {
-        throw "SHA-256 mismatch for $(Split-Path -Leaf $path): expected $expected, got $actual"
-    }
 }
 
 function Invoke-FletchNative {
@@ -91,33 +57,15 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($effectiveToken)) { $headers["Authorization"] = "Bearer $effectiveToken" }
 
         Write-Host "Fetching latest $RulesRepo (fletch.fgd.zst)..." -ForegroundColor Yellow
-        $relUri = "https://api.github.com/repos/$RulesRepo/releases/latest"
-        try {
-            $rel = Invoke-RestMethod -Uri $relUri -Headers $headers
-        } catch {
-            $statusCode = $null
-            if ($_.Exception.Response) {
-                try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { }
-            }
-            $isAuthScopeErr = ($statusCode -in @(401, 403, 404)) -or ($_.Exception.Message -match '\b(401|403|404)\b')
-            if ($headers.ContainsKey("Authorization") -and $isAuthScopeErr) {
-                Write-Warning "Authenticated GitHub API call to $relUri returned HTTP $statusCode; retrying unauthenticated for public repository..."
-                $rel = Invoke-RestMethod -Uri $relUri -Headers @{ "User-Agent" = "dart-build" }
-            } else {
-                throw
-            }
-        }
+        $rel = Invoke-DartGitHubJson -Uri "https://api.github.com/repos/$RulesRepo/releases/latest" -Headers $headers
         $zstAsset = $rel.assets | Where-Object { $_.name -eq "fletch.fgd.zst" } | Select-Object -First 1
         if (-not $zstAsset) {
             throw "Release $($rel.tag_name) in $RulesRepo is missing fletch.fgd.zst."
         }
-        $expectedSha = Get-AssetSha256 $zstAsset
-        if ([string]::IsNullOrWhiteSpace($expectedSha)) {
-            $expectedSha = Get-Sha256FromSumsAsset $rel "fletch.fgd.zst"
-        }
+        $expectedSha = Get-DartReleaseAssetSha256 -Asset $zstAsset -Release $rel
         $zstPath = Join-Path $tempDir "fletch.fgd.zst"
         Invoke-WebRequest -Uri $zstAsset.browser_download_url -OutFile $zstPath -Headers @{ "User-Agent" = "dart-build" }
-        Assert-Sha256 $zstPath $expectedSha
+        Assert-DartFileSha256 -Path $zstPath -Expected $expectedSha
         $fgdCompVersion = $rel.tag_name.TrimStart('v')
         $fgdCompAsset = "fletch.fgd.zst"
         $fgdCompSha = $expectedSha
@@ -152,7 +100,6 @@ try {
     $defaultFgdPath = [System.IO.Path]::GetFullPath((Join-Path $fletchDir "fletch.fgd"))
     $resolvedOutPath = [System.IO.Path]::GetFullPath($OutputPath)
     if ([string]::Equals($resolvedOutPath, $defaultFgdPath, [StringComparison]::OrdinalIgnoreCase)) {
-        $manifestPath = Join-Path $binDir "manifest.json"
         $fgdComponent = [ordered]@{
             type = "data"
             name = "fletch-rules-fgd"
@@ -162,47 +109,7 @@ try {
             assetSha256 = $fgdCompSha
             binaryPath = "fletch/fletch.fgd"
         }
-        $mergedComponents = @()
-        if (Test-Path $manifestPath) {
-            try {
-                $existingManifest = Get-Content -Path $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                foreach ($oldComp in @($existingManifest.components)) {
-                    if (-not $oldComp -or -not $oldComp.name -or $oldComp.name -eq "fletch-rules-fgd") { continue }
-                    $isLegacyMihomo = ($oldComp.name -eq "mihomo") -or
-                                      ($oldComp.name -like "meta-rules-dat*") -or
-                                      ($oldComp.PSObject.Properties["binaryPath"] -and ([string]$oldComp.binaryPath).StartsWith("mihomo/", [StringComparison]::OrdinalIgnoreCase))
-                    if ($isLegacyMihomo) { continue }
-                    $relBin = if ($oldComp.PSObject.Properties["binaryPath"]) { [string]$oldComp.binaryPath } else { "" }
-                    if (-not [string]::IsNullOrWhiteSpace($relBin)) {
-                        $absBin = Join-Path $binDir ($relBin -replace '/', '\')
-                        if (-not (Test-Path $absBin)) { continue }
-                    }
-                    $mergedComponents += $oldComp
-                }
-            } catch {
-                Write-Warning "Failed to merge existing manifest.json; regenerating fresh manifest."
-            }
-        }
-        $mergedComponents += $fgdComponent
-
-        $fileEntries = @()
-        if (Test-Path $fletchDir) {
-            Get-ChildItem -Path $fletchDir -File | Sort-Object Name | ForEach-Object {
-                $fileEntries += [ordered]@{
-                    path = "fletch/$($_.Name)"
-                    size = $_.Length
-                    sha256 = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-                }
-            }
-        }
-
-        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-        $manifestJson = (([ordered]@{
-            schemaVersion = 1
-            components = $mergedComponents
-            files = $fileEntries
-        } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
-        [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
+        Update-DartBinManifest -BinDir $binDir -NewComponents @($fgdComponent) -KnownFileShas @{ "fletch/fletch.fgd" = $sha }
     }
 
     Write-Host "Pre-compiled fletch.fgd ready:" -ForegroundColor Green

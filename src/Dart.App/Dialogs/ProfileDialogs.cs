@@ -37,6 +37,33 @@ public static partial class AppDialogs {
         public void Clear() => _hasEntry = false;
     }
 
+    private static Task<bool> ShowModalYamlEditorCoreAsync(
+        DartController ctrl, string title, string initialRaw, bool en, bool applyLiveOnSave,
+        string stoppedHintEn, string stoppedHintZh, Func<string, Task<string?>> onSaveAsync) {
+        var saveText = applyLiveOnSave ? L(en, "Save & Apply", "保存并应用") : L(en, "Save", "保存");
+        var hint = applyLiveOnSave
+            ? L(en, "Applied on save · Ctrl+F Find · F3 Next · Ctrl+Z Undo · Ctrl+S Save",
+                "保存后立即应用 · Ctrl+F 搜索 · F3 下一处 · Ctrl+Z 撤销 · Ctrl+S 保存")
+            : L(en, stoppedHintEn, stoppedHintZh);
+        var ownerHwnd = App.CurrentApp.MainShell is { } sh ? WinRT.Interop.WindowNative.GetWindowHandle(sh) : 0;
+        return RawProfileEditorWindow.ShowModalAsync(ownerHwnd, title, initialRaw, IsDarkTheme, en, async edited => {
+            try { return await onSaveAsync(edited); }
+            catch (OperationSupersededException) {
+                return L(en, "Save was interrupted by another operation. Click Save to try again.",
+                    "保存被其他操作中断，请再次点击「保存」重试。");
+            } catch (OperationRecoveryException ex) {
+                return L(en, $"Apply failed and recovery is required: {ex.Message}", $"应用配置失败且需要恢复：{ex.Message}");
+            } catch (InvalidDataException ex) {
+                return L(en, $"Validation failed (not saved): {ex.Message}", $"配置校验失败（未保存）：{ex.Message}");
+            } catch (Exception ex) {
+                if (applyLiveOnSave && ctrl.ConfigApplyState == RuntimeConsistencyState.RolledBack)
+                    return L(en, $"Apply failed and rolled back to previous configuration: {ex.Message}",
+                        $"应用失败，已自动回滚至原配置：{ex.Message}");
+                return L(en, $"Save failed: {ex.Message}", $"保存失败：{ex.Message}");
+            }
+        }, saveButtonText: saveText, footerHint: hint);
+    }
+
     public static async Task<bool> ShowRawProfileEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl, string profileId) {
         using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
         var loaded = await Task.Run(() => (Raw: ctrl.Store.GetSubscriptionNameAndRaw(profileId),
@@ -44,15 +71,11 @@ public static partial class AppDialogs {
         if (loaded.Raw == null || loaded.Meta == null || App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
         var (subName, raw) = loaded.Raw.Value; var expectedHash = loaded.Meta.ConfigHash;
         var isActiveAndRunning = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
-        var saveText = isActiveAndRunning ? L(en, "Save & Apply", "保存并应用") : L(en, "Save", "保存");
-        var hint = isActiveAndRunning
-            ? L(en, "Applied on save · Ctrl+F Find · F3 Next · Ctrl+Z Undo · Ctrl+S Save",
-                "保存后立即应用 · Ctrl+F 搜索 · F3 下一处 · Ctrl+Z 撤销 · Ctrl+S 保存")
-            : L(en, "Saved to disk; takes effect when core starts or profile is activated · Ctrl+S Save",
-                "仅保存到本地，内核启动或启用该配置后生效 · Ctrl+S 保存");
-        var ownerHwnd = App.CurrentApp.MainShell is { } sh ? WinRT.Interop.WindowNative.GetWindowHandle(sh) : 0;
-        return await RawProfileEditorWindow.ShowModalAsync(ownerHwnd, L(en, $"Edit Content · {subName}", $"编辑配置内容 · {subName}"),
-            raw, IsDarkTheme, en, async edited => {
+        return await ShowModalYamlEditorCoreAsync(ctrl,
+            L(en, $"Edit Content · {subName}", $"编辑配置内容 · {subName}"), raw, en, isActiveAndRunning,
+            "Saved to disk; takes effect when core starts or profile is activated · Ctrl+S Save",
+            "仅保存到本地，内核启动或启用该配置后生效 · Ctrl+S 保存",
+            async edited => {
                 var willApplyLive = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
                 try {
                     var upd = await ctrl.SaveRawSubscriptionContentAsync(profileId, edited, expectedConfigHash: expectedHash);
@@ -67,62 +90,28 @@ public static partial class AppDialogs {
                     return null;
                 } catch (ProfileVersionConflictException ex) {
                     expectedHash = ctrl.Store.GetSubscriptionMetadata(profileId)?.ConfigHash; return ex.Message;
-                } catch (OperationSupersededException) {
-                    return L(en, "Save was interrupted by another operation. Click Save to try again.",
-                        "保存被其他操作中断，请再次点击「保存」重试。");
-                } catch (OperationRecoveryException ex) {
-                    return L(en, $"Apply failed and recovery is required: {ex.Message}", $"应用配置失败且需要恢复：{ex.Message}");
-                } catch (InvalidDataException ex) {
-                    return L(en, $"Validation failed (not saved): {ex.Message}", $"配置校验失败（未保存）：{ex.Message}");
-                } catch (Exception ex) {
-                    if (willApplyLive && ctrl.ConfigApplyState == RuntimeConsistencyState.RolledBack)
-                        return L(en, $"Apply failed and rolled back to previous configuration: {ex.Message}",
-                            $"应用失败，已自动回滚至原配置：{ex.Message}");
-                    return L(en, $"Save failed: {ex.Message}", $"保存失败：{ex.Message}");
                 }
-            }, saveButtonText: saveText, footerHint: hint);
+            });
     }
 
     public static async Task<bool> ShowMainConfigEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
         using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
         var initialYaml = await Task.Run(ctrl.GetMainConfigEditorContent);
         if (App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
-        var isRunning = ctrl.Core.IsRunning;
-        var saveText = isRunning ? L(en, "Save & Apply", "保存并应用") : L(en, "Save", "保存");
-        var hint = isRunning
-            ? L(en, "Applied on save · Ctrl+F Find · F3 Next · Ctrl+Z Undo · Ctrl+S Save",
-                "保存后立即应用 · Ctrl+F 搜索 · F3 下一处 · Ctrl+Z 撤销 · Ctrl+S 保存")
-            : L(en, "Saved to disk; takes effect on next core start · Ctrl+F Find · Ctrl+Z Undo · Ctrl+S Save",
-                "已保存到本地，下次启动内核后生效 · Ctrl+F 搜索 · Ctrl+Z 撤销 · Ctrl+S 保存");
-        var ownerHwnd = App.CurrentApp.MainShell is { } sh ? WinRT.Interop.WindowNative.GetWindowHandle(sh) : 0;
-        return await RawProfileEditorWindow.ShowModalAsync(ownerHwnd,
-            L(en, "Edit Main Configuration · config.yaml", "编辑主配置文件 · config.yaml"),
-            initialYaml, IsDarkTheme, en, async edited => {
+        return await ShowModalYamlEditorCoreAsync(ctrl,
+            L(en, "Edit Main Configuration · config.yaml", "编辑主配置文件 · config.yaml"), initialYaml, en, ctrl.Core.IsRunning,
+            "Saved to disk; takes effect on next core start · Ctrl+F Find · Ctrl+Z Undo · Ctrl+S Save",
+            "已保存到本地，下次启动内核后生效 · Ctrl+F 搜索 · Ctrl+Z 撤销 · Ctrl+S 保存",
+            async edited => {
                 var willApplyLive = ctrl.Core.IsRunning;
-                try {
-                    await ctrl.SaveMainConfigYamlAsync(edited);
-                    ctrl.RaiseToast(willApplyLive
-                        ? L(en, "Main configuration saved and applied to running core.",
-                            "主配置文件已保存并应用到运行中的内核。")
-                        : L(en, "Main configuration saved; takes effect on next core start.",
-                            "主配置文件已保存，下次启动内核后生效。"), false);
-                    return null;
-                } catch (OperationSupersededException) {
-                    return L(en, "Save was interrupted by another operation. Click Save to try again.",
-                        "保存被其他操作中断，请再次点击「保存」重试。");
-                } catch (OperationRecoveryException ex) {
-                    return L(en, $"Apply failed and recovery is required: {ex.Message}",
-                        $"应用配置失败且需要恢复：{ex.Message}");
-                } catch (InvalidDataException ex) {
-                    return L(en, $"Validation failed (not saved): {ex.Message}",
-                        $"配置校验失败（未保存）：{ex.Message}");
-                } catch (Exception ex) {
-                    if (willApplyLive && ctrl.ConfigApplyState == RuntimeConsistencyState.RolledBack)
-                        return L(en, $"Apply failed and rolled back to previous configuration: {ex.Message}",
-                            $"应用失败，已自动回滚至原配置：{ex.Message}");
-                    return L(en, $"Save failed: {ex.Message}", $"保存失败：{ex.Message}");
-                }
-            }, saveButtonText: saveText, footerHint: hint);
+                await ctrl.SaveMainConfigYamlAsync(edited);
+                ctrl.RaiseToast(willApplyLive
+                    ? L(en, "Main configuration saved and applied to running core.",
+                        "主配置文件已保存并应用到运行中的内核。")
+                    : L(en, "Main configuration saved; takes effect on next core start.",
+                        "主配置文件已保存，下次启动内核后生效。"), false);
+                return null;
+            });
     }
 
     public static async Task<bool> ShowResetMainConfigConfirmDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {

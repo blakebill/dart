@@ -180,7 +180,10 @@ public sealed class OperationCoordinator : IDisposable {
         string lane, bool cancelInFlight = false, int timeoutMs = Timeout.Infinite, CancellationToken ct = default) =>
         AcquireGuardCoreAsync(lane, cancelInFlight, true, timeoutMs, false, ct);
     private static async Task CancelSlotsAsync(List<CtsSlot>? slots) {
-        if (slots != null) foreach (var s in slots) await CA(TryAsync(s.TryCancelAsync));
+        if (slots is not { Count: > 0 }) return;
+        var tasks = new Task[slots.Count];
+        for (var i = slots.Count - 1; i >= 0; i--) tasks[i] = TryAsync(slots[i].TryCancelAsync);
+        await CA(Task.WhenAll(tasks));
     }
     private bool IsSuperseded(CtsSlot slot, CancellationToken extCt, bool linkShutdown) =>
         slot.IsCancellationRequested && !extCt.IsCancellationRequested && (!linkShutdown || !_shutdownCts.IsCancellationRequested);

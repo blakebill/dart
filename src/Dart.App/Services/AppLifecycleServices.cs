@@ -29,9 +29,15 @@ public sealed class AppUpdateCheckResult {
 public sealed class AppUpdaterService(UpdateService coreUpdates) {
     private static readonly string ReleaseBase = $"https://github.com/{AppConstants.GitHubRepo}/releases/";
 
+    private static UpdateOptions? ResolveChannelOptions() =>
+        string.Equals(VelopackLocator.Current?.Channel, "win", StringComparison.OrdinalIgnoreCase)
+            ? new UpdateOptions { ExplicitChannel = "win-x64" }
+            : null;
+
     private static UpdateManager CreateMgr(bool directWeb, IFileDownloader? dl) => new(directWeb
         ? new SimpleWebSource($"{ReleaseBase}latest/download/", downloader: dl)
-        : new GithubSource(AppConstants.HomepageUrl, accessToken: null, prerelease: false, downloader: dl));
+        : new GithubSource(AppConstants.HomepageUrl, accessToken: null, prerelease: false, downloader: dl),
+        ResolveChannelOptions());
 
     private static UpdateInfo RequireSeamless(AppUpdateCheckResult r) =>
         r is { IsSeamlessVelopack: true, VelopackUpdate: { } upd }
@@ -69,7 +75,8 @@ public sealed class AppUpdaterService(UpdateService coreUpdates) {
             }
             fail = $"web-feed: {errs[0] ?? "failed"}; github-api: {errs[1] ?? "failed"}";
         }
-        var fb = await coreUpdates.CheckAppUpdateAsync(proxyPort, ct).ConfigureAwait(false);
+        var preferNoCore = VelopackLocator.Current?.Channel?.EndsWith("-nocore", StringComparison.OrdinalIgnoreCase) == true;
+        var fb = await coreUpdates.CheckAppUpdateAsync(proxyPort, ct, preferNoCore).ConfigureAwait(false);
         return new() {
             HasUpdate = fb.HasUpdate,
             IsInstalledApp = webMgr.IsInstalled,

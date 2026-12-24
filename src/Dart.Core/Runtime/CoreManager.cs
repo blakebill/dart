@@ -369,9 +369,16 @@ public sealed partial class CoreManager : IDisposable {
                     if (Volatile.Read(ref fatalErr) == null) await CA(Task.Delay(150, ct));
                     throw new InvalidOperationException(EarlyErr());
                 }
-                var portsOk = Win32Native.AreLoopbackTcpPortsListening(mixedPort, clashApiPort, pid.Value)
-                    ? (lastMixed = lastApi = true)
-                    : (lastMixed = await CA(IsPortOpenAsync(mixedPort, 80))) && (lastApi = await CA(IsPortOpenAsync(clashApiPort, 80)));
+                bool portsOk;
+                if (Win32Native.TryCheckLoopbackTcpPortsListening(mixedPort, clashApiPort, pid.Value, out lastMixed, out lastApi)) {
+                    portsOk = (lastMixed && lastApi)
+                        || (Win32Native.AreLoopbackTcpPortsListening(mixedPort, clashApiPort, 0)
+                            && (lastMixed = await CA(IsPortOpenAsync(mixedPort, 80)))
+                            && (lastApi = await CA(IsPortOpenAsync(clashApiPort, 80))));
+                } else {
+                    portsOk = (lastMixed = await CA(IsPortOpenAsync(mixedPort, 80)))
+                        && (lastApi = await CA(IsPortOpenAsync(clashApiPort, 80)));
+                }
                 var tunOk = !enableTun || Volatile.Read(ref tunLogReady) != 0;
                 if (!tunOk && portsOk && !(tunOk = TunAdapterService.HasActiveTunInterface()) && Volatile.Read(ref tunRetrying) == 0
                     && await CA(TryAsync(() => apiClient.GetConfigsAsync(1500, ct))) is { } cfg)

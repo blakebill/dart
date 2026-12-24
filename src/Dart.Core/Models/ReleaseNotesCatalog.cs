@@ -15,6 +15,41 @@ public static class ReleaseNotesCatalog {
         new(v, $"Dart Network Control v{v} 更新说明", $"What's New in Dart Network Control v{v}", subZh, subEn, sections);
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
+        Entry("3.3.0",
+            "支持命令行与 AI 助手帮忙查网络，流量图样式更新，挂后台更省内存，窗口缩放更顺手。",
+            "Check your network via command line or AI assistants, view a refreshed traffic chart, " +
+            "use less memory in the background, and resize more smoothly.",
+            Sec("\uE756", "支持命令行与 AI 助手查网络", "Command Line & AI Assistant Support",
+                ("让 AI 助手帮你查状态、排故障：在「诊断工具」里一键复制配置，就能把 Claude、Cursor、Codex、" +
+                 "VS Code、Antigravity 等 AI 助手连上 Dart，直接问它当前网络通不通、某个网址走了哪个节点，" +
+                 "也可以在命令行里输入 dartctl 快速查看。",
+                 "Let AI assistants check your network: copy the setup from Toolbox in one click to connect Claude, " +
+                 "Cursor, Codex, VS Code, or Antigravity so you can ask whether your proxy is working or which " +
+                 "node a website uses, or check directly from the command line with dartctl."),
+                ("默认只看不改，不泄露隐私：默认只允许查询状态，不会读取或暴露你的节点密码和订阅链接；" +
+                 "如果想让它帮你切节点、加规则，也可以随时手动打开控制开关。",
+                 "Read-only and private by default: external tools can only view status by default and cannot see " +
+                 "your node passwords or subscription links; you can enable node switching and rule changes anytime.")),
+            Sec("\uE9D2", "流量图优化，缩放窗口更顺手", "Improved Traffic Chart & Smoother Window",
+                ("带方格的流量图更好看懂：首页流量图换成方格背景，数字刻度不再频繁乱跳，" +
+                 "还会标出最近一分钟的最高速度，下载和上传两条线一眼就能分清。",
+                 "Easy-to-read grid traffic chart: the Home traffic chart now uses a clean grid background with " +
+                 "steady speed scales, a 60-second peak line, and clearly distinct download and upload lines."),
+                ("窗口更轻巧、拉窄也不挡字：优化了默认窗口大小，往下拉高窗口时会先把底部的快捷按钮完整露出来；" +
+                 "左右拉窄窗口时文字会自动收起不再被切半，弹窗里点复制也会直接在当前弹窗里提示。",
+                 "Better window fit without clipped text: pulling the window taller reveals the bottom buttons " +
+                 "completely first, narrowing no longer cuts off labels or badges, and copy notices show up right " +
+                 "inside the open dialog.")),
+            Sec("\uE945", "开机挂后台更省内存，安装包选择更清晰", "Lower Background Memory & Clearer Installers",
+                ("开机直接挂托盘一样省内存：修复开机静默启动到右下角托盘时内存没有及时收紧的问题，" +
+                 "现在一启动进后台就会自动降到低内存占用。",
+                 "Low memory right from tray startup: starting minimized in the system tray at login now trims " +
+                 "memory automatically right away."),
+                ("安装包名称更清楚，新增不带内核的轻量版：下载页面统一标明电脑架构（x64 / arm64），" +
+                 "并新增不打包内核的小体积安装包（打开软件后按需下载内核），老版本在线更新也能直接平滑升级。",
+                 "Clearer installer names & lightweight no-core option: installers now clearly label x64 and arm64 " +
+                 "and include a smaller no-core option (which downloads the core on demand), with smooth updates " +
+                 "from older versions."))),
         Entry("3.2.3",
             "智能选路直接显示 0–100 分质量评分，新增主配置文件编辑器，修复服务器与远程桌面长时间挂机点不动窗口的问题，挂后台更省内存。",
             "Adds clear 0–100 Smart node quality scores and a Main Config editor, fixes window freezes after long " +

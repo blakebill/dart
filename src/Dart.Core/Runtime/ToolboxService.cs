@@ -64,21 +64,71 @@ public sealed partial class ToolboxService(
         host = s.Trim('[', ']'); return false;
     }
 
-    public async Task<RouteInspectResult> InspectRouteAsync(string rawTarget, CancellationToken ct = default) {
+    internal static bool IsFakeIpAddress(IPAddress ip) {
+        Span<byte> b = stackalloc byte[16];
+        if (!ip.TryWriteBytes(b, out var w)) return false;
+        if (w == 4) return b[0] == 198 && (b[1] & 0xFE) == 18;
+        return w == 16 && b[0] == 0xFC && (b[1] & 0xC0) == 0;
+    }
+
+    public async Task<RouteInspectResult> InspectRouteAsync(
+        string rawTarget, CancellationToken ct = default, string? network = null,
+        string? processName = null, bool resolveDns = true) {
         var (host, port, ipVer) = NormalizeTarget(rawTarget);
+        var normNet = Blank(network) ? "tcp" : network.Trim().ToLowerInvariant();
+        var normProc = Blank(processName) ? null : Path.GetFileName(processName.Trim());
+        if (IsCoreRunning) {
+            var kr = await CA(api.ExplainRouteAsync(new() {
+                Host = host, DstIp = ipVer.HasValue ? host : null, Port = port,
+                Network = normNet, ProcessName = normProc, ResolveDns = resolveDns && !ipVer.HasValue
+            }, ct));
+            if (kr != null && (HasText(kr.FinalOutbound) || HasText(kr.RuleType) || HasText(kr.MatchedRule))) {
+                var kChain = kr.Chain is { Count: > 0 } ? kr.Chain.Where(HasText).ToList()
+                    : HasText(kr.FinalOutbound) ? [kr.FinalOutbound!] : [ProxyGroup];
+                var kFinal = HasText(kr.FinalOutbound) ? kr.FinalOutbound! : kChain[^1];
+                if (!Eq(kChain[^1], kFinal)) kChain.Add(kFinal);
+                var kIps = kr.ResolvedIps?.Where(HasText).Distinct(ScOrd).ToList() ?? [];
+                var kSkipDns = ipVer.HasValue || !resolveDns;
+                var (kDnsRes, kDnsDet, _) = kSkipDns ? ("", "", (string?)null)
+                    : Ccb.DescribeEffectiveDnsForHost(store.GetSubscription(store.ActiveSubId), store.GetSettings(), host, kFinal);
+                if (HasText(kr.DnsUpstream)) kDnsRes = kr.DnsUpstream!;
+                return new() {
+                    Input = rawTarget.Trim(), Host = host, Port = port, Addresses = kIps,
+                    Source = "fletch-kernel", MatchedType = HasText(kr.RuleType) ? kr.RuleType!.ToUpperInvariant() : "MATCH",
+                    MatchedPayload = kr.Payload ?? "", Chain = kChain, FinalOutbound = kFinal,
+                    DnsResolver = kDnsRes, DnsDetour = kDnsDet, DnsSkipped = kSkipDns,
+                    Confidence = HasText(kr.Confidence) ? kr.Confidence! : "exact"
+                };
+            }
+        }
         List<string> addrs = []; List<uint>? v4 = null; List<UInt128>? v6 = null;
-        uint sV4 = 0; UInt128 sV6 = 0; bool hasV4 = false, hasV6 = false; string? dnsErr = null;
+        uint sV4 = 0; UInt128 sV6 = 0; bool hasV4 = false, hasV6 = false, fakeIpFiltered = false; string? dnsErr = null;
         void AddIp(IPAddress ip, bool single) {
+            if (!single && IsFakeIpAddress(ip)) { fakeIpFiltered = true; return; }
             var s = ip.ToString(); if (!single && addrs.Contains(s, ScOrd)) return; addrs.Add(s);
             Span<byte> b = stackalloc byte[16]; if (!ip.TryWriteBytes(b, out var w)) return;
             if (w == 4) { var val = Bp.ReadUInt32BigEndian(b); if (single) (sV4, hasV4) = (val, true); else (v4 ??= []).Add(val); }
             else if (w == 16) { var val = Bp.ReadUInt128BigEndian(b); if (single) (sV6, hasV6) = (val, true); else (v6 ??= []).Add(val); }
         }
         if (ipVer.HasValue && IPAddress.TryParse(host, out var directIp)) AddIp(directIp, true);
-        else if (!ipVer.HasValue) dnsErr = await CA(RunTimedAsync<string?>(5000, ct, async (t, _) => {
-            foreach (var r in await CA(Dns.GetHostAddressesAsync(host, t))) AddIp(r, false); return null;
-        }, static (ex, _) => ex.Message));
-        var (live, dnsSkipped) = (IsCoreRunning, ipVer.HasValue); AppSettings? settings = null;
+        else if (!ipVer.HasValue && resolveDns) {
+            dnsErr = await CA(RunTimedAsync<string?>(5000, ct, async (t, _) => {
+                foreach (var r in await CA(Dns.GetHostAddressesAsync(host, t))) AddIp(r, false); return null;
+            }, static (ex, _) => ex.Message));
+            if (fakeIpFiltered && addrs.Count == 0 && IsCoreRunning) {
+                var dnsSnap = await CA(TryAsync(() => api.GetDnsRecordsAsync(ct)));
+                if (dnsSnap?.Records is { Count: > 0 } recs) {
+                    for (var i = recs.Count - 1; i >= 0; i--) {
+                        if (!EqIc(recs[i].Domain.TrimEnd('.'), host.TrimEnd('.'))
+                            || DnsRecordItem.ClassifySource(recs[i].Source) == "fake-ip") continue;
+                        foreach (var ans in recs[i].Answers)
+                            if (IPAddress.TryParse(ans, out var realIp) && !IsFakeIpAddress(realIp)) AddIp(realIp, false);
+                        if (addrs.Count > 0) break;
+                    }
+                }
+            }
+        }
+        var (live, dnsSkipped) = (IsCoreRunning, ipVer.HasValue || !resolveDns); AppSettings? settings = null;
         var mode = !live && dnsSkipped ? store.CurrentClashMode : (settings = store.GetSettings()).ClashMode;
         List<ClashRuleItem>? liveRules = null;
         if (live) {
@@ -101,10 +151,11 @@ public sealed partial class ToolboxService(
                 ReadOnlySpan<uint> tV4 = hasV4 ? b4 : CollectionsMarshal.AsSpan(v4);
                 ReadOnlySpan<UInt128> tV6 = hasV6 ? b6 : CollectionsMarshal.AsSpan(v6);
                 var hs = host.AsSpan();
-                if (liveRules == null) return idx!.Evaluate(hs, ipVer.HasValue, port, tV4, tV6);
+                var ps = normProc.AsSpan();
+                if (liveRules == null) return idx!.Evaluate(hs, ipVer.HasValue, port, ps, tV4, tV6);
                 var unres = 0;
                 foreach (var r in CollectionsMarshal.AsSpan(liveRules)) {
-                    var ev = EvaluateSingleRule(r.Type, r.Payload, hs, port, tV4, tV6);
+                    var ev = EvaluateSingleRule(r.Type, r.Payload, hs, port, ps, tV4, tV6);
                     if (ev == true) return (new(0, r.Type.ToUpperInvariant(), r.Payload, r.Proxy), unres);
                     if (ev == null) unres++;
                 }
@@ -140,7 +191,7 @@ public sealed partial class ToolboxService(
             Input = rawTarget.Trim(), Host = host, Port = port, Addresses = addrs, DnsError = dnsErr,
             Source = live ? "live" : "generated", MatchedType = matched.Type, MatchedPayload = matched.Payload,
             Chain = chain, FinalOutbound = chain[^1], DnsResolver = dnsRes, DnsDetour = dnsDet, DnsSkipped = dnsSkipped,
-            Confidence = unresolved == 0 && dnsErr == null ? "exact" : "estimated"
+            Confidence = unresolved == 0 && dnsErr == null ? "exact" : "estimated", FakeIpFiltered = fakeIpFiltered
         };
     }
 
@@ -155,7 +206,7 @@ public sealed partial class ToolboxService(
                 if (!Ccb.TrySplitClashRule(rules[i], out var t, out var p, out var target, out var extras)) {
                     var sp = rules[i].AsSpan().Trim();
                     if (sp.IndexOf(',') is > 0 and var c1
-                        && EvaluateSingleRule(sp[..c1].Trim(), default, default, null, default, default) == null)
+                        && EvaluateSingleRule(sp[..c1].Trim(), default, default, null, default, default, default) == null)
                         flb.Add((new(i, sp[..c1].Trim().ToString(), "", ""), false));
                     continue;
                 }
@@ -172,7 +223,8 @@ public sealed partial class ToolboxService(
             return new(rules, ex, sf, c4, m4, [.. c6], [.. flb], firstCidr);
         }
         public (Hit Matched, int Unresolved) Evaluate(
-            ReadOnlySpan<char> hostSpan, bool isIp, int? port, ReadOnlySpan<uint> tV4, ReadOnlySpan<UInt128> tV6) {
+            ReadOnlySpan<char> hostSpan, bool isIp, int? port, ReadOnlySpan<char> procSpan,
+            ReadOnlySpan<uint> tV4, ReadOnlySpan<UInt128> tV6) {
             var best = new Hit(int.MaxValue, "MATCH", "", ProxyGroup);
             if (!isIp && !hostSpan.IsEmpty) {
                 if (exact.Count > 0 && exact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(hostSpan, out var eh)
@@ -197,7 +249,7 @@ public sealed partial class ToolboxService(
             var unresolved = 0;
             for (var i = 0; i < fb.Length && fb[i].H.Idx < best.Idx; i++) {
                 ref readonly var f = ref fb[i]; if (isIp && f.DomOnly) continue;
-                var ev = EvaluateSingleRule(f.H.Type, f.H.Payload, hostSpan, port, tV4, tV6);
+                var ev = EvaluateSingleRule(f.H.Type, f.H.Payload, hostSpan, port, procSpan, tV4, tV6);
                 if (ev == true) { best = f.H; break; } if (ev == null) unresolved++;
             }
             if (tV4.IsEmpty && tV6.IsEmpty && firstCidrIdx < best.Idx) unresolved++;
@@ -206,7 +258,7 @@ public sealed partial class ToolboxService(
     }
 
     private static bool? EvaluateSingleRule(ReadOnlySpan<char> type, ReadOnlySpan<char> payload,
-        ReadOnlySpan<char> host, int? port, ReadOnlySpan<uint> tV4, ReadOnlySpan<UInt128> tV6) {
+        ReadOnlySpan<char> host, int? port, ReadOnlySpan<char> procSpan, ReadOnlySpan<uint> tV4, ReadOnlySpan<UInt128> tV6) {
         static bool Is(ReadOnlySpan<char> s, string lit) => s.Equals(lit, IC);
         if (Is(type, "MATCH") || Is(type, "FINAL")) return true;
         if (Is(type, "DOMAIN")) return host.Equals(payload, IC);
@@ -215,6 +267,9 @@ public sealed partial class ToolboxService(
                 || (host.Length > s.Length && host[host.Length - s.Length - 1] == '.' && host[^s.Length..].Equals(s, IC)));
         if (Is(type, "DOMAIN-KEYWORD") || Is(type, "DOMAINKEYWORD")) return host.Contains(payload, IC);
         if (Is(type, "DST-PORT") || Is(type, "DSTPORT")) return port.HasValue ? MatchesPortSpec(payload, port.Value) : null;
+        if (Is(type, "PROCESS-NAME") || Is(type, "PROCESSNAME")) return procSpan.IsEmpty ? null : procSpan.Equals(payload, IC);
+        if (Is(type, "PROCESS-PATH") || Is(type, "PROCESSPATH"))
+            return procSpan.IsEmpty ? null : procSpan.Equals(Path.GetFileName(payload), IC);
         if (Is(type, "IP-CIDR") || Is(type, "IPCIDR") || Is(type, "IP-CIDR6") || Is(type, "IPCIDR6"))
             return HasSrcOption(payload) || (tV4.IsEmpty && tV6.IsEmpty) ? null : MatchesCidr(payload, tV4, tV6);
         return IsRuleTypeToken(type) ? null : false;

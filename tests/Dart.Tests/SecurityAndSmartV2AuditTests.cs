@@ -1,8 +1,12 @@
 using System.Buffers;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
@@ -1850,5 +1854,812 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.False(ctrl.Runtime.IsInLifecycleLane);
         Assert.False(ctrl.Runtime.IsLifecycleBusy);
         ctrl.Runtime.ForceCoreRunningForTest = false;
+    }
+
+    [Fact]
+    public async Task BackgroundDeepSleep_HiddenStartupAndFailedRefresh_RequestMemoryReclaimWithoutForegroundLoops()
+    {
+        var sawTrafficRequest = 0;
+        var sawConnectionsRequest = 0;
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(15_000);
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    using (var ns = client.GetStream())
+                    {
+                        var req = await ReadHttpRequestAsync(ns, serverCts.Token);
+                        if (req == null) return;
+                        var (method, path, _) = req.Value;
+
+                        if (method == "GET" && path == "/traffic")
+                        {
+                            Interlocked.Increment(ref sawTrafficRequest);
+                            var hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"u8.ToArray();
+                            await ns.WriteAsync(hdr, serverCts.Token);
+                            var line = "{\"up\":128,\"down\":256}\n"u8.ToArray();
+                            for (var i = 0; i < 25 && !serverCts.IsCancellationRequested; i++)
+                            {
+                                try
+                                {
+                                    await ns.WriteAsync(line, serverCts.Token);
+                                    await ns.FlushAsync(serverCts.Token);
+                                    await Task.Delay(200, serverCts.Token);
+                                }
+                                catch { break; }
+                            }
+                            return;
+                        }
+
+                        string statusLine;
+                        string respBody;
+                        if (method == "GET" && path == "/connections")
+                        {
+                            Interlocked.Increment(ref sawConnectionsRequest);
+                            statusLine = "200 OK";
+                            respBody = "{}";
+                        }
+                        else if (method == "GET" && path.Contains("/smart?limit=", StringComparison.Ordinal))
+                        {
+                            statusLine = "200 OK";
+                            respBody = """{"group":"🧠 Smart","mode":"balanced","preferred":"","egressGeneration":1,"members":[],"buckets":[],"decisions":[]}""";
+                        }
+                        else if (path is "/fail-sub" or "/fail-crs")
+                        {
+                            statusLine = "500 Internal Server Error";
+                            respBody = "simulated-failure";
+                        }
+                        else
+                        {
+                            statusLine = "204 No Content";
+                            respBody = "";
+                        }
+
+                        await WriteHttpResponseAndDrainAsync(client, ns, statusLine, respBody, serverCts.Token);
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            var dir = Path.Combine(_tempDir, "bg-deepsleep-reclaim");
+            var noBin = Path.Combine(dir, "no-bin");
+            Directory.CreateDirectory(noBin);
+
+            using var ctrl = new DartController(dir, bundledBinDirectory: noBin, proxyBackend: new NoOpSystemProxyBackend());
+            ctrl.Store.UpdateSettings(s =>
+            {
+                s.ClashApiPort = port;
+                s.AutoSetSystemProxy = false;
+                s.EnableTun = false;
+            });
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-fail",
+                Name = "FailSub",
+                Url = $"http://127.0.0.1:{port}/fail-sub",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "HK-01", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
+            ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "crs-fail",
+                Name = "FailCrs",
+                Url = $"http://127.0.0.1:{port}/fail-crs",
+                Target = AppConstants.ProxyGroup,
+                Enabled = true
+            });
+
+            // Simulate hidden tray startup: enter deep sleep BEFORE starting core or background refreshes
+            ctrl.SetBackgroundDeepSleep(true);
+            var reclaimCount = 0;
+            var sampleTcs = new TaskCompletionSource<TrafficSample>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hoverReclaimTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ctrl.BackgroundMemoryReclaimRequested += () =>
+            {
+                Interlocked.Increment(ref reclaimCount);
+                if (sampleTcs.Task.IsCompleted) hoverReclaimTcs.TrySetResult();
+            };
+            ctrl.TrafficUpdated += sample => sampleTcs.TrySetResult(sample);
+
+            // 1. Failed subscription & remote rule-set refreshes must still trigger deep-sleep memory reclaim
+            await Assert.ThrowsAnyAsync<Exception>(() => ctrl.RefreshSubscriptionAsync("sub-fail"));
+            Assert.True(Volatile.Read(ref reclaimCount) >= 1);
+
+            Interlocked.Exchange(ref reclaimCount, 0);
+            await Assert.ThrowsAnyAsync<Exception>(() => ctrl.RefreshRemoteRuleSetAsync("crs-fail"));
+            Assert.True(Volatile.Read(ref reclaimCount) >= 1);
+
+            // 2. Starting core while already in deep sleep must NOT open /traffic or /connections
+            ctrl.Runtime.StartCoreTestHook = (_, _) =>
+            {
+                ctrl.Runtime.ForceCoreRunningForTest = true;
+                return Task.CompletedTask;
+            };
+            ctrl.Runtime.StopCoreTestHook = () =>
+            {
+                ctrl.Runtime.ForceCoreRunningForTest = false;
+                return Task.CompletedTask;
+            };
+
+            await ctrl.StartCoreAsync();
+            await Task.Delay(200);
+            Assert.Equal(0, Volatile.Read(ref sawTrafficRequest));
+            Assert.Equal(0, Volatile.Read(ref sawConnectionsRequest));
+
+            // 3. Tray hover pulse streams /traffic without /connections and reclaims memory when pulse expires
+            ctrl.PulseTrafficStreamForTrayHover(1_000);
+            var sample = await sampleTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(128, sample.Up);
+            Assert.Equal(256, sample.Down);
+            await hoverReclaimTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(Volatile.Read(ref sawTrafficRequest) >= 1);
+            Assert.Equal(0, Volatile.Read(ref sawConnectionsRequest));
+
+            await ctrl.StopCoreAsync(rememberStopped: false);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ControlPipeServer_SecurityAndPermissions_EnforcesDaclRedactsSecretsSupportsDryRunAndTunGuard()
+    {
+        // 1. Named Pipe DACL must grant current user SID and NEVER grant BuiltinUsers, Everyone, or Anonymous
+        if (OperatingSystem.IsWindows())
+        {
+            var curSid = WindowsIdentity.GetCurrent().User!;
+            var sec = ControlPipeServer.BuildControlPipeSecurity(curSid.Value);
+            var rules = sec.GetAccessRules(includeExplicit: true, includeInherited: false, typeof(SecurityIdentifier))
+                .Cast<System.IO.Pipes.PipeAccessRule>()
+                .ToList();
+            var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+            var worldSid = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+            var anonSid = new SecurityIdentifier(WellKnownSidType.AnonymousSid, null);
+
+            Assert.Contains(rules, r => r.IdentityReference.Equals(curSid) && r.AccessControlType == AccessControlType.Allow);
+            Assert.DoesNotContain(rules, r => r.IdentityReference.Equals(usersSid));
+            Assert.DoesNotContain(rules, r => r.IdentityReference.Equals(worldSid));
+            Assert.DoesNotContain(rules, r => r.IdentityReference.Equals(anonSid));
+        }
+
+        var dir = Path.Combine(_tempDir, "ctrl-pipe-perms");
+        var noBin = Path.Combine(dir, "no-bin");
+        Directory.CreateDirectory(noBin);
+
+        using var ctrl = new DartController(dir, bundledBinDirectory: noBin, proxyBackend: new NoOpSystemProxyBackend());
+        const string secretUrl = "https://airport.example.invalid/sub?token=SUPER_SECRET_SUB_TOKEN_999";
+        const string secretPass = "ULTRA_SECRET_NODE_PASS_777";
+        const string secretUuid = "12345678-1234-1234-1234-123456789abc";
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-sec",
+            Name = "ProdAirport",
+            Url = secretUrl,
+            Format = "clash",
+            Nodes =
+            [
+                new ProxyNode
+                {
+                    Name = "🇭🇰 HK-01",
+                    Type = "vless",
+                    Server = "secret-entry.airport.invalid",
+                    Port = 44321,
+                    Uuid = secretUuid,
+                    Password = secretPass
+                },
+                new ProxyNode
+                {
+                    Name = "🇯🇵 JP-01",
+                    Type = "trojan",
+                    Server = "jp-entry.airport.invalid",
+                    Port = 44322,
+                    Password = secretPass
+                }
+            ]
+        }, makeActiveIfNone: true);
+        ctrl.Core.AppendGuiLog($"Testing secret redaction token={secretPass} url={secretUrl} uuid={secretUuid}");
+
+        // 2. Mode "off" blocks everything
+        ctrl.Store.UpdateSettings(s => s.ControlMode = ControlConstants.ModeOff);
+        var offResp = await ctrl.ControlServer.DispatchRequestAsync(new() { Id = "1", Method = "get_status" }, default);
+        Assert.False(offResp.Ok);
+        Assert.Equal("control_disabled", offResp.ErrorCode);
+
+        // 3. Mode "readonly" allows diagnostics, strips ALL secrets/IPs, and blocks mutations
+        ctrl.Store.UpdateSettings(s => s.ControlMode = ControlConstants.ModeReadOnly);
+        var statusResp = await ctrl.ControlServer.DispatchRequestAsync(new() { Id = "2", Method = "get_status" }, default);
+        Assert.True(statusResp.Ok);
+        Assert.Equal("ProdAirport", statusResp.Data!.Status!.ActiveProfileName);
+        var statusJson = JsonSerializer.Serialize(statusResp, DartJsonContext.Default.ControlRpcResponse);
+        Assert.DoesNotContain(secretUrl, statusJson);
+        Assert.DoesNotContain("SUPER_SECRET_SUB_TOKEN_999", statusJson);
+
+        var nodesResp = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "3", Method = "list_nodes", Params = new() { Region = "HK" } }, default);
+        Assert.True(nodesResp.Ok);
+        Assert.Single(nodesResp.Data!.NodeList!.Nodes);
+        Assert.Equal("🇭🇰 HK-01", nodesResp.Data.NodeList.Nodes[0].Name);
+        var nodesJson = JsonSerializer.Serialize(nodesResp, DartJsonContext.Default.ControlRpcResponse);
+        Assert.DoesNotContain("secret-entry.airport.invalid", nodesJson);
+        Assert.DoesNotContain("44321", nodesJson);
+        Assert.DoesNotContain(secretUuid, nodesJson);
+        Assert.DoesNotContain(secretPass, nodesJson);
+
+        var ctxResp = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "4", Method = "query_traffic_context", Params = new() { Limit = 10 } }, default);
+        Assert.True(ctxResp.Ok);
+        var ctxJson = JsonSerializer.Serialize(ctxResp, DartJsonContext.Default.ControlRpcResponse);
+        Assert.DoesNotContain(secretUrl, ctxJson);
+        Assert.DoesNotContain(secretPass, ctxJson);
+        Assert.DoesNotContain(secretUuid, ctxJson);
+
+        foreach (var mutMethod in new[] { "select_node", "switch_mode", "manage_rule", "toggle_tun", "flush_runtime" })
+        {
+            var denied = await ctrl.ControlServer.DispatchRequestAsync(new() { Id = "deny", Method = mutMethod }, default);
+            Assert.False(denied.Ok);
+            Assert.Equal("permission_denied", denied.ErrorCode);
+        }
+
+        // 4. Mode "readwrite" supports dry_run preview, live mutations, outbound allowlist, and TUN elevation guard
+        ctrl.Store.UpdateSettings(s => s.ControlMode = ControlConstants.ModeReadWrite);
+        var dryMode = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "5", Method = "switch_mode", Params = new() { Mode = "global", DryRun = true } }, default);
+        Assert.True(dryMode.Ok);
+        Assert.True(dryMode.Data!.Mutation!.DryRun);
+        Assert.False(dryMode.Data.Mutation.Applied);
+        Assert.Equal("rule", ctrl.Store.CurrentClashMode);
+
+        var applyMode = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "6", Method = "switch_mode", Params = new() { Mode = "global", DryRun = false } }, default);
+        Assert.True(applyMode.Ok);
+        Assert.True(applyMode.Data!.Mutation!.Applied);
+        Assert.Equal("global", ctrl.Store.CurrentClashMode);
+
+        var badOutbound = await ctrl.ControlServer.DispatchRequestAsync(
+            new()
+            {
+                Id = "7",
+                Method = "manage_rule",
+                Params = new() { Action = "add", RuleType = "DOMAIN-SUFFIX", Value = "evil.example", Outbound = "AttackerProxy" }
+            }, default);
+        Assert.False(badOutbound.Ok);
+        Assert.Equal("invalid_params", badOutbound.ErrorCode);
+
+        var dryRule = await ctrl.ControlServer.DispatchRequestAsync(
+            new()
+            {
+                Id = "8",
+                Method = "manage_rule",
+                Params = new() { Action = "add", RuleType = "DOMAIN-SUFFIX", Value = "pypi.org", Outbound = "Proxy", DryRun = true }
+            }, default);
+        Assert.True(dryRule.Ok);
+        Assert.Empty(ctrl.Store.ListLocalRules());
+
+        var addRule = await ctrl.ControlServer.DispatchRequestAsync(
+            new()
+            {
+                Id = "9",
+                Method = "manage_rule",
+                Params = new() { Action = "add", RuleType = "DOMAIN-SUFFIX", Value = "pypi.org", Outbound = "Proxy" }
+            }, default);
+        Assert.True(addRule.Ok);
+        var savedRules = ctrl.Store.ListLocalRules();
+        Assert.Single(savedRules);
+        Assert.Contains("pypi.org", savedRules[0].Values);
+
+        if (!AdminService.IsAdministrator() && !ctrl.Core.CanStartTunWithoutElevation())
+        {
+            var tunResp = await ctrl.ControlServer.DispatchRequestAsync(
+                new() { Id = "10", Method = "toggle_tun", Params = new() { Enable = true } }, default);
+            Assert.False(tunResp.Ok);
+            Assert.Equal("elevation_required", tunResp.ErrorCode);
+            Assert.True(tunResp.Data?.Mutation?.RequiresGuiElevation);
+        }
+
+        // 5. Wire-level NDJSON stream framing & 64 KB frame size cap
+        using var pipeReq = new MemoryStream(Encoding.UTF8.GetBytes("{\"id\":\"s1\",\"method\":\"ping\"}\n"));
+        using var pipeResp = new MemoryStream();
+        using var duplex = new DuplexTestStream(pipeReq, pipeResp);
+        await ctrl.ControlServer.ServeStreamAsync(duplex, verifyCaller: null, default);
+        var respLine = Encoding.UTF8.GetString(pipeResp.ToArray()).Trim();
+        var decoded = JsonSerializer.Deserialize(respLine, DartJsonContext.Default.ControlRpcResponse);
+        Assert.NotNull(decoded);
+        Assert.True(decoded!.Ok);
+        Assert.Equal("pong", decoded.Data!.Message);
+
+        using var bigReq = new MemoryStream(Encoding.UTF8.GetBytes(new string('A', ControlConstants.MaxPipeFrameBytes + 64) + "\n"));
+        using var bigResp = new MemoryStream();
+        using var bigDuplex = new DuplexTestStream(bigReq, bigResp);
+        await ctrl.ControlServer.ServeStreamAsync(bigDuplex, verifyCaller: null, default);
+        var bigDecoded = JsonSerializer.Deserialize(
+            Encoding.UTF8.GetString(bigResp.ToArray()).Trim(), DartJsonContext.Default.ControlRpcResponse);
+        Assert.NotNull(bigDecoded);
+        Assert.False(bigDecoded!.Ok);
+        Assert.Equal("frame_too_large", bigDecoded.ErrorCode);
+    }
+
+    [Fact]
+    public async Task RouteExplain_DelegatesToFletchKernelWhenSupported_EnrichesSmartV2_AndFiltersFakeIpOnFallback()
+    {
+        // 1. Fake-IP detection unit checks
+        Assert.True(ToolboxService.IsFakeIpAddress(IPAddress.Parse("198.18.0.15")));
+        Assert.True(ToolboxService.IsFakeIpAddress(IPAddress.Parse("198.19.255.1")));
+        Assert.True(ToolboxService.IsFakeIpAddress(IPAddress.Parse("fc00::1")));
+        Assert.False(ToolboxService.IsFakeIpAddress(IPAddress.Parse("1.1.1.1")));
+        Assert.False(ToolboxService.IsFakeIpAddress(IPAddress.Parse("203.0.113.5")));
+
+        var explainCalls = 0;
+        var return404 = 0;
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(15_000);
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    using (var ns = client.GetStream())
+                    {
+                        var req = await ReadHttpRequestAsync(ns, serverCts.Token);
+                        if (req == null) return;
+                        var (method, path, _) = req.Value;
+                        string statusLine;
+                        string body;
+                        if (method == "POST" && path == "/fletch/route/explain")
+                        {
+                            Interlocked.Increment(ref explainCalls);
+                            if (Volatile.Read(ref return404) != 0)
+                            {
+                                statusLine = "404 Not Found";
+                                body = "{}";
+                            }
+                            else
+                            {
+                                statusLine = "200 OK";
+                                body = """{"matched_rule":"GEOSITE,github,🧠 Smart","rule_type":"GEOSITE","payload":"github","chain":["🧠 Smart","🇭🇰 HK-01"],"final_outbound":"🇭🇰 HK-01","resolved_ips":["140.82.121.4"],"dns_upstream":"https://1.1.1.1/dns-query","confidence":"exact"}""";
+                            }
+                        }
+                        else if (method == "GET" && path == "/configs")
+                        {
+                            statusLine = "200 OK";
+                            body = """{"mode":"rule"}""";
+                        }
+                        else if (method == "GET" && path == "/rules")
+                        {
+                            statusLine = "200 OK";
+                            body = """{"rules":[{"type":"PROCESS-NAME","payload":"git.exe","proxy":"DIRECT"},{"type":"MATCH","payload":"","proxy":"🚀 Proxy"}]}""";
+                        }
+                        else if (method == "GET" && path == "/proxies")
+                        {
+                            statusLine = "200 OK";
+                            body = """{"proxies":{"🚀 Proxy":{"name":"🚀 Proxy","type":"Selector","now":"🧠 Smart"}}}""";
+                        }
+                        else
+                        {
+                            statusLine = "404 Not Found";
+                            body = "{}";
+                        }
+                        await WriteHttpResponseAndDrainAsync(client, ns, statusLine, body, serverCts.Token);
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            var dir = Path.Combine(_tempDir, "route-explain-kernel");
+            var noBin = Path.Combine(dir, "no-bin");
+            Directory.CreateDirectory(noBin);
+
+            using var ctrl = new DartController(dir, bundledBinDirectory: noBin, proxyBackend: new NoOpSystemProxyBackend());
+            ctrl.Store.UpdateSettings(s => { s.ClashApiPort = port; s.Language = "en"; });
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-route",
+                Name = "RouteSub",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "🇭🇰 HK-01", Type = "socks5", Server = "127.0.0.1", Port = 1081 }]
+            }, makeActiveIfNone: true);
+            ctrl.Api.Configure(port, "");
+            ctrl.Toolbox.IsCoreRunningOverride = () => true;
+            ctrl.Runtime.ForceCoreRunningForTest = true;
+            ctrl.Smart.UpdateFromKernelInspect(new SmartInspectResponse
+            {
+                Group = AppConstants.SmartGroup,
+                Mode = "latency",
+                Members = [new() { Tag = "🇭🇰 HK-01", Alive = true, EwmaRttMs = 38.4, JitterMs = 4.2, Samples = 12 }],
+                Buckets = [new() { Bucket = "github.com", Selected = "🇭🇰 HK-01", Network = "tcp" }],
+                Decisions = [new() { Sequence = 10, Bucket = "github.com", Selected = "🇭🇰 HK-01", Reason = "hedged_win" }]
+            });
+
+            // Part A: Kernel /fletch/route/explain supported -> exact kernel result + Smart v2 score/reason enrichment
+            var kr = await ctrl.ExplainRouteWithSmartAsync("github.com:443", "tcp", "git.exe", resolveDns: true);
+            Assert.Equal("fletch-kernel", kr.Source);
+            Assert.Equal("GEOSITE", kr.MatchedType);
+            Assert.Equal("github", kr.MatchedPayload);
+            Assert.Equal("🇭🇰 HK-01", kr.FinalOutbound);
+            Assert.Equal("latency", kr.SmartMode);
+            Assert.Equal("github.com", kr.SmartBucket);
+            Assert.Equal("Parallel race winner", kr.SmartReason);
+            Assert.NotNull(kr.SmartScore);
+            Assert.Equal(38.4, kr.SmartEwmaRttMs);
+            Assert.Equal(1, Volatile.Read(ref explainCalls));
+
+            // Part B: 404 Not Found caches unsupported flag & falls back cleanly with PROCESS-NAME matching
+            Volatile.Write(ref return404, 1);
+            var fb1 = await ctrl.ExplainRouteWithSmartAsync("example.invalid:443", "tcp", "git.exe", resolveDns: false);
+            Assert.Equal("live", fb1.Source);
+            Assert.Equal("PROCESS-NAME", fb1.MatchedType);
+            Assert.Equal("git.exe", fb1.MatchedPayload);
+            Assert.Equal("DIRECT", fb1.FinalOutbound);
+            Assert.Equal(2, Volatile.Read(ref explainCalls));
+
+            // Second fallback call must NOT hit /fletch/route/explain again during the same core session
+            var fb2 = await ctrl.ExplainRouteWithSmartAsync("example.invalid:443", "tcp", "git.exe", resolveDns: false);
+            Assert.Equal("DIRECT", fb2.FinalOutbound);
+            Assert.Equal(2, Volatile.Read(ref explainCalls));
+            ctrl.Runtime.ForceCoreRunningForTest = false;
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task McpStdioAndCli_EndToEndProtocol_AndCliEnvironmentPathHelpers()
+    {
+        // 1. User PATH pure string helpers preserve %USERPROFILE% unexpanded tokens & handle trailing slashes idempotently
+        const string initialPath = @"%USERPROFILE%\bin;C:\Tools\Git\cmd";
+        const string dartBin = @"C:\Users\alice\AppData\Local\Dart\bin";
+        Assert.False(CliEnvironmentService.IsDirectoryInPathString(initialPath, dartBin));
+
+        var added = CliEnvironmentService.UpdatePathString(initialPath, dartBin, enable: true, out var changedAdd);
+        Assert.True(changedAdd);
+        Assert.Contains(@"%USERPROFILE%\bin", added);
+        Assert.True(CliEnvironmentService.IsDirectoryInPathString(added, dartBin + @"\"));
+
+        var addedAgain = CliEnvironmentService.UpdatePathString(added, dartBin, enable: true, out var changedAgain);
+        Assert.False(changedAgain);
+        Assert.Equal(added, addedAgain);
+
+        var removed = CliEnvironmentService.UpdatePathString(added, dartBin, enable: false, out var changedRem);
+        Assert.True(changedRem);
+        Assert.Equal(initialPath, removed);
+
+        // 2. Stable binary staging handles locked target (.new staging + promotion after unlock)
+        var stageSrc = Path.Combine(_tempDir, "src-cli", "dartctl.exe");
+        var stageDir = Path.Combine(_tempDir, "stable-bin");
+        Directory.CreateDirectory(Path.GetDirectoryName(stageSrc)!);
+        File.WriteAllBytes(stageSrc, "v1-binary-payload"u8.ToArray());
+
+        var sync1 = CliEnvironmentService.SyncCliBinaryToStablePath(stageSrc, stageDir);
+        Assert.True(sync1.Ok);
+        Assert.False(sync1.StagedPending);
+        Assert.True(File.Exists(sync1.TargetPath));
+
+        File.WriteAllBytes(stageSrc, "v2-updated-binary-payload"u8.ToArray());
+        using (new FileStream(sync1.TargetPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var syncLocked = CliEnvironmentService.SyncCliBinaryToStablePath(stageSrc, stageDir);
+            Assert.True(syncLocked.Ok);
+            Assert.True(syncLocked.StagedPending);
+            Assert.True(File.Exists(sync1.TargetPath + ".new"));
+        }
+        Assert.True(CliEnvironmentService.TryPromotePendingCliBinary(stageDir));
+        Assert.Equal("v2-updated-binary-payload", File.ReadAllText(sync1.TargetPath));
+
+        // 3. MCP JSON / Codex TOML snippet generation & BackupManifestVerifier ControlMode compatibility
+        var mcpJson = CliEnvironmentService.BuildMcpClientConfigJson(sync1.TargetPath);
+        using (var mcpDoc = JsonDocument.Parse(mcpJson))
+        {
+            var srv = mcpDoc.RootElement.GetProperty("mcpServers").GetProperty("dart-network");
+            Assert.Equal(sync1.TargetPath, srv.GetProperty("command").GetString());
+            Assert.Equal("mcp", srv.GetProperty("args")[0].GetString());
+        }
+        var codexToml = CliEnvironmentService.BuildCodexMcpConfigToml(sync1.TargetPath);
+        Assert.Contains("[mcp_servers.dart_network]", codexToml);
+        Assert.Contains($"command = '{sync1.TargetPath}'", codexToml);
+        Assert.Contains("args = [\"mcp\"]", codexToml);
+
+        var quotePath = @"C:\Users\O'Connor\Dart\dartctl.exe";
+        var customDir = Path.Combine(_tempDir, "custom-data");
+        var codexTomlEscaped = CliEnvironmentService.BuildCodexMcpConfigToml(quotePath, customDir);
+        Assert.Contains("command = \"C:\\\\Users\\\\O'Connor\\\\Dart\\\\dartctl.exe\"", codexTomlEscaped);
+        Assert.Contains($"args = [\"mcp\", \"--data-dir\", '{Path.GetFullPath(customDir)}']", codexTomlEscaped);
+
+        Assert.Equal(
+            $"codex mcp add dart_network -- \"{sync1.TargetPath}\" mcp",
+            CliEnvironmentService.BuildCodexMcpAddCommand(sync1.TargetPath));
+        Assert.Equal(
+            $"codex mcp add dart_network -- \"{sync1.TargetPath}\" mcp --data-dir \"{Path.GetFullPath(customDir)}\"",
+            CliEnvironmentService.BuildCodexMcpAddCommand(sync1.TargetPath, customDir));
+        var bmDefault = BackupManifestVerifier.ComputeExpectedForSnapshot(new BackupData
+        {
+            Settings = new AppSettings { ControlMode = ControlConstants.ModeReadOnly }
+        });
+        var bmRw = BackupManifestVerifier.ComputeExpectedForSnapshot(new BackupData
+        {
+            Settings = new AppSettings { ControlMode = ControlConstants.ModeReadWrite }
+        });
+        Assert.NotEqual(bmDefault.Settings, bmRw.Settings);
+
+        // 4. Real compiled dartctl.exe subprocess smoke test (--version, --help, and MCP stdio NDJSON + Content-Length)
+        var cliExe = CliEnvironmentService.ResolveSourceCliExePath();
+        Assert.NotNull(cliExe);
+        Assert.True(File.Exists(cliExe!), $"Expected built dartctl.exe at {cliExe}");
+
+        static async Task<(int Code, string Stdout)> RunCliAsync(string exe, string args, string? stdinPayload = null)
+        {
+            using var p = new System.Diagnostics.Process
+            {
+                StartInfo = new System.Diagnostics.ProcessStartInfo(exe, args)
+                {
+                    UseShellExecute = false,
+                    RedirectStandardInput = stdinPayload != null,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                    CreateNoWindow = true
+                }
+            };
+            p.Start();
+            if (stdinPayload != null)
+            {
+                await p.StandardInput.WriteAsync(stdinPayload);
+                await p.StandardInput.FlushAsync();
+                p.StandardInput.Close();
+            }
+            var outText = await p.StandardOutput.ReadToEndAsync();
+            await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            return (p.ExitCode, outText);
+        }
+
+        var (vCode, vOut) = await RunCliAsync(cliExe!, "--version");
+        Assert.Equal(0, vCode);
+        Assert.StartsWith("dartctl ", vOut.Trim());
+
+        var (hCode, hOut) = await RunCliAsync(cliExe!, "--help");
+        Assert.Equal(0, hCode);
+        Assert.Contains("dartctl route explain", hOut);
+
+        const string ndjsonSession =
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n" +
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n" +
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n" +
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n" +
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}\n" +
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/list\"}\n";
+        var (mcpCode, mcpOut) = await RunCliAsync(cliExe!, "mcp", ndjsonSession);
+        Assert.Equal(0, mcpCode);
+        var mcpLines = mcpOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        Assert.Equal(5, mcpLines.Length);
+        Assert.Contains("\"dart-network-control\"", mcpLines[0]);
+        Assert.Contains("\"id\":2", mcpLines[1]);
+        Assert.Contains("\"dart_route_explain\"", mcpLines[2]);
+        Assert.Contains("\"dart_get_status\"", mcpLines[2]);
+        Assert.Contains("\"resources\":[]", mcpLines[3]);
+        Assert.Contains("\"prompts\":[]", mcpLines[4]);
+
+        const string clBody = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}";
+        var clFrame = $"Content-Length: {Encoding.UTF8.GetByteCount(clBody)}\r\n\r\n{clBody}";
+        var (clCode, clOut) = await RunCliAsync(cliExe!, "mcp", clFrame);
+        Assert.Equal(0, clCode);
+        Assert.StartsWith("Content-Length:", clOut);
+        Assert.Contains("\"id\":9", clOut);
+    }
+
+    [Fact]
+    public async Task GeoDataAndReleaseUpdate_CancelledWhileCoreStopped_AbortsCleanlyWithoutFallbackOrDigestError()
+    {
+        var arch = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "amd64";
+        var zipName = $"fletch-windows-{arch}-v99.0.0.zip";
+
+        using var rsa = RSA.Create(2048);
+        var certReq = new CertificateRequest("CN=127.0.0.1", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddIpAddress(IPAddress.Loopback);
+        certReq.CertificateExtensions.Add(san.Build());
+        using var ephemeralCert = certReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        using var serverCert = X509CertificateLoader.LoadPkcs12(ephemeralCert.Export(X509ContentType.Pfx), password: null);
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var baseUrl = $"https://127.0.0.1:{port}";
+        var releaseJson = $$"""
+            {
+              "tag_name": "v99.0.0",
+              "html_url": "{{baseUrl}}/releases/tag/v99.0.0",
+              "assets": [
+                { "name": "{{zipName}}", "browser_download_url": "{{baseUrl}}/{{zipName}}", "size": 1024 },
+                { "name": "SHA256SUMS.txt", "browser_download_url": "{{baseUrl}}/SHA256SUMS.txt", "size": 120 }
+              ]
+            }
+            """;
+        var releaseBytes = Encoding.UTF8.GetBytes(releaseJson);
+        var shaStallReached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token).ConfigureAwait(false); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var rawStream = client.GetStream())
+                    await using (var ssl = new SslStream(rawStream, leaveInnerStreamOpen: true))
+                    {
+                        try
+                        {
+                            await ssl.AuthenticateAsServerAsync(serverCert, false, false).ConfigureAwait(false);
+                            var buf = new byte[2048];
+                            using var ms = new MemoryStream();
+                            var reqText = "";
+                            while (ms.Length < 16384)
+                            {
+                                var n = await ssl.ReadAsync(buf, serverCts.Token).ConfigureAwait(false);
+                                if (n <= 0) return;
+                                ms.Write(buf, 0, n);
+                                reqText = Encoding.ASCII.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+                                if (reqText.Contains("\r\n\r\n", StringComparison.Ordinal)) break;
+                            }
+                            var firstLine = reqText.Split("\r\n", StringSplitOptions.None)[0];
+                            if (firstLine.Contains("/SHA256SUMS.txt", StringComparison.Ordinal))
+                            {
+                                shaStallReached.TrySetResult();
+                                await Task.Delay(Timeout.Infinite, serverCts.Token).ConfigureAwait(false);
+                                return;
+                            }
+                            var hdr = Encoding.ASCII.GetBytes(
+                                $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {releaseBytes.Length}\r\nConnection: close\r\n\r\n");
+                            await ssl.WriteAsync(hdr, serverCts.Token).ConfigureAwait(false);
+                            await ssl.WriteAsync(releaseBytes, serverCts.Token).ConfigureAwait(false);
+                            await ssl.FlushAsync(serverCts.Token).ConfigureAwait(false);
+                            try { await ssl.ShutdownAsync().ConfigureAwait(false); } catch { }
+                            try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+                            while (await rawStream.ReadAsync(buf, serverCts.Token).ConfigureAwait(false) > 0) { }
+                        }
+                        catch { }
+                    }
+                });
+            }
+        });
+
+        var dir = Path.Combine(_tempDir, "geo-cancel-stopped");
+        var noBin = Path.Combine(dir, "no-bin");
+        Directory.CreateDirectory(noBin);
+        using var ctrl = new DartController(dir, bundledBinDirectory: noBin, proxyBackend: new NoOpSystemProxyBackend());
+        Assert.False(ctrl.Core.IsRunning);
+
+        UpdateService.LoopbackTestPinnedCertSha256 = serverCert.GetCertHashString(HashAlgorithmName.SHA256);
+        try
+        {
+            // Part 1: Cancelling while ResolveShaAsync is fetching SHA256SUMS.txt must cancel cleanly (not swallow into missing-digest)
+            using var shaCts = new CancellationTokenSource();
+            var checkTask = ctrl.Updates.CheckFletchCoreUpdateAsync(
+                "0.11.0", proxyPort: 0, ct: shaCts.Token, overrideReleaseApiUrl: $"{baseUrl}/releases/latest");
+            await shaStallReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            shaCts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => checkTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            // Part 2: Cancelling UpdateGeoDataSafelyAsync while core is stopped + SuppressThrowing dialog awaiter
+            var hookEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ctrl.Updates.UpdateGeoDataTestHook = async (_, hookCt) =>
+            {
+                hookEntered.TrySetResult();
+                await Task.Delay(Timeout.Infinite, hookCt);
+            };
+            using var dialogCts = new CancellationTokenSource();
+            var geoTask = ctrl.UpdateGeoDataSafelyAsync(progress: null, ct: dialogCts.Token);
+            await hookEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            dialogCts.Cancel();
+
+            var rethrowsAtAwaiter = 0;
+            void OnFirstChance(object? s, System.Runtime.ExceptionServices.FirstChanceExceptionEventArgs e)
+            {
+                if (e.Exception is OperationCanceledException) Interlocked.Increment(ref rethrowsAtAwaiter);
+            }
+            // Wait until geoTask transitions to Canceled, then verify SuppressThrowing awaiter throws 0 exceptions
+            await Task.WhenAny(geoTask, Task.Delay(5000));
+            Assert.True(geoTask.IsCanceled);
+
+            AppDomain.CurrentDomain.FirstChanceException += OnFirstChance;
+            try
+            {
+                await geoTask.ConfigureAwait(
+                    ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            }
+            finally
+            {
+                AppDomain.CurrentDomain.FirstChanceException -= OnFirstChance;
+            }
+            Assert.Equal(0, Volatile.Read(ref rethrowsAtAwaiter));
+            Assert.Equal(0, ctrl.PendingRecoveryCount);
+            Assert.Contains(ctrl.Core.GetRecentLogs(),
+                l => l.Line.Contains("UpdateGeoData Cancelled", StringComparison.Ordinal));
+
+            // Part 3: ControlPipeServer Reconfigure -> StopAsync and Win32Native.TryCheckLoopbackTcpPortsListening
+            ctrl.ControlServer.Reconfigure(ControlConstants.ModeReadOnly);
+            await Task.Delay(30);
+            await ctrl.ControlServer.StopAsync(forShutdown: true).WaitAsync(TimeSpan.FromSeconds(3));
+
+            int unboundPort;
+            using (var probeListener = new TcpListener(IPAddress.Loopback, 0))
+            {
+                probeListener.Start();
+                unboundPort = ((IPEndPoint)probeListener.LocalEndpoint).Port;
+            }
+            var tableOk = Win32Native.TryCheckLoopbackTcpPortsListening(
+                port, unboundPort, Environment.ProcessId, out var boundListening, out var unboundListening);
+            if (tableOk)
+            {
+                Assert.True(boundListening);
+                Assert.False(unboundListening);
+            }
+            else
+            {
+                Assert.False(boundListening);
+                Assert.False(unboundListening);
+            }
+            Assert.True(Win32Native.TryCheckLoopbackTcpPortsListening(0, 0, 0, out var z1, out var z2) && z1 && z2);
+        }
+        finally
+        {
+            UpdateService.LoopbackTestPinnedCertSha256 = null;
+            serverCts.Cancel();
+            listener.Stop();
+            await Task.WhenAny(serverTask, Task.Delay(1000));
+        }
+    }
+
+    private sealed class DuplexTestStream(Stream input, Stream output) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => output.Flush();
+        public override Task FlushAsync(CancellationToken ct) => output.FlushAsync(ct);
+        public override int Read(byte[] buffer, int offset, int count) => input.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => input.ReadAsync(buffer, ct);
+        public override void Write(byte[] buffer, int offset, int count) => output.Write(buffer, offset, count);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) => output.WriteAsync(buffer, ct);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 }

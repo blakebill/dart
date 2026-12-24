@@ -47,12 +47,15 @@ public static partial class AppDialogs {
                 MakeDialogScroll(new Border { Padding = new(0, 0, 14, 0), Child = valMsg }, maxH: 64)), compatBar),
                 new(12, 8, 12, 8), 6);
             string fullYaml = ""; string[] previewLines = [];
+            var (noticeBar, showNotice, stopNotice) = CreateDialogNoticeBar();
             var editMainBtn = CreateActionButton("\uE70F", T("Edit Main Config", "编辑主配置"), out _, out _, out _);
             var copyYamlBtn = CreateActionButton("\uE8C8", T("Copy Full YAML", "复制完整 YAML"), out _, out _, out _);
             copyYamlBtn.IsEnabled = false;
             copyYamlBtn.Click += (_, _) => {
-                if (fullYaml.Length > 0)
-                    CopyTextWithToast(fullYaml, ctrl, "Copied full YAML to clipboard.", "已复制完整 YAML 到剪贴板。");
+                if (fullYaml.Length > 0) {
+                    CopyText(fullYaml);
+                    showNotice(T("Copied full YAML to clipboard.", "已复制完整 YAML 到剪贴板。"), false);
+                }
             };
             var (yamlRepeater, lineFactory) = CreatePooledRepeater(() => new YamlPreviewLineControl(),
                 (row, i) => { if ((uint)i < (uint)previewLines.Length) row.Bind(i + 1, previewLines[i]); },
@@ -63,7 +66,7 @@ public static partial class AppDialogs {
                 Cols("1*,Auto,Auto", 8, sourceTitle, spinner, statusBadge), summaryBox,
                 Cols("1*,Auto", 8, Txt(T("Config Preview (YAML)", "配置预览（YAML）"), 12.5, semi: true),
                     HStack(8, editMainBtn, copyYamlBtn)),
-                MakeSubPanel(MakeDialogScroll(yamlRepeater, h: Clamp(root.Size.Height - 420, 150, 260)), new(0), 6)),
+                MakeSubPanel(MakeDialogScroll(yamlRepeater, h: Clamp(root.Size.Height - 420, 150, 260)), new(0), 6), noticeBar),
                 close: T("Close", "关闭"), w: DlgW(root, 440, 620), maxW: 700);
             editMainBtn.Click += (_, _) => { openMainEditor = true; dlg.Hide(); };
             void FinishVal(string badge, string tone, string text, bool danger) {
@@ -115,7 +118,7 @@ public static partial class AppDialogs {
                 catch (Exception ex) { if (!scope.Closed) FinishVal(T("Error", "异常"), "fail", ex.Message, true); }
             }
             scope.Track(RunCheckAsync());
-            await scope.ShowAsync(dlg, MakeDialogCleanup(spinner, lineFactory.TrimPool));
+            await scope.ShowAsync(dlg, () => { stopNotice(); MakeDialogCleanup(spinner, lineFactory.TrimPool)(); });
         }
         if (openMainEditor) await ShowMainConfigEditorDialogAsync(xamlRoot, ctrl);
     }
@@ -126,18 +129,29 @@ public static partial class AppDialogs {
         return ShowInputToolDialogAsync(xamlRoot, I18n.T("tools.route", ctrl.Store.CurrentLanguage), "www.google.com",
             L(en, "Domain or IP address", "输入域名或 IP 地址"), L(en, "Target host or IP", "目标域名或 IP"),
             L(en, "Inspect", "检查"), autoRun: false, en, async (target, output, ct) => {
-                var r = await ctrl.Toolbox.InspectRouteAsync(target, ct); if (ct.IsCancellationRequested) return;
-                var src = r.Source == "live" ? L(en, "Live runtime", "当前运行配置") : L(en, "Generated preview", "静态生成配置");
+                var r = await ctrl.ExplainRouteWithSmartAsync(target, ct: ct); if (ct.IsCancellationRequested) return;
+                var src = r.Source switch {
+                    "fletch-kernel" => L(en, "Fletch kernel dry-run", "Fletch 内核实时求值"),
+                    "live" => L(en, "Live runtime", "当前运行配置"),
+                    _ => L(en, "Generated preview", "静态生成配置")
+                };
                 var dns = r.DnsSkipped ? L(en, "Skipped (IP literal)", "无需解析") : $"{r.DnsResolver} ({r.DnsDetour})";
                 var match = $"{r.MatchedType} {(string.IsNullOrEmpty(r.MatchedPayload) ? "" : "· " + r.MatchedPayload)}";
-                AddKvRows(output, [
+                List<(string, string)> rows = [
                     (L(en, "Host", "目标主机"), r.Host),
                     (L(en, "Resolved IPs", "解析地址"), r.Addresses.Count > 0 ? string.Join(", ", r.Addresses) : (r.DnsError ?? "-")),
                     (L(en, "Config Source", "配置来源"), src), (L(en, "Matched Rule", "命中规则"), match),
                     (L(en, "Policy Chain", "策略链路"), string.Join(" → ", r.Chain)),
                     (L(en, "Final Outbound", "最终出站"), r.FinalOutbound),
                     (L(en, "DNS Path", "DNS 路径"), dns), (L(en, "Confidence", "准确度"), r.Confidence)
-                ]);
+                ];
+                if (r.SmartScore.HasValue || !string.IsNullOrEmpty(r.SmartReason)) {
+                    var scoreStr = r.SmartScore.HasValue ? $"{r.SmartScore}/100 ({r.SmartQualityLevel ?? "-"})" : "-";
+                    var rttStr = r.SmartEwmaRttMs is > 0 ? $" · {r.SmartEwmaRttMs:0} ms" : "";
+                    var reasonStr = !string.IsNullOrEmpty(r.SmartReason) ? $" · {r.SmartReason}" : "";
+                    rows.Add(("Smart v2", $"{scoreStr}{rttStr}{reasonStr}"));
+                }
+                AddKvRows(output, rows.ToArray());
             });
     }
 
@@ -198,21 +212,25 @@ public static partial class AppDialogs {
         }, busy => {
             runBtn.IsEnabled = !busy; if (!busy) spinner.IsActive = false;
         }, ex => ShowPanelError(list, ex.Message));
+        var (noticeBar, showNotice, stopNotice) = CreateDialogNoticeBar();
         runBtn.Click += async (_, _) => await RunDiagAsync();
         exportBtn.Click += async (_, _) => {
             if (last == null) return;
-            await RunSafeAsync(ctrl, async () => {
+            exportBtn.IsEnabled = false;
+            try {
                 var path = await PickSaveFileAsync(ownerWindow,
                     $"dart-network-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.json", ".json", "JSON Report");
                 if (string.IsNullOrEmpty(path)) return;
                 var json = JsonSerializer.Serialize(last, DartJsonContext.Default.NetworkDiagResult);
-                FileUtils.WriteTextAtomic(path, ctrl.Toolbox.RedactForExport(json)); ctrl.RaiseToast(path, false);
-            }, exportBtn);
+                FileUtils.WriteTextAtomic(path, ctrl.Toolbox.RedactForExport(json));
+                showNotice(L(en, $"Saved report: {path}", $"诊断报告已导出：{path}"), false);
+            } catch (Exception ex) { showNotice(ex.Message, true); }
+            finally { exportBtn.IsEnabled = true; }
         };
         _ = RunDiagAsync();
         await scope.ShowAsync(BuildDlg(root, I18n.T("tools.diag", ctrl.Store.CurrentLanguage),
-            VStack(10, HStack(8, runBtn, exportBtn), MakeDialogScroll(list, h: 360)),
-            close: L(en, "Close", "关闭"), w: DlgW(root), maxW: 640), () => spinner.IsActive = false);
+            VStack(10, HStack(8, runBtn, exportBtn), MakeDialogScroll(list, h: 360), noticeBar),
+            close: L(en, "Close", "关闭"), w: DlgW(root), maxW: 640), () => { stopNotice(); spinner.IsActive = false; });
     }
 
     private static string FormatDiagLabel(string id, bool en) => id switch {

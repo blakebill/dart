@@ -269,7 +269,8 @@ public static class UiKit {
         var (fg, bg) = GetBadgeColors(status);
         return new() { CornerRadius = new(4), Padding = new(6, 1.5, 6, 1.5), VerticalAlignment = VAlign.Center,
             Background = BrushOf(bg), BorderBrush = IsHighContrast ? Pal[3] : null, BorderThickness = new(IsHighContrast ? 1 : 0),
-            Child = new TextBlock { Text = text, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = BrushOf(fg) } };
+            Child = new TextBlock { Text = text, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = BrushOf(fg),
+                TextTrimming = TextTrimming.CharacterEllipsis } };
     }
     public static FontIcon FluentIcon(string glyph, double size = 16) => new() { Glyph = glyph, FontSize = size, FontFamily = IconFontFamily };
     public static string StripLeadingFlagRunes(string? raw) {
@@ -356,6 +357,8 @@ public static class UiKit {
         CopyTextWithToast(link, ctrl, "Copied share link to clipboard.", "已复制节点分享链接到剪贴板。"); return true;
     }
     public static Grid Cols(string spec, double spacing, params FrameworkElement?[] cells) => InitCols(new(), spec, spacing, cells);
+    public static Grid HTrimRow(string spec, double spacing, params FrameworkElement?[] cells) =>
+        Align(Cols(spec, spacing, cells), HAlign.Left);
     internal static void SetCols(Grid g, string spec, int rows = 0) {
         g.ColumnDefinitions.Clear(); g.RowDefinitions.Clear();
         foreach (var part in spec.Split(',')) {
@@ -566,7 +569,8 @@ public static class UiKit {
         return (days, used, total, track);
     }
     private static (Grid Header, Action<double> ApplyWidth) CreateReflow(
-        string spec, double colGap, double rowGap, double wrapBelow, FrameworkElement? spanLeft, params FrameworkElement[] cells) {
+        string spec, double colGap, double rowGap, double wrapBelow, FrameworkElement? spanLeft,
+        double wrappedBottomPad, bool stretchWrappedRight, params FrameworkElement[] cells) {
         foreach (var c in cells) c.VerticalAlignment = VAlign.Center;
         var g = Cols(spec, colGap, cells); g.RowDefinitions.Add(new() { Height = GridLength.Auto });
         var (right, wrapped) = (cells[^1], false);
@@ -578,15 +582,18 @@ public static class UiKit {
             else if (g.RowDefinitions.Count > 1) g.RowDefinitions.RemoveAt(1);
             if (spanLeft != null) Grid.SetColumnSpan(spanLeft, wrap ? cells.Length : 1);
             SetPos(right, wrap ? 1 : 0, wrap ? 0 : cells.Length - 1, wrap ? cells.Length : 1);
-            right.HorizontalAlignment = wrap ? HAlign.Left : HAlign.Right;
+            right.Margin = wrap && wrappedBottomPad > 0 ? new(0, 0, 0, wrappedBottomPad) : new(0);
+            right.HorizontalAlignment = wrap ? (stretchWrappedRight ? HAlign.Stretch : HAlign.Left) : HAlign.Right;
         });
     }
     public static (Grid Header, Action<double> ApplyWidth) CreateReflowCommandHeader(
-        FrameworkElement leftTabs, FrameworkElement badge, FrameworkElement rightActions, double wrapBelow = 680) =>
-        CreateReflow("Auto,1*,Auto", 8, 6, wrapBelow, null, leftTabs, badge, rightActions);
+        FrameworkElement leftTabs, FrameworkElement badge, FrameworkElement rightActions,
+        double wrapBelow = 680, bool stretchWrappedRight = false) =>
+        CreateReflow("Auto,1*,Auto", 8, 4, wrapBelow, null, 6, stretchWrappedRight, leftTabs, badge, rightActions);
     public static (Grid Header, Action<double> ApplyWidth) CreateReflowHeaderBar(
-        FrameworkElement left, FrameworkElement right, double wrapBelow = 680, double colGap = 10, double rowGap = 8) =>
-        CreateReflow("1*,Auto", colGap, rowGap, wrapBelow, left, left, right);
+        FrameworkElement left, FrameworkElement right, double wrapBelow = 680, double colGap = 10,
+        double rowGap = 8, double wrappedBottomPad = 0) =>
+        CreateReflow("1*,Auto", colGap, rowGap, wrapBelow, left, wrappedBottomPad, false, left, right);
     public static (DropDownButton Button, Action<bool, string> Sync) CreateLocalizedRadioDropDown(string group,
         (string Key, string Zh, string En)[] opts, string initKey, Action<string> onSel, string? glyph = null, string? accessKey = null) {
         var (label, flyout) = (Txt(size: 12.5), new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight });
@@ -811,7 +818,7 @@ internal sealed partial class BadgeSlot : Grid {
     private int _themeKey = -1;
     public BadgeSlot(string text = "", string status = "neutral", double fontSize = 11, bool centerLabel = false) {
         (CornerRadius, Padding, VerticalAlignment) = (new(4), new(6, 1.5, 6, 1.5), VAlign.Center);
-        _label = new() { FontSize = fontSize, FontWeight = FontWeights.SemiBold };
+        _label = new() { FontSize = fontSize, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
         if (centerLabel) _label.HorizontalAlignment = HAlign.Center; Children.Add(_label);
         if (!string.IsNullOrEmpty(text)) Set(text, status);
     }

@@ -386,6 +386,7 @@ public sealed class AppStore {
         s.TunStack = Norm(s.TunStack, AC.NormalizeTunStack(s.TunStack));
         s.TunMtu = Norm(s.TunMtu, AC.NormalizeTunMtu(s.TunMtu));
         s.TunDnsMode = Norm(s.TunDnsMode, AC.NormalizeTunDnsMode(s.TunDnsMode));
+        s.ControlMode = Norm(s.ControlMode, ControlConstants.NormalizeMode(s.ControlMode));
         s.DnsRemote = Fix(s.DnsRemote, AC.DefaultDnsRemote, !IsValidDnsAddress(s.DnsRemote));
         s.DnsLocal = Fix(s.DnsLocal, AC.DefaultDnsLocal, !IsValidDnsAddress(s.DnsLocal));
         s.TestUrl = Fix(s.TestUrl, AC.DefaultTestUrl,

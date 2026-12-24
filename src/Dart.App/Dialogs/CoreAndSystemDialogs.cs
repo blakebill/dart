@@ -35,19 +35,18 @@ public static partial class AppDialogs {
         using var scope = new DialogAsyncScope(); var checkSeq = 0;
         async Task CheckUpdateAsync(string? curVer) {
             var seq = ++checkSeq;
-            try {
-                var info = await ctrl.Updates.CheckFletchCoreUpdateAsync(
-                    curVer, ctrl.Core.IsRunning ? ctrl.Store.CurrentMixedPort : 0, scope.Token);
-                ctrl.RecordDetectedCoreUpdate(info.HasUpdate ? info.LatestVersion : null, curVer);
-                if (scope.Closed || scope.Busy || seq != checkSeq) return;
-                if (info.HasUpdate && !string.IsNullOrWhiteSpace(info.LatestVersion)) {
-                    var cur = string.IsNullOrWhiteSpace(curVer) ? T("unknown", "未知") : $"v{curVer}";
-                    msg.Text = T($"New Fletch Core v{info.LatestVersion} is available (current {cur}). Click below to update.",
-                        $"发现 Fletch 新版本 v{info.LatestVersion}（当前 {cur}），点击下方按钮即可独立更新内核（无需升级主程序）。");
-                } else if (!string.IsNullOrWhiteSpace(curVer))
-                    msg.Text = T($"Fletch Core v{curVer} is up to date. Core updates are independent from Dart app releases.",
-                        $"当前 Fletch 内核（v{curVer}）已是最新版本；内核支持独立在线更新，无需升级主程序。");
-            } catch { }
+            var (cancelled, info, err) = await AwaitDialogTaskAsync(ctrl.Updates.CheckFletchCoreUpdateAsync(
+                curVer, ctrl.Core.IsRunning ? ctrl.Store.CurrentMixedPort : 0, scope.Token));
+            if (cancelled || err != null || info == null) return;
+            ctrl.RecordDetectedCoreUpdate(info.HasUpdate ? info.LatestVersion : null, curVer);
+            if (scope.Closed || scope.Busy || seq != checkSeq) return;
+            if (info.HasUpdate && !string.IsNullOrWhiteSpace(info.LatestVersion)) {
+                var cur = string.IsNullOrWhiteSpace(curVer) ? T("unknown", "未知") : $"v{curVer}";
+                msg.Text = T($"New Fletch Core v{info.LatestVersion} is available (current {cur}). Click below to update.",
+                    $"发现 Fletch 新版本 v{info.LatestVersion}（当前 {cur}），点击下方按钮即可独立更新内核（无需升级主程序）。");
+            } else if (!string.IsNullOrWhiteSpace(curVer))
+                msg.Text = T($"Fletch Core v{curVer} is up to date. Core updates are independent from Dart app releases.",
+                    $"当前 Fletch 内核（v{curVer}）已是最新版本；内核支持独立在线更新，无需升级主程序。");
         }
         void ApplyUi(string? ver, string? bin, bool kSmart, CoreRuntimeStatus? live, bool pending = false, bool check = false) {
             (dlg.PrimaryButtonText, dlg.IsPrimaryButtonEnabled) = (pending
@@ -73,11 +72,25 @@ public static partial class AppDialogs {
         else ApplyUi(verStr, st.CoreBinaryPath, st.KernelSmart, st, check: true);
         BindProgressPrimary(dlg, scope, progress, msg, T("Downloading and verifying SHA-256...", "正在下载并校验 SHA-256..."), async ct => {
             var fresh = ctrl.Core.ResolveBinaryPath() == null;
-            var ver = fresh ? (await ctrl.InstallFletchCoreAsync((p, s) =>
-                { if (!scope.Closed) (progress.Value, msg.Text) = (Clamp(p * 100, 0, 100), s); }, ct)).Version
-                : await ctrl.UpdateFletchCoreSafelyAsync(MakeDialogProgress(scope, progress), ct);
+            string ver;
+            if (fresh) {
+                var (cancelled, res, err) = await AwaitDialogTaskAsync(ctrl.InstallFletchCoreAsync((p, s) =>
+                    { if (!scope.Closed) (progress.Value, msg.Text) = (Clamp(p * 100, 0, 100), s); }, ct));
+                if (err != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(err).Throw();
+                if (cancelled || scope.Closed) return;
+                ver = res.Version;
+            } else {
+                var (cancelled, res, err) = await AwaitDialogTaskAsync(
+                    ctrl.UpdateFletchCoreSafelyAsync(MakeDialogProgress(scope, progress), ct));
+                if (err != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(err).Throw();
+                if (cancelled || scope.Closed) return;
+                ver = res!;
+            }
             if (!scope.Closed) {
-                var (nextBin, nextSt) = (ctrl.Core.ResolveBinaryPath(bypassCache: true), await ctrl.GetRuntimeStatusAsync(ct: ct));
+                var (stCancelled, nextSt, stErr) = await AwaitDialogTaskAsync(ctrl.GetRuntimeStatusAsync(ct: ct));
+                if (stErr != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(stErr).Throw();
+                if (stCancelled || scope.Closed || nextSt == null) return;
+                var nextBin = ctrl.Core.ResolveBinaryPath(bypassCache: true);
                 msg.Text = fresh ? T($"Downloaded and installed Fletch Core v{ver}.", $"已下载安装 Fletch 内核 v{ver}。")
                                  : T($"Updated Fletch Core to v{ver}.", $"已更新至 Fletch v{ver}。");
                 ApplyUi(ver, nextBin, nextSt.KernelSmart || nextBin != null, nextSt);
@@ -123,14 +136,20 @@ public static partial class AppDialogs {
         using var scope = new DialogAsyncScope();
         var dlg = BuildDlg(root, "GeoData", VStack(12, banner, list, progress, status),
             pri: T("Update GeoData", "更新 GeoData"), close: T("Close", "关闭"), minW: 460);
-        async Task RefreshAsync() { try {
-            var t1 = Task.Run(() => ctrl.Core.GetGeoDataInventory()); var t2 = ctrl.GetRuntimeStatusAsync(ct: scope.Token);
-            await Task.WhenAll(t1, t2); if (!scope.Closed) Render(t1.Result, t2.Result);
-        } catch { } }
+        async Task RefreshAsync() {
+            if (scope.Closed) return;
+            var t1 = Task.Run(() => ctrl.Core.GetGeoDataInventory());
+            var t2 = ctrl.GetRuntimeStatusAsync(ct: scope.Token);
+            var (cancelled, err) = await AwaitDialogTaskAsync(Task.WhenAll(t1, t2));
+            if (!cancelled && err == null && !scope.Closed) Render(t1.Result, t2.Result);
+        }
         scope.Track(RefreshAsync());
         BindProgressPrimary(dlg, scope, progress, status,
             T("Downloading & verifying fletch.fgd.zst...", "正在下载并校验 fletch.fgd.zst..."), async ct => {
-                await ctrl.UpdateGeoDataSafelyAsync(MakeDialogProgress(scope, progress), ct);
+                var (cancelled, err) = await AwaitDialogTaskAsync(
+                    ctrl.UpdateGeoDataSafelyAsync(MakeDialogProgress(scope, progress), ct));
+                if (err != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(err).Throw();
+                if (cancelled || scope.Closed) return;
                 await RefreshAsync();
                 if (!scope.Closed) status.Text = T("fletch.fgd updated successfully.", "fletch.fgd 规则索引更新完成。");
             });
@@ -219,20 +238,25 @@ public static partial class AppDialogs {
         Button exportBtn = MakeBtn(T("Export Backup", "导出备份"), accent: true, minW: 120),
             selectBtn = MakeBtn(T("Select Backup File...", "选择备份文件..."));
         var summaryPanel = new StackPanel { Spacing = 8 }; BackupSummary? selectedSummary = null;
+        var (noticeBar, showNotice, stopNotice) = CreateDialogNoticeBar();
         var pickerBusy = false;
         var dlg = BuildDlg(root, I18n.T("tools.backup", ctrl.Store.CurrentLanguage),
-            VStack(12, HStack(8, exportBtn, selectBtn), summaryPanel), close: T("Close", "关闭"), minW: 460);
+            VStack(12, HStack(8, exportBtn, selectBtn), summaryPanel, noticeBar), close: T("Close", "关闭"), minW: 460);
+        dlg.Closed += (_, _) => stopNotice();
         async Task RunPickerAsync(Func<Task> action) {
             if (pickerBusy) return;
             pickerBusy = true; exportBtn.IsEnabled = selectBtn.IsEnabled = false;
             try { await action(); }
             finally { pickerBusy = false; exportBtn.IsEnabled = selectBtn.IsEnabled = true; }
         }
-        exportBtn.Click += async (_, _) => await RunPickerAsync(() => RunSafeAsync(ctrl, async () => {
-            var path = await PickSaveFileAsync(ownerWindow, $"Dart-backup-{DateTime.Now:yyyyMMdd}.json", ".json", "Dart Backup");
-            if (string.IsNullOrEmpty(path)) return;
-            await Task.Run(() => ctrl.Backups.ExportBackup(path)); ctrl.RaiseToast(T($"Backup saved: {path}", $"备份已导出：{path}"), false);
-        }));
+        exportBtn.Click += async (_, _) => await RunPickerAsync(async () => {
+            try {
+                var path = await PickSaveFileAsync(ownerWindow, $"Dart-backup-{DateTime.Now:yyyyMMdd}.json", ".json", "Dart Backup");
+                if (string.IsNullOrEmpty(path)) return;
+                await Task.Run(() => ctrl.Backups.ExportBackup(path));
+                showNotice(T($"Backup saved: {path}", $"备份已导出：{path}"), false);
+            } catch (Exception ex) { showNotice(ex.Message, true); }
+        });
         selectBtn.Click += async (_, _) => await RunPickerAsync(async () => {
             try {
                 var path = await PickOpenFileAsync(ownerWindow, ".json"); if (string.IsNullOrEmpty(path)) return;
@@ -267,6 +291,160 @@ public static partial class AppDialogs {
             } catch when (!restoredOk) { e.Cancel = true; throw; }
         }, toastCtrl: ctrl, cancelOnError: false);
         await ShowDialogSerializedAsync(dlg);
+    }
+
+    public static async Task ShowCliMcpDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
+        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return;
+        string T(string e, string z) => en ? e : z;
+        var modeOpts = new (string, string, string)[] {
+            (ControlConstants.ModeOff, "已关闭", "Disabled"),
+            (ControlConstants.ModeReadOnly, "仅只读诊断（推荐）", "Read-Only (Default)"),
+            (ControlConstants.ModeReadWrite, "允许切流与规则控制", "Read & Routing Control")
+        };
+        var curMode = ControlConstants.NormalizeMode(ctrl.Store.GetSettings().ControlMode);
+        var modeBadge = new BadgeSlot();
+        var pathBadge = new BadgeSlot();
+        var curCliPath = CliEnvironmentService.ResolveStableCliExePath();
+        var customRoot = ctrl.IsCustomDataDirectory ? ctrl.Store.RootDirectory : null;
+        var curFmt = "json";
+        var pathText = MakeSelTxt(curCliPath);
+        var syncHint = Txt(size: 11.5, subtle: true, wrap: true);
+        syncHint.Visibility = Collapsed;
+        var (noticeBar, showNotice, stopNotice) = CreateDialogNoticeBar();
+        var mcpBox = MakeMonoBox("", "", h: 124, wrap: false);
+        mcpBox.IsReadOnly = true;
+        mcpBox.FontSize = 12;
+        ScrollViewer.SetHorizontalScrollBarVisibility(mcpBox, ScrollBarVisibility.Auto);
+        ScrollViewer.SetVerticalScrollBarVisibility(mcpBox, ScrollBarVisibility.Auto);
+        SetName(mcpBox, T("MCP Client Config", "MCP 客户端配置"));
+
+        var copyCodexAddBtn = MakeBtn(T("Copy codex mcp add", "复制 codex 添加命令"), () => {
+            CopyText(CliEnvironmentService.BuildCodexMcpAddCommand(curCliPath, customRoot));
+            showNotice(T("Copied 'codex mcp add' command.", "已复制 codex mcp add 终端命令。"), false);
+        });
+        copyCodexAddBtn.Visibility = Collapsed;
+
+        void UpdateMcpBox() {
+            mcpBox.Text = curFmt == "codex"
+                ? CliEnvironmentService.BuildCodexMcpConfigToml(curCliPath, customRoot)
+                : CliEnvironmentService.BuildMcpClientConfigJson(curCliPath, customRoot);
+            mcpBox.Select(0, 0);
+            SetVis(copyCodexAddBtn, curFmt == "codex");
+        }
+
+        var fmtSpecs = new (string, string?)[] { ("json", null), ("codex", null) };
+        var (fmtBar, _, syncFmtBar) = CreateSelectorBar(fmtSpecs, curFmt, (key, _) => {
+            curFmt = key;
+            UpdateMcpBox();
+        }, fontSize: 12.5, itemPadding: new(10, 4, 10, 4));
+        syncFmtBar(new[] { T("JSON", "JSON 通用"), "Codex (TOML)" }, curFmt);
+        UpdateMcpBox();
+
+        void UpdateModeBadge(string m) {
+            var (txt, tone) = m switch {
+                ControlConstants.ModeReadWrite => (T("Read & Write", "读写控制"), "warn"),
+                ControlConstants.ModeReadOnly => (T("Read-Only", "只读诊断"), "teal"),
+                _ => (T("Disabled", "已关闭"), "neutral")
+            };
+            modeBadge.Set(txt, tone);
+        }
+
+        var (modeCombo, syncCombo) = CreateLocalizedComboBox(modeOpts, curMode, next => {
+            try {
+                ctrl.SetControlMode(next);
+                UpdateModeBadge(next);
+                showNotice(null, false);
+            } catch (Exception ex) {
+                showNotice(ex.Message, true);
+            }
+        });
+        syncCombo(en, curMode);
+        modeCombo.MinWidth = 180;
+        UpdateModeBadge(curMode);
+
+        var inPath = !ctrl.IsCustomDataDirectory && CliEnvironmentService.IsInUserPath();
+        var pathBtn = MakeBtn("");
+        void UpdatePathUi(bool registered) {
+            inPath = registered;
+            pathBadge.Set(registered ? T("In User PATH", "已加入 PATH") : T("Not in PATH", "未加入 PATH"),
+                registered ? "pass" : "neutral");
+            pathBtn.Content = registered ? T("Remove from PATH", "移出用户 PATH") : T("Add to User PATH", "加入用户 PATH");
+            pathBtn.IsEnabled = !ctrl.IsCustomDataDirectory;
+        }
+        UpdatePathUi(inPath);
+
+        pathBtn.Click += async (_, _) => {
+            pathBtn.IsEnabled = false;
+            try {
+                var target = !inPath;
+                await Task.Run(() => CliEnvironmentService.SetUserPathEnabled(target));
+                UpdatePathUi(CliEnvironmentService.IsInUserPath());
+                showNotice(target
+                    ? T("Added dartctl directory to user PATH. Reopen terminals to use 'dartctl'.",
+                        "已将 dartctl 目录加入用户 PATH，重新打开终端即可使用 dartctl。")
+                    : T("Removed dartctl directory from user PATH.", "已将 dartctl 目录移出用户 PATH。"), false);
+            } catch (Exception ex) {
+                UpdatePathUi(inPath);
+                showNotice(ex.Message, true);
+            }
+        };
+
+        var copyCliBtn = MakeBtn(T("Copy CLI Examples", "复制终端示例"), () => {
+            CopyText("dartctl status\ndartctl route explain github.com\ndartctl node list");
+            showNotice(T("Copied dartctl CLI examples.", "已复制 dartctl 终端命令示例。"), false);
+        });
+        var copyMcpBtn = MakeBtn(T("Copy MCP Config", "复制 MCP 配置"), () => {
+            if (!string.IsNullOrWhiteSpace(mcpBox.Text)) {
+                CopyText(mcpBox.Text);
+                showNotice(curFmt == "codex"
+                    ? T("Copied Codex config.toml snippet (paste into ~/.codex/config.toml).",
+                        "已复制 Codex config.toml 配置（粘贴至 ~/.codex/config.toml）。")
+                    : T("Copied MCP server JSON config.", "已复制 MCP JSON 配置到剪贴板。"), false);
+            }
+        }, accent: true);
+
+        var modeCard = MakeRowCard(VStack(8,
+            Cols("1*,Auto", 8, Txt(T("Named Pipe Control Interface", "命名管道控制接口"), 13.5, semi: true), modeBadge),
+            Txt(T("Current-user SID isolated IPC. Credentials, subscription URLs, and keys are not exposed.",
+                "基于当前登录用户 SID 隔离的本地命名管道，不暴露节点密钥、UUID 与订阅原文。"), 11.5, subtle: true, wrap: true),
+            Cols("1*,Auto", 8, Txt(T("Access Permission", "接口权限"), 12.5, subtle: true), modeCombo)));
+
+        var cliCard = MakeRowCard(VStack(8,
+            Cols("1*,Auto", 8, Txt("dartctl CLI", 13.5, semi: true), pathBadge),
+            pathText, syncHint, HStack(8, pathBtn, copyCliBtn)));
+
+        var mcpHeader = Cols("1*,Auto", 8,
+            VStack(2,
+                Txt(T("MCP Client Config", "MCP 客户端配置"), 13.5, semi: true),
+                Txt("Claude / Cursor / Codex / VS Code / Antigravity", 11.5, subtle: true, wrap: true)),
+            fmtBar);
+
+        var body = VStack(10, modeCard, cliCard, mcpHeader, mcpBox, HStack(8, copyMcpBtn, copyCodexAddBtn), noticeBar);
+        var dlg = BuildDlg(root, I18n.T("tools.mcp", ctrl.Store.CurrentLanguage), body,
+            close: T("Close", "关闭"), w: DlgW(root, 460, 560), maxW: 620);
+
+        using var scope = new DialogAsyncScope();
+        async Task RefreshCliAsync() {
+            var res = await Task.Run(() => ctrl.IsCustomDataDirectory
+                ? (Ok: true, TargetPath: CliEnvironmentService.ResolveSourceCliExePath()
+                    ?? CliEnvironmentService.ResolveStableCliExePath(), StagedPending: false, Error: (string?)null)
+                : CliEnvironmentService.SyncCliBinaryToStablePath());
+            if (scope.Closed) return;
+            curCliPath = res.TargetPath;
+            pathText.Text = curCliPath;
+            var hint = res.StagedPending
+                ? T("An active MCP client is using dartctl.exe; the updated binary will swap in automatically on next start.",
+                    "检测到外部 AI 客户端正在占用 dartctl.exe，新版已暂存，下次启动时将自动替换。")
+                : !res.Ok
+                    ? T($"dartctl.exe not found yet ({res.Error}). Build or install a release package containing dartctl.exe.",
+                        $"暂未找到 dartctl.exe（{res.Error}），请使用包含 dartctl.exe 的完整发行包。")
+                    : "";
+            syncHint.Text = hint;
+            SetVis(syncHint, hint.Length > 0);
+            UpdateMcpBox();
+        }
+        scope.Track(RefreshCliAsync());
+        await scope.ShowAsync(dlg, stopNotice);
     }
 
 }

@@ -60,7 +60,7 @@ dotnet run --project src/Dart.App/Dart.App.csproj -c Release -p:Platform=x64
 Installer packaging uses **Velopack** (restored automatically via `dotnet-tools.json`):
 
 ```powershell
-# Default Fletch build (auto-detects host arch; pass -Arch arm64 or -Arch x64 to target explicitly)
+# Default build (emits both bundled win-<arch> and coreless win-<arch>-nocore installers & portable ZIPs)
 ./scripts/build-installer.ps1
 ./scripts/build-installer.ps1 -Arch arm64
 
@@ -70,7 +70,7 @@ Installer packaging uses **Velopack** (restored automatically via `dotnet-tools.
 # Compile Fletch from a local Rust workspace before packaging
 ./scripts/build-installer.ps1 -BuildFletch
 
-# Build coreless installer/portable package (downloads Fletch core on demand in Dart)
+# Build coreless-only installer & portable package (downloads Fletch core on demand in Dart)
 ./scripts/build-installer.ps1 -NoBundleCore
 
 # Local build without querying GitHub for prior delta releases

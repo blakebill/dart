@@ -51,10 +51,10 @@ public sealed partial class NodesView : ShellPageBase {
     private Action<UIElement, int, bool> _navigateSubTab = null!;
     private Action<CoreRuntimeStatus, List<string>, string, bool, bool>? _updateStrategies;
     private readonly BadgeSlot _countBadge = Align(new BadgeSlot(), HAlign.Left);
-    private StackPanel _nodeToolsCluster = null!;
+    private Grid _nodeToolsCluster = null!;
     private AutoSuggestBox _searchBox = null!;
-    private Button _refreshGroupsBtn = null!;
-    private Border _regionBarCard = null!;
+    private Button _refreshGroupsBtn = null!, _testAllBtn = null!;
+    private Border _regionBarCard = null!, _topCmdCard = null!;
     private InfoBar? _coreCompatBar, _groupsInfoBar;
     private ItemsRepeater _nodesRepeater = null!;
     private PooledElementFactory _pairFactory = null!;
@@ -71,7 +71,7 @@ public sealed partial class NodesView : ShellPageBase {
     private List<NodeRegionSummary> _cachedRegionSummaries = [];
     private NodeRenderState[] _filteredStates = [];
     private long[] _sortKeys = [];
-    private int _filteredCount, _boundPairsCount, _lastPairsRenderHash, _lastGroupsStructHash;
+    private int _filteredCount, _boundPairsCount, _lastPairsRenderHash, _lastGroupsStructHash, _toolsTier = -1;
     private bool _suppressRegionEvent, _isCompactWidth, _hasInitialSyncRender, _hasPairsRenderHash;
     private long _initialEntranceUntilTick, _lastTestSweepUiAt;
     private DispatcherQueueTimer? _expandPairsTimer;
@@ -87,6 +87,9 @@ public sealed partial class NodesView : ShellPageBase {
     internal bool HasRealizedItemsSourceForTest => Initialized && _nodesRepeater.ItemsSource != null;
     internal int CreatedPairRowCountForTest => _pairFactory?.CreatedCount ?? 0;
     internal int RenderedPolicyGroupCardCountForTest => _groupsCardsStack.Children.Count;
+    internal bool IsToolbarUnclippedAtCurrentWidthForTest => _testAllBtn.ActualWidth > 0 && _topCmdCard.ActualWidth > 0
+        && _testAllBtn.TransformToVisual(_topCmdCard).TransformPoint(new(_testAllBtn.ActualWidth, 0)).X
+           <= _topCmdCard.ActualWidth - _topCmdCard.BorderThickness.Right + 1.5;
     public NodesView() => NavigationCacheMode = NavigationCacheMode.Enabled;
     public void SetSubTab(string subTab) => SwitchSubTab(subTab, true);
     internal void TriggerSearchSuggestionsForTest(string query) { EnsureBuilt(); UpdateSearchSuggestions(query); }
@@ -151,10 +154,10 @@ public sealed partial class NodesView : ShellPageBase {
         OnClickSafe(smartRegionsBtn, async () => {
             await AD.ShowSmartRegionsDialogAsync(XamlRoot, Ctrl); await RefreshAsync(forceImmediate: true);
         });
-        var testAllBtn = Id(CreateActionButton("\uEC4A", "", out var testAllLbl, out var testAllRing, out var testAllIcon,
+        _testAllBtn = Id(CreateActionButton("\uEC4A", "", out var testAllLbl, out var testAllRing, out var testAllIcon,
             withRing: true, accent: true, accessKey: "E", bold: true, fontSize: 13, padding: new(12, 0, 12, 0)),
             "NodesTestAllButton");
-        OnClickSafe(testAllBtn, async () => {
+        OnClickSafe(_testAllBtn, async () => {
             await Ctrl.TestAllNodesDelayAsync((_, _) => {
                 var (now, prev) = (Environment.TickCount64, Interlocked.Read(ref _lastTestSweepUiAt));
                 if (now - prev < 220 || Interlocked.CompareExchange(ref _lastTestSweepUiAt, now, prev) != prev) return;
@@ -162,13 +165,37 @@ public sealed partial class NodesView : ShellPageBase {
             });
             if (IsPageActive) await RefreshAsync(forceImmediate: true);
         }, disableSelf: true, ring: testAllRing, hideIcon: testAllIcon);
-        _nodeToolsCluster = HStack(8, _searchBox, sortDrop, smartRegionsBtn, testAllBtn);
+        _nodeToolsCluster = new() { ColumnSpacing = 6, RowSpacing = 6, Children = { _searchBox, sortDrop, smartRegionsBtn, _testAllBtn } };
         (_refreshGroupsBtn = CreateActionButton(null, "", out var refreshGroupsLbl, out _, out _, accessKey: "R", padding: new(12, 0, 12, 0)))
             .Visibility = Collapsed;
         OnClickSafe(_refreshGroupsBtn, () => RefreshAsync(forceImmediate: true));
-        var (topCmdBar, applyCmdW) = CreateReflowCommandHeader(_viewModeBar, _countBadge,
-            HStack(6, _nodeToolsCluster, _refreshGroupsBtn), 700);
+        var rightHost = new Grid { Children = { _nodeToolsCluster, _refreshGroupsBtn } };
+        var (topCmdBar, applyCmdW) = CreateReflowCommandHeader(_viewModeBar, _countBadge, rightHost, 700, stretchWrappedRight: true);
         OnWidth(applyCmdW);
+        OnWidth(w => {
+            var tier = w < 540 ? 2 : w < 700 ? 1 : 0;
+            if (tier == _toolsTier) return;
+            _toolsTier = tier;
+            if (tier == 0) {
+                SetCols(_nodeToolsCluster, "Auto,Auto,Auto,Auto");
+                (_searchBox.Width, _searchBox.MinWidth, _searchBox.MaxWidth, _searchBox.HorizontalAlignment) =
+                    (168, 0, double.PositiveInfinity, HAlign.Left);
+                (_nodeToolsCluster.HorizontalAlignment, _refreshGroupsBtn.HorizontalAlignment) = (HAlign.Right, HAlign.Right);
+                SetPos(_searchBox, 0, 0); SetPos(sortDrop, 0, 1); SetPos(smartRegionsBtn, 0, 2); SetPos(_testAllBtn, 0, 3);
+            } else if (tier == 1) {
+                SetCols(_nodeToolsCluster, "1*,Auto,Auto,Auto");
+                (_searchBox.Width, _searchBox.MinWidth, _searchBox.MaxWidth, _searchBox.HorizontalAlignment) =
+                    (double.NaN, 120, 240, HAlign.Stretch);
+                (_nodeToolsCluster.HorizontalAlignment, _refreshGroupsBtn.HorizontalAlignment) = (HAlign.Stretch, HAlign.Left);
+                SetPos(_searchBox, 0, 0); SetPos(sortDrop, 0, 1); SetPos(smartRegionsBtn, 0, 2); SetPos(_testAllBtn, 0, 3);
+            } else {
+                SetCols(_nodeToolsCluster, "Auto,Auto,Auto,1*", rows: 2);
+                (_searchBox.Width, _searchBox.MinWidth, _searchBox.MaxWidth, _searchBox.HorizontalAlignment) =
+                    (double.NaN, 120, double.PositiveInfinity, HAlign.Stretch);
+                (_nodeToolsCluster.HorizontalAlignment, _refreshGroupsBtn.HorizontalAlignment) = (HAlign.Stretch, HAlign.Left);
+                SetPos(_searchBox, 0, 0, 4); SetPos(sortDrop, 1, 0); SetPos(smartRegionsBtn, 1, 1); SetPos(_testAllBtn, 1, 2);
+            }
+        });
         OnLoc((lang, en) => {
             var nSmart = Ctrl.Store.GetSettings().SmartRegions.Count;
             syncSort(en, _sortMode); SetA11y(sortDrop, en ? "Sort nodes" : "节点排序", en ? "Sort nodes (Alt+O)" : "节点排序 (Alt+O)");
@@ -177,7 +204,7 @@ public sealed partial class NodesView : ShellPageBase {
                 ? (en ? "Configure Smart region scope (Alt+G)" : "配置 Smart 地区范围 (Alt+G)")
                 : (en ? $"Smart region scope ({nSmart} selected) (Alt+G)" : $"Smart 地区范围（已选 {nSmart} 个地区） (Alt+G)"));
             (testAllLbl.Text, refreshGroupsLbl.Text) = (I18n.T("dash.testAll", lang), en ? "Refresh" : "刷新");
-            SetTip(testAllBtn, $"{testAllLbl.Text} (Alt+E)");
+            SetTip(_testAllBtn, $"{testAllLbl.Text} (Alt+E)");
         });
         _regionSelectorBar.SelectionChanged += (_, _) => {
             if (_suppressRegionEvent || _regionSelectorBar.SelectedItem is not SelectorBarItem { Tag: string code }) return;
@@ -195,7 +222,8 @@ public sealed partial class NodesView : ShellPageBase {
         (_nodesRepeater.HorizontalCacheLength, _nodesRepeater.VerticalCacheLength) = (0, 0.5);
         AddTo(_nodesPane, _strategyGrid, _regionBarCard, _emptyStateHost, _nodesRepeater);
         var (subTabFrame, navSubTab) = CreateSubTabFrame(_nodesPane, 0); _navigateSubTab = navSubTab;
-        Content = VStack(8, MakePanel(topCmdBar, new(10, 4, 10, 4)), subTabFrame);
+        _topCmdCard = MakePanel(topCmdBar, new(10, 4, 10, 4));
+        Content = VStack(8, _topCmdCard, subTabFrame);
     }
     protected override void OnViewReady() {
         if (AreAnimationsEnabled()) _initialEntranceUntilTick = Environment.TickCount64 + PairCapSettleMs;
@@ -446,7 +474,7 @@ public sealed partial class NodesView : ShellPageBase {
                           nowTxt = Txt(size: 12, ellipsis: true);
                 BadgeSlot activeBadge = new() { Visibility = Collapsed }, delayBadge = new() { Visibility = Collapsed };
                 BadgeSlot? modeBadge = idx == 1 ? new() : null;
-                FrameworkElement titleSlot = modeBadge != null ? HStack(6, titleTxt, modeBadge) : titleTxt;
+                FrameworkElement titleSlot = modeBadge != null ? HTrimRow("Auto,*", 6, titleTxt, modeBadge) : titleTxt;
                 var hdr = Cols("Auto,1*,Auto", 8, MakeIconChip(d.Glyph, d.Accent, 28, 13, 6), titleSlot, activeBadge);
                 if (idx == 2) hdr.Margin = new(0, 0, 30, 0);
                 var btn = new Button { HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
@@ -593,7 +621,7 @@ public sealed partial class NodesView : ShellPageBase {
                     throw;
                 }
             });
-        });
+        }, fontSize: 13, itemPadding: new(9, 4, 9, 4));
         syncRef = syncMode; syncMode(modeLabels, g.OverrideMode);
         var canExp = g.Selectable && g.OverrideMode == "source" && g.Choices.Count > 0;
         RadioButtons? radios = null; TextBlock? subRef = null;
@@ -745,8 +773,9 @@ public sealed partial class NodesView : ShellPageBase {
         public NodeCardSlot(DartController ctrl, Func<Task> refresh,
             Action<NodeCardSlot, FrameworkElement, ContextRequestedEventArgs> onCtx) {
             _ctrl = ctrl;
+            _metaText.Margin = _qualityBadge.Margin = new(6, 0, 0, 0);
             _selectBtn.Content = VStack(3, Cols("Auto,1*,Auto", 6, _regionBadge, _nameText, _winnerBadgesRow),
-                HStack(6, _protoBadge, _metaText, _qualityBadge));
+                HTrimRow("Auto,*,Auto", 0, _protoBadge, _metaText, _qualityBadge));
             _selectBtn.PointerEntered += (_, _) => SetToolTipIfChanged(_selectBtn, _selectTip.Length == 0 ? null : _selectTip);
             _selectBtn.Click += (_, _) => {
                 if (_hasState) _ = RunSafeAsync(_ctrl, async () => { await _ctrl.SelectNodeAsync(_state.Entry.Node.Name); await refresh(); });

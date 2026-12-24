@@ -24,6 +24,7 @@ public sealed partial class DnsView : LivePollingPageBase {
         _clearCacheCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Refresh), "D", id: "DnsClearCacheButton");
     private readonly Border _emptyHost = new() { Visibility = Collapsed };
     private readonly List<DnsRecordItem> _filterScratch = [];
+    private Grid _leftFilters = null!;
     private ItemsRepeater _rowsRepeater = null!;
     private PooledElementFactory _rowFactory = null!;
     private IReadOnlyList<DnsRecordItem> _filtered = [];
@@ -35,7 +36,12 @@ public sealed partial class DnsView : LivePollingPageBase {
     public override string TabKey => "dns";
     protected override TimeSpan BasePollInterval => TimeSpan.FromSeconds(2.5);
     protected override void OnViewportHeightChanged(double h) => _emptyHost.MinHeight = Clamp(h - 170, 96, 360);
-    protected override void OnResponsiveWidthChanged(double w, bool force) => SearchBox.Width = w < 680 ? 220 : w < 920 ? 245 : 290;
+    protected override void OnResponsiveWidthChanged(double w, bool force) {
+        var narrow = w > 0 && w < 680;
+        _leftFilters.ColumnDefinitions[0].Width = narrow ? Star() : GridLength.Auto;
+        (SearchBox.Width, SearchBox.MinWidth, SearchBox.HorizontalAlignment) = narrow
+            ? (double.NaN, 110, HAlign.Stretch) : (w < 920 ? 245 : 290, 0, HAlign.Left);
+    }
     protected override void OnPollingStopped(bool clearCache) { _stoppedRenderKey = ""; ResetViewState(); }
     protected override void ReapplyCachedSnapshot(bool en) { if (_lastSnap != null) ApplySnapshotToUi(_lastSnap, en); }
     private void ShowEmpty(string msg) =>
@@ -66,13 +72,14 @@ public sealed partial class DnsView : LivePollingPageBase {
             syncType(en, _typeFilter); SetA11y(typeDrop, en ? "DNS record type filter" : "DNS 记录类型筛选");
             (flushDns.Text, flushFakeIp.Text) = (T("dns.flushDns"), T("dns.flushFakeIp"));
         });
-        var (toolbar, applyW) = CreateReflowHeaderBar(HStack(8, SearchBox, srcDrop, typeDrop),
+        _leftFilters = Cols("Auto,Auto,Auto", 6, SearchBox, srcDrop, typeDrop);
+        var (toolbar, applyW) = CreateReflowHeaderBar(_leftFilters,
             CreateCommandBar(PauseCmd, ResetCmd, _clearListCmd, _clearCacheCmd), 680, 8, 8);
         OnWidth(applyW);
         (_rowsRepeater, _rowFactory) = CreatePooledRepeater(
             () => new DnsRowControl(d => SearchBox.Text = d, t => CopyWithToast(t, "Copied DNS record.", "已复制 DNS 记录。")),
             (row, idx) => { if (idx >= 0 && idx < _filtered.Count) row.Bind(_filtered[idx], IsEn); }, r => r.Clear(), 4, 16);
-        Content = VStack(8, KpiGrid, MakePanel(toolbar, new(10, 2, 6, 2)), _emptyHost, _rowsRepeater);
+        Content = VStack(8, KpiGrid, MakePanel(toolbar, new(10, 5, 6, 5)), _emptyHost, _rowsRepeater);
     }
     private void ResetViewState() {
         (_filtered, _lastSnap, _hasSig, _boundCount) = ([], null, false, 0);
@@ -169,7 +176,10 @@ public sealed partial class DnsView : LivePollingPageBase {
     private sealed partial class DnsRowControl : Grid {
         private readonly BadgeSlot _srcBadge = new(), _typeBadge = new();
         private readonly HyperlinkButton _domainBtn = new() { Padding = new(0), FontSize = 13, FontWeight = FontWeights.SemiBold };
-        private readonly TextBlock _meta = Txt(size: 11.5, subtle: true, ellipsis: true),
+        private readonly TextBlock _domainText = new() {
+                FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis
+            },
+            _meta = Txt(size: 11.5, subtle: true, ellipsis: true),
             _answer = Align(Txt(size: 12, mono: true, ellipsis: true), HAlign.Right),
             _latency = Align(Txt(size: 11, subtle: true, mono: true), HAlign.Right);
         private readonly Button _copyBtn = MakeIconButton("\uE8C8", out _, 11, 28);
@@ -179,9 +189,11 @@ public sealed partial class DnsView : LivePollingPageBase {
 
         public DnsRowControl(Action<string> onFilterDomain, Action<string> onCopy) {
             StyleCardPanel(this, new(10, 6, 10, 6), 6);
+            _domainBtn.Content = _domainText;
             _domainBtn.Click += (_, _) => { if (_item is { Domain.Length: > 0 } it) onFilterDomain(it.Domain); };
             _copyBtn.Click += (_, _) => { if (_item is { } it) onCopy($"{it.Domain} ({it.Qtype}) -> {FmtAns(it.Answers, _boundKey.En)}"); };
-            InitCols(this, "1.3*,1*,Auto", 12, VStack(2, HStack(6, _srcBadge, _typeBadge, _domainBtn), _meta),
+            InitCols(this, "1.3*,1*,Auto", 12,
+                VStack(2, HTrimRow("Auto,*", 6, HStack(6, _srcBadge, _typeBadge), _domainBtn), _meta),
                 Align(VCenter(2, _answer, _latency), HAlign.Right), _copyBtn);
         }
         public void Bind(DnsRecordItem item, bool en) {
@@ -196,7 +208,7 @@ public sealed partial class DnsView : LivePollingPageBase {
             _srcBadge.Set(lbl, tone);
             var qt = string.IsNullOrWhiteSpace(item.Qtype) ? "A" : item.Qtype.ToUpperInvariant();
             _typeBadge.Set(qt, qt switch { "AAAA" => "teal", "HTTPS" or "SVCB" => "warn", "HOST" => "neutral", _ => "indigo" });
-            _domainBtn.Content = item.Domain;
+            SetText(_domainText, item.Domain);
             var t = DateTimeOffset.TryParse(item.Time, out var dto) ? dto.ToLocalTime().ToString("HH:mm:ss") : item.Time;
             SetText(_meta, string.IsNullOrEmpty(item.Upstream) ? t : $"{t} · {item.Upstream}"); SetText(_answer, FmtAns(item.Answers, en));
             var lat = item.LatencyMs <= 0 ? "< 1 ms" : $"{item.LatencyMs} ms";

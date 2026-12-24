@@ -47,7 +47,8 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     private readonly List<ConnectionItem> _filterScratch = [];
     private Action<string[]?, string?> _syncViewModeBar = null!;
     private Action<UIElement, int, bool> _navigateModePane = null!;
-    private StackPanel _sortControls = null!, _rightControls = null!;
+    private Grid _leftFilters = null!;
+    private StackPanel _filterDrops = null!, _sortControls = null!, _rightControls = null!;
     private StackPanel? _statsControls, _closedPane, _statsPane;
     private Border? _closedEmptyHost, _statsEmptyHost;
     private ItemsRepeater _liveRepeater = null!;
@@ -59,7 +60,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     private List<ConnectionGroupStat> _currentStats = [];
     private string _viewMode = "live", _netFilter = "", _routeFilter = "", _outboundFilter = "",
         _sortBy = "time", _statsGroupBy = "outbound", _lastLabelsKey = "", _stoppedRenderKey = "";
-    private bool _sortDesc = true, _statsIncludeClosed = true, _hasRenderedSig;
+    private bool _sortDesc = true, _statsIncludeClosed = true, _hasRenderedSig, _stackedFilters;
     private int _boundLiveCount, _boundClosedCount, _boundStatsCount, _lastFilterSigHash;
     private DateTimeOffset _lastRenderUtc = DateTimeOffset.UtcNow;
     private ConnectionSnapshotView? _lastRenderedSnap;
@@ -71,7 +72,16 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         ClearListsAndPools();
     }
     protected override void ReapplyCachedSnapshot(bool en) { if (_lastRenderedSnap != null) ApplySnapshotToUi(_lastRenderedSnap, en); }
-    protected override void OnResponsiveWidthChanged(double w, bool force) => SearchBox.Width = w < 700 ? 220 : w < 920 ? 235 : 280;
+    protected override void OnResponsiveWidthChanged(double w, bool force) {
+        var stacked = w > 0 && w < 580;
+        if (force || stacked != _stackedFilters) {
+            _stackedFilters = stacked;
+            SetCols(_leftFilters, stacked ? "1*" : "Auto,Auto", stacked ? 2 : 0);
+            SetPos(SearchBox, 0, 0); SetPos(_filterDrops, stacked ? 1 : 0, stacked ? 0 : 1);
+            SearchBox.HorizontalAlignment = stacked ? HAlign.Stretch : HAlign.Left;
+        }
+        SearchBox.Width = stacked ? double.NaN : w < 700 ? 180 : w < 920 ? 235 : 280;
+    }
     private (ItemsRepeater Rep, PooledElementFactory Fac) MakeConnRepeater(Func<List<ConnectionItem>> rows) =>
         CreatePooledRepeater(
             () => new ConnectionRowControl(_ctxMenu.FilterText, _ctxMenu.ShowDetails, _ctxMenu.CloseConn, _ctxMenu.Show),
@@ -84,7 +94,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         _kpiDownSub.Margin = _kpiUpSub.Margin = new(0, 0, 0, 1);
         InitPollingScaffolding(T("conns.searchPlaceholder"), 220, ReapplyCurrentSnapshot,
             () => _netFilter = _routeFilter = _outboundFilter = "",
-            [null!, null!, HStack(6, _kpiDownVal, _kpiDownSub), HStack(6, _kpiUpVal, _kpiUpSub)]);
+            [null!, null!, HTrimRow("Auto,*", 6, _kpiDownVal, _kpiDownSub), HTrimRow("Auto,*", 6, _kpiUpVal, _kpiUpSub)]);
         KpiValues[1].Text = "0 / 0";
         var (viewModeBar, _, syncViewModeBar) = CreateSelectorBar(ViewModeSpecs, "live", (next, _) => {
             if (SuppressFilterEvents || next == _viewMode) return;
@@ -118,8 +128,9 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         sortDirBtn.Click += (_, _) => { _sortDesc = !_sortDesc; ReapplyCurrentSnapshot(); };
         (_sortControls, _rightControls) = (HStack(6, sortDrop, sortDirBtn), Align(HStack(6), HAlign.Right));
         _rightControls.Children.Add(_sortControls);
-        var (filterGrid, applyFilterW) = CreateReflowHeaderBar(
-            HStack(6, SearchBox, netDrop, routeDrop, outboundDrop), _rightControls, 700, 8, 8);
+        _filterDrops = HStack(6, netDrop, routeDrop, outboundDrop);
+        _leftFilters = new() { ColumnSpacing = 6, RowSpacing = 6, Children = { SearchBox, _filterDrops } };
+        var (filterGrid, applyFilterW) = CreateReflowHeaderBar(_leftFilters, _rightControls, 700, 8, 8);
         OnWidth(applyFilterW);
         OnLoc((lang, en) => {
             syncNet(en, _netFilter); SetName(netDrop, en ? "Protocol filter" : "网络协议筛选");
@@ -147,7 +158,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         (_liveRepeater, _rowFactory) = MakeConnRepeater(() => _currentLiveFiltered);
         AddTo(_livePane, _liveEmptyHost, _liveRepeater);
         var (subTabFrame, navModePane) = CreateSubTabFrame(_livePane, 0); _navigateModePane = navModePane;
-        Content = VStack(8, KpiGrid, MakePanel(VStackDivided(4, modeHeaderGrid, filterGrid), new(10, 2, 8, 6)), subTabFrame);
+        Content = VStack(8, KpiGrid, MakePanel(VStackDivided(4, modeHeaderGrid, filterGrid), new(10, 2, 8, 8)), subTabFrame);
     }
     protected override void OnViewportHeightChanged(double height) {
         var minH = _liveEmptyHost.MinHeight = Clamp(height - 210, 96, 360);
@@ -429,10 +440,13 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     private sealed partial class ConnectionRowControl : Grid {
         private readonly BadgeSlot _routeBadge = new(), _netBadge = new(), _closedBadge = new() { Visibility = Collapsed };
         private readonly HyperlinkButton _hostBtn = new() { Padding = new(0), FontSize = 13, FontWeight = FontWeights.SemiBold };
-        private readonly TextBlock _durationText = Txt(size: 11, subtle: true, mono: true),
+        private readonly TextBlock _hostText = new() {
+                FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis
+            },
+            _durationText = Txt(size: 11, subtle: true, mono: true),
             _ruleText = Txt(size: 11.5, subtle: true, ellipsis: true),
             _chainText = Align(Txt(size: 12, ellipsis: true), HAlign.Right),
-            _trafficText = Align(Txt(size: 11, subtle: true, mono: true), HAlign.Right);
+            _trafficText = Align(Txt(size: 11, subtle: true, mono: true, ellipsis: true), HAlign.Right);
         private readonly Button _actionBtn;
         private readonly FontIcon _actionIcon = FluentIcon("\uE711", 10);
         private ConnectionItem? _boundConn;
@@ -445,6 +459,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         public ConnectionRowControl(Action<string> onFilter, Func<ConnectionItem, Task> onDetails, Func<string, Task> onClose,
             Action<ConnectionRowControl, FrameworkElement, ContextRequestedEventArgs> onCtx) {
             StyleCardPanel(this, new(10, 6, 10, 6), 6);
+            _hostBtn.Content = _hostText;
             _hostBtn.Click += (_, _) => { if (_boundHost.Length > 0) onFilter(_boundHost); };
             _actionBtn = new() { Content = _actionIcon, Padding = new(8, 6, 8, 6), CornerRadius = new(6), VerticalAlignment = VAlign.Center };
             _actionBtn.Click += async (_, _) => {
@@ -454,7 +469,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
                 try { await onClose(_boundKey.Id); } finally { _actionBtn.IsEnabled = true; }
             };
             InitCols(this, "1.35*,1*,Auto", 12,
-                VStack(2, HStack(6, _routeBadge, _netBadge, _closedBadge, _hostBtn, _durationText), _ruleText),
+                VStack(2, HTrimRow("Auto,*,Auto", 6, HStack(6, _routeBadge, _netBadge, _closedBadge), _hostBtn, _durationText), _ruleText),
                 Align(VCenter(2, _chainText, _trafficText), HAlign.Right), _actionBtn);
             ContextRequested += (_, args) => onCtx(this, this, args);
         }
@@ -470,7 +485,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
                 _netBadge.Set(net, Eq(net, "UDP") ? "warn" : "indigo");
                 if (isClosed) _closedBadge.Set(en ? "CLOSED" : "已关闭", "neutral"); _closedBadge.SetVisible(isClosed);
                 var ep = string.IsNullOrEmpty(conn.Metadata.DestinationPort) ? _boundHost : $"{_boundHost}:{conn.Metadata.DestinationPort}";
-                (_hostBtn.Content, _actionIcon.Glyph) = (ep, isClosed ? "\uE946" : "\uE711");
+                SetText(_hostText, ep); _actionIcon.Glyph = isClosed ? "\uE946" : "\uE711";
                 SetA11y(_actionBtn, isClosed
                     ? (en ? $"Inspect connection {ep}" : $"查看连接详情 {ep}") : (en ? $"Close connection {ep}" : $"断开连接 {ep}"));
                 var rule = !string.IsNullOrEmpty(conn.RulePayload) && !conn.Rule.Contains(conn.RulePayload, StringComparison.OrdinalIgnoreCase)

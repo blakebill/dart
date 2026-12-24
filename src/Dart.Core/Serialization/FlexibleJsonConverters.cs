@@ -28,6 +28,8 @@ namespace Dart.Core.Serialization;
 [JsonSerializable(typeof(HaloCarriersResponse)), JsonSerializable(typeof(HaloPerformanceResponse))]
 [JsonSerializable(typeof(GitHubReleaseDto)), JsonSerializable(typeof(IpifyResponseDto))]
 [JsonSerializable(typeof(UiSelfTestReport)), JsonSerializable(typeof(TunHelperStartRequest))]
+[JsonSerializable(typeof(ControlRpcRequest)), JsonSerializable(typeof(ControlRpcResponse))]
+[JsonSerializable(typeof(FletchRouteExplainRequest)), JsonSerializable(typeof(FletchRouteExplainResponse))]
 [JsonSerializable(typeof(Dictionary<string, string>)), JsonSerializable(typeof(Dictionary<string, Dictionary<string, long>>))]
 public partial class DartJsonContext : JsonSerializerContext {
     private static DartJsonContext? _compact;

@@ -76,7 +76,10 @@ public static partial class AppDialogs {
                 $"Dialog show skipped ({ex.GetType().Name} 0x{unchecked((uint)ex.HResult):X8}): {ex.Message}");
             return (ContentDialogResult.None, false);
         }
-        finally { if (ReferenceEquals(_currentDialog, dlg)) _currentDialog = null; }
+        finally {
+            if (ReferenceEquals(_currentDialog, dlg)) _currentDialog = null;
+            _dialogActive = false;
+        }
     }
     private static async Task<ContentDialogResult> ShowDialogSerializedAsync(ContentDialog dlg) =>
         (await ShowDialogSerializedWithStatusAsync(dlg)).Result;
@@ -89,6 +92,17 @@ public static partial class AppDialogs {
         (dlg.Content, dlg.PrimaryButtonText, dlg.SecondaryButtonText, dlg.CloseButtonText) = (body, pri ?? "", sec ?? "", close ?? "");
         dlg.DefaultButton = def == ContentDialogButton.None && pri != null ? ContentDialogButton.Primary : def;
         return dlg;
+    }
+    private static async Task<(bool Cancelled, Exception? Error)> AwaitDialogTaskAsync(Task task) {
+        await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        if (task.IsCanceled) return (true, null);
+        if (task.Exception?.GetBaseException() is { } ex)
+            return ex is OperationCanceledException ? (true, null) : (false, ex);
+        return (false, null);
+    }
+    private static async Task<(bool Cancelled, T? Value, Exception? Error)> AwaitDialogTaskAsync<T>(Task<T> task) {
+        var (cancelled, err) = await AwaitDialogTaskAsync((Task)task);
+        return cancelled || err != null ? (cancelled, default, err) : (false, task.Result, null);
     }
     private sealed partial class DialogAsyncScope : IDisposable {
         private readonly CancellationTokenSource _cts = new();
@@ -106,8 +120,11 @@ public static partial class AppDialogs {
             if (Busy || Closed) return;
             Busy = true; onBusy?.Invoke(true);
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); _ops.Add(tcs.Task);
-            try { await action(Token); }
-            catch (OperationCanceledException) { } catch (Exception ex) { if (!Closed) onError?.Invoke(ex); }
+            try {
+                var (cancelled, err) = await AwaitDialogTaskAsync(action(Token));
+                if (!cancelled && err != null && !Closed) onError?.Invoke(err);
+            } catch (OperationCanceledException) { }
+            catch (Exception ex) { if (!Closed) onError?.Invoke(ex); }
             finally {
                 Busy = false; tcs.TrySetResult();
                 if (!Closed) onBusy?.Invoke(false);
@@ -258,6 +275,27 @@ public static partial class AppDialogs {
     private static void SetErrorBar(InfoBar bar, string? msg) {
         bar.IsOpen = false;
         if (msg == null) bar.Visibility = Collapsed; else (bar.Message, bar.Visibility, bar.IsOpen) = (msg, Visible, true);
+    }
+    private static (InfoBar Bar, Action<string?, bool> Show, Action Stop) CreateDialogNoticeBar() {
+        var bar = MakeInfoBar(closable: true);
+        Microsoft.UI.Dispatching.DispatcherQueueTimer? timer = null;
+        bar.RegisterPropertyChangedCallback(InfoBar.IsOpenProperty,
+            static (s, _) => { if (s is InfoBar b && !b.IsOpen) b.Visibility = Collapsed; });
+        void Stop() => timer?.Stop();
+        void Show(string? msg, bool isError) {
+            timer?.Stop(); bar.IsOpen = false;
+            if (string.IsNullOrWhiteSpace(msg)) { bar.Visibility = Collapsed; return; }
+            (bar.Severity, bar.Message, bar.Visibility, bar.IsOpen) =
+                (isError ? InfoBarSeverity.Error : InfoBarSeverity.Success, msg, Visible, true);
+            if (!isError && Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread() is { } dq) {
+                if (timer == null) {
+                    (timer = dq.CreateTimer()).IsRepeating = false;
+                    timer.Tick += (_, _) => { bar.IsOpen = false; bar.Visibility = Collapsed; };
+                }
+                timer.Interval = TimeSpan.FromSeconds(3.2); timer.Start();
+            }
+        }
+        return (bar, Show, Stop);
     }
     private static void AddKvRows(Panel parent, ReadOnlySpan<(string Key, string Val)> rows, bool compact = false)
         { foreach (var (k, v) in rows) AddKvRow(parent, k, v, compact ? 108 : 152, compact ? 10 : 12); }

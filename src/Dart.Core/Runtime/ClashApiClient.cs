@@ -24,6 +24,7 @@ public sealed class ClashApiClient : IDisposable {
     private readonly Lock _sessionTotalsLock = new();
     private long _cacheEpoch, _cacheWriteSeq, _sessionTotalUp, _sessionTotalDown, _lastSessionSyncMs;
     private volatile EndpointConfig _endpoint = new(9090, "");
+    private volatile bool _routeExplainUnsupported;
 
     private static HttpClient CreateHttp(int poolMin, int? maxConns = null, long? maxBuf = null) {
         var h = new SocketsHttpHandler {
@@ -34,7 +35,10 @@ public sealed class ClashApiClient : IDisposable {
         if (maxBuf.HasValue) c.MaxResponseContentBufferSize = maxBuf.Value; return c;
     }
 
-    public void Configure(int port, string secret) => _endpoint = new(port, secret ?? "");
+    public void Configure(int port, string secret) {
+        _endpoint = new(port, secret ?? "");
+        _routeExplainUnsupported = false;
+    }
     public (long TotalUp, long TotalDown) SessionTrafficTotals {
         get { lock (_sessionTotalsLock) return (_sessionTotalUp, _sessionTotalDown); }
     }
@@ -42,6 +46,7 @@ public sealed class ClashApiClient : IDisposable {
     public void ResetSessionTraffic() {
         lock (_sessionTotalsLock) (_sessionTotalUp, _sessionTotalDown) = (0, 0);
         Volatile.Write(ref _lastSessionSyncMs, 0);
+        _routeExplainUnsupported = false;
     }
     public (long TotalUp, long TotalDown) SyncSessionTraffic(long kernelUpTotal, long kernelDownTotal) {
         Volatile.Write(ref _lastSessionSyncMs, NowMs());
@@ -189,6 +194,24 @@ public sealed class ClashApiClient : IDisposable {
         SendStatusAsync(Hm.Delete, "/fletch/dns/records", ms: 5000, falseOnUnsup: true, ct: ct);
     public Task<FletchInfoResponse?> GetFletchInfoAsync(CancellationToken ct = default) =>
         GetAsync("/fletch/info", Jc.Default.FletchInfoResponse, 4000, false, ct: ct);
+    public async Task<FletchRouteExplainResponse?> ExplainRouteAsync(FletchRouteExplainRequest body, CancellationToken ct = default) {
+        if (_routeExplainUnsupported) return null;
+        using var cts = TimeoutCts(4000, ct);
+        using var req = CreateReq(Hm.Post, "/fletch/route/explain");
+        req.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(body, Jc.Compact.FletchRouteExplainRequest));
+        req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        try {
+            using var resp = await CA(_http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
+            if ((int)resp.StatusCode is 404 or 405 or 501) {
+                _routeExplainUnsupported = true;
+                return null;
+            }
+            if (!resp.IsSuccessStatusCode) return null;
+            await using var s = await CA(resp.Content.ReadAsStreamAsync(cts.Token));
+            return await CA(JsonSerializer.DeserializeAsync(s, Jc.Default.FletchRouteExplainResponse, cts.Token));
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { return null; }
+    }
     public Task<DialFeedbackResponse?> GetDialFeedbackAsync(long sinceSeq, CancellationToken ct = default) =>
         GetAsync($"/fletch/dial-feedback?since={sinceSeq}&signals=1", Jc.Default.DialFeedbackResponse, unsup: true, ct: ct);
     public async Task<List<ClashRuleItem>> GetLiveRulesAsync(CancellationToken ct = default) =>

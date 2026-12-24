@@ -50,7 +50,8 @@ switch ($rawArch) {
         $rid = "win-x64"
         $msbuildPlatform = "x64"
         $rustTarget = "x86_64-pc-windows-msvc"
-        $velopackChannel = "win"
+        $velopackChannel = "win-x64"
+        $velopackNoCoreChannel = "win-x64-nocore"
         $expectedPeMachine = [uint16]0x8664
     }
     { $_ -in @("arm64", "aarch64", "win-arm64") } {
@@ -60,6 +61,7 @@ switch ($rawArch) {
         $msbuildPlatform = "ARM64"
         $rustTarget = "aarch64-pc-windows-msvc"
         $velopackChannel = "win-arm64"
+        $velopackNoCoreChannel = "win-arm64-nocore"
         $expectedPeMachine = [uint16]0xAA64
     }
     default {
@@ -479,6 +481,30 @@ if ($useNativeAot) {
 & dotnet @publishArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
 
+# Publish thin standalone CLI & MCP binary (dartctl.exe) alongside Dart.exe
+$cliPublishDir = Join-Path $PublishDir ".dartctl-stage"
+if (Test-Path $cliPublishDir) { Remove-Item -Recurse -Force $cliPublishDir }
+$cliPublishArgs = @(
+    "publish", (Join-Path $RepoRoot "src\Dart.Cli\Dart.Cli.csproj"),
+    "-c", "Release",
+    "-r", $rid,
+    "--self-contained", "true",
+    "-p:Platform=$msbuildPlatform",
+    "-p:Version=$Version",
+    "-o", $cliPublishDir
+)
+if ($useNativeAot) {
+    $cliPublishArgs += "-p:EnableNativeAot=true"
+} else {
+    $cliPublishArgs += "-p:PublishSingleFile=true"
+}
+& dotnet @cliPublishArgs
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish Dart.Cli failed with exit code $LASTEXITCODE." }
+$stagedCliExe = Join-Path $cliPublishDir "dartctl.exe"
+if (-not (Test-Path $stagedCliExe)) { throw "Published dartctl.exe missing at $stagedCliExe." }
+Copy-Item -Path $stagedCliExe -Destination (Join-Path $PublishDir "dartctl.exe") -Force
+Remove-Item -Recurse -Force $cliPublishDir -ErrorAction SilentlyContinue
+
 # Strip debug symbol files from release publish directory to prevent ~100 MB PDB bloat in installers/ZIPs
 Get-ChildItem -Path $PublishDir -Filter "*.pdb" -Recurse -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
@@ -486,11 +512,13 @@ Write-Host "[4/6] Creating portable archives ($rid, no-core & bundled)..." -Fore
 if (Test-Path $ReleaseDir) { Remove-Item -Recurse -Force $ReleaseDir }
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
-# Resolve Velopack CLI early and prefetch previous release in parallel with portable ZIP compression
+# Resolve Velopack CLI early and prefetch previous releases in parallel with portable ZIP compression
 $useLocalTool = $false
 $globalVpk = $null
 $deltaJob = $null
+$deltaResults = @{}
 $deltaStageDir = Join-Path $ReleaseDir ".delta-stage"
+$channelsToPack = if ($NoBundleCore) { @($velopackNoCoreChannel) } else { @($velopackNoCoreChannel, $velopackChannel) }
 if (-not $PortableOnly) {
     $globalVpk = Get-Command "vpk" -ErrorAction SilentlyContinue
     if (Test-Path (Join-Path $RepoRoot "dotnet-tools.json")) {
@@ -509,30 +537,36 @@ if (-not $PortableOnly) {
     }
     if (-not $SkipDeltaDownload -and -not [string]::IsNullOrWhiteSpace($PreviousReleaseRepo)) {
         New-Item -ItemType Directory -Force -Path $deltaStageDir | Out-Null
-        $dlArgs = @("download", "github", "--repoUrl", $PreviousReleaseRepo, "--channel", $velopackChannel, "--outputDir", $deltaStageDir)
-        if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) {
-            $dlArgs += @("--token", $GitHubToken)
-        }
-        Write-Host "  Prefetching previous Velopack release from $PreviousReleaseRepo (channel=$velopackChannel) in parallel..." -ForegroundColor DarkGray
+        Write-Host ("  Prefetching previous Velopack releases from {0} (channels={1}) in parallel..." -f $PreviousReleaseRepo, ($channelsToPack -join ", ")) -ForegroundColor DarkGray
         $vpkSource = $globalVpk ? $globalVpk.Source : ""
         $deltaJob = Start-ThreadJob -ScriptBlock {
-            param([bool]$UseLocal, [string]$VpkExe, [string]$RootDir, [string[]]$ArgsList)
+            param([bool]$UseLocal, [string]$VpkExe, [string]$RootDir, [string]$RepoUrl, [string]$Token, [string]$StageRoot, [string[]]$Channels)
             $ErrorActionPreference = "Continue"
             $PSNativeCommandUseErrorActionPreference = $false
-            if ($UseLocal) {
-                Push-Location $RootDir
-                try {
-                    $out = @(& dotnet tool run vpk -- @ArgsList 2>&1)
-                    $code = $LASTEXITCODE
-                } finally {
-                    Pop-Location
+            $results = @()
+            foreach ($ch in $Channels) {
+                $chDir = Join-Path $StageRoot $ch
+                New-Item -ItemType Directory -Force -Path $chDir | Out-Null
+                $dlArgs = @("download", "github", "--repoUrl", $RepoUrl, "--channel", $ch, "--outputDir", $chDir)
+                if (-not [string]::IsNullOrWhiteSpace($Token)) {
+                    $dlArgs += @("--token", $Token)
                 }
-            } else {
-                $out = @(& $VpkExe @ArgsList 2>&1)
-                $code = $LASTEXITCODE
+                if ($UseLocal) {
+                    Push-Location $RootDir
+                    try {
+                        $out = @(& dotnet tool run vpk -- @dlArgs 2>&1)
+                        $code = $LASTEXITCODE
+                    } finally {
+                        Pop-Location
+                    }
+                } else {
+                    $out = @(& $VpkExe @dlArgs 2>&1)
+                    $code = $LASTEXITCODE
+                }
+                $results += [pscustomobject]@{ Channel = $ch; ExitCode = $code; Output = $out; StageDir = $chDir }
             }
-            return [pscustomobject]@{ ExitCode = $code; Output = $out }
-        } -ArgumentList @($useLocalTool, $vpkSource, $RepoRoot, $dlArgs)
+            return $results
+        } -ArgumentList @($useLocalTool, $vpkSource, $RepoRoot, $PreviousReleaseRepo, $GitHubToken, $deltaStageDir, $channelsToPack)
     }
 }
 
@@ -622,11 +656,106 @@ function Invoke-AuthenticodeSign {
 }
 
 try {
-    # 4a. Sign main executable before creating clean no-core portable archive
+    function Invoke-Vpk {
+        param([string[]]$VpkArgs)
+        if ($useLocalTool) {
+            Push-Location $RepoRoot
+            try {
+                & dotnet tool run vpk -- @VpkArgs
+            } finally {
+                Pop-Location
+            }
+        } else {
+            & $globalVpk.Source @VpkArgs
+        }
+    }
+
+    function Complete-DeltaPrefetch {
+        if (-not $deltaJob) { return }
+        $rawResults = @(Receive-Job -Job $deltaJob -Wait -AutoRemoveJob)
+        $script:deltaJob = $null
+        foreach ($r in $rawResults) {
+            if ($r -and -not [string]::IsNullOrWhiteSpace($r.Channel)) {
+                $deltaResults[$r.Channel] = $r
+            }
+        }
+    }
+
+    function Invoke-VelopackChannelPack {
+        param([string]$Channel, [string]$Label)
+        Complete-DeltaPrefetch
+        Write-Host "[5/6] Building Velopack $Label installer & delta packages (channel=$Channel, runtime=$rid)..." -ForegroundColor Yellow
+
+        $vpkOutDir = Join-Path $ReleaseDir ".vpk-$Channel"
+        if (Test-Path $vpkOutDir) { Remove-Item -Recurse -Force $vpkOutDir }
+        New-Item -ItemType Directory -Force -Path $vpkOutDir | Out-Null
+
+        try {
+            $preExistingNupkgs = @()
+            if ($deltaResults.ContainsKey($Channel)) {
+                $dlResult = $deltaResults[$Channel]
+                if ($dlResult.Output) {
+                    $dlResult.Output | ForEach-Object { Write-Host $_ }
+                }
+                if ($dlResult.ExitCode -eq 0 -and (Test-Path $dlResult.StageDir)) {
+                    $preExistingNupkgs = @(Get-ChildItem -Path $dlResult.StageDir -Filter "*.nupkg" -File | Select-Object -ExpandProperty Name)
+                    foreach ($stagedItem in (Get-ChildItem -Path $dlResult.StageDir -File)) {
+                        Move-Item -Path $stagedItem.FullName -Destination (Join-Path $vpkOutDir $stagedItem.Name) -Force
+                    }
+                    Write-Host ("  Fetched prior '{0}' release packages ({1} file(s)); delta patch will be generated." -f $Channel, $preExistingNupkgs.Count) -ForegroundColor DarkGray
+                } else {
+                    Write-Host ("  No prior Velopack release found for channel '{0}'; building full package only." -f $Channel) -ForegroundColor DarkGray
+                }
+            }
+
+            $packArgs = @(
+                "pack",
+                "--packId", "Dart",
+                "--packVersion", $Version,
+                "--packDir", $PublishDir,
+                "--packTitle", "Dart Network Control",
+                "--packAuthors", "blakebill",
+                "--mainExe", "Dart.exe",
+                "--icon", $IconPath,
+                "--channel", $Channel,
+                "--runtime", $rid,
+                "--shortcuts", "Desktop,StartMenuRoot",
+                "--noPortable",
+                "--outputDir", $vpkOutDir
+            )
+            Invoke-Vpk -VpkArgs $packArgs
+            if ($LASTEXITCODE -ne 0) { throw "vpk pack ($Channel) failed with exit code $LASTEXITCODE." }
+
+            foreach ($oldPkg in $preExistingNupkgs) {
+                if ($oldPkg -notlike "Dart-$Version-*.nupkg") {
+                    $oldPath = Join-Path $vpkOutDir $oldPkg
+                    if (Test-Path $oldPath) { Remove-Item -Force $oldPath }
+                }
+            }
+
+            foreach ($extraFile in @("Dart-$Channel-Portable.zip", "assets.$Channel.json")) {
+                $extraPath = Join-Path $vpkOutDir $extraFile
+                if (Test-Path $extraPath) { Remove-Item -Force $extraPath }
+            }
+
+            foreach ($outFile in (Get-ChildItem -Path $vpkOutDir -File)) {
+                Move-Item -Path $outFile.FullName -Destination (Join-Path $ReleaseDir $outFile.Name) -Force
+            }
+        } finally {
+            if (Test-Path $vpkOutDir) { Remove-Item -Recurse -Force $vpkOutDir -ErrorAction SilentlyContinue }
+        }
+    }
+
+    # 4a. Sign main executable and dartctl CLI before creating clean no-core portable archive & no-core Velopack installer
     $publishedDartExe = Join-Path $PublishDir "Dart.exe"
     [void](Invoke-AuthenticodeSign -TargetPath $publishedDartExe -Label "Dart.exe")
+    $publishedCliExe = Join-Path $PublishDir "dartctl.exe"
+    [void](Invoke-AuthenticodeSign -TargetPath $publishedCliExe -Label "dartctl.exe")
     $portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid-nocore.zip"
     New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableNoCoreZip
+    if (-not $PortableOnly) {
+        Invoke-VelopackChannelPack -Channel $velopackNoCoreChannel -Label "no-core"
+    }
 
     # 4b. Bundle bin/ (Fletch core + pre-compiled unified 4-in-1 fletch.fgd; pass -NoBundleCore to omit bundled core)
     if ((-not $NoBundleCore) -and (Test-Path $BinDir)) {
@@ -691,91 +820,20 @@ try {
         }
     }
 
-    # 4c. Full portable archive (copy nocore.zip and append bin/* incrementally to avoid re-compressing WinAppSDK)
+    # 4c. Full portable archive & bundled Velopack installer
     if (-not $NoBundleCore) {
         $portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid.zip"
         Copy-Item -Path $portableNoCoreZip -Destination $portableZip -Force
         Add-DirectoryToZipArchive -ZipPath $portableZip -BaseDir $PublishDir -SubDir (Join-Path $PublishDir "bin")
+        if (-not $PortableOnly) {
+            Invoke-VelopackChannelPack -Channel $velopackChannel -Label "bundled"
+        }
     }
 
-    if (-not $PortableOnly) {
-        Write-Host "[5/6] Building Velopack installer and delta packages (channel=$velopackChannel, runtime=$rid)..." -ForegroundColor Yellow
-
-        function Invoke-Vpk {
-            param([string[]]$VpkArgs)
-            if ($useLocalTool) {
-                Push-Location $RepoRoot
-                try {
-                    & dotnet tool run vpk -- @VpkArgs
-                } finally {
-                    Pop-Location
-                }
-            } else {
-                & $globalVpk.Source @VpkArgs
-            }
-        }
-
-        # Collect parallel Velopack prior-release prefetch result for delta patch generation
-        $preExistingNupkgs = @()
-        if ($deltaJob) {
-            $dlResult = Receive-Job -Job $deltaJob -Wait -AutoRemoveJob
-            $deltaJob = $null
-            if ($dlResult -and $dlResult.Output) {
-                $dlResult.Output | ForEach-Object { Write-Host $_ }
-            }
-            if ($dlResult -and $dlResult.ExitCode -eq 0 -and (Test-Path $deltaStageDir)) {
-                $preExistingNupkgs = @(Get-ChildItem -Path $deltaStageDir -Filter "*.nupkg" -File | Select-Object -ExpandProperty Name)
-                foreach ($stagedItem in (Get-ChildItem -Path $deltaStageDir -File)) {
-                    Move-Item -Path $stagedItem.FullName -Destination (Join-Path $ReleaseDir $stagedItem.Name) -Force
-                }
-                Write-Host ("  Fetched prior release packages ({0} file(s)); delta patch will be generated." -f $preExistingNupkgs.Count) -ForegroundColor DarkGray
-            } else {
-                Write-Host "  No prior Velopack release found (expected for first Velopack release); building full package only." -ForegroundColor DarkGray
-            }
-            if (Test-Path $deltaStageDir) { Remove-Item -Recurse -Force $deltaStageDir -ErrorAction SilentlyContinue }
-        }
-
-        $packArgs = @(
-            "pack",
-            "--packId", "Dart",
-            "--packVersion", $Version,
-            "--packDir", $PublishDir,
-            "--packTitle", "Dart Network Control",
-            "--packAuthors", "blakebill",
-            "--mainExe", "Dart.exe",
-            "--icon", $IconPath,
-            "--channel", $velopackChannel,
-            "--runtime", $rid,
-            "--shortcuts", "Desktop,StartMenuRoot",
-            "--noPortable",
-            "--outputDir", $ReleaseDir
-        )
-        Invoke-Vpk -VpkArgs $packArgs
-        if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE." }
-
-        # Remove downloaded prior-version .nupkg files so release/ only contains artifacts for $Version
-        foreach ($oldPkg in $preExistingNupkgs) {
-            if ($oldPkg -notlike "Dart-$Version-*.nupkg") {
-                $oldPath = Join-Path $ReleaseDir $oldPkg
-                if (Test-Path $oldPath) {
-                    Remove-Item -Force $oldPath
-                }
-            }
-        }
-
-        # Remove Velopack's duplicate portable zip and internal CLI upload state file
-        foreach ($extraFile in @("Dart-$velopackChannel-Portable.zip", "assets.$velopackChannel.json")) {
-            $extraPath = Join-Path $ReleaseDir $extraFile
-            if (Test-Path $extraPath) {
-                Remove-Item -Force $extraPath
-            }
-        }
-
-        # Sign generated Velopack Setup.exe installers before SHA256SUMS.txt generation
-        if ($signingEnabled) {
-            foreach ($setupExe in (Get-ChildItem -Path $ReleaseDir -Filter "*Setup.exe" -File -ErrorAction SilentlyContinue)) {
-                [void](Invoke-AuthenticodeSign -TargetPath $setupExe.FullName -Label $setupExe.Name)
-            }
+    # Sign generated Velopack Setup.exe installers before SHA256SUMS.txt generation
+    if ((-not $PortableOnly) -and $signingEnabled) {
+        foreach ($setupExe in (Get-ChildItem -Path $ReleaseDir -Filter "*Setup.exe" -File -ErrorAction SilentlyContinue)) {
+            [void](Invoke-AuthenticodeSign -TargetPath $setupExe.FullName -Label $setupExe.Name)
         }
     }
 } finally {
@@ -789,6 +847,8 @@ try {
     if (Test-Path $deltaStageDir) {
         Remove-Item -Recurse -Force $deltaStageDir -ErrorAction SilentlyContinue
     }
+    Get-ChildItem -Path $ReleaseDir -Directory -Filter ".vpk-*" -ErrorAction SilentlyContinue |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "[6/6] Generating SHA256SUMS.txt and SBOM..." -ForegroundColor Yellow

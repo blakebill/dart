@@ -51,6 +51,7 @@ public sealed class DartController : IDisposable {
     private readonly BackupRestoreService _backupRestore;
     private readonly RecoveryHostCallbacks _recoveryHost;
     private readonly StagedAssetUpdateHost _assetUpdateHost;
+    private readonly ControlPipeServer _controlServer;
     private readonly string? _customDataDir;
     private SmartSelectionEngine? _smart;
     private CancellationTokenSource? _runtimeLoopsCts, _bgTimersCts, _activeTrafficCts;
@@ -82,6 +83,7 @@ public sealed class DartController : IDisposable {
     internal ProfileActivationService ProfileActivation => _activation;
     internal BackupRestoreService BackupRestore => _backupRestore;
     internal ConfigApplyTracker ApplyTracker => _applyTracker;
+    internal ControlPipeServer ControlServer => _controlServer;
     internal bool HasPendingPowerResumeForTest => Volatile.Read(ref _pendingPowerResume) != 0;
 
     public CoreRuntimeStatus? LastRuntimeStatus { get; private set; }
@@ -210,8 +212,98 @@ public sealed class DartController : IDisposable {
             host, _runtime, Transactions, _recovery, _applyTracker, Api,
             (opCt, preserveSys) => StartCoreUnlockedAsync(opCt, preserveSys),
             () => RunningProxyPort, () => _isDeepSleep, Toolbox.RedactForExport);
+        _controlServer = new(BuildControlPipeHost(), _customDataDir);
         Core.LogAdded += entry => LogAdded?.Invoke(entry);
         Core.UnexpectedExit += OnCoreUnexpectedExit;
+    }
+
+    private ControlPipeHost BuildControlPipeHost() => new() {
+        GetControlMode = () => Cfg.ControlMode,
+        GetRuntimeStatusAsync = ct => GetRuntimeStatusAsync(queryAllGroups: true, ct),
+        GetSettings = () => Cfg,
+        GetActiveProfileName = () => Store.GetSubscriptionMetadata(Store.ActiveSubId)?.Name
+            ?? (GetEffectiveActiveProfileId() == CustomOnlyProfileId ? "Local Nodes" : null),
+        GetDisplayNodesAsync = ct => GetAllDisplayNodesAsync(ct),
+        GetEffectiveNodeDelay = GetEffectiveNodeDelay,
+        PeekNodeQualities = PeekNodeQualities,
+        GetNodeOverride = () => Store.GetNodeOverride(),
+        GetPolicyGroupsAsync = ct => GetPolicyGroupsViewAsync(ct),
+        GetCachedPolicyGroups = GetCachedPolicyGroupsView,
+        ExplainRouteAsync = (target, net, proc, resDns, ct) => ExplainRouteWithSmartAsync(target, net, proc, resDns, ct),
+        RunNetworkDiagnosticsAsync = (sysProxy, ct) => Toolbox.RunNetworkDiagnosticsAsync(sysProxy, ct),
+        CompareDnsAsync = (domain, ct) => Toolbox.CompareDnsAsync(domain, ct),
+        GetSmartInspectAsync = (lim, ct) => GetSmartInspectAsync(lim, ct),
+        GetConnectionsSnapshotAsync = ct => Connections.GetSnapshotAsync(ct),
+        GetDnsRecordsAsync = ct => Api.GetDnsRecordsAsync(ct),
+        GetRecentLogs = () => Core.GetRecentLogs(),
+        GetLocalRules = () => Store.ListLocalRules(),
+        GetActiveRuleCountAsync = async ct => IsCoreRunning
+            ? (await CA(TryAsync(() => Api.GetLiveRulesAsync(ct))))?.Count ?? 0 : Store.ListLocalRules().Count,
+        GetSessionTrafficTotals = () => Api.SessionTrafficTotals,
+        SelectNodeAsync = (name, ct) => SelectNodeAsync(name, ct),
+        SelectGroupOutboundAsync = (grp, ob, ct) => SetPolicyGroupOutboundAsync(grp, ob, ct),
+        SetNodeOverrideAsync = (name, ct) => SetNodeOverrideAsync(name, ct),
+        ClearNodeOverrideAsync = ct => ClearNodeOverrideAsync(ct),
+        SetClashModeAsync = (m, ct) => SetClashModeAsync(m, ct),
+        SetSystemProxyAsync = (en, ct) => SetSystemProxyAsync(en, ct),
+        CanToggleTunWithoutElevation = () => AdminService.IsAdministrator() || Core.CanStartTunWithoutElevation(),
+        SetTunModeAsync = (en, ct) => SetTunModeAsync(en, ct),
+        AddQuickLocalRuleAsync = (t, v, o, ct) => AddQuickLocalRuleAsync(t, v, o, ct),
+        SaveLocalRuleAsync = (rec, ct) => SaveLocalRuleAsync(rec, ct),
+        RemoveLocalRuleAsync = (rid, ct) => RemoveLocalRuleAsync(rid, ct),
+        TestSingleNodeDelayAsync = (name, ms, ct) => Api.TestNodeDelayAsync(name, Cfg.TestUrl, ms, force: true, ct: ct),
+        FlushDnsCacheAsync = ct => Api.FlushDnsCacheAsync(ct),
+        FlushFakeIpCacheAsync = ct => Api.FlushFakeIpCacheAsync(ct),
+        CloseAllConnectionsAsync = ct => Api.CloseAllConnectionsAsync(ct),
+        CloseConnectionsManyAsync = (ids, ct) => Api.CloseConnectionsManyAsync(ids, ct),
+        RefreshSubscriptionAsync = (subId, ct) => RefreshSubscriptionAsync(
+            HasText(subId) ? subId : (Store.ActiveSubId ?? throw new InvalidOperationException("No active subscription.")), ct),
+        RedactText = Toolbox.RedactForExport,
+        LogAudit = Log,
+        TrimIfDeepSleep = TrimIfDeepSleep
+    };
+
+    public void SetControlMode(string mode) {
+        var norm = ControlConstants.NormalizeMode(mode);
+        Store.UpdateSettings(s => s.ControlMode = norm);
+        _controlServer.Reconfigure(norm);
+        Log($"[Control] CLI/MCP control mode set to '{norm}'.");
+        RaiseStateChanged();
+    }
+
+    public async Task<RouteInspectResult> ExplainRouteWithSmartAsync(
+        string rawTarget, string? network = null, string? processName = null, bool resolveDns = true, CancellationToken ct = default) {
+        var r = await CA(Toolbox.InspectRouteAsync(rawTarget, ct, network, processName, resolveDns));
+        var s = Cfg;
+        var smartHit = r.Chain.Contains(GSmart, ScOrd) || Eq(r.FinalOutbound, GSmart);
+        if (!IsCoreRunning) return r;
+        var snap = PeekSmartInspect() ?? (smartHit ? await CA(TryAsync(() => GetSmartInspectAsync(32, ct))) : null);
+        if (snap != null && smartHit) {
+            r.SmartMode = snap.Mode;
+            var hostNorm = r.Host.Trim().TrimEnd('.');
+            var bucket = snap.Buckets.FirstOrDefault(b => EqIc(b.Bucket, hostNorm))
+                ?? snap.Buckets.FirstOrDefault(b => HasText(b.Bucket)
+                    && hostNorm.EndsWith("." + b.Bucket.TrimStart('.'), IC));
+            if (bucket != null) {
+                r.SmartBucket = bucket.Bucket;
+                if (Eq(r.FinalOutbound, GSmart) && HasText(bucket.Selected)) {
+                    r.Chain.Add(bucket.Selected);
+                    r.FinalOutbound = bucket.Selected;
+                }
+            }
+            var dec = snap.Decisions.FirstOrDefault(d =>
+                HasText(d.Bucket) && (EqIc(d.Bucket, r.SmartBucket ?? hostNorm) || EqIc(d.RawHost, hostNorm)));
+            if (dec != null) r.SmartReason = SmartSelectionEngine.FormatDecisionReason(dec.Reason, IsEn);
+            else if (HasText(snap.Preferred)) r.SmartReason = SmartSelectionEngine.FormatDecisionReason("manual_pin", IsEn);
+        }
+        if (PeekNodeQualities()?.TryGetValue(r.FinalOutbound, out var q) == true) {
+            r.SmartMode ??= s.SmartMode;
+            r.SmartScore = q.Score;
+            r.SmartQualityLevel = q.Level;
+            r.SmartEwmaRttMs = q.Ewma is > 0 ? Math.Round(q.Ewma.Value, 1) : null;
+            r.SmartJitterMs = q.JitterMs > 0 ? Math.Round(q.JitterMs, 1) : null;
+        }
+        return r;
     }
 
     private bool IsEn => Store.CurrentLanguage.Equals("en", IC);
@@ -596,12 +688,15 @@ public sealed class DartController : IDisposable {
         var s = Cfg;
         Api.Configure(s.ClashApiPort, Core.ClashApiSecret);
         await CA(ReconcileStartupConsistencyAsync());
-        if (!IsCustomDataDirectory) _ = AutoLaunchService.ReconcileOnBootAsync(s.AutoLaunch, s.SilentStart, false);
         _ = Task.Run(() => TryAsync(async () => {
-            Try(Store.PruneOrphanPayloads);
-            Try(History.Prune);
-            await Core.GetCoreVersionAsync();
-            RaiseStateChanged();
+            try {
+                if (!IsCustomDataDirectory)
+                    await TryAsync(() => AutoLaunchService.ReconcileOnBootAsync(s.AutoLaunch, s.SilentStart, false));
+                Try(Store.PruneOrphanPayloads);
+                Try(History.Prune);
+                await Core.GetCoreVersionAsync();
+                if (!_isDeepSleep) RaiseStateChanged();
+            } finally { TrimIfDeepSleep(true); }
         }));
         if (Store.GetPendingUwpSids() is { } pendingUwp && AdminService.IsAdministrator()) {
             try {
@@ -613,6 +708,7 @@ public sealed class DartController : IDisposable {
             } finally { Store.SetPendingUwpSids(null); }
         }
         StartBackgroundSchedulers();
+        _controlServer.Reconfigure(s.ControlMode);
         if (!Store.LastRunning || Core.ResolveBinaryPath() == null) return;
         if (s.EnableTun && !AdminService.IsAdministrator() && !Core.CanStartTunWithoutElevation())
             Log("Skipped auto-resume: click Start Core to authorize Dart TUN without restarting.");
@@ -724,7 +820,7 @@ public sealed class DartController : IDisposable {
         if (pin != null && !Eq(pin.ProfileId, prof.Id)) pin = null;
         if (pin != null) {
             await CA(SelectProxySafeAsync(pin.Group, pin.Name, ct, true));
-            await CA(TryAsync(() => GetSmartInspectAsync(32, ct, forceRefresh: true)));
+            if (!_isDeepSleep) await CA(TryAsync(() => GetSmartInspectAsync(32, ct, forceRefresh: true)));
         } else {
             var snap = await CA(TryAsync(() => GetSmartInspectAsync(32, ct, forceRefresh: true)));
             if (!Blank(snap?.Preferred)) {
@@ -732,6 +828,7 @@ public sealed class DartController : IDisposable {
                 await CA(TryAsync(() => GetSmartInspectAsync(32, ct, forceRefresh: true)));
             }
         }
+        TrimIfDeepSleep(false);
     }
     public async Task<SmartInspectResponse?> GetSmartInspectAsync(
         int limit = 64, CancellationToken ct = default, bool forceRefresh = false) {
@@ -1593,13 +1690,13 @@ public sealed class DartController : IDisposable {
         }
         var firstAuto = true;
         using (ExecutionContext.SuppressFlow()) {
-            _ = Task.Run(() => RunTrafficLoopAsync(tok), tok);
+            _ = Task.Run(() => RunTrafficLoopAsync(tok));
             _ = Task.Run(() => RunPeriodicSweepAsync(150, GAuto, async (deep, off, maxB, ct) => {
                 var full = firstAuto && !deep && !off;
                 firstAuto = false;
                 return await RunAutoSweepAsync(full, ct, maxB, off ? 2_400_000L : deep ? 900_000L : AutoNodeSelector.DefaultSampleTtlMs);
             }, run => !run ? 300_000 : _isDisplayOff ? 900_000 : _isDeepSleep ? (_isLowPower ? 300_000 : 180_000)
-                : Store.SelectedNode == GAuto ? (_isLowPower ? 120_000 : 60_000) : 240_000, tok), tok);
+                : Store.SelectedNode == GAuto ? (_isLowPower ? 120_000 : 60_000) : 240_000, tok));
             // Fletch Smart v2 owns automatic routing & probing inside the kernel;
             // only refresh read-only Smart telemetry when UI is awake (never PUT /proxies/Smart).
             _ = Task.Run(() => RunPeriodicSweepAsync(1_200, GSmart, async (deep, off, _, ct) => {
@@ -1608,14 +1705,20 @@ public sealed class DartController : IDisposable {
                 if (snap == null) return false;
                 RaiseStateChanged();
                 return true;
-            }, run => !run || _isDeepSleep || _isDisplayOff ? 300_000 : _isLowPower ? 60_000 : 20_000, tok), tok);
+            }, run => !run || _isDeepSleep || _isDisplayOff ? 300_000 : _isLowPower ? 60_000 : 20_000, tok));
         }
+    }
+    private static async Task<bool> WaitTimerAsync(TimeSpan period, CancellationToken tok) {
+        if (tok.IsCancellationRequested) return false;
+        using var t = new PeriodicTimer(period <= TimeSpan.Zero ? TimeSpan.FromMilliseconds(1) : period);
+        using var reg = tok.Register(static s => Try(((PeriodicTimer)s!).Dispose), t);
+        return await CA(t.WaitForNextTickAsync()) && !tok.IsCancellationRequested;
     }
     private async Task RunPeriodicSweepAsync(
         int initMs, string group, Func<bool, bool, int?, CancellationToken, Task<bool>> sweep,
         Func<bool, int> delay, CancellationToken tok) =>
         await CA(TryAsync(async () => {
-            await CA(Task.Delay(initMs, tok));
+            if (initMs > 0 && !await CA(WaitTimerAsync(TimeSpan.FromMilliseconds(initMs), tok))) return;
             while (!tok.IsCancellationRequested) {
                 var (wake, deep, off) = (GetWakeTask(ref _sweepWake), _isDeepSleep, _isDisplayOff);
                 var run = ShouldRunBackgroundSweep(deep, Store.SelectedNode, group);
@@ -1625,21 +1728,26 @@ public sealed class DartController : IDisposable {
                             BackgroundSweepCompleted?.Invoke();
                     } catch (OperationCanceledException) when (tok.IsCancellationRequested) { break; } catch { }
                 }
-                using var dCts = CancellationTokenSource.CreateLinkedTokenSource(tok);
-                var dl = Task.Delay(delay(run), dCts.Token);
-                if (await CA(Task.WhenAny(wake, dl)) != dl) Try(dCts.Cancel);
-                tok.ThrowIfCancellationRequested();
+                if (tok.IsCancellationRequested) break;
+                using var waitT = new PeriodicTimer(TimeSpan.FromMilliseconds(Math.Max(1, delay(run))));
+                using var reg = tok.Register(static s => Try(((PeriodicTimer)s!).Dispose), waitT);
+                var dl = waitT.WaitForNextTickAsync().AsTask();
+                if (await CA(Task.WhenAny(wake, dl)) != dl) Try(waitT.Dispose);
+                if (tok.IsCancellationRequested) break;
             }
         }));
     private Task RunTrafficLoopAsync(CancellationToken tok) => TryAsync(async () => {
         while (!tok.IsCancellationRequested) {
             var wake = GetWakeTask(ref _trafficWake);
-            if (!ShouldStreamTrafficNow(Environment.TickCount64)) { await CA(wake.WaitAsync(tok)); continue; }
+            if (!ShouldStreamTrafficNow(Environment.TickCount64)) {
+                using (tok.Register(() => SignalWake(ref _trafficWake))) await CA(wake);
+                continue;
+            }
             using var sCts = CancellationTokenSource.CreateLinkedTokenSource(tok);
             Interlocked.Exchange(ref _activeTrafficCts, sCts);
             try {
                 if (!ShouldStreamTrafficNow(Environment.TickCount64)) continue;
-                if (NowMs() - Api.LastSessionTrafficSyncMs > 1_000)
+                if (!_isDeepSleep && NowMs() - Api.LastSessionTrafficSyncMs > 1_000)
                     await CA(TryAsync(() => Connections.GetSnapshotAsync(sCts.Token)));
                 if (!ShouldStreamTrafficNow(Environment.TickCount64)) continue;
                 await CA(Api.StreamTrafficAsync(sample => {
@@ -1647,7 +1755,13 @@ public sealed class DartController : IDisposable {
                     if (!ShouldStreamTrafficNow(Environment.TickCount64)) Try(sCts.Cancel);
                 }, sCts.Token));
             } catch (OperationCanceledException) when (!tok.IsCancellationRequested) { }
-            finally { Interlocked.CompareExchange(ref _activeTrafficCts, null, sCts); }
+            finally {
+                Interlocked.CompareExchange(ref _activeTrafficCts, null, sCts);
+                if (_isDeepSleep && !tok.IsCancellationRequested && !ShouldStreamTrafficNow(Environment.TickCount64)) {
+                    Connections.TrimForBackground();
+                    TrimIfDeepSleep(true);
+                }
+            }
         }
     });
     private void StopRuntimeLoops() {
@@ -1665,7 +1779,7 @@ public sealed class DartController : IDisposable {
             _runtimeLoopsCts = null;
             _runtimeLoopsToken = default;
         }
-        if (old != null) { old.Cancel(); old.Dispose(); }
+        if (old != null) { Try(old.Cancel); WakeAll(); Try(old.Dispose); }
         _autoSelector.Reset();
     }
 
@@ -1709,7 +1823,7 @@ public sealed class DartController : IDisposable {
         if (isPowerResume) Interlocked.Exchange(ref _pendingPowerResume, 1);
         var seq = Interlocked.Increment(ref _recoverySeq);
         return Task.Run(() => TryAsync(async () => {
-            if (delayMs > 0) await Task.Delay(delayMs, lct);
+            if (delayMs > 0 && !await CA(WaitTimerAsync(TimeSpan.FromMilliseconds(delayMs), lct))) return;
             if (!IsSameRunningGeneration(gen) || Volatile.Read(ref _recoverySeq) != seq) return;
             await _recoveryLock.WaitAsync(lct);
             try {
@@ -1738,11 +1852,11 @@ public sealed class DartController : IDisposable {
                 var label = effResume ? "system resume" : reason;
                 Log($"Recovered after {label}: closed stale connections{(dnsFlushed ? " and flushed DNS cache" : "")}.");
                 var (sel, maxB) = (Store.SelectedNode, _isDeepSleep ? 5 : (int?)null);
-                if (!_isDeepSleep || sel == GAuto) _ = Task.Run(() => RunAutoSweepAsync(!_isDeepSleep, lct, maxB), lct);
-                if (sel == GSmart && !_isDeepSleep) _ = Task.Run(() => TryAsync(() => GetSmartInspectAsync(32, lct)), lct);
+                if (!_isDeepSleep || sel == GAuto) _ = Task.Run(() => RunAutoSweepAsync(!_isDeepSleep, lct, maxB));
+                if (sel == GSmart && !_isDeepSleep) _ = Task.Run(() => TryAsync(() => GetSmartInspectAsync(32, lct)));
                 if (!_isDeepSleep && !_isDisplayOff) RaiseStateChanged();
             } finally { _recoveryLock.Release(); }
-        }), lct);
+        }));
     }
 
     private static List<ProxyNode> SelectRoutable(List<ProxyNode> nodes) {
@@ -1818,27 +1932,30 @@ public sealed class DartController : IDisposable {
         var tok = (_bgTimersCts = new CancellationTokenSource()).Token;
         _ = Task.Run(() => TryAsync(async () => {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(60));
-            while (await timer.WaitForNextTickAsync(tok)) {
+            using var reg = tok.Register(static s => Try(((PeriodicTimer)s!).Dispose), timer);
+            while (await CA(timer.WaitForNextTickAsync()) && !tok.IsCancellationRequested) {
+                var hadWork = false;
                 try {
                     var (dueSubs, dueCrs) = Store.GetDueAutoUpdateTargets(NowMs());
+                    hadWork = dueSubs.Count > 0 || dueCrs.Count > 0;
                     foreach (var (subId, subName) in dueSubs)
                         try { await RefreshSubscriptionAsync(subId, tok); }
                         catch (Exception ex) { Log($"Auto-update '{subName}' failed: {Toolbox.RedactForExport(ex.Message)}"); }
                     foreach (var crsId in dueCrs) await TryAsync(() => RefreshRemoteRuleSetAsync(crsId, tok));
                 } catch (OperationCanceledException) when (tok.IsCancellationRequested) { break; }
                 catch (Exception ex) { Log($"Background auto-updater error: {Toolbox.RedactForExport(ex.Message)}"); }
+                finally { if (hadWork) TrimIfDeepSleep(true); }
             }
-        }), tok);
+        }));
         _ = Task.Run(() => TryAsync(async () => {
-            await Task.Delay(TimeSpan.FromSeconds(30), tok);
-            if (_runtime.ShuttingDown) return;
-            var ((geoUpd, geoAtt), now) = (Store.GetGeoTimestamps(), NowMs());
-            if (geoUpd == 0 && Core.EnsureAndCheckGeoData()) Store.SetGeoTimestamps(updatedAt: geoUpd = now);
-            if (now - geoUpd >= 7L * 86400 * 1000 && now - geoAtt >= 6L * 3600 * 1000) {
-                await UpdateGeoDataSafelyAsync(null, tok, cancelInFlight: false);
-                TrimIfDeepSleep(true);
-            }
-        }), tok);
+            if (!await CA(WaitTimerAsync(TimeSpan.FromSeconds(30), tok)) || _runtime.ShuttingDown) return;
+            try {
+                var ((geoUpd, geoAtt), now) = (Store.GetGeoTimestamps(), NowMs());
+                if (geoUpd == 0 && Core.EnsureAndCheckGeoData()) Store.SetGeoTimestamps(updatedAt: geoUpd = now);
+                if (now - geoUpd >= 7L * 86400 * 1000 && now - geoAtt >= 6L * 3600 * 1000)
+                    await UpdateGeoDataSafelyAsync(null, tok, cancelInFlight: false);
+            } finally { TrimIfDeepSleep(true); }
+        }));
     }
     private void OnCoreUnexpectedExit(int code) {
         var exitGen = CurrentCoreGeneration;
@@ -1908,6 +2025,7 @@ public sealed class DartController : IDisposable {
     });
     public void EmergencySessionEnd(bool isCrash = true) {
         _runtime.ShuttingDown = true;
+        _controlServer.EmergencyStop();
         SystemProxy.BeginShutdown();
         SystemProxy.RestoreSyncIfOursEmergency(!isCrash);
         Core.EmergencyKillSync();
@@ -1916,6 +2034,7 @@ public sealed class DartController : IDisposable {
     }
     public async Task ShutdownAsync() {
         _runtime.BeginShutdownState();
+        await CA(_controlServer.StopAsync(forShutdown: true));
         _subNodes.CancelSubscriptionRefreshes();
         _rules.CancelCrsRefreshes();
         await CA(Operations.BeginShutdownAsync());

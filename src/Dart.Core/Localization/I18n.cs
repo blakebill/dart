@@ -36,7 +36,8 @@ public static class I18n {
         "tools.route|路由检查器|Route Inspector;tools.dns|DNS 对比|DNS Comparison;tools.config|配置检查器|Config Checker;" +
         "tools.mainConfig|主配置编辑器|Main Config Editor;tools.backup|备份与恢复|Backup & Restore;" +
         "tools.bundle|导出诊断包|Diagnostic Bundle;tools.port|端口检查|Port Inspector;tools.geodata|GeoData 规则库|GeoData & Index;" +
-        "tools.uwp|UWP 回环豁免|UWP Loopback;logs.all|全部|All;logs.debug|调试|Debug;logs.info|信息|Info;" +
+        "tools.uwp|UWP 回环豁免|UWP Loopback;tools.mcp|CLI 与 MCP 接入|CLI & MCP;" +
+        "logs.all|全部|All;logs.debug|调试|Debug;logs.info|信息|Info;" +
         "logs.warn|警告|Warning;logs.error|错误|Error;logs.autoScroll|自动滚动|Auto-scroll;logs.clear|清空|Clear;" +
         "tray.running|● 运行中|● Running;tray.stopped|○ 已停止|○ Stopped;tray.proxyMode|代理模式|Proxy mode;" +
         "tray.showWindow|显示窗口|Show window;tray.quit|退出|Quit";
@@ -72,5 +73,31 @@ public static class I18n {
         do { v /= 1024; i++; } while (v >= 1024 && i < CompactAxisUnits.Length - 1);
         var num = (v >= 10 ? Math.Round(v) : v).ToString(v >= 10 ? "0" : "0.0", CultureInfo.InvariantCulture);
         return $"{num}{CompactAxisUnits[i]}/s";
+    }
+
+    public static double ComputeNiceGraphCeiling(double peakBytesPerSec) {
+        const double minFloor = 10 * 1024;
+        var target = Math.Max(minFloor, peakBytesPerSec * 1.12);
+        double unit = 1024.0;
+        ReadOnlySpan<int> steps = [1, 2, 5, 10, 20, 50, 100, 200, 500];
+        for (var u = 0; u < 4; u++, unit *= 1024.0) {
+            foreach (var s in steps) {
+                var cand = s * unit;
+                if (cand >= target) return cand;
+            }
+        }
+        return target;
+    }
+
+    public static string FormatGraphScaleRate(double bytesPerSec) {
+        if (bytesPerSec < 1) return "0 B/s";
+        if (bytesPerSec < 1024) return $"{Math.Round(bytesPerSec).ToString("0", CultureInfo.InvariantCulture)} B/s";
+        double v = bytesPerSec;
+        var idx = 0;
+        while (v >= 1024 && idx < ByteUnits.Length - 1) { v /= 1024; idx++; }
+        var r = v >= 100 ? Math.Round(v) : Math.Round(v, 1);
+        if (r >= 1024 && idx < ByteUnits.Length - 1) { v = r / 1024; idx++; r = Math.Round(v, 1); }
+        var whole = r >= 100 || Math.Abs(r - Math.Round(r)) < 0.05;
+        return $"{r.ToString(whole ? "0" : "0.0", CultureInfo.InvariantCulture)} {ByteUnits[idx]}/s";
     }
 }

@@ -9,7 +9,7 @@ This guide covers environment setup, building, debugging, testing, packaging, an
 | Windows | Windows 10 (19041+) or Windows 11 (`x64` / `ARM64`) | Required for WinUI 3 / Windows App SDK & Win32 P/Invoke |
 | .NET SDK | `.NET 11` (`11.0.100+`, pinned in `global.json` with `rollForward: latestFeature`) | Compiling `Dart.Core`, `Dart.App`, and `Dart.Tests` |
 | PowerShell 7 | PowerShell 7.0+ (`pwsh`) | Required by `#Requires -Version 7.0` across all `scripts/*.ps1` |
-| Velopack CLI (`vpk`) | Pinned in `dotnet-tools.json` (`1.2.161`, restored via `dotnet tool restore`) | Installer & delta patch packaging (`Dart-win-Setup.exe`, `.nupkg`, `releases.win.json`) |
+| Velopack CLI (`vpk`) | Pinned in `dotnet-tools.json` (`1.2.161`, restored via `dotnet tool restore`) | Installer & delta patch packaging (`Dart-win-x64-Setup.exe`, `Dart-win-x64-nocore-Setup.exe`, `.nupkg`, `releases.win-x64*.json`) |
 | VS 2022/2026 C++ Build Tools | MSVC `link.exe` + Windows SDK | Required for default NativeAOT release publishing (`-p:EnableNativeAot=true`; optional when using `-CoreClr`) |
 
 Core NuGet dependencies (managed in project files and monitored by `.github/dependabot.yml`):
@@ -128,9 +128,10 @@ Test suites in `tests/Dart.Tests/`:
 ```
 
 Outputs generated in `release/` (ignored by Git):
-- `Dart-win-Setup.exe` / `Dart-win-arm64-Setup.exe` *(Velopack wizard-free installers for `win` / `win-arm64` channels with bundled Fletch & GeoData)*
-- `Dart-<version>-full.nupkg` / `Dart-<version>-win-arm64-full.nupkg` and matching `-delta.nupkg` *(when a prior Velopack release exists on GitHub)*
-- `releases.win.json` / `RELEASES` and `releases.win-arm64.json` / `RELEASES-win-arm64` *(Velopack update feed metadata)*
+- `Dart-win-x64-Setup.exe` / `Dart-win-arm64-Setup.exe` *(Velopack wizard-free installers for `win-x64` / `win-arm64` channels with bundled Fletch & GeoData)*
+- `Dart-win-x64-nocore-Setup.exe` / `Dart-win-arm64-nocore-Setup.exe` *(Velopack wizard-free installers for `win-x64-nocore` / `win-arm64-nocore` channels without pre-bundled core/GeoData)*
+- `Dart-<version>-win-x64-full.nupkg`, `Dart-<version>-win-x64-nocore-full.nupkg`, `Dart-<version>-win-arm64-full.nupkg`, `Dart-<version>-win-arm64-nocore-full.nupkg` and matching `-delta.nupkg` *(when a prior Velopack release exists on GitHub)*
+- `releases.win-x64.json` / `RELEASES-win-x64`, `releases.win-x64-nocore.json` / `RELEASES-win-x64-nocore`, `releases.win-arm64.json` / `RELEASES-win-arm64`, and `releases.win-arm64-nocore.json` / `RELEASES-win-arm64-nocore` *(Velopack update feed metadata)*
 - `Dart.Portable.<version>.win-x64.zip` / `Dart.Portable.<version>.win-arm64.zip` *(self-contained portable archives with bundled Fletch & GeoData)*
 - `Dart.Portable.<version>.win-x64-nocore.zip` / `Dart.Portable.<version>.win-arm64-nocore.zip` *(self-contained portable archives without pre-bundled core/GeoData)*
 - `sbom.win-x64.cdx.json` / `sbom.win-arm64.cdx.json` *(CycloneDX 1.5 SBOMs generated from `bin/manifest.json`)*

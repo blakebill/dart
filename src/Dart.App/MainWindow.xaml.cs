@@ -31,7 +31,7 @@ using W32 = Dart.Core.SystemIntegration.Win32Native;
 namespace Dart.App;
 
 public sealed partial class MainWindow : Window {
-    private const int MinLogicalW = 500, MinLogicalH = 420, DefaultLogicalW = 1180, DefaultLogicalH = 760;
+    private const int MinLogicalW = 500, MinLogicalH = 420, DefaultLogicalW = 1080, DefaultLogicalH = 736;
     private const nuint DpiSubclassId = 0xDA27_0001;
     private const uint SwpFrameChanged =
         W32.SWP_NOMOVE | W32.SWP_NOSIZE | W32.SWP_NOZORDER | W32.SWP_NOACTIVATE | W32.SWP_FRAMECHANGED;
@@ -64,7 +64,7 @@ public sealed partial class MainWindow : Window {
     private uint _pendingDpi, _lastWindowDpi;
     private ulong _lastDisplayId;
     private double _lastRestoredLogicalW = DefaultLogicalW, _lastRestoredLogicalH = DefaultLogicalH;
-    private double _lastRasterizationScale = 1.0, _lastAppliedGutter = -1, _lastWorkspaceScrollWidth;
+    private double _lastRasterizationScale = 1.0, _lastAppliedGutter = -1, _lastWorkspaceScrollWidth, _lastWorkspaceScrollHeight;
     private RectInt32 _lastWorkArea;
     private W32.RECT _pendingMonitorWork;
     private bool _isApplyingDpiResize, _userManuallyCollapsedPane, _hasPendingMonitorWork, _inSizeMove;
@@ -90,6 +90,7 @@ public sealed partial class MainWindow : Window {
     internal bool IsWindowActivated => _isWindowActivated;
     internal ScrollViewer HostScrollViewer => WorkspaceScroll;
     internal string ActiveTabKey => _activeTab;
+    internal bool IsNavigationPaneOpenForTest => MainNav.IsPaneOpen;
     internal IShellPage? CurrentShellPage => ContentFrame.Content as IShellPage;
     internal List<string> SnapshotErrorToasts() { lock (_errorToastHistory) return [.. _errorToastHistory]; }
     internal string CurrentPageHeaderTitle => PageHeaderTitle.Text;
@@ -162,9 +163,11 @@ public sealed partial class MainWindow : Window {
     private void OnRootGridSizeChanged(object s, SizeChangedEventArgs e)
         { ApplyResponsiveShellMetrics(e.NewSize.Width, e.NewSize.Height); NotifyActivePageViewport(); }
     private void OnWorkspaceScrollSizeChanged(object s, SizeChangedEventArgs e) {
-        if (Environment.TickCount64 - _lastNavTick < EntranceSettleWindowMs &&
-            _lastWorkspaceScrollWidth > 0 && Abs(e.NewSize.Width - _lastWorkspaceScrollWidth) <= 20) return;
-        _lastWorkspaceScrollWidth = e.NewSize.Width; NotifyActivePageViewport();
+        if (Environment.TickCount64 - _lastNavTick < EntranceSettleWindowMs && _lastWorkspaceScrollWidth > 0
+            && Abs(e.NewSize.Width - _lastWorkspaceScrollWidth) <= 20
+            && Abs(e.NewSize.Height - _lastWorkspaceScrollHeight) <= 1.5) return;
+        (_lastWorkspaceScrollWidth, _lastWorkspaceScrollHeight) = (e.NewSize.Width, e.NewSize.Height);
+        NotifyActivePageViewport();
     }
     internal double CurrentContentViewportWidth => ContentFrame.ActualWidth > 0 ? ContentFrame.ActualWidth
         : WorkspaceScroll.ActualWidth > 0

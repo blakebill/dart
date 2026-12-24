@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <AssemblyName>dartctl</AssemblyName>
+    <RootNamespace>Dart.Cli</RootNamespace>
+    <Platforms>x64;ARM64</Platforms>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+    <SuppressTrimAnalysisWarnings>false</SuppressTrimAnalysisWarnings>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL2046;IL2050;IL3050;IL3051;SYSLIB1054</WarningsAsErrors>
+    <PublishAot Condition="'$(EnableNativeAot)' == 'true'">true</PublishAot>
+    <OptimizationPreference Condition="'$(PublishAot)' == 'true'">Size</OptimizationPreference>
+    <IlcFoldIdenticalMethodBodies Condition="'$(PublishAot)' == 'true'">true</IlcFoldIdenticalMethodBodies>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <StackTraceSupport Condition="'$(PublishAot)' == 'true'">false</StackTraceSupport>
+    <DebuggerSupport Condition="'$(PublishAot)' == 'true'">false</DebuggerSupport>
+    <DebugType Condition="'$(PublishAot)' == 'true'">none</DebugType>
+    <CopyOutputSymbolsToPublishDirectory Condition="'$(Configuration)' == 'Release'">false</CopyOutputSymbolsToPublishDirectory>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+  </PropertyGroup>
+
+  <Target Name="GenerateDartCliBuildInfo" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_CliBuildInfoFile>$(IntermediateOutputPath)DartCliBuildInfo.g.cs</_CliBuildInfoFile>
+      <_CliBuildVersion>$(Version)</_CliBuildVersion>
+      <_CliBuildVersion Condition="'$(_CliBuildVersion)' == ''">3.3.0</_CliBuildVersion>
+    </PropertyGroup>
+    <ItemGroup>
+      <_CliBuildInfoLines Include="// &lt;auto-generated /&gt;" />
+      <_CliBuildInfoLines Include="namespace Dart.Cli%3B" />
+      <_CliBuildInfoLines Include="internal static class DartCliBuildInfo" />
+      <_CliBuildInfoLines Include="{" />
+      <_CliBuildInfoLines Include="    public const string Version = &quot;$(_CliBuildVersion)&quot;%3B" />
+      <_CliBuildInfoLines Include="}" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_CliBuildInfoFile)" Lines="@(_CliBuildInfoLines)" Overwrite="true" WriteOnlyWhenDifferent="true" Encoding="UTF-8" />
+    <ItemGroup>
+      <Compile Include="$(_CliBuildInfoFile)" />
+      <FileWrites Include="$(_CliBuildInfoFile)" />
+    </ItemGroup>
+  </Target>
+
+  <ItemGroup>
+    <Compile Include="..\Dart.Core\Models\ControlModels.cs" Link="ControlModels.cs" />
+  </ItemGroup>
+</Project>

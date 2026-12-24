@@ -306,6 +306,7 @@ public static class BackupManifestVerifier {
             w.Bool(false);
         }
         if (HasText(s.MainConfigYaml)) w.Str(s.MainConfigYaml!);
+        if (!Eq(s.ControlMode, ControlConstants.DefaultMode)) w.Str($"ctrl:{s.ControlMode}");
         return w.Finish20();
     }
 

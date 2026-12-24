@@ -162,11 +162,9 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
                     _ => new InvalidOperationException($"Rule-set refresh commit failed ({status}).")
                 };
             }
-            try {
-                await CA(ApplyRuntimeMutationOrRollbackAsync(saved!.Enabled,
-                    () => _store.TryRollbackCustomRuleSetContent(id, saved.ObjectGeneration, saved.ContentRevision, prev!, out _),
-                    "remote rule-set update", rct));
-            } finally { TrimIfDeepSleep(true); }
+            await CA(ApplyRuntimeMutationOrRollbackAsync(saved!.Enabled,
+                () => _store.TryRollbackCustomRuleSetContent(id, saved.ObjectGeneration, saved.ContentRevision, prev!, out _),
+                "remote rule-set update", rct));
             EndTxLog(txId, "RefreshRemoteRuleSet", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
         } catch (OperationSupersededException ex) {
             EndTxLog(txId, "RefreshRemoteRuleSet", OperationResultStatus.Superseded, sw.ElapsedMilliseconds, ex.Message);
@@ -179,6 +177,9 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
                 ex is OperationRecoveryException ore ? ore.Status : OperationResultStatus.FailedWithoutChange,
                 sw.ElapsedMilliseconds, ex.Message);
             throw;
-        } finally { UnregisterCrsRefresh(id, linkedCts); }
+        } finally {
+            UnregisterCrsRefresh(id, linkedCts);
+            TrimIfDeepSleep(true);
+        }
     }
 }

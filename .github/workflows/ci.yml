@@ -88,5 +88,12 @@ jobs:
       - name: Publish NativeAOT (Release ${{ matrix.rid }})
         run: dotnet publish src/Dart.App/Dart.App.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:Platform=${{ matrix.platform }} -p:EnableNativeAot=true -o publish/aot
 
+      - name: Publish NativeAOT dartctl CLI/MCP (Release ${{ matrix.rid }})
+        run: |
+          dotnet publish src/Dart.Cli/Dart.Cli.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:Platform=${{ matrix.platform }} -p:EnableNativeAot=true -o publish/cli
+          Copy-Item publish/cli/dartctl.exe publish/aot/dartctl.exe -Force
+          ./publish/aot/dartctl.exe --version
+          ./publish/aot/dartctl.exe --help
+
       - name: Run WinUI 3 UI self-test (NativeAOT binary)
         run: ./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe

@@ -153,10 +153,14 @@ public sealed class StoreAndSmartEngineTests : IDisposable
 
         Assert.Equal("amd64", UpdateService.GetFletchArch(Architecture.X64));
         Assert.Equal("arm64", UpdateService.GetFletchArch(Architecture.Arm64));
-        Assert.Equal(("Dart-win-Setup.exe", "Dart.Setup.3.1.0.exe"),
+        Assert.Equal(("Dart-win-x64-Setup.exe", "Dart-win-Setup.exe"),
             UpdateService.GetAppInstallerAssetNames(Architecture.X64, "3.1.0"));
         Assert.Equal(("Dart-win-arm64-Setup.exe", (string?)null),
             UpdateService.GetAppInstallerAssetNames(Architecture.Arm64, "3.1.0"));
+        Assert.Equal(("Dart-win-x64-nocore-Setup.exe", "Dart-win-x64-Setup.exe"),
+            UpdateService.GetAppInstallerAssetNames(Architecture.X64, "3.1.0", preferNoCore: true));
+        Assert.Equal(("Dart-win-arm64-nocore-Setup.exe", "Dart-win-arm64-Setup.exe"),
+            UpdateService.GetAppInstallerAssetNames(Architecture.Arm64, "3.1.0", preferNoCore: true));
 
         // Verify jsDelivr v1/packages/gh object-array format AND legacy string-array format
         var v1ObjVersions = UpdateService.ExtractJsDelivrVersions("""

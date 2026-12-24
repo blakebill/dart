@@ -52,8 +52,10 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
     private volatile string? _detectedCoreUpdate;
 
     internal static string GetFletchArch(Architecture arch) => arch == Architecture.Arm64 ? "arm64" : "amd64";
-    internal static (string Primary, string? Legacy) GetAppInstallerAssetNames(Architecture arch, string cleanVersion) =>
-        arch == Architecture.Arm64 ? ("Dart-win-arm64-Setup.exe", null) : ("Dart-win-Setup.exe", $"Dart.Setup.{cleanVersion}.exe");
+    internal static (string Primary, string? Legacy) GetAppInstallerAssetNames(
+        Architecture arch, string cleanVersion, bool preferNoCore = false) => arch == Architecture.Arm64
+        ? (preferNoCore ? ("Dart-win-arm64-nocore-Setup.exe", "Dart-win-arm64-Setup.exe") : ("Dart-win-arm64-Setup.exe", null))
+        : (preferNoCore ? ("Dart-win-x64-nocore-Setup.exe", "Dart-win-x64-Setup.exe") : ("Dart-win-x64-Setup.exe", "Dart-win-Setup.exe"));
     private static string FletchArch => GetFletchArch(RuntimeInformation.OSArchitecture);
     private static string? NewerTag(string? latest, string? current) =>
         HasText(latest) && HasText(current) && CompareVersionTags(latest, current) > 0
@@ -90,21 +92,24 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         AssetSize = sz, ReleasePageUrl = html ?? $"https://github.com/{repo}/releases/latest"
     };
 
-    public async Task<UpdateCheckInfo> CheckAppUpdateAsync(int proxyPort, CancellationToken ct = default) {
+    public async Task<UpdateCheckInfo> CheckAppUpdateAsync(int proxyPort, CancellationToken ct = default, bool preferNoCore = false) {
         var (tag, rel) = await CA(ResolveLatestReleaseAsync(GitHubRepo, proxyPort, ct));
         var clean = tag.TrimStart('v');
-        var (vName, legName) = GetAppInstallerAssetNames(RuntimeInformation.OSArchitecture, clean);
+        var arch = RuntimeInformation.OSArchitecture;
+        var (vName, legName) = GetAppInstallerAssetNames(arch, clean, preferNoCore);
+        var oldName = arch == Architecture.Arm64 ? null : $"Dart.Setup.{clean}.exe";
         string? url = null, sha = null;
         long? size = null;
         if (rel?.Assets != null) {
             var exe = rel.Assets.FirstOrDefault(a => EqIc(a.Name, vName))
-                ?? (legName != null ? rel.Assets.FirstOrDefault(a => EqIc(a.Name, legName)) : null);
+                ?? (legName != null ? rel.Assets.FirstOrDefault(a => EqIc(a.Name, legName)) : null)
+                ?? (oldName != null ? rel.Assets.FirstOrDefault(a => EqIc(a.Name, oldName)) : null);
             if (exe != null) (url, size) = (exe.BrowserDownloadUrl, exe.Size);
-            sha = await CA(ResolveShaAsync(rel.Assets, exe, exe?.Name ?? vName, proxyPort, ct, legName));
+            sha = await CA(ResolveShaAsync(rel.Assets, exe, exe?.Name ?? vName, proxyPort, ct, legName ?? oldName));
         } else await CA(TryAsync(async () => {
             var bUrl = $"https://github.com/{GitHubRepo}/releases/download/v{clean}";
             var sums = await CA(DownloadStringAsync($"{bUrl}/SHA256SUMS.txt", proxyPort, ct));
-            foreach (var nm in (ReadOnlySpan<string>)[vName, legName ?? ""])
+            foreach (var nm in (ReadOnlySpan<string>)[vName, legName ?? "", oldName ?? ""])
                 if (nm.Length > 0 && ExtractChecksum(sums, nm) is { } s) { (sha, url) = (s, $"{bUrl}/{nm}"); break; }
         }));
         return MakeInfo(CompareVersionTags(clean, AppVersion) > 0, AppVersion, clean, url, sha, size, rel?.HtmlUrl, GitHubRepo);
@@ -114,7 +119,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         if (string.IsNullOrEmpty(info.DownloadUrl) || string.IsNullOrEmpty(info.LatestVersion) || string.IsNullOrEmpty(info.Sha256))
             throw new InvalidOperationException(string.IsNullOrEmpty(info.DownloadUrl) || string.IsNullOrEmpty(info.LatestVersion)
                 ? "No installer download URL available." : "Release installer has no trusted SHA-256 digest.");
-        var archSfx = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? ".arm64" : "";
+        var archSfx = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? ".arm64" : ".x64";
         var dest = Combine(GetTempPath(), $"Dart.Setup.{info.LatestVersion}{archSfx}.exe");
         var part = Fu.UniqueSibling(dest, "part");
         try {
@@ -552,13 +557,16 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         throw lastErr ?? new InvalidOperationException($"Release asset {canonical} in {repo} has no trusted SHA-256 digest.");
     }
     private static async Task<string?> ResolveShaAsync(
-        List<GitHubAssetDto> list, GitHubAssetDto? asset, string fbName, int proxyPort, CancellationToken ct, string? alt = null) =>
-        Fu.NormalizeSha256(asset?.Digest)
-        ?? (list.FirstOrDefault(static a => EqIc(a.Name, "SHA256SUMS.txt") || EqIc(a.Name, "SHA256SUMS"))?.BrowserDownloadUrl is { } u
-            ? await CA(TryAsync(async () => {
-                var txt = await CA(DownloadStringAsync(u, proxyPort, ct));
-                return ExtractChecksum(txt, asset?.Name ?? fbName) ?? (alt != null ? ExtractChecksum(txt, alt) : null);
-            })) : null);
+        List<GitHubAssetDto> list, GitHubAssetDto? asset, string fbName, int proxyPort, CancellationToken ct, string? alt = null) {
+        if (Fu.NormalizeSha256(asset?.Digest) is { } d) return d;
+        if (list.FirstOrDefault(static a => EqIc(a.Name, "SHA256SUMS.txt") || EqIc(a.Name, "SHA256SUMS"))?.BrowserDownloadUrl is not { } u)
+            return null;
+        try {
+            var txt = await CA(DownloadStringAsync(u, proxyPort, ct));
+            return ExtractChecksum(txt, asset?.Name ?? fbName) ?? (alt != null ? ExtractChecksum(txt, alt) : null);
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { return null; }
+    }
     private static GitHubAssetDto? FindFletchZip(List<GitHubAssetDto> assets, string arch, string canonical) =>
         assets.Where(a => a.Name != null && a.BrowserDownloadUrl != null && a.Name.Contains("fletch", IC)
             && a.Name.Contains("windows", IC) && a.Name.Contains(arch, IC) && a.Name.EndsWith(".zip", IC))
@@ -586,8 +594,11 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         if (HasText(overrideUrl)) return await CA(GetRel(overrideUrl)) is { } r
             ? (r.TagName ?? throw new InvalidOperationException("Release metadata has no tag_name."), r)
             : throw new InvalidOperationException("Could not parse release metadata.");
-        if (await CA(TryAsync(() => GetRel($"https://api.github.com/repos/{repo}/releases/latest"))) is { TagName.Length: > 0 } rel2)
-            return (rel2.TagName, rel2);
+        try {
+            if (await CA(GetRel($"https://api.github.com/repos/{repo}/releases/latest")) is { TagName.Length: > 0 } rel2)
+                return (rel2.TagName, rel2);
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { }
         var jsd = await CA(DownloadStringAsync($"https://data.jsdelivr.com/v1/packages/gh/{repo}", proxyPort, ct));
         return (ExtractJsDelivrVersions(jsd).Where(static v => ParseTag(v) != null)
             .OrderByDescending(static v => v, Comparer<string>.Create(CompareVersionTags)).FirstOrDefault()

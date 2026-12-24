@@ -193,14 +193,16 @@ public sealed partial class ProfilesView : ShellPageBase {
         var (isActive, subId) = (sub.Id == activeId, sub.Id);
         var chip = MakeIconChip(isActive ? "\uE73E" : "\uE8B7", isActive ? StatusGreen : AccentBlue, 32, 15, 6);
         var (daysLeft, used, total, track) = BuildQuotaAndExpiryElements(sub.UserInfo, $"{sub.Name} {(en ? "quota usage" : "流量使用率")}", 400);
-        var titleRow = HStack(8, Txt(sub.Name, 14.5, bold: true), isActive ? MakeBadge(I18n.T("subs.active", lang), "pass") : null,
+        var subBadges = HStack(6, isActive ? MakeBadge(I18n.T("subs.active", lang), "pass") : null,
             MakeBadge(en ? $"{sub.NodeCount} nodes" : $"{sub.NodeCount} 节点", "accent"),
             sub.ProviderCount > 0 ? MakeBadge(en ? $"{sub.ProviderCount} providers" : $"{sub.ProviderCount} 代理集", "teal") : null,
             sub.AutoUpdateMinutes > 0 ? MakeBadge(en ? $"Auto {sub.AutoUpdateMinutes}m" : "自动更新", "indigo") : null,
             daysLeft is { } d ? MakeBadge(d < 0 ? (en ? "Expired" : "已过期") : (en ? $"{d}d left" : $"剩余 {d} 天"),
                 d < 0 ? "fail" : d <= 7 ? "warn" : "neutral") : null);
+        var titleRow = HTrimRow("*,Auto", 8, Txt(sub.Name, 14.5, bold: true, ellipsis: true), subBadges);
         var quota = total > 0 ? $"  ·  {I18n.FormatBytes(used)} / {I18n.FormatBytes(total)}" : "";
-        var mid = VCenter(4, titleRow, Txt($"{(en ? "Updated " : "更新于 ")}{FormatUnixLocal(sub.UpdatedAt)}{quota}", 12, subtle: true), track);
+        var mid = VCenter(4, titleRow, Txt($"{(en ? "Updated " : "更新于 ")}{FormatUnixLocal(sub.UpdatedAt)}{quota}", 12,
+            subtle: true, ellipsis: true), track);
         Button actionBtn = isActive
             ? MakeBtn(I18n.T("subs.disable", lang), 13, minWidth: 76, padding: new(14, 0, 14, 0))
             : MakeBtn(I18n.T("subs.enable", lang), 13, accent: true, minWidth: 76, padding: new(14, 0, 14, 0));
@@ -300,17 +302,17 @@ public sealed partial class ProfilesView : ShellPageBase {
         var chip = MakeIconChip("\uE774", rec.Enabled ? AccentIndigo : MutedGray, 32, 15, 6);
         var (dp, isHalo) = (CoreConfigBuilder.ExtractDialerProxy(n), EqI(n.Type, "halo"));
         var haloTags = isHalo ? CoreConfigBuilder.GetHaloFeatureTags(n) : [];
-        var titleKids = new List<UIElement?>(haloTags.Length + 5) {
-            Txt(n.Name, 14, bold: true, ellipsis: true), MakeBadge(n.Type.ToUpperInvariant(), "indigo"),
+        var badgeKids = new List<UIElement?>(haloTags.Length + 4) {
+            MakeBadge(n.Type.ToUpperInvariant(), "indigo"),
             !isHalo && n.Tls == true ? MakeBadge(n.Reality != null ? "REALITY" : "TLS", "teal") : null };
-        foreach (var ht in haloTags) titleKids.Add(MakeBadge(ht, "teal"));
-        if (dp != null) titleKids.Add(MakeBadge(en ? $"Via {StripLeadingFlagRunes(dp)}" : $"前置: {StripLeadingFlagRunes(dp)}", "teal"));
-        if (!rec.Enabled) titleKids.Add(MakeBadge(en ? "Disabled" : "已停用"));
+        foreach (var ht in haloTags) badgeKids.Add(MakeBadge(ht, "teal"));
+        if (dp != null) badgeKids.Add(MakeBadge(en ? $"Via {StripLeadingFlagRunes(dp)}" : $"前置: {StripLeadingFlagRunes(dp)}", "teal"));
+        if (!rec.Enabled) badgeKids.Add(MakeBadge(en ? "Disabled" : "已停用"));
         var feat = isHalo ? $"  ·  {string.Join(" · ", haloTags)}"
             : !string.IsNullOrWhiteSpace(n.Network) && !EqI(n.Network, "tcp") ? $"  ·  {n.Network}" : "";
         var sni = !string.IsNullOrWhiteSpace(n.Servername) ? $"  ·  {n.Servername}" : "";
         var subLine = Txt($"{n.Server}:{n.Port}{feat}{sni}", 12, subtle: true, mono: true, ellipsis: true);
-        var mid = VCenter(3, HStack(8, titleKids.ToArray()), subLine);
+        var mid = VCenter(3, HTrimRow("*,Auto", 8, Txt(n.Name, 14, bold: true, ellipsis: true), HStack(6, badgeKids.ToArray())), subLine);
         var toggle = CreateGuardedToggle(rec.Enabled, en ? $"Enable {n.Name}" : $"启用 {n.Name}", _togglingNodeIds, recId,
             () => Ctrl.Store.GetCustomNode(recId)?.Enabled, async want => {
                 var cur = Ctrl.Store.GetCustomNode(recId);

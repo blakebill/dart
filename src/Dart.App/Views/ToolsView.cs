@@ -49,7 +49,8 @@ public sealed partial class ToolsView : ShellPageBase {
         Add("tools.groupSys", StatusGreen, [
             ("\uE968", "tools.port", "Check proxy and API port usage", "检查本地代理与控制端口占用情况", D(AD.ShowPortInspectorDialogAsync)),
             ("\uE8F1", "tools.geodata", "Manage routing databases & index", "查看与更新分流规则库及规则索引", D(AD.ShowGeoDataDialogAsync)),
-            ("\uECAA", "tools.uwp", "Manage Store app exemptions", "管理 Microsoft Store 应用代理豁免", D(AD.ShowUwpLoopbackDialogAsync))]);
+            ("\uECAA", "tools.uwp", "Manage Store app exemptions", "管理 Microsoft Store 应用代理豁免", D(AD.ShowUwpLoopbackDialogAsync)),
+            ("\uE756", "tools.mcp", "Configure dartctl CLI & AI MCP server", "配置 dartctl 命令行与 AI 助手 MCP 接口", D(AD.ShowCliMcpDialogAsync))]);
     }
     private async Task ExportSupportBundleAsync() {
         if (_exportingBundle) return;

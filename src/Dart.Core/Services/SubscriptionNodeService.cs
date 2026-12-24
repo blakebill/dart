@@ -248,8 +248,7 @@ public sealed class SubscriptionNodeService(
             }
             var summary = Fingerprints.ComputeUpdateSummary(prev!, saved!);
             var wasRun = Eq(_store.ActiveSubId, id) && _runtime.ActiveOrIntended;
-            try { await CA(ApplySubMutationOrRollbackAsync(id, saved!.ObjectGeneration, saved.ContentRevision, prev!, wasRun, rct)); }
-            finally { TrimIfDeepSleep(true); }
+            await CA(ApplySubMutationOrRollbackAsync(id, saved!.ObjectGeneration, saved.ContentRevision, prev!, wasRun, rct));
             EndTxLog(txId, "RefreshSubscription", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
             return summary;
         } catch (OperationSupersededException ex) {
@@ -263,7 +262,10 @@ public sealed class SubscriptionNodeService(
                 ex is OperationRecoveryException ore ? ore.Status : OperationResultStatus.FailedWithoutChange,
                 sw.ElapsedMilliseconds, ex.Message);
             throw;
-        } finally { UnregisterSubscriptionRefresh(id, linkedCts); }
+        } finally {
+            UnregisterSubscriptionRefresh(id, linkedCts);
+            TrimIfDeepSleep(true);
+        }
     }
     public async Task<HydratedSubscription> SaveRawSubscriptionContentAsync(
         string id, string rawContent, CancellationToken ct = default,

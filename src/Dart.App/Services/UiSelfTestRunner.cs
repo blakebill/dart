@@ -97,12 +97,22 @@ internal static class UiSelfTestRunner {
                     case "dashboard" when win.CurrentShellPage is DashboardView dv:
                         Require(dv.HasRenderedInitialSyncForTest, "Expected DashboardView sync populate on Frame 0");
                         await WaitUiSettleAsync(dq);
+                        Require(win.IsNavigationPaneOpenForTest, "Expected MainNav pane expanded at default startup width");
+                        Require(dv.IsDashboardLayoutUnclippedForTest,
+                            "Expected DashboardView controls and bottom cards to fit without clipping");
                         dv.PushTraffic(new() { Up = 2048, Down = 4096, TotalUp = 2048, TotalDown = 4096 }, "zh");
                         Require(dv.HasRenderedTrafficCurveForTest, "Expected TrafficChartControl curve/area points to render");
                         dv.PushTraffic(new(), "zh"); await WaitUiSettleAsync(dq); break;
                     case "nodes" when win.CurrentShellPage is NodesView nv:
                         metrics["nodes.createdRows"] = nv.CreatedPairRowCountForTest;
                         VerifyTopHeaderCentered(nv, "nodes", metrics);
+                        Require(nv.IsToolbarUnclippedAtCurrentWidthForTest,
+                            "Expected NodesTestAllButton unclipped at default width");
+                        nv.OnHostMetricsChanged(412, 600, true); await WaitUiSettleAsync(dq);
+                        Require(nv.IsToolbarUnclippedAtCurrentWidthForTest,
+                            "Expected NodesTestAllButton unclipped at minimum 500px window width");
+                        var (restoreW, restoreH) = win.CurrentContentViewportMetrics;
+                        nv.OnHostMetricsChanged(restoreW, restoreH, true); await WaitUiSettleAsync(dq);
                         nv.SelectSubTabForTest("groups");
                         Require(nv.RenderedPolicyGroupCardCountForTest >= 2,
                             $"Expected >= 2 Policy Group cards on Frame 0, got {nv.RenderedPolicyGroupCardCountForTest}");

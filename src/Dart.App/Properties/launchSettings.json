@@ -1,5 +1,9 @@
 {
   "profiles": {
+    "Dart.App (Side-by-Side Dev)": {
+      "commandName": "Project",
+      "commandLineArgs": "--data-dir \"%LOCALAPPDATA%\\Dart-Dev\""
+    },
     "Dart.App (Unpackaged)": {
       "commandName": "Project"
     }

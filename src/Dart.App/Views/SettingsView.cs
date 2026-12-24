@@ -200,7 +200,11 @@ public sealed partial class SettingsView : ShellPageBase {
             BindToggleCard("\uEA8F", "状态与后台异常通知", "Notifications", "在内核异常或状态变更时发送 Windows 通知",
                 "Show Windows notifications for status changes and errors", s => s.Notifications, (s, on) => s.Notifications = on));
         var (subTabFrame, navCatPane) = CreateSubTabFrame(_paneGeneral, 0); _navigateCatPane = navCatPane;
-        Content = Align(VStack(8, MakePanel(catBar, new(6, 2, 6, 2)), subTabFrame), HAlign.Stretch);
+        var catScroll = new ScrollViewer {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollMode = ScrollMode.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollMode = ScrollMode.Disabled, Content = catBar
+        };
+        Content = Align(VStack(8, MakePanel(catScroll, new(6, 2, 6, 2)), subTabFrame), HAlign.Stretch);
     }
     private void SyncBuiltPaneState() {
         var s = Ctrl.Store.GetSettings(); OnHostMetricsChanged(LastViewportWidth, 0);

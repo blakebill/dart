@@ -47,7 +47,7 @@ public static partial class AppConstants {
     public const int DefaultTunMtu = 1500;
     public const string CustomOnlyProfileId = "__custom__";
 
-    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.2.3";
+    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.3.0";
     public static readonly string[] ReservedGroupNames =
         [ProxyGroup, AutoGroup, SmartGroup, FallbackGroup, "direct", "DIRECT", "REJECT", "REJECT-DROP", GlobalGroup];
     public static readonly string[] ReservedNodeNames = [.. ReservedGroupNames, "PASS", "COMPATIBLE"];
@@ -191,11 +191,12 @@ public sealed class AppSettings {
     public List<string> SmartRegions { get; set; } = [];
     public Dictionary<string, string> RuleOverrides { get; set; } = new(SC.Ordinal);
     public Dictionary<string, string> RuleGroupSelections { get; set; } = new(SC.Ordinal);
+    public string ControlMode { get; set; } = ControlConstants.DefaultMode;
     [JI(Condition = JIC.WhenWritingNull)] public string? MainConfigYaml { get; set; }
     public AppSettings Clone() {
         var c = (AppSettings)MemberwiseClone();
-        (c.TunStack, c.TunMtu, c.TunDnsMode) =
-            (AC.NormalizeTunStack(TunStack), AC.NormalizeTunMtu(TunMtu), AC.NormalizeTunDnsMode(TunDnsMode));
+        (c.TunStack, c.TunMtu, c.TunDnsMode, c.ControlMode) = (AC.NormalizeTunStack(TunStack),
+            AC.NormalizeTunMtu(TunMtu), AC.NormalizeTunDnsMode(TunDnsMode), ControlConstants.NormalizeMode(ControlMode));
         (c.TunBypassCidrs, c.TunBypassProcesses, c.TunBypassDomains, c.SmartRegions) =
             ([.. TunBypassCidrs], [.. TunBypassProcesses], [.. TunBypassDomains], [.. SmartRegions]);
         (c.RuleOverrides, c.RuleGroupSelections) = (new(RuleOverrides, SC.Ordinal), new(RuleGroupSelections, SC.Ordinal));
@@ -1025,6 +1026,14 @@ public sealed class RouteInspectResult {
     public string DnsDetour { get; set; } = "";
     public bool DnsSkipped { get; set; }
     public string Confidence { get; set; } = "exact";
+    public bool FakeIpFiltered { get; set; }
+    public string? SmartMode { get; set; }
+    public string? SmartBucket { get; set; }
+    public string? SmartReason { get; set; }
+    public int? SmartScore { get; set; }
+    public string? SmartQualityLevel { get; set; }
+    public double? SmartEwmaRttMs { get; set; }
+    public double? SmartJitterMs { get; set; }
 }
 public sealed class PortInspectItem {
     public int Port { get; set; }

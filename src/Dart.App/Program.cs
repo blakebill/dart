@@ -61,6 +61,8 @@ public static partial class Program {
         var startHidden = false;
         string? reportPath = null;
         var customDataDir = FindCliValue(args, "--data-dir");
+        if (!string.IsNullOrWhiteSpace(customDataDir))
+            customDataDir = Environment.ExpandEnvironmentVariables(customDataDir);
         var initialTab = FindCliValue(args, "--tab");
 
         for (var i = 0; i < args.Length; i++) {
@@ -72,7 +74,11 @@ public static partial class Program {
             } else if (arg.StartsWith("--ui-selftest=", StringComparison.OrdinalIgnoreCase)) {
                 uiSelfTestMode = true;
                 reportPath = arg["--ui-selftest=".Length..].Trim('"');
-            } else if (arg.Equals("--hidden", StringComparison.OrdinalIgnoreCase)) {
+            } else if (arg.Equals("--hidden", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("-hidden", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("/hidden", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--silent", StringComparison.OrdinalIgnoreCase)
+                || arg.Equals("--minimized", StringComparison.OrdinalIgnoreCase)) {
                 startHidden = true;
             }
         }

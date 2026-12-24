@@ -35,7 +35,7 @@ public static partial class Win32Native {
     public const uint WM_NCMOUSEMOVE = 0x00A0, WM_MOUSEMOVE = 0x0200, WM_LBUTTONUP = 0x0202, WM_LBUTTONDBLCLK = 0x0203;
     public const uint WM_RBUTTONUP = 0x0205, WM_POWERBROADCAST = 0x0218, WM_ENTERSIZEMOVE = 0x0231, WM_EXITSIZEMOVE = 0x0232;
     public const uint WM_NCMOUSELEAVE = 0x02A2, WM_MOUSELEAVE = 0x02A3, WM_DPICHANGED = 0x02E0, WM_USER = 0x0400;
-    public const uint WM_CAPTURECHANGED = 0x0215, WM_WTSSESSION_CHANGE = 0x02B1, NOTIFY_FOR_THIS_SESSION = 0;
+    public const uint WM_CAPTURECHANGED = 0x0215, WM_WTSSESSION_CHANGE = 0x02B1, NOTIFY_FOR_THIS_SESSION = 0, SMTO_ABORTIFHUNG = 0x0002;
     public const uint WM_TRAYICON = WM_USER + 0x155, DEVICE_NOTIFY_WINDOW_HANDLE = 0, RDW_INVALIDATE = 0x1, RDW_FRAME = 0x400;
     public const uint SPI_SETWORKAREA = 0x002F, SWP_NOSIZE = 0x01, SWP_NOMOVE = 0x02, SWP_NOZORDER = 0x04;
     public const uint SWP_NOACTIVATE = 0x10, SWP_FRAMECHANGED = 0x20, MONITOR_DEFAULTTONEAREST = 0x2, LR_LOADFROMFILE = 0x10;
@@ -189,6 +189,10 @@ public static partial class Win32Native {
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool GetWindowRect(nint h, out RECT r);
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool GetClientRect(nint h, out RECT r);
     [LibraryImport(U32)] public static partial nint SendMessageW(nint h, uint m, nuint w, nint l);
+    [LibraryImport(U32, StringMarshalling = Utf16)]
+    public static partial nint SendMessageTimeoutW(nint h, uint m, nuint w, string l, uint flags, uint timeoutMs, out nuint result);
+    public static void BroadcastEnvironmentSettingChange() =>
+        Try(() => SendMessageTimeoutW(new(-1), WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 1500, out _));
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool SetWindowPos(nint h, nint a, int x, int y, int cx, int cy, uint f);
     [LibraryImport(U32)] public static partial nint MonitorFromWindow(nint h, uint f);
     [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool GetMonitorInfoW(nint m, ref MONITORINFO mi);
@@ -232,17 +236,24 @@ public static partial class Win32Native {
         return map;
     }
 
-    public static bool AreLoopbackTcpPortsListening(int port1, int port2, int expectedPid = 0) {
-        bool f1 = port1 <= 0, f2 = port2 <= 0; if (f1 && f2) return true;
-        EnumTcpRows((p, pid, _, lb) => {
+    public static bool TryCheckLoopbackTcpPortsListening(
+        int port1, int port2, int expectedPid, out bool port1Listening, out bool port2Listening) {
+        bool f1 = port1 <= 0, f2 = port2 <= 0;
+        if (f1 && f2) { port1Listening = port2Listening = true; return true; }
+        var ok = EnumTcpRows((p, pid, _, lb) => {
             if (!lb || (expectedPid > 0 && pid != expectedPid)) return true;
             if (p == port1) f1 = true; if (p == port2) f2 = true; return !(f1 && f2);
         });
-        return f1 && f2;
+        (port1Listening, port2Listening) = (f1, f2);
+        return ok;
     }
 
-    private static unsafe void EnumTcpRows(Func<int, int, bool, bool, bool> onRow) {
+    public static bool AreLoopbackTcpPortsListening(int port1, int port2, int expectedPid = 0) =>
+        TryCheckLoopbackTcpPortsListening(port1, port2, expectedPid, out var f1, out var f2) && f1 && f2;
+
+    private static unsafe bool EnumTcpRows(Func<int, int, bool, bool, bool> onRow) {
         var buf = ArrayPool<byte>.Shared.Rent(4096);
+        var anyOk = false;
         try {
             foreach (var af in (ReadOnlySpan<int>)[AF_INET, AF_INET6]) {
                 var size = buf.Length;
@@ -251,11 +262,15 @@ public static partial class Win32Native {
                     fixed (byte* p = buf) {
                         var res = GetExtendedTcpTable((nint)p, ref size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0);
                         if (res == ERROR_INSUFFICIENT_BUFFER && size > 0) continue;
-                        if (res == 0 && !DispatchTcpRows(p, Math.Min(size, buf.Length), af, onRow)) return;
+                        if (res == 0) {
+                            anyOk = true;
+                            if (!DispatchTcpRows(p, Math.Min(size, buf.Length), af, onRow)) return true;
+                        }
                         break;
                     }
                 }
             }
+            return anyOk;
         } finally { ArrayPool<byte>.Shared.Return(buf); }
     }
 
@@ -271,7 +286,9 @@ public static partial class Win32Native {
             uint state, port, pid; bool ov, lb;
             if (af == AF_INET) {
                 var r = Unsafe.ReadUnaligned<MIB_TCPROW_OWNER_PID>(ptr + i * stride);
-                (state, port, pid, lb) = (r.dwState, r.dwLocalPort, r.dwOwningPid, r.dwLocalAddr is 0 or 0x0100007F); ov = lb;
+                (state, port, pid, lb) = (r.dwState, r.dwLocalPort, r.dwOwningPid,
+                    r.dwLocalAddr == 0 || (r.dwLocalAddr & 0xFF) == 0x7F);
+                ov = lb;
             } else {
                 var r = Unsafe.ReadUnaligned<MIB_TCP6ROW_OWNER_PID>(ptr + i * stride);
                 var s = new ReadOnlySpan<byte>(r.ucLocalAddr, 16);

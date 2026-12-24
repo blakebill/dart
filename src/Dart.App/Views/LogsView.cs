@@ -102,7 +102,7 @@ public sealed partial class LogsView : ShellPageBase {
             (k, _) => { _levelFilter = k; Refresh(); }, itemPadding: new(9, 4, 9, 4));
         Id(_lvlSelectorBar, "LogsLevelBar");
         _logSearch = Id(CreateSearchBox("搜索关键词..."), "LogsSearchBox");
-        (_logSearch.MinWidth, _logSearch.MaxWidth, _logSearch.HorizontalAlignment) = (110, 360, HAlign.Stretch);
+        (_logSearch.MinWidth, _logSearch.MaxWidth, _logSearch.HorizontalAlignment) = (96, 360, HAlign.Stretch);
         _logSearch.TextChanged += (_, _) => Refresh(); _logSearch.QuerySubmitted += (_, _) => Refresh();
         var wrapBtn = MakeCompactIconLabelButton<ToggleButton>("\uE751", "W", out _wrapLbl); wrapBtn.IsChecked = true;
         wrapBtn.Click += (_, _) => { _wrapLines = wrapBtn.IsChecked == true; ApplyWrapMode(); };
@@ -172,20 +172,21 @@ public sealed partial class LogsView : ShellPageBase {
         if (rebind) { _lastRenderKey = _lastAutoScrolledKey = ""; Refresh(); }
     }
     protected override void OnResponsiveWidthChanged(double width, bool force) {
-        bool compact = width < 820, stacked = width > 0 && width < 640;
+        bool compact = width < 750, stacked = width > 0 && width < 640;
         if (!force && compact == _isCompactWidth && stacked == _isStackedToolbar) return;
         var layoutChanged = force || stacked != _isStackedToolbar;
         (_isCompactWidth, _isStackedToolbar) = (compact, stacked);
         if (layoutChanged) {
             SetCols(_toolbar, stacked ? "Auto,1*" : "Auto,1*,Auto", stacked ? 2 : 0);
-            (_toolbar.RowSpacing, _actionsBar.HorizontalAlignment) = (stacked ? 6 : 0, stacked ? HAlign.Left : HAlign.Right);
+            (_toolbar.RowSpacing, _actionsBar.HorizontalAlignment) = (stacked ? 4 : 0, stacked ? HAlign.Left : HAlign.Right);
+            _actionsBar.Margin = stacked ? new(0, 0, 0, 6) : new(0);
             SetPos(_lvlSelectorBar, 0, 0); SetPos(_logSearch, 0, 1);
             SetPos(_actionsBar, stacked ? 1 : 0, stacked ? 0 : 2, stacked ? 2 : 1);
         }
         var pad = new Thickness(compact ? 8 : 9, 0, compact ? 8 : 9, 0);
         foreach (var l in _actionLabels) SetVis(l, !compact); foreach (var b in _actionBtns) b.Padding = pad;
         (_coreLogLevelCombo.MinWidth, _logSearch.MinWidth, _logSearch.MaxWidth) =
-            (compact ? 96 : 104, stacked ? 90 : compact ? 100 : 110, stacked ? double.PositiveInfinity : compact ? 220 : 360);
+            (compact ? 96 : 104, stacked ? 90 : 96, stacked ? double.PositiveInfinity : compact ? 220 : 360);
         UpdateLogScrollHeight(LastViewportHeight);
     }
     private void SyncCoreLogLevelSelection(string rawLevel, bool force = false) {

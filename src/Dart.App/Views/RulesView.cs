@@ -91,7 +91,7 @@ public sealed partial class RulesView : ShellPageBase {
         OnWidth(applyHeaderW);
         AddTo(_localPane, _localInfoBar, _localList);
         var (subTabFrame, navSubTab) = CreateSubTabFrame(_localPane, 0); _navigateSubTab = navSubTab;
-        Content = VStack(8, MakePanel(topHeaderGrid, new(10, 2, 6, 2)), subTabFrame);
+        Content = VStack(8, MakePanel(topHeaderGrid, new(10, 4, 6, 4)), subTabFrame);
     }
     private void PrepareActiveSubTabSync(bool resetLiveWindow) {
         if (_activeSubTab == "remote") EnsureRemotePaneBuilt();
@@ -157,7 +157,7 @@ public sealed partial class RulesView : ShellPageBase {
                 (_liveTargetFilter, _liveTargetCatId) = (key, key switch { "proxy" => 0, "direct" => 1, "reject" => 2, _ => (byte)255 });
                 FilterLiveRules(true);
             });
-        var (liveToolbar, applyLiveW) = CreateReflowHeaderBar(_ruleSearch, liveTargetBar, 680, 10, 6);
+        var (liveToolbar, applyLiveW) = CreateReflowHeaderBar(_ruleSearch, liveTargetBar, 680, 10, 4, wrappedBottomPad: 5);
         OnWidth(applyLiveW);
         OnLoc((_, en) => {
             SetSearchPlaceholder(_ruleSearch, en ? "Search domain, process, or rule..." : "搜索域名、进程名或规则...");

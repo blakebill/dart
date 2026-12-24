@@ -24,8 +24,8 @@ public partial class App : Application {
     private SystemTrayIcon? _tray;
     private MainWindow? _mainWindow;
     private DispatcherQueueTimer? _deepSleepTimer;
-    private CancellationTokenSource? _deepSleepLoopCts;
-    private TaskCompletionSource? _sweepSignal;
+    private PeriodicTimer? _deepSleepMaintTimer;
+    private long _deepSleepLoopGen;
     private RegisteredWaitHandle? _crossElevationWaitRegistration;
     private int _backgroundReclaimPending, _isQuitting;
     private bool _powerSubscribed;
@@ -138,12 +138,22 @@ public partial class App : Application {
             ShowMainWindow(); if (_mainWindow != null) await _mainWindow.ToggleCoreWithUiAsync();
         }, QuitApplicationAsync);
         _tray.Initialize();
+        if (startedHidden && _mainWindow == null && !IsQuitting) {
+            Controller.SetBackgroundDeepSleep(true);
+            _tray.SetDeepSleepMode(true);
+        }
         try { await Controller.InitializeOnStartupAsync(); }
         catch (Exception ex) { Controller.Core.AppendGuiLog($"Startup initialization error: {ex.Message}"); }
+        if (!Controller.IsCustomDataDirectory)
+            _ = Task.Run(() => TryIgnore(() => {
+                CliEnvironmentService.TryPromotePendingCliBinary();
+                CliEnvironmentService.SyncCliBinaryToStablePath();
+            }));
         _tray?.RefreshStatus();
         if (startedHidden && _mainWindow == null && !IsQuitting) {
-            EnterControllerDeepSleepCore(false);
-            ScheduleDebouncedBackgroundCompaction(2500, trimStore: true);
+            EnterControllerDeepSleepCore(true);
+            _ = Task.Run(() => CompactMemoryFootprint(true));
+            ScheduleDebouncedBackgroundCompaction(3000, trimStore: true);
         }
     }
 
@@ -190,7 +200,10 @@ public partial class App : Application {
         };
         _deepSleepTimer.Start();
     }
-    private void OnBackgroundSweepCompleted() => _sweepSignal?.TrySetResult();
+    private void OnBackgroundSweepCompleted() {
+        if (!IsQuitting && Controller.IsBackgroundDeepSleep)
+            ScheduleDebouncedBackgroundCompaction(1500, trimStore: true);
+    }
     private void OnBackgroundMemoryReclaimRequested() => ScheduleDebouncedBackgroundCompaction(1500);
     private void CancelDeepSleep() {
         StopDeepSleepMaintenanceLoop();
@@ -210,31 +223,52 @@ public partial class App : Application {
             } catch { } finally { Volatile.Write(ref _backgroundReclaimPending, 0); }
         });
     }
+    private async Task<bool> WaitDeepSleepStageAsync(TimeSpan delay, long gen) {
+        if (IsQuitting || Volatile.Read(ref _deepSleepLoopGen) != gen) return false;
+        using var t = new PeriodicTimer(delay);
+        Volatile.Write(ref _deepSleepMaintTimer, t);
+        if (IsQuitting || Volatile.Read(ref _deepSleepLoopGen) != gen) {
+            Interlocked.CompareExchange(ref _deepSleepMaintTimer, null, t);
+            return false;
+        }
+        try {
+            return await t.WaitForNextTickAsync().ConfigureAwait(false)
+                && !IsQuitting && Volatile.Read(ref _deepSleepLoopGen) == gen;
+        } finally { Interlocked.CompareExchange(ref _deepSleepMaintTimer, null, t); }
+    }
     private void StartDeepSleepMaintenanceLoop() {
         StopDeepSleepMaintenanceLoop(); if (IsQuitting) return;
-        var cts = new CancellationTokenSource();
-        var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        (_deepSleepLoopCts, _sweepSignal) = (cts, signal); var token = cts.Token;
+        var gen = Interlocked.Increment(ref _deepSleepLoopGen);
         _ = Task.Run(async () => {
             try {
-                var winner = await Task.WhenAny(Task.Delay(TimeSpan.FromSeconds(75), token), signal.Task).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-                if (ReferenceEquals(winner, signal.Task)) await Task.Delay(1500, token).ConfigureAwait(false);
-                if (!IsQuitting && Controller.IsBackgroundDeepSleep) CompactMemoryFootprint(emptyWorkingSet: true);
-                using var timer = new PeriodicTimer(TimeSpan.FromMinutes(10));
-                while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false)) {
-                    if (IsQuitting || !Controller.IsBackgroundDeepSleep) break;
-                    if (Environment.WorkingSet <= 28L * 1024 * 1024) continue;
-                    if (GC.GetTotalMemory(false) - Volatile.Read(ref _lastCompactedManagedBytes) >= 4L * 1024 * 1024)
-                        CompactMemoryFootprint(emptyWorkingSet: true);
-                    else TryIgnore(() => Win32Native.SetProcessWorkingSetSize(Win32Native.GetCurrentProcess(), -1, -1));
+                if (!await WaitDeepSleepStageAsync(TimeSpan.FromSeconds(18), gen).ConfigureAwait(false)) return;
+                if (Controller.IsBackgroundDeepSleep && Environment.WorkingSet > 14L * 1024 * 1024) {
+                    Controller.Store.TrimMemoryCache();
+                    CompactMemoryFootprint(emptyWorkingSet: true);
                 }
+                if (!await WaitDeepSleepStageAsync(TimeSpan.FromSeconds(52), gen).ConfigureAwait(false)) return;
+                if (Controller.IsBackgroundDeepSleep) {
+                    Controller.Store.TrimMemoryCache();
+                    CompactMemoryFootprint(emptyWorkingSet: true);
+                }
+                using var timer = new PeriodicTimer(TimeSpan.FromMinutes(2));
+                Volatile.Write(ref _deepSleepMaintTimer, timer);
+                if (IsQuitting || Volatile.Read(ref _deepSleepLoopGen) != gen) return;
+                try {
+                    while (await timer.WaitForNextTickAsync().ConfigureAwait(false)) {
+                        if (IsQuitting || Volatile.Read(ref _deepSleepLoopGen) != gen || !Controller.IsBackgroundDeepSleep) break;
+                        if (Environment.WorkingSet <= 16L * 1024 * 1024) continue;
+                        if (GC.GetTotalMemory(false) - Volatile.Read(ref _lastCompactedManagedBytes) >= 2L * 1024 * 1024)
+                            CompactMemoryFootprint(emptyWorkingSet: true);
+                        else TryIgnore(() => Win32Native.SetProcessWorkingSetSize(Win32Native.GetCurrentProcess(), -1, -1));
+                    }
+                } finally { Interlocked.CompareExchange(ref _deepSleepMaintTimer, null, timer); }
             } catch { }
-        }, token);
+        });
     }
     private void StopDeepSleepMaintenanceLoop() {
-        Interlocked.Exchange(ref _sweepSignal, null)?.TrySetCanceled();
-        if (Interlocked.Exchange(ref _deepSleepLoopCts, null) is { } old) { TryIgnore(old.Cancel); old.Dispose(); }
+        Interlocked.Increment(ref _deepSleepLoopGen);
+        if (Interlocked.Exchange(ref _deepSleepMaintTimer, null) is { } old) TryIgnore(old.Dispose);
     }
     public static void CompactMemoryFootprint(bool emptyWorkingSet) => TryIgnore(() => {
         GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;

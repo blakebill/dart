@@ -53,6 +53,7 @@ public static class LegacyInstallMigrationService {
             AutoLaunchService.ApplyAsync(false, false, false, false).GetAwaiter().GetResult();
             Log("Cleaned up Dart-AutoStart task and Run key.");
         });
+        Step("CLI PATH cleanup skipped", () => CliEnvironmentService.CleanupOnUninstall(Log));
         Step("DartTunService cleanup error", () => {
             if (!Eth.IsServiceInstalledOrStaged()) return;
             if (Adm.IsAdministrator()) { Eth.UninstallService(); Log("Uninstalled DartTunService directly (elevated)."); }

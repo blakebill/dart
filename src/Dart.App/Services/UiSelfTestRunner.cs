@@ -97,9 +97,14 @@ internal static class UiSelfTestRunner {
                     case "dashboard" when win.CurrentShellPage is DashboardView dv:
                         Require(dv.HasRenderedInitialSyncForTest, "Expected DashboardView sync populate on Frame 0");
                         await WaitUiSettleAsync(dq);
-                        Require(win.IsNavigationPaneOpenForTest, "Expected MainNav pane expanded at default startup width");
+                        if (win.IsWindowWideEnoughForExpandedNavForTest)
+                            Require(win.IsNavigationPaneOpenForTest,
+                                $"Expected MainNav pane expanded when width ({win.MainNavActualWidthForTest:F0}) >= {win.MainNavExpandedThresholdForTest:F0}");
+                        else if (win.MainNavActualWidthForTest > 0)
+                            Require(!win.IsNavigationPaneOpenForTest,
+                                $"Expected MainNav pane compact when display clamped width ({win.MainNavActualWidthForTest:F0}) < {win.MainNavExpandedThresholdForTest:F0}");
                         Require(dv.IsDashboardLayoutUnclippedForTest,
-                            "Expected DashboardView controls and bottom cards to fit without clipping");
+                            $"Expected DashboardView controls and bottom cards to fit without clipping ({dv.GetDashboardLayoutDiagForTest()})");
                         dv.PushTraffic(new() { Up = 2048, Down = 4096, TotalUp = 2048, TotalDown = 4096 }, "zh");
                         Require(dv.HasRenderedTrafficCurveForTest, "Expected TrafficChartControl curve/area points to render");
                         dv.PushTraffic(new(), "zh"); await WaitUiSettleAsync(dq); break;

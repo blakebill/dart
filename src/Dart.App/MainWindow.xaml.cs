@@ -91,6 +91,9 @@ public sealed partial class MainWindow : Window {
     internal ScrollViewer HostScrollViewer => WorkspaceScroll;
     internal string ActiveTabKey => _activeTab;
     internal bool IsNavigationPaneOpenForTest => MainNav.IsPaneOpen;
+    internal double MainNavActualWidthForTest => MainNav.ActualWidth;
+    internal double MainNavExpandedThresholdForTest => MainNav.ExpandedModeThresholdWidth;
+    internal bool IsWindowWideEnoughForExpandedNavForTest => MainNav.ActualWidth >= MainNav.ExpandedModeThresholdWidth;
     internal IShellPage? CurrentShellPage => ContentFrame.Content as IShellPage;
     internal List<string> SnapshotErrorToasts() { lock (_errorToastHistory) return [.. _errorToastHistory]; }
     internal string CurrentPageHeaderTitle => PageHeaderTitle.Text;

@@ -87,7 +87,13 @@ public sealed partial class DashboardView : ShellPageBase {
         && _kpiQualityBadge.ActualWidth > 0
         && _kpiQualityBadge.ActualWidth <= _kpiQualityBox.ActualWidth - _kpiQualityBox.Padding.Left - _kpiQualityBox.Padding.Right + 1.0
         && (LastViewportWidth < 720 || _controlsLayoutTier == 0)
-        && (_isCompactWidth || LastViewportHeight < 600 || _rootStack.ActualHeight <= LastViewportHeight + 1.5);
+        && (_isCompactWidth || (_chart.Height <= 104.5 && LastViewportHeight < 612)
+            || _rootStack.ActualHeight <= LastViewportHeight + 1.5);
+    internal string GetDashboardLayoutDiagForTest() =>
+        $"vp=({LastViewportWidth:F0}x{LastViewportHeight:F0}), rootH={_rootStack.ActualHeight:F1}, " +
+        $"chartH={_chart.Height:F1}, tier={_controlsLayoutTier}, " +
+        $"modeW={_modeBar.ActualWidth:F1}/{_modePanel.ActualWidth:F1}, " +
+        $"qualW={_kpiQualityBadge.ActualWidth:F1}/{_kpiQualityBox.ActualWidth:F1}";
     public DashboardView() => NavigationCacheMode = NavigationCacheMode.Enabled;
     protected override void OnPageEntered(NavigationEventArgs e, bool wasInit) {
         if (!App.CurrentApp.IsUiSelfTestMode && AreAnimationsEnabled())

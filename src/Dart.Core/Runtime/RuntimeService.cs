@@ -47,7 +47,6 @@ public sealed class RuntimeServiceHooks {
     public Action? StartRuntimeLoops { get; init; }
     public Action? StopRuntimeLoops { get; init; }
     public Action? ClearActiveSweepNodes { get; init; }
-    public Action? FlushSmartEngine { get; init; }
     public Action? MarkSavedPendingStartIfStopped { get; init; }
     public Action? TrimIfDeepSleep { get; init; }
     public Action? AfterHotReloadApplied { get; init; }
@@ -381,7 +380,6 @@ public sealed class RuntimeService {
         if (!keepSysProxy) await CA(ToggleSysProxyAsync(false, 0, false, default));
         if (resetConns) _conns.ResetSession();
         else _conns.Invalidate();
-        _hooks.FlushSmartEngine?.Invoke();
     }
     public async Task ApplyInitialPolicyGroupSelectionsAsync(
         HydratedSubscription prof, AppSettings s, BuiltCoreConfig built, CancellationToken ct) {

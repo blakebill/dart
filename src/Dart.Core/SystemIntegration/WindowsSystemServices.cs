@@ -320,20 +320,19 @@ public static class AutoLaunchService {
     internal const string RunSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     internal const string RunValueName = "DartNetworkControl";
 
-    public static async Task<bool> ApplyAsync(bool enable, bool silent, bool elevatedForTun, bool interactive) {
+    public static async Task<bool> ApplyAsync(bool enable, bool silent, bool interactive) {
         if (Environment.ProcessPath is not { Length: > 0 } exe) return false;
         if (!enable) return EditRunKey(null) & await CA(DeleteTaskAsync(interactive));
-        if (await CA(TryRegisterTaskAsync(exe, silent, elevatedForTun, interactive))) {
+        if (await CA(TryRegisterTaskAsync(exe, silent, false, interactive))) {
             EditRunKey(null);
             return true;
         }
-        return !elevatedForTun
-            && !await CA(Task.Run(static () => TaskSchedulerCom.TaskExists(AutoStartTaskName)))
+        return !await CA(Task.Run(static () => TaskSchedulerCom.TaskExists(AutoStartTaskName)))
             && EditRunKey(silent ? $"\"{exe}\" --hidden" : $"\"{exe}\"");
     }
 
-    public static Task ReconcileOnBootAsync(bool enable, bool silent, bool elevatedForTun) =>
-        TryAsync(() => ApplyAsync(enable, silent, elevatedForTun, false));
+    public static Task ReconcileOnBootAsync(bool enable, bool silent) =>
+        TryAsync(() => ApplyAsync(enable, silent, false));
 
     public static string BuildTaskXml(string exePath, bool silent, bool elevated) {
         var raw = Try(static () => {

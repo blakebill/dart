@@ -498,7 +498,7 @@ public sealed partial class NodesView : ShellPageBase {
                         var effMode = !string.IsNullOrEmpty(curSmart?.Mode) ? curSmart.Mode : cfgSmartMode;
                         modeBadge.Set(SmartSelectionEngine.FormatModeLabel(effMode, isEn), "neutral");
                     }
-                    var smartDesc = SmartSelectionEngine.FormatStrategyCardSubtitle(curSmart, isEn);
+                    var smartDesc = SmartSelectionEngine.FormatStrategyCardSubtitle(isEn);
                     var smartNow = !string.IsNullOrEmpty(curSt.SmartNow) ? curSt.SmartNow
                         : !string.IsNullOrEmpty(curSmart?.Preferred) ? curSmart.Preferred
                         : SmartSelectionEngine.GetLatestRouteDecision(curSmart?.Decisions)?.Selected;

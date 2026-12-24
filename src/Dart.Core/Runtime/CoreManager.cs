@@ -58,10 +58,6 @@ public sealed partial class CoreManager : IDisposable {
         _tunHelper.EnsureConnectedAsync(RuntimeDirectory, ResolveBinaryPath(true), lang, ct);
     public Task SyncElevatedGeoDataAsync(CancellationToken ct = default) =>
         _runningViaHelper ? _tunHelper.SyncGeoDataAsync(CoreDataDirectory, ct) : Task.CompletedTask;
-    public Task SyncElevatedConfigAsync(CancellationToken ct = default) =>
-        _runningViaHelper && ResolveBinaryPath() is { Length: > 0 } bin ? _tunHelper.SyncConfigAsync(new() {
-            BinPath = bin, ConfigYamlPath = ConfigYamlPath, CoreDataDirectory = CoreDataDirectory,
-            RuntimeDirectory = RuntimeDirectory, EnableTun = true }, ct) : Task.CompletedTask;
     public Task<bool> ReloadElevatedConfigAsync(CancellationToken ct = default) {
         if (!_runningViaHelper || ResolveBinaryPath() is not { Length: > 0 } bin) return Task.FromResult(false);
         var st = _store.GetSettings();

@@ -23,7 +23,6 @@ public sealed partial class SmartSelectionEngine {
     private static bool _netChangeSub;
 
     private readonly Lock _gate = new();
-    private string _mode = "balanced";
     private string _activeProfileId = "";
     private SmartInspectResponse? _latestInspect;
     private Dictionary<string, SmartNodeQuality> _qualities = new(ScOrd);
@@ -31,28 +30,11 @@ public sealed partial class SmartSelectionEngine {
     [GeneratedRegex(@"(^|[\s_-])(dart|tun\d*|meta|sing-tun|wintun)([\s_-]|$)", RegexOptions.IgnoreCase)]
     private static partial Regex TunnelNicRegex();
 
-    public SmartSelectionEngine(string rootDirectory) {
-        // Retire legacy client-side smart-model-state.json quietly if present;
-        // Smart v2 state is owned and persisted across reloads by Fletch Core.
-        _ = rootDirectory;
-    }
-
-    public string CurrentMode { get { lock (_gate) return _mode; } }
+    public SmartSelectionEngine() { }
 
     public SmartInspectResponse? LatestInspect { get { lock (_gate) return _latestInspect; } }
 
-    public void SetMode(string mode) {
-        var norm = (mode ?? "balanced").Trim().ToLowerInvariant() switch {
-            "latency" => "latency",
-            "stable" => "stable",
-            _ => "balanced",
-        };
-        lock (_gate) _mode = norm;
-    }
-
-    public void ActivateContext(string activeProfileId, string testUrl, IReadOnlyList<ProxyNode> nodes) {
-        _ = testUrl;
-        _ = nodes;
+    public void ActivateContext(string activeProfileId) {
         lock (_gate) {
             if (!Eq(_activeProfileId, activeProfileId)) {
                 _activeProfileId = activeProfileId ?? "";
@@ -68,8 +50,6 @@ public sealed partial class SmartSelectionEngine {
             _qualities = new(ScOrd);
         }
     }
-
-    public void Flush() { }
 
     /// <summary>
     /// Updates the client-side read-only quality map from Fletch's <c>GET /proxies/{name}/smart</c> snapshot.
@@ -227,12 +207,10 @@ public sealed partial class SmartSelectionEngine {
         return string.Join(" · ", parts);
     }
 
-    public static string FormatStrategyCardSubtitle(SmartInspectResponse? si, bool isEn) {
-        _ = si;
-        return isEn
+    public static string FormatStrategyCardSubtitle(bool isEn) =>
+        isEn
             ? "Heuristic traffic-learning engine with seamless dispatch"
             : "启发式流量学习引擎，毫秒级无感调度";
-    }
 
     public static string FormatDashboardSmartSummary(SmartInspectResponse? si, bool isEn) {
         if (si == null) return "";

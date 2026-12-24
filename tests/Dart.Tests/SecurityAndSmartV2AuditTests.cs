@@ -402,7 +402,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             }
 
             // SmartSelectionEngine projects member telemetry cleanly
-            var engine = new SmartSelectionEngine(_tempDir);
+            var engine = new SmartSelectionEngine();
             engine.UpdateFromKernelInspect(inspect);
             var q = engine.GetNodeQualities()["HK-01"];
             Assert.Equal("excellent", q.Level);
@@ -769,8 +769,8 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.Null(SmartSelectionEngine.GetLatestRouteDecision(onlyAdminUnpin));
 
         // Null inspect formatting (classic Smart introduction restored)
-        Assert.Equal("启发式流量学习引擎，毫秒级无感调度", SmartSelectionEngine.FormatStrategyCardSubtitle(null, isEn: false));
-        Assert.Equal("Heuristic traffic-learning engine with seamless dispatch", SmartSelectionEngine.FormatStrategyCardSubtitle(null, isEn: true));
+        Assert.Equal("启发式流量学习引擎，毫秒级无感调度", SmartSelectionEngine.FormatStrategyCardSubtitle(isEn: false));
+        Assert.Equal("Heuristic traffic-learning engine with seamless dispatch", SmartSelectionEngine.FormatStrategyCardSubtitle(isEn: true));
         Assert.Equal("", SmartSelectionEngine.FormatDashboardSmartSummary(null, isEn: false));
         Assert.Equal("", SmartSelectionEngine.FormatDashboardSmartSummary(null, isEn: true));
 
@@ -782,8 +782,8 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             Preferred = "🇯🇵 JP-01",
             Decisions = withAdminUnpin
         };
-        Assert.Equal("启发式流量学习引擎，毫秒级无感调度", SmartSelectionEngine.FormatStrategyCardSubtitle(pinnedInspect, isEn: false));
-        Assert.Equal("Heuristic traffic-learning engine with seamless dispatch", SmartSelectionEngine.FormatStrategyCardSubtitle(pinnedInspect, isEn: true));
+        Assert.Equal("启发式流量学习引擎，毫秒级无感调度", SmartSelectionEngine.FormatStrategyCardSubtitle(isEn: false));
+        Assert.Equal("Heuristic traffic-learning engine with seamless dispatch", SmartSelectionEngine.FormatStrategyCardSubtitle(isEn: true));
         Assert.Equal("智能选路：已手动固定 → JP-01", SmartSelectionEngine.FormatDashboardSmartSummary(pinnedInspect, isEn: false));
         Assert.Equal("Smart Routing: Pinned → JP-01", SmartSelectionEngine.FormatDashboardSmartSummary(pinnedInspect, isEn: true));
 
@@ -803,9 +803,9 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             Decisions = withAdminUnpin
         };
         Assert.Equal("启发式流量学习引擎，毫秒级无感调度",
-            SmartSelectionEngine.FormatStrategyCardSubtitle(activeInspect, isEn: false));
+            SmartSelectionEngine.FormatStrategyCardSubtitle(isEn: false));
         Assert.Equal("Heuristic traffic-learning engine with seamless dispatch",
-            SmartSelectionEngine.FormatStrategyCardSubtitle(activeInspect, isEn: true));
+            SmartSelectionEngine.FormatStrategyCardSubtitle(isEn: true));
 
         var activeSumZh = SmartSelectionEngine.FormatDashboardSmartSummary(activeInspect, isEn: false);
         var activeSumEn = SmartSelectionEngine.FormatDashboardSmartSummary(activeInspect, isEn: true);
@@ -827,9 +827,9 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             Decisions = onlyAdminUnpin
         };
         Assert.Equal("启发式流量学习引擎，毫秒级无感调度",
-            SmartSelectionEngine.FormatStrategyCardSubtitle(idleInspect, isEn: false));
+            SmartSelectionEngine.FormatStrategyCardSubtitle(isEn: false));
         Assert.Equal("Heuristic traffic-learning engine with seamless dispatch",
-            SmartSelectionEngine.FormatStrategyCardSubtitle(idleInspect, isEn: true));
+            SmartSelectionEngine.FormatStrategyCardSubtitle(isEn: true));
 
         var idleSumZh = SmartSelectionEngine.FormatDashboardSmartSummary(idleInspect, isEn: false);
         var idleSumEn = SmartSelectionEngine.FormatDashboardSmartSummary(idleInspect, isEn: true);

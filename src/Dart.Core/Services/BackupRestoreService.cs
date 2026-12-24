@@ -17,7 +17,6 @@ public sealed class BackupRestoreServiceHooks {
     internal IMutationServiceHost? Host { get; init; }
     public Func<CancellationToken, bool?, Task> StartCoreUnlockedAsync { get; init; } = static (_, _) => Task.CompletedTask;
     public Action? ResetCachesAfterRestore { get; init; }
-    public Action<string>? SetSmartMode { get; init; }
 }
 
 public sealed class BackupRestoreService(
@@ -94,7 +93,6 @@ public sealed class BackupRestoreService(
                 }
                 _hooks.ResetCachesAfterRestore?.Invoke();
                 var r = _store.GetSettings();
-                _hooks.SetSmartMode?.Invoke(r.SmartMode);
                 string? startErr = null;
                 if (wasRun) {
                     if (HasEffectiveActiveProfile) {

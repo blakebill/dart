@@ -99,11 +99,8 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             new() { Name = "US-01", Type = "vless", Server = "us1.example.com", Port = 443 }
         };
 
-        var engine = new SmartSelectionEngine(_tempDir);
-        engine.SetMode("latency");
-        Assert.Equal("latency", engine.CurrentMode);
-        engine.SetMode("balanced");
-        engine.ActivateContext("p1", AppConstants.DefaultTestUrl, nodes);
+        var engine = new SmartSelectionEngine();
+        engine.ActivateContext("p1");
 
         var inspect = new SmartInspectResponse
         {
@@ -135,12 +132,9 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Same(inspect, engine.LatestInspect);
 
         // Switching profile clears stale telemetry from the prior profile
-        engine.ActivateContext("p2", AppConstants.DefaultTestUrl, nodes);
+        engine.ActivateContext("p2");
         Assert.Null(engine.LatestInspect);
         Assert.Empty(engine.GetNodeQualities());
-
-        // Never writes legacy client-side smart-model-state.json
-        engine.Flush();
         Assert.False(File.Exists(Path.Combine(_tempDir, "smart-model-state.json")));
     }
 
@@ -424,8 +418,8 @@ public sealed class StoreAndSmartEngineTests : IDisposable
               }
             }
             """);
-        var engine = new SmartSelectionEngine(smartDir);
-        engine.ActivateContext("sub1", AppConstants.DefaultTestUrl, [new ProxyNode { Name = "N1", Type = "ss", Server = "1.1.1.1", Port = 8388 }]);
+        var engine = new SmartSelectionEngine();
+        engine.ActivateContext("sub1");
         engine.UpdateFromKernelInspect(new SmartInspectResponse
         {
             Group = AppConstants.SmartGroup,
@@ -923,9 +917,8 @@ public sealed class StoreAndSmartEngineTests : IDisposable
               }
             }
             """);
-        var smart = new SmartSelectionEngine(smartNullDir);
-        smart.ActivateContext("sub-x", AppConstants.DefaultTestUrl, [new ProxyNode { Name = "N1", Type = "ss", Server = "1.1.1.1", Port = 8388 }]);
-        smart.Flush();
+        var smart = new SmartSelectionEngine();
+        smart.ActivateContext("sub-x");
     }
 
     [Fact]
@@ -1074,7 +1067,6 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         var smartDir = Path.Combine(_tempDir, "smart-legacy-hash");
         Directory.CreateDirectory(smartDir);
         const string subId = "sub-compat-1";
-        const string testUrl = "https://www.gstatic.com/generate_204";
         var inspectJson = """
             {
               "group": "🧠 Smart",
@@ -1095,15 +1087,14 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         var parsedInspect = System.Text.Json.JsonSerializer.Deserialize(inspectJson, Dart.Core.Serialization.DartJsonContext.Default.SmartInspectResponse);
         Assert.NotNull(parsedInspect);
 
-        var engine = new SmartSelectionEngine(smartDir);
-        engine.ActivateContext(subId, testUrl, [new ProxyNode { Name = "HK-01", Type = "ss", Server = "hk.example.com", Port = 8388 }]);
+        var engine = new SmartSelectionEngine();
+        engine.ActivateContext(subId);
         engine.UpdateFromKernelInspect(parsedInspect);
         var qualities = engine.GetNodeQualities();
         Assert.True(qualities.ContainsKey("HK-01"));
         Assert.Equal("excellent", qualities["HK-01"].Level);
         Assert.True(qualities["HK-01"].Ewma > 0);
         Assert.Equal(95000, qualities["HK-01"].ThroughputKbps);
-        engine.Flush();
         Assert.False(File.Exists(Path.Combine(smartDir, "smart-model-state.json")));
 
         // 4. CoreManager .retired-core-cleanup-v2 deletes legacy runtime\mihomo\ and retired runtime\core\ Mihomo/MMDB artifacts

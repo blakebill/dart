@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -627,67 +626,42 @@ public static partial class ElevatedTunHelperServer {
 
     internal static async Task<(string? Text, string? Error)> ReadValidatedRegularFileTextAsync(
         string path, long maxBytes, CancellationToken ct) {
-        if (OperatingSystem.IsWindows()) {
-            if (!Win32Native.TryOpenRegularFileNoReparse(path, out var sfh, out _, out var len, out _, out var openErr) || sfh == null)
-                return (null, openErr);
-            using (sfh) {
-                if (len <= 0 || len > maxBytes) return (null, "Core config.yaml is empty or exceeds size limit.");
-                using var fs = new FileStream(sfh, FileAccess.Read, 4096, isAsync: false);
-                using var sr = new StreamReader(fs, Utf8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
-                var text = await CA(sr.ReadToEndAsync(ct));
-                return (text, null);
-            }
+        if (!Win32Native.TryOpenRegularFileNoReparse(path, out var sfh, out _, out var len, out _, out var openErr) || sfh == null)
+            return (null, openErr);
+        using (sfh) {
+            if (len <= 0 || len > maxBytes) return (null, "Core config.yaml is empty or exceeds size limit.");
+            using var fs = new FileStream(sfh, FileAccess.Read, 4096, isAsync: false);
+            using var sr = new StreamReader(fs, Utf8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
+            var text = await CA(sr.ReadToEndAsync(ct));
+            return (text, null);
         }
-        var ci = new FileInfo(path);
-        if (!ci.Exists || ci.Length <= 0 || ci.Length > maxBytes || Reparse(path))
-            return (null, "Core config.yaml not found or invalid.");
-        return (await CA(File.ReadAllTextAsync(path, Utf8, ct)), null);
     }
 
     internal static bool CopyRegularFileNoReparseAtomic(
         string src, string dst, bool preserveMtime = false, bool skipIfSameSizeAndMtime = false, long maxBytes = 256L * 1024 * 1024) {
         if (Reparse(dst)) return false;
-        if (OperatingSystem.IsWindows()) {
-            if (!Win32Native.TryOpenRegularFileNoReparse(src, out var sfh, out _, out var len, out var mtimeUtc, out _) || sfh == null)
-                return false;
-            using (sfh) {
-                if (len < 0 || len > maxBytes) return false;
-                if (skipIfSameSizeAndMtime && File.Exists(dst)
-                    && new FileInfo(dst) is var di
-                    && di.Length == len
-                    && Math.Abs((di.LastWriteTimeUtc - mtimeUtc).TotalSeconds) < 1.0)
-                    return true;
-                var tmp = Fu.UniqueSibling(dst, "sync");
-                try {
-                    using (var srcStream = new FileStream(sfh, FileAccess.Read, 65536, isAsync: false))
-                    using (var dstStream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
-                        srcStream.CopyTo(dstStream, 65536);
-                        dstStream.Flush(true);
-                    }
-                    if (preserveMtime) File.SetLastWriteTimeUtc(tmp, mtimeUtc);
-                    Fu.ReplaceFile(tmp, dst);
-                    return true;
-                } finally {
-                    Fu.TryDelete(tmp);
+        if (!Win32Native.TryOpenRegularFileNoReparse(src, out var sfh, out _, out var len, out var mtimeUtc, out _) || sfh == null)
+            return false;
+        using (sfh) {
+            if (len < 0 || len > maxBytes) return false;
+            if (skipIfSameSizeAndMtime && File.Exists(dst)
+                && new FileInfo(dst) is var di
+                && di.Length == len
+                && Math.Abs((di.LastWriteTimeUtc - mtimeUtc).TotalSeconds) < 1.0)
+                return true;
+            var tmp = Fu.UniqueSibling(dst, "sync");
+            try {
+                using (var srcStream = new FileStream(sfh, FileAccess.Read, 65536, isAsync: false))
+                using (var dstStream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
+                    srcStream.CopyTo(dstStream, 65536);
+                    dstStream.Flush(true);
                 }
+                if (preserveMtime) File.SetLastWriteTimeUtc(tmp, mtimeUtc);
+                Fu.ReplaceFile(tmp, dst);
+                return true;
+            } finally {
+                Fu.TryDelete(tmp);
             }
-        }
-        if (!File.Exists(src) || Reparse(src)) return false;
-        var si = new FileInfo(src);
-        if (si.Length > maxBytes) return false;
-        if (skipIfSameSizeAndMtime && File.Exists(dst)
-            && new FileInfo(dst) is var di2
-            && di2.Length == si.Length
-            && Math.Abs((di2.LastWriteTimeUtc - si.LastWriteTimeUtc).TotalSeconds) < 1.0)
-            return true;
-        var tmp2 = Fu.UniqueSibling(dst, "sync");
-        try {
-            File.Copy(src, tmp2, true);
-            if (preserveMtime) File.SetLastWriteTimeUtc(tmp2, si.LastWriteTimeUtc);
-            Fu.ReplaceFile(tmp2, dst);
-            return true;
-        } finally {
-            Fu.TryDelete(tmp2);
         }
     }
 
@@ -1435,12 +1409,6 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
         var b64 = Convert.ToBase64String(Utf8.GetBytes(coreDataDir));
         var reply = await CA(SendCommandAsync("SYNC_GEODATA " + b64, 15_000, ct));
         if (!Eq(reply, "OK")) throw new IOException(ExtractErr(reply, "Dart TUN service failed to sync GeoData."));
-    }
-
-    public async Task SyncConfigAsync(TunHelperStartRequest request, CancellationToken ct) {
-        if (!IsConnected) return;
-        var reply = await CA(SendCommandAsync("SYNC_CONFIG " + SerializeRequestBase64(request), 12_000, ct));
-        if (!Eq(reply, "OK")) throw new IOException(ExtractErr(reply, "Dart TUN service failed to sync config.yaml."));
     }
 
     public async Task<bool> ReloadConfigAsync(TunHelperStartRequest request, CancellationToken ct) {

@@ -31,9 +31,9 @@ namespace Dart.App.Helpers;
 public interface IShellPage {
     string TabKey { get; }
     Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus = null);
-    Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus, bool forceImmediate) => RefreshPageAsync(preloadedStatus);
-    bool FocusSearchBox() => false;
-    void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false) { }
+    Task RefreshPageAsync(CoreRuntimeStatus? preloadedStatus, bool forceImmediate);
+    bool FocusSearchBox();
+    void OnHostMetricsChanged(double viewportWidth, double viewportHeight, bool forceRelayout = false);
 }
 
 public static class UiKit {

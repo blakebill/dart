@@ -55,7 +55,6 @@ internal sealed class ControlPipeHost {
     public required Func<CancellationToken, Task<bool>> FlushFakeIpCacheAsync { get; init; }
     public required Func<CancellationToken, Task> CloseAllConnectionsAsync { get; init; }
     public required Func<IReadOnlyList<string>, CancellationToken, Task<int>> CloseConnectionsManyAsync { get; init; }
-    public required Func<string?, CancellationToken, Task<ProfileUpdateSummary>> RefreshSubscriptionAsync { get; init; }
     public required Func<string, string> RedactText { get; init; }
     public required Action<string> LogAudit { get; init; }
     public required Action<bool> TrimIfDeepSleep { get; init; }
@@ -78,11 +77,9 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
     private long _pipeSeq;
-    private volatile string _mode = ModeOff;
     private volatile bool _shuttingDown;
 
     public string PipeName => BuildPipeName(_ownerSid ?? "", customDataDir);
-    public string CurrentMode => _mode;
 
     internal static PipeSecurity BuildControlPipeSecurity(string? ownerSidStr) {
         const PipeAccessRights rw = PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize;
@@ -100,7 +97,6 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
     public void Reconfigure(string? rawMode) {
         var next = NormalizeMode(rawMode);
         if (_shuttingDown) next = ModeOff;
-        _mode = next;
         CancellationTokenSource? toStop = null;
         lock (_gate) {
             if (next == ModeOff) {
@@ -121,7 +117,6 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
 
     public void EmergencyStop() {
         _shuttingDown = true;
-        _mode = ModeOff;
         CancellationTokenSource? old;
         lock (_gate) (old, _loopCts, _loopTask) = (_loopCts, null, null);
         if (old != null) Try(old.Cancel);
@@ -130,7 +125,6 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
 
     public async Task StopAsync(bool forShutdown = false) {
         if (forShutdown) _shuttingDown = true;
-        _mode = ModeOff;
         CancellationTokenSource? old;
         Task? loop;
         lock (_gate) (old, loop, _loopCts, _loopTask) = (_loopCts, _loopTask, null, null);
@@ -304,7 +298,6 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
                 "manage_rule" => await CA(HandleManageRuleAsync(id, p, ct)),
                 "test_nodes" => await CA(HandleTestNodesAsync(id, p, ct)),
                 "flush_runtime" => await CA(HandleFlushRuntimeAsync(id, p, ct)),
-                "refresh_subscription" => await CA(HandleRefreshSubscriptionAsync(id, p, ct)),
                 _ => Fail(id, "unknown_method", $"Unknown control method '{req.Method}'.")
             };
         } catch (ArgumentException ex) {
@@ -819,22 +812,5 @@ internal sealed class ControlPipeServer(ControlPipeHost host, string? customData
         var summary = (dry ? "Would flush: " : "Flushed: ") + string.Join(", ", done);
         if (!dry) host.LogAudit($"[Control] {summary}.");
         return Ok(id, new() { Mutation = new() { Applied = !dry, DryRun = dry, Operation = "flush_runtime", Summary = summary } });
-    }
-
-    private async Task<ControlRpcResponse> HandleRefreshSubscriptionAsync(string id, ControlRpcParams p, CancellationToken ct) {
-        var dry = p.DryRun == true;
-        var subId = HasText(p.SubscriptionId) ? p.SubscriptionId.Trim() : null;
-        if (dry) {
-            return Ok(id, new() {
-                Mutation = new() {
-                    Applied = false, DryRun = true, Operation = "refresh_subscription",
-                    Summary = $"Would refresh subscription '{subId ?? "active"}'."
-                }
-            });
-        }
-        var sum = await CA(host.RefreshSubscriptionAsync(subId, ct));
-        var msg = $"Refreshed subscription: {sum.NodesAfter} nodes (+{sum.NodesAdded}/-{sum.NodesRemoved}).";
-        host.LogAudit($"[Control] {msg}");
-        return Ok(id, new() { Mutation = new() { Applied = true, DryRun = false, Operation = "refresh_subscription", Summary = msg } });
     }
 }

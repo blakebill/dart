@@ -21,7 +21,7 @@ public static class ControlConstants {
 
     public static int GetDefaultRpcTimeoutMs(string? method) => (method?.Trim().ToLowerInvariant()) switch {
         "toggle_tun" => 40_000,
-        "diagnose_network" or "dns_check" or "test_nodes" or "refresh_subscription" => 35_000,
+        "diagnose_network" or "dns_check" or "test_nodes" => 35_000,
         "select_node" or "manage_rule" => 20_000,
         "route_explain" => 15_000,
         _ => 10_000
@@ -122,26 +122,6 @@ internal sealed class BoundedByteStreamReader(Stream stream, int bufferSize = 40
     }
 }
 
-public sealed class FletchRouteExplainRequest {
-    public string Host { get; set; } = "";
-    [JsonPropertyName("dst_ip")] public string? DstIp { get; set; }
-    public int? Port { get; set; }
-    public string Network { get; set; } = "tcp";
-    [JsonPropertyName("process_name")] public string? ProcessName { get; set; }
-    [JsonPropertyName("resolve_dns")] public bool ResolveDns { get; set; } = true;
-}
-
-public sealed class FletchRouteExplainResponse {
-    [JsonPropertyName("matched_rule")] public string? MatchedRule { get; set; }
-    [JsonPropertyName("rule_type")] public string? RuleType { get; set; }
-    public string? Payload { get; set; }
-    public List<string>? Chain { get; set; }
-    [JsonPropertyName("final_outbound")] public string? FinalOutbound { get; set; }
-    [JsonPropertyName("resolved_ips")] public List<string>? ResolvedIps { get; set; }
-    [JsonPropertyName("dns_upstream")] public string? DnsUpstream { get; set; }
-    public string? Confidence { get; set; }
-}
-
 public sealed class ControlRpcRequest {
     public string Id { get; set; } = "";
     public string Method { get; set; } = "";
@@ -167,7 +147,6 @@ public sealed class ControlRpcParams {
     public string? Value { get; set; }
     public string? Outbound { get; set; }
     public string? RuleId { get; set; }
-    public string? SubscriptionId { get; set; }
     public bool? DryRun { get; set; }
 }
 

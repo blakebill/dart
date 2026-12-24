@@ -201,7 +201,7 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
                 } else if (HasText(recRes) && !EqIc(recRes, resourceId)) continue;
             }
             if (transactions.TryCompleteVerified(rec.TransactionId, rec.Phase, rec.TargetValue, rec.TargetRevision,
-                out _, out var ioErr, supersedingTxId, reason)) {
+                out _, out var ioErr)) {
                 completed++;
                 log?.Invoke($"Superseded recovery '{rec.OperationType}' ({rec.TransactionId}) by '{supersedingTxId}': {reason}");
             } else if (HasText(ioErr)) {

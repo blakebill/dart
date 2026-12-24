@@ -173,9 +173,6 @@ public sealed class OperationCoordinator : IDisposable {
             await CA(work(t));
             return 0;
         }, cancelInFlight, linkShutdown, ct);
-    public async Task<IDisposable?> AcquireExclusiveGuardAsync(
-        string lane, bool cancelInFlight = false, int timeoutMs = Timeout.Infinite, CancellationToken ct = default) =>
-        await CA(AcquireCancellableGuardAsync(lane, cancelInFlight, timeoutMs, ct));
     public Task<ExclusiveLaneGuard?> AcquireCancellableGuardAsync(
         string lane, bool cancelInFlight = false, int timeoutMs = Timeout.Infinite, CancellationToken ct = default) =>
         AcquireGuardCoreAsync(lane, cancelInFlight, true, timeoutMs, false, ct);

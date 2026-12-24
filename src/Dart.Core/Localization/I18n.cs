@@ -22,8 +22,7 @@ public static class I18n {
         "subs.rollback|恢复上一版本|Restore Previous;subs.delete|删除|Remove;subs.viaProxy|通过代理更新|Update via proxy;" +
         "nodes.searchPlaceholder|搜索节点...|Search nodes...;nodes.test|测速|Test;nodes.timeout|超时|Timeout;" +
         "nodes.allRegions|全部地区|All regions;nodes.forcePin|强制覆盖当前策略组|Force override active group;" +
-        "nodes.clearPin|取消强制覆盖|Clear force override;quality.probing|采样中|Sampling;quality.good|稳定|Stable;" +
-        "quality.mid|中等|Moderate;quality.bad|较差|Degraded;quality.unavailable|不可用|Unavailable;" +
+        "nodes.clearPin|取消强制覆盖|Clear force override;quality.good|稳定|Stable;" +
         "quality.excellent|极佳|Excellent;quality.fair|一般|Fair;quality.poor|较差|Poor;quality.offline|离线|Offline;" +
         "conns.searchPlaceholder|搜索域名、IP、规则或节点...|Search host, IP, rule, or node...;" +
         "conns.closeMatches|断开匹配连接|Close Matches;conns.closeAll|断开全部|Close All;conns.reset|重置|Reset;" +
@@ -44,7 +43,7 @@ public static class I18n {
 
     private static readonly FrozenDictionary<string, (string Zh, string En)> Strings = Table.Split(';')
         .Select(static e => e.Split('|')).ToFrozenDictionary(static p => p[0], static p => (p[1], p[2]), StringComparer.Ordinal);
-    private static readonly string[] ByteUnits = ["B", "KB", "MB", "GB", "TB"], CompactAxisUnits = ["K", "M", "G", "T"];
+    private static readonly string[] ByteUnits = ["B", "KB", "MB", "GB", "TB"];
 
     internal static IReadOnlyCollection<string> AllKeys => Strings.Keys;
 
@@ -64,16 +63,6 @@ public static class I18n {
 
     public static string FormatBytes(long bytes) => FormatScaled(bytes, isRate: false);
     public static string FormatRate(long bytesPerSec) => FormatScaled(bytesPerSec, isRate: true);
-
-    public static string FormatCompactAxisRate(double bytesPerSec) {
-        if (bytesPerSec < 1) return "0";
-        if (bytesPerSec < 1024) return $"{Math.Round(bytesPerSec).ToString("0", CultureInfo.InvariantCulture)}B/s";
-        double v = bytesPerSec;
-        var i = -1;
-        do { v /= 1024; i++; } while (v >= 1024 && i < CompactAxisUnits.Length - 1);
-        var num = (v >= 10 ? Math.Round(v) : v).ToString(v >= 10 ? "0" : "0.0", CultureInfo.InvariantCulture);
-        return $"{num}{CompactAxisUnits[i]}/s";
-    }
 
     public static double ComputeNiceGraphCeiling(double peakBytesPerSec) {
         const double minFloor = 10 * 1024;

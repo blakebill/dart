@@ -106,7 +106,7 @@ public sealed class ModernizationAndCoordinatorTests
     public async Task OperationCoordinator_AcquireExclusiveGuardAndShutdown_WorkAsExpected()
     {
         using var coord = new OperationCoordinator();
-        using (var guard = await coord.AcquireExclusiveGuardAsync("lifecycle"))
+        using (var guard = await coord.AcquireCancellableGuardAsync("lifecycle"))
         {
             Assert.NotNull(guard);
             Assert.True(coord.IsLaneBusy("lifecycle"));
@@ -2272,9 +2272,9 @@ public sealed class ModernizationAndCoordinatorTests
             Assert.Single(journal.ListPending());
             journal.SimulatedWriteFaultForTest = null;
 
-            // 5. Exact CAS match completes cleanly (with optional superseding metadata)
+            // 5. Exact CAS match completes cleanly
             Assert.True(journal.TryCompleteVerified(rec.TransactionId, "RecoveryRequired", "sub-2", "h2",
-                out var chOk, out var ioOk, supersededByTxId: "tx-newer", supersedeReason: "Replaced by newer op"));
+                out var chOk, out var ioOk));
             Assert.False(chOk);
             Assert.Null(ioOk);
             Assert.Empty(journal.ListPending());
@@ -2291,20 +2291,7 @@ public sealed class ModernizationAndCoordinatorTests
             store.PruneOrphanPayloads();
             Assert.True(File.Exists(orphanPath), "PruneOrphanPayloads must skip deletion when pending-transactions.json is unreadable.");
 
-            // 7. PendingTransactionRecord superseding metadata clones cleanly
-            var supRec = new PendingTransactionRecord
-            {
-                TransactionId = "tx-s",
-                OperationType = "UpdateGeoData",
-                Phase = "RecoveryRequired",
-                SupersededByTransactionId = "tx-next",
-                SupersedeReason = "Verified update"
-            };
-            var supClone = supRec.Clone();
-            Assert.Equal("tx-next", supClone.SupersededByTransactionId);
-            Assert.Equal("Verified update", supClone.SupersedeReason);
-
-            // 8. CompleteSupersededForExplicitOperation supersedes UpdateGeoData/UpdateCoreBinary even when ResourceId is null,
+            // 7. CompleteSupersededForExplicitOperation supersedes UpdateGeoData/UpdateCoreBinary even when ResourceId is null,
             //    while ActivateProfile still matches TargetValue strictly
             FileUtils.TryDelete(journal.JournalPath);
             var coord = new RecoveryCoordinator(journal);

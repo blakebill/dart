@@ -564,7 +564,7 @@ public sealed partial class TransactionJournal(string rootDirectory) {
 
     public bool TryCompleteVerified(
         string transactionId, string expectedPhase, string? expectedTargetValue, string? expectedTargetRevision,
-        out bool notFoundOrChanged, out string? ioError, string? supersededByTxId = null, string? supersedeReason = null) {
+        out bool notFoundOrChanged, out string? ioError) {
         notFoundOrChanged = false;
         ioError = null;
         if (string.IsNullOrWhiteSpace(transactionId)) {
@@ -581,8 +581,6 @@ public sealed partial class TransactionJournal(string rootDirectory) {
                 notFoundOrChanged = true;
                 return false;
             }
-            if (supersededByTxId != null) rec.SupersededByTransactionId = SanitizeValue(supersededByTxId);
-            if (supersedeReason != null) rec.SupersedeReason = SanitizeReason(supersedeReason);
             doc.Records.Remove(rec);
             try {
                 WriteDocLocked(doc);

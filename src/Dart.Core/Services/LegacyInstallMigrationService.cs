@@ -50,7 +50,7 @@ public static class LegacyInstallMigrationService {
         Step("System proxy cleanup skipped", () => { using var p = new SystemProxyService(new AppStore());
             p.HealStaleProxyOnBootAsync().GetAwaiter().GetResult(); Log("Verified and restored Windows system proxy state on uninstall."); });
         Step("AutoStart cleanup skipped", () => {
-            AutoLaunchService.ApplyAsync(false, false, false, false).GetAwaiter().GetResult();
+            AutoLaunchService.ApplyAsync(false, false, false).GetAwaiter().GetResult();
             Log("Cleaned up Dart-AutoStart task and Run key.");
         });
         Step("CLI PATH cleanup skipped", () => CliEnvironmentService.CleanupOnUninstall(Log));

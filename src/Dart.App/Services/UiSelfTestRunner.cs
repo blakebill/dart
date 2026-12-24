@@ -99,10 +99,12 @@ internal static class UiSelfTestRunner {
                         await WaitUiSettleAsync(dq);
                         if (win.IsWindowWideEnoughForExpandedNavForTest)
                             Require(win.IsNavigationPaneOpenForTest,
-                                $"Expected MainNav pane expanded when width ({win.MainNavActualWidthForTest:F0}) >= {win.MainNavExpandedThresholdForTest:F0}");
+                                $"Expected MainNav pane expanded when width ({win.MainNavActualWidthForTest:F0}) " +
+                                $">= {win.MainNavExpandedThresholdForTest:F0}");
                         else if (win.MainNavActualWidthForTest > 0)
                             Require(!win.IsNavigationPaneOpenForTest,
-                                $"Expected MainNav pane compact when display clamped width ({win.MainNavActualWidthForTest:F0}) < {win.MainNavExpandedThresholdForTest:F0}");
+                                $"Expected MainNav pane compact when display clamped width " +
+                                $"({win.MainNavActualWidthForTest:F0}) < {win.MainNavExpandedThresholdForTest:F0}");
                         Require(dv.IsDashboardLayoutUnclippedForTest,
                             $"Expected DashboardView controls and bottom cards to fit without clipping ({dv.GetDashboardLayoutDiagForTest()})");
                         dv.PushTraffic(new() { Up = 2048, Down = 4096, TotalUp = 2048, TotalDown = 4096 }, "zh");

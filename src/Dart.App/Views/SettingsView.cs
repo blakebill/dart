@@ -158,7 +158,7 @@ public sealed partial class SettingsView : ShellPageBase {
             try {
                 var next = Save(on);
                 if (!Ctrl.IsCustomDataDirectory && (isAuto || next.AutoLaunch)
-                    && !await AutoLaunchService.ApplyAsync(next.AutoLaunch, next.SilentStart, false, interactive: true)) {
+                    && !await AutoLaunchService.ApplyAsync(next.AutoLaunch, next.SilentStart, interactive: true)) {
                     Revert(!on); Toast(failEn, failZh, true);
                 }
             } catch (Exception ex) { Revert(!on); Ctrl.RaiseToast(ex.Message, true); }

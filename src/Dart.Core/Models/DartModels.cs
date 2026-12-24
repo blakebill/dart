@@ -666,8 +666,6 @@ public sealed class PendingTransactionRecord {
     public List<string> ProtectedFiles { get; set; } = [];
     public long CreatedAtUnixMs { get; set; }
     public int RetryCount { get; set; }
-    public string? SupersededByTransactionId { get; set; }
-    public string? SupersedeReason { get; set; }
     public PendingTransactionRecord Clone() {
         var c = (PendingTransactionRecord)MemberwiseClone();
         c.ProtectedFiles = [.. (ProtectedFiles ?? [])];
@@ -854,23 +852,35 @@ public sealed class SmartNodeQuality {
     public int ConsecutiveFails { get; set; }
     public double Cost { get; set; }
 }
+public sealed class FletchRouteExplainRequest {
+    public string Host { get; set; } = "";
+    [JPN("dst_ip")] public string? DstIp { get; set; }
+    public int? Port { get; set; }
+    public string Network { get; set; } = "tcp";
+    [JPN("process_name")] public string? ProcessName { get; set; }
+    [JPN("resolve_dns")] public bool ResolveDns { get; set; } = true;
+}
+public sealed class FletchRouteExplainResponse {
+    [JPN("matched_rule")] public string? MatchedRule { get; set; }
+    [JPN("rule_type")] public string? RuleType { get; set; }
+    public string? Payload { get; set; }
+    public List<string>? Chain { get; set; }
+    [JPN("final_outbound")] public string? FinalOutbound { get; set; }
+    [JPN("resolved_ips")] public List<string>? ResolvedIps { get; set; }
+    [JPN("dns_upstream")] public string? DnsUpstream { get; set; }
+    public string? Confidence { get; set; }
+}
 public sealed class SmartMemberTelemetry {
     public string Tag { get; set; } = "";
     public bool Alive { get; set; } = true;
     public double EwmaRttMs { get; set; }
-    public double FirstByteMs { get; set; }
     public double ThroughputKbps { get; set; }
-    public double PeakKbps { get; set; }
     public double JitterMs { get; set; }
     public double FailureRate { get; set; }
     public int ConsecutiveFails { get; set; }
-    public double Penalty { get; set; }
     public double Cost { get; set; }
     public int Samples { get; set; }
-    public int ThroughputSamples { get; set; }
     public int UrlTestLatencyMs { get; set; }
-    public double UdpEwmaRttMs { get; set; }
-    public bool UdpAlive { get; set; } = true;
 }
 public sealed class SmartBucketBinding {
     public string Network { get; set; } = "tcp";
@@ -888,8 +898,6 @@ public sealed class SmartDecisionEntry {
     public string Selected { get; set; } = "";
     public string? Previous { get; set; }
     public string Reason { get; set; } = "";
-    public double? SelectedCost { get; set; }
-    public double? PreviousCost { get; set; }
     public double? RttMs { get; set; }
     public double? ThroughputKbps { get; set; }
 }
@@ -919,9 +927,6 @@ public sealed class HaloHealthResponse {
     public long ActiveH2Streams { get; set; }
     public long ActiveUdpSessions { get; set; }
     public long UdpQueueDrops { get; set; }
-    public long ReplayMaxShardEntries { get; set; }
-    public long ReplayShardCap { get; set; }
-    public long HsOverloadRejects { get; set; }
 }
 public sealed class HaloStreamsMetrics {
     public long Framed { get; set; }
@@ -938,23 +943,10 @@ public sealed class HaloBytesMetrics {
     public long WireOverhead { get; set; }
     public double WireToPayloadRatio { get; set; } = 1.0;
 }
-public sealed class HaloAuthMetrics {
-    public long OkEkm { get; set; }
-    public long OkCdn { get; set; }
-    public long FailMalformed { get; set; }
-    public long FailMac { get; set; }
-    public long FailSkew { get; set; }
-    public long FailReplay { get; set; }
-    public long FailCapacity { get; set; }
-    public long ActiveTasks { get; set; }
-    public long DecoyResponses { get; set; }
-    public long HsOverloadRejects { get; set; }
-}
 public sealed class HaloStatsResponse {
     public string Protocol { get; set; } = "halo-v1";
     public HaloStreamsMetrics? Streams { get; set; }
     public HaloBytesMetrics? Bytes { get; set; }
-    public HaloAuthMetrics? Auth { get; set; }
 }
 public sealed class HaloCarrierTelemetry {
     public string Carrier { get; set; } = "";

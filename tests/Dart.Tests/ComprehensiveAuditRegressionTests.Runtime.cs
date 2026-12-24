@@ -594,7 +594,7 @@ public sealed partial class ComprehensiveAuditRegressionTests
             ctrl.AttachMockRunningCoreForTest(port2, initTopology: true);
             var gen2 = ctrl.CurrentCoreGeneration;
             Assert.True(gen2 > gen1);
-            ctrl.Smart.ActivateContext("gen2-fresh", ctrl.Store.GetSettings().TestUrl, nodes);
+            ctrl.Smart.ActivateContext("gen2-fresh");
 
             // Release Instance 1's probes -> stale results must be completely discarded
             releaseProbe1.TrySetResult();

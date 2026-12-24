@@ -137,8 +137,6 @@ public sealed class UiLogicAndRegressionTests
         Assert.Equal("1.50 KB", I18n.FormatBytes(1536));
         Assert.Equal("0 B/s", I18n.FormatRate(0));
         Assert.Equal("1.5 KB/s", I18n.FormatRate(1536));
-        Assert.Equal("0", I18n.FormatCompactAxisRate(0));
-        Assert.Equal("2.0K/s", I18n.FormatCompactAxisRate(2048));
         Assert.Equal(10 * 1024, I18n.ComputeNiceGraphCeiling(0));
         Assert.Equal(10 * 1024, I18n.ComputeNiceGraphCeiling(4096));
         Assert.Equal(5.0 * 1024 * 1024, I18n.ComputeNiceGraphCeiling(3.6 * 1024 * 1024));

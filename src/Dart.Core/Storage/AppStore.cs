@@ -119,7 +119,6 @@ public sealed class AppStore {
     private void SyncScalarSettingsLocked() => _scalars = new(_index.Settings.Language, _index.Settings.Theme,
         _index.Settings.MixedPort, _index.Settings.EnableTun, _index.Settings.ClashMode);
     private T WithLock<T>(Func<AppStoreIndex, T> fn) { lock (_gate) return fn(_index); }
-    private void WithLock(Action<AppStoreIndex> fn) { lock (_gate) fn(_index); }
 
     private T ExecuteTransactLocked<T>(Func<AppStoreIndex, T> fn, bool recordCloneTiming, out double cloneMs) {
         var cloneT0 = recordCloneTiming ? Stopwatch.GetTimestamp() : 0L;
@@ -181,9 +180,6 @@ public sealed class AppStore {
 
     private void Transact(Action<AppStoreIndex> fn) => Transact(idx => {
         fn(idx); return 0;
-    });
-    private void Commit(Action<AppStoreIndex> fn) => Transact(idx => {
-        fn(idx); CommitIndexLocked();
     });
     private static void TryPostCommit(Action action) { try { action(); } catch { } }
 
@@ -790,7 +786,7 @@ public sealed class AppStore {
     });
     public string? ActiveSubId {
         get => WithLock(static i => i.ActiveSub);
-        set => TransactFast(i => {
+        internal set => TransactFast(i => {
             var (prevVal, prevRev, prevMut) = (i.ActiveSub, i.SelectionRevision, Volatile.Read(ref _storeMutationVersion));
             (i.ActiveSub, i.SelectionRevision) = (value, prevRev + 1);
             try { CommitIndexLocked(); }

@@ -263,10 +263,10 @@ public sealed class HotPathBenchmarkTests : IDisposable
             });
         }
 
-        var smart = new SmartSelectionEngine(Path.Combine(_tempDir, "smart"));
+        var smart = new SmartSelectionEngine();
         var smartNodes = parsed.Nodes.Take(400).ToList();
         var smartNames = smartNodes.Select(static n => n.Name).ToList();
-        smart.ActivateContext("bench-sub", "https://cp.cloudflare.com/generate_204", smartNodes);
+        smart.ActivateContext("bench-sub");
         var baseNow = nowUtc.ToUnixTimeMilliseconds();
         var smartInspect = new SmartInspectResponse
         {

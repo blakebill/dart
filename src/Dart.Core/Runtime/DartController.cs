@@ -122,8 +122,6 @@ public sealed class DartController : IDisposable {
     public UpdateService Updates { get; }
     public ToolboxService Toolbox { get; }
     public RuntimeService Runtime => _runtime;
-    public RuleService Rules => _rules;
-    public SubscriptionNodeService SubscriptionNodes => _subNodes;
     public bool IsBackgroundDeepSleep => _isDeepSleep;
     public bool IsDisplayOff => _isDisplayOff;
     public bool IsLowPowerState => _isLowPower;
@@ -162,7 +160,6 @@ public sealed class DartController : IDisposable {
             StartRuntimeLoops = StartRuntimeLoops,
             StopRuntimeLoops = StopRuntimeLoops,
             ClearActiveSweepNodes = () => _activeSweepNodes = null,
-            FlushSmartEngine = () => Try(() => Volatile.Read(ref _smart)?.Flush()),
             MarkSavedPendingStartIfStopped = MarkSavedPendingStartIfStopped,
             TrimIfDeepSleep = () => TrimIfDeepSleep(false),
             AfterHotReloadApplied = () => {
@@ -200,8 +197,7 @@ public sealed class DartController : IDisposable {
                     ClearLiveViewCaches(true);
                     ResetLiveCaches();
                     _activeSweepNodes = null;
-                },
-                SetSmartMode = mode => Smart.SetMode(mode)
+                }
             });
         _recoveryHost = new(
             Store, History, Core, SystemProxy, _runtime, _applyTracker, host,
@@ -257,8 +253,6 @@ public sealed class DartController : IDisposable {
         FlushFakeIpCacheAsync = ct => Api.FlushFakeIpCacheAsync(ct),
         CloseAllConnectionsAsync = ct => Api.CloseAllConnectionsAsync(ct),
         CloseConnectionsManyAsync = (ids, ct) => Api.CloseConnectionsManyAsync(ids, ct),
-        RefreshSubscriptionAsync = (subId, ct) => RefreshSubscriptionAsync(
-            HasText(subId) ? subId : (Store.ActiveSubId ?? throw new InvalidOperationException("No active subscription.")), ct),
         RedactText = Toolbox.RedactForExport,
         LogAudit = Log,
         TrimIfDeepSleep = TrimIfDeepSleep
@@ -358,13 +352,7 @@ public sealed class DartController : IDisposable {
         prev.TrySetResult();
     }
     private SmartSelectionEngine InitSmartEngine() {
-        lock (_smartLock) {
-            if (_smart == null) {
-                _smart = new(Store.RootDirectory);
-                _smart.SetMode(Cfg.SmartMode);
-            }
-            return _smart;
-        }
+        lock (_smartLock) return _smart ??= new();
     }
     private List<ProxyNode> GetOrBuildBaseNodes() {
         var key = BaseNodesKey;
@@ -692,7 +680,7 @@ public sealed class DartController : IDisposable {
         _ = Task.Run(() => TryAsync(async () => {
             try {
                 if (!IsCustomDataDirectory)
-                    await TryAsync(() => AutoLaunchService.ReconcileOnBootAsync(s.AutoLaunch, s.SilentStart, false));
+                    await TryAsync(() => AutoLaunchService.ReconcileOnBootAsync(s.AutoLaunch, s.SilentStart));
                 Try(Store.PruneOrphanPayloads);
                 Try(History.Prune);
                 await Core.GetCoreVersionAsync();
@@ -813,9 +801,8 @@ public sealed class DartController : IDisposable {
     private async Task ApplyRunningProfileContextAsync(
         HydratedSubscription prof, AppSettings s, CancellationToken ct,
         ManagedNodeOverride? pinOverride = null, bool useExplicitPin = false) {
-        Smart.SetMode(s.SmartMode);
+        Smart.ActivateContext(prof.Id);
         var active = prof.Nodes.Where(IsCompat).ToList();
-        Smart.ActivateContext(prof.Id, s.TestUrl, active);
         _activeSweepNodes = BuildMinimalSweepSnapshot(prof, active);
         var pin = useExplicitPin ? pinOverride : Store.GetNodeOverride();
         if (pin != null && !Eq(pin.ProfileId, prof.Id)) pin = null;
@@ -847,14 +834,10 @@ public sealed class DartController : IDisposable {
         }
         return snap;
     }
-    public Task<SmartDecisionsResponse?> GetSmartDecisionsAsync(int limit = 64, string? groupName = null, CancellationToken ct = default) =>
-        !IsCoreRunning ? Task.FromResult<SmartDecisionsResponse?>(null) : Api.GetSmartDecisionsAsync(limit, groupName, ct);
     public Task<HaloHealthResponse?> GetHaloHealthAsync(CancellationToken ct = default) =>
         !IsCoreRunning ? Task.FromResult<HaloHealthResponse?>(null) : Api.GetHaloHealthAsync(ct);
     public Task<HaloStatsResponse?> GetHaloStatsAsync(CancellationToken ct = default) =>
         !IsCoreRunning ? Task.FromResult<HaloStatsResponse?>(null) : Api.GetHaloStatsAsync(ct);
-    public Task<HaloCarriersResponse?> GetHaloCarriersAsync(CancellationToken ct = default) =>
-        !IsCoreRunning ? Task.FromResult<HaloCarriersResponse?>(null) : Api.GetHaloCarriersAsync(ct);
     public Task<HaloPerformanceResponse?> GetHaloPerformanceAsync(CancellationToken ct = default) =>
         !IsCoreRunning ? Task.FromResult<HaloPerformanceResponse?>(null) : Api.GetHaloPerformanceAsync(ct);
     internal async Task<bool> TryHotReloadCandidateUnlockedAsync(
@@ -936,7 +919,6 @@ public sealed class DartController : IDisposable {
     public Task SetSmartModeAsync(string mode, CancellationToken ct = default) {
         var prev = Cfg.SmartMode;
         SetCfg(s => s.SmartMode = mode);
-        Volatile.Read(ref _smart)?.SetMode(mode);
         return CommitMutationAsync(!EqIc(prev, mode), ct);
     }
     public Task SetLogLevelAsync(string rawLevel, CancellationToken ct = default) {
@@ -1149,7 +1131,7 @@ public sealed class DartController : IDisposable {
                 var sStop = SetCfg(x => x.EnableTun = enable);
                 MarkSavedPendingStartIfStopped();
                 RaiseStateChanged();
-                if (!IsCustomDataDirectory) _ = AutoLaunchService.ApplyAsync(sStop.AutoLaunch, sStop.SilentStart, false, false);
+                if (!IsCustomDataDirectory) _ = AutoLaunchService.ApplyAsync(sStop.AutoLaunch, sStop.SilentStart, false);
                 EndTxLog(logTxId, "SwitchTunMode", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
                 return true;
             }
@@ -1172,7 +1154,7 @@ public sealed class DartController : IDisposable {
             _recovery.CompleteSupersededForExplicitOperation(
                 "SwitchTunMode", null, jRec.TransactionId, $"Superseded by verified TUN switch ({enable}).", Log);
             RefreshRecoverySummarySnapshot();
-            if (!IsCustomDataDirectory) _ = AutoLaunchService.ApplyAsync(s.AutoLaunch, s.SilentStart, false, false);
+            if (!IsCustomDataDirectory) _ = AutoLaunchService.ApplyAsync(s.AutoLaunch, s.SilentStart, false);
             EndTxLog(logTxId, "SwitchTunMode", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
             return true;
         } catch (Exception primaryEx) {
@@ -1206,13 +1188,11 @@ public sealed class DartController : IDisposable {
             throw;
         }
     }, ct);
-    public async Task<bool> RelaunchElevatedAndShutdownAsync(bool forTun, bool startCoreOnBoot = false) {
-        var (prevTun, prevLast) = (Store.CurrentEnableTun, Store.LastRunning);
-        if (forTun) SetCfg(s => s.EnableTun = true);
-        if (startCoreOnBoot || Core.IsRunning) Store.LastRunning = true;
+    public async Task<bool> RelaunchElevatedAndShutdownAsync() {
+        var prevLast = Store.LastRunning;
+        if (Core.IsRunning) Store.LastRunning = true;
         if (AdminService.IsAdministrator()) return true;
         if (!AdminService.LaunchElevatedHandoff(false, _customDataDir)) {
-            if (forTun) SetCfg(s => s.EnableTun = prevTun);
             Store.LastRunning = prevLast;
             return false;
         }
@@ -1846,7 +1826,7 @@ public sealed class DartController : IDisposable {
                 ResetLiveCaches();
                 if (GetEffectiveActiveProfile() is { } sub) {
                     var compat = sub.Nodes.Where(IsCompat).ToList();
-                    Smart.ActivateContext(sub.Id, Cfg.TestUrl, compat);
+                    Smart.ActivateContext(sub.Id);
                     _activeSweepNodes = BuildMinimalSweepSnapshot(sub, compat);
                     TrimIfDeepSleep(true);
                 }
@@ -2030,7 +2010,6 @@ public sealed class DartController : IDisposable {
         SystemProxy.BeginShutdown();
         SystemProxy.RestoreSyncIfOursEmergency(!isCrash);
         Core.EmergencyKillSync();
-        Try(() => Volatile.Read(ref _smart)?.Flush());
         if (!isCrash) Fu.TryDelete(SessionPath);
     }
     public async Task ShutdownAsync() {
@@ -2061,7 +2040,6 @@ public sealed class DartController : IDisposable {
         await CA(Core.StopAsync());
         await CA(Core.ShutdownHelperAsync());
         _runtime.FinishShutdownState();
-        Volatile.Read(ref _smart)?.Flush();
         Fu.TryDelete(SessionPath);
     }
 

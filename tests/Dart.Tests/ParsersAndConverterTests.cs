@@ -1304,7 +1304,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             .Select(i => new ProxyNode { Name = $"Node-{i:D3}", Type = "anytls", Server = $"s{i}.example.com", Port = 443 })
             .ToList();
         var manyNames = manyNodes.Select(n => n.Name).ToList();
-        var smart = new SmartSelectionEngine(Path.Combine(_tempDir, "smart-batch-cap"));
+        var smart = new SmartSelectionEngine();
         smart.UpdateFromKernelInspect(new SmartInspectResponse
         {
             Group = AppConstants.SmartGroup,

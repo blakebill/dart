@@ -224,7 +224,7 @@ public static partial class AppDialogs {
                 ctrl.RaiseToast(T("UWP loopback updated.", "UWP 回环豁免已更新。"), false); return;
             }
             ctrl.Store.SetPendingUwpSids(picked);
-            if (await ctrl.RelaunchElevatedAndShutdownAsync(forTun: false)) { exitForElevation = true; return; }
+            if (await ctrl.RelaunchElevatedAndShutdownAsync()) { exitForElevation = true; return; }
             ctrl.Store.SetPendingUwpSids(null);
             throw new InvalidOperationException(T("Administrator authorization was canceled.", "已取消管理员授权，未应用更改。"));
         }, errBar: errBar);
@@ -278,7 +278,7 @@ public static partial class AppDialogs {
                 var startErr = await ctrl.RestoreSelectedBackupAsync(token);
                 (restoredOk, selectedSummary, dlg.PrimaryButtonText) = (true, null, "");
                 var r = ctrl.Store.GetSettings(); var rEn = IsEnLang(r.Language);
-                if (!ctrl.IsCustomDataDirectory) await AutoLaunchService.ApplyAsync(r.AutoLaunch, r.SilentStart, false, false);
+                if (!ctrl.IsCustomDataDirectory) await AutoLaunchService.ApplyAsync(r.AutoLaunch, r.SilentStart, false);
                 if (App.CurrentApp.MainShell is { } sh) { sh.ApplyConfiguredTheme(); sh.ApplyLanguageImmediately(r.Language); }
                 var (toastMsg, toastErr) = startErr != null
                     ? (rEn ? $"Backup data restored, but core did not start. Check port conflicts and retry. ({startErr})"

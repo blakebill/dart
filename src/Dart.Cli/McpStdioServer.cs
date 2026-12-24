@@ -167,7 +167,6 @@ internal static class McpStdioServer {
             Value = Str(args, "value"),
             Outbound = Str(args, "outbound"),
             RuleId = Str(args, "rule_id") ?? Str(args, "ruleId"),
-            SubscriptionId = Str(args, "subscription_id") ?? Str(args, "subscriptionId"),
             DryRun = Bool(args, "dry_run") ?? Bool(args, "dryRun")
         };
         var method = toolName.Trim().ToLowerInvariant() switch {
@@ -179,14 +178,11 @@ internal static class McpStdioServer {
             "dart_dns_check" => "dns_check",
             "dart_get_smart_telemetry" => "get_smart_telemetry",
             "dart_query_traffic_context" => "query_traffic_context",
-            "dart_list_rules" => "list_rules",
             "dart_select_node" => "select_node",
             "dart_switch_mode" => "switch_mode",
             "dart_manage_rule" => "manage_rule",
             "dart_test_nodes" => "test_nodes",
             "dart_flush_runtime" => "flush_runtime",
-            "dart_toggle_tun" => "toggle_tun",
-            "dart_set_system_proxy" => "set_system_proxy",
             _ => null
         };
         return method == null ? null : new() { Id = id, Method = method, Params = p };

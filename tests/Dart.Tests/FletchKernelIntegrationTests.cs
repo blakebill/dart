@@ -10,6 +10,7 @@ using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
+using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Xunit;
 
@@ -1848,6 +1849,257 @@ public sealed class FletchKernelIntegrationTests : IDisposable
             }
         }
         catch { }
+    }
+
+    [Fact]
+    public async Task SmartV2_DeadFirstCustomNode_NeverSticksOrReportsOfflineSmartNow()
+    {
+        // 1. SmartSelectionEngine.ResolveEffectiveSmartNow unit checks
+        var inspect = new SmartInspectResponse
+        {
+            Group = AppConstants.SmartGroup,
+            Mode = "balanced",
+            Preferred = "",
+            Members =
+            [
+                new SmartMemberTelemetry { Tag = "GCP-Taiwan", Alive = false, Cost = 2500, Samples = 0 },
+                new SmartMemberTelemetry { Tag = "Halo-Node", Alive = true, Cost = 42, Samples = 5, EwmaRttMs = 42 },
+                new SmartMemberTelemetry { Tag = "Sub-HK-01", Alive = true, Cost = 28, Samples = 8, EwmaRttMs = 28 }
+            ],
+            Decisions =
+            [
+                new SmartDecisionEntry { Sequence = 10, Selected = "Halo-Node", Bucket = "example.com" }
+            ]
+        };
+        var qualities = inspect.Members.ToDictionary(m => m.Tag, SmartSelectionEngine.MapMemberQuality, StringComparer.Ordinal);
+        Assert.Equal("Halo-Node", SmartSelectionEngine.ResolveEffectiveSmartNow("GCP-Taiwan", inspect, qualities));
+
+        // When latest route decision is also offline, fall back to lowest-cost alive member
+        var deadDecisionInspect = new SmartInspectResponse
+        {
+            Group = AppConstants.SmartGroup,
+            Mode = "balanced",
+            Preferred = "",
+            Members = inspect.Members,
+            Decisions = [new SmartDecisionEntry { Sequence = 11, Selected = "GCP-Taiwan", Bucket = "example.com" }]
+        };
+        Assert.Equal("Sub-HK-01", SmartSelectionEngine.ResolveEffectiveSmartNow("GCP-Taiwan", deadDecisionInspect, qualities));
+
+        // When manually pinned, preserve explicit pin even if offline
+        var pinnedInspect = new SmartInspectResponse
+        {
+            Group = AppConstants.SmartGroup,
+            Mode = "balanced",
+            Preferred = "GCP-Taiwan",
+            Members = inspect.Members,
+            Decisions = inspect.Decisions
+        };
+        Assert.Equal("GCP-Taiwan", SmartSelectionEngine.ResolveEffectiveSmartNow("GCP-Taiwan", pinnedInspect, qualities));
+
+        // 2. CoreConfigBuilder keeps custom local nodes ahead of subscription nodes in Proxy and Auto/Smart/Fallback.
+        var orderProfile = new HydratedSubscription
+        {
+            Id = "order-test",
+            Name = "Order Test",
+            Nodes =
+            [
+                new ProxyNode { Name = "GCP-Taiwan", CustomNodeId = "cn-1", Type = "socks5", Server = "127.0.0.1", Port = 1080 },
+                new ProxyNode { Name = "Sub-HK-01", Type = "socks5", Server = "127.0.0.1", Port = 1081 },
+                new ProxyNode { Name = "Sub-JP-01", Type = "socks5", Server = "127.0.0.1", Port = 1082 }
+            ]
+        };
+        var orderBuilt = CoreConfigBuilder.Build(orderProfile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings(),
+            Selected = AppConstants.SmartGroup,
+            ClashApiSecret = "test-secret",
+            KernelSmart = true,
+            KernelSmartMode = true,
+            HasGeoData = false
+        });
+        static List<string> ReadGroupProxies(string yaml, string groupName)
+        {
+            var doc = new YamlDotNet.RepresentationModel.YamlStream();
+            doc.Load(new StringReader(yaml));
+            var root = (YamlDotNet.RepresentationModel.YamlMappingNode)doc.Documents[0].RootNode;
+            var groups = (YamlDotNet.RepresentationModel.YamlSequenceNode)root.Children["proxy-groups"];
+            foreach (YamlDotNet.RepresentationModel.YamlMappingNode g in groups)
+            {
+                if (g.Children["name"].ToString() != groupName) continue;
+                var px = (YamlDotNet.RepresentationModel.YamlSequenceNode)g.Children["proxies"];
+                return [.. px.Select(static n => n.ToString())];
+            }
+            return [];
+        }
+        var proxyMembers = ReadGroupProxies(orderBuilt.Yaml, AppConstants.ProxyGroup);
+        Assert.True(proxyMembers.IndexOf("GCP-Taiwan") < proxyMembers.IndexOf("Sub-HK-01"));
+        foreach (var pool in new[] { AppConstants.AutoGroup, AppConstants.SmartGroup, AppConstants.FallbackGroup })
+        {
+            var members = ReadGroupProxies(orderBuilt.Yaml, pool);
+            Assert.Equal(["GCP-Taiwan", "Sub-HK-01", "Sub-JP-01"], members);
+        }
+
+        // 3. Live isolated fletch.exe: half-dead first node (0-byte EOF after CONNECT, plus hang drop)
+        //    and /delay timeout must never trap Smart .now on GCP-Taiwan.
+        var fletchSrc = ResolveBuiltFletchBinary();
+        Assert.True(fletchSrc != null && File.Exists(fletchSrc), "Built fletch.exe not found in bin/fletch/fletch.exe");
+        var store = new AppStore(_tempDir);
+        using var core = new CoreManager(store, bundledBinDirectory: Path.Combine(_tempDir, "empty-bin"));
+        Directory.CreateDirectory(core.FletchDirectory);
+        File.Copy(fletchSrc!, Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
+
+        var coreVer = await core.GetCoreVersionAsync();
+        Assert.False(string.IsNullOrWhiteSpace(coreVer));
+        if (!Version.TryParse(coreVer!.Split('-')[0], out var fv) || fv < new Version(0, 22, 2))
+            return;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var httpTarget = new TcpListener(IPAddress.Loopback, 0);
+        httpTarget.Start();
+        var httpPort = ((IPEndPoint)httpTarget.LocalEndpoint).Port;
+        _ = RunLocalHttpTargetAsync(httpTarget, cts.Token);
+
+        using var liveSocks = new TcpListener(IPAddress.Loopback, 0);
+        liveSocks.Start();
+        var livePort = ((IPEndPoint)liveSocks.LocalEndpoint).Port;
+        _ = RunMinimalSocks5ForwarderAsync(liveSocks, httpPort, cts.Token);
+
+        static async Task RunHalfDeadSocks5Async(TcpListener listener, bool hangInsteadOfEof, CancellationToken ct)
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    var client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using (client)
+                            await using (var s = client.GetStream())
+                            {
+                                var buf = new byte[256];
+                                var n = await s.ReadAsync(buf, ct).ConfigureAwait(false);
+                                if (n < 2) return;
+                                await s.WriteAsync(new byte[] { 0x05, 0x00 }, ct).ConfigureAwait(false);
+                                n = await s.ReadAsync(buf, ct).ConfigureAwait(false);
+                                if (n < 4) return;
+                                byte[] reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80];
+                                await s.WriteAsync(reply, ct).ConfigureAwait(false);
+                                // Consume HTTP request then EOF or blackhole hang
+                                _ = await s.ReadAsync(buf, ct).ConfigureAwait(false);
+                                if (hangInsteadOfEof) await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                            }
+                        }
+                        catch { }
+                    }, ct);
+                }
+            }
+            catch { }
+        }
+
+        using var eofSocks = new TcpListener(IPAddress.Loopback, 0);
+        eofSocks.Start();
+        var eofPort = ((IPEndPoint)eofSocks.LocalEndpoint).Port;
+        _ = RunHalfDeadSocks5Async(eofSocks, hangInsteadOfEof: false, cts.Token);
+
+        using var hangSocks = new TcpListener(IPAddress.Loopback, 0);
+        hangSocks.Start();
+        var hangPort = ((IPEndPoint)hangSocks.LocalEndpoint).Port;
+        _ = RunHalfDeadSocks5Async(hangSocks, hangInsteadOfEof: true, cts.Token);
+
+        var mixedPort = AllocateFreePort();
+        var apiPort = AllocateFreePort();
+        var testUrl = $"http://127.0.0.1:{httpPort}/generate_204";
+        var settings = store.UpdateSettings(s =>
+        {
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiPort;
+            s.EnableTun = false;
+            s.ClashMode = "rule";
+            s.SmartMode = "balanced";
+            s.TestUrl = testUrl;
+            s.BlockQuic = false;
+        });
+
+        // Deliberately put half-dead nodes BEFORE Live-Socks with no CustomNodeId so we test pure kernel resilience
+        var liveProf = new HydratedSubscription
+        {
+            Id = "smart-half-dead",
+            Name = "Smart Half-Dead",
+            Nodes =
+            [
+                new ProxyNode { Name = "GCP-Taiwan-EOF", Type = "socks5", Server = "127.0.0.1", Port = eofPort },
+                new ProxyNode { Name = "GCP-Taiwan-Hang", Type = "socks5", Server = "127.0.0.1", Port = hangPort },
+                new ProxyNode { Name = "Live-Socks", Type = "socks5", Server = "127.0.0.1", Port = livePort }
+            ]
+        };
+        var liveBuilt = CoreConfigBuilder.Build(liveProf, new CoreConfigBuildOptions
+        {
+            Settings = settings,
+            Selected = AppConstants.SmartGroup,
+            ClashApiSecret = core.ClashApiSecret,
+            KernelSmart = true,
+            KernelSmartMode = true,
+            HasGeoData = false
+        });
+
+        using var api = new ClashApiClient();
+        api.Configure(apiPort, core.ClashApiSecret);
+        await core.StartAsync(liveBuilt.Yaml, mixedPort, apiPort, enableTun: false, api, cts.Token);
+        try
+        {
+            await api.SelectProxyAsync(AppConstants.ProxyGroup, AppConstants.SmartGroup, cts.Token);
+
+            // Cold unprobed traffic: even without any prior /delay probe, EOF/hang drops must penalize
+            // half-dead nodes and self-heal Smart onto Live-Socks within a few attempts.
+            using var coldHttp = new HttpClient(new SocketsHttpHandler
+            {
+                UseProxy = true,
+                Proxy = new WebProxy($"http://127.0.0.1:{mixedPort}"),
+                ConnectTimeout = TimeSpan.FromSeconds(2)
+            }, disposeHandler: true) { Timeout = TimeSpan.FromMilliseconds(1200) };
+            string? coldBody = null;
+            for (var attempt = 0; attempt < 4 && coldBody == null; attempt++)
+            {
+                try
+                {
+                    coldBody = await coldHttp.GetStringAsync($"http://cold-unprobed.example:{httpPort}/echo", cts.Token);
+                }
+                catch { }
+            }
+            Assert.Equal("fletch-rust-kernel-ok", coldBody);
+
+            // Delay probe fails on half-dead nodes and succeeds on Live-Socks -> .now MUST report Live-Socks
+            // even after prior traffic attempts on those nodes.
+            var liveDelay = await api.TestNodeDelayAsync("Live-Socks", testUrl, 2000, force: true, ct: cts.Token);
+            Assert.True(liveDelay is > 0, $"Expected Live-Socks delay > 0, got {liveDelay}");
+            _ = await api.TestNodeDelayAsync("GCP-Taiwan-EOF", testUrl, 1000, force: true, ct: cts.Token);
+            _ = await api.TestNodeDelayAsync("GCP-Taiwan-Hang", testUrl, 1000, force: true, ct: cts.Token);
+
+            var smartAfterProbe = await api.GetProxyGroupAsync(AppConstants.SmartGroup, cts.Token);
+            Assert.Equal("Live-Socks", smartAfterProbe?.Now);
+
+            var snap = await api.GetSmartInspectAsync(AppConstants.SmartGroup, 16, cts.Token);
+            Assert.NotNull(snap);
+            Assert.False(snap!.Members.Single(m => m.Tag == "GCP-Taiwan-EOF").Alive);
+            Assert.False(snap.Members.Single(m => m.Tag == "GCP-Taiwan-Hang").Alive);
+            Assert.True(snap.Members.Single(m => m.Tag == "Live-Socks").Alive);
+
+            // End-to-end request via Smart must succeed through Live-Socks
+            using var http = new HttpClient(new SocketsHttpHandler
+            {
+                UseProxy = true,
+                Proxy = new WebProxy($"http://127.0.0.1:{mixedPort}"),
+                ConnectTimeout = TimeSpan.FromSeconds(5)
+            }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(5) };
+            var body = await http.GetStringAsync($"http://smart-halfdead.example:{httpPort}/echo", cts.Token);
+            Assert.Equal("fletch-rust-kernel-ok", body);
+        }
+        finally
+        {
+            await core.StopAsync();
+        }
     }
 
     public void Dispose()

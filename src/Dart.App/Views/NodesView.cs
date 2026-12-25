@@ -499,9 +499,8 @@ public sealed partial class NodesView : ShellPageBase {
                         modeBadge.Set(SmartSelectionEngine.FormatModeLabel(effMode, isEn), "neutral");
                     }
                     var smartDesc = SmartSelectionEngine.FormatStrategyCardSubtitle(isEn);
-                    var smartNow = !string.IsNullOrEmpty(curSt.SmartNow) ? curSt.SmartNow
-                        : !string.IsNullOrEmpty(curSmart?.Preferred) ? curSmart.Preferred
-                        : SmartSelectionEngine.GetLatestRouteDecision(curSmart?.Decisions)?.Selected;
+                    var smartNow = SmartSelectionEngine.ResolveEffectiveSmartNow(
+                        curSt.SmartNow, curSmart, Ctrl.PeekNodeQualities());
                     var (desc, now) = idx switch {
                         0 => (isEn ? "Periodic concurrent probing for lowest-latency routing" : "周期性并发探测，动态优选最低时延", curSt.AutoNow),
                         1 => (smartDesc, smartNow),
@@ -534,6 +533,7 @@ public sealed partial class NodesView : ShellPageBase {
         if (query is NoResultsEn or NoResultsZh) query = "";
         if (_filteredStates.Length < _cachedNodeEntries.Count) _filteredStates = new NodeRenderState[_cachedNodeEntries.Count];
         var (qualities, st) = (Ctrl.PeekNodeQualities(), _lastStatus);
+        var effSmartNow = SmartSelectionEngine.ResolveEffectiveSmartNow(st.SmartNow, Ctrl.PeekSmartInspect(), qualities);
         bool filterRegion = _activeRegionFilter != "ALL", hasQuery = query.Length > 0;
         bool isSmartSel = st.Selected == AppConstants.SmartGroup, isFbSel = st.Selected == AppConstants.FallbackGroup;
         var (baseFlags, overrideName, count) = (st.NodeOverride != null ? FlagHasOverride : (byte)0, st.NodeOverride?.Name, 0);
@@ -551,7 +551,7 @@ public sealed partial class NodesView : ShellPageBase {
             var flags = baseFlags;
             if (e.IsSupported && st.Selected == name) flags |= FlagSelected; if (!string.IsNullOrEmpty(e.Node.CustomNodeId)) flags |= FlagCustom;
             if (overrideName == name) flags |= FlagPinned; if (st.AutoNow == name) flags |= FlagAutoWinner;
-            if (st.SmartNow == name) flags |= FlagSmartWinner; if (fbRank == 0 && isFbSel && st.FallbackNow == name) flags |= FlagFbWinner;
+            if (effSmartNow == name) flags |= FlagSmartWinner; if (fbRank == 0 && isFbSel && st.FallbackNow == name) flags |= FlagFbWinner;
             if (isSmartSel && !CoreConfigBuilder.HasDialerProxy(e.Node) && !_lastSmartMembers.Contains(name)) flags |= FlagSmartExcluded;
             _filteredStates[count++] = new(e, delay, delay > 0 ? delay : int.MaxValue, tested, fbRank, flags, qInfo);
         }

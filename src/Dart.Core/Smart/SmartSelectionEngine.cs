@@ -71,6 +71,43 @@ public sealed partial class SmartSelectionEngine {
         lock (_gate) return new(_qualities, ScOrd);
     }
 
+    public string? ResolveEffectiveSmartNow(string? rawSmartNow) {
+        SmartInspectResponse? inspect;
+        Dictionary<string, SmartNodeQuality> qualities;
+        lock (_gate) (inspect, qualities) = (_latestInspect, _qualities);
+        return ResolveEffectiveSmartNow(rawSmartNow, inspect, qualities);
+    }
+
+    public static string? ResolveEffectiveSmartNow(
+        string? rawSmartNow, SmartInspectResponse? inspect,
+        IReadOnlyDictionary<string, SmartNodeQuality>? qualities) {
+        if (!Blank(inspect?.Preferred)) return inspect.Preferred;
+        bool IsKnownDead(string? tag) =>
+            !Blank(tag) && qualities != null && qualities.TryGetValue(tag, out var q) && !q.Alive;
+        if (!Blank(rawSmartNow) && !IsKnownDead(rawSmartNow)) return rawSmartNow;
+        var latest = GetLatestRouteDecision(inspect?.Decisions)?.Selected;
+        if (!Blank(latest) && !IsKnownDead(latest)) return latest;
+        if (inspect?.Members is { Count: > 0 } members) {
+            SmartMemberTelemetry? best = null;
+            var bestHasData = false;
+            var bestCost = double.PositiveInfinity;
+            foreach (var m in members) {
+                if (!m.Alive || Blank(m.Tag)) continue;
+                var hasData = m.Samples > 0 || m.UrlTestLatencyMs > 0;
+                var cost = double.IsFinite(m.Cost) ? Max(0.0, m.Cost) : double.PositiveInfinity;
+                if (best == null
+                    || (hasData && !bestHasData)
+                    || (hasData == bestHasData && cost < bestCost)) {
+                    best = m;
+                    bestHasData = hasData;
+                    bestCost = cost;
+                }
+            }
+            if (best != null) return best.Tag;
+        }
+        return rawSmartNow;
+    }
+
     public static SmartNodeQuality MapMemberQuality(SmartMemberTelemetry m) {
         double? rtt = m.Samples > 0 && m.EwmaRttMs > 0 && double.IsFinite(m.EwmaRttMs)
             ? m.EwmaRttMs

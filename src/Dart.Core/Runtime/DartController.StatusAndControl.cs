@@ -192,10 +192,13 @@ public sealed partial class DartController {
         var (running, bin, last) = (Core.IsRunning, Core.ResolveBinaryPath(), LastRuntimeStatus);
         var ver = (bin != null ? Core.GetCachedVersion() : null) ?? last?.CoreVersion;
         var prev = running ? last : null;
+        var effSmartNow = running ? Smart.ResolveEffectiveSmartNow(prev?.SmartNow) : prev?.SmartNow;
+        var effSel = prev?.Selected ?? desired.SelectedNode;
+        var effResolved = running && effSel == GSmart ? effSmartNow : prev?.ResolvedNode;
         return BuildRuntimeStatusSnapshot(
             running, desired, bin, ver, prev?.GeodataBackend ?? last?.GeodataBackend,
             prev?.FgdGeositeCategories ?? 0, prev?.FgdGeoipCategories ?? 0,
-            prev?.Selected ?? desired.SelectedNode, prev?.ResolvedNode, prev?.AutoNow, prev?.SmartNow, prev?.FallbackNow);
+            effSel, effResolved, prev?.AutoNow, effSmartNow, prev?.FallbackNow);
     }
     public async Task<CoreRuntimeStatus> GetRuntimeStatusAsync(bool queryAllGroups = false, CancellationToken ct = default) {
         var (bin, running) = (Core.ResolveBinaryPath(), Core.IsRunning);
@@ -232,8 +235,12 @@ public sealed partial class DartController {
             }
         }
         if (!running) ClearLiveViewCaches();
-        else if (!queryAllGroups && LastRuntimeStatus is { Running: true } prev)
-            (autoNow, smartNow, fbNow) = (autoNow ?? prev.AutoNow, smartNow ?? prev.SmartNow, fbNow ?? prev.FallbackNow);
+        else {
+            if (!queryAllGroups && LastRuntimeStatus is { Running: true } prev)
+                (autoNow, smartNow, fbNow) = (autoNow ?? prev.AutoNow, smartNow ?? prev.SmartNow, fbNow ?? prev.FallbackNow);
+            smartNow = Smart.ResolveEffectiveSmartNow(smartNow);
+            if (sel == GSmart) resolved = smartNow;
+        }
         var desired = CaptureCurrentDesiredSnapshot();
         return LastRuntimeStatus = BuildRuntimeStatusSnapshot(
             running, desired, bin, ver, geoBk, fgdGs, fgdGi,

@@ -1,65 +1,103 @@
-# AGENTS.md — Contributor & Coding Agent Guide
+# AGENTS.md — Local CI Parity Guide for Dart
 
-This guide documents the local verification commands and quality guardrails enforced by CI in `.github/workflows/ci.yml`.
+This guide mirrors `.github/workflows/ci.yml` so developers and coding agents can run every check locally on Windows (`pwsh`) before committing or pushing.
 
-## Repository Guardrails
+## Guardrails
 
-- **Line endings & encoding**: All text files use UTF-8 (without BOM) and LF (`\n`) line endings (`.gitattributes` + `.editorconfig`).
-- **C# style**: 4-space indentation, K&R braces in `src/` and Allman braces in `tests/` as configured in `.editorconfig`.
-- **Static analysis**: `Directory.Build.props` enables `<AnalysisLevel>latest-recommended</AnalysisLevel>` and promotes high-signal correctness warnings (`CS0108`, `CS0114`, `CS0162`, `CS0219`, `CS1998`, `CS4014`, `CA2012`) to errors while keeping global `<TreatWarningsAsErrors>false</TreatWarningsAsErrors>` during phased rollout.
-- **NativeAOT / Trim**: Preserve all project-specific AOT, trim, and CsWinRT `WarningsAsErrors` entries in `src/Dart.App/Dart.App.csproj`, `src/Dart.Core/Dart.Core.csproj`, and `src/Dart.Cli/Dart.Cli.csproj`. Do not disable analyzer rules or suppress warnings just to pass a build.
+- Run every command in strict mode and fail immediately on any non-zero exit code without masking errors.
+- Do not weaken, skip, or remove existing checks in `.github/workflows/ci.yml`.
+- Do not bypass hooks with `--no-verify`.
 
-## Local Verification Commands (Mirror CI)
+## Pre-commit Setup
 
-Run these commands from the repository root in PowerShell 7 (`pwsh`):
-
-### 1. C# Formatting
+Install the `pre-commit` framework (`pip install pre-commit` or `pipx install pre-commit`), then install both commit and push hooks:
 
 ```powershell
-# Verify formatting (exact CI check)
-dotnet format Dart.sln --verify-no-changes
-
-# Auto-fix formatting drift before committing
-dotnet format Dart.sln
+pre-commit install --hook-type pre-commit --hook-type pre-push
 ```
 
-### 2. Static Analysis & Build
+Run hooks manually at any time:
 
 ```powershell
-# Restore and build all projects (surfaces latest-recommended Roslyn analyzers)
-dotnet restore Dart.sln
-dotnet build Dart.sln -c Release -p:Platform=x64
+# Validate hook configuration
+pre-commit validate-config
+
+# Run commit-stage hooks across all tracked files
+pre-commit run --all-files
+
+# Run pre-push stage hooks (Release unit test suite)
+pre-commit run --hook-stage pre-push --all-files
 ```
 
-### 3. PowerShell Script Linting (`PSScriptAnalyzer`)
+- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, and `check-merge-conflict`.
+- **Push stage (`pre-push`)**: `dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release`.
+
+## CI Matrix & Environment
+
+Matches `.github/workflows/ci.yml` (`build-and-verify`):
+
+| Architecture (`arch`) | RID (`rid`) | MSBuild Platform (`platform`) | Fletch Arch (`fletch_arch`) |
+| :--- | :--- | :--- | :--- |
+| `x64` | `win-x64` | `x64` | `amd64` |
+| `arm64` | `win-arm64` | `ARM64` | `arm64` |
+
+Recommended environment variables (matching CI):
 
 ```powershell
-# Install PSScriptAnalyzer once if not already present
-if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
-    Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck
-}
-
-# Run exact CI lint check across all scripts/
-Invoke-ScriptAnalyzer -Path scripts -Recurse -Settings PSScriptAnalyzerSettings.psd1 -EnableExit
+$env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
+$env:DOTNET_NOLOGO = '1'
+$env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
 ```
 
-### 4. Unit & Integration Tests
+## Exact Local CI Verification Commands (`pwsh`)
+
+Set the target architecture variables for your machine (`x64` shown below; substitute `win-arm64` / `ARM64` / `arm64` on ARM64 Windows):
 
 ```powershell
-# Run unit tests (exact CI command)
+$rid = 'win-x64'
+$platform = 'x64'
+$fletchArch = 'amd64'
+```
+
+### 1. Sync Bundled Fletch and GeoData
+
+Mirrors `Sync bundled Fletch and GeoData` (`.github/workflows/ci.yml:L80-L83`):
+
+```powershell
+./scripts/fetch-core.ps1 -Arch $fletchArch
+```
+
+### 2. Build & Run Unit Tests
+
+Mirrors `Build & run unit tests` (`.github/workflows/ci.yml:L85-L86`):
+
+```powershell
 dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release
 ```
 
-### 5. NativeAOT Publish & UI Self-Test (Windows)
+### 3. Publish NativeAOT Desktop App (`Dart.App`)
+
+Mirrors `Publish NativeAOT (Release)` (`.github/workflows/ci.yml:L88-L89`):
 
 ```powershell
-# Sync bundled Fletch core and GeoData
-./scripts/fetch-core.ps1 -Arch amd64
+dotnet publish src/Dart.App/Dart.App.csproj -c Release -r $rid --self-contained true -p:Platform=$platform -p:EnableNativeAot=true -o publish/aot
+```
 
-# Publish NativeAOT WinUI 3 app and dartctl CLI
-dotnet publish src/Dart.App/Dart.App.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -p:EnableNativeAot=true -o publish/aot
-dotnet publish src/Dart.Cli/Dart.Cli.csproj -c Release -r win-x64 --self-contained true -p:Platform=x64 -p:EnableNativeAot=true -o publish/cli
+### 4. Publish NativeAOT `dartctl` CLI/MCP (`Dart.Cli`)
 
-# Run WinUI 3 UI self-test
+Mirrors `Publish NativeAOT dartctl CLI/MCP (Release)` (`.github/workflows/ci.yml:L91-L96`):
+
+```powershell
+dotnet publish src/Dart.Cli/Dart.Cli.csproj -c Release -r $rid --self-contained true -p:Platform=$platform -p:EnableNativeAot=true -o publish/cli
+Copy-Item publish/cli/dartctl.exe publish/aot/dartctl.exe -Force
+./publish/aot/dartctl.exe --version
+./publish/aot/dartctl.exe --help
+```
+
+### 5. Run WinUI 3 UI Self-Test (NativeAOT Binary)
+
+Mirrors `Run WinUI 3 UI self-test (NativeAOT binary)` (`.github/workflows/ci.yml:L98-L99`):
+
+```powershell
 ./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe
 ```

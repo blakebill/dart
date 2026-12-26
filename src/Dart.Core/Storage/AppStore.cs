@@ -1002,6 +1002,18 @@ public sealed class AppStore {
         return NormalizePayloadFields(payload);
     }
 
+    public bool TryGetCachedSubscriptionRuleCount(string? id, out int count) {
+        if (string.IsNullOrWhiteSpace(id)) { count = 0; return false; }
+        lock (_gate) {
+            if (_cachedProfile is { } cached && Eq(cached.Id, id)) {
+                count = cached.Sub.ClashRules?.Count ?? 0;
+                return true;
+            }
+        }
+        count = 0;
+        return false;
+    }
+
     public HydratedSubscription? GetSubscription(string? id, bool includeRaw = false) {
         if (string.IsNullOrWhiteSpace(id)) return null;
         SubscriptionIndexEntry? snapshotEntry = null;
@@ -1333,6 +1345,38 @@ public sealed class AppStore {
                 list.Add(HydrateCrsEntry(entry, rules));
             }
             return list;
+        } finally {
+            if (pinnedFiles.Count > 0) lock (_gate) UnpinSnapshotFilesLocked(pinnedFiles);
+        }
+    }
+
+    public List<string> GetCustomRuleSetPreviewRules(int maxLines, bool enabledOnly = true, CancellationToken ct = default) {
+        if (maxLines <= 0) return [];
+        List<string?> payloadFiles;
+        List<string> pinnedFiles;
+        lock (_gate) {
+            payloadFiles = [];
+            pinnedFiles = [];
+            foreach (var e in _index.CustomRuleSets) {
+                if (enabledOnly && !e.Enabled) continue;
+                payloadFiles.Add(e.PayloadFile);
+                PinSnapshotFileLocked(e.PayloadFile, pinnedFiles);
+            }
+        }
+        if (payloadFiles.Count == 0) return [];
+        try {
+            List<string> preview = new(Math.Min(maxLines, 80));
+            foreach (var payloadFile in payloadFiles) {
+                if (preview.Count >= maxLines) break;
+                ct.ThrowIfCancellationRequested();
+                var rules = ReadJsonPayload(RemoteRulesDirectory, payloadFile, J.Default.CustomRuleSetPayload)?.Rules;
+                if (rules is not { Count: > 0 }) continue;
+                for (var i = 0; i < rules.Count && preview.Count < maxLines; i++) {
+                    var raw = rules[i];
+                    if (!string.IsNullOrWhiteSpace(raw)) preview.Add(raw);
+                }
+            }
+            return preview;
         } finally {
             if (pinnedFiles.Count > 0) lock (_gate) UnpinSnapshotFilesLocked(pinnedFiles);
         }

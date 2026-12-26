@@ -3936,6 +3936,179 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         }
     }
 
+    [Fact]
+    public void AppStore_TryGetCachedSubscriptionRuleCount_AvoidsDiskOnMissAndCloningOnHit()
+    {
+        var caseDir = Path.Combine(_tempDir, "cached-rule-count");
+        var store = new AppStore(caseDir);
+
+        Assert.False(store.TryGetCachedSubscriptionRuleCount(null, out var nullCount));
+        Assert.Equal(0, nullCount);
+        Assert.False(store.TryGetCachedSubscriptionRuleCount("   ", out var blankCount));
+        Assert.Equal(0, blankCount);
+        Assert.False(store.TryGetCachedSubscriptionRuleCount("missing-id", out var missingCount));
+        Assert.Equal(0, missingCount);
+
+        var rules = Enumerable.Range(0, 500)
+            .Select(static i => $"DOMAIN-SUFFIX,rule{i:D4}.example.com,PROXY")
+            .ToList();
+        var nodes = Enumerable.Range(0, 50)
+            .Select(static i => new ProxyNode
+            {
+                Name = $"Node-{i:D2}",
+                Type = "ss",
+                Server = $"s{i}.example.com",
+                Port = 8388,
+                Cipher = "aes-256-gcm",
+                Password = $"pw-{i}"
+            })
+            .ToList();
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-count-test",
+            Name = "Large Profile",
+            Format = "clash",
+            Nodes = nodes,
+            ClashRules = rules
+        });
+
+        // Cache hit: exact count, zero cloning
+        Assert.True(store.HasCachedProfile);
+        Assert.True(store.TryGetCachedSubscriptionRuleCount("sub-count-test", out var warmCount));
+        Assert.Equal(500, warmCount);
+
+        var alloc0 = GC.GetAllocatedBytesForCurrentThread();
+        var hit = store.TryGetCachedSubscriptionRuleCount("sub-count-test", out var warmCount2);
+        var cachedReadAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - alloc0);
+
+        var cloneAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+        var cloned = store.GetSubscription("sub-count-test");
+        var cloneAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - cloneAlloc0);
+
+        Assert.True(hit);
+        Assert.Equal(500, warmCount2);
+        Assert.NotNull(cloned);
+        Assert.Equal(500, cloned!.ClashRules.Count);
+        Assert.True(cachedReadAlloc < 256, $"Expected zero/near-zero allocation on cached count read, got {cachedReadAlloc}B.");
+        Assert.True(cloneAlloc > 10_000, $"Expected GetSubscription clone to allocate >10KB, got {cloneAlloc}B.");
+
+        // Cache miss after TrimMemoryCache: does not read disk or repopulate cache
+        store.TrimMemoryCache();
+        Assert.False(store.HasCachedProfile);
+        Assert.False(store.TryGetCachedSubscriptionRuleCount("sub-count-test", out var missCount));
+        Assert.Equal(0, missCount);
+        Assert.False(store.HasCachedProfile);
+
+        // Fresh store instance with cold cache also returns false without reading disk
+        var freshStore = new AppStore(caseDir);
+        Assert.False(freshStore.HasCachedProfile);
+        Assert.False(freshStore.TryGetCachedSubscriptionRuleCount("sub-count-test", out var coldCount));
+        Assert.Equal(0, coldCount);
+        Assert.False(freshStore.HasCachedProfile);
+
+        // Hydrating populates cache; metadata update and removal invalidate it
+        Assert.NotNull(store.GetSubscription("sub-count-test"));
+        Assert.True(store.TryGetCachedSubscriptionRuleCount("sub-count-test", out var rewarmedCount));
+        Assert.Equal(500, rewarmedCount);
+
+        Assert.True(store.TryUpdateSubscriptionMetadata("sub-count-test", static e => e.Name = "Renamed"));
+        Assert.False(store.TryGetCachedSubscriptionRuleCount("sub-count-test", out var afterMetaCount));
+        Assert.Equal(0, afterMetaCount);
+
+        Assert.NotNull(store.GetSubscription("sub-count-test"));
+        Assert.True(store.RemoveSubscription("sub-count-test"));
+        Assert.False(store.TryGetCachedSubscriptionRuleCount("sub-count-test", out var afterRemoveCount));
+        Assert.Equal(0, afterRemoveCount);
+    }
+
+    [Fact]
+    public void AppStore_GetCustomRuleSetPreviewRules_CapsAtMaxLinesInOrderAndSkipsUnneededFiles()
+    {
+        var caseDir = Path.Combine(_tempDir, "crs-preview");
+        var store = new AppStore(caseDir);
+
+        static List<string> MakeRules(string prefix, int count) =>
+            Enumerable.Range(0, count).Select(i => $"DOMAIN-SUFFIX,{prefix}-{i:D4}.example.com,PROXY").ToList();
+
+        var crs1Rules = MakeRules("s1", 30);
+        crs1Rules.Insert(10, "   ");
+        crs1Rules.Insert(20, "");
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-1", Name = "Set 1", Url = "https://rules.example/1.list", Target = "proxy", Enabled = true,
+            Rules = crs1Rules
+        });
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-disabled", Name = "Disabled Set", Url = "https://rules.example/dis.list", Target = "direct", Enabled = false,
+            Rules = MakeRules("dis", 25)
+        });
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-2", Name = "Set 2", Url = "https://rules.example/2.list", Target = "proxy", Enabled = true,
+            Rules = MakeRules("s2", 40)
+        });
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-3", Name = "Set 3", Url = "https://rules.example/3.list", Target = "proxy", Enabled = true,
+            Rules = MakeRules("s3", 35)
+        });
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-4-huge", Name = "Huge Set 4", Url = "https://rules.example/4.list", Target = "proxy", Enabled = true,
+            Rules = MakeRules("s4", 10_000)
+        });
+
+        Assert.Empty(store.GetCustomRuleSetPreviewRules(0));
+        Assert.Empty(store.GetCustomRuleSetPreviewRules(-10));
+
+        // Exact 80-line order matching GetAllHydratedCustomRuleSets(enabledOnly: true)
+        var preview80 = store.GetCustomRuleSetPreviewRules(80, enabledOnly: true);
+        var expected80 = store.GetAllHydratedCustomRuleSets(enabledOnly: true)
+            .SelectMany(static c => c.Rules)
+            .Where(static r => !string.IsNullOrWhiteSpace(r))
+            .Take(80)
+            .ToList();
+        Assert.Equal(80, preview80.Count);
+        Assert.Equal(expected80, preview80);
+        Assert.Equal("DOMAIN-SUFFIX,s1-0000.example.com,PROXY", preview80[0]);
+        Assert.Equal("DOMAIN-SUFFIX,s1-0029.example.com,PROXY", preview80[29]);
+        Assert.Equal("DOMAIN-SUFFIX,s2-0000.example.com,PROXY", preview80[30]);
+        Assert.Equal("DOMAIN-SUFFIX,s2-0039.example.com,PROXY", preview80[69]);
+        Assert.Equal("DOMAIN-SUFFIX,s3-0000.example.com,PROXY", preview80[70]);
+        Assert.Equal("DOMAIN-SUFFIX,s3-0009.example.com,PROXY", preview80[79]);
+        Assert.Equal(0, store.PinnedSnapshotFileCount);
+
+        // Prove crs-4-huge (10,000 rules) is skipped by comparing allocations against full hydration
+        _ = store.GetCustomRuleSetPreviewRules(80, enabledOnly: true);
+        var pAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+        var previewCheck = store.GetCustomRuleSetPreviewRules(80, enabledOnly: true);
+        var previewAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - pAlloc0);
+
+        var fAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+        var fullHydrated = store.GetAllHydratedCustomRuleSets(enabledOnly: true);
+        var fullAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - fAlloc0);
+
+        Assert.Equal(80, previewCheck.Count);
+        Assert.Equal(4, fullHydrated.Count);
+        Assert.True(previewAlloc < fullAlloc / 5,
+            $"Expected capped preview alloc ({previewAlloc:N0}B) to be << full hydration ({fullAlloc:N0}B).");
+
+        // enabledOnly: false includes disabled set in exact order
+        var previewAll = store.GetCustomRuleSetPreviewRules(80, enabledOnly: false);
+        Assert.Equal(80, previewAll.Count);
+        Assert.Equal("DOMAIN-SUFFIX,dis-0000.example.com,PROXY", previewAll[30]);
+        Assert.Equal("DOMAIN-SUFFIX,dis-0024.example.com,PROXY", previewAll[54]);
+        Assert.Equal("DOMAIN-SUFFIX,s2-0000.example.com,PROXY", previewAll[55]);
+
+        // Pre-cancelled token cancels cleanly and unpins all snapshot files
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        Assert.Throws<OperationCanceledException>(() => store.GetCustomRuleSetPreviewRules(80, enabledOnly: true, cts.Token));
+        Assert.Equal(0, store.PinnedSnapshotFileCount);
+    }
+
     public void Dispose()
     {
         try

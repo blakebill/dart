@@ -250,8 +250,10 @@ public sealed partial class ProfilesView : ShellPageBase {
         var (updRing, updIcon) = (MakeProgressRing(14, updating), Align(FluentIcon(hasUrl ? "\uE72C" : "\uE943", 13), v: VAlign.Center));
         SetVis(updIcon, !updating);
         var splitLbl = hasUrl ? I18n.T("subs.update", lang) : "YAML";
-        var splitBtn = new SplitButton { Height = 32, MinHeight = 32, CornerRadius = new(6), VerticalAlignment = VAlign.Center,
-            IsEnabled = !updating, Flyout = menu, Content = HStack(6, updRing, updIcon, Txt(splitLbl, 13)) };
+        var splitBtn = new SplitButton {
+            Height = 32, MinHeight = 32, CornerRadius = new(6), VerticalAlignment = VAlign.Center,
+            IsEnabled = !updating, Flyout = menu, Content = HStack(6, updRing, updIcon, Txt(splitLbl, 13))
+        };
         SetName(splitBtn, $"{splitLbl} {sub.Name}");
         splitBtn.Click += async (_, _) => await OnSubscriptionPrimaryActionAsync(subId, splitBtn, updRing, updIcon);
         var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(8, actionBtn, splitBtn)), new(12, 8, 12, 8));

@@ -36,9 +36,15 @@ public static class LocalRulesEngine {
     private static void Arg(bool bad, string msg) { if (bad) throw new ArgumentException(msg); }
     private static string NormalizeMatchType(string? matchType) => (matchType ?? "").Trim().ToLowerInvariant();
     public static string NormalizeTarget(string? target) => (target ?? "proxy").Trim().ToLowerInvariant() switch {
-        "direct" => "direct", "reject" or "reject-drop" or "block" => "reject", _ => "proxy" };
+        "direct" => "direct",
+        "reject" or "reject-drop" or "block" => "reject",
+        _ => "proxy"
+    };
     public static string ToCoreRuleTarget(string? target) => NormalizeTarget(target) switch {
-        "direct" => "DIRECT", "reject" => "REJECT", _ => AppConstants.ProxyGroup };
+        "direct" => "DIRECT",
+        "reject" => "REJECT",
+        _ => AppConstants.ProxyGroup
+    };
 
     public static bool IsDomainHost(string? host, out string normalizedDomain) {
         var t = (host ?? "").AsSpan().Trim().Trim("[]").Trim('.');
@@ -166,8 +172,10 @@ public static class LocalRulesEngine {
         }
         Arg(values.Count == 0, "At least one rule value is required.");
         Arg(values.Count > MaxRuleLines, $"Rule values exceed {MaxRuleLines} entries.");
-        return new() { Id = id, Name = name, Mode = "structured", MatchType = matchKey, Values = values,
-            Target = NormalizeTarget(input.Target), Enabled = input.Enabled };
+        return new() {
+            Id = id, Name = name, Mode = "structured", MatchType = matchKey, Values = values,
+            Target = NormalizeTarget(input.Target), Enabled = input.Enabled
+        };
     }
     public static List<string> NormalizeTextRules(string text) {
         Arg(text.Length > MaxRuleTextBytes, "Rule text exceeds maximum 1 MB limit.");
@@ -184,8 +192,7 @@ public static class LocalRulesEngine {
             if (type == "MATCH") {
                 Arg(rawExtras.Length > 0, "MATCH rule must have format MATCH,<target>.");
                 assembled = $"MATCH,{NormalizeRuleTokenTarget(rawTgt)}";
-            }
-            else if (type is "AND" or "OR" or "NOT") assembled = $"{type},{payload},{NormalizeRuleTokenTarget(rawTgt)}";
+            } else if (type is "AND" or "OR" or "NOT") assembled = $"{type},{payload},{NormalizeRuleTokenTarget(rawTgt)}";
             else {
                 if (string.IsNullOrEmpty(payload)) throw new ArgumentException($"Malformed rule line: {line.ToString()}");
                 Arg(type is "IP-ASN" or "SRC-IP-ASN" && !IsValidAsn(payload.AsSpan()), $"Invalid ASN number in rule: {payload}");
@@ -212,8 +219,7 @@ public static class LocalRulesEngine {
                         var tgt = rawTgt.Equals("PROXY", Ci) ? AppConstants.ProxyGroup : rawTgt;
                         output.Add(type == "MATCH" ? $"MATCH,{tgt}" : ProxyProtocolCatalog.FormatClashRule(type, payload, tgt, extras));
                     }
-            }
-            else if (StructuredMatchTypes.TryGetValue(rule.MatchType, out var ct)) {
+            } else if (StructuredMatchTypes.TryGetValue(rule.MatchType, out var ct)) {
                 var tgt = ToCoreRuleTarget(rule.Target);
                 foreach (var v in rule.Values)
                     if (rule.MatchType != "ip_cidr")
@@ -262,8 +268,7 @@ public static class LocalRulesEngine {
                     case 14 when EqI(k, "DOMAIN-KEYWORD"): b[3].Add($"DOMAIN-KEYWORD,{val},{tgt}"); break;
                     case 15 when EqI(k, "DOMAIN-WILDCARD"): b[2].Add($"DOMAIN-WILDCARD,{val},{tgt}"); break;
                 }
-            }
-            else if (line.IndexOf(": ", Ord) < 0 || TryParseCidr(line, out _)) {
+            } else if (line.IndexOf(": ", Ord) < 0 || TryParseCidr(line, out _)) {
                 if (line.StartsWith("+.", Ord) && IsValidBareDomain(line[2..])) b[1].Add($"DOMAIN-SUFFIX,{line[2..]},{tgt}");
                 else if (line[0] == '.' && IsValidBareDomain(line[1..])) b[1].Add($"DOMAIN-SUFFIX,{line[1..]},{tgt}");
                 else if (line.IndexOf('*') >= 0) b[2].Add($"DOMAIN-WILDCARD,{line},{tgt}");

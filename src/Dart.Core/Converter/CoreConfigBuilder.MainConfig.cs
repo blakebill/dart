@@ -654,8 +654,7 @@ public static partial class CoreConfigBuilder {
                     "Multiple YAML documents (---) are not permitted in main configuration.",
                     "主配置文件不允许包含多个 YAML 文档（---）。"));
             return JsonDocument.Parse(buf.WrittenSpan.ToArray());
-        } catch (InvalidDataException) { throw; }
-        catch (YamlException ex) {
+        } catch (InvalidDataException) { throw; } catch (YamlException ex) {
             throw new InvalidDataException(Err($"YAML syntax error: {ex.Message}", $"YAML 语法错误：{ex.Message}"), ex);
         }
     }

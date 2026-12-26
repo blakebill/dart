@@ -192,13 +192,21 @@ public static partial class CoreConfigBuilder {
             for (var i = 0; i < s.Length; i++) {
                 var c = s[i];
                 var esc = c switch {
-                    '\\' => "\\\\", '"' => "\\\"", '\r' => "\\r", '\n' => "\\n", '\t' => "\\t", '\0' => "\\0",
-                    '\x7f' => "\\x7f", '\u0085' => "\\u0085", '\u2028' => "\\u2028", '\u2029' => "\\u2029", _ => null
+                    '\\' => "\\\\",
+                    '"' => "\\\"",
+                    '\r' => "\\r",
+                    '\n' => "\\n",
+                    '\t' => "\\t",
+                    '\0' => "\\0",
+                    '\x7f' => "\\x7f",
+                    '\u0085' => "\\u0085",
+                    '\u2028' => "\\u2028",
+                    '\u2029' => "\\u2029",
+                    _ => null
                 };
                 if (esc != null) Raw(esc);
                 else if (c < 0x20) Raw(string.Create(Inv, $"\\x{(int)c:x2}"));
-                else if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) { Ch(c); Ch(s[++i]); }
-                else if (char.IsSurrogate(c)) Raw(string.Create(Inv, $"\\u{(int)c:x4}"));
+                else if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) { Ch(c); Ch(s[++i]); } else if (char.IsSurrogate(c)) Raw(string.Create(Inv, $"\\u{(int)c:x4}"));
                 else Ch(c);
             }
             Ch('"');
@@ -233,7 +241,11 @@ public static partial class CoreConfigBuilder {
                 default:
                     Raw(pfx);
                     Raw(el.ValueKind switch {
-                        JK.Array => " []\n", JK.Object => " {}\n", JK.True => " true\n", JK.False => " false\n", _ => " null\n"
+                        JK.Array => " []\n",
+                        JK.Object => " {}\n",
+                        JK.True => " true\n",
+                        JK.False => " false\n",
+                        _ => " null\n"
                     });
                     break;
             }
@@ -247,8 +259,7 @@ public static partial class CoreConfigBuilder {
         if (s.ContainsAny(CtrlChars)) return true;
         if (!s.ContainsAnyInRange('\uD800', '\uDFFF')) return false;
         for (var i = 0; i < s.Length; i++)
-            if (char.IsHighSurrogate(s[i])) { if (++i >= s.Length || !char.IsLowSurrogate(s[i])) return true; }
-            else if (char.IsLowSurrogate(s[i])) return true;
+            if (char.IsHighSurrogate(s[i])) { if (++i >= s.Length || !char.IsLowSurrogate(s[i])) return true; } else if (char.IsLowSurrogate(s[i])) return true;
         return false;
     }
 
@@ -334,7 +345,8 @@ public static partial class CoreConfigBuilder {
         _ when reason.StartsWith("halo-udp-relay-mode:", Ord) => $"HALO UDP ({reason[20..]})",
         _ when reason.StartsWith("vless-flow:", Ord) => $"VLESS {reason[11..]}",
         _ when reason.StartsWith("protocol:", Ord) => reason[9..].ToUpperInvariant(),
-        _ when reason.StartsWith("ss-cipher:", Ord) => $"SS ({reason[10..]})", _ => reason
+        _ when reason.StartsWith("ss-cipher:", Ord) => $"SS ({reason[10..]})",
+        _ => reason
     };
 
     public static string FormatCompatibilityReasonSummary(IEnumerable<string> reasons, bool isEn) =>
@@ -421,10 +433,7 @@ public static partial class CoreConfigBuilder {
             List<string>? prefix = null;
             bool fb = false;
             HashSet<string>? grpDeps = null;
-            if (Eq(target, AC.AutoGroup)) { if (hasTransitPool) prefix = [AC.AutoGroup]; }
-            else if (Eq(target, AC.SmartGroup)) { if (hasSmartPool) prefix = [AC.SmartGroup]; }
-            else if (Eq(target, AC.FallbackGroup)) { if (hasFallbackPool) (prefix, fb) = ([AC.FallbackGroup], true); }
-            else if (directSet.Contains(target)) prefix = [target];
+            if (Eq(target, AC.AutoGroup)) { if (hasTransitPool) prefix = [AC.AutoGroup]; } else if (Eq(target, AC.SmartGroup)) { if (hasSmartPool) prefix = [AC.SmartGroup]; } else if (Eq(target, AC.FallbackGroup)) { if (hasFallbackPool) (prefix, fb) = ([AC.FallbackGroup], true); } else if (directSet.Contains(target)) prefix = [target];
             else if (chainedDialers.ContainsKey(target)) {
                 if (ResolveNode(target) && validPrefixes.TryGetValue(target, out var sub) && sub.Count < 7)
                     (prefix, fb) = ([.. sub, target], usesFb.Contains(target));
@@ -583,7 +592,10 @@ public static partial class CoreConfigBuilder {
         var tunInet4 = !string.IsNullOrWhiteSpace(options.TunInet4Cidr) ? options.TunInet4Cidr.Trim() : "198.18.0.1/30";
         var fakeIpRange = !string.IsNullOrWhiteSpace(options.FakeIpRange) ? options.FakeIpRange.Trim() : "198.18.0.1/16";
         var outIpVer = EqI(s.DnsStrategy, "ipv4_only") ? "ipv4" : !ipv6 ? null : s.DnsStrategy.ToLowerInvariant() switch {
-            "prefer_ipv6" => "ipv6-prefer", "ipv6_only" => "ipv6", "prefer_ipv4" => "ipv4-prefer", _ => null
+            "prefer_ipv6" => "ipv6-prefer",
+            "ipv6_only" => "ipv6",
+            "prefer_ipv4" => "ipv4-prefer",
+            _ => null
         };
 
         var estCap = 8192 + entries.Count * 240 + rules.Count * 50;
@@ -781,16 +793,16 @@ public static partial class CoreConfigBuilder {
                 p.Prop("cipher", Or(n.Cipher, "auto")); WriteTls(p, n, "servername", true, true, n.Tls == true);
                 break;
             case "vless": {
-                var rel = !string.IsNullOrWhiteSpace(n.Reality?.PublicKey);
-                p.Opts(("uuid", n.Uuid), ("flow", n.Flow), ("packet-encoding", NormalizePacketEncodingValue(n.PacketEncoding)));
-                WriteTls(p, n, "servername", true, false, n.Tls == true || rel);
-                if (rel) {
-                    p.Sub("reality-opts").Opts(("public-key", n.Reality!.PublicKey!.Trim()), ("short-id", n.Reality.ShortId?.Trim()));
-                    needFp = string.IsNullOrEmpty(n.ClientFingerprint);
+                    var rel = !string.IsNullOrWhiteSpace(n.Reality?.PublicKey);
+                    p.Opts(("uuid", n.Uuid), ("flow", n.Flow), ("packet-encoding", NormalizePacketEncodingValue(n.PacketEncoding)));
+                    WriteTls(p, n, "servername", true, false, n.Tls == true || rel);
+                    if (rel) {
+                        p.Sub("reality-opts").Opts(("public-key", n.Reality!.PublicKey!.Trim()), ("short-id", n.Reality.ShortId?.Trim()));
+                        needFp = string.IsNullOrEmpty(n.ClientFingerprint);
+                    }
+                    WriteTransport(p, n);
+                    break;
                 }
-                WriteTransport(p, n);
-                break;
-            }
             case "trojan":
                 p.Opt("password", n.Password); WriteTls(p, n, "sni", true, true);
                 break;
@@ -810,23 +822,23 @@ public static partial class CoreConfigBuilder {
                 WriteTls(p, n, "sni", false, false);
                 break;
             case "halo": {
-                var hf = NormalizeHaloFlow(n.Flow);
-                p.OptQuoted("password", n.Password); p.Opt("sni", n.Servername);
-                p.Prop("network", NormalizeHaloNetwork(n.Network, hf)); p.Prop("flow", hf);
-                p.Prop("udp-relay-mode", NormalizeHaloUdpRelayMode(n.UdpRelayMode));
-                if (n.Alpn is { Count: > 0 }) p.Seq("alpn", n.Alpn);
-                p.Opt("udp", n.Udp); p.Opt("skip-cert-verify", n.SkipCertVerify);
-                if (n.PortHopInterval is >= 0 and var phi) p.Prop("port-hop-interval", phi);
-                if (n.H2Opts?.Path?.Trim() is { Length: > 0 } hp && hp != "/") {
-                    var h2 = p.Sub("h2-opts");
-                    h2.Prop("path", hp);
-                    if (n.H2Opts.Host is { Count: > 0 } hh) h2.Seq("host", hh);
+                    var hf = NormalizeHaloFlow(n.Flow);
+                    p.OptQuoted("password", n.Password); p.Opt("sni", n.Servername);
+                    p.Prop("network", NormalizeHaloNetwork(n.Network, hf)); p.Prop("flow", hf);
+                    p.Prop("udp-relay-mode", NormalizeHaloUdpRelayMode(n.UdpRelayMode));
+                    if (n.Alpn is { Count: > 0 }) p.Seq("alpn", n.Alpn);
+                    p.Opt("udp", n.Udp); p.Opt("skip-cert-verify", n.SkipCertVerify);
+                    if (n.PortHopInterval is >= 0 and var phi) p.Prop("port-hop-interval", phi);
+                    if (n.H2Opts?.Path?.Trim() is { Length: > 0 } hp && hp != "/") {
+                        var h2 = p.Sub("h2-opts");
+                        h2.Prop("path", hp);
+                        if (n.H2Opts.Host is { Count: > 0 } hh) h2.Seq("host", hh);
+                    }
+                    if (!string.IsNullOrWhiteSpace(n.Obfs) && !string.IsNullOrWhiteSpace(n.ObfsPassword)) {
+                        p.Prop("obfs", n.Obfs.Trim().ToLowerInvariant()); p.PropQuoted("obfs-password", n.ObfsPassword);
+                    }
+                    break;
                 }
-                if (!string.IsNullOrWhiteSpace(n.Obfs) && !string.IsNullOrWhiteSpace(n.ObfsPassword)) {
-                    p.Prop("obfs", n.Obfs.Trim().ToLowerInvariant()); p.PropQuoted("obfs-password", n.ObfsPassword);
-                }
-                break;
-            }
             case "socks5" or "http":
                 p.Opts(("username", n.Username), ("password", n.Password));
                 if (t == "socks5") p.Opt("udp", n.Udp);
@@ -893,8 +905,7 @@ public static partial class CoreConfigBuilder {
         }
         static (bool Ok, bool Exp, Regex? Rx) PrepRx(string? p) {
             if (string.IsNullOrEmpty(p)) return (false, false, null);
-            try { return (true, HasUnsupportedRustRegexSyntax(p), new(p, RegexOptions.CultureInvariant, RxTimeout)); }
-            catch { return (false, true, null); }
+            try { return (true, HasUnsupportedRustRegexSyntax(p), new(p, RegexOptions.CultureInvariant, RxTimeout)); } catch { return (false, true, null); }
         }
         Head(pg, AC.ProxyGroup, "select", manualProxies, providerNames);
         Head(pg, AC.GlobalGroup, "select", [AC.ProxyGroup], null);
@@ -1330,8 +1341,7 @@ public static partial class CoreConfigBuilder {
         if (!p.Contains('*')) return false;
         int pi = 0, di = 0, star = -1, match = 0;
         while (di < d.Length) {
-            if (pi < p.Length && char.ToUpperInvariant(p[pi]) == char.ToUpperInvariant(d[di])) { pi++; di++; }
-            else if (pi < p.Length && p[pi] == '*') (star, match) = (pi++, di);
+            if (pi < p.Length && char.ToUpperInvariant(p[pi]) == char.ToUpperInvariant(d[di])) { pi++; di++; } else if (pi < p.Length && p[pi] == '*') (star, match) = (pi++, di);
             else if (star >= 0 && d[match] != '.') (pi, di) = (star + 1, ++match);
             else return false;
         }
@@ -1461,15 +1471,13 @@ public static partial class CoreConfigBuilder {
             foreach (var raw in CollectionsMarshal.AsSpan(cl)) {
                 if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is not { } c)
                     continue;
-                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
-                else rules.Add(c);
+                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; } else rules.Add(c);
             }
         } else {
             foreach (var raw in clashRules) {
                 if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2) is not { } c)
                     continue;
-                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
-                else rules.Add(c);
+                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; } else rules.Add(c);
             }
         }
         if (mainAppendRules is { Count: > 0 }) {
@@ -1477,8 +1485,7 @@ public static partial class CoreConfigBuilder {
                 if (ConvertClashRuleLine(raw, tgts, provs, hasGeoData, ref hasProc, ref lastR1, ref lastM1, ref lastR2, ref lastM2)
                     is not { } c)
                     continue;
-                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; }
-                else rules.Add(c);
+                if (c.Length >= 6 && c[0] == 'M' && c.StartsWith("MATCH,", Ord)) { if (extraFinalRule == null) finalRule = c; } else rules.Add(c);
             }
         }
         rules.Add(finalRule);

@@ -15,12 +15,12 @@ using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
+using static Dart.Core.Models.AppConstants;
+using static Dart.Core.Models.Rt;
 using Bp = System.Buffers.Binary.BinaryPrimitives;
 using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using Fu = Dart.Core.Storage.FileUtils;
 using Jc = Dart.Core.Serialization.DartJsonContext;
-using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
@@ -47,8 +47,10 @@ public sealed partial class ToolboxService(
     private static NetworkDiagCheck Check(string id, string st, string det, long ms = 0) =>
         new() { Id = id, Status = st, Detail = det, DurationMs = ms };
     private static DnsProbeItem DnsItem(string id, string addr, string via, string st, Stopwatch sw, List<string>? ans = null,
-        string? err = null) => new() { Id = id, Address = addr, Via = via, Status = st, Answers = ans ?? [],
-        DurationMs = sw.ElapsedMilliseconds, Error = err };
+        string? err = null) => new() {
+            Id = id, Address = addr, Via = via, Status = st, Answers = ans ?? [],
+            DurationMs = sw.ElapsedMilliseconds, Error = err
+        };
     private static bool TryParsePort(ReadOnlySpan<char> s, out int port) =>
         int.TryParse(s, NumberStyles.None, CultureInfo.InvariantCulture, out port) && port is >= 1 and <= 65535;
     private static int IpFamilyVer(IPAddress ip) => ip.AddressFamily == AddressFamily.InterNetworkV6 ? 6 : 4;
@@ -112,8 +114,7 @@ public sealed partial class ToolboxService(
             if (!single && IsFakeIpAddress(ip)) { fakeIpFiltered = true; return; }
             var s = ip.ToString(); if (!single && addrs.Contains(s, ScOrd)) return; addrs.Add(s);
             Span<byte> b = stackalloc byte[16]; if (!ip.TryWriteBytes(b, out var w)) return;
-            if (w == 4) { var val = Bp.ReadUInt32BigEndian(b); if (single) (sV4, hasV4) = (val, true); else (v4 ??= []).Add(val); }
-            else if (w == 16) { var val = Bp.ReadUInt128BigEndian(b); if (single) (sV6, hasV6) = (val, true); else (v6 ??= []).Add(val); }
+            if (w == 4) { var val = Bp.ReadUInt32BigEndian(b); if (single) (sV4, hasV4) = (val, true); else (v4 ??= []).Add(val); } else if (w == 16) { var val = Bp.ReadUInt128BigEndian(b); if (single) (sV6, hasV6) = (val, true); else (v6 ??= []).Add(val); }
         }
         if (ipVer.HasValue && IPAddress.TryParse(host, out var directIp)) AddIp(directIp, true);
         else if (!ipVer.HasValue && resolveDns) {
@@ -142,8 +143,10 @@ public sealed partial class ToolboxService(
         }
         var unresolved = 0;
         var matched = mode switch {
-            "direct" => new Hit(0, "MODE", "direct", "DIRECT"), "global" => new Hit(0, "MODE", "global", ProxyGroup),
-            "block" => new Hit(0, "MODE", "block", "REJECT"), _ => new Hit(int.MaxValue, "MATCH", "", ProxyGroup)
+            "direct" => new Hit(0, "MODE", "direct", "DIRECT"),
+            "global" => new Hit(0, "MODE", "global", ProxyGroup),
+            "block" => new Hit(0, "MODE", "block", "REJECT"),
+            _ => new Hit(int.MaxValue, "MATCH", "", ProxyGroup)
         };
         if (mode is not ("direct" or "global" or "block")) {
             CompiledRuleIndex? idx = null;
@@ -217,12 +220,10 @@ public sealed partial class ToolboxService(
                 }
                 Hit h = new(i, t, t == "MATCH" ? "" : p, target);
                 if (t == "DOMAIN") ex.TryAdd(p, h);
-                else if (t == "DOMAIN-SUFFIX") { if (p.TrimStart('.', '+') is { Length: > 0 } k) sf.TryAdd(k, h); }
-                else if (t is "IP-CIDR" or "IP-CIDR6" or "IPCIDR" or "IPCIDR6") {
+                else if (t == "DOMAIN-SUFFIX") { if (p.TrimStart('.', '+') is { Length: > 0 } k) sf.TryAdd(k, h); } else if (t is "IP-CIDR" or "IP-CIDR6" or "IPCIDR" or "IPCIDR6") {
                     if (HasSrcExtra(extras)) { flb.Add((new(i, "SRC-" + t, p, target), false)); continue; }
                     if (firstCidr == int.MaxValue) firstCidr = i;
-                    if (TryParseCidrV4(p, out var n4, out _, out var pre4)) { m4 |= 1UL << pre4; c4.TryAdd(((ulong)pre4 << 32) | n4, h); }
-                    else if (TryParseCidrV6(p, out var n6, out var m6)) c6.Add((n6, m6, h));
+                    if (TryParseCidrV4(p, out var n4, out _, out var pre4)) { m4 |= 1UL << pre4; c4.TryAdd(((ulong)pre4 << 32) | n4, h); } else if (TryParseCidrV6(p, out var n6, out var m6)) c6.Add((n6, m6, h));
                 } else flb.Add((h, t is "DOMAIN-KEYWORD" or "DOMAINKEYWORD" or "DOMAIN-WILDCARD" or "DOMAINWILDCARD"));
             }
             return new(rules, ex, sf, c4, m4, [.. c6], [.. flb], firstCidr);
@@ -255,7 +256,8 @@ public sealed partial class ToolboxService(
             for (var i = 0; i < fb.Length && fb[i].H.Idx < best.Idx; i++) {
                 ref readonly var f = ref fb[i]; if (isIp && f.DomOnly) continue;
                 var ev = EvaluateSingleRule(f.H.Type, f.H.Payload, hostSpan, port, procSpan, tV4, tV6);
-                if (ev == true) { best = f.H; break; } if (ev == null) unresolved++;
+                if (ev == true) { best = f.H; break; }
+                if (ev == null) unresolved++;
             }
             if (tV4.IsEmpty && tV6.IsEmpty && firstCidrIdx < best.Idx) unresolved++;
             return (best, unresolved);
@@ -401,8 +403,7 @@ public sealed partial class ToolboxService(
         string id, string serverSpec, string domain, int proxyPort, CancellationToken ct) =>
         RunTimedAsync<(DnsProbeItem, string?)>(7000, ct, async (t, sw) => {
             async Task<(byte[]? D, Exception? E)> Send(ushort qt) {
-                try { return (await CA(SendDnsWireAsync(serverSpec, BuildDnsWireQuery(domain, qt), proxyPort, t)), null); }
-                catch (Exception ex) { return (null, ex); }
+                try { return (await CA(SendDnsWireAsync(serverSpec, BuildDnsWireQuery(domain, qt), proxyPort, t)), null); } catch (Exception ex) { return (null, ex); }
             }
             var (t1, t2) = (Send(1), Send(28)); await CA(Task.WhenAll(t1, t2)); var ((rA, eA), (r4A, e4A)) = (t1.Result, t2.Result);
             if (rA == null && r4A == null) throw eA ?? e4A ?? new IOException("DNS query failed.");
@@ -452,8 +453,10 @@ public sealed partial class ToolboxService(
         } else await CA(tcp.ConnectAsync(host, port, ct));
         Stream tr = tcp.GetStream();
         try {
-            if (useTls) { var ssl = new SslStream(tr, false); tr = ssl;
-                await CA(ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, ct)); }
+            if (useTls) {
+                var ssl = new SslStream(tr, false); tr = ssl;
+                await CA(ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, ct));
+            }
             var framed = new byte[wireQuery.Length + 2]; Bp.WriteUInt16BigEndian(framed, (ushort)wireQuery.Length);
             Buffer.BlockCopy(wireQuery, 0, framed, 2, wireQuery.Length); await CA(tr.WriteAsync(framed, ct));
             var lb = new byte[2]; await CA(tr.ReadExactlyAsync(lb, ct));
@@ -609,8 +612,10 @@ public sealed partial class ToolboxService(
                 : Check("proxyIp", "skip", "Core stopped"), egressChk
         ];
         int Cnt(string st) => checks.Count(c => c.Status == st);
-        return new() { GeneratedAt = DateTimeOffset.UtcNow.ToString("O"), Checks = checks,
-            PassCount = Cnt("pass"), WarnCount = Cnt("warn"), FailCount = Cnt("fail"), SkipCount = Cnt("skip") };
+        return new() {
+            GeneratedAt = DateTimeOffset.UtcNow.ToString("O"), Checks = checks,
+            PassCount = Cnt("pass"), WarnCount = Cnt("warn"), FailCount = Cnt("fail"), SkipCount = Cnt("skip")
+        };
     }
     private static Task<(string? Ip, long Ms, string? Error)> ProbeEgressIpAsync(int proxyPort, CancellationToken ct) =>
         RunTimedAsync<(string?, long, string?)>(8000, ct, async (t, sw) => {
@@ -621,9 +626,11 @@ public sealed partial class ToolboxService(
         var (_, built) = await CA(buildCurrentConfig()); var (st, msg) = ("missing", "Fletch binary is not installed.");
         if (core.ResolveBinaryPath() != null && await CA(core.ValidateConfigYamlAsync(built.Yaml, ct)) is var (ok, outp))
             (st, msg) = (ok ? "pass" : "fail", HasText(outp) ? outp : $"Configuration test {(ok ? "passed" : "failed")}.");
-        return new() { ValidationStatus = st, ValidationMessage = msg, GeneratedNodes = built.GeneratedNodes,
+        return new() {
+            ValidationStatus = st, ValidationMessage = msg, GeneratedNodes = built.GeneratedNodes,
             DroppedNodes = built.DroppedNodes, IncompatibleNodes = built.IncompatibleNodes,
-            IncompatibleReasons = [.. built.IncompatibleReasons], GeneratedRules = built.GeneratedRules };
+            IncompatibleReasons = [.. built.IncompatibleReasons], GeneratedRules = built.GeneratedRules
+        };
     }
     public async Task<string> ExportDiagnosticBundleAsync(string destinationPath, bool systemProxyOn, CancellationToken ct = default) {
         var matcher = GetCachedSecretMatcher();
@@ -642,17 +649,23 @@ public sealed partial class ToolboxService(
             void Obj(string? name, Action body) { if (name != null) w.WriteStartObject(name); else w.WriteStartObject(); body(); w.WriteEndObject(); }
             Obj(null, () => {
                 Ws(("kind", "dart-diagnostic-bundle"), ("generatedAt", DateTimeOffset.UtcNow.ToString("O"))); Wn(("schemaVersion", 1));
-                Obj("application", () => { Ws(("version", AppVersion), ("runtime", RuntimeInformation.FrameworkDescription),
+                Obj("application", () => {
+                    Ws(("version", AppVersion), ("runtime", RuntimeInformation.FrameworkDescription),
                     ("platform", "win32"), ("arch", RuntimeInformation.OSArchitecture.ToString()),
-                    ("osRelease", Environment.OSVersion.VersionString)); Wn(("workingSetBytes", Environment.WorkingSet)); });
+                    ("osRelease", Environment.OSVersion.VersionString)); Wn(("workingSetBytes", Environment.WorkingSet));
+                });
                 Obj("runtime", () => {
                     Ws(("core", "Fletch"), ("coreType", CoreTypeFletch), ("coreVersion", ver ?? "missing"));
                     Wb(("running", core.IsRunning), ("systemProxy", systemProxyOn));
                     Wn(("profileCount", store.ListSubscriptions().Count));
-                    if (fi != null) { Ws(("geodataBackend", fi.GeodataBackend ?? "none"));
-                        Wn(("fgdGeositeCategories", fi.FgdGeositeCategories), ("fgdGeoipCategories", fi.FgdGeoipCategories)); }
-                    if (sub != null) Obj("activeProfile", () => { Ws(("format", sub.Format));
-                        Wn(("nodeCount", sub.NodeCount), ("providerCount", sub.ProviderCount)); });
+                    if (fi != null) {
+                        Ws(("geodataBackend", fi.GeodataBackend ?? "none"));
+                        Wn(("fgdGeositeCategories", fi.FgdGeositeCategories), ("fgdGeoipCategories", fi.FgdGeoipCategories));
+                    }
+                    if (sub != null) Obj("activeProfile", () => {
+                        Ws(("format", sub.Format));
+                        Wn(("nodeCount", sub.NodeCount), ("providerCount", sub.ProviderCount));
+                    });
                 });
                 Obj("settings", () => {
                     Ws(("coreType", CoreTypeFletch), ("logLevel", s.LogLevel), ("dnsStrategy", s.DnsStrategy),
@@ -673,8 +686,7 @@ public sealed partial class ToolboxService(
         Fu.WriteBytesAtomic(destinationPath, ms.ToArray()); return destinationPath;
     }
     public string RedactForExport(string? text) => RedactWithMatcher(text, GetCachedSecretMatcher());
-    internal static void ParseBareDnsHostPort(string spec, out string host, out int port)
-        { if (!TrySplitHostPort(spec, out host, out port)) port = 53; }
+    internal static void ParseBareDnsHostPort(string spec, out string host, out int port) { if (!TrySplitHostPort(spec, out host, out port)) port = 53; }
     private SecretMatcher? GetCachedSecretMatcher() {
         var (sv, sec) = (store.SecretMaterialVersion, core.ClashApiSecret ?? "");
         lock (_secretCacheLock)
@@ -709,8 +721,7 @@ public sealed partial class ToolboxService(
     }
     internal List<string> HarvestSecrets() {
         var set = new HashSet<string>(ScOrd);
-        void AddAll(bool prio, params ReadOnlySpan<string?> vs)
-            { foreach (var v in vs) if (HasText(v) && v.Trim() is { Length: >= 4 } t && (prio || set.Count < 4000)) set.Add(t); }
+        void AddAll(bool prio, params ReadOnlySpan<string?> vs) { foreach (var v in vs) if (HasText(v) && v.Trim() is { Length: >= 4 } t && (prio || set.Count < 4000)) set.Add(t); }
         void AddUrl(string? uRaw) {
             if (Blank(uRaw)) return; AddAll(true, uRaw);
             if (!Uri.TryCreate(uRaw.Trim(), UriKind.Absolute, out var u)) return;
@@ -787,8 +798,7 @@ public sealed partial class ToolboxService(
             for (var pos = 0; ;) {
                 var abs = pos + hit; if (abs > pos) sb.Append(span[pos..abs]);
                 var rem = span[abs..]; var ml = 0;
-                if (fixedLen > 0) { if (fixedLen <= rem.Length && lk.Contains(rem[..fixedLen])) ml = fixedLen; }
-                else if (lenMap!.TryGetValue(char.ToUpperInvariant(rem[0]), out var lens))
+                if (fixedLen > 0) { if (fixedLen <= rem.Length && lk.Contains(rem[..fixedLen])) ml = fixedLen; } else if (lenMap!.TryGetValue(char.ToUpperInvariant(rem[0]), out var lens))
                     foreach (var l in lens) if (l <= rem.Length && lk.Contains(rem[..l])) { ml = l; break; }
                 if (ml > 0) { sb.Append("<redacted>"); pos = abs + ml; } else { sb.Append(span[abs]); pos = abs + 1; }
                 if (pos >= span.Length || (hit = NextHit(span[pos..])) < 0)

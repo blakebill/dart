@@ -210,8 +210,7 @@ public sealed class OperationCoordinator : IDisposable {
             linked = linkShutdown
                 ? CancellationTokenSource.CreateLinkedTokenSource(slot.Token, ct, _shutdownCts.Token)
                 : CancellationTokenSource.CreateLinkedTokenSource(slot.Token, ct);
-            try { acquired = await CA(state.Semaphore.WaitAsync(timeoutMs, linked.Token)); }
-            catch (OperationCanceledException ex) when (throwOnSuperseded && IsSuperseded(slot, ct, linkShutdown)) {
+            try { acquired = await CA(state.Semaphore.WaitAsync(timeoutMs, linked.Token)); } catch (OperationCanceledException ex) when (throwOnSuperseded && IsSuperseded(slot, ct, linkShutdown)) {
                 throw new OperationSupersededException(lane, ex, slot.Token);
             }
             return acquired ? new ExclusiveLaneGuard(state, slot, linked) : null;
@@ -228,8 +227,7 @@ public sealed class OperationCoordinator : IDisposable {
         string lane, Func<CancellationToken, Task<T>> work, bool cancelInFlight, bool linkShutdown, CancellationToken ct) {
         using var g = (await CA(AcquireGuardCoreAsync(lane, cancelInFlight, linkShutdown, Timeout.Infinite, true, ct)))!;
         if (g.Slot.IsCancellationRequested) throw new OperationSupersededException(lane, g.Slot.Token);
-        try { return await CA(work(g.Token)); }
-        catch (OperationCanceledException ex) when (IsSuperseded(g.Slot, ct, linkShutdown)) {
+        try { return await CA(work(g.Token)); } catch (OperationCanceledException ex) when (IsSuperseded(g.Slot, ct, linkShutdown)) {
             throw new OperationSupersededException(lane, ex, g.Slot.Token);
         }
     }
@@ -335,7 +333,8 @@ public static class ConnectionAnalytics {
     private enum SortField { Time, DownRate, UpRate, DownTotal, UpTotal, Duration }
     private static ReadOnlySpan<ConnectionItem> AsSpan(IEnumerable<ConnectionItem> src) => src switch {
         List<ConnectionItem> list => CollectionsMarshal.AsSpan(list),
-        ConnectionItem[] arr => arr, _ => CollectionsMarshal.AsSpan([.. src])
+        ConnectionItem[] arr => arr,
+        _ => CollectionsMarshal.AsSpan([.. src])
     };
     public static string GetProcessName(ConnectionItem c) => c.CachedProcessName ??=
         (HasText(c.Metadata.Process) ? c.Metadata.Process : c.Metadata.ProcessPath) is var r && HasText(r)
@@ -350,7 +349,9 @@ public static class ConnectionAnalytics {
         ((c.ClosedAtUnixMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(c.ClosedAtUnixMs).UtcTicks : nowTicks) - c.StartTicks)
         / TimeSpan.TicksPerSecond);
     public static string FormatDuration(long seconds) => Math.Max(0, seconds) switch {
-        < 60 and var s => $"{s}s", < 3600 and var s => $"{s / 60}m {s % 60:00}s", var s => $"{s / 3600}h {s % 3600 / 60:00}m"
+        < 60 and var s => $"{s}s",
+        < 3600 and var s => $"{s / 60}m {s % 60:00}s",
+        var s => $"{s / 3600}h {s % 3600 / 60:00}m"
     };
     private static int CompareStart(ConnectionItem a, ConnectionItem b) => EnsureStartTicks(a).CompareTo(EnsureStartTicks(b))
         is not 0 and var c ? c : string.CompareOrdinal(a.Start ?? "", b.Start ?? "");
@@ -403,8 +404,12 @@ public static class ConnectionAnalytics {
         var span = CollectionsMarshal.AsSpan(list);
         foreach (var item in span) if (item.StartTicks == long.MinValue) EnsureStartTicks(item);
         span.Sort(new ConnectionComparer(sortBy switch {
-            "downRate" => SortField.DownRate, "upRate" => SortField.UpRate, "downTotal" => SortField.DownTotal,
-            "upTotal" => SortField.UpTotal, "duration" => SortField.Duration, _ => SortField.Time
+            "downRate" => SortField.DownRate,
+            "upRate" => SortField.UpRate,
+            "downTotal" => SortField.DownTotal,
+            "upTotal" => SortField.UpTotal,
+            "duration" => SortField.Duration,
+            _ => SortField.Time
         }, descending, nowUtc.UtcTicks));
         return list;
     }
@@ -444,7 +449,10 @@ public static class ConnectionAnalytics {
                 if (EqIc(c.Metadata.Network, "tcp")) tcp++;
                 else if (EqIc(c.Metadata.Network, "udp")) udp++;
                 var key = (mode switch {
-                    1 => GetHostOrIp(c), 2 => c.Rule.Trim(), 3 => GetProcessName(c), _ => GetPrimaryOutbound(c)
+                    1 => GetHostOrIp(c),
+                    2 => c.Rule.Trim(),
+                    3 => GetProcessName(c),
+                    _ => GetPrimaryOutbound(c)
                 }) ?? "";
                 ref var st = ref CollectionsMarshal.GetValueRefOrAddDefault(buckets, key, out var ex);
                 if (!ex) st = new() { Key = key, DisplayName = key };
@@ -478,7 +486,8 @@ public static class ConnectionAnalytics {
             if (a is null || b is null) return a is null ? -1 : 1;
             var cmp = field switch {
                 SortField.DownRate => a.DownloadRate.CompareTo(b.DownloadRate),
-                SortField.UpRate => a.UploadRate.CompareTo(b.UploadRate), SortField.DownTotal => a.Download.CompareTo(b.Download),
+                SortField.UpRate => a.UploadRate.CompareTo(b.UploadRate),
+                SortField.DownTotal => a.Download.CompareTo(b.Download),
                 SortField.UpTotal => a.Upload.CompareTo(b.Upload),
                 SortField.Duration => GetDurationSeconds(a, nowTicks).CompareTo(GetDurationSeconds(b, nowTicks)),
                 _ => CompareStartFast(a, b) is not 0 and var tc0 ? tc0 : CompareTime(a, b)

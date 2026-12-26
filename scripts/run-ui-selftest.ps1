@@ -49,10 +49,14 @@ try {
     if (-not $exited) {
         try {
             & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-Null
-        } catch { }
+        } catch {
+            Write-Verbose "Ignoring taskkill cleanup error: $($_.Exception.Message)"
+        }
         try {
             if (-not $proc.HasExited) { $proc.Kill() }
-        } catch { }
+        } catch {
+            Write-Verbose "Ignoring process Kill cleanup error: $($_.Exception.Message)"
+        }
         throw "UI self-test timed out after ${TimeoutSeconds}s."
     }
 

@@ -13,8 +13,10 @@ public static partial class AppDialogs {
     private static Grid BuildRunningProcessPicker(
         DartController ctrl, bool en, Action<string> onPick, out Action<bool> loadProcs, out Func<bool> hasItems) {
         string T(string e, string z) => en ? e : z;
-        var procCombo = new ComboBox { HorizontalAlignment = HAlign.Stretch,
-            PlaceholderText = T("Select running app...", "选择正在运行的程序...") };
+        var procCombo = new ComboBox {
+            HorizontalAlignment = HAlign.Stretch,
+            PlaceholderText = T("Select running app...", "选择正在运行的程序...")
+        };
         AutomationProperties.SetName(procCombo, T("Running application", "正在运行的应用程序"));
         var procReloadBtn = new Button { Content = FluentIcon("\uE72C", 13), Margin = new(8, 0, 8, 0) };
         SetA11y(procReloadBtn, T("Refresh running processes", "刷新运行中程序列表"));
@@ -58,9 +60,9 @@ public static partial class AppDialogs {
         var errBar = MakeErrorBar(); var body = new StackPanel { Spacing = 10 };
         AddTabbedFrame(body, [(T("Subnets (IP/CIDR)", "网段 IP/CIDR"), "\uE968"), (T("Processes", "绕过进程"), "\uE756"),
             (T("Domains / Fake-IP", "域名 / Fake-IP"), "\uE774")], cidrPane, (idx, nav) => {
-            SetErrorBar(errBar, null); if (idx == 1 && !hasProcs()) loadProcs(false);
-            nav(idx switch { 1 => procPane, 2 => domPane, _ => cidrPane }, idx, false);
-        });
+                SetErrorBar(errBar, null); if (idx == 1 && !hasProcs()) loadProcs(false);
+                nav(idx switch { 1 => procPane, 2 => domPane, _ => cidrPane }, idx, false);
+            });
         body.Children.Add(errBar); var saved = false;
         var dlg = BuildDlg(root, T("Custom TUN Bypass", "自定义 TUN 绕过"), body, pri: T("Save", "保存"),
             sec: T("Clear All", "清空全部"), close: T("Cancel", "取消"), w: DlgW(root, 400, 500), maxW: 560);
@@ -96,10 +98,12 @@ public static partial class AppDialogs {
         if (existing != null && initial == null) return;
         string T(string e, string z) => en ? e : z;
         var nameBox = MakeBox(T("Rule Name", "规则名称"), initial?.Name, T("e.g. Direct Games / Proxy Apps", "例如：游戏直连 / 指定应用代理"));
-        var modeRadios = new RadioButtons { Header = T("Editor Mode", "编辑模式"), MaxColumns = 2,
+        var modeRadios = new RadioButtons {
+            Header = T("Editor Mode", "编辑模式"), MaxColumns = 2,
             SelectedIndex = initial?.Mode == "text" ? 1 : 0,
             Items = { new RadioButton { Content = T("Structured Rule", "结构化向导"), Tag = "structured" },
-                      new RadioButton { Content = T("Raw Rule Text", "原生规则文本"), Tag = "text" } } };
+                      new RadioButton { Content = T("Raw Rule Text", "原生规则文本"), Tag = "text" } }
+        };
         var typeCombo = MakeTagCombo(T("Match Type", "匹配类型"), [
             ("domain_suffix", "DOMAIN-SUFFIX"), ("domain", "DOMAIN"), ("domain_keyword", "DOMAIN-KEYWORD"),
             ("ip_cidr", "IP-CIDR"), ("ip_asn", "IP-ASN"), ("process_name", "PROCESS-NAME")
@@ -127,11 +131,13 @@ public static partial class AppDialogs {
         BindDeferredClick(dlg, true, async _ => {
             var vals = SplitTrimmed(valuesBox.Text, ['\r', '\n', ',']);
             var enabled = initial == null || (ctrl.Store.ListLocalRules().FirstOrDefault(x => Eq(x.Id, initial.Id))?.Enabled ?? initial.Enabled);
-            await ctrl.SaveLocalRuleAsync(new() { Id = initial?.Id ?? Guid.NewGuid().ToString(), Name = nameBox.Text,
+            await ctrl.SaveLocalRuleAsync(new() {
+                Id = initial?.Id ?? Guid.NewGuid().ToString(), Name = nameBox.Text,
                 Mode = (modeRadios.SelectedItem as RadioButton)?.Tag as string ?? "structured",
                 MatchType = SelectedComboTag(typeCombo, "domain_suffix"), Target = SelectedComboTag(targetCombo, "proxy"),
                 Values = [.. vals], Rules = [.. textRulesBox.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)],
-                Enabled = enabled });
+                Enabled = enabled
+            });
         }, errBar: errBar);
         await ShowDialogSerializedAsync(dlg);
     }

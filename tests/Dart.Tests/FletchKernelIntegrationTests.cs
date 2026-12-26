@@ -1363,20 +1363,20 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         using var privDns = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
         var privDnsPort = ((IPEndPoint)privDns.Client.LocalEndPoint!).Port;
         _ = RunMockUdpDnsServerAsync(privDns, new(StringComparer.OrdinalIgnoreCase)
-            {
-                ["priv-node.airport.test"] = IPAddress.Loopback,
-                ["cnode.airport.internal"] = IPAddress.Loopback,
-                ["portal.airport.internal"] = IPAddress.Loopback,
-                ["emby.airport.internal"] = IPAddress.Loopback,
-                ["hosts-real.unlisted.vendor"] = IPAddress.Loopback
-            }, privQueries, cts.Token);
+        {
+            ["priv-node.airport.test"] = IPAddress.Loopback,
+            ["cnode.airport.internal"] = IPAddress.Loopback,
+            ["portal.airport.internal"] = IPAddress.Loopback,
+            ["emby.airport.internal"] = IPAddress.Loopback,
+            ["hosts-real.unlisted.vendor"] = IPAddress.Loopback
+        }, privQueries, cts.Token);
         using var pubDns = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
         var pubDnsPort = ((IPEndPoint)pubDns.Client.LocalEndPoint!).Port;
         _ = RunMockUdpDnsServerAsync(pubDns, new(StringComparer.OrdinalIgnoreCase), null, cts.Token, new(StringComparer.OrdinalIgnoreCase)
-            {
-                ["cname-entry.public.test"] = ("cnode.airport.internal", null, true),
-                ["emby-entry.public.test"] = ("emby.airport.internal", IPAddress.Parse("198.51.100.254"), false)
-            });
+        {
+            ["cname-entry.public.test"] = ("cnode.airport.internal", null, true),
+            ["emby-entry.public.test"] = ("emby.airport.internal", IPAddress.Parse("198.51.100.254"), false)
+        });
 
         var (mixedPort, apiPort) = (AllocateFreePort(), AllocateFreePort());
         var parsed = Dart.Core.Parsers.SubscriptionService.ParseContent($$"""
@@ -1582,7 +1582,8 @@ public sealed class FletchKernelIntegrationTests : IDisposable
             {
                 UseProxy = true, Proxy = new WebProxy($"http://127.0.0.1:{mixedPort}"),
                 ConnectTimeout = TimeSpan.FromSeconds(5)
-            }, true) { Timeout = TimeSpan.FromSeconds(10) };
+            }, true)
+            { Timeout = TimeSpan.FromSeconds(10) };
 
             // 1. Two-hop traffic via SmartGroup -> HK-Transit (Hop1) -> US-Residential (Hop2) -> Target
             var body1 = await http.GetStringAsync($"http://chained-e2e.example:{httpPort}/echo", cts.Token);
@@ -1740,7 +1741,8 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         File.Copy(fletchSrc!, Path.Combine(core.FletchDirectory, AppConstants.FletchBinaryName), overwrite: true);
 
         var key = CoreConfigBuilder.GenerateHaloKey();
-        var sub = new HydratedSubscription {
+        var sub = new HydratedSubscription
+        {
             Id = "halo-fletch-sub", Name = "HALO Fletch Check", Format = "custom",
             Nodes = [
                 new ProxyNode { Name = "HALO-Auto", Type = "halo", Server = "edge.example.com", Port = 443, Password = key, Network = "auto", Flow = "auto", UdpRelayMode = "auto", Udp = true, PortHopInterval = 45 },
@@ -1748,7 +1750,8 @@ public sealed class FletchKernelIntegrationTests : IDisposable
                 new ProxyNode { Name = "HALO-CDN-Landing", Type = "halo", Server = "cdn.example.com", Port = 443, Password = key, Servername = "cdn.example.com", Network = "h2", Flow = "halo-cdn", UdpRelayMode = "stream", H2Opts = new H2Options { Path = "/custom/halo", Host = ["cdn.example.com"] }, DialerProxy = "HALO-Auto" }
             ]
         };
-        var built = CoreConfigBuilder.Build(sub, new CoreConfigBuildOptions {
+        var built = CoreConfigBuilder.Build(sub, new CoreConfigBuildOptions
+        {
             Settings = new AppSettings { BlockQuic = false, UseBuiltinRules = true }, Selected = "HALO-Auto",
             ClashApiSecret = core.ClashApiSecret, KernelSmart = true, KernelSmartMode = true, HasGeoData = false
         });
@@ -2058,7 +2061,8 @@ public sealed class FletchKernelIntegrationTests : IDisposable
                 UseProxy = true,
                 Proxy = new WebProxy($"http://127.0.0.1:{mixedPort}"),
                 ConnectTimeout = TimeSpan.FromSeconds(2)
-            }, disposeHandler: true) { Timeout = TimeSpan.FromMilliseconds(1200) };
+            }, disposeHandler: true)
+            { Timeout = TimeSpan.FromMilliseconds(1200) };
             string? coldBody = null;
             for (var attempt = 0; attempt < 4 && coldBody == null; attempt++)
             {
@@ -2092,7 +2096,8 @@ public sealed class FletchKernelIntegrationTests : IDisposable
                 UseProxy = true,
                 Proxy = new WebProxy($"http://127.0.0.1:{mixedPort}"),
                 ConnectTimeout = TimeSpan.FromSeconds(5)
-            }, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(5) };
+            }, disposeHandler: true)
+            { Timeout = TimeSpan.FromSeconds(5) };
             var body = await http.GetStringAsync($"http://smart-halfdead.example:{httpPort}/echo", cts.Token);
             Assert.Equal("fletch-rust-kernel-ok", body);
         }

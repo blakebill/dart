@@ -177,8 +177,8 @@ public sealed partial class DnsView : LivePollingPageBase {
         private readonly BadgeSlot _srcBadge = new(), _typeBadge = new();
         private readonly HyperlinkButton _domainBtn = new() { Padding = new(0), FontSize = 13, FontWeight = FontWeights.SemiBold };
         private readonly TextBlock _domainText = new() {
-                FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis
-            },
+            FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis
+        },
             _meta = Txt(size: 11.5, subtle: true, ellipsis: true),
             _answer = Align(Txt(size: 12, mono: true, ellipsis: true), HAlign.Right),
             _latency = Align(Txt(size: 11, subtle: true, mono: true), HAlign.Right);
@@ -201,10 +201,18 @@ public sealed partial class DnsView : LivePollingPageBase {
             if (_boundKey == key && ReferenceEquals(_item, item)) return;
             (_item, _boundKey) = (item, key);
             var (lbl, tone) = item.Source.Trim().ToLowerInvariant() switch {
-                "fake-ip" or "fakeip" => ("FAKE-IP", "teal"), "suppressed" => (en ? "SKIP" : "已拦截", "neutral"),
-                "cache" => ("CACHE", "pass"), "hosts" => ("HOSTS", "indigo"), "direct" => ("DIRECT", "pass"),
-                "proxy-server" or "proxy-policy" => ("NODE", "accent"), "policy" => ("POLICY", "accent"),
-                "fallback" => ("FALLBACK", "warn"), "system" => ("SYSTEM", "neutral"), "error" => ("ERROR", "fail"), _ => ("DNS", "accent") };
+                "fake-ip" or "fakeip" => ("FAKE-IP", "teal"),
+                "suppressed" => (en ? "SKIP" : "已拦截", "neutral"),
+                "cache" => ("CACHE", "pass"),
+                "hosts" => ("HOSTS", "indigo"),
+                "direct" => ("DIRECT", "pass"),
+                "proxy-server" or "proxy-policy" => ("NODE", "accent"),
+                "policy" => ("POLICY", "accent"),
+                "fallback" => ("FALLBACK", "warn"),
+                "system" => ("SYSTEM", "neutral"),
+                "error" => ("ERROR", "fail"),
+                _ => ("DNS", "accent")
+            };
             _srcBadge.Set(lbl, tone);
             var qt = string.IsNullOrWhiteSpace(item.Qtype) ? "A" : item.Qtype.ToUpperInvariant();
             _typeBadge.Set(qt, qt switch { "AAAA" => "teal", "HTTPS" or "SVCB" => "warn", "HOST" => "neutral", _ => "indigo" });

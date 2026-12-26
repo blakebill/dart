@@ -8,11 +8,11 @@ using Dart.Core.Services;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
+using static Dart.Core.Models.AppConstants;
+using static Dart.Core.Models.Rt;
 using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using Fu = Dart.Core.Storage.FileUtils;
 using Pgn = Dart.Core.Parsers.PolicyGroupNormalizer;
-using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
@@ -151,8 +151,7 @@ public sealed partial class DartController {
                     TrafficUpdated?.Invoke(sample);
                     if (!ShouldStreamTrafficNow(Environment.TickCount64)) Try(sCts.Cancel);
                 }, sCts.Token));
-            } catch (OperationCanceledException) when (!tok.IsCancellationRequested) { }
-            finally {
+            } catch (OperationCanceledException) when (!tok.IsCancellationRequested) { } finally {
                 Interlocked.CompareExchange(ref _activeTrafficCts, null, sCts);
                 if (_isDeepSleep && !tok.IsCancellationRequested && !ShouldStreamTrafficNow(Environment.TickCount64)) {
                     Connections.TrimForBackground();
@@ -336,12 +335,9 @@ public sealed partial class DartController {
                     var (dueSubs, dueCrs) = Store.GetDueAutoUpdateTargets(NowMs());
                     hadWork = dueSubs.Count > 0 || dueCrs.Count > 0;
                     foreach (var (subId, subName) in dueSubs)
-                        try { await RefreshSubscriptionAsync(subId, tok); }
-                        catch (Exception ex) { Log($"Auto-update '{subName}' failed: {Toolbox.RedactForExport(ex.Message)}"); }
+                        try { await RefreshSubscriptionAsync(subId, tok); } catch (Exception ex) { Log($"Auto-update '{subName}' failed: {Toolbox.RedactForExport(ex.Message)}"); }
                     foreach (var crsId in dueCrs) await TryAsync(() => RefreshRemoteRuleSetAsync(crsId, tok));
-                } catch (OperationCanceledException) when (tok.IsCancellationRequested) { break; }
-                catch (Exception ex) { Log($"Background auto-updater error: {Toolbox.RedactForExport(ex.Message)}"); }
-                finally { if (hadWork) TrimIfDeepSleep(true); }
+                } catch (OperationCanceledException) when (tok.IsCancellationRequested) { break; } catch (Exception ex) { Log($"Background auto-updater error: {Toolbox.RedactForExport(ex.Message)}"); } finally { if (hadWork) TrimIfDeepSleep(true); }
             }
         }));
         _ = Task.Run(() => TryAsync(async () => {
@@ -399,8 +395,7 @@ public sealed partial class DartController {
                     Log($"Auto-recovery attempt {attempt}/3 succeeded.");
                     RaiseToast(Msg("Core recovered automatically.", "内核已自动恢复运行。"), false);
                 }, ct: Operations.ShutdownToken);
-            } catch (OperationCanceledException) { }
-            catch (Exception ex) {
+            } catch (OperationCanceledException) { } catch (Exception ex) {
                 _runtime.CoreIntended = false;
                 RuntimeState = CoreRuntimeState.Faulted;
                 _applyTracker.SetState(RuntimeConsistencyState.RecoveryRequired, ex.Message);

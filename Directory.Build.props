@@ -10,8 +10,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <WarningsAsErrors>$(WarningsAsErrors);CS0108;CS0114;CS0162;CS0219;CS1998;CS4014;CA2012</WarningsAsErrors>
     <Deterministic>true</Deterministic>
     <NeutralLanguage>zh-CN</NeutralLanguage>
-    <CodePage>65001</CodePage>
   </PropertyGroup>
 </Project>

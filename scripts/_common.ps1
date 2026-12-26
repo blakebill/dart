@@ -133,7 +133,7 @@ function Invoke-DartGitHubJson {
     } catch {
         $statusCode = $null
         if ($_.Exception.Response) {
-            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { }
+            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { Write-Verbose "Unable to read HTTP status code: $($_.Exception.Message)" }
         }
         $isAuthScopeErr = ($statusCode -in @(401, 403, 404)) -or ($_.Exception.Message -match '\b(401|403|404)\b')
         if ($Headers.ContainsKey("Authorization") -and $isAuthScopeErr) {
@@ -167,7 +167,9 @@ function Get-DartReleaseAssetSha256 {
                         }
                     }
                 }
-            } catch { }
+            } catch {
+                Write-Verbose "Failed to parse checksums from $($sumsAsset.name): $($_.Exception.Message)"
+            }
         }
     }
     if ($AllowMissing) { return $null }
@@ -187,6 +189,7 @@ function Test-IsRetiredDartComponent {
 }
 
 function Update-DartBinManifest {
+    [CmdletBinding(SupportsShouldProcess)]
     param(
         [Parameter(Mandatory = $true)][string]$BinDir,
         [Parameter(Mandatory = $true)][object[]]$NewComponents,
@@ -248,5 +251,7 @@ function Update-DartBinManifest {
         components = $mergedComponents
         files = $fileEntries
     } | ConvertTo-Json -Depth 6) -replace "`r`n", "`n") + "`n"
-    [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
+    if ($PSCmdlet.ShouldProcess($manifestPath, "Write binary manifest")) {
+        [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
+    }
 }

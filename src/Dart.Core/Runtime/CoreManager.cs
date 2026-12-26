@@ -9,11 +9,11 @@ using System.Text.RegularExpressions;
 using Dart.Core.Models;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
-using Fu = Dart.Core.Storage.FileUtils;
-using Jc = Dart.Core.Serialization.DartJsonContext;
 using static System.IO.Path;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
+using Fu = Dart.Core.Storage.FileUtils;
+using Jc = Dart.Core.Serialization.DartJsonContext;
 
 namespace Dart.Core.Runtime;
 
@@ -27,7 +27,8 @@ public sealed partial class CoreManager : IDisposable {
     private Process? _process; private nint _jobHandle; private volatile bool _runningViaHelper;
     private Action<string>? _helperLineHandler; private Action<int>? _helperExitHandler;
     private string? _cachedBinaryPath; private volatile CachedVersionEntry? _cachedVersion;
-    public string RuntimeDirectory { get; } public bool IsRunningViaHelper => _runningViaHelper;
+    public string RuntimeDirectory { get; }
+    public bool IsRunningViaHelper => _runningViaHelper;
     public string CoreDataDirectory => Combine(RuntimeDirectory, "core"); public string FletchDirectory => Combine(RuntimeDirectory, "fletch");
     public string FletchVersionMarkerPath => Combine(FletchDirectory, "fletch-version.txt");
     public string FletchPreviousBinaryPath => Combine(FletchDirectory, FletchBinaryName + ".prev");
@@ -35,7 +36,9 @@ public sealed partial class CoreManager : IDisposable {
     public string FletchGeoDataPath => Combine(CoreDataDirectory, FletchGeoDataFileName);
     public string FletchPreviousGeoDataPath => Combine(CoreDataDirectory, FletchGeoDataFileName + ".prev");
     public string ConfigYamlPath => Combine(CoreDataDirectory, "config.yaml");
-    public string BundledBinDirectory { get; } public string ClashApiSecret { get; } public bool IsRunning => ProcessId.HasValue;
+    public string BundledBinDirectory { get; }
+    public string ClashApiSecret { get; }
+    public bool IsRunning => ProcessId.HasValue;
     public event Action<LogEntry>? LogAdded; public event Action<int>? UnexpectedExit;
     [GeneratedRegex(@"\x1b\[[0-9;]*[A-Za-z]")] private static partial Regex AnsiRegex();
     [GeneratedRegex(@"(?:Fletch|version)\s+v?(\S+)|\bv?(\d+\.\d+\.\d+(?:[-.\w]*)?)", RegexOptions.IgnoreCase)]
@@ -96,9 +99,11 @@ public sealed partial class CoreManager : IDisposable {
             }
     });
     private static ProcessStartInfo MakePsi(string file, string workDir, string? safePaths, bool redirectIn, IEnumerable<string>? args = null) {
-        var psi = new ProcessStartInfo { FileName = file, WorkingDirectory = workDir, CreateNoWindow = true, UseShellExecute = false,
+        var psi = new ProcessStartInfo {
+            FileName = file, WorkingDirectory = workDir, CreateNoWindow = true, UseShellExecute = false,
             RedirectStandardInput = redirectIn, RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardOutputEncoding = Utf8, StandardErrorEncoding = Utf8 };
+            StandardOutputEncoding = Utf8, StandardErrorEncoding = Utf8
+        };
         if (safePaths != null) psi.Environment["SAFE_PATHS"] = safePaths;
         if (args != null) foreach (var a in args) psi.ArgumentList.Add(a); return psi;
     }
@@ -125,8 +130,7 @@ public sealed partial class CoreManager : IDisposable {
         _tunHelper.ShutdownSync(); Process? p; lock (_procLock) { p = _process; _process = null; }
         if (p == null) return;
         Try(() => {
-            if (!p.HasExited && p.StartInfo.RedirectStandardInput) Try(() =>
-                { p.StandardInput.WriteLine("QUIT"); p.StandardInput.Flush(); p.StandardInput.Close(); p.WaitForExit(350); });
+            if (!p.HasExited && p.StartInfo.RedirectStandardInput) Try(() => { p.StandardInput.WriteLine("QUIT"); p.StandardInput.Flush(); p.StandardInput.Close(); p.WaitForExit(350); });
             if (!p.HasExited) p.Kill();
         }); Try(p.Dispose);
     }
@@ -295,8 +299,7 @@ public sealed partial class CoreManager : IDisposable {
         : Ascii.EqualsIgnoreCase(l, "warn"u8) || Ascii.EqualsIgnoreCase(l, "warning"u8) ? "warning"
         : Ascii.EqualsIgnoreCase(l, "debug"u8) || Ascii.EqualsIgnoreCase(l, "trace"u8) ? "debug" : "info";
 
-    private void NotifyUnexpectedExit(string label, int code)
-        { AppendLog($"[gui] {label} exited unexpectedly (code {code})."); UnexpectedExit?.Invoke(code); }
+    private void NotifyUnexpectedExit(string label, int code) { AppendLog($"[gui] {label} exited unexpectedly (code {code})."); UnexpectedExit?.Invoke(code); }
     public async Task StartAsync(string yamlContent, int mixedPort, int clashApiPort, bool enableTun,
         ClashApiClient apiClient, CancellationToken ct = default) {
         var (lang, isEn) = (_store.CurrentLanguage, EqIc(_store.CurrentLanguage, "en"));
@@ -325,8 +328,7 @@ public sealed partial class CoreManager : IDisposable {
             if (!json && clean.Contains("Start Tun interface timeout", IC)) Volatile.Write(ref tunRetrying, 1);
             if (json ? EqIc(evt, "fatal") : IsFatalStartupLine(clean, enableTun))
                 Interlocked.CompareExchange(ref fatalErr, disp, null);
-            if (enableTun && (json ? EqIc(evt, "tun_ready") : clean.Contains("[TUN]", IC) && clean.Contains("Tun adapter listening at:", IC)))
-                { Volatile.Write(ref tunRetrying, 0); Volatile.Write(ref tunLogReady, 1); }
+            if (enableTun && (json ? EqIc(evt, "tun_ready") : clean.Contains("[TUN]", IC) && clean.Contains("Tun adapter listening at:", IC))) { Volatile.Write(ref tunRetrying, 0); Volatile.Write(ref tunLogReady, 1); }
         }
         if (enableTun) {
             Volatile.Write(ref _helperLineHandler, HandleLine);
@@ -337,9 +339,11 @@ public sealed partial class CoreManager : IDisposable {
             _runningViaHelper = true;
             try {
                 var st = _store.GetSettings();
-                await CA(_tunHelper.StartCoreAsync(new() { BinPath = bin, ConfigYamlPath = ConfigYamlPath,
+                await CA(_tunHelper.StartCoreAsync(new() {
+                    BinPath = bin, ConfigYamlPath = ConfigYamlPath,
                     CoreDataDirectory = CoreDataDirectory, RuntimeDirectory = RuntimeDirectory, EnableTun = true,
-                    BypassCidrs = st.TunAutoRoute ? st.TunBypassCidrs : [] }, ct));
+                    BypassCidrs = st.TunAutoRoute ? st.TunBypassCidrs : []
+                }, ct));
             } catch { await CA(StopAsync()); throw; }
         } else {
             var proc = SpawnCoreProcess(bin, ConfigYamlPath, CoreDataDirectory, BuildSafePaths(), _jobHandle, HandleLine,
@@ -411,16 +415,22 @@ public sealed partial class CoreManager : IDisposable {
         if (wasHelper) TunAdapterService.FlushDnsAndNotifyBrowsers(true);
     }
     private void AppendStructuredLog(DateTimeOffset ts, string level, string line) {
-        var entry = new LogEntry { Sequence = Interlocked.Increment(ref _logSeq), Timestamp = ts, Level = level,
-            Line = line.Length <= 2048 ? line : line[..2048] };
-        lock (_logLock) { _logs[(_logHead + _logCount) % MaxLogs] = entry;
-            if (_logCount < MaxLogs) _logCount++; else _logHead = (_logHead + 1) % MaxLogs; }
+        var entry = new LogEntry {
+            Sequence = Interlocked.Increment(ref _logSeq), Timestamp = ts, Level = level,
+            Line = line.Length <= 2048 ? line : line[..2048]
+        };
+        lock (_logLock) {
+            _logs[(_logHead + _logCount) % MaxLogs] = entry;
+            if (_logCount < MaxLogs) _logCount++; else _logHead = (_logHead + 1) % MaxLogs;
+        }
         LogAdded?.Invoke(entry);
     }
-    public List<LogEntry> GetRecentLogs() { lock (_logLock) {
-        var res = new List<LogEntry>(_logCount);
-        for (var i = 0; i < _logCount; i++) res.Add(_logs[(_logHead + i) % MaxLogs]); return res;
-    } }
+    public List<LogEntry> GetRecentLogs() {
+        lock (_logLock) {
+            var res = new List<LogEntry>(_logCount);
+            for (var i = 0; i < _logCount; i++) res.Add(_logs[(_logHead + i) % MaxLogs]); return res;
+        }
+    }
     internal static string DetectLogLevel(string line) =>
         line.Contains("level=error", IC) || line.Contains("level=fatal", IC) || line.Contains("panic:", IC)
         || line.Contains("exited unexpectedly", IC) || line.Contains(" error", IC) ? "error"
@@ -458,6 +468,8 @@ public sealed partial class CoreManager : IDisposable {
             File.WriteAllText(marker, "1\n");
         });
     }
-    public void Dispose() { StopAsync().GetAwaiter().GetResult(); _tunHelper.Dispose();
-        if (Interlocked.Exchange(ref _jobHandle, 0) is not 0 and var job) Win32Native.CloseHandle(job); }
+    public void Dispose() {
+        StopAsync().GetAwaiter().GetResult(); _tunHelper.Dispose();
+        if (Interlocked.Exchange(ref _jobHandle, 0) is not 0 and var job) Win32Native.CloseHandle(job);
+    }
 }

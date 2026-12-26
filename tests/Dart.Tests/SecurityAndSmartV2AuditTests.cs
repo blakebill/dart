@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -121,6 +122,252 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.False(ElevatedTunHelperServer.IsAllowedStagedServiceFile("..\\Dart.exe"));
         Assert.False(ElevatedTunHelperServer.IsAllowedStagedServiceFile("sub/Dart.Core.dll"));
         Assert.False(ElevatedTunHelperServer.IsAllowedStagedServiceFile(""));
+    }
+
+    [Fact]
+    public async Task ElevatedTunHelper_RejectsProtectedServiceAndSystemRoots_AndInvokesImpersonationScope()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var restrictedDirs = new[]
+        {
+            ElevatedTunHelperServer.ProtectedServiceDirectory,
+            ElevatedTunHelperServer.ProtectedServiceWorkDirectory,
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        }.Where(static p => !string.IsNullOrWhiteSpace(p)).ToArray();
+
+        Assert.NotEmpty(restrictedDirs);
+        Assert.False(ElevatedTunHelperServer.IsRestrictedClientDataPath(_tempDir));
+
+        var rtDir = Path.Combine(_tempDir, "rt");
+        var coreDir = Path.Combine(rtDir, "core");
+        var pinnedDir = Path.Combine(_tempDir, "pinned");
+        Directory.CreateDirectory(coreDir);
+        Directory.CreateDirectory(pinnedDir);
+        var pinnedBin = Path.Combine(pinnedDir, AppConstants.FletchBinaryName);
+        var validCfg = Path.Combine(coreDir, "config.yaml");
+        await File.WriteAllTextAsync(pinnedBin, "stub");
+        await File.WriteAllTextAsync(validCfg, "mixed-port: 27890\nmode: rule\n");
+
+        foreach (var restricted in restrictedDirs)
+        {
+            Assert.True(ElevatedTunHelperServer.IsRestrictedClientDataPath(restricted), $"Expected restricted root: {restricted}");
+            var nestedCfg = Path.Combine(restricted, "config.yaml");
+            Assert.True(ElevatedTunHelperServer.IsRestrictedClientDataPath(nestedCfg), $"Expected restricted file: {nestedCfg}");
+
+            var req = new TunHelperStartRequest
+            {
+                BinPath = pinnedBin,
+                ConfigYamlPath = nestedCfg,
+                CoreDataDirectory = restricted,
+                RuntimeDirectory = rtDir,
+                EnableTun = true
+            };
+            Assert.False(ElevatedTunHelperServer.ValidateStartRequest(req, pinnedBin, out var err));
+            Assert.Contains("protected service or system", err, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Verify impersonation scope delegate is invoked for validation, config read, and file copy, and fails closed
+        var scopeCalls = 0;
+        Action<Action> trackingScope = action => { scopeCalls++; action(); };
+        var validReq = new TunHelperStartRequest
+        {
+            BinPath = pinnedBin,
+            ConfigYamlPath = validCfg,
+            CoreDataDirectory = coreDir,
+            RuntimeDirectory = rtDir,
+            EnableTun = true
+        };
+        Assert.True(ElevatedTunHelperServer.ValidateStartRequest(validReq, pinnedBin, trackingScope, out var okErr), okErr);
+        Assert.Equal(1, scopeCalls);
+
+        var (readText, readErr) = await ElevatedTunHelperServer.ReadValidatedRegularFileTextAsync(
+            validCfg, 1024 * 1024, CancellationToken.None, trackingScope);
+        Assert.Null(readErr);
+        Assert.Contains("mixed-port: 27890", readText);
+        Assert.Equal(2, scopeCalls);
+
+        var copyDst = Path.Combine(pinnedDir, "copied.yaml");
+        Assert.True(ElevatedTunHelperServer.CopyRegularFileNoReparseAtomic(validCfg, copyDst, runAsClient: trackingScope));
+        Assert.Equal(3, scopeCalls);
+
+        Action<Action> denyScope = _ => throw new UnauthorizedAccessException("Impersonation denied");
+        Assert.False(ElevatedTunHelperServer.ValidateStartRequest(validReq, pinnedBin, denyScope, out var denyErr));
+        Assert.Contains("Impersonation denied", denyErr, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            ElevatedTunHelperServer.ReadValidatedRegularFileTextAsync(validCfg, 1024 * 1024, CancellationToken.None, denyScope));
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            ElevatedTunHelperServer.CopyRegularFileNoReparseAtomic(validCfg, copyDst, runAsClient: denyScope));
+    }
+
+    [Fact]
+    public async Task ElevatedTunHelper_PipeCommands_RequireImpersonationAndEnforceClientFileAcls()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var identity = WindowsIdentity.GetCurrent();
+        var currentUser = identity.User;
+        Assert.NotNull(currentUser);
+        var currentSid = currentUser!.Value;
+
+        var rtDir = Path.Combine(_tempDir, "imp-rt");
+        var coreDir = Path.Combine(rtDir, "core");
+        var providersDir = Path.Combine(coreDir, "providers");
+        var pinnedDir = Path.Combine(_tempDir, "imp-pinned");
+        Directory.CreateDirectory(providersDir);
+        Directory.CreateDirectory(pinnedDir);
+
+        var pinnedBin = Path.Combine(pinnedDir, AppConstants.FletchBinaryName);
+        var cfgPath = Path.Combine(coreDir, "config.yaml");
+        var geoPath = Path.Combine(coreDir, AppConstants.FletchGeoDataFileName);
+        var providerPath = Path.Combine(providersDir, "local.yaml");
+        var workDir = Path.Combine(pinnedDir, "workdir");
+        var syncedCfg = Path.Combine(workDir, "config.yaml");
+        var syncedGeo = Path.Combine(workDir, AppConstants.FletchGeoDataFileName);
+        var syncedProvider = Path.Combine(workDir, "providers", "local.yaml");
+
+        await File.WriteAllTextAsync(pinnedBin, "stub");
+        await File.WriteAllTextAsync(cfgPath, """
+            mixed-port: 27890
+            mode: rule
+            proxy-providers:
+              local:
+                type: file
+                path: ./providers/local.yaml
+            """);
+        await File.WriteAllTextAsync(geoPath, "fgd-test-payload");
+        await File.WriteAllTextAsync(providerPath, "proxies: []\n");
+
+        static string EncodeReq(string bin, string cfg, string cDir, string rDir) =>
+            Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(
+                new TunHelperStartRequest
+                {
+                    BinPath = bin,
+                    ConfigYamlPath = cfg,
+                    CoreDataDirectory = cDir,
+                    RuntimeDirectory = rDir,
+                    EnableTun = true
+                },
+                DartJsonContext.Compact.TunHelperStartRequest));
+
+        var reqB64 = EncodeReq(pinnedBin, cfgPath, coreDir, rtDir);
+        var geoDirB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(coreDir));
+
+        async Task RunPipeSessionAsync(TokenImpersonationLevel level, Func<StreamWriter, StreamReader, Task> clientBody)
+        {
+            var pipeName = $"DartTunImpTest_{Guid.NewGuid():N}";
+            using var server = new NamedPipeServerStream(
+                pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            var serverTask = Task.Run(async () =>
+            {
+                using var cts = new CancellationTokenSource(8000);
+                await server.WaitForConnectionAsync(cts.Token);
+                return await ElevatedTunHelperServer.ServeConnectedClientAsync(
+                    server, null, currentSid, 0, new Lock(), () => null, _ => { }, () => Task.CompletedTask,
+                    cts.Token, pinnedCorePath: pinnedBin);
+            });
+
+            using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous, level);
+            await client.ConnectAsync(5000);
+            using var writer = new StreamWriter(client, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+            using var reader = new StreamReader(client, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+
+            await clientBody(writer, reader);
+            await serverTask;
+        }
+
+        // 1. Identification-level client must fail closed on all file-reading commands
+        await RunPipeSessionAsync(TokenImpersonationLevel.Identification, async (writer, reader) =>
+        {
+            await writer.WriteLineAsync("SYNC_CONFIG " + reqB64);
+            Assert.StartsWith("ERR ", await reader.ReadLineAsync() ?? "");
+            Assert.False(File.Exists(syncedCfg));
+
+            await writer.WriteLineAsync("SYNC_GEODATA " + geoDirB64);
+            Assert.StartsWith("ERR ", await reader.ReadLineAsync() ?? "");
+            Assert.False(File.Exists(syncedGeo));
+
+            await writer.WriteLineAsync("RELOAD " + reqB64);
+            Assert.StartsWith("ERR ", await reader.ReadLineAsync() ?? "");
+
+            await writer.WriteLineAsync("START " + reqB64);
+            Assert.StartsWith("ERR ", await reader.ReadLineAsync() ?? "");
+
+            await writer.WriteLineAsync("QUIT");
+            Assert.Equal("BYE", await reader.ReadLineAsync());
+        });
+
+        // 2. Anonymous-level client must fail closed
+        await RunPipeSessionAsync(TokenImpersonationLevel.Anonymous, async (writer, reader) =>
+        {
+            await writer.WriteLineAsync("SYNC_CONFIG " + reqB64);
+            Assert.StartsWith("ERR ", await reader.ReadLineAsync() ?? "");
+            Assert.False(File.Exists(syncedCfg));
+        });
+
+        // 3. Impersonation-level client enforces ACLs (access denied on unreadable files) and rejects system roots
+        var denyReadRule = new FileSystemAccessRule(currentUser, FileSystemRights.ReadData, AccessControlType.Deny);
+        void SetDenyRead(string path, bool deny)
+        {
+            var fi = new FileInfo(path);
+            var sec = fi.GetAccessControl();
+            if (deny) sec.AddAccessRule(denyReadRule);
+            else sec.RemoveAccessRule(denyReadRule);
+            fi.SetAccessControl(sec);
+        }
+
+        SetDenyRead(cfgPath, true);
+        SetDenyRead(geoPath, true);
+        SetDenyRead(providerPath, true);
+        try
+        {
+            await RunPipeSessionAsync(TokenImpersonationLevel.Impersonation, async (writer, reader) =>
+            {
+                // System/service roots must be rejected for SYNC_GEODATA
+                var winDirB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(Environment.GetFolderPath(Environment.SpecialFolder.Windows)));
+                await writer.WriteLineAsync("SYNC_GEODATA " + winDirB64);
+                Assert.StartsWith("ERR ", await reader.ReadLineAsync() ?? "");
+
+                // Unreadable config.yaml must fail with Win32 error 5 (ERROR_ACCESS_DENIED) and not stage workdir\config.yaml
+                await writer.WriteLineAsync("SYNC_CONFIG " + reqB64);
+                var cfgDeniedReply = await reader.ReadLineAsync() ?? "";
+                Assert.StartsWith("ERR ", cfgDeniedReply);
+                Assert.Contains("Win32 error 5", cfgDeniedReply, StringComparison.OrdinalIgnoreCase);
+                Assert.False(File.Exists(syncedCfg));
+
+                // Unreadable GeoData file must not be staged into workdir
+                await writer.WriteLineAsync("SYNC_GEODATA " + geoDirB64);
+                Assert.Equal("OK", await reader.ReadLineAsync());
+                Assert.False(File.Exists(syncedGeo));
+
+                // Readable config.yaml with unreadable provider file must stage config.yaml but NOT the unreadable provider file
+                SetDenyRead(cfgPath, false);
+                await writer.WriteLineAsync("SYNC_CONFIG " + reqB64);
+                Assert.Equal("OK", await reader.ReadLineAsync());
+                Assert.True(File.Exists(syncedCfg));
+                Assert.False(File.Exists(syncedProvider));
+                Assert.False(File.Exists(syncedGeo));
+
+                // Once all source files are readable by the client, SYNC_CONFIG stages config, GeoData, and provider files
+                SetDenyRead(geoPath, false);
+                SetDenyRead(providerPath, false);
+                await writer.WriteLineAsync("SYNC_CONFIG " + reqB64);
+                Assert.Equal("OK", await reader.ReadLineAsync());
+                Assert.True(File.Exists(syncedGeo));
+                Assert.True(File.Exists(syncedProvider));
+
+                await writer.WriteLineAsync("QUIT");
+                Assert.Equal("BYE", await reader.ReadLineAsync());
+            });
+        }
+        finally
+        {
+            try { SetDenyRead(cfgPath, false); } catch { }
+            try { SetDenyRead(geoPath, false); } catch { }
+            try { SetDenyRead(providerPath, false); } catch { }
+        }
     }
 
     [Fact]
@@ -1619,7 +1866,8 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
                 {
                     errors[idx] = ex;
                 }
-            }) { IsBackground = true };
+            })
+            { IsBackground = true };
             threads[t].Start();
         }
         startGate.Set();

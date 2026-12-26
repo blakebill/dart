@@ -5,11 +5,11 @@ using System.Security.Principal;
 using System.Text.Json;
 using Dart.Core.Models;
 using Dart.Core.SystemIntegration;
+using static System.IO.Path;
+using static Dart.Core.Models.Rt;
 using Fu = Dart.Core.Storage.FileUtils;
 using Jc = Dart.Core.Serialization.DartJsonContext;
 using Srv = Dart.Core.Runtime.ElevatedTunHelperServer;
-using static System.IO.Path;
-using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
@@ -54,7 +54,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
             }
             var client = new NamedPipeClientStream(
                 ".", Srv.BuildServicePipeName(sid), PipeDirection.InOut,
-                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Impersonation);
             var sw = Stopwatch.StartNew();
             Exception? lastErr = null;
             var tryN = 0;

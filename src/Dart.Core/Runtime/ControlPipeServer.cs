@@ -7,10 +7,10 @@ using Dart.Core.Parsers;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
-using Jc = Dart.Core.Serialization.DartJsonContext;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.ControlConstants;
 using static Dart.Core.Models.Rt;
+using Jc = Dart.Core.Serialization.DartJsonContext;
 
 namespace Dart.Core.Runtime;
 
@@ -188,8 +188,7 @@ internal sealed class ControlPipeServer(
                     }
                 }
                 ControlRpcRequest? req;
-                try { req = JsonSerializer.Deserialize(lineBytes, Jc.Default.ControlRpcRequest); }
-                catch (Exception ex) {
+                try { req = JsonSerializer.Deserialize(lineBytes, Jc.Default.ControlRpcRequest); } catch (Exception ex) {
                     await CA(WriteResponseAsync(stream, Fail("", "invalid_json", $"Malformed JSON request: {ex.Message}"), ct));
                     continue;
                 }
@@ -203,9 +202,7 @@ internal sealed class ControlPipeServer(
                 await CA(WriteResponseAsync(stream, resp, ct));
                 if (resp.ShuttingDown) break;
             }
-        } catch (OperationCanceledException) { }
-        catch (IOException) { }
-        finally { host.TrimIfDeepSleep(true); }
+        } catch (OperationCanceledException) { } catch (IOException) { } finally { host.TrimIfDeepSleep(true); }
     }
 
     private static Task WriteResponseAsync(Stream stream, ControlRpcResponse resp, CancellationToken ct) =>
@@ -509,7 +506,11 @@ internal sealed class ControlPipeServer(
         var target = p.Node?.Trim();
         if (Blank(target)) throw new ArgumentException("Target node or group name is required.");
         var canonical = target.ToLowerInvariant() switch {
-            "auto" => AutoGroup, "smart" => SmartGroup, "fallback" => FallbackGroup, "direct" => "DIRECT", "reject" => "REJECT",
+            "auto" => AutoGroup,
+            "smart" => SmartGroup,
+            "fallback" => FallbackGroup,
+            "direct" => "DIRECT",
+            "reject" => "REJECT",
             _ => target
         };
         if (HasText(p.Group) && !Eq(p.Group.Trim(), ProxyGroup)) {

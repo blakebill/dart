@@ -9,12 +9,12 @@ using Dart.Core.Services;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
+using static Dart.Core.Models.AppConstants;
+using static Dart.Core.Models.Rt;
 using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using Fu = Dart.Core.Storage.FileUtils;
 using Jc = Dart.Core.Serialization.DartJsonContext;
 using Pgn = Dart.Core.Parsers.PolicyGroupNormalizer;
-using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
@@ -388,17 +388,29 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     }
 
     internal static string FormatRuntimeState(CoreRuntimeState state) => state switch {
-        CoreRuntimeState.Stopped => "stopped", CoreRuntimeState.Starting => "starting", CoreRuntimeState.Running => "running",
-        CoreRuntimeState.Reloading => "reloading", CoreRuntimeState.Restarting => "restarting", CoreRuntimeState.Stopping => "stopping",
-        CoreRuntimeState.Recovering => "recovering", CoreRuntimeState.Faulted => "faulted", _ => "stopped"
+        CoreRuntimeState.Stopped => "stopped",
+        CoreRuntimeState.Starting => "starting",
+        CoreRuntimeState.Running => "running",
+        CoreRuntimeState.Reloading => "reloading",
+        CoreRuntimeState.Restarting => "restarting",
+        CoreRuntimeState.Stopping => "stopping",
+        CoreRuntimeState.Recovering => "recovering",
+        CoreRuntimeState.Faulted => "faulted",
+        _ => "stopped"
     };
     internal static string FormatConsistencyState(RuntimeConsistencyState state) => state switch {
-        RuntimeConsistencyState.Synced => "synced", RuntimeConsistencyState.Applying => "applying",
-        RuntimeConsistencyState.SavedPendingStart => "saved-pending-start", RuntimeConsistencyState.SavedNotApplied => "saved-not-applied",
-        RuntimeConsistencyState.RolledBack => "rolled-back", RuntimeConsistencyState.RecoveryRequired => "recovery-required", _ => "unknown"
+        RuntimeConsistencyState.Synced => "synced",
+        RuntimeConsistencyState.Applying => "applying",
+        RuntimeConsistencyState.SavedPendingStart => "saved-pending-start",
+        RuntimeConsistencyState.SavedNotApplied => "saved-not-applied",
+        RuntimeConsistencyState.RolledBack => "rolled-back",
+        RuntimeConsistencyState.RecoveryRequired => "recovery-required",
+        _ => "unknown"
     };
     internal static string FormatRecoveryHealthState(RecoveryHealthState state) => state switch {
-        RecoveryHealthState.RecoveryRequired => "recovery-required", RecoveryHealthState.Unknown => "unknown", _ => "healthy"
+        RecoveryHealthState.RecoveryRequired => "recovery-required",
+        RecoveryHealthState.Unknown => "unknown",
+        _ => "healthy"
     };
     private (RuntimeConsistencyState State, string? Message) CombineConsistency(
         RuntimeConsistencyState applyState, string? applyMsg, RecoveryStateSnapshot rec) {
@@ -503,8 +515,7 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
         var (owned, restore) = Store.GetSystemProxyOwnership();
         if (!string.IsNullOrEmpty(owned)) {
             var restored = false;
-            try { restored = await CA(SystemProxy.DisableIfOursAsync(owned, restore, true)); }
-            catch {
+            try { restored = await CA(SystemProxy.DisableIfOursAsync(owned, restore, true)); } catch {
                 SystemProxy.RestoreSyncIfOursEmergency(clearStoreOwnership: true);
                 restored = !SystemProxy.HasPendingUnrestoredOwnership;
             }

@@ -2,8 +2,8 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
-using Dart.Core.Serialization;
 using Dart.Core.Runtime;
+using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
@@ -173,8 +173,7 @@ public sealed class SubscriptionNodeService(
         } catch (OperationSupersededException) {
             if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedObjectGeneration) _history.Save(rollback);
             throw;
-        } catch (OperationCanceledException) when (_runtime.ShuttingDown) { throw; }
-        catch (Exception primaryEx) {
+        } catch (OperationCanceledException) when (_runtime.ShuttingDown) { throw; } catch (Exception primaryEx) {
             var rolledBack = _store.TryRollbackSubscriptionContent(
                 id, expectedObjectGeneration, expectedCommittedContentRevision, rollback, out _);
             if (!rolledBack) { RaiseStateChanged(); throw; }

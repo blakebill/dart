@@ -121,8 +121,10 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         var (sortDrop, syncSort) = CreateLocalizedRadioDropDown("ConnSortGroup", SortOpts, "time",
             v => { _sortBy = v; ReapplyCurrentSnapshot(); });
         var outboundLbl = Txt(size: 12.5, ellipsis: true);
-        var outboundDrop = new DropDownButton { Height = 32, MinHeight = 32, MaxWidth = 160, CornerRadius = new(6),
-            Padding = new(9, 0, 9, 0), VerticalAlignment = VAlign.Center, Content = outboundLbl, Flyout = _outboundMenu };
+        var outboundDrop = new DropDownButton {
+            Height = 32, MinHeight = 32, MaxWidth = 160, CornerRadius = new(6),
+            Padding = new(9, 0, 9, 0), VerticalAlignment = VAlign.Center, Content = outboundLbl, Flyout = _outboundMenu
+        };
         _outboundMenu.Opening += (_, _) => PopulateOutboundFilterFlyout();
         var sortDirBtn = MakeIconButton("\uE74B", out var sortDirIcon);
         sortDirBtn.Click += (_, _) => { _sortDesc = !_sortDesc; ReapplyCurrentSnapshot(); };
@@ -199,8 +201,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     private void OnStatCardClicked(ConnectionGroupStat stat) {
         SuppressFilterEvents = true;
         try {
-            if (_statsGroupBy == "outbound") { if (!string.IsNullOrEmpty(stat.Key) && stat.Key != "-") _outboundFilter = stat.Key; }
-            else if (!string.IsNullOrEmpty(stat.Key)) SearchBox.Text = stat.Key;
+            if (_statsGroupBy == "outbound") { if (!string.IsNullOrEmpty(stat.Key) && stat.Key != "-") _outboundFilter = stat.Key; } else if (!string.IsNullOrEmpty(stat.Key)) SearchBox.Text = stat.Key;
         } finally { SuppressFilterEvents = false; }
         SetViewModeVisual(stat.ActiveCount > 0 ? "live" : "closed", false); ReapplyCurrentSnapshot();
     }
@@ -239,7 +240,9 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             en ? $"Closed ({closed})" : $"已关闭 ({closed})", en ? "Statistics" : "统计排行"], null);
         KpiLabels[0].Text = _viewMode switch {
             "closed" => en ? "Filtered / Closed" : "筛选 / 已关闭",
-            "stats" => en ? "Groups / Matched" : "分组数 / 匹配连接", _ => en ? "Filtered / Active" : "筛选 / 活动连接" };
+            "stats" => en ? "Groups / Matched" : "分组数 / 匹配连接",
+            _ => en ? "Filtered / Active" : "筛选 / 活动连接"
+        };
         (KpiLabels[1].Text, KpiLabels[2].Text, KpiLabels[3].Text) = (en ? "TCP / UDP" : "TCP / UDP 会话",
             en ? "Download Speed / Total" : "实时 / 累计下载", en ? "Upload Speed / Total" : "实时 / 累计上传");
         (_kpiDownVal.Foreground, _kpiUpVal.Foreground) = (BrushOf(AccessibleSuccessColor()), BrushOf(AccessibleAccentColor()));
@@ -271,8 +274,10 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             Metadata = new() { Network = i % 2 == 0 ? "tcp" : "udp", Host = $"host{i}.example.com",
                 DestinationPort = "443", ProcessPath = @"C:\Windows\System32\curl.exe" } })];
         var closed = MockRows(10, "closed", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 5000);
-        ConnectionSnapshotView MakeSnap(long seq, int n, long ur, long dr) => new() { Sequence = seq, TotalConnections = n,
-            Up = 20_480, Down = 81_920, TotalUpRate = ur, TotalDownRate = dr, Rows = MockRows(n, "live", 0), ClosedRows = closed };
+        ConnectionSnapshotView MakeSnap(long seq, int n, long ur, long dr) => new() {
+            Sequence = seq, TotalConnections = n,
+            Up = 20_480, Down = 81_920, TotalUpRate = ur, TotalDownRate = dr, Rows = MockRows(n, "live", 0), ClosedRows = closed
+        };
         var shrunk = MakeSnap(102, 2, 512, 2048);
         ApplySnapshotToUi(MakeSnap(101, 10, 1024, 4096), false); await settleAsync();
         ApplySnapshotToUi(shrunk, false); await settleAsync();
@@ -441,8 +446,8 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         private readonly BadgeSlot _routeBadge = new(), _netBadge = new(), _closedBadge = new() { Visibility = Collapsed };
         private readonly HyperlinkButton _hostBtn = new() { Padding = new(0), FontSize = 13, FontWeight = FontWeights.SemiBold };
         private readonly TextBlock _hostText = new() {
-                FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis
-            },
+            FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis
+        },
             _durationText = Txt(size: 11, subtle: true, mono: true),
             _ruleText = Txt(size: 11.5, subtle: true, ellipsis: true),
             _chainText = Align(Txt(size: 12, ellipsis: true), HAlign.Right),
@@ -480,7 +485,10 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
                 (_lastDurSec, _lastTraffic, _boundHost) = (-1, (-1, -1, -1, -1, -1), ConnectionAnalytics.GetHostOrIp(conn));
                 var lang = en ? "en" : "zh";
                 var (rLbl, rTone) = ConnectionAnalytics.ClassifyRoute(conn) switch {
-                    "direct" => ("DIRECT", "pass"), "reject" => ("REJECT", "fail"), _ => ("PROXY", "accent") };
+                    "direct" => ("DIRECT", "pass"),
+                    "reject" => ("REJECT", "fail"),
+                    _ => ("PROXY", "accent")
+                };
                 _routeBadge.Set(rLbl, rTone); var net = conn.Metadata.Network.ToUpperInvariant();
                 _netBadge.Set(net, Eq(net, "UDP") ? "warn" : "indigo");
                 if (isClosed) _closedBadge.Set(en ? "CLOSED" : "已关闭", "neutral"); _closedBadge.SetVisible(isClosed);
@@ -537,8 +545,10 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             (_boundStat, var en) = (stat, lang == "en");
             _rankBadge.Set($"#{rank}", rank <= 3 ? "accent" : "neutral");
             var label = string.IsNullOrWhiteSpace(stat.DisplayName) ? groupBy switch {
-                "process" => en ? "(Unknown Process)" : "(未知进程)", "rule" => en ? "(Unmatched)" : "(无规则)",
-                _ => en ? "(Unknown)" : "(未知)" } : (groupBy == "outbound" ? CleanStrategyName(stat.DisplayName, lang) : stat.DisplayName);
+                "process" => en ? "(Unknown Process)" : "(未知进程)",
+                "rule" => en ? "(Unmatched)" : "(无规则)",
+                _ => en ? "(Unknown)" : "(未知)"
+            } : (groupBy == "outbound" ? CleanStrategyName(stat.DisplayName, lang) : stat.DisplayName);
             SetText(_titleText, label);
             var countLbl = stat.ActiveCount > 0 && stat.ActiveCount < stat.ConnectionCount
                 ? (en ? $"{stat.ActiveCount} live / {stat.ConnectionCount}" : $"{stat.ActiveCount} 活动 / 共 {stat.ConnectionCount}")

@@ -55,6 +55,18 @@ dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release -p:Platform=
 dotnet run --project src/Dart.App/Dart.App.csproj -c Release -p:Platform=x64
 ```
 
+### Pre-commit Hooks & Local CI
+
+Install the [pre-commit](https://pre-commit.com/) hooks (fast file hygiene checks at commit time and Release unit tests on push) and see [`AGENTS.md`](AGENTS.md) for the complete local CI parity guide:
+
+```powershell
+# Install both pre-commit and pre-push git hooks
+pre-commit install --hook-type pre-commit --hook-type pre-push
+
+# Run all commit-stage checks manually
+pre-commit run --all-files
+```
+
 ## Build Installer & Portable Package
 
 Installer packaging uses **Velopack** (restored automatically via `dotnet-tools.json`):
@@ -114,6 +126,7 @@ Dart.sln
 
 ## Documentation
 
+- [Local CI & Agent Verification Guide](AGENTS.md) — `pre-commit` setup and exact local CI parity commands (`fetch-core.ps1`, `dotnet test`, NativeAOT publish, UI self-test)
 - [Development Guide](docs/DEVELOPMENT.md) — Prerequisites, building, debugging, testing, packaging, and contribution conventions
 - [Architecture Overview](docs/ARCHITECTURE.md) — Solution layering, runtime lifecycle, storage v4, elevated TUN helper, and Win32 integration
 - [WinUI 3 Design Contract](docs/DESIGN.md) — Shell layout, theme/contrast palette, deep sleep, power management, and AOT UI rules

@@ -2999,167 +2999,167 @@ public sealed class BugAuditRegressionTests : IDisposable
         switch (scenario)
         {
             case "s0_stage_prepared_and_kill":
-            {
-                var candPath = Environment.GetEnvironmentVariable(EnvAbruptCandidatePath)
-                    ?? throw new InvalidOperationException($"Missing {EnvAbruptCandidatePath}.");
-                var candJson = Environment.GetEnvironmentVariable(EnvAbruptCandidateJson)
-                    ?? throw new InvalidOperationException($"Missing {EnvAbruptCandidateJson}.");
-                var jrnPath = Environment.GetEnvironmentVariable(EnvAbruptJournalPath)
-                    ?? throw new InvalidOperationException($"Missing {EnvAbruptJournalPath}.");
-                var jrnJson = Environment.GetEnvironmentVariable(EnvAbruptJournalJson)
-                    ?? throw new InvalidOperationException($"Missing {EnvAbruptJournalJson}.");
-                var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-                File.WriteAllText(candPath, candJson, utf8NoBom);
-                File.WriteAllText(jrnPath, jrnJson, utf8NoBom);
-                Process.GetCurrentProcess().Kill();
-                throw new InvalidOperationException("Expected abrupt kill in s0_stage_prepared_and_kill.");
-            }
-            case "s1a_after_source_mutated":
-            {
-                var store = new AppStore(dataDir);
-                store.ApplyQuickLocalRule(
-                    "domain_suffix",
-                    "hop.example.org",
-                    "reject",
-                    isEn: true,
-                    afterSourceMutatedHookForTest: () => Process.GetCurrentProcess().Kill());
-                throw new InvalidOperationException("Expected abrupt kill in afterSourceMutatedHookForTest.");
-            }
-            case "s1a_before_persist_index":
-            {
-                var store = new AppStore(dataDir);
-                store.BeforePersistIndexHookForTest = () => Process.GetCurrentProcess().Kill();
-                store.ApplyQuickLocalRule("domain_suffix", "hop.example.org", "reject", isEn: true);
-                throw new InvalidOperationException("Expected abrupt kill in BeforePersistIndexHookForTest.");
-            }
-            case "s1b_after_persist_before_reload":
-            {
-                var store = new AppStore(dataDir);
-                var result = store.ApplyQuickLocalRule("domain_suffix", "hop.example.org", "reject", isEn: true);
-                if (!result.Plan.Changed)
-                    throw new InvalidOperationException("Quick local rule migration unexpectedly produced no change.");
-                Process.GetCurrentProcess().Kill();
-                return;
-            }
-            case "s2a_backup_partial_before_commit":
-            {
-                var backupFile = Environment.GetEnvironmentVariable(EnvAbruptBackupFile)
-                    ?? throw new InvalidOperationException($"Missing {EnvAbruptBackupFile}.");
-                var prevHash = Environment.GetEnvironmentVariable(EnvAbruptPrevHash);
-                var targetHash = Environment.GetEnvironmentVariable(EnvAbruptTargetHash);
-                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
-                ctrl.Transactions.Begin(
-                    operationType: "RestoreBackup",
-                    resourceId: "sub-new",
-                    previousValue: "sub-old",
-                    targetValue: "sub-new",
-                    phase: "ApplyingExternal",
-                    previousRevision: prevHash,
-                    targetRevision: targetHash,
-                    requiresActiveProfile: true);
-                File.WriteAllText(
-                    Path.Combine(ctrl.Store.ProfilesDirectory, "sub-new-partial.json.tmp-abrupt"),
-                    """{"partial":true}""");
-                var sel = ctrl.Backups.SelectBackupFile(backupFile);
-                ctrl.Store.BeforePersistIndexHookForTest = () => Process.GetCurrentProcess().Kill();
-                ctrl.Backups.RestoreSelectedBackup(sel.Token);
-                throw new InvalidOperationException("Expected abrupt kill before CommitIndexLocked during backup restore.");
-            }
-            case "s2b_backup_committed_recovery_required":
-            {
-                var backupFile = Environment.GetEnvironmentVariable(EnvAbruptBackupFile)
-                    ?? throw new InvalidOperationException($"Missing {EnvAbruptBackupFile}.");
-                var prevHash = Environment.GetEnvironmentVariable(EnvAbruptPrevHash);
-                var targetHash = Environment.GetEnvironmentVariable(EnvAbruptTargetHash);
-                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
-                var tx = ctrl.Transactions.Begin(
-                    operationType: "RestoreBackup",
-                    resourceId: "sub-new",
-                    previousValue: "sub-old",
-                    targetValue: "sub-new",
-                    phase: "ApplyingExternal",
-                    previousRevision: prevHash,
-                    targetRevision: targetHash,
-                    requiresActiveProfile: true);
-                var sel = ctrl.Backups.SelectBackupFile(backupFile);
-                ctrl.Backups.RestoreSelectedBackup(sel.Token);
-                ctrl.Transactions.UpdatePhase(tx.TransactionId, "CommittedIndex");
-                ctrl.Transactions.MarkRecoveryRequired(tx.TransactionId, "Post-restore core start failed before kernel verification.");
-                Process.GetCurrentProcess().Kill();
-                return;
-            }
-            case "s3_data_committed_kernel_not_applied":
-            {
-                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
-                ctrl.Store.SaveCustomNode(new CustomNodeRecord
                 {
-                    Id = "cn-abrupt-3",
-                    Enabled = true,
-                    Node = new ProxyNode
+                    var candPath = Environment.GetEnvironmentVariable(EnvAbruptCandidatePath)
+                        ?? throw new InvalidOperationException($"Missing {EnvAbruptCandidatePath}.");
+                    var candJson = Environment.GetEnvironmentVariable(EnvAbruptCandidateJson)
+                        ?? throw new InvalidOperationException($"Missing {EnvAbruptCandidateJson}.");
+                    var jrnPath = Environment.GetEnvironmentVariable(EnvAbruptJournalPath)
+                        ?? throw new InvalidOperationException($"Missing {EnvAbruptJournalPath}.");
+                    var jrnJson = Environment.GetEnvironmentVariable(EnvAbruptJournalJson)
+                        ?? throw new InvalidOperationException($"Missing {EnvAbruptJournalJson}.");
+                    var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+                    File.WriteAllText(candPath, candJson, utf8NoBom);
+                    File.WriteAllText(jrnPath, jrnJson, utf8NoBom);
+                    Process.GetCurrentProcess().Kill();
+                    throw new InvalidOperationException("Expected abrupt kill in s0_stage_prepared_and_kill.");
+                }
+            case "s1a_after_source_mutated":
+                {
+                    var store = new AppStore(dataDir);
+                    store.ApplyQuickLocalRule(
+                        "domain_suffix",
+                        "hop.example.org",
+                        "reject",
+                        isEn: true,
+                        afterSourceMutatedHookForTest: () => Process.GetCurrentProcess().Kill());
+                    throw new InvalidOperationException("Expected abrupt kill in afterSourceMutatedHookForTest.");
+                }
+            case "s1a_before_persist_index":
+                {
+                    var store = new AppStore(dataDir);
+                    store.BeforePersistIndexHookForTest = () => Process.GetCurrentProcess().Kill();
+                    store.ApplyQuickLocalRule("domain_suffix", "hop.example.org", "reject", isEn: true);
+                    throw new InvalidOperationException("Expected abrupt kill in BeforePersistIndexHookForTest.");
+                }
+            case "s1b_after_persist_before_reload":
+                {
+                    var store = new AppStore(dataDir);
+                    var result = store.ApplyQuickLocalRule("domain_suffix", "hop.example.org", "reject", isEn: true);
+                    if (!result.Plan.Changed)
+                        throw new InvalidOperationException("Quick local rule migration unexpectedly produced no change.");
+                    Process.GetCurrentProcess().Kill();
+                    return;
+                }
+            case "s2a_backup_partial_before_commit":
+                {
+                    var backupFile = Environment.GetEnvironmentVariable(EnvAbruptBackupFile)
+                        ?? throw new InvalidOperationException($"Missing {EnvAbruptBackupFile}.");
+                    var prevHash = Environment.GetEnvironmentVariable(EnvAbruptPrevHash);
+                    var targetHash = Environment.GetEnvironmentVariable(EnvAbruptTargetHash);
+                    var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                    ctrl.Transactions.Begin(
+                        operationType: "RestoreBackup",
+                        resourceId: "sub-new",
+                        previousValue: "sub-old",
+                        targetValue: "sub-new",
+                        phase: "ApplyingExternal",
+                        previousRevision: prevHash,
+                        targetRevision: targetHash,
+                        requiresActiveProfile: true);
+                    File.WriteAllText(
+                        Path.Combine(ctrl.Store.ProfilesDirectory, "sub-new-partial.json.tmp-abrupt"),
+                        """{"partial":true}""");
+                    var sel = ctrl.Backups.SelectBackupFile(backupFile);
+                    ctrl.Store.BeforePersistIndexHookForTest = () => Process.GetCurrentProcess().Kill();
+                    ctrl.Backups.RestoreSelectedBackup(sel.Token);
+                    throw new InvalidOperationException("Expected abrupt kill before CommitIndexLocked during backup restore.");
+                }
+            case "s2b_backup_committed_recovery_required":
+                {
+                    var backupFile = Environment.GetEnvironmentVariable(EnvAbruptBackupFile)
+                        ?? throw new InvalidOperationException($"Missing {EnvAbruptBackupFile}.");
+                    var prevHash = Environment.GetEnvironmentVariable(EnvAbruptPrevHash);
+                    var targetHash = Environment.GetEnvironmentVariable(EnvAbruptTargetHash);
+                    var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                    var tx = ctrl.Transactions.Begin(
+                        operationType: "RestoreBackup",
+                        resourceId: "sub-new",
+                        previousValue: "sub-old",
+                        targetValue: "sub-new",
+                        phase: "ApplyingExternal",
+                        previousRevision: prevHash,
+                        targetRevision: targetHash,
+                        requiresActiveProfile: true);
+                    var sel = ctrl.Backups.SelectBackupFile(backupFile);
+                    ctrl.Backups.RestoreSelectedBackup(sel.Token);
+                    ctrl.Transactions.UpdatePhase(tx.TransactionId, "CommittedIndex");
+                    ctrl.Transactions.MarkRecoveryRequired(tx.TransactionId, "Post-restore core start failed before kernel verification.");
+                    Process.GetCurrentProcess().Kill();
+                    return;
+                }
+            case "s3_data_committed_kernel_not_applied":
+                {
+                    var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                    ctrl.Store.SaveCustomNode(new CustomNodeRecord
                     {
-                        Name = "Custom-Abrupt-3",
-                        Type = "socks5",
-                        Server = "127.0.0.1",
-                        Port = 1083
-                    }
-                });
-                var qr = ctrl.Store.ApplyQuickLocalRule("domain_suffix", "pending-apply.example.org", "direct", isEn: true);
-                if (!qr.Plan.Changed)
-                    throw new InvalidOperationException("Expected quick rule change in Scenario 3.");
-                Process.GetCurrentProcess().Kill();
-                return;
-            }
+                        Id = "cn-abrupt-3",
+                        Enabled = true,
+                        Node = new ProxyNode
+                        {
+                            Name = "Custom-Abrupt-3",
+                            Type = "socks5",
+                            Server = "127.0.0.1",
+                            Port = 1083
+                        }
+                    });
+                    var qr = ctrl.Store.ApplyQuickLocalRule("domain_suffix", "pending-apply.example.org", "direct", isEn: true);
+                    if (!qr.Plan.Changed)
+                        throw new InvalidOperationException("Expected quick rule change in Scenario 3.");
+                    Process.GetCurrentProcess().Kill();
+                    return;
+                }
             case "s4a_owned_proxy_kill":
-            {
-                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
-                var enabled = await ctrl.SystemProxy.EnableOwnedProxyAsync(17890);
-                if (!enabled)
-                    throw new InvalidOperationException("EnableOwnedProxyAsync(17890) failed.");
-                Process.GetCurrentProcess().Kill();
-                return;
-            }
+                {
+                    var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                    var enabled = await ctrl.SystemProxy.EnableOwnedProxyAsync(17890);
+                    if (!enabled)
+                        throw new InvalidOperationException("EnableOwnedProxyAsync(17890) failed.");
+                    Process.GetCurrentProcess().Kill();
+                    return;
+                }
             case "s4b_switch_tun_kill":
-            {
-                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
-                var enabled = await ctrl.SystemProxy.EnableOwnedProxyAsync(17891);
-                if (!enabled)
-                    throw new InvalidOperationException("EnableOwnedProxyAsync(17891) failed.");
-                ctrl.Transactions.Begin(
-                    operationType: "SwitchTunMode",
-                    resourceId: null,
-                    previousValue: "false",
-                    targetValue: "true",
-                    phase: "ApplyingExternal",
-                    requiresActiveProfile: true);
-                ctrl.Store.UpdateSettings(s => s.EnableTun = true);
-                Process.GetCurrentProcess().Kill();
-                return;
-            }
+                {
+                    var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                    var enabled = await ctrl.SystemProxy.EnableOwnedProxyAsync(17891);
+                    if (!enabled)
+                        throw new InvalidOperationException("EnableOwnedProxyAsync(17891) failed.");
+                    ctrl.Transactions.Begin(
+                        operationType: "SwitchTunMode",
+                        resourceId: null,
+                        previousValue: "false",
+                        targetValue: "true",
+                        phase: "ApplyingExternal",
+                        requiresActiveProfile: true);
+                    ctrl.Store.UpdateSettings(s => s.EnableTun = true);
+                    Process.GetCurrentProcess().Kill();
+                    return;
+                }
             case "s5_kill_mid_rollback":
-            {
-                var prevHash = Environment.GetEnvironmentVariable(EnvAbruptPrevHash);
-                var targetHash = Environment.GetEnvironmentVariable(EnvAbruptTargetHash);
-                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
-                ctrl.Store.CommitProfileActivation("sub-b", clearIncompatibleOverride: false);
-                ctrl.Transactions.Begin(
-                    operationType: "ActivateProfile",
-                    resourceId: "sub-b",
-                    previousValue: "sub-a",
-                    targetValue: "sub-b",
-                    phase: "RollingBack",
-                    previousRevision: prevHash,
-                    targetRevision: targetHash,
-                    requiresActiveProfile: true);
-                Process.GetCurrentProcess().Kill();
-                return;
-            }
+                {
+                    var prevHash = Environment.GetEnvironmentVariable(EnvAbruptPrevHash);
+                    var targetHash = Environment.GetEnvironmentVariable(EnvAbruptTargetHash);
+                    var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                    ctrl.Store.CommitProfileActivation("sub-b", clearIncompatibleOverride: false);
+                    ctrl.Transactions.Begin(
+                        operationType: "ActivateProfile",
+                        resourceId: "sub-b",
+                        previousValue: "sub-a",
+                        targetValue: "sub-b",
+                        phase: "RollingBack",
+                        previousRevision: prevHash,
+                        targetRevision: targetHash,
+                        requiresActiveProfile: true);
+                    Process.GetCurrentProcess().Kill();
+                    return;
+                }
             case "s5_kill_during_reconcile_rollback":
-            {
-                var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
-                ctrl.Store.BeforePersistIndexHookForTest = () => Process.GetCurrentProcess().Kill();
-                await ctrl.ReconcileStartupConsistencyAsync();
-                throw new InvalidOperationException("Expected abrupt kill in BeforePersistIndexHookForTest during rollback.");
-            }
+                {
+                    var ctrl = new DartController(dataDir, emptyBinDir, proxyBackend);
+                    ctrl.Store.BeforePersistIndexHookForTest = () => Process.GetCurrentProcess().Kill();
+                    await ctrl.ReconcileStartupConsistencyAsync();
+                    throw new InvalidOperationException("Expected abrupt kill in BeforePersistIndexHookForTest during rollback.");
+                }
             default:
                 throw new InvalidOperationException($"Unknown abrupt-exit scenario '{scenario}'.");
         }

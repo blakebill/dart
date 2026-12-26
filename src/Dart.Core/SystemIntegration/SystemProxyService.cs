@@ -46,8 +46,7 @@ public sealed class Win32RegistryProxyBackend : ISystemProxyBackend {
     }, create: true);
     public void RestoreSnapshot(ProxyRegistrySnapshot snapshot) => WriteRegistry(k => {
         SetDword(k, 0);
-        static void Put(RegistryKey reg, string n, ProxyRegistryValue v)
-            { if (v.Exists && v.Value != null) reg.SetValue(n, v.Value, Rvk.String); else reg.DeleteValue(n, false); }
+        static void Put(RegistryKey reg, string n, ProxyRegistryValue v) { if (v.Exists && v.Value != null) reg.SetValue(n, v.Value, Rvk.String); else reg.DeleteValue(n, false); }
         Put(k, "ProxyServer", snapshot.Server); Put(k, "ProxyOverride", snapshot.Override);
         if (TryInt(snapshot.Enable, out var en)) SetDword(k, en); else k.DeleteValue("ProxyEnable", false);
     });
@@ -65,8 +64,7 @@ public sealed partial class SystemProxyService : IDisposable {
     private volatile bool _shuttingDown; private volatile LiveOwnership? _live; private CancellationTokenSource? _guardCts;
 
     public SystemProxyService(AppStore store) : this(store, null) { }
-    internal SystemProxyService(AppStore store, ISystemProxyBackend? backend)
-        { _store = store; _backend = backend ?? Win32RegistryProxyBackend.Shared; }
+    internal SystemProxyService(AppStore store, ISystemProxyBackend? backend) { _store = store; _backend = backend ?? Win32RegistryProxyBackend.Shared; }
 
     public bool HasPendingUnrestoredOwnership => !string.IsNullOrWhiteSpace(_store.GetSystemProxyOwnership().Server);
     public bool HasActiveLiveOwnership =>
@@ -85,16 +83,13 @@ public sealed partial class SystemProxyService : IDisposable {
     public void StopGuard() { if (Interlocked.Exchange(ref _guardCts, null) is { } o) { o.Cancel(); o.Dispose(); } }
     public void Dispose() { BeginShutdown(); _queue.Dispose(); }
     public static bool IsProxyActiveFor(int port) => IsProxyActiveForSnapshot(ReadSnapshot(), port);
-    private async Task<T> WithQueueAsync<T>(Func<T> body, CancellationToken ct = default)
-        { await CA(_queue.WaitAsync(ct)); try { return body(); } finally { _queue.Release(); } }
+    private async Task<T> WithQueueAsync<T>(Func<T> body, CancellationToken ct = default) { await CA(_queue.WaitAsync(ct)); try { return body(); } finally { _queue.Release(); } }
 
     public Task HealStaleProxyOnBootAsync() => TryHealStaleProxyOnBootAsync();
     public async Task<bool> TryHealStaleProxyOnBootAsync() {
         var (owned, restore) = _store.GetSystemProxyOwnership();
-        if (string.IsNullOrWhiteSpace(owned) || !LoopbackServerRegex().IsMatch(owned.Trim()))
-            { if (owned != null || restore != null) ClearOwnership(); return true; }
-        try { return await CA(DisableIfOursAsync(owned, restore, restoreInterrupted: true)); }
-        catch { Try(() => _backend.DisableIfServerMatches(owned)); return false; }
+        if (string.IsNullOrWhiteSpace(owned) || !LoopbackServerRegex().IsMatch(owned.Trim())) { if (owned != null || restore != null) ClearOwnership(); return true; }
+        try { return await CA(DisableIfOursAsync(owned, restore, restoreInterrupted: true)); } catch { Try(() => _backend.DisableIfServerMatches(owned)); return false; }
     }
     public Task<bool> EnableOwnedProxyAsync(int port, CancellationToken ct = default) =>
         _shuttingDown ? Task.FromResult(false) : WithQueueAsync(() => {
@@ -108,8 +103,7 @@ public sealed partial class SystemProxyService : IDisposable {
             try {
                 var aborted = false;
                 lock (_gate) {
-                    if (_shuttingDown) { _live = null; aborted = true; }
-                    else {
+                    if (_shuttingDown) { _live = null; aborted = true; } else {
                         _live = new(server, restore);
                         _backend.ApplyProxy(server, AppConstants.DefaultProxyBypass);
                         var after = _backend.ReadSnapshot();
@@ -127,16 +121,16 @@ public sealed partial class SystemProxyService : IDisposable {
         }, ct);
     private void ReconcileOwnershipAfterEnableAbort(
         string server, ProxyRegistrySnapshot restore, string? exOwned, ProxyRegistrySnapshot? exRestore) => Try(() => {
-        var cur = _backend.ReadSnapshot();
-        if (IsProxyActiveForServer(cur, server)
-            || (cur.Server.Exists && EqTrimI(cur.Server.Value, server) && !ValEq(cur.Server, restore.Server))) return;
-        if (!string.IsNullOrWhiteSpace(exOwned) && !EqTrimI(exOwned, server) && (IsProxyActiveForServer(cur, exOwned)
-            || (cur.Server.Exists && EqTrimI(cur.Server.Value, exOwned) && (exRestore == null || !ValEq(cur.Server, exRestore.Server))))) {
-            if (exRestore != null) exRestore.OwnedServer = exOwned;
-            _store.SetSystemProxyOwnership(exOwned, exRestore); return;
-        }
-        ClearOwnership();
-    });
+            var cur = _backend.ReadSnapshot();
+            if (IsProxyActiveForServer(cur, server)
+                || (cur.Server.Exists && EqTrimI(cur.Server.Value, server) && !ValEq(cur.Server, restore.Server))) return;
+            if (!string.IsNullOrWhiteSpace(exOwned) && !EqTrimI(exOwned, server) && (IsProxyActiveForServer(cur, exOwned)
+                || (cur.Server.Exists && EqTrimI(cur.Server.Value, exOwned) && (exRestore == null || !ValEq(cur.Server, exRestore.Server))))) {
+                if (exRestore != null) exRestore.OwnedServer = exOwned;
+                _store.SetSystemProxyOwnership(exOwned, exRestore); return;
+            }
+            ClearOwnership();
+        });
     public Task DisableOwnedProxyAsync() => WithQueueAsync(() => {
         var (owned, restore) = _store.GetSystemProxyOwnership();
         if (string.IsNullOrWhiteSpace(owned)) { lock (_gate) _live = null; return 0; }
@@ -145,8 +139,7 @@ public sealed partial class SystemProxyService : IDisposable {
         ClearOwnership(); return 0;
     });
     public async Task<bool> TryDisableOwnedProxyAsync() {
-        try { await CA(DisableOwnedProxyAsync()); return true; }
-        catch { return false; }
+        try { await CA(DisableOwnedProxyAsync()); return true; } catch { return false; }
     }
     public Task<bool> DisableIfOursAsync(string server, ProxyRegistrySnapshot? restore, bool restoreInterrupted) =>
         WithQueueAsync(() => {
@@ -189,8 +182,7 @@ public sealed partial class SystemProxyService : IDisposable {
                 var persisted = Try(_store.GetSystemProxyOwnership); (server, restore) = (persisted.Server, persisted.Restore);
             }
             if (!string.IsNullOrWhiteSpace(server)) {
-                try { if (verified = DisableCore(server, restore, true)) _live = null; }
-                catch { Try(() => _backend.DisableIfServerMatches(server)); verified = false; }
+                try { if (verified = DisableCore(server, restore, true)) _live = null; } catch { Try(() => _backend.DisableIfServerMatches(server)); verified = false; }
             }
         }
         if (clearStoreOwnership && verified && !string.IsNullOrWhiteSpace(server)) Try(ClearOwnership);

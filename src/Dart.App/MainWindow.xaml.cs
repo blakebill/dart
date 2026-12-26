@@ -163,8 +163,7 @@ public sealed partial class MainWindow : Window {
     private void NavigateFromAccelerator(string tab, KeyboardAcceleratorInvokedEventArgs e) { e.Handled = true; NavigateCore(tab, null, true); }
     private void OnRootThemeChanged(FrameworkElement s, object e) { UpdateEffectiveThemePalette(); _ = RefreshShellAndActiveTabAsync(true); }
     // ==================== RESPONSIVE METRICS & NAVIGATION ====================
-    private void OnRootGridSizeChanged(object s, SizeChangedEventArgs e)
-        { ApplyResponsiveShellMetrics(e.NewSize.Width, e.NewSize.Height); NotifyActivePageViewport(); }
+    private void OnRootGridSizeChanged(object s, SizeChangedEventArgs e) { ApplyResponsiveShellMetrics(e.NewSize.Width, e.NewSize.Height); NotifyActivePageViewport(); }
     private void OnWorkspaceScrollSizeChanged(object s, SizeChangedEventArgs e) {
         if (Environment.TickCount64 - _lastNavTick < EntranceSettleWindowMs && _lastWorkspaceScrollWidth > 0
             && Abs(e.NewSize.Width - _lastWorkspaceScrollWidth) <= 20
@@ -180,8 +179,7 @@ public sealed partial class MainWindow : Window {
         WorkspaceScroll.ActualHeight > 0
             ? Max(200, WorkspaceScroll.ActualHeight - WorkspaceScroll.Padding.Top - WorkspaceScroll.Padding.Bottom)
             : Max(200, (RootGrid.ActualHeight > 0 ? RootGrid.ActualHeight : _lastRestoredLogicalH) - 128));
-    private void NotifyActivePageViewport(bool forceRelayout = false)
-        { if (CurrentShellPage is { } p) { var (w, h) = CurrentContentViewportMetrics; p.OnHostMetricsChanged(w, h, forceRelayout); } }
+    private void NotifyActivePageViewport(bool forceRelayout = false) { if (CurrentShellPage is { } p) { var (w, h) = CurrentContentViewportMetrics; p.OnHostMetricsChanged(w, h, forceRelayout); } }
     private void ApplyResponsiveShellMetrics(double logicalW, double logicalH, bool force = false) {
         if (logicalW <= 0) return;
         var g = logicalW < 680 ? 12.0 : 24.0; var shortW = logicalH is > 0 and < 620;
@@ -204,20 +202,15 @@ public sealed partial class MainWindow : Window {
     private void OnMainNavPaneClosing(NavigationView s, NavigationViewPaneClosingEventArgs e) => SyncPaneCompactVisuals(true, true);
     private void OnThemeBtnTapped(object s, TappedRoutedEventArgs e) => e.Handled = true;
     private async void OnPowerBtnClick(object s, RoutedEventArgs e) => await ToggleCoreWithUiAsync();
-    private void OnBackAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e)
-        { if (!AppDialogs.IsDialogOpen) e.Handled = TryGoBack(); }
-    private void OnSearchAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e)
-        { if (!AppDialogs.IsDialogOpen && CurrentShellPage?.FocusSearchBox() == true) e.Handled = true; }
-    private void OnRefreshAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e)
-        { if (!AppDialogs.IsDialogOpen) { e.Handled = true; _ = RefreshShellAndActiveTabAsync(true); } }
-    private void OnRootGridPointerPressed(object s, PointerRoutedEventArgs e)
-        { if (!AppDialogs.IsDialogOpen && e.GetCurrentPoint(RootGrid).Properties.IsXButton1Pressed && TryGoBack()) e.Handled = true; }
+    private void OnBackAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e) { if (!AppDialogs.IsDialogOpen) e.Handled = TryGoBack(); }
+    private void OnSearchAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e) { if (!AppDialogs.IsDialogOpen && CurrentShellPage?.FocusSearchBox() == true) e.Handled = true; }
+    private void OnRefreshAcceleratorInvoked(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs e) { if (!AppDialogs.IsDialogOpen) { e.Handled = true; _ = RefreshShellAndActiveTabAsync(true); } }
+    private void OnRootGridPointerPressed(object s, PointerRoutedEventArgs e) { if (!AppDialogs.IsDialogOpen && e.GetCurrentPoint(RootGrid).Properties.IsXButton1Pressed && TryGoBack()) e.Handled = true; }
     private void OnMainNavItemInvoked(NavigationView s, NavigationViewItemInvokedEventArgs e) {
         if (ReferenceEquals(e.InvokedItemContainer, NavCompactTheme))
             EnsureThemeFlyout().ShowAt(NavCompactTheme, new FlyoutShowOptions { Placement = FlyoutPlacementMode.RightEdgeAlignedBottom });
     }
-    private void OnMainNavSelectionChanged(NavigationView s, NavigationViewSelectionChangedEventArgs e)
-        { if (!_suppressNavEvent && e.SelectedItem is NavigationViewItem { Tag: string key }) NavigateCore(key, null, true); }
+    private void OnMainNavSelectionChanged(NavigationView s, NavigationViewSelectionChangedEventArgs e) { if (!_suppressNavEvent && e.SelectedItem is NavigationViewItem { Tag: string key }) NavigateCore(key, null, true); }
     private void OnThemeBtnClick(object s, RoutedEventArgs e) =>
         EnsureThemeFlyout().ShowAt(ThemeDropDownBtn, new FlyoutShowOptions { Placement = FlyoutPlacementMode.TopEdgeAlignedRight });
 
@@ -307,7 +300,10 @@ public sealed partial class MainWindow : Window {
 
     public void ApplyConfiguredTheme() {
         RootGrid.RequestedTheme = _a11ySettings.HighContrast ? ElementTheme.Default : _ctrl.Store.CurrentTheme switch {
-            "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default };
+            "light" => ElementTheme.Light,
+            "dark" => ElementTheme.Dark,
+            _ => ElementTheme.Default
+        };
         UpdateEffectiveThemePalette();
     }
     private void UpdateEffectiveThemePalette() {
@@ -382,10 +378,7 @@ public sealed partial class MainWindow : Window {
             (!b, b ? Collapsed : Visibility.Visible, b ? Visibility.Visible : Collapsed, b);
         _isPowerTransitioning = true; SetBusy(true);
         var startedDash = ContentFrame.Content as DashboardView; startedDash?.SetPowerBusy(true);
-        try { if (_ctrl.Core.IsRunning) await _ctrl.StopCoreAsync(rememberStopped: true); else await _ctrl.StartCoreAsync(); }
-        catch (OperationSupersededException) { } catch (TunElevationCanceledException ex) { ShowToast(ex.Message, false); }
-        catch (Exception ex) { ShowToast(ex.Message, true); }
-        finally {
+        try { if (_ctrl.Core.IsRunning) await _ctrl.StopCoreAsync(rememberStopped: true); else await _ctrl.StartCoreAsync(); } catch (OperationSupersededException) { } catch (TunElevationCanceledException ex) { ShowToast(ex.Message, false); } catch (Exception ex) { ShowToast(ex.Message, true); } finally {
             _isPowerTransitioning = false;
             if (!_allowRealDestroy) {
                 SetBusy(false); startedDash?.SetPowerBusy(false);
@@ -426,9 +419,7 @@ public sealed partial class MainWindow : Window {
             var radio = new RadioMenuFlyoutItem { Text = text, GroupName = "ActiveProfileGroup", IsChecked = isChecked };
             radio.Click += async (_, _) => {
                 if (isActive()) return;
-                try { await switchAsync(); await RefreshShellAndActiveTabAsync(true); }
-                catch (OperationSupersededException) { }
-                catch (Exception ex) { ShowToast(ex.Message, true); }
+                try { await switchAsync(); await RefreshShellAndActiveTabAsync(true); } catch (OperationSupersededException) { } catch (Exception ex) { ShowToast(ex.Message, true); }
             };
             flyout.Items.Add(radio);
         }
@@ -510,8 +501,7 @@ public sealed partial class MainWindow : Window {
         } catch (Exception ex) { _ctrl.Core.AppendGuiLog($"UI refresh error ({_activeTab}): {ex.Message}"); ShowToast(ex.Message, true); }
     }
 
-    private void OnControllerStateChanged()
-        { if (IsLive && !App.CurrentApp.IsDisplayOff) _dispatcher.TryEnqueue(() => _ = RefreshShellAndActiveTabAsync()); }
+    private void OnControllerStateChanged() { if (IsLive && !App.CurrentApp.IsDisplayOff) _dispatcher.TryEnqueue(() => _ = RefreshShellAndActiveTabAsync()); }
     private void OnControllerToastRequested(string msg, bool err) { if (IsLive) _dispatcher.TryEnqueue(() => ShowToast(msg, err)); }
     private void OnControllerTrafficUpdated(TrafficSample sample) {
         if (!IsLive || App.CurrentApp.IsDisplayOff) return;

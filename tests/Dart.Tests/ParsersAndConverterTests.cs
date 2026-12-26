@@ -1915,7 +1915,8 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal(("/custom/path", "HALO-Yaml-Default"), (parsed.Nodes[1].H2Opts?.Path, parsed.Nodes[2].DialerProxy));
         Assert.Equal(["cdn.example.com"], parsed.Nodes[1].H2Opts?.Host);
 
-        var typedSplice = new ProxyNode {
+        var typedSplice = new ProxyNode
+        {
             Name = "HALO-Typed-Splice", Type = "halo", Server = "splice.example.com", Port = 443,
             Password = "plainKeyNoSpecials", Network = "auto", Flow = "halo-splice", UdpRelayMode = "stream", Udp = true,
             PortHopInterval = 0, Obfs = "salamander", ObfsPassword = "obfsKeyValue"
@@ -1928,7 +1929,8 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.False(CoreConfigBuilder.IsNodeSupported(badCdnUdp, out var badCdnUdpReason));
         Assert.Equal("halo-cdn-transport", badCdnUdpReason);
 
-        var profile = new HydratedSubscription {
+        var profile = new HydratedSubscription
+        {
             Id = "halo-closed-loop", Name = "HALO Loop", Format = "clash",
             Nodes = [.. parsed.Nodes, typedSplice,
                 new ProxyNode { Name = "Socks-Via-HALO", Type = "socks5", Server = "10.0.0.5", Port = 1080, DialerProxy = "HALO-Typed-Splice" },
@@ -1959,7 +1961,8 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.True(proxies["HALO-Yaml-CDN"].Children.ContainsKey(new YamlDotNet.RepresentationModel.YamlScalarNode("h2-opts")));
 
         // Multi-core boundary: SupportsHalo = false filters HALO nodes
-        var nonHalo = CoreConfigBuilder.Build(new HydratedSubscription {
+        var nonHalo = CoreConfigBuilder.Build(new HydratedSubscription
+        {
             Id = "non-fletch", Name = "NonFletch", Format = "custom",
             Nodes = [typedSplice, new ProxyNode { Name = "Direct-Socks", Type = "socks5", Server = "10.0.0.1", Port = 1080 }]
         }, new CoreConfigBuildOptions { Settings = new AppSettings { BlockQuic = false }, HasGeoData = false, SupportsHalo = false });

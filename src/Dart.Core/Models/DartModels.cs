@@ -6,12 +6,12 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using AC = Dart.Core.Models.AppConstants;
 using FS = Dart.Core.Models.FlexibleStringConverter;
-using SL = Dart.Core.Models.StringListLenientConverter;
 using JC = System.Text.Json.Serialization.JsonConverterAttribute;
-using JPN = System.Text.Json.Serialization.JsonPropertyNameAttribute;
 using JI = System.Text.Json.Serialization.JsonIgnoreAttribute;
 using JIC = System.Text.Json.Serialization.JsonIgnoreCondition;
+using JPN = System.Text.Json.Serialization.JsonPropertyNameAttribute;
 using SC = System.StringComparer;
+using SL = Dart.Core.Models.StringListLenientConverter;
 
 namespace Dart.Core.Models;
 
@@ -70,8 +70,12 @@ public static partial class AppConstants {
             && Version.TryParse(s, out var v) && v.Revision == 0 ? $"{v.Major}.{v.Minor}.{v.Build}" : s;
     }
     public static string NormalizeLogLevel(string? raw) => (raw?.Trim().ToLowerInvariant()) switch {
-        "silent" or "off" => "silent", "error" or "fatal" => "error", "warn" or "warning" => "warn",
-        "debug" => "debug", "trace" => "trace", _ => "info"
+        "silent" or "off" => "silent",
+        "error" or "fatal" => "error",
+        "warn" or "warning" => "warn",
+        "debug" => "debug",
+        "trace" => "trace",
+        _ => "info"
     };
     public static string ToKernelLogLevel(string? raw) => NormalizeLogLevel(raw) is var l && l == "warn" ? "warning" : l;
     public static string NormalizeTunStack(string? raw) =>
@@ -400,7 +404,8 @@ public sealed class ProfileDnsConfig {
     public List<string> FakeIpFilter { get; set; } = [];
     public Dictionary<string, List<string>> NameserverPolicy { get; set; } = new(SC.Ordinal);
     public Dictionary<string, List<string>> ProxyServerNameserverPolicy { get; set; } = new(SC.Ordinal);
-    [JI] public bool HasAnyEffectiveEntries => Nameserver is { Count: > 0 } || NameserverPolicy is { Count: > 0 }
+    [JI]
+    public bool HasAnyEffectiveEntries => Nameserver is { Count: > 0 } || NameserverPolicy is { Count: > 0 }
         || ProxyServerNameserverPolicy is { Count: > 0 } || FakeIpFilter is { Count: > 0 }
         || DefaultNameserver is { Count: > 0 } || DirectNameserver is { Count: > 0 }
         || ProxyServerNameserver is { Count: > 0 } || Fallback is { Count: > 0 };
@@ -576,7 +581,8 @@ public sealed class BackupData {
     private string? _activeSub;
     [JI] internal bool ActiveSubSpecified { get; private set; }
     public AppSettings Settings { get; set; } = new();
-    [JI(Condition = JIC.Never)] public string? ActiveSub {
+    [JI(Condition = JIC.Never)]
+    public string? ActiveSub {
         get => _activeSub;
         set { _activeSub = value; ActiveSubSpecified = true; }
     }
@@ -792,7 +798,10 @@ public sealed class DnsRecordItem {
     public bool Cached { get; set; }
     public static string ClassifySource(string? raw) => (raw?.Trim().ToLowerInvariant()) switch {
         "fake-ip" or "fakeip" or "suppressed" => "fake-ip",
-        "cache" => "cache", "hosts" => "hosts", "error" => "error", _ => "upstream"
+        "cache" => "cache",
+        "hosts" => "hosts",
+        "error" => "error",
+        _ => "upstream"
     };
     public static bool MatchesFilter(DnsRecordItem r, string q, string src, string qt) {
         if ((!string.IsNullOrEmpty(src) && ClassifySource(r.Source) != src)

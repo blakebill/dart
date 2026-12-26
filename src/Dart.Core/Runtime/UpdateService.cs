@@ -8,11 +8,11 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Dart.Core.Models;
 using Dart.Core.Storage;
-using Fu = Dart.Core.Storage.FileUtils;
-using Jc = Dart.Core.Serialization.DartJsonContext;
 using static System.IO.Path;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
+using Fu = Dart.Core.Storage.FileUtils;
+using Jc = Dart.Core.Serialization.DartJsonContext;
 
 namespace Dart.Core.Runtime;
 
@@ -86,9 +86,9 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
     }
     private static UpdateCheckInfo MakeInfo(
         bool hasUp, string cur, string latest, string? url, string? sha, long? sz, string? html, string repo) => new() {
-        HasUpdate = hasUp, CurrentVersion = cur, LatestVersion = latest, DownloadUrl = url, Sha256 = sha,
-        AssetSize = sz, ReleasePageUrl = html ?? $"https://github.com/{repo}/releases/latest"
-    };
+            HasUpdate = hasUp, CurrentVersion = cur, LatestVersion = latest, DownloadUrl = url, Sha256 = sha,
+            AssetSize = sz, ReleasePageUrl = html ?? $"https://github.com/{repo}/releases/latest"
+        };
 
     public async Task<UpdateCheckInfo> CheckAppUpdateAsync(int proxyPort, CancellationToken ct = default, bool preferNoCore = false) {
         var (tag, rel) = await CA(ResolveLatestReleaseAsync(GitHubRepo, proxyPort, ct));
@@ -220,8 +220,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
             if (coreManager.IsRunning) Fu.ReplaceFile(stagedFgd, Combine(coreManager.CoreDataDirectory, "fletch.fgd.stage"));
             else {
                 var backedUp = BackupCurrentGeoDataForRollback();
-                try { Fu.ReplaceFile(stagedFgd, coreManager.FletchGeoDataPath); }
-                catch {
+                try { Fu.ReplaceFile(stagedFgd, coreManager.FletchGeoDataPath); } catch {
                     if (backedUp && File.Exists(coreManager.FletchPreviousGeoDataPath))
                         Try(() => Fu.ReplaceFile(coreManager.FletchPreviousGeoDataPath, coreManager.FletchGeoDataPath));
                     throw;
@@ -296,8 +295,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                 Exception? recEx = null;
                 if (restored || (!committed && spec.IsCurrentAssetValid())) {
                     using var recCts = CreateRecoveryCts(15_000);
-                    try { await CA(host.StartCoreUnlockedAsync(recCts.Token, wasSys)); }
-                    catch (Exception ex) { recEx = ex; }
+                    try { await CA(host.StartCoreUnlockedAsync(recCts.Token, wasSys)); } catch (Exception ex) { recEx = ex; }
                 } else recEx = new InvalidOperationException(spec.BackupMissingError);
                 if (recEx != null) {
                     if (jRec != null) Try(() => host.Transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
@@ -386,15 +384,13 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                             var r = await CA(host.Api.ReloadFletchGeoDataAsync(opCt));
                             BackupCurrentGeoDataForRollback();
                             if (File.Exists(staged)) {
-                                try { Fu.ReplaceFile(staged, coreManager.FletchGeoDataPath); }
-                                catch { Fu.TryDelete(staged); }
+                                try { Fu.ReplaceFile(staged, coreManager.FletchGeoDataPath); } catch { Fu.TryDelete(staged); }
                             }
                             CommitFletchGeoDataTimestamp();
                             var asn = r.HasAsn ? $" / {r.AsnRanges} ASN" : "";
                             host.Host.Log($"Hot-reloaded {FletchGeoDataFileName} from {FletchGeoDataRepo}: "
                                 + $"{r.GeositeCategories} GeoSite / {r.GeoipCategories} GeoIP{asn} ({r.FileSize} B).");
-                        } catch (OperationCanceledException) { throw; }
-                        catch (Exception ex) {
+                        } catch (OperationCanceledException) { throw; } catch (Exception ex) {
                             host.Host.Log($"Hot .fgd reload via /fletch/geodata/reload failed ({host.RedactMessage(ex.Message)}); "
                                 + "stopping core to commit.");
                             await CA(stopForCommitAsync());
@@ -491,8 +487,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
             var info = await CA(CheckFletchCoreUpdateAsync(curVer, port, tc.Token, overrideReleaseApiUrl));
             (_lastCoreCheckProxy, _lastCoreCheckOk, _lastCoreCheckTick) = (usedProxy, true, Environment.TickCount64);
             RecordDetectedCoreUpdate(info.HasUpdate ? info.LatestVersion : null, curVer, host.Host.RaiseStateChanged);
-        } catch { (_lastCoreCheckProxy, _lastCoreCheckOk, _lastCoreCheckTick) = (usedProxy, false, Environment.TickCount64); }
-        finally { Interlocked.Exchange(ref _coreCheckInFlight, 0); }
+        } catch { (_lastCoreCheckProxy, _lastCoreCheckOk, _lastCoreCheckTick) = (usedProxy, false, Environment.TickCount64); } finally { Interlocked.Exchange(ref _coreCheckInFlight, 0); }
     }
     internal async Task<(string Version, bool Restarted)> InstallFletchCoreAsync(
         StagedAssetUpdateHost host, Action<double, string>? onProgress = null, CancellationToken ct = default) {
@@ -510,9 +505,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         if (needsGeo) {
             rep?.Invoke(w, Msg("Downloading Fletch fast rule index (fletch.fgd)...", "正在下载 Fletch 快速规则索引 (fletch.fgd)..."));
             var gp = Prog(p => w + p * (1.0 - w), "Downloading Fletch rule index...", "正在下载 Fletch 规则索引...");
-            try { await CA(UpdateGeoDataSafelyAsync(host, gp, ct)); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) { host.Host.Log($"[gui] Optional Fletch rule index fetch skipped: {ex.Message}"); }
+            try { await CA(UpdateGeoDataSafelyAsync(host, gp, ct)); } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch (Exception ex) { host.Host.Log($"[gui] Optional Fletch rule index fetch skipped: {ex.Message}"); }
         }
         rep?.Invoke(1.0, Msg("Fletch Core ready.", "Fletch 内核已就绪。"));
         host.Host.RaiseStateChanged();
@@ -527,8 +520,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
     private async Task<T> WithStageDirAsync<T>(string prefix, Func<string, Task<T>> action) {
         var dir = Combine(coreManager.RuntimeDirectory, $"{prefix}-{Environment.ProcessId}-{Guid.NewGuid():N}"[..24]);
         Directory.CreateDirectory(dir);
-        try { return await CA(action(dir)); }
-        finally { Try(() => Directory.Delete(dir, true)); }
+        try { return await CA(action(dir)); } finally { Try(() => Directory.Delete(dir, true)); }
     }
     private static async Task<(GitHubAssetDto Asset, string Sha256)> RequireAssetAsync(
         string repo, string tag, GitHubReleaseDto? rel, Func<List<GitHubAssetDto>, GitHubAssetDto?> find,
@@ -543,10 +535,9 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         foreach (var cand in tagCands) {
             var bUrl = $"https://github.com/{repo}/releases/download/{cand}";
             foreach (var f in (ReadOnlySpan<string>)["SHA256SUMS.txt", "SHA256SUMS"]) try {
-                if (ExtractChecksum(await CA(DownloadStringAsync($"{bUrl}/{f}", proxyPort, ct)), canonical) is { } sha)
-                    return (new() { Name = canonical, BrowserDownloadUrl = $"{bUrl}/{canonical}" }, sha);
-            } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) { lastErr = ex; }
+                    if (ExtractChecksum(await CA(DownloadStringAsync($"{bUrl}/{f}", proxyPort, ct)), canonical) is { } sha)
+                        return (new() { Name = canonical, BrowserDownloadUrl = $"{bUrl}/{canonical}" }, sha);
+                } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch (Exception ex) { lastErr = ex; }
         }
         throw lastErr ?? new InvalidOperationException($"Release asset {canonical} in {repo} has no trusted SHA-256 digest.");
     }
@@ -558,8 +549,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         try {
             var txt = await CA(DownloadStringAsync(u, proxyPort, ct));
             return ExtractChecksum(txt, asset?.Name ?? fbName) ?? (alt != null ? ExtractChecksum(txt, alt) : null);
-        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch { return null; }
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { return null; }
     }
     private static GitHubAssetDto? FindFletchZip(List<GitHubAssetDto> assets, string arch, string canonical) =>
         assets.Where(a => a.Name != null && a.BrowserDownloadUrl != null && a.Name.Contains("fletch", IC)
@@ -591,8 +581,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         try {
             if (await CA(GetRel($"https://api.github.com/repos/{repo}/releases/latest")) is { TagName.Length: > 0 } rel2)
                 return (rel2.TagName, rel2);
-        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch { }
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { }
         var jsd = await CA(DownloadStringAsync($"https://data.jsdelivr.com/v1/packages/gh/{repo}", proxyPort, ct));
         return (ExtractJsDelivrVersions(jsd).Where(static v => ParseTag(v) != null)
             .OrderByDescending(static v => v, Comparer<string>.Create(CompareVersionTags)).FirstOrDefault()
@@ -606,8 +595,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
     public static async Task<T> ExecuteWithProxyFallbackAsync<T>(
         string url, int proxyPort, Func<int, Task<T>> action, CancellationToken ct) {
         if (proxyPort > 0 && !(Uri.TryCreate(url, UriKind.Absolute, out var u) && u.IsLoopback))
-            try { return await CA(action(proxyPort)); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { }
+            try { return await CA(action(proxyPort)); } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { }
         return await CA(action(0));
     }
     private static Task<T> FetchAsync<T>(

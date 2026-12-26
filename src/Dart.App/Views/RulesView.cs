@@ -321,13 +321,13 @@ public sealed partial class RulesView : ShellPageBase {
     private async Task<(List<RuleDisplayItem> Items, bool IsLive)> LoadAuthoritativeLiveRulesAsync() {
         var (items, live) = (new List<RuleDisplayItem>(), Ctrl.Core.IsRunning);
         if (live) try {
-            var liveRules = await Ctrl.Api.GetLiveRulesAsync();
-            if (liveRules.Count > 0) items = [.. liveRules.Select((r, i) => new RuleDisplayItem(i + 1, r.Type, r.Payload, r.Proxy))];
-        } catch { }
+                var liveRules = await Ctrl.Api.GetLiveRulesAsync();
+                if (liveRules.Count > 0) items = [.. liveRules.Select((r, i) => new RuleDisplayItem(i + 1, r.Type, r.Payload, r.Proxy))];
+            } catch { }
         if (items.Count == 0) try {
-            var (_, built) = await Ctrl.BuildCurrentConfigInternalAsync();
-            (items, live) = ([.. built.Rules.Select((r, i) => ParseRawRuleLine(i + 1, r))], false);
-        } catch { }
+                var (_, built) = await Ctrl.BuildCurrentConfigInternalAsync();
+                (items, live) = ([.. built.Rules.Select((r, i) => ParseRawRuleLine(i + 1, r))], false);
+            } catch { }
         return (items, live);
     }
     private void CommitAuthoritativeRules(List<RuleDisplayItem> items, string dataKey, string lang, bool live) {
@@ -563,8 +563,7 @@ public sealed partial class RulesView : ShellPageBase {
         public string TypeUpper { get; } = type.ToUpperInvariant();
         public string Payload { get; } = payload;
         public string Target { get; } = target;
-        public byte CategoryId { get; } = target.Trim().ToLowerInvariant() switch
-            { "direct" => 1, "reject" or "reject-drop" or "block" => 2, _ => 0 };
+        public byte CategoryId { get; } = target.Trim().ToLowerInvariant() switch { "direct" => 1, "reject" or "reject-drop" or "block" => 2, _ => 0 };
     }
     private sealed partial class LiveRuleRowControl : Grid {
         private readonly TextBlock _idxText = Txt(size: 11, subtle: true, mono: true),

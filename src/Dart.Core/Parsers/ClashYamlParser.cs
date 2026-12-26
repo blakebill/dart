@@ -411,8 +411,7 @@ public static class ClashYamlParser {
             }
             var k = ks.Value;
             if (!p.MoveNext()) return false;
-            if (selectWriter(k) is { } w) { w.WritePropertyName(k); if (!WriteParserVal(p, w, 1, k, false)) return false; }
-            else if (!SkipParserVal(p)) return false;
+            if (selectWriter(k) is { } w) { w.WritePropertyName(k); if (!WriteParserVal(p, w, 1, k, false)) return false; } else if (!SkipParserVal(p)) return false;
         }
         if (p.Current is not MappingEnd) return false;
         while (p.MoveNext()) if (p.Current is AnchorAlias) return false;
@@ -455,8 +454,7 @@ public static class ClashYamlParser {
                     }
                     var kv = ks.Value;
                     if (!p.MoveNext()) return false;
-                    if (!IsBadKey(kv.AsSpan())) { w.WritePropertyName(kv); if (!WriteParserVal(p, w, depth + 1, kv, childForce)) return false; }
-                    else if (!SkipParserVal(p)) return false;
+                    if (!IsBadKey(kv.AsSpan())) { w.WritePropertyName(kv); if (!WriteParserVal(p, w, depth + 1, kv, childForce)) return false; } else if (!SkipParserVal(p)) return false;
                 }
                 if (p.Current is not MappingEnd) return false;
                 w.WriteEndObject();
@@ -812,8 +810,11 @@ public static class ClashYamlParser {
     internal static string StripIpv6Brackets(string h) =>
         h.Length >= 4 && h[0] == '[' && h[^1] == ']' && IPAddress.TryParse(h[1..^1], out _) ? h[1..^1] : h;
     internal static string? ScalarStr(JsonElement el) => el.ValueKind switch {
-        JsonValueKind.String => el.GetString(), JsonValueKind.Number => el.GetRawText(),
-        JsonValueKind.True => "true", JsonValueKind.False => "false", _ => null
+        JsonValueKind.String => el.GetString(),
+        JsonValueKind.Number => el.GetRawText(),
+        JsonValueKind.True => "true",
+        JsonValueKind.False => "false",
+        _ => null
     };
     internal static string JStr(JsonElement o, string k) => o.TryGetProperty(k, out var el) ? ScalarStr(el) ?? "" : "";
     private static JsonElement? JObj(JsonElement o, string k) =>

@@ -226,19 +226,19 @@ internal static class Program {
             case "smart": return Req("get_smart_telemetry");
             case "logs": return Req("list_logs");
             case "node" when pos.Count >= 2: {
-                var sub = pos[1].ToLowerInvariant();
-                if (sub is "list" or "ls") return Req("list_nodes");
-                if (sub == "unpin") { p.Pin = false; return Req("select_node"); }
-                if (sub == "test") { p.Node = parsed.Node ?? (pos.Count >= 3 ? pos[2] : null); return Req("test_nodes"); }
-                if (sub == "select") {
-                    if (pos.Count < 3) { error = "Usage: dartctl node select <node-or-group> [--group <g>] [--pin] [--dry-run]"; return null; }
-                    p.Node = pos[2];
-                    if (parsed.Pin) p.Pin = true;
-                    return Req("select_node");
+                    var sub = pos[1].ToLowerInvariant();
+                    if (sub is "list" or "ls") return Req("list_nodes");
+                    if (sub == "unpin") { p.Pin = false; return Req("select_node"); }
+                    if (sub == "test") { p.Node = parsed.Node ?? (pos.Count >= 3 ? pos[2] : null); return Req("test_nodes"); }
+                    if (sub == "select") {
+                        if (pos.Count < 3) { error = "Usage: dartctl node select <node-or-group> [--group <g>] [--pin] [--dry-run]"; return null; }
+                        p.Node = pos[2];
+                        if (parsed.Pin) p.Pin = true;
+                        return Req("select_node");
+                    }
+                    error = $"Unknown node subcommand '{pos[1]}'.";
+                    return null;
                 }
-                error = $"Unknown node subcommand '{pos[1]}'.";
-                return null;
-            }
             case "mode":
                 if (pos.Count < 2) { error = "Usage: dartctl mode <rule|global|direct|block> [--dry-run]"; return null; }
                 p.Mode = pos[1];
@@ -252,46 +252,46 @@ internal static class Program {
                 p.Enable = tOn;
                 return Req("toggle_tun");
             case "route": {
-                var target = pos.Count >= 3 && EqI(pos[1], "explain") ? pos[2] : pos.Count >= 2 ? pos[1] : null;
-                if (string.IsNullOrWhiteSpace(target)) {
-                    error = "Usage: dartctl route explain <host-or-ip[:port]> [--network tcp|udp] [--process <exe>] [--no-dns]";
+                    var target = pos.Count >= 3 && EqI(pos[1], "explain") ? pos[2] : pos.Count >= 2 ? pos[1] : null;
+                    if (string.IsNullOrWhiteSpace(target)) {
+                        error = "Usage: dartctl route explain <host-or-ip[:port]> [--network tcp|udp] [--process <exe>] [--no-dns]";
+                        return null;
+                    }
+                    p.Target = target;
+                    return Req("route_explain");
+                }
+            case "rule" when pos.Count >= 2: {
+                    var sub = pos[1].ToLowerInvariant();
+                    if (sub is "list" or "ls") return Req("list_rules");
+                    if (sub == "add") {
+                        if (pos.Count < 5) { error = "Usage: dartctl rule add <type> <value> <outbound> [--dry-run]"; return null; }
+                        (p.Action, p.RuleType, p.Value, p.Outbound) = ("add", pos[2], pos[3], pos[4]);
+                        return Req("manage_rule");
+                    }
+                    if (sub is "remove" or "rm" or "del") {
+                        if (pos.Count < 3) { error = "Usage: dartctl rule remove <rule-id> [--dry-run]"; return null; }
+                        (p.Action, p.RuleId) = ("remove", pos[2]);
+                        return Req("manage_rule");
+                    }
+                    error = $"Unknown rule subcommand '{pos[1]}'.";
                     return null;
                 }
-                p.Target = target;
-                return Req("route_explain");
-            }
-            case "rule" when pos.Count >= 2: {
-                var sub = pos[1].ToLowerInvariant();
-                if (sub is "list" or "ls") return Req("list_rules");
-                if (sub == "add") {
-                    if (pos.Count < 5) { error = "Usage: dartctl rule add <type> <value> <outbound> [--dry-run]"; return null; }
-                    (p.Action, p.RuleType, p.Value, p.Outbound) = ("add", pos[2], pos[3], pos[4]);
-                    return Req("manage_rule");
-                }
-                if (sub is "remove" or "rm" or "del") {
-                    if (pos.Count < 3) { error = "Usage: dartctl rule remove <rule-id> [--dry-run]"; return null; }
-                    (p.Action, p.RuleId) = ("remove", pos[2]);
-                    return Req("manage_rule");
-                }
-                error = $"Unknown rule subcommand '{pos[1]}'.";
-                return null;
-            }
             case "conn":
                 if (pos.Count == 1 || (pos.Count == 2 && pos[1].ToLowerInvariant() is "list" or "ls"))
                     return Req("list_connections");
                 error = $"Unknown conn subcommand '{pos[1]}'. Usage: dartctl conn [list]";
                 return null;
             case "dns" when pos.Count >= 2: {
-                var sub = pos[1].ToLowerInvariant();
-                if (sub == "records") return Req("list_dns_records");
-                if (sub == "check") {
-                    if (pos.Count < 3) { error = "Usage: dartctl dns check <domain>"; return null; }
-                    p.Target = pos[2];
-                    return Req("dns_check");
+                    var sub = pos[1].ToLowerInvariant();
+                    if (sub == "records") return Req("list_dns_records");
+                    if (sub == "check") {
+                        if (pos.Count < 3) { error = "Usage: dartctl dns check <domain>"; return null; }
+                        p.Target = pos[2];
+                        return Req("dns_check");
+                    }
+                    error = $"Unknown dns subcommand '{pos[1]}'.";
+                    return null;
                 }
-                error = $"Unknown dns subcommand '{pos[1]}'.";
-                return null;
-            }
             case "flush":
                 p.Action = pos.Count >= 2 ? pos[1] : "dns";
                 return Req("flush_runtime");
@@ -383,7 +383,9 @@ internal static class Program {
 
     private static bool EqI(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     private static bool? ParseOnOff(string s) => s.Trim().ToLowerInvariant() switch {
-        "on" or "true" or "1" or "enable" => true, "off" or "false" or "0" or "disable" => false, _ => null
+        "on" or "true" or "1" or "enable" => true,
+        "off" or "false" or "0" or "disable" => false,
+        _ => null
     };
 
     private static void PrintUsage() => Console.WriteLine("""

@@ -114,8 +114,7 @@ public static partial class AppDialogs {
                         !string.IsNullOrWhiteSpace(output) ? output.Trim()
                             : ok ? T("Configuration syntax validation passed.", "配置语法校验通过。")
                                  : T("Configuration syntax validation failed.", "配置语法校验未通过。"), !ok);
-                } catch (OperationCanceledException) { }
-                catch (Exception ex) { if (!scope.Closed) FinishVal(T("Error", "异常"), "fail", ex.Message, true); }
+                } catch (OperationCanceledException) { } catch (Exception ex) { if (!scope.Closed) FinishVal(T("Error", "异常"), "fail", ex.Message, true); }
             }
             scope.Track(RunCheckAsync());
             await scope.ShowAsync(dlg, () => { stopNotice(); MakeDialogCleanup(spinner, lineFactory.TrimPool)(); });
@@ -224,8 +223,7 @@ public static partial class AppDialogs {
                 var json = JsonSerializer.Serialize(last, DartJsonContext.Default.NetworkDiagResult);
                 FileUtils.WriteTextAtomic(path, ctrl.Toolbox.RedactForExport(json));
                 showNotice(L(en, $"Saved report: {path}", $"诊断报告已导出：{path}"), false);
-            } catch (Exception ex) { showNotice(ex.Message, true); }
-            finally { exportBtn.IsEnabled = true; }
+            } catch (Exception ex) { showNotice(ex.Message, true); } finally { exportBtn.IsEnabled = true; }
         };
         _ = RunDiagAsync();
         await scope.ShowAsync(BuildDlg(root, I18n.T("tools.diag", ctrl.Store.CurrentLanguage),
@@ -234,12 +232,19 @@ public static partial class AppDialogs {
     }
 
     private static string FormatDiagLabel(string id, bool en) => id switch {
-        "coreInstalled" => L(en, "Core Binary", "内核文件"), "coreRunning" => L(en, "Core Process", "内核进程"),
-        "mixedPort" => L(en, "Mixed Port", "代理端口"), "apiPort" => L(en, "API Port", "控制端口"),
-        "clashApi" => L(en, "Controller API", "控制接口"), "geodataBackend" => L(en, "GeoData Engine", "GeoData 引擎"),
-        "systemProxy" => L(en, "System Proxy", "系统代理"), "tun" => L(en, "TUN Adapter", "TUN 虚拟网卡"),
-        "dns" => L(en, "System DNS", "系统 DNS"), "directIp" => L(en, "Direct Egress", "直连出口 IP"),
-        "proxyIp" => L(en, "Proxy Egress", "代理出口 IP"), "egressCompare" => L(en, "Egress Compare", "出口对比"), _ => id
+        "coreInstalled" => L(en, "Core Binary", "内核文件"),
+        "coreRunning" => L(en, "Core Process", "内核进程"),
+        "mixedPort" => L(en, "Mixed Port", "代理端口"),
+        "apiPort" => L(en, "API Port", "控制端口"),
+        "clashApi" => L(en, "Controller API", "控制接口"),
+        "geodataBackend" => L(en, "GeoData Engine", "GeoData 引擎"),
+        "systemProxy" => L(en, "System Proxy", "系统代理"),
+        "tun" => L(en, "TUN Adapter", "TUN 虚拟网卡"),
+        "dns" => L(en, "System DNS", "系统 DNS"),
+        "directIp" => L(en, "Direct Egress", "直连出口 IP"),
+        "proxyIp" => L(en, "Proxy Egress", "代理出口 IP"),
+        "egressCompare" => L(en, "Egress Compare", "出口对比"),
+        _ => id
     };
 
     public static Task ShowPortInspectorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
@@ -306,8 +311,11 @@ public static partial class AppDialogs {
         dlg.PrimaryButtonClick += (_, e) => {
             e.Cancel = true;
             CopyText(string.Join("\r\n", rows.Where(r => r.CopyKey != null).Select(r => r.CopyKey switch {
-                "Process" => $"Process: {procName} ({m.ProcessPath})", "Rule" => $"Rule: {conn.Rule}",
-                "Traffic" => $"Traffic: Down {down} / Up {up}", "ID" => $"ID: {conn.Id}", _ => $"{r.CopyKey}: {r.Val}"
+                "Process" => $"Process: {procName} ({m.ProcessPath})",
+                "Rule" => $"Rule: {conn.Rule}",
+                "Traffic" => $"Traffic: Down {down} / Up {up}",
+                "ID" => $"ID: {conn.Id}",
+                _ => $"{r.CopyKey}: {r.Val}"
             })));
         };
         await ShowDialogSerializedAsync(dlg);
@@ -321,7 +329,8 @@ public static partial class AppDialogs {
         var s when EqI(s, "ActivateProfile") => L(en, "Profile Switch", "配置切换"),
         var s when EqI(s, "SaveRawSubscription") => L(en, "Profile Save", "配置保存"),
         var s when EqI(s, "SwitchTunMode") => L(en, "TUN Switch", "TUN 切换"),
-        var s when s.Length > 0 => s, _ => L(en, "Unknown Operation", "未知操作")
+        var s when s.Length > 0 => s,
+        _ => L(en, "Unknown Operation", "未知操作")
     };
 
     private static (string Label, string Tone) FormatRecoveryPhase(string phase, bool en) => (phase ?? "").Trim() switch {
@@ -330,7 +339,8 @@ public static partial class AppDialogs {
         var s when EqI(s, "ApplyingExternal") => (L(en, "Applying", "应用中"), "warn"),
         var s when EqI(s, "CommittedIndex") => (L(en, "Committed", "已提交"), "accent"),
         var s when EqI(s, "Preparing") || EqI(s, "Prepared") || EqI(s, "started") => (L(en, "Preparing", "准备中"), "neutral"),
-        var s when s.Length > 0 => (s, "neutral"), _ => ("-", "neutral")
+        var s when s.Length > 0 => (s, "neutral"),
+        _ => ("-", "neutral")
     };
 
     public static async Task ShowPendingRecoveryDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {

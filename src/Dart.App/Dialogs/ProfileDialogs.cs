@@ -47,8 +47,7 @@ public static partial class AppDialogs {
             : L(en, stoppedHintEn, stoppedHintZh);
         var ownerHwnd = App.CurrentApp.MainShell is { } sh ? WinRT.Interop.WindowNative.GetWindowHandle(sh) : 0;
         return RawProfileEditorWindow.ShowModalAsync(ownerHwnd, title, initialRaw, IsDarkTheme, en, async edited => {
-            try { return await onSaveAsync(edited); }
-            catch (OperationSupersededException) {
+            try { return await onSaveAsync(edited); } catch (OperationSupersededException) {
                 return L(en, "Save was interrupted by another operation. Click Save to try again.",
                     "保存被其他操作中断，请再次点击「保存」重试。");
             } catch (OperationRecoveryException ex) {
@@ -237,9 +236,11 @@ public static partial class AppDialogs {
                             RenderSelected(); RenderAvailable();
                         })));
                 row.Padding = new(8, 5, 6, 5);
-                selectedStack.Children.Add(new Border { CornerRadius = new(6), BorderThickness = new(1), Child = row,
+                selectedStack.Children.Add(new Border {
+                    CornerRadius = new(6), BorderThickness = new(1), Child = row,
                     Background = idx == 0 ? SelectedSurfaceBrush() : BrushOf(Microsoft.UI.Colors.Transparent),
-                    BorderBrush = idx == 0 ? SelectedBorderBrush() : DividerBrush() });
+                    BorderBrush = idx == 0 ? SelectedBorderBrush() : DividerBrush()
+                });
             }
         }
         (renderSelRef, renderAvailRef) = (RenderSelected, RenderAvailable);

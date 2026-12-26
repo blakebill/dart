@@ -1,12 +1,12 @@
 using System.Buffers;
 using System.Buffers.Binary;
-using Dart.Core.Models;
-using Dart.Core.Storage;
 using System.IO.Pipes;
-using System.Security.AccessControl;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
+using Dart.Core.Models;
+using Dart.Core.Storage;
 using Microsoft.Win32.SafeHandles;
 using static System.Runtime.InteropServices.StringMarshalling;
 using static System.Runtime.InteropServices.UnmanagedType;
@@ -51,7 +51,8 @@ public static partial class Win32Native {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct FILETIME { public uint dwLowDateTime, dwHighDateTime; }
-    [StructLayout(LayoutKind.Sequential)] public struct BY_HANDLE_FILE_INFORMATION {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BY_HANDLE_FILE_INFORMATION {
         public uint dwFileAttributes;
         public FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime;
         public uint dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow;
@@ -65,57 +66,67 @@ public static partial class Win32Native {
     public struct MONITORINFO { public uint cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
     [StructLayout(LayoutKind.Sequential)]
     public struct MIB_TCPROW_OWNER_PID { public uint dwState, dwLocalAddr, dwLocalPort, dwRemoteAddr, dwRemotePort, dwOwningPid; }
-    [StructLayout(LayoutKind.Sequential)] public unsafe struct NOTIFYICONDATAW {
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct NOTIFYICONDATAW {
         public uint cbSize; public nint hWnd; public uint uID, uFlags, uCallbackMessage; public nint hIcon;
         public fixed ushort szTip[128]; public uint dwState, dwStateMask; public fixed ushort szInfo[256];
         public uint uVersion; public fixed ushort szInfoTitle[64]; public uint dwInfoFlags; public Guid guidItem;
         public nint hBalloonIcon;
     }
-    [StructLayout(LayoutKind.Sequential)] public struct WNDCLASSEXW {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WNDCLASSEXW {
         public uint cbSize, style; public nint lpfnWndProc; public int cbClsExtra, cbWndExtra;
         public nint hInstance, hIcon, hCursor, hbrBackground, lpszMenuName, lpszClassName, hIconSm;
     }
-    [StructLayout(LayoutKind.Sequential)] public struct INET_FIREWALL_APP_CONTAINER {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct INET_FIREWALL_APP_CONTAINER {
         public nint appContainerSid, userSid, appContainerName, displayName, description;
         public INET_FIREWALL_AC_CAPABILITIES capabilities; public INET_FIREWALL_AC_BINARIES binaries;
         public nint workingDirectory, packageFullName;
     }
-    [StructLayout(LayoutKind.Sequential)] public unsafe struct MIB_TCP6ROW_OWNER_PID {
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct MIB_TCP6ROW_OWNER_PID {
         public fixed byte ucLocalAddr[16]; public uint dwLocalScopeId, dwLocalPort;
         public fixed byte ucRemoteAddr[16]; public uint dwRemoteScopeId, dwRemotePort, dwState, dwOwningPid;
     }
-    [StructLayout(LayoutKind.Sequential)] public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
         public long PerProcessUserTimeLimit, PerJobUserTimeLimit; public uint LimitFlags;
         public nuint MinimumWorkingSetSize, MaximumWorkingSetSize; public uint ActiveProcessLimit;
         public nint Affinity; public uint PriorityClass, SchedulingClass;
     }
-    [StructLayout(LayoutKind.Sequential)] public struct IO_COUNTERS {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS {
         public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
         public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
     }
-    [StructLayout(LayoutKind.Sequential)] public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
         public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation; public IO_COUNTERS IoInfo;
         public nuint ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
     }
-    [StructLayout(LayoutKind.Sequential)] public unsafe struct PROCESSENTRY32W {
+    [StructLayout(LayoutKind.Sequential)]
+    public unsafe struct PROCESSENTRY32W {
         public uint dwSize, cntUsage, th32ProcessID; public nuint th32DefaultHeapID;
         public uint th32ModuleID, cntThreads, th32ParentProcessID; public int pcPriClassBase;
         public uint dwFlags; public fixed char szExeFile[260];
     }
-    [StructLayout(LayoutKind.Explicit, Size = 28)] public unsafe struct SOCKADDR_INET {
+    [StructLayout(LayoutKind.Explicit, Size = 28)]
+    public unsafe struct SOCKADDR_INET {
         [FieldOffset(0)] public ushort Family; [FieldOffset(4)] public fixed byte Ipv4Addr[4];
         [FieldOffset(8)] public fixed byte Ipv6Addr[16]; [FieldOffset(24)] public uint Ipv6ScopeId;
     }
-    [StructLayout(LayoutKind.Sequential)] public struct IP_ADDRESS_PREFIX
-        { public SOCKADDR_INET Prefix; public byte PrefixLength; private byte _p1, _p2, _p3; }
-    [StructLayout(LayoutKind.Sequential)] public struct MIB_IPFORWARD_ROW2 {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IP_ADDRESS_PREFIX { public SOCKADDR_INET Prefix; public byte PrefixLength; private byte _p1, _p2, _p3; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MIB_IPFORWARD_ROW2 {
         public ulong InterfaceLuid; public uint InterfaceIndex; public IP_ADDRESS_PREFIX DestinationPrefix; public SOCKADDR_INET NextHop;
         public byte SitePrefixLength; private byte _p1, _p2, _p3; public uint ValidLifetime, PreferredLifetime, Metric; public int Protocol;
         public byte Loopback, AutoconfigureAddress, Publish, Immortal; public uint Age; public int Origin;
     }
 
-    [LibraryImport("wininet.dll")] [return: MarshalAs(Bool)] public static partial bool InternetSetOptionW(nint h, int o, nint b, int l);
-    [LibraryImport("dnsapi.dll")] [return: MarshalAs(Bool)] public static partial bool DnsFlushResolverCache();
+    [LibraryImport("wininet.dll")][return: MarshalAs(Bool)] public static partial bool InternetSetOptionW(nint h, int o, nint b, int l);
+    [LibraryImport("dnsapi.dll")][return: MarshalAs(Bool)] public static partial bool DnsFlushResolverCache();
     [LibraryImport(Fw)] public static partial uint NetworkIsolationEnumAppContainers(uint f, out uint c, out nint acs);
     [LibraryImport(Fw)] public static partial uint NetworkIsolationFreeAppContainers(nint acs);
     [LibraryImport(Fw)] public static partial uint NetworkIsolationGetAppContainerConfig(out uint c, out nint sids);
@@ -124,33 +135,38 @@ public static partial class Win32Native {
     [LibraryImport(Ole)] public static partial void CoUninitialize();
     [LibraryImport(Ole)] public static partial int CoCreateInstance(ref Guid c, nint o, uint x, ref Guid i, out nint p);
     [LibraryImport(K32)] public static partial nint GetProcessHeap();
-    [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool HeapFree(nint h, uint f, nint m);
+    [LibraryImport(K32)][return: MarshalAs(Bool)] public static partial bool HeapFree(nint h, uint f, nint m);
     [LibraryImport(K32)] public static partial nint GetCurrentProcess();
     [LibraryImport(K32)] public static partial uint GetCurrentThreadId();
-    [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool SetProcessWorkingSetSize(nint p, nint min, nint max);
+    [LibraryImport(K32)][return: MarshalAs(Bool)] public static partial bool SetProcessWorkingSetSize(nint p, nint min, nint max);
     [LibraryImport(K32, StringMarshalling = Utf16)] public static partial nint GetModuleHandleW(string? mod);
     [LibraryImport(K32, StringMarshalling = Utf16)] public static partial nint CreateJobObjectW(nint a, string? n);
-    [LibraryImport(K32)] [return: MarshalAs(Bool)]
+    [LibraryImport(K32)]
+    [return: MarshalAs(Bool)]
     public static partial bool SetInformationJobObject(nint j, int cls, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, uint len);
-    [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool AssignProcessToJobObject(nint j, nint p);
-    [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool CloseHandle(nint h);
+    [LibraryImport(K32)][return: MarshalAs(Bool)] public static partial bool AssignProcessToJobObject(nint j, nint p);
+    [LibraryImport(K32)][return: MarshalAs(Bool)] public static partial bool CloseHandle(nint h);
     [LibraryImport(K32, StringMarshalling = Utf16, SetLastError = true)]
     public static partial nint CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, nint lpSecurityAttributes,
         uint dwCreationDisposition, uint dwFlagsAndAttributes, nint hTemplateFile);
-    [LibraryImport(K32, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(K32, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
     [LibraryImport(K32, SetLastError = true)]
     public static unsafe partial uint GetFinalPathNameByHandleW(SafeFileHandle hFile, char* lpszFilePath, uint cchFilePath, uint dwFlags);
-    [LibraryImport(K32, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(K32, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
-    [LibraryImport(K32, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(K32, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint clientProcessId);
     [LibraryImport(K32, SetLastError = true)] public static partial nint OpenProcess(uint desiredAccess, [MarshalAs(Bool)] bool inherit, uint pid);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
     [LibraryImport(K32)] public static partial nint CreateToolhelp32Snapshot(uint f, uint pid);
-    [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool Process32FirstW(nint s, ref PROCESSENTRY32W p);
-    [LibraryImport(K32)] [return: MarshalAs(Bool)] public static partial bool Process32NextW(nint s, ref PROCESSENTRY32W p);
+    [LibraryImport(K32)][return: MarshalAs(Bool)] public static partial bool Process32FirstW(nint s, ref PROCESSENTRY32W p);
+    [LibraryImport(K32)][return: MarshalAs(Bool)] public static partial bool Process32NextW(nint s, ref PROCESSENTRY32W p);
     [LibraryImport("iphlpapi.dll")]
     public static partial uint GetExtendedTcpTable(nint t, ref int sz, [MarshalAs(Bool)] bool ord, int af, int cls, uint r);
     [LibraryImport("iphlpapi.dll")] public static partial uint GetIpForwardTable2(ushort af, out nint table);
@@ -158,68 +174,78 @@ public static partial class Win32Native {
     [LibraryImport("iphlpapi.dll")] public static partial void InitializeIpForwardEntry(out MIB_IPFORWARD_ROW2 row);
     [LibraryImport("iphlpapi.dll")] public static partial uint CreateIpForwardEntry2(ref MIB_IPFORWARD_ROW2 row);
     [LibraryImport("iphlpapi.dll")] public static partial uint DeleteIpForwardEntry2(ref MIB_IPFORWARD_ROW2 row);
-    [LibraryImport("shell32.dll")] [return: MarshalAs(Bool)] public static partial bool Shell_NotifyIconW(uint m, ref NOTIFYICONDATAW d);
+    [LibraryImport("shell32.dll")][return: MarshalAs(Bool)] public static partial bool Shell_NotifyIconW(uint m, ref NOTIFYICONDATAW d);
     [LibraryImport("shcore.dll")] public static partial int GetDpiForMonitor(nint m, int t, out uint x, out uint y);
     [LibraryImport("dwmapi.dll")] public static partial int DwmGetWindowAttribute(nint h, int a, out RECT v, int cb);
     [LibraryImport("uxtheme.dll", EntryPoint = "#135")] public static partial int SetPreferredAppMode(int mode);
     [LibraryImport("uxtheme.dll", EntryPoint = "#136")] public static partial void FlushMenuThemes();
-    [LibraryImport(Cc)] [return: MarshalAs(Bool)] public static unsafe partial bool SetWindowSubclass(
+    [LibraryImport(Cc)]
+    [return: MarshalAs(Bool)]
+    public static unsafe partial bool SetWindowSubclass(
         nint h, delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> fn, nuint id, nuint data);
-    [LibraryImport(Cc)] [return: MarshalAs(Bool)] public static unsafe partial bool RemoveWindowSubclass(
+    [LibraryImport(Cc)]
+    [return: MarshalAs(Bool)]
+    public static unsafe partial bool RemoveWindowSubclass(
         nint h, delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> fn, nuint id);
     [LibraryImport(Cc)] public static partial nint DefSubclassProc(nint h, uint m, nuint w, nint l);
     [LibraryImport(U32)] public static partial ushort RegisterClassExW(ref WNDCLASSEXW wc);
-    [LibraryImport(U32, StringMarshalling = Utf16)] public static partial nint CreateWindowExW(
+    [LibraryImport(U32, StringMarshalling = Utf16)]
+    public static partial nint CreateWindowExW(
         uint ex, string cls, string name, uint st, int x, int y, int w, int h, nint p, nint m, nint i, nint lp);
     [LibraryImport(U32)] public static partial nint DefWindowProcW(nint h, uint m, nuint w, nint l);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool DestroyWindow(nint h);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool DestroyWindow(nint h);
     [LibraryImport(U32)] public static partial nint CreatePopupMenu();
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool DestroyMenu(nint m);
-    [LibraryImport(U32, StringMarshalling = Utf16)] [return: MarshalAs(Bool)]
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool DestroyMenu(nint m);
+    [LibraryImport(U32, StringMarshalling = Utf16)]
+    [return: MarshalAs(Bool)]
     public static partial bool AppendMenuW(nint m, uint f, nuint id, string? text);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool GetCursorPos(out POINT pt);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool SetForegroundWindow(nint h);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool AllowSetForegroundWindow(int pid);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool GetCursorPos(out POINT pt);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool SetForegroundWindow(nint h);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool AllowSetForegroundWindow(int pid);
     [LibraryImport(U32)] public static partial uint GetDpiForSystem();
     [LibraryImport(U32)] public static partial int GetSystemMetricsForDpi(int idx, uint dpi);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool ShowWindow(nint h, int cmd);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool IsIconic(nint h);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool ShowWindow(nint h, int cmd);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool IsIconic(nint h);
     [LibraryImport(U32)] public static partial int TrackPopupMenuEx(nint m, uint f, int x, int y, nint h, nint tpm);
     [LibraryImport(U32, StringMarshalling = Utf16)] public static partial nint LoadImageW(nint i, string n, uint t, int x, int y, uint l);
-    [LibraryImport(U32)] public static partial nint CreateIconFromResourceEx(
+    [LibraryImport(U32)]
+    public static partial nint CreateIconFromResourceEx(
         byte[] bits, uint sz, [MarshalAs(Bool)] bool icon, uint ver, int cx, int cy, uint f);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool DestroyIcon(nint icon);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool DestroyIcon(nint icon);
     [LibraryImport(U32)] public static partial uint GetDpiForWindow(nint h);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool GetWindowRect(nint h, out RECT r);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool GetClientRect(nint h, out RECT r);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool GetWindowRect(nint h, out RECT r);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool GetClientRect(nint h, out RECT r);
     [LibraryImport(U32)] public static partial nint SendMessageW(nint h, uint m, nuint w, nint l);
     [LibraryImport(U32, StringMarshalling = Utf16)]
     public static partial nint SendMessageTimeoutW(nint h, uint m, nuint w, string l, uint flags, uint timeoutMs, out nuint result);
     public static void BroadcastEnvironmentSettingChange() =>
         Try(() => SendMessageTimeoutW(new(-1), WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 1500, out _));
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool SetWindowPos(nint h, nint a, int x, int y, int cx, int cy, uint f);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool SetWindowPos(nint h, nint a, int x, int y, int cx, int cy, uint f);
     [LibraryImport(U32)] public static partial nint MonitorFromWindow(nint h, uint f);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool GetMonitorInfoW(nint m, ref MONITORINFO mi);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool GetMonitorInfoW(nint m, ref MONITORINFO mi);
     [LibraryImport(U32)] public static partial int GetSystemMetrics(int idx);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool PostMessageW(nint h, uint m, nuint w, nint l);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool PostMessageW(nint h, uint m, nuint w, nint l);
     [LibraryImport(U32, StringMarshalling = Utf16)] public static partial uint RegisterWindowMessageW(string t);
-    [LibraryImport(U32, StringMarshalling = Utf16)] [return: MarshalAs(Bool)] public static partial bool UnregisterClassW(string c, nint i);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool IsZoomed(nint h);
+    [LibraryImport(U32, StringMarshalling = Utf16)][return: MarshalAs(Bool)] public static partial bool UnregisterClassW(string c, nint i);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool IsZoomed(nint h);
     [LibraryImport(U32)] public static partial nint MonitorFromRect(ref RECT rc, uint f);
     [LibraryImport(U32)] public static partial nint RegisterSuspendResumeNotification(nint h, uint f);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool UnregisterSuspendResumeNotification(nint h);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool UnregisterSuspendResumeNotification(nint h);
     [LibraryImport(U32, StringMarshalling = Utf16)] public static partial nint FindWindowExW(nint p, nint a, string? c, string? t);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool RedrawWindow(nint h, nint rc, nint rgn, uint f);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool IsWindowArranged(nint h);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool EnableWindow(nint h, [MarshalAs(Bool)] bool en);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool IsWindowEnabled(nint h);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)] public static partial bool IsWindowVisible(nint h);
-    [LibraryImport(U32)] [return: MarshalAs(Bool)]
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool RedrawWindow(nint h, nint rc, nint rgn, uint f);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool IsWindowArranged(nint h);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool EnableWindow(nint h, [MarshalAs(Bool)] bool en);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool IsWindowEnabled(nint h);
+    [LibraryImport(U32)][return: MarshalAs(Bool)] public static partial bool IsWindowVisible(nint h);
+    [LibraryImport(U32)]
+    [return: MarshalAs(Bool)]
     public static unsafe partial bool EnumThreadWindows(uint tid, delegate* unmanaged[Stdcall]<nint, nint, int> fn, nint lp);
     [LibraryImport(U32)] public static partial nint SetWindowLongPtrW(nint h, int idx, nint val);
-    [LibraryImport("wtsapi32.dll", SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool WTSRegisterSessionNotification(nint hWnd, uint dwFlags);
-    [LibraryImport("wtsapi32.dll", SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool WTSUnRegisterSessionNotification(nint hWnd);
 
     public static bool TryIsWindowArranged(nint hwnd) => Try(() => hwnd != 0 && IsWindowArranged(hwnd));
@@ -416,11 +442,13 @@ public static partial class Win32Native {
     public const int ERR_INSUFF = 122, ERR_RUNNING = 1056, ERR_NO_SVC = 1060, ERR_NOT_ACT = 1062, ERR_MARK_DEL = 1072;
 
     [StructLayout(LayoutKind.Sequential)] public struct SERVICE_TABLE_ENTRYW { public nint lpServiceName, lpServiceProc; }
-    [StructLayout(LayoutKind.Sequential)] public struct SERVICE_STATUS {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SERVICE_STATUS {
         public uint dwServiceType, dwCurrentState, dwControlsAccepted, dwWin32ExitCode;
         public uint dwServiceSpecificExitCode, dwCheckPoint, dwWaitHint;
     }
-    [StructLayout(LayoutKind.Sequential)] public struct QUERY_SERVICE_CONFIGW {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct QUERY_SERVICE_CONFIGW {
         public uint dwServiceType, dwStartType, dwErrorControl;
         public nint lpBinaryPathName, lpLoadOrderGroup;
         public uint dwTagId;
@@ -440,29 +468,39 @@ public static partial class Win32Native {
         string b, string? g, nint tg, string? dep, string? ac, string? p);
     [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
     public static partial nint OpenServiceW(nint scm, string n, uint a);
-    [LibraryImport(Adv)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv)]
+    [return: MarshalAs(Bool)]
     public static partial bool CloseServiceHandle(nint h);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool StartServiceW(nint s, uint c, nint v);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool ControlService(nint s, uint c, out SERVICE_STATUS st);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool DeleteService(nint s);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool QueryServiceStatus(nint s, out SERVICE_STATUS st);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool QueryServiceConfigW(nint s, nint c, uint cb, out uint n);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool SetServiceObjectSecurity(nint s, uint i, nint sd);
-    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv, StringMarshalling = Utf16, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool ConvertStringSecurityDescriptorToSecurityDescriptorW(
         string sddl, uint rev, out nint sd, out uint sz);
-    [LibraryImport(Adv, SetLastError = true)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv, SetLastError = true)]
+    [return: MarshalAs(Bool)]
     public static partial bool StartServiceCtrlDispatcherW(nint t);
     [LibraryImport(Adv, StringMarshalling = Utf16)]
     public static unsafe partial nint RegisterServiceCtrlHandlerExW(
         string name, delegate* unmanaged[Stdcall]<uint, uint, nint, nint, uint> handler, nint ctx);
-    [LibraryImport(Adv)] [return: MarshalAs(Bool)]
+    [LibraryImport(Adv)]
+    [return: MarshalAs(Bool)]
     public static partial bool SetServiceStatus(nint h, ref SERVICE_STATUS st);
     [LibraryImport(K32)]
     public static partial nint LocalFree(nint hMem);
@@ -514,18 +552,12 @@ internal readonly unsafe ref struct ComScope {
         Win32Native.CoCreateInstance(ref clsid, 0, Win32Native.CLSCTX_INPROC_SERVER, ref iid, out p);
     public static int Call(nint o, int s, uint a) => ((delegate* unmanaged[MemberFunction]<nint, uint, int>)Vtbl(o, s))(o, a);
     public static int Call(nint o, int s, nint a) => ((delegate* unmanaged[MemberFunction]<nint, nint, int>)Vtbl(o, s))(o, a);
-    public static int CallStr(nint o, int s, string v)
-        { fixed (char* p = v) return ((delegate* unmanaged[MemberFunction]<nint, char*, int>)Vtbl(o, s))(o, p); }
-    public static int OutPtr(nint o, int s, out nint r)
-        { nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, nint*, int>)Vtbl(o, s))(o, &v); r = v; return h; }
-    public static int OutPtr(nint o, int s, nint a, out nint r)
-        { nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, nint, nint*, int>)Vtbl(o, s))(o, a, &v); r = v; return h; }
-    public static int OutPtr(nint o, int s, uint a, out nint r)
-        { nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, uint, nint*, int>)Vtbl(o, s))(o, a, &v); r = v; return h; }
-    public static int OutUInt(nint o, int s, out uint r)
-        { uint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, uint*, int>)Vtbl(o, s))(o, &v); r = v; return h; }
-    public static T WithBstr<T>(string s, Func<nint, T> fn)
-        { var b = Marshal.StringToBSTR(s); try { return fn(b); } finally { Marshal.FreeBSTR(b); } }
+    public static int CallStr(nint o, int s, string v) { fixed (char* p = v) return ((delegate* unmanaged[MemberFunction]<nint, char*, int>)Vtbl(o, s))(o, p); }
+    public static int OutPtr(nint o, int s, out nint r) { nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, nint*, int>)Vtbl(o, s))(o, &v); r = v; return h; }
+    public static int OutPtr(nint o, int s, nint a, out nint r) { nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, nint, nint*, int>)Vtbl(o, s))(o, a, &v); r = v; return h; }
+    public static int OutPtr(nint o, int s, uint a, out nint r) { nint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, uint, nint*, int>)Vtbl(o, s))(o, a, &v); r = v; return h; }
+    public static int OutUInt(nint o, int s, out uint r) { uint v = 0; var h = ((delegate* unmanaged[MemberFunction]<nint, uint*, int>)Vtbl(o, s))(o, &v); r = v; return h; }
+    public static T WithBstr<T>(string s, Func<nint, T> fn) { var b = Marshal.StringToBSTR(s); try { return fn(b); } finally { Marshal.FreeBSTR(b); } }
 }
 
 internal static unsafe class TaskSchedulerCom {
@@ -591,8 +623,7 @@ public static unsafe class ShellFileDialogCom {
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int CloseWinCb(nint hwnd, nint _) { Win32Native.PostMessageW(hwnd, Win32Native.WM_CLOSE, 0, 0); return 1; }
     public static void DismissActiveDialog() { if (_activeStaTid is > 0 and var tid) Try(() => Win32Native.EnumThreadWindows(tid, &CloseWinCb, 0)); }
-    private static Thread StartSta(ThreadStart action)
-        { var t = new Thread(action) { IsBackground = true }; t.SetApartmentState(ApartmentState.STA); t.Start(); return t; }
+    private static Thread StartSta(ThreadStart action) { var t = new Thread(action) { IsBackground = true }; t.SetApartmentState(ApartmentState.STA); t.Start(); return t; }
 
     public static Task<string?> PickFileAsync(
         bool isSave, nint ownerHwnd, string? suggestedFileName, string? defaultExtension,
@@ -601,8 +632,7 @@ public static unsafe class ShellFileDialogCom {
         var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
         try {
             StartSta(() => {
-                try { tcs.TrySetResult(RunSta(isSave, ownerHwnd, suggestedFileName, defaultExtension, filters, true, out _)); }
-                catch { tcs.TrySetResult(null); } finally { Interlocked.Exchange(ref _pickerActive, 0); }
+                try { tcs.TrySetResult(RunSta(isSave, ownerHwnd, suggestedFileName, defaultExtension, filters, true, out _)); } catch { tcs.TrySetResult(null); } finally { Interlocked.Exchange(ref _pickerActive, 0); }
             });
         } catch { Interlocked.Exchange(ref _pickerActive, 0); tcs.TrySetResult(null); }
         return tcs.Task;

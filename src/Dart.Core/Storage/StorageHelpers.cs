@@ -10,9 +10,9 @@ using System.Text.RegularExpressions;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Serialization;
+using static Dart.Core.Models.Rt;
 using J = Dart.Core.Serialization.DartJsonContext;
 using SC = System.StringComparer;
-using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Storage;
 
@@ -27,8 +27,7 @@ public static class FileUtils {
 
     public static void CopyFileAtomic(string sourcePath, string targetPath, string suffix = "bak") {
         var tmp = UniqueSibling(targetPath, suffix);
-        try { File.Copy(sourcePath, tmp, true); ReplaceFile(tmp, targetPath); }
-        finally { TryDelete(tmp); }
+        try { File.Copy(sourcePath, tmp, true); ReplaceFile(tmp, targetPath); } finally { TryDelete(tmp); }
     }
 
     public static bool IsPathUnderDirectory(string candidatePath, string parentDir) {

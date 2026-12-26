@@ -15,12 +15,12 @@ using System.Xml.Linq;
 using Dart.Core.Models;
 using Dart.Core.Storage;
 using Microsoft.Win32;
-using Nic = System.Net.NetworkInformation.NetworkInterface;
-using Sid = System.Security.Principal.SecurityIdentifier;
-using W32 = Dart.Core.SystemIntegration.Win32Native;
 using static System.IO.Path;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
+using Nic = System.Net.NetworkInformation.NetworkInterface;
+using Sid = System.Security.Principal.SecurityIdentifier;
+using W32 = Dart.Core.SystemIntegration.Win32Native;
 
 namespace Dart.Core.SystemIntegration;
 
@@ -188,8 +188,7 @@ public static partial class TunAdapterService {
             });
 
     private static async Task RunHiddenToolAsync(string fileName, IReadOnlyList<string> args, int timeoutMs) {
-        try { await CA(RunCapturedProcessAsync(fileName, args, timeoutMs)); }
-        catch (OperationCanceledException) { }
+        try { await CA(RunCapturedProcessAsync(fileName, args, timeoutMs)); } catch (OperationCanceledException) { }
     }
 
     internal static async Task<(int ExitCode, string StdOut, string StdErr)> RunCapturedProcessAsync(

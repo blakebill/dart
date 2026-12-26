@@ -48,10 +48,7 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
             return;
         }
         if (!affectsRuntime) { RaiseStateChanged(); return; }
-        try { await CA(_hooks.RestartCoreIfRunningAsync(ct)); }
-        catch (OperationSupersededException) { throw; }
-        catch (OperationCanceledException) when (ShuttingDown) { throw; }
-        catch (Exception primaryEx) {
+        try { await CA(_hooks.RestartCoreIfRunningAsync(ct)); } catch (OperationSupersededException) { throw; } catch (OperationCanceledException) when (ShuttingDown) { throw; } catch (Exception primaryEx) {
             if (tryRollback()) await CA(_hooks.RecoverRunningCoreAfterRollbackAsync(primaryEx, label));
             else RaiseStateChanged();
             throw;
@@ -146,9 +143,7 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
                 throw new KeyNotFoundException("Rule-set not found.");
             var fetch = _hooks.FetchRemoteRuleSetAsync ?? SubscriptionService.FetchRemoteRuleSetAsync;
             List<string> rules;
-            try { rules = await CA(fetch(ticket.Url, ticket.Target, RunningProxyPort, rct)); }
-            catch (OperationCanceledException) when (rct.IsCancellationRequested) { throw; }
-            catch (Exception err) {
+            try { rules = await CA(fetch(ticket.Url, ticket.Target, RunningProxyPort, rct)); } catch (OperationCanceledException) when (rct.IsCancellationRequested) { throw; } catch (Exception err) {
                 _store.TryCommitCustomRuleSetRefresh(in ticket, null, err.Message, 0, out _, out _, out _);
                 throw;
             }

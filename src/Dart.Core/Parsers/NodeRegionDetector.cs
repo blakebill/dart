@@ -95,8 +95,7 @@ public static class NodeRegionDetector {
                     if (fc < 0x80 && char.IsAsciiLetterLower(fc)) NonAsciiAsciiLetterMask |= 1u << (fc - 'a');
                     NonAsciiFirstBloom[(fc & 4095) >> 6] |= 1UL << (fc & 63);
                     Add(nonAscii, fc, new(a, regions[rank].Code, rank));
-                }
-                else if (a.IndexOf(' ') >= 0) Add(multiByP2, A2Idx(a[0], a[1]), new(a, regions[rank].Code, rank));
+                } else if (a.IndexOf(' ') >= 0) Add(multiByP2, A2Idx(a[0], a[1]), new(a, regions[rank].Code, rank));
                 else if (wordsSeen.Add(a)) {
                     if (a.Length < minW) minW = a.Length;
                     Add(wordsByP2, A2Idx(a[0], a[1]), new(a, regions[rank].Code, rank));
@@ -166,8 +165,7 @@ public static class NodeRegionDetector {
                     if (allUpper) { if (code == "CN") hasCn = true; else hit3U ??= code; }
                     if ((e & 0x80) != 0) { if (code == "CN") hasCn = true; else hit3M ??= code; }
                 }
-            }
-            else {
+            } else {
                 if (allUpper && Alpha2UpperTable[p2] is { } canon) {
                     var isCn2 = canon == "CN" && i < name.Length && name[i] == '2' && (i + 1 >= name.Length || !char.IsDigit(name[i + 1]));
                     if (!isCn2) { if (canon == "CN") hasCn = true; else hit2U ??= canon; }

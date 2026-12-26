@@ -74,8 +74,7 @@ public static partial class AppDialogs {
             var fresh = ctrl.Core.ResolveBinaryPath() == null;
             string ver;
             if (fresh) {
-                var (cancelled, res, err) = await AwaitDialogTaskAsync(ctrl.InstallFletchCoreAsync((p, s) =>
-                    { if (!scope.Closed) (progress.Value, msg.Text) = (Clamp(p * 100, 0, 100), s); }, ct));
+                var (cancelled, res, err) = await AwaitDialogTaskAsync(ctrl.InstallFletchCoreAsync((p, s) => { if (!scope.Closed) (progress.Value, msg.Text) = (Clamp(p * 100, 0, 100), s); }, ct));
                 if (err != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(err).Throw();
                 if (cancelled || scope.Closed) return;
                 ver = res.Version;
@@ -128,8 +127,11 @@ public static partial class AppDialogs {
                 var meta = (it.Size > 0 ? I18n.FormatBytes(it.Size) : "-") + (it.GeositeCategories > 0 || it.GeoipCategories > 0
                     ? $" · {FgdCats(it.GeositeCategories, it.GeoipCategories, it.HasAsn)}" : "");
                 var (bText, bTone) = it.Status == "compiled" && mmap ? (T("Fast Index", "规则加速"), "teal")
-                    : it.Status switch { "compiled" => (T("Ready", "已就绪"), "teal"), "corrupt" => (T("Corrupt", "已损坏"), "fail"),
-                        _ => (T("Missing", "未就绪"), "fail") };
+                    : it.Status switch {
+                        "compiled" => (T("Ready", "已就绪"), "teal"),
+                        "corrupt" => (T("Corrupt", "已损坏"), "fail"),
+                        _ => (T("Missing", "未就绪"), "fail")
+                    };
                 list.Children.Add(MakeBadgeRowCard(Txt($"{it.Name}  ({meta})", 14, ellipsis: true), bText, bTone));
             }
         }
@@ -246,8 +248,7 @@ public static partial class AppDialogs {
         async Task RunPickerAsync(Func<Task> action) {
             if (pickerBusy) return;
             pickerBusy = true; exportBtn.IsEnabled = selectBtn.IsEnabled = false;
-            try { await action(); }
-            finally { pickerBusy = false; exportBtn.IsEnabled = selectBtn.IsEnabled = true; }
+            try { await action(); } finally { pickerBusy = false; exportBtn.IsEnabled = selectBtn.IsEnabled = true; }
         }
         exportBtn.Click += async (_, _) => await RunPickerAsync(async () => {
             try {

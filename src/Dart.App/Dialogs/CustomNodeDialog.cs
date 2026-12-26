@@ -112,8 +112,7 @@ public static partial class AppDialogs {
                     SetHaloSpliceAllowed(true); (wasNetLockedFlow, haloFlowCombo.IsEnabled) = (false, true);
                     SetHaloCombo(haloNetCombo, "h2", false); curNet = "h2";
                 } else {
-                    if (wasHaloCdn) { (wasHaloCdn, curNet) = (false, savedHaloNet); SetHaloCombo(haloNetCombo, curNet, true); }
-                    else haloNetCombo.IsEnabled = true;
+                    if (wasHaloCdn) { (wasHaloCdn, curNet) = (false, savedHaloNet); SetHaloCombo(haloNetCombo, curNet, true); } else haloNetCombo.IsEnabled = true;
                     if (curNet is "quic" or "tcp") {
                         if (!wasNetLockedFlow) { if (haloFlowCombo.IsEnabled) savedHaloFlow = curFlow; wasNetLockedFlow = true; }
                         SetHaloSpliceAllowed(true);
@@ -251,10 +250,11 @@ public static partial class AppDialogs {
                 BuildCustomNodeDialerOptions(ctrl, existing, en, null), "");
             batchBox = MakeMonoBox(T("Share Links, Proxy Strings, or YAML proxies:", "分享链接、代理串或 YAML 节点列表（支持省略 proxies:）"),
                 null, "halo://...\nvless://...\nss://...\n- name: HALO\n  type: halo\n  server: 1.2.3.4\n  port: 443", autoScroll: true);
-            var pasteBtn = MakeClipBtn(T("Paste from Clipboard", "粘贴剪贴板"), async () =>
-                { if (await ReadClipboardTextAsync() is { Length: > 0 } clip) batchBox.Text = AppendLine(batchBox.Text, clip.Trim()); });
-            batchPane = new Grid { RowSpacing = 10, Children = { Cols("1*,1.15*", 8, batchProtoCombo, batchDialerCombo), pasteBtn, batchBox },
-                RowDefinitions = { new() { Height = GridLength.Auto }, new() { Height = GridLength.Auto }, new() { Height = Star() } } };
+            var pasteBtn = MakeClipBtn(T("Paste from Clipboard", "粘贴剪贴板"), async () => { if (await ReadClipboardTextAsync() is { Length: > 0 } clip) batchBox.Text = AppendLine(batchBox.Text, clip.Trim()); });
+            batchPane = new Grid {
+                RowSpacing = 10, Children = { Cols("1*,1.15*", 8, batchProtoCombo, batchDialerCombo), pasteBtn, batchBox },
+                RowDefinitions = { new() { Height = GridLength.Auto }, new() { Height = GridLength.Auto }, new() { Height = Star() } }
+            };
             Grid.SetRow(pasteBtn, 1); Grid.SetRow(batchBox, 2);
             SyncFormHeights(root.Size.Height); return batchPane;
         }
@@ -313,7 +313,9 @@ public static partial class AppDialogs {
                     "socks5" or "http" => string.IsNullOrWhiteSpace(passBox.Text) ? null : passBox.Text,
                     "ss" => RequireTrimmed(passBox, en, "Please enter the Shadowsocks password.", "请填写 Shadowsocks 密码。"),
                     "trojan" or "halo" or "hysteria2" or "anytls" => RequireTrimmed(passBox, en, "Please enter a password.", "请填写密码。"),
-                    "tuic" => passBox.Text.Trim(), _ => null },
+                    "tuic" => passBox.Text.Trim(),
+                    _ => null
+                },
                 Cipher = p == "ss" ? SelectedComboTag(cipherCombo, "aes-256-gcm")
                     : p == "vmess" ? (!string.IsNullOrWhiteSpace(sameEx?.Cipher) ? sameEx.Cipher : "auto") : null,
                 AlterId = p == "vmess" ? (sameEx?.AlterId ?? 0) : null,

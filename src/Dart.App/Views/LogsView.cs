@@ -39,12 +39,16 @@ public sealed partial class LogsView : ShellPageBase {
     private Control[] _actionBtns = [];
     private Grid _toolbar = null!;
     private StackPanel _actionsBar = null!;
-    private readonly ScrollViewer _logScroll = new() { MinHeight = 180, Height = 480, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-        HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+    private readonly ScrollViewer _logScroll = new() {
+        MinHeight = 180, Height = 480, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+    };
     private readonly StackPanel _logContentPanel = new() { Spacing = 4, HorizontalAlignment = HAlign.Stretch },
         _logStack = new() { Spacing = 2, HorizontalAlignment = HAlign.Stretch };
-    private readonly Button _earlierBtn = new() { Height = 28, MinHeight = 28, Padding = new(10, 0, 10, 0), Margin = new(6, 2, 6, 2),
-        CornerRadius = new(6), HorizontalAlignment = HAlign.Left, Visibility = Collapsed };
+    private readonly Button _earlierBtn = new() {
+        Height = 28, MinHeight = 28, Padding = new(10, 0, 10, 0), Margin = new(6, 2, 6, 2),
+        CornerRadius = new(6), HorizontalAlignment = HAlign.Left, Visibility = Collapsed
+    };
     private readonly TextBlock _earlierBtnLbl = Txt(size: 11.5, subtle: true),
         _emptyHint = new() { FontSize = 12.5, Foreground = SubtleTextBrush(), Margin = new(16), Visibility = Collapsed };
     private readonly List<LogRowElement> _activeRows = [];
@@ -159,10 +163,7 @@ public sealed partial class LogsView : ShellPageBase {
         var prev = AppConstants.NormalizeLogLevel(Ctrl.Store.GetSettings().LogLevel);
         if (string.IsNullOrWhiteSpace(next) || EqI(next, prev)) return;
         _coreLogLevelCombo.IsEnabled = false;
-        try { await Ctrl.SetLogLevelAsync(next); Refresh(); }
-        catch (OperationSupersededException) { SyncCoreLogLevelSelection(Ctrl.Store.GetSettings().LogLevel, true); }
-        catch (Exception ex) { SyncCoreLogLevelSelection(prev, true); Ctrl.RaiseToast(ex.Message, true); }
-        finally { _coreLogLevelCombo.IsEnabled = true; }
+        try { await Ctrl.SetLogLevelAsync(next); Refresh(); } catch (OperationSupersededException) { SyncCoreLogLevelSelection(Ctrl.Store.GetSettings().LogLevel, true); } catch (Exception ex) { SyncCoreLogLevelSelection(prev, true); Ctrl.RaiseToast(ex.Message, true); } finally { _coreLogLevelCombo.IsEnabled = true; }
     }
     private void ApplyWrapMode(bool rebind = true) {
         _logScroll.HorizontalScrollMode = _wrapLines ? ScrollMode.Disabled : ScrollMode.Auto;
@@ -321,7 +322,8 @@ public sealed partial class LogsView : ShellPageBase {
         private readonly TextBlock _timeText = Align(Txt(size: 11.5, subtle: true, mono: true), v: VAlign.Top),
             _msgText = Align(Txt(size: 12, mono: true, wrap: true), v: VAlign.Top);
         private readonly BadgeSlot _lvlBadge = new(centerLabel: true) {
-            MinWidth = 44, VerticalAlignment = VAlign.Top, HorizontalAlignment = HAlign.Left, Margin = new(0, 1, 0, 0) };
+            MinWidth = 44, VerticalAlignment = VAlign.Top, HorizontalAlignment = HAlign.Left, Margin = new(0, 1, 0, 0)
+        };
         private bool _appliedWrap = true;
         private long _boundSeq = -1;
         private string? _boundLevel;
@@ -350,7 +352,11 @@ public sealed partial class LogsView : ShellPageBase {
             if (!styleChanged) return;
             _timeText.Foreground = SubtleTextBrush();
             var (tag, status) = e.Level switch {
-                "error" => ("ERR", "fail"), "warning" => ("WRN", "warn"), "debug" => ("DBG", "neutral"), _ => ("INF", "accent") };
+                "error" => ("ERR", "fail"),
+                "warning" => ("WRN", "warn"),
+                "debug" => ("DBG", "neutral"),
+                _ => ("INF", "accent")
+            };
             _lvlBadge.Set(tag, status);
             _msgText.Foreground = e.Level == "error" ? BrushOf(AccessibleDangerColor()) : PrimaryTextBrush();
         }

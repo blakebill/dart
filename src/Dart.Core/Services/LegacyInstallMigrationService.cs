@@ -3,12 +3,12 @@ using System.Text;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using Microsoft.Win32;
-using Adm = Dart.Core.SystemIntegration.AdminService;
-using Eth = Dart.Core.Runtime.ElevatedTunHelperServer;
-using Fu = Dart.Core.Storage.FileUtils;
 using static System.IO.Path;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
+using Adm = Dart.Core.SystemIntegration.AdminService;
+using Eth = Dart.Core.Runtime.ElevatedTunHelperServer;
+using Fu = Dart.Core.Storage.FileUtils;
 
 namespace Dart.Core.Services;
 
@@ -47,8 +47,10 @@ public static class LegacyInstallMigrationService {
         void Log(string m) => Try(() => log?.Invoke(m));
         void Step(string lbl, Action a) { try { a(); } catch (Exception ex) { Log($"{lbl}: {ex.Message}"); } }
         StopProcesses(["fletch", "mihomo"], null, Log);
-        Step("System proxy cleanup skipped", () => { using var p = new SystemProxyService(new AppStore());
-            p.HealStaleProxyOnBootAsync().GetAwaiter().GetResult(); Log("Verified and restored Windows system proxy state on uninstall."); });
+        Step("System proxy cleanup skipped", () => {
+            using var p = new SystemProxyService(new AppStore());
+            p.HealStaleProxyOnBootAsync().GetAwaiter().GetResult(); Log("Verified and restored Windows system proxy state on uninstall.");
+        });
         Step("AutoStart cleanup skipped", () => {
             AutoLaunchService.ApplyAsync(false, false, false).GetAwaiter().GetResult();
             Log("Cleaned up Dart-AutoStart task and Run key.");
@@ -56,8 +58,7 @@ public static class LegacyInstallMigrationService {
         Step("CLI PATH cleanup skipped", () => CliEnvironmentService.CleanupOnUninstall(Log));
         Step("DartTunService cleanup error", () => {
             if (!Eth.IsServiceInstalledOrStaged()) return;
-            if (Adm.IsAdministrator()) { Eth.UninstallService(); Log("Uninstalled DartTunService directly (elevated)."); }
-            else if (Environment.ProcessPath is { Length: > 0 } exe && File.Exists(exe))
+            if (Adm.IsAdministrator()) { Eth.UninstallService(); Log("Uninstalled DartTunService directly (elevated)."); } else if (Environment.ProcessPath is { Length: > 0 } exe && File.Exists(exe))
                 if (Adm.TryRunElevatedProcess(exe, Eth.UninstallServiceSwitchArg, out var c, out var dec, waitTimeoutMs: 10_000))
                     Log($"Invoked elevated DartTunService uninstall (exit={c}).");
                 else if (dec) Log("User declined UAC for DartTunService removal.");
@@ -109,20 +110,19 @@ public static class LegacyInstallMigrationService {
     }
 
     private static void WithKey(RegistryHive h, RegistryView v, bool w, Action<string>? log, Action<RegistryKey> body) {
-        try { using var bk = RegistryKey.OpenBaseKey(h, v); using var k = bk.OpenSubKey(UninstallRoot, w); if (k != null) body(k); }
-        catch (Exception ex) { log?.Invoke($"Error migrating {h}/{v} uninstall registry: {ex.Message}"); }
+        try { using var bk = RegistryKey.OpenBaseKey(h, v); using var k = bk.OpenSubKey(UninstallRoot, w); if (k != null) body(k); } catch (Exception ex) { log?.Invoke($"Error migrating {h}/{v} uninstall registry: {ex.Message}"); }
     }
     private static List<Entry> FindEntries(RegistryHive h, RegistryView v, string? root, Action<string>? log) {
         List<Entry> list = [];
         WithKey(h, v, false, log, key => {
             foreach (var sub in key.GetSubKeyNames()) try {
-                using var sk = key.OpenSubKey(sub, false); if (sk == null) continue;
-                var q = sk.GetValue("QuietUninstallString") as string ?? "";
-                var cmd = HasText(q) ? q : sk.GetValue("UninstallString") as string ?? "";
-                var (d, p) = (sk.GetValue("DisplayName") as string ?? "", sk.GetValue("Publisher") as string ?? "");
-                if (IsLegacyDartUninstallEntry(sub, d, p, cmd, root))
-                    list.Add(new(sub, d, cmd, sk.GetValue("InstallLocation") as string ?? ""));
-            } catch (Exception ex) { log?.Invoke($"Error inspecting uninstall key {sub}: {ex.Message}"); }
+                    using var sk = key.OpenSubKey(sub, false); if (sk == null) continue;
+                    var q = sk.GetValue("QuietUninstallString") as string ?? "";
+                    var cmd = HasText(q) ? q : sk.GetValue("UninstallString") as string ?? "";
+                    var (d, p) = (sk.GetValue("DisplayName") as string ?? "", sk.GetValue("Publisher") as string ?? "");
+                    if (IsLegacyDartUninstallEntry(sub, d, p, cmd, root))
+                        list.Add(new(sub, d, cmd, sk.GetValue("InstallLocation") as string ?? ""));
+                } catch (Exception ex) { log?.Invoke($"Error inspecting uninstall key {sub}: {ex.Message}"); }
         });
         return list;
     }
@@ -140,8 +140,7 @@ public static class LegacyInstallMigrationService {
                     if (StopProcesses(["Dart", "fletch", "mihomo"], leg, log)) Thread.Sleep(250);
                     DeleteDirWithRetry(leg, log); RemoveStaleShortcuts(leg, root, machine, log);
                 }
-                try { key.DeleteSubKeyTree(e.Sub, false); log($"Removed legacy uninstall registry key '{e.Sub}'."); count++; }
-                catch (Exception ex) { log($"Failed to remove legacy uninstall registry key '{e.Sub}': {ex.Message}"); }
+                try { key.DeleteSubKeyTree(e.Sub, false); log($"Removed legacy uninstall registry key '{e.Sub}'."); count++; } catch (Exception ex) { log($"Failed to remove legacy uninstall registry key '{e.Sub}': {ex.Message}"); }
             }
         });
         return count;
@@ -184,12 +183,12 @@ public static class LegacyInstallMigrationService {
         foreach (var name in names)
             if (Try(() => Process.GetProcessesByName(name)) is { } procs)
                 foreach (var p in procs) try {
-                    if (p.Id == selfPid || (reqDir != null && (Try(() => p.MainModule?.FileName) is not { Length: > 0 } path
-                        || !IsPathInsideDirectory(path, reqDir)))) continue;
-                    p.Kill(true); p.WaitForExit(3000); stopped = true;
-                    var lbl = reqDir != null ? $"legacy {name} process in '{reqDir}'" : $"external {name} process";
-                    log($"Stopped {lbl} (PID {p.Id}).");
-                } catch { } finally { Try(p.Dispose); }
+                        if (p.Id == selfPid || (reqDir != null && (Try(() => p.MainModule?.FileName) is not { Length: > 0 } path
+                            || !IsPathInsideDirectory(path, reqDir)))) continue;
+                        p.Kill(true); p.WaitForExit(3000); stopped = true;
+                        var lbl = reqDir != null ? $"legacy {name} process in '{reqDir}'" : $"external {name} process";
+                        log($"Stopped {lbl} (PID {p.Id}).");
+                    } catch { } finally { Try(p.Dispose); }
         return stopped;
     }
     private static void RemoveStaleAutoStart(string? root, Action<string> log) {

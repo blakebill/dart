@@ -61,8 +61,7 @@ public sealed class BackupRestoreService(
                     Exception? recEx = null;
                     if (wasRun && !IsCoreProcessRunning && !_runtime.ShuttingDown) {
                         using var recCts = CreateRecoveryCts(15_000);
-                        try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); }
-                        catch (Exception ex) { recEx = ex; }
+                        try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); } catch (Exception ex) { recEx = ex; }
                     }
                     if (recEx != null) {
                         Try(() => _transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
@@ -93,8 +92,7 @@ public sealed class BackupRestoreService(
                 string? startErr = null;
                 if (wasRun) {
                     if (HasEffectiveActiveProfile) {
-                        try { await CA(StartCoreUnlockedAsync(opCt, !r.EnableTun && r.AutoSetSystemProxy)); }
-                        catch (Exception sx) {
+                        try { await CA(StartCoreUnlockedAsync(opCt, !r.EnableTun && r.AutoSetSystemProxy)); } catch (Exception sx) {
                             if (!IsCoreProcessRunning) {
                                 _runtime.CoreIntended = false;
                                 _runtime.RuntimeState = CoreRuntimeState.Faulted;
@@ -128,8 +126,7 @@ public sealed class BackupRestoreService(
                 txLogged = true;
                 return startErr;
             } finally { txScope.Dispose(); }
-        } catch (OperationRecoveryException) { throw; }
-        catch (Exception ex) {
+        } catch (OperationRecoveryException) { throw; } catch (Exception ex) {
             if (!txLogged) EndTxLog(logTxId, "RestoreBackup",
                 ex is OperationCanceledException ? OperationResultStatus.Cancelled : OperationResultStatus.FailedWithoutChange,
                 sw.ElapsedMilliseconds, ex.Message);

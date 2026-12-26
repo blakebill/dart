@@ -60,7 +60,8 @@ public sealed partial class SystemTrayIcon : IDisposable {
         try {
             nint proc; unsafe { proc = (nint)(delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nint>)&NativeWndProc; }
             var wc = new W32.WNDCLASSEXW {
-                cbSize = (uint)Unsafe.SizeOf<W32.WNDCLASSEXW>(), lpfnWndProc = proc, hInstance = hInst, lpszClassName = classPtr };
+                cbSize = (uint)Unsafe.SizeOf<W32.WNDCLASSEXW>(), lpfnWndProc = proc, hInstance = hInst, lpszClassName = classPtr
+            };
             W32.RegisterClassExW(ref wc);
         } finally { Marshal.FreeHGlobal(classPtr); }
         _creatingInstance = this;
@@ -109,7 +110,8 @@ public sealed partial class SystemTrayIcon : IDisposable {
     private nint ActiveIconHandle() => CurrentVisualMode() switch {
         2 when EnsureIcon(3) is not 0 and var tun => tun,
         >= 1 when EnsureIcon(2) is not 0 and var run => run,
-        0 when EnsureIcon(1) is not 0 and var stop => stop, _ => EnsureIcon(0)
+        0 when EnsureIcon(1) is not 0 and var stop => stop,
+        _ => EnsureIcon(0)
     };
     private void ApplyTip(string tip, bool force = false) {
         if (_hwnd == 0 || (!_added && !force) || (!force && string.Equals(_currentTip, tip, StringComparison.Ordinal))) return;
@@ -120,8 +122,7 @@ public sealed partial class SystemTrayIcon : IDisposable {
         if (!_added) return;
         var mode = CurrentVisualMode(); var changed = _lastVisualMode != mode;
         _lastVisualMode = mode;
-        if (mode == 0) { _prevUp = _prevDown = 0; ApplyTip(AppConstants.AppName, force: true); }
-        else if (changed) ApplyTip(_currentTip, force: true);
+        if (mode == 0) { _prevUp = _prevDown = 0; ApplyTip(AppConstants.AppName, force: true); } else if (changed) ApplyTip(_currentTip, force: true);
     }
     public void SetDeepSleepMode(bool active) {
         _isDeepSleeping = active;
@@ -153,8 +154,10 @@ public sealed partial class SystemTrayIcon : IDisposable {
         (_prevUp, _prevDown, _lastTipTick) = (up, down, Environment.TickCount64); ApplyTip(FormatRateTip(up, down));
     }
     private unsafe W32.NOTIFYICONDATAW CreateNotifyData(string tooltip, nint hIcon) {
-        var nid = new W32.NOTIFYICONDATAW { cbSize = (uint)Unsafe.SizeOf<W32.NOTIFYICONDATAW>(), hWnd = _hwnd, uID = TrayUid,
-            uCallbackMessage = W32.WM_TRAYICON, hIcon = hIcon, uFlags = W32.NIF_MESSAGE | W32.NIF_TIP | (hIcon != 0 ? W32.NIF_ICON : 0) };
+        var nid = new W32.NOTIFYICONDATAW {
+            cbSize = (uint)Unsafe.SizeOf<W32.NOTIFYICONDATAW>(), hWnd = _hwnd, uID = TrayUid,
+            uCallbackMessage = W32.WM_TRAYICON, hIcon = hIcon, uFlags = W32.NIF_MESSAGE | W32.NIF_TIP | (hIcon != 0 ? W32.NIF_ICON : 0)
+        };
         var max = Min(tooltip.Length, 127);
         for (var i = 0; i < max; i++) nid.szTip[i] = tooltip[i];
         nid.szTip[max] = 0; return nid;
@@ -251,9 +254,7 @@ public sealed partial class SystemTrayIcon : IDisposable {
                     foreach (var m in ClashModes) if (m.Cmd == cmd) { await _controller.SetClashModeAsync(m.Mode); break; }
                     break;
             }
-        } catch (OperationSupersededException) { }
-        catch (TunElevationCanceledException ex) { _controller.RaiseToast(ex.Message, false); }
-        catch (Exception ex) { _showWindow(); _controller.RaiseToast(ex.Message, true); }
+        } catch (OperationSupersededException) { } catch (TunElevationCanceledException ex) { _controller.RaiseToast(ex.Message, false); } catch (Exception ex) { _showWindow(); _controller.RaiseToast(ex.Message, true); }
     }
 
     public void Dispose() {

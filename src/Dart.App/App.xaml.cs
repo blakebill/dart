@@ -118,8 +118,7 @@ public partial class App : Application {
             try {
                 ShowMainWindowCore("dashboard");
                 SelfTestExitCode = await UiSelfTestRunner.RunAsync(this, _mainWindow!, _uiSelfTestReportPath);
-            } catch (Exception ex) { RecordUnhandled("SelfTestRunner", ex.ToString()); SelfTestExitCode = 1; }
-            finally { await QuitApplicationAsync(); }
+            } catch (Exception ex) { RecordUnhandled("SelfTestRunner", ex.ToString()); SelfTestExitCode = 1; } finally { await QuitApplicationAsync(); }
             return;
         }
         AppNotificationService.SetActivationHandler(tab =>
@@ -142,8 +141,7 @@ public partial class App : Application {
             Controller.SetBackgroundDeepSleep(true);
             _tray.SetDeepSleepMode(true);
         }
-        try { await Controller.InitializeOnStartupAsync(); }
-        catch (Exception ex) { Controller.Core.AppendGuiLog($"Startup initialization error: {ex.Message}"); }
+        try { await Controller.InitializeOnStartupAsync(); } catch (Exception ex) { Controller.Core.AppendGuiLog($"Startup initialization error: {ex.Message}"); }
         if (!Controller.IsCustomDataDirectory)
             _ = Task.Run(() => TryIgnore(() => {
                 CliEnvironmentService.TryPromotePendingCliBinary();
@@ -314,8 +312,7 @@ public partial class App : Application {
             if (disposeTrayEarly) DisposeTray();
         }, fallbackDirect: true);
         CleanupNonUiServicesBeforeExit();
-        try { await Controller.ShutdownAsync(); }
-        catch (Exception ex) { Controller.Core.AppendGuiLog($"{logPrefix}: {ex.Message}"); }
+        try { await Controller.ShutdownAsync(); } catch (Exception ex) { Controller.Core.AppendGuiLog($"{logPrefix}: {ex.Message}"); }
         return true;
     }
     public async Task QuitApplicationAsync() { if (await TryBeginShutdownAsync("Shutdown error", true)) CloseShellAndExit(); }

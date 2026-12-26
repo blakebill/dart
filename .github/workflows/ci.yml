@@ -24,6 +24,43 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  lint-and-format:
+    name: Lint & Format
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-win-x64-${{ hashFiles('Directory.Build.props', '**/*.csproj', 'dotnet-tools.json') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-win-x64-
+
+      - name: Verify C# formatting
+        run: dotnet format Dart.sln --verify-no-changes
+
+      - name: Lint PowerShell scripts (PSScriptAnalyzer)
+        run: |
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck
+          }
+          Invoke-ScriptAnalyzer -Path scripts -Recurse -Settings PSScriptAnalyzerSettings.psd1 -EnableExit
+
   build-and-verify:
     name: Build, Test & NativeAOT (${{ matrix.arch }})
     strategy:

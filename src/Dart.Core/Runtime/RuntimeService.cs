@@ -3,10 +3,10 @@ using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
-using Ccb = Dart.Core.Converter.CoreConfigBuilder;
-using Fu = Dart.Core.Storage.FileUtils;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
+using Ccb = Dart.Core.Converter.CoreConfigBuilder;
+using Fu = Dart.Core.Storage.FileUtils;
 
 namespace Dart.Core.Runtime;
 
@@ -216,8 +216,7 @@ public sealed class RuntimeService {
         var prev = _lifecycleScope.Value;
         var box = new LifecycleScopeBox { Token = token };
         (_activeLifecycleToken, _lifecycleScope.Value) = (token, box);
-        try { return await CA(work(ct)); }
-        finally {
+        try { return await CA(work(ct)); } finally {
             box.Clear(token);
             _lifecycleScope.Value = prev;
             Interlocked.CompareExchange(ref _activeLifecycleToken, null, token);
@@ -352,9 +351,7 @@ public sealed class RuntimeService {
                 await CA(patch());
                 hot = true;
                 ConfirmLivePatch(expectedCoreGen, mutateApplied);
-            } catch (OperationCanceledException) { throw; }
-            catch when (changed) { await CA(restartFallbackAsync(ct)); return false; }
-            catch { }
+            } catch (OperationCanceledException) { throw; } catch when (changed) { await CA(restartFallbackAsync(ct)); return false; } catch { }
         } else if (!ActiveOrIntended) _hooks.MarkSavedPendingStartIfStopped?.Invoke();
         _hooks.RaiseStateChanged?.Invoke();
         return hot;
@@ -517,8 +514,7 @@ public sealed class RuntimeService {
                     : _core.IsRunningViaHelper
                         ? await CA(_core.ReloadElevatedConfigAsync(ct))
                         : await CA(_api.ReloadConfigsAsync(built.Yaml, ct));
-            } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (TimeoutException tex) {
+            } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch (TimeoutException tex) {
                 _core.AppendGuiLog($"Hot config reload timed out; verifying live kernel state ({Redact(tex.Message)}).");
                 var probeNames = BuildVerificationProbeNames(prof);
                 var expectedKernelMode = EqIc(s.ClashMode, "block") ? "rule" : s.ClashMode;

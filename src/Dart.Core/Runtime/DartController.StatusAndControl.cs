@@ -8,11 +8,11 @@ using Dart.Core.Services;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
+using static Dart.Core.Models.AppConstants;
+using static Dart.Core.Models.Rt;
 using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using Fu = Dart.Core.Storage.FileUtils;
 using Pgn = Dart.Core.Parsers.PolicyGroupNormalizer;
-using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
@@ -72,9 +72,7 @@ public sealed partial class DartController {
         var attempt = new ApplyAttemptRef { TargetCoreGen = CurrentCoreGeneration };
         try {
             await CA(RestartCoreIfRunningInternalAsync(ct, null, reqSeq, attempt));
-        } catch (OperationSupersededException) { throw; }
-        catch (OperationCanceledException) when (_runtime.ShuttingDown || ct.IsCancellationRequested) { throw; }
-        catch (Exception ex) {
+        } catch (OperationSupersededException) { throw; } catch (OperationCanceledException) when (_runtime.ShuttingDown || ct.IsCancellationRequested) { throw; } catch (Exception ex) {
             var isUnknown = ex is RuntimeApplyUnknownException or TimeoutException;
             if (TryRecordApplyFailure(reqSeq, isUnknown, ex.Message, attempt.TargetCoreGen)) {
                 Log($"Saved mutation not yet applied to runtime: {Toolbox.RedactForExport(ex.Message)}");
@@ -320,10 +318,7 @@ public sealed partial class DartController {
             prepared, opCt, preserveSysProxy, closeConns, reqSeq: reqSeq, attemptRef: attemptRef));
     }
     private async Task ExecuteTrackedApplyAsync(long seq, ApplyAttemptRef attempt, Func<Task> work, CancellationToken opCt) {
-        try { await CA(work()); }
-        catch (OperationSupersededException) { throw; }
-        catch (OperationCanceledException) when (_runtime.ShuttingDown || opCt.IsCancellationRequested) { throw; }
-        catch (Exception ex) {
+        try { await CA(work()); } catch (OperationSupersededException) { throw; } catch (OperationCanceledException) when (_runtime.ShuttingDown || opCt.IsCancellationRequested) { throw; } catch (Exception ex) {
             var isUnknown = ex is RuntimeApplyUnknownException or TimeoutException;
             TryRecordApplyFailure(seq, isUnknown, ex.Message, attempt.TargetCoreGen);
             RaiseStateChanged();

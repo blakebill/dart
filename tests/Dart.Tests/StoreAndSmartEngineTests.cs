@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
@@ -3933,6 +3934,323 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             Assert.True(actualSnap.PayloadFilesHealthy);
             Assert.Equal(expectedManifest, actualSnap.Manifest);
             Assert.Equal(expectedActive, new AppStore(caseDir).ActiveSubId);
+        }
+    }
+
+    [Fact]
+    public void SecretMaterialVersion_UnrelatedStoreWrites_DoNotIncrementOrRebuildSecretMatcher()
+    {
+        var dir = Path.Combine(_tempDir, "secret-ver-unrelated");
+        var store = new AppStore(dir);
+        var sub = store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-main",
+            Name = "Main Profile",
+            Url = "https://sub.example.com/api/subSecretPathToken01?token=subTok01",
+            Format = "clash",
+            Nodes =
+            [
+                new ProxyNode
+                {
+                    Name = "HK-01", Type = "trojan", Server = "hk01.secret.example",
+                    Port = 443, Password = "trojanPassSecret01"
+                }
+            ]
+        }, makeActiveIfNone: true);
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-1",
+            Name = "Corp Rules",
+            Url = "https://rules.example.com/crsSecretToken01/list.yaml",
+            Target = "direct",
+            Enabled = true,
+            Rules = ["DOMAIN-SUFFIX,corp.example,DIRECT"]
+        });
+
+        using var core = new CoreManager(store);
+        using var api = new ClashApiClient();
+        var toolbox = new ToolboxService(store, core, api, () => Task.FromResult((sub, new BuiltCoreConfig())));
+
+        const string sample = "node=hk01.secret.example pwd=trojanPassSecret01 crs=crsSecretToken01";
+        var initialRedacted = toolbox.RedactForExport(sample);
+        Assert.DoesNotContain("trojanPassSecret01", initialRedacted);
+        Assert.DoesNotContain("crsSecretToken01", initialRedacted);
+        Assert.Equal(1, toolbox.SecretMatcherBuildCountForTest);
+
+        var secretVer0 = store.SecretMaterialVersion;
+        var mutVer0 = store.StoreMutationVersion;
+
+        // Routine store writes that MUST NOT increment SecretMaterialVersion or rebuild SecretMatcher
+        store.SelectedNode = "HK-01";
+        store.LastRunning = true;
+        store.CommitRoutingSelection("HK-01", new ManagedNodeOverride
+        {
+            ProfileId = "sub-main", Group = AppConstants.ProxyGroup, Name = "HK-01"
+        }, updateOverride: true);
+        store.SetGeoTimestamps(updatedAt: 1_700_000_111_000L, attemptedAt: 1_700_000_222_000L);
+        Assert.True(store.TryBeginSubscriptionRefresh("sub-main", 1_700_000_333_000L, out _));
+
+        // Local rules (Save, ApplyQuick, Remove)
+        var lr = store.SaveLocalRule(new LocalRuleRecord
+        {
+            Id = "lr-1", Name = "Local Direct", Mode = "structured",
+            MatchType = "domain_suffix", Target = "direct", Values = ["intranet.local"], Enabled = true
+        });
+        _ = store.ApplyQuickLocalRule("domain_suffix", "quick.local", "reject");
+        Assert.True(store.RemoveLocalRule(lr.Id));
+
+        // Non-YAML UpdateSettings
+        store.UpdateSettings(s =>
+        {
+            s.MixedPort = 7895;
+            s.Theme = "dark";
+            s.LogLevel = "debug";
+        });
+
+        // Non-URL subscription & custom rule-set metadata updates (including whitespace-only URL)
+        Assert.True(store.TryUpdateSubscriptionMetadata("sub-main", e =>
+        {
+            e.Name = "Main Profile Renamed";
+            e.AutoUpdateMinutes = 120;
+            e.Url = "  https://sub.example.com/api/subSecretPathToken01?token=subTok01  ";
+        }));
+        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-1", e =>
+        {
+            e.Name = "Corp Rules Renamed";
+            e.Target = "proxy";
+            e.Enabled = false;
+            e.Url = "  https://rules.example.com/crsSecretToken01/list.yaml  ";
+        }));
+
+        // Regression check: StoreMutationVersion advanced, SecretMaterialVersion did NOT, and zero SecretMatcher rebuilds occurred
+        Assert.True(store.StoreMutationVersion >= mutVer0 + 10);
+        Assert.Equal(secretVer0, store.SecretMaterialVersion);
+        Assert.Equal(initialRedacted, toolbox.RedactForExport(sample));
+        Assert.Equal(1, toolbox.SecretMatcherBuildCountForTest);
+    }
+
+    [Fact]
+    public void SecretMaterialVersion_SecretBearingCommits_IncrementAndImmediatelyRedactNewSecrets()
+    {
+        var dir = Path.Combine(_tempDir, "secret-ver-bearing");
+        var store = new AppStore(dir);
+        using var core = new CoreManager(store);
+        using var api = new ClashApiClient();
+        var toolbox = new ToolboxService(store, core, api, () => Task.FromResult((new HydratedSubscription(), new BuiltCoreConfig())));
+
+        // Initial warm
+        _ = toolbox.RedactForExport("warmup line");
+        Assert.Equal(1, toolbox.SecretMatcherBuildCountForTest);
+
+        long prevSecretVer = store.SecretMaterialVersion;
+        int prevBuilds = toolbox.SecretMatcherBuildCountForTest;
+
+        void AssertIncrementedAndRedacted(string secretValue)
+        {
+            Assert.True(store.SecretMaterialVersion > prevSecretVer,
+                $"Expected SecretMaterialVersion > {prevSecretVer} after secret-bearing commit.");
+            var text = $"leaked value={secretValue} end";
+            var redacted = toolbox.RedactForExport(text);
+            Assert.DoesNotContain(secretValue, redacted);
+            Assert.Equal(ToolboxService.RedactText(text, toolbox.HarvestSecrets()), redacted);
+            Assert.Equal(prevBuilds + 1, toolbox.SecretMatcherBuildCountForTest);
+            prevSecretVer = store.SecretMaterialVersion;
+            prevBuilds = toolbox.SecretMatcherBuildCountForTest;
+        }
+
+        // 1. SaveSubscription
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-1", Name = "Sub 1", Url = "https://a.example/saveSubSecretTok01", Format = "clash",
+            Nodes = [new ProxyNode { Name = "N1", Type = "trojan", Server = "s1.example", Port = 443, Password = "saveSubNodePass01" }],
+            Raw = "proxies:\n  - { name: N1, type: trojan, server: s1.example, port: 443, password: saveSubNodePass01 }\n"
+        }, makeActiveIfNone: true);
+        AssertIncrementedAndRedacted("saveSubNodePass01");
+
+        // 2. TryCommitSubscriptionRefresh
+        Assert.True(store.TryBeginSubscriptionRefresh("sub-1", 1_700_000_001_000L, out var ticket));
+        const string refreshedRaw = "proxies:\n  - { name: N1, type: trojan, server: s1.example, port: 443, password: refreshedSubPass02 }\n";
+        var parsed = SubscriptionService.ParseContent(refreshedRaw);
+        Assert.True(store.TryCommitSubscriptionRefresh(in ticket, parsed, refreshedRaw, null, 1_700_000_002_000L, out _, out _, out _));
+        AssertIncrementedAndRedacted("refreshedSubPass02");
+
+        // 3. Subscription URL edit
+        Assert.True(store.TryUpdateSubscriptionMetadata("sub-1", e => e.Url = "https://a.example/updatedSubUrlSecret03"));
+        AssertIncrementedAndRedacted("updatedSubUrlSecret03");
+
+        // 4. MainConfigYaml edit in UpdateSettings
+        store.UpdateSettings(s => s.MainConfigYaml = "dns:\n  nameserver:\n    - https://dns.example/mainCfgYamlSecret04\n");
+        AssertIncrementedAndRedacted("mainCfgYamlSecret04");
+
+        // 5. SaveCustomRuleSet
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-1", Name = "CRS 1", Url = "https://rules.example/crsSaveSecret05",
+            Target = "direct", Enabled = true, Rules = ["DOMAIN-SUFFIX,a.example,DIRECT"]
+        });
+        AssertIncrementedAndRedacted("crsSaveSecret05");
+
+        // 6. Custom rule-set URL edit
+        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-1", e => e.Url = "https://rules.example/crsUpdatedSecret06"));
+        AssertIncrementedAndRedacted("crsUpdatedSecret06");
+
+        // 7. SaveCustomNode
+        var cn = store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "cn-1", Enabled = true,
+            Node = new ProxyNode { Name = "Custom-1", Type = "ss", Server = "cn1.example", Port = 8388, Cipher = "aes-256-gcm", Password = "customNodePass07" }
+        });
+        AssertIncrementedAndRedacted("customNodePass07");
+
+        // 8. SaveCustomNodesBatch
+        var batch = store.SaveCustomNodesBatch([
+            new ProxyNode { Name = "Batch-1", Type = "ss", Server = "cn2.example", Port = 8388, Cipher = "aes-256-gcm", Password = "batchNodePass08" }
+        ]);
+        Assert.Single(batch);
+        AssertIncrementedAndRedacted("batchNodePass08");
+
+        // Verify byte-identical output across all secret sources combined
+        const string combined =
+            "a=refreshedSubPass02 b=updatedSubUrlSecret03 c=mainCfgYamlSecret04 " +
+            "d=crsUpdatedSecret06 e=customNodePass07 f=batchNodePass08";
+        Assert.Equal(ToolboxService.RedactText(combined, toolbox.HarvestSecrets()), toolbox.RedactForExport(combined));
+
+        // 9. RemoveCustomNode, RemoveCustomRuleSet, RemoveSubscription each increment SecretMaterialVersion
+        Assert.True(store.RemoveCustomNode(cn.Id));
+        Assert.True(store.SecretMaterialVersion > prevSecretVer);
+        prevSecretVer = store.SecretMaterialVersion;
+
+        Assert.True(store.RemoveCustomRuleSet("crs-1"));
+        Assert.True(store.SecretMaterialVersion > prevSecretVer);
+        prevSecretVer = store.SecretMaterialVersion;
+
+        Assert.True(store.RemoveSubscription("sub-1"));
+        Assert.True(store.SecretMaterialVersion > prevSecretVer);
+        prevSecretVer = store.SecretMaterialVersion;
+
+        // 10. ReplaceSnapshot
+        var snap = store.ExportSnapshot();
+        snap.Subscriptions.Add(new HydratedSubscription
+        {
+            Id = "sub-snap", Name = "Snapshot Sub", Url = "https://snap.example/snapshotSecretToken09", Format = "clash",
+            Nodes = [new ProxyNode { Name = "Snap-1", Type = "trojan", Server = "snap.example", Port = 443, Password = "snapshotNodePass09" }]
+        });
+        snap.ActiveSub = "sub-snap";
+        prevBuilds = toolbox.SecretMatcherBuildCountForTest;
+        store.ReplaceSnapshot(snap);
+        AssertIncrementedAndRedacted("snapshotNodePass09");
+    }
+
+    [Fact]
+    public void SecretMaterialVersion_FailedCommits_RollbackVersionCounter()
+    {
+        var dir = Path.Combine(_tempDir, "secret-ver-rollback");
+        var store = new AppStore(dir);
+        var ver0 = store.SecretMaterialVersion;
+        var mut0 = store.StoreMutationVersion;
+
+        store.BeforePersistIndexHookForTest = () => throw new IOException("Simulated disk write failure");
+        try
+        {
+            Assert.Throws<IOException>(() =>
+                store.UpdateSettings(s => s.MainConfigYaml = "dns:\n  nameserver:\n    - https://dns.example/failSecret01\n"));
+            Assert.Equal(ver0, store.SecretMaterialVersion);
+            Assert.Equal(mut0, store.StoreMutationVersion);
+
+            Assert.Throws<IOException>(() =>
+                store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "sub-fail", Name = "Fail Sub", Format = "clash",
+                    Nodes = [new ProxyNode { Name = "F1", Type = "trojan", Server = "f1.example", Port = 443, Password = "failPass01" }]
+                }));
+            Assert.Equal(ver0, store.SecretMaterialVersion);
+            Assert.Equal(mut0, store.StoreMutationVersion);
+
+            Assert.Throws<IOException>(() =>
+                store.SaveCustomNode(new CustomNodeRecord
+                {
+                    Id = "cn-fail", Enabled = true,
+                    Node = new ProxyNode { Name = "CNFail", Type = "ss", Server = "cnf.example", Port = 8388, Cipher = "aes-256-gcm", Password = "failCnPass01" }
+                }));
+            Assert.Equal(ver0, store.SecretMaterialVersion);
+            Assert.Equal(mut0, store.StoreMutationVersion);
+        }
+        finally
+        {
+            store.BeforePersistIndexHookForTest = null;
+        }
+    }
+
+    [Fact]
+    public void HarvestSecrets_AndRedactForExport_PreserveActiveCachedProfileForConfigBuildSnapshot()
+    {
+        var dir = Path.Combine(_tempDir, "secret-preserve-cache");
+        var store = new AppStore(dir);
+
+        for (var i = 0; i < 5; i++)
+        {
+            store.SaveSubscription(new HydratedSubscription
+            {
+                Id = $"sub-{i}",
+                Name = $"Profile {i}",
+                Url = $"https://p{i}.example/secretPathToken{i:D2}",
+                Format = "clash",
+                Nodes =
+                [
+                    new ProxyNode
+                    {
+                        Name = $"Node-{i}", Type = "trojan", Server = $"s{i}.example",
+                        Port = 443, Password = $"sub{i}SecretPasswordToken"
+                    }
+                ]
+            }, makeActiveIfNone: i == 0);
+        }
+
+        // Warm _cachedProfile specifically on the active profile ("sub-0")
+        var active = store.GetSubscription("sub-0");
+        Assert.NotNull(active);
+        Assert.Equal("sub-0", store.CachedProfileIdForTest);
+
+        // Non-evicting read of another subscription returns full payload without evicting _cachedProfile
+        var other = store.GetSubscription("sub-3", populateCache: false);
+        Assert.NotNull(other);
+        Assert.Equal("sub3SecretPasswordToken", Assert.Single(other!.Nodes).Password);
+        Assert.Equal("sub-0", store.CachedProfileIdForTest);
+
+        // Non-evicting read of the cached active profile still hits _cachedProfile
+        var hit = store.GetSubscription("sub-0", populateCache: false);
+        Assert.NotNull(hit);
+        Assert.Equal("sub0SecretPasswordToken", Assert.Single(hit!.Nodes).Password);
+        Assert.Equal("sub-0", store.CachedProfileIdForTest);
+
+        using var core = new CoreManager(store);
+        using var api = new ClashApiClient();
+        var toolbox = new ToolboxService(store, core, api, () => Task.FromResult((active!, new BuiltCoreConfig())));
+
+        // HarvestSecrets and RedactForExport scan all 5 subscriptions without evicting sub-0 from _cachedProfile
+        var secrets = toolbox.HarvestSecrets();
+        Assert.Contains("sub4SecretPasswordToken", secrets);
+        Assert.Equal("sub-0", store.CachedProfileIdForTest);
+
+        var redacted = toolbox.RedactForExport("leak sub4SecretPasswordToken and secretPathToken04");
+        Assert.DoesNotContain("sub4SecretPasswordToken", redacted);
+        Assert.DoesNotContain("secretPathToken04", redacted);
+        Assert.Equal("sub-0", store.CachedProfileIdForTest);
+
+        // CaptureConfigBuildSnapshot must hit _cachedProfile without pinning/reading disk
+        int pinnedDuringHydrate = -1;
+        store.AfterSnapshotLockBeforeHydrateHookForTest = () => pinnedDuringHydrate = store.PinnedSnapshotFileCount;
+        try
+        {
+            var buildSnap = store.CaptureConfigBuildSnapshot();
+            Assert.NotNull(buildSnap.ActiveSub);
+            Assert.Equal("sub-0", buildSnap.ActiveSub!.Id);
+            Assert.Equal("Node-0", Assert.Single(buildSnap.ActiveSub.Nodes).Name);
+            Assert.Equal(0, pinnedDuringHydrate);
+        }
+        finally
+        {
+            store.AfterSnapshotLockBeforeHydrateHookForTest = null;
         }
     }
 

@@ -29,7 +29,9 @@ public sealed partial class ToolboxService(
     Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> buildCurrentConfig) {
     private readonly record struct Hit(int Idx, string Type, string Payload, string Target);
     private readonly Lock _secretCacheLock = new();
-    private (long StoreVer, long CustomVer, string ApiSecret, SecretMatcher? Matcher)? _secretCache;
+    private (long SecretVer, string ApiSecret, SecretMatcher? Matcher)? _secretCache;
+    private int _secretMatcherBuildCountForTest;
+    internal int SecretMatcherBuildCountForTest => Volatile.Read(ref _secretMatcherBuildCountForTest);
     private volatile CompiledRuleIndex? _cachedRuleIndex;
     internal Func<bool>? IsCoreRunningOverride { get; set; }
     private bool IsCoreRunning => IsCoreRunningOverride?.Invoke() ?? core.IsRunning;
@@ -674,10 +676,13 @@ public sealed partial class ToolboxService(
     internal static void ParseBareDnsHostPort(string spec, out string host, out int port)
         { if (!TrySplitHostPort(spec, out host, out port)) port = 53; }
     private SecretMatcher? GetCachedSecretMatcher() {
-        var (sv, cv, sec) = (store.StoreMutationVersion, store.CustomNodesVersion, core.ClashApiSecret ?? "");
+        var (sv, sec) = (store.SecretMaterialVersion, core.ClashApiSecret ?? "");
         lock (_secretCacheLock)
-            if (_secretCache is { } c && c.StoreVer == sv && c.CustomVer == cv && Eq(c.ApiSecret, sec)) return c.Matcher;
-        var m = SecretMatcher.Build(HarvestSecrets()); lock (_secretCacheLock) _secretCache = (sv, cv, sec, m); return m;
+            if (_secretCache is { } c && c.SecretVer == sv && Eq(c.ApiSecret, sec)) return c.Matcher;
+        var m = SecretMatcher.Build(HarvestSecrets());
+        Interlocked.Increment(ref _secretMatcherBuildCountForTest);
+        lock (_secretCacheLock) _secretCache = (sv, sec, m);
+        return m;
     }
     private static readonly string[] RawProxySensitiveKeys = [
         "password", "uuid", "token", "auth", "auth-str", "username", "secret",
@@ -720,7 +725,7 @@ public sealed partial class ToolboxService(
         foreach (var crs in store.ListCustomRuleSets()) AddUrl(crs.Url);
         List<HydratedSubscription> loaded = [];
         foreach (var meta in store.ListSubscriptions()) {
-            AddUrl(meta.Url); if (store.GetSubscription(meta.Id) is not { } full) continue; loaded.Add(full);
+            AddUrl(meta.Url); if (store.GetSubscription(meta.Id, populateCache: false) is not { } full) continue; loaded.Add(full);
             foreach (var rp in full.ClashRuleProviders.Values) AddUrl(rp.Url);
             foreach (var pp in full.ClashProxyProviders.Values)
                 if (pp.TryGetValue("url", out var el) && el.ValueKind == JsonValueKind.String) AddUrl(el.GetString());

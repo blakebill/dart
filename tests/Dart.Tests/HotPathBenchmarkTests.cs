@@ -1223,4 +1223,141 @@ public sealed class HotPathBenchmarkTests : IDisposable
         }
         _output.WriteLine(md.ToString());
     }
+
+    [Fact]
+    public void RulesView_SyncHotPath_BeforeVsAfter_Benchmark()
+    {
+        const int warmup = 2;
+        const int runs = 15;
+        const int previewCap = 80;
+        const int subRuleCount = 25_000;
+        const int subNodeCount = 300;
+        const int ruleSetCount = 8;
+        const int rulesPerSet = 4_000;
+
+        var benchDir = Path.Combine(_tempDir, "rulesview-bench");
+        var store = new AppStore(benchDir);
+
+        var subRules = Enumerable.Range(0, subRuleCount)
+            .Select(static i => $"DOMAIN-SUFFIX,sub-rule-{i:D5}.example.net,PROXY")
+            .ToList();
+        var subNodes = Enumerable.Range(0, subNodeCount)
+            .Select(static i => new ProxyNode
+            {
+                Name = $"HK-Bench-{i:D3}",
+                Type = "vless",
+                Server = $"node{i}.edge.example",
+                Port = 443,
+                Uuid = "00000000-0000-0000-0000-000000000001",
+                Tls = true,
+                Servername = "edge.example"
+            })
+            .ToList();
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-large",
+            Name = "Large Benchmark Profile",
+            Format = "clash",
+            Nodes = subNodes,
+            ClashRules = subRules
+        }, makeActiveIfNone: true);
+
+        for (var s = 0; s < ruleSetCount; s++)
+        {
+            var setRules = Enumerable.Range(0, rulesPerSet)
+                .Select(i => $"DOMAIN-SUFFIX,crs{s:D2}-r{i:D4}.example.org,PROXY")
+                .ToList();
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = $"crs-bench-{s:D2}",
+                Name = $"Bench RuleSet {s:D2}",
+                Url = $"https://rules.example/set-{s:D2}.list",
+                Target = "proxy",
+                Enabled = true,
+                Rules = setRules
+            });
+        }
+
+        // Verify functional equivalence of preview & warm count before timing
+        var expectedPreview = store.GetAllHydratedCustomRuleSets(enabledOnly: true)
+            .SelectMany(static c => c.Rules)
+            .Where(static r => !string.IsNullOrWhiteSpace(r))
+            .Take(previewCap)
+            .ToList();
+        var actualPreview = store.GetCustomRuleSetPreviewRules(previewCap, enabledOnly: true);
+        Assert.Equal(previewCap, actualPreview.Count);
+        Assert.Equal(expectedPreview, actualPreview);
+
+        var rows = new List<MgmtBenchRow>(6);
+
+        // 1. Cold-cache rule count lookup: BEFORE (GetSubscription disk read) vs AFTER (TryGetCachedSubscriptionRuleCount)
+        var coldCountBefore = MeasureMgmtScenario("1a. RuleCount Cold BEFORE (GetSubscription)", warmup, runs, _ =>
+        {
+            store.TrimMemoryCache();
+            var count = store.GetSubscription("sub-large")?.ClashRules.Count ?? 0;
+            Assert.Equal(subRuleCount, count);
+        });
+        var coldCountAfter = MeasureMgmtScenario("1b. RuleCount Cold AFTER (TryGetCachedSubscriptionRuleCount)", warmup, runs, _ =>
+        {
+            store.TrimMemoryCache();
+            var hit = store.TryGetCachedSubscriptionRuleCount("sub-large", out var count);
+            Assert.False(hit);
+            Assert.Equal(0, count);
+        }, inMicroseconds: true);
+
+        // 2. Warm-cache rule count lookup: BEFORE (GetSubscription deep clone) vs AFTER (TryGetCachedSubscriptionRuleCount)
+        _ = store.GetSubscription("sub-large");
+        var warmCountBefore = MeasureMgmtScenario("2a. RuleCount Warm BEFORE (GetSubscription clone)", warmup, runs, _ =>
+        {
+            var count = store.GetSubscription("sub-large")?.ClashRules.Count ?? 0;
+            Assert.Equal(subRuleCount, count);
+        });
+        var warmCountAfter = MeasureMgmtScenario("2b. RuleCount Warm AFTER (TryGetCachedSubscriptionRuleCount)", warmup, runs, _ =>
+        {
+            var hit = store.TryGetCachedSubscriptionRuleCount("sub-large", out var count);
+            Assert.True(hit);
+            Assert.Equal(subRuleCount, count);
+        }, inMicroseconds: true);
+
+        // 3. 80-line remote rule-set preview: BEFORE (GetAllHydratedCustomRuleSets) vs AFTER (GetCustomRuleSetPreviewRules)
+        var previewBefore = MeasureMgmtScenario("3a. RuleSet Preview(80) BEFORE (GetAllHydratedCustomRuleSets)", warmup, runs, _ =>
+        {
+            var collected = new List<string>(previewCap);
+            foreach (var crs in store.GetAllHydratedCustomRuleSets(enabledOnly: true))
+            {
+                for (var i = 0; i < crs.Rules.Count && collected.Count < previewCap; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(crs.Rules[i])) collected.Add(crs.Rules[i]);
+                }
+            }
+            Assert.Equal(previewCap, collected.Count);
+        });
+        var previewAfter = MeasureMgmtScenario("3b. RuleSet Preview(80) AFTER (GetCustomRuleSetPreviewRules)", warmup, runs, _ =>
+        {
+            var collected = store.GetCustomRuleSetPreviewRules(previewCap, enabledOnly: true);
+            Assert.Equal(previewCap, collected.Count);
+        });
+
+        rows.AddRange([coldCountBefore, coldCountAfter, warmCountBefore, warmCountAfter, previewBefore, previewAfter]);
+
+        Assert.True(coldCountAfter.AllocP50Kb < coldCountBefore.AllocP50Kb,
+            $"Expected cold count alloc AFTER ({coldCountAfter.AllocP50Kb}KB) < BEFORE ({coldCountBefore.AllocP50Kb}KB).");
+        Assert.True(warmCountAfter.AllocP50Kb < warmCountBefore.AllocP50Kb,
+            $"Expected warm count alloc AFTER ({warmCountAfter.AllocP50Kb}KB) < BEFORE ({warmCountBefore.AllocP50Kb}KB).");
+        Assert.True(previewAfter.AllocP50Kb < previewBefore.AllocP50Kb,
+            $"Expected preview alloc AFTER ({previewAfter.AllocP50Kb}KB) < BEFORE ({previewBefore.AllocP50Kb}KB).");
+
+        var md = new StringBuilder();
+        md.AppendLine($"=== RulesView Sync Hot-Path Before vs After ({subNodeCount} nodes, {subRuleCount:N0} sub rules, {ruleSetCount}x{rulesPerSet:N0} CRS rules) ===");
+        md.AppendLine("| Scenario | N | Unit | P50 / P95 / P99 / [Min..Max] | Alloc P50 (KB) |");
+        md.AppendLine("|---|---:|---|---|---:|");
+        foreach (var r in rows)
+        {
+            md.AppendFormat(CultureInfo.InvariantCulture,
+                "| {0} | {1} | {2} | {3:0.000} / {4:0.000} / {5:0.000} / [{6:0.000}..{7:0.000}] | {8:0.00} |",
+                r.Scenario, r.N, r.Unit, r.P50, r.P95, r.P99, r.Min, r.Max, r.AllocP50Kb);
+            md.AppendLine();
+        }
+        _output.WriteLine(md.ToString());
+    }
 }

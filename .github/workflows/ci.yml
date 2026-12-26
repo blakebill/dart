@@ -10,10 +10,6 @@ on:
       - 'docs/**'
       - 'LICENSE*'
   pull_request:
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE*'
   workflow_dispatch:
 
 permissions: {}
@@ -25,7 +21,7 @@ env:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-verify:
@@ -45,6 +41,7 @@ jobs:
             fletch_arch: arm64
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh

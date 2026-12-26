@@ -1360,4 +1360,110 @@ public sealed class HotPathBenchmarkTests : IDisposable
         }
         _output.WriteLine(md.ToString());
     }
+
+    [Fact]
+    public void RedactForExport_AfterUnrelatedStoreCommits_50Subscriptions_Benchmark()
+    {
+        const int subCount = 50;
+        const int nodesPerSub = 30;
+        const int warmup = 3;
+        const int runs = 15;
+
+        var benchDir = Path.Combine(_tempDir, "redact-50-subs");
+        var store = new AppStore(benchDir);
+        for (var i = 0; i < subCount; i++)
+        {
+            var nodes = new List<ProxyNode>(nodesPerSub);
+            for (var n = 0; n < nodesPerSub; n++)
+            {
+                nodes.Add(new ProxyNode
+                {
+                    Name = $"Sub{i:D2}-Node-{n:D2}",
+                    Type = "trojan",
+                    Server = $"node-{i:D2}-{n:D2}.edge.example.com",
+                    Port = 443,
+                    Password = $"sub{i:D2}_node{n:D2}_secretPassToken"
+                });
+            }
+            store.SaveSubscription(new HydratedSubscription
+            {
+                Id = $"sub-{i:D2}",
+                Name = $"Benchmark Profile {i:D2}",
+                Url = $"https://provider{i:D2}.example.com/sub/secretPathToken{i:D2}?token=tok_{i:D2}_xyz",
+                Format = "clash",
+                Nodes = nodes
+            }, makeActiveIfNone: i == 0);
+        }
+
+        // Warm _cachedProfile with active subscription (sub-00)
+        var active = store.GetSubscription("sub-00");
+        Assert.NotNull(active);
+
+        using var core = new CoreManager(store);
+        using var api = new ClashApiClient();
+        var toolbox = new ToolboxService(store, core, api, () => Task.FromResult((active!, new BuiltCoreConfig())));
+
+        var sampleLog =
+            "[12:00:00] [INF] connected node-00-01.edge.example.com pass=sub00_node01_secretPassToken " +
+            "url=https://provider49.example.com/sub/secretPathToken49?token=tok_49_xyz " +
+            "backup=sub49_node29_secretPassToken";
+
+        // Warm SecretMatcher cache once
+        var initialRedacted = toolbox.RedactForExport(sampleLog);
+        Assert.DoesNotContain("sub00_node01_secretPassToken", initialRedacted);
+        Assert.DoesNotContain("sub49_node29_secretPassToken", initialRedacted);
+        Assert.DoesNotContain("secretPathToken49", initialRedacted);
+        Assert.Equal(1, toolbox.SecretMatcherBuildCountForTest);
+        Assert.Equal("sub-00", store.CachedProfileIdForTest);
+
+        var secretVerBefore = store.SecretMaterialVersion;
+        var mutVerBefore = store.StoreMutationVersion;
+        var iter = 0;
+        var medianMs = MeasureMedianMs(() =>
+        {
+            var k = iter++;
+            switch (k % 5)
+            {
+                case 0:
+                    store.SelectedNode = $"Sub00-Node-{k % nodesPerSub:D2}";
+                    break;
+                case 1:
+                    store.LastRunning = k % 2 == 0;
+                    break;
+                case 2:
+                    store.CommitRoutingSelection($"Sub00-Node-{(k + 1) % nodesPerSub:D2}", null, updateOverride: false);
+                    break;
+                case 3:
+                    store.SetGeoTimestamps(updatedAt: 1_700_000_000_000L + k);
+                    break;
+                default:
+                    store.UpdateSettings(s => s.MixedPort = 7890 + (k % 100));
+                    break;
+            }
+            var redacted = toolbox.RedactForExport(sampleLog);
+            Assert.Equal(initialRedacted, redacted);
+        }, warmup, runs);
+
+        // Measure only RedactForExport latency directly after an unrelated store commit
+        var redactOnlySamples = new double[runs];
+        for (var r = 0; r < runs; r++)
+        {
+            store.SelectedNode = $"Sub00-Node-{r % nodesPerSub:D2}";
+            var t0 = Stopwatch.GetTimestamp();
+            var redacted = toolbox.RedactForExport(sampleLog);
+            redactOnlySamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            Assert.Equal(initialRedacted, redacted);
+        }
+
+        Assert.True(store.StoreMutationVersion > mutVerBefore);
+        Assert.Equal(secretVerBefore, store.SecretMaterialVersion);
+        Assert.Equal(1, toolbox.SecretMatcherBuildCountForTest);
+        Assert.Equal("sub-00", store.CachedProfileIdForTest);
+
+        var (p50, p95, p99, min, max) = Summarize(redactOnlySamples);
+        _output.WriteLine(
+            $"RedactForExport_50Subs_AfterUnrelatedCommit: Commit+Redact Median={medianMs:0.000}ms | " +
+            $"RedactOnly P50={p50:0.000}ms P95={p95:0.000}ms P99={p99:0.000}ms [Min={min:0.000}..Max={max:0.000}]ms | " +
+            $"SecretMatcherBuilds={toolbox.SecretMatcherBuildCountForTest} CachedProfile={store.CachedProfileIdForTest}");
+    }
 }

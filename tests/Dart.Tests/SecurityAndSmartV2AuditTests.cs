@@ -2649,38 +2649,11 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.NotNull(deepCliExe);
         Assert.True(File.Exists(deepCliExe!), $"Expected built dartctl.exe from deep path, got {deepCliExe}");
 
-        static async Task<(int Code, string Stdout)> RunCliAsync(string exe, string args, string? stdinPayload = null)
-        {
-            using var p = new System.Diagnostics.Process
-            {
-                StartInfo = new System.Diagnostics.ProcessStartInfo(exe, args)
-                {
-                    UseShellExecute = false,
-                    RedirectStandardInput = stdinPayload != null,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    StandardOutputEncoding = Encoding.UTF8,
-                    StandardErrorEncoding = Encoding.UTF8,
-                    CreateNoWindow = true
-                }
-            };
-            p.Start();
-            if (stdinPayload != null)
-            {
-                await p.StandardInput.WriteAsync(stdinPayload);
-                await p.StandardInput.FlushAsync();
-                p.StandardInput.Close();
-            }
-            var outText = await p.StandardOutput.ReadToEndAsync();
-            await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
-            return (p.ExitCode, outText);
-        }
-
-        var (vCode, vOut) = await RunCliAsync(cliExe!, "--version");
+        var (vCode, vOut, _, _) = await RunCliProcessAsync(cliExe!, "--version");
         Assert.Equal(0, vCode);
         Assert.StartsWith("dartctl ", vOut.Trim());
 
-        var (hCode, hOut) = await RunCliAsync(cliExe!, "--help");
+        var (hCode, hOut, _, _) = await RunCliProcessAsync(cliExe!, "--help");
         Assert.Equal(0, hCode);
         Assert.Contains("dartctl route explain", hOut);
 
@@ -2691,7 +2664,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n" +
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}\n" +
             "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/list\"}\n";
-        var (mcpCode, mcpOut) = await RunCliAsync(cliExe!, "mcp", ndjsonSession);
+        var (mcpCode, mcpOut, _, _) = await RunCliProcessAsync(cliExe!, "mcp", ndjsonSession);
         Assert.Equal(0, mcpCode);
         var mcpLines = mcpOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         Assert.Equal(5, mcpLines.Length);
@@ -2704,7 +2677,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
 
         const string clBody = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}";
         var clFrame = $"Content-Length: {Encoding.UTF8.GetByteCount(clBody)}\r\n\r\n{clBody}";
-        var (clCode, clOut) = await RunCliAsync(cliExe!, "mcp", clFrame);
+        var (clCode, clOut, _, _) = await RunCliProcessAsync(cliExe!, "mcp", clFrame);
         Assert.Equal(0, clCode);
         Assert.StartsWith("Content-Length:", clOut);
         Assert.Contains("\"id\":9", clOut);
@@ -2937,42 +2910,12 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.NotNull(cliExe);
         Assert.True(File.Exists(cliExe!), $"Expected built dartctl.exe at {cliExe}");
 
-        static async Task<(int Code, string Stdout, string Stderr, long ElapsedMs)> RunCliTimedAsync(
-            string exe, string args, string? stdinPayload = null)
-        {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            using var p = new System.Diagnostics.Process
-            {
-                StartInfo = new System.Diagnostics.ProcessStartInfo(exe, args)
-                {
-                    UseShellExecute = false,
-                    RedirectStandardInput = stdinPayload != null,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    StandardOutputEncoding = Encoding.UTF8,
-                    StandardErrorEncoding = Encoding.UTF8,
-                    CreateNoWindow = true
-                }
-            };
-            p.Start();
-            if (stdinPayload != null)
-            {
-                await p.StandardInput.WriteAsync(stdinPayload);
-                await p.StandardInput.FlushAsync();
-                p.StandardInput.Close();
-            }
-            var outTask = p.StandardOutput.ReadToEndAsync();
-            var errTask = p.StandardError.ReadToEndAsync();
-            await p.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
-            return (p.ExitCode, await outTask, await errTask, sw.ElapsedMilliseconds);
-        }
-
         const string versionSession =
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n" +
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n" +
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n" +
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}\n";
-        var (verCode, verOut, _, _) = await RunCliTimedAsync(cliExe!, "mcp", versionSession);
+        var (verCode, verOut, _, _) = await RunCliProcessAsync(cliExe!, "mcp", versionSession);
         Assert.Equal(0, verCode);
         var verLines = verOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         Assert.Equal(4, verLines.Length);
@@ -2991,7 +2934,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         var pipelinedCl =
             $"Content-Length: {Encoding.UTF8.GetByteCount(bigReq)}\r\n\r\n{bigReq}" +
             $"Content-Length: {Encoding.UTF8.GetByteCount(pingReq)}\r\n\r\n{pingReq}";
-        var (pipeClCode, pipeClOut, _, _) = await RunCliTimedAsync(cliExe!, "mcp", pipelinedCl);
+        var (pipeClCode, pipeClOut, _, _) = await RunCliProcessAsync(cliExe!, "mcp", pipelinedCl);
         Assert.Equal(0, pipeClCode);
         Assert.Contains("\"id\":10", pipeClOut);
         Assert.Contains("Unknown tool", pipeClOut);
@@ -2999,7 +2942,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
 
         // 3. Per-RPC timeout (rpc_timeout) and non-blocking MCP recovery over an isolated Named Pipe
         var noServerDir = Path.Combine(_tempDir, "no-pipe-srv");
-        var (nrCode, nrOut, _, _) = await RunCliTimedAsync(
+        var (nrCode, nrOut, _, _) = await RunCliProcessAsync(
             cliExe!, $"status --json --data-dir \"{noServerDir}\" --timeout-ms 250");
         Assert.Equal(1, nrCode);
         Assert.Contains("\"not_running\"", nrOut);
@@ -3071,7 +3014,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             await Task.Delay(50);
 
             // One-shot CLI hits connection #1 (stalls) -> exits quickly with rpc_timeout
-            var (toCode, toOut, _, toMs) = await RunCliTimedAsync(
+            var (toCode, toOut, _, toMs) = await RunCliProcessAsync(
                 cliExe!, $"status --json --data-dir \"{stallDir}\" --timeout-ms 250");
             Assert.Equal(1, toCode);
             Assert.Contains("\"rpc_timeout\"", toOut);
@@ -3082,7 +3025,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"dart_get_status\",\"arguments\":{}}}\n" +
                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n" +
                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"dart_get_status\",\"arguments\":{}}}\n";
-            var (recCode, recOut, _, recMs) = await RunCliTimedAsync(
+            var (recCode, recOut, _, recMs) = await RunCliProcessAsync(
                 cliExe!, $"mcp --data-dir \"{stallDir}\" --timeout-ms 250", mcpRecoverySession);
             Assert.Equal(0, recCode);
             Assert.True(recMs < 5000, $"Expected non-blocking MCP recovery (<5000ms), got {recMs}ms");
@@ -3190,40 +3133,17 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         // 5. Compiled dartctl.exe rejects unknown flags & bad ints with exit 2 and parses Content-Type before Content-Length
         var cliExe = CliEnvironmentService.ResolveSourceCliExePath();
         Assert.NotNull(cliExe);
-        static async Task<(int Code, string Stdout, string Stderr)> RunCliAsync(string exe, string args, string? stdin = null)
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo(exe, args)
-            {
-                RedirectStandardInput = stdin != null,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            using var p = System.Diagnostics.Process.Start(psi)!;
-            if (stdin != null)
-            {
-                await p.StandardInput.WriteAsync(stdin);
-                p.StandardInput.Close();
-            }
-            var oTask = p.StandardOutput.ReadToEndAsync();
-            var eTask = p.StandardError.ReadToEndAsync();
-            using var cliCts = new CancellationTokenSource(10_000);
-            try { await p.WaitForExitAsync(cliCts.Token); }
-            catch (OperationCanceledException) { try { if (!p.HasExited) p.Kill(true); } catch { } throw; }
-            return (p.ExitCode, await oTask, await eTask);
-        }
 
-        var badFlag = await RunCliAsync(cliExe!, "proxy off --datadir D:\\Nope");
+        var badFlag = await RunCliProcessAsync(cliExe!, "proxy off --datadir D:\\Nope");
         Assert.Equal(2, badFlag.Code);
-        var badInt = await RunCliAsync(cliExe!, "node list --limit abc");
+        var badInt = await RunCliProcessAsync(cliExe!, "node list --limit abc");
         Assert.Equal(2, badInt.Code);
-        var badConn = await RunCliAsync(cliExe!, "conn bogus");
+        var badConn = await RunCliProcessAsync(cliExe!, "conn bogus");
         Assert.Equal(2, badConn.Code);
 
         var pingJson = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}";
         var framed = $"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {Encoding.UTF8.GetByteCount(pingJson)}\r\n\r\n{pingJson}";
-        var mcpOut = await RunCliAsync(cliExe!, "mcp", framed);
+        var mcpOut = await RunCliProcessAsync(cliExe!, "mcp", framed);
         Assert.Equal(0, mcpOut.Code);
         Assert.Contains("\"id\":7", mcpOut.Stdout);
         Assert.Contains("\"result\":{}", mcpOut.Stdout);
@@ -3251,6 +3171,45 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
                 new StreamWriter(cliPipe, Encoding.UTF8, 1024, true) { AutoFlush = true });
         }
         Assert.Equal("QUIT", await readQuitTask.AsTask().WaitAsync(pipeCts.Token));
+    }
+
+    private static async Task<(int Code, string Stdout, string Stderr, long ElapsedMs)> RunCliProcessAsync(
+        string exe, string args, string? stdinPayload = null)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        using var p = new System.Diagnostics.Process
+        {
+            StartInfo = new System.Diagnostics.ProcessStartInfo(exe, args)
+            {
+                UseShellExecute = false,
+                RedirectStandardInput = stdinPayload != null,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                CreateNoWindow = true
+            }
+        };
+        p.Start();
+        if (stdinPayload != null)
+        {
+            await p.StandardInput.WriteAsync(stdinPayload);
+            await p.StandardInput.FlushAsync();
+            p.StandardInput.Close();
+        }
+        var outTask = p.StandardOutput.ReadToEndAsync();
+        var errTask = p.StandardError.ReadToEndAsync();
+        using var cliCts = new CancellationTokenSource(10_000);
+        try
+        {
+            await p.WaitForExitAsync(cliCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!p.HasExited) p.Kill(true); } catch { }
+            throw;
+        }
+        return (p.ExitCode, await outTask, await errTask, sw.ElapsedMilliseconds);
     }
 
     private sealed class ChunkedReadTestStream(byte[] data, int chunkSize) : Stream

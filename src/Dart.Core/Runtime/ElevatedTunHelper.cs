@@ -253,18 +253,19 @@ public static partial class ElevatedTunHelperServer {
             if (!HasText(pinnedCorePath) && !IsUnderDir(bin, coreDir) && !IsUnderDir(bin, rtDir)
                 && !(appDir.Length > 0 && IsUnderDir(bin, appDir)))
                 return Fail(out error, "Core binary path is outside permitted directories.");
-            if (HasText(pinnedCorePath)) {
-                if (!File.Exists(bin)) return Fail(out error, "Core binary not found.");
-                if (Reparse(bin)) return Fail(out error, "Core binary path cannot contain symlinks or junction points.");
-            }
+            var pinned = HasText(pinnedCorePath);
+            string? CheckCoreBin() =>
+                !File.Exists(bin) ? "Core binary not found."
+                : Reparse(bin) ? "Core binary path cannot contain symlinks or junction points."
+                : null;
+            if (pinned && CheckCoreBin() is { } binErr) return Fail(out error, binErr);
             var msg = RunWithImpersonation(runAsClient, () =>
-                (!HasText(pinnedCorePath) && !File.Exists(bin)) ? "Core binary not found."
-                : (!HasText(pinnedCorePath) && Reparse(bin)) ? "Core binary path cannot contain symlinks or junction points."
-                : !File.Exists(cfg) ? "Core config.yaml not found."
-                : !Directory.Exists(coreDir) || !Directory.Exists(rtDir) ? "Runtime directory not found."
-                : Reparse(cfg) || Reparse(coreDir) || Reparse(rtDir)
-                    ? "Runtime paths cannot contain symlinks or junction points."
-                : null);
+                (!pinned ? CheckCoreBin() : null)
+                ?? (!File.Exists(cfg) ? "Core config.yaml not found."
+                    : !Directory.Exists(coreDir) || !Directory.Exists(rtDir) ? "Runtime directory not found."
+                    : Reparse(cfg) || Reparse(coreDir) || Reparse(rtDir)
+                        ? "Runtime paths cannot contain symlinks or junction points."
+                    : null));
             req.BypassCidrs = Storage.AppStore.NormalizeTunBypassCidrs(req.BypassCidrs);
             return msg == null || Fail(out error, msg);
         } catch (Exception ex) {
@@ -656,32 +657,23 @@ public static partial class ElevatedTunHelperServer {
         ApplyProtectedWorkDirectoryAcl(workDir);
     }
 
-    internal static DirectorySecurity BuildProtectedDirectorySecurity() {
-        var sec = new DirectorySecurity();
-        sec.SetAccessRuleProtection(true, false);
-        const InheritanceFlags inh = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
-        ReadOnlySpan<(Wks Sid, FileSystemRights Rights)> rules = [
-            (Wks.LocalSystemSid, FileSystemRights.FullControl),
-            (Wks.BuiltinAdministratorsSid, FileSystemRights.FullControl),
-            (Wks.BuiltinUsersSid, FileSystemRights.ReadAndExecute),
-        ];
-        foreach (var (sid, r) in rules)
-            sec.AddAccessRule(new(new Sid(sid, null), r, inh, PropagationFlags.None, AccessControlType.Allow));
-        return sec;
-    }
+    internal static DirectorySecurity BuildProtectedDirectorySecurity() =>
+        BuildDirectorySecurity(allowUsersReadExecute: true);
 
-    internal static DirectorySecurity BuildProtectedWorkDirectorySecurity() {
+    // workdir contains config.yaml (controller secret + proxy credentials) and runtime cache;
+    // deny BuiltinUsers read access by granting ONLY LocalSystem and Administrators.
+    internal static DirectorySecurity BuildProtectedWorkDirectorySecurity() =>
+        BuildDirectorySecurity(allowUsersReadExecute: false);
+
+    private static DirectorySecurity BuildDirectorySecurity(bool allowUsersReadExecute) {
         var sec = new DirectorySecurity();
         sec.SetAccessRuleProtection(true, false);
         const InheritanceFlags inh = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
-        // workdir contains config.yaml (controller secret + proxy credentials) and runtime cache;
-        // deny BuiltinUsers read access by granting ONLY LocalSystem and Administrators.
-        ReadOnlySpan<(Wks Sid, FileSystemRights Rights)> rules = [
-            (Wks.LocalSystemSid, FileSystemRights.FullControl),
-            (Wks.BuiltinAdministratorsSid, FileSystemRights.FullControl),
-        ];
-        foreach (var (sid, r) in rules)
-            sec.AddAccessRule(new(new Sid(sid, null), r, inh, PropagationFlags.None, AccessControlType.Allow));
+        void Allow(Wks sid, FileSystemRights rights) =>
+            sec.AddAccessRule(new(new Sid(sid, null), rights, inh, PropagationFlags.None, AccessControlType.Allow));
+        Allow(Wks.LocalSystemSid, FileSystemRights.FullControl);
+        Allow(Wks.BuiltinAdministratorsSid, FileSystemRights.FullControl);
+        if (allowUsersReadExecute) Allow(Wks.BuiltinUsersSid, FileSystemRights.ReadAndExecute);
         return sec;
     }
 
@@ -1044,14 +1036,13 @@ public static partial class ElevatedTunHelperServer {
                     }
                 } else if (cmd.StartsWith("SYNC_CONFIG ", Ord)) {
                     try {
-                        var req = JsonSerializer.Deserialize(Convert.FromBase64String(cmd[12..].Trim()), Jc.Default.TunHelperStartRequest);
-                        var (yaml, localFiles, err) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, runAsClient, ct));
+                        var (req, yaml, localFiles, err) = await CA(
+                            LoadValidatedConfigFromBase64Async(cmd[12..].Trim(), pinnedCorePath, runAsClient, ct));
                         if (err != null) {
                             await CA(Send("ERR " + err));
                             continue;
                         }
-                        if (HasText(pinnedCorePath))
-                            SyncProtectedWorkDirectory(pinnedCorePath, req!, yaml!, localFiles!, out _, out _, runAsClient);
+                        ResolveAndSyncExecutionPaths(req!, pinnedCorePath, yaml!, localFiles!, runAsClient, out _, out _);
                         await CA(Send("OK"));
                     } catch (Exception ex) {
                         await CA(Send(ErrLine(ex)));
@@ -1085,24 +1076,34 @@ public static partial class ElevatedTunHelperServer {
         }
     }
 
-    private static async Task<(string? Yaml, List<string>? LocalFiles, string? Error)> LoadValidatedConfigAsync(
-        TunHelperStartRequest? req, string? pinnedCorePath, Action<Action>? runAsClient, CancellationToken ct) {
-        if (!ValidateStartRequest(req, pinnedCorePath, runAsClient, out var err)) return (null, null, err);
-        var (yaml, readErr) = await CA(ReadValidatedRegularFileTextAsync(req!.ConfigYamlPath, 64L * 1024 * 1024, ct, runAsClient));
-        if (readErr != null || yaml == null) return (null, null, readErr ?? "Core config.yaml not found or invalid.");
+    private static async Task<(TunHelperStartRequest? Req, string? Yaml, List<string>? LocalFiles, string? Error)>
+        LoadValidatedConfigFromBase64Async(
+            string b64, string? pinnedCorePath, Action<Action>? runAsClient, CancellationToken ct) {
+        var req = JsonSerializer.Deserialize(Convert.FromBase64String(b64), Jc.Default.TunHelperStartRequest);
+        if (!ValidateStartRequest(req, pinnedCorePath, runAsClient, out var err) || req == null)
+            return (null, null, null, err);
+        var (yaml, readErr) = await CA(ReadValidatedRegularFileTextAsync(req.ConfigYamlPath, 64L * 1024 * 1024, ct, runAsClient));
+        if (readErr != null || yaml == null) return (null, null, null, readErr ?? "Core config.yaml not found or invalid.");
         return ValidateSafeServiceConfigYaml(yaml, out var localFiles, out var cfgErr)
-            ? (yaml, localFiles, null)
-            : (null, null, cfgErr);
+            ? (req, yaml, localFiles, null)
+            : (null, null, null, cfgErr);
+    }
+
+    private static void ResolveAndSyncExecutionPaths(
+        TunHelperStartRequest req, string? pinnedCorePath, string yaml, IReadOnlyList<string> localFiles,
+        Action<Action>? runAsClient, out string workDir, out string cfgPath) {
+        if (HasText(pinnedCorePath))
+            SyncProtectedWorkDirectory(pinnedCorePath, req, yaml, localFiles, out workDir, out cfgPath, runAsClient);
+        else
+            (workDir, cfgPath) = (Full(req.CoreDataDirectory), Full(req.ConfigYamlPath));
     }
 
     private static async Task<string?> TryReloadCoreAsync(
         string b64, string? pinnedCorePath, Lock procGate, Func<Process?> getCore,
         Action<IReadOnlyList<string>>? applyBypassRoutes, Action<Action>? runAsClient, CancellationToken ct) {
-        var req = JsonSerializer.Deserialize(Convert.FromBase64String(b64), Jc.Default.TunHelperStartRequest);
-        var (yaml, localFiles, cfgErr) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, runAsClient, ct));
+        var (req, yaml, localFiles, cfgErr) = await CA(LoadValidatedConfigFromBase64Async(b64, pinnedCorePath, runAsClient, ct));
         if (cfgErr != null || req == null) return cfgErr ?? "Invalid reload request.";
-        if (HasText(pinnedCorePath))
-            SyncProtectedWorkDirectory(pinnedCorePath, req, yaml!, localFiles!, out _, out _, runAsClient);
+        ResolveAndSyncExecutionPaths(req, pinnedCorePath, yaml!, localFiles!, runAsClient, out _, out _);
         Process? proc;
         lock (procGate) proc = getCore();
         if (proc == null || proc.HasExited || !proc.StartInfo.RedirectStandardInput)
@@ -1117,16 +1118,10 @@ public static partial class ElevatedTunHelperServer {
         string b64, string? pinnedCorePath, nint jobHandle, Lock procGate, Func<Process?> getCore, Action<Process?> setCore,
         Func<Task> stopCoreAsync, Func<string, Task> sendLine, Action<string?> forwardLog,
         Action<IReadOnlyList<string>>? applyBypassRoutes, Action<Action>? runAsClient, CancellationToken ct) {
-        var req = JsonSerializer.Deserialize(Convert.FromBase64String(b64), Jc.Default.TunHelperStartRequest);
-        if (!ValidateStartRequest(req, pinnedCorePath, runAsClient, out var err) || req == null) return err;
+        var (req, yaml, localFiles, cfgErr) = await CA(LoadValidatedConfigFromBase64Async(b64, pinnedCorePath, runAsClient, ct));
+        if (cfgErr != null || req == null) return cfgErr ?? "Invalid start parameters.";
         await CA(stopCoreAsync());
-        var (yaml, localFiles, cfgErr) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, runAsClient, ct));
-        if (cfgErr != null) return cfgErr;
-        string workDir, cfgPath;
-        if (HasText(pinnedCorePath))
-            SyncProtectedWorkDirectory(pinnedCorePath, req, yaml!, localFiles!, out workDir, out cfgPath, runAsClient);
-        else
-            (workDir, cfgPath) = (Full(req.CoreDataDirectory), Full(req.ConfigYamlPath));
+        ResolveAndSyncExecutionPaths(req, pinnedCorePath, yaml!, localFiles!, runAsClient, out var workDir, out var cfgPath);
         var startedSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var proc = CoreManager.SpawnCoreProcess(
             ResolveEffectiveCoreBinaryPath(req, pinnedCorePath), cfgPath, workDir, workDir,

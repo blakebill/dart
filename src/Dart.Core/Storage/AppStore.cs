@@ -189,7 +189,7 @@ public sealed class AppStore {
 
     private void CommitFast<TState>(
         Func<AppStoreIndex, (bool Changed, TState Prev)> mutate, Action<AppStoreIndex, TState> restore,
-        bool skipBackupMirror = false) => TransactFast(i => {
+        bool skipBackupMirror = false, Action<AppStoreIndex>? onCommittedLocked = null) => TransactFast(i => {
             var prevMut = Volatile.Read(ref _storeMutationVersion);
             var (changed, prev) = mutate(i);
             if (!changed) return;
@@ -199,6 +199,7 @@ public sealed class AppStore {
                 if (Volatile.Read(ref _storeMutationVersion) == prevMut) restore(i, prev);
                 throw;
             }
+            onCommittedLocked?.Invoke(i);
         });
 
     private static long AllocateObjectGeneration(AppStoreIndex idx) {
@@ -793,28 +794,27 @@ public sealed class AppStore {
 
     // --- Settings & Session State ---
     public AppSettings GetSettings() => WithLock(static i => i.Settings.Clone());
-    public AppSettings UpdateSettings(Action<AppSettings> mutate) => TransactFast(i => {
-        var cand = i.Settings.Clone();
-        mutate(cand);
-        ValidateSettingsCandidate(cand);
-        var (prevSettings, prevRev, prevMut, prevSecretVer) =
-            (i.Settings, i.SettingsRevision, Volatile.Read(ref _storeMutationVersion), Volatile.Read(ref _secretMaterialVersion));
-        var mainConfigChanged = !Eq(prevSettings.MainConfigYaml, cand.MainConfigYaml);
-        (i.Settings, i.SettingsRevision) = (cand, prevRev + 1);
-        try {
-            CommitIndexLocked();
-            if (mainConfigChanged) Interlocked.Increment(ref _secretMaterialVersion);
-            SyncScalarSettingsLocked();
-            return i.Settings.Clone();
-        } catch {
-            if (Volatile.Read(ref _storeMutationVersion) == prevMut) {
-                (i.Settings, i.SettingsRevision) = (prevSettings, prevRev);
-                Volatile.Write(ref _secretMaterialVersion, prevSecretVer);
+    public AppSettings UpdateSettings(Action<AppSettings> mutate) {
+        AppSettings committed = null!;
+        var mainConfigChanged = false;
+        CommitFast(
+            i => {
+                var cand = i.Settings.Clone();
+                mutate(cand);
+                ValidateSettingsCandidate(cand);
+                var prev = (i.Settings, i.SettingsRevision);
+                mainConfigChanged = !Eq(prev.Settings.MainConfigYaml, cand.MainConfigYaml);
+                (i.Settings, i.SettingsRevision) = (cand, prev.SettingsRevision + 1);
+                return (true, prev);
+            },
+            static (i, prev) => (i.Settings, i.SettingsRevision) = prev,
+            onCommittedLocked: i => {
+                if (mainConfigChanged) Interlocked.Increment(ref _secretMaterialVersion);
                 SyncScalarSettingsLocked();
-            }
-            throw;
-        }
-    });
+                committed = i.Settings.Clone();
+            });
+        return committed;
+    }
     public string? ActiveSubId {
         get => WithLock(static i => i.ActiveSub);
         internal set => CommitFast(
@@ -1323,9 +1323,7 @@ public sealed class AppStore {
         List<string> pinnedFiles;
         lock (_gate) {
             if (_index.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } e) return null;
-            entry = new();
-            e.CopyMetadataTo(entry);
-            entry.PayloadFile = e.PayloadFile;
+            entry = CloneCrsEntry(e);
             pinnedFiles = new List<string>(1);
             PinSnapshotFileLocked(e.PayloadFile, pinnedFiles);
         }
@@ -1345,9 +1343,7 @@ public sealed class AppStore {
             pinnedFiles = [];
             foreach (var e in _index.CustomRuleSets) {
                 if (enabledOnly && !e.Enabled) continue;
-                var c = new CustomRuleSetIndexEntry { PayloadFile = e.PayloadFile };
-                e.CopyMetadataTo(c);
-                entries.Add(c);
+                entries.Add(CloneCrsEntry(e));
                 PinSnapshotFileLocked(e.PayloadFile, pinnedFiles);
             }
         }

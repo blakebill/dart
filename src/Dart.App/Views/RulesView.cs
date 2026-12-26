@@ -29,13 +29,13 @@ public sealed partial class RulesView : ShellPageBase {
     private Action<string[]?, string?> _syncTabBar = null!;
     private Action<UIElement, int, bool> _navigateSubTab = null!;
     private string _activeSubTab = "local", _crsTargetValue = "proxy", _liveTargetFilter = "", _lastFilterQuery = "", _cachedRulesDataKey = "";
-    private string _cachedPreviewDataKey = "", _inFlightPreviewDataKey = "", _inFlightCountKey = "";
+    private string _cachedPreviewDataKey = "", _previewSubCountKey = "";
     private string? _cachedSubRuleCountSubId;
     private long _cachedSubRuleCountVer;
     private int? _cachedSubRuleCount;
-    private int _lastValidSubRuleCount, _bgPreviewSeq, _bgCountSeq;
+    private int _lastValidSubRuleCount;
     private List<RuleDisplayItem>? _cachedPreviewRules;
-    private CancellationTokenSource? _bgPreviewCts, _bgCountCts;
+    private readonly BackgroundWorkSlot _previewWork = new(), _countWork = new();
     private readonly BadgeSlot _summaryBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly AppBarButton _addLocalCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Add), "N", id: "RulesAddLocalButton"),
         _routeTestCmd = MakeAppBarBtn(FluentIcon("\uE816", 15), "I", id: "RulesRouteInspectorButton"),
@@ -192,16 +192,10 @@ public sealed partial class RulesView : ShellPageBase {
     }
 
     private void CancelPreviewHydration() {
-        _bgPreviewSeq++;
-        _inFlightPreviewDataKey = "";
-        if (_bgPreviewCts is { } cts) { _bgPreviewCts = null; try { cts.Cancel(); } catch { } }
+        _previewSubCountKey = "";
+        _previewWork.Cancel();
     }
-    private void CancelCountHydration() {
-        _bgCountSeq++;
-        _inFlightCountKey = "";
-        if (_bgCountCts is { } cts) { _bgCountCts = null; try { cts.Cancel(); } catch { } }
-    }
-    private void CancelAllBackgroundHydration() { CancelPreviewHydration(); CancelCountHydration(); }
+    private void CancelAllBackgroundHydration() { CancelPreviewHydration(); _countWork.Cancel(); }
     private string ComputeLiveRulesDataKey(AppSettings s) =>
         $"{Ctrl.Store.ActiveSubId}|{Ctrl.Store.StoreMutationVersion}|{Ctrl.Core.IsRunning}|{s.UseBuiltinRules}|{s.BlockQuic}|{s.ClashMode}";
     private void SetCachedRules(List<RuleDisplayItem> items) { _cachedRules = items; _cachedRulesVer++; }
@@ -244,19 +238,16 @@ public sealed partial class RulesView : ShellPageBase {
     }
     private void ScheduleLivePreviewHydration(
         AppSettings s, string dataKey, string? activeSubId, long storeMutationVer, List<RuleDisplayItem> inMemoryPrefix) {
-        if (!IsPageActive) return;
-        if (Eq(_inFlightPreviewDataKey, dataKey) && _bgPreviewCts is { IsCancellationRequested: false }) return;
-        CancelPreviewHydration();
-        var seq = ++_bgPreviewSeq;
-        _inFlightPreviewDataKey = dataKey;
+        if (!IsPageActive || _previewWork.IsRunning(dataKey)) return;
+        var (seq, cts) = _previewWork.Begin(dataKey);
+        _previewSubCountKey = !s.UseBuiltinRules && !string.IsNullOrWhiteSpace(activeSubId)
+            ? $"{activeSubId}|{storeMutationVer}" : "";
         var (useBuiltin, blockQuic, geoPath) = (s.UseBuiltinRules, s.BlockQuic, Ctrl.Core.FletchGeoDataPath);
-        _ = HydrateLivePreviewAsync(seq, dataKey, activeSubId, storeMutationVer, useBuiltin, blockQuic, geoPath, inMemoryPrefix);
+        _ = HydrateLivePreviewAsync(seq, cts, dataKey, activeSubId, storeMutationVer, useBuiltin, blockQuic, geoPath, inMemoryPrefix);
     }
     private async Task HydrateLivePreviewAsync(
-        int seq, string dataKey, string? activeSubId, long storeMutationVer,
+        int seq, CancellationTokenSource cts, string dataKey, string? activeSubId, long storeMutationVer,
         bool useBuiltin, bool blockQuic, string geoPath, List<RuleDisplayItem> inMemoryPrefix) {
-        using var cts = new CancellationTokenSource();
-        _bgPreviewCts = cts;
         var ct = cts.Token;
         try {
             var (hydrated, subRuleCount) = await Task.Run(() => {
@@ -301,21 +292,23 @@ public sealed partial class RulesView : ShellPageBase {
                 }
                 return (list, hydratedSubCount);
             }, ct);
-            if (ct.IsCancellationRequested || seq != _bgPreviewSeq || !IsPageActive) return;
+            if (ct.IsCancellationRequested || seq != _previewWork.Seq || !IsPageActive) return;
+            _previewSubCountKey = "";
+            if (!string.IsNullOrWhiteSpace(activeSubId)
+                && Eq(Ctrl.Store.ActiveSubId, activeSubId) && Ctrl.Store.StoreMutationVersion == storeMutationVer) {
+                if (subRuleCount.HasValue)
+                    CacheSubRuleCount(activeSubId, storeMutationVer, subRuleCount.Value, refreshBadge: true);
+                else if (_authoritativeTotalRuleCount == null)
+                    ScheduleSubRuleCountHydration(activeSubId, storeMutationVer);
+            }
             if (!Eq(_cachedRulesDataKey, dataKey) || _hasAuthoritativeLiveRules) return;
             (_cachedPreviewDataKey, _cachedPreviewRules) = (dataKey, hydrated);
-            if (subRuleCount.HasValue && Eq(Ctrl.Store.ActiveSubId, activeSubId) && Ctrl.Store.StoreMutationVersion == storeMutationVer) {
-                (_cachedSubRuleCountSubId, _cachedSubRuleCountVer, _cachedSubRuleCount, _lastValidSubRuleCount) =
-                    (activeSubId, storeMutationVer, subRuleCount.Value, subRuleCount.Value);
-                if (_authoritativeTotalRuleCount == null)
-                    UpdateSummaryBadge(Lang, Ctrl.Store.ListLocalRules().Count, Ctrl.Store.ListCustomRuleSets().Count, subRuleCount.Value, Ctrl.Core.IsRunning);
-            }
             SetCachedRules(hydrated);
             if (_activeSubTab == "live") FilterLiveRules(false);
         } catch (OperationCanceledException) {
         } catch {
         } finally {
-            if (ReferenceEquals(_bgPreviewCts, cts)) (_bgPreviewCts, _inFlightPreviewDataKey) = (null, "");
+            if (_previewWork.Complete(cts)) _previewSubCountKey = "";
         }
     }
     private async Task<(List<RuleDisplayItem> Items, bool IsLive)> LoadAuthoritativeLiveRulesAsync() {
@@ -355,6 +348,12 @@ public sealed partial class RulesView : ShellPageBase {
             if (seq == RefreshSeq && IsPageActive) CommitAuthoritativeRules(warmItems, dataKey, lang, warmLive);
         }
     }
+    private void CacheSubRuleCount(string? subId, long mutVer, int count, bool refreshBadge) {
+        (_cachedSubRuleCountSubId, _cachedSubRuleCountVer, _cachedSubRuleCount, _lastValidSubRuleCount) =
+            (subId, mutVer, count, count);
+        if (refreshBadge && _authoritativeTotalRuleCount == null)
+            UpdateSummaryBadge(Lang, Ctrl.Store.ListLocalRules().Count, Ctrl.Store.ListCustomRuleSets().Count, count, Ctrl.Core.IsRunning);
+    }
     private int ResolveStoreRuleCountSync(int? totalOverride) {
         if (totalOverride.HasValue) return totalOverride.Value;
         var activeSubId = Ctrl.Store.ActiveSubId;
@@ -363,8 +362,7 @@ public sealed partial class RulesView : ShellPageBase {
         if (_cachedSubRuleCount.HasValue && Eq(_cachedSubRuleCountSubId, activeSubId) && _cachedSubRuleCountVer == mutVer)
             return _cachedSubRuleCount.Value;
         if (Ctrl.Store.TryGetCachedSubscriptionRuleCount(activeSubId, out var cachedCount)) {
-            (_cachedSubRuleCountSubId, _cachedSubRuleCountVer, _cachedSubRuleCount, _lastValidSubRuleCount) =
-                (activeSubId, mutVer, cachedCount, cachedCount);
+            CacheSubRuleCount(activeSubId, mutVer, cachedCount, refreshBadge: false);
             return cachedCount;
         }
         ScheduleSubRuleCountHydration(activeSubId, mutVer);
@@ -373,31 +371,24 @@ public sealed partial class RulesView : ShellPageBase {
     private void ScheduleSubRuleCountHydration(string activeSubId, long storeMutationVer) {
         if (!IsPageActive) return;
         var countKey = $"{activeSubId}|{storeMutationVer}";
-        if (Eq(_inFlightCountKey, countKey) && _bgCountCts is { IsCancellationRequested: false }) return;
-        CancelCountHydration();
-        var seq = ++_bgCountSeq;
-        _inFlightCountKey = countKey;
-        _ = HydrateSubRuleCountAsync(seq, activeSubId, storeMutationVer);
+        if (_countWork.IsRunning(countKey) || (_previewWork.IsActive && Eq(_previewSubCountKey, countKey))) return;
+        var (seq, cts) = _countWork.Begin(countKey);
+        _ = HydrateSubRuleCountAsync(seq, cts, activeSubId, storeMutationVer);
     }
-    private async Task HydrateSubRuleCountAsync(int seq, string activeSubId, long storeMutationVer) {
-        using var cts = new CancellationTokenSource();
-        _bgCountCts = cts;
+    private async Task HydrateSubRuleCountAsync(int seq, CancellationTokenSource cts, string activeSubId, long storeMutationVer) {
         var ct = cts.Token;
         try {
             var count = await Task.Run(() => {
                 ct.ThrowIfCancellationRequested();
                 return Ctrl.Store.GetSubscription(activeSubId)?.ClashRules.Count ?? 0;
             }, ct);
-            if (ct.IsCancellationRequested || seq != _bgCountSeq || !IsPageActive) return;
+            if (ct.IsCancellationRequested || seq != _countWork.Seq || !IsPageActive) return;
             if (!Eq(Ctrl.Store.ActiveSubId, activeSubId) || Ctrl.Store.StoreMutationVersion != storeMutationVer) return;
-            (_cachedSubRuleCountSubId, _cachedSubRuleCountVer, _cachedSubRuleCount, _lastValidSubRuleCount) =
-                (activeSubId, storeMutationVer, count, count);
-            if (_authoritativeTotalRuleCount == null)
-                UpdateSummaryBadge(Lang, Ctrl.Store.ListLocalRules().Count, Ctrl.Store.ListCustomRuleSets().Count, count, Ctrl.Core.IsRunning);
+            CacheSubRuleCount(activeSubId, storeMutationVer, count, refreshBadge: true);
         } catch (OperationCanceledException) {
         } catch {
         } finally {
-            if (ReferenceEquals(_bgCountCts, cts)) (_bgCountCts, _inFlightCountKey) = (null, "");
+            _countWork.Complete(cts);
         }
     }
     private void UpdateSummaryBadge(string lang, int localCount, int remoteCount, int total, bool isLive) {
@@ -558,6 +549,33 @@ public sealed partial class RulesView : ShellPageBase {
         SetVis(_loadMoreRulesBtn, target < _filteredRules.Count);
     }
 
+    private sealed class BackgroundWorkSlot {
+        private CancellationTokenSource? _cts;
+        public int Seq { get; private set; }
+        public string InFlightKey { get; private set; } = "";
+        public bool IsActive => _cts is { IsCancellationRequested: false };
+        public bool IsRunning(string key) => Eq(InFlightKey, key) && IsActive;
+        public (int Seq, CancellationTokenSource Cts) Begin(string key) {
+            Cancel();
+            var cts = new CancellationTokenSource();
+            (_cts, InFlightKey) = (cts, key);
+            return (++Seq, cts);
+        }
+        public void Cancel() {
+            Seq++;
+            InFlightKey = "";
+            if (_cts is { } cts) {
+                _cts = null;
+                try { cts.Cancel(); } catch { }
+            }
+        }
+        public bool Complete(CancellationTokenSource cts) {
+            var owned = ReferenceEquals(_cts, cts);
+            if (owned) (_cts, InFlightKey) = (null, "");
+            try { cts.Dispose(); } catch { }
+            return owned;
+        }
+    }
     private sealed class RuleDisplayItem(int index, string type, string payload, string target) {
         public int Index { get; } = index;
         public string TypeUpper { get; } = type.ToUpperInvariant();

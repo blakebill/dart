@@ -50,8 +50,13 @@ public static class PolicyGroupNormalizer {
             var name = CleanName(raw.Name);
             if (name == null || ReservedNames.Contains(name) || nodeSet.Contains(name) || !seen.Add(name)) continue;
             var type = (raw.Type ?? "select").Trim().ToLowerInvariant() switch {
-                "select" or "selector" => "select", "url-test" or "urltest" => "url-test",
-                "fallback" => "fallback", "load-balance" => "load-balance", "relay" => "relay", _ => null };
+                "select" or "selector" => "select",
+                "url-test" or "urltest" => "url-test",
+                "fallback" => "fallback",
+                "load-balance" => "load-balance",
+                "relay" => "relay",
+                _ => null
+            };
             if (type == null) { seen.Remove(name); continue; }
             var rawCnt = raw.Members.Count;
             var members = raw.Members.Select(CleanName).OfType<string>().Distinct(SC.Ordinal).Take(10000).ToList();
@@ -71,7 +76,8 @@ public static class PolicyGroupNormalizer {
                 EmptyFallback = CleanName(raw.EmptyFallback), Icon = BoundStr(raw.Icon, 2048),
                 MaxFailedTimes = raw.MaxFailedTimes is > 0 ? raw.MaxFailedTimes : null,
                 Strategy = raw.Strategy != null && AllowedStrategies.Contains(raw.Strategy)
-                    ? raw.Strategy.ToLowerInvariant() : null });
+                    ? raw.Strategy.ToLowerInvariant() : null
+            });
         }
         groups = PruneInvalidGroups(groups, nodeSet, provSet, relayExpected); BreakReferenceCycles(groups);
         groups = PruneInvalidGroups(groups, nodeSet, provSet, relayExpected);
@@ -144,8 +150,7 @@ public static class PolicyGroupNormalizer {
                 foreach (var g in preparedGroups) {
                     if (g.Type != "select" || modes[g.Name] != "source") continue;
                     var gr = SourcePickRole(g.Name);
-                    if (gr.Length >= 2 && (gr.Equals(profRole, Ci) || (profRole.Length >= 3 && gr.Contains(profRole, Ci))))
-                        { modes[g.Name] = "proxy"; hasProxy = true; break; }
+                    if (gr.Length >= 2 && (gr.Equals(profRole, Ci) || (profRole.Length >= 3 && gr.Contains(profRole, Ci)))) { modes[g.Name] = "proxy"; hasProxy = true; break; }
                 }
             }
             var matchGrp = matchTarget != null && byName.TryGetValue(matchTarget, out var mg) ? mg : null;
@@ -255,10 +260,9 @@ public static class PolicyGroupNormalizer {
                 && ((isRelay ? IsRelayTerminal(m, hasBackend, nodes) : IsTerminal(m, hasBackend, nodes))
                     || byName.ContainsKey(m))).Distinct(SC.Ordinal).ToList();
             if (g.Providers != null) g.Providers = g.Providers.Where(providers.Contains).Distinct(SC.Ordinal).ToList();
-            if (isRelay) { if (IsRelayReady(g)) valid.Add(g.Name); }
-            else if (g.Providers is { Count: > 0 } || ((g.IncludeAll == true || g.IncludeAllProxies == true) && nodes.Count > 0) ||
-                ((g.IncludeAll == true || g.IncludeAllProviders == true) && providers.Count > 0) ||
-                g.Members.Any(m => IsTerminal(m, hasBackend, nodes))) valid.Add(g.Name);
+            if (isRelay) { if (IsRelayReady(g)) valid.Add(g.Name); } else if (g.Providers is { Count: > 0 } || ((g.IncludeAll == true || g.IncludeAllProxies == true) && nodes.Count > 0) ||
+                                                                         ((g.IncludeAll == true || g.IncludeAllProviders == true) && providers.Count > 0) ||
+                                                                         g.Members.Any(m => IsTerminal(m, hasBackend, nodes))) valid.Add(g.Name);
             foreach (var m in g.Members) if (byName.ContainsKey(m)) (rev.TryGetValue(m, out var ps) ? ps : rev[m] = []).Add(g.Name);
         }
         var q = new Queue<string>(valid);

@@ -1619,7 +1619,8 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
                 {
                     errors[idx] = ex;
                 }
-            }) { IsBackground = true };
+            })
+            { IsBackground = true };
             threads[t].Start();
         }
         startGate.Set();

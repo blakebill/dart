@@ -76,8 +76,10 @@ public sealed partial class SettingsView : ShellPageBase {
         _locUpdaters.Add((isEn, _) => btn.Content = isEn ? en : zh); return btn;
     }
     private NumberBox BindPortBox(Func<AppSettings, int> get) {
-        var nb = new NumberBox { Width = 160, FontSize = 13, Minimum = 1, Maximum = 65535,
-            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact };
+        var nb = new NumberBox {
+            Width = 160, FontSize = 13, Minimum = 1, Maximum = 65535,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact
+        };
         OnWidth(w => nb.Width = w < 700 ? 116 : 160);
         _syncValues.Add(s => { if (nb.FocusState == FocusState.Unfocused) nb.Value = get(s); });
         return nb;
@@ -100,16 +102,14 @@ public sealed partial class SettingsView : ShellPageBase {
             if (_loading) return;
             var (on, prev) = (sw.IsOn, get(Ctrl.Store.GetSettings())); onToggled?.Invoke(on);
             if (!restartCore) {
-                try { Ctrl.Store.UpdateSettings(s => set(s, on)); }
-                catch (Exception ex) { SyncAuthoritative(); ToastSaveFailed(ex); }
+                try { Ctrl.Store.UpdateSettings(s => set(s, on)); } catch (Exception ex) { SyncAuthoritative(); ToastSaveFailed(ex); }
                 return;
             }
             (sw.IsEnabled, var persisted) = (false, false);
             try {
                 var u = Ctrl.Store.UpdateSettings(s => set(s, on)); persisted = true;
                 if (shouldRestart == null || shouldRestart(u)) await Ctrl.RestartCoreIfRunningAsync();
-            } catch (OperationSupersededException) { SyncAuthoritative(); }
-            catch (Exception ex) {
+            } catch (OperationSupersededException) { SyncAuthoritative(); } catch (Exception ex) {
                 if (persisted) try { Ctrl.Store.UpdateSettings(s => set(s, prev)); } catch { }
                 SyncAuthoritative(); if (!persisted) ToastSaveFailed(ex); else Ctrl.RaiseToast(ex.Message, true);
             } finally { sw.IsEnabled = true; }
@@ -127,14 +127,11 @@ public sealed partial class SettingsView : ShellPageBase {
             var prev = get(Ctrl.Store.GetSettings());
             if (onSync != null) {
                 if (EqI(next, prev)) return;
-                try { onSync(next); }
-                catch (Exception ex) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); Ctrl.RaiseToast(ex.Message, true); }
+                try { onSync(next); } catch (Exception ex) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); Ctrl.RaiseToast(ex.Message, true); }
                 return;
             }
             if (onAsync == null || EqI(next, prev)) return;
-            try { await onAsync(next); }
-            catch (OperationSupersededException) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); }
-            catch (Exception ex) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); Ctrl.RaiseToast(ex.Message, true); }
+            try { await onAsync(next); } catch (OperationSupersededException) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); } catch (Exception ex) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); Ctrl.RaiseToast(ex.Message, true); }
         });
         syncRef = sync; if (autoId != null) Id(cb, autoId);
         OnWidth(w => cb.Width = numSized ? (w < 700 ? 116 : 160) : (w < 700 ? 136 : 176));
@@ -161,16 +158,18 @@ public sealed partial class SettingsView : ShellPageBase {
                     && !await AutoLaunchService.ApplyAsync(next.AutoLaunch, next.SilentStart, interactive: true)) {
                     Revert(!on); Toast(failEn, failZh, true);
                 }
-            } catch (Exception ex) { Revert(!on); Ctrl.RaiseToast(ex.Message, true); }
-            finally { sw.IsEnabled = isAuto || _autoLaunchSwitch.IsOn; }
+            } catch (Exception ex) { Revert(!on); Ctrl.RaiseToast(ex.Message, true); } finally { sw.IsEnabled = isAuto || _autoLaunchSwitch.IsOn; }
         };
     }
     protected override void BuildView() {
         var (catBar, _, syncCatBar) = CreateSelectorBar(CatSpecs, "general", (cat, idx) => {
             _activeCat = cat;
             _navigateCatPane(cat switch {
-                "network" => EnsureNetworkPaneBuilt(), "routing" => EnsureRoutingPaneBuilt(),
-                "about" => EnsureAboutPaneBuilt(), _ => _paneGeneral }, idx, false);
+                "network" => EnsureNetworkPaneBuilt(),
+                "routing" => EnsureRoutingPaneBuilt(),
+                "about" => EnsureAboutPaneBuilt(),
+                _ => _paneGeneral
+            }, idx, false);
             if (cat == "about") _ = RefreshCoreVersionAsync(++RefreshSeq);
         });
         _syncCatBar = syncCatBar; Id(catBar, "SettingsCategoryBar");
@@ -233,9 +232,7 @@ public sealed partial class SettingsView : ShellPageBase {
                 await Ctrl.ApplySavedSettingsAsync(true);
                 ToastSettingsSaved("Ports updated.", "监听端口已应用。",
                     "Ports saved; applies on next start.", "监听端口已保存，下次启动内核后生效。");
-            } catch (OperationSupersededException) { RevertPorts(false); }
-            catch (Exception ex) { RevertPorts(true); Ctrl.RaiseToast(ex.Message, true); }
-            finally { applyPortsBtn.IsEnabled = true; }
+            } catch (OperationSupersededException) { RevertPorts(false); } catch (Exception ex) { RevertPorts(true); Ctrl.RaiseToast(ex.Message, true); } finally { applyPortsBtn.IsEnabled = true; }
         };
         var tunStackCombo = BindCombo(TunStackOpts, AppConstants.DefaultTunStack, s => AppConstants.NormalizeTunStack(s.TunStack),
             onAsync: async st => { await Ctrl.SetTunStackAsync(st); UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); });
@@ -250,9 +247,7 @@ public sealed partial class SettingsView : ShellPageBase {
             onAsync: async mode => {
                 var prev = AppConstants.NormalizeTunDnsMode(Ctrl.Store.GetSettings().TunDnsMode);
                 var u = Ctrl.Store.UpdateSettings(s => s.TunDnsMode = mode);
-                try { if (u.EnableTun) await Ctrl.RestartCoreIfRunningAsync(); UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); }
-                catch (OperationSupersededException) { UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); throw; }
-                catch {
+                try { if (u.EnableTun) await Ctrl.RestartCoreIfRunningAsync(); UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); } catch (OperationSupersededException) { UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); throw; } catch {
                     try { Ctrl.Store.UpdateSettings(s => s.TunDnsMode = prev); } catch { }
                     UpdateTunSummaryBadge(Ctrl.Store.GetSettings());
                     throw;
@@ -374,8 +369,7 @@ public sealed partial class SettingsView : ShellPageBase {
                 await Ctrl.ApplySavedSettingsAsync(true);
                 ToastSettingsSaved("DNS servers updated.", "DNS 服务器地址已应用。",
                     "DNS servers saved; applies on next start.", "DNS 服务器地址已保存，下次启动内核后生效。");
-            } catch (OperationSupersededException) { PopulateValues(Ctrl.Store.GetSettings()); }
-            catch (Exception ex) {
+            } catch (OperationSupersededException) { PopulateValues(Ctrl.Store.GetSettings()); } catch (Exception ex) {
                 var auth = Ctrl.Store.GetSettings();
                 PopulateValues(auth); (dnsRemoteBox.Text, dnsLocalBox.Text) = (auth.DnsRemote, auth.DnsLocal);
                 Ctrl.RaiseToast(ex.Message, true);
@@ -385,9 +379,7 @@ public sealed partial class SettingsView : ShellPageBase {
         var dnsStratCombo = BindCombo(DnsStrategies, "prefer_ipv4", s => s.DnsStrategy, onAsync: async st => {
             var prev = Ctrl.Store.GetSettings().DnsStrategy;
             Ctrl.Store.UpdateSettings(s => s.DnsStrategy = st);
-            try { await Ctrl.RestartCoreIfRunningAsync(); }
-            catch (OperationSupersededException) { throw; }
-            catch { try { Ctrl.Store.UpdateSettings(s => s.DnsStrategy = prev); } catch { } throw; }
+            try { await Ctrl.RestartCoreIfRunningAsync(); } catch (OperationSupersededException) { throw; } catch { try { Ctrl.Store.UpdateSettings(s => s.DnsStrategy = prev); } catch { } throw; }
         });
         var smartModeCombo = BindCombo(SmartModes, "balanced", s => s.SmartMode, onAsync: mode => Ctrl.SetSmartModeAsync(mode));
         _dnsExpander = RegExpander("\uE713", "覆写订阅 DNS 配置", "Override Subscription DNS", "使用自定义防污染 DNS（TUN 模式下自动启用 Fake-IP）",
@@ -493,8 +485,7 @@ public sealed partial class SettingsView : ShellPageBase {
                 Ctrl.Core.AppendGuiLog($"Velopack update feed unavailable: {r.VelopackFailureReason}");
             ShowUpdateBar(InfoBarSeverity.Informational, FormatUpdateMessage(r, en));
             (_installUpdateBtn.Tag, _installUpdateBtn.Visibility) = (r, Visible); UpdateInstallButtonLabel(en);
-        } catch (Exception ex) { ShowUpdateBar(InfoBarSeverity.Error, ex.Message); }
-        finally { SetRingActive(_checkUpdateRing, false); _checkUpdateBtn.IsEnabled = !_isUpdatingApp; }
+        } catch (Exception ex) { ShowUpdateBar(InfoBarSeverity.Error, ex.Message); } finally { SetRingActive(_checkUpdateRing, false); _checkUpdateBtn.IsEnabled = !_isUpdatingApp; }
     }
     private async void OnInstallUpdateClick(object sender, RoutedEventArgs e) {
         if (_isUpdatingApp || _installUpdateBtn.Tag is not AppUpdateCheckResult r) return;
@@ -513,15 +504,14 @@ public sealed partial class SettingsView : ShellPageBase {
                 var exe = await Ctrl.Updates.DownloadVerifiedAppInstallerAsync(r.FallbackInfo!, port,
                     new Progress<double>(p => onPct((int)Clamp(Round(p * 100), 0, 100))));
                 apply = () => Process.Start(new ProcessStartInfo(exe) {
-                    UseShellExecute = true, WorkingDirectory = FileUtils.ResolveSafeExternalWorkingDirectory(exe) });
+                    UseShellExecute = true, WorkingDirectory = FileUtils.ResolveSafeExternalWorkingDirectory(exe)
+                });
             }
             (_updateProgressBar.IsIndeterminate, _updateInfoBar.Message) = (true, r.IsSeamlessVelopack
                 ? (en ? "Applying update and restarting..." : "正在应用更新并自动重启...")
                 : (en ? "Preparing update and closing..." : "正在停止服务并启动安装程序..."));
             if (!await App.CurrentApp.PrepareForUpdateExitAsync()) return;
-            try { apply(); }
-            catch { OpenRelease(r); }
-            finally { App.CurrentApp.FinishExitAfterUpdatePrepared(); }
+            try { apply(); } catch { OpenRelease(r); } finally { App.CurrentApp.FinishExitAfterUpdatePrepared(); }
         } catch (Exception ex) {
             SetUpdateBusy(false); ShowUpdateBar(InfoBarSeverity.Error, ex.Message);
             Ctrl.RaiseToast(ex.Message, true);

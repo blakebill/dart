@@ -55,6 +55,5 @@ coverage*/
 .DS_Store
 Thumbs.db
 Desktop.ini
-AGENTS.md
 .agents/skills/release-packaging/SKILL.md
 .agents/skills/dart-architecture/SKILL.md

@@ -4,8 +4,8 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Dart.Core.Models;
-using SC = System.StringComparer;
 using static Dart.Core.Models.Rt;
+using SC = System.StringComparer;
 
 namespace Dart.Core.Parsers;
 
@@ -15,16 +15,20 @@ public sealed class ParsedSubscriptionResult {
     public Dictionary<string, RuleProviderDef> ClashRuleProviders { get; init; } = new(SC.Ordinal);
     public Dictionary<string, Dictionary<string, JsonElement>> ClashProxyProviders { get; init; } = new(SC.Ordinal);
     public Dictionary<string, List<string>> ClashHosts { get; init; } = new(SC.Ordinal);
-    public ProfileDnsConfig? ClashDns { get; init; } }
+    public ProfileDnsConfig? ClashDns { get; init; }
+}
 
-public sealed class FetchedSubscriptionResult { public string Raw { get; init; } = "";
-    public ParsedSubscriptionResult Parsed { get; init; } = new(); public SubscriptionUserInfo? UserInfo { get; init; } }
+public sealed class FetchedSubscriptionResult {
+    public string Raw { get; init; } = "";
+    public ParsedSubscriptionResult Parsed { get; init; } = new(); public SubscriptionUserInfo? UserInfo { get; init; }
+}
 
 public static class SubscriptionService {
     public const int MaxSubscriptionBytes = 32 * 1024 * 1024;
     private const StringComparison Ord = StringComparison.Ordinal;
     private static readonly HttpClient DirectClient = new(CreateHttpHandler(0)) {
-        Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = MaxSubscriptionBytes };
+        Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = MaxSubscriptionBytes
+    };
     // External subscription panels require Clash Meta/Verge UAs for VLESS Reality/Hy2/TUIC/AnyTLS; browser UA is fallback.
     private static readonly string[] SubscriptionUserAgents = [
         "clash-verge/v2.2.3", "mihomo/1.19.10", "ClashMetaForAndroid/2.11.5.Meta", "clash.meta",
@@ -34,7 +38,8 @@ public static class SubscriptionService {
         AutomaticDecompression = DecompressionMethods.All, AllowAutoRedirect = true, MaxAutomaticRedirections = 5,
         ConnectTimeout = TimeSpan.FromSeconds(15), UseProxy = proxyPort > 0,
         Proxy = proxyPort > 0 ? new WebProxy($"http://127.0.0.1:{proxyPort}") : null,
-        PooledConnectionLifetime = proxyPort > 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMinutes(2) };
+        PooledConnectionLifetime = proxyPort > 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMinutes(2)
+    };
     private static Uri ParseHttpUri(string url, string label) =>
         Uri.TryCreate(url.Trim(), UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps)
             ? u : throw new ArgumentException($"{label} must begin with http:// or https://.");
@@ -65,7 +70,8 @@ public static class SubscriptionService {
         string[] cands = hasDec ? [rawText, dec] : [rawText]; var fast = new bool[cands.Length];
         static ParsedSubscriptionResult ToClash(ParsedClashDocument c) => new() {
             Format = "clash", Nodes = c.Nodes, PolicyGroups = c.PolicyGroups, ClashRules = c.Rules, ClashHosts = c.Hosts,
-            ClashRuleProviders = c.RuleProviders, ClashProxyProviders = c.ProxyProviders, ClashDns = c.Dns };
+            ClashRuleProviders = c.RuleProviders, ClashProxyProviders = c.ProxyProviders, ClashDns = c.Dns
+        };
         for (var i = 0; i < cands.Length; i++)
             if (HasFastClashKey(cands[i]) && (fast[i] = true) && ClashYamlParser.Parse(cands[i]) is { IsClash: true } cl &&
                 (cl.Nodes.Count > 0 || cl.ProxyProviders.Count > 0)) return ToClash(cl);
@@ -96,8 +102,7 @@ public static class SubscriptionService {
         FetchedSubscriptionResult? linksFb = null; Exception? lastErr = null; bool tryAlt = false; int linksHits = 0;
         foreach (var ua in SubscriptionUserAgents) {
             if (linksFb != null && ua.StartsWith("Mozilla/5.0", Ord)) break;
-            if (overallCt.IsCancellationRequested)
-                { userCt.ThrowIfCancellationRequested(); lastErr ??= new TimeoutException("Timed out fetching subscription."); break; }
+            if (overallCt.IsCancellationRequested) { userCt.ThrowIfCancellationRequested(); lastErr ??= new TimeoutException("Timed out fetching subscription."); break; }
             try {
                 var (body, ui, status) = await ExecuteGetAsync(uri, ua, routePort, overallCt).ConfigureAwait(false);
                 if (status is < 200 or >= 300) {
@@ -109,11 +114,8 @@ public static class SubscriptionService {
                 var cur = new FetchedSubscriptionResult { Raw = body, Parsed = parsed, UserInfo = ui };
                 if (parsed.Format == "clash" && (parsed.Nodes.Count > 0 || parsed.ClashProxyProviders.Count > 0))
                     return (cur, linksFb, null, false);
-                if (parsed.Format == "links" && parsed.Nodes.Count > 0) { linksFb ??= cur; if (++linksHits >= 2) break; }
-                else tryAlt = true;
-            } catch (OperationCanceledException) when (userCt.IsCancellationRequested) { throw; }
-            catch (OperationCanceledException) { lastErr = new TimeoutException("Timed out fetching subscription."); tryAlt = true; break; }
-            catch (Exception ex) { lastErr = ex; tryAlt = true; break; }
+                if (parsed.Format == "links" && parsed.Nodes.Count > 0) { linksFb ??= cur; if (++linksHits >= 2) break; } else tryAlt = true;
+            } catch (OperationCanceledException) when (userCt.IsCancellationRequested) { throw; } catch (OperationCanceledException) { lastErr = new TimeoutException("Timed out fetching subscription."); tryAlt = true; break; } catch (Exception ex) { lastErr = ex; tryAlt = true; break; }
         }
         return (null, linksFb, lastErr, tryAlt);
     }
@@ -123,9 +125,9 @@ public static class SubscriptionService {
         var uri = ParseHttpUri(url, "Remote rule URL"); const string ua = "clash-verge/v2.0.2";
         (string Body, SubscriptionUserInfo? UserInfo, int StatusCode) resp = default; var ok = false;
         if (proxyPort > 0) try {
-            var p = await ExecuteGetAsync(uri, ua, proxyPort, ct).ConfigureAwait(false);
-            if (p.StatusCode is not (>= 500 or 407)) { resp = p; ok = true; }
-        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { }
+                var p = await ExecuteGetAsync(uri, ua, proxyPort, ct).ConfigureAwait(false);
+                if (p.StatusCode is not (>= 500 or 407)) { resp = p; ok = true; }
+            } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { }
         if (!ok) resp = await ExecuteGetAsync(uri, ua, 0, ct).ConfigureAwait(false);
         if (resp.StatusCode is < 200 or >= 300) throw new HttpRequestException($"Rule-set server returned HTTP {resp.StatusCode}.");
         return LocalRulesEngine.RuleListToClashRules(resp.Body ?? "", target) is { Count: > 0 } rules
@@ -141,8 +143,11 @@ public static class SubscriptionService {
                 !double.IsFinite(num) || num < 0) continue;
             var val = Math.Floor(num) is var fl && fl >= 9223372036854775808.0 ? long.MaxValue : (long)fl;
             switch (part[..eq].Trim().ToLowerInvariant()) {
-                case "upload": upload = val; break; case "download": download = val; break;
-                case "total": total = val; break; case "expire": expire = val; break; }
+                case "upload": upload = val; break;
+                case "download": download = val; break;
+                case "total": total = val; break;
+                case "expire": expire = val; break;
+            }
         }
         return upload == null && download == null && total == null && expire == null
             ? null : new() { Upload = upload, Download = download, Total = total, Expire = expire };
@@ -152,8 +157,7 @@ public static class SubscriptionService {
         ExecuteGetAsync(uri, userAgent, proxyPort, ct, bodyReadTimeoutMs);
     private static async Task<(string Body, SubscriptionUserInfo? UserInfo, int StatusCode)> ExecuteGetAsync(
         Uri uri, string userAgent, int proxyPort, CancellationToken ct, int? bodyReadTimeoutMs = null) {
-        using var owned = proxyPort > 0 ? new HttpClient(CreateHttpHandler(proxyPort), true)
-            { Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = MaxSubscriptionBytes } : null;
+        using var owned = proxyPort > 0 ? new HttpClient(CreateHttpHandler(proxyPort), true) { Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = MaxSubscriptionBytes } : null;
         var (readTo, totalTo) = (TimeSpan.FromMilliseconds(bodyReadTimeoutMs ?? 15_000),
             TimeSpan.FromMilliseconds(bodyReadTimeoutMs.HasValue ? Math.Max(bodyReadTimeoutMs.Value * 2, 1000) : 25_000));
         using var req = new HttpRequestMessage(HttpMethod.Get, uri);
@@ -175,8 +179,7 @@ public static class SubscriptionService {
                 }
             } finally { ArrayPool<byte>.Shared.Return(buf); }
             return (Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length), ui, (int)resp.StatusCode);
-        } catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            { throw new TimeoutException($"Timed out reading response from {uri.Host}."); }
+        } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException($"Timed out reading response from {uri.Host}."); }
     }
 
     public static string NormalizeEditorLineEndings(string? raw) =>
@@ -190,14 +193,14 @@ public static class SubscriptionService {
     }
     private static (int Idx, int Prev, int Col) StepVisual(ReadOnlySpan<char> s, int maxIdx, long maxCol) {
         int i = 0, prev = 0, col = 0;
-        while (i < maxIdx && col < maxCol) { prev = i; AdvanceVisualCluster(s, ref i, ref col); } return (i, prev, col);
+        while (i < maxIdx && col < maxCol) { prev = i; AdvanceVisualCluster(s, ref i, ref col); }
+        return (i, prev, col);
     }
     public static int MeasureVisualCols(string? line) => CharOffsetToVisualCol(line, int.MaxValue);
     public static string SliceVisualCols(string? line, int startCol, int maxCols) =>
         SliceVisualCols(line, startCol, maxCols, out _, out _);
     public static string SliceVisualCols(string? line, int startCol, int maxCols, out int startChar, out int endChar) {
-        if (string.IsNullOrEmpty(line) || maxCols <= 0 || (startCol > 0 && 2L * line.Length <= startCol))
-            { startChar = endChar = line?.Length ?? 0; return ""; }
+        if (string.IsNullOrEmpty(line) || maxCols <= 0 || (startCol > 0 && 2L * line.Length <= startCol)) { startChar = endChar = line?.Length ?? 0; return ""; }
         var span = line.AsSpan(); var sc = Math.Max(0, startCol);
         if (IsAsciiPrint(span)) {
             if (sc >= span.Length) { startChar = endChar = span.Length; return ""; }

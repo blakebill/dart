@@ -15,7 +15,7 @@ param(
     [string]$PreviousReleaseRepo = "https://github.com/blakebill/dart",
     [string]$GitHubToken = "",
     [string]$SignCertBase64 = "",
-    [string]$SignCertPassword = "",
+    [SecureString]$SignCertPassword = $null,
     [string]$SignTimestampUrl = "",
     [switch]$RequireSigning
 )
@@ -29,8 +29,11 @@ $useNativeAot = -not $CoreClr
 if ([string]::IsNullOrWhiteSpace($SignCertBase64) -and -not [string]::IsNullOrWhiteSpace($env:SIGN_CERT_BASE64)) {
     $SignCertBase64 = $env:SIGN_CERT_BASE64
 }
-if ([string]::IsNullOrWhiteSpace($SignCertPassword) -and -not [string]::IsNullOrWhiteSpace($env:SIGN_CERT_PASSWORD)) {
-    $SignCertPassword = $env:SIGN_CERT_PASSWORD
+$resolvedSignCertPassword = ""
+if ($null -ne $SignCertPassword -and $SignCertPassword.Length -gt 0) {
+    $resolvedSignCertPassword = [System.Net.NetworkCredential]::new("", $SignCertPassword).Password
+} elseif (-not [string]::IsNullOrWhiteSpace($env:SIGN_CERT_PASSWORD)) {
+    $resolvedSignCertPassword = $env:SIGN_CERT_PASSWORD
 }
 if ([string]::IsNullOrWhiteSpace($SignTimestampUrl)) {
     $SignTimestampUrl = if (-not [string]::IsNullOrWhiteSpace($env:SIGN_TIMESTAMP_URL)) {
@@ -88,6 +91,7 @@ function Resolve-LocalFletchSourceDir {
 }
 
 function Update-BinManifestFletchEntry {
+    [CmdletBinding(SupportsShouldProcess)]
     param(
         [string]$FletchVersionStr,
         [string]$FletchArchStr,
@@ -104,7 +108,9 @@ function Update-BinManifestFletchEntry {
         assetSha256 = $FletchSha256
         binaryPath = "fletch/fletch.exe"
     }
-    Update-DartBinManifest -BinDir $BinDir -NewComponents @($fletchComp) -KnownFileShas @{ "fletch/fletch.exe" = $FletchSha256 }
+    if ($PSCmdlet.ShouldProcess($BinDir, "Update Fletch manifest entry")) {
+        Update-DartBinManifest -BinDir $BinDir -NewComponents @($fletchComp) -KnownFileShas @{ "fletch/fletch.exe" = $FletchSha256 }
+    }
 }
 
 # Resolve version from Directory.Build.props when not explicitly provided
@@ -217,7 +223,9 @@ if ($canExecTarget) {
             if ($fc -and -not [string]::IsNullOrWhiteSpace([string]$fc.version)) {
                 $parsedFletchVer = ([string]$fc.version).TrimStart('v')
             }
-        } catch { }
+        } catch {
+            Write-Verbose "Ignoring unreadable manifest version in ${manifestPathCheck}: $($_.Exception.Message)"
+        }
     }
     $verDisplay = if (-not [string]::IsNullOrWhiteSpace($parsedFletchVer)) { "v$parsedFletchVer" } else { "cross-build" }
     $fletchVersionLine = "Fletch $verDisplay ($fletchArch; PE 0x$($expectedPeMachine.ToString('X4')) verified)"
@@ -233,7 +241,9 @@ if ($fetchedViaScript) {
             if ($fShaEntry -and ([int64]$fShaEntry.size -eq $fletchInfo.Length) -and ([string]$fShaEntry.sha256 -match '^[0-9a-fA-F]{64}$')) {
                 $fletchSha256 = ([string]$fShaEntry.sha256).ToLowerInvariant()
             }
-        } catch { }
+        } catch {
+            Write-Verbose "Ignoring unreadable manifest SHA-256 in ${manifestPathSha}: $($_.Exception.Message)"
+        }
     }
 }
 if ([string]::IsNullOrWhiteSpace($fletchSha256)) {
@@ -430,19 +440,25 @@ if (-not $PortableOnly) {
         Write-Host ("  Prefetching previous Velopack releases from {0} (channels={1}) in parallel..." -f $PreviousReleaseRepo, ($channelsToPack -join ", ")) -ForegroundColor DarkGray
         $vpkSource = $globalVpk ? $globalVpk.Source : ""
         $deltaJob = Start-ThreadJob -ScriptBlock {
-            param([bool]$UseLocal, [string]$VpkExe, [string]$RootDir, [string]$RepoUrl, [string]$Token, [string]$StageRoot, [string[]]$Channels)
+            $useLocal = $using:useLocalTool
+            $vpkExe = $using:vpkSource
+            $rootDir = $using:RepoRoot
+            $repoUrl = $using:PreviousReleaseRepo
+            $token = $using:GitHubToken
+            $stageRoot = $using:deltaStageDir
+            $channels = $using:channelsToPack
             $ErrorActionPreference = "Continue"
             $PSNativeCommandUseErrorActionPreference = $false
             $results = @()
-            foreach ($ch in $Channels) {
-                $chDir = Join-Path $StageRoot $ch
+            foreach ($ch in $channels) {
+                $chDir = Join-Path $stageRoot $ch
                 New-Item -ItemType Directory -Force -Path $chDir | Out-Null
-                $dlArgs = @("download", "github", "--repoUrl", $RepoUrl, "--channel", $ch, "--outputDir", $chDir)
-                if (-not [string]::IsNullOrWhiteSpace($Token)) {
-                    $dlArgs += @("--token", $Token)
+                $dlArgs = @("download", "github", "--repoUrl", $repoUrl, "--channel", $ch, "--outputDir", $chDir)
+                if (-not [string]::IsNullOrWhiteSpace($token)) {
+                    $dlArgs += @("--token", $token)
                 }
-                if ($UseLocal) {
-                    Push-Location $RootDir
+                if ($useLocal) {
+                    Push-Location $rootDir
                     try {
                         $out = @(& dotnet tool run vpk -- @dlArgs 2>&1)
                         $code = $LASTEXITCODE
@@ -450,27 +466,30 @@ if (-not $PortableOnly) {
                         Pop-Location
                     }
                 } else {
-                    $out = @(& $VpkExe @dlArgs 2>&1)
+                    $out = @(& $vpkExe @dlArgs 2>&1)
                     $code = $LASTEXITCODE
                 }
                 $results += [pscustomobject]@{ Channel = $ch; ExitCode = $code; Output = $out; StageDir = $chDir }
             }
             return $results
-        } -ArgumentList @($useLocalTool, $vpkSource, $RepoRoot, $PreviousReleaseRepo, $GitHubToken, $deltaStageDir, $channelsToPack)
+        }
     }
 }
 
 # Use .NET ZipFile directly instead of Compress-Archive (avoids Microsoft.PowerShell.Archive's
 # module-scoped Write-Progress IndexOutOfRangeException crash and is faster)
 function New-ZipArchive {
+    [CmdletBinding(SupportsShouldProcess)]
     param([string]$SourceDir, [string]$DestinationPath)
-    if (Test-Path $DestinationPath) { Remove-Item -Force $DestinationPath }
-    [System.IO.Compression.ZipFile]::CreateFromDirectory(
-        $SourceDir,
-        $DestinationPath,
-        [System.IO.Compression.CompressionLevel]::Optimal,
-        $false
-    )
+    if ($PSCmdlet.ShouldProcess($DestinationPath, "Create ZIP archive from $SourceDir")) {
+        if (Test-Path $DestinationPath) { Remove-Item -Force $DestinationPath }
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $SourceDir,
+            $DestinationPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+        )
+    }
 }
 
 function Add-DirectoryToZipArchive {
@@ -530,8 +549,8 @@ function Invoke-AuthenticodeSign {
     if (-not $signingEnabled -or -not (Test-Path $TargetPath)) { return $false }
     Write-Host "  Signing $Label ($TargetPath)..." -ForegroundColor DarkCyan
     $signArgs = @("sign", "/fd", "SHA256", "/tr", $SignTimestampUrl, "/td", "SHA256", "/f", $tempSignPfx)
-    if (-not [string]::IsNullOrEmpty($SignCertPassword)) {
-        $signArgs += @("/p", $SignCertPassword)
+    if (-not [string]::IsNullOrEmpty($resolvedSignCertPassword)) {
+        $signArgs += @("/p", $resolvedSignCertPassword)
     }
     $signArgs += $TargetPath
     & $signToolPath @signArgs

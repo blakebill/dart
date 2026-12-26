@@ -250,7 +250,8 @@ public sealed partial class NodesView : ShellPageBase {
             _lastLang = s.Language;
             var st = c != null && c.Running == Ctrl.Core.IsRunning ? c : new CoreRuntimeStatus {
                 Running = Ctrl.Core.IsRunning, ClashMode = s.ClashMode, Selected = Ctrl.Store.SelectedNode,
-                ActiveProfileId = Ctrl.GetEffectiveActiveProfileId() };
+                ActiveProfileId = Ctrl.GetEffectiveActiveProfileId()
+            };
             RenderNodesBody(st, Ctrl.GetCachedDisplayNodes(), s); _hasInitialSyncRender = true;
         } catch { }
     }
@@ -308,8 +309,7 @@ public sealed partial class NodesView : ShellPageBase {
         CancelInitialPairCap();
         ActiveSubTab = EqI(subTab, "groups") ? "groups" : "nodes";
         if (!Initialized) return;
-        if (ActiveSubTab == "groups") { EnsureGroupsPaneBuilt(); RenderPolicyGroupsBody(Ctrl.GetCachedPolicyGroupsView(), IsEn); }
-        else if (!_hasInitialSyncRender) RenderNodesInitialSync();
+        if (ActiveSubTab == "groups") { EnsureGroupsPaneBuilt(); RenderPolicyGroupsBody(Ctrl.GetCachedPolicyGroupsView(), IsEn); } else if (!_hasInitialSyncRender) RenderNodesInitialSync();
         if (suppressAnim) _syncViewModeBar(null, ActiveSubTab);
         SyncSubTabToolbar();
         if (!suppressAnim) SubTransitionTick = Environment.TickCount64;
@@ -477,9 +477,11 @@ public sealed partial class NodesView : ShellPageBase {
                 FrameworkElement titleSlot = modeBadge != null ? HTrimRow("Auto,*", 6, titleTxt, modeBadge) : titleTxt;
                 var hdr = Cols("Auto,1*,Auto", 8, MakeIconChip(d.Glyph, d.Accent, 28, 13, 6), titleSlot, activeBadge);
                 if (idx == 2) hdr.Margin = new(0, 0, 30, 0);
-                var btn = new Button { HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
+                var btn = new Button {
+                    HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
                     VerticalContentAlignment = VAlign.Stretch, Padding = new(12, 8, 12, 8), CornerRadius = new(8),
-                    BorderThickness = new(1), Content = VStack(4, hdr, descTxt, Cols("1*,Auto", 6, nowTxt, delayBadge)) };
+                    BorderThickness = new(1), Content = VStack(4, hdr, descTxt, Cols("1*,Auto", 6, nowTxt, delayBadge))
+                };
                 SetName(btn, d.Title);
                 OnClickSafe(btn, async () => { await Ctrl.SelectNodeAsync(d.Key); await RefreshAsync(forceImmediate: true); });
                 (Button? editBtn, FontIcon? editIcon, FrameworkElement slotEl) = (null, null, btn);
@@ -506,7 +508,8 @@ public sealed partial class NodesView : ShellPageBase {
                         1 => (smartDesc, smartNow),
                         _ => (fb.Count > 0 ? (isEn ? $"{fb.Count}-tier failover · Primary: {StripLeadingFlagRunes(fb[0])}"
                             : $"已编排 {fb.Count} 级主备 · 首选：{StripLeadingFlagRunes(fb[0])}")
-                            : (isEn ? "Priority primary-backup guard with instant failover" : "主备优先级守卫，故障秒级无缝接管"), curSt.FallbackNow) };
+                            : (isEn ? "Priority primary-backup guard with instant failover" : "主备优先级守卫，故障秒级无缝接管"), curSt.FallbackNow)
+                    };
                     var (sel, ms) = (curSt.Selected == d.Key, DelayOf(now));
                     (titleTxt.Foreground, nowTxt.Foreground, descTxt.Foreground) = (PrimaryTextBrush(), PrimaryTextBrush(), SubtleTextBrush());
                     SetText(descTxt, desc);
@@ -608,15 +611,17 @@ public sealed partial class NodesView : ShellPageBase {
         string typeUp = g.Type.ToUpperInvariant(), curOvr = g.OverrideMode, curVal = g.CurrentOutbound;
         string FmtChoice(string raw) => raw switch { "direct" => "DIRECT", "reject" => "REJECT", _ => CleanStrategyName(raw, lang) };
         string FmtSummary(string ob) => g.OverrideMode switch {
-            "proxy" => en ? "Proxy" : "强制代理", "direct" => en ? "Direct" : "强制直连",
-            "reject" => en ? "Reject" : "阻断拒绝", _ => CleanStrategyName(ob, lang) };
+            "proxy" => en ? "Proxy" : "强制代理",
+            "direct" => en ? "Direct" : "强制直连",
+            "reject" => en ? "Reject" : "阻断拒绝",
+            _ => CleanStrategyName(ob, lang)
+        };
         Action<string[]?, string?>? syncRef = null;
         var (modeSel, _, syncMode) = CreateSelectorBar(PolicyModeSpecs, g.OverrideMode, (targetMode, idx) => {
             if (targetMode == curOvr) return;
             var prev = curOvr; curOvr = targetMode;
             _ = RunSafe(async () => {
-                try { await Ctrl.SetPolicyGroupOverrideAsync(g.Name, targetMode); await RefreshAsync(forceImmediate: true); }
-                catch {
+                try { await Ctrl.SetPolicyGroupOverrideAsync(g.Name, targetMode); await RefreshAsync(forceImmediate: true); } catch {
                     curOvr = prev; syncRef?.Invoke(modeLabels, prev);
                     throw;
                 }
@@ -647,9 +652,7 @@ public sealed partial class NodesView : ShellPageBase {
                     var (prevVal, seq) = (curVal, ++radioSeq); curVal = p;
                     if (subRef != null) subRef.Text = $"{typeUp} · {FmtChoice(p)}";
                     _ = RunSafe(async () => {
-                        try { await Ctrl.SetPolicyGroupOutboundAsync(g.Name, p); }
-                        catch (OperationSupersededException) { throw; }
-                        catch {
+                        try { await Ctrl.SetPolicyGroupOutboundAsync(g.Name, p); } catch (OperationSupersededException) { throw; } catch {
                             if (seq == radioSeq) {
                                 curVal = prevVal;
                                 if (subRef != null) subRef.Text = $"{typeUp} · {FmtChoice(prevVal)}";
@@ -668,7 +671,8 @@ public sealed partial class NodesView : ShellPageBase {
             if (EqI(next, curVal)) return;
             (curVal, subText.Text) = (next, $"{typeUp} · {FmtSummary(next)}");
             SelectRadioFor(next);
-        }, compact => { if (radios != null) radios.MaxColumns = compact ? 1 : 3; }));
+        }, compact => { if (radios != null) radios.MaxColumns = compact ? 1 : 3; }
+        ));
     }
 
     private sealed class NodePairContextMenu {
@@ -743,18 +747,21 @@ public sealed partial class NodesView : ShellPageBase {
         public void Bind(in NodeRenderState left, bool hasRight, in NodeRenderState right, bool singleCol, string lang) {
             (_rightColDef.Width, ColumnSpacing) = (singleCol ? new(0) : Star(), singleCol ? 0 : 8);
             _leftSlot.Bind(in left, lang);
-            if (!singleCol && hasRight) { _rightSlot.Container.Visibility = Visible; _rightSlot.Bind(in right, lang); }
-            else { _rightSlot.Clear(); _rightSlot.Container.Visibility = Collapsed; }
+            if (!singleCol && hasRight) { _rightSlot.Container.Visibility = Visible; _rightSlot.Bind(in right, lang); } else { _rightSlot.Clear(); _rightSlot.Container.Visibility = Collapsed; }
         }
         public void ClearBinding() { _leftSlot.Clear(); _rightSlot.Clear(); }
     }
 
     private sealed class NodeCardSlot {
         private readonly DartController _ctrl;
-        private readonly Button _selectBtn = new() { HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
-            Padding = new(10, 6, 8, 6), CornerRadius = new(6, 0, 0, 6), BorderThickness = new(1, 1, 0, 1) };
-        private readonly Button _pingBtn = new() { MinWidth = 60, VerticalAlignment = VAlign.Stretch,
-            Padding = new(8, 0, 8, 0), CornerRadius = new(0, 6, 6, 0) };
+        private readonly Button _selectBtn = new() {
+            HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
+            Padding = new(10, 6, 8, 6), CornerRadius = new(6, 0, 0, 6), BorderThickness = new(1, 1, 0, 1)
+        };
+        private readonly Button _pingBtn = new() {
+            MinWidth = 60, VerticalAlignment = VAlign.Stretch,
+            Padding = new(8, 0, 8, 0), CornerRadius = new(0, 6, 6, 0)
+        };
         private ProgressRing? _pingRing;
         private readonly TextBlock _pingText = Align(Txt(size: 11.5, semi: true), HAlign.Center, VAlign.Center),
             _nameText = Txt(size: 13, semi: true, ellipsis: true), _metaText = Txt(size: 11.5, subtle: true, ellipsis: true);

@@ -53,11 +53,7 @@ public static class ProxyProviderValidator {
                 clone["url"] = ToJsonStr(url);
                 if (def.ContainsKey("path"))
                     if (SafeProviderPath(GetStr(def, "path")) is { } sp) clone["path"] = ToJsonStr(sp); else clone.Remove("path");
-            }
-            else if (type == "file" && SafeProviderPath(GetStr(def, "path")) is { } fp) { clone["path"] = ToJsonStr(fp); clone.Remove("url"); }
-            else if (type == "inline" && def.TryGetValue("payload", out var pl) && pl.ValueKind == JsonValueKind.Array && pl.GetArrayLength() > 0)
-                { clone.Remove("url"); clone.Remove("path"); }
-            else continue;
+            } else if (type == "file" && SafeProviderPath(GetStr(def, "path")) is { } fp) { clone["path"] = ToJsonStr(fp); clone.Remove("url"); } else if (type == "inline" && def.TryGetValue("payload", out var pl) && pl.ValueKind == JsonValueKind.Array && pl.GetArrayLength() > 0) { clone.Remove("url"); clone.Remove("path"); } else continue;
             result[name] = clone;
         }
         return result;

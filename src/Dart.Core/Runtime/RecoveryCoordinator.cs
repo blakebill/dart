@@ -3,8 +3,8 @@ using Dart.Core.Models;
 using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
-using Fu = Dart.Core.Storage.FileUtils;
 using static Dart.Core.Models.Rt;
+using Fu = Dart.Core.Storage.FileUtils;
 
 namespace Dart.Core.Runtime;
 
@@ -85,8 +85,7 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
         Dictionary<string, (StartupRecoveryDecision Decision, string? En, string? Zh)> evalMap = new(ScOrd);
 
         void TryMarkRecReq(string txId, string? reason) {
-            try { transactions.MarkRecoveryRequired(txId, reason); }
-            catch (Exception ex) { ioErrSeen ??= TransactionJournal.SanitizeReason(ex.Message) ?? "Journal write failed."; }
+            try { transactions.MarkRecoveryRequired(txId, reason); } catch (Exception ex) { ioErrSeen ??= TransactionJournal.SanitizeReason(ex.Message) ?? "Journal write failed."; }
         }
 
         foreach (var rec in initial) {
@@ -128,52 +127,51 @@ public sealed class RecoveryCoordinator(TransactionJournal transactions) {
                     }
                     break;
                 case StartupRecoveryDecisionKind.ContinueRollbackToPrevious: {
-                    var incOk = false;
-                    try { incOk = transactions.TryIncrementRetry(rec.TransactionId, 2); }
-                    catch (Exception ex) { ioErrSeen ??= TransactionJournal.SanitizeReason(ex.Message) ?? "Journal write failed."; }
-                    if (!incOk) {
-                        var en = HasText(ioErrSeen) ? $"Failed to update rollback retry counter: {ioErrSeen}"
-                            : "Startup rollback exceeded retry limit.";
-                        var zh = HasText(ioErrSeen) ? $"更新回滚重试计数失败：{ioErrSeen}" : "启动回滚超过重试上限，需人工检查。";
-                        if (ioErrSeen == null) TryMarkRecReq(rec.TransactionId, isEn ? en : zh);
-                        evalMap[rec.TransactionId] = (new(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-                            false, false, null, "RecoveryRequired", en, zh), en, zh);
-                        log?.Invoke($"Recovery warning ({entryPoint}): {(isEn ? en : zh)}");
+                        var incOk = false;
+                        try { incOk = transactions.TryIncrementRetry(rec.TransactionId, 2); } catch (Exception ex) { ioErrSeen ??= TransactionJournal.SanitizeReason(ex.Message) ?? "Journal write failed."; }
+                        if (!incOk) {
+                            var en = HasText(ioErrSeen) ? $"Failed to update rollback retry counter: {ioErrSeen}"
+                                : "Startup rollback exceeded retry limit.";
+                            var zh = HasText(ioErrSeen) ? $"更新回滚重试计数失败：{ioErrSeen}" : "启动回滚超过重试上限，需人工检查。";
+                            if (ioErrSeen == null) TryMarkRecReq(rec.TransactionId, isEn ? en : zh);
+                            evalMap[rec.TransactionId] = (new(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+                                false, false, null, "RecoveryRequired", en, zh), en, zh);
+                            log?.Invoke($"Recovery warning ({entryPoint}): {(isEn ? en : zh)}");
+                            break;
+                        }
+                        Try(() => executeRollbackAction?.Invoke(rec, decision));
+                        var dec2 = RecoveryEvaluator.Evaluate(rec, observe(rec), entryPoint);
+                        if (dec2.ShouldCompleteJournal) {
+                            if (dec2.ShouldCleanTempFiles) cleanTempFiles?.Invoke();
+                            if (transactions.TryCompleteVerified(rec.TransactionId, rec.Phase, rec.TargetValue, rec.TargetRevision,
+                                out _, out var ioErr2)) {
+                                completedAny = true;
+                                log?.Invoke($"Recovery ({entryPoint}) completed rollback for {rec.OperationType}.");
+                            } else if (HasText(ioErr2)) {
+                                ioErrSeen ??= ioErr2;
+                                var en = $"Rollback verified but failed to update journal: {ioErr2}";
+                                var zh = $"回滚已验证但更新事务日志失败：{ioErr2}";
+                                evalMap[rec.TransactionId] = (new(StartupRecoveryDecisionKind.KeepRecoveryRequired,
+                                    false, false, null, rec.Phase, en, zh), en, zh);
+                            }
+                        } else {
+                            var rbEn = dec2.DiagnosticMessageEn ?? "Rollback verification failed.";
+                            var rbZh = dec2.DiagnosticMessageZh ?? "回滚后校验未通过。";
+                            TryMarkRecReq(rec.TransactionId, isEn ? rbEn : rbZh);
+                            evalMap[rec.TransactionId] = (dec2, rbEn, rbZh);
+                            log?.Invoke($"Recovery warning ({entryPoint}): {(isEn ? rbEn : rbZh)}");
+                        }
                         break;
                     }
-                    Try(() => executeRollbackAction?.Invoke(rec, decision));
-                    var dec2 = RecoveryEvaluator.Evaluate(rec, observe(rec), entryPoint);
-                    if (dec2.ShouldCompleteJournal) {
-                        if (dec2.ShouldCleanTempFiles) cleanTempFiles?.Invoke();
-                        if (transactions.TryCompleteVerified(rec.TransactionId, rec.Phase, rec.TargetValue, rec.TargetRevision,
-                            out _, out var ioErr2)) {
-                            completedAny = true;
-                            log?.Invoke($"Recovery ({entryPoint}) completed rollback for {rec.OperationType}.");
-                        } else if (HasText(ioErr2)) {
-                            ioErrSeen ??= ioErr2;
-                            var en = $"Rollback verified but failed to update journal: {ioErr2}";
-                            var zh = $"回滚已验证但更新事务日志失败：{ioErr2}";
-                            evalMap[rec.TransactionId] = (new(StartupRecoveryDecisionKind.KeepRecoveryRequired,
-                                false, false, null, rec.Phase, en, zh), en, zh);
-                        }
-                    } else {
-                        var rbEn = dec2.DiagnosticMessageEn ?? "Rollback verification failed.";
-                        var rbZh = dec2.DiagnosticMessageZh ?? "回滚后校验未通过。";
-                        TryMarkRecReq(rec.TransactionId, isEn ? rbEn : rbZh);
-                        evalMap[rec.TransactionId] = (dec2, rbEn, rbZh);
-                        log?.Invoke($"Recovery warning ({entryPoint}): {(isEn ? rbEn : rbZh)}");
-                    }
-                    break;
-                }
                 default: {
-                    var en = decision.DiagnosticMessageEn ?? $"Pending transaction '{rec.OperationType}' requires manual recovery.";
-                    var zh = decision.DiagnosticMessageZh ?? $"未完成事务「{rec.OperationType}」需要人工恢复。";
-                    if (canMutate && !EqIc(rec.Phase, "RecoveryRequired"))
-                        TryMarkRecReq(rec.TransactionId, HasText(rec.FailureReason) ? rec.FailureReason : (isEn ? en : zh));
-                    evalMap[rec.TransactionId] = (decision, en, zh);
-                    if (canMutate) log?.Invoke($"Recovery warning ({entryPoint}): {(isEn ? en : zh)}");
-                    break;
-                }
+                        var en = decision.DiagnosticMessageEn ?? $"Pending transaction '{rec.OperationType}' requires manual recovery.";
+                        var zh = decision.DiagnosticMessageZh ?? $"未完成事务「{rec.OperationType}」需要人工恢复。";
+                        if (canMutate && !EqIc(rec.Phase, "RecoveryRequired"))
+                            TryMarkRecReq(rec.TransactionId, HasText(rec.FailureReason) ? rec.FailureReason : (isEn ? en : zh));
+                        evalMap[rec.TransactionId] = (decision, en, zh);
+                        if (canMutate) log?.Invoke($"Recovery warning ({entryPoint}): {(isEn ? en : zh)}");
+                        break;
+                    }
             }
         }
 

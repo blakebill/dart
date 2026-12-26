@@ -52,8 +52,11 @@ $PSNativeCommandUseErrorActionPreference = $false
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 function Write-Info {
-    param([string]$Message)
-    if (-not $Quiet) {
+    param(
+        [string]$Message,
+        [switch]$QuietMode
+    )
+    if (-not $QuietMode) {
         Write-Host $Message
     }
 }
@@ -136,6 +139,7 @@ function Get-HostEnvironmentObject {
         }
     } catch {
         # Best-effort read-only CIM lookup; fallback to .NET / env properties.
+        Write-Verbose "CIM host query unavailable; using .NET fallback: $($_.Exception.Message)"
     }
 
     return [ordered]@{
@@ -203,7 +207,16 @@ function Read-ClashApiConnectionsSnapshot {
 }
 
 function Invoke-SoakTelemetryMode {
-    param([string]$OutRoot)
+    param(
+        [string]$OutRoot,
+        [double]$DurationHours,
+        [int]$IntervalSeconds,
+        [int]$MaxSamples,
+        [int]$ClashApiPort,
+        [string]$ClashApiSecret,
+        [string]$EventTag,
+        [switch]$Quiet
+    )
 
     if ($IntervalSeconds -lt 1) {
         throw "IntervalSeconds must be >= 1."
@@ -245,7 +258,7 @@ function Invoke-SoakTelemetryMode {
     $logicalCores = [Math]::Max(1, [Environment]::ProcessorCount)
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
-    Write-Info ("Starting read-only soak telemetry: samples={0}, interval={1}s, out={2}" -f $targetSamples, $IntervalSeconds, $csvPath)
+    Write-Info ("Starting read-only soak telemetry: samples={0}, interval={1}s, out={2}" -f $targetSamples, $IntervalSeconds, $csvPath) -QuietMode:$Quiet
 
     for ($sample = 1; $sample -le $targetSamples; $sample++) {
         $nowUtc = [DateTimeOffset]::UtcNow.ToString("O")
@@ -367,11 +380,15 @@ function Invoke-SoakTelemetryMode {
 
     $summaryPath = Join-Path $OutRoot "soak-summary.md"
     [System.IO.File]::WriteAllText($summaryPath, $md.ToString(), $Utf8NoBom)
-    Write-Info ("Soak telemetry complete. Summary: {0}" -f $summaryPath)
+    Write-Info ("Soak telemetry complete. Summary: {0}" -f $summaryPath) -QuietMode:$Quiet
 }
 
 function Invoke-DataPlaneSummaryMode {
-    param([string]$OutRoot)
+    param(
+        [string]$OutRoot,
+        [string]$InputCsvPath,
+        [switch]$Quiet
+    )
 
     $envObj = Get-HostEnvironmentObject
     $envPath = Join-Path $OutRoot "dataplane-environment.json"
@@ -420,7 +437,7 @@ function Invoke-DataPlaneSummaryMode {
         }
 
         [System.IO.File]::WriteAllText($templatePath, $sb.ToString(), $Utf8NoBom)
-        Write-Info ("Generated Section 5.2 lab trial template: {0}" -f $templatePath)
+        Write-Info ("Generated Section 5.2 lab trial template: {0}" -f $templatePath) -QuietMode:$Quiet
         return
     }
 
@@ -508,7 +525,7 @@ function Invoke-DataPlaneSummaryMode {
 
     $summaryPath = Join-Path $OutRoot "dataplane-summary.md"
     [System.IO.File]::WriteAllText($summaryPath, $md.ToString(), $Utf8NoBom)
-    Write-Info ("Summarized Section 5.2 lab data: {0}" -f $summaryPath)
+    Write-Info ("Summarized Section 5.2 lab data: {0}" -f $summaryPath) -QuietMode:$Quiet
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
@@ -519,7 +536,15 @@ $safeOut = Assert-SafeOutputDirectory -TargetDir $OutputDir
 New-Item -ItemType Directory -Force -Path $safeOut | Out-Null
 
 if ($Mode -eq "SoakTelemetry") {
-    Invoke-SoakTelemetryMode -OutRoot $safeOut
+    Invoke-SoakTelemetryMode `
+        -OutRoot $safeOut `
+        -DurationHours $DurationHours `
+        -IntervalSeconds $IntervalSeconds `
+        -MaxSamples $MaxSamples `
+        -ClashApiPort $ClashApiPort `
+        -ClashApiSecret $ClashApiSecret `
+        -EventTag $EventTag `
+        -Quiet:$Quiet
 } else {
-    Invoke-DataPlaneSummaryMode -OutRoot $safeOut
+    Invoke-DataPlaneSummaryMode -OutRoot $safeOut -InputCsvPath $InputCsvPath -Quiet:$Quiet
 }

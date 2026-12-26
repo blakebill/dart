@@ -27,8 +27,7 @@ internal static class UiSelfTestRunner {
             checks.Add(new() { Name = name, Passed = passed, DurationMs = Round(ms, 2), Detail = detail });
         async Task RunCheckAsync(string name, Func<Task<string>> body) {
             var sw = Stopwatch.StartNew();
-            try { AddCheck(name, true, sw.Elapsed.TotalMilliseconds, await body()); }
-            catch (Exception ex) { AddCheck(name, false, sw.Elapsed.TotalMilliseconds, ex.Message); }
+            try { AddCheck(name, true, sw.Elapsed.TotalMilliseconds, await body()); } catch (Exception ex) { AddCheck(name, false, sw.Elapsed.TotalMilliseconds, ex.Message); }
         }
         async Task<double> MeasureAsync(Func<Task> op) { var sw = Stopwatch.StartNew(); await op(); return Round(sw.Elapsed.TotalMilliseconds, 2); }
         async Task<(double SyncMs, double TotalMs)> MeasureNavAsync(string tab, int cycles = 2) {
@@ -337,8 +336,7 @@ internal static class UiSelfTestRunner {
         double rawOpenMs = 0, hAvgMs = 0, vAvgMs = 0; bool foundHit = false, caretMoved = false, editedChanged = false;
         int roundTripLen = 0, maxColsBefore = 0, maxColsAfterDelete = -1; Windows.UI.Color lightBg = default, darkBg = default;
         var rawOpenSw = Stopwatch.StartNew();
-        static double BenchLoop(int n, Action<int> step)
-            { var sw = Stopwatch.StartNew(); for (var i = 0; i < n; i++) step(i); return sw.Elapsed.TotalMilliseconds / n; }
+        static double BenchLoop(int n, Action<int> step) { var sw = Stopwatch.StartNew(); for (var i = 0; i < n; i++) step(i); return sw.Elapsed.TotalMilliseconds / n; }
         await RawProfileEditorWindow.ShowModalAsync(
             ownerHwnd, "RawEditorPerfProbe", rawYaml, UiKit.IsDarkTheme, isEn: false, _ => Task.FromResult<string?>(null), ed => {
                 void HookFirstFrame() {

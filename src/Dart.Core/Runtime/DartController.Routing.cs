@@ -8,11 +8,11 @@ using Dart.Core.Services;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
+using static Dart.Core.Models.AppConstants;
+using static Dart.Core.Models.Rt;
 using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using Fu = Dart.Core.Storage.FileUtils;
 using Pgn = Dart.Core.Parsers.PolicyGroupNormalizer;
-using static Dart.Core.Models.AppConstants;
-using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
 
@@ -43,14 +43,12 @@ public sealed partial class DartController {
     public Task SaveMainConfigYamlAsync(string rawYaml, CancellationToken ct = default) {
         var preCheck = Cfg.Clone();
         Ccb.ValidateAndApplyMainConfigToSettings(rawYaml, preCheck, IsEn);
-        try { AppStore.ValidateSettingsCandidate(preCheck); }
-        catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+        try { AppStore.ValidateSettingsCandidate(preCheck); } catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
         return RunLifecycleAsync(async opCt => {
             var prevS = Cfg;
             var candSettings = prevS.Clone();
             Ccb.ValidateAndApplyMainConfigToSettings(rawYaml, candSettings, IsEn);
-            try { AppStore.ValidateSettingsCandidate(candSettings); }
-            catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+            try { AppStore.ValidateSettingsCandidate(candSettings); } catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
             if (ActiveOrIntended) await CA(_runtime.CancelAuxLanesAsync());
             PreparedKernelApply? prepCand = null;
             string candidateYaml;
@@ -227,8 +225,7 @@ public sealed partial class DartController {
                         t => TryAsync(() => _runtime.PatchModeAsync(prev, t)),
                         MutateSettingsSnap(s => s.ClashMode = nextMode), opCt));
                     return false;
-                } catch (OperationCanceledException) { throw; }
-                catch { RaiseStateChanged(); throw; }
+                } catch (OperationCanceledException) { throw; } catch { RaiseStateChanged(); throw; }
             }, ct));
             if (!escalate) return;
         }

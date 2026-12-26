@@ -126,23 +126,27 @@ public sealed partial class DashboardView : ShellPageBase {
 
     protected override void BuildView() {
         AutomationProperties.SetHeadingLevel(_heroHeadline, AutomationHeadingLevel.Level2);
-        _masterPowerBtn = Id(new Button { MinWidth = 112, Height = 34, CornerRadius = new(6), VerticalAlignment = VAlign.Center,
+        _masterPowerBtn = Id(new Button {
+            MinWidth = 112, Height = 34, CornerRadius = new(6), VerticalAlignment = VAlign.Center,
             AccessKey = "K", Content = Align(HStack(8, _masterPowerRing, _masterPowerIcon, _masterPowerLabel), HAlign.Center)
         }, "DashboardMasterPowerButton");
         _masterPowerBtn.Click += async (_, _) => await Shell.ToggleCoreWithUiAsync();
         AttachHoverSpringScale(_masterPowerBtn, 1.045f);
         _routeLinkBtn = NavLink("nodes", 12, new(4, 1, 4, 1));
         _routeLinkBtn.Content = _routeLinkText;
-        _heroPingBtn = new() { Padding = new(10, 3, 10, 3), CornerRadius = new(6), FontSize = 11.5,
-            VerticalAlignment = VAlign.Center, Content = HStack(6, _heroPingRing, _heroPingText) };
+        _heroPingBtn = new() {
+            Padding = new(10, 3, 10, 3), CornerRadius = new(6), FontSize = 11.5,
+            VerticalAlignment = VAlign.Center, Content = HStack(6, _heroPingRing, _heroPingText)
+        };
         OnClickSafe(_heroPingBtn, ProbeResolvedNodeAsync, disableSelf: true, ring: _heroPingRing);
-        _coreUpdateBtn = new() { Padding = new(0), MinWidth = 0, MinHeight = 0, BorderThickness = new(0), CornerRadius = new(4),
-            Background = TransparentBrush, VerticalAlignment = VAlign.Center, Visibility = Collapsed, Content = _coreUpdateBadge };
+        _coreUpdateBtn = new() {
+            Padding = new(0), MinWidth = 0, MinHeight = 0, BorderThickness = new(0), CornerRadius = new(4),
+            Background = TransparentBrush, VerticalAlignment = VAlign.Center, Visibility = Collapsed, Content = _coreUpdateBadge
+        };
         _coreUpdateBtn.Click += (_, _) => _ = OpenCoreManageAsync(); _missingCoreActionBtn.Click += (_, _) => _ = OpenCoreManageAsync();
         _missingCoreBar.ActionButton = _missingCoreActionBtn;
         OnClickSafe(_recoveryDetailsBtn, async () => {
-            try { await AD.ShowPendingRecoveryDialogAsync(XamlRoot, Ctrl); }
-            finally { if (IsPageActive) await RefreshAsync(forceImmediate: true); }
+            try { await AD.ShowPendingRecoveryDialogAsync(XamlRoot, Ctrl); } finally { if (IsPageActive) await RefreshAsync(forceImmediate: true); }
         }, disableSelf: true);
         OnClickSafe(_recoveryActionBtn, async () => {
             try {
@@ -164,9 +168,7 @@ public sealed partial class DashboardView : ShellPageBase {
         var outboundRow = HTrimRow("Auto,*,Auto", 4, LocTxt(null, "Outbound:", "当前选路："), _routeLinkBtn, _heroPingBtn);
         _heroBanner = Cols("Auto,1*,Auto", 12, _statusIconBox, VCenter(2, headlineRow, _heroSubtitle, outboundRow), _masterPowerBtn);
         (_modeBar, _, _syncModeBar) = CreateSelectorBar(ModeSpecs, "rule", (modeKey, idx) => _ = RunSafe(async () => {
-            try { await Ctrl.SetClashModeAsync(modeKey); }
-            catch (OperationSupersededException) { }
-            catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); if (IsPageActive) await RefreshAsync(forceImmediate: true); }
+            try { await Ctrl.SetClashModeAsync(modeKey); } catch (OperationSupersededException) { } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); if (IsPageActive) await RefreshAsync(forceImmediate: true); }
         }, _modeBar), fontSize: 13.5, itemPadding: new(10, 5, 10, 5));
         Id(_modeBar, "DashboardModeSelectorBar");
         (_modeBar.HorizontalAlignment, _modeBar.Margin) = (HAlign.Center, new(0));
@@ -276,10 +278,7 @@ public sealed partial class DashboardView : ShellPageBase {
     private async Task RunToggleAsync(ToggleSwitch sw, Func<bool, Task<bool>> applyAsync, Func<bool> computeEnabled) {
         if (_suppressSwitchEvents) return;
         var want = sw.IsOn; sw.IsEnabled = false;
-        try { if (!await applyAsync(want)) SetSwitchSuppressed(sw, !want); }
-        catch (OperationSupersededException) { }
-        catch (TunElevationCanceledException ex) { SetSwitchSuppressed(sw, !want); Ctrl.RaiseToast(ex.Message, false); }
-        catch (Exception ex) {
+        try { if (!await applyAsync(want)) SetSwitchSuppressed(sw, !want); } catch (OperationSupersededException) { } catch (TunElevationCanceledException ex) { SetSwitchSuppressed(sw, !want); Ctrl.RaiseToast(ex.Message, false); } catch (Exception ex) {
             Ctrl.RaiseToast(ex.Message, true);
             if (IsPageActive) await RefreshAsync(forceImmediate: true); else SetSwitchSuppressed(sw, !want);
         } finally { sw.IsEnabled = computeEnabled(); }
@@ -422,7 +421,8 @@ public sealed partial class DashboardView : ShellPageBase {
     private static string FormatRecoveryRetryLabel(string op, bool en) => (op ?? "").Trim() switch {
         var s when EqI(s, "UpdateGeoData") => en ? "Retry GeoData" : "重试规则数据更新",
         var s when EqI(s, "UpdateCoreBinary") => en ? "Retry Core Update" : "重试内核更新",
-        _ => en ? "Retry Recovery" : "重试恢复" };
+        _ => en ? "Retry Recovery" : "重试恢复"
+    };
     private void RenderDashboardInitialSync() {
         try {
             var s = Ctrl.Store.GetSettings();

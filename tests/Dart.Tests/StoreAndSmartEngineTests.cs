@@ -3176,143 +3176,143 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             switch (step % 6)
             {
                 case 0:
-                {
-                    var enable = (step / 6) % 2 == 1;
-                    var nodeName = $"CN-Step-{step}";
-                    var nextState = curState with
                     {
-                        CustomNodesVersion = curState.CustomNodesVersion + 1,
-                        EnabledCustomNodeName = enable ? nodeName : null
-                    };
-                    expectedByMutVer[curMutVer + 1] = nextState;
-                    store.SaveCustomNode(new CustomNodeRecord
-                    {
-                        Id = "cn-sync", Enabled = enable,
-                        Node = new ProxyNode { Name = nodeName, Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }
-                    });
-                    curMutVer++;
-                    curState = nextState;
-                    break;
-                }
-                case 1:
-                {
-                    var dom = $"lr-step-{step}.example.com";
-                    var nextState = curState with
-                    {
-                        LocalRulesRevision = curState.LocalRulesRevision + 1,
-                        LocalRuleDomain = dom
-                    };
-                    expectedByMutVer[curMutVer + 1] = nextState;
-                    store.SaveLocalRule(new LocalRuleRecord
-                    {
-                        Id = "lr-sync", Name = "Sync Local", Mode = "structured", MatchType = "domain_suffix",
-                        Target = "direct", Values = [dom], Enabled = true
-                    });
-                    curMutVer++;
-                    curState = nextState;
-                    break;
-                }
-                case 2:
-                {
-                    var ruleLine = $"DOMAIN-SUFFIX,crs-step-{step}.example.com,DIRECT";
-                    var target = (step % 12 == 2) ? "proxy" : "direct";
-                    var nextState = curState with
-                    {
-                        CrsEnabled = true,
-                        CrsContentRevision = curState.CrsContentRevision + 1,
-                        CrsTarget = target,
-                        CrsRuleLine = ruleLine
-                    };
-                    expectedByMutVer[curMutVer + 1] = nextState;
-                    store.SaveCustomRuleSet(new HydratedCustomRuleSet
-                    {
-                        Id = "crs-sync", Name = "Sync CRS", Url = "https://example.com/crs.txt",
-                        Target = target, Enabled = true, Rules = [ruleLine]
-                    });
-                    curMutVer++;
-                    curState = nextState;
-                    break;
-                }
-                case 3:
-                {
-                    var port = 10100 + step;
-                    var nextState = curState with
-                    {
-                        SettingsRevision = curState.SettingsRevision + 1,
-                        MixedPort = port
-                    };
-                    expectedByMutVer[curMutVer + 1] = nextState;
-                    store.UpdateSettings(s => s.MixedPort = port);
-                    curMutVer++;
-                    curState = nextState;
-                    break;
-                }
-                case 4:
-                {
-                    var sel = $"sel-step-{step}";
-                    var nextState = curState with
-                    {
-                        SelectionRevision = curState.SelectionRevision + 1,
-                        SelectedNode = sel
-                    };
-                    expectedByMutVer[curMutVer + 1] = nextState;
-                    store.SelectedNode = sel;
-                    curMutVer++;
-                    curState = nextState;
-                    break;
-                }
-                default:
-                {
-                    // Inject a failed write (rollback) first — must NOT advance version or expose uncommitted data
-                    store.BeforePersistIndexHookForTest = () => throw new IOException($"Fault at step {step}");
-                    try
-                    {
-                        if (step % 12 == 5)
-                            Assert.Throws<IOException>(() => store.SaveCustomNode(new CustomNodeRecord
-                            {
-                                Id = "cn-sync", Enabled = true,
-                                Node = new ProxyNode { Name = $"CN-Ghost-{step}", Type = "ss", Server = "9.9.9.9", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }
-                            }));
-                        else
-                            Assert.Throws<IOException>(() => store.SaveLocalRule(new LocalRuleRecord
-                            {
-                                Id = "lr-sync", Name = "Ghost", Mode = "structured", MatchType = "domain_suffix",
-                                Target = "reject", Values = [$"ghost-{step}.example.com"], Enabled = true
-                            }));
-                    }
-                    finally { store.BeforePersistIndexHookForTest = null; }
-                    Assert.Equal(curMutVer, store.StoreMutationVersion);
-
-                    // Then commit a real subscription or CRS enabled toggle
-                    if (step % 12 == 5)
-                    {
-                        var subNode = $"SubNode-{step}";
+                        var enable = (step / 6) % 2 == 1;
+                        var nodeName = $"CN-Step-{step}";
                         var nextState = curState with
                         {
-                            SubContentRevision = curState.SubContentRevision + 1,
-                            SubNodeName = subNode
+                            CustomNodesVersion = curState.CustomNodesVersion + 1,
+                            EnabledCustomNodeName = enable ? nodeName : null
                         };
                         expectedByMutVer[curMutVer + 1] = nextState;
-                        store.SaveSubscription(new HydratedSubscription
+                        store.SaveCustomNode(new CustomNodeRecord
                         {
-                            Id = "sub-sync", Name = "Sync Sub", Format = "clash",
-                            Nodes = [new ProxyNode { Name = subNode, Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
-                            Raw = $"proxies:\n  - {{ name: {subNode}, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-128-gcm, password: pw }}\n"
+                            Id = "cn-sync", Enabled = enable,
+                            Node = new ProxyNode { Name = nodeName, Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }
                         });
                         curMutVer++;
                         curState = nextState;
+                        break;
                     }
-                    else
+                case 1:
                     {
-                        var nextEnabled = !curState.CrsEnabled;
-                        var nextState = curState with { CrsEnabled = nextEnabled };
+                        var dom = $"lr-step-{step}.example.com";
+                        var nextState = curState with
+                        {
+                            LocalRulesRevision = curState.LocalRulesRevision + 1,
+                            LocalRuleDomain = dom
+                        };
                         expectedByMutVer[curMutVer + 1] = nextState;
-                        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-sync", e => e.Enabled = nextEnabled));
+                        store.SaveLocalRule(new LocalRuleRecord
+                        {
+                            Id = "lr-sync", Name = "Sync Local", Mode = "structured", MatchType = "domain_suffix",
+                            Target = "direct", Values = [dom], Enabled = true
+                        });
                         curMutVer++;
                         curState = nextState;
+                        break;
                     }
-                    break;
-                }
+                case 2:
+                    {
+                        var ruleLine = $"DOMAIN-SUFFIX,crs-step-{step}.example.com,DIRECT";
+                        var target = (step % 12 == 2) ? "proxy" : "direct";
+                        var nextState = curState with
+                        {
+                            CrsEnabled = true,
+                            CrsContentRevision = curState.CrsContentRevision + 1,
+                            CrsTarget = target,
+                            CrsRuleLine = ruleLine
+                        };
+                        expectedByMutVer[curMutVer + 1] = nextState;
+                        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+                        {
+                            Id = "crs-sync", Name = "Sync CRS", Url = "https://example.com/crs.txt",
+                            Target = target, Enabled = true, Rules = [ruleLine]
+                        });
+                        curMutVer++;
+                        curState = nextState;
+                        break;
+                    }
+                case 3:
+                    {
+                        var port = 10100 + step;
+                        var nextState = curState with
+                        {
+                            SettingsRevision = curState.SettingsRevision + 1,
+                            MixedPort = port
+                        };
+                        expectedByMutVer[curMutVer + 1] = nextState;
+                        store.UpdateSettings(s => s.MixedPort = port);
+                        curMutVer++;
+                        curState = nextState;
+                        break;
+                    }
+                case 4:
+                    {
+                        var sel = $"sel-step-{step}";
+                        var nextState = curState with
+                        {
+                            SelectionRevision = curState.SelectionRevision + 1,
+                            SelectedNode = sel
+                        };
+                        expectedByMutVer[curMutVer + 1] = nextState;
+                        store.SelectedNode = sel;
+                        curMutVer++;
+                        curState = nextState;
+                        break;
+                    }
+                default:
+                    {
+                        // Inject a failed write (rollback) first — must NOT advance version or expose uncommitted data
+                        store.BeforePersistIndexHookForTest = () => throw new IOException($"Fault at step {step}");
+                        try
+                        {
+                            if (step % 12 == 5)
+                                Assert.Throws<IOException>(() => store.SaveCustomNode(new CustomNodeRecord
+                                {
+                                    Id = "cn-sync", Enabled = true,
+                                    Node = new ProxyNode { Name = $"CN-Ghost-{step}", Type = "ss", Server = "9.9.9.9", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }
+                                }));
+                            else
+                                Assert.Throws<IOException>(() => store.SaveLocalRule(new LocalRuleRecord
+                                {
+                                    Id = "lr-sync", Name = "Ghost", Mode = "structured", MatchType = "domain_suffix",
+                                    Target = "reject", Values = [$"ghost-{step}.example.com"], Enabled = true
+                                }));
+                        }
+                        finally { store.BeforePersistIndexHookForTest = null; }
+                        Assert.Equal(curMutVer, store.StoreMutationVersion);
+
+                        // Then commit a real subscription or CRS enabled toggle
+                        if (step % 12 == 5)
+                        {
+                            var subNode = $"SubNode-{step}";
+                            var nextState = curState with
+                            {
+                                SubContentRevision = curState.SubContentRevision + 1,
+                                SubNodeName = subNode
+                            };
+                            expectedByMutVer[curMutVer + 1] = nextState;
+                            store.SaveSubscription(new HydratedSubscription
+                            {
+                                Id = "sub-sync", Name = "Sync Sub", Format = "clash",
+                                Nodes = [new ProxyNode { Name = subNode, Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+                                Raw = $"proxies:\n  - {{ name: {subNode}, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-128-gcm, password: pw }}\n"
+                            });
+                            curMutVer++;
+                            curState = nextState;
+                        }
+                        else
+                        {
+                            var nextEnabled = !curState.CrsEnabled;
+                            var nextState = curState with { CrsEnabled = nextEnabled };
+                            expectedByMutVer[curMutVer + 1] = nextState;
+                            Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-sync", e => e.Enabled = nextEnabled));
+                            curMutVer++;
+                            curState = nextState;
+                        }
+                        break;
+                    }
             }
         }
 

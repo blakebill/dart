@@ -5,10 +5,10 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Dart.Core.Models;
-using Hm = System.Net.Http.HttpMethod;
-using Jc = Dart.Core.Serialization.DartJsonContext;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
+using Hm = System.Net.Http.HttpMethod;
+using Jc = Dart.Core.Serialization.DartJsonContext;
 
 namespace Dart.Core.Runtime;
 
@@ -145,8 +145,7 @@ public sealed class ClashApiClient : IDisposable {
                 if (rules.Count != expectedRuleCount.Value) return false;
             }
             return true;
-        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch { return false; }
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { return false; }
     }
     public Task PatchTunMtuAsync(int mtu, CancellationToken ct = default) =>
         SendStatusAsync(Hm.Patch, "/configs", $$"""{"tun-mtu":{{NormalizeTunMtu(mtu)}}}""", ct: ct);
@@ -209,8 +208,7 @@ public sealed class ClashApiClient : IDisposable {
             if (!resp.IsSuccessStatusCode) return null;
             await using var s = await CA(resp.Content.ReadAsStreamAsync(cts.Token));
             return await CA(JsonSerializer.DeserializeAsync(s, Jc.Default.FletchRouteExplainResponse, cts.Token));
-        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch { return null; }
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { return null; }
     }
     public Task<DialFeedbackResponse?> GetDialFeedbackAsync(long sinceSeq, CancellationToken ct = default) =>
         GetAsync($"/fletch/dial-feedback?since={sinceSeq}&signals=1", Jc.Default.DialFeedbackResponse, unsup: true, ct: ct);
@@ -271,9 +269,7 @@ public sealed class ClashApiClient : IDisposable {
         var closed = 0; List<Exception> errors = [];
         var po = new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = ct };
         await CA(Parallel.ForEachAsync(distinct, po, async (id, token) => {
-            try { await CA(CloseConnectionAsync(id, token)); Interlocked.Increment(ref closed); }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception ex) { lock (errors) errors.Add(ex); }
+            try { await CA(CloseConnectionAsync(id, token)); Interlocked.Increment(ref closed); } catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; } catch (Exception ex) { lock (errors) errors.Add(ex); }
         }));
         if (errors.Count > 0)
             throw new InvalidOperationException($"Failed to close {errors.Count} connection(s): {errors[0].Message}");

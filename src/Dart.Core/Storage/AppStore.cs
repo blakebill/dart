@@ -8,11 +8,11 @@ using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Serialization;
+using static Dart.Core.Models.Rt;
 using AC = Dart.Core.Models.AppConstants;
 using CB = Dart.Core.Converter.CoreConfigBuilder;
 using J = Dart.Core.Serialization.DartJsonContext;
 using SC = System.StringComparer;
-using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Storage;
 
@@ -186,16 +186,16 @@ public sealed class AppStore {
     private void CommitFast<TState>(
         Func<AppStoreIndex, (bool Changed, TState Prev)> mutate, Action<AppStoreIndex, TState> restore,
         bool skipBackupMirror = false) => TransactFast(i => {
-        var prevMut = Volatile.Read(ref _storeMutationVersion);
-        var (changed, prev) = mutate(i);
-        if (!changed) return;
-        try {
-            CommitIndexLocked(skipBackupMirror: skipBackupMirror);
-        } catch {
-            if (Volatile.Read(ref _storeMutationVersion) == prevMut) restore(i, prev);
-            throw;
-        }
-    });
+            var prevMut = Volatile.Read(ref _storeMutationVersion);
+            var (changed, prev) = mutate(i);
+            if (!changed) return;
+            try {
+                CommitIndexLocked(skipBackupMirror: skipBackupMirror);
+            } catch {
+                if (Volatile.Read(ref _storeMutationVersion) == prevMut) restore(i, prev);
+                throw;
+            }
+        });
 
     private static long AllocateObjectGeneration(AppStoreIndex idx) {
         long next = Math.Max(1L, idx.NextObjectGeneration);
@@ -513,8 +513,7 @@ public sealed class AppStore {
         List<string>? released = null;
         foreach (var f in pinned) {
             if (!_pinnedSnapshotFiles.TryGetValue(f, out var cnt)) continue;
-            if (cnt <= 1) { _pinnedSnapshotFiles.Remove(f); (released ??= []).Add(f); }
-            else _pinnedSnapshotFiles[f] = cnt - 1;
+            if (cnt <= 1) { _pinnedSnapshotFiles.Remove(f); (released ??= []).Add(f); } else _pinnedSnapshotFiles[f] = cnt - 1;
         }
         if (released == null || (_deferredProfileDeletes.Count == 0 && _deferredRuleDeletes.Count == 0)) return;
         var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
@@ -615,8 +614,7 @@ public sealed class AppStore {
         if (!IsValidPayloadFileName(oldFile) || EqI(oldFile, newFile) || Path.Combine(dir, oldFile!) is var op && !File.Exists(op))
             return;
         if (IsValidPayloadFileName(newFile)) {
-            try { File.Copy(op, Path.Combine(dir, newFile! + ".bak"), true); }
-            catch { return; }
+            try { File.Copy(op, Path.Combine(dir, newFile! + ".bak"), true); } catch { return; }
         }
         DeletePayloadLocked(dir, oldFile, journalProtected, journalReadable);
     }
@@ -1209,18 +1207,18 @@ public sealed class AppStore {
 
     private static HydratedSubscription BuildSubscriptionReplacement(
         SubscriptionIndexEntry ex, HydratedSubscription content, bool replaceUserInfo) => new() {
-        Id = ex.Id, Name = ex.Name, Url = ex.Url,
-        AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
-        UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
-        AutoUpdateLastAttemptAt = ex.AutoUpdateLastAttemptAt,
-        UserInfo = replaceUserInfo ? content.UserInfo?.Clone() : ex.UserInfo?.Clone(),
-        Format = content.Format, Nodes = content.Nodes ?? [], PolicyGroups = content.PolicyGroups ?? [],
-        ClashRules = content.ClashRules ?? [], ClashRuleProviders = content.ClashRuleProviders ?? new(SC.Ordinal),
-        ClashProxyProviders = content.ClashProxyProviders ?? new(SC.Ordinal),
-        ClashHosts = content.ClashHosts ?? new(SC.Ordinal), ClashDns = content.ClashDns?.Clone(),
-        Raw = content.Raw ?? "",
-        UpdatedAt = content.UpdatedAt > 0 ? content.UpdatedAt : (ex.UpdatedAt > 0 ? ex.UpdatedAt : NowMs)
-    };
+            Id = ex.Id, Name = ex.Name, Url = ex.Url,
+            AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
+            UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
+            AutoUpdateLastAttemptAt = ex.AutoUpdateLastAttemptAt,
+            UserInfo = replaceUserInfo ? content.UserInfo?.Clone() : ex.UserInfo?.Clone(),
+            Format = content.Format, Nodes = content.Nodes ?? [], PolicyGroups = content.PolicyGroups ?? [],
+            ClashRules = content.ClashRules ?? [], ClashRuleProviders = content.ClashRuleProviders ?? new(SC.Ordinal),
+            ClashProxyProviders = content.ClashProxyProviders ?? new(SC.Ordinal),
+            ClashHosts = content.ClashHosts ?? new(SC.Ordinal), ClashDns = content.ClashDns?.Clone(),
+            Raw = content.Raw ?? "",
+            UpdatedAt = content.UpdatedAt > 0 ? content.UpdatedAt : (ex.UpdatedAt > 0 ? ex.UpdatedAt : NowMs)
+        };
 
     public bool TryCommitSubscriptionRefresh(
         in SubscriptionRefreshTicket ticket, ParsedSubscriptionResult parsed, string raw, SubscriptionUserInfo? fetchedUserInfo,
@@ -1355,8 +1353,7 @@ public sealed class AppStore {
 
     private string CommitStagedCrsPayloadLocked(string id, string? oldFile, List<string> rules, Action<string> applyAndCommit) {
         var newFile = StageCrs(id, oldFile, rules);
-        try { applyAndCommit(newFile); }
-        catch { CleanupStagedFileLocked(RemoteRulesDirectory, oldFile, newFile); throw; }
+        try { applyAndCommit(newFile); } catch { CleanupStagedFileLocked(RemoteRulesDirectory, oldFile, newFile); throw; }
         TryPostCommit(() => RetirePayloadFileLocked(RemoteRulesDirectory, oldFile, newFile));
         return newFile;
     }
@@ -1410,8 +1407,7 @@ public sealed class AppStore {
             if (attemptedAt > 0 && ex.AutoUpdateLastAttemptAt != attemptedAt) {
                 var (prevAt, prevMut) = (ex.AutoUpdateLastAttemptAt, Volatile.Read(ref _storeMutationVersion));
                 ex.AutoUpdateLastAttemptAt = attemptedAt;
-                try { CommitIndexLocked(skipBackupMirror: true); }
-                catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) ex.AutoUpdateLastAttemptAt = prevAt; throw; }
+                try { CommitIndexLocked(skipBackupMirror: true); } catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) ex.AutoUpdateLastAttemptAt = prevAt; throw; }
             }
             tk = new(ex.Id, (ex.Url ?? "").Trim(), LocalRulesEngine.NormalizeTarget(ex.Target), StoreEpoch,
                 ex.ObjectGeneration, ex.SourceRevision, ex.ContentRevision);

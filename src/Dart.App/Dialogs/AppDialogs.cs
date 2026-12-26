@@ -63,20 +63,17 @@ public static partial class AppDialogs {
     }
     private static DialogGuard Enter(XamlRoot? c, out XamlRoot root) =>
         (root = (c ?? App.CurrentApp.MainShell?.Content?.XamlRoot)!) != null && !_dialogActive ? new(_dialogActive = true) : default;
-    private static DialogGuard Enter(XamlRoot? c, DartController ctrl, out XamlRoot root, out bool en)
-        { en = IsEn(ctrl); return Enter(c, out root); }
+    private static DialogGuard Enter(XamlRoot? c, DartController ctrl, out XamlRoot root, out bool en) { en = IsEn(ctrl); return Enter(c, out root); }
 
     private static async Task<(ContentDialogResult Result, bool Shown)> ShowDialogSerializedWithStatusAsync(ContentDialog dlg) {
         if (App.CurrentApp.MainShell is { IsHiddenInTray: true }) return (ContentDialogResult.None, false);
         _currentDialog = dlg;
-        try { return (await dlg.ShowAsync(), true); }
-        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException
-            or InvalidOperationException or ArgumentException) {
+        try { return (await dlg.ShowAsync(), true); } catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException
+                                                          or InvalidOperationException or ArgumentException) {
             App.CurrentApp.Controller.Core.AppendGuiLog(
                 $"Dialog show skipped ({ex.GetType().Name} 0x{unchecked((uint)ex.HResult):X8}): {ex.Message}");
             return (ContentDialogResult.None, false);
-        }
-        finally {
+        } finally {
             if (ReferenceEquals(_currentDialog, dlg)) _currentDialog = null;
             _dialogActive = false;
         }
@@ -123,9 +120,7 @@ public static partial class AppDialogs {
             try {
                 var (cancelled, err) = await AwaitDialogTaskAsync(action(Token));
                 if (!cancelled && err != null && !Closed) onError?.Invoke(err);
-            } catch (OperationCanceledException) { }
-            catch (Exception ex) { if (!Closed) onError?.Invoke(ex); }
-            finally {
+            } catch (OperationCanceledException) { } catch (Exception ex) { if (!Closed) onError?.Invoke(ex); } finally {
                 Busy = false; tcs.TrySetResult();
                 if (!Closed) onBusy?.Invoke(false);
             }
@@ -135,14 +130,12 @@ public static partial class AppDialogs {
                 Closed = true; onClosed?.Invoke();
                 TryIgnore(_cts.Cancel);
             };
-            try { return await ShowDialogSerializedAsync(dlg); }
-            finally {
+            try { return await ShowDialogSerializedAsync(dlg); } finally {
                 Closed = true; TryIgnore(_cts.Cancel);
                 if (_ops.Count > 0) {
                     var allOps = Task.WhenAll(_ops);
                     if (!allOps.IsCompleted) await Task.WhenAny(allOps, Task.Delay(1500));
-                    if (allOps.IsCompleted) { _ = allOps.Exception; }
-                    else {
+                    if (allOps.IsCompleted) { _ = allOps.Exception; } else {
                         _deferCtsDispose = true;
                         _ = allOps.ContinueWith(static (t, state) => {
                             _ = t.Exception; ((DialogAsyncScope)state!).DisposeCtsOnce();
@@ -158,9 +151,7 @@ public static partial class AppDialogs {
         InfoBar? errBar = null, DartController? toastCtrl = null, bool cancelOnError = true) {
         async void Handler(ContentDialog _, ContentDialogButtonClickEventArgs e) {
             var def = e.GetDeferral();
-            try { if (errBar != null) SetErrorBar(errBar, null); await action(e); }
-            catch (OperationSupersededException) { }
-            catch (Exception ex) {
+            try { if (errBar != null) SetErrorBar(errBar, null); await action(e); } catch (OperationSupersededException) { } catch (Exception ex) {
                 if (cancelOnError) e.Cancel = true;
                 if (errBar != null) SetErrorBar(errBar, ex.Message); else toastCtrl?.RaiseToast(ex.Message, true);
             } finally { def.Complete(); }
@@ -234,8 +225,10 @@ public static partial class AppDialogs {
 
     internal static ComboBox MakeTagCombo(
         string? header, ReadOnlySpan<(string Tag, string Label)> opts, string? initTag, bool editable = false) {
-        var cb = new ComboBox { Header = string.IsNullOrEmpty(header) ? null : header,
-            HorizontalAlignment = HAlign.Stretch, IsEditable = editable };
+        var cb = new ComboBox {
+            Header = string.IsNullOrEmpty(header) ? null : header,
+            HorizontalAlignment = HAlign.Stretch, IsEditable = editable
+        };
         foreach (var (tag, label) in opts) cb.Items.Add(new ComboBoxItem { Tag = tag, Content = label });
         SelectComboTag(cb, initTag);
         if (cb.SelectedItem == null && !(editable && !string.IsNullOrWhiteSpace(initTag)) && cb.Items.Count > 0) cb.SelectedIndex = 0;
@@ -267,8 +260,10 @@ public static partial class AppDialogs {
     }
 
     private static ScrollViewer MakeDialogScroll(UIElement content, double maxH = 0, double h = 0, double w = 0) {
-        var sv = new ScrollViewer { Content = content, HorizontalScrollMode = ScrollMode.Disabled,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var sv = new ScrollViewer {
+            Content = content, HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
         if (maxH > 0) sv.MaxHeight = maxH; if (h > 0) sv.Height = h;
         if (w > 0) sv.Width = w; return sv;
     }
@@ -297,17 +292,18 @@ public static partial class AppDialogs {
         }
         return (bar, Show, Stop);
     }
-    private static void AddKvRows(Panel parent, ReadOnlySpan<(string Key, string Val)> rows, bool compact = false)
-        { foreach (var (k, v) in rows) AddKvRow(parent, k, v, compact ? 108 : 152, compact ? 10 : 12); }
+    private static void AddKvRows(Panel parent, ReadOnlySpan<(string Key, string Val)> rows, bool compact = false) { foreach (var (k, v) in rows) AddKvRow(parent, k, v, compact ? 108 : 152, compact ? 10 : 12); }
     private static void AddKvRow(Panel parent, string key, string value, double keyW = 152, double gap = 12) =>
         parent.Children.Add(Cols($"{keyW},1*", gap, Top(Txt(key, 12, subtle: true)), Top(MakeSelTxt(value, 12, subtle: false))));
 
     internal static (NavigationView Bar, NavigationViewItem[] Items, Func<int> GetSelectedIndex, Action<int> Select)
         CreateDialogSelectorBar((string Text, string Glyph)[] tabs, Action<int> onSelectionChanged, int initialIndex = 0) {
-        var nav = new NavigationView { PaneDisplayMode = NavigationViewPaneDisplayMode.Top,
+        var nav = new NavigationView {
+            PaneDisplayMode = NavigationViewPaneDisplayMode.Top,
             IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed, IsSettingsVisible = false,
             IsPaneToggleButtonVisible = false, AlwaysShowHeader = false, IsTitleBarAutoPaddingEnabled = false,
-            VerticalAlignment = VAlign.Top, Margin = new(-4, -6, -4, 0) };
+            VerticalAlignment = VAlign.Top, Margin = new(-4, -6, -4, 0)
+        };
         var items = new NavigationViewItem[tabs.Length]; int active = initialIndex;
         var suppress = true;
         for (var i = 0; i < tabs.Length; i++)

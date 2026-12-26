@@ -54,15 +54,24 @@ public static class ProxyProtocolCatalog {
         return raw switch {
             "ss" or "trojan" or "vless" or "vmess" or "anytls" or "hysteria2" or "tuic" or "halo"
                 or "http" or "socks5" or "direct" or "reject" or "reject-drop" => raw,
-            "shadowsocks" => "ss", "hy2" => "hysteria2", "socks" => "socks5", "https" => "http",
+            "shadowsocks" => "ss",
+            "hy2" => "hysteria2",
+            "socks" => "socks5",
+            "https" => "http",
             _ => raw.ToLowerInvariant() switch {
-                "shadowsocks" => "ss", "hy2" => "hysteria2", "socks" => "socks5", "https" => "http", var t => t
+                "shadowsocks" => "ss",
+                "hy2" => "hysteria2",
+                "socks" => "socks5",
+                "https" => "http",
+                var t => t
             }
         };
     }
 
     public static string NormalizeHaloFlow(string? raw) => (raw ?? "").Trim().ToLowerInvariant() switch {
-        "halo-splice" or "splice" => "halo-splice", "halo-cdn" or "cdn" => "halo-cdn", _ => "auto"
+        "halo-splice" or "splice" => "halo-splice",
+        "halo-cdn" or "cdn" => "halo-cdn",
+        _ => "auto"
     };
 
     public static string NormalizeHaloNetwork(string? raw, string? flow = null) =>
@@ -70,7 +79,9 @@ public static class ProxyProtocolCatalog {
         : (raw ?? "").Trim().ToLowerInvariant() switch { "quic" or "h3" => "quic", "h2" => "h2", "tcp" => "tcp", _ => "auto" };
 
     public static string NormalizeHaloUdpRelayMode(string? raw) => (raw ?? "").Trim().ToLowerInvariant() switch {
-        "quic" or "native" => "quic", "stream" or "h2" or "tcp" => "stream", _ => "auto"
+        "quic" or "native" => "quic",
+        "stream" or "h2" or "tcp" => "stream",
+        _ => "auto"
     };
 
     public static string ExtractHaloUdpRelayMode(ProxyNode n) =>
@@ -143,9 +154,7 @@ public static class ProxyProtocolCatalog {
         for (var i = 0; i < t.Length; i++) {
             var c = t[i];
             if (char.IsAsciiLetterOrDigit(c) || (c == '=' && i == 43)) norm[len++] = c;
-            else if (c is '+' or '/') { std = true; norm[len++] = c; }
-            else if (c is '-' or '_') { url = true; norm[len++] = c == '-' ? '+' : '/'; }
-            else return false;
+            else if (c is '+' or '/') { std = true; norm[len++] = c; } else if (c is '-' or '_') { url = true; norm[len++] = c == '-' ? '+' : '/'; } else return false;
         }
         if (std && url) return false;
         if (len == 43) norm[len++] = '=';
@@ -157,7 +166,10 @@ public static class ProxyProtocolCatalog {
 
     internal static bool ExtractNodeBool(ProxyNode n, string k, bool? fb) => n.RawProxy?.TryGetValue(k, out var el) == true
         ? el.ValueKind switch {
-            JK.True => true, JK.False => false, JK.String when bool.TryParse(el.GetString(), out var b) => b, _ => fb == true
+            JK.True => true,
+            JK.False => false,
+            JK.String when bool.TryParse(el.GetString(), out var b) => b,
+            _ => fb == true
         } : fb == true;
 
     internal static string? ExtractNodeStr(ProxyNode n, string k, string? fb) =>
@@ -165,7 +177,10 @@ public static class ProxyProtocolCatalog {
             ? s : string.IsNullOrWhiteSpace(fb) ? null : fb.Trim();
 
     public static string? NormalizePacketEncodingValue(string? raw) => (raw ?? "").Trim() switch {
-        "" => null, var pe when EqI(pe, "xudp") || EqI(pe, "packetaddr") => "xudp", var pe when EqI(pe, "none") => "none", _ => null
+        "" => null,
+        var pe when EqI(pe, "xudp") || EqI(pe, "packetaddr") => "xudp",
+        var pe when EqI(pe, "none") => "none",
+        _ => null
     };
 
     internal static string AllocateUniqueNodeName(string baseName, HashSet<string> used, Dictionary<string, int> nextSuffix) {

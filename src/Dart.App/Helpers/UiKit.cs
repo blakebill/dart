@@ -119,8 +119,10 @@ public static class UiKit {
         UIElement initialPane, int initialIndex = 0) {
         var hosts = new Dictionary<UIElement, Page>();
         var (clip, prevIdx) = (new RectangleGeometry { Rect = new(0, -16, 4096, 16384) }, initialIndex);
-        var frame = new Frame { IsNavigationStackEnabled = false, HorizontalAlignment = HAlign.Stretch,
-            VerticalAlignment = VAlign.Top, Clip = clip, ContentTransitions = new() { new NavigationThemeTransition() } };
+        var frame = new Frame {
+            IsNavigationStackEnabled = false, HorizontalAlignment = HAlign.Stretch,
+            VerticalAlignment = VAlign.Top, Clip = clip, ContentTransitions = new() { new NavigationThemeTransition() }
+        };
         void ClipTo(double w, double h, bool f) {
             var nh = Max(h + 64, 16384);
             if (w > 0 && (f || w > clip.Rect.Width + 0.5 || Abs(w - clip.Rect.Width) > 20 || nh > clip.Rect.Height))
@@ -149,7 +151,8 @@ public static class UiKit {
             prevIdx = idx;
             frame.Navigate(typeof(Page), target,
                 slide ? new SlideNavigationTransitionInfo { Effect = eff } : new SuppressNavigationTransitionInfo());
-        });
+        }
+        );
     }
     public static void AttachHoverSpringScale(Control target, float hoverScale = 1.045f) {
         Microsoft.UI.Composition.SpringVector3NaturalMotionAnimation? anim = null; var hovered = false;
@@ -172,14 +175,17 @@ public static class UiKit {
         Ptr(UIElement.PointerReleasedEvent, () => Anim(hovered && target.IsEnabled ? hoverScale : 1f));
         target.IsEnabledChanged += (_, _) => { if (!target.IsEnabled) Anim(1f); };
     }
-    public static ContentDialog CreateDialog(XamlRoot root, string title) => new() { XamlRoot = root, Title = title,
-        RequestedTheme = IsHighContrast ? ElementTheme.Default : (IsDarkTheme ? ElementTheme.Dark : ElementTheme.Light) };
+    public static ContentDialog CreateDialog(XamlRoot root, string title) => new() {
+        XamlRoot = root, Title = title,
+        RequestedTheme = IsHighContrast ? ElementTheme.Default : (IsDarkTheme ? ElementTheme.Dark : ElementTheme.Light)
+    };
     public static TextBlock MakeSectionHeader(string text) {
         var tb = Txt(text, 15, bold: true);
         AP.SetHeadingLevel(tb, AutomationHeadingLevel.Level2); return tb;
     }
     private static Border MakeSurface(int bg, int br, UIElement child, Thickness pad, double r) => new() {
-        Background = Pal[bg], BorderBrush = Pal[br], BorderThickness = new(1), CornerRadius = new(r), Padding = pad, Child = child };
+        Background = Pal[bg], BorderBrush = Pal[br], BorderThickness = new(1), CornerRadius = new(r), Padding = pad, Child = child
+    };
     public static Border MakePanel(UIElement child, Thickness? padding = null, double cornerRadius = 8, bool layer = false) =>
         MakeSurface(layer ? 0 : 1, 3, child, padding ?? (layer ? new(14, 10, 14, 10) : new(12, 10, 12, 10)), cornerRadius);
     public static Border MakeSubPanel(UIElement child, Thickness? padding = null, double cornerRadius = 6) =>
@@ -192,9 +198,11 @@ public static class UiKit {
     public static Button MakeActionCardButton(string glyph, Color accent, TextBlock titleBlock, TextBlock descBlock,
         bool showChevron = false, ProgressRing? inlineSpinner = null) {
         var trail = (FrameworkElement?)inlineSpinner ?? (showChevron ? RawIcon("\uE76C", 12, Pal[7]) : null);
-        var btn = new Button { HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
+        var btn = new Button {
+            HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
             VerticalContentAlignment = VAlign.Center, Padding = new(12, 8, 12, 8), CornerRadius = new(8),
-            Content = Cols("Auto,1*,Auto", 10, MakeIconChip(glyph, accent, 32, 15, 6), VCenter(2, titleBlock, descBlock), trail) };
+            Content = Cols("Auto,1*,Auto", 10, MakeIconChip(glyph, accent, 32, 15, 6), VCenter(2, titleBlock, descBlock), trail)
+        };
         AP.SetLabeledBy(btn, titleBlock); if (!string.IsNullOrEmpty(descBlock.Text)) AP.SetHelpText(btn, descBlock.Text);
         return btn;
     }
@@ -220,9 +228,11 @@ public static class UiKit {
             }
         }
         if (onToggle != null) {
-            var btn = new Button { HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
+            var btn = new Button {
+                HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
                 VerticalAlignment = VAlign.Center, Padding = new(0, 2, 4, 2), BorderThickness = new(0),
-                Background = TransparentBrush, Content = left };
+                Background = TransparentBrush, Content = left
+            };
             btn.Click += (_, _) => onToggle(); AP.SetLabeledBy(btn, titleBlock);
             left = btn;
         }
@@ -249,8 +259,10 @@ public static class UiKit {
         chip.Tag = color; ApplyIconChipColors(chip);
     }
     public static Border MakeIconChip(string glyph, Color color, double boxSize = 36, double iconSize = 16, double radius = 8) {
-        var chip = new Border { Width = boxSize, Height = boxSize, CornerRadius = new(radius), VerticalAlignment = VAlign.Center,
-            Tag = color, Child = RawIcon(glyph, iconSize, h: HAlign.Center) };
+        var chip = new Border {
+            Width = boxSize, Height = boxSize, CornerRadius = new(radius), VerticalAlignment = VAlign.Center,
+            Tag = color, Child = RawIcon(glyph, iconSize, h: HAlign.Center)
+        };
         ApplyIconChipColors(chip); chip.ActualThemeChanged += (_, _) => ApplyIconChipColors(chip);
         chip.Loaded += (_, _) => ApplyIconChipColors(chip); return chip;
     }
@@ -264,7 +276,8 @@ public static class UiKit {
             "accent" => (AccessibleAccentColor(), C(0x2460CDFFu, 0x180F6CBDu)),
             "teal" or "good" => (C(0xFF5EEAD4u, 0xFF0F766Eu), C(0x225EEAD4u, 0x180F766Eu)),
             "indigo" => (C(0xFFA5B4FCu, 0xFF4338CAu), C(0x22A5B4FCu, 0x184338CAu)),
-            _ => (C(0xFFCBD5E1u, 0xFF475569u), C(0x2094A3B8u, 0x1864748Bu)) };
+            _ => (C(0xFFCBD5E1u, 0xFF475569u), C(0x2094A3B8u, 0x1864748Bu))
+        };
     }
     internal static readonly (string Key, string Zh, string En)[] RuleTargetOptions =
         [("proxy", "代理", "Proxy"), ("direct", "直连", "Direct"), ("reject", "拒绝", "Reject")];
@@ -319,8 +332,10 @@ public static class UiKit {
             }
             return null;
         }
-        var (box, patched) = (new AutoSuggestBox { QueryIcon = FluentIcon("\uE721", 13), Height = 32, MinHeight = 32,
-            FontSize = 13, VerticalAlignment = VAlign.Center }, false);
+        var (box, patched) = (new AutoSuggestBox {
+            QueryIcon = FluentIcon("\uE721", 13), Height = 32, MinHeight = 32,
+            FontSize = 13, VerticalAlignment = VAlign.Center
+        }, false);
         box.Loaded += (_, _) => {
             if (patched) return;
             box.ApplyTemplate(); if (Find<TextBox>(box) is not { } tb) return;
@@ -405,8 +420,7 @@ public static class UiKit {
         return el;
     }
     internal static void SetStyle(FrameworkElement el, Style? st) {
-        if (st != null) { if (!ReferenceEquals(el.Style, st)) el.Style = st; }
-        else if (el.ReadLocalValue(FrameworkElement.StyleProperty) != DependencyProperty.UnsetValue)
+        if (st != null) { if (!ReferenceEquals(el.Style, st)) el.Style = st; } else if (el.ReadLocalValue(FrameworkElement.StyleProperty) != DependencyProperty.UnsetValue)
             el.ClearValue(FrameworkElement.StyleProperty);
     }
     internal static void SetRingActive(ProgressRing r, bool active) { r.IsActive = active; SetVis(r, active); }
@@ -453,10 +467,7 @@ public static class UiKit {
         DartController ctrl, Func<Task> action, Control? busy = null, ProgressRing? ring = null, UIElement? hideIcon = null) {
         if (busy != null) busy.IsEnabled = false; if (hideIcon != null) hideIcon.Visibility = Collapsed;
         if (ring != null) SetRingActive(ring, true);
-        try { await action(); }
-        catch (OperationSupersededException) { }
-        catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); }
-        finally {
+        try { await action(); } catch (OperationSupersededException) { } catch (Exception ex) { ctrl.RaiseToast(ex.Message, true); } finally {
             if (ring != null) SetRingActive(ring, false);
             if (hideIcon != null) hideIcon.Visibility = Visible; if (busy != null) busy.IsEnabled = true;
         }
@@ -507,10 +518,7 @@ public static class UiKit {
             var want = sw.IsOn;
             if (!inFlight.Add(id)) { SetOn(readAuth() ?? !want); return; }
             sw.IsEnabled = false;
-            try { await onToggle(want); }
-            catch (OperationSupersededException) { if (!syncInFinally && readAuth() is { } a) SetOn(a); }
-            catch (Exception ex) { if (!syncInFinally) SetOn(readAuth() ?? !want); ctrl.RaiseToast(ex.Message, true); }
-            finally {
+            try { await onToggle(want); } catch (OperationSupersededException) { if (!syncInFinally && readAuth() is { } a) SetOn(a); } catch (Exception ex) { if (!syncInFinally) SetOn(readAuth() ?? !want); ctrl.RaiseToast(ex.Message, true); } finally {
                 inFlight.Remove(id);
                 if (syncInFinally && readAuth() is { } a) SetOn(a);
                 sw.IsEnabled = true; onFinally?.Invoke();
@@ -602,7 +610,8 @@ public static class UiKit {
             SetPos(right, wrap ? 1 : 0, wrap ? 0 : cells.Length - 1, wrap ? cells.Length : 1);
             right.Margin = wrap && wrappedBottomPad > 0 ? new(0, 0, 0, wrappedBottomPad) : new(0);
             right.HorizontalAlignment = wrap ? (stretchWrappedRight ? HAlign.Stretch : HAlign.Left) : HAlign.Right;
-        });
+        }
+        );
     }
     public static (Grid Header, Action<double> ApplyWidth) CreateReflowCommandHeader(
         FrameworkElement leftTabs, FrameworkElement badge, FrameworkElement rightActions,
@@ -620,15 +629,18 @@ public static class UiKit {
             it.Click += (_, _) => onSel(o.Key); flyout.Items.Add(it);
             return it;
         });
-        var btn = CompactCtrl(new DropDownButton { Flyout = flyout,
-            Content = string.IsNullOrEmpty(glyph) ? (object)label : HStack(6, FluentIcon(glyph, 13), label) }, new(9, 0, 9, 0), 12.5);
+        var btn = CompactCtrl(new DropDownButton {
+            Flyout = flyout,
+            Content = string.IsNullOrEmpty(glyph) ? (object)label : HStack(6, FluentIcon(glyph, 13), label)
+        }, new(9, 0, 9, 0), 12.5);
         if (!string.IsNullOrEmpty(accessKey)) btn.AccessKey = accessKey;
         return (btn, (en, cur) => {
             for (var i = 0; i < opts.Length; i++) {
                 items[i].Text = en ? opts[i].En : opts[i].Zh;
                 if (items[i].IsChecked = opts[i].Key == cur) label.Text = items[i].Text;
             }
-        });
+        }
+        );
     }
     public static (Grid Container, TextBlock[] Labels, TextBlock[] Values, Action<double> ApplyWidth) CreateKpiStrip(
         int count, double wrapBelow = 660, UIElement[]? customVals = null, double valSize = 18, bool valSemi = false, string initVal = "") {
@@ -647,7 +659,8 @@ public static class UiKit {
             if (w <= 0 || cnt < 4 || next == wrap) return;
             (wrap, g.RowSpacing) = (next, next ? 8 : 0);
             for (var i = 0; i < cnt; i++) SetPos(cards[i], next ? i / 2 : 0, next ? (i % 2) * 2 : i, next ? 2 : 1);
-        });
+        }
+        );
     }
     public static (SelectorBar Bar, SelectorBarItem[] Items, Action<string[]?, string?> Sync) CreateSelectorBar(
         (string Key, string? Glyph)[] specs, string initKey, Action<string, int> onSel, double fontSize = 14, Thickness? itemPadding = null) {
@@ -669,7 +682,8 @@ public static class UiKit {
                 if (labels != null) for (var i = 0; i < Min(items.Length, labels.Length); i++) items[i].Text = labels[i];
                 if (selKey != null && Array.Find(items, it => it.Tag as string == selKey) is { } m) bar.SelectedItem = m;
             } finally { suppress = false; }
-        });
+        }
+        );
     }
     public static (ComboBox Combo, Action<bool, string?> Sync) CreateLocalizedComboBox(
         (string Key, string Zh, string En)[] opts, string initKey, Action<string> onSel, double width = 176) {
@@ -693,7 +707,8 @@ public static class UiKit {
                 }
                 if (selKey != null && FindIdx(selKey) is var idx && combo.SelectedIndex != idx) combo.SelectedIndex = idx;
             } finally { suppress = false; }
-        });
+        }
+        );
     }
     public static Button CreateActionButton(string? glyph, string label, out TextBlock labelBlock, out ProgressRing? ring,
         out FontIcon? icon, bool withRing = false, bool accent = false, string? accessKey = null,
@@ -712,8 +727,10 @@ public static class UiKit {
         if (!string.IsNullOrEmpty(accessKey)) btn.AccessKey = accessKey; return btn;
     }
     public static Button MakeIconButton(string glyph, out FontIcon icon, double iconSize = 12, double boxSize = 32, bool transparent = false) {
-        var btn = new Button { Width = boxSize, Height = boxSize, MinWidth = boxSize, MinHeight = boxSize, Padding = new(0),
-            CornerRadius = new(6), VerticalAlignment = VAlign.Center, Content = icon = FluentIcon(glyph, iconSize) };
+        var btn = new Button {
+            Width = boxSize, Height = boxSize, MinWidth = boxSize, MinHeight = boxSize, Padding = new(0),
+            CornerRadius = new(6), VerticalAlignment = VAlign.Center, Content = icon = FluentIcon(glyph, iconSize)
+        };
         if (transparent) (btn.BorderThickness, btn.Background) = (new(0), TransparentBrush); return btn;
     }
     public static TextBox CreateCompactTextBox(double minWidth = 0) {
@@ -721,8 +738,10 @@ public static class UiKit {
         if (minWidth > 0) tb.MinWidth = minWidth; return tb;
     }
     public static CommandBar CreateCommandBar(params ICommandBarElement[] commands) {
-        var bar = new CommandBar { DefaultLabelPosition = CommandBarDefaultLabelPosition.Right, Background = TransparentBrush,
-            OverflowButtonVisibility = CommandBarOverflowButtonVisibility.Auto, VerticalAlignment = VAlign.Center };
+        var bar = new CommandBar {
+            DefaultLabelPosition = CommandBarDefaultLabelPosition.Right, Background = TransparentBrush,
+            OverflowButtonVisibility = CommandBarOverflowButtonVisibility.Auto, VerticalAlignment = VAlign.Center
+        };
         foreach (var c in commands) bar.PrimaryCommands.Add(c); return bar;
     }
     public static Grid StyleCardPanel(Grid g, Thickness? padding = null, double cornerRadius = 6) {
@@ -734,7 +753,8 @@ public static class UiKit {
         Func<TRow> createRow, Action<TRow, int> bindRow, Action<TRow>? clearRow = null,
         double spacing = 4, int maxPool = 16) where TRow : UIElement {
         var factory = new PooledElementFactory(() => createRow(),
-            clearRow != null ? el => { if (el is TRow r) clearRow(r); } : null, maxPool);
+            clearRow != null ? el => { if (el is TRow r) clearRow(r); }
+        : null, maxPool);
         var rep = new ItemsRepeater { Layout = new StackLayout { Spacing = spacing }, ItemTemplate = factory };
         rep.ElementPrepared += (_, e) => { if (e.Element is TRow r) bindRow(r, e.Index); };
         if (clearRow != null) rep.ElementClearing += (_, e) => { if (e.Element is TRow r) clearRow(r); };
@@ -780,15 +800,20 @@ public static class UiKit {
     }
     public static void TryOpenShellTarget(string? pathOrUrl) {
         if (!FileUtils.TryNormalizeSafeOpenTarget(pathOrUrl, out var safe)) return;
-        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(safe) {
-            UseShellExecute = true, WorkingDirectory = FileUtils.ResolveSafeExternalWorkingDirectory(safe) }); } catch { }
+        try {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(safe) {
+                UseShellExecute = true, WorkingDirectory = FileUtils.ResolveSafeExternalWorkingDirectory(safe)
+            });
+        } catch { }
     }
     public static (Grid Track, ColumnDefinition FillCol, ColumnDefinition RestCol, Border FillBar) CreateProportionalTrack(
         Brush fillBrush, double height = 4, double cornerRadius = 2) {
         ColumnDefinition fill = new() { Width = Star(0) }, rest = new() { Width = Star() };
         Border bar = new() { Background = fillBrush, CornerRadius = new(cornerRadius) };
-        return (new() { Height = height, CornerRadius = new(cornerRadius), Background = Pal[4],
-            ColumnDefinitions = { fill, rest }, Children = { bar } }, fill, rest, bar);
+        return (new() {
+            Height = height, CornerRadius = new(cornerRadius), Background = Pal[4],
+            ColumnDefinitions = { fill, rest }, Children = { bar }
+        }, fill, rest, bar);
     }
     public static void SetProportionalTrack(ColumnDefinition fill, ColumnDefinition rest, double ratio) {
         var c = Clamp(ratio, 0.0, 1.0); (fill.Width, rest.Width) = (Star(c), Star(Max(0.0001, 1.0 - c)));
@@ -912,8 +937,10 @@ public sealed partial class SettingsExpanderCard : Grid {
         if (!canExpand) { Children.Add(header); return; }
         UIElement body = populateOnExpand != null ? (_lazyBodyStack = new() { Spacing = 10 }) : (bodyContent ?? new Grid());
         if (_isExpanded) PopulateLazyIfNeeded();
-        _bodyHost = new() { Visibility = _isExpanded ? Visible : Collapsed,
-            Children = { new Border { Height = 1, Background = UiKit.Pal[5] }, new Border { Padding = new(16, 10, 16, 12), Child = body } } };
+        _bodyHost = new() {
+            Visibility = _isExpanded ? Visible : Collapsed,
+            Children = { new Border { Height = 1, Background = UiKit.Pal[5] }, new Border { Padding = new(16, 10, 16, 12), Child = body } }
+        };
         Children.Add(UiKit.VStack(0, header, _bodyHost));
     }
 }

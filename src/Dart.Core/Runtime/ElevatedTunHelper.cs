@@ -173,7 +173,57 @@ public static partial class ElevatedTunHelperServer {
         && p[2] is '\\' or '/'
         && IsPathFullyQualified(p);
 
-    public static bool ValidateStartRequest(TunHelperStartRequest? req, string? pinnedCorePath, out string error) {
+    private static bool IsSameOrUnderDir(string path, string dir) {
+        if (Blank(path) || Blank(dir)) return false;
+        var p = FullTrim(path);
+        var d = FullTrim(dir);
+        return EqIc(p, d) || IsUnderDir(p, d);
+    }
+
+    internal static bool IsRestrictedClientDataPath(string? path) {
+        if (Blank(path)) return true;
+        try {
+            var full = FullTrim(path);
+            ReadOnlySpan<string> restrictedRoots = [
+                ProtectedServiceDirectory,
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            ];
+            foreach (var root in restrictedRoots) {
+                if (HasText(root) && IsSameOrUnderDir(full, root))
+                    return true;
+            }
+            return false;
+        } catch {
+            return true;
+        }
+    }
+
+    private static T RunWithImpersonation<T>(Action<Action>? runAsClient, Func<T> action) {
+        if (runAsClient == null) return action();
+        T result = default!;
+        runAsClient(() => { result = action(); });
+        return result;
+    }
+
+    private static void RunAsImpersonatedPipeClient(NamedPipeServerStream server, Action action) {
+        server.RunAsClient(() => {
+            if (OperatingSystem.IsWindows()) {
+                using var id = WindowsIdentity.GetCurrent(ifImpersonating: true);
+                if (id == null || id.ImpersonationLevel < TokenImpersonationLevel.Impersonation)
+                    throw new UnauthorizedAccessException("Named pipe client does not grant impersonation privileges.");
+            }
+            action();
+        });
+    }
+
+    public static bool ValidateStartRequest(TunHelperStartRequest? req, string? pinnedCorePath, out string error) =>
+        ValidateStartRequest(req, pinnedCorePath, null, out error);
+
+    internal static bool ValidateStartRequest(
+        TunHelperStartRequest? req, string? pinnedCorePath, Action<Action>? runAsClient, out string error) {
         error = "";
         if (req == null
             || Blank(req.ConfigYamlPath)
@@ -192,19 +242,29 @@ public static partial class ElevatedTunHelperServer {
             var coreDir = FullTrim(req.CoreDataDirectory);
             var rtDir = FullTrim(req.RuntimeDirectory);
             var appDir = (GetDirectoryName(Environment.ProcessPath ?? "") ?? "").TrimEnd('\\');
-            var msg = !IsPermittedCoreBinaryName(GetFileName(bin)) ? "Only fletch.exe is permitted."
-                : !File.Exists(bin) ? "Core binary not found."
-                : Reparse(bin) ? "Core binary path cannot contain symlinks or junction points."
-                : !cfg.EndsWith(".yaml", IC) || !File.Exists(cfg) ? "Core config.yaml not found."
+            if (!IsPermittedCoreBinaryName(GetFileName(bin)))
+                return Fail(out error, "Only fletch.exe is permitted.");
+            if (IsRestrictedClientDataPath(coreDir) || IsRestrictedClientDataPath(cfg))
+                return Fail(out error, "Client data paths cannot reside inside protected service or system directories.");
+            if (!cfg.EndsWith(".yaml", IC))
+                return Fail(out error, "Core config.yaml not found.");
+            if (!EqIc(GetDirectoryName(cfg)?.TrimEnd('\\') ?? "", coreDir))
+                return Fail(out error, "Config file must reside inside CoreDataDirectory.");
+            if (!HasText(pinnedCorePath) && !IsUnderDir(bin, coreDir) && !IsUnderDir(bin, rtDir)
+                && !(appDir.Length > 0 && IsUnderDir(bin, appDir)))
+                return Fail(out error, "Core binary path is outside permitted directories.");
+            if (HasText(pinnedCorePath)) {
+                if (!File.Exists(bin)) return Fail(out error, "Core binary not found.");
+                if (Reparse(bin)) return Fail(out error, "Core binary path cannot contain symlinks or junction points.");
+            }
+            var msg = RunWithImpersonation(runAsClient, () =>
+                (!HasText(pinnedCorePath) && !File.Exists(bin)) ? "Core binary not found."
+                : (!HasText(pinnedCorePath) && Reparse(bin)) ? "Core binary path cannot contain symlinks or junction points."
+                : !File.Exists(cfg) ? "Core config.yaml not found."
                 : !Directory.Exists(coreDir) || !Directory.Exists(rtDir) ? "Runtime directory not found."
                 : Reparse(cfg) || Reparse(coreDir) || Reparse(rtDir)
                     ? "Runtime paths cannot contain symlinks or junction points."
-                : !EqIc(GetDirectoryName(cfg)?.TrimEnd('\\') ?? "", coreDir)
-                    ? "Config file must reside inside CoreDataDirectory."
-                : HasText(pinnedCorePath) || IsUnderDir(bin, coreDir) || IsUnderDir(bin, rtDir)
-                    || (appDir.Length > 0 && IsUnderDir(bin, appDir))
-                    ? null
-                    : "Core binary path is outside permitted directories.";
+                : null);
             req.BypassCidrs = Storage.AppStore.NormalizeTunBypassCidrs(req.BypassCidrs);
             return msg == null || Fail(out error, msg);
         } catch (Exception ex) {
@@ -498,8 +558,12 @@ public static partial class ElevatedTunHelperServer {
     }
 
     internal static async Task<(string? Text, string? Error)> ReadValidatedRegularFileTextAsync(
-        string path, long maxBytes, CancellationToken ct) {
-        if (!Win32Native.TryOpenRegularFileNoReparse(path, out var sfh, out _, out var len, out _, out var openErr) || sfh == null)
+        string path, long maxBytes, CancellationToken ct, Action<Action>? runAsClient = null) {
+        var (opened, sfh, len, openErr) = RunWithImpersonation(runAsClient, () => {
+            var ok = Win32Native.TryOpenRegularFileNoReparse(path, out var h, out _, out var l, out _, out var err);
+            return (ok, h, l, err);
+        });
+        if (!opened || sfh == null)
             return (null, openErr);
         using (sfh) {
             if (len <= 0 || len > maxBytes) return (null, "Core config.yaml is empty or exceeds size limit.");
@@ -511,9 +575,14 @@ public static partial class ElevatedTunHelperServer {
     }
 
     internal static bool CopyRegularFileNoReparseAtomic(
-        string src, string dst, bool preserveMtime = false, bool skipIfSameSizeAndMtime = false, long maxBytes = 256L * 1024 * 1024) {
+        string src, string dst, bool preserveMtime = false, bool skipIfSameSizeAndMtime = false,
+        long maxBytes = 256L * 1024 * 1024, Action<Action>? runAsClient = null) {
         if (Reparse(dst)) return false;
-        if (!Win32Native.TryOpenRegularFileNoReparse(src, out var sfh, out _, out var len, out var mtimeUtc, out _) || sfh == null)
+        var (opened, sfh, len, mtimeUtc) = RunWithImpersonation(runAsClient, () => {
+            var ok = Win32Native.TryOpenRegularFileNoReparse(src, out var h, out _, out var l, out var mt, out _);
+            return (ok, h, l, mt);
+        });
+        if (!opened || sfh == null)
             return false;
         using (sfh) {
             if (len < 0 || len > maxBytes) return false;
@@ -834,20 +903,23 @@ public static partial class ElevatedTunHelperServer {
             pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 8192, 65536, BuildRestrictedPipeSecurity(ownerSidStr));
 
-    internal static void SyncGeoDataFiles(string srcDir, string dstDir) {
-        if (Blank(srcDir) || !Directory.Exists(srcDir) || Reparse(srcDir)) return;
+    internal static void SyncGeoDataFiles(string srcDir, string dstDir, Action<Action>? runAsClient = null) {
+        if (Blank(srcDir) || IsRestrictedClientDataPath(srcDir)) return;
+        if (!RunWithImpersonation(runAsClient, () => Directory.Exists(srcDir) && !Reparse(srcDir))) return;
         Directory.CreateDirectory(dstDir);
         foreach (var fn in AllowedGeoDataSyncFiles) {
             var src = Combine(srcDir, fn);
             var dst = Combine(dstDir, fn);
-            if (!File.Exists(src) || Reparse(dst)) continue;
-            Try(() => CopyRegularFileNoReparseAtomic(src, dst, preserveMtime: true, skipIfSameSizeAndMtime: true));
+            if (Reparse(dst)) continue;
+            if (!RunWithImpersonation(runAsClient, () => File.Exists(src))) continue;
+            Try(() => CopyRegularFileNoReparseAtomic(
+                src, dst, preserveMtime: true, skipIfSameSizeAndMtime: true, runAsClient: runAsClient));
         }
     }
 
     internal static void SyncProtectedWorkDirectory(
         string pinnedCorePath, TunHelperStartRequest req, string yamlContent, IReadOnlyList<string> localProviderFiles,
-        out string execWorkDir, out string execConfigPath) {
+        out string execWorkDir, out string execConfigPath, Action<Action>? runAsClient = null) {
         var pinnedDir = GetDirectoryName(Full(pinnedCorePath))
             ?? throw new InvalidOperationException("Cannot resolve service dir.");
         execWorkDir = Combine(pinnedDir, "workdir");
@@ -855,20 +927,23 @@ public static partial class ElevatedTunHelperServer {
         if (EqIc(FullTrim(pinnedDir), FullTrim(ProtectedServiceDirectory))) ApplyProtectedWorkDirectoryAcl(execWorkDir);
         execConfigPath = Combine(execWorkDir, "config.yaml");
         Fu.WriteTextAtomic(execConfigPath, yamlContent);
-        SyncGeoDataFiles(req.CoreDataDirectory, execWorkDir);
+        SyncGeoDataFiles(req.CoreDataDirectory, execWorkDir, runAsClient);
         var srcRoot = FullTrim(req.CoreDataDirectory) + "\\";
         var dstRoot = FullTrim(execWorkDir) + "\\";
         foreach (var rel in localProviderFiles) {
             var safe = rel.Replace('/', DirectorySeparatorChar);
             var sp = Full(Combine(req.CoreDataDirectory, safe));
             var dp = Full(Combine(execWorkDir, safe));
-            if (!sp.StartsWith(srcRoot, IC) || !dp.StartsWith(dstRoot, IC) || !File.Exists(sp) || Reparse(dp))
+            if (!sp.StartsWith(srcRoot, IC) || !dp.StartsWith(dstRoot, IC) || Reparse(dp))
+                continue;
+            if (!RunWithImpersonation(runAsClient, () => File.Exists(sp)))
                 continue;
             if (GetDirectoryName(dp) is { Length: > 0 } p) {
                 if (Directory.Exists(p) && Reparse(p)) continue;
                 Directory.CreateDirectory(p);
             }
-            CopyRegularFileNoReparseAtomic(sp, dp, preserveMtime: false, skipIfSameSizeAndMtime: false, maxBytes: 64L * 1024 * 1024);
+            CopyRegularFileNoReparseAtomic(
+                sp, dp, preserveMtime: false, skipIfSameSizeAndMtime: false, maxBytes: 64L * 1024 * 1024, runAsClient: runAsClient);
         }
     }
 
@@ -916,6 +991,8 @@ public static partial class ElevatedTunHelperServer {
 
         static string ErrLine(Exception ex) => "ERR " + ex.Message.Replace('\r', ' ').Replace('\n', ' ');
 
+        Action<Action> runAsClient = action => RunAsImpersonatedPipeClient(server, action);
+
         try {
             if (!string.IsNullOrEmpty(expectedAuthToken)) {
                 var authLine = await CA(reader.ReadLineAsync(ct));
@@ -951,14 +1028,16 @@ public static partial class ElevatedTunHelperServer {
                 } else if (cmd.StartsWith("SYNC_GEODATA ", Ord)) {
                     try {
                         var dir = Utf8.GetString(Convert.FromBase64String(cmd[13..].Trim())).Trim();
-                        if (!IsLocalDrivePath(dir) || !Directory.Exists(dir) || Reparse(dir)) {
+                        if (!IsLocalDrivePath(dir)
+                            || IsRestrictedClientDataPath(dir)
+                            || !RunWithImpersonation(runAsClient, () => Directory.Exists(dir) && !Reparse(dir))) {
                             await CA(Send("ERR Invalid GeoData source directory."));
                             continue;
                         }
                         if (HasText(pinnedCorePath)
                             && Combine(GetDirectoryName(Full(pinnedCorePath))!, "workdir") is var wd
                             && !Reparse(wd))
-                            SyncGeoDataFiles(dir, wd);
+                            SyncGeoDataFiles(dir, wd, runAsClient);
                         await CA(Send("OK"));
                     } catch (Exception ex) {
                         await CA(Send(ErrLine(ex)));
@@ -966,12 +1045,13 @@ public static partial class ElevatedTunHelperServer {
                 } else if (cmd.StartsWith("SYNC_CONFIG ", Ord)) {
                     try {
                         var req = JsonSerializer.Deserialize(Convert.FromBase64String(cmd[12..].Trim()), Jc.Default.TunHelperStartRequest);
-                        var (yaml, localFiles, err) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, ct));
+                        var (yaml, localFiles, err) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, runAsClient, ct));
                         if (err != null) {
                             await CA(Send("ERR " + err));
                             continue;
                         }
-                        if (HasText(pinnedCorePath)) SyncProtectedWorkDirectory(pinnedCorePath, req!, yaml!, localFiles!, out _, out _);
+                        if (HasText(pinnedCorePath))
+                            SyncProtectedWorkDirectory(pinnedCorePath, req!, yaml!, localFiles!, out _, out _, runAsClient);
                         await CA(Send("OK"));
                     } catch (Exception ex) {
                         await CA(Send(ErrLine(ex)));
@@ -979,7 +1059,7 @@ public static partial class ElevatedTunHelperServer {
                 } else if (cmd.StartsWith("RELOAD ", Ord)) {
                     try {
                         if (await CA(TryReloadCoreAsync(
-                            cmd[7..].Trim(), pinnedCorePath, procGate, getActiveCore, applyBypassRoutes, ct)) is { } err)
+                            cmd[7..].Trim(), pinnedCorePath, procGate, getActiveCore, applyBypassRoutes, runAsClient, ct)) is { } err)
                             await CA(Send("ERR " + err));
                         else
                             await CA(Send("OK"));
@@ -990,7 +1070,7 @@ public static partial class ElevatedTunHelperServer {
                     try {
                         if (await CA(TryStartCoreAsync(
                             cmd[6..].Trim(), pinnedCorePath, jobHandle, procGate,
-                            getActiveCore, setActiveCore, stopCoreAsync, Send, ForwardLog, applyBypassRoutes, ct)) is { } err)
+                            getActiveCore, setActiveCore, stopCoreAsync, Send, ForwardLog, applyBypassRoutes, runAsClient, ct)) is { } err)
                             await CA(Send("ERR " + err));
                     } catch (Exception ex) {
                         await CA(Send(ErrLine(ex)));
@@ -1006,9 +1086,9 @@ public static partial class ElevatedTunHelperServer {
     }
 
     private static async Task<(string? Yaml, List<string>? LocalFiles, string? Error)> LoadValidatedConfigAsync(
-        TunHelperStartRequest? req, string? pinnedCorePath, CancellationToken ct) {
-        if (!ValidateStartRequest(req, pinnedCorePath, out var err)) return (null, null, err);
-        var (yaml, readErr) = await CA(ReadValidatedRegularFileTextAsync(req!.ConfigYamlPath, 64L * 1024 * 1024, ct));
+        TunHelperStartRequest? req, string? pinnedCorePath, Action<Action>? runAsClient, CancellationToken ct) {
+        if (!ValidateStartRequest(req, pinnedCorePath, runAsClient, out var err)) return (null, null, err);
+        var (yaml, readErr) = await CA(ReadValidatedRegularFileTextAsync(req!.ConfigYamlPath, 64L * 1024 * 1024, ct, runAsClient));
         if (readErr != null || yaml == null) return (null, null, readErr ?? "Core config.yaml not found or invalid.");
         return ValidateSafeServiceConfigYaml(yaml, out var localFiles, out var cfgErr)
             ? (yaml, localFiles, null)
@@ -1017,12 +1097,12 @@ public static partial class ElevatedTunHelperServer {
 
     private static async Task<string?> TryReloadCoreAsync(
         string b64, string? pinnedCorePath, Lock procGate, Func<Process?> getCore,
-        Action<IReadOnlyList<string>>? applyBypassRoutes, CancellationToken ct) {
+        Action<IReadOnlyList<string>>? applyBypassRoutes, Action<Action>? runAsClient, CancellationToken ct) {
         var req = JsonSerializer.Deserialize(Convert.FromBase64String(b64), Jc.Default.TunHelperStartRequest);
-        var (yaml, localFiles, cfgErr) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, ct));
+        var (yaml, localFiles, cfgErr) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, runAsClient, ct));
         if (cfgErr != null || req == null) return cfgErr ?? "Invalid reload request.";
         if (HasText(pinnedCorePath))
-            SyncProtectedWorkDirectory(pinnedCorePath, req, yaml!, localFiles!, out _, out _);
+            SyncProtectedWorkDirectory(pinnedCorePath, req, yaml!, localFiles!, out _, out _, runAsClient);
         Process? proc;
         lock (procGate) proc = getCore();
         if (proc == null || proc.HasExited || !proc.StartInfo.RedirectStandardInput)
@@ -1036,15 +1116,15 @@ public static partial class ElevatedTunHelperServer {
     private static async Task<string?> TryStartCoreAsync(
         string b64, string? pinnedCorePath, nint jobHandle, Lock procGate, Func<Process?> getCore, Action<Process?> setCore,
         Func<Task> stopCoreAsync, Func<string, Task> sendLine, Action<string?> forwardLog,
-        Action<IReadOnlyList<string>>? applyBypassRoutes, CancellationToken ct) {
+        Action<IReadOnlyList<string>>? applyBypassRoutes, Action<Action>? runAsClient, CancellationToken ct) {
         var req = JsonSerializer.Deserialize(Convert.FromBase64String(b64), Jc.Default.TunHelperStartRequest);
-        if (!ValidateStartRequest(req, pinnedCorePath, out var err) || req == null) return err;
+        if (!ValidateStartRequest(req, pinnedCorePath, runAsClient, out var err) || req == null) return err;
         await CA(stopCoreAsync());
-        var (yaml, localFiles, cfgErr) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, ct));
+        var (yaml, localFiles, cfgErr) = await CA(LoadValidatedConfigAsync(req, pinnedCorePath, runAsClient, ct));
         if (cfgErr != null) return cfgErr;
         string workDir, cfgPath;
         if (HasText(pinnedCorePath))
-            SyncProtectedWorkDirectory(pinnedCorePath, req, yaml!, localFiles!, out workDir, out cfgPath);
+            SyncProtectedWorkDirectory(pinnedCorePath, req, yaml!, localFiles!, out workDir, out cfgPath, runAsClient);
         else
             (workDir, cfgPath) = (Full(req.CoreDataDirectory), Full(req.ConfigYamlPath));
         var startedSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

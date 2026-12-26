@@ -54,7 +54,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
             }
             var client = new NamedPipeClientStream(
                 ".", Srv.BuildServicePipeName(sid), PipeDirection.InOut,
-                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Impersonation);
             var sw = Stopwatch.StartNew();
             Exception? lastErr = null;
             var tryN = 0;

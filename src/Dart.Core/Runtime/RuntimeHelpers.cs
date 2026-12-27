@@ -45,6 +45,12 @@ public enum CoreRuntimeState { Stopped, Starting, Running, Reloading, Restarting
 public enum RuntimeConsistencyState { Synced, Applying, SavedPendingStart, SavedNotApplied, RolledBack, RecoveryRequired, Unknown }
 public enum OperationResultStatus { Succeeded, FailedWithoutChange, FailedAndRolledBack, FailedWithRecoveryRequired, Cancelled, Superseded }
 
+internal sealed record DeferredRefreshMutation(
+    bool AffectsRuntime,
+    Func<bool> TryRollback,
+    Action? OnApplied = null,
+    Action? OnCommittedWithoutReload = null);
+
 public static class TransactionIdGenerator {
     private static long _next;
     public static long Next() => Interlocked.Increment(ref _next);

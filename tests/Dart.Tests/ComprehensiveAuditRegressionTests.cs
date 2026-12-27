@@ -1289,4 +1289,274 @@ public sealed partial class ComprehensiveAuditRegressionTests : IDisposable
         try { while (await stream.ReadAsync(drain, drainCts.Token) > 0) { } } catch { }
     }
 
+    [Fact]
+    public async Task ConnectionSnapshotService_GetSummaryAsync_ReusesFreshFullSnapshotAndAvoidsStateMutation()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        int summaryHits = 0, fullHits = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    using (var stream = client.GetStream())
+                    {
+                        var (reqLine, _) = await ReadHttpRequestAsync(stream, serverCts.Token);
+                        if (reqLine == null) return;
+                        if (reqLine.StartsWith("GET /fletch/connections/summary ", StringComparison.Ordinal))
+                        {
+                            var hit = Interlocked.Increment(ref summaryHits);
+                            var body = hit == 1
+                                ? """{"uploadTotal":12000,"downloadTotal":53000,"activeConnections":7}"""
+                                : """{"uploadTotal":15000,"downloadTotal":60000,"activeConnections":9}""";
+                            await WriteHttpJsonResponseAsync(client, stream, 200, "OK", body, serverCts.Token);
+                        }
+                        else if (reqLine.StartsWith("GET /connections ", StringComparison.Ordinal))
+                        {
+                            Interlocked.Increment(ref fullHits);
+                            var body = """
+                                {
+                                  "uploadTotal": 13500,
+                                  "downloadTotal": 55500,
+                                  "connections": [
+                                    {"id":"c1","start":"2026-01-01T00:00:00Z","upload":100,"download":200,"rule":"MATCH","chains":["DIRECT"],"metadata":{"host":"a.example.com","destinationPort":"443","network":"tcp"}},
+                                    {"id":"c2","start":"2026-01-01T00:00:01Z","upload":300,"download":400,"rule":"MATCH","chains":["DIRECT"],"metadata":{"host":"b.example.com","destinationPort":"443","network":"tcp"}}
+                                  ]
+                                }
+                                """;
+                            await WriteHttpJsonResponseAsync(client, stream, 200, "OK", body, serverCts.Token);
+                        }
+                        else
+                        {
+                            await WriteHttpJsonResponseAsync(client, stream, 404, "Not Found", """{"message":"not found"}""", serverCts.Token);
+                        }
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            using var api = new ClashApiClient();
+            api.Configure(port, "");
+            var conns = new ConnectionSnapshotService(api);
+
+            // 1. Cold summary call hits /fletch/connections/summary, syncs session totals, and does not mutate snapshot state
+            var sum1 = await conns.GetSummaryAsync();
+            Assert.Equal(7, sum1.TotalConnections);
+            Assert.Equal(12000L, sum1.Up);
+            Assert.Equal(53000L, sum1.Down);
+            Assert.Equal((12000L, 53000L), api.SessionTrafficTotals);
+            Assert.True(api.LastSessionTrafficSyncMs > 0);
+            Assert.Equal(1, Volatile.Read(ref summaryHits));
+            Assert.Equal(0, Volatile.Read(ref fullHits));
+            Assert.Null(conns.LastSnapshot);
+            Assert.Equal(0, conns.TrackedActiveCountForTest);
+            Assert.Equal(0, conns.ClosedCountForTest);
+
+            // 2. Second summary call within 450ms uses summary cache without hitting server
+            var sumCached = await conns.GetSummaryAsync();
+            Assert.Equal(7, sumCached.TotalConnections);
+            Assert.Equal(1, Volatile.Read(ref summaryHits));
+
+            // 3. Full snapshot call still fetches /connections because GetSummaryAsync did not populate _cached
+            var fullSnap = await conns.GetSnapshotAsync();
+            Assert.Equal(1, Volatile.Read(ref fullHits));
+            Assert.Equal(2, fullSnap.TotalConnections);
+            Assert.Equal(2, fullSnap.Rows.Count);
+            Assert.Same(fullSnap, conns.LastSnapshot);
+            Assert.Equal(2, conns.TrackedActiveCountForTest);
+
+            // 4. Summary call while full snapshot cache is fresh reuses it without hitting /fletch/connections/summary
+            var sumFromFull = await conns.GetSummaryAsync();
+            Assert.Equal(2, sumFromFull.TotalConnections);
+            Assert.Equal(13500L, sumFromFull.Up);
+            Assert.Equal(55500L, sumFromFull.Down);
+            Assert.Equal(1, Volatile.Read(ref summaryHits));
+            Assert.Equal(1, Volatile.Read(ref fullHits));
+
+            // 5. After Invalidate(), summary call fetches fresh summary without mutating _active, _closedRing, or _lastSnapshot
+            conns.Invalidate();
+            var sumAfterInv = await conns.GetSummaryAsync();
+            Assert.Equal(9, sumAfterInv.TotalConnections);
+            Assert.Equal(15000L, sumAfterInv.Up);
+            Assert.Equal(60000L, sumAfterInv.Down);
+            Assert.Equal(2, Volatile.Read(ref summaryHits));
+            Assert.Same(fullSnap, conns.LastSnapshot);
+            Assert.Equal(2, conns.TrackedActiveCountForTest);
+            Assert.Equal(0, conns.ClosedCountForTest);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ConnectionSnapshotService_GetSummaryAsync_RejectsStaleInflightAcrossResetEpoch()
+    {
+        await using var server = new DelayedLoopbackHttpServer("""{"uploadTotal":99999,"downloadTotal":88888,"activeConnections":42}""");
+        using var api = new ClashApiClient();
+        api.Configure(server.Port, "");
+        var conns = new ConnectionSnapshotService(api);
+
+        var inflightTask = conns.GetSummaryAsync();
+        await server.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        conns.ResetSession();
+        api.ResetSessionTraffic();
+        server.ReleaseResponse.TrySetResult();
+
+        var stale = await inflightTask;
+        Assert.Equal(0, stale.TotalConnections);
+        Assert.Equal(0L, stale.Up);
+        Assert.Equal(0L, stale.Down);
+        Assert.Equal((0L, 0L), api.SessionTrafficTotals);
+        Assert.Null(conns.LastSnapshot);
+    }
+
+    [Theory]
+    [InlineData(404)]
+    [InlineData(501)]
+    public async Task ClashApiClient_GetConnectionsSummaryAsync_CachesUnsupportedAndFallsBackToStreaming(int unsupportedStatus)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        int summaryHits = 0, fullHits = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    using (var stream = client.GetStream())
+                    {
+                        var (reqLine, _) = await ReadHttpRequestAsync(stream, serverCts.Token);
+                        if (reqLine == null) return;
+                        if (reqLine.StartsWith("GET /fletch/connections/summary ", StringComparison.Ordinal))
+                        {
+                            Interlocked.Increment(ref summaryHits);
+                            var reason = unsupportedStatus == 501 ? "Not Implemented" : "Not Found";
+                            await WriteHttpJsonResponseAsync(client, stream, unsupportedStatus, reason, """{"message":"unsupported"}""", serverCts.Token);
+                        }
+                        else if (reqLine.StartsWith("GET /connections ", StringComparison.Ordinal))
+                        {
+                            Interlocked.Increment(ref fullHits);
+                            var body = """
+                                {
+                                  "uploadTotal": 44000,
+                                  "downloadTotal": 88000,
+                                  "connections": [
+                                    {"id":"1","metadata":{"host":"one.example","destinationIP":"1.1.1.1","destinationPort":"443","network":"tcp"},"chains":["PROXY","Node-A"]},
+                                    {"id":"2","metadata":{"host":"two.example","destinationIP":"8.8.8.8","destinationPort":"443","network":"udp"},"chains":["DIRECT"]},
+                                    {"id":"3","metadata":{"host":"three.example","destinationIP":"9.9.9.9","destinationPort":"80","network":"tcp"},"chains":["PROXY"]}
+                                  ]
+                                }
+                                """;
+                            await WriteHttpJsonResponseAsync(client, stream, 200, "OK", body, serverCts.Token);
+                        }
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            using var api = new ClashApiClient();
+            api.Configure(port, "");
+            Assert.False(api.IsConnectionsSummaryUnsupportedForTest);
+
+            // First call detects 404/501, caches unsupported flag, and falls back to streaming GET /connections
+            var res1 = await api.GetConnectionsSummaryAsync();
+            Assert.NotNull(res1);
+            Assert.True(api.IsConnectionsSummaryUnsupportedForTest);
+            Assert.Equal(44000L, res1!.UploadTotal);
+            Assert.Equal(88000L, res1.DownloadTotal);
+            Assert.Equal(3, res1.ActiveConnections);
+            Assert.Equal(1, Volatile.Read(ref summaryHits));
+            Assert.Equal(1, Volatile.Read(ref fullHits));
+
+            // Second call skips /fletch/connections/summary and goes directly to /connections
+            var res2 = await api.GetConnectionsSummaryAsync();
+            Assert.NotNull(res2);
+            Assert.Equal(3, res2!.ActiveConnections);
+            Assert.Equal(1, Volatile.Read(ref summaryHits));
+            Assert.Equal(2, Volatile.Read(ref fullHits));
+
+            // ResetSessionTraffic clears the unsupported cache
+            api.ResetSessionTraffic();
+            Assert.False(api.IsConnectionsSummaryUnsupportedForTest);
+
+            // Configure also clears the unsupported cache after re-detecting
+            _ = await api.GetConnectionsSummaryAsync();
+            Assert.True(api.IsConnectionsSummaryUnsupportedForTest);
+            Assert.Equal(2, Volatile.Read(ref summaryHits));
+            api.Configure(port, "");
+            Assert.False(api.IsConnectionsSummaryUnsupportedForTest);
+
+            // Direct streaming parser test with tiny 17-byte chunks and null connections array
+            var nullPayload = Encoding.UTF8.GetBytes("""{"uploadTotal":"1234","downloadTotal":5678,"connections":null}""");
+            await using var chunkedStream = new ChunkedReadStream(nullPayload, chunkSize: 17);
+            var parsedNull = await ClashApiClient.ParseConnectionsSummaryStreamAsync(chunkedStream);
+            Assert.NotNull(parsedNull);
+            Assert.Equal(1234L, parsedNull!.UploadTotal);
+            Assert.Equal(5678L, parsedNull.DownloadTotal);
+            Assert.Equal(0, parsedNull.ActiveConnections);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    private sealed class ChunkedReadStream(byte[] data, int chunkSize) : Stream
+    {
+        private int _pos;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => data.Length;
+        public override long Position { get => _pos; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var n = Math.Min(Math.Min(count, chunkSize), data.Length - _pos);
+            if (n <= 0) return 0;
+            Buffer.BlockCopy(data, _pos, buffer, offset, n);
+            _pos += n;
+            return n;
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            var n = Math.Min(Math.Min(buffer.Length, chunkSize), data.Length - _pos);
+            if (n <= 0) return ValueTask.FromResult(0);
+            data.AsSpan(_pos, n).CopyTo(buffer.Span);
+            _pos += n;
+            return ValueTask.FromResult(n);
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
 }

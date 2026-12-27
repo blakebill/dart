@@ -145,7 +145,7 @@ public sealed partial class DartController {
             try {
                 if (!ShouldStreamTrafficNow(Environment.TickCount64)) continue;
                 if (!_isDeepSleep && NowMs() - Api.LastSessionTrafficSyncMs > 1_000)
-                    await CA(TryAsync(() => Connections.GetSnapshotAsync(sCts.Token)));
+                    await CA(TryAsync(() => Connections.GetSummaryAsync(sCts.Token)));
                 if (!ShouldStreamTrafficNow(Environment.TickCount64)) continue;
                 await CA(Api.StreamTrafficAsync(sample => {
                     TrafficUpdated?.Invoke(sample);
@@ -323,6 +323,97 @@ public sealed partial class DartController {
             } else if (force) RaiseStateChanged();
         }, force ? 15_000 : 0);
 
+    internal async Task RunAutoUpdateTickAsync(CancellationToken ct = default) {
+        var (dueSubs, dueCrs) = Store.GetDueAutoUpdateTargets(NowMs());
+        var hadWork = dueSubs.Count > 0 || dueCrs.Count > 0;
+        if (!hadWork) return;
+        try {
+            List<(bool IsSub, string Id, string? Name)> targets = new(dueSubs.Count + dueCrs.Count);
+            foreach (var (subId, subName) in dueSubs) targets.Add((true, subId, subName));
+            foreach (var crsId in dueCrs) targets.Add((false, crsId, null));
+
+            var results = await CA(RuntimeService.RunBoundedAsync(targets, 4, ct, async target => {
+                if (target.IsSub) {
+                    try {
+                        var (_, mutation) = await CA(_subNodes.RefreshSubscriptionDeferredAsync(target.Id, ct));
+                        return mutation;
+                    } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+                        return null;
+                    } catch (Exception ex) {
+                        Log($"Auto-update '{target.Name}' failed: {Toolbox.RedactForExport(ex.Message)}");
+                        return null;
+                    }
+                }
+                try {
+                    return await CA(_rules.RefreshRemoteRuleSetDeferredAsync(target.Id, ct));
+                } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+                    return null;
+                } catch (Exception ex) {
+                    Log($"Auto-update rule-set '{target.Id}' failed: {Toolbox.RedactForExport(ex.Message)}");
+                    return null;
+                }
+            }));
+
+            ct.ThrowIfCancellationRequested();
+            if (_runtime.ShuttingDown) return;
+
+            List<DeferredRefreshMutation> committed = [];
+            foreach (var r in results) if (r != null) committed.Add(r);
+            if (committed.Count == 0) return;
+
+            if (!ActiveOrIntended) {
+                foreach (var m in committed) Try(() => (m.OnCommittedWithoutReload ?? m.OnApplied)?.Invoke());
+                MarkSavedPendingStartIfStopped();
+                RaiseStateChanged();
+                return;
+            }
+
+            List<DeferredRefreshMutation> runtimeMutations = [];
+            List<DeferredRefreshMutation> nonRuntimeMutations = [];
+            foreach (var m in committed) {
+                if (m.AffectsRuntime) runtimeMutations.Add(m);
+                else nonRuntimeMutations.Add(m);
+            }
+
+            if (runtimeMutations.Count == 0) {
+                foreach (var m in nonRuntimeMutations) Try(() => (m.OnCommittedWithoutReload ?? m.OnApplied)?.Invoke());
+                RaiseStateChanged();
+                return;
+            }
+
+            try {
+                await CA(RestartCoreIfRunningAsync(ct));
+                foreach (var m in runtimeMutations) Try(() => m.OnApplied?.Invoke());
+                foreach (var m in nonRuntimeMutations) Try(() => (m.OnCommittedWithoutReload ?? m.OnApplied)?.Invoke());
+                RaiseStateChanged();
+            } catch (OperationSupersededException) {
+                foreach (var m in runtimeMutations) Try(() => m.OnApplied?.Invoke());
+                foreach (var m in nonRuntimeMutations) Try(() => (m.OnCommittedWithoutReload ?? m.OnApplied)?.Invoke());
+                RaiseStateChanged();
+            } catch (OperationCanceledException) when (_runtime.ShuttingDown || ct.IsCancellationRequested) {
+                throw;
+            } catch (Exception primaryEx) {
+                foreach (var m in nonRuntimeMutations) Try(() => (m.OnCommittedWithoutReload ?? m.OnApplied)?.Invoke());
+                var anyRolledBack = false;
+                foreach (var m in runtimeMutations) {
+                    if (Try(m.TryRollback, false)) anyRolledBack = true;
+                }
+                if (anyRolledBack) {
+                    try {
+                        await CA(RecoverRunningCoreAfterRollbackAsync(primaryEx, "auto-update batch"));
+                    } catch (Exception recEx) {
+                        Log($"Auto-update batch rollback recovery failed: {Toolbox.RedactForExport(recEx.Message)}");
+                    }
+                } else {
+                    RaiseStateChanged();
+                }
+                Log($"Auto-update batch reload failed: {Toolbox.RedactForExport(primaryEx.Message)}");
+            }
+        } finally {
+            TrimIfDeepSleep(true);
+        }
+    }
+
     private void StartBackgroundSchedulers() {
         if (Interlocked.Exchange(ref _bgTimersCts, null) is { } old) { old.Cancel(); old.Dispose(); }
         var tok = (_bgTimersCts = new CancellationTokenSource()).Token;
@@ -330,14 +421,9 @@ public sealed partial class DartController {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(60));
             using var reg = tok.Register(static s => Try(((PeriodicTimer)s!).Dispose), timer);
             while (await CA(timer.WaitForNextTickAsync()) && !tok.IsCancellationRequested) {
-                var hadWork = false;
                 try {
-                    var (dueSubs, dueCrs) = Store.GetDueAutoUpdateTargets(NowMs());
-                    hadWork = dueSubs.Count > 0 || dueCrs.Count > 0;
-                    foreach (var (subId, subName) in dueSubs)
-                        try { await RefreshSubscriptionAsync(subId, tok); } catch (Exception ex) { Log($"Auto-update '{subName}' failed: {Toolbox.RedactForExport(ex.Message)}"); }
-                    foreach (var crsId in dueCrs) await TryAsync(() => RefreshRemoteRuleSetAsync(crsId, tok));
-                } catch (OperationCanceledException) when (tok.IsCancellationRequested) { break; } catch (Exception ex) { Log($"Background auto-updater error: {Toolbox.RedactForExport(ex.Message)}"); } finally { if (hadWork) TrimIfDeepSleep(true); }
+                    await CA(RunAutoUpdateTickAsync(tok));
+                } catch (OperationCanceledException) when (tok.IsCancellationRequested) { break; } catch (Exception ex) { Log($"Background auto-updater error: {Toolbox.RedactForExport(ex.Message)}"); }
             }
         }));
         _ = Task.Run(() => TryAsync(async () => {

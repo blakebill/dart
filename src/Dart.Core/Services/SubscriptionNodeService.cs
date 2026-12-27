@@ -215,7 +215,15 @@ public sealed class SubscriptionNodeService(
         }
         return true;
     }
-    public async Task<ProfileUpdateSummary> RefreshSubscriptionAsync(string id, CancellationToken ct = default) {
+    public async Task<ProfileUpdateSummary> RefreshSubscriptionAsync(string id, CancellationToken ct = default) =>
+        (await CA(RefreshSubscriptionCoreAsync(id, applyImmediately: true, trimOnExit: true, ct))).Summary;
+
+    internal Task<(ProfileUpdateSummary Summary, DeferredRefreshMutation Mutation)> RefreshSubscriptionDeferredAsync(
+        string id, CancellationToken ct = default) =>
+        RefreshSubscriptionCoreAsync(id, applyImmediately: false, trimOnExit: false, ct);
+
+    private async Task<(ProfileUpdateSummary Summary, DeferredRefreshMutation Mutation)> RefreshSubscriptionCoreAsync(
+        string id, bool applyImmediately, bool trimOnExit, CancellationToken ct) {
         if (Blank(id)) throw new KeyNotFoundException("Subscription not found.");
         var (txId, sw) = (BeginTxLog("RefreshSubscription", id), Stopwatch.StartNew());
         using var linkedCts = RegisterSubscriptionRefresh(id, ct);
@@ -241,10 +249,28 @@ public sealed class SubscriptionNodeService(
                 };
             }
             var summary = ModelFingerprints.ComputeUpdateSummary(prev!, saved!);
-            var wasRun = Eq(_store.ActiveSubId, id) && _runtime.ActiveOrIntended;
-            await CA(ApplySubMutationOrRollbackAsync(id, saved!.ObjectGeneration, saved.ContentRevision, prev!, wasRun, rct));
+            var affectsRuntime = Eq(_store.ActiveSubId, id);
+            var expectedGen = saved!.ObjectGeneration;
+            var expectedRev = saved.ContentRevision;
+            var rollback = prev!;
+            var mutation = new DeferredRefreshMutation(
+                affectsRuntime,
+                () => _store.TryRollbackSubscriptionContent(id, expectedGen, expectedRev, rollback, out _),
+                OnApplied: () => {
+                    if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedGen)
+                        _history.Save(rollback);
+                },
+                OnCommittedWithoutReload: () => {
+                    if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedGen
+                        && m.ContentRevision == expectedRev)
+                        _history.Save(rollback);
+                });
+            if (applyImmediately) {
+                var wasRun = affectsRuntime && _runtime.ActiveOrIntended;
+                await CA(ApplySubMutationOrRollbackAsync(id, expectedGen, expectedRev, rollback, wasRun, rct));
+            }
             EndTxLog(txId, "RefreshSubscription", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
-            return summary;
+            return (summary, mutation);
         } catch (OperationSupersededException ex) {
             EndTxLog(txId, "RefreshSubscription", OperationResultStatus.Superseded, sw.ElapsedMilliseconds, ex.Message);
             throw;
@@ -258,7 +284,7 @@ public sealed class SubscriptionNodeService(
             throw;
         } finally {
             UnregisterSubscriptionRefresh(id, linkedCts);
-            TrimIfDeepSleep(true);
+            if (trimOnExit) TrimIfDeepSleep(true);
         }
     }
     public async Task<HydratedSubscription> SaveRawSubscriptionContentAsync(

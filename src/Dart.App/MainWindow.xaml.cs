@@ -480,7 +480,7 @@ public sealed partial class MainWindow : Window {
             var last = _ctrl.LastRuntimeStatus;
             var queryAll = _activeTab == "nodes" || last is not { Running: true }
                 || (_ctrl.Core.IsRunning && (last.AutoNow == null || last.SmartNow == null || last.FallbackNow == null));
-            var connSnapTask = _ctrl.Core.IsRunning ? _ctrl.Connections.GetSnapshotAsync() : null;
+            var connSnapTask = _ctrl.Core.IsRunning ? _ctrl.Connections.GetSummaryAsync() : null;
             var st = await _ctrl.GetRuntimeStatusAsync(queryAll); if (myVersion != _refreshVersion || !IsLive) return;
             SyncHeaderProfileMenu(st.ActiveProfileId, lang);
             SidebarStatusDot.Fill = BrushOf(!st.Running ? MutedGray : (st.TunOn ? AccessibleAccentColor() : AccessibleSuccessColor()));
@@ -492,7 +492,7 @@ public sealed partial class MainWindow : Window {
                 SetVis(NavConnsBadge, false);
             } else {
                 if (_ctrl.LastDnsSnapshot == null) _ = _ctrl.PrewarmLiveViewCachesAsync();
-                var snap = connSnapTask != null ? await connSnapTask : await _ctrl.Connections.GetSnapshotAsync();
+                var snap = connSnapTask != null ? await connSnapTask : await _ctrl.Connections.GetSummaryAsync();
                 if (myVersion != _refreshVersion || !IsLive) return;
                 LastTrafficSample = (LastTrafficSample ?? default) with { TotalUp = snap.Up, TotalDown = snap.Down };
                 if (snap.TotalConnections is > 0 and var cnt && NavConnsBadge.Value != cnt) NavConnsBadge.Value = cnt;

@@ -1622,4 +1622,142 @@ public sealed class HotPathBenchmarkTests : IDisposable
             $"LiveRepeater_300Conns_60Ticks: Before UI P50={bP50:0.000}ms P95={bP95:0.000}ms (Resets={beforeResets}, TryGetScans={beforeTryGetScans}) | " +
             $"After UI P50={aP50:0.000}ms P95={aP95:0.000}ms (Resets={afterResets}, IncEvents={afterIncrementalEvents}, RealizedBinds={afterBindings})");
     }
+
+    [Fact]
+    public async Task ConnectionsSummary_1500ActiveConnections_LowerLatencyAndAllocationsThanSnapshot()
+    {
+        const int activeCount = 1_500;
+        const long expectedUp = 123_456_789L;
+        const long expectedDown = 987_654_321L;
+
+        var summaryBytes = Encoding.UTF8.GetBytes(
+            $$"""{"uploadTotal":{{expectedUp}},"downloadTotal":{{expectedDown}},"activeConnections":{{activeCount}}}""");
+        Assert.True(summaryBytes.Length < 128, $"Expected summary payload < 128 bytes, got {summaryBytes.Length}");
+
+        var fullSb = new StringBuilder(activeCount * 320);
+        fullSb.Append($$"""{"uploadTotal":{{expectedUp}},"downloadTotal":{{expectedDown}},"connections":[""");
+        for (var i = 0; i < activeCount; i++)
+        {
+            if (i > 0) fullSb.Append(',');
+            fullSb.Append($$$"""{"id":"conn-{{{i}}}","start":"2026-01-01T00:00:00Z","upload":{{{(i + 1) * 1024}}},"download":{{{(i + 1) * 4096}}},"rule":"DOMAIN-SUFFIX","rulePayload":"example.com","chains":["PROXY","Node-{{{i % 16}}}"],"metadata":{"host":"svc-{{{i}}}.edge.example.com","destinationIP":"198.51.100.{{{(i % 250) + 1}}}","destinationPort":"443","sourceIP":"127.0.0.1","sourcePort":"{{{10000 + i}}}","type":"mixed","network":"tcp","process":"chrome.exe","processPath":"C:\\Program Files\\Google\\Chrome\\chrome.exe"}}""");
+        }
+        fullSb.Append("]}");
+        var fullBytes = Encoding.UTF8.GetBytes(fullSb.ToString());
+
+        static byte[] BuildHttpResponse(int statusCode, string reason, byte[] body)
+        {
+            var hdr = Encoding.ASCII.GetBytes(
+                $"HTTP/1.1 {statusCode} {reason}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+            var res = new byte[hdr.Length + body.Length];
+            Buffer.BlockCopy(hdr, 0, res, 0, hdr.Length);
+            Buffer.BlockCopy(body, 0, res, hdr.Length, body.Length);
+            return res;
+        }
+
+        var summaryOkResp = BuildHttpResponse(200, "OK", summaryBytes);
+        var summary404Resp = BuildHttpResponse(404, "Not Found", """{"message":"not found"}"""u8.ToArray());
+        var fullOkResp = BuildHttpResponse(200, "OK", fullBytes);
+
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var serveSummaryAs404 = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    using (var stream = client.GetStream())
+                    {
+                        var reqBuf = new byte[1024];
+                        var n = await stream.ReadAsync(reqBuf, serverCts.Token);
+                        if (n <= 0) return;
+                        var isSummary = reqBuf.AsSpan(0, n).IndexOf("/fletch/connections/summary"u8) >= 0;
+                        var payload = isSummary
+                            ? (Volatile.Read(ref serveSummaryAs404) == 0 ? summaryOkResp : summary404Resp)
+                            : fullOkResp;
+                        await stream.WriteAsync(payload, serverCts.Token);
+                        await stream.FlushAsync(serverCts.Token);
+                    }
+                });
+            }
+        });
+
+        try
+        {
+            using var api = new ClashApiClient();
+            api.Configure(port, "");
+            var conns = new ConnectionSnapshotService(api);
+
+            const int warmup = 2, runs = 7;
+
+            async Task<(double MedianMs, long AllocBytesPerCall)> MeasureAsync(Func<Task> op)
+            {
+                for (var i = 0; i < warmup; i++) await op();
+                var samples = new double[runs];
+                long totalAlloc = 0;
+                for (var i = 0; i < runs; i++)
+                {
+                    var allocBefore = GC.GetTotalAllocatedBytes(precise: true);
+                    var t0 = Stopwatch.GetTimestamp();
+                    await op();
+                    samples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                    totalAlloc += Math.Max(0, GC.GetTotalAllocatedBytes(precise: true) - allocBefore);
+                }
+                Array.Sort(samples);
+                return (Math.Round(samples[runs / 2], 3), totalAlloc / runs);
+            }
+
+            var (snapMs, snapAlloc) = await MeasureAsync(async () =>
+            {
+                conns.Invalidate();
+                var snap = await conns.GetSnapshotAsync();
+                Assert.Equal(activeCount, snap.TotalConnections);
+                Assert.Equal(expectedUp, snap.Up);
+                Assert.Equal(expectedDown, snap.Down);
+            });
+
+            var (summaryMs, summaryAlloc) = await MeasureAsync(async () =>
+            {
+                conns.Invalidate();
+                var sum = await conns.GetSummaryAsync();
+                Assert.Equal(activeCount, sum.TotalConnections);
+                Assert.Equal(expectedUp, sum.Up);
+                Assert.Equal(expectedDown, sum.Down);
+            });
+
+            Volatile.Write(ref serveSummaryAs404, 1);
+            api.ResetSessionTraffic();
+            var (fallbackMs, fallbackAlloc) = await MeasureAsync(async () =>
+            {
+                conns.Invalidate();
+                var sum = await conns.GetSummaryAsync();
+                Assert.Equal(activeCount, sum.TotalConnections);
+                Assert.Equal(expectedUp, sum.Up);
+                Assert.Equal(expectedDown, sum.Down);
+            });
+
+            _output.WriteLine(
+                $"Connections_1500Active: FullSnapshot={snapMs:0.000}ms ({snapAlloc:N0} B/call) | " +
+                $"SummaryEndpoint={summaryMs:0.000}ms ({summaryAlloc:N0} B/call, payload={summaryBytes.Length} B) | " +
+                $"StreamingFallback={fallbackMs:0.000}ms ({fallbackAlloc:N0} B/call, payload={fullBytes.Length:N0} B)");
+
+            Assert.True(summaryMs < snapMs, $"Expected GetSummaryAsync ({summaryMs}ms) < GetSnapshotAsync ({snapMs}ms)");
+            Assert.True(summaryAlloc < snapAlloc, $"Expected GetSummaryAsync alloc ({summaryAlloc}) < GetSnapshotAsync ({snapAlloc})");
+            Assert.True(fallbackAlloc < snapAlloc, $"Expected streaming fallback alloc ({fallbackAlloc}) < GetSnapshotAsync ({snapAlloc})");
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
 }

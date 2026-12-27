@@ -492,6 +492,7 @@ public sealed class HydratedSubscription : SubscriptionMetadata {
     public Dictionary<string, List<string>> ClashHosts { get; set; } = new(SC.Ordinal);
     public ProfileDnsConfig? ClashDns { get; set; }
     public string? Raw { get; set; }
+    [JI] public NodeDropDiagnostics? LastDropDiagnostics { get; set; }
     public SubscriptionPayload ToPayload(bool dnsChecked = true) => new() {
         Nodes = Nodes ?? [], PolicyGroups = PolicyGroups ?? [], ClashRules = ClashRules ?? [],
         ClashRuleProviders = ClashRuleProviders ?? new(SC.Ordinal), ClashProxyProviders = ClashProxyProviders ?? new(SC.Ordinal),
@@ -569,6 +570,7 @@ public sealed class ProfileUpdateSummary {
     public int NodesAfter { get; set; }
     public int NodesAdded { get; set; }
     public int NodesRemoved { get; set; }
+    public NodeDropDiagnostics? DropDiagnostics { get; set; }
 }
 public sealed class BackupDocument {
     public string Kind { get; set; } = "dart-network-control-backup";

@@ -37,6 +37,7 @@ public sealed class BuiltCoreConfig {
     public int IncompatibleNodes { get; init; }
     public int GeneratedRules { get; init; }
     public IReadOnlyList<string> IncompatibleReasons { get; init; } = [];
+    public NodeDropDiagnostics? DropDiagnostics { get; init; }
     public IReadOnlyList<string> Rules { get; init; } = [];
     public IReadOnlyList<PolicyGroup> ExpandedGroups { get; init; } = [];
     public IReadOnlyDictionary<string, string> EffectiveOverrides { get; init; } = new Dictionary<string, string>(SC.Ordinal);
@@ -492,14 +493,20 @@ public static partial class CoreConfigBuilder {
         var s = options.Settings;
         var cands = new List<(ProxyNode Node, string EffectiveName, string? Dialer)>(profile.Nodes.Count);
         int dropped = 0, incompat = 0;
+        var dropDiag = new NodeDropDiagnostics { Source = "activation" };
         HashSet<string> incompatReasons = new(OrdCmp), used = new(profile.Nodes.Count, OrdCmp);
         Dictionary<string, int> nextSfx = new(profile.Nodes.Count, OrdCmp);
-        foreach (var n in profile.Nodes) {
+        for (var i = 0; i < profile.Nodes.Count; i++) {
+            var n = profile.Nodes[i];
             if (!IsNodeSupported(n, out var r, options.SupportsHalo)) {
                 dropped++; incompat++;
+                var reasonCode = string.IsNullOrEmpty(r) ? "unsupported" : r;
                 if (!string.IsNullOrEmpty(r)) incompatReasons.Add(r);
-            } else if (!CanEmitNode(n)) dropped++;
-            else {
+                dropDiag.Record(i + 1, string.IsNullOrWhiteSpace(n.Name) ? $"{n.Server}:{n.Port}" : n.Name, reasonCode);
+            } else if (!CanEmitNode(n)) {
+                dropped++;
+                dropDiag.Record(i + 1, string.IsNullOrWhiteSpace(n.Name) ? $"{n.Server}:{n.Port}" : n.Name, "unemittable-node");
+            } else {
                 var effName = AllocateUniqueNodeName(string.IsNullOrWhiteSpace(n.Name) ? "node" : n.Name, used, nextSfx);
                 cands.Add((n, effName, ExtractDialerProxy(n)));
             }
@@ -532,6 +539,7 @@ public static partial class CoreConfigBuilder {
             } else {
                 dropped++; incompat++;
                 incompatReasons.Add("dialer-proxy-invalid");
+                dropDiag.Record(cands.IndexOf(c) + 1, c.EffectiveName, "dialer-proxy-invalid");
             }
         }
         var proxyNames = entries.Select(static e => e.EffectiveName).ToList();
@@ -656,6 +664,7 @@ public static partial class CoreConfigBuilder {
         return new() {
             Yaml = new string(buf.WrittenSpan), GeneratedNodes = entries.Count, DroppedNodes = dropped,
             IncompatibleNodes = incompat, IncompatibleReasons = [.. incompatReasons.OrderBy(static r => r, OrdCmp)],
+            DropDiagnostics = dropDiag.HasDrops ? dropDiag : null,
             GeneratedRules = rules.Count, Rules = rules, ExpandedGroups = sourceGroups,
             EffectiveOverrides = routing.EffectiveOverrides, LocalNodeTakeover = localTakeover
         };

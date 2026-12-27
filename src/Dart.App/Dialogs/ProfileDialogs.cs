@@ -78,14 +78,18 @@ public static partial class AppDialogs {
                 var willApplyLive = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
                 try {
                     var upd = await ctrl.SaveRawSubscriptionContentAsync(profileId, edited, expectedConfigHash: expectedHash);
-                    ctrl.RaiseToast(willApplyLive
+                    var dropSuffix = upd.LastDropDiagnostics is { HasDrops: true } diag
+                        ? L(en, $" Skipped {diag.SkippedCount} entry(ies) ({diag.FormatReasonSummary(true)}).",
+                            $" 已跳过 {diag.SkippedCount} 条（{diag.FormatReasonSummary(false)}）。")
+                        : "";
+                    ctrl.RaiseToast((willApplyLive
                         ? L(en, $"Saved and applied to running core ({upd.NodeCount} nodes)",
                             $"已保存并应用到运行中的内核（{upd.NodeCount} 个节点）")
                         : !ctrl.Core.IsRunning
                             ? L(en, $"Configuration saved ({upd.NodeCount} nodes); core is stopped, takes effect on next start.",
                                 $"配置已保存（{upd.NodeCount} 个节点），内核停止中，下次启动后生效。")
                             : L(en, $"Configuration saved ({upd.NodeCount} nodes); takes effect when this profile is activated.",
-                                $"配置已保存（{upd.NodeCount} 个节点），启用该配置后生效。"), false);
+                                $"配置已保存（{upd.NodeCount} 个节点），启用该配置后生效。")) + dropSuffix, false);
                     return null;
                 } catch (ProfileVersionConflictException ex) {
                     expectedHash = ctrl.Store.GetSubscriptionMetadata(profileId)?.ConfigHash; return ex.Message;

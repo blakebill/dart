@@ -19,22 +19,26 @@ public sealed class ProfileActivationService : MutationServiceBase {
     private readonly RecoveryCoordinator _recovery;
     private readonly RuntimeService _runtime;
     private readonly ConfigApplyTracker _applyTracker;
+    private readonly Action<string, NodeDropDiagnostics?>? _recordProfileDropDiagnostics;
+
+    public ProfileActivationResult? LastActivationResult { get; private set; }
 
     public ProfileActivationService(
         AppStore store, CoreManager core, TransactionJournal transactions,
         RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker)
-        : this(store, core, transactions, recovery, runtime, applyTracker, null) { }
+        : this(store, core, transactions, recovery, runtime, applyTracker, null, null) { }
 
     internal ProfileActivationService(
         AppStore store, CoreManager core, TransactionJournal transactions,
         RecoveryCoordinator recovery, RuntimeService runtime, ConfigApplyTracker applyTracker,
-        IMutationServiceHost? host) : base(host) {
+        IMutationServiceHost? host, Action<string, NodeDropDiagnostics?>? recordProfileDropDiagnostics = null) : base(host) {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _core = core ?? throw new ArgumentNullException(nameof(core));
         _transactions = transactions ?? throw new ArgumentNullException(nameof(transactions));
         _recovery = recovery ?? throw new ArgumentNullException(nameof(recovery));
         _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
         _applyTracker = applyTracker ?? throw new ArgumentNullException(nameof(applyTracker));
+        _recordProfileDropDiagnostics = recordProfileDropDiagnostics;
     }
 
     private AppSettings Cfg => _store.GetSettings();
@@ -280,20 +284,44 @@ public sealed class ProfileActivationService : MutationServiceBase {
         } finally { txScope.Dispose(); }
     }
 
-    public async Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) {
+    public Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) =>
+        ActivateSubscriptionWithResultAsync(id, ct);
+
+    private ProfileActivationResult InspectProfileCompatibilitySafe(string id) {
+        try {
+            var snap = _store.CaptureConfigBuildSnapshot();
+            var target = Eq(snap.ActiveSub?.Id, id) ? snap.ActiveSub : _store.GetSubscription(id);
+            if (target == null) return new() { ProfileId = id };
+            var eff = BuildEffectiveProfile(target, snap.EnabledCustomNodes);
+            if (eff == null) return new() { ProfileId = id };
+            var built = BuildConfigCore(eff, snap.Settings, snap.SelectedNode, snap.LocalRules, snap.EnabledCustomRuleSets);
+            return ProfileActivationResult.FromBuilt(id, built);
+        } catch {
+            return new() { ProfileId = id };
+        }
+    }
+
+    public async Task<ProfileActivationResult> ActivateSubscriptionWithResultAsync(string id, CancellationToken ct = default) {
         _ = _store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
+        ProfileActivationResult result = new() { ProfileId = id };
         await CA(_runtime.RunLifecycleAsync(async opCt => {
             var (txId, sw) = (BeginTxLog("ActivateProfile", id), Stopwatch.StartNew());
             _ = _store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
             var (prevId, prevPin, wasRun, wasSys) = (
                 _store.ActiveSubId, _store.GetNodeOverride(), _runtime.ActiveOrIntended, _runtime.HasSystemProxy);
             if (Eq(prevId, id)) {
+                result = InspectProfileCompatibilitySafe(id);
+                LastActivationResult = result;
+                if (result.HasDrops) _recordProfileDropDiagnostics?.Invoke(id, result.DropDiagnostics);
                 EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
                 return;
             }
             if (!wasRun) {
                 _store.CommitProfileActivation(id);
                 await CA(_runtime.CancelAuxLanesAsync());
+                result = InspectProfileCompatibilitySafe(id);
+                LastActivationResult = result;
+                if (result.HasDrops) _recordProfileDropDiagnostics?.Invoke(id, result.DropDiagnostics);
                 MarkSavedPendingStartIfStopped();
                 RaiseStateChanged();
                 EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
@@ -323,7 +351,11 @@ public sealed class ProfileActivationService : MutationServiceBase {
                     _store.SetNodeOverride(prevPin);
                 },
                 opCt));
+            result = ProfileActivationResult.FromBuilt(id, prepB.Built);
+            LastActivationResult = result;
+            if (result.HasDrops) _recordProfileDropDiagnostics?.Invoke(id, result.DropDiagnostics);
         }, ct));
+        return result;
     }
 
     public async Task DeactivateSubscriptionAsync(CancellationToken ct = default) {

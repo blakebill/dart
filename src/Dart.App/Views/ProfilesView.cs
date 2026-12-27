@@ -23,9 +23,13 @@ namespace Dart.App.Views;
 
 [Bindable]
 public sealed partial class ProfilesView : ShellPageBase {
+    private sealed record DropBannerState(
+        string? ProfileId, string TitleEn, string TitleZh, string MessageEn, string MessageZh,
+        NodeDropDiagnostics Diagnostics, bool OfferConfigPreview);
     private bool _compact, _isAdding, _isDropping;
     private string _activeSubTab = "local";
     private int _lastLocalHash, _lastCardsHash;
+    private DropBannerState? _dropBanner;
     private Action<UIElement, int, bool> _navigateSubTab = null!;
     private Action<string[]?, string?> _syncTabBar = null!;
     private readonly HashSet<string> _updatingSubIds = new(StringComparer.Ordinal),
@@ -33,7 +37,8 @@ public sealed partial class ProfilesView : ShellPageBase {
     private readonly BadgeSlot _listCountBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly StackPanel _localCardsStack = new() { Spacing = 6 }, _cardsStack = new() { Spacing = 6 };
     private readonly StackPanel _remotePane = new() { Spacing = 8, AllowDrop = true, Background = TransparentBrush };
-    private Button _addLocalBtn = null!, _mainCfgBtn = null!;
+    private InfoBar _dropWarningBar = null!;
+    private Button _addLocalBtn = null!, _mainCfgBtn = null!, _dropDetailsBtn = null!;
     private TextBlock _addLocalLabel = null!, _mainCfgLabel = null!, _addLabel = null!;
     private TextBox _nameInput = null!, _urlInput = null!;
     private Grid _addForm = null!;
@@ -70,7 +75,28 @@ public sealed partial class ProfilesView : ShellPageBase {
         _mainCfgBtn = Id(Act("\uE943", "M", out _mainCfgLabel), "ProfilesMainConfigButton");
         OnClickSafe(_mainCfgBtn, async () => { await AD.ShowMainConfigEditorDialogAsync(XamlRoot, Ctrl); Refresh(); });
         _addLocalBtn = Id(Act("\uE710", "N", out _addLocalLabel, true), "ProfilesAddLocalNodeButton");
-        OnClickSafe(_addLocalBtn, async () => { if (await AD.ShowCustomNodeDialogAsync(XamlRoot, Ctrl)) Refresh(); });
+        OnClickSafe(_addLocalBtn, async () => {
+            var prevCustomDiag = Ctrl.LastCustomImportDiagnostics;
+            if (await AD.ShowCustomNodeDialogAsync(XamlRoot, Ctrl)) {
+                if (Ctrl.LastCustomImportDiagnostics is { HasDrops: true } customDiag && !ReferenceEquals(customDiag, prevCustomDiag)) {
+                    ShowDropBanner(new(null,
+                        "Imported local nodes with skipped entries",
+                        "已导入本地节点，部分条目已跳过",
+                        $"Skipped {customDiag.SkippedCount} entry(ies) ({customDiag.FormatReasonSummary(true)}).",
+                        $"已跳过 {customDiag.SkippedCount} 条无效或暂不支持的条目（{customDiag.FormatReasonSummary(false)}）。",
+                        customDiag, OfferConfigPreview: false));
+                }
+                Refresh();
+            }
+        });
+        _dropWarningBar = MakeInfoBar(InfoBarSeverity.Warning, closable: true);
+        _dropDetailsBtn = MakeBtn("", 12);
+        OnClickSafe(_dropDetailsBtn, async () => {
+            if (_dropBanner is { } b)
+                await AD.ShowDropDiagnosticsDialogAsync(XamlRoot, Ctrl, L(b.TitleEn, b.TitleZh), b.Diagnostics, b.OfferConfigPreview);
+        });
+        _dropWarningBar.ActionButton = _dropDetailsBtn;
+        _dropWarningBar.Closed += (_, _) => { _dropBanner = null; SetVis(_dropWarningBar, false); };
         var (topHeader, applyHeaderW) = CreateReflowCommandHeader(
             tabBar, _listCountBadge, HStack(8, _mainCfgBtn, _addLocalBtn), 680);
         OnWidth(applyHeaderW);
@@ -90,8 +116,10 @@ public sealed partial class ProfilesView : ShellPageBase {
             if (_isAdding || _isDropping) return;
             (_isAdding, _addLabel.Text) = (true, T("subs.fetching"));
             await RunSafe(async () => {
-                await Ctrl.AddSubscriptionAsync(_nameInput.Text, _urlInput.Text);
-                _nameInput.Text = _urlInput.Text = ""; Refresh();
+                var saved = await Ctrl.AddSubscriptionAsync(_nameInput.Text, _urlInput.Text);
+                _nameInput.Text = _urlInput.Text = "";
+                HandleImportResult(saved, showCleanToast: false);
+                Refresh();
             }, addBtn, addRing, addIcon);
             (_isAdding, _addLabel.Text) = (false, T("subs.addBtn"));
         };
@@ -110,6 +138,7 @@ public sealed partial class ProfilesView : ShellPageBase {
             SetTip(openFileBtn, en ? "Import local YAML/text profile (Alt+O)" : "导入本地 YAML / 文本配置 (Alt+O)");
             _addLabel.Text = _isAdding ? T("subs.fetching") : T("subs.addBtn");
             SetTip(addBtn, $"{T("subs.addBtn")} (Alt+A)");
+            RenderDropBanner(en);
         });
         _formButtonsRow = Align(HStack(8, pasteBtn, openFileBtn, addBtn), HAlign.Right);
         _addForm = new() { ColumnSpacing = 8, RowSpacing = 8, Children = { _nameInput, _urlInput, _formButtonsRow } };
@@ -117,7 +146,7 @@ public sealed partial class ProfilesView : ShellPageBase {
         _remotePane.DragOver += OnRootDragOver; _remotePane.Drop += OnRootDrop;
         var (subTabFrame, nav) = CreateSubTabFrame(_localCardsStack, 0);
         _navigateSubTab = nav;
-        Content = VStack(8, MakePanel(topHeader, new(10, 4, 10, 4)), subTabFrame);
+        Content = VStack(8, MakePanel(topHeader, new(10, 4, 10, 4)), _dropWarningBar, subTabFrame);
     }
 
     protected override void OnResponsiveWidthChanged(double width, bool force) {
@@ -152,8 +181,10 @@ public sealed partial class ProfilesView : ShellPageBase {
             if (badStorage) Toast("Unsupported file dropped.", "不支持所拖放的项目类型。", true);
             else if (paths is { Count: > 0 }) foreach (var p in paths) await ImportLocalFileAsync(p);
             else if (!string.IsNullOrEmpty(text)) {
-                await Ctrl.AddSubscriptionAsync(_nameInput.Text, text);
-                _nameInput.Text = ""; Refresh();
+                var saved = await Ctrl.AddSubscriptionAsync(_nameInput.Text, text);
+                _nameInput.Text = "";
+                HandleImportResult(saved, showCleanToast: false);
+                Refresh();
             }
         } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { _isDropping = false; }
     }
@@ -165,9 +196,89 @@ public sealed partial class ProfilesView : ShellPageBase {
                 throw new InvalidDataException(L("Profile file exceeds the 32 MB limit.", "配置文件超过 32 MB 大小限制。"));
             var name = !string.IsNullOrWhiteSpace(_nameInput.Text) ? _nameInput.Text.Trim() : Path.GetFileNameWithoutExtension(filePath);
             var saved = await Ctrl.AddSubscriptionAsync(name, await File.ReadAllTextAsync(filePath));
-            _nameInput.Text = ""; Refresh();
-            Toast($"Imported '{saved.Name}' ({saved.NodeCount} nodes).", $"已导入本地配置「{saved.Name}」（{saved.NodeCount} 个节点）。");
+            _nameInput.Text = "";
+            HandleImportResult(saved, showCleanToast: true);
+            Refresh();
         } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); }
+    }
+
+    private void ShowDropBanner(DropBannerState? state) {
+        _dropBanner = state;
+        RenderDropBanner(IsEn);
+    }
+
+    private void ClearDropBanner(string? profileId = null) {
+        if (profileId == null || string.Equals(_dropBanner?.ProfileId, profileId, StringComparison.Ordinal)) {
+            _dropBanner = null;
+            RenderDropBanner(IsEn);
+        }
+    }
+
+    private void RenderDropBanner(bool en) {
+        if (_dropWarningBar == null) return;
+        if (_dropBanner == null) {
+            _dropWarningBar.IsOpen = false;
+            SetVis(_dropWarningBar, false);
+            return;
+        }
+        _dropWarningBar.Title = en ? _dropBanner.TitleEn : _dropBanner.TitleZh;
+        _dropWarningBar.Message = en ? _dropBanner.MessageEn : _dropBanner.MessageZh;
+        _dropDetailsBtn.Content = en ? "View Details" : "查看详情";
+        _dropWarningBar.IsOpen = true;
+        SetVis(_dropWarningBar, true);
+    }
+
+    private void HandleImportResult(HydratedSubscription saved, bool showCleanToast) {
+        if (saved.LastDropDiagnostics is { HasDrops: true } diag) {
+            ShowDropBanner(new(saved.Id,
+                $"Imported '{saved.Name}' with skipped entries",
+                $"已导入「{saved.Name}」，部分条目已跳过",
+                $"Kept {saved.NodeCount} node(s), skipped {diag.SkippedCount} ({diag.FormatReasonSummary(true)}).",
+                $"已保留 {saved.NodeCount} 个节点，跳过 {diag.SkippedCount} 条（{diag.FormatReasonSummary(false)}）。",
+                diag, OfferConfigPreview: false));
+            if (showCleanToast) {
+                Toast($"Imported '{saved.Name}' ({saved.NodeCount} nodes; {diag.SkippedCount} skipped).",
+                    $"已导入本地配置「{saved.Name}」（{saved.NodeCount} 个节点，跳过 {diag.SkippedCount} 条）。");
+            }
+            return;
+        }
+        ClearDropBanner(saved.Id);
+        if (showCleanToast)
+            Toast($"Imported '{saved.Name}' ({saved.NodeCount} nodes).", $"已导入本地配置「{saved.Name}」（{saved.NodeCount} 个节点）。");
+    }
+
+    private void HandleRawSaveOutcome(string subId, string subName) {
+        if (Ctrl.GetProfileDropDiagnostics(subId) is { HasDrops: true } diag) {
+            ShowDropBanner(new(subId,
+                $"Saved '{subName}' with skipped entries",
+                $"已保存「{subName}」，部分条目已跳过",
+                $"Skipped {diag.SkippedCount} entry(ies) ({diag.FormatReasonSummary(true)}).",
+                $"已跳过 {diag.SkippedCount} 条（{diag.FormatReasonSummary(false)}）。",
+                diag, OfferConfigPreview: subId == Ctrl.Store.ActiveSubId));
+        } else {
+            ClearDropBanner(subId);
+        }
+    }
+
+    private void HandleActivationResult(string subId, string subName, ProfileActivationResult res) {
+        if (!res.HasDrops) {
+            ClearDropBanner(subId);
+            return;
+        }
+        var diag = res.DropDiagnostics ?? new NodeDropDiagnostics { Source = "activation" };
+        var count = Math.Max(res.DroppedNodes, res.IncompatibleNodes);
+        var reasonEn = res.IncompatibleReasons.Count > 0
+            ? CoreConfigBuilder.FormatCompatibilityReasonSummary(res.IncompatibleReasons, true)
+            : diag.FormatReasonSummary(true);
+        var reasonZh = res.IncompatibleReasons.Count > 0
+            ? CoreConfigBuilder.FormatCompatibilityReasonSummary(res.IncompatibleReasons, false)
+            : diag.FormatReasonSummary(false);
+        ShowDropBanner(new(subId,
+            $"Activated '{subName}' with compatibility filter",
+            $"已启用「{subName}」（部分节点已过滤）",
+            $"Fletch Core skipped {count} incompatible node(s) ({reasonEn}).",
+            $"Fletch 内核已自动跳过 {count} 个不兼容节点（{reasonZh}）。",
+            diag, OfferConfigPreview: true));
     }
 
     private void Refresh() {
@@ -182,9 +293,11 @@ public sealed partial class ProfilesView : ShellPageBase {
         var hc = new HashCode();
         hc.Add(HashCode.Combine(lang, ThemeKey, activeId));
         foreach (var s in subs) {
+            var dropDiag = Ctrl.GetProfileDropDiagnostics(s.Id);
             hc.Add(HashCode.Combine(s.Id, s.Name, s.Url, s.NodeCount, s.ProviderCount, s.AutoUpdateMinutes, s.UpdatedAt, s.CanRollback));
             hc.Add(HashCode.Combine(s.MetadataRevision, s.ContentRevision, s.UpdateViaProxy, s.ConfigHash, _updatingSubIds.Contains(s.Id)));
-            hc.Add(HashCode.Combine(s.UserInfo?.Upload, s.UserInfo?.Download, s.UserInfo?.Total, s.UserInfo?.Expire));
+            hc.Add(HashCode.Combine(s.UserInfo?.Upload, s.UserInfo?.Download, s.UserInfo?.Total, s.UserInfo?.Expire,
+                dropDiag?.SkippedCount ?? 0, dropDiag?.Source ?? ""));
         }
         SyncStaticList(_cardsStack, subs, hc.ToHashCode(), ref _lastCardsHash,
             en ? "No remote subscriptions saved yet. Import a subscription URL or drop a file above."
@@ -192,10 +305,17 @@ public sealed partial class ProfilesView : ShellPageBase {
     }
     private UIElement BuildSubscriptionCard(SubscriptionMetadata sub, string activeId, string lang, bool en) {
         var (isActive, subId) = (sub.Id == activeId, sub.Id);
+        var dropDiag = Ctrl.GetProfileDropDiagnostics(subId);
         var chip = MakeIconChip(isActive ? "\uE73E" : "\uE8B7", isActive ? StatusGreen : AccentBlue, 32, 15, 6);
         var (daysLeft, used, total, track) = BuildQuotaAndExpiryElements(sub.UserInfo, $"{sub.Name} {(en ? "quota usage" : "流量使用率")}", 400);
+        FrameworkElement? dropBadge = null;
+        if (dropDiag is { HasDrops: true }) {
+            dropBadge = MakeBadge(en ? $"{dropDiag.SkippedCount} skipped" : $"跳过 {dropDiag.SkippedCount}", "warn");
+            SetTip(dropBadge, dropDiag.FormatReasonSummary(en));
+        }
         var subBadges = HStack(6, isActive ? MakeBadge(I18n.T("subs.active", lang), "pass") : null,
             MakeBadge(en ? $"{sub.NodeCount} nodes" : $"{sub.NodeCount} 节点", "accent"),
+            dropBadge,
             sub.ProviderCount > 0 ? MakeBadge(en ? $"{sub.ProviderCount} providers" : $"{sub.ProviderCount} 代理集", "teal") : null,
             sub.AutoUpdateMinutes > 0 ? MakeBadge(en ? $"Auto {sub.AutoUpdateMinutes}m" : "自动更新", "indigo") : null,
             daysLeft is { } d ? MakeBadge(d < 0 ? (en ? "Expired" : "已过期") : (en ? $"{d}d left" : $"剩余 {d} 天"),
@@ -209,7 +329,9 @@ public sealed partial class ProfilesView : ShellPageBase {
             : MakeBtn(I18n.T("subs.enable", lang), 13, accent: true, minWidth: 76, padding: new(14, 0, 14, 0));
         OnClickSafe(actionBtn, async () => {
             if (!isActive) {
-                await Ctrl.ActivateSubscriptionAsync(subId); Refresh();
+                var actRes = await Ctrl.ActivateSubscriptionWithResultAsync(subId);
+                HandleActivationResult(subId, sub.Name, actRes);
+                Refresh();
                 return;
             }
             var hadLocal = Ctrl.Store.HasEnabledCustomNodes();
@@ -226,8 +348,16 @@ public sealed partial class ProfilesView : ShellPageBase {
             }),
             MakeAsyncMenuItem(I18n.T("subs.editRaw", lang), "\uE943", Ctrl, async () => {
                 if (Ctrl.Store.GetSubscriptionMetadata(subId) == null) { Refresh(); return; }
-                if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh();
+                if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) {
+                    HandleRawSaveOutcome(subId, sub.Name);
+                    Refresh();
+                }
             }),
+            dropDiag is { HasDrops: true } ? MakeAsyncMenuItem(
+                en ? $"Skipped Details ({dropDiag.SkippedCount})" : $"跳过详情（{dropDiag.SkippedCount}）", "\uE7BA", Ctrl, async () => {
+                    await AD.ShowDropDiagnosticsDialogAsync(XamlRoot, Ctrl,
+                        en ? $"Skipped Entries · {sub.Name}" : $"跳过明细 · {sub.Name}", dropDiag, isActive);
+                }) : null,
             sub.CanRollback ? MakeAsyncMenuItem(I18n.T("subs.rollback", lang), "\uE7A7", Ctrl, async () => {
                 if (Ctrl.Store.GetSubscriptionMetadata(subId) is not { } latest) { Refresh(); return; }
                 var ok = await AD.ShowDeleteConfirmDialogAsync(XamlRoot,
@@ -267,14 +397,31 @@ public sealed partial class ProfilesView : ShellPageBase {
     private async Task OnSubscriptionPrimaryActionAsync(string subId, Control btn, ProgressRing ring, FontIcon icon) {
         if (Ctrl.Store.GetSubscriptionMetadata(subId) is not { } latest) { Refresh(); return; }
         if (string.IsNullOrWhiteSpace(latest.Url)) {
-            await RunSafe(async () => { if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh(); });
+            await RunSafe(async () => {
+                if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) {
+                    HandleRawSaveOutcome(subId, latest.Name);
+                    Refresh();
+                }
+            });
             return;
         }
         if (!_updatingSubIds.Add(subId)) return;
         await RunSafe(async () => {
             var sum = await Ctrl.RefreshSubscriptionAsync(subId);
-            Toast($"Updated ({sum.NodesAfter} nodes, +{sum.NodesAdded}/-{sum.NodesRemoved})",
-                $"已更新（共 {sum.NodesAfter} 个节点，+{sum.NodesAdded} / -{sum.NodesRemoved}）");
+            if (sum.DropDiagnostics is { HasDrops: true } diag) {
+                ShowDropBanner(new(subId,
+                    $"Refreshed '{latest.Name}' with skipped entries",
+                    $"已更新「{latest.Name}」，部分条目已跳过",
+                    $"Updated to {sum.NodesAfter} node(s) (+{sum.NodesAdded}/-{sum.NodesRemoved}); skipped {diag.SkippedCount} ({diag.FormatReasonSummary(true)}).",
+                    $"已更新为 {sum.NodesAfter} 个节点（+{sum.NodesAdded} / -{sum.NodesRemoved}），跳过 {diag.SkippedCount} 条（{diag.FormatReasonSummary(false)}）。",
+                    diag, OfferConfigPreview: subId == Ctrl.Store.ActiveSubId));
+                Toast($"Updated ({sum.NodesAfter} nodes, +{sum.NodesAdded}/-{sum.NodesRemoved}; {diag.SkippedCount} skipped)",
+                    $"已更新（共 {sum.NodesAfter} 个节点，+{sum.NodesAdded} / -{sum.NodesRemoved}，跳过 {diag.SkippedCount} 条）");
+            } else {
+                ClearDropBanner(subId);
+                Toast($"Updated ({sum.NodesAfter} nodes, +{sum.NodesAdded}/-{sum.NodesRemoved})",
+                    $"已更新（共 {sum.NodesAfter} 个节点，+{sum.NodesAdded} / -{sum.NodesRemoved}）");
+            }
         }, btn, ring, icon);
         _updatingSubIds.Remove(subId); Refresh();
     }

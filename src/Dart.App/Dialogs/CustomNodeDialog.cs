@@ -269,9 +269,17 @@ public static partial class AppDialogs {
             if (isBatchMode) {
                 var defProto = batchProtoCombo != null ? SelectedComboTag(batchProtoCombo, "socks5") : "socks5";
                 var batchDialer = batchDialerCombo != null ? TrimOrNull(SelectedComboTag(batchDialerCombo, "")) : null;
-                var imported = await ctrl.ImportCustomNodesAsync(batchBox?.Text ?? "", defProto, batchDialer); saved = true;
-                if (!IsApplyPending(ctrl))
-                    ctrl.RaiseToast(T($"Imported {imported.Count} local node(s).", $"已导入 {imported.Count} 个本地节点。"), false);
+                var res = await ctrl.ImportCustomNodesWithDiagnosticsAsync(batchBox?.Text ?? "", defProto, batchDialer); saved = true;
+                if (!IsApplyPending(ctrl)) {
+                    if (res.Diagnostics.HasDrops) {
+                        var reasons = res.Diagnostics.FormatReasonSummary(en);
+                        ctrl.RaiseToast(T(
+                            $"Imported {res.Imported.Count} local node(s); skipped {res.Diagnostics.SkippedCount} ({reasons}).",
+                            $"已导入 {res.Imported.Count} 个本地节点，跳过 {res.Diagnostics.SkippedCount} 条（{reasons}）。"), false);
+                    } else {
+                        ctrl.RaiseToast(T($"Imported {res.Imported.Count} local node(s).", $"已导入 {res.Imported.Count} 个本地节点。"), false);
+                    }
+                }
                 return;
             }
             string name = RequireTrimmed(nameBox, en, "Please enter a node name.", "请填写节点名称。"),

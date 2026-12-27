@@ -23,6 +23,8 @@ public sealed class SubscriptionNodeServiceHooks {
     public Func<CancellationToken, Task> RestartCoreIfRunningAsync { get; init; } = static _ => Task.CompletedTask;
     public Action<bool>? TrimIfDeepSleep { get; init; }
     public Func<string, int, CancellationToken, int, Task<FetchedSubscriptionResult>>? FetchSubscriptionAsync { get; init; }
+    public Action<string, NodeDropDiagnostics?>? RecordProfileDropDiagnostics { get; init; }
+    public Action<NodeDropDiagnostics?>? RecordCustomImportDiagnostics { get; init; }
 }
 
 public sealed class SubscriptionNodeService(
@@ -87,14 +89,19 @@ public sealed class SubscriptionNodeService(
         return saved;
     }
     public async Task<List<CustomNodeRecord>> ImportCustomNodesAsync(
+        string rawText, string defaultHostPortProto = "socks5", string? dialerProxy = null, CancellationToken ct = default) =>
+        (await CA(ImportCustomNodesWithDiagnosticsAsync(rawText, defaultHostPortProto, dialerProxy, ct))).Imported;
+
+    public async Task<CustomNodeImportResult> ImportCustomNodesWithDiagnosticsAsync(
         string rawText, string defaultHostPortProto = "socks5", string? dialerProxy = null, CancellationToken ct = default) {
-        var parsed = ShareLinkParser.ParseCustomNodeBatchInput(rawText, defaultHostPortProto);
+        var (parsed, diag) = ShareLinkParser.ParseCustomNodeBatchInputWithDiagnostics(rawText, defaultHostPortProto);
         if (parsed.Count == 0) throw new InvalidDataException(
             Msg("No valid share links or proxy endpoints found.", "未能识别有效的节点分享链接或代理地址。"));
         if (!Blank(dialerProxy)) foreach (var n in parsed) if (Blank(n.DialerProxy)) n.DialerProxy = dialerProxy.Trim();
         var saved = _store.SaveCustomNodesBatch(parsed);
+        _hooks.RecordCustomImportDiagnostics?.Invoke(diag.HasDrops ? diag.Clone("custom-import") : null);
         await CA(_hooks.CommitMutationAsync(true, ct, false));
-        return saved;
+        return new() { Imported = saved, Diagnostics = diag };
     }
     public async Task<bool> RemoveCustomNodeAsync(string id, CancellationToken ct = default) {
         var ex = _store.GetCustomNode(id);
@@ -131,6 +138,9 @@ public sealed class SubscriptionNodeService(
         }
         var sub = new HydratedSubscription { Id = Guid.NewGuid().ToString(), Name = name, Url = url, UserInfo = userInfo };
         var saved = _store.SaveSubscription(ApplyParsed(sub, parsed, raw, NowMs()), true);
+        var dropDiag = parsed.Diagnostics.HasDrops ? parsed.Diagnostics.Clone("import") : null;
+        saved.LastDropDiagnostics = dropDiag;
+        _hooks.RecordProfileDropDiagnostics?.Invoke(saved.Id, dropDiag);
         MarkSavedPendingStartIfStopped();
         RaiseStateChanged();
         return saved;
@@ -205,6 +215,7 @@ public sealed class SubscriptionNodeService(
         var (wasActive, removed) = (Eq(_store.ActiveSubId, id), _store.RemoveSubscription(id));
         CancelSubscriptionRefreshes(id);
         _history.Remove(id);
+        _hooks.RecordProfileDropDiagnostics?.Invoke(id, null);
         if (!removed) return false;
         if (wasActive && _runtime.ActiveOrIntended) {
             if (EffectiveActiveProfileId != null) await CA(_hooks.RestartCoreIfRunningAsync(ct));
@@ -249,6 +260,8 @@ public sealed class SubscriptionNodeService(
                 };
             }
             var summary = ModelFingerprints.ComputeUpdateSummary(prev!, saved!);
+            var dropDiag = fetched.Parsed.Diagnostics.HasDrops ? fetched.Parsed.Diagnostics.Clone("refresh") : null;
+            summary.DropDiagnostics = dropDiag;
             var affectsRuntime = Eq(_store.ActiveSubId, id);
             var expectedGen = saved!.ObjectGeneration;
             var expectedRev = saved.ContentRevision;
@@ -257,10 +270,12 @@ public sealed class SubscriptionNodeService(
                 affectsRuntime,
                 () => _store.TryRollbackSubscriptionContent(id, expectedGen, expectedRev, rollback, out _),
                 OnApplied: () => {
+                    _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
                     if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedGen)
                         _history.Save(rollback);
                 },
                 OnCommittedWithoutReload: () => {
+                    _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
                     if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedGen
                         && m.ContentRevision == expectedRev)
                         _history.Save(rollback);
@@ -268,6 +283,7 @@ public sealed class SubscriptionNodeService(
             if (applyImmediately) {
                 var wasRun = affectsRuntime && _runtime.ActiveOrIntended;
                 await CA(ApplySubMutationOrRollbackAsync(id, expectedGen, expectedRev, rollback, wasRun, rct));
+                _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
             }
             EndTxLog(txId, "RefreshSubscription", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
             return (summary, mutation);
@@ -295,6 +311,7 @@ public sealed class SubscriptionNodeService(
             var norm = SubscriptionService.NormalizeEditorLineEndings(rawContent);
             var parsed = await CA(Task.Run(() => SubscriptionService.ParseContent(norm), ct));
             RequireNodesOrProviders(parsed, "Edited content contains no supported nodes or proxy-providers.");
+            var dropDiag = parsed.Diagnostics.HasDrops ? parsed.Diagnostics.Clone("raw-save") : null;
             var meta = _store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
             if (expectedConfigHash != null && !Eq(meta.ConfigHash, expectedConfigHash)) throw NewVersionConflict(id);
             HydratedSubscription BuildCandidate(SubscriptionMetadata m) {
@@ -316,9 +333,11 @@ public sealed class SubscriptionNodeService(
                         if (!_store.TryRestoreSubscriptionContent(id, cand, out var p0, out var s0, replaceUserInfo: false))
                             throw new KeyNotFoundException("Subscription not found.");
                         if (p0 != null) Try(() => _history.Save(p0));
+                        _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
                         MarkSavedPendingStartIfStopped();
                         RaiseStateChanged();
-                        return s0!;
+                        s0!.LastDropDiagnostics = dropDiag;
+                        return s0;
                     }
                     var act = _activation ?? throw new InvalidOperationException("ProfileActivationService is not configured.");
                     var prepCand = await CA(act.BuildPreparedApplyAsync(
@@ -353,8 +372,10 @@ public sealed class SubscriptionNodeService(
                                 $"Superseded by verified raw save of '{id}'.", Log);
                             await CA(ConfirmAppliedTicketAsync(appliedTicket, true, opCt));
                             if (prev != null) Try(() => _history.Save(prev));
+                            _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
                             RaiseStateChanged();
-                            return saved!;
+                            saved!.LastDropDiagnostics = dropDiag;
+                            return saved;
                         } catch (Exception commitEx) {
                             if (!_runtime.ShuttingDown) {
                                 Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
@@ -376,10 +397,12 @@ public sealed class SubscriptionNodeService(
             if (!_store.TryRestoreSubscriptionContent(id, next, out var prevStopped, out var savedStopped, replaceUserInfo: false))
                 throw new KeyNotFoundException("Subscription not found.");
             if (prevStopped != null) Try(() => _history.Save(prevStopped));
+            _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
             if (!_runtime.ActiveOrIntended) MarkSavedPendingStartIfStopped();
             RaiseStateChanged();
             EndTxLog(txId, "SaveRawSubscription", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
-            return savedStopped!;
+            savedStopped!.LastDropDiagnostics = dropDiag;
+            return savedStopped;
         } catch (Exception ex) {
             EndTxLog(txId, "SaveRawSubscription",
                 ex is OperationRecoveryException ore ? ore.Status
@@ -407,6 +430,7 @@ public sealed class SubscriptionNodeService(
                 throw new KeyNotFoundException("Subscription not found.");
             var wasRun = Eq(_store.ActiveSubId, id) && _runtime.ActiveOrIntended;
             await CA(ApplySubMutationOrRollbackAsync(id, saved!.ObjectGeneration, saved.ContentRevision, cur!, wasRun, ct));
+            _hooks.RecordProfileDropDiagnostics?.Invoke(id, null);
             EndTxLog(txId, "RollbackSubscription", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
         } catch (Exception ex) {
             EndTxLog(txId, "RollbackSubscription",

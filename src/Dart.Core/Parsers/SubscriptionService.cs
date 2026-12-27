@@ -10,7 +10,8 @@ using SC = System.StringComparer;
 namespace Dart.Core.Parsers;
 
 public sealed class ParsedSubscriptionResult {
-    public string Format { get; init; } = "unknown"; public List<ProxyNode> Nodes { get; init; } = [];
+    public string Format { get; init; } = "unknown"; public YamlDiagnostic? YamlSyntaxError { get; init; }
+    public List<ProxyNode> Nodes { get; init; } = [];
     public List<PolicyGroup> PolicyGroups { get; init; } = []; public List<string> ClashRules { get; init; } = [];
     public Dictionary<string, RuleProviderDef> ClashRuleProviders { get; init; } = new(SC.Ordinal);
     public Dictionary<string, Dictionary<string, JsonElement>> ClashProxyProviders { get; init; } = new(SC.Ordinal);
@@ -69,24 +70,42 @@ public static class SubscriptionService {
         (rawText ?? "") is var t && (t.Length >= 65_536 || Encoding.UTF8.GetByteCount(t) >= 128 * 1024)
             ? await Task.Run(() => ParseContent(t), ct).ConfigureAwait(false) : ParseContent(t);
 
+    public static bool IsNonYamlSubscriptionContent(string? rawText) {
+        if (string.IsNullOrWhiteSpace(rawText)) return false;
+        rawText = rawText.TrimStart('\uFEFF');
+        if (HasFastClashKey(rawText)) return false;
+        var hasDec = TryMaybeBase64Decode(rawText, out var dec);
+        if (hasDec && HasFastClashKey(dec)) return false;
+        var links = ShareLinkParser.ParseSubscriptionLinks(hasDec ? dec : rawText, alreadyDecoded: hasDec);
+        return links.Count > 0 || hasDec;
+    }
+
     public static ParsedSubscriptionResult ParseContent(string rawText) {
         if (string.IsNullOrWhiteSpace(rawText)) return new() { Format = "empty" };
         rawText = rawText.TrimStart('\uFEFF'); var hasDec = TryMaybeBase64Decode(rawText, out var dec);
         string[] cands = hasDec ? [rawText, dec] : [rawText]; var fast = new bool[cands.Length];
+        YamlDiagnostic? firstYamlError = null;
         static ParsedSubscriptionResult ToClash(ParsedClashDocument c) => new() {
             Format = "clash", Nodes = c.Nodes, PolicyGroups = c.PolicyGroups, ClashRules = c.Rules, ClashHosts = c.Hosts,
             ClashRuleProviders = c.RuleProviders, ClashProxyProviders = c.ProxyProviders, ClashDns = c.Dns,
             Diagnostics = c.Diagnostics
         };
-        for (var i = 0; i < cands.Length; i++)
-            if (HasFastClashKey(cands[i]) && (fast[i] = true) && ClashYamlParser.Parse(cands[i]) is { IsClash: true } cl &&
-                (cl.Nodes.Count > 0 || cl.ProxyProviders.Count > 0)) return ToClash(cl);
+        for (var i = 0; i < cands.Length; i++) {
+            if (!HasFastClashKey(cands[i])) continue;
+            fast[i] = true;
+            var cl = ClashYamlParser.Parse(cands[i]);
+            if (cl.IsClash && (cl.Nodes.Count > 0 || cl.ProxyProviders.Count > 0)) return ToClash(cl);
+            firstYamlError ??= cl.SyntaxError;
+        }
         var (links, linkDiag) = ShareLinkParser.ParseSubscriptionLinksWithDiagnostics(hasDec ? dec : rawText, alreadyDecoded: hasDec);
         if (links.Count > 0) { DeduplicateNodeNames(links); return new() { Format = "links", Nodes = links, Diagnostics = linkDiag }; }
-        for (var i = 0; i < cands.Length; i++)
-            if (!fast[i] && ClashYamlParser.Parse(cands[i]) is var c && (c.Nodes.Count > 0 || c.ProxyProviders.Count > 0))
-                return ToClash(c);
-        return new() { Format = "unknown", Diagnostics = linkDiag };
+        for (var i = 0; i < cands.Length; i++) {
+            if (fast[i]) continue;
+            var c = ClashYamlParser.Parse(cands[i]);
+            if (c.Nodes.Count > 0 || c.ProxyProviders.Count > 0) return ToClash(c);
+            firstYamlError ??= c.SyntaxError;
+        }
+        return new() { Format = "unknown", Diagnostics = linkDiag, YamlSyntaxError = firstYamlError };
     }
 
     public static async Task<FetchedSubscriptionResult> FetchSubscriptionAsync(

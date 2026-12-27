@@ -15,6 +15,7 @@ namespace Dart.Core.Parsers;
 
 public sealed class ParsedClashDocument {
     public bool IsClash { get; init; }
+    public YamlDiagnostic? SyntaxError { get; init; }
     public List<ProxyNode> Nodes { get; init; } = [];
     public List<PolicyGroup> PolicyGroups { get; init; } = [];
     public List<string> Rules { get; init; } = [];
@@ -67,10 +68,11 @@ public static class ClashYamlParser {
             hasFastProxies = false;
             if (!TryStreamParse(srcForProxies, hasFast, false, out retained, out metaDoc)
                 && (!hasFast || !TryStreamParse(yamlText, hasFast = false, false, out retained, out metaDoc))) {
-                var root = hasFast ? TryLoadRootMapping(yamlForDom) : null;
+                var root = hasFast ? TryLoadRootMapping(yamlForDom, out var _) : null;
                 if (root == null) {
                     hasFast = false;
-                    if ((root = TryLoadRootMapping(yamlText)) == null) return new();
+                    if ((root = TryLoadRootMapping(yamlText, out var yamlEx)) == null)
+                        return yamlEx != null ? new() { SyntaxError = YamlEditorSupport.FromYamlException(yamlEx, isEn: true) } : new();
                 }
                 using (var d = YamlSubsetToJsonDoc(root, static k => k is "proxies" or "proxy-providers"))
                     retained = d.RootElement.Clone();
@@ -120,7 +122,7 @@ public static class ClashYamlParser {
         if (string.IsNullOrWhiteSpace(yamlText) || !HasTopLevelHostsOrDns(yamlText)) return (new(SC.Ordinal), null);
         if (TryStreamSubsetToJsonDoc(yamlText, static k => k is "hosts" or "dns", out var sDoc))
             using (sDoc) return (ParseStringListMap(sDoc.RootElement, "hosts", 4096, 64), ParseDns(sDoc.RootElement));
-        if (TryLoadRootMapping(yamlText) is not { } root) return (new(SC.Ordinal), null);
+        if (TryLoadRootMapping(yamlText, out _) is not { } root) return (new(SC.Ordinal), null);
         using var doc = YamlSubsetToJsonDoc(root, static k => k is "hosts" or "dns");
         return (ParseStringListMap(doc.RootElement, "hosts", 4096, 64), ParseDns(doc.RootElement));
     }
@@ -475,7 +477,8 @@ public static class ClashYamlParser {
         }
     }
 
-    private static YamlMappingNode? TryLoadRootMapping(string yamlText) {
+    private static YamlMappingNode? TryLoadRootMapping(string yamlText, out YamlException? yamlError) {
+        yamlError = null;
         try {
             using var reader = new StringReader(yamlText);
             IParser p = new Parser(reader);
@@ -483,6 +486,9 @@ public static class ClashYamlParser {
             var stream = new YamlStream();
             stream.Load(p);
             return stream.Documents.Count > 0 && stream.Documents[0].RootNode is YamlMappingNode m ? m : null;
+        } catch (YamlException ex) {
+            yamlError = ex;
+            return null;
         } catch { return null; }
     }
 

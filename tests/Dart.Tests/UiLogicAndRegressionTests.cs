@@ -2003,4 +2003,49 @@ public sealed class UiLogicAndRegressionTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void DartController_RaiseToast_ErrorPersistsToGuiLogWithErrorLevel_AndSuccessDoesNot()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-toast-log-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot);
+            ctrl.Core.ClearLogs();
+
+            var received = new List<(string Message, bool IsError)>();
+            ctrl.ToastRequested += (msg, err) => received.Add((msg, err));
+
+            ctrl.RaiseToast("Saved successfully.", isError: false);
+            Assert.Empty(ctrl.Core.GetRecentLogs());
+
+            ctrl.RaiseToast("   ", isError: true);
+            Assert.Empty(ctrl.Core.GetRecentLogs());
+
+            ctrl.RaiseToast("端口 7890 已被占用", isError: true);
+            ctrl.RaiseToast("Failed to start Fletch core: port 7890 is already in use.", isError: true);
+            ctrl.RaiseToast("level=error already tagged error", isError: true);
+
+            var logs = ctrl.Core.GetRecentLogs();
+            Assert.Equal(3, logs.Count);
+            Assert.All(logs, entry => Assert.Equal("error", entry.Level));
+            Assert.Contains("端口 7890 已被占用", logs[0].Line, StringComparison.Ordinal);
+            Assert.Contains("Failed to start Fletch core: port 7890 is already in use.", logs[1].Line, StringComparison.Ordinal);
+            Assert.Equal("[gui] level=error already tagged error", logs[2].Line);
+
+            Assert.Equal(5, received.Count);
+            Assert.False(received[0].IsError);
+            Assert.True(received[2].IsError);
+            Assert.Equal("端口 7890 已被占用", received[2].Message);
+
+            Assert.Equal("level=error plain failure", DartController.FormatGuiErrorMessage("plain failure"));
+            Assert.Equal("level=error existing marker", DartController.FormatGuiErrorMessage("level=error existing marker"));
+            Assert.Equal("level=fatal crash marker", DartController.FormatGuiErrorMessage("level=fatal crash marker"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

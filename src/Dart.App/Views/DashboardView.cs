@@ -52,6 +52,7 @@ public sealed partial class DashboardView : ShellPageBase {
         _kpiQualityBadge = new() { Margin = new(0, 2, 0, 0), HorizontalAlignment = HAlign.Left };
     private readonly ProgressBar _setupInstallProgress = new() { Minimum = 0, Maximum = 100, Visibility = Collapsed };
     private readonly ProgressRing _heroPingRing = MakeProgressRing(12), _masterPowerRing = MakeProgressRing(14);
+    private ProgressRing _sysProxyRing = null!, _tunRing = null!;
     private readonly FontIcon _masterPowerIcon = FluentIcon("\uE768", 12);
     private readonly InfoBar _missingCoreBar = MakeInfoBar(InfoBarSeverity.Warning),
         _startupIssueBar = MakeInfoBar(InfoBarSeverity.Warning, open: false, closable: true),
@@ -205,18 +206,26 @@ public sealed partial class DashboardView : ShellPageBase {
         Id(_modeBar, "DashboardModeSelectorBar");
         (_modeBar.HorizontalAlignment, _modeBar.Margin) = (HAlign.Center, new(0));
         OnLoc((_, en) => SetName(_modeBar, en ? "Routing Mode" : "代理路由模式"));
-        _sysProxySwitch.Toggled += async (_, _) => await RunToggleAsync(_sysProxySwitch,
-            async want => { await Ctrl.SetSystemProxyAsync(want); return true; },
-            () => (Ctrl.Core.IsRunning && !Ctrl.Store.GetSettings().EnableTun) || _sysProxySwitch.IsOn);
-        _tunSwitch.Toggled += async (_, _) => await RunToggleAsync(_tunSwitch, want => Ctrl.SetTunModeAsync(want), () => true);
+        var (sysProxyHost, sysProxyRing) = WrapBusyControl(_sysProxySwitch, 14, 6);
+        var (tunHost, tunRing) = WrapBusyControl(_tunSwitch, 14, 6);
+        (_sysProxyRing, _tunRing) = (sysProxyRing, tunRing);
 
         _modePanel = MakePanel(_modeBar, new(6, 2, 6, 2));
-        _sysProxyCard = MakeSettingsCard("\uE774", "系统代理", "", _sysProxySwitch, out var sysTitle, out _);
-        _tunCard = MakeSettingsCard("\uEA18", "Dart TUN", "", _tunSwitch, out var tunTitle, out _);
+        _sysProxyCard = MakeSettingsCard("\uE774", "系统代理", "", sysProxyHost, out var sysTitle, out var sysDesc);
+        _tunCard = MakeSettingsCard("\uEA18", "Dart TUN", "", tunHost, out var tunTitle, out var tunDesc);
+        _sysProxySwitch.Toggled += async (_, _) => await RunToggleAsync(_sysProxySwitch, _sysProxyRing, sysDesc,
+            want => want ? L("Enabling...", "正在启用...") : L("Disabling...", "正在关闭..."),
+            async want => { await Ctrl.SetSystemProxyAsync(want); return true; },
+            () => (Ctrl.Core.IsRunning && !Ctrl.Store.GetSettings().EnableTun) || _sysProxySwitch.IsOn);
+        _tunSwitch.Toggled += async (_, _) => await RunToggleAsync(_tunSwitch, _tunRing, tunDesc,
+            want => want ? L("Setting up TUN...", "正在配置 TUN...") : L("Stopping TUN...", "正在关闭 TUN..."),
+            want => Ctrl.SetTunModeAsync(want), () => true);
         if (_sysProxyCard.Child is Grid sg) sg.ColumnDefinitions[0].MinWidth = 0;
         if (_tunCard.Child is Grid tg) tg.ColumnDefinitions[0].MinWidth = 0;
         (sysTitle.TextWrapping, sysTitle.TextTrimming) = (TextWrapping.NoWrap, TextTrimming.CharacterEllipsis);
         (tunTitle.TextWrapping, tunTitle.TextTrimming) = (TextWrapping.NoWrap, TextTrimming.CharacterEllipsis);
+        (sysDesc.TextWrapping, sysDesc.TextTrimming) = (TextWrapping.NoWrap, TextTrimming.CharacterEllipsis);
+        (tunDesc.TextWrapping, tunDesc.TextTrimming) = (TextWrapping.NoWrap, TextTrimming.CharacterEllipsis);
         _modePanel.MinHeight = _sysProxyCard.MinHeight = _tunCard.MinHeight = 42;
         _sysProxyCard.Padding = _tunCard.Padding = new(12, 4, 12, 4);
         OnLoc((lang, _) => (sysTitle.Text, tunTitle.Text) = (I18n.T("dash.sysProxy", lang), "Dart TUN"));
@@ -522,13 +531,23 @@ public sealed partial class DashboardView : ShellPageBase {
         if (IsPageActive && Eq(_lastResolvedNode, st.ResolvedNode))
             (_heroPingText.Text, _heroPingText.Foreground) = (d.HasValue ? $"{d.Value} ms" : T("nodes.timeout"), BrushOf(DelayColor(d)));
     }
-    private async Task RunToggleAsync(ToggleSwitch sw, Func<bool, Task<bool>> applyAsync, Func<bool> computeEnabled) {
+    private async Task RunToggleAsync(ToggleSwitch sw, ProgressRing ring, TextBlock statusText,
+        Func<bool, string> busyLabel, Func<bool, Task<bool>> applyAsync, Func<bool> computeEnabled) {
         if (_suppressSwitchEvents) return;
-        var want = sw.IsOn; sw.IsEnabled = false;
-        try { if (!await applyAsync(want)) SetSwitchSuppressed(sw, !want); } catch (OperationSupersededException) { } catch (TunElevationCanceledException ex) { SetSwitchSuppressed(sw, !want); Ctrl.RaiseToast(ex.Message, false); } catch (Exception ex) {
-            Ctrl.RaiseToast(ex.Message, true);
-            if (IsPageActive) await RefreshAsync(forceImmediate: true); else SetSwitchSuppressed(sw, !want);
-        } finally { sw.IsEnabled = computeEnabled(); }
+        var want = sw.IsOn;
+        SetText(statusText, busyLabel(want));
+        SetVis(statusText, true);
+        try {
+            await RunBusyControlAsync(sw, ring, async () => {
+                try { if (!await applyAsync(want)) SetSwitchSuppressed(sw, !want); } catch (OperationSupersededException) { } catch (TunElevationCanceledException ex) { SetSwitchSuppressed(sw, !want); Ctrl.RaiseToast(ex.Message, false); } catch (Exception ex) {
+                    Ctrl.RaiseToast(ex.Message, true);
+                    if (IsPageActive) await RefreshAsync(forceImmediate: true); else SetSwitchSuppressed(sw, !want);
+                }
+            }, computeEnabled);
+        } finally {
+            SetText(statusText, "");
+            SetVis(statusText, false);
+        }
     }
     private void ReflowControlsRow(int tier) {
         _controlsLayoutTier = tier;
@@ -842,12 +861,12 @@ public sealed partial class DashboardView : ShellPageBase {
         _controlsRow.IsHitTestVisible = !showSetup;
         _modeBar.IsEnabled = !showSetup;
         SetSwitchSuppressed(_sysProxySwitch, st.SystemProxyOn);
-        _sysProxySwitch.IsEnabled = !showSetup && ((st.Running && !s.EnableTun) || st.SystemProxyOn);
+        _sysProxySwitch.IsEnabled = !showSetup && !_sysProxyRing.IsActive && ((st.Running && !s.EnableTun) || st.SystemProxyOn);
         SetToolTipIfChanged(_sysProxyCard, s.EnableTun ? (en ? "Not required while TUN mode is active" : "启用 TUN 模式时无需开启系统代理")
             : st.SystemProxyOn ? $"127.0.0.1:{s.MixedPort}"
             : (en ? "Route proxy-aware apps through local proxy" : "启用后，支持系统代理的应用将自动转发流量"));
         SetSwitchSuppressed(_tunSwitch, s.EnableTun);
-        _tunSwitch.IsEnabled = !showSetup;
+        _tunSwitch.IsEnabled = !showSetup && !_tunRing.IsActive;
         SetToolTipIfChanged(_tunCard, st.TunOn ? (en ? "Dart TUN virtual adapter is active" : "Dart TUN 虚拟网卡运行中")
             : (en ? "Capture all system traffic via Dart TUN without restarting the app (UAC elevation required once)"
                   : "通过 Dart TUN 虚拟网卡接管全局流量，无需重启软件（首次开启将请求一次管理员授权）"));

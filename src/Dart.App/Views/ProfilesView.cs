@@ -208,9 +208,9 @@ public sealed partial class ProfilesView : ShellPageBase {
         var quota = total > 0 ? $"  ·  {I18n.FormatBytes(used)} / {I18n.FormatBytes(total)}" : "";
         var mid = VCenter(4, titleRow, Txt($"{(en ? "Updated " : "更新于 ")}{FormatUnixLocal(sub.UpdatedAt)}{quota}", 12,
             subtle: true, ellipsis: true), track);
-        Button actionBtn = isActive
-            ? MakeBtn(I18n.T("subs.disable", lang), 13, minWidth: 76, padding: new(14, 0, 14, 0))
-            : MakeBtn(I18n.T("subs.enable", lang), 13, accent: true, minWidth: 76, padding: new(14, 0, 14, 0));
+        var actionBtn = CreateActionButton(null, I18n.T(isActive ? "subs.disable" : "subs.enable", lang),
+            out _, out var actionRing, out _, withRing: true, accent: !isActive, fontSize: 13, padding: new(14, 0, 14, 0));
+        actionBtn.MinWidth = 76;
         OnClickSafe(actionBtn, async () => {
             if (!isActive) {
                 await Ctrl.ActivateSubscriptionAsync(subId); Refresh();
@@ -222,7 +222,7 @@ public sealed partial class ProfilesView : ShellPageBase {
                            : "Subscription disabled and core stopped.",
                   hadLocal ? "已停用远程订阅，当前仅使用本地节点与内置规则。"
                            : "已停用远程订阅（当前无启用的本地节点，已停止内核）。");
-        });
+        }, ring: actionRing);
         var webPageUrl = sub.WebPageUrl;
         var hasWebPage = !string.IsNullOrWhiteSpace(webPageUrl);
         var openPageLabel = hasWebPage ? I18n.T("subs.openPage", lang) : "";

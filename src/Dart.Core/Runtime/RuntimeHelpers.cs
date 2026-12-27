@@ -1,4 +1,6 @@
+using System.Collections;
 using System.Collections.Concurrent;
+using System.Collections.Specialized;
 using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -478,6 +480,34 @@ public static class ConnectionAnalytics {
             : matched > 0 ? (double)s.ConnectionCount / matched : 0.0;
         return (res, matched, tcp, udp);
     }
+    public static ConnectionProjectionResult ProjectSnapshot(
+        ConnectionSnapshotView snap, in ConnectionProjectionRequest req, DateTimeOffset nowUtc) {
+        if (req.ViewMode == "stats") {
+            var (groups, matched, tcp, udp) = AggregateWithCounts(
+                snap.Rows, snap.ClosedRows, req.StatsIncludeClosed, req.StatsGroupBy,
+                req.Query, req.NetFilter, req.RouteFilter, req.OutboundFilter);
+            return new() { Groups = groups, MatchedCount = matched, TcpCount = tcp, UdpCount = udp, RenderUtc = nowUtc };
+        }
+        var isClosed = req.ViewMode == "closed";
+        var src = isClosed ? snap.ClosedRows : snap.Rows;
+        IReadOnlyList<ConnectionItem> filtered = src;
+        if (req.HasFilter) {
+            var list = new List<ConnectionItem>(src.Count);
+            foreach (var r in CollectionsMarshal.AsSpan(src))
+                if (MatchesFilters(r, req.Query, req.NetFilter, req.RouteFilter, req.OutboundFilter)) list.Add(r);
+            filtered = list;
+        }
+        var effSort = isClosed && req.SortBy is "downRate" or "upRate"
+            ? (req.SortBy == "downRate" ? "downTotal" : "upTotal") : req.SortBy;
+        var sorted = SortConnections(filtered, effSort, req.SortDesc, nowUtc);
+        var rowTcp = 0;
+        foreach (var c in CollectionsMarshal.AsSpan(sorted))
+            if (EqIc(c.Metadata.Network, "tcp")) rowTcp++;
+        return new() {
+            Rows = sorted, MatchedCount = sorted.Count, TcpCount = rowTcp,
+            UdpCount = sorted.Count - rowTcp, RenderUtc = nowUtc
+        };
+    }
     private static int CompareStartFast(ConnectionItem a, ConnectionItem b) => a.StartTicks.CompareTo(b.StartTicks)
         is not 0 and var c ? c : a.StartTicks == 0 ? string.CompareOrdinal(a.Start ?? "", b.Start ?? "") : 0;
     private readonly struct ConnectionComparer(SortField field, bool desc, long nowTicks) : IComparer<ConnectionItem> {
@@ -496,5 +526,105 @@ public static class ConnectionAnalytics {
             if ((a.Download + a.Upload).CompareTo(b.Download + b.Upload) is not 0 and var tc) return desc ? -tc : tc;
             return CompareStartFast(a, b) is not 0 and var sc ? -sc : string.CompareOrdinal(b.Id, a.Id);
         }
+    }
+}
+
+public readonly record struct ConnectionProjectionRequest(
+    string ViewMode,
+    string Query,
+    string NetFilter,
+    string RouteFilter,
+    string OutboundFilter,
+    string SortBy,
+    bool SortDesc,
+    string StatsGroupBy,
+    bool StatsIncludeClosed) {
+    public bool HasFilter => Query.Length > 0 || NetFilter.Length > 0 || RouteFilter.Length > 0 || OutboundFilter.Length > 0;
+}
+
+public sealed class ConnectionProjectionResult {
+    public List<ConnectionItem> Rows { get; init; } = [];
+    public List<ConnectionGroupStat> Groups { get; init; } = [];
+    public int MatchedCount { get; init; }
+    public int TcpCount { get; init; }
+    public int UdpCount { get; init; }
+    public DateTimeOffset RenderUtc { get; init; }
+}
+
+public static class CountVectorOps {
+    private static readonly object[] BoxedIndices = CreateBoxedIndices(512);
+    private static object[] CreateBoxedIndices(int n) {
+        var arr = new object[n];
+        for (var i = 0; i < n; i++) arr[i] = i;
+        return arr;
+    }
+    public static object BoxIndex(int index) => (uint)index < (uint)BoxedIndices.Length ? BoxedIndices[index] : index;
+    public static bool UpdateCount(
+        object sender, ref int count, int newCount, NotifyCollectionChangedEventHandler? changed) {
+        var target = Math.Max(0, newCount);
+        if (target == count) return false;
+        while (count < target) {
+            var idx = count++;
+            changed?.Invoke(sender, new(NotifyCollectionChangedAction.Add, BoxIndex(idx), idx));
+        }
+        while (count > target) {
+            var idx = --count;
+            changed?.Invoke(sender, new(NotifyCollectionChangedAction.Remove, BoxIndex(idx), idx));
+        }
+        return true;
+    }
+}
+
+public sealed class ObservableCountList(int initialCount = 0) : IList<object>, IReadOnlyList<object>, IList, INotifyCollectionChanged {
+    private int _count = Math.Max(0, initialCount);
+    public event NotifyCollectionChangedEventHandler? CollectionChanged;
+    public int Count => _count;
+    public object SyncRoot => this;
+    public bool IsReadOnly => true;
+    public bool IsFixedSize => false;
+    public bool IsSynchronized => false;
+    public bool UpdateCount(int newCount) => CountVectorOps.UpdateCount(this, ref _count, newCount, CollectionChanged);
+    public object this[int i] {
+        get => (uint)i < (uint)_count ? CountVectorOps.BoxIndex(i) : throw new ArgumentOutOfRangeException(nameof(i));
+        set => throw Ro();
+    }
+    object? IList.this[int i] { get => this[i]; set => throw Ro(); }
+    public int IndexOf(object? item) => item is int idx && (uint)idx < (uint)_count ? idx : -1;
+    private static NotSupportedException Ro() => new();
+    public bool Contains(object? item) => IndexOf(item) >= 0;
+    public void CopyTo(object[] a, int i) { ArgumentNullException.ThrowIfNull(a); for (var k = 0; k < _count; k++) a[i + k] = CountVectorOps.BoxIndex(k); }
+    public void CopyTo(Array a, int i) { ArgumentNullException.ThrowIfNull(a); for (var k = 0; k < _count; k++) a.SetValue(CountVectorOps.BoxIndex(k), i + k); }
+    public IEnumerator<object> GetEnumerator() { for (var i = 0; i < _count; i++) yield return CountVectorOps.BoxIndex(i); }
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    public void Add(object item) => throw Ro();
+    int IList.Add(object? value) => throw Ro();
+    public void Clear() => throw Ro();
+    public void RemoveAt(int index) => throw Ro();
+    public void Insert(int i, object item) => throw Ro();
+    void IList.Insert(int i, object? value) => throw Ro();
+    public bool Remove(object item) => throw Ro();
+    void IList.Remove(object? value) => throw Ro();
+}
+
+public sealed class RealizedElementTracker<TElement> where TElement : class {
+    private readonly Dictionary<TElement, int> _realized = new(ReferenceEqualityComparer.Instance);
+    private readonly List<(TElement Element, int Index)> _scratch = [];
+    public int RealizedCount => _realized.Count;
+    public void OnPrepared(TElement element, int index) => _realized[element] = index;
+    public void OnClearing(TElement element) => _realized.Remove(element);
+    public void OnIndexChanged(TElement element, int newIndex) => _realized[element] = newIndex;
+    public void Clear() { _realized.Clear(); _scratch.Clear(); }
+    public int BindRealizedInRange(int count, Action<TElement, int> bind) {
+        if (count <= 0 || _realized.Count == 0) return 0;
+        _scratch.Clear();
+        foreach (var (el, idx) in _realized)
+            if ((uint)idx < (uint)count) _scratch.Add((el, idx));
+        var bound = _scratch.Count;
+        for (var i = 0; i < bound; i++) {
+            var (el, idx) = _scratch[i];
+            bind(el, idx);
+        }
+        _scratch.Clear();
+        return bound;
     }
 }

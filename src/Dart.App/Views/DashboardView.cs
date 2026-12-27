@@ -430,7 +430,7 @@ public sealed partial class DashboardView : ShellPageBase {
             if (info.Length > SubscriptionService.MaxSubscriptionBytes)
                 throw new InvalidDataException(T("setup.fileTooLarge"));
             var name = !string.IsNullOrWhiteSpace(_setupNameInput.Text)
-                ? _setupNameInput.Text.Trim() : Path.GetFileNameWithoutExtension(filePath);
+                ? _setupNameInput.Text.Trim() : System.IO.Path.GetFileNameWithoutExtension(filePath);
             await ImportSetupSubscriptionAsync(await File.ReadAllTextAsync(filePath), name);
         } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); }
     }

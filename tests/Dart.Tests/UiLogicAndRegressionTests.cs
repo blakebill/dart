@@ -2361,6 +2361,51 @@ public sealed class UiLogicAndRegressionTests
     }
 
     [Fact]
+    public async Task LogWindowPlanner_FormatEntriesForExport_RedactsSensitiveTokensAndHandlesEmpty()
+    {
+        Assert.Equal(string.Empty, LogWindowPlanner.FormatEntriesForExport([]));
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-log-export-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+            const string yaml = """
+                proxies:
+                  - name: Secret-Node
+                    type: ss
+                    server: secret-host.example.com
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: super-secret-password-999
+                rules:
+                  - MATCH,DIRECT
+                """;
+            await ctrl.AddSubscriptionAsync("ExportRedactionSub", yaml);
+
+            var ts = new DateTimeOffset(2026, 6, 15, 9, 30, 45, TimeSpan.Zero);
+            var entries = new List<LogEntry>
+            {
+                new() { Sequence = 1, Timestamp = ts, Level = "info", Line = $"connecting with password=super-secret-password-999 api={ctrl.Core.ClashApiSecret}" },
+                new() { Sequence = 2, Timestamp = ts.AddSeconds(5), Level = "error", Line = "dial failed on secret-host.example.com" }
+            };
+
+            var exported = LogWindowPlanner.FormatEntriesForExport(entries, ctrl.Toolbox.RedactForExport);
+            var lines = exported.Split(["\r\n", "\n"], StringSplitOptions.None);
+            Assert.Equal(2, lines.Length);
+            Assert.StartsWith("[2026-06-15 09:30:45] [INFO] ", lines[0], StringComparison.Ordinal);
+            Assert.StartsWith("[2026-06-15 09:30:50] [ERROR] ", lines[1], StringComparison.Ordinal);
+            Assert.DoesNotContain("super-secret-password-999", exported, StringComparison.Ordinal);
+            Assert.DoesNotContain(ctrl.Core.ClashApiSecret, exported, StringComparison.Ordinal);
+            Assert.Contains("<redacted>", exported, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public void AppStore_CustomNodeMutationsAndSnapshotRestore_AdvanceVersionCounters()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-custom-ver-{Guid.NewGuid():N}");

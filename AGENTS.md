@@ -54,6 +54,7 @@ $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
 Set the target architecture variables for your machine (`x64` shown below; substitute `win-arm64` / `ARM64` / `arm64` on ARM64 Windows):
 
 ```powershell
+$arch = 'x64'
 $rid = 'win-x64'
 $platform = 'x64'
 $fletchArch = 'amd64'
@@ -69,11 +70,13 @@ Mirrors `Sync bundled Fletch and GeoData` (`.github/workflows/ci.yml:L80-L83`):
 
 ### 2. Build & Run Unit Tests
 
-Mirrors `Build & run unit tests` (`.github/workflows/ci.yml:L85-L86`):
+Mirrors `Build & run unit tests` (`.github/workflows/ci.yml:L119-L120`):
 
 ```powershell
-dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release
+dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release --report-trx --results-directory TestResults/$arch
 ```
+
+Generated `.trx` files are written under `TestResults/` (already ignored by `.gitignore`).
 
 ### 3. Publish NativeAOT Desktop App (`Dart.App`)
 

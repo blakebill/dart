@@ -14,7 +14,7 @@ using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.SystemIntegration;
 
-public static partial class Win32Native {
+internal static partial class Win32Native {
     private const string K32 = "kernel32.dll", U32 = "user32.dll", Adv = "advapi32.dll",
         Fw = "FirewallAPI.dll", Ole = "ole32.dll", Cc = "comctl32.dll";
     public const int INTERNET_OPTION_REFRESH = 37, INTERNET_OPTION_SETTINGS_CHANGED = 39, AF_UNSPEC = 0, AF_INET = 2, AF_INET6 = 23;

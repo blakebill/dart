@@ -55,7 +55,7 @@ internal sealed class McpCallToolResult {
 [JsonSerializable(typeof(McpToolsListResult))]
 [JsonSerializable(typeof(McpCallToolResult))]
 [JsonSerializable(typeof(JsonElement))]
-internal partial class CliJsonContext : JsonSerializerContext {
+internal sealed partial class CliJsonContext : JsonSerializerContext {
     private static CliJsonContext? _compact;
     public static CliJsonContext Compact =>
         _compact ??= new(new JsonSerializerOptions(Default.Options) { WriteIndented = false, TypeInfoResolver = null });

@@ -2047,8 +2047,8 @@ public sealed class UiLogicAndRegressionTests
         Assert.Same(vec[5], vec[5]);
         Assert.Equal(5, vec.IndexOf(5));
         Assert.Equal(-1, vec.IndexOf(9));
-        Assert.True(vec.Contains(8));
-        Assert.False(vec.Contains(9));
+        Assert.Contains(8, vec);
+        Assert.DoesNotContain(9, vec);
         var copied = new object[9];
         vec.CopyTo(copied, 0);
         Assert.Equal(8, copied[8]);

@@ -2005,6 +2005,7 @@ public sealed class UiLogicAndRegressionTests
     }
 
     [Fact]
+<<<<<<< HEAD
     public void AppStore_CustomNodeMutationsAndSnapshotRestore_AdvanceVersionCounters()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-custom-ver-{Guid.NewGuid():N}");
@@ -2338,5 +2339,169 @@ public sealed class UiLogicAndRegressionTests
         Assert.DoesNotContain("LoadAuthoritativeLiveRulesAsync(", refreshBody[renderStoreIdx..], StringComparison.Ordinal);
         Assert.Contains("LiveRuleLoader.ShouldLoadAuthoritativeLiveRules(_activeSubTab)", refreshBody, StringComparison.Ordinal);
         Assert.Contains("_liveWork.Cancel()", refreshBody, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CountVectorOps_ApplyTailDelta_EmitsIncrementalTailNotificationsAndCachesBoxedIndices()
+    {
+        var count = 10;
+        var events = new List<(string Action, int Index, int CountAtEvent)>();
+
+        // Stable count emits nothing
+        Assert.False(CountVectorOps.ApplyTailDelta(ref count, 10, i => events.Add(("add", i, count)), i => events.Add(("remove", i, count))));
+        Assert.Empty(events);
+
+        // Grow 10 -> 13 emits tail Adds at 10, 11, 12
+        Assert.True(CountVectorOps.ApplyTailDelta(ref count, 13, i => events.Add(("add", i, count)), i => events.Add(("remove", i, count))));
+        Assert.Equal(13, count);
+        Assert.Equal(3, events.Count);
+        Assert.Equal(("add", 10, 11), events[0]);
+        Assert.Equal(("add", 11, 12), events[1]);
+        Assert.Equal(("add", 12, 13), events[2]);
+
+        // Shrink 13 -> 9 emits tail Removes at 12, 11, 10, 9
+        events.Clear();
+        Assert.True(CountVectorOps.ApplyTailDelta(ref count, 9, i => events.Add(("add", i, count)), i => events.Add(("remove", i, count))));
+        Assert.Equal(9, count);
+        Assert.Equal(4, events.Count);
+        Assert.Equal(("remove", 12, 12), events[0]);
+        Assert.Equal(("remove", 11, 11), events[1]);
+        Assert.Equal(("remove", 10, 10), events[2]);
+        Assert.Equal(("remove", 9, 9), events[3]);
+
+        // Cached index boxing
+        Assert.Equal(0, CountVectorOps.BoxIndex(0));
+        Assert.Equal(8, CountVectorOps.BoxIndex(8));
+        Assert.Same(CountVectorOps.BoxIndex(5), CountVectorOps.BoxIndex(5));
+    }
+
+    [Fact]
+    public void RealizedElementTracker_TracksLifecycleAndBindsOnlyRealizedInRange()
+    {
+        var tracker = new RealizedElementTracker<object>();
+        var rows = Enumerable.Range(0, 15).Select(_ => new object()).ToArray();
+        for (var i = 0; i < rows.Length; i++)
+            tracker.OnPrepared(rows[i], i + 20);
+
+        Assert.Equal(15, tracker.RealizedCount);
+
+        // Move index of row[0] and clear row[1] and row[2]
+        tracker.OnIndexChanged(rows[0], 5);
+        tracker.OnClearing(rows[1]);
+        tracker.OnClearing(rows[2]);
+        Assert.Equal(13, tracker.RealizedCount);
+
+        var bound = new List<(object El, int Index)>();
+        var countBound = tracker.BindRealizedInRange(300, (el, idx) => bound.Add((el, idx)));
+        Assert.Equal(13, countBound);
+        Assert.Equal(13, bound.Count);
+        Assert.Contains((rows[0], 5), bound);
+        Assert.DoesNotContain(bound, b => ReferenceEquals(b.El, rows[1]) || ReferenceEquals(b.El, rows[2]));
+
+        // Shrink count to 25: only indices < 25 should be bound
+        bound.Clear();
+        var shrunkBound = tracker.BindRealizedInRange(25, (el, idx) => bound.Add((el, idx)));
+        Assert.Equal(bound.Count, shrunkBound);
+        Assert.All(bound, b => Assert.True(b.Index < 25));
+        Assert.Contains((rows[0], 5), bound);
+        Assert.DoesNotContain(bound, b => b.Index >= 25);
+
+        tracker.Clear();
+        Assert.Equal(0, tracker.RealizedCount);
+    }
+
+    [Fact]
+    public void ConnectionAnalytics_ProjectSnapshot_MatchesDirectFilterSortCountAndAggregate()
+    {
+        var nowUtc = new DateTimeOffset(2026, 12, 27, 8, 0, 0, TimeSpan.Zero);
+        var active = new List<ConnectionItem>(60);
+        var closed = new List<ConnectionItem>(30);
+        for (var i = 0; i < 60; i++)
+        {
+            active.Add(new ConnectionItem
+            {
+                Id = $"live-{i}",
+                Start = nowUtc.AddSeconds(-(i * 3 + 5)).ToString("O"),
+                Download = 10_000L * (i + 1),
+                Upload = 2_000L * (i + 1),
+                DownloadRate = (i % 7) * 4096L,
+                UploadRate = (i % 5) * 1024L,
+                Rule = i % 3 == 0 ? "DOMAIN-SUFFIX" : "IP-CIDR",
+                RulePayload = $"svc{i % 10}.example.com",
+                Chains = i % 4 == 0 ? ["DIRECT"] : [$"HK-0{(i % 3) + 1}", "Proxy"],
+                Metadata = new ConnectionMetadata
+                {
+                    Network = i % 4 == 0 ? "udp" : "tcp",
+                    Host = $"host{i % 15}.example.com",
+                    DestinationIp = $"198.51.100.{i + 1}",
+                    DestinationPort = "443",
+                    ProcessPath = $@"C:\Apps\worker{i % 6}.exe"
+                }
+            });
+        }
+        for (var i = 0; i < 30; i++)
+        {
+            closed.Add(new ConnectionItem
+            {
+                Id = $"closed-{i}",
+                Start = nowUtc.AddSeconds(-(i * 10 + 120)).ToString("O"),
+                ClosedAtUnixMs = nowUtc.AddSeconds(-(i + 1)).ToUnixTimeMilliseconds(),
+                Download = 50_000L * (i + 1),
+                Upload = 5_000L * (i + 1),
+                Rule = "DOMAIN-SUFFIX",
+                RulePayload = $"old{i % 5}.example.com",
+                Chains = ["JP-01", "Proxy"],
+                Metadata = new ConnectionMetadata
+                {
+                    Network = i % 3 == 0 ? "udp" : "tcp",
+                    Host = $"old{i % 5}.example.com",
+                    DestinationIp = $"203.0.113.{i + 1}",
+                    DestinationPort = "443",
+                    ProcessPath = $@"C:\Apps\old{i % 3}.exe"
+                }
+            });
+        }
+        var snap = new ConnectionSnapshotView
+        {
+            Sequence = 42,
+            TotalConnections = active.Count,
+            Rows = active,
+            ClosedRows = closed
+        };
+
+        // 1. Live mode with filter + sort
+        var liveReq = new ConnectionProjectionRequest("live", "example", "tcp", "proxy", "", "downRate", true, "outbound", true);
+        var liveProj = ConnectionAnalytics.ProjectSnapshot(snap, liveReq, nowUtc);
+        var expectedLiveFiltered = active.Where(r => ConnectionAnalytics.MatchesFilters(r, "example", "tcp", "proxy", "")).ToList();
+        var expectedLiveSorted = ConnectionAnalytics.SortConnections(expectedLiveFiltered, "downRate", true, nowUtc);
+        Assert.Equal(expectedLiveSorted.Select(static c => c.Id), liveProj.Rows.Select(static c => c.Id));
+        Assert.Equal(expectedLiveSorted.Count, liveProj.MatchedCount);
+        Assert.Equal(expectedLiveSorted.Count, liveProj.TcpCount);
+        Assert.Equal(0, liveProj.UdpCount);
+
+        // 2. Closed mode maps downRate -> downTotal
+        var closedReq = new ConnectionProjectionRequest("closed", "", "", "", "", "downRate", true, "outbound", true);
+        var closedProj = ConnectionAnalytics.ProjectSnapshot(snap, closedReq, nowUtc);
+        var expectedClosed = ConnectionAnalytics.SortConnections(closed, "downTotal", true, nowUtc);
+        Assert.Equal(expectedClosed.Select(static c => c.Id), closedProj.Rows.Select(static c => c.Id));
+        var expectedClosedTcp = expectedClosed.Count(static c => string.Equals(c.Metadata.Network, "tcp", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(expectedClosedTcp, closedProj.TcpCount);
+        Assert.Equal(expectedClosed.Count - expectedClosedTcp, closedProj.UdpCount);
+
+        // 3. Stats mode matches AggregateWithCounts
+        var statsReq = new ConnectionProjectionRequest("stats", "example", "", "", "", "time", true, "process", true);
+        var statsProj = ConnectionAnalytics.ProjectSnapshot(snap, statsReq, nowUtc);
+        var (expGroups, expMatched, expTcp, expUdp) = ConnectionAnalytics.AggregateWithCounts(
+            active, closed, true, "process", "example", "", "", "");
+        Assert.Equal(expMatched, statsProj.MatchedCount);
+        Assert.Equal(expTcp, statsProj.TcpCount);
+        Assert.Equal(expUdp, statsProj.UdpCount);
+        Assert.Equal(expGroups.Select(static g => (g.Key, g.ConnectionCount, g.Download, g.Upload)),
+            statsProj.Groups.Select(static g => (g.Key, g.ConnectionCount, g.Download, g.Upload)));
+
+        // 4. Filter signature parity check via record struct equality
+        var modifiedReq = liveReq with { Query = "other" };
+        Assert.NotEqual(liveReq, modifiedReq);
+        Assert.Equal(liveReq, liveReq with { });
     }
 }

@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Dart.App.Dialogs;
 using Dart.Core.Localization;
 using Dart.Core.Models;
@@ -18,6 +19,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Windows.ApplicationModel.DataTransfer;
+using Windows.Foundation.Collections;
 using Windows.System;
 using Windows.UI;
 using Windows.UI.ViewManagement;
@@ -58,6 +60,12 @@ public static class UiKit {
     private static readonly Lazy<UISettings?> UiSettingsRef = new(() => { try { return new(); } catch { return null; } });
     private static readonly Lazy<AccessibilitySettings?> A11yRef = new(() => { try { return new(); } catch { return null; } });
     private static readonly Dictionary<Color, SolidColorBrush> BrushCache = new(32);
+    private sealed class RepeaterSyncState {
+        public AotObservableCountVector? Vector;
+        public readonly RealizedElementTracker<UIElement> Realized = new();
+        public bool TracksRealized;
+    }
+    private static readonly ConditionalWeakTable<ItemsRepeater, RepeaterSyncState> RepeaterStates = [];
     private static readonly FontFamily FallbackIconFont = new("Segoe Fluent Icons, Segoe MDL2 Assets");
     private static FontFamily? _iconFont;
 
@@ -756,20 +764,50 @@ public static class UiKit {
             clearRow != null ? el => { if (el is TRow r) clearRow(r); }
         : null, maxPool);
         var rep = new ItemsRepeater { Layout = new StackLayout { Spacing = spacing }, ItemTemplate = factory };
-        rep.ElementPrepared += (_, e) => { if (e.Element is TRow r) bindRow(r, e.Index); };
-        if (clearRow != null) rep.ElementClearing += (_, e) => { if (e.Element is TRow r) clearRow(r); };
+        var state = RepeaterStates.GetOrCreateValue(rep);
+        state.TracksRealized = true;
+        rep.ElementPrepared += (_, e) => {
+            state.Realized.OnPrepared(e.Element, e.Index);
+            if (e.Element is TRow r) bindRow(r, e.Index);
+        };
+        rep.ElementClearing += (_, e) => {
+            state.Realized.OnClearing(e.Element);
+            if (clearRow != null && e.Element is TRow r) clearRow(r);
+        };
+        rep.ElementIndexChanged += (_, e) => state.Realized.OnIndexChanged(e.Element, e.NewIndex);
         return (rep, factory);
     }
     public static void SyncRepeater(ItemsRepeater rep, int newCount, ref int lastCount, Action<UIElement, int> bind) {
-        if (newCount == lastCount && newCount > 0) {
-            for (var i = 0; i < newCount; i++) if (rep.TryGetElement(i) is { } el) bind(el, i);
+        var state = RepeaterStates.GetOrCreateValue(rep);
+        if (newCount <= 0) {
+            lastCount = 0;
+            state.Vector = null;
+            state.Realized.Clear();
+            rep.ItemsSource = null;
             return;
         }
-        (lastCount, rep.ItemsSource) = (newCount, AotItemsVector.FromCount(newCount));
+        if (state.Vector == null || !ReferenceEquals(rep.ItemsSource, state.Vector)
+            || Abs(newCount - state.Vector.Count) > 64) {
+            state.Realized.Clear();
+            state.Vector = new AotObservableCountVector(newCount);
+            (lastCount, rep.ItemsSource) = (newCount, state.Vector);
+            return;
+        }
+        lastCount = newCount;
+        state.Vector.UpdateCount(newCount);
+        if (state.TracksRealized) {
+            state.Realized.BindRealizedInRange(newCount, bind);
+            return;
+        }
+        for (var i = 0; i < newCount; i++) if (rep.TryGetElement(i) is { } el) bind(el, i);
     }
     public static void SyncRepeaterWithEmpty(ItemsRepeater rep, Border emptyHost, int count, ref int boundCount,
         double minHeight, string emptyMsg, Action<UIElement, int> bind) {
         if (count == 0) {
+            if (RepeaterStates.TryGetValue(rep, out var state)) {
+                state.Vector = null;
+                state.Realized.Clear();
+            }
             (boundCount, rep.ItemsSource, rep.MinHeight, rep.Visibility) = (0, null, 0, Collapsed);
             SetEmptyHostPanel(emptyHost, emptyMsg); return;
         }
@@ -844,6 +882,45 @@ internal sealed partial class AotItemsVector(int count, IReadOnlyList<string>? s
     public void CopyTo(object[] a, int i) { ArgumentNullException.ThrowIfNull(a); for (var k = 0; k < count; k++) a[i + k] = this[k]; }
     public void CopyTo(Array a, int i) { ArgumentNullException.ThrowIfNull(a); for (var k = 0; k < count; k++) a.SetValue(this[k], i + k); }
     public IEnumerator<object> GetEnumerator() { for (var i = 0; i < count; i++) yield return this[i]; }
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    public void Add(object item) => throw Ro();
+    int IList.Add(object? value) => throw Ro();
+    public void Clear() => throw Ro();
+    public void RemoveAt(int index) => throw Ro();
+    public void Insert(int i, object item) => throw Ro();
+    void IList.Insert(int i, object? value) => throw Ro();
+    public bool Remove(object item) => throw Ro();
+    void IList.Remove(object? value) => throw Ro();
+}
+
+internal sealed partial class AotVectorChangedEventArgs(CollectionChange change, uint index) : IVectorChangedEventArgs {
+    public CollectionChange CollectionChange => change;
+    public uint Index => index;
+}
+
+internal sealed partial class AotObservableCountVector(int initialCount = 0)
+    : IList<object>, IReadOnlyList<object>, IList, IObservableVector<object> {
+    private int _count = Max(0, initialCount);
+    public event VectorChangedEventHandler<object>? VectorChanged;
+    public int Count => _count;
+    public object SyncRoot => this;
+    public bool IsReadOnly => true;
+    public bool IsFixedSize => false;
+    public bool IsSynchronized => false;
+    public bool UpdateCount(int newCount) => CountVectorOps.ApplyTailDelta(ref _count, newCount,
+        idx => VectorChanged?.Invoke(this, new AotVectorChangedEventArgs(CollectionChange.ItemInserted, (uint)idx)),
+        idx => VectorChanged?.Invoke(this, new AotVectorChangedEventArgs(CollectionChange.ItemRemoved, (uint)idx)));
+    public object this[int i] {
+        get => (uint)i < (uint)_count ? CountVectorOps.BoxIndex(i) : throw new ArgumentOutOfRangeException(nameof(i));
+        set => throw Ro();
+    }
+    object? IList.this[int i] { get => this[i]; set => throw Ro(); }
+    public int IndexOf(object? item) => item is int idx && (uint)idx < (uint)_count ? idx : -1;
+    private static NotSupportedException Ro() => new();
+    public bool Contains(object? item) => IndexOf(item) >= 0;
+    public void CopyTo(object[] a, int i) { ArgumentNullException.ThrowIfNull(a); for (var k = 0; k < _count; k++) a[i + k] = CountVectorOps.BoxIndex(k); }
+    public void CopyTo(Array a, int i) { ArgumentNullException.ThrowIfNull(a); for (var k = 0; k < _count; k++) a.SetValue(CountVectorOps.BoxIndex(k), i + k); }
+    public IEnumerator<object> GetEnumerator() { for (var i = 0; i < _count; i++) yield return CountVectorOps.BoxIndex(i); }
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     public void Add(object item) => throw Ro();
     int IList.Add(object? value) => throw Ro();

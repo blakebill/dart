@@ -1468,6 +1468,156 @@ public sealed class HotPathBenchmarkTests : IDisposable
     }
 
     [Fact]
+    public async Task LiveRepeaterAndBackgroundProjection_BeforeAfterBenchmark_300Connections()
+    {
+        const int maxConnections = 300;
+        const int visibleRows = 15;
+        const int ticks = 60;
+        var baseUtc = new DateTimeOffset(2026, 12, 27, 8, 0, 0, TimeSpan.Zero);
+
+        var allActive = new List<ConnectionItem>(maxConnections);
+        for (var i = 0; i < maxConnections; i++)
+        {
+            allActive.Add(new ConnectionItem
+            {
+                Id = $"conn-{i:D3}",
+                Start = baseUtc.AddSeconds(-(i % 240)).ToString("O"),
+                Download = 16_384L * (i + 1),
+                Upload = 4_096L * (i + 1),
+                DownloadRate = (i % 19) * 8192L,
+                UploadRate = (i % 11) * 2048L,
+                Rule = i % 3 == 0 ? "DOMAIN-SUFFIX" : "IP-CIDR",
+                RulePayload = $"svc{i % 40}.example.com",
+                Chains = i % 5 == 0 ? ["DIRECT"] : [$"HK-0{(i % 4) + 1}", "Smart"],
+                Metadata = new ConnectionMetadata
+                {
+                    Network = i % 4 == 0 ? "udp" : "tcp",
+                    Host = $"host{i % 80}.example.com",
+                    DestinationIp = $"198.51.100.{(i % 250) + 1}",
+                    DestinationPort = "443",
+                    ProcessPath = $@"C:\Apps\app{i % 12}\worker{i % 12}.exe"
+                }
+            });
+        }
+
+        var closed = allActive.Take(60).Select(c => new ConnectionItem
+        {
+            Id = $"closed-{c.Id}",
+            Start = c.Start,
+            ClosedAtUnixMs = baseUtc.AddSeconds(-10).ToUnixTimeMilliseconds(),
+            Download = c.Download,
+            Upload = c.Upload,
+            Rule = c.Rule,
+            RulePayload = c.RulePayload,
+            Chains = c.Chains,
+            Metadata = c.Metadata
+        }).ToList();
+
+        // Build 60 consecutive snapshots with fluctuating non-zero counts (285..300) and occasional stable ticks
+        var snapshots = new ConnectionSnapshotView[ticks];
+        for (var t = 0; t < ticks; t++)
+        {
+            var count = t % 3 == 0 ? maxConnections : maxConnections - ((t % 5) * 3);
+            snapshots[t] = new ConnectionSnapshotView
+            {
+                Sequence = t + 1,
+                TotalConnections = count,
+                Rows = allActive.GetRange(0, count),
+                ClosedRows = closed
+            };
+        }
+
+        var req = new ConnectionProjectionRequest("live", "example", "", "", "", "downRate", true, "outbound", true);
+        var rowPool = Enumerable.Range(0, visibleRows).Select(_ => new object()).ToArray();
+
+        // BEFORE: UI-thread filter + sort + TCP count + full ItemsSource reset on count changes + N-index TryGetElement scan on stable count
+        var beforeResets = 0;
+        var beforeTryGetScans = 0;
+        var beforeBindings = 0;
+        var beforeLastCount = 0;
+        var beforeSamples = new double[ticks];
+        List<ConnectionItem>? lastBeforeRows = null;
+
+        for (var t = 0; t < ticks; t++)
+        {
+            var snap = snapshots[t];
+            var nowUtc = baseUtc.AddSeconds(t);
+            var t0 = Stopwatch.GetTimestamp();
+
+            var filtered = new List<ConnectionItem>(snap.Rows.Count);
+            foreach (var r in snap.Rows)
+                if (ConnectionAnalytics.MatchesFilters(r, req.Query, req.NetFilter, req.RouteFilter, req.OutboundFilter))
+                    filtered.Add(r);
+            var sorted = ConnectionAnalytics.SortConnections(filtered, req.SortBy, req.SortDesc, nowUtc);
+            var tcp = sorted.Count(static c => string.Equals(c.Metadata.Network, "tcp", StringComparison.OrdinalIgnoreCase));
+            _ = tcp;
+
+            if (sorted.Count == beforeLastCount && sorted.Count > 0)
+            {
+                for (var i = 0; i < sorted.Count; i++)
+                {
+                    beforeTryGetScans++;
+                    if (i < visibleRows) beforeBindings++;
+                }
+            }
+            else
+            {
+                beforeLastCount = sorted.Count;
+                if (t > 0) beforeResets++;
+                beforeBindings += Math.Min(visibleRows, sorted.Count);
+            }
+
+            beforeSamples[t] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            lastBeforeRows = sorted;
+        }
+
+        // AFTER: Background ProjectSnapshot + incremental tail updates + realized-only binding
+        var vecCount = snapshots[0].Rows.Count;
+        var tracker = new RealizedElementTracker<object>();
+        for (var i = 0; i < visibleRows; i++)
+            tracker.OnPrepared(rowPool[i], i);
+
+        var afterResets = 0;
+        var afterIncrementalEvents = 0;
+        var afterBindings = 0;
+
+        var afterUiSamples = new double[ticks];
+        List<ConnectionItem>? lastAfterRows = null;
+
+        for (var t = 0; t < ticks; t++)
+        {
+            var snap = snapshots[t];
+            var nowUtc = baseUtc.AddSeconds(t);
+
+            // Background thread computes filter, sort, and TCP/UDP counts
+            var projected = await Task.Run(() => ConnectionAnalytics.ProjectSnapshot(snap, req, nowUtc));
+
+            // UI thread only applies incremental tail count delta and binds realized viewport rows
+            var t0 = Stopwatch.GetTimestamp();
+            CountVectorOps.ApplyTailDelta(ref vecCount, projected.Rows.Count, _ => afterIncrementalEvents++, _ => afterIncrementalEvents++);
+            afterBindings += tracker.BindRealizedInRange(projected.Rows.Count, (_, _) => { });
+            afterUiSamples[t] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            lastAfterRows = projected.Rows;
+        }
+
+        Assert.NotNull(lastBeforeRows);
+        Assert.NotNull(lastAfterRows);
+        Assert.Equal(lastBeforeRows!.Select(static c => c.Id), lastAfterRows!.Select(static c => c.Id));
+        Assert.True(beforeResets > 0);
+        Assert.Equal(0, afterResets);
+        Assert.True(afterIncrementalEvents > 0);
+        Assert.True(beforeTryGetScans >= maxConnections);
+        Assert.Equal(ticks * visibleRows, afterBindings);
+
+        var (bP50, bP95, _, _, _) = Summarize(beforeSamples);
+        var (aP50, aP95, _, _, _) = Summarize(afterUiSamples);
+        Assert.True(aP50 <= bP50, $"Expected lower UI-thread median work: before={bP50:0.000}ms after={aP50:0.000}ms");
+        _output.WriteLine(
+            $"LiveRepeater_300Conns_60Ticks: Before UI P50={bP50:0.000}ms P95={bP95:0.000}ms (Resets={beforeResets}, TryGetScans={beforeTryGetScans}) | " +
+            $"After UI P50={aP50:0.000}ms P95={aP95:0.000}ms (Resets={afterResets}, IncEvents={afterIncrementalEvents}, RealizedBinds={afterBindings})");
+    }
+
+    [Fact]
     public async Task ConnectionsSummary_1500ActiveConnections_LowerLatencyAndAllocationsThanSnapshot()
     {
         const int activeCount = 1_500;

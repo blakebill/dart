@@ -269,15 +269,15 @@ public static partial class AppDialogs {
             if (isBatchMode) {
                 var defProto = batchProtoCombo != null ? SelectedComboTag(batchProtoCombo, "socks5") : "socks5";
                 var batchDialer = batchDialerCombo != null ? TrimOrNull(SelectedComboTag(batchDialerCombo, "")) : null;
-                var res = await ctrl.ImportCustomNodesWithDiagnosticsAsync(batchBox?.Text ?? "", defProto, batchDialer); saved = true;
+                var batchRes = await ctrl.ImportCustomNodesWithDiagnosticsAsync(batchBox?.Text ?? "", defProto, batchDialer); saved = true;
                 if (!IsApplyPending(ctrl)) {
-                    if (res.Diagnostics.HasDrops) {
-                        var reasons = res.Diagnostics.FormatReasonSummary(en);
+                    if (batchRes.Diagnostics.HasDrops) {
+                        var reasons = batchRes.Diagnostics.FormatReasonSummary(en);
                         ctrl.RaiseToast(T(
-                            $"Imported {res.Imported.Count} local node(s); skipped {res.Diagnostics.SkippedCount} ({reasons}).",
-                            $"已导入 {res.Imported.Count} 个本地节点，跳过 {res.Diagnostics.SkippedCount} 条（{reasons}）。"), false);
+                            $"Imported {batchRes.Imported.Count} local node(s); skipped {batchRes.Diagnostics.SkippedCount} ({reasons}).",
+                            $"已导入 {batchRes.Imported.Count} 个本地节点，跳过 {batchRes.Diagnostics.SkippedCount} 条（{reasons}）。"), false);
                     } else {
-                        ctrl.RaiseToast(T($"Imported {res.Imported.Count} local node(s).", $"已导入 {res.Imported.Count} 个本地节点。"), false);
+                        ctrl.RaiseToast(T($"Imported {batchRes.Imported.Count} local node(s).", $"已导入 {batchRes.Imported.Count} 个本地节点。"), false);
                     }
                 }
                 return;

@@ -389,7 +389,7 @@ public sealed partial class RulesView : ShellPageBase {
         try {
             var count = await Task.Run(() => {
                 ct.ThrowIfCancellationRequested();
-                return Ctrl.Store.GetSubscription(activeSubId)?.ClashRules.Count ?? 0;
+                return Ctrl.Store.GetSubscriptionRuleCount(activeSubId);
             }, ct);
             if (ct.IsCancellationRequested || seq != _countWork.Seq || !IsPageActive) return;
             if (!Eq(Ctrl.Store.ActiveSubId, activeSubId) || Ctrl.Store.StoreMutationVersion != storeMutationVer) return;

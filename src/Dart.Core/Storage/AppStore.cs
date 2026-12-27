@@ -39,6 +39,9 @@ public sealed record StoreConfigBuildSnapshot(
     List<HydratedCustomRuleSet> EnabledCustomRuleSets, List<EnabledRuleSetStamp> EnabledRuleSetStamps,
     AppSettings Settings, string? SelectedNode, ManagedNodeOverride? NodeOverride,
     double LockWaitMs = 0, double LockHoldMs = 0);
+public sealed record StoreActiveProfileSnapshot(
+    StoreStateStamp Stamp, string? ActiveSubId, HydratedSubscription? ActiveSub,
+    List<CustomNodeRecord> EnabledCustomNodes);
 
 public sealed class AppStore {
     public const int CurrentSchemaVersion = 4;
@@ -53,7 +56,7 @@ public sealed class AppStore {
     private static readonly SearchValues<char> SafeIdChars = SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_-");
     private static readonly SearchValues<char> PayloadStemChars =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
-    private sealed record ScalarSettings(string Language, string Theme, int MixedPort, bool EnableTun, string ClashMode);
+    private sealed record ScalarSettings(string Language, string Theme, int MixedPort, bool EnableTun, string ClashMode, bool UseBuiltinRules);
 
     private readonly Lock _gate = new();
     private readonly Lock _writeGate = new();
@@ -63,8 +66,9 @@ public sealed class AppStore {
     private readonly Dictionary<string, int> _pinnedSnapshotFiles = new(SC.OrdinalIgnoreCase);
     private readonly HashSet<string> _deferredProfileDeletes = new(SC.OrdinalIgnoreCase);
     private readonly HashSet<string> _deferredRuleDeletes = new(SC.OrdinalIgnoreCase);
-    private volatile ScalarSettings _scalars = new("zh", "system", 7890, false, "rule");
+    private volatile ScalarSettings _scalars = new("zh", "system", 7890, false, "rule", false);
     private long _customNodesVersion = 1, _storeMutationVersion = 1, _secretMaterialVersion = 1, _storeEpoch = 1;
+    private long _remoteRuleSetReadCountForTest, _subscriptionCacheCloneCountForTest;
     private static int _txTimingRefCount;
     internal static bool EnableTransactionTimingForTest {
         get => Volatile.Read(ref _txTimingRefCount) > 0;
@@ -89,6 +93,7 @@ public sealed class AppStore {
     public int CurrentMixedPort => _scalars.MixedPort;
     public bool CurrentEnableTun => _scalars.EnableTun;
     public string CurrentClashMode => _scalars.ClashMode;
+    public bool CurrentUseBuiltinRules => _scalars.UseBuiltinRules;
     public bool HadExistingConfigOnLoad { get; private set; }
     public long CustomNodesVersion => Volatile.Read(ref _customNodesVersion);
     public long StoreMutationVersion => Volatile.Read(ref _storeMutationVersion);
@@ -102,6 +107,8 @@ public sealed class AppStore {
     internal bool HasCachedProfile => WithLock(_ => _cachedProfile.HasValue);
     internal string? CachedProfileIdForTest => WithLock(_ => _cachedProfile?.Id);
     internal int PinnedSnapshotFileCount => WithLock(_ => _pinnedSnapshotFiles.Count);
+    internal long RemoteRuleSetReadCountForTest => Volatile.Read(ref _remoteRuleSetReadCountForTest);
+    internal long SubscriptionCacheCloneCountForTest => Volatile.Read(ref _subscriptionCacheCloneCountForTest);
     public string ConfigPath => Path.Combine(RootDirectory, "config.json");
     public string ConfigBackupPath => Path.Combine(RootDirectory, "config.json.bak");
     public string ProfilesDirectory => Path.Combine(RootDirectory, "profiles");
@@ -122,7 +129,7 @@ public sealed class AppStore {
     private static bool IsHttpUrl(string? s) => !string.IsNullOrWhiteSpace(s)
         && Uri.TryCreate(s.Trim(), UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
     private void SyncScalarSettingsLocked() => _scalars = new(_index.Settings.Language, _index.Settings.Theme,
-        _index.Settings.MixedPort, _index.Settings.EnableTun, _index.Settings.ClashMode);
+        _index.Settings.MixedPort, _index.Settings.EnableTun, _index.Settings.ClashMode, _index.Settings.UseBuiltinRules);
     private T WithLock<T>(Func<AppStoreIndex, T> fn) { lock (_gate) return fn(_index); }
 
     private T Transact<T>(Func<AppStoreIndex, T> fn) {
@@ -733,10 +740,12 @@ public sealed class AppStore {
         return null;
     }
 
-    private static T? ReadJsonPayload<T>(string dir, string? fileName, JsonTypeInfo<T> ti) where T : class =>
-        ReadWithBackup(dir, fileName, "json", p => {
+    private T? ReadJsonPayload<T>(string dir, string? fileName, JsonTypeInfo<T> ti) where T : class {
+        if (EqI(dir, RemoteRulesDirectory)) Interlocked.Increment(ref _remoteRuleSetReadCountForTest);
+        return ReadWithBackup(dir, fileName, "json", p => {
             using var fs = File.OpenRead(p); return JsonSerializer.Deserialize(fs, ti);
         });
+    }
     private static string? ReadRawPayload(string dir, string? fileName) => ReadWithBackup(dir, fileName, "raw", File.ReadAllText);
 
     private static RefreshCommitStatus ValidateEntryRefreshStamp(
@@ -769,6 +778,36 @@ public sealed class AppStore {
                 ReadStateStampLocked(), idx.LocalRulesRevision, idx.SettingsRevision, idx.SelectionRevision,
                 activeId, activeMeta, hasCustom, stamps, idx.Settings.Clone(), idx.Selected, idx.ManagedNodeOverride?.Clone());
         }
+    }
+
+    private HydratedSubscription HydratePinnedSubscription(SubscriptionIndexEntry entry) {
+        var payload = ReadNormalizedPayload(entry, null);
+        if (NeedsDnsBackfill(payload, entry) && !string.IsNullOrEmpty(entry.RawFile)
+            && ReadRawPayload(ProfilesDirectory, entry.RawFile) is { Length: > 0 } src)
+            MergeHostsAndDnsFromRaw(payload, src);
+        return HydrateEntry(entry, payload, null);
+    }
+
+    private void FinishSnapshotHydration(
+        long storeEpoch, SubscriptionIndexEntry? subEntry, HydratedSubscription? hydratedForCache, List<string>? pinnedFiles) {
+        if (pinnedFiles is not { Count: > 0 } && hydratedForCache == null) return;
+        var cachedCopy = hydratedForCache?.Clone(false);
+        List<(string Dir, string File)>? toDelete = null;
+        lock (_gate) {
+            if (cachedCopy != null && subEntry != null
+                && _cachedProfile?.Id != subEntry.Id
+                && IsSubscriptionSnapshotStillCurrentLocked(_index, subEntry.Id, storeEpoch, subEntry))
+                _cachedProfile = (subEntry.Id, cachedCopy);
+            if (pinnedFiles is { Count: > 0 }) toDelete = UnpinSnapshotFilesLocked(pinnedFiles);
+        }
+        ExecuteDeferredPayloadDeletes(toDelete);
+    }
+
+    private static List<string> CollectNodeNames(List<ProxyNode> nodes) {
+        var names = new List<string>(nodes.Count);
+        foreach (var n in nodes)
+            if (n != null) names.Add(string.IsNullOrWhiteSpace(n.Name) ? "node" : n.Name);
+        return names;
     }
 
     public StoreConfigBuildSnapshot CaptureConfigBuildSnapshot(
@@ -844,11 +883,7 @@ public sealed class AppStore {
             AfterSnapshotLockBeforeHydrateHookForTest?.Invoke();
 
             if (activeSubToHydrate != null) {
-                var payload = ReadNormalizedPayload(activeSubToHydrate, null);
-                if (NeedsDnsBackfill(payload, activeSubToHydrate) && !string.IsNullOrEmpty(activeSubToHydrate.RawFile)
-                    && ReadRawPayload(ProfilesDirectory, activeSubToHydrate.RawFile) is { Length: > 0 } src)
-                    MergeHostsAndDnsFromRaw(payload, src);
-                activeSub = HydrateEntry(activeSubToHydrate, payload, null);
+                activeSub = HydratePinnedSubscription(activeSubToHydrate);
                 hydratedForCache = activeSub;
             }
 
@@ -863,24 +898,52 @@ public sealed class AppStore {
                 enabledCustomNodes, localRules, enabledRuleSets, enabledCrsStamps,
                 settings, selectedNode, nodeOverride, lockWaitMs, lockHoldMs);
         } finally {
-            if (pinnedFiles is { Count: > 0 } || hydratedForCache != null) {
-                var cachedCopy = hydratedForCache?.Clone(false);
-                List<(string Dir, string File)>? toDelete = null;
-                lock (_gate) {
-                    if (cachedCopy != null && activeSubToHydrate != null
-                        && _cachedProfile?.Id != activeSubToHydrate.Id
-                        && Volatile.Read(ref _storeEpoch) == stamp.StoreEpoch
-                        && _index.Subscriptions.FirstOrDefault(s => s.Id == activeSubToHydrate.Id) is { } cur
-                        && cur.ObjectGeneration == activeSubToHydrate.ObjectGeneration
-                        && cur.MetadataRevision == activeSubToHydrate.MetadataRevision
-                        && cur.ContentRevision == activeSubToHydrate.ContentRevision
-                        && EqI(cur.DataFile, activeSubToHydrate.DataFile)
-                        && EqI(cur.RawFile, activeSubToHydrate.RawFile))
-                        _cachedProfile = (activeSubToHydrate.Id, cachedCopy);
-                    if (pinnedFiles is { Count: > 0 }) toDelete = UnpinSnapshotFilesLocked(pinnedFiles);
+            FinishSnapshotHydration(stamp.StoreEpoch, activeSubToHydrate, hydratedForCache, pinnedFiles);
+        }
+    }
+
+    public StoreActiveProfileSnapshot CaptureActiveProfileSnapshot() {
+        StoreStateStamp stamp = default;
+        string? activeSubId = null;
+        HydratedSubscription? activeSub = null, hydratedForCache = null;
+        SubscriptionIndexEntry? activeSubToHydrate = null;
+        List<CustomNodeRecord> enabledCustomNodes;
+        List<string>? pinnedFiles = null;
+
+        try {
+            BeforeSnapshotLockHookForTest?.Invoke();
+            lock (_gate) {
+                InsideSnapshotLockHookForTest?.Invoke();
+                var idx = _index;
+                stamp = ReadStateStampLocked();
+                activeSubId = idx.ActiveSub;
+                var activeEntry = !string.IsNullOrWhiteSpace(activeSubId)
+                    ? idx.Subscriptions.FirstOrDefault(s => s.Id == activeSubId) : null;
+                if (activeEntry != null) {
+                    if (_cachedProfile?.Id == activeEntry.Id) {
+                        Interlocked.Increment(ref _subscriptionCacheCloneCountForTest);
+                        activeSub = _cachedProfile.Value.Sub.Clone(false);
+                    } else {
+                        activeSubToHydrate = CloneSubEntry(activeEntry);
+                        pinnedFiles = new List<string>(2);
+                        PinSnapshotFileLocked(activeEntry.DataFile, pinnedFiles);
+                        PinSnapshotFileLocked(activeEntry.RawFile, pinnedFiles);
+                    }
                 }
-                ExecuteDeferredPayloadDeletes(toDelete);
+                enabledCustomNodes = [];
+                foreach (var c in idx.CustomNodes) if (c.Enabled) enabledCustomNodes.Add(c.Clone());
             }
+
+            AfterSnapshotLockBeforeHydrateHookForTest?.Invoke();
+
+            if (activeSubToHydrate != null) {
+                activeSub = HydratePinnedSubscription(activeSubToHydrate);
+                hydratedForCache = activeSub;
+            }
+
+            return new(stamp, activeSubId, activeSub, enabledCustomNodes);
+        } finally {
+            FinishSnapshotHydration(stamp.StoreEpoch, activeSubToHydrate, hydratedForCache, pinnedFiles);
         }
     }
 
@@ -1092,6 +1155,111 @@ public sealed class AppStore {
         return false;
     }
 
+    private T ProjectSubscription<T>(string? id, Func<HydratedSubscription, T> project, T notFoundValue) {
+        if (string.IsNullOrWhiteSpace(id)) return notFoundValue;
+        SubscriptionIndexEntry? snapshotEntry = null;
+        long snapshotEpoch = 0;
+        List<string>? pinnedFiles = null;
+        lock (_gate) {
+            if (_index.Subscriptions.FirstOrDefault(s => s.Id == id) is not { } entry) return notFoundValue;
+            if (_cachedProfile is { } cached && Eq(cached.Id, id)) return project(cached.Sub);
+            snapshotEntry = CloneSubEntry(entry);
+            snapshotEpoch = Volatile.Read(ref _storeEpoch);
+            pinnedFiles = new List<string>(2);
+            PinSnapshotFileLocked(entry.DataFile, pinnedFiles);
+            PinSnapshotFileLocked(entry.RawFile, pinnedFiles);
+        }
+        try {
+            var payload = ReadNormalizedPayload(snapshotEntry, null);
+            var backfilled = false;
+            if (NeedsDnsBackfill(payload, snapshotEntry) && !string.IsNullOrEmpty(snapshotEntry.RawFile)) {
+                if (ReadRawPayload(ProfilesDirectory, snapshotEntry.RawFile) is { Length: > 0 } src)
+                    MergeHostsAndDnsFromRaw(payload, src);
+                payload.DnsChecked = true;
+                payload.DnsSchemaVersion = SubscriptionPayload.CurrentDnsSchemaVersion;
+                backfilled = true;
+            }
+            var hydrated = HydrateEntry(snapshotEntry, payload, null);
+            var result = project(hydrated);
+            if (backfilled) {
+                TryPersistDnsBackfill(id, snapshotEpoch, snapshotEntry, payload, hydrated, includeRaw: false, populateCache: true);
+            } else {
+                lock (_gate) {
+                    if (IsSubscriptionSnapshotStillCurrentLocked(_index, id, snapshotEpoch, snapshotEntry))
+                        _cachedProfile = (id, hydrated);
+                }
+            }
+            return result;
+        } finally {
+            if (pinnedFiles is { Count: > 0 }) UnpinSnapshotFiles(pinnedFiles);
+        }
+    }
+
+    public List<PolicyGroup> GetSubscriptionPolicyGroups(string? id) =>
+        ProjectSubscription<List<PolicyGroup>>(id, static sub =>
+            [.. (sub.PolicyGroups ?? []).OfType<PolicyGroup>().Select(static g => g.Clone())], []);
+
+    public int GetSubscriptionRuleCount(string? id) =>
+        ProjectSubscription(id, static sub => sub.ClashRules?.Count ?? 0, 0);
+
+    public bool HasActiveSubscriptionClashRules() {
+        string? activeId;
+        lock (_gate) {
+            activeId = _index.ActiveSub;
+            if (string.IsNullOrWhiteSpace(activeId)) return false;
+            if (_cachedProfile is { } cached && Eq(cached.Id, activeId))
+                return (cached.Sub.ClashRules?.Count ?? 0) > 0;
+        }
+        return GetSubscriptionRuleCount(activeId) > 0;
+    }
+
+    internal (bool HasActiveSubClashRules, List<string>? SubNodeNames, List<(string Id, string BaseName)>? EnabledCustomNodes)
+        CaptureActiveProfileTakeoverInputs() {
+        SubscriptionIndexEntry? snapshotEntry = null;
+        long snapshotEpoch = 0;
+        List<string>? pinnedFiles = null;
+        List<(string Id, string BaseName)>? enabledCustom = null;
+
+        lock (_gate) {
+            var idx = _index;
+            var activeId = idx.ActiveSub;
+            if (string.IsNullOrWhiteSpace(activeId)) return (false, null, null);
+            if (idx.Subscriptions.FirstOrDefault(s => s.Id == activeId) is not { } entry) return (false, null, null);
+            foreach (var c in idx.CustomNodes) {
+                if (!c.Enabled) continue;
+                enabledCustom ??= [];
+                var cn = c.Node;
+                var baseName = string.IsNullOrWhiteSpace(cn.Name)
+                    ? $"{cn.Type.ToUpperInvariant()} {cn.Server}:{cn.Port}" : cn.Name;
+                enabledCustom.Add((c.Id, baseName));
+            }
+            if (enabledCustom == null) return (false, null, null);
+            if (_cachedProfile is { } cached && Eq(cached.Id, entry.Id)) {
+                if ((cached.Sub.ClashRules?.Count ?? 0) == 0) return (false, null, null);
+                return (true, CollectNodeNames(cached.Sub.Nodes), enabledCustom);
+            }
+            snapshotEntry = CloneSubEntry(entry);
+            snapshotEpoch = Volatile.Read(ref _storeEpoch);
+            pinnedFiles = new List<string>(2);
+            PinSnapshotFileLocked(entry.DataFile, pinnedFiles);
+            PinSnapshotFileLocked(entry.RawFile, pinnedFiles);
+        }
+
+        try {
+            var hydrated = HydratePinnedSubscription(snapshotEntry);
+            var hasRules = (hydrated.ClashRules?.Count ?? 0) > 0;
+            var subNames = hasRules ? CollectNodeNames(hydrated.Nodes) : null;
+            lock (_gate) {
+                if (_cachedProfile?.Id != snapshotEntry.Id
+                    && IsSubscriptionSnapshotStillCurrentLocked(_index, snapshotEntry.Id, snapshotEpoch, snapshotEntry))
+                    _cachedProfile = (snapshotEntry.Id, hydrated);
+            }
+            return hasRules ? (true, subNames, enabledCustom) : (false, null, null);
+        } finally {
+            if (pinnedFiles is { Count: > 0 }) UnpinSnapshotFiles(pinnedFiles);
+        }
+    }
+
     public HydratedSubscription? GetSubscription(string? id, bool includeRaw = false, bool populateCache = true) {
         if (string.IsNullOrWhiteSpace(id)) return null;
         SubscriptionIndexEntry? snapshotEntry = null;
@@ -1099,7 +1267,10 @@ public sealed class AppStore {
         List<string>? pinnedFiles = null;
         lock (_gate) {
             if (_index.Subscriptions.FirstOrDefault(s => s.Id == id) is not { } entry) return null;
-            if (!includeRaw && _cachedProfile?.Id == id) return _cachedProfile.Value.Sub.Clone(false);
+            if (!includeRaw && _cachedProfile?.Id == id) {
+                Interlocked.Increment(ref _subscriptionCacheCloneCountForTest);
+                return _cachedProfile.Value.Sub.Clone(false);
+            }
             snapshotEntry = CloneSubEntry(entry);
             snapshotEpoch = Volatile.Read(ref _storeEpoch);
             pinnedFiles = new List<string>(2);

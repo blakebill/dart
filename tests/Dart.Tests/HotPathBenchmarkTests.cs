@@ -1695,4 +1695,191 @@ public sealed class HotPathBenchmarkTests : IDisposable
         Assert.Equal(0L, stampAllocPerCall);
         Assert.True(legacyAllocPerCall > 0);
     }
+
+    [Fact]
+    public void ProfileSnapshotsAndProjections_500Nodes_50kRules_LowerLatencyAndAllocations()
+    {
+        var caseDir = Path.Combine(_tempDir, "profile-proj-bench");
+        using var ctrl = new DartController(caseDir);
+        var store = ctrl.Store;
+
+        var regions = new[] { "🇭🇰 香港", "🇯🇵 日本", "🇺🇸 美国", "🇸🇬 新加坡", "🇬🇧 London", "🇩🇪 Frankfurt", "🇹🇼 台湾", "🇰🇷 Seoul" };
+        var nodes = new List<ProxyNode>(500);
+        for (var i = 0; i < 500; i++)
+        {
+            nodes.Add(new ProxyNode
+            {
+                Name = $"{regions[i % regions.Length]} Node-{i:D3}",
+                Type = "vless",
+                Server = $"vless{i}.edge.example",
+                Port = 443,
+                Uuid = "00000000-0000-0000-0000-000000000001",
+                Tls = true,
+                Servername = "www.microsoft.com",
+                Flow = "xtls-rprx-vision",
+                RawProxy = new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+                {
+                    ["name"] = JsonSerializer.SerializeToElement($"{regions[i % regions.Length]} Node-{i:D3}"),
+                    ["type"] = JsonSerializer.SerializeToElement("vless"),
+                    ["server"] = JsonSerializer.SerializeToElement($"vless{i}.edge.example"),
+                    ["port"] = JsonSerializer.SerializeToElement(443)
+                }
+            });
+        }
+
+        var groups = new List<PolicyGroup>
+        {
+            new() { Name = "Main", Type = "select", Members = ["DIRECT", .. nodes.Take(40).Select(static n => n.Name)], Default = nodes[0].Name },
+            new() { Name = "Streaming", Type = "select", Members = ["Main", .. nodes.Skip(40).Take(20).Select(static n => n.Name)], Default = "Main" }
+        };
+
+        var rules = new List<string>(50_000);
+        for (var i = 0; i < 49_999; i++)
+            rules.Add($"DOMAIN-SUFFIX,svc{i}.example.net,Main");
+        rules.Add("MATCH,Main");
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "bench-large-sub",
+            Name = "Bench 500N 50kR",
+            Format = "clash",
+            Nodes = nodes,
+            PolicyGroups = groups,
+            ClashRules = rules
+        }, makeActiveIfNone: true);
+
+        for (var i = 0; i < 5; i++)
+        {
+            store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = $"cn-bench-{i}",
+                Enabled = true,
+                Node = new ProxyNode
+                {
+                    Name = i == 0 ? nodes[0].Name : $"Custom-VPS-{i}",
+                    Type = "socks5",
+                    Server = $"127.0.0.{i + 1}",
+                    Port = 1080 + i
+                }
+            });
+        }
+
+        for (var i = 0; i < 3; i++)
+        {
+            var crsRules = new List<string>(5_000);
+            for (var j = 0; j < 5_000; j++)
+                crsRules.Add($"DOMAIN-SUFFIX,crs{i}-d{j}.example.org,PROXY");
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = $"crs-bench-{i}",
+                Name = $"BenchRuleSet-{i}",
+                Url = $"https://rules.example.com/bench-{i}.txt",
+                Enabled = true,
+                Target = "proxy",
+                Rules = crsRules
+            });
+        }
+
+        store.UpdateSettings(static s => s.UseBuiltinRules = false);
+        store.SelectedNode = "Custom-VPS-1";
+        Assert.NotNull(store.GetSubscription("bench-large-sub"));
+        Assert.True(store.HasCachedProfile);
+
+        const int warmup = 2, runs = 9;
+        static (double MedianMs, long AllocBytesPerCall) Measure(Action op)
+        {
+            for (var i = 0; i < warmup; i++) op();
+            var samples = new double[runs];
+            long totalAlloc = 0;
+            for (var i = 0; i < runs; i++)
+            {
+                var alloc0 = GC.GetAllocatedBytesForCurrentThread();
+                var t0 = Stopwatch.GetTimestamp();
+                op();
+                samples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                totalAlloc += Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - alloc0);
+            }
+            Array.Sort(samples);
+            return (Math.Round(samples[runs / 2], 4), totalAlloc / runs);
+        }
+
+        // 1. GetEffectiveActiveProfile: legacy (CaptureConfigBuildSnapshot) vs new (CaptureActiveProfileSnapshot)
+        var (legacyEffMs, legacyEffAlloc) = Measure(() =>
+        {
+            var snap = store.CaptureConfigBuildSnapshot();
+            var p = ctrl.BuildEffectiveProfile(snap.ActiveSub, snap.EnabledCustomNodes);
+            Assert.NotNull(p);
+            Assert.Equal(505, p!.Nodes.Count);
+        });
+        var crsReadsBeforeNew = store.RemoteRuleSetReadCountForTest;
+        var (newEffMs, newEffAlloc) = Measure(() =>
+        {
+            var p = ctrl.GetEffectiveActiveProfile();
+            Assert.NotNull(p);
+            Assert.Equal(505, p!.Nodes.Count);
+        });
+        Assert.Equal(crsReadsBeforeNew, store.RemoteRuleSetReadCountForTest);
+
+        // 2. IsLocalNodeTakeoverActive: legacy (CaptureConfigBuildSnapshot + BuildEffectiveProfile) vs new projection
+        var (legacyTakeoverMs, legacyTakeoverAlloc) = Measure(() =>
+        {
+            var snap = store.CaptureConfigBuildSnapshot();
+            var p = ctrl.BuildEffectiveProfile(snap.ActiveSub, snap.EnabledCustomNodes);
+            var active = p is { ClashRules.Count: > 0 }
+                && p.Nodes.Any(n => !string.IsNullOrEmpty(n.CustomNodeId) && string.Equals(n.Name, store.SelectedNode, StringComparison.Ordinal));
+            Assert.True(active);
+        });
+        var readsBeforeTakeover = store.RemoteRuleSetReadCountForTest;
+        var clonesBeforeTakeover = store.SubscriptionCacheCloneCountForTest;
+        var (newTakeoverMs, newTakeoverAlloc) = Measure(() =>
+        {
+            Assert.True(ctrl.IsLocalNodeTakeoverActive());
+        });
+        Assert.Equal(readsBeforeTakeover, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(clonesBeforeTakeover, store.SubscriptionCacheCloneCountForTest);
+
+        // 3. PolicyGroups lookup: legacy (GetSubscription) vs new (GetSubscriptionPolicyGroups)
+        var (legacyPgMs, legacyPgAlloc) = Measure(() =>
+        {
+            var pgs = store.GetSubscription("bench-large-sub")?.PolicyGroups;
+            Assert.Equal(2, pgs!.Count);
+        });
+        var clonesBeforePg = store.SubscriptionCacheCloneCountForTest;
+        var (newPgMs, newPgAlloc) = Measure(() =>
+        {
+            var pgs = store.GetSubscriptionPolicyGroups("bench-large-sub");
+            Assert.Equal(2, pgs.Count);
+        });
+        Assert.Equal(clonesBeforePg, store.SubscriptionCacheCloneCountForTest);
+
+        // 4. RuleCount lookup: legacy (GetSubscription) vs new (GetSubscriptionRuleCount)
+        var (legacyRcMs, legacyRcAlloc) = Measure(() =>
+        {
+            var count = store.GetSubscription("bench-large-sub")?.ClashRules.Count ?? 0;
+            Assert.Equal(50_000, count);
+        });
+        var clonesBeforeRc = store.SubscriptionCacheCloneCountForTest;
+        var (newRcMs, newRcAlloc) = Measure(() =>
+        {
+            var count = store.GetSubscriptionRuleCount("bench-large-sub");
+            Assert.Equal(50_000, count);
+        });
+        Assert.Equal(clonesBeforeRc, store.SubscriptionCacheCloneCountForTest);
+
+        _output.WriteLine("| Operation | Before Median (ms) | After Median (ms) | Before Alloc (B/op) | After Alloc (B/op) |");
+        _output.WriteLine("|---|---:|---:|---:|---:|");
+        _output.WriteLine($"| GetEffectiveActiveProfile | {legacyEffMs:0.0000} | {newEffMs:0.0000} | {legacyEffAlloc:N0} | {newEffAlloc:N0} |");
+        _output.WriteLine($"| IsLocalNodeTakeoverActive | {legacyTakeoverMs:0.0000} | {newTakeoverMs:0.0000} | {legacyTakeoverAlloc:N0} | {newTakeoverAlloc:N0} |");
+        _output.WriteLine($"| PolicyGroupsLookup | {legacyPgMs:0.0000} | {newPgMs:0.0000} | {legacyPgAlloc:N0} | {newPgAlloc:N0} |");
+        _output.WriteLine($"| RuleCountLookup | {legacyRcMs:0.0000} | {newRcMs:0.0000} | {legacyRcAlloc:N0} | {newRcAlloc:N0} |");
+
+        Assert.True(newEffMs < legacyEffMs, $"Expected GetEffectiveActiveProfile ({newEffMs}ms) < legacy ({legacyEffMs}ms)");
+        Assert.True(newEffAlloc < legacyEffAlloc, $"Expected GetEffectiveActiveProfile alloc ({newEffAlloc}) < legacy ({legacyEffAlloc})");
+        Assert.True(newTakeoverMs < legacyTakeoverMs, $"Expected IsLocalNodeTakeoverActive ({newTakeoverMs}ms) < legacy ({legacyTakeoverMs}ms)");
+        Assert.True(newTakeoverAlloc < legacyTakeoverAlloc, $"Expected IsLocalNodeTakeoverActive alloc ({newTakeoverAlloc}) < legacy ({legacyTakeoverAlloc})");
+        Assert.True(newPgMs < legacyPgMs, $"Expected GetSubscriptionPolicyGroups ({newPgMs}ms) < legacy ({legacyPgMs}ms)");
+        Assert.True(newPgAlloc < legacyPgAlloc, $"Expected GetSubscriptionPolicyGroups alloc ({newPgAlloc}) < legacy ({legacyPgAlloc})");
+        Assert.True(newRcMs < legacyRcMs, $"Expected GetSubscriptionRuleCount ({newRcMs}ms) < legacy ({legacyRcMs}ms)");
+        Assert.True(newRcAlloc < legacyRcAlloc, $"Expected GetSubscriptionRuleCount alloc ({newRcAlloc}) < legacy ({legacyRcAlloc})");
+    }
 }

@@ -202,6 +202,7 @@ public sealed class AppSettings {
     public Dictionary<string, string> RuleGroupSelections { get; set; } = new(SC.Ordinal);
     public string ControlMode { get; set; } = ControlConstants.DefaultMode;
     [JI(Condition = JIC.WhenWritingNull)] public string? MainConfigYaml { get; set; }
+    [JI(Condition = JIC.WhenWritingNull)] public string? GlobalProfileMergeYaml { get; set; }
     public AppSettings Clone() {
         var c = (AppSettings)MemberwiseClone();
         (c.TunStack, c.TunMtu, c.TunDnsMode, c.ControlMode) = (AC.NormalizeTunStack(TunStack),
@@ -451,6 +452,7 @@ public class SubscriptionMetadata {
     public long SourceRevision { get; set; } = 1;
     public long ContentRevision { get; set; } = 1;
     [JI(Condition = JIC.WhenWritingNull)] public List<FallbackNodeEntry>? FallbackNodes { get; set; }
+    [JI(Condition = JIC.WhenWritingNull)] public string? OverrideYaml { get; set; }
     [JI] public bool CanRollback { get; set; }
     public void CopyMetadataTo(SubscriptionMetadata d) {
         (d.Id, d.Name, d.Url, d.Format, d.AutoUpdateMinutes, d.UpdateViaProxy) =
@@ -463,6 +465,7 @@ public class SubscriptionMetadata {
         d.FallbackNodes = FallbackNodes is { Count: > 0 }
             ? [.. FallbackNodes.Where(static f => f != null && !string.IsNullOrWhiteSpace(f.Name)).Select(static f => f.Clone())]
             : null;
+        d.OverrideYaml = OverrideYaml;
     }
 }
 public sealed class SubscriptionIndexEntry : SubscriptionMetadata {

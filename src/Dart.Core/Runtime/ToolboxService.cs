@@ -732,11 +732,15 @@ public sealed partial class ToolboxService(
         }
         AddAll(true, core.ClashApiSecret, store.RootDirectory,
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.UserName);
-        Ccb.HarvestMainConfigSecrets(store.GetSettings().MainConfigYaml, v => AddAll(true, v), AddUrl);
+        var curSettings = store.GetSettings();
+        Ccb.HarvestMainConfigSecrets(curSettings.MainConfigYaml, v => AddAll(true, v), AddUrl);
+        Ccb.HarvestMainConfigSecrets(curSettings.GlobalProfileMergeYaml, v => AddAll(true, v), AddUrl);
         foreach (var crs in store.ListCustomRuleSets()) AddUrl(crs.Url);
         List<HydratedSubscription> loaded = [];
         foreach (var meta in store.ListSubscriptions()) {
-            AddUrl(meta.Url); if (store.GetSubscription(meta.Id, populateCache: false) is not { } full) continue; loaded.Add(full);
+            AddUrl(meta.Url);
+            Ccb.HarvestMainConfigSecrets(meta.OverrideYaml, v => AddAll(true, v), AddUrl);
+            if (store.GetSubscription(meta.Id, populateCache: false) is not { } full) continue; loaded.Add(full);
             foreach (var rp in full.ClashRuleProviders.Values) AddUrl(rp.Url);
             foreach (var pp in full.ClashProxyProviders.Values)
                 if (pp.TryGetValue("url", out var el) && el.ValueKind == JsonValueKind.String) AddUrl(el.GetString());

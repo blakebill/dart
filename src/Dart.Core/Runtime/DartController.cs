@@ -435,7 +435,8 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
         var effId = effProf?.Id ?? d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? CustomOnlyProfileId : null);
         return ConfigInputSnapshot.Create(
             effId, effProf?.ConfigHash, effProf?.FallbackNodes, d.Stamp.CustomNodesVersion, d.LocalRulesRevision,
-            d.EnabledRuleSetStamps, s, selectedNode ?? d.SelectedNode, useExplicitPin ? pinOverride : d.NodeOverride);
+            d.EnabledRuleSetStamps, s, selectedNode ?? d.SelectedNode, useExplicitPin ? pinOverride : d.NodeOverride,
+            profileOverrideYaml: effProf?.OverrideYaml ?? d.ActiveSubMetadata?.OverrideYaml);
     }
     private long SyncDesiredConfigVersion() => _applyTracker.SyncDesired(CaptureCurrentDesiredSnapshot()).Version;
     private Task<bool> ConfirmAppliedTicketAsync(

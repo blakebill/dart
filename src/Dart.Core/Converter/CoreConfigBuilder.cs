@@ -28,6 +28,7 @@ public sealed class CoreConfigBuildOptions {
     public IReadOnlyList<string> ExtraRules { get; init; } = [];
     public string? TunInet4Cidr { get; init; }
     public string? FakeIpRange { get; init; }
+    public ProfileMergeOverlay? ProfileMergeOverlay { get; init; }
 }
 
 public sealed class BuiltCoreConfig {
@@ -562,6 +563,12 @@ public static partial class CoreConfigBuilder {
             : PolicyGroupNormalizer.PrepareSourcePolicyGroups(s.UseBuiltinRules ? [] : profile.PolicyGroups, proxyNames, providerNames);
         var inferredModes = PolicyGroupNormalizer.InferRuleGroupModes(prepGroups, activeRules, profile.Name);
         var effOv = entries.Count == cands.Count ? preOv : BuildEffectiveOverrides(prepGroups, s.RuleOverrides, activeRules, profile.Name);
+        var mergeOverlay = options.ProfileMergeOverlay;
+        if (mergeOverlay?.OverrideGroupNames is { Count: > 0 } ovGroups) {
+            foreach (var og in ovGroups)
+                if (s.RuleOverrides == null || !s.RuleOverrides.ContainsKey(og))
+                    effOv.Remove(og);
+        }
         var sourceGroups = PolicyGroupNormalizer.ApplySourceGroupSelections(
             prepGroups, proxyNames, s.RuleGroupSelections, chainRes.TransitGroups, validChainedSet, inferredModes);
         Dictionary<string, string>? sourceTerm = null;
@@ -585,9 +592,19 @@ public static partial class CoreConfigBuilder {
         }
         var mainOverlay = string.IsNullOrWhiteSpace(s.MainConfigYaml) ? null : TryParseMainConfigOverlay(s.MainConfigYaml);
         var latencyUrl = string.IsNullOrWhiteSpace(s.TestUrl) ? AC.DefaultTestUrl : s.TestUrl.Trim();
+        IReadOnlyList<string>? extraPrependRules = mainOverlay?.PrependRules;
+        IReadOnlyList<string>? extraAppendRules = mainOverlay?.AppendRules;
+        if (s.UseBuiltinRules && mergeOverlay != null) {
+            if (mergeOverlay.PrependRules is { Count: > 0 })
+                extraPrependRules = extraPrependRules is { Count: > 0 }
+                    ? [.. mergeOverlay.PrependRules, .. extraPrependRules] : mergeOverlay.PrependRules;
+            if (mergeOverlay.AppendRules is { Count: > 0 })
+                extraAppendRules = extraAppendRules is { Count: > 0 }
+                    ? [.. extraAppendRules, .. mergeOverlay.AppendRules] : mergeOverlay.AppendRules;
+        }
         var (rules, hasProc) = AssembleRules(s, options.HasGeoData, options.ExtraRules, s.UseBuiltinRules ? [] : profile.ClashRules,
             routing.EffectiveOverrides, routing.AvailableRuleProviders, routing.AvailableTargets, localTakeover, sourceTerm,
-            mainOverlay?.PrependRules, mainOverlay?.AppendRules);
+            extraPrependRules, extraAppendRules);
         var ipv6 = s.EnableIpv6 && !EqI(s.DnsStrategy, "ipv4_only");
         var tunInet4 = !string.IsNullOrWhiteSpace(options.TunInet4Cidr) ? options.TunInet4Cidr.Trim() : "198.18.0.1/30";
         var fakeIpRange = !string.IsNullOrWhiteSpace(options.FakeIpRange) ? options.FakeIpRange.Trim() : "198.18.0.1/16";
@@ -602,31 +619,67 @@ public static partial class CoreConfigBuilder {
         using var buf = new PooledBufferWriter<char>(estCap);
         var w = new YamlWriter(buf);
         var mode = s.ClashMode is "global" or "direct" ? s.ClashMode : "rule";
+        void EmitMergedSniffer(YamlWriter writer, JsonElement? mainSniffer) {
+            if (mergeOverlay?.Sniffer is { ValueKind: JK.Object } ovSniffer) {
+                if (mainSniffer is { ValueKind: JK.Object } ms) {
+                    writer.JsonProp("sniffer", DeepMergeJsonObjects(ms, ovSniffer));
+                } else {
+                    using var tmpBuf = new PooledBufferWriter<char>(1024);
+                    WriteDefaultSnifferSection(new YamlWriter(tmpBuf), s);
+                    var mergedSniff = MergeOverlaySectionWithRenderedYaml(new string(tmpBuf.WrittenSpan), "sniffer", ovSniffer);
+                    writer.JsonProp("sniffer", mergedSniff ?? ovSniffer);
+                }
+            } else if (mainSniffer is { ValueKind: JK.Object } ms) {
+                writer.JsonProp("sniffer", ms);
+            } else {
+                WriteDefaultSnifferSection(writer, s);
+            }
+        }
+        void EmitMergedDns(YamlWriter writer, JsonElement? mainDns, IReadOnlyDictionary<string, List<string>>? effHosts) {
+            if (mergeOverlay?.Dns is { ValueKind: JK.Object } ovDns) {
+                if (mainDns is { ValueKind: JK.Object } md) {
+                    writer.JsonProp("dns", DeepMergeJsonObjects(md, ovDns));
+                } else {
+                    using var tmpBuf = new PooledBufferWriter<char>(2048);
+                    BuildDnsSection(tmpBuf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
+                        effHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
+                    var mergedDns = MergeOverlaySectionWithRenderedYaml(new string(tmpBuf.WrittenSpan), "dns", ovDns);
+                    writer.JsonProp("dns", mergedDns ?? ovDns);
+                }
+            } else if (mainDns is { ValueKind: JK.Object } md) {
+                writer.JsonProp("dns", md);
+            } else {
+                BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
+                    effHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
+            }
+        }
         if (mainOverlay == null) {
             w.Raw(string.Create(Inv,
                 $"mixed-port: {s.MixedPort}\nallow-lan: false\nmode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
                 $"ipv6: {(ipv6 ? "true" : "false")}\nfind-process-mode: {(hasProc ? "strict" : "'off'")}\n{StaticCoreDefaultsYaml}"));
             w.Prop("external-controller", $"127.0.0.1:{s.ClashApiPort}");
             w.Opt("secret", options.ClashApiSecret);
-            WriteProfileAndSnifferSection(w, s);
+            if (mergeOverlay?.Sniffer is { ValueKind: JK.Object }) {
+                w.Raw(StaticProfileYaml);
+                EmitMergedSniffer(w, null);
+            } else {
+                WriteProfileAndSnifferSection(w, s);
+            }
             if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s);
             var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
-            if (profileHosts is { Count: > 0 }) WriteHostsSection(w, profileHosts);
-            BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
-                profileHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
+            var effectiveHosts = MergeMainConfigHosts(profileHosts, mergeOverlay?.Hosts);
+            if (effectiveHosts is { Count: > 0 }) WriteHostsSection(w, effectiveHosts);
+            EmitMergedDns(w, null, effectiveHosts);
         } else {
             WriteMainConfigHeaderAndCustomKeys(w, s, mode, ipv6, hasProc, options.ClashApiSecret, mainOverlay);
             if (mainOverlay.Profile is { ValueKind: JK.Object } profEl) w.JsonProp("profile", profEl);
             else w.Raw(StaticProfileYaml);
-            if (mainOverlay.Sniffer is { ValueKind: JK.Object } sniffEl) w.JsonProp("sniffer", sniffEl);
-            else WriteDefaultSnifferSection(w, s);
+            EmitMergedSniffer(w, mainOverlay.Sniffer);
             if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s, mainOverlay.CustomDnsHijack, mainOverlay.ExtraTunProps);
             var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
-            var effectiveHosts = MergeMainConfigHosts(profileHosts, mainOverlay.Hosts);
+            var effectiveHosts = MergeMainConfigHosts(MergeMainConfigHosts(profileHosts, mainOverlay.Hosts), mergeOverlay?.Hosts);
             if (effectiveHosts is { Count: > 0 }) WriteHostsSection(w, effectiveHosts);
-            if (mainOverlay.Dns is { ValueKind: JK.Object } dnsEl) w.JsonProp("dns", dnsEl);
-            else BuildDnsSection(buf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
-                effectiveHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
+            EmitMergedDns(w, mainOverlay.Dns, effectiveHosts);
         }
         if (entries.Count == 0) {
             w.Raw("proxies: []\n");

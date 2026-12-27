@@ -93,6 +93,82 @@ public static partial class AppDialogs {
             });
     }
 
+    public static async Task<bool> ShowProfileOverrideEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl, string profileId) {
+        using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
+        var loaded = await Task.Run(() => (
+            Meta: ctrl.Store.GetSubscriptionMetadata(profileId),
+            Initial: ctrl.GetProfileOverrideEditorContent(profileId)));
+        if (loaded.Meta == null || App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
+        var subName = loaded.Meta.Name;
+        var isActiveAndRunning = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
+        return await ShowModalYamlEditorCoreAsync(ctrl,
+            L(en, $"Edit Override YAML · {subName}", $"编辑覆写 YAML · {subName}"), loaded.Initial, en, isActiveAndRunning,
+            "Persists across subscription refreshes; takes effect when core starts or profile is activated · Ctrl+S Save",
+            "订阅更新后自动保留；内核启动或启用该配置后生效 · Ctrl+S 保存",
+            async edited => {
+                var willApplyLive = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
+                await ctrl.SaveProfileOverrideYamlAsync(profileId, edited);
+                var cleared = string.IsNullOrWhiteSpace(ctrl.Store.GetSubscriptionMetadata(profileId)?.OverrideYaml);
+                ctrl.RaiseToast(cleared
+                    ? (willApplyLive
+                        ? L(en, "Profile override cleared and applied to running core.", "配置覆写已清除并应用到运行中的内核。")
+                        : L(en, "Profile override cleared.", "配置覆写已清除。"))
+                    : willApplyLive
+                        ? L(en, "Profile override saved and applied to running core.", "配置覆写已保存并应用到运行中的内核。")
+                        : !ctrl.Core.IsRunning
+                            ? L(en, "Profile override saved; takes effect on next core start.", "配置覆写已保存，下次启动内核后生效。")
+                            : L(en, "Profile override saved; takes effect when this profile is activated.", "配置覆写已保存，启用该配置后生效。"), false);
+                return null;
+            });
+    }
+
+    public static async Task<bool> ShowGlobalProfileMergeEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
+        using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
+        var initialYaml = await Task.Run(ctrl.GetGlobalProfileMergeEditorContent);
+        if (App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
+        return await ShowModalYamlEditorCoreAsync(ctrl,
+            L(en, "Edit Global Profile Merge · YAML", "编辑全局配置覆写 · YAML"), initialYaml, en, ctrl.Core.IsRunning,
+            "Applied to all profiles before per-profile overrides · Ctrl+F Find · Ctrl+Z Undo · Ctrl+S Save",
+            "应用于所有配置（先于单配置覆写生效）· Ctrl+F 搜索 · Ctrl+Z 撤销 · Ctrl+S 保存",
+            async edited => {
+                var willApplyLive = ctrl.Core.IsRunning;
+                await ctrl.SaveGlobalProfileMergeYamlAsync(edited);
+                var cleared = !ctrl.HasGlobalProfileMerge;
+                ctrl.RaiseToast(cleared
+                    ? (willApplyLive
+                        ? L(en, "Global profile merge cleared and applied to running core.", "全局配置覆写已清除并应用到运行中的内核。")
+                        : L(en, "Global profile merge cleared.", "全局配置覆写已清除。"))
+                    : willApplyLive
+                        ? L(en, "Global profile merge saved and applied to running core.", "全局配置覆写已保存并应用到运行中的内核。")
+                        : L(en, "Global profile merge saved; takes effect on next core start.", "全局配置覆写已保存，下次启动内核后生效。"), false);
+                return null;
+            });
+    }
+
+    public static async Task<bool> ShowResetGlobalProfileMergeConfirmDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
+        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;
+        var errBar = MakeErrorBar();
+        var msg = L(en,
+            "Clear the global profile merge YAML? Per-profile overrides and raw subscriptions will remain intact.",
+            "确定要清除全局配置覆写 YAML 吗？各订阅的独立覆写与原始内容将保持不变。");
+        var dlg = BuildDlg(root, L(en, "Reset Global Profile Merge", "清除全局配置覆写"),
+            VStack(10, Txt(msg, 13.5, wrap: true), errBar),
+            pri: L(en, "Reset", "清除"), close: L(en, "Cancel", "取消"),
+            minW: 400, maxW: 520, def: ContentDialogButton.Close);
+        var reset = false;
+        BindDeferredClick(dlg, true, async _ => {
+            var willApplyLive = ctrl.Core.IsRunning;
+            await ctrl.ResetGlobalProfileMergeYamlAsync();
+            reset = true;
+            ctrl.RaiseToast(willApplyLive
+                ? L(en, "Global profile merge cleared and applied.", "已清除全局配置覆写并立即生效。")
+                : L(en, "Global profile merge cleared; takes effect on next core start.",
+                    "已清除全局配置覆写，下次启动内核后生效。"), false);
+        }, errBar: errBar);
+        await ShowDialogSerializedAsync(dlg);
+        return reset;
+    }
+
     public static async Task<bool> ShowMainConfigEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
         using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
         var initialYaml = await Task.Run(ctrl.GetMainConfigEditorContent);

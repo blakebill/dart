@@ -583,7 +583,11 @@ public static partial class CoreConfigBuilder {
         try { return ParseMainConfigToJsonDoc(yaml, true); } catch { return null; }
     }
 
-    private static JsonDocument ParseMainConfigToJsonDoc(string yaml, bool isEn) {
+    private static JsonDocument ParseMainConfigToJsonDoc(string yaml, bool isEn) =>
+        ParseRestrictedYamlToJsonDoc(yaml, isEn, "main configuration", "主配置文件", allowEmptyDocument: false)!;
+
+    internal static JsonDocument? ParseRestrictedYamlToJsonDoc(
+        string yaml, bool isEn, string contextEn, string contextZh, bool allowEmptyDocument) {
         string Err(string en, string zh) => isEn ? en : zh;
         using var reader = new StringReader(yaml);
         var p = new Parser(reader);
@@ -593,12 +597,12 @@ public static partial class CoreConfigBuilder {
                 if (p.Current is Comment) continue;
                 if (p.Current is AnchorAlias)
                     throw new InvalidDataException(Err(
-                        "YAML aliases (*alias) are not permitted in main configuration.",
-                        "主配置文件不允许使用 YAML 别名（*alias）。"));
+                        $"YAML aliases (*alias) are not permitted in {contextEn}.",
+                        $"{contextZh}不允许使用 YAML 别名（*alias）。"));
                 if (p.Current is NodeEvent ne && !ne.Anchor.IsEmpty)
                     throw new InvalidDataException(Err(
-                        "YAML anchors (&anchor) are not permitted in main configuration.",
-                        "主配置文件不允许使用 YAML 锚点（&anchor）。"));
+                        $"YAML anchors (&anchor) are not permitted in {contextEn}.",
+                        $"{contextZh}不允许使用 YAML 锚点（&anchor）。"));
                 return true;
             }
             if (required) throw new InvalidDataException(Err("Unexpected end of YAML document.", "YAML 文档意外结束。"));
@@ -624,8 +628,8 @@ public static partial class CoreConfigBuilder {
                         var k = ks.Value;
                         if (k == "<<")
                             throw new InvalidDataException(Err(
-                                "YAML merge keys (<<) are not permitted in main configuration.",
-                                "主配置文件不允许使用 YAML 合并键（<<）。"));
+                                $"YAML merge keys (<<) are not permitted in {contextEn}.",
+                                $"{contextZh}不允许使用 YAML 合并键（<<）。"));
                         if (string.IsNullOrWhiteSpace(k) || k is "__proto__" or "prototype" or "constructor")
                             throw new InvalidDataException(Err($"Invalid YAML key '{k}'.", $"无效的 YAML 键名 “{k}”。"));
                         Next();
@@ -639,20 +643,37 @@ public static partial class CoreConfigBuilder {
             }
         }
         try {
-            if (!Next(false) || p.Current is not StreamStart || !Next(false) || p.Current is not DocumentStart)
-                throw new InvalidDataException(Err("Main configuration must be a valid YAML mapping.", "主配置必须是有效的 YAML 键值映射。"));
-            if (!Next(false) || p.Current is not MappingStart)
+            if (!Next(false) || p.Current is not StreamStart)
+                throw new InvalidDataException(Err($"Invalid YAML stream in {contextEn}.", $"{contextZh}不是有效的 YAML 文档。"));
+            if (!Next(false) || p.Current is StreamEnd) {
+                if (allowEmptyDocument) return null;
                 throw new InvalidDataException(Err(
-                    "Main configuration root must be a YAML mapping (key: value).",
-                    "主配置根节点必须是 YAML 键值映射（key: value）。"));
+                    $"Main configuration must be a valid YAML mapping.",
+                    $"主配置必须是有效的 YAML 键值映射。"));
+            }
+            if (p.Current is not DocumentStart)
+                throw new InvalidDataException(Err(
+                    $"Root of {contextEn} must be a valid YAML mapping.",
+                    $"{contextZh}必须是有效的 YAML 键值映射。"));
+            if (!Next(false))
+                throw new InvalidDataException(Err("Unexpected end of YAML document.", "YAML 文档意外结束。"));
+            if (p.Current is Scalar emptyScalar && string.IsNullOrEmpty(emptyScalar.Value) && allowEmptyDocument) {
+                if (!Next(false) || p.Current is not DocumentEnd || !Next(false) || p.Current is not StreamEnd)
+                    throw new InvalidDataException(Err("Invalid YAML document structure.", "无效的 YAML 文档结构。"));
+                return null;
+            }
+            if (p.Current is not MappingStart)
+                throw new InvalidDataException(Err(
+                    $"Root of {contextEn} must be a YAML mapping (key: value).",
+                    $"{contextZh}根节点必须是 YAML 键值映射（key: value）。"));
             using var buf = new PooledBufferWriter<byte>(Math.Clamp(yaml.Length, 512, 65536));
             using (var w = new Utf8JsonWriter(buf)) WriteVal(w, 0);
             if (!Next(false) || p.Current is not DocumentEnd)
                 throw new InvalidDataException(Err("Invalid YAML document structure.", "无效的 YAML 文档结构。"));
             if (!Next(false) || p.Current is not StreamEnd)
                 throw new InvalidDataException(Err(
-                    "Multiple YAML documents (---) are not permitted in main configuration.",
-                    "主配置文件不允许包含多个 YAML 文档（---）。"));
+                    $"Multiple YAML documents (---) are not permitted in {contextEn}.",
+                    $"{contextZh}不允许包含多个 YAML 文档（---）。"));
             return JsonDocument.Parse(buf.WrittenSpan.ToArray());
         } catch (InvalidDataException) { throw; } catch (YamlException ex) {
             throw new InvalidDataException(Err($"YAML syntax error: {ex.Message}", $"YAML 语法错误：{ex.Message}"), ex);

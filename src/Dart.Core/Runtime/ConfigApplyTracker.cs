@@ -16,7 +16,8 @@ public sealed record ConfigInputSnapshot(
     string SelectedNode,
     ManagedNodeOverride? NodeOverride,
     string Fingerprint,
-    long SourceDesiredVersion = 0) {
+    long SourceDesiredVersion = 0,
+    string ProfileOverrideHash = "") {
     public static ConfigInputSnapshot Create(
         string? effectiveProfileId,
         string? profileConfigHash,
@@ -27,7 +28,8 @@ public sealed record ConfigInputSnapshot(
         AppSettings settingsSnapshot,
         string? selectedNode,
         ManagedNodeOverride? nodeOverride,
-        long sourceDesiredVersion = 0) {
+        long sourceDesiredVersion = 0,
+        string? profileOverrideYaml = null) {
         var s = (settingsSnapshot ?? new AppSettings()).Clone();
         var pin = nodeOverride?.Clone();
         var sel = selectedNode ?? AppConstants.AutoGroup;
@@ -35,11 +37,12 @@ public sealed record ConfigInputSnapshot(
             ? [.. fallbackNodes.Where(static f => f != null && HasText(f.Name)).Select(static f => f.Clone())] : [];
         EnabledRuleSetStamp[] crs = enabledRuleSets is { Count: > 0 }
             ? [.. enabledRuleSets.Where(static c => c != null)] : [];
+        var ovHash = HasText(profileOverrideYaml) ? FileUtils.Sha256Hex(profileOverrideYaml!) : "";
         var fp = ComputeFingerprint(
-            effectiveProfileId, profileConfigHash, fb, customNodesVersion, localRulesRevision, crs, s, sel, pin);
+            effectiveProfileId, profileConfigHash, fb, customNodesVersion, localRulesRevision, crs, s, sel, pin, ovHash);
         return new(
             effectiveProfileId, profileConfigHash,
-            fb, customNodesVersion, localRulesRevision, crs, s, sel, pin, fp, sourceDesiredVersion);
+            fb, customNodesVersion, localRulesRevision, crs, s, sel, pin, fp, sourceDesiredVersion, ovHash);
     }
 
     public ConfigInputSnapshot WithMutatedFields(
@@ -51,16 +54,18 @@ public sealed record ConfigInputSnapshot(
         var nextSettings = mutateSettings != null ? (mutateSettings(s0) ?? s0) : s0;
         var nextSel = selectedNode ?? SelectedNode;
         var nextPin = replaceNodeOverride ? nodeOverride : NodeOverride;
-        return Create(
-            EffectiveProfileId, ProfileConfigHash,
-            FallbackNodes, CustomNodesVersion, LocalRulesRevision, EnabledRuleSets,
-            nextSettings, nextSel, nextPin, SourceDesiredVersion);
+        var fp = ComputeFingerprint(
+            EffectiveProfileId, ProfileConfigHash, FallbackNodes, CustomNodesVersion, LocalRulesRevision, EnabledRuleSets,
+            nextSettings, nextSel, nextPin, ProfileOverrideHash);
+        return new(
+            EffectiveProfileId, ProfileConfigHash, FallbackNodes, CustomNodesVersion, LocalRulesRevision, EnabledRuleSets,
+            nextSettings, nextSel, nextPin, fp, SourceDesiredVersion, ProfileOverrideHash);
     }
 
     private static string ComputeFingerprint(
         string? effProfId, string? effProfHash, IReadOnlyList<FallbackNodeEntry> fallbackNodes,
         long customNodesVersion, long localRulesRevision, IReadOnlyList<EnabledRuleSetStamp> enabledRuleSets,
-        AppSettings s, string selectedNode, ManagedNodeOverride? pin) {
+        AppSettings s, string selectedNode, ManagedNodeOverride? pin, string profileOverrideHash) {
         var sb = new StringBuilder(512);
         sb.Append(effProfId ?? "").Append('|').Append(effProfHash ?? "").Append('|');
         foreach (var f in fallbackNodes) sb.Append(f.Name).Append(',');
@@ -91,6 +96,8 @@ public sealed record ConfigInputSnapshot(
         foreach (var kv in s.RuleGroupSelections.OrderBy(static k => k.Key, ScOrd))
             sb.Append(kv.Key).Append('=').Append(kv.Value).Append(';');
         sb.Append('|').Append(s.MainConfigYaml ?? "");
+        sb.Append('|').Append(HasText(s.GlobalProfileMergeYaml) ? FileUtils.Sha256Hex(s.GlobalProfileMergeYaml!) : "");
+        sb.Append('|').Append(profileOverrideHash);
         return FileUtils.Sha256Hex(sb.ToString());
     }
 }
@@ -140,7 +147,8 @@ public sealed class ConfigApplyTracker {
         return ConfigInputSnapshot.Create(
             effId, d.ActiveSubMetadata?.ConfigHash, d.ActiveSubMetadata?.FallbackNodes,
             d.Stamp.CustomNodesVersion, d.LocalRulesRevision, d.EnabledRuleSetStamps,
-            d.Settings, d.SelectedNode, d.NodeOverride);
+            d.Settings, d.SelectedNode, d.NodeOverride,
+            profileOverrideYaml: d.ActiveSubMetadata?.OverrideYaml);
     }
 
     internal static ConfigInputSnapshot CaptureInitialDesiredSnapshot(AppStore store) =>

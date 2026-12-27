@@ -286,6 +286,7 @@ public static class BackupManifestVerifier {
             w.Bool(false);
         }
         if (HasText(s.MainConfigYaml)) w.Str(s.MainConfigYaml!);
+        if (HasText(s.GlobalProfileMergeYaml)) w.Str($"gpm:{s.GlobalProfileMergeYaml}");
         if (!Eq(s.ControlMode, ControlConstants.DefaultMode)) w.Str($"ctrl:{s.ControlMode}");
         return w.Finish20();
     }
@@ -310,6 +311,7 @@ public static class BackupManifestVerifier {
         } else {
             w.Bool(false);
         }
+        if (HasText(sub.OverrideYaml)) w.Str($"ov:{sub.OverrideYaml}");
     }
 
     private static void WriteSubFileEntry(CanonicalWriter w, string id, string hash, bool hasRaw, string rawSha) {

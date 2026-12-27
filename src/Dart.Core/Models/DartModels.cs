@@ -729,6 +729,16 @@ public sealed class ConnectionsResponse {
     public long DownloadTotal { get; set; }
     public List<ConnectionItem>? Connections { get; set; }
 }
+public sealed class ConnectionsSummaryResponse {
+    public long UploadTotal { get; set; }
+    public long DownloadTotal { get; set; }
+    public int ActiveConnections { get; set; }
+}
+public sealed class ConnectionSummaryView {
+    public int TotalConnections { get; set; }
+    public long Up { get; set; }
+    public long Down { get; set; }
+}
 public sealed class ConnectionSnapshotView {
     public long Sequence { get; set; }
     public int TotalConnections { get; set; }

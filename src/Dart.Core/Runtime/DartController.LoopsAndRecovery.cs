@@ -145,7 +145,7 @@ public sealed partial class DartController {
             try {
                 if (!ShouldStreamTrafficNow(Environment.TickCount64)) continue;
                 if (!_isDeepSleep && NowMs() - Api.LastSessionTrafficSyncMs > 1_000)
-                    await CA(TryAsync(() => Connections.GetSnapshotAsync(sCts.Token)));
+                    await CA(TryAsync(() => Connections.GetSummaryAsync(sCts.Token)));
                 if (!ShouldStreamTrafficNow(Environment.TickCount64)) continue;
                 await CA(Api.StreamTrafficAsync(sample => {
                     TrafficUpdated?.Invoke(sample);

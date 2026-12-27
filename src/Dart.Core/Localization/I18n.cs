@@ -5,9 +5,16 @@ namespace Dart.Core.Localization;
 
 public static class I18n {
     private const string Table =
-        "nav.settings|设置|Settings;status.running|运行中|Running;status.stopped|已停止|Stopped;power.start|启动|Start;" +
+        "nav.nodes|节点与策略|Nodes & Groups;nav.subs|配置与订阅|Profiles;nav.settings|设置|Settings;" +
+        "profile.active|当前配置|Active Profile;profile.switchActive|切换当前配置|Switch Active Profile;" +
+        "profile.localOnly|仅本地节点|Local Nodes Only;profile.noneActive|未启用配置|No Active Profile;" +
+        "profile.none|暂无配置|No Profiles;profile.manage|管理配置|Manage Profiles;" +
+        "status.running|运行中|Running;status.stopped|已停止|Stopped;power.start|启动|Start;" +
         "power.stop|停止|Stop;theme.system|跟随系统|System;theme.light|浅色|Light;theme.dark|深色|Dark;" +
         "dash.sysProxy|系统代理|System Proxy;dash.activeConns|活动连接|Active Connections;" +
+        "dash.availableNodes|可用节点|Available Nodes;" +
+        "settings.catRouting|路由与 DNS|Routing & DNS;settings.builtinRules|使用精简内置分流规则|Built-in Rules;" +
+        "settings.builtinRulesDesc|启用内置精简分流规则（国内直连与广告拦截）|Use built-in China-direct and ad-blocking rules;" +
         "dash.sessionDown|会话 ↓|Session ↓;dash.sessionUp|会话 ↑|Session ↑;mode.rule|规则|Rule;mode.global|全局|Global;" +
         "mode.direct|直连|Direct;mode.block|黑洞|Block;dash.missingFletch|未检测到 Fletch 内核，可点击右侧按钮一键在线下载安装。|" +
         "Fletch Core not found. Click Manage Core to download and install it online.;" +

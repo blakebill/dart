@@ -31,7 +31,7 @@ This document defines the visual, interaction, accessibility, and lifecycle conv
 - **Modal Dialogs & Raw Profile Editor (`AppDialogs.cs`, `RawProfileEditorWindow.cs`)**: All modal `ContentDialog` flows (Local Rule, Remote Rule, Custom Node, Core Manager, Smart Regions, Fallback Nodes, GeoData, UWP Loopback, Route Inspector, Network Diagnostics, Config Checker, Port Inspector, Backup & Restore, DNS Comparator, Release Notes, TUN elevation confirmation) are unified in `AppDialogs.cs` (`ContentDialogMaxWidth = 720`). Raw profile editing uses the standalone Fluent Mica WinUI 3 `RawProfileEditorWindow` with 2D viewport virtualization (`HChunkStride = 160`, lazy row `_slots`, `UndoPatch` line-range undo/redo, full-text search).
 - **Inline Feedback**: Non-modal `<InfoBar x:Name="GlobalToast">` sits above the page `Frame`. `ShowToast` closes and re-opens `IsOpen` so screen readers reliably announce consecutive messages.
 - **Keyboard Shortcuts**:
-  - `Ctrl+1` .. `Ctrl+7`: Switch main workspace tabs
+  - `Ctrl+1` .. `Ctrl+8`: Switch main workspace tabs
   - `Ctrl+,`: Open Settings
   - `Ctrl+F`: Focus active page search box (`IShellPage.FocusSearchBox()`)
   - `Ctrl+R` / `F5`: Refresh active page

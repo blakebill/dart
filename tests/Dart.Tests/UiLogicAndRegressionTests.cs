@@ -133,6 +133,28 @@ public sealed class UiLogicAndRegressionTests
         }
 
         Assert.Equal("unknown.missing.key", I18n.T("unknown.missing.key", "en"));
+        Assert.Equal("节点与策略", I18n.T("nav.nodes", "zh"));
+        Assert.Equal("Nodes & Groups", I18n.T("nav.nodes", "en"));
+        Assert.Equal("配置与订阅", I18n.T("nav.subs", "zh"));
+        Assert.Equal("Profiles", I18n.T("nav.subs", "en"));
+        Assert.Equal("当前配置", I18n.T("profile.active", "zh"));
+        Assert.Equal("Active Profile", I18n.T("profile.active", "en"));
+        Assert.Equal("切换当前配置", I18n.T("profile.switchActive", "zh"));
+        Assert.Equal("Switch Active Profile", I18n.T("profile.switchActive", "en"));
+        Assert.Equal("仅本地节点", I18n.T("profile.localOnly", "zh"));
+        Assert.Equal("Local Nodes Only", I18n.T("profile.localOnly", "en"));
+        Assert.Equal("未启用配置", I18n.T("profile.noneActive", "zh"));
+        Assert.Equal("No Active Profile", I18n.T("profile.noneActive", "en"));
+        Assert.Equal("暂无配置", I18n.T("profile.none", "zh"));
+        Assert.Equal("No Profiles", I18n.T("profile.none", "en"));
+        Assert.Equal("管理配置", I18n.T("profile.manage", "zh"));
+        Assert.Equal("Manage Profiles", I18n.T("profile.manage", "en"));
+        Assert.Equal("可用节点", I18n.T("dash.availableNodes", "zh"));
+        Assert.Equal("Available Nodes", I18n.T("dash.availableNodes", "en"));
+        Assert.Equal("路由与 DNS", I18n.T("settings.catRouting", "zh"));
+        Assert.Equal("Routing & DNS", I18n.T("settings.catRouting", "en"));
+        Assert.Equal("使用精简内置分流规则", I18n.T("settings.builtinRules", "zh"));
+        Assert.Equal("Built-in Rules", I18n.T("settings.builtinRules", "en"));
         Assert.Equal("0 B", I18n.FormatBytes(0));
         Assert.Equal("1.50 KB", I18n.FormatBytes(1536));
         Assert.Equal("0 B/s", I18n.FormatRate(0));

@@ -249,7 +249,7 @@ internal static class UiSelfTestRunner {
                     $"{lang} nav mismatch: {win.CurrentNavDashboardLabel}/{win.CurrentNavLogsLabel}/{win.CurrentNavSettingsLabel}");
             }
             (string Tab, string Title)[] enTabs =
-                [("dashboard", "Home"), ("nodes", "Proxies & Groups"), ("logs", "Logs"), ("settings", "Settings")];
+                [("dashboard", "Home"), ("nodes", "Nodes & Groups"), ("subs", "Profiles"), ("logs", "Logs"), ("settings", "Settings")];
             var ms = metrics["i18n.roundTripMs"] = await MeasureAsync(async () => {
                 await ApplyAndVerifyNavAsync("en", "Home", "Logs", "Settings");
                 foreach (var (tab, title) in enTabs) {

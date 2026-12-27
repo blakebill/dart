@@ -405,8 +405,8 @@ public sealed partial class NodesView : ShellPageBase {
             (_filteredCount, _boundPairsCount, _hasPairsRenderHash, _lastRegionBarKey) = (0, 0, false, "");
             (_regionBarCard.Visibility, _nodesRepeater.Visibility, _nodesRepeater.ItemsSource) = (Collapsed, Collapsed, null);
             _emptyStateHost.Child = MakeEmptyActionPanel(en ? "No nodes available" : "暂无可用节点",
-                en ? "Add local nodes or import a remote subscription in Node Management." : "可前往「节点管理」添加本地节点或导入远程订阅。",
-                en ? "Open Node Management" : "前往节点管理", () => Shell.NavigateToTab("subs"));
+                en ? "Add local nodes or import a remote subscription in Profiles." : "可前往「配置与订阅」添加本地节点或导入远程订阅。",
+                I18n.T("profile.manage", lang), () => Shell.NavigateToTab("subs"));
             _emptyStateHost.Visibility = Visible;
             return;
         }

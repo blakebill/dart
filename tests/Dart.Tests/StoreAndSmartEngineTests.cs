@@ -4427,6 +4427,176 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task AppStore_ConcurrentReaders_DoNotBlockDuringSlowDiskPersist_AndFaultLeavesStateUntouched()
+    {
+        var dir = Path.Combine(_tempDir, "writer-reader-split");
+        var store = new AppStore(dir);
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-1",
+            Name = "Original Name",
+            Url = "https://example.com/sub1.yaml",
+            Format = "clash",
+            Raw = "proxies:\n  - { name: OrigNode, type: ss, server: 1.1.1.1, port: 443, cipher: aes-256-gcm, password: p1 }\n",
+            Nodes =
+            [
+                new ProxyNode
+                {
+                    Name = "OrigNode", Type = "ss", Server = "1.1.1.1",
+                    Port = 443, Cipher = "aes-256-gcm", Password = "p1"
+                }
+            ]
+        });
+
+        var initialStamp = store.GetStateVersionStamp();
+        var initialPort = store.GetSettings().MixedPort;
+
+        // 1. Pause SaveSubscription right before ConfigPath flush; UI-style readers must not block and must see prior state
+        using (var hookEntered = new ManualResetEventSlim(false))
+        using (var allowPersist = new ManualResetEventSlim(false))
+        {
+            store.BeforePersistIndexHookForTest = () =>
+            {
+                hookEntered.Set();
+                allowPersist.Wait(TimeSpan.FromSeconds(5));
+            };
+            try
+            {
+                var saveTask = Task.Run(() => store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = "sub-1",
+                    Name = "Updated Name",
+                    Url = "https://example.com/sub1.yaml",
+                    Format = "clash",
+                    Raw = "proxies:\n  - { name: UpdatedNode, type: ss, server: 2.2.2.2, port: 443, cipher: aes-256-gcm, password: p2 }\n",
+                    Nodes =
+                    [
+                        new ProxyNode
+                        {
+                            Name = "UpdatedNode", Type = "ss", Server = "2.2.2.2",
+                            Port = 443, Cipher = "aes-256-gcm", Password = "p2"
+                        }
+                    ]
+                }));
+
+                Assert.True(hookEntered.Wait(TimeSpan.FromSeconds(5)), "Writer did not reach BeforePersistIndexHookForTest.");
+
+                var sw = Stopwatch.StartNew();
+                var subs = store.ListSubscriptions();
+                var meta = store.GetSubscriptionMetadata("sub-1");
+                var activeId = store.ActiveSubId;
+                var settings = store.GetSettings();
+                var stamp = store.GetStateVersionStamp();
+                var desired = store.CaptureDesiredStateInputs();
+                var buildSnap = store.CaptureConfigBuildSnapshot();
+                sw.Stop();
+
+                Assert.True(sw.ElapsedMilliseconds < 250, $"Readers blocked during SaveSubscription persist ({sw.ElapsedMilliseconds} ms).");
+                Assert.Equal("Original Name", Assert.Single(subs).Name);
+                Assert.Equal("Original Name", meta?.Name);
+                Assert.Equal("sub-1", activeId);
+                Assert.Equal(initialPort, settings.MixedPort);
+                Assert.Equal(initialStamp, stamp);
+                Assert.Equal("Original Name", desired.ActiveSubMetadata?.Name);
+                Assert.Equal("OrigNode", Assert.Single(buildSnap.ActiveSub!.Nodes).Name);
+
+                allowPersist.Set();
+                await saveTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                allowPersist.Set();
+                store.BeforePersistIndexHookForTest = null;
+            }
+        }
+
+        Assert.Equal("Updated Name", store.GetSubscriptionMetadata("sub-1")?.Name);
+        Assert.True(store.StoreMutationVersion > initialStamp.StoreMutationVersion);
+
+        // 2. Pause UpdateSettings right before ConfigPath flush; readers must not block and must see prior settings
+        var stampBeforeSettings = store.GetStateVersionStamp();
+        using (var hookEntered = new ManualResetEventSlim(false))
+        using (var allowPersist = new ManualResetEventSlim(false))
+        {
+            store.BeforePersistIndexHookForTest = () =>
+            {
+                hookEntered.Set();
+                allowPersist.Wait(TimeSpan.FromSeconds(5));
+            };
+            try
+            {
+                var updateTask = Task.Run(() => store.UpdateSettings(s => s.MixedPort = 7955));
+                Assert.True(hookEntered.Wait(TimeSpan.FromSeconds(5)), "UpdateSettings did not reach BeforePersistIndexHookForTest.");
+
+                var sw = Stopwatch.StartNew();
+                var settingsDuring = store.GetSettings();
+                var scalarPortDuring = store.CurrentMixedPort;
+                var stampDuring = store.GetStateVersionStamp();
+                var subsDuring = store.ListSubscriptions();
+                sw.Stop();
+
+                Assert.True(sw.ElapsedMilliseconds < 250, $"Readers blocked during UpdateSettings persist ({sw.ElapsedMilliseconds} ms).");
+                Assert.Equal(initialPort, settingsDuring.MixedPort);
+                Assert.Equal(initialPort, scalarPortDuring);
+                Assert.Equal(stampBeforeSettings, stampDuring);
+                Assert.Single(subsDuring);
+
+                allowPersist.Set();
+                await updateTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                allowPersist.Set();
+                store.BeforePersistIndexHookForTest = null;
+            }
+        }
+
+        Assert.Equal(7955, store.GetSettings().MixedPort);
+        Assert.Equal(7955, store.CurrentMixedPort);
+
+        // 3. Failure injected in BeforePersistIndexHookForTest leaves live state untouched and removes newly staged orphan payloads
+        var stampBeforeFault = store.GetStateVersionStamp();
+        var secretVerBeforeFault = store.SecretMaterialVersion;
+        var cachedIdBeforeFault = store.CachedProfileIdForTest;
+        var profileFilesBefore = Directory.GetFiles(store.ProfilesDirectory).Select(Path.GetFileName).Order().ToArray();
+
+        store.BeforePersistIndexHookForTest = () => throw new IOException("Simulated disk flush failure");
+        try
+        {
+            Assert.Throws<IOException>(() => store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-1",
+                Name = "Should Not Commit",
+                Url = "https://example.com/sub1-fault.yaml",
+                Format = "clash",
+                Raw = "proxies:\n  - { name: FaultNode, type: ss, server: 3.3.3.3, port: 443, cipher: aes-256-gcm, password: p3 }\n",
+                Nodes =
+                [
+                    new ProxyNode
+                    {
+                        Name = "FaultNode", Type = "ss", Server = "3.3.3.3",
+                        Port = 443, Cipher = "aes-256-gcm", Password = "p3"
+                    }
+                ]
+            }));
+        }
+        finally
+        {
+            store.BeforePersistIndexHookForTest = null;
+        }
+
+        Assert.Equal(stampBeforeFault, store.GetStateVersionStamp());
+        Assert.Equal(secretVerBeforeFault, store.SecretMaterialVersion);
+        Assert.Equal(7955, store.CurrentMixedPort);
+        Assert.Equal(cachedIdBeforeFault, store.CachedProfileIdForTest);
+        Assert.Equal("Updated Name", store.GetSubscriptionMetadata("sub-1")?.Name);
+        Assert.Equal("UpdatedNode", Assert.Single(store.GetSubscription("sub-1")!.Nodes).Name);
+        var profileFilesAfter = Directory.GetFiles(store.ProfilesDirectory).Select(Path.GetFileName).Order().ToArray();
+        Assert.Equal(profileFilesBefore, profileFilesAfter);
+    }
+
     public void Dispose()
     {
         try

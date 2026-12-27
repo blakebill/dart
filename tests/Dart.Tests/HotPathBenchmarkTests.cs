@@ -501,7 +501,7 @@ public sealed class HotPathBenchmarkTests : IDisposable
             Assert.Equal(0, row.Failures);
             Assert.True(row.TotalP50Ms > 0);
             Assert.True(row.DiskWriteP50Ms > 0);
-            Assert.True(row.LockHoldP50Ms >= row.CloneP50Ms);
+            Assert.True(row.TotalP50Ms >= row.CloneP50Ms);
             Assert.True(row.TotalMinMs <= row.TotalP50Ms);
             Assert.True(row.TotalP50Ms <= row.TotalP95Ms);
             Assert.True(row.TotalP95Ms <= row.TotalP99Ms);

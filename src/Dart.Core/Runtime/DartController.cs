@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Text.Json;
@@ -40,6 +41,8 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     }
 
     private readonly SemaphoreSlim _sweepLock = new(1, 1), _recoveryLock = new(1, 1);
+    private readonly ConcurrentDictionary<string, NodeDropDiagnostics> _profileDropDiagnostics = new(ScOrd);
+    private volatile NodeDropDiagnostics? _lastCustomImportDiagnostics;
     private readonly Lock _crashLock = new(), _smartLock = new(), _wakeGate = new(), _loopCtsLock = new(), _nodeCacheLock = new();
     private readonly Queue<long> _crashTimestamps = new();
     private readonly AutoNodeSelector _autoSelector = new();
@@ -95,6 +98,14 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     public string? StartupIssueMessage => Volatile.Read(ref _startupIssue) is { } issue
         ? (IsEn ? issue.MessageEn : issue.MessageZh) : null;
     public DnsRecordsSnapshot? LastDnsSnapshot { get; set; }
+    public NodeDropDiagnostics? LastCustomImportDiagnostics => _lastCustomImportDiagnostics;
+    public NodeDropDiagnostics? GetProfileDropDiagnostics(string? profileId) =>
+        Blank(profileId) ? null : _profileDropDiagnostics.TryGetValue(profileId, out var d) && d.HasDrops ? d : null;
+    internal void RecordProfileDropDiagnostics(string profileId, NodeDropDiagnostics? diagnostics) {
+        if (Blank(profileId)) return;
+        if (diagnostics is { HasDrops: true }) _profileDropDiagnostics[profileId] = diagnostics.Clone();
+        else _profileDropDiagnostics.TryRemove(profileId, out _);
+    }
     public CoreRuntimeState RuntimeState {
         get => _runtime.RuntimeState;
         private set => _runtime.RuntimeState = value;
@@ -190,11 +201,13 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
             CommitMutationAsync = (restart, ct) => CommitMutationAsync(restart, ct),
             RecoverRunningCoreAfterRollbackAsync = RecoverRunningCoreAfterRollbackAsync, TrimIfDeepSleep = TrimIfDeepSleep
         });
-        _activation = new(Store, Core, Transactions, _recovery, _runtime, _applyTracker, host);
+        _activation = new(Store, Core, Transactions, _recovery, _runtime, _applyTracker, host, RecordProfileDropDiagnostics);
         _subNodes = new(Store, History, Transactions, _recovery, _runtime, _applyTracker, new() {
             Host = host, CommitMutationAsync = CommitMutationAsync,
             StartCoreAsync = ct => StartCoreAsync(ct), RestartCoreIfRunningAsync = ct => RestartCoreIfRunningAsync(ct),
-            TrimIfDeepSleep = TrimIfDeepSleep
+            TrimIfDeepSleep = TrimIfDeepSleep,
+            RecordProfileDropDiagnostics = RecordProfileDropDiagnostics,
+            RecordCustomImportDiagnostics = d => _lastCustomImportDiagnostics = d?.HasDrops == true ? d.Clone() : null
         }, Core, _activation);
         _backupRestore = new(Store, Backups, Transactions, _recovery, _runtime, _applyTracker,
             _activation, _subNodes, _rules, new() {

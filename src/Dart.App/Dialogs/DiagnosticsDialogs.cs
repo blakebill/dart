@@ -122,6 +122,51 @@ public static partial class AppDialogs {
         if (openMainEditor) await ShowMainConfigEditorDialogAsync(xamlRoot, ctrl);
     }
 
+    public static async Task ShowDropDiagnosticsDialogAsync(
+        XamlRoot? xamlRoot, DartController ctrl, string title, NodeDropDiagnostics diagnostics, bool offerConfigPreview = false) {
+        var openConfigPreview = false;
+        using (var g = Enter(xamlRoot, ctrl, out var root, out var en)) {
+            if (!g.Ok) return;
+            string T(string e, string z) => en ? e : z;
+            var reasonSummary = diagnostics.FormatReasonSummary(en, maxReasons: 6);
+            var summaryHeader = MakeSubPanel(VStack(4,
+                Cols("1*,Auto", 8,
+                    Txt(T($"Skipped {diagnostics.SkippedCount} entry(ies)", $"共跳过 {diagnostics.SkippedCount} 条"), 13.5, semi: true),
+                    MakeBadge(T($"{diagnostics.ReasonCounts.Count} reason(s)", $"{diagnostics.ReasonCounts.Count} 类原因"), "warn")),
+                MakeSelTxt(reasonSummary, 12, subtle: true)), new(12, 8, 12, 8), 6);
+            var list = new StackPanel { Spacing = 6, Padding = new(0, 0, 12, 0) };
+            if (diagnostics.Samples.Count == 0) {
+                list.Children.Add(MakeSubPanel(Txt(
+                    T("No individual item samples were captured; inspect Config Preview for full generated details.",
+                      "未捕获单条样本明细，可打开配置预览查看完整生成详情。"), 12, subtle: true, wrap: true), new(12, 8, 12, 8), 6));
+            } else {
+                foreach (var sample in diagnostics.Samples) {
+                    var idxText = sample.Index > 0 ? $"#{sample.Index}" : "#";
+                    var reasonText = NodeDropDiagnostics.FormatReasonLabel(sample.ReasonCode, en);
+                    var row = Cols("Auto,1*,Auto", 8,
+                        MakeBadge(idxText, "neutral"),
+                        MakeTipTxt(sample.Label, 12.5, semi: true),
+                        MakeBadge(reasonText, "warn"));
+                    list.Children.Add(MakeRowCard(row));
+                }
+                if (diagnostics.SkippedCount > diagnostics.Samples.Count) {
+                    var extra = diagnostics.SkippedCount - diagnostics.Samples.Count;
+                    list.Children.Add(Txt(
+                        T($"Showing first {diagnostics.Samples.Count} of {diagnostics.SkippedCount} skipped entries ({extra} more omitted).",
+                          $"仅展示前 {diagnostics.Samples.Count} 条，共跳过 {diagnostics.SkippedCount} 条（其余 {extra} 条已省略）。"),
+                        11.5, subtle: true, wrap: true));
+                }
+            }
+            var dlg = BuildDlg(root, title, VStack(10, summaryHeader, MakeDialogScroll(list, maxH: 340)),
+                pri: offerConfigPreview ? T("Config Preview", "配置预览") : null,
+                close: T("Close", "关闭"), w: DlgW(root, 440, 580), maxW: 660,
+                def: ContentDialogButton.Close);
+            if (offerConfigPreview) dlg.PrimaryButtonClick += (_, _) => openConfigPreview = true;
+            await ShowDialogSerializedAsync(dlg);
+        }
+        if (openConfigPreview) await ShowConfigCheckerDialogAsync(xamlRoot, ctrl);
+    }
+
     // ==================== DIAGNOSTICS & CONNECTION DETAILS ====================
     public static Task ShowRouteInspectorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
         var en = IsEn(ctrl);

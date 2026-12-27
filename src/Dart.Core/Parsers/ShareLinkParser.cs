@@ -19,7 +19,8 @@ public static class ShareLinkParser {
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_=-");
     private static readonly SearchValues<string> ShareSchemes = SearchValues.Create([
         "vmess://", "vless://", "trojan://", "ss://", "ssr://", "hysteria://", "hysteria2://",
-        "tuic://", "hy2://", "anytls://", "halo://", "socks://", "socks5://", "socks5h://", "socksh://"
+        "tuic://", "hy2://", "anytls://", "halo://", "socks://", "socks5://", "socks5h://", "socksh://",
+        "wireguard://"
     ], Ci);
     private static readonly JsonElement JsonTrueElement = CreateJsonTrueElement();
     private static JsonElement CreateJsonTrueElement() {
@@ -67,49 +68,141 @@ public static class ShareLinkParser {
         return false;
     }
 
-    public static List<ProxyNode> ParseSubscriptionLinks(string rawText, bool alreadyDecoded = false) {
-        if (string.IsNullOrWhiteSpace(rawText)) return [];
+    public static List<ProxyNode> ParseSubscriptionLinks(string rawText, bool alreadyDecoded = false) =>
+        ParseSubscriptionLinksWithDiagnostics(rawText, alreadyDecoded).Nodes;
+
+    public static (List<ProxyNode> Nodes, NodeDropDiagnostics Diagnostics) ParseSubscriptionLinksWithDiagnostics(
+        string rawText, bool alreadyDecoded = false) {
+        var diag = new NodeDropDiagnostics { Source = "import" };
+        if (string.IsNullOrWhiteSpace(rawText)) return ([], diag);
         var clean = rawText.TrimStart('\uFEFF');
         var src = (!alreadyDecoded && TryProbablyBase64Decode(clean, out var dec) ? dec : clean).TrimStart('\uFEFF');
         List<ProxyNode> nodes = [];
-        foreach (var raw in src.AsSpan().EnumerateLines())
-            if (raw.Trim().TrimStart('\uFEFF') is { IsEmpty: false } l && l[0] != '#' && !l.StartsWith("//", Ord)
-                && ParseSingleLink(l.ToString()) is { } n) nodes.Add(n);
-        return nodes;
+        var lineNo = 0;
+        foreach (var raw in src.AsSpan().EnumerateLines()) {
+            lineNo++;
+            if (raw.Trim().TrimStart('\uFEFF') is not { IsEmpty: false } l || l[0] == '#' || l.StartsWith("//", Ord)) continue;
+            var line = l.ToString();
+            if (TryParseSingleLink(line, out var n, out var reason) && n != null) nodes.Add(n);
+            else diag.Record(lineNo, ExtractDiagnosticLabel(line), reason ?? "invalid-entry");
+        }
+        return (nodes, diag);
     }
 
-    private static bool TryNormalizeHostAndPort(ProxyNode node) {
+    private static bool TryNormalizeHostAndPort(ProxyNode node, out string? failureReason) {
         node.Server = StripBrackets(node.Server.Trim());
-        return !string.IsNullOrEmpty(node.Server) && node.Port is >= 1 and <= 65535;
+        if (string.IsNullOrEmpty(node.Server)) { failureReason = "missing-server"; return false; }
+        if (node.Port is < 1 or > 65535) { failureReason = "invalid-port"; return false; }
+        failureReason = null;
+        return true;
     }
 
-    public static ProxyNode? ParseSingleLink(string rawLink) {
-        if (string.IsNullOrWhiteSpace(rawLink)) return null;
+    private static bool TryNormalizeHostAndPort(ProxyNode node) => TryNormalizeHostAndPort(node, out _);
+
+    private static string ExtractDiagnosticLabel(string line) {
+        var (_, frag) = SplitFragment(line);
+        if (!string.IsNullOrWhiteSpace(frag)) return frag.Trim();
+        var sep = line.IndexOf("://", Ord);
+        if (sep > 0) {
+            var scheme = line[..sep].ToLowerInvariant();
+            var rest = line[(sep + 3)..];
+            var qIdx = rest.IndexOfAny(['?', '#']);
+            if (qIdx >= 0) rest = rest[..qIdx];
+            var atIdx = rest.LastIndexOf('@');
+            if (atIdx >= 0 && atIdx + 1 < rest.Length) return $"{scheme}://{rest[(atIdx + 1)..]}";
+            return $"{scheme}://{(rest.Length > 36 ? rest[..36] + "…" : rest)}";
+        }
+        return line;
+    }
+
+    private static string ClassifyUriCreateFailure(string noHash, int sep) {
+        var rest = noHash.AsSpan(sep + 3);
+        var endIdx = rest.IndexOfAny('/', '?');
+        var auth = endIdx >= 0 ? rest[..endIdx] : rest;
+        if (auth.IsEmpty) return "missing-server";
+        var atIdx = auth.LastIndexOf('@');
+        var hostPort = atIdx >= 0 ? auth[(atIdx + 1)..] : auth;
+        if (hostPort.IsEmpty) return "missing-server";
+        if (hostPort[0] == '[') {
+            var cl = hostPort.IndexOf(']');
+            if (cl <= 1) return "invalid-uri";
+            if (cl + 1 < hostPort.Length && hostPort[cl + 1] == ':') {
+                var portSpan = hostPort[(cl + 2)..];
+                if (portSpan.IsEmpty || !int.TryParse(portSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var p)
+                    || p is < 1 or > 65535) return "invalid-port";
+            }
+            return "invalid-uri";
+        }
+        var colon = hostPort.LastIndexOf(':');
+        if (colon == 0) return "missing-server";
+        if (colon > 0) {
+            var portSpan = hostPort[(colon + 1)..];
+            if (portSpan.IsEmpty || !int.TryParse(portSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var p)
+                || p is < 1 or > 65535) return "invalid-port";
+        }
+        return "invalid-uri";
+    }
+
+    public static ProxyNode? ParseSingleLink(string rawLink) =>
+        TryParseSingleLink(rawLink, out var node, out _) ? node : null;
+
+    public static bool TryParseSingleLink(string rawLink, out ProxyNode? node, out string? failureReason) {
+        (node, failureReason) = (null, null);
+        if (string.IsNullOrWhiteSpace(rawLink)) { failureReason = "invalid-entry"; return false; }
         var link = rawLink.Trim().TrimStart('\uFEFF');
         var sep = link.IndexOf("://", Ord);
-        if (sep <= 0) return null;
+        if (sep <= 0) { failureReason = "invalid-uri"; return false; }
         var scheme = link[..sep].ToLowerInvariant();
         var norm = scheme + link[sep..];
         try {
-            var node = scheme switch {
-                "vmess" => ParseVmess(norm[8..]),
-                "ss" => ParseShadowsocks(norm[5..]),
-                "vless" or "trojan" or "hysteria2" or "hy2" or "tuic" or "anytls" or "halo" => ParseUriNode(scheme, norm, sep),
-                "socks5" or "socks" or "socks5h" or "socksh" => ParseSocksOrHttpUri(norm, "socks5"),
-                _ => null
+            string? reason = null;
+            var parsed = scheme switch {
+                "vmess" => ParseVmess(norm[8..], out reason),
+                "ss" => ParseShadowsocks(norm[5..], out reason),
+                "vless" or "trojan" or "hysteria2" or "hy2" or "tuic" or "anytls" or "halo" => ParseUriNode(scheme, norm, sep, out reason),
+                "socks5" or "socks" or "socks5h" or "socksh" => ParseSocksOrHttpUri(norm, "socks5", out reason),
+                _ => SetUnsupportedScheme(scheme, out reason)
             };
-            return node != null && TryNormalizeHostAndPort(node) ? node : null;
-        } catch { return null; }
+            if (parsed == null) { failureReason = reason ?? "invalid-entry"; return false; }
+            if (!TryNormalizeHostAndPort(parsed, out reason)) { failureReason = reason ?? "invalid-entry"; return false; }
+            node = parsed;
+            return true;
+        } catch (FormatException) {
+            failureReason = "invalid-base64";
+            return false;
+        } catch (JsonException) {
+            failureReason = "invalid-json";
+            return false;
+        } catch {
+            failureReason = "invalid-entry";
+            return false;
+        }
     }
 
-    private static ProxyNode? ParseVmess(string body) {
+    private static ProxyNode? SetUnsupportedScheme(string scheme, out string? reason) {
+        reason = $"unsupported-scheme:{scheme}";
+        return null;
+    }
+
+    private static ProxyNode? ParseVmess(string body, out string? failureReason) {
+        failureReason = null;
         var (rawPayload, remFb) = SplitFragment(body);
-        using var doc = JsonDocument.Parse(Base64DecodeUtf8(rawPayload));
+        if (!TryBase64DecodeCore(rawPayload.AsSpan(), 0, false, false, out var decoded)) {
+            failureReason = "invalid-base64";
+            return null;
+        }
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(decoded); } catch (JsonException) {
+            failureReason = "invalid-json";
+            return null;
+        }
+        using var _ = doc;
         var r = doc.RootElement;
-        if (r.ValueKind != JsonValueKind.Object) return null;
+        if (r.ValueKind != JsonValueKind.Object) { failureReason = "invalid-json"; return null; }
         string add = JStr(r, "add"), net = NonEmptyOr(JStr(r, "net"), "tcp"), host = JStr(r, "host");
         var port = JInt(r, "port") ?? 0;
-        if (string.IsNullOrWhiteSpace(add) || port is < 1 or > 65535) return null;
+        if (string.IsNullOrWhiteSpace(add)) { failureReason = "missing-server"; return null; }
+        if (port is < 1 or > 65535) { failureReason = "invalid-port"; return null; }
         var isTls = JStr(r, "tls").Equals("tls", Ci) || (r.TryGetProperty("tls", out var te) && te.ValueKind == JsonValueKind.True);
         var n = new ProxyNode {
             Type = "vmess", Server = add, Port = port, Uuid = JStr(r, "id"), AlterId = JInt(r, "aid") ?? 0,
@@ -125,15 +218,22 @@ public static class ShareLinkParser {
         return n;
     }
 
-    private static ProxyNode? ParseUriNode(string scheme, string norm, int sep) {
+    private static ProxyNode? ParseUriNode(string scheme, string norm, int sep, out string? failureReason) {
+        failureReason = null;
         var (type, link, defPort) = scheme is "hysteria2" or "hy2" ? ("hysteria2", "hysteria2" + norm[sep..], 443)
             : scheme == "halo" ? ("halo", norm, 443) : (scheme, norm, 0);
         var (noHash, frag) = SplitFragment(link);
-        if (!Uri.TryCreate(noHash, UriKind.Absolute, out var uri) || (uri.Port <= 0 && defPort <= 0)) return null;
+        if (!Uri.TryCreate(noHash, UriKind.Absolute, out var uri)) {
+            failureReason = ClassifyUriCreateFailure(noHash, type.Length);
+            return null;
+        }
+        var server = StripBrackets(uri.Host.Trim());
+        if (string.IsNullOrEmpty(server)) { failureReason = "missing-server"; return null; }
+        if (uri.Port <= 0 && defPort <= 0) { failureReason = "invalid-port"; return null; }
         var q = string.IsNullOrEmpty(uri.Query) ? new(SC.OrdinalIgnoreCase) : ParseQuery(uri.Query.AsSpan().TrimStart('?'));
         string? Q(string k) => q.GetValueOrDefault(k);
-        var server = StripBrackets(uri.Host.Trim());
         var port = uri.Port > 0 ? uri.Port : defPort;
+        if (port is < 1 or > 65535) { failureReason = "invalid-port"; return null; }
         var n = new ProxyNode {
             Type = type, Name = NonEmptyOr(frag, $"{server}:{port}"), Server = server, Port = port, DialerProxy = CleanQueryDialer(q)
         };
@@ -149,7 +249,7 @@ public static class ShareLinkParser {
                         ApplyQueryTls(n, q, host, true);
                         if (sec == "reality") {
                             var pbk = (Q("pbk") ?? "").Trim();
-                            if (string.IsNullOrEmpty(pbk)) return null;
+                            if (string.IsNullOrEmpty(pbk)) { failureReason = "missing-reality-pbk"; return null; }
                             n.Reality = new() { PublicKey = pbk, ShortId = (Q("sid") ?? "").Trim() };
                         }
                     }
@@ -180,7 +280,7 @@ public static class ShareLinkParser {
                 break;
             case "halo": {
                     n.Password = NonEmptyOr(SafeUnescape(uri.UserInfo), Q("password") ?? "");
-                    if (string.IsNullOrEmpty(n.Password)) return null;
+                    if (string.IsNullOrEmpty(n.Password)) { failureReason = "missing-halo-password"; return null; }
                     n.Flow = NullIfEmpty((Q("flow") ?? "").Trim().ToLowerInvariant()) switch {
                         "splice" => "halo-splice",
                         "cdn" => "halo-cdn",
@@ -206,24 +306,39 @@ public static class ShareLinkParser {
         return n;
     }
 
-    private static ProxyNode? ParseShadowsocks(string restInput) {
+    private static ProxyNode? ParseShadowsocks(string restInput, out string? failureReason) {
+        failureReason = null;
         var (beforeHash, name) = SplitFragment(restInput);
         var (rest, query) = SplitQuery(beforeHash);
         string cred, hostPart;
         if (rest.LastIndexOf('@') is > 0 and var atIdx) {
             var plain = SafeUnescape(rest[..atIdx]);
-            (cred, hostPart) = (plain.Contains(':') ? plain : Base64DecodeUtf8(plain), rest[(atIdx + 1)..].TrimEnd('/'));
+            if (plain.Contains(':')) cred = plain;
+            else if (!TryBase64DecodeCore(plain.AsSpan(), 0, false, false, out cred)) {
+                failureReason = "invalid-base64";
+                return null;
+            }
+            hostPart = rest[(atIdx + 1)..].TrimEnd('/');
         } else {
-            var dec = Base64DecodeUtf8(rest.TrimEnd('/'));
+            if (!TryBase64DecodeCore(rest.TrimEnd('/').AsSpan(), 0, false, false, out var dec)) {
+                failureReason = "invalid-base64";
+                return null;
+            }
             var decAt = dec.LastIndexOf('@');
-            if (decAt <= 0) return null;
+            if (decAt <= 0) { failureReason = "invalid-shadowsocks"; return null; }
             cred = dec[..decAt];
             var (decHost, decQuery) = SplitQuery(dec[(decAt + 1)..]);
             if (query.Count == 0) query = decQuery;
             hostPart = decHost;
         }
         var colon = cred.IndexOf(':');
-        if (colon <= 0 || !TrySplitHostPort(hostPart, out var server, out var port)) return null;
+        if (colon <= 0) { failureReason = "invalid-shadowsocks"; return null; }
+        if (!TrySplitHostPort(hostPart, out var server, out var port)) {
+            failureReason = string.IsNullOrWhiteSpace(hostPart) || hostPart.StartsWith(':') ? "missing-server" : "invalid-port";
+            return null;
+        }
+        if (string.IsNullOrWhiteSpace(server)) { failureReason = "missing-server"; return null; }
+        if (port is < 1 or > 65535) { failureReason = "invalid-port"; return null; }
         var node = new ProxyNode {
             Type = "ss", Name = NonEmptyOr(name, $"{server}:{port}"), Server = server, Port = port,
             Cipher = cred[..colon], Password = cred[(colon + 1)..], DialerProxy = CleanQueryDialer(query)
@@ -332,9 +447,9 @@ public static class ShareLinkParser {
     private static List<string> SplitCsv(string? s) => string.IsNullOrWhiteSpace(s) ? []
         : [.. s.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)];
 
-    private static List<ProxyNode>? TryParseYamlBatch(string rawText, string trimmed) {
-        static List<ProxyNode>? TryParse(string y) {
-            try { return ClashYamlParser.Parse(y) is { Nodes.Count: > 0 } d ? d.Nodes : null; } catch { return null; }
+    private static ParsedClashDocument? TryParseYamlBatch(string rawText, string trimmed) {
+        static ParsedClashDocument? TryParse(string y) {
+            try { return ClashYamlParser.Parse(y) is { Nodes.Count: > 0 } d ? d : null; } catch { return null; }
         }
         if (trimmed.Contains("proxies:", Ci) && TryParse(trimmed) is { } full) return full;
         if (!trimmed.Contains("type:", Ci) || !trimmed.Contains("server:", Ci)) return null;
@@ -354,22 +469,40 @@ public static class ShareLinkParser {
         return TryParse(sb.ToString());
     }
 
-    public static List<ProxyNode> ParseCustomNodeBatchInput(string rawText, string defaultHostPortProto = "socks5") {
-        if (string.IsNullOrWhiteSpace(rawText)) return [];
+    public static List<ProxyNode> ParseCustomNodeBatchInput(string rawText, string defaultHostPortProto = "socks5") =>
+        ParseCustomNodeBatchInputWithDiagnostics(rawText, defaultHostPortProto).Nodes;
+
+    public static (List<ProxyNode> Nodes, NodeDropDiagnostics Diagnostics) ParseCustomNodeBatchInputWithDiagnostics(
+        string rawText, string defaultHostPortProto = "socks5") {
+        var diag = new NodeDropDiagnostics { Source = "custom-import" };
+        if (string.IsNullOrWhiteSpace(rawText)) return ([], diag);
         var trimmed = rawText.Trim().TrimStart('\uFEFF');
-        if (TryParseYamlBatch(rawText, trimmed) is { } yamlNodes) return yamlNodes;
+        if (TryParseYamlBatch(rawText, trimmed) is { } yamlDoc) {
+            yamlDoc.Diagnostics.Source = "custom-import";
+            return (yamlDoc.Nodes, yamlDoc.Diagnostics);
+        }
         var src = (TryProbablyBase64Decode(trimmed, out var dec) ? dec : trimmed).TrimStart('\uFEFF');
         var defProto = defaultHostPortProto.Equals("http", Ci) ? "http" : "socks5";
         List<ProxyNode> nodes = [];
+        var lineNo = 0;
         foreach (var raw in src.AsSpan().EnumerateLines()) {
+            lineNo++;
             var line = raw.Trim().TrimStart('\uFEFF').ToString();
             if (string.IsNullOrEmpty(line) || line[0] == '#' || line.StartsWith("//", Ord)) continue;
-            var node = ParseSingleLink(line) ?? (line.StartsWith("http://", Ci) || line.StartsWith("https://", Ci)
-                ? ParseSocksOrHttpUri(line, line.StartsWith("https://", Ci) ? "https" : "http") : null)
-                ?? ParseHostPortShorthand(line, defProto);
-            if (node != null && TryNormalizeHostAndPort(node)) nodes.Add(node);
+            ProxyNode? node;
+            string? reason;
+            if (line.StartsWith("http://", Ci) || line.StartsWith("https://", Ci)) {
+                node = ParseSocksOrHttpUri(line, line.StartsWith("https://", Ci) ? "https" : "http", out reason);
+            } else if (line.Contains("://", Ord)) {
+                TryParseSingleLink(line, out node, out reason);
+            } else {
+                node = ParseHostPortShorthand(line, defProto, out reason);
+            }
+            string? normReason = null;
+            if (node != null && TryNormalizeHostAndPort(node, out normReason)) nodes.Add(node);
+            else diag.Record(lineNo, ExtractDiagnosticLabel(line), reason ?? normReason ?? "invalid-entry");
         }
-        return nodes;
+        return (nodes, diag);
     }
 
     private static (string? User, string? Pass) SplitUserPass(string raw, bool unescape = false) =>
@@ -377,13 +510,14 @@ public static class ShareLinkParser {
             ? (unescape ? SafeUnescape(raw[..c]) : raw[..c], unescape ? SafeUnescape(raw[(c + 1)..]) : raw[(c + 1)..])
             : (unescape ? SafeUnescape(raw) : raw, null);
 
-    private static ProxyNode? ParseSocksOrHttpUri(string rawUri, string normType) {
+    private static ProxyNode? ParseSocksOrHttpUri(string rawUri, string normType, out string? failureReason) {
+        failureReason = null;
         var sep = rawUri.IndexOf("://", Ord);
-        if (sep <= 0) return null;
+        if (sep <= 0) { failureReason = "invalid-uri"; return null; }
         var (beforeHash, remark) = SplitFragment(rawUri[(sep + 3)..]);
         var (head, q) = SplitQuery(beforeHash);
         var auth = head.TrimEnd('/');
-        if (string.IsNullOrEmpty(auth)) return null;
+        if (string.IsNullOrEmpty(auth)) { failureReason = "invalid-uri"; return null; }
         string? user = null, pass = null;
         var hostPort = auth;
         if (auth.LastIndexOf('@') is >= 0 and var atIdx) {
@@ -394,8 +528,12 @@ public static class ShareLinkParser {
                 (user, pass) = TryBase64DecodeCore(ui.AsSpan(), 0, false, false, out var dec) && dec.Contains(':')
                     ? SplitUserPass(dec) : (SafeUnescape(ui), null);
         }
-        if (!TrySplitHostPort(hostPort, out var host, out var port) || string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535)
+        if (!TrySplitHostPort(hostPort, out var host, out var port)) {
+            failureReason = string.IsNullOrWhiteSpace(hostPort) || hostPort.StartsWith(':') ? "missing-server" : "invalid-port";
             return null;
+        }
+        if (string.IsNullOrWhiteSpace(host)) { failureReason = "missing-server"; return null; }
+        if (port is < 1 or > 65535) { failureReason = "invalid-port"; return null; }
         var isHttps = normType.Equals("https", Ci) || IsTruthy(q.GetValueOrDefault("tls"));
         var finalType = normType is "http" or "https" ? "http" : "socks5";
         var skip = HasTruthyQuery(q, "allowInsecure", "insecure");
@@ -407,35 +545,43 @@ public static class ShareLinkParser {
         };
     }
 
-    private static ProxyNode? ParseHostPortShorthand(string line, string defProto) {
-        if (line.Contains("://", Ord) || line.Any(char.IsControl)) return null;
+    private static ProxyNode? ParseHostPortShorthand(string line, string defProto, out string? failureReason) {
+        failureReason = null;
+        if (line.Contains("://", Ord) || line.Any(char.IsControl)) { failureReason = "invalid-entry"; return null; }
         var (rawBody, remark) = SplitFragment(line);
         var body = rawBody.Trim();
-        if (string.IsNullOrEmpty(body) || body.Any(char.IsWhiteSpace)) return null;
+        if (string.IsNullOrEmpty(body) || body.Any(char.IsWhiteSpace)) { failureReason = "invalid-entry"; return null; }
         string host;
         int port;
         string? user = null, pass = null;
         if (body.LastIndexOf('@') is > 0 and var atIdx) {
-            if (!TrySplitHostPort(body[(atIdx + 1)..], out host, out port)) return null;
+            if (!TrySplitHostPort(body[(atIdx + 1)..], out host, out port)) {
+                failureReason = "invalid-port";
+                return null;
+            }
             (user, pass) = SplitUserPass(body[..atIdx]);
         } else if (body[0] == '[') {
             var cl = body.IndexOf(']');
-            if (cl <= 1 || cl + 2 > body.Length || body[cl + 1] != ':') return null;
+            if (cl <= 1 || cl + 2 > body.Length || body[cl + 1] != ':') { failureReason = "invalid-entry"; return null; }
             host = body[1..cl];
             var p = body[(cl + 2)..].Split(':', 3);
-            if (!int.TryParse(p[0], NumberStyles.None, CultureInfo.InvariantCulture, out port)) return null;
+            if (!int.TryParse(p[0], NumberStyles.None, CultureInfo.InvariantCulture, out port)) { failureReason = "invalid-port"; return null; }
             if (p.Length >= 2) user = p[1];
             if (p.Length >= 3) pass = p[2];
         } else {
-            if (IPAddress.TryParse(body, out _)) return null;
+            if (IPAddress.TryParse(body, out _)) { failureReason = "invalid-port"; return null; }
             var p = body.Split(':', 4);
-            if (p.Length < 2 || !int.TryParse(p[1], NumberStyles.None, CultureInfo.InvariantCulture, out port)) return null;
+            if (p.Length < 2) { failureReason = "invalid-entry"; return null; }
+            if (!int.TryParse(p[1], NumberStyles.None, CultureInfo.InvariantCulture, out port)) { failureReason = "invalid-port"; return null; }
             host = p[0];
             if (p.Length >= 3) user = p[2];
             if (p.Length >= 4) pass = p[3];
         }
-        if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535
-            || (!host.Contains('.') && !host.Contains(':') && host.All(char.IsAsciiDigit))) return null;
+        if (string.IsNullOrWhiteSpace(host) || (!host.Contains('.') && !host.Contains(':') && host.All(char.IsAsciiDigit))) {
+            failureReason = "missing-server";
+            return null;
+        }
+        if (port is < 1 or > 65535) { failureReason = "invalid-port"; return null; }
         var type = defProto.Equals("http", Ci) ? "http" : "socks5";
         return new() {
             Name = NonEmptyOr(remark.Trim(), $"{type.ToUpperInvariant()} {host}:{port}"), Type = type, Server = host.Trim(),

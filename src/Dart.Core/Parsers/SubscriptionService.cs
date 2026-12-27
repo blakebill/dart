@@ -16,6 +16,7 @@ public sealed class ParsedSubscriptionResult {
     public Dictionary<string, Dictionary<string, JsonElement>> ClashProxyProviders { get; init; } = new(SC.Ordinal);
     public Dictionary<string, List<string>> ClashHosts { get; init; } = new(SC.Ordinal);
     public ProfileDnsConfig? ClashDns { get; init; }
+    public NodeDropDiagnostics Diagnostics { get; init; } = new() { Source = "import" };
 }
 
 public sealed class FetchedSubscriptionResult {
@@ -74,17 +75,18 @@ public static class SubscriptionService {
         string[] cands = hasDec ? [rawText, dec] : [rawText]; var fast = new bool[cands.Length];
         static ParsedSubscriptionResult ToClash(ParsedClashDocument c) => new() {
             Format = "clash", Nodes = c.Nodes, PolicyGroups = c.PolicyGroups, ClashRules = c.Rules, ClashHosts = c.Hosts,
-            ClashRuleProviders = c.RuleProviders, ClashProxyProviders = c.ProxyProviders, ClashDns = c.Dns
+            ClashRuleProviders = c.RuleProviders, ClashProxyProviders = c.ProxyProviders, ClashDns = c.Dns,
+            Diagnostics = c.Diagnostics
         };
         for (var i = 0; i < cands.Length; i++)
             if (HasFastClashKey(cands[i]) && (fast[i] = true) && ClashYamlParser.Parse(cands[i]) is { IsClash: true } cl &&
                 (cl.Nodes.Count > 0 || cl.ProxyProviders.Count > 0)) return ToClash(cl);
-        var links = ShareLinkParser.ParseSubscriptionLinks(hasDec ? dec : rawText, alreadyDecoded: hasDec);
-        if (links.Count > 0) { DeduplicateNodeNames(links); return new() { Format = "links", Nodes = links }; }
+        var (links, linkDiag) = ShareLinkParser.ParseSubscriptionLinksWithDiagnostics(hasDec ? dec : rawText, alreadyDecoded: hasDec);
+        if (links.Count > 0) { DeduplicateNodeNames(links); return new() { Format = "links", Nodes = links, Diagnostics = linkDiag }; }
         for (var i = 0; i < cands.Length; i++)
             if (!fast[i] && ClashYamlParser.Parse(cands[i]) is var c && (c.Nodes.Count > 0 || c.ProxyProviders.Count > 0))
                 return ToClash(c);
-        return new() { Format = "unknown" };
+        return new() { Format = "unknown", Diagnostics = linkDiag };
     }
 
     public static async Task<FetchedSubscriptionResult> FetchSubscriptionAsync(

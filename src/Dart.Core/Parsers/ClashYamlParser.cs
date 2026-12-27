@@ -22,6 +22,7 @@ public sealed class ParsedClashDocument {
     public Dictionary<string, Dictionary<string, JsonElement>> ProxyProviders { get; init; } = new(SC.Ordinal);
     public Dictionary<string, List<string>> Hosts { get; init; } = new(SC.Ordinal);
     public ProfileDnsConfig? Dns { get; init; }
+    public NodeDropDiagnostics Diagnostics { get; init; } = new() { Source = "import" };
 }
 
 public static class ClashYamlParser {
@@ -89,9 +90,19 @@ public static class ClashYamlParser {
         var legacyFp = NullIfEmpty(JStr(meta, "global-client-fingerprint").Trim()) is { Length: <= 64 } fp
             && fp.IndexOfAny(['\r', '\n']) < 0 ? fp : null;
         List<ProxyNode> nodes = hasProxies ? new(proxiesEl.GetArrayLength()) : [];
-        if (hasProxies)
-            foreach (var x in proxiesEl.EnumerateArray())
-                if (x.ValueKind == JsonValueKind.Object && HydrateProxyNode(x, legacyFp) is { } nd) nodes.Add(nd);
+        var diag = new NodeDropDiagnostics { Source = "import" };
+        if (hasProxies) {
+            var itemIdx = 0;
+            foreach (var x in proxiesEl.EnumerateArray()) {
+                itemIdx++;
+                if (x.ValueKind != JsonValueKind.Object) {
+                    diag.Record(itemIdx, $"proxy #{itemIdx}", "invalid-entry");
+                    continue;
+                }
+                if (HydrateProxyNode(x, legacyFp, out var skipReason, out var skipLabel) is { } nd) nodes.Add(nd);
+                else diag.Record(itemIdx, string.IsNullOrWhiteSpace(skipLabel) ? $"proxy #{itemIdx}" : skipLabel, skipReason ?? "invalid-entry");
+            }
+        }
         SubscriptionService.DeduplicateNodeNames(nodes);
         var nodeNames = new List<string>(nodes.Count);
         foreach (var n in nodes) nodeNames.Add(n.Name);
@@ -100,7 +111,8 @@ public static class ClashYamlParser {
             PolicyGroups = PolicyGroupNormalizer.NormalizePolicyGroups(
                 ParseRawPolicyGroups(meta), nodeNames, providers.Count > 0 ? [.. providers.Keys] : []),
             Rules = hasFast ? fastRules : (JStrList(meta, "rules") ?? []), RuleProviders = ParseRuleProviders(meta),
-            ProxyProviders = providers, Hosts = ParseStringListMap(meta, "hosts", 4096, 64), Dns = ParseDns(meta)
+            ProxyProviders = providers, Hosts = ParseStringListMap(meta, "hosts", 4096, 64), Dns = ParseDns(meta),
+            Diagnostics = diag
         };
     }
 
@@ -559,7 +571,8 @@ public static class ClashYamlParser {
         return false;
     }
 
-    private static ProxyNode? HydrateProxyNode(JsonElement el, string? legacyFp) {
+    private static ProxyNode? HydrateProxyNode(JsonElement el, string? legacyFp, out string? skipReason, out string? skipLabel) {
+        (skipReason, skipLabel) = (null, null);
         var raw = ToDict(el);
         string S(string k) => raw.TryGetValue(k, out var v) ? ScalarStr(v) ?? "" : "";
         string? N(string k) => NullIfEmpty(S(k));
@@ -567,10 +580,14 @@ public static class ClashYamlParser {
         bool? B(string k) => raw.TryGetValue(k, out var v) ? ElBool(v) : null;
         JsonElement? Obj(string k) => raw.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.Object ? v : null;
         List<string>? StrList(string k) => raw.TryGetValue(k, out var v) ? ElStrList(v) : null;
+        var rawName = S("name").Trim();
         var rawType = S("type").Trim().ToLowerInvariant();
         var server = StripIpv6Brackets(S("server").Trim());
         var port = I("port") ?? 0;
-        if (string.IsNullOrEmpty(rawType) || string.IsNullOrEmpty(server) || port is < 1 or > 65535) return null;
+        skipLabel = !string.IsNullOrEmpty(rawName) ? rawName : !string.IsNullOrEmpty(server) ? server : null;
+        if (string.IsNullOrEmpty(rawType)) { skipReason = "missing-type"; return null; }
+        if (string.IsNullOrEmpty(server)) { skipReason = "missing-server"; return null; }
+        if (port is < 1 or > 65535) { skipReason = "invalid-port"; return null; }
         var fbSni = IPAddress.TryParse(server, out _) ? null : server;
         var dp = N("dialer-proxy") ?? N("detour");
         var n = new ProxyNode {

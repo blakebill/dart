@@ -416,6 +416,9 @@ public sealed partial class DartController {
     public Task<List<CustomNodeRecord>> ImportCustomNodesAsync(
         string rawText, string defaultHostPortProto = "socks5", string? dialerProxy = null, CancellationToken ct = default) =>
         _subNodes.ImportCustomNodesAsync(rawText, defaultHostPortProto, dialerProxy, ct);
+    public Task<CustomNodeImportResult> ImportCustomNodesWithDiagnosticsAsync(
+        string rawText, string defaultHostPortProto = "socks5", string? dialerProxy = null, CancellationToken ct = default) =>
+        _subNodes.ImportCustomNodesWithDiagnosticsAsync(rawText, defaultHostPortProto, dialerProxy, ct);
     public Task<bool> RemoveCustomNodeAsync(string id, CancellationToken ct = default) =>
         _subNodes.RemoveCustomNodeAsync(id, ct);
     public static string GenerateRandomProfileName(IReadOnlyCollection<string>? existingNames = null) =>
@@ -440,6 +443,8 @@ public sealed partial class DartController {
         _backupRestore.RestoreSelectedBackupAsync(token, ct);
     public Task ActivateSubscriptionAsync(string id, CancellationToken ct = default) =>
         _activation.ActivateSubscriptionAsync(id, ct);
+    public Task<ProfileActivationResult> ActivateSubscriptionWithResultAsync(string id, CancellationToken ct = default) =>
+        _activation.ActivateSubscriptionWithResultAsync(id, ct);
     public Task DeactivateSubscriptionAsync(CancellationToken ct = default) =>
         _activation.DeactivateSubscriptionAsync(ct);
 

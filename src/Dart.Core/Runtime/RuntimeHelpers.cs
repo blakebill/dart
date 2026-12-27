@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
+using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using static Dart.Core.Models.Rt;
@@ -333,6 +334,71 @@ public static class LogWindowPlanner {
         }
         return new(LogWindowSyncKind.FullRebind);
     }
+}
+
+public sealed class RuleDisplayItem(int index, string type, string payload, string target) {
+    public int Index { get; } = index;
+    public string TypeUpper { get; } = type.ToUpperInvariant();
+    public string Payload { get; } = payload;
+    public string Target { get; } = target;
+    public byte CategoryId { get; } = target.Trim().ToLowerInvariant() switch {
+        "direct" => 1,
+        "reject" or "reject-drop" or "block" => 2,
+        _ => 0
+    };
+}
+
+public static class LiveRuleLoader {
+    public static bool ShouldLoadAuthoritativeLiveRules(string? activeSubTab) =>
+        string.Equals(activeSubTab, "live", StringComparison.Ordinal);
+
+    public static RuleDisplayItem ParseRawRuleLine(int index, string raw) {
+        if (CoreConfigBuilder.TrySplitClashRule(raw, out var type, out var payload, out var target, out _))
+            return new(index, type, string.IsNullOrEmpty(payload) ? "-" : payload, target);
+        var p = raw.Split(',', StringSplitOptions.TrimEntries);
+        return p.Length >= 3 ? new(index, p[0], p[1], p[2]) : p.Length == 2 ? new(index, p[0], "-", p[1]) : new(index, "RULE", raw, "-");
+    }
+
+    public static Task<(List<RuleDisplayItem> Items, bool IsLive)> LoadAuthoritativeAsync(
+        bool isCoreRunning,
+        Func<CancellationToken, Task<List<ClashRuleItem>>> getLiveRulesAsync,
+        Func<Task<(HydratedSubscription Profile, BuiltCoreConfig Built)>> buildCurrentConfigAsync,
+        CancellationToken ct = default) =>
+        Task.Run(async () => {
+            ct.ThrowIfCancellationRequested();
+            if (isCoreRunning) {
+                try {
+                    var liveRules = await getLiveRulesAsync(ct).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
+                    if (liveRules.Count > 0) {
+                        var liveItems = new List<RuleDisplayItem>(liveRules.Count);
+                        for (var i = 0; i < liveRules.Count; i++) {
+                            if ((i & 255) == 0) ct.ThrowIfCancellationRequested();
+                            var r = liveRules[i];
+                            liveItems.Add(new(i + 1, r.Type, r.Payload, r.Proxy));
+                        }
+                        return (liveItems, true);
+                    }
+                } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+                    throw;
+                } catch { }
+            }
+            ct.ThrowIfCancellationRequested();
+            try {
+                var (_, built) = await buildCurrentConfigAsync().ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                var builtItems = new List<RuleDisplayItem>(built.Rules.Count);
+                for (var i = 0; i < built.Rules.Count; i++) {
+                    if ((i & 255) == 0) ct.ThrowIfCancellationRequested();
+                    builtItems.Add(ParseRawRuleLine(i + 1, built.Rules[i]));
+                }
+                return (builtItems, false);
+            } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+                throw;
+            } catch {
+                return (new List<RuleDisplayItem>(), false);
+            }
+        }, ct);
 }
 
 public static class ConnectionAnalytics {

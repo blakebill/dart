@@ -4,7 +4,6 @@ using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
-using Dart.Core.Serialization;
 using Dart.Core.Storage;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -25,7 +24,8 @@ namespace Dart.App.Views;
 public sealed partial class ProfilesView : ShellPageBase {
     private bool _compact, _isAdding, _isDropping;
     private string _activeSubTab = "local";
-    private int _lastLocalHash, _lastCardsHash;
+    private (bool En, int ThemeKey, long StoreEpoch, long CustomNodesVersion)? _lastLocalStamp;
+    private int _lastLocalHash, _lastLocalNodeCount, _localRebuildCount, _lastCardsHash;
     private Action<UIElement, int, bool> _navigateSubTab = null!;
     private Action<string[]?, string?> _syncTabBar = null!;
     private readonly HashSet<string> _updatingSubIds = new(StringComparer.Ordinal),
@@ -44,7 +44,9 @@ public sealed partial class ProfilesView : ShellPageBase {
         && _addLocalLabel.ReadLocalValue(TextBlock.ForegroundProperty) == DependencyProperty.UnsetValue
         && _addLabel.ReadLocalValue(TextBlock.ForegroundProperty) == DependencyProperty.UnsetValue;
     internal int LastCardsHashForTest => _lastCardsHash;
+    internal int LocalRebuildCountForTest => _localRebuildCount;
     internal void RefreshForTest() => Refresh();
+    internal void SelectSubTabForTest(string sub) => SwitchSubTab(sub, true);
     public override bool FocusSearchBox() => Initialized && _activeSubTab == "remote" && _urlInput.Focus(FocusState.Keyboard);
     protected override void OnViewReady() => Refresh();
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) { Refresh(); return Task.CompletedTask; }
@@ -175,10 +177,10 @@ public sealed partial class ProfilesView : ShellPageBase {
         var (lang, activeId, en) = (Lang, Ctrl.Store.ActiveSubId ?? "", IsEn);
         _syncTabBar([en ? "Local Nodes" : "本地节点", en ? "Remote Subscriptions" : "远程订阅"], _activeSubTab);
         SetVis(_addLocalBtn, _activeSubTab == "local"); ApplyLoc(lang);
-        var (localNodes, subs) = (Ctrl.Store.ListCustomNodes(), Ctrl.Store.ListSubscriptions(id => Ctrl.History.Has(id)));
-        _listCountBadge.Set(_activeSubTab == "local" ? (en ? $"{localNodes.Count} nodes" : $"{localNodes.Count} 个节点")
+        if (_activeSubTab == "local") RenderLocalNodes(en);
+        var subs = Ctrl.Store.ListSubscriptions(id => Ctrl.History.Has(id));
+        _listCountBadge.Set(_activeSubTab == "local" ? (en ? $"{_lastLocalNodeCount} nodes" : $"{_lastLocalNodeCount} 个节点")
             : (en ? $"{subs.Count} subscriptions" : $"{subs.Count} 个订阅"), _activeSubTab == "local" ? "indigo" : "accent");
-        RenderLocalNodes(en, localNodes);
         var hc = new HashCode();
         hc.Add(HashCode.Combine(lang, ThemeKey, activeId));
         foreach (var s in subs) {
@@ -287,16 +289,16 @@ public sealed partial class ProfilesView : ShellPageBase {
         if (!await ConfirmDeleteAsync(XamlRoot, en, "Delete Subscription", "删除订阅配置", msgEn, msgZh)) return;
         await Ctrl.RemoveSubscriptionAsync(sub.Id); Refresh();
     }
-    private void RenderLocalNodes(bool en, List<CustomNodeRecord> nodes) {
-        var hc = new HashCode();
-        hc.Add(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, nodes.Count));
-        foreach (var c in nodes) {
-            hc.Add(HashCode.Combine(c.Id, c.Enabled, c.UpdatedAt, c.Node.Name, c.Node.Type, c.Node.Server, c.Node.Port,
-                ModelFingerprints.NodeFingerprint(c.Node)));
-            hc.Add(HashCode.Combine(c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow, c.Node.Udp,
-                c.Node.PortHopInterval, EqI(c.Node.Type, "halo") ? CoreConfigBuilder.ExtractHaloUdpRelayMode(c.Node) : c.Node.UdpRelayMode));
-        }
-        SyncStaticList(_localCardsStack, nodes, hc.ToHashCode(), ref _lastLocalHash,
+    private void RenderLocalNodes(bool en) {
+        var stamp = (En: en, ThemeKey, Ctrl.Store.StoreEpoch, Ctrl.Store.CustomNodesVersion);
+        if (_lastLocalStamp == stamp && _localCardsStack.Children.Count > 0) return;
+        var nodes = Ctrl.Store.ListCustomNodes();
+        _lastLocalNodeCount = nodes.Count;
+        _lastLocalStamp = stamp;
+        _localRebuildCount++;
+        var sig = HashCode.Combine(stamp.En, stamp.ThemeKey, stamp.StoreEpoch, stamp.CustomNodesVersion);
+        if (sig == _lastLocalHash) _lastLocalHash = unchecked(sig ^ 1);
+        SyncStaticList(_localCardsStack, nodes, sig, ref _lastLocalHash,
             en ? "No local nodes yet. Click Add Node above to add manually or import links."
                : "暂无本地节点，点击右上角「添加节点」可手动填写或批量导入。", rec => BuildLocalNodeCard(rec, en));
     }

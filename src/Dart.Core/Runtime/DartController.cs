@@ -572,8 +572,16 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
         Fu.TryDelete(SessionPath);
     }
 
+    public static string FormatGuiErrorMessage(string message) =>
+        message.Contains("level=error", IC) || message.Contains("level=fatal", IC)
+            ? message
+            : $"level=error {message}";
+
     public void RaiseStateChanged() => StateChanged?.Invoke();
-    public void RaiseToast(string msg, bool isError) => ToastRequested?.Invoke(msg, isError);
+    public void RaiseToast(string msg, bool isError) {
+        if (isError && HasText(msg)) Core.AppendGuiLog(FormatGuiErrorMessage(msg));
+        ToastRequested?.Invoke(msg, isError);
+    }
     public ReleaseNotesEntry? PeekPendingWhatsNew() {
         var (cur, last, has) = (AppVersion, Store.GetLastSeenAppVersion(), File.Exists(WhatsNewPath));
         if (ReleaseNotesCatalog.TryResolvePendingWhatsNew(cur, last, Store.HadExistingConfigOnLoad, has, out var entry)) return entry;

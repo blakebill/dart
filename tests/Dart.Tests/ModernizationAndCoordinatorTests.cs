@@ -1042,6 +1042,105 @@ public sealed class ModernizationAndCoordinatorTests
     }
 
     [Fact]
+    public async Task ClashApiClient_SendStatusAsync_SurfacesServerErrorMessageOnNonSuccess()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var firstLine = await ReadHttpRequestLineAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            if (firstLine.StartsWith("PATCH /configs ", StringComparison.Ordinal))
+                            {
+                                await WriteHttpResponseAsync(
+                                    client,
+                                    stream,
+                                    400,
+                                    "Bad Request",
+                                    """{"message":"invalid mode 'bogus' (expected 'rule', 'global', or 'direct')"}""",
+                                    serverCts.Token);
+                            }
+                            else if (firstLine.StartsWith("DELETE /connections/999 ", StringComparison.Ordinal))
+                            {
+                                await WriteHttpResponseAsync(
+                                    client,
+                                    stream,
+                                    404,
+                                    "Not Found",
+                                    """{"message":"connection '999' not found"}""",
+                                    serverCts.Token);
+                            }
+                            else if (firstLine.StartsWith("POST /empty-error ", StringComparison.Ordinal))
+                            {
+                                await WriteHttpResponseAsync(
+                                    client,
+                                    stream,
+                                    500,
+                                    "Internal Server Error",
+                                    "",
+                                    serverCts.Token);
+                            }
+                            else
+                            {
+                                await WriteHttpResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                            }
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        try
+        {
+            using var api = new ClashApiClient();
+            api.Configure(port, "test-secret");
+
+            var badModeEx = await Assert.ThrowsAsync<HttpRequestException>(() => api.PatchModeAsync("bogus"));
+            Assert.Equal(HttpStatusCode.BadRequest, badModeEx.StatusCode);
+            Assert.Equal("invalid mode 'bogus' (expected 'rule', 'global', or 'direct')", badModeEx.Message);
+
+            var notFoundEx = await Assert.ThrowsAsync<HttpRequestException>(() => api.CloseConnectionAsync("999"));
+            Assert.Equal(HttpStatusCode.NotFound, notFoundEx.StatusCode);
+            Assert.Equal("connection '999' not found", notFoundEx.Message);
+
+            var emptyErrEx = await Assert.ThrowsAsync<HttpRequestException>(
+                () => api.SendStatusAsync(HttpMethod.Post, "/empty-error"));
+            Assert.Equal(HttpStatusCode.InternalServerError, emptyErrEx.StatusCode);
+            Assert.Contains("HTTP 500", emptyErrEx.Message, StringComparison.Ordinal);
+
+            var nonThrowing = await api.SendStatusAsync(
+                HttpMethod.Patch,
+                "/configs",
+                """{"mode":"bogus"}""",
+                ensureOk: false);
+            Assert.False(nonThrowing);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
     public async Task ClashApiClient_VerifyRuntimeConfigAsync_ValidatesModeProxiesRulesAndHandlesMismatchOrTimeout()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

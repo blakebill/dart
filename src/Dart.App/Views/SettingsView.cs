@@ -100,7 +100,9 @@ public sealed partial class SettingsView : ShellPageBase {
     private FrameworkElement MakeToggle(Func<AppSettings, bool> get, Action<AppSettings, bool> set,
         bool restartCore = false, Func<AppSettings, bool>? shouldRestart = null, Action<bool>? onToggled = null) {
         var sw = new ToggleSwitch();
-        (FrameworkElement host, ProgressRing? ring) = restartCore ? WrapBusyControl(sw) : (sw, null);
+        FrameworkElement host = sw;
+        ProgressRing? ring = null;
+        if (restartCore) (host, ring) = WrapBusyControl(sw);
         _syncValues.Add(s => sw.IsOn = get(s));
         void SyncAuthoritative() {
             var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
@@ -155,7 +157,7 @@ public sealed partial class SettingsView : ShellPageBase {
         ring = wrapped.Ring;
         return wrapped.Host;
     }
-    private FrameworkElement BindAutoLaunchToggle(ToggleSwitch sw, bool isAuto, string failEn, string failZh) {
+    private StackPanel BindAutoLaunchToggle(ToggleSwitch sw, bool isAuto, string failEn, string failZh) {
         var (host, ring) = WrapBusyControl(sw);
         AppSettings Save(bool v) => Ctrl.Store.UpdateSettings(s => { if (isAuto) s.AutoLaunch = v; else s.SilentStart = v; });
         void Revert(bool prev) {

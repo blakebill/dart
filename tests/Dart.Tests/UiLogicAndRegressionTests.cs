@@ -2003,4 +2003,94 @@ public sealed class UiLogicAndRegressionTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void AppStore_CustomNodeMutationsAndSnapshotRestore_AdvanceVersionCounters()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-custom-ver-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var store = new AppStore(tempRoot);
+            var v0 = store.CustomNodesVersion;
+            var e0 = store.StoreEpoch;
+
+            // 1. SaveCustomNode (insert) advances CustomNodesVersion without changing StoreEpoch
+            var saved = store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = "cn-ver-1",
+                Enabled = true,
+                Node = new ProxyNode
+                {
+                    Name = "VerNode-1",
+                    Type = "ss",
+                    Server = "1.2.3.4",
+                    Port = 8388,
+                    Cipher = "aes-256-gcm",
+                    Password = "pw-1"
+                }
+            });
+            var v1 = store.CustomNodesVersion;
+            Assert.True(v1 > v0, $"Expected SaveCustomNode insert to advance CustomNodesVersion ({v0} -> {v1})");
+            Assert.Equal(e0, store.StoreEpoch);
+
+            // 2. SaveCustomNode (in-place update) advances CustomNodesVersion
+            saved.Enabled = false;
+            store.SaveCustomNode(saved);
+            var v2 = store.CustomNodesVersion;
+            Assert.True(v2 > v1, $"Expected SaveCustomNode update to advance CustomNodesVersion ({v1} -> {v2})");
+            Assert.Equal(e0, store.StoreEpoch);
+
+            // 3. SaveCustomNodesBatch advances CustomNodesVersion
+            var batch = store.SaveCustomNodesBatch(
+            [
+                new ProxyNode
+                {
+                    Name = "BatchNode-1",
+                    Type = "ss",
+                    Server = "5.6.7.8",
+                    Port = 8388,
+                    Cipher = "aes-256-gcm",
+                    Password = "pw-2"
+                },
+                new ProxyNode
+                {
+                    Name = "BatchNode-2",
+                    Type = "trojan",
+                    Server = "9.9.9.9",
+                    Port = 443,
+                    Password = "pw-3"
+                }
+            ]);
+            Assert.Equal(2, batch.Count);
+            var v3 = store.CustomNodesVersion;
+            Assert.True(v3 > v2, $"Expected SaveCustomNodesBatch to advance CustomNodesVersion ({v2} -> {v3})");
+            Assert.Equal(e0, store.StoreEpoch);
+
+            // Export snapshot before removal so restore brings back prior state
+            var snapshot = store.ExportSnapshot();
+
+            // 4. RemoveCustomNode on non-existent ID does not advance CustomNodesVersion
+            Assert.False(store.RemoveCustomNode("cn-does-not-exist"));
+            Assert.Equal(v3, store.CustomNodesVersion);
+
+            // 5. RemoveCustomNode on existing ID advances CustomNodesVersion
+            Assert.True(store.RemoveCustomNode(saved.Id));
+            var v4 = store.CustomNodesVersion;
+            Assert.True(v4 > v3, $"Expected RemoveCustomNode to advance CustomNodesVersion ({v3} -> {v4})");
+            Assert.Equal(e0, store.StoreEpoch);
+
+            // 6. Backup snapshot restore advances both CustomNodesVersion and StoreEpoch
+            store.ReplaceSnapshot(snapshot);
+            var v5 = store.CustomNodesVersion;
+            var e1 = store.StoreEpoch;
+            Assert.True(v5 > v4, $"Expected ReplaceSnapshot to advance CustomNodesVersion ({v4} -> {v5})");
+            Assert.True(e1 > e0, $"Expected ReplaceSnapshot to advance StoreEpoch ({e0} -> {e1})");
+            Assert.Equal(3, store.ListCustomNodes().Count);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

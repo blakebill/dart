@@ -1604,4 +1604,95 @@ public sealed class HotPathBenchmarkTests : IDisposable
             try { await serverTask; } catch { }
         }
     }
+
+    [Fact]
+    public void ProfilesView_LocalNodesRefresh_2000CustomNodes_VersionStampVsLegacyFingerprint()
+    {
+        var storeDir = Path.Combine(_tempDir, "profiles-local-2000");
+        var store = SeedSyntheticAppStore(storeDir, localRuleCount: 0, customNodeCount: AppStore.MaxCustomNodes, subCount: 0);
+        const bool en = false;
+        const int themeKey = 0;
+
+        int LegacyRefreshHash()
+        {
+            var nodes = store.ListCustomNodes();
+            var hc = new HashCode();
+            hc.Add(HashCode.Combine(en, themeKey, store.CustomNodesVersion, nodes.Count));
+            foreach (var c in nodes)
+            {
+                hc.Add(HashCode.Combine(c.Id, c.Enabled, c.UpdatedAt, c.Node.Name, c.Node.Type, c.Node.Server, c.Node.Port,
+                    ModelFingerprints.NodeFingerprint(c.Node)));
+                hc.Add(HashCode.Combine(c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow, c.Node.Udp,
+                    c.Node.PortHopInterval, string.Equals(c.Node.Type, "halo", StringComparison.OrdinalIgnoreCase)
+                        ? CoreConfigBuilder.ExtractHaloUdpRelayMode(c.Node)
+                        : c.Node.UdpRelayMode));
+            }
+            return hc.ToHashCode();
+        }
+
+        (bool En, int ThemeKey, long StoreEpoch, long CustomNodesVersion)? lastStamp = null;
+        var lastCount = 0;
+        var rebuilds = 0;
+        int VersionStampRefresh()
+        {
+            var stamp = (En: en, ThemeKey: themeKey, store.StoreEpoch, store.CustomNodesVersion);
+            if (lastStamp == stamp && rebuilds > 0)
+                return lastCount;
+            var nodes = store.ListCustomNodes();
+            lastCount = nodes.Count;
+            lastStamp = stamp;
+            rebuilds++;
+            return lastCount;
+        }
+
+        // Prime both paths so we measure unchanged refreshes
+        var legacyHash = LegacyRefreshHash();
+        Assert.Equal(AppStore.MaxCustomNodes, VersionStampRefresh());
+        Assert.Equal(1, rebuilds);
+
+        const int warmup = 2, runs = 9;
+        var legacySamples = new double[runs];
+        var stampSamples = new double[runs];
+        long legacyAllocTotal = 0, stampAllocTotal = 0;
+
+        for (var i = 0; i < warmup; i++)
+        {
+            Assert.Equal(legacyHash, LegacyRefreshHash());
+            Assert.Equal(AppStore.MaxCustomNodes, VersionStampRefresh());
+        }
+
+        for (var i = 0; i < runs; i++)
+        {
+            var a0 = GC.GetAllocatedBytesForCurrentThread();
+            var t0 = Stopwatch.GetTimestamp();
+            var h = LegacyRefreshHash();
+            legacySamples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            legacyAllocTotal += Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - a0);
+            Assert.Equal(legacyHash, h);
+
+            var a1 = GC.GetAllocatedBytesForCurrentThread();
+            var t1 = Stopwatch.GetTimestamp();
+            var c = VersionStampRefresh();
+            stampSamples[i] = Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
+            stampAllocTotal += Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - a1);
+            Assert.Equal(AppStore.MaxCustomNodes, c);
+        }
+
+        Array.Sort(legacySamples);
+        Array.Sort(stampSamples);
+        var legacyMedianMs = Math.Round(legacySamples[runs / 2], 4);
+        var stampMedianMs = Math.Round(stampSamples[runs / 2], 6);
+        var legacyAllocPerCall = legacyAllocTotal / runs;
+        var stampAllocPerCall = stampAllocTotal / runs;
+
+        _output.WriteLine(
+            $"ProfilesView_LocalNodesRefresh_2000Nodes: Legacy(ListCustomNodes+NodeFingerprint) Median={legacyMedianMs:0.0000}ms ({legacyAllocPerCall:N0} B/call) | " +
+            $"VersionStamp Median={stampMedianMs:0.000000}ms ({stampAllocPerCall:N0} B/call) | Rebuilds={rebuilds}");
+
+        Assert.Equal(1, rebuilds);
+        Assert.True(stampMedianMs < legacyMedianMs,
+            $"Expected O(1) version stamp check ({stampMedianMs}ms) to be faster than legacy per-node fingerprinting ({legacyMedianMs}ms)");
+        Assert.Equal(0L, stampAllocPerCall);
+        Assert.True(legacyAllocPerCall > 0);
+    }
 }

@@ -295,7 +295,7 @@ public sealed class ProfileActivationService : MutationServiceBase {
             var eff = BuildEffectiveProfile(target, snap.EnabledCustomNodes);
             if (eff == null) return new() { ProfileId = id };
             var built = BuildConfigCore(eff, snap.Settings, snap.SelectedNode, snap.LocalRules, snap.EnabledCustomRuleSets);
-            return ProfileActivationResult.FromBuilt(id, built);
+            return built.ToActivationResult(id);
         } catch {
             return new() { ProfileId = id };
         }
@@ -351,7 +351,7 @@ public sealed class ProfileActivationService : MutationServiceBase {
                     _store.SetNodeOverride(prevPin);
                 },
                 opCt));
-            result = ProfileActivationResult.FromBuilt(id, prepB.Built);
+            result = prepB.Built.ToActivationResult(id);
             LastActivationResult = result;
             if (result.HasDrops) _recordProfileDropDiagnostics?.Invoke(id, result.DropDiagnostics);
         }, ct));

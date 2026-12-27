@@ -1,4 +1,3 @@
-using Dart.Core.Converter;
 using SC = System.StringComparer;
 
 namespace Dart.Core.Models;
@@ -50,19 +49,25 @@ public sealed class NodeDropDiagnostics {
         return copy;
     }
 
-    public static NodeDropDiagnostics FromBuiltCoreConfig(BuiltCoreConfig built, string source = "activation") {
-        if (built.DropDiagnostics is { HasDrops: true } existing) return existing.Clone(source);
-        var diag = new NodeDropDiagnostics { Source = source };
-        if (built.DroppedNodes <= 0 && built.IncompatibleNodes <= 0) return diag;
-        if (built.IncompatibleReasons.Count > 0) {
-            foreach (var r in built.IncompatibleReasons)
-                diag.ReasonCounts[r] = diag.ReasonCounts.GetValueOrDefault(r) + 1;
-        } else {
-            diag.ReasonCounts["unemittable-node"] = Math.Max(built.DroppedNodes, built.IncompatibleNodes);
-        }
-        diag.SkippedCount = Math.Max(built.DroppedNodes, built.IncompatibleNodes);
-        return diag;
-    }
+    internal void SetSkippedCountForSummary(int count) => SkippedCount = Math.Max(0, count);
+
+    internal static string FormatCompatibilityReason(string? reason, bool isEn) => reason switch {
+        _ when string.IsNullOrWhiteSpace(reason) => isEn ? "Unsupported" : "暂不支持",
+        "halo-core-unsupported" => isEn ? "HALO requires Fletch Core" : "HALO 仅支持 Fletch 内核",
+        "halo-password-missing" => isEn ? "HALO missing password" : "HALO 缺少主密钥",
+        "halo-cdn-transport" => isEn ? "HALO CDN requires H2" : "HALO 过 CDN 仅支持 H2",
+        "halo-obfs-invalid" => isEn ? "Invalid HALO Salamander obfs" : "无效的 HALO 混淆配置",
+        "vless-reality-invalid" => isEn ? "Invalid Reality Key" : "无效的 Reality 参数",
+        "vless-vision-transport" => isEn ? "Vision requires TCP+TLS" : "Vision 仅支持 TCP+TLS",
+        "dialer-proxy-invalid" => isEn ? "Transit proxy missing or cyclic" : "前置代理不存在或循环引用",
+        _ when reason.StartsWith("halo-flow:", Ord) => $"HALO ({reason[10..]})",
+        _ when reason.StartsWith("halo-network:", Ord) => $"HALO ({reason[13..]})",
+        _ when reason.StartsWith("halo-udp-relay-mode:", Ord) => $"HALO UDP ({reason[20..]})",
+        _ when reason.StartsWith("vless-flow:", Ord) => $"VLESS {reason[11..]}",
+        _ when reason.StartsWith("protocol:", Ord) => reason[9..].ToUpperInvariant(),
+        _ when reason.StartsWith("ss-cipher:", Ord) => $"SS ({reason[10..]})",
+        _ => reason
+    };
 
     public static string FormatReasonLabel(string? reasonCode, bool isEn) {
         if (string.IsNullOrWhiteSpace(reasonCode)) return isEn ? "invalid entry" : "无效条目";
@@ -83,7 +88,7 @@ public sealed class NodeDropDiagnostics {
             "invalid-shadowsocks" => isEn ? "malformed Shadowsocks link" : "Shadowsocks 链接格式无效",
             "invalid-entry" => isEn ? "invalid proxy entry" : "无效节点条目",
             "unemittable-node" => isEn ? "incomplete node configuration" : "节点配置不完整",
-            _ => CoreConfigBuilder.FormatCompatibilityReason(r, isEn)
+            _ => FormatCompatibilityReason(r, isEn)
         };
     }
 
@@ -124,14 +129,4 @@ public sealed class ProfileActivationResult {
     public IReadOnlyList<string> IncompatibleReasons { get; init; } = [];
     public NodeDropDiagnostics? DropDiagnostics { get; init; }
     public bool HasDrops => DroppedNodes > 0 || IncompatibleNodes > 0 || DropDiagnostics is { HasDrops: true };
-
-    public static ProfileActivationResult FromBuilt(string profileId, BuiltCoreConfig built) => new() {
-        ProfileId = profileId,
-        GeneratedNodes = built.GeneratedNodes,
-        DroppedNodes = built.DroppedNodes,
-        IncompatibleNodes = built.IncompatibleNodes,
-        IncompatibleReasons = built.IncompatibleReasons,
-        DropDiagnostics = built.DroppedNodes > 0 || built.IncompatibleNodes > 0
-            ? NodeDropDiagnostics.FromBuiltCoreConfig(built, "activation") : null
-    };
 }

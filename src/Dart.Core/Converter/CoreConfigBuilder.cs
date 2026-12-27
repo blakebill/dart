@@ -42,6 +42,30 @@ public sealed class BuiltCoreConfig {
     public IReadOnlyList<PolicyGroup> ExpandedGroups { get; init; } = [];
     public IReadOnlyDictionary<string, string> EffectiveOverrides { get; init; } = new Dictionary<string, string>(SC.Ordinal);
     public bool LocalNodeTakeover { get; init; }
+
+    public NodeDropDiagnostics ToDropDiagnostics(string source = "activation") {
+        if (DropDiagnostics is { HasDrops: true } existing) return existing.Clone(source);
+        var diag = new NodeDropDiagnostics { Source = source };
+        if (DroppedNodes <= 0 && IncompatibleNodes <= 0) return diag;
+        var total = Math.Max(DroppedNodes, IncompatibleNodes);
+        if (IncompatibleReasons.Count > 0) {
+            foreach (var r in IncompatibleReasons)
+                diag.ReasonCounts[r] = diag.ReasonCounts.GetValueOrDefault(r) + 1;
+        } else {
+            diag.ReasonCounts["unemittable-node"] = total;
+        }
+        diag.SetSkippedCountForSummary(total);
+        return diag;
+    }
+
+    public ProfileActivationResult ToActivationResult(string profileId) => new() {
+        ProfileId = profileId,
+        GeneratedNodes = GeneratedNodes,
+        DroppedNodes = DroppedNodes,
+        IncompatibleNodes = IncompatibleNodes,
+        IncompatibleReasons = IncompatibleReasons,
+        DropDiagnostics = DroppedNodes > 0 || IncompatibleNodes > 0 ? ToDropDiagnostics("activation") : null
+    };
 }
 
 public static partial class CoreConfigBuilder {
@@ -332,23 +356,8 @@ public static partial class CoreConfigBuilder {
     public static bool IsNodeSupported(ProxyNode node, out string? reason, bool supportsHalo = true) =>
         ProxyProtocolCatalog.IsNodeSupported(node, out reason, supportsHalo);
 
-    public static string FormatCompatibilityReason(string? reason, bool isEn) => reason switch {
-        _ when string.IsNullOrWhiteSpace(reason) => isEn ? "Unsupported" : "暂不支持",
-        "halo-core-unsupported" => isEn ? "HALO requires Fletch Core" : "HALO 仅支持 Fletch 内核",
-        "halo-password-missing" => isEn ? "HALO missing password" : "HALO 缺少主密钥",
-        "halo-cdn-transport" => isEn ? "HALO CDN requires H2" : "HALO 过 CDN 仅支持 H2",
-        "halo-obfs-invalid" => isEn ? "Invalid HALO Salamander obfs" : "无效的 HALO 混淆配置",
-        "vless-reality-invalid" => isEn ? "Invalid Reality Key" : "无效的 Reality 参数",
-        "vless-vision-transport" => isEn ? "Vision requires TCP+TLS" : "Vision 仅支持 TCP+TLS",
-        "dialer-proxy-invalid" => isEn ? "Transit proxy missing or cyclic" : "前置代理不存在或循环引用",
-        _ when reason.StartsWith("halo-flow:", Ord) => $"HALO ({reason[10..]})",
-        _ when reason.StartsWith("halo-network:", Ord) => $"HALO ({reason[13..]})",
-        _ when reason.StartsWith("halo-udp-relay-mode:", Ord) => $"HALO UDP ({reason[20..]})",
-        _ when reason.StartsWith("vless-flow:", Ord) => $"VLESS {reason[11..]}",
-        _ when reason.StartsWith("protocol:", Ord) => reason[9..].ToUpperInvariant(),
-        _ when reason.StartsWith("ss-cipher:", Ord) => $"SS ({reason[10..]})",
-        _ => reason
-    };
+    public static string FormatCompatibilityReason(string? reason, bool isEn) =>
+        NodeDropDiagnostics.FormatCompatibilityReason(reason, isEn);
 
     public static string FormatCompatibilityReasonSummary(IEnumerable<string> reasons, bool isEn) =>
         reasons.Where(static r => !string.IsNullOrWhiteSpace(r))

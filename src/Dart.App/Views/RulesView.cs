@@ -1,5 +1,4 @@
 using Dart.App.Helpers;
-using Dart.Core.Converter;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
@@ -35,7 +34,7 @@ public sealed partial class RulesView : ShellPageBase {
     private int? _cachedSubRuleCount;
     private int _lastValidSubRuleCount;
     private List<RuleDisplayItem>? _cachedPreviewRules;
-    private readonly BackgroundWorkSlot _previewWork = new(), _countWork = new();
+    private readonly BackgroundWorkSlot _previewWork = new(), _countWork = new(), _liveWork = new();
     private readonly BadgeSlot _summaryBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly AppBarButton _addLocalCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Add), "N", id: "RulesAddLocalButton"),
         _routeTestCmd = MakeAppBarBtn(FluentIcon("\uE816", 15), "I", id: "RulesRouteInspectorButton"),
@@ -62,6 +61,7 @@ public sealed partial class RulesView : ShellPageBase {
     public override string TabKey => "rules";
     protected override bool UseHostScrollHook => true;
     internal int RealizedLiveRuleRowCountForTest => _activeLiveRows.Count;
+    internal int AuthoritativeLiveLoadCountForTest { get; private set; }
     internal void TriggerLiveSubTabSwitchSyncForTest() { EnsureBuilt(); _tabBar.SelectedItem = _tabItems[2]; }
     internal async Task SelectSubTabForTestAsync(string subTab) {
         EnsureBuilt();
@@ -71,6 +71,8 @@ public sealed partial class RulesView : ShellPageBase {
     public override bool FocusSearchBox() {
         if (!Initialized) return false;
         if (_activeSubTab != "live") ActivateSubTab("live", 2, true, true);
+        else if (!_hasAuthoritativeLiveRules || !Eq(_cachedRulesDataKey, ComputeLiveRulesDataKey(Ctrl.Store.GetSettings())))
+            _ = RunSafe(() => RefreshAsync(true));
         EnsureLivePaneBuilt(); return _ruleSearch!.Focus(FocusState.Keyboard);
     }
     protected override void OnPageEntered(NavigationEventArgs e, bool wasInit) { if (wasInit) PrepareActiveSubTabSync(true); }
@@ -107,12 +109,17 @@ public sealed partial class RulesView : ShellPageBase {
     }
     private void ActivateSubTab(string key, int idx, bool suppressAnim, bool forceLiveFetch) {
         _activeSubTab = key;
+        if (!LiveRuleLoader.ShouldLoadAuthoritativeLiveRules(key)) {
+            _liveWork.Cancel();
+            CancelPreviewHydration();
+        }
         if (suppressAnim) _syncTabBar(null, key);
         SetVis(key == "local", _addLocalCmd, _addLocalSep);
         PrepareActiveSubTabSync(suppressAnim || _activeLiveRows.Count == 0);
         SubTransitionTick = Environment.TickCount64;
         _navigateSubTab(key switch { "remote" => _remotePane!, "live" => _livePane!, _ => _localPane }, idx, suppressAnim);
-        if (key == "live" && !_hasAuthoritativeLiveRules) _ = RunSafe(() => RefreshAsync(forceLiveFetch));
+        if (LiveRuleLoader.ShouldLoadAuthoritativeLiveRules(key) && !_hasAuthoritativeLiveRules)
+            _ = RunSafe(() => RefreshAsync(forceLiveFetch));
     }
     private Task ReloadAfterMutationAsync() {
         CancelAllBackgroundHydration();
@@ -195,7 +202,7 @@ public sealed partial class RulesView : ShellPageBase {
         _previewSubCountKey = "";
         _previewWork.Cancel();
     }
-    private void CancelAllBackgroundHydration() { CancelPreviewHydration(); _countWork.Cancel(); }
+    private void CancelAllBackgroundHydration() { _liveWork.Cancel(); CancelPreviewHydration(); _countWork.Cancel(); }
     private string ComputeLiveRulesDataKey(AppSettings s) =>
         $"{Ctrl.Store.ActiveSubId}|{Ctrl.Store.StoreMutationVersion}|{Ctrl.Core.IsRunning}|{s.UseBuiltinRules}|{s.BlockQuic}|{s.ClashMode}";
     private void SetCachedRules(List<RuleDisplayItem> items) { _cachedRules = items; _cachedRulesVer++; }
@@ -311,20 +318,14 @@ public sealed partial class RulesView : ShellPageBase {
             if (_previewWork.Complete(cts)) _previewSubCountKey = "";
         }
     }
-    private async Task<(List<RuleDisplayItem> Items, bool IsLive)> LoadAuthoritativeLiveRulesAsync() {
-        var (items, live) = (new List<RuleDisplayItem>(), Ctrl.Core.IsRunning);
-        if (live) try {
-                var liveRules = await Ctrl.Api.GetLiveRulesAsync();
-                if (liveRules.Count > 0) items = [.. liveRules.Select((r, i) => new RuleDisplayItem(i + 1, r.Type, r.Payload, r.Proxy))];
-            } catch { }
-        if (items.Count == 0) try {
-                var (_, built) = await Ctrl.BuildCurrentConfigInternalAsync();
-                (items, live) = ([.. built.Rules.Select((r, i) => ParseRawRuleLine(i + 1, r))], false);
-            } catch { }
-        return (items, live);
+    private Task<(List<RuleDisplayItem> Items, bool IsLive)> LoadAuthoritativeLiveRulesAsync(CancellationToken ct) {
+        AuthoritativeLiveLoadCountForTest++;
+        return LiveRuleLoader.LoadAuthoritativeAsync(
+            Ctrl.Core.IsRunning, Ctrl.Api.GetLiveRulesAsync, Ctrl.BuildCurrentConfigInternalAsync, ct);
     }
     private void CommitAuthoritativeRules(List<RuleDisplayItem> items, string dataKey, string lang, bool live) {
-        CancelAllBackgroundHydration();
+        CancelPreviewHydration();
+        _countWork.Cancel();
         SetCachedRules(items);
         (_cachedRulesDataKey, _hasAuthoritativeLiveRules, _authoritativeTotalRuleCount) = (dataKey, true, items.Count);
         RenderStoreRulesSync(lang, items.Count, live);
@@ -332,21 +333,29 @@ public sealed partial class RulesView : ShellPageBase {
     private async Task RefreshAsync(bool forceImmediate = false) {
         if (!Initialized || !IsPageActive) return;
         var seq = ++RefreshSeq;
+        _liveWork.Cancel();
         if (!await WaitEntranceSettleAsync(seq, skip: forceImmediate || !IsInEntranceSettle)) return;
         var s = Ctrl.Store.GetSettings();
         string lang = s.Language, dataKey = ComputeLiveRulesDataKey(s);
         ApplyStaticLabels(lang);
-        if (_activeSubTab == "live") {
-            var (items, live) = await LoadAuthoritativeLiveRulesAsync();
-            if (seq != RefreshSeq || !IsPageActive) return;
-            CommitAuthoritativeRules(items, dataKey, lang, live); FilterLiveRules(false);
+        if (LiveRuleLoader.ShouldLoadAuthoritativeLiveRules(_activeSubTab)) {
+            var (liveSeq, cts) = _liveWork.Begin(dataKey);
+            var ct = cts.Token;
+            try {
+                var (items, live) = await LoadAuthoritativeLiveRulesAsync(ct);
+                if (ct.IsCancellationRequested || liveSeq != _liveWork.Seq || seq != RefreshSeq || !IsPageActive
+                    || !LiveRuleLoader.ShouldLoadAuthoritativeLiveRules(_activeSubTab)) return;
+                CommitAuthoritativeRules(items, dataKey, lang, live);
+                FilterLiveRules(false);
+            } catch (OperationCanceledException) {
+            } finally {
+                _liveWork.Complete(cts);
+            }
             return;
         }
+        if (!Eq(_cachedRulesDataKey, dataKey))
+            (_hasAuthoritativeLiveRules, _authoritativeTotalRuleCount) = (false, null);
         RenderStoreRulesSync(lang, _authoritativeTotalRuleCount, Ctrl.Core.IsRunning);
-        if ((!_hasAuthoritativeLiveRules || !Eq(_cachedRulesDataKey, dataKey)) && !App.CurrentApp.IsUiSelfTestMode) {
-            var (warmItems, warmLive) = await LoadAuthoritativeLiveRulesAsync();
-            if (seq == RefreshSeq && IsPageActive) CommitAuthoritativeRules(warmItems, dataKey, lang, warmLive);
-        }
     }
     private void CacheSubRuleCount(string? subId, long mutVer, int count, bool refreshBadge) {
         (_cachedSubRuleCountSubId, _cachedSubRuleCountVer, _cachedSubRuleCount, _lastValidSubRuleCount) =
@@ -479,12 +488,7 @@ public sealed partial class RulesView : ShellPageBase {
         if (!crs.Enabled) card.Opacity = 0.65; return card;
     }
 
-    private static RuleDisplayItem ParseRawRuleLine(int idx, string raw) {
-        if (CoreConfigBuilder.TrySplitClashRule(raw, out var type, out var payload, out var target, out _))
-            return new(idx, type, string.IsNullOrEmpty(payload) ? "-" : payload, target);
-        var p = raw.Split(',', StringSplitOptions.TrimEntries);
-        return p.Length >= 3 ? new(idx, p[0], p[1], p[2]) : p.Length == 2 ? new(idx, p[0], "-", p[1]) : new(idx, "RULE", raw, "-");
-    }
+    private static RuleDisplayItem ParseRawRuleLine(int idx, string raw) => LiveRuleLoader.ParseRawRuleLine(idx, raw);
     private static bool MatchesQuery(RuleDisplayItem r, string q) =>
         r.Payload.Contains(q, StringComparison.OrdinalIgnoreCase) ||
         r.TypeUpper.Contains(q, StringComparison.OrdinalIgnoreCase) || r.Target.Contains(q, StringComparison.OrdinalIgnoreCase);
@@ -575,13 +579,6 @@ public sealed partial class RulesView : ShellPageBase {
             try { cts.Dispose(); } catch { }
             return owned;
         }
-    }
-    private sealed class RuleDisplayItem(int index, string type, string payload, string target) {
-        public int Index { get; } = index;
-        public string TypeUpper { get; } = type.ToUpperInvariant();
-        public string Payload { get; } = payload;
-        public string Target { get; } = target;
-        public byte CategoryId { get; } = target.Trim().ToLowerInvariant() switch { "direct" => 1, "reject" or "reject-drop" or "block" => 2, _ => 0 };
     }
     private sealed partial class LiveRuleRowControl : Grid {
         private readonly TextBlock _idxText = Txt(size: 11, subtle: true, mono: true),

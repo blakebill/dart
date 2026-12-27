@@ -504,3 +504,93 @@ public static class ConnectionAnalytics {
         }
     }
 }
+
+public readonly record struct LivePollingBannerCopy(string Title, string Message, string RetryLabel);
+
+public sealed class LivePollingStateTracker {
+    public static readonly TimeSpan DefaultMaxBackoff = TimeSpan.FromSeconds(15);
+    private enum ErrorKind : byte { None, Timeout, HttpStatus, HttpTransport, Generic }
+    private ErrorKind _errorKind;
+    private int? _httpStatusCode;
+    private string _rawErrorMessage = "";
+
+    public int ConsecutiveFailures { get; private set; }
+    public string? LastErrorMessage => _errorKind == ErrorKind.None ? null : FormatErrorDetail(en: true);
+    public DateTimeOffset? LastSuccessUtc { get; private set; }
+    public bool HasFailure => ConsecutiveFailures > 0;
+
+    public void RecordSuccess(DateTimeOffset nowUtc) {
+        ConsecutiveFailures = 0;
+        _errorKind = ErrorKind.None;
+        _httpStatusCode = null;
+        _rawErrorMessage = "";
+        LastSuccessUtc = nowUtc;
+    }
+
+    public void RecordFailure(Exception ex) {
+        ArgumentNullException.ThrowIfNull(ex);
+        ConsecutiveFailures++;
+        if (ex is TimeoutException) {
+            (_errorKind, _httpStatusCode, _rawErrorMessage) = (ErrorKind.Timeout, null, "");
+        } else if (ex is HttpRequestException hre) {
+            _httpStatusCode = hre.StatusCode is { } sc ? (int)sc : null;
+            _errorKind = _httpStatusCode.HasValue ? ErrorKind.HttpStatus : ErrorKind.HttpTransport;
+            _rawErrorMessage = "";
+        } else {
+            (_errorKind, _httpStatusCode, _rawErrorMessage) = (ErrorKind.Generic, null, SanitizeMessage(ex.Message));
+        }
+    }
+
+    public void ClearFailure(bool clearLastSuccess = false) {
+        ConsecutiveFailures = 0;
+        _errorKind = ErrorKind.None;
+        _httpStatusCode = null;
+        _rawErrorMessage = "";
+        if (clearLastSuccess) LastSuccessUtc = null;
+    }
+
+    public TimeSpan ComputePollInterval(TimeSpan baseInterval, bool isLowPower, TimeSpan? maxBackoff = null) {
+        var floor = baseInterval > TimeSpan.Zero ? baseInterval : TimeSpan.FromSeconds(1);
+        var effectiveBase = isLowPower ? TimeSpan.FromTicks(floor.Ticks * 2) : floor;
+        if (ConsecutiveFailures <= 0) return effectiveBase;
+        var cap = maxBackoff is { } mb && mb > TimeSpan.Zero ? mb : DefaultMaxBackoff;
+        var upper = cap > effectiveBase ? cap : effectiveBase;
+        var shift = Math.Min(ConsecutiveFailures, 6);
+        var scaledMs = effectiveBase.TotalMilliseconds * (1 << shift);
+        return TimeSpan.FromMilliseconds(Math.Min(scaledMs, upper.TotalMilliseconds));
+    }
+
+    public string FormatErrorDetail(bool en) => _errorKind switch {
+        ErrorKind.Timeout => en ? "Local controller API timed out." : "本地内核接口请求超时。",
+        ErrorKind.HttpStatus when _httpStatusCode is { } sc =>
+            en ? $"Local controller API returned HTTP {sc}." : $"本地内核接口返回 HTTP {sc}。",
+        ErrorKind.HttpTransport => en ? "Unable to reach the local controller API." : "无法连接到本地内核接口。",
+        ErrorKind.Generic when _rawErrorMessage.Length > 0 => _rawErrorMessage,
+        _ => en ? "Failed to refresh live data." : "刷新实时数据失败。"
+    };
+
+    public LivePollingBannerCopy FormatBanner(bool en, bool hasCachedData, TimeZoneInfo? timeZone = null) {
+        var detail = FormatErrorDetail(en);
+        var retry = en ? "Retry" : "重试";
+        if (!hasCachedData)
+            return new(en ? "Live updates unavailable" : "无法获取实时数据", detail, retry);
+        var title = en ? "Live updates interrupted" : "实时刷新中断";
+        if (LastSuccessUtc is { } lastUtc) {
+            var local = timeZone != null ? TimeZoneInfo.ConvertTime(lastUtc, timeZone) : lastUtc.ToLocalTime();
+            var stamp = local.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            var msg = en ? $"{detail} Showing cached data (last updated {stamp})."
+                         : $"{detail} 当前显示缓存数据（上次更新 {stamp}）。";
+            return new(title, msg, retry);
+        }
+        return new(title, en ? $"{detail} Showing cached data." : $"{detail} 当前显示缓存数据。", retry);
+    }
+
+    private static string SanitizeMessage(string? message) {
+        if (string.IsNullOrWhiteSpace(message)) return "";
+        var span = message.AsSpan().Trim();
+        var nl = span.IndexOfAny('\r', '\n');
+        if (nl >= 0) span = span[..nl].Trim();
+        if (span.Length > 140) return string.Concat(span[..137].TrimEnd(), "...");
+        return span.ToString();
+    }
+}

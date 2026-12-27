@@ -2003,4 +2003,93 @@ public sealed class UiLogicAndRegressionTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void LivePollingStateTracker_BackoffScalesToCapAndResetsOnSuccess()
+    {
+        var tracker = new LivePollingStateTracker();
+        var connBase = TimeSpan.FromSeconds(1.0);
+        var dnsBase = TimeSpan.FromSeconds(2.5);
+
+        Assert.False(tracker.HasFailure);
+        Assert.Equal(0, tracker.ConsecutiveFailures);
+        Assert.Null(tracker.LastErrorMessage);
+        Assert.Null(tracker.LastSuccessUtc);
+        Assert.Equal(TimeSpan.FromSeconds(1.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(2.0), tracker.ComputePollInterval(connBase, isLowPower: true));
+
+        // Consecutive failures double up to the 15s cap
+        tracker.RecordFailure(new TimeoutException("Controller API GET /connections timed out after 6000ms."));
+        Assert.True(tracker.HasFailure);
+        Assert.Equal(1, tracker.ConsecutiveFailures);
+        Assert.Equal(TimeSpan.FromSeconds(2.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(5.0), tracker.ComputePollInterval(dnsBase, isLowPower: false));
+
+        tracker.RecordFailure(new HttpRequestException("connection refused"));
+        Assert.Equal(2, tracker.ConsecutiveFailures);
+        Assert.Equal(TimeSpan.FromSeconds(4.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(10.0), tracker.ComputePollInterval(dnsBase, isLowPower: false));
+
+        tracker.RecordFailure(new HttpRequestException("bad gateway", null, HttpStatusCode.BadGateway));
+        Assert.Equal(3, tracker.ConsecutiveFailures);
+        Assert.Equal(TimeSpan.FromSeconds(8.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(15.0), tracker.ComputePollInterval(dnsBase, isLowPower: false));
+
+        tracker.RecordFailure(new TimeoutException("still timing out"));
+        Assert.Equal(4, tracker.ConsecutiveFailures);
+        Assert.Equal(TimeSpan.FromSeconds(15.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(15.0), tracker.ComputePollInterval(connBase, isLowPower: true));
+
+        // First successful response resets failure counter and restores base interval
+        var okAt = new DateTimeOffset(2026, 12, 27, 10, 15, 30, TimeSpan.Zero);
+        tracker.RecordSuccess(okAt);
+        Assert.False(tracker.HasFailure);
+        Assert.Equal(0, tracker.ConsecutiveFailures);
+        Assert.Null(tracker.LastErrorMessage);
+        Assert.Equal(okAt, tracker.LastSuccessUtc);
+        Assert.Equal(TimeSpan.FromSeconds(1.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(2.5), tracker.ComputePollInterval(dnsBase, isLowPower: false));
+    }
+
+    [Fact]
+    public void LivePollingStateTracker_FormatsLocalizedBannerAndSanitizesMessages()
+    {
+        var tracker = new LivePollingStateTracker();
+        var utc = TimeZoneInfo.Utc;
+
+        // Initial load failure (no cached snapshot)
+        tracker.RecordFailure(new TimeoutException("Controller API GET /dns/records timed out after 6000ms."));
+        var enEmpty = tracker.FormatBanner(en: true, hasCachedData: false, timeZone: utc);
+        var zhEmpty = tracker.FormatBanner(en: false, hasCachedData: false, timeZone: utc);
+        Assert.Equal("Retry", enEmpty.RetryLabel);
+        Assert.Equal("重试", zhEmpty.RetryLabel);
+        Assert.Contains("timed out", enEmpty.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("超时", zhEmpty.Message, StringComparison.Ordinal);
+
+        // Stale-data failure after prior successful snapshot
+        var okAt = new DateTimeOffset(2026, 12, 27, 14, 23, 5, TimeSpan.Zero);
+        tracker.RecordSuccess(okAt);
+        tracker.RecordFailure(new HttpRequestException("unavailable", null, HttpStatusCode.ServiceUnavailable));
+        var enStale = tracker.FormatBanner(en: true, hasCachedData: true, timeZone: utc);
+        var zhStale = tracker.FormatBanner(en: false, hasCachedData: true, timeZone: utc);
+        Assert.Contains("503", enStale.Message, StringComparison.Ordinal);
+        Assert.Contains("14:23:05", enStale.Message, StringComparison.Ordinal);
+        Assert.Contains("503", zhStale.Message, StringComparison.Ordinal);
+        Assert.Contains("14:23:05", zhStale.Message, StringComparison.Ordinal);
+
+        // Generic multiline exception strips stack trace / extra lines
+        tracker.RecordFailure(new InvalidOperationException("Unexpected payload\n   at Dart.Core.Runtime.ClashApiClient.SendJsonAsync()"));
+        var detail = tracker.FormatErrorDetail(en: true);
+        Assert.Equal("Unexpected payload", detail);
+        Assert.DoesNotContain("\n", detail, StringComparison.Ordinal);
+
+        // ClearFailure resets failure state while preserving LastSuccessUtc unless requested
+        tracker.ClearFailure(clearLastSuccess: false);
+        Assert.False(tracker.HasFailure);
+        Assert.Equal(0, tracker.ConsecutiveFailures);
+        Assert.Equal(okAt, tracker.LastSuccessUtc);
+
+        tracker.ClearFailure(clearLastSuccess: true);
+        Assert.Null(tracker.LastSuccessUtc);
+    }
 }

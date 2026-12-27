@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
@@ -25,6 +26,8 @@ public sealed class ClashApiClient : IDisposable {
     private long _cacheEpoch, _cacheWriteSeq, _sessionTotalUp, _sessionTotalDown, _lastSessionSyncMs;
     private volatile EndpointConfig _endpoint = new(9090, "");
     private volatile bool _routeExplainUnsupported;
+    private volatile bool _connectionsSummaryUnsupported;
+    internal bool IsConnectionsSummaryUnsupportedForTest => _connectionsSummaryUnsupported;
 
     private static HttpClient CreateHttp(int poolMin, int? maxConns = null, long? maxBuf = null) {
         var h = new SocketsHttpHandler {
@@ -38,6 +41,7 @@ public sealed class ClashApiClient : IDisposable {
     public void Configure(int port, string secret) {
         _endpoint = new(port, secret ?? "");
         _routeExplainUnsupported = false;
+        _connectionsSummaryUnsupported = false;
     }
     public (long TotalUp, long TotalDown) SessionTrafficTotals {
         get { lock (_sessionTotalsLock) return (_sessionTotalUp, _sessionTotalDown); }
@@ -47,6 +51,7 @@ public sealed class ClashApiClient : IDisposable {
         lock (_sessionTotalsLock) (_sessionTotalUp, _sessionTotalDown) = (0, 0);
         Volatile.Write(ref _lastSessionSyncMs, 0);
         _routeExplainUnsupported = false;
+        _connectionsSummaryUnsupported = false;
     }
     public (long TotalUp, long TotalDown) SyncSessionTraffic(long kernelUpTotal, long kernelDownTotal) {
         Volatile.Write(ref _lastSessionSyncMs, NowMs());
@@ -181,6 +186,165 @@ public sealed class ClashApiClient : IDisposable {
         GetAsync("/halo/performance", Jc.Default.HaloPerformanceResponse, 4000, ok: false, unsup: true, ct: ct);
     public Task<ConnectionsResponse?> GetConnectionsRawAsync(CancellationToken ct = default) =>
         GetAsync("/connections", Jc.Default.ConnectionsResponse, ok: false, ct: ct);
+    public async Task<ConnectionsSummaryResponse?> GetConnectionsSummaryAsync(CancellationToken ct = default) {
+        if (!_connectionsSummaryUnsupported) {
+            using var cts = TimeoutCts(6000, ct);
+            using var req = CreateReq(Hm.Get, "/fletch/connections/summary");
+            try {
+                using var resp = await CA(_http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
+                if ((int)resp.StatusCode is 404 or 405 or 501) {
+                    _connectionsSummaryUnsupported = true;
+                } else if (!resp.IsSuccessStatusCode) {
+                    return null;
+                } else {
+                    await using var s = await CA(resp.Content.ReadAsStreamAsync(cts.Token));
+                    return await CA(JsonSerializer.DeserializeAsync(s, Jc.Default.ConnectionsSummaryResponse, cts.Token));
+                }
+            } catch (OperationCanceledException ex) when (!ct.IsCancellationRequested) {
+                throw new TimeoutException("Controller API GET /fletch/connections/summary timed out after 6000ms.", ex);
+            }
+        }
+        return await CA(GetConnectionsSummaryFallbackAsync(ct));
+    }
+    private async Task<ConnectionsSummaryResponse?> GetConnectionsSummaryFallbackAsync(CancellationToken ct) {
+        using var cts = TimeoutCts(6000, ct);
+        using var req = CreateReq(Hm.Get, "/connections");
+        try {
+            using var resp = await CA(_http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token));
+            if (!resp.IsSuccessStatusCode) return null;
+            await using var s = await CA(resp.Content.ReadAsStreamAsync(cts.Token));
+            return await CA(ParseConnectionsSummaryStreamAsync(s, cts.Token));
+        } catch (OperationCanceledException ex) when (!ct.IsCancellationRequested) {
+            throw new TimeoutException("Controller API GET /connections timed out after 6000ms.", ex);
+        }
+    }
+    private enum SummaryProp : byte { None, UploadTotal, DownloadTotal, Connections }
+    private struct ConnectionsSummaryParseState {
+        public int Depth;
+        public SummaryProp Prop;
+        public bool InConnectionsArray, SawRoot;
+        public long UploadTotal, DownloadTotal;
+        public int ActiveConnections;
+    }
+    private static bool AsciiEqIgnoreCase(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b) {
+        if (a.Length != b.Length) return false;
+        for (var i = 0; i < a.Length; i++) {
+            byte ca = a[i], cb = b[i];
+            if (ca == cb) continue;
+            if ((uint)(ca - 'A') <= ('Z' - 'A')) ca = (byte)(ca | 0x20);
+            if ((uint)(cb - 'A') <= ('Z' - 'A')) cb = (byte)(cb | 0x20);
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+    private static bool PropMatches(ref Utf8JsonReader r, ReadOnlySpan<byte> camelCaseUtf8) =>
+        r.ValueTextEquals(camelCaseUtf8) || (!r.HasValueSequence && AsciiEqIgnoreCase(r.ValueSpan, camelCaseUtf8));
+    private static bool TryReadInt64Token(ref Utf8JsonReader r, out long value) {
+        value = 0;
+        if (r.TokenType == JsonTokenType.Number) {
+            if (r.TryGetInt64(out value)) return true;
+            if (r.TryGetDouble(out var d) && double.IsFinite(d)) {
+                value = Serialization.FlexibleReadCore.ClampDoubleToInt64(d);
+                return true;
+            }
+            return false;
+        }
+        if (r.TokenType == JsonTokenType.String && !r.HasValueSequence) {
+            var span = r.ValueSpan;
+            int s = 0, e = span.Length;
+            while (s < e && span[s] <= (byte)' ') s++;
+            while (e > s && span[e - 1] <= (byte)' ') e--;
+            if (e > s && Utf8Parser.TryParse(span[s..e], out long parsed, out var consumed) && consumed == e - s) {
+                value = parsed;
+                return true;
+            }
+        }
+        return r.TokenType == JsonTokenType.Null;
+    }
+    private static int ConsumeConnectionsSummaryChunk(
+        ReadOnlySpan<byte> span, bool isFinalBlock, ref JsonReaderState readerState, ref ConnectionsSummaryParseState st) {
+        var r = new Utf8JsonReader(span, isFinalBlock, readerState);
+        while (r.Read()) {
+            var tok = r.TokenType;
+            if (st.Depth == 0) {
+                if (tok == JsonTokenType.StartObject) { st.SawRoot = true; st.Depth = 1; }
+                continue;
+            }
+            if (st.Depth == 1) {
+                if (tok == JsonTokenType.EndObject) { st.Depth = 0; continue; }
+                if (tok == JsonTokenType.PropertyName) {
+                    st.Prop = PropMatches(ref r, "uploadTotal"u8) ? SummaryProp.UploadTotal
+                        : PropMatches(ref r, "downloadTotal"u8) ? SummaryProp.DownloadTotal
+                        : PropMatches(ref r, "connections"u8) ? SummaryProp.Connections
+                        : SummaryProp.None;
+                    continue;
+                }
+                var prop = st.Prop;
+                st.Prop = SummaryProp.None;
+                if (prop == SummaryProp.UploadTotal) {
+                    if (TryReadInt64Token(ref r, out var v)) st.UploadTotal = v;
+                    else if (tok is JsonTokenType.StartObject or JsonTokenType.StartArray) st.Depth = 2;
+                } else if (prop == SummaryProp.DownloadTotal) {
+                    if (TryReadInt64Token(ref r, out var v)) st.DownloadTotal = v;
+                    else if (tok is JsonTokenType.StartObject or JsonTokenType.StartArray) st.Depth = 2;
+                } else if (prop == SummaryProp.Connections) {
+                    if (tok == JsonTokenType.StartArray) { st.InConnectionsArray = true; st.Depth = 2; }
+                    else if (tok == JsonTokenType.StartObject) st.Depth = 2;
+                } else if (tok is JsonTokenType.StartObject or JsonTokenType.StartArray) {
+                    st.Depth = 2;
+                }
+                continue;
+            }
+            if (st.Depth == 2 && st.InConnectionsArray) {
+                if (tok == JsonTokenType.EndArray) { st.InConnectionsArray = false; st.Depth = 1; }
+                else if (tok == JsonTokenType.StartObject) { st.ActiveConnections++; st.Depth = 3; }
+                else if (tok == JsonTokenType.StartArray) st.Depth = 3;
+                continue;
+            }
+            if (tok is JsonTokenType.StartObject or JsonTokenType.StartArray) st.Depth++;
+            else if (tok is JsonTokenType.EndObject or JsonTokenType.EndArray) st.Depth--;
+        }
+        readerState = r.CurrentState;
+        return (int)r.BytesConsumed;
+    }
+    internal static async Task<ConnectionsSummaryResponse?> ParseConnectionsSummaryStreamAsync(Stream stream, CancellationToken ct = default) {
+        const int InitialBuf = 16 * 1024, MaxBuf = 8 * 1024 * 1024;
+        var buf = ArrayPool<byte>.Shared.Rent(InitialBuf);
+        try {
+            var readerState = new JsonReaderState(new JsonReaderOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            var parseState = default(ConnectionsSummaryParseState);
+            int buffered = 0;
+            while (true) {
+                int read = await CA(stream.ReadAsync(buf.AsMemory(buffered), ct));
+                bool isFinal = read == 0;
+                buffered += read;
+                int consumed;
+                try {
+                    consumed = ConsumeConnectionsSummaryChunk(buf.AsSpan(0, buffered), isFinal, ref readerState, ref parseState);
+                } catch (JsonException) {
+                    return null;
+                }
+                int left = buffered - consumed;
+                if (left > 0 && consumed > 0) buf.AsSpan(consumed, left).CopyTo(buf);
+                buffered = left;
+                if (isFinal) break;
+                if (buffered == buf.Length) {
+                    if (buf.Length >= MaxBuf) return null;
+                    var grown = ArrayPool<byte>.Shared.Rent(Math.Min(MaxBuf, buf.Length * 2));
+                    buf.AsSpan(0, buffered).CopyTo(grown);
+                    ArrayPool<byte>.Shared.Return(buf);
+                    buf = grown;
+                }
+            }
+            return parseState.SawRoot ? new() {
+                UploadTotal = parseState.UploadTotal,
+                DownloadTotal = parseState.DownloadTotal,
+                ActiveConnections = parseState.ActiveConnections
+            } : null;
+        } finally {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
     public Task CloseConnectionAsync(string id, CancellationToken ct = default) {
         ValidateConnectionId(id); return SendStatusAsync(Hm.Delete, $"/connections/{Uri.EscapeDataString(id)}", ct: ct);
     }
@@ -396,16 +560,23 @@ public sealed class ConnectionSnapshotService(ClashApiClient api) {
         }
     }
 
-    private readonly SemaphoreSlim _gate = new(1, 1); private readonly Lock _stateLock = new();
+    private readonly SemaphoreSlim _gate = new(1, 1), _summaryGate = new(1, 1); private readonly Lock _stateLock = new();
     private readonly Dictionary<string, TrackedConn> _active = new(ScOrd);
     private readonly List<string> _staleKeys = [];
     private readonly ConnectionItem[] _closedRing = new ConnectionItem[MaxClosedHistory];
     private int _closedNext, _closedCount; private List<ConnectionItem> _closedCache = []; private bool _closedDirty;
     private volatile ConnectionSnapshotView? _cached, _lastSnapshot;
-    private long _expiresAt, _invVer, _resetEpoch, _seq, _activeTick;
+    private volatile ConnectionSummaryView? _summaryCached;
+    private long _expiresAt, _summaryExpiresAt, _invVer, _resetEpoch, _seq, _activeTick;
 
     public ConnectionSnapshotView? LastSnapshot => _lastSnapshot;
-    public void Invalidate() { Interlocked.Increment(ref _invVer); _cached = null; Volatile.Write(ref _expiresAt, 0); }
+    internal int TrackedActiveCountForTest => _active.Count;
+    internal int ClosedCountForTest => _closedCount;
+    public void Invalidate() {
+        Interlocked.Increment(ref _invVer);
+        _cached = null; Volatile.Write(ref _expiresAt, 0);
+        _summaryCached = null; Volatile.Write(ref _summaryExpiresAt, 0);
+    }
     public void TrimForBackground() => ResetSession();
     private void ClearClosedLocked() {
         Array.Clear(_closedRing); (_closedNext, _closedCount, _closedCache, _closedDirty) = (0, 0, [], false);
@@ -422,8 +593,36 @@ public sealed class ConnectionSnapshotService(ClashApiClient api) {
     }
     public void ResetSession() {
         lock (_stateLock) {
-            _resetEpoch++; _active.Clear(); _staleKeys.Clear(); _activeTick = 0; ClearClosedLocked(); _seq++; _lastSnapshot = null; Invalidate();
+            Interlocked.Increment(ref _resetEpoch); _active.Clear(); _staleKeys.Clear(); _activeTick = 0; ClearClosedLocked(); _seq++; _lastSnapshot = null; Invalidate();
         }
+    }
+    public async Task<ConnectionSummaryView> GetSummaryAsync(CancellationToken ct = default) {
+        var now = NowMs();
+        if (_cached is { } snap && now < Volatile.Read(ref _expiresAt))
+            return new() { TotalConnections = snap.TotalConnections, Up = snap.Up, Down = snap.Down };
+        if (_summaryCached is { } sum && now < Volatile.Read(ref _summaryExpiresAt))
+            return sum;
+        await CA(_summaryGate.WaitAsync(ct));
+        try {
+            now = NowMs();
+            if (_cached is { } exSnap && now < Volatile.Read(ref _expiresAt))
+                return new() { TotalConnections = exSnap.TotalConnections, Up = exSnap.Up, Down = exSnap.Down };
+            if (_summaryCached is { } exSum && now < Volatile.Read(ref _summaryExpiresAt))
+                return exSum;
+            long ver = Volatile.Read(ref _invVer), epoch = Volatile.Read(ref _resetEpoch);
+            if (await CA(api.GetConnectionsSummaryAsync(ct)) is not { } raw) return new();
+            if (Volatile.Read(ref _resetEpoch) != epoch) return new();
+            var (totUp, totDown) = api.SyncSessionTraffic(Math.Max(0, raw.UploadTotal), Math.Max(0, raw.DownloadTotal));
+            var view = new ConnectionSummaryView {
+                TotalConnections = Math.Max(0, raw.ActiveConnections),
+                Up = totUp,
+                Down = totDown
+            };
+            if (Volatile.Read(ref _invVer) == ver && Volatile.Read(ref _resetEpoch) == epoch) {
+                _summaryCached = view; Volatile.Write(ref _summaryExpiresAt, NowMs() + 450);
+            }
+            return view;
+        } finally { _summaryGate.Release(); }
     }
     public async Task<ConnectionSnapshotView> GetSnapshotAsync(CancellationToken ct = default) {
         if (_cached is { } snap && NowMs() < Volatile.Read(ref _expiresAt)) return snap;

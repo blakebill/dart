@@ -280,7 +280,7 @@ internal sealed class ControlPipeServer(
         var (up, down) = api.SessionTrafficTotals;
         var activeConns = 0;
         if (st.Running) {
-            var snap = await CA(TryAsync(() => connections.GetSnapshotAsync(ct)));
+            var snap = await CA(TryAsync(() => connections.GetSummaryAsync(ct)));
             activeConns = snap?.TotalConnections ?? 0;
         }
         return Ok(id, new() {

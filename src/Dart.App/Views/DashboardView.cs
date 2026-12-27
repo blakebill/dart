@@ -451,7 +451,7 @@ public sealed partial class DashboardView : ShellPageBase {
         CoreRuntimeStatus st;
         try { st = preloadedStatus ?? await Ctrl.GetRuntimeStatusAsync(); } catch { return; }
         if (seq != RefreshSeq || !IsPageActive) return;
-        ConnectionSnapshotView? connSnap = null;
+        ConnectionSummaryView? connSnap = null;
         SmartInspectResponse? smartSnap = null;
         HaloHealthResponse? haloHealth = null;
         HaloPerformanceResponse? haloPerf = null;
@@ -460,7 +460,7 @@ public sealed partial class DashboardView : ShellPageBase {
                 try { return await fn(); } catch { return null; }
             }
             var hasHalo = Ctrl.GetCachedDisplayNodes().Any(static n => EqI(n.Type, "halo"));
-            var connTask = SafeGet(() => Ctrl.Connections.GetSnapshotAsync());
+            var connTask = SafeGet(() => Ctrl.Connections.GetSummaryAsync());
             var smartTask = SafeGet(() => Ctrl.GetSmartInspectAsync(16));
             var healthTask = hasHalo ? SafeGet(() => Ctrl.GetHaloHealthAsync()) : Task.FromResult<HaloHealthResponse?>(null);
             var perfTask = hasHalo ? SafeGet(() => Ctrl.GetHaloPerformanceAsync()) : Task.FromResult<HaloPerformanceResponse?>(null);

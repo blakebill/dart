@@ -1,3 +1,4 @@
+using Dart.App.Helpers;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
@@ -132,7 +133,7 @@ public static partial class AppDialogs {
             }
             foreach (var entry in filtered) {
                 var ep = LanAddressService.FormatEndpoint(entry.Address, port);
-                var copyBtn = MakeBtn(T("Copy", "复制"), fontSize: 12, padding: new(10, 0, 10, 0));
+                var copyBtn = UiKit.MakeBtn(T("Copy", "复制"), fontSize: 12, padding: new(10, 0, 10, 0));
                 SetA11y(copyBtn, T($"Copy {ep}", $"复制 {ep}"));
                 copyBtn.Click += (_, _) => CopyTextWithToast(ep, ctrl, $"Copied {ep}", $"已复制 {ep}");
                 var row = Cols("1*,Auto", 10,

@@ -66,8 +66,8 @@ public static class LanAddressService {
                 if (IsExcludedInterface(ni)) continue;
                 IPInterfaceProperties props;
                 try { props = ni.GetIPProperties(); } catch { continue; }
-                var ifaceName = string.IsNullOrWhiteSpace(ni.Name) ? ni.Description : ni.Name;
                 var ifaceDesc = ni.Description ?? "";
+                var ifaceName = string.IsNullOrWhiteSpace(ni.Name) ? ifaceDesc : ni.Name;
                 foreach (var ua in props.UnicastAddresses) {
                     var ip = ua.Address;
                     if (!IsUsableLanAddress(ip)) continue;

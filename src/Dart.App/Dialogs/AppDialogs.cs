@@ -1,9 +1,13 @@
+using System.Runtime.InteropServices.WindowsRuntime;
 using Dart.App.Helpers;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using static System.Math;
 using static Dart.App.Helpers.UiKit;
 using static Dart.App.Services.VelopackLifecycle;
@@ -367,7 +371,51 @@ public static partial class AppDialogs {
             close: L(en, "Close", "关闭"), minW: useScroll ? 0 : 460, w: useScroll ? DlgW(root) : 0, maxW: useScroll ? 640 : 0));
     }
 
-    // ==================== CONFIRM & WHATS NEW ====================
+    // ==================== CONFIRM, QR CODE & WHATS NEW ====================
+    public static async Task ShowNodeQrCodeDialogAsync(XamlRoot? xamlRoot, DartController ctrl, ProxyNode node) {
+        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return;
+        if (!ShareLinkParser.TryBuildShareLink(node, out var link)) {
+            ctrl.RaiseToast(L(en, "This node protocol does not support share links or QR codes.",
+                "该节点协议暂不支持生成分享链接或二维码。"), true);
+            return;
+        }
+        if (!QrCodeCodec.TryEncodeBgra(link, out var qrBuf, out var err, pixelsPerModule: 6, borderModules: 4)) {
+            ctrl.RaiseToast(L(en, $"Failed to generate QR code: {err}", $"生成二维码失败：{err}"), true);
+            return;
+        }
+
+        var bitmap = new WriteableBitmap(qrBuf.Width, qrBuf.Height);
+        using (var stream = bitmap.PixelBuffer.AsStream()) {
+            stream.Write(qrBuf.Pixels, 0, qrBuf.Pixels.Length);
+        }
+        bitmap.Invalidate();
+
+        var qrImage = new Image {
+            Source = bitmap, Width = 248, Height = 248, Stretch = Stretch.Uniform,
+            HorizontalAlignment = HAlign.Center, VerticalAlignment = VAlign.Center
+        };
+        var qrFrame = new Border {
+            Background = BrushOf(Microsoft.UI.Colors.White),
+            BorderBrush = BrushOf(Microsoft.UI.Colors.LightGray),
+            BorderThickness = new(1), CornerRadius = new(8), Padding = new(12),
+            HorizontalAlignment = HAlign.Center, Child = qrImage
+        };
+        var metaRow = HStack(6,
+            MakeBadge(node.Type.ToUpperInvariant(), "indigo"),
+            Txt($"{node.Server}:{node.Port}", 12, subtle: true, mono: true, ellipsis: true));
+        metaRow.HorizontalAlignment = HAlign.Center;
+        var linkBox = MakeMonoBox(L(en, "Share Link", "分享链接"), link, h: 72, wrap: true);
+        linkBox.IsReadOnly = true;
+
+        var body = VStack(12, qrFrame, metaRow, linkBox);
+        var dlg = BuildDlg(root,
+            L(en, $"QR Code · {StripLeadingFlagRunes(node.Name)}", $"二维码 · {StripLeadingFlagRunes(node.Name)}"),
+            body, pri: L(en, "Copy Share Link", "复制分享链接"), close: L(en, "Close", "关闭"),
+            w: DlgW(root, 360, 440), maxW: 480);
+        if (await ShowDialogSerializedAsync(dlg) == ContentDialogResult.Primary)
+            CopyTextWithToast(link, ctrl, "Copied share link to clipboard.", "已复制节点分享链接到剪贴板。");
+    }
+
     public static async Task<bool> ShowDeleteConfirmDialogAsync(
         XamlRoot? xamlRoot, string title, string message, string confirmVerb, string cancelText) {
         using var g = Enter(xamlRoot, out var root); if (!g.Ok) return false;

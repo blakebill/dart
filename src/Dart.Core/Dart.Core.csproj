@@ -17,7 +17,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Net.Codecrete.QrCodeGenerator" Version="3.2.1" />
     <PackageReference Include="YamlDotNet" Version="18.1.2" />
+    <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <InternalsVisibleTo Include="Dart" />
     <InternalsVisibleTo Include="Dart.Tests" />
   </ItemGroup>

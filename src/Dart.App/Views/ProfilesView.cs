@@ -1,4 +1,5 @@
 using Dart.App.Helpers;
+using Dart.App.Services;
 using Dart.Core.Converter;
 using Dart.Core.Localization;
 using Dart.Core.Models;
@@ -83,6 +84,10 @@ public sealed partial class ProfilesView : ShellPageBase {
         OnClickSafe(openFileBtn, async () => {
             if (await PickOpenFileAsync(Shell, ".yaml", ".yml", ".txt", ".conf") is { Length: > 0 } p) await ImportLocalFileAsync(p);
         }, disableSelf: true);
+        var scanQrBtn = Id(Act("\uED14", "Q", out var scanQrLbl), "ProfilesScanScreenQrButton");
+        OnClickSafe(scanQrBtn, ScanScreenQrAsync, disableSelf: true);
+        var qrImageBtn = Id(Act("\uEB9F", "I", out var qrImageLbl), "ProfilesImportQrImageButton");
+        OnClickSafe(qrImageBtn, PickAndImportQrImageAsync, disableSelf: true);
         var addBtn = Id(CreateActionButton("\uE710", "", out _addLabel, out var addRing, out var addIcon,
             withRing: true, accent: true, accessKey: "A", bold: true, fontSize: 13, padding: new(14, 0, 14, 0)), "ProfilesImportButton");
         addBtn.MinWidth = 88;
@@ -102,16 +107,20 @@ public sealed partial class ProfilesView : ShellPageBase {
             _addLocalLabel.Text = en ? "Add Node" : "添加节点";
             SetA11y(_addLocalBtn, _addLocalLabel.Text, en ? "Add local node (Alt+N)" : "添加本地节点 (Alt+N)");
             addTitle.Text = en ? "Import Remote Subscription" : "导入远程订阅";
-            addDesc.Text = en ? "Paste a subscription URL, open a local file, or drag and drop a profile here"
-                              : "支持粘贴订阅链接、选择本地文件，或直接拖放配置文件至此";
+            addDesc.Text = en ? "Paste a subscription URL, scan or import a QR code, open a local file, or drop a profile/image here"
+                              : "支持粘贴订阅链接、扫描或导入二维码、选择本地文件，或直接拖放配置文件与二维码图片至此";
             SetPlaceholder(_nameInput, T("subs.namePlaceholder")); SetPlaceholder(_urlInput, T("subs.urlPlaceholder"));
             (pasteLbl.Text, openFileLbl.Text) = (en ? "Paste" : "粘贴", en ? "Open File" : "打开文件");
+            (scanQrLbl.Text, qrImageLbl.Text) = (en ? "Scan Screen QR" : "扫屏二维码", en ? "Import QR Image" : "导入二维码");
             SetTip(pasteBtn, en ? "Paste from clipboard (Alt+V)" : "从剪贴板粘贴 (Alt+V)");
             SetTip(openFileBtn, en ? "Import local YAML/text profile (Alt+O)" : "导入本地 YAML / 文本配置 (Alt+O)");
+            SetA11y(scanQrBtn, scanQrLbl.Text, en ? "Scan QR code from screen (Alt+Q)" : "扫描屏幕上的二维码 (Alt+Q)");
+            SetA11y(qrImageBtn, qrImageLbl.Text,
+                en ? "Import QR code from PNG/JPG/BMP image (Alt+I)" : "从 PNG / JPG / BMP 图片导入二维码 (Alt+I)");
             _addLabel.Text = _isAdding ? T("subs.fetching") : T("subs.addBtn");
             SetTip(addBtn, $"{T("subs.addBtn")} (Alt+A)");
         });
-        _formButtonsRow = Align(HStack(8, pasteBtn, openFileBtn, addBtn), HAlign.Right);
+        _formButtonsRow = Align(HStack(6, pasteBtn, openFileBtn, scanQrBtn, qrImageBtn, addBtn), HAlign.Right);
         _addForm = new() { ColumnSpacing = 8, RowSpacing = 8, Children = { _nameInput, _urlInput, _formButtonsRow } };
         AddTo(_remotePane, MakePanel(VStack(8, heroTop, _addForm), new(14, 10, 14, 10), layer: true), _cardsStack);
         _remotePane.DragOver += OnRootDragOver; _remotePane.Drop += OnRootDrop;
@@ -121,7 +130,7 @@ public sealed partial class ProfilesView : ShellPageBase {
     }
 
     protected override void OnResponsiveWidthChanged(double width, bool force) {
-        var compact = width < 700;
+        var compact = width < 920;
         if (!force && compact == _compact) return;
         _compact = compact;
         SetCols(_addForm, compact ? "160,1*" : "176,1*,Auto", compact ? 2 : 0);
@@ -133,7 +142,7 @@ public sealed partial class ProfilesView : ShellPageBase {
             || e.DataView.Contains(StandardDataFormats.Text) || e.DataView.Contains(StandardDataFormats.WebLink);
         e.AcceptedOperation = ok ? DataPackageOperation.Copy : DataPackageOperation.None;
         if (!ok) return;
-        e.DragUIOverride.Caption = L("Drop to import Clash YAML or subscription", "拖放导入 Clash YAML 或订阅配置");
+        e.DragUIOverride.Caption = L("Drop to import Clash YAML, subscription, or QR image", "拖放导入 Clash YAML、订阅或二维码图片");
         e.DragUIOverride.IsCaptionVisible = e.DragUIOverride.IsGlyphVisible = true;
     }
     private async void OnRootDrop(object sender, DragEventArgs e) {
@@ -150,12 +159,60 @@ public sealed partial class ProfilesView : ShellPageBase {
         } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { def.Complete(); }
         try {
             if (badStorage) Toast("Unsupported file dropped.", "不支持所拖放的项目类型。", true);
-            else if (paths is { Count: > 0 }) foreach (var p in paths) await ImportLocalFileAsync(p);
+            else if (paths is { Count: > 0 })
+                foreach (var p in paths)
+                    if (QrCodeCaptureService.IsSupportedImageFile(p)) await ImportQrImageFileAsync(p);
+                    else await ImportLocalFileAsync(p);
             else if (!string.IsNullOrEmpty(text)) {
                 await Ctrl.AddSubscriptionAsync(_nameInput.Text, text);
                 _nameInput.Text = ""; Refresh();
             }
         } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { _isDropping = false; }
+    }
+    private async Task ScanScreenQrAsync() {
+        if (_isAdding || _isDropping) return;
+        _isAdding = true;
+        try {
+            var decoded = await QrCodeCaptureService.CaptureScreenAndDecodeAsync(Shell);
+            await ImportDecodedQrPayloadAsync(decoded, fromScreen: true);
+        } finally { _isAdding = false; }
+    }
+    private async Task PickAndImportQrImageAsync() {
+        if (_isAdding || _isDropping) return;
+        if (await PickOpenFileAsync(Shell, ".png", ".jpg", ".jpeg", ".bmp") is not { Length: > 0 } path) return;
+        _isAdding = true;
+        try { await ImportQrImageFileAsync(path); } finally { _isAdding = false; }
+    }
+    private async Task ImportQrImageFileAsync(string filePath) {
+        try {
+            var decoded = await QrCodeCaptureService.DecodeImageFileAsync(filePath);
+            await ImportDecodedQrPayloadAsync(decoded, fromScreen: false);
+        } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); }
+    }
+    private async Task ImportDecodedQrPayloadAsync(string? decodedText, bool fromScreen) {
+        var kind = QrCodeCodec.ClassifyPayload(decodedText, out var normalized);
+        switch (kind) {
+            case QrPayloadKind.None:
+                Toast(fromScreen ? "No QR code found on screen." : "No QR code found in the selected image.",
+                    fromScreen ? "未在屏幕上识别到二维码。" : "未在所选图片中识别到二维码。", true);
+                return;
+            case QrPayloadKind.SubscriptionUrl:
+                var saved = await Ctrl.AddSubscriptionAsync(_nameInput.Text, normalized);
+                _nameInput.Text = ""; Refresh();
+                Toast($"Imported subscription '{saved.Name}' ({saved.NodeCount} nodes) from QR code.",
+                    $"已从二维码导入订阅「{saved.Name}」（{saved.NodeCount} 个节点）。");
+                return;
+            case QrPayloadKind.CustomNodes:
+                var imported = await Ctrl.ImportCustomNodesAsync(normalized);
+                Refresh();
+                Toast($"Imported {imported.Count} local node(s) from QR code.",
+                    $"已从二维码导入 {imported.Count} 个本地节点。");
+                return;
+            default:
+                Toast("Decoded QR code is not a valid proxy share link or subscription URL.",
+                    "识别到的二维码不是有效的节点分享链接或订阅地址。", true);
+                return;
+        }
     }
     private async Task ImportLocalFileAsync(string filePath) {
         try {
@@ -322,7 +379,7 @@ public sealed partial class ProfilesView : ShellPageBase {
                 if (cur == null || cur.Enabled == want) return;
                 cur.Enabled = want; await Ctrl.SaveCustomNodeAsync(cur);
             }, Ctrl, onFinally: Refresh, syncInFinally: true);
-        Button? copyBtn = null;
+        Button? copyBtn = null, qrBtn = null;
         if (ShareLinkParser.TryBuildShareLink(n, out _)) {
             copyBtn = MakeIconButton("\uE71B", out _, 13);
             SetA11y(copyBtn, en ? $"Copy share link for {n.Name}" : $"复制 {n.Name} 分享链接", en ? "Copy Share Link" : "复制分享链接");
@@ -330,6 +387,12 @@ public sealed partial class ProfilesView : ShellPageBase {
                 if (Ctrl.Store.GetCustomNode(recId) is not { } latest) { Refresh(); return; }
                 TryCopyNodeShareLink(latest.Node, Ctrl);
             };
+            qrBtn = MakeIconButton("\uED14", out _, 13);
+            SetA11y(qrBtn, en ? $"Show QR code for {n.Name}" : $"显示 {n.Name} 二维码", en ? "Show QR Code" : "显示二维码");
+            OnClickSafe(qrBtn, async () => {
+                if (Ctrl.Store.GetCustomNode(recId) is not { } latest) { Refresh(); return; }
+                await AD.ShowNodeQrCodeDialogAsync(XamlRoot, Ctrl, latest.Node);
+            });
         }
         var editBtn = MakeIconButton("\uE70F", out _, 13);
         SetA11y(editBtn, en ? $"Edit {n.Name}" : $"编辑 {n.Name}", en ? "Edit" : "编辑");
@@ -349,7 +412,7 @@ public sealed partial class ProfilesView : ShellPageBase {
                 Toast($"Removed local node '{nodeName}'.", $"已删除本地节点「{nodeName}」。"); Refresh();
             }
         });
-        var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(6, toggle, copyBtn, editBtn, delBtn)), new(12, 8, 12, 8));
+        var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(6, toggle, copyBtn, qrBtn, editBtn, delBtn)), new(12, 8, 12, 8));
         if (!rec.Enabled) card.Opacity = 0.65; return card;
     }
 }

@@ -2382,6 +2382,81 @@ public sealed class ParsersAndConverterTests : IDisposable
         }
     }
 
+    [Fact]
+    public void QrCodeCodec_RoundTripsSupportedProxyLinksAndSubscriptionUrls()
+    {
+        var vmessJson = """{"v":"2","ps":"HK VMess","add":"hk.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","scy":"auto","net":"ws","host":"cdn.example.com","path":"/ws","tls":"tls","sni":"sni.example.com"}""";
+        var vmessLink = "vmess://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(vmessJson));
+        var vlessLink = "vless://11111111-2222-3333-4444-555555555555@jp.example.com:443?security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY123&sid=abcd&type=tcp&flow=xtls-rprx-vision&packetEncoding=xudp#JP%20VLESS";
+        var ssCred = Convert.ToBase64String(Encoding.UTF8.GetBytes("2022-blake3-aes-128-gcm:mykey"));
+        var ssLink = $"ss://{ssCred}@us.example.com:8388#US%20SS";
+        var trojanLink = "trojan://secretpass@sg.example.com:8443?sni=sg.example.com&type=grpc&serviceName=grpc-svc&allowInsecure=1#SG%20Trojan";
+        var subUrl = "https://sub.example.com/api/v1/client/subscribe?token=abc123def456&flag=clash";
+
+        var cases = new (string Payload, QrPayloadKind ExpectedKind)[]
+        {
+            (vlessLink, QrPayloadKind.CustomNodes),
+            (vmessLink, QrPayloadKind.CustomNodes),
+            (ssLink, QrPayloadKind.CustomNodes),
+            (trojanLink, QrPayloadKind.CustomNodes),
+            (subUrl, QrPayloadKind.SubscriptionUrl)
+        };
+
+        foreach (var (payload, expectedKind) in cases)
+        {
+            var bgra = QrCodeCodec.EncodeBgra(payload, pixelsPerModule: 6, borderModules: 4);
+            Assert.True(bgra.Width > 0);
+            Assert.Equal(bgra.Width, bgra.Height);
+            Assert.Equal(bgra.Width * bgra.Height * 4, bgra.Pixels.Length);
+
+            Assert.True(QrCodeCodec.TryDecodeBgra(bgra.Pixels, bgra.Width, bgra.Height, out var decoded));
+            Assert.Equal(payload, decoded);
+
+            var kind = QrCodeCodec.ClassifyPayload(decoded, out var normalized);
+            Assert.Equal(expectedKind, kind);
+            Assert.Equal(payload, normalized);
+        }
+    }
+
+    [Fact]
+    public void QrCodeCodec_DecodesInvertedLuminanceAndHandlesMalformedOrOversizedInputs()
+    {
+        const string sample = "trojan://secret@example.com:443?sni=example.com#Inverted";
+        var bgra = QrCodeCodec.EncodeBgra(sample, pixelsPerModule: 6, borderModules: 4);
+
+        // Invert RGB channels (simulating light-on-dark QR code on dark-mode display)
+        var invertedLuminance = new byte[bgra.Width * bgra.Height];
+        for (int i = 0, p = 0; i < invertedLuminance.Length; i++, p += 4)
+        {
+            var luma = (bgra.Pixels[p] * 29 + bgra.Pixels[p + 1] * 150 + bgra.Pixels[p + 2] * 77) >> 8;
+            invertedLuminance[i] = (byte)(255 - luma);
+        }
+        Assert.True(QrCodeCodec.TryDecodeLuminance(invertedLuminance, bgra.Width, bgra.Height, out var decodedInverted));
+        Assert.Equal(sample, decodedInverted);
+
+        // Blank / malformed image buffers fail cleanly without throwing
+        var blankBgra = new byte[64 * 64 * 4];
+        blankBgra.AsSpan().Fill(255);
+        Assert.False(QrCodeCodec.TryDecodeBgra(blankBgra, 64, 64, out _));
+        Assert.False(QrCodeCodec.TryDecodeBgra(ReadOnlySpan<byte>.Empty, 0, 0, out _));
+        Assert.False(QrCodeCodec.TryDecodeLuminance(null, 64, 64, out _));
+        Assert.False(QrCodeCodec.TryDecodeLuminance(new byte[10], 64, 64, out _));
+
+        // Empty and oversized payloads fail cleanly
+        Assert.False(QrCodeCodec.TryEncodeBgra("", out _, out var emptyErr));
+        Assert.False(string.IsNullOrWhiteSpace(emptyErr));
+        Assert.Throws<ArgumentException>(() => QrCodeCodec.EncodeBgra("   "));
+
+        var oversized = new string('A', QrCodeCodec.MaxPayloadLength + 1);
+        Assert.False(QrCodeCodec.TryEncodeBgra(oversized, out _, out var oversizedErr));
+        Assert.False(string.IsNullOrWhiteSpace(oversizedErr));
+
+        // Payload classification rejects empty and non-proxy/non-URL text
+        Assert.Equal(QrPayloadKind.None, QrCodeCodec.ClassifyPayload("   ", out _));
+        Assert.Equal(QrPayloadKind.Invalid, QrCodeCodec.ClassifyPayload("not a proxy link or url", out _));
+        Assert.Equal(QrPayloadKind.Invalid, QrCodeCodec.ClassifyPayload("ftp://example.com/file.txt", out _));
+    }
+
     private static int GetFreeLoopbackPort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

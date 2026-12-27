@@ -47,7 +47,14 @@ public static class I18n {
         "logs.all|全部|All;logs.debug|调试|Debug;logs.info|信息|Info;" +
         "logs.warn|警告|Warning;logs.error|错误|Error;logs.autoScroll|自动滚动|Auto-scroll;logs.clear|清空|Clear;" +
         "tray.running|● 运行中|● Running;tray.stopped|○ 已停止|○ Stopped;tray.setupRequired|○ 需要配置|○ Setup Required;" +
-        "tray.proxyMode|代理模式|Proxy mode;tray.showWindow|显示窗口|Show window;tray.quit|退出|Quit;" +
+        "tray.proxyMode|代理模式|Proxy mode;" +
+        "tray.tunMode|TUN 模式|TUN Mode;tray.profiles|切换配置|Switch Profile;tray.localNodes|仅本地节点|Local Nodes Only;" +
+        "tray.noProfile|未添加配置|No Profile;tray.outbound|出站节点|Outbound;tray.moreNodes|更多节点...|More Nodes...;" +
+        "tray.copyProxyEnv|复制终端代理命令|Copy Proxy Env;" +
+        "tray.copiedPowerShell|已复制 PowerShell 代理命令。|Copied PowerShell proxy command.;" +
+        "tray.copiedCmd|已复制 CMD 代理命令。|Copied CMD proxy command.;" +
+        "tray.copiedBash|已复制 Bash 代理命令。|Copied Bash proxy command.;" +
+        "tray.showWindow|显示窗口|Show window;tray.quit|退出|Quit;" +
         "tray.startupTunAuth|TUN 自动恢复需要授权|TUN auto-resume requires authorization;" +
         "tray.startupCoreFailed|内核自动启动失败|Core failed to start automatically;" +
         "tray.startupInitFailed|启动初始化失败|Startup initialization failed;" +

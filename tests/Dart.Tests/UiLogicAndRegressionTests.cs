@@ -2264,6 +2264,103 @@ public sealed class UiLogicAndRegressionTests
     }
 
     [Fact]
+    public void TrayMenuFormatting_ProxyEnvCommands_FormatPowerShellCmdAndBashWithPortValidation()
+    {
+        Assert.Equal(
+            "$env:HTTP_PROXY=\"http://127.0.0.1:7890\"; $env:HTTPS_PROXY=\"http://127.0.0.1:7890\"; $env:ALL_PROXY=\"socks5://127.0.0.1:7890\"",
+            Dart.Core.SystemIntegration.TrayMenuFormatting.FormatProxyEnvCommand(
+                Dart.Core.SystemIntegration.ProxyEnvShell.PowerShell, 7890));
+        Assert.Equal(
+            "set HTTP_PROXY=http://127.0.0.1:10808 && set HTTPS_PROXY=http://127.0.0.1:10808 && set ALL_PROXY=socks5://127.0.0.1:10808",
+            Dart.Core.SystemIntegration.TrayMenuFormatting.FormatProxyEnvCommand(
+                Dart.Core.SystemIntegration.ProxyEnvShell.Cmd, 10808));
+        Assert.Equal(
+            "export http_proxy=http://127.0.0.1:9090 https_proxy=http://127.0.0.1:9090 all_proxy=socks5://127.0.0.1:9090",
+            Dart.Core.SystemIntegration.TrayMenuFormatting.FormatProxyEnvCommand(
+                Dart.Core.SystemIntegration.ProxyEnvShell.Bash, 9090));
+
+        // Invalid ports fall back to DefaultMixedPort (7890)
+        Assert.Contains("127.0.0.1:7890", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatProxyEnvCommand(
+            Dart.Core.SystemIntegration.ProxyEnvShell.PowerShell, 0));
+        Assert.Contains("127.0.0.1:7890", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatProxyEnvCommand(
+            Dart.Core.SystemIntegration.ProxyEnvShell.Bash, 70000));
+    }
+
+    [Fact]
+    public void TrayMenuFormatting_EscapeAndLabels_EscapesWin32MnemonicsAndFormatsDelay()
+    {
+        Assert.Equal("", Dart.Core.SystemIntegration.TrayMenuFormatting.EscapeMenuText(null));
+        Assert.Equal("", Dart.Core.SystemIntegration.TrayMenuFormatting.EscapeMenuText(""));
+        Assert.Equal("AT&&T && Co.", Dart.Core.SystemIntegration.TrayMenuFormatting.EscapeMenuText("AT&T & Co."));
+        Assert.Equal("HK&&SG-01 (42 ms)", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatNodeMenuLabel("HK&SG-01", 42));
+        Assert.Equal("HK&&SG-01", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatNodeMenuLabel("HK&SG-01", null));
+        Assert.Equal("HK&&SG-01", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatNodeMenuLabel("HK&SG-01", 0));
+        Assert.Equal("More Nodes... (+12)", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatMoreNodesLabel("More Nodes...", 12));
+        Assert.Equal("More Nodes...", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatMoreNodesLabel("More Nodes...", 0));
+    }
+
+    [Fact]
+    public void TrayMenuFormatting_PlanCappedItems_CapsLongListsAndRetainsSelectedItem()
+    {
+        var nodes = Enumerable.Range(1, 30).Select(i => $"Node-{i:00}").ToList();
+
+        // Under cap
+        var small = Dart.Core.SystemIntegration.TrayMenuFormatting.PlanCappedItems(nodes.Take(5).ToList(), maxItems: 10);
+        Assert.Equal(5, small.Visible.Count);
+        Assert.Equal(0, small.OverflowCount);
+
+        // Over cap without selection
+        var capped = Dart.Core.SystemIntegration.TrayMenuFormatting.PlanCappedItems(nodes, maxItems: 10);
+        Assert.Equal(10, capped.Visible.Count);
+        Assert.Equal(20, capped.OverflowCount);
+        Assert.Equal("Node-01", capped.Visible[0]);
+        Assert.Equal("Node-10", capped.Visible[^1]);
+
+        // Over cap with selected item beyond cap -> selected item is kept visible
+        var withSelected = Dart.Core.SystemIntegration.TrayMenuFormatting.PlanCappedItems(
+            nodes, maxItems: 10, isSelected: static n => n == "Node-27");
+        Assert.Equal(10, withSelected.Visible.Count);
+        Assert.Equal(20, withSelected.OverflowCount);
+        Assert.Contains("Node-27", withSelected.Visible);
+        Assert.Equal("Node-09", withSelected.Visible[8]);
+        Assert.Equal("Node-27", withSelected.Visible[9]);
+
+        // Zero cap returns empty with full overflow
+        var zero = Dart.Core.SystemIntegration.TrayMenuFormatting.PlanCappedItems(nodes, maxItems: 0);
+        Assert.Empty(zero.Visible);
+        Assert.Equal(30, zero.OverflowCount);
+    }
+
+    [Fact]
+    public void I18n_NewTrayKeys_HaveExpectedChineseAndEnglishTranslations()
+    {
+        string[] trayKeys =
+        [
+            "tray.tunMode",
+            "tray.profiles",
+            "tray.localNodes",
+            "tray.noProfile",
+            "tray.outbound",
+            "tray.moreNodes",
+            "tray.copyProxyEnv",
+            "tray.copiedPowerShell",
+            "tray.copiedCmd",
+            "tray.copiedBash"
+        ];
+
+        foreach (var key in trayKeys)
+        {
+            var zh = I18n.T(key, "zh");
+            var en = I18n.T(key, "en");
+            Assert.False(string.IsNullOrWhiteSpace(zh), $"Missing zh translation for '{key}'");
+            Assert.False(string.IsNullOrWhiteSpace(en), $"Missing en translation for '{key}'");
+            Assert.NotEqual(key, zh);
+            Assert.NotEqual(key, en);
+            Assert.NotEqual(zh, en);
+        }
+    }
+
+    [Fact]
     public void AppStore_CustomNodeMutationsAndSnapshotRestore_AdvanceVersionCounters()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-custom-ver-{Guid.NewGuid():N}");

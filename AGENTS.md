@@ -29,7 +29,7 @@ pre-commit run --all-files
 pre-commit run --hook-stage pre-push --all-files
 ```
 
-- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, and `check-merge-conflict`.
+- **Commit stage (`pre-commit`)**: `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, and `pwsh -NoProfile -File scripts/lint.ps1` (`dotnet format` + `PSScriptAnalyzer`).
 - **Push stage (`pre-push`)**: `dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release`.
 
 ## CI Matrix & Environment
@@ -60,17 +60,27 @@ $platform = 'x64'
 $fletchArch = 'amd64'
 ```
 
-### 1. Sync Bundled Fletch and GeoData
+### 1. Lint & Format (C# Formatting & PowerShell Analysis)
 
-Mirrors `Sync bundled Fletch and GeoData` (`.github/workflows/ci.yml:L80-L83`):
+Mirrors `lint-and-format` -> `Run shared lint and format checks` in `.github/workflows/ci.yml`:
+
+```powershell
+./scripts/lint.ps1
+```
+
+If `PSScriptAnalyzer` is not installed locally, install it once with `Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force` (or pass `-InstallModule` to `./scripts/lint.ps1`, as CI does).
+
+### 2. Sync Bundled Fletch and GeoData
+
+Mirrors `build-and-verify` -> `Sync bundled Fletch and GeoData` in `.github/workflows/ci.yml`:
 
 ```powershell
 ./scripts/fetch-core.ps1 -Arch $fletchArch
 ```
 
-### 2. Build & Run Unit Tests
+### 3. Build & Run Unit Tests
 
-Mirrors `Build & run unit tests` (`.github/workflows/ci.yml:L119-L120`):
+Mirrors `build-and-verify` -> `Build & run unit tests` in `.github/workflows/ci.yml`:
 
 ```powershell
 dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release --report-trx --results-directory TestResults/$arch
@@ -78,17 +88,17 @@ dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release --report-trx
 
 Generated `.trx` files are written under `TestResults/` (already ignored by `.gitignore`).
 
-### 3. Publish NativeAOT Desktop App (`Dart.App`)
+### 4. Publish NativeAOT Desktop App (`Dart.App`)
 
-Mirrors `Publish NativeAOT (Release)` (`.github/workflows/ci.yml:L88-L89`):
+Mirrors `build-and-verify` -> `Publish NativeAOT (Release)` in `.github/workflows/ci.yml`:
 
 ```powershell
 dotnet publish src/Dart.App/Dart.App.csproj -c Release -r $rid --self-contained true -p:Platform=$platform -p:EnableNativeAot=true -o publish/aot
 ```
 
-### 4. Publish NativeAOT `dartctl` CLI/MCP (`Dart.Cli`)
+### 5. Publish NativeAOT `dartctl` CLI/MCP (`Dart.Cli`)
 
-Mirrors `Publish NativeAOT dartctl CLI/MCP (Release)` (`.github/workflows/ci.yml:L91-L96`):
+Mirrors `build-and-verify` -> `Publish NativeAOT dartctl CLI/MCP (Release)` in `.github/workflows/ci.yml`:
 
 ```powershell
 dotnet publish src/Dart.Cli/Dart.Cli.csproj -c Release -r $rid --self-contained true -p:Platform=$platform -p:EnableNativeAot=true -o publish/cli
@@ -97,9 +107,9 @@ Copy-Item publish/cli/dartctl.exe publish/aot/dartctl.exe -Force
 ./publish/aot/dartctl.exe --help
 ```
 
-### 5. Run WinUI 3 UI Self-Test (NativeAOT Binary)
+### 6. Run WinUI 3 UI Self-Test (NativeAOT Binary)
 
-Mirrors `Run WinUI 3 UI self-test (NativeAOT binary)` (`.github/workflows/ci.yml:L98-L99`):
+Mirrors `build-and-verify` -> `Run WinUI 3 UI self-test (NativeAOT binary)` in `.github/workflows/ci.yml`:
 
 ```powershell
 ./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe

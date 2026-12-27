@@ -13,6 +13,14 @@ repos:
 
   - repo: local
     hooks:
+      - id: dart-lint
+        name: Lint & Format (dotnet format + PSScriptAnalyzer)
+        entry: pwsh -NoProfile -File scripts/lint.ps1
+        language: system
+        pass_filenames: false
+        files: (\.(cs|csproj|sln|ps1)$|(^|/)\.editorconfig$|(^|/)PSScriptAnalyzerSettings\.psd1$)
+        stages: [pre-commit]
+
       - id: dotnet-test
         name: dotnet test (Dart.Tests Release)
         entry: dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release

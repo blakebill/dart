@@ -105,14 +105,23 @@ public abstract partial class ShellPageBase : Page, IShellPage {
 }
 
 public abstract partial class LivePollingPageBase : ShellPageBase {
+    private readonly LivePollingStateTracker _pollState = new();
+    private readonly Button _pollRetryBtn = UiKit.MakeBtn(fontSize: 12);
+    private TimeSpan _desiredPollInterval;
     protected DispatcherQueueTimer? PollTimer;
     protected Grid KpiGrid = null!;
     protected TextBlock[] KpiLabels = null!, KpiValues = null!;
     protected AutoSuggestBox SearchBox = null!;
+    protected readonly InfoBar PollErrorBar = UiKit.MakeInfoBar(InfoBarSeverity.Warning);
     protected readonly AppBarToggleButton PauseCmd = new() { Icon = new SymbolIcon(Symbol.Pause), AccessKey = "U" };
     protected readonly AppBarButton ResetCmd = UiKit.MakeAppBarBtn(new SymbolIcon(Symbol.ClearSelection), "C", vis: false);
     protected bool SuppressFilterEvents, HasInitialRender;
+    protected bool HasPollingError => _pollState.HasFailure;
+    protected int ConsecutivePollFailures => _pollState.ConsecutiveFailures;
+    protected string? LastPollErrorMessage => _pollState.LastErrorMessage;
+    protected DateTimeOffset? LastPollSuccessUtc => _pollState.LastSuccessUtc;
     protected abstract TimeSpan BasePollInterval { get; }
+    protected abstract bool HasCachedSnapshot { get; }
     protected LivePollingPageBase() => Unloaded += (_, _) => SetPollingActive(false);
     public override bool FocusSearchBox() => Initialized && SearchBox.Focus(FocusState.Keyboard);
     protected override void OnViewReady() {
@@ -121,27 +130,70 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
     }
     protected void SyncPauseCommandLabel(bool en) =>
         PauseCmd.Label = PauseCmd.IsChecked == true ? (en ? "Paused" : "已暂停") : (en ? "Pause" : "暂停");
+    private void ApplyPollInterval() {
+        if (PollTimer == null) return;
+        var baseIv = _desiredPollInterval > TimeSpan.Zero ? _desiredPollInterval : BasePollInterval;
+        PollTimer.Interval = _pollState.ComputePollInterval(baseIv, App.CurrentApp.IsLowPowerState);
+    }
     protected void AdjustPollInterval(double s) {
-        if (PollTimer != null) PollTimer.Interval = TimeSpan.FromSeconds(App.CurrentApp.IsLowPowerState ? s * 2.0 : s);
+        _desiredPollInterval = TimeSpan.FromSeconds(s);
+        ApplyPollInterval();
+    }
+    private void HidePollErrorBar() {
+        PollErrorBar.IsOpen = false;
+        PollErrorBar.Visibility = Visibility.Collapsed;
+    }
+    protected void ClearPollingError(bool clearLastSuccess = false) {
+        _pollState.ClearFailure(clearLastSuccess);
+        _desiredPollInterval = BasePollInterval;
+        HidePollErrorBar();
+    }
+    private void TriggerManualRetry() => _ = TriggerManualRetryAsync();
+    private async Task TriggerManualRetryAsync() {
+        _pollRetryBtn.IsEnabled = false;
+        try { await RefreshLiveAsync(true); } catch { } finally { _pollRetryBtn.IsEnabled = true; }
+    }
+    protected void SyncPollingErrorUi(bool en) {
+        if (!_pollState.HasFailure || !Ctrl.Core.IsRunning) { HidePollErrorBar(); return; }
+        var hasCached = HasCachedSnapshot;
+        var copy = _pollState.FormatBanner(en, hasCached);
+        _pollRetryBtn.Content = copy.RetryLabel;
+        UiKit.SetA11y(_pollRetryBtn, copy.RetryLabel);
+        if (!hasCached && RenderEmptyPollError(en, _pollState.FormatErrorDetail(en), copy.RetryLabel, TriggerManualRetry)) {
+            HidePollErrorBar();
+            return;
+        }
+        PollErrorBar.Severity = hasCached ? InfoBarSeverity.Warning : InfoBarSeverity.Error;
+        PollErrorBar.Title = copy.Title;
+        PollErrorBar.Message = copy.Message;
+        PollErrorBar.IsOpen = true;
+        PollErrorBar.Visibility = Visibility.Visible;
     }
     public void SetPollingActive(bool active, bool clearCache = false) {
         if (!Initialized || PollTimer == null) return;
         if (active) {
             PauseCmd.IsChecked = false;
+            ApplyPollInterval();
             if (Ctrl.Core.IsRunning && !Shell.IsHiddenInTray) PollTimer.Start();
             else PollTimer.Stop();
             return;
         }
         RefreshSeq++; PollTimer.Stop();
+        ClearPollingError(clearCache);
+        ApplyPollInterval();
         OnPollingStopped(clearCache);
     }
     protected void InitPollingScaffolding(string ph, double searchW, Action onFilter, Action onReset,
         UIElement[]? customKpi = null, double kpiSize = 16, bool kpiSemi = true, string kpiInit = "0") {
+        _desiredPollInterval = BasePollInterval;
         (PollTimer = DispatcherQueue.GetForCurrentThread().CreateTimer()).Interval = BasePollInterval;
         PollTimer.Tick += async (_, _) => {
             if (!IsPageActive || PauseCmd.IsChecked == true || App.CurrentApp.IsDisplayOff) return;
             try { await RefreshLiveAsync(false); } catch { }
         };
+        PollErrorBar.ActionButton = _pollRetryBtn;
+        _pollRetryBtn.Click += async (_, _) => await TriggerManualRetryAsync();
+        OnLoc((_, en) => { if (_pollState.HasFailure) SyncPollingErrorUi(en); });
         (KpiGrid, KpiLabels, KpiValues, var applyKpiW) = UiKit.CreateKpiStrip(4, 620, customKpi, kpiSize, kpiSemi, kpiInit);
         OnWidth(applyKpiW); SearchBox = UiKit.CreateSearchBox(ph, searchW);
         SearchBox.TextChanged += (_, _) => { if (!SuppressFilterEvents) onFilter(); };
@@ -160,17 +212,36 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
         if (!Initialized || !IsPageActive) return;
         var seq = ++RefreshSeq;
         if (!await WaitEntranceSettleAsync(seq, skip: forceLive || !HasInitialRender)) return;
-        var lang = Lang; ApplyStaticLabels(lang);
-        if (!Ctrl.Core.IsRunning) { PollTimer?.Stop(); ApplyStoppedState(lang == "en"); return; }
+        var lang = Lang; var en = lang == "en"; ApplyStaticLabels(lang);
+        if (!Ctrl.Core.IsRunning) { PollTimer?.Stop(); ClearPollingError(clearLastSuccess: true); ApplyStoppedState(en); return; }
         if (PollTimer != null && !PollTimer.IsRunning && !Shell.IsHiddenInTray && PauseCmd.IsChecked != true) PollTimer.Start();
-        if (PauseCmd.IsChecked == true && !forceLive) { ReapplyCachedSnapshot(lang == "en"); return; }
-        await FetchAndApplyLiveAsync(seq, lang == "en");
+        if (PauseCmd.IsChecked == true && !forceLive) {
+            ReapplyCachedSnapshot(en);
+            if (_pollState.HasFailure) SyncPollingErrorUi(en);
+            return;
+        }
+        _desiredPollInterval = BasePollInterval;
+        try {
+            await FetchAndApplyLiveAsync(seq, en);
+        } catch (Exception ex) {
+            if (seq != RefreshSeq || !IsPageActive) return;
+            if (!Ctrl.Core.IsRunning) { PollTimer?.Stop(); ClearPollingError(clearLastSuccess: true); ApplyStoppedState(en); return; }
+            _pollState.RecordFailure(ex);
+            ApplyPollInterval();
+            SyncPollingErrorUi(en);
+            return;
+        }
+        if (seq != RefreshSeq || !IsPageActive) return;
+        _pollState.RecordSuccess(DateTimeOffset.UtcNow);
+        ApplyPollInterval();
+        HidePollErrorBar();
     }
     protected override void OnPageEntered(NavigationEventArgs e, bool wasInit) {
         if (!HasInitialRender) RenderInitialStateSync(Lang); SetPollingActive(!Shell.IsHiddenInTray);
     }
     protected override void OnPageLeft() { HasInitialRender = false; SetPollingActive(false); }
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshLiveAsync(f);
+    protected virtual bool RenderEmptyPollError(bool en, string errorMessage, string retryLabel, Action onRetry) => false;
     protected abstract void ApplyStaticLabels(string lang);
     protected abstract void ApplyStoppedState(bool en);
     protected abstract void ReapplyCachedSnapshot(bool en);

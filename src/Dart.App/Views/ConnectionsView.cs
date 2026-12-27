@@ -65,6 +65,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     private ConnectionSnapshotView? _lastRenderedSnap;
     public override string TabKey => "conns";
     protected override TimeSpan BasePollInterval => TimeSpan.FromSeconds(1.0);
+    protected override bool HasCachedSnapshot => _lastRenderedSnap != null;
     protected override void OnPollingStopped(bool clearCache) {
         _stoppedRenderKey = "";
         if (clearCache) Ctrl.Connections.TrimForBackground();
@@ -85,7 +86,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         CreatePooledRepeater(
             () => new ConnectionRowControl(_ctxMenu.FilterText, _ctxMenu.ShowDetails, _ctxMenu.CloseConn, _ctxMenu.Show),
             (row, idx) => { var l = rows(); if (idx >= 0 && idx < l.Count) row.Bind(l[idx], IsEn, _lastRenderUtc); }, r => r.Clear(), 4, 16);
-    private Task CloseAndRefreshAsync(Func<Task> apiCall, Control btn) => RunSafe(async () => {
+    private Task CloseAndRefreshAsync(Func<Task> apiCall, Control? btn) => RunSafe(async () => {
         await apiCall(); Ctrl.Connections.Invalidate();
         await RefreshLiveAsync(true);
     }, btn);
@@ -150,16 +151,11 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
                 var s = await Ctrl.AddQuickLocalRuleAsync(m, v, t); Toast($"Rule added: {s}", $"已添加本地规则：{s}");
             }),
             (text, label) => CopyTextWithToast(text, Ctrl, L($"Copied {label}", $"已复制{label}")),
-            async id => {
-                try {
-                    await Ctrl.Api.CloseConnectionAsync(id); Ctrl.Connections.Invalidate();
-                    await RefreshLiveAsync(true);
-                } catch { }
-            });
+            id => CloseAndRefreshAsync(() => Ctrl.Api.CloseConnectionAsync(id), null));
         (_liveRepeater, _rowFactory) = MakeConnRepeater(() => _currentLiveFiltered);
         AddTo(_livePane, _liveEmptyHost, _liveRepeater);
         var (subTabFrame, navModePane) = CreateSubTabFrame(_livePane, 0); _navigateModePane = navModePane;
-        Content = VStack(8, KpiGrid, MakePanel(VStackDivided(4, modeHeaderGrid, filterGrid), new(10, 2, 8, 8)), subTabFrame);
+        Content = VStack(8, KpiGrid, MakePanel(VStackDivided(4, modeHeaderGrid, filterGrid), new(10, 2, 8, 8)), PollErrorBar, subTabFrame);
     }
     protected override void OnViewportHeightChanged(double height) {
         var minH = _liveEmptyHost.MinHeight = Clamp(height - 210, 96, 360);
@@ -227,6 +223,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         var (lang, en) = (Lang, IsEn); ApplyStaticLabels(lang);
         if (!Ctrl.Core.IsRunning) ApplyStoppedState(en);
         else if ((_lastRenderedSnap ?? Ctrl.Connections.LastSnapshot) is { } snap) ApplySnapshotToUi(snap, en);
+        else if (HasPollingError) SyncPollingErrorUi(en);
     }
     protected override void ApplyStaticLabels(string lang) {
         int active = _lastRenderedSnap?.TotalConnections ?? 0, closed = _lastRenderedSnap?.ClosedRows.Count ?? 0;
@@ -301,7 +298,18 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         }
         HasInitialRender = true;
     }
+    protected override bool RenderEmptyPollError(bool en, string errorMessage, string retryLabel, Action onRetry) {
+        _stoppedRenderKey = "";
+        var (_, host, rep) = EnsureActiveModePane();
+        (rep.MinHeight, rep.Visibility) = (0, Collapsed);
+        host.Child = MakeEmptyActionPanel(
+            en ? "Unable to load active connections" : "无法读取活动连接",
+            errorMessage, retryLabel, onRetry);
+        SetVis(host, true);
+        return true;
+    }
     protected override void ApplyStoppedState(bool en) {
+        ClearPollingError(clearLastSuccess: true);
         var stoppedKey = $"{en}|{ThemeKey}|{_viewMode}";
         if (Eq(_stoppedRenderKey, stoppedKey)) return;
         _stoppedRenderKey = stoppedKey;
@@ -359,8 +367,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             (el, idx) => { if (el is ConnectionRowControl r && idx < sorted.Count) r.Bind(sorted[idx], en, _lastRenderUtc); });
     }
     protected override async Task FetchAndApplyLiveAsync(int seq, bool en) {
-        ConnectionSnapshotView snap;
-        try { snap = await Ctrl.Connections.GetSnapshotAsync(); } catch { return; }
+        var snap = await Ctrl.Connections.GetSnapshotAsync();
         if (seq != RefreshSeq || !IsPageActive) return;
         AdjustPollInterval(snap.TotalConnections > ConnectionSnapshotService.MaxUiConnections ? 2.0 : 1.0);
         var req = CaptureProjectionRequest();

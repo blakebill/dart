@@ -27,6 +27,11 @@ on:
         description: 'Run unit test suite before packaging (default: true)'
         type: boolean
         default: true
+      skip_ci_check:
+        description: 'Skip requiring a passing CI run for this commit (emergency hotfix only; forces unit tests)'
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -40,7 +45,83 @@ env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
 
 jobs:
+  meta:
+    name: Verify CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify passing CI run for commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          SKIP_CI_CHECK: ${{ inputs.skip_ci_check }}
+        run: |
+          set -euo pipefail
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${SKIP_CI_CHECK}" = "true" ]; then
+            echo "::warning::Skipping CI verification check for commit ${COMMIT_SHA} because workflow_dispatch input skip_ci_check=true was explicitly set. Unit tests will still run unconditionally in build-windows."
+            exit 0
+          fi
+
+          max_wait_seconds=90
+          poll_interval_seconds=15
+          elapsed=0
+
+          while true; do
+            if ! response="$(gh api "repos/${GITHUB_REPO}/actions/workflows/ci.yml/runs?head_sha=${COMMIT_SHA}&per_page=100")"; then
+              echo "::error::Failed to query CI workflow runs (.github/workflows/ci.yml) for commit ${COMMIT_SHA}."
+              exit 1
+            fi
+
+            passing="$(printf '%s' "${response}" | jq -c '(.workflow_runs // []) | sort_by(.created_at) | reverse | map(select(.status == "completed" and .conclusion == "success")) | .[0] // empty')"
+            if [ -n "${passing}" ]; then
+              run_id="$(printf '%s' "${passing}" | jq -r '.id')"
+              run_url="$(printf '%s' "${passing}" | jq -r '.html_url')"
+              echo "Verified passing CI run #${run_id} for commit ${COMMIT_SHA} (${run_url})."
+              exit 0
+            fi
+
+            active_count="$(printf '%s' "${response}" | jq '(.workflow_runs // []) | map(select(.status != "completed")) | length')"
+            if [ "${active_count}" -gt 0 ]; then
+              if [ "${elapsed}" -lt "${max_wait_seconds}" ]; then
+                active_summary="$(printf '%s' "${response}" | jq -r '(.workflow_runs // []) | sort_by(.created_at) | reverse | map(select(.status != "completed") | "#\(.id) (\(.status))") | join(", ")')"
+                echo "CI run(s) still in progress for commit ${COMMIT_SHA}: ${active_summary}. Waiting ${poll_interval_seconds}s (${elapsed}/${max_wait_seconds}s elapsed)..."
+                sleep "${poll_interval_seconds}"
+                elapsed=$((elapsed + poll_interval_seconds))
+                continue
+              fi
+
+              latest_active="$(printf '%s' "${response}" | jq -c '(.workflow_runs // []) | sort_by(.created_at) | reverse | map(select(.status != "completed")) | .[0]')"
+              active_id="$(printf '%s' "${latest_active}" | jq -r '.id')"
+              active_status="$(printf '%s' "${latest_active}" | jq -r '.status')"
+              active_url="$(printf '%s' "${latest_active}" | jq -r '.html_url')"
+              echo "::error::CI workflow (.github/workflows/ci.yml) is still ${active_status} for commit ${COMMIT_SHA} after ${max_wait_seconds}s (run #${active_id}: ${active_url}). Wait for CI to finish and re-run this release workflow."
+              exit 1
+            fi
+
+            run_count="$(printf '%s' "${response}" | jq '(.workflow_runs // []) | length')"
+            if [ "${run_count}" -eq 0 ]; then
+              echo "::error::No CI workflow runs (.github/workflows/ci.yml) found for commit ${COMMIT_SHA}. Push the commit so CI runs and passes before releasing."
+              exit 1
+            fi
+
+            latest="$(printf '%s' "${response}" | jq -c '(.workflow_runs // []) | sort_by(.created_at) | reverse | .[0]')"
+            latest_id="$(printf '%s' "${latest}" | jq -r '.id')"
+            latest_status="$(printf '%s' "${latest}" | jq -r '.status')"
+            latest_conclusion="$(printf '%s' "${latest}" | jq -r '.conclusion')"
+            latest_url="$(printf '%s' "${latest}" | jq -r '.html_url')"
+            echo "::error::No passing CI workflow run (.github/workflows/ci.yml) found for commit ${COMMIT_SHA}. Latest CI run #${latest_id} finished with status '${latest_status}' and conclusion '${latest_conclusion}' (${latest_url})."
+            exit 1
+          done
+
   build-windows:
+    needs: meta
     name: Build Windows (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -99,7 +180,7 @@ jobs:
         run: ./scripts/fetch-core.ps1 -Arch ${{ matrix.fletch_arch }}
 
       - name: Run unit tests (${{ matrix.arch }})
-        if: inputs.run_tests != false
+        if: inputs.run_tests != false || inputs.skip_ci_check == true
         run: dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release
 
       - name: Publish NativeAOT WinUI 3 ${{ matrix.arch }} Portable & Velopack Installer
@@ -139,6 +220,20 @@ jobs:
           }
           ./scripts/build-installer.ps1 @installerArgs
 
+      - name: Smoke-test NativeAOT dartctl CLI/MCP (${{ matrix.arch }})
+        run: |
+          if (-not (Test-Path publish/Dart/dartctl.exe)) {
+            throw "Published dartctl.exe missing at publish/Dart/dartctl.exe"
+          }
+          ./publish/Dart/dartctl.exe --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "dartctl.exe --version failed with exit code $LASTEXITCODE"
+          }
+          ./publish/Dart/dartctl.exe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "dartctl.exe --help failed with exit code $LASTEXITCODE"
+          }
+
       - name: Verify NativeAOT release binary (UI self-test)
         run: ./scripts/run-ui-selftest.ps1 -ExePath publish/Dart/Dart.exe
 
@@ -152,7 +247,7 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: build-windows
+    needs: [meta, build-windows]
     if: inputs.publish == true
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -629,6 +629,9 @@ public sealed class CoreRuntimeStatus {
     public string? GeodataBackend { get; set; }
     public int FgdGeositeCategories { get; set; }
     public int FgdGeoipCategories { get; set; }
+    public bool GeodataDegraded { get; set; }
+    public int GeodataDegradedRules { get; set; }
+    public int GeodataDegradedDnsPolicies { get; set; }
     public string ClashMode { get; set; } = "rule";
     public string? Selected { get; set; }
     public string? ResolvedNode { get; set; }
@@ -794,6 +797,19 @@ public sealed class FletchInfoResponse {
     public int FgdGeoipCategories { get; set; }
     public bool FgdHasAsn { get; set; }
     public long FgdAsnRanges { get; set; }
+    public bool GeodataDegraded { get; set; }
+    public int GeodataDegradedRules { get; set; }
+    public int GeodataDegradedDnsPolicies { get; set; }
+    public FletchGeodataDependencies? GeodataDependencies { get; set; }
+}
+
+public sealed class FletchGeodataDependencies {
+    public int GeositeRules { get; set; }
+    public int GeoipRules { get; set; }
+    public int AsnRules { get; set; }
+    public int DnsNameserverPolicyGeosite { get; set; }
+    public bool DnsFallbackFilterGeoip { get; set; }
+    public int DnsFakeIpFilterGeosite { get; set; }
 }
 
 public sealed class DnsRecordItem {

@@ -4,7 +4,6 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Dart.Core.Models;
-using Dart.Core.Storage;
 using static Dart.Core.Models.Rt;
 using SC = System.StringComparer;
 
@@ -230,10 +229,10 @@ public static class SubscriptionService {
         if (string.IsNullOrWhiteSpace(headerValue)) return null;
         if (!double.TryParse(headerValue.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var hours)
             || !double.IsFinite(hours) || hours <= 0) return null;
-        if (hours >= AppStore.MaxAutoUpdateMins / 60.0) return AppStore.MaxAutoUpdateMins;
+        if (hours >= AppConstants.MaxAutoUpdateMinutes / 60.0) return AppConstants.MaxAutoUpdateMinutes;
         var mins = Math.Round(hours * 60.0, MidpointRounding.AwayFromZero);
         if (mins < 1) return null;
-        return mins >= AppStore.MaxAutoUpdateMins ? AppStore.MaxAutoUpdateMins : (int)mins;
+        return mins >= AppConstants.MaxAutoUpdateMinutes ? AppConstants.MaxAutoUpdateMinutes : (int)mins;
     }
 
     public static string? ParseProfileWebPageUrl(string? headerValue) {

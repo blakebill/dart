@@ -49,7 +49,7 @@ public sealed class AppStore {
     public const int MaxCustomNodes = 2000;
     public const int MaxTotalSubscriptionNodes = 100_000;
     public const int MaxTotalProxyProviders = 10_000;
-    public const int MaxAutoUpdateMins = 365 * 24 * 60;
+    public const int MaxAutoUpdateMins = AppConstants.MaxAutoUpdateMinutes;
     private static readonly SearchValues<char> SafeIdChars = SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_-");
     private static readonly SearchValues<char> PayloadStemChars =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");

@@ -257,8 +257,7 @@ public sealed partial class DartController {
     private static bool IsCustomNodeSelection(HydratedSubscription? prof, string? sel) =>
         HasText(sel) && prof?.Nodes.Any(n => n != null && HasText(n.CustomNodeId) && Eq(n.Name, sel)) == true;
     public bool IsLocalNodeTakeoverActive() =>
-        HasText(Store.ActiveSubId) && !Cfg.UseBuiltinRules
-        && GetEffectiveActiveProfile() is { ClashRules.Count: > 0 } p && IsCustomNodeSelection(p, Store.SelectedNode);
+        !Store.CurrentUseBuiltinRules && _activation.IsActiveProfileLocalNodeTakeover(Store.SelectedNode);
 
     public Task SelectNodeAsync(string nodeOrGroupName, CancellationToken ct = default) => RunRoutingOrRestartAsync(async opCt => {
         opCt.ThrowIfCancellationRequested();
@@ -266,9 +265,13 @@ public sealed partial class DartController {
         var nextPin = prevPin != null && nodeOrGroupName is GAuto or GSmart && prevPin.Group != nodeOrGroupName
             ? new ManagedNodeOverride { Name = prevPin.Name, Group = nodeOrGroupName, ProfileId = prevPin.ProfileId } : prevPin;
         var updatePin = !ReferenceEquals(nextPin, prevPin);
-        var prof = HasText(Store.ActiveSubId) && !Cfg.UseBuiltinRules ? GetEffectiveActiveProfile() : null;
-        var takeoverChanged = prof is { ClashRules.Count: > 0 }
-            && IsCustomNodeSelection(prof, Store.SelectedNode) != IsCustomNodeSelection(prof, nodeOrGroupName);
+        var takeoverChanged = false;
+        if (!Store.CurrentUseBuiltinRules && !Eq(Store.SelectedNode, nodeOrGroupName)
+            && _activation.GetActiveProfileTakeoverCustomNodeNames() is { } customNames) {
+            var curIsCustom = HasText(Store.SelectedNode) && customNames.Contains(Store.SelectedNode!);
+            var nextIsCustom = HasText(nodeOrGroupName) && customNames.Contains(nodeOrGroupName);
+            takeoverChanged = curIsCustom != nextIsCustom;
+        }
         if (!IsCoreRunning) {
             Store.CommitRoutingSelection(nodeOrGroupName, nextPin, updatePin);
             SignalWake(ref _sweepWake);
@@ -349,8 +352,8 @@ public sealed partial class DartController {
         var grp = outer == GAuto ? GAuto : GSmart;
         var nextPin = new ManagedNodeOverride { Name = nodeName, Group = grp, ProfileId = GetEffectiveActiveProfileId() ?? "" };
         var changedOuter = outer is not (GAuto or GSmart);
-        var prof = changedOuter && HasText(Store.ActiveSubId) && !Cfg.UseBuiltinRules ? GetEffectiveActiveProfile() : null;
-        var leavingLocal = prof is { ClashRules.Count: > 0 } && IsCustomNodeSelection(prof, outer);
+        var leavingLocal = changedOuter && !Store.CurrentUseBuiltinRules
+            && _activation.IsActiveProfileLocalNodeTakeover(outer);
         if (!IsCoreRunning) {
             Store.SetNodeOverride(nextPin);
             _overrideFailStreak = 0;
@@ -418,8 +421,8 @@ public sealed partial class DartController {
     public static string GenerateRandomProfileName(IReadOnlyCollection<string>? existingNames = null) =>
         SubscriptionNodeService.GenerateRandomProfileName(existingNames);
     public Task<HydratedSubscription> AddSubscriptionAsync(
-        string? customName, string inputUrlOrText, CancellationToken ct = default) =>
-        _subNodes.AddSubscriptionAsync(customName, inputUrlOrText, ct);
+        string? customName, string inputUrlOrText, CancellationToken ct = default, bool autoStartIfReady = false) =>
+        _subNodes.AddSubscriptionAsync(customName, inputUrlOrText, ct, autoStartIfReady);
     public Task UpdateSubscriptionMetadataAsync(
         string id, string name, string url, int autoUpdateMinutes, bool updateViaProxy, CancellationToken ct = default) =>
         _subNodes.UpdateSubscriptionMetadataAsync(id, name, url, autoUpdateMinutes, updateViaProxy, ct);

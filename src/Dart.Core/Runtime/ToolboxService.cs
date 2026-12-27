@@ -564,6 +564,23 @@ public sealed partial class ToolboxService(
             ? b[0] is 0 or 10 or 127 || (b[0] == 172 && b[1] is >= 16 and <= 31) || (b[0] == 192 && b[1] == 168)
                 || (b[0] == 169 && b[1] == 254) || b[0] >= 224 : (b[0] & 0xFE) == 0xFC);
     }
+    internal static (string Status, string Detail) EvaluateGeodataBackendCheck(
+        bool running, FletchInfoResponse? fi, string fletchGeoDataPath) {
+        if (running && fi != null) {
+            if (EqIc(fi.GeodataBackend, "fgd-mmap") || EqIc(fi.GeodataBackend, "fgd-mem"))
+                return ("pass", $"Fast Rule Index ({fi.FgdGeositeCategories} GeoSite / {fi.FgdGeoipCategories} GeoIP)");
+            if (string.IsNullOrWhiteSpace(fi.GeodataBackend) || EqIc(fi.GeodataBackend, "none")) {
+                var detail = fi.GeodataDegraded && (fi.GeodataDegradedRules > 0 || fi.GeodataDegradedDnsPolicies > 0)
+                    ? $"none — geodata missing ({fi.GeodataDegradedRules} rules, {fi.GeodataDegradedDnsPolicies} DNS filters inactive; update fletch.fgd)"
+                    : "none — geodata missing (GEOSITE/GEOIP/DNS rules inactive; update fletch.fgd)";
+                return ("fail", detail);
+            }
+            return ("warn", $"{fi.GeodataBackend} (standard mode; update fletch.fgd for fast rule index)");
+        }
+        return Fu.TryReadFletchGeoHeader(fletchGeoDataPath, out var gs, out var gi, out _)
+            ? ("pass", $"fletch.fgd ready ({gs} GeoSite / {gi} GeoIP)")
+            : ("warn", "fletch.fgd missing");
+    }
     public async Task<NetworkDiagResult> RunNetworkDiagnosticsAsync(bool systemProxyEnabled, CancellationToken ct = default) {
         var (s, bin, running) = (store.GetSettings(), core.ResolveBinaryPath(), core.IsRunning);
         Task<(bool Open, long Ms)> Port(int p) => RunTimedAsync(1000, ct,
@@ -586,12 +603,7 @@ public sealed partial class ToolboxService(
         string Ps(bool o) => running ? (o ? "pass" : "fail") : (o ? "warn" : "skip");
         var regOn = SystemProxyService.IsProxyActiveFor(s.MixedPort);
         var hasTun = s.EnableTun && TunAdapterService.HasActiveTunInterface();
-        var (geoSt, geoDet) = running && fi != null
-            ? EqIc(fi.GeodataBackend, "fgd-mmap")
-                ? ("pass", $"Fast Rule Index ({fi.FgdGeositeCategories} GeoSite / {fi.FgdGeoipCategories} GeoIP)")
-                : ("warn", $"{fi.GeodataBackend ?? "none"} (update fletch.fgd for faster startup)")
-            : Fu.TryReadFletchGeoHeader(core.FletchGeoDataPath, out var gs, out var gi, out _)
-                ? ("pass", $"fletch.fgd ready ({gs} GeoSite / {gi} GeoIP)") : ("warn", "fletch.fgd missing");
+        var (geoSt, geoDet) = EvaluateGeodataBackendCheck(running, fi, core.FletchGeoDataPath);
         var sameIp = dIp != null && pIp != null && EqIc(dIp, pIp);
         var egressChk = !running ? Check("egressCompare", "skip", "Core stopped")
             : dIp == null || pIp == null ? Check("egressCompare", "skip", "Incomplete egress IP data")

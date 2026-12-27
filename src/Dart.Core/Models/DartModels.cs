@@ -45,6 +45,7 @@ public static partial class AppConstants {
         "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;" +
         "172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;169.254.*;<local>";
     public const int DefaultTunMtu = 1500;
+    public const int MaxAutoUpdateMinutes = 365 * 24 * 60;
     public const string CustomOnlyProfileId = "__custom__";
 
     public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.3.0";
@@ -181,6 +182,8 @@ public sealed class AppSettings {
     public List<string> TunBypassDomains { get; set; } = [];
     public string LogLevel { get; set; } = "info";
     public bool AutoSetSystemProxy { get; set; } = true;
+    public bool UseDefaultSystemProxyBypass { get; set; } = true;
+    public List<string> SystemProxyBypass { get; set; } = [];
     public bool AutoLaunch { get; set; }
     public bool SilentStart { get; set; }
     public bool Notifications { get; set; } = true;
@@ -206,8 +209,8 @@ public sealed class AppSettings {
         var c = (AppSettings)MemberwiseClone();
         (c.TunStack, c.TunMtu, c.TunDnsMode, c.ControlMode) = (AC.NormalizeTunStack(TunStack),
             AC.NormalizeTunMtu(TunMtu), AC.NormalizeTunDnsMode(TunDnsMode), ControlConstants.NormalizeMode(ControlMode));
-        (c.TunBypassCidrs, c.TunBypassProcesses, c.TunBypassDomains, c.SmartRegions) =
-            ([.. TunBypassCidrs], [.. TunBypassProcesses], [.. TunBypassDomains], [.. SmartRegions]);
+        (c.TunBypassCidrs, c.TunBypassProcesses, c.TunBypassDomains, c.SystemProxyBypass, c.SmartRegions) =
+            ([.. TunBypassCidrs], [.. TunBypassProcesses], [.. TunBypassDomains], [.. SystemProxyBypass ?? []], [.. SmartRegions]);
         (c.RuleOverrides, c.RuleGroupSelections) = (new(RuleOverrides, SC.Ordinal), new(RuleGroupSelections, SC.Ordinal));
         return c;
     }
@@ -450,13 +453,14 @@ public class SubscriptionMetadata {
     public long MetadataRevision { get; set; } = 1;
     public long SourceRevision { get; set; } = 1;
     public long ContentRevision { get; set; } = 1;
+    [JI(Condition = JIC.WhenWritingNull)] public string? WebPageUrl { get; set; }
     [JI(Condition = JIC.WhenWritingNull)] public List<FallbackNodeEntry>? FallbackNodes { get; set; }
     [JI] public bool CanRollback { get; set; }
     public void CopyMetadataTo(SubscriptionMetadata d) {
         (d.Id, d.Name, d.Url, d.Format, d.AutoUpdateMinutes, d.UpdateViaProxy) =
             (Id, Name, Url, Format, AutoUpdateMinutes, UpdateViaProxy);
-        (d.AutoUpdateLastAttemptAt, d.UserInfo, d.UpdatedAt, d.ConfigHash) =
-            (AutoUpdateLastAttemptAt, UserInfo?.Clone(), UpdatedAt, ConfigHash);
+        (d.AutoUpdateLastAttemptAt, d.UserInfo, d.UpdatedAt, d.ConfigHash, d.WebPageUrl) =
+            (AutoUpdateLastAttemptAt, UserInfo?.Clone(), UpdatedAt, ConfigHash, WebPageUrl);
         (d.NodeCount, d.ProviderCount, d.CanRollback) = (NodeCount, ProviderCount, CanRollback);
         (d.ObjectGeneration, d.MetadataRevision, d.SourceRevision, d.ContentRevision) =
             (ObjectGeneration, MetadataRevision, SourceRevision, ContentRevision);
@@ -617,6 +621,21 @@ public sealed record BackupStoreVerificationSnapshot(
     public string? ManifestToken => Manifest?.ToToken();
 }
 
+public readonly record struct CoreStartReadiness(
+    bool CoreInstalled,
+    bool HasActiveProfile,
+    bool HasSubscriptions,
+    bool HasEnabledCustomNodes) {
+    public bool IsReady => CoreInstalled && HasActiveProfile;
+}
+
+public enum StartupIssueKind {
+    None,
+    TunAutoResumeSkipped,
+    CoreStartFailed,
+    InitializationFailed
+}
+
 public sealed class CoreRuntimeStatus {
     public bool Running { get; set; }
     public bool SystemProxyOn { get; set; }
@@ -632,6 +651,9 @@ public sealed class CoreRuntimeStatus {
     public string? GeodataBackend { get; set; }
     public int FgdGeositeCategories { get; set; }
     public int FgdGeoipCategories { get; set; }
+    public bool GeodataDegraded { get; set; }
+    public int GeodataDegradedRules { get; set; }
+    public int GeodataDegradedDnsPolicies { get; set; }
     public string ClashMode { get; set; } = "rule";
     public string? Selected { get; set; }
     public string? ResolvedNode { get; set; }
@@ -657,6 +679,8 @@ public sealed class CoreRuntimeStatus {
     public int PendingRecoveryCount { get; set; }
     public string? RecoveryMessage { get; set; }
     public List<PendingRecoveryItem> PendingRecoveryItems { get; set; } = [];
+    public string StartupIssueState { get; set; } = "none";
+    public string? StartupIssueMessage { get; set; }
 }
 public sealed class PendingRecoveryItem {
     public string TransactionId { get; set; } = "";
@@ -800,6 +824,19 @@ public sealed class FletchInfoResponse {
     public int FgdGeoipCategories { get; set; }
     public bool FgdHasAsn { get; set; }
     public long FgdAsnRanges { get; set; }
+    public bool GeodataDegraded { get; set; }
+    public int GeodataDegradedRules { get; set; }
+    public int GeodataDegradedDnsPolicies { get; set; }
+    public FletchGeodataDependencies? GeodataDependencies { get; set; }
+}
+
+public sealed class FletchGeodataDependencies {
+    public int GeositeRules { get; set; }
+    public int GeoipRules { get; set; }
+    public int AsnRules { get; set; }
+    public int DnsNameserverPolicyGeosite { get; set; }
+    public bool DnsFallbackFilterGeoip { get; set; }
+    public int DnsFakeIpFilterGeosite { get; set; }
 }
 
 public sealed record FletchCapabilities(

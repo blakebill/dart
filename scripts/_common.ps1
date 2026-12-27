@@ -123,6 +123,74 @@ function Assert-DartFileSha256 {
     }
 }
 
+function Test-DartGitHubAttestation {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Repo,
+        [ValidateSet("auto", "require", "skip")]
+        [string]$Policy = "auto",
+        [string]$GitHubToken = ""
+    )
+
+    $leaf = Split-Path -Leaf $Path
+    $normalizedPolicy = $Policy.ToLowerInvariant()
+
+    if ($normalizedPolicy -eq "skip") {
+        Write-Host "Skipping GitHub provenance attestation verification for $leaf (-AttestationPolicy skip); SHA-256 verification still enforced."
+        return $false
+    }
+
+    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+    if (-not $ghCmd) {
+        if ($normalizedPolicy -eq "require") {
+            throw "GitHub CLI ('gh') is required to verify build provenance attestation for $leaf from $Repo (strict attestation policy is enabled). Install gh >= 2.49.0 or rerun with -AttestationPolicy skip for legacy local builds."
+        }
+        Write-Warning "GitHub CLI ('gh') not found on PATH; skipping provenance attestation verification for $leaf (SHA-256 verified)."
+        return $false
+    }
+
+    $hadGhToken = Test-Path Env:GH_TOKEN
+    $prevGhToken = if ($hadGhToken) { $env:GH_TOKEN } else { $null }
+    $setTempGhToken = (-not [string]::IsNullOrWhiteSpace($GitHubToken)) -and [string]::IsNullOrWhiteSpace($prevGhToken)
+    if ($setTempGhToken) {
+        $env:GH_TOKEN = $GitHubToken
+    }
+
+    $prevNative = $PSNativeCommandUseErrorActionPreference
+    $prevEap = $ErrorActionPreference
+    try {
+        $PSNativeCommandUseErrorActionPreference = $false
+        $ErrorActionPreference = "Continue"
+        $verifyLines = @(& $ghCmd.Source attestation verify $Path --repo $Repo 2>&1)
+        $verifyCode = $LASTEXITCODE
+        $global:LASTEXITCODE = 0
+    } finally {
+        $ErrorActionPreference = $prevEap
+        $PSNativeCommandUseErrorActionPreference = $prevNative
+        if ($setTempGhToken) {
+            if ($hadGhToken) {
+                $env:GH_TOKEN = $prevGhToken
+            } else {
+                Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    $verifyText = (($verifyLines | ForEach-Object { [string]$_ }) -join "`n").Trim()
+    if ($verifyCode -eq 0) {
+        Write-Host "Verified GitHub build provenance attestation for $leaf (repo: $Repo)."
+        return $true
+    }
+
+    $detail = if ([string]::IsNullOrWhiteSpace($verifyText)) { "no output" } else { $verifyText }
+    if ($normalizedPolicy -ne "require" -and $verifyText -match 'unknown command\s+"attestation"|no (matching )?attestations found|HTTP\s+40[134]|404\s+Not\s+Found|not logged in|GH_TOKEN|authentication') {
+        Write-Warning "Skipping provenance attestation for $leaf (repo: $Repo; legacy unattested release or unauthenticated/older gh CLI; SHA-256 verified): $verifyText"
+        return $false
+    }
+
+    throw "GitHub provenance attestation verification failed for $leaf against $Repo (gh exit code $verifyCode): $detail"
+}
+
 function Invoke-DartGitHubJson {
     param(
         [Parameter(Mandatory = $true)][string]$Uri,

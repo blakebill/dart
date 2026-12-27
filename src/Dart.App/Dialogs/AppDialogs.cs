@@ -44,7 +44,8 @@ public static partial class AppDialogs {
     private static string? TrimOrNull(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
     private static string AppendLine(string cur, string line) => string.IsNullOrWhiteSpace(cur) ? line : $"{cur.TrimEnd()}\n{line}";
     private static string Ep(string ip, string p) => string.IsNullOrEmpty(ip) ? "-" : string.IsNullOrEmpty(p) ? ip : $"{ip}:{p}";
-    private static bool IsFgdMmapActive(CoreRuntimeStatus? live) => live is { Running: true } && EqI(live.GeodataBackend, "fgd-mmap");
+    private static bool IsFgdMmapActive(CoreRuntimeStatus? live) =>
+        live is { Running: true } && (EqI(live.GeodataBackend, "fgd-mmap") || EqI(live.GeodataBackend, "fgd-mem"));
     private static T Top<T>(T el) where T : FrameworkElement { el.VerticalAlignment = VAlign.Top; return el; }
     private static void SetVisAll(params (UIElement El, bool Vis)[] items) { foreach (var (el, v) in items) SetVis(el, v); }
     private static string[] SplitTrimmed(string? raw, char[] seps) => string.IsNullOrWhiteSpace(raw) ? []
@@ -337,14 +338,16 @@ public static partial class AppDialogs {
     }
     private static void BindProgressPrimary(
         ContentDialog dlg, DialogAsyncScope scope, ProgressBar bar, TextBlock msg,
-        string startMsg, Func<CancellationToken, Task> work, bool lockSecondary = false, Action? onClick = null) =>
+        string startMsg, Func<CancellationToken, Task> work, bool lockSecondary = false, Action? onClick = null,
+        Func<bool>? canEnableSecondary = null) =>
         dlg.PrimaryButtonClick += async (_, e) => {
             e.Cancel = true; onClick?.Invoke();
             await scope.RunExclusiveAsync(ct => {
                 (bar.Value, msg.Text) = (0, startMsg); return work(ct);
             }, busy => {
                 dlg.IsPrimaryButtonEnabled = !busy;
-                if (lockSecondary) dlg.IsSecondaryButtonEnabled = !busy; SetVis(bar, busy);
+                if (lockSecondary) dlg.IsSecondaryButtonEnabled = !busy && (canEnableSecondary?.Invoke() ?? true);
+                SetVis(bar, busy);
             }, ex => msg.Text = ex.Message);
         };
 

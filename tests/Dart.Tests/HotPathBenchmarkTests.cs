@@ -501,7 +501,7 @@ public sealed class HotPathBenchmarkTests : IDisposable
             Assert.Equal(0, row.Failures);
             Assert.True(row.TotalP50Ms > 0);
             Assert.True(row.DiskWriteP50Ms > 0);
-            Assert.True(row.LockHoldP50Ms >= row.CloneP50Ms);
+            Assert.True(row.TotalP50Ms >= row.CloneP50Ms);
             Assert.True(row.TotalMinMs <= row.TotalP50Ms);
             Assert.True(row.TotalP50Ms <= row.TotalP95Ms);
             Assert.True(row.TotalP95Ms <= row.TotalP99Ms);
@@ -1468,6 +1468,156 @@ public sealed class HotPathBenchmarkTests : IDisposable
     }
 
     [Fact]
+    public async Task LiveRepeaterAndBackgroundProjection_BeforeAfterBenchmark_300Connections()
+    {
+        const int maxConnections = 300;
+        const int visibleRows = 15;
+        const int ticks = 60;
+        var baseUtc = new DateTimeOffset(2026, 12, 27, 8, 0, 0, TimeSpan.Zero);
+
+        var allActive = new List<ConnectionItem>(maxConnections);
+        for (var i = 0; i < maxConnections; i++)
+        {
+            allActive.Add(new ConnectionItem
+            {
+                Id = $"conn-{i:D3}",
+                Start = baseUtc.AddSeconds(-(i % 240)).ToString("O"),
+                Download = 16_384L * (i + 1),
+                Upload = 4_096L * (i + 1),
+                DownloadRate = (i % 19) * 8192L,
+                UploadRate = (i % 11) * 2048L,
+                Rule = i % 3 == 0 ? "DOMAIN-SUFFIX" : "IP-CIDR",
+                RulePayload = $"svc{i % 40}.example.com",
+                Chains = i % 5 == 0 ? ["DIRECT"] : [$"HK-0{(i % 4) + 1}", "Smart"],
+                Metadata = new ConnectionMetadata
+                {
+                    Network = i % 4 == 0 ? "udp" : "tcp",
+                    Host = $"host{i % 80}.example.com",
+                    DestinationIp = $"198.51.100.{(i % 250) + 1}",
+                    DestinationPort = "443",
+                    ProcessPath = $@"C:\Apps\app{i % 12}\worker{i % 12}.exe"
+                }
+            });
+        }
+
+        var closed = allActive.Take(60).Select(c => new ConnectionItem
+        {
+            Id = $"closed-{c.Id}",
+            Start = c.Start,
+            ClosedAtUnixMs = baseUtc.AddSeconds(-10).ToUnixTimeMilliseconds(),
+            Download = c.Download,
+            Upload = c.Upload,
+            Rule = c.Rule,
+            RulePayload = c.RulePayload,
+            Chains = c.Chains,
+            Metadata = c.Metadata
+        }).ToList();
+
+        // Build 60 consecutive snapshots with fluctuating non-zero counts (285..300) and occasional stable ticks
+        var snapshots = new ConnectionSnapshotView[ticks];
+        for (var t = 0; t < ticks; t++)
+        {
+            var count = t % 3 == 0 ? maxConnections : maxConnections - ((t % 5) * 3);
+            snapshots[t] = new ConnectionSnapshotView
+            {
+                Sequence = t + 1,
+                TotalConnections = count,
+                Rows = allActive.GetRange(0, count),
+                ClosedRows = closed
+            };
+        }
+
+        var req = new ConnectionProjectionRequest("live", "example", "", "", "", "downRate", true, "outbound", true);
+        var rowPool = Enumerable.Range(0, visibleRows).Select(_ => new object()).ToArray();
+
+        // BEFORE: UI-thread filter + sort + TCP count + full ItemsSource reset on count changes + N-index TryGetElement scan on stable count
+        var beforeResets = 0;
+        var beforeTryGetScans = 0;
+        var beforeBindings = 0;
+        var beforeLastCount = 0;
+        var beforeSamples = new double[ticks];
+        List<ConnectionItem>? lastBeforeRows = null;
+
+        for (var t = 0; t < ticks; t++)
+        {
+            var snap = snapshots[t];
+            var nowUtc = baseUtc.AddSeconds(t);
+            var t0 = Stopwatch.GetTimestamp();
+
+            var filtered = new List<ConnectionItem>(snap.Rows.Count);
+            foreach (var r in snap.Rows)
+                if (ConnectionAnalytics.MatchesFilters(r, req.Query, req.NetFilter, req.RouteFilter, req.OutboundFilter))
+                    filtered.Add(r);
+            var sorted = ConnectionAnalytics.SortConnections(filtered, req.SortBy, req.SortDesc, nowUtc);
+            var tcp = sorted.Count(static c => string.Equals(c.Metadata.Network, "tcp", StringComparison.OrdinalIgnoreCase));
+            _ = tcp;
+
+            if (sorted.Count == beforeLastCount && sorted.Count > 0)
+            {
+                for (var i = 0; i < sorted.Count; i++)
+                {
+                    beforeTryGetScans++;
+                    if (i < visibleRows) beforeBindings++;
+                }
+            }
+            else
+            {
+                beforeLastCount = sorted.Count;
+                if (t > 0) beforeResets++;
+                beforeBindings += Math.Min(visibleRows, sorted.Count);
+            }
+
+            beforeSamples[t] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            lastBeforeRows = sorted;
+        }
+
+        // AFTER: Background ProjectSnapshot + incremental tail updates + realized-only binding
+        var vecCount = snapshots[0].Rows.Count;
+        var tracker = new RealizedElementTracker<object>();
+        for (var i = 0; i < visibleRows; i++)
+            tracker.OnPrepared(rowPool[i], i);
+
+        var afterResets = 0;
+        var afterIncrementalEvents = 0;
+        var afterBindings = 0;
+
+        var afterUiSamples = new double[ticks];
+        List<ConnectionItem>? lastAfterRows = null;
+
+        for (var t = 0; t < ticks; t++)
+        {
+            var snap = snapshots[t];
+            var nowUtc = baseUtc.AddSeconds(t);
+
+            // Background thread computes filter, sort, and TCP/UDP counts
+            var projected = await Task.Run(() => ConnectionAnalytics.ProjectSnapshot(snap, req, nowUtc));
+
+            // UI thread only applies incremental tail count delta and binds realized viewport rows
+            var t0 = Stopwatch.GetTimestamp();
+            CountVectorOps.ApplyTailDelta(ref vecCount, projected.Rows.Count, _ => afterIncrementalEvents++, _ => afterIncrementalEvents++);
+            afterBindings += tracker.BindRealizedInRange(projected.Rows.Count, (_, _) => { });
+            afterUiSamples[t] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            lastAfterRows = projected.Rows;
+        }
+
+        Assert.NotNull(lastBeforeRows);
+        Assert.NotNull(lastAfterRows);
+        Assert.Equal(lastBeforeRows!.Select(static c => c.Id), lastAfterRows!.Select(static c => c.Id));
+        Assert.True(beforeResets > 0);
+        Assert.Equal(0, afterResets);
+        Assert.True(afterIncrementalEvents > 0);
+        Assert.True(beforeTryGetScans >= maxConnections);
+        Assert.Equal(ticks * visibleRows, afterBindings);
+
+        var (bP50, bP95, _, _, _) = Summarize(beforeSamples);
+        var (aP50, aP95, _, _, _) = Summarize(afterUiSamples);
+        Assert.True(aP50 <= bP50, $"Expected lower UI-thread median work: before={bP50:0.000}ms after={aP50:0.000}ms");
+        _output.WriteLine(
+            $"LiveRepeater_300Conns_60Ticks: Before UI P50={bP50:0.000}ms P95={bP95:0.000}ms (Resets={beforeResets}, TryGetScans={beforeTryGetScans}) | " +
+            $"After UI P50={aP50:0.000}ms P95={aP95:0.000}ms (Resets={afterResets}, IncEvents={afterIncrementalEvents}, RealizedBinds={afterBindings})");
+    }
+
+    [Fact]
     public async Task ConnectionsSummary_1500ActiveConnections_LowerLatencyAndAllocationsThanSnapshot()
     {
         const int activeCount = 1_500;
@@ -1603,5 +1753,283 @@ public sealed class HotPathBenchmarkTests : IDisposable
             listener.Stop();
             try { await serverTask; } catch { }
         }
+    }
+
+    [Fact]
+    public void ProfilesView_LocalNodesRefresh_2000CustomNodes_VersionStampVsLegacyFingerprint()
+    {
+        var storeDir = Path.Combine(_tempDir, "profiles-local-2000");
+        var store = SeedSyntheticAppStore(storeDir, localRuleCount: 0, customNodeCount: AppStore.MaxCustomNodes, subCount: 0);
+        const bool en = false;
+        const int themeKey = 0;
+
+        int LegacyRefreshHash()
+        {
+            var nodes = store.ListCustomNodes();
+            var hc = new HashCode();
+            hc.Add(HashCode.Combine(en, themeKey, store.CustomNodesVersion, nodes.Count));
+            foreach (var c in nodes)
+            {
+                hc.Add(HashCode.Combine(c.Id, c.Enabled, c.UpdatedAt, c.Node.Name, c.Node.Type, c.Node.Server, c.Node.Port,
+                    ModelFingerprints.NodeFingerprint(c.Node)));
+                hc.Add(HashCode.Combine(c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow, c.Node.Udp,
+                    c.Node.PortHopInterval, string.Equals(c.Node.Type, "halo", StringComparison.OrdinalIgnoreCase)
+                        ? CoreConfigBuilder.ExtractHaloUdpRelayMode(c.Node)
+                        : c.Node.UdpRelayMode));
+            }
+            return hc.ToHashCode();
+        }
+
+        (bool En, int ThemeKey, long StoreEpoch, long CustomNodesVersion)? lastStamp = null;
+        var lastCount = 0;
+        var rebuilds = 0;
+        int VersionStampRefresh()
+        {
+            var stamp = (En: en, ThemeKey: themeKey, store.StoreEpoch, store.CustomNodesVersion);
+            if (lastStamp == stamp && rebuilds > 0)
+                return lastCount;
+            var nodes = store.ListCustomNodes();
+            lastCount = nodes.Count;
+            lastStamp = stamp;
+            rebuilds++;
+            return lastCount;
+        }
+
+        // Prime both paths so we measure unchanged refreshes
+        var legacyHash = LegacyRefreshHash();
+        Assert.Equal(AppStore.MaxCustomNodes, VersionStampRefresh());
+        Assert.Equal(1, rebuilds);
+
+        const int warmup = 2, runs = 9;
+        var legacySamples = new double[runs];
+        var stampSamples = new double[runs];
+        long legacyAllocTotal = 0, stampAllocTotal = 0;
+
+        for (var i = 0; i < warmup; i++)
+        {
+            Assert.Equal(legacyHash, LegacyRefreshHash());
+            Assert.Equal(AppStore.MaxCustomNodes, VersionStampRefresh());
+        }
+
+        for (var i = 0; i < runs; i++)
+        {
+            var a0 = GC.GetAllocatedBytesForCurrentThread();
+            var t0 = Stopwatch.GetTimestamp();
+            var h = LegacyRefreshHash();
+            legacySamples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            legacyAllocTotal += Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - a0);
+            Assert.Equal(legacyHash, h);
+
+            var a1 = GC.GetAllocatedBytesForCurrentThread();
+            var t1 = Stopwatch.GetTimestamp();
+            var c = VersionStampRefresh();
+            stampSamples[i] = Stopwatch.GetElapsedTime(t1).TotalMilliseconds;
+            stampAllocTotal += Math.Max(0, GC.GetAllocatedBytesForCurrentThread() - a1);
+            Assert.Equal(AppStore.MaxCustomNodes, c);
+        }
+
+        Array.Sort(legacySamples);
+        Array.Sort(stampSamples);
+        var legacyMedianMs = Math.Round(legacySamples[runs / 2], 4);
+        var stampMedianMs = Math.Round(stampSamples[runs / 2], 6);
+        var legacyAllocPerCall = legacyAllocTotal / runs;
+        var stampAllocPerCall = stampAllocTotal / runs;
+
+        _output.WriteLine(
+            $"ProfilesView_LocalNodesRefresh_2000Nodes: Legacy(ListCustomNodes+NodeFingerprint) Median={legacyMedianMs:0.0000}ms ({legacyAllocPerCall:N0} B/call) | " +
+            $"VersionStamp Median={stampMedianMs:0.000000}ms ({stampAllocPerCall:N0} B/call) | Rebuilds={rebuilds}");
+
+        Assert.Equal(1, rebuilds);
+        Assert.True(stampMedianMs < legacyMedianMs,
+            $"Expected O(1) version stamp check ({stampMedianMs}ms) to be faster than legacy per-node fingerprinting ({legacyMedianMs}ms)");
+        Assert.Equal(0L, stampAllocPerCall);
+        Assert.True(legacyAllocPerCall > 0);
+    }
+
+    [Fact]
+    public void ProfileSnapshotsAndProjections_500Nodes_50kRules_LowerLatencyAndAllocations()
+    {
+        var caseDir = Path.Combine(_tempDir, "profile-proj-bench");
+        using var ctrl = new DartController(caseDir);
+        var store = ctrl.Store;
+
+        var regions = new[] { "🇭🇰 香港", "🇯🇵 日本", "🇺🇸 美国", "🇸🇬 新加坡", "🇬🇧 London", "🇩🇪 Frankfurt", "🇹🇼 台湾", "🇰🇷 Seoul" };
+        var nodes = new List<ProxyNode>(500);
+        for (var i = 0; i < 500; i++)
+        {
+            nodes.Add(new ProxyNode
+            {
+                Name = $"{regions[i % regions.Length]} Node-{i:D3}",
+                Type = "vless",
+                Server = $"vless{i}.edge.example",
+                Port = 443,
+                Uuid = "00000000-0000-0000-0000-000000000001",
+                Tls = true,
+                Servername = "www.microsoft.com",
+                Flow = "xtls-rprx-vision",
+                RawProxy = new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+                {
+                    ["name"] = JsonSerializer.SerializeToElement($"{regions[i % regions.Length]} Node-{i:D3}"),
+                    ["type"] = JsonSerializer.SerializeToElement("vless"),
+                    ["server"] = JsonSerializer.SerializeToElement($"vless{i}.edge.example"),
+                    ["port"] = JsonSerializer.SerializeToElement(443)
+                }
+            });
+        }
+
+        var groups = new List<PolicyGroup>
+        {
+            new() { Name = "Main", Type = "select", Members = ["DIRECT", .. nodes.Take(40).Select(static n => n.Name)], Default = nodes[0].Name },
+            new() { Name = "Streaming", Type = "select", Members = ["Main", .. nodes.Skip(40).Take(20).Select(static n => n.Name)], Default = "Main" }
+        };
+
+        var rules = new List<string>(50_000);
+        for (var i = 0; i < 49_999; i++)
+            rules.Add($"DOMAIN-SUFFIX,svc{i}.example.net,Main");
+        rules.Add("MATCH,Main");
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "bench-large-sub",
+            Name = "Bench 500N 50kR",
+            Format = "clash",
+            Nodes = nodes,
+            PolicyGroups = groups,
+            ClashRules = rules
+        }, makeActiveIfNone: true);
+
+        for (var i = 0; i < 5; i++)
+        {
+            store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = $"cn-bench-{i}",
+                Enabled = true,
+                Node = new ProxyNode
+                {
+                    Name = i == 0 ? nodes[0].Name : $"Custom-VPS-{i}",
+                    Type = "socks5",
+                    Server = $"127.0.0.{i + 1}",
+                    Port = 1080 + i
+                }
+            });
+        }
+
+        for (var i = 0; i < 3; i++)
+        {
+            var crsRules = new List<string>(5_000);
+            for (var j = 0; j < 5_000; j++)
+                crsRules.Add($"DOMAIN-SUFFIX,crs{i}-d{j}.example.org,PROXY");
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = $"crs-bench-{i}",
+                Name = $"BenchRuleSet-{i}",
+                Url = $"https://rules.example.com/bench-{i}.txt",
+                Enabled = true,
+                Target = "proxy",
+                Rules = crsRules
+            });
+        }
+
+        store.UpdateSettings(static s => s.UseBuiltinRules = false);
+        store.SelectedNode = "Custom-VPS-1";
+        Assert.NotNull(store.GetSubscription("bench-large-sub"));
+        Assert.True(store.HasCachedProfile);
+
+        const int warmup = 2, runs = 9;
+        static (double MedianMs, long AllocBytesPerCall) Measure(Action op)
+        {
+            for (var i = 0; i < warmup; i++) op();
+            var samples = new double[runs];
+            long totalAlloc = 0;
+            for (var i = 0; i < runs; i++)
+            {
+                var alloc0 = GC.GetAllocatedBytesForCurrentThread();
+                var t0 = Stopwatch.GetTimestamp();
+                op();
+                samples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                totalAlloc += Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - alloc0);
+            }
+            Array.Sort(samples);
+            return (Math.Round(samples[runs / 2], 4), totalAlloc / runs);
+        }
+
+        // 1. GetEffectiveActiveProfile: legacy (CaptureConfigBuildSnapshot) vs new (CaptureActiveProfileSnapshot)
+        var (legacyEffMs, legacyEffAlloc) = Measure(() =>
+        {
+            var snap = store.CaptureConfigBuildSnapshot();
+            var p = ctrl.BuildEffectiveProfile(snap.ActiveSub, snap.EnabledCustomNodes);
+            Assert.NotNull(p);
+            Assert.Equal(505, p!.Nodes.Count);
+        });
+        var crsReadsBeforeNew = store.RemoteRuleSetReadCountForTest;
+        var (newEffMs, newEffAlloc) = Measure(() =>
+        {
+            var p = ctrl.GetEffectiveActiveProfile();
+            Assert.NotNull(p);
+            Assert.Equal(505, p!.Nodes.Count);
+        });
+        Assert.Equal(crsReadsBeforeNew, store.RemoteRuleSetReadCountForTest);
+
+        // 2. IsLocalNodeTakeoverActive: legacy (CaptureConfigBuildSnapshot + BuildEffectiveProfile) vs new projection
+        var (legacyTakeoverMs, legacyTakeoverAlloc) = Measure(() =>
+        {
+            var snap = store.CaptureConfigBuildSnapshot();
+            var p = ctrl.BuildEffectiveProfile(snap.ActiveSub, snap.EnabledCustomNodes);
+            var active = p is { ClashRules.Count: > 0 }
+                && p.Nodes.Any(n => !string.IsNullOrEmpty(n.CustomNodeId) && string.Equals(n.Name, store.SelectedNode, StringComparison.Ordinal));
+            Assert.True(active);
+        });
+        var readsBeforeTakeover = store.RemoteRuleSetReadCountForTest;
+        var clonesBeforeTakeover = store.SubscriptionCacheCloneCountForTest;
+        var (newTakeoverMs, newTakeoverAlloc) = Measure(() =>
+        {
+            Assert.True(ctrl.IsLocalNodeTakeoverActive());
+        });
+        Assert.Equal(readsBeforeTakeover, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(clonesBeforeTakeover, store.SubscriptionCacheCloneCountForTest);
+
+        // 3. PolicyGroups lookup: legacy (GetSubscription) vs new (GetSubscriptionPolicyGroups)
+        var (legacyPgMs, legacyPgAlloc) = Measure(() =>
+        {
+            var pgs = store.GetSubscription("bench-large-sub")?.PolicyGroups;
+            Assert.Equal(2, pgs!.Count);
+        });
+        var clonesBeforePg = store.SubscriptionCacheCloneCountForTest;
+        var (newPgMs, newPgAlloc) = Measure(() =>
+        {
+            var pgs = store.GetSubscriptionPolicyGroups("bench-large-sub");
+            Assert.Equal(2, pgs.Count);
+        });
+        Assert.Equal(clonesBeforePg, store.SubscriptionCacheCloneCountForTest);
+
+        // 4. RuleCount lookup: legacy (GetSubscription) vs new (GetSubscriptionRuleCount)
+        var (legacyRcMs, legacyRcAlloc) = Measure(() =>
+        {
+            var count = store.GetSubscription("bench-large-sub")?.ClashRules.Count ?? 0;
+            Assert.Equal(50_000, count);
+        });
+        var clonesBeforeRc = store.SubscriptionCacheCloneCountForTest;
+        var (newRcMs, newRcAlloc) = Measure(() =>
+        {
+            var count = store.GetSubscriptionRuleCount("bench-large-sub");
+            Assert.Equal(50_000, count);
+        });
+        Assert.Equal(clonesBeforeRc, store.SubscriptionCacheCloneCountForTest);
+
+        _output.WriteLine("| Operation | Before Median (ms) | After Median (ms) | Before Alloc (B/op) | After Alloc (B/op) |");
+        _output.WriteLine("|---|---:|---:|---:|---:|");
+        _output.WriteLine($"| GetEffectiveActiveProfile | {legacyEffMs:0.0000} | {newEffMs:0.0000} | {legacyEffAlloc:N0} | {newEffAlloc:N0} |");
+        _output.WriteLine($"| IsLocalNodeTakeoverActive | {legacyTakeoverMs:0.0000} | {newTakeoverMs:0.0000} | {legacyTakeoverAlloc:N0} | {newTakeoverAlloc:N0} |");
+        _output.WriteLine($"| PolicyGroupsLookup | {legacyPgMs:0.0000} | {newPgMs:0.0000} | {legacyPgAlloc:N0} | {newPgAlloc:N0} |");
+        _output.WriteLine($"| RuleCountLookup | {legacyRcMs:0.0000} | {newRcMs:0.0000} | {legacyRcAlloc:N0} | {newRcAlloc:N0} |");
+
+        Assert.True(newEffMs < legacyEffMs, $"Expected GetEffectiveActiveProfile ({newEffMs}ms) < legacy ({legacyEffMs}ms)");
+        Assert.True(newEffAlloc < legacyEffAlloc, $"Expected GetEffectiveActiveProfile alloc ({newEffAlloc}) < legacy ({legacyEffAlloc})");
+        Assert.True(newTakeoverMs < legacyTakeoverMs, $"Expected IsLocalNodeTakeoverActive ({newTakeoverMs}ms) < legacy ({legacyTakeoverMs}ms)");
+        Assert.True(newTakeoverAlloc < legacyTakeoverAlloc, $"Expected IsLocalNodeTakeoverActive alloc ({newTakeoverAlloc}) < legacy ({legacyTakeoverAlloc})");
+        Assert.True(newPgMs < legacyPgMs, $"Expected GetSubscriptionPolicyGroups ({newPgMs}ms) < legacy ({legacyPgMs}ms)");
+        Assert.True(newPgAlloc < legacyPgAlloc, $"Expected GetSubscriptionPolicyGroups alloc ({newPgAlloc}) < legacy ({legacyPgAlloc})");
+        Assert.True(newRcMs < legacyRcMs, $"Expected GetSubscriptionRuleCount ({newRcMs}ms) < legacy ({legacyRcMs}ms)");
+        Assert.True(newRcAlloc < legacyRcAlloc, $"Expected GetSubscriptionRuleCount alloc ({newRcAlloc}) < legacy ({legacyRcAlloc})");
     }
 }

@@ -42,6 +42,14 @@ public sealed class ProfileActivationService : MutationServiceBase {
     public string? GetEffectiveActiveProfileId() =>
         _store.ActiveSubId ?? (_store.HasEnabledCustomNodes() ? CustomOnlyProfileId : null);
 
+    public CoreStartReadiness GetStartReadiness(bool bypassBinaryCache = false) {
+        var coreInstalled = _core.ResolveBinaryPath(bypassCache: bypassBinaryCache) != null;
+        var hasActiveSub = !Blank(_store.ActiveSubId) && _store.GetSubscriptionMetadata(_store.ActiveSubId) != null;
+        var hasEnabledCustom = _store.HasEnabledCustomNodes();
+        var hasSubscriptions = hasActiveSub || _store.ListSubscriptions().Count > 0;
+        return new(coreInstalled, hasActiveSub || hasEnabledCustom, hasSubscriptions, hasEnabledCustom);
+    }
+
     public HydratedSubscription? BuildEffectiveProfile(
         HydratedSubscription? baseSub, IReadOnlyList<CustomNodeRecord> enabledCustom) {
         if (enabledCustom.Count == 0) return baseSub;

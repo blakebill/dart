@@ -338,14 +338,16 @@ public static partial class AppDialogs {
     }
     private static void BindProgressPrimary(
         ContentDialog dlg, DialogAsyncScope scope, ProgressBar bar, TextBlock msg,
-        string startMsg, Func<CancellationToken, Task> work, bool lockSecondary = false, Action? onClick = null) =>
+        string startMsg, Func<CancellationToken, Task> work, bool lockSecondary = false, Action? onClick = null,
+        Func<bool>? canEnableSecondary = null) =>
         dlg.PrimaryButtonClick += async (_, e) => {
             e.Cancel = true; onClick?.Invoke();
             await scope.RunExclusiveAsync(ct => {
                 (bar.Value, msg.Text) = (0, startMsg); return work(ct);
             }, busy => {
                 dlg.IsPrimaryButtonEnabled = !busy;
-                if (lockSecondary) dlg.IsSecondaryButtonEnabled = !busy; SetVis(bar, busy);
+                if (lockSecondary) dlg.IsSecondaryButtonEnabled = !busy && (canEnableSecondary?.Invoke() ?? true);
+                SetVis(bar, busy);
             }, ex => msg.Text = ex.Message);
         };
 

@@ -110,7 +110,7 @@ public sealed class SubscriptionNodeService(
     public void CancelSubscriptionRefreshes(string? id = null) => _subRefreshes.Cancel(id);
 
     public async Task<HydratedSubscription> AddSubscriptionAsync(
-        string? customName, string inputUrlOrText, CancellationToken ct = default) {
+        string? customName, string inputUrlOrText, CancellationToken ct = default, bool autoStartIfReady = false) {
         var trimmed = (inputUrlOrText ?? "").Trim();
         if (trimmed.Length == 0) throw new ArgumentException("Please provide a subscription URL or share links.");
         var names = _store.ListSubscriptions().Select(static s => s.Name).ToHashSet(ScIc);
@@ -141,6 +141,8 @@ public sealed class SubscriptionNodeService(
         var saved = _store.SaveSubscription(ApplyParsed(sub, parsed, raw, NowMs()), true);
         MarkSavedPendingStartIfStopped();
         RaiseStateChanged();
+        if (autoStartIfReady && !IsCoreProcessRunning && HasCoreBinary && EffectiveActiveProfileId != null)
+            await CA(_hooks.StartCoreAsync(ct));
         return saved;
     }
     public Task UpdateSubscriptionMetadataAsync(

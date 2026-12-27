@@ -421,8 +421,8 @@ public sealed partial class DartController {
     public static string GenerateRandomProfileName(IReadOnlyCollection<string>? existingNames = null) =>
         SubscriptionNodeService.GenerateRandomProfileName(existingNames);
     public Task<HydratedSubscription> AddSubscriptionAsync(
-        string? customName, string inputUrlOrText, CancellationToken ct = default) =>
-        _subNodes.AddSubscriptionAsync(customName, inputUrlOrText, ct);
+        string? customName, string inputUrlOrText, CancellationToken ct = default, bool autoStartIfReady = false) =>
+        _subNodes.AddSubscriptionAsync(customName, inputUrlOrText, ct, autoStartIfReady);
     public Task UpdateSubscriptionMetadataAsync(
         string id, string name, string url, int autoUpdateMinutes, bool updateViaProxy, CancellationToken ct = default) =>
         _subNodes.UpdateSubscriptionMetadataAsync(id, name, url, autoUpdateMinutes, updateViaProxy, ct);

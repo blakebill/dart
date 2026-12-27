@@ -32,7 +32,7 @@ public sealed partial class ProfilesView : ShellPageBase {
         _togglingNodeIds = new(StringComparer.Ordinal);
     private readonly BadgeSlot _listCountBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly StackPanel _localCardsStack = new() { Spacing = 6 }, _cardsStack = new() { Spacing = 6 };
-    private readonly StackPanel _remotePane = new() { Spacing = 8, AllowDrop = true, Background = TransparentBrush };
+    private readonly StackPanel _remotePane = new() { Spacing = 8 };
     private Button _addLocalBtn = null!, _mainCfgBtn = null!;
     private TextBlock _addLocalLabel = null!, _mainCfgLabel = null!, _addLabel = null!;
     private TextBox _nameInput = null!, _urlInput = null!;
@@ -63,7 +63,9 @@ public sealed partial class ProfilesView : ShellPageBase {
     protected override void BuildView() {
         static TransitionCollection RepoTrans() => AreAnimationsEnabled() ? new() { new RepositionThemeTransition() } : new();
         (_localCardsStack.ChildrenTransitions, _cardsStack.ChildrenTransitions) = (RepoTrans(), RepoTrans());
-        var (tabBar, _, syncTabBar) = CreateSelectorBar([("local", "\uE774"), ("remote", "\uE753")], "local",
+        var defaultToRemote = Ctrl.Store.ListCustomNodes().Count == 0 && Ctrl.Store.ListSubscriptions().Count == 0;
+        _activeSubTab = defaultToRemote ? "remote" : "local";
+        var (tabBar, _, syncTabBar) = CreateSelectorBar([("local", "\uE774"), ("remote", "\uE753")], _activeSubTab,
             (k, _) => SwitchSubTab(k, false));
         _syncTabBar = syncTabBar; Id(tabBar, "ProfilesSubTabBar");
         var pad = new Thickness(12, 0, 12, 0);
@@ -116,10 +118,12 @@ public sealed partial class ProfilesView : ShellPageBase {
         _formButtonsRow = Align(HStack(8, pasteBtn, openFileBtn, addBtn), HAlign.Right);
         _addForm = new() { ColumnSpacing = 8, RowSpacing = 8, Children = { _nameInput, _urlInput, _formButtonsRow } };
         AddTo(_remotePane, MakePanel(VStack(8, heroTop, _addForm), new(14, 10, 14, 10), layer: true), _cardsStack);
-        _remotePane.DragOver += OnRootDragOver; _remotePane.Drop += OnRootDrop;
-        var (subTabFrame, nav) = CreateSubTabFrame(_localCardsStack, 0);
+        var (subTabFrame, nav) = CreateSubTabFrame(defaultToRemote ? _remotePane : _localCardsStack, defaultToRemote ? 1 : 0);
         _navigateSubTab = nav;
-        Content = VStack(8, MakePanel(topHeader, new(10, 4, 10, 4)), subTabFrame);
+        var root = VStack(8, MakePanel(topHeader, new(10, 4, 10, 4)), subTabFrame);
+        root.AllowDrop = true; root.Background = TransparentBrush;
+        root.DragOver += OnRootDragOver; root.Drop += OnRootDrop;
+        Content = root;
     }
 
     protected override void OnResponsiveWidthChanged(double width, bool force) {
@@ -152,10 +156,13 @@ public sealed partial class ProfilesView : ShellPageBase {
         } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { def.Complete(); }
         try {
             if (badStorage) Toast("Unsupported file dropped.", "不支持所拖放的项目类型。", true);
-            else if (paths is { Count: > 0 }) foreach (var p in paths) await ImportLocalFileAsync(p);
-            else if (!string.IsNullOrEmpty(text)) {
+            else if (paths is { Count: > 0 }) {
+                foreach (var p in paths) await ImportLocalFileAsync(p);
+                if (_activeSubTab != "remote") SwitchSubTab("remote", false);
+            } else if (!string.IsNullOrEmpty(text)) {
                 await Ctrl.AddSubscriptionAsync(_nameInput.Text, text);
-                _nameInput.Text = ""; Refresh();
+                _nameInput.Text = "";
+                if (_activeSubTab != "remote") SwitchSubTab("remote", false); else Refresh();
             }
         } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { _isDropping = false; }
     }

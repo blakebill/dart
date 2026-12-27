@@ -344,7 +344,8 @@ public sealed partial class MainWindow : Window {
     }
     public void ApplyLanguageImmediately(string lang) {
         ApplyStaticLabels(lang); var running = _ctrl.Core.IsRunning;
-        SyncSidebarPowerLabels(running, running && _ctrl.Store.CurrentEnableTun, lang);
+        var isReady = _ctrl.GetStartReadiness().IsReady;
+        SyncSidebarPowerLabels(running, running && _ctrl.Store.CurrentEnableTun, isReady, lang);
         SyncHeaderProfileMenu(_ctrl.Store.ActiveSubId, lang);
         if (ContentFrame.CacheSize is > 0 and var prev) { ContentFrame.CacheSize = 0; ContentFrame.CacheSize = prev; }
         _ = RefreshShellAndActiveTabAsync(forceImmediate: true);
@@ -382,6 +383,10 @@ public sealed partial class MainWindow : Window {
 
     public async Task ToggleCoreWithUiAsync() {
         if (_isPowerTransitioning) return;
+        if (!_ctrl.Core.IsRunning && !_ctrl.GetStartReadiness().IsReady) {
+            NavigateToTab("dashboard");
+            return;
+        }
         void SetBusy(bool b) => (PowerBtn.IsEnabled, PowerBtnIcon.Visibility, SidebarPowerRing.Visibility, SidebarPowerRing.IsActive) =
             (!b, b ? Collapsed : Visibility.Visible, b ? Visibility.Visible : Collapsed, b);
         _isPowerTransitioning = true; SetBusy(true);
@@ -451,10 +456,12 @@ public sealed partial class MainWindow : Window {
         timer.Stop(); timer.Interval = interval;
         timer.Start();
     }
-    private void SyncSidebarPowerLabels(bool running, bool tunOn, string lang) {
-        SetText(SidebarStatusText, !running ? I18n.T("status.stopped", lang)
+    private void SyncSidebarPowerLabels(bool running, bool tunOn, bool isReady, string lang) {
+        SetText(SidebarStatusText, !running
+            ? I18n.T(isReady ? "status.stopped" : "status.setupRequired", lang)
             : (tunOn ? (IsEn(lang) ? "Running · Dart TUN" : "运行中 · Dart TUN") : I18n.T("status.running", lang)));
-        var lbl = I18n.T(running ? "power.stop" : "power.start", lang); SetA11y(PowerBtn, lbl, $"{lbl} (Alt+P)");
+        var lbl = I18n.T(running ? "power.stop" : (isReady ? "power.start" : "power.setup"), lang);
+        SetA11y(PowerBtn, lbl, $"{lbl} (Alt+P)");
     }
     private void StopShellTimers() {
         _boundsSaveTimer?.Stop(); _reflowTimer?.Stop();
@@ -490,10 +497,11 @@ public sealed partial class MainWindow : Window {
             var connSnapTask = _ctrl.Core.IsRunning ? _ctrl.Connections.GetSummaryAsync() : null;
             var st = await _ctrl.GetRuntimeStatusAsync(queryAll); if (myVersion != _refreshVersion || !IsLive) return;
             SyncHeaderProfileMenu(st.ActiveProfileId, lang);
+            var isReady = st.CoreInstalled && !string.IsNullOrEmpty(st.ActiveProfileId);
             SidebarStatusDot.Fill = BrushOf(!st.Running ? MutedGray : (st.TunOn ? AccessibleAccentColor() : AccessibleSuccessColor()));
-            SyncSidebarPowerLabels(st.Running, st.TunOn, lang);
+            SyncSidebarPowerLabels(st.Running, st.TunOn, isReady, lang);
             var glyph = st.Running ? "\uE71A" : "\uE768"; if (!Eq(PowerBtnIcon.Glyph, glyph)) PowerBtnIcon.Glyph = glyph;
-            SetStyle(PowerBtn, st.Running ? null : TryGetStyle("AccentButtonStyle"));
+            SetStyle(PowerBtn, st.Running || !isReady ? null : TryGetStyle("AccentButtonStyle"));
             if (!st.Running) {
                 LastTrafficSample = null; SetText(SidebarMiniRateText, "↓ 0 B/s · ↑ 0 B/s");
                 SetVis(NavConnsBadge, false);

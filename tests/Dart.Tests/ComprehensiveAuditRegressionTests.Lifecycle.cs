@@ -1522,4 +1522,557 @@ public sealed partial class ComprehensiveAuditRegressionTests
             await ctrlRestart.ShutdownAsync();
         }
     }
+
+    private sealed class RoutedDelayedLoopbackHttpServer : IAsyncDisposable
+    {
+        private readonly System.Net.Sockets.TcpListener _listener;
+        private readonly Dictionary<string, (int DelayMs, string StatusLine, string Body)> _routes;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Task _acceptLoop;
+        private int _inFlight;
+        private int _maxConcurrent;
+
+        public int Port { get; }
+        public int MaxConcurrentRequests => Volatile.Read(ref _maxConcurrent);
+
+        public RoutedDelayedLoopbackHttpServer(Dictionary<string, (int DelayMs, string StatusLine, string Body)> routes)
+        {
+            _routes = routes;
+            _listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            _listener.Start();
+            Port = ((System.Net.IPEndPoint)_listener.LocalEndpoint).Port;
+            _acceptLoop = Task.Run(AcceptLoopAsync);
+        }
+
+        private async Task AcceptLoopAsync()
+        {
+            while (!_cts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient client;
+                try { client = await _listener.AcceptTcpClientAsync(_cts.Token); }
+                catch { break; }
+                _ = Task.Run(() => HandleClientAsync(client));
+            }
+        }
+
+        private async Task HandleClientAsync(System.Net.Sockets.TcpClient client)
+        {
+            var cur = Interlocked.Increment(ref _inFlight);
+            while (true)
+            {
+                var prev = Volatile.Read(ref _maxConcurrent);
+                if (cur <= prev || Interlocked.CompareExchange(ref _maxConcurrent, cur, prev) == prev) break;
+            }
+            try
+            {
+                using (client)
+                await using (var stream = client.GetStream())
+                {
+                    var buf = new byte[4096];
+                    var read = await stream.ReadAsync(buf, _cts.Token);
+                    var req = System.Text.Encoding.ASCII.GetString(buf, 0, Math.Max(0, read));
+                    var firstLine = req.Split("\r\n", 2, StringSplitOptions.None)[0];
+                    var parts = firstLine.Split(' ');
+                    var path = parts.Length >= 2 ? parts[1] : "/";
+                    var (delayMs, statusLine, body) = _routes.TryGetValue(path, out var r)
+                        ? r : (0, "HTTP/1.1 404 Not Found", "not found");
+                    if (delayMs > 0) await Task.Delay(delayMs, _cts.Token);
+                    await TestFixtures.WriteHttpResponseAndDrainAsync(
+                        client, stream, statusLine, "text/plain; charset=utf-8", body, _cts.Token);
+                }
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            try { await _cts.CancelAsync(); } catch { }
+            try { _listener.Stop(); } catch { }
+            try { await _acceptLoop.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
+            _cts.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task RunAutoUpdateTickAsync_BoundedConcurrencyBatch_CoalescesSingleReloadAndAvoidsHeadOfLineBlocking()
+    {
+        const string initialActiveYaml = """
+            proxies:
+              - { name: "Active-Old", type: socks5, server: 127.0.0.1, port: 3101 }
+            """;
+        const string updatedActiveYaml = """
+            proxies:
+              - { name: "Active-New", type: socks5, server: 127.0.0.1, port: 3111 }
+            """;
+        const string initialInactiveYaml = """
+            proxies:
+              - { name: "Inactive-Old", type: socks5, server: 127.0.0.1, port: 3102 }
+            """;
+        const string updatedInactiveYaml = """
+            proxies:
+              - { name: "Inactive-New", type: socks5, server: 127.0.0.1, port: 3112 }
+            """;
+
+        var routes = new Dictionary<string, (int DelayMs, string StatusLine, string Body)>(StringComparer.Ordinal)
+        {
+            ["/sub-active"] = (500, "HTTP/1.1 200 OK", updatedActiveYaml),
+            ["/sub-inactive"] = (50, "HTTP/1.1 200 OK", updatedInactiveYaml),
+            ["/crs-1"] = (50, "HTTP/1.1 200 OK", "DOMAIN-SUFFIX,crs1-new.example\n"),
+            ["/crs-2"] = (50, "HTTP/1.1 200 OK", "DOMAIN-SUFFIX,crs2-new.example\n"),
+            ["/crs-3"] = (50, "HTTP/1.1 200 OK", "DOMAIN-SUFFIX,crs3-new.example\n"),
+            ["/crs-4"] = (50, "HTTP/1.1 200 OK", "DOMAIN-SUFFIX,crs4-new.example\n"),
+        };
+
+        var dir = Path.Combine(_tempDir, "auto-update-batch-coalesced");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        var proxy = new MockSystemProxyBackend();
+        await using var apiServer = new LoopbackMockClashApiServer();
+        await using var http = new RoutedDelayedLoopbackHttpServer(routes);
+
+        var (mixedPort, _) = AllocateTwoFreePorts();
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var staleUpdatedAt = nowMs - 45 * 60_000L;
+
+        using var ctrl = new DartController(dir, emptyBin, proxy);
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "en";
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.UseBuiltinRules = false;
+            s.BlockQuic = false;
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiServer.Port;
+        });
+
+        var activeSub = ctrl.Store.SaveSubscription(CreateParsedTestSub(
+            "sub-active", "Active Sub", initialActiveYaml,
+            url: $"http://127.0.0.1:{http.Port}/sub-active",
+            autoUpdateMinutes: 30,
+            updatedAt: staleUpdatedAt), makeActiveIfNone: true);
+        var inactiveSub = ctrl.Store.SaveSubscription(CreateParsedTestSub(
+            "sub-inactive", "Inactive Sub", initialInactiveYaml,
+            url: $"http://127.0.0.1:{http.Port}/sub-inactive",
+            autoUpdateMinutes: 30,
+            updatedAt: staleUpdatedAt), makeActiveIfNone: false);
+
+        for (var i = 1; i <= 4; i++)
+        {
+            ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = $"crs-{i}",
+                Name = $"CRS {i}",
+                Url = $"http://127.0.0.1:{http.Port}/crs-{i}",
+                Target = "DIRECT",
+                Enabled = true,
+                AutoUpdateMinutes = 30,
+                UpdatedAt = staleUpdatedAt,
+                Rules = [$"DOMAIN-SUFFIX,crs{i}-old.example,DIRECT"]
+            });
+        }
+
+        ctrl.AttachMockRunningCoreForTest(apiServer.Port, initTopology: true);
+        var hotReloadCount = 0;
+        BuiltCoreConfig? lastBuilt = null;
+        ctrl.HotReloadTestHook = (_, _, built, _) =>
+        {
+            Interlocked.Increment(ref hotReloadCount);
+            lastBuilt = built;
+            return Task.FromResult(true);
+        };
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await ctrl.RunAutoUpdateTickAsync();
+        sw.Stop();
+
+        Assert.Equal(1, Volatile.Read(ref hotReloadCount));
+        Assert.Equal(1, ctrl.Runtime.HotReloadCallCount);
+        Assert.InRange(http.MaxConcurrentRequests, 2, 4);
+        Assert.True(sw.ElapsedMilliseconds < 2000, $"Expected bounded-concurrency batch near 500ms, took {sw.ElapsedMilliseconds}ms.");
+        Assert.Equal(activeSub.Id, ctrl.Store.ActiveSubId);
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+
+        Assert.NotNull(lastBuilt);
+        Assert.Contains("Active-New", lastBuilt!.Yaml, StringComparison.Ordinal);
+        for (var i = 1; i <= 4; i++)
+            Assert.Contains($"DOMAIN-SUFFIX,crs{i}-new.example,DIRECT", lastBuilt.Rules);
+
+        var diskStore = new AppStore(dir);
+        Assert.Equal(["Active-New"], diskStore.GetSubscription(activeSub.Id)!.Nodes.Select(static n => n.Name).ToList());
+        Assert.Equal(["Inactive-New"], diskStore.GetSubscription(inactiveSub.Id)!.Nodes.Select(static n => n.Name).ToList());
+        for (var i = 1; i <= 4; i++)
+            Assert.Equal([$"DOMAIN-SUFFIX,crs{i}-new.example,DIRECT"], diskStore.GetCustomRuleSet($"crs-{i}")!.Rules);
+
+        Assert.True(ctrl.History.Has(activeSub.Id));
+        Assert.True(ctrl.History.Has(inactiveSub.Id));
+        await ctrl.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task RunAutoUpdateTickAsync_InactiveSubscriptionsAndDisabledRuleSets_CommitWithZeroReloads()
+    {
+        const string initialInactiveYaml = """
+            proxies:
+              - { name: "Inactive-Initial", type: socks5, server: 127.0.0.1, port: 3201 }
+            """;
+        const string updatedInactiveYaml = """
+            proxies:
+              - { name: "Inactive-Updated", type: socks5, server: 127.0.0.1, port: 3211 }
+            """;
+
+        var routes = new Dictionary<string, (int DelayMs, string StatusLine, string Body)>(StringComparer.Ordinal)
+        {
+            ["/sub-inactive"] = (20, "HTTP/1.1 200 OK", updatedInactiveYaml),
+            ["/crs-disabled"] = (20, "HTTP/1.1 200 OK", "DOMAIN-SUFFIX,disabled-new.example\n"),
+        };
+
+        var dir = Path.Combine(_tempDir, "auto-update-inactive-disabled");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        var proxy = new MockSystemProxyBackend();
+        await using var apiServer = new LoopbackMockClashApiServer();
+        await using var http = new RoutedDelayedLoopbackHttpServer(routes);
+
+        var (mixedPort, _) = AllocateTwoFreePorts();
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var staleUpdatedAt = nowMs - 45 * 60_000L;
+
+        using var ctrl = new DartController(dir, emptyBin, proxy);
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "en";
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.UseBuiltinRules = false;
+            s.BlockQuic = false;
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiServer.Port;
+        });
+
+        var inactiveSub = ctrl.Store.SaveSubscription(CreateParsedTestSub(
+            "sub-inactive", "Inactive Sub", initialInactiveYaml,
+            url: $"http://127.0.0.1:{http.Port}/sub-inactive",
+            autoUpdateMinutes: 30,
+            updatedAt: staleUpdatedAt), makeActiveIfNone: true);
+        await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+        {
+            Id = "local-only",
+            Enabled = true,
+            Node = new ProxyNode { Name = "Local-Only", Type = "socks5", Server = "127.0.0.1", Port = 3299 }
+        });
+        await ctrl.DeactivateSubscriptionAsync();
+
+        ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-disabled",
+            Name = "Disabled CRS",
+            Url = $"http://127.0.0.1:{http.Port}/crs-disabled",
+            Target = "DIRECT",
+            Enabled = false,
+            AutoUpdateMinutes = 30,
+            UpdatedAt = staleUpdatedAt,
+            Rules = ["DOMAIN-SUFFIX,disabled-old.example,DIRECT"]
+        });
+
+        ctrl.AttachMockRunningCoreForTest(apiServer.Port, initTopology: true);
+        var hotReloadCount = 0;
+        ctrl.HotReloadTestHook = (_, _, _, _) =>
+        {
+            Interlocked.Increment(ref hotReloadCount);
+            return Task.FromResult(true);
+        };
+
+        await ctrl.RunAutoUpdateTickAsync();
+
+        Assert.Equal(0, Volatile.Read(ref hotReloadCount));
+        Assert.Equal(0, ctrl.Runtime.HotReloadCallCount);
+        Assert.Null(ctrl.Store.ActiveSubId);
+        Assert.Equal(AppConstants.CustomOnlyProfileId, ctrl.GetEffectiveActiveProfileId());
+        Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
+
+        var diskStore = new AppStore(dir);
+        Assert.Equal(["Inactive-Updated"], diskStore.GetSubscription(inactiveSub.Id)!.Nodes.Select(static n => n.Name).ToList());
+        Assert.Equal(["DOMAIN-SUFFIX,disabled-new.example,DIRECT"], diskStore.GetCustomRuleSet("crs-disabled")!.Rules);
+        Assert.True(ctrl.History.Has(inactiveSub.Id));
+        await ctrl.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task RunAutoUpdateTickAsync_CoalescedReloadFailure_RollsBackRuntimeMutationsAndRestoresCoreOnce()
+    {
+        const string initialActiveYaml = """
+            proxies:
+              - { name: "Active-Before", type: socks5, server: 127.0.0.1, port: 3301 }
+            """;
+        const string updatedActiveYaml = """
+            proxies:
+              - { name: "Active-After", type: socks5, server: 127.0.0.1, port: 3311 }
+            """;
+        const string initialInactiveYaml = """
+            proxies:
+              - { name: "Inactive-Before", type: socks5, server: 127.0.0.1, port: 3302 }
+            """;
+        const string updatedInactiveYaml = """
+            proxies:
+              - { name: "Inactive-After", type: socks5, server: 127.0.0.1, port: 3312 }
+            """;
+
+        var routes = new Dictionary<string, (int DelayMs, string StatusLine, string Body)>(StringComparer.Ordinal)
+        {
+            ["/sub-active"] = (20, "HTTP/1.1 200 OK", updatedActiveYaml),
+            ["/sub-inactive"] = (20, "HTTP/1.1 200 OK", updatedInactiveYaml),
+            ["/crs-1"] = (20, "HTTP/1.1 200 OK", "DOMAIN-SUFFIX,crs1-after.example\n"),
+            ["/crs-2"] = (20, "HTTP/1.1 200 OK", "DOMAIN-SUFFIX,crs2-after.example\n"),
+        };
+
+        var dir = Path.Combine(_tempDir, "auto-update-rollback");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        var proxy = new MockSystemProxyBackend();
+        await using var apiServer = new LoopbackMockClashApiServer();
+        await using var http = new RoutedDelayedLoopbackHttpServer(routes);
+
+        var (mixedPort, _) = AllocateTwoFreePorts();
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var staleUpdatedAt = nowMs - 45 * 60_000L;
+
+        using var ctrl = new DartController(dir, emptyBin, proxy);
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "en";
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.UseBuiltinRules = false;
+            s.BlockQuic = false;
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiServer.Port;
+        });
+
+        var activeSub = ctrl.Store.SaveSubscription(CreateParsedTestSub(
+            "sub-active", "Active Sub", initialActiveYaml,
+            url: $"http://127.0.0.1:{http.Port}/sub-active",
+            autoUpdateMinutes: 30,
+            updatedAt: staleUpdatedAt), makeActiveIfNone: true);
+        var inactiveSub = ctrl.Store.SaveSubscription(CreateParsedTestSub(
+            "sub-inactive", "Inactive Sub", initialInactiveYaml,
+            url: $"http://127.0.0.1:{http.Port}/sub-inactive",
+            autoUpdateMinutes: 30,
+            updatedAt: staleUpdatedAt), makeActiveIfNone: false);
+
+        for (var i = 1; i <= 2; i++)
+        {
+            ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = $"crs-{i}",
+                Name = $"CRS {i}",
+                Url = $"http://127.0.0.1:{http.Port}/crs-{i}",
+                Target = "DIRECT",
+                Enabled = true,
+                AutoUpdateMinutes = 30,
+                UpdatedAt = staleUpdatedAt,
+                Rules = [$"DOMAIN-SUFFIX,crs{i}-before.example,DIRECT"]
+            });
+        }
+
+        ctrl.AttachMockRunningCoreForTest(apiServer.Port, initTopology: true);
+        var reloadAttempts = 0;
+        BuiltCoreConfig? failedBuilt = null;
+        BuiltCoreConfig? recoveredBuilt = null;
+        ctrl.HotReloadTestHook = (_, _, built, _) =>
+        {
+            var attempt = Interlocked.Increment(ref reloadAttempts);
+            if (attempt == 1)
+            {
+                failedBuilt = built;
+                return Task.FromResult(false);
+            }
+            recoveredBuilt = built;
+            return Task.FromResult(true);
+        };
+
+        await ctrl.RunAutoUpdateTickAsync();
+
+        Assert.Equal(2, Volatile.Read(ref reloadAttempts));
+        Assert.Equal(2, ctrl.Runtime.HotReloadCallCount);
+        Assert.Equal(RuntimeConsistencyState.RolledBack, ctrl.ConfigApplyState);
+
+        Assert.NotNull(failedBuilt);
+        Assert.Contains("Active-After", failedBuilt!.Yaml, StringComparison.Ordinal);
+        Assert.Contains("DOMAIN-SUFFIX,crs1-after.example,DIRECT", failedBuilt.Rules);
+        Assert.Contains("DOMAIN-SUFFIX,crs2-after.example,DIRECT", failedBuilt.Rules);
+
+        Assert.NotNull(recoveredBuilt);
+        Assert.Contains("Active-Before", recoveredBuilt!.Yaml, StringComparison.Ordinal);
+        Assert.Contains("DOMAIN-SUFFIX,crs1-before.example,DIRECT", recoveredBuilt.Rules);
+        Assert.Contains("DOMAIN-SUFFIX,crs2-before.example,DIRECT", recoveredBuilt.Rules);
+
+        var diskStore = new AppStore(dir);
+        Assert.Equal(["Active-Before"], diskStore.GetSubscription(activeSub.Id)!.Nodes.Select(static n => n.Name).ToList());
+        Assert.Equal(["DOMAIN-SUFFIX,crs1-before.example,DIRECT"], diskStore.GetCustomRuleSet("crs-1")!.Rules);
+        Assert.Equal(["DOMAIN-SUFFIX,crs2-before.example,DIRECT"], diskStore.GetCustomRuleSet("crs-2")!.Rules);
+        Assert.Equal(["Inactive-After"], diskStore.GetSubscription(inactiveSub.Id)!.Nodes.Select(static n => n.Name).ToList());
+        Assert.False(ctrl.History.Has(activeSub.Id));
+        Assert.True(ctrl.History.Has(inactiveSub.Id));
+        await ctrl.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task RunAutoUpdateTickAsync_WorkerErrorIsolationAndStoppedCore_CommitsHealthyTargetsAndMarksPendingStart()
+    {
+        const string initialActiveYaml = """
+            proxies:
+              - { name: "Active-Init", type: socks5, server: 127.0.0.1, port: 3401 }
+            """;
+        const string updatedActiveYaml = """
+            proxies:
+              - { name: "Active-OK", type: socks5, server: 127.0.0.1, port: 3411 }
+            """;
+
+        var routes = new Dictionary<string, (int DelayMs, string StatusLine, string Body)>(StringComparer.Ordinal)
+        {
+            ["/sub-active"] = (20, "HTTP/1.1 200 OK", updatedActiveYaml),
+            ["/sub-broken"] = (20, "HTTP/1.1 500 Internal Server Error", "boom"),
+            ["/crs-ok"] = (20, "HTTP/1.1 200 OK", "DOMAIN-SUFFIX,crs-ok.example\n"),
+            ["/crs-broken"] = (20, "HTTP/1.1 500 Internal Server Error", "boom"),
+        };
+
+        var dir = Path.Combine(_tempDir, "auto-update-isolation-stopped");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        var proxy = new MockSystemProxyBackend();
+        await using var apiServer = new LoopbackMockClashApiServer();
+        await using var http = new RoutedDelayedLoopbackHttpServer(routes);
+
+        var (mixedPort, _) = AllocateTwoFreePorts();
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var staleUpdatedAt = nowMs - 45 * 60_000L;
+
+        using var ctrl = new DartController(dir, emptyBin, proxy);
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "en";
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.UseBuiltinRules = false;
+            s.BlockQuic = false;
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiServer.Port;
+        });
+
+        var activeSub = ctrl.Store.SaveSubscription(CreateParsedTestSub(
+            "sub-active", "Active Sub", initialActiveYaml,
+            url: $"http://127.0.0.1:{http.Port}/sub-active",
+            autoUpdateMinutes: 30,
+            updatedAt: staleUpdatedAt), makeActiveIfNone: true);
+        ctrl.Store.SaveSubscription(CreateParsedTestSub(
+            "sub-broken", "Broken Sub", initialActiveYaml,
+            url: $"http://127.0.0.1:{http.Port}/sub-broken",
+            autoUpdateMinutes: 30,
+            updatedAt: staleUpdatedAt), makeActiveIfNone: false);
+        ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-ok",
+            Name = "CRS OK",
+            Url = $"http://127.0.0.1:{http.Port}/crs-ok",
+            Target = "DIRECT",
+            Enabled = true,
+            AutoUpdateMinutes = 30,
+            UpdatedAt = staleUpdatedAt,
+            Rules = ["DOMAIN-SUFFIX,crs-old.example,DIRECT"]
+        });
+        ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-broken",
+            Name = "CRS Broken",
+            Url = $"http://127.0.0.1:{http.Port}/crs-broken",
+            Target = "DIRECT",
+            Enabled = true,
+            AutoUpdateMinutes = 30,
+            UpdatedAt = staleUpdatedAt,
+            Rules = ["DOMAIN-SUFFIX,crs-broken-old.example,DIRECT"]
+        });
+
+        // Core is stopped (ActiveOrIntended == false): healthy targets commit, broken targets do not abort siblings
+        await ctrl.RunAutoUpdateTickAsync();
+
+        Assert.Equal(0, ctrl.Runtime.StartCallCount);
+        Assert.Equal(0, ctrl.Runtime.HotReloadCallCount);
+        Assert.Equal(RuntimeConsistencyState.SavedPendingStart, ctrl.ConfigApplyState);
+        Assert.Equal(["Active-OK"], ctrl.Store.GetSubscription(activeSub.Id)!.Nodes.Select(static n => n.Name).ToList());
+        Assert.Equal(["DOMAIN-SUFFIX,crs-ok.example,DIRECT"], ctrl.Store.GetCustomRuleSet("crs-ok")!.Rules);
+        Assert.Equal(["DOMAIN-SUFFIX,crs-broken-old.example,DIRECT"], ctrl.Store.GetCustomRuleSet("crs-broken")!.Rules);
+        Assert.True(ctrl.History.Has(activeSub.Id));
+        await ctrl.ShutdownAsync();
+    }
+
+    [Fact]
+    public async Task RunAutoUpdateTickAsync_CoalescedReloadAndRecoveryBothFail_MarksRecoveryRequired()
+    {
+        const string initialActiveYaml = """
+            proxies:
+              - { name: "Active-Pre", type: socks5, server: 127.0.0.1, port: 3501 }
+            """;
+        const string updatedActiveYaml = """
+            proxies:
+              - { name: "Active-Post", type: socks5, server: 127.0.0.1, port: 3511 }
+            """;
+
+        var routes = new Dictionary<string, (int DelayMs, string StatusLine, string Body)>(StringComparer.Ordinal)
+        {
+            ["/sub-active"] = (10, "HTTP/1.1 200 OK", updatedActiveYaml),
+            ["/crs-1"] = (10, "HTTP/1.1 200 OK", "DOMAIN-SUFFIX,crs1-post.example\n"),
+        };
+
+        var dir = Path.Combine(_tempDir, "auto-update-recovery-required");
+        var emptyBin = Path.Combine(dir, "no-bin");
+        var proxy = new MockSystemProxyBackend();
+        await using var apiServer = new LoopbackMockClashApiServer();
+        await using var http = new RoutedDelayedLoopbackHttpServer(routes);
+
+        var (mixedPort, _) = AllocateTwoFreePorts();
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var staleUpdatedAt = nowMs - 45 * 60_000L;
+
+        using var ctrl = new DartController(dir, emptyBin, proxy);
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.Language = "en";
+            s.EnableTun = false;
+            s.AutoSetSystemProxy = false;
+            s.UseBuiltinRules = false;
+            s.BlockQuic = false;
+            s.MixedPort = mixedPort;
+            s.ClashApiPort = apiServer.Port;
+        });
+
+        var activeSub = ctrl.Store.SaveSubscription(CreateParsedTestSub(
+            "sub-active", "Active Sub", initialActiveYaml,
+            url: $"http://127.0.0.1:{http.Port}/sub-active",
+            autoUpdateMinutes: 30,
+            updatedAt: staleUpdatedAt), makeActiveIfNone: true);
+        ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-1",
+            Name = "CRS 1",
+            Url = $"http://127.0.0.1:{http.Port}/crs-1",
+            Target = "DIRECT",
+            Enabled = true,
+            AutoUpdateMinutes = 30,
+            UpdatedAt = staleUpdatedAt,
+            Rules = ["DOMAIN-SUFFIX,crs1-pre.example,DIRECT"]
+        });
+
+        ctrl.AttachMockRunningCoreForTest(apiServer.Port, initTopology: true);
+        ctrl.HotReloadTestHook = (_, _, _, _) => Task.FromResult(false);
+
+        await ctrl.RunAutoUpdateTickAsync();
+
+        Assert.Equal(2, ctrl.Runtime.HotReloadCallCount);
+        Assert.Equal(RuntimeConsistencyState.RecoveryRequired, ctrl.ConfigApplyState);
+        Assert.Equal(CoreRuntimeState.Faulted, ctrl.RuntimeState);
+        Assert.Equal(["Active-Pre"], ctrl.Store.GetSubscription(activeSub.Id)!.Nodes.Select(static n => n.Name).ToList());
+        Assert.Equal(["DOMAIN-SUFFIX,crs1-pre.example,DIRECT"], ctrl.Store.GetCustomRuleSet("crs-1")!.Rules);
+        await ctrl.ShutdownAsync();
+    }
 }

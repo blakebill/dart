@@ -133,7 +133,14 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
         }, "remote rule-set removal", ct));
         return true;
     }
-    public async Task RefreshRemoteRuleSetAsync(string id, CancellationToken ct = default) {
+    public async Task RefreshRemoteRuleSetAsync(string id, CancellationToken ct = default) =>
+        await CA(RefreshRemoteRuleSetCoreAsync(id, applyImmediately: true, trimOnExit: true, ct));
+
+    internal Task<DeferredRefreshMutation> RefreshRemoteRuleSetDeferredAsync(string id, CancellationToken ct = default) =>
+        RefreshRemoteRuleSetCoreAsync(id, applyImmediately: false, trimOnExit: false, ct);
+
+    private async Task<DeferredRefreshMutation> RefreshRemoteRuleSetCoreAsync(
+        string id, bool applyImmediately, bool trimOnExit, CancellationToken ct) {
         if (Blank(id)) throw new KeyNotFoundException("Rule-set not found.");
         var (txId, sw) = (BeginTxLog("RefreshRemoteRuleSet", id), Stopwatch.StartNew());
         using var linkedCts = RegisterCrsRefresh(id, ct);
@@ -157,10 +164,18 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
                     _ => new InvalidOperationException($"Rule-set refresh commit failed ({status}).")
                 };
             }
-            await CA(ApplyRuntimeMutationOrRollbackAsync(saved!.Enabled,
-                () => _store.TryRollbackCustomRuleSetContent(id, saved.ObjectGeneration, saved.ContentRevision, prev!, out _),
-                "remote rule-set update", rct));
+            var expectedGen = saved!.ObjectGeneration;
+            var expectedRev = saved.ContentRevision;
+            var rollback = prev!;
+            var mutation = new DeferredRefreshMutation(
+                saved.Enabled,
+                () => _store.TryRollbackCustomRuleSetContent(id, expectedGen, expectedRev, rollback, out _));
+            if (applyImmediately) {
+                await CA(ApplyRuntimeMutationOrRollbackAsync(mutation.AffectsRuntime, mutation.TryRollback,
+                    "remote rule-set update", rct));
+            }
             EndTxLog(txId, "RefreshRemoteRuleSet", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
+            return mutation;
         } catch (OperationSupersededException ex) {
             EndTxLog(txId, "RefreshRemoteRuleSet", OperationResultStatus.Superseded, sw.ElapsedMilliseconds, ex.Message);
             throw;
@@ -174,7 +189,7 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
             throw;
         } finally {
             UnregisterCrsRefresh(id, linkedCts);
-            TrimIfDeepSleep(true);
+            if (trimOnExit) TrimIfDeepSleep(true);
         }
     }
 }

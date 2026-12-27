@@ -22,7 +22,7 @@ public static partial class AppDialogs {
             (AppConstants.FallbackGroup, T($"Fallback ({AppConstants.FallbackGroup})", $"故障转移（{AppConstants.FallbackGroup}）"))];
         HashSet<string> seen = new(opts.Select(static o => o.Tag), StringComparer.Ordinal);
         void Add(string tag, string lbl) { if (seen.Add(tag)) opts.Add((tag, lbl)); }
-        if (ctrl.Store.GetSubscription(ctrl.Store.ActiveSubId)?.PolicyGroups is { Count: > 0 } pgs)
+        if (ctrl.Store.GetSubscriptionPolicyGroups(ctrl.Store.ActiveSubId) is { Count: > 0 } pgs)
             foreach (var pg in pgs) if (!string.IsNullOrWhiteSpace(pg.Name) && !PolicyGroupNormalizer.IsExcludedSourcePick(pg.Name))
                 Add(pg.Name, T($"Group · {StripLeadingFlagRunes(pg.Name)}", $"策略组 · {StripLeadingFlagRunes(pg.Name)}"));
         foreach (var nd in ctrl.GetCachedDisplayNodes())

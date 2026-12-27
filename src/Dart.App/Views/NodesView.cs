@@ -344,7 +344,9 @@ public sealed partial class NodesView : ShellPageBase {
     private void EnsurePrecomputedEntries(IReadOnlyList<ProxyNode> allNodes, SubscriptionMetadata? sub, AppSettings settings) {
         string first = allNodes.Count > 0 ? allNodes[0].Name : "", last = allNodes.Count > 0 ? allNodes[^1].Name : "";
         var dpHash = new HashCode();
+        var hasDialerProxy = false;
         foreach (var n in allNodes) {
+            if (!hasDialerProxy && CoreConfigBuilder.HasDialerProxy(n)) hasDialerProxy = true;
             if (EqI(n.Type, "halo")) {
                 var hu = CoreConfigBuilder.ExtractHaloUdpRelayMode(n);
                 dpHash.Add(HashCode.Combine(n.Name, n.DialerProxy, n.Network, n.Flow, n.Udp, hu));
@@ -354,9 +356,11 @@ public sealed partial class NodesView : ShellPageBase {
             + $"{string.Join(',', settings.SmartRegions ?? [])}|{allNodes.Count}|{first}|{last}|{dpHash.ToHashCode()}";
         if (key == _cachedEntriesKey && _cachedNodeEntries.Count == allNodes.Count) return;
         _cachedEntriesKey = key;
-        var invalidChained = CoreConfigBuilder.FindInvalidChainedNodeNames(allNodes,
-            Ctrl.Store.GetSubscription(Ctrl.Store.ActiveSubId)?.PolicyGroups, (sub?.ProviderCount ?? 0) > 0,
-            settings.SmartRegions, settings.UseBuiltinRules);
+        HashSet<string> invalidChained = hasDialerProxy
+            ? CoreConfigBuilder.FindInvalidChainedNodeNames(allNodes,
+                settings.UseBuiltinRules ? null : Ctrl.Store.GetSubscriptionPolicyGroups(Ctrl.Store.ActiveSubId),
+                (sub?.ProviderCount ?? 0) > 0, settings.SmartRegions, settings.UseBuiltinRules)
+            : [];
         var (entries, parts) = (new List<PrecomputedNodeEntry>(allNodes.Count), new List<string>(6));
         foreach (var n in allNodes) {
             var supported = CoreConfigBuilder.IsNodeSupported(n, out var compatReason); parts.Clear();

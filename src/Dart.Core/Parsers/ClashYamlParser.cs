@@ -577,6 +577,9 @@ public static class ClashYamlParser {
         return false;
     }
 
+    internal static ProxyNode? HydrateProxyNode(JsonElement el, string? legacyFp) =>
+        HydrateProxyNode(el, legacyFp, out _, out _);
+
     private static ProxyNode? HydrateProxyNode(JsonElement el, string? legacyFp, out string? skipReason, out string? skipLabel) {
         (skipReason, skipLabel) = (null, null);
         var raw = ToDict(el);
@@ -704,25 +707,45 @@ public static class ClashYamlParser {
         return n;
     }
 
+    internal static PolicyGroup ParsePolicyGroupFromElement(JsonElement m) {
+        string? N(string k) => NullIfEmpty(JStr(m, k));
+        return new() {
+            Name = JStr(m, "name"), Type = NonEmptyOr(JStr(m, "type"), "select"),
+            Members = JStrList(m, "proxies") ?? [], Providers = JStrList(m, "use"), Default = N("default"), Url = N("url"),
+            Interval = PolicyGroupNormalizer.ParseDurationSeconds(JStr(m, "interval")), Timeout = JInt(m, "timeout"),
+            Tolerance = JInt(m, "tolerance"), Lazy = JBool(m, "lazy"), DisableUdp = JBool(m, "disable-udp"),
+            IncludeAll = JBool(m, "include-all"), IncludeAllProxies = JBool(m, "include-all-proxies"),
+            IncludeAllProviders = JBool(m, "include-all-providers"), Hidden = JBool(m, "hidden"), Filter = N("filter"),
+            ExcludeFilter = N("exclude-filter"), ExcludeType = N("exclude-type"), ExpectedStatus = N("expected-status"),
+            EmptyFallback = N("empty-fallback"), Icon = N("icon"), MaxFailedTimes = JInt(m, "max-failed-times"),
+            Strategy = N("strategy")
+        };
+    }
+
     private static List<PolicyGroup> ParseRawPolicyGroups(JsonElement root) {
         if (!root.TryGetProperty("proxy-groups", out var seq) || seq.ValueKind != JsonValueKind.Array) return [];
         var list = new List<PolicyGroup>(seq.GetArrayLength());
         foreach (var m in seq.EnumerateArray()) {
             if (m.ValueKind != JsonValueKind.Object) continue;
-            string? N(string k) => NullIfEmpty(JStr(m, k));
-            list.Add(new() {
-                Name = JStr(m, "name"), Type = NonEmptyOr(JStr(m, "type"), "select"),
-                Members = JStrList(m, "proxies") ?? [], Providers = JStrList(m, "use"), Default = N("default"), Url = N("url"),
-                Interval = PolicyGroupNormalizer.ParseDurationSeconds(JStr(m, "interval")), Timeout = JInt(m, "timeout"),
-                Tolerance = JInt(m, "tolerance"), Lazy = JBool(m, "lazy"), DisableUdp = JBool(m, "disable-udp"),
-                IncludeAll = JBool(m, "include-all"), IncludeAllProxies = JBool(m, "include-all-proxies"),
-                IncludeAllProviders = JBool(m, "include-all-providers"), Hidden = JBool(m, "hidden"), Filter = N("filter"),
-                ExcludeFilter = N("exclude-filter"), ExcludeType = N("exclude-type"), ExpectedStatus = N("expected-status"),
-                EmptyFallback = N("empty-fallback"), Icon = N("icon"), MaxFailedTimes = JInt(m, "max-failed-times"),
-                Strategy = N("strategy")
-            });
+            list.Add(ParsePolicyGroupFromElement(m));
         }
         return list;
+    }
+
+    internal static RuleProviderDef ParseRuleProviderFromElement(JsonElement el, RuleProviderDef? existing = null) {
+        var baseDef = existing?.Clone() ?? new RuleProviderDef();
+        if (el.TryGetProperty("type", out var tEl) && ScalarStr(tEl) is { Length: > 0 } t) baseDef.Type = t.Trim();
+        if (el.TryGetProperty("behavior", out var bEl) && ScalarStr(bEl) is { Length: > 0 } b) baseDef.Behavior = b.Trim();
+        if (el.TryGetProperty("url", out var uEl) && ScalarStr(uEl) is { } u) baseDef.Url = u.Trim();
+        if (el.TryGetProperty("format", out var fEl) && ScalarStr(fEl) is { Length: > 0 } f) baseDef.Format = f.Trim();
+        if (el.TryGetProperty("interval", out var ivEl) && ElInt(ivEl) is > 0 and var iv) baseDef.Interval = iv;
+        if (el.TryGetProperty("path", out var pEl) && ScalarStr(pEl) is { } p)
+            baseDef.Path = ProxyProviderValidator.SafeProviderPath(p);
+        if (el.TryGetProperty("proxy", out var prEl) && ScalarStr(prEl) is { } prRaw) {
+            var rp = prRaw.Trim() is { Length: <= 256 } x && x.IndexOfAny(['\r', '\n', ',']) < 0 ? x : "";
+            baseDef.Proxy = NullIfEmpty(rp);
+        }
+        return baseDef;
     }
 
     private static Dictionary<string, RuleProviderDef> ParseRuleProviders(JsonElement root) {
@@ -730,13 +753,7 @@ public static class ClashYamlParser {
         if (JObj(root, "rule-providers") is not { } rpMap) return dict;
         foreach (var p in rpMap.EnumerateObject()) {
             if (string.IsNullOrWhiteSpace(p.Name) || p.Value.ValueKind != JsonValueKind.Object) continue;
-            var rp = JStr(p.Value, "proxy").Trim() is { Length: <= 256 } x && x.IndexOfAny(['\r', '\n', ',']) < 0 ? x : "";
-            dict[p.Name.Trim()] = new() {
-                Type = NonEmptyOr(JStr(p.Value, "type"), "http"), Behavior = NonEmptyOr(JStr(p.Value, "behavior"), "classical"),
-                Url = JStr(p.Value, "url"), Format = NonEmptyOr(JStr(p.Value, "format"), "yaml"),
-                Interval = JInt(p.Value, "interval") is > 0 and var iv ? iv : null,
-                Path = ProxyProviderValidator.SafeProviderPath(JStr(p.Value, "path")), Proxy = NullIfEmpty(rp)
-            };
+            dict[p.Name.Trim()] = ParseRuleProviderFromElement(p.Value);
         }
         return dict;
     }

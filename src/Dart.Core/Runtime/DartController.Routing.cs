@@ -91,6 +91,141 @@ public sealed partial class DartController {
         await CA(CommitAndApplyMainConfigUnlockedAsync(prevS, candSettings, prepCand, copyAllMainFields: false, opCt));
     }, ct);
 
+    public bool HasGlobalProfileMerge => HasText(Cfg.GlobalProfileMergeYaml);
+
+    public string GetGlobalProfileMergeEditorContent() =>
+        HasText(Cfg.GlobalProfileMergeYaml) ? Cfg.GlobalProfileMergeYaml! : Ccb.BuildProfileOverrideTemplate(IsEn, isGlobal: true);
+
+    public string GetProfileOverrideEditorContent(string profileId) {
+        var meta = Store.GetSubscriptionMetadata(profileId);
+        return HasText(meta?.OverrideYaml) ? meta!.OverrideYaml! : Ccb.BuildProfileOverrideTemplate(IsEn, isGlobal: false);
+    }
+
+    public Task SaveGlobalProfileMergeYamlAsync(string rawYaml, CancellationToken ct = default) {
+        var normalized = Ccb.ValidateProfileMergeYaml(rawYaml, IsEn);
+        var preCheck = Cfg.Clone();
+        preCheck.GlobalProfileMergeYaml = normalized;
+        try { AppStore.ValidateSettingsCandidate(preCheck); } catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+        return RunLifecycleAsync(async opCt => {
+            var prevS = Cfg;
+            var candSettings = prevS.Clone();
+            candSettings.GlobalProfileMergeYaml = normalized;
+            try { AppStore.ValidateSettingsCandidate(candSettings); } catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+            if (ActiveOrIntended) await CA(_runtime.CancelAuxLanesAsync());
+            PreparedKernelApply? prepCand = null;
+            string candidateYaml;
+            if (GetEffectiveActiveProfileId() != null) {
+                var effProf = GetEffectiveActiveProfile();
+                if (effProf != null)
+                    _ = Ccb.ApplyProfileMergeLayers(effProf, normalized, effProf.OverrideYaml, IsEn, strictReferenceValidation: true);
+                prepCand = await CA(BuildPreparedApplyAsync(
+                    null, candSettings, validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt));
+                candidateYaml = prepCand.Built.Yaml;
+            } else {
+                var synthetic = CreateSyntheticMainConfigValidationProfile();
+                _ = Ccb.ApplyProfileMergeLayers(synthetic, normalized, null, IsEn, strictReferenceValidation: true);
+                candidateYaml = _activation.BuildConfigCore(synthetic, candSettings, null, [], []).Yaml;
+                if (Core.ResolveBinaryPath() != null) {
+                    var (ok, output) = await CA(Core.ValidateConfigYamlAsync(candidateYaml, opCt));
+                    if (!ok) {
+                        var det = HasText(output) ? output.Trim() : Msg("Core rejected configuration.", "内核拒绝了该配置。");
+                        throw new InvalidDataException(Msg(
+                            $"Core configuration validation failed: {det}",
+                            $"内核配置校验失败：{det}"));
+                    }
+                }
+            }
+            if (!ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(candidateYaml, out _, out var svcErr))
+                throw new InvalidDataException(Msg(
+                    $"Global profile merge safety check failed: {svcErr}",
+                    $"全局配置覆写安全校验失败：{svcErr}"));
+            if (!ActiveOrIntended || prepCand == null) {
+                Store.UpdateSettings(x => x.GlobalProfileMergeYaml = normalized);
+                NotifySavedPendingStart();
+                return;
+            }
+            var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy);
+            await CA(ApplyCandidateSettingsUnlockedAsync(
+                prepCand, wasRun, wasSys, preserveSys: null, closeConns: false,
+                () => { Store.UpdateSettings(x => x.GlobalProfileMergeYaml = normalized); return true; },
+                () => IsCoreRunning || wasRun || _runtime.LastHotReloadOutcomeUnknown,
+                () => Store.UpdateSettings(x => x.GlobalProfileMergeYaml = prevS.GlobalProfileMergeYaml),
+                () => prevS,
+                "Global profile merge rollback failed", "全局配置覆写回滚失败",
+                "Global profile merge apply failed and was rolled back.", "全局配置覆写应用失败，已自动回滚。",
+                opCt));
+        }, ct);
+    }
+
+    public Task ResetGlobalProfileMergeYamlAsync(CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
+        var prevS = Cfg;
+        if (Blank(prevS.GlobalProfileMergeYaml)) return;
+        var candSettings = prevS.Clone();
+        candSettings.GlobalProfileMergeYaml = null;
+        if (ActiveOrIntended) await CA(_runtime.CancelAuxLanesAsync());
+        PreparedKernelApply? prepCand = ActiveOrIntended && GetEffectiveActiveProfileId() != null
+            ? await CA(BuildPreparedApplyAsync(null, candSettings, validateWithCore: false, isPreCommitCandidate: true, ct: opCt))
+            : null;
+        if (!ActiveOrIntended || prepCand == null) {
+            Store.UpdateSettings(x => x.GlobalProfileMergeYaml = null);
+            NotifySavedPendingStart();
+            return;
+        }
+        var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy);
+        await CA(ApplyCandidateSettingsUnlockedAsync(
+            prepCand, wasRun, wasSys, preserveSys: null, closeConns: false,
+            () => { Store.UpdateSettings(x => x.GlobalProfileMergeYaml = null); return true; },
+            () => IsCoreRunning || wasRun || _runtime.LastHotReloadOutcomeUnknown,
+            () => Store.UpdateSettings(x => x.GlobalProfileMergeYaml = prevS.GlobalProfileMergeYaml),
+            () => prevS,
+            "Global profile merge reset rollback failed", "重置全局配置覆写回滚失败",
+            "Global profile merge reset failed and was rolled back.", "重置全局配置覆写失败，已自动回滚。",
+            opCt));
+    }, ct);
+
+    public Task SaveProfileOverrideYamlAsync(string profileId, string rawYaml, CancellationToken ct = default) {
+        var normalized = Ccb.ValidateProfileMergeYaml(rawYaml, IsEn);
+        return RunLifecycleAsync(async opCt => {
+            var sub = Store.GetSubscription(profileId) ?? throw new KeyNotFoundException("Subscription not found.");
+            var curSettings = Cfg;
+            var cand = sub.Clone(includeRaw: false);
+            cand.OverrideYaml = normalized;
+            _ = Ccb.ApplyProfileMergeLayers(cand, curSettings.GlobalProfileMergeYaml, normalized, IsEn, strictReferenceValidation: true);
+            var prepCand = await CA(BuildPreparedApplyAsync(
+                cand, curSettings, validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt));
+            if (!ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(prepCand.Built.Yaml, out _, out var svcErr))
+                throw new InvalidDataException(Msg(
+                    $"Profile override safety check failed: {svcErr}",
+                    $"配置覆写安全校验失败：{svcErr}"));
+
+            var isActiveAndRunning = Eq(Store.ActiveSubId, profileId) && ActiveOrIntended;
+            if (!isActiveAndRunning) {
+                Store.SetSubscriptionOverrideYaml(profileId, normalized);
+                NotifySavedPendingStart();
+                return;
+            }
+            var (wasSys, reqSeq) = (HasSysProxy, _applyTracker.NextRequestSeq());
+            var prevOverride = sub.OverrideYaml;
+            var storeUpdated = false;
+            try {
+                await CA(_runtime.CancelAuxLanesAsync());
+                var appliedTicket = await CA(_runtime.ReloadOrRestartCandidateUnlockedAsync(
+                    prepCand, opCt, null, closeConns: false, reqSeq: reqSeq, confirmApplied: false));
+                opCt.ThrowIfCancellationRequested();
+                Store.SetSubscriptionOverrideYaml(profileId, normalized);
+                storeUpdated = true;
+                await CA(ConfirmAppliedTicketAsync(appliedTicket, completePendingRecovery: true, opCt));
+                RaiseStateChanged();
+            } catch (Exception primaryEx) {
+                if (_runtime.ShuttingDown) throw;
+                if (storeUpdated) Try(() => Store.SetSubscriptionOverrideYaml(profileId, prevOverride));
+                await CA(_activation.CompensateActiveKernelUnlockedAsync(
+                    null, curSettings, wasSys, primaryEx, jTxId: null));
+                throw;
+            }
+        }, ct);
+    }
+
     private async Task ApplyCandidateSettingsUnlockedAsync(
         PreparedKernelApply prepCand, bool wasRun, bool wasSys, bool? preserveSys, bool closeConns,
         Func<bool> applyStore, Func<bool> needsKernelRollback, Action rollbackStore,

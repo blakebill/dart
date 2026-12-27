@@ -436,6 +436,12 @@ public sealed class AppStore {
             if (trimmed.Length > 0 && trimmed.Length <= CB.MaxMainConfigYamlChars) normMain = trimmed;
         }
         s.MainConfigYaml = Norm(s.MainConfigYaml, normMain);
+        string? normGlobalMerge = null;
+        if (!string.IsNullOrWhiteSpace(s.GlobalProfileMergeYaml)) {
+            var trimmed = SubscriptionService.NormalizeEditorLineEndings(s.GlobalProfileMergeYaml).Trim();
+            if (trimmed.Length > 0 && trimmed.Length <= CB.MaxMainConfigYamlChars) normGlobalMerge = trimmed;
+        }
+        s.GlobalProfileMergeYaml = Norm(s.GlobalProfileMergeYaml, normGlobalMerge);
         return ch;
     }
 
@@ -468,6 +474,7 @@ public sealed class AppStore {
         Arg(!IsValidDnsAddress(s.DnsLocal), "Invalid local DNS server address.");
         Arg(!IsHttpUrl(s.TestUrl), "Latency test URL must be an http:// or https:// URL.");
         Arg(s.MainConfigYaml is { Length: > CB.MaxMainConfigYamlChars }, "Main configuration YAML exceeds 512 KB size limit.");
+        Arg(s.GlobalProfileMergeYaml is { Length: > CB.MaxMainConfigYamlChars }, "Global profile merge YAML exceeds 512 KB size limit.");
         RepairSettings(s);
     }
 
@@ -969,7 +976,8 @@ public sealed class AppStore {
                 var cand = i.Settings.Clone();
                 mutate(cand);
                 ValidateSettingsCandidate(cand);
-                mainConfigChanged = !Eq(i.Settings.MainConfigYaml, cand.MainConfigYaml);
+                mainConfigChanged = !Eq(i.Settings.MainConfigYaml, cand.MainConfigYaml)
+                    || !Eq(i.Settings.GlobalProfileMergeYaml, cand.GlobalProfileMergeYaml);
                 (i.Settings, i.SettingsRevision) = (cand, i.SettingsRevision + 1);
                 committed = cand.Clone();
                 return true;
@@ -1115,6 +1123,24 @@ public sealed class AppStore {
         e.FallbackNodes = SanitizeFallbackNodes(entries);
         e.MetadataRevision++;
         PersistAndPublishWriteLocked(i, onPublishedUnderGate: _ => {
+            if (_cachedProfile?.Id == id) _cachedProfile = null;
+        });
+    });
+
+    public static string? SanitizeOverrideYaml(string? raw) {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var trimmed = SubscriptionService.NormalizeEditorLineEndings(raw).Trim();
+        if (trimmed.Length == 0) return null;
+        Arg(trimmed.Length > CB.MaxMainConfigYamlChars, "Profile override YAML exceeds 512 KB size limit.");
+        return trimmed;
+    }
+
+    public void SetSubscriptionOverrideYaml(string id, string? overrideYaml) => Transact(i => {
+        var e = FindSubOrThrow(i, id);
+        e.OverrideYaml = SanitizeOverrideYaml(overrideYaml);
+        e.MetadataRevision++;
+        PersistAndPublishWriteLocked(i, onPublishedUnderGate: _ => {
+            Interlocked.Increment(ref _secretMaterialVersion);
             if (_cachedProfile?.Id == id) _cachedProfile = null;
         });
     });
@@ -1419,6 +1445,7 @@ public sealed class AppStore {
             var allocatedGen = isNew ? AllocateObjectGeneration(idx) : prevGen;
             if (ex == null) idx.Subscriptions.Add(ex = new() { Id = sub.Id });
             var fb = SanitizeFallbackNodes(sub.FallbackNodes) ?? SanitizeFallbackNodes(ex.FallbackNodes);
+            sub.OverrideYaml = SanitizeOverrideYaml(sub.OverrideYaml ?? ex.OverrideYaml);
             PopulateSubEntry(ex, sub, newData, newRaw, fb, true);
             if (isNew) (ex.ObjectGeneration, ex.MetadataRevision, ex.SourceRevision, ex.ContentRevision) = (allocatedGen, 1, 1, 1);
             else {
@@ -1450,6 +1477,7 @@ public sealed class AppStore {
         e.Url = (e.Url ?? "").Trim();
         e.AutoUpdateMinutes = Math.Clamp(e.AutoUpdateMinutes, 0, MaxAutoUpdateMins);
         e.FallbackNodes = SanitizeFallbackNodes(e.FallbackNodes);
+        e.OverrideYaml = SanitizeOverrideYaml(e.OverrideYaml);
         (e.ObjectGeneration, e.ContentRevision, e.MetadataRevision) = (prevGen, prevContentRev, prevMetaRev + 1);
         var urlChanged = !Eq(prevUrl, e.Url);
         e.SourceRevision = urlChanged ? prevSrcRev + 1 : prevSrcRev;
@@ -1534,6 +1562,7 @@ public sealed class AppStore {
             Id = ex.Id, Name = ex.Name, Url = ex.Url, WebPageUrl = ex.WebPageUrl,
             AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
             UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
+            OverrideYaml = ex.OverrideYaml,
             AutoUpdateLastAttemptAt = ex.AutoUpdateLastAttemptAt,
             UserInfo = replaceUserInfo ? content.UserInfo?.Clone() : ex.UserInfo?.Clone(),
             Format = content.Format, Nodes = content.Nodes ?? [], PolicyGroups = content.PolicyGroups ?? [],
@@ -1559,6 +1588,7 @@ public sealed class AppStore {
                 Id = ex.Id, Name = ex.Name, Url = ex.Url, WebPageUrl = parsedWebPageUrl ?? ex.WebPageUrl,
                 AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
                 UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
+                OverrideYaml = ex.OverrideYaml,
                 AutoUpdateLastAttemptAt = ex.AutoUpdateLastAttemptAt > 0 ? ex.AutoUpdateLastAttemptAt : (updatedAt > 0 ? updatedAt : NowMs),
                 UserInfo = fetchedUserInfo?.Clone() ?? ex.UserInfo?.Clone(),
                 Format = parsed.Format, Nodes = parsed.Nodes, PolicyGroups = parsed.PolicyGroups,

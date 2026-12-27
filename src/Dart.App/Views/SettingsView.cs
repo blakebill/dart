@@ -551,9 +551,12 @@ public sealed partial class SettingsView : ShellPageBase {
         if (_paneAbout != null) return _paneAbout;
         (_appUpdater, _coreVerText) = (_appUpdater ?? new(Ctrl.Updates), Txt(size: 12.5, subtle: true));
         var mainCfgBadge = new BadgeSlot();
+        var globalMergeBadge = new BadgeSlot();
         Button coreManageBtn = LocBtn("Manage Core", "管理内核", autoId: "SettingsCoreManageButton"),
                resetMainCfgBtn = LocBtn("Reset", "恢复默认", autoId: "SettingsResetMainConfigButton"),
                editMainCfgBtn = LocBtn("Edit Main Config", "编辑主配置", autoId: "SettingsEditMainConfigButton"),
+               resetGlobalMergeBtn = LocBtn("Reset", "清除", autoId: "SettingsResetGlobalProfileMergeButton"),
+               editGlobalMergeBtn = LocBtn("Edit Merge YAML", "编辑全局覆写", autoId: "SettingsEditGlobalProfileMergeButton"),
                geoManageBtn = LocBtn("Manage Data", "管理数据", autoId: "SettingsGeoManageButton"),
                whatsNewBtn = LocBtn("What's New", "更新日志");
         void SyncMainCfgUi(bool en, AppSettings s) {
@@ -569,6 +572,20 @@ public sealed partial class SettingsView : ShellPageBase {
         });
         OnClickSafe(resetMainCfgBtn, async () => {
             if (await AD.ShowResetMainConfigConfirmDialogAsync(XamlRoot, Ctrl)) await RefreshAsync();
+        });
+        void SyncGlobalMergeUi(bool en, AppSettings s) {
+            var hasCustom = !string.IsNullOrWhiteSpace(s.GlobalProfileMergeYaml);
+            globalMergeBadge.Set(hasCustom ? (en ? "Customized" : "已自定义") : (en ? "None" : "未设置"),
+                hasCustom ? "accent" : "neutral");
+            SetVis(resetGlobalMergeBtn, hasCustom);
+        }
+        _syncValues.Add(s => SyncGlobalMergeUi(s.Language == "en", s));
+        _locUpdaters.Add(SyncGlobalMergeUi);
+        OnClickSafe(editGlobalMergeBtn, async () => {
+            await AD.ShowGlobalProfileMergeEditorDialogAsync(XamlRoot, Ctrl); await RefreshAsync();
+        });
+        OnClickSafe(resetGlobalMergeBtn, async () => {
+            if (await AD.ShowResetGlobalProfileMergeConfirmDialogAsync(XamlRoot, Ctrl)) await RefreshAsync();
         });
         var checkUpdateLbl = new TextBlock { FontSize = 12.5 };
         (_checkUpdateRing, _checkUpdateBtn) = (MakeProgressRing(14), Id(MakeBtn(), "SettingsCheckUpdateButton"));
@@ -598,6 +615,10 @@ public sealed partial class SettingsView : ShellPageBase {
                 "编辑全局参数、嗅探、TUN、自定义 DNS 与前置规则（保存后持久化并自动合并）",
                 "Edit global params, sniffer, TUN, custom DNS, and extra rules (persisted & merged automatically)",
                 HStack(8, mainCfgBadge, resetMainCfgBtn, editMainCfgBtn)),
+            RegCard("\uE71D", "全局配置覆写 (Merge YAML)", "Global Profile Merge (YAML)",
+                "为所有订阅统一叠加前置/后置规则、节点、策略组、DNS、Hosts 与规则集（更新订阅后不丢失）",
+                "Layer shared prepend/append rules, proxies, groups, DNS, hosts, and providers across all profiles",
+                HStack(8, globalMergeBadge, resetGlobalMergeBtn, editGlobalMergeBtn)),
             RegCard("\uE774", "GeoIP / Geosite 规则数据", "GeoData & Rule Index", "查看与更新统一规则索引 fletch.fgd（GeoIP / GeoSite / Country / ASN）",
                 "View and update unified rule index fletch.fgd (GeoIP, GeoSite, Country & ASN)", geoManageBtn),
             RegCard("\uE946", "应用版本与在线更新", "App Version & Updates", "查看当前应用版本、本版更新日志并检查在线更新",

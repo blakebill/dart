@@ -286,6 +286,7 @@ public static class BackupManifestVerifier {
             w.Bool(false);
         }
         if (HasText(s.MainConfigYaml)) w.Str(s.MainConfigYaml!);
+        if (HasText(s.GlobalProfileMergeYaml)) w.Str($"gpm:{s.GlobalProfileMergeYaml}");
         if (!Eq(s.ControlMode, ControlConstants.DefaultMode)) w.Str($"ctrl:{s.ControlMode}");
         if (!s.UseDefaultSystemProxyBypass) w.Str("sysProxyBypass:noDefault");
         if (s.SystemProxyBypass.Count > 0) { w.Str("sysProxyBypass"); w.StrList(s.SystemProxyBypass); }
@@ -314,6 +315,7 @@ public static class BackupManifestVerifier {
         } else {
             w.Bool(false);
         }
+        if (HasText(sub.OverrideYaml)) w.Str($"ov:{sub.OverrideYaml}");
     }
 
     private static void WriteSubFileEntry(CanonicalWriter w, string id, string hash, bool hasRaw, string rawSha) {

@@ -355,7 +355,7 @@ public sealed partial class ProfilesView : ShellPageBase {
         foreach (var s in subs) {
             var dropDiag = Ctrl.GetProfileDropDiagnostics(s.Id);
             hc.Add(HashCode.Combine(s.Id, s.Name, s.Url, s.NodeCount, s.ProviderCount, s.AutoUpdateMinutes, s.UpdatedAt, s.CanRollback));
-            hc.Add(HashCode.Combine(s.MetadataRevision, s.ContentRevision, s.UpdateViaProxy, s.ConfigHash, _updatingSubIds.Contains(s.Id), s.WebPageUrl));
+            hc.Add(HashCode.Combine(s.MetadataRevision, s.ContentRevision, s.UpdateViaProxy, s.ConfigHash, _updatingSubIds.Contains(s.Id), !string.IsNullOrWhiteSpace(s.OverrideYaml), s.WebPageUrl));
             hc.Add(HashCode.Combine(s.UserInfo?.Upload, s.UserInfo?.Download, s.UserInfo?.Total, s.UserInfo?.Expire,
                 dropDiag?.SkippedCount ?? 0, dropDiag?.Source ?? ""));
         }
@@ -377,6 +377,7 @@ public sealed partial class ProfilesView : ShellPageBase {
             MakeBadge(en ? $"{sub.NodeCount} nodes" : $"{sub.NodeCount} 节点", "accent"),
             dropBadge,
             sub.ProviderCount > 0 ? MakeBadge(en ? $"{sub.ProviderCount} providers" : $"{sub.ProviderCount} 代理集", "teal") : null,
+            !string.IsNullOrWhiteSpace(sub.OverrideYaml) ? MakeBadge(en ? "Override" : "已覆写", "accent") : null,
             sub.AutoUpdateMinutes > 0 ? MakeBadge(en ? $"Auto {sub.AutoUpdateMinutes}m" : "自动更新", "indigo") : null,
             daysLeft is { } d ? MakeBadge(d < 0 ? (en ? "Expired" : "已过期") : (en ? $"{d}d left" : $"剩余 {d} 天"),
                 d < 0 ? "fail" : d <= 7 ? "warn" : "neutral") : null);
@@ -424,6 +425,10 @@ public sealed partial class ProfilesView : ShellPageBase {
                     HandleRawSaveOutcome(subId, sub.Name);
                     Refresh();
                 }
+            }),
+            MakeAsyncMenuItem(I18n.T("subs.editOverride", lang), "\uE71D", Ctrl, async () => {
+                if (Ctrl.Store.GetSubscriptionMetadata(subId) == null) { Refresh(); return; }
+                if (await AD.ShowProfileOverrideEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh();
             }),
             hasWebPage ? MakeMenuItem(openPageLabel, "\uE8A7", () => TryOpenShellTarget(webPageUrl)) : null,
             dropDiag is { HasDrops: true } ? MakeAsyncMenuItem(

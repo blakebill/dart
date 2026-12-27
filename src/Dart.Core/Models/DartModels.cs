@@ -1144,3 +1144,10 @@ public sealed class TunHelperStartRequest {
     public bool EnableTun { get; set; } = true;
     public List<string> BypassCidrs { get; set; } = [];
 }
+
+public enum ToastSeverity { Success, Warning, Error }
+public enum ToastActionKind { None, RetryCore, ViewLogs, AuthorizeTun, CopyError }
+public readonly record struct ToastNotification(
+    string Message,
+    ToastSeverity Severity = ToastSeverity.Success,
+    ToastActionKind Action = ToastActionKind.None);

@@ -51,9 +51,26 @@ public sealed partial class DartController {
         StartBackgroundSchedulers();
         _controlServer.Reconfigure(s.ControlMode);
         if (!Store.LastRunning || Core.ResolveBinaryPath() == null) return;
-        if (s.EnableTun && !AdminService.IsAdministrator() && !Core.CanStartTunWithoutElevation())
+        var canResumeTun = CanAutoResumeTunWithoutElevationHookForTest?.Invoke()
+            ?? (AdminService.IsAdministrator() || Core.CanStartTunWithoutElevation());
+        if (s.EnableTun && !canResumeTun) {
             Log("Skipped auto-resume: click Start Core to authorize Dart TUN without restarting.");
-        else try { await CA(StartCoreAsync()); } catch (Exception ex) { Log($"Auto-resume failed: {ex.Message}"); }
+            RaiseStartupNotification(new ToastNotification(
+                Msg("TUN auto-resume was skipped because administrator authorization is required. Click Authorize TUN to start.",
+                    "已跳过 TUN 自动恢复（需要管理员授权），点击“授权 TUN”即可启动内核。"),
+                ToastSeverity.Warning,
+                ToastActionKind.AuthorizeTun));
+        } else {
+            try {
+                await CA(StartCoreAsync());
+            } catch (Exception ex) {
+                Log($"Auto-resume failed: {ex.Message}");
+                RaiseStartupNotification(new ToastNotification(
+                    Msg($"Core auto-resume failed: {ex.Message}", $"内核自动恢复启动失败：{ex.Message}"),
+                    ToastSeverity.Error,
+                    ToastActionKind.RetryCore));
+            }
+        }
     }
 
 
@@ -438,58 +455,68 @@ public sealed partial class DartController {
     }
     private void OnCoreUnexpectedExit(int code) {
         var exitGen = CurrentCoreGeneration;
+        using (ExecutionContext.SuppressFlow()) _ = Task.Run(() => HandleCoreUnexpectedExitAsync(code, exitGen));
+    }
+
+    internal Task TriggerCoreUnexpectedExitForTestAsync(int code) =>
+        HandleCoreUnexpectedExitAsync(code, CurrentCoreGeneration);
+
+    private async Task HandleCoreUnexpectedExitAsync(int code, long exitGen) {
         bool IsStale() => _runtime.ShuttingDown || CurrentCoreGeneration != exitGen || Core.IsRunning;
-        using (ExecutionContext.SuppressFlow()) _ = Task.Run(async () => {
-            if (_runtime.ShuttingDown) return;
-            var (wasSys, attempt) = (false, 0);
-            try {
-                await _runtime.RunExclusiveLifecycleAsync(async _ => {
-                    if (IsStale()) return;
-                    RuntimeState = CoreRuntimeState.Faulted;
-                    ClearAppliedState();
-                    wasSys = HasSysProxy;
-                    await _runtime.TeardownStoppedUnlockedAsync(false);
-                    var now = NowMs();
-                    lock (_crashLock) {
-                        while (_crashTimestamps.Count > 0 && now - _crashTimestamps.Peek() > 120_000) _crashTimestamps.Dequeue();
-                        if (_crashTimestamps.Count < 3) { _crashTimestamps.Enqueue(now); attempt = _crashTimestamps.Count; }
-                    }
-                }, ct: Operations.ShutdownToken);
-            } catch (OperationCanceledException) { return; }
+        if (_runtime.ShuttingDown) return;
+        var (wasSys, attempt) = (false, 0);
+        try {
+            await _runtime.RunExclusiveLifecycleAsync(async _ => {
+                if (IsStale()) return;
+                RuntimeState = CoreRuntimeState.Faulted;
+                ClearAppliedState();
+                wasSys = HasSysProxy;
+                await _runtime.TeardownStoppedUnlockedAsync(false);
+                var now = NowMs();
+                lock (_crashLock) {
+                    while (_crashTimestamps.Count > 0 && now - _crashTimestamps.Peek() > 120_000) _crashTimestamps.Dequeue();
+                    if (_crashTimestamps.Count < 3) { _crashTimestamps.Enqueue(now); attempt = _crashTimestamps.Count; }
+                }
+            }, ct: Operations.ShutdownToken);
+        } catch (OperationCanceledException) { return; }
+        RaiseStateChanged();
+        if (attempt <= 0) {
+            _runtime.CoreIntended = false;
+            RuntimeState = CoreRuntimeState.Faulted;
+            var msg = Msg($"Core stopped unexpectedly (code {code}); auto-restart paused after repeated crashes.",
+                $"内核意外停止（退出码 {code}），连续异常已暂停自动重启。");
+            _applyTracker.SetState(RuntimeConsistencyState.RecoveryRequired, msg);
+            RaiseToast(msg, ToastSeverity.Error, ToastActionKind.ViewLogs);
             RaiseStateChanged();
-            if (attempt <= 0) {
-                _runtime.CoreIntended = false;
-                RuntimeState = CoreRuntimeState.Faulted;
-                var msg = Msg($"Core stopped unexpectedly (code {code}); auto-restart paused after repeated crashes.",
-                    $"内核意外停止（退出码 {code}），连续异常已暂停自动重启。");
-                _applyTracker.SetState(RuntimeConsistencyState.RecoveryRequired, msg);
-                RaiseToast(msg, true);
-                RaiseStateChanged();
-                return;
-            }
-            var backoff = attempt switch { 1 => 1500, 2 => 3000, _ => 6000 };
-            Log($"Core exited unexpectedly (code {code}); scheduling auto-recovery {attempt}/3 in {backoff}ms.");
-            RaiseToast(Msg($"Core stopped unexpectedly (code {code}); recovering automatically ({attempt}/3)...",
-                $"内核意外停止（退出码 {code}），正在自动恢复（{attempt}/3）..."), true);
+            return;
+        }
+        var backoff = CrashRecoveryBackoffOverrideMsForTest >= 0
+            ? CrashRecoveryBackoffOverrideMsForTest
+            : attempt switch { 1 => 1500, 2 => 3000, _ => 6000 };
+        Log($"Core exited unexpectedly (code {code}); scheduling auto-recovery {attempt}/3 in {backoff}ms.");
+        RaiseToast(Msg($"Core stopped unexpectedly (code {code}); recovering automatically ({attempt}/3)...",
+            $"内核意外停止（退出码 {code}），正在自动恢复（{attempt}/3）..."), ToastSeverity.Warning, ToastActionKind.ViewLogs);
+        if (backoff > 0) {
             try { await Task.Delay(backoff, Operations.ShutdownToken); } catch (OperationCanceledException) { return; }
-            if (_runtime.ShuttingDown || CurrentCoreGeneration != exitGen) return;
-            try {
-                await _runtime.RunCancellableLifecycleAsync(async guardCt => {
-                    if (IsStale()) return;
-                    RuntimeState = CoreRuntimeState.Recovering;
-                    await StartCoreUnlockedAsync(guardCt, wasSys);
-                    Log($"Auto-recovery attempt {attempt}/3 succeeded.");
-                    RaiseToast(Msg("Core recovered automatically.", "内核已自动恢复运行。"), false);
-                }, ct: Operations.ShutdownToken);
-            } catch (OperationCanceledException) { } catch (Exception ex) {
-                _runtime.CoreIntended = false;
-                RuntimeState = CoreRuntimeState.Faulted;
-                _applyTracker.SetState(RuntimeConsistencyState.RecoveryRequired, ex.Message);
-                Log($"Auto-recovery attempt {attempt}/3 failed: {Toolbox.RedactForExport(ex.Message)}");
-                RaiseToast(Msg($"Core auto-recovery failed: {ex.Message}", $"内核自动恢复失败：{ex.Message}"), true);
-                RaiseStateChanged();
-            }
-        });
+        }
+        if (_runtime.ShuttingDown || CurrentCoreGeneration != exitGen) return;
+        try {
+            await _runtime.RunCancellableLifecycleAsync(async guardCt => {
+                if (IsStale()) return;
+                RuntimeState = CoreRuntimeState.Recovering;
+                await StartCoreUnlockedAsync(guardCt, wasSys);
+                Log($"Auto-recovery attempt {attempt}/3 succeeded.");
+                RaiseToast(Msg("Core recovered automatically.", "内核已自动恢复运行。"), ToastSeverity.Success);
+            }, ct: Operations.ShutdownToken);
+        } catch (OperationCanceledException) { } catch (Exception ex) {
+            _runtime.CoreIntended = false;
+            RuntimeState = CoreRuntimeState.Faulted;
+            _applyTracker.SetState(RuntimeConsistencyState.RecoveryRequired, ex.Message);
+            Log($"Auto-recovery attempt {attempt}/3 failed: {Toolbox.RedactForExport(ex.Message)}");
+            RaiseToast(Msg($"Core auto-recovery failed: {ex.Message}", $"内核自动恢复失败：{ex.Message}"),
+                ToastSeverity.Error, ToastActionKind.RetryCore);
+            RaiseStateChanged();
+        }
     }
 
 }

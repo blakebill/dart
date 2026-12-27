@@ -38,6 +38,7 @@ public static class I18n {
         "tools.uwp|UWP 回环豁免|UWP Loopback;tools.mcp|CLI 与 MCP 接入|CLI & MCP;" +
         "logs.all|全部|All;logs.debug|调试|Debug;logs.info|信息|Info;" +
         "logs.warn|警告|Warning;logs.error|错误|Error;logs.autoScroll|自动滚动|Auto-scroll;logs.clear|清空|Clear;" +
+        "logs.export|导出|Export;logs.openFolder|打开目录|Open Folder;" +
         "tray.running|● 运行中|● Running;tray.stopped|○ 已停止|○ Stopped;tray.proxyMode|代理模式|Proxy mode;" +
         "tray.showWindow|显示窗口|Show window;tray.quit|退出|Quit";
 

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Text;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using static Dart.Core.Models.Rt;
@@ -332,6 +333,19 @@ public static class LogWindowPlanner {
             }
         }
         return new(LogWindowSyncKind.FullRebind);
+    }
+
+    public static string FormatEntriesForExport(IReadOnlyList<LogEntry> entries, Func<string?, string>? redact = null) {
+        if (entries.Count == 0) return string.Empty;
+        var sb = new StringBuilder(entries.Count * 72);
+        for (var i = 0; i < entries.Count; i++) {
+            if (i > 0) sb.AppendLine();
+            var e = entries[i];
+            var line = redact != null ? redact(e.Line) : e.Line;
+            sb.Append('[').Append(e.Timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))
+              .Append("] [").Append(e.Level.ToUpperInvariant()).Append("] ").Append(line);
+        }
+        return sb.ToString();
     }
 }
 

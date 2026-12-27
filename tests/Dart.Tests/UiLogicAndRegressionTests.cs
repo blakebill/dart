@@ -2003,4 +2003,134 @@ public sealed class UiLogicAndRegressionTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task DartController_InitializeOnStartup_EmitsAuthorizeTunWarningAndReplaysWhenDeferred()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-startup-tun-{Guid.NewGuid():N}");
+        var bundledBin = Path.Combine(tempRoot, "bin");
+        Directory.CreateDirectory(Path.Combine(bundledBin, "fletch"));
+        await File.WriteAllBytesAsync(Path.Combine(bundledBin, "fletch", AppConstants.FletchBinaryName), [0x4D, 0x5A]);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: bundledBin);
+            ctrl.Store.UpdateSettings(s => { s.EnableTun = true; s.Language = "en"; });
+            ctrl.Store.LastRunning = true;
+            ctrl.CanAutoResumeTunWithoutElevationHookForTest = () => false;
+
+            var legacyToasts = new List<(string Message, bool IsError)>();
+            ctrl.ToastRequested += (m, err) => { lock (legacyToasts) legacyToasts.Add((m, err)); };
+
+            // 1. Deferred startup (startedHidden: no NotificationRequested subscriber yet)
+            await ctrl.InitializeOnStartupAsync();
+            var pending = ctrl.ConsumePendingStartupNotification();
+            Assert.NotNull(pending);
+            Assert.Equal(ToastSeverity.Warning, pending!.Value.Severity);
+            Assert.Equal(ToastActionKind.AuthorizeTun, pending.Value.Action);
+            Assert.Contains("TUN", pending.Value.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Null(ctrl.ConsumePendingStartupNotification());
+            Assert.Contains(legacyToasts, t => !t.IsError && t.Message == pending.Value.Message);
+
+            // 2. Live startup (NotificationRequested already subscribed)
+            var notifications = new List<ToastNotification>();
+            ctrl.NotificationRequested += n => { lock (notifications) notifications.Add(n); };
+            await ctrl.InitializeOnStartupAsync();
+            Assert.Contains(notifications, n => n.Severity == ToastSeverity.Warning && n.Action == ToastActionKind.AuthorizeTun);
+            Assert.Null(ctrl.ConsumePendingStartupNotification());
+
+            // 3. Auto-resume failure emits persistent Error with RetryCore action
+            notifications.Clear();
+            ctrl.Store.UpdateSettings(s => { s.EnableTun = false; s.Language = "en"; });
+            ctrl.Store.LastRunning = true;
+            await ctrl.InitializeOnStartupAsync();
+            Assert.Contains(notifications, n => n.Severity == ToastSeverity.Error && n.Action == ToastActionKind.RetryCore);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task DartController_OnCoreUnexpectedExit_AttachesRecoveryActionMetadata()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-crash-toast-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+            ctrl.Store.UpdateSettings(s => s.Language = "en");
+            ctrl.CrashRecoveryBackoffOverrideMsForTest = 0;
+
+            var notifications = new List<ToastNotification>();
+            var legacyErrors = new List<string>();
+            ctrl.NotificationRequested += n => { lock (notifications) notifications.Add(n); };
+            ctrl.ToastRequested += (m, err) => { if (err) lock (legacyErrors) legacyErrors.Add(m); };
+
+            // First 3 crashes attempt auto-recovery (fails without binary/profile) and attach RetryCore on failure
+            for (var i = 0; i < 3; i++)
+                await ctrl.TriggerCoreUnexpectedExitForTestAsync(1);
+
+            Assert.Contains(notifications, n => n.Severity == ToastSeverity.Warning && n.Action == ToastActionKind.ViewLogs);
+            Assert.Equal(3, notifications.Count(n => n.Severity == ToastSeverity.Error && n.Action == ToastActionKind.RetryCore));
+
+            // 4th crash within 120s pauses auto-restart and attaches ViewLogs action
+            notifications.Clear();
+            await ctrl.TriggerCoreUnexpectedExitForTestAsync(1);
+            var paused = Assert.Single(notifications);
+            Assert.Equal(ToastSeverity.Error, paused.Severity);
+            Assert.Equal(ToastActionKind.ViewLogs, paused.Action);
+            Assert.Contains("repeated crashes", paused.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(paused.Message, legacyErrors);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task LogWindowPlanner_FormatEntriesForExport_RedactsSensitiveTokensAndHandlesEmpty()
+    {
+        Assert.Equal(string.Empty, LogWindowPlanner.FormatEntriesForExport([]));
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-log-export-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+            const string yaml = """
+                proxies:
+                  - name: Secret-Node
+                    type: ss
+                    server: secret-host.example.com
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: super-secret-password-999
+                rules:
+                  - MATCH,DIRECT
+                """;
+            await ctrl.AddSubscriptionAsync("ExportRedactionSub", yaml);
+
+            var ts = new DateTimeOffset(2026, 6, 15, 9, 30, 45, TimeSpan.Zero);
+            var entries = new List<LogEntry>
+            {
+                new() { Sequence = 1, Timestamp = ts, Level = "info", Line = $"connecting with password=super-secret-password-999 api={ctrl.Core.ClashApiSecret}" },
+                new() { Sequence = 2, Timestamp = ts.AddSeconds(5), Level = "error", Line = "dial failed on secret-host.example.com" }
+            };
+
+            var exported = LogWindowPlanner.FormatEntriesForExport(entries, ctrl.Toolbox.RedactForExport);
+            var lines = exported.Split(["\r\n", "\n"], StringSplitOptions.None);
+            Assert.Equal(2, lines.Length);
+            Assert.StartsWith("[2026-06-15 09:30:45] [INFO] ", lines[0], StringComparison.Ordinal);
+            Assert.StartsWith("[2026-06-15 09:30:50] [ERROR] ", lines[1], StringComparison.Ordinal);
+            Assert.DoesNotContain("super-secret-password-999", exported, StringComparison.Ordinal);
+            Assert.DoesNotContain(ctrl.Core.ClashApiSecret, exported, StringComparison.Ordinal);
+            Assert.Contains("<redacted>", exported, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

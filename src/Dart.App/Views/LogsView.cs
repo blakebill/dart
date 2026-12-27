@@ -3,6 +3,7 @@ using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
+using Dart.Core.Storage;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
@@ -115,13 +116,19 @@ public sealed partial class LogsView : ShellPageBase {
         var copyBtn = Id(MakeCompactIconLabelButton<Button>("\uE8C8", "C", out _copyLbl), "LogsCopyButton");
         AddHiddenAccelerator(copyBtn, VirtualKey.C, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift);
         copyBtn.Click += (_, _) => CopyFilteredLogs();
+        var exportBtn = Id(MakeCompactIconLabelButton<Button>("\uE74E", "E", out var exportLbl), "LogsExportButton");
+        exportBtn.Click += async (_, _) => await ExportFilteredLogsAsync(exportBtn);
+        var openFolderBtn = Id(MakeCompactIconLabelButton<Button>("\uE838", "O", out var folderLbl), "LogsOpenFolderButton");
+        openFolderBtn.Click += (_, _) => OpenLogsFolder();
         var clearBtn = Id(MakeCompactIconLabelButton<Button>("\uE74D", "L", out var clearLbl), "LogsClearButton");
         clearBtn.Click += (_, _) => { Ctrl.Core.ClearLogs(); Refresh(); };
-        (_actionLabels, _actionBtns) = ([_wrapLbl, autoLbl, _copyLbl, clearLbl], [wrapBtn, _autoScrollBtn, copyBtn, clearBtn]);
+        (_actionLabels, _actionBtns) = (
+            [_wrapLbl, autoLbl, _copyLbl, exportLbl, folderLbl, clearLbl],
+            [wrapBtn, _autoScrollBtn, copyBtn, exportBtn, openFolderBtn, clearBtn]);
         (_coreLogLevelCombo, _syncCoreLogLevel) = CreateLocalizedComboBox(
             CoreLogLevelOptions, "info", next => _ = OnCoreLogLevelChangedAsync(next), -104);
         _coreLogLevelCombo.FontSize = 12;
-        _actionsBar = HStack(6, _coreLogLevelCombo, wrapBtn, _autoScrollBtn, copyBtn, clearBtn);
+        _actionsBar = HStack(6, _coreLogLevelCombo, wrapBtn, _autoScrollBtn, copyBtn, exportBtn, openFolderBtn, clearBtn);
         _toolbar = new() { ColumnSpacing = 8, Children = { _lvlSelectorBar, _logSearch, _actionsBar } };
         OnLoc((lang, en) => {
             syncLvlBar(Array.ConvertAll(LevelI18nKeys, k => I18n.T(k, lang)), _levelFilter);
@@ -130,13 +137,16 @@ public sealed partial class LogsView : ShellPageBase {
                 ? "Switch live core log output level (no restart; near-zero overhead on warn/silent)"
                 : "实时切换内核输出日志级别（无需重启；设为警告/静默几乎零开销）");
             SetSearchPlaceholder(_logSearch, en ? "Search logs..." : "搜索日志...");
-            (_wrapLbl.Text, autoLbl.Text, _copyLbl.Text, clearLbl.Text, _emptyHint.Text) =
+            (_wrapLbl.Text, autoLbl.Text, _copyLbl.Text, exportLbl.Text, folderLbl.Text, clearLbl.Text, _emptyHint.Text) =
                 (en ? "Wrap" : "换行", I18n.T("logs.autoScroll", lang), en ? "Copy" : "复制",
+                 I18n.T("logs.export", lang), I18n.T("logs.openFolder", lang),
                  I18n.T("logs.clear", lang), en ? "No logs yet." : "暂无日志。");
             SetA11y(wrapBtn, en ? "Word wrap" : "自动换行",
                 en ? "Toggle word wrap / horizontal scroll (Alt+W)" : "切换自动换行 / 横向滚动 (Alt+W)");
             SetA11y(_autoScrollBtn, autoLbl.Text, $"{autoLbl.Text} (Alt+A)");
             SetA11y(copyBtn, _copyLbl.Text, en ? "Copy filtered logs (Ctrl+Shift+C)" : "复制筛选日志 (Ctrl+Shift+C)");
+            SetA11y(exportBtn, exportLbl.Text, en ? "Export filtered logs to file (Alt+E)" : "导出筛选日志到文件 (Alt+E)");
+            SetA11y(openFolderBtn, folderLbl.Text, en ? "Open logs & data folder (Alt+O)" : "打开日志与数据目录 (Alt+O)");
             SetA11y(clearBtn, clearLbl.Text, $"{clearLbl.Text} (Alt+L)");
         });
         var earlierIcon = Align(FluentIcon("\uE74A", 11), v: VAlign.Center);
@@ -159,6 +169,35 @@ public sealed partial class LogsView : ShellPageBase {
         }
         CopyWithToast(sb.ToString(), $"Copied {_filteredEntries.Count} log entries.", $"已复制 {_filteredEntries.Count} 条日志。");
     }
+    private async Task ExportFilteredLogsAsync(Button exportBtn) {
+        if (_filteredEntries.Count == 0) {
+            Toast("No logs to export.", "当前没有可导出的日志。");
+            return;
+        }
+        exportBtn.IsEnabled = false;
+        try {
+            var snapshot = _filteredEntries.ToArray();
+            var path = await PickSaveFileAsync(Shell,
+                $"dart-logs-{DateTime.Now:yyyyMMdd-HHmmss}.log", ".log", "Log File");
+            if (string.IsNullOrEmpty(path)) return;
+            var text = LogWindowPlanner.FormatEntriesForExport(snapshot, Ctrl.Toolbox.RedactForExport);
+            FileUtils.WriteTextAtomic(path, text);
+            Toast($"Exported {snapshot.Length} log entries to {path}", $"已导出 {snapshot.Length} 条日志到 {path}");
+        } catch (Exception ex) {
+            Ctrl.RaiseToast(ex.Message, ToastSeverity.Error, ToastActionKind.CopyError);
+        } finally {
+            exportBtn.IsEnabled = true;
+        }
+    }
+    private void OpenLogsFolder() {
+        var dir = Ctrl.Store.RootDirectory;
+        try {
+            Directory.CreateDirectory(dir);
+            TryOpenShellTarget(dir);
+        } catch (Exception ex) {
+            Ctrl.RaiseToast(ex.Message, ToastSeverity.Error, ToastActionKind.CopyError);
+        }
+    }
     private async Task OnCoreLogLevelChangedAsync(string next) {
         var prev = AppConstants.NormalizeLogLevel(Ctrl.Store.GetSettings().LogLevel);
         if (string.IsNullOrWhiteSpace(next) || EqI(next, prev)) return;
@@ -173,7 +212,7 @@ public sealed partial class LogsView : ShellPageBase {
         if (rebind) { _lastRenderKey = _lastAutoScrolledKey = ""; Refresh(); }
     }
     protected override void OnResponsiveWidthChanged(double width, bool force) {
-        bool compact = width < 750, stacked = width > 0 && width < 640;
+        bool compact = width < 860, stacked = width > 0 && width < 640;
         if (!force && compact == _isCompactWidth && stacked == _isStackedToolbar) return;
         var layoutChanged = force || stacked != _isStackedToolbar;
         (_isCompactWidth, _isStackedToolbar) = (compact, stacked);

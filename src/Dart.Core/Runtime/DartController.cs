@@ -39,7 +39,8 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     }
 
     private readonly SemaphoreSlim _sweepLock = new(1, 1), _recoveryLock = new(1, 1);
-    private readonly Lock _crashLock = new(), _smartLock = new(), _wakeGate = new(), _loopCtsLock = new(), _nodeCacheLock = new();
+    private readonly Lock _crashLock = new(), _smartLock = new(), _wakeGate = new(), _loopCtsLock = new(), _nodeCacheLock = new(), _toastLock = new();
+    private ToastNotification? _pendingStartupNotification;
     private readonly Queue<long> _crashTimestamps = new();
     private readonly AutoNodeSelector _autoSelector = new();
     private readonly RecoveryCoordinator _recovery;
@@ -81,6 +82,8 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
         get => _runtime.VerifyReloadTimeoutMsForTest;
         set => _runtime.VerifyReloadTimeoutMsForTest = value;
     }
+    internal Func<bool>? CanAutoResumeTunWithoutElevationHookForTest { get; set; }
+    internal int CrashRecoveryBackoffOverrideMsForTest { get; set; } = -1;
     internal ProfileActivationService ProfileActivation => _activation;
     internal BackupRestoreService BackupRestore => _backupRestore;
     internal ConfigApplyTracker ApplyTracker => _applyTracker;
@@ -132,6 +135,7 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     public event Action<TrafficSample>? TrafficUpdated;
     public event Action<LogEntry>? LogAdded;
     public event Action<string, bool>? ToastRequested;
+    public event Action<ToastNotification>? NotificationRequested;
     public event Action? BackgroundSweepCompleted;
     public event Action? BackgroundMemoryReclaimRequested;
 
@@ -533,7 +537,27 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     }
 
     public void RaiseStateChanged() => StateChanged?.Invoke();
-    public void RaiseToast(string msg, bool isError) => ToastRequested?.Invoke(msg, isError);
+    public void RaiseToast(string msg, bool isError) =>
+        RaiseToast(new ToastNotification(msg, isError ? ToastSeverity.Error : ToastSeverity.Success));
+    public void RaiseToast(string msg, ToastSeverity severity, ToastActionKind action = ToastActionKind.None) =>
+        RaiseToast(new ToastNotification(msg, severity, action));
+    public void RaiseToast(ToastNotification notification) {
+        NotificationRequested?.Invoke(notification);
+        ToastRequested?.Invoke(notification.Message, notification.Severity == ToastSeverity.Error);
+    }
+    public ToastNotification? ConsumePendingStartupNotification() {
+        lock (_toastLock) {
+            var pending = _pendingStartupNotification;
+            _pendingStartupNotification = null;
+            return pending;
+        }
+    }
+    private void RaiseStartupNotification(ToastNotification notification) {
+        if (NotificationRequested == null) {
+            lock (_toastLock) _pendingStartupNotification = notification;
+        }
+        RaiseToast(notification);
+    }
     public ReleaseNotesEntry? PeekPendingWhatsNew() {
         var (cur, last, has) = (AppVersion, Store.GetLastSeenAppVersion(), File.Exists(WhatsNewPath));
         if (ReleaseNotesCatalog.TryResolvePendingWhatsNew(cur, last, Store.HadExistingConfigOnLoad, has, out var entry)) return entry;

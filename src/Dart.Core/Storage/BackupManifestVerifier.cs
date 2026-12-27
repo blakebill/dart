@@ -289,6 +289,8 @@ public static class BackupManifestVerifier {
         if (!Eq(s.ControlMode, ControlConstants.DefaultMode)) w.Str($"ctrl:{s.ControlMode}");
         if (!s.UseDefaultSystemProxyBypass) w.Str("sysProxyBypass:noDefault");
         if (s.SystemProxyBypass.Count > 0) { w.Str("sysProxyBypass"); w.StrList(s.SystemProxyBypass); }
+        if (s.AllowLan) w.Str("lan:1");
+        if (!Eq(s.BindAddress, AppConstants.DefaultBindAddress)) w.Str($"bind:{s.BindAddress}");
         return w.Finish20();
     }
 

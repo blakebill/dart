@@ -619,9 +619,11 @@ public static partial class CoreConfigBuilder {
         using var buf = new PooledBufferWriter<char>(estCap);
         var w = new YamlWriter(buf);
         var mode = s.ClashMode is "global" or "direct" ? s.ClashMode : "rule";
+        var bindAddr = AC.NormalizeBindAddress(s.BindAddress);
         if (mainOverlay == null) {
             w.Raw(string.Create(Inv,
-                $"mixed-port: {s.MixedPort}\nallow-lan: false\nmode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
+                $"mixed-port: {s.MixedPort}\nallow-lan: {(s.AllowLan ? "true" : "false")}\nbind-address: '{bindAddr}'\n" +
+                $"mode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
                 $"ipv6: {(ipv6 ? "true" : "false")}\nfind-process-mode: {(hasProc ? "strict" : "'off'")}\n{StaticCoreDefaultsYaml}"));
             w.Prop("external-controller", $"127.0.0.1:{s.ClashApiPort}");
             w.Opt("secret", options.ClashApiSecret);

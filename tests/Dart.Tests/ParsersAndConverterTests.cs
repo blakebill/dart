@@ -9,6 +9,7 @@ using Dart.Core.Runtime;
 using Dart.Core.Serialization;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
+using Dart.Core.SystemIntegration;
 using Xunit;
 
 namespace Dart.Tests;
@@ -2455,6 +2456,152 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal(QrPayloadKind.None, QrCodeCodec.ClassifyPayload("   ", out _));
         Assert.Equal(QrPayloadKind.Invalid, QrCodeCodec.ClassifyPayload("not a proxy link or url", out _));
         Assert.Equal(QrPayloadKind.Invalid, QrCodeCodec.ClassifyPayload("ftp://example.com/file.txt", out _));
+    }
+
+    [Fact]
+    public void CoreConfigBuilder_AllowLanAndBindAddress_DefaultWildcardAndExplicitIp_PinLoopbackController()
+    {
+        var profile = new HydratedSubscription
+        {
+            Id = "sub-lan",
+            Name = "LanTestSub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "socks5", Server = "127.0.0.1", Port = 1080 }],
+            ClashRules = ["MATCH,PROXY"]
+        };
+
+        // 1. Default settings: allow-lan: false, quoted bind-address: '*', loopback external-controller
+        var builtDefault = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { MixedPort = 7890, ClashApiPort = 9090 },
+            ClashApiSecret = "dart-test-secret-0123456789ab",
+            HasGeoData = true
+        });
+        Assert.Contains("allow-lan: false\n", builtDefault.Yaml);
+        Assert.Contains("bind-address: '*'\n", builtDefault.Yaml);
+        Assert.Contains("external-controller: '127.0.0.1:9090'", builtDefault.Yaml);
+        Assert.True(ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(builtDefault.Yaml, out _, out var errDef), errDef);
+
+        // 2. Enabled AllowLan with wildcard '*'
+        var builtWildcard = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { MixedPort = 7890, ClashApiPort = 9090, AllowLan = true, BindAddress = "*" },
+            ClashApiSecret = "dart-test-secret-0123456789ab",
+            HasGeoData = true
+        });
+        Assert.Contains("allow-lan: true\n", builtWildcard.Yaml);
+        Assert.Contains("bind-address: '*'\n", builtWildcard.Yaml);
+        Assert.Contains("external-controller: '127.0.0.1:9090'", builtWildcard.Yaml);
+        Assert.True(ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(builtWildcard.Yaml, out _, out var errWild), errWild);
+
+        // 3. Enabled AllowLan with explicit IPv4 and IPv6 bind addresses
+        var builtIpv4 = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { MixedPort = 7890, ClashApiPort = 9090, AllowLan = true, BindAddress = "192.168.1.25" },
+            HasGeoData = true
+        });
+        Assert.Contains("allow-lan: true\n", builtIpv4.Yaml);
+        Assert.Contains("bind-address: '192.168.1.25'\n", builtIpv4.Yaml);
+        Assert.Contains("external-controller: '127.0.0.1:9090'", builtIpv4.Yaml);
+
+        var builtIpv6 = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = new AppSettings { MixedPort = 7890, ClashApiPort = 9090, AllowLan = true, BindAddress = "fd00::1" },
+            HasGeoData = true
+        });
+        Assert.Contains("allow-lan: true\n", builtIpv6.Yaml);
+        Assert.Contains("bind-address: 'fd00::1'\n", builtIpv6.Yaml);
+        Assert.Contains("external-controller: '127.0.0.1:9090'", builtIpv6.Yaml);
+    }
+
+    [Fact]
+    public void MainConfig_AllowLanAndQuotedBindAddress_RoundTripSyncAndNoDuplicateKeys()
+    {
+        var initial = new AppSettings { MixedPort = 7890, ClashApiPort = 9090, AllowLan = true, BindAddress = "*", Language = "en" };
+        var tpl = CoreConfigBuilder.BuildMainConfigTemplate(initial);
+        Assert.Contains("allow-lan: true\n", tpl);
+        Assert.Contains("bind-address: '*'\n", tpl);
+
+        // ValidateAndApplyMainConfigToSettings parses allow-lan & quoted bind-address into AppSettings
+        var parsed = new AppSettings { Language = "en" };
+        CoreConfigBuilder.ValidateAndApplyMainConfigToSettings(tpl, parsed, isEn: true);
+        Assert.True(parsed.AllowLan);
+        Assert.Equal("*", parsed.BindAddress);
+
+        // Mutate AppSettings and verify BuildMainConfigEditorText rewrites allow-lan & bind-address in-place
+        parsed.AllowLan = false;
+        parsed.BindAddress = "192.168.10.42";
+        var synced = CoreConfigBuilder.BuildMainConfigEditorText(parsed);
+        Assert.Contains("allow-lan: false", synced);
+        Assert.Contains("bind-address: '192.168.10.42'", synced);
+
+        var roundTripped = new AppSettings { Language = "en" };
+        CoreConfigBuilder.ValidateAndApplyMainConfigToSettings(synced, roundTripped, isEn: true);
+        Assert.False(roundTripped.AllowLan);
+        Assert.Equal("192.168.10.42", roundTripped.BindAddress);
+
+        // Overlay build must not emit duplicate bind-address keys and must keep external-controller on loopback
+        var profile = new HydratedSubscription
+        {
+            Id = "sub-lan-ov",
+            Name = "LanOverlaySub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "JP-01", Type = "socks5", Server = "127.0.0.1", Port = 1080 }],
+            ClashRules = ["MATCH,PROXY"]
+        };
+        var built = CoreConfigBuilder.Build(profile, new CoreConfigBuildOptions
+        {
+            Settings = roundTripped,
+            HasGeoData = true
+        });
+        var firstIdx = built.Yaml.IndexOf("bind-address:", StringComparison.Ordinal);
+        Assert.True(firstIdx >= 0);
+        Assert.Equal(-1, built.Yaml.IndexOf("bind-address:", firstIdx + 1, StringComparison.Ordinal));
+        Assert.Contains("bind-address: '192.168.10.42'\n", built.Yaml);
+        Assert.Contains("external-controller: '127.0.0.1:9090'", built.Yaml);
+
+        // Unquoted '*' triggers YAML alias rejection; invalid bind-address string is rejected
+        Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("mixed-port: 7890\nbind-address: *\n", new AppSettings(), isEn: true));
+        Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("mixed-port: 7890\nbind-address: 'not-an-ip'\n", new AppSettings(), isEn: true));
+    }
+
+    [Fact]
+    public void BindAddressNormalization_And_LanAddressService_FilteringAndFormatting()
+    {
+        Assert.True(AppConstants.IsValidBindAddress("*"));
+        Assert.True(AppConstants.IsValidBindAddress("192.168.1.10"));
+        Assert.True(AppConstants.IsValidBindAddress("0.0.0.0"));
+        Assert.True(AppConstants.IsValidBindAddress("::"));
+        Assert.True(AppConstants.IsValidBindAddress("fd00::1"));
+
+        Assert.False(AppConstants.IsValidBindAddress(""));
+        Assert.False(AppConstants.IsValidBindAddress("   "));
+        Assert.False(AppConstants.IsValidBindAddress("not-an-ip"));
+        Assert.False(AppConstants.IsValidBindAddress("12345"));
+        Assert.False(AppConstants.IsValidBindAddress("fe80::1%12"));
+
+        Assert.Equal("*", AppConstants.NormalizeBindAddress(null));
+        Assert.Equal("*", AppConstants.NormalizeBindAddress("  "));
+        Assert.Equal("*", AppConstants.NormalizeBindAddress("invalid-host"));
+        Assert.Equal("*", AppConstants.NormalizeBindAddress("12345"));
+        Assert.Equal("192.168.1.10", AppConstants.NormalizeBindAddress(" 192.168.1.10 "));
+        Assert.Equal("fd00::1", AppConstants.NormalizeBindAddress("fd00:0000::1"));
+
+        Assert.Equal("192.168.1.10:7890", LanAddressService.FormatEndpoint("192.168.1.10", 7890));
+        Assert.Equal("[fd00::1]:7890", LanAddressService.FormatEndpoint("fd00::1", 7890));
+
+        Assert.True(LanAddressService.IsUsableLanAddress(IPAddress.Parse("192.168.1.10")));
+        Assert.True(LanAddressService.IsUsableLanAddress(IPAddress.Parse("10.0.0.5")));
+        Assert.True(LanAddressService.IsUsableLanAddress(IPAddress.Parse("fd00::1")));
+        Assert.False(LanAddressService.IsUsableLanAddress(IPAddress.Loopback));
+        Assert.False(LanAddressService.IsUsableLanAddress(IPAddress.IPv6Loopback));
+        Assert.False(LanAddressService.IsUsableLanAddress(IPAddress.Parse("169.254.1.5")));
+        Assert.False(LanAddressService.IsUsableLanAddress(IPAddress.Parse("198.18.0.1")));
+        Assert.False(LanAddressService.IsUsableLanAddress(IPAddress.Parse("fe80::1")));
+        Assert.False(LanAddressService.IsUsableLanAddress(IPAddress.Any));
+        Assert.False(LanAddressService.IsUsableLanAddress(IPAddress.IPv6Any));
     }
 
     private static int GetFreeLoopbackPort()

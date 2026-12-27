@@ -434,6 +434,26 @@ public sealed partial class DartController {
             () => _runtime.PatchTunMtuAsync(norm, ct), gen,
             MutateSettingsSnap(x => x.TunMtu = norm), t => RestartCoreIfRunningAsync(t), ct);
     }
+    public Task<bool> SetAllowLanAsync(bool allowLan, CancellationToken ct = default) {
+        var gen = CurrentCoreGeneration;
+        var prev = Cfg.AllowLan;
+        var s = SetCfg(x => x.AllowLan = allowLan);
+        var bind = NormalizeBindAddress(s.BindAddress);
+        return _runtime.PatchLiveOrRestartAsync(IsCoreRunning, prev != allowLan,
+            () => _runtime.PatchLanBindingAsync(allowLan, bind, ct), gen,
+            MutateSettingsSnap(x => { x.AllowLan = allowLan; x.BindAddress = bind; }),
+            t => RestartCoreIfRunningAsync(t), ct);
+    }
+    public Task<bool> SetBindAddressAsync(string? rawBindAddress, CancellationToken ct = default) {
+        var gen = CurrentCoreGeneration;
+        var prev = NormalizeBindAddress(Cfg.BindAddress);
+        var norm = NormalizeBindAddress(rawBindAddress);
+        var s = SetCfg(x => x.BindAddress = norm);
+        return _runtime.PatchLiveOrRestartAsync(IsCoreRunning && s.AllowLan, !Eq(prev, norm),
+            () => _runtime.PatchLanBindingAsync(s.AllowLan, norm, ct), gen,
+            MutateSettingsSnap(x => x.BindAddress = norm),
+            t => RestartCoreIfRunningAsync(t), ct);
+    }
     public Task SetTunStackAsync(string rawStack, CancellationToken ct = default) {
         var (norm, prev) = (NormalizeTunStack(rawStack), NormalizeTunStack(Cfg.TunStack));
         return CommitMutationAsync(SetCfg(x => x.TunStack = norm).EnableTun && !EqIc(prev, norm), ct);

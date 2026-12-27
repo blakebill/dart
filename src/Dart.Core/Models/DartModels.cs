@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -38,6 +39,7 @@ public static partial class AppConstants {
     public const string TunDeviceName = "Dart TUN";
     public const string TunDisplayName = "Dart TUN";
     public const string DefaultTunStack = "smoltcp";
+    public const string DefaultBindAddress = "*";
     public const string AutoStartTaskName = "Dart-AutoStart";
     public const string SingleInstanceMutexName = @"Local\DartNetworkControl_SingleInstance_Mutex";
     public const string ShowWindowEventName = @"Local\DartNetworkControl_ShowWindow_Event";
@@ -84,6 +86,21 @@ public static partial class AppConstants {
     public static string NormalizeTunDnsMode(string? raw) =>
         string.Equals(raw?.Trim(), "redir-host", StringComparison.OrdinalIgnoreCase) ? "redir-host" : "fake-ip";
     public static int NormalizeTunMtu(int raw) => raw is >= 1280 and <= 9000 ? raw : DefaultTunMtu;
+    public static bool IsValidBindAddress(string? raw) {
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var s = raw.Trim();
+        if (s == DefaultBindAddress) return true;
+        return !s.Any(char.IsWhiteSpace) && !s.Contains('%')
+            && (s.Contains('.') || s.Contains(':')) && IPAddress.TryParse(s, out _);
+    }
+    public static string NormalizeBindAddress(string? raw) {
+        if (string.IsNullOrWhiteSpace(raw)) return DefaultBindAddress;
+        var s = raw.Trim();
+        if (s == DefaultBindAddress) return DefaultBindAddress;
+        return !s.Any(char.IsWhiteSpace) && !s.Contains('%')
+            && (s.Contains('.') || s.Contains(':')) && IPAddress.TryParse(s, out var ip)
+            ? ip.ToString() : DefaultBindAddress;
+    }
     [GeneratedRegex(@"^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")] private static partial Regex SemverTagRegex();
     [GeneratedRegex(@"^dart\.(\d+)$", RegexOptions.IgnoreCase)] private static partial Regex DartSuffixRegex();
     internal static (int Maj, int Min, int Pat, int Rank, int Rev, string Suf)? ParseTag(string? raw) {
@@ -168,6 +185,8 @@ internal static class ModelCloneHelpers {
 public sealed class AppSettings {
     public int MixedPort { get; set; } = 7890;
     public int ClashApiPort { get; set; } = 9090;
+    public bool AllowLan { get; set; }
+    public string BindAddress { get; set; } = AC.DefaultBindAddress;
     public bool EnableTun { get; set; }
     public bool TunStrictRoute { get; set; } = true;
     public bool TunAutoRoute { get; set; } = true;
@@ -207,8 +226,9 @@ public sealed class AppSettings {
     [JI(Condition = JIC.WhenWritingNull)] public string? MainConfigYaml { get; set; }
     public AppSettings Clone() {
         var c = (AppSettings)MemberwiseClone();
-        (c.TunStack, c.TunMtu, c.TunDnsMode, c.ControlMode) = (AC.NormalizeTunStack(TunStack),
-            AC.NormalizeTunMtu(TunMtu), AC.NormalizeTunDnsMode(TunDnsMode), ControlConstants.NormalizeMode(ControlMode));
+        (c.BindAddress, c.TunStack, c.TunMtu, c.TunDnsMode, c.ControlMode) = (AC.NormalizeBindAddress(BindAddress),
+            AC.NormalizeTunStack(TunStack), AC.NormalizeTunMtu(TunMtu), AC.NormalizeTunDnsMode(TunDnsMode),
+            ControlConstants.NormalizeMode(ControlMode));
         (c.TunBypassCidrs, c.TunBypassProcesses, c.TunBypassDomains, c.SystemProxyBypass, c.SmartRegions) =
             ([.. TunBypassCidrs], [.. TunBypassProcesses], [.. TunBypassDomains], [.. SystemProxyBypass ?? []], [.. SmartRegions]);
         (c.RuleOverrides, c.RuleGroupSelections) = (new(RuleOverrides, SC.Ordinal), new(RuleGroupSelections, SC.Ordinal));
@@ -801,6 +821,8 @@ public sealed class ClashVersionResponse { public string? Version { get; set; } 
 public sealed class ClashConfigsResponse {
     public string? Mode { get; set; }
     [JPN("log-level")] public string? LogLevel { get; set; }
+    [JPN("allow-lan")] public bool? AllowLan { get; set; }
+    [JPN("bind-address")] public string? BindAddress { get; set; }
     public ClashTunState? Tun { get; set; }
 }
 public sealed class ClashRuleItem {

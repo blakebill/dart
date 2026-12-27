@@ -291,6 +291,149 @@ public sealed partial class SettingsView : ShellPageBase {
         OnClickSafe(tunBypassBtn, async () => { if (await AD.ShowTunBypassDialogAsync(XamlRoot, Ctrl)) await RefreshAsync(); });
         FrameworkElement TunToggle(Func<AppSettings, bool> g, Action<AppSettings, bool> a) => MakeToggle(g, a, true, static s => s.EnableTun);
 
+        var allowLanSwitch = Id(new ToggleSwitch(), "SettingsAllowLanToggle");
+        var bindAddrCombo = Id(new ComboBox { FontSize = 13, Padding = new(11, 5, 8, 5) }, "SettingsBindAddressCombo");
+        OnWidth(w => bindAddrCombo.Width = w < 700 ? 156 : 220);
+        var refreshLanBtn = new Button { Content = FluentIcon("\uE72C", 13), VerticalAlignment = Microsoft.UI.Xaml.VerticalAlignment.Center };
+        var viewLanIpsBtn = LocBtn("View LAN IPs", "查看局域网地址", autoId: "SettingsViewLanIpsButton");
+        var lanComboSuppress = false;
+        List<LanAddressEntry> cachedLanEntries = [];
+
+        void PopulateBindAddrCombo(bool en, AppSettings s, bool reloadInterfaces) {
+            if (reloadInterfaces) cachedLanEntries = LanAddressService.GetLocalLanAddresses();
+            var curBind = AppConstants.NormalizeBindAddress(s.BindAddress);
+            lanComboSuppress = true;
+            try {
+                bindAddrCombo.Items.Clear();
+                bindAddrCombo.Items.Add(new ComboBoxItem {
+                    Content = en ? "All Interfaces (*)" : "全部网卡 (*)",
+                    Tag = AppConstants.DefaultBindAddress
+                });
+                var foundCur = Eq(curBind, AppConstants.DefaultBindAddress);
+                foreach (var entry in cachedLanEntries) {
+                    if (Eq(entry.Address, curBind)) foundCur = true;
+                    bindAddrCombo.Items.Add(new ComboBoxItem {
+                        Content = $"{entry.Address} · {entry.InterfaceName}",
+                        Tag = entry.Address
+                    });
+                }
+                if (!foundCur) {
+                    bindAddrCombo.Items.Add(new ComboBoxItem {
+                        Content = en ? $"{curBind} (saved)" : $"{curBind}（已保存）",
+                        Tag = curBind
+                    });
+                }
+                for (var i = 0; i < bindAddrCombo.Items.Count; i++) {
+                    if (bindAddrCombo.Items[i] is ComboBoxItem { Tag: string tag } && Eq(tag, curBind)) {
+                        bindAddrCombo.SelectedIndex = i;
+                        break;
+                    }
+                }
+            } finally { lanComboSuppress = false; }
+        }
+
+        var allowLanExpander = new SettingsExpanderCard("\uE839", "允许局域网连接", "", allowLanSwitch,
+            VStackDivided(6,
+                RegRow("\uE968", "绑定监听地址", "Bind Address",
+                    "选择监听全部网卡 (*) 或指定本机局域网接口 IP",
+                    "Listen on all interfaces (*) or bind to a specific local interface IP",
+                    HStack(6, bindAddrCombo, refreshLanBtn)),
+                RegRow("\uE774", "局域网代理地址", "LAN Proxy Addresses",
+                    "查看本机可用 IPv4 / IPv6 地址并一键复制 ip:port",
+                    "Inspect active IPv4 / IPv6 addresses and copy ip:port endpoints",
+                    viewLanIpsBtn)),
+            out var allowLanTitle, out var allowLanDesc, isExpanded: true);
+
+        void SyncAllowLanLabels(bool en, AppSettings s, bool reloadInterfaces = false) {
+            var bind = AppConstants.NormalizeBindAddress(s.BindAddress);
+            allowLanTitle.Text = en ? "Allow LAN" : "允许局域网连接";
+            var desc = s.AllowLan
+                ? (en
+                    ? $"LAN sharing active ({bind}:{s.MixedPort}). Trusted networks only; allow inbound port {s.MixedPort} in Windows Defender Firewall if devices cannot connect."
+                    : $"已开放局域网代理（{bind}:{s.MixedPort}）。仅限受信任局域网使用；若无法连接请在 Windows Defender 防火墙放行入站端口 {s.MixedPort}。")
+                : (en
+                    ? "Allow other devices on your LAN to connect to the proxy port (default: 127.0.0.1 only)"
+                    : "允许局域网内其他设备通过本机代理端口联网（默认仅监听 127.0.0.1）");
+            allowLanDesc.Text = desc;
+            SetVis(allowLanDesc, true);
+            AutomationProperties.SetHelpText(allowLanSwitch, desc);
+            SetA11y(refreshLanBtn, en ? "Refresh network interfaces" : "刷新本机网卡列表");
+            PopulateBindAddrCombo(en, s, reloadInterfaces);
+        }
+
+        _syncValues.Add(s => {
+            allowLanSwitch.IsOn = s.AllowLan;
+            SyncAllowLanLabels(s.Language == "en", s, cachedLanEntries.Count == 0);
+        });
+        _locUpdaters.Add((en, s) => SyncAllowLanLabels(en, s, cachedLanEntries.Count == 0));
+
+        allowLanSwitch.Toggled += async (_, _) => {
+            if (_loading) return;
+            var on = allowLanSwitch.IsOn;
+            var prev = Ctrl.Store.GetSettings().AllowLan;
+            allowLanSwitch.IsEnabled = false;
+            try {
+                var hot = await Ctrl.SetAllowLanAsync(on);
+                var auth = Ctrl.Store.GetSettings();
+                PopulateValues(auth);
+                if (hot) {
+                    Toast(on ? "LAN sharing enabled (live, no restart)." : "LAN sharing disabled (live, no restart).",
+                        on ? "已实时开启局域网共享（无需重启）。" : "已实时关闭局域网共享（无需重启）。");
+                } else {
+                    ToastSettingsSaved(
+                        on ? "LAN sharing enabled." : "LAN sharing disabled.",
+                        on ? "局域网共享已开启。" : "局域网共享已关闭。",
+                        "LAN sharing setting saved; applies on next start.",
+                        "局域网共享设置已保存，下次启动内核后生效。");
+                }
+            } catch (OperationSupersededException) {
+                PopulateValues(Ctrl.Store.GetSettings());
+            } catch (Exception ex) {
+                try { Ctrl.Store.UpdateSettings(x => x.AllowLan = prev); } catch { }
+                PopulateValues(Ctrl.Store.GetSettings());
+                Ctrl.RaiseToast(ex.Message, true);
+            } finally { allowLanSwitch.IsEnabled = true; }
+        };
+
+        bindAddrCombo.SelectionChanged += async (_, _) => {
+            if (_loading || lanComboSuppress) return;
+            if (bindAddrCombo.SelectedItem is not ComboBoxItem { Tag: string nextBind }) return;
+            var prev = AppConstants.NormalizeBindAddress(Ctrl.Store.GetSettings().BindAddress);
+            if (Eq(nextBind, prev)) return;
+            bindAddrCombo.IsEnabled = false;
+            try {
+                var hot = await Ctrl.SetBindAddressAsync(nextBind);
+                var auth = Ctrl.Store.GetSettings();
+                PopulateValues(auth);
+                if (hot) {
+                    Toast($"Bind address switched to {auth.BindAddress} (live, no restart).",
+                        $"绑定地址已实时切换为 {auth.BindAddress}（无需重启）。");
+                } else {
+                    ToastSettingsSaved(
+                        $"Bind address updated to {auth.BindAddress}.",
+                        $"绑定地址已更新为 {auth.BindAddress}。",
+                        "Bind address saved; applies on next start.",
+                        "绑定地址已保存，下次启动内核后生效。");
+                }
+            } catch (OperationSupersededException) {
+                PopulateValues(Ctrl.Store.GetSettings());
+            } catch (Exception ex) {
+                try { Ctrl.Store.UpdateSettings(x => x.BindAddress = prev); } catch { }
+                PopulateValues(Ctrl.Store.GetSettings());
+                Ctrl.RaiseToast(ex.Message, true);
+            } finally { bindAddrCombo.IsEnabled = true; }
+        };
+
+        refreshLanBtn.Click += async (_, _) => {
+            refreshLanBtn.IsEnabled = false;
+            try {
+                cachedLanEntries = await Task.Run(LanAddressService.GetLocalLanAddresses);
+                var cur = Ctrl.Store.GetSettings();
+                SyncAllowLanLabels(cur.Language == "en", cur, reloadInterfaces: false);
+            } finally { refreshLanBtn.IsEnabled = true; }
+        };
+        OnClickSafe(viewLanIpsBtn, () => AD.ShowLanAddressesDialogAsync(XamlRoot, Ctrl));
+
         _paneNetwork = VStack(6,
             RegExpander("\uE968", "本地监听端口", "Listening Ports", "配置本地代理与控制接口监听端口",
                 "Configure local proxy and controller API ports", _portsSummaryBadge, VStackDivided(6,
@@ -298,6 +441,7 @@ public sealed partial class SettingsView : ShellPageBase {
                         "Local HTTP & SOCKS5 proxy port", mixedPortBox),
                     RegRow("\uE943", "Clash 控制接口端口", "Clash API Port", "本地控制接口监听端口",
                         "Local controller API listening port", HStack(8, clashPortBox, applyPortsBtn))), true),
+            allowLanExpander,
             BindToggleCard("\uE839", "启用 IPv6 转发", "Enable IPv6", "允许通过代理转发 IPv6（TUN 下自动配置双栈 Fake-IPv6）",
                 "Forward IPv6 connections (auto dual-stack Fake-IPv6 in TUN mode)", s => s.EnableIpv6, (s, on) => s.EnableIpv6 = on, true),
             BindToggleCard("\uE711", "屏蔽代理 QUIC (UDP 443)", "Block Proxied QUIC (UDP 443)",

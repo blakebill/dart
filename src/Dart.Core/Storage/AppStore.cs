@@ -401,6 +401,7 @@ public sealed class AppStore {
         s.MixedPort = Fix(s.MixedPort, 7890, s.MixedPort is < 1 or > 65535);
         s.ClashApiPort = Fix(s.ClashApiPort, 9090, s.ClashApiPort is < 1 or > 65535);
         if (s.MixedPort == s.ClashApiPort) (s.MixedPort, s.ClashApiPort, ch) = (7890, 9090, true);
+        s.BindAddress = Norm(s.BindAddress, AC.NormalizeBindAddress(s.BindAddress));
         s.LogLevel = Norm(s.LogLevel, AC.NormalizeLogLevel(s.LogLevel));
         s.DnsStrategy = FixIn(s.DnsStrategy, "prefer_ipv4", "prefer_ipv4", "prefer_ipv6", "ipv4_only", "ipv6_only");
         s.Language = FixIn(s.Language, "zh", "zh", "en");
@@ -461,6 +462,8 @@ public sealed class AppStore {
         Arg(s.MixedPort is < 1 or > 65535, "Mixed proxy port must be between 1 and 65535.");
         Arg(s.ClashApiPort is < 1 or > 65535, "Clash API port must be between 1 and 65535.");
         Arg(s.MixedPort == s.ClashApiPort, "Mixed proxy port and Clash API port cannot be identical.");
+        Arg(!string.IsNullOrWhiteSpace(s.BindAddress) && !AC.IsValidBindAddress(s.BindAddress),
+            "Bind address must be '*' or a valid IPv4/IPv6 address.");
         Arg(!IsValidDnsAddress(s.DnsRemote), "Invalid remote DNS server address.");
         Arg(!IsValidDnsAddress(s.DnsLocal), "Invalid local DNS server address.");
         Arg(!IsHttpUrl(s.TestUrl), "Latency test URL must be an http:// or https:// URL.");

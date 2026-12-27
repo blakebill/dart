@@ -13,13 +13,14 @@ namespace Dart.Core.Runtime;
 public sealed record RunningCoreTopology(
     int Mixed, int Api, bool Tun, string Stack, bool Strict, int Mtu, bool Ipv6,
     bool AutoRoute, bool AutoDetect, bool DnsHijack, string TunDns, string BypassCidrsKey,
-    string MainTopologyKey = "") {
+    string MainTopologyKey = "", bool AllowLan = false, string BindAddress = DefaultBindAddress) {
     public static RunningCoreTopology Capture(AppSettings s) => new(
         s.MixedPort, s.ClashApiPort, s.EnableTun, NormalizeTunStack(s.TunStack), s.TunStrictRoute, NormalizeTunMtu(s.TunMtu),
         s.EnableIpv6 && !s.DnsStrategy.Equals("ipv4_only", IC), s.TunAutoRoute, s.TunAutoDetectInterface, s.TunDnsHijack,
         NormalizeTunDnsMode(s.TunDnsMode),
         s.EnableTun && s.TunAutoRoute && s.TunBypassCidrs.Count > 0 ? string.Join(';', s.TunBypassCidrs) : "",
-        Ccb.ComputeMainConfigTopologyKey(s.MainConfigYaml));
+        Ccb.ComputeMainConfigTopologyKey(s.MainConfigYaml),
+        s.AllowLan, NormalizeBindAddress(s.BindAddress));
 }
 
 public sealed class RuntimeApplyUnknownException(string message, Exception? inner = null)
@@ -334,6 +335,13 @@ public sealed class RuntimeService {
         Interlocked.Increment(ref _livePatchCallCount);
         if (RunningTopology is { } topo) RunningTopology = topo with { Mtu = norm };
         _core.AppendGuiLog($"TUN MTU switched to {norm} (live).");
+    }
+    public async Task PatchLanBindingAsync(bool allowLan, string? rawOrNormalizedBindAddress, CancellationToken ct = default) {
+        var normBind = NormalizeBindAddress(rawOrNormalizedBindAddress);
+        await CA(_api.PatchLanBindingAsync(allowLan, normBind, ct));
+        Interlocked.Increment(ref _livePatchCallCount);
+        if (RunningTopology is { } topo) RunningTopology = topo with { AllowLan = allowLan, BindAddress = normBind };
+        _core.AppendGuiLog($"LAN proxy sharing {(allowLan ? $"enabled ({normBind})" : "disabled")} (live).");
     }
     public bool ConfirmLivePatch(long expectedCoreGen, Func<ConfigInputSnapshot, ConfigInputSnapshot> mutateSingleField) {
         if (_store == null) return false;

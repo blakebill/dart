@@ -28,9 +28,6 @@ public sealed partial class SettingsView : ShellPageBase {
         [("system", "跟随系统", "Use system setting"), ("light", "浅色", "Light"), ("dark", "深色", "Dark")];
     private static readonly (string Key, string Zh, string En)[] SmartModes =
         [("balanced", "均衡选路", "Balanced"), ("latency", "低延迟优先", "Low Latency"), ("stable", "稳定性优先", "Stability First")];
-    private static readonly (string Key, string Zh, string En)[] LogLevelOpts = [
-        ("silent", "静默 (silent)", "Silent"), ("error", "错误 (error)", "Error"), ("warn", "警告 (warn)", "Warning"),
-        ("info", "信息 (info)", "Info"), ("debug", "调试 (debug)", "Debug"), ("trace", "追踪 (trace)", "Trace")];
     private static readonly (string Key, string Zh, string En)[] TunStackOpts =
         [(AppConstants.DefaultTunStack, "用户态（推荐）", "Userspace (Safe)"), ("system", "系统内核（实验性）", "System (Experimental)")];
     private static readonly (string Key, string Zh, string En)[] TunMtuOpts = [
@@ -269,25 +266,6 @@ public sealed partial class SettingsView : ShellPageBase {
             tunBypassBtn.Content = cnt == 0 ? (en ? "Configure..." : "配置绕过...") : (en ? $"{cnt} item(s) · Edit" : $"已设 {cnt} 项 · 编辑");
         });
         OnClickSafe(tunBypassBtn, async () => { if (await AD.ShowTunBypassDialogAsync(XamlRoot, Ctrl)) await RefreshAsync(); });
-        var logCombo = BindCombo(LogLevelOpts, "info", s => AppConstants.NormalizeLogLevel(s.LogLevel),
-            onAsync: lvl => Ctrl.SetLogLevelAsync(lvl), numSized: true);
-        var mainCfgBadge = new BadgeSlot();
-        Button resetMainCfgBtn = LocBtn("Reset", "恢复默认", autoId: "SettingsResetMainConfigButton"),
-               editMainCfgBtn = LocBtn("Edit Main Config", "编辑主配置", autoId: "SettingsEditMainConfigButton");
-        void SyncMainCfgUi(bool en, AppSettings s) {
-            var hasCustom = !string.IsNullOrWhiteSpace(s.MainConfigYaml);
-            mainCfgBadge.Set(hasCustom ? (en ? "Customized" : "已自定义") : (en ? "Default" : "默认"),
-                hasCustom ? "accent" : "neutral");
-            SetVis(resetMainCfgBtn, hasCustom);
-        }
-        _syncValues.Add(s => SyncMainCfgUi(s.Language == "en", s));
-        _locUpdaters.Add(SyncMainCfgUi);
-        OnClickSafe(editMainCfgBtn, async () => {
-            await AD.ShowMainConfigEditorDialogAsync(XamlRoot, Ctrl); await RefreshAsync();
-        });
-        OnClickSafe(resetMainCfgBtn, async () => {
-            if (await AD.ShowResetMainConfigConfirmDialogAsync(XamlRoot, Ctrl)) await RefreshAsync();
-        });
         ToggleSwitch TunToggle(Func<AppSettings, bool> g, Action<AppSettings, bool> a) => MakeToggle(g, a, true, static s => s.EnableTun);
 
         _paneNetwork = VStack(6,
@@ -337,25 +315,14 @@ public sealed partial class SettingsView : ShellPageBase {
                         TunToggle(s => s.TunBypassLan, (s, on) => s.TunBypassLan = on)),
                     RegRow("\uE72E", "自定义 TUN 绕过（网段 / 进程 / 域名）", "Custom TUN Bypass Lists",
                         "添加系统路由级绕过网段、直连绕过进程与 Fake-IP 豁免域名（开启 TUN 时生效）",
-                        "Configure OS-route subnet exclusions, bypassed processes, and Fake-IP exempt domains", tunBypassBtn)), true),
-            BindToggleCard("\uE8A5", "使用精简内置分流规则", "Built-in Rules", "启用内置精简分流规则（国内直连与广告拦截）",
-                "Use built-in China-direct and ad-blocking rules", s => s.UseBuiltinRules, (s, on) => s.UseBuiltinRules = on, true),
-            RegCard("\uE9D5", "内核日志级别", "Core Log Level", "实时切换内核日志级别（无需重启；警告/静默几乎零开销）",
-                "Switch core log verbosity live (no restart; near-zero overhead on warn/silent)", logCombo),
-            RegCard("\uE943", "主配置文件 (YAML)", "Main Configuration (YAML)",
-                "编辑全局参数、嗅探、TUN、自定义 DNS 与前置规则（保存后持久化并自动合并）",
-                "Edit global params, sniffer, TUN, custom DNS, and extra rules (persisted & merged automatically)",
-                HStack(8, mainCfgBadge, resetMainCfgBtn, editMainCfgBtn)));
+                        "Configure OS-route subnet exclusions, bypassed processes, and Fake-IP exempt domains", tunBypassBtn)), true));
         SyncBuiltPaneState(); return _paneNetwork;
     }
     private StackPanel EnsureRoutingPaneBuilt() {
         if (_paneRouting != null) return _paneRouting;
-        var smartRegionsBtn = MakeBtn();
         TextBox testUrlBox = BindTextBox(s => s.TestUrl), dnsRemoteBox = BindTextBox(s => s.DnsRemote),
                 dnsLocalBox = BindTextBox(s => s.DnsLocal);
         Button applyTestUrlBtn = LocBtn("Save", "保存", accent: true), applyDnsBtn = LocBtn("Apply", "应用", accent: true);
-        _locUpdaters.Add((en, s) => smartRegionsBtn.Content = s.SmartRegions.Count == 0
-            ? I18n.T("nodes.allRegions", s.Language) : (en ? $"{s.SmartRegions.Count} regions" : $"已选 {s.SmartRegions.Count} 个地区"));
         var dnsOverrideSwitch = MakeToggle(s => s.EnableDnsOverride, (s, on) => s.EnableDnsOverride = on, true, onToggled: on => {
             dnsRemoteBox.IsEnabled = dnsLocalBox.IsEnabled = applyDnsBtn.IsEnabled = on;
             if (on) _dnsExpander.IsExpanded = true;
@@ -385,7 +352,6 @@ public sealed partial class SettingsView : ShellPageBase {
                 Ctrl.RaiseToast(ex.Message, true);
             } finally { applyDnsBtn.IsEnabled = Ctrl.Store.GetSettings().EnableDnsOverride; }
         };
-        OnClickSafe(smartRegionsBtn, async () => { await AD.ShowSmartRegionsDialogAsync(XamlRoot, Ctrl); await RefreshAsync(); });
         var dnsStratCombo = BindCombo(DnsStrategies, "prefer_ipv4", s => s.DnsStrategy, onAsync: async st => {
             var prev = Ctrl.Store.GetSettings().DnsStrategy;
             Ctrl.Store.UpdateSettings(s => s.DnsStrategy = st);
@@ -402,11 +368,12 @@ public sealed partial class SettingsView : ShellPageBase {
                     "Preferred IPv4 / IPv6 resolution order", dnsStratCombo)), true);
         _paneRouting = VStack(6,
             RegExpander("\uE945", "Smart 智能选路引擎", "Smart Routing Engine", "启发式追踪时延、抖动与连接质量，自适应锁定最优链路",
-                "Tracks latency, jitter, and live health to lock onto optimal routes seamlessly", smartModeCombo, VStackDivided(6,
-                    RegRow("\uE816", "Smart 参与地区范围", "Candidate Regions", "限定 Smart 引擎仅从选定地区中选择节点",
-                        "Restrict Smart selection to chosen regions", smartRegionsBtn),
-                    RegRow("\uEC4A", "延迟探测地址", "Latency Probe URL", "节点延迟探测所使用的测试 URL",
-                        "URL used for node latency probing", HStack(8, testUrlBox, applyTestUrlBtn))), true),
+                "Tracks latency, jitter, and live health to lock onto optimal routes seamlessly", smartModeCombo,
+                RegRow("\uEC4A", "延迟探测地址", "Latency Probe URL", "节点延迟探测所使用的测试 URL",
+                    "URL used for node latency probing", HStack(8, testUrlBox, applyTestUrlBtn)), true),
+            BindToggleCard("\uE8A5", I18n.T("settings.builtinRules", "zh"), I18n.T("settings.builtinRules", "en"),
+                I18n.T("settings.builtinRulesDesc", "zh"), I18n.T("settings.builtinRulesDesc", "en"),
+                s => s.UseBuiltinRules, (s, on) => s.UseBuiltinRules = on, true),
             BindToggleCard("\uE72E", "使用配置文件 DNS 与 Hosts 映射", "Use Profile DNS & Hosts",
                 "保留订阅 hosts 映射，仅让节点关联域名与内网后缀走订阅私有 DNS",
                 "Keep profile hosts mappings and route only node domains & private suffixes via profile DNS",
@@ -416,9 +383,26 @@ public sealed partial class SettingsView : ShellPageBase {
     private StackPanel EnsureAboutPaneBuilt() {
         if (_paneAbout != null) return _paneAbout;
         (_appUpdater, _coreVerText) = (_appUpdater ?? new(Ctrl.Updates), Txt(size: 12.5, subtle: true));
+        var mainCfgBadge = new BadgeSlot();
         Button coreManageBtn = LocBtn("Manage Core", "管理内核", autoId: "SettingsCoreManageButton"),
+               resetMainCfgBtn = LocBtn("Reset", "恢复默认", autoId: "SettingsResetMainConfigButton"),
+               editMainCfgBtn = LocBtn("Edit Main Config", "编辑主配置", autoId: "SettingsEditMainConfigButton"),
                geoManageBtn = LocBtn("Manage Data", "管理数据", autoId: "SettingsGeoManageButton"),
                whatsNewBtn = LocBtn("What's New", "更新日志");
+        void SyncMainCfgUi(bool en, AppSettings s) {
+            var hasCustom = !string.IsNullOrWhiteSpace(s.MainConfigYaml);
+            mainCfgBadge.Set(hasCustom ? (en ? "Customized" : "已自定义") : (en ? "Default" : "默认"),
+                hasCustom ? "accent" : "neutral");
+            SetVis(resetMainCfgBtn, hasCustom);
+        }
+        _syncValues.Add(s => SyncMainCfgUi(s.Language == "en", s));
+        _locUpdaters.Add(SyncMainCfgUi);
+        OnClickSafe(editMainCfgBtn, async () => {
+            await AD.ShowMainConfigEditorDialogAsync(XamlRoot, Ctrl); await RefreshAsync();
+        });
+        OnClickSafe(resetMainCfgBtn, async () => {
+            if (await AD.ShowResetMainConfigConfirmDialogAsync(XamlRoot, Ctrl)) await RefreshAsync();
+        });
         var checkUpdateLbl = new TextBlock { FontSize = 12.5 };
         (_checkUpdateRing, _checkUpdateBtn) = (MakeProgressRing(14), Id(MakeBtn(), "SettingsCheckUpdateButton"));
         _checkUpdateBtn.Content = HStack(6, _checkUpdateRing, checkUpdateLbl);
@@ -443,6 +427,10 @@ public sealed partial class SettingsView : ShellPageBase {
         _paneAbout = VStack(6,
             RegCard("\uE950", "内核版本与管理", "Core Version & Management", "查看当前 Fletch 内核版本与状态，或独立在线更新内核",
                 "Check Fletch Core version and status, or update Fletch Core independently", HStack(10, _coreVerText, coreManageBtn)),
+            RegCard("\uE943", "主配置文件 (YAML)", "Main Configuration (YAML)",
+                "编辑全局参数、嗅探、TUN、自定义 DNS 与前置规则（保存后持久化并自动合并）",
+                "Edit global params, sniffer, TUN, custom DNS, and extra rules (persisted & merged automatically)",
+                HStack(8, mainCfgBadge, resetMainCfgBtn, editMainCfgBtn)),
             RegCard("\uE774", "GeoIP / Geosite 规则数据", "GeoData & Rule Index", "查看与更新统一规则索引 fletch.fgd（GeoIP / GeoSite / Country / ASN）",
                 "View and update unified rule index fletch.fgd (GeoIP, GeoSite, Country & ASN)", geoManageBtn),
             RegCard("\uE946", "应用版本与在线更新", "App Version & Updates", "查看当前应用版本、本版更新日志并检查在线更新",
@@ -569,7 +557,7 @@ public sealed partial class SettingsView : ShellPageBase {
     private void ApplyLocalizedLabels(AppSettings s) {
         var en = s.Language == "en";
         _syncCatBar([en ? "General & Startup" : "常规与启动", en ? "Network & Ports" : "网络与端口",
-            en ? "Smart & DNS" : "智能选路与 DNS", en ? "Core & About" : "内核与关于"], _activeCat);
+            I18n.T("settings.catRouting", s.Language), en ? "Core & About" : "内核与关于"], _activeCat);
         foreach (var update in _locUpdaters) update(en, s);
     }
     private void UpdateTunSummaryBadge(AppSettings s) {

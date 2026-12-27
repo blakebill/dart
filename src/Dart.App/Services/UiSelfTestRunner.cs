@@ -76,8 +76,8 @@ internal static class UiSelfTestRunner {
 
         await RunCheckAsync("lifecycle.all_pages", async () => {
             (string NavArg, string Tab, string Zh)[] routes = [
-                ("dashboard", "dashboard", "控制台"), ("nodes", "nodes", "代理与策略"), ("groups", "nodes", "代理与策略"),
-                ("subs", "subs", "节点管理"), ("rules", "rules", "分流规则"), ("conns", "conns", "实时连接"),
+                ("dashboard", "dashboard", "控制台"), ("nodes", "nodes", "节点与策略"), ("groups", "nodes", "节点与策略"),
+                ("subs", "subs", "配置与订阅"), ("rules", "rules", "分流规则"), ("conns", "conns", "实时连接"),
                 ("dns", "dns", "DNS 记录"), ("logs", "logs", "运行日志"), ("tools", "tools", "诊断工具"), ("settings", "settings", "设置")
             ];
             foreach (var (navArg, expectedTab, expectedTitle) in routes) {
@@ -310,7 +310,7 @@ internal static class UiSelfTestRunner {
                     $"{lang} nav mismatch: {win.CurrentNavDashboardLabel}/{win.CurrentNavLogsLabel}/{win.CurrentNavSettingsLabel}");
             }
             (string Tab, string Title)[] enTabs =
-                [("dashboard", "Home"), ("nodes", "Proxies & Groups"), ("logs", "Logs"), ("settings", "Settings")];
+                [("dashboard", "Home"), ("nodes", "Nodes & Groups"), ("subs", "Profiles"), ("logs", "Logs"), ("settings", "Settings")];
             var ms = metrics["i18n.roundTripMs"] = await MeasureAsync(async () => {
                 await ApplyAndVerifyNavAsync("en", "Home", "Logs", "Settings");
                 foreach (var (tab, title) in enTabs) {

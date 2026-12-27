@@ -222,14 +222,14 @@ public sealed partial class DashboardView : ShellPageBase {
         var leftT2 = MakePanel(VStack(8, _leftT2Header, _leftT2SeriesRow, _chartSubPanel));
         (_kpiConnsLink, _kpiNodesLink) = (NavLink("conns", 16, new(0), true), NavLink("nodes", 16, new(0), true));
         (_kpiConnsLink.Content, _kpiNodesLink.Content) = (_kpiConnsText, _kpiNodesText);
-        TextBlock connsLbl = LocTxt("dash.activeConns"), nodesLbl = LocTxt(null, "Available Nodes", "可用节点");
+        TextBlock connsLbl = LocTxt("dash.activeConns"), nodesLbl = LocTxt("dash.availableNodes");
         AutomationProperties.SetLabeledBy(_kpiConnsLink, connsLbl); AutomationProperties.SetLabeledBy(_kpiNodesLink, nodesLbl);
         static Border KpiBox(UIElement lbl, UIElement val) => MakeSubPanel(VStack(2, lbl, val), new(9, 6, 9, 6));
         _kpiQualityBox = KpiBox(LocTxt("dash.netQuality"), _kpiQualityBadge);
         _kpiQualityBox.MinWidth = 88;
         var rightT2 = MakePanel(VStack(8,
-            Cols("1*,Auto", 0, LocTxt(null, "Active Subscription", "当前订阅与运行状态", true),
-                LocLink("subs", null, "Node Management", "节点管理")),
+            Cols("1*,Auto", 0, LocTxt("profile.active", header: true),
+                LocLink("subs", "profile.manage")),
             MakeSubPanel(_activeSubBox, new(12, 8, 12, 8)),
             Cols("0.85*,1*,Auto", 8, KpiBox(connsLbl, _kpiConnsLink), KpiBox(nodesLbl, _kpiNodesLink), _kpiQualityBox)));
         var leftT3 = MakePanel(VStack(8, LocTxt("dash.quickActions", header: true), BuildQuickActionsGrid()));
@@ -935,8 +935,9 @@ public sealed partial class DashboardView : ShellPageBase {
             activeSub?.Name, activeSub?.NodeCount, subUsed, subTotal, activeSub?.UserInfo?.Expire, activeSub?.UpdatedAt, telemetryHash);
         if (hash == _lastActiveSubHash && _activeSubBox.Children.Count > 0) return;
         _lastActiveSubHash = hash; _activeSubBox.Children.Clear();
+        var lang = en ? "en" : "zh";
         if (activeSub == null && customCount > 0) {
-            AddTo(_activeSubBox, Cols("*,Auto", 8, Txt(en ? "Local Nodes" : "本地节点", 14, semi: true, ellipsis: true),
+            AddTo(_activeSubBox, Cols("*,Auto", 8, Txt(I18n.T("profile.localOnly", lang), 14, semi: true, ellipsis: true),
                 MakeBadge(en ? $"{customCount} nodes" : $"{customCount} 节点", "indigo")),
                 Txt(en ? "Running with local nodes" : "当前使用本地节点运行", 12, subtle: true, wrap: true));
             AppendKernelTelemetrySummary(si, hh, hp, en);
@@ -945,11 +946,11 @@ public sealed partial class DashboardView : ShellPageBase {
         if (activeSub == null) {
             _activeSubBox.Children.Add(MakeEmptyActionPanel(null,
                 subs.Count > 0
-                    ? (en ? "Remote subscription is disabled. Enable a subscription or add local nodes."
-                          : "远程订阅已停用，请前往「节点管理」重新启用订阅或添加本地节点。")
-                    : (en ? "No nodes configured yet. Add local nodes or import a remote subscription."
-                          : "尚未添加节点，请前往「节点管理」添加本地节点或导入远程订阅。"),
-                en ? "Open Node Management" : "前往节点管理", () => Shell.NavigateToTab("subs"), framed: false));
+                    ? (en ? "No active profile. Enable a profile or add local nodes in Profiles."
+                          : "当前未启用配置，请前往「配置与订阅」启用订阅或添加本地节点。")
+                    : (en ? "No profiles configured yet. Add local nodes or import a subscription in Profiles."
+                          : "尚未添加配置，请前往「配置与订阅」添加本地节点或导入远程订阅。"),
+                I18n.T("profile.manage", lang), () => Shell.NavigateToTab("subs"), framed: false));
             return;
         }
         _activeSubBox.Children.Add(Cols("*,Auto", 8, Txt(activeSub.Name, 14, semi: true, ellipsis: true),

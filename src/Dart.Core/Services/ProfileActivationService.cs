@@ -96,8 +96,42 @@ public sealed class ProfileActivationService : MutationServiceBase {
     }
 
     public HydratedSubscription? GetEffectiveActiveProfile() {
-        var snap = _store.CaptureConfigBuildSnapshot();
+        var snap = _store.CaptureActiveProfileSnapshot();
         return BuildEffectiveProfile(snap.ActiveSub, snap.EnabledCustomNodes);
+    }
+
+    internal static HashSet<string> ResolveEffectiveCustomNodeNames(
+        IReadOnlyList<string> baseNodeNames, IReadOnlyList<(string Id, string BaseName)> enabledCustom) {
+        var cap = enabledCustom.Count + baseNodeNames.Count;
+        HashSet<string> used = new(cap, ScOrd);
+        Dictionary<string, int> nextSfx = new(ScOrd);
+        foreach (var bn in baseNodeNames) {
+            if (used.Contains(bn) || Ccb.ReservedNodeNamesIgnoreCase.Contains(bn))
+                _ = Ccb.AllocateUniqueNodeName(bn, used, nextSfx);
+            else {
+                used.Add(bn);
+                nextSfx.TryAdd(bn, 2);
+            }
+        }
+        var customNames = new HashSet<string>(enabledCustom.Count, ScOrd);
+        foreach (var (id, baseName) in enabledCustom) {
+            var effName = Ccb.AllocateUniqueNodeName(baseName, used, nextSfx);
+            if (HasText(id)) customNames.Add(effName);
+        }
+        return customNames;
+    }
+
+    internal bool IsActiveProfileLocalNodeTakeover(string? selectedNode) {
+        if (Blank(selectedNode) || Ccb.ReservedNodeNamesIgnoreCase.Contains(selectedNode!)) return false;
+        var (hasRules, subNodeNames, enabledCustom) = _store.CaptureActiveProfileTakeoverInputs();
+        if (!hasRules || subNodeNames == null || enabledCustom == null) return false;
+        return ResolveEffectiveCustomNodeNames(subNodeNames, enabledCustom).Contains(selectedNode!);
+    }
+
+    internal HashSet<string>? GetActiveProfileTakeoverCustomNodeNames() {
+        var (hasRules, subNodeNames, enabledCustom) = _store.CaptureActiveProfileTakeoverInputs();
+        if (!hasRules || subNodeNames == null || enabledCustom == null) return null;
+        return ResolveEffectiveCustomNodeNames(subNodeNames, enabledCustom);
     }
 
     public BuiltCoreConfig BuildConfigCore(

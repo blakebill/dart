@@ -27,7 +27,8 @@ using W32 = Dart.Core.SystemIntegration.Win32Native;
 namespace Dart.App.Dialogs;
 
 internal sealed partial class RawProfileEditorWindow : Window {
-    private const int MaxPoolRows = 80, HChunkStride = 160, MaxUndoDepth = 64, LiveValidationDebounceMs = 300;
+    private const int MaxPoolRows = 80, HChunkStride = 160, MaxUndoDepth = 64, LiveValidationDebounceMs = 300,
+        MaxHighlightedLineLength = 1024, MaxInlineRunsPerRow = 16;
     private const double RowHeight = 20.0, TextPadX = 8.0;
     private static readonly FontFamily EditorFont = new("Consolas, Microsoft YaHei UI");
     private static readonly ConcurrentDictionary<nint, RawProfileEditorWindow> ActiveWindows = new();
@@ -43,7 +44,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
         public string Text = "";
         public void SetSlice(
             string? r, int a, int st, int en, string t,
-            List<YamlTokenSpan> tokenScratch, SolidColorBrush[] tokenBrushes) {
+            List<YamlTokenSpan> tokens, SolidColorBrush[] tokenBrushes) {
             var changed = !string.Equals(Text, t, StringComparison.Ordinal)
                 || !ReferenceEquals(LineRef, r) || Start != st || End != en;
             (LineRef, AnchorCol, Start, End, Text) = (r, a, st, en, t);
@@ -53,14 +54,19 @@ internal sealed partial class RawProfileEditorWindow : Window {
                 if (inlines.Count > 0) inlines.Clear();
                 return;
             }
-            YamlEditorSupport.TokenizeSlice(r, st, en, t, tokenScratch);
-            var count = tokenScratch.Count;
+            var count = tokens.Count;
+            if (count == 0) {
+                if (inlines.Count > 0) inlines.Clear();
+                return;
+            }
             while (_runPool.Count < count) _runPool.Add(new Run());
+            var tSpan = t.AsSpan();
             for (var i = 0; i < count; i++) {
-                var tok = tokenScratch[i];
+                var tok = tokens[i];
                 var run = _runPool[i];
-                var seg = tok.Start == 0 && tok.Length == t.Length ? t : t.Substring(tok.Start, tok.Length);
-                if (!string.Equals(run.Text, seg, StringComparison.Ordinal)) run.Text = seg;
+                var segSpan = tSpan.Slice(tok.Start, tok.Length);
+                if (!run.Text.AsSpan().SequenceEqual(segSpan))
+                    run.Text = tok.Start == 0 && tok.Length == t.Length ? t : t.Substring(tok.Start, tok.Length);
                 var brush = tokenBrushes[(int)tok.Kind];
                 if (!ReferenceEquals(run.Foreground, brush)) run.Foreground = brush;
             }
@@ -102,7 +108,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
     private YamlDiagnostic? _activeDiag;
     private bool _ownerDisabled, _closing, _saving, _suppressBars, _suppressProxyText;
     private bool _imeComposing, _editorFocused, _windowActive = true, _caretBlinkOn = true, _dragging, _hadSelection, _xamlRootSub;
-    private int _topLine, _leftCol, _maxCols, _docVersion = 1, _visRows = 24, _visCols = 96, _sliceCols = 300;
+    private int _topLine, _leftCol, _maxCols, _docVersion = 1, _visRows = 24, _visCols = 96, _sliceCols = 300, _renderedErrRow = -1;
     private double _codeHostW = 780, _codeHostH = 480, _charPx = 6.87, _cachedCaretStripX = -1000, _lastMeasuredWidth;
     private double _wheelAccV, _wheelAccH, _lastRasterScale = -1;
     private (int Top, int Anchor, int DocVer, int SliceCols) _rendered = (-1, -1, -1, -1);
@@ -482,6 +488,30 @@ internal sealed partial class RawProfileEditorWindow : Window {
             if (pos != st.Pos) (bar.Value, st.Pos) = (pos, pos);
         } finally { _suppressBars = false; }
     }
+    private static void CoalesceWhitespaceRuns(string text, List<YamlTokenSpan> tokens) {
+        if (tokens.Count <= 1) return;
+        var span = text.AsSpan();
+        var write = 0;
+        for (var i = 0; i < tokens.Count; i++) {
+            var cur = tokens[i];
+            if (write > 0) {
+                var prev = tokens[write - 1];
+                if (prev.Start + prev.Length == cur.Start) {
+                    if (prev.Kind == cur.Kind || (cur.Kind == YamlTokenKind.Plain && span.Slice(cur.Start, cur.Length).IsWhiteSpace())) {
+                        tokens[write - 1] = new(prev.Start, prev.Length + cur.Length, prev.Kind);
+                        continue;
+                    }
+                    if (prev.Kind == YamlTokenKind.Plain && span.Slice(prev.Start, prev.Length).IsWhiteSpace()) {
+                        tokens[write - 1] = new(prev.Start, prev.Length + cur.Length, cur.Kind);
+                        continue;
+                    }
+                }
+            }
+            tokens[write++] = cur;
+        }
+        if (write < tokens.Count) tokens.RemoveRange(write, tokens.Count - write);
+    }
+
     private void RenderViewport(bool force = false) {
         EnsureRealizedRows(_visRows);
         int maxTop = Max(0, _lines.Count - _visRows), maxLeft = Max(0, _maxCols - _visCols + 8);
@@ -495,15 +525,36 @@ internal sealed partial class RawProfileEditorWindow : Window {
         if (topCh)
             for (var r = 0; r < _visRows; r++) _slots[r].Gutter.Text = _topLine + r < _lines.Count ? $"{_topLine + r + 1}" : "";
         if (sliceCh) {
-            string? prevLine = null; (int S, int E, string T) prevRes = default;
+            string? prevLine = null; (int S, int E, string T) prevRes = default; var prevTokenized = false;
             for (var r = 0; r < _visRows; r++) {
                 var slot = _slots[r]; var idx = _topLine + r;
-                if (idx >= _lines.Count) { slot.SetSlice(null, anchorCol, 0, 0, "", _tokenScratch, _tokenBrushes); continue; }
+                if (idx >= _lines.Count) {
+                    _tokenScratch.Clear();
+                    slot.SetSlice(null, anchorCol, 0, 0, "", _tokenScratch, _tokenBrushes);
+                    continue;
+                }
                 var line = _lines[idx];
-                if (!colsCh && ReferenceEquals(slot.LineRef, line) && slot.AnchorCol == anchorCol)
-                    (prevLine, prevRes) = (line, (slot.Start, slot.End, slot.Text));
-                else {
-                    var res = prevLine != null && ReferenceEquals(line, prevLine) ? prevRes : SliceLine(line, anchorCol, _sliceCols);
+                if (!colsCh && ReferenceEquals(slot.LineRef, line) && slot.AnchorCol == anchorCol) {
+                    if (!ReferenceEquals(line, prevLine)) (prevLine, prevRes, prevTokenized) = (line, (slot.Start, slot.End, slot.Text), false);
+                } else {
+                    var sameAsPrev = prevLine != null && ReferenceEquals(line, prevLine);
+                    var res = sameAsPrev ? prevRes : SliceLine(line, anchorCol, _sliceCols);
+                    if (!sameAsPrev || !prevTokenized) {
+                        if (res.Item3.Length == 0) {
+                            _tokenScratch.Clear();
+                        } else if (line.Length > MaxHighlightedLineLength) {
+                            _tokenScratch.Clear();
+                            _tokenScratch.Add(new(0, res.Item3.Length, YamlTokenKind.Plain));
+                        } else {
+                            YamlEditorSupport.TokenizeSlice(line, res.Item1, res.Item2, res.Item3, _tokenScratch);
+                            CoalesceWhitespaceRuns(res.Item3, _tokenScratch);
+                            if (_tokenScratch.Count > MaxInlineRunsPerRow) {
+                                _tokenScratch.Clear();
+                                _tokenScratch.Add(new(0, res.Item3.Length, YamlTokenKind.Plain));
+                            }
+                        }
+                        prevTokenized = true;
+                    }
                     slot.SetSlice(line, anchorCol, res.Item1, res.Item2, res.Item3, _tokenScratch, _tokenBrushes);
                     (prevLine, prevRes) = (line, res);
                 }
@@ -787,9 +838,9 @@ internal sealed partial class RawProfileEditorWindow : Window {
         try {
             await Task.Delay(LiveValidationDebounceMs, ct);
             if (_closing || ct.IsCancellationRequested || version != _docVersion) return;
-            var snapshot = ReadNormalizedText();
+            var lineCopy = _lines.ToArray();
             var diag = await Task.Run(
-                () => YamlEditorSupport.ValidateYaml(snapshot, _isEn, _allowNonYamlSubscription, ct), ct);
+                () => YamlEditorSupport.ValidateYaml(string.Join('\n', lineCopy), _isEn, _allowNonYamlSubscription, ct), ct);
             if (_closing || ct.IsCancellationRequested || version != _docVersion) return;
             ApplyDiagnostic(diag);
         } catch (OperationCanceledException) { } catch { }
@@ -813,23 +864,26 @@ internal sealed partial class RawProfileEditorWindow : Window {
 
     private void UpdateErrorMarkerVisuals() {
         var errLine = _activeDiag is { HasLocation: true } d ? d.Line - 1 : -1;
-        for (var r = 0; r < _visRows && r < _slots.Count; r++) {
-            var isErr = errLine >= 0 && _topLine + r == errLine;
-            var targetFg = isErr ? _errTextBrush : _subtleBrush;
-            if (!ReferenceEquals(_slots[r].Gutter.Foreground, targetFg))
-                _slots[r].Gutter.Foreground = targetFg;
-        }
-        var errRow = errLine - _topLine;
-        var visible = errLine >= 0 && errLine < _lines.Count && errRow >= 0 && errRow < _visRows;
+        var errRow = errLine >= 0 && errLine < _lines.Count ? errLine - _topLine : -1;
+        var visible = errRow >= 0 && errRow < _visRows;
+        if (!visible && _renderedErrRow < 0) return;
+        if (_renderedErrRow >= 0 && _renderedErrRow < _slots.Count && _renderedErrRow != (visible ? errRow : -1))
+            _slots[_renderedErrRow].Gutter.Foreground = _subtleBrush;
         if (!visible) {
+            _renderedErrRow = -1;
             _gutterErrBg.Visibility = _gutterErrDot.Visibility = _errLineHighlight.Visibility = Collapsed;
             return;
         }
-        var topY = errRow * RowHeight;
-        Canvas.SetTop(_gutterErrBg, topY);
-        Canvas.SetTop(_gutterErrDot, topY + (RowHeight - 6.0) * 0.5);
-        _errLineHighlight.Margin = new(0, topY, 0, 0);
-        _gutterErrBg.Visibility = _gutterErrDot.Visibility = _errLineHighlight.Visibility = Visibility.Visible;
+        if (errRow < _slots.Count && !ReferenceEquals(_slots[errRow].Gutter.Foreground, _errTextBrush))
+            _slots[errRow].Gutter.Foreground = _errTextBrush;
+        if (_renderedErrRow != errRow) {
+            var topY = errRow * RowHeight;
+            Canvas.SetTop(_gutterErrBg, topY);
+            Canvas.SetTop(_gutterErrDot, topY + (RowHeight - 6.0) * 0.5);
+            _errLineHighlight.Margin = new(0, topY, 0, 0);
+            _gutterErrBg.Visibility = _gutterErrDot.Visibility = _errLineHighlight.Visibility = Visibility.Visible;
+            _renderedErrRow = errRow;
+        }
     }
 
     private void OnGutterPointerPressed(object sender, PointerRoutedEventArgs e) {

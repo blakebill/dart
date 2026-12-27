@@ -92,6 +92,8 @@ public static class YamlEditorSupport {
         }
     }
 
+    [ThreadStatic] private static List<YamlTokenSpan>? t_fullTokenScratch;
+
     public static void TokenizeSlice(
         string? fullLine, int startChar, int endChar, string sliceText, List<YamlTokenSpan> output) {
         output.Clear();
@@ -105,11 +107,15 @@ public static class YamlEditorSupport {
             TokenizeLine(sliceText.AsSpan(), output);
             return;
         }
-        List<YamlTokenSpan> fullTokens = new(16);
+        var fullTokens = t_fullTokenScratch ??= new List<YamlTokenSpan>(64);
         TokenizeLine(fullLine.AsSpan(), fullTokens);
-        foreach (var tok in fullTokens) {
+        for (var i = 0; i < fullTokens.Count; i++) {
+            var tok = fullTokens[i];
+            var tokEnd = tok.Start + tok.Length;
+            if (tokEnd <= startChar) continue;
+            if (tok.Start >= endChar) break;
             var s = Math.Max(tok.Start, startChar);
-            var e = Math.Min(tok.Start + tok.Length, endChar);
+            var e = Math.Min(tokEnd, endChar);
             if (e > s) AddSpan(output, s - startChar, e - s, tok.Kind);
         }
     }

@@ -4427,6 +4427,316 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         }
     }
 
+    [Fact]
+    public void ProfileActivation_GetEffectiveActiveProfile_SkipsCustomRuleSetDiskReads()
+    {
+        var caseDir = Path.Combine(_tempDir, "profile-snap-no-crs");
+        using var ctrl = new DartController(caseDir);
+        var store = ctrl.Store;
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-snap",
+            Name = "Snap Profile",
+            Format = "clash",
+            Nodes =
+            [
+                new ProxyNode { Name = "HK-01", Type = "ss", Server = "hk1.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw1" },
+                new ProxyNode { Name = "JP-01", Type = "ss", Server = "jp1.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw2" }
+            ],
+            ClashRules = ["DOMAIN-SUFFIX,example.com,PROXY", "MATCH,PROXY"]
+        }, makeActiveIfNone: true);
+
+        store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "cn-1",
+            Enabled = true,
+            Node = new ProxyNode { Name = "Local-VPS", Type = "socks5", Server = "127.0.0.1", Port = 1080 }
+        });
+
+        for (var i = 0; i < 3; i++)
+        {
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = $"crs-{i}",
+                Name = $"RuleSet-{i}",
+                Url = $"https://rules.example.com/set-{i}.txt",
+                Enabled = true,
+                Target = "proxy",
+                Rules = Enumerable.Range(0, 200).Select(j => $"DOMAIN-SUFFIX,r{i}-{j}.example.org,PROXY").ToList()
+            });
+        }
+
+        // Warm cache: GetEffectiveActiveProfile reads zero custom rule-set files and pins zero files
+        Assert.True(store.HasCachedProfile);
+        var readsBefore = store.RemoteRuleSetReadCountForTest;
+        int pinnedDuringHydrate = -1;
+        store.AfterSnapshotLockBeforeHydrateHookForTest = () => pinnedDuringHydrate = store.PinnedSnapshotFileCount;
+        try
+        {
+            var effective = ctrl.GetEffectiveActiveProfile();
+            Assert.NotNull(effective);
+            Assert.Equal("sub-snap", effective!.Id);
+            Assert.Equal(3, effective.Nodes.Count);
+            Assert.Equal("Local-VPS", effective.Nodes[0].Name);
+            Assert.Equal(0, pinnedDuringHydrate);
+        }
+        finally
+        {
+            store.AfterSnapshotLockBeforeHydrateHookForTest = null;
+        }
+        Assert.Equal(readsBefore, store.RemoteRuleSetReadCountForTest);
+
+        // Cold cache: hydrates subscription from disk, still reads zero custom rule-set files
+        store.TrimMemoryCache();
+        Assert.False(store.HasCachedProfile);
+        var coldEffective = ctrl.GetEffectiveActiveProfile();
+        Assert.NotNull(coldEffective);
+        Assert.Equal(3, coldEffective!.Nodes.Count);
+        Assert.Equal(readsBefore, store.RemoteRuleSetReadCountForTest);
+        Assert.True(store.HasCachedProfile);
+
+        // Full config build snapshot still reads all 3 enabled custom rule-set files
+        var fullSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(3, fullSnap.EnabledCustomRuleSets.Count);
+        Assert.Equal(readsBefore + 3, store.RemoteRuleSetReadCountForTest);
+    }
+
+    [Fact]
+    public void AppStore_TargetedProjections_AvoidFullSubscriptionCloningAndPreserveIsolation()
+    {
+        var caseDir = Path.Combine(_tempDir, "targeted-projections");
+        var store = new AppStore(caseDir);
+
+        Assert.Empty(store.GetSubscriptionPolicyGroups(null));
+        Assert.Empty(store.GetSubscriptionPolicyGroups("   "));
+        Assert.Empty(store.GetSubscriptionPolicyGroups("missing"));
+        Assert.Equal(0, store.GetSubscriptionRuleCount(null));
+        Assert.Equal(0, store.GetSubscriptionRuleCount("missing"));
+        Assert.False(store.HasActiveSubscriptionClashRules());
+
+        var nodes = Enumerable.Range(0, 100)
+            .Select(static i => new ProxyNode
+            {
+                Name = $"Node-{i:D3}",
+                Type = "ss",
+                Server = $"n{i}.example.com",
+                Port = 8388,
+                Cipher = "aes-256-gcm",
+                Password = $"pw-{i}"
+            })
+            .ToList();
+        var rules = Enumerable.Range(0, 1_000)
+            .Select(static i => $"DOMAIN-SUFFIX,rule{i:D4}.example.com,Main")
+            .ToList();
+        List<PolicyGroup> groups =
+        [
+            new PolicyGroup { Name = "Main", Type = "select", Members = ["DIRECT", "Node-000", "Node-001"], Default = "Node-000" },
+            new PolicyGroup { Name = "Media", Type = "select", Members = ["Main", "Node-002"], Default = "Main" }
+        ];
+
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-proj",
+            Name = "Projection Profile",
+            Format = "clash",
+            Nodes = nodes,
+            PolicyGroups = groups,
+            ClashRules = rules
+        }, makeActiveIfNone: true);
+
+        Assert.True(store.HasCachedProfile);
+
+        // Warm cache: targeted projections do NOT clone full HydratedSubscription
+        var clonesBefore = store.SubscriptionCacheCloneCountForTest;
+        var pgAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+        var projectedGroups = store.GetSubscriptionPolicyGroups("sub-proj");
+        var pgAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - pgAlloc0);
+
+        var rcAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+        var projectedCount = store.GetSubscriptionRuleCount("sub-proj");
+        var rcAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - rcAlloc0);
+
+        var hasRulesAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+        var hasRules = store.HasActiveSubscriptionClashRules();
+        var hasRulesAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - hasRulesAlloc0);
+
+        Assert.Equal(clonesBefore, store.SubscriptionCacheCloneCountForTest);
+        Assert.Equal(2, projectedGroups.Count);
+        Assert.Equal("Main", projectedGroups[0].Name);
+        Assert.Equal(1_000, projectedCount);
+        Assert.True(hasRules);
+
+        // Mutating returned PolicyGroups must not mutate the cached profile
+        projectedGroups[0].Name = "MUTATED";
+        projectedGroups[0].Members.Add("INJECTED");
+        projectedGroups.Clear();
+        var projectedGroupsAgain = store.GetSubscriptionPolicyGroups("sub-proj");
+        Assert.Equal(2, projectedGroupsAgain.Count);
+        Assert.Equal("Main", projectedGroupsAgain[0].Name);
+        Assert.DoesNotContain("INJECTED", projectedGroupsAgain[0].Members);
+
+        // Compare against GetSubscription full clone
+        var fullCloneAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+        var fullSub = store.GetSubscription("sub-proj");
+        var fullCloneAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - fullCloneAlloc0);
+        Assert.NotNull(fullSub);
+        Assert.Equal(clonesBefore + 1, store.SubscriptionCacheCloneCountForTest);
+        Assert.True(rcAlloc < 512, $"Expected near-zero allocation for cached GetSubscriptionRuleCount, got {rcAlloc}B.");
+        Assert.True(hasRulesAlloc < 512, $"Expected near-zero allocation for cached HasActiveSubscriptionClashRules, got {hasRulesAlloc}B.");
+        Assert.True(pgAlloc < fullCloneAlloc / 5, $"Expected GetSubscriptionPolicyGroups ({pgAlloc}B) << GetSubscription ({fullCloneAlloc}B).");
+
+        // Cold cache: hydrates from disk and populates cache without extra full-subscription cache clone
+        store.TrimMemoryCache();
+        Assert.False(store.HasCachedProfile);
+        var clonesBeforeCold = store.SubscriptionCacheCloneCountForTest;
+        Assert.Equal(1_000, store.GetSubscriptionRuleCount("sub-proj"));
+        Assert.True(store.HasCachedProfile);
+        Assert.Equal(clonesBeforeCold, store.SubscriptionCacheCloneCountForTest);
+
+        store.TrimMemoryCache();
+        Assert.False(store.HasCachedProfile);
+        var coldGroups = store.GetSubscriptionPolicyGroups("sub-proj");
+        Assert.Equal(2, coldGroups.Count);
+        Assert.True(store.HasCachedProfile);
+        Assert.Equal(clonesBeforeCold, store.SubscriptionCacheCloneCountForTest);
+
+        store.TrimMemoryCache();
+        Assert.False(store.HasCachedProfile);
+        Assert.True(store.HasActiveSubscriptionClashRules());
+        Assert.True(store.HasCachedProfile);
+        Assert.Equal(clonesBeforeCold, store.SubscriptionCacheCloneCountForTest);
+    }
+
+    [Fact]
+    public void DartController_IsLocalNodeTakeoverActive_MatchesEffectiveProfileWithoutCloningOrRuleSetReads()
+    {
+        var caseDir = Path.Combine(_tempDir, "takeover-parity");
+        using var ctrl = new DartController(caseDir);
+        var store = ctrl.Store;
+
+        bool LegacyTakeover()
+        {
+            if (string.IsNullOrWhiteSpace(store.ActiveSubId) || store.GetSettings().UseBuiltinRules)
+                return false;
+            var p = ctrl.GetEffectiveActiveProfile();
+            var sel = store.SelectedNode;
+            return p is { ClashRules.Count: > 0 } && !string.IsNullOrWhiteSpace(sel)
+                && p.Nodes.Any(n => n != null && !string.IsNullOrEmpty(n.CustomNodeId) && string.Equals(n.Name, sel, StringComparison.Ordinal));
+        }
+
+        // 1. Empty profile
+        Assert.False(ctrl.IsLocalNodeTakeoverActive());
+        Assert.Equal(LegacyTakeover(), ctrl.IsLocalNodeTakeoverActive());
+
+        // 2. Custom-only profile (no active subscription)
+        store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "cn-only",
+            Enabled = true,
+            Node = new ProxyNode { Name = "Home-Socks", Type = "socks5", Server = "127.0.0.1", Port = 1080 }
+        });
+        store.SelectedNode = "Home-Socks";
+        Assert.False(ctrl.IsLocalNodeTakeoverActive());
+        Assert.Equal(LegacyTakeover(), ctrl.IsLocalNodeTakeoverActive());
+
+        // 3. Active subscription with 0 Clash rules
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-no-rules",
+            Name = "No Rules",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "ss", Server = "hk1.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }],
+            ClashRules = []
+        }, makeActiveIfNone: true);
+        store.SelectedNode = "Home-Socks";
+        Assert.False(ctrl.IsLocalNodeTakeoverActive());
+        Assert.Equal(LegacyTakeover(), ctrl.IsLocalNodeTakeoverActive());
+
+        // 4. Active subscription with Clash rules + enabled custom rule set + duplicate-name custom node
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-takeover",
+            Name = "Large Ruleset",
+            Url = "https://rules.example.com/takeover.txt",
+            Enabled = true,
+            Target = "proxy",
+            Rules = Enumerable.Range(0, 100).Select(i => $"DOMAIN-SUFFIX,t{i}.example.com,PROXY").ToList()
+        });
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-rules",
+            Name = "With Rules",
+            Format = "clash",
+            Nodes =
+            [
+                new ProxyNode { Name = "HK-01", Type = "ss", Server = "hk1.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw1" },
+                new ProxyNode { Name = "JP-01", Type = "ss", Server = "jp1.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "pw2" }
+            ],
+            ClashRules = ["DOMAIN-SUFFIX,example.com,PROXY", "MATCH,PROXY"]
+        });
+        store.ActiveSubId = "sub-rules";
+        store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "cn-dup",
+            Enabled = true,
+            Node = new ProxyNode { Name = "HK-01", Type = "socks5", Server = "127.0.0.1", Port = 1081 }
+        });
+
+        // Warm cache
+        Assert.NotNull(store.GetSubscription("sub-rules"));
+
+        var testSelections = new[] { "", AppConstants.SmartGroup, AppConstants.AutoGroup, "DIRECT", "HK-01", "JP-01", "Home-Socks", "HK-01 2", "NonExistent" };
+        var expectedResults = new Dictionary<string, bool>(StringComparer.Ordinal)
+        {
+            [""] = false,
+            [AppConstants.SmartGroup] = false,
+            [AppConstants.AutoGroup] = false,
+            ["DIRECT"] = false,
+            ["HK-01"] = false, // Subscription node keeps "HK-01"; duplicate custom node is renamed to "HK-01 2"
+            ["JP-01"] = false,
+            ["Home-Socks"] = true,
+            ["HK-01 2"] = true,
+            ["NonExistent"] = false
+        };
+
+        // Verify warm-cache zero rule-set disk reads and zero full-subscription clones
+        var ruleReadsBefore = store.RemoteRuleSetReadCountForTest;
+        var clonesBefore = store.SubscriptionCacheCloneCountForTest;
+        foreach (var sel in testSelections)
+        {
+            store.SelectedNode = sel;
+            Assert.Equal(expectedResults[sel], ctrl.IsLocalNodeTakeoverActive());
+        }
+        Assert.Equal(ruleReadsBefore, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(clonesBefore, store.SubscriptionCacheCloneCountForTest);
+
+        // Verify built-in rules mode disables takeover with zero reads/clones
+        store.UpdateSettings(static s => s.UseBuiltinRules = true);
+        store.SelectedNode = "Home-Socks";
+        Assert.False(ctrl.IsLocalNodeTakeoverActive());
+        store.SelectedNode = "HK-01 2";
+        Assert.False(ctrl.IsLocalNodeTakeoverActive());
+        Assert.Equal(ruleReadsBefore, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(clonesBefore, store.SubscriptionCacheCloneCountForTest);
+        store.UpdateSettings(static s => s.UseBuiltinRules = false);
+
+        // Verify cold cache still matches and performs zero rule-set reads and zero cache clones
+        store.TrimMemoryCache();
+        Assert.False(store.HasCachedProfile);
+        store.SelectedNode = "HK-01 2";
+        Assert.True(ctrl.IsLocalNodeTakeoverActive());
+        Assert.Equal(ruleReadsBefore, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(clonesBefore, store.SubscriptionCacheCloneCountForTest);
+
+        // Verify parity against legacy BuildEffectiveProfile check across all selections
+        foreach (var sel in testSelections)
+        {
+            store.SelectedNode = sel;
+            Assert.Equal(LegacyTakeover(), ctrl.IsLocalNodeTakeoverActive());
+        }
+    }
+
     public void Dispose()
     {
         try

@@ -5,6 +5,9 @@ param(
     [string]$FletchRulesRepo = ($env:FLETCH_RULES_REPO ? $env:FLETCH_RULES_REPO : "blakebill/fletch-rules"),
     [string]$Arch = $env:CORE_ARCH,
     [string]$GitHubToken = "",
+    [ValidateSet("auto", "require", "skip")]
+    [string]$AttestationPolicy = ($env:FLETCH_ATTESTATION_POLICY ? $env:FLETCH_ATTESTATION_POLICY : "auto"),
+    [switch]$RequireAttestation,
     [switch]$AllowMissingFgd
 )
 
@@ -12,6 +15,14 @@ $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 $ProgressPreference = "SilentlyContinue"
 . (Join-Path $PSScriptRoot "_common.ps1")
+
+$effectiveAttestationPolicy = $AttestationPolicy.ToLowerInvariant()
+if ($RequireAttestation) {
+    if ($PSBoundParameters.ContainsKey("AttestationPolicy") -and $effectiveAttestationPolicy -eq "skip") {
+        throw "Cannot combine -RequireAttestation with -AttestationPolicy skip."
+    }
+    $effectiveAttestationPolicy = "require"
+}
 
 $archInfo = Resolve-DartTargetArch -Arch $Arch
 $hostArch = $archInfo.HostArch
@@ -103,11 +114,16 @@ try {
     $fletchVerLine = ""
     $fletchExeSha = ""
     $fletchCacheHit = $false
+    $fletchAttestationVerified = $false
 
     if (Test-Path $fletchTarget) {
         $prevFletchComp = Get-ManifestComponent $existingManifest "fletch"
         $prevFletchFile = Get-ManifestFileEntry $existingManifest "fletch/fletch.exe"
-        if ($prevFletchComp -and $prevFletchFile -and
+        $prevAttestationVerified = ($null -ne $prevFletchComp) -and
+            $prevFletchComp.PSObject.Properties["attestationVerified"] -and
+            ([bool]$prevFletchComp.attestationVerified)
+        $attestationCacheOk = ($effectiveAttestationPolicy -ne "require") -or $prevAttestationVerified
+        if ($prevFletchComp -and $prevFletchFile -and $attestationCacheOk -and
             $prevFletchComp.PSObject.Properties["arch"] -and ($prevFletchComp.arch -eq $fletchArch) -and
             $prevFletchComp.PSObject.Properties["asset"] -and ($prevFletchComp.asset -eq $fletchZipName) -and
             $prevFletchComp.PSObject.Properties["assetSha256"] -and ($prevFletchComp.assetSha256 -ieq $fletchSha) -and
@@ -125,11 +141,13 @@ try {
                             $fletchVerLine = [string]($fletchVerOut | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | Select-Object -First 1)
                             if ($fletchVerCode -eq 0 -and (-not [string]::IsNullOrWhiteSpace($fletchVerLine))) {
                                 $fletchExeSha = $candExeSha
+                                $fletchAttestationVerified = $prevAttestationVerified
                                 $fletchCacheHit = $true
                             }
                         } else {
                             $fletchVerLine = "Fletch v$fletchVer ($fletchArch cross-fetch; PE 0x$($expectedPeMachine.ToString('X4')) verified)"
                             $fletchExeSha = $candExeSha
+                            $fletchAttestationVerified = $prevAttestationVerified
                             $fletchCacheHit = $true
                         }
                     } catch {
@@ -149,6 +167,7 @@ try {
         Write-Host "Downloading $fletchZipName..."
         Invoke-WebRequest -Uri $fletchZipAsset.browser_download_url -OutFile $fletchZipPath -Headers @{ "User-Agent" = "dart-build" }
         Assert-DartFileSha256 -Path $fletchZipPath -Expected $fletchSha
+        $fletchAttestationVerified = Test-DartGitHubAttestation -Path $fletchZipPath -Repo $FletchRepo -Policy $effectiveAttestationPolicy -GitHubToken $effectiveToken
 
         [System.IO.Compression.ZipFile]::ExtractToDirectory($fletchZipPath, $fletchStage)
         $fletchExeFile = Get-ChildItem -Path $fletchStage -Filter "fletch*.exe" -Recurse | Select-Object -First 1
@@ -182,6 +201,7 @@ try {
         repository = "https://github.com/$FletchRepo"
         asset = $fletchZipName
         assetSha256 = $fletchSha
+        attestationVerified = $fletchAttestationVerified
         binaryPath = "fletch/fletch.exe"
     }
 
@@ -246,6 +266,7 @@ try {
                 Write-Host "Downloading host helper $hostZipName for cross-arch GeoData unpack..."
                 Invoke-WebRequest -Uri $hostZipAsset.browser_download_url -OutFile $hostZipPath -Headers @{ "User-Agent" = "dart-build" }
                 Assert-DartFileSha256 -Path $hostZipPath -Expected $hostSha
+                $null = Test-DartGitHubAttestation -Path $hostZipPath -Repo $FletchRepo -Policy $effectiveAttestationPolicy -GitHubToken $effectiveToken
                 [System.IO.Compression.ZipFile]::ExtractToDirectory($hostZipPath, $hostStage)
                 $hostExeFile = Get-ChildItem -Path $hostStage -Filter "fletch*.exe" -Recurse | Select-Object -First 1
                 if (-not $hostExeFile) { throw "Host helper fletch.exe not found inside $hostZipName." }

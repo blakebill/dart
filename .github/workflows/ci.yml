@@ -104,6 +104,8 @@ jobs:
       - name: Sync bundled Fletch (${{ matrix.fletch_arch }}) and GeoData
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Switch to 'require' after blakebill/fletch publishes its first attested release.
+          FLETCH_ATTESTATION_POLICY: auto
         run: ./scripts/fetch-core.ps1 -Arch ${{ matrix.fletch_arch }}
 
       - name: Build & run unit tests (${{ matrix.arch }})

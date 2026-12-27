@@ -95,18 +95,23 @@ public sealed partial class SettingsView : ShellPageBase {
         return tb;
     }
     private FrameworkElement MakeToggle(Func<AppSettings, bool> get, Action<AppSettings, bool> set,
-        bool restartCore = false, Func<AppSettings, bool>? shouldRestart = null, Action<bool>? onToggled = null) {
+        bool restartCore = false, Func<AppSettings, bool>? shouldRestart = null, Action<bool>? onToggled = null,
+        Func<bool>? isSupported = null) {
         var sw = new ToggleSwitch();
         FrameworkElement host = sw;
         ProgressRing? ring = null;
         if (restartCore) (host, ring) = WrapBusyControl(sw);
-        _syncValues.Add(s => sw.IsOn = get(s));
+        _syncValues.Add(s => {
+            sw.IsOn = get(s);
+            if (isSupported != null) sw.IsEnabled = isSupported();
+        });
         void SyncAuthoritative() {
             var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
             onToggled?.Invoke(get(auth));
         }
         sw.Toggled += async (_, _) => {
             if (_loading) return;
+            if (isSupported != null && !isSupported()) { SyncAuthoritative(); return; }
             var (on, prev) = (sw.IsOn, get(Ctrl.Store.GetSettings())); onToggled?.Invoke(on);
             if (!restartCore) {
                 try { Ctrl.Store.UpdateSettings(s => set(s, on)); } catch (Exception ex) { SyncAuthoritative(); ToastSaveFailed(ex); }
@@ -121,7 +126,7 @@ public sealed partial class SettingsView : ShellPageBase {
                     if (persisted) try { Ctrl.Store.UpdateSettings(s => set(s, prev)); } catch { }
                     SyncAuthoritative(); if (!persisted) ToastSaveFailed(ex); else Ctrl.RaiseToast(ex.Message, true);
                 }
-            });
+            }, isSupported);
         };
         return host;
     }
@@ -129,12 +134,14 @@ public sealed partial class SettingsView : ShellPageBase {
         Func<AppSettings, bool> get, Action<AppSettings, bool> set, bool restartCore = false, Func<AppSettings, bool>? shouldRestart = null) =>
         RegCard(g, tZh, tEn, dZh, dEn, MakeToggle(get, set, restartCore, shouldRestart));
     private FrameworkElement BindCombo((string, string, string)[] opts, string init, Func<AppSettings, string> get,
-        Action<string>? onSync = null, Func<string, Task>? onAsync = null, bool numSized = false, string? autoId = null) {
+        Action<string>? onSync = null, Func<string, Task>? onAsync = null, bool numSized = false, string? autoId = null,
+        Func<bool>? isSupported = null) {
         Action<bool, string?>? syncRef = null;
         ComboBox cb = null!;
         ProgressRing? ring = null;
         var (combo, sync) = CreateLocalizedComboBox(opts, init, async next => {
             if (_loading) return;
+            if (isSupported != null && !isSupported()) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); return; }
             var prev = get(Ctrl.Store.GetSettings());
             if (onSync != null) {
                 if (EqI(next, prev)) return;
@@ -144,7 +151,7 @@ public sealed partial class SettingsView : ShellPageBase {
             if (onAsync == null || EqI(next, prev)) return;
             await RunBusyControlAsync(cb, ring!, async () => {
                 try { await onAsync(next); } catch (OperationSupersededException) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); } catch (Exception ex) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); Ctrl.RaiseToast(ex.Message, true); }
-            });
+            }, isSupported);
         });
         (cb, syncRef) = (combo, sync); if (autoId != null) Id(cb, autoId);
         OnWidth(w => cb.Width = numSized ? (w < 700 ? 116 : 160) : (w < 700 ? 136 : 176));
@@ -289,7 +296,8 @@ public sealed partial class SettingsView : ShellPageBase {
             tunBypassBtn.Content = cnt == 0 ? (en ? "Configure..." : "配置绕过...") : (en ? $"{cnt} item(s) · Edit" : $"已设 {cnt} 项 · 编辑");
         });
         OnClickSafe(tunBypassBtn, async () => { if (await AD.ShowTunBypassDialogAsync(XamlRoot, Ctrl)) await RefreshAsync(); });
-        FrameworkElement TunToggle(Func<AppSettings, bool> g, Action<AppSettings, bool> a) => MakeToggle(g, a, true, static s => s.EnableTun);
+        FrameworkElement TunToggle(Func<AppSettings, bool> g, Action<AppSettings, bool> a, Func<bool>? isSupported = null) =>
+            MakeToggle(g, a, true, static s => s.EnableTun, isSupported: isSupported);
 
         var allowLanSwitch = Id(new ToggleSwitch(), "SettingsAllowLanToggle");
         var bindAddrCombo = Id(new ComboBox { FontSize = 13, Padding = new(11, 5, 8, 5) }, "SettingsBindAddressCombo");
@@ -464,18 +472,20 @@ public sealed partial class SettingsView : ShellPageBase {
                         "自动写入系统路由接管全机流量；关闭后仅接管手动指向 Dart TUN 的流量",
                         "Automatically install system default routes; disable for manual route-table steering",
                         TunToggle(s => s.TunAutoRoute, (s, on) => s.TunAutoRoute = on)),
-                    RegRow("\uEA18", "TUN 严格路由 (strict-route)", "TUN Strict Route",
+                    RegCapabilityRow("\uEA18", "TUN 严格路由 (strict-route)", "TUN Strict Route",
                         "防止非局域网流量绕过 TUN；若与 WSL2 / Docker / Hyper-V / VPN 冲突可关闭",
                         "Prevent non-LAN TUN bypass; disable if conflicting with WSL2, Docker, Hyper-V, or VPNs",
-                        TunToggle(s => s.TunStrictRoute, (s, on) => s.TunStrictRoute = on)),
+                        TunToggle(s => s.TunStrictRoute, (s, on) => s.TunStrictRoute = on, () => Ctrl.KernelCapabilities.TunStrictRoute),
+                        () => Ctrl.KernelCapabilities.TunStrictRoute),
                     RegRow("\uE964", "DNS 流量劫持 (dns-hijack)", "TUN DNS Hijack",
                         "自动劫持 53 端口 UDP / TCP DNS 查询交由内核解析；排查内网 DNS 冲突时可关闭",
                         "Hijack port 53 UDP/TCP DNS queries into core resolver; disable if conflicting with LAN DNS",
                         TunToggle(s => s.TunDnsHijack, (s, on) => s.TunDnsHijack = on)),
-                    RegRow("\uE839", "自动探测物理出站网卡", "Auto-Detect Interface",
+                    RegCapabilityRow("\uE839", "自动探测物理出站网卡", "Auto-Detect Interface",
                         "自动绑定物理上游网卡防止 TUN 回环；多网卡特殊路由环境可关闭",
                         "Bind physical egress NIC automatically to prevent TUN loops",
-                        TunToggle(s => s.TunAutoDetectInterface, (s, on) => s.TunAutoDetectInterface = on)),
+                        TunToggle(s => s.TunAutoDetectInterface, (s, on) => s.TunAutoDetectInterface = on, () => Ctrl.KernelCapabilities.TunAutoDetectInterface),
+                        () => Ctrl.KernelCapabilities.TunAutoDetectInterface),
                     RegRow("\uE704", "绕过局域网与异地组网 (LAN / Tailscale)", "Bypass LAN & Private Subnets",
                         "直连绕过内网、组播与 Tailscale / ZeroTier (100.64.0.0/10)；需代理远端内网时可关闭",
                         "Bypass RFC1918 LAN, multicast, and Tailscale/ZeroTier (100.64.0.0/10); disable to proxy remote LANs",
@@ -520,10 +530,11 @@ public sealed partial class SettingsView : ShellPageBase {
             }
         }, () => Ctrl.Store.GetSettings().EnableDnsOverride);
         var dnsStratCombo = BindCombo(DnsStrategies, "prefer_ipv4", s => s.DnsStrategy, onAsync: async st => {
+            if (!Ctrl.KernelCapabilities.ProxyIpVersion) return;
             var prev = Ctrl.Store.GetSettings().DnsStrategy;
             Ctrl.Store.UpdateSettings(s => s.DnsStrategy = st);
             try { await Ctrl.RestartCoreIfRunningAsync(); } catch (OperationSupersededException) { throw; } catch { try { Ctrl.Store.UpdateSettings(s => s.DnsStrategy = prev); } catch { } throw; }
-        });
+        }, isSupported: () => Ctrl.KernelCapabilities.ProxyIpVersion);
         var smartModeCombo = BindCombo(SmartModes, "balanced", s => s.SmartMode, onAsync: mode => Ctrl.SetSmartModeAsync(mode));
         _dnsExpander = RegExpander("\uE713", "覆写订阅 DNS 配置", "Override Subscription DNS", "使用自定义防污染 DNS（TUN 模式下自动启用 Fake-IP）",
             "Use custom anti-hijack DNS (auto Fake-IP in TUN mode)", dnsOverrideSwitch, VStackDivided(6,
@@ -531,8 +542,8 @@ public sealed partial class SettingsView : ShellPageBase {
                     "Encrypted DNS servers for proxied domains", dnsRemoteBox),
                 RegRow("\uE80F", "国内直连 DNS", "Direct Local DNS", "用于直连域名与节点解析的本地 DNS 服务器",
                     "Local DNS servers for direct domains and nodes", HStack(8, dnsLocalBox, applyDnsBtn)),
-                RegRow("\uE8AB", "双栈解析策略", "IPv4 / IPv6 Strategy", "指定域名解析时的 IPv4 / IPv6 优先顺序",
-                    "Preferred IPv4 / IPv6 resolution order", dnsStratCombo)), true);
+                RegCapabilityRow("\uE8AB", "双栈解析策略", "IPv4 / IPv6 Strategy", "指定域名解析时的 IPv4 / IPv6 优先顺序",
+                    "Preferred IPv4 / IPv6 resolution order", dnsStratCombo, () => Ctrl.KernelCapabilities.ProxyIpVersion)), true);
         _paneRouting = VStack(6,
             RegExpander("\uE945", "Smart 智能选路引擎", "Smart Routing Engine", "启发式追踪时延、抖动与连接质量，自适应锁定最优链路",
                 "Tracks latency, jitter, and live health to lock onto optimal routes seamlessly", smartModeCombo,
@@ -725,6 +736,28 @@ public sealed partial class SettingsView : ShellPageBase {
         var r = BuildSettingsHeader(g, tZh, dZh, right, out var t, out var d);
         r.Padding = new(0, 2, 0, 2);
         TrackRow(tZh, tEn, dZh, dEn, t, d, right); return r;
+    }
+    private Grid RegCapabilityRow(string g, string tZh, string tEn, string dZh, string dEn,
+        FrameworkElement right, Func<bool> isSupported) {
+        var r = BuildSettingsHeader(g, tZh, dZh, right, out var t, out var d);
+        r.Padding = new(0, 2, 0, 2);
+        _locUpdaters.Add((en, _) => {
+            var supported = isSupported();
+            var baseDesc = en ? dEn : dZh;
+            var desc = supported ? baseDesc
+                : $"{baseDesc}{(en ? " (Requires a newer Fletch core)" : "（需要更新 Fletch 内核）")}";
+            (t.Text, d.Text) = (en ? tEn : tZh, desc);
+            if (right is Control c) {
+                c.IsEnabled = supported;
+                if (desc.Length > 0) AutomationProperties.SetHelpText(c, desc);
+            } else if (right is Panel p) {
+                foreach (var ch in p.Children) if (ch is Control cc and not ProgressRing) {
+                    cc.IsEnabled = supported;
+                    if (desc.Length > 0) AutomationProperties.SetHelpText(cc, desc);
+                }
+            }
+        });
+        return r;
     }
     internal (int CardCount, int LegacyExpanderCount, bool ToggleWorked) ExerciseAllCategoriesForTest() {
         EnsureBuilt(); EnsureNetworkPaneBuilt();

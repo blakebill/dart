@@ -167,9 +167,12 @@ public sealed partial class DartController {
         var rec = _recovery.CurrentSummary;
         var recMsg = rec.State == RecoveryHealthState.Healthy ? null : (IsEn ? rec.MessageEn : rec.MessageZh);
         var (combinedState, combinedMsg) = CombineConsistency(applySnap.State, applySnap.Message, rec);
+        var caps = _runtime.Capabilities;
         return new() {
             Running = running, SystemProxyOn = _runtime.SystemProxyOn, TunOn = running && s.EnableTun, CoreInstalled = hasFletch,
-            CoreVersion = ver, CoreBinaryPath = bin, KernelSmart = hasFletch, KernelSmartMode = hasFletch, GeodataBackend = geoBk,
+            CoreVersion = ver, CoreBinaryPath = bin, KernelSmart = hasFletch, KernelSmartMode = hasFletch,
+            TunStrictRouteSupported = caps.TunStrictRoute, TunAutoDetectInterfaceSupported = caps.TunAutoDetectInterface,
+            ProxyIpVersionSupported = caps.ProxyIpVersion, GeodataBackend = geoBk,
             FgdGeositeCategories = fgdGs, FgdGeoipCategories = fgdGi, GeodataDegraded = geoDeg,
             GeodataDegradedRules = geoDegRules, GeodataDegradedDnsPolicies = geoDegDns,
             ClashMode = s.ClashMode, Selected = sel, ResolvedNode = resolved,
@@ -238,6 +241,7 @@ public sealed partial class DartController {
                 }
             }));
             if (await CA(TryAsync(() => infoTask)) is { } info) {
+                _runtime.SetCapabilities(FletchCapabilities.FromInfo(info));
                 (geoBk, fgdGs, fgdGi) = (info.GeodataBackend, info.FgdGeositeCategories, info.FgdGeoipCategories);
                 (geoDeg, geoDegRules, geoDegDns) = (info.GeodataDegraded, info.GeodataDegradedRules, info.GeodataDegradedDnsPolicies);
                 if (string.IsNullOrEmpty(ver) && !string.IsNullOrEmpty(info.Version)) ver = info.Version;

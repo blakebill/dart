@@ -17,7 +17,8 @@ public sealed record ConfigInputSnapshot(
     ManagedNodeOverride? NodeOverride,
     string Fingerprint,
     long SourceDesiredVersion = 0,
-    string ProfileOverrideHash = "") {
+    string ProfileOverrideHash = "",
+    FletchCapabilities? Capabilities = null) {
     public static ConfigInputSnapshot Create(
         string? effectiveProfileId,
         string? profileConfigHash,
@@ -29,7 +30,8 @@ public sealed record ConfigInputSnapshot(
         string? selectedNode,
         ManagedNodeOverride? nodeOverride,
         long sourceDesiredVersion = 0,
-        string? profileOverrideYaml = null) {
+        string? profileOverrideYaml = null,
+        FletchCapabilities? capabilities = null) {
         var s = (settingsSnapshot ?? new AppSettings()).Clone();
         var pin = nodeOverride?.Clone();
         var sel = selectedNode ?? AppConstants.AutoGroup;
@@ -39,10 +41,10 @@ public sealed record ConfigInputSnapshot(
             ? [.. enabledRuleSets.Where(static c => c != null)] : [];
         var ovHash = HasText(profileOverrideYaml) ? FileUtils.Sha256Hex(profileOverrideYaml!) : "";
         var fp = ComputeFingerprint(
-            effectiveProfileId, profileConfigHash, fb, customNodesVersion, localRulesRevision, crs, s, sel, pin, ovHash);
+            effectiveProfileId, profileConfigHash, fb, customNodesVersion, localRulesRevision, crs, s, sel, pin, ovHash, capabilities);
         return new(
             effectiveProfileId, profileConfigHash,
-            fb, customNodesVersion, localRulesRevision, crs, s, sel, pin, fp, sourceDesiredVersion, ovHash);
+            fb, customNodesVersion, localRulesRevision, crs, s, sel, pin, fp, sourceDesiredVersion, ovHash, capabilities);
     }
 
     public ConfigInputSnapshot WithMutatedFields(
@@ -56,16 +58,30 @@ public sealed record ConfigInputSnapshot(
         var nextPin = replaceNodeOverride ? nodeOverride : NodeOverride;
         var fp = ComputeFingerprint(
             EffectiveProfileId, ProfileConfigHash, FallbackNodes, CustomNodesVersion, LocalRulesRevision, EnabledRuleSets,
-            nextSettings, nextSel, nextPin, ProfileOverrideHash);
+            nextSettings, nextSel, nextPin, ProfileOverrideHash, Capabilities);
         return new(
             EffectiveProfileId, ProfileConfigHash, FallbackNodes, CustomNodesVersion, LocalRulesRevision, EnabledRuleSets,
-            nextSettings, nextSel, nextPin, fp, SourceDesiredVersion, ProfileOverrideHash);
+            nextSettings, nextSel, nextPin, fp, SourceDesiredVersion, ProfileOverrideHash, Capabilities);
+    }
+
+    public ConfigInputSnapshot WithCapabilities(FletchCapabilities? capabilities) {
+        var current = Capabilities ?? FletchCapabilities.AllSupported;
+        var next = capabilities ?? FletchCapabilities.AllSupported;
+        if (current == next) return this;
+        var fp = ComputeFingerprint(
+            EffectiveProfileId, ProfileConfigHash, FallbackNodes, CustomNodesVersion, LocalRulesRevision, EnabledRuleSets,
+            SettingsSnapshot, SelectedNode, NodeOverride, ProfileOverrideHash, next);
+        return new(
+            EffectiveProfileId, ProfileConfigHash, FallbackNodes, CustomNodesVersion, LocalRulesRevision, EnabledRuleSets,
+            SettingsSnapshot, SelectedNode, NodeOverride, fp, SourceDesiredVersion, ProfileOverrideHash, next);
     }
 
     private static string ComputeFingerprint(
         string? effProfId, string? effProfHash, IReadOnlyList<FallbackNodeEntry> fallbackNodes,
         long customNodesVersion, long localRulesRevision, IReadOnlyList<EnabledRuleSetStamp> enabledRuleSets,
-        AppSettings s, string selectedNode, ManagedNodeOverride? pin, string profileOverrideHash) {
+        AppSettings s, string selectedNode, ManagedNodeOverride? pin, string profileOverrideHash,
+        FletchCapabilities? capabilities = null) {
+        var caps = capabilities ?? FletchCapabilities.AllSupported;
         var sb = new StringBuilder(512);
         sb.Append(effProfId ?? "").Append('|').Append(effProfHash ?? "").Append('|');
         foreach (var f in fallbackNodes) sb.Append(f.Name).Append(',');
@@ -80,14 +96,14 @@ public sealed record ConfigInputSnapshot(
             .Append('|').Append(s.EnableTun)
             .Append('|').Append(AppConstants.NormalizeTunStack(s.TunStack))
             .Append('|').Append(AppConstants.NormalizeTunMtu(s.TunMtu))
-            .Append('|').Append(s.TunStrictRoute).Append('|').Append(s.TunAutoRoute)
-            .Append('|').Append(s.TunAutoDetectInterface).Append('|').Append(s.TunDnsHijack)
+            .Append('|').Append(caps.TunStrictRoute && s.TunStrictRoute).Append('|').Append(s.TunAutoRoute)
+            .Append('|').Append(caps.TunAutoDetectInterface && s.TunAutoDetectInterface).Append('|').Append(s.TunDnsHijack)
             .Append('|').Append(AppConstants.NormalizeTunDnsMode(s.TunDnsMode)).Append('|').Append(s.TunBypassLan)
             .Append('|').Append(string.Join(',', s.TunBypassCidrs))
             .Append('|').Append(string.Join(',', s.TunBypassProcesses))
             .Append('|').Append(string.Join(',', s.TunBypassDomains))
             .Append('|').Append(s.UseProfileDns).Append('|').Append(s.EnableDnsOverride)
-            .Append('|').Append(s.DnsRemote).Append('|').Append(s.DnsLocal).Append('|').Append(s.DnsStrategy)
+            .Append('|').Append(s.DnsRemote).Append('|').Append(s.DnsLocal).Append('|').Append(caps.ProxyIpVersion ? s.DnsStrategy : "")
             .Append('|').Append(s.BlockQuic).Append('|').Append(s.EnableIpv6)
             .Append('|').Append(AppConstants.NormalizeLogLevel(s.LogLevel)).Append('|').Append(s.ClashMode)
             .Append('|').Append(s.UseBuiltinRules).Append('|').Append(s.SmartMode)
@@ -130,6 +146,7 @@ public sealed class ConfigApplyTracker {
     private long _applyReqSeq;
     private long _lastConfirmedApplySeq;
     private DesiredSnapshotCacheEntry? _desiredSnapshotCache;
+    private volatile FletchCapabilities _capabilities = FletchCapabilities.AllSupported;
     private volatile bool _bypassDesiredSnapshotCacheForTest;
     private RuntimeConsistencyState _state = RuntimeConsistencyState.Synced;
     private string? _message;
@@ -139,25 +156,43 @@ public sealed class ConfigApplyTracker {
         set => _bypassDesiredSnapshotCacheForTest = value;
     }
 
+    public FletchCapabilities Capabilities {
+        get => _capabilities;
+        set {
+            var next = value ?? FletchCapabilities.AllSupported;
+            lock (_gate) {
+                if (_capabilities == next) return;
+                _capabilities = next;
+                Volatile.Write(ref _desiredSnapshotCache, null);
+                if (_appliedSnapshot != null) {
+                    var matchedLast = Eq(_appliedSnapshot.Fingerprint, _lastDesiredFingerprint);
+                    _appliedSnapshot = _appliedSnapshot.WithCapabilities(next);
+                    if (matchedLast) _lastDesiredFingerprint = _appliedSnapshot.Fingerprint;
+                }
+            }
+        }
+    }
+
     private static bool IsStampNewerOrEqual(StoreStateStamp a, StoreStateStamp b) =>
         a.StoreEpoch != b.StoreEpoch ? a.StoreEpoch > b.StoreEpoch
         : a.StoreMutationVersion != b.StoreMutationVersion ? a.StoreMutationVersion > b.StoreMutationVersion
         : a.CustomNodesVersion >= b.CustomNodesVersion;
 
-    private static ConfigInputSnapshot BuildDesiredSnapshotFromStore(StoreDesiredInputsSnapshot d) {
+    private static ConfigInputSnapshot BuildDesiredSnapshotFromStore(
+        StoreDesiredInputsSnapshot d, FletchCapabilities? capabilities = null) {
         var effId = d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? AppConstants.CustomOnlyProfileId : null);
         return ConfigInputSnapshot.Create(
             effId, d.ActiveSubMetadata?.ConfigHash, d.ActiveSubMetadata?.FallbackNodes,
             d.Stamp.CustomNodesVersion, d.LocalRulesRevision, d.EnabledRuleSetStamps,
             d.Settings, d.SelectedNode, d.NodeOverride,
-            profileOverrideYaml: d.ActiveSubMetadata?.OverrideYaml);
+            profileOverrideYaml: d.ActiveSubMetadata?.OverrideYaml, capabilities: capabilities);
     }
 
     internal static ConfigInputSnapshot CaptureInitialDesiredSnapshot(AppStore store) =>
         BuildDesiredSnapshotFromStore(store.CaptureDesiredStateInputs());
 
     internal ConfigInputSnapshot CaptureDesiredSnapshotUncached(AppStore store) =>
-        BuildDesiredSnapshotFromStore(store.CaptureDesiredStateInputs());
+        BuildDesiredSnapshotFromStore(store.CaptureDesiredStateInputs(), _capabilities);
 
     internal ConfigInputSnapshot CaptureDesiredSnapshot(AppStore store) {
         if (_bypassDesiredSnapshotCacheForTest) return CaptureDesiredSnapshotUncached(store);
@@ -165,7 +200,7 @@ public sealed class ConfigApplyTracker {
         var cached = Volatile.Read(ref _desiredSnapshotCache);
         if (cached != null && cached.Stamp == stamp) return cached.Snapshot;
         var d = store.CaptureDesiredStateInputs();
-        var snap = BuildDesiredSnapshotFromStore(d);
+        var snap = BuildDesiredSnapshotFromStore(d, _capabilities);
         if (cached == null || IsStampNewerOrEqual(d.Stamp, cached.Stamp))
             Volatile.Write(ref _desiredSnapshotCache, new(d.Stamp, snap));
         return snap;
@@ -229,7 +264,7 @@ public sealed class ConfigApplyTracker {
             }
             _lastConfirmedApplySeq = ticket.RequestSeq;
             var latestVer = SyncDesiredLocked(latestStoreDesired.Fingerprint);
-            var snap = ticket.InputSnapshot;
+            var snap = ticket.InputSnapshot.WithCapabilities(_capabilities);
             matchesDesired = Eq(snap.Fingerprint, latestStoreDesired.Fingerprint);
             if (matchesDesired) {
                 _appliedSnapshot = snap with { SourceDesiredVersion = latestVer };

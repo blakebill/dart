@@ -29,7 +29,7 @@ public static partial class CoreConfigBuilder {
         "auto-detect-interface dns-hijack");
     private static readonly FrozenSet<string> AllowedMainModes = WordSet("rule global direct block");
     private static readonly FrozenSet<string> AllowedMainLogLevels = WordSet("silent error warning warn info debug trace");
-    private static readonly FrozenSet<string> AllowedMainTunStacks = WordSet("system gvisor mixed smoltcp");
+    private static readonly FrozenSet<string> AllowedMainTunStacks = WordSet("smoltcp system");
     private static readonly FrozenSet<string> MainConfigDnsUrlListKeys = WordSet(
         "nameserver fallback default-nameserver direct-nameserver proxy-server-nameserver");
     private static readonly FrozenSet<string> MainConfigDnsPolicyMapKeys = WordSet(
@@ -258,10 +258,16 @@ public static partial class CoreConfigBuilder {
                 nextTunEn = b;
             }
             if (TryGetNonNull(tm, "stack", out var ts)) {
-                if (ts.ValueKind != JK.String || ts.GetString()?.Trim() is not { Length: > 0 } sv
-                    || !AllowedMainTunStacks.Contains(sv))
-                    throw new InvalidDataException(Err("tun.stack must be one of: smoltcp, system, gvisor, mixed.",
-                        "tun.stack 必须为 smoltcp、system、gvisor 或 mixed。"));
+                if (ts.ValueKind != JK.String || ts.GetString()?.Trim() is not { Length: > 0 } sv)
+                    throw new InvalidDataException(Err("tun.stack must be one of: smoltcp, system.",
+                        "tun.stack 必须为 smoltcp 或 system。"));
+                if (EqI(sv, "gvisor") || EqI(sv, "mixed"))
+                    throw new InvalidDataException(Err(
+                        $"tun.stack '{sv}' is not supported by Fletch; use 'smoltcp' or 'system'.",
+                        $"Fletch 不支持 tun.stack「{sv}」，请使用 smoltcp 或 system。"));
+                if (!AllowedMainTunStacks.Contains(sv))
+                    throw new InvalidDataException(Err("tun.stack must be one of: smoltcp, system.",
+                        "tun.stack 必须为 smoltcp 或 system。"));
                 nextTunStack = AC.NormalizeTunStack(sv);
             }
             if (TryGetNonNull(tm, "mtu", out var tmtu)) {

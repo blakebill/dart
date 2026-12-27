@@ -14,13 +14,18 @@ public sealed record RunningCoreTopology(
     int Mixed, int Api, bool Tun, string Stack, bool Strict, int Mtu, bool Ipv6,
     bool AutoRoute, bool AutoDetect, bool DnsHijack, string TunDns, string BypassCidrsKey,
     string MainTopologyKey = "", bool AllowLan = false, string BindAddress = DefaultBindAddress) {
-    public static RunningCoreTopology Capture(AppSettings s) => new(
-        s.MixedPort, s.ClashApiPort, s.EnableTun, NormalizeTunStack(s.TunStack), s.TunStrictRoute, NormalizeTunMtu(s.TunMtu),
-        s.EnableIpv6 && !s.DnsStrategy.Equals("ipv4_only", IC), s.TunAutoRoute, s.TunAutoDetectInterface, s.TunDnsHijack,
-        NormalizeTunDnsMode(s.TunDnsMode),
-        s.EnableTun && s.TunAutoRoute && s.TunBypassCidrs.Count > 0 ? string.Join(';', s.TunBypassCidrs) : "",
-        Ccb.ComputeMainConfigTopologyKey(s.MainConfigYaml),
-        s.AllowLan, NormalizeBindAddress(s.BindAddress));
+    public static RunningCoreTopology Capture(AppSettings s, FletchCapabilities? capabilities = null) {
+        var caps = capabilities ?? FletchCapabilities.AllSupported;
+        return new(
+            s.MixedPort, s.ClashApiPort, s.EnableTun, NormalizeTunStack(s.TunStack),
+            caps.TunStrictRoute && s.TunStrictRoute, NormalizeTunMtu(s.TunMtu),
+            s.EnableIpv6 && (!caps.ProxyIpVersion || !s.DnsStrategy.Equals("ipv4_only", IC)),
+            s.TunAutoRoute, caps.TunAutoDetectInterface && s.TunAutoDetectInterface, s.TunDnsHijack,
+            NormalizeTunDnsMode(s.TunDnsMode),
+            s.EnableTun && s.TunAutoRoute && s.TunBypassCidrs.Count > 0 ? string.Join(';', s.TunBypassCidrs) : "",
+            Ccb.ComputeMainConfigTopologyKey(s.MainConfigYaml),
+            s.AllowLan, NormalizeBindAddress(s.BindAddress));
+    }
 }
 
 public sealed class RuntimeApplyUnknownException(string message, Exception? inner = null)
@@ -117,6 +122,7 @@ public sealed class RuntimeService {
     private volatile object? _activeLifecycleToken;
     private HashSet<string> _liveRoutedSelectGroups = new(ScOrd);
     private RunningCoreTopology? _runningTopology;
+    private volatile FletchCapabilities _capabilities = FletchCapabilities.AllSupported;
     private volatile bool _systemProxyOn, _intendedSysProxy, _coreIntended, _shuttingDown, _fallbackDirty;
     private volatile bool _lastHotReloadOutcomeUnknown, _forceCoreRunningForTest;
     private long _coreGen, _lifecycleEntryCount, _reentrancyViolationCount, _startCallCount, _stopCallCount;
@@ -153,6 +159,12 @@ public sealed class RuntimeService {
     public RunningCoreTopology? RunningTopology {
         get => Volatile.Read(ref _runningTopology);
         internal set => Volatile.Write(ref _runningTopology, value);
+    }
+    public FletchCapabilities Capabilities => _capabilities;
+    public void SetCapabilities(FletchCapabilities capabilities) {
+        var next = capabilities ?? FletchCapabilities.AllSupported;
+        _capabilities = next;
+        _tracker.Capabilities = next;
     }
     public bool IsCoreProcessRunning => _core.IsRunning;
     public bool IsCoreRunning => _core.IsRunning || _forceCoreRunningForTest;
@@ -195,7 +207,7 @@ public sealed class RuntimeService {
         _forceCoreRunningForTest = true;
         var gen = AdvanceCoreGeneration();
         RuntimeState = CoreRuntimeState.Running;
-        if (topologySettings != null) RunningTopology = RunningCoreTopology.Capture(topologySettings);
+        if (topologySettings != null) RunningTopology = RunningCoreTopology.Capture(topologySettings, _capabilities);
         return gen;
     }
     internal void BeginShutdownState() => (_shuttingDown, _coreIntended, _forceCoreRunningForTest) = (true, false, false);
@@ -454,8 +466,12 @@ public sealed class RuntimeService {
             var startGen = AdvanceCoreGeneration();
             if (attemptRef != null) attemptRef.TargetCoreGen = startGen;
             if (StartCoreTestHook != null) await CA(StartCoreTestHook(prepared, ct));
-            else await CA(_core.StartAsync(built.Yaml, s.MixedPort, s.ClashApiPort, s.EnableTun, _api, ct));
-            (RunningTopology, _fallbackDirty) = (RunningCoreTopology.Capture(s), false);
+            else {
+                await CA(_core.StartAsync(built.Yaml, s.MixedPort, s.ClashApiPort, s.EnableTun, _api, ct));
+                if (await CA(TryAsync(() => _api.GetFletchInfoAsync(ct))) is { } info)
+                    SetCapabilities(FletchCapabilities.FromInfo(info));
+            }
+            (RunningTopology, _fallbackDirty) = (RunningCoreTopology.Capture(s, _capabilities), false);
             await CA(ApplyInitialPolicyGroupSelectionsAsync(prof, s, built, ct));
             if (_hooks.ApplyProfileContextAsync is { } applyCtx)
                 await CA(applyCtx(prof, s, ct, prepared.CandidatePinOverride, prepared.UseExplicitPin));
@@ -499,7 +515,7 @@ public sealed class RuntimeService {
         _lastHotReloadOutcomeUnknown = false;
         var (prof, s, built, inputSnap) = (prepared.Profile, prepared.Settings, prepared.Built, prepared.InputSnapshot);
         if (_shuttingDown || !IsCoreRunning || RunningTopology is not { } topo) return (false, null);
-        if (topo != RunningCoreTopology.Capture(s)) return (false, null);
+        if (topo != RunningCoreTopology.Capture(s, _capabilities)) return (false, null);
         if (_core.IsRunningViaHelper && prof.ClashProxyProviders.Values.Any(static r =>
             r != null && r.TryGetValue("type", out var t) && t.ValueKind == JsonValueKind.String && EqIc(t.GetString(), "file")))
             return (false, null);

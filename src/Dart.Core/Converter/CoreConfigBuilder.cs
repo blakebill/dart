@@ -23,6 +23,9 @@ public sealed class CoreConfigBuildOptions {
     public string ClashApiSecret { get; init; } = "";
     public bool KernelSmart { get; init; }
     public bool KernelSmartMode { get; init; }
+    public bool SupportsTunStrictRoute { get; init; } = true;
+    public bool SupportsTunAutoDetectInterface { get; init; } = true;
+    public bool SupportsProxyIpVersion { get; init; } = true;
     public bool HasGeoData { get; init; } = true;
     public bool SupportsHalo { get; init; } = true;
     public IReadOnlyList<string> ExtraRules { get; init; } = [];
@@ -622,15 +625,16 @@ public static partial class CoreConfigBuilder {
         var (rules, hasProc) = AssembleRules(s, options.HasGeoData, options.ExtraRules, s.UseBuiltinRules ? [] : profile.ClashRules,
             routing.EffectiveOverrides, routing.AvailableRuleProviders, routing.AvailableTargets, localTakeover, sourceTerm,
             extraPrependRules, extraAppendRules);
-        var ipv6 = s.EnableIpv6 && !EqI(s.DnsStrategy, "ipv4_only");
+        var ipv6 = s.EnableIpv6 && (!options.SupportsProxyIpVersion || !EqI(s.DnsStrategy, "ipv4_only"));
         var tunInet4 = !string.IsNullOrWhiteSpace(options.TunInet4Cidr) ? options.TunInet4Cidr.Trim() : "198.18.0.1/30";
         var fakeIpRange = !string.IsNullOrWhiteSpace(options.FakeIpRange) ? options.FakeIpRange.Trim() : "198.18.0.1/16";
-        var outIpVer = EqI(s.DnsStrategy, "ipv4_only") ? "ipv4" : !ipv6 ? null : s.DnsStrategy.ToLowerInvariant() switch {
-            "prefer_ipv6" => "ipv6-prefer",
-            "ipv6_only" => "ipv6",
-            "prefer_ipv4" => "ipv4-prefer",
-            _ => null
-        };
+        var outIpVer = !options.SupportsProxyIpVersion ? null
+            : EqI(s.DnsStrategy, "ipv4_only") ? "ipv4" : !ipv6 ? null : s.DnsStrategy.ToLowerInvariant() switch {
+                "prefer_ipv6" => "ipv6-prefer",
+                "ipv6_only" => "ipv6",
+                "prefer_ipv4" => "ipv4-prefer",
+                _ => null
+            };
 
         var estCap = 8192 + entries.Count * 240 + rules.Count * 50;
         using var buf = new PooledBufferWriter<char>(estCap);
@@ -684,7 +688,9 @@ public static partial class CoreConfigBuilder {
             } else {
                 WriteProfileAndSnifferSection(w, s);
             }
-            if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s);
+            if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s,
+                emitStrictRoute: options.SupportsTunStrictRoute,
+                emitAutoDetectInterface: options.SupportsTunAutoDetectInterface);
             var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
             var effectiveHosts = MergeMainConfigHosts(profileHosts, mergeOverlay?.Hosts);
             if (effectiveHosts is { Count: > 0 }) WriteHostsSection(w, effectiveHosts);
@@ -694,7 +700,8 @@ public static partial class CoreConfigBuilder {
             if (mainOverlay.Profile is { ValueKind: JK.Object } profEl) w.JsonProp("profile", profEl);
             else w.Raw(StaticProfileYaml);
             EmitMergedSniffer(w, mainOverlay.Sniffer);
-            if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s, mainOverlay.CustomDnsHijack, mainOverlay.ExtraTunProps);
+            if (s.EnableTun) WriteTunSection(w, tunInet4, ipv6, s, mainOverlay.CustomDnsHijack, mainOverlay.ExtraTunProps,
+                options.SupportsTunStrictRoute, options.SupportsTunAutoDetectInterface);
             var profileHosts = s.UseProfileDns ? profile.ClashHosts : null;
             var effectiveHosts = MergeMainConfigHosts(MergeMainConfigHosts(profileHosts, mainOverlay.Hosts), mergeOverlay?.Hosts);
             if (effectiveHosts is { Count: > 0 }) WriteHostsSection(w, effectiveHosts);
@@ -779,15 +786,16 @@ public static partial class CoreConfigBuilder {
 
     private static void WriteTunSection(
         YamlWriter w, string inet4, bool ipv6, AppSettings s,
-        IReadOnlyList<string>? customDnsHijack = null, IReadOnlyList<(string Key, JsonElement Val)>? extraTunProps = null) {
+        IReadOnlyList<string>? customDnsHijack = null, IReadOnlyList<(string Key, JsonElement Val)>? extraTunProps = null,
+        bool emitStrictRoute = true, bool emitAutoDetectInterface = true) {
         var tw = w.Sub("tun");
         tw.Raw(string.Create(Inv, $"  enable: true\n  device: {AC.TunDeviceName}\n  stack: {AC.NormalizeTunStack(s.TunStack)}\n" +
             $"  mtu: {AC.NormalizeTunMtu(s.TunMtu)}\n"));
         tw.Seq("inet4-address", [inet4]);
         if (ipv6) tw.Seq("inet6-address", ["fdfe:dcba:9876::1/126"]);
-        tw.Raw($"  auto-route: {(s.TunAutoRoute ? "true" : "false")}\n" +
-               $"  strict-route: {(s.TunStrictRoute ? "true" : "false")}\n" +
-               $"  auto-detect-interface: {(s.TunAutoDetectInterface ? "true" : "false")}\n");
+        tw.Raw($"  auto-route: {(s.TunAutoRoute ? "true" : "false")}\n");
+        if (emitStrictRoute) tw.Raw($"  strict-route: {(s.TunStrictRoute ? "true" : "false")}\n");
+        if (emitAutoDetectInterface) tw.Raw($"  auto-detect-interface: {(s.TunAutoDetectInterface ? "true" : "false")}\n");
         if (!s.TunDnsHijack) tw.Raw("  dns-hijack: []\n");
         else if (customDnsHijack is { Count: > 0 }) tw.Seq("dns-hijack", customDnsHijack);
         else tw.Raw("  dns-hijack:\n    - 'any:53'\n    - 'tcp://any:53'\n");

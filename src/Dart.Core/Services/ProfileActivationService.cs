@@ -148,9 +148,13 @@ public sealed class ProfileActivationService : MutationServiceBase {
         var extra = new List<string>(LocalRulesEngine.BuildRuleLines(localRules));
         foreach (var crs in enabledRuleSets) if (crs.Enabled && crs.Rules.Count > 0) extra.AddRange(crs.Rules);
         var (tunInet4, fakeIpRange) = s.EnableTun ? TunAdapterService.ResolveAvailableTunSubnet() : ((string?)null, (string?)null);
+        var caps = _runtime.Capabilities;
         var built = Ccb.Build(effectiveProf, new() {
             Settings = s, Selected = selectedNode, ClashApiSecret = _core.ClashApiSecret,
             KernelSmart = true, KernelSmartMode = true, HasGeoData = hasGeo, ExtraRules = extra,
+            SupportsTunStrictRoute = caps.TunStrictRoute,
+            SupportsTunAutoDetectInterface = caps.TunAutoDetectInterface,
+            SupportsProxyIpVersion = caps.ProxyIpVersion,
             TunInet4Cidr = tunInet4, FakeIpRange = fakeIpRange, ProfileMergeOverlay = mergeOverlay
         });
         if (built.IncompatibleNodes > 0) Log($"Fletch compatibility filter skipped {built.IncompatibleNodes} unsupported node(s) "
@@ -189,7 +193,7 @@ public sealed class ProfileActivationService : MutationServiceBase {
         var built = BuildConfigCore(prof, s, sel, buildSnap.LocalRules, buildSnap.EnabledCustomRuleSets);
         var rawSnap = ConfigInputSnapshot.Create(
             prof.Id, prof.ConfigHash, prof.FallbackNodes, buildSnap.Stamp.CustomNodesVersion, buildSnap.LocalRulesRevision,
-            buildSnap.EnabledRuleSetStamps, s, sel, pin, profileOverrideYaml: prof.OverrideYaml);
+            buildSnap.EnabledRuleSetStamps, s, sel, pin, profileOverrideYaml: prof.OverrideYaml, capabilities: _runtime.Capabilities);
         var noOverrides = !isPreCommitCandidate && !clearActiveSub && candidateActiveSub == null && candidateSettings == null
             && candidateSelectedNode == null && !useExplicitPin;
         ConfigInputSnapshot inputSnap;

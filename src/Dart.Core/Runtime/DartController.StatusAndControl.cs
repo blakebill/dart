@@ -185,7 +185,9 @@ public sealed partial class DartController {
             PendingRecoveryItems = [.. rec.Items.Select(static i => new PendingRecoveryItem {
                 TransactionId = i.TransactionId, OperationType = i.OperationType, Phase = i.Phase,
                 ResourceId = i.ResourceId, Reason = i.Reason, CanRetry = i.CanRetry
-            })]
+            })],
+            StartupIssueState = FormatStartupIssueKind(StartupIssueKind),
+            StartupIssueMessage = StartupIssueMessage
         };
     }
     public CoreStartReadiness GetStartReadiness(bool bypassBinaryCache = false) =>
@@ -260,7 +262,8 @@ public sealed partial class DartController {
         if (_runtime.ShuttingDown) return;
         ct.ThrowIfCancellationRequested();
         var prepared = await CA(BuildPreparedConfigAsync(ct));
-        await CA(_runtime.StartCandidateUnlockedAsync(prepared, ct, preserveSysProxy, reqSeq: reqSeq, attemptRef: attemptRef));
+        var ticket = await CA(_runtime.StartCandidateUnlockedAsync(prepared, ct, preserveSysProxy, reqSeq: reqSeq, attemptRef: attemptRef));
+        if (ticket != null || IsCoreRunning) ClearStartupIssue();
     }
     private ActiveSweepNodesSnapshot BuildMinimalSweepSnapshot(HydratedSubscription prof, List<ProxyNode> compat) => new(
         prof.Id,

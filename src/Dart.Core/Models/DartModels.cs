@@ -629,6 +629,13 @@ public readonly record struct CoreStartReadiness(
     public bool IsReady => CoreInstalled && HasActiveProfile;
 }
 
+public enum StartupIssueKind {
+    None,
+    TunAutoResumeSkipped,
+    CoreStartFailed,
+    InitializationFailed
+}
+
 public sealed class CoreRuntimeStatus {
     public bool Running { get; set; }
     public bool SystemProxyOn { get; set; }
@@ -669,6 +676,8 @@ public sealed class CoreRuntimeStatus {
     public int PendingRecoveryCount { get; set; }
     public string? RecoveryMessage { get; set; }
     public List<PendingRecoveryItem> PendingRecoveryItems { get; set; } = [];
+    public string StartupIssueState { get; set; } = "none";
+    public string? StartupIssueMessage { get; set; }
 }
 public sealed class PendingRecoveryItem {
     public string TransactionId { get; set; } = "";

@@ -48,6 +48,9 @@ public static class I18n {
         "logs.warn|警告|Warning;logs.error|错误|Error;logs.autoScroll|自动滚动|Auto-scroll;logs.clear|清空|Clear;" +
         "tray.running|● 运行中|● Running;tray.stopped|○ 已停止|○ Stopped;tray.setupRequired|○ 需要配置|○ Setup Required;" +
         "tray.proxyMode|代理模式|Proxy mode;tray.showWindow|显示窗口|Show window;tray.quit|退出|Quit;" +
+        "tray.startupTunAuth|TUN 自动恢复需要授权|TUN auto-resume requires authorization;" +
+        "tray.startupCoreFailed|内核自动启动失败|Core failed to start automatically;" +
+        "tray.startupInitFailed|启动初始化失败|Startup initialization failed;" +
         "status.setupRequired|需要配置|Setup Required;power.setup|前往配置|Complete Setup;" +
         "setup.title|开始使用 Dart|Get Started with Dart;" +
         "setup.subtitle|完成以下两步即可启动代理服务。|Complete these two steps to start proxying.;" +

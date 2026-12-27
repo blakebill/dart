@@ -54,8 +54,11 @@ public sealed partial class DashboardView : ShellPageBase {
     private readonly ProgressRing _heroPingRing = MakeProgressRing(12), _masterPowerRing = MakeProgressRing(14);
     private readonly FontIcon _masterPowerIcon = FluentIcon("\uE768", 12);
     private readonly InfoBar _missingCoreBar = MakeInfoBar(InfoBarSeverity.Warning),
+        _startupIssueBar = MakeInfoBar(InfoBarSeverity.Warning, open: false, closable: true),
         _recoveryBar = MakeInfoBar(InfoBarSeverity.Warning), _consistencyBar = MakeInfoBar(InfoBarSeverity.Warning);
     private readonly Button _missingCoreActionBtn = MakeBtn(fontSize: 12),
+        _startupPrimaryBtn = Id(MakeBtn(fontSize: 12), "DashboardStartupPrimaryButton"),
+        _startupLogsBtn = Id(MakeBtn(fontSize: 12), "DashboardStartupLogsButton"),
         _recoveryDetailsBtn = Id(MakeBtn(fontSize: 12), "DashboardRecoveryDetailsButton"),
         _recoveryActionBtn = Id(MakeBtn(fontSize: 12), "DashboardRetryRecoveryButton"),
         _consistencyRetryBtn = Id(MakeBtn(fontSize: 12), "DashboardRetryApplyButton");
@@ -164,6 +167,16 @@ public sealed partial class DashboardView : ShellPageBase {
         };
         _coreUpdateBtn.Click += (_, _) => _ = OpenCoreManageAsync(); _missingCoreActionBtn.Click += (_, _) => _ = OpenCoreManageAsync();
         _missingCoreBar.ActionButton = _missingCoreActionBtn;
+        _startupIssueBar.CloseButtonClick += (_, _) => {
+            SetVis(_startupIssueBar, false);
+            Ctrl.ClearStartupIssue();
+        };
+        OnClickSafe(_startupPrimaryBtn, async () => {
+            if (!Ctrl.Core.IsRunning) await Shell.ToggleCoreWithUiAsync();
+        }, disableSelf: true);
+        _startupLogsBtn.Click += (_, _) => Shell.NavigateToTab("logs");
+        var startupActions = HStack(6, _startupPrimaryBtn, _startupLogsBtn);
+        (startupActions.Margin, _startupIssueBar.Content) = (new(0, 2, 0, 10), startupActions);
         OnClickSafe(_recoveryDetailsBtn, async () => {
             try { await AD.ShowPendingRecoveryDialogAsync(XamlRoot, Ctrl); } finally { if (IsPageActive) await RefreshAsync(forceImmediate: true); }
         }, disableSelf: true);
@@ -210,7 +223,7 @@ public sealed partial class DashboardView : ShellPageBase {
         AddTo(_controlsRow, _modePanel, _sysProxyCard, _tunCard);
         _setupCard = BuildSetupCard();
         _heroContainer = MakePanel(
-            VStack(10, _heroBanner, _setupCard, _missingCoreBar, _recoveryBar, _consistencyBar, _controlsRow), new(14, 10, 14, 10), layer: true);
+            VStack(10, _heroBanner, _setupCard, _missingCoreBar, _startupIssueBar, _recoveryBar, _consistencyBar, _controlsRow), new(14, 10, 14, 10), layer: true);
 
         var downCard = BuildSeriesCard("\uE896", StatusGreen, _downSpeedVal, _downTotalText,
             v => { _chart.ShowDownload = v; _chart.Redraw(); }, "Show download throughput curve", "显示下载流量曲线");
@@ -739,10 +752,14 @@ public sealed partial class DashboardView : ShellPageBase {
         bool isFaulted = EqI(st.RuntimeState, "faulted"), isCfgNotApp = EqI(st.ConfigApplyState, "saved-not-applied");
         bool isCfgUnk = EqI(st.ConfigApplyState, "unknown"), isCfgRec = EqI(st.ConfigApplyState, "recovery-required");
         bool isCfgSync = EqI(st.ConfigApplyState, "synced"), isFaultedOnly = isFaulted && !isRecReq && !isRecUnk;
+        bool isStartupTunSkipped = EqI(st.StartupIssueState, "tun-auto-resume-skipped");
+        bool isStartupCoreFailed = EqI(st.StartupIssueState, "core-start-failed");
+        bool isStartupInitFailed = EqI(st.StartupIssueState, "initialization-failed");
+        var hasStartupIssue = !st.Running && (isStartupTunSkipped || isStartupCoreFailed || isStartupInitFailed);
         var isPendingStart = !isFaulted && !st.Running && EqI(st.ConfigApplyState, "saved-pending-start");
         var showRecoveryBar = isRecUnk || isRecReq || (isFaultedOnly && st.PendingRecoveryCount == 0);
         var showConsistencyBar = st.CoreInstalled && (isCfgNotApp || isCfgUnk || (isCfgRec && !isFaultedOnly));
-        var showWarnChip = isFaulted || (!st.Running && (isRecReq || isRecUnk));
+        var showWarnChip = isFaulted || (!st.Running && (isRecReq || isRecUnk || hasStartupIssue));
         UpdateIconChip(_statusIconBox, showWarnChip ? "\uE7BA" : st.Running ? (st.TunOn ? "\uEA18" : "\uE73E") : "\uE950",
             showWarnChip ? StatusYellow : !st.Running ? AccentBlue : st.TunOn ? AccentTeal : StatusGreen);
 
@@ -767,6 +784,8 @@ public sealed partial class DashboardView : ShellPageBase {
             : isCfgRec ? (en ? "Recovery Needed" : "需要恢复", "warn")
             : !st.Running && isRecReq ? (en ? "Recovery Pending" : "待恢复", "warn")
             : !st.Running && isRecUnk ? (en ? "Recovery Unknown" : "恢复状态未知", "warn")
+            : hasStartupIssue ? (isStartupTunSkipped ? (en ? "Authorization Needed" : "需要授权", "warn")
+                : (en ? "Startup Failed" : "启动失败", "warn"))
             : isPendingStart ? (en ? "Pending Apply" : "待应用", "accent")
             : !st.Running ? (I18n.T("status.stopped", lang), "neutral")
             : st.TunOn ? ("Dart TUN", "teal")
@@ -777,7 +796,17 @@ public sealed partial class DashboardView : ShellPageBase {
             : !string.IsNullOrWhiteSpace(st.ConsistencyMessage) ? st.ConsistencyMessage
             : en ? $"{coreLbl} · Core or configuration recovery needed; check logs and retry."
                  : $"{coreLbl} · 内核或配置需要恢复，请检查日志后重试。";
+        var startupMsg = !string.IsNullOrWhiteSpace(st.StartupIssueMessage) ? st.StartupIssueMessage
+            : isStartupTunSkipped
+                ? (en ? "TUN auto-resume requires administrator authorization. Click Start Core to authorize Dart TUN."
+                      : "TUN 自动恢复需要管理员授权，请点击「启动内核」以授权 Dart TUN。")
+            : isStartupCoreFailed
+                ? (en ? "Failed to auto-start Fletch Core during startup. Check logs and retry."
+                      : "开机自动启动 Fletch 内核失败，请检查日志后重试。")
+                : (en ? "Startup initialization failed. Check logs and retry."
+                      : "启动初始化失败，请检查日志后重试。");
         var subText = isFaulted ? faultMsg
+            : hasStartupIssue ? startupMsg
             : isPendingStart
                 ? (en ? $"{coreLbl} · Saved changes pending apply on next start · Port {s.MixedPort}"
                       : $"{coreLbl} · 配置已保存（待应用），下次启动内核后生效 · 代理端口 {s.MixedPort}")
@@ -826,6 +855,7 @@ public sealed partial class DashboardView : ShellPageBase {
         (_missingCoreBar.Message, _missingCoreActionBtn.Content, _missingCoreBar.IsOpen) =
             (I18n.T("dash.missingFletch", lang), I18n.T("setup.manageCore", lang), !showSetup && !st.CoreInstalled);
         SetVis(_missingCoreBar, !showSetup && !st.CoreInstalled);
+        RenderStartupIssueBar(en, isStartupTunSkipped, isStartupCoreFailed, startupMsg, hasStartupIssue);
         RenderRecoveryBar(st, en, isRecUnk, isRecReq, isFaulted, isCfgSync, faultMsg, showRecoveryBar);
         if (showConsistencyBar) {
             _consistencyBar.Severity = isCfgRec ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
@@ -867,6 +897,24 @@ public sealed partial class DashboardView : ShellPageBase {
             SetToolTipIfChanged(_kpiQualityBadge, null);
         }
         RenderEventsList(lang);
+    }
+
+    private void RenderStartupIssueBar(bool en, bool isTunSkipped, bool isCoreFailed, string message, bool show) {
+        if (show) {
+            _startupIssueBar.Severity = isTunSkipped ? InfoBarSeverity.Warning : InfoBarSeverity.Error;
+            _startupIssueBar.Title = isTunSkipped
+                ? (en ? "TUN auto-resume requires authorization" : "TUN 自动恢复需要授权")
+                : isCoreFailed
+                    ? (en ? "Core failed to start automatically" : "内核自动启动失败")
+                    : (en ? "Startup initialization failed" : "启动初始化失败");
+            _startupIssueBar.Message = message;
+            _startupPrimaryBtn.Content = isTunSkipped ? (en ? "Start Core" : "启动内核") : (en ? "Retry Start" : "重试启动");
+            _startupLogsBtn.Content = en ? "Open Logs" : "打开日志";
+            SetVis(_startupPrimaryBtn, true);
+            SetVis(_startupLogsBtn, !isTunSkipped);
+        }
+        _startupIssueBar.IsOpen = show;
+        SetVis(_startupIssueBar, show);
     }
 
     private void RenderRecoveryBar(CoreRuntimeStatus st, bool en, bool isUnknown, bool isRequired,

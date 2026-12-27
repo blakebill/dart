@@ -5,6 +5,7 @@ using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
+using Dart.Core.Services;
 using Dart.Core.SystemIntegration;
 using Microsoft.UI.Dispatching;
 using static System.Math;
@@ -26,11 +27,12 @@ public sealed partial class SystemTrayIcon : IDisposable {
 
     private readonly DartController _controller;
     private readonly DispatcherQueue _dispatcher;
-    private readonly Action _showWindow, _stateChangedHandler;
+    private readonly Action<string?> _showWindow;
+    private readonly Action _stateChangedHandler;
     private readonly Func<Task> _toggleCoreWithUiAsync, _quitAsync;
     private readonly nint[] _icons = new nint[4];
     private nint _hwnd, _suspendResumeHandle;
-    private string? _windowClassName;
+    private string? _windowClassName, _pendingBalloonTab;
     private uint _wmTaskbarCreated;
     private bool _added, _menuOpen;
     private volatile bool _isDeepSleeping;
@@ -39,7 +41,7 @@ public sealed partial class SystemTrayIcon : IDisposable {
     private long _lastTipTick, _lastShowClickAt, _lastHoverTick, _prevUp, _prevDown, _latestUp, _latestDown;
 
     public SystemTrayIcon(DartController controller, DispatcherQueue dispatcher,
-        Action showWindow, Func<Task> toggleCoreWithUiAsync, Func<Task> quitAsync) {
+        Action<string?> showWindow, Func<Task> toggleCoreWithUiAsync, Func<Task> quitAsync) {
         (_controller, _dispatcher, _showWindow, _toggleCoreWithUiAsync, _quitAsync) =
             (controller, dispatcher, showWindow, toggleCoreWithUiAsync, quitAsync);
         _stateChangedHandler = () => _dispatcher.TryEnqueue(RefreshStatus);
@@ -72,7 +74,8 @@ public sealed partial class SystemTrayIcon : IDisposable {
         if (_hwnd != 0) TryIgnore(() =>
             _suspendResumeHandle = W32.RegisterSuspendResumeNotification(_hwnd, W32.DEVICE_NOTIFY_WINDOW_HANDLE));
         ReloadIconsForCurrentDpi(force: true); _lastVisualMode = CurrentVisualMode();
-        var nid = CreateNotifyData(AppConstants.AppName, ActiveIconHandle()); _added = W32.Shell_NotifyIconW(W32.NIM_ADD, ref nid);
+        _currentTip = FormatStoppedTooltip();
+        var nid = CreateNotifyData(_currentTip, ActiveIconHandle()); _added = W32.Shell_NotifyIconW(W32.NIM_ADD, ref nid);
     }
     public void ApplyTheme(bool isDark) => TryIgnore(() => {
         W32.SetPreferredAppMode(isDark ? 2 : 3); W32.FlushMenuThemes();
@@ -104,6 +107,8 @@ public sealed partial class SystemTrayIcon : IDisposable {
         return _icons[slot];
     }
     private int CurrentVisualMode() => !_controller.Core.IsRunning ? 0 : (_controller.Store.CurrentEnableTun ? 2 : 1);
+    private string FormatStoppedTooltip() =>
+        BackgroundNotificationRouter.FormatTrayStoppedTooltip(_controller.StartupIssueKind, _controller.Store.CurrentLanguage);
     private static string FormatRateTip(long up, long down) =>
         $"{AppConstants.AppName}\n↑ {I18n.FormatRate(up)}   ↓ {I18n.FormatRate(down)}";
     private static bool IsSigRateChange(long c, long p) => (p == 0) != (c == 0) || Abs(c - p) >= Max(1024, Max(p, c) * 0.15);
@@ -122,7 +127,23 @@ public sealed partial class SystemTrayIcon : IDisposable {
         if (!_added) return;
         var mode = CurrentVisualMode(); var changed = _lastVisualMode != mode;
         _lastVisualMode = mode;
-        if (mode == 0) { _prevUp = _prevDown = 0; ApplyTip(AppConstants.AppName, force: true); } else if (changed) ApplyTip(_currentTip, force: true);
+        if (mode == 0) { _prevUp = _prevDown = 0; ApplyTip(FormatStoppedTooltip(), force: true); } else if (changed) ApplyTip(_currentTip, force: true);
+    }
+    public bool ShowBalloonNotification(string title, string message, bool isError, string targetTab = "dashboard") {
+        if (_hwnd == 0 || !_added) return false;
+        var safeTitle = BackgroundNotificationRouter.TruncateForWin32(title, BackgroundNotificationRouter.MaxWin32BalloonTitleLength);
+        var safeMessage = BackgroundNotificationRouter.TruncateForWin32(message, BackgroundNotificationRouter.MaxWin32BalloonMessageLength);
+        var resolvedTab = string.IsNullOrWhiteSpace(targetTab) ? "dashboard" : targetTab;
+        Volatile.Write(ref _pendingBalloonTab, resolvedTab);
+        bool DeliverOnUi() {
+            if (_hwnd == 0 || !_added) return false;
+            var tip = _controller.Core.IsRunning ? _currentTip : FormatStoppedTooltip();
+            _currentTip = tip;
+            var nid = CreateBalloonNotifyData(tip, ActiveIconHandle(), safeTitle, safeMessage, isError);
+            return W32.Shell_NotifyIconW(W32.NIM_MODIFY, ref nid);
+        }
+        if (_dispatcher.HasThreadAccess) return DeliverOnUi();
+        return _dispatcher.TryEnqueue(() => DeliverOnUi());
     }
     public void SetDeepSleepMode(bool active) {
         _isDeepSleeping = active;
@@ -130,8 +151,12 @@ public sealed partial class SystemTrayIcon : IDisposable {
             Volatile.Write(ref _lastHoverTick, 0);
             Volatile.Write(ref _latestUp, 0); Volatile.Write(ref _latestDown, 0);
             _prevUp = _prevDown = 0;
-            if (_added && !string.Equals(_currentTip, AppConstants.AppName, StringComparison.Ordinal)) {
-                void Reset() { if (_isDeepSleeping) ApplyTip(AppConstants.AppName); }
+            var idleTip = _controller.Core.IsRunning ? AppConstants.AppName : FormatStoppedTooltip();
+            if (_added && !string.Equals(_currentTip, idleTip, StringComparison.Ordinal)) {
+                void Reset() {
+                    if (!_isDeepSleeping) return;
+                    ApplyTip(_controller.Core.IsRunning ? AppConstants.AppName : FormatStoppedTooltip());
+                }
                 if (_dispatcher.HasThreadAccess) Reset(); else _dispatcher.TryEnqueue(Reset);
             }
         } else if (_added && _controller.Core.IsRunning) _dispatcher.TryEnqueue(RefreshLiveTooltipDirect);
@@ -162,6 +187,18 @@ public sealed partial class SystemTrayIcon : IDisposable {
         for (var i = 0; i < max; i++) nid.szTip[i] = tooltip[i];
         nid.szTip[max] = 0; return nid;
     }
+    private unsafe W32.NOTIFYICONDATAW CreateBalloonNotifyData(string tooltip, nint hIcon, string title, string message, bool isError) {
+        var nid = CreateNotifyData(tooltip, hIcon);
+        nid.uFlags |= W32.NIF_INFO;
+        nid.dwInfoFlags = isError ? W32.NIIF_ERROR : W32.NIIF_WARNING;
+        var titleLen = Min(title.Length, BackgroundNotificationRouter.MaxWin32BalloonTitleLength);
+        for (var i = 0; i < titleLen; i++) nid.szInfoTitle[i] = title[i];
+        nid.szInfoTitle[titleLen] = 0;
+        var msgLen = Min(message.Length, BackgroundNotificationRouter.MaxWin32BalloonMessageLength);
+        for (var i = 0; i < msgLen; i++) nid.szInfo[i] = message[i];
+        nid.szInfo[msgLen] = 0;
+        return nid;
+    }
     private void PulseDeepSleepHoverTooltip(bool throttle) {
         if (!_isDeepSleeping || !_added || !_controller.Core.IsRunning) return;
         var now = Environment.TickCount64;
@@ -189,7 +226,11 @@ public sealed partial class SystemTrayIcon : IDisposable {
                         case W32.WM_MOUSEMOVE: PulseDeepSleepHoverTooltip(true); return 0;
                         case W32.WM_LBUTTONUP or W32.WM_LBUTTONDBLCLK:
                             var now = Environment.TickCount64;
-                            if (now - _lastShowClickAt >= 350) { _lastShowClickAt = now; _showWindow(); }
+                            if (now - _lastShowClickAt >= 350) { _lastShowClickAt = now; _showWindow(null); }
+                            return 0;
+                        case W32.NIN_BALLOONUSERCLICK:
+                            var targetTab = Interlocked.Exchange(ref _pendingBalloonTab, null);
+                            _showWindow(targetTab);
                             return 0;
                         case W32.WM_RBUTTONUP or W32.WM_CONTEXTMENU:
                             PulseDeepSleepHoverTooltip(false); ShowContextMenu();
@@ -244,7 +285,7 @@ public sealed partial class SystemTrayIcon : IDisposable {
             switch (cmd) {
                 case CmdToggleCore:
                     if (!_controller.Core.IsRunning && !_controller.GetStartReadiness().IsReady) {
-                        _showWindow();
+                        _showWindow(null);
                         break;
                     }
                     if (!_controller.Core.IsRunning && _controller.Store.CurrentEnableTun
@@ -254,13 +295,13 @@ public sealed partial class SystemTrayIcon : IDisposable {
                     else await _controller.StartCoreAsync();
                     break;
                 case CmdToggleSysProxy: await _controller.SetSystemProxyAsync(!menuSysProxyOn); break;
-                case CmdShowWindow: _showWindow(); break;
+                case CmdShowWindow: _showWindow(null); break;
                 case CmdQuit: await _quitAsync(); break;
                 default:
                     foreach (var m in ClashModes) if (m.Cmd == cmd) { await _controller.SetClashModeAsync(m.Mode); break; }
                     break;
             }
-        } catch (OperationSupersededException) { } catch (TunElevationCanceledException ex) { _controller.RaiseToast(ex.Message, false); } catch (Exception ex) { _showWindow(); _controller.RaiseToast(ex.Message, true); }
+        } catch (OperationSupersededException) { } catch (TunElevationCanceledException ex) { _controller.RaiseToast(ex.Message, false); } catch (Exception ex) { _showWindow(null); _controller.RaiseToast(ex.Message, true); }
     }
 
     public void Dispose() {

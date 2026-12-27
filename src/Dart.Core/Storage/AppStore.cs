@@ -49,7 +49,7 @@ public sealed class AppStore {
     public const int MaxCustomNodes = 2000;
     public const int MaxTotalSubscriptionNodes = 100_000;
     public const int MaxTotalProxyProviders = 10_000;
-    private const int MaxAutoUpdateMins = 365 * 24 * 60;
+    public const int MaxAutoUpdateMins = 365 * 24 * 60;
     private static readonly SearchValues<char> SafeIdChars = SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_-");
     private static readonly SearchValues<char> PayloadStemChars =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
@@ -1111,6 +1111,7 @@ public sealed class AppStore {
         sub.Id = string.IsNullOrWhiteSpace(sub.Id) ? Guid.NewGuid().ToString() : sub.Id.Trim();
         Arg(sub.Id.Length > MaxIdLength, $"Subscription ID exceeds maximum length ({MaxIdLength}).");
         sub.AutoUpdateMinutes = Math.Clamp(sub.AutoUpdateMinutes, 0, MaxAutoUpdateMins);
+        sub.WebPageUrl = SubscriptionService.ParseProfileWebPageUrl(sub.WebPageUrl);
         sub.Nodes = [.. (sub.Nodes ?? []).OfType<ProxyNode>()];
         sub.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders);
         sub.ConfigHash = ModelFingerprints.ConfigFingerprint(sub);
@@ -1231,7 +1232,7 @@ public sealed class AppStore {
 
     private static HydratedSubscription BuildSubscriptionReplacement(
         SubscriptionIndexEntry ex, HydratedSubscription content, bool replaceUserInfo) => new() {
-            Id = ex.Id, Name = ex.Name, Url = ex.Url,
+            Id = ex.Id, Name = ex.Name, Url = ex.Url, WebPageUrl = ex.WebPageUrl,
             AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
             UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
             AutoUpdateLastAttemptAt = ex.AutoUpdateLastAttemptAt,
@@ -1246,15 +1247,17 @@ public sealed class AppStore {
 
     public bool TryCommitSubscriptionRefresh(
         in SubscriptionRefreshTicket ticket, ParsedSubscriptionResult parsed, string raw, SubscriptionUserInfo? fetchedUserInfo,
-        long updatedAt, out RefreshCommitStatus status, out HydratedSubscription? previous, out HydratedSubscription? saved) {
+        long updatedAt, out RefreshCommitStatus status, out HydratedSubscription? previous, out HydratedSubscription? saved,
+        string? fetchedWebPageUrl = null) {
         var tk = ticket;
+        var parsedWebPageUrl = SubscriptionService.ParseProfileWebPageUrl(fetchedWebPageUrl);
         return TryCommitSubscriptionContentCore(
             tk.Id, tk.StoreEpoch,
             ex => ValidateEntryRefreshStamp(
                 ex.ObjectGeneration, tk.ObjectGeneration, ex.ContentRevision, tk.ContentRevision,
                 ex.SourceRevision, tk.SourceRevision, Eq((ex.Url ?? "").Trim(), (tk.Url ?? "").Trim())),
             ex => new() {
-                Id = ex.Id, Name = ex.Name, Url = ex.Url,
+                Id = ex.Id, Name = ex.Name, Url = ex.Url, WebPageUrl = parsedWebPageUrl ?? ex.WebPageUrl,
                 AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
                 UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
                 AutoUpdateLastAttemptAt = ex.AutoUpdateLastAttemptAt > 0 ? ex.AutoUpdateLastAttemptAt : (updatedAt > 0 ? updatedAt : NowMs),

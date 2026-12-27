@@ -450,13 +450,14 @@ public class SubscriptionMetadata {
     public long MetadataRevision { get; set; } = 1;
     public long SourceRevision { get; set; } = 1;
     public long ContentRevision { get; set; } = 1;
+    [JI(Condition = JIC.WhenWritingNull)] public string? WebPageUrl { get; set; }
     [JI(Condition = JIC.WhenWritingNull)] public List<FallbackNodeEntry>? FallbackNodes { get; set; }
     [JI] public bool CanRollback { get; set; }
     public void CopyMetadataTo(SubscriptionMetadata d) {
         (d.Id, d.Name, d.Url, d.Format, d.AutoUpdateMinutes, d.UpdateViaProxy) =
             (Id, Name, Url, Format, AutoUpdateMinutes, UpdateViaProxy);
-        (d.AutoUpdateLastAttemptAt, d.UserInfo, d.UpdatedAt, d.ConfigHash) =
-            (AutoUpdateLastAttemptAt, UserInfo?.Clone(), UpdatedAt, ConfigHash);
+        (d.AutoUpdateLastAttemptAt, d.UserInfo, d.UpdatedAt, d.ConfigHash, d.WebPageUrl) =
+            (AutoUpdateLastAttemptAt, UserInfo?.Clone(), UpdatedAt, ConfigHash, WebPageUrl);
         (d.NodeCount, d.ProviderCount, d.CanRollback) = (NodeCount, ProviderCount, CanRollback);
         (d.ObjectGeneration, d.MetadataRevision, d.SourceRevision, d.ContentRevision) =
             (ObjectGeneration, MetadataRevision, SourceRevision, ContentRevision);

@@ -4,6 +4,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Dart.Core.Models;
+using Dart.Core.Storage;
 using static Dart.Core.Models.Rt;
 using SC = System.StringComparer;
 
@@ -20,7 +21,11 @@ public sealed class ParsedSubscriptionResult {
 
 public sealed class FetchedSubscriptionResult {
     public string Raw { get; init; } = "";
-    public ParsedSubscriptionResult Parsed { get; init; } = new(); public SubscriptionUserInfo? UserInfo { get; init; }
+    public ParsedSubscriptionResult Parsed { get; init; } = new();
+    public SubscriptionUserInfo? UserInfo { get; init; }
+    public string? ProfileName { get; init; }
+    public int? UpdateIntervalMinutes { get; init; }
+    public string? WebPageUrl { get; init; }
 }
 
 public static class SubscriptionService {
@@ -104,14 +109,17 @@ public static class SubscriptionService {
             if (linksFb != null && ua.StartsWith("Mozilla/5.0", Ord)) break;
             if (overallCt.IsCancellationRequested) { userCt.ThrowIfCancellationRequested(); lastErr ??= new TimeoutException("Timed out fetching subscription."); break; }
             try {
-                var (body, ui, status) = await ExecuteGetAsync(uri, ua, routePort, overallCt).ConfigureAwait(false);
-                if (status is < 200 or >= 300) {
-                    lastErr = new HttpRequestException($"Subscription server returned HTTP {status}.");
-                    if (status is 400 or 401 or 403 or 406) { tryAlt = true; continue; }
-                    if (status is >= 500 or 407) tryAlt = true; break;
+                var r = await ExecuteGetAsync(uri, ua, routePort, overallCt).ConfigureAwait(false);
+                if (r.StatusCode is < 200 or >= 300) {
+                    lastErr = new HttpRequestException($"Subscription server returned HTTP {r.StatusCode}.");
+                    if (r.StatusCode is 400 or 401 or 403 or 406) { tryAlt = true; continue; }
+                    if (r.StatusCode is >= 500 or 407) tryAlt = true; break;
                 }
-                var parsed = await ParseContentAsync(body, userCt).ConfigureAwait(false);
-                var cur = new FetchedSubscriptionResult { Raw = body, Parsed = parsed, UserInfo = ui };
+                var parsed = await ParseContentAsync(r.Body, userCt).ConfigureAwait(false);
+                var cur = new FetchedSubscriptionResult {
+                    Raw = r.Body, Parsed = parsed, UserInfo = r.UserInfo,
+                    ProfileName = r.ProfileName, UpdateIntervalMinutes = r.UpdateIntervalMinutes, WebPageUrl = r.WebPageUrl
+                };
                 if (parsed.Format == "clash" && (parsed.Nodes.Count > 0 || parsed.ClashProxyProviders.Count > 0))
                     return (cur, linksFb, null, false);
                 if (parsed.Format == "links" && parsed.Nodes.Count > 0) { linksFb ??= cur; if (++linksHits >= 2) break; } else tryAlt = true;
@@ -123,7 +131,7 @@ public static class SubscriptionService {
     public static async Task<List<string>> FetchRemoteRuleSetAsync(
         string url, string target, int proxyPort, CancellationToken ct = default) {
         var uri = ParseHttpUri(url, "Remote rule URL"); const string ua = "clash-verge/v2.0.2";
-        (string Body, SubscriptionUserInfo? UserInfo, int StatusCode) resp = default; var ok = false;
+        HttpGetResponse resp = default; var ok = false;
         if (proxyPort > 0) try {
                 var p = await ExecuteGetAsync(uri, ua, proxyPort, ct).ConfigureAwait(false);
                 if (p.StatusCode is not (>= 500 or 407)) { resp = p; ok = true; }
@@ -132,6 +140,109 @@ public static class SubscriptionService {
         if (resp.StatusCode is < 200 or >= 300) throw new HttpRequestException($"Rule-set server returned HTTP {resp.StatusCode}.");
         return LocalRulesEngine.RuleListToClashRules(resp.Body ?? "", target) is { Count: > 0 } rules
             ? rules : throw new InvalidDataException("Remote rule-set response did not contain any valid rules.");
+    }
+
+    internal readonly record struct HttpGetResponse(
+        string Body, SubscriptionUserInfo? UserInfo, string? ProfileName,
+        int? UpdateIntervalMinutes, string? WebPageUrl, int StatusCode);
+
+    private static readonly string[] StrippedConfigExtensions = [".yaml", ".yml", ".txt", ".conf"];
+
+    public static string? ParseContentDispositionFilename(string? headerValue) {
+        if (string.IsNullOrWhiteSpace(headerValue)) return null;
+        string? extCandidate = null, plainCandidate = null;
+        var span = headerValue.AsSpan();
+        var i = 0;
+        while (i < span.Length) {
+            var start = i;
+            var inQuotes = false;
+            var escaped = false;
+            while (i < span.Length) {
+                var ch = span[i];
+                if (escaped) { escaped = false; i++; continue; }
+                if (inQuotes && ch == '\\') { escaped = true; i++; continue; }
+                if (ch == '"') { inQuotes = !inQuotes; i++; continue; }
+                if (!inQuotes && ch == ';') break;
+                i++;
+            }
+            var segment = span[start..i].Trim();
+            if (i < span.Length && span[i] == ';') i++;
+            var eq = segment.IndexOf('=');
+            if (eq <= 0) continue;
+            var key = segment[..eq].Trim();
+            var rawVal = segment[(eq + 1)..].Trim();
+            if (rawVal.IsEmpty) continue;
+            if (key.Equals("filename*", StringComparison.OrdinalIgnoreCase)) {
+                var v = UnwrapQuotes(rawVal);
+                var q1 = v.IndexOf('\'');
+                if (q1 >= 0) {
+                    var q2 = v.IndexOf('\'', q1 + 1);
+                    if (q2 >= 0) v = v[(q2 + 1)..];
+                }
+                extCandidate ??= SanitizeProfileFilename(UnescapePercentEncoded(v));
+            } else if (key.Equals("filename", StringComparison.OrdinalIgnoreCase)) {
+                var v = UnwrapQuotes(rawVal);
+                if (v.Contains('%')) v = UnescapePercentEncoded(v);
+                plainCandidate ??= SanitizeProfileFilename(v);
+            }
+        }
+        return extCandidate ?? plainCandidate;
+    }
+
+    private static string UnwrapQuotes(ReadOnlySpan<char> raw) {
+        if (raw.Length < 2 || raw[0] != '"' || raw[^1] != '"') return raw.ToString();
+        var inner = raw[1..^1];
+        if (inner.IndexOf('\\') < 0) return inner.ToString();
+        var sb = new StringBuilder(inner.Length);
+        for (var j = 0; j < inner.Length; j++) {
+            if (inner[j] == '\\' && j + 1 < inner.Length && inner[j + 1] is '"' or '\\') j++;
+            sb.Append(inner[j]);
+        }
+        return sb.ToString();
+    }
+
+    private static string UnescapePercentEncoded(string value) {
+        if (string.IsNullOrEmpty(value) || !value.Contains('%')) return value;
+        try { return Uri.UnescapeDataString(value); } catch { return value; }
+    }
+
+    private static string? SanitizeProfileFilename(string? raw) {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var s = raw.Trim();
+        var lastSep = s.LastIndexOfAny(['/', '\\']);
+        if (lastSep >= 0) s = s[(lastSep + 1)..];
+        if (s.IndexOfAny(['\r', '\n', '\0']) >= 0 || s.Any(char.IsControl)) {
+            var sb = new StringBuilder(s.Length);
+            foreach (var c in s) if (!char.IsControl(c)) sb.Append(c);
+            s = sb.ToString();
+        }
+        s = s.Trim();
+        foreach (var ext in StrippedConfigExtensions) {
+            if (s.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) {
+                s = s[..^ext.Length].Trim();
+                break;
+            }
+        }
+        return s.Length == 0 || s is "." or ".." ? null : s;
+    }
+
+    public static int? ParseProfileUpdateIntervalMinutes(string? headerValue) {
+        if (string.IsNullOrWhiteSpace(headerValue)) return null;
+        if (!double.TryParse(headerValue.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var hours)
+            || !double.IsFinite(hours) || hours <= 0) return null;
+        if (hours >= AppStore.MaxAutoUpdateMins / 60.0) return AppStore.MaxAutoUpdateMins;
+        var mins = Math.Round(hours * 60.0, MidpointRounding.AwayFromZero);
+        if (mins < 1) return null;
+        return mins >= AppStore.MaxAutoUpdateMins ? AppStore.MaxAutoUpdateMins : (int)mins;
+    }
+
+    public static string? ParseProfileWebPageUrl(string? headerValue) {
+        if (string.IsNullOrWhiteSpace(headerValue)) return null;
+        var trimmed = headerValue.Trim();
+        return Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+            && !string.IsNullOrWhiteSpace(uri.Host)
+            ? uri.AbsoluteUri : null;
     }
 
     public static SubscriptionUserInfo? ParseSubscriptionUserInfo(string? headerValue) {
@@ -152,10 +263,10 @@ public static class SubscriptionService {
         return upload == null && download == null && total == null && expire == null
             ? null : new() { Upload = upload, Download = download, Total = total, Expire = expire };
     }
-    internal static Task<(string Body, SubscriptionUserInfo? UserInfo, int StatusCode)> ExecuteGetForTestAsync(
+    internal static Task<HttpGetResponse> ExecuteGetForTestAsync(
         Uri uri, string userAgent, int proxyPort, int bodyReadTimeoutMs, CancellationToken ct) =>
         ExecuteGetAsync(uri, userAgent, proxyPort, ct, bodyReadTimeoutMs);
-    private static async Task<(string Body, SubscriptionUserInfo? UserInfo, int StatusCode)> ExecuteGetAsync(
+    private static async Task<HttpGetResponse> ExecuteGetAsync(
         Uri uri, string userAgent, int proxyPort, CancellationToken ct, int? bodyReadTimeoutMs = null) {
         using var owned = proxyPort > 0 ? new HttpClient(CreateHttpHandler(proxyPort), true) { Timeout = TimeSpan.FromSeconds(25), MaxResponseContentBufferSize = MaxSubscriptionBytes } : null;
         var (readTo, totalTo) = (TimeSpan.FromMilliseconds(bodyReadTimeoutMs ?? 15_000),
@@ -168,6 +279,14 @@ public static class SubscriptionService {
                 .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, totalCts.Token).ConfigureAwait(false);
             var ui = resp.Headers.TryGetValues("subscription-userinfo", out var v)
                 ? ParseSubscriptionUserInfo(v.FirstOrDefault()) : null;
+            var cdRaw = resp.Content.Headers.TryGetValues("Content-Disposition", out var cdVals)
+                ? cdVals.FirstOrDefault()
+                : (resp.Headers.TryGetValues("Content-Disposition", out var cdHdrVals) ? cdHdrVals.FirstOrDefault() : null);
+            var profileName = ParseContentDispositionFilename(cdRaw);
+            var updateIntervalMins = resp.Headers.TryGetValues("profile-update-interval", out var ivVals)
+                ? ParseProfileUpdateIntervalMinutes(ivVals.FirstOrDefault()) : null;
+            var webPageUrl = resp.Headers.TryGetValues("profile-web-page-url", out var wpVals)
+                ? ParseProfileWebPageUrl(wpVals.FirstOrDefault()) : null;
             await using var stream = await resp.Content.ReadAsStreamAsync(totalCts.Token).ConfigureAwait(false);
             using var ms = new MemoryStream(); using var chunkCts = CancellationTokenSource.CreateLinkedTokenSource(totalCts.Token);
             var buf = ArrayPool<byte>.Shared.Rent(32768);
@@ -178,7 +297,8 @@ public static class SubscriptionService {
                     if (ms.Length + read > MaxSubscriptionBytes) throw new InvalidDataException("Response exceeds 32 MB limit.");
                 }
             } finally { ArrayPool<byte>.Shared.Return(buf); }
-            return (Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length), ui, (int)resp.StatusCode);
+            return new(Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length), ui,
+                profileName, updateIntervalMins, webPageUrl, (int)resp.StatusCode);
         } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException($"Timed out reading response from {uri.Host}."); }
     }
 

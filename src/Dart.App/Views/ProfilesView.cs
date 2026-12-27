@@ -183,7 +183,7 @@ public sealed partial class ProfilesView : ShellPageBase {
         hc.Add(HashCode.Combine(lang, ThemeKey, activeId));
         foreach (var s in subs) {
             hc.Add(HashCode.Combine(s.Id, s.Name, s.Url, s.NodeCount, s.ProviderCount, s.AutoUpdateMinutes, s.UpdatedAt, s.CanRollback));
-            hc.Add(HashCode.Combine(s.MetadataRevision, s.ContentRevision, s.UpdateViaProxy, s.ConfigHash, _updatingSubIds.Contains(s.Id)));
+            hc.Add(HashCode.Combine(s.MetadataRevision, s.ContentRevision, s.UpdateViaProxy, s.ConfigHash, _updatingSubIds.Contains(s.Id), s.WebPageUrl));
             hc.Add(HashCode.Combine(s.UserInfo?.Upload, s.UserInfo?.Download, s.UserInfo?.Total, s.UserInfo?.Expire));
         }
         SyncStaticList(_cardsStack, subs, hc.ToHashCode(), ref _lastCardsHash,
@@ -219,6 +219,18 @@ public sealed partial class ProfilesView : ShellPageBase {
                   hadLocal ? "已停用远程订阅，当前仅使用本地节点与内置规则。"
                            : "已停用远程订阅（当前无启用的本地节点，已停止内核）。");
         });
+        var webPageUrl = sub.WebPageUrl;
+        var hasWebPage = !string.IsNullOrWhiteSpace(webPageUrl);
+        var openPageLabel = hasWebPage ? I18n.T("subs.openPage", lang) : "";
+        Button? openPageBtn = null;
+        if (hasWebPage) {
+            openPageBtn = MakeBtn(padding: new(8, 0, 8, 0));
+            openPageBtn.Height = 32;
+            openPageBtn.MinHeight = 32;
+            openPageBtn.Content = FluentIcon("\uE8A7", 13);
+            SetA11y(openPageBtn, $"{openPageLabel} {sub.Name}", openPageLabel);
+            openPageBtn.Click += (_, _) => TryOpenShellTarget(webPageUrl);
+        }
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight,
             MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl, async () => {
                 if (Ctrl.Store.GetSubscriptionMetadata(subId) is not { } latest) { Refresh(); return; }
@@ -228,6 +240,7 @@ public sealed partial class ProfilesView : ShellPageBase {
                 if (Ctrl.Store.GetSubscriptionMetadata(subId) == null) { Refresh(); return; }
                 if (await AD.ShowRawProfileEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh();
             }),
+            hasWebPage ? MakeMenuItem(openPageLabel, "\uE8A7", () => TryOpenShellTarget(webPageUrl)) : null,
             sub.CanRollback ? MakeAsyncMenuItem(I18n.T("subs.rollback", lang), "\uE7A7", Ctrl, async () => {
                 if (Ctrl.Store.GetSubscriptionMetadata(subId) is not { } latest) { Refresh(); return; }
                 var ok = await AD.ShowDeleteConfirmDialogAsync(XamlRoot,
@@ -256,7 +269,7 @@ public sealed partial class ProfilesView : ShellPageBase {
         };
         SetName(splitBtn, $"{splitLbl} {sub.Name}");
         splitBtn.Click += async (_, _) => await OnSubscriptionPrimaryActionAsync(subId, splitBtn, updRing, updIcon);
-        var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(8, actionBtn, splitBtn)), new(12, 8, 12, 8));
+        var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(8, openPageBtn, actionBtn, splitBtn)), new(12, 8, 12, 8));
         if (isActive) {
             (card.Background, card.BorderBrush) = (SelectedSurfaceBrush(), SelectedBorderBrush());
             if (IsHighContrast) card.BorderThickness = new(2);

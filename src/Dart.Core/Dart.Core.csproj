@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <PackageReference Include="YamlDotNet" Version="18.1.2" />
+    <InternalsVisibleTo Include="Dart" />
     <InternalsVisibleTo Include="Dart.Tests" />
   </ItemGroup>
 </Project>

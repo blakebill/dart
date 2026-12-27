@@ -25,7 +25,7 @@ public sealed record RunningCoreTopology(
 public sealed class RuntimeApplyUnknownException(string message, Exception? inner = null)
     : InvalidOperationException(message, inner);
 
-public sealed class ApplyAttemptRef { public long TargetCoreGen; }
+public sealed class ApplyAttemptRef { public long TargetCoreGen { get; set; } }
 
 public sealed record PreparedKernelApply(
     HydratedSubscription Profile, AppSettings Settings, BuiltCoreConfig Built, ConfigInputSnapshot InputSnapshot,

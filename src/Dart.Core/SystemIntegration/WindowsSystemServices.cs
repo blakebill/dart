@@ -268,7 +268,7 @@ public static partial class TunAdapterService {
         return found;
     }
 
-    public static unsafe List<W32.MIB_IPFORWARD_ROW2> ApplyBypassRoutes(IReadOnlyList<string>? cidrs) {
+    internal static unsafe List<W32.MIB_IPFORWARD_ROW2> ApplyBypassRoutes(IReadOnlyList<string>? cidrs) {
         List<W32.MIB_IPFORWARD_ROW2> added = [];
         if (cidrs is not { Count: > 0 }) return added;
         HashSet<uint> tunIdx = [];
@@ -337,7 +337,7 @@ public static partial class TunAdapterService {
         return r;
     }
 
-    public static void RemoveBypassRoutes(IReadOnlyList<W32.MIB_IPFORWARD_ROW2>? routes) {
+    internal static void RemoveBypassRoutes(IReadOnlyList<W32.MIB_IPFORWARD_ROW2>? routes) {
         if (routes is not { Count: > 0 }) return;
         for (var i = routes.Count - 1; i >= 0; i--) {
             var r = routes[i];

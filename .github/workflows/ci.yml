@@ -117,7 +117,109 @@ jobs:
         run: ./scripts/fetch-core.ps1 -Arch ${{ matrix.fletch_arch }}
 
       - name: Build & run unit tests (${{ matrix.arch }})
-        run: dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release
+        run: dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release --report-trx --results-directory TestResults/${{ matrix.arch }}
+
+      - name: Publish unit test summary (${{ matrix.arch }})
+        if: always()
+        env:
+          TEST_ARCH: ${{ matrix.arch }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) { exit 0 }
+          $resultsDir = Join-Path 'TestResults' $env:TEST_ARCH
+          $lines = [System.Collections.Generic.List[string]]::new()
+          $lines.Add("### Unit Tests ($env:TEST_ARCH)")
+          $lines.Add('')
+
+          $trxFiles = if (Test-Path $resultsDir) {
+            @(Get-ChildItem -Path $resultsDir -Filter '*.trx' -Recurse -File -ErrorAction SilentlyContinue)
+          } else {
+            @()
+          }
+
+          if ($trxFiles.Count -eq 0) {
+            $lines.Add('> No TRX test reports were found. Build or test execution may have failed before producing results.')
+            $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            exit 0
+          }
+
+          $total = 0
+          $passed = 0
+          $failed = 0
+          $skipped = 0
+          $failures = [System.Collections.Generic.List[object]]::new()
+
+          foreach ($file in $trxFiles) {
+            try {
+              [xml]$doc = Get-Content -Path $file.FullName -Raw -Encoding utf8
+              $counters = $doc.TestRun.ResultSummary.Counters
+              if ($null -ne $counters) {
+                $total += [int]$counters.total
+                $passed += [int]$counters.passed
+                $failed += [int]$counters.failed + [int]$counters.error + [int]$counters.timeout + [int]$counters.aborted
+                $skipped += [int]$counters.notExecuted
+              }
+              $results = @($doc.TestRun.Results.UnitTestResult)
+              foreach ($r in $results) {
+                if ($null -ne $r -and $r.outcome -in @('Failed', 'Error', 'Timeout', 'Aborted')) {
+                  $failures.Add([pscustomobject]@{
+                    Name       = $r.testName
+                    Outcome    = $r.outcome
+                    Duration   = $r.duration
+                    Message    = $r.Output.ErrorInfo.Message
+                    StackTrace = $r.Output.ErrorInfo.StackTrace
+                  })
+                }
+              }
+            } catch {
+              $lines.Add("> Warning: failed to parse TRX file ``$($file.Name)``: $($_.Exception.Message)")
+            }
+          }
+
+          $lines.Add('| Total | Passed | Failed | Skipped |')
+          $lines.Add('| ---: | ---: | ---: | ---: |')
+          $lines.Add("| $total | $passed | $failed | $skipped |")
+
+          if ($failures.Count -gt 0) {
+            $lines.Add('')
+            $lines.Add('#### Failing Tests')
+            $maxDisplayed = 50
+            $shown = 0
+            foreach ($f in $failures) {
+              if ($shown -ge $maxDisplayed) {
+                $remaining = $failures.Count - $maxDisplayed
+                $lines.Add('')
+                $lines.Add("_...and $remaining more failing test(s). Download the ``test-results-$env:TEST_ARCH`` artifact for full TRX details._")
+                break
+              }
+              $shown++
+              $encodedName = [System.Net.WebUtility]::HtmlEncode($f.Name)
+              $lines.Add('')
+              $lines.Add("<details><summary><code>$encodedName</code> ($($f.Outcome), $($f.Duration))</summary>")
+              $lines.Add('')
+              if (-not [string]::IsNullOrWhiteSpace($f.Message)) {
+                $lines.Add('```text')
+                $lines.Add($f.Message.TrimEnd())
+                $lines.Add('```')
+              }
+              if (-not [string]::IsNullOrWhiteSpace($f.StackTrace)) {
+                $lines.Add('```text')
+                $lines.Add($f.StackTrace.TrimEnd())
+                $lines.Add('```')
+              }
+              $lines.Add('</details>')
+            }
+          }
+
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload unit test results (${{ matrix.arch }})
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.arch }}
+          path: TestResults/${{ matrix.arch }}
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Publish NativeAOT (Release ${{ matrix.rid }})
         run: dotnet publish src/Dart.App/Dart.App.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:Platform=${{ matrix.platform }} -p:EnableNativeAot=true -o publish/aot

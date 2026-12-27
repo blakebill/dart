@@ -23,6 +23,8 @@ public sealed partial class DartController {
     private static void CopyMainConfigSettings(AppSettings src, AppSettings dst) {
         dst.MainConfigYaml = src.MainConfigYaml;
         dst.MixedPort = src.MixedPort;
+        dst.AllowLan = src.AllowLan;
+        dst.BindAddress = src.BindAddress;
         dst.ClashMode = src.ClashMode;
         dst.LogLevel = src.LogLevel;
         dst.EnableIpv6 = src.EnableIpv6;

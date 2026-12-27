@@ -1,7 +1,10 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
@@ -4424,6 +4427,148 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         finally
         {
             store.AfterSnapshotLockBeforeHydrateHookForTest = null;
+        }
+    }
+
+    [Fact]
+    public void AppStore_BindAddressValidationRepair_Fingerprint_And_ClashConfigsAotJson()
+    {
+        var dir = Path.Combine(_tempDir, "lan-store");
+        var store = new AppStore(dir);
+
+        // Default settings
+        var def = store.GetSettings();
+        Assert.False(def.AllowLan);
+        Assert.Equal("*", def.BindAddress);
+
+        // RepairSettings fixes invalid BindAddress to '*'
+        var broken = new AppSettings { BindAddress = "bad-bind-host" };
+        Assert.True(AppStore.RepairSettings(broken));
+        Assert.Equal("*", broken.BindAddress);
+
+        // ValidateSettingsCandidate rejects explicitly invalid non-empty BindAddress
+        Assert.Throws<ArgumentException>(() => store.UpdateSettings(s => s.BindAddress = "not-an-ip"));
+        Assert.Throws<ArgumentException>(() => store.UpdateSettings(s => s.BindAddress = "12345"));
+
+        // Valid updates persist and change ConfigInputSnapshot fingerprint
+        var snap0 = ConfigInputSnapshot.Create("p1", "h1", [], 0, 0, [], store.GetSettings(), "Auto", null);
+        store.UpdateSettings(s => { s.AllowLan = true; s.BindAddress = "192.168.1.44"; });
+        var snap1 = ConfigInputSnapshot.Create("p1", "h1", [], 0, 0, [], store.GetSettings(), "Auto", null);
+        store.UpdateSettings(s => s.BindAddress = "10.0.0.8");
+        var snap2 = ConfigInputSnapshot.Create("p1", "h1", [], 0, 0, [], store.GetSettings(), "Auto", null);
+
+        Assert.NotEqual(snap0.Fingerprint, snap1.Fingerprint);
+        Assert.NotEqual(snap1.Fingerprint, snap2.Fingerprint);
+
+        // ClashConfigsResponse deserializes allow-lan and bind-address via NativeAOT DartJsonContext
+        const string json = """{"mode":"rule","log-level":"info","allow-lan":true,"bind-address":"192.168.1.44","tun":{"enable":false}}""";
+        var cfg = JsonSerializer.Deserialize(json, DartJsonContext.Default.ClashConfigsResponse);
+        Assert.NotNull(cfg);
+        Assert.True(cfg!.AllowLan);
+        Assert.Equal("192.168.1.44", cfg.BindAddress);
+    }
+
+    [Fact]
+    public async Task DartController_AllowLanAndBindAddress_LivePatchAndHttp403FallbackToRestart()
+    {
+        var dir = Path.Combine(_tempDir, "lan-live-patch");
+        Directory.CreateDirectory(dir);
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var return403 = 0;
+        var patchBodies = new ConcurrentQueue<string>();
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var buf = new byte[4096];
+                            var read = await stream.ReadAsync(buf, serverCts.Token);
+                            if (read <= 0) return;
+                            var raw = Encoding.UTF8.GetString(buf, 0, read);
+                            var headerEnd = raw.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                            var firstLine = raw.Split("\r\n", 2)[0];
+                            if (firstLine.StartsWith("PATCH /configs ", StringComparison.Ordinal))
+                            {
+                                var body = headerEnd >= 0 ? raw[(headerEnd + 4)..] : "";
+                                patchBodies.Enqueue(body);
+                                if (Volatile.Read(ref return403) == 1)
+                                {
+                                    var err = Encoding.UTF8.GetBytes(
+                                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 43\r\nConnection: close\r\n\r\n{\"message\":\"disabled in service mode\"}     ");
+                                    await stream.WriteAsync(err, serverCts.Token);
+                                    return;
+                                }
+                            }
+                            var ok = Encoding.UTF8.GetBytes("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                            await stream.WriteAsync(ok, serverCts.Token);
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        try
+        {
+            using var ctrl = new DartController(dir, bundledBinDirectory: dir);
+            ctrl.Store.UpdateSettings(s => s.ClashApiPort = port);
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-lan-rt",
+                Name = "LanRuntime",
+                Format = "clash",
+                Nodes = [new ProxyNode { Name = "HK-01", Type = "socks5", Server = "127.0.0.1", Port = 1080 }],
+                ClashRules = ["MATCH,PROXY"]
+            }, makeActiveIfNone: true);
+            ctrl.AttachMockRunningCoreForTest(apiPort: port, initTopology: true);
+
+            var lifecycle0 = ctrl.Runtime.LifecycleEntryCount;
+
+            // 1. Live PATCH /configs succeeds in standard mode without entering CoreLifecycleLane
+            var hotAllow = await ctrl.SetAllowLanAsync(true);
+            Assert.True(hotAllow);
+            Assert.True(ctrl.Runtime.RunningTopology?.AllowLan);
+            Assert.Equal("*", ctrl.Runtime.RunningTopology?.BindAddress);
+            Assert.Equal(lifecycle0, ctrl.Runtime.LifecycleEntryCount);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
+
+            var hotBind = await ctrl.SetBindAddressAsync("192.168.1.50");
+            Assert.True(hotBind);
+            Assert.True(ctrl.Runtime.RunningTopology?.AllowLan);
+            Assert.Equal("192.168.1.50", ctrl.Runtime.RunningTopology?.BindAddress);
+            Assert.Equal(lifecycle0, ctrl.Runtime.LifecycleEntryCount);
+            Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConfigApplyState);
+
+            var bodies = patchBodies.ToArray();
+            Assert.Contains(bodies, b => b.Contains("\"allow-lan\":true", StringComparison.Ordinal) && b.Contains("\"bind-address\":\"*\"", StringComparison.Ordinal));
+            Assert.Contains(bodies, b => b.Contains("\"allow-lan\":true", StringComparison.Ordinal) && b.Contains("\"bind-address\":\"192.168.1.50\"", StringComparison.Ordinal));
+
+            // 2. HTTP 403 from --disable-http-config-reload in elevated TUN mode falls back to RestartCoreIfRunningAsync (CoreLifecycleLane)
+            Volatile.Write(ref return403, 1);
+            try { await ctrl.SetAllowLanAsync(false); } catch { /* mock core has no fletch.exe binary for full restart */ }
+            Assert.True(ctrl.Runtime.LifecycleEntryCount > lifecycle0);
+            Assert.False(ctrl.Store.GetSettings().AllowLan);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask.WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
         }
     }
 

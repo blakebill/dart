@@ -154,6 +154,12 @@ public sealed class ClashApiClient : IDisposable {
     }
     public Task PatchTunMtuAsync(int mtu, CancellationToken ct = default) =>
         SendStatusAsync(Hm.Patch, "/configs", $$"""{"tun-mtu":{{NormalizeTunMtu(mtu)}}}""", ct: ct);
+    public Task PatchLanBindingAsync(bool allowLan, string bindAddress, CancellationToken ct = default) {
+        var normBind = NormalizeBindAddress(bindAddress);
+        return SendStatusAsync(Hm.Patch, "/configs",
+            $$"""{"allow-lan":{{(allowLan ? "true" : "false")}},"bind-address":{{JsonSerializer.Serialize(normBind, Jc.Compact.String)}}}""",
+            ct: ct);
+    }
     public Task<ClashProxyState?> GetProxyGroupAsync(string groupName, CancellationToken ct = default) =>
         GetAsync($"/proxies/{Uri.EscapeDataString(groupName)}", Jc.Default.ClashProxyState, ok: false, ct: ct);
     public async Task<Dictionary<string, ClashProxyState>?> GetAllProxyStatesAsync(CancellationToken ct = default) =>

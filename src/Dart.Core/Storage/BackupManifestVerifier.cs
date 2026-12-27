@@ -287,6 +287,8 @@ public static class BackupManifestVerifier {
         }
         if (HasText(s.MainConfigYaml)) w.Str(s.MainConfigYaml!);
         if (!Eq(s.ControlMode, ControlConstants.DefaultMode)) w.Str($"ctrl:{s.ControlMode}");
+        if (s.AllowLan) w.Str("lan:1");
+        if (!Eq(s.BindAddress, AppConstants.DefaultBindAddress)) w.Str($"bind:{s.BindAddress}");
         return w.Finish20();
     }
 

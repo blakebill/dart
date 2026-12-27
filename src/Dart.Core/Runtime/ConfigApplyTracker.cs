@@ -70,7 +70,9 @@ public sealed record ConfigInputSnapshot(
                 .Append(c.ContentRevision).Append(':').Append(c.Target).Append(';');
         sb.Append('|').Append(selectedNode).Append('|')
             .Append(pin?.ProfileId ?? "").Append(':').Append(pin?.Group ?? "").Append(':').Append(pin?.Name ?? "");
-        sb.Append('|').Append(s.MixedPort).Append('|').Append(s.ClashApiPort).Append('|').Append(s.EnableTun)
+        sb.Append('|').Append(s.MixedPort).Append('|').Append(s.ClashApiPort)
+            .Append('|').Append(s.AllowLan).Append('|').Append(AppConstants.NormalizeBindAddress(s.BindAddress))
+            .Append('|').Append(s.EnableTun)
             .Append('|').Append(AppConstants.NormalizeTunStack(s.TunStack))
             .Append('|').Append(AppConstants.NormalizeTunMtu(s.TunMtu))
             .Append('|').Append(s.TunStrictRoute).Append('|').Append(s.TunAutoRoute)

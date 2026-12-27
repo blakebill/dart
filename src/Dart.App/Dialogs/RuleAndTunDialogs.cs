@@ -1,6 +1,7 @@
 using Dart.Core.Models;
 using Dart.Core.Runtime;
 using Dart.Core.Storage;
+using Dart.Core.SystemIntegration;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -90,6 +91,95 @@ public static partial class AppDialogs {
         }, errBar: errBar);
         BindDeferredClick(dlg, false, _ => CommitAsync([], [], []), errBar: errBar);
         await ShowDialogSerializedAsync(dlg); return saved;
+    }
+
+    public static async Task ShowLanAddressesDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
+        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return;
+        string T(string e, string z) => en ? e : z;
+        var s = ctrl.Store.GetSettings();
+        var port = s.MixedPort;
+        var bind = AppConstants.NormalizeBindAddress(s.BindAddress);
+
+        var noticeBar = MakeInfoBar(s.AllowLan ? InfoBarSeverity.Warning : InfoBarSeverity.Informational, open: true, closable: false);
+        noticeBar.Title = s.AllowLan
+            ? T("LAN Sharing Active — Security & Firewall Notice", "局域网共享已开启 — 安全与防火墙提示")
+            : T("Allow LAN is Disabled", "局域网共享未开启");
+        noticeBar.Message = s.AllowLan
+            ? T($"Listening on {bind}:{port}. Use on trusted networks only. If other devices cannot connect, allow inbound port {port} in Windows Defender Firewall.",
+                $"当前监听 {bind}:{port}。仅限受信任的局域网使用；若其他设备无法连接，请在 Windows Defender 防火墙中放行入站端口 {port}。")
+            : T($"Currently bound to 127.0.0.1:{port} only. Enable Allow LAN so other devices can connect to the endpoints below.",
+                $"当前仅监听本机 127.0.0.1:{port}。开启「允许局域网连接」后，局域网设备即可通过以下地址连接。");
+
+        var listHost = new StackPanel { Spacing = 6 };
+        var countTxt = Txt("", 12, subtle: true);
+        var filterMode = "all";
+        List<LanAddressEntry> cached = [];
+
+        void RenderList() {
+            listHost.Children.Clear();
+            var filtered = filterMode switch {
+                "ipv4" => cached.Where(static x => !x.IsIPv6).ToList(),
+                "ipv6" => cached.Where(static x => x.IsIPv6).ToList(),
+                _ => cached
+            };
+            countTxt.Text = T($"{filtered.Count} endpoint(s) · Mixed Port {port}", $"共 {filtered.Count} 个可用地址 · 混合端口 {port}");
+            if (filtered.Count == 0) {
+                listHost.Children.Add(MakeSubPanel(Txt(
+                    T("No active non-loopback LAN addresses found. Check your network connection and click Refresh.",
+                      "未检测到可用的非回环局域网地址。请检查网络连接后点击刷新。"),
+                    12, subtle: true, wrap: true)));
+                return;
+            }
+            foreach (var entry in filtered) {
+                var ep = LanAddressService.FormatEndpoint(entry.Address, port);
+                var copyBtn = MakeBtn(T("Copy", "复制"), fontSize: 12, padding: new(10, 0, 10, 0));
+                SetA11y(copyBtn, T($"Copy {ep}", $"复制 {ep}"));
+                copyBtn.Click += (_, _) => CopyTextWithToast(ep, ctrl, $"Copied {ep}", $"已复制 {ep}");
+                var row = Cols("1*,Auto", 10,
+                    VStack(2,
+                        HStack(6, Txt(entry.InterfaceName, 12.5, semi: true, ellipsis: true),
+                            MakeBadge(entry.IsIPv6 ? "IPv6" : "IPv4", entry.IsIPv6 ? "neutral" : "accent")),
+                        Txt(ep, 12.5, mono: true, subtle: true)),
+                    copyBtn);
+                listHost.Children.Add(MakeSubPanel(row, new(10, 8, 10, 8)));
+            }
+        }
+
+        var refreshBtn = new Button { Content = FluentIcon("\uE72C", 13) };
+        SetA11y(refreshBtn, T("Refresh network interfaces", "刷新本机网卡地址"));
+        var loadSeq = 0;
+        async Task ReloadAsync() {
+            var seq = ++loadSeq;
+            refreshBtn.IsEnabled = false;
+            try {
+                var found = await Task.Run(LanAddressService.GetLocalLanAddresses);
+                if (seq != loadSeq) return;
+                cached = found;
+                RenderList();
+            } finally {
+                if (seq == loadSeq) refreshBtn.IsEnabled = true;
+            }
+        }
+        refreshBtn.Click += (_, _) => _ = ReloadAsync();
+
+        var filterCombo = MakeTagCombo(null, [
+            ("all", T("All (IPv4 + IPv6)", "全部 (IPv4 + IPv6)")),
+            ("ipv4", "IPv4"),
+            ("ipv6", "IPv6")
+        ], "all");
+        filterCombo.Width = 170;
+        AutomationProperties.SetName(filterCombo, T("IP protocol filter", "IP 协议筛选"));
+        filterCombo.SelectionChanged += (_, _) => {
+            filterMode = SelectedComboTag(filterCombo, "all");
+            RenderList();
+        };
+
+        var toolbar = Cols("1*,Auto,Auto", 8, countTxt, filterCombo, refreshBtn);
+        var body = VStack(10, noticeBar, toolbar, MakeDialogScroll(listHost, maxH: 340));
+        var dlg = BuildDlg(root, T("LAN Proxy Addresses", "局域网代理地址"), body,
+            close: T("Close", "关闭"), w: DlgW(root, 440, 540), maxW: 580);
+        _ = ReloadAsync();
+        await ShowDialogSerializedAsync(dlg);
     }
 
     public static async Task ShowLocalRuleDialogAsync(XamlRoot? xamlRoot, DartController ctrl, LocalRuleRecord? existing = null) {

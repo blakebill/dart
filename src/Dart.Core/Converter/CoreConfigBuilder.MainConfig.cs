@@ -21,7 +21,7 @@ public static partial class CoreConfigBuilder {
     private static readonly FrozenSet<string> ManagedMainConfigSections = WordSet(
         "proxies proxy-groups proxy-providers rule-providers");
     private static readonly FrozenSet<string> MainConfigHandledTopKeys = WordSet(
-        "mixed-port allow-lan mode log-level ipv6 find-process-mode tcp-concurrent unified-delay " +
+        "mixed-port allow-lan bind-address mode log-level ipv6 find-process-mode tcp-concurrent unified-delay " +
         "keep-alive-idle keep-alive-interval geodata-mode geodata-loader geo-auto-update " +
         "external-controller secret profile sniffer tun hosts dns prepend-rules rules append-rules");
     private static readonly FrozenSet<string> MainConfigManagedTunKeys = WordSet(
@@ -55,8 +55,9 @@ public static partial class CoreConfigBuilder {
             sb.Append("# 节点、策略组与分流规则会自动从“节点管理”和“分流规则”合并生成。\n");
             sb.Append("# external-controller 与 secret 由 Dart 在本地回环地址自动管理。\n\n");
         }
+        var bindAddr = AC.NormalizeBindAddress(s.BindAddress);
         sb.Append(Inv,
-            $"mixed-port: {s.MixedPort}\nallow-lan: false\nmode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
+            $"mixed-port: {s.MixedPort}\nallow-lan: {(s.AllowLan ? "true" : "false")}\nbind-address: '{bindAddr}'\nmode: {mode}\nlog-level: {AC.ToKernelLogLevel(s.LogLevel)}\n" +
             $"ipv6: {(s.EnableIpv6 ? "true" : "false")}\n{StaticCoreDefaultsYaml}\n{StaticProfileAndSnifferYaml}\n" +
             $"tun:\n  enable: {(s.EnableTun ? "true" : "false")}\n  device: {AC.TunDeviceName}\n" +
             $"  stack: {AC.NormalizeTunStack(s.TunStack)}\n  mtu: {AC.NormalizeTunMtu(s.TunMtu)}\n" +
@@ -95,6 +96,8 @@ public static partial class CoreConfigBuilder {
         var stack = AC.NormalizeTunStack(s.TunStack);
         var mtu = AC.NormalizeTunMtu(s.TunMtu).ToString(Inv);
         var mixedPort = s.MixedPort.ToString(Inv);
+        var allowLan = s.AllowLan ? "true" : "false";
+        var bindAddr = $"'{AC.NormalizeBindAddress(s.BindAddress)}'";
         var lines = normalized.Split('\n');
         var sb = new StringBuilder(normalized.Length + 64);
         var inTun = false;
@@ -117,6 +120,8 @@ public static partial class CoreConfigBuilder {
                     inTun = false; tunChildIndent = -1;
                     var replacement = key switch {
                         _ when key.Equals("mixed-port", Ci) => mixedPort,
+                        _ when key.Equals("allow-lan", Ci) => allowLan,
+                        _ when key.Equals("bind-address", Ci) => bindAddr,
                         _ when key.Equals("mode", Ci) => mode,
                         _ when key.Equals("log-level", Ci) => logLevel,
                         _ when key.Equals("ipv6", Ci) => s.EnableIpv6 ? "true" : "false",
@@ -186,8 +191,8 @@ public static partial class CoreConfigBuilder {
         }
 
         int? nextMixed = null, nextTunMtu = null;
-        string? nextMode = null, nextLog = null, nextTunStack = null;
-        bool? nextIpv6 = null, nextTunEn = null, nextAutoRoute = null, nextStrictRoute = null,
+        string? nextMode = null, nextLog = null, nextTunStack = null, nextBindAddress = null;
+        bool? nextAllowLan = null, nextIpv6 = null, nextTunEn = null, nextAutoRoute = null, nextStrictRoute = null,
             nextAutoDetect = null, nextDnsHijack = null;
 
         if (TryGetNonNull(rootMap, "mixed-port", out var mpEl)) {
@@ -210,6 +215,18 @@ public static partial class CoreConfigBuilder {
                 throw new InvalidDataException(Err(
                     $"{pk} ({pv}) conflicts with mixed-port or controller API port.",
                     $"{pk}（{pv}）与 mixed-port 或控制 API 端口冲突。"));
+        }
+        if (TryGetNonNull(rootMap, "allow-lan", out var alEl)) {
+            if (!TryGetStrictBool(alEl, out var al))
+                throw new InvalidDataException(Err("allow-lan must be a boolean (true or false).", "allow-lan 必须为布尔值（true 或 false）。"));
+            nextAllowLan = al;
+        }
+        if (TryGetNonNull(rootMap, "bind-address", out var baEl)) {
+            if (baEl.ValueKind != JK.String || !AC.IsValidBindAddress(baEl.GetString()))
+                throw new InvalidDataException(Err(
+                    "bind-address must be '*' or a valid IPv4/IPv6 address (quote '*' as '*' in YAML).",
+                    "bind-address 必须为 '*' 或有效的 IPv4/IPv6 地址（YAML 中请将 * 写作 '*'）。"));
+            nextBindAddress = AC.NormalizeBindAddress(baEl.GetString());
         }
         if (TryGetNonNull(rootMap, "mode", out var modeEl)) {
             if (modeEl.ValueKind != JK.String || modeEl.GetString()?.Trim() is not { Length: > 0 } mv
@@ -324,6 +341,8 @@ public static partial class CoreConfigBuilder {
         }
 
         if (nextMixed.HasValue) targetSettings.MixedPort = nextMixed.Value;
+        if (nextAllowLan.HasValue) targetSettings.AllowLan = nextAllowLan.Value;
+        if (nextBindAddress != null) targetSettings.BindAddress = nextBindAddress;
         if (nextMode != null) targetSettings.ClashMode = nextMode;
         if (nextLog != null) targetSettings.LogLevel = nextLog;
         if (nextIpv6.HasValue) targetSettings.EnableIpv6 = nextIpv6.Value;
@@ -345,11 +364,6 @@ public static partial class CoreConfigBuilder {
 
     private static string ComputeMainConfigTopologyKeyCore(Dictionary<string, JsonElement> map) {
         var sb = new StringBuilder(128);
-        if (TryGetNonNull(map, "allow-lan", out var al) && al.ValueKind == JK.True) sb.Append("allow-lan=true;");
-        if (TryGetNonNull(map, "bind-address", out var ba) && ba.ValueKind == JK.String
-            && !string.IsNullOrWhiteSpace(ba.GetString())) {
-            sb.Append("bind-address="); ModelFingerprints.AppendCanonicalJson(sb, ba); sb.Append(';');
-        }
         foreach (var pk in ExtraPortKeys) {
             if (TryGetNonNull(map, pk, out var pe) && TryGetStrictInt(pe, out var pv) && pv > 0)
                 sb.Append(pk).Append('=').Append(pv.ToString(Inv)).Append(';');
@@ -537,9 +551,9 @@ public static partial class CoreConfigBuilder {
 
     private static void WriteMainConfigHeaderAndCustomKeys(
         YamlWriter w, AppSettings s, string mode, bool ipv6, bool hasProc, string apiSecret, MainConfigOverlay ov) {
-        var allowLan = TryGetNonNull(ov.TopLevel, "allow-lan", out var al) && al.ValueKind == JK.True;
+        var bindAddr = AC.NormalizeBindAddress(s.BindAddress);
         w.Raw(string.Create(Inv,
-            $"mixed-port: {s.MixedPort}\nallow-lan: {(allowLan ? "true" : "false")}\nmode: {mode}\n" +
+            $"mixed-port: {s.MixedPort}\nallow-lan: {(s.AllowLan ? "true" : "false")}\nbind-address: '{bindAddr}'\nmode: {mode}\n" +
             $"log-level: {AC.ToKernelLogLevel(s.LogLevel)}\nipv6: {(ipv6 ? "true" : "false")}\n"));
         if (TryGetNonNull(ov.TopLevel, "find-process-mode", out var fpm)) {
             if (fpm.ValueKind == JK.False) w.Raw("find-process-mode: 'off'\n");

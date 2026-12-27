@@ -448,4 +448,60 @@ public static partial class AppDialogs {
         await scope.ShowAsync(dlg, stopNotice);
     }
 
+    public static async Task<bool> ShowSystemProxyBypassDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
+        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;
+        string T(string e, string z) => en ? e : z;
+        var cur = ctrl.Store.GetSettings();
+        var hint = Txt(T(
+            "Hosts, domains, wildcards, or IPs listed here bypass Windows System Proxy (ProxyOverride). Changes apply live without restarting the core.",
+            "此处列出的域名、通配符或 IP 将绕过 Windows 系统代理（ProxyOverride），保存后实时生效且无需重启内核。"),
+            12, subtle: true, wrap: true);
+        var useDefaultToggle = MakeLabeledSwitch(
+            T("Include default local & LAN bypass entries", "包含默认本地与局域网绕过条目"),
+            cur.UseDefaultSystemProxyBypass, en);
+        var defaultPreviewBox = MakeMonoBox(
+            T("Default Bypass Entries (read-only)", "默认绕过条目（只读）"),
+            AppConstants.DefaultProxyBypass.Replace(";", "\n"), h: 112, wrap: true);
+        defaultPreviewBox.IsReadOnly = true;
+        defaultPreviewBox.Opacity = cur.UseDefaultSystemProxyBypass ? 1.0 : 0.5;
+        useDefaultToggle.Toggled += (_, _) => defaultPreviewBox.Opacity = useDefaultToggle.IsOn ? 1.0 : 0.5;
+        var customBox = MakeMonoBox(
+            T("Custom Bypass Entries (one per line, or separated by ; / ,)", "自定义绕过条目（每行一条，或用分号 / 逗号分隔）"),
+            string.Join('\n', cur.SystemProxyBypass),
+            "dcg.microsoft.com\n*.corp.local\n192.168.50.*", h: 168, wrap: true);
+        var errBar = MakeErrorBar();
+        var body = VStack(10, hint, useDefaultToggle, defaultPreviewBox, customBox, errBar);
+        var dlg = BuildDlg(root, T("System Proxy Bypass", "系统代理绕过列表"), body,
+            pri: T("Save", "保存"), sec: T("Reset", "恢复默认"), close: T("Cancel", "取消"),
+            w: DlgW(root, 420, 520), maxW: 560);
+        char[] entrySeps = ['\r', '\n', ',', ';'];
+        var saved = false;
+        BindDeferredClick(dlg, true, async _ => {
+            List<string> entries = [];
+            foreach (var raw in SplitTrimmed(customBox.Text, entrySeps)) {
+                if (!AppStore.TryNormalizeSystemProxyBypassEntry(raw, out var norm)) {
+                    throw new ArgumentException(T(
+                        $"Invalid bypass entry: '{raw}'. Entries cannot contain spaces or control characters.",
+                        $"无效的绕过条目：「{raw}」（不能包含空白或控制字符）。"));
+                }
+                entries.Add(norm);
+            }
+            var appliedLive = await ctrl.SetSystemProxyBypassAsync(useDefaultToggle.IsOn, entries);
+            saved = true;
+            var cnt = ctrl.Store.GetSettings().SystemProxyBypass.Count;
+            ctrl.RaiseToast(appliedLive
+                ? T($"Applied System Proxy bypass ({cnt} custom).", $"已实时应用系统代理绕过列表（{cnt} 条自定义）。")
+                : T($"Saved System Proxy bypass ({cnt} custom).", $"已保存系统代理绕过列表（{cnt} 条自定义）。"), false);
+        }, errBar: errBar);
+        BindDeferredClick(dlg, false, async _ => {
+            var appliedLive = await ctrl.SetSystemProxyBypassAsync(true, []);
+            saved = true;
+            ctrl.RaiseToast(appliedLive
+                ? T("Reset System Proxy bypass to defaults (applied live).", "已恢复默认系统代理绕过列表并实时应用。")
+                : T("Reset System Proxy bypass to defaults.", "已恢复默认系统代理绕过列表。"), false);
+        }, errBar: errBar);
+        await ShowDialogSerializedAsync(dlg);
+        return saved;
+    }
+
 }

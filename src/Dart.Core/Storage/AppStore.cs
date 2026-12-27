@@ -419,6 +419,7 @@ public sealed class AppStore {
         FixList(s.TunBypassCidrs, NormalizeTunBypassCidrs(s.TunBypassCidrs), v => s.TunBypassCidrs = v);
         FixList(s.TunBypassProcesses, NormalizeTunBypassProcesses(s.TunBypassProcesses), v => s.TunBypassProcesses = v);
         FixList(s.TunBypassDomains, NormalizeTunBypassDomains(s.TunBypassDomains), v => s.TunBypassDomains = v);
+        FixList(s.SystemProxyBypass, NormalizeSystemProxyBypass(s.SystemProxyBypass), v => s.SystemProxyBypass = v);
         string? normMain = null;
         if (!string.IsNullOrWhiteSpace(s.MainConfigYaml)) {
             var trimmed = SubscriptionService.NormalizeEditorLineEndings(s.MainConfigYaml).Trim();
@@ -436,6 +437,14 @@ public sealed class AppStore {
         ModelNormalizers.NormalizeTunBypassProcesses(raw);
     public static List<string> NormalizeTunBypassDomains(IEnumerable<string>? raw) =>
         ModelNormalizers.NormalizeTunBypassDomains(raw);
+    public static bool TryNormalizeSystemProxyBypassEntry(string? raw, out string canonical) =>
+        ModelNormalizers.TryNormalizeSystemProxyBypassEntry(raw, out canonical);
+    public static List<string> NormalizeSystemProxyBypass(IEnumerable<string>? raw) =>
+        ModelNormalizers.NormalizeSystemProxyBypass(raw);
+    public static string BuildEffectiveSystemProxyBypass(bool useDefault, IEnumerable<string>? customEntries) =>
+        ModelNormalizers.BuildEffectiveSystemProxyBypass(useDefault, customEntries);
+    public static string BuildEffectiveSystemProxyBypass(AppSettings? settings) =>
+        ModelNormalizers.BuildEffectiveSystemProxyBypass(settings);
     public static List<string> NormalizeSmartRegions(IEnumerable<string>? regions) =>
         NodeRegionDetector.NormalizeSmartRegions(regions);
 

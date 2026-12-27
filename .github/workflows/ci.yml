@@ -51,15 +51,8 @@ jobs:
           restore-keys: |
             nuget-${{ runner.os }}-win-x64-
 
-      - name: Verify C# formatting
-        run: dotnet format Dart.sln --verify-no-changes
-
-      - name: Lint PowerShell scripts (PSScriptAnalyzer)
-        run: |
-          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
-            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck
-          }
-          Invoke-ScriptAnalyzer -Path scripts -Recurse -Settings PSScriptAnalyzerSettings.psd1 -EnableExit
+      - name: Run shared lint and format checks
+        run: ./scripts/lint.ps1 -InstallModule
 
   build-and-verify:
     name: Build, Test & NativeAOT (${{ matrix.arch }})

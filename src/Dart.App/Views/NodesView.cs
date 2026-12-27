@@ -217,7 +217,7 @@ public sealed partial class NodesView : ShellPageBase {
         }, new(6, 0, 6, 0));
         (_nodesRepeater, _pairFactory) = CreatePooledRepeater(
             () => new NodePairRowControl(Ctrl, () => RefreshAsync(forceImmediate: true),
-                (s, t, a) => (_ctxMenu ??= new(Ctrl, () => RefreshAsync(forceImmediate: true))).Show(s, t, a)),
+                (s, t, a) => (_ctxMenu ??= new(Ctrl, () => XamlRoot, () => RefreshAsync(forceImmediate: true))).Show(s, t, a)),
             BindPairRow, r => r.ClearBinding(), 6, 16);
         (_nodesRepeater.HorizontalCacheLength, _nodesRepeater.VerticalCacheLength) = (0, 0.5);
         AddTo(_nodesPane, _strategyGrid, _regionBarCard, _emptyStateHost, _nodesRepeater);
@@ -681,13 +681,14 @@ public sealed partial class NodesView : ShellPageBase {
 
     private sealed class NodePairContextMenu {
         private readonly DartController _ctrl;
+        private readonly Func<XamlRoot?> _getXamlRoot;
         private readonly Func<Task> _refresh;
         private readonly MenuFlyout _menu;
         private readonly MenuFlyoutItem[] _it;
         private readonly FontIcon _fbToggleIcon = FluentIcon("\uE710", 14);
         private NodeCardSlot? _slot;
-        public NodePairContextMenu(DartController ctrl, Func<Task> refresh) {
-            (_ctrl, _refresh) = (ctrl, refresh);
+        public NodePairContextMenu(DartController ctrl, Func<XamlRoot?> getXamlRoot, Func<Task> refresh) {
+            (_ctrl, _getXamlRoot, _refresh) = (ctrl, getXamlRoot, refresh);
             void RunSlot(Func<NodeCardSlot, Task> fn) { if (_slot is { HasState: true } s) _ = RunSafeAsync(_ctrl, () => fn(s)); }
             _it = [
                 MakeMenuItem("", "\uEC4A", () => RunSlot(s => s.TestSingleNodeAsync(s.State.Entry.Node.Name))),
@@ -704,10 +705,11 @@ public sealed partial class NodesView : ShellPageBase {
                     else
                         RunFb(n => _ctrl.AddFallbackBackupNodeAsync(n), "Added {0} to Fallback backups", "已将 {0} 加入 Fallback 备用");
                 }),
-                MakeMenuItem("", "\uE71B", () => { if (_slot is { HasState: true } s) TryCopyNodeShareLink(s.State.Entry.Node, _ctrl); })];
+                MakeMenuItem("", "\uE71B", () => { if (_slot is { HasState: true } s) TryCopyNodeShareLink(s.State.Entry.Node, _ctrl); }),
+                MakeMenuItem("", "\uED14", () => RunSlot(s => AD.ShowNodeQrCodeDialogAsync(_getXamlRoot(), _ctrl, s.State.Entry.Node)))];
             _it[4].Icon = _fbToggleIcon;
             _menu = MakeFlyout(FlyoutPlacementMode.Bottom, _it[0], new MenuFlyoutSeparator(),
-                _it[1], _it[2], new MenuFlyoutSeparator(), _it[3], _it[4], new MenuFlyoutSeparator(), _it[5]);
+                _it[1], _it[2], new MenuFlyoutSeparator(), _it[3], _it[4], new MenuFlyoutSeparator(), _it[5], _it[6]);
         }
         private void RunFb(Func<ProxyNode, Task<bool>> action, string enFmt, string zhFmt, string zhLive = "并立即生效。") {
             if (_slot is not { HasState: true } s) return;
@@ -734,7 +736,9 @@ public sealed partial class NodesView : ShellPageBase {
                 (en ? "Set as Fallback Primary (#1)" : "设为 Fallback 主力 (#1)", canFb && (!inFb || st.FbRank != 1));
             _it[4].Text = inFb ? (en ? "Remove from Fallback" : "移出 Fallback 列表") : (en ? "Add to Fallback Backups" : "加入 Fallback 备用");
             (_fbToggleIcon.Glyph, _it[4].IsEnabled) = (inFb ? "\uE74D" : "\uE710", canFb);
-            (_it[5].Text, _it[5].IsEnabled) = (en ? "Copy Share Link" : "复制分享链接", ShareLinkParser.TryBuildShareLink(st.Entry.Node, out _));
+            var canShare = ShareLinkParser.TryBuildShareLink(st.Entry.Node, out _);
+            (_it[5].Text, _it[5].IsEnabled) = (en ? "Copy Share Link" : "复制分享链接", canShare);
+            (_it[6].Text, _it[6].IsEnabled) = (en ? "Show QR Code" : "显示二维码", canShare);
             ShowContextFlyoutAt(_menu, target, args);
         }
     }

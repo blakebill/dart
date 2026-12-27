@@ -35,6 +35,7 @@ public sealed partial class DnsView : LivePollingPageBase {
 
     public override string TabKey => "dns";
     protected override TimeSpan BasePollInterval => TimeSpan.FromSeconds(2.5);
+    protected override bool HasCachedSnapshot => _lastSnap != null;
     protected override void OnViewportHeightChanged(double h) => _emptyHost.MinHeight = Clamp(h - 170, 96, 360);
     protected override void OnResponsiveWidthChanged(double w, bool force) {
         var narrow = w > 0 && w < 680;
@@ -79,7 +80,7 @@ public sealed partial class DnsView : LivePollingPageBase {
         (_rowsRepeater, _rowFactory) = CreatePooledRepeater(
             () => new DnsRowControl(d => SearchBox.Text = d, t => CopyWithToast(t, "Copied DNS record.", "已复制 DNS 记录。")),
             (row, idx) => { if (idx >= 0 && idx < _filtered.Count) row.Bind(_filtered[idx], IsEn); }, r => r.Clear(), 4, 16);
-        Content = VStack(8, KpiGrid, MakePanel(toolbar, new(10, 5, 6, 5)), _emptyHost, _rowsRepeater);
+        Content = VStack(8, KpiGrid, MakePanel(toolbar, new(10, 5, 6, 5)), PollErrorBar, _emptyHost, _rowsRepeater);
     }
     private void ResetViewState() {
         (_filtered, _lastSnap, _hasSig, _boundCount) = ([], null, false, 0);
@@ -122,7 +123,17 @@ public sealed partial class DnsView : LivePollingPageBase {
         SetTip(_clearListCmd, en ? "Clear displayed DNS query history" : "清空当前显示的 DNS 查询记录");
         SetTip(_clearCacheCmd, en ? "Flush DNS cache or Fake-IP mapping pool" : "刷新 DNS 缓存或清空 Fake-IP 映射池");
     }
+    protected override bool RenderEmptyPollError(bool en, string errorMessage, string retryLabel, Action onRetry) {
+        _stoppedRenderKey = "";
+        (_boundCount, _rowsRepeater.ItemsSource, _rowsRepeater.MinHeight, _rowsRepeater.Visibility) = (0, null, 0, Collapsed);
+        _emptyHost.Child = MakeEmptyActionPanel(
+            en ? "Unable to load live DNS records" : "无法读取实时 DNS 记录",
+            errorMessage, retryLabel, onRetry);
+        SetVis(_emptyHost, true);
+        return true;
+    }
     protected override void ApplyStoppedState(bool en) {
+        ClearPollingError(clearLastSuccess: true);
         var stoppedKey = $"{en}|{ThemeKey}";
         if (Eq(_stoppedRenderKey, stoppedKey)) return;
         _stoppedRenderKey = stoppedKey;
@@ -166,8 +177,7 @@ public sealed partial class DnsView : LivePollingPageBase {
             (el, idx) => { if (el is DnsRowControl row && idx < _filtered.Count) row.Bind(_filtered[idx], en); });
     }
     protected override async Task FetchAndApplyLiveAsync(int seq, bool en) {
-        DnsRecordsSnapshot snap;
-        try { snap = await Ctrl.Api.GetDnsRecordsAsync(); } catch { return; }
+        var snap = await Ctrl.Api.GetDnsRecordsAsync();
         Ctrl.LastDnsSnapshot = snap;
         if (seq != RefreshSeq || !IsPageActive) return;
         AdjustPollInterval(2.5); ApplySnapshotToUi(snap, en);

@@ -114,6 +114,40 @@ public static partial class ModelNormalizers {
         t = t.Trim().TrimEnd('.').ToLowerInvariant();
         return t.Length is > 0 and <= 253 && t.IndexOfAny([' ', '\t', '\r', '\n', ',', ':']) < 0 && !t.Any(char.IsControl) ? t : null;
     });
+
+    public static bool TryNormalizeSystemProxyBypassEntry(string? raw, out string canonical) {
+        canonical = "";
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var t = raw.Trim();
+        if (t.Length is 0 or > 253 || t.IndexOfAny([';', ',']) >= 0
+            || t.Any(static c => char.IsWhiteSpace(c) || char.IsControl(c)))
+            return false;
+        canonical = t;
+        return true;
+    }
+
+    public static List<string> NormalizeSystemProxyBypass(IEnumerable<string>? raw) =>
+        DistinctClean(raw, 512, static x => TryNormalizeSystemProxyBypassEntry(x, out var c) ? c : null);
+
+    public static string BuildEffectiveSystemProxyBypass(bool useDefault, IEnumerable<string>? customEntries) {
+        List<string> combined = [];
+        HashSet<string> seen = new(SC.OrdinalIgnoreCase);
+        if (useDefault) {
+            foreach (var def in AppConstants.DefaultProxyBypass.Split(
+                ';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)) {
+                if (seen.Add(def)) combined.Add(def);
+            }
+        }
+        foreach (var entry in NormalizeSystemProxyBypass(customEntries)) {
+            if (seen.Add(entry)) combined.Add(entry);
+        }
+        return string.Join(';', combined);
+    }
+
+    public static string BuildEffectiveSystemProxyBypass(AppSettings? settings) =>
+        settings == null
+            ? AppConstants.DefaultProxyBypass
+            : BuildEffectiveSystemProxyBypass(settings.UseDefaultSystemProxyBypass, settings.SystemProxyBypass);
 }
 
 internal sealed class PooledBufferWriter<T> : IBufferWriter<T>, IDisposable where T : struct {

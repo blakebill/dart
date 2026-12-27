@@ -4917,6 +4917,170 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         }
     }
 
+    [Fact]
+    public void SubscriptionService_ProviderHeaderParsers_HandleRfc5987IntervalsAndWebPageUrls()
+    {
+        // Content-Disposition: RFC 5987 UTF-8 filename* (preferred over filename), quoted/unquoted, traversal & extension stripping
+        Assert.Equal("测试订阅", Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename(
+            "attachment; filename=\"fallback.yaml\"; filename*=UTF-8''%E6%B5%8B%E8%AF%95%E8%AE%A2%E9%98%85.yaml"));
+        Assert.Equal("My Provider", Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename(
+            "attachment; filename=\"My Provider.yml\""));
+        Assert.Equal("Fast; \"Pro\" VPN", Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename(
+            "attachment; filename=\"Fast; \\\"Pro\\\" VPN.conf\""));
+        Assert.Equal("evil", Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename(
+            "attachment; filename=\"../../etc/evil.txt\""));
+        Assert.Equal("sub", Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename(
+            "attachment; filename*=UTF-8''..%2F..%2Fsub.yaml"));
+        Assert.Equal("win-sub", Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename(
+            "attachment; filename=\"C:\\temp\\win-sub.YAML\""));
+        Assert.Equal("Fallback", Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename(
+            "attachment; filename*=UTF-8''; filename=\"Fallback.yaml\""));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename(null));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename("   "));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename("attachment; filename=\".yaml\""));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseContentDispositionFilename("attachment; filename=\"..\""));
+
+        // profile-update-interval: hours to minutes, clamping to MaxAutoUpdateMins, rejecting invalid values
+        Assert.Equal(1440, Dart.Core.Parsers.SubscriptionService.ParseProfileUpdateIntervalMinutes("24"));
+        Assert.Equal(30, Dart.Core.Parsers.SubscriptionService.ParseProfileUpdateIntervalMinutes("0.5"));
+        Assert.Equal(AppStore.MaxAutoUpdateMins, Dart.Core.Parsers.SubscriptionService.ParseProfileUpdateIntervalMinutes("999999"));
+        Assert.Equal(AppStore.MaxAutoUpdateMins, Dart.Core.Parsers.SubscriptionService.ParseProfileUpdateIntervalMinutes("1e30"));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileUpdateIntervalMinutes(null));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileUpdateIntervalMinutes("0"));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileUpdateIntervalMinutes("-12"));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileUpdateIntervalMinutes("NaN"));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileUpdateIntervalMinutes("Infinity"));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileUpdateIntervalMinutes("daily"));
+
+        // profile-web-page-url: allow only absolute http/https URLs
+        Assert.Equal("https://provider.example.com/user",
+            Dart.Core.Parsers.SubscriptionService.ParseProfileWebPageUrl("  https://provider.example.com/user  "));
+        Assert.Equal("http://provider.example.com/billing?id=1",
+            Dart.Core.Parsers.SubscriptionService.ParseProfileWebPageUrl("http://provider.example.com/billing?id=1"));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileWebPageUrl("javascript:alert(1)"));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileWebPageUrl("file:///C:/Windows/System32/calc.exe"));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileWebPageUrl("ftp://provider.example.com/file"));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileWebPageUrl("/relative/path"));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileWebPageUrl(""));
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.ParseProfileWebPageUrl(null));
+    }
+
+    [Fact]
+    public async Task SubscriptionNodeService_ProviderHeaders_AutoNameIntervalAndWebPagePersistence()
+    {
+        const string yamlV1 = """
+            proxies:
+              - name: HK-01
+                type: socks5
+                server: 127.0.0.1
+                port: 1080
+            """;
+        const string yamlV2 = """
+            proxies:
+              - name: JP-02
+                type: socks5
+                server: 127.0.0.1
+                port: 1081
+            """;
+
+        string currentHeaders =
+            "Content-Disposition: attachment; filename=\"fallback.yaml\"; filename*=UTF-8''%E4%BA%91%E6%9C%8D%E5%8A%A1.yaml\r\n" +
+            "profile-update-interval: 12\r\n" +
+            "profile-web-page-url: https://provider.example.com/home\r\n" +
+            "subscription-userinfo: upload=10; download=20; total=100; expire=1800000000\r\n";
+        string currentBody = yamlV1;
+
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(10_000);
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                System.Net.Sockets.TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+                using (client)
+                using (var stream = client.GetStream())
+                {
+                    var reqBuf = new byte[4096];
+                    var totalRead = 0;
+                    while (totalRead < reqBuf.Length)
+                    {
+                        var n = await stream.ReadAsync(reqBuf.AsMemory(totalRead), serverCts.Token);
+                        if (n <= 0) break;
+                        totalRead += n;
+                        if (System.Text.Encoding.ASCII.GetString(reqBuf, 0, totalRead).Contains("\r\n\r\n", StringComparison.Ordinal))
+                            break;
+                    }
+                    var bodyBytes = System.Text.Encoding.UTF8.GetBytes(currentBody);
+                    var header = $"HTTP/1.1 200 OK\r\nContent-Type: text/yaml; charset=utf-8\r\n{currentHeaders}Content-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                    await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(header), serverCts.Token);
+                    await stream.WriteAsync(bodyBytes, serverCts.Token);
+                    await stream.FlushAsync(serverCts.Token);
+                    try { client.Client.Shutdown(System.Net.Sockets.SocketShutdown.Send); } catch { }
+                    try { while (await stream.ReadAsync(reqBuf, serverCts.Token) > 0) { } } catch { }
+                }
+            }
+        });
+
+        var tempRoot = Path.Combine(_tempDir, $"provider-headers-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot);
+            var url = $"http://127.0.0.1:{port}/sub";
+
+            // 1. Blank customName uses Content-Disposition filename*, initializes AutoUpdateMinutes and WebPageUrl
+            var autoNamed = await ctrl.AddSubscriptionAsync("   ", url);
+            Assert.Equal("云服务", autoNamed.Name);
+            Assert.Equal(720, autoNamed.AutoUpdateMinutes);
+            Assert.Equal("https://provider.example.com/home", autoNamed.WebPageUrl);
+            Assert.Equal(100, autoNamed.UserInfo?.Total);
+
+            // 2. Explicit customName wins over Content-Disposition
+            var customNamed = await ctrl.AddSubscriptionAsync("My Custom Sub", url);
+            Assert.Equal("My Custom Sub", customNamed.Name);
+            Assert.Equal(720, customNamed.AutoUpdateMinutes);
+            Assert.Equal("https://provider.example.com/home", customNamed.WebPageUrl);
+
+            // 3. Refresh updates WebPageUrl when present, without overwriting user-edited Name or AutoUpdateMinutes
+            await ctrl.UpdateSubscriptionMetadataAsync(autoNamed.Id, "Renamed By User", url, 90, false);
+            currentHeaders =
+                "Content-Disposition: attachment; filename=\"OtherName.yaml\"\r\n" +
+                "profile-update-interval: 48\r\n" +
+                "profile-web-page-url: https://provider.example.com/billing\r\n";
+            currentBody = yamlV2;
+            await ctrl.RefreshSubscriptionAsync(autoNamed.Id);
+
+            var afterRefresh1 = ctrl.Store.GetSubscriptionMetadata(autoNamed.Id);
+            Assert.NotNull(afterRefresh1);
+            Assert.Equal("Renamed By User", afterRefresh1!.Name);
+            Assert.Equal(90, afterRefresh1.AutoUpdateMinutes);
+            Assert.Equal("https://provider.example.com/billing", afterRefresh1.WebPageUrl);
+
+            // 4. Refresh omitting profile-web-page-url preserves existing WebPageUrl
+            currentHeaders = "profile-web-page-url: javascript:alert(1)\r\n";
+            currentBody = yamlV1;
+            await ctrl.RefreshSubscriptionAsync(autoNamed.Id);
+
+            var afterRefresh2 = ctrl.Store.GetSubscriptionMetadata(autoNamed.Id);
+            Assert.NotNull(afterRefresh2);
+            Assert.Equal("https://provider.example.com/billing", afterRefresh2!.WebPageUrl);
+
+            // 5. Persistence across AppStore reload
+            var reloaded = new AppStore(tempRoot);
+            Assert.Equal("https://provider.example.com/billing", reloaded.GetSubscriptionMetadata(autoNamed.Id)?.WebPageUrl);
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
     public void Dispose()
     {
         try

@@ -117,32 +117,42 @@ public sealed class SubscriptionNodeService(
     public void CancelSubscriptionRefreshes(string? id = null) => _subRefreshes.Cancel(id);
 
     public async Task<HydratedSubscription> AddSubscriptionAsync(
-        string? customName, string inputUrlOrText, CancellationToken ct = default) {
+        string? customName, string inputUrlOrText, CancellationToken ct = default, bool autoStartIfReady = false) {
         var trimmed = (inputUrlOrText ?? "").Trim();
         if (trimmed.Length == 0) throw new ArgumentException("Please provide a subscription URL or share links.");
         var names = _store.ListSubscriptions().Select(static s => s.Name).ToHashSet(ScIc);
-        var name = Blank(customName) ? GenerateRandomProfileName(names) : customName.Trim();
         ParsedSubscriptionResult parsed;
         string raw, url = "";
         SubscriptionUserInfo? userInfo = null;
+        string? fetchedName = null, webPageUrl = null;
+        var autoUpdateMinutes = 0;
         if (!trimmed.Contains('\n') && !trimmed.Contains('\r')
             && (trimmed.StartsWith("http://", IC) || trimmed.StartsWith("https://", IC))) {
             var fetch = _hooks.FetchSubscriptionAsync ?? SubscriptionService.FetchSubscriptionAsync;
             var f = await CA(fetch(trimmed, RunningProxyPort, ct, 0));
             RequireNodesOrProviders(f.Parsed, "Subscription response did not contain any valid nodes or proxy-providers.");
-            (parsed, raw, url, userInfo) = (f.Parsed, f.Raw, trimmed, f.UserInfo);
+            (parsed, raw, url, userInfo, fetchedName, autoUpdateMinutes, webPageUrl) =
+                (f.Parsed, f.Raw, trimmed, f.UserInfo, f.ProfileName, f.UpdateIntervalMinutes ?? 0, f.WebPageUrl);
         } else {
             parsed = await CA(SubscriptionService.ParseContentAsync(trimmed, ct));
             RequireNodesOrProviders(parsed, "Could not parse any valid Clash nodes or share links.");
             raw = trimmed;
         }
-        var sub = new HydratedSubscription { Id = Guid.NewGuid().ToString(), Name = name, Url = url, UserInfo = userInfo };
+        var name = !Blank(customName) ? customName.Trim()
+            : !Blank(fetchedName) ? fetchedName.Trim()
+            : GenerateRandomProfileName(names);
+        var sub = new HydratedSubscription {
+            Id = Guid.NewGuid().ToString(), Name = name, Url = url, UserInfo = userInfo,
+            AutoUpdateMinutes = autoUpdateMinutes, WebPageUrl = webPageUrl
+        };
         var saved = _store.SaveSubscription(ApplyParsed(sub, parsed, raw, NowMs()), true);
         var dropDiag = parsed.Diagnostics.HasDrops ? parsed.Diagnostics.Clone("import") : null;
         saved.LastDropDiagnostics = dropDiag;
         _hooks.RecordProfileDropDiagnostics?.Invoke(saved.Id, dropDiag);
         MarkSavedPendingStartIfStopped();
         RaiseStateChanged();
+        if (autoStartIfReady && !IsCoreProcessRunning && HasCoreBinary && EffectiveActiveProfileId != null)
+            await CA(_hooks.StartCoreAsync(ct));
         return saved;
     }
     public Task UpdateSubscriptionMetadataAsync(
@@ -250,7 +260,7 @@ public sealed class SubscriptionNodeService(
             RequireNodesOrProviders(fetched.Parsed,
                 "Subscription update returned 0 nodes and 0 proxy-providers; kept existing configuration.");
             if (!_store.TryCommitSubscriptionRefresh(in ticket, fetched.Parsed, fetched.Raw, fetched.UserInfo,
-                NowMs(), out var status, out var prev, out var saved)) {
+                NowMs(), out var status, out var prev, out var saved, fetched.WebPageUrl)) {
                 throw status switch {
                     RefreshCommitStatus.Deleted or RefreshCommitStatus.Replaced =>
                         new KeyNotFoundException("Subscription was deleted or replaced during update."),

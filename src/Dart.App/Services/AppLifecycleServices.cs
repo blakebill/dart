@@ -174,14 +174,19 @@ public static class AppNotificationService {
         if (pending != null) onActivateTab(pending);
     }
 
-    public static void TryShowNotification(string title, string message, string targetTab = "dashboard") {
-        if (!_registered) return;
-        VelopackLifecycle.TryIgnore(() => AppNotificationManager.Default.Show(new AppNotificationBuilder()
-            .AddArgument("action", "open")
-            .AddArgument("tab", targetTab)
-            .AddText(title)
-            .AddText(message)
-            .BuildNotification()));
+    public static bool TryShowNotification(string title, string message, string targetTab = "dashboard") {
+        if (!_registered) return false;
+        try {
+            AppNotificationManager.Default.Show(new AppNotificationBuilder()
+                .AddArgument("action", "open")
+                .AddArgument("tab", targetTab)
+                .AddText(title)
+                .AddText(message)
+                .BuildNotification());
+            return true;
+        } catch {
+            return false;
+        }
     }
 
     public static void Unregister() {

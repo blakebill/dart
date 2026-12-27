@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Text;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
@@ -334,6 +335,19 @@ public static class LogWindowPlanner {
         }
         return new(LogWindowSyncKind.FullRebind);
     }
+
+    public static string FormatEntriesForExport(IReadOnlyList<LogEntry> entries, Func<string?, string>? redact = null) {
+        if (entries.Count == 0) return string.Empty;
+        var sb = new StringBuilder(entries.Count * 72);
+        for (var i = 0; i < entries.Count; i++) {
+            if (i > 0) sb.AppendLine();
+            var e = entries[i];
+            var line = redact != null ? redact(e.Line) : e.Line;
+            sb.Append('[').Append(e.Timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))
+              .Append("] [").Append(e.Level.ToUpperInvariant()).Append("] ").Append(line);
+        }
+        return sb.ToString();
+    }
 }
 
 public sealed class RuleDisplayItem(int index, string type, string payload, string target) {
@@ -550,6 +564,34 @@ public static class ConnectionAnalytics {
             : matched > 0 ? (double)s.ConnectionCount / matched : 0.0;
         return (res, matched, tcp, udp);
     }
+    public static ConnectionProjectionResult ProjectSnapshot(
+        ConnectionSnapshotView snap, in ConnectionProjectionRequest req, DateTimeOffset nowUtc) {
+        if (req.ViewMode == "stats") {
+            var (groups, matched, tcp, udp) = AggregateWithCounts(
+                snap.Rows, snap.ClosedRows, req.StatsIncludeClosed, req.StatsGroupBy,
+                req.Query, req.NetFilter, req.RouteFilter, req.OutboundFilter);
+            return new() { Groups = groups, MatchedCount = matched, TcpCount = tcp, UdpCount = udp, RenderUtc = nowUtc };
+        }
+        var isClosed = req.ViewMode == "closed";
+        var src = isClosed ? snap.ClosedRows : snap.Rows;
+        IReadOnlyList<ConnectionItem> filtered = src;
+        if (req.HasFilter) {
+            var list = new List<ConnectionItem>(src.Count);
+            foreach (var r in CollectionsMarshal.AsSpan(src))
+                if (MatchesFilters(r, req.Query, req.NetFilter, req.RouteFilter, req.OutboundFilter)) list.Add(r);
+            filtered = list;
+        }
+        var effSort = isClosed && req.SortBy is "downRate" or "upRate"
+            ? (req.SortBy == "downRate" ? "downTotal" : "upTotal") : req.SortBy;
+        var sorted = SortConnections(filtered, effSort, req.SortDesc, nowUtc);
+        var rowTcp = 0;
+        foreach (var c in CollectionsMarshal.AsSpan(sorted))
+            if (EqIc(c.Metadata.Network, "tcp")) rowTcp++;
+        return new() {
+            Rows = sorted, MatchedCount = sorted.Count, TcpCount = rowTcp,
+            UdpCount = sorted.Count - rowTcp, RenderUtc = nowUtc
+        };
+    }
     private static int CompareStartFast(ConnectionItem a, ConnectionItem b) => a.StartTicks.CompareTo(b.StartTicks)
         is not 0 and var c ? c : a.StartTicks == 0 ? string.CompareOrdinal(a.Start ?? "", b.Start ?? "") : 0;
     private readonly struct ConnectionComparer(SortField field, bool desc, long nowTicks) : IComparer<ConnectionItem> {
@@ -568,5 +610,163 @@ public static class ConnectionAnalytics {
             if ((a.Download + a.Upload).CompareTo(b.Download + b.Upload) is not 0 and var tc) return desc ? -tc : tc;
             return CompareStartFast(a, b) is not 0 and var sc ? -sc : string.CompareOrdinal(b.Id, a.Id);
         }
+    }
+}
+
+public readonly record struct ConnectionProjectionRequest(
+    string ViewMode,
+    string Query,
+    string NetFilter,
+    string RouteFilter,
+    string OutboundFilter,
+    string SortBy,
+    bool SortDesc,
+    string StatsGroupBy,
+    bool StatsIncludeClosed) {
+    public bool HasFilter => Query.Length > 0 || NetFilter.Length > 0 || RouteFilter.Length > 0 || OutboundFilter.Length > 0;
+}
+
+public sealed class ConnectionProjectionResult {
+    public List<ConnectionItem> Rows { get; init; } = [];
+    public List<ConnectionGroupStat> Groups { get; init; } = [];
+    public int MatchedCount { get; init; }
+    public int TcpCount { get; init; }
+    public int UdpCount { get; init; }
+    public DateTimeOffset RenderUtc { get; init; }
+}
+
+public static class CountVectorOps {
+    private static readonly object[] BoxedIndices = CreateBoxedIndices(512);
+    private static object[] CreateBoxedIndices(int n) {
+        var arr = new object[n];
+        for (var i = 0; i < n; i++) arr[i] = i;
+        return arr;
+    }
+    public static object BoxIndex(int index) => (uint)index < (uint)BoxedIndices.Length ? BoxedIndices[index] : index;
+    public static bool ApplyTailDelta(ref int count, int newCount, Action<int>? onInserted, Action<int>? onRemoved) {
+        var target = Math.Max(0, newCount);
+        if (target == count) return false;
+        while (count < target) {
+            var idx = count++;
+            onInserted?.Invoke(idx);
+        }
+        while (count > target) {
+            var idx = --count;
+            onRemoved?.Invoke(idx);
+        }
+        return true;
+    }
+}
+
+public sealed class RealizedElementTracker<TElement> where TElement : class {
+    private readonly Dictionary<TElement, int> _realized = new(ReferenceEqualityComparer.Instance);
+    private readonly List<(TElement Element, int Index)> _scratch = [];
+    public int RealizedCount => _realized.Count;
+    public void OnPrepared(TElement element, int index) => _realized[element] = index;
+    public void OnClearing(TElement element) => _realized.Remove(element);
+    public void OnIndexChanged(TElement element, int newIndex) => _realized[element] = newIndex;
+    public void Clear() { _realized.Clear(); _scratch.Clear(); }
+    public int BindRealizedInRange(int count, Action<TElement, int> bind) {
+        if (count <= 0 || _realized.Count == 0) return 0;
+        _scratch.Clear();
+        foreach (var (el, idx) in _realized)
+            if ((uint)idx < (uint)count) _scratch.Add((el, idx));
+        var bound = _scratch.Count;
+        for (var i = 0; i < bound; i++) {
+            var (el, idx) = _scratch[i];
+            bind(el, idx);
+        }
+        _scratch.Clear();
+        return bound;
+    }
+}
+
+public readonly record struct LivePollingBannerCopy(string Title, string Message, string RetryLabel);
+
+public sealed class LivePollingStateTracker {
+    public static readonly TimeSpan DefaultMaxBackoff = TimeSpan.FromSeconds(15);
+    private enum ErrorKind : byte { None, Timeout, HttpStatus, HttpTransport, Generic }
+    private ErrorKind _errorKind;
+    private int? _httpStatusCode;
+    private string _rawErrorMessage = "";
+
+    public int ConsecutiveFailures { get; private set; }
+    public string? LastErrorMessage => _errorKind == ErrorKind.None ? null : FormatErrorDetail(en: true);
+    public DateTimeOffset? LastSuccessUtc { get; private set; }
+    public bool HasFailure => ConsecutiveFailures > 0;
+
+    public void RecordSuccess(DateTimeOffset nowUtc) {
+        ConsecutiveFailures = 0;
+        _errorKind = ErrorKind.None;
+        _httpStatusCode = null;
+        _rawErrorMessage = "";
+        LastSuccessUtc = nowUtc;
+    }
+
+    public void RecordFailure(Exception ex) {
+        ArgumentNullException.ThrowIfNull(ex);
+        ConsecutiveFailures++;
+        if (ex is TimeoutException) {
+            (_errorKind, _httpStatusCode, _rawErrorMessage) = (ErrorKind.Timeout, null, "");
+        } else if (ex is HttpRequestException hre) {
+            _httpStatusCode = hre.StatusCode is { } sc ? (int)sc : null;
+            _errorKind = _httpStatusCode.HasValue ? ErrorKind.HttpStatus : ErrorKind.HttpTransport;
+            _rawErrorMessage = "";
+        } else {
+            (_errorKind, _httpStatusCode, _rawErrorMessage) = (ErrorKind.Generic, null, SanitizeMessage(ex.Message));
+        }
+    }
+
+    public void ClearFailure(bool clearLastSuccess = false) {
+        ConsecutiveFailures = 0;
+        _errorKind = ErrorKind.None;
+        _httpStatusCode = null;
+        _rawErrorMessage = "";
+        if (clearLastSuccess) LastSuccessUtc = null;
+    }
+
+    public TimeSpan ComputePollInterval(TimeSpan baseInterval, bool isLowPower, TimeSpan? maxBackoff = null) {
+        var floor = baseInterval > TimeSpan.Zero ? baseInterval : TimeSpan.FromSeconds(1);
+        var effectiveBase = isLowPower ? TimeSpan.FromTicks(floor.Ticks * 2) : floor;
+        if (ConsecutiveFailures <= 0) return effectiveBase;
+        var cap = maxBackoff is { } mb && mb > TimeSpan.Zero ? mb : DefaultMaxBackoff;
+        var upper = cap > effectiveBase ? cap : effectiveBase;
+        var shift = Math.Min(ConsecutiveFailures, 6);
+        var scaledMs = effectiveBase.TotalMilliseconds * (1 << shift);
+        return TimeSpan.FromMilliseconds(Math.Min(scaledMs, upper.TotalMilliseconds));
+    }
+
+    public string FormatErrorDetail(bool en) => _errorKind switch {
+        ErrorKind.Timeout => en ? "Local controller API timed out." : "本地内核接口请求超时。",
+        ErrorKind.HttpStatus when _httpStatusCode is { } sc =>
+            en ? $"Local controller API returned HTTP {sc}." : $"本地内核接口返回 HTTP {sc}。",
+        ErrorKind.HttpTransport => en ? "Unable to reach the local controller API." : "无法连接到本地内核接口。",
+        ErrorKind.Generic when _rawErrorMessage.Length > 0 => _rawErrorMessage,
+        _ => en ? "Failed to refresh live data." : "刷新实时数据失败。"
+    };
+
+    public LivePollingBannerCopy FormatBanner(bool en, bool hasCachedData, TimeZoneInfo? timeZone = null) {
+        var detail = FormatErrorDetail(en);
+        var retry = en ? "Retry" : "重试";
+        if (!hasCachedData)
+            return new(en ? "Live updates unavailable" : "无法获取实时数据", detail, retry);
+        var title = en ? "Live updates interrupted" : "实时刷新中断";
+        if (LastSuccessUtc is { } lastUtc) {
+            var local = timeZone != null ? TimeZoneInfo.ConvertTime(lastUtc, timeZone) : lastUtc.ToLocalTime();
+            var stamp = local.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            var msg = en ? $"{detail} Showing cached data (last updated {stamp})."
+                         : $"{detail} 当前显示缓存数据（上次更新 {stamp}）。";
+            return new(title, msg, retry);
+        }
+        return new(title, en ? $"{detail} Showing cached data." : $"{detail} 当前显示缓存数据。", retry);
+    }
+
+    private static string SanitizeMessage(string? message) {
+        if (string.IsNullOrWhiteSpace(message)) return "";
+        var span = message.AsSpan().Trim();
+        var nl = span.IndexOfAny('\r', '\n');
+        if (nl >= 0) span = span[..nl].Trim();
+        if (span.Length > 140) return string.Concat(span[..137].TrimEnd(), "...");
+        return span.ToString();
     }
 }

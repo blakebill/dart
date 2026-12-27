@@ -2,6 +2,7 @@ using Dart.App.Controls;
 using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Smart;
 using Microsoft.UI.Dispatching;
@@ -14,6 +15,8 @@ using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Microsoft.UI.Xaml.Shapes;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 using Windows.UI;
 using static System.Math;
 using static Dart.App.Helpers.UiKit;
@@ -30,7 +33,9 @@ public sealed partial class DashboardView : ShellPageBase {
     private static readonly (string Key, string? Glyph)[] ModeSpecs =
         [("rule", "\uE8AB"), ("global", "\uE774"), ("direct", "\uE896"), ("block", "\uE733")];
 
-    private readonly Border _statusIconBox = MakeIconChip("\uE950", AccentBlue, 38, 18, 8);
+    private readonly Border _statusIconBox = MakeIconChip("\uE950", AccentBlue, 38, 18, 8),
+        _setupStep1Icon = MakeIconChip("\uE896", AccentBlue, 28, 13, 14),
+        _setupStep2Icon = MakeIconChip("\uE753", AccentBlue, 28, 13, 14);
     private readonly TextBlock _heroHeadline = Txt(size: 18, bold: true, ellipsis: true),
         _heroSubtitle = Txt(size: 11.5, subtle: true, ellipsis: true),
         _routeLinkText = new() { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis },
@@ -38,14 +43,23 @@ public sealed partial class DashboardView : ShellPageBase {
         _kpiNodesText = new() { Text = "0", FontSize = 16, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
         _heroPingText = Txt(size: 11.5), _masterPowerLabel = new() { FontSize = 13, FontWeight = FontWeights.SemiBold },
         _downSpeedVal = Txt("↓ 0 B/s", 15, bold: true, ellipsis: true), _downTotalText = Txt(size: 11, subtle: true, ellipsis: true),
-        _upSpeedVal = Txt("↑ 0 B/s", 15, bold: true, ellipsis: true), _upTotalText = Txt(size: 11, subtle: true, ellipsis: true);
+        _upSpeedVal = Txt("↑ 0 B/s", 15, bold: true, ellipsis: true), _upTotalText = Txt(size: 11, subtle: true, ellipsis: true),
+        _setupStep1Desc = Txt(size: 12, subtle: true, wrap: true),
+        _setupInstallStatus = Txt(size: 11.5, subtle: true, wrap: true),
+        _setupStep2ReadyDesc = Txt(size: 12, subtle: true, wrap: true);
     private readonly BadgeSlot _heroStateBadge = new(), _coreUpdateBadge = new(), _peakBadge = new(),
+        _setupStep1Badge = new(), _setupStep2Badge = new(),
         _kpiQualityBadge = new() { Margin = new(0, 2, 0, 0), HorizontalAlignment = HAlign.Left };
+    private readonly ProgressBar _setupInstallProgress = new() { Minimum = 0, Maximum = 100, Visibility = Collapsed };
     private readonly ProgressRing _heroPingRing = MakeProgressRing(12), _masterPowerRing = MakeProgressRing(14);
+    private ProgressRing _sysProxyRing = null!, _tunRing = null!;
     private readonly FontIcon _masterPowerIcon = FluentIcon("\uE768", 12);
     private readonly InfoBar _missingCoreBar = MakeInfoBar(InfoBarSeverity.Warning),
+        _startupIssueBar = MakeInfoBar(InfoBarSeverity.Warning, open: false, closable: true),
         _recoveryBar = MakeInfoBar(InfoBarSeverity.Warning), _consistencyBar = MakeInfoBar(InfoBarSeverity.Warning);
     private readonly Button _missingCoreActionBtn = MakeBtn(fontSize: 12),
+        _startupPrimaryBtn = Id(MakeBtn(fontSize: 12), "DashboardStartupPrimaryButton"),
+        _startupLogsBtn = Id(MakeBtn(fontSize: 12), "DashboardStartupLogsButton"),
         _recoveryDetailsBtn = Id(MakeBtn(fontSize: 12), "DashboardRecoveryDetailsButton"),
         _recoveryActionBtn = Id(MakeBtn(fontSize: 12), "DashboardRetryRecoveryButton"),
         _consistencyRetryBtn = Id(MakeBtn(fontSize: 12), "DashboardRetryApplyButton");
@@ -56,8 +70,16 @@ public sealed partial class DashboardView : ShellPageBase {
     private readonly StackPanel _rootStack = new() { Spacing = 10 }, _activeSubBox = new() { Spacing = 6 },
         _eventsList = new() { Spacing = 6 };
     private readonly TrafficChartControl _chart = new(60) { Height = 104 };
-    private Button _coreUpdateBtn = null!, _heroPingBtn = null!, _masterPowerBtn = null!;
-    private HyperlinkButton _routeLinkBtn = null!, _kpiConnsLink = null!, _kpiNodesLink = null!;
+    private Button _coreUpdateBtn = null!, _heroPingBtn = null!, _masterPowerBtn = null!,
+        _setupInstallBtn = null!, _setupAddLocalBtn = null!, _setupImportBtn = null!;
+    private TextBlock _setupInstallLabel = null!, _setupImportLabel = null!;
+    private ProgressRing? _setupInstallRing, _setupImportRing;
+    private FontIcon? _setupInstallIcon, _setupImportIcon;
+    private TextBox _setupNameInput = null!, _setupUrlInput = null!;
+    private CheckBox _setupAutoStartCheck = null!;
+    private StackPanel _setupCard = null!, _setupStep2FormHost = null!, _setupFormBtnsRow = null!, _setupActionBtnsRow = null!;
+    private Grid _setupFormGrid = null!, _setupActionsGrid = null!;
+    private HyperlinkButton _routeLinkBtn = null!, _kpiConnsLink = null!, _kpiNodesLink = null!, _setupManageCoreLink = null!;
     private SelectorBar _modeBar = null!;
     private Action<string[]?, string?> _syncModeBar = null!;
     private Grid _heroBanner = null!;
@@ -65,7 +87,8 @@ public sealed partial class DashboardView : ShellPageBase {
     private Border _heroContainer = null!, _modePanel = null!, _sysProxyCard = null!, _tunCard = null!, _chartSubPanel = null!,
         _kpiQualityBox = null!;
     private Border[] _tierPanels = [];
-    private bool _isCompactWidth, _narrowHero, _suppressSwitchEvents, _hasInitialSyncRender;
+    private bool _isCompactWidth, _narrowHero, _suppressSwitchEvents, _hasInitialSyncRender,
+        _isSetupInstalling, _isSetupImporting, _isSetupDropping, _setupCompact, _setupCoreInstalled;
     private int _controlsLayoutTier = -1, _maxEventRows = 4, _lastActiveSubHash, _lastEventsHash;
     private double _lastHeroH, _lastSeriesH, _lastTier3H;
     private string _lastStaticStringsKey = "", _lastSessionKey = "", _lastCoreUpdateTip = "";
@@ -145,6 +168,16 @@ public sealed partial class DashboardView : ShellPageBase {
         };
         _coreUpdateBtn.Click += (_, _) => _ = OpenCoreManageAsync(); _missingCoreActionBtn.Click += (_, _) => _ = OpenCoreManageAsync();
         _missingCoreBar.ActionButton = _missingCoreActionBtn;
+        _startupIssueBar.CloseButtonClick += (_, _) => {
+            SetVis(_startupIssueBar, false);
+            Ctrl.ClearStartupIssue();
+        };
+        OnClickSafe(_startupPrimaryBtn, async () => {
+            if (!Ctrl.Core.IsRunning) await Shell.ToggleCoreWithUiAsync();
+        }, disableSelf: true);
+        _startupLogsBtn.Click += (_, _) => Shell.NavigateToTab("logs");
+        var startupActions = HStack(6, _startupPrimaryBtn, _startupLogsBtn);
+        (startupActions.Margin, _startupIssueBar.Content) = (new(0, 2, 0, 10), startupActions);
         OnClickSafe(_recoveryDetailsBtn, async () => {
             try { await AD.ShowPendingRecoveryDialogAsync(XamlRoot, Ctrl); } finally { if (IsPageActive) await RefreshAsync(forceImmediate: true); }
         }, disableSelf: true);
@@ -173,24 +206,33 @@ public sealed partial class DashboardView : ShellPageBase {
         Id(_modeBar, "DashboardModeSelectorBar");
         (_modeBar.HorizontalAlignment, _modeBar.Margin) = (HAlign.Center, new(0));
         OnLoc((_, en) => SetName(_modeBar, en ? "Routing Mode" : "代理路由模式"));
-        _sysProxySwitch.Toggled += async (_, _) => await RunToggleAsync(_sysProxySwitch,
-            async want => { await Ctrl.SetSystemProxyAsync(want); return true; },
-            () => (Ctrl.Core.IsRunning && !Ctrl.Store.GetSettings().EnableTun) || _sysProxySwitch.IsOn);
-        _tunSwitch.Toggled += async (_, _) => await RunToggleAsync(_tunSwitch, want => Ctrl.SetTunModeAsync(want), () => true);
+        var (sysProxyHost, sysProxyRing) = WrapBusyControl(_sysProxySwitch, 14, 6);
+        var (tunHost, tunRing) = WrapBusyControl(_tunSwitch, 14, 6);
+        (_sysProxyRing, _tunRing) = (sysProxyRing, tunRing);
 
         _modePanel = MakePanel(_modeBar, new(6, 2, 6, 2));
-        _sysProxyCard = MakeSettingsCard("\uE774", "系统代理", "", _sysProxySwitch, out var sysTitle, out _);
-        _tunCard = MakeSettingsCard("\uEA18", "Dart TUN", "", _tunSwitch, out var tunTitle, out _);
+        _sysProxyCard = MakeSettingsCard("\uE774", "系统代理", "", sysProxyHost, out var sysTitle, out var sysDesc);
+        _tunCard = MakeSettingsCard("\uEA18", "Dart TUN", "", tunHost, out var tunTitle, out var tunDesc);
+        _sysProxySwitch.Toggled += async (_, _) => await RunToggleAsync(_sysProxySwitch, _sysProxyRing, sysDesc,
+            want => want ? L("Enabling...", "正在启用...") : L("Disabling...", "正在关闭..."),
+            async want => { await Ctrl.SetSystemProxyAsync(want); return true; },
+            () => (Ctrl.Core.IsRunning && !Ctrl.Store.GetSettings().EnableTun) || _sysProxySwitch.IsOn);
+        _tunSwitch.Toggled += async (_, _) => await RunToggleAsync(_tunSwitch, _tunRing, tunDesc,
+            want => want ? L("Setting up TUN...", "正在配置 TUN...") : L("Stopping TUN...", "正在关闭 TUN..."),
+            want => Ctrl.SetTunModeAsync(want), () => true);
         if (_sysProxyCard.Child is Grid sg) sg.ColumnDefinitions[0].MinWidth = 0;
         if (_tunCard.Child is Grid tg) tg.ColumnDefinitions[0].MinWidth = 0;
         (sysTitle.TextWrapping, sysTitle.TextTrimming) = (TextWrapping.NoWrap, TextTrimming.CharacterEllipsis);
         (tunTitle.TextWrapping, tunTitle.TextTrimming) = (TextWrapping.NoWrap, TextTrimming.CharacterEllipsis);
+        (sysDesc.TextWrapping, sysDesc.TextTrimming) = (TextWrapping.NoWrap, TextTrimming.CharacterEllipsis);
+        (tunDesc.TextWrapping, tunDesc.TextTrimming) = (TextWrapping.NoWrap, TextTrimming.CharacterEllipsis);
         _modePanel.MinHeight = _sysProxyCard.MinHeight = _tunCard.MinHeight = 42;
         _sysProxyCard.Padding = _tunCard.Padding = new(12, 4, 12, 4);
         OnLoc((lang, _) => (sysTitle.Text, tunTitle.Text) = (I18n.T("dash.sysProxy", lang), "Dart TUN"));
         AddTo(_controlsRow, _modePanel, _sysProxyCard, _tunCard);
+        _setupCard = BuildSetupCard();
         _heroContainer = MakePanel(
-            VStack(10, _heroBanner, _missingCoreBar, _recoveryBar, _consistencyBar, _controlsRow), new(14, 10, 14, 10), layer: true);
+            VStack(10, _heroBanner, _setupCard, _missingCoreBar, _startupIssueBar, _recoveryBar, _consistencyBar, _controlsRow), new(14, 10, 14, 10), layer: true);
 
         var downCard = BuildSeriesCard("\uE896", StatusGreen, _downSpeedVal, _downTotalText,
             v => { _chart.ShowDownload = v; _chart.Redraw(); }, "Show download throughput curve", "显示下载流量曲线");
@@ -202,14 +244,14 @@ public sealed partial class DashboardView : ShellPageBase {
         var leftT2 = MakePanel(VStack(8, _leftT2Header, _leftT2SeriesRow, _chartSubPanel));
         (_kpiConnsLink, _kpiNodesLink) = (NavLink("conns", 16, new(0), true), NavLink("nodes", 16, new(0), true));
         (_kpiConnsLink.Content, _kpiNodesLink.Content) = (_kpiConnsText, _kpiNodesText);
-        TextBlock connsLbl = LocTxt("dash.activeConns"), nodesLbl = LocTxt(null, "Available Nodes", "可用节点");
+        TextBlock connsLbl = LocTxt("dash.activeConns"), nodesLbl = LocTxt("dash.availableNodes");
         AutomationProperties.SetLabeledBy(_kpiConnsLink, connsLbl); AutomationProperties.SetLabeledBy(_kpiNodesLink, nodesLbl);
         static Border KpiBox(UIElement lbl, UIElement val) => MakeSubPanel(VStack(2, lbl, val), new(9, 6, 9, 6));
         _kpiQualityBox = KpiBox(LocTxt("dash.netQuality"), _kpiQualityBadge);
         _kpiQualityBox.MinWidth = 88;
         var rightT2 = MakePanel(VStack(8,
-            Cols("1*,Auto", 0, LocTxt(null, "Active Subscription", "当前订阅与运行状态", true),
-                LocLink("subs", null, "Node Management", "节点管理")),
+            Cols("1*,Auto", 0, LocTxt("profile.active", header: true),
+                LocLink("subs", "profile.manage")),
             MakeSubPanel(_activeSubBox, new(12, 8, 12, 8)),
             Cols("0.85*,1*,Auto", 8, KpiBox(connsLbl, _kpiConnsLink), KpiBox(nodesLbl, _kpiNodesLink), _kpiQualityBox)));
         var leftT3 = MakePanel(VStack(8, LocTxt("dash.quickActions", header: true), BuildQuickActionsGrid()));
@@ -227,6 +269,220 @@ public sealed partial class DashboardView : ShellPageBase {
             if (Abs(e.NewSize.Height - _lastTier3H) > 0.5) { _lastTier3H = e.NewSize.Height; SyncChartHeightToViewport(); }
         };
         Content = AddTo(_rootStack, _heroContainer, _tier2Grid, _tier3Grid);
+    }
+
+    private StackPanel BuildSetupCard() {
+        var title = Txt(size: 16, bold: true);
+        AutomationProperties.SetHeadingLevel(title, AutomationHeadingLevel.Level2);
+        var subtitle = Txt(size: 12, subtle: true, wrap: true);
+
+        var step1Title = Txt(size: 13.5, semi: true);
+        _setupManageCoreLink = new() { Padding = new(4, 0, 4, 0), FontSize = 12, VerticalAlignment = VAlign.Center };
+        _setupManageCoreLink.Click += (_, _) => _ = OpenCoreManageAsync();
+        _setupInstallBtn = Id(CreateActionButton("\uE896", "", out _setupInstallLabel, out _setupInstallRing, out _setupInstallIcon,
+            withRing: true, accent: true, bold: true, fontSize: 13, padding: new(14, 0, 14, 0)), "DashboardSetupInstallCoreButton");
+        _setupInstallBtn.Click += async (_, _) => await InstallFletchInlineAsync();
+        _setupInstallStatus.Visibility = Collapsed;
+        var step1DescRow = HStack(6, _setupStep1Desc, _setupManageCoreLink);
+        var step1Right = HStack(6, _setupStep1Badge, _setupInstallBtn);
+        var step1Panel = MakeSubPanel(VStack(8,
+            Cols("Auto,1*,Auto", 12, _setupStep1Icon, VCenter(2, step1Title, step1DescRow), step1Right),
+            _setupInstallProgress, _setupInstallStatus), new(12, 10, 12, 10));
+
+        var step2Title = Txt(size: 13.5, semi: true);
+        _setupStep2Badge.Visibility = Collapsed;
+        _setupStep2ReadyDesc.Visibility = Collapsed;
+        var step2Header = Cols("Auto,1*,Auto", 12, _setupStep2Icon, VCenter(2, step2Title, _setupStep2ReadyDesc), _setupStep2Badge);
+
+        (_setupNameInput, _setupUrlInput) = (CreateCompactTextBox(), Id(CreateCompactTextBox(), "DashboardSetupUrlInput"));
+        var pasteBtn = CreateActionButton("\uE77F", "", out var pasteLbl, out _, out _, fontSize: 12.5, padding: new(12, 0, 12, 0));
+        pasteBtn.Click += async (_, _) => {
+            if ((await ReadClipboardTextAsync())?.Trim() is { Length: > 0 } t) _setupUrlInput.Text = t;
+        };
+        var openFileBtn = CreateActionButton("\uE8E5", "", out var openFileLbl, out _, out _, fontSize: 12.5, padding: new(12, 0, 12, 0));
+        OnClickSafe(openFileBtn, async () => {
+            if (await PickOpenFileAsync(Shell, ".yaml", ".yml", ".txt", ".conf") is { Length: > 0 } p)
+                await ImportSetupLocalFileAsync(p);
+        }, disableSelf: true);
+        _setupFormBtnsRow = Align(HStack(8, pasteBtn, openFileBtn), HAlign.Right);
+        _setupFormGrid = new() { ColumnSpacing = 8, RowSpacing = 8, Children = { _setupNameInput, _setupUrlInput, _setupFormBtnsRow } };
+
+        var dropHintText = Txt(size: 12, subtle: true, wrap: true);
+        dropHintText.TextAlignment = TextAlignment.Center;
+        var dropHintBox = new Border {
+            BorderBrush = DividerBrush(), BorderThickness = new(1), CornerRadius = new(6),
+            Padding = new(12, 8, 12, 8), Child = dropHintText
+        };
+
+        _setupAutoStartCheck = new() { IsChecked = true, VerticalAlignment = VAlign.Center };
+        _setupAutoStartCheck.Checked += (_, _) => UpdateSetupImportButtonLabel(Lang);
+        _setupAutoStartCheck.Unchecked += (_, _) => UpdateSetupImportButtonLabel(Lang);
+
+        _setupAddLocalBtn = Id(MakeBtn(fontSize: 13, padding: new(14, 0, 14, 0)), "DashboardSetupAddLocalButton");
+        OnClickSafe(_setupAddLocalBtn, async () => {
+            if (!await AD.ShowCustomNodeDialogAsync(XamlRoot, Ctrl)) return;
+            if (_setupAutoStartCheck.IsChecked == true && !Ctrl.Core.IsRunning && Ctrl.GetStartReadiness().IsReady)
+                await Ctrl.StartCoreAsync();
+            if (IsPageActive) await RefreshAsync(forceImmediate: true);
+        }, disableSelf: true);
+
+        _setupImportBtn = Id(CreateActionButton("\uE710", "", out _setupImportLabel, out _setupImportRing, out _setupImportIcon,
+            withRing: true, accent: true, bold: true, fontSize: 13, padding: new(14, 0, 14, 0)), "DashboardSetupImportButton");
+        _setupImportBtn.Click += async (_, _) => await ImportSetupSubscriptionAsync(_setupUrlInput.Text);
+        _setupActionBtnsRow = Align(HStack(8, _setupAddLocalBtn, _setupImportBtn), HAlign.Right);
+        _setupActionsGrid = new() { ColumnSpacing = 8, RowSpacing = 8, Children = { _setupAutoStartCheck, _setupActionBtnsRow } };
+        _setupStep2FormHost = VStack(10, _setupFormGrid, dropHintBox, _setupActionsGrid);
+        var step2Panel = MakeSubPanel(VStack(10, step2Header, _setupStep2FormHost), new(12, 10, 12, 10));
+
+        OnLoc((lang, _) => {
+            title.Text = I18n.T("setup.title", lang);
+            subtitle.Text = I18n.T("setup.subtitle", lang);
+            step1Title.Text = I18n.T("setup.step1Title", lang);
+            _setupManageCoreLink.Content = I18n.T("setup.manageCore", lang);
+            _setupInstallLabel.Text = I18n.T("setup.installCore", lang);
+            step2Title.Text = I18n.T("setup.step2Title", lang);
+            _setupStep2ReadyDesc.Text = I18n.T("setup.step2ReadyDesc", lang);
+            SetPlaceholder(_setupNameInput, I18n.T("setup.namePlaceholder", lang));
+            SetPlaceholder(_setupUrlInput, I18n.T("setup.urlPlaceholder", lang));
+            pasteLbl.Text = I18n.T("setup.paste", lang);
+            SetTip(pasteBtn, I18n.T("setup.pasteTip", lang));
+            openFileLbl.Text = I18n.T("setup.openFile", lang);
+            SetTip(openFileBtn, I18n.T("setup.openFileTip", lang));
+            dropHintText.Text = I18n.T("setup.dropHint", lang);
+            _setupAutoStartCheck.Content = I18n.T("setup.autoStart", lang);
+            _setupAddLocalBtn.Content = I18n.T("setup.addLocalNode", lang);
+            UpdateSetupImportButtonLabel(lang);
+        });
+
+        var card = VStack(10, VStack(2, title, subtitle), step1Panel, step2Panel);
+        card.Visibility = Collapsed; card.AllowDrop = true; card.Background = TransparentBrush;
+        card.DragOver += OnSetupDragOver; card.Drop += OnSetupDrop;
+        return card;
+    }
+
+    private void UpdateSetupImportButtonLabel(string lang) {
+        if (_setupImportLabel == null) return;
+        _setupImportLabel.Text = _isSetupImporting ? I18n.T("setup.importing", lang)
+            : (_setupAutoStartCheck.IsChecked == true && _setupCoreInstalled
+                ? I18n.T("setup.importAndStart", lang) : I18n.T("setup.importOnly", lang));
+    }
+
+    private void RenderSetupCard(CoreRuntimeStatus st, string lang) {
+        _setupCoreInstalled = st.CoreInstalled;
+        var hasProfile = !string.IsNullOrEmpty(st.ActiveProfileId);
+
+        UpdateIconChip(_setupStep1Icon, st.CoreInstalled ? "\uE73E" : "\uE896", st.CoreInstalled ? StatusGreen : AccentBlue);
+        SetText(_setupStep1Desc, I18n.T(st.CoreInstalled ? "setup.step1ReadyDesc" : "setup.step1MissingDesc", lang));
+        SetVis(_setupManageCoreLink, st.CoreInstalled);
+        SetVis(_setupStep1Badge, st.CoreInstalled);
+        SetVis(_setupInstallBtn, !st.CoreInstalled);
+        if (st.CoreInstalled) {
+            var verTag = string.IsNullOrWhiteSpace(st.CoreVersion) ? "" : $" · v{st.CoreVersion}";
+            _setupStep1Badge.Set($"{I18n.T("setup.ready", lang)}{verTag}", "pass");
+            if (!_isSetupInstalling) {
+                SetVis(_setupInstallProgress, false);
+                SetVis(_setupInstallStatus, false);
+            }
+        }
+
+        UpdateIconChip(_setupStep2Icon, hasProfile ? "\uE73E" : "\uE753", hasProfile ? StatusGreen : AccentBlue);
+        SetVis(_setupStep2Badge, hasProfile);
+        SetVis(_setupStep2ReadyDesc, hasProfile);
+        SetVis(_setupStep2FormHost, !hasProfile);
+        if (hasProfile) _setupStep2Badge.Set(I18n.T("setup.ready", lang), "pass");
+        UpdateSetupImportButtonLabel(lang);
+    }
+
+    private async Task InstallFletchInlineAsync() {
+        if (_isSetupInstalling) return;
+        _isSetupInstalling = true;
+        _setupInstallBtn.IsEnabled = false;
+        if (_setupInstallIcon != null) SetVis(_setupInstallIcon, false);
+        if (_setupInstallRing != null) SetRingActive(_setupInstallRing, true);
+        _setupInstallProgress.Value = 0;
+        SetVis(_setupInstallProgress, true);
+        SetText(_setupInstallStatus, T("setup.installing"));
+        SetVis(_setupInstallStatus, true);
+        try {
+            await Ctrl.InstallFletchCoreAsync((p, status) => DispatcherQueue.TryEnqueue(() => {
+                if (!Initialized) return;
+                _setupInstallProgress.Value = Clamp(p * 100, 0, 100);
+                if (!string.IsNullOrWhiteSpace(status)) SetText(_setupInstallStatus, status);
+            }));
+            Ctrl.RaiseStateChanged();
+            if (IsPageActive) {
+                await RefreshAsync(forceImmediate: true);
+                if (!Ctrl.GetStartReadiness(bypassBinaryCache: true).HasActiveProfile)
+                    _setupUrlInput.Focus(FocusState.Programmatic);
+            }
+        } catch (OperationCanceledException) { } catch (Exception ex) {
+            SetText(_setupInstallStatus, ex.Message);
+            Ctrl.RaiseToast(ex.Message, true);
+        } finally {
+            _isSetupInstalling = false;
+            _setupInstallBtn.IsEnabled = true;
+            if (_setupInstallRing != null) SetRingActive(_setupInstallRing, false);
+            if (_setupInstallIcon != null) SetVis(_setupInstallIcon, true);
+            SetVis(_setupInstallProgress, false);
+        }
+    }
+
+    private async Task ImportSetupSubscriptionAsync(string input, string? explicitName = null) {
+        if (_isSetupImporting) return;
+        _isSetupImporting = true;
+        UpdateSetupImportButtonLabel(Lang);
+        try {
+            await RunSafe(async () => {
+                var autoStart = _setupAutoStartCheck.IsChecked == true;
+                var name = explicitName ?? _setupNameInput.Text;
+                await Ctrl.AddSubscriptionAsync(name, input, autoStartIfReady: autoStart);
+                _setupNameInput.Text = _setupUrlInput.Text = "";
+                if (IsPageActive) await RefreshAsync(forceImmediate: true);
+            }, _setupImportBtn, _setupImportRing, _setupImportIcon);
+        } finally {
+            _isSetupImporting = false;
+            UpdateSetupImportButtonLabel(Lang);
+        }
+    }
+
+    private async Task ImportSetupLocalFileAsync(string filePath) {
+        try {
+            var info = new FileInfo(filePath);
+            if (!info.Exists) throw new FileNotFoundException(T("setup.fileMissing"), filePath);
+            if (info.Length > SubscriptionService.MaxSubscriptionBytes)
+                throw new InvalidDataException(T("setup.fileTooLarge"));
+            var name = !string.IsNullOrWhiteSpace(_setupNameInput.Text)
+                ? _setupNameInput.Text.Trim() : System.IO.Path.GetFileNameWithoutExtension(filePath);
+            await ImportSetupSubscriptionAsync(await File.ReadAllTextAsync(filePath), name);
+        } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); }
+    }
+
+    private void OnSetupDragOver(object sender, DragEventArgs e) {
+        var ok = e.DataView.Contains(StandardDataFormats.StorageItems)
+            || e.DataView.Contains(StandardDataFormats.Text) || e.DataView.Contains(StandardDataFormats.WebLink);
+        e.AcceptedOperation = ok ? DataPackageOperation.Copy : DataPackageOperation.None;
+        if (!ok) return;
+        e.DragUIOverride.Caption = T("setup.dropCaption");
+        e.DragUIOverride.IsCaptionVisible = e.DragUIOverride.IsGlyphVisible = true;
+    }
+
+    private async void OnSetupDrop(object sender, DragEventArgs e) {
+        if (_isSetupDropping || _isSetupImporting) return;
+        (_isSetupDropping, var def) = (true, e.GetDeferral());
+        (List<string>? paths, string? text, var badStorage) = (null, null, false);
+        try {
+            if (e.DataView.Contains(StandardDataFormats.StorageItems)) {
+                paths = [.. (await e.DataView.GetStorageItemsAsync()).OfType<StorageFile>()
+                    .Where(static f => f.Path.Length > 0).Select(static f => f.Path)];
+                badStorage = paths.Count == 0;
+            } else if (e.DataView.Contains(StandardDataFormats.WebLink)) text = (await e.DataView.GetWebLinkAsync())?.ToString();
+            else if (e.DataView.Contains(StandardDataFormats.Text)) text = (await e.DataView.GetTextAsync())?.Trim();
+        } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { def.Complete(); }
+        try {
+            if (badStorage) Ctrl.RaiseToast(T("setup.unsupportedDrop"), true);
+            else if (paths is { Count: > 0 }) foreach (var p in paths) await ImportSetupLocalFileAsync(p);
+            else if (!string.IsNullOrEmpty(text)) await ImportSetupSubscriptionAsync(text);
+        } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { _isSetupDropping = false; }
     }
 
     private Border BuildSeriesCard(string glyph, Color accent, TextBlock speed, TextBlock total,
@@ -275,13 +531,23 @@ public sealed partial class DashboardView : ShellPageBase {
         if (IsPageActive && Eq(_lastResolvedNode, st.ResolvedNode))
             (_heroPingText.Text, _heroPingText.Foreground) = (d.HasValue ? $"{d.Value} ms" : T("nodes.timeout"), BrushOf(DelayColor(d)));
     }
-    private async Task RunToggleAsync(ToggleSwitch sw, Func<bool, Task<bool>> applyAsync, Func<bool> computeEnabled) {
+    private async Task RunToggleAsync(ToggleSwitch sw, ProgressRing ring, TextBlock statusText,
+        Func<bool, string> busyLabel, Func<bool, Task<bool>> applyAsync, Func<bool> computeEnabled) {
         if (_suppressSwitchEvents) return;
-        var want = sw.IsOn; sw.IsEnabled = false;
-        try { if (!await applyAsync(want)) SetSwitchSuppressed(sw, !want); } catch (OperationSupersededException) { } catch (TunElevationCanceledException ex) { SetSwitchSuppressed(sw, !want); Ctrl.RaiseToast(ex.Message, false); } catch (Exception ex) {
-            Ctrl.RaiseToast(ex.Message, true);
-            if (IsPageActive) await RefreshAsync(forceImmediate: true); else SetSwitchSuppressed(sw, !want);
-        } finally { sw.IsEnabled = computeEnabled(); }
+        var want = sw.IsOn;
+        SetText(statusText, busyLabel(want));
+        SetVis(statusText, true);
+        try {
+            await RunBusyControlAsync(sw, ring, async () => {
+                try { if (!await applyAsync(want)) SetSwitchSuppressed(sw, !want); } catch (OperationSupersededException) { } catch (TunElevationCanceledException ex) { SetSwitchSuppressed(sw, !want); Ctrl.RaiseToast(ex.Message, false); } catch (Exception ex) {
+                    Ctrl.RaiseToast(ex.Message, true);
+                    if (IsPageActive) await RefreshAsync(forceImmediate: true); else SetSwitchSuppressed(sw, !want);
+                }
+            }, computeEnabled);
+        } finally {
+            SetText(statusText, "");
+            SetVis(statusText, false);
+        }
     }
     private void ReflowControlsRow(int tier) {
         _controlsLayoutTier = tier;
@@ -353,6 +619,16 @@ public sealed partial class DashboardView : ShellPageBase {
             _isCompactWidth = compact; layoutChanged = true;
             ReflowGrid(_tier2Grid, compact, [1.32, 1.0], [_tierPanels[0], _tierPanels[1]]);
             ReflowGrid(_tier3Grid, compact, [1.05, 1.15], [_tierPanels[2], _tierPanels[3]]);
+        }
+        if (force || compact != _setupCompact) {
+            _setupCompact = compact;
+            SetCols(_setupFormGrid, compact ? "1*,Auto" : "164,1*,Auto", compact ? 2 : 0);
+            SetPos(_setupNameInput, 0, 0);
+            SetPos(_setupUrlInput, compact ? 1 : 0, compact ? 0 : 1, compact ? 2 : 1);
+            SetPos(_setupFormBtnsRow, 0, compact ? 1 : 2);
+            SetCols(_setupActionsGrid, compact ? "1*" : "1*,Auto", compact ? 2 : 0);
+            SetPos(_setupAutoStartCheck, 0, 0);
+            SetPos(_setupActionBtnsRow, compact ? 1 : 0, compact ? 0 : 1);
         }
         if (layoutChanged) SyncChartHeightToViewport();
         if (force) _chart.Redraw();
@@ -495,12 +771,22 @@ public sealed partial class DashboardView : ShellPageBase {
         bool isFaulted = EqI(st.RuntimeState, "faulted"), isCfgNotApp = EqI(st.ConfigApplyState, "saved-not-applied");
         bool isCfgUnk = EqI(st.ConfigApplyState, "unknown"), isCfgRec = EqI(st.ConfigApplyState, "recovery-required");
         bool isCfgSync = EqI(st.ConfigApplyState, "synced"), isFaultedOnly = isFaulted && !isRecReq && !isRecUnk;
+        bool isStartupTunSkipped = EqI(st.StartupIssueState, "tun-auto-resume-skipped");
+        bool isStartupCoreFailed = EqI(st.StartupIssueState, "core-start-failed");
+        bool isStartupInitFailed = EqI(st.StartupIssueState, "initialization-failed");
+        var hasStartupIssue = !st.Running && (isStartupTunSkipped || isStartupCoreFailed || isStartupInitFailed);
         var isPendingStart = !isFaulted && !st.Running && EqI(st.ConfigApplyState, "saved-pending-start");
         var showRecoveryBar = isRecUnk || isRecReq || (isFaultedOnly && st.PendingRecoveryCount == 0);
         var showConsistencyBar = st.CoreInstalled && (isCfgNotApp || isCfgUnk || (isCfgRec && !isFaultedOnly));
-        var showWarnChip = isFaulted || (!st.Running && (isRecReq || isRecUnk));
+        var showWarnChip = isFaulted || (!st.Running && (isRecReq || isRecUnk || hasStartupIssue));
         UpdateIconChip(_statusIconBox, showWarnChip ? "\uE7BA" : st.Running ? (st.TunOn ? "\uEA18" : "\uE73E") : "\uE950",
             showWarnChip ? StatusYellow : !st.Running ? AccentBlue : st.TunOn ? AccentTeal : StatusGreen);
+
+        var isReady = st.CoreInstalled && !string.IsNullOrEmpty(st.ActiveProfileId);
+        var showSetup = !st.Running && !isReady;
+        SetVis(_heroBanner, !showSetup);
+        SetVis(_setupCard, showSetup);
+        if (showSetup) RenderSetupCard(st, lang);
 
         var (pGlyph, pLbl) = (st.Running ? "\uE71A" : "\uE768", st.Running ? (en ? "Stop Core" : "停止内核") : (en ? "Start Core" : "启动内核"));
         if (!Eq(_masterPowerIcon.Glyph, pGlyph)) _masterPowerIcon.Glyph = pGlyph;
@@ -517,6 +803,8 @@ public sealed partial class DashboardView : ShellPageBase {
             : isCfgRec ? (en ? "Recovery Needed" : "需要恢复", "warn")
             : !st.Running && isRecReq ? (en ? "Recovery Pending" : "待恢复", "warn")
             : !st.Running && isRecUnk ? (en ? "Recovery Unknown" : "恢复状态未知", "warn")
+            : hasStartupIssue ? (isStartupTunSkipped ? (en ? "Authorization Needed" : "需要授权", "warn")
+                : (en ? "Startup Failed" : "启动失败", "warn"))
             : isPendingStart ? (en ? "Pending Apply" : "待应用", "accent")
             : !st.Running ? (I18n.T("status.stopped", lang), "neutral")
             : st.TunOn ? ("Dart TUN", "teal")
@@ -527,7 +815,17 @@ public sealed partial class DashboardView : ShellPageBase {
             : !string.IsNullOrWhiteSpace(st.ConsistencyMessage) ? st.ConsistencyMessage
             : en ? $"{coreLbl} · Core or configuration recovery needed; check logs and retry."
                  : $"{coreLbl} · 内核或配置需要恢复，请检查日志后重试。";
+        var startupMsg = !string.IsNullOrWhiteSpace(st.StartupIssueMessage) ? st.StartupIssueMessage
+            : isStartupTunSkipped
+                ? (en ? "TUN auto-resume requires administrator authorization. Click Start Core to authorize Dart TUN."
+                      : "TUN 自动恢复需要管理员授权，请点击「启动内核」以授权 Dart TUN。")
+            : isStartupCoreFailed
+                ? (en ? "Failed to auto-start Fletch Core during startup. Check logs and retry."
+                      : "开机自动启动 Fletch 内核失败，请检查日志后重试。")
+                : (en ? "Startup initialization failed. Check logs and retry."
+                      : "启动初始化失败，请检查日志后重试。");
         var subText = isFaulted ? faultMsg
+            : hasStartupIssue ? startupMsg
             : isPendingStart
                 ? (en ? $"{coreLbl} · Saved changes pending apply on next start · Port {s.MixedPort}"
                       : $"{coreLbl} · 配置已保存（待应用），下次启动内核后生效 · 代理端口 {s.MixedPort}")
@@ -559,19 +857,24 @@ public sealed partial class DashboardView : ShellPageBase {
             SetName(_heroPingBtn, en ? "Probe outbound latency" : "探测当前节点延迟");
         }
         _syncModeBar(null, st.ClashMode);
+        _controlsRow.Opacity = showSetup ? 0.6 : 1.0;
+        _controlsRow.IsHitTestVisible = !showSetup;
+        _modeBar.IsEnabled = !showSetup;
         SetSwitchSuppressed(_sysProxySwitch, st.SystemProxyOn);
-        _sysProxySwitch.IsEnabled = (st.Running && !s.EnableTun) || st.SystemProxyOn;
+        _sysProxySwitch.IsEnabled = !showSetup && !_sysProxyRing.IsActive && ((st.Running && !s.EnableTun) || st.SystemProxyOn);
         SetToolTipIfChanged(_sysProxyCard, s.EnableTun ? (en ? "Not required while TUN mode is active" : "启用 TUN 模式时无需开启系统代理")
             : st.SystemProxyOn ? $"127.0.0.1:{s.MixedPort}"
             : (en ? "Route proxy-aware apps through local proxy" : "启用后，支持系统代理的应用将自动转发流量"));
         SetSwitchSuppressed(_tunSwitch, s.EnableTun);
+        _tunSwitch.IsEnabled = !showSetup && !_tunRing.IsActive;
         SetToolTipIfChanged(_tunCard, st.TunOn ? (en ? "Dart TUN virtual adapter is active" : "Dart TUN 虚拟网卡运行中")
             : (en ? "Capture all system traffic via Dart TUN without restarting the app (UAC elevation required once)"
                   : "通过 Dart TUN 虚拟网卡接管全局流量，无需重启软件（首次开启将请求一次管理员授权）"));
 
         (_missingCoreBar.Message, _missingCoreActionBtn.Content, _missingCoreBar.IsOpen) =
-            (I18n.T("dash.missingFletch", lang), en ? "Manage Core" : "管理内核", !st.CoreInstalled);
-        SetVis(_missingCoreBar, !st.CoreInstalled);
+            (I18n.T("dash.missingFletch", lang), I18n.T("setup.manageCore", lang), !showSetup && !st.CoreInstalled);
+        SetVis(_missingCoreBar, !showSetup && !st.CoreInstalled);
+        RenderStartupIssueBar(en, isStartupTunSkipped, isStartupCoreFailed, startupMsg, hasStartupIssue);
         RenderRecoveryBar(st, en, isRecUnk, isRecReq, isFaulted, isCfgSync, faultMsg, showRecoveryBar);
         if (showConsistencyBar) {
             _consistencyBar.Severity = isCfgRec ? InfoBarSeverity.Error : InfoBarSeverity.Warning;
@@ -613,6 +916,24 @@ public sealed partial class DashboardView : ShellPageBase {
             SetToolTipIfChanged(_kpiQualityBadge, null);
         }
         RenderEventsList(lang);
+    }
+
+    private void RenderStartupIssueBar(bool en, bool isTunSkipped, bool isCoreFailed, string message, bool show) {
+        if (show) {
+            _startupIssueBar.Severity = isTunSkipped ? InfoBarSeverity.Warning : InfoBarSeverity.Error;
+            _startupIssueBar.Title = isTunSkipped
+                ? (en ? "TUN auto-resume requires authorization" : "TUN 自动恢复需要授权")
+                : isCoreFailed
+                    ? (en ? "Core failed to start automatically" : "内核自动启动失败")
+                    : (en ? "Startup initialization failed" : "启动初始化失败");
+            _startupIssueBar.Message = message;
+            _startupPrimaryBtn.Content = isTunSkipped ? (en ? "Start Core" : "启动内核") : (en ? "Retry Start" : "重试启动");
+            _startupLogsBtn.Content = en ? "Open Logs" : "打开日志";
+            SetVis(_startupPrimaryBtn, true);
+            SetVis(_startupLogsBtn, !isTunSkipped);
+        }
+        _startupIssueBar.IsOpen = show;
+        SetVis(_startupIssueBar, show);
     }
 
     private void RenderRecoveryBar(CoreRuntimeStatus st, bool en, bool isUnknown, bool isRequired,
@@ -681,8 +1002,9 @@ public sealed partial class DashboardView : ShellPageBase {
             activeSub?.Name, activeSub?.NodeCount, subUsed, subTotal, activeSub?.UserInfo?.Expire, activeSub?.UpdatedAt, telemetryHash);
         if (hash == _lastActiveSubHash && _activeSubBox.Children.Count > 0) return;
         _lastActiveSubHash = hash; _activeSubBox.Children.Clear();
+        var lang = en ? "en" : "zh";
         if (activeSub == null && customCount > 0) {
-            AddTo(_activeSubBox, Cols("*,Auto", 8, Txt(en ? "Local Nodes" : "本地节点", 14, semi: true, ellipsis: true),
+            AddTo(_activeSubBox, Cols("*,Auto", 8, Txt(I18n.T("profile.localOnly", lang), 14, semi: true, ellipsis: true),
                 MakeBadge(en ? $"{customCount} nodes" : $"{customCount} 节点", "indigo")),
                 Txt(en ? "Running with local nodes" : "当前使用本地节点运行", 12, subtle: true, wrap: true));
             AppendKernelTelemetrySummary(si, hh, hp, en);
@@ -691,11 +1013,11 @@ public sealed partial class DashboardView : ShellPageBase {
         if (activeSub == null) {
             _activeSubBox.Children.Add(MakeEmptyActionPanel(null,
                 subs.Count > 0
-                    ? (en ? "Remote subscription is disabled. Enable a subscription or add local nodes."
-                          : "远程订阅已停用，请前往「节点管理」重新启用订阅或添加本地节点。")
-                    : (en ? "No nodes configured yet. Add local nodes or import a remote subscription."
-                          : "尚未添加节点，请前往「节点管理」添加本地节点或导入远程订阅。"),
-                en ? "Open Node Management" : "前往节点管理", () => Shell.NavigateToTab("subs"), framed: false));
+                    ? (en ? "No active profile. Enable a profile or add local nodes in Profiles."
+                          : "当前未启用配置，请前往「配置与订阅」启用订阅或添加本地节点。")
+                    : (en ? "No profiles configured yet. Add local nodes or import a subscription in Profiles."
+                          : "尚未添加配置，请前往「配置与订阅」添加本地节点或导入远程订阅。"),
+                I18n.T("profile.manage", lang), () => Shell.NavigateToTab("subs"), framed: false));
             return;
         }
         _activeSubBox.Children.Add(Cols("*,Auto", 8, Txt(activeSub.Name, 14, semi: true, ellipsis: true),

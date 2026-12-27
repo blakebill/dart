@@ -140,16 +140,77 @@ internal static class UiSelfTestRunner {
                                 ctrl.Store.UpdateSubscriptionMetadata("selftest-profile", static e => e.UpdateViaProxy = !e.UpdateViaProxy);
                                 pv.RefreshForTest();
                             }
+                            var localRebuilds0 = pv.LocalRebuildCountForTest;
+                            pv.RefreshForTest();
+                            Require(pv.LocalRebuildCountForTest == localRebuilds0,
+                                "Expected unchanged ProfilesView refresh to skip local node rebuild");
+                            var origLang = ctrl.Store.CurrentLanguage;
+                            var origDark = UiKit.IsDarkTheme;
+                            CustomNodeRecord? probeNode = null;
+                            try {
+                                pv.SelectSubTabForTest("remote");
+                                var localRebuildsOnRemote = pv.LocalRebuildCountForTest;
+                                probeNode = ctrl.Store.SaveCustomNode(new CustomNodeRecord {
+                                    Id = "selftest-local-node", Enabled = true,
+                                    Node = new ProxyNode {
+                                        Name = "SelfTest Local SS", Type = "ss", Server = "127.0.0.1", Port = 8388,
+                                        Cipher = "aes-256-gcm", Password = "selftest-password"
+                                    }
+                                });
+                                pv.RefreshForTest();
+                                Require(pv.LocalRebuildCountForTest == localRebuildsOnRemote,
+                                    "Expected remote-tab refresh to skip local node loading and rebuild");
+
+                                pv.SelectSubTabForTest("local");
+                                var localRebuildsAfterMut = pv.LocalRebuildCountForTest;
+                                Require(localRebuildsAfterMut == localRebuildsOnRemote + 1,
+                                    "Expected custom node mutation to trigger local node rebuild on local tab");
+
+                                pv.RefreshForTest();
+                                Require(pv.LocalRebuildCountForTest == localRebuildsAfterMut,
+                                    "Expected unchanged refresh after mutation to skip local node rebuild");
+
+                                var altLang = origLang == "en" ? "zh" : "en";
+                                ctrl.Store.UpdateSettings(s => s.Language = altLang);
+                                pv.RefreshForTest();
+                                var localRebuildsAfterLang = pv.LocalRebuildCountForTest;
+                                Require(localRebuildsAfterLang == localRebuildsAfterMut + 1,
+                                    "Expected language change to trigger local node rebuild");
+
+                                UiKit.SyncThemePalette(!origDark);
+                                pv.RefreshForTest();
+                                Require(pv.LocalRebuildCountForTest == localRebuildsAfterLang + 1,
+                                    "Expected theme change to trigger local node rebuild");
+                            } finally {
+                                UiKit.SyncThemePalette(origDark);
+                                ctrl.Store.UpdateSettings(s => s.Language = origLang);
+                                if (probeNode != null) ctrl.Store.RemoveCustomNode(probeNode.Id);
+                                pv.SelectSubTabForTest("local");
+                                pv.RefreshForTest();
+                            }
                         }
                         await RunSubsDialogAndRawEditorProbesAsync(win, dlgRoot, metrics); break;
                     case "rules" when win.CurrentShellPage is RulesView rv:
-                        VerifyTopHeaderCentered(rv, "rules", metrics); rv.TriggerLiveSubTabSwitchSyncForTest();
+                        VerifyTopHeaderCentered(rv, "rules", metrics);
+                        Require(rv.AuthoritativeLiveLoadCountForTest == 0,
+                            $"Expected 0 authoritative live rule loads on initial local sub-tab, got {rv.AuthoritativeLiveLoadCountForTest}");
+                        rv.TriggerLiveSubTabSwitchSyncForTest();
                         Require(rv.RealizedLiveRuleRowCountForTest > 0,
                             $"Expected Effective Rules rows on Frame 0, got {rv.RealizedLiveRuleRowCountForTest}");
                         await WaitUiSettleAsync(dq);
-                        foreach (var sub in (ReadOnlySpan<string>)["remote", "live", "local"]) {
-                            await rv.SelectSubTabForTestAsync(sub); await WaitUiSettleAsync(dq);
-                        }
+                        Require(rv.AuthoritativeLiveLoadCountForTest > 0,
+                            $"Expected authoritative live rule load after switching to live sub-tab, got {rv.AuthoritativeLiveLoadCountForTest}");
+                        var loadsBeforeRemote = rv.AuthoritativeLiveLoadCountForTest;
+                        await rv.SelectSubTabForTestAsync("remote"); await WaitUiSettleAsync(dq);
+                        Require(rv.AuthoritativeLiveLoadCountForTest == loadsBeforeRemote,
+                            $"Expected 0 live rule loads on remote sub-tab switch (before={loadsBeforeRemote}, after={rv.AuthoritativeLiveLoadCountForTest})");
+                        await rv.SelectSubTabForTestAsync("live"); await WaitUiSettleAsync(dq);
+                        Require(rv.AuthoritativeLiveLoadCountForTest > loadsBeforeRemote,
+                            $"Expected live rule load on live sub-tab refresh (before={loadsBeforeRemote}, after={rv.AuthoritativeLiveLoadCountForTest})");
+                        var loadsBeforeLocal = rv.AuthoritativeLiveLoadCountForTest;
+                        await rv.SelectSubTabForTestAsync("local"); await WaitUiSettleAsync(dq);
+                        Require(rv.AuthoritativeLiveLoadCountForTest == loadsBeforeLocal,
+                            $"Expected 0 live rule loads on local sub-tab switch (before={loadsBeforeLocal}, after={rv.AuthoritativeLiveLoadCountForTest})");
                         break;
                     case "conns" when win.CurrentShellPage is ConnectionsView cv:
                         await cv.ExerciseSubTabRecyclingForTestAsync(() => WaitUiSettleAsync(dq)); break;

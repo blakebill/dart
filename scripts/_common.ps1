@@ -182,29 +182,12 @@ function Test-DartGitHubAttestation {
         return $true
     }
 
-    if ($normalizedPolicy -eq "require") {
-        $detail = if ([string]::IsNullOrWhiteSpace($verifyText)) { "no output" } else { $verifyText }
-        throw "GitHub provenance attestation verification failed for $leaf against $Repo (gh exit code $verifyCode): $detail"
-    }
-
-    $isFallbackReason =
-        ($verifyText -match 'unknown command\s+"attestation"') -or
-        ($verifyText -match 'no attestations found') -or
-        ($verifyText -match 'no matching attestations') -or
-        ($verifyText -match 'HTTP\s+404') -or
-        ($verifyText -match '404\s+Not\s+Found') -or
-        ($verifyText -match 'not logged in') -or
-        ($verifyText -match 'GH_TOKEN') -or
-        ($verifyText -match 'authentication') -or
-        ($verifyText -match 'HTTP\s+401') -or
-        ($verifyText -match 'HTTP\s+403')
-
-    if ($isFallbackReason) {
+    $detail = if ([string]::IsNullOrWhiteSpace($verifyText)) { "no output" } else { $verifyText }
+    if ($normalizedPolicy -ne "require" -and $verifyText -match 'unknown command\s+"attestation"|no (matching )?attestations found|HTTP\s+40[134]|404\s+Not\s+Found|not logged in|GH_TOKEN|authentication') {
         Write-Warning "Skipping provenance attestation for $leaf (repo: $Repo; legacy unattested release or unauthenticated/older gh CLI; SHA-256 verified): $verifyText"
         return $false
     }
 
-    $detail = if ([string]::IsNullOrWhiteSpace($verifyText)) { "no output" } else { $verifyText }
     throw "GitHub provenance attestation verification failed for $leaf against $Repo (gh exit code $verifyCode): $detail"
 }
 

@@ -4,6 +4,7 @@ using Dart.App.Dialogs;
 using Dart.App.Services;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
+using Dart.Core.Services;
 using Dart.Core.SystemIntegration;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -133,7 +134,7 @@ public partial class App : Application {
         string? earlyTab = null;
         var startedHidden = _cliHidden && !Program.TryConsumePendingActivation(out earlyTab);
         if (!startedHidden) ShowMainWindowCore(earlyTab ?? _initialTab);
-        _tray = new SystemTrayIcon(Controller, _dispatcher, () => ShowMainWindow(), async () => {
+        _tray = new SystemTrayIcon(Controller, _dispatcher, tab => ShowMainWindow(tab), async () => {
             ShowMainWindow(); if (_mainWindow != null) await _mainWindow.ToggleCoreWithUiAsync();
         }, QuitApplicationAsync);
         _tray.Initialize();
@@ -141,7 +142,10 @@ public partial class App : Application {
             Controller.SetBackgroundDeepSleep(true);
             _tray.SetDeepSleepMode(true);
         }
-        try { await Controller.InitializeOnStartupAsync(); } catch (Exception ex) { Controller.Core.AppendGuiLog($"Startup initialization error: {ex.Message}"); }
+        try { await Controller.InitializeOnStartupAsync(); } catch (Exception ex) {
+            Controller.Core.AppendGuiLog($"Startup initialization error: {ex.Message}");
+            Controller.RecordStartupIssue(StartupIssueKind.InitializationFailed, ex.Message);
+        }
         if (!Controller.IsCustomDataDirectory)
             _ = Task.Run(() => TryIgnore(() => {
                 CliEnvironmentService.TryPromotePendingCliBinary();
@@ -165,10 +169,14 @@ public partial class App : Application {
     }
     private void OnControllerToastForBackgroundNotification(string message, bool isError) {
         if (IsQuitting || _mainWindow is { IsHiddenInTray: false }) return;
-        var s = Controller.Store.GetSettings(); if (!s.Notifications) return;
+        var s = Controller.Store.GetSettings();
         var isEn = string.Equals(s.Language, "en", StringComparison.OrdinalIgnoreCase);
         var title = isError ? (isEn ? "Dart Network Alert" : "Dart 运行异常提醒") : AppConstants.AppName;
-        AppNotificationService.TryShowNotification(title, message, isError ? "logs" : "dashboard");
+        var targetTab = isError ? "logs" : "dashboard";
+        BackgroundNotificationRouter.TryDeliver(
+            s.Notifications, title, message, isError, targetTab,
+            AppNotificationService.TryShowNotification,
+            _tray != null ? _tray.ShowBalloonNotification : null);
     }
     private void SetPowerManagerSubscriptions(bool sub) {
         if (sub == _powerSubscribed) return;

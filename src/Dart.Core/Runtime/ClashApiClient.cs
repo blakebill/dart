@@ -112,7 +112,15 @@ public sealed class ClashApiClient : IDisposable {
         try {
             using var resp = await CA(_http.SendAsync(req, cts.Token));
             if (falseOnUnsup && (int)resp.StatusCode is 404 or 405 or 501) return false;
-            if (ensureOk) resp.EnsureSuccessStatusCode(); return resp.IsSuccessStatusCode;
+            if (ensureOk && !resp.IsSuccessStatusCode) {
+                var body = await CA(resp.Content.ReadAsStringAsync(cts.Token));
+                throw new HttpRequestException(
+                    ExtractApiErrorMessage(body) is var e && HasText(e)
+                        ? e
+                        : $"Controller API {method} {path} returned HTTP {(int)resp.StatusCode}.",
+                    null, resp.StatusCode);
+            }
+            return resp.IsSuccessStatusCode;
         } catch (OperationCanceledException ex) when (!ct.IsCancellationRequested) {
             throw new TimeoutException($"Controller API {method} {path} timed out after {ms}ms.", ex);
         }

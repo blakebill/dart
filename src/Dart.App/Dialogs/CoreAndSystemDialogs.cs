@@ -48,21 +48,28 @@ public static partial class AppDialogs {
                 msg.Text = T($"Fletch Core v{curVer} is up to date. Core updates are independent from Dart app releases.",
                     $"当前 Fletch 内核（v{curVer}）已是最新版本；内核支持独立在线更新，无需升级主程序。");
         }
+        bool CanRestartCore() => ctrl.Core.IsRunning || ctrl.GetStartReadiness(bypassBinaryCache: true).IsReady;
         void ApplyUi(string? ver, string? bin, bool kSmart, CoreRuntimeStatus? live, bool pending = false, bool check = false) {
-            (dlg.PrimaryButtonText, dlg.IsPrimaryButtonEnabled) = (pending
-                ? T("Download & Install Fletch", "下载安装 Fletch") : T("Download / Update Fletch", "下载 / 更新 Fletch"), !scope.Busy);
+            (dlg.PrimaryButtonText, dlg.IsPrimaryButtonEnabled, dlg.IsSecondaryButtonEnabled) = (pending
+                ? T("Download & Install Fletch", "下载安装 Fletch") : T("Download / Update Fletch", "下载 / 更新 Fletch"),
+                !scope.Busy, !scope.Busy && !pending && CanRestartCore());
             pathText.Text = $"{(ver != null ? $"Fletch v{ver}" : T("Not installed", "未安装"))}\n{bin ?? ctrl.Core.FletchDirectory}";
             smartBadge.Set(pending ? T("Not installed", "尚未安装") : kSmart ? T("Supported", "支持") : T("App-managed", "客户端接管"),
                 pending || !kSmart ? "neutral" : "pass");
+            var geoMissing = live is { Running: true } && EqI(live.GeodataBackend, "none");
             var (gTxt, gTone) = IsFgdMmapActive(live)
                 ? (T($"Fast Index · {FgdCats(live!.FgdGeositeCategories, live.FgdGeoipCategories)}",
                      $"规则加速已启用 · {FgdCats(live.FgdGeositeCategories, live.FgdGeoipCategories)}"), "teal")
+                : geoMissing ? (T("GeoData Missing", "缺少 GeoData"), "fail")
                 : live is { Running: true } && !string.IsNullOrEmpty(live.GeodataBackend) ? (T("Standard Mode", "常规模式"), "warn")
                 : FileUtils.IsValidFletchGeoFile(ctrl.Core.FletchGeoDataPath) ? (T("fletch.fgd ready", "fletch.fgd 已就绪"), "pass")
                 : (T("fletch.fgd missing", "缺少 fletch.fgd"), "neutral");
             geoBadge.Set(gTxt, gTone);
             if (pending) msg.Text = T("Fletch Core is not installed yet. Click below to download and install Fletch Core.",
                 "尚未安装 Fletch 内核。点击下方按钮将自动下载安装最新 Fletch 内核（如缺少规则索引将同步拉取）。");
+            else if (geoMissing && msg.Text.Length == 0) msg.Text = T(
+                "GeoData is missing (fletch.fgd not loaded). GEOSITE, GEOIP, and DNS GeoIP filters are inactive; open GeoData and click Update GeoData to restore them.",
+                "未加载 GeoData（缺少 fletch.fgd），GEOSITE、GEOIP 和 DNS 地理过滤规则当前未生效；请打开 GeoData 点击「更新 GeoData」恢复。");
             else if (msg.Text.Length == 0) msg.Text = T(
                 "Fletch Core supports independent online updates without upgrading Dart, with mmap fast rule indexing.",
                 "Fletch 内核支持独立在线更新（无需升级主程序），已集成 mmap 快速规则索引。");
@@ -95,14 +102,18 @@ public static partial class AppDialogs {
                 ApplyUi(ver, nextBin, nextSt.KernelSmart || nextBin != null, nextSt);
             }
             ctrl.RaiseStateChanged();
-        }, lockSecondary: true, onClick: () => checkSeq++);
+        }, lockSecondary: true, onClick: () => checkSeq++, canEnableSecondary: CanRestartCore);
         BindDeferredClick(dlg, false, async e => {
             if (scope.Busy || scope.Closed) { e.Cancel = true; return; }
+            if (!CanRestartCore()) { e.Cancel = true; return; }
             Exception? fail = null;
             await scope.RunExclusiveAsync(ct => ctrl.Core.IsRunning ? ctrl.RestartCoreIfRunningAsync(ct) : ctrl.StartCoreAsync(ct),
-                busy => dlg.IsPrimaryButtonEnabled = dlg.IsSecondaryButtonEnabled = !busy, ex => fail = ex);
+                busy => {
+                    dlg.IsPrimaryButtonEnabled = !busy;
+                    dlg.IsSecondaryButtonEnabled = !busy && CanRestartCore();
+                }, ex => fail = ex);
             if (fail != null) throw fail;
-        }, toastCtrl: ctrl, cancelOnError: false);
+        }, toastCtrl: ctrl, cancelOnError: true);
         await scope.ShowAsync(dlg);
     }
 
@@ -114,13 +125,20 @@ public static partial class AppDialogs {
         void Render(List<GeoDataFileInfo> items, CoreRuntimeStatus? live) {
             SetVis(banner, live is { Running: true });
             var mmap = IsFgdMmapActive(live);
+            var missing = live is { Running: true } && (string.IsNullOrWhiteSpace(live.GeodataBackend) || EqI(live.GeodataBackend, "none"));
             if (live is { Running: true }) {
                 var cats = $"{live.FgdGeositeCategories} GeoSite · {live.FgdGeoipCategories} GeoIP";
-                var title = mmap ? T($"Fletch fast rule index active · {cats}", $"Fletch 快速规则索引已启用 · {cats}")
-                    : T("Fletch is in standard rule mode; update fletch.fgd to enable fast rule index",
-                        "Fletch 当前为常规规则读取模式，更新 fletch.fgd 即可启用规则加速");
-                banner.Child = MakeBadgeRowCard(Txt(title, 12, semi: true, wrap: true),
-                    mmap ? T("Fast Index", "规则加速") : T("Standard", "常规模式"), mmap ? "teal" : "warn", sub: true);
+                var (title, badge, tone) = mmap
+                    ? (T($"Fletch fast rule index active · {cats}", $"Fletch 快速规则索引已启用 · {cats}"),
+                       T("Fast Index", "规则加速"), "teal")
+                    : missing
+                        ? (T("GeoData is missing; GEOSITE, GEOIP, and DNS GeoIP filters are inactive. Click Update GeoData to install fletch.fgd.",
+                             "缺少 GeoData，GEOSITE、GEOIP 和 DNS 地理过滤规则当前未生效。请点击「更新 GeoData」安装 fletch.fgd。"),
+                           T("Missing", "缺失"), "fail")
+                        : (T("Fletch is in standard rule mode; update fletch.fgd to enable fast rule index",
+                             "Fletch 当前为常规规则读取模式，更新 fletch.fgd 即可启用规则加速"),
+                           T("Standard", "常规模式"), "warn");
+                banner.Child = MakeBadgeRowCard(Txt(title, 12, semi: true, wrap: true), badge, tone, sub: true);
             }
             list.Children.Clear();
             foreach (var it in items) {
@@ -446,6 +464,62 @@ public static partial class AppDialogs {
         }
         scope.Track(RefreshCliAsync());
         await scope.ShowAsync(dlg, stopNotice);
+    }
+
+    public static async Task<bool> ShowSystemProxyBypassDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
+        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;
+        string T(string e, string z) => en ? e : z;
+        var cur = ctrl.Store.GetSettings();
+        var hint = Txt(T(
+            "Hosts, domains, wildcards, or IPs listed here bypass Windows System Proxy (ProxyOverride). Changes apply live without restarting the core.",
+            "此处列出的域名、通配符或 IP 将绕过 Windows 系统代理（ProxyOverride），保存后实时生效且无需重启内核。"),
+            12, subtle: true, wrap: true);
+        var useDefaultToggle = MakeLabeledSwitch(
+            T("Include default local & LAN bypass entries", "包含默认本地与局域网绕过条目"),
+            cur.UseDefaultSystemProxyBypass, en);
+        var defaultPreviewBox = MakeMonoBox(
+            T("Default Bypass Entries (read-only)", "默认绕过条目（只读）"),
+            AppConstants.DefaultProxyBypass.Replace(";", "\n"), h: 112, wrap: true);
+        defaultPreviewBox.IsReadOnly = true;
+        defaultPreviewBox.Opacity = cur.UseDefaultSystemProxyBypass ? 1.0 : 0.5;
+        useDefaultToggle.Toggled += (_, _) => defaultPreviewBox.Opacity = useDefaultToggle.IsOn ? 1.0 : 0.5;
+        var customBox = MakeMonoBox(
+            T("Custom Bypass Entries (one per line, or separated by ; / ,)", "自定义绕过条目（每行一条，或用分号 / 逗号分隔）"),
+            string.Join('\n', cur.SystemProxyBypass),
+            "dcg.microsoft.com\n*.corp.local\n192.168.50.*", h: 168, wrap: true);
+        var errBar = MakeErrorBar();
+        var body = VStack(10, hint, useDefaultToggle, defaultPreviewBox, customBox, errBar);
+        var dlg = BuildDlg(root, T("System Proxy Bypass", "系统代理绕过列表"), body,
+            pri: T("Save", "保存"), sec: T("Reset", "恢复默认"), close: T("Cancel", "取消"),
+            w: DlgW(root, 420, 520), maxW: 560);
+        char[] entrySeps = ['\r', '\n', ',', ';'];
+        var saved = false;
+        BindDeferredClick(dlg, true, async _ => {
+            List<string> entries = [];
+            foreach (var raw in SplitTrimmed(customBox.Text, entrySeps)) {
+                if (!AppStore.TryNormalizeSystemProxyBypassEntry(raw, out var norm)) {
+                    throw new ArgumentException(T(
+                        $"Invalid bypass entry: '{raw}'. Entries cannot contain spaces or control characters.",
+                        $"无效的绕过条目：「{raw}」（不能包含空白或控制字符）。"));
+                }
+                entries.Add(norm);
+            }
+            var appliedLive = await ctrl.SetSystemProxyBypassAsync(useDefaultToggle.IsOn, entries);
+            saved = true;
+            var cnt = ctrl.Store.GetSettings().SystemProxyBypass.Count;
+            ctrl.RaiseToast(appliedLive
+                ? T($"Applied System Proxy bypass ({cnt} custom).", $"已实时应用系统代理绕过列表（{cnt} 条自定义）。")
+                : T($"Saved System Proxy bypass ({cnt} custom).", $"已保存系统代理绕过列表（{cnt} 条自定义）。"), false);
+        }, errBar: errBar);
+        BindDeferredClick(dlg, false, async _ => {
+            var appliedLive = await ctrl.SetSystemProxyBypassAsync(true, []);
+            saved = true;
+            ctrl.RaiseToast(appliedLive
+                ? T("Reset System Proxy bypass to defaults (applied live).", "已恢复默认系统代理绕过列表并实时应用。")
+                : T("Reset System Proxy bypass to defaults.", "已恢复默认系统代理绕过列表。"), false);
+        }, errBar: errBar);
+        await ShowDialogSerializedAsync(dlg);
+        return saved;
     }
 
 }

@@ -69,15 +69,24 @@ public sealed partial class SystemProxyService : IDisposable {
     public bool HasPendingUnrestoredOwnership => !string.IsNullOrWhiteSpace(_store.GetSystemProxyOwnership().Server);
     public bool HasActiveLiveOwnership =>
         !_shuttingDown && _live is { } lv && EqTrimI(lv.Server, _store.GetSystemProxyOwnership().Server);
+    internal TimeSpan GuardIntervalForTest { get; set; } = TimeSpan.FromSeconds(30);
+    public string GetEffectiveBypass() => ModelNormalizers.BuildEffectiveSystemProxyBypass(_store.GetSettings());
     [GeneratedRegex(@"^127\.0\.0\.1:\d{1,5}$")] private static partial Regex LoopbackServerRegex();
     internal static bool EqTrimI(string? a, string? b) => string.Equals(a?.Trim(), b?.Trim(), IC);
     internal static bool TryParseInt(ProxyRegistryValue v, out int n) =>
         (n = 0) == 0 && v.Exists && int.TryParse(v.Value, NumberStyles.Integer, Ci.InvariantCulture, out n);
     private static bool IsEnabled(ProxyRegistryValue v) => TryParseInt(v, out var n) && n == 1;
     private static bool ValEq(ProxyRegistryValue a, ProxyRegistryValue b) => a.Exists == b.Exists && (!a.Exists || EqTrimI(a.Value, b.Value));
+    private static bool OverrideMatches(ProxyRegistryValue actual, string expectedBypass) {
+        var expected = expectedBypass.Trim();
+        if (expected.Length == 0) return !actual.Exists || string.IsNullOrWhiteSpace(actual.Value);
+        return actual.Exists && EqTrimI(actual.Value, expected);
+    }
     private static bool IsProxyActiveForServer(ProxyRegistrySnapshot s, string server) =>
         IsEnabled(s.Enable) && s.Server.Exists && EqTrimI(s.Server.Value, server);
-    private static bool IsProxyActiveForSnapshot(ProxyRegistrySnapshot s, int port) => IsProxyActiveForServer(s, $"127.0.0.1:{port}");
+    private static bool IsProxyActiveForSnapshot(ProxyRegistrySnapshot s, int port, string? expectedBypass = null) =>
+        IsProxyActiveForServer(s, $"127.0.0.1:{port}")
+        && (expectedBypass == null || OverrideMatches(s.Override, expectedBypass));
     private void ClearOwnership() => _store.SetSystemProxyOwnership(null, null);
     public void BeginShutdown() { lock (_gate) _shuttingDown = true; StopGuard(); }
     public void StopGuard() { if (Interlocked.Exchange(ref _guardCts, null) is { } o) { o.Cancel(); o.Dispose(); } }
@@ -92,9 +101,12 @@ public sealed partial class SystemProxyService : IDisposable {
         try { return await CA(DisableIfOursAsync(owned, restore, restoreInterrupted: true)); } catch { Try(() => _backend.DisableIfServerMatches(owned)); return false; }
     }
     public Task<bool> EnableOwnedProxyAsync(int port, CancellationToken ct = default) =>
+        EnableOwnedProxyAsync(port, null, ct);
+    public Task<bool> EnableOwnedProxyAsync(int port, string? bypassOverride, CancellationToken ct = default) =>
         _shuttingDown ? Task.FromResult(false) : WithQueueAsync(() => {
             if (_shuttingDown) return false;
             var (server, snap) = ($"127.0.0.1:{port}", _backend.ReadSnapshot());
+            var bypass = bypassOverride ?? GetEffectiveBypass();
             var (exOwned, exRestore) = _store.GetSystemProxyOwnership();
             var reuse = exRestore != null && !string.IsNullOrWhiteSpace(exOwned)
                 && ((snap.Server.Exists && EqTrimI(snap.Server.Value, exOwned)) || EqTrimI(exOwned, server));
@@ -105,9 +117,9 @@ public sealed partial class SystemProxyService : IDisposable {
                 lock (_gate) {
                     if (_shuttingDown) { _live = null; aborted = true; } else {
                         _live = new(server, restore);
-                        _backend.ApplyProxy(server, AppConstants.DefaultProxyBypass);
+                        _backend.ApplyProxy(server, bypass);
                         var after = _backend.ReadSnapshot();
-                        if (!IsProxyActiveForSnapshot(after, port))
+                        if (!IsProxyActiveForSnapshot(after, port, bypass))
                             throw new InvalidOperationException($"System proxy verification failed for {server}.");
                     }
                 }
@@ -197,10 +209,10 @@ public sealed partial class SystemProxyService : IDisposable {
         }
         _ = Task.Run(async () => {
             try {
-                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+                using var timer = new PeriodicTimer(GuardIntervalForTest);
                 while (await timer.WaitForNextTickAsync(tok) && !_shuttingDown) {
                     var (shouldGuard, port) = stateProvider();
-                    if (!shouldGuard || Try(() => IsProxyActiveForSnapshot(_backend.ReadSnapshot(), port), false)) continue;
+                    if (!shouldGuard || Try(() => IsProxyActiveForSnapshot(_backend.ReadSnapshot(), port, GetEffectiveBypass()), false)) continue;
                     await TryAsync(async () => {
                         await CA(EnableOwnedProxyAsync(port, tok));
                         if (!stateProvider().ShouldGuard) await CA(TryDisableOwnedProxyAsync());

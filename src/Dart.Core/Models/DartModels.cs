@@ -626,6 +626,9 @@ public sealed class CoreRuntimeStatus {
     public string? CoreBinaryPath { get; set; }
     public bool KernelSmart { get; set; }
     public bool KernelSmartMode { get; set; }
+    public bool TunStrictRouteSupported { get; set; } = true;
+    public bool TunAutoDetectInterfaceSupported { get; set; } = true;
+    public bool ProxyIpVersionSupported { get; set; } = true;
     public string? GeodataBackend { get; set; }
     public int FgdGeositeCategories { get; set; }
     public int FgdGeoipCategories { get; set; }
@@ -789,11 +792,25 @@ public sealed class FletchInfoResponse {
     public int TunMtu { get; set; }
     public bool Mrs { get; set; }
     public bool Fgd { get; set; }
+    public bool TunStrictRoute { get; set; }
+    public bool TunAutoDetectInterface { get; set; }
+    public bool ProxyIpVersion { get; set; }
     public string? GeodataBackend { get; set; }
     public int FgdGeositeCategories { get; set; }
     public int FgdGeoipCategories { get; set; }
     public bool FgdHasAsn { get; set; }
     public long FgdAsnRanges { get; set; }
+}
+
+public sealed record FletchCapabilities(
+    bool TunStrictRoute = true,
+    bool TunAutoDetectInterface = true,
+    bool ProxyIpVersion = true) {
+    public static FletchCapabilities AllSupported { get; } = new(true, true, true);
+    public static FletchCapabilities None { get; } = new(false, false, false);
+    public static FletchCapabilities FromInfo(FletchInfoResponse? info) => info == null
+        ? None
+        : new(info.TunStrictRoute, info.TunAutoDetectInterface, info.ProxyIpVersion);
 }
 
 public sealed class DnsRecordItem {

@@ -123,6 +123,7 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     public UpdateService Updates { get; }
     public ToolboxService Toolbox { get; }
     public RuntimeService Runtime => _runtime;
+    public FletchCapabilities KernelCapabilities => _runtime.Capabilities;
     public bool IsBackgroundDeepSleep => _isDeepSleep;
     public bool IsDisplayOff => _isDisplayOff;
     public bool IsLowPowerState => _isLowPower;
@@ -435,7 +436,8 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
         var effId = effProf?.Id ?? d.ActiveSubMetadata?.Id ?? (d.HasEnabledCustomNodes ? CustomOnlyProfileId : null);
         return ConfigInputSnapshot.Create(
             effId, effProf?.ConfigHash, effProf?.FallbackNodes, d.Stamp.CustomNodesVersion, d.LocalRulesRevision,
-            d.EnabledRuleSetStamps, s, selectedNode ?? d.SelectedNode, useExplicitPin ? pinOverride : d.NodeOverride);
+            d.EnabledRuleSetStamps, s, selectedNode ?? d.SelectedNode, useExplicitPin ? pinOverride : d.NodeOverride,
+            capabilities: _runtime.Capabilities);
     }
     private long SyncDesiredConfigVersion() => _applyTracker.SyncDesired(CaptureCurrentDesiredSnapshot()).Version;
     private Task<bool> ConfirmAppliedTicketAsync(

@@ -160,6 +160,7 @@ public sealed partial class DartController {
 
     private CoreRuntimeStatus BuildRuntimeStatusSnapshot(
         bool running, ConfigInputSnapshot desired, string? bin, string? ver, string? geoBk, int fgdGs, int fgdGi,
+        bool geoDeg, int geoDegRules, int geoDegDns,
         string sel, string? resolved, string? autoNow, string? smartNow, string? fbNow) {
         var (s, hasFletch) = (desired.SettingsSnapshot, bin != null);
         var applySnap = _applyTracker.CaptureSnapshot(desired, IsCoreRunning);
@@ -169,7 +170,9 @@ public sealed partial class DartController {
         return new() {
             Running = running, SystemProxyOn = _runtime.SystemProxyOn, TunOn = running && s.EnableTun, CoreInstalled = hasFletch,
             CoreVersion = ver, CoreBinaryPath = bin, KernelSmart = hasFletch, KernelSmartMode = hasFletch, GeodataBackend = geoBk,
-            FgdGeositeCategories = fgdGs, FgdGeoipCategories = fgdGi, ClashMode = s.ClashMode, Selected = sel, ResolvedNode = resolved,
+            FgdGeositeCategories = fgdGs, FgdGeoipCategories = fgdGi, GeodataDegraded = geoDeg,
+            GeodataDegradedRules = geoDegRules, GeodataDegradedDnsPolicies = geoDegDns,
+            ClashMode = s.ClashMode, Selected = sel, ResolvedNode = resolved,
             AutoNow = autoNow, SmartNow = smartNow, FallbackNow = fbNow, NodeOverride = desired.NodeOverride?.Clone(),
             ActiveProfileId = desired.EffectiveProfileId, RuntimeState = FormatRuntimeState(RuntimeState),
             ConsistencyState = FormatConsistencyState(combinedState), CoreGeneration = CurrentCoreGeneration,
@@ -196,13 +199,15 @@ public sealed partial class DartController {
         return BuildRuntimeStatusSnapshot(
             running, desired, bin, ver, prev?.GeodataBackend ?? last?.GeodataBackend,
             prev?.FgdGeositeCategories ?? 0, prev?.FgdGeoipCategories ?? 0,
+            prev?.GeodataDegraded ?? false, prev?.GeodataDegradedRules ?? 0, prev?.GeodataDegradedDnsPolicies ?? 0,
             effSel, effResolved, prev?.AutoNow, effSmartNow, prev?.FallbackNow);
     }
     public async Task<CoreRuntimeStatus> GetRuntimeStatusAsync(bool queryAllGroups = false, CancellationToken ct = default) {
         var (bin, running) = (Core.ResolveBinaryPath(), Core.IsRunning);
         var ver = bin != null ? Core.GetCachedVersion() : null;
         string? resolved = null, autoNow = null, smartNow = null, fbNow = null, geoBk = null;
-        int fgdGs = 0, fgdGi = 0;
+        int fgdGs = 0, fgdGi = 0, geoDegRules = 0, geoDegDns = 0;
+        var geoDeg = false;
         var sel = Store.SelectedNode ?? GAuto;
         if (running) {
             var infoTask = Api.GetFletchInfoAsync(ct);
@@ -229,6 +234,7 @@ public sealed partial class DartController {
             }));
             if (await CA(TryAsync(() => infoTask)) is { } info) {
                 (geoBk, fgdGs, fgdGi) = (info.GeodataBackend, info.FgdGeositeCategories, info.FgdGeoipCategories);
+                (geoDeg, geoDegRules, geoDegDns) = (info.GeodataDegraded, info.GeodataDegradedRules, info.GeodataDegradedDnsPolicies);
                 if (string.IsNullOrEmpty(ver) && !string.IsNullOrEmpty(info.Version)) ver = info.Version;
             }
         }
@@ -241,7 +247,7 @@ public sealed partial class DartController {
         }
         var desired = CaptureCurrentDesiredSnapshot();
         return LastRuntimeStatus = BuildRuntimeStatusSnapshot(
-            running, desired, bin, ver, geoBk, fgdGs, fgdGi,
+            running, desired, bin, ver, geoBk, fgdGs, fgdGi, geoDeg, geoDegRules, geoDegDns,
             running ? sel : desired.SelectedNode, resolved, autoNow, smartNow, fbNow);
     }
 

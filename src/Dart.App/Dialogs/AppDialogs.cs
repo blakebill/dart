@@ -44,7 +44,8 @@ public static partial class AppDialogs {
     private static string? TrimOrNull(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
     private static string AppendLine(string cur, string line) => string.IsNullOrWhiteSpace(cur) ? line : $"{cur.TrimEnd()}\n{line}";
     private static string Ep(string ip, string p) => string.IsNullOrEmpty(ip) ? "-" : string.IsNullOrEmpty(p) ? ip : $"{ip}:{p}";
-    private static bool IsFgdMmapActive(CoreRuntimeStatus? live) => live is { Running: true } && EqI(live.GeodataBackend, "fgd-mmap");
+    private static bool IsFgdMmapActive(CoreRuntimeStatus? live) =>
+        live is { Running: true } && (EqI(live.GeodataBackend, "fgd-mmap") || EqI(live.GeodataBackend, "fgd-mem"));
     private static T Top<T>(T el) where T : FrameworkElement { el.VerticalAlignment = VAlign.Top; return el; }
     private static void SetVisAll(params (UIElement El, bool Vis)[] items) { foreach (var (el, v) in items) SetVis(el, v); }
     private static string[] SplitTrimmed(string? raw, char[] seps) => string.IsNullOrWhiteSpace(raw) ? []

@@ -54,15 +54,20 @@ public static partial class AppDialogs {
             pathText.Text = $"{(ver != null ? $"Fletch v{ver}" : T("Not installed", "未安装"))}\n{bin ?? ctrl.Core.FletchDirectory}";
             smartBadge.Set(pending ? T("Not installed", "尚未安装") : kSmart ? T("Supported", "支持") : T("App-managed", "客户端接管"),
                 pending || !kSmart ? "neutral" : "pass");
+            var geoMissing = live is { Running: true } && EqI(live.GeodataBackend, "none");
             var (gTxt, gTone) = IsFgdMmapActive(live)
                 ? (T($"Fast Index · {FgdCats(live!.FgdGeositeCategories, live.FgdGeoipCategories)}",
                      $"规则加速已启用 · {FgdCats(live.FgdGeositeCategories, live.FgdGeoipCategories)}"), "teal")
+                : geoMissing ? (T("GeoData Missing", "缺少 GeoData"), "fail")
                 : live is { Running: true } && !string.IsNullOrEmpty(live.GeodataBackend) ? (T("Standard Mode", "常规模式"), "warn")
                 : FileUtils.IsValidFletchGeoFile(ctrl.Core.FletchGeoDataPath) ? (T("fletch.fgd ready", "fletch.fgd 已就绪"), "pass")
                 : (T("fletch.fgd missing", "缺少 fletch.fgd"), "neutral");
             geoBadge.Set(gTxt, gTone);
             if (pending) msg.Text = T("Fletch Core is not installed yet. Click below to download and install Fletch Core.",
                 "尚未安装 Fletch 内核。点击下方按钮将自动下载安装最新 Fletch 内核（如缺少规则索引将同步拉取）。");
+            else if (geoMissing && msg.Text.Length == 0) msg.Text = T(
+                "GeoData is missing (fletch.fgd not loaded). GEOSITE, GEOIP, and DNS GeoIP filters are inactive; open GeoData and click Update GeoData to restore them.",
+                "未加载 GeoData（缺少 fletch.fgd），GEOSITE、GEOIP 和 DNS 地理过滤规则当前未生效；请打开 GeoData 点击「更新 GeoData」恢复。");
             else if (msg.Text.Length == 0) msg.Text = T(
                 "Fletch Core supports independent online updates without upgrading Dart, with mmap fast rule indexing.",
                 "Fletch 内核支持独立在线更新（无需升级主程序），已集成 mmap 快速规则索引。");
@@ -114,13 +119,20 @@ public static partial class AppDialogs {
         void Render(List<GeoDataFileInfo> items, CoreRuntimeStatus? live) {
             SetVis(banner, live is { Running: true });
             var mmap = IsFgdMmapActive(live);
+            var missing = live is { Running: true } && (string.IsNullOrWhiteSpace(live.GeodataBackend) || EqI(live.GeodataBackend, "none"));
             if (live is { Running: true }) {
                 var cats = $"{live.FgdGeositeCategories} GeoSite · {live.FgdGeoipCategories} GeoIP";
-                var title = mmap ? T($"Fletch fast rule index active · {cats}", $"Fletch 快速规则索引已启用 · {cats}")
-                    : T("Fletch is in standard rule mode; update fletch.fgd to enable fast rule index",
-                        "Fletch 当前为常规规则读取模式，更新 fletch.fgd 即可启用规则加速");
-                banner.Child = MakeBadgeRowCard(Txt(title, 12, semi: true, wrap: true),
-                    mmap ? T("Fast Index", "规则加速") : T("Standard", "常规模式"), mmap ? "teal" : "warn", sub: true);
+                var (title, badge, tone) = mmap
+                    ? (T($"Fletch fast rule index active · {cats}", $"Fletch 快速规则索引已启用 · {cats}"),
+                       T("Fast Index", "规则加速"), "teal")
+                    : missing
+                        ? (T("GeoData is missing; GEOSITE, GEOIP, and DNS GeoIP filters are inactive. Click Update GeoData to install fletch.fgd.",
+                             "缺少 GeoData，GEOSITE、GEOIP 和 DNS 地理过滤规则当前未生效。请点击「更新 GeoData」安装 fletch.fgd。"),
+                           T("Missing", "缺失"), "fail")
+                        : (T("Fletch is in standard rule mode; update fletch.fgd to enable fast rule index",
+                             "Fletch 当前为常规规则读取模式，更新 fletch.fgd 即可启用规则加速"),
+                           T("Standard", "常规模式"), "warn");
+                banner.Child = MakeBadgeRowCard(Txt(title, 12, semi: true, wrap: true), badge, tone, sub: true);
             }
             list.Children.Clear();
             foreach (var it in items) {

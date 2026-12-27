@@ -39,7 +39,8 @@ public static partial class AppDialogs {
 
     private static Task<bool> ShowModalYamlEditorCoreAsync(
         DartController ctrl, string title, string initialRaw, bool en, bool applyLiveOnSave,
-        string stoppedHintEn, string stoppedHintZh, Func<string, Task<string?>> onSaveAsync) {
+        string stoppedHintEn, string stoppedHintZh, Func<string, Task<string?>> onSaveAsync,
+        bool allowNonYamlSubscription = false) {
         var saveText = applyLiveOnSave ? L(en, "Save & Apply", "保存并应用") : L(en, "Save", "保存");
         var hint = applyLiveOnSave
             ? L(en, "Applied on save · Ctrl+F Find · F3 Next · Ctrl+Z Undo · Ctrl+S Save",
@@ -47,20 +48,24 @@ public static partial class AppDialogs {
             : L(en, stoppedHintEn, stoppedHintZh);
         var ownerHwnd = App.CurrentApp.MainShell is { } sh ? WinRT.Interop.WindowNative.GetWindowHandle(sh) : 0;
         return RawProfileEditorWindow.ShowModalAsync(ownerHwnd, title, initialRaw, IsDarkTheme, en, async edited => {
-            try { return await onSaveAsync(edited); } catch (OperationSupersededException) {
-                return L(en, "Save was interrupted by another operation. Click Save to try again.",
-                    "保存被其他操作中断，请再次点击「保存」重试。");
+            try {
+                var msg = await onSaveAsync(edited);
+                return string.IsNullOrEmpty(msg) ? null : new YamlDiagnostic(0, 0, msg);
+            } catch (OperationSupersededException) {
+                return new YamlDiagnostic(0, 0, L(en, "Save was interrupted by another operation. Click Save to try again.",
+                    "保存被其他操作中断，请再次点击「保存」重试。"));
             } catch (OperationRecoveryException ex) {
-                return L(en, $"Apply failed and recovery is required: {ex.Message}", $"应用配置失败且需要恢复：{ex.Message}");
+                return new YamlDiagnostic(0, 0, L(en, $"Apply failed and recovery is required: {ex.Message}", $"应用配置失败且需要恢复：{ex.Message}"));
             } catch (InvalidDataException ex) {
-                return L(en, $"Validation failed (not saved): {ex.Message}", $"配置校验失败（未保存）：{ex.Message}");
+                if (YamlEditorSupport.TryExtractDiagnostic(ex, en, out var diag)) return diag;
+                return new YamlDiagnostic(0, 0, L(en, $"Validation failed (not saved): {ex.Message}", $"配置校验失败（未保存）：{ex.Message}"));
             } catch (Exception ex) {
                 if (applyLiveOnSave && ctrl.ConfigApplyState == RuntimeConsistencyState.RolledBack)
-                    return L(en, $"Apply failed and rolled back to previous configuration: {ex.Message}",
-                        $"应用失败，已自动回滚至原配置：{ex.Message}");
-                return L(en, $"Save failed: {ex.Message}", $"保存失败：{ex.Message}");
+                    return new YamlDiagnostic(0, 0, L(en, $"Apply failed and rolled back to previous configuration: {ex.Message}",
+                        $"应用失败，已自动回滚至原配置：{ex.Message}"));
+                return new YamlDiagnostic(0, 0, L(en, $"Save failed: {ex.Message}", $"保存失败：{ex.Message}"));
             }
-        }, saveButtonText: saveText, footerHint: hint);
+        }, saveButtonText: saveText, footerHint: hint, allowNonYamlSubscription: allowNonYamlSubscription);
     }
 
     public static async Task<bool> ShowRawProfileEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl, string profileId) {
@@ -90,7 +95,7 @@ public static partial class AppDialogs {
                 } catch (ProfileVersionConflictException ex) {
                     expectedHash = ctrl.Store.GetSubscriptionMetadata(profileId)?.ConfigHash; return ex.Message;
                 }
-            });
+            }, allowNonYamlSubscription: true);
     }
 
     public static async Task<bool> ShowMainConfigEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {

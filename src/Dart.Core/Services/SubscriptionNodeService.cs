@@ -294,6 +294,7 @@ public sealed class SubscriptionNodeService(
         try {
             var norm = SubscriptionService.NormalizeEditorLineEndings(rawContent);
             var parsed = await CA(Task.Run(() => SubscriptionService.ParseContent(norm), ct));
+            if (parsed.YamlSyntaxError is { } yamlErr) throw YamlEditorSupport.CreateSyntaxException(yamlErr, IsEn);
             RequireNodesOrProviders(parsed, "Edited content contains no supported nodes or proxy-providers.");
             var meta = _store.GetSubscriptionMetadata(id) ?? throw new KeyNotFoundException("Subscription not found.");
             if (expectedConfigHash != null && !Eq(meta.ConfigHash, expectedConfigHash)) throw NewVersionConflict(id);

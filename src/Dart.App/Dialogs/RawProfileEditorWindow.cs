@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using Dart.Core.Parsers;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
@@ -7,6 +8,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
@@ -25,7 +27,7 @@ using W32 = Dart.Core.SystemIntegration.Win32Native;
 namespace Dart.App.Dialogs;
 
 internal sealed partial class RawProfileEditorWindow : Window {
-    private const int MaxPoolRows = 80, HChunkStride = 160, MaxUndoDepth = 64;
+    private const int MaxPoolRows = 80, HChunkStride = 160, MaxUndoDepth = 64, LiveValidationDebounceMs = 300;
     private const double RowHeight = 20.0, TextPadX = 8.0;
     private static readonly FontFamily EditorFont = new("Consolas, Microsoft YaHei UI");
     private static readonly ConcurrentDictionary<nint, RawProfileEditorWindow> ActiveWindows = new();
@@ -35,39 +37,69 @@ internal sealed partial class RawProfileEditorWindow : Window {
     private sealed class RowSlot(TextBlock g, Border s, TextBlock c) {
         public readonly TextBlock Gutter = g, Code = c;
         public readonly Border Sel = s;
+        private readonly List<Run> _runPool = new(8);
         public string? LineRef;
         public int AnchorCol = -1, Start, End;
         public string Text = "";
-        public void SetSlice(string? r, int a, int st, int en, string t) {
-            if (!string.Equals(Text, t, StringComparison.Ordinal)) Code.Text = t;
+        public void SetSlice(
+            string? r, int a, int st, int en, string t,
+            List<YamlTokenSpan> tokenScratch, SolidColorBrush[] tokenBrushes) {
+            var changed = !string.Equals(Text, t, StringComparison.Ordinal)
+                || !ReferenceEquals(LineRef, r) || Start != st || End != en;
             (LineRef, AnchorCol, Start, End, Text) = (r, a, st, en, t);
+            if (!changed) return;
+            var inlines = Code.Inlines;
+            if (t.Length == 0) {
+                if (inlines.Count > 0) inlines.Clear();
+                return;
+            }
+            YamlEditorSupport.TokenizeSlice(r, st, en, t, tokenScratch);
+            var count = tokenScratch.Count;
+            while (_runPool.Count < count) _runPool.Add(new Run());
+            for (var i = 0; i < count; i++) {
+                var tok = tokenScratch[i];
+                var run = _runPool[i];
+                var seg = tok.Start == 0 && tok.Length == t.Length ? t : t.Substring(tok.Start, tok.Length);
+                if (!string.Equals(run.Text, seg, StringComparison.Ordinal)) run.Text = seg;
+                var brush = tokenBrushes[(int)tok.Kind];
+                if (!ReferenceEquals(run.Foreground, brush)) run.Foreground = brush;
+            }
+            while (inlines.Count > count) inlines.RemoveAt(inlines.Count - 1);
+            for (var i = inlines.Count; i < count; i++) inlines.Add(_runPool[i]);
         }
     }
     private sealed partial class CodeSurfaceGrid : Grid { public CodeSurfaceGrid() => ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.IBeam); }
 
     private readonly nint _ownerHwnd;
-    private readonly bool _isEn;
-    private readonly Func<string, Task<string?>> _onSaveAsync;
+    private readonly bool _isEn, _allowNonYamlSubscription;
+    private readonly Func<string, Task<YamlDiagnostic?>> _onSaveAsync;
     private readonly TaskCompletionSource<bool> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Grid _rootGrid;
     private readonly TitleBar _titleBar;
-    private readonly Button _saveBtn;
+    private readonly Button _saveBtn, _jumpToErrorBtn;
     private readonly TextBox _searchBox, _imeProxy;
     private readonly TextBlock _statusMeta, _measureTb;
     private readonly Canvas _gutterCanvas = new() { Width = 54, IsHitTestVisible = false }, _codeCanvas;
     private readonly SolidColorBrush _editorBg = new(), _gutterBg = new(), _selBrush = new(), _fgBrush = new(), _subtleBrush = new();
-    private readonly Border _caretBar, _pointerOverlay;
+    private readonly SolidColorBrush _tokKeyBrush = new(), _tokStrBrush = new(), _tokNumBrush = new(), _tokBoolBrush = new(),
+        _tokNullBrush = new(), _tokCommentBrush = new(), _tokDashBrush = new(), _tokPunctBrush = new(), _tokAnchorBrush = new();
+    private readonly SolidColorBrush _errLineBgBrush = new(), _errBorderBrush = new(), _errDotBrush = new(), _errTextBrush = new();
+    private readonly SolidColorBrush[] _tokenBrushes;
+    private readonly Border _caretBar, _pointerOverlay, _gutterErrBg, _gutterErrDot, _errLineHighlight;
     private readonly ScrollBar _vBar, _hBar;
     private readonly RectangleGeometry _gutterClip = new() { Rect = new(0, 0, 56, 480) }, _codeClip = new() { Rect = new(0, 0, 780, 480) };
     private readonly TranslateTransform _codeTranslate = new();
     private readonly InfoBar _errorBar = new() { Severity = InfoBarSeverity.Error, Visibility = Collapsed };
     private readonly List<RowSlot> _slots = new(32);
+    private readonly List<YamlTokenSpan> _tokenScratch = new(32);
     private readonly List<int> _clusterBounds = new(192);
     private readonly List<UndoPatch> _undo = new(MaxUndoDepth), _redo = new(MaxUndoDepth);
     private readonly List<string> _lines;
 
     private nint _hwnd;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _caretTimer;
+    private CancellationTokenSource? _validationCts;
+    private YamlDiagnostic? _activeDiag;
     private bool _ownerDisabled, _closing, _saving, _suppressBars, _suppressProxyText;
     private bool _imeComposing, _editorFocused, _windowActive = true, _caretBlinkOn = true, _dragging, _hadSelection, _xamlRootSub;
     private int _topLine, _leftCol, _maxCols, _docVersion = 1, _visRows = 24, _visCols = 96, _sliceCols = 300;
@@ -103,8 +135,18 @@ internal sealed partial class RawProfileEditorWindow : Window {
     public static Task<bool> ShowModalAsync(
         nint ownerHwnd, string title, string initialRaw, bool isDark, bool isEn,
         Func<string, Task<string?>> onSaveAsync, Action<RawProfileEditorWindow>? onCreatedForTest = null,
-        string? saveButtonText = null, string? footerHint = null) {
-        var win = new RawProfileEditorWindow(ownerHwnd, title, initialRaw, isDark, isEn, onSaveAsync, saveButtonText, footerHint);
+        string? saveButtonText = null, string? footerHint = null, bool allowNonYamlSubscription = false) =>
+        ShowModalAsync(ownerHwnd, title, initialRaw, isDark, isEn, async raw => {
+            var err = await onSaveAsync(raw);
+            return string.IsNullOrEmpty(err) ? null : new YamlDiagnostic(0, 0, err);
+        }, onCreatedForTest, saveButtonText, footerHint, allowNonYamlSubscription);
+
+    public static Task<bool> ShowModalAsync(
+        nint ownerHwnd, string title, string initialRaw, bool isDark, bool isEn,
+        Func<string, Task<YamlDiagnostic?>> onSaveAsync, Action<RawProfileEditorWindow>? onCreatedForTest = null,
+        string? saveButtonText = null, string? footerHint = null, bool allowNonYamlSubscription = false) {
+        var win = new RawProfileEditorWindow(ownerHwnd, title, initialRaw, isDark, isEn, onSaveAsync,
+            saveButtonText, footerHint, allowNonYamlSubscription);
         if (win._hwnd != 0) ActiveWindows[win._hwnd] = win;
         if (ownerHwnd != 0) { W32.EnableWindow(ownerHwnd, false); win._ownerDisabled = true; }
         try { win.Activate(); } catch { win.BeginClose(false, force: true); throw; }
@@ -112,9 +154,13 @@ internal sealed partial class RawProfileEditorWindow : Window {
     }
 
     private RawProfileEditorWindow(
-        nint ownerHwnd, string title, string initialRaw, bool isDark, bool isEn, Func<string, Task<string?>> onSaveAsync,
-        string? saveButtonText = null, string? footerHint = null) {
-        (_ownerHwnd, _isEn, _onSaveAsync) = (ownerHwnd, isEn, onSaveAsync);
+        nint ownerHwnd, string title, string initialRaw, bool isDark, bool isEn, Func<string, Task<YamlDiagnostic?>> onSaveAsync,
+        string? saveButtonText = null, string? footerHint = null, bool allowNonYamlSubscription = false) {
+        (_ownerHwnd, _isEn, _onSaveAsync, _allowNonYamlSubscription) = (ownerHwnd, isEn, onSaveAsync, allowNonYamlSubscription);
+        _tokenBrushes = [
+            _fgBrush, _tokKeyBrush, _tokStrBrush, _tokNumBrush, _tokBoolBrush,
+            _tokNullBrush, _tokCommentBrush, _tokDashBrush, _tokPunctBrush, _tokAnchorBrush
+        ];
         TryIgnore(() => TryApplyMicaBackdrop(this));
         (Title, ExtendsContentIntoTitleBar) = (title, true);
         _lines = [.. SubSvc.NormalizeEditorLineEndings(initialRaw).Split('\n')];
@@ -136,11 +182,34 @@ internal sealed partial class RawProfileEditorWindow : Window {
             if (e.Key == VK.Enter) FindNext(); else FocusEditor();
         };
         var findBtn = CreateActionButton("\uE721", T("Find", "查找"), out _, out _, out _); findBtn.Click += (_, _) => FindNext();
+        var formatBtn = CreateActionButton("\uE943", T("Format YAML", "格式化 YAML"), out _, out _, out _);
+        formatBtn.Click += (_, _) => FormatYamlDocument();
+        SetTip(formatBtn, T("Normalize YAML indentation to 2 spaces (Ctrl+Z to undo)", "将 YAML 缩进格式化为 2 空格（Ctrl+Z 可撤销）"));
+        var pasteBtn = CreateActionButton("\uE77F", T("Paste", "粘贴"), out _, out _, out _);
+        pasteBtn.Click += (_, _) => { _ = PasteFromClipboardAsync(); FocusEditor(); };
+        SetTip(pasteBtn, T("Paste clipboard text at cursor", "在光标处粘贴剪贴板内容"));
         (_statusMeta = Txt("", 12, subtle: true)).Margin = new(4, 0, 0, 0); UpdateCursorStatus();
-        var searchRow = Cols("1*,Auto,Auto", 8, _searchBox, findBtn, _statusMeta); searchRow.Margin = new(16, 4, 16, 10);
+        var searchRow = Cols("1*,Auto,Auto,Auto,Auto", 8, _searchBox, findBtn, formatBtn, pasteBtn, _statusMeta); searchRow.Margin = new(16, 4, 16, 10);
+        _gutterErrBg = new() {
+            Width = 54, Height = RowHeight, Background = _errLineBgBrush,
+            IsHitTestVisible = false, Visibility = Collapsed
+        };
+        _gutterErrDot = new() {
+            Width = 6, Height = 6, CornerRadius = new(3), Background = _errDotBrush,
+            IsHitTestVisible = false, Visibility = Collapsed
+        };
+        Canvas.SetLeft(_gutterErrDot, 5);
+        _gutterCanvas.Children.Add(_gutterErrBg);
+        _gutterCanvas.Children.Add(_gutterErrDot);
         var gutterBorder = new Border {
             Width = 54, Background = _gutterBg, BorderBrush = DividerBrush(),
             BorderThickness = new(0, 0, 1, 0), Clip = _gutterClip, Child = _gutterCanvas
+        };
+        gutterBorder.PointerPressed += OnGutterPointerPressed;
+        _errLineHighlight = new() {
+            Height = RowHeight, Background = _errLineBgBrush, BorderBrush = _errBorderBrush,
+            BorderThickness = new(2, 0, 0, 0), HorizontalAlignment = HAlign.Stretch,
+            VerticalAlignment = VAlign.Top, IsHitTestVisible = false, Visibility = Collapsed
         };
         _codeCanvas = new() { IsHitTestVisible = false, RenderTransform = _codeTranslate };
         (_measureTb = MakeEditorTb(12.5, _fgBrush, 0, -1000)).Opacity = 0; _codeCanvas.Children.Add(_measureTb);
@@ -167,7 +236,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
         _pointerOverlay.ContextRequested += (_, a) => OnContextRequested(ctxMenu, a);
         var codeHost = new CodeSurfaceGrid {
             Background = _editorBg, Clip = _codeClip,
-            Children = { _imeProxy, _codeCanvas, _caretBar, _pointerOverlay }
+            Children = { _imeProxy, _errLineHighlight, _codeCanvas, _caretBar, _pointerOverlay }
         };
         codeHost.SizeChanged += OnCodeHostSizeChanged;
         _vBar = MakeScrollBar(Orientation.Vertical, 3, _visRows, _visRows, v => OnBarScroll(false, v));
@@ -177,7 +246,10 @@ internal sealed partial class RawProfileEditorWindow : Window {
         SetPos(_hBar, 1, 0, 2); editorShell.Children.Add(_hBar);
         editorShell.PointerWheelChanged += OnEditorWheelChanged;
         var editorCard = MakeSubPanel(editorShell, new(0), 8); editorCard.Margin = new(16, 0, 16, 10);
+        _jumpToErrorBtn = CreateActionButton(null, T("Jump to line", "跳转至该行"), out _, out _, out _);
+        _jumpToErrorBtn.Click += (_, _) => JumpToActiveDiagnostic();
         _errorBar.Closed += (_, _) => _errorBar.Visibility = Collapsed;
+        _errorBar.PointerPressed += OnErrorBarPointerPressed;
         var hintText = !string.IsNullOrWhiteSpace(footerHint) ? footerHint
             : T("Applied on save · Ctrl+F Find · F3 Next · Ctrl+Z Undo · Ctrl+S Save",
                 "保存后立即应用 · Ctrl+F 搜索 · F3 下一处 · Ctrl+Z 撤销 · Ctrl+S 保存");
@@ -222,6 +294,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
         }
         var prevPx = _charPx; MeasureCharPx();
         if (_rendered.DocVer != _docVersion || Abs(_charPx - prevPx) > 0.05) RenderViewport(force: true);
+        ScheduleLiveValidation();
         FocusEditor();
     }
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e) {
@@ -275,11 +348,25 @@ internal sealed partial class RawProfileEditorWindow : Window {
         static Color C(uint v) => Color.FromArgb((byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v);
         static Color Res(string k, uint fb) => Application.Current.Resources.TryGetValue(k, out var v) && v is Color c ? c : C(fb);
         var hcWin = hc ? Res("SystemColorWindowColor", isDark ? 0xFF000000u : 0xFFFFFFFFu) : default;
+        var hcText = hc ? Res("SystemColorWindowTextColor", isDark ? 0xFFFFFFFFu : 0xFF000000u) : default;
+        var hcGray = hc ? Res("SystemColorGrayTextColor", 0xFF808080u) : default;
+        var hcLink = hc ? Res("SystemColorHotlightColor", 0xFF0078D7u) : default;
+        var hcHi = hc ? Res("SystemColorHighlightColor", 0xFF0078D7u) : default;
         (_editorBg.Color, _gutterBg.Color, _selBrush.Color, _fgBrush.Color, _subtleBrush.Color) = hc
-            ? (hcWin, hcWin, Res("SystemColorHighlightColor", 0xFF0078D7u),
-                Res("SystemColorWindowTextColor", isDark ? 0xFFFFFFFFu : 0xFF000000u), Res("SystemColorGrayTextColor", 0xFF808080u))
+            ? (hcWin, hcWin, hcHi, hcText, hcGray)
             : isDark ? (C(0xD816181Du), C(0xB41C1E24u), C(0xA5264F78u), C(0xFFF1F5F9u), C(0xFFA1A1AAu))
                      : (C(0xF4FFFFFFu), C(0xD7F6F8FBu), C(0xAA99CEFFu), C(0xFF18181Bu), C(0xFF71717Au));
+        (_tokKeyBrush.Color, _tokStrBrush.Color, _tokNumBrush.Color, _tokBoolBrush.Color, _tokNullBrush.Color,
+            _tokCommentBrush.Color, _tokDashBrush.Color, _tokPunctBrush.Color, _tokAnchorBrush.Color) = hc
+            ? (hcLink, hcText, hcLink, hcLink, hcGray, hcGray, hcHi, hcGray, hcLink)
+            : isDark ? (C(0xFF74D1FFu), C(0xFFA7F3D0u), C(0xFFFFAC9Fu), C(0xFFA3C9FFu), C(0xFFC4B5FDu),
+                        C(0xFF8E99A8u), C(0xFFFCD34Du), C(0xFF94A3B8u), C(0xFFF9A8D4u))
+                     : (C(0xFF005A9Eu), C(0xFF0E700Eu), C(0xFFB45309u), C(0xFF4F46E5u), C(0xFF7C3AEDu),
+                        C(0xFF6B7280u), C(0xFFB91C1Cu), C(0xFF64748Bu), C(0xFFBE185Du));
+        (_errLineBgBrush.Color, _errBorderBrush.Color, _errDotBrush.Color, _errTextBrush.Color) = hc
+            ? (Color.FromArgb(56, hcHi.R, hcHi.G, hcHi.B), hcHi, hcHi, hcHi)
+            : isDark ? (C(0x4093000Au), C(0xFFFFB4ABu), C(0xFFFFB4ABu), C(0xFFFFB4ABu))
+                     : (C(0x22D13438u), C(0xFFC42B1Cu), C(0xFFC42B1Cu), C(0xFFC42B1Cu));
         TryIgnore(() => ApplyTitleBarButtonColors(AppWindow, isDark));
     }
     private void OnEditorXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) {
@@ -321,7 +408,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
     }
     private void OnAppWindowClosing(AppWindow s, AppWindowClosingEventArgs e) { if (_saving) e.Cancel = true; else StopAndRestoreOwner(); }
     private void StopAndRestoreOwner() {
-        (_closing, _imeComposing) = (true, false); _caretTimer?.Stop();
+        (_closing, _imeComposing) = (true, false); _caretTimer?.Stop(); CancelValidation();
         if (!_ownerDisabled || _ownerHwnd == 0) return;
         _ownerDisabled = false; W32.EnableWindow(_ownerHwnd, true);
         if (W32.IsWindowVisible(_ownerHwnd)) W32.SetForegroundWindow(_ownerHwnd);
@@ -411,17 +498,19 @@ internal sealed partial class RawProfileEditorWindow : Window {
             string? prevLine = null; (int S, int E, string T) prevRes = default;
             for (var r = 0; r < _visRows; r++) {
                 var slot = _slots[r]; var idx = _topLine + r;
-                if (idx >= _lines.Count) { slot.SetSlice(null, anchorCol, 0, 0, ""); continue; }
+                if (idx >= _lines.Count) { slot.SetSlice(null, anchorCol, 0, 0, "", _tokenScratch, _tokenBrushes); continue; }
                 var line = _lines[idx];
                 if (!colsCh && ReferenceEquals(slot.LineRef, line) && slot.AnchorCol == anchorCol)
                     (prevLine, prevRes) = (line, (slot.Start, slot.End, slot.Text));
                 else {
                     var res = prevLine != null && ReferenceEquals(line, prevLine) ? prevRes : SliceLine(line, anchorCol, _sliceCols);
-                    slot.SetSlice(line, anchorCol, res.Item1, res.Item2, res.Item3); (prevLine, prevRes) = (line, res);
+                    slot.SetSlice(line, anchorCol, res.Item1, res.Item2, res.Item3, _tokenScratch, _tokenBrushes);
+                    (prevLine, prevRes) = (line, res);
                 }
             }
         }
         if (HasSelection || _hadSelection) RenderSelection(anchorCol, sliceCh);
+        UpdateErrorMarkerVisuals();
         _rendered = (_topLine, anchorCol, _docVersion, _sliceCols); UpdateCaretAndImeVisual();
     }
     private void RenderSelection(int anchorCol, bool sliceChanged) {
@@ -608,6 +697,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
         (_maxCols, _docVersion) = (patch.MaxCols, _docVersion + 1);
         var l = Clamp(patch.Cursor.Line, 0, _lines.Count - 1);
         MoveCursor((l, Clamp(patch.Cursor.Char, 0, _lines[l].Length)), false);
+        ScheduleLiveValidation();
     }
     private void ReplaceRange((int Line, int Char) s0, (int Line, int Char) s1, string text) {
         if (_saving || _closing) return;
@@ -626,6 +716,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
         if (addedMax >= _maxCols) _maxCols = addedMax; else if (mayShrink) RecomputeMaxCols();
         _docVersion++; ResetCaretBlink();
         EnsureCursorVisible();
+        ScheduleLiveValidation();
     }
 
     private void InsertText(string text) { var (s0, s1) = OrderedSelection(); ReplaceRange(s0, s1, text); }
@@ -675,15 +766,136 @@ internal sealed partial class RawProfileEditorWindow : Window {
         _statusMeta.Text = T($"Line {hitL + 1:N0}", $"第 {hitL + 1:N0} 行");
         RenderViewport(); return true;
     }
+    private void CancelValidation() {
+        var prev = Interlocked.Exchange(ref _validationCts, null);
+        if (prev == null) return;
+        TryIgnore(prev.Cancel);
+        TryIgnore(prev.Dispose);
+    }
+
+    private void ScheduleLiveValidation() {
+        if (_closing) return;
+        CancelValidation();
+        var cts = new CancellationTokenSource();
+        _validationCts = cts;
+        var ct = cts.Token;
+        var version = _docVersion;
+        _ = RunDebouncedValidationAsync(version, ct);
+    }
+
+    private async Task RunDebouncedValidationAsync(int version, CancellationToken ct) {
+        try {
+            await Task.Delay(LiveValidationDebounceMs, ct);
+            if (_closing || ct.IsCancellationRequested || version != _docVersion) return;
+            var snapshot = ReadNormalizedText();
+            var diag = await Task.Run(
+                () => YamlEditorSupport.ValidateYaml(snapshot, _isEn, _allowNonYamlSubscription, ct), ct);
+            if (_closing || ct.IsCancellationRequested || version != _docVersion) return;
+            ApplyDiagnostic(diag);
+        } catch (OperationCanceledException) { } catch { }
+    }
+
+    private void ApplyDiagnostic(YamlDiagnostic? diag) {
+        if (_closing) return;
+        _activeDiag = diag;
+        if (diag is { } d) {
+            _errorBar.Message = d.FormatSummary(_isEn);
+            _errorBar.ActionButton = d.HasLocation ? _jumpToErrorBtn : null;
+            _errorBar.Visibility = Visibility.Visible;
+            _errorBar.IsOpen = true;
+        } else {
+            _errorBar.ActionButton = null;
+            _errorBar.IsOpen = false;
+            _errorBar.Visibility = Collapsed;
+        }
+        UpdateErrorMarkerVisuals();
+    }
+
+    private void UpdateErrorMarkerVisuals() {
+        var errLine = _activeDiag is { HasLocation: true } d ? d.Line - 1 : -1;
+        for (var r = 0; r < _visRows && r < _slots.Count; r++) {
+            var isErr = errLine >= 0 && _topLine + r == errLine;
+            var targetFg = isErr ? _errTextBrush : _subtleBrush;
+            if (!ReferenceEquals(_slots[r].Gutter.Foreground, targetFg))
+                _slots[r].Gutter.Foreground = targetFg;
+        }
+        var errRow = errLine - _topLine;
+        var visible = errLine >= 0 && errLine < _lines.Count && errRow >= 0 && errRow < _visRows;
+        if (!visible) {
+            _gutterErrBg.Visibility = _gutterErrDot.Visibility = _errLineHighlight.Visibility = Collapsed;
+            return;
+        }
+        var topY = errRow * RowHeight;
+        Canvas.SetTop(_gutterErrBg, topY);
+        Canvas.SetTop(_gutterErrDot, topY + (RowHeight - 6.0) * 0.5);
+        _errLineHighlight.Margin = new(0, topY, 0, 0);
+        _gutterErrBg.Visibility = _gutterErrDot.Visibility = _errLineHighlight.Visibility = Visibility.Visible;
+    }
+
+    private void OnGutterPointerPressed(object sender, PointerRoutedEventArgs e) {
+        if (_activeDiag is not { HasLocation: true } diag || sender is not FrameworkElement el) return;
+        var pt = e.GetCurrentPoint(el);
+        if (!pt.Properties.IsLeftButtonPressed) return;
+        var clickedLine = _topLine + Max(0, (int)Floor(pt.Position.Y / RowHeight));
+        if (clickedLine == diag.Line - 1) {
+            e.Handled = true;
+            JumpToDiagnostic(diag);
+        }
+    }
+
+    private void OnErrorBarPointerPressed(object sender, PointerRoutedEventArgs e) {
+        if (_activeDiag is not { HasLocation: true } diag) return;
+        if (!e.GetCurrentPoint(_errorBar).Properties.IsLeftButtonPressed) return;
+        e.Handled = true;
+        JumpToDiagnostic(diag);
+    }
+
+    private void JumpToActiveDiagnostic() {
+        if (_activeDiag is { HasLocation: true } diag) JumpToDiagnostic(diag);
+    }
+
+    private void JumpToDiagnostic(YamlDiagnostic diag) {
+        if (_closing || _lines.Count == 0) return;
+        var line = Clamp(diag.Line - 1, 0, _lines.Count - 1);
+        var lineText = _lines[line];
+        var ch = Clamp(Max(0, diag.Column - 1), 0, lineText.Length);
+        _anchor = _cursor = (line, ch);
+        _topLine = Clamp(line - _visRows / 2, 0, Max(0, _lines.Count - _visRows));
+        var col = SubSvc.CharOffsetToVisualCol(lineText, ch);
+        if (col < _leftCol || col >= _leftCol + _visCols - 2) _leftCol = Max(0, col - 8);
+        ResetCaretBlink();
+        CommitCursorVisual();
+        FocusEditor();
+    }
+
+    private void FormatYamlDocument() {
+        if (_saving || _closing) return;
+        var raw = ReadNormalizedText();
+        if (!YamlEditorSupport.TryFormatYaml(raw, _isEn, out var formatted, out var err)) {
+            if (err.HasValue) ApplyDiagnostic(err);
+            return;
+        }
+        if (!string.Equals(raw, formatted, StringComparison.Ordinal))
+            ReplaceRange((0, 0), (_lines.Count - 1, _lines[^1].Length), formatted);
+        else
+            ApplyDiagnostic(null);
+        FocusEditor();
+    }
+
     private async Task SaveAsync() {
         if (_saving || _closing) return;
         (_saving, _saveBtn.IsEnabled, _errorBar.IsOpen, _errorBar.Visibility) = (true, false, false, Collapsed);
-        string? err = null;
-        try { err = await _onSaveAsync(ReadNormalizedText()); } catch (Exception ex) { err = ex.Message; }
+        YamlDiagnostic? err = null;
+        try { err = await _onSaveAsync(ReadNormalizedText()); } catch (Exception ex) {
+            err = YamlEditorSupport.TryExtractDiagnostic(ex, _isEn, out var d) ? d : new YamlDiagnostic(0, 0, ex.Message);
+        }
         if (_closing) return;
         _saving = false;
-        if (string.IsNullOrEmpty(err)) BeginClose(true);
-        else (_saveBtn.IsEnabled, _errorBar.Message, _errorBar.Visibility, _errorBar.IsOpen) = (true, err, Visibility.Visible, true);
+        if (!err.HasValue || string.IsNullOrEmpty(err.Value.Message)) BeginClose(true);
+        else {
+            _saveBtn.IsEnabled = true;
+            ApplyDiagnostic(err);
+        }
     }
     public void SetTopLineForTest(int topLine) { _topLine = topLine; RenderViewport(); }
     public void SetLeftColForTest(int leftCol) { _leftCol = leftCol; RenderViewport(); }

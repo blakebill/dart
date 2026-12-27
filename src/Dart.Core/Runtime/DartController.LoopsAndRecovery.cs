@@ -51,9 +51,18 @@ public sealed partial class DartController {
         StartBackgroundSchedulers();
         _controlServer.Reconfigure(s.ControlMode);
         if (!Store.LastRunning || Core.ResolveBinaryPath() == null) return;
-        if (s.EnableTun && !AdminService.IsAdministrator() && !Core.CanStartTunWithoutElevation())
+        var canAutoResumeTun = CanAutoResumeTunForTest?.Invoke()
+            ?? (AdminService.IsAdministrator() || Core.CanStartTunWithoutElevation());
+        if (s.EnableTun && !canAutoResumeTun) {
             Log("Skipped auto-resume: click Start Core to authorize Dart TUN without restarting.");
-        else try { await CA(StartCoreAsync()); } catch (Exception ex) { Log($"Auto-resume failed: {ex.Message}"); }
+            RecordStartupIssue(StartupIssueKind.TunAutoResumeSkipped);
+        } else {
+            try { await CA(StartCoreAsync()); } catch (Exception ex) {
+                var detail = Toolbox.RedactForExport(ex.Message);
+                Log($"Auto-resume failed: {detail}");
+                RecordStartupIssue(StartupIssueKind.CoreStartFailed, detail);
+            }
+        }
     }
 
 

@@ -9,6 +9,7 @@ using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Serialization;
+using Dart.Core.Services;
 using Dart.Core.Storage;
 using Xunit;
 
@@ -2002,5 +2003,219 @@ public sealed class UiLogicAndRegressionTests
             try { await serverTask; } catch { }
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task StartupIssue_InitializeOnStartup_RecordsSkippedTunAutoResumeAndClearsOnDismiss()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-startup-tun-{Guid.NewGuid():N}");
+        var fakeBinDir = Path.Combine(tempRoot, "bin");
+        Directory.CreateDirectory(Path.Combine(fakeBinDir, "fletch"));
+        File.WriteAllText(Path.Combine(fakeBinDir, "fletch", AppConstants.FletchBinaryName), "stub");
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: fakeBinDir);
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = true; });
+            ctrl.Store.LastRunning = true;
+            ctrl.CanAutoResumeTunForTest = () => false;
+
+            var toasts = new List<(string Msg, bool IsError)>();
+            ctrl.ToastRequested += (m, e) => toasts.Add((m, e));
+
+            await ctrl.InitializeOnStartupAsync();
+
+            Assert.Equal(StartupIssueKind.TunAutoResumeSkipped, ctrl.StartupIssueKind);
+            Assert.Equal(CoreRuntimeState.Stopped, ctrl.RuntimeState);
+            var st = await ctrl.GetRuntimeStatusAsync();
+            Assert.False(st.Running);
+            Assert.Equal("stopped", st.RuntimeState);
+            Assert.Equal("tun-auto-resume-skipped", st.StartupIssueState);
+            Assert.False(string.IsNullOrWhiteSpace(st.StartupIssueMessage));
+            Assert.Contains("Start Core", st.StartupIssueMessage!, StringComparison.OrdinalIgnoreCase);
+
+            var toast = Assert.Single(toasts);
+            Assert.False(toast.IsError);
+            Assert.Equal(st.StartupIssueMessage, toast.Msg);
+
+            // Dismissing clears the startup issue and restores "none"
+            ctrl.ClearStartupIssue();
+            Assert.Equal(StartupIssueKind.None, ctrl.StartupIssueKind);
+            var stCleared = await ctrl.GetRuntimeStatusAsync();
+            Assert.Equal("none", stCleared.StartupIssueState);
+            Assert.Null(stCleared.StartupIssueMessage);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task StartupIssue_InitializeOnStartup_RecordsCoreStartFailureAndClearsOnSuccessfulStart()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-startup-fail-{Guid.NewGuid():N}");
+        var fakeBinDir = Path.Combine(tempRoot, "bin");
+        Directory.CreateDirectory(Path.Combine(fakeBinDir, "fletch"));
+        File.WriteAllText(Path.Combine(fakeBinDir, "fletch", AppConstants.FletchBinaryName), "stub");
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: fakeBinDir);
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+            const string yaml = """
+                proxies:
+                  - name: Startup-Node
+                    type: socks5
+                    server: 127.0.0.1
+                    port: 1081
+                rules:
+                  - MATCH,DIRECT
+                """;
+            await ctrl.AddSubscriptionAsync("StartupSub", yaml);
+            ctrl.Store.LastRunning = true;
+
+            var toasts = new List<(string Msg, bool IsError)>();
+            ctrl.ToastRequested += (m, e) => toasts.Add((m, e));
+            ctrl.Runtime.StartCoreTestHook = (_, _) => throw new InvalidOperationException("Simulated core launch failure");
+
+            await ctrl.InitializeOnStartupAsync();
+
+            Assert.Equal(StartupIssueKind.CoreStartFailed, ctrl.StartupIssueKind);
+            Assert.Equal(CoreRuntimeState.Stopped, ctrl.RuntimeState);
+            var stFailed = await ctrl.GetRuntimeStatusAsync();
+            Assert.False(stFailed.Running);
+            Assert.Equal("stopped", stFailed.RuntimeState);
+            Assert.Equal("core-start-failed", stFailed.StartupIssueState);
+            Assert.Contains("Simulated core launch failure", stFailed.StartupIssueMessage!, StringComparison.Ordinal);
+
+            var toast = Assert.Single(toasts);
+            Assert.True(toast.IsError);
+            Assert.Contains("Simulated core launch failure", toast.Msg, StringComparison.Ordinal);
+
+            // Successful core start clears the startup issue automatically
+            ctrl.Runtime.StartCoreTestHook = (_, _) =>
+            {
+                ctrl.AttachMockRunningCoreForTest(apiPort: 29199, initTopology: true);
+                return Task.CompletedTask;
+            };
+            await ctrl.StartCoreAsync();
+
+            Assert.Equal(StartupIssueKind.None, ctrl.StartupIssueKind);
+            var stRunning = ctrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Equal("none", stRunning.StartupIssueState);
+            Assert.Null(stRunning.StartupIssueMessage);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void StartupIssue_InitializationFailure_ProjectsLocalizedMessageAndClears()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-startup-init-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+            ctrl.Store.UpdateSettings(s => s.Language = "zh");
+
+            var toasts = new List<(string Msg, bool IsError)>();
+            ctrl.ToastRequested += (m, e) => toasts.Add((m, e));
+
+            ctrl.RecordStartupIssue(StartupIssueKind.InitializationFailed, "disk read error");
+
+            Assert.Equal(StartupIssueKind.InitializationFailed, ctrl.StartupIssueKind);
+            var stZh = ctrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Equal("initialization-failed", stZh.StartupIssueState);
+            Assert.Contains("启动初始化失败", stZh.StartupIssueMessage!, StringComparison.Ordinal);
+            Assert.Contains("disk read error", stZh.StartupIssueMessage!, StringComparison.Ordinal);
+
+            var toast = Assert.Single(toasts);
+            Assert.True(toast.IsError);
+            Assert.Equal(stZh.StartupIssueMessage, toast.Msg);
+
+            // Switching language updates projected message dynamically
+            ctrl.Store.UpdateSettings(s => s.Language = "en");
+            var stEn = ctrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Contains("Startup initialization failed", stEn.StartupIssueMessage!, StringComparison.Ordinal);
+
+            ctrl.ClearStartupIssue();
+            var stCleared = ctrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Equal("none", stCleared.StartupIssueState);
+            Assert.Null(stCleared.StartupIssueMessage);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void BackgroundNotificationRouter_FallsBackToTrayBalloonTruncatesAndFormatsWarningTooltip()
+    {
+        var winRtCalls = 0;
+        var balloonCalls = new List<(string Title, string Message, bool IsError, string Tab)>();
+
+        // 1. Respects Notifications = false
+        var suppressed = BackgroundNotificationRouter.TryDeliver(
+            notificationsEnabled: false,
+            title: "Dart Network Alert",
+            message: "Startup failed",
+            isError: true,
+            targetTab: "logs",
+            tryWinRt: (_, _, _) => { winRtCalls++; return true; },
+            tryTrayBalloon: (t, m, err, tab) => { balloonCalls.Add((t, m, err, tab)); return true; });
+        Assert.False(suppressed);
+        Assert.Equal(0, winRtCalls);
+        Assert.Empty(balloonCalls);
+
+        // 2. When WinRT is unregistered (returns false), falls back to tray balloon and truncates to 63 / 255 chars
+        var longTitle = new string('T', 90);
+        var longMessage = new string('M', 310);
+        var deliveredFallback = BackgroundNotificationRouter.TryDeliver(
+            notificationsEnabled: true,
+            title: longTitle,
+            message: longMessage,
+            isError: true,
+            targetTab: "logs",
+            tryWinRt: (_, _, _) => { winRtCalls++; return false; },
+            tryTrayBalloon: (t, m, err, tab) => { balloonCalls.Add((t, m, err, tab)); return true; });
+        Assert.True(deliveredFallback);
+        Assert.Equal(1, winRtCalls);
+        var b = Assert.Single(balloonCalls);
+        Assert.Equal(BackgroundNotificationRouter.MaxWin32BalloonTitleLength, b.Title.Length);
+        Assert.Equal(BackgroundNotificationRouter.MaxWin32BalloonMessageLength, b.Message.Length);
+        Assert.EndsWith("…", b.Title, StringComparison.Ordinal);
+        Assert.EndsWith("…", b.Message, StringComparison.Ordinal);
+        Assert.True(b.IsError);
+        Assert.Equal("logs", b.Tab);
+
+        // 3. When WinRT succeeds, does NOT invoke tray balloon fallback
+        balloonCalls.Clear();
+        var deliveredWinRt = BackgroundNotificationRouter.TryDeliver(
+            notificationsEnabled: true,
+            title: "Dart",
+            message: "TUN skipped",
+            isError: false,
+            targetTab: "dashboard",
+            tryWinRt: (_, _, _) => { winRtCalls++; return true; },
+            tryTrayBalloon: (t, m, err, tab) => { balloonCalls.Add((t, m, err, tab)); return true; });
+        Assert.True(deliveredWinRt);
+        Assert.Equal(2, winRtCalls);
+        Assert.Empty(balloonCalls);
+
+        // 4. Tray stopped tooltip reflects localized startup issues and resets when cleared
+        Assert.Equal(AppConstants.AppName, BackgroundNotificationRouter.FormatTrayStoppedTooltip(StartupIssueKind.None, "en"));
+        var tunTipEn = BackgroundNotificationRouter.FormatTrayStoppedTooltip(StartupIssueKind.TunAutoResumeSkipped, "en");
+        Assert.Contains("TUN auto-resume requires authorization", tunTipEn, StringComparison.Ordinal);
+        Assert.True(tunTipEn.Length <= BackgroundNotificationRouter.MaxWin32TooltipLength);
+
+        var coreTipZh = BackgroundNotificationRouter.FormatTrayStoppedTooltip(StartupIssueKind.CoreStartFailed, "zh");
+        Assert.Contains("内核自动启动失败", coreTipZh, StringComparison.Ordinal);
+        Assert.True(coreTipZh.Length <= BackgroundNotificationRouter.MaxWin32TooltipLength);
+
+        var initTipEn = BackgroundNotificationRouter.FormatTrayStoppedTooltip(StartupIssueKind.InitializationFailed, "en");
+        Assert.Contains("Startup initialization failed", initTipEn, StringComparison.Ordinal);
     }
 }

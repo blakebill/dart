@@ -27,6 +27,7 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
 
     private enum LiveRoutingCommitResult { NotApplied, StaleGeneration, Committed }
     private sealed record ActiveSweepNodesSnapshot(string ProfileId, List<ProxyNode> RoutableNodes, bool HasProxyProviders);
+    private sealed record StartupIssueRecord(StartupIssueKind Kind, string MessageEn, string MessageZh);
     private sealed class MutationServiceHost(DartController owner) : IMutationServiceHost {
         public bool IsEnglish => owner.IsEn;
         public void MarkSavedPendingStartIfStopped() => owner.MarkSavedPendingStartIfStopped();
@@ -64,6 +65,7 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     private int _overrideFailStreak, _prewarmInFlight, _pendingPowerResume, _lastSmartInspectLimit;
     private List<ProxyNode>? _cachedBaseNodes, _cachedNodes;
     private volatile IReadOnlyDictionary<string, ClashProxyState>? _lastProxyStates;
+    private StartupIssueRecord? _startupIssue;
 
     internal bool BypassDesiredSnapshotCacheForTest {
         get => _applyTracker.BypassDesiredSnapshotCacheForTest;
@@ -86,8 +88,12 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     internal ConfigApplyTracker ApplyTracker => _applyTracker;
     internal ControlPipeServer ControlServer => _controlServer;
     internal bool HasPendingPowerResumeForTest => Volatile.Read(ref _pendingPowerResume) != 0;
+    internal Func<bool>? CanAutoResumeTunForTest { get; set; }
 
     public CoreRuntimeStatus? LastRuntimeStatus { get; private set; }
+    public StartupIssueKind StartupIssueKind => Volatile.Read(ref _startupIssue)?.Kind ?? StartupIssueKind.None;
+    public string? StartupIssueMessage => Volatile.Read(ref _startupIssue) is { } issue
+        ? (IsEn ? issue.MessageEn : issue.MessageZh) : null;
     public DnsRecordsSnapshot? LastDnsSnapshot { get; set; }
     public CoreRuntimeState RuntimeState {
         get => _runtime.RuntimeState;
@@ -157,7 +163,10 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
             IsEnglish = () => IsEn,
             ClearLastProxyStates = () => _lastProxyStates = null,
             ResetLiveCaches = ResetLiveCaches,
-            StartRuntimeLoops = StartRuntimeLoops,
+            StartRuntimeLoops = () => {
+                ClearStartupIssue(raiseStateChanged: false);
+                StartRuntimeLoops();
+            },
             StopRuntimeLoops = StopRuntimeLoops,
             ClearActiveSweepNodes = () => _activeSweepNodes = null,
             MarkSavedPendingStartIfStopped = MarkSavedPendingStartIfStopped,
@@ -412,6 +421,37 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
         RecoveryHealthState.Unknown => "unknown",
         _ => "healthy"
     };
+    internal static string FormatStartupIssueKind(StartupIssueKind kind) => kind switch {
+        StartupIssueKind.TunAutoResumeSkipped => "tun-auto-resume-skipped",
+        StartupIssueKind.CoreStartFailed => "core-start-failed",
+        StartupIssueKind.InitializationFailed => "initialization-failed",
+        _ => "none"
+    };
+    public void RecordStartupIssue(StartupIssueKind kind, string? detail = null, bool raiseToast = true) {
+        if (kind == StartupIssueKind.None) {
+            ClearStartupIssue();
+            return;
+        }
+        var cleanDetail = HasText(detail) ? Toolbox.RedactForExport(detail).Trim() : null;
+        var (msgEn, msgZh) = kind switch {
+            StartupIssueKind.TunAutoResumeSkipped => (
+                "TUN auto-resume was skipped because administrator authorization is required. Click Start Core to authorize Dart TUN.",
+                "TUN 模式需要管理员授权，已跳过开机自动恢复。请点击「启动内核」以授权 Dart TUN。"),
+            StartupIssueKind.CoreStartFailed => HasText(cleanDetail)
+                ? ($"Failed to auto-start Fletch Core: {cleanDetail}", $"自动启动 Fletch 内核失败：{cleanDetail}")
+                : ("Failed to auto-start Fletch Core during startup. Check logs and retry.", "开机自动启动 Fletch 内核失败，请检查日志后重试。"),
+            StartupIssueKind.InitializationFailed => HasText(cleanDetail)
+                ? ($"Startup initialization failed: {cleanDetail}", $"启动初始化失败：{cleanDetail}")
+                : ("Startup initialization failed. Check logs and retry.", "启动初始化失败，请检查日志后重试。"),
+            _ => ("", "")
+        };
+        Volatile.Write(ref _startupIssue, new StartupIssueRecord(kind, msgEn, msgZh));
+        RaiseStateChanged();
+        if (raiseToast) RaiseToast(IsEn ? msgEn : msgZh, kind != StartupIssueKind.TunAutoResumeSkipped);
+    }
+    public void ClearStartupIssue(bool raiseStateChanged = true) {
+        if (Interlocked.Exchange(ref _startupIssue, null) != null && raiseStateChanged) RaiseStateChanged();
+    }
     private (RuntimeConsistencyState State, string? Message) CombineConsistency(
         RuntimeConsistencyState applyState, string? applyMsg, RecoveryStateSnapshot rec) {
         var state = rec.State switch {

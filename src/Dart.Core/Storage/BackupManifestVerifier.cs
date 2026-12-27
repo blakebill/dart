@@ -288,6 +288,8 @@ public static class BackupManifestVerifier {
         if (HasText(s.MainConfigYaml)) w.Str(s.MainConfigYaml!);
         if (HasText(s.GlobalProfileMergeYaml)) w.Str($"gpm:{s.GlobalProfileMergeYaml}");
         if (!Eq(s.ControlMode, ControlConstants.DefaultMode)) w.Str($"ctrl:{s.ControlMode}");
+        if (!s.UseDefaultSystemProxyBypass) w.Str("sysProxyBypass:noDefault");
+        if (s.SystemProxyBypass.Count > 0) { w.Str("sysProxyBypass"); w.StrList(s.SystemProxyBypass); }
         return w.Finish20();
     }
 

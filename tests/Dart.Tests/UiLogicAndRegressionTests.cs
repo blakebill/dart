@@ -9,7 +9,9 @@ using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Serialization;
+using Dart.Core.Services;
 using Dart.Core.Storage;
+using Dart.Core.SystemIntegration;
 using Xunit;
 
 namespace Dart.Tests;
@@ -133,6 +135,28 @@ public sealed class UiLogicAndRegressionTests
         }
 
         Assert.Equal("unknown.missing.key", I18n.T("unknown.missing.key", "en"));
+        Assert.Equal("节点与策略", I18n.T("nav.nodes", "zh"));
+        Assert.Equal("Nodes & Groups", I18n.T("nav.nodes", "en"));
+        Assert.Equal("配置与订阅", I18n.T("nav.subs", "zh"));
+        Assert.Equal("Profiles", I18n.T("nav.subs", "en"));
+        Assert.Equal("当前配置", I18n.T("profile.active", "zh"));
+        Assert.Equal("Active Profile", I18n.T("profile.active", "en"));
+        Assert.Equal("切换当前配置", I18n.T("profile.switchActive", "zh"));
+        Assert.Equal("Switch Active Profile", I18n.T("profile.switchActive", "en"));
+        Assert.Equal("仅本地节点", I18n.T("profile.localOnly", "zh"));
+        Assert.Equal("Local Nodes Only", I18n.T("profile.localOnly", "en"));
+        Assert.Equal("未启用配置", I18n.T("profile.noneActive", "zh"));
+        Assert.Equal("No Active Profile", I18n.T("profile.noneActive", "en"));
+        Assert.Equal("暂无配置", I18n.T("profile.none", "zh"));
+        Assert.Equal("No Profiles", I18n.T("profile.none", "en"));
+        Assert.Equal("管理配置", I18n.T("profile.manage", "zh"));
+        Assert.Equal("Manage Profiles", I18n.T("profile.manage", "en"));
+        Assert.Equal("可用节点", I18n.T("dash.availableNodes", "zh"));
+        Assert.Equal("Available Nodes", I18n.T("dash.availableNodes", "en"));
+        Assert.Equal("路由与 DNS", I18n.T("settings.catRouting", "zh"));
+        Assert.Equal("Routing & DNS", I18n.T("settings.catRouting", "en"));
+        Assert.Equal("使用精简内置分流规则", I18n.T("settings.builtinRules", "zh"));
+        Assert.Equal("Built-in Rules", I18n.T("settings.builtinRules", "en"));
         Assert.Equal("0 B", I18n.FormatBytes(0));
         Assert.Equal("1.50 KB", I18n.FormatBytes(1536));
         Assert.Equal("0 B/s", I18n.FormatRate(0));
@@ -2005,6 +2029,383 @@ public sealed class UiLogicAndRegressionTests
     }
 
     [Fact]
+    public void LivePollingStateTracker_BackoffScalesToCapAndResetsOnSuccess()
+    {
+        var tracker = new LivePollingStateTracker();
+        var connBase = TimeSpan.FromSeconds(1.0);
+        var dnsBase = TimeSpan.FromSeconds(2.5);
+
+        Assert.False(tracker.HasFailure);
+        Assert.Equal(0, tracker.ConsecutiveFailures);
+        Assert.Null(tracker.LastErrorMessage);
+        Assert.Null(tracker.LastSuccessUtc);
+        Assert.Equal(TimeSpan.FromSeconds(1.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(2.0), tracker.ComputePollInterval(connBase, isLowPower: true));
+
+        // Consecutive failures double up to the 15s cap
+        tracker.RecordFailure(new TimeoutException("Controller API GET /connections timed out after 6000ms."));
+        Assert.True(tracker.HasFailure);
+        Assert.Equal(1, tracker.ConsecutiveFailures);
+        Assert.Equal(TimeSpan.FromSeconds(2.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(5.0), tracker.ComputePollInterval(dnsBase, isLowPower: false));
+
+        tracker.RecordFailure(new HttpRequestException("connection refused"));
+        Assert.Equal(2, tracker.ConsecutiveFailures);
+        Assert.Equal(TimeSpan.FromSeconds(4.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(10.0), tracker.ComputePollInterval(dnsBase, isLowPower: false));
+
+        tracker.RecordFailure(new HttpRequestException("bad gateway", null, HttpStatusCode.BadGateway));
+        Assert.Equal(3, tracker.ConsecutiveFailures);
+        Assert.Equal(TimeSpan.FromSeconds(8.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(15.0), tracker.ComputePollInterval(dnsBase, isLowPower: false));
+
+        tracker.RecordFailure(new TimeoutException("still timing out"));
+        Assert.Equal(4, tracker.ConsecutiveFailures);
+        Assert.Equal(TimeSpan.FromSeconds(15.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(15.0), tracker.ComputePollInterval(connBase, isLowPower: true));
+
+        // First successful response resets failure counter and restores base interval
+        var okAt = new DateTimeOffset(2026, 12, 27, 10, 15, 30, TimeSpan.Zero);
+        tracker.RecordSuccess(okAt);
+        Assert.False(tracker.HasFailure);
+        Assert.Equal(0, tracker.ConsecutiveFailures);
+        Assert.Null(tracker.LastErrorMessage);
+        Assert.Equal(okAt, tracker.LastSuccessUtc);
+        Assert.Equal(TimeSpan.FromSeconds(1.0), tracker.ComputePollInterval(connBase, isLowPower: false));
+        Assert.Equal(TimeSpan.FromSeconds(2.5), tracker.ComputePollInterval(dnsBase, isLowPower: false));
+    }
+
+    [Fact]
+    public void LivePollingStateTracker_FormatsLocalizedBannerAndSanitizesMessages()
+    {
+        var tracker = new LivePollingStateTracker();
+        var utc = TimeZoneInfo.Utc;
+
+        // Initial load failure (no cached snapshot)
+        tracker.RecordFailure(new TimeoutException("Controller API GET /dns/records timed out after 6000ms."));
+        var enEmpty = tracker.FormatBanner(en: true, hasCachedData: false, timeZone: utc);
+        var zhEmpty = tracker.FormatBanner(en: false, hasCachedData: false, timeZone: utc);
+        Assert.Equal("Retry", enEmpty.RetryLabel);
+        Assert.Equal("重试", zhEmpty.RetryLabel);
+        Assert.Contains("timed out", enEmpty.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("超时", zhEmpty.Message, StringComparison.Ordinal);
+
+        // Stale-data failure after prior successful snapshot
+        var okAt = new DateTimeOffset(2026, 12, 27, 14, 23, 5, TimeSpan.Zero);
+        tracker.RecordSuccess(okAt);
+        tracker.RecordFailure(new HttpRequestException("unavailable", null, HttpStatusCode.ServiceUnavailable));
+        var enStale = tracker.FormatBanner(en: true, hasCachedData: true, timeZone: utc);
+        var zhStale = tracker.FormatBanner(en: false, hasCachedData: true, timeZone: utc);
+        Assert.Contains("503", enStale.Message, StringComparison.Ordinal);
+        Assert.Contains("14:23:05", enStale.Message, StringComparison.Ordinal);
+        Assert.Contains("503", zhStale.Message, StringComparison.Ordinal);
+        Assert.Contains("14:23:05", zhStale.Message, StringComparison.Ordinal);
+
+        // Generic multiline exception strips stack trace / extra lines
+        tracker.RecordFailure(new InvalidOperationException("Unexpected payload\n   at Dart.Core.Runtime.ClashApiClient.SendJsonAsync()"));
+        var detail = tracker.FormatErrorDetail(en: true);
+        Assert.Equal("Unexpected payload", detail);
+        Assert.DoesNotContain("\n", detail, StringComparison.Ordinal);
+
+        // ClearFailure resets failure state while preserving LastSuccessUtc unless requested
+        tracker.ClearFailure(clearLastSuccess: false);
+        Assert.False(tracker.HasFailure);
+        Assert.Equal(0, tracker.ConsecutiveFailures);
+        Assert.Equal(okAt, tracker.LastSuccessUtc);
+
+        tracker.ClearFailure(clearLastSuccess: true);
+        Assert.Null(tracker.LastSuccessUtc);
+    }
+
+    [Fact]
+    public async Task StartupIssue_InitializeOnStartup_RecordsSkippedTunAutoResumeAndClearsOnDismiss()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-startup-tun-{Guid.NewGuid():N}");
+        var fakeBinDir = Path.Combine(tempRoot, "bin");
+        Directory.CreateDirectory(Path.Combine(fakeBinDir, "fletch"));
+        File.WriteAllText(Path.Combine(fakeBinDir, "fletch", AppConstants.FletchBinaryName), "stub");
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: fakeBinDir);
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = true; });
+            ctrl.Store.LastRunning = true;
+            ctrl.CanAutoResumeTunForTest = () => false;
+
+            var toasts = new List<(string Msg, bool IsError)>();
+            ctrl.ToastRequested += (m, e) => toasts.Add((m, e));
+
+            await ctrl.InitializeOnStartupAsync();
+
+            Assert.Equal(StartupIssueKind.TunAutoResumeSkipped, ctrl.StartupIssueKind);
+            Assert.Equal(CoreRuntimeState.Stopped, ctrl.RuntimeState);
+            var st = await ctrl.GetRuntimeStatusAsync();
+            Assert.False(st.Running);
+            Assert.Equal("stopped", st.RuntimeState);
+            Assert.Equal("tun-auto-resume-skipped", st.StartupIssueState);
+            Assert.False(string.IsNullOrWhiteSpace(st.StartupIssueMessage));
+            Assert.Contains("Start Core", st.StartupIssueMessage!, StringComparison.OrdinalIgnoreCase);
+
+            var toast = Assert.Single(toasts);
+            Assert.False(toast.IsError);
+            Assert.Equal(st.StartupIssueMessage, toast.Msg);
+
+            // Dismissing clears the startup issue and restores "none"
+            ctrl.ClearStartupIssue();
+            Assert.Equal(StartupIssueKind.None, ctrl.StartupIssueKind);
+            var stCleared = await ctrl.GetRuntimeStatusAsync();
+            Assert.Equal("none", stCleared.StartupIssueState);
+            Assert.Null(stCleared.StartupIssueMessage);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task StartupIssue_InitializeOnStartup_RecordsCoreStartFailureAndClearsOnSuccessfulStart()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-startup-fail-{Guid.NewGuid():N}");
+        var fakeBinDir = Path.Combine(tempRoot, "bin");
+        Directory.CreateDirectory(Path.Combine(fakeBinDir, "fletch"));
+        File.WriteAllText(Path.Combine(fakeBinDir, "fletch", AppConstants.FletchBinaryName), "stub");
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: fakeBinDir);
+            ctrl.Store.UpdateSettings(s => { s.Language = "en"; s.EnableTun = false; s.AutoSetSystemProxy = false; });
+            const string yaml = """
+                proxies:
+                  - name: Startup-Node
+                    type: socks5
+                    server: 127.0.0.1
+                    port: 1081
+                rules:
+                  - MATCH,DIRECT
+                """;
+            await ctrl.AddSubscriptionAsync("StartupSub", yaml);
+            ctrl.Store.LastRunning = true;
+
+            var toasts = new List<(string Msg, bool IsError)>();
+            ctrl.ToastRequested += (m, e) => toasts.Add((m, e));
+            ctrl.Runtime.StartCoreTestHook = (_, _) => throw new InvalidOperationException("Simulated core launch failure");
+
+            await ctrl.InitializeOnStartupAsync();
+
+            Assert.Equal(StartupIssueKind.CoreStartFailed, ctrl.StartupIssueKind);
+            Assert.Equal(CoreRuntimeState.Stopped, ctrl.RuntimeState);
+            var stFailed = await ctrl.GetRuntimeStatusAsync();
+            Assert.False(stFailed.Running);
+            Assert.Equal("stopped", stFailed.RuntimeState);
+            Assert.Equal("core-start-failed", stFailed.StartupIssueState);
+            Assert.Contains("Simulated core launch failure", stFailed.StartupIssueMessage!, StringComparison.Ordinal);
+
+            var toast = Assert.Single(toasts);
+            Assert.True(toast.IsError);
+            Assert.Contains("Simulated core launch failure", toast.Msg, StringComparison.Ordinal);
+
+            // Successful core start clears the startup issue automatically
+            ctrl.Runtime.StartCoreTestHook = (_, _) =>
+            {
+                ctrl.AttachMockRunningCoreForTest(apiPort: 29199, initTopology: true);
+                return Task.CompletedTask;
+            };
+            await ctrl.StartCoreAsync();
+
+            Assert.Equal(StartupIssueKind.None, ctrl.StartupIssueKind);
+            var stRunning = ctrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Equal("none", stRunning.StartupIssueState);
+            Assert.Null(stRunning.StartupIssueMessage);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void StartupIssue_InitializationFailure_ProjectsLocalizedMessageAndClears()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-startup-init-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+            ctrl.Store.UpdateSettings(s => s.Language = "zh");
+
+            var toasts = new List<(string Msg, bool IsError)>();
+            ctrl.ToastRequested += (m, e) => toasts.Add((m, e));
+
+            ctrl.RecordStartupIssue(StartupIssueKind.InitializationFailed, "disk read error");
+
+            Assert.Equal(StartupIssueKind.InitializationFailed, ctrl.StartupIssueKind);
+            var stZh = ctrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Equal("initialization-failed", stZh.StartupIssueState);
+            Assert.Contains("启动初始化失败", stZh.StartupIssueMessage!, StringComparison.Ordinal);
+            Assert.Contains("disk read error", stZh.StartupIssueMessage!, StringComparison.Ordinal);
+
+            var toast = Assert.Single(toasts);
+            Assert.True(toast.IsError);
+            Assert.Equal(stZh.StartupIssueMessage, toast.Msg);
+
+            // Switching language updates projected message dynamically
+            ctrl.Store.UpdateSettings(s => s.Language = "en");
+            var stEn = ctrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Contains("Startup initialization failed", stEn.StartupIssueMessage!, StringComparison.Ordinal);
+
+            ctrl.ClearStartupIssue();
+            var stCleared = ctrl.CaptureRuntimeStatusSnapshotSync();
+            Assert.Equal("none", stCleared.StartupIssueState);
+            Assert.Null(stCleared.StartupIssueMessage);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void TrayMenuFormatting_ProxyEnvCommands_FormatPowerShellCmdAndBashWithPortValidation()
+    {
+        Assert.Equal(
+            "$env:HTTP_PROXY=\"http://127.0.0.1:7890\"; $env:HTTPS_PROXY=\"http://127.0.0.1:7890\"; $env:ALL_PROXY=\"socks5://127.0.0.1:7890\"",
+            Dart.Core.SystemIntegration.TrayMenuFormatting.FormatProxyEnvCommand(
+                Dart.Core.SystemIntegration.ProxyEnvShell.PowerShell, 7890));
+        Assert.Equal(
+            "set HTTP_PROXY=http://127.0.0.1:10808 && set HTTPS_PROXY=http://127.0.0.1:10808 && set ALL_PROXY=socks5://127.0.0.1:10808",
+            Dart.Core.SystemIntegration.TrayMenuFormatting.FormatProxyEnvCommand(
+                Dart.Core.SystemIntegration.ProxyEnvShell.Cmd, 10808));
+        Assert.Equal(
+            "export http_proxy=http://127.0.0.1:9090 https_proxy=http://127.0.0.1:9090 all_proxy=socks5://127.0.0.1:9090",
+            Dart.Core.SystemIntegration.TrayMenuFormatting.FormatProxyEnvCommand(
+                Dart.Core.SystemIntegration.ProxyEnvShell.Bash, 9090));
+
+        // Invalid ports fall back to DefaultMixedPort (7890)
+        Assert.Contains("127.0.0.1:7890", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatProxyEnvCommand(
+            Dart.Core.SystemIntegration.ProxyEnvShell.PowerShell, 0));
+        Assert.Contains("127.0.0.1:7890", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatProxyEnvCommand(
+            Dart.Core.SystemIntegration.ProxyEnvShell.Bash, 70000));
+    }
+
+    [Fact]
+    public void TrayMenuFormatting_EscapeAndLabels_EscapesWin32MnemonicsAndFormatsDelay()
+    {
+        Assert.Equal("", Dart.Core.SystemIntegration.TrayMenuFormatting.EscapeMenuText(null));
+        Assert.Equal("", Dart.Core.SystemIntegration.TrayMenuFormatting.EscapeMenuText(""));
+        Assert.Equal("AT&&T && Co.", Dart.Core.SystemIntegration.TrayMenuFormatting.EscapeMenuText("AT&T & Co."));
+        Assert.Equal("HK&&SG-01 (42 ms)", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatNodeMenuLabel("HK&SG-01", 42));
+        Assert.Equal("HK&&SG-01", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatNodeMenuLabel("HK&SG-01", null));
+        Assert.Equal("HK&&SG-01", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatNodeMenuLabel("HK&SG-01", 0));
+        Assert.Equal("More Nodes... (+12)", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatMoreNodesLabel("More Nodes...", 12));
+        Assert.Equal("More Nodes...", Dart.Core.SystemIntegration.TrayMenuFormatting.FormatMoreNodesLabel("More Nodes...", 0));
+    }
+
+    [Fact]
+    public void TrayMenuFormatting_PlanCappedItems_CapsLongListsAndRetainsSelectedItem()
+    {
+        var nodes = Enumerable.Range(1, 30).Select(i => $"Node-{i:00}").ToList();
+
+        // Under cap
+        var small = Dart.Core.SystemIntegration.TrayMenuFormatting.PlanCappedItems(nodes.Take(5).ToList(), maxItems: 10);
+        Assert.Equal(5, small.Visible.Count);
+        Assert.Equal(0, small.OverflowCount);
+
+        // Over cap without selection
+        var capped = Dart.Core.SystemIntegration.TrayMenuFormatting.PlanCappedItems(nodes, maxItems: 10);
+        Assert.Equal(10, capped.Visible.Count);
+        Assert.Equal(20, capped.OverflowCount);
+        Assert.Equal("Node-01", capped.Visible[0]);
+        Assert.Equal("Node-10", capped.Visible[^1]);
+
+        // Over cap with selected item beyond cap -> selected item is kept visible
+        var withSelected = Dart.Core.SystemIntegration.TrayMenuFormatting.PlanCappedItems(
+            nodes, maxItems: 10, isSelected: static n => n == "Node-27");
+        Assert.Equal(10, withSelected.Visible.Count);
+        Assert.Equal(20, withSelected.OverflowCount);
+        Assert.Contains("Node-27", withSelected.Visible);
+        Assert.Equal("Node-09", withSelected.Visible[8]);
+        Assert.Equal("Node-27", withSelected.Visible[9]);
+
+        // Zero cap returns empty with full overflow
+        var zero = Dart.Core.SystemIntegration.TrayMenuFormatting.PlanCappedItems(nodes, maxItems: 0);
+        Assert.Empty(zero.Visible);
+        Assert.Equal(30, zero.OverflowCount);
+    }
+
+    [Fact]
+    public void I18n_NewTrayKeys_HaveExpectedChineseAndEnglishTranslations()
+    {
+        string[] trayKeys =
+        [
+            "tray.tunMode",
+            "tray.profiles",
+            "tray.localNodes",
+            "tray.noProfile",
+            "tray.outbound",
+            "tray.moreNodes",
+            "tray.copyProxyEnv",
+            "tray.copiedPowerShell",
+            "tray.copiedCmd",
+            "tray.copiedBash"
+        ];
+
+        foreach (var key in trayKeys)
+        {
+            var zh = I18n.T(key, "zh");
+            var en = I18n.T(key, "en");
+            Assert.False(string.IsNullOrWhiteSpace(zh), $"Missing zh translation for '{key}'");
+            Assert.False(string.IsNullOrWhiteSpace(en), $"Missing en translation for '{key}'");
+            Assert.NotEqual(key, zh);
+            Assert.NotEqual(key, en);
+            Assert.NotEqual(zh, en);
+        }
+    }
+
+    [Fact]
+    public async Task LogWindowPlanner_FormatEntriesForExport_RedactsSensitiveTokensAndHandlesEmpty()
+    {
+        Assert.Equal(string.Empty, LogWindowPlanner.FormatEntriesForExport([]));
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-log-export-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            using var ctrl = new DartController(tempRoot, bundledBinDirectory: Path.Combine(tempRoot, "empty-bin"));
+            const string yaml = """
+                proxies:
+                  - name: Secret-Node
+                    type: ss
+                    server: secret-host.example.com
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: super-secret-password-999
+                rules:
+                  - MATCH,DIRECT
+                """;
+            await ctrl.AddSubscriptionAsync("ExportRedactionSub", yaml);
+
+            var ts = new DateTimeOffset(2026, 6, 15, 9, 30, 45, TimeSpan.Zero);
+            var entries = new List<LogEntry>
+            {
+                new() { Sequence = 1, Timestamp = ts, Level = "info", Line = $"connecting with password=super-secret-password-999 api={ctrl.Core.ClashApiSecret}" },
+                new() { Sequence = 2, Timestamp = ts.AddSeconds(5), Level = "error", Line = "dial failed on secret-host.example.com" }
+            };
+
+            var exported = LogWindowPlanner.FormatEntriesForExport(entries, ctrl.Toolbox.RedactForExport);
+            var lines = exported.Split(["\r\n", "\n"], StringSplitOptions.None);
+            Assert.Equal(2, lines.Length);
+            Assert.StartsWith("[2026-06-15 09:30:45] [INFO] ", lines[0], StringComparison.Ordinal);
+            Assert.StartsWith("[2026-06-15 09:30:50] [ERROR] ", lines[1], StringComparison.Ordinal);
+            Assert.DoesNotContain("super-secret-password-999", exported, StringComparison.Ordinal);
+            Assert.DoesNotContain(ctrl.Core.ClashApiSecret, exported, StringComparison.Ordinal);
+            Assert.Contains("<redacted>", exported, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public void AppStore_CustomNodeMutationsAndSnapshotRestore_AdvanceVersionCounters()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-custom-ver-{Guid.NewGuid():N}");
@@ -2092,6 +2493,74 @@ public sealed class UiLogicAndRegressionTests
         {
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void BackgroundNotificationRouter_FallsBackToTrayBalloonTruncatesAndFormatsWarningTooltip()
+    {
+        var winRtCalls = 0;
+        var balloonCalls = new List<(string Title, string Message, bool IsError, string Tab)>();
+
+        // 1. Respects Notifications = false
+        var suppressed = BackgroundNotificationRouter.TryDeliver(
+            notificationsEnabled: false,
+            title: "Dart Network Alert",
+            message: "Startup failed",
+            isError: true,
+            targetTab: "logs",
+            tryWinRt: (_, _, _) => { winRtCalls++; return true; },
+            tryTrayBalloon: (t, m, err, tab) => { balloonCalls.Add((t, m, err, tab)); return true; });
+        Assert.False(suppressed);
+        Assert.Equal(0, winRtCalls);
+        Assert.Empty(balloonCalls);
+
+        // 2. When WinRT is unregistered (returns false), falls back to tray balloon and truncates to 63 / 255 chars
+        var longTitle = new string('T', 90);
+        var longMessage = new string('M', 310);
+        var deliveredFallback = BackgroundNotificationRouter.TryDeliver(
+            notificationsEnabled: true,
+            title: longTitle,
+            message: longMessage,
+            isError: true,
+            targetTab: "logs",
+            tryWinRt: (_, _, _) => { winRtCalls++; return false; },
+            tryTrayBalloon: (t, m, err, tab) => { balloonCalls.Add((t, m, err, tab)); return true; });
+        Assert.True(deliveredFallback);
+        Assert.Equal(1, winRtCalls);
+        var b = Assert.Single(balloonCalls);
+        Assert.Equal(BackgroundNotificationRouter.MaxWin32BalloonTitleLength, b.Title.Length);
+        Assert.Equal(BackgroundNotificationRouter.MaxWin32BalloonMessageLength, b.Message.Length);
+        Assert.EndsWith("…", b.Title, StringComparison.Ordinal);
+        Assert.EndsWith("…", b.Message, StringComparison.Ordinal);
+        Assert.True(b.IsError);
+        Assert.Equal("logs", b.Tab);
+
+        // 3. When WinRT succeeds, does NOT invoke tray balloon fallback
+        balloonCalls.Clear();
+        var deliveredWinRt = BackgroundNotificationRouter.TryDeliver(
+            notificationsEnabled: true,
+            title: "Dart",
+            message: "TUN skipped",
+            isError: false,
+            targetTab: "dashboard",
+            tryWinRt: (_, _, _) => { winRtCalls++; return true; },
+            tryTrayBalloon: (t, m, err, tab) => { balloonCalls.Add((t, m, err, tab)); return true; });
+        Assert.True(deliveredWinRt);
+        Assert.Equal(2, winRtCalls);
+        Assert.Empty(balloonCalls);
+
+        // 4. Tray stopped tooltip reflects localized startup issues and resets when cleared
+        Assert.Equal(AppConstants.AppName, BackgroundNotificationRouter.FormatTrayStoppedTooltip(StartupIssueKind.None, "en"));
+        var tunTipEn = BackgroundNotificationRouter.FormatTrayStoppedTooltip(StartupIssueKind.TunAutoResumeSkipped, "en");
+        Assert.Contains("TUN auto-resume requires authorization", tunTipEn, StringComparison.Ordinal);
+        Assert.True(tunTipEn.Length <= BackgroundNotificationRouter.MaxWin32TooltipLength);
+
+        var coreTipZh = BackgroundNotificationRouter.FormatTrayStoppedTooltip(StartupIssueKind.CoreStartFailed, "zh");
+        Assert.Contains("内核自动启动失败", coreTipZh, StringComparison.Ordinal);
+        Assert.True(coreTipZh.Length <= BackgroundNotificationRouter.MaxWin32TooltipLength);
+
+        var initTipEn = BackgroundNotificationRouter.FormatTrayStoppedTooltip(StartupIssueKind.InitializationFailed, "en");
+        Assert.Contains("Startup initialization failed", initTipEn, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -2338,5 +2807,320 @@ public sealed class UiLogicAndRegressionTests
         Assert.DoesNotContain("LoadAuthoritativeLiveRulesAsync(", refreshBody[renderStoreIdx..], StringComparison.Ordinal);
         Assert.Contains("LiveRuleLoader.ShouldLoadAuthoritativeLiveRules(_activeSubTab)", refreshBody, StringComparison.Ordinal);
         Assert.Contains("_liveWork.Cancel()", refreshBody, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CountVectorOps_ApplyTailDelta_EmitsIncrementalTailNotificationsAndCachesBoxedIndices()
+    {
+        var count = 10;
+        var events = new List<(string Action, int Index, int CountAtEvent)>();
+
+        // Stable count emits nothing
+        Assert.False(CountVectorOps.ApplyTailDelta(ref count, 10, i => events.Add(("add", i, count)), i => events.Add(("remove", i, count))));
+        Assert.Empty(events);
+
+        // Grow 10 -> 13 emits tail Adds at 10, 11, 12
+        Assert.True(CountVectorOps.ApplyTailDelta(ref count, 13, i => events.Add(("add", i, count)), i => events.Add(("remove", i, count))));
+        Assert.Equal(13, count);
+        Assert.Equal(3, events.Count);
+        Assert.Equal(("add", 10, 11), events[0]);
+        Assert.Equal(("add", 11, 12), events[1]);
+        Assert.Equal(("add", 12, 13), events[2]);
+
+        // Shrink 13 -> 9 emits tail Removes at 12, 11, 10, 9
+        events.Clear();
+        Assert.True(CountVectorOps.ApplyTailDelta(ref count, 9, i => events.Add(("add", i, count)), i => events.Add(("remove", i, count))));
+        Assert.Equal(9, count);
+        Assert.Equal(4, events.Count);
+        Assert.Equal(("remove", 12, 12), events[0]);
+        Assert.Equal(("remove", 11, 11), events[1]);
+        Assert.Equal(("remove", 10, 10), events[2]);
+        Assert.Equal(("remove", 9, 9), events[3]);
+
+        // Cached index boxing
+        Assert.Equal(0, CountVectorOps.BoxIndex(0));
+        Assert.Equal(8, CountVectorOps.BoxIndex(8));
+        Assert.Same(CountVectorOps.BoxIndex(5), CountVectorOps.BoxIndex(5));
+    }
+
+    [Fact]
+    public void RealizedElementTracker_TracksLifecycleAndBindsOnlyRealizedInRange()
+    {
+        var tracker = new RealizedElementTracker<object>();
+        var rows = Enumerable.Range(0, 15).Select(_ => new object()).ToArray();
+        for (var i = 0; i < rows.Length; i++)
+            tracker.OnPrepared(rows[i], i + 20);
+
+        Assert.Equal(15, tracker.RealizedCount);
+
+        // Move index of row[0] and clear row[1] and row[2]
+        tracker.OnIndexChanged(rows[0], 5);
+        tracker.OnClearing(rows[1]);
+        tracker.OnClearing(rows[2]);
+        Assert.Equal(13, tracker.RealizedCount);
+
+        var bound = new List<(object El, int Index)>();
+        var countBound = tracker.BindRealizedInRange(300, (el, idx) => bound.Add((el, idx)));
+        Assert.Equal(13, countBound);
+        Assert.Equal(13, bound.Count);
+        Assert.Contains((rows[0], 5), bound);
+        Assert.DoesNotContain(bound, b => ReferenceEquals(b.El, rows[1]) || ReferenceEquals(b.El, rows[2]));
+
+        // Shrink count to 25: only indices < 25 should be bound
+        bound.Clear();
+        var shrunkBound = tracker.BindRealizedInRange(25, (el, idx) => bound.Add((el, idx)));
+        Assert.Equal(bound.Count, shrunkBound);
+        Assert.All(bound, b => Assert.True(b.Index < 25));
+        Assert.Contains((rows[0], 5), bound);
+        Assert.DoesNotContain(bound, b => b.Index >= 25);
+
+        tracker.Clear();
+        Assert.Equal(0, tracker.RealizedCount);
+    }
+
+    [Fact]
+    public void ConnectionAnalytics_ProjectSnapshot_MatchesDirectFilterSortCountAndAggregate()
+    {
+        var nowUtc = new DateTimeOffset(2026, 12, 27, 8, 0, 0, TimeSpan.Zero);
+        var active = new List<ConnectionItem>(60);
+        var closed = new List<ConnectionItem>(30);
+        for (var i = 0; i < 60; i++)
+        {
+            active.Add(new ConnectionItem
+            {
+                Id = $"live-{i}",
+                Start = nowUtc.AddSeconds(-(i * 3 + 5)).ToString("O"),
+                Download = 10_000L * (i + 1),
+                Upload = 2_000L * (i + 1),
+                DownloadRate = (i % 7) * 4096L,
+                UploadRate = (i % 5) * 1024L,
+                Rule = i % 3 == 0 ? "DOMAIN-SUFFIX" : "IP-CIDR",
+                RulePayload = $"svc{i % 10}.example.com",
+                Chains = i % 4 == 0 ? ["DIRECT"] : [$"HK-0{(i % 3) + 1}", "Proxy"],
+                Metadata = new ConnectionMetadata
+                {
+                    Network = i % 4 == 0 ? "udp" : "tcp",
+                    Host = $"host{i % 15}.example.com",
+                    DestinationIp = $"198.51.100.{i + 1}",
+                    DestinationPort = "443",
+                    ProcessPath = $@"C:\Apps\worker{i % 6}.exe"
+                }
+            });
+        }
+        for (var i = 0; i < 30; i++)
+        {
+            closed.Add(new ConnectionItem
+            {
+                Id = $"closed-{i}",
+                Start = nowUtc.AddSeconds(-(i * 10 + 120)).ToString("O"),
+                ClosedAtUnixMs = nowUtc.AddSeconds(-(i + 1)).ToUnixTimeMilliseconds(),
+                Download = 50_000L * (i + 1),
+                Upload = 5_000L * (i + 1),
+                Rule = "DOMAIN-SUFFIX",
+                RulePayload = $"old{i % 5}.example.com",
+                Chains = ["JP-01", "Proxy"],
+                Metadata = new ConnectionMetadata
+                {
+                    Network = i % 3 == 0 ? "udp" : "tcp",
+                    Host = $"old{i % 5}.example.com",
+                    DestinationIp = $"203.0.113.{i + 1}",
+                    DestinationPort = "443",
+                    ProcessPath = $@"C:\Apps\old{i % 3}.exe"
+                }
+            });
+        }
+        var snap = new ConnectionSnapshotView
+        {
+            Sequence = 42,
+            TotalConnections = active.Count,
+            Rows = active,
+            ClosedRows = closed
+        };
+
+        // 1. Live mode with filter + sort
+        var liveReq = new ConnectionProjectionRequest("live", "example", "tcp", "proxy", "", "downRate", true, "outbound", true);
+        var liveProj = ConnectionAnalytics.ProjectSnapshot(snap, liveReq, nowUtc);
+        var expectedLiveFiltered = active.Where(r => ConnectionAnalytics.MatchesFilters(r, "example", "tcp", "proxy", "")).ToList();
+        var expectedLiveSorted = ConnectionAnalytics.SortConnections(expectedLiveFiltered, "downRate", true, nowUtc);
+        Assert.Equal(expectedLiveSorted.Select(static c => c.Id), liveProj.Rows.Select(static c => c.Id));
+        Assert.Equal(expectedLiveSorted.Count, liveProj.MatchedCount);
+        Assert.Equal(expectedLiveSorted.Count, liveProj.TcpCount);
+        Assert.Equal(0, liveProj.UdpCount);
+
+        // 2. Closed mode maps downRate -> downTotal
+        var closedReq = new ConnectionProjectionRequest("closed", "", "", "", "", "downRate", true, "outbound", true);
+        var closedProj = ConnectionAnalytics.ProjectSnapshot(snap, closedReq, nowUtc);
+        var expectedClosed = ConnectionAnalytics.SortConnections(closed, "downTotal", true, nowUtc);
+        Assert.Equal(expectedClosed.Select(static c => c.Id), closedProj.Rows.Select(static c => c.Id));
+        var expectedClosedTcp = expectedClosed.Count(static c => string.Equals(c.Metadata.Network, "tcp", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(expectedClosedTcp, closedProj.TcpCount);
+        Assert.Equal(expectedClosed.Count - expectedClosedTcp, closedProj.UdpCount);
+
+        // 3. Stats mode matches AggregateWithCounts
+        var statsReq = new ConnectionProjectionRequest("stats", "example", "", "", "", "time", true, "process", true);
+        var statsProj = ConnectionAnalytics.ProjectSnapshot(snap, statsReq, nowUtc);
+        var (expGroups, expMatched, expTcp, expUdp) = ConnectionAnalytics.AggregateWithCounts(
+            active, closed, true, "process", "example", "", "", "");
+        Assert.Equal(expMatched, statsProj.MatchedCount);
+        Assert.Equal(expTcp, statsProj.TcpCount);
+        Assert.Equal(expUdp, statsProj.UdpCount);
+        Assert.Equal(expGroups.Select(static g => (g.Key, g.ConnectionCount, g.Download, g.Upload)),
+            statsProj.Groups.Select(static g => (g.Key, g.ConnectionCount, g.Download, g.Upload)));
+
+        // 4. Filter signature parity check via record struct equality
+        var modifiedReq = liveReq with { Query = "other" };
+        Assert.NotEqual(liveReq, modifiedReq);
+        Assert.Equal(liveReq, liveReq with { });
+    }
+
+    [Fact]
+    public async Task CoreStartReadiness_ReflectsBinaryAndActiveProfileCombinations()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-readiness-{Guid.NewGuid():N}");
+        var dataDir = Path.Combine(tempRoot, "data");
+        var binDir = Path.Combine(tempRoot, "bin");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(binDir);
+        try
+        {
+            using var ctrl = new DartController(dataDir, binDir);
+
+            // 1. Fresh install: missing Fletch binary + zero profiles/nodes
+            var r0 = ctrl.GetStartReadiness(bypassBinaryCache: true);
+            Assert.False(r0.CoreInstalled);
+            Assert.False(r0.HasActiveProfile);
+            Assert.False(r0.HasSubscriptions);
+            Assert.False(r0.HasEnabledCustomNodes);
+            Assert.False(r0.IsReady);
+
+            // 2. Add a subscription while Fletch binary is still missing
+            const string yaml = """
+                proxies:
+                  - name: ReadyNode
+                    type: ss
+                    server: 1.2.3.4
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: secret
+                """;
+            var sub = await ctrl.AddSubscriptionAsync("ReadySub", yaml);
+            var r1 = ctrl.GetStartReadiness(bypassBinaryCache: true);
+            Assert.False(r1.CoreInstalled);
+            Assert.True(r1.HasActiveProfile);
+            Assert.True(r1.HasSubscriptions);
+            Assert.False(r1.HasEnabledCustomNodes);
+            Assert.False(r1.IsReady);
+
+            // 3. Install Fletch binary -> now ready
+            Directory.CreateDirectory(ctrl.Core.FletchDirectory);
+            var fakeBin = Path.Combine(ctrl.Core.FletchDirectory, "fletch.exe");
+            await File.WriteAllBytesAsync(fakeBin, [0x4D, 0x5A]);
+            var r2 = ctrl.GetStartReadiness(bypassBinaryCache: true);
+            Assert.True(r2.CoreInstalled);
+            Assert.True(r2.HasActiveProfile);
+            Assert.True(r2.HasSubscriptions);
+            Assert.True(r2.IsReady);
+
+            // 4. Deactivate subscription -> binary present, subscription exists, but no active profile
+            await ctrl.DeactivateSubscriptionAsync();
+            var r3 = ctrl.GetStartReadiness(bypassBinaryCache: true);
+            Assert.True(r3.CoreInstalled);
+            Assert.False(r3.HasActiveProfile);
+            Assert.True(r3.HasSubscriptions);
+            Assert.False(r3.HasEnabledCustomNodes);
+            Assert.False(r3.IsReady);
+
+            // 5. Add an enabled local custom node -> ready without active subscription
+            await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+            {
+                Id = "local-1",
+                Enabled = true,
+                Node = new ProxyNode
+                {
+                    Name = "LocalSocks",
+                    Type = "socks5",
+                    Server = "127.0.0.1",
+                    Port = 1080
+                }
+            });
+            var r4 = ctrl.GetStartReadiness(bypassBinaryCache: true);
+            Assert.True(r4.CoreInstalled);
+            Assert.True(r4.HasActiveProfile);
+            Assert.True(r4.HasEnabledCustomNodes);
+            Assert.True(r4.IsReady);
+
+            Assert.NotNull(sub);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task AddSubscriptionAsync_AutoStartIfReady_StartsCoreOnlyWhenRequestedAndReady()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-autostart-{Guid.NewGuid():N}");
+        var dataDir = Path.Combine(tempRoot, "data");
+        var binDir = Path.Combine(tempRoot, "bin");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(binDir);
+        try
+        {
+            var store = new AppStore(dataDir);
+            var history = new ProfileHistoryStore(store.RootDirectory);
+            var tx = new TransactionJournal(store.RootDirectory);
+            var recovery = new RecoveryCoordinator(tx);
+            using var core = new CoreManager(store, binDir);
+            using var api = new ClashApiClient();
+            var conns = new ConnectionSnapshotService(api);
+            var sysProxy = new SystemProxyService(store);
+            var ops = new OperationCoordinator();
+            var tracker = new ConfigApplyTracker(ConfigApplyTracker.CaptureInitialDesiredSnapshot(store));
+            var runtime = new RuntimeService(core, api, sysProxy, conns, ops, tracker, new RuntimeServiceHooks(), store);
+            var activation = new ProfileActivationService(store, core, tx, recovery, runtime, tracker);
+
+            var startCalls = 0;
+            var subSvc = new SubscriptionNodeService(
+                store, history, tx, recovery, runtime, tracker,
+                new SubscriptionNodeServiceHooks
+                {
+                    StartCoreAsync = _ =>
+                    {
+                        Interlocked.Increment(ref startCalls);
+                        return Task.CompletedTask;
+                    }
+                },
+                core, activation);
+
+            const string yaml = """
+                proxies:
+                  - name: AutoStartNode
+                    type: ss
+                    server: 1.2.3.4
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: secret
+                """;
+
+            // 1. Missing binary + autoStartIfReady=true -> saves profile, does NOT start core
+            await subSvc.AddSubscriptionAsync("NoCoreSub", yaml, autoStartIfReady: true);
+            Assert.Equal(0, Volatile.Read(ref startCalls));
+
+            // 2. Binary present + autoStartIfReady=false -> does NOT start core
+            Directory.CreateDirectory(core.FletchDirectory);
+            await File.WriteAllBytesAsync(Path.Combine(core.FletchDirectory, "fletch.exe"), [0x4D, 0x5A]);
+            Assert.NotNull(core.ResolveBinaryPath(bypassCache: true));
+            await subSvc.AddSubscriptionAsync("ManualSub", yaml, autoStartIfReady: false);
+            Assert.Equal(0, Volatile.Read(ref startCalls));
+
+            // 3. Binary present + autoStartIfReady=true -> starts core automatically
+            await subSvc.AddSubscriptionAsync("AutoSub", yaml, autoStartIfReady: true);
+            Assert.Equal(1, Volatile.Read(ref startCalls));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
     }
 }

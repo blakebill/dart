@@ -32,7 +32,7 @@ public sealed partial class ToolsView : ShellPageBase {
         (_builtLang, _builtTheme, _builtCols) = (Lang, ThemeKey, _cols);
         _groupsRoot.Children.Clear();
         void Add(string key, Color accent, (string, string, string, string, Func<Task>)[] cards) =>
-            _groupsRoot.Children.Add(VStack(8, MakeSectionHeader(T(key)), BuildActionCardGrid(Ctrl, _cols, accent, Lang, cards)));
+            _groupsRoot.Children.Add(VStack(8, MakeSectionHeader(T(key)), BuildActionCardGrid(Ctrl, _cols, accent, Lang, cards, showBusy: true)));
         Add("tools.groupDiag", AccentBlue, [
             ("\uE9D2", "tools.diag", "Check proxy & egress IP", "检测代理服务与出口 IP", W(AD.ShowNetworkDiagnosticsDialogAsync)),
             ("\uE816", "tools.route", "Inspect matched rule & outbound", "查询域名或 IP 的命中规则与出站", D(AD.ShowRouteInspectorDialogAsync)),
@@ -40,15 +40,12 @@ public sealed partial class ToolsView : ShellPageBase {
         Add("tools.groupConfig", AccentTeal, [
             ("\uE9D9", "tools.config", "Preview generated config & validate", "预览运行配置并验证语法有效性",
                 D(AD.ShowConfigCheckerDialogAsync)),
-            ("\uE943", "tools.mainConfig", "Edit global parameters, sniffer, TUN & DNS YAML", "编辑全局参数、嗅探、TUN 与 DNS 主配置",
-                () => AD.ShowMainConfigEditorDialogAsync(XamlRoot, Ctrl)),
             ("\uE74E", "tools.backup", "Export or restore profiles", "导出全部配置与规则，或从备份恢复",
                 W(AD.ShowBackupRestoreDialogAsync)),
             ("\uE8B7", "tools.bundle", "Export a redacted diagnostic bundle", "导出已脱敏的系统诊断包以便排查",
                 ExportSupportBundleAsync)]);
         Add("tools.groupSys", StatusGreen, [
             ("\uE968", "tools.port", "Check proxy and API port usage", "检查本地代理与控制端口占用情况", D(AD.ShowPortInspectorDialogAsync)),
-            ("\uE8F1", "tools.geodata", "Manage routing databases & index", "查看与更新分流规则库及规则索引", D(AD.ShowGeoDataDialogAsync)),
             ("\uECAA", "tools.uwp", "Manage Store app exemptions", "管理 Microsoft Store 应用代理豁免", D(AD.ShowUwpLoopbackDialogAsync)),
             ("\uE756", "tools.mcp", "Configure dartctl CLI & AI MCP server", "配置 dartctl 命令行与 AI 助手 MCP 接口", D(AD.ShowCliMcpDialogAsync))]);
     }

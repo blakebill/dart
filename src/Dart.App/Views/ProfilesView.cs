@@ -32,9 +32,9 @@ public sealed partial class ProfilesView : ShellPageBase {
         _togglingNodeIds = new(StringComparer.Ordinal);
     private readonly BadgeSlot _listCountBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly StackPanel _localCardsStack = new() { Spacing = 6 }, _cardsStack = new() { Spacing = 6 };
-    private readonly StackPanel _remotePane = new() { Spacing = 8, AllowDrop = true, Background = TransparentBrush };
-    private Button _addLocalBtn = null!, _mainCfgBtn = null!;
-    private TextBlock _addLocalLabel = null!, _mainCfgLabel = null!, _addLabel = null!;
+    private readonly StackPanel _remotePane = new() { Spacing = 8 };
+    private Button _addLocalBtn = null!;
+    private TextBlock _addLocalLabel = null!, _addLabel = null!;
     private TextBox _nameInput = null!, _urlInput = null!;
     private Grid _addForm = null!;
     private StackPanel _formButtonsRow = null!;
@@ -63,18 +63,18 @@ public sealed partial class ProfilesView : ShellPageBase {
     protected override void BuildView() {
         static TransitionCollection RepoTrans() => AreAnimationsEnabled() ? new() { new RepositionThemeTransition() } : new();
         (_localCardsStack.ChildrenTransitions, _cardsStack.ChildrenTransitions) = (RepoTrans(), RepoTrans());
-        var (tabBar, _, syncTabBar) = CreateSelectorBar([("local", "\uE774"), ("remote", "\uE753")], "local",
+        var defaultToRemote = Ctrl.Store.ListCustomNodes().Count == 0 && Ctrl.Store.ListSubscriptions().Count == 0;
+        _activeSubTab = defaultToRemote ? "remote" : "local";
+        var (tabBar, _, syncTabBar) = CreateSelectorBar([("local", "\uE774"), ("remote", "\uE753")], _activeSubTab,
             (k, _) => SwitchSubTab(k, false));
         _syncTabBar = syncTabBar; Id(tabBar, "ProfilesSubTabBar");
         var pad = new Thickness(12, 0, 12, 0);
         Button Act(string g, string ak, out TextBlock lbl, bool accent = false) =>
             CreateActionButton(g, "", out lbl, out _, out _, accent: accent, accessKey: ak, bold: accent, fontSize: 13, padding: pad);
-        _mainCfgBtn = Id(Act("\uE943", "M", out _mainCfgLabel), "ProfilesMainConfigButton");
-        OnClickSafe(_mainCfgBtn, async () => { await AD.ShowMainConfigEditorDialogAsync(XamlRoot, Ctrl); Refresh(); });
         _addLocalBtn = Id(Act("\uE710", "N", out _addLocalLabel, true), "ProfilesAddLocalNodeButton");
         OnClickSafe(_addLocalBtn, async () => { if (await AD.ShowCustomNodeDialogAsync(XamlRoot, Ctrl)) Refresh(); });
         var (topHeader, applyHeaderW) = CreateReflowCommandHeader(
-            tabBar, _listCountBadge, HStack(8, _mainCfgBtn, _addLocalBtn), 680);
+            tabBar, _listCountBadge, _addLocalBtn, 680);
         OnWidth(applyHeaderW);
         TextBlock addTitle = MakeSectionHeader(""), addDesc = Txt(size: 12, subtle: true, wrap: true);
         var heroTop = Cols("Auto,*", 10, MakeIconChip("\uE8B7", AccentBlue, 32, 15, 6), VStack(2, addTitle, addDesc));
@@ -98,9 +98,6 @@ public sealed partial class ProfilesView : ShellPageBase {
             (_isAdding, _addLabel.Text) = (false, T("subs.addBtn"));
         };
         OnLoc((_, en) => {
-            _mainCfgLabel.Text = en ? "Main Config" : "主配置";
-            SetA11y(_mainCfgBtn, _mainCfgLabel.Text,
-                en ? "Edit Main Config YAML (Alt+M)" : "编辑主配置文件 config.yaml (Alt+M)");
             _addLocalLabel.Text = en ? "Add Node" : "添加节点";
             SetA11y(_addLocalBtn, _addLocalLabel.Text, en ? "Add local node (Alt+N)" : "添加本地节点 (Alt+N)");
             addTitle.Text = en ? "Import Remote Subscription" : "导入远程订阅";
@@ -116,10 +113,12 @@ public sealed partial class ProfilesView : ShellPageBase {
         _formButtonsRow = Align(HStack(8, pasteBtn, openFileBtn, addBtn), HAlign.Right);
         _addForm = new() { ColumnSpacing = 8, RowSpacing = 8, Children = { _nameInput, _urlInput, _formButtonsRow } };
         AddTo(_remotePane, MakePanel(VStack(8, heroTop, _addForm), new(14, 10, 14, 10), layer: true), _cardsStack);
-        _remotePane.DragOver += OnRootDragOver; _remotePane.Drop += OnRootDrop;
-        var (subTabFrame, nav) = CreateSubTabFrame(_localCardsStack, 0);
+        var (subTabFrame, nav) = CreateSubTabFrame(defaultToRemote ? _remotePane : _localCardsStack, defaultToRemote ? 1 : 0);
         _navigateSubTab = nav;
-        Content = VStack(8, MakePanel(topHeader, new(10, 4, 10, 4)), subTabFrame);
+        var root = VStack(8, MakePanel(topHeader, new(10, 4, 10, 4)), subTabFrame);
+        root.AllowDrop = true; root.Background = TransparentBrush;
+        root.DragOver += OnRootDragOver; root.Drop += OnRootDrop;
+        Content = root;
     }
 
     protected override void OnResponsiveWidthChanged(double width, bool force) {
@@ -152,10 +151,13 @@ public sealed partial class ProfilesView : ShellPageBase {
         } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { def.Complete(); }
         try {
             if (badStorage) Toast("Unsupported file dropped.", "不支持所拖放的项目类型。", true);
-            else if (paths is { Count: > 0 }) foreach (var p in paths) await ImportLocalFileAsync(p);
-            else if (!string.IsNullOrEmpty(text)) {
+            else if (paths is { Count: > 0 }) {
+                foreach (var p in paths) await ImportLocalFileAsync(p);
+                if (_activeSubTab != "remote") SwitchSubTab("remote", false);
+            } else if (!string.IsNullOrEmpty(text)) {
                 await Ctrl.AddSubscriptionAsync(_nameInput.Text, text);
-                _nameInput.Text = ""; Refresh();
+                _nameInput.Text = "";
+                if (_activeSubTab != "remote") SwitchSubTab("remote", false); else Refresh();
             }
         } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { _isDropping = false; }
     }
@@ -185,7 +187,7 @@ public sealed partial class ProfilesView : ShellPageBase {
         hc.Add(HashCode.Combine(lang, ThemeKey, activeId));
         foreach (var s in subs) {
             hc.Add(HashCode.Combine(s.Id, s.Name, s.Url, s.NodeCount, s.ProviderCount, s.AutoUpdateMinutes, s.UpdatedAt, s.CanRollback));
-            hc.Add(HashCode.Combine(s.MetadataRevision, s.ContentRevision, s.UpdateViaProxy, s.ConfigHash, _updatingSubIds.Contains(s.Id), !string.IsNullOrWhiteSpace(s.OverrideYaml)));
+            hc.Add(HashCode.Combine(s.MetadataRevision, s.ContentRevision, s.UpdateViaProxy, s.ConfigHash, _updatingSubIds.Contains(s.Id), !string.IsNullOrWhiteSpace(s.OverrideYaml), s.WebPageUrl));
             hc.Add(HashCode.Combine(s.UserInfo?.Upload, s.UserInfo?.Download, s.UserInfo?.Total, s.UserInfo?.Expire));
         }
         SyncStaticList(_cardsStack, subs, hc.ToHashCode(), ref _lastCardsHash,
@@ -207,9 +209,9 @@ public sealed partial class ProfilesView : ShellPageBase {
         var quota = total > 0 ? $"  ·  {I18n.FormatBytes(used)} / {I18n.FormatBytes(total)}" : "";
         var mid = VCenter(4, titleRow, Txt($"{(en ? "Updated " : "更新于 ")}{FormatUnixLocal(sub.UpdatedAt)}{quota}", 12,
             subtle: true, ellipsis: true), track);
-        Button actionBtn = isActive
-            ? MakeBtn(I18n.T("subs.disable", lang), 13, minWidth: 76, padding: new(14, 0, 14, 0))
-            : MakeBtn(I18n.T("subs.enable", lang), 13, accent: true, minWidth: 76, padding: new(14, 0, 14, 0));
+        var actionBtn = CreateActionButton(null, I18n.T(isActive ? "subs.disable" : "subs.enable", lang),
+            out _, out var actionRing, out _, withRing: true, accent: !isActive, fontSize: 13, padding: new(14, 0, 14, 0));
+        actionBtn.MinWidth = 76;
         OnClickSafe(actionBtn, async () => {
             if (!isActive) {
                 await Ctrl.ActivateSubscriptionAsync(subId); Refresh();
@@ -221,7 +223,19 @@ public sealed partial class ProfilesView : ShellPageBase {
                            : "Subscription disabled and core stopped.",
                   hadLocal ? "已停用远程订阅，当前仅使用本地节点与内置规则。"
                            : "已停用远程订阅（当前无启用的本地节点，已停止内核）。");
-        });
+        }, ring: actionRing);
+        var webPageUrl = sub.WebPageUrl;
+        var hasWebPage = !string.IsNullOrWhiteSpace(webPageUrl);
+        var openPageLabel = hasWebPage ? I18n.T("subs.openPage", lang) : "";
+        Button? openPageBtn = null;
+        if (hasWebPage) {
+            openPageBtn = MakeBtn(padding: new(8, 0, 8, 0));
+            openPageBtn.Height = 32;
+            openPageBtn.MinHeight = 32;
+            openPageBtn.Content = FluentIcon("\uE8A7", 13);
+            SetA11y(openPageBtn, $"{openPageLabel} {sub.Name}", openPageLabel);
+            openPageBtn.Click += (_, _) => TryOpenShellTarget(webPageUrl);
+        }
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight,
             MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl, async () => {
                 if (Ctrl.Store.GetSubscriptionMetadata(subId) is not { } latest) { Refresh(); return; }
@@ -235,6 +249,7 @@ public sealed partial class ProfilesView : ShellPageBase {
                 if (Ctrl.Store.GetSubscriptionMetadata(subId) == null) { Refresh(); return; }
                 if (await AD.ShowProfileOverrideEditorDialogAsync(XamlRoot, Ctrl, subId)) Refresh();
             }),
+            hasWebPage ? MakeMenuItem(openPageLabel, "\uE8A7", () => TryOpenShellTarget(webPageUrl)) : null,
             sub.CanRollback ? MakeAsyncMenuItem(I18n.T("subs.rollback", lang), "\uE7A7", Ctrl, async () => {
                 if (Ctrl.Store.GetSubscriptionMetadata(subId) is not { } latest) { Refresh(); return; }
                 var ok = await AD.ShowDeleteConfirmDialogAsync(XamlRoot,
@@ -263,7 +278,7 @@ public sealed partial class ProfilesView : ShellPageBase {
         };
         SetName(splitBtn, $"{splitLbl} {sub.Name}");
         splitBtn.Click += async (_, _) => await OnSubscriptionPrimaryActionAsync(subId, splitBtn, updRing, updIcon);
-        var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(8, actionBtn, splitBtn)), new(12, 8, 12, 8));
+        var card = MakePanel(Cols("Auto,*,Auto", 12, chip, mid, HStack(8, openPageBtn, actionBtn, splitBtn)), new(12, 8, 12, 8));
         if (isActive) {
             (card.Background, card.BorderBrush) = (SelectedSurfaceBrush(), SelectedBorderBrush());
             if (IsHighContrast) card.BorderThickness = new(2);

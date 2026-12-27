@@ -143,13 +143,26 @@ internal static class UiSelfTestRunner {
                         }
                         await RunSubsDialogAndRawEditorProbesAsync(win, dlgRoot, metrics); break;
                     case "rules" when win.CurrentShellPage is RulesView rv:
-                        VerifyTopHeaderCentered(rv, "rules", metrics); rv.TriggerLiveSubTabSwitchSyncForTest();
+                        VerifyTopHeaderCentered(rv, "rules", metrics);
+                        Require(rv.AuthoritativeLiveLoadCountForTest == 0,
+                            $"Expected 0 authoritative live rule loads on initial local sub-tab, got {rv.AuthoritativeLiveLoadCountForTest}");
+                        rv.TriggerLiveSubTabSwitchSyncForTest();
                         Require(rv.RealizedLiveRuleRowCountForTest > 0,
                             $"Expected Effective Rules rows on Frame 0, got {rv.RealizedLiveRuleRowCountForTest}");
                         await WaitUiSettleAsync(dq);
-                        foreach (var sub in (ReadOnlySpan<string>)["remote", "live", "local"]) {
-                            await rv.SelectSubTabForTestAsync(sub); await WaitUiSettleAsync(dq);
-                        }
+                        Require(rv.AuthoritativeLiveLoadCountForTest > 0,
+                            $"Expected authoritative live rule load after switching to live sub-tab, got {rv.AuthoritativeLiveLoadCountForTest}");
+                        var loadsBeforeRemote = rv.AuthoritativeLiveLoadCountForTest;
+                        await rv.SelectSubTabForTestAsync("remote"); await WaitUiSettleAsync(dq);
+                        Require(rv.AuthoritativeLiveLoadCountForTest == loadsBeforeRemote,
+                            $"Expected 0 live rule loads on remote sub-tab switch (before={loadsBeforeRemote}, after={rv.AuthoritativeLiveLoadCountForTest})");
+                        await rv.SelectSubTabForTestAsync("live"); await WaitUiSettleAsync(dq);
+                        Require(rv.AuthoritativeLiveLoadCountForTest > loadsBeforeRemote,
+                            $"Expected live rule load on live sub-tab refresh (before={loadsBeforeRemote}, after={rv.AuthoritativeLiveLoadCountForTest})");
+                        var loadsBeforeLocal = rv.AuthoritativeLiveLoadCountForTest;
+                        await rv.SelectSubTabForTestAsync("local"); await WaitUiSettleAsync(dq);
+                        Require(rv.AuthoritativeLiveLoadCountForTest == loadsBeforeLocal,
+                            $"Expected 0 live rule loads on local sub-tab switch (before={loadsBeforeLocal}, after={rv.AuthoritativeLiveLoadCountForTest})");
                         break;
                     case "conns" when win.CurrentShellPage is ConnectionsView cv:
                         await cv.ExerciseSubTabRecyclingForTestAsync(() => WaitUiSettleAsync(dq)); break;

@@ -2003,4 +2003,205 @@ public sealed class UiLogicAndRegressionTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void LiveRuleLoader_ShouldLoadAuthoritativeLiveRules_OnlyForLiveSubTab()
+    {
+        Assert.True(LiveRuleLoader.ShouldLoadAuthoritativeLiveRules("live"));
+        Assert.False(LiveRuleLoader.ShouldLoadAuthoritativeLiveRules("local"));
+        Assert.False(LiveRuleLoader.ShouldLoadAuthoritativeLiveRules("remote"));
+        Assert.False(LiveRuleLoader.ShouldLoadAuthoritativeLiveRules(""));
+        Assert.False(LiveRuleLoader.ShouldLoadAuthoritativeLiveRules(null));
+    }
+
+    [Fact]
+    public void LiveRuleLoader_LoadAuthoritativeAsync_RunningCore_LoadsAndParsesOffCallerThread()
+    {
+        var callerThreadId = -1;
+        var apiThreadId = -1;
+        var apiCalls = 0;
+        var fallbackCalls = 0;
+
+        (List<RuleDisplayItem> Items, bool IsLive) result = default;
+        Exception? failure = null;
+
+        var uiThread = new Thread(() =>
+        {
+            try
+            {
+                callerThreadId = Environment.CurrentManagedThreadId;
+                result = LiveRuleLoader.LoadAuthoritativeAsync(
+                    isCoreRunning: true,
+                    getLiveRulesAsync: ct =>
+                    {
+                        Interlocked.Increment(ref apiCalls);
+                        Volatile.Write(ref apiThreadId, Environment.CurrentManagedThreadId);
+                        return Task.FromResult(new List<ClashRuleItem>
+                        {
+                            new() { Type = "domain-suffix", Payload = "example.com", Proxy = "DIRECT" },
+                            new() { Type = "match", Payload = "", Proxy = "REJECT" },
+                            new() { Type = "ip-cidr", Payload = "10.0.0.0/8", Proxy = "🚀 Proxy" }
+                        });
+                    },
+                    buildCurrentConfigAsync: () =>
+                    {
+                        Interlocked.Increment(ref fallbackCalls);
+                        throw new InvalidOperationException("Fallback should not run when live rules succeed.");
+                    }).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        })
+        { IsBackground = true };
+
+        uiThread.Start();
+        uiThread.Join();
+
+        Assert.Null(failure);
+        Assert.True(result.IsLive);
+        Assert.Equal(1, apiCalls);
+        Assert.Equal(0, fallbackCalls);
+        Assert.NotEqual(callerThreadId, apiThreadId);
+        Assert.Equal(3, result.Items.Count);
+        Assert.Equal("DOMAIN-SUFFIX", result.Items[0].TypeUpper);
+        Assert.Equal((byte)1, result.Items[0].CategoryId);
+        Assert.Equal((byte)2, result.Items[1].CategoryId);
+        Assert.Equal((byte)0, result.Items[2].CategoryId);
+    }
+
+    [Fact]
+    public void LiveRuleLoader_LoadAuthoritativeAsync_StoppedCore_RunsFallbackConfigBuildOffUiThread()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-live-rule-bg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var ctrl = new DartController(tempDir);
+            var subRules = Enumerable.Range(0, 200)
+                .Select(i => $"DOMAIN-SUFFIX,rule-{i:D3}.example.com,🚀 Proxy")
+                .ToList();
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = "sub-bg",
+                Name = "Stopped Core Fallback Sub",
+                Format = "clash",
+                Nodes =
+                [
+                    new ProxyNode { Name = "Node-1", Type = "ss", Server = "1.2.3.4", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }
+                ],
+                ClashRules = subRules
+            }, makeActiveIfNone: true);
+
+            var callerThreadId = -1;
+            var fallbackThreadId = -1;
+            var fallbackWasThreadPool = false;
+            var apiCalls = 0;
+            var fallbackCalls = 0;
+            (List<RuleDisplayItem> Items, bool IsLive) result = default;
+            Exception? failure = null;
+
+            var uiThread = new Thread(() =>
+            {
+                try
+                {
+                    callerThreadId = Environment.CurrentManagedThreadId;
+                    result = LiveRuleLoader.LoadAuthoritativeAsync(
+                        isCoreRunning: false,
+                        getLiveRulesAsync: _ =>
+                        {
+                            Interlocked.Increment(ref apiCalls);
+                            return Task.FromResult(new List<ClashRuleItem>());
+                        },
+                        buildCurrentConfigAsync: () =>
+                        {
+                            Interlocked.Increment(ref fallbackCalls);
+                            Volatile.Write(ref fallbackThreadId, Environment.CurrentManagedThreadId);
+                            Volatile.Write(ref fallbackWasThreadPool, Thread.CurrentThread.IsThreadPoolThread);
+                            return ctrl.BuildCurrentConfigInternalAsync();
+                        }).GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            })
+            { IsBackground = true };
+
+            uiThread.Start();
+            uiThread.Join();
+
+            Assert.Null(failure);
+            Assert.False(result.IsLive);
+            Assert.Equal(0, apiCalls);
+            Assert.Equal(1, fallbackCalls);
+            Assert.NotEqual(callerThreadId, fallbackThreadId);
+            Assert.True(fallbackWasThreadPool, "Expected fallback BuildCurrentConfigInternalAsync to execute on a thread-pool thread.");
+            Assert.True(result.Items.Count >= subRules.Count, $"Expected at least {subRules.Count} parsed rules, got {result.Items.Count}.");
+            Assert.Contains(result.Items, r => r.Payload == "rule-000.example.com" && r.TypeUpper == "DOMAIN-SUFFIX");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task LiveRuleLoader_LoadAuthoritativeAsync_Cancellation_AbortsWithoutFallback()
+    {
+        using var cts = new CancellationTokenSource();
+        var apiStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fallbackCalls = 0;
+
+        var loadTask = LiveRuleLoader.LoadAuthoritativeAsync(
+            isCoreRunning: true,
+            getLiveRulesAsync: async ct =>
+            {
+                apiStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                return [];
+            },
+            buildCurrentConfigAsync: () =>
+            {
+                Interlocked.Increment(ref fallbackCalls);
+                throw new InvalidOperationException("Fallback must not run when canceled.");
+            },
+            cts.Token);
+
+        await apiStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => loadTask);
+        Assert.Equal(0, fallbackCalls);
+    }
+
+    [Fact]
+    public void RulesView_RefreshAsync_DoesNotEagerlyLoadLiveRulesOnNonLiveSubTabs_Regression()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Dart.sln")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+
+        var rulesViewPath = Path.Combine(dir!.FullName, "src", "Dart.App", "Views", "RulesView.cs");
+        var source = File.ReadAllText(rulesViewPath);
+
+        var refreshStart = source.IndexOf("private async Task RefreshAsync(", StringComparison.Ordinal);
+        Assert.True(refreshStart >= 0, "Could not locate RefreshAsync in RulesView.cs.");
+        var refreshEnd = source.IndexOf("private void CacheSubRuleCount(", refreshStart, StringComparison.Ordinal);
+        Assert.True(refreshEnd > refreshStart, "Could not locate end of RefreshAsync in RulesView.cs.");
+        var refreshBody = source[refreshStart..refreshEnd];
+
+        var firstLoad = refreshBody.IndexOf("LoadAuthoritativeLiveRulesAsync(", StringComparison.Ordinal);
+        Assert.True(firstLoad >= 0, "Expected RefreshAsync to load authoritative live rules for the live sub-tab.");
+        var secondLoad = refreshBody.IndexOf("LoadAuthoritativeLiveRulesAsync(", firstLoad + 1, StringComparison.Ordinal);
+        Assert.Equal(-1, secondLoad);
+
+        var renderStoreIdx = refreshBody.IndexOf("RenderStoreRulesSync(", StringComparison.Ordinal);
+        Assert.True(renderStoreIdx > firstLoad, "Expected non-live RenderStoreRulesSync path to occur after the live sub-tab early return.");
+        Assert.DoesNotContain("LoadAuthoritativeLiveRulesAsync(", refreshBody[renderStoreIdx..], StringComparison.Ordinal);
+        Assert.Contains("LiveRuleLoader.ShouldLoadAuthoritativeLiveRules(_activeSubTab)", refreshBody, StringComparison.Ordinal);
+        Assert.Contains("_liveWork.Cancel()", refreshBody, StringComparison.Ordinal);
+    }
 }

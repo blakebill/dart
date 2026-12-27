@@ -269,6 +269,22 @@ internal static class UiSelfTestRunner {
         });
 
         await RunCheckAsync("lifecycle.deep_sleep_restore", async () => {
+            var maxJson = MainWindow.FormatWindowBoundsJson(120, 80, 1980, 1260, 1320, 840, 144, maximized: true);
+            Require(MainWindow.TryParseWindowBoundsJson(maxJson, out var mx, out var my, out var mlw, out var mlh, out var mMax)
+                && mx == 120 && my == 80 && mlw == 1320 && mlh == 840 && mMax,
+                $"Maximized bounds round-trip failed ({mx},{my},{mlw}x{mlh},max={mMax})");
+            Require(MainWindow.TryParseWindowBoundsJson(
+                "{\"x\":60,\"y\":40,\"w\":1400,\"h\":820,\"ew\":1400,\"eh\":820,\"dpi\":96}",
+                out _, out _, out var llw, out var llh, out var lMax) && llw == 1400 && llh == 820 && !lMax,
+                $"Legacy window bounds parse failed ({llw}x{llh},max={lMax})");
+            Require(MainWindow.TryParseWindowBoundsJson(
+                "{\"x\":50,\"y\":50,\"w\":2450,\"h\":734,\"ew\":1400,\"eh\":419,\"dpi\":168}",
+                out _, out _, out var clw, out var clh, out var cMax) && clw == 1400 && clh == 420 && !cMax,
+                $"High-DPI min-height clamp failed ({clw}x{clh})");
+            Require(!MainWindow.TryParseWindowBoundsJson(
+                "{\"x\":-32000,\"y\":-32000,\"ew\":160,\"eh\":28,\"dpi\":96}",
+                out _, out _, out _, out _, out _),
+                "Expected minimized off-screen bounds to be rejected");
             await VisitTabsAsync("groups");
             Require(win.ActiveTabKey == "nodes", $"Expected 'nodes' for groups sub-tab, got '{win.ActiveTabKey}'");
             win.HideToTray(); Require(win.IsHiddenInTray, "Expected IsHiddenInTray == true after HideToTray()");

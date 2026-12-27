@@ -64,10 +64,11 @@ public sealed partial class MainWindow : Window {
     private uint _pendingDpi, _lastWindowDpi;
     private ulong _lastDisplayId;
     private double _lastRestoredLogicalW = DefaultLogicalW, _lastRestoredLogicalH = DefaultLogicalH;
+    private (int X, int Y, int W, int H, int Ew, int Eh, int Dpi)? _lastPersistableBounds;
     private double _lastRasterizationScale = 1.0, _lastAppliedGutter = -1, _lastWorkspaceScrollWidth, _lastWorkspaceScrollHeight;
     private RectInt32 _lastWorkArea;
     private W32.RECT _pendingMonitorWork;
-    private bool _isApplyingDpiResize, _userManuallyCollapsedPane, _hasPendingMonitorWork, _inSizeMove;
+    private bool _isApplyingDpiResize, _userManuallyCollapsedPane, _hasPendingMonitorWork, _inSizeMove, _startMaximized;
     private bool _pendingMonitorClampAfterDrag, _pendingDisplayReconcileOnRestore, _xamlRootSubscribed, _subclassInstalled;
     private bool _pendingForceReflow, _pendingClampReflow, _needsBridgeSizeResync, _suppressNavEvent;
     private bool _highContrastSubscribed, _sidebarCollapsed, _wasMaximizedBeforeHide, _wasArrangedBeforeHide;
@@ -537,7 +538,12 @@ public sealed partial class MainWindow : Window {
         W32.ShowWindow(hwnd, showCmd); W32.SetForegroundWindow(hwnd);
         Activate(); ScheduleCaptionButtonHoverReset(hwnd);
     }
-    public void ActivateInitial() { _isHiddenInTray = false; ActivateInitialOrRestoreCommon(EnsureHwnd(), W32.SW_SHOWNORMAL); }
+    public void ActivateInitial() {
+        _isHiddenInTray = false;
+        var showCmd = _startMaximized ? W32.SW_SHOWMAXIMIZED : W32.SW_SHOWNORMAL;
+        _startMaximized = false;
+        ActivateInitialOrRestoreCommon(EnsureHwnd(), showCmd);
+    }
     public void HideToTray() {
         _isHiddenInTray = true; _isWindowActivated = false;
         (_inSizeMove, _pendingMonitorClampAfterDrag) = (false, false);
@@ -637,6 +643,24 @@ public sealed partial class MainWindow : Window {
         _hwnd != 0 && !(checkPreHide && (_wasMaximizedBeforeHide || _wasArrangedBeforeHide)) &&
         !W32.IsZoomed(_hwnd) && !W32.IsIconic(_hwnd) && !W32.TryIsWindowArranged(_hwnd) &&
         AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored };
+    private bool IsCurrentlyMaximized(bool checkPreHide = true) =>
+        (checkPreHide && _isHiddenInTray && _wasMaximizedBeforeHide)
+        || (_hwnd != 0 && W32.IsZoomed(_hwnd))
+        || AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized };
+    private bool CanCaptureRestoredOrArrangedBounds(bool checkPreHide = false) =>
+        _hwnd != 0
+        && !(checkPreHide && _isHiddenInTray && _wasMaximizedBeforeHide)
+        && !W32.IsZoomed(_hwnd)
+        && !W32.IsIconic(_hwnd)
+        && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Maximized or OverlappedPresenterState.Minimized };
+    private void TryCaptureCurrentBoundsSnapshot() {
+        if (!CanCaptureRestoredOrArrangedBounds(checkPreHide: true)) return;
+        var (pos, sz, dpi) = (AppWindow.Position, AppWindow.Size, (int)CurrentDpi());
+        if (sz.Width < 320 || sz.Height < 240 || pos.X <= -30000 || pos.Y <= -30000) return;
+        var scale = Max(96, dpi) / 96.0;
+        int ew = Max(MinLogicalW, (int)Round(sz.Width / scale)), eh = Max(MinLogicalH, (int)Round(sz.Height / scale));
+        _lastPersistableBounds = (pos.X, pos.Y, sz.Width, sz.Height, ew, eh, Max(96, dpi));
+    }
     private void ApplySafeSystemBackdrop() =>
         UiKit.TryApplyMicaBackdrop(this, ex => _ctrl.Core.AppendGuiLog($"SystemBackdrop update skipped: {ex.Message}"));
     private bool SyncRasterizationScale(XamlRoot? xamlRoot) {
@@ -671,8 +695,9 @@ public sealed partial class MainWindow : Window {
             _wtsRegistered = W32.WTSRegisterSessionNotification(_hwnd, W32.NOTIFY_FOR_THIS_SESSION);
         AppWindow.Title = AppConstants.AppName;
         UiKit.TryApplyWindowIcon(AppWindow);
-        if (!_ctrl.IsCustomDataDirectory && TryLoadWindowBounds(out var sx, out var sy, out var sLw, out var sLh) &&
+        if (!_ctrl.IsCustomDataDirectory && TryLoadWindowBounds(out var sx, out var sy, out var sLw, out var sLh, out var sMax) &&
             DisplayArea.GetFromRect(new(sx, sy, 100, 100), DisplayAreaFallback.Primary) is { } nearest) {
+            _startMaximized = sMax;
             var work = nearest.WorkArea;
             var mr = new W32.RECT { Left = work.X, Top = work.Y, Right = work.X + work.Width, Bottom = work.Y + work.Height };
             var hMon = W32.MonitorFromRect(ref mr, W32.MONITOR_DEFAULTTONEAREST);
@@ -696,6 +721,7 @@ public sealed partial class MainWindow : Window {
             (_lastRestoredLogicalW, _lastRestoredLogicalH) =
                 (Max(MinLogicalW, sz.Width / (_lastWindowDpi / 96.0)), Max(MinLogicalH, sz.Height / (_lastWindowDpi / 96.0)));
         if (ActiveDisplayArea() is { } area) (_lastDisplayId, _lastWorkArea) = (area.DisplayId.Value, area.WorkArea);
+        TryCaptureCurrentBoundsSnapshot();
         AppWindow.Changed += OnAppWindowChanged;
         AppWindow.Closing += (_, e) => {
             SaveWindowBoundsNow(); if (_allowRealDestroy) return;
@@ -721,7 +747,9 @@ public sealed partial class MainWindow : Window {
                     }
                     return resMmi;
                 case W32.WM_QUERYENDSESSION: return 1;
-                case W32.WM_ENDSESSION: if (wParam != 0) _ctrl.EmergencySessionEnd(isCrash: false); return 0;
+                case W32.WM_ENDSESSION:
+                    if (wParam != 0) { SaveWindowBoundsNow(); _ctrl.EmergencySessionEnd(isCrash: false); }
+                    return 0;
                 case W32.WM_ENTERSIZEMOVE: _inSizeMove = true; break;
                 case W32.WM_EXITSIZEMOVE:
                     var clamp = _pendingMonitorClampAfterDrag; (_inSizeMove, _pendingMonitorClampAfterDrag) = (false, false);
@@ -896,7 +924,7 @@ public sealed partial class MainWindow : Window {
             Clamp(y, minY, Max(minY, work.Y + work.Height + bB - ch)), cw, ch);
     }
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args) {
-        if (!IsLive || (!args.DidSizeChange && !args.DidPositionChange)) return;
+        if (!IsLive || (!args.DidSizeChange && !args.DidPositionChange && !args.DidPresenterChange)) return;
         if (_isSessionDisconnectedOrLocked) { _pendingSessionReflowOnReconnect = true; return; }
         var curDpi = CurrentDpi(); var dpiChanged = curDpi != _lastWindowDpi;
         TryIgnore(() => {
@@ -912,37 +940,57 @@ public sealed partial class MainWindow : Window {
             RestartOneShotTimer(ref _snapBridgeSyncTimer, TimeSpan.FromMilliseconds(60), () => {
                 if (IsLive && !_inSizeMove) { EnsureXamlBridgeMatchesClientRect(false); NotifyActivePageViewport(); }
             });
-        if (!_isApplyingDpiResize && !dpiChanged && args.DidSizeChange && IsNormalRestoredState()) {
-            var s = curDpi / 96.0; double lw = sender.Size.Width / s, lh = sender.Size.Height / s;
-            if (lw >= MinLogicalW && lh >= MinLogicalH) (_lastRestoredLogicalW, _lastRestoredLogicalH) = (lw, lh);
+        if (!_isApplyingDpiResize && !dpiChanged && args.DidSizeChange && IsNormalRestoredState()
+            && sender.Size.Width >= 320 && sender.Size.Height >= 240) {
+            var s = curDpi / 96.0;
+            (_lastRestoredLogicalW, _lastRestoredLogicalH) =
+                (Max(MinLogicalW, sender.Size.Width / s), Max(MinLogicalH, sender.Size.Height / s));
         }
-        if (!_ctrl.IsCustomDataDirectory && IsNormalRestoredState(checkPreHide: true))
+        TryCaptureCurrentBoundsSnapshot();
+        if (!_ctrl.IsCustomDataDirectory && (_hwnd == 0 || !W32.IsIconic(_hwnd)))
             RestartOneShotTimer(ref _boundsSaveTimer, TimeSpan.FromMilliseconds(500), SaveWindowBoundsNow);
     }
 
-    private bool TryLoadWindowBounds(out int x, out int y, out int logicalW, out int logicalH) {
-        x = y = logicalW = logicalH = 0;
+    internal static string FormatWindowBoundsJson(int x, int y, int w, int h, int ew, int eh, int dpi, bool maximized) =>
+        $"{{\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h},\"ew\":{ew},\"eh\":{eh},\"dpi\":{dpi},\"max\":{(maximized ? "true" : "false")}}}";
+    internal static bool TryParseWindowBoundsJson(
+        string json, out int x, out int y, out int logicalW, out int logicalH, out bool maximized) {
+        (x, y, logicalW, logicalH, maximized) = (0, 0, 0, 0, false);
         try {
-            if (!File.Exists(WindowBoundsPath)) return false;
-            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(WindowBoundsPath)); var r = doc.RootElement;
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            var r = doc.RootElement;
             if (!r.TryGetProperty("x", out var px) || !r.TryGetProperty("y", out var py)) return false;
             (x, y) = (px.GetInt32(), py.GetInt32());
+            if (x <= -30000 || y <= -30000) return false;
+            if (r.TryGetProperty("max", out var pMax)
+                && pMax.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+                maximized = pMax.GetBoolean();
+            int rawLw = 0, rawLh = 0;
             if (r.TryGetProperty("ew", out var p1) && r.TryGetProperty("eh", out var p2))
-                (logicalW, logicalH) = (p1.GetInt32(), p2.GetInt32());
+                (rawLw, rawLh) = (p1.GetInt32(), p2.GetInt32());
             else if (r.TryGetProperty("w", out var pw) && r.TryGetProperty("h", out var ph)) {
                 var s = (r.TryGetProperty("dpi", out var pdpi) && pdpi.GetInt32() > 0 ? pdpi.GetInt32() : 96) / 96.0;
-                (logicalW, logicalH) = ((int)Round(pw.GetInt32() / s), (int)Round(ph.GetInt32() / s));
+                (rawLw, rawLh) = ((int)Round(pw.GetInt32() / s), (int)Round(ph.GetInt32() / s));
             }
-            return logicalW >= MinLogicalW && logicalH >= MinLogicalH;
+            if (rawLw < 320 || rawLh < 240) return false;
+            (logicalW, logicalH) = (Max(MinLogicalW, rawLw), Max(MinLogicalH, rawLh));
+            return true;
+        } catch { return false; }
+    }
+    private bool TryLoadWindowBounds(out int x, out int y, out int logicalW, out int logicalH, out bool maximized) {
+        (x, y, logicalW, logicalH, maximized) = (0, 0, 0, 0, false);
+        try {
+            return File.Exists(WindowBoundsPath)
+                && TryParseWindowBoundsJson(File.ReadAllText(WindowBoundsPath), out x, out y, out logicalW, out logicalH, out maximized);
         } catch { return false; }
     }
     private void SaveWindowBoundsNow() {
-        if (_ctrl.IsCustomDataDirectory || _isSessionDisconnectedOrLocked || !IsNormalRestoredState(checkPreHide: true)) return;
+        if (_ctrl.IsCustomDataDirectory || _isSessionDisconnectedOrLocked) return;
         TryIgnore(() => {
-            var (pos, sz, dpi) = (AppWindow.Position, AppWindow.Size, (int)CurrentDpi());
-            int ew = (int)Round(sz.Width / (dpi / 96.0)), eh = (int)Round(sz.Height / (dpi / 96.0));
-            if (ew >= MinLogicalW && eh >= MinLogicalH) FileUtils.WriteTextAtomic(WindowBoundsPath,
-                $"{{\"x\":{pos.X},\"y\":{pos.Y},\"w\":{sz.Width},\"h\":{sz.Height},\"ew\":{ew},\"eh\":{eh},\"dpi\":{dpi}}}");
+            TryCaptureCurrentBoundsSnapshot();
+            if (_lastPersistableBounds is not { } b) return;
+            FileUtils.WriteTextAtomic(WindowBoundsPath,
+                FormatWindowBoundsJson(b.X, b.Y, b.W, b.H, b.Ew, b.Eh, b.Dpi, IsCurrentlyMaximized(checkPreHide: true)));
         });
     }
 }

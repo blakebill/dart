@@ -288,17 +288,27 @@ public sealed class ClashApiClient : IDisposable {
                     if (TryReadInt64Token(ref r, out var v)) st.DownloadTotal = v;
                     else if (tok is JsonTokenType.StartObject or JsonTokenType.StartArray) st.Depth = 2;
                 } else if (prop == SummaryProp.Connections) {
-                    if (tok == JsonTokenType.StartArray) { st.InConnectionsArray = true; st.Depth = 2; }
-                    else if (tok == JsonTokenType.StartObject) st.Depth = 2;
+                    if (tok == JsonTokenType.StartArray) {
+                        st.InConnectionsArray = true;
+                        st.Depth = 2;
+                    } else if (tok == JsonTokenType.StartObject) {
+                        st.Depth = 2;
+                    }
                 } else if (tok is JsonTokenType.StartObject or JsonTokenType.StartArray) {
                     st.Depth = 2;
                 }
                 continue;
             }
             if (st.Depth == 2 && st.InConnectionsArray) {
-                if (tok == JsonTokenType.EndArray) { st.InConnectionsArray = false; st.Depth = 1; }
-                else if (tok == JsonTokenType.StartObject) { st.ActiveConnections++; st.Depth = 3; }
-                else if (tok == JsonTokenType.StartArray) st.Depth = 3;
+                if (tok == JsonTokenType.EndArray) {
+                    st.InConnectionsArray = false;
+                    st.Depth = 1;
+                } else if (tok == JsonTokenType.StartObject) {
+                    st.ActiveConnections++;
+                    st.Depth = 3;
+                } else if (tok == JsonTokenType.StartArray) {
+                    st.Depth = 3;
+                }
                 continue;
             }
             if (tok is JsonTokenType.StartObject or JsonTokenType.StartArray) st.Depth++;

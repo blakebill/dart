@@ -978,6 +978,232 @@ public sealed class ModernizationAndCoordinatorTests
     }
 
     [Fact]
+    public void SystemProxyBypass_SettingsPersistenceNormalizationAndMerging()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-sysproxy-bypass-norm-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppStore(tempDir);
+            var defaults = store.GetSettings();
+            Assert.True(defaults.UseDefaultSystemProxyBypass);
+            Assert.Empty(defaults.SystemProxyBypass);
+            Assert.Equal(AppConstants.DefaultProxyBypass, AppStore.BuildEffectiveSystemProxyBypass(defaults));
+
+            var updated = store.UpdateSettings(s =>
+            {
+                s.UseDefaultSystemProxyBypass = true;
+                s.SystemProxyBypass =
+                [
+                    "  dcg.microsoft.com  ",
+                    "DCG.MICROSOFT.COM",
+                    "LOCALHOST",
+                    "*.corp.local",
+                    "bad space.com",
+                    "bad\tentry.com",
+                    "bad\u0007ctrl.com",
+                    "bad;semi.com",
+                    "bad,comma.com",
+                    "   ",
+                    "192.168.50.*"
+                ];
+            });
+
+            Assert.Equal(["dcg.microsoft.com", "LOCALHOST", "*.corp.local", "192.168.50.*"], updated.SystemProxyBypass);
+
+            // Verify deep clone isolation
+            var cloned = updated.Clone();
+            cloned.SystemProxyBypass.Add("ephemeral.local");
+            Assert.DoesNotContain("ephemeral.local", updated.SystemProxyBypass);
+
+            // Verify persistence across AppStore reload
+            var reloaded = new AppStore(tempDir).GetSettings();
+            Assert.True(reloaded.UseDefaultSystemProxyBypass);
+            Assert.Equal(["dcg.microsoft.com", "LOCALHOST", "*.corp.local", "192.168.50.*"], reloaded.SystemProxyBypass);
+
+            // Merged default + custom deduplicates overlapping entries case-insensitively (e.g. LOCALHOST)
+            var merged = AppStore.BuildEffectiveSystemProxyBypass(reloaded);
+            Assert.Equal($"{AppConstants.DefaultProxyBypass};dcg.microsoft.com;*.corp.local;192.168.50.*", merged);
+
+            // Custom-only mode excludes defaults
+            var customOnly = AppStore.BuildEffectiveSystemProxyBypass(false, ["dcg.microsoft.com", "DCG.MICROSOFT.COM", "<local>"]);
+            Assert.Equal("dcg.microsoft.com;<local>", customOnly);
+
+            // Custom-only empty list yields empty string
+            Assert.Equal("", AppStore.BuildEffectiveSystemProxyBypass(false, []));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task SystemProxyService_CustomBypassModes_ApplyAndVerifyEmptyOverride()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-sysproxy-bypass-modes-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppStore(tempDir);
+            var backend = new MockSystemProxyBackend(new()
+            {
+                Enable = new() { Exists = true, Value = "0" },
+                Server = new() { Exists = false },
+                Override = new() { Exists = false }
+            });
+            using var svc = new SystemProxyService(store, backend);
+
+            // 1. Default + custom
+            store.UpdateSettings(s =>
+            {
+                s.UseDefaultSystemProxyBypass = true;
+                s.SystemProxyBypass = ["dcg.microsoft.com", "localhost"];
+            });
+            Assert.True(await svc.EnableOwnedProxyAsync(7890));
+            Assert.Equal($"{AppConstants.DefaultProxyBypass};dcg.microsoft.com", backend.Current.Override.Value);
+
+            // 2. Custom-only non-empty
+            store.UpdateSettings(s =>
+            {
+                s.UseDefaultSystemProxyBypass = false;
+                s.SystemProxyBypass = ["*.corp.local", "<local>"];
+            });
+            Assert.True(await svc.EnableOwnedProxyAsync(7890));
+            Assert.Equal("*.corp.local;<local>", backend.Current.Override.Value);
+
+            // 3. Custom-only empty (UseDefaultSystemProxyBypass = false, SystemProxyBypass = [])
+            store.UpdateSettings(s =>
+            {
+                s.UseDefaultSystemProxyBypass = false;
+                s.SystemProxyBypass = [];
+            });
+            Assert.True(await svc.EnableOwnedProxyAsync(7890));
+            Assert.True(backend.Current.Override.Exists);
+            Assert.Equal("", backend.Current.Override.Value);
+
+            await svc.DisableOwnedProxyAsync();
+            Assert.False(svc.HasPendingUnrestoredOwnership);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task SystemProxyService_LiveBypassUpdate_PreservesOriginalRestoreSnapshot()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-sysproxy-live-bypass-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var backend = new MockSystemProxyBackend(new()
+            {
+                Enable = new() { Exists = true, Value = "1" },
+                Server = new() { Exists = true, Value = "corp.proxy.local:8080" },
+                Override = new() { Exists = true, Value = "*.corp.local" }
+            });
+            using var ctrl = new DartController(tempDir, null, backend);
+            var genBefore = ctrl.CurrentCoreGeneration;
+
+            // Enable owned system proxy through RuntimeService
+            await ctrl.Runtime.ToggleSysProxyAsync(true, 7890, setIntended: true);
+            Assert.True(ctrl.Runtime.SystemProxyOn);
+            Assert.Equal(AppConstants.DefaultProxyBypass, backend.Current.Override.Value);
+
+            // Live bypass update must immediately update ProxyOverride without restarting core or clobbering restore snapshot
+            var appliedLive = await ctrl.SetSystemProxyBypassAsync(true, ["dcg.microsoft.com"]);
+            Assert.True(appliedLive);
+            Assert.Equal(genBefore, ctrl.CurrentCoreGeneration);
+            Assert.Equal($"{AppConstants.DefaultProxyBypass};dcg.microsoft.com", backend.Current.Override.Value);
+
+            var (owned, restore) = ctrl.Store.GetSystemProxyOwnership();
+            Assert.Equal("127.0.0.1:7890", owned);
+            Assert.NotNull(restore);
+            Assert.Equal("corp.proxy.local:8080", restore!.Server.Value);
+            Assert.Equal("*.corp.local", restore.Override.Value);
+
+            // Switching to custom-only empty bypass also applies live and preserves restore snapshot
+            Assert.True(await ctrl.SetSystemProxyBypassAsync(false, []));
+            Assert.Equal("", backend.Current.Override.Value);
+            var (_, restoreAfterEmpty) = ctrl.Store.GetSystemProxyOwnership();
+            Assert.Equal("corp.proxy.local:8080", restoreAfterEmpty!.Server.Value);
+            Assert.Equal("*.corp.local", restoreAfterEmpty.Override.Value);
+
+            // If live ApplyProxy fails, persisted bypass settings roll back to previous values
+            backend.FailApply = true;
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                ctrl.SetSystemProxyBypassAsync(true, ["should-rollback.local"]));
+            var afterFail = ctrl.Store.GetSettings();
+            Assert.False(afterFail.UseDefaultSystemProxyBypass);
+            Assert.Empty(afterFail.SystemProxyBypass);
+            backend.FailApply = false;
+
+            // Disabling system proxy restores the original pre-Dart corporate proxy snapshot
+            await ctrl.Runtime.ToggleSysProxyAsync(false, 7890, setIntended: true);
+            Assert.Equal("1", backend.Current.Enable.Value);
+            Assert.Equal("corp.proxy.local:8080", backend.Current.Server.Value);
+            Assert.Equal("*.corp.local", backend.Current.Override.Value);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task SystemProxyService_StartGuard_DetectsProxyOverrideDriftAndReappliesConfiguredBypass()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-sysproxy-guard-drift-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppStore(tempDir);
+            store.UpdateSettings(s =>
+            {
+                s.UseDefaultSystemProxyBypass = true;
+                s.SystemProxyBypass = ["dcg.microsoft.com"];
+            });
+            var expectedBypass = $"{AppConstants.DefaultProxyBypass};dcg.microsoft.com";
+            var backend = new MockSystemProxyBackend(new()
+            {
+                Enable = new() { Exists = true, Value = "1" },
+                Server = new() { Exists = true, Value = "corp.orig:8080" },
+                Override = new() { Exists = true, Value = "*.orig.local" }
+            });
+            using var svc = new SystemProxyService(store, backend)
+            {
+                GuardIntervalForTest = TimeSpan.FromMilliseconds(25)
+            };
+
+            Assert.True(await svc.EnableOwnedProxyAsync(7890));
+            Assert.Equal(expectedBypass, backend.Current.Override.Value);
+
+            svc.StartGuard(() => (true, 7890));
+            // Externally tamper with ProxyOverride only while ProxyEnable and ProxyServer remain intact
+            backend.SetExternalState(enabled: true, server: "127.0.0.1:7890", bypass: "tampered.only");
+
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (DateTime.UtcNow < deadline && !string.Equals(backend.Current.Override.Value, expectedBypass, StringComparison.Ordinal))
+            {
+                await Task.Delay(25);
+            }
+            svc.StopGuard();
+
+            Assert.Equal(expectedBypass, backend.Current.Override.Value);
+            var (_, restore) = store.GetSystemProxyOwnership();
+            Assert.NotNull(restore);
+            Assert.Equal("corp.orig:8080", restore!.Server.Value);
+            Assert.Equal("*.orig.local", restore.Override.Value);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task ClashApiClient_InternalTimeoutThrowsTimeoutException_WhileCallerCancelThrowsOperationCanceled()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -1035,6 +1261,105 @@ public sealed class ModernizationAndCoordinatorTests
         finally
         {
             releaseSlow.TrySetResult();
+            serverCts.Cancel();
+            listener.Stop();
+            try { await serverTask; } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ClashApiClient_SendStatusAsync_SurfacesServerErrorMessageOnNonSuccess()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        var serverTask = Task.Run(async () =>
+        {
+            while (!serverCts.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(serverCts.Token); }
+                catch { break; }
+
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    await using (var stream = client.GetStream())
+                    {
+                        try
+                        {
+                            var firstLine = await ReadHttpRequestLineAsync(stream, serverCts.Token);
+                            if (firstLine == null) return;
+                            if (firstLine.StartsWith("PATCH /configs ", StringComparison.Ordinal))
+                            {
+                                await WriteHttpResponseAsync(
+                                    client,
+                                    stream,
+                                    400,
+                                    "Bad Request",
+                                    """{"message":"invalid mode 'bogus' (expected 'rule', 'global', or 'direct')"}""",
+                                    serverCts.Token);
+                            }
+                            else if (firstLine.StartsWith("DELETE /connections/999 ", StringComparison.Ordinal))
+                            {
+                                await WriteHttpResponseAsync(
+                                    client,
+                                    stream,
+                                    404,
+                                    "Not Found",
+                                    """{"message":"connection '999' not found"}""",
+                                    serverCts.Token);
+                            }
+                            else if (firstLine.StartsWith("POST /empty-error ", StringComparison.Ordinal))
+                            {
+                                await WriteHttpResponseAsync(
+                                    client,
+                                    stream,
+                                    500,
+                                    "Internal Server Error",
+                                    "",
+                                    serverCts.Token);
+                            }
+                            else
+                            {
+                                await WriteHttpResponseAsync(client, stream, 204, "No Content", "", serverCts.Token);
+                            }
+                        }
+                        catch { }
+                    }
+                }, CancellationToken.None);
+            }
+        });
+
+        try
+        {
+            using var api = new ClashApiClient();
+            api.Configure(port, "test-secret");
+
+            var badModeEx = await Assert.ThrowsAsync<HttpRequestException>(() => api.PatchModeAsync("bogus"));
+            Assert.Equal(HttpStatusCode.BadRequest, badModeEx.StatusCode);
+            Assert.Equal("invalid mode 'bogus' (expected 'rule', 'global', or 'direct')", badModeEx.Message);
+
+            var notFoundEx = await Assert.ThrowsAsync<HttpRequestException>(() => api.CloseConnectionAsync("999"));
+            Assert.Equal(HttpStatusCode.NotFound, notFoundEx.StatusCode);
+            Assert.Equal("connection '999' not found", notFoundEx.Message);
+
+            var emptyErrEx = await Assert.ThrowsAsync<HttpRequestException>(
+                () => api.SendStatusAsync(HttpMethod.Post, "/empty-error"));
+            Assert.Equal(HttpStatusCode.InternalServerError, emptyErrEx.StatusCode);
+            Assert.Contains("HTTP 500", emptyErrEx.Message, StringComparison.Ordinal);
+
+            var nonThrowing = await api.SendStatusAsync(
+                HttpMethod.Patch,
+                "/configs",
+                """{"mode":"bogus"}""",
+                ensureOk: false);
+            Assert.False(nonThrowing);
+        }
+        finally
+        {
             serverCts.Cancel();
             listener.Stop();
             try { await serverTask; } catch { }

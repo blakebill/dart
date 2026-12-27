@@ -36,11 +36,11 @@ public sealed partial class MainWindow : Window {
     private const uint SwpFrameChanged =
         W32.SWP_NOMOVE | W32.SWP_NOSIZE | W32.SWP_NOZORDER | W32.SWP_NOACTIVATE | W32.SWP_FRAMECHANGED;
 
-    private readonly record struct TabSpec(string Key, Type PageType, string NavZh, string NavEn, string? HeaderEn = null);
+    private readonly record struct TabSpec(string Key, Type PageType, string NavZh, string NavEn, string? HeaderEn = null, string? NavI18nKey = null);
 
     private static readonly TabSpec[] Tabs = [
-        new("dashboard", typeof(DashboardView), "控制台", "Home"), new("nodes", typeof(NodesView), "代理与策略", "Proxies & Groups"),
-        new("subs", typeof(ProfilesView), "节点管理", "Node Management"), new("rules", typeof(RulesView), "分流规则", "Routing Rules"),
+        new("dashboard", typeof(DashboardView), "控制台", "Home"), new("nodes", typeof(NodesView), "节点与策略", "Nodes & Groups", NavI18nKey: "nav.nodes"),
+        new("subs", typeof(ProfilesView), "配置与订阅", "Profiles", NavI18nKey: "nav.subs"), new("rules", typeof(RulesView), "分流规则", "Routing Rules"),
         new("conns", typeof(ConnectionsView), "实时连接", "Connections"), new("dns", typeof(DnsView), "DNS 记录", "DNS", "DNS Records"),
         new("logs", typeof(LogsView), "运行日志", "Logs"), new("tools", typeof(ToolsView), "诊断工具", "Toolbox"),
         new("settings", typeof(SettingsView), "设置", "Settings")
@@ -326,6 +326,14 @@ public sealed partial class MainWindow : Window {
         ApplyTitleBarButtonColors(AppWindow, isDark); RawProfileEditorWindow.SyncActiveThemes(isDark);
     }
 
+    private static string ResolveTabLabel(TabSpec spec, string lang, bool forHeader = false) =>
+        spec.NavI18nKey != null ? I18n.T(spec.NavI18nKey, lang)
+            : IsEn(lang) ? (forHeader ? spec.HeaderEn ?? spec.NavEn : spec.NavEn) : spec.NavZh;
+    private static string FormatActiveProfileTooltip(string label, string lang) =>
+        string.IsNullOrEmpty(label)
+            ? $"{I18n.T("profile.switchActive", lang)} (Alt+M)"
+            : IsEn(lang) ? $"{I18n.T("profile.active", lang)}: {label} (Alt+M)"
+                         : $"{I18n.T("profile.active", lang)}：{label} (Alt+M)";
     private void ApplyNavTooltips(string lang) {
         var en = IsEn(lang);
         void Tip(DependencyObject el, string? t) => SetToolTipIfChanged(el, _sidebarCollapsed ? t : null);
@@ -336,15 +344,14 @@ public sealed partial class MainWindow : Window {
         string thName = en ? "Appearance Theme" : "外观主题", thTip = en ? "Switch Appearance Theme (Alt+T)" : "切换外观主题 (Alt+T)";
         NavCompactTheme.Content = thName; AutomationProperties.SetName(NavCompactTheme, thName);
         Tip(NavCompactTheme, thTip); SetA11y(ThemeDropDownBtn, thName, thTip);
-        var tip = string.IsNullOrEmpty(_activeProfileLabel)
-            ? (en ? "Switch Active Subscription (Alt+M)" : "切换当前订阅 (Alt+M)")
-            : (en ? $"Subscription: {_activeProfileLabel} (Alt+M)" : $"当前订阅：{_activeProfileLabel} (Alt+M)");
-        SetA11y(HeaderProfileDropDown, en ? "Active Subscription" : "当前订阅", tip);
-        SetA11y(CompactProfileBtn, en ? "Switch Active Subscription" : "切换当前订阅", tip);
+        var tip = FormatActiveProfileTooltip(_activeProfileLabel, lang);
+        SetA11y(HeaderProfileDropDown, I18n.T("profile.active", lang), tip);
+        SetA11y(CompactProfileBtn, I18n.T("profile.switchActive", lang), tip);
     }
     public void ApplyLanguageImmediately(string lang) {
         ApplyStaticLabels(lang); var running = _ctrl.Core.IsRunning;
-        SyncSidebarPowerLabels(running, running && _ctrl.Store.CurrentEnableTun, lang);
+        var isReady = _ctrl.GetStartReadiness().IsReady;
+        SyncSidebarPowerLabels(running, running && _ctrl.Store.CurrentEnableTun, isReady, lang);
         SyncHeaderProfileMenu(_ctrl.Store.ActiveSubId, lang);
         if (ContentFrame.CacheSize is > 0 and var prev) { ContentFrame.CacheSize = 0; ContentFrame.CacheSize = prev; }
         _ = RefreshShellAndActiveTabAsync(forceImmediate: true);
@@ -354,7 +361,7 @@ public sealed partial class MainWindow : Window {
         if (!string.Equals(_lastLabelsLang, lang, StringComparison.OrdinalIgnoreCase)) {
             (_lastLabelsLang, _lastLabelsTab) = (lang, null);
             (NavHeaderCore.Content, NavHeaderMonitor.Content) = (en ? "Core" : "核心控制", en ? "Monitor & Tools" : "监控与工具");
-            for (var i = 0; i < 8; i++) _navItems[i].Content = en ? Tabs[i].NavEn : Tabs[i].NavZh;
+            for (var i = 0; i < 8; i++) _navItems[i].Content = ResolveTabLabel(Tabs[i], lang);
             ApplyNavTooltips(lang);
             var fly = EnsureThemeFlyout();
             for (var i = 0; i < ThemeOptions.Length; i++)
@@ -364,7 +371,7 @@ public sealed partial class MainWindow : Window {
         if (string.Equals(_lastLabelsTab, _activeTab, StringComparison.OrdinalIgnoreCase)) return;
         _lastLabelsTab = _activeTab;
         var spec = FindTabIndex(_activeTab) is >= 0 and var idx ? Tabs[idx] : Tabs[0];
-        PageHeaderTitle.Text = en ? (spec.HeaderEn ?? spec.NavEn) : spec.NavZh;
+        PageHeaderTitle.Text = ResolveTabLabel(spec, lang, forHeader: true);
     }
     private MenuFlyout EnsureThemeFlyout() {
         if (_themeFlyout != null) return _themeFlyout;
@@ -382,6 +389,10 @@ public sealed partial class MainWindow : Window {
 
     public async Task ToggleCoreWithUiAsync() {
         if (_isPowerTransitioning) return;
+        if (!_ctrl.Core.IsRunning && !_ctrl.GetStartReadiness().IsReady) {
+            NavigateToTab("dashboard");
+            return;
+        }
         void SetBusy(bool b) => (PowerBtn.IsEnabled, PowerBtnIcon.Visibility, SidebarPowerRing.Visibility, SidebarPowerRing.IsActive) =
             (!b, b ? Collapsed : Visibility.Visible, b ? Visibility.Visible : Collapsed, b);
         _isPowerTransitioning = true; SetBusy(true);
@@ -397,19 +408,20 @@ public sealed partial class MainWindow : Window {
     }
 
     private void SyncHeaderProfileMenu(string? activeId, string lang) {
-        var en = IsEn(lang); var subs = _ctrl.Store.ListSubscriptions();
+        var subs = _ctrl.Store.ListSubscriptions();
         var hasCustom = _ctrl.Store.HasEnabledCustomNodes();
         var matched = !string.IsNullOrEmpty(activeId) && activeId != AppConstants.CustomOnlyProfileId
             ? subs.FirstOrDefault(s => s.Id == activeId) : null;
         var next = matched != null ? matched.Name
-            : hasCustom ? (en ? "Local Nodes" : "本地节点")
-            : subs.Count > 0 ? (en ? "Subscription Disabled" : "订阅已停用")
-            : (en ? "No Profile" : "未添加配置");
+            : hasCustom ? I18n.T("profile.localOnly", lang)
+            : subs.Count > 0 ? I18n.T("profile.noneActive", lang)
+            : I18n.T("profile.none", lang);
         var key = (activeId, subs.Count, next, lang);
         if (key != _profileMenuCache) {
             (_profileMenuCache, _activeProfileLabel) = (key, next); SetText(HeaderProfileText, next);
-            var tip = en ? $"Profile: {next} (Alt+M)" : $"当前配置：{next} (Alt+M)";
-            SetToolTipIfChanged(HeaderProfileDropDown, tip); SetToolTipIfChanged(CompactProfileBtn, tip);
+            var tip = FormatActiveProfileTooltip(next, lang);
+            SetA11y(HeaderProfileDropDown, I18n.T("profile.active", lang), tip);
+            SetA11y(CompactProfileBtn, I18n.T("profile.switchActive", lang), tip);
         }
         MenuFlyout MakeFly(FlyoutPlacementMode p) {
             var f = new MenuFlyout { Placement = p };
@@ -421,7 +433,7 @@ public sealed partial class MainWindow : Window {
 
     private void PopulateProfileFlyout(MenuFlyout flyout) {
         flyout.Items.Clear(); var subs = _ctrl.Store.ListSubscriptions();
-        var activeId = _ctrl.Store.ActiveSubId; var en = IsEn(_ctrl.Store.CurrentLanguage);
+        var activeId = _ctrl.Store.ActiveSubId; var lang = _ctrl.Store.CurrentLanguage;
         var customCount = _ctrl.Store.ListCustomNodes().Count(static c => c.Enabled);
         void AddProfileRadio(string text, bool isChecked, Func<bool> isActive, Func<Task> switchAsync) {
             var radio = new RadioMenuFlyoutItem { Text = text, GroupName = "ActiveProfileGroup", IsChecked = isChecked };
@@ -431,7 +443,7 @@ public sealed partial class MainWindow : Window {
             };
             flyout.Items.Add(radio);
         }
-        if (customCount > 0) AddProfileRadio(en ? $"Local Nodes Only ({customCount})" : $"仅本地节点 ({customCount})",
+        if (customCount > 0) AddProfileRadio($"{I18n.T("profile.localOnly", lang)} ({customCount})",
             string.IsNullOrEmpty(activeId), () => string.IsNullOrEmpty(_ctrl.Store.ActiveSubId), () => _ctrl.DeactivateSubscriptionAsync());
         foreach (var s in subs) {
             var subId = s.Id;
@@ -439,7 +451,7 @@ public sealed partial class MainWindow : Window {
                 () => subId == _ctrl.Store.ActiveSubId, () => _ctrl.ActivateSubscriptionAsync(subId));
         }
         if (flyout.Items.Count > 0) flyout.Items.Add(new MenuFlyoutSeparator());
-        flyout.Items.Add(MakeMenuItem(en ? "Node Management..." : "节点管理...", "\uE8B7", () => NavigateToTab("subs")));
+        flyout.Items.Add(MakeMenuItem($"{I18n.T("profile.manage", lang)}...", "\uE8B7", () => NavigateToTab("subs")));
     }
 
     // ==================== SHELL LIFECYCLE, DEEP SLEEP & TELEMETRY ====================
@@ -451,10 +463,12 @@ public sealed partial class MainWindow : Window {
         timer.Stop(); timer.Interval = interval;
         timer.Start();
     }
-    private void SyncSidebarPowerLabels(bool running, bool tunOn, string lang) {
-        SetText(SidebarStatusText, !running ? I18n.T("status.stopped", lang)
+    private void SyncSidebarPowerLabels(bool running, bool tunOn, bool isReady, string lang) {
+        SetText(SidebarStatusText, !running
+            ? I18n.T(isReady ? "status.stopped" : "status.setupRequired", lang)
             : (tunOn ? (IsEn(lang) ? "Running · Dart TUN" : "运行中 · Dart TUN") : I18n.T("status.running", lang)));
-        var lbl = I18n.T(running ? "power.stop" : "power.start", lang); SetA11y(PowerBtn, lbl, $"{lbl} (Alt+P)");
+        var lbl = I18n.T(running ? "power.stop" : (isReady ? "power.start" : "power.setup"), lang);
+        SetA11y(PowerBtn, lbl, $"{lbl} (Alt+P)");
     }
     private void StopShellTimers() {
         _boundsSaveTimer?.Stop(); _reflowTimer?.Stop();
@@ -490,10 +504,11 @@ public sealed partial class MainWindow : Window {
             var connSnapTask = _ctrl.Core.IsRunning ? _ctrl.Connections.GetSummaryAsync() : null;
             var st = await _ctrl.GetRuntimeStatusAsync(queryAll); if (myVersion != _refreshVersion || !IsLive) return;
             SyncHeaderProfileMenu(st.ActiveProfileId, lang);
+            var isReady = st.CoreInstalled && !string.IsNullOrEmpty(st.ActiveProfileId);
             SidebarStatusDot.Fill = BrushOf(!st.Running ? MutedGray : (st.TunOn ? AccessibleAccentColor() : AccessibleSuccessColor()));
-            SyncSidebarPowerLabels(st.Running, st.TunOn, lang);
+            SyncSidebarPowerLabels(st.Running, st.TunOn, isReady, lang);
             var glyph = st.Running ? "\uE71A" : "\uE768"; if (!Eq(PowerBtnIcon.Glyph, glyph)) PowerBtnIcon.Glyph = glyph;
-            SetStyle(PowerBtn, st.Running ? null : TryGetStyle("AccentButtonStyle"));
+            SetStyle(PowerBtn, st.Running || !isReady ? null : TryGetStyle("AccentButtonStyle"));
             if (!st.Running) {
                 LastTrafficSample = null; SetText(SidebarMiniRateText, "↓ 0 B/s · ↑ 0 B/s");
                 SetVis(NavConnsBadge, false);

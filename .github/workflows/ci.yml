@@ -1,14 +1,11 @@
 name: CI
 
 on:
+  # Intentionally omit paths-ignore so .github/workflows/release.yml always finds a CI run for head_sha.
   push:
     branches:
       - main
       - CW
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE*'
   pull_request:
   workflow_dispatch:
 

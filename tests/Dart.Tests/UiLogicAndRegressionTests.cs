@@ -9,6 +9,7 @@ using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Serialization;
+using Dart.Core.Services;
 using Dart.Core.Storage;
 using Xunit;
 
@@ -2000,6 +2001,157 @@ public sealed class UiLogicAndRegressionTests
             serverCts.Cancel();
             listener.Stop();
             try { await serverTask; } catch { }
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task CoreStartReadiness_ReflectsBinaryAndActiveProfileCombinations()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-readiness-{Guid.NewGuid():N}");
+        var dataDir = Path.Combine(tempRoot, "data");
+        var binDir = Path.Combine(tempRoot, "bin");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(binDir);
+        try
+        {
+            using var ctrl = new DartController(dataDir, binDir);
+
+            // 1. Fresh install: missing Fletch binary + zero profiles/nodes
+            var r0 = ctrl.GetStartReadiness(bypassBinaryCache: true);
+            Assert.False(r0.CoreInstalled);
+            Assert.False(r0.HasActiveProfile);
+            Assert.False(r0.HasSubscriptions);
+            Assert.False(r0.HasEnabledCustomNodes);
+            Assert.False(r0.IsReady);
+
+            // 2. Add a subscription while Fletch binary is still missing
+            const string yaml = """
+                proxies:
+                  - name: ReadyNode
+                    type: ss
+                    server: 1.2.3.4
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: secret
+                """;
+            var sub = await ctrl.AddSubscriptionAsync("ReadySub", yaml);
+            var r1 = ctrl.GetStartReadiness(bypassBinaryCache: true);
+            Assert.False(r1.CoreInstalled);
+            Assert.True(r1.HasActiveProfile);
+            Assert.True(r1.HasSubscriptions);
+            Assert.False(r1.HasEnabledCustomNodes);
+            Assert.False(r1.IsReady);
+
+            // 3. Install Fletch binary -> now ready
+            Directory.CreateDirectory(ctrl.Core.FletchDirectory);
+            var fakeBin = Path.Combine(ctrl.Core.FletchDirectory, "fletch.exe");
+            await File.WriteAllBytesAsync(fakeBin, [0x4D, 0x5A]);
+            var r2 = ctrl.GetStartReadiness(bypassBinaryCache: true);
+            Assert.True(r2.CoreInstalled);
+            Assert.True(r2.HasActiveProfile);
+            Assert.True(r2.HasSubscriptions);
+            Assert.True(r2.IsReady);
+
+            // 4. Deactivate subscription -> binary present, subscription exists, but no active profile
+            await ctrl.DeactivateSubscriptionAsync();
+            var r3 = ctrl.GetStartReadiness(bypassBinaryCache: true);
+            Assert.True(r3.CoreInstalled);
+            Assert.False(r3.HasActiveProfile);
+            Assert.True(r3.HasSubscriptions);
+            Assert.False(r3.HasEnabledCustomNodes);
+            Assert.False(r3.IsReady);
+
+            // 5. Add an enabled local custom node -> ready without active subscription
+            await ctrl.SaveCustomNodeAsync(new CustomNodeRecord
+            {
+                Id = "local-1",
+                Enabled = true,
+                Node = new ProxyNode
+                {
+                    Name = "LocalSocks",
+                    Type = "socks5",
+                    Server = "127.0.0.1",
+                    Port = 1080
+                }
+            });
+            var r4 = ctrl.GetStartReadiness(bypassBinaryCache: true);
+            Assert.True(r4.CoreInstalled);
+            Assert.True(r4.HasActiveProfile);
+            Assert.True(r4.HasEnabledCustomNodes);
+            Assert.True(r4.IsReady);
+
+            Assert.NotNull(sub);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task AddSubscriptionAsync_AutoStartIfReady_StartsCoreOnlyWhenRequestedAndReady()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-autostart-{Guid.NewGuid():N}");
+        var dataDir = Path.Combine(tempRoot, "data");
+        var binDir = Path.Combine(tempRoot, "bin");
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(binDir);
+        try
+        {
+            var store = new AppStore(dataDir);
+            var history = new ProfileHistoryStore(store.RootDirectory);
+            var tx = new TransactionJournal(store.RootDirectory);
+            var recovery = new RecoveryCoordinator(tx);
+            using var core = new CoreManager(store, binDir);
+            using var api = new ClashApiClient();
+            var conns = new ConnectionSnapshotService(api);
+            var sysProxy = new SystemProxyService(store);
+            var ops = new OperationCoordinator();
+            var tracker = new ConfigApplyTracker(ConfigApplyTracker.CaptureInitialDesiredSnapshot(store));
+            var runtime = new RuntimeService(core, api, sysProxy, conns, ops, tracker, new RuntimeServiceHooks(), store);
+            var activation = new ProfileActivationService(store, core, tx, recovery, runtime, tracker);
+
+            var startCalls = 0;
+            var subSvc = new SubscriptionNodeService(
+                store, history, tx, recovery, runtime, tracker,
+                new SubscriptionNodeServiceHooks
+                {
+                    StartCoreAsync = _ =>
+                    {
+                        Interlocked.Increment(ref startCalls);
+                        return Task.CompletedTask;
+                    }
+                },
+                core, activation);
+
+            const string yaml = """
+                proxies:
+                  - name: AutoStartNode
+                    type: ss
+                    server: 1.2.3.4
+                    port: 8388
+                    cipher: aes-256-gcm
+                    password: secret
+                """;
+
+            // 1. Missing binary + autoStartIfReady=true -> saves profile, does NOT start core
+            await subSvc.AddSubscriptionAsync("NoCoreSub", yaml, autoStartIfReady: true);
+            Assert.Equal(0, Volatile.Read(ref startCalls));
+
+            // 2. Binary present + autoStartIfReady=false -> does NOT start core
+            Directory.CreateDirectory(core.FletchDirectory);
+            await File.WriteAllBytesAsync(Path.Combine(core.FletchDirectory, "fletch.exe"), [0x4D, 0x5A]);
+            Assert.NotNull(core.ResolveBinaryPath(bypassCache: true));
+            await subSvc.AddSubscriptionAsync("ManualSub", yaml, autoStartIfReady: false);
+            Assert.Equal(0, Volatile.Read(ref startCalls));
+
+            // 3. Binary present + autoStartIfReady=true -> starts core automatically
+            await subSvc.AddSubscriptionAsync("AutoSub", yaml, autoStartIfReady: true);
+            Assert.Equal(1, Volatile.Read(ref startCalls));
+        }
+        finally
+        {
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }

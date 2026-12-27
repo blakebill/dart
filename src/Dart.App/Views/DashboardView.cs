@@ -2,6 +2,7 @@ using Dart.App.Controls;
 using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Smart;
 using Microsoft.UI.Dispatching;
@@ -14,6 +15,8 @@ using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Microsoft.UI.Xaml.Shapes;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 using Windows.UI;
 using static System.Math;
 using static Dart.App.Helpers.UiKit;
@@ -30,7 +33,9 @@ public sealed partial class DashboardView : ShellPageBase {
     private static readonly (string Key, string? Glyph)[] ModeSpecs =
         [("rule", "\uE8AB"), ("global", "\uE774"), ("direct", "\uE896"), ("block", "\uE733")];
 
-    private readonly Border _statusIconBox = MakeIconChip("\uE950", AccentBlue, 38, 18, 8);
+    private readonly Border _statusIconBox = MakeIconChip("\uE950", AccentBlue, 38, 18, 8),
+        _setupStep1Icon = MakeIconChip("\uE896", AccentBlue, 28, 13, 14),
+        _setupStep2Icon = MakeIconChip("\uE753", AccentBlue, 28, 13, 14);
     private readonly TextBlock _heroHeadline = Txt(size: 18, bold: true, ellipsis: true),
         _heroSubtitle = Txt(size: 11.5, subtle: true, ellipsis: true),
         _routeLinkText = new() { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis },
@@ -38,9 +43,14 @@ public sealed partial class DashboardView : ShellPageBase {
         _kpiNodesText = new() { Text = "0", FontSize = 16, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis },
         _heroPingText = Txt(size: 11.5), _masterPowerLabel = new() { FontSize = 13, FontWeight = FontWeights.SemiBold },
         _downSpeedVal = Txt("↓ 0 B/s", 15, bold: true, ellipsis: true), _downTotalText = Txt(size: 11, subtle: true, ellipsis: true),
-        _upSpeedVal = Txt("↑ 0 B/s", 15, bold: true, ellipsis: true), _upTotalText = Txt(size: 11, subtle: true, ellipsis: true);
+        _upSpeedVal = Txt("↑ 0 B/s", 15, bold: true, ellipsis: true), _upTotalText = Txt(size: 11, subtle: true, ellipsis: true),
+        _setupStep1Desc = Txt(size: 12, subtle: true, wrap: true),
+        _setupInstallStatus = Txt(size: 11.5, subtle: true, wrap: true),
+        _setupStep2ReadyDesc = Txt(size: 12, subtle: true, wrap: true);
     private readonly BadgeSlot _heroStateBadge = new(), _coreUpdateBadge = new(), _peakBadge = new(),
+        _setupStep1Badge = new(), _setupStep2Badge = new(),
         _kpiQualityBadge = new() { Margin = new(0, 2, 0, 0), HorizontalAlignment = HAlign.Left };
+    private readonly ProgressBar _setupInstallProgress = new() { Minimum = 0, Maximum = 100, Visibility = Collapsed };
     private readonly ProgressRing _heroPingRing = MakeProgressRing(12), _masterPowerRing = MakeProgressRing(14);
     private readonly FontIcon _masterPowerIcon = FluentIcon("\uE768", 12);
     private readonly InfoBar _missingCoreBar = MakeInfoBar(InfoBarSeverity.Warning),
@@ -56,8 +66,16 @@ public sealed partial class DashboardView : ShellPageBase {
     private readonly StackPanel _rootStack = new() { Spacing = 10 }, _activeSubBox = new() { Spacing = 6 },
         _eventsList = new() { Spacing = 6 };
     private readonly TrafficChartControl _chart = new(60) { Height = 104 };
-    private Button _coreUpdateBtn = null!, _heroPingBtn = null!, _masterPowerBtn = null!;
-    private HyperlinkButton _routeLinkBtn = null!, _kpiConnsLink = null!, _kpiNodesLink = null!;
+    private Button _coreUpdateBtn = null!, _heroPingBtn = null!, _masterPowerBtn = null!,
+        _setupInstallBtn = null!, _setupAddLocalBtn = null!, _setupImportBtn = null!;
+    private TextBlock _setupInstallLabel = null!, _setupImportLabel = null!;
+    private ProgressRing? _setupInstallRing, _setupImportRing;
+    private FontIcon? _setupInstallIcon, _setupImportIcon;
+    private TextBox _setupNameInput = null!, _setupUrlInput = null!;
+    private CheckBox _setupAutoStartCheck = null!;
+    private StackPanel _setupCard = null!, _setupStep2FormHost = null!, _setupFormBtnsRow = null!, _setupActionBtnsRow = null!;
+    private Grid _setupFormGrid = null!, _setupActionsGrid = null!;
+    private HyperlinkButton _routeLinkBtn = null!, _kpiConnsLink = null!, _kpiNodesLink = null!, _setupManageCoreLink = null!;
     private SelectorBar _modeBar = null!;
     private Action<string[]?, string?> _syncModeBar = null!;
     private Grid _heroBanner = null!;
@@ -65,7 +83,8 @@ public sealed partial class DashboardView : ShellPageBase {
     private Border _heroContainer = null!, _modePanel = null!, _sysProxyCard = null!, _tunCard = null!, _chartSubPanel = null!,
         _kpiQualityBox = null!;
     private Border[] _tierPanels = [];
-    private bool _isCompactWidth, _narrowHero, _suppressSwitchEvents, _hasInitialSyncRender;
+    private bool _isCompactWidth, _narrowHero, _suppressSwitchEvents, _hasInitialSyncRender,
+        _isSetupInstalling, _isSetupImporting, _isSetupDropping, _setupCompact, _setupCoreInstalled;
     private int _controlsLayoutTier = -1, _maxEventRows = 4, _lastActiveSubHash, _lastEventsHash;
     private double _lastHeroH, _lastSeriesH, _lastTier3H;
     private string _lastStaticStringsKey = "", _lastSessionKey = "", _lastCoreUpdateTip = "";
@@ -189,8 +208,9 @@ public sealed partial class DashboardView : ShellPageBase {
         _sysProxyCard.Padding = _tunCard.Padding = new(12, 4, 12, 4);
         OnLoc((lang, _) => (sysTitle.Text, tunTitle.Text) = (I18n.T("dash.sysProxy", lang), "Dart TUN"));
         AddTo(_controlsRow, _modePanel, _sysProxyCard, _tunCard);
+        _setupCard = BuildSetupCard();
         _heroContainer = MakePanel(
-            VStack(10, _heroBanner, _missingCoreBar, _recoveryBar, _consistencyBar, _controlsRow), new(14, 10, 14, 10), layer: true);
+            VStack(10, _heroBanner, _setupCard, _missingCoreBar, _recoveryBar, _consistencyBar, _controlsRow), new(14, 10, 14, 10), layer: true);
 
         var downCard = BuildSeriesCard("\uE896", StatusGreen, _downSpeedVal, _downTotalText,
             v => { _chart.ShowDownload = v; _chart.Redraw(); }, "Show download throughput curve", "显示下载流量曲线");
@@ -227,6 +247,220 @@ public sealed partial class DashboardView : ShellPageBase {
             if (Abs(e.NewSize.Height - _lastTier3H) > 0.5) { _lastTier3H = e.NewSize.Height; SyncChartHeightToViewport(); }
         };
         Content = AddTo(_rootStack, _heroContainer, _tier2Grid, _tier3Grid);
+    }
+
+    private StackPanel BuildSetupCard() {
+        var title = Txt(size: 16, bold: true);
+        AutomationProperties.SetHeadingLevel(title, AutomationHeadingLevel.Level2);
+        var subtitle = Txt(size: 12, subtle: true, wrap: true);
+
+        var step1Title = Txt(size: 13.5, semi: true);
+        _setupManageCoreLink = new() { Padding = new(4, 0, 4, 0), FontSize = 12, VerticalAlignment = VAlign.Center };
+        _setupManageCoreLink.Click += (_, _) => _ = OpenCoreManageAsync();
+        _setupInstallBtn = Id(CreateActionButton("\uE896", "", out _setupInstallLabel, out _setupInstallRing, out _setupInstallIcon,
+            withRing: true, accent: true, bold: true, fontSize: 13, padding: new(14, 0, 14, 0)), "DashboardSetupInstallCoreButton");
+        _setupInstallBtn.Click += async (_, _) => await InstallFletchInlineAsync();
+        _setupInstallStatus.Visibility = Collapsed;
+        var step1DescRow = HStack(6, _setupStep1Desc, _setupManageCoreLink);
+        var step1Right = HStack(6, _setupStep1Badge, _setupInstallBtn);
+        var step1Panel = MakeSubPanel(VStack(8,
+            Cols("Auto,1*,Auto", 12, _setupStep1Icon, VCenter(2, step1Title, step1DescRow), step1Right),
+            _setupInstallProgress, _setupInstallStatus), new(12, 10, 12, 10));
+
+        var step2Title = Txt(size: 13.5, semi: true);
+        _setupStep2Badge.Visibility = Collapsed;
+        _setupStep2ReadyDesc.Visibility = Collapsed;
+        var step2Header = Cols("Auto,1*,Auto", 12, _setupStep2Icon, VCenter(2, step2Title, _setupStep2ReadyDesc), _setupStep2Badge);
+
+        (_setupNameInput, _setupUrlInput) = (CreateCompactTextBox(), Id(CreateCompactTextBox(), "DashboardSetupUrlInput"));
+        var pasteBtn = CreateActionButton("\uE77F", "", out var pasteLbl, out _, out _, fontSize: 12.5, padding: new(12, 0, 12, 0));
+        pasteBtn.Click += async (_, _) => {
+            if ((await ReadClipboardTextAsync())?.Trim() is { Length: > 0 } t) _setupUrlInput.Text = t;
+        };
+        var openFileBtn = CreateActionButton("\uE8E5", "", out var openFileLbl, out _, out _, fontSize: 12.5, padding: new(12, 0, 12, 0));
+        OnClickSafe(openFileBtn, async () => {
+            if (await PickOpenFileAsync(Shell, ".yaml", ".yml", ".txt", ".conf") is { Length: > 0 } p)
+                await ImportSetupLocalFileAsync(p);
+        }, disableSelf: true);
+        _setupFormBtnsRow = Align(HStack(8, pasteBtn, openFileBtn), HAlign.Right);
+        _setupFormGrid = new() { ColumnSpacing = 8, RowSpacing = 8, Children = { _setupNameInput, _setupUrlInput, _setupFormBtnsRow } };
+
+        var dropHintText = Txt(size: 12, subtle: true, wrap: true);
+        dropHintText.TextAlignment = TextAlignment.Center;
+        var dropHintBox = new Border {
+            BorderBrush = DividerBrush(), BorderThickness = new(1), CornerRadius = new(6),
+            Padding = new(12, 8, 12, 8), Child = dropHintText
+        };
+
+        _setupAutoStartCheck = new() { IsChecked = true, VerticalAlignment = VAlign.Center };
+        _setupAutoStartCheck.Checked += (_, _) => UpdateSetupImportButtonLabel(Lang);
+        _setupAutoStartCheck.Unchecked += (_, _) => UpdateSetupImportButtonLabel(Lang);
+
+        _setupAddLocalBtn = Id(MakeBtn(fontSize: 13, padding: new(14, 0, 14, 0)), "DashboardSetupAddLocalButton");
+        OnClickSafe(_setupAddLocalBtn, async () => {
+            if (!await AD.ShowCustomNodeDialogAsync(XamlRoot, Ctrl)) return;
+            if (_setupAutoStartCheck.IsChecked == true && !Ctrl.Core.IsRunning && Ctrl.GetStartReadiness().IsReady)
+                await Ctrl.StartCoreAsync();
+            if (IsPageActive) await RefreshAsync(forceImmediate: true);
+        }, disableSelf: true);
+
+        _setupImportBtn = Id(CreateActionButton("\uE710", "", out _setupImportLabel, out _setupImportRing, out _setupImportIcon,
+            withRing: true, accent: true, bold: true, fontSize: 13, padding: new(14, 0, 14, 0)), "DashboardSetupImportButton");
+        _setupImportBtn.Click += async (_, _) => await ImportSetupSubscriptionAsync(_setupUrlInput.Text);
+        _setupActionBtnsRow = Align(HStack(8, _setupAddLocalBtn, _setupImportBtn), HAlign.Right);
+        _setupActionsGrid = new() { ColumnSpacing = 8, RowSpacing = 8, Children = { _setupAutoStartCheck, _setupActionBtnsRow } };
+        _setupStep2FormHost = VStack(10, _setupFormGrid, dropHintBox, _setupActionsGrid);
+        var step2Panel = MakeSubPanel(VStack(10, step2Header, _setupStep2FormHost), new(12, 10, 12, 10));
+
+        OnLoc((lang, _) => {
+            title.Text = I18n.T("setup.title", lang);
+            subtitle.Text = I18n.T("setup.subtitle", lang);
+            step1Title.Text = I18n.T("setup.step1Title", lang);
+            _setupManageCoreLink.Content = I18n.T("setup.manageCore", lang);
+            _setupInstallLabel.Text = I18n.T("setup.installCore", lang);
+            step2Title.Text = I18n.T("setup.step2Title", lang);
+            _setupStep2ReadyDesc.Text = I18n.T("setup.step2ReadyDesc", lang);
+            SetPlaceholder(_setupNameInput, I18n.T("setup.namePlaceholder", lang));
+            SetPlaceholder(_setupUrlInput, I18n.T("setup.urlPlaceholder", lang));
+            pasteLbl.Text = I18n.T("setup.paste", lang);
+            SetTip(pasteBtn, I18n.T("setup.pasteTip", lang));
+            openFileLbl.Text = I18n.T("setup.openFile", lang);
+            SetTip(openFileBtn, I18n.T("setup.openFileTip", lang));
+            dropHintText.Text = I18n.T("setup.dropHint", lang);
+            _setupAutoStartCheck.Content = I18n.T("setup.autoStart", lang);
+            _setupAddLocalBtn.Content = I18n.T("setup.addLocalNode", lang);
+            UpdateSetupImportButtonLabel(lang);
+        });
+
+        var card = VStack(10, VStack(2, title, subtitle), step1Panel, step2Panel);
+        card.Visibility = Collapsed; card.AllowDrop = true; card.Background = TransparentBrush;
+        card.DragOver += OnSetupDragOver; card.Drop += OnSetupDrop;
+        return card;
+    }
+
+    private void UpdateSetupImportButtonLabel(string lang) {
+        if (_setupImportLabel == null) return;
+        _setupImportLabel.Text = _isSetupImporting ? I18n.T("setup.importing", lang)
+            : (_setupAutoStartCheck.IsChecked == true && _setupCoreInstalled
+                ? I18n.T("setup.importAndStart", lang) : I18n.T("setup.importOnly", lang));
+    }
+
+    private void RenderSetupCard(CoreRuntimeStatus st, string lang) {
+        _setupCoreInstalled = st.CoreInstalled;
+        var hasProfile = !string.IsNullOrEmpty(st.ActiveProfileId);
+
+        UpdateIconChip(_setupStep1Icon, st.CoreInstalled ? "\uE73E" : "\uE896", st.CoreInstalled ? StatusGreen : AccentBlue);
+        SetText(_setupStep1Desc, I18n.T(st.CoreInstalled ? "setup.step1ReadyDesc" : "setup.step1MissingDesc", lang));
+        SetVis(_setupManageCoreLink, st.CoreInstalled);
+        SetVis(_setupStep1Badge, st.CoreInstalled);
+        SetVis(_setupInstallBtn, !st.CoreInstalled);
+        if (st.CoreInstalled) {
+            var verTag = string.IsNullOrWhiteSpace(st.CoreVersion) ? "" : $" · v{st.CoreVersion}";
+            _setupStep1Badge.Set($"{I18n.T("setup.ready", lang)}{verTag}", "pass");
+            if (!_isSetupInstalling) {
+                SetVis(_setupInstallProgress, false);
+                SetVis(_setupInstallStatus, false);
+            }
+        }
+
+        UpdateIconChip(_setupStep2Icon, hasProfile ? "\uE73E" : "\uE753", hasProfile ? StatusGreen : AccentBlue);
+        SetVis(_setupStep2Badge, hasProfile);
+        SetVis(_setupStep2ReadyDesc, hasProfile);
+        SetVis(_setupStep2FormHost, !hasProfile);
+        if (hasProfile) _setupStep2Badge.Set(I18n.T("setup.ready", lang), "pass");
+        UpdateSetupImportButtonLabel(lang);
+    }
+
+    private async Task InstallFletchInlineAsync() {
+        if (_isSetupInstalling) return;
+        _isSetupInstalling = true;
+        _setupInstallBtn.IsEnabled = false;
+        if (_setupInstallIcon != null) SetVis(_setupInstallIcon, false);
+        if (_setupInstallRing != null) SetRingActive(_setupInstallRing, true);
+        _setupInstallProgress.Value = 0;
+        SetVis(_setupInstallProgress, true);
+        SetText(_setupInstallStatus, T("setup.installing"));
+        SetVis(_setupInstallStatus, true);
+        try {
+            await Ctrl.InstallFletchCoreAsync((p, status) => DispatcherQueue.TryEnqueue(() => {
+                if (!Initialized) return;
+                _setupInstallProgress.Value = Clamp(p * 100, 0, 100);
+                if (!string.IsNullOrWhiteSpace(status)) SetText(_setupInstallStatus, status);
+            }));
+            Ctrl.RaiseStateChanged();
+            if (IsPageActive) {
+                await RefreshAsync(forceImmediate: true);
+                if (!Ctrl.GetStartReadiness(bypassBinaryCache: true).HasActiveProfile)
+                    _setupUrlInput.Focus(FocusState.Programmatic);
+            }
+        } catch (OperationCanceledException) { } catch (Exception ex) {
+            SetText(_setupInstallStatus, ex.Message);
+            Ctrl.RaiseToast(ex.Message, true);
+        } finally {
+            _isSetupInstalling = false;
+            _setupInstallBtn.IsEnabled = true;
+            if (_setupInstallRing != null) SetRingActive(_setupInstallRing, false);
+            if (_setupInstallIcon != null) SetVis(_setupInstallIcon, true);
+            SetVis(_setupInstallProgress, false);
+        }
+    }
+
+    private async Task ImportSetupSubscriptionAsync(string input, string? explicitName = null) {
+        if (_isSetupImporting) return;
+        _isSetupImporting = true;
+        UpdateSetupImportButtonLabel(Lang);
+        try {
+            await RunSafe(async () => {
+                var autoStart = _setupAutoStartCheck.IsChecked == true;
+                var name = explicitName ?? _setupNameInput.Text;
+                await Ctrl.AddSubscriptionAsync(name, input, autoStartIfReady: autoStart);
+                _setupNameInput.Text = _setupUrlInput.Text = "";
+                if (IsPageActive) await RefreshAsync(forceImmediate: true);
+            }, _setupImportBtn, _setupImportRing, _setupImportIcon);
+        } finally {
+            _isSetupImporting = false;
+            UpdateSetupImportButtonLabel(Lang);
+        }
+    }
+
+    private async Task ImportSetupLocalFileAsync(string filePath) {
+        try {
+            var info = new FileInfo(filePath);
+            if (!info.Exists) throw new FileNotFoundException(T("setup.fileMissing"), filePath);
+            if (info.Length > SubscriptionService.MaxSubscriptionBytes)
+                throw new InvalidDataException(T("setup.fileTooLarge"));
+            var name = !string.IsNullOrWhiteSpace(_setupNameInput.Text)
+                ? _setupNameInput.Text.Trim() : Path.GetFileNameWithoutExtension(filePath);
+            await ImportSetupSubscriptionAsync(await File.ReadAllTextAsync(filePath), name);
+        } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); }
+    }
+
+    private void OnSetupDragOver(object sender, DragEventArgs e) {
+        var ok = e.DataView.Contains(StandardDataFormats.StorageItems)
+            || e.DataView.Contains(StandardDataFormats.Text) || e.DataView.Contains(StandardDataFormats.WebLink);
+        e.AcceptedOperation = ok ? DataPackageOperation.Copy : DataPackageOperation.None;
+        if (!ok) return;
+        e.DragUIOverride.Caption = T("setup.dropCaption");
+        e.DragUIOverride.IsCaptionVisible = e.DragUIOverride.IsGlyphVisible = true;
+    }
+
+    private async void OnSetupDrop(object sender, DragEventArgs e) {
+        if (_isSetupDropping || _isSetupImporting) return;
+        (_isSetupDropping, var def) = (true, e.GetDeferral());
+        (List<string>? paths, string? text, var badStorage) = (null, null, false);
+        try {
+            if (e.DataView.Contains(StandardDataFormats.StorageItems)) {
+                paths = [.. (await e.DataView.GetStorageItemsAsync()).OfType<StorageFile>()
+                    .Where(static f => f.Path.Length > 0).Select(static f => f.Path)];
+                badStorage = paths.Count == 0;
+            } else if (e.DataView.Contains(StandardDataFormats.WebLink)) text = (await e.DataView.GetWebLinkAsync())?.ToString();
+            else if (e.DataView.Contains(StandardDataFormats.Text)) text = (await e.DataView.GetTextAsync())?.Trim();
+        } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { def.Complete(); }
+        try {
+            if (badStorage) Ctrl.RaiseToast(T("setup.unsupportedDrop"), true);
+            else if (paths is { Count: > 0 }) foreach (var p in paths) await ImportSetupLocalFileAsync(p);
+            else if (!string.IsNullOrEmpty(text)) await ImportSetupSubscriptionAsync(text);
+        } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { _isSetupDropping = false; }
     }
 
     private Border BuildSeriesCard(string glyph, Color accent, TextBlock speed, TextBlock total,
@@ -353,6 +587,16 @@ public sealed partial class DashboardView : ShellPageBase {
             _isCompactWidth = compact; layoutChanged = true;
             ReflowGrid(_tier2Grid, compact, [1.32, 1.0], [_tierPanels[0], _tierPanels[1]]);
             ReflowGrid(_tier3Grid, compact, [1.05, 1.15], [_tierPanels[2], _tierPanels[3]]);
+        }
+        if (force || compact != _setupCompact) {
+            _setupCompact = compact;
+            SetCols(_setupFormGrid, compact ? "1*,Auto" : "164,1*,Auto", compact ? 2 : 0);
+            SetPos(_setupNameInput, 0, 0);
+            SetPos(_setupUrlInput, compact ? 1 : 0, compact ? 0 : 1, compact ? 2 : 1);
+            SetPos(_setupFormBtnsRow, 0, compact ? 1 : 2);
+            SetCols(_setupActionsGrid, compact ? "1*" : "1*,Auto", compact ? 2 : 0);
+            SetPos(_setupAutoStartCheck, 0, 0);
+            SetPos(_setupActionBtnsRow, compact ? 1 : 0, compact ? 0 : 1);
         }
         if (layoutChanged) SyncChartHeightToViewport();
         if (force) _chart.Redraw();
@@ -502,6 +746,12 @@ public sealed partial class DashboardView : ShellPageBase {
         UpdateIconChip(_statusIconBox, showWarnChip ? "\uE7BA" : st.Running ? (st.TunOn ? "\uEA18" : "\uE73E") : "\uE950",
             showWarnChip ? StatusYellow : !st.Running ? AccentBlue : st.TunOn ? AccentTeal : StatusGreen);
 
+        var isReady = st.CoreInstalled && !string.IsNullOrEmpty(st.ActiveProfileId);
+        var showSetup = !st.Running && !isReady;
+        SetVis(_heroBanner, !showSetup);
+        SetVis(_setupCard, showSetup);
+        if (showSetup) RenderSetupCard(st, lang);
+
         var (pGlyph, pLbl) = (st.Running ? "\uE71A" : "\uE768", st.Running ? (en ? "Stop Core" : "停止内核") : (en ? "Start Core" : "启动内核"));
         if (!Eq(_masterPowerIcon.Glyph, pGlyph)) _masterPowerIcon.Glyph = pGlyph;
         SetText(_masterPowerLabel, pLbl); SetStyle(_masterPowerBtn, st.Running ? null : TryGetStyle("AccentButtonStyle"));
@@ -559,19 +809,23 @@ public sealed partial class DashboardView : ShellPageBase {
             SetName(_heroPingBtn, en ? "Probe outbound latency" : "探测当前节点延迟");
         }
         _syncModeBar(null, st.ClashMode);
+        _controlsRow.Opacity = showSetup ? 0.6 : 1.0;
+        _controlsRow.IsHitTestVisible = !showSetup;
+        _modeBar.IsEnabled = !showSetup;
         SetSwitchSuppressed(_sysProxySwitch, st.SystemProxyOn);
-        _sysProxySwitch.IsEnabled = (st.Running && !s.EnableTun) || st.SystemProxyOn;
+        _sysProxySwitch.IsEnabled = !showSetup && ((st.Running && !s.EnableTun) || st.SystemProxyOn);
         SetToolTipIfChanged(_sysProxyCard, s.EnableTun ? (en ? "Not required while TUN mode is active" : "启用 TUN 模式时无需开启系统代理")
             : st.SystemProxyOn ? $"127.0.0.1:{s.MixedPort}"
             : (en ? "Route proxy-aware apps through local proxy" : "启用后，支持系统代理的应用将自动转发流量"));
         SetSwitchSuppressed(_tunSwitch, s.EnableTun);
+        _tunSwitch.IsEnabled = !showSetup;
         SetToolTipIfChanged(_tunCard, st.TunOn ? (en ? "Dart TUN virtual adapter is active" : "Dart TUN 虚拟网卡运行中")
             : (en ? "Capture all system traffic via Dart TUN without restarting the app (UAC elevation required once)"
                   : "通过 Dart TUN 虚拟网卡接管全局流量，无需重启软件（首次开启将请求一次管理员授权）"));
 
         (_missingCoreBar.Message, _missingCoreActionBtn.Content, _missingCoreBar.IsOpen) =
-            (I18n.T("dash.missingFletch", lang), en ? "Manage Core" : "管理内核", !st.CoreInstalled);
-        SetVis(_missingCoreBar, !st.CoreInstalled);
+            (I18n.T("dash.missingFletch", lang), I18n.T("setup.manageCore", lang), !showSetup && !st.CoreInstalled);
+        SetVis(_missingCoreBar, !showSetup && !st.CoreInstalled);
         RenderRecoveryBar(st, en, isRecUnk, isRecReq, isFaulted, isCfgSync, faultMsg, showRecoveryBar);
         if (showConsistencyBar) {
             _consistencyBar.Severity = isCfgRec ? InfoBarSeverity.Error : InfoBarSeverity.Warning;

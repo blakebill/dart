@@ -617,6 +617,14 @@ public sealed record BackupStoreVerificationSnapshot(
     public string? ManifestToken => Manifest?.ToToken();
 }
 
+public readonly record struct CoreStartReadiness(
+    bool CoreInstalled,
+    bool HasActiveProfile,
+    bool HasSubscriptions,
+    bool HasEnabledCustomNodes) {
+    public bool IsReady => CoreInstalled && HasActiveProfile;
+}
+
 public sealed class CoreRuntimeStatus {
     public bool Running { get; set; }
     public bool SystemProxyOn { get; set; }

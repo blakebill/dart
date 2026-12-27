@@ -38,8 +38,32 @@ public static class I18n {
         "tools.uwp|UWP 回环豁免|UWP Loopback;tools.mcp|CLI 与 MCP 接入|CLI & MCP;" +
         "logs.all|全部|All;logs.debug|调试|Debug;logs.info|信息|Info;" +
         "logs.warn|警告|Warning;logs.error|错误|Error;logs.autoScroll|自动滚动|Auto-scroll;logs.clear|清空|Clear;" +
-        "tray.running|● 运行中|● Running;tray.stopped|○ 已停止|○ Stopped;tray.proxyMode|代理模式|Proxy mode;" +
-        "tray.showWindow|显示窗口|Show window;tray.quit|退出|Quit";
+        "tray.running|● 运行中|● Running;tray.stopped|○ 已停止|○ Stopped;tray.setupRequired|○ 需要配置|○ Setup Required;" +
+        "tray.proxyMode|代理模式|Proxy mode;tray.showWindow|显示窗口|Show window;tray.quit|退出|Quit;" +
+        "status.setupRequired|需要配置|Setup Required;power.setup|前往配置|Complete Setup;" +
+        "setup.title|开始使用 Dart|Get Started with Dart;" +
+        "setup.subtitle|完成以下两步即可启动代理服务。|Complete these two steps to start proxying.;" +
+        "setup.step1Title|1. 安装 Fletch 内核|1. Fletch Core;" +
+        "setup.step1ReadyDesc|内核已就绪。|Core binary installed and ready.;" +
+        "setup.step1MissingDesc|在线下载并安装 Fletch 内核以启用代理服务。|Download and install Fletch Core inline to enable proxying.;" +
+        "setup.manageCore|管理内核|Manage Core;setup.installCore|安装 Fletch 内核|Install Fletch Core;" +
+        "setup.installing|正在下载并安装 Fletch 内核...|Downloading and installing Fletch Core...;" +
+        "setup.ready|已就绪|Ready;" +
+        "setup.step2Title|2. 导入订阅或添加本地节点|2. Import Subscription or Local Node;" +
+        "setup.step2ReadyDesc|已存在可用配置。安装 Fletch 内核后即可启动代理。|A profile is ready. Install Fletch Core above to start proxying.;" +
+        "setup.namePlaceholder|可选名称|Optional name;" +
+        "setup.urlPlaceholder|粘贴 Clash 订阅链接，或将 YAML 文件拖放到此处|Paste Clash subscription URL or drop YAML file here;" +
+        "setup.paste|粘贴|Paste;setup.pasteTip|从剪贴板粘贴|Paste from clipboard;" +
+        "setup.openFile|打开文件|Open File;setup.openFileTip|导入本地 Clash YAML 或文本配置|Import local Clash YAML or text profile;" +
+        "setup.dropHint|拖放 Clash YAML 配置文件到此卡片任意位置|Drag and drop a Clash YAML file anywhere on this card;" +
+        "setup.dropCaption|拖放导入 Clash YAML 或订阅配置|Drop to import Clash YAML or subscription;" +
+        "setup.autoStart|导入后自动启动内核|Start Core after import;" +
+        "setup.addLocalNode|添加本地节点|Add Local Node;" +
+        "setup.importAndStart|导入并启动|Import & Start;setup.importOnly|导入|Import;" +
+        "setup.importing|正在导入...|Importing...;" +
+        "setup.unsupportedDrop|不支持所拖放的项目类型。|Unsupported file dropped.;" +
+        "setup.fileMissing|所选文件不存在。|Selected file does not exist.;" +
+        "setup.fileTooLarge|配置文件超过 32 MB 大小限制。|Profile file exceeds the 32 MB limit.";
 
     private static readonly FrozenDictionary<string, (string Zh, string En)> Strings = Table.Split(';')
         .Select(static e => e.Split('|')).ToFrozenDictionary(static p => p[0], static p => (p[1], p[2]), StringComparer.Ordinal);

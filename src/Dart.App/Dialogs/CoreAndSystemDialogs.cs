@@ -48,9 +48,11 @@ public static partial class AppDialogs {
                 msg.Text = T($"Fletch Core v{curVer} is up to date. Core updates are independent from Dart app releases.",
                     $"当前 Fletch 内核（v{curVer}）已是最新版本；内核支持独立在线更新，无需升级主程序。");
         }
+        bool CanRestartCore() => ctrl.Core.IsRunning || ctrl.GetStartReadiness(bypassBinaryCache: true).IsReady;
         void ApplyUi(string? ver, string? bin, bool kSmart, CoreRuntimeStatus? live, bool pending = false, bool check = false) {
-            (dlg.PrimaryButtonText, dlg.IsPrimaryButtonEnabled) = (pending
-                ? T("Download & Install Fletch", "下载安装 Fletch") : T("Download / Update Fletch", "下载 / 更新 Fletch"), !scope.Busy);
+            (dlg.PrimaryButtonText, dlg.IsPrimaryButtonEnabled, dlg.IsSecondaryButtonEnabled) = (pending
+                ? T("Download & Install Fletch", "下载安装 Fletch") : T("Download / Update Fletch", "下载 / 更新 Fletch"),
+                !scope.Busy, !scope.Busy && !pending && CanRestartCore());
             pathText.Text = $"{(ver != null ? $"Fletch v{ver}" : T("Not installed", "未安装"))}\n{bin ?? ctrl.Core.FletchDirectory}";
             smartBadge.Set(pending ? T("Not installed", "尚未安装") : kSmart ? T("Supported", "支持") : T("App-managed", "客户端接管"),
                 pending || !kSmart ? "neutral" : "pass");
@@ -95,14 +97,18 @@ public static partial class AppDialogs {
                 ApplyUi(ver, nextBin, nextSt.KernelSmart || nextBin != null, nextSt);
             }
             ctrl.RaiseStateChanged();
-        }, lockSecondary: true, onClick: () => checkSeq++);
+        }, lockSecondary: true, onClick: () => checkSeq++, canEnableSecondary: CanRestartCore);
         BindDeferredClick(dlg, false, async e => {
             if (scope.Busy || scope.Closed) { e.Cancel = true; return; }
+            if (!CanRestartCore()) { e.Cancel = true; return; }
             Exception? fail = null;
             await scope.RunExclusiveAsync(ct => ctrl.Core.IsRunning ? ctrl.RestartCoreIfRunningAsync(ct) : ctrl.StartCoreAsync(ct),
-                busy => dlg.IsPrimaryButtonEnabled = dlg.IsSecondaryButtonEnabled = !busy, ex => fail = ex);
+                busy => {
+                    dlg.IsPrimaryButtonEnabled = !busy;
+                    dlg.IsSecondaryButtonEnabled = !busy && CanRestartCore();
+                }, ex => fail = ex);
             if (fail != null) throw fail;
-        }, toastCtrl: ctrl, cancelOnError: false);
+        }, toastCtrl: ctrl, cancelOnError: true);
         await scope.ShowAsync(dlg);
     }
 

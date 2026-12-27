@@ -185,6 +185,9 @@ public sealed partial class DartController {
             })]
         };
     }
+    public CoreStartReadiness GetStartReadiness(bool bypassBinaryCache = false) =>
+        _activation.GetStartReadiness(bypassBinaryCache);
+
     public CoreRuntimeStatus CaptureRuntimeStatusSnapshotSync() {
         var desired = CaptureCurrentDesiredSnapshot();
         var (running, bin, last) = (Core.IsRunning, Core.ResolveBinaryPath(), LastRuntimeStatus);

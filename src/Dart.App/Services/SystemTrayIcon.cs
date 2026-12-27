@@ -214,9 +214,11 @@ public sealed partial class SystemTrayIcon : IDisposable {
             W32.AppendMenuW(m, W32.MF_STRING | (isChecked ? W32.MF_CHECKED : 0u) | (disabled ? W32.MF_GRAYED : 0u), id, text);
         static void AddSep(nint m) => W32.AppendMenuW(m, W32.MF_SEPARATOR, 0, null);
         try {
+            var readiness = _controller.GetStartReadiness();
+            var toggleDisabled = !running && !readiness.IsReady;
             AddItem(hMenu, 0, AppConstants.AppName, disabled: true); AddSep(hMenu);
-            AddItem(hMenu, 0, I18n.T(running ? "tray.running" : "tray.stopped", lang), disabled: true);
-            AddItem(hMenu, CmdToggleCore, I18n.T(running ? "power.stop" : "power.start", lang));
+            AddItem(hMenu, 0, I18n.T(running ? "tray.running" : (!readiness.IsReady ? "tray.setupRequired" : "tray.stopped"), lang), disabled: true);
+            AddItem(hMenu, CmdToggleCore, I18n.T(running ? "power.stop" : "power.start", lang), disabled: toggleDisabled);
             var spDis = (!running || _controller.Store.CurrentEnableTun) && !sysProxyOn;
             AddItem(hMenu, CmdToggleSysProxy, I18n.T("dash.sysProxy", lang), isChecked: sysProxyOn, disabled: spDis);
             AddSep(hMenu);
@@ -241,6 +243,10 @@ public sealed partial class SystemTrayIcon : IDisposable {
         try {
             switch (cmd) {
                 case CmdToggleCore:
+                    if (!_controller.Core.IsRunning && !_controller.GetStartReadiness().IsReady) {
+                        _showWindow();
+                        break;
+                    }
                     if (!_controller.Core.IsRunning && _controller.Store.CurrentEnableTun
                         && !AdminService.IsAdministrator() && !_controller.Core.CanStartTunWithoutElevation())
                         await _toggleCoreWithUiAsync();

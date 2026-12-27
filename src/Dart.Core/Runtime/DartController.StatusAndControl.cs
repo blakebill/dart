@@ -380,6 +380,33 @@ public sealed partial class DartController {
         RefreshRecoverySummarySnapshot();
         RaiseStateChanged();
     }, ct);
+    public Task<bool> SetSystemProxyBypassAsync(bool useDefault, IEnumerable<string>? customEntries, CancellationToken ct = default) =>
+        RunLifecycleAsync(async opCt => {
+            var prev = Cfg;
+            var normalized = AppStore.NormalizeSystemProxyBypass(customEntries);
+            var s = SetCfg(x => {
+                x.UseDefaultSystemProxyBypass = useDefault;
+                x.SystemProxyBypass = normalized;
+            });
+            if (!_runtime.SystemProxyOn) {
+                RaiseStateChanged();
+                return false;
+            }
+            try {
+                var applied = await CA(SystemProxy.EnableOwnedProxyAsync(s.MixedPort, opCt));
+                RefreshRecoverySummarySnapshot();
+                RaiseStateChanged();
+                return applied;
+            } catch {
+                Try(() => SetCfg(x => {
+                    x.UseDefaultSystemProxyBypass = prev.UseDefaultSystemProxyBypass;
+                    x.SystemProxyBypass = [.. prev.SystemProxyBypass];
+                }));
+                RefreshRecoverySummarySnapshot();
+                RaiseStateChanged();
+                throw;
+            }
+        }, ct);
     public Task SetSmartModeAsync(string mode, CancellationToken ct = default) {
         var prev = Cfg.SmartMode;
         SetCfg(s => s.SmartMode = mode);

@@ -190,12 +190,22 @@ public sealed partial class SettingsView : ShellPageBase {
             "Automatically launch Dart when signing in to Windows", _autoLaunchSwitch,
             RegRow("\uEC46", "开机静默启动", "Silent Start at Login", "随系统启动时隐藏至托盘，手动启动正常显示",
                 "Minimize to tray at login; manual launch opens the window", _silentStartSwitch), true);
+        var sysProxyBypassBtn = Id(MakeBtn(), "SettingsSystemProxyBypassButton");
+        _locUpdaters.Add((en, s) => {
+            var cnt = s.SystemProxyBypass.Count;
+            sysProxyBypassBtn.Content = s.UseDefaultSystemProxyBypass
+                ? (cnt == 0 ? (en ? "Default · Edit" : "默认 · 编辑") : (en ? $"Default +{cnt} · Edit" : $"默认 +{cnt} 项 · 编辑"))
+                : (en ? $"{cnt} custom · Edit" : $"自定义 {cnt} 项 · 编辑");
+        });
+        OnClickSafe(sysProxyBypassBtn, async () => { if (await AD.ShowSystemProxyBypassDialogAsync(XamlRoot, Ctrl)) await RefreshAsync(); });
         AddTo(_paneGeneral,
             RegCard("\uF2B7", "界面显示语言", "Display Language", "选择应用程序界面显示语言", "Choose application display language", langCombo),
             RegCard("\uE793", "窗口外观主题", "App Theme", "选择浅色、深色或跟随系统主题", "Choose Light, Dark, or Windows default theme", themeCombo),
             _startupExpander,
             BindToggleCard("\uE774", "启动时自动开启系统代理", "Auto System Proxy", "启动内核时自动启用系统代理，停止时还原",
                 "Enable System Proxy when core starts and restore on stop", s => s.AutoSetSystemProxy, (s, on) => s.AutoSetSystemProxy = on),
+            RegCard("\uE72E", "系统代理绕过列表", "System Proxy Bypass", "配置不经过 Windows 系统代理的域名、IP 与通配符规则（保存后实时生效）",
+                "Configure domains, IPs, and wildcards that bypass Windows System Proxy (applies live)", sysProxyBypassBtn),
             BindToggleCard("\uEA8F", "状态与后台异常通知", "Notifications", "在内核异常或状态变更时发送 Windows 通知",
                 "Show Windows notifications for status changes and errors", s => s.Notifications, (s, on) => s.Notifications = on));
         var (subTabFrame, navCatPane) = CreateSubTabFrame(_paneGeneral, 0); _navigateCatPane = navCatPane;

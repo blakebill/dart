@@ -182,6 +182,8 @@ public sealed class AppSettings {
     public List<string> TunBypassDomains { get; set; } = [];
     public string LogLevel { get; set; } = "info";
     public bool AutoSetSystemProxy { get; set; } = true;
+    public bool UseDefaultSystemProxyBypass { get; set; } = true;
+    public List<string> SystemProxyBypass { get; set; } = [];
     public bool AutoLaunch { get; set; }
     public bool SilentStart { get; set; }
     public bool Notifications { get; set; } = true;
@@ -207,8 +209,8 @@ public sealed class AppSettings {
         var c = (AppSettings)MemberwiseClone();
         (c.TunStack, c.TunMtu, c.TunDnsMode, c.ControlMode) = (AC.NormalizeTunStack(TunStack),
             AC.NormalizeTunMtu(TunMtu), AC.NormalizeTunDnsMode(TunDnsMode), ControlConstants.NormalizeMode(ControlMode));
-        (c.TunBypassCidrs, c.TunBypassProcesses, c.TunBypassDomains, c.SmartRegions) =
-            ([.. TunBypassCidrs], [.. TunBypassProcesses], [.. TunBypassDomains], [.. SmartRegions]);
+        (c.TunBypassCidrs, c.TunBypassProcesses, c.TunBypassDomains, c.SystemProxyBypass, c.SmartRegions) =
+            ([.. TunBypassCidrs], [.. TunBypassProcesses], [.. TunBypassDomains], [.. SystemProxyBypass ?? []], [.. SmartRegions]);
         (c.RuleOverrides, c.RuleGroupSelections) = (new(RuleOverrides, SC.Ordinal), new(RuleGroupSelections, SC.Ordinal));
         return c;
     }

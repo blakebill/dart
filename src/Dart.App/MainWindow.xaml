@@ -154,7 +154,24 @@
           <TextBlock x:Name="PageHeaderTitle" Text="控制台" Style="{ThemeResource TitleTextBlockStyle}"
             FontSize="28" FontWeight="Bold" AutomationProperties.HeadingLevel="Level1" />
         </Border>
-        <InfoBar x:Name="GlobalToast" Grid.Row="1" Margin="24,0,24,8" IsClosable="True" />
+        <InfoBar x:Name="GlobalToast" Grid.Row="1" Margin="24,0,24,8" IsClosable="True" Closed="OnGlobalToastClosed">
+          <InfoBar.Content>
+            <StackPanel x:Name="GlobalToastActions" Orientation="Horizontal" Spacing="8" Margin="0,0,0,10" Visibility="Collapsed">
+              <Button x:Name="GlobalToastCopyBtn" AutomationProperties.AutomationId="GlobalToastCopyButton"
+                Height="30" Padding="10,0,10,0" CornerRadius="6" Click="OnGlobalToastCopyClick">
+                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                  <FontIcon x:Name="GlobalToastCopyIcon" Glyph="&#xE8C8;" FontSize="13" VerticalAlignment="Center"
+                    AutomationProperties.AccessibilityView="Raw" />
+                  <TextBlock x:Name="GlobalToastCopyLabel" Text="复制" FontSize="12.5" VerticalAlignment="Center" />
+                </StackPanel>
+              </Button>
+              <Button x:Name="GlobalToastViewLogsBtn" AutomationProperties.AutomationId="GlobalToastViewLogsButton"
+                Height="30" Padding="10,0,10,0" CornerRadius="6" Click="OnGlobalToastViewLogsClick">
+                <TextBlock x:Name="GlobalToastViewLogsLabel" Text="查看日志" FontSize="12.5" VerticalAlignment="Center" />
+              </Button>
+            </StackPanel>
+          </InfoBar.Content>
+        </InfoBar>
         <ScrollViewer x:Name="WorkspaceScroll" Grid.Row="2" Padding="24,4,24,20" IsTabStop="False"
           UseSystemFocusVisuals="False" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
           VerticalScrollBarVisibility="Auto" SizeChanged="OnWorkspaceScrollSizeChanged">

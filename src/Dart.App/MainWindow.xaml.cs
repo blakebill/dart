@@ -59,6 +59,7 @@ public sealed partial class MainWindow : Window {
     private readonly AccessibilitySettings _a11ySettings = new();
     private readonly DispatcherQueue _dispatcher;
     private readonly NavigationViewItem[] _navItems;
+    private readonly StackPanel _toastActionsPanel;
     private readonly List<string> _errorToastHistory = [];
     private nint _hwnd;
     private uint _pendingDpi, _lastWindowDpi;
@@ -73,15 +74,16 @@ public sealed partial class MainWindow : Window {
     private bool _pendingForceReflow, _pendingClampReflow, _needsBridgeSizeResync, _suppressNavEvent;
     private bool _highContrastSubscribed, _sidebarCollapsed, _wasMaximizedBeforeHide, _wasArrangedBeforeHide;
     private bool _isDeepSleeping, _isPowerTransitioning, _whatsNewChecked, _wtsRegistered, _pendingSessionReflowOnReconnect;
+    private bool _toastCopyFeedbackActive;
     private bool? _lastShortWindow;
     private volatile bool _allowRealDestroy, _isHiddenInTray, _isSessionDisconnectedOrLocked, _isWindowActivated;
     private int _logCoalescePending, _refreshVersion, _toastSeq;
     private ToastNotification? _pendingNotification;
     private long _lastNavTick;
-    private string _activeProfileLabel = "", _activeTab = "dashboard";
+    private string _activeProfileLabel = "", _activeTab = "dashboard", _activeErrorToastMessage = "";
     private string? _savedNodesSubTab, _lastLabelsLang, _lastLabelsTab;
     private (string? ActiveId, int Count, string Name, string Lang) _profileMenuCache;
-    private DispatcherQueueTimer? _toastTimer, _logCoalesceTimer, _boundsSaveTimer, _reflowTimer, _snapBridgeSyncTimer;
+    private DispatcherQueueTimer? _toastTimer, _toastCopyTimer, _logCoalesceTimer, _boundsSaveTimer, _reflowTimer, _snapBridgeSyncTimer;
     private DispatcherQueueTimer? _sessionReconnectTimer;
     private MenuFlyout? _themeFlyout;
 
@@ -121,6 +123,9 @@ public sealed partial class MainWindow : Window {
     public MainWindow(DartController ctrl, Action onCloseToTrayRequested, string? initialTab = null) {
         (_ctrl, _onCloseToTrayRequested, _dispatcher) = (ctrl, onCloseToTrayRequested, DispatcherQueue);
         App.CurrentApp.RegisterActiveMainWindow(this); InitializeComponent();
+        _toastActionsPanel = GlobalToastActions;
+        GlobalToast.Content = null;
+        SetStyle(GlobalToastViewLogsBtn, TryGetStyle("AccentButtonStyle"));
         ApplySafeSystemBackdrop();
         ExtendsContentIntoTitleBar = true; SetTitleBar(AppTitleBar);
         AppTitleBar.Subtitle = $"v{AppConstants.AppVersion}";
@@ -290,8 +295,9 @@ public sealed partial class MainWindow : Window {
         DispatcherQueue.TryEnqueue(() => { if (IsLive) _ = RefreshShellAndActiveTabAsync(); });
     }
     private void OnContentFrameNavigationFailed(object s, NavigationFailedEventArgs e) {
-        e.Handled = true; _ctrl.Core.AppendGuiLog($"Page navigation failed ({e.SourcePageType.Name}): {e.Exception?.Message}");
-        ShowToast(e.Exception?.Message ?? "Navigation failed", isError: true, ToastActionKind.CopyError);
+        e.Handled = true;
+        _ctrl.Core.AppendGuiLog(DartController.FormatGuiErrorMessage($"Page navigation failed ({e.SourcePageType.Name}): {e.Exception?.Message}"));
+        ShowToast(e.Exception?.Message ?? "Navigation failed", isError: true, ToastActionKind.CopyError, logError: false);
     }
 
     // ==================== THEMING, I18N & PROFILE MENU ====================
@@ -354,6 +360,7 @@ public sealed partial class MainWindow : Window {
             var fly = EnsureThemeFlyout();
             for (var i = 0; i < ThemeOptions.Length; i++)
                 if (fly.Items[i] is RadioMenuFlyoutItem r) r.Text = I18n.T(ThemeOptions[i].Key, lang);
+            ApplyToastStaticLabels(lang);
         }
         if (string.Equals(_lastLabelsTab, _activeTab, StringComparison.OrdinalIgnoreCase)) return;
         _lastLabelsTab = _activeTab;
@@ -453,7 +460,7 @@ public sealed partial class MainWindow : Window {
     private void StopShellTimers() {
         _boundsSaveTimer?.Stop(); _reflowTimer?.Stop();
         _snapBridgeSyncTimer?.Stop(); _sessionReconnectTimer?.Stop();
-        _logCoalesceTimer?.Stop(); _toastTimer?.Stop();
+        _logCoalesceTimer?.Stop(); _toastTimer?.Stop(); _toastCopyTimer?.Stop();
         Volatile.Write(ref _logCoalescePending, 0);
     }
     private void ClearContentFrame(bool restoreCacheSize) {
@@ -466,7 +473,8 @@ public sealed partial class MainWindow : Window {
     }
     private void SuspendForegroundUiForBackground(bool focusRoot) {
         _toastSeq++;
-        _toastTimer?.Stop(); GlobalToast.IsOpen = false; GlobalToast.ActionButton = null;
+        _toastTimer?.Stop(); _toastCopyTimer?.Stop(); _toastCopyFeedbackActive = false;
+        GlobalToast.IsOpen = false; GlobalToast.ActionButton = null;
         if (LastTrafficSample is { } prev) LastTrafficSample = prev with { Up = 0, Down = 0 };
         AppDialogs.DismissActiveDialog(); ShellFileDialogCom.DismissActiveDialog();
         _ctrl.Connections.TrimForBackground();
@@ -501,7 +509,7 @@ public sealed partial class MainWindow : Window {
                 SetVis(NavConnsBadge, snap.TotalConnections > 0);
             }
             if (CurrentShellPage is { } activePage) await activePage.RefreshPageAsync(st, forceImmediate);
-        } catch (Exception ex) { _ctrl.Core.AppendGuiLog($"UI refresh error ({_activeTab}): {ex.Message}"); ShowToast(ex.Message, true, ToastActionKind.CopyError); }
+        } catch (Exception ex) { _ctrl.Core.AppendGuiLog(DartController.FormatGuiErrorMessage($"UI refresh error ({_activeTab}): {ex.Message}")); ShowToast(ex.Message, true, ToastActionKind.CopyError, logError: false); }
     }
 
     private void OnControllerStateChanged() { if (IsLive && !App.CurrentApp.IsDisplayOff) _dispatcher.TryEnqueue(() => _ = RefreshShellAndActiveTabAsync()); }
@@ -509,7 +517,7 @@ public sealed partial class MainWindow : Window {
         if (_allowRealDestroy) return;
         if (IsLive) {
             _dispatcher.TryEnqueue(() => {
-                if (IsLive) ShowToast(notification);
+                if (IsLive) ShowToast(notification, logError: false);
                 else if (!_allowRealDestroy && notification.Severity != ToastSeverity.Success)
                     _pendingNotification = notification;
             });
@@ -537,24 +545,72 @@ public sealed partial class MainWindow : Window {
             });
         })) Volatile.Write(ref _logCoalescePending, 0);
     }
-    public void ShowToast(string message, bool isError) =>
-        ShowToast(new ToastNotification(message, isError ? ToastSeverity.Error : ToastSeverity.Success));
-    public void ShowToast(string message, bool isError, ToastActionKind action) =>
-        ShowToast(new ToastNotification(message, isError ? ToastSeverity.Error : ToastSeverity.Success, action));
-    public void ShowToast(ToastNotification notification) {
+    private void ApplyToastStaticLabels(string lang) {
+        var en = IsEn(lang);
+        var copyLbl = _toastCopyFeedbackActive ? (en ? "Copied" : "已复制") : (en ? "Copy" : "复制");
+        var viewLogsLbl = I18n.T("dash.viewLogs", lang);
+        SetText(GlobalToastCopyLabel, copyLbl);
+        SetText(GlobalToastViewLogsLabel, viewLogsLbl);
+        SetA11y(GlobalToastCopyBtn, en ? "Copy error message" : "复制错误信息", en ? "Copy error message to clipboard" : "复制错误信息到剪贴板");
+        SetA11y(GlobalToastViewLogsBtn, viewLogsLbl, en ? "Open Logs view" : "前往运行日志页面");
+        if (GlobalToast.IsOpen && GlobalToast.Severity == InfoBarSeverity.Error)
+            GlobalToast.Title = en ? "Runtime Error" : "运行错误";
+    }
+    private void OnGlobalToastCopyClick(object s, RoutedEventArgs e) {
+        if (string.IsNullOrEmpty(_activeErrorToastMessage)) return;
+        CopyText(_activeErrorToastMessage);
+        _toastCopyFeedbackActive = true;
+        GlobalToastCopyIcon.Glyph = "\uE73E";
+        SetText(GlobalToastCopyLabel, IsEn(_ctrl.Store.CurrentLanguage) ? "Copied" : "已复制");
+        RestartOneShotTimer(ref _toastCopyTimer, TimeSpan.FromMilliseconds(1500), () => {
+            if (_allowRealDestroy) return;
+            _toastCopyFeedbackActive = false;
+            GlobalToastCopyIcon.Glyph = "\uE8C8";
+            SetText(GlobalToastCopyLabel, IsEn(_ctrl.Store.CurrentLanguage) ? "Copy" : "复制");
+        });
+    }
+    private void OnGlobalToastViewLogsClick(object s, RoutedEventArgs e) {
+        _toastSeq++;
+        _toastTimer?.Stop(); _toastCopyTimer?.Stop();
+        _toastCopyFeedbackActive = false; _activeErrorToastMessage = "";
+        GlobalToast.IsOpen = false; GlobalToast.ActionButton = null;
+        NavigateToTab("logs");
+    }
+    private void OnGlobalToastClosed(InfoBar s, InfoBarClosedEventArgs e) {
+        _toastSeq++;
+        _toastTimer?.Stop(); _toastCopyTimer?.Stop();
+        _toastCopyFeedbackActive = false; _activeErrorToastMessage = "";
+        GlobalToast.ActionButton = null;
+    }
+    public void ShowToast(string message, bool isError, bool logError = true) =>
+        ShowToast(new ToastNotification(message, isError ? ToastSeverity.Error : ToastSeverity.Success), logError);
+    public void ShowToast(string message, bool isError, ToastActionKind action, bool logError = true) =>
+        ShowToast(new ToastNotification(message, isError ? ToastSeverity.Error : ToastSeverity.Success, action), logError);
+    public void ShowToast(ToastNotification notification, bool logError = true) {
         if (_allowRealDestroy) return;
         var message = notification.Message;
-        if (notification.Severity == ToastSeverity.Error && !string.IsNullOrWhiteSpace(message))
+        var isError = notification.Severity == ToastSeverity.Error;
+        if (isError && !string.IsNullOrWhiteSpace(message)) {
             lock (_errorToastHistory) if (_errorToastHistory.Count < 32) _errorToastHistory.Add(message);
-        var seq = ++_toastSeq;
-        _toastTimer?.Stop();
+            if (logError) _ctrl.Core.AppendGuiLog(DartController.FormatGuiErrorMessage(message));
+        }
+        _toastTimer?.Stop(); _toastCopyTimer?.Stop();
+        _toastCopyFeedbackActive = false;
         GlobalToast.IsOpen = false;
+        var seq = ++_toastSeq;
+        _activeErrorToastMessage = isError ? message : "";
+        var en = IsEn(_ctrl.Store.CurrentLanguage);
+        GlobalToastCopyIcon.Glyph = "\uE8C8";
+        SetText(GlobalToastCopyLabel, en ? "Copy" : "复制");
+        GlobalToastActions.Visibility = isError ? Visibility.Visible : Collapsed;
+        GlobalToast.Content = isError ? _toastActionsPanel : null;
         GlobalToast.ActionButton = BuildToastActionButton(notification, seq);
         GlobalToast.Severity = notification.Severity switch {
             ToastSeverity.Error => InfoBarSeverity.Error,
             ToastSeverity.Warning => InfoBarSeverity.Warning,
             _ => InfoBarSeverity.Success
         };
+        GlobalToast.Title = isError ? (en ? "Runtime Error" : "运行错误") : "";
         GlobalToast.Message = message;
         GlobalToast.IsOpen = true;
         if (notification.Severity == ToastSeverity.Success) {
@@ -568,6 +624,8 @@ public sealed partial class MainWindow : Window {
     }
     private Button? BuildToastActionButton(ToastNotification notification, int seq) {
         if (notification.Action == ToastActionKind.None) return null;
+        if (notification.Severity == ToastSeverity.Error && notification.Action is ToastActionKind.CopyError or ToastActionKind.ViewLogs)
+            return null;
         var en = IsEn(_ctrl.Store.CurrentLanguage);
         var label = notification.Action switch {
             ToastActionKind.RetryCore => en ? "Retry Core" : "重试启动",
@@ -583,7 +641,8 @@ public sealed partial class MainWindow : Window {
             switch (notification.Action) {
                 case ToastActionKind.ViewLogs:
                     _toastSeq++;
-                    _toastTimer?.Stop();
+                    _toastTimer?.Stop(); _toastCopyTimer?.Stop();
+                    _toastCopyFeedbackActive = false; _activeErrorToastMessage = "";
                     GlobalToast.IsOpen = false;
                     GlobalToast.ActionButton = null;
                     NavigateToTab("logs");
@@ -591,7 +650,8 @@ public sealed partial class MainWindow : Window {
                 case ToastActionKind.RetryCore:
                 case ToastActionKind.AuthorizeTun:
                     _toastSeq++;
-                    _toastTimer?.Stop();
+                    _toastTimer?.Stop(); _toastCopyTimer?.Stop();
+                    _toastCopyFeedbackActive = false; _activeErrorToastMessage = "";
                     GlobalToast.IsOpen = false;
                     GlobalToast.ActionButton = null;
                     if (!_ctrl.Core.IsRunning) await ToggleCoreWithUiAsync();
@@ -606,7 +666,7 @@ public sealed partial class MainWindow : Window {
     private void ReplayPendingNotifications() {
         var pending = _ctrl.ConsumePendingStartupNotification() ?? _pendingNotification;
         _pendingNotification = null;
-        if (pending is { } n) ShowToast(n);
+        if (pending is { } n) ShowToast(n, logError: false);
     }
     private void ActivateInitialOrRestoreCommon(nint hwnd, int showCmd) {
         W32.ShowWindow(hwnd, showCmd); W32.SetForegroundWindow(hwnd);

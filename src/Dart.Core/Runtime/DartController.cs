@@ -536,12 +536,19 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
         Fu.TryDelete(SessionPath);
     }
 
+    public static string FormatGuiErrorMessage(string message) =>
+        message.Contains("level=error", IC) || message.Contains("level=fatal", IC)
+            ? message
+            : $"level=error {message}";
+
     public void RaiseStateChanged() => StateChanged?.Invoke();
     public void RaiseToast(string msg, bool isError) =>
         RaiseToast(new ToastNotification(msg, isError ? ToastSeverity.Error : ToastSeverity.Success));
     public void RaiseToast(string msg, ToastSeverity severity, ToastActionKind action = ToastActionKind.None) =>
         RaiseToast(new ToastNotification(msg, severity, action));
     public void RaiseToast(ToastNotification notification) {
+        if (notification.Severity == ToastSeverity.Error && HasText(notification.Message))
+            Core.AppendGuiLog(FormatGuiErrorMessage(notification.Message));
         NotificationRequested?.Invoke(notification);
         ToastRequested?.Invoke(notification.Message, notification.Severity == ToastSeverity.Error);
     }

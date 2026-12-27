@@ -23,7 +23,7 @@ public readonly record struct CustomRuleSetRefreshTicket(
     string Id, string Url, string Target, long StoreEpoch, long ObjectGeneration, long SourceRevision, long ContentRevision);
 public readonly record struct TransactionTimingBreakdown(
     double LockWaitMs, double LockHoldMs, double CloneMs, double SerializeMs, double DiskWriteMs,
-    double TotalMs, long AllocatedBytes) {
+    double TotalMs, long AllocatedBytes, double WriteLockWaitMs = 0, double WriteLockHoldMs = 0) {
     public double PersistMs => SerializeMs + DiskWriteMs;
 }
 public readonly record struct StoreStateStamp(long StoreEpoch, long StoreMutationVersion, long CustomNodesVersion);
@@ -39,6 +39,9 @@ public sealed record StoreConfigBuildSnapshot(
     List<HydratedCustomRuleSet> EnabledCustomRuleSets, List<EnabledRuleSetStamp> EnabledRuleSetStamps,
     AppSettings Settings, string? SelectedNode, ManagedNodeOverride? NodeOverride,
     double LockWaitMs = 0, double LockHoldMs = 0);
+public sealed record StoreActiveProfileSnapshot(
+    StoreStateStamp Stamp, string? ActiveSubId, HydratedSubscription? ActiveSub,
+    List<CustomNodeRecord> EnabledCustomNodes);
 
 public sealed class AppStore {
     public const int CurrentSchemaVersion = 4;
@@ -53,17 +56,19 @@ public sealed class AppStore {
     private static readonly SearchValues<char> SafeIdChars = SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_-");
     private static readonly SearchValues<char> PayloadStemChars =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
-    private sealed record ScalarSettings(string Language, string Theme, int MixedPort, bool EnableTun, string ClashMode);
+    private sealed record ScalarSettings(string Language, string Theme, int MixedPort, bool EnableTun, string ClashMode, bool UseBuiltinRules);
 
     private readonly Lock _gate = new();
+    private readonly Lock _writeGate = new();
     private AppStoreIndex _index = new() { SchemaVersion = CurrentSchemaVersion };
     private (string Id, HydratedSubscription Sub)? _cachedProfile;
     private HashSet<string> _backupReferencedFiles = new(SC.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _pinnedSnapshotFiles = new(SC.OrdinalIgnoreCase);
     private readonly HashSet<string> _deferredProfileDeletes = new(SC.OrdinalIgnoreCase);
     private readonly HashSet<string> _deferredRuleDeletes = new(SC.OrdinalIgnoreCase);
-    private volatile ScalarSettings _scalars = new("zh", "system", 7890, false, "rule");
+    private volatile ScalarSettings _scalars = new("zh", "system", 7890, false, "rule", false);
     private long _customNodesVersion = 1, _storeMutationVersion = 1, _secretMaterialVersion = 1, _storeEpoch = 1;
+    private long _remoteRuleSetReadCountForTest, _subscriptionCacheCloneCountForTest;
     private static int _txTimingRefCount;
     internal static bool EnableTransactionTimingForTest {
         get => Volatile.Read(ref _txTimingRefCount) > 0;
@@ -76,6 +81,8 @@ public sealed class AppStore {
     [ThreadStatic] internal static TransactionTimingBreakdown LastTransactionTimingForTest;
     [ThreadStatic] private static double t_lastSerializeMs;
     [ThreadStatic] private static double t_lastDiskWriteMs;
+    [ThreadStatic] private static double t_lastGateWaitMs;
+    [ThreadStatic] private static double t_lastGateHoldMs;
     internal Action? BeforePersistIndexHookForTest { get; set; }
     internal Action? BeforeSnapshotLockHookForTest { get; set; }
     internal Action? InsideSnapshotLockHookForTest { get; set; }
@@ -86,6 +93,7 @@ public sealed class AppStore {
     public int CurrentMixedPort => _scalars.MixedPort;
     public bool CurrentEnableTun => _scalars.EnableTun;
     public string CurrentClashMode => _scalars.ClashMode;
+    public bool CurrentUseBuiltinRules => _scalars.UseBuiltinRules;
     public bool HadExistingConfigOnLoad { get; private set; }
     public long CustomNodesVersion => Volatile.Read(ref _customNodesVersion);
     public long StoreMutationVersion => Volatile.Read(ref _storeMutationVersion);
@@ -99,6 +107,8 @@ public sealed class AppStore {
     internal bool HasCachedProfile => WithLock(_ => _cachedProfile.HasValue);
     internal string? CachedProfileIdForTest => WithLock(_ => _cachedProfile?.Id);
     internal int PinnedSnapshotFileCount => WithLock(_ => _pinnedSnapshotFiles.Count);
+    internal long RemoteRuleSetReadCountForTest => Volatile.Read(ref _remoteRuleSetReadCountForTest);
+    internal long SubscriptionCacheCloneCountForTest => Volatile.Read(ref _subscriptionCacheCloneCountForTest);
     public string ConfigPath => Path.Combine(RootDirectory, "config.json");
     public string ConfigBackupPath => Path.Combine(RootDirectory, "config.json.bak");
     public string ProfilesDirectory => Path.Combine(RootDirectory, "profiles");
@@ -119,38 +129,17 @@ public sealed class AppStore {
     private static bool IsHttpUrl(string? s) => !string.IsNullOrWhiteSpace(s)
         && Uri.TryCreate(s.Trim(), UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
     private void SyncScalarSettingsLocked() => _scalars = new(_index.Settings.Language, _index.Settings.Theme,
-        _index.Settings.MixedPort, _index.Settings.EnableTun, _index.Settings.ClashMode);
+        _index.Settings.MixedPort, _index.Settings.EnableTun, _index.Settings.ClashMode, _index.Settings.UseBuiltinRules);
     private T WithLock<T>(Func<AppStoreIndex, T> fn) { lock (_gate) return fn(_index); }
-
-    private T ExecuteTransactLocked<T>(Func<AppStoreIndex, T> fn, bool recordCloneTiming, out double cloneMs) {
-        var cloneT0 = recordCloneTiming ? Stopwatch.GetTimestamp() : 0L;
-        var prevIdx = CloneIndex(_index);
-        cloneMs = recordCloneTiming ? Stopwatch.GetElapsedTime(cloneT0).TotalMilliseconds : 0;
-        var prevCache = _cachedProfile;
-        var prevCustomVer = Volatile.Read(ref _customNodesVersion);
-        var prevMutVer = Volatile.Read(ref _storeMutationVersion);
-        var prevSecretVer = Volatile.Read(ref _secretMaterialVersion);
-        try {
-            return fn(_index);
-        } catch {
-            if (Volatile.Read(ref _storeMutationVersion) == prevMutVer) {
-                (_index, _cachedProfile) = (prevIdx, prevCache);
-                Volatile.Write(ref _customNodesVersion, prevCustomVer);
-                Volatile.Write(ref _secretMaterialVersion, prevSecretVer);
-                SyncScalarSettingsLocked();
-            }
-            throw;
-        }
-    }
 
     private T Transact<T>(Func<AppStoreIndex, T> fn) {
         if (EnableTransactionTimingForTest) return TransactTimed(fn, cloneIndex: true);
-        lock (_gate) return ExecuteTransactLocked(fn, false, out _);
+        lock (_writeGate) return fn(CloneIndex(_index));
     }
 
     private T TransactFast<T>(Func<AppStoreIndex, T> fn) {
         if (EnableTransactionTimingForTest) return TransactTimed(fn, cloneIndex: false);
-        lock (_gate) return fn(_index);
+        lock (_writeGate) return fn(_index);
     }
 
     private void TransactFast(Action<AppStoreIndex> fn) => TransactFast(idx => {
@@ -162,23 +151,32 @@ public sealed class AppStore {
         var alloc0 = GC.GetAllocatedBytesForCurrentThread();
         t_lastSerializeMs = 0;
         t_lastDiskWriteMs = 0;
-        double lockWaitMs = 0, lockHoldMs = 0, cloneMs = 0;
+        t_lastGateWaitMs = 0;
+        t_lastGateHoldMs = 0;
+        double writeWaitMs = 0, writeHoldMs = 0, cloneMs = 0;
         try {
             var waitT0 = Stopwatch.GetTimestamp();
-            lock (_gate) {
+            lock (_writeGate) {
                 var lockT0 = Stopwatch.GetTimestamp();
-                lockWaitMs = Stopwatch.GetElapsedTime(waitT0, lockT0).TotalMilliseconds;
+                writeWaitMs = Stopwatch.GetElapsedTime(waitT0, lockT0).TotalMilliseconds;
                 try {
-                    return cloneIndex ? ExecuteTransactLocked(fn, true, out cloneMs) : fn(_index);
+                    if (cloneIndex) {
+                        var cloneT0 = Stopwatch.GetTimestamp();
+                        var candidate = CloneIndex(_index);
+                        cloneMs = Stopwatch.GetElapsedTime(cloneT0).TotalMilliseconds;
+                        return fn(candidate);
+                    }
+                    return fn(_index);
                 } finally {
-                    lockHoldMs = Stopwatch.GetElapsedTime(lockT0).TotalMilliseconds;
+                    writeHoldMs = Stopwatch.GetElapsedTime(lockT0).TotalMilliseconds;
                 }
             }
         } finally {
             var totalMs = Stopwatch.GetElapsedTime(totalT0).TotalMilliseconds;
             var allocBytes = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - alloc0);
             LastTransactionTimingForTest = new(
-                lockWaitMs, lockHoldMs, cloneMs, t_lastSerializeMs, t_lastDiskWriteMs, totalMs, allocBytes);
+                t_lastGateWaitMs, t_lastGateHoldMs, cloneMs, t_lastSerializeMs, t_lastDiskWriteMs, totalMs, allocBytes,
+                writeWaitMs, writeHoldMs);
         }
     }
 
@@ -187,19 +185,13 @@ public sealed class AppStore {
     });
     private static void TryPostCommit(Action action) => Try(action);
 
-    private void CommitFast<TState>(
-        Func<AppStoreIndex, (bool Changed, TState Prev)> mutate, Action<AppStoreIndex, TState> restore,
-        bool skipBackupMirror = false, Action<AppStoreIndex>? onCommittedLocked = null) => TransactFast(i => {
-            var prevMut = Volatile.Read(ref _storeMutationVersion);
-            var (changed, prev) = mutate(i);
-            if (!changed) return;
-            try {
-                CommitIndexLocked(skipBackupMirror: skipBackupMirror);
-            } catch {
-                if (Volatile.Read(ref _storeMutationVersion) == prevMut) restore(i, prev);
-                throw;
-            }
-            onCommittedLocked?.Invoke(i);
+    private void CommitFast(
+        Func<AppStoreIndex, bool> mutate,
+        bool skipBackupMirror = false,
+        Action<AppStoreIndex>? onPublishedUnderGate = null) => TransactFast(idx => {
+            var cand = ShallowCloneIndex(idx);
+            if (!mutate(cand)) return;
+            PersistAndPublishWriteLocked(cand, skipBackupMirror: skipBackupMirror, onPublishedUnderGate: onPublishedUnderGate);
         });
 
     private static long AllocateObjectGeneration(AppStoreIndex idx) {
@@ -224,6 +216,19 @@ public sealed class AppStore {
                 if (c != null && IsValidPayloadFileName(c.PayloadFile, "json")) files.Add(c.PayloadFile!);
         return files;
     }
+
+    private static AppStoreIndex ShallowCloneIndex(AppStoreIndex src) => new() {
+        SchemaVersion = src.SchemaVersion, Subscriptions = src.Subscriptions,
+        Settings = src.Settings, Selected = src.Selected, ActiveSub = src.ActiveSub,
+        CustomRuleSets = src.CustomRuleSets, LocalRules = src.LocalRules, CustomNodes = src.CustomNodes,
+        LastRunning = src.LastRunning, OwnedSystemProxyServer = src.OwnedSystemProxyServer,
+        OwnedSystemProxyRestore = src.OwnedSystemProxyRestore,
+        PendingUwpLoopbackSids = src.PendingUwpLoopbackSids,
+        ManagedNodeOverride = src.ManagedNodeOverride, LastSeenAppVersion = src.LastSeenAppVersion,
+        GeoUpdatedAt = src.GeoUpdatedAt, GeoAttemptedAt = src.GeoAttemptedAt,
+        NextObjectGeneration = src.NextObjectGeneration, SettingsRevision = src.SettingsRevision,
+        SelectionRevision = src.SelectionRevision, LocalRulesRevision = src.LocalRulesRevision
+    };
 
     private static AppStoreIndex CloneIndex(AppStoreIndex src) => new() {
         SchemaVersion = src.SchemaVersion, Subscriptions = [.. src.Subscriptions.Select(CloneSubEntry)],
@@ -270,11 +275,11 @@ public sealed class AppStore {
         static AppStoreIndex? TryParse(string? j) {
             try { return j == null ? null : JsonSerializer.Deserialize(j, J.Default.AppStoreIndex); } catch { return null; }
         }
-        lock (_gate) {
+        lock (_writeGate) {
             HadExistingConfigOnLoad = File.Exists(ConfigPath) || File.Exists(ConfigBackupPath);
             var rawBak = TryRead(ConfigBackupPath);
             var bakLoaded = TryParse(rawBak);
-            _backupReferencedFiles = CollectReferencedPayloadFiles(bakLoaded);
+            var initialBackupRefs = CollectReferencedPayloadFiles(bakLoaded);
             var rawPrimary = TryRead(ConfigPath);
             var loaded = TryParse(rawPrimary);
             if (loaded == null && bakLoaded != null && rawBak != null) {
@@ -294,15 +299,19 @@ public sealed class AppStore {
                     loaded = rec;
                     FileUtils.TryDelete(c.FullName); break;
                 }
-            _index = loaded ?? new AppStoreIndex { SchemaVersion = CurrentSchemaVersion };
-            var dirty = RepairIndex(_index);
-            SyncScalarSettingsLocked();
+            var candidate = loaded ?? new AppStoreIndex { SchemaVersion = CurrentSchemaVersion };
+            var dirty = RepairIndex(candidate);
+            lock (_gate) {
+                _backupReferencedFiles = initialBackupRefs;
+                _index = candidate;
+                SyncScalarSettingsLocked();
+            }
             if (dirty || !File.Exists(ConfigPath))
-                CommitIndexLocked(loaded == null && (hadCorrupt || File.Exists(RecoveryMarkerPath)));
+                PersistAndPublishWriteLocked(candidate, preserveRecovery: loaded == null && (hadCorrupt || File.Exists(RecoveryMarkerPath)));
         }
     }
 
-    public void PruneOrphanPayloads() { lock (_gate) PruneOrphanPayloadsLocked(); }
+    public void PruneOrphanPayloads() { lock (_writeGate) PruneOrphanPayloadsWriteLocked(); }
     internal List<string> GetReferencedPayloadFiles() => WithLock<List<string>>(static i => [.. CollectReferencedPayloadFiles(i)]);
     public void TrimMemoryCache() { lock (_gate) _cachedProfile = null; }
 
@@ -455,28 +464,60 @@ public sealed class AppStore {
         && (((s.Contains('.') || s.Contains(':')) && IPAddress.TryParse(s, out _)) || (Uri.TryCreate(s, UriKind.Absolute, out var u)
             && !string.IsNullOrWhiteSpace(u.Host) && u.Scheme is "https" or "tls" or "h3" or "http3" or "tcp" or "udp"));
 
-    private void CommitIndexLocked(bool preserveRecovery = false, bool skipBackupMirror = false) {
+    private void PersistAndPublishWriteLocked(
+        AppStoreIndex candidate,
+        bool preserveRecovery = false,
+        bool skipBackupMirror = false,
+        Action<AppStoreIndex>? onPublishedUnderGate = null) {
         var timed = EnableTransactionTimingForTest;
         var serT0 = timed ? Stopwatch.GetTimestamp() : 0L;
-        var json = JsonSerializer.Serialize(_index, J.Default.AppStoreIndex);
+        var json = JsonSerializer.Serialize(candidate, J.Default.AppStoreIndex);
         if (timed) t_lastSerializeMs += Stopwatch.GetElapsedTime(serT0).TotalMilliseconds;
         BeforePersistIndexHookForTest?.Invoke();
+
         var diskT0 = timed ? Stopwatch.GetTimestamp() : 0L;
         try {
             FileUtils.WriteTextAtomic(ConfigPath, json);
-            Interlocked.Increment(ref _storeMutationVersion);
-            if (preserveRecovery || (File.Exists(RecoveryMarkerPath) && _index.Subscriptions.Count == 0)) return;
-            if (skipBackupMirror && !IsBackupDegraded && File.Exists(ConfigBackupPath)) return;
-            try {
-                FileUtils.WriteTextAtomic(ConfigBackupPath, json);
-                _backupReferencedFiles = CollectReferencedPayloadFiles(_index);
-                IsBackupDegraded = false;
-                FileUtils.TryDelete(RecoveryMarkerPath);
-            } catch {
-                IsBackupDegraded = true;
-            }
         } finally {
             if (timed) t_lastDiskWriteMs += Stopwatch.GetElapsedTime(diskT0).TotalMilliseconds;
+        }
+
+        var waitT0 = timed ? Stopwatch.GetTimestamp() : 0L;
+        lock (_gate) {
+            var lockT0 = timed ? Stopwatch.GetTimestamp() : 0L;
+            if (timed) t_lastGateWaitMs += Stopwatch.GetElapsedTime(waitT0, lockT0).TotalMilliseconds;
+            try {
+                _index = candidate;
+                Interlocked.Increment(ref _storeMutationVersion);
+                onPublishedUnderGate?.Invoke(candidate);
+            } finally {
+                if (timed) t_lastGateHoldMs += Stopwatch.GetElapsedTime(lockT0).TotalMilliseconds;
+            }
+        }
+
+        if (preserveRecovery || (File.Exists(RecoveryMarkerPath) && candidate.Subscriptions.Count == 0)) return;
+        if (skipBackupMirror && !IsBackupDegraded && File.Exists(ConfigBackupPath)) return;
+
+        var bakT0 = timed ? Stopwatch.GetTimestamp() : 0L;
+        try {
+            FileUtils.WriteTextAtomic(ConfigBackupPath, json);
+            var backupRefs = CollectReferencedPayloadFiles(candidate);
+            var bakWaitT0 = timed ? Stopwatch.GetTimestamp() : 0L;
+            lock (_gate) {
+                var bakLockT0 = timed ? Stopwatch.GetTimestamp() : 0L;
+                if (timed) t_lastGateWaitMs += Stopwatch.GetElapsedTime(bakWaitT0, bakLockT0).TotalMilliseconds;
+                try {
+                    _backupReferencedFiles = backupRefs;
+                } finally {
+                    if (timed) t_lastGateHoldMs += Stopwatch.GetElapsedTime(bakLockT0).TotalMilliseconds;
+                }
+            }
+            IsBackupDegraded = false;
+            FileUtils.TryDelete(RecoveryMarkerPath);
+        } catch {
+            IsBackupDegraded = true;
+        } finally {
+            if (timed) t_lastDiskWriteMs += Stopwatch.GetElapsedTime(bakT0).TotalMilliseconds;
         }
     }
 
@@ -501,9 +542,19 @@ public sealed class AppStore {
         return payload;
     }
 
-    private bool IsPayloadProtectedLocked(string? fileName, HashSet<string>? journalProtected = null, bool journalReadable = true) {
+    private bool IsReferencedByIndexLocked(AppStoreIndex idx, string dir, string fileName) =>
+        EqI(dir, ProfilesDirectory)
+            ? idx.Subscriptions.Any(s => EqI(s.DataFile, fileName) || EqI(s.RawFile, fileName))
+            : EqI(dir, RemoteRulesDirectory) && idx.CustomRuleSets.Any(c => EqI(c.PayloadFile, fileName));
+
+    private bool IsPayloadPinnedOrBackupProtected(string fileName) {
+        lock (_gate) return _pinnedSnapshotFiles.ContainsKey(fileName) || _backupReferencedFiles.Contains(fileName);
+    }
+
+    private bool IsPayloadProtectedWriteLocked(string? fileName, HashSet<string>? journalProtected = null, bool journalReadable = true) {
         if (string.IsNullOrEmpty(fileName)) return false;
-        if (_pinnedSnapshotFiles.ContainsKey(fileName) || _backupReferencedFiles.Contains(fileName) || !journalReadable) return true;
+        if (!journalReadable) return true;
+        if (IsPayloadPinnedOrBackupProtected(fileName)) return true;
         if (journalProtected != null) return journalProtected.Contains(fileName);
         return !TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp) || jp.Contains(fileName);
     }
@@ -514,60 +565,97 @@ public sealed class AppStore {
         pinned.Add(fileName!);
     }
 
-    private void UnpinSnapshotFilesLocked(List<string> pinned) {
+    private List<(string Dir, string File)>? UnpinSnapshotFilesLocked(List<string> pinned) {
         List<string>? released = null;
         foreach (var f in pinned) {
             if (!_pinnedSnapshotFiles.TryGetValue(f, out var cnt)) continue;
             if (cnt <= 1) { _pinnedSnapshotFiles.Remove(f); (released ??= []).Add(f); } else _pinnedSnapshotFiles[f] = cnt - 1;
         }
-        if (released == null || (_deferredProfileDeletes.Count == 0 && _deferredRuleDeletes.Count == 0)) return;
-        var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
+        if (released == null || (_deferredProfileDeletes.Count == 0 && _deferredRuleDeletes.Count == 0)) return null;
+        List<(string Dir, string File)>? toDelete = null;
         foreach (var f in released) {
-            if (_deferredProfileDeletes.Remove(f) && !_index.Subscriptions.Any(s => EqI(s.DataFile, f) || EqI(s.RawFile, f)))
-                DeletePayloadLocked(ProfilesDirectory, f, jp, jOk);
-            if (_deferredRuleDeletes.Remove(f) && !_index.CustomRuleSets.Any(c => EqI(c.PayloadFile, f)))
-                DeletePayloadLocked(RemoteRulesDirectory, f, jp, jOk);
+            if (_deferredProfileDeletes.Remove(f) && !_backupReferencedFiles.Contains(f)
+                && !_index.Subscriptions.Any(s => EqI(s.DataFile, f) || EqI(s.RawFile, f)))
+                (toDelete ??= []).Add((ProfilesDirectory, f));
+            if (_deferredRuleDeletes.Remove(f) && !_backupReferencedFiles.Contains(f)
+                && !_index.CustomRuleSets.Any(c => EqI(c.PayloadFile, f)))
+                (toDelete ??= []).Add((RemoteRulesDirectory, f));
+        }
+        return toDelete;
+    }
+
+    private void ExecuteDeferredPayloadDeletes(List<(string Dir, string File)>? toDelete) {
+        if (toDelete is not { Count: > 0 }) return;
+        if (!TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp)) return;
+        foreach (var (dir, fileName) in toDelete) {
+            if (jp.Contains(fileName)) continue;
+            var p = Path.Combine(dir, fileName);
+            FileUtils.TryDelete(p);
+            FileUtils.TryDelete(p + ".bak");
         }
     }
 
-    private void PruneOrphanPayloadsLocked() {
+    private void UnpinSnapshotFiles(List<string> pinned) {
+        List<(string Dir, string File)>? toDelete;
+        lock (_gate) toDelete = UnpinSnapshotFilesLocked(pinned);
+        ExecuteDeferredPayloadDeletes(toDelete);
+    }
+
+    private void PruneOrphanPayloadsWriteLocked() {
         if (File.Exists(RecoveryMarkerPath)) return;
         if (!TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var journalProtected)) return;
-        void Clean(string dir, IEnumerable<string?> active, HashSet<string> deferred) {
-            if (!Directory.Exists(dir)) return;
-            var keep = active.Concat(_backupReferencedFiles).Concat(journalProtected)
+        HashSet<string> keepProfile, keepRule;
+        lock (_gate) {
+            keepProfile = _index.Subscriptions.SelectMany(static s => new[] { s.DataFile, s.RawFile })
+                .Concat(_backupReferencedFiles).Concat(journalProtected)
                 .Where(static f => !string.IsNullOrEmpty(f))
                 .SelectMany(static f => new[] { f!, f + ".bak" }).ToHashSet(SC.OrdinalIgnoreCase);
+            keepRule = _index.CustomRuleSets.Select(static c => c.PayloadFile)
+                .Concat(_backupReferencedFiles).Concat(journalProtected)
+                .Where(static f => !string.IsNullOrEmpty(f))
+                .SelectMany(static f => new[] { f!, f + ".bak" }).ToHashSet(SC.OrdinalIgnoreCase);
+        }
+        void Clean(string dir, HashSet<string> keep, bool isProfile) {
+            if (!Directory.Exists(dir)) return;
             foreach (var p in Directory.EnumerateFiles(dir)) {
                 var fn = Path.GetFileName(p);
                 if (keep.Contains(fn)) continue;
-                if (_pinnedSnapshotFiles.ContainsKey(fn)) { deferred.Add(fn); continue; }
-                if (fn.EndsWith(".bak", IC) && _pinnedSnapshotFiles.ContainsKey(fn[..^4])) continue;
-                FileUtils.TryDelete(p);
+                bool canDelete;
+                lock (_gate) {
+                    if (_pinnedSnapshotFiles.ContainsKey(fn)) {
+                        (isProfile ? _deferredProfileDeletes : _deferredRuleDeletes).Add(fn);
+                        canDelete = false;
+                    } else if (fn.EndsWith(".bak", IC) && _pinnedSnapshotFiles.ContainsKey(fn[..^4])) {
+                        canDelete = false;
+                    } else {
+                        canDelete = !_backupReferencedFiles.Contains(fn);
+                    }
+                }
+                if (canDelete) FileUtils.TryDelete(p);
             }
         }
-        Clean(ProfilesDirectory, _index.Subscriptions.SelectMany(static s => new[] { s.DataFile, s.RawFile }), _deferredProfileDeletes);
-        Clean(RemoteRulesDirectory, _index.CustomRuleSets.Select(static c => c.PayloadFile), _deferredRuleDeletes);
+        Clean(ProfilesDirectory, keepProfile, isProfile: true);
+        Clean(RemoteRulesDirectory, keepRule, isProfile: false);
     }
 
     private static bool FileHasDigest(string path, string digest) {
         try { return File.Exists(path) && EqI(FileUtils.Sha256File(path), digest); } catch { return false; }
     }
 
-    private string StagePayloadBytesLocked(string dir, string id, string? cur, byte[] bytes, string ext, bool forceUnique = false) {
+    private string StagePayloadBytesWriteLocked(string dir, string id, string? cur, byte[] bytes, string ext, bool forceUnique = false) {
         Directory.CreateDirectory(dir);
         var digest = FileUtils.Sha256Hex(bytes);
         if (!forceUnique && IsValidPayloadFileName(cur, ext) && FileHasDigest(Path.Combine(dir, cur!), digest)) return cur!;
         var plain = $"{SafeId(id)}.{ext}";
-        var name = !forceUnique && string.IsNullOrEmpty(cur) && !IsPayloadProtectedLocked(plain)
+        var name = !forceUnique && string.IsNullOrEmpty(cur) && !IsPayloadProtectedWriteLocked(plain)
             ? plain : $"{SafeId(id)}-{digest[..24]}.{ext}";
         var target = Path.Combine(dir, name);
         if (!FileHasDigest(target, digest)) FileUtils.WriteBytesAtomic(target, bytes);
         return name;
     }
 
-    private string StageJsonLocked<T>(string dir, string id, string? cur, T val, JsonTypeInfo<T> ti, bool forceUnique = false) =>
-        StagePayloadBytesLocked(dir, id, cur, JsonSerializer.SerializeToUtf8Bytes(val, ti), "json", forceUnique);
+    private string StageJsonWriteLocked<T>(string dir, string id, string? cur, T val, JsonTypeInfo<T> ti, bool forceUnique = false) =>
+        StagePayloadBytesWriteLocked(dir, id, cur, JsonSerializer.SerializeToUtf8Bytes(val, ti), "json", forceUnique);
 
     private (SubscriptionPayload Payload, string DataFile, string? RawFile) StageSubscriptionPayload(
         HydratedSubscription sub, string? oldData, string? oldRaw,
@@ -576,60 +664,68 @@ public sealed class AppStore {
         payload.ClashHosts = SanitizeHosts(sub.ClashHosts);
         payload.ClashDns = sub.ClashDns?.Clone();
         payload.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders);
-        var dataFile = StageJsonLocked(ProfilesDirectory, sub.Id, oldData, payload, J.Compact.SubscriptionPayload, forceUnique);
+        var dataFile = StageJsonWriteLocked(ProfilesDirectory, sub.Id, oldData, payload, J.Compact.SubscriptionPayload, forceUnique);
         try {
             var rawFile = sub.Raw == null ? oldRaw : sub.Raw.Length == 0 ? null
-                : StagePayloadBytesLocked(ProfilesDirectory, sub.Id, oldRaw, Encoding.UTF8.GetBytes(sub.Raw), "raw", forceUnique);
+                : StagePayloadBytesWriteLocked(ProfilesDirectory, sub.Id, oldRaw, Encoding.UTF8.GetBytes(sub.Raw), "raw", forceUnique);
             return (payload, dataFile, rawFile);
         } catch {
             if (!forceUnique || (preserveFiles != null && !preserveFiles.Contains(dataFile)))
-                CleanupStagedFileLocked(ProfilesDirectory, oldData, dataFile);
+                CleanupStagedFileWriteLocked(ProfilesDirectory, oldData, dataFile);
             throw;
         }
     }
 
-    private void DeletePayloadLocked(
+    private void DeletePayloadWriteLocked(
         string dir, string? fileName, HashSet<string>? journalProtected = null, bool journalReadable = true) {
         if (!IsValidPayloadFileName(fileName)) return;
-        if (_pinnedSnapshotFiles.ContainsKey(fileName!)) {
-            if (EqI(dir, ProfilesDirectory)) _deferredProfileDeletes.Add(fileName!);
-            else if (EqI(dir, RemoteRulesDirectory)) _deferredRuleDeletes.Add(fileName!);
+        if (!journalReadable) return;
+        if (journalProtected != null) {
+            if (journalProtected.Contains(fileName!)) return;
+        } else if (!TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp) || jp.Contains(fileName!)) {
             return;
         }
-        if (IsPayloadProtectedLocked(fileName, journalProtected, journalReadable)) return;
+        lock (_gate) {
+            if (_pinnedSnapshotFiles.ContainsKey(fileName!)) {
+                if (EqI(dir, ProfilesDirectory)) _deferredProfileDeletes.Add(fileName!);
+                else if (EqI(dir, RemoteRulesDirectory)) _deferredRuleDeletes.Add(fileName!);
+                return;
+            }
+            if (_backupReferencedFiles.Contains(fileName!) || IsReferencedByIndexLocked(_index, dir, fileName!)) return;
+        }
         var p = Path.Combine(dir, fileName!);
         FileUtils.TryDelete(p);
         FileUtils.TryDelete(p + ".bak");
     }
 
-    private void CleanupStagedFileLocked(
+    private void CleanupStagedFileWriteLocked(
         string dir, string? oldFile, string? newFile, HashSet<string>? journalProtected = null, bool journalReadable = true) {
         if (!string.IsNullOrEmpty(newFile) && !EqI(newFile, oldFile))
-            DeletePayloadLocked(dir, newFile, journalProtected, journalReadable);
+            DeletePayloadWriteLocked(dir, newFile, journalProtected, journalReadable);
     }
 
-    private void CleanupStagedSubscriptionFilesLocked(string? oldData, string? newData, string? oldRaw, string? newRaw) {
+    private void CleanupStagedSubscriptionFilesWriteLocked(string? oldData, string? newData, string? oldRaw, string? newRaw) {
         var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
-        CleanupStagedFileLocked(ProfilesDirectory, oldData, newData, jp, jOk);
-        CleanupStagedFileLocked(ProfilesDirectory, oldRaw, newRaw, jp, jOk);
+        CleanupStagedFileWriteLocked(ProfilesDirectory, oldData, newData, jp, jOk);
+        CleanupStagedFileWriteLocked(ProfilesDirectory, oldRaw, newRaw, jp, jOk);
     }
 
-    private void RetirePayloadFileLocked(
+    private void RetirePayloadFileWriteLocked(
         string dir, string? oldFile, string? newFile, HashSet<string>? journalProtected = null, bool journalReadable = true) {
         if (!IsValidPayloadFileName(oldFile) || EqI(oldFile, newFile) || Path.Combine(dir, oldFile!) is var op && !File.Exists(op))
             return;
         if (IsValidPayloadFileName(newFile)) {
             try { File.Copy(op, Path.Combine(dir, newFile! + ".bak"), true); } catch { return; }
         }
-        DeletePayloadLocked(dir, oldFile, journalProtected, journalReadable);
+        DeletePayloadWriteLocked(dir, oldFile, journalProtected, journalReadable);
     }
 
-    private void RetireSubscriptionFilesPostCommitLocked(
+    private void RetireSubscriptionFilesPostCommitWriteLocked(
         string? oldData, string? newData, string? oldRaw, string? newRaw, bool retireRaw) =>
         TryPostCommit(() => {
             var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
-            RetirePayloadFileLocked(ProfilesDirectory, oldData, newData, jp, jOk);
-            if (retireRaw) RetirePayloadFileLocked(ProfilesDirectory, oldRaw, newRaw, jp, jOk);
+            RetirePayloadFileWriteLocked(ProfilesDirectory, oldData, newData, jp, jOk);
+            if (retireRaw) RetirePayloadFileWriteLocked(ProfilesDirectory, oldRaw, newRaw, jp, jOk);
         });
 
     private static T? ReadWithBackup<T>(string dir, string? fileName, string ext, Func<string, T?> reader) where T : class {
@@ -644,10 +740,12 @@ public sealed class AppStore {
         return null;
     }
 
-    private static T? ReadJsonPayload<T>(string dir, string? fileName, JsonTypeInfo<T> ti) where T : class =>
-        ReadWithBackup(dir, fileName, "json", p => {
+    private T? ReadJsonPayload<T>(string dir, string? fileName, JsonTypeInfo<T> ti) where T : class {
+        if (EqI(dir, RemoteRulesDirectory)) Interlocked.Increment(ref _remoteRuleSetReadCountForTest);
+        return ReadWithBackup(dir, fileName, "json", p => {
             using var fs = File.OpenRead(p); return JsonSerializer.Deserialize(fs, ti);
         });
+    }
     private static string? ReadRawPayload(string dir, string? fileName) => ReadWithBackup(dir, fileName, "raw", File.ReadAllText);
 
     private static RefreshCommitStatus ValidateEntryRefreshStamp(
@@ -680,6 +778,36 @@ public sealed class AppStore {
                 ReadStateStampLocked(), idx.LocalRulesRevision, idx.SettingsRevision, idx.SelectionRevision,
                 activeId, activeMeta, hasCustom, stamps, idx.Settings.Clone(), idx.Selected, idx.ManagedNodeOverride?.Clone());
         }
+    }
+
+    private HydratedSubscription HydratePinnedSubscription(SubscriptionIndexEntry entry) {
+        var payload = ReadNormalizedPayload(entry, null);
+        if (NeedsDnsBackfill(payload, entry) && !string.IsNullOrEmpty(entry.RawFile)
+            && ReadRawPayload(ProfilesDirectory, entry.RawFile) is { Length: > 0 } src)
+            MergeHostsAndDnsFromRaw(payload, src);
+        return HydrateEntry(entry, payload, null);
+    }
+
+    private void FinishSnapshotHydration(
+        long storeEpoch, SubscriptionIndexEntry? subEntry, HydratedSubscription? hydratedForCache, List<string>? pinnedFiles) {
+        if (pinnedFiles is not { Count: > 0 } && hydratedForCache == null) return;
+        var cachedCopy = hydratedForCache?.Clone(false);
+        List<(string Dir, string File)>? toDelete = null;
+        lock (_gate) {
+            if (cachedCopy != null && subEntry != null
+                && _cachedProfile?.Id != subEntry.Id
+                && IsSubscriptionSnapshotStillCurrentLocked(_index, subEntry.Id, storeEpoch, subEntry))
+                _cachedProfile = (subEntry.Id, cachedCopy);
+            if (pinnedFiles is { Count: > 0 }) toDelete = UnpinSnapshotFilesLocked(pinnedFiles);
+        }
+        ExecuteDeferredPayloadDeletes(toDelete);
+    }
+
+    private static List<string> CollectNodeNames(List<ProxyNode> nodes) {
+        var names = new List<string>(nodes.Count);
+        foreach (var n in nodes)
+            if (n != null) names.Add(string.IsNullOrWhiteSpace(n.Name) ? "node" : n.Name);
+        return names;
     }
 
     public StoreConfigBuildSnapshot CaptureConfigBuildSnapshot(
@@ -755,11 +883,7 @@ public sealed class AppStore {
             AfterSnapshotLockBeforeHydrateHookForTest?.Invoke();
 
             if (activeSubToHydrate != null) {
-                var payload = ReadNormalizedPayload(activeSubToHydrate, null);
-                if (NeedsDnsBackfill(payload, activeSubToHydrate) && !string.IsNullOrEmpty(activeSubToHydrate.RawFile)
-                    && ReadRawPayload(ProfilesDirectory, activeSubToHydrate.RawFile) is { Length: > 0 } src)
-                    MergeHostsAndDnsFromRaw(payload, src);
-                activeSub = HydrateEntry(activeSubToHydrate, payload, null);
+                activeSub = HydratePinnedSubscription(activeSubToHydrate);
                 hydratedForCache = activeSub;
             }
 
@@ -774,21 +898,52 @@ public sealed class AppStore {
                 enabledCustomNodes, localRules, enabledRuleSets, enabledCrsStamps,
                 settings, selectedNode, nodeOverride, lockWaitMs, lockHoldMs);
         } finally {
-            if (pinnedFiles is { Count: > 0 } || hydratedForCache != null) {
-                lock (_gate) {
-                    if (hydratedForCache != null && activeSubToHydrate != null
-                        && _cachedProfile?.Id != activeSubToHydrate.Id
-                        && Volatile.Read(ref _storeEpoch) == stamp.StoreEpoch
-                        && _index.Subscriptions.FirstOrDefault(s => s.Id == activeSubToHydrate.Id) is { } cur
-                        && cur.ObjectGeneration == activeSubToHydrate.ObjectGeneration
-                        && cur.MetadataRevision == activeSubToHydrate.MetadataRevision
-                        && cur.ContentRevision == activeSubToHydrate.ContentRevision
-                        && EqI(cur.DataFile, activeSubToHydrate.DataFile)
-                        && EqI(cur.RawFile, activeSubToHydrate.RawFile))
-                        _cachedProfile = (activeSubToHydrate.Id, hydratedForCache.Clone(false));
-                    if (pinnedFiles is { Count: > 0 }) UnpinSnapshotFilesLocked(pinnedFiles);
+            FinishSnapshotHydration(stamp.StoreEpoch, activeSubToHydrate, hydratedForCache, pinnedFiles);
+        }
+    }
+
+    public StoreActiveProfileSnapshot CaptureActiveProfileSnapshot() {
+        StoreStateStamp stamp = default;
+        string? activeSubId = null;
+        HydratedSubscription? activeSub = null, hydratedForCache = null;
+        SubscriptionIndexEntry? activeSubToHydrate = null;
+        List<CustomNodeRecord> enabledCustomNodes;
+        List<string>? pinnedFiles = null;
+
+        try {
+            BeforeSnapshotLockHookForTest?.Invoke();
+            lock (_gate) {
+                InsideSnapshotLockHookForTest?.Invoke();
+                var idx = _index;
+                stamp = ReadStateStampLocked();
+                activeSubId = idx.ActiveSub;
+                var activeEntry = !string.IsNullOrWhiteSpace(activeSubId)
+                    ? idx.Subscriptions.FirstOrDefault(s => s.Id == activeSubId) : null;
+                if (activeEntry != null) {
+                    if (_cachedProfile?.Id == activeEntry.Id) {
+                        Interlocked.Increment(ref _subscriptionCacheCloneCountForTest);
+                        activeSub = _cachedProfile.Value.Sub.Clone(false);
+                    } else {
+                        activeSubToHydrate = CloneSubEntry(activeEntry);
+                        pinnedFiles = new List<string>(2);
+                        PinSnapshotFileLocked(activeEntry.DataFile, pinnedFiles);
+                        PinSnapshotFileLocked(activeEntry.RawFile, pinnedFiles);
+                    }
                 }
+                enabledCustomNodes = [];
+                foreach (var c in idx.CustomNodes) if (c.Enabled) enabledCustomNodes.Add(c.Clone());
             }
+
+            AfterSnapshotLockBeforeHydrateHookForTest?.Invoke();
+
+            if (activeSubToHydrate != null) {
+                activeSub = HydratePinnedSubscription(activeSubToHydrate);
+                hydratedForCache = activeSub;
+            }
+
+            return new(stamp, activeSubId, activeSub, enabledCustomNodes);
+        } finally {
+            FinishSnapshotHydration(stamp.StoreEpoch, activeSubToHydrate, hydratedForCache, pinnedFiles);
         }
     }
 
@@ -802,108 +957,85 @@ public sealed class AppStore {
                 var cand = i.Settings.Clone();
                 mutate(cand);
                 ValidateSettingsCandidate(cand);
-                var prev = (i.Settings, i.SettingsRevision);
-                mainConfigChanged = !Eq(prev.Settings.MainConfigYaml, cand.MainConfigYaml);
-                (i.Settings, i.SettingsRevision) = (cand, prev.SettingsRevision + 1);
-                return (true, prev);
+                mainConfigChanged = !Eq(i.Settings.MainConfigYaml, cand.MainConfigYaml);
+                (i.Settings, i.SettingsRevision) = (cand, i.SettingsRevision + 1);
+                committed = cand.Clone();
+                return true;
             },
-            static (i, prev) => (i.Settings, i.SettingsRevision) = prev,
-            onCommittedLocked: i => {
+            onPublishedUnderGate: _ => {
                 if (mainConfigChanged) Interlocked.Increment(ref _secretMaterialVersion);
                 SyncScalarSettingsLocked();
-                committed = i.Settings.Clone();
             });
         return committed;
     }
     public string? ActiveSubId {
         get => WithLock(static i => i.ActiveSub);
-        internal set => CommitFast(
-            i => {
-                var p = (i.ActiveSub, i.SelectionRevision);
-                (i.ActiveSub, i.SelectionRevision) = (value, p.SelectionRevision + 1);
-                return (true, p);
-            },
-            static (i, p) => (i.ActiveSub, i.SelectionRevision) = p);
+        internal set => CommitFast(i => {
+            (i.ActiveSub, i.SelectionRevision) = (value, i.SelectionRevision + 1);
+            return true;
+        });
     }
     public string? SelectedNode {
         get => WithLock(static i => i.Selected);
-        set => CommitFast(
-            i => {
-                var p = (i.Selected, i.SelectionRevision);
-                (i.Selected, i.SelectionRevision) = (value, p.SelectionRevision + 1);
-                return (true, p);
-            },
-            static (i, p) => (i.Selected, i.SelectionRevision) = p);
+        set => CommitFast(i => {
+            (i.Selected, i.SelectionRevision) = (value, i.SelectionRevision + 1);
+            return true;
+        });
     }
     public bool LastRunning {
         get => WithLock(static i => i.LastRunning);
-        set => CommitFast(
-            i => { var prev = i.LastRunning; if (prev == value) return (false, prev); i.LastRunning = value; return (true, prev); },
-            static (i, prev) => i.LastRunning = prev, skipBackupMirror: true);
+        set => CommitFast(i => {
+            if (i.LastRunning == value) return false;
+            i.LastRunning = value;
+            return true;
+        }, skipBackupMirror: true);
     }
     public (string? Server, ProxyRegistrySnapshot? Restore) GetSystemProxyOwnership() =>
         WithLock(static i => (i.OwnedSystemProxyServer, CloneProxySnapshot(i.OwnedSystemProxyRestore)));
-    public void SetSystemProxyOwnership(string? server, ProxyRegistrySnapshot? restore) => CommitFast(
-        i => {
-            var p = (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore);
-            (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore) = (server, CloneProxySnapshot(restore));
-            return (true, p);
-        },
-        static (i, p) => (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore) = p);
+    public void SetSystemProxyOwnership(string? server, ProxyRegistrySnapshot? restore) => CommitFast(i => {
+        (i.OwnedSystemProxyServer, i.OwnedSystemProxyRestore) = (server, CloneProxySnapshot(restore));
+        return true;
+    });
     public List<string>? GetPendingUwpSids() => WithLock(static i => i.PendingUwpLoopbackSids?.ToList());
-    public void SetPendingUwpSids(List<string>? sids) => CommitFast(
-        i => { var prev = i.PendingUwpLoopbackSids; i.PendingUwpLoopbackSids = sids?.ToList(); return (true, prev); },
-        static (i, prev) => i.PendingUwpLoopbackSids = prev);
+    public void SetPendingUwpSids(List<string>? sids) => CommitFast(i => {
+        i.PendingUwpLoopbackSids = sids?.ToList();
+        return true;
+    });
     public ManagedNodeOverride? GetNodeOverride() => WithLock(static i => i.ManagedNodeOverride?.Clone());
-    public void SetNodeOverride(ManagedNodeOverride? value) => CommitFast(
-        i => {
-            var p = (i.ManagedNodeOverride, i.SelectionRevision);
-            (i.ManagedNodeOverride, i.SelectionRevision) = (value?.Clone(), p.SelectionRevision + 1);
-            return (true, p);
-        },
-        static (i, p) => (i.ManagedNodeOverride, i.SelectionRevision) = p);
-    public void CommitProfileActivation(string? activeSubId, bool clearIncompatibleOverride = true) => CommitFast(
-        i => {
-            if (activeSubId != null && i.Subscriptions.All(s => s.Id != activeSubId))
-                throw new KeyNotFoundException($"Profile '{activeSubId}' not found.");
-            var p = (i.ActiveSub, i.ManagedNodeOverride, i.SelectionRevision);
-            i.ActiveSub = activeSubId;
-            if (clearIncompatibleOverride && i.ManagedNodeOverride is { } ov
-                && (string.IsNullOrEmpty(activeSubId) || string.IsNullOrEmpty(ov.ProfileId) || !Eq(ov.ProfileId, activeSubId)))
-                i.ManagedNodeOverride = null;
-            i.SelectionRevision = p.SelectionRevision + 1;
-            return (true, p);
-        },
-        static (i, p) => (i.ActiveSub, i.ManagedNodeOverride, i.SelectionRevision) = p);
-    public void CommitRoutingSelection(string? selectedNode, ManagedNodeOverride? nodeOverride, bool updateOverride = false) => CommitFast(
-        i => {
-            var p = (i.Selected, i.ManagedNodeOverride, i.SelectionRevision);
-            i.Selected = selectedNode;
-            if (updateOverride) i.ManagedNodeOverride = nodeOverride?.Clone();
-            i.SelectionRevision = p.SelectionRevision + 1;
-            return (true, p);
-        },
-        static (i, p) => (i.Selected, i.ManagedNodeOverride, i.SelectionRevision) = p);
+    public void SetNodeOverride(ManagedNodeOverride? value) => CommitFast(i => {
+        (i.ManagedNodeOverride, i.SelectionRevision) = (value?.Clone(), i.SelectionRevision + 1);
+        return true;
+    });
+    public void CommitProfileActivation(string? activeSubId, bool clearIncompatibleOverride = true) => CommitFast(i => {
+        if (activeSubId != null && i.Subscriptions.All(s => s.Id != activeSubId))
+            throw new KeyNotFoundException($"Profile '{activeSubId}' not found.");
+        i.ActiveSub = activeSubId;
+        if (clearIncompatibleOverride && i.ManagedNodeOverride is { } ov
+            && (string.IsNullOrEmpty(activeSubId) || string.IsNullOrEmpty(ov.ProfileId) || !Eq(ov.ProfileId, activeSubId)))
+            i.ManagedNodeOverride = null;
+        i.SelectionRevision++;
+        return true;
+    });
+    public void CommitRoutingSelection(string? selectedNode, ManagedNodeOverride? nodeOverride, bool updateOverride = false) => CommitFast(i => {
+        i.Selected = selectedNode;
+        if (updateOverride) i.ManagedNodeOverride = nodeOverride?.Clone();
+        i.SelectionRevision++;
+        return true;
+    });
     public (long UpdatedAt, long AttemptedAt) GetGeoTimestamps() => WithLock(static i => (i.GeoUpdatedAt, i.GeoAttemptedAt));
-    public void SetGeoTimestamps(long? updatedAt = null, long? attemptedAt = null) => CommitFast(
-        i => {
-            var p = (i.GeoUpdatedAt, i.GeoAttemptedAt);
-            var (nu, na) = (updatedAt ?? p.GeoUpdatedAt, attemptedAt ?? p.GeoAttemptedAt);
-            if (nu == p.GeoUpdatedAt && na == p.GeoAttemptedAt) return (false, p);
-            (i.GeoUpdatedAt, i.GeoAttemptedAt) = (nu, na);
-            return (true, p);
-        },
-        static (i, p) => (i.GeoUpdatedAt, i.GeoAttemptedAt) = p, skipBackupMirror: true);
+    public void SetGeoTimestamps(long? updatedAt = null, long? attemptedAt = null) => CommitFast(i => {
+        var (nu, na) = (updatedAt ?? i.GeoUpdatedAt, attemptedAt ?? i.GeoAttemptedAt);
+        if (nu == i.GeoUpdatedAt && na == i.GeoAttemptedAt) return false;
+        (i.GeoUpdatedAt, i.GeoAttemptedAt) = (nu, na);
+        return true;
+    }, skipBackupMirror: true);
     public string? GetLastSeenAppVersion() => WithLock(static i => i.LastSeenAppVersion);
-    public void SetLastSeenAppVersion(string? version) => CommitFast(
-        i => {
-            var n = AC.NormalizeVersionString(version);
-            var prev = i.LastSeenAppVersion;
-            if (Eq(prev, n)) return (false, prev);
-            i.LastSeenAppVersion = n;
-            return (true, prev);
-        },
-        static (i, prev) => i.LastSeenAppVersion = prev, skipBackupMirror: true);
+    public void SetLastSeenAppVersion(string? version) => CommitFast(i => {
+        var n = AC.NormalizeVersionString(version);
+        if (Eq(i.LastSeenAppVersion, n)) return false;
+        i.LastSeenAppVersion = n;
+        return true;
+    }, skipBackupMirror: true);
     private static ProxyRegistrySnapshot? CloneProxySnapshot(ProxyRegistrySnapshot? s) => s == null ? null : new() {
         OwnedServer = s.OwnedServer,
         Enable = new() { Exists = s.Enable?.Exists ?? false, Value = s.Enable?.Value },
@@ -970,8 +1102,9 @@ public sealed class AppStore {
         var e = FindSubOrThrow(i, id);
         e.FallbackNodes = SanitizeFallbackNodes(entries);
         e.MetadataRevision++;
-        CommitIndexLocked();
-        if (_cachedProfile?.Id == id) _cachedProfile = null;
+        PersistAndPublishWriteLocked(i, onPublishedUnderGate: _ => {
+            if (_cachedProfile?.Id == id) _cachedProfile = null;
+        });
     });
 
     public (string Name, string Raw)? GetSubscriptionNameAndRaw(string? id) => string.IsNullOrWhiteSpace(id) ? null
@@ -1022,6 +1155,111 @@ public sealed class AppStore {
         return false;
     }
 
+    private T ProjectSubscription<T>(string? id, Func<HydratedSubscription, T> project, T notFoundValue) {
+        if (string.IsNullOrWhiteSpace(id)) return notFoundValue;
+        SubscriptionIndexEntry? snapshotEntry = null;
+        long snapshotEpoch = 0;
+        List<string>? pinnedFiles = null;
+        lock (_gate) {
+            if (_index.Subscriptions.FirstOrDefault(s => s.Id == id) is not { } entry) return notFoundValue;
+            if (_cachedProfile is { } cached && Eq(cached.Id, id)) return project(cached.Sub);
+            snapshotEntry = CloneSubEntry(entry);
+            snapshotEpoch = Volatile.Read(ref _storeEpoch);
+            pinnedFiles = new List<string>(2);
+            PinSnapshotFileLocked(entry.DataFile, pinnedFiles);
+            PinSnapshotFileLocked(entry.RawFile, pinnedFiles);
+        }
+        try {
+            var payload = ReadNormalizedPayload(snapshotEntry, null);
+            var backfilled = false;
+            if (NeedsDnsBackfill(payload, snapshotEntry) && !string.IsNullOrEmpty(snapshotEntry.RawFile)) {
+                if (ReadRawPayload(ProfilesDirectory, snapshotEntry.RawFile) is { Length: > 0 } src)
+                    MergeHostsAndDnsFromRaw(payload, src);
+                payload.DnsChecked = true;
+                payload.DnsSchemaVersion = SubscriptionPayload.CurrentDnsSchemaVersion;
+                backfilled = true;
+            }
+            var hydrated = HydrateEntry(snapshotEntry, payload, null);
+            var result = project(hydrated);
+            if (backfilled) {
+                TryPersistDnsBackfill(id, snapshotEpoch, snapshotEntry, payload, hydrated, includeRaw: false, populateCache: true);
+            } else {
+                lock (_gate) {
+                    if (IsSubscriptionSnapshotStillCurrentLocked(_index, id, snapshotEpoch, snapshotEntry))
+                        _cachedProfile = (id, hydrated);
+                }
+            }
+            return result;
+        } finally {
+            if (pinnedFiles is { Count: > 0 }) UnpinSnapshotFiles(pinnedFiles);
+        }
+    }
+
+    public List<PolicyGroup> GetSubscriptionPolicyGroups(string? id) =>
+        ProjectSubscription<List<PolicyGroup>>(id, static sub =>
+            [.. (sub.PolicyGroups ?? []).OfType<PolicyGroup>().Select(static g => g.Clone())], []);
+
+    public int GetSubscriptionRuleCount(string? id) =>
+        ProjectSubscription(id, static sub => sub.ClashRules?.Count ?? 0, 0);
+
+    public bool HasActiveSubscriptionClashRules() {
+        string? activeId;
+        lock (_gate) {
+            activeId = _index.ActiveSub;
+            if (string.IsNullOrWhiteSpace(activeId)) return false;
+            if (_cachedProfile is { } cached && Eq(cached.Id, activeId))
+                return (cached.Sub.ClashRules?.Count ?? 0) > 0;
+        }
+        return GetSubscriptionRuleCount(activeId) > 0;
+    }
+
+    internal (bool HasActiveSubClashRules, List<string>? SubNodeNames, List<(string Id, string BaseName)>? EnabledCustomNodes)
+        CaptureActiveProfileTakeoverInputs() {
+        SubscriptionIndexEntry? snapshotEntry = null;
+        long snapshotEpoch = 0;
+        List<string>? pinnedFiles = null;
+        List<(string Id, string BaseName)>? enabledCustom = null;
+
+        lock (_gate) {
+            var idx = _index;
+            var activeId = idx.ActiveSub;
+            if (string.IsNullOrWhiteSpace(activeId)) return (false, null, null);
+            if (idx.Subscriptions.FirstOrDefault(s => s.Id == activeId) is not { } entry) return (false, null, null);
+            foreach (var c in idx.CustomNodes) {
+                if (!c.Enabled) continue;
+                enabledCustom ??= [];
+                var cn = c.Node;
+                var baseName = string.IsNullOrWhiteSpace(cn.Name)
+                    ? $"{cn.Type.ToUpperInvariant()} {cn.Server}:{cn.Port}" : cn.Name;
+                enabledCustom.Add((c.Id, baseName));
+            }
+            if (enabledCustom == null) return (false, null, null);
+            if (_cachedProfile is { } cached && Eq(cached.Id, entry.Id)) {
+                if ((cached.Sub.ClashRules?.Count ?? 0) == 0) return (false, null, null);
+                return (true, CollectNodeNames(cached.Sub.Nodes), enabledCustom);
+            }
+            snapshotEntry = CloneSubEntry(entry);
+            snapshotEpoch = Volatile.Read(ref _storeEpoch);
+            pinnedFiles = new List<string>(2);
+            PinSnapshotFileLocked(entry.DataFile, pinnedFiles);
+            PinSnapshotFileLocked(entry.RawFile, pinnedFiles);
+        }
+
+        try {
+            var hydrated = HydratePinnedSubscription(snapshotEntry);
+            var hasRules = (hydrated.ClashRules?.Count ?? 0) > 0;
+            var subNames = hasRules ? CollectNodeNames(hydrated.Nodes) : null;
+            lock (_gate) {
+                if (_cachedProfile?.Id != snapshotEntry.Id
+                    && IsSubscriptionSnapshotStillCurrentLocked(_index, snapshotEntry.Id, snapshotEpoch, snapshotEntry))
+                    _cachedProfile = (snapshotEntry.Id, hydrated);
+            }
+            return hasRules ? (true, subNames, enabledCustom) : (false, null, null);
+        } finally {
+            if (pinnedFiles is { Count: > 0 }) UnpinSnapshotFiles(pinnedFiles);
+        }
+    }
+
     public HydratedSubscription? GetSubscription(string? id, bool includeRaw = false, bool populateCache = true) {
         if (string.IsNullOrWhiteSpace(id)) return null;
         SubscriptionIndexEntry? snapshotEntry = null;
@@ -1029,7 +1267,10 @@ public sealed class AppStore {
         List<string>? pinnedFiles = null;
         lock (_gate) {
             if (_index.Subscriptions.FirstOrDefault(s => s.Id == id) is not { } entry) return null;
-            if (!includeRaw && _cachedProfile?.Id == id) return _cachedProfile.Value.Sub.Clone(false);
+            if (!includeRaw && _cachedProfile?.Id == id) {
+                Interlocked.Increment(ref _subscriptionCacheCloneCountForTest);
+                return _cachedProfile.Value.Sub.Clone(false);
+            }
             snapshotEntry = CloneSubEntry(entry);
             snapshotEpoch = Volatile.Read(ref _storeEpoch);
             pinnedFiles = new List<string>(2);
@@ -1049,38 +1290,74 @@ public sealed class AppStore {
                 backfilled = true;
             }
             var hydrated = HydrateEntry(snapshotEntry, payload, rawText);
-            lock (_gate) {
-                var cur = Volatile.Read(ref _storeEpoch) == snapshotEpoch
-                    ? _index.Subscriptions.FirstOrDefault(s => s.Id == id) : null;
-                var stillCurrent = cur != null
-                    && cur.ObjectGeneration == snapshotEntry.ObjectGeneration
-                    && cur.MetadataRevision == snapshotEntry.MetadataRevision
-                    && cur.ContentRevision == snapshotEntry.ContentRevision
-                    && EqI(cur.DataFile, snapshotEntry.DataFile)
-                    && EqI(cur.RawFile, snapshotEntry.RawFile);
-                if (backfilled && stillCurrent && cur != null) {
-                    var oldData = cur.DataFile;
-                    string? newData = null;
-                    var committed = false;
-                    try {
-                        newData = StageJsonLocked(ProfilesDirectory, cur.Id, oldData, payload, J.Compact.SubscriptionPayload);
-                        cur.DataFile = newData;
-                        CommitIndexLocked();
-                        committed = true;
-                    } catch {
-                        if (!committed) {
-                            cur.DataFile = oldData;
-                            CleanupStagedFileLocked(ProfilesDirectory, oldData, newData);
-                        }
-                    }
-                    if (committed) TryPostCommit(() => RetirePayloadFileLocked(ProfilesDirectory, oldData, newData));
+            if (backfilled) {
+                TryPersistDnsBackfill(id, snapshotEpoch, snapshotEntry, payload, hydrated, includeRaw, populateCache);
+            } else if (!includeRaw && populateCache) {
+                var cachedCopy = hydrated.Clone(false);
+                lock (_gate) {
+                    if (IsSubscriptionSnapshotStillCurrentLocked(_index, id, snapshotEpoch, snapshotEntry))
+                        _cachedProfile = (id, cachedCopy);
                 }
-                if (!includeRaw && populateCache && stillCurrent) _cachedProfile = (id, hydrated.Clone(false));
             }
             return hydrated;
         } finally {
             if (pinnedFiles is { Count: > 0 })
-                lock (_gate) UnpinSnapshotFilesLocked(pinnedFiles);
+                UnpinSnapshotFiles(pinnedFiles);
+        }
+    }
+
+    private bool IsSubscriptionSnapshotStillCurrentLocked(
+        AppStoreIndex idx, string id, long snapshotEpoch, SubscriptionIndexEntry snapshotEntry) =>
+        Volatile.Read(ref _storeEpoch) == snapshotEpoch
+        && idx.Subscriptions.FirstOrDefault(s => s.Id == id) is { } cur
+        && cur.ObjectGeneration == snapshotEntry.ObjectGeneration
+        && cur.MetadataRevision == snapshotEntry.MetadataRevision
+        && cur.ContentRevision == snapshotEntry.ContentRevision
+        && EqI(cur.DataFile, snapshotEntry.DataFile)
+        && EqI(cur.RawFile, snapshotEntry.RawFile);
+
+    private void TryPersistDnsBackfill(
+        string id, long snapshotEpoch, SubscriptionIndexEntry snapshotEntry, SubscriptionPayload payload,
+        HydratedSubscription hydrated, bool includeRaw, bool populateCache) {
+        var cachedCopy = !includeRaw && populateCache ? hydrated.Clone(false) : null;
+        var published = false;
+        lock (_writeGate) {
+            var idx = _index;
+            var pos = Volatile.Read(ref _storeEpoch) == snapshotEpoch
+                ? idx.Subscriptions.FindIndex(s => s.Id == id) : -1;
+            var cur = pos >= 0 ? idx.Subscriptions[pos] : null;
+            var stillCurrent = cur != null
+                && cur.ObjectGeneration == snapshotEntry.ObjectGeneration
+                && cur.MetadataRevision == snapshotEntry.MetadataRevision
+                && cur.ContentRevision == snapshotEntry.ContentRevision
+                && EqI(cur.DataFile, snapshotEntry.DataFile)
+                && EqI(cur.RawFile, snapshotEntry.RawFile);
+            if (stillCurrent && cur != null) {
+                var oldData = cur.DataFile;
+                string? newData = null;
+                try {
+                    newData = StageJsonWriteLocked(ProfilesDirectory, cur.Id, oldData, payload, J.Compact.SubscriptionPayload);
+                    var cand = ShallowCloneIndex(idx);
+                    var nextSubs = new List<SubscriptionIndexEntry>(idx.Subscriptions);
+                    var nextCur = CloneSubEntry(cur);
+                    nextCur.DataFile = newData;
+                    nextSubs[pos] = nextCur;
+                    cand.Subscriptions = nextSubs;
+                    PersistAndPublishWriteLocked(cand, onPublishedUnderGate: _ => {
+                        if (cachedCopy != null) _cachedProfile = (id, cachedCopy);
+                    });
+                    published = true;
+                } catch {
+                    if (!published) CleanupStagedFileWriteLocked(ProfilesDirectory, oldData, newData);
+                }
+                if (published) TryPostCommit(() => RetirePayloadFileWriteLocked(ProfilesDirectory, oldData, newData));
+            }
+        }
+        if (!published && cachedCopy != null) {
+            lock (_gate) {
+                if (IsSubscriptionSnapshotStillCurrentLocked(_index, id, snapshotEpoch, snapshotEntry))
+                    _cachedProfile = (id, cachedCopy);
+            }
         }
     }
 
@@ -1125,6 +1402,7 @@ public sealed class AppStore {
             ex != null ? (ex.ObjectGeneration, ex.MetadataRevision, ex.SourceRevision, ex.ContentRevision) : (0L, 1L, 1L, 1L);
         var (prevUrl, prevHash) = ex != null ? ((ex.Url ?? "").Trim(), ex.ConfigHash) : ("", "");
         var (payload, newData, newRaw) = StageSubscriptionPayload(sub, oldData, oldRaw);
+        HydratedSubscription saved;
         try {
             var allocatedGen = isNew ? AllocateObjectGeneration(idx) : prevGen;
             if (ex == null) idx.Subscriptions.Add(ex = new() { Id = sub.Id });
@@ -1137,12 +1415,14 @@ public sealed class AppStore {
                     !Eq(prevUrl, (ex.Url ?? "").Trim()) ? prevSrcRev + 1 : prevSrcRev, contentChanged ? prevContentRev + 1 : prevContentRev);
             }
             if (makeActiveIfNone && string.IsNullOrEmpty(idx.ActiveSub)) { idx.ActiveSub = ex.Id; idx.SelectionRevision++; }
-            CommitIndexLocked();
-        } catch { CleanupStagedSubscriptionFilesLocked(oldData, newData, oldRaw, newRaw); throw; }
-        Interlocked.Increment(ref _secretMaterialVersion);
-        RetireSubscriptionFilesPostCommitLocked(oldData, newData, oldRaw, newRaw, retireRaw: sub.Raw != null);
-        var saved = HydrateEntry(ex, payload, sub.Raw);
-        _cachedProfile = (ex.Id, saved.Clone(false));
+            saved = HydrateEntry(ex, payload, sub.Raw);
+            var cachedCopy = saved.Clone(false);
+            PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+                Interlocked.Increment(ref _secretMaterialVersion);
+                _cachedProfile = (ex.Id, cachedCopy);
+            });
+        } catch { CleanupStagedSubscriptionFilesWriteLocked(oldData, newData, oldRaw, newRaw); throw; }
+        RetireSubscriptionFilesPostCommitWriteLocked(oldData, newData, oldRaw, newRaw, retireRaw: sub.Raw != null);
         return saved.Clone(sub.Raw != null);
     });
 
@@ -1161,26 +1441,30 @@ public sealed class AppStore {
         (e.ObjectGeneration, e.ContentRevision, e.MetadataRevision) = (prevGen, prevContentRev, prevMetaRev + 1);
         var urlChanged = !Eq(prevUrl, e.Url);
         e.SourceRevision = urlChanged ? prevSrcRev + 1 : prevSrcRev;
-        CommitIndexLocked();
-        if (urlChanged) Interlocked.Increment(ref _secretMaterialVersion);
-        if (_cachedProfile?.Id == id) _cachedProfile = null;
+        PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+            if (urlChanged) Interlocked.Increment(ref _secretMaterialVersion);
+            if (_cachedProfile?.Id == id) _cachedProfile = null;
+        });
         return true;
     });
 
     public bool TryBeginSubscriptionRefresh(string id, long attemptedAt, out SubscriptionRefreshTicket ticket) {
         SubscriptionRefreshTicket tk = default;
         var ok = !string.IsNullOrWhiteSpace(id) && TransactFast(idx => {
-            if (idx.Subscriptions.FirstOrDefault(s => s.Id == id) is not { } ex) return false;
+            var pos = idx.Subscriptions.FindIndex(s => s.Id == id);
+            if (pos < 0) return false;
+            var ex = idx.Subscriptions[pos];
             if (attemptedAt > 0 && ex.AutoUpdateLastAttemptAt != attemptedAt) {
-                var (prevAt, prevMut) = (ex.AutoUpdateLastAttemptAt, Volatile.Read(ref _storeMutationVersion));
-                ex.AutoUpdateLastAttemptAt = attemptedAt;
-                try {
-                    CommitIndexLocked(skipBackupMirror: true);
+                var cand = ShallowCloneIndex(idx);
+                var nextSubs = new List<SubscriptionIndexEntry>(idx.Subscriptions);
+                var nextEx = CloneSubEntry(ex);
+                nextEx.AutoUpdateLastAttemptAt = attemptedAt;
+                nextSubs[pos] = nextEx;
+                cand.Subscriptions = nextSubs;
+                PersistAndPublishWriteLocked(cand, skipBackupMirror: true, onPublishedUnderGate: _ => {
                     if (_cachedProfile?.Id == id) _cachedProfile.Value.Sub.AutoUpdateLastAttemptAt = attemptedAt;
-                } catch {
-                    if (Volatile.Read(ref _storeMutationVersion) == prevMut) ex.AutoUpdateLastAttemptAt = prevAt;
-                    throw;
-                }
+                });
+                ex = nextEx;
             }
             tk = new(ex.Id, (ex.Url ?? "").Trim(), ex.UpdateViaProxy, StoreEpoch,
                 ex.ObjectGeneration, ex.SourceRevision, ex.ContentRevision);
@@ -1213,16 +1497,19 @@ public sealed class AppStore {
             next.ConfigHash = ModelFingerprints.ConfigFingerprint(next);
             var (oldData, oldRaw) = (ex.DataFile, ex.RawFile);
             var (payload, newData, newRaw) = StageSubscriptionPayload(next, oldData, oldRaw);
+            HydratedSubscription hydrated;
             try {
                 PopulateSubEntry(ex, next, newData, newRaw, next.FallbackNodes, true);
                 (ex.ObjectGeneration, ex.MetadataRevision, ex.SourceRevision, ex.ContentRevision) =
                     (prevGen, prevMetaRev, prevSrcRev, prevContentRev + 1);
-                CommitIndexLocked();
-            } catch { CleanupStagedSubscriptionFilesLocked(oldData, newData, oldRaw, newRaw); throw; }
-            Interlocked.Increment(ref _secretMaterialVersion);
-            RetireSubscriptionFilesPostCommitLocked(oldData, newData, oldRaw, newRaw, retireRaw: true);
-            var hydrated = HydrateEntry(ex, payload, next.Raw ?? "");
-            _cachedProfile = (ex.Id, hydrated.Clone(false));
+                hydrated = HydrateEntry(ex, payload, next.Raw ?? "");
+                var cachedCopy = hydrated.Clone(false);
+                PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+                    Interlocked.Increment(ref _secretMaterialVersion);
+                    _cachedProfile = (ex.Id, cachedCopy);
+                });
+            } catch { CleanupStagedSubscriptionFilesWriteLocked(oldData, newData, oldRaw, newRaw); throw; }
+            RetireSubscriptionFilesPostCommitWriteLocked(oldData, newData, oldRaw, newRaw, retireRaw: true);
             (prevOut, savedOut, st) = (prevHydrated, hydrated.Clone(true), RefreshCommitStatus.Committed);
             return true;
         });
@@ -1294,13 +1581,14 @@ public sealed class AppStore {
         if (idx.ActiveSub == id) (idx.ActiveSub, selChanged) = (idx.Subscriptions.FirstOrDefault()?.Id, true);
         if (idx.ManagedNodeOverride?.ProfileId == id) (idx.ManagedNodeOverride, selChanged) = (null, true);
         if (selChanged) idx.SelectionRevision++;
-        CommitIndexLocked();
-        Interlocked.Increment(ref _secretMaterialVersion);
-        if (_cachedProfile?.Id == id) _cachedProfile = null;
+        PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+            Interlocked.Increment(ref _secretMaterialVersion);
+            if (_cachedProfile?.Id == id) _cachedProfile = null;
+        });
         TryPostCommit(() => {
             var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
-            DeletePayloadLocked(ProfilesDirectory, e.DataFile, jp, jOk);
-            DeletePayloadLocked(ProfilesDirectory, e.RawFile, jp, jOk);
+            DeletePayloadWriteLocked(ProfilesDirectory, e.DataFile, jp, jOk);
+            DeletePayloadWriteLocked(ProfilesDirectory, e.RawFile, jp, jOk);
         });
         return true;
     });
@@ -1334,7 +1622,7 @@ public sealed class AppStore {
             var rules = ReadJsonPayload(RemoteRulesDirectory, entry.PayloadFile, J.Default.CustomRuleSetPayload)?.Rules ?? [];
             return HydrateCrsEntry(entry, rules);
         } finally {
-            if (pinnedFiles.Count > 0) lock (_gate) UnpinSnapshotFilesLocked(pinnedFiles);
+            if (pinnedFiles.Count > 0) UnpinSnapshotFiles(pinnedFiles);
         }
     }
 
@@ -1358,7 +1646,7 @@ public sealed class AppStore {
             }
             return list;
         } finally {
-            if (pinnedFiles.Count > 0) lock (_gate) UnpinSnapshotFilesLocked(pinnedFiles);
+            if (pinnedFiles.Count > 0) UnpinSnapshotFiles(pinnedFiles);
         }
     }
 
@@ -1390,7 +1678,7 @@ public sealed class AppStore {
             }
             return preview;
         } finally {
-            if (pinnedFiles.Count > 0) lock (_gate) UnpinSnapshotFilesLocked(pinnedFiles);
+            if (pinnedFiles.Count > 0) UnpinSnapshotFiles(pinnedFiles);
         }
     }
 
@@ -1405,12 +1693,12 @@ public sealed class AppStore {
     }
 
     private string StageCrs(string id, string? oldFile, List<string> rules, bool uniq = false) =>
-        StageJsonLocked(RemoteRulesDirectory, id, oldFile, new CustomRuleSetPayload { Rules = rules }, J.Compact.CustomRuleSetPayload, uniq);
+        StageJsonWriteLocked(RemoteRulesDirectory, id, oldFile, new CustomRuleSetPayload { Rules = rules }, J.Compact.CustomRuleSetPayload, uniq);
 
-    private string CommitStagedCrsPayloadLocked(string id, string? oldFile, List<string> rules, Action<string> applyAndCommit) {
+    private string CommitStagedCrsPayloadWriteLocked(string id, string? oldFile, List<string> rules, Action<string> applyAndCommit) {
         var newFile = StageCrs(id, oldFile, rules);
-        try { applyAndCommit(newFile); } catch { CleanupStagedFileLocked(RemoteRulesDirectory, oldFile, newFile); throw; }
-        TryPostCommit(() => RetirePayloadFileLocked(RemoteRulesDirectory, oldFile, newFile));
+        try { applyAndCommit(newFile); } catch { CleanupStagedFileWriteLocked(RemoteRulesDirectory, oldFile, newFile); throw; }
+        TryPostCommit(() => RetirePayloadFileWriteLocked(RemoteRulesDirectory, oldFile, newFile));
         return newFile;
     }
 
@@ -1425,7 +1713,7 @@ public sealed class AppStore {
         var (prevGen, prevMetaRev, prevSrcRev, prevContentRev) =
             ex != null ? (ex.ObjectGeneration, ex.MetadataRevision, ex.SourceRevision, ex.ContentRevision) : (0L, 1L, 1L, 1L);
         var (prevUrl, prevTarget) = ex != null ? ((ex.Url ?? "").Trim(), LocalRulesEngine.NormalizeTarget(ex.Target)) : ("", "");
-        CommitStagedCrsPayloadLocked(crs.Id, oldFile, crs.Rules, newFile => {
+        CommitStagedCrsPayloadWriteLocked(crs.Id, oldFile, crs.Rules, newFile => {
             var allocatedGen = isNew ? AllocateObjectGeneration(idx) : prevGen;
             if (ex == null) idx.CustomRuleSets.Add(ex = new() { Id = crs.Id });
             PopulateCrsEntry(ex, crs, newFile, true);
@@ -1435,9 +1723,8 @@ public sealed class AppStore {
                 (ex.ObjectGeneration, ex.MetadataRevision, ex.SourceRevision, ex.ContentRevision) = (prevGen, prevMetaRev + 1,
                     srcChanged ? prevSrcRev + 1 : prevSrcRev, !EqI(oldFile, newFile) ? prevContentRev + 1 : prevContentRev);
             }
-            CommitIndexLocked();
+            PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _secretMaterialVersion));
         });
-        Interlocked.Increment(ref _secretMaterialVersion);
         return HydrateCrsEntry(ex!, crs.Rules, cloneList: true);
     });
 
@@ -1454,19 +1741,27 @@ public sealed class AppStore {
         (e.ObjectGeneration, e.ContentRevision, e.MetadataRevision) = (prevGen, prevContentRev, prevMetaRev + 1);
         var urlChanged = !Eq(prevUrl, e.Url);
         e.SourceRevision = urlChanged || !Eq(prevTarget, e.Target) ? prevSrcRev + 1 : prevSrcRev;
-        CommitIndexLocked();
-        if (urlChanged) Interlocked.Increment(ref _secretMaterialVersion);
+        PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+            if (urlChanged) Interlocked.Increment(ref _secretMaterialVersion);
+        });
         return true;
     });
 
     public bool TryBeginCustomRuleSetRefresh(string id, long attemptedAt, out CustomRuleSetRefreshTicket ticket) {
         CustomRuleSetRefreshTicket tk = default;
         var ok = !string.IsNullOrWhiteSpace(id) && TransactFast(idx => {
-            if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } ex) return false;
+            var pos = idx.CustomRuleSets.FindIndex(c => c.Id == id);
+            if (pos < 0) return false;
+            var ex = idx.CustomRuleSets[pos];
             if (attemptedAt > 0 && ex.AutoUpdateLastAttemptAt != attemptedAt) {
-                var (prevAt, prevMut) = (ex.AutoUpdateLastAttemptAt, Volatile.Read(ref _storeMutationVersion));
-                ex.AutoUpdateLastAttemptAt = attemptedAt;
-                try { CommitIndexLocked(skipBackupMirror: true); } catch { if (Volatile.Read(ref _storeMutationVersion) == prevMut) ex.AutoUpdateLastAttemptAt = prevAt; throw; }
+                var cand = ShallowCloneIndex(idx);
+                var nextCrs = new List<CustomRuleSetIndexEntry>(idx.CustomRuleSets);
+                var nextEx = CloneCrsEntry(ex);
+                nextEx.AutoUpdateLastAttemptAt = attemptedAt;
+                nextCrs[pos] = nextEx;
+                cand.CustomRuleSets = nextCrs;
+                PersistAndPublishWriteLocked(cand, skipBackupMirror: true);
+                ex = nextEx;
             }
             tk = new(ex.Id, (ex.Url ?? "").Trim(), LocalRulesEngine.NormalizeTarget(ex.Target), StoreEpoch,
                 ex.ObjectGeneration, ex.SourceRevision, ex.ContentRevision);
@@ -1494,18 +1789,18 @@ public sealed class AppStore {
             var prevRules = ReadJsonPayload(RemoteRulesDirectory, ex.PayloadFile, J.Default.CustomRuleSetPayload)?.Rules ?? [];
             var prevHydrated = HydrateCrsEntry(ex, prevRules, cloneList: true);
             if (error == null && rules != null) {
-                CommitStagedCrsPayloadLocked(ex.Id, ex.PayloadFile, rules, newFile => {
+                CommitStagedCrsPayloadWriteLocked(ex.Id, ex.PayloadFile, rules, newFile => {
                     (ex.Error, ex.PayloadFile, ex.Count) = (null, newFile, rules.Count);
                     ex.UpdatedAt = updatedAt > 0 ? updatedAt : NowMs;
                     ex.ContentRevision++;
-                    CommitIndexLocked();
+                    PersistAndPublishWriteLocked(idx);
                 });
                 (prevOut, savedOut, st) = (prevHydrated, HydrateCrsEntry(ex, rules, cloneList: true), RefreshCommitStatus.Committed);
                 return true;
             }
             ex.Error = error;
             ex.MetadataRevision++;
-            CommitIndexLocked();
+            PersistAndPublishWriteLocked(idx);
             (prevOut, savedOut, st) = (prevHydrated, HydrateCrsEntry(ex, prevRules, cloneList: true), RefreshCommitStatus.Committed);
             return true;
         });
@@ -1524,11 +1819,11 @@ public sealed class AppStore {
                 != RefreshCommitStatus.Committed)
                 return false;
             var rules = rollbackContent.Rules ?? [];
-            CommitStagedCrsPayloadLocked(ex.Id, ex.PayloadFile, rules, newFile => {
+            CommitStagedCrsPayloadWriteLocked(ex.Id, ex.PayloadFile, rules, newFile => {
                 (ex.PayloadFile, ex.Count, ex.Error) = (newFile, rules.Count, rollbackContent.Error);
                 ex.UpdatedAt = rollbackContent.UpdatedAt > 0 ? rollbackContent.UpdatedAt : (ex.UpdatedAt > 0 ? ex.UpdatedAt : NowMs);
                 ex.ContentRevision++;
-                CommitIndexLocked();
+                PersistAndPublishWriteLocked(idx);
             });
             resOut = HydrateCrsEntry(ex, rules, cloneList: true);
             return true;
@@ -1540,9 +1835,8 @@ public sealed class AppStore {
     public bool RemoveCustomRuleSet(string id) => Transact(idx => {
         if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } e) return false;
         idx.CustomRuleSets.Remove(e);
-        CommitIndexLocked();
-        Interlocked.Increment(ref _secretMaterialVersion);
-        TryPostCommit(() => DeletePayloadLocked(RemoteRulesDirectory, e.PayloadFile));
+        PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _secretMaterialVersion));
+        TryPostCommit(() => DeletePayloadWriteLocked(RemoteRulesDirectory, e.PayloadFile));
         return true;
     });
 
@@ -1558,14 +1852,14 @@ public sealed class AppStore {
             if (i >= 0) idx.LocalRules[i] = norm;
             else idx.LocalRules.Add(norm);
             idx.LocalRulesRevision++;
-            CommitIndexLocked();
+            PersistAndPublishWriteLocked(idx);
             return norm.Clone();
         });
     }
 
     public bool RemoveLocalRule(string id) => Transact(idx => {
         var ok = idx.LocalRules.RemoveAll(r => r.Id == id) > 0;
-        if (ok) { idx.LocalRulesRevision++; CommitIndexLocked(); }
+        if (ok) { idx.LocalRulesRevision++; PersistAndPublishWriteLocked(idx); }
         return ok;
     });
 
@@ -1593,7 +1887,7 @@ public sealed class AppStore {
                 idx.LocalRules[ti] = plan.TargetRule.Clone();
             }
             idx.LocalRulesRevision++;
-            CommitIndexLocked();
+            PersistAndPublishWriteLocked(idx);
             return new QuickRuleCommitResult(plan, idx.LocalRulesRevision);
         });
 
@@ -1630,17 +1924,18 @@ public sealed class AppStore {
     public CustomNodeRecord? GetCustomNode(string? id) => string.IsNullOrWhiteSpace(id) ? null
         : WithLock(i => i.CustomNodes.FirstOrDefault(c => Eq(c.Id, id))?.Clone());
 
-    private (HashSet<string> Used, Dictionary<string, int> Next) BeginCustomNodeNamesLocked(string? excludeId = null, int extra = 0) {
-        HashSet<string> used = new(_index.CustomNodes.Count + extra, SC.Ordinal);
-        foreach (var c in _index.CustomNodes) if (excludeId == null || !Eq(c.Id, excludeId)) used.Add(c.Node.Name);
+    private static (HashSet<string> Used, Dictionary<string, int> Next) BeginCustomNodeNames(
+        AppStoreIndex idx, string? excludeId = null, int extra = 0) {
+        HashSet<string> used = new(idx.CustomNodes.Count + extra, SC.Ordinal);
+        foreach (var c in idx.CustomNodes) if (excludeId == null || !Eq(c.Id, excludeId)) used.Add(c.Node.Name);
         return (used, new(SC.Ordinal));
     }
 
-    private void CommitCustomNodesLocked() {
-        CommitIndexLocked();
-        Interlocked.Increment(ref _customNodesVersion);
-        Interlocked.Increment(ref _secretMaterialVersion);
-    }
+    private void CommitCustomNodesWriteLocked(AppStoreIndex idx) =>
+        PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+            Interlocked.Increment(ref _customNodesVersion);
+            Interlocked.Increment(ref _secretMaterialVersion);
+        });
 
     public CustomNodeRecord SaveCustomNode(CustomNodeRecord input) {
         var norm = ValidateAndNormalizeCustomNode(input);
@@ -1649,12 +1944,12 @@ public sealed class AppStore {
             var i = idx.CustomNodes.FindIndex(c => Eq(c.Id, norm.Id));
             if (i < 0 && idx.CustomNodes.Count >= MaxCustomNodes)
                 throw new InvalidOperationException($"Custom node limit reached ({MaxCustomNodes:N0}).");
-            var (used, next) = BeginCustomNodeNamesLocked(norm.Id);
+            var (used, next) = BeginCustomNodeNames(idx, norm.Id);
             if (used.Contains(norm.Node.Name)) norm.Node.Name = CB.AllocateUniqueNodeName(norm.Node.Name, used, next);
             Arg(norm.Node.DialerProxy != null && Eq(norm.Node.DialerProxy, norm.Node.Name), "Node cannot use itself as transit proxy.");
             if (i >= 0) idx.CustomNodes[i] = norm;
             else idx.CustomNodes.Add(norm);
-            CommitCustomNodesLocked();
+            CommitCustomNodesWriteLocked(idx);
             return norm.Clone();
         });
     }
@@ -1666,17 +1961,17 @@ public sealed class AppStore {
         return validated.Count == 0 ? [] : Transact<List<CustomNodeRecord>>(idx => {
             if (idx.CustomNodes.Count + validated.Count > MaxCustomNodes)
                 throw new InvalidOperationException($"Custom node limit reached ({MaxCustomNodes:N0}).");
-            var (used, next) = BeginCustomNodeNamesLocked(extra: validated.Count);
+            var (used, next) = BeginCustomNodeNames(idx, extra: validated.Count);
             foreach (var r in validated) r.Node.Name = CB.AllocateUniqueNodeName(r.Node.Name, used, next);
             idx.CustomNodes.AddRange(validated);
-            CommitCustomNodesLocked();
+            CommitCustomNodesWriteLocked(idx);
             return [.. validated.Select(static r => r.Clone())];
         });
     }
 
     public bool RemoveCustomNode(string id) => !string.IsNullOrWhiteSpace(id) && Transact(idx => {
         var ok = idx.CustomNodes.RemoveAll(c => Eq(c.Id, id)) > 0;
-        if (ok) CommitCustomNodesLocked();
+        if (ok) CommitCustomNodesWriteLocked(idx);
         return ok;
     });
 
@@ -1751,8 +2046,7 @@ public sealed class AppStore {
                 LocalRules = localRules, CustomNodes = customNodes
             };
         } finally {
-            if (pinnedFiles.Count > 0)
-                lock (_gate) UnpinSnapshotFilesLocked(pinnedFiles);
+            if (pinnedFiles.Count > 0) UnpinSnapshotFiles(pinnedFiles);
         }
     }
 
@@ -1817,18 +2111,19 @@ public sealed class AppStore {
             (idx.CustomRuleSets, idx.CustomNodes, idx.LocalRules, idx.ManagedNodeOverride) = (nextCrs, nextCustom, nextLocal, null);
             (idx.SettingsRevision, idx.SelectionRevision, idx.LocalRulesRevision) =
                 (idx.SettingsRevision + 1, idx.SelectionRevision + 1, idx.LocalRulesRevision + 1);
-            CommitIndexLocked();
+            PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+                SyncScalarSettingsLocked();
+                Interlocked.Increment(ref _customNodesVersion);
+                Interlocked.Increment(ref _secretMaterialVersion);
+                Interlocked.Increment(ref _storeEpoch);
+                _cachedProfile = null;
+            });
         } catch {
             var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);
-            foreach (var f in stagedProf) DeletePayloadLocked(ProfilesDirectory, f, jp, jOk);
-            foreach (var f in stagedRules) DeletePayloadLocked(RemoteRulesDirectory, f, jp, jOk);
+            foreach (var f in stagedProf) DeletePayloadWriteLocked(ProfilesDirectory, f, jp, jOk);
+            foreach (var f in stagedRules) DeletePayloadWriteLocked(RemoteRulesDirectory, f, jp, jOk);
             throw;
         }
-        SyncScalarSettingsLocked();
-        Interlocked.Increment(ref _customNodesVersion);
-        Interlocked.Increment(ref _secretMaterialVersion);
-        Interlocked.Increment(ref _storeEpoch);
-        _cachedProfile = null;
-        TryPostCommit(PruneOrphanPayloadsLocked);
+        TryPostCommit(PruneOrphanPayloadsWriteLocked);
     });
 }

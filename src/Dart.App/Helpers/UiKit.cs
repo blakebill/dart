@@ -196,8 +196,15 @@ public static class UiKit {
         AP.SetAccessibilityView(ic, AccessibilityView.Raw); return ic;
     }
     public static Button MakeActionCardButton(string glyph, Color accent, TextBlock titleBlock, TextBlock descBlock,
-        bool showChevron = false, ProgressRing? inlineSpinner = null) {
-        var trail = (FrameworkElement?)inlineSpinner ?? (showChevron ? RawIcon("\uE76C", 12, Pal[7]) : null);
+        bool showChevron = false, ProgressRing? inlineSpinner = null) =>
+        MakeActionCardButton(glyph, accent, titleBlock, descBlock, out _, showChevron, inlineSpinner);
+    internal static Button MakeActionCardButton(string glyph, Color accent, TextBlock titleBlock, TextBlock descBlock,
+        out UIElement? chevronElement, bool showChevron = false, ProgressRing? inlineSpinner = null) {
+        var chevron = showChevron ? RawIcon("\uE76C", 12, Pal[7]) : null;
+        chevronElement = chevron;
+        FrameworkElement? trail = chevron != null && inlineSpinner != null
+            ? new Grid { VerticalAlignment = VAlign.Center, Children = { chevron, inlineSpinner } }
+            : (FrameworkElement?)inlineSpinner ?? chevron;
         var btn = new Button {
             HorizontalAlignment = HAlign.Stretch, HorizontalContentAlignment = HAlign.Stretch,
             VerticalContentAlignment = VAlign.Center, Padding = new(12, 8, 12, 8), CornerRadius = new(8),
@@ -220,9 +227,10 @@ public static class UiKit {
         FrameworkElement left = Cols("Auto,1*", 12, icon, VCenter(2, titleBlock, descBlock));
         if (right != null) {
             right.VerticalAlignment = VAlign.Center;
-            if (right is ToggleSwitch ts) StyleToggle(ts, true);
-            else if (right is ComboBox cb) (cb.FontSize, cb.Padding, cb.VerticalContentAlignment) = (13, new(11, 5, 8, 5), VAlign.Center);
-            if ((right as Control ?? (right as Panel)?.Children.OfType<Control>().FirstOrDefault()) is { } t) {
+            var target = right as Control ?? (right as Panel)?.Children.OfType<Control>().FirstOrDefault(static c => c is not ProgressRing);
+            if (target is ToggleSwitch ts) StyleToggle(ts, true);
+            else if (target is ComboBox cb) (cb.FontSize, cb.Padding, cb.VerticalContentAlignment) = (13, new(11, 5, 8, 5), VAlign.Center);
+            if (target is { } t) {
                 AP.SetLabeledBy(t, titleBlock);
                 if (!string.IsNullOrEmpty(desc)) AP.SetHelpText(t, desc);
             }
@@ -528,6 +536,18 @@ public static class UiKit {
     }
     internal static ProgressRing MakeProgressRing(double size = 14, bool active = false) =>
         new() { Width = size, Height = size, IsActive = active, Visibility = active ? Visible : Collapsed, VerticalAlignment = VAlign.Center };
+    internal static (StackPanel Host, ProgressRing Ring) WrapBusyControl(Control control, double ringSize = 14, double spacing = 8) {
+        var ring = MakeProgressRing(ringSize);
+        return (HStack(spacing, ring, control), ring);
+    }
+    internal static async Task RunBusyControlAsync(Control control, ProgressRing ring, Func<Task> action, Func<bool>? computeEnabled = null) {
+        control.IsEnabled = false;
+        SetRingActive(ring, true);
+        try { await action(); } finally {
+            SetRingActive(ring, false);
+            control.IsEnabled = computeEnabled?.Invoke() ?? true;
+        }
+    }
     private static readonly string[] EmptyPanelTags = [
         "__empty_0_0", "__empty_0_1", "__empty_0_2", "__empty_0_3",
         "__empty_1_0", "__empty_1_1", "__empty_1_2", "__empty_1_3"
@@ -572,13 +592,15 @@ public static class UiKit {
         return g;
     }
     internal static Grid BuildActionCardGrid(DartController ctrl, int cols, Color accent, string lang,
-        ReadOnlySpan<(string Glyph, string Key, string En, string Zh, Func<Task> Action)> cards) {
+        ReadOnlySpan<(string Glyph, string Key, string En, string Zh, Func<Task> Action)> cards, bool showBusy = true) {
         var g = CreateStarGrid(cols = Max(1, cols), cards.Length, 10);
         for (var i = 0; i < cards.Length; i++) {
             var c = cards[i];
+            var ring = showBusy ? MakeProgressRing(14) : null;
             var btn = MakeActionCardButton(c.Glyph, accent, Txt(I18n.T(c.Key, lang), 13.5, bold: true),
-                Txt(lang == "en" ? c.En : c.Zh, 11.5, subtle: true, wrap: true), showChevron: true);
-            btn.MinHeight = 72; btn.Click += (_, _) => _ = RunSafeAsync(ctrl, c.Action);
+                Txt(lang == "en" ? c.En : c.Zh, 11.5, subtle: true, wrap: true), out var chevron, showChevron: true, inlineSpinner: ring);
+            btn.MinHeight = 72;
+            btn.Click += (_, _) => _ = RunSafeAsync(ctrl, c.Action, showBusy ? btn : null, ring, ring != null ? chevron : null);
             SetPos(btn, i / cols, i % cols); g.Children.Add(btn);
         }
         return g;

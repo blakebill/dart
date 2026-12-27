@@ -426,9 +426,12 @@ public sealed partial class RulesView : ShellPageBase {
         }
     }
 
-    private static SplitButton MakeRuleSplit(string label, string name, MenuFlyout menu, Func<Control, Task> onClick) {
-        var b = new SplitButton { Content = label, Flyout = menu };
-        SetName(b, $"{label} {name}"); b.Click += async (_, _) => await onClick(b);
+    private static SplitButton MakeRuleSplit(string label, string name, MenuFlyout menu,
+        Func<Control, ProgressRing?, Task> onClick, bool withRing = false) {
+        var ring = withRing ? MakeProgressRing(14) : null;
+        object content = ring != null ? HStack(6, ring, Txt(label, 13)) : label;
+        var b = new SplitButton { Content = content, Flyout = menu };
+        SetName(b, $"{label} {name}"); b.Click += async (_, _) => await onClick(b, ring);
         return b;
     }
     private UIElement BuildLocalRuleCard(LocalRuleRecord lr, string lang, bool en) {
@@ -448,10 +451,10 @@ public sealed partial class RulesView : ShellPageBase {
                     $"Delete custom rule '{cur.Name}' ({curCount} entries)?",
                     $"确定要删除自定义规则「{cur.Name}」（共 {curCount} 条）吗？", () => Ctrl.RemoveLocalRuleAsync(ruleId));
             }, danger: true));
-        var splitEdit = MakeRuleSplit(I18n.T("subs.edit", lang), lr.Name, menu, _ => RunSafe(async () => {
+        var splitEdit = MakeRuleSplit(I18n.T("subs.edit", lang), lr.Name, menu, (b, _) => RunSafe(async () => {
             if (FindLocalRule(ruleId) is not { } cur) { await ReloadAfterMutationAsync(); return; }
             await AD.ShowLocalRuleDialogAsync(XamlRoot, Ctrl, cur); await ReloadAfterMutationAsync();
-        }));
+        }, b));
         var preview = lr.Mode == "text" ? string.Join(" · ", lr.Rules.Take(3)) : string.Join(" · ", lr.Values.Take(4));
         var desc = $"{(lr.Mode == "text" ? "RAW" : lr.MatchType.ToUpperInvariant())} → {lr.Target.ToUpperInvariant()} ({count})  ·  {preview}";
         return MakeSettingsCard(lr.MatchType == "process_name" ? "\uECAA" : "\uE8A5", lr.Name, desc, HStack(12, sw, splitEdit), out _, out _);
@@ -469,9 +472,9 @@ public sealed partial class RulesView : ShellPageBase {
                     $"Delete remote rule-set '{cur.Name}'?", $"确定要删除远程规则集「{cur.Name}」吗？",
                     () => Ctrl.RemoveRemoteRuleSetAsync(crsId));
             }, danger: true));
-        var splitSync = MakeRuleSplit(en ? "Sync" : "更新", crs.Name, menu, b => RunSafe(async () => {
+        var splitSync = MakeRuleSplit(en ? "Sync" : "更新", crs.Name, menu, (b, ring) => RunSafe(async () => {
             await Ctrl.RefreshRemoteRuleSetAsync(crsId); await ReloadAfterMutationAsync();
-        }, b));
+        }, b, ring), withRing: true);
         var desc = !string.IsNullOrEmpty(crs.Error) ? $"⚠ {crs.Error}"
             : $"{crs.Target.ToUpperInvariant()} · {(en ? $"{crs.Count} rules" : $"{crs.Count} 条规则")} · {crs.Url}";
         FrameworkElement right = crs.Enabled ? splitSync : HStack(8, MakeBadge(en ? "Disabled" : "已停用"), splitSync);

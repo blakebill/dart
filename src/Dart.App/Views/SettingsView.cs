@@ -75,6 +75,13 @@ public sealed partial class SettingsView : ShellPageBase {
         var btn = MakeBtn(accent: accent, minWidth: minW); if (autoId != null) Id(btn, autoId);
         _locUpdaters.Add((isEn, _) => btn.Content = isEn ? en : zh); return btn;
     }
+    private Button LocBusyBtn(string en, string zh, out ProgressRing ring, bool accent = false, double minW = 0) {
+        var btn = CreateActionButton(null, "", out var lbl, out var r, out _, withRing: true, accent: accent);
+        if (minW > 0) btn.MinWidth = minW;
+        ring = r!;
+        _locUpdaters.Add((isEn, _) => lbl.Text = isEn ? en : zh);
+        return btn;
+    }
     private NumberBox BindPortBox(Func<AppSettings, int> get) {
         var nb = new NumberBox {
             Width = 160, FontSize = 13, Minimum = 1, Maximum = 65535,
@@ -90,9 +97,10 @@ public sealed partial class SettingsView : ShellPageBase {
         _syncValues.Add(s => { if (tb.FocusState == FocusState.Unfocused) tb.Text = get(s); });
         return tb;
     }
-    private ToggleSwitch MakeToggle(Func<AppSettings, bool> get, Action<AppSettings, bool> set,
+    private FrameworkElement MakeToggle(Func<AppSettings, bool> get, Action<AppSettings, bool> set,
         bool restartCore = false, Func<AppSettings, bool>? shouldRestart = null, Action<bool>? onToggled = null) {
         var sw = new ToggleSwitch();
+        (FrameworkElement host, ProgressRing? ring) = restartCore ? WrapBusyControl(sw) : (sw, null);
         _syncValues.Add(s => sw.IsOn = get(s));
         void SyncAuthoritative() {
             var auth = Ctrl.Store.GetSettings(); PopulateValues(auth);
@@ -105,24 +113,28 @@ public sealed partial class SettingsView : ShellPageBase {
                 try { Ctrl.Store.UpdateSettings(s => set(s, on)); } catch (Exception ex) { SyncAuthoritative(); ToastSaveFailed(ex); }
                 return;
             }
-            (sw.IsEnabled, var persisted) = (false, false);
-            try {
-                var u = Ctrl.Store.UpdateSettings(s => set(s, on)); persisted = true;
-                if (shouldRestart == null || shouldRestart(u)) await Ctrl.RestartCoreIfRunningAsync();
-            } catch (OperationSupersededException) { SyncAuthoritative(); } catch (Exception ex) {
-                if (persisted) try { Ctrl.Store.UpdateSettings(s => set(s, prev)); } catch { }
-                SyncAuthoritative(); if (!persisted) ToastSaveFailed(ex); else Ctrl.RaiseToast(ex.Message, true);
-            } finally { sw.IsEnabled = true; }
+            await RunBusyControlAsync(sw, ring!, async () => {
+                var persisted = false;
+                try {
+                    var u = Ctrl.Store.UpdateSettings(s => set(s, on)); persisted = true;
+                    if (shouldRestart == null || shouldRestart(u)) await Ctrl.RestartCoreIfRunningAsync();
+                } catch (OperationSupersededException) { SyncAuthoritative(); } catch (Exception ex) {
+                    if (persisted) try { Ctrl.Store.UpdateSettings(s => set(s, prev)); } catch { }
+                    SyncAuthoritative(); if (!persisted) ToastSaveFailed(ex); else Ctrl.RaiseToast(ex.Message, true);
+                }
+            });
         };
-        return sw;
+        return host;
     }
     private Border BindToggleCard(string g, string tZh, string tEn, string dZh, string dEn,
         Func<AppSettings, bool> get, Action<AppSettings, bool> set, bool restartCore = false, Func<AppSettings, bool>? shouldRestart = null) =>
         RegCard(g, tZh, tEn, dZh, dEn, MakeToggle(get, set, restartCore, shouldRestart));
-    private ComboBox BindCombo((string, string, string)[] opts, string init, Func<AppSettings, string> get,
+    private FrameworkElement BindCombo((string, string, string)[] opts, string init, Func<AppSettings, string> get,
         Action<string>? onSync = null, Func<string, Task>? onAsync = null, bool numSized = false, string? autoId = null) {
         Action<bool, string?>? syncRef = null;
-        var (cb, sync) = CreateLocalizedComboBox(opts, init, async next => {
+        ComboBox cb = null!;
+        ProgressRing? ring = null;
+        var (combo, sync) = CreateLocalizedComboBox(opts, init, async next => {
             if (_loading) return;
             var prev = get(Ctrl.Store.GetSettings());
             if (onSync != null) {
@@ -131,13 +143,20 @@ public sealed partial class SettingsView : ShellPageBase {
                 return;
             }
             if (onAsync == null || EqI(next, prev)) return;
-            try { await onAsync(next); } catch (OperationSupersededException) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); } catch (Exception ex) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); Ctrl.RaiseToast(ex.Message, true); }
+            await RunBusyControlAsync(cb, ring!, async () => {
+                try { await onAsync(next); } catch (OperationSupersededException) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); } catch (Exception ex) { syncRef!(IsEn, get(Ctrl.Store.GetSettings())); Ctrl.RaiseToast(ex.Message, true); }
+            });
         });
-        syncRef = sync; if (autoId != null) Id(cb, autoId);
+        (cb, syncRef) = (combo, sync); if (autoId != null) Id(cb, autoId);
         OnWidth(w => cb.Width = numSized ? (w < 700 ? 116 : 160) : (w < 700 ? 136 : 176));
-        _locUpdaters.Add((en, s) => sync(en, get(s))); return cb;
+        _locUpdaters.Add((en, s) => sync(en, get(s)));
+        if (onAsync == null) return cb;
+        var wrapped = WrapBusyControl(cb);
+        ring = wrapped.Ring;
+        return wrapped.Host;
     }
-    private void BindAutoLaunchToggle(ToggleSwitch sw, bool isAuto, string failEn, string failZh) {
+    private FrameworkElement BindAutoLaunchToggle(ToggleSwitch sw, bool isAuto, string failEn, string failZh) {
+        var (host, ring) = WrapBusyControl(sw);
         AppSettings Save(bool v) => Ctrl.Store.UpdateSettings(s => { if (isAuto) s.AutoLaunch = v; else s.SilentStart = v; });
         void Revert(bool prev) {
             try { Save(prev); } catch { }
@@ -150,16 +169,19 @@ public sealed partial class SettingsView : ShellPageBase {
         }
         sw.Toggled += async (_, _) => {
             if (_loading) return;
-            var on = sw.IsOn; sw.IsEnabled = false;
+            var on = sw.IsOn;
             if (isAuto) { _silentStartSwitch.IsEnabled = on; if (on) _startupExpander.IsExpanded = true; }
-            try {
-                var next = Save(on);
-                if (!Ctrl.IsCustomDataDirectory && (isAuto || next.AutoLaunch)
-                    && !await AutoLaunchService.ApplyAsync(next.AutoLaunch, next.SilentStart, interactive: true)) {
-                    Revert(!on); Toast(failEn, failZh, true);
-                }
-            } catch (Exception ex) { Revert(!on); Ctrl.RaiseToast(ex.Message, true); } finally { sw.IsEnabled = isAuto || _autoLaunchSwitch.IsOn; }
+            await RunBusyControlAsync(sw, ring, async () => {
+                try {
+                    var next = Save(on);
+                    if (!Ctrl.IsCustomDataDirectory && (isAuto || next.AutoLaunch)
+                        && !await AutoLaunchService.ApplyAsync(next.AutoLaunch, next.SilentStart, interactive: true)) {
+                        Revert(!on); Toast(failEn, failZh, true);
+                    }
+                } catch (Exception ex) { Revert(!on); Ctrl.RaiseToast(ex.Message, true); }
+            }, () => isAuto || _autoLaunchSwitch.IsOn);
         };
+        return host;
     }
     protected override void BuildView() {
         var (catBar, _, syncCatBar) = CreateSelectorBar(CatSpecs, "general", (cat, idx) => {
@@ -182,14 +204,14 @@ public sealed partial class SettingsView : ShellPageBase {
             Shell.ApplyConfiguredTheme();
             _ = Shell.RefreshShellAndActiveTabAsync();
         }, autoId: "SettingsThemeCombo");
-        BindAutoLaunchToggle(_autoLaunchSwitch, true, "Failed to update Windows auto-start setting.", "更新开机自启设置失败，已恢复原状态。");
-        BindAutoLaunchToggle(_silentStartSwitch, false, "Failed to update silent start setting.", "更新静默启动设置失败，已恢复原状态。");
+        var autoLaunchHost = BindAutoLaunchToggle(_autoLaunchSwitch, true, "Failed to update Windows auto-start setting.", "更新开机自启设置失败，已恢复原状态。");
+        var silentStartHost = BindAutoLaunchToggle(_silentStartSwitch, false, "Failed to update silent start setting.", "更新静默启动设置失败，已恢复原状态。");
         _syncValues.Add(s => (_autoLaunchSwitch.IsOn, _silentStartSwitch.IsOn, _silentStartSwitch.IsEnabled) =
             (s.AutoLaunch, s.SilentStart, s.AutoLaunch));
         _startupExpander = RegExpander("\uE7E8", "开机自动启动", "Launch at Login", "登录 Windows 时自动启动 Dart",
-            "Automatically launch Dart when signing in to Windows", _autoLaunchSwitch,
+            "Automatically launch Dart when signing in to Windows", autoLaunchHost,
             RegRow("\uEC46", "开机静默启动", "Silent Start at Login", "随系统启动时隐藏至托盘，手动启动正常显示",
-                "Minimize to tray at login; manual launch opens the window", _silentStartSwitch), true);
+                "Minimize to tray at login; manual launch opens the window", silentStartHost), true);
         AddTo(_paneGeneral,
             RegCard("\uF2B7", "界面显示语言", "Display Language", "选择应用程序界面显示语言", "Choose application display language", langCombo),
             RegCard("\uE793", "窗口外观主题", "App Theme", "选择浅色、深色或跟随系统主题", "Choose Light, Dark, or Windows default theme", themeCombo),
@@ -221,9 +243,8 @@ public sealed partial class SettingsView : ShellPageBase {
         }
         _syncValues.Add(UpdateTunSummaryBadge);
         _locUpdaters.Add((_, s) => { SyncPortsBadge(s); UpdateTunSummaryBadge(s); });
-        var applyPortsBtn = LocBtn("Apply", "应用端口", accent: true, minW: 100);
-        applyPortsBtn.Click += async (_, _) => {
-            applyPortsBtn.IsEnabled = false;
+        var applyPortsBtn = LocBusyBtn("Apply", "应用端口", out var applyPortsRing, accent: true, minW: 100);
+        applyPortsBtn.Click += async (_, _) => await RunBusyControlAsync(applyPortsBtn, applyPortsRing, async () => {
             try {
                 var prev = Ctrl.Store.GetSettings();
                 int mp = double.IsNaN(mixedPortBox.Value) ? prev.MixedPort : (int)Round(mixedPortBox.Value),
@@ -232,8 +253,8 @@ public sealed partial class SettingsView : ShellPageBase {
                 await Ctrl.ApplySavedSettingsAsync(true);
                 ToastSettingsSaved("Ports updated.", "监听端口已应用。",
                     "Ports saved; applies on next start.", "监听端口已保存，下次启动内核后生效。");
-            } catch (OperationSupersededException) { RevertPorts(false); } catch (Exception ex) { RevertPorts(true); Ctrl.RaiseToast(ex.Message, true); } finally { applyPortsBtn.IsEnabled = true; }
-        };
+            } catch (OperationSupersededException) { RevertPorts(false); } catch (Exception ex) { RevertPorts(true); Ctrl.RaiseToast(ex.Message, true); }
+        });
         var tunStackCombo = BindCombo(TunStackOpts, AppConstants.DefaultTunStack, s => AppConstants.NormalizeTunStack(s.TunStack),
             onAsync: async st => { await Ctrl.SetTunStackAsync(st); UpdateTunSummaryBadge(Ctrl.Store.GetSettings()); });
         var tunMtuCombo = BindCombo(TunMtuOpts, AppConstants.DefaultTunMtu.ToString(), s => AppConstants.NormalizeTunMtu(s.TunMtu).ToString(),
@@ -278,7 +299,7 @@ public sealed partial class SettingsView : ShellPageBase {
         OnClickSafe(resetMainCfgBtn, async () => {
             if (await AD.ShowResetMainConfigConfirmDialogAsync(XamlRoot, Ctrl)) await RefreshAsync();
         });
-        ToggleSwitch TunToggle(Func<AppSettings, bool> g, Action<AppSettings, bool> a) => MakeToggle(g, a, true, static s => s.EnableTun);
+        FrameworkElement TunToggle(Func<AppSettings, bool> g, Action<AppSettings, bool> a) => MakeToggle(g, a, true, static s => s.EnableTun);
 
         _paneNetwork = VStack(6,
             RegExpander("\uE968", "本地监听端口", "Listening Ports", "配置本地代理与控制接口监听端口",
@@ -343,7 +364,8 @@ public sealed partial class SettingsView : ShellPageBase {
         var smartRegionsBtn = MakeBtn();
         TextBox testUrlBox = BindTextBox(s => s.TestUrl), dnsRemoteBox = BindTextBox(s => s.DnsRemote),
                 dnsLocalBox = BindTextBox(s => s.DnsLocal);
-        Button applyTestUrlBtn = LocBtn("Save", "保存", accent: true), applyDnsBtn = LocBtn("Apply", "应用", accent: true);
+        Button applyTestUrlBtn = LocBtn("Save", "保存", accent: true),
+               applyDnsBtn = LocBusyBtn("Apply", "应用", out var applyDnsRing, accent: true);
         _locUpdaters.Add((en, s) => smartRegionsBtn.Content = s.SmartRegions.Count == 0
             ? I18n.T("nodes.allRegions", s.Language) : (en ? $"{s.SmartRegions.Count} regions" : $"已选 {s.SmartRegions.Count} 个地区"));
         var dnsOverrideSwitch = MakeToggle(s => s.EnableDnsOverride, (s, on) => s.EnableDnsOverride = on, true, onToggled: on => {
@@ -361,8 +383,7 @@ public sealed partial class SettingsView : ShellPageBase {
                 Ctrl.RaiseToast(ex.Message, true);
             }
         };
-        applyDnsBtn.Click += async (_, _) => {
-            applyDnsBtn.IsEnabled = false;
+        applyDnsBtn.Click += async (_, _) => await RunBusyControlAsync(applyDnsBtn, applyDnsRing, async () => {
             try {
                 var u = Ctrl.Store.UpdateSettings(s => { s.DnsRemote = dnsRemoteBox.Text.Trim(); s.DnsLocal = dnsLocalBox.Text.Trim(); });
                 (dnsRemoteBox.Text, dnsLocalBox.Text) = (u.DnsRemote, u.DnsLocal);
@@ -373,8 +394,8 @@ public sealed partial class SettingsView : ShellPageBase {
                 var auth = Ctrl.Store.GetSettings();
                 PopulateValues(auth); (dnsRemoteBox.Text, dnsLocalBox.Text) = (auth.DnsRemote, auth.DnsLocal);
                 Ctrl.RaiseToast(ex.Message, true);
-            } finally { applyDnsBtn.IsEnabled = Ctrl.Store.GetSettings().EnableDnsOverride; }
-        };
+            }
+        }, () => Ctrl.Store.GetSettings().EnableDnsOverride);
         OnClickSafe(smartRegionsBtn, async () => { await AD.ShowSmartRegionsDialogAsync(XamlRoot, Ctrl); await RefreshAsync(); });
         var dnsStratCombo = BindCombo(DnsStrategies, "prefer_ipv4", s => s.DnsStrategy, onAsync: async st => {
             var prev = Ctrl.Store.GetSettings().DnsStrategy;
@@ -524,7 +545,7 @@ public sealed partial class SettingsView : ShellPageBase {
             (tLbl.Text, dLbl.Text) = (en ? tEn : tZh, desc);
             if (desc.Length == 0) return;
             if (ctrl is Control c) AutomationProperties.SetHelpText(c, desc);
-            else if (ctrl is Panel p) foreach (var ch in p.Children) if (ch is Control cc) AutomationProperties.SetHelpText(cc, desc);
+            else if (ctrl is Panel p) foreach (var ch in p.Children) if (ch is Control cc and not ProgressRing) AutomationProperties.SetHelpText(cc, desc);
         });
     private Border RegCard(string g, string tZh, string tEn, string dZh, string dEn, FrameworkElement right) {
         var c = MakeSettingsCard(g, tZh, dZh, right, out var t, out var d);

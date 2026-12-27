@@ -32,7 +32,7 @@ public sealed partial class ToolsView : ShellPageBase {
         (_builtLang, _builtTheme, _builtCols) = (Lang, ThemeKey, _cols);
         _groupsRoot.Children.Clear();
         void Add(string key, Color accent, (string, string, string, string, Func<Task>)[] cards) =>
-            _groupsRoot.Children.Add(VStack(8, MakeSectionHeader(T(key)), BuildActionCardGrid(Ctrl, _cols, accent, Lang, cards)));
+            _groupsRoot.Children.Add(VStack(8, MakeSectionHeader(T(key)), BuildActionCardGrid(Ctrl, _cols, accent, Lang, cards, showBusy: true)));
         Add("tools.groupDiag", AccentBlue, [
             ("\uE9D2", "tools.diag", "Check proxy & egress IP", "检测代理服务与出口 IP", W(AD.ShowNetworkDiagnosticsDialogAsync)),
             ("\uE816", "tools.route", "Inspect matched rule & outbound", "查询域名或 IP 的命中规则与出站", D(AD.ShowRouteInspectorDialogAsync)),

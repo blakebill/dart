@@ -32,7 +32,7 @@ public abstract partial class ShellPageBase : Page, IShellPage {
     protected void ApplyLoc(string lang) => _locHooks?.Invoke(lang, lang == "en");
     protected Task RunSafe(Func<Task> act, Control? busy = null, ProgressRing? ring = null, UIElement? hide = null) =>
         UiKit.RunSafeAsync(Ctrl, act, busy, ring, hide);
-    protected void OnClickSafe(ButtonBase btn, Func<Task> action, bool disableSelf = false,
+    protected void OnClickSafe(ButtonBase btn, Func<Task> action, bool disableSelf = true,
         ProgressRing? ring = null, UIElement? hideIcon = null) =>
         btn.Click += (_, _) => _ = RunSafe(action, disableSelf ? btn : null, ring, hideIcon);
     protected void Toast(string en, string zh, bool error = false) => Ctrl.RaiseToast(L(en, zh), error);

@@ -41,7 +41,8 @@ public sealed partial class SettingsView : ShellPageBase {
         ("ipv4_only", "仅 IPv4", "IPv4 Only"), ("ipv6_only", "仅 IPv6", "IPv6 Only")];
 
     private AppUpdaterService? _appUpdater;
-    private bool _isUpdatingApp, _loading;
+    private bool _isUpdatingApp, _loading, _lanAddressesLoadStarted;
+    private int _lanLoadSeq;
     private string _activeCat = "general";
     private Action<string[]?, string?> _syncCatBar = null!;
     private Action<UIElement, int, bool> _navigateCatPane = null!;
@@ -307,8 +308,7 @@ public sealed partial class SettingsView : ShellPageBase {
         var lanComboSuppress = false;
         List<LanAddressEntry> cachedLanEntries = [];
 
-        void PopulateBindAddrCombo(bool en, AppSettings s, bool reloadInterfaces) {
-            if (reloadInterfaces) cachedLanEntries = LanAddressService.GetLocalLanAddresses();
+        void PopulateBindAddrCombo(bool en, AppSettings s) {
             var curBind = AppConstants.NormalizeBindAddress(s.BindAddress);
             lanComboSuppress = true;
             try {
@@ -352,7 +352,7 @@ public sealed partial class SettingsView : ShellPageBase {
                     viewLanIpsBtn)),
             out var allowLanTitle, out var allowLanDesc, isExpanded: true);
 
-        void SyncAllowLanLabels(bool en, AppSettings s, bool reloadInterfaces = false) {
+        void SyncAllowLanLabels(bool en, AppSettings s) {
             var bind = AppConstants.NormalizeBindAddress(s.BindAddress);
             allowLanTitle.Text = en ? "Allow LAN" : "允许局域网连接";
             var desc = s.AllowLan
@@ -366,14 +366,14 @@ public sealed partial class SettingsView : ShellPageBase {
             SetVis(allowLanDesc, true);
             AutomationProperties.SetHelpText(allowLanSwitch, desc);
             SetA11y(refreshLanBtn, en ? "Refresh network interfaces" : "刷新本机网卡列表");
-            PopulateBindAddrCombo(en, s, reloadInterfaces);
+            PopulateBindAddrCombo(en, s);
         }
 
         _syncValues.Add(s => {
             allowLanSwitch.IsOn = s.AllowLan;
-            SyncAllowLanLabels(s.Language == "en", s, cachedLanEntries.Count == 0);
+            SyncAllowLanLabels(s.Language == "en", s);
         });
-        _locUpdaters.Add((en, s) => SyncAllowLanLabels(en, s, cachedLanEntries.Count == 0));
+        _locUpdaters.Add((en, s) => SyncAllowLanLabels(en, s));
 
         allowLanSwitch.Toggled += async (_, _) => {
             if (_loading) return;
@@ -432,14 +432,20 @@ public sealed partial class SettingsView : ShellPageBase {
             } finally { bindAddrCombo.IsEnabled = true; }
         };
 
-        refreshLanBtn.Click += async (_, _) => {
+        async Task ReloadLanAddressesAsync() {
+            var seq = ++_lanLoadSeq;
             refreshLanBtn.IsEnabled = false;
             try {
-                cachedLanEntries = await Task.Run(LanAddressService.GetLocalLanAddresses);
+                var found = await Task.Run(LanAddressService.GetLocalLanAddresses);
+                if (seq != _lanLoadSeq || !IsPageActive) return;
+                cachedLanEntries = found;
                 var cur = Ctrl.Store.GetSettings();
-                SyncAllowLanLabels(cur.Language == "en", cur, reloadInterfaces: false);
-            } finally { refreshLanBtn.IsEnabled = true; }
-        };
+                SyncAllowLanLabels(cur.Language == "en", cur);
+            } finally {
+                if (seq == _lanLoadSeq) refreshLanBtn.IsEnabled = true;
+            }
+        }
+        refreshLanBtn.Click += (_, _) => _ = ReloadLanAddressesAsync();
         OnClickSafe(viewLanIpsBtn, () => AD.ShowLanAddressesDialogAsync(XamlRoot, Ctrl));
 
         _paneNetwork = VStack(6,
@@ -493,7 +499,12 @@ public sealed partial class SettingsView : ShellPageBase {
                     RegRow("\uE72E", "自定义 TUN 绕过（网段 / 进程 / 域名）", "Custom TUN Bypass Lists",
                         "添加系统路由级绕过网段、直连绕过进程与 Fake-IP 豁免域名（开启 TUN 时生效）",
                         "Configure OS-route subnet exclusions, bypassed processes, and Fake-IP exempt domains", tunBypassBtn)), true));
-        SyncBuiltPaneState(); return _paneNetwork;
+        SyncBuiltPaneState();
+        if (!_lanAddressesLoadStarted) {
+            _lanAddressesLoadStarted = true;
+            _ = ReloadLanAddressesAsync();
+        }
+        return _paneNetwork;
     }
     private StackPanel EnsureRoutingPaneBuilt() {
         if (_paneRouting != null) return _paneRouting;

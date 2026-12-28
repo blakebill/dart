@@ -585,15 +585,50 @@ public sealed partial class DartController {
     public Task DeactivateSubscriptionAsync(CancellationToken ct = default) =>
         _activation.DeactivateSubscriptionAsync(ct);
 
-    private static (List<PolicyGroup> Prep, List<PolicyGroup> Exp) BuildPreparedGroups(HydratedSubscription sub, AppSettings s) {
+    private bool IsCoreRunningForPolicyView => IsCoreRunningOverrideForTest?.Invoke() ?? Core.IsRunning;
+    private PolicyGroupsViewCacheKey CapturePolicyGroupsViewCacheKey(
+        bool isRunning, IReadOnlyDictionary<string, ClashProxyState>? proxyStates) =>
+        new(Store.GetStateVersionStamp(), Store.SettingsRevision, Store.CurrentUseBuiltinRules, isRunning, Store.SelectedNode, proxyStates);
+    private static (List<PolicyGroup> Prep, List<PolicyGroup> Exp, Dictionary<string, string> Inferred) BuildPreparedGroups(
+        HydratedSubscription sub, AppSettings s) {
         var names = sub.Nodes.Where(IsCompat).Select(static n => n.Name).ToList();
         var prep = Pgn.PrepareSourcePolicyGroups(sub.PolicyGroups, names, [.. sub.ClashProxyProviders.Keys]);
         var inf = Pgn.InferRuleGroupModes(prep, sub.ClashRules, sub.Name);
-        return (prep, Pgn.ApplySourceGroupSelections(prep, names, s.RuleGroupSelections, inferredModes: inf));
+        return (prep, Pgn.ApplySourceGroupSelections(prep, names, s.RuleGroupSelections, inferredModes: inf), inf);
     }
     public List<PolicyGroupViewItem> GetCachedPolicyGroupsView() =>
-        GetEffectiveActiveProfile() is { } sub && Cfg is { UseBuiltinRules: false } s
-            ? BuildPolicyGroupsViewCore(sub, s, BuildPreparedGroups(sub, s), Core.IsRunning ? _lastProxyStates : null) : [];
+        GetCachedPolicyGroupsViewCore(hasPreloadedProfile: false, preloadedProfile: null);
+    internal List<PolicyGroupViewItem> GetCachedPolicyGroupsView(HydratedSubscription? preloadedProfile) =>
+        GetCachedPolicyGroupsViewCore(hasPreloadedProfile: true, preloadedProfile: preloadedProfile);
+    private List<PolicyGroupViewItem> GetCachedPolicyGroupsViewCore(
+        bool hasPreloadedProfile, HydratedSubscription? preloadedProfile) {
+        var isRunning = IsCoreRunningForPolicyView;
+        var proxyStates = isRunning ? _lastProxyStates : null;
+        var key = CapturePolicyGroupsViewCacheKey(isRunning, proxyStates);
+        lock (_nodeCacheLock) {
+            if (_cachedPolicyGroupsView != null && _cachedPolicyGroupsViewKey == key)
+                return _cachedPolicyGroupsView;
+        }
+        List<PolicyGroupViewItem> built;
+        if (key.UseBuiltinRules) {
+            built = [];
+        } else {
+            var sub = hasPreloadedProfile ? preloadedProfile : GetEffectiveActiveProfile();
+            var s = Cfg;
+            built = sub != null && !s.UseBuiltinRules
+                ? BuildPolicyGroupsViewCore(sub, s, BuildPreparedGroups(sub, s), proxyStates, isRunning)
+                : [];
+        }
+        var postIsRunning = IsCoreRunningForPolicyView;
+        var postProxyStates = postIsRunning ? _lastProxyStates : null;
+        if (CapturePolicyGroupsViewCacheKey(postIsRunning, postProxyStates) == key) {
+            lock (_nodeCacheLock) {
+                _cachedPolicyGroupsView = built;
+                _cachedPolicyGroupsViewKey = key;
+            }
+        }
+        return built;
+    }
     public async Task<List<PolicyGroupViewItem>> GetPolicyGroupsViewAsync(CancellationToken ct = default) {
         if (GetEffectiveActiveProfile() is not { } sub || Cfg is not { UseBuiltinRules: false } s) return [];
         var grp = BuildPreparedGroups(sub, s);
@@ -601,7 +636,7 @@ public sealed partial class DartController {
         if (Core.IsRunning && grp.Exp.Count > 0) {
             if (await CA(Api.GetAllProxyStatesAsync(ct)) is { } fetched) all = _lastProxyStates = fetched;
             else {
-                var eff = Ccb.BuildEffectiveOverrides(grp.Prep, s.RuleOverrides, sub.ClashRules, sub.Name);
+                var eff = Ccb.BuildEffectiveOverrides(grp.Prep, s.RuleOverrides, sub.ClashRules, sub.Name, grp.Inferred);
                 var map = new Dictionary<string, ClashProxyState>(grp.Exp.Count, ScOrd);
                 foreach (var g in grp.Exp)
                     if (eff.GetValueOrDefault(g.Name, "source") == "source"
@@ -609,12 +644,13 @@ public sealed partial class DartController {
                 all = map;
             }
         }
-        return BuildPolicyGroupsViewCore(sub, s, grp, all);
+        return BuildPolicyGroupsViewCore(sub, s, grp, all, IsCoreRunningForPolicyView);
     }
     private List<PolicyGroupViewItem> BuildPolicyGroupsViewCore(
-        HydratedSubscription sub, AppSettings s, (List<PolicyGroup> Prep, List<PolicyGroup> Exp) grp,
-        IReadOnlyDictionary<string, ClashProxyState>? all) {
-        var eff = Ccb.BuildEffectiveOverrides(grp.Prep, s.RuleOverrides, sub.ClashRules, sub.Name);
+        HydratedSubscription sub, AppSettings s,
+        (List<PolicyGroup> Prep, List<PolicyGroup> Exp, Dictionary<string, string> Inferred) grp,
+        IReadOnlyDictionary<string, ClashProxyState>? all, bool isRunning) {
+        var eff = Ccb.BuildEffectiveOverrides(grp.Prep, s.RuleOverrides, sub.ClashRules, sub.Name, grp.Inferred);
         var localTakeover = sub.ClashRules.Count > 0 && IsCustomNodeSelection(sub, Store.SelectedNode);
         var items = new List<PolicyGroupViewItem>(grp.Exp.Count);
         foreach (var g in grp.Exp) {
@@ -622,7 +658,7 @@ public sealed partial class DartController {
             var defOut = g.Type == "relay" && g.Members.Count > 0 ? string.Join(" → ", g.Members)
                 : !string.IsNullOrEmpty(g.Default) ? g.Default : g.Members.FirstOrDefault() ?? GAuto;
             var curOut = ResolveOvOut(ov, defOut)!;
-            if (Core.IsRunning && ov == "source" && g.Type != "relay" && all != null && all.TryGetValue(g.Name, out var live)
+            if (isRunning && ov == "source" && g.Type != "relay" && all != null && all.TryGetValue(g.Name, out var live)
                 && !string.IsNullOrEmpty(live.Now)) curOut = live.Now;
             if (localTakeover && curOut is not ("DIRECT" or "REJECT")) curOut = GProxy;
             items.Add(new() {

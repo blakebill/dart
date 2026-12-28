@@ -582,7 +582,8 @@ public static partial class CoreConfigBuilder {
         var prepGroups = entries.Count == cands.Count ? prePrep
             : PolicyGroupNormalizer.PrepareSourcePolicyGroups(s.UseBuiltinRules ? [] : profile.PolicyGroups, proxyNames, providerNames);
         var inferredModes = PolicyGroupNormalizer.InferRuleGroupModes(prepGroups, activeRules, profile.Name);
-        var effOv = entries.Count == cands.Count ? preOv : BuildEffectiveOverrides(prepGroups, s.RuleOverrides, activeRules, profile.Name);
+        var effOv = entries.Count == cands.Count ? preOv
+            : BuildEffectiveOverrides(prepGroups, s.RuleOverrides, activeRules, profile.Name, inferredModes);
         var mergeOverlay = options.ProfileMergeOverlay;
         if (mergeOverlay?.OverrideGroupNames is { Count: > 0 } ovGroups) {
             foreach (var og in ovGroups)
@@ -1676,8 +1677,9 @@ public static partial class CoreConfigBuilder {
 
     public static Dictionary<string, string> BuildEffectiveOverrides(
         IReadOnlyList<PolicyGroup> preparedGroups, IReadOnlyDictionary<string, string>? overrides,
-        IReadOnlyList<string>? clashRules = null, string? profileName = null) {
-        var inferred = PolicyGroupNormalizer.InferRuleGroupModes(preparedGroups, clashRules, profileName);
+        IReadOnlyList<string>? clashRules = null, string? profileName = null,
+        IReadOnlyDictionary<string, string>? inferredModes = null) {
+        var inferred = inferredModes ?? PolicyGroupNormalizer.InferRuleGroupModes(preparedGroups, clashRules, profileName);
         Dictionary<string, string> dict = new(OrdCmp);
         foreach (var g in preparedGroups) {
             if (inferred.TryGetValue(g.Name, out var inf) && inf != "source") dict[g.Name] = inf;

@@ -3123,4 +3123,267 @@ public sealed class UiLogicAndRegressionTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void CoreConfigBuilder_BuildEffectiveOverrides_UsesPrecomputedInferredModesWithoutRescan()
+    {
+        var nodes = new[] { "HK-01", "JP-01" };
+        var rawGroups = new List<PolicyGroup>
+        {
+            new() { Name = "Proxy", Type = "select", Members = ["HK-01", "JP-01"] },
+            new() { Name = "Streaming", Type = "select", Members = ["HK-01", "JP-01"] },
+            new() { Name = "DirectGroup", Type = "select", Members = ["DIRECT", "HK-01"] }
+        };
+        var rules = new List<string> { "DOMAIN-SUFFIX,example.com,Streaming", "MATCH,Proxy" };
+        var prepared = PolicyGroupNormalizer.PrepareSourcePolicyGroups(rawGroups, nodes, []);
+
+        var beforeFirst = PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest;
+        var inferred = PolicyGroupNormalizer.InferRuleGroupModes(prepared, rules, "TestSub");
+        Assert.Equal(beforeFirst + 1, PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest);
+
+        var overrides = new Dictionary<string, string>(StringComparer.Ordinal) { ["Streaming"] = "direct" };
+        var beforeWithPrecomputed = PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest;
+        var effWithPrecomputed = CoreConfigBuilder.BuildEffectiveOverrides(prepared, overrides, rules, "TestSub", inferred);
+        Assert.Equal(beforeWithPrecomputed, PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest);
+
+        var beforeWithoutPrecomputed = PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest;
+        var effWithoutPrecomputed = CoreConfigBuilder.BuildEffectiveOverrides(prepared, overrides, rules, "TestSub");
+        Assert.Equal(beforeWithoutPrecomputed + 1, PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest);
+
+        Assert.Equal(effWithoutPrecomputed, effWithPrecomputed);
+        Assert.Equal("proxy", effWithPrecomputed["Proxy"]);
+        Assert.Equal("direct", effWithPrecomputed["Streaming"]);
+        Assert.Equal("direct", effWithPrecomputed["DirectGroup"]);
+    }
+
+    [Fact]
+    public void DartController_GetCachedPolicyGroupsView_SinglePassInferenceCacheHitAndInvalidation()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-pg-cache-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using var ctrl = new DartController(tempDir, tempDir);
+            var sub = new HydratedSubscription
+            {
+                Id = "sub-pg-cache",
+                Name = "CacheSub",
+                Format = "clash",
+                Nodes =
+                [
+                    new ProxyNode { Name = "HK-01", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "p1" },
+                    new ProxyNode { Name = "JP-01", Type = "ss", Server = "2.2.2.2", Port = 8388, Cipher = "aes-256-gcm", Password = "p2" }
+                ],
+                PolicyGroups =
+                [
+                    new PolicyGroup { Name = "Streaming", Type = "select", Members = ["HK-01", "JP-01"] },
+                    new PolicyGroup { Name = "AI", Type = "select", Members = ["JP-01", "HK-01"] }
+                ],
+                ClashRules =
+                [
+                    "DOMAIN-SUFFIX,netflix.com,Streaming",
+                    "DOMAIN-SUFFIX,openai.com,AI",
+                    "MATCH,Streaming"
+                ]
+            };
+            ctrl.Store.SaveSubscription(sub);
+            ctrl.Store.ActiveSubId = sub.Id;
+            ctrl.Store.UpdateSettings(s => s.UseBuiltinRules = false);
+
+            // 1. Cold build runs InferRuleGroupModes once (not twice)
+            var inferBeforeCold = PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest;
+            var first = ctrl.GetCachedPolicyGroupsView();
+            Assert.Equal(inferBeforeCold + 1, PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest);
+            Assert.Equal(2, first.Count);
+            Assert.Equal("HK-01", first.Single(g => g.Name == "Streaming").CurrentOutbound);
+
+            // 2. Repeated call with unchanged state hits cache in O(1): same list ref, 0 inferences, 0 profile clones
+            var inferBeforeHit = PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest;
+            var clonesBeforeHit = ctrl.Store.SubscriptionCacheCloneCountForTest;
+            var second = ctrl.GetCachedPolicyGroupsView();
+            Assert.Same(first, second);
+            Assert.Equal(inferBeforeHit, PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest);
+            Assert.Equal(clonesBeforeHit, ctrl.Store.SubscriptionCacheCloneCountForTest);
+
+            // 3. Settings change (RuleGroupSelections) invalidates cache
+            ctrl.Store.UpdateSettings(s => s.RuleGroupSelections["Streaming"] = "JP-01");
+            var afterSelectionSetting = ctrl.GetCachedPolicyGroupsView();
+            Assert.NotSame(first, afterSelectionSetting);
+            Assert.Equal("JP-01", afterSelectionSetting.Single(g => g.Name == "Streaming").CurrentOutbound);
+
+            // 4. UseBuiltinRules toggle invalidates cache
+            ctrl.Store.UpdateSettings(s => s.UseBuiltinRules = true);
+            Assert.Empty(ctrl.GetCachedPolicyGroupsView());
+            ctrl.Store.UpdateSettings(s => s.UseBuiltinRules = false);
+            var afterRestoreBuiltin = ctrl.GetCachedPolicyGroupsView();
+            Assert.Equal(2, afterRestoreBuiltin.Count);
+
+            // 5. SelectedNode change (custom node local takeover) invalidates cache
+            var custom = ctrl.Store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = "custom-1",
+                Enabled = true,
+                Node = new ProxyNode { Name = "Local-01", Type = "ss", Server = "3.3.3.3", Port = 8388, Cipher = "aes-256-gcm", Password = "p3" }
+            });
+            Assert.NotNull(custom);
+            ctrl.Store.SelectedNode = "Local-01";
+            var afterSelectedNode = ctrl.GetCachedPolicyGroupsView();
+            Assert.NotSame(afterRestoreBuiltin, afterSelectedNode);
+            Assert.Equal(AppConstants.ProxyGroup, afterSelectedNode.Single(g => g.Name == "Streaming").CurrentOutbound);
+            ctrl.Store.SelectedNode = AppConstants.AutoGroup;
+
+            // 6. Core.IsRunning and _lastProxyStates reference changes invalidate cache
+            var isRunning = true;
+            ctrl.IsCoreRunningOverrideForTest = () => isRunning;
+            var states1 = new Dictionary<string, ClashProxyState>(StringComparer.Ordinal)
+            {
+                ["Streaming"] = new ClashProxyState { Name = "Streaming", Type = "Selector", Now = "HK-01" }
+            };
+            ctrl.SetLastProxyStatesForTest(states1);
+            var live1 = ctrl.GetCachedPolicyGroupsView();
+            Assert.Equal("HK-01", live1.Single(g => g.Name == "Streaming").CurrentOutbound);
+
+            var states2 = new Dictionary<string, ClashProxyState>(StringComparer.Ordinal)
+            {
+                ["Streaming"] = new ClashProxyState { Name = "Streaming", Type = "Selector", Now = "JP-01" }
+            };
+            ctrl.SetLastProxyStatesForTest(states2);
+            var live2 = ctrl.GetCachedPolicyGroupsView();
+            Assert.NotSame(live1, live2);
+            Assert.Equal("JP-01", live2.Single(g => g.Name == "Streaming").CurrentOutbound);
+
+            // 7. ClearLiveViewCaches clears cached view and _lastProxyStates
+            ctrl.ClearLiveViewCaches();
+            var inferBeforePostClear = PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest;
+            var afterClear = ctrl.GetCachedPolicyGroupsView();
+            Assert.NotSame(live2, afterClear);
+            Assert.Equal(inferBeforePostClear + 1, PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest);
+
+            // 8. Preloaded active profile avoids a second profile clone on cold build
+            ctrl.ClearLiveViewCaches();
+            var preloaded = ctrl.GetEffectiveActiveProfile();
+            var clonesBeforePreloaded = ctrl.Store.SubscriptionCacheCloneCountForTest;
+            var inferBeforePreloaded = PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest;
+            var withPreloaded = ctrl.GetCachedPolicyGroupsView(preloaded);
+            Assert.Equal(2, withPreloaded.Count);
+            Assert.Equal(clonesBeforePreloaded, ctrl.Store.SubscriptionCacheCloneCountForTest);
+            Assert.Equal(inferBeforePreloaded + 1, PolicyGroupNormalizer.InferRuleGroupModesCallCountForTest);
+            Assert.Same(withPreloaded, ctrl.GetCachedPolicyGroupsView());
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task TrayContextMenuSession_NonReentrantAndCleansUpOnBackgroundDispatchAndUiErrors()
+    {
+        var session = new TrayContextMenuSession();
+
+        // 1. Duplicate triggers are ignored while background work or UI presentation is active
+        var bgEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowBgFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var uiEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowUiFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var uiFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var shownSnapshots = new List<string>();
+
+        Assert.True(session.TryBegin(
+            () =>
+            {
+                bgEntered.TrySetResult();
+                allowBgFinish.Task.GetAwaiter().GetResult();
+                return "snap-1";
+            },
+            action =>
+            {
+                _ = Task.Run(action);
+                return true;
+            },
+            snap =>
+            {
+                uiEntered.TrySetResult();
+                allowUiFinish.Task.GetAwaiter().GetResult();
+                shownSnapshots.Add(snap);
+                uiFinished.TrySetResult();
+            }));
+
+        await bgEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(session.IsActive);
+        Assert.False(session.TryBegin(() => "dup-bg", _ => true, _ => { }));
+
+        allowBgFinish.TrySetResult();
+        await uiEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(session.IsActive);
+        Assert.False(session.TryBegin(() => "dup-ui", _ => true, _ => { }));
+
+        allowUiFinish.TrySetResult();
+        await uiFinished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(SpinWait.SpinUntil(() => !session.IsActive, TimeSpan.FromSeconds(5)));
+        Assert.Equal(["snap-1"], shownSnapshots);
+
+        // 2. Background exception resets session gate cleanly
+        var bgError = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(session.TryBegin<string>(
+            () => throw new InvalidOperationException("bg-boom"),
+            _ => true,
+            _ => { },
+            ex => bgError.TrySetResult(ex)));
+        var caughtBg = await bgError.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("bg-boom", caughtBg.Message);
+        Assert.True(SpinWait.SpinUntil(() => !session.IsActive, TimeSpan.FromSeconds(5)));
+
+        // 3. Dispatcher TryEnqueue returning false resets session gate cleanly
+        var enqueueRejected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(session.TryBegin(
+            () => "snap-rejected",
+            _ =>
+            {
+                enqueueRejected.TrySetResult();
+                return false;
+            },
+            _ => Assert.Fail("UI callback should not run when TryEnqueue returns false")));
+        await enqueueRejected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(SpinWait.SpinUntil(() => !session.IsActive, TimeSpan.FromSeconds(5)));
+
+        // 4. Dispatcher TryEnqueue throwing resets session gate cleanly
+        var dispatchError = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(session.TryBegin(
+            () => "snap-dispatch-throw",
+            _ => throw new InvalidOperationException("dispatch-boom"),
+            _ => { },
+            ex => dispatchError.TrySetResult(ex)));
+        var caughtDispatch = await dispatchError.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("dispatch-boom", caughtDispatch.Message);
+        Assert.True(SpinWait.SpinUntil(() => !session.IsActive, TimeSpan.FromSeconds(5)));
+
+        // 5. UI menu presentation throwing resets session gate cleanly
+        var uiError = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(session.TryBegin(
+            () => "snap-ui-throw",
+            action =>
+            {
+                action();
+                return true;
+            },
+            _ => throw new InvalidOperationException("ui-boom"),
+            ex => uiError.TrySetResult(ex)));
+        var caughtUi = await uiError.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("ui-boom", caughtUi.Message);
+        Assert.True(SpinWait.SpinUntil(() => !session.IsActive, TimeSpan.FromSeconds(5)));
+
+        // 6. Session remains usable after all error paths
+        var recovered = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(session.TryBegin(
+            () => "snap-recovered",
+            action =>
+            {
+                action();
+                return true;
+            },
+            snap => recovered.TrySetResult(snap)));
+        Assert.Equal("snap-recovered", await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => !session.IsActive, TimeSpan.FromSeconds(5)));
+    }
 }

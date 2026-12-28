@@ -539,6 +539,20 @@ public sealed class HydratedSubscription : SubscriptionMetadata {
         CopyMetadataTo(c);
         return c;
     }
+    internal HydratedSubscription ShallowCopy(bool includeRaw = false) {
+        HydratedSubscription c = new() {
+            Nodes = Nodes ?? [],
+            PolicyGroups = PolicyGroups ?? [],
+            ClashRules = ClashRules ?? [],
+            ClashRuleProviders = ClashRuleProviders ?? new(SC.Ordinal),
+            ClashProxyProviders = ClashProxyProviders ?? new(SC.Ordinal),
+            ClashHosts = ClashHosts ?? new(SC.Ordinal),
+            ClashDns = ClashDns,
+            Raw = includeRaw ? Raw : null
+        };
+        CopyMetadataTo(c);
+        return c;
+    }
 }
 
 public class CustomRuleSetMetadata {

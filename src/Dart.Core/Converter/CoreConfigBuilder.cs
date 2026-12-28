@@ -646,10 +646,10 @@ public static partial class CoreConfigBuilder {
                 if (mainSniffer is { ValueKind: JK.Object } ms) {
                     writer.JsonProp("sniffer", DeepMergeJsonObjects(ms, ovSniffer));
                 } else {
-                    using var tmpBuf = new PooledBufferWriter<char>(1024);
-                    WriteDefaultSnifferSection(new YamlWriter(tmpBuf), s);
-                    var mergedSniff = MergeOverlaySectionWithRenderedYaml(new string(tmpBuf.WrittenSpan), "sniffer", ovSniffer);
-                    writer.JsonProp("sniffer", mergedSniff ?? ovSniffer);
+                    using var tmpBuf = new PooledBufferWriter<byte>(1024);
+                    using (var jw = new Utf8JsonWriter(tmpBuf)) WriteDefaultSnifferJson(jw, s);
+                    using var baseSniffDoc = JsonDocument.Parse(tmpBuf.WrittenMemory);
+                    writer.JsonProp("sniffer", DeepMergeJsonObjects(baseSniffDoc.RootElement, ovSniffer));
                 }
             } else if (mainSniffer is { ValueKind: JK.Object } ms) {
                 writer.JsonProp("sniffer", ms);
@@ -662,11 +662,13 @@ public static partial class CoreConfigBuilder {
                 if (mainDns is { ValueKind: JK.Object } md) {
                     writer.JsonProp("dns", DeepMergeJsonObjects(md, ovDns));
                 } else {
-                    using var tmpBuf = new PooledBufferWriter<char>(2048);
-                    BuildDnsSection(tmpBuf, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
-                        effHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing);
-                    var mergedDns = MergeOverlaySectionWithRenderedYaml(new string(tmpBuf.WrittenSpan), "dns", ovDns);
-                    writer.JsonProp("dns", mergedDns ?? ovDns);
+                    using var tmpBuf = new PooledBufferWriter<byte>(2048);
+                    using (var jw = new Utf8JsonWriter(tmpBuf)) {
+                        BuildDnsSection(null, s, ipv6, fakeIpRange, options.HasGeoData, s.UseProfileDns ? profile.ClashDns : null,
+                            effHosts, [.. directEntries.Select(static e => e.Node)], proxyProviders.Count > 0, routing, jsonWriter: jw);
+                    }
+                    using var baseDnsDoc = JsonDocument.Parse(tmpBuf.WrittenMemory);
+                    writer.JsonProp("dns", DeepMergeJsonObjects(baseDnsDoc.RootElement, ovDns));
                 }
             } else if (mainDns is { ValueKind: JK.Object } md) {
                 writer.JsonProp("dns", md);
@@ -782,6 +784,56 @@ public static partial class CoreConfigBuilder {
         }
         var skipBase = s.TunBypassLan ? FullSkipCidrs : LoopbackSkipCidrs;
         w.Indented().Seq("skip-dst-address", DistinctTrim(skipBase.Concat(ModelNormalizers.NormalizeTunBypassCidrs(s.TunBypassCidrs))));
+    }
+
+    private static void WriteDefaultSnifferJson(Utf8JsonWriter jw, AppSettings s) {
+        jw.WriteStartObject();
+        jw.WriteBoolean("enable", true);
+        jw.WriteBoolean("force-dns-mapping", true);
+        jw.WriteBoolean("parse-pure-ip", true);
+        jw.WriteBoolean("override-destination", true);
+        jw.WriteStartObject("sniff");
+        jw.WriteStartObject("HTTP");
+        jw.WriteStartArray("ports");
+        jw.WriteNumberValue(80);
+        jw.WriteStringValue("8080-8880");
+        jw.WriteEndArray();
+        jw.WriteBoolean("override-destination", true);
+        jw.WriteEndObject();
+        jw.WriteStartObject("TLS");
+        jw.WriteStartArray("ports");
+        jw.WriteNumberValue(443);
+        jw.WriteNumberValue(8443);
+        jw.WriteEndArray();
+        jw.WriteEndObject();
+        jw.WriteStartObject("QUIC");
+        jw.WriteStartArray("ports");
+        jw.WriteNumberValue(443);
+        jw.WriteNumberValue(8443);
+        jw.WriteEndArray();
+        jw.WriteEndObject();
+        jw.WriteEndObject();
+
+        var isDefault = !s.EnableTun || (s.TunBypassLan && s.TunBypassCidrs.Count == 0 && s.TunBypassDomains.Count == 0);
+        jw.WriteStartArray("skip-domain");
+        jw.WriteStringValue("Mijia Cloud");
+        jw.WriteStringValue("+.push.apple.com");
+        if (!isDefault) {
+            foreach (var d in ModelNormalizers.NormalizeTunBypassDomains(s.TunBypassDomains))
+                jw.WriteStringValue(ToFakeIpFilterToken(d));
+        }
+        jw.WriteEndArray();
+
+        jw.WriteStartArray("skip-dst-address");
+        if (isDefault) {
+            foreach (var c in FullSkipCidrs) jw.WriteStringValue(c);
+        } else {
+            var skipBase = s.TunBypassLan ? FullSkipCidrs : LoopbackSkipCidrs;
+            foreach (var c in DistinctTrim(skipBase.Concat(ModelNormalizers.NormalizeTunBypassCidrs(s.TunBypassCidrs))))
+                jw.WriteStringValue(c);
+        }
+        jw.WriteEndArray();
+        jw.WriteEndObject();
     }
 
     private static void WriteTunSection(
@@ -1072,7 +1124,7 @@ public static partial class CoreConfigBuilder {
     private static (PolicyTable ProxyPol, PolicyTable MergedPol) BuildDnsSection(
         PooledBufferWriter<char>? sb, AppSettings s, bool ipv6, string fakeIpRange, bool hasGeoData, ProfileDnsConfig? profileDns,
         IReadOnlyDictionary<string, List<string>>? profileHosts, IReadOnlyList<ProxyNode> activeNodes,
-        bool hasProxyProviders, RoutingContext routing, HostTable? preParsedHosts = null) {
+        bool hasProxyProviders, RoutingContext routing, HostTable? preParsedHosts = null, Utf8JsonWriter? jsonWriter = null) {
         string[] baseDom = ["223.5.5.5", "119.29.29.29"], baseDir = ["223.5.5.5#DIRECT", "119.29.29.29#DIRECT"];
         var (local, remote) = ResolveDnsDefaults(s);
         var fastDom = DistinctTrim(EqI(local, AC.DefaultDnsLocal)
@@ -1183,22 +1235,97 @@ public static partial class CoreConfigBuilder {
                 }
             }
         }
-        if (sb == null) return (psPol, tmPol);
+        if (sb == null && jsonWriter == null) return (psPol, tmPol);
 
-        var dw = new YamlWriter(sb).Sub("dns");
-        dw.Raw($"  enable: true\n  ipv6: {(ipv6 ? "true" : "false")}\n" +
-               "  use-hosts: true\n  use-system-hosts: true\n  respect-rules: true\n");
-        if (!s.EnableDnsOverride) dw.Prop("direct-nameserver-follow-policy", true);
-        if (s.EnableTun && AC.NormalizeTunDnsMode(s.TunDnsMode) == "fake-ip") {
-            dw.Opts(("enhanced-mode", "fake-ip"), ("fake-ip-range", fakeIpRange), ("fake-ip-range6", ipv6 ? "fc00::/18" : null));
+        var isFakeIp = s.EnableTun && AC.NormalizeTunDnsMode(s.TunDnsMode) == "fake-ip";
+        List<string>? fakeIpFilter = null;
+        if (isFakeIp) {
             var extra = profFake.Concat(s.UseProfileDns && profileHosts is { Count: > 0 }
                 ? profileHosts.Keys.Select(static k => CleanToken(k)).OfType<string>() : []).Concat(aliasDoms);
             if (s.TunBypassDomains.Count > 0)
                 extra = extra.Concat(ModelNormalizers.NormalizeTunBypassDomains(s.TunBypassDomains).Select(ToFakeIpFilterToken));
             extra = extra.Concat(nodeDoms);
             if (!s.EnableDnsOverride) extra = extra.Concat(privFilterDoms).Concat(privResHosts);
-            dw.Seq("fake-ip-filter", DistinctTrim(extra.Concat(
-                hasGeoData ? [.. BaseFakeIpFilters, "geosite:private", "geosite:cn"] : BaseFakeIpFilters)));
+            fakeIpFilter = DistinctTrim(extra.Concat(
+                hasGeoData ? [.. BaseFakeIpFilters, "geosite:private", "geosite:cn"] : BaseFakeIpFilters));
+        }
+
+        if (jsonWriter != null) {
+            static void WriteJsonSeq(Utf8JsonWriter jw, string key, IEnumerable<string> items) {
+                jw.WriteStartArray(key);
+                foreach (var x in items) jw.WriteStringValue(x);
+                jw.WriteEndArray();
+            }
+            static void WriteJsonSeqMap(Utf8JsonWriter jw, string key, PolicyTable t) {
+                if (t.Entries.Count == 0) return;
+                jw.WriteStartObject(key);
+                foreach (var (ek, _, v) in t.Entries) WriteJsonSeq(jw, ek, v);
+                jw.WriteEndObject();
+            }
+
+            jsonWriter.WriteStartObject();
+            jsonWriter.WriteBoolean("enable", true);
+            jsonWriter.WriteBoolean("ipv6", ipv6);
+            jsonWriter.WriteBoolean("use-hosts", true);
+            jsonWriter.WriteBoolean("use-system-hosts", true);
+            jsonWriter.WriteBoolean("respect-rules", true);
+            if (!s.EnableDnsOverride) jsonWriter.WriteBoolean("direct-nameserver-follow-policy", true);
+            if (isFakeIp) {
+                jsonWriter.WriteString("enhanced-mode", "fake-ip");
+                if (!string.IsNullOrEmpty(fakeIpRange)) jsonWriter.WriteString("fake-ip-range", fakeIpRange);
+                if (ipv6) jsonWriter.WriteString("fake-ip-range6", "fc00::/18");
+                WriteJsonSeq(jsonWriter, "fake-ip-filter", fakeIpFilter!);
+            } else {
+                jsonWriter.WriteString("enhanced-mode", "redir-host");
+            }
+            if (s.EnableDnsOverride) {
+                WriteJsonSeq(jsonWriter, "default-nameserver", baseDom);
+                WriteJsonSeq(jsonWriter, "proxy-server-nameserver", fastDom);
+                WriteJsonSeq(jsonWriter, "direct-nameserver", fastDom);
+                if (hasGeoData) {
+                    jsonWriter.WriteStartObject("nameserver-policy");
+                    WriteJsonSeq(jsonWriter, "geosite:cn,private", domTagged);
+                    jsonWriter.WriteEndObject();
+                }
+                WriteJsonSeq(jsonWriter, "nameserver", remRes);
+                jsonWriter.WriteEndObject();
+                return (psPol, tmPol);
+            }
+            var hasPrivJ = privNodeRes.Count > 0 || privFilterDoms.Count > 0;
+            var localPolJ = WithSys(domTagged, baseDir, hasPrivJ);
+            HashSet<string> remNodesJ = new(nodeDoms, CiCmp);
+            List<string> customDomsJ = [.. activeNodes.Where(static n => !string.IsNullOrEmpty(n.CustomNodeId))
+                .Select(static n => NormDomain(n.Server)).OfType<string>()
+                .Where(d => !remNodesJ.Contains(d) && !staticIpDoms.Contains(d) && !privHostSet.Contains(d)).Distinct(CiCmp)];
+            WriteJsonSeq(jsonWriter, "default-nameserver", DistinctTrim(profDef.Where(IsPureIpDns).Concat(baseDom)));
+            var privPsJ = hasProxyProviders && privNodeRes.Count > 0;
+            WriteJsonSeq(jsonWriter, "proxy-server-nameserver", privPsJ ? privNodeRes : fastDom);
+            if (privPsJ && customDomsJ.Count > 0) AddChunked(psPol, customDomsJ, domTagged, false);
+            WriteJsonSeqMap(jsonWriter, "proxy-server-nameserver-policy", psPol);
+            WriteJsonSeq(jsonWriter, "direct-nameserver", WithSys(fastDom, baseDom, hasPrivJ));
+            if (hasGeoData) {
+                tmPol.Set("geosite:cn,private", localPolJ, false);
+                tmPol.Set("geosite:gfw,geolocation-!cn", remRes, false);
+            }
+            WriteJsonSeqMap(jsonWriter, "nameserver-policy", tmPol);
+            WriteJsonSeq(jsonWriter, "nameserver", localPolJ);
+            WriteJsonSeq(jsonWriter, "fallback", remRes);
+            jsonWriter.WriteStartObject("fallback-filter");
+            jsonWriter.WriteBoolean("geoip", hasGeoData);
+            if (hasGeoData) jsonWriter.WriteString("geoip-code", "CN");
+            WriteJsonSeq(jsonWriter, "ipcidr", ["240.0.0.0/4", "0.0.0.0/32"]);
+            jsonWriter.WriteEndObject();
+            jsonWriter.WriteEndObject();
+            return (psPol, tmPol);
+        }
+
+        var dw = new YamlWriter(sb!).Sub("dns");
+        dw.Raw($"  enable: true\n  ipv6: {(ipv6 ? "true" : "false")}\n" +
+               "  use-hosts: true\n  use-system-hosts: true\n  respect-rules: true\n");
+        if (!s.EnableDnsOverride) dw.Prop("direct-nameserver-follow-policy", true);
+        if (isFakeIp) {
+            dw.Opts(("enhanced-mode", "fake-ip"), ("fake-ip-range", fakeIpRange), ("fake-ip-range6", ipv6 ? "fc00::/18" : null));
+            dw.Seq("fake-ip-filter", fakeIpFilter!);
         } else {
             dw.Prop("enhanced-mode", "redir-host");
         }

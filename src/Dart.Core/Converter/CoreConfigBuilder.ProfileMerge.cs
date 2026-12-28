@@ -65,21 +65,34 @@ public static partial class CoreConfigBuilder {
     }
 
     public static string? ValidateProfileMergeYaml(string? rawYaml, bool isEn) {
-        if (string.IsNullOrWhiteSpace(rawYaml)) return null;
+        var (normalized, doc) = ParseAndValidateProfileMergeYaml(rawYaml, isEn);
+        using (doc) return normalized;
+    }
+
+    internal static (string? Normalized, JsonDocument? Document) ParseAndValidateProfileMergeYaml(
+        string? rawYaml, bool isEn,
+        string? sizeLimitEn = null, string? sizeLimitZh = null,
+        string? labelEn = null, string? labelZh = null) {
+        if (string.IsNullOrWhiteSpace(rawYaml)) return (null, null);
         var normalized = SubscriptionService.NormalizeEditorLineEndings(rawYaml).Trim();
-        if (normalized.Length == 0) return null;
+        if (normalized.Length == 0) return (null, null);
         string Err(string en, string zh) => isEn ? en : zh;
         if (normalized.Length > MaxMainConfigYamlChars)
             throw new InvalidDataException(Err(
-                "Override YAML exceeds the 512 KB size limit.",
-                "覆写 YAML 大小超过 512 KB 限制。"));
+                sizeLimitEn ?? "Override YAML exceeds the 512 KB size limit.",
+                sizeLimitZh ?? "覆写 YAML 大小超过 512 KB 限制。"));
 
-        using var doc = ParseRestrictedYamlToJsonDoc(
-            normalized, isEn, "override configuration", "覆写配置", allowEmptyDocument: true);
-        if (doc == null) return null;
+        var doc = ParseRestrictedYamlToJsonDoc(
+            normalized, isEn, labelEn ?? "override configuration", labelZh ?? "覆写配置", allowEmptyDocument: true);
+        if (doc == null) return (null, null);
 
-        ValidateProfileMergeRootElement(doc.RootElement, isEn);
-        return normalized;
+        try {
+            ValidateProfileMergeRootElement(doc.RootElement, isEn);
+            return (normalized, doc);
+        } catch {
+            doc.Dispose();
+            throw;
+        }
     }
 
     private static void ValidateProfileMergeRootElement(JsonElement root, bool isEn) {
@@ -214,42 +227,40 @@ public static partial class CoreConfigBuilder {
 
     public static (HydratedSubscription Profile, ProfileMergeOverlay? Overlay) ApplyProfileMergeLayers(
         HydratedSubscription baseProfile, string? globalMergeYaml, string? profileOverrideYaml,
-        bool isEn = true, bool strictReferenceValidation = false) {
+        bool isEn = true, bool strictReferenceValidation = false,
+        JsonDocument? preParsedGlobalDoc = null, JsonDocument? preParsedProfileDoc = null) {
         ArgumentNullException.ThrowIfNull(baseProfile);
-        var hasGlobal = !string.IsNullOrWhiteSpace(globalMergeYaml);
-        var hasProfile = !string.IsNullOrWhiteSpace(profileOverrideYaml);
+        var hasGlobal = preParsedGlobalDoc != null || !string.IsNullOrWhiteSpace(globalMergeYaml);
+        var hasProfile = preParsedProfileDoc != null || !string.IsNullOrWhiteSpace(profileOverrideYaml);
         if (!hasGlobal && !hasProfile) return (baseProfile, null);
 
-        JsonDocument? globalDoc = null;
-        JsonDocument? profileDoc = null;
+        JsonDocument? ownedGlobalDoc = null;
+        JsonDocument? ownedProfileDoc = null;
         try {
-            if (hasGlobal) {
-                var norm = SubscriptionService.NormalizeEditorLineEndings(globalMergeYaml!).Trim();
-                if (norm.Length > 0) {
-                    if (norm.Length > MaxMainConfigYamlChars)
-                        throw new InvalidDataException(isEn
-                            ? "Global profile merge YAML exceeds the 512 KB size limit."
-                            : "全局配置覆写 YAML 大小超过 512 KB 限制。");
-                    globalDoc = ParseRestrictedYamlToJsonDoc(
-                        norm, isEn, "global profile merge YAML", "全局配置覆写", allowEmptyDocument: true);
-                    if (globalDoc != null) ValidateProfileMergeRootElement(globalDoc.RootElement, isEn);
-                }
+            var globalDoc = preParsedGlobalDoc;
+            if (globalDoc == null && !string.IsNullOrWhiteSpace(globalMergeYaml)) {
+                (_, ownedGlobalDoc) = ParseAndValidateProfileMergeYaml(
+                    globalMergeYaml, isEn,
+                    "Global profile merge YAML exceeds the 512 KB size limit.",
+                    "全局配置覆写 YAML 大小超过 512 KB 限制。",
+                    "global profile merge YAML", "全局配置覆写");
+                globalDoc = ownedGlobalDoc;
             }
-            if (hasProfile) {
-                var norm = SubscriptionService.NormalizeEditorLineEndings(profileOverrideYaml!).Trim();
-                if (norm.Length > 0) {
-                    if (norm.Length > MaxMainConfigYamlChars)
-                        throw new InvalidDataException(isEn
-                            ? "Profile override YAML exceeds the 512 KB size limit."
-                            : "单配置覆写 YAML 大小超过 512 KB 限制。");
-                    profileDoc = ParseRestrictedYamlToJsonDoc(
-                        norm, isEn, "profile override YAML", "单配置覆写", allowEmptyDocument: true);
-                    if (profileDoc != null) ValidateProfileMergeRootElement(profileDoc.RootElement, isEn);
-                }
+            var profileDoc = preParsedProfileDoc;
+            if (profileDoc == null && !string.IsNullOrWhiteSpace(profileOverrideYaml)) {
+                (_, ownedProfileDoc) = ParseAndValidateProfileMergeYaml(
+                    profileOverrideYaml, isEn,
+                    "Profile override YAML exceeds the 512 KB size limit.",
+                    "单配置覆写 YAML 大小超过 512 KB 限制。",
+                    "profile override YAML", "单配置覆写");
+                profileDoc = ownedProfileDoc;
             }
             if (globalDoc == null && profileDoc == null) return (baseProfile, null);
 
-            var merged = baseProfile.Clone(includeRaw: false);
+            var merged = baseProfile.ShallowCopy(includeRaw: false);
+            var proxyProvidersCloned = false;
+            var ruleProvidersCloned = false;
+            var hostsCloned = false;
             JsonElement? mergedDns = null;
             JsonElement? mergedSniffer = null;
             Dictionary<string, List<string>>? overrideHosts = null;
@@ -284,6 +295,10 @@ public static partial class CoreConfigBuilder {
 
                 // 2. Proxy providers (recursive map merge)
                 if (TryGetObj(map, "proxy-providers") is { } ppEl) {
+                    if (!proxyProvidersCloned) {
+                        merged.ClashProxyProviders = ModelCloneHelpers.CloneDict(merged.ClashProxyProviders, static v => new(v, OrdCmp));
+                        proxyProvidersCloned = true;
+                    }
                     foreach (var (pk, pv) in DedupeJsonProps(ppEl)) {
                         var name = pk.Trim();
                         if (string.IsNullOrWhiteSpace(name) || pv.ValueKind != JK.Object) continue;
@@ -321,6 +336,10 @@ public static partial class CoreConfigBuilder {
 
                 // 4. Rule providers (recursive map merge)
                 if (TryGetObj(map, "rule-providers") is { } rpEl) {
+                    if (!ruleProvidersCloned) {
+                        merged.ClashRuleProviders = ModelCloneHelpers.CloneDict(merged.ClashRuleProviders, static v => v.Clone());
+                        ruleProvidersCloned = true;
+                    }
                     foreach (var (rk, rv) in DedupeJsonProps(rpEl)) {
                         var name = rk.Trim();
                         if (string.IsNullOrWhiteSpace(name) || rv.ValueKind != JK.Object) continue;
@@ -354,6 +373,10 @@ public static partial class CoreConfigBuilder {
 
                 // 6. Hosts (recursive / key-level map merge)
                 if (TryGetObj(map, "hosts") is { } hEl) {
+                    if (!hostsCloned) {
+                        merged.ClashHosts = ModelCloneHelpers.CloneStringListDict(merged.ClashHosts);
+                        hostsCloned = true;
+                    }
                     overrideHosts ??= new(CiCmp);
                     foreach (var (hk, hv) in DedupeJsonProps(hEl)) {
                         if (CleanToken(hk, 512) is not { } ck) continue;
@@ -395,8 +418,8 @@ public static partial class CoreConfigBuilder {
             };
             return (merged, overlay);
         } finally {
-            globalDoc?.Dispose();
-            profileDoc?.Dispose();
+            ownedGlobalDoc?.Dispose();
+            ownedProfileDoc?.Dispose();
         }
     }
 
@@ -542,16 +565,5 @@ public static partial class CoreConfigBuilder {
         using var baseDoc = JsonDocument.Parse(buf.WrittenMemory);
         var mergedEl = DeepMergeJsonObjects(baseDoc.RootElement, overrideObj);
         return CloneObjectToDict(mergedEl);
-    }
-
-    private static JsonElement? MergeOverlaySectionWithRenderedYaml(
-        string renderedSectionYaml, string sectionKey, JsonElement? overlaySection) {
-        if (overlaySection is not { ValueKind: JK.Object } ov) return null;
-        using var baseDoc = ParseRestrictedYamlToJsonDoc(
-            renderedSectionYaml, isEn: true, sectionKey, sectionKey, allowEmptyDocument: true);
-        if (baseDoc != null && baseDoc.RootElement.TryGetProperty(sectionKey, out var baseEl)
-            && baseEl.ValueKind == JK.Object)
-            return DeepMergeJsonObjects(baseEl, ov);
-        return ov;
     }
 }

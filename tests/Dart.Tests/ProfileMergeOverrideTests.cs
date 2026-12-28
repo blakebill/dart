@@ -632,4 +632,381 @@ public sealed class ProfileMergeOverrideTests
         Assert.Equal("192.168.1.10", hosts.GetProperty("main.internal").GetString());
         Assert.Equal("192.168.2.20", hosts.GetProperty("shared.internal").GetString());
     }
+
+    [Fact]
+    public async Task SaveOverridesAndBuild_ParseSavedYamlOnce_AndPerformZeroYamlReparsesForDnsAndSniffer()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            using var ctrl = new DartController(dir, bundledBinDirectory: Path.Combine(dir, "no-bin"), proxyBackend: new TestFixtures.NoOpSystemProxyBackend());
+            var parses = new List<string>();
+            CoreConfigBuilder.RestrictedYamlParseObserverForTest = ctx => parses.Add(ctx);
+            try
+            {
+                const string globalYaml = """
+                    prepend-rules:
+                      - DOMAIN-SUFFIX,global-once.example.com,PROXY
+                    dns:
+                      nameserver:
+                        - https://dns.alidns.com/dns-query
+                    sniffer:
+                      override-destination: false
+                    """;
+
+                // 1. Save global override when no active profile is selected -> exactly 1 parse
+                parses.Clear();
+                await ctrl.SaveGlobalProfileMergeYamlAsync(globalYaml);
+                Assert.Single(parses);
+
+                // 2. Add active profile and save global override again -> exactly 1 parse (no profile override yet)
+                var sub = BuildBaseProfile();
+                ctrl.Store.SaveSubscription(sub, makeActiveIfNone: true);
+                parses.Clear();
+                await ctrl.SaveGlobalProfileMergeYamlAsync(globalYaml);
+                Assert.Single(parses);
+
+                // 3. Save per-profile override while global override is also set -> 1 parse for profile + 1 for global (0 for dns/sniffer)
+                const string profileYaml = """
+                    prepend-rules:
+                      - DOMAIN-SUFFIX,profile-once.example.com,Base-Group
+                    dns:
+                      nameserver-policy:
+                        "+.corp.internal": 10.0.0.53
+                    sniffer:
+                      override-destination: true
+                    """;
+                parses.Clear();
+                await ctrl.SaveProfileOverrideYamlAsync(sub.Id, profileYaml);
+                Assert.Equal(2, parses.Count);
+                Assert.DoesNotContain(parses, static c => c is "dns" or "sniffer");
+
+                // 4. Clear global override and save per-profile override -> exactly 1 parse
+                await ctrl.ResetGlobalProfileMergeYamlAsync();
+                parses.Clear();
+                await ctrl.SaveProfileOverrideYamlAsync(sub.Id, profileYaml);
+                Assert.Single(parses);
+
+                // 5. CoreConfigBuilder.Build with dns + sniffer overlay performs 0 YAML parses
+                var (merged, overlay) = CoreConfigBuilder.ApplyProfileMergeLayers(sub, globalYaml, profileYaml, isEn: true);
+                parses.Clear();
+                var built = CoreConfigBuilder.Build(merged, new CoreConfigBuildOptions
+                {
+                    Settings = new AppSettings { Language = "en", EnableTun = true, TunDnsMode = "fake-ip", UseProfileDns = true, BlockQuic = false },
+                    HasGeoData = true,
+                    ProfileMergeOverlay = overlay
+                });
+                Assert.Empty(parses);
+                Assert.Contains("https://dns.alidns.com/dns-query", built.Yaml, StringComparison.Ordinal);
+                Assert.Contains("+.corp.internal", built.Yaml, StringComparison.Ordinal);
+            }
+            finally
+            {
+                CoreConfigBuilder.RestrictedYamlParseObserverForTest = null;
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ApplyProfileMergeLayers_CopyOnWrite_SharesUnmodifiedCollections_AndIsolatesAllDirectives()
+    {
+        var baseProfile = BuildBaseProfile();
+
+        // 1. Metadata-only (dns + sniffer) override shares all 6 profile collections without cloning
+        const string overlayOnlyYaml = """
+            dns:
+              nameserver:
+                - https://1.1.1.1/dns-query
+            sniffer:
+              override-destination: false
+            """;
+        var (cowMerged, cowOverlay) = CoreConfigBuilder.ApplyProfileMergeLayers(
+            baseProfile, overlayOnlyYaml, null, isEn: true, strictReferenceValidation: true);
+        Assert.NotNull(cowOverlay);
+        Assert.Same(baseProfile.Nodes, cowMerged.Nodes);
+        Assert.Same(baseProfile.PolicyGroups, cowMerged.PolicyGroups);
+        Assert.Same(baseProfile.ClashRules, cowMerged.ClashRules);
+        Assert.Same(baseProfile.ClashRuleProviders, cowMerged.ClashRuleProviders);
+        Assert.Same(baseProfile.ClashProxyProviders, cowMerged.ClashProxyProviders);
+        Assert.Same(baseProfile.ClashHosts, cowMerged.ClashHosts);
+
+        // 2. Full-directive override mutates every section without touching baseProfile or its elements
+        var origNodeNames = baseProfile.Nodes.Select(static n => n.Name).ToArray();
+        var origGroupNames = baseProfile.PolicyGroups.Select(static g => g.Name).ToArray();
+        var origRules = baseProfile.ClashRules.ToArray();
+        var origRuleProvInterval = baseProfile.ClashRuleProviders["base-rules"].Interval;
+        var origProxyProvInterval = baseProfile.ClashProxyProviders["base-prov"]["interval"].GetInt32();
+        var origProxyProvHcInterval = baseProfile.ClashProxyProviders["base-prov"]["health-check"].GetProperty("interval").GetInt32();
+        var origSharedHost = baseProfile.ClashHosts["shared.internal"].ToArray();
+
+        const string allDirectivesGlobal = """
+            prepend-proxies:
+              - name: Pre-Node
+                type: socks5
+                server: 127.0.0.1
+                port: 1081
+            append-proxies:
+              - name: App-Node
+                type: socks5
+                server: 127.0.0.1
+                port: 1082
+            proxy-providers:
+              base-prov:
+                interval: 1200
+                health-check:
+                  interval: 120
+              added-prov:
+                type: http
+                url: https://example.com/added-prov.yaml
+                interval: 3600
+            prepend-proxy-groups:
+              - name: Pre-Group
+                type: select
+                proxies:
+                  - Pre-Node
+            append-proxy-groups:
+              - name: App-Group
+                type: select
+                proxies:
+                  - App-Node
+            rule-providers:
+              base-rules:
+                interval: 600
+              added-rules:
+                type: http
+                behavior: domain
+                url: https://example.com/added-rules.yaml
+                interval: 3600
+            prepend-rules:
+              - DOMAIN-SUFFIX,pre.test,Pre-Group
+            append-rules:
+              - DOMAIN-SUFFIX,app.test,App-Group
+            hosts:
+              shared.internal: 10.99.0.1
+              added.internal: 10.99.0.2
+            """;
+
+        const string replaceProfile = """
+            proxies:
+              - name: Replaced-Node
+                type: socks5
+                server: 127.0.0.1
+                port: 1089
+            proxy-groups:
+              - name: Replaced-Group
+                type: select
+                proxies:
+                  - Replaced-Node
+            rules:
+              - DOMAIN-SUFFIX,replaced.test,Replaced-Group
+              - MATCH,PROXY
+            """;
+
+        var (appendMerged, _) = CoreConfigBuilder.ApplyProfileMergeLayers(
+            baseProfile, allDirectivesGlobal, null, isEn: true, strictReferenceValidation: true);
+
+        // Merged reflects prepend/append & map merges
+        Assert.Equal(["Pre-Node", "Base-US", "Base-JP", "App-Node"], appendMerged.Nodes.Select(static n => n.Name).ToArray());
+        Assert.Equal(["Pre-Group", "Base-Group", "App-Group"], appendMerged.PolicyGroups.Select(static g => g.Name).ToArray());
+        Assert.Equal(600, appendMerged.ClashRuleProviders["base-rules"].Interval);
+        Assert.Equal(1200, appendMerged.ClashProxyProviders["base-prov"]["interval"].GetInt32());
+        Assert.Equal(["10.99.0.1"], appendMerged.ClashHosts["shared.internal"]);
+
+        var (replaceMerged, _) = CoreConfigBuilder.ApplyProfileMergeLayers(
+            baseProfile, null, replaceProfile, isEn: true, strictReferenceValidation: true);
+        Assert.Equal(["Replaced-Node"], replaceMerged.Nodes.Select(static n => n.Name).ToArray());
+        Assert.Equal(["Replaced-Group"], replaceMerged.PolicyGroups.Select(static g => g.Name).ToArray());
+        Assert.Equal(["DOMAIN-SUFFIX,replaced.test,Replaced-Group", "MATCH,PROXY"], replaceMerged.ClashRules);
+
+        // Base profile and every element must remain completely untouched
+        Assert.Equal(origNodeNames, baseProfile.Nodes.Select(static n => n.Name).ToArray());
+        Assert.Equal(origGroupNames, baseProfile.PolicyGroups.Select(static g => g.Name).ToArray());
+        Assert.Equal(origRules, baseProfile.ClashRules.ToArray());
+        Assert.Single(baseProfile.ClashRuleProviders);
+        Assert.Equal(origRuleProvInterval, baseProfile.ClashRuleProviders["base-rules"].Interval);
+        Assert.Single(baseProfile.ClashProxyProviders);
+        Assert.Equal(origProxyProvInterval, baseProfile.ClashProxyProviders["base-prov"]["interval"].GetInt32());
+        Assert.Equal(origProxyProvHcInterval, baseProfile.ClashProxyProviders["base-prov"]["health-check"].GetProperty("interval").GetInt32());
+        Assert.Equal(2, baseProfile.ClashHosts.Count);
+        Assert.Equal(origSharedHost, baseProfile.ClashHosts["shared.internal"].ToArray());
+    }
+
+    [Fact]
+    public void EmitMergedDnsAndSniffer_DirectJsonEmission_PreservesDefaultAndCustomCombinations()
+    {
+        var baseProfile = BuildBaseProfile();
+        baseProfile.ClashDns = new ProfileDnsConfig
+        {
+            Nameserver = ["223.5.5.5", "10.0.0.53"],
+            DefaultNameserver = ["223.5.5.5"],
+            FakeIpFilter = ["+.corp.local"],
+            NameserverPolicy = new Dictionary<string, List<string>>(StringComparer.Ordinal)
+            {
+                ["+.internal.corp"] = ["10.0.0.53"]
+            }
+        };
+
+        const string overlayYaml = """
+            dns:
+              nameserver-policy:
+                "+.override.internal": 10.0.0.99
+            sniffer:
+              override-destination: false
+              sniff:
+                TLS:
+                  ports:
+                    - 443
+                    - 8443
+                    - 9443
+            """;
+
+        var (merged, overlay) = CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, overlayYaml, null, isEn: true);
+        Assert.NotNull(overlay);
+
+        var scenarios = new (string Name, AppSettings Settings, bool HasGeoData, string ExpectedEnhancedMode, bool ExpectFakeIpRange6, bool ExpectCustomBypass, bool ExpectFallbackFilter)[]
+        {
+            ("default_no_tun", new AppSettings { Language = "en", EnableTun = false, BlockQuic = false }, true, "redir-host", false, false, true),
+            ("tun_fakeip_ipv6", new AppSettings { Language = "en", EnableTun = true, TunDnsMode = "fake-ip", EnableIpv6 = true, BlockQuic = false }, true, "fake-ip", true, false, true),
+            ("tun_redirhost_nogeo", new AppSettings { Language = "en", EnableTun = true, TunDnsMode = "redir-host", EnableIpv6 = false, BlockQuic = false }, false, "redir-host", false, false, true),
+            ("tun_custom_bypass", new AppSettings { Language = "en", EnableTun = true, TunDnsMode = "fake-ip", TunBypassLan = false, TunBypassDomains = ["corp.test"], TunBypassCidrs = ["198.51.100.0/24"], BlockQuic = false }, true, "fake-ip", false, true, true),
+            ("profile_dns_enabled", new AppSettings { Language = "en", EnableTun = true, TunDnsMode = "fake-ip", UseProfileDns = true, EnableDnsOverride = false, BlockQuic = false }, true, "fake-ip", false, false, true),
+            ("dns_override_enabled", new AppSettings { Language = "en", EnableTun = false, EnableDnsOverride = true, BlockQuic = false }, true, "redir-host", false, false, false)
+        };
+
+        foreach (var sc in scenarios)
+        {
+            var parseCount = 0;
+            CoreConfigBuilder.RestrictedYamlParseObserverForTest = _ => parseCount++;
+            BuiltCoreConfig built;
+            try
+            {
+                built = CoreConfigBuilder.Build(merged, new CoreConfigBuildOptions
+                {
+                    Settings = sc.Settings,
+                    HasGeoData = sc.HasGeoData,
+                    ProfileMergeOverlay = overlay
+                });
+            }
+            finally
+            {
+                CoreConfigBuilder.RestrictedYamlParseObserverForTest = null;
+            }
+
+            Assert.Equal(0, parseCount);
+
+            using var doc = CoreConfigBuilder.ParseRestrictedYamlToJsonDoc(
+                built.Yaml, isEn: true, sc.Name, sc.Name, allowEmptyDocument: false);
+            Assert.NotNull(doc);
+
+            var dns = doc.RootElement.GetProperty("dns");
+            Assert.True(dns.GetProperty("enable").GetBoolean());
+            Assert.Equal(sc.ExpectedEnhancedMode, dns.GetProperty("enhanced-mode").GetString());
+            Assert.Equal(sc.ExpectFakeIpRange6, dns.TryGetProperty("fake-ip-range6", out _));
+            Assert.Equal(sc.ExpectFallbackFilter, dns.TryGetProperty("fallback-filter", out _));
+            Assert.Equal("10.0.0.99", dns.GetProperty("nameserver-policy").GetProperty("+.override.internal").GetString());
+
+            var sniffer = doc.RootElement.GetProperty("sniffer");
+            Assert.True(sniffer.GetProperty("enable").GetBoolean());
+            Assert.False(sniffer.GetProperty("override-destination").GetBoolean());
+            Assert.Equal(9443, sniffer.GetProperty("sniff").GetProperty("TLS").GetProperty("ports")[2].GetInt32());
+            Assert.True(sniffer.GetProperty("sniff").TryGetProperty("HTTP", out _));
+
+            var skipDoms = sniffer.GetProperty("skip-domain").EnumerateArray().Select(static e => e.GetString()).ToList();
+            var skipCidrs = sniffer.GetProperty("skip-dst-address").EnumerateArray().Select(static e => e.GetString()).ToList();
+            if (sc.ExpectCustomBypass)
+            {
+                Assert.Contains("+.corp.test", skipDoms);
+                Assert.Contains("198.51.100.0/24", skipCidrs);
+                Assert.DoesNotContain("10.0.0.0/8", skipCidrs);
+            }
+            else
+            {
+                Assert.Contains("10.0.0.0/8", skipCidrs);
+            }
+        }
+    }
+
+    [Fact]
+    public void ApplyProfileMergeLayers_LargeSubscription_UsesCopyOnWriteAndPreParsedDocumentWithoutExtraParses()
+    {
+        const int nodeCount = 1000;
+        const int ruleCount = 10000;
+        var nodes = new List<ProxyNode>(nodeCount);
+        for (var i = 0; i < nodeCount; i++)
+        {
+            nodes.Add(new ProxyNode
+            {
+                Name = $"Large-Node-{i:D4}",
+                Type = "ss",
+                Server = $"node{i}.example.com",
+                Port = 443,
+                Cipher = "aes-128-gcm",
+                Password = $"pwd-{i}"
+            });
+        }
+        var rules = new List<string>(ruleCount + 1);
+        for (var i = 0; i < ruleCount; i++)
+        {
+            rules.Add($"DOMAIN-SUFFIX,large{i}.example.com,PROXY");
+        }
+        rules.Add("MATCH,PROXY");
+        var large = new HydratedSubscription
+        {
+            Id = "large-cow-sub",
+            Name = "Large COW Profile",
+            Format = "clash",
+            Nodes = nodes,
+            PolicyGroups = [new PolicyGroup { Name = "Large-Group", Type = "select", Members = ["Large-Node-0000"] }],
+            ClashRules = rules
+        };
+
+        const string overrideYaml = """
+            dns:
+              nameserver:
+                - https://1.1.1.1/dns-query
+            sniffer:
+              override-destination: false
+            """;
+
+        var (normalized, preParsedDoc) = CoreConfigBuilder.ParseAndValidateProfileMergeYaml(overrideYaml, isEn: true);
+        using (preParsedDoc)
+        {
+            Assert.NotNull(normalized);
+            Assert.NotNull(preParsedDoc);
+
+            var parseCount = 0;
+            CoreConfigBuilder.RestrictedYamlParseObserverForTest = _ => parseCount++;
+            try
+            {
+                // Warmup JIT
+                _ = CoreConfigBuilder.ApplyProfileMergeLayers(
+                    large, normalized, null, isEn: true, strictReferenceValidation: true, preParsedGlobalDoc: preParsedDoc);
+
+                parseCount = 0;
+                var allocBeforeCow = GC.GetAllocatedBytesForCurrentThread();
+                var (merged, overlay) = CoreConfigBuilder.ApplyProfileMergeLayers(
+                    large, normalized, null, isEn: true, strictReferenceValidation: true, preParsedGlobalDoc: preParsedDoc);
+                var cowAlloc = GC.GetAllocatedBytesForCurrentThread() - allocBeforeCow;
+
+                var allocBeforeClone = GC.GetAllocatedBytesForCurrentThread();
+                _ = large.Clone(includeRaw: false);
+                var cloneAlloc = GC.GetAllocatedBytesForCurrentThread() - allocBeforeClone;
+
+                Assert.Equal(0, parseCount);
+                Assert.NotNull(overlay);
+                Assert.Same(large.Nodes, merged.Nodes);
+                Assert.Same(large.ClashRules, merged.ClashRules);
+                Assert.True(cowAlloc < cloneAlloc / 4,
+                    $"Expected COW merge ({cowAlloc} B) to allocate far less than full Clone ({cloneAlloc} B).");
+            }
+            finally
+            {
+                CoreConfigBuilder.RestrictedYamlParseObserverForTest = null;
+            }
+        }
+    }
 }

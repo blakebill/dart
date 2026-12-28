@@ -109,8 +109,12 @@ public static class PolicyGroupNormalizer {
         return IsPrimaryProxyGroupName(group.Name) ? "proxy" : "source";
     }
 
+    [ThreadStatic] private static long t_inferRuleGroupModesCallCountForTest;
+    internal static long InferRuleGroupModesCallCountForTest => t_inferRuleGroupModesCallCountForTest;
+
     public static Dictionary<string, string> InferRuleGroupModes(
         IReadOnlyList<PolicyGroup> preparedGroups, IReadOnlyList<string>? clashRules = null, string? profileName = null) {
+        t_inferRuleGroupModesCallCountForTest++;
         var modes = new Dictionary<string, string>(preparedGroups.Count, SC.Ordinal);
         if (preparedGroups.Count == 0) return modes;
         var byName = new Dictionary<string, PolicyGroup>(preparedGroups.Count, SC.Ordinal);

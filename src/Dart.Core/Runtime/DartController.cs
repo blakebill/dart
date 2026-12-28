@@ -29,6 +29,19 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     private enum LiveRoutingCommitResult { NotApplied, StaleGeneration, Committed }
     private sealed record ActiveSweepNodesSnapshot(string ProfileId, List<ProxyNode> RoutableNodes, bool HasProxyProviders);
     private sealed record StartupIssueRecord(StartupIssueKind Kind, string MessageEn, string MessageZh);
+    private readonly record struct PolicyGroupsViewCacheKey(
+        StoreStateStamp StateStamp, long SettingsRevision, bool UseBuiltinRules, bool IsRunning,
+        string? SelectedNode, IReadOnlyDictionary<string, ClashProxyState>? ProxyStates) {
+        public bool Equals(PolicyGroupsViewCacheKey other) =>
+            StateStamp == other.StateStamp && SettingsRevision == other.SettingsRevision
+            && UseBuiltinRules == other.UseBuiltinRules && IsRunning == other.IsRunning
+            && string.Equals(SelectedNode, other.SelectedNode, StringComparison.Ordinal)
+            && ReferenceEquals(ProxyStates, other.ProxyStates);
+        public override int GetHashCode() => HashCode.Combine(
+            StateStamp, SettingsRevision, UseBuiltinRules, IsRunning,
+            SelectedNode != null ? StringComparer.Ordinal.GetHashCode(SelectedNode) : 0,
+            System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(ProxyStates));
+    }
     private sealed class MutationServiceHost(DartController owner) : IMutationServiceHost {
         public bool IsEnglish => owner.IsEn;
         public void MarkSavedPendingStartIfStopped() => owner.MarkSavedPendingStartIfStopped();
@@ -67,6 +80,8 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     private string _lastPhysNetKey = "", _cachedBaseNodesKey = "", _cachedNodesKey = "";
     private int _overrideFailStreak, _prewarmInFlight, _pendingPowerResume, _lastSmartInspectLimit;
     private List<ProxyNode>? _cachedBaseNodes, _cachedNodes;
+    private List<PolicyGroupViewItem>? _cachedPolicyGroupsView;
+    private PolicyGroupsViewCacheKey _cachedPolicyGroupsViewKey;
     private volatile IReadOnlyDictionary<string, ClashProxyState>? _lastProxyStates;
     private StartupIssueRecord? _startupIssue;
 
@@ -92,6 +107,8 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     internal ControlPipeServer ControlServer => _controlServer;
     internal bool HasPendingPowerResumeForTest => Volatile.Read(ref _pendingPowerResume) != 0;
     internal Func<bool>? CanAutoResumeTunForTest { get; set; }
+    internal Func<bool>? IsCoreRunningOverrideForTest { get; set; }
+    internal void SetLastProxyStatesForTest(IReadOnlyDictionary<string, ClashProxyState>? states) => _lastProxyStates = states;
 
     public CoreRuntimeStatus? LastRuntimeStatus { get; private set; }
     public StartupIssueKind StartupIssueKind => Volatile.Read(ref _startupIssue)?.Kind ?? StartupIssueKind.None;
@@ -378,6 +395,7 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
         (LastDnsSnapshot, _lastProxyStates) = (null, null);
         lock (_nodeCacheLock) {
             (_cachedNodes, _cachedNodesKey) = (null, "");
+            (_cachedPolicyGroupsView, _cachedPolicyGroupsViewKey) = (null, default);
             if (clearBaseNodes) (_cachedBaseNodes, _cachedBaseNodesKey) = (null, "");
         }
     }

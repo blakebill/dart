@@ -65,3 +65,49 @@ public static class TrayMenuFormatting {
         return (visible, items.Count - maxItems);
     }
 }
+
+public sealed class TrayContextMenuSession {
+    private int _active;
+
+    public bool IsActive => Volatile.Read(ref _active) != 0;
+
+    public bool TryBegin<TSnapshot>(
+        Func<TSnapshot> prepareInBackground,
+        Func<Action, bool> tryEnqueueUi,
+        Action<TSnapshot> showOnUi,
+        Action<Exception>? onError = null) {
+        ArgumentNullException.ThrowIfNull(prepareInBackground);
+        ArgumentNullException.ThrowIfNull(tryEnqueueUi);
+        ArgumentNullException.ThrowIfNull(showOnUi);
+        if (Interlocked.CompareExchange(ref _active, 1, 0) != 0)
+            return false;
+
+        try {
+            _ = Task.Run(() => {
+                var handedOffToUi = false;
+                try {
+                    var snapshot = prepareInBackground();
+                    handedOffToUi = tryEnqueueUi(() => {
+                        try {
+                            showOnUi(snapshot);
+                        } catch (Exception ex) {
+                            onError?.Invoke(ex);
+                        } finally {
+                            Volatile.Write(ref _active, 0);
+                        }
+                    });
+                } catch (Exception ex) {
+                    onError?.Invoke(ex);
+                } finally {
+                    if (!handedOffToUi)
+                        Volatile.Write(ref _active, 0);
+                }
+            });
+            return true;
+        } catch (Exception ex) {
+            Volatile.Write(ref _active, 0);
+            onError?.Invoke(ex);
+            return false;
+        }
+    }
+}

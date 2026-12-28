@@ -39,10 +39,11 @@ public sealed partial class SystemTrayIcon : IDisposable {
     private readonly Action _stateChangedHandler;
     private readonly Func<Task> _toggleCoreWithUiAsync, _quitAsync;
     private readonly nint[] _icons = new nint[4];
+    private readonly TrayContextMenuSession _menuSession = new();
     private nint _hwnd, _suspendResumeHandle;
     private string? _windowClassName, _pendingBalloonTab;
     private uint _wmTaskbarCreated;
-    private bool _added, _menuOpen;
+    private bool _added;
     private volatile bool _isDeepSleeping;
     private int _lastVisualMode = -1, _loadedIconSize, _loadedIconHeight, _iconLoadMask;
     private string _currentTip = AppConstants.AppName;
@@ -250,19 +251,100 @@ public sealed partial class SystemTrayIcon : IDisposable {
         return W32.DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
+    private sealed record TrayNodeMenuItem(string Name, string Label, bool IsSelected);
+    private sealed record TrayPolicyGroupChoiceItem(string Value, string Label, bool IsSelected);
+    private sealed record TrayPolicyGroupMenuSnapshot(
+        string Name, string EscapedName, string CurrentOutbound,
+        List<TrayPolicyGroupChoiceItem> VisibleChoices, int OverflowCount);
+    private sealed record TrayContextMenuSnapshot(
+        W32.POINT CursorPos, string Lang, bool Running, int MixedPort, bool TunOn, bool SysProxyOn,
+        string Mode, bool ReadinessReady, List<SubscriptionMetadata> Subscriptions, string? ActiveSubId,
+        int EnabledCustomNodeCount, string SelectedNode, List<TrayNodeMenuItem> VisibleNodes, int OverflowNodes,
+        List<TrayPolicyGroupMenuSnapshot> PolicyGroups);
+
     private void ShowContextMenu() {
-        if (_menuOpen) return;
-        _menuOpen = true;
-        var lang = _controller.Store.CurrentLanguage; var running = _controller.Core.IsRunning;
+        if (_hwnd == 0 || _menuSession.IsActive) return;
+        W32.GetCursorPos(out var pt);
+        _menuSession.TryBegin(
+            () => CaptureContextMenuSnapshot(pt),
+            action => _dispatcher.TryEnqueue(() => action()),
+            ShowPreparedContextMenu);
+    }
+
+    private TrayContextMenuSnapshot CaptureContextMenuSnapshot(W32.POINT cursorPos) {
+        var lang = _controller.Store.CurrentLanguage;
+        var running = _controller.Core.IsRunning;
         var mixedPort = _controller.Store.CurrentMixedPort;
         var tunOn = _controller.Store.CurrentEnableTun;
         var sysProxyOn = running && SystemProxyService.IsProxyActiveFor(mixedPort);
         var mode = _controller.Store.CurrentClashMode;
+        var readiness = _controller.GetStartReadiness();
+        var subs = _controller.Store.ListSubscriptions();
+        var activeSubId = _controller.Store.ActiveSubId;
+        var customCount = _controller.Store.ListCustomNodes().Count(static c => c.Enabled);
+        var selectedNode = _controller.Store.SelectedNode ?? AppConstants.AutoGroup;
+
+        var activeProfile = _controller.GetEffectiveActiveProfile();
+        var profileNodes = activeProfile?.Nodes;
+        List<TrayNodeMenuItem> visibleNodes = [];
+        var overflowNodes = 0;
+        if (profileNodes is { Count: > 0 }) {
+            var compatNodes = new List<ProxyNode>(profileNodes.Count);
+            var seenNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var n in profileNodes) {
+                if (n != null && !string.IsNullOrWhiteSpace(n.Name)
+                    && CoreConfigBuilder.IsNodeSupported(n, out _) && seenNames.Add(n.Name))
+                    compatNodes.Add(n);
+            }
+            if (compatNodes.Count > 0) {
+                var (plannedNodes, overflow) = TrayMenuFormatting.PlanCappedItems(
+                    compatNodes, TrayMenuFormatting.MaxTrayNodes,
+                    n => string.Equals(n.Name, selectedNode, StringComparison.Ordinal));
+                overflowNodes = overflow;
+                visibleNodes = new List<TrayNodeMenuItem>(plannedNodes.Count);
+                foreach (var node in plannedNodes) {
+                    var nodeName = node.Name;
+                    var label = TrayMenuFormatting.FormatNodeMenuLabel(nodeName, _controller.GetEffectiveNodeDelay(nodeName));
+                    visibleNodes.Add(new(nodeName, label, string.Equals(selectedNode, nodeName, StringComparison.Ordinal)));
+                }
+            }
+        }
+
+        var policyGroups = _controller.GetCachedPolicyGroupsView(activeProfile);
+        List<TrayPolicyGroupMenuSnapshot> groupMenus = [];
+        foreach (var group in policyGroups) {
+            if (!group.Selectable || !string.Equals(group.OverrideMode, "source", StringComparison.OrdinalIgnoreCase)
+                || group.Choices.Count == 0) continue;
+            var currentOutbound = group.CurrentOutbound;
+            var (plannedChoices, overflowChoices) = TrayMenuFormatting.PlanCappedItems(
+                group.Choices, TrayMenuFormatting.MaxTrayNodes,
+                c => string.Equals(c, currentOutbound, StringComparison.OrdinalIgnoreCase));
+            var choices = new List<TrayPolicyGroupChoiceItem>(plannedChoices.Count);
+            foreach (var choice in plannedChoices) {
+                var displayChoice = choice switch {
+                    "direct" => "DIRECT",
+                    "reject" => "REJECT",
+                    _ => UiKit.CleanStrategyName(choice, lang)
+                };
+                var label = TrayMenuFormatting.FormatNodeMenuLabel(displayChoice, _controller.GetEffectiveNodeDelay(choice));
+                choices.Add(new(choice, label, string.Equals(currentOutbound, choice, StringComparison.OrdinalIgnoreCase)));
+            }
+            groupMenus.Add(new(group.Name, TrayMenuFormatting.EscapeMenuText(group.Name), currentOutbound, choices, overflowChoices));
+        }
+
+        return new(
+            cursorPos, lang, running, mixedPort, tunOn, sysProxyOn, mode, readiness.IsReady,
+            subs, activeSubId, customCount, selectedNode, visibleNodes, overflowNodes, groupMenus);
+    }
+
+    private void ShowPreparedContextMenu(TrayContextMenuSnapshot snap) {
+        if (_hwnd == 0) return;
         var hMenu = W32.CreatePopupMenu();
-        if (hMenu == 0) { _menuOpen = false; return; }
+        if (hMenu == 0) return;
         var unattachedSubmenus = new List<nint>();
         var dynamicActions = new Dictionary<nuint, Func<Task>>();
         var nextDynCmd = DynamicCmdBase;
+        var lang = snap.Lang;
         nint CreateSubmenu() {
             var sub = W32.CreatePopupMenu();
             if (sub != 0) unattachedSubmenus.Add(sub);
@@ -283,119 +365,88 @@ public sealed partial class SystemTrayIcon : IDisposable {
             W32.AppendMenuW(m, W32.MF_STRING | (isChecked ? W32.MF_CHECKED : 0u) | (disabled ? W32.MF_GRAYED : 0u), id, text);
         static void AddSep(nint m) => W32.AppendMenuW(m, W32.MF_SEPARATOR, 0, null);
         try {
-            var readiness = _controller.GetStartReadiness();
-            var toggleDisabled = !running && !readiness.IsReady;
+            var toggleDisabled = !snap.Running && !snap.ReadinessReady;
             AddItem(hMenu, 0, TrayMenuFormatting.EscapeMenuText(AppConstants.AppName), disabled: true); AddSep(hMenu);
-            AddItem(hMenu, 0, I18n.T(running ? "tray.running" : (!readiness.IsReady ? "tray.setupRequired" : "tray.stopped"), lang), disabled: true);
-            AddItem(hMenu, CmdToggleCore, I18n.T(running ? "power.stop" : "power.start", lang), disabled: toggleDisabled);
-            var spDis = (!running || tunOn) && !sysProxyOn;
-            AddItem(hMenu, CmdToggleSysProxy, I18n.T("dash.sysProxy", lang), isChecked: sysProxyOn, disabled: spDis);
-            AddItem(hMenu, CmdToggleTun, I18n.T("tray.tunMode", lang), isChecked: tunOn);
+            AddItem(hMenu, 0, I18n.T(snap.Running ? "tray.running" : (!snap.ReadinessReady ? "tray.setupRequired" : "tray.stopped"), lang), disabled: true);
+            AddItem(hMenu, CmdToggleCore, I18n.T(snap.Running ? "power.stop" : "power.start", lang), disabled: toggleDisabled);
+            var spDis = (!snap.Running || snap.TunOn) && !snap.SysProxyOn;
+            AddItem(hMenu, CmdToggleSysProxy, I18n.T("dash.sysProxy", lang), isChecked: snap.SysProxyOn, disabled: spDis);
+            AddItem(hMenu, CmdToggleTun, I18n.T("tray.tunMode", lang), isChecked: snap.TunOn);
             AddSep(hMenu);
 
             var hModeSub = CreateSubmenu();
             if (hModeSub != 0) {
-                foreach (var m in ClashModes) AddItem(hModeSub, m.Cmd, I18n.T(m.Key, lang), isChecked: mode == m.Mode);
+                foreach (var m in ClashModes) AddItem(hModeSub, m.Cmd, I18n.T(m.Key, lang), isChecked: snap.Mode == m.Mode);
                 AttachSubmenu(hMenu, hModeSub, I18n.T("tray.proxyMode", lang));
             }
 
             var hProfileSub = CreateSubmenu();
             if (hProfileSub != 0) {
-                var subs = _controller.Store.ListSubscriptions();
-                var activeSubId = _controller.Store.ActiveSubId;
-                var customCount = _controller.Store.ListCustomNodes().Count(static c => c.Enabled);
-                if (customCount > 0) {
-                    var label = $"{TrayMenuFormatting.EscapeMenuText(I18n.T("tray.localNodes", lang))} ({customCount})";
+                if (snap.EnabledCustomNodeCount > 0) {
+                    var label = $"{TrayMenuFormatting.EscapeMenuText(I18n.T("tray.localNodes", lang))} ({snap.EnabledCustomNodeCount})";
                     AddItem(hProfileSub, RegisterAction(async () => {
                         if (string.IsNullOrEmpty(_controller.Store.ActiveSubId)) return;
                         await _controller.DeactivateSubscriptionAsync();
-                    }), label, isChecked: string.IsNullOrEmpty(activeSubId));
+                    }), label, isChecked: string.IsNullOrEmpty(snap.ActiveSubId));
                 }
-                foreach (var s in subs) {
+                foreach (var s in snap.Subscriptions) {
                     var subId = s.Id;
                     var label = $"{TrayMenuFormatting.EscapeMenuText(s.Name)} ({s.NodeCount})";
                     AddItem(hProfileSub, RegisterAction(async () => {
                         if (string.Equals(subId, _controller.Store.ActiveSubId, StringComparison.Ordinal)) return;
                         await _controller.ActivateSubscriptionAsync(subId);
-                    }), label, isChecked: string.Equals(subId, activeSubId, StringComparison.Ordinal));
+                    }), label, isChecked: string.Equals(subId, snap.ActiveSubId, StringComparison.Ordinal));
                 }
-                if (customCount == 0 && subs.Count == 0)
+                if (snap.EnabledCustomNodeCount == 0 && snap.Subscriptions.Count == 0)
                     AddItem(hProfileSub, 0, I18n.T("tray.noProfile", lang), disabled: true);
                 AttachSubmenu(hMenu, hProfileSub, I18n.T("tray.profiles", lang));
             }
 
             var hOutboundSub = CreateSubmenu();
             if (hOutboundSub != 0) {
-                var selectedNode = _controller.Store.SelectedNode ?? AppConstants.AutoGroup;
                 foreach (var strategy in OutboundStrategies) {
                     var target = strategy;
                     var label = TrayMenuFormatting.EscapeMenuText(UiKit.CleanStrategyName(target, lang));
                     AddItem(hOutboundSub, RegisterAction(async () => {
                         if (string.Equals(_controller.Store.SelectedNode, target, StringComparison.Ordinal)) return;
                         await _controller.SelectNodeAsync(target);
-                    }), label, isChecked: string.Equals(selectedNode, target, StringComparison.Ordinal));
+                    }), label, isChecked: string.Equals(snap.SelectedNode, target, StringComparison.Ordinal));
                 }
 
-                var profileNodes = _controller.GetEffectiveActiveProfile()?.Nodes;
-                if (profileNodes is { Count: > 0 }) {
-                    var compatNodes = new List<ProxyNode>(profileNodes.Count);
-                    var seenNames = new HashSet<string>(StringComparer.Ordinal);
-                    foreach (var n in profileNodes) {
-                        if (n != null && !string.IsNullOrWhiteSpace(n.Name)
-                            && CoreConfigBuilder.IsNodeSupported(n, out _) && seenNames.Add(n.Name))
-                            compatNodes.Add(n);
+                if (snap.VisibleNodes.Count > 0) {
+                    AddSep(hOutboundSub);
+                    foreach (var node in snap.VisibleNodes) {
+                        var nodeName = node.Name;
+                        AddItem(hOutboundSub, RegisterAction(async () => {
+                            if (string.Equals(_controller.Store.SelectedNode, nodeName, StringComparison.Ordinal)) return;
+                            await _controller.SelectNodeAsync(nodeName);
+                        }), node.Label, isChecked: node.IsSelected);
                     }
-                    if (compatNodes.Count > 0) {
-                        AddSep(hOutboundSub);
-                        var (visibleNodes, overflowNodes) = TrayMenuFormatting.PlanCappedItems(
-                            compatNodes, TrayMenuFormatting.MaxTrayNodes,
-                            n => string.Equals(n.Name, selectedNode, StringComparison.Ordinal));
-                        foreach (var node in visibleNodes) {
-                            var nodeName = node.Name;
-                            var label = TrayMenuFormatting.FormatNodeMenuLabel(nodeName, _controller.GetEffectiveNodeDelay(nodeName));
-                            AddItem(hOutboundSub, RegisterAction(async () => {
-                                if (string.Equals(_controller.Store.SelectedNode, nodeName, StringComparison.Ordinal)) return;
-                                await _controller.SelectNodeAsync(nodeName);
-                            }), label, isChecked: string.Equals(selectedNode, nodeName, StringComparison.Ordinal));
-                        }
-                        if (overflowNodes > 0) {
-                            AddItem(hOutboundSub, RegisterAction(() => { _showWindow("nodes"); return Task.CompletedTask; }),
-                                TrayMenuFormatting.FormatMoreNodesLabel(I18n.T("tray.moreNodes", lang), overflowNodes));
-                        }
+                    if (snap.OverflowNodes > 0) {
+                        AddItem(hOutboundSub, RegisterAction(() => { _showWindow("nodes"); return Task.CompletedTask; }),
+                            TrayMenuFormatting.FormatMoreNodesLabel(I18n.T("tray.moreNodes", lang), snap.OverflowNodes));
                     }
                 }
 
-                var policyGroups = _controller.GetCachedPolicyGroupsView();
                 var addedGroupSep = false;
-                foreach (var group in policyGroups) {
-                    if (!group.Selectable || !string.Equals(group.OverrideMode, "source", StringComparison.OrdinalIgnoreCase)
-                        || group.Choices.Count == 0) continue;
+                foreach (var group in snap.PolicyGroups) {
                     var hGroupSub = CreateSubmenu();
                     if (hGroupSub == 0) continue;
                     var groupName = group.Name;
                     var currentOutbound = group.CurrentOutbound;
-                    var (visibleChoices, overflowChoices) = TrayMenuFormatting.PlanCappedItems(
-                        group.Choices, TrayMenuFormatting.MaxTrayNodes,
-                        c => string.Equals(c, currentOutbound, StringComparison.OrdinalIgnoreCase));
-                    foreach (var choice in visibleChoices) {
-                        var choiceValue = choice;
-                        var displayChoice = choiceValue switch {
-                            "direct" => "DIRECT",
-                            "reject" => "REJECT",
-                            _ => UiKit.CleanStrategyName(choiceValue, lang)
-                        };
-                        var label = TrayMenuFormatting.FormatNodeMenuLabel(displayChoice, _controller.GetEffectiveNodeDelay(choiceValue));
+                    foreach (var choice in group.VisibleChoices) {
+                        var choiceValue = choice.Value;
                         AddItem(hGroupSub, RegisterAction(async () => {
                             if (string.Equals(currentOutbound, choiceValue, StringComparison.OrdinalIgnoreCase)) return;
                             await _controller.SetPolicyGroupOutboundAsync(groupName, choiceValue);
-                        }), label, isChecked: string.Equals(currentOutbound, choiceValue, StringComparison.OrdinalIgnoreCase));
+                        }), choice.Label, isChecked: choice.IsSelected);
                     }
-                    if (overflowChoices > 0) {
+                    if (group.OverflowCount > 0) {
                         AddItem(hGroupSub, RegisterAction(() => { _showWindow("nodes"); return Task.CompletedTask; }),
-                            TrayMenuFormatting.FormatMoreNodesLabel(I18n.T("tray.moreNodes", lang), overflowChoices));
+                            TrayMenuFormatting.FormatMoreNodesLabel(I18n.T("tray.moreNodes", lang), group.OverflowCount));
                     }
                     if (!addedGroupSep) { AddSep(hOutboundSub); addedGroupSep = true; }
-                    AttachSubmenu(hOutboundSub, hGroupSub, TrayMenuFormatting.EscapeMenuText(groupName));
+                    AttachSubmenu(hOutboundSub, hGroupSub, group.EscapedName);
                 }
 
                 AttachSubmenu(hMenu, hOutboundSub, I18n.T("tray.outbound", lang));
@@ -403,6 +454,7 @@ public sealed partial class SystemTrayIcon : IDisposable {
 
             var hCopyEnvSub = CreateSubmenu();
             if (hCopyEnvSub != 0) {
+                var mixedPort = snap.MixedPort;
                 foreach (var item in ProxyEnvShells) {
                     var shell = item.Shell;
                     var toastKey = item.ToastKey;
@@ -417,13 +469,13 @@ public sealed partial class SystemTrayIcon : IDisposable {
 
             AddSep(hMenu); AddItem(hMenu, CmdShowWindow, I18n.T("tray.showWindow", lang));
             AddItem(hMenu, CmdQuit, I18n.T("tray.quit", lang));
-            ApplyTheme(UiKit.IsDarkTheme); W32.GetCursorPos(out var pt);
+            ApplyTheme(UiKit.IsDarkTheme);
             W32.SetForegroundWindow(_hwnd);
             const uint tpm = W32.TPM_RIGHTBUTTON | W32.TPM_RETURNCMD | W32.TPM_BOTTOMALIGN;
-            var cmd = (nuint)W32.TrackPopupMenuEx(hMenu, tpm, pt.X, pt.Y, _hwnd, 0);
-            W32.PostMessageW(_hwnd, 0, 0, 0); if (cmd != 0) _ = ExecuteMenuCommandAsync(cmd, sysProxyOn, tunOn, dynamicActions);
+            var cmd = (nuint)W32.TrackPopupMenuEx(hMenu, tpm, snap.CursorPos.X, snap.CursorPos.Y, _hwnd, 0);
+            W32.PostMessageW(_hwnd, 0, 0, 0);
+            if (cmd != 0) _ = ExecuteMenuCommandAsync(cmd, snap.SysProxyOn, snap.TunOn, dynamicActions);
         } finally {
-            _menuOpen = false;
             for (var i = unattachedSubmenus.Count - 1; i >= 0; i--) W32.DestroyMenu(unattachedSubmenus[i]);
             W32.DestroyMenu(hMenu);
         }

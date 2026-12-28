@@ -2032,4 +2032,149 @@ public sealed class HotPathBenchmarkTests : IDisposable
         Assert.True(newRcMs < legacyRcMs, $"Expected GetSubscriptionRuleCount ({newRcMs}ms) < legacy ({legacyRcMs}ms)");
         Assert.True(newRcAlloc < legacyRcAlloc, $"Expected GetSubscriptionRuleCount alloc ({newRcAlloc}) < legacy ({legacyRcAlloc})");
     }
+
+    [Fact]
+    public void TrayAndLanOffload_PolicyGroupsCache_BenchmarkBeforeAndAfter()
+    {
+        var dataDir = Path.Combine(_tempDir, "tray-lan-bench");
+        Directory.CreateDirectory(dataDir);
+        using var ctrl = new DartController(dataDir, dataDir);
+
+        var nodes = new List<ProxyNode>(500);
+        for (var i = 0; i < 500; i++)
+        {
+            nodes.Add(new ProxyNode
+            {
+                Name = $"Node-{i:D3}",
+                Type = "ss",
+                Server = $"node{i}.example.com",
+                Port = 8388,
+                Cipher = "aes-256-gcm",
+                Password = $"pw-{i}"
+            });
+        }
+        var groups = new List<PolicyGroup>(12);
+        for (var g = 0; g < 12; g++)
+        {
+            groups.Add(new PolicyGroup
+            {
+                Name = $"Group-{g:D2}",
+                Type = "select",
+                Members = [$"Node-{g:D3}", $"Node-{g + 1:D3}", "DIRECT"]
+            });
+        }
+        var rules = new List<string>(20_000);
+        for (var r = 0; r < 19_999; r++)
+            rules.Add($"DOMAIN-SUFFIX,svc{r}.example.net,Group-{r % 12:D2}");
+        rules.Add("MATCH,Group-00");
+
+        var sub = new HydratedSubscription
+        {
+            Id = "bench-tray-sub",
+            Name = "BenchTraySub",
+            Format = "clash",
+            Nodes = nodes,
+            PolicyGroups = groups,
+            ClashRules = rules
+        };
+        ctrl.Store.SaveSubscription(sub);
+        ctrl.Store.ActiveSubId = sub.Id;
+        ctrl.Store.UpdateSettings(s => s.UseBuiltinRules = false);
+
+        // 1. Policy groups view: cold build (uncached) vs warm cached O(1) hit
+        var coldPolicyMs = MeasureMedianMs(() =>
+        {
+            ctrl.ClearLiveViewCaches();
+            var pg = ctrl.GetCachedPolicyGroupsView();
+            Assert.Equal(12, pg.Count);
+        }, warmup: 2, runs: 7);
+
+        _ = ctrl.GetCachedPolicyGroupsView();
+        var warmPolicyMs = MeasureMedianMs(() =>
+        {
+            var pg = ctrl.GetCachedPolicyGroupsView();
+            Assert.Equal(12, pg.Count);
+        }, warmup: 5, runs: 15);
+
+        // 2. Tray right-click UI-thread work: synchronous snapshot prep vs TrayContextMenuSession.TryBegin dispatch
+        int SyncTrayPrep()
+        {
+            var subs = ctrl.Store.ListSubscriptions();
+            var customCount = ctrl.Store.ListCustomNodes().Count(static c => c.Enabled);
+            var activeProfile = ctrl.GetEffectiveActiveProfile();
+            var compatCount = activeProfile?.Nodes.Count(static n => CoreConfigBuilder.IsNodeSupported(n, out _)) ?? 0;
+            ctrl.ClearLiveViewCaches();
+            var pg = ctrl.GetCachedPolicyGroupsView(activeProfile);
+            return subs.Count + customCount + compatCount + pg.Count;
+        }
+        var syncTrayMs = MeasureMedianMs(() => Assert.True(SyncTrayPrep() > 500), warmup: 2, runs: 7);
+
+        var session = new Dart.Core.SystemIntegration.TrayContextMenuSession();
+        // Warm up thread-pool dispatch before timing
+        for (var i = 0; i < 2; i++)
+        {
+            var done = new ManualResetEventSlim(false);
+            Assert.True(session.TryBegin(
+                SyncTrayPrep,
+                action =>
+                {
+                    action();
+                    return true;
+                },
+                count =>
+                {
+                    Assert.True(count > 500);
+                    done.Set();
+                }));
+            Assert.True(done.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => !session.IsActive, TimeSpan.FromSeconds(5)));
+        }
+
+        // Measure strictly the UI-thread dispatch time of TryBegin (before background work finishes)
+        var trayDispatchSamples = new double[9];
+        for (var i = 0; i < trayDispatchSamples.Length; i++)
+        {
+            var done = new ManualResetEventSlim(false);
+            var t0 = Stopwatch.GetTimestamp();
+            var started = session.TryBegin(
+                SyncTrayPrep,
+                action =>
+                {
+                    action();
+                    return true;
+                },
+                _ => done.Set());
+            trayDispatchSamples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            Assert.True(started);
+            Assert.True(done.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => !session.IsActive, TimeSpan.FromSeconds(5)));
+        }
+        Array.Sort(trayDispatchSamples);
+        var uiTrayDispatchMs = Math.Round(trayDispatchSamples[trayDispatchSamples.Length / 2], 4);
+
+        // 3. Settings Network pane LAN probe: synchronous OS adapter scan vs Task.Run offload dispatch
+        var syncLanMs = MeasureMedianMs(() => _ = Dart.Core.SystemIntegration.LanAddressService.GetLocalLanAddresses(), warmup: 1, runs: 7);
+        for (var i = 0; i < 2; i++)
+            _ = Task.Run(Dart.Core.SystemIntegration.LanAddressService.GetLocalLanAddresses).GetAwaiter().GetResult();
+        var lanDispatchSamples = new double[9];
+        for (var i = 0; i < lanDispatchSamples.Length; i++)
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            var task = Task.Run(Dart.Core.SystemIntegration.LanAddressService.GetLocalLanAddresses);
+            lanDispatchSamples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            _ = task.GetAwaiter().GetResult();
+        }
+        Array.Sort(lanDispatchSamples);
+        var uiLanDispatchMs = Math.Round(lanDispatchSamples[lanDispatchSamples.Length / 2], 4);
+
+        _output.WriteLine("| Surface | Before Sync UI (ms) | After UI / Cached (ms) |");
+        _output.WriteLine("|---|---:|---:|");
+        _output.WriteLine($"| GetCachedPolicyGroupsView (cold vs warm) | {coldPolicyMs:0.0000} | {warmPolicyMs:0.0000} |");
+        _output.WriteLine($"| SystemTrayIcon right-click UI thread | {syncTrayMs:0.0000} | {uiTrayDispatchMs:0.0000} |");
+        _output.WriteLine($"| SettingsView Network LAN probe UI thread | {syncLanMs:0.0000} | {uiLanDispatchMs:0.0000} |");
+
+        Assert.True(warmPolicyMs < coldPolicyMs, $"Expected warm policy cache ({warmPolicyMs}ms) < cold build ({coldPolicyMs}ms)");
+        Assert.True(uiTrayDispatchMs < syncTrayMs, $"Expected tray UI dispatch ({uiTrayDispatchMs}ms) < sync prep ({syncTrayMs}ms)");
+        Assert.True(uiLanDispatchMs < syncLanMs, $"Expected LAN offload dispatch ({uiLanDispatchMs}ms) < sync scan ({syncLanMs}ms)");
+    }
 }

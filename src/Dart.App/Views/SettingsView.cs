@@ -807,11 +807,17 @@ public sealed partial class SettingsView : ShellPageBase {
     }
     private async Task RefreshCoreVersionAsync(int seq) {
         if (_paneAbout == null) return;
-        string? ver = null; CoreRuntimeStatus? live = null;
-        try { ver = await Ctrl.Core.GetCoreVersionAsync(); } catch { }
-        if (Ctrl.Core.IsRunning) try { live = await Ctrl.GetRuntimeStatusAsync(); } catch { }
+        static async Task<T?> SafeAsync<T>(Func<Task<T?>> fn) where T : class {
+            try { return await fn(); } catch { return null; }
+        }
+        var verTask = SafeAsync(() => Ctrl.Core.GetCoreVersionAsync());
+        var infoTask = Ctrl.Core.IsRunning
+            ? SafeAsync(() => Ctrl.GetCachedFletchInfoAsync())
+            : Task.FromResult<FletchInfoResponse?>(null);
+        await Task.WhenAll(verTask, infoTask);
         if (seq != RefreshSeq || !IsPageActive || _paneAbout == null) return;
-        var accel = EqI(live?.GeodataBackend, "fgd-mmap") ? L(" · Fast Index", " · 规则加速") : "";
+        var (ver, info) = (verTask.Result, infoTask.Result);
+        var accel = EqI(info?.GeodataBackend, "fgd-mmap") ? L(" · Fast Index", " · 规则加速") : "";
         _coreVerText.Text = ver != null ? $"Fletch v{ver}{accel}" : L("Not installed", "未安装");
     }
 }

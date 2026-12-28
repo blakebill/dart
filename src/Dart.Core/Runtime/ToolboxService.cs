@@ -589,7 +589,10 @@ public sealed partial class ToolboxService(
         var apiT = !running
             ? Task.FromResult<(NetworkDiagCheck, FletchInfoResponse?)>((Check("clashApi", "skip", "Fletch stopped"), null))
             : RunTimedAsync<(NetworkDiagCheck, FletchInfoResponse?)>(6000, ct, async (t, sw) => {
-                var (ver, fi) = (await CA(api.GetVersionAsync(t)), await CA(TryAsync(() => api.GetFletchInfoAsync(t))));
+                var verTask = api.GetVersionAsync(t);
+                var fiTask = TryAsync(() => api.GetFletchInfoAsync(t));
+                await CA(Task.WhenAll(verTask, fiTask));
+                var (ver, fi) = (verTask.Result, fiTask.Result);
                 var v = fi?.Version ?? ver?.Version;
                 return (Check("clashApi", "pass", fi != null ? $"Fletch v{v ?? "0.1.0"}"
                     : v != null ? $"Fletch v{v}" : "Fletch Authenticated", sw.ElapsedMilliseconds), fi);

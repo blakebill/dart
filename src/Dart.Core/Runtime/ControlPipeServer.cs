@@ -15,7 +15,8 @@ using Jc = Dart.Core.Serialization.DartJsonContext;
 namespace Dart.Core.Runtime;
 
 internal interface IControlPipeHost {
-    Task<CoreRuntimeStatus> GetRuntimeStatusAsync(CancellationToken ct);
+    CoreRuntimeStatus CaptureRuntimeStatusSnapshotSync();
+    Task<CoreRuntimeStatus> GetRuntimeStatusAsync(bool queryAllGroups = false, CancellationToken ct = default);
     string? GetActiveProfileName();
     Task<List<ProxyNode>> GetDisplayNodesAsync(CancellationToken ct);
     (int Reachable, int Total, bool Ready) GetAvailableNodesSummary(IReadOnlyList<ProxyNode> allNodes, bool running);
@@ -273,14 +274,21 @@ internal sealed class ControlPipeServer(
     }
 
     private async Task<ControlRpcResponse> HandleGetStatusAsync(string id, CancellationToken ct) {
-        var st = await CA(host.GetRuntimeStatusAsync(ct));
+        var localRunning = host.CaptureRuntimeStatusSnapshotSync().Running;
+        var stTask = host.GetRuntimeStatusAsync(queryAllGroups: true, ct);
+        var nodesTask = host.GetDisplayNodesAsync(ct);
+        var connTask = localRunning
+            ? TryAsync(() => connections.GetSummaryAsync(ct))
+            : Task.FromResult<ConnectionSummaryView?>(null);
+        await CA(Task.WhenAll(stTask, nodesTask, connTask));
+        var st = stTask.Result;
+        var nodes = nodesTask.Result;
         var s = store.GetSettings();
-        var nodes = await CA(host.GetDisplayNodesAsync(ct));
         var (reachable, total, _) = host.GetAvailableNodesSummary(nodes, st.Running);
         var (up, down) = api.SessionTrafficTotals;
         var activeConns = 0;
         if (st.Running) {
-            var snap = await CA(TryAsync(() => connections.GetSummaryAsync(ct)));
+            var snap = localRunning ? connTask.Result : await CA(TryAsync(() => connections.GetSummaryAsync(ct)));
             activeConns = snap?.TotalConnections ?? 0;
         }
         return Ok(id, new() {
@@ -298,8 +306,10 @@ internal sealed class ControlPipeServer(
     }
 
     private async Task<ControlRpcResponse> HandleListNodesAsync(string id, ControlRpcParams p, CancellationToken ct) {
-        var st = await CA(host.GetRuntimeStatusAsync(ct));
-        var nodes = await CA(host.GetDisplayNodesAsync(ct));
+        var stTask = host.GetRuntimeStatusAsync(queryAllGroups: true, ct);
+        var nodesTask = host.GetDisplayNodesAsync(ct);
+        await CA(Task.WhenAll(stTask, nodesTask));
+        var (st, nodes) = (stTask.Result, nodesTask.Result);
         var qualities = host.PeekNodeQualities();
         var pin = store.GetNodeOverride();
         var q = p.Query?.Trim();
@@ -363,7 +373,7 @@ internal sealed class ControlPipeServer(
     }
 
     private async Task<ControlRpcResponse> HandleDiagnoseAsync(string id, CancellationToken ct) {
-        var st = await CA(host.GetRuntimeStatusAsync(ct));
+        var st = host.CaptureRuntimeStatusSnapshotSync();
         var d = await CA(toolbox.RunNetworkDiagnosticsAsync(st.SystemProxyOn, ct));
         return Ok(id, new() {
             Diagnostics = new() {
@@ -492,7 +502,6 @@ internal sealed class ControlPipeServer(
 
     private async Task<ControlRpcResponse> HandleSelectNodeAsync(string id, ControlRpcParams p, CancellationToken ct) {
         var dry = p.DryRun == true;
-        var st = await CA(host.GetRuntimeStatusAsync(ct));
         if (p.Pin == false && Blank(p.Node)) {
             var curPin = store.GetNodeOverride();
             var before = curPin != null ? $"{curPin.Group} -> {curPin.Name}" : "none";
@@ -535,14 +544,17 @@ internal sealed class ControlPipeServer(
             throw new KeyNotFoundException($"Node '{canonical}' not found in the active profile.");
         if (p.Pin == true) {
             if (isBuiltIn) throw new ArgumentException("Pinning requires a concrete proxy node name, not a strategy group.");
+            var before = store.GetNodeOverride()?.Name
+                ?? (await CA(host.GetRuntimeStatusAsync(queryAllGroups: false, ct))).ResolvedNode;
             if (!dry) {
                 await CA(host.SetNodeOverrideAsync(canonical, ct));
                 host.LogAudit($"[Control] Pinned Smart/Auto node to '{canonical}'.");
             }
             return MutationOk(id, "pin_node", dry,
                 dry ? $"Would pin active strategy group to '{canonical}'." : $"Pinned active strategy group to '{canonical}'.",
-                store.GetNodeOverride()?.Name ?? st.ResolvedNode, canonical);
+                before, canonical);
         }
+        var st = await CA(host.GetRuntimeStatusAsync(queryAllGroups: false, ct));
         if (!dry) {
             await CA(host.SelectNodeAsync(canonical, ct));
             host.LogAudit($"[Control] Selected outbound '{canonical}'.");
@@ -568,7 +580,7 @@ internal sealed class ControlPipeServer(
 
     private async Task<ControlRpcResponse> HandleSetSystemProxyAsync(string id, ControlRpcParams p, CancellationToken ct) {
         if (!p.Enable.HasValue) throw new ArgumentException("Parameter 'enable' (true/false) is required.");
-        var st = await CA(host.GetRuntimeStatusAsync(ct));
+        var st = host.CaptureRuntimeStatusSnapshotSync();
         var enable = p.Enable.Value;
         if (enable && !st.Running) throw new InvalidOperationException("Start the core before enabling System Proxy.");
         if (enable && st.TunOn) throw new InvalidOperationException("Disable TUN mode before enabling System Proxy.");
@@ -664,7 +676,7 @@ internal sealed class ControlPipeServer(
     }
 
     private async Task<ControlRpcResponse> HandleTestNodesAsync(string id, ControlRpcParams p, CancellationToken ct) {
-        var st = await CA(host.GetRuntimeStatusAsync(ct));
+        var st = host.CaptureRuntimeStatusSnapshotSync();
         if (!st.Running) throw new InvalidOperationException("Start the core before testing node latency.");
         var nodes = await CA(host.GetDisplayNodesAsync(ct));
         var limit = Math.Clamp(p.Limit ?? 10, 1, 20);
@@ -695,37 +707,39 @@ internal sealed class ControlPipeServer(
     }
 
     private async Task<ControlRpcResponse> HandleFlushRuntimeAsync(string id, ControlRpcParams p, CancellationToken ct) {
-        var st = await CA(host.GetRuntimeStatusAsync(ct));
+        var st = host.CaptureRuntimeStatusSnapshotSync();
         if (!st.Running) throw new InvalidOperationException("Core is not running.");
         var action = (p.Action ?? "dns").Trim().ToLowerInvariant();
         if (action is not ("dns" or "fakeip" or "connections" or "all"))
             throw new ArgumentException("Action must be one of: dns, fakeip, connections, all.");
         var dry = p.DryRun == true;
         var q = p.Query?.Trim() ?? "";
+        var doDns = action is "dns" or "all";
+        var doFakeIp = action is "fakeip" or "all";
+        var doConns = action is "connections" or "all";
+        var dnsTask = doDns && !dry ? (Task)api.FlushDnsCacheAsync(ct) : Task.CompletedTask;
+        var fakeIpTask = doFakeIp && !dry ? (Task)api.FlushFakeIpCacheAsync(ct) : Task.CompletedTask;
+        var connTask = doConns ? FlushConnectionsAsync() : Task.FromResult<string?>(null);
+        await CA(Task.WhenAll(dnsTask, fakeIpTask, connTask));
         List<string> done = [];
-        if (action is "dns" or "all") {
-            if (!dry) await CA(api.FlushDnsCacheAsync(ct));
-            done.Add("dns");
-        }
-        if (action is "fakeip" or "all") {
-            if (!dry) await CA(api.FlushFakeIpCacheAsync(ct));
-            done.Add("fakeip");
-        }
-        if (action is "connections" or "all") {
+        if (doDns) done.Add("dns");
+        if (doFakeIp) done.Add("fakeip");
+        if (connTask.Result is { } connDone) done.Add(connDone);
+        var summary = (dry ? "Would flush: " : "Flushed: ") + string.Join(", ", done);
+        if (!dry) host.LogAudit($"[Control] {summary}.");
+        return MutationOk(id, "flush_runtime", dry, summary);
+
+        async Task<string?> FlushConnectionsAsync() {
             if (HasText(q)) {
                 var snap = await CA(connections.GetSnapshotAsync(ct));
                 var ids = snap.Rows.Where(c =>
                     c.Metadata.Host.Contains(q, IC) || c.Metadata.DestinationIp.Contains(q, IC)
                     || (c.Metadata.Process?.Contains(q, IC) == true)).Select(static c => c.Id).ToList();
                 if (!dry && ids.Count > 0) await CA(api.CloseConnectionsManyAsync(ids, ct));
-                done.Add($"connections({ids.Count} matched)");
-            } else {
-                if (!dry) await CA(api.CloseAllConnectionsAsync(ct));
-                done.Add("connections(all)");
+                return $"connections({ids.Count} matched)";
             }
+            if (!dry) await CA(api.CloseAllConnectionsAsync(ct));
+            return "connections(all)";
         }
-        var summary = (dry ? "Would flush: " : "Flushed: ") + string.Join(", ", done);
-        if (!dry) host.LogAudit($"[Control] {summary}.");
-        return MutationOk(id, "flush_runtime", dry, summary);
     }
 }

@@ -38,7 +38,8 @@ public sealed partial class CoreManager : IDisposable {
     public string ConfigYamlPath => Combine(CoreDataDirectory, "config.yaml");
     public string BundledBinDirectory { get; }
     public string ClashApiSecret { get; }
-    public bool IsRunning => ProcessId.HasValue;
+    internal bool ForceRunningForTest { get; set; }
+    public bool IsRunning => ForceRunningForTest || ProcessId.HasValue;
     public event Action<LogEntry>? LogAdded; public event Action<int>? UnexpectedExit;
     [GeneratedRegex(@"\x1b\[[0-9;]*[A-Za-z]")] private static partial Regex AnsiRegex();
     [GeneratedRegex(@"(?:Fletch|version)\s+v?(\S+)|\bv?(\d+\.\d+\.\d+(?:[-.\w]*)?)", RegexOptions.IgnoreCase)]

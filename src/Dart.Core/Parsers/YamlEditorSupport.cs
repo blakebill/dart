@@ -182,20 +182,21 @@ public static class YamlEditorSupport {
     }
 
     public static bool TryFormatYaml(
-        string? yamlText, bool isEn, out string formatted, out YamlDiagnostic? error) {
+        string? yamlText, bool isEn, out string formatted, out YamlDiagnostic? error, CancellationToken ct = default) {
+        ct.ThrowIfCancellationRequested();
         var normalized = SubscriptionService.NormalizeEditorLineEndings(yamlText);
         if (string.IsNullOrWhiteSpace(normalized)) {
             formatted = "";
             error = null;
             return true;
         }
-        if (ValidateYaml(normalized, isEn, allowNonYamlSubscription: false) is { } diag) {
+        if (ValidateYaml(normalized, isEn, allowNonYamlSubscription: false, ct) is { } diag) {
             formatted = normalized;
             error = diag;
             return false;
         }
 
-        var lines = normalized.Split('\n');
+        var normSpan = normalized.AsSpan();
         var sb = new StringBuilder(normalized.Length + 64);
         // Stack of (OriginalIndent, CanonicalIndent)
         List<(int Orig, int Canon)> indentStack = new(16);
@@ -203,21 +204,41 @@ public static class YamlEditorSupport {
         var blockScalarParentOrigIndent = -1;
         var blockScalarContentOrigIndent = -1;
         var blockScalarCanonBaseIndent = 0;
+        var changed = false;
 
-        for (var i = 0; i < lines.Length; i++) {
-            if (i > 0) sb.Append('\n');
-            var rawLine = lines[i];
-            var trimmedEnd = rawLine.TrimEnd(' ', '\t');
-            if (trimmedEnd.Length == 0) continue;
+        var pos = 0;
+        var lineIndex = 0;
+        var hasMore = true;
+        while (hasMore) {
+            if ((lineIndex & 1023) == 0) ct.ThrowIfCancellationRequested();
+            var relNl = normSpan[pos..].IndexOf('\n');
+            ReadOnlySpan<char> rawLine;
+            if (relNl >= 0) {
+                rawLine = normSpan.Slice(pos, relNl);
+                pos += relNl + 1;
+            } else {
+                rawLine = normSpan[pos..];
+                hasMore = false;
+            }
+
+            if (lineIndex > 0) sb.Append('\n');
+            lineIndex++;
+
+            var trimmedEnd = rawLine.TrimEnd(" \t");
+            if (trimmedEnd.Length != rawLine.Length) changed = true;
+            if (trimmedEnd.IsEmpty) continue;
 
             var origIndent = CountLeadingIndent(trimmedEnd, out var contentStart);
+            var leading = trimmedEnd[..contentStart];
             var content = trimmedEnd[contentStart..];
 
             if (inBlockScalar) {
                 if (origIndent > blockScalarParentOrigIndent) {
                     if (blockScalarContentOrigIndent < 0) blockScalarContentOrigIndent = origIndent;
                     var extra = Math.Max(0, origIndent - blockScalarContentOrigIndent);
-                    sb.Append(' ', blockScalarCanonBaseIndent + extra);
+                    var outIndent = blockScalarCanonBaseIndent + extra;
+                    if (!IsExactSpaces(leading, outIndent)) changed = true;
+                    sb.Append(' ', outIndent);
                     sb.Append(content);
                     continue;
                 }
@@ -228,21 +249,24 @@ public static class YamlEditorSupport {
 
             if (content[0] == '#') {
                 var commentCanon = origIndent == 0 ? 0 : MapIndent(indentStack, origIndent, pushIfDeeper: false);
+                if (!IsExactSpaces(leading, commentCanon)) changed = true;
                 sb.Append(' ', commentCanon);
                 sb.Append(content);
                 continue;
             }
 
-            if (origIndent == 0 && (content is "---" or "..." || content.StartsWith("--- ", Ord) || content.StartsWith("... ", Ord))) {
+            if (origIndent == 0 && (content.SequenceEqual("---") || content.SequenceEqual("...")
+                || content.StartsWith("--- ", Ord) || content.StartsWith("... ", Ord))) {
                 indentStack.Clear();
                 sb.Append(content);
                 continue;
             }
 
             var canonIndent = MapIndent(indentStack, origIndent, pushIfDeeper: true);
-            var formattedContent = NormalizeLineSpacing(content, out var startsBlockScalar);
+            if (!IsExactSpaces(leading, canonIndent)) changed = true;
             sb.Append(' ', canonIndent);
-            sb.Append(formattedContent);
+            AppendNormalizedLineSpacing(sb, content, out var startsBlockScalar, out var lineChanged);
+            if (lineChanged) changed = true;
 
             if (startsBlockScalar) {
                 inBlockScalar = true;
@@ -252,8 +276,14 @@ public static class YamlEditorSupport {
             }
         }
 
+        if (!changed) {
+            formatted = normalized;
+            error = null;
+            return true;
+        }
+
         var candidate = sb.ToString();
-        if (ValidateYaml(candidate, isEn, allowNonYamlSubscription: false) != null) {
+        if (ValidateYaml(candidate, isEn, allowNonYamlSubscription: false, ct) != null) {
             // Formatting safety net: never return invalid YAML for a valid input
             formatted = normalized;
             error = null;
@@ -264,7 +294,10 @@ public static class YamlEditorSupport {
         return true;
     }
 
-    private static int CountLeadingIndent(string line, out int contentStart) {
+    private static bool IsExactSpaces(ReadOnlySpan<char> leading, int count) =>
+        leading.Length == count && !leading.Contains('\t');
+
+    private static int CountLeadingIndent(ReadOnlySpan<char> line, out int contentStart) {
         var col = 0;
         var i = 0;
         while (i < line.Length) {
@@ -294,44 +327,58 @@ public static class YamlEditorSupport {
         return 2;
     }
 
-    private static string NormalizeLineSpacing(string content, out bool startsBlockScalar) {
+    private static void AppendNormalizedLineSpacing(
+        StringBuilder sb, ReadOnlySpan<char> content, out bool startsBlockScalar, out bool lineChanged) {
         startsBlockScalar = false;
-        var span = content.AsSpan();
-        var sb = new StringBuilder(content.Length);
+        lineChanged = false;
         var pos = 0;
 
         // Normalize leading list dashes: "-   foo" -> "- foo"
-        while (pos < span.Length && span[pos] == '-' && (pos + 1 == span.Length || span[pos + 1] is ' ' or '\t')) {
+        while (pos < content.Length && content[pos] == '-' && (pos + 1 == content.Length || content[pos + 1] is ' ' or '\t')) {
             sb.Append('-');
             pos++;
-            var hadWs = false;
-            while (pos < span.Length && span[pos] is ' ' or '\t') { hadWs = true; pos++; }
-            if (hadWs && pos < span.Length) sb.Append(' ');
+            var wsStart = pos;
+            var hasTab = false;
+            while (pos < content.Length && content[pos] is ' ' or '\t') {
+                if (content[pos] == '\t') hasTab = true;
+                pos++;
+            }
+            var wsLen = pos - wsStart;
+            if (wsLen > 0 && pos < content.Length) {
+                sb.Append(' ');
+                if (wsLen != 1 || hasTab) lineChanged = true;
+            } else if (wsLen > 0) {
+                lineChanged = true;
+            }
         }
-        if (pos >= span.Length) return sb.ToString();
+        if (pos >= content.Length) return;
 
-        var rest = span[pos..];
+        var rest = content[pos..];
         if (rest[0] is '#' or '{' or '[') {
             sb.Append(rest);
-            return sb.ToString();
+            return;
         }
 
         if (TryFindBlockMappingColon(rest, 0, out var colonIdx)) {
             var keyPart = rest[..colonIdx].TrimEnd(" \t");
+            if (keyPart.Length != colonIdx) lineChanged = true;
             sb.Append(keyPart);
             sb.Append(':');
-            var after = rest[(colonIdx + 1)..].TrimStart(" \t");
+            var afterRaw = rest[(colonIdx + 1)..];
+            var after = afterRaw.TrimStart(" \t");
             if (!after.IsEmpty) {
+                if (afterRaw.Length != after.Length + 1 || afterRaw[0] != ' ') lineChanged = true;
                 sb.Append(' ');
                 sb.Append(after);
                 startsBlockScalar = IsBlockScalarHeader(after);
+            } else if (!afterRaw.IsEmpty) {
+                lineChanged = true;
             }
-            return sb.ToString();
+            return;
         }
 
         startsBlockScalar = IsBlockScalarHeader(rest);
         sb.Append(rest);
-        return sb.ToString();
     }
 
     private static bool IsBlockScalarHeader(ReadOnlySpan<char> value) {

@@ -82,7 +82,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
     private readonly TaskCompletionSource<bool> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Grid _rootGrid;
     private readonly TitleBar _titleBar;
-    private readonly Button _saveBtn, _jumpToErrorBtn;
+    private readonly Button _saveBtn, _jumpToErrorBtn, _formatBtn;
     private readonly TextBox _searchBox, _imeProxy;
     private readonly TextBlock _statusMeta, _measureTb;
     private readonly Canvas _gutterCanvas = new() { Width = 54, IsHitTestVisible = false }, _codeCanvas;
@@ -104,7 +104,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
 
     private nint _hwnd;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _caretTimer;
-    private CancellationTokenSource? _validationCts;
+    private CancellationTokenSource? _validationCts, _formatCts;
     private YamlDiagnostic? _activeDiag;
     private bool _ownerDisabled, _closing, _saving, _suppressBars, _suppressProxyText;
     private bool _imeComposing, _editorFocused, _windowActive = true, _caretBlinkOn = true, _dragging, _hadSelection, _xamlRootSub;
@@ -188,14 +188,14 @@ internal sealed partial class RawProfileEditorWindow : Window {
             if (e.Key == VK.Enter) FindNext(); else FocusEditor();
         };
         var findBtn = CreateActionButton("\uE721", T("Find", "查找"), out _, out _, out _); findBtn.Click += (_, _) => FindNext();
-        var formatBtn = CreateActionButton("\uE943", T("Format YAML", "格式化 YAML"), out _, out _, out _);
-        formatBtn.Click += (_, _) => FormatYamlDocument();
-        SetTip(formatBtn, T("Normalize YAML indentation to 2 spaces (Ctrl+Z to undo)", "将 YAML 缩进格式化为 2 空格（Ctrl+Z 可撤销）"));
+        _formatBtn = CreateActionButton("\uE943", T("Format YAML", "格式化 YAML"), out _, out _, out _);
+        _formatBtn.Click += (_, _) => _ = FormatYamlDocumentAsync();
+        SetTip(_formatBtn, T("Normalize YAML indentation to 2 spaces (Ctrl+Z to undo)", "将 YAML 缩进格式化为 2 空格（Ctrl+Z 可撤销）"));
         var pasteBtn = CreateActionButton("\uE77F", T("Paste", "粘贴"), out _, out _, out _);
         pasteBtn.Click += (_, _) => { _ = PasteFromClipboardAsync(); FocusEditor(); };
         SetTip(pasteBtn, T("Paste clipboard text at cursor", "在光标处粘贴剪贴板内容"));
         (_statusMeta = Txt("", 12, subtle: true)).Margin = new(4, 0, 0, 0); UpdateCursorStatus();
-        var searchRow = Cols("1*,Auto,Auto,Auto,Auto", 8, _searchBox, findBtn, formatBtn, pasteBtn, _statusMeta); searchRow.Margin = new(16, 4, 16, 10);
+        var searchRow = Cols("1*,Auto,Auto,Auto,Auto", 8, _searchBox, findBtn, _formatBtn, pasteBtn, _statusMeta); searchRow.Margin = new(16, 4, 16, 10);
         _gutterErrBg = new() {
             Width = 54, Height = RowHeight, Background = _errLineBgBrush,
             IsHitTestVisible = false, Visibility = Collapsed
@@ -414,7 +414,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
     }
     private void OnAppWindowClosing(AppWindow s, AppWindowClosingEventArgs e) { if (_saving) e.Cancel = true; else StopAndRestoreOwner(); }
     private void StopAndRestoreOwner() {
-        (_closing, _imeComposing) = (true, false); _caretTimer?.Stop(); CancelValidation();
+        (_closing, _imeComposing) = (true, false); _caretTimer?.Stop(); CancelValidation(); CancelFormat();
         if (!_ownerDisabled || _ownerHwnd == 0) return;
         _ownerDisabled = false; W32.EnableWindow(_ownerHwnd, true);
         if (W32.IsWindowVisible(_ownerHwnd)) W32.SetForegroundWindow(_ownerHwnd);
@@ -740,6 +740,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
     private void UndoOrRedo(bool redo) {
         if (_saving || _closing) return;
         var (src, dst) = redo ? (_redo, _undo) : (_undo, _redo); if (src.Count == 0) return;
+        CancelFormat();
         var patch = src[^1]; src.RemoveAt(src.Count - 1);
         var cur = new string[patch.NewCount]; _lines.CopyTo(patch.At, cur, 0, patch.NewCount);
         PushPatch(dst, new(patch.At, patch.OldLines.Length, cur, _cursor, _maxCols));
@@ -752,6 +753,7 @@ internal sealed partial class RawProfileEditorWindow : Window {
     }
     private void ReplaceRange((int Line, int Char) s0, (int Line, int Char) s1, string text) {
         if (_saving || _closing) return;
+        CancelFormat();
         var prevCursor = _cursor; var oldCount = s1.Line - s0.Line + 1;
         var oldLines = new string[oldCount]; var mayShrink = false;
         for (var i = 0; i < oldCount; i++) {
@@ -819,6 +821,13 @@ internal sealed partial class RawProfileEditorWindow : Window {
     }
     private void CancelValidation() {
         var prev = Interlocked.Exchange(ref _validationCts, null);
+        if (prev == null) return;
+        TryIgnore(prev.Cancel);
+        TryIgnore(prev.Dispose);
+    }
+
+    private void CancelFormat() {
+        var prev = Interlocked.Exchange(ref _formatCts, null);
         if (prev == null) return;
         TryIgnore(prev.Cancel);
         TryIgnore(prev.Dispose);
@@ -922,22 +931,43 @@ internal sealed partial class RawProfileEditorWindow : Window {
         FocusEditor();
     }
 
-    private void FormatYamlDocument() {
-        if (_saving || _closing) return;
-        var raw = ReadNormalizedText();
-        if (!YamlEditorSupport.TryFormatYaml(raw, _isEn, out var formatted, out var err)) {
-            if (err.HasValue) ApplyDiagnostic(err);
-            return;
+    private async Task FormatYamlDocumentAsync() {
+        if (_saving || _closing || !_formatBtn.IsEnabled) return;
+        CancelFormat();
+        var cts = new CancellationTokenSource();
+        _formatCts = cts;
+        var ct = cts.Token;
+        var version = _docVersion;
+        var lineCopy = _lines.ToArray();
+        _formatBtn.IsEnabled = false;
+        try {
+            var (ok, raw, formatted, err) = await Task.Run(() => {
+                ct.ThrowIfCancellationRequested();
+                var joined = string.Join('\n', lineCopy);
+                var success = YamlEditorSupport.TryFormatYaml(joined, _isEn, out var output, out var diag, ct);
+                return (success, joined, output, diag);
+            }, ct);
+            if (_closing || _saving || ct.IsCancellationRequested || version != _docVersion) return;
+            if (!ok) {
+                if (err.HasValue) ApplyDiagnostic(err);
+                return;
+            }
+            if (!string.Equals(raw, formatted, StringComparison.Ordinal))
+                ReplaceRange((0, 0), (_lines.Count - 1, _lines[^1].Length), formatted);
+            else
+                ApplyDiagnostic(null);
+            FocusEditor();
+        } catch (OperationCanceledException) {
+        } finally {
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _formatCts, null, cts), cts))
+                TryIgnore(cts.Dispose);
+            if (!_closing) _formatBtn.IsEnabled = true;
         }
-        if (!string.Equals(raw, formatted, StringComparison.Ordinal))
-            ReplaceRange((0, 0), (_lines.Count - 1, _lines[^1].Length), formatted);
-        else
-            ApplyDiagnostic(null);
-        FocusEditor();
     }
 
     private async Task SaveAsync() {
         if (_saving || _closing) return;
+        CancelFormat();
         (_saving, _saveBtn.IsEnabled, _errorBar.IsOpen, _errorBar.Visibility) = (true, false, false, Collapsed);
         YamlDiagnostic? err = null;
         try { err = await _onSaveAsync(ReadNormalizedText()); } catch (Exception ex) {

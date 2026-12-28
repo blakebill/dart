@@ -280,7 +280,6 @@ public sealed partial class DartController {
                 }
             }));
             if (await CA(infoTask) is { } info) {
-                _runtime.SetCapabilities(FletchCapabilities.FromInfo(info));
                 (geoBk, fgdGs, fgdGi) = (info.GeodataBackend, info.FgdGeositeCategories, info.FgdGeoipCategories);
                 (geoDeg, geoDegRules, geoDegDns) = (info.GeodataDegraded, info.GeodataDegradedRules, info.GeodataDegradedDnsPolicies);
                 if (string.IsNullOrEmpty(ver) && !string.IsNullOrEmpty(info.Version)) ver = info.Version;

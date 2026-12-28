@@ -437,7 +437,7 @@ public sealed partial class SettingsView : ShellPageBase {
             refreshLanBtn.IsEnabled = false;
             try {
                 var found = await Task.Run(LanAddressService.GetLocalLanAddresses);
-                if (seq != _lanLoadSeq || !IsPageActive) return;
+                if (seq != _lanLoadSeq) return;
                 cachedLanEntries = found;
                 var cur = Ctrl.Store.GetSettings();
                 SyncAllowLanLabels(cur.Language == "en", cur);

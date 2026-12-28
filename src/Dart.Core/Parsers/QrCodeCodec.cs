@@ -204,25 +204,21 @@ public static class QrCodeCodec {
         if (TryDecodeSource(reader, source, out text)) return true;
 
         if (invertInPlace) {
-            InvertSpan(luminance.AsSpan(0, pixelCount));
+            var span = luminance.AsSpan(0, pixelCount);
+            InvertLuminance(span, span);
             return TryDecodeSource(reader, new RawLuminanceSource(luminance, width, height), out text);
         }
 
         var inverted = ArrayPool<byte>.Shared.Rent(pixelCount);
         try {
-            InvertCopy(luminance.AsSpan(0, pixelCount), inverted.AsSpan(0, pixelCount));
+            InvertLuminance(luminance.AsSpan(0, pixelCount), inverted.AsSpan(0, pixelCount));
             return TryDecodeSource(reader, new RawLuminanceSource(inverted, width, height), out text);
         } finally {
             ArrayPool<byte>.Shared.Return(inverted);
         }
     }
 
-    private static void InvertSpan(Span<byte> data) {
-        for (var i = 0; i < data.Length; i++)
-            data[i] = (byte)(255 - data[i]);
-    }
-
-    private static void InvertCopy(ReadOnlySpan<byte> src, Span<byte> dst) {
+    private static void InvertLuminance(ReadOnlySpan<byte> src, Span<byte> dst) {
         for (var i = 0; i < src.Length; i++)
             dst[i] = (byte)(255 - src[i]);
     }
@@ -275,7 +271,7 @@ public static class QrCodeCodec {
         public override LuminanceSource invert() {
             var pixelCount = Width * Height;
             var inverted = new byte[pixelCount];
-            InvertCopy(_luminances.AsSpan(0, pixelCount), inverted);
+            InvertLuminance(_luminances.AsSpan(0, pixelCount), inverted);
             return new RawLuminanceSource(inverted, Width, Height);
         }
 

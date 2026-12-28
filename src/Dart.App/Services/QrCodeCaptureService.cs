@@ -294,6 +294,8 @@ internal static partial class QrCodeCaptureService {
                 ? BitBlt(memDc, 0, 0, destWidth, destHeight, screenDc, bounds.Left, bounds.Top, SrcCopy | CaptureBlt)
                 : StretchBltHalftone(memDc, destWidth, destHeight, screenDc, bounds.Left, bounds.Top, srcWidth, srcHeight);
             if (!bltOk) return false;
+            SelectObject(memDc, oldObj);
+            oldObj = 0;
 
             var bmi = new BITMAPINFO {
                 bmiHeader = new BITMAPINFOHEADER {

@@ -1251,6 +1251,27 @@ public static partial class CoreConfigBuilder {
                 hasGeoData ? [.. BaseFakeIpFilters, "geosite:private", "geosite:cn"] : BaseFakeIpFilters));
         }
 
+        List<string>? localPol = null, defaultNs = null, proxyServerNs = null, directNs = null;
+        string[]? fallbackCidrs = null;
+        if (!s.EnableDnsOverride) {
+            var hasPriv = privNodeRes.Count > 0 || privFilterDoms.Count > 0;
+            localPol = WithSys(domTagged, baseDir, hasPriv);
+            HashSet<string> remNodes = new(nodeDoms, CiCmp);
+            List<string> customDoms = [.. activeNodes.Where(static n => !string.IsNullOrEmpty(n.CustomNodeId))
+                .Select(static n => NormDomain(n.Server)).OfType<string>()
+                .Where(d => !remNodes.Contains(d) && !staticIpDoms.Contains(d) && !privHostSet.Contains(d)).Distinct(CiCmp)];
+            defaultNs = DistinctTrim(profDef.Where(IsPureIpDns).Concat(baseDom));
+            var privPs = hasProxyProviders && privNodeRes.Count > 0;
+            proxyServerNs = privPs ? privNodeRes : fastDom;
+            if (privPs && customDoms.Count > 0) AddChunked(psPol, customDoms, domTagged, false);
+            directNs = WithSys(fastDom, baseDom, hasPriv);
+            if (hasGeoData) {
+                tmPol.Set("geosite:cn,private", localPol, false);
+                tmPol.Set("geosite:gfw,geolocation-!cn", remRes, false);
+            }
+            fallbackCidrs = ["240.0.0.0/4", "0.0.0.0/32"];
+        }
+
         if (jsonWriter != null) {
             static void WriteJsonSeq(Utf8JsonWriter jw, string key, IEnumerable<string> items) {
                 jw.WriteStartArray(key);
@@ -1289,33 +1310,20 @@ public static partial class CoreConfigBuilder {
                     jsonWriter.WriteEndObject();
                 }
                 WriteJsonSeq(jsonWriter, "nameserver", remRes);
+            } else {
+                WriteJsonSeq(jsonWriter, "default-nameserver", defaultNs!);
+                WriteJsonSeq(jsonWriter, "proxy-server-nameserver", proxyServerNs!);
+                WriteJsonSeqMap(jsonWriter, "proxy-server-nameserver-policy", psPol);
+                WriteJsonSeq(jsonWriter, "direct-nameserver", directNs!);
+                WriteJsonSeqMap(jsonWriter, "nameserver-policy", tmPol);
+                WriteJsonSeq(jsonWriter, "nameserver", localPol!);
+                WriteJsonSeq(jsonWriter, "fallback", remRes);
+                jsonWriter.WriteStartObject("fallback-filter");
+                jsonWriter.WriteBoolean("geoip", hasGeoData);
+                if (hasGeoData) jsonWriter.WriteString("geoip-code", "CN");
+                WriteJsonSeq(jsonWriter, "ipcidr", fallbackCidrs!);
                 jsonWriter.WriteEndObject();
-                return (psPol, tmPol);
             }
-            var hasPrivJ = privNodeRes.Count > 0 || privFilterDoms.Count > 0;
-            var localPolJ = WithSys(domTagged, baseDir, hasPrivJ);
-            HashSet<string> remNodesJ = new(nodeDoms, CiCmp);
-            List<string> customDomsJ = [.. activeNodes.Where(static n => !string.IsNullOrEmpty(n.CustomNodeId))
-                .Select(static n => NormDomain(n.Server)).OfType<string>()
-                .Where(d => !remNodesJ.Contains(d) && !staticIpDoms.Contains(d) && !privHostSet.Contains(d)).Distinct(CiCmp)];
-            WriteJsonSeq(jsonWriter, "default-nameserver", DistinctTrim(profDef.Where(IsPureIpDns).Concat(baseDom)));
-            var privPsJ = hasProxyProviders && privNodeRes.Count > 0;
-            WriteJsonSeq(jsonWriter, "proxy-server-nameserver", privPsJ ? privNodeRes : fastDom);
-            if (privPsJ && customDomsJ.Count > 0) AddChunked(psPol, customDomsJ, domTagged, false);
-            WriteJsonSeqMap(jsonWriter, "proxy-server-nameserver-policy", psPol);
-            WriteJsonSeq(jsonWriter, "direct-nameserver", WithSys(fastDom, baseDom, hasPrivJ));
-            if (hasGeoData) {
-                tmPol.Set("geosite:cn,private", localPolJ, false);
-                tmPol.Set("geosite:gfw,geolocation-!cn", remRes, false);
-            }
-            WriteJsonSeqMap(jsonWriter, "nameserver-policy", tmPol);
-            WriteJsonSeq(jsonWriter, "nameserver", localPolJ);
-            WriteJsonSeq(jsonWriter, "fallback", remRes);
-            jsonWriter.WriteStartObject("fallback-filter");
-            jsonWriter.WriteBoolean("geoip", hasGeoData);
-            if (hasGeoData) jsonWriter.WriteString("geoip-code", "CN");
-            WriteJsonSeq(jsonWriter, "ipcidr", ["240.0.0.0/4", "0.0.0.0/32"]);
-            jsonWriter.WriteEndObject();
             jsonWriter.WriteEndObject();
             return (psPol, tmPol);
         }
@@ -1338,29 +1346,17 @@ public static partial class CoreConfigBuilder {
             dw.Seq("nameserver", remRes);
             return (psPol, tmPol);
         }
-        var hasPriv = privNodeRes.Count > 0 || privFilterDoms.Count > 0;
-        var localPol = WithSys(domTagged, baseDir, hasPriv);
-        HashSet<string> remNodes = new(nodeDoms, CiCmp);
-        List<string> customDoms = [.. activeNodes.Where(static n => !string.IsNullOrEmpty(n.CustomNodeId))
-            .Select(static n => NormDomain(n.Server)).OfType<string>()
-            .Where(d => !remNodes.Contains(d) && !staticIpDoms.Contains(d) && !privHostSet.Contains(d)).Distinct(CiCmp)];
-        dw.Seq("default-nameserver", DistinctTrim(profDef.Where(IsPureIpDns).Concat(baseDom)));
-        var privPs = hasProxyProviders && privNodeRes.Count > 0;
-        dw.Seq("proxy-server-nameserver", privPs ? privNodeRes : fastDom);
-        if (privPs && customDoms.Count > 0) AddChunked(psPol, customDoms, domTagged, false);
+        dw.Seq("default-nameserver", defaultNs!);
+        dw.Seq("proxy-server-nameserver", proxyServerNs!);
         dw.SeqMap("proxy-server-nameserver-policy", psPol);
-        dw.Seq("direct-nameserver", WithSys(fastDom, baseDom, hasPriv));
-        if (hasGeoData) {
-            tmPol.Set("geosite:cn,private", localPol, false);
-            tmPol.Set("geosite:gfw,geolocation-!cn", remRes, false);
-        }
+        dw.Seq("direct-nameserver", directNs!);
         dw.SeqMap("nameserver-policy", tmPol);
-        dw.Seq("nameserver", localPol);
+        dw.Seq("nameserver", localPol!);
         dw.Seq("fallback", remRes);
         var ff = dw.Sub("fallback-filter");
         ff.Prop("geoip", hasGeoData);
         if (hasGeoData) ff.Prop("geoip-code", "CN");
-        ff.Seq("ipcidr", ["240.0.0.0/4", "0.0.0.0/32"]);
+        ff.Seq("ipcidr", fallbackCidrs!);
         return (psPol, tmPol);
     }
 

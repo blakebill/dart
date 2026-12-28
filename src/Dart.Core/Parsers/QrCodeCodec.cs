@@ -31,6 +31,11 @@ public static class QrCodeCodec {
         [DecodeHintType.CHARACTER_SET] = "UTF-8"
     };
 
+    private static readonly Dictionary<DecodeHintType, object> PureDecodeHints = new() {
+        [DecodeHintType.PURE_BARCODE] = true,
+        [DecodeHintType.CHARACTER_SET] = "UTF-8"
+    };
+
     internal static bool IsPixelCountWithinLimit(long width, long height, long maxPixelCount = MaxDecodePixelCount) {
         if (width <= 0 || height <= 0 || maxPixelCount <= 0) return false;
         if (width > int.MaxValue || height > int.MaxValue) return false;
@@ -225,6 +230,7 @@ public static class QrCodeCodec {
     private static bool TryDecodeSource(QRCodeReader reader, LuminanceSource source, out string text) {
         var hybrid = new BinaryBitmap(new HybridBinarizer(source));
         if (TryDecodeBitmap(reader, hybrid, FastDecodeHints, out text)) return true;
+        if (TryDecodeBitmap(reader, hybrid, PureDecodeHints, out text)) return true;
         if (TryDecodeBitmap(reader, hybrid, HardDecodeHints, out text)) return true;
         if (TryDecodeBitmap(reader, new BinaryBitmap(new GlobalHistogramBinarizer(source)), HardDecodeHints, out text)) return true;
         return false;

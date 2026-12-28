@@ -50,7 +50,7 @@ public static partial class AppConstants {
     public const int MaxAutoUpdateMinutes = 365 * 24 * 60;
     public const string CustomOnlyProfileId = "__custom__";
 
-    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.3.0";
+    public static string AppVersion { get; } = NormalizeVersionString(DartBuildInfo.Version) ?? "3.4.0";
     public static readonly string[] ReservedGroupNames =
         [ProxyGroup, AutoGroup, SmartGroup, FallbackGroup, "direct", "DIRECT", "REJECT", "REJECT-DROP", GlobalGroup];
     public static readonly string[] ReservedNodeNames = [.. ReservedGroupNames, "PASS", "COMPATIBLE"];

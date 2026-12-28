@@ -15,6 +15,37 @@ public static class ReleaseNotesCatalog {
         new(v, $"Dart Network Control v{v} 更新说明", $"What's New in Dart Network Control v{v}", subZh, subEn, sections);
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
+        Entry("3.4.0",
+            "新增二维码扫码导入与生成、全局及单配置覆写、编辑器彩色高亮与一键排版，托盘就能快选节点，超多节点秒开不卡顿。",
+            "Import or share via QR codes, customize profiles with overrides, edit YAML with color highlighting " +
+            "and one-click formatting, switch nodes from the tray, and open huge profiles smoothly.",
+            Sec("\uED14", "二维码导入分享与配置覆写", "QR Code Import, Sharing & Profile Overrides",
+                ("扫码导入与生成二维码：添加节点或订阅时可以直接识别屏幕上的二维码或选择本地图片，" +
+                 "也能把现有节点一键生成二维码方便手机扫码。",
+                 "Scan screen or image QR codes & share nodes: import nodes or subscriptions directly by scanning a QR code " +
+                 "on your screen or from an image file, and generate QR codes for your nodes to scan on mobile."),
+                ("全局与单独配置覆写：不用改动原订阅文件，就能给所有订阅或某一个订阅单独追加自己的节点、" +
+                 "策略组、分流规则与 DNS 设置，订阅自动更新也不会把你的改动冲掉。",
+                 "Global & per-profile overrides: add your own nodes, groups, rules, or DNS settings across all profiles " +
+                 "or to a single profile without touching the original file, keeping your customizations intact on updates.")),
+            Sec("\uE943", "配置编辑器升级与托盘快捷操作", "Upgraded Config Editor & Quicker Tray Controls",
+                ("配置编辑器彩色高亮与一键排版：内置编辑器支持语法颜色区分、实时标出写错的位置并一键跳转，" +
+                 "还能一键整齐排版（按 Ctrl+Z 随时撤销）。",
+                 "Color-highlighted editor with one-click formatting: the built-in YAML editor highlights syntax in color, " +
+                 "pinpoints errors as you type with quick jump-to-line, and tidies indentation in one click (Ctrl+Z to undo)."),
+                ("右下角托盘更好用，导航更清爽：右键托盘图标就能直接切换节点和策略组、一键复制终端代理命令；" +
+                 "左侧菜单精简合并，运行日志也支持一键导出自动抹掉密码的日志文件。",
+                 "Handier tray menu & cleaner navigation: switch nodes or policy groups and copy terminal proxy commands " +
+                 "right from the tray icon, browse a tidier sidebar, and export logs with passwords automatically removed.")),
+            Sec("\uE945", "大订阅秒开不卡，记住最大化与贴边窗口", "Snappy Large Profiles & Accurate Window Memory",
+                ("几百个节点、几万条规则一样流畅：大幅加快大订阅的切换、搜索、连接数统计和后台自动更新速度，" +
+                 "右键托盘和打开网络设置也不再卡手。",
+                 "Smooth even with hundreds of nodes and tens of thousands of rules: switching large profiles, searching rules, " +
+                 "refreshing connection counts, and opening the tray menu or network settings now respond right away."),
+                ("窗口最大化与分屏位置记得准：修复最大化或贴靠屏幕边缘关闭软件后，下次打开又缩回最小窗口的问题，" +
+                 "高分屏缩放下窗口大小也保持稳定。",
+                 "Remembers maximized and snapped windows properly: reopening Dart after closing it maximized or snapped " +
+                 "to a screen edge now restores your layout instead of shrinking back to the minimum width."))),
         Entry("3.3.0",
             "支持命令行与 AI 助手帮忙查网络，流量图样式更新，挂后台更省内存，窗口缩放更顺手。",
             "Check your network via command line or AI assistants, view a refreshed traffic chart, " +

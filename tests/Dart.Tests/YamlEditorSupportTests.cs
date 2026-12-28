@@ -153,6 +153,147 @@ public sealed class YamlEditorSupportTests : IDisposable
     }
 
     [Fact]
+    public void TryFormatYaml_PreservesBlockScalarsDocMarkersFlowCollectionsAndNestedLists()
+    {
+        const string input =
+            "---\r\n" +
+            "# Root comment\r\n" +
+            "mixed-port :   7890   \r\n" +
+            "script:   |-\r\n" +
+            "    line1\r\n" +
+            "      indented\r\n" +
+            "    \r\n" +
+            "    line2   \r\n" +
+            "proxies:\r\n" +
+            "    # Nested comment\r\n" +
+            "    -   { name: \"HK-01\", port: 443 }\r\n" +
+            "    -   name :   \"JP-01\"\r\n" +
+            "        \"custom:key\"  :   value\r\n" +
+            "matrix:\r\n" +
+            "    -   -   item1\r\n" +
+            "...\r\n";
+
+        const string expected =
+            "---\n" +
+            "# Root comment\n" +
+            "mixed-port: 7890\n" +
+            "script: |-\n" +
+            "  line1\n" +
+            "    indented\n" +
+            "\n" +
+            "  line2\n" +
+            "proxies:\n" +
+            "  # Nested comment\n" +
+            "  - { name: \"HK-01\", port: 443 }\n" +
+            "  - name: \"JP-01\"\n" +
+            "    \"custom:key\": value\n" +
+            "matrix:\n" +
+            "  - - item1\n" +
+            "...\n";
+
+        var ok = YamlEditorSupport.TryFormatYaml(input, isEn: true, out var formatted, out var err);
+        Assert.True(ok);
+        Assert.Null(err);
+        Assert.Equal(expected, formatted);
+        Assert.Null(YamlEditorSupport.ValidateYaml(formatted, isEn: true));
+
+        // Empty/whitespace input returns empty string
+        Assert.True(YamlEditorSupport.TryFormatYaml("   \r\n\t ", isEn: true, out var emptyOut, out var emptyErr));
+        Assert.Equal("", emptyOut);
+        Assert.Null(emptyErr);
+
+        // Non-YAML share link subscription with YAML-invalid syntax is rejected (allowNonYamlSubscription: false)
+        const string shareLink = "vless://11111111-2222-3333-4444-555555555555@jp.example.com:443?security=tls#JP\n: [not-yaml\n";
+        Assert.True(SubscriptionService.IsNonYamlSubscriptionContent(shareLink));
+        Assert.Null(YamlEditorSupport.ValidateYaml(shareLink, isEn: true, allowNonYamlSubscription: true));
+        Assert.False(YamlEditorSupport.TryFormatYaml(shareLink, isEn: true, out var shareOut, out var shareErr));
+        Assert.NotNull(shareErr);
+        Assert.Equal(shareLink, shareOut);
+    }
+
+    [Fact]
+    public void TryFormatYaml_UnchangedCleanYamlReturnsNormalizedInputDirectly()
+    {
+        const string cleanYaml =
+            "# Top comment\n" +
+            "mixed-port: 7890\n" +
+            "dns:\n" +
+            "  # DNS comment\n" +
+            "  enable: true\n" +
+            "  nameserver:\n" +
+            "    - https://dns.google/dns-query\n" +
+            "    - 223.5.5.5\n" +
+            "script: |-\n" +
+            "  line1\n" +
+            "    line2\n";
+
+        var ok = YamlEditorSupport.TryFormatYaml(cleanYaml, isEn: true, out var formatted, out var err);
+        Assert.True(ok);
+        Assert.Null(err);
+        Assert.True(ReferenceEquals(cleanYaml, formatted));
+
+        // Formatting dirty YAML then re-formatting the output is idempotent and short-circuits on the second pass
+        const string messyYaml = "mixed-port:   7890  \ndns:\n    enable:   true\n";
+        Assert.True(YamlEditorSupport.TryFormatYaml(messyYaml, isEn: true, out var firstPass, out _));
+        Assert.NotEqual(messyYaml, firstPass);
+        Assert.True(YamlEditorSupport.TryFormatYaml(firstPass, isEn: true, out var secondPass, out _));
+        Assert.True(ReferenceEquals(firstPass, secondPass));
+    }
+
+    [Fact]
+    public void TryFormatYaml_ThrowsOperationCanceledExceptionWhenCancelled()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() =>
+            YamlEditorSupport.TryFormatYaml("mixed-port: 7890\n", isEn: true, out _, out _, cts.Token));
+
+        var largeSb = new StringBuilder();
+        largeSb.AppendLine("proxies:");
+        for (var i = 0; i < 2500; i++)
+        {
+            largeSb.Append("  - name: node-").Append(i).Append('\n');
+        }
+
+        Assert.Throws<OperationCanceledException>(() =>
+            YamlEditorSupport.TryFormatYaml(largeSb.ToString(), isEn: true, out _, out _, cts.Token));
+    }
+
+    [Fact]
+    public void TryFormatYaml_LargeDocumentShortCircuitsCleanInputWithLowerAllocations()
+    {
+        var messySb = new StringBuilder(256 * 1024);
+        messySb.Append("proxies:\n");
+        for (var i = 0; i < 1500; i++)
+        {
+            messySb.Append("    -   name:   \"node-").Append(i).Append("\"  \n");
+            messySb.Append("        type:   socks5\n");
+            messySb.Append("        server:   10.0.0.").Append(i % 255).Append('\n');
+            messySb.Append("        port:   1080\n");
+        }
+        var messyYaml = messySb.ToString();
+
+        // Warmup & obtain clean formatted version
+        Assert.True(YamlEditorSupport.TryFormatYaml(messyYaml, isEn: true, out var cleanYaml, out var err));
+        Assert.Null(err);
+        Assert.True(YamlEditorSupport.TryFormatYaml(cleanYaml, isEn: true, out var warmupClean, out _));
+        Assert.True(ReferenceEquals(cleanYaml, warmupClean));
+
+        var messyBefore = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(YamlEditorSupport.TryFormatYaml(messyYaml, isEn: true, out var formattedAgain, out _));
+        var messyAlloc = GC.GetAllocatedBytesForCurrentThread() - messyBefore;
+
+        var cleanBefore = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(YamlEditorSupport.TryFormatYaml(cleanYaml, isEn: true, out var cleanAgain, out _));
+        var cleanAlloc = GC.GetAllocatedBytesForCurrentThread() - cleanBefore;
+
+        Assert.Equal(cleanYaml, formattedAgain);
+        Assert.True(ReferenceEquals(cleanYaml, cleanAgain));
+        Assert.True(cleanAlloc < messyAlloc, $"Expected clean YAML allocations ({cleanAlloc} B) to be less than messy YAML allocations ({messyAlloc} B).");
+    }
+
+    [Fact]
     public void ClashYamlParser_And_SubscriptionService_SurfaceYamlSyntaxErrorWithLineAndColumn()
     {
         const string brokenYaml = """

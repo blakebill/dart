@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
@@ -140,9 +141,12 @@ public sealed class ProfileActivationService : MutationServiceBase {
 
     public BuiltCoreConfig BuildConfigCore(
         HydratedSubscription prof, AppSettings s, string? selectedNode,
-        IReadOnlyList<LocalRuleRecord> localRules, IReadOnlyList<HydratedCustomRuleSet> enabledRuleSets) {
+        IReadOnlyList<LocalRuleRecord> localRules, IReadOnlyList<HydratedCustomRuleSet> enabledRuleSets,
+        JsonDocument? preParsedGlobalMergeDoc = null, JsonDocument? preParsedProfileOverrideDoc = null,
+        bool strictReferenceValidation = false) {
         var (effectiveProf, mergeOverlay) = Ccb.ApplyProfileMergeLayers(
-            prof, s.GlobalProfileMergeYaml, prof.OverrideYaml, EqIc(s.Language, "en"));
+            prof, s.GlobalProfileMergeYaml, prof.OverrideYaml, EqIc(s.Language, "en"),
+            strictReferenceValidation, preParsedGlobalMergeDoc, preParsedProfileOverrideDoc);
         var hasGeo = _core.EnsureAndCheckGeoData();
         if (s.BlockQuic && !hasGeo) Log("BlockQuic skipped because GeoData (fletch.fgd) is missing.");
         var extra = new List<string>(LocalRulesEngine.BuildRuleLines(localRules));
@@ -179,7 +183,9 @@ public sealed class ProfileActivationService : MutationServiceBase {
             HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
             string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
             bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
-            CancellationToken ct = default, bool clearActiveSub = false) {
+            CancellationToken ct = default, bool clearActiveSub = false,
+            JsonDocument? preParsedGlobalMergeDoc = null, JsonDocument? preParsedProfileOverrideDoc = null,
+            bool strictReferenceValidation = false) {
         var buildSnap = _store.CaptureConfigBuildSnapshot(
             candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride, useExplicitPin, clearActiveSub);
         var prof = BuildEffectiveProfile(buildSnap.ActiveSub, buildSnap.EnabledCustomNodes)
@@ -190,7 +196,8 @@ public sealed class ProfileActivationService : MutationServiceBase {
         if (miss.Count > 0)
             throw new FileNotFoundException($"Profile references missing local proxy-provider file(s): {string.Join(", ", miss)}");
         var (s, sel, pin) = (buildSnap.Settings, buildSnap.SelectedNode ?? AutoGroup, buildSnap.NodeOverride);
-        var built = BuildConfigCore(prof, s, sel, buildSnap.LocalRules, buildSnap.EnabledCustomRuleSets);
+        var built = BuildConfigCore(prof, s, sel, buildSnap.LocalRules, buildSnap.EnabledCustomRuleSets,
+            preParsedGlobalMergeDoc, preParsedProfileOverrideDoc, strictReferenceValidation);
         var rawSnap = ConfigInputSnapshot.Create(
             prof.Id, prof.ConfigHash, prof.FallbackNodes, buildSnap.Stamp.CustomNodesVersion, buildSnap.LocalRulesRevision,
             buildSnap.EnabledRuleSetStamps, s, sel, pin, profileOverrideYaml: prof.OverrideYaml, capabilities: _runtime.Capabilities);
@@ -233,10 +240,13 @@ public sealed class ProfileActivationService : MutationServiceBase {
         HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
         string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
         bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
-        CancellationToken ct = default, bool clearActiveSub = false) {
+        CancellationToken ct = default, bool clearActiveSub = false,
+        JsonDocument? preParsedGlobalMergeDoc = null, JsonDocument? preParsedProfileOverrideDoc = null,
+        bool strictReferenceValidation = false) {
         var (prof, built, snap) = await CA(BuildPreparedCandidateConfigAsync(
             candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride,
-            useExplicitPin, validateWithCore, isPreCommitCandidate, ct, clearActiveSub));
+            useExplicitPin, validateWithCore, isPreCommitCandidate, ct, clearActiveSub,
+            preParsedGlobalMergeDoc, preParsedProfileOverrideDoc, strictReferenceValidation));
         return new(prof, snap.SettingsSnapshot, built, snap, candidatePinOverride, useExplicitPin);
     }
 

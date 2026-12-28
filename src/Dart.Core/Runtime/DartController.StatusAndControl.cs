@@ -128,10 +128,16 @@ public sealed partial class DartController {
         HydratedSubscription? candidateActiveSub, AppSettings? candidateSettings = null,
         string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
         bool useExplicitPin = false, bool validateWithCore = false, bool isPreCommitCandidate = false,
-        CancellationToken ct = default) =>
+        CancellationToken ct = default,
+        System.Text.Json.JsonDocument? preParsedGlobalMergeDoc = null,
+        System.Text.Json.JsonDocument? preParsedProfileOverrideDoc = null,
+        bool strictReferenceValidation = false) =>
         _activation.BuildPreparedApplyAsync(
             candidateActiveSub, candidateSettings, candidateSelectedNode, candidatePinOverride,
-            useExplicitPin, validateWithCore, isPreCommitCandidate, ct);
+            useExplicitPin, validateWithCore, isPreCommitCandidate, ct,
+            preParsedGlobalMergeDoc: preParsedGlobalMergeDoc,
+            preParsedProfileOverrideDoc: preParsedProfileOverrideDoc,
+            strictReferenceValidation: strictReferenceValidation);
     private Task<PreparedKernelApply> BuildPreparedConfigAsync(CancellationToken ct) =>
         _activation.BuildPreparedConfigAsync(ct);
 

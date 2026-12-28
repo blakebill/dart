@@ -101,12 +101,13 @@ public sealed partial class DartController {
         return HasText(meta?.OverrideYaml) ? meta!.OverrideYaml! : Ccb.BuildProfileOverrideTemplate(IsEn, isGlobal: false);
     }
 
-    public Task SaveGlobalProfileMergeYamlAsync(string rawYaml, CancellationToken ct = default) {
-        var normalized = Ccb.ValidateProfileMergeYaml(rawYaml, IsEn);
+    public async Task SaveGlobalProfileMergeYamlAsync(string rawYaml, CancellationToken ct = default) {
+        var (normalized, preParsedGlobalDoc) = Ccb.ParseAndValidateProfileMergeYaml(rawYaml, IsEn);
+        using var globalDoc = preParsedGlobalDoc;
         var preCheck = Cfg.Clone();
         preCheck.GlobalProfileMergeYaml = normalized;
         try { AppStore.ValidateSettingsCandidate(preCheck); } catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
-        return RunLifecycleAsync(async opCt => {
+        await CA(RunLifecycleAsync(async opCt => {
             var prevS = Cfg;
             var candSettings = prevS.Clone();
             candSettings.GlobalProfileMergeYaml = normalized;
@@ -115,16 +116,15 @@ public sealed partial class DartController {
             PreparedKernelApply? prepCand = null;
             string candidateYaml;
             if (GetEffectiveActiveProfileId() != null) {
-                var effProf = GetEffectiveActiveProfile();
-                if (effProf != null)
-                    _ = Ccb.ApplyProfileMergeLayers(effProf, normalized, effProf.OverrideYaml, IsEn, strictReferenceValidation: true);
                 prepCand = await CA(BuildPreparedApplyAsync(
-                    null, candSettings, validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt));
+                    null, candSettings, validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt,
+                    preParsedGlobalMergeDoc: globalDoc, strictReferenceValidation: true));
                 candidateYaml = prepCand.Built.Yaml;
             } else {
                 var synthetic = CreateSyntheticMainConfigValidationProfile();
-                _ = Ccb.ApplyProfileMergeLayers(synthetic, normalized, null, IsEn, strictReferenceValidation: true);
-                candidateYaml = _activation.BuildConfigCore(synthetic, candSettings, null, [], []).Yaml;
+                candidateYaml = _activation.BuildConfigCore(
+                    synthetic, candSettings, null, [], [],
+                    preParsedGlobalMergeDoc: globalDoc, strictReferenceValidation: true).Yaml;
                 if (Core.ResolveBinaryPath() != null) {
                     var (ok, output) = await CA(Core.ValidateConfigYamlAsync(candidateYaml, opCt));
                     if (!ok) {
@@ -154,7 +154,7 @@ public sealed partial class DartController {
                 "Global profile merge rollback failed", "全局配置覆写回滚失败",
                 "Global profile merge apply failed and was rolled back.", "全局配置覆写应用失败，已自动回滚。",
                 opCt));
-        }, ct);
+        }, ct));
     }
 
     public Task ResetGlobalProfileMergeYamlAsync(CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
@@ -183,16 +183,17 @@ public sealed partial class DartController {
             opCt));
     }, ct);
 
-    public Task SaveProfileOverrideYamlAsync(string profileId, string rawYaml, CancellationToken ct = default) {
-        var normalized = Ccb.ValidateProfileMergeYaml(rawYaml, IsEn);
-        return RunLifecycleAsync(async opCt => {
+    public async Task SaveProfileOverrideYamlAsync(string profileId, string rawYaml, CancellationToken ct = default) {
+        var (normalized, preParsedProfileDoc) = Ccb.ParseAndValidateProfileMergeYaml(rawYaml, IsEn);
+        using var profileDoc = preParsedProfileDoc;
+        await CA(RunLifecycleAsync(async opCt => {
             var sub = Store.GetSubscription(profileId) ?? throw new KeyNotFoundException("Subscription not found.");
             var curSettings = Cfg;
-            var cand = sub.Clone(includeRaw: false);
+            var cand = sub.ShallowCopy(includeRaw: false);
             cand.OverrideYaml = normalized;
-            _ = Ccb.ApplyProfileMergeLayers(cand, curSettings.GlobalProfileMergeYaml, normalized, IsEn, strictReferenceValidation: true);
             var prepCand = await CA(BuildPreparedApplyAsync(
-                cand, curSettings, validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt));
+                cand, curSettings, validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt,
+                preParsedProfileOverrideDoc: profileDoc, strictReferenceValidation: true));
             if (!ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(prepCand.Built.Yaml, out _, out var svcErr))
                 throw new InvalidDataException(Msg(
                     $"Profile override safety check failed: {svcErr}",
@@ -223,7 +224,7 @@ public sealed partial class DartController {
                     null, curSettings, wasSys, primaryEx, jTxId: null));
                 throw;
             }
-        }, ct);
+        }, ct));
     }
 
     private async Task ApplyCandidateSettingsUnlockedAsync(

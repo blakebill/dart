@@ -606,8 +606,15 @@ public static partial class CoreConfigBuilder {
     private static JsonDocument ParseMainConfigToJsonDoc(string yaml, bool isEn) =>
         ParseRestrictedYamlToJsonDoc(yaml, isEn, "main configuration", "主配置文件", allowEmptyDocument: false)!;
 
+    private static readonly AsyncLocal<Action<string>?> _restrictedYamlParseObserver = new();
+    internal static Action<string>? RestrictedYamlParseObserverForTest {
+        get => _restrictedYamlParseObserver.Value;
+        set => _restrictedYamlParseObserver.Value = value;
+    }
+
     internal static JsonDocument? ParseRestrictedYamlToJsonDoc(
         string yaml, bool isEn, string contextEn, string contextZh, bool allowEmptyDocument) {
+        _restrictedYamlParseObserver.Value?.Invoke(contextEn);
         string Err(string en, string zh) => isEn ? en : zh;
         using var reader = new StringReader(yaml);
         var p = new Parser(reader);

@@ -498,9 +498,7 @@ public sealed partial class MainWindow : Window {
         var myVersion = ++_refreshVersion;
         try {
             var lang = _ctrl.Store.CurrentLanguage; ApplyStaticLabels(lang);
-            var last = _ctrl.LastRuntimeStatus;
-            var queryAll = _activeTab == "nodes" || last is not { Running: true }
-                || (_ctrl.Core.IsRunning && (last.AutoNow == null || last.SmartNow == null || last.FallbackNow == null));
+            var queryAll = _ctrl.ShouldQueryAllGroupsForRefresh(_activeTab == "nodes");
             var connSnapTask = _ctrl.Core.IsRunning ? _ctrl.Connections.GetSummaryAsync() : null;
             var st = await _ctrl.GetRuntimeStatusAsync(queryAll); if (myVersion != _refreshVersion || !IsLive) return;
             SyncHeaderProfileMenu(st.ActiveProfileId, lang);

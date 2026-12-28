@@ -2177,4 +2177,142 @@ public sealed class HotPathBenchmarkTests : IDisposable
         Assert.True(uiTrayDispatchMs < syncTrayMs, $"Expected tray UI dispatch ({uiTrayDispatchMs}ms) < sync prep ({syncTrayMs}ms)");
         Assert.True(uiLanDispatchMs < syncLanMs, $"Expected LAN offload dispatch ({uiLanDispatchMs}ms) < sync scan ({syncLanMs}ms)");
     }
+
+    private sealed class FixedLatencyMockClashHandler(int delayMs) : HttpMessageHandler
+    {
+        private int _totalRequests;
+        private int _fletchInfoRequests;
+
+        public int TotalRequests => Volatile.Read(ref _totalRequests);
+        public int FletchInfoRequests => Volatile.Read(ref _fletchInfoRequests);
+
+        public void ResetCounts()
+        {
+            Volatile.Write(ref _totalRequests, 0);
+            Volatile.Write(ref _fletchInfoRequests, 0);
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _totalRequests);
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            if (path == "/fletch/info") Interlocked.Increment(ref _fletchInfoRequests);
+            if (delayMs > 0) await Task.Delay(delayMs, cancellationToken);
+
+            var body = path switch
+            {
+                "/fletch/info" => """{"version":"0.9.0","geodataBackend":"fgd-mmap","fgdGeositeCategories":100,"fgdGeoipCategories":50}""",
+                "/configs" => """{"mode":"rule"}""",
+                "/proxies" => """{"proxies":{"🚀 Proxy":{"name":"🚀 Proxy","type":"Selector","now":"♻️ Auto"},"♻️ Auto":{"name":"♻️ Auto","type":"URLTest","now":"HK-01"},"🧠 Smart":{"name":"🧠 Smart","type":"Smart","now":"HK-01"},"HK-01":{"name":"HK-01","type":"Trojan"}}}""",
+                "/rules" => """{"rules":[{"type":"DOMAIN","payload":"example.com","proxy":"HK-01"},{"type":"MATCH","payload":"","proxy":"HK-01"}]}""",
+                "/providers/proxies" => """{"providers":{"p1":{"name":"p1","proxies":[{"name":"Prov-01","type":"Trojan"}]}}}""",
+                "/fletch/connections/summary" => """{"uploadTotal":1024,"downloadTotal":2048,"activeConnections":3}""",
+                "/fletch/dns/records" => """{"records":[]}""",
+                "/version" => """{"version":"0.9.0"}""",
+                _ when path.StartsWith("/proxies/", StringComparison.Ordinal) && path.EndsWith("/smart", StringComparison.Ordinal) =>
+                    """{"mode":"balanced","buckets":[],"decisions":[]}""",
+                _ when path.StartsWith("/proxies/", StringComparison.Ordinal) =>
+                    """{"name":"🚀 Proxy","type":"Selector","now":"HK-01"}""",
+                _ => "{}"
+            };
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            };
+        }
+    }
+
+    [Fact]
+    public async Task LocalApiWaterfalls_MockHttpLatencyAndRequestCountBenchmark()
+    {
+        const int perReqDelayMs = 25;
+        const int warmup = 1;
+        const int runs = 5;
+
+        var dir = Path.Combine(_tempDir, "local-api-bench");
+        var noBin = Path.Combine(dir, "no-bin");
+        Directory.CreateDirectory(noBin);
+
+        using var handler = new FixedLatencyMockClashHandler(perReqDelayMs);
+        using var ctrl = new DartController(dir, bundledBinDirectory: noBin);
+        ctrl.Api.ReplaceHttpHandlerForTest(handler, disposeHandler: false);
+        ctrl.Core.ForceRunningForTest = true;
+        ctrl.Store.UpdateSettings(s => s.ControlMode = ControlConstants.ModeReadWrite);
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-bench",
+            Name = "BenchSub",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "trojan", Server = "127.0.0.1", Port = 443, Password = "pw" }],
+            ClashProxyProviders = new Dictionary<string, Dictionary<string, JsonElement>>
+            {
+                ["p1"] = new() { ["type"] = JsonElement.Parse("\"http\"") }
+            }
+        }, makeActiveIfNone: true);
+
+        // 1. GetRuntimeStatusAsync (steady-state warm poll, queryAllGroups: false)
+        _ = await ctrl.GetRuntimeStatusAsync(queryAllGroups: true);
+        handler.ResetCounts();
+        var statusRuns = 0;
+        var statusMedianMs = await MeasureMedianMsAsync(async () =>
+        {
+            statusRuns++;
+            var st = await ctrl.GetRuntimeStatusAsync(queryAllGroups: false);
+            Assert.True(st.Running);
+        }, warmup, runs);
+        var statusTotalReqs = handler.TotalRequests;
+        var statusFletchInfoReqs = handler.FletchInfoRequests;
+        var statusReqsPerRun = (double)statusTotalReqs / statusRuns;
+
+        // 2. HandleGetStatusAsync (cold caches per run so status, provider nodes, and conn summary all hit HTTP)
+        handler.ResetCounts();
+        var ipcRuns = 0;
+        var ipcMedianMs = await MeasureMedianMsAsync(async () =>
+        {
+            ipcRuns++;
+            ctrl.ClearLiveViewCaches(clearBaseNodes: false);
+            ctrl.Connections.Invalidate();
+            var resp = await ctrl.ControlServer.DispatchRequestAsync(new() { Id = "bench", Method = "get_status" }, default);
+            Assert.True(resp.Ok);
+        }, warmup, runs);
+        var ipcReqsPerRun = (double)handler.TotalRequests / ipcRuns;
+
+        // 3. PrewarmLiveViewCachesAsync (cold view caches per run)
+        handler.ResetCounts();
+        var prewarmRuns = 0;
+        var prewarmMedianMs = await MeasureMedianMsAsync(async () =>
+        {
+            prewarmRuns++;
+            ctrl.ResetLiveCaches();
+            ctrl.ClearLiveViewCaches(clearBaseNodes: false);
+            await ctrl.PrewarmLiveViewCachesAsync();
+        }, warmup, runs);
+        var prewarmReqsPerRun = (double)handler.TotalRequests / prewarmRuns;
+
+        // 4. VerifyRuntimeConfigAsync (configs + proxies + rules)
+        handler.ResetCounts();
+        var verifyRuns = 0;
+        var verifyMedianMs = await MeasureMedianMsAsync(async () =>
+        {
+            verifyRuns++;
+            var ok = await ctrl.Api.VerifyRuntimeConfigAsync("rule", ["HK-01"], expectedRuleCount: 2, timeoutMs: 2000);
+            Assert.True(ok);
+        }, warmup, runs);
+        var verifyReqsPerRun = (double)handler.TotalRequests / verifyRuns;
+
+        _output.WriteLine($"Per-request synthetic latency: {perReqDelayMs}ms (warmup={warmup}, runs={runs})");
+        _output.WriteLine("| Path | Median (ms) | HTTP reqs/run | /fletch/info total |");
+        _output.WriteLine("|---|---:|---:|---:|");
+        _output.WriteLine($"| GetRuntimeStatusAsync (warm) | {statusMedianMs:0.0} | {statusReqsPerRun:0.0} | {statusFletchInfoReqs} |");
+        _output.WriteLine($"| HandleGetStatusAsync | {ipcMedianMs:0.0} | {ipcReqsPerRun:0.0} | - |");
+        _output.WriteLine($"| PrewarmLiveViewCachesAsync | {prewarmMedianMs:0.0} | {prewarmReqsPerRun:0.0} | - |");
+        _output.WriteLine($"| VerifyRuntimeConfigAsync | {verifyMedianMs:0.0} | {verifyReqsPerRun:0.0} | - |");
+
+        Assert.Equal(0, statusFletchInfoReqs);
+        Assert.Equal(1.0, statusReqsPerRun);
+        Assert.True(ipcMedianMs < perReqDelayMs * 2.0, $"Expected parallel HandleGetStatusAsync (<{perReqDelayMs * 2.0}ms), got {ipcMedianMs}ms");
+        Assert.True(prewarmMedianMs < perReqDelayMs * 2.0, $"Expected parallel PrewarmLiveViewCachesAsync (<{perReqDelayMs * 2.0}ms), got {prewarmMedianMs}ms");
+        Assert.True(verifyMedianMs < perReqDelayMs * 2.0, $"Expected parallel VerifyRuntimeConfigAsync (<{perReqDelayMs * 2.0}ms), got {verifyMedianMs}ms");
+    }
 }

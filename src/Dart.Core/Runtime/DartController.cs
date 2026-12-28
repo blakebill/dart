@@ -42,6 +42,7 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
             SelectedNode != null ? StringComparer.Ordinal.GetHashCode(SelectedNode) : 0,
             System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(ProxyStates));
     }
+    private sealed record CachedFletchInfoEntry(long Generation, FletchInfoResponse Info);
     private sealed class MutationServiceHost(DartController owner) : IMutationServiceHost {
         public bool IsEnglish => owner.IsEn;
         public void MarkSavedPendingStartIfStopped() => owner.MarkSavedPendingStartIfStopped();
@@ -83,6 +84,8 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     private List<PolicyGroupViewItem>? _cachedPolicyGroupsView;
     private PolicyGroupsViewCacheKey _cachedPolicyGroupsViewKey;
     private volatile IReadOnlyDictionary<string, ClashProxyState>? _lastProxyStates;
+    private volatile CachedFletchInfoEntry? _cachedFletchInfo;
+    private long _fullGroupQueryCompletedGen = -1;
     private StartupIssueRecord? _startupIssue;
 
     internal bool BypassDesiredSnapshotCacheForTest {
@@ -250,8 +253,6 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
         Core.UnexpectedExit += OnCoreUnexpectedExit;
     }
 
-    Task<CoreRuntimeStatus> IControlPipeHost.GetRuntimeStatusAsync(CancellationToken ct) =>
-        GetRuntimeStatusAsync(queryAllGroups: true, ct);
     string? IControlPipeHost.GetActiveProfileName() =>
         Store.GetSubscriptionMetadata(Store.ActiveSubId)?.Name
         ?? (GetEffectiveActiveProfileId() == CustomOnlyProfileId ? "Local Nodes" : null);
@@ -342,8 +343,10 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     private static bool IsRoutable(ProxyNode n) => IsCompat(n) && !Pgn.IsInfoPseudoNodeName(n.Name);
     private static bool IsTransitRoutable(ProxyNode n) => IsRoutable(n) && !Ccb.HasDialerProxy(n);
     private void CancelTrafficStream() { if (Volatile.Read(ref _activeTrafficCts) is { } c) Try(c.Cancel); }
-    private void ResetLiveCaches() {
+    internal void ResetLiveCaches() {
         _initReachDone = false;
+        _cachedFletchInfo = null;
+        Volatile.Write(ref _fullGroupQueryCompletedGen, -1);
         Volatile.Write(ref _lastSmartInspectMs, 0);
         Volatile.Write(ref _lastSmartInspectLimit, 0);
         Api.ClearDelayCaches();
@@ -392,7 +395,8 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
         return GetOrBuildBaseNodes();
     }
     public void ClearLiveViewCaches(bool clearBaseNodes = false) {
-        (LastDnsSnapshot, _lastProxyStates) = (null, null);
+        (LastDnsSnapshot, _lastProxyStates, _cachedFletchInfo) = (null, null, null);
+        Volatile.Write(ref _fullGroupQueryCompletedGen, -1);
         lock (_nodeCacheLock) {
             (_cachedNodes, _cachedNodesKey) = (null, "");
             (_cachedPolicyGroupsView, _cachedPolicyGroupsViewKey) = (null, default);

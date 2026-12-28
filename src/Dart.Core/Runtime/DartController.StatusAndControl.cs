@@ -51,14 +51,22 @@ public sealed partial class DartController {
         try {
             bool needNodes;
             lock (_nodeCacheLock) needNodes = _cachedNodes == null;
-            if (needNodes) await CA(LoadDisplayNodesCoreAsync(gen, swallowMergeError: true, ct));
-            if (IsSameRunningGeneration(gen) && LastDnsSnapshot == null) {
-                var dns = await CA(TryAsync(() => Api.GetDnsRecordsAsync(ct)));
-                if (dns != null && IsSameRunningGeneration(gen)) LastDnsSnapshot = dns;
-            }
-            if (IsSameRunningGeneration(gen))
-                await CA(TryAsync(() => GetSmartInspectAsync(32, ct)));
+            var nodesTask = needNodes
+                ? LoadDisplayNodesCoreAsync(gen, swallowMergeError: true, ct)
+                : Task.CompletedTask;
+            var dnsTask = IsSameRunningGeneration(gen) && LastDnsSnapshot == null
+                ? PrewarmDnsAsync(gen, ct)
+                : Task.CompletedTask;
+            var smartTask = IsSameRunningGeneration(gen)
+                ? TryAsync(() => GetSmartInspectAsync(32, ct))
+                : Task.CompletedTask;
+            await CA(Task.WhenAll(nodesTask, dnsTask, smartTask));
         } finally { Volatile.Write(ref _prewarmInFlight, 0); }
+
+        async Task PrewarmDnsAsync(long expectedGen, CancellationToken token) {
+            var dns = await CA(TryAsync(() => Api.GetDnsRecordsAsync(token)));
+            if (dns != null && IsSameRunningGeneration(expectedGen)) LastDnsSnapshot = dns;
+        }
     }
     private static Task<TOut[]> RunBoundedAsync<TIn, TOut>(
         IEnumerable<TIn> items, int max, CancellationToken ct, Func<TIn, Task<TOut>> fn) =>
@@ -210,27 +218,52 @@ public sealed partial class DartController {
             prev?.GeodataDegraded ?? false, prev?.GeodataDegradedRules ?? 0, prev?.GeodataDegradedDnsPolicies ?? 0,
             effSel, effResolved, prev?.AutoNow, effSmartNow, prev?.FallbackNow);
     }
+    public bool HasCompletedFullGroupQueryForCurrentGeneration =>
+        Core.IsRunning && Volatile.Read(ref _fullGroupQueryCompletedGen) == CurrentCoreGeneration;
+
+    public bool ShouldQueryAllGroupsForRefresh(bool isNodesTab) =>
+        isNodesTab || LastRuntimeStatus is not { Running: true }
+        || (Core.IsRunning && !HasCompletedFullGroupQueryForCurrentGeneration);
+
+    public async Task<FletchInfoResponse?> GetCachedFletchInfoAsync(CancellationToken ct = default) {
+        if (!Core.IsRunning) return null;
+        var gen = CurrentCoreGeneration;
+        if (_cachedFletchInfo is { } cached && cached.Generation == gen) return cached.Info;
+        var info = await CA(TryAsync(() => Api.GetFletchInfoAsync(ct)));
+        if (info != null && Core.IsRunning && CurrentCoreGeneration == gen) {
+            _cachedFletchInfo = new(gen, info);
+            _runtime.SetCapabilities(FletchCapabilities.FromInfo(info));
+        }
+        return info;
+    }
+
     public async Task<CoreRuntimeStatus> GetRuntimeStatusAsync(bool queryAllGroups = false, CancellationToken ct = default) {
         var (bin, running) = (Core.ResolveBinaryPath(), Core.IsRunning);
+        var gen = running ? CurrentCoreGeneration : -1;
         var ver = bin != null ? Core.GetCachedVersion() : null;
         string? resolved = null, autoNow = null, smartNow = null, fbNow = null, geoBk = null;
         int fgdGs = 0, fgdGi = 0, geoDegRules = 0, geoDegDns = 0;
         var geoDeg = false;
         var sel = Store.SelectedNode ?? GAuto;
         if (running) {
-            var infoTask = Api.GetFletchInfoAsync(ct);
+            var infoTask = GetCachedFletchInfoAsync(ct);
             await CA(TryAsync(async () => {
                 if (queryAllGroups) {
+                    var completedFull = false;
                     if (await CA(Api.GetAllProxyStatesAsync(ct)) is { } all) {
                         _lastProxyStates = all;
+                        completedFull = true;
                         if (all.TryGetValue(GProxy, out var gm) && !string.IsNullOrEmpty(gm.Now)) sel = gm.Now;
                         (autoNow, smartNow, fbNow) = (all.GetValueOrDefault(GAuto)?.Now,
                             all.GetValueOrDefault(GSmart)?.Now, all.GetValueOrDefault(GFallback)?.Now);
                     } else {
                         string[] gs = [GProxy, GAuto, GSmart, GFallback];
                         var r = await CA(Task.WhenAll(gs.Select(g => Api.GetProxyGroupAsync(g, ct))));
+                        completedFull = r.Any(static x => x != null);
                         (sel, autoNow, smartNow, fbNow) = (r[0]?.Now ?? sel, r[1]?.Now, r[2]?.Now, r[3]?.Now);
                     }
+                    if (completedFull && Core.IsRunning && CurrentCoreGeneration == gen)
+                        Volatile.Write(ref _fullGroupQueryCompletedGen, gen);
                     resolved = sel switch { GAuto => autoNow, GSmart => smartNow, GFallback => fbNow, _ => sel };
                 } else {
                     sel = (await CA(Api.GetProxyGroupAsync(GProxy, ct)))?.Now ?? sel;
@@ -240,7 +273,7 @@ public sealed partial class DartController {
                     else if (sel == GFallback) fbNow = resolved;
                 }
             }));
-            if (await CA(TryAsync(() => infoTask)) is { } info) {
+            if (await CA(infoTask) is { } info) {
                 _runtime.SetCapabilities(FletchCapabilities.FromInfo(info));
                 (geoBk, fgdGs, fgdGi) = (info.GeodataBackend, info.FgdGeositeCategories, info.FgdGeoipCategories);
                 (geoDeg, geoDegRules, geoDegDns) = (info.GeodataDegraded, info.GeodataDegradedRules, info.GeodataDegradedDnsPolicies);

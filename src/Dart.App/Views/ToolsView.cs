@@ -55,7 +55,7 @@ public sealed partial class ToolsView : ShellPageBase {
         try {
             var name = $"dart-diagnostic-bundle-{DateTime.Now:yyyyMMdd-HHmmss}.json";
             if (await PickSaveFileAsync(Shell, name, ".json", "Diagnostic Bundle") is not { Length: > 0 } dest) return;
-            await Ctrl.Toolbox.ExportDiagnosticBundleAsync(dest, (await Ctrl.GetRuntimeStatusAsync()).SystemProxyOn);
+            await Ctrl.Toolbox.ExportDiagnosticBundleAsync(dest, Ctrl.CaptureRuntimeStatusSnapshotSync().SystemProxyOn);
             Toast($"Diagnostic bundle exported: {dest}", $"脱敏诊断包已导出：{dest}");
         } finally { _exportingBundle = false; }
     }

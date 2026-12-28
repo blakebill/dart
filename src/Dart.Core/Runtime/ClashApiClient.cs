@@ -18,7 +18,8 @@ public sealed class ClashApiClient : IDisposable {
     private readonly record struct DelayEntry(int? Delay, long ExpiresAt, string TestUrl, long WriteSeq);
     private sealed record EndpointConfig(int Port, string Secret);
 
-    private readonly HttpClient _http = CreateHttp(5, 16, 8 * 1024 * 1024), _streamHttp = CreateHttp(10);
+    private HttpClient _http = CreateHttp(5, 16, 8 * 1024 * 1024);
+    private readonly HttpClient _streamHttp = CreateHttp(10);
     private readonly ConcurrentDictionary<string, DelayEntry> _priCache = new(ScOrd), _secCache = new(ScOrd);
     private readonly ConcurrentDictionary<string, int?> _sessionDelays = new(ScOrd);
     private readonly ConcurrentDictionary<string, Task<int?>> _inflight = new(ScOrd);
@@ -28,6 +29,12 @@ public sealed class ClashApiClient : IDisposable {
     private volatile bool _routeExplainUnsupported;
     private volatile bool _connectionsSummaryUnsupported;
     internal bool IsConnectionsSummaryUnsupportedForTest => _connectionsSummaryUnsupported;
+
+    internal void ReplaceHttpHandlerForTest(HttpMessageHandler handler, bool disposeHandler = false) {
+        var next = new HttpClient(handler, disposeHandler) { Timeout = Timeout.InfiniteTimeSpan };
+        var prev = Interlocked.Exchange(ref _http, next);
+        prev.Dispose();
+    }
 
     private static HttpClient CreateHttp(int poolMin, int? maxConns = null, long? maxBuf = null) {
         var h = new SocketsHttpHandler {
@@ -143,20 +150,27 @@ public sealed class ClashApiClient : IDisposable {
     public async Task<bool> VerifyRuntimeConfigAsync(string expectedMode, IReadOnlyCollection<string>? expectedProxyNames = null,
         int? expectedRuleCount = null, int timeoutMs = 2500, CancellationToken ct = default) {
         var ms = Math.Max(1, timeoutMs);
+        using var sharedCts = TimeoutCts(ms, ct);
+        var sharedCt = sharedCts.Token;
         try {
-            var cfg = await CA(GetConfigsAsync(ms, ct));
+            var checkProxies = expectedProxyNames is { Count: > 0 };
+            var checkRules = expectedRuleCount is > 0;
+            var cfgTask = GetConfigsAsync(ms, sharedCt);
+            var proxiesTask = checkProxies
+                ? GetAllProxyStatesAsync(sharedCt)
+                : Task.FromResult<Dictionary<string, ClashProxyState>?>(null);
+            var rulesTask = checkRules
+                ? GetLiveRulesAsync(sharedCt)
+                : Task.FromResult<List<ClashRuleItem>>([]);
+            await CA(Task.WhenAll(cfgTask, proxiesTask, rulesTask));
+            var cfg = cfgTask.Result;
             if (cfg == null || !EqIc(cfg.Mode, expectedMode)) return false;
-            if (expectedProxyNames is { Count: > 0 }) {
-                using var pCts = TimeoutCts(ms, ct);
-                var proxies = await CA(GetAllProxyStatesAsync(pCts.Token));
+            if (checkProxies) {
+                var proxies = proxiesTask.Result;
                 if (proxies == null) return false;
-                foreach (var name in expectedProxyNames) if (HasText(name) && !proxies.ContainsKey(name)) return false;
+                foreach (var name in expectedProxyNames!) if (HasText(name) && !proxies.ContainsKey(name)) return false;
             }
-            if (expectedRuleCount is > 0) {
-                using var rCts = TimeoutCts(ms, ct);
-                var rules = await CA(GetLiveRulesAsync(rCts.Token));
-                if (rules.Count != expectedRuleCount.Value) return false;
-            }
+            if (checkRules && rulesTask.Result.Count != expectedRuleCount!.Value) return false;
             return true;
         } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { return false; }
     }

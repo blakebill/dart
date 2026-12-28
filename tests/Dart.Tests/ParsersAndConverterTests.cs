@@ -2459,6 +2459,100 @@ public sealed class ParsersAndConverterTests : IDisposable
     }
 
     [Fact]
+    public void QrCodeCodec_TryDecodeLuminance_DoesNotMutateCallerBufferOnInvertedDecodeOrMiss()
+    {
+        const string sample = "https://sub.example.com/api/v1/client/subscribe?token=nonmutate";
+        var bgra = QrCodeCodec.EncodeBgra(sample, pixelsPerModule: 6, borderModules: 4);
+
+        var invertedLuminance = new byte[bgra.Width * bgra.Height];
+        for (int i = 0, p = 0; i < invertedLuminance.Length; i++, p += 4)
+        {
+            var luma = (bgra.Pixels[p] * 29 + bgra.Pixels[p + 1] * 150 + bgra.Pixels[p + 2] * 77) >> 8;
+            invertedLuminance[i] = (byte)(255 - luma);
+        }
+        var invertedSnapshot = invertedLuminance.ToArray();
+
+        Assert.True(QrCodeCodec.TryDecodeLuminance(invertedLuminance, bgra.Width, bgra.Height, out var decoded));
+        Assert.Equal(sample, decoded);
+        Assert.Equal(invertedSnapshot, invertedLuminance);
+
+        // Non-blank miss frame must also leave caller buffer untouched
+        var missLuminance = new byte[128 * 128];
+        for (var i = 0; i < missLuminance.Length; i++)
+        {
+            missLuminance[i] = (byte)((i * 37) & 0xFF);
+        }
+        var missSnapshot = missLuminance.ToArray();
+
+        Assert.False(QrCodeCodec.TryDecodeLuminance(missLuminance, 128, 128, out _));
+        Assert.Equal(missSnapshot, missLuminance);
+    }
+
+    [Fact]
+    public void QrCodeCodec_TryDecodeBgra_DecodesInvertedBgraAndComputesBoundedDimensions()
+    {
+        const string sample = "vless://11111111-2222-3333-4444-555555555555@example.com:443#InvertedBgra";
+        var bgra = QrCodeCodec.EncodeBgra(sample, pixelsPerModule: 6, borderModules: 4);
+
+        var invertedBgra = new byte[bgra.Pixels.Length];
+        for (var p = 0; p < invertedBgra.Length; p += 4)
+        {
+            invertedBgra[p] = (byte)(255 - bgra.Pixels[p]);
+            invertedBgra[p + 1] = (byte)(255 - bgra.Pixels[p + 1]);
+            invertedBgra[p + 2] = (byte)(255 - bgra.Pixels[p + 2]);
+            invertedBgra[p + 3] = 255;
+        }
+
+        Assert.True(QrCodeCodec.TryDecodeBgra(invertedBgra, bgra.Width, bgra.Height, out var decoded));
+        Assert.Equal(sample, decoded);
+
+        Assert.True(QrCodeCodec.TryComputeBoundedDimensions(3840, 2160, out var w4k, out var h4k));
+        Assert.Equal((2048, 1152), (w4k, h4k));
+
+        Assert.True(QrCodeCodec.TryComputeBoundedDimensions(2160, 3840, out var wPortrait, out var hPortrait));
+        Assert.Equal((1152, 2048), (wPortrait, hPortrait));
+
+        Assert.True(QrCodeCodec.TryComputeBoundedDimensions(12000, 8000, out var wLarge, out var hLarge));
+        Assert.Equal((2048, 1365), (wLarge, hLarge));
+
+        Assert.True(QrCodeCodec.TryComputeBoundedDimensions(1920, 1080, out var wFhd, out var hFhd));
+        Assert.Equal((1920, 1080), (wFhd, hFhd));
+
+        Assert.True(QrCodeCodec.TryComputeBoundedDimensions(1, 10000, out var wThin, out var hThin));
+        Assert.Equal((1, 2048), (wThin, hThin));
+
+        Assert.False(QrCodeCodec.TryComputeBoundedDimensions(0, 100, out _, out _));
+
+        Assert.True(QrCodeCodec.IsPixelCountWithinLimit(12000, 8000));
+        Assert.True(QrCodeCodec.IsPixelCountWithinLimit(10000, 10000));
+        Assert.False(QrCodeCodec.IsPixelCountWithinLimit(10001, 10000));
+        Assert.False(QrCodeCodec.IsPixelCountWithinLimit(65535, 65535));
+        Assert.False(QrCodeCodec.IsPixelCountWithinLimit((long)int.MaxValue + 1, 1));
+        Assert.False(QrCodeCodec.IsPixelCountWithinLimit(0, 100));
+    }
+
+    [Fact]
+    public void QrCodeCodec_LargeBlankFrameMiss_AvoidsLohReallocation()
+    {
+        const int width = 2048;
+        const int height = 1152;
+        var blankBgra = new byte[width * height * 4];
+        blankBgra.AsSpan().Fill(255);
+
+        // Warm up ArrayPool<byte>.Shared
+        Assert.False(QrCodeCodec.TryDecodeBgra(blankBgra, width, height, out _));
+
+        var beforeBytes = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.False(QrCodeCodec.TryDecodeBgra(blankBgra, width, height, out _));
+        }
+        var allocatedBytes = GC.GetAllocatedBytesForCurrentThread() - beforeBytes;
+
+        Assert.True(allocatedBytes < 65_536, $"Expected pooled steady-state allocations < 64 KB, got {allocatedBytes} bytes.");
+    }
+
+    [Fact]
     public void CoreConfigBuilder_AllowLanAndBindAddress_DefaultWildcardAndExplicitIp_PinLoopbackController()
     {
         var profile = new HydratedSubscription

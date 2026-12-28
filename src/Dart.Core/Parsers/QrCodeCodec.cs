@@ -1,3 +1,4 @@
+using System.Buffers;
 using Net.Codecrete.QrCodeGenerator;
 using ZXing;
 using ZXing.Common;
@@ -18,11 +19,45 @@ public static class QrCodeCodec {
     public const int DefaultBorderModules = 4;
     public const int DefaultPixelsPerModule = 8;
     public const int MaxPayloadLength = 4096;
+    internal const int MaxDecodeDimension = 2048;
+    internal const long MaxDecodePixelCount = 100_000_000L;
 
-    private static readonly Dictionary<DecodeHintType, object> DecodeHints = new() {
+    private static readonly Dictionary<DecodeHintType, object> FastDecodeHints = new() {
+        [DecodeHintType.CHARACTER_SET] = "UTF-8"
+    };
+
+    private static readonly Dictionary<DecodeHintType, object> HardDecodeHints = new() {
         [DecodeHintType.TRY_HARDER] = true,
         [DecodeHintType.CHARACTER_SET] = "UTF-8"
     };
+
+    internal static bool IsPixelCountWithinLimit(long width, long height, long maxPixelCount = MaxDecodePixelCount) {
+        if (width <= 0 || height <= 0 || maxPixelCount <= 0) return false;
+        if (width > int.MaxValue || height > int.MaxValue) return false;
+        return width <= maxPixelCount / height;
+    }
+
+    internal static bool TryComputeBoundedDimensions(
+        int width, int height, out int scaledWidth, out int scaledHeight, int maxLongEdge = MaxDecodeDimension) {
+        scaledWidth = 0;
+        scaledHeight = 0;
+        if (width <= 0 || height <= 0 || maxLongEdge <= 0) return false;
+
+        if (width <= maxLongEdge && height <= maxLongEdge) {
+            scaledWidth = width;
+            scaledHeight = height;
+            return true;
+        }
+
+        if (width >= height) {
+            scaledWidth = maxLongEdge;
+            scaledHeight = Math.Max(1, (int)Math.Round((double)height * maxLongEdge / width));
+        } else {
+            scaledHeight = maxLongEdge;
+            scaledWidth = Math.Max(1, (int)Math.Round((double)width * maxLongEdge / height));
+        }
+        return true;
+    }
 
     public static QrCodeBgraBuffer EncodeBgra(
         string text, int pixelsPerModule = DefaultPixelsPerModule, int borderModules = DefaultBorderModules) {
@@ -95,36 +130,47 @@ public static class QrCodeCodec {
     public static bool TryDecodeBgra(ReadOnlySpan<byte> bgra, int width, int height, out string text) {
         text = "";
         if (width <= 0 || height <= 0) return false;
-        var pixelCount = (long)width * height;
-        if (pixelCount <= 0 || pixelCount > int.MaxValue / 4) return false;
-        var requiredBytes = (int)(pixelCount * 4);
+        var pixelCountLong = (long)width * height;
+        if (pixelCountLong <= 0 || pixelCountLong > int.MaxValue / 4) return false;
+        var pixelCount = (int)pixelCountLong;
+        var requiredBytes = pixelCount * 4;
         if (bgra.Length < requiredBytes) return false;
 
-        var luminance = new byte[(int)pixelCount];
-        for (int i = 0, p = 0; i < luminance.Length; i++, p += 4) {
-            var a = bgra[p + 3];
-            if (a == 0) {
-                luminance[i] = 255;
-                continue;
+        var luminance = ArrayPool<byte>.Shared.Rent(pixelCount);
+        try {
+            byte minLuma = 255, maxLuma = 0;
+            for (int i = 0, p = 0; i < pixelCount; i++, p += 4) {
+                var a = bgra[p + 3];
+                byte value;
+                if (a == 0) {
+                    value = 255;
+                } else {
+                    var luma = (bgra[p] * 29 + bgra[p + 1] * 150 + bgra[p + 2] * 77) >> 8;
+                    value = a == 255 ? (byte)luma : (byte)((luma * a + 255 * (255 - a)) / 255);
+                }
+                luminance[i] = value;
+                if (value < minLuma) minLuma = value;
+                if (value > maxLuma) maxLuma = value;
             }
-            var luma = (bgra[p] * 29 + bgra[p + 1] * 150 + bgra[p + 2] * 77) >> 8;
-            luminance[i] = a == 255 ? (byte)luma : (byte)((luma * a + 255 * (255 - a)) / 255);
-        }
 
-        return TryDecodeLuminance(luminance, width, height, out text);
+            if (minLuma == maxLuma) return false;
+
+            return TryDecodeLuminanceCore(luminance, width, height, invertInPlace: true, out text);
+        } finally {
+            ArrayPool<byte>.Shared.Return(luminance);
+        }
     }
 
     public static bool TryDecodeLuminance(byte[]? luminance, int width, int height, out string text) {
         text = "";
         if (luminance == null || width <= 0 || height <= 0) return false;
-        var pixelCount = (long)width * height;
-        if (pixelCount <= 0 || pixelCount > luminance.Length) return false;
+        var pixelCountLong = (long)width * height;
+        if (pixelCountLong <= 0 || pixelCountLong > luminance.Length) return false;
 
-        var source = new RawLuminanceSource(luminance, width, height);
-        var reader = new QRCodeReader();
-        if (TryDecodeSource(reader, source, out text)) return true;
-        if (TryDecodeSource(reader, source.invert(), out text)) return true;
-        return false;
+        var pixelCount = (int)pixelCountLong;
+        if (luminance.AsSpan(0, pixelCount).IndexOfAnyExcept(luminance[0]) < 0) return false;
+
+        return TryDecodeLuminanceCore(luminance, width, height, invertInPlace: false, out text);
     }
 
     public static QrPayloadKind ClassifyPayload(string? decodedText, out string normalized) {
@@ -145,17 +191,51 @@ public static class QrCodeCodec {
         return QrPayloadKind.Invalid;
     }
 
+    private static bool TryDecodeLuminanceCore(
+        byte[] luminance, int width, int height, bool invertInPlace, out string text) {
+        var pixelCount = width * height;
+        var source = new RawLuminanceSource(luminance, width, height);
+        var reader = new QRCodeReader();
+        if (TryDecodeSource(reader, source, out text)) return true;
+
+        if (invertInPlace) {
+            InvertSpan(luminance.AsSpan(0, pixelCount));
+            return TryDecodeSource(reader, new RawLuminanceSource(luminance, width, height), out text);
+        }
+
+        var inverted = ArrayPool<byte>.Shared.Rent(pixelCount);
+        try {
+            InvertCopy(luminance.AsSpan(0, pixelCount), inverted.AsSpan(0, pixelCount));
+            return TryDecodeSource(reader, new RawLuminanceSource(inverted, width, height), out text);
+        } finally {
+            ArrayPool<byte>.Shared.Return(inverted);
+        }
+    }
+
+    private static void InvertSpan(Span<byte> data) {
+        for (var i = 0; i < data.Length; i++)
+            data[i] = (byte)(255 - data[i]);
+    }
+
+    private static void InvertCopy(ReadOnlySpan<byte> src, Span<byte> dst) {
+        for (var i = 0; i < src.Length; i++)
+            dst[i] = (byte)(255 - src[i]);
+    }
+
     private static bool TryDecodeSource(QRCodeReader reader, LuminanceSource source, out string text) {
-        if (TryDecodeBitmap(reader, new BinaryBitmap(new HybridBinarizer(source)), out text)) return true;
-        if (TryDecodeBitmap(reader, new BinaryBitmap(new GlobalHistogramBinarizer(source)), out text)) return true;
+        var hybrid = new BinaryBitmap(new HybridBinarizer(source));
+        if (TryDecodeBitmap(reader, hybrid, FastDecodeHints, out text)) return true;
+        if (TryDecodeBitmap(reader, hybrid, HardDecodeHints, out text)) return true;
+        if (TryDecodeBitmap(reader, new BinaryBitmap(new GlobalHistogramBinarizer(source)), HardDecodeHints, out text)) return true;
         return false;
     }
 
-    private static bool TryDecodeBitmap(QRCodeReader reader, BinaryBitmap bitmap, out string text) {
+    private static bool TryDecodeBitmap(
+        QRCodeReader reader, BinaryBitmap bitmap, Dictionary<DecodeHintType, object> hints, out string text) {
         text = "";
         try {
             reader.reset();
-            var result = reader.decode(bitmap, DecodeHints);
+            var result = reader.decode(bitmap, hints);
             if (result != null && !string.IsNullOrEmpty(result.Text)) {
                 text = result.Text;
                 return true;
@@ -187,9 +267,9 @@ public static class QrCodeCodec {
         public override bool InversionSupported => true;
 
         public override LuminanceSource invert() {
-            var inverted = new byte[_luminances.Length];
-            for (var i = 0; i < _luminances.Length; i++)
-                inverted[i] = (byte)(255 - _luminances[i]);
+            var pixelCount = Width * Height;
+            var inverted = new byte[pixelCount];
+            InvertCopy(_luminances.AsSpan(0, pixelCount), inverted);
             return new RawLuminanceSource(inverted, Width, Height);
         }
 

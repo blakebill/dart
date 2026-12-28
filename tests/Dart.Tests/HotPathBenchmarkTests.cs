@@ -2034,7 +2034,7 @@ public sealed class HotPathBenchmarkTests : IDisposable
     }
 
     [Fact]
-    public void TrayAndLanOffload_PolicyGroupsCache_BenchmarkBeforeAndAfter()
+    public async Task TrayAndLanOffload_PolicyGroupsCache_BenchmarkBeforeAndAfter()
     {
         var dataDir = Path.Combine(_tempDir, "tray-lan-bench");
         Directory.CreateDirectory(dataDir);
@@ -2155,14 +2155,14 @@ public sealed class HotPathBenchmarkTests : IDisposable
         // 3. Settings Network pane LAN probe: synchronous OS adapter scan vs Task.Run offload dispatch
         var syncLanMs = MeasureMedianMs(() => _ = Dart.Core.SystemIntegration.LanAddressService.GetLocalLanAddresses(), warmup: 1, runs: 7);
         for (var i = 0; i < 2; i++)
-            _ = Task.Run(Dart.Core.SystemIntegration.LanAddressService.GetLocalLanAddresses).GetAwaiter().GetResult();
+            _ = await Task.Run(Dart.Core.SystemIntegration.LanAddressService.GetLocalLanAddresses);
         var lanDispatchSamples = new double[9];
         for (var i = 0; i < lanDispatchSamples.Length; i++)
         {
             var t0 = Stopwatch.GetTimestamp();
             var task = Task.Run(Dart.Core.SystemIntegration.LanAddressService.GetLocalLanAddresses);
             lanDispatchSamples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
-            _ = task.GetAwaiter().GetResult();
+            _ = await task;
         }
         Array.Sort(lanDispatchSamples);
         var uiLanDispatchMs = Math.Round(lanDispatchSamples[lanDispatchSamples.Length / 2], 4);

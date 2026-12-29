@@ -111,6 +111,7 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     internal bool HasPendingPowerResumeForTest => Volatile.Read(ref _pendingPowerResume) != 0;
     internal Func<bool>? CanAutoResumeTunForTest { get; set; }
     internal Func<bool>? IsCoreRunningOverrideForTest { get; set; }
+    internal Func<bool, CancellationToken, Task<NetworkDiagResult>>? RunNetworkDiagnosticsOverrideForTest { get; set; }
     internal void SetLastProxyStatesForTest(IReadOnlyDictionary<string, ClashProxyState>? states) => _lastProxyStates = states;
 
     public CoreRuntimeStatus? LastRuntimeStatus { get; private set; }

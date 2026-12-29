@@ -365,6 +365,37 @@ public sealed partial class DartController {
         !IsCoreRunning ? Task.FromResult<HaloStatsResponse?>(null) : Api.GetHaloStatsAsync(ct);
     public Task<HaloPerformanceResponse?> GetHaloPerformanceAsync(CancellationToken ct = default) =>
         !IsCoreRunning ? Task.FromResult<HaloPerformanceResponse?>(null) : Api.GetHaloPerformanceAsync(ct);
+    public async Task<(
+        NetworkDiagResult Result,
+        SmartInspectResponse? Smart,
+        HaloHealthResponse? HaloHealth,
+        HaloStatsResponse? HaloStats,
+        HaloPerformanceResponse? HaloPerformance)> RunNetworkDiagnosticsWithTelemetryAsync(
+        CoreRuntimeStatus status, CancellationToken ct = default) {
+        ct.ThrowIfCancellationRequested();
+        static async Task<T?> SafeGet<T>(Func<Task<T?>> fn) where T : class {
+            try { return await CA(fn()); } catch { return null; }
+        }
+        var diagTask = RunNetworkDiagnosticsOverrideForTest is { } diagOverride
+            ? diagOverride(status.SystemProxyOn, ct)
+            : Toolbox.RunNetworkDiagnosticsAsync(status.SystemProxyOn, ct);
+        var hasHalo = status.Running && GetCachedDisplayNodes().Any(static n => EqIc(n.Type, "halo"));
+        var smartTask = status.Running
+            ? SafeGet(() => GetSmartInspectAsync(16, ct))
+            : Task.FromResult<SmartInspectResponse?>(null);
+        var haloHealthTask = hasHalo
+            ? SafeGet(() => GetHaloHealthAsync(ct))
+            : Task.FromResult<HaloHealthResponse?>(null);
+        var haloStatsTask = hasHalo
+            ? SafeGet(() => GetHaloStatsAsync(ct))
+            : Task.FromResult<HaloStatsResponse?>(null);
+        var haloPerfTask = hasHalo
+            ? SafeGet(() => GetHaloPerformanceAsync(ct))
+            : Task.FromResult<HaloPerformanceResponse?>(null);
+        await CA(Task.WhenAll(diagTask, smartTask, haloHealthTask, haloStatsTask, haloPerfTask));
+        ct.ThrowIfCancellationRequested();
+        return (diagTask.Result, smartTask.Result, haloHealthTask.Result, haloStatsTask.Result, haloPerfTask.Result);
+    }
     internal async Task<bool> TryHotReloadCandidateUnlockedAsync(
         HydratedSubscription prof, AppSettings s, BuiltCoreConfig built, CancellationToken ct,
         bool closeConns = false, ManagedNodeOverride? candidatePinOverride = null, bool useExplicitPin = false,

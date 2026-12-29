@@ -24,7 +24,7 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
 
-    private DartController CreateController(string name, HttpMessageHandler handler, bool running = true)
+    private DartController CreateController(string name, HttpMessageHandler handler, bool running = true, bool includeHaloNode = false)
     {
         var dir = Path.Combine(_tempDir, name);
         var noBin = Path.Combine(dir, "no-bin");
@@ -34,16 +34,19 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
         ctrl.Api.ReplaceHttpHandlerForTest(handler, disposeHandler: false);
         ctrl.Core.ForceRunningForTest = running;
         ctrl.Store.UpdateSettings(s => s.ControlMode = ControlConstants.ModeReadWrite);
+        List<ProxyNode> nodes =
+        [
+            new ProxyNode { Name = "HK-01", Type = "trojan", Server = "127.0.0.1", Port = 443, Password = "pw" },
+            new ProxyNode { Name = "JP-01", Type = "trojan", Server = "127.0.0.1", Port = 444, Password = "pw" }
+        ];
+        if (includeHaloNode)
+            nodes.Add(new ProxyNode { Name = "HALO-01", Type = "halo", Server = "127.0.0.1", Port = 8443, Password = "pw" });
         ctrl.Store.SaveSubscription(new HydratedSubscription
         {
             Id = "sub-1",
             Name = "TestProfile",
             Format = "clash",
-            Nodes =
-            [
-                new ProxyNode { Name = "HK-01", Type = "trojan", Server = "127.0.0.1", Port = 443, Password = "pw" },
-                new ProxyNode { Name = "JP-01", Type = "trojan", Server = "127.0.0.1", Port = 444, Password = "pw" }
-            ]
+            Nodes = nodes
         }, makeActiveIfNone: true);
         return ctrl;
     }
@@ -82,6 +85,9 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
                 "/fletch/connections/summary" => """{"uploadTotal":100,"downloadTotal":200,"activeConnections":2}""",
                 "/connections" when method == HttpMethod.Get => """{"uploadTotal":100,"downloadTotal":200,"connections":[]}""",
                 "/fletch/dns/records" => """{"records":[]}""",
+                "/halo/health" => """{"status":"ok","activeQuicStreams":3,"activeH2Streams":1,"activeUdpSessions":2,"udpQueueDrops":0}""",
+                "/halo/stats" => """{"protocol":"halo-v1","streams":{"rawSpliceSwitches":7}}""",
+                "/halo/performance" => """{"quicZeroRttAccepted":5}""",
                 _ when path.StartsWith("/proxies/", StringComparison.Ordinal) && path.EndsWith("/delay", StringComparison.Ordinal) =>
                     """{"delay":42}""",
                 _ when path.StartsWith("/proxies/", StringComparison.Ordinal) && path.EndsWith("/smart", StringComparison.Ordinal) =>
@@ -639,5 +645,204 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
         Assert.Equal("HK-01", switchedStatus.ResolvedNode);
         Assert.Equal("HK-01", switchedStatus.AutoNow);
         Assert.Equal([$"GET {proxyPath}", $"GET {autoPath}"], handler.Requests);
+    }
+
+    [Fact]
+    public async Task RunNetworkDiagnosticsWithTelemetryAsync_ExecutesDiagnosticsSmartAndHaloConcurrently()
+    {
+        var smartPath = $"/proxies/{Uri.EscapeDataString(AppConstants.SmartGroup)}/smart";
+        using var barrier = new ConcurrencyBarrierHandler(
+        [
+            "GET /version",
+            "GET /fletch/info",
+            $"GET {smartPath}",
+            "GET /halo/health",
+            "GET /halo/stats",
+            "GET /halo/performance"
+        ]);
+        using var ctrl = CreateController("conc-diag-telemetry", barrier, running: true, includeHaloNode: true);
+
+        var (diag, smart, haloHealth, haloStats, haloPerf) = await ctrl.RunNetworkDiagnosticsWithTelemetryAsync(
+            new CoreRuntimeStatus { Running = true, SystemProxyOn = false });
+
+        Assert.True(barrier.BarrierMet);
+        Assert.Contains(diag.Checks, c => c.Id == "clashApi" && c.Status == "pass");
+        Assert.NotNull(smart);
+        Assert.Equal("balanced", smart!.Mode);
+        Assert.NotNull(haloHealth);
+        Assert.Equal("ok", haloHealth!.Status);
+        Assert.Equal(3, haloHealth.ActiveQuicStreams);
+        Assert.NotNull(haloStats);
+        Assert.Equal(7, haloStats!.Streams?.RawSpliceSwitches);
+        Assert.NotNull(haloPerf);
+        Assert.Equal(5, haloPerf!.QuicZeroRttAccepted);
+    }
+
+    [Theory]
+    [InlineData("smart")]
+    [InlineData("halo-health")]
+    [InlineData("halo-stats")]
+    [InlineData("halo-perf")]
+    public async Task RunNetworkDiagnosticsWithTelemetryAsync_IsolatesIndividualTelemetryFailures(string failingEndpoint)
+    {
+        var smartPath = $"/proxies/{Uri.EscapeDataString(AppConstants.SmartGroup)}/smart";
+        using var handler = new RecordingClashHandler((req, _) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if ((failingEndpoint == "smart" && path == smartPath)
+                || (failingEndpoint == "halo-health" && path == "/halo/health")
+                || (failingEndpoint == "halo-stats" && path == "/halo/stats")
+                || (failingEndpoint == "halo-perf" && path == "/halo/performance"))
+            {
+                throw new HttpRequestException($"Simulated failure for {failingEndpoint}");
+            }
+
+            return Task.FromResult(RecordingClashHandler.DefaultResponse(req.Method, path));
+        });
+        using var ctrl = CreateController($"diag-isolate-{failingEndpoint}", handler, running: true, includeHaloNode: true);
+        ctrl.RunNetworkDiagnosticsOverrideForTest = (_, _) => Task.FromResult(new NetworkDiagResult { PassCount = 4 });
+
+        var (diag, smart, haloHealth, haloStats, haloPerf) = await ctrl.RunNetworkDiagnosticsWithTelemetryAsync(
+            new CoreRuntimeStatus { Running = true, SystemProxyOn = false });
+
+        Assert.Equal(4, diag.PassCount);
+        if (failingEndpoint == "smart") Assert.Null(smart); else Assert.NotNull(smart);
+        if (failingEndpoint == "halo-health") Assert.Null(haloHealth); else Assert.NotNull(haloHealth);
+        if (failingEndpoint == "halo-stats") Assert.Null(haloStats); else Assert.NotNull(haloStats);
+        if (failingEndpoint == "halo-perf") Assert.Null(haloPerf); else Assert.NotNull(haloPerf);
+    }
+
+    [Fact]
+    public async Task RunNetworkDiagnosticsWithTelemetryAsync_PropagatesPrimaryDiagnosticsFailureAfterDrainingTelemetry()
+    {
+        var telemetryCompleted = 0;
+        using var handler = new RecordingClashHandler(async (req, ct) =>
+        {
+            await Task.Delay(120, ct);
+            Interlocked.Increment(ref telemetryCompleted);
+            return RecordingClashHandler.DefaultResponse(req.Method, req.RequestUri?.AbsolutePath ?? "");
+        });
+        using var ctrl = CreateController("diag-primary-fail", handler, running: true, includeHaloNode: true);
+        ctrl.RunNetworkDiagnosticsOverrideForTest = async (_, ct) =>
+        {
+            await Task.Delay(20, ct);
+            throw new InvalidOperationException("primary diagnostics failed");
+        };
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ctrl.RunNetworkDiagnosticsWithTelemetryAsync(new CoreRuntimeStatus { Running = true, SystemProxyOn = false }));
+
+        Assert.Equal("primary diagnostics failed", ex.Message);
+        Assert.Equal(4, Volatile.Read(ref telemetryCompleted));
+    }
+
+    [Fact]
+    public async Task RunNetworkDiagnosticsWithTelemetryAsync_SkipsTelemetryWhenStoppedAndSkipsHaloWithoutHaloNode()
+    {
+        using var stoppedHandler = new RecordingClashHandler();
+        using var stoppedCtrl = CreateController("diag-stopped", stoppedHandler, running: false, includeHaloNode: true);
+        stoppedCtrl.RunNetworkDiagnosticsOverrideForTest = (_, _) => Task.FromResult(new NetworkDiagResult { SkipCount = 3 });
+
+        var (stoppedDiag, stoppedSmart, stoppedHealth, stoppedStats, stoppedPerf) =
+            await stoppedCtrl.RunNetworkDiagnosticsWithTelemetryAsync(new CoreRuntimeStatus { Running = false, SystemProxyOn = false });
+
+        Assert.Equal(3, stoppedDiag.SkipCount);
+        Assert.Null(stoppedSmart);
+        Assert.Null(stoppedHealth);
+        Assert.Null(stoppedStats);
+        Assert.Null(stoppedPerf);
+        Assert.Empty(stoppedHandler.Requests);
+
+        using var noHaloHandler = new RecordingClashHandler();
+        using var noHaloCtrl = CreateController("diag-no-halo", noHaloHandler, running: true, includeHaloNode: false);
+        noHaloCtrl.RunNetworkDiagnosticsOverrideForTest = (_, _) => Task.FromResult(new NetworkDiagResult { PassCount = 2 });
+
+        var (noHaloDiag, noHaloSmart, noHaloHealth, noHaloStats, noHaloPerf) =
+            await noHaloCtrl.RunNetworkDiagnosticsWithTelemetryAsync(new CoreRuntimeStatus { Running = true, SystemProxyOn = false });
+
+        Assert.Equal(2, noHaloDiag.PassCount);
+        Assert.NotNull(noHaloSmart);
+        Assert.Null(noHaloHealth);
+        Assert.Null(noHaloStats);
+        Assert.Null(noHaloPerf);
+        Assert.Equal(0, noHaloHandler.CountPath("/halo/health"));
+        Assert.Equal(0, noHaloHandler.CountPath("/halo/stats"));
+        Assert.Equal(0, noHaloHandler.CountPath("/halo/performance"));
+    }
+
+    [Fact]
+    public async Task RunNetworkDiagnosticsWithTelemetryAsync_RespectsCancellationToken()
+    {
+        using var preCanceledHandler = new RecordingClashHandler();
+        using var preCanceledCtrl = CreateController("diag-precancel", preCanceledHandler, running: true, includeHaloNode: true);
+        using var alreadyCanceled = new CancellationTokenSource();
+        alreadyCanceled.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            preCanceledCtrl.RunNetworkDiagnosticsWithTelemetryAsync(
+                new CoreRuntimeStatus { Running = true, SystemProxyOn = false }, alreadyCanceled.Token));
+        Assert.Empty(preCanceledHandler.Requests);
+
+        var canceledCount = 0;
+        using var inflightHandler = new RecordingClashHandler(async (req, ct) =>
+        {
+            try
+            {
+                await Task.Delay(5000, ct);
+                return RecordingClashHandler.DefaultResponse(req.Method, req.RequestUri?.AbsolutePath ?? "");
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref canceledCount);
+                throw;
+            }
+        });
+        using var inflightCtrl = CreateController("diag-inflight-cancel", inflightHandler, running: true, includeHaloNode: true);
+        inflightCtrl.RunNetworkDiagnosticsOverrideForTest = async (_, ct) =>
+        {
+            await Task.Delay(5000, ct);
+            return new NetworkDiagResult();
+        };
+        using var cts = new CancellationTokenSource(80);
+
+        var sw = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            inflightCtrl.RunNetworkDiagnosticsWithTelemetryAsync(
+                new CoreRuntimeStatus { Running = true, SystemProxyOn = false }, cts.Token));
+        sw.Stop();
+
+        Assert.True(sw.ElapsedMilliseconds < 1500, $"Expected fast cancellation, got {sw.ElapsedMilliseconds}ms");
+        Assert.Equal(4, Volatile.Read(ref canceledCount));
+    }
+
+    [Fact]
+    public async Task RunNetworkDiagnosticsWithTelemetryAsync_Simulated500MsPerEndpoint_CompletesInParallelBudget()
+    {
+        const int simulatedDelayMs = 500;
+        using var handler = new RecordingClashHandler(async (req, ct) =>
+        {
+            await Task.Delay(simulatedDelayMs, ct);
+            return RecordingClashHandler.DefaultResponse(req.Method, req.RequestUri?.AbsolutePath ?? "");
+        });
+        using var ctrl = CreateController("diag-500ms-bench", handler, running: true, includeHaloNode: true);
+        ctrl.RunNetworkDiagnosticsOverrideForTest = async (_, ct) =>
+        {
+            await Task.Delay(simulatedDelayMs, ct);
+            return new NetworkDiagResult { PassCount = 5 };
+        };
+
+        var sw = Stopwatch.StartNew();
+        var (diag, smart, haloHealth, haloStats, haloPerf) = await ctrl.RunNetworkDiagnosticsWithTelemetryAsync(
+            new CoreRuntimeStatus { Running = true, SystemProxyOn = false });
+        sw.Stop();
+
+        Assert.Equal(5, diag.PassCount);
+        Assert.NotNull(smart);
+        Assert.NotNull(haloHealth);
+        Assert.NotNull(haloStats);
+        Assert.NotNull(haloPerf);
+        // Sequential execution of 5 x 500ms endpoints takes ~2500ms; parallel execution should complete in ~500ms.
+        Assert.True(sw.ElapsedMilliseconds < 1500,
+            $"Expected parallel execution (~{simulatedDelayMs}ms, <1500ms vs ~2500ms sequential), got {sw.ElapsedMilliseconds}ms");
     }
 }

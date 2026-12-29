@@ -211,21 +211,9 @@ public static partial class AppDialogs {
             list.Children.Clear();
             spinner.IsActive = true; list.Children.Add(spinner);
             var st = await ctrl.GetRuntimeStatusAsync(ct: ct);
-            last = await ctrl.Toolbox.RunNetworkDiagnosticsAsync(st.SystemProxyOn, ct); if (scope.Closed) return;
-            SmartInspectResponse? smartSnap = null;
-            HaloHealthResponse? haloHealth = null;
-            HaloStatsResponse? haloStats = null;
-            HaloPerformanceResponse? haloPerf = null;
-            if (st.Running) {
-                try { smartSnap = await ctrl.GetSmartInspectAsync(16, ct); } catch { }
-                var hasHalo = ctrl.GetCachedDisplayNodes().Any(static n => EqI(n.Type, "halo"));
-                if (hasHalo) {
-                    try { haloHealth = await ctrl.GetHaloHealthAsync(ct); } catch { }
-                    try { haloStats = await ctrl.GetHaloStatsAsync(ct); } catch { }
-                    try { haloPerf = await ctrl.GetHaloPerformanceAsync(ct); } catch { }
-                }
-                if (scope.Closed) return;
-            }
+            var (diag, smartSnap, haloHealth, haloStats, haloPerf) = await ctrl.RunNetworkDiagnosticsWithTelemetryAsync(st, ct);
+            if (scope.Closed) return;
+            last = diag;
             spinner.IsActive = false; list.Children.Clear();
             var summary = L(en, $"{last.PassCount} pass · {last.WarnCount} warn · {last.FailCount} fail",
                 $"{last.PassCount} 通过 · {last.WarnCount} 警告 · {last.FailCount} 失败");

@@ -4209,16 +4209,22 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             s.LogLevel = "debug";
         });
 
-        // Non-URL subscription metadata update (including whitespace-only URL)
+        // Non-URL subscription & custom rule-set metadata updates (including whitespace-only URL)
         Assert.True(store.TryUpdateSubscriptionMetadata("sub-main", e =>
         {
             e.Name = "Main Profile Renamed";
             e.AutoUpdateMinutes = 120;
             e.Url = "  https://sub.example.com/api/subSecretPathToken01?token=subTok01  ";
         }));
+        var crsEdit = store.GetCustomRuleSet("crs-1")!;
+        crsEdit.Name = "Corp Rules Renamed";
+        crsEdit.Target = "proxy";
+        crsEdit.Enabled = false;
+        crsEdit.Url = "  https://rules.example.com/crsSecretToken01/list.yaml  ";
+        store.SaveCustomRuleSet(crsEdit);
 
         // Regression check: StoreMutationVersion advanced, SecretMaterialVersion did NOT, and zero SecretMatcher rebuilds occurred
-        Assert.True(store.StoreMutationVersion >= mutVer0 + 10);
+        Assert.True(store.StoreMutationVersion >= mutVer0 + 11);
         Assert.Equal(secretVer0, store.SecretMaterialVersion);
         Assert.Equal(initialRedacted, toolbox.RedactForExport(sample));
         Assert.Equal(1, toolbox.SecretMatcherBuildCountForTest);
@@ -4284,6 +4290,12 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             Target = "direct", Enabled = true, Rules = ["DOMAIN-SUFFIX,a.example,DIRECT"]
         });
         AssertIncrementedAndRedacted("crsSaveSecret05");
+
+        // 6. Custom rule-set URL edit via SaveCustomRuleSet
+        var crsUrlUpdate = store.GetCustomRuleSet("crs-1")!;
+        crsUrlUpdate.Url = "https://rules.example/crsUpdatedSecret06";
+        store.SaveCustomRuleSet(crsUrlUpdate);
+        AssertIncrementedAndRedacted("crsUpdatedSecret06");
 
         // 7. SaveCustomNode
         var cn = store.SaveCustomNode(new CustomNodeRecord
@@ -5109,6 +5121,11 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         }, makeActiveIfNone: true);
 
         Assert.True(store.HasCachedProfile);
+
+        // Warm JIT for projection delegates before measuring per-call thread allocations
+        _ = store.GetSubscriptionPolicyGroups("sub-proj");
+        _ = store.GetSubscriptionRuleCount("sub-proj");
+        _ = store.GetSubscription("sub-proj");
 
         // Warm cache: targeted projections do NOT clone full HydratedSubscription
         var clonesBefore = store.SubscriptionCacheCloneCountForTest;

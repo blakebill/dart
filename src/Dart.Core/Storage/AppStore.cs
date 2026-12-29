@@ -1744,7 +1744,10 @@ public sealed class AppStore {
                 (ex.ObjectGeneration, ex.MetadataRevision, ex.SourceRevision, ex.ContentRevision) = (prevGen, prevMetaRev + 1,
                     srcChanged ? prevSrcRev + 1 : prevSrcRev, !EqI(oldFile, newFile) ? prevContentRev + 1 : prevContentRev);
             }
-            PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _secretMaterialVersion));
+            var urlChanged = isNew ? !string.IsNullOrWhiteSpace(ex.Url) : !Eq(prevUrl, (ex.Url ?? "").Trim());
+            PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+                if (urlChanged) Interlocked.Increment(ref _secretMaterialVersion);
+            });
         });
         return HydrateCrsEntry(ex!, crs.Rules, cloneList: true);
     });

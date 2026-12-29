@@ -373,24 +373,21 @@ public sealed partial class DartController {
         HaloPerformanceResponse? HaloPerformance)> RunNetworkDiagnosticsWithTelemetryAsync(
         CoreRuntimeStatus status, CancellationToken ct = default) {
         ct.ThrowIfCancellationRequested();
-        static async Task<T?> SafeGet<T>(Func<Task<T?>> fn) where T : class {
-            try { return await CA(fn()); } catch { return null; }
-        }
         var diagTask = RunNetworkDiagnosticsOverrideForTest is { } diagOverride
             ? diagOverride(status.SystemProxyOn, ct)
             : Toolbox.RunNetworkDiagnosticsAsync(status.SystemProxyOn, ct);
         var hasHalo = status.Running && GetCachedDisplayNodes().Any(static n => EqIc(n.Type, "halo"));
         var smartTask = status.Running
-            ? SafeGet(() => GetSmartInspectAsync(16, ct))
+            ? TryAsync(() => GetSmartInspectAsync(16, ct))
             : Task.FromResult<SmartInspectResponse?>(null);
         var haloHealthTask = hasHalo
-            ? SafeGet(() => GetHaloHealthAsync(ct))
+            ? TryAsync(() => GetHaloHealthAsync(ct))
             : Task.FromResult<HaloHealthResponse?>(null);
         var haloStatsTask = hasHalo
-            ? SafeGet(() => GetHaloStatsAsync(ct))
+            ? TryAsync(() => GetHaloStatsAsync(ct))
             : Task.FromResult<HaloStatsResponse?>(null);
         var haloPerfTask = hasHalo
-            ? SafeGet(() => GetHaloPerformanceAsync(ct))
+            ? TryAsync(() => GetHaloPerformanceAsync(ct))
             : Task.FromResult<HaloPerformanceResponse?>(null);
         await CA(Task.WhenAll(diagTask, smartTask, haloHealthTask, haloStatsTask, haloPerfTask));
         ct.ThrowIfCancellationRequested();

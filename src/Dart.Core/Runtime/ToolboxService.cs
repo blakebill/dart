@@ -710,13 +710,7 @@ public sealed partial class ToolboxService(
         var (sv, sec) = (store.SecretMaterialVersion, core.ClashApiSecret ?? "");
         lock (_secretCacheLock)
             if (_secretCache is { } c && c.SecretVer == sv && Eq(c.ApiSecret, sec)) return c.Matcher;
-        var m = SecretMatcher.Build(HarvestSecrets());
-        Interlocked.Increment(ref _secretMatcherBuildCountForTest);
-        lock (_secretCacheLock) {
-            if (store.SecretMaterialVersion == sv && Eq(core.ClashApiSecret ?? "", sec))
-                _secretCache = (sv, sec, m);
-        }
-        return m;
+        return BuildAndCacheSecretMatcher(sv, sec, token: null);
     }
     private Task<SecretMatcher?> GetCachedSecretMatcherAsync(CancellationToken ct = default) {
         if (ct.IsCancellationRequested) return Task.FromCanceled<SecretMatcher?>(ct);
@@ -735,7 +729,7 @@ public sealed partial class ToolboxService(
         }
         return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
     }
-    private SecretMatcher? BuildAndCacheSecretMatcher(long sv, string sec, object token) {
+    private SecretMatcher? BuildAndCacheSecretMatcher(long sv, string sec, object? token) {
         SecretMatcher? m = null;
         var built = false;
         try {
@@ -744,11 +738,13 @@ public sealed partial class ToolboxService(
             built = true;
             return m;
         } finally {
-            lock (_secretCacheLock) {
-                if (built && store.SecretMaterialVersion == sv && Eq(core.ClashApiSecret ?? "", sec))
-                    _secretCache = (sv, sec, m);
-                if (_secretCacheRebuild is { } inflight && ReferenceEquals(inflight.Token, token))
-                    _secretCacheRebuild = null;
+            if (built || token != null) {
+                lock (_secretCacheLock) {
+                    if (built && store.SecretMaterialVersion == sv && Eq(core.ClashApiSecret ?? "", sec))
+                        _secretCache = (sv, sec, m);
+                    if (token != null && _secretCacheRebuild is { } inflight && ReferenceEquals(inflight.Token, token))
+                        _secretCacheRebuild = null;
+                }
             }
         }
     }

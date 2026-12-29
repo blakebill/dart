@@ -211,6 +211,7 @@ public static partial class AppDialogs {
             list.Children.Clear();
             spinner.IsActive = true; list.Children.Add(spinner);
             var st = await ctrl.GetRuntimeStatusAsync(ct: ct);
+            if (scope.Closed) return;
             var (diag, smartSnap, haloHealth, haloStats, haloPerf) = await ctrl.RunNetworkDiagnosticsWithTelemetryAsync(st, ct);
             if (scope.Closed) return;
             last = diag;
@@ -247,13 +248,13 @@ public static partial class AppDialogs {
         var (noticeBar, showNotice, stopNotice) = CreateDialogNoticeBar();
         runBtn.Click += async (_, _) => await RunDiagAsync();
         exportBtn.Click += async (_, _) => {
-            if (last == null) return;
+            if (last is not { } report) return;
             exportBtn.IsEnabled = false;
             try {
                 var path = await PickSaveFileAsync(ownerWindow,
                     $"dart-network-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.json", ".json", "JSON Report");
                 if (string.IsNullOrEmpty(path)) return;
-                var json = JsonSerializer.Serialize(last, DartJsonContext.Default.NetworkDiagResult);
+                var json = JsonSerializer.Serialize(report, DartJsonContext.Default.NetworkDiagResult);
                 var redacted = await ctrl.Toolbox.RedactForExportAsync(json);
                 await Task.Run(() => FileUtils.WriteTextAtomic(path, redacted));
                 showNotice(L(en, $"Saved report: {path}", $"诊断报告已导出：{path}"), false);

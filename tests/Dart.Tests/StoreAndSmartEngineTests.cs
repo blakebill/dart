@@ -4441,6 +4441,240 @@ public sealed class StoreAndSmartEngineTests : IDisposable
     }
 
     [Fact]
+    public async Task RedactForExportAsync_AndExportDiagnosticBundleAsync_ColdCacheYieldBeforeHarvest_AndMatchSyncOutput()
+    {
+        var dir = Path.Combine(_tempDir, "secret-async-yield");
+        var store = new AppStore(dir);
+        var sub = store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-async-1",
+            Name = "Async Profile",
+            Url = "https://sub.example.com/api/asyncYieldUrlSecret01?token=asyncTok01",
+            Format = "clash",
+            Nodes =
+            [
+                new ProxyNode
+                {
+                    Name = "HK-Async",
+                    Type = "trojan",
+                    Server = "hk-async.secret.example",
+                    Port = 443,
+                    Password = "asyncYieldNodePass01"
+                }
+            ]
+        }, makeActiveIfNone: true);
+
+        using var core = new CoreManager(store);
+        using var api = new ClashApiClient();
+        const string sample = "server=hk-async.secret.example pass=asyncYieldNodePass01 url=asyncYieldUrlSecret01";
+
+        // 1. Cold-cache RedactForExportAsync must yield before HarvestSecrets runs and match sync RedactForExport
+        var toolbox1 = new ToolboxService(store, core, api, () => Task.FromResult((sub, new BuiltCoreConfig())));
+        using var entered1 = new ManualResetEventSlim(false);
+        using var release1 = new ManualResetEventSlim(false);
+        var callerThreadId = Environment.CurrentManagedThreadId;
+        var harvestThreadId = -1;
+        toolbox1.BeforeHarvestSecretsHookForTest = () =>
+        {
+            harvestThreadId = Environment.CurrentManagedThreadId;
+            entered1.Set();
+            Assert.True(release1.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release HarvestSecrets gate.");
+        };
+
+        var redactTask = toolbox1.RedactForExportAsync(sample);
+        Assert.False(redactTask.IsCompleted);
+        Assert.True(entered1.Wait(TimeSpan.FromSeconds(5)), "Background HarvestSecrets did not start in time.");
+        Assert.False(redactTask.IsCompleted);
+        release1.Set();
+
+        var asyncRedacted = await redactTask;
+        toolbox1.BeforeHarvestSecretsHookForTest = null;
+        Assert.NotEqual(callerThreadId, harvestThreadId);
+        Assert.DoesNotContain("asyncYieldNodePass01", asyncRedacted);
+        Assert.DoesNotContain("asyncYieldUrlSecret01", asyncRedacted);
+        Assert.Equal(1, toolbox1.SecretMatcherBuildCountForTest);
+
+        // Warm cache hit on sync RedactForExport produces identical output without rebuilding
+        var syncRedacted = toolbox1.RedactForExport(sample);
+        Assert.Equal(syncRedacted, asyncRedacted);
+        Assert.Equal(1, toolbox1.SecretMatcherBuildCountForTest);
+
+        // Warm cache hit on async RedactForExportAsync completes synchronously without rebuilding
+        var warmTask = toolbox1.RedactForExportAsync(sample);
+        Assert.True(warmTask.IsCompletedSuccessfully);
+        Assert.Equal(syncRedacted, await warmTask);
+        Assert.Equal(1, toolbox1.SecretMatcherBuildCountForTest);
+
+        // 2. Cold-cache ExportDiagnosticBundleAsync must also yield before HarvestSecrets runs
+        core.AppendGuiLog($"diag log leaking {sample}");
+        var toolbox2 = new ToolboxService(store, core, api, () => Task.FromResult((sub, new BuiltCoreConfig())));
+        using var entered2 = new ManualResetEventSlim(false);
+        using var release2 = new ManualResetEventSlim(false);
+        var bundleHarvestThreadId = -1;
+        toolbox2.BeforeHarvestSecretsHookForTest = () =>
+        {
+            bundleHarvestThreadId = Environment.CurrentManagedThreadId;
+            entered2.Set();
+            Assert.True(release2.Wait(TimeSpan.FromSeconds(5)), "Timed out waiting to release bundle HarvestSecrets gate.");
+        };
+
+        var bundlePath = Path.Combine(dir, "cold-cache-diag-bundle.json");
+        var bundleCallerThreadId = Environment.CurrentManagedThreadId;
+        var exportTask = toolbox2.ExportDiagnosticBundleAsync(bundlePath, systemProxyOn: false);
+        Assert.False(exportTask.IsCompleted);
+        Assert.True(entered2.Wait(TimeSpan.FromSeconds(5)), "Background bundle HarvestSecrets did not start in time.");
+        Assert.False(exportTask.IsCompleted);
+        release2.Set();
+
+        var exportedPath = await exportTask;
+        toolbox2.BeforeHarvestSecretsHookForTest = null;
+        Assert.Equal(bundlePath, exportedPath);
+        Assert.NotEqual(bundleCallerThreadId, bundleHarvestThreadId);
+        Assert.Equal(1, toolbox2.SecretMatcherBuildCountForTest);
+
+        var bundleJson = await File.ReadAllTextAsync(bundlePath);
+        Assert.DoesNotContain("asyncYieldNodePass01", bundleJson);
+        Assert.DoesNotContain("asyncYieldUrlSecret01", bundleJson);
+    }
+
+    [Fact]
+    public async Task RedactForExportAsync_CoalescesConcurrentMisses_RecoversAfterFailure_AndIgnoresStaleRebuild()
+    {
+        var dir = Path.Combine(_tempDir, "secret-async-coalesce");
+        var store = new AppStore(dir);
+        var sub = store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-c-1",
+            Name = "Coalesce Profile 1",
+            Url = "https://sub.example.com/api/coalesceSecretV1",
+            Format = "clash",
+            Nodes =
+            [
+                new ProxyNode
+                {
+                    Name = "Node-1",
+                    Type = "trojan",
+                    Server = "c1.secret.example",
+                    Port = 443,
+                    Password = "coalescePasswordV1"
+                }
+            ]
+        }, makeActiveIfNone: true);
+
+        using var core = new CoreManager(store);
+        using var api = new ClashApiClient();
+        const string sampleV1 = "leak coalescePasswordV1 coalesceSecretV1";
+
+        // 1. Concurrent cold-cache misses coalesce into a single build; canceling one caller does not break others
+        var toolbox1 = new ToolboxService(store, core, api, () => Task.FromResult((sub, new BuiltCoreConfig())));
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        toolbox1.BeforeHarvestSecretsHookForTest = () =>
+        {
+            entered.Set();
+            Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
+        };
+
+        using var cancelOneCts = new CancellationTokenSource();
+        var canceledTask = toolbox1.RedactForExportAsync(sampleV1, cancelOneCts.Token);
+        var concurrentTasks = Enumerable.Range(0, 5)
+            .Select(_ => toolbox1.RedactForExportAsync(sampleV1))
+            .ToArray();
+
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        cancelOneCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledTask);
+
+        release.Set();
+        var results = await Task.WhenAll(concurrentTasks);
+        toolbox1.BeforeHarvestSecretsHookForTest = null;
+
+        Assert.Equal(1, toolbox1.SecretMatcherBuildCountForTest);
+        var expectedV1 = toolbox1.RedactForExport(sampleV1);
+        Assert.All(results, r => Assert.Equal(expectedV1, r));
+        Assert.DoesNotContain("coalescePasswordV1", expectedV1);
+
+        // 2. Pre-canceled token rejects immediately without starting a build
+        var toolboxCanceled = new ToolboxService(store, core, api, () => Task.FromResult((sub, new BuiltCoreConfig())));
+        using var preCanceled = new CancellationTokenSource();
+        preCanceled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => toolboxCanceled.RedactForExportAsync(sampleV1, preCanceled.Token));
+        Assert.Equal(0, toolboxCanceled.SecretMatcherBuildCountForTest);
+
+        // 3. Failure during HarvestSecrets clears in-flight rebuild so subsequent call retries and succeeds
+        var toolboxRetry = new ToolboxService(store, core, api, () => Task.FromResult((sub, new BuiltCoreConfig())));
+        var shouldThrow = true;
+        toolboxRetry.BeforeHarvestSecretsHookForTest = () =>
+        {
+            if (shouldThrow)
+            {
+                throw new InvalidOperationException("transient harvest failure");
+            }
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => toolboxRetry.RedactForExportAsync(sampleV1));
+        Assert.Equal(0, toolboxRetry.SecretMatcherBuildCountForTest);
+
+        shouldThrow = false;
+        var recovered = await toolboxRetry.RedactForExportAsync(sampleV1);
+        toolboxRetry.BeforeHarvestSecretsHookForTest = null;
+        Assert.Equal(expectedV1, recovered);
+        Assert.Equal(1, toolboxRetry.SecretMatcherBuildCountForTest);
+
+        // 4. Stale rebuild finishing after SecretMaterialVersion advances must NOT overwrite the newer cached matcher
+        var toolboxStale = new ToolboxService(store, core, api, () => Task.FromResult((sub, new BuiltCoreConfig())));
+        using var staleEntered = new ManualResetEventSlim(false);
+        using var staleRelease = new ManualResetEventSlim(false);
+        var harvestCalls = 0;
+        toolboxStale.BeforeHarvestSecretsHookForTest = () =>
+        {
+            if (Interlocked.Increment(ref harvestCalls) == 1)
+            {
+                staleEntered.Set();
+                Assert.True(staleRelease.Wait(TimeSpan.FromSeconds(5)));
+            }
+        };
+
+        var staleTask = toolboxStale.RedactForExportAsync(sampleV1);
+        Assert.True(staleEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        // Advance SecretMaterialVersion with a new secret while build #1 is paused
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-c-2",
+            Name = "Coalesce Profile 2",
+            Url = "https://sub.example.com/api/coalesceSecretV2",
+            Format = "clash",
+            Nodes =
+            [
+                new ProxyNode
+                {
+                    Name = "Node-2",
+                    Type = "trojan",
+                    Server = "c2.secret.example",
+                    Port = 443,
+                    Password = "coalescePasswordV2"
+                }
+            ]
+        });
+
+        const string sampleV2 = "leak coalescePasswordV2 coalesceSecretV2";
+        var freshV2 = await toolboxStale.RedactForExportAsync(sampleV2);
+        Assert.DoesNotContain("coalescePasswordV2", freshV2);
+        Assert.DoesNotContain("coalesceSecretV2", freshV2);
+
+        // Release stale build #1; it must not overwrite the newer V2 cache entry
+        staleRelease.Set();
+        await staleTask;
+        toolboxStale.BeforeHarvestSecretsHookForTest = null;
+
+        Assert.Equal(2, toolboxStale.SecretMatcherBuildCountForTest);
+        var cachedV2 = await toolboxStale.RedactForExportAsync(sampleV2);
+        Assert.Equal(freshV2, cachedV2);
+        Assert.Equal(2, toolboxStale.SecretMatcherBuildCountForTest);
+    }
+
+    [Fact]
     public void AppStore_BindAddressValidationRepair_Fingerprint_And_ClashConfigsAotJson()
     {
         var dir = Path.Combine(_tempDir, "lan-store");

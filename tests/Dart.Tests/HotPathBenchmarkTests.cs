@@ -1468,6 +1468,133 @@ public sealed class HotPathBenchmarkTests : IDisposable
     }
 
     [Fact]
+    public async Task RedactForExportAsync_AndExportDiagnosticBundleAsync_ColdCache_50Subscriptions_CallerSyncTimeBenchmark()
+    {
+        const int subCount = 50;
+        const int nodesPerSub = 30;
+        const int runs = 10;
+
+        var benchDir = Path.Combine(_tempDir, "redact-async-cold-50-subs");
+        var store = new AppStore(benchDir);
+        for (var i = 0; i < subCount; i++)
+        {
+            var nodes = new List<ProxyNode>(nodesPerSub);
+            for (var n = 0; n < nodesPerSub; n++)
+            {
+                nodes.Add(new ProxyNode
+                {
+                    Name = $"Sub{i:D2}-Node-{n:D2}",
+                    Type = "trojan",
+                    Server = $"node-{i:D2}-{n:D2}.edge.example.com",
+                    Port = 443,
+                    Password = $"sub{i:D2}_node{n:D2}_secretPassToken"
+                });
+            }
+            store.SaveSubscription(new HydratedSubscription
+            {
+                Id = $"sub-{i:D2}",
+                Name = $"Benchmark Profile {i:D2}",
+                Url = $"https://provider{i:D2}.example.com/sub/secretPathToken{i:D2}?token=tok_{i:D2}_xyz",
+                Format = "clash",
+                Nodes = nodes
+            }, makeActiveIfNone: i == 0);
+        }
+
+        var active = store.GetSubscription("sub-00");
+        Assert.NotNull(active);
+
+        using var core = new CoreManager(store);
+        using var api = new ClashApiClient();
+        var sampleLog =
+            "[12:00:00] [INF] connected node-00-01.edge.example.com pass=sub00_node01_secretPassToken " +
+            "url=https://provider49.example.com/sub/secretPathToken49?token=tok_49_xyz " +
+            "backup=sub49_node29_secretPassToken";
+
+        // Baseline: cold-cache synchronous RedactForExport blocks the caller thread while harvesting 50 subscriptions
+        var syncColdSamples = new double[runs];
+        string? baselineRedacted = null;
+        for (var r = 0; r < runs; r++)
+        {
+            var tb = new ToolboxService(store, core, api, () => Task.FromResult((active!, new BuiltCoreConfig())));
+            var t0 = Stopwatch.GetTimestamp();
+            var redacted = tb.RedactForExport(sampleLog);
+            syncColdSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            baselineRedacted ??= redacted;
+            Assert.Equal(baselineRedacted, redacted);
+            Assert.Equal(1, tb.SecretMatcherBuildCountForTest);
+        }
+
+        // Async RedactForExportAsync: measure caller-thread synchronous time before first await yields
+        var asyncRedactSyncSamples = new double[runs];
+        var asyncRedactYieldedCount = 0;
+        for (var r = 0; r < runs; r++)
+        {
+            var tb = new ToolboxService(store, core, api, () => Task.FromResult((active!, new BuiltCoreConfig())));
+            var t0 = Stopwatch.GetTimestamp();
+            var task = tb.RedactForExportAsync(sampleLog);
+            asyncRedactSyncSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            if (!task.IsCompleted)
+            {
+                asyncRedactYieldedCount++;
+            }
+            var redacted = await task;
+            Assert.Equal(baselineRedacted, redacted);
+            Assert.Equal(1, tb.SecretMatcherBuildCountForTest);
+        }
+
+        // Async ExportDiagnosticBundleAsync: measure caller-thread synchronous time before first await yields
+        var asyncBundleSyncSamples = new double[runs];
+        var asyncBundleYieldedCount = 0;
+        for (var r = 0; r < runs; r++)
+        {
+            var tb = new ToolboxService(store, core, api, () => Task.FromResult((active!, new BuiltCoreConfig())));
+            using var entered = new ManualResetEventSlim(false);
+            using var cts = new CancellationTokenSource();
+            tb.BeforeHarvestSecretsHookForTest = () => entered.Set();
+            var dest = Path.Combine(benchDir, $"bundle-{r}.json");
+
+            var t0 = Stopwatch.GetTimestamp();
+            var task = tb.ExportDiagnosticBundleAsync(dest, systemProxyOn: false, cts.Token);
+            asyncBundleSyncSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            if (!task.IsCompleted)
+            {
+                asyncBundleYieldedCount++;
+            }
+
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            cts.Cancel();
+            try
+            {
+                await task;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                tb.BeforeHarvestSecretsHookForTest = null;
+            }
+        }
+
+        var syncStats = Summarize(syncColdSamples);
+        var asyncRedactStats = Summarize(asyncRedactSyncSamples);
+        var asyncBundleStats = Summarize(asyncBundleSyncSamples);
+
+        Assert.Equal(runs, asyncRedactYieldedCount);
+        Assert.Equal(runs, asyncBundleYieldedCount);
+        Assert.True(asyncRedactStats.P50 < syncStats.P50,
+            $"Expected async RedactForExportAsync caller-sync P50 ({asyncRedactStats.P50:0.000}ms) < sync cold P50 ({syncStats.P50:0.000}ms).");
+        Assert.True(asyncBundleStats.P50 < syncStats.P50,
+            $"Expected async ExportDiagnosticBundleAsync caller-sync P50 ({asyncBundleStats.P50:0.000}ms) < sync cold P50 ({syncStats.P50:0.000}ms).");
+
+        _output.WriteLine(
+            $"ColdCache_50Subs_CallerSyncTime: " +
+            $"SyncRedact P50={syncStats.P50:0.000}ms P95={syncStats.P95:0.000}ms | " +
+            $"AsyncRedactCallerSync P50={asyncRedactStats.P50:0.000}ms P95={asyncRedactStats.P95:0.000}ms (yielded {asyncRedactYieldedCount}/{runs}) | " +
+            $"AsyncBundleCallerSync P50={asyncBundleStats.P50:0.000}ms P95={asyncBundleStats.P95:0.000}ms (yielded {asyncBundleYieldedCount}/{runs})");
+    }
+
+    [Fact]
     public async Task LiveRepeaterAndBackgroundProjection_BeforeAfterBenchmark_300Connections()
     {
         const int maxConnections = 300;

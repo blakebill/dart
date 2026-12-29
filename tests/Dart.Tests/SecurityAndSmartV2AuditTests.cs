@@ -1115,11 +1115,6 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
 
         (string Key, string ExpectedZh, string ExpectedEn)[] requiredI18n =
         [
-            ("quality.excellent", "极佳", "Excellent"),
-            ("quality.good", "稳定", "Stable"),
-            ("quality.fair", "一般", "Fair"),
-            ("quality.poor", "较差", "Poor"),
-            ("quality.offline", "离线", "Offline"),
             ("tools.mainConfig", "主配置编辑器", "Main Config Editor"),
         ];
         foreach (var (key, expectedZh, expectedEn) in requiredI18n)

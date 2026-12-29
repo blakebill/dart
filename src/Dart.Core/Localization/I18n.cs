@@ -30,8 +30,7 @@ public static class I18n {
         "subs.rollback|恢复上一版本|Restore Previous;subs.delete|删除|Remove;subs.viaProxy|通过代理更新|Update via proxy;" +
         "nodes.searchPlaceholder|搜索节点...|Search nodes...;nodes.test|测速|Test;nodes.timeout|超时|Timeout;" +
         "nodes.allRegions|全部地区|All regions;nodes.forcePin|强制覆盖当前策略组|Force override active group;" +
-        "nodes.clearPin|取消强制覆盖|Clear force override;quality.good|稳定|Stable;" +
-        "quality.excellent|极佳|Excellent;quality.fair|一般|Fair;quality.poor|较差|Poor;quality.offline|离线|Offline;" +
+        "nodes.clearPin|取消强制覆盖|Clear force override;" +
         "conns.searchPlaceholder|搜索域名、IP、规则或节点...|Search host, IP, rule, or node...;" +
         "conns.closeMatches|断开匹配连接|Close Matches;conns.closeAll|断开全部|Close All;conns.reset|重置|Reset;" +
         "dns.searchPlaceholder|搜索域名、IP 或上游...|Search domain, IP, or upstream...;" +

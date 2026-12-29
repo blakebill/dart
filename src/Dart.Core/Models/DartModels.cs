@@ -1185,15 +1185,6 @@ public sealed class NetworkDiagResult {
     public int FailCount { get; set; }
     public int SkipCount { get; set; }
 }
-public sealed class ConfigCheckResult {
-    public string ValidationStatus { get; set; } = "pass";
-    public int GeneratedNodes { get; set; }
-    public string ValidationMessage { get; set; } = "";
-    public int DroppedNodes { get; set; }
-    public int IncompatibleNodes { get; set; }
-    public List<string> IncompatibleReasons { get; set; } = [];
-    public int GeneratedRules { get; set; }
-}
 public sealed class UpdateCheckInfo {
     public bool HasUpdate { get; set; }
     public string? LatestVersion { get; set; }

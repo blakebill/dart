@@ -718,14 +718,15 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         };
         ctrl.Store.SaveSubscription(sub, makeActiveIfNone: true);
 
-        // 1. ConfigCheckResult keeps valid VLESS Reality, reports skipped WireGuard metadata, and passes fletch.exe --check
-        var check = await ctrl.Toolbox.CheckConfigAsync();
-        Assert.Equal("pass", check.ValidationStatus);
-        Assert.Equal(2, check.GeneratedNodes);
-        Assert.Equal(1, check.DroppedNodes);
-        Assert.Equal(1, check.IncompatibleNodes);
-        Assert.DoesNotContain("vless-reality", check.IncompatibleReasons);
-        Assert.Contains("protocol:wireguard", check.IncompatibleReasons);
+        // 1. Built config keeps valid VLESS Reality, reports skipped WireGuard metadata, and passes fletch.exe --check
+        var (_, built) = await ctrl.BuildCurrentConfigInternalAsync();
+        var (ok, output) = await ctrl.Core.ValidateConfigYamlAsync(built.Yaml);
+        Assert.True(ok, $"ValidateConfigYamlAsync failed: {output}");
+        Assert.Equal(2, built.GeneratedNodes);
+        Assert.Equal(1, built.DroppedNodes);
+        Assert.Equal(1, built.IncompatibleNodes);
+        Assert.DoesNotContain("vless-reality", built.IncompatibleReasons);
+        Assert.Contains("protocol:wireguard", built.IncompatibleReasons);
 
         // 2. Network diagnostics report Fletch engine + geodataBackend check
         var diag = await ctrl.Toolbox.RunNetworkDiagnosticsAsync(systemProxyEnabled: false);

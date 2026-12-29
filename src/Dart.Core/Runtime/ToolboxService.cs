@@ -637,16 +637,6 @@ public sealed partial class ToolboxService(
             var json = await CA(UpdateService.GetHttpClient(proxyPort, false).GetStringAsync("https://api.ipify.org?format=json", t));
             return (JsonSerializer.Deserialize(json, Jc.Default.IpifyResponseDto)?.Ip, sw.ElapsedMilliseconds, null);
         }, static (ex, sw) => (null, sw.ElapsedMilliseconds, ex.Message));
-    public async Task<ConfigCheckResult> CheckConfigAsync(CancellationToken ct = default) {
-        var (_, built) = await CA(buildCurrentConfig()); var (st, msg) = ("missing", "Fletch binary is not installed.");
-        if (core.ResolveBinaryPath() != null && await CA(core.ValidateConfigYamlAsync(built.Yaml, ct)) is var (ok, outp))
-            (st, msg) = (ok ? "pass" : "fail", HasText(outp) ? outp : $"Configuration test {(ok ? "passed" : "failed")}.");
-        return new() {
-            ValidationStatus = st, ValidationMessage = msg, GeneratedNodes = built.GeneratedNodes,
-            DroppedNodes = built.DroppedNodes, IncompatibleNodes = built.IncompatibleNodes,
-            IncompatibleReasons = [.. built.IncompatibleReasons], GeneratedRules = built.GeneratedRules
-        };
-    }
     public async Task<string> ExportDiagnosticBundleAsync(string destinationPath, bool systemProxyOn, CancellationToken ct = default) {
         var matcher = GetCachedSecretMatcher();
         var (diag, ver) = (await CA(RunNetworkDiagnosticsAsync(systemProxyOn, ct)), await CA(core.GetCoreVersionAsync(ct)));

@@ -354,8 +354,9 @@ public sealed class ParsersAndConverterTests : IDisposable
             Assert.True(st.Running);
             Assert.False(st.SystemProxyOn);
 
-            var checkRes = await ctrl.Toolbox.CheckConfigAsync();
-            Assert.True(checkRes.ValidationStatus == "pass", $"CheckConfigAsync failed: {checkRes.ValidationMessage}");
+            var (_, built) = await ctrl.BuildCurrentConfigInternalAsync();
+            var (ok, output) = await ctrl.Core.ValidateConfigYamlAsync(built.Yaml);
+            Assert.True(ok, $"ValidateConfigYamlAsync failed: {output}");
 
             var routeLan = await ctrl.Toolbox.InspectRouteAsync("192.168.1.1");
             Assert.Equal("DIRECT", routeLan.FinalOutbound);

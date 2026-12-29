@@ -27,6 +27,7 @@ public sealed class FetchedSubscriptionResult {
     public string? ProfileName { get; init; }
     public int? UpdateIntervalMinutes { get; init; }
     public string? WebPageUrl { get; init; }
+    public string? UserAgent { get; init; }
 }
 
 public static class SubscriptionService {
@@ -39,6 +40,14 @@ public static class SubscriptionService {
     private static readonly string[] SubscriptionUserAgents = [
         "clash-verge/v2.2.3", "mihomo/1.19.10", "ClashMetaForAndroid/2.11.5.Meta", "clash.meta",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" ];
+
+    public static string? NormalizeKnownUserAgent(string? userAgent) {
+        if (string.IsNullOrWhiteSpace(userAgent)) return null;
+        var trimmed = userAgent.Trim();
+        foreach (var known in SubscriptionUserAgents)
+            if (string.Equals(known, trimmed, Ord)) return known;
+        return null;
+    }
 
     private static SocketsHttpHandler CreateHttpHandler(int proxyPort) => new() {
         AutomaticDecompression = DecompressionMethods.All, AllowAutoRedirect = true, MaxAutomaticRedirections = 5,
@@ -108,42 +117,77 @@ public static class SubscriptionService {
         return new() { Format = "unknown", Diagnostics = linkDiag, YamlSyntaxError = firstYamlError };
     }
 
+    public static Task<FetchedSubscriptionResult> FetchSubscriptionAsync(
+        string url, int proxyPort, CancellationToken ct = default, int fallbackProxyPort = 0) =>
+        FetchSubscriptionAsync(url, proxyPort, ct, fallbackProxyPort, preferredUserAgent: null, preferredFormat: null);
+
     public static async Task<FetchedSubscriptionResult> FetchSubscriptionAsync(
-        string url, int proxyPort, CancellationToken ct = default, int fallbackProxyPort = 0) {
+        string url, int proxyPort, CancellationToken ct, int fallbackProxyPort,
+        string? preferredUserAgent, string? preferredFormat = null) {
         var uri = ParseHttpUri(url, "Subscription URL");
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct); cts.CancelAfter(TimeSpan.FromSeconds(45));
         int? altPort = proxyPort > 0 ? 0 : (fallbackProxyPort > 0 ? fallbackProxyPort : null);
-        var (clash, links, err, tryAlt) = await TryFetchOnRouteAsync(uri, proxyPort, cts.Token, ct).ConfigureAwait(false);
+        var prefUa = NormalizeKnownUserAgent(preferredUserAgent);
+        var (clash, links, err, tryAlt) = await TryFetchOnRouteAsync(uri, proxyPort, cts.Token, ct, prefUa, preferredFormat).ConfigureAwait(false);
         if (clash != null) return clash;
         if (links == null && tryAlt && altPort.HasValue && !cts.IsCancellationRequested) {
-            var (ac, al, ae, _) = await TryFetchOnRouteAsync(uri, altPort.Value, cts.Token, ct).ConfigureAwait(false);
+            var (ac, al, ae, _) = await TryFetchOnRouteAsync(uri, altPort.Value, cts.Token, ct, prefUa, preferredFormat).ConfigureAwait(false);
             if (ac != null) return ac; links ??= al; err = ae ?? err;
         }
         return links ?? throw (err ?? new InvalidDataException(
             "Subscription response did not contain any valid Clash config or proxy links."));
     }
     private static async Task<(FetchedSubscriptionResult? Clash, FetchedSubscriptionResult? Links, Exception? Error, bool TryAlt)>
-        TryFetchOnRouteAsync(Uri uri, int routePort, CancellationToken overallCt, CancellationToken userCt) {
+        TryFetchOnRouteAsync(Uri uri, int routePort, CancellationToken overallCt, CancellationToken userCt,
+            string? preferredUserAgent = null, string? preferredFormat = null) {
         FetchedSubscriptionResult? linksFb = null; Exception? lastErr = null; bool tryAlt = false; int linksHits = 0;
-        foreach (var ua in SubscriptionUserAgents) {
+        var hasSavedPreference = preferredUserAgent != null
+            && (string.Equals(preferredFormat, "links", IC) || string.Equals(preferredFormat, "clash", IC));
+        var totalAttempts = preferredUserAgent != null ? SubscriptionUserAgents.Length + 1 : SubscriptionUserAgents.Length;
+        for (var i = 0; i < totalAttempts; i++) {
+            string ua;
+            bool isPreferredAttempt;
+            if (preferredUserAgent != null) {
+                if (i == 0) { ua = preferredUserAgent; isPreferredAttempt = hasSavedPreference; } else {
+                    ua = SubscriptionUserAgents[i - 1];
+                    if (Eq(ua, preferredUserAgent)) continue;
+                    isPreferredAttempt = false;
+                }
+            } else {
+                ua = SubscriptionUserAgents[i];
+                isPreferredAttempt = false;
+            }
             if (linksFb != null && ua.StartsWith("Mozilla/5.0", Ord)) break;
             if (overallCt.IsCancellationRequested) { userCt.ThrowIfCancellationRequested(); lastErr ??= new TimeoutException("Timed out fetching subscription."); break; }
             try {
                 var r = await ExecuteGetAsync(uri, ua, routePort, overallCt).ConfigureAwait(false);
                 if (r.StatusCode is < 200 or >= 300) {
                     lastErr = new HttpRequestException($"Subscription server returned HTTP {r.StatusCode}.");
-                    if (r.StatusCode is 400 or 401 or 403 or 406) { tryAlt = true; continue; }
+                    if (isPreferredAttempt || r.StatusCode is 400 or 401 or 403 or 406) { tryAlt = true; continue; }
                     if (r.StatusCode is >= 500 or 407) tryAlt = true; break;
                 }
                 var parsed = await ParseContentAsync(r.Body, userCt).ConfigureAwait(false);
                 var cur = new FetchedSubscriptionResult {
                     Raw = r.Body, Parsed = parsed, UserInfo = r.UserInfo,
-                    ProfileName = r.ProfileName, UpdateIntervalMinutes = r.UpdateIntervalMinutes, WebPageUrl = r.WebPageUrl
+                    ProfileName = r.ProfileName, UpdateIntervalMinutes = r.UpdateIntervalMinutes, WebPageUrl = r.WebPageUrl,
+                    UserAgent = ua
                 };
                 if (parsed.Format == "clash" && (parsed.Nodes.Count > 0 || parsed.ClashProxyProviders.Count > 0))
                     return (cur, linksFb, null, false);
-                if (parsed.Format == "links" && parsed.Nodes.Count > 0) { linksFb ??= cur; if (++linksHits >= 2) break; } else tryAlt = true;
-            } catch (OperationCanceledException) when (userCt.IsCancellationRequested) { throw; } catch (OperationCanceledException) { lastErr = new TimeoutException("Timed out fetching subscription."); tryAlt = true; break; } catch (Exception ex) { lastErr = ex; tryAlt = true; break; }
+                if (parsed.Format == "links" && parsed.Nodes.Count > 0) {
+                    if (isPreferredAttempt) return (null, cur, null, false);
+                    linksFb ??= cur;
+                    if (++linksHits >= 2) break;
+                } else tryAlt = true;
+            } catch (OperationCanceledException) when (userCt.IsCancellationRequested) { throw; } catch (OperationCanceledException) {
+                lastErr = new TimeoutException("Timed out fetching subscription."); tryAlt = true;
+                if (isPreferredAttempt) continue;
+                break;
+            } catch (TimeoutException ex) {
+                lastErr = ex; tryAlt = true;
+                if (isPreferredAttempt) continue;
+                break;
+            } catch (Exception ex) { lastErr = ex; tryAlt = true; break; }
         }
         return (null, linksFb, lastErr, tryAlt);
     }

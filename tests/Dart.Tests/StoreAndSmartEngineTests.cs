@@ -5226,6 +5226,56 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task UpdateSubscriptionMetadataAsync_UrlChangeClearsPreferredUserAgent_AndOmitsNullInJson()
+    {
+        var tempRoot = Path.Combine(_tempDir, $"pref-ua-meta-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        using var ctrl = new DartController(tempRoot);
+
+        var saved = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-pref-ua",
+            Name = "Initial",
+            Url = "https://example.com/sub-v1",
+            Format = "links",
+            PreferredUserAgent = "mihomo/1.19.10",
+            Nodes = [new ProxyNode { Name = "N1", Type = "ss", Server = "1.2.3.4", Port = 443 }],
+            Raw = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@1.2.3.4:443#N1"
+        });
+
+        Assert.Equal("mihomo/1.19.10", saved.PreferredUserAgent);
+        Assert.True(ctrl.Store.TryBeginSubscriptionRefresh(saved.Id, 1_700_000_000_000L, out var ticket));
+        Assert.Equal("mihomo/1.19.10", ticket.PreferredUserAgent);
+        Assert.Equal("links", ticket.Format);
+
+        var indexPath = ctrl.Store.ConfigPath;
+        Assert.Contains("\"preferredUserAgent\": \"mihomo/1.19.10\"", await File.ReadAllTextAsync(indexPath));
+
+        // Non-URL metadata update preserves PreferredUserAgent.
+        await ctrl.UpdateSubscriptionMetadataAsync(saved.Id, "Renamed", "https://example.com/sub-v1", 60, true);
+        Assert.Equal("mihomo/1.19.10", ctrl.Store.GetSubscriptionMetadata(saved.Id)?.PreferredUserAgent);
+
+        // Changing the URL clears PreferredUserAgent and omits it from persisted JSON.
+        await ctrl.UpdateSubscriptionMetadataAsync(saved.Id, "Renamed", "https://example.com/sub-v2", 60, true);
+        Assert.Null(ctrl.Store.GetSubscriptionMetadata(saved.Id)?.PreferredUserAgent);
+        Assert.DoesNotContain("preferredUserAgent", await File.ReadAllTextAsync(indexPath));
+
+        // Unknown/sensitive user agent values are rejected and never persisted.
+        Assert.Null(Dart.Core.Parsers.SubscriptionService.NormalizeKnownUserAgent("SecretTokenUA/1.0 token=abc"));
+        var sanitized = ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-unknown-ua",
+            Name = "UnknownUA",
+            Url = "https://example.com/sub-v3",
+            Format = "links",
+            PreferredUserAgent = "SecretTokenUA/1.0 token=abc",
+            Nodes = [new ProxyNode { Name = "N2", Type = "ss", Server = "1.2.3.5", Port = 443 }],
+            Raw = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@1.2.3.5:443#N2"
+        });
+        Assert.Null(sanitized.PreferredUserAgent);
+    }
+
     public void Dispose()
     {
         try

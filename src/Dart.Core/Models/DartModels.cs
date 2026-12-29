@@ -462,6 +462,7 @@ public class SubscriptionMetadata {
     public string Name { get; set; } = "";
     public string Url { get; set; } = "";
     public string Format { get; set; } = "clash";
+    [JI(Condition = JIC.WhenWritingNull)] public string? PreferredUserAgent { get; set; }
     public int AutoUpdateMinutes { get; set; }
     public bool UpdateViaProxy { get; set; }
     public long AutoUpdateLastAttemptAt { get; set; }
@@ -479,8 +480,8 @@ public class SubscriptionMetadata {
     [JI(Condition = JIC.WhenWritingNull)] public string? OverrideYaml { get; set; }
     [JI] public bool CanRollback { get; set; }
     public void CopyMetadataTo(SubscriptionMetadata d) {
-        (d.Id, d.Name, d.Url, d.Format, d.AutoUpdateMinutes, d.UpdateViaProxy) =
-            (Id, Name, Url, Format, AutoUpdateMinutes, UpdateViaProxy);
+        (d.Id, d.Name, d.Url, d.Format, d.PreferredUserAgent, d.AutoUpdateMinutes, d.UpdateViaProxy) =
+            (Id, Name, Url, Format, PreferredUserAgent, AutoUpdateMinutes, UpdateViaProxy);
         (d.AutoUpdateLastAttemptAt, d.UserInfo, d.UpdatedAt, d.ConfigHash, d.WebPageUrl) =
             (AutoUpdateLastAttemptAt, UserInfo?.Clone(), UpdatedAt, ConfigHash, WebPageUrl);
         (d.NodeCount, d.ProviderCount, d.CanRollback) = (NodeCount, ProviderCount, CanRollback);

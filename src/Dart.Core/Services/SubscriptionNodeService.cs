@@ -124,15 +124,15 @@ public sealed class SubscriptionNodeService(
         ParsedSubscriptionResult parsed;
         string raw, url = "";
         SubscriptionUserInfo? userInfo = null;
-        string? fetchedName = null, webPageUrl = null;
+        string? fetchedName = null, webPageUrl = null, preferredUserAgent = null;
         var autoUpdateMinutes = 0;
         if (!trimmed.Contains('\n') && !trimmed.Contains('\r')
             && (trimmed.StartsWith("http://", IC) || trimmed.StartsWith("https://", IC))) {
             var fetch = _hooks.FetchSubscriptionAsync ?? SubscriptionService.FetchSubscriptionAsync;
             var f = await CA(fetch(trimmed, RunningProxyPort, ct, 0));
             RequireNodesOrProviders(f.Parsed, "Subscription response did not contain any valid nodes or proxy-providers.");
-            (parsed, raw, url, userInfo, fetchedName, autoUpdateMinutes, webPageUrl) =
-                (f.Parsed, f.Raw, trimmed, f.UserInfo, f.ProfileName, f.UpdateIntervalMinutes ?? 0, f.WebPageUrl);
+            (parsed, raw, url, userInfo, fetchedName, autoUpdateMinutes, webPageUrl, preferredUserAgent) =
+                (f.Parsed, f.Raw, trimmed, f.UserInfo, f.ProfileName, f.UpdateIntervalMinutes ?? 0, f.WebPageUrl, f.UserAgent);
         } else {
             parsed = await CA(SubscriptionService.ParseContentAsync(trimmed, ct));
             RequireNodesOrProviders(parsed, "Could not parse any valid Clash nodes or share links.");
@@ -143,7 +143,8 @@ public sealed class SubscriptionNodeService(
             : GenerateRandomProfileName(names);
         var sub = new HydratedSubscription {
             Id = Guid.NewGuid().ToString(), Name = name, Url = url, UserInfo = userInfo,
-            AutoUpdateMinutes = autoUpdateMinutes, WebPageUrl = webPageUrl
+            AutoUpdateMinutes = autoUpdateMinutes, WebPageUrl = webPageUrl,
+            PreferredUserAgent = SubscriptionService.NormalizeKnownUserAgent(preferredUserAgent)
         };
         var saved = _store.SaveSubscription(ApplyParsed(sub, parsed, raw, NowMs()), true);
         var dropDiag = parsed.Diagnostics.HasDrops ? parsed.Diagnostics.Clone("import") : null;
@@ -166,6 +167,7 @@ public sealed class SubscriptionNodeService(
             e.Url = trimmedUrl;
             e.AutoUpdateMinutes = autoUpdateMinutes;
             e.UpdateViaProxy = updateViaProxy;
+            if (urlChanged) e.PreferredUserAgent = null;
         });
         if (!found) {
             EndTxLog(txId, "UpdateSubscriptionMetadata", OperationResultStatus.FailedWithoutChange, sw.ElapsedMilliseconds, "not found");
@@ -255,12 +257,15 @@ public sealed class SubscriptionNodeService(
             if (Blank(ticket.Url))
                 throw new InvalidOperationException("Local profiles do not have a remote URL to update.");
             var port = RunningProxyPort;
-            var fetch = _hooks.FetchSubscriptionAsync ?? SubscriptionService.FetchSubscriptionAsync;
-            var fetched = await CA(fetch(ticket.Url, ticket.UpdateViaProxy ? port : 0, rct, ticket.UpdateViaProxy ? 0 : port));
+            var (primaryPort, fallbackPort) = (ticket.UpdateViaProxy ? port : 0, ticket.UpdateViaProxy ? 0 : port);
+            var fetched = _hooks.FetchSubscriptionAsync != null
+                ? await CA(_hooks.FetchSubscriptionAsync(ticket.Url, primaryPort, rct, fallbackPort))
+                : await CA(SubscriptionService.FetchSubscriptionAsync(
+                    ticket.Url, primaryPort, rct, fallbackPort, ticket.PreferredUserAgent, ticket.Format));
             RequireNodesOrProviders(fetched.Parsed,
                 "Subscription update returned 0 nodes and 0 proxy-providers; kept existing configuration.");
             if (!_store.TryCommitSubscriptionRefresh(in ticket, fetched.Parsed, fetched.Raw, fetched.UserInfo,
-                NowMs(), out var status, out var prev, out var saved, fetched.WebPageUrl)) {
+                NowMs(), out var status, out var prev, out var saved, fetched.WebPageUrl, fetched.UserAgent)) {
                 throw status switch {
                     RefreshCommitStatus.Deleted or RefreshCommitStatus.Replaced =>
                         new KeyNotFoundException("Subscription was deleted or replaced during update."),

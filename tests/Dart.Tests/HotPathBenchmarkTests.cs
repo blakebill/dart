@@ -2212,7 +2212,14 @@ public sealed class HotPathBenchmarkTests : IDisposable
                 _ when path.StartsWith("/proxies/", StringComparison.Ordinal) && path.EndsWith("/smart", StringComparison.Ordinal) =>
                     """{"mode":"balanced","buckets":[],"decisions":[]}""",
                 _ when path.StartsWith("/proxies/", StringComparison.Ordinal) =>
-                    """{"name":"🚀 Proxy","type":"Selector","now":"HK-01"}""",
+                    Uri.UnescapeDataString(path["/proxies/".Length..]) switch
+                    {
+                        AppConstants.ProxyGroup => """{"name":"🚀 Proxy","type":"Selector","now":"♻️ Auto"}""",
+                        AppConstants.AutoGroup => """{"name":"♻️ Auto","type":"URLTest","now":"HK-01"}""",
+                        AppConstants.SmartGroup => """{"name":"🧠 Smart","type":"Smart","now":"HK-01"}""",
+                        AppConstants.FallbackGroup => """{"name":"🛟 Fallback","type":"Fallback","now":"HK-01"}""",
+                        _ => """{"name":"HK-01","type":"Trojan","now":"HK-01"}"""
+                    },
                 _ => "{}"
             };
 
@@ -2260,6 +2267,8 @@ public sealed class HotPathBenchmarkTests : IDisposable
             statusRuns++;
             var st = await ctrl.GetRuntimeStatusAsync(queryAllGroups: false);
             Assert.True(st.Running);
+            Assert.Equal(AppConstants.AutoGroup, st.Selected);
+            Assert.Equal("HK-01", st.ResolvedNode);
         }, warmup, runs);
         var statusTotalReqs = handler.TotalRequests;
         var statusFletchInfoReqs = handler.FletchInfoRequests;
@@ -2310,7 +2319,8 @@ public sealed class HotPathBenchmarkTests : IDisposable
         _output.WriteLine($"| VerifyRuntimeConfigAsync | {verifyMedianMs:0.0} | {verifyReqsPerRun:0.0} | - |");
 
         Assert.Equal(0, statusFletchInfoReqs);
-        Assert.Equal(1.0, statusReqsPerRun);
+        Assert.Equal(2.0, statusReqsPerRun);
+        Assert.True(statusMedianMs < perReqDelayMs * 2.0, $"Expected parallel GetRuntimeStatusAsync (<{perReqDelayMs * 2.0}ms), got {statusMedianMs}ms");
         Assert.True(ipcMedianMs < perReqDelayMs * 2.0, $"Expected parallel HandleGetStatusAsync (<{perReqDelayMs * 2.0}ms), got {ipcMedianMs}ms");
         Assert.True(prewarmMedianMs < perReqDelayMs * 2.0, $"Expected parallel PrewarmLiveViewCachesAsync (<{perReqDelayMs * 2.0}ms), got {prewarmMedianMs}ms");
         Assert.True(verifyMedianMs < perReqDelayMs * 2.0, $"Expected parallel VerifyRuntimeConfigAsync (<{perReqDelayMs * 2.0}ms), got {verifyMedianMs}ms");

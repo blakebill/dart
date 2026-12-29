@@ -198,18 +198,10 @@ public sealed class ClashApiClient : IDisposable {
         string groupName = SmartGroup, int limit = 64, CancellationToken ct = default) =>
         GetAsync($"/proxies/{Uri.EscapeDataString(groupName)}/smart?limit={Math.Clamp(limit, 1, 256)}",
             Jc.Default.SmartInspectResponse, 4000, ok: false, unsup: true, ct: ct);
-    public Task<SmartDecisionsResponse?> GetSmartDecisionsAsync(
-        int limit = 64, string? groupName = null, CancellationToken ct = default) {
-        var q = $"/smart/decisions?limit={Math.Clamp(limit, 1, 512)}";
-        if (HasText(groupName)) q += $"&group={Uri.EscapeDataString(groupName.Trim())}";
-        return GetAsync(q, Jc.Default.SmartDecisionsResponse, 4000, ok: false, unsup: true, ct: ct);
-    }
     public Task<HaloHealthResponse?> GetHaloHealthAsync(CancellationToken ct = default) =>
         GetAsync("/halo/health", Jc.Default.HaloHealthResponse, 4000, ok: false, unsup: true, ct: ct);
     public Task<HaloStatsResponse?> GetHaloStatsAsync(CancellationToken ct = default) =>
         GetAsync("/halo/stats", Jc.Default.HaloStatsResponse, 4000, ok: false, unsup: true, ct: ct);
-    public Task<HaloCarriersResponse?> GetHaloCarriersAsync(CancellationToken ct = default) =>
-        GetAsync("/halo/carriers", Jc.Default.HaloCarriersResponse, 4000, ok: false, unsup: true, ct: ct);
     public Task<HaloPerformanceResponse?> GetHaloPerformanceAsync(CancellationToken ct = default) =>
         GetAsync("/halo/performance", Jc.Default.HaloPerformanceResponse, 4000, ok: false, unsup: true, ct: ct);
     public Task<ConnectionsResponse?> GetConnectionsRawAsync(CancellationToken ct = default) =>
@@ -412,8 +404,6 @@ public sealed class ClashApiClient : IDisposable {
             return await CA(JsonSerializer.DeserializeAsync(s, Jc.Default.FletchRouteExplainResponse, cts.Token));
         } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { return null; }
     }
-    public Task<DialFeedbackResponse?> GetDialFeedbackAsync(long sinceSeq, CancellationToken ct = default) =>
-        GetAsync($"/fletch/dial-feedback?since={sinceSeq}&signals=1", Jc.Default.DialFeedbackResponse, unsup: true, ct: ct);
     public async Task<List<ClashRuleItem>> GetLiveRulesAsync(CancellationToken ct = default) =>
         (await CA(GetAsync("/rules", Jc.Default.ClashRulesResponse, 8000, false, ct: ct)))?.Rules ?? [];
     public async Task<FletchGeodataInspectResult> ReloadFletchGeoDataAsync(CancellationToken ct = default) =>

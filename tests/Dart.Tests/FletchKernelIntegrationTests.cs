@@ -366,21 +366,6 @@ public sealed class FletchKernelIntegrationTests : IDisposable
                 l.Line.Contains("[TCP]", StringComparison.Ordinal) &&
                 l.Line.Contains("resumed-info.example", StringComparison.OrdinalIgnoreCase));
 
-            // 6. Verify native /fletch/dial-feedback endpoint
-            var feedback = await api.GetDialFeedbackAsync(0, cts.Token);
-            Assert.NotNull(feedback);
-            Assert.NotNull(feedback!.Events);
-            Assert.Contains(feedback.Events!, e =>
-                e.Group == AppConstants.SmartGroup &&
-                e.Proxy == "Dead-Socks" &&
-                !e.Success &&
-                !string.IsNullOrWhiteSpace(e.Phase));
-            Assert.Contains(feedback.Events!, e =>
-                e.Group == AppConstants.SmartGroup &&
-                e.Proxy == "Live-Socks" &&
-                e.Success &&
-                !string.IsNullOrWhiteSpace(e.Phase));
-
             // 7. Verify Clash API delay test & mode switching
             var delay = await api.TestNodeDelayAsync("Live-Socks", testUrl, force: true, ct: cts.Token);
             Assert.True(delay is > 0 and < 5000, $"Expected valid latency from /proxies/Live-Socks/delay, got {delay}");

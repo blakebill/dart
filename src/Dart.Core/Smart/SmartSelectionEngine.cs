@@ -12,7 +12,7 @@ namespace Dart.Core.Smart;
 
 /// <summary>
 /// Read-only client telemetry projection and physical network fingerprint service backed by
-/// Fletch Smart v2 (<c>/proxies/{name}/smart</c> and <c>/smart/decisions</c>).
+/// Fletch Smart v2 (<c>/proxies/{name}/smart</c>).
 /// Automatic node selection, probing, bucketing, hysteresis, and failover live exclusively
 /// inside the Fletch kernel so the client never overrides Smart v2 with stale PUT requests.
 /// </summary>

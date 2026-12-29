@@ -120,7 +120,7 @@ Version metadata (`AppConstants.AppVersion`) is generated at build time from `Di
    - `CoreConfigBuilder.MainConfig.cs` manages the persisted Main Configuration YAML (`AppSettings.MainConfigYaml`): default template generation, bidirectional GUI scalar synchronization, strict validation (rejecting prohibited keys and Dart-managed sections), listener topology key calculation for hot-reload vs. restart decisions, safe overlay merging into the emitted Fletch YAML, and secret harvesting for diagnostic redaction.
    - Before replacing a running core or starting fresh, `CoreManager` validates the generated YAML with `fletch.exe --check`.
 3. **Fletch Smart v2 Telemetry Projection (`SmartSelectionEngine`)**:
-   - Fletch Core natively owns Smart v2 automatic node selection, probing, hysteresis, failover, and state persistence across reloads. `SmartSelectionEngine` projects read-only kernel telemetry from `/proxies/{name}/smart` and `/smart/decisions` into calibrated 0–100 quality scores, supports explicit user Pin/Unpin via `/proxies/{name}/smart/pin`, and maintains a `NetworkAddressChanged`-invalidated physical network fingerprint cache without writing client-side state files or overriding kernel decisions.
+   - Fletch Core natively owns Smart v2 automatic node selection, probing, hysteresis, failover, and state persistence across reloads. `SmartSelectionEngine` projects read-only kernel telemetry from `/proxies/{name}/smart` into calibrated 0–100 quality scores, supports explicit user Pin/Unpin via `/proxies/{name}/smart/pin`, and maintains a `NetworkAddressChanged`-invalidated physical network fingerprint cache without writing client-side state files or overriding kernel decisions.
 
 ## 5. Storage Schema v4 & Legacy Migration
 

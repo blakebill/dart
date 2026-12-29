@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Buffers.Text;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
@@ -768,33 +769,92 @@ public sealed class ProfileHistoryStore {
     public const long MaxTotalBytes = 64L * 1024 * 1024;
     public const long MaxAgeMs = 30L * 24 * 60 * 60 * 1000;
     public const long MaxSingleFileBytes = 40L * 1024 * 1024;
+    private const string EntryExtension = ".json.gz";
 
     private readonly Lock _gate = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _index = new(SC.OrdinalIgnoreCase);
+    private readonly TimeProvider _timeProvider;
     public string DirectoryPath { get; }
 
-    public ProfileHistoryStore(string rootDirectory) =>
+    public ProfileHistoryStore(string rootDirectory) : this(rootDirectory, null) { }
+
+    internal ProfileHistoryStore(string rootDirectory, TimeProvider? timeProvider) {
+        _timeProvider = timeProvider ?? TimeProvider.System;
         Directory.CreateDirectory(DirectoryPath = Path.Combine(rootDirectory, "profile-history"));
+        PopulateIndexLocked();
+    }
 
-    private string EntryPath(string id) => Path.Combine(DirectoryPath, $"{FileUtils.Sha256Hex(id)[..32]}.json.gz");
+    internal void RunUnderGateForTest(Action action) {
+        lock (_gate) action();
+    }
 
-    private static bool IsValidFile(string path) {
-        if (!File.Exists(path)) return false;
-        var info = new FileInfo(path);
-        if ((DateTimeOffset.UtcNow - info.LastWriteTimeUtc).TotalMilliseconds <= MaxAgeMs && info.Length <= MaxSingleFileBytes)
-            return true;
-        FileUtils.TryDelete(path);
+    private static string EntryKey(string id) {
+        if (id.Length <= 128) {
+            Span<byte> utf8 = stackalloc byte[Encoding.UTF8.GetMaxByteCount(id.Length)];
+            var len = Encoding.UTF8.GetBytes(id, utf8);
+            Span<byte> hash = stackalloc byte[32];
+            SHA256.HashData(utf8[..len], hash);
+            return Convert.ToHexStringLower(hash[..16]);
+        }
+        return FileUtils.Sha256Hex(id)[..32];
+    }
+
+    private string EntryPathFromKey(string key) => Path.Combine(DirectoryPath, $"{key}{EntryExtension}");
+
+    private static bool TryExtractEntryKey(string fileName, out string key) {
+        if (fileName.Length == 32 + EntryExtension.Length
+            && fileName.EndsWith(EntryExtension, StringComparison.OrdinalIgnoreCase)) {
+            var stem = fileName.AsSpan(0, 32);
+            if (FileUtils.IsExactHex(stem, 32)) {
+                key = stem.ToString();
+                return true;
+            }
+        }
+        key = "";
         return false;
     }
 
-    public bool Has(string? profileId) => !string.IsNullOrWhiteSpace(profileId) && WithGate(() => IsValidFile(EntryPath(profileId)));
+    private void PopulateIndexLocked() {
+        if (!Directory.Exists(DirectoryPath)) return;
+        var now = _timeProvider.GetUtcNow();
+        foreach (var file in Directory.EnumerateFiles(DirectoryPath, $"*{EntryExtension}")) {
+            try {
+                var info = new FileInfo(file);
+                if (!info.Exists || !TryExtractEntryKey(info.Name, out var key)) continue;
+                var lastWriteUtc = new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
+                if ((now - lastWriteUtc).TotalMilliseconds <= MaxAgeMs && info.Length <= MaxSingleFileBytes)
+                    _index[key] = lastWriteUtc;
+            } catch (IOException) {
+            }
+        }
+    }
+
+    private bool IsValidFile(string path, out DateTimeOffset lastWriteUtc) {
+        if (!File.Exists(path)) {
+            lastWriteUtc = default;
+            return false;
+        }
+        var info = new FileInfo(path);
+        lastWriteUtc = new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
+        if ((_timeProvider.GetUtcNow() - lastWriteUtc).TotalMilliseconds <= MaxAgeMs && info.Length <= MaxSingleFileBytes)
+            return true;
+        FileUtils.TryDelete(path);
+        lastWriteUtc = default;
+        return false;
+    }
+
+    public bool Has(string? profileId) =>
+        !string.IsNullOrWhiteSpace(profileId)
+        && _index.TryGetValue(EntryKey(profileId), out var savedUtc)
+        && (_timeProvider.GetUtcNow() - savedUtc).TotalMilliseconds <= MaxAgeMs;
 
     public void Remove(string? profileId) {
         if (string.IsNullOrWhiteSpace(profileId)) return;
-        lock (_gate) FileUtils.TryDelete(EntryPath(profileId));
-    }
-
-    private bool WithGate(Func<bool> fn) {
-        lock (_gate) return fn();
+        var key = EntryKey(profileId);
+        lock (_gate) {
+            FileUtils.TryDelete(EntryPathFromKey(key));
+            _index.TryRemove(key, out _);
+        }
     }
 
     public void Prune() {
@@ -804,25 +864,33 @@ public sealed class ProfileHistoryStore {
     public void Save(HydratedSubscription previousProfile) {
         if (string.IsNullOrWhiteSpace(previousProfile.Id)) return;
         lock (_gate) {
+            var now = _timeProvider.GetUtcNow();
             var json = JsonSerializer.SerializeToUtf8Bytes(new ProfileHistoryEnvelope {
                 Version = HistoryVersion,
-                SavedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                SavedAt = now.ToUnixTimeMilliseconds(),
                 Profile = previousProfile,
             }, J.Compact.ProfileHistoryEnvelope);
             if (json.Length > MaxUncompressedBytes) return;
             using var ms = new MemoryStream();
             using (var gz = new GZipStream(ms, CompressionLevel.Fastest, true)) gz.Write(json);
             if (ms.Length > MaxSingleFileBytes) return;
-            FileUtils.WriteBytesAtomic(EntryPath(previousProfile.Id), ms.GetBuffer().AsSpan(0, (int)ms.Length));
+            var key = EntryKey(previousProfile.Id);
+            var path = EntryPathFromKey(key);
+            FileUtils.WriteBytesAtomic(path, ms.GetBuffer().AsSpan(0, (int)ms.Length));
+            _index[key] = now;
             PruneLocked();
         }
     }
 
     public HydratedSubscription? Load(string? profileId) {
         if (string.IsNullOrWhiteSpace(profileId)) return null;
+        var key = EntryKey(profileId);
         lock (_gate) {
-            var path = EntryPath(profileId);
-            if (!IsValidFile(path)) return null;
+            var path = EntryPathFromKey(key);
+            if (!IsValidFile(path, out var lastWriteUtc)) {
+                _index.TryRemove(key, out _);
+                return null;
+            }
             try {
                 using var fs = File.OpenRead(path);
                 using var gz = new GZipStream(fs, CompressionMode.Decompress);
@@ -837,34 +905,61 @@ public sealed class ProfileHistoryStore {
                     ArrayPool<byte>.Shared.Return(buf);
                 }
                 var env = JsonSerializer.Deserialize(outMs.GetBuffer().AsSpan(0, (int)outMs.Length), J.Compact.ProfileHistoryEnvelope);
-                if (env?.Profile == null || env.Version != HistoryVersion) return null;
-                if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - env.SavedAt <= MaxAgeMs) return env.Profile;
+                if (env?.Profile == null || env.Version != HistoryVersion) {
+                    _index.TryRemove(key, out _);
+                    return null;
+                }
+                if (_timeProvider.GetUtcNow().ToUnixTimeMilliseconds() - env.SavedAt <= MaxAgeMs) {
+                    _index[key] = lastWriteUtc;
+                    return env.Profile;
+                }
                 FileUtils.TryDelete(path);
+                _index.TryRemove(key, out _);
                 return null;
             } catch {
                 FileUtils.TryDelete(path);
+                _index.TryRemove(key, out _);
                 return null;
             }
         }
     }
 
     private void PruneLocked() {
-        if (!Directory.Exists(DirectoryPath)) return;
-        var now = DateTimeOffset.UtcNow;
-        List<FileInfo> valid = [];
+        if (!Directory.Exists(DirectoryPath)) {
+            foreach (var k in _index.Keys) _index.TryRemove(k, out _);
+            return;
+        }
+        var now = _timeProvider.GetUtcNow();
+        List<(FileInfo Info, DateTimeOffset LastWriteUtc, string? Key)> valid = [];
         foreach (var file in Directory.EnumerateFiles(DirectoryPath)) {
             var info = new FileInfo(file);
-            var isGz = info.Name.EndsWith(".json.gz", StringComparison.OrdinalIgnoreCase);
+            var isGz = info.Name.EndsWith(EntryExtension, StringComparison.OrdinalIgnoreCase);
+            var lastWriteUtc = new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
             var exp = isGz
-                ? (now - info.LastWriteTimeUtc).TotalMilliseconds > MaxAgeMs || info.Length > MaxSingleFileBytes
-                : (now - info.LastWriteTimeUtc).TotalHours > 24;
-            if (exp) FileUtils.TryDelete(file);
-            else if (isGz) valid.Add(info);
+                ? (now - lastWriteUtc).TotalMilliseconds > MaxAgeMs || info.Length > MaxSingleFileBytes
+                : (now - lastWriteUtc).TotalHours > 24;
+            if (exp) {
+                FileUtils.TryDelete(file);
+                if (isGz && TryExtractEntryKey(info.Name, out var expKey))
+                    _index.TryRemove(expKey, out _);
+            } else if (isGz) {
+                valid.Add((info, lastWriteUtc, TryExtractEntryKey(info.Name, out var key) ? key : null));
+            }
         }
-        valid.Sort(static (a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc));
+        valid.Sort(static (a, b) => b.LastWriteUtc.CompareTo(a.LastWriteUtc));
+        HashSet<string> surviving = new(SC.OrdinalIgnoreCase);
         long cum = 0;
-        foreach (var info in valid) {
-            if ((cum += info.Length) > MaxTotalBytes) FileUtils.TryDelete(info.FullName);
+        foreach (var (info, lastWriteUtc, key) in valid) {
+            if ((cum += info.Length) > MaxTotalBytes) {
+                FileUtils.TryDelete(info.FullName);
+                if (key != null) _index.TryRemove(key, out _);
+            } else if (key != null) {
+                surviving.Add(key);
+                _index[key] = lastWriteUtc;
+            }
+        }
+        foreach (var k in _index.Keys) {
+            if (!surviving.Contains(k)) _index.TryRemove(k, out _);
         }
     }
 }

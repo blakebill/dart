@@ -3391,4 +3391,35 @@ public sealed class UiLogicAndRegressionTests
         Assert.Equal("snap-recovered", await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.True(SpinWait.SpinUntil(() => !session.IsActive, TimeSpan.FromSeconds(5)));
     }
+
+    [Fact]
+    public void ProfilesView_Refresh_SkipsSubscriptionListAndHistoryHasOnLocalSubTab_Regression()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Dart.sln")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+
+        var profilesViewPath = Path.Combine(dir!.FullName, "src", "Dart.App", "Views", "ProfilesView.cs");
+        var source = File.ReadAllText(profilesViewPath);
+
+        var refreshStart = source.IndexOf("private void Refresh()", StringComparison.Ordinal);
+        Assert.True(refreshStart >= 0, "Could not locate Refresh() in ProfilesView.cs.");
+        var refreshEnd = source.IndexOf("private UIElement BuildSubscriptionCard(", refreshStart, StringComparison.Ordinal);
+        Assert.True(refreshEnd > refreshStart, "Could not locate end of Refresh() in ProfilesView.cs.");
+        var refreshBody = source[refreshStart..refreshEnd];
+
+        var localBranchIdx = refreshBody.IndexOf("if (_activeSubTab == \"local\")", StringComparison.Ordinal);
+        Assert.True(localBranchIdx >= 0, "Expected Refresh() to guard on _activeSubTab == \"local\".");
+        var listSubsIdx = refreshBody.IndexOf("Ctrl.Store.ListSubscriptions(", StringComparison.Ordinal);
+        Assert.True(listSubsIdx > localBranchIdx, "Expected ListSubscriptions to appear after the local sub-tab branch.");
+        var historyHasIdx = refreshBody.IndexOf("Ctrl.History.Has(", StringComparison.Ordinal);
+        Assert.True(historyHasIdx > localBranchIdx, "Expected Ctrl.History.Has to appear after the local sub-tab branch.");
+
+        var localSegment = refreshBody[localBranchIdx..listSubsIdx];
+        Assert.Contains("RenderLocalNodes(en);", localSegment, StringComparison.Ordinal);
+        Assert.Contains("return;", localSegment, StringComparison.Ordinal);
+        Assert.DoesNotContain("Ctrl.History.Has(", localSegment, StringComparison.Ordinal);
+        Assert.DoesNotContain("SyncStaticList(_cardsStack", localSegment, StringComparison.Ordinal);
+    }
 }

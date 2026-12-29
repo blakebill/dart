@@ -344,6 +344,8 @@ public sealed class AppStore {
             if (s.ObjectGeneration > maxGen) maxGen = s.ObjectGeneration;
             if (SanitizeFallbackNodes(s.FallbackNodes) is var fb && !FallbackListsEqual(s.FallbackNodes, fb))
                 (s.FallbackNodes, ch) = (fb, true);
+            if (SubscriptionService.NormalizeKnownUserAgent(s.PreferredUserAgent) is var ua && !Eq(s.PreferredUserAgent, ua))
+                (s.PreferredUserAgent, ch) = (ua, true);
         }
         foreach (var c in idx.CustomRuleSets) {
             (c.Id, c.PayloadFile) = (FixId(c.Id), FixFile(c.PayloadFile, "json"));
@@ -1413,6 +1415,7 @@ public sealed class AppStore {
     private static SubscriptionIndexEntry PopulateSubEntry(SubscriptionIndexEntry e, HydratedSubscription sub,
         string dataFile, string? rawFile, List<FallbackNodeEntry>? fb, bool normNameUrl) {
         sub.CopyMetadataTo(e);
+        e.PreferredUserAgent = SubscriptionService.NormalizeKnownUserAgent(e.PreferredUserAgent);
         if (normNameUrl) (e.Name, e.Url) = (string.IsNullOrWhiteSpace(sub.Name) ? "Profile" : sub.Name.Trim(), sub.Url?.Trim() ?? "");
         (e.UpdatedAt, e.ConfigHash) = (sub.UpdatedAt > 0 ? sub.UpdatedAt : NowMs,
             !string.IsNullOrEmpty(sub.ConfigHash) ? sub.ConfigHash : ModelFingerprints.ConfigFingerprint(sub));
@@ -1438,7 +1441,6 @@ public sealed class AppStore {
         Arg(sub.Id.Length > MaxIdLength, $"Subscription ID exceeds maximum length ({MaxIdLength}).");
         sub.AutoUpdateMinutes = Math.Clamp(sub.AutoUpdateMinutes, 0, MaxAutoUpdateMins);
         sub.WebPageUrl = SubscriptionService.ParseProfileWebPageUrl(sub.WebPageUrl);
-        sub.PreferredUserAgent = SubscriptionService.NormalizeKnownUserAgent(sub.PreferredUserAgent);
         sub.Nodes = [.. (sub.Nodes ?? []).OfType<ProxyNode>()];
         sub.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders);
         sub.ConfigHash = ModelFingerprints.ConfigFingerprint(sub);

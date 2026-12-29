@@ -1468,7 +1468,7 @@ public sealed class BugAuditRegressionTests : IDisposable
         var resExample80 = await builtTb.InspectRouteAsync("example.com:80");
         Assert.Equal("MATCH", resExample80.MatchedType);
         Assert.Equal(AppConstants.ProxyGroup, resExample80.FinalOutbound);
-        Assert.Equal(resExample80.DnsError == null ? "exact" : "estimated", resExample80.Confidence);
+        Assert.Equal(resExample80.DnsError == null && !resExample80.FakeIpFiltered ? "exact" : "estimated", resExample80.Confidence);
 
         var minimalTb = MakeToolbox("DST-PORT,443,REJECT", $"MATCH,{AppConstants.ProxyGroup}");
         var resLocal80 = await minimalTb.InspectRouteAsync("localhost:80");

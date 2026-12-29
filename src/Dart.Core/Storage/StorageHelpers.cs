@@ -877,6 +877,7 @@ public sealed class ProfileHistoryStore {
             var key = EntryKey(previousProfile.Id);
             var path = EntryPathFromKey(key);
             FileUtils.WriteBytesAtomic(path, ms.GetBuffer().AsSpan(0, (int)ms.Length));
+            if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(path, now.UtcDateTime);
             _index[key] = now;
             PruneLocked();
         }

@@ -2325,4 +2325,98 @@ public sealed class HotPathBenchmarkTests : IDisposable
         Assert.True(prewarmMedianMs < perReqDelayMs * 2.0, $"Expected parallel PrewarmLiveViewCachesAsync (<{perReqDelayMs * 2.0}ms), got {prewarmMedianMs}ms");
         Assert.True(verifyMedianMs < perReqDelayMs * 2.0, $"Expected parallel VerifyRuntimeConfigAsync (<{perReqDelayMs * 2.0}ms), got {verifyMedianMs}ms");
     }
+
+    [Fact]
+    public void ListSubscriptions_WithRollbackHistory_50And200Subs_InMemoryIndexVsLegacyDiskStat()
+    {
+        var md = new StringBuilder();
+        md.AppendLine("| Subscriptions (N) | Path | Disk Stats/Refresh | P50 (ms) | P95 (ms) | [Min..Max] (ms) |");
+        md.AppendLine("|---:|---|---:|---:|---:|---|");
+
+        foreach (var subCount in new[] { 50, 200 })
+        {
+            var caseDir = Path.Combine(_tempDir, $"list-subs-rollback-{subCount}");
+            var store = new AppStore(caseDir);
+            var history = new ProfileHistoryStore(caseDir);
+
+            for (var i = 0; i < subCount; i++)
+            {
+                var sub = store.SaveSubscription(new HydratedSubscription
+                {
+                    Id = $"sub-{i:D4}",
+                    Name = $"Airport {i:D4}",
+                    Url = $"https://sub.example.com/{i}",
+                    Nodes = [new ProxyNode { Name = $"Node-{i}", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }],
+                    Raw = $"proxies:\n  - {{ name: Node-{i}, type: ss, server: 1.1.1.1, port: 8388, cipher: aes-256-gcm, password: pw }}\n"
+                });
+                if ((i & 1) == 0) history.Save(sub);
+            }
+
+            // Reload fresh store + history to verify warm index populated from disk
+            var warmHistory = new ProfileHistoryStore(caseDir);
+            var diskStatCalls = 0;
+            bool LegacyDiskStatHas(string id)
+            {
+                Interlocked.Increment(ref diskStatCalls);
+                var path = Path.Combine(warmHistory.DirectoryPath, $"{FileUtils.Sha256Hex(id)[..32]}.json.gz");
+                if (!File.Exists(path)) return false;
+                var info = new FileInfo(path);
+                return (DateTimeOffset.UtcNow - info.LastWriteTimeUtc).TotalMilliseconds <= ProfileHistoryStore.MaxAgeMs
+                    && info.Length <= ProfileHistoryStore.MaxSingleFileBytes;
+            }
+
+            // Verify exact parity before benchmarking
+            var legacyResult = store.ListSubscriptions(LegacyDiskStatHas);
+            var inMemoryResult = store.ListSubscriptions(id => warmHistory.Has(id));
+            Assert.Equal(subCount, legacyResult.Count);
+            Assert.Equal(subCount, inMemoryResult.Count);
+            Assert.Equal(
+                legacyResult.Select(static s => (s.Id, s.CanRollback)).ToArray(),
+                inMemoryResult.Select(static s => (s.Id, s.CanRollback)).ToArray());
+
+            const int warmup = 5, runs = 40;
+            var legacySamples = new double[runs];
+            var inMemorySamples = new double[runs];
+
+            for (var w = 0; w < warmup; w++)
+            {
+                _ = store.ListSubscriptions(LegacyDiskStatHas);
+                _ = store.ListSubscriptions(id => warmHistory.Has(id));
+            }
+
+            diskStatCalls = 0;
+            for (var r = 0; r < runs; r++)
+            {
+                var t0 = Stopwatch.GetTimestamp();
+                _ = store.ListSubscriptions(LegacyDiskStatHas);
+                legacySamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            }
+            var legacyStatsPerRefresh = diskStatCalls / runs;
+
+            for (var r = 0; r < runs; r++)
+            {
+                var t0 = Stopwatch.GetTimestamp();
+                _ = store.ListSubscriptions(id => warmHistory.Has(id));
+                inMemorySamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            }
+
+            var (legP50, legP95, _, legMin, legMax) = Summarize(legacySamples);
+            var (memP50, memP95, _, memMin, memMax) = Summarize(inMemorySamples);
+
+            md.AppendFormat(CultureInfo.InvariantCulture,
+                "| {0} | Legacy (disk stat) | {1} | {2:0.0000} | {3:0.0000} | [{4:0.0000}..{5:0.0000}] |\n",
+                subCount, legacyStatsPerRefresh, legP50, legP95, legMin, legMax);
+            md.AppendFormat(CultureInfo.InvariantCulture,
+                "| {0} | In-memory index (outside lock) | 0 | {1:0.0000} | {2:0.0000} | [{3:0.0000}..{4:0.0000}] |\n",
+                subCount, memP50, memP95, memMin, memMax);
+
+            Assert.Equal(subCount, legacyStatsPerRefresh);
+            Assert.True(memP50 < legP50,
+                $"Expected in-memory rollback index P50 ({memP50:0.0000}ms) < legacy disk-stat P50 ({legP50:0.0000}ms) for N={subCount}.");
+            Assert.True(memP50 < 1.0,
+                $"Expected sub-millisecond ListSubscriptions with rollback checks for N={subCount}, got P50={memP50:0.0000}ms.");
+        }
+
+        _output.WriteLine(md.ToString());
+    }
 }

@@ -5276,6 +5276,150 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Null(sanitized.PreferredUserAgent);
     }
 
+    private sealed class MutableTimeProvider(DateTimeOffset startUtc) : TimeProvider
+    {
+        private DateTimeOffset _utcNow = startUtc;
+        public override DateTimeOffset GetUtcNow() => _utcNow;
+        public void Advance(TimeSpan delta) => _utcNow = _utcNow.Add(delta);
+    }
+
+    [Fact]
+    public void AppStore_ListSubscriptions_InvokesCanRollbackPredicateOutsideStoreLock()
+    {
+        var dir = Path.Combine(_tempDir, "list-subs-unlocked-predicate");
+        var store = new AppStore(dir);
+        for (var i = 0; i < 5; i++)
+        {
+            store.SaveSubscription(new HydratedSubscription
+            {
+                Id = $"sub-{i}",
+                Name = $"Sub {i}",
+                Nodes = [new ProxyNode { Name = $"N-{i}", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }],
+                Raw = $"raw-{i}"
+            });
+        }
+
+        var invokedIds = new List<string>();
+        var list = store.ListSubscriptions(id =>
+        {
+            invokedIds.Add(id);
+            // System.Threading.Lock is re-entrant on the same thread, so acquire AppStore._gate on a
+            // separate thread inside the predicate: this deadlocks if ListSubscriptions holds _gate.
+            var crossThreadRead = Task.Run(() =>
+            {
+                _ = store.GetSettings();
+                return store.ListSubscriptions().Count;
+            });
+            Assert.True(crossThreadRead.Wait(TimeSpan.FromSeconds(5)),
+                "AppStore.ListSubscriptions must release AppStore._gate before invoking canRollbackPredicate.");
+            Assert.Equal(5, crossThreadRead.Result);
+            return id is "sub-1" or "sub-3";
+        });
+
+        Assert.Equal(5, list.Count);
+        Assert.Equal(5, invokedIds.Count);
+        Assert.Equal(["sub-1", "sub-3"], list.Where(static s => s.CanRollback).Select(static s => s.Id).ToArray());
+    }
+
+    [Fact]
+    public void ProfileHistoryStore_InMemoryIndex_TracksSaveRemovePruneReloadExpirationAndMissingFile()
+    {
+        var dir = Path.Combine(_tempDir, "history-in-memory-index");
+        var clock = new MutableTimeProvider(DateTimeOffset.UtcNow);
+        var history = new ProfileHistoryStore(dir, clock);
+
+        static HydratedSubscription MakeSub(string id, string nodeName) => new()
+        {
+            Id = id,
+            Name = $"Sub {id}",
+            Nodes = [new ProxyNode { Name = nodeName, Type = "trojan", Server = "a.example.com", Port = 443, Password = "pw" }],
+            Raw = $"raw-{id}"
+        };
+
+        Assert.False(history.Has(null));
+        Assert.False(history.Has(""));
+        Assert.False(history.Has("p1"));
+
+        // Save updates in-memory index
+        history.Save(MakeSub("p1", "Node-1"));
+        history.Save(MakeSub("p2", "Node-2"));
+        history.Save(MakeSub("p3", "Node-3"));
+        Assert.True(history.Has("p1"));
+        Assert.True(history.Has("p2"));
+        Assert.True(history.Has("p3"));
+
+        // Remove updates in-memory index and deletes file
+        history.Remove("p3");
+        Assert.False(history.Has("p3"));
+        Assert.Null(history.Load("p3"));
+
+        // Reload from disk populates index immediately
+        var reloaded = new ProfileHistoryStore(dir, clock);
+        Assert.True(reloaded.Has("p1"));
+        Assert.True(reloaded.Has("p2"));
+        Assert.False(reloaded.Has("p3"));
+
+        // External file removal: warm Has() serves from in-memory index (zero disk stat),
+        // while Load() detects missing file and evicts stale index entry.
+        var p2Path = Path.Combine(reloaded.DirectoryPath, $"{FileUtils.Sha256Hex("p2")[..32]}.json.gz");
+        Assert.True(File.Exists(p2Path));
+        File.Delete(p2Path);
+        Assert.True(reloaded.Has("p2"));
+        Assert.Null(reloaded.Load("p2"));
+        Assert.False(reloaded.Has("p2"));
+
+        // Expiration past MaxAgeMs is evaluated in memory by Has() without deleting the file;
+        // Prune() deletes the expired file on disk.
+        var p1Path = Path.Combine(reloaded.DirectoryPath, $"{FileUtils.Sha256Hex("p1")[..32]}.json.gz");
+        Assert.True(File.Exists(p1Path));
+        clock.Advance(TimeSpan.FromMilliseconds(ProfileHistoryStore.MaxAgeMs) + TimeSpan.FromMinutes(1));
+        Assert.False(reloaded.Has("p1"));
+        Assert.True(File.Exists(p1Path));
+
+        reloaded.Prune();
+        Assert.False(File.Exists(p1Path));
+        Assert.False(reloaded.Has("p1"));
+    }
+
+    [Fact]
+    public async Task ProfileHistoryStore_Has_DoesNotBlockOnHeldGate()
+    {
+        var dir = Path.Combine(_tempDir, "history-has-lockfree");
+        var history = new ProfileHistoryStore(dir);
+        history.Save(new HydratedSubscription
+        {
+            Id = "p-lockfree",
+            Name = "LockFree",
+            Nodes = [new ProxyNode { Name = "Node-1", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }],
+            Raw = "raw"
+        });
+
+        var gateEntered = new ManualResetEventSlim(false);
+        var releaseGate = new ManualResetEventSlim(false);
+        var holderTask = Task.Run(() =>
+        {
+            history.RunUnderGateForTest(() =>
+            {
+                gateEntered.Set();
+                releaseGate.Wait(TimeSpan.FromSeconds(10));
+            });
+        });
+
+        try
+        {
+            Assert.True(gateEntered.Wait(TimeSpan.FromSeconds(5)));
+            var hasTask = Task.Run(() => (Present: history.Has("p-lockfree"), Missing: history.Has("missing")));
+            var result = await hasTask.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(result.Present);
+            Assert.False(result.Missing);
+        }
+        finally
+        {
+            releaseGate.Set();
+            await holderTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
     public void Dispose()
     {
         try

@@ -346,10 +346,13 @@ public sealed partial class ProfilesView : ShellPageBase {
         var (lang, activeId, en) = (Lang, Ctrl.Store.ActiveSubId ?? "", IsEn);
         _syncTabBar([en ? "Local Nodes" : "本地节点", en ? "Remote Subscriptions" : "远程订阅"], _activeSubTab);
         SetVis(_addLocalBtn, _activeSubTab == "local"); ApplyLoc(lang);
-        if (_activeSubTab == "local") RenderLocalNodes(en);
+        if (_activeSubTab == "local") {
+            RenderLocalNodes(en);
+            _listCountBadge.Set(en ? $"{_lastLocalNodeCount} nodes" : $"{_lastLocalNodeCount} 个节点", "indigo");
+            return;
+        }
         var subs = Ctrl.Store.ListSubscriptions(id => Ctrl.History.Has(id));
-        _listCountBadge.Set(_activeSubTab == "local" ? (en ? $"{_lastLocalNodeCount} nodes" : $"{_lastLocalNodeCount} 个节点")
-            : (en ? $"{subs.Count} subscriptions" : $"{subs.Count} 个订阅"), _activeSubTab == "local" ? "indigo" : "accent");
+        _listCountBadge.Set(en ? $"{subs.Count} subscriptions" : $"{subs.Count} 个订阅", "accent");
         var hc = new HashCode();
         hc.Add(HashCode.Combine(lang, ThemeKey, activeId));
         foreach (var s in subs) {

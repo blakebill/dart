@@ -130,14 +130,22 @@ internal static class UiSelfTestRunner {
                         if (win.CurrentShellPage is ProfilesView pv) {
                             VerifyTopHeaderCentered(pv, "subs", metrics);
                             Require(pv.HasInheritedAccentForegroundForTest, "Expected ProfilesView accent foreground");
-                            pv.RefreshForTest(); var hashBefore = pv.LastCardsHashForTest;
+                            pv.RefreshForTest(); var hashBeforeLocal = pv.LastCardsHashForTest;
                             ctrl.Store.UpdateSubscriptionMetadata("selftest-profile", static e => e.UpdateViaProxy = !e.UpdateViaProxy);
                             try {
                                 pv.RefreshForTest();
-                                Require(pv.LastCardsHashForTest != hashBefore,
-                                    "Expected ProfilesView card cache hash to change when UpdateViaProxy toggles");
-                            } finally {
+                                Require(pv.LastCardsHashForTest == hashBeforeLocal,
+                                    "Expected local-tab ProfilesView refresh to skip remote subscription card sync");
+                                pv.SelectSubTabForTest("remote");
+                                var hashBeforeRemote = pv.LastCardsHashForTest;
                                 ctrl.Store.UpdateSubscriptionMetadata("selftest-profile", static e => e.UpdateViaProxy = !e.UpdateViaProxy);
+                                pv.RefreshForTest();
+                                Require(pv.LastCardsHashForTest != hashBeforeRemote,
+                                    "Expected ProfilesView card cache hash to change when UpdateViaProxy toggles on remote tab");
+                            } finally {
+                                if (ctrl.Store.GetSubscriptionMetadata("selftest-profile")?.UpdateViaProxy == true)
+                                    ctrl.Store.UpdateSubscriptionMetadata("selftest-profile", static e => e.UpdateViaProxy = false);
+                                pv.SelectSubTabForTest("local");
                                 pv.RefreshForTest();
                             }
                             var localRebuilds0 = pv.LocalRebuildCountForTest;

@@ -1097,8 +1097,18 @@ public sealed class AppStore {
         if (dns != null) payload.ClashDns = dns;
     }
 
-    public List<SubscriptionMetadata> ListSubscriptions(Func<string, bool>? canRollbackPredicate = null) =>
-        WithLock(i => i.Subscriptions.Select(s => ToMetadataCopy(s, canRollbackPredicate?.Invoke(s.Id) ?? false)).ToList());
+    public List<SubscriptionMetadata> ListSubscriptions(Func<string, bool>? canRollbackPredicate = null) {
+        var list = WithLock(static i => {
+            var subs = i.Subscriptions;
+            var copy = new List<SubscriptionMetadata>(subs.Count);
+            foreach (var s in subs) copy.Add(ToMetadataCopy(s));
+            return copy;
+        });
+        if (canRollbackPredicate != null) {
+            foreach (var m in list) m.CanRollback = canRollbackPredicate(m.Id);
+        }
+        return list;
+    }
 
     internal (IReadOnlyList<(string Id, string Name)> Subscriptions, IReadOnlyList<string> CustomRuleSets)
         GetDueAutoUpdateTargets(long nowUnixMs) {

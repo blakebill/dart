@@ -30,8 +30,10 @@ public sealed partial class ToolboxService(
     private readonly record struct Hit(int Idx, string Type, string Payload, string Target);
     private readonly Lock _secretCacheLock = new();
     private (long SecretVer, string ApiSecret, SecretMatcher? Matcher)? _secretCache;
+    private (long SecretVer, string ApiSecret, Task<SecretMatcher?> Task, object Token)? _secretCacheRebuild;
     private int _secretMatcherBuildCountForTest;
     internal int SecretMatcherBuildCountForTest => Volatile.Read(ref _secretMatcherBuildCountForTest);
+    internal Action? BeforeHarvestSecretsHookForTest { get; set; }
     private volatile CompiledRuleIndex? _cachedRuleIndex;
     internal Func<bool>? IsCoreRunningOverride { get; set; }
     private bool IsCoreRunning => IsCoreRunningOverride?.Invoke() ?? core.IsRunning;
@@ -648,7 +650,7 @@ public sealed partial class ToolboxService(
         };
     }
     public async Task<string> ExportDiagnosticBundleAsync(string destinationPath, bool systemProxyOn, CancellationToken ct = default) {
-        var matcher = GetCachedSecretMatcher();
+        var matcher = await CA(GetCachedSecretMatcherAsync(ct));
         var (diag, ver) = (await CA(RunNetworkDiagnosticsAsync(systemProxyOn, ct)), await CA(core.GetCoreVersionAsync(ct)));
         var (s, sub) = (store.GetSettings(), store.GetSubscriptionMetadata(store.ActiveSubId));
         var fi = core.IsRunning ? await CA(TryAsync(() => api.GetFletchInfoAsync(ct))) : null;
@@ -701,6 +703,8 @@ public sealed partial class ToolboxService(
         Fu.WriteBytesAtomic(destinationPath, ms.ToArray()); return destinationPath;
     }
     public string RedactForExport(string? text) => RedactWithMatcher(text, GetCachedSecretMatcher());
+    public async Task<string> RedactForExportAsync(string? text, CancellationToken ct = default) =>
+        RedactWithMatcher(text, await CA(GetCachedSecretMatcherAsync(ct)));
     internal static void ParseBareDnsHostPort(string spec, out string host, out int port) { if (!TrySplitHostPort(spec, out host, out port)) port = 53; }
     private SecretMatcher? GetCachedSecretMatcher() {
         var (sv, sec) = (store.SecretMaterialVersion, core.ClashApiSecret ?? "");
@@ -708,8 +712,45 @@ public sealed partial class ToolboxService(
             if (_secretCache is { } c && c.SecretVer == sv && Eq(c.ApiSecret, sec)) return c.Matcher;
         var m = SecretMatcher.Build(HarvestSecrets());
         Interlocked.Increment(ref _secretMatcherBuildCountForTest);
-        lock (_secretCacheLock) _secretCache = (sv, sec, m);
+        lock (_secretCacheLock) {
+            if (store.SecretMaterialVersion == sv && Eq(core.ClashApiSecret ?? "", sec))
+                _secretCache = (sv, sec, m);
+        }
         return m;
+    }
+    private Task<SecretMatcher?> GetCachedSecretMatcherAsync(CancellationToken ct = default) {
+        if (ct.IsCancellationRequested) return Task.FromCanceled<SecretMatcher?>(ct);
+        var (sv, sec) = (store.SecretMaterialVersion, core.ClashApiSecret ?? "");
+        Task<SecretMatcher?> task;
+        lock (_secretCacheLock) {
+            if (_secretCache is { } c && c.SecretVer == sv && Eq(c.ApiSecret, sec))
+                return Task.FromResult(c.Matcher);
+            if (_secretCacheRebuild is { } inflight && inflight.SecretVer == sv && Eq(inflight.ApiSecret, sec)) {
+                task = inflight.Task;
+            } else {
+                var token = new object();
+                task = Task.Run(() => BuildAndCacheSecretMatcher(sv, sec, token));
+                _secretCacheRebuild = (sv, sec, task, token);
+            }
+        }
+        return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
+    }
+    private SecretMatcher? BuildAndCacheSecretMatcher(long sv, string sec, object token) {
+        SecretMatcher? m = null;
+        var built = false;
+        try {
+            m = SecretMatcher.Build(HarvestSecrets());
+            Interlocked.Increment(ref _secretMatcherBuildCountForTest);
+            built = true;
+            return m;
+        } finally {
+            lock (_secretCacheLock) {
+                if (built && store.SecretMaterialVersion == sv && Eq(core.ClashApiSecret ?? "", sec))
+                    _secretCache = (sv, sec, m);
+                if (_secretCacheRebuild is { } inflight && ReferenceEquals(inflight.Token, token))
+                    _secretCacheRebuild = null;
+            }
+        }
     }
     private static readonly string[] RawProxySensitiveKeys = [
         "password", "uuid", "token", "auth", "auth-str", "username", "secret",
@@ -735,6 +776,7 @@ public sealed partial class ToolboxService(
         }
     }
     internal List<string> HarvestSecrets() {
+        BeforeHarvestSecretsHookForTest?.Invoke();
         var set = new HashSet<string>(ScOrd);
         void AddAll(bool prio, params ReadOnlySpan<string?> vs) { foreach (var v in vs) if (HasText(v) && v.Trim() is { Length: >= 4 } t && (prio || set.Count < 4000)) set.Add(t); }
         void AddUrl(string? uRaw) {

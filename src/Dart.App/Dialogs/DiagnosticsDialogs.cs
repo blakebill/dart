@@ -266,7 +266,8 @@ public static partial class AppDialogs {
                     $"dart-network-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.json", ".json", "JSON Report");
                 if (string.IsNullOrEmpty(path)) return;
                 var json = JsonSerializer.Serialize(last, DartJsonContext.Default.NetworkDiagResult);
-                FileUtils.WriteTextAtomic(path, ctrl.Toolbox.RedactForExport(json));
+                var redacted = await ctrl.Toolbox.RedactForExportAsync(json);
+                await Task.Run(() => FileUtils.WriteTextAtomic(path, redacted));
                 showNotice(L(en, $"Saved report: {path}", $"诊断报告已导出：{path}"), false);
             } catch (Exception ex) { showNotice(ex.Message, true); } finally { exportBtn.IsEnabled = true; }
         };

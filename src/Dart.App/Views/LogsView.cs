@@ -180,8 +180,10 @@ public sealed partial class LogsView : ShellPageBase {
             var path = await PickSaveFileAsync(Shell,
                 $"dart-logs-{DateTime.Now:yyyyMMdd-HHmmss}.log", ".log", "Log File");
             if (string.IsNullOrEmpty(path)) return;
-            var text = LogWindowPlanner.FormatEntriesForExport(snapshot, Ctrl.Toolbox.RedactForExport);
-            FileUtils.WriteTextAtomic(path, text);
+            await Task.Run(() => {
+                var text = LogWindowPlanner.FormatEntriesForExport(snapshot, Ctrl.Toolbox.RedactForExport);
+                FileUtils.WriteTextAtomic(path, text);
+            });
             Toast($"Exported {snapshot.Length} log entries to {path}", $"已导出 {snapshot.Length} 条日志到 {path}");
         } catch (Exception ex) {
             Ctrl.RaiseToast(ex.Message, true);

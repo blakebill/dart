@@ -105,13 +105,18 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
         private readonly Lock _gate = new();
         private readonly TaskCompletionSource _allArrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly int _barrierTimeoutMs;
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? _customResponder;
 
         public bool BarrierMet => _allArrived.Task.IsCompletedSuccessfully;
 
-        public ConcurrencyBarrierHandler(IEnumerable<string> requiredKeys, int barrierTimeoutMs = 1500)
+        public ConcurrencyBarrierHandler(
+            IEnumerable<string> requiredKeys,
+            int barrierTimeoutMs = 1500,
+            Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? customResponder = null)
         {
             _requiredKeys = new HashSet<string>(requiredKeys, StringComparer.Ordinal);
             _barrierTimeoutMs = barrierTimeoutMs;
+            _customResponder = customResponder;
         }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -136,6 +141,7 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
                 await _allArrived.Task.WaitAsync(timeoutCts.Token);
             }
 
+            if (_customResponder != null) return await _customResponder(request, cancellationToken);
             return RecordingClashHandler.DefaultResponse(request.Method, path);
         }
     }
@@ -479,5 +485,159 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
 
         Assert.True(barrier.BarrierMet);
         Assert.Contains(diag.Checks, c => c.Id == "clashApi" && c.Status == "pass");
+    }
+
+    private static HttpResponseMessage JsonResponse(string json) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(json, Encoding.UTF8, "application/json")
+    };
+
+    private static HttpResponseMessage GroupStatusResponse(
+        HttpMethod method,
+        string path,
+        string proxyNow,
+        string autoNow = "HK-01",
+        string smartNow = "HK-01",
+        string fallbackNow = "JP-01")
+    {
+        if (path == "/proxies")
+        {
+            return JsonResponse($$"""{"proxies":{"{{AppConstants.ProxyGroup}}":{"name":"{{AppConstants.ProxyGroup}}","type":"Selector","now":"{{proxyNow}}"},"{{AppConstants.AutoGroup}}":{"name":"{{AppConstants.AutoGroup}}","type":"URLTest","now":"{{autoNow}}"},"{{AppConstants.SmartGroup}}":{"name":"{{AppConstants.SmartGroup}}","type":"Smart","now":"{{smartNow}}"},"{{AppConstants.FallbackGroup}}":{"name":"{{AppConstants.FallbackGroup}}","type":"Fallback","now":"{{fallbackNow}}"},"HK-01":{"name":"HK-01","type":"Trojan"},"JP-01":{"name":"JP-01","type":"Trojan"} } }""");
+        }
+
+        if (path.StartsWith("/proxies/", StringComparison.Ordinal) && !path.EndsWith("/smart", StringComparison.Ordinal) && !path.EndsWith("/delay", StringComparison.Ordinal))
+        {
+            var group = Uri.UnescapeDataString(path["/proxies/".Length..]);
+            var body = group switch
+            {
+                AppConstants.ProxyGroup => $$"""{"name":"{{AppConstants.ProxyGroup}}","type":"Selector","now":"{{proxyNow}}"}""",
+                AppConstants.AutoGroup => $$"""{"name":"{{AppConstants.AutoGroup}}","type":"URLTest","now":"{{autoNow}}"}""",
+                AppConstants.SmartGroup => $$"""{"name":"{{AppConstants.SmartGroup}}","type":"Smart","now":"{{smartNow}}"}""",
+                AppConstants.FallbackGroup => $$"""{"name":"{{AppConstants.FallbackGroup}}","type":"Fallback","now":"{{fallbackNow}}"}""",
+                _ => $$"""{"name":"{{group}}","type":"Trojan","now":"{{group}}"}"""
+            };
+            return JsonResponse(body);
+        }
+
+        return RecordingClashHandler.DefaultResponse(method, path);
+    }
+
+    [Theory]
+    [InlineData(AppConstants.AutoGroup, "HK-01")]
+    [InlineData(AppConstants.SmartGroup, "HK-01")]
+    [InlineData(AppConstants.FallbackGroup, "JP-01")]
+    public async Task GetRuntimeStatusAsync_NonFull_FetchesProxyAndPredictedStrategyGroupConcurrently(
+        string strategyGroup,
+        string expectedResolved)
+    {
+        using var warmupHandler = new RecordingClashHandler((req, _) =>
+            Task.FromResult(GroupStatusResponse(req.Method, req.RequestUri?.AbsolutePath ?? "", proxyNow: strategyGroup)));
+        using var ctrl = CreateController($"conc-rt-status-{expectedResolved}-{strategyGroup.Length}", warmupHandler, running: true);
+
+        // Warm up full status and Fletch info cache so LastRuntimeStatus.Selected == strategyGroup
+        var initial = await ctrl.GetRuntimeStatusAsync(queryAllGroups: true);
+        Assert.True(initial.Running);
+        Assert.Equal(strategyGroup, initial.Selected);
+
+        var proxyPath = $"/proxies/{Uri.EscapeDataString(AppConstants.ProxyGroup)}";
+        var strategyPath = $"/proxies/{Uri.EscapeDataString(strategyGroup)}";
+        var requests = new ConcurrentQueue<string>();
+
+        using var barrier = new ConcurrencyBarrierHandler(
+            [$"GET {proxyPath}", $"GET {strategyPath}"],
+            customResponder: (req, _) =>
+            {
+                var path = req.RequestUri?.AbsolutePath ?? "";
+                requests.Enqueue($"{req.Method.Method} {path}");
+                return Task.FromResult(GroupStatusResponse(req.Method, path, proxyNow: strategyGroup));
+            });
+        ctrl.Api.ReplaceHttpHandlerForTest(barrier, disposeHandler: false);
+
+        var status = await ctrl.GetRuntimeStatusAsync(queryAllGroups: false);
+
+        Assert.True(barrier.BarrierMet);
+        Assert.True(status.Running);
+        Assert.Equal(strategyGroup, status.Selected);
+        Assert.Equal(expectedResolved, status.ResolvedNode);
+        Assert.Equal(2, requests.Count);
+        if (strategyGroup == AppConstants.AutoGroup) Assert.Equal(expectedResolved, status.AutoNow);
+        else if (strategyGroup == AppConstants.SmartGroup) Assert.Equal(expectedResolved, status.SmartNow);
+        else if (strategyGroup == AppConstants.FallbackGroup) Assert.Equal(expectedResolved, status.FallbackNow);
+    }
+
+    [Fact]
+    public async Task GetRuntimeStatusAsync_NonFull_PredictionMissFallsBackToLiveStrategyGroup()
+    {
+        using var warmupHandler = new RecordingClashHandler((req, _) =>
+            Task.FromResult(GroupStatusResponse(req.Method, req.RequestUri?.AbsolutePath ?? "", proxyNow: AppConstants.AutoGroup)));
+        using var ctrl = CreateController("conc-rt-status-miss", warmupHandler, running: true);
+
+        // Warm up with GAuto selected so next poll predicts GAuto
+        var initial = await ctrl.GetRuntimeStatusAsync(queryAllGroups: true);
+        Assert.Equal(AppConstants.AutoGroup, initial.Selected);
+        Assert.Equal("HK-01", initial.AutoNow);
+
+        var proxyPath = $"/proxies/{Uri.EscapeDataString(AppConstants.ProxyGroup)}";
+        var autoPath = $"/proxies/{Uri.EscapeDataString(AppConstants.AutoGroup)}";
+        var fallbackPath = $"/proxies/{Uri.EscapeDataString(AppConstants.FallbackGroup)}";
+        var requests = new ConcurrentQueue<string>();
+
+        // Live GProxy switched to GFallback while prediction is still GAuto
+        using var barrier = new ConcurrencyBarrierHandler(
+            [$"GET {proxyPath}", $"GET {autoPath}"],
+            customResponder: (req, _) =>
+            {
+                var path = req.RequestUri?.AbsolutePath ?? "";
+                requests.Enqueue($"{req.Method.Method} {path}");
+                return Task.FromResult(GroupStatusResponse(
+                    req.Method,
+                    path,
+                    proxyNow: AppConstants.FallbackGroup,
+                    autoNow: "HK-01",
+                    fallbackNow: "JP-01"));
+            });
+        ctrl.Api.ReplaceHttpHandlerForTest(barrier, disposeHandler: false);
+
+        var status = await ctrl.GetRuntimeStatusAsync(queryAllGroups: false);
+
+        Assert.True(barrier.BarrierMet);
+        Assert.Equal(AppConstants.FallbackGroup, status.Selected);
+        Assert.Equal("JP-01", status.ResolvedNode);
+        Assert.Equal("JP-01", status.FallbackNow);
+        Assert.Equal("HK-01", status.AutoNow);
+        Assert.Equal(3, requests.Count);
+        Assert.Contains($"GET {fallbackPath}", requests);
+    }
+
+    [Fact]
+    public async Task GetRuntimeStatusAsync_NonFull_DirectNodeSendsSingleRequestAndFallsBackOnStrategySwitch()
+    {
+        var liveProxyNow = "HK-01";
+        using var handler = new RecordingClashHandler((req, _) =>
+            Task.FromResult(GroupStatusResponse(req.Method, req.RequestUri?.AbsolutePath ?? "", proxyNow: liveProxyNow)));
+        using var ctrl = CreateController("conc-rt-status-direct", handler, running: true);
+
+        // Warm up with direct node HK-01 selected
+        var initial = await ctrl.GetRuntimeStatusAsync(queryAllGroups: true);
+        Assert.Equal("HK-01", initial.Selected);
+        Assert.Equal("HK-01", initial.ResolvedNode);
+
+        // Steady-state direct node poll must send only GET /proxies/{GProxy}
+        handler.Clear();
+        var directStatus = await ctrl.GetRuntimeStatusAsync(queryAllGroups: false);
+        var proxyPath = $"/proxies/{Uri.EscapeDataString(AppConstants.ProxyGroup)}";
+        Assert.Equal("HK-01", directStatus.Selected);
+        Assert.Equal("HK-01", directStatus.ResolvedNode);
+        Assert.Equal([$"GET {proxyPath}"], handler.Requests);
+
+        // Switching from direct node to GAuto queries GProxy first, then fetches GAuto
+        liveProxyNow = AppConstants.AutoGroup;
+        handler.Clear();
+        var switchedStatus = await ctrl.GetRuntimeStatusAsync(queryAllGroups: false);
+        var autoPath = $"/proxies/{Uri.EscapeDataString(AppConstants.AutoGroup)}";
+        Assert.Equal(AppConstants.AutoGroup, switchedStatus.Selected);
+        Assert.Equal("HK-01", switchedStatus.ResolvedNode);
+        Assert.Equal("HK-01", switchedStatus.AutoNow);
+        Assert.Equal([$"GET {proxyPath}", $"GET {autoPath}"], handler.Requests);
     }
 }

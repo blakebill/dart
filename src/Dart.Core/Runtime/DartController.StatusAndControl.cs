@@ -272,8 +272,18 @@ public sealed partial class DartController {
                         Volatile.Write(ref _fullGroupQueryCompletedGen, gen);
                     resolved = sel switch { GAuto => autoNow, GSmart => smartNow, GFallback => fbNow, _ => sel };
                 } else {
-                    sel = (await CA(Api.GetProxyGroupAsync(GProxy, ct)))?.Now ?? sel;
-                    resolved = sel is GAuto or GSmart or GFallback ? (await CA(Api.GetProxyGroupAsync(sel, ct)))?.Now : sel;
+                    var predicted = LastRuntimeStatus is { Running: true, Selected: { Length: > 0 } prevSel } ? prevSel : sel;
+                    ClashProxyState? proxyState, prefetched = null;
+                    if (predicted is GAuto or GSmart or GFallback) {
+                        var r = await CA(Task.WhenAll(Api.GetProxyGroupAsync(GProxy, ct), Api.GetProxyGroupAsync(predicted, ct)));
+                        (proxyState, prefetched) = (r[0], r[1]);
+                    } else {
+                        proxyState = await CA(Api.GetProxyGroupAsync(GProxy, ct));
+                    }
+                    sel = proxyState?.Now ?? sel;
+                    resolved = sel is GAuto or GSmart or GFallback
+                        ? (sel == predicted ? prefetched : await CA(Api.GetProxyGroupAsync(sel, ct)))?.Now
+                        : sel;
                     if (sel == GAuto) autoNow = resolved;
                     else if (sel == GSmart) smartNow = resolved;
                     else if (sel == GFallback) fbNow = resolved;

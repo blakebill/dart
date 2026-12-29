@@ -13,6 +13,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dart.Core.Converter;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using static Dart.Core.Models.AppConstants;
@@ -213,7 +214,7 @@ public sealed partial class ToolboxService(
             Dictionary<string, Hit> ex = new(ScIc), sf = new(ScIc); Dictionary<ulong, Hit> c4 = []; ulong m4 = 0;
             List<(UInt128, UInt128, Hit)> c6 = []; List<(Hit, bool)> flb = []; var firstCidr = int.MaxValue;
             for (var i = 0; i < rules.Count; i++) {
-                if (!Ccb.TrySplitClashRule(rules[i], out var t, out var p, out var target, out var extras)) {
+                if (!ProxyProtocolCatalog.TrySplitClashRule(rules[i], out var t, out var p, out var target, out var extras)) {
                     var sp = rules[i].AsSpan().Trim();
                     if (sp.IndexOf(',') is > 0 and var c1
                         && EvaluateSingleRule(sp[..c1].Trim(), default, default, null, default, default, default) == null)

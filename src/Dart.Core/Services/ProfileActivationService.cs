@@ -69,7 +69,7 @@ public sealed class ProfileActivationService : MutationServiceBase {
                 var bn = Blank(n.Name) ? "node" : n.Name;
                 if (used.Contains(bn) || Ccb.ReservedNodeNamesIgnoreCase.Contains(bn)) {
                     var ren = n.Clone();
-                    ren.Name = Ccb.AllocateUniqueNodeName(bn, used, nextSfx);
+                    ren.Name = ProxyProtocolCatalog.AllocateUniqueNodeName(bn, used, nextSfx);
                     subNodes.Add(ren);
                 } else {
                     used.Add(bn);
@@ -83,7 +83,7 @@ public sealed class ProfileActivationService : MutationServiceBase {
             var cn = rec.Node.Clone();
             cn.CustomNodeId = rec.Id;
             var fb = $"{cn.Type.ToUpperInvariant()} {cn.Server}:{cn.Port}";
-            cn.Name = Ccb.AllocateUniqueNodeName(Blank(cn.Name) ? fb : cn.Name, used, nextSfx);
+            cn.Name = ProxyProtocolCatalog.AllocateUniqueNodeName(Blank(cn.Name) ? fb : cn.Name, used, nextSfx);
             customNodes.Add(cn);
         }
         if (baseSub == null) return new() {
@@ -112,7 +112,7 @@ public sealed class ProfileActivationService : MutationServiceBase {
         Dictionary<string, int> nextSfx = new(ScOrd);
         foreach (var bn in baseNodeNames) {
             if (used.Contains(bn) || Ccb.ReservedNodeNamesIgnoreCase.Contains(bn))
-                _ = Ccb.AllocateUniqueNodeName(bn, used, nextSfx);
+                _ = ProxyProtocolCatalog.AllocateUniqueNodeName(bn, used, nextSfx);
             else {
                 used.Add(bn);
                 nextSfx.TryAdd(bn, 2);
@@ -120,7 +120,7 @@ public sealed class ProfileActivationService : MutationServiceBase {
         }
         var customNames = new HashSet<string>(enabledCustom.Count, ScOrd);
         foreach (var (id, baseName) in enabledCustom) {
-            var effName = Ccb.AllocateUniqueNodeName(baseName, used, nextSfx);
+            var effName = ProxyProtocolCatalog.AllocateUniqueNodeName(baseName, used, nextSfx);
             if (HasText(id)) customNames.Add(effName);
         }
         return customNames;

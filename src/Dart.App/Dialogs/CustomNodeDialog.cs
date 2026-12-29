@@ -27,10 +27,10 @@ public static partial class AppDialogs {
                 Add(pg.Name, T($"Group · {StripLeadingFlagRunes(pg.Name)}", $"策略组 · {StripLeadingFlagRunes(pg.Name)}"));
         foreach (var nd in ctrl.GetCachedDisplayNodes())
             if (!string.IsNullOrWhiteSpace(nd.Name) && !PolicyGroupNormalizer.IsInfoPseudoNodeName(nd.Name)
-                && CoreConfigBuilder.IsNodeSupported(nd, out _) && (existing == null
+                && ProxyProtocolCatalog.IsNodeSupported(nd, out _) && (existing == null
                     || (!Eq(nd.CustomNodeId, existing.Id) && !Eq(nd.Name, existing.Node.Name))))
                 Add(nd.Name, T($"Node · {StripLeadingFlagRunes(nd.Name)}", $"节点 · {StripLeadingFlagRunes(nd.Name)}"));
-        if (TrimOrNull(preserveTag) is { } keep && CoreConfigBuilder.NormalizeDialerTargetToken(keep) is var nk)
+        if (TrimOrNull(preserveTag) is { } keep && ProxyProtocolCatalog.NormalizeDialerTargetToken(keep) is var nk)
             Add(nk, T($"Saved · {nk}", $"已保存 · {nk}"));
         return [.. opts];
     }
@@ -164,14 +164,14 @@ public static partial class AppDialogs {
             populating = true;
             try {
                 if (useName && !string.IsNullOrWhiteSpace(n.Name)) nameBox.Text = n.Name;
-                var np = CoreConfigBuilder.NormalizeProxyType(n); SelectComboTag(protoCombo, np);
+                var np = ProxyProtocolCatalog.NormalizeProxyType(n); SelectComboTag(protoCombo, np);
                 (serverBox.Text, portBox.Text, userBox.Text, passBox.Text, uuidBox.Text) =
                     (n.Server ?? "", n.Port > 0 ? n.Port.ToString() : "", n.Username ?? "", n.Password ?? "", n.Uuid ?? "");
                 if (!string.IsNullOrWhiteSpace(n.Cipher)) SelectComboTag(cipherCombo, n.Cipher);
                 var net = string.IsNullOrWhiteSpace(n.Network) ? "tcp" : n.Network.Trim().ToLowerInvariant();
                 SelectComboTag(netCombo, net is "ws" or "grpc" or "h2" ? net : "tcp");
-                var hf = CoreConfigBuilder.NormalizeHaloFlow(n.Flow); var hn = CoreConfigBuilder.NormalizeHaloNetwork(n.Network, hf);
-                var hu = np == "halo" ? CoreConfigBuilder.ExtractHaloUdpRelayMode(n) : "auto";
+                var hf = ProxyProtocolCatalog.NormalizeHaloFlow(n.Flow); var hn = ProxyProtocolCatalog.NormalizeHaloNetwork(n.Network, hf);
+                var hu = np == "halo" ? ProxyProtocolCatalog.ExtractHaloUdpRelayMode(n) : "auto";
                 var isCdn = np == "halo" && hf == "halo-cdn";
                 var netLocksFlow = np == "halo" && !isCdn && hn is "quic" or "tcp";
                 var effFlow = netLocksFlow || (hn == "h2" && hf == "halo-splice") ? "auto" : hf;
@@ -189,13 +189,13 @@ public static partial class AppDialogs {
                 (obfsPassBox.Text, flowBox.Text, pathBox.Text) = (n.ObfsPassword ?? "", np == "vless" ? n.Flow ?? "" : "",
                     net == "grpc" ? (n.GrpcOpts?.ServiceName ?? "") : net == "h2" ? (n.H2Opts?.Path ?? "") : (n.WsOpts?.Path ?? ""));
                 (packetEncCombo.SelectedIndex, fpCombo.SelectedIndex) = (0, 0);
-                SelectComboTag(packetEncCombo, CoreConfigBuilder.NormalizePacketEncodingValue(n.PacketEncoding) ?? "default");
+                SelectComboTag(packetEncCombo, ProxyProtocolCatalog.NormalizePacketEncodingValue(n.PacketEncoding) ?? "default");
                 SelectComboTag(fpCombo, TrimOrNull(n.ClientFingerprint)?.ToLowerInvariant() ?? "default");
                 (realityPkBox.Text, realitySidBox.Text, sniBox.Text, alpnBox.Text) = (n.Reality?.PublicKey ?? "",
                     n.Reality?.ShortId ?? "", n.Servername ?? "", n.Alpn is { Count: > 0 } al ? string.Join(", ", al) : "");
                 (tlsSwitch.IsOn, skipCertSwitch.IsOn, udpSwitch.IsOn) = (n.Tls == true, n.SkipCertVerify == true, n.Udp ?? true);
-                if (CoreConfigBuilder.ExtractDialerProxy(n) is { } dp) {
-                    var normDp = CoreConfigBuilder.NormalizeDialerTargetToken(dp);
+                if (ProxyProtocolCatalog.ExtractDialerProxy(n) is { } dp) {
+                    var normDp = ProxyProtocolCatalog.NormalizeDialerTargetToken(dp);
                     if (!dialerCombo.Items.OfType<ComboBoxItem>().Any(it => Eq(it.Tag as string, normDp)))
                         dialerCombo.Items.Add(new ComboBoxItem { Content = T($"Link · {normDp}", $"链接指定 · {normDp}"), Tag = normDp });
                     SelectComboTag(dialerCombo, normDp);
@@ -306,7 +306,7 @@ public static partial class AppDialogs {
                 : p is "http" or "vless" or "vmess" ? tlsSwitch.IsOn || reality != null : null;
             var hasTlsOpts = tls == true || isHalo;
             string? net = isHalo ? hNet : hasTr ? SelectedComboTag(netCombo, "tcp") : null; var path = pathBox.Text.Trim();
-            var sameEx = existing?.Node is { } ex && CoreConfigBuilder.NormalizeProxyType(ex) == p ? ex : null;
+            var sameEx = existing?.Node is { } ex && ProxyProtocolCatalog.NormalizeProxyType(ex) == p ? ex : null;
             var preservedPluginOpts = p == "ss" && sameEx?.PluginOpts is { Count: > 0 } po
                 ? po.ToDictionary(static kv => kv.Key, static kv => kv.Value.Clone(), StringComparer.Ordinal) : null;
             var preservedWsHeaders = net == "ws" && sameEx?.WsOpts?.Headers is { Count: > 0 } wh

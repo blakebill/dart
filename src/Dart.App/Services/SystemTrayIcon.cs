@@ -2,9 +2,9 @@ using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Dart.App.Helpers;
-using Dart.Core.Converter;
 using Dart.Core.Localization;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Services;
 using Dart.Core.SystemIntegration;
@@ -293,7 +293,7 @@ public sealed partial class SystemTrayIcon : IDisposable {
             var seenNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (var n in profileNodes) {
                 if (n != null && !string.IsNullOrWhiteSpace(n.Name)
-                    && CoreConfigBuilder.IsNodeSupported(n, out _) && seenNames.Add(n.Name))
+                    && ProxyProtocolCatalog.IsNodeSupported(n, out _) && seenNames.Add(n.Name))
                     compatNodes.Add(n);
             }
             if (compatNodes.Count > 0) {

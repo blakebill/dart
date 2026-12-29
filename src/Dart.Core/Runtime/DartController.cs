@@ -12,7 +12,6 @@ using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
-using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using Fu = Dart.Core.Storage.FileUtils;
 using Jc = Dart.Core.Serialization.DartJsonContext;
 using Pgn = Dart.Core.Parsers.PolicyGroupNormalizer;
@@ -340,9 +339,9 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
     private static TaskCompletionSource WakeTcs() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     private static string MapOut(string tok) => RuntimeService.MapOutbound(tok);
     private static string? ResolveOvOut(string mode, string? def) => RuntimeService.ResolveOverrideOutbound(mode, def);
-    private static bool IsCompat(ProxyNode n) => Ccb.IsNodeSupported(n, out _);
+    private static bool IsCompat(ProxyNode n) => ProxyProtocolCatalog.IsNodeSupported(n, out _);
     private static bool IsRoutable(ProxyNode n) => IsCompat(n) && !Pgn.IsInfoPseudoNodeName(n.Name);
-    private static bool IsTransitRoutable(ProxyNode n) => IsRoutable(n) && !Ccb.HasDialerProxy(n);
+    private static bool IsTransitRoutable(ProxyNode n) => IsRoutable(n) && !ProxyProtocolCatalog.HasDialerProxy(n);
     private void CancelTrafficStream() { if (Volatile.Read(ref _activeTrafficCts) is { } c) Try(c.Cancel); }
     internal void ResetLiveCaches() {
         _initReachDone = false;

@@ -3,7 +3,6 @@ using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
-using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using static Dart.Core.Models.Rt;
@@ -367,7 +366,7 @@ public static class LiveRuleLoader {
         string.Equals(activeSubTab, "live", StringComparison.Ordinal);
 
     public static RuleDisplayItem ParseRawRuleLine(int index, string raw) {
-        if (CoreConfigBuilder.TrySplitClashRule(raw, out var type, out var payload, out var target, out _))
+        if (ProxyProtocolCatalog.TrySplitClashRule(raw, out var type, out var payload, out var target, out _))
             return new(index, type, string.IsNullOrEmpty(payload) ? "-" : payload, target);
         var p = raw.Split(',', StringSplitOptions.TrimEntries);
         return p.Length >= 3 ? new(index, p[0], p[1], p[2]) : p.Length == 2 ? new(index, p[0], "-", p[1]) : new(index, "RULE", raw, "-");

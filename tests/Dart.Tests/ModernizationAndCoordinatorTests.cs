@@ -191,7 +191,7 @@ public sealed class ModernizationAndCoordinatorTests
     [Fact]
     public void SpanRuleParsers_HandleLogicalRulesExtrasAndRuleLists()
     {
-        Assert.True(CoreConfigBuilder.TrySplitClashRule(
+        Assert.True(ProxyProtocolCatalog.TrySplitClashRule(
             "  ip-cidr , 192.168.0.0/16 , DIRECT , no-resolve , src ",
             out var type, out var payload, out var target, out var extras));
         Assert.Equal("IP-CIDR", type);
@@ -199,7 +199,7 @@ public sealed class ModernizationAndCoordinatorTests
         Assert.Equal("DIRECT", target);
         Assert.Equal(["no-resolve", "src"], extras);
 
-        Assert.True(CoreConfigBuilder.TrySplitClashRule(
+        Assert.True(ProxyProtocolCatalog.TrySplitClashRule(
             "AND,((DOMAIN-SUFFIX,example.com),(DST-PORT,443)),PROXY",
             out var lType, out var lPayload, out var lTarget, out var lExtras));
         Assert.Equal("AND", lType);

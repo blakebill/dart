@@ -1901,7 +1901,7 @@ public sealed class HotPathBenchmarkTests : IDisposable
                     ModelFingerprints.NodeFingerprint(c.Node)));
                 hc.Add(HashCode.Combine(c.Node.Tls, c.Node.Reality != null, c.Node.DialerProxy, c.Node.Network, c.Node.Flow, c.Node.Udp,
                     c.Node.PortHopInterval, string.Equals(c.Node.Type, "halo", StringComparison.OrdinalIgnoreCase)
-                        ? CoreConfigBuilder.ExtractHaloUdpRelayMode(c.Node)
+                        ? ProxyProtocolCatalog.ExtractHaloUdpRelayMode(c.Node)
                         : c.Node.UdpRelayMode));
             }
             return hc.ToHashCode();
@@ -2229,7 +2229,7 @@ public sealed class HotPathBenchmarkTests : IDisposable
             var subs = ctrl.Store.ListSubscriptions();
             var customCount = ctrl.Store.ListCustomNodes().Count(static c => c.Enabled);
             var activeProfile = ctrl.GetEffectiveActiveProfile();
-            var compatCount = activeProfile?.Nodes.Count(static n => CoreConfigBuilder.IsNodeSupported(n, out _)) ?? 0;
+            var compatCount = activeProfile?.Nodes.Count(static n => ProxyProtocolCatalog.IsNodeSupported(n, out _)) ?? 0;
             ctrl.ClearLiveViewCaches();
             var pg = ctrl.GetCachedPolicyGroupsView(activeProfile);
             return subs.Count + customCount + compatCount + pg.Count;

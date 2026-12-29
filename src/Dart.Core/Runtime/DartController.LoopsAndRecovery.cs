@@ -10,7 +10,6 @@ using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
-using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using Fu = Dart.Core.Storage.FileUtils;
 using Pgn = Dart.Core.Parsers.PolicyGroupNormalizer;
 
@@ -265,7 +264,7 @@ public sealed partial class DartController {
     }
 
     private static List<ProxyNode> SelectRoutable(List<ProxyNode> nodes) {
-        var compat = nodes.Where(static n => IsCompat(n) && !Ccb.HasDialerProxy(n)).ToList();
+        var compat = nodes.Where(static n => IsCompat(n) && !ProxyProtocolCatalog.HasDialerProxy(n)).ToList();
         var real = compat.Where(static n => !Pgn.IsInfoPseudoNodeName(n.Name)).ToList();
         return real.Count > 0 ? real : compat;
     }

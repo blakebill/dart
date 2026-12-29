@@ -256,7 +256,7 @@ public static partial class AppDialogs {
         List<FallbackItem> candidates = [], selectedNodes = [], filtered = [];
         foreach (var n in profile.Nodes) {
             if (n == null || string.IsNullOrWhiteSpace(n.Name) || PolicyGroupNormalizer.IsInfoPseudoNodeName(n.Name)
-                || !CoreConfigBuilder.IsNodeSupported(n, out _) || byName.ContainsKey(n.Name)) continue;
+                || !ProxyProtocolCatalog.IsNodeSupported(n, out _) || byName.ContainsKey(n.Name)) continue;
             candidates.Add(byName[n.Name] = new(n, StripLeadingFlagRunes(n.Name), NodeRegionDetector.DetectRegion(n)));
         }
         var hadCustom = profile.FallbackNodes is { Count: > 0 };

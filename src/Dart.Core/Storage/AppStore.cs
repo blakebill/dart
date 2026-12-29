@@ -1962,10 +1962,10 @@ public sealed class AppStore {
             "Server address must be a valid hostname or IP.");
         node.Server = server;
         Arg(node.Port is < 1 or > 65535, "Port must be between 1 and 65535.");
-        var normType = CB.NormalizeProxyType(node);
+        var normType = ProxyProtocolCatalog.NormalizeProxyType(node);
         Arg(string.IsNullOrEmpty(normType) || !CB.SupportedProxyTypes.Contains(normType)
             || normType is "direct" or "reject" or "reject-drop", $"Unsupported proxy protocol: '{node.Type}'.");
-        if (!CB.IsNodeSupported(node, out var reason))
+        if (!ProxyProtocolCatalog.IsNodeSupported(node, out var reason))
             throw new ArgumentException($"Unsupported proxy configuration: {CB.FormatCompatibilityReason(reason, true)}.");
         var rawName = (node.Name ?? "").Replace('\r', ' ').Replace('\n', ' ').Replace(',', ' ').Trim();
         Arg(string.IsNullOrEmpty(rawName), "Node name is required.");
@@ -2007,7 +2007,7 @@ public sealed class AppStore {
             if (i < 0 && idx.CustomNodes.Count >= MaxCustomNodes)
                 throw new InvalidOperationException($"Custom node limit reached ({MaxCustomNodes:N0}).");
             var (used, next) = BeginCustomNodeNames(idx, norm.Id);
-            if (used.Contains(norm.Node.Name)) norm.Node.Name = CB.AllocateUniqueNodeName(norm.Node.Name, used, next);
+            if (used.Contains(norm.Node.Name)) norm.Node.Name = ProxyProtocolCatalog.AllocateUniqueNodeName(norm.Node.Name, used, next);
             Arg(norm.Node.DialerProxy != null && Eq(norm.Node.DialerProxy, norm.Node.Name), "Node cannot use itself as transit proxy.");
             if (i >= 0) idx.CustomNodes[i] = norm;
             else idx.CustomNodes.Add(norm);
@@ -2024,7 +2024,7 @@ public sealed class AppStore {
             if (idx.CustomNodes.Count + validated.Count > MaxCustomNodes)
                 throw new InvalidOperationException($"Custom node limit reached ({MaxCustomNodes:N0}).");
             var (used, next) = BeginCustomNodeNames(idx, extra: validated.Count);
-            foreach (var r in validated) r.Node.Name = CB.AllocateUniqueNodeName(r.Node.Name, used, next);
+            foreach (var r in validated) r.Node.Name = ProxyProtocolCatalog.AllocateUniqueNodeName(r.Node.Name, used, next);
             idx.CustomNodes.AddRange(validated);
             CommitCustomNodesWriteLocked(idx);
             return [.. validated.Select(static r => r.Clone())];

@@ -352,7 +352,7 @@ public sealed class BugAuditRegressionTests : IDisposable
     public async Task CoreConfigBuilder_FletchPcreLookaround_RegexComma_MissingGeoAsn_SmartRegionPseudo_AndDnsStrategy()
     {
         // 1. TrySplitClashRule must preserve commas inside regex quantifiers
-        Assert.True(CoreConfigBuilder.TrySplitClashRule(
+        Assert.True(ProxyProtocolCatalog.TrySplitClashRule(
             "DOMAIN-REGEX,^cdn[0-9]{1,3}\\.example\\.com$,PROXY",
             out var rType, out var rPayload, out var rTarget, out var rExtras));
         Assert.Equal("DOMAIN-REGEX", rType);
@@ -360,7 +360,7 @@ public sealed class BugAuditRegressionTests : IDisposable
         Assert.Equal("PROXY", rTarget);
         Assert.Empty(rExtras);
 
-        Assert.True(CoreConfigBuilder.TrySplitClashRule(
+        Assert.True(ProxyProtocolCatalog.TrySplitClashRule(
             "DOMAIN-REGEX,^a{2,4}\\.b\\.com$,DIRECT,no-resolve",
             out _, out var rPayload2, out var rTarget2, out var rExtras2));
         Assert.Equal("^a{2,4}\\.b\\.com$", rPayload2);

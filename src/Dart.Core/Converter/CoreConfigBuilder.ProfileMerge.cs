@@ -488,7 +488,7 @@ public static partial class CoreConfigBuilder {
         }
 
         foreach (var rawRule in addedRules) {
-            if (!TrySplitClashRule(rawRule, out var type, out var payload, out var target, out _))
+            if (!ProxyProtocolCatalog.TrySplitClashRule(rawRule, out var type, out var payload, out var target, out _))
                 throw new InvalidDataException(Err(
                     $"Invalid rule syntax: '{rawRule}'.",
                     $"无效的规则语法：“{rawRule}”。"));

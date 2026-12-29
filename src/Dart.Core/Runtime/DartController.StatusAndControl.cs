@@ -10,7 +10,6 @@ using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using static Dart.Core.Models.AppConstants;
 using static Dart.Core.Models.Rt;
-using Ccb = Dart.Core.Converter.CoreConfigBuilder;
 using Fu = Dart.Core.Storage.FileUtils;
 using Pgn = Dart.Core.Parsers.PolicyGroupNormalizer;
 
@@ -645,7 +644,7 @@ public sealed partial class DartController {
             tct.ThrowIfCancellationRequested();
             if (!IsSameRunningGeneration(gen)) return res;
             if (Store.GetNodeOverride() == null) {
-                var chainedSet = nodes.Where(Ccb.HasDialerProxy).Select(static n => n.Name).ToHashSet(ScOrd);
+                var chainedSet = nodes.Where(ProxyProtocolCatalog.HasDialerProxy).Select(static n => n.Name).ToHashSet(ScOrd);
                 var bestAuto = samples.Where(x => x.PrimaryDelayMs is > 0 && !Pgn.IsInfoPseudoNodeName(x.Name)
                     && !chainedSet.Contains(x.Name)).OrderBy(static x => x.PrimaryDelayMs!.Value).FirstOrDefault();
                 if (!string.IsNullOrEmpty(bestAuto.Name) && IsSameRunningGeneration(gen))

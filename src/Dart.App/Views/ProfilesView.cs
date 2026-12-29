@@ -531,7 +531,7 @@ public sealed partial class ProfilesView : ShellPageBase {
     private UIElement BuildLocalNodeCard(CustomNodeRecord rec, bool en) {
         var (recId, n) = (rec.Id, rec.Node);
         var chip = MakeIconChip("\uE774", rec.Enabled ? AccentIndigo : MutedGray, 32, 15, 6);
-        var (dp, isHalo) = (CoreConfigBuilder.ExtractDialerProxy(n), EqI(n.Type, "halo"));
+        var (dp, isHalo) = (ProxyProtocolCatalog.ExtractDialerProxy(n), EqI(n.Type, "halo"));
         var haloTags = isHalo ? CoreConfigBuilder.GetHaloFeatureTags(n) : [];
         var badgeKids = new List<UIElement?>(haloTags.Length + 4) {
             MakeBadge(n.Type.ToUpperInvariant(), "indigo"),

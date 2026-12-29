@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Storage;
 using Dart.Core.SystemIntegration;
 using static Dart.Core.Models.AppConstants;
@@ -436,7 +437,7 @@ public sealed class RuntimeService {
     private static List<string> BuildVerificationProbeNames(HydratedSubscription prof) {
         List<string> names = [ProxyGroup];
         foreach (var n in prof.Nodes) {
-            if (n != null && Ccb.IsNodeSupported(n, out _) && HasText(n.Name)
+            if (n != null && ProxyProtocolCatalog.IsNodeSupported(n, out _) && HasText(n.Name)
                 && !Ccb.ReservedNodeNamesIgnoreCase.Contains(n.Name) && !names.Contains(n.Name, ScOrd)) {
                 names.Add(n.Name);
                 if (names.Count >= 4) break;

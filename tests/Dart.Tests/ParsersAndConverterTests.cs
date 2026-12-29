@@ -1476,7 +1476,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         await ctrl.SetFallbackPrimaryNodeAsync(sg);
         await ctrl.AddFallbackBackupNodeAsync(hk);
         await ctrl.SetFallbackPrimaryNodeAsync(jp); // Promotes JP to #1 -> [JP, SG, HK]
-        Assert.Equal([jp.Name, sg.Name, hk.Name], ctrl.Store.GetSubscriptionFallbackNodes("fb-live").Select(e => e.Name).ToList());
+        Assert.Equal([jp.Name, sg.Name, hk.Name], (ctrl.Store.GetSubscriptionMetadata("fb-live")!.FallbackNodes ?? []).Select(e => e.Name).ToList());
 
         // Refreshing subscription (FallbackNodes = null) preserves custom Fallback order
         ctrl.Store.SaveSubscription(new HydratedSubscription
@@ -1486,22 +1486,22 @@ public sealed class ParsersAndConverterTests : IDisposable
             Nodes = [hk, jp, sg],
             FallbackNodes = null
         }, makeActiveIfNone: false);
-        Assert.Equal([jp.Name, sg.Name, hk.Name], ctrl.Store.GetSubscriptionFallbackNodes("fb-live").Select(e => e.Name).ToList());
+        Assert.Equal([jp.Name, sg.Name, hk.Name], (ctrl.Store.GetSubscriptionMetadata("fb-live")!.FallbackNodes ?? []).Select(e => e.Name).ToList());
 
         // Remove SG -> [JP, HK]
         await ctrl.RemoveFallbackNodeAsync(sg);
-        Assert.Equal([jp.Name, hk.Name], ctrl.Store.GetSubscriptionFallbackNodes("fb-live").Select(e => e.Name).ToList());
+        Assert.Equal([jp.Name, hk.Name], (ctrl.Store.GetSubscriptionMetadata("fb-live")!.FallbackNodes ?? []).Select(e => e.Name).ToList());
 
         // Backup export & restore preserves custom Fallback order
         var backupFile = Path.Combine(_tempDir, "fb-backup.json");
         ctrl.Backups.ExportBackup(backupFile);
         await ctrl.SetActiveProfileFallbackNodesAsync(null);
-        Assert.Empty(ctrl.Store.GetSubscriptionFallbackNodes("fb-live"));
+        Assert.Empty(ctrl.Store.GetSubscriptionMetadata("fb-live")!.FallbackNodes ?? []);
 
         var summary = ctrl.Backups.SelectBackupFile(backupFile);
         ctrl.Backups.RestoreSelectedBackup(summary.Token);
         var reloadedStore = new AppStore(storeDir);
-        Assert.Equal([jp.Name, hk.Name], reloadedStore.GetSubscriptionFallbackNodes("fb-live").Select(e => e.Name).ToList());
+        Assert.Equal([jp.Name, hk.Name], (reloadedStore.GetSubscriptionMetadata("fb-live")!.FallbackNodes ?? []).Select(e => e.Name).ToList());
     }
 
     [Fact]

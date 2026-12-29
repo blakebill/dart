@@ -24,9 +24,7 @@ public readonly record struct CustomRuleSetRefreshTicket(
     string Id, string Url, string Target, long StoreEpoch, long ObjectGeneration, long SourceRevision, long ContentRevision);
 public readonly record struct TransactionTimingBreakdown(
     double LockWaitMs, double LockHoldMs, double CloneMs, double SerializeMs, double DiskWriteMs,
-    double TotalMs, long AllocatedBytes, double WriteLockWaitMs = 0, double WriteLockHoldMs = 0) {
-    public double PersistMs => SerializeMs + DiskWriteMs;
-}
+    double TotalMs, long AllocatedBytes, double WriteLockWaitMs = 0, double WriteLockHoldMs = 0);
 public readonly record struct StoreStateStamp(long StoreEpoch, long StoreMutationVersion, long CustomNodesVersion);
 public sealed record StoreDesiredInputsSnapshot(
     StoreStateStamp Stamp, long LocalRulesRevision, long SettingsRevision, long SelectionRevision,
@@ -1127,10 +1125,6 @@ public sealed class AppStore {
     public SubscriptionMetadata? GetSubscriptionMetadata(string? id) => string.IsNullOrWhiteSpace(id) ? null
         : WithLock(i => i.Subscriptions.FirstOrDefault(x => x.Id == id) is { } s ? ToMetadataCopy(s) : null);
 
-    public List<FallbackNodeEntry> GetSubscriptionFallbackNodes(string? id) => string.IsNullOrWhiteSpace(id) ? []
-        : WithLock<List<FallbackNodeEntry>>(i => i.Subscriptions.FirstOrDefault(x => x.Id == id)?.FallbackNodes is { Count: > 0 } fb
-            ? [.. fb.Select(static f => f.Clone())] : []);
-
     public void SetSubscriptionFallbackNodes(string id, IReadOnlyList<FallbackNodeEntry>? entries) => Transact(i => {
         var e = FindSubOrThrow(i, id);
         e.FallbackNodes = SanitizeFallbackNodes(entries);
@@ -1252,17 +1246,6 @@ public sealed class AppStore {
 
     public int GetSubscriptionRuleCount(string? id) =>
         ProjectSubscription(id, static sub => sub.ClashRules?.Count ?? 0, 0);
-
-    public bool HasActiveSubscriptionClashRules() {
-        string? activeId;
-        lock (_gate) {
-            activeId = _index.ActiveSub;
-            if (string.IsNullOrWhiteSpace(activeId)) return false;
-            if (_cachedProfile is { } cached && Eq(cached.Id, activeId))
-                return (cached.Sub.ClashRules?.Count ?? 0) > 0;
-        }
-        return GetSubscriptionRuleCount(activeId) > 0;
-    }
 
     internal (bool HasActiveSubClashRules, List<string>? SubNodeNames, List<(string Id, string BaseName)>? EnabledCustomNodes)
         CaptureActiveProfileTakeoverInputs() {
@@ -1688,30 +1671,6 @@ public sealed class AppStore {
         }
     }
 
-    public List<HydratedCustomRuleSet> GetAllHydratedCustomRuleSets(bool enabledOnly = false) {
-        List<CustomRuleSetIndexEntry> entries;
-        List<string> pinnedFiles;
-        lock (_gate) {
-            entries = [];
-            pinnedFiles = [];
-            foreach (var e in _index.CustomRuleSets) {
-                if (enabledOnly && !e.Enabled) continue;
-                entries.Add(CloneCrsEntry(e));
-                PinSnapshotFileLocked(e.PayloadFile, pinnedFiles);
-            }
-        }
-        try {
-            List<HydratedCustomRuleSet> list = new(entries.Count);
-            foreach (var entry in entries) {
-                var rules = ReadJsonPayload(RemoteRulesDirectory, entry.PayloadFile, J.Default.CustomRuleSetPayload)?.Rules ?? [];
-                list.Add(HydrateCrsEntry(entry, rules));
-            }
-            return list;
-        } finally {
-            if (pinnedFiles.Count > 0) UnpinSnapshotFiles(pinnedFiles);
-        }
-    }
-
     public List<string> GetCustomRuleSetPreviewRules(int maxLines, bool enabledOnly = true, CancellationToken ct = default) {
         if (maxLines <= 0) return [];
         List<string?> payloadFiles;
@@ -1788,25 +1747,6 @@ public sealed class AppStore {
             PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _secretMaterialVersion));
         });
         return HydrateCrsEntry(ex!, crs.Rules, cloneList: true);
-    });
-
-    public bool TryUpdateCustomRuleSetMetadata(string id, Action<CustomRuleSetIndexEntry> mutate) => Transact(idx => {
-        if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } e) return false;
-        var (prevUrl, prevTarget) = ((e.Url ?? "").Trim(), LocalRulesEngine.NormalizeTarget(e.Target));
-        var (prevGen, prevMetaRev, prevSrcRev, prevContentRev) =
-            (e.ObjectGeneration, e.MetadataRevision, e.SourceRevision, e.ContentRevision);
-        mutate(e);
-        e.Name = string.IsNullOrWhiteSpace(e.Name) ? "Rule Set" : e.Name.Trim();
-        e.Url = (e.Url ?? "").Trim();
-        e.Target = LocalRulesEngine.NormalizeTarget(e.Target);
-        e.AutoUpdateMinutes = Math.Clamp(e.AutoUpdateMinutes, 0, MaxAutoUpdateMins);
-        (e.ObjectGeneration, e.ContentRevision, e.MetadataRevision) = (prevGen, prevContentRev, prevMetaRev + 1);
-        var urlChanged = !Eq(prevUrl, e.Url);
-        e.SourceRevision = urlChanged || !Eq(prevTarget, e.Target) ? prevSrcRev + 1 : prevSrcRev;
-        PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
-            if (urlChanged) Interlocked.Increment(ref _secretMaterialVersion);
-        });
-        return true;
     });
 
     public bool TryBeginCustomRuleSetRefresh(string id, long attemptedAt, out CustomRuleSetRefreshTicket ticket) {

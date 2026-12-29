@@ -936,20 +936,6 @@ public sealed class FletchGeodataInspectResult {
     [JPN("has_asn")] public bool HasAsn { get; set; }
     [JPN("asn_ranges")] public long AsnRanges { get; set; }
 }
-public sealed class DialFeedbackEvent {
-    public long Sequence { get; set; }
-    public string Group { get; set; } = "";
-    public string Proxy { get; set; } = "";
-    public string Phase { get; set; } = "tcp";
-    public bool Success { get; set; }
-    public string? ErrorClass { get; set; }
-    public double? DurationMs { get; set; }
-    public long Timestamp { get; set; }
-}
-public sealed class DialFeedbackResponse {
-    public long Sequence { get; set; }
-    public List<DialFeedbackEvent>? Events { get; set; }
-}
 public sealed class RunningAppItem {
     public string Name { get; set; } = "";
     public string Executable { get; set; } = "";
@@ -1030,14 +1016,6 @@ public sealed class SmartInspectResponse {
     public List<SmartBucketBinding> Buckets { get; set; } = [];
     public List<SmartDecisionEntry> Decisions { get; set; } = [];
 }
-public sealed class SmartGroupSummary {
-    public string Name { get; set; } = "";
-    public string Now { get; set; } = "";
-}
-public sealed class SmartDecisionsResponse {
-    public List<SmartGroupSummary> Groups { get; set; } = [];
-    public List<SmartDecisionEntry> Decisions { get; set; } = [];
-}
 public sealed class HaloHealthResponse {
     public string Status { get; set; } = "ok";
     public long ConfigGeneration { get; set; }
@@ -1067,17 +1045,6 @@ public sealed class HaloStatsResponse {
     public string Protocol { get; set; } = "halo-v1";
     public HaloStreamsMetrics? Streams { get; set; }
     public HaloBytesMetrics? Bytes { get; set; }
-}
-public sealed class HaloCarrierTelemetry {
-    public string Carrier { get; set; } = "";
-    public long Dials { get; set; }
-    public long Ok { get; set; }
-    public long PoolHits { get; set; }
-    public long ActiveStreams { get; set; }
-}
-public sealed class HaloCarriersResponse {
-    public long TotalDials { get; set; }
-    public List<HaloCarrierTelemetry> Carriers { get; set; } = [];
 }
 public sealed class HaloLatencyBucketStats {
     public long Count { get; set; }

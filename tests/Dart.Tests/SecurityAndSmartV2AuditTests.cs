@@ -569,14 +569,10 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
                             ("204 No Content", ""),
                         ("GET", var p) when p.Contains("/smart?limit=", StringComparison.Ordinal) =>
                             ("200 OK", """{"group":"🧠 Smart","mode":"balanced","preferred":"","egressGeneration":4,"members":[{"tag":"HK-01","alive":true,"ewmaRttMs":45.2,"jitterMs":4.1,"throughputKbps":88000,"failureRate":0.0,"samples":10,"cost":0.15}],"buckets":[{"network":"tcp","bucket":"github.com","selected":"HK-01","ttlRemainingMs":510000}],"decisions":[{"sequence":9,"timestamp":1700000900,"group":"🧠 Smart","bucket":"github.com","rawHost":"github.com","network":"tcp","selected":"HK-01","reason":"initial"}]}"""),
-                        ("GET", var p) when p.StartsWith("/smart/decisions", StringComparison.Ordinal) =>
-                            ("200 OK", """{"groups":[{"name":"🧠 Smart","now":"HK-01"}],"decisions":[{"sequence":9,"timestamp":1700000900,"group":"🧠 Smart","bucket":"github.com","selected":"HK-01","reason":"initial"}]}"""),
                         ("GET", "/halo/health") =>
                             ("200 OK", """{"status":"ok","configGeneration":2,"egressGeneration":4,"tunActive":true,"activeQuicStreams":3,"activeH2Streams":1,"activeUdpSessions":2,"udpQueueDrops":0}"""),
                         ("GET", "/halo/stats") =>
                             ("200 OK", """{"protocol":"halo-v1","streams":{"framed":12,"passthroughSwitches":5,"rawSpliceSwitches":4,"fastStreams":3,"illegalFrameRejects":0},"bytes":{"framed":4096,"passthrough":8192,"rawSplice":16384,"fastStream":2048,"wireOverhead":256,"wireToPayloadRatio":1.01}}"""),
-                        ("GET", "/halo/carriers") =>
-                            ("200 OK", """{"totalDials":10,"carriers":[{"carrier":"quic","dials":7,"ok":7,"poolHits":5,"activeStreams":3}]}"""),
                         ("GET", "/halo/performance") =>
                             ("200 OK", """{"quicDial":{"count":7,"p50Ms":32.5,"p95Ms":64.0,"p99Ms":81.0},"quicZeroRttAccepted":4}"""),
                         _ => ("404 Not Found", "{}"),
@@ -600,11 +596,6 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             Assert.Single(inspect.Buckets);
             Assert.Single(inspect.Decisions);
 
-            var decisions = await api.GetSmartDecisionsAsync(limit: 16);
-            Assert.NotNull(decisions);
-            Assert.Single(decisions!.Groups);
-            Assert.Single(decisions.Decisions);
-
             var health = await api.GetHaloHealthAsync();
             Assert.NotNull(health);
             Assert.Equal("ok", health!.Status);
@@ -613,11 +604,6 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             var stats = await api.GetHaloStatsAsync();
             Assert.NotNull(stats?.Streams);
             Assert.Equal(4, stats!.Streams!.RawSpliceSwitches);
-
-            var carriers = await api.GetHaloCarriersAsync();
-            Assert.NotNull(carriers);
-            Assert.Equal(10, carriers!.TotalDials);
-            Assert.Single(carriers.Carriers);
 
             var perf = await api.GetHaloPerformanceAsync();
             Assert.NotNull(perf?.QuicDial);

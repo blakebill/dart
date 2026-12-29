@@ -346,9 +346,9 @@ public sealed partial class NodesView : ShellPageBase {
         var dpHash = new HashCode();
         var hasDialerProxy = false;
         foreach (var n in allNodes) {
-            if (!hasDialerProxy && CoreConfigBuilder.HasDialerProxy(n)) hasDialerProxy = true;
+            if (!hasDialerProxy && ProxyProtocolCatalog.HasDialerProxy(n)) hasDialerProxy = true;
             if (EqI(n.Type, "halo")) {
-                var hu = CoreConfigBuilder.ExtractHaloUdpRelayMode(n);
+                var hu = ProxyProtocolCatalog.ExtractHaloUdpRelayMode(n);
                 dpHash.Add(HashCode.Combine(n.Name, n.DialerProxy, n.Network, n.Flow, n.Udp, hu));
             } else if (n.DialerProxy != null) dpHash.Add(HashCode.Combine(n.Name, n.DialerProxy));
         }
@@ -363,9 +363,9 @@ public sealed partial class NodesView : ShellPageBase {
             : [];
         var (entries, parts) = (new List<PrecomputedNodeEntry>(allNodes.Count), new List<string>(6));
         foreach (var n in allNodes) {
-            var supported = CoreConfigBuilder.IsNodeSupported(n, out var compatReason); parts.Clear();
+            var supported = ProxyProtocolCatalog.IsNodeSupported(n, out var compatReason); parts.Clear();
             if (supported && invalidChained.Contains(n.Name)) (supported, compatReason) = (false, "dialer-proxy-invalid");
-            if (CoreConfigBuilder.ExtractDialerProxy(n) is { } dp) parts.Add($"🔗 {StripLeadingFlagRunes(dp)}");
+            if (ProxyProtocolCatalog.ExtractDialerProxy(n) is { } dp) parts.Add($"🔗 {StripLeadingFlagRunes(dp)}");
             if (EqI(n.Type, "halo")) foreach (var tag in CoreConfigBuilder.GetHaloFeatureTags(n)) parts.Add(tag);
             else {
                 if (!string.IsNullOrEmpty(n.Network)) parts.Add(n.Network.ToUpperInvariant());
@@ -447,10 +447,10 @@ public sealed partial class NodesView : ShellPageBase {
             _cachedSmartMembersKey = smartKey;
             var allowed = new HashSet<string>(smartRegions, StringComparer.Ordinal);
             var nextSmart = new HashSet<string>(_cachedNodeEntries
-                .Where(e => !CoreConfigBuilder.HasDialerProxy(e.Node) && (allowed.Count == 0 || allowed.Contains(e.RegionCode)))
+                .Where(e => !ProxyProtocolCatalog.HasDialerProxy(e.Node) && (allowed.Count == 0 || allowed.Contains(e.RegionCode)))
                 .Select(static e => e.Node.Name), StringComparer.Ordinal);
             if (nextSmart.Count == 0)
-                foreach (var e in _cachedNodeEntries) if (!CoreConfigBuilder.HasDialerProxy(e.Node)) nextSmart.Add(e.Node.Name);
+                foreach (var e in _cachedNodeEntries) if (!ProxyProtocolCatalog.HasDialerProxy(e.Node)) nextSmart.Add(e.Node.Name);
             _lastSmartMembers = nextSmart;
         }
         ApplyFilterAndSort();
@@ -559,7 +559,7 @@ public sealed partial class NodesView : ShellPageBase {
             if (e.IsSupported && st.Selected == name) flags |= FlagSelected; if (!string.IsNullOrEmpty(e.Node.CustomNodeId)) flags |= FlagCustom;
             if (overrideName == name) flags |= FlagPinned; if (st.AutoNow == name) flags |= FlagAutoWinner;
             if (effSmartNow == name) flags |= FlagSmartWinner; if (fbRank == 0 && isFbSel && st.FallbackNow == name) flags |= FlagFbWinner;
-            if (isSmartSel && !CoreConfigBuilder.HasDialerProxy(e.Node) && !_lastSmartMembers.Contains(name)) flags |= FlagSmartExcluded;
+            if (isSmartSel && !ProxyProtocolCatalog.HasDialerProxy(e.Node) && !_lastSmartMembers.Contains(name)) flags |= FlagSmartExcluded;
             _filteredStates[count++] = new(e, delay, delay > 0 ? delay : int.MaxValue, tested, fbRank, flags, qInfo);
         }
         if (_sortMode == "score" && count > 1) {
@@ -725,10 +725,10 @@ public sealed partial class NodesView : ShellPageBase {
             if (!slot.HasState) return;
             (_slot, var st, var lang) = (slot, slot.State, slot.BoundLang);
             var en = lang == "en";
-            bool sup = st.Entry.IsSupported, isChained = CoreConfigBuilder.HasDialerProxy(st.Entry.Node), inFb = st.FbRank > 0;
+            bool sup = st.Entry.IsSupported, isChained = ProxyProtocolCatalog.HasDialerProxy(st.Entry.Node), inFb = st.FbRank > 0;
             bool canFb = sup && !st.Entry.IsInfoNode
-                && !Eq(CoreConfigBuilder.ExtractDialerProxy(st.Entry.Node) is { } dp
-                    ? CoreConfigBuilder.NormalizeDialerTargetToken(dp) : null, AppConstants.FallbackGroup);
+                && !Eq(ProxyProtocolCatalog.ExtractDialerProxy(st.Entry.Node) is { } dp
+                    ? ProxyProtocolCatalog.NormalizeDialerTargetToken(dp) : null, AppConstants.FallbackGroup);
             (_it[0].Text, _it[0].IsEnabled) = (I18n.T("nodes.test", lang), sup && !slot.IsPinging);
             (_it[1].Text, _it[1].IsEnabled) = (I18n.T("nodes.forcePin", lang), sup && !isChained);
             _it[2].Text = I18n.T("nodes.clearPin", lang); SetVis(_it[2], (st.Flags & FlagHasOverride) != 0);

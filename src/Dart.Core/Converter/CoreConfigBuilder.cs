@@ -333,16 +333,8 @@ public static partial class CoreConfigBuilder {
     // --- Node Compatibility & Normalization ---
     public const string InternalDialPrefix = "__dart_dial__";
 
-    public static string? ExtractDialerProxy(ProxyNode n) => ProxyProtocolCatalog.ExtractDialerProxy(n);
-    public static bool HasDialerProxy(ProxyNode n) => ProxyProtocolCatalog.HasDialerProxy(n);
     public static string StripInternalDialPrefix(string name) =>
         name.StartsWith(InternalDialPrefix, Ord) ? name[InternalDialPrefix.Length..] : name;
-    public static string NormalizeDialerTargetToken(string dialer) => ProxyProtocolCatalog.NormalizeDialerTargetToken(dialer);
-    public static string NormalizeProxyType(ProxyNode node) => ProxyProtocolCatalog.NormalizeProxyType(node);
-    public static string NormalizeHaloFlow(string? raw) => ProxyProtocolCatalog.NormalizeHaloFlow(raw);
-    public static string NormalizeHaloNetwork(string? raw, string? flow = null) => ProxyProtocolCatalog.NormalizeHaloNetwork(raw, flow);
-    public static string NormalizeHaloUdpRelayMode(string? raw) => ProxyProtocolCatalog.NormalizeHaloUdpRelayMode(raw);
-    public static string ExtractHaloUdpRelayMode(ProxyNode n) => ProxyProtocolCatalog.ExtractHaloUdpRelayMode(n);
 
     public static string[] GetHaloFeatureTags(ProxyNode n) {
         var hf = NormalizeHaloFlow(ExtractNodeStr(n, "flow", n.Flow));
@@ -356,9 +348,6 @@ public static partial class CoreConfigBuilder {
         return [.. tags];
     }
     public static string GenerateHaloKey() => Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
-
-    public static bool IsNodeSupported(ProxyNode node, out string? reason, bool supportsHalo = true) =>
-        ProxyProtocolCatalog.IsNodeSupported(node, out reason, supportsHalo);
 
     public static string FormatCompatibilityReason(string? reason, bool isEn) =>
         NodeDropDiagnostics.FormatCompatibilityReason(reason, isEn);
@@ -1697,11 +1686,6 @@ public static partial class CoreConfigBuilder {
         return (rules, hasProc);
     }
 
-    public static bool TrySplitClashRule(string raw, out string type, out string payload, out string target, out string[] extras) =>
-        ProxyProtocolCatalog.TrySplitClashRule(raw, out type, out payload, out target, out extras);
-    internal static bool TrySplitClashRule(
-        ReadOnlySpan<char> raw, out string type, out string payload, out string target, out string[] extras) =>
-        ProxyProtocolCatalog.TrySplitClashRule(raw, out type, out payload, out target, out extras);
     private static bool IsGeoRuleType(string t) => t is "GEOIP" or "GEOSITE" or "SRC-GEOIP" or "IP-ASN" or "SRC-IP-ASN";
     private static ReadOnlySpan<char> TrimFast(ReadOnlySpan<char> s) =>
         s.Length > 0 && !char.IsWhiteSpace(s[0]) && !char.IsWhiteSpace(s[^1]) ? s : s.Trim();
@@ -1836,9 +1820,4 @@ public static partial class CoreConfigBuilder {
         }
         return outMap;
     }
-
-    public static string? NormalizePacketEncodingValue(string? raw) => ProxyProtocolCatalog.NormalizePacketEncodingValue(raw);
-
-    internal static string AllocateUniqueNodeName(string baseName, HashSet<string> used, Dictionary<string, int> nextSuffix) =>
-        ProxyProtocolCatalog.AllocateUniqueNodeName(baseName, used, nextSuffix);
 }

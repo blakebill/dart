@@ -1279,7 +1279,9 @@ public sealed class HotPathBenchmarkTests : IDisposable
         }
 
         // Verify functional equivalence of preview & warm count before timing
-        var expectedPreview = store.GetAllHydratedCustomRuleSets(enabledOnly: true)
+        var expectedPreview = store.ListCustomRuleSets()
+            .Where(static c => c.Enabled)
+            .Select(c => store.GetCustomRuleSet(c.Id)!)
             .SelectMany(static c => c.Rules)
             .Where(static r => !string.IsNullOrWhiteSpace(r))
             .Take(previewCap)
@@ -1319,12 +1321,14 @@ public sealed class HotPathBenchmarkTests : IDisposable
             Assert.Equal(subRuleCount, count);
         }, inMicroseconds: true);
 
-        // 3. 80-line remote rule-set preview: BEFORE (GetAllHydratedCustomRuleSets) vs AFTER (GetCustomRuleSetPreviewRules)
-        var previewBefore = MeasureMgmtScenario("3a. RuleSet Preview(80) BEFORE (GetAllHydratedCustomRuleSets)", warmup, runs, _ =>
+        // 3. 80-line remote rule-set preview: BEFORE (ListCustomRuleSets + GetCustomRuleSet) vs AFTER (GetCustomRuleSetPreviewRules)
+        var previewBefore = MeasureMgmtScenario("3a. RuleSet Preview(80) BEFORE (ListCustomRuleSets + GetCustomRuleSet)", warmup, runs, _ =>
         {
             var collected = new List<string>(previewCap);
-            foreach (var crs in store.GetAllHydratedCustomRuleSets(enabledOnly: true))
+            foreach (var meta in store.ListCustomRuleSets().Where(static c => c.Enabled))
             {
+                var crs = store.GetCustomRuleSet(meta.Id);
+                if (crs == null) continue;
                 for (var i = 0; i < crs.Rules.Count && collected.Count < previewCap; i++)
                 {
                     if (!string.IsNullOrWhiteSpace(crs.Rules[i])) collected.Add(crs.Rules[i]);

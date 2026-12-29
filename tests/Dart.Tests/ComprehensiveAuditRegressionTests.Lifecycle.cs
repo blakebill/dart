@@ -163,7 +163,7 @@ public sealed partial class ComprehensiveAuditRegressionTests
             Assert.True(ctrl.Store.ApplyQuickLocalRule("domain_suffix", "quick-cache.example", "reject").Plan.Changed));
         AssertInvalidates("RemoveLocalRule", () => Assert.True(ctrl.Store.RemoveLocalRule("cache-lr-1")));
 
-        // 12. SaveCustomRuleSet, TryUpdateCustomRuleSetMetadata, TryCommitCustomRuleSetRefresh, TryRollback, Remove
+        // 12. SaveCustomRuleSet, TryCommitCustomRuleSetRefresh, TryRollback, Remove
         AssertInvalidates("SaveCustomRuleSet", () => ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet
         {
             Id = "cache-crs-1",
@@ -173,8 +173,6 @@ public sealed partial class ComprehensiveAuditRegressionTests
             Enabled = true,
             Rules = ["DOMAIN-SUFFIX,crs-a.example,DIRECT"]
         }));
-        AssertInvalidates("TryUpdateCustomRuleSetMetadata(Target)", () =>
-            Assert.True(ctrl.Store.TryUpdateCustomRuleSetMetadata("cache-crs-1", e => e.Target = "reject")));
         Assert.True(ctrl.Store.TryBeginCustomRuleSetRefresh("cache-crs-1", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out var crsTicket));
         HydratedCustomRuleSet? prevCrs = null;
         HydratedCustomRuleSet? savedCrs = null;

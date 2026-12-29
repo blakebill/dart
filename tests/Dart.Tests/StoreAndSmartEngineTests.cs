@@ -1442,7 +1442,10 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         });
         Assert.True(store.TryBeginCustomRuleSetRefresh("crs-live", 3001, out var crsTicket1));
         Assert.True(store.TryBeginCustomRuleSetRefresh("crs-live", 3001, out var crsTicketConcurrent));
-        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-live", e => { e.Name = "Rule A Edited"; e.AutoUpdateMinutes = 240; }));
+        var crsLiveEdit = store.GetCustomRuleSet("crs-live")!;
+        crsLiveEdit.Name = "Rule A Edited";
+        crsLiveEdit.AutoUpdateMinutes = 240;
+        store.SaveCustomRuleSet(crsLiveEdit);
 
         Assert.True(store.TryCommitCustomRuleSetRefresh(
             in crsTicket1, null, "network timeout", 3002, out var crsErrStatus, out _, out var crsAfterErr));
@@ -1472,7 +1475,9 @@ public sealed class StoreAndSmartEngineTests : IDisposable
 
         // Target change increments SourceRevision and rejects both rules and error commits (SourceChanged)
         Assert.True(store.TryBeginCustomRuleSetRefresh("crs-live", 4100, out var crsTicketTarget));
-        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-live", e => e.Target = "proxy"));
+        var crsTargetEdit = store.GetCustomRuleSet("crs-live")!;
+        crsTargetEdit.Target = "proxy";
+        store.SaveCustomRuleSet(crsTargetEdit);
         Assert.False(store.TryCommitCustomRuleSetRefresh(
             in crsTicketTarget, ["DOMAIN-SUFFIX,wrong-target.com,DIRECT"], null, 4101, out var crsTgtSt, out _, out _));
         Assert.Equal(RefreshCommitStatus.SourceChanged, crsTgtSt);
@@ -1482,7 +1487,9 @@ public sealed class StoreAndSmartEngineTests : IDisposable
 
         // Url change also increments SourceRevision and rejects stale commits (SourceChanged)
         Assert.True(store.TryBeginCustomRuleSetRefresh("crs-live", 4200, out var crsTicketUrl));
-        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-live", e => e.Url = "https://example.com/r2.txt"));
+        var crsUrlEdit = store.GetCustomRuleSet("crs-live")!;
+        crsUrlEdit.Url = "https://example.com/r2.txt";
+        store.SaveCustomRuleSet(crsUrlEdit);
         Assert.False(store.TryCommitCustomRuleSetRefresh(
             in crsTicketUrl, ["DOMAIN-SUFFIX,wrong-url.com,PROXY"], null, 4201, out var crsUrlSt, out _, out _));
         Assert.Equal(RefreshCommitStatus.SourceChanged, crsUrlSt);
@@ -2768,7 +2775,9 @@ public sealed class StoreAndSmartEngineTests : IDisposable
 
         var refreshTask2 = svc.RefreshRemoteRuleSetAsync(crs.Id);
         await fetch2Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.True(store.TryUpdateCustomRuleSetMetadata(crs.Id, e => e.Target = "reject"));
+        var crsTargetChange = store.GetCustomRuleSet(crs.Id)!;
+        crsTargetChange.Target = "reject";
+        store.SaveCustomRuleSet(crsTargetChange);
         releaseFetch2.TrySetResult();
 
         await Assert.ThrowsAsync<OperationSupersededException>(() => refreshTask2);
@@ -3311,7 +3320,9 @@ public sealed class StoreAndSmartEngineTests : IDisposable
                             var nextEnabled = !curState.CrsEnabled;
                             var nextState = curState with { CrsEnabled = nextEnabled };
                             expectedByMutVer[curMutVer + 1] = nextState;
-                            Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-sync", e => e.Enabled = nextEnabled));
+                            var existingCrs = store.GetCustomRuleSet("crs-sync")!;
+                            existingCrs.Enabled = nextEnabled;
+                            store.SaveCustomRuleSet(existingCrs);
                             curMutVer++;
                             curState = nextState;
                         }
@@ -3546,7 +3557,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
                 _ = store.ListCustomNodes().Where(static c => c.Enabled).ToList();
                 _ = store.LocalRulesRevision;
                 _ = store.ListLocalRules();
-                _ = store.GetAllHydratedCustomRuleSets(true);
+                _ = store.ListCustomRuleSets().Where(static c => c.Enabled).Select(c => store.GetCustomRuleSet(c.Id)!).ToList();
                 _ = store.GetSettings();
                 _ = store.SelectedNode;
                 _ = store.GetNodeOverride();
@@ -4077,9 +4088,11 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Empty(store.GetCustomRuleSetPreviewRules(0));
         Assert.Empty(store.GetCustomRuleSetPreviewRules(-10));
 
-        // Exact 80-line order matching GetAllHydratedCustomRuleSets(enabledOnly: true)
+        // Exact 80-line order matching full per-set hydration of enabled custom rule sets
         var preview80 = store.GetCustomRuleSetPreviewRules(80, enabledOnly: true);
-        var expected80 = store.GetAllHydratedCustomRuleSets(enabledOnly: true)
+        var expected80 = store.ListCustomRuleSets()
+            .Where(static c => c.Enabled)
+            .Select(c => store.GetCustomRuleSet(c.Id)!)
             .SelectMany(static c => c.Rules)
             .Where(static r => !string.IsNullOrWhiteSpace(r))
             .Take(80)
@@ -4101,7 +4114,10 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         var previewAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - pAlloc0);
 
         var fAlloc0 = GC.GetAllocatedBytesForCurrentThread();
-        var fullHydrated = store.GetAllHydratedCustomRuleSets(enabledOnly: true);
+        var fullHydrated = store.ListCustomRuleSets()
+            .Where(static c => c.Enabled)
+            .Select(c => store.GetCustomRuleSet(c.Id)!)
+            .ToList();
         var fullAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - fAlloc0);
 
         Assert.Equal(80, previewCheck.Count);
@@ -4193,19 +4209,12 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             s.LogLevel = "debug";
         });
 
-        // Non-URL subscription & custom rule-set metadata updates (including whitespace-only URL)
+        // Non-URL subscription metadata update (including whitespace-only URL)
         Assert.True(store.TryUpdateSubscriptionMetadata("sub-main", e =>
         {
             e.Name = "Main Profile Renamed";
             e.AutoUpdateMinutes = 120;
             e.Url = "  https://sub.example.com/api/subSecretPathToken01?token=subTok01  ";
-        }));
-        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-1", e =>
-        {
-            e.Name = "Corp Rules Renamed";
-            e.Target = "proxy";
-            e.Enabled = false;
-            e.Url = "  https://rules.example.com/crsSecretToken01/list.yaml  ";
         }));
 
         // Regression check: StoreMutationVersion advanced, SecretMaterialVersion did NOT, and zero SecretMatcher rebuilds occurred
@@ -4275,10 +4284,6 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             Target = "direct", Enabled = true, Rules = ["DOMAIN-SUFFIX,a.example,DIRECT"]
         });
         AssertIncrementedAndRedacted("crsSaveSecret05");
-
-        // 6. Custom rule-set URL edit
-        Assert.True(store.TryUpdateCustomRuleSetMetadata("crs-1", e => e.Url = "https://rules.example/crsUpdatedSecret06"));
-        AssertIncrementedAndRedacted("crsUpdatedSecret06");
 
         // 7. SaveCustomNode
         var cn = store.SaveCustomNode(new CustomNodeRecord
@@ -4838,7 +4843,6 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Empty(store.GetSubscriptionPolicyGroups("missing"));
         Assert.Equal(0, store.GetSubscriptionRuleCount(null));
         Assert.Equal(0, store.GetSubscriptionRuleCount("missing"));
-        Assert.False(store.HasActiveSubscriptionClashRules());
 
         var nodes = Enumerable.Range(0, 100)
             .Select(static i => new ProxyNode
@@ -4882,15 +4886,10 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         var projectedCount = store.GetSubscriptionRuleCount("sub-proj");
         var rcAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - rcAlloc0);
 
-        var hasRulesAlloc0 = GC.GetAllocatedBytesForCurrentThread();
-        var hasRules = store.HasActiveSubscriptionClashRules();
-        var hasRulesAlloc = Math.Max(0L, GC.GetAllocatedBytesForCurrentThread() - hasRulesAlloc0);
-
         Assert.Equal(clonesBefore, store.SubscriptionCacheCloneCountForTest);
         Assert.Equal(2, projectedGroups.Count);
         Assert.Equal("Main", projectedGroups[0].Name);
         Assert.Equal(1_000, projectedCount);
-        Assert.True(hasRules);
 
         // Mutating returned PolicyGroups must not mutate the cached profile
         projectedGroups[0].Name = "MUTATED";
@@ -4908,7 +4907,6 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.NotNull(fullSub);
         Assert.Equal(clonesBefore + 1, store.SubscriptionCacheCloneCountForTest);
         Assert.True(rcAlloc < 512, $"Expected near-zero allocation for cached GetSubscriptionRuleCount, got {rcAlloc}B.");
-        Assert.True(hasRulesAlloc < 512, $"Expected near-zero allocation for cached HasActiveSubscriptionClashRules, got {hasRulesAlloc}B.");
         Assert.True(pgAlloc < fullCloneAlloc / 5, $"Expected GetSubscriptionPolicyGroups ({pgAlloc}B) << GetSubscription ({fullCloneAlloc}B).");
 
         // Cold cache: hydrates from disk and populates cache without extra full-subscription cache clone
@@ -4923,12 +4921,6 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.False(store.HasCachedProfile);
         var coldGroups = store.GetSubscriptionPolicyGroups("sub-proj");
         Assert.Equal(2, coldGroups.Count);
-        Assert.True(store.HasCachedProfile);
-        Assert.Equal(clonesBeforeCold, store.SubscriptionCacheCloneCountForTest);
-
-        store.TrimMemoryCache();
-        Assert.False(store.HasCachedProfile);
-        Assert.True(store.HasActiveSubscriptionClashRules());
         Assert.True(store.HasCachedProfile);
         Assert.Equal(clonesBeforeCold, store.SubscriptionCacheCloneCountForTest);
     }

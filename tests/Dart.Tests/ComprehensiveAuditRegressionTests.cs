@@ -913,7 +913,9 @@ public sealed partial class ComprehensiveAuditRegressionTests : IDisposable
             var refreshTask = ctrlC3.RefreshRemoteRuleSetAsync(crsTgt.Id);
             await ruleServerTarget.RequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            Assert.True(ctrlC3.Store.TryUpdateCustomRuleSetMetadata(crsTgt.Id, e => e.Target = "direct"));
+            var crsTgtEdit = ctrlC3.Store.GetCustomRuleSet(crsTgt.Id)!;
+            crsTgtEdit.Target = "direct";
+            ctrlC3.Store.SaveCustomRuleSet(crsTgtEdit);
             ruleServerTarget.ReleaseResponse.TrySetResult();
 
             await Assert.ThrowsAsync<OperationSupersededException>(() => refreshTask);

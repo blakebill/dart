@@ -502,7 +502,7 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
     {
         if (path == "/proxies")
         {
-            return JsonResponse($$"""{"proxies":{"{{AppConstants.ProxyGroup}}":{"name":"{{AppConstants.ProxyGroup}}","type":"Selector","now":"{{proxyNow}}"},"{{AppConstants.AutoGroup}}":{"name":"{{AppConstants.AutoGroup}}","type":"URLTest","now":"{{autoNow}}"},"{{AppConstants.SmartGroup}}":{"name":"{{AppConstants.SmartGroup}}","type":"Smart","now":"{{smartNow}}"},"{{AppConstants.FallbackGroup}}":{"name":"{{AppConstants.FallbackGroup}}","type":"Fallback","now":"{{fallbackNow}}"},"HK-01":{"name":"HK-01","type":"Trojan"},"JP-01":{"name":"JP-01","type":"Trojan"}}}""");
+            return JsonResponse($$"""{"proxies":{"{{AppConstants.ProxyGroup}}":{"name":"{{AppConstants.ProxyGroup}}","type":"Selector","now":"{{proxyNow}}"},"{{AppConstants.AutoGroup}}":{"name":"{{AppConstants.AutoGroup}}","type":"URLTest","now":"{{autoNow}}"},"{{AppConstants.SmartGroup}}":{"name":"{{AppConstants.SmartGroup}}","type":"Smart","now":"{{smartNow}}"},"{{AppConstants.FallbackGroup}}":{"name":"{{AppConstants.FallbackGroup}}","type":"Fallback","now":"{{fallbackNow}}"},"HK-01":{"name":"HK-01","type":"Trojan"},"JP-01":{"name":"JP-01","type":"Trojan"} } }""");
         }
 
         if (path.StartsWith("/proxies/", StringComparison.Ordinal) && !path.EndsWith("/smart", StringComparison.Ordinal) && !path.EndsWith("/delay", StringComparison.Ordinal))

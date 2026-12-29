@@ -5057,4 +5057,258 @@ public sealed class BugAuditRegressionTests : IDisposable
         Assert.Null(ctrl.GetEffectiveActiveProfileId());
         Assert.False(ctrl.Runtime.IsCoreRunning);
     }
+
+    private static string ExtractHttpHeader(string rawRequest, string headerName)
+    {
+        var prefix = headerName + ":";
+        foreach (var line in rawRequest.Split("\r\n", StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return line[prefix.Length..].Trim();
+        }
+        return "";
+    }
+
+    private static async Task ServeUserAgentLoopAsync(
+        TcpListener listener,
+        Func<string, (int Status, string Body)> responder,
+        Action<string, int> onServed,
+        CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            TcpClient client;
+            try { client = await listener.AcceptTcpClientAsync(ct); }
+            catch { break; }
+
+            _ = Task.Run(async () =>
+            {
+                using (client)
+                {
+                    try
+                    {
+                        var stream = client.GetStream();
+                        var buf = new byte[4096];
+                        var sb = new StringBuilder();
+                        while (true)
+                        {
+                            var n = await stream.ReadAsync(buf, ct);
+                            if (n <= 0) break;
+                            sb.Append(Encoding.ASCII.GetString(buf, 0, n));
+                            if (sb.ToString().Contains("\r\n\r\n", StringComparison.Ordinal)) break;
+                        }
+
+                        var ua = ExtractHttpHeader(sb.ToString(), "User-Agent");
+                        var (status, body) = responder(ua);
+                        var bodyBytes = Encoding.UTF8.GetBytes(body);
+                        onServed(ua, bodyBytes.Length);
+                        var statusText = status == 200 ? "OK" : status == 403 ? "Forbidden" : "Error";
+                        var header = $"HTTP/1.1 {status} {statusText}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes(header), ct);
+                        await stream.WriteAsync(bodyBytes, ct);
+                        await stream.FlushAsync(ct);
+                        client.Client.Shutdown(SocketShutdown.Send);
+                        while (await stream.ReadAsync(buf, ct) > 0) { }
+                    }
+                    catch { }
+                }
+            }, CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task SubscriptionRefresh_WithSavedPreferredUserAgent_IssuesSingleRequestAndHalvesBytes()
+    {
+        var linkPayload = string.Join("\n", Enumerable.Range(1, 50)
+            .Select(i => $"ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@198.51.100.{(i % 250) + 1}:{443 + i}#LinkNode-{i:D3}"));
+        var payloadByteLen = Encoding.UTF8.GetByteCount(linkPayload);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-pref-ua-single-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        var observedUas = new List<string>();
+        long totalBytesSent = 0;
+
+        try
+        {
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var serverTask = ServeUserAgentLoopAsync(
+                listener,
+                _ => (200, linkPayload),
+                (ua, bytes) =>
+                {
+                    lock (observedUas) observedUas.Add(ua);
+                    Interlocked.Add(ref totalBytesSent, bytes);
+                },
+                cts.Token);
+
+            using var ctrl = new DartController(tempRoot);
+            var url = $"http://127.0.0.1:{port}/links";
+
+            // Initial import probes 2 Clash UAs before accepting links.
+            var added = await ctrl.AddSubscriptionAsync("LinkSub", url, cts.Token);
+            Assert.Equal("links", added.Format);
+            Assert.Equal(50, added.Nodes.Count);
+            Assert.Equal("clash-verge/v2.2.3", added.PreferredUserAgent);
+            Assert.Equal(2, observedUas.Count);
+            Assert.Equal("clash-verge/v2.2.3", observedUas[0]);
+            Assert.Equal("mihomo/1.19.10", observedUas[1]);
+            var importBytes = Interlocked.Read(ref totalBytesSent);
+            Assert.Equal(payloadByteLen * 2L, importBytes);
+
+            // Reset counters and run steady-state refresh: must issue exactly 1 HTTP GET and half the bytes.
+            lock (observedUas) observedUas.Clear();
+            Interlocked.Exchange(ref totalBytesSent, 0);
+
+            await ctrl.RefreshSubscriptionAsync(added.Id, cts.Token);
+            Assert.Single(observedUas);
+            Assert.Equal("clash-verge/v2.2.3", observedUas[0]);
+            var refreshBytes = Interlocked.Read(ref totalBytesSent);
+            Assert.Equal(payloadByteLen, refreshBytes);
+            Assert.Equal(importBytes / 2, refreshBytes);
+
+            var meta = ctrl.Store.GetSubscriptionMetadata(added.Id);
+            Assert.NotNull(meta);
+            Assert.Equal("clash-verge/v2.2.3", meta!.PreferredUserAgent);
+            Assert.Equal("links", meta.Format);
+
+            cts.Cancel();
+            listener.Stop();
+            await serverTask;
+        }
+        finally
+        {
+            listener.Stop();
+            try { Directory.Delete(tempRoot, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task SubscriptionImport_InitialLinkResponse_StillProbesSecondUserAgentForClashYaml()
+    {
+        const string linkPayload = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@198.51.100.1:443#Link-Fallback";
+        const string clashYaml = """
+            proxies:
+              - name: HK-Clash-Panel
+                type: ss
+                server: 198.51.100.2
+                port: 443
+                cipher: aes-256-gcm
+                password: secret
+            """;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-pref-ua-probe-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        var observedUas = new List<string>();
+
+        try
+        {
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var serverTask = ServeUserAgentLoopAsync(
+                listener,
+                ua => ua == "mihomo/1.19.10" ? (200, clashYaml) : (200, linkPayload),
+                (ua, _) => { lock (observedUas) observedUas.Add(ua); },
+                cts.Token);
+
+            using var ctrl = new DartController(tempRoot);
+            var url = $"http://127.0.0.1:{port}/panel";
+
+            // Initial import probes clash-verge/v2.2.3 (links), then mihomo/1.19.10 (Clash YAML).
+            var added = await ctrl.AddSubscriptionAsync("PanelSub", url, cts.Token);
+            Assert.Equal("clash", added.Format);
+            Assert.Single(added.Nodes);
+            Assert.Equal("HK-Clash-Panel", added.Nodes[0].Name);
+            Assert.Equal("mihomo/1.19.10", added.PreferredUserAgent);
+            Assert.Equal(["clash-verge/v2.2.3", "mihomo/1.19.10"], observedUas);
+
+            // Subsequent refresh goes directly to mihomo/1.19.10 in a single request.
+            lock (observedUas) observedUas.Clear();
+            await ctrl.RefreshSubscriptionAsync(added.Id, cts.Token);
+            Assert.Equal(["mihomo/1.19.10"], observedUas);
+
+            cts.Cancel();
+            listener.Stop();
+            await serverTask;
+        }
+        finally
+        {
+            listener.Stop();
+            try { Directory.Delete(tempRoot, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task SubscriptionRefresh_PreferredUserAgentHttp403OrEmpty_FallsBackAndUpdatesPreferredUserAgent()
+    {
+        const string linksV1 = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@198.51.100.10:443#Node-V1";
+        const string linksV2 = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@198.51.100.11:443#Node-V2";
+        const string linksV3 = "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@198.51.100.12:443#Node-V3";
+
+        var mode = 0; // 0 = initial import, 1 = saved UA returns 403, 2 = new saved UA returns empty
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-pref-ua-fallback-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        var observedUas = new List<string>();
+
+        try
+        {
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var serverTask = ServeUserAgentLoopAsync(
+                listener,
+                ua => Volatile.Read(ref mode) switch
+                {
+                    0 => (200, linksV1),
+                    1 => ua == "clash-verge/v2.2.3" ? (403, "blocked")
+                        : ua == "ClashMetaForAndroid/2.11.5.Meta" ? (200, linksV2)
+                        : (403, "blocked"),
+                    _ => ua == "ClashMetaForAndroid/2.11.5.Meta" ? (200, "")
+                        : ua == "mihomo/1.19.10" ? (200, linksV3)
+                        : (403, "blocked")
+                },
+                (ua, _) => { lock (observedUas) observedUas.Add(ua); },
+                cts.Token);
+
+            using var ctrl = new DartController(tempRoot);
+            var url = $"http://127.0.0.1:{port}/fallback";
+
+            var added = await ctrl.AddSubscriptionAsync("FallbackSub", url, cts.Token);
+            Assert.Equal("clash-verge/v2.2.3", added.PreferredUserAgent);
+
+            // Case 1: Saved UA returns HTTP 403 -> falls back and commits ClashMetaForAndroid/2.11.5.Meta.
+            Volatile.Write(ref mode, 1);
+            lock (observedUas) observedUas.Clear();
+            await ctrl.RefreshSubscriptionAsync(added.Id, cts.Token);
+            Assert.Equal("clash-verge/v2.2.3", observedUas[0]);
+            var after403 = ctrl.Store.GetSubscription(added.Id);
+            Assert.NotNull(after403);
+            Assert.Equal("ClashMetaForAndroid/2.11.5.Meta", after403!.PreferredUserAgent);
+            Assert.Equal("Node-V2", after403.Nodes[0].Name);
+
+            // Case 2: New saved UA returns empty content -> falls back and commits mihomo/1.19.10.
+            Volatile.Write(ref mode, 2);
+            lock (observedUas) observedUas.Clear();
+            await ctrl.RefreshSubscriptionAsync(added.Id, cts.Token);
+            Assert.Equal("ClashMetaForAndroid/2.11.5.Meta", observedUas[0]);
+            var afterEmpty = ctrl.Store.GetSubscription(added.Id);
+            Assert.NotNull(afterEmpty);
+            Assert.Equal("mihomo/1.19.10", afterEmpty!.PreferredUserAgent);
+            Assert.Equal("Node-V3", afterEmpty.Nodes[0].Name);
+
+            cts.Cancel();
+            listener.Stop();
+            await serverTask;
+        }
+        finally
+        {
+            listener.Stop();
+            try { Directory.Delete(tempRoot, true); } catch { }
+        }
+    }
 }

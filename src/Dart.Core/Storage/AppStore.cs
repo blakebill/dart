@@ -18,7 +18,8 @@ namespace Dart.Core.Storage;
 
 public enum RefreshCommitStatus { Committed, Deleted, Replaced, SourceChanged, ContentSuperseded }
 public readonly record struct SubscriptionRefreshTicket(
-    string Id, string Url, bool UpdateViaProxy, long StoreEpoch, long ObjectGeneration, long SourceRevision, long ContentRevision);
+    string Id, string Url, bool UpdateViaProxy, long StoreEpoch, long ObjectGeneration, long SourceRevision, long ContentRevision,
+    string? PreferredUserAgent = null, string? Format = null);
 public readonly record struct CustomRuleSetRefreshTicket(
     string Id, string Url, string Target, long StoreEpoch, long ObjectGeneration, long SourceRevision, long ContentRevision);
 public readonly record struct TransactionTimingBreakdown(
@@ -1427,6 +1428,7 @@ public sealed class AppStore {
         Arg(sub.Id.Length > MaxIdLength, $"Subscription ID exceeds maximum length ({MaxIdLength}).");
         sub.AutoUpdateMinutes = Math.Clamp(sub.AutoUpdateMinutes, 0, MaxAutoUpdateMins);
         sub.WebPageUrl = SubscriptionService.ParseProfileWebPageUrl(sub.WebPageUrl);
+        sub.PreferredUserAgent = SubscriptionService.NormalizeKnownUserAgent(sub.PreferredUserAgent);
         sub.Nodes = [.. (sub.Nodes ?? []).OfType<ProxyNode>()];
         sub.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(sub.ClashProxyProviders);
         sub.ConfigHash = ModelFingerprints.ConfigFingerprint(sub);
@@ -1480,6 +1482,7 @@ public sealed class AppStore {
         e.OverrideYaml = SanitizeOverrideYaml(e.OverrideYaml);
         (e.ObjectGeneration, e.ContentRevision, e.MetadataRevision) = (prevGen, prevContentRev, prevMetaRev + 1);
         var urlChanged = !Eq(prevUrl, e.Url);
+        e.PreferredUserAgent = urlChanged ? null : SubscriptionService.NormalizeKnownUserAgent(e.PreferredUserAgent);
         e.SourceRevision = urlChanged ? prevSrcRev + 1 : prevSrcRev;
         PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
             if (urlChanged) Interlocked.Increment(ref _secretMaterialVersion);
@@ -1507,7 +1510,8 @@ public sealed class AppStore {
                 ex = nextEx;
             }
             tk = new(ex.Id, (ex.Url ?? "").Trim(), ex.UpdateViaProxy, StoreEpoch,
-                ex.ObjectGeneration, ex.SourceRevision, ex.ContentRevision);
+                ex.ObjectGeneration, ex.SourceRevision, ex.ContentRevision,
+                SubscriptionService.NormalizeKnownUserAgent(ex.PreferredUserAgent), ex.Format);
             return true;
         });
         ticket = tk;
@@ -1560,6 +1564,8 @@ public sealed class AppStore {
     private static HydratedSubscription BuildSubscriptionReplacement(
         SubscriptionIndexEntry ex, HydratedSubscription content, bool replaceUserInfo) => new() {
             Id = ex.Id, Name = ex.Name, Url = ex.Url, WebPageUrl = ex.WebPageUrl,
+            PreferredUserAgent = SubscriptionService.NormalizeKnownUserAgent(content.PreferredUserAgent)
+                ?? SubscriptionService.NormalizeKnownUserAgent(ex.PreferredUserAgent),
             AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
             UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
             OverrideYaml = ex.OverrideYaml,
@@ -1576,9 +1582,10 @@ public sealed class AppStore {
     public bool TryCommitSubscriptionRefresh(
         in SubscriptionRefreshTicket ticket, ParsedSubscriptionResult parsed, string raw, SubscriptionUserInfo? fetchedUserInfo,
         long updatedAt, out RefreshCommitStatus status, out HydratedSubscription? previous, out HydratedSubscription? saved,
-        string? fetchedWebPageUrl = null) {
+        string? fetchedWebPageUrl = null, string? fetchedUserAgent = null) {
         var tk = ticket;
         var parsedWebPageUrl = SubscriptionService.ParseProfileWebPageUrl(fetchedWebPageUrl);
+        var normalizedUserAgent = SubscriptionService.NormalizeKnownUserAgent(fetchedUserAgent);
         return TryCommitSubscriptionContentCore(
             tk.Id, tk.StoreEpoch,
             ex => ValidateEntryRefreshStamp(
@@ -1586,6 +1593,7 @@ public sealed class AppStore {
                 ex.SourceRevision, tk.SourceRevision, Eq((ex.Url ?? "").Trim(), (tk.Url ?? "").Trim())),
             ex => new() {
                 Id = ex.Id, Name = ex.Name, Url = ex.Url, WebPageUrl = parsedWebPageUrl ?? ex.WebPageUrl,
+                PreferredUserAgent = normalizedUserAgent ?? SubscriptionService.NormalizeKnownUserAgent(ex.PreferredUserAgent),
                 AutoUpdateMinutes = Math.Clamp(ex.AutoUpdateMinutes, 0, MaxAutoUpdateMins),
                 UpdateViaProxy = ex.UpdateViaProxy, FallbackNodes = SanitizeFallbackNodes(ex.FallbackNodes),
                 OverrideYaml = ex.OverrideYaml,

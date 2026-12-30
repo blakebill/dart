@@ -177,8 +177,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FLETCH_VERSION: ${{ inputs.fletch_version }}
-          # Switch to 'require' after blakebill/fletch publishes its first attested release.
-          FLETCH_ATTESTATION_POLICY: auto
+          FLETCH_ATTESTATION_POLICY: require
         run: ./scripts/fetch-core.ps1 -Arch ${{ matrix.fletch_arch }}
 
       - name: Run unit tests (${{ matrix.arch }})

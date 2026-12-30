@@ -1640,16 +1640,16 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         Assert.Equal(9000, AppConstants.NormalizeTunMtu(9000));
 
         // 2. CIDR host-bit masking, single IP promotion, and /0 /1 safety rejection
-        Assert.True(AppStore.TryNormalizeTunBypassCidr("192.168.1.5/24", out var c1));
+        Assert.True(ModelNormalizers.TryNormalizeTunBypassCidr("192.168.1.5/24", out var c1));
         Assert.Equal("192.168.1.0/24", c1);
-        Assert.True(AppStore.TryNormalizeTunBypassCidr("203.0.113.8", out var c2));
+        Assert.True(ModelNormalizers.TryNormalizeTunBypassCidr("203.0.113.8", out var c2));
         Assert.Equal("203.0.113.8/32", c2);
-        Assert.True(AppStore.TryNormalizeTunBypassCidr("2001:db8::1", out var c3));
+        Assert.True(ModelNormalizers.TryNormalizeTunBypassCidr("2001:db8::1", out var c3));
         Assert.Equal("2001:db8::1/128", c3);
-        Assert.False(AppStore.TryNormalizeTunBypassCidr("0.0.0.0/0", out _));
-        Assert.False(AppStore.TryNormalizeTunBypassCidr("0.0.0.0/1", out _));
-        Assert.False(AppStore.TryNormalizeTunBypassCidr("128.0.0.0/1", out _));
-        Assert.False(AppStore.TryNormalizeTunBypassCidr("not-an-ip", out _));
+        Assert.False(ModelNormalizers.TryNormalizeTunBypassCidr("0.0.0.0/0", out _));
+        Assert.False(ModelNormalizers.TryNormalizeTunBypassCidr("0.0.0.0/1", out _));
+        Assert.False(ModelNormalizers.TryNormalizeTunBypassCidr("128.0.0.0/1", out _));
+        Assert.False(ModelNormalizers.TryNormalizeTunBypassCidr("not-an-ip", out _));
 
         // 3. Build Fake-IP TUN config with full bypasses + validate with real fletch.exe --check
         var store = new AppStore(Path.Combine(_tempDir, "tun-bypass"));

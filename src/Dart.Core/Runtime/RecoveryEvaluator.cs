@@ -469,7 +469,7 @@ public static class RecoveryEvaluator {
         if (Blank(trimmed)) return RestoreBackupRevisionKind.Empty;
         if (BackupManifestVerifier.TryParse(trimmed, out manifest)) return RestoreBackupRevisionKind.ManifestV1;
         if (EqIc(trimmed, "empty-store")) return RestoreBackupRevisionKind.EmptyStore;
-        if (BackupManifestVerifier.IsExactHex(trimmed.AsSpan(), 64)) return RestoreBackupRevisionKind.LegacySha256;
+        if (FileUtils.IsExactHex(trimmed.AsSpan(), 64)) return RestoreBackupRevisionKind.LegacySha256;
         return RestoreBackupRevisionKind.UnknownOrMalformed;
     }
 

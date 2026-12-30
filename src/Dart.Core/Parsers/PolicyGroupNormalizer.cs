@@ -39,8 +39,6 @@ public static class PolicyGroupNormalizer {
         return false;
     }
 
-    public static int? ParseDurationSeconds(string? raw) => AppConstants.ParseDurationSeconds(raw);
-
     public static List<PolicyGroup> NormalizePolicyGroups(
         IEnumerable<PolicyGroup> rawGroups, IReadOnlyCollection<string> inlineNodeNames, IReadOnlyCollection<string> providerNames) {
         HashSet<string> nodeSet = inlineNodeNames.ToHashSet(SC.Ordinal), provSet = providerNames.ToHashSet(SC.Ordinal);

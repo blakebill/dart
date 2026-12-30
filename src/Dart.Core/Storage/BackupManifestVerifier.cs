@@ -19,8 +19,6 @@ public static class BackupManifestVerifier {
     private const int MaxAutoUpdateMins = 365 * 24 * 60;
     private static readonly UTF8Encoding StrictUtf8 = new(false, throwOnInvalidBytes: true);
 
-    public static bool IsExactHex(ReadOnlySpan<char> span, int length) => FileUtils.IsExactHex(span, length);
-
     public static bool TryParse(string? token, out BackupManifest? manifest) {
         manifest = null;
         if (string.IsNullOrWhiteSpace(token)) return false;
@@ -42,7 +40,7 @@ public static class BackupManifestVerifier {
         hex = default;
         if (s[offset] != key || s[offset + 1] != '=' || (requireTrailingSemi && s[offset + 22] != ';')) return false;
         var slice = s.Slice(offset + 2, SectionDigestHexLength);
-        if (!IsExactHex(slice, SectionDigestHexLength)) return false;
+        if (!FileUtils.IsExactHex(slice, SectionDigestHexLength)) return false;
         hex = slice;
         return true;
     }

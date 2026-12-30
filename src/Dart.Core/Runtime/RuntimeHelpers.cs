@@ -461,10 +461,6 @@ public static class ConnectionAnalytics {
         foreach (var ch in CollectionsMarshal.AsSpan(c.Chains)) if (HasText(ch)) return c.CachedOutbound = ch.Trim();
         return c.CachedOutbound = ClassifyRoute(c) switch { "direct" => "DIRECT", "reject" => "REJECT", _ => "-" };
     }
-    public static bool IsDomainHost(string? host, out string normalizedDomain) =>
-        LocalRulesEngine.IsDomainHost(host, out normalizedDomain);
-    public static bool TryNormalizeIp(string? rawIp, out IPAddress? parsed) =>
-        LocalRulesEngine.TryNormalizeIp(rawIp, out parsed);
     public static bool MatchesFilters(
         ConnectionItem c, string query, string netFilter, string routeFilter, string outboundFilter) {
         var m = c.Metadata;

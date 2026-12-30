@@ -65,8 +65,6 @@ internal static partial class ControlPipeClient {
         }
     }
 
-    public static int GetDefaultRpcTimeoutMs(string? method) => ControlConstants.GetDefaultRpcTimeoutMs(method);
-
     public static async Task<ControlRpcResponse> SendAsync(
         ControlRpcRequest request, string? customDataDir = null, int connectTimeoutMs = 1500,
         int? rpcTimeoutMs = null, CancellationToken ct = default) {
@@ -100,7 +98,7 @@ internal static partial class ControlPipeClient {
             };
         }
 
-        var effectiveTimeoutMs = rpcTimeoutMs is > 0 ? rpcTimeoutMs.Value : GetDefaultRpcTimeoutMs(request.Method);
+        var effectiveTimeoutMs = rpcTimeoutMs is > 0 ? rpcTimeoutMs.Value : ControlConstants.GetDefaultRpcTimeoutMs(request.Method);
         using var execCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         execCts.CancelAfter(effectiveTimeoutMs);
         var execCt = execCts.Token;

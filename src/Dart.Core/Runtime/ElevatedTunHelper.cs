@@ -266,7 +266,7 @@ public static partial class ElevatedTunHelperServer {
                     : Reparse(cfg) || Reparse(coreDir) || Reparse(rtDir)
                         ? "Runtime paths cannot contain symlinks or junction points."
                     : null));
-            req.BypassCidrs = Storage.AppStore.NormalizeTunBypassCidrs(req.BypassCidrs);
+            req.BypassCidrs = ModelNormalizers.NormalizeTunBypassCidrs(req.BypassCidrs);
             return msg == null || Fail(out error, msg);
         } catch (Exception ex) {
             return Fail(out error, ex.Message);

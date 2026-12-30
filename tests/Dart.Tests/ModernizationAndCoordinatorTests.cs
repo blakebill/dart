@@ -988,7 +988,7 @@ public sealed class ModernizationAndCoordinatorTests
             var defaults = store.GetSettings();
             Assert.True(defaults.UseDefaultSystemProxyBypass);
             Assert.Empty(defaults.SystemProxyBypass);
-            Assert.Equal(AppConstants.DefaultProxyBypass, AppStore.BuildEffectiveSystemProxyBypass(defaults));
+            Assert.Equal(AppConstants.DefaultProxyBypass, ModelNormalizers.BuildEffectiveSystemProxyBypass(defaults));
 
             var updated = store.UpdateSettings(s =>
             {
@@ -1022,15 +1022,15 @@ public sealed class ModernizationAndCoordinatorTests
             Assert.Equal(["dcg.microsoft.com", "LOCALHOST", "*.corp.local", "192.168.50.*"], reloaded.SystemProxyBypass);
 
             // Merged default + custom deduplicates overlapping entries case-insensitively (e.g. LOCALHOST)
-            var merged = AppStore.BuildEffectiveSystemProxyBypass(reloaded);
+            var merged = ModelNormalizers.BuildEffectiveSystemProxyBypass(reloaded);
             Assert.Equal($"{AppConstants.DefaultProxyBypass};dcg.microsoft.com;*.corp.local;192.168.50.*", merged);
 
             // Custom-only mode excludes defaults
-            var customOnly = AppStore.BuildEffectiveSystemProxyBypass(false, ["dcg.microsoft.com", "DCG.MICROSOFT.COM", "<local>"]);
+            var customOnly = ModelNormalizers.BuildEffectiveSystemProxyBypass(false, ["dcg.microsoft.com", "DCG.MICROSOFT.COM", "<local>"]);
             Assert.Equal("dcg.microsoft.com;<local>", customOnly);
 
             // Custom-only empty list yields empty string
-            Assert.Equal("", AppStore.BuildEffectiveSystemProxyBypass(false, []));
+            Assert.Equal("", ModelNormalizers.BuildEffectiveSystemProxyBypass(false, []));
         }
         finally
         {

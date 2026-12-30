@@ -2458,6 +2458,103 @@ public sealed class HotPathBenchmarkTests : IDisposable
     }
 
     [Fact]
+    public async Task ExportDiagnosticBundleAsync_ColdCache_ParallelVsSerialWaterfall_Benchmark()
+    {
+        const int simulatedStepDelayMs = 150;
+        var benchDir = Path.Combine(_tempDir, "export-diag-parallel-bench");
+        var noBin = Path.Combine(benchDir, "no-bin");
+        Directory.CreateDirectory(noBin);
+
+        using var handler = new FixedLatencyMockClashHandler(simulatedStepDelayMs);
+        using var ctrl = new DartController(benchDir, bundledBinDirectory: noBin);
+        ctrl.Api.ReplaceHttpHandlerForTest(handler, disposeHandler: false);
+        ctrl.Core.ForceRunningForTest = true;
+        ctrl.Core.GetCoreVersionOverrideForTest = async ct =>
+        {
+            await Task.Delay(simulatedStepDelayMs, ct);
+            return "0.9.5";
+        };
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-export-bench",
+            Name = "ExportBenchSub",
+            Url = "https://sub.example.com/api/exportBenchSecret",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-01", Type = "trojan", Server = "127.0.0.1", Port = 443, Password = "benchSecretPass" }]
+        }, makeActiveIfNone: true);
+        var activeSub = ctrl.Store.GetSubscription("sub-export-bench")!;
+
+        ToolboxService CreateColdToolbox()
+        {
+            var tb = new ToolboxService(ctrl.Store, ctrl.Core, ctrl.Api, () => Task.FromResult((activeSub, new BuiltCoreConfig())));
+            tb.BeforeHarvestSecretsHookForTest = () => Thread.Sleep(simulatedStepDelayMs);
+            tb.ProbePortOverrideForTest = static (_, _) => Task.FromResult((true, 1L));
+            tb.ProbeSystemDnsOverrideForTest = static (_, _) => Task.FromResult(new DnsProbeItem
+            {
+                Id = "system",
+                Address = "System DNS",
+                Via = "system",
+                Status = "pass",
+                Answers = ["142.250.72.14"],
+                DurationMs = 1
+            });
+            tb.ProbeEgressIpOverrideForTest = static (proxyPort, _) =>
+                Task.FromResult<(string?, long, string?)>((proxyPort > 0 ? "203.0.113.2" : "198.51.100.1", 1L, null));
+            return tb;
+        }
+
+        // Warm JIT / threadpool before timing
+        var warmupTb = CreateColdToolbox();
+        warmupTb.BeforeHarvestSecretsHookForTest = null;
+        ctrl.Core.GetCoreVersionOverrideForTest = static _ => Task.FromResult<string?>("0.9.5");
+        _ = await warmupTb.ExportDiagnosticBundleAsync(Path.Combine(benchDir, "warmup.json"), systemProxyOn: false);
+        ctrl.Core.GetCoreVersionOverrideForTest = async ct =>
+        {
+            await Task.Delay(simulatedStepDelayMs, ct);
+            return "0.9.5";
+        };
+
+        // Before (serial waterfall baseline): cold HarvestSecrets -> RunNetworkDiagnosticsAsync -> GetCoreVersionAsync -> duplicate GetFletchInfoAsync
+        handler.ResetCounts();
+        var serialTb = CreateColdToolbox();
+        var tSerial = Stopwatch.GetTimestamp();
+        _ = await serialTb.RedactForExportAsync("warmup secret pass=benchSecretPass");
+        _ = await serialTb.RunNetworkDiagnosticsAsync(systemProxyEnabled: false);
+        _ = await ctrl.Core.GetCoreVersionAsync();
+        _ = await ctrl.Api.GetFletchInfoAsync();
+        var serialMs = Stopwatch.GetElapsedTime(tSerial).TotalMilliseconds;
+        var serialFletchInfoReqs = handler.FletchInfoRequests;
+
+        // After (parallel ExportDiagnosticBundleAsync with reused FletchInfoResponse)
+        handler.ResetCounts();
+        var parallelTb = CreateColdToolbox();
+        var bundlePath = Path.Combine(benchDir, "parallel-bundle.json");
+        var tParallel = Stopwatch.GetTimestamp();
+        await parallelTb.ExportDiagnosticBundleAsync(bundlePath, systemProxyOn: false);
+        var parallelMs = Stopwatch.GetElapsedTime(tParallel).TotalMilliseconds;
+        var parallelFletchInfoReqs = handler.FletchInfoRequests;
+
+        _output.WriteLine($"Simulated per-step delay: {simulatedStepDelayMs}ms (cold HarvestSecrets + network probes + GetCoreVersionAsync)");
+        _output.WriteLine("| Path | Wall-Clock (ms) | GET /fletch/info |");
+        _output.WriteLine("|---|---:|---:|");
+        _output.WriteLine($"| Before (serial waterfall) | {serialMs:0.0} | {serialFletchInfoReqs} |");
+        _output.WriteLine($"| After (parallel + reuse) | {parallelMs:0.0} | {parallelFletchInfoReqs} |");
+
+        Assert.Equal(2, serialFletchInfoReqs);
+        Assert.Equal(1, parallelFletchInfoReqs);
+        Assert.True(serialMs > 300, $"Expected serial waterfall baseline > 300ms, got {serialMs:0.0}ms.");
+        Assert.True(parallelMs < 250, $"Expected parallel ExportDiagnosticBundleAsync < 250ms (max single step ~{simulatedStepDelayMs}ms), got {parallelMs:0.0}ms.");
+        Assert.True(parallelMs < serialMs, $"Expected parallel ({parallelMs:0.0}ms) < serial ({serialMs:0.0}ms).");
+
+        using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(bundlePath));
+        var runtime = doc.RootElement.GetProperty("runtime");
+        Assert.Equal("0.9.5", runtime.GetProperty("coreVersion").GetString());
+        Assert.Equal("fgd-mmap", runtime.GetProperty("geodataBackend").GetString());
+        Assert.Equal(100, runtime.GetProperty("fgdGeositeCategories").GetInt32());
+        Assert.Equal(50, runtime.GetProperty("fgdGeoipCategories").GetInt32());
+    }
+
+    [Fact]
     public void ListSubscriptions_WithRollbackHistory_50And200Subs_InMemoryIndexVsLegacyDiskStat()
     {
         var md = new StringBuilder();

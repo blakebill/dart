@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
 using Dart.Core.Smart;
@@ -491,6 +492,208 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
 
         Assert.True(barrier.BarrierMet);
         Assert.Contains(diag.Checks, c => c.Id == "clashApi" && c.Status == "pass");
+    }
+
+    private static void StubExternalDiagnosticProbesFast(ToolboxService toolbox)
+    {
+        toolbox.ProbePortOverrideForTest = static (_, _) => Task.FromResult((true, 1L));
+        toolbox.ProbeSystemDnsOverrideForTest = static (_, _) => Task.FromResult(new DnsProbeItem
+        {
+            Id = "system",
+            Address = "System DNS",
+            Via = "system",
+            Status = "pass",
+            Answers = ["142.250.72.14"],
+            DurationMs = 1
+        });
+        toolbox.ProbeEgressIpOverrideForTest = static (proxyPort, _) =>
+            Task.FromResult<(string?, long, string?)>((proxyPort > 0 ? "203.0.113.2" : "198.51.100.1", 1L, null));
+    }
+
+    [Fact]
+    public async Task ExportDiagnosticBundleAsync_OverlapsHarvestSecretsAndDiagnostics_AndReusesFletchInfo()
+    {
+        var fletchInfoCalls = 0;
+        var harvestOverlappedWithDiagnostics = false;
+        using var fletchInfoArrived = new ManualResetEventSlim(false);
+        var harvestEnteredTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var barrier = new ConcurrencyBarrierHandler(
+            ["GET /version", "GET /fletch/info"],
+            customResponder: async (req, ct) =>
+            {
+                var path = req.RequestUri?.AbsolutePath ?? "";
+                if (path == "/fletch/info")
+                {
+                    Interlocked.Increment(ref fletchInfoCalls);
+                    fletchInfoArrived.Set();
+                    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeoutCts.CancelAfter(3000);
+                    await harvestEnteredTcs.Task.WaitAsync(timeoutCts.Token);
+                }
+                return RecordingClashHandler.DefaultResponse(req.Method, path);
+            });
+
+        using var ctrl = CreateController("conc-export-bundle", barrier, running: true);
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-secret",
+            Name = "SecretProfile",
+            Url = "https://sub.example.com/api/exportOverlapUrlSecret99",
+            Format = "clash",
+            Nodes =
+            [
+                new ProxyNode
+                {
+                    Name = "HK-01",
+                    Type = "trojan",
+                    Server = "127.0.0.1",
+                    Port = 443,
+                    Password = "exportOverlapPassword99"
+                }
+            ]
+        }, makeActiveIfNone: true);
+        ctrl.Core.AppendGuiLog("diag leak exportOverlapPassword99 exportOverlapUrlSecret99");
+        ctrl.Core.GetCoreVersionOverrideForTest = static _ => Task.FromResult<string?>("0.9.5-concurrent");
+        StubExternalDiagnosticProbesFast(ctrl.Toolbox);
+
+        ctrl.Toolbox.BeforeHarvestSecretsHookForTest = () =>
+        {
+            harvestEnteredTcs.TrySetResult();
+            harvestOverlappedWithDiagnostics = fletchInfoArrived.Wait(TimeSpan.FromSeconds(3));
+        };
+
+        var bundlePath = Path.Combine(_tempDir, "conc-export-bundle.json");
+        var exportedPath = await ctrl.Toolbox.ExportDiagnosticBundleAsync(bundlePath, systemProxyOn: false);
+        ctrl.Toolbox.BeforeHarvestSecretsHookForTest = null;
+
+        Assert.Equal(bundlePath, exportedPath);
+        Assert.True(barrier.BarrierMet);
+        Assert.True(harvestOverlappedWithDiagnostics, "Expected HarvestSecrets and network diagnostics to overlap concurrently.");
+        Assert.Equal(1, Volatile.Read(ref fletchInfoCalls));
+
+        var rawJson = await File.ReadAllTextAsync(bundlePath);
+        Assert.DoesNotContain("exportOverlapPassword99", rawJson);
+        Assert.DoesNotContain("exportOverlapUrlSecret99", rawJson);
+
+        using var doc = JsonDocument.Parse(rawJson);
+        Assert.Equal(1, doc.RootElement.GetProperty("schemaVersion").GetInt32());
+        var runtime = doc.RootElement.GetProperty("runtime");
+        Assert.Equal("0.9.5-concurrent", runtime.GetProperty("coreVersion").GetString());
+        Assert.True(runtime.GetProperty("running").GetBoolean());
+        Assert.Equal("fgd-mmap", runtime.GetProperty("geodataBackend").GetString());
+        Assert.Equal(120, runtime.GetProperty("fgdGeositeCategories").GetInt32());
+        Assert.Equal(60, runtime.GetProperty("fgdGeoipCategories").GetInt32());
+    }
+
+    [Fact]
+    public async Task ExportDiagnosticBundleAsync_WhenStoppedOrFletchInfoFails_OmitsOptionalFieldsAndReportsCoreVersion()
+    {
+        // 1. Fletch stopped: skips live API calls, omits optional Fletch info fields, reports coreVersion
+        using var stoppedHandler = new RecordingClashHandler();
+        using var stoppedCtrl = CreateController("export-stopped", stoppedHandler, running: false);
+        stoppedCtrl.Core.GetCoreVersionOverrideForTest = static _ => Task.FromResult<string?>("0.9.5-stopped");
+        StubExternalDiagnosticProbesFast(stoppedCtrl.Toolbox);
+
+        var stoppedBundlePath = Path.Combine(_tempDir, "export-stopped-bundle.json");
+        await stoppedCtrl.Toolbox.ExportDiagnosticBundleAsync(stoppedBundlePath, systemProxyOn: false);
+
+        Assert.Equal(0, stoppedHandler.CountPath("/fletch/info"));
+        Assert.Empty(stoppedHandler.Requests);
+        using (var doc = JsonDocument.Parse(await File.ReadAllTextAsync(stoppedBundlePath)))
+        {
+            var runtime = doc.RootElement.GetProperty("runtime");
+            Assert.Equal("0.9.5-stopped", runtime.GetProperty("coreVersion").GetString());
+            Assert.False(runtime.GetProperty("running").GetBoolean());
+            Assert.False(runtime.TryGetProperty("geodataBackend", out _));
+            Assert.False(runtime.TryGetProperty("fgdGeositeCategories", out _));
+            Assert.False(runtime.TryGetProperty("fgdGeoipCategories", out _));
+        }
+
+        // 2. Fletch running, GET /fletch/info fails: succeeds, sends GET /fletch/info once, omits optional fields, reports coreVersion
+        using var failHandler = new RecordingClashHandler((req, _) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (path == "/fletch/info")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                {
+                    Content = new StringContent("internal error", Encoding.UTF8, "text/plain")
+                });
+            }
+            return Task.FromResult(RecordingClashHandler.DefaultResponse(req.Method, path));
+        });
+        using var failCtrl = CreateController("export-fletch-info-fail", failHandler, running: true);
+        failCtrl.Core.GetCoreVersionOverrideForTest = static _ => Task.FromResult<string?>("0.9.5-fallback");
+        StubExternalDiagnosticProbesFast(failCtrl.Toolbox);
+
+        var failBundlePath = Path.Combine(_tempDir, "export-fail-bundle.json");
+        await failCtrl.Toolbox.ExportDiagnosticBundleAsync(failBundlePath, systemProxyOn: false);
+
+        Assert.Equal(1, failHandler.CountPath("/fletch/info"));
+        using (var doc = JsonDocument.Parse(await File.ReadAllTextAsync(failBundlePath)))
+        {
+            var runtime = doc.RootElement.GetProperty("runtime");
+            Assert.Equal("0.9.5-fallback", runtime.GetProperty("coreVersion").GetString());
+            Assert.True(runtime.GetProperty("running").GetBoolean());
+            Assert.False(runtime.TryGetProperty("geodataBackend", out _));
+            Assert.False(runtime.TryGetProperty("fgdGeositeCategories", out _));
+            Assert.False(runtime.TryGetProperty("fgdGeoipCategories", out _));
+        }
+    }
+
+    [Fact]
+    public async Task ExportDiagnosticBundleAsync_RespectsCancellationToken()
+    {
+        // 1. Pre-canceled token rejects immediately without issuing HTTP calls or writing file
+        using var preCancelHandler = new RecordingClashHandler();
+        using var preCancelCtrl = CreateController("export-precancel", preCancelHandler, running: true);
+        StubExternalDiagnosticProbesFast(preCancelCtrl.Toolbox);
+        using var alreadyCanceled = new CancellationTokenSource();
+        alreadyCanceled.Cancel();
+
+        var preCancelPath = Path.Combine(_tempDir, "export-precancel.json");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            preCancelCtrl.Toolbox.ExportDiagnosticBundleAsync(preCancelPath, systemProxyOn: false, alreadyCanceled.Token));
+        Assert.Empty(preCancelHandler.Requests);
+        Assert.False(File.Exists(preCancelPath));
+
+        // 2. In-flight cancellation cancels concurrent diagnostics and core version lookup promptly
+        var versionCanceled = 0;
+        using var slowHandler = new RecordingClashHandler(async (req, ct) =>
+        {
+            await Task.Delay(5000, ct);
+            return RecordingClashHandler.DefaultResponse(req.Method, req.RequestUri?.AbsolutePath ?? "");
+        });
+        using var inflightCtrl = CreateController("export-inflight-cancel", slowHandler, running: true);
+        StubExternalDiagnosticProbesFast(inflightCtrl.Toolbox);
+        inflightCtrl.Core.GetCoreVersionOverrideForTest = async ct =>
+        {
+            try
+            {
+                await Task.Delay(5000, ct);
+                return "0.9.5";
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref versionCanceled);
+                throw;
+            }
+        };
+
+        // Warm secret cache so cancellation must come from the concurrent tasks + post-WhenAll check
+        _ = inflightCtrl.Toolbox.RedactForExport("warm");
+
+        var inflightPath = Path.Combine(_tempDir, "export-inflight-cancel.json");
+        using var cts = new CancellationTokenSource(80);
+        var sw = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            inflightCtrl.Toolbox.ExportDiagnosticBundleAsync(inflightPath, systemProxyOn: false, cts.Token));
+        sw.Stop();
+
+        Assert.True(sw.ElapsedMilliseconds < 1500, $"Expected fast cancellation, got {sw.ElapsedMilliseconds}ms");
+        Assert.Equal(1, Volatile.Read(ref versionCanceled));
+        Assert.False(File.Exists(inflightPath));
     }
 
     private static HttpResponseMessage JsonResponse(string json) => new(HttpStatusCode.OK)

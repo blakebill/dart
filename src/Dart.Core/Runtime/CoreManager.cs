@@ -157,7 +157,9 @@ public sealed partial class CoreManager : IDisposable {
             FletchBinaryName)) is var dev && File.Exists(dev) ? dev : null);
         (_cachedBinaryPath, _cachedBinaryAt) = (found, now); return found;
     }
+    internal Func<CancellationToken, Task<string?>>? GetCoreVersionOverrideForTest { get; set; }
     public async Task<string?> GetCoreVersionAsync(CancellationToken ct = default) {
+        if (GetCoreVersionOverrideForTest is { } ov) return await CA(ov(ct));
         var bin = ResolveBinaryPath(); if (bin == null || !File.Exists(bin)) return null;
         var info = new FileInfo(bin); var fp = $"{bin}:{info.Length}:{info.LastWriteTimeUtc.Ticks}";
         if (_cachedVersion is { } c && c.Fingerprint == fp) return c.Version;

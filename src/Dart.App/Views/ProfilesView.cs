@@ -12,8 +12,6 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
-using Windows.ApplicationModel.DataTransfer;
-using Windows.Storage;
 using static Dart.App.Helpers.UiKit;
 using AD = Dart.App.Dialogs.AppDialogs;
 using HAlign = Microsoft.UI.Xaml.HorizontalAlignment;
@@ -167,27 +165,13 @@ public sealed partial class ProfilesView : ShellPageBase {
         SetPos(_nameInput, 0, 0); SetPos(_urlInput, 0, 1);
         SetPos(_formButtonsRow, compact ? 1 : 0, compact ? 0 : 2, compact ? 2 : 1);
     }
-    private void OnRootDragOver(object sender, DragEventArgs e) {
-        var ok = e.DataView.Contains(StandardDataFormats.StorageItems)
-            || e.DataView.Contains(StandardDataFormats.Text) || e.DataView.Contains(StandardDataFormats.WebLink);
-        e.AcceptedOperation = ok ? DataPackageOperation.Copy : DataPackageOperation.None;
-        if (!ok) return;
-        e.DragUIOverride.Caption = L("Drop to import Clash YAML, subscription, or QR image", "拖放导入 Clash YAML、订阅或二维码图片");
-        e.DragUIOverride.IsCaptionVisible = e.DragUIOverride.IsGlyphVisible = true;
-    }
+    private void OnRootDragOver(object sender, DragEventArgs e) =>
+        HandleImportDragOver(e, L("Drop to import Clash YAML, subscription, or QR image", "拖放导入 Clash YAML、订阅或二维码图片"));
     private async void OnRootDrop(object sender, DragEventArgs e) {
         if (_isDropping || _isAdding) return;
-        (_isDropping, var def) = (true, e.GetDeferral());
-        (List<string>? paths, string? text, var badStorage) = (null, null, false);
+        _isDropping = true;
         try {
-            if (e.DataView.Contains(StandardDataFormats.StorageItems)) {
-                paths = [.. (await e.DataView.GetStorageItemsAsync()).OfType<StorageFile>()
-                    .Where(static f => f.Path.Length > 0).Select(static f => f.Path)];
-                badStorage = paths.Count == 0;
-            } else if (e.DataView.Contains(StandardDataFormats.WebLink)) text = (await e.DataView.GetWebLinkAsync())?.ToString();
-            else if (e.DataView.Contains(StandardDataFormats.Text)) text = (await e.DataView.GetTextAsync())?.Trim();
-        } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { def.Complete(); }
-        try {
+            var (paths, text, badStorage) = await ExtractDropPayloadAsync(e, msg => Ctrl.RaiseToast(msg, true));
             if (badStorage) Toast("Unsupported file dropped.", "不支持所拖放的项目类型。", true);
             else if (paths is { Count: > 0 }) {
                 var importedProfileFile = false;

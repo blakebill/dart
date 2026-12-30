@@ -3422,4 +3422,44 @@ public sealed class UiLogicAndRegressionTests
         Assert.DoesNotContain("Ctrl.History.Has(", localSegment, StringComparison.Ordinal);
         Assert.DoesNotContain("SyncStaticList(_cardsStack", localSegment, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void UiKit_DragAndDropHelpers_SharedByDashboardAndProfilesViews_Regression()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Dart.sln")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+
+        var uiKitSource = File.ReadAllText(Path.Combine(dir!.FullName, "src", "Dart.App", "Helpers", "UiKit.cs"));
+        var dashboardSource = File.ReadAllText(Path.Combine(dir.FullName, "src", "Dart.App", "Views", "DashboardView.cs"));
+        var profilesSource = File.ReadAllText(Path.Combine(dir.FullName, "src", "Dart.App", "Views", "ProfilesView.cs"));
+
+        Assert.Contains("using Windows.Storage;", uiKitSource, StringComparison.Ordinal);
+        Assert.Contains("public static void HandleImportDragOver(DragEventArgs e, string caption)", uiKitSource, StringComparison.Ordinal);
+
+        var extractStart = uiKitSource.IndexOf("public static async Task<(List<string>? Paths, string? Text, bool BadStorage)> ExtractDropPayloadAsync(", StringComparison.Ordinal);
+        Assert.True(extractStart >= 0, "Could not locate ExtractDropPayloadAsync in UiKit.cs.");
+        var extractEnd = uiKitSource.IndexOf("public static void TryOpenShellTarget(", extractStart, StringComparison.Ordinal);
+        Assert.True(extractEnd > extractStart, "Could not locate end of ExtractDropPayloadAsync in UiKit.cs.");
+        var extractBody = uiKitSource[extractStart..extractEnd];
+
+        var deferralIdx = extractBody.IndexOf("e.GetDeferral()", StringComparison.Ordinal);
+        var firstAwaitIdx = extractBody.IndexOf("await ", StringComparison.Ordinal);
+        Assert.True(deferralIdx >= 0 && firstAwaitIdx > deferralIdx, "ExtractDropPayloadAsync must call e.GetDeferral() synchronously before the first await.");
+        Assert.Contains("finally { def.Complete(); }", extractBody, StringComparison.Ordinal);
+
+        foreach (var (name, source) in new[] { ("DashboardView.cs", dashboardSource), ("ProfilesView.cs", profilesSource) })
+        {
+            Assert.Contains("HandleImportDragOver(", source, StringComparison.Ordinal);
+            Assert.Contains("ExtractDropPayloadAsync(", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("StandardDataFormats", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("DataPackageOperation", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("GetStorageItemsAsync", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("GetDeferral(", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("using Windows.ApplicationModel.DataTransfer;", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("using Windows.Storage;", source, StringComparison.Ordinal);
+            Assert.True(source.Contains("finally { _is", StringComparison.Ordinal), $"{name} must reset its re-entrancy guard in finally.");
+        }
+    }
 }

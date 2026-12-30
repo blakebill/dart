@@ -917,7 +917,7 @@ public static class PolicyGroupRenderHelper {
     }
 }
 
-public readonly record struct RulesListRenderStamp(string Lang, int ThemeKey, long StoreEpoch, long Revision);
+public readonly record struct CardListRenderStamp(string Lang, int ThemeKey, long StoreEpoch, long Revision);
 
 public readonly record struct CardReconcileResult(
     int Created, int Updated, int Removed, int Moved, bool FullRebuild, bool Skipped);
@@ -926,7 +926,7 @@ public static class RuleCardRenderHelper {
     public const int LocalTextPreviewLimit = 3;
     public const int LocalValuePreviewLimit = 4;
 
-    public static bool ShouldForceFullRebuild(RulesListRenderStamp? lastStamp, RulesListRenderStamp currentStamp) =>
+    public static bool ShouldForceFullRebuild(CardListRenderStamp? lastStamp, CardListRenderStamp currentStamp) =>
         !lastStamp.HasValue
         || !string.Equals(lastStamp.Value.Lang, currentStamp.Lang, StringComparison.Ordinal)
         || lastStamp.Value.ThemeKey != currentStamp.ThemeKey;
@@ -955,15 +955,18 @@ public sealed class KeyedCardReconciler<TCard> {
 
     private readonly Dictionary<string, CardEntry> _entries = new(ScOrd);
     private readonly List<string> _orderedIds = [];
-    private RulesListRenderStamp? _lastStamp;
+    private CardListRenderStamp? _lastStamp;
     private bool _showingEmpty;
 
     public int Count => _orderedIds.Count;
     public bool ShowingEmpty => _showingEmpty;
-    public RulesListRenderStamp? LastStamp => _lastStamp;
+    public CardListRenderStamp? LastStamp => _lastStamp;
 
-    public bool ShouldSkip(RulesListRenderStamp stamp, int currentChildCount) =>
+    public bool ShouldSkip(CardListRenderStamp stamp, int currentChildCount) =>
         _lastStamp.HasValue && _lastStamp.Value == stamp && currentChildCount > 0;
+
+    public TCard? GetCardAt(int index) =>
+        (uint)index < (uint)_orderedIds.Count ? _entries[_orderedIds[index]].Card : default;
 
     public bool TryGetCard(string id, out TCard card) {
         if (_entries.TryGetValue(id, out var entry)) {
@@ -976,7 +979,7 @@ public sealed class KeyedCardReconciler<TCard> {
 
     public CardReconcileResult Reconcile<TItem>(
         IReadOnlyList<TItem> items,
-        RulesListRenderStamp stamp,
+        CardListRenderStamp stamp,
         Func<TItem, string> getId,
         Func<TItem, int> getFingerprint,
         Func<TItem, TCard> createCard,
@@ -1163,56 +1166,6 @@ public static class ProfilesRenderHelper {
 
     public static int ComputeLocalNodeStateHash(CustomNodeRecord rec) =>
         ComputeLocalNodeStateHash(rec, ComputeLocalNodeContentHash(rec.Node));
-
-    public static void ReconcileKeyedSlots<TItem, TSlot>(
-        IReadOnlyList<TItem> items,
-        List<TSlot> slots,
-        Dictionary<string, TSlot> slotById,
-        Func<TItem, string> getItemId,
-        Func<TSlot, string> getSlotId,
-        Func<TItem, TSlot> createSlot,
-        Action<int, TSlot> insertVisual,
-        Action<int> removeVisualAt,
-        Action<int, int> moveVisual,
-        Action<TSlot, TItem> syncSlot) {
-        var incomingIds = new HashSet<string>(items.Count, StringComparer.Ordinal);
-        for (var i = 0; i < items.Count; i++) incomingIds.Add(getItemId(items[i]));
-
-        for (var i = slots.Count - 1; i >= 0; i--) {
-            var existingId = getSlotId(slots[i]);
-            if (!incomingIds.Contains(existingId)) {
-                slots.RemoveAt(i);
-                slotById.Remove(existingId);
-                removeVisualAt(i);
-            }
-        }
-
-        for (var i = 0; i < items.Count; i++) {
-            var item = items[i];
-            var id = getItemId(item);
-            if (i < slots.Count && string.Equals(getSlotId(slots[i]), id, StringComparison.Ordinal)) {
-                syncSlot(slots[i], item);
-                continue;
-            }
-            if (slotById.TryGetValue(id, out var existing)) {
-                var oldIdx = -1;
-                for (var j = i + 1; j < slots.Count; j++) {
-                    if (ReferenceEquals(slots[j], existing)) { oldIdx = j; break; }
-                }
-                if (oldIdx >= 0) {
-                    slots.RemoveAt(oldIdx);
-                    slots.Insert(i, existing);
-                    moveVisual(oldIdx, i);
-                    syncSlot(existing, item);
-                    continue;
-                }
-            }
-            var created = createSlot(item);
-            slots.Insert(i, created);
-            slotById[id] = created;
-            insertVisual(i, created);
-        }
-    }
 
     private static void AddStringList(ref HashCode hc, List<string>? list) {
         if (list == null) { hc.Add(-1); return; }

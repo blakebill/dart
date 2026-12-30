@@ -26,17 +26,10 @@ public sealed partial class ProfilesView : ShellPageBase {
         NodeDropDiagnostics Diagnostics, bool OfferConfigPreview);
     private bool _compact, _isAdding, _isDropping;
     private string _activeSubTab = "local";
-    private (bool En, int ThemeKey, long StoreEpoch, long CustomNodesVersion)? _lastLocalStamp;
-    private (string Lang, int ThemeKey)? _lastSubsLocaleTheme;
-    private (bool En, int ThemeKey)? _lastLocalLocaleTheme;
     private int _lastLocalNodeCount, _localRebuildCount, _lastCardsHash;
-    private int _lastSubsStructHash, _remoteRebuildCount, _remoteInPlaceUpdateCount;
-    private int _lastLocalStructHash, _localInPlaceUpdateCount, _localShareLinkCheckCount;
-    private bool _subsShowingEmpty, _localShowingEmpty;
-    private readonly List<SubscriptionCardSlot> _subSlots = [];
-    private readonly Dictionary<string, SubscriptionCardSlot> _subSlotById = new(StringComparer.Ordinal);
-    private readonly List<LocalNodeCardSlot> _localSlots = [];
-    private readonly Dictionary<string, LocalNodeCardSlot> _localSlotById = new(StringComparer.Ordinal);
+    private int _remoteRebuildCount, _remoteInPlaceUpdateCount, _localInPlaceUpdateCount, _localShareLinkCheckCount;
+    private readonly KeyedCardReconciler<SubscriptionCardSlot> _remoteReconciler = new();
+    private readonly KeyedCardReconciler<LocalNodeCardSlot> _localReconciler = new();
     private DropBannerState? _dropBanner;
     private Action<UIElement, int, bool> _navigateSubTab = null!;
     private Action<string[]?, string?> _syncTabBar = null!;
@@ -62,10 +55,8 @@ public sealed partial class ProfilesView : ShellPageBase {
     internal int LocalRebuildCountForTest => _localRebuildCount;
     internal int LocalInPlaceUpdateCountForTest => _localInPlaceUpdateCount;
     internal int LocalShareLinkCheckCountForTest => _localShareLinkCheckCount;
-    internal UIElement? GetRemoteCardForTest(int index) =>
-        (uint)index < (uint)_cardsStack.Children.Count ? _cardsStack.Children[index] : null;
-    internal UIElement? GetLocalCardForTest(int index) =>
-        (uint)index < (uint)_localCardsStack.Children.Count ? _localCardsStack.Children[index] : null;
+    internal UIElement? GetRemoteCardForTest(int index) => _remoteReconciler.GetCardAt(index)?.Root;
+    internal UIElement? GetLocalCardForTest(int index) => _localReconciler.GetCardAt(index)?.Root;
     internal void RefreshForTest() => Refresh();
     internal void SelectSubTabForTest(string sub) => SwitchSubTab(sub, true);
     public override bool FocusSearchBox() => Initialized && _activeSubTab == "remote" && _urlInput.Focus(FocusState.Keyboard);
@@ -354,7 +345,6 @@ public sealed partial class ProfilesView : ShellPageBase {
         }
         var subs = Ctrl.Store.ListSubscriptions(id => Ctrl.History.Has(id));
         _listCountBadge.Set(en ? $"{subs.Count} subscriptions" : $"{subs.Count} 个订阅", "accent");
-        var localeTheme = (lang, ThemeKey);
         var structHash = ProfilesRenderHelper.ComputeSubscriptionsStructuralHash(subs, lang, ThemeKey);
         var aggHc = new HashCode();
         aggHc.Add(structHash);
@@ -370,97 +360,34 @@ public sealed partial class ProfilesView : ShellPageBase {
             aggHc.Add(sh);
         }
         var nextCardsHash = aggHc.ToHashCode();
-        var localeChanged = _lastSubsLocaleTheme != localeTheme;
-        if (!localeChanged && nextCardsHash == _lastCardsHash && _cardsStack.Children.Count > 0)
-            return;
+        var stamp = new CardListRenderStamp(lang, ThemeKey, Ctrl.Store.StoreEpoch, nextCardsHash);
         _lastCardsHash = nextCardsHash;
+        if (_remoteReconciler.ShouldSkip(stamp, _cardsStack.Children.Count)) return;
 
-        if (subs.Count == 0) {
-            if (localeChanged || !_subsShowingEmpty || _cardsStack.Children.Count == 0) {
-                if (localeChanged && _lastSubsLocaleTheme.HasValue) _remoteRebuildCount++;
-                _cardsStack.Children.Clear();
-                _subSlots.Clear();
-                _subSlotById.Clear();
-                _cardsStack.Children.Add(MakeEmptyPanel(
-                    en ? "No remote subscriptions saved yet. Import a subscription URL or drop a file above."
-                       : "暂无远程订阅，请在上方导入订阅链接或拖放本地文件。"));
-                _subsShowingEmpty = true;
-                _lastSubsLocaleTheme = localeTheme;
-                _lastSubsStructHash = structHash;
+        Dictionary<string, int>? idxById = null;
+        int IndexOfSub(string id) {
+            if (idxById == null) {
+                idxById = new(subs.Count, StringComparer.Ordinal);
+                for (var i = 0; i < subs.Count; i++) idxById[subs[i].Id] = i;
             }
-            return;
+            return idxById[id];
         }
 
-        if (localeChanged || _cardsStack.Children.Count == 0) {
-            if (_lastSubsLocaleTheme.HasValue && !_subsShowingEmpty) _remoteRebuildCount++;
-            _cardsStack.Children.Clear();
-            _subSlots.Clear();
-            _subSlotById.Clear();
-            _subsShowingEmpty = false;
-            for (var i = 0; i < subs.Count; i++) {
-                var s = subs[i];
-                var slot = new SubscriptionCardSlot(this, s, Eq(s.Id, activeId), _updatingSubIds.Contains(s.Id),
-                    dropDiags[i], stateHashes[i], lang, en);
-                _subSlots.Add(slot);
-                _subSlotById[s.Id] = slot;
-                _cardsStack.Children.Add(slot.Root);
-            }
-            _lastSubsLocaleTheme = localeTheme;
-            _lastSubsStructHash = structHash;
-            return;
-        }
-
-        if (_subsShowingEmpty) {
-            _cardsStack.Children.Clear();
-            _subsShowingEmpty = false;
-        }
-
-        if (structHash == _lastSubsStructHash && _subSlots.Count == subs.Count && MatchesSubOrder(subs)) {
-            for (var i = 0; i < subs.Count; i++) {
-                var s = subs[i];
-                if (_subSlots[i].SyncIfDirty(s, Eq(s.Id, activeId), _updatingSubIds.Contains(s.Id),
-                    dropDiags[i], stateHashes[i]))
-                    _remoteInPlaceUpdateCount++;
-            }
-            return;
-        }
-
-        var idxById = new Dictionary<string, int>(subs.Count, StringComparer.Ordinal);
-        for (var i = 0; i < subs.Count; i++) idxById[subs[i].Id] = i;
-        ProfilesRenderHelper.ReconcileKeyedSlots(
-            subs, _subSlots, _subSlotById,
-            static s => s.Id, static slot => slot.Id,
-            s => {
-                var idx = idxById[s.Id];
-                return new SubscriptionCardSlot(this, s, Eq(s.Id, activeId), _updatingSubIds.Contains(s.Id),
-                    dropDiags[idx], stateHashes[idx], lang, en);
-            },
-            (index, slot) => _cardsStack.Children.Insert(index, slot.Root),
-            index => _cardsStack.Children.RemoveAt(index),
-            (fromIdx, toIdx) => {
-                var el = _cardsStack.Children[fromIdx];
-                _cardsStack.Children.RemoveAt(fromIdx);
-                _cardsStack.Children.Insert(toIdx, el);
-            },
-            (slot, s) => {
-                var idx = idxById[s.Id];
-                if (slot.SyncIfDirty(s, Eq(s.Id, activeId), _updatingSubIds.Contains(s.Id),
-                    dropDiags[idx], stateHashes[idx]))
-                    _remoteInPlaceUpdateCount++;
-            });
-        _lastSubsStructHash = structHash;
-    }
-
-    private bool MatchesSubOrder(IReadOnlyList<SubscriptionMetadata> subs) {
-        for (var i = 0; i < subs.Count; i++)
-            if (!Eq(_subSlots[i].Id, subs[i].Id)) return false;
-        return true;
-    }
-
-    private bool MatchesLocalOrder(IReadOnlyList<CustomNodeRecord> nodes) {
-        for (var i = 0; i < nodes.Count; i++)
-            if (!Eq(_localSlots[i].Id, nodes[i].Id)) return false;
-        return true;
+        var hadPriorNonEmpty = _remoteReconciler.LastStamp.HasValue && !_remoteReconciler.ShowingEmpty;
+        var hadPriorEmpty = _remoteReconciler.LastStamp.HasValue && _remoteReconciler.ShowingEmpty;
+        var res = ReconcilePanelCards(
+            _cardsStack, _remoteReconciler, subs, stamp,
+            en ? "No remote subscriptions saved yet. Import a subscription URL or drop a file above."
+               : "暂无远程订阅，请在上方导入订阅链接或拖放本地文件。",
+            static s => s.Id,
+            s => stateHashes[IndexOfSub(s.Id)],
+            s => new SubscriptionCardSlot(
+                this, s, Eq(s.Id, activeId), _updatingSubIds.Contains(s.Id), dropDiags[IndexOfSub(s.Id)], lang, en),
+            static slot => slot.Root,
+            (slot, s) => slot.Apply(
+                s, Eq(s.Id, activeId), _updatingSubIds.Contains(s.Id), dropDiags[IndexOfSub(s.Id)]));
+        if ((hadPriorNonEmpty || (hadPriorEmpty && subs.Count == 0)) && res.FullRebuild) _remoteRebuildCount++;
+        _remoteInPlaceUpdateCount += res.Updated;
     }
 
     private bool CheckCanBuildShareLink(ProxyNode node) {
@@ -509,89 +436,38 @@ public sealed partial class ProfilesView : ShellPageBase {
         await Ctrl.RemoveSubscriptionAsync(sub.Id); Refresh();
     }
     private void RenderLocalNodes(bool en) {
-        var stamp = (En: en, ThemeKey, Ctrl.Store.StoreEpoch, Ctrl.Store.CustomNodesVersion);
-        if (_lastLocalStamp == stamp && _localCardsStack.Children.Count > 0) return;
+        var stamp = new CardListRenderStamp(en ? "en" : "zh", ThemeKey, Ctrl.Store.StoreEpoch, Ctrl.Store.CustomNodesVersion);
+        if (_localReconciler.ShouldSkip(stamp, _localCardsStack.Children.Count)) return;
         var nodes = Ctrl.Store.ListCustomNodes();
         _lastLocalNodeCount = nodes.Count;
-        _lastLocalStamp = stamp;
-        var localeTheme = (en, ThemeKey);
-        var structHash = ProfilesRenderHelper.ComputeLocalNodesStructuralHash(nodes, en, ThemeKey);
-        var localeChanged = _lastLocalLocaleTheme != localeTheme;
-
-        if (nodes.Count == 0) {
-            if (localeChanged || !_localShowingEmpty || _localCardsStack.Children.Count == 0) {
-                if (localeChanged && _lastLocalLocaleTheme.HasValue) _localRebuildCount++;
-                _localCardsStack.Children.Clear();
-                _localSlots.Clear();
-                _localSlotById.Clear();
-                _localCardsStack.Children.Add(MakeEmptyPanel(
-                    en ? "No local nodes yet. Click Add Node above to add manually or import links."
-                       : "暂无本地节点，点击右上角「添加节点」可手动填写或批量导入。"));
-                _localShowingEmpty = true;
-                _lastLocalLocaleTheme = localeTheme;
-                _lastLocalStructHash = structHash;
+        var contentHashes = nodes.Count > 0 ? new int[nodes.Count] : [];
+        var stateHashes = nodes.Count > 0 ? new int[nodes.Count] : [];
+        for (var i = 0; i < nodes.Count; i++) {
+            var ch = ProfilesRenderHelper.ComputeLocalNodeContentHash(nodes[i].Node);
+            contentHashes[i] = ch;
+            stateHashes[i] = ProfilesRenderHelper.ComputeLocalNodeStateHash(nodes[i], ch);
+        }
+        Dictionary<string, int>? idxById = null;
+        int IndexOfNode(string id) {
+            if (idxById == null) {
+                idxById = new(nodes.Count, StringComparer.Ordinal);
+                for (var i = 0; i < nodes.Count; i++) idxById[nodes[i].Id] = i;
             }
-            return;
+            return idxById[id];
         }
 
-        if (localeChanged || _localCardsStack.Children.Count == 0) {
-            if (_lastLocalLocaleTheme.HasValue) _localRebuildCount++;
-            _localCardsStack.Children.Clear();
-            _localSlots.Clear();
-            _localSlotById.Clear();
-            _localShowingEmpty = false;
-            for (var i = 0; i < nodes.Count; i++) {
-                var rec = nodes[i];
-                var contentHash = ProfilesRenderHelper.ComputeLocalNodeContentHash(rec.Node);
-                var stateHash = ProfilesRenderHelper.ComputeLocalNodeStateHash(rec, contentHash);
-                var slot = new LocalNodeCardSlot(this, rec, contentHash, stateHash, en);
-                _localSlots.Add(slot);
-                _localSlotById[rec.Id] = slot;
-                _localCardsStack.Children.Add(slot.Root);
-            }
-            _lastLocalLocaleTheme = localeTheme;
-            _lastLocalStructHash = structHash;
-            return;
-        }
-
-        if (_localShowingEmpty) {
-            _localCardsStack.Children.Clear();
-            _localShowingEmpty = false;
-        }
-
-        if (structHash == _lastLocalStructHash && _localSlots.Count == nodes.Count && MatchesLocalOrder(nodes)) {
-            for (var i = 0; i < nodes.Count; i++) {
-                var rec = nodes[i];
-                var contentHash = ProfilesRenderHelper.ComputeLocalNodeContentHash(rec.Node);
-                var stateHash = ProfilesRenderHelper.ComputeLocalNodeStateHash(rec, contentHash);
-                if (_localSlots[i].SyncIfDirty(rec, contentHash, stateHash))
-                    _localInPlaceUpdateCount++;
-            }
-            return;
-        }
-
-        ProfilesRenderHelper.ReconcileKeyedSlots(
-            nodes, _localSlots, _localSlotById,
-            static r => r.Id, static slot => slot.Id,
-            rec => {
-                var contentHash = ProfilesRenderHelper.ComputeLocalNodeContentHash(rec.Node);
-                var stateHash = ProfilesRenderHelper.ComputeLocalNodeStateHash(rec, contentHash);
-                return new LocalNodeCardSlot(this, rec, contentHash, stateHash, en);
-            },
-            (index, slot) => _localCardsStack.Children.Insert(index, slot.Root),
-            index => _localCardsStack.Children.RemoveAt(index),
-            (fromIdx, toIdx) => {
-                var el = _localCardsStack.Children[fromIdx];
-                _localCardsStack.Children.RemoveAt(fromIdx);
-                _localCardsStack.Children.Insert(toIdx, el);
-            },
-            (slot, rec) => {
-                var contentHash = ProfilesRenderHelper.ComputeLocalNodeContentHash(rec.Node);
-                var stateHash = ProfilesRenderHelper.ComputeLocalNodeStateHash(rec, contentHash);
-                if (slot.SyncIfDirty(rec, contentHash, stateHash))
-                    _localInPlaceUpdateCount++;
-            });
-        _lastLocalStructHash = structHash;
+        var hadPriorStamp = _localReconciler.LastStamp.HasValue;
+        var res = ReconcilePanelCards(
+            _localCardsStack, _localReconciler, nodes, stamp,
+            en ? "No local nodes yet. Click Add Node above to add manually or import links."
+               : "暂无本地节点，点击右上角「添加节点」可手动填写或批量导入。",
+            static r => r.Id,
+            r => stateHashes[IndexOfNode(r.Id)],
+            r => new LocalNodeCardSlot(this, r, contentHashes[IndexOfNode(r.Id)], en),
+            static slot => slot.Root,
+            (slot, r) => slot.Apply(r, contentHashes[IndexOfNode(r.Id)]));
+        if (hadPriorStamp && res.FullRebuild) _localRebuildCount++;
+        _localInPlaceUpdateCount += res.Updated;
     }
 
     private sealed class SubscriptionCardSlot {
@@ -611,14 +487,13 @@ public sealed partial class ProfilesView : ShellPageBase {
         private string? _webPageUrl;
         private bool _isActive;
         private NodeDropDiagnostics? _dropDiag;
-        private int _lastStateHash;
 
         public string Id { get; }
         public Border Root { get; }
 
         public SubscriptionCardSlot(
             ProfilesView owner, SubscriptionMetadata sub, bool isActive, bool isUpdating,
-            NodeDropDiagnostics? dropDiag, int stateHash, string lang, bool en) {
+            NodeDropDiagnostics? dropDiag, string lang, bool en) {
             (Id, _lang, _en) = (sub.Id, lang, en);
             _chip = MakeIconChip(isActive ? "\uE73E" : "\uE8B7", isActive ? StatusGreen : AccentBlue, 32, 15, 6);
             _activeBadge = new BadgeSlot(I18n.T("subs.active", lang), "pass") { Visibility = Visibility.Collapsed };
@@ -722,20 +597,13 @@ public sealed partial class ProfilesView : ShellPageBase {
             };
             _splitBtn.Click += async (_, _) => await owner.OnSubscriptionPrimaryActionAsync(Id, _splitBtn, _updRing, _updIcon);
             Root = MakePanel(Cols("Auto,*,Auto", 12, _chip, mid, HStack(8, _openPageBtn, _actionBtn, _splitBtn)), new(12, 8, 12, 8));
-            Apply(sub, isActive, isUpdating, dropDiag, stateHash);
+            Apply(sub, isActive, isUpdating, dropDiag);
         }
 
-        public bool SyncIfDirty(
-            SubscriptionMetadata sub, bool isActive, bool isUpdating, NodeDropDiagnostics? dropDiag, int stateHash) {
-            if (stateHash == _lastStateHash) return false;
-            Apply(sub, isActive, isUpdating, dropDiag, stateHash);
-            return true;
-        }
-
-        private void Apply(
-            SubscriptionMetadata sub, bool isActive, bool isUpdating, NodeDropDiagnostics? dropDiag, int stateHash) {
-            (_lastStateHash, _isActive, _subName, _webPageUrl, _dropDiag) =
-                (stateHash, isActive, sub.Name, sub.WebPageUrl, dropDiag);
+        public void Apply(
+            SubscriptionMetadata sub, bool isActive, bool isUpdating, NodeDropDiagnostics? dropDiag) {
+            (_isActive, _subName, _webPageUrl, _dropDiag) =
+                (isActive, sub.Name, sub.WebPageUrl, dropDiag);
 
             UpdateIconChip(_chip, isActive ? "\uE73E" : "\uE8B7", isActive ? StatusGreen : AccentBlue);
             if (isActive) {
@@ -839,12 +707,12 @@ public sealed partial class ProfilesView : ShellPageBase {
         private readonly Action<bool> _setToggleOn;
         private readonly Button _copyBtn, _qrBtn, _editBtn, _delBtn;
         private bool _hasContent, _canShare;
-        private int _lastContentHash, _lastStateHash;
+        private int _lastContentHash;
 
         public string Id { get; }
         public Border Root { get; }
 
-        public LocalNodeCardSlot(ProfilesView owner, CustomNodeRecord rec, int contentHash, int stateHash, bool en) {
+        public LocalNodeCardSlot(ProfilesView owner, CustomNodeRecord rec, int contentHash, bool en) {
             (_owner, Id, _en) = (owner, rec.Id, en);
             _chip = MakeIconChip("\uE774", rec.Enabled ? AccentIndigo : MutedGray, 32, 15, 6);
             _typeBadge = new BadgeSlot();
@@ -898,17 +766,10 @@ public sealed partial class ProfilesView : ShellPageBase {
             });
 
             Root = MakePanel(Cols("Auto,*,Auto", 12, _chip, mid, HStack(6, _toggle, _copyBtn, _qrBtn, _editBtn, _delBtn)), new(12, 8, 12, 8));
-            Apply(rec, contentHash, stateHash);
+            Apply(rec, contentHash);
         }
 
-        public bool SyncIfDirty(CustomNodeRecord rec, int contentHash, int stateHash) {
-            if (_hasContent && stateHash == _lastStateHash) return false;
-            Apply(rec, contentHash, stateHash);
-            return true;
-        }
-
-        private void Apply(CustomNodeRecord rec, int contentHash, int stateHash) {
-            _lastStateHash = stateHash;
+        public void Apply(CustomNodeRecord rec, int contentHash) {
             Root.Opacity = rec.Enabled ? 1.0 : 0.65;
             UpdateIconChip(_chip, "\uE774", rec.Enabled ? AccentIndigo : MutedGray);
             _disabledBadge.SetVisible(!rec.Enabled);

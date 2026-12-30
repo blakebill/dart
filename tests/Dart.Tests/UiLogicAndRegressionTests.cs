@@ -3410,7 +3410,7 @@ public sealed class UiLogicAndRegressionTests
 
         var refreshStart = source.IndexOf("private void Refresh()", StringComparison.Ordinal);
         Assert.True(refreshStart >= 0, "Could not locate Refresh() in ProfilesView.cs.");
-        var refreshEnd = source.IndexOf("private bool MatchesSubOrder(", refreshStart, StringComparison.Ordinal);
+        var refreshEnd = source.IndexOf("private bool CheckCanBuildShareLink(", refreshStart, StringComparison.Ordinal);
         Assert.True(refreshEnd > refreshStart, "Could not locate end of Refresh() in ProfilesView.cs.");
         var refreshBody = source[refreshStart..refreshEnd];
 
@@ -3426,7 +3426,7 @@ public sealed class UiLogicAndRegressionTests
         Assert.Contains("return;", localSegment, StringComparison.Ordinal);
         Assert.DoesNotContain("Ctrl.History.Has(", localSegment, StringComparison.Ordinal);
         Assert.DoesNotContain("SyncStaticList(_cardsStack", localSegment, StringComparison.Ordinal);
-        Assert.DoesNotContain("ProfilesRenderHelper.ReconcileKeyedSlots(", localSegment, StringComparison.Ordinal);
+        Assert.DoesNotContain("_remoteReconciler", localSegment, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -3795,7 +3795,7 @@ public sealed class UiLogicAndRegressionTests
         var children = new List<object>();
         var emptyShownCount = 0;
 
-        CardReconcileResult Run(List<LocalRuleRecord> items, RulesListRenderStamp stamp) =>
+        CardReconcileResult Run(List<LocalRuleRecord> items, CardListRenderStamp stamp) =>
             reconciler.Reconcile(
                 items,
                 stamp,
@@ -4098,92 +4098,6 @@ public sealed class UiLogicAndRegressionTests
     }
 
     [Fact]
-    public void ProfilesRenderHelper_ReconcileKeyedSlots_PreservesUntouchedSlotsAcrossAddRemoveAndReorder()
-    {
-        var slots = new List<KeyedTestSlot>();
-        var slotById = new Dictionary<string, KeyedTestSlot>(StringComparer.Ordinal);
-        var visuals = new List<KeyedTestSlot>();
-        var createdCount = 0;
-        var syncedCount = 0;
-
-        void Reconcile(IReadOnlyList<(string Id, int Value)> items)
-        {
-            ProfilesRenderHelper.ReconcileKeyedSlots(
-                items, slots, slotById,
-                static it => it.Id, static s => s.Id,
-                it =>
-                {
-                    createdCount++;
-                    return new KeyedTestSlot(it.Id, it.Value);
-                },
-                (idx, s) => visuals.Insert(idx, s),
-                idx => visuals.RemoveAt(idx),
-                (fromIdx, toIdx) =>
-                {
-                    var el = visuals[fromIdx];
-                    visuals.RemoveAt(fromIdx);
-                    visuals.Insert(toIdx, el);
-                },
-                (s, it) =>
-                {
-                    if (s.Value != it.Value)
-                    {
-                        s.Value = it.Value;
-                        syncedCount++;
-                    }
-                });
-        }
-
-        Reconcile([("a", 1), ("b", 2), ("c", 3)]);
-        Assert.Equal(3, createdCount);
-        Assert.Equal(3, visuals.Count);
-        var slotA = visuals[0];
-        var slotB = visuals[1];
-        var slotC = visuals[2];
-
-        // Single middle insertion + 1 dirty value
-        createdCount = 0;
-        syncedCount = 0;
-        Reconcile([("a", 1), ("x", 99), ("b", 20), ("c", 3)]);
-        Assert.Equal(1, createdCount);
-        Assert.Equal(1, syncedCount);
-        Assert.Equal(["a", "x", "b", "c"], visuals.Select(static s => s.Id).ToArray());
-        Assert.True(ReferenceEquals(slotA, visuals[0]));
-        Assert.True(ReferenceEquals(slotB, visuals[2]));
-        Assert.True(ReferenceEquals(slotC, visuals[3]));
-        Assert.Equal(20, slotB.Value);
-        var slotX = visuals[1];
-
-        // Single removal
-        createdCount = 0;
-        syncedCount = 0;
-        Reconcile([("a", 1), ("x", 99), ("c", 3)]);
-        Assert.Equal(0, createdCount);
-        Assert.Equal(0, syncedCount);
-        Assert.Equal(["a", "x", "c"], visuals.Select(static s => s.Id).ToArray());
-        Assert.True(ReferenceEquals(slotA, visuals[0]));
-        Assert.True(ReferenceEquals(slotX, visuals[1]));
-        Assert.True(ReferenceEquals(slotC, visuals[2]));
-
-        // Reorder without creating or destroying slots
-        createdCount = 0;
-        syncedCount = 0;
-        Reconcile([("c", 3), ("a", 1), ("x", 99)]);
-        Assert.Equal(0, createdCount);
-        Assert.Equal(0, syncedCount);
-        Assert.Equal(["c", "a", "x"], visuals.Select(static s => s.Id).ToArray());
-        Assert.True(ReferenceEquals(slotC, visuals[0]));
-        Assert.True(ReferenceEquals(slotA, visuals[1]));
-        Assert.True(ReferenceEquals(slotX, visuals[2]));
-    }
-
-    private sealed class KeyedTestSlot(string id, int value)
-    {
-        public string Id { get; } = id;
-        public int Value { get; set; } = value;
-    }
-
-    [Fact]
     public void ProfilesView_SourceGuard_UsesProfilesRenderHelperAndKeyedSlots()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -4192,11 +4106,11 @@ public sealed class UiLogicAndRegressionTests
         Assert.NotNull(dir);
 
         var profilesSrc = File.ReadAllText(Path.Combine(dir!.FullName, "src", "Dart.App", "Views", "ProfilesView.cs"));
-        Assert.Contains("ProfilesRenderHelper.ComputeSubscriptionsStructuralHash(", profilesSrc, StringComparison.Ordinal);
+        Assert.Contains("KeyedCardReconciler<SubscriptionCardSlot>", profilesSrc, StringComparison.Ordinal);
+        Assert.Contains("KeyedCardReconciler<LocalNodeCardSlot>", profilesSrc, StringComparison.Ordinal);
+        Assert.Contains("ReconcilePanelCards(", profilesSrc, StringComparison.Ordinal);
         Assert.Contains("ProfilesRenderHelper.ComputeSubscriptionStateHash(", profilesSrc, StringComparison.Ordinal);
-        Assert.Contains("ProfilesRenderHelper.ComputeLocalNodesStructuralHash(", profilesSrc, StringComparison.Ordinal);
         Assert.Contains("ProfilesRenderHelper.ComputeLocalNodeContentHash(", profilesSrc, StringComparison.Ordinal);
-        Assert.Contains("ProfilesRenderHelper.ReconcileKeyedSlots(", profilesSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("SyncStaticList(", profilesSrc, StringComparison.Ordinal);
     }
 }

@@ -577,10 +577,16 @@ public static class ClashYamlParser {
         return false;
     }
 
+    private static int _hydrateObserverActive;
     private static readonly AsyncLocal<Action<string>?> _hydrateProxyNodeObserver = new();
     internal static Action<string>? HydrateProxyNodeObserverForTest {
-        get => _hydrateProxyNodeObserver.Value;
-        set => _hydrateProxyNodeObserver.Value = value;
+        get => Volatile.Read(ref _hydrateObserverActive) != 0 ? _hydrateProxyNodeObserver.Value : null;
+        set {
+            var prev = _hydrateProxyNodeObserver.Value;
+            _hydrateProxyNodeObserver.Value = value;
+            if (prev == null && value != null) Interlocked.Increment(ref _hydrateObserverActive);
+            else if (prev != null && value == null) Interlocked.Decrement(ref _hydrateObserverActive);
+        }
     }
 
     internal static ProxyNode? HydrateProxyNode(JsonElement el, string? legacyFp) =>
@@ -596,7 +602,7 @@ public static class ClashYamlParser {
         JsonElement? Obj(string k) => raw.TryGetValue(k, out var v) && v.ValueKind == JsonValueKind.Object ? v : null;
         List<string>? StrList(string k) => raw.TryGetValue(k, out var v) ? ElStrList(v) : null;
         var rawName = S("name").Trim();
-        _hydrateProxyNodeObserver.Value?.Invoke(rawName);
+        if (Volatile.Read(ref _hydrateObserverActive) != 0) _hydrateProxyNodeObserver.Value?.Invoke(rawName);
         var rawType = S("type").Trim().ToLowerInvariant();
         var server = StripIpv6Brackets(S("server").Trim());
         var port = I("port") ?? 0;

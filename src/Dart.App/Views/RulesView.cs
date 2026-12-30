@@ -424,44 +424,26 @@ public sealed partial class RulesView : ShellPageBase {
         var total = ResolveStoreRuleCountSync(totalOverride);
         UpdateSummaryBadge(lang, Ctrl.Store.LocalRulesCount, Ctrl.Store.CustomRuleSetsCount, total, isLive);
         if (_activeSubTab == "local") {
-            var stamp = new RulesListRenderStamp(lang, ThemeKey, Ctrl.Store.StoreEpoch, Ctrl.Store.LocalRulesRevision);
+            var stamp = new CardListRenderStamp(lang, ThemeKey, Ctrl.Store.StoreEpoch, Ctrl.Store.LocalRulesRevision);
             if (_localReconciler.ShouldSkip(stamp, _localList.Children.Count)) return;
             var localRules = Ctrl.Store.ListLocalRules();
-            _localReconciler.Reconcile(
-                localRules,
-                stamp,
-                static r => r.Id,
-                RuleCardRenderHelper.ComputeLocalRuleCardFingerprint,
-                lr => BuildLocalRuleCard(lr, lang, en),
-                static (slot, lr) => slot.Update(lr),
-                (idx, slot) => _localList.Children.Insert(idx, slot.Card),
-                idx => _localList.Children.RemoveAt(idx),
-                (fromIdx, toIdx) => _localList.Children.Move((uint)fromIdx, (uint)toIdx),
-                () => _localList.Children.Clear(),
-                () => _localList.Children.Add(MakeEmptyPanel(
-                    en ? "No custom rules yet. Click New Rule above to create one."
-                       : "暂无自定义规则，点击右上角「新建规则」即可创建。")),
-                () => _localList.Children.Count);
+            ReconcilePanelCards(
+                _localList, _localReconciler, localRules, stamp,
+                en ? "No custom rules yet. Click New Rule above to create one."
+                   : "暂无自定义规则，点击右上角「新建规则」即可创建。",
+                static r => r.Id, RuleCardRenderHelper.ComputeLocalRuleCardFingerprint,
+                lr => BuildLocalRuleCard(lr, lang, en), static slot => slot.Card, static (slot, lr) => slot.Update(lr));
         } else if (_activeSubTab == "remote") {
             EnsureRemotePaneBuilt();
-            var stamp = new RulesListRenderStamp(lang, ThemeKey, Ctrl.Store.StoreEpoch, Ctrl.Store.CustomRuleSetsVersion);
+            var stamp = new CardListRenderStamp(lang, ThemeKey, Ctrl.Store.StoreEpoch, Ctrl.Store.CustomRuleSetsVersion);
             if (_remoteReconciler.ShouldSkip(stamp, _remoteList!.Children.Count)) return;
             var remoteSets = Ctrl.Store.ListCustomRuleSets();
-            _remoteReconciler.Reconcile(
-                remoteSets,
-                stamp,
-                static r => r.Id,
-                RuleCardRenderHelper.ComputeRemoteRuleSetCardFingerprint,
-                crs => BuildRemoteRuleSetCard(crs, lang, en),
-                static (slot, crs) => slot.Update(crs),
-                (idx, slot) => _remoteList.Children.Insert(idx, slot.Card),
-                idx => _remoteList.Children.RemoveAt(idx),
-                (fromIdx, toIdx) => _remoteList.Children.Move((uint)fromIdx, (uint)toIdx),
-                () => _remoteList.Children.Clear(),
-                () => _remoteList.Children.Add(MakeEmptyPanel(
-                    en ? "No remote rule-sets yet. Enter a rule-set URL above to add one."
-                       : "暂无远程规则集，请在上方输入规则集链接并添加。")),
-                () => _remoteList.Children.Count);
+            ReconcilePanelCards(
+                _remoteList, _remoteReconciler, remoteSets, stamp,
+                en ? "No remote rule-sets yet. Enter a rule-set URL above to add one."
+                   : "暂无远程规则集，请在上方输入规则集链接并添加。",
+                static r => r.Id, RuleCardRenderHelper.ComputeRemoteRuleSetCardFingerprint,
+                crs => BuildRemoteRuleSetCard(crs, lang, en), static slot => slot.Card, static (slot, crs) => slot.Update(crs));
         }
     }
 

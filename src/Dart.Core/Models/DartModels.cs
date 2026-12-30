@@ -528,10 +528,16 @@ public sealed class HydratedSubscription : SubscriptionMetadata {
         DnsSchemaVersion = dnsChecked ? SubscriptionPayload.CurrentDnsSchemaVersion : 0
     };
     public HydratedSubscription Clone(bool includeRaw) {
+        List<ProxyNode> clonedNodes = new(Nodes?.Count ?? 0);
+        if (Nodes != null) foreach (var n in Nodes) if (n != null) clonedNodes.Add(n.Clone());
+        List<PolicyGroup> clonedGroups = new(PolicyGroups?.Count ?? 0);
+        if (PolicyGroups != null) foreach (var g in PolicyGroups) if (g != null) clonedGroups.Add(g.Clone());
+        List<string> clonedRules = new(ClashRules?.Count ?? 0);
+        if (ClashRules != null) foreach (var r in ClashRules) if (!string.IsNullOrWhiteSpace(r)) clonedRules.Add(r);
         HydratedSubscription c = new() {
-            Nodes = [.. (Nodes ?? []).OfType<ProxyNode>().Select(static n => n.Clone())],
-            PolicyGroups = [.. (PolicyGroups ?? []).OfType<PolicyGroup>().Select(static g => g.Clone())],
-            ClashRules = [.. (ClashRules ?? []).Where(static r => !string.IsNullOrWhiteSpace(r))],
+            Nodes = clonedNodes,
+            PolicyGroups = clonedGroups,
+            ClashRules = clonedRules,
             ClashRuleProviders = ModelCloneHelpers.CloneDict(ClashRuleProviders, static v => v.Clone()),
             ClashProxyProviders = ModelCloneHelpers.CloneDict(ClashProxyProviders, static v => new(v, SC.Ordinal)),
             ClashHosts = ModelCloneHelpers.CloneStringListDict(ClashHosts),

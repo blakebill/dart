@@ -595,13 +595,20 @@ public static class UiKit {
         var st = Align(VStack(12, t, s, btn), HAlign.Center); st.Padding = new(24);
         return MakePanel(st);
     }
-    public static void SyncStaticList<T>(Panel host, IReadOnlyList<T> items, int sig, ref int lastSig,
-        string emptyText, Func<T, UIElement> buildItem, bool centerEmpty = false) {
-        if (sig == lastSig && host.Children.Count > 0) return;
-        lastSig = sig; host.Children.Clear();
-        if (items.Count == 0) { host.Children.Add(MakeEmptyPanel(emptyText, centerEmpty)); return; }
-        for (var i = 0; i < items.Count; i++) host.Children.Add(buildItem(items[i]));
-    }
+    internal static CardReconcileResult ReconcilePanelCards<TItem, TCard>(
+        Panel host, KeyedCardReconciler<TCard> reconciler, IReadOnlyList<TItem> items,
+        CardListRenderStamp stamp, string emptyText,
+        Func<TItem, string> getId, Func<TItem, int> getFingerprint,
+        Func<TItem, TCard> createCard, Func<TCard, UIElement> getVisual,
+        Action<TCard, TItem> updateCard, bool centerEmpty = false) =>
+        reconciler.Reconcile(
+            items, stamp, getId, getFingerprint, createCard, updateCard,
+            (idx, slot) => host.Children.Insert(idx, getVisual(slot)),
+            idx => host.Children.RemoveAt(idx),
+            (fromIdx, toIdx) => host.Children.Move((uint)fromIdx, (uint)toIdx),
+            () => host.Children.Clear(),
+            () => host.Children.Add(MakeEmptyPanel(emptyText, centerEmpty)),
+            () => host.Children.Count);
     public static Task<bool> ConfirmDeleteAsync(XamlRoot root, bool isEn, string tEn, string tZh, string mEn, string mZh) =>
         AppDialogs.ShowDeleteConfirmDialogAsync(root, isEn ? tEn : tZh, isEn ? mEn : mZh,
             I18n.T("subs.delete", isEn ? "en" : "zh"), isEn ? "Cancel" : "取消");

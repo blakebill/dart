@@ -2101,7 +2101,11 @@ public sealed class HotPathBenchmarkTests : IDisposable
             return (Math.Round(samples[runs / 2], 4), totalAlloc / runs);
         }
 
-        // 1. GetEffectiveActiveProfile: legacy (CaptureConfigBuildSnapshot) vs new (CaptureActiveProfileSnapshot)
+        // 1. GetEffectiveActiveProfile: legacy (uncached CaptureConfigBuildSnapshot) vs new (CaptureActiveProfileSnapshot)
+        store.MaxCachedRuleSetEntriesForTest = 0;
+        store.TrimMemoryCache();
+        Assert.NotNull(store.GetSubscription("bench-large-sub"));
+        Assert.True(store.HasCachedProfile);
         var (legacyEffMs, legacyEffAlloc) = Measure(() =>
         {
             var snap = store.CaptureConfigBuildSnapshot();
@@ -2109,6 +2113,17 @@ public sealed class HotPathBenchmarkTests : IDisposable
             Assert.NotNull(p);
             Assert.Equal(505, p!.Nodes.Count);
         });
+        store.MaxCachedRuleSetEntriesForTest = AppStore.DefaultMaxCachedRuleSetEntries;
+        _ = store.CaptureConfigBuildSnapshot(); // warm remote rule-set payload cache
+        var crsReadsBeforeWarmFull = store.RemoteRuleSetReadCountForTest;
+        var (_, warmFullSnapAlloc) = Measure(() =>
+        {
+            var snap = store.CaptureConfigBuildSnapshot();
+            var p = ctrl.BuildEffectiveProfile(snap.ActiveSub, snap.EnabledCustomNodes);
+            Assert.NotNull(p);
+            Assert.Equal(505, p!.Nodes.Count);
+        });
+        Assert.Equal(crsReadsBeforeWarmFull, store.RemoteRuleSetReadCountForTest);
         var crsReadsBeforeNew = store.RemoteRuleSetReadCountForTest;
         var (newEffMs, newEffAlloc) = Measure(() =>
         {
@@ -2173,6 +2188,7 @@ public sealed class HotPathBenchmarkTests : IDisposable
 
         Assert.True(newEffMs < legacyEffMs, $"Expected GetEffectiveActiveProfile ({newEffMs}ms) < legacy ({legacyEffMs}ms)");
         Assert.True(newEffAlloc < legacyEffAlloc, $"Expected GetEffectiveActiveProfile alloc ({newEffAlloc}) < legacy ({legacyEffAlloc})");
+        Assert.True(newEffAlloc < warmFullSnapAlloc, $"Expected GetEffectiveActiveProfile alloc ({newEffAlloc}) < warm CaptureConfigBuildSnapshot ({warmFullSnapAlloc})");
         Assert.True(newTakeoverMs < legacyTakeoverMs, $"Expected IsLocalNodeTakeoverActive ({newTakeoverMs}ms) < legacy ({legacyTakeoverMs}ms)");
         Assert.True(newTakeoverAlloc < legacyTakeoverAlloc, $"Expected IsLocalNodeTakeoverActive alloc ({newTakeoverAlloc}) < legacy ({legacyTakeoverAlloc})");
         Assert.True(newPgMs < legacyPgMs, $"Expected GetSubscriptionPolicyGroups ({newPgMs}ms) < legacy ({legacyPgMs}ms)");

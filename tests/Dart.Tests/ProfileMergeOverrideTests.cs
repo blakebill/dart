@@ -1090,4 +1090,133 @@ public sealed class ProfileMergeOverrideTests
 
         Assert.NotNull(CoreConfigBuilder.ValidateProfileMergeYaml("proxies: []", isEn: true));
     }
+
+    [Fact]
+    public async Task DartController_YamlValidationAndResetHelpers_PreserveCheckOrderAndBilingualErrors()
+    {
+        var dir = CreateTempDir();
+        try
+        {
+            var binDir = Path.Combine(dir, "fake-bin");
+            Directory.CreateDirectory(Path.Combine(binDir, "fletch"));
+            File.WriteAllText(Path.Combine(binDir, "fletch", AppConstants.FletchBinaryName), "stub");
+
+            using var ctrl = new DartController(dir, bundledBinDirectory: binDir, proxyBackend: new TestFixtures.NoOpSystemProxyBackend());
+            Assert.NotNull(ctrl.Core.ResolveBinaryPath());
+
+            const string validGlobalYaml = """
+                hosts:
+                  helper-test.internal: 10.10.0.1
+                """;
+            const string validMainYaml = """
+                mixed-port: 17890
+                mode: rule
+                log-level: info
+                """;
+
+            var secretField = typeof(CoreManager).GetField("<ClashApiSecret>k__BackingField", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var origSecret = (string)secretField.GetValue(ctrl.Core)!;
+
+            var coreCalls = 0;
+            (bool Ok, string Output) coreResult = (false, "core-should-not-run");
+            ctrl.Core.ValidateConfigYamlOverrideForTest = (_, _) =>
+            {
+                coreCalls++;
+                return Task.FromResult(coreResult);
+            };
+
+            // 1. SaveMainConfigYamlAsync runs safety check BEFORE core validation (EN + ZH)
+            secretField.SetValue(ctrl.Core, "");
+            ctrl.Store.UpdateSettings(static s => s.Language = "en");
+            var mainSafeEn = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveMainConfigYamlAsync(validMainYaml));
+            Assert.StartsWith("Main configuration safety check failed: ", mainSafeEn.Message, StringComparison.Ordinal);
+            Assert.Equal(0, coreCalls);
+
+            ctrl.Store.UpdateSettings(static s => s.Language = "zh");
+            var mainSafeZh = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveMainConfigYamlAsync(validMainYaml));
+            Assert.StartsWith("主配置安全校验失败：", mainSafeZh.Message, StringComparison.Ordinal);
+            Assert.Equal(0, coreCalls);
+
+            // 2. SaveMainConfigYamlAsync core validation bilingual errors on synthetic branch (explicit output + blank fallback)
+            secretField.SetValue(ctrl.Core, origSecret);
+            coreResult = (false, "  bad main yaml  ");
+            ctrl.Store.UpdateSettings(static s => s.Language = "en");
+            var mainCoreEn = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveMainConfigYamlAsync(validMainYaml));
+            Assert.Equal("Core configuration validation failed: bad main yaml", mainCoreEn.Message);
+            Assert.Equal(1, coreCalls);
+
+            ctrl.Store.UpdateSettings(static s => s.Language = "zh");
+            var mainCoreZh = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveMainConfigYamlAsync(validMainYaml));
+            Assert.Equal("内核配置校验失败：bad main yaml", mainCoreZh.Message);
+            Assert.Equal(2, coreCalls);
+
+            coreResult = (false, "   ");
+            ctrl.Store.UpdateSettings(static s => s.Language = "en");
+            var mainCoreFallbackEn = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveMainConfigYamlAsync(validMainYaml));
+            Assert.Equal("Core configuration validation failed: Core rejected configuration.", mainCoreFallbackEn.Message);
+
+            ctrl.Store.UpdateSettings(static s => s.Language = "zh");
+            var mainCoreFallbackZh = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveMainConfigYamlAsync(validMainYaml));
+            Assert.Equal("内核配置校验失败：内核拒绝了该配置。", mainCoreFallbackZh.Message);
+
+            // 3. SaveGlobalProfileMergeYamlAsync (synthetic branch) runs core validation BEFORE safety check
+            secretField.SetValue(ctrl.Core, "");
+            coreCalls = 0;
+            coreResult = (false, "core-first-synthetic");
+            ctrl.Store.UpdateSettings(static s => s.Language = "en");
+            var globalCoreSynEn = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveGlobalProfileMergeYamlAsync(validGlobalYaml));
+            Assert.Equal("Core configuration validation failed: core-first-synthetic", globalCoreSynEn.Message);
+            Assert.Equal(1, coreCalls);
+
+            ctrl.Store.UpdateSettings(static s => s.Language = "zh");
+            var globalCoreSynZh = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveGlobalProfileMergeYamlAsync(validGlobalYaml));
+            Assert.Equal("内核配置校验失败：core-first-synthetic", globalCoreSynZh.Message);
+            Assert.Equal(2, coreCalls);
+
+            coreResult = (true, "");
+            ctrl.Store.UpdateSettings(static s => s.Language = "en");
+            var globalSafeSynEn = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveGlobalProfileMergeYamlAsync(validGlobalYaml));
+            Assert.StartsWith("Global profile merge safety check failed: ", globalSafeSynEn.Message, StringComparison.Ordinal);
+            Assert.Equal(3, coreCalls);
+
+            ctrl.Store.UpdateSettings(static s => s.Language = "zh");
+            var globalSafeSynZh = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveGlobalProfileMergeYamlAsync(validGlobalYaml));
+            Assert.StartsWith("全局配置覆写安全校验失败：", globalSafeSynZh.Message, StringComparison.Ordinal);
+            Assert.Equal(4, coreCalls);
+
+            // 4. SaveGlobalProfileMergeYamlAsync (active profile branch) runs core validation BEFORE safety check
+            var sub = BuildBaseProfile();
+            ctrl.Store.SaveSubscription(sub, makeActiveIfNone: true);
+            coreCalls = 0;
+            coreResult = (false, "core-first-active");
+            ctrl.Store.UpdateSettings(static s => s.Language = "en");
+            var globalCoreActEn = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveGlobalProfileMergeYamlAsync(validGlobalYaml));
+            Assert.Equal("Core configuration validation failed: core-first-active", globalCoreActEn.Message);
+            Assert.Equal(1, coreCalls);
+
+            coreResult = (true, "");
+            var globalSafeActEn = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveGlobalProfileMergeYamlAsync(validGlobalYaml));
+            Assert.StartsWith("Global profile merge safety check failed: ", globalSafeActEn.Message, StringComparison.Ordinal);
+            Assert.Equal(2, coreCalls);
+
+            // 5. SaveProfileOverrideYamlAsync bilingual safety check errors
+            var overrideSafeEn = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveProfileOverrideYamlAsync(sub.Id, validGlobalYaml));
+            Assert.StartsWith("Profile override safety check failed: ", overrideSafeEn.Message, StringComparison.Ordinal);
+
+            ctrl.Store.UpdateSettings(static s => s.Language = "zh");
+            var overrideSafeZh = await Assert.ThrowsAsync<InvalidDataException>(() => ctrl.SaveProfileOverrideYamlAsync(sub.Id, validGlobalYaml));
+            Assert.StartsWith("配置覆写安全校验失败：", overrideSafeZh.Message, StringComparison.Ordinal);
+
+            // 6. Reset helpers no-op when fields are already blank
+            secretField.SetValue(ctrl.Core, origSecret);
+            var versionBefore = ctrl.Store.StoreMutationVersion;
+            await ctrl.ResetMainConfigYamlAsync();
+            await ctrl.ResetGlobalProfileMergeYamlAsync();
+            Assert.Equal(versionBefore, ctrl.Store.StoreMutationVersion);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
 }

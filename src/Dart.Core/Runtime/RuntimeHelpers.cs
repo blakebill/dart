@@ -770,3 +770,21 @@ public sealed class LivePollingStateTracker {
         return span.ToString();
     }
 }
+
+public static class PolicyGroupRenderHelper {
+    public static bool CanExpand(PolicyGroupViewItem group) =>
+        group.Selectable && string.Equals(group.OverrideMode, "source", StringComparison.Ordinal) && group.Choices.Count > 0;
+
+    public static int ComputeStructuralHash(IReadOnlyList<PolicyGroupViewItem> groups, bool en, int themeKey) {
+        var hc = new HashCode();
+        hc.Add(HashCode.Combine(en, themeKey, groups.Count));
+        for (var i = 0; i < groups.Count; i++) {
+            var g = groups[i];
+            var choices = g.Choices;
+            hc.Add(HashCode.Combine(g.Name, g.Type, g.Selectable, choices.Count));
+            for (var j = 0; j < choices.Count; j++) hc.Add(choices[j]);
+        }
+        return hc.ToHashCode();
+    }
+}
+

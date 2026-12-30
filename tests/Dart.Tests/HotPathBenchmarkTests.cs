@@ -2550,4 +2550,151 @@ public sealed class HotPathBenchmarkTests : IDisposable
 
         _output.WriteLine(md.ToString());
     }
+
+    [Fact]
+    public void PolicyGroupRenderHelper_Benchmark_StructuralHashAndInPlaceRefresh()
+    {
+        static List<PolicyGroupViewItem> MakeGroups(int groupCount, int choicesPerGroup)
+        {
+            var groups = new List<PolicyGroupViewItem>(groupCount);
+            for (var g = 0; g < groupCount; g++)
+            {
+                var choices = new List<string>(choicesPerGroup);
+                for (var c = 0; c < choicesPerGroup; c++)
+                    choices.Add($"HK Node-{g:00}-{c:000}");
+                groups.Add(new PolicyGroupViewItem
+                {
+                    Name = $"PolicyGroup-{g:00}",
+                    Type = "select",
+                    OverrideMode = "source",
+                    Selectable = true,
+                    CurrentOutbound = choices[0],
+                    Choices = choices
+                });
+            }
+            return groups;
+        }
+
+        // 1. Structural hash microbenchmark on 30 groups x 200 choices
+        var largeGroups = MakeGroups(30, 200);
+        var hashSamples = new double[40];
+        for (var w = 0; w < 5; w++)
+            _ = PolicyGroupRenderHelper.ComputeStructuralHash(largeGroups, en: true, themeKey: 1);
+        for (var r = 0; r < hashSamples.Length; r++)
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            _ = PolicyGroupRenderHelper.ComputeStructuralHash(largeGroups, en: true, themeKey: 1);
+            hashSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        }
+        var (hashP50, hashP95, _, hashMin, hashMax) = Summarize(hashSamples);
+
+        // 2. Before-vs-after refresh work on 20 groups x 150 choices with 5 expanded groups
+        var profileGroups = MakeGroups(20, 150);
+        var expanded = new HashSet<string>(StringComparer.Ordinal)
+        {
+            profileGroups[0].Name, profileGroups[1].Name, profileGroups[2].Name,
+            profileGroups[3].Name, profileGroups[4].Name
+        };
+
+        static int ComputeLegacyHash(IReadOnlyList<PolicyGroupViewItem> groups, bool en, int themeKey,
+            bool localTakeover, string selNode, HashSet<string> expandedSet)
+        {
+            var hc = new HashCode();
+            hc.Add(HashCode.Combine(en, themeKey, groups.Count, localTakeover, selNode));
+            for (var i = 0; i < groups.Count; i++)
+            {
+                var g = groups[i];
+                hc.Add(HashCode.Combine(g.Name, g.Type, g.OverrideMode, g.Selectable, expandedSet.Contains(g.Name), g.Choices.Count));
+                for (var j = 0; j < g.Choices.Count; j++) hc.Add(g.Choices[j]);
+            }
+            return hc.ToHashCode();
+        }
+
+        var legacyLastHash = ComputeLegacyHash(profileGroups, false, 1, false, "Node-A", expanded);
+        var newLastHash = PolicyGroupRenderHelper.ComputeStructuralHash(profileGroups, false, 1);
+
+        int legacyRebuilds = 0, legacyCardAllocs = 0, legacyRadioAllocs = 0;
+        int newRebuilds = 0, newCardAllocs = 0, newRadioAllocs = 0, newSyncOps = 0;
+
+        void RunLegacyInteraction(bool localTakeover, string selNode)
+        {
+            var h = ComputeLegacyHash(profileGroups, false, 1, localTakeover, selNode, expanded);
+            if (h != legacyLastHash)
+            {
+                legacyLastHash = h;
+                legacyRebuilds++;
+                for (var i = 0; i < profileGroups.Count; i++)
+                {
+                    legacyCardAllocs++;
+                    var g = profileGroups[i];
+                    if (PolicyGroupRenderHelper.CanExpand(g) && expanded.Contains(g.Name))
+                        legacyRadioAllocs += g.Choices.Count;
+                }
+            }
+        }
+
+        void RunNewInteraction()
+        {
+            var h = PolicyGroupRenderHelper.ComputeStructuralHash(profileGroups, false, 1);
+            if (h != newLastHash)
+            {
+                newLastHash = h;
+                newRebuilds++;
+                for (var i = 0; i < profileGroups.Count; i++)
+                {
+                    newCardAllocs++;
+                    var g = profileGroups[i];
+                    if (PolicyGroupRenderHelper.CanExpand(g) && expanded.Contains(g.Name))
+                        newRadioAllocs += g.Choices.Count;
+                }
+            }
+            else
+            {
+                for (var i = 0; i < profileGroups.Count; i++)
+                {
+                    _ = PolicyGroupRenderHelper.CanExpand(profileGroups[i]);
+                    newSyncOps++;
+                }
+            }
+        }
+
+        // Interaction 1: Expand a 6th group
+        expanded.Add(profileGroups[5].Name);
+        RunLegacyInteraction(false, "Node-A");
+        RunNewInteraction();
+
+        // Interaction 2: Toggle override mode on group 0 to proxy
+        profileGroups[0].OverrideMode = "proxy";
+        RunLegacyInteraction(false, "Node-A");
+        RunNewInteraction();
+
+        // Interaction 3: Change selected local node & takeover
+        RunLegacyInteraction(true, "Node-B");
+        RunNewInteraction();
+
+        Assert.Equal(3, legacyRebuilds);
+        Assert.Equal(60, legacyCardAllocs);
+        Assert.True(legacyRadioAllocs > 0);
+        Assert.Equal(0, newRebuilds);
+        Assert.Equal(0, newCardAllocs);
+        Assert.Equal(0, newRadioAllocs);
+        Assert.Equal(60, newSyncOps);
+        Assert.True(hashP50 < 2.0, $"Expected 30x200 structural hash P50 < 2.0ms, got {hashP50:0.0000}ms.");
+
+        var md = new StringBuilder();
+        md.AppendLine("### Policy Groups Structural Hash & In-Place Refresh Benchmark");
+        md.AppendLine();
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "- 30 groups x 200 choices structural hash: P50={0:0.0000}ms, P95={1:0.0000}ms, range=[{2:0.0000}..{3:0.0000}]ms\n",
+            hashP50, hashP95, hashMin, hashMax);
+        md.AppendLine("| Mode | Interactions (20g, 5->6 exp, 150c) | Rebuilds | Card Allocs | Radio Allocs |");
+        md.AppendLine("| --- | ---: | ---: | ---: | ---: |");
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Before (transient keys in structHash) | 3 | {0} | {1} | {2} |\n",
+            legacyRebuilds, legacyCardAllocs, legacyRadioAllocs);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| After (structural hash + in-place sync) | 3 | {0} | {1} | {2} |\n",
+            newRebuilds, newCardAllocs, newRadioAllocs);
+        _output.WriteLine(md.ToString());
+    }
 }

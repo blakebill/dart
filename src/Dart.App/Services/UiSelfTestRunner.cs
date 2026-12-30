@@ -122,7 +122,49 @@ internal static class UiSelfTestRunner {
                         nv.SelectSubTabForTest("groups");
                         Require(nv.RenderedPolicyGroupCardCountForTest >= 2,
                             $"Expected >= 2 Policy Group cards on Frame 0, got {nv.RenderedPolicyGroupCardCountForTest}");
-                        await WaitUiSettleAsync(dq); nv.SelectSubTabForTest("nodes"); await WaitUiSettleAsync(dq);
+                        await WaitUiSettleAsync(dq);
+                        var groupRebuilds0 = nv.PolicyGroupsRebuildCountForTest;
+                        var groupCard0 = nv.GetPolicyGroupCardForTest(0);
+                        var groupCard1 = nv.GetPolicyGroupCardForTest(1);
+                        Require(groupCard0 != null && groupCard1 != null,
+                            "Expected rendered Policy Group SettingsExpanderCard instances");
+                        nv.RefreshPolicyGroupsForTest();
+                        Require(nv.PolicyGroupsRebuildCountForTest == groupRebuilds0
+                            && ReferenceEquals(nv.GetPolicyGroupCardForTest(0), groupCard0),
+                            "Expected repeated Policy Groups refresh to perform zero card rebuilds");
+                        groupCard0!.IsExpanded = true;
+                        nv.RefreshPolicyGroupsForTest();
+                        Require(nv.PolicyGroupsRebuildCountForTest == groupRebuilds0
+                            && ReferenceEquals(nv.GetPolicyGroupCardForTest(0), groupCard0)
+                            && groupCard0.IsExpanded,
+                            "Expected expanding a Policy Group card + refresh to perform zero rebuilds");
+                        var origSelectedNode = ctrl.Store.SelectedNode;
+                        try {
+                            await ctrl.SetPolicyGroupOverrideAsync("📲 电报消息", "proxy");
+                            nv.RefreshPolicyGroupsForTest();
+                            Require(nv.PolicyGroupsRebuildCountForTest == groupRebuilds0
+                                && ReferenceEquals(nv.GetPolicyGroupCardForTest(0), groupCard0)
+                                && ReferenceEquals(nv.GetPolicyGroupCardForTest(1), groupCard1)
+                                && !groupCard0.CanExpand && !groupCard0.IsExpanded && groupCard1!.CanExpand,
+                                "Expected override mode toggle to update card in place without rebuilding");
+                            await ctrl.SetPolicyGroupOverrideAsync("📲 电报消息", "source");
+                            nv.RefreshPolicyGroupsForTest();
+                            Require(nv.PolicyGroupsRebuildCountForTest == groupRebuilds0
+                                && ReferenceEquals(nv.GetPolicyGroupCardForTest(0), groupCard0)
+                                && groupCard0.CanExpand && groupCard0.IsExpanded,
+                                "Expected restoring source override to re-enable expansion in place");
+                            ctrl.Store.SelectedNode = "🇭🇰 香港 Node-01";
+                            nv.RefreshPolicyGroupsForTest();
+                            Require(nv.PolicyGroupsRebuildCountForTest == groupRebuilds0
+                                && ReferenceEquals(nv.GetPolicyGroupCardForTest(0), groupCard0),
+                                "Expected SelectedNode change to refresh Policy Groups without rebuilding cards");
+                        } finally {
+                            await ctrl.SetPolicyGroupOverrideAsync("📲 电报消息", "source");
+                            ctrl.Store.SelectedNode = origSelectedNode;
+                            groupCard0.IsExpanded = false;
+                            nv.RefreshPolicyGroupsForTest();
+                        }
+                        nv.SelectSubTabForTest("nodes"); await WaitUiSettleAsync(dq);
                         foreach (var q in (ReadOnlySpan<string>)["Node-01", "__no_such_node__", ""])
                             nv.TriggerSearchSuggestionsForTest(q);
                         await WaitUiSettleAsync(dq); break;

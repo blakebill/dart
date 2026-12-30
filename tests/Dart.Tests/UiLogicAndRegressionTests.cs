@@ -3422,4 +3422,82 @@ public sealed class UiLogicAndRegressionTests
         Assert.DoesNotContain("Ctrl.History.Has(", localSegment, StringComparison.Ordinal);
         Assert.DoesNotContain("SyncStaticList(_cardsStack", localSegment, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void PolicyGroupRenderHelper_ComputeStructuralHash_StableUnderTransientChanges_InvalidatesOnStructureChanges()
+    {
+        static List<PolicyGroupViewItem> MakeGroups(int groupCount, int choicesPerGroup)
+        {
+            var list = new List<PolicyGroupViewItem>(groupCount);
+            for (var g = 0; g < groupCount; g++)
+            {
+                var choices = new List<string>(choicesPerGroup);
+                for (var c = 0; c < choicesPerGroup; c++)
+                    choices.Add($"Node-{g:00}-{c:000}");
+                list.Add(new PolicyGroupViewItem
+                {
+                    Name = $"Group-{g:00}",
+                    Type = g % 5 == 0 ? "url-test" : "select",
+                    OverrideMode = "source",
+                    Selectable = g % 5 != 0,
+                    CurrentOutbound = choices[0],
+                    Choices = choices
+                });
+            }
+            return list;
+        }
+
+        var groups = MakeGroups(30, 200);
+        var baseline = PolicyGroupRenderHelper.ComputeStructuralHash(groups, en: false, themeKey: 1);
+
+        // Transient state changes (OverrideMode, CurrentOutbound) must keep structural hash identical
+        groups[1].OverrideMode = "proxy";
+        groups[2].OverrideMode = "direct";
+        groups[3].OverrideMode = "reject";
+        groups[1].CurrentOutbound = "Node-01-199";
+        Assert.Equal(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(groups, en: false, themeKey: 1));
+
+        // CanExpand reflects Selectable + OverrideMode == "source" + Choices.Count > 0
+        Assert.False(PolicyGroupRenderHelper.CanExpand(groups[0])); // Selectable == false
+        Assert.False(PolicyGroupRenderHelper.CanExpand(groups[1])); // OverrideMode == "proxy"
+        Assert.True(PolicyGroupRenderHelper.CanExpand(groups[4]));  // Selectable && source && choices > 0
+        groups[1].OverrideMode = "source";
+        Assert.True(PolicyGroupRenderHelper.CanExpand(groups[1]));
+
+        // Structural changes must invalidate hash
+        Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(groups, en: true, themeKey: 1));
+        Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(groups, en: false, themeKey: 2));
+
+        var renamed = MakeGroups(30, 200);
+        renamed[10].Name = "Group-10-Renamed";
+        Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(renamed, en: false, themeKey: 1));
+
+        var retyped = MakeGroups(30, 200);
+        retyped[10].Type = "fallback";
+        Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(retyped, en: false, themeKey: 1));
+
+        var flippedSelectable = MakeGroups(30, 200);
+        flippedSelectable[10].Selectable = !flippedSelectable[10].Selectable;
+        Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(flippedSelectable, en: false, themeKey: 1));
+
+        var reorderedGroups = MakeGroups(30, 200);
+        (reorderedGroups[0], reorderedGroups[1]) = (reorderedGroups[1], reorderedGroups[0]);
+        Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(reorderedGroups, en: false, themeKey: 1));
+
+        var choiceAdded = MakeGroups(30, 200);
+        choiceAdded[5].Choices.Add("Node-Extra");
+        Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(choiceAdded, en: false, themeKey: 1));
+
+        var choiceMutated = MakeGroups(30, 200);
+        choiceMutated[5].Choices[199] = "Node-05-Modified";
+        Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(choiceMutated, en: false, themeKey: 1));
+
+        var choiceReordered = MakeGroups(30, 200);
+        (choiceReordered[5].Choices[0], choiceReordered[5].Choices[1]) =
+            (choiceReordered[5].Choices[1], choiceReordered[5].Choices[0]);
+        Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(choiceReordered, en: false, themeKey: 1));
+
+        var fewerGroups = MakeGroups(29, 200);
+        Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(fewerGroups, en: false, themeKey: 1));
+    }
 }

@@ -1009,4 +1009,85 @@ public sealed class ProfileMergeOverrideTests
             }
         }
     }
+
+    [Theory]
+    [InlineData("prepend-rules: not-a-list", "prepend-rules must be a YAML sequence of rule strings.", "prepend-rules 必须是规则字符串列表。")]
+    [InlineData("rules: 123", "rules must be a YAML sequence of rule strings.", "rules 必须是规则字符串列表。")]
+    [InlineData("append-rules:\n  a: b", "append-rules must be a YAML sequence of rule strings.", "append-rules 必须是规则字符串列表。")]
+    [InlineData("prepend-rules:\n  - ''", "prepend-rules entries must be non-empty strings.", "prepend-rules 中的每一项必须为非空字符串。")]
+    [InlineData("rules:\n  - '   '", "rules entries must be non-empty strings.", "rules 中的每一项必须为非空字符串。")]
+    [InlineData("append-rules:\n  - 42", "append-rules entries must be non-empty strings.", "append-rules 中的每一项必须为非空字符串。")]
+    [InlineData("hosts: not-a-map", "hosts must be a YAML mapping.", "hosts 必须是 YAML 键值映射。")]
+    [InlineData("hosts:\n  a.local: ''", "hosts entry 'a.local' cannot be empty.", "hosts 项 “a.local” 的值不能为空。")]
+    [InlineData("hosts:\n  a.local:\n    - '127.0.0.1'\n    - '   '", "hosts entry 'a.local' must contain only non-empty strings.", "hosts 项 “a.local” 的列表元素必须为非空字符串。")]
+    [InlineData("hosts:\n  a.local:\n    - 123", "hosts entry 'a.local' must contain only non-empty strings.", "hosts 项 “a.local” 的列表元素必须为非空字符串。")]
+    [InlineData("hosts:\n  a.local: 123", "hosts entry 'a.local' must be a string or string list.", "hosts 项 “a.local” 的值必须为字符串或字符串列表。")]
+    [InlineData("dns: not-a-map", "dns must be a YAML mapping.", "dns 必须是 YAML 键值映射。")]
+    [InlineData("sniffer:\n  - item", "sniffer must be a YAML mapping.", "sniffer 必须是 YAML 键值映射。")]
+    [InlineData("external-controller: 0.0.0.0:9090", "external-controller must bind to a loopback address (127.0.0.1, ::1, or localhost).", "external-controller 仅允许绑定到本地回环地址（127.0.0.1、::1 或 localhost）。")]
+    [InlineData("external-controller: 9090", "external-controller must bind to a loopback address (127.0.0.1, ::1, or localhost).", "external-controller 仅允许绑定到本地回环地址（127.0.0.1、::1 或 localhost）。")]
+    public void SharedRootValidationHelpers_RejectInvalidYamlConsistentlyAcrossMainConfigAndProfileOverride(
+        string invalidYaml, string expectedEn, string expectedZh)
+    {
+        var mainEn = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings(invalidYaml, new AppSettings(), isEn: true));
+        Assert.Equal(expectedEn, mainEn.Message);
+
+        var mainZh = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings(invalidYaml, new AppSettings(), isEn: false));
+        Assert.Equal(expectedZh, mainZh.Message);
+
+        var overrideEn = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateProfileMergeYaml(invalidYaml, isEn: true));
+        Assert.Equal(expectedEn, overrideEn.Message);
+
+        var overrideZh = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateProfileMergeYaml(invalidYaml, isEn: false));
+        Assert.Equal(expectedZh, overrideZh.Message);
+    }
+
+    [Fact]
+    public void SharedRootValidationHelpers_PreservePathSpecificContextAndSectionRules()
+    {
+        // Prohibited keys include caller-specific context text in both languages
+        var mainProhibitedEn = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("external-ui: ./ui", new AppSettings(), isEn: true));
+        Assert.Equal("Prohibited configuration key 'external-ui' is not allowed in main configuration.", mainProhibitedEn.Message);
+
+        var mainProhibitedZh = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("external-ui: ./ui", new AppSettings(), isEn: false));
+        Assert.Equal("主配置文件不允许使用受限配置项 “external-ui”。", mainProhibitedZh.Message);
+
+        var overrideProhibitedEn = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateProfileMergeYaml("external-ui: ./ui", isEn: true));
+        Assert.Equal("Prohibited configuration key 'external-ui' is not allowed in override YAML.", overrideProhibitedEn.Message);
+
+        var overrideProhibitedZh = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateProfileMergeYaml("external-ui: ./ui", isEn: false));
+        Assert.Equal("覆写配置不允许使用受限配置项 “external-ui”。", overrideProhibitedZh.Message);
+
+        // Main config rejects non-mapping profile section in both languages; override does not enforce profile mapping
+        var mainProfileEn = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("profile: not-a-map", new AppSettings(), isEn: true));
+        Assert.Equal("profile must be a YAML mapping.", mainProfileEn.Message);
+
+        var mainProfileZh = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("profile: not-a-map", new AppSettings(), isEn: false));
+        Assert.Equal("profile 必须是 YAML 键值映射。", mainProfileZh.Message);
+
+        Assert.NotNull(CoreConfigBuilder.ValidateProfileMergeYaml("profile: not-a-map", isEn: true));
+
+        // Main config rejects managed sections; override allows them
+        var mainManagedEn = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("proxies: []", new AppSettings(), isEn: true));
+        Assert.Equal(
+            "Section 'proxies' is managed automatically by Dart. Manage nodes and rules in Node Management or Routing Rules.",
+            mainManagedEn.Message);
+
+        var mainManagedZh = Assert.Throws<InvalidDataException>(() =>
+            CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("proxies: []", new AppSettings(), isEn: false));
+        Assert.Equal("配置段「proxies」由 Dart 自动管理，请在「节点管理」或「分流规则」页面维护。", mainManagedZh.Message);
+
+        Assert.NotNull(CoreConfigBuilder.ValidateProfileMergeYaml("proxies: []", isEn: true));
+    }
 }
